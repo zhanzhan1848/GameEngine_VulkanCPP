@@ -1,3 +1,4 @@
+#include "EngineAPIInternal.h"
 #if defined(_MSC_VER)
 #include "Common.h"
 #include "CommonHeaders.h"
@@ -64,6 +65,7 @@ extern "C" {
         // Content registries own GPU meshes and RHIMeshAsset free-list slots.
         // Release them while the graphics device is still alive; otherwise
         // process-exit static destructors abort on non-empty free lists.
+        primal::engine_dll::ReleaseDefaultMaterial();
         primal::content::shutdown();
     }
 
@@ -278,6 +280,7 @@ extern "C" {
         // Content registries own GPU meshes and RHIMeshAsset free-list slots.
         // Release them while the graphics device is still alive; otherwise
         // process-exit static destructors abort on non-empty free lists.
+        primal::engine_dll::ReleaseDefaultMaterial();
         primal::content::shutdown();
     }
 

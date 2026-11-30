@@ -17,6 +17,7 @@
 #include "CommonHeaders.h"
 #include "Id.h"
 #include "../Engine/Components/Script.h"
+#include "../Engine/Components/ScriptEventBus.h"
 #include "../Engine/Components/ScriptFilesystem.h"
 #include "../Engine/Scripting/LuaBackend.h"
 #include "../Engine/Scripting/InputState.h"
@@ -333,6 +334,28 @@ EDITOR_INTERFACE void ScriptDestroyForEntity(u64 script_id)
     if (primal::script::is_initialized())
         primal::script::remove_for_entity(game_entity::entity_id(it->second));
     g_entity_by_script.erase(it);
+}
+
+// Main-thread Play boundary. The host releases its component handles and
+// gameplay subscriptions before this call. Do not reuse a Lua VM between plays:
+// modules can retain locals, bus callbacks and path-keyed type registrations.
+EDITOR_INTERFACE void ScriptEndPlaySession()
+{
+    std::lock_guard<std::mutex> lock(g_script_mutex);
+    for (const auto& [handle, entity] : g_entity_by_script) {
+        primal::script::remove_for_entity(game_entity::entity_id(entity));
+    }
+    g_entity_by_script.clear();
+    // A destroy callback can emit a Lua table. Its queued payload owns a
+    // registry reference and must be released while that VM is still alive.
+    primal::script::script_event_bus::instance().discard_pending_events();
+    if (g_systems_ready) {
+        primal::lua_backend::LuaBackend::instance().shutdown();
+        primal::script::shutdown();
+        g_type_by_path.clear();
+        g_systems_ready = false;
+    }
+    primal::scripting::InputState::instance().clear();
 }
 
 // input-camera S1：宿主每帧写入动作状态（键位→动作映射在宿主侧完成）。

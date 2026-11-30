@@ -9,6 +9,10 @@ namespace primal::graphics { class RenderTexture; }
 
 namespace primal::engine_dll {
 
+// The DLL owns the shared fallback material and both shader groups. Release
+// them before shutting down either the legacy graphics backend or content.
+void ReleaseDefaultMaterial();
+
 // Returns pointer to the render_surface at the given index, or nullptr if out of range.
 graphics::render_surface* GetSurface(u32 id);
 

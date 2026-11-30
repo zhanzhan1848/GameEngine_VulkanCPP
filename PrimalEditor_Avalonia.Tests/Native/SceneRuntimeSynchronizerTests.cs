@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using PrimalEditor_Avalonia.Components;
 using PrimalEditor_Avalonia.Content;
+using PrimalEditor_Avalonia.Common;
+using PrimalEditor_Avalonia.Sequence;
 using PrimalEditor_Avalonia.GameProject;
 using PrimalEditor_Avalonia.GameProject.Identifiers;
 using PrimalEditor_Avalonia.Native;
@@ -297,6 +299,46 @@ public sealed class SceneRuntimeSynchronizerTests
 
         Assert.Null(entities.GetEntityId(entity.EntityGuid));
         Assert.Empty(bridge.Calls);
+    }
+
+    [Fact]
+    public void SurfacePlay_SequenceWritesNativeChildPoseAndPreservesAuthoredValues()
+    {
+        var (sync, entities, _, _, bridge) = Build();
+        var transform = new Transform { PositionX = 7 };
+        var actor = new GameEntity("Player") { Components = { transform } };
+        var parent = new GameEntity("Root") { Children = { actor } };
+        sync.Sync(new Scene("Door") { Entities = { parent } });
+        var runtimeId = entities.GetEntityId(actor.EntityGuid);
+        Assert.NotNull(runtimeId);
+        bridge.Calls.Clear();
+
+        sync.ApplyPlaySequence(new SequenceFrame
+        {
+            Transforms = new Dictionary<Guid, TransformData>
+            {
+                [actor.EntityGuid.Value] = new TransformData { PositionX = 3 }
+            }
+        });
+
+        Assert.Equal(new[] { $"transform({runtimeId},3,0,0)" }, bridge.Calls);
+        Assert.Equal(7f, transform.PositionX);
+    }
+
+    [Fact]
+    public void SurfacePlay_GameplayPredicateMatchesNativeLayoutAndFieldEncoding()
+    {
+        var p = GameplayNative.Predicate.From(new GameplayPredicate
+        {
+            Kind = "dist", Op = "gte", EntityA = "守卫", EntityB = "Player", Value = 5f
+        });
+        Assert.Equal(140, System.Runtime.InteropServices.Marshal.SizeOf<GameplayNative.Predicate>());
+        Assert.Equal(132, System.Runtime.InteropServices.Marshal.OffsetOf<GameplayNative.Predicate>("Value").ToInt32());
+        Assert.Equal(1, p.Kind);
+        Assert.Equal(3, p.Op);
+        Assert.Equal("守卫", System.Text.Encoding.UTF8.GetString(p.EntityA).TrimEnd('\0'));
+        Assert.Equal(0, p.EntityA[^1]);
+        Assert.Equal(5f, p.Value);
     }
 
     [Fact]

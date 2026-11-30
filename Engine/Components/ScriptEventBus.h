@@ -492,15 +492,19 @@ public:
         }
     }
 
-    // Test-only:reset 所有 bus state。用于测试之间清空,避免 singleton 跨测试污染。
-    // 生产代码不应调用 — bus 生命周期跟 script::initialize()/shutdown() 解耦,
-    // 不在 shutdown 时 reset(订阅者需要手动 unsubscribe,否则下次 initialize 会泄漏)。
-    void reset() {
-        // 释放所有 pending events 防止内存泄漏
+    // Called between ticks after the outgoing Play session detached its listeners.
+    // Process-wide host subscriptions survive a world change.
+    void discard_pending_events() {
+        assert(!draining_);
         for (auto& qe : queue_) qe.deleter(qe.payload);
         for (auto& qe : re_emitted_) qe.deleter(qe.payload);
         queue_.clear();
         re_emitted_.clear();
+    }
+
+    // Tests also reset process-wide subscriptions and their IDs.
+    void reset() {
+        discard_pending_events();
         subscribers_.clear();
         subscribers_c_.clear();                          // NEW
         deferred_subscriptions_.clear();

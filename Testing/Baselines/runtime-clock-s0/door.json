@@ -1,0 +1,125 @@
+{
+  "schema": 1,
+  "fixture": "door",
+  "ticks": 150,
+  "logical_hz": 60,
+  "actor": "Door",
+  "task": "open_door",
+  "package_sha256": {
+    "scene.primalrun": "1abb0a689f56106e3a07a3f4250a9cb785bc2a16dcdb695de5af5ceeeedfec34",
+    "door.lua": "3f519c8e96917fafe2e010f34c232842c10f392f32ac40b567990f5645ace11e",
+    "mover_probe.lua": "fa0c33842ef4405d5dd2d768aa08a8a9fb08f6ff65776c55abcbb9b8745de096"
+  },
+  "native_trace": [
+    {
+      "tick": 1,
+      "kind": "warn",
+      "detail": "what=property_missing=entities.Door.opened"
+    },
+    {
+      "tick": 75,
+      "kind": "trigger",
+      "detail": "event=button.near|entity=Button"
+    },
+    {
+      "tick": 76,
+      "kind": "state_lua",
+      "detail": "entity=Door|from=closed|to=open"
+    },
+    {
+      "tick": 76,
+      "kind": "task_completed",
+      "detail": "task=open_door|entity=Door|cause=cond"
+    },
+    {
+      "tick": 130,
+      "kind": "state_auto",
+      "detail": "entity=Door|from=open|to=closed"
+    }
+  ],
+  "post_tick_actor_changes": [
+    {
+      "tick": 1,
+      "value": {
+        "machine": "closed",
+        "task_state": "active",
+        "position": [
+          0.0,
+          1.0,
+          -2.0
+        ]
+      }
+    },
+    {
+      "tick": 76,
+      "value": {
+        "machine": "open",
+        "task_state": "completed",
+        "position": [
+          0.0,
+          3.0,
+          -2.0
+        ]
+      }
+    },
+    {
+      "tick": 130,
+      "value": {
+        "machine": "closed",
+        "task_state": "completed",
+        "position": [
+          0.0,
+          3.0,
+          -2.0
+        ]
+      }
+    }
+  ],
+  "lua_late_update_property": "opened",
+  "lua_property_changes": [
+    {
+      "tick": 1,
+      "value": "nil"
+    },
+    {
+      "tick": 77,
+      "value": "1.0"
+    }
+  ],
+  "lua_events": [
+    {
+      "tick": 76,
+      "actor": "Door",
+      "phase": "handler",
+      "name": "button.near",
+      "value": "closed"
+    },
+    {
+      "tick": 76,
+      "actor": "Door",
+      "phase": "handler",
+      "name": "door.opened",
+      "value": "open"
+    },
+    {
+      "tick": 77,
+      "actor": "Door",
+      "phase": "bus_observer",
+      "name": "gameplay.task.open_door.completed",
+      "value": "received"
+    },
+    {
+      "tick": 131,
+      "actor": "Door",
+      "phase": "bus_observer",
+      "name": "door.closed",
+      "value": "received"
+    }
+  ],
+  "normalized_sha256": {
+    "steps": "79bbfcb1a866869bbbb044aecef65f4ec9ac1b7dddcf5d8b63c49e228f933d04",
+    "events": "e4ce505712c153ba830d49e16928f73212c26667991c95214058cb0f3fa759f5",
+    "presents": "567e3ec37a862f88388285a4e2fd685181b2429b88508722e49e4b57f6a51fa7",
+    "lua": "84ff7277301aeab3f6328d29afdc05a922057eedc49d4597f751b308f8b17b65"
+  }
+}

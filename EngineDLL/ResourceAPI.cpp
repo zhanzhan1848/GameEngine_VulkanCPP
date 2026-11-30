@@ -2,6 +2,7 @@
 // All handles are u32 (camera) or u64 (render_item, light_set). Invalid = 0 or ~0u.
 #include "Common.h"
 #include "CommonHeaders.h"
+#include "EngineAPIInternal.h"
 #include "../Graphics/Renderer.h"
 #include "../Graphics/EditorShaders.h"
 #include "../Content/ContentToEngine.h"
@@ -242,6 +243,22 @@ struct default_material_cache {
 };
 
 default_material_cache g_default_material;
+std::mutex g_default_material_mutex;
+
+void release_default_material()
+{
+    if (g_default_material.material_id != id_eng::invalid_id)
+        primal::graphics::remove_material(static_cast<id_eng::id_type>(g_default_material.material_id));
+    for (auto group : {g_default_material.vs_group_id, g_default_material.ps_group_id}) {
+        if (group == id_eng::invalid_id) continue;
+        const auto id = static_cast<id_eng::id_type>(group);
+#if defined(__APPLE__)
+        primal::content::remove_shader_function_name(id);
+#endif
+        primal::content::remove_shader_group(id);
+    }
+    g_default_material = {};
+}
 
 // [PassDebugView 排查] 原 std::call_once 实现：编辑器项目自动加载
 // （PRIMAL_OPEN_PROJECT）会早于 viewport/引擎 legacy 初始化触发首次
@@ -251,10 +268,7 @@ default_material_cache g_default_material;
 // 改为"成功才落缓存"的可重试实现。
 void build_default_material_once()
 {
-    static std::mutex s_mutex;
-    static bool s_done = false;
-    std::lock_guard lock{ s_mutex };
-    if (s_done) return;
+    if (g_default_material.material_id != id_eng::invalid_id) return;
 
     auto vs_metallib = compile_msl_to_metallib(
         primal::editor_shaders::kEditorSphereVertexShader, "primal_sphere_vs");
@@ -303,6 +317,7 @@ void build_default_material_once()
     g_default_material.ps_group_id = primal::content::add_shader_group(
         &ps_ptr, 1, &ps_key);
     if (g_default_material.ps_group_id == id_eng::invalid_id) {
+        release_default_material();
         g_default_material.compile_failed = true;
         return;
     }
@@ -331,15 +346,21 @@ void build_default_material_once()
 
     // 只有成功才落缓存；legacy gfx 未就绪时（add_material 返回 invalid）
     // 留待下次调用重试。
-    if (g_default_material.material_id != id_eng::invalid_id) {
-        s_done = true;
-    }
+    if (g_default_material.material_id == id_eng::invalid_id)
+        release_default_material();
 }
 
 } // namespace
 
+void primal::engine_dll::ReleaseDefaultMaterial()
+{
+    std::lock_guard lock{ g_default_material_mutex };
+    release_default_material();
+}
+
 EDITOR_INTERFACE u64 CreateDefaultMaterial()
 {
+    std::lock_guard lock{ g_default_material_mutex };
     build_default_material_once();
     if (g_default_material.compile_failed) {
         std::fprintf(stderr, "[CreateDefaultMaterial] compile failed; returning invalid\n");

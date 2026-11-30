@@ -12,7 +12,6 @@ namespace PrimalEditor_Avalonia.Components;
 /// 运行语义见 Engine/Scripting/LuaBackend（钩子 begin_play/update/…，
 /// entity.* 表，弧度）。
 /// </summary>
-[JsonDerivedType(typeof(LuaScriptComponent), typeDiscriminator: "scriptLua")]
 public sealed class LuaScriptComponent : ScriptableComponent
 {
     public override string ScriptTypeId => "Lua";

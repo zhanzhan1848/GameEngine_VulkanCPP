@@ -50,8 +50,7 @@ static void register_bus_table(lua_State* L);
 static void release_sub_record(LuaSubRecord* rec);
 
 // Phase 2b.6: post(fn) global — immediate post_to_main_thread binding.
-struct LuaPostCapture;
-static void lua_post_trampoline(LuaPostCapture* cap);
+static void lua_post_trampoline(lua_State* L, int ref);
 static int  lua_post(lua_State* L);
 static int  lua_post_delayed(lua_State* L);
 static int  lua_post_delayed_wall(lua_State* L);
@@ -401,15 +400,6 @@ struct LuaEventPayload {
 static_assert(sizeof(LuaEventPayload) == sizeof(void*) + 8,
               "LuaEventPayload layout drifted — 1 pointer + 2 int contract");
 
-// === Phase 2b.6: post(fn) global ===
-// Capture struct for posted Lua callbacks. Heap-allocated; owned by the
-// lambda passed to post_to_main_thread. Freed inside lua_post_trampoline
-// after the callback executes (or errors).
-struct LuaPostCapture {
-    lua_State* L;
-    int        func_ref;  // LUA_REGISTRYINDEX ref to the Lua function
-};
-
 // True while a posted Lua callback is executing on the main drain thread.
 // The engine asserts on re-entrant post from inside drain (Script.cpp:761);
 // this flag lets the Lua bindings silent-skip re-entrant posts instead of crash.
@@ -507,14 +497,10 @@ static void lua_event_trampoline(void* user_data, const void* payload, u64 size)
     }
 }
 
-// Phase 2b.6: Trampoline executed on the main thread when a posted Lua
-// callback is drained. Dereferences the Lua function ref, pcall's it, then
-// unrefs the ref and frees the capture struct.
-static void lua_post_trampoline(LuaPostCapture* cap) {
-    if (!cap || !cap->L) { delete cap; return; }
-    lua_State* L = cap->L;
-    int ref = cap->func_ref;
-
+// The queue owns the callable by value. On execution, release its Lua registry
+// reference here. If Play stops first, lua_close releases the reference and
+// discarding the queued callable requires no access to that VM.
+static void lua_post_trampoline(lua_State* L, int ref) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
     if (!lua_isfunction(L, -1)) {
         std::fprintf(stderr, "Lua post: ref %d is not a function\n", ref);
@@ -530,7 +516,6 @@ static void lua_post_trampoline(LuaPostCapture* cap) {
         }
     }
     luaL_unref(L, LUA_REGISTRYINDEX, ref);
-    delete cap;
 }
 
 // Release a LuaSubRecord: unsubscribe from engine, unref the Lua handler
@@ -690,8 +675,7 @@ static int lua_post(lua_State* L) {
     }
     luaL_argcheck(L, lua_isfunction(L, 1), 1, "expected function");
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);  // pops fn
-    auto* cap = new LuaPostCapture{L, ref};
-    primal::script::post_to_main_thread([cap]() { lua_post_trampoline(cap); });
+    primal::script::post_to_main_thread([L, ref]() { lua_post_trampoline(L, ref); });
     return 0;
 }
 
@@ -709,8 +693,7 @@ static int lua_post_delayed(lua_State* L) {
     // Stack: [seconds, fn].  luaL_ref pops top (fn); then we pop seconds.
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     lua_pop(L, 1);
-    auto* cap = new LuaPostCapture{L, ref};
-    primal::script::post_to_main_thread_delayed(seconds, [cap]() { lua_post_trampoline(cap); });
+    primal::script::post_to_main_thread_delayed(seconds, [L, ref]() { lua_post_trampoline(L, ref); });
     return 0;
 }
 
@@ -728,8 +711,7 @@ static int lua_post_delayed_wall(lua_State* L) {
     float seconds = (float)lua_tonumber(L, 1);
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     lua_pop(L, 1);
-    auto* cap = new LuaPostCapture{L, ref};
-    primal::script::post_to_main_thread_delayed_wall(seconds, [cap]() { lua_post_trampoline(cap); });
+    primal::script::post_to_main_thread_delayed_wall(seconds, [L, ref]() { lua_post_trampoline(L, ref); });
     return 0;
 }
 

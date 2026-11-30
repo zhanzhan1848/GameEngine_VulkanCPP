@@ -3,6 +3,7 @@ using System.IO;
 using System.Text.Json;
 using System.Linq;
 using PrimalEditor_Avalonia.Components;
+using PrimalEditor_Avalonia.Content;
 using PrimalEditor_Avalonia.GameProject;
 using PrimalEditor_Avalonia.GameProject.Documents;
 using PrimalEditor_Avalonia.GameProject.Identifiers;
@@ -383,6 +384,25 @@ public sealed class SceneDocumentTests
         Assert.NotNull(loadedDisabled);
         Assert.True(loadedEnabled.IsEnabled);
         Assert.False(loadedDisabled.IsEnabled);
+    }
+
+    [Fact]
+    public void SurfacePlay_LuaAssetAndParametersSurviveSceneFileRoundTrip()
+    {
+        var guid = new AssetGuid(Guid.NewGuid());
+        var script = new LuaScriptComponent { ScriptAssetGuid = guid, ScriptName = "guard.lua" };
+        script.Parameters["run"] = "1";
+        var guard = new GameEntity("Guard") { Components = { script } };
+        var scene = new Scene("Patrol") { Entities = { guard } };
+
+        var json = JsonSerializer.Serialize(Serializer.ToSceneDocument(scene), SceneDocument.JsonOptions);
+        var doc = JsonSerializer.Deserialize<SceneDocument>(json, SceneDocument.JsonOptions);
+        var restored = Serializer.FromSceneDocument(doc!).Entities.Single().GetComponent<LuaScriptComponent>();
+
+        Assert.NotNull(restored);
+        Assert.Equal(guid, restored!.ScriptAssetGuid);
+        Assert.Equal("guard.lua", restored.ScriptName);
+        Assert.Equal("1", restored.Parameters["run"]);
     }
 
     [Fact]

@@ -1,0 +1,80 @@
+name: Runtime clock S0
+on:
+  push:
+    branches: [dev, 'codex/runtime-clock-s0-*']
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-clock-s0-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Exercise the surface Play contracts
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter 'FullyQualifiedName~SurfacePlay|FullyQualifiedName~SceneRuntimeSynchronizerTests|FullyQualifiedName~CliSchemaSnapshotTests'
+      - name: Reject missing steps, phases and captures
+        run: python3 -m unittest discover -s Testing/RuntimeClockS0 -p 'test_*.py' -v
+
+  play:
+    # An installation with a dedicated Metal desktop may set S0_MACOS_RUNNER
+    # to its runner label. GPU initialization, render, blit and Lua all gate this job.
+    runs-on: ${{ vars.S0_MACOS_RUNNER || 'macos-15' }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Initialize native dependencies
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+      - name: Build the Metal Player, editor and CLI
+        run: |
+          if ! xcrun -sdk macosx metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
+          cmake -S . -B Darwin/Debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=OFF
+          cmake --build Darwin/Debug --target PrimalPlayer TestGameplayE2E BuildEngineShaderBlob --parallel 3
+          cp Darwin/Debug/shaders/metal/shaders.metallib.packed Darwin/Debug/shaders/metal/shaders.metallib
+          dotnet build PrimalEditor_Avalonia -c DebugEditor
+          dotnet build PrimalCli -c DebugEditor
+          cmp Darwin/Debug/libEngineDLL.dylib Darwin/PrimalEditor_Avalonia/DebugEditor/libEngineDLL.dylib
+      - name: Verify native Play teardown and restart
+        run: ctest --test-dir Darwin/Debug -R '^UnitTestGameplayE2E$' --output-on-failure --no-tests=error
+      - name: Compare Player steps and assert clean Metal shutdown
+        run: python3 Testing/RuntimeClockS0/run_player_gate.py --runtime Darwin/Debug --output "$RUNNER_TEMP/s0-player"
+      - name: Compare real in-process surface Play with the Player goldens
+        run: caffeinate -du python3 Testing/RuntimeClockS0/editor_e2e.py --output "$RUNNER_TEMP/s0-editor"
+      - name: Keep observations and failure logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-clock-s0-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/s0-player/*/player.log
+            ${{ runner.temp }}/s0-player/*/run.json
+            ${{ runner.temp }}/s0-player/*/*.csv
+            ${{ runner.temp }}/s0-player/player-summary.json
+            ${{ runner.temp }}/s0-editor/**/editor.log
+            ${{ runner.temp }}/s0-editor/**/commands.jsonl
+            ${{ runner.temp }}/s0-editor/**/error.txt
+            ${{ runner.temp }}/s0-editor/**/complete
+            ${{ runner.temp }}/s0-editor/**/shutdown.json
+            ${{ runner.temp }}/s0-editor/**/*.csv
+            ${{ runner.temp }}/s0-editor/**/run.json
+            ${{ runner.temp }}/s0-editor/summary.json
+          retention-days: 3

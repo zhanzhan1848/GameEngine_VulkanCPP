@@ -9,6 +9,7 @@ using PrimalEditor_Avalonia.GameProject;
 using PrimalEditor_Avalonia.GameProject.Identifiers;
 using PrimalEditor_Avalonia.Native;
 using PrimalEditor_Avalonia.Native.MaterialGraph;
+using PrimalEditor_Avalonia.Sequence;
 
 namespace PrimalEditor_Avalonia.Native;
 
@@ -39,6 +40,7 @@ public sealed class SceneRuntimeSynchronizer
     private readonly Dictionary<EditorHelperKind, ulong> _editorHelperGeometryIds = new();
     // scripting S1：实体 GUID → 引擎脚本 handle（Teardown/参数热改时销毁重建）。
     private readonly Dictionary<Guid, ulong> _scriptHandles = new();
+    internal bool IsPlaying { get; private set; }
 
     private enum EditorHelperKind
     {
@@ -106,14 +108,7 @@ public sealed class SceneRuntimeSynchronizer
 
     public void Teardown()
     {
-        // 脚本先行拆除（remove_for_entity 需要实体仍存活；destroy 钩子解绑
-        // 事件订阅，防后续派发悬空）。
-        foreach (var handle in _scriptHandles.Values)
-        {
-            try { _bridge.ScriptDestroyForEntity(handle); }
-            catch { /* engine might be torn down already */ }
-        }
-        _scriptHandles.Clear();
+        EndPlay();
 
         foreach (var entity in _live)
         {
@@ -193,7 +188,7 @@ public sealed class SceneRuntimeSynchronizer
         // avoids leaking a material id per toolbar click.
         _defaultMaterialId = _bridge.CreateDefaultMaterial();
 
-        foreach (var entity in scene.Entities)
+        foreach (var entity in RuntimeSceneExporter.Enumerate(scene.Entities))
         {
             if (entity.EntityGuid.Value == Guid.Empty) continue;
             var position = entity.GetTransform();
@@ -399,10 +394,6 @@ public sealed class SceneRuntimeSynchronizer
                 Logger.Info($"[ParticleFX] emitter {pfxEmitterId} created for '{entity.Name}' (asset={pfx.AssetPath})");
             }
 
-            // scripting S1：Lua 脚本组件（编辑态只挂实例不 tick——编辑器
-            // EngineTick 不驱动 PipelineTick，运行语义在 Player/runtime 预览）。
-            EnsureScript(entity, runtimeId);
-
             BindEditorHelperMesh(entity, runtimeId);
 
             var transform = entity.GetTransform();
@@ -482,41 +473,83 @@ public sealed class SceneRuntimeSynchronizer
         }
     }
 
-    /// <summary>
-    /// scripting S1：把实体上的 LuaScriptComponent 挂成引擎脚本实例。
-    /// 已有实例先销毁重建（ScriptSetParams 的宿主侧语义——begin_play 以新
-    /// 参数重放）。GUID 解析失败/坏脚本：警告 + 跳过，不中断同步。
-    /// </summary>
-    private void EnsureScript(GameEntity entity, uint runtimeId)
+    // Play owns the Lua instances. begin_play runs synchronously inside creation, so
+    // editing, scene activation and viewport re-sync must never attach a script.
+    internal void BeginPlay()
     {
-        var script = entity.GetComponent<Components.LuaScriptComponent>();
-        if (script is null) return;
+        if (IsPlaying) throw new InvalidOperationException("The scene is already playing");
+        IsPlaying = true;
+        try
+        {
+            GameplayNative.GameplayClear();
+            PushTransforms(_live);
+            foreach (var entity in _live)
+                if (_entities.GetEntityId(entity.EntityGuid) is { } id)
+                    GameplayNative.RegisterName(id, entity.Name);
+            foreach (var entity in _live)
+                if (_entities.GetEntityId(entity.EntityGuid) is { } id)
+                    AttachPlayScript(entity, id);
+            foreach (var entity in _live)
+                if (_entities.GetEntityId(entity.EntityGuid) is { } id)
+                    GameplayNative.RegisterRules(id, entity);
+        }
+        catch
+        {
+            EndPlay();
+            throw;
+        }
+    }
 
-        // 无脚本资产 = 用户清空了引用：只拆不建。
-        if (script.ScriptAssetGuid.Value == Guid.Empty)
-        {
-            if (_scriptHandles.Remove(entity.EntityGuid.Value, out var old))
-                _bridge.ScriptDestroyForEntity(old);
-            return;
-        }
+    internal void EndPlay()
+    {
+        if (!IsPlaying) return;
+        IsPlaying = false;
+        foreach (var handle in _scriptHandles.Values)
+            _bridge.ScriptDestroyForEntity(handle);
+        _scriptHandles.Clear();
+        GameplayNative.GameplayClear();
+        GameplayNative.ScriptEndPlaySession();
+        PushTransforms(_live);
+        foreach (var entity in _live)
+            if (entity.GetComponent<LightComponent>() is { } light && _entities.GetEntityId(entity.EntityGuid) is { } id)
+                NativeEngineBridge.SetEntityLightIntensity(id, light.Intensity);
+    }
+
+    internal void ApplyPlaySequence(SequenceFrame frame)
+    {
+        // Write the transient runtime pose (and its registered mesh). Saving the
+        // editor document during Play must still serialize the authored transform.
+        foreach (var (guid, data) in frame.Transforms)
+            if (guid != Guid.Empty && _entities.GetEntityId(new EntityGuid(guid)) is { } id)
+                _bridge.SetEntityTransform(id,
+                    new[] { data.PositionX, data.PositionY, data.PositionZ },
+                    new[] { data.RotationX, data.RotationY, data.RotationZ },
+                    new[] { data.ScaleX, data.ScaleY, data.ScaleZ });
+        foreach (var sample in frame.Properties)
+            if (sample.Component == "light" && sample.Property == "intensity" && sample.EntityGuid != Guid.Empty
+                && _entities.GetEntityId(new EntityGuid(sample.EntityGuid)) is { } id)
+                NativeEngineBridge.SetEntityLightIntensity(id, sample.Value);
+    }
+
+    private void AttachPlayScript(GameEntity entity, uint runtimeId)
+    {
+        var script = entity.GetComponent<LuaScriptComponent>();
+        if (script == null || script.ScriptAssetGuid.Value == Guid.Empty) return;
         var info = AssetRegistry.GetByGuid(script.ScriptAssetGuid.Value);
-        if (info is null || string.IsNullOrEmpty(info.FullPath))
+        if (info == null || string.IsNullOrEmpty(info.FullPath))
         {
-            Logger.Warning($"[Script] asset not registered, entity '{entity.Name}' (guid={script.ScriptAssetGuid}) skipped");
+            Logger.Warning($"[Script] Lua asset for '{entity.Name}' is unavailable ({script.ScriptAssetGuid}); skipping this script");
             return;
         }
-        if (_scriptHandles.Remove(entity.EntityGuid.Value, out var existing))
-            _bridge.ScriptDestroyForEntity(existing);
 
         var keys = script.Parameters.Keys.ToArray();
-        var values = script.Parameters.Values.ToArray();
-        var handle = _bridge.ScriptCreateForEntity(runtimeId, info.FullPath, keys, values);
+        var handle = _bridge.ScriptCreateForEntity(runtimeId, info.FullPath, keys, script.Parameters.Values.ToArray());
         if (handle == NativeEngineBridge.InvalidContentId)
         {
-            Logger.Warning($"[Script] attach failed for '{entity.Name}' ({info.FullPath}) — see engine log");
+            Logger.Warning($"[Script] Could not attach Lua to '{entity.Name}' ({info.FullPath}); see the engine log");
             return;
         }
-        _scriptHandles[entity.EntityGuid.Value] = handle;
+        _scriptHandles.Add(entity.EntityGuid.Value, handle);
     }
 
     private uint EnsureMaterial(AssetGuid guid)
@@ -1028,9 +1061,6 @@ public sealed class SceneRuntimeSynchronizer
                     rigidBody.Friction,
                     new[] { rigidBody.VelocityX, rigidBody.VelocityY, rigidBody.VelocityZ });
             }
-
-            // scripting S1：增量路径同 Sync（拖放挂脚本/参数热改后即时生效）。
-            EnsureScript(entity, runtimeId);
 
             BindEditorHelperMesh(entity, runtimeId);
 

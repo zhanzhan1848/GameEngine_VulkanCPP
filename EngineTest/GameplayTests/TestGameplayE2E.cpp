@@ -9,6 +9,8 @@
 // 符号——否则静态 Engine 与 libEngineDLL.dylib 双副本单例（transform 向量/
 // gameplay 运行态各一份）读到空副本（实测 Vector.h 断言）。
 
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -24,6 +26,7 @@ std::uint64_t ScriptCreateForEntity(std::uint32_t entity_id, const char* lua_pat
                                     const char** param_keys, const char** param_values,
                                     std::uint32_t param_count);
 void ScriptDestroyForEntity(std::uint64_t script_id);
+void ScriptEndPlaySession(void);
 std::uint32_t CreateEntity(float pos_x, float pos_y, float pos_z);
 void SetEntityTransform(std::uint32_t id, const float* position,
                         const float* rotation, const float* scale);
@@ -115,7 +118,7 @@ RunResult run_round(const std::string& lua_path)
 
     // 门脚本：收 button.near → 受控转移 open；收 door.opened → 抬门 + 记属性。
     const std::uint64_t script = ScriptCreateForEntity(door, lua_path.c_str(), nullptr, nullptr, 0);
-    check(script != 0xFFFFFFFFFFFFFFFFull, "door script attached");
+    check(script != UINT32_MAX, "door script attached");
 
     // 门机器：closed --(Lua 请求)--> open --(远离 guard)--> closed
     check(GameplayMachineBegin(door, "closed") == 0, "door machine begin");
@@ -184,6 +187,53 @@ RunResult run_round(const std::string& lua_path)
     DestroyEntity(button);
     DestroyEntity(player);
     return res;
+}
+
+// Surface Play keeps the editor process and its ECS entity alive across Stop/Play.
+void check_play_restart(const std::filesystem::path& dir)
+{
+    const auto path = dir / "play_restart.lua";
+    std::ofstream(path) << R"LUA(
+local M = {}
+local updates = 0
+function M:begin_play()
+    bus.on("session.finished", function() updates = updates + 100 end)
+end
+function M:update(dt)
+    updates = updates + 1
+    entity.set_position(state.engine.frame, updates, state.engine.time)
+end
+function M:destroy()
+    bus.emit("session.finished", {})
+    local unexpected = function() updates = updates + 100 end
+    post(unexpected)
+    post_delayed(1, unexpected)
+    post_delayed_wall(1, unexpected)
+end
+return M
+)LUA";
+    GameplayClear();
+    ScriptEndPlaySession();  // close the preceding door test's session
+    const auto actor = CreateEntity(0.f, 0.f, 0.f);
+    constexpr float dt = 1.f / 60.f;
+    for (int play = 0; play < 2; ++play) {
+        GameplayClear();
+        const auto handle = ScriptCreateForEntity(actor, path.string().c_str(), nullptr, nullptr, 0);
+        check(handle != UINT32_MAX, "play restart attaches Lua to the same entity");
+        for (int step = 1; step <= 3; ++step) {
+            PipelineTick(dt);
+            float pos[3]{};
+            check(GetEntityPosition(actor, pos) && pos[0] == step && pos[1] == step &&
+                  std::abs(pos[2] - step * dt) < 1e-6f,
+                  "Lua frame, local count, elapsed time and pending events start clean");
+        }
+        ScriptDestroyForEntity(handle);
+        GameplayClear();
+        ScriptEndPlaySession();
+        // The editor keeps ticking particles and physics while Play is stopped.
+        for (int i = 0; i < 7; ++i) PipelineTick(dt);
+    }
+    DestroyEntity(actor);
 }
 
 }  // namespace
@@ -255,6 +305,7 @@ return M
     check(find_idx(r1, "|2|") == i_open, "open transition is state_lua kind");
     check(find_idx(r1, "task=open_door") > i_open, "task completed after open");
 
+    check_play_restart(tmp);
     std::cout << (failures ? "[TestGameplayE2E] FAILED\n" : "[TestGameplayE2E] ALL PASS\n");
     return failures ? 1 : 0;
 }

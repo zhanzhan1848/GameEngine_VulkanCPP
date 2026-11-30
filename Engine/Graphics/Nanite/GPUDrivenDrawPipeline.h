@@ -532,7 +532,6 @@ private:
     rhi::PipelineLayoutHandle editor_copy_layout_{ rhi::handles::INVALID_PIPELINE_LAYOUT };
     rhi::DescriptorSetLayoutHandle editor_copy_dsl_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };
     rhi::SamplerHandle editor_copy_sampler_{ rhi::handles::INVALID_SAMPLER };
-    std::vector<rhi::RenderPassHandle> editor_copy_passes_;
     bool EnsureEditorCopyPipeline();
     rhi::ResourceHandle CreateEditorArrayLayerView(rhi::ResourceHandle array, u32 layer);
     bool EditorBlitToLayer(rhi::ResourceHandle src, rhi::RenderPassHandle pass,

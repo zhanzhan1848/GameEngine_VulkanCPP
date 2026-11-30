@@ -10,6 +10,7 @@ using PrimalEditor_Avalonia.Components;
 using PrimalEditor_Avalonia.Content;
 using PrimalEditor_Avalonia.GameProject;
 using PrimalEditor_Avalonia.Native;
+using PrimalEditor_Avalonia.Sequence;
 using PrimalEditor_Avalonia.ViewModels;
 
 namespace PrimalEditor_Avalonia.Views.Engine3D;
@@ -477,11 +478,22 @@ public partial class EngineViewport3D : UserControl
         if (System.Threading.Interlocked.CompareExchange(ref _renderInProgress, 1, 0) != 0) return;
         try
         {
+            var world = _playWorld;
+            if (world != null && _playStepSeconds.HasValue) dt = _playStepSeconds.Value;
             _animTime += dt;
-
-            // N6：PipelineTick 驱动物理 + PFX 粒子框架 tick
-            // （pfx::tick 幂等 ensure，未初始化时惰性启动）
             NativeEngineBridge.PipelineTick(dt);
+            if (world != null)
+            {
+                ++_playStep;
+                RuntimeStepCompleted?.Invoke(_playStep, dt, world);
+                if (_playSequence is { } sequence)
+                {
+                    // The Player samples frame zero after tick one and holds the last frame.
+                    int frame = Math.Min(_playStep - 1, Math.Max(0, sequence.DurationFrames - 1));
+                    _playEvents?.Advance(frame);
+                    world.SceneSynchronizer.ApplyPlaySequence(SequenceEvaluator.Evaluate(sequence, frame));
+                }
+            }
 
             // Runtime 预览（Run 模式 Render Surface）下不画编辑器视觉
             // （网格 / 世界轴 / 光源图标 / gizmo 线）——与 PrimalPlayer 的画面
@@ -506,22 +518,25 @@ public partial class EngineViewport3D : UserControl
             // user picks a scene Camera entity via LookThroughCamera, route
             // through the legacy entry so SyncCamerasFromECS picks that
             // entity's CameraComponent + Transform for the view matrices.
+            bool rendered;
             if (NativeEngineBridge.PipelineGetPassDebugView() != 0)
             {
                 // Pass view 激活期走 RWCB 路径（RG 输出才可落盘，见
                 // Docs/2026-09-20-pass-debug-view.md）。
-                NativeEngineBridge.PipelineRenderFrameRWCB(_renderTarget, _cameraId, surfaceId);
+                rendered = NativeEngineBridge.PipelineRenderFrameRWCB(_renderTarget, _cameraId, surfaceId);
             }
             else if (IsLookingThroughSceneCamera)
             {
-                NativeEngineBridge.PipelineRenderFrameForSceneCamera(
+                rendered = NativeEngineBridge.PipelineRenderFrameForSceneCamera(
                     _renderTarget, _cameraId, surfaceId, _lookThroughSceneEntityId);
             }
             else
             {
-                NativeEngineBridge.PipelineRenderFrameForEditorCamera(_renderTarget, _cameraId, surfaceId);
+                rendered = NativeEngineBridge.PipelineRenderFrameForEditorCamera(_renderTarget, _cameraId, surfaceId);
             }
-            NativeEngineBridge.BlitRenderTargetToSurface(_renderTarget, surfaceId);
+            bool blitted = NativeEngineBridge.BlitRenderTargetToSurface(_renderTarget, surfaceId);
+            if (world != null && rendered && blitted)
+                RuntimeFramePresented?.Invoke(_playStep, dt, world);
 
             SyncOverlay();
         }
@@ -1475,6 +1490,13 @@ public partial class EngineViewport3D : UserControl
     // =======================================================================
 
     private bool _runtimePreview;
+    private WorldEditorViewModel? _playWorld;
+    private SequenceDocument? _playSequence;
+    private SequenceEventScheduler? _playEvents;
+    private int _playStep;
+    private float? _playStepSeconds;
+    internal event Action<int, float, WorldEditorViewModel>? RuntimeStepCompleted;
+    internal event Action<int, float, WorldEditorViewModel>? RuntimeFramePresented;
 
     /// <summary>当前是否处于 runtime 预览（Run 模式 Render Surface 进行中）。</summary>
     public bool IsRuntimePreview => _runtimePreview;
@@ -1484,7 +1506,7 @@ public partial class EngineViewport3D : UserControl
     /// 叠层。要求场景中存在 Camera 实体且已同步到引擎（与 player 的取景约束
     /// 相同）。已在预览中时幂等返回 true。
     /// </summary>
-    public bool BeginRuntimePreview(ViewModels.WorldEditorViewModel vm)
+    public bool BeginRuntimePreview(ViewModels.WorldEditorViewModel vm, float? stepSeconds = null)
     {
         if (_runtimePreview) return true;
         if (!NativeEngineBridge.IsLoaded || !_viewportInitialized || _renderTarget == 0)
@@ -1511,6 +1533,23 @@ public partial class EngineViewport3D : UserControl
             Logger.Warning($"[Run] 相机实体 '{cameraEntity.Name}' 尚未同步到引擎（engine.tick 后重试）");
             return false;
         }
+
+        Cli.SequenceCommands.Playback.Stop(rewind: false);
+        try
+        {
+            vm.SceneSynchronizer.BeginPlay();
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[Run] Failed to start gameplay for '{scene.Name}'", ex);
+            return false;
+        }
+        _playSequence = SequenceEditorState.Current;
+        _playEvents = _playSequence == null ? null : new SequenceEventScheduler(_playSequence,
+            key => Logger.Info($"seq event {key.Event}@{key.Frame}"));
+        _playStepSeconds = stepSeconds;
+        _playStep = 0;
+        _playWorld = vm;
 
         // 场景相机纵横比跟随内嵌 surface，避免拉伸（与 player 的窗口纵横比同步对应）。
         if (Bounds.Width > 0 && Bounds.Height > 0)
@@ -1553,6 +1592,11 @@ public partial class EngineViewport3D : UserControl
     public void EndRuntimePreview()
     {
         if (!_runtimePreview) return;
+        _playWorld?.SceneSynchronizer.EndPlay();
+        _playWorld = null;
+        _playSequence = null;
+        _playEvents = null;
+        _playStepSeconds = null;
         StopPreviewFrameCapture();
         if (NativeEngineBridge.IsLoaded)
             NativeEngineBridge.PipelineSetEditorMode(true);

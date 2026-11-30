@@ -1,0 +1,156 @@
+{
+  "schema": 1,
+  "fixture": "g2",
+  "ticks": 120,
+  "logical_hz": 60,
+  "actor": "Guard",
+  "task": "patrol_quality",
+  "package_sha256": {
+    "scene.primalrun": "d23bfc671fe64b213e024261666d957b15427020ece7c98c3412528f48796bdf",
+    "g2_varied.lua": "50851df9486aa16c6faf4c3b58e9bbd47592cf45d827b10c51ca54f050620480",
+    "probe_player.lua": "629aa6a4df9d6c5a2f9a7d01a6e77d9bcad9000daa8768f6f425c80aabeff210"
+  },
+  "native_trace": [
+    {
+      "tick": 27,
+      "kind": "state_lua",
+      "detail": "entity=Guard|from=w1|to=w4"
+    },
+    {
+      "tick": 54,
+      "kind": "state_lua",
+      "detail": "entity=Guard|from=w4|to=w3"
+    },
+    {
+      "tick": 81,
+      "kind": "state_lua",
+      "detail": "entity=Guard|from=w3|to=w1"
+    },
+    {
+      "tick": 108,
+      "kind": "state_lua",
+      "detail": "entity=Guard|from=w1|to=w4"
+    }
+  ],
+  "post_tick_actor_changes": [
+    {
+      "tick": 1,
+      "value": {
+        "machine": "w1",
+        "task_state": "active",
+        "position": [
+          4.0,
+          0.0,
+          -4.0
+        ]
+      }
+    },
+    {
+      "tick": 27,
+      "value": {
+        "machine": "w4",
+        "task_state": "active",
+        "position": [
+          -4.0,
+          0.0,
+          4.0
+        ]
+      }
+    },
+    {
+      "tick": 54,
+      "value": {
+        "machine": "w3",
+        "task_state": "active",
+        "position": [
+          4.0,
+          0.0,
+          4.0
+        ]
+      }
+    },
+    {
+      "tick": 81,
+      "value": {
+        "machine": "w1",
+        "task_state": "active",
+        "position": [
+          -4.0,
+          0.0,
+          -4.0
+        ]
+      }
+    },
+    {
+      "tick": 108,
+      "value": {
+        "machine": "w4",
+        "task_state": "active",
+        "position": [
+          -4.0,
+          0.0,
+          4.0
+        ]
+      }
+    }
+  ],
+  "lua_late_update_property": "waypoint",
+  "lua_property_changes": [
+    {
+      "tick": 1,
+      "value": "w2"
+    },
+    {
+      "tick": 27,
+      "value": "w4"
+    },
+    {
+      "tick": 54,
+      "value": "w3"
+    },
+    {
+      "tick": 81,
+      "value": "w1"
+    },
+    {
+      "tick": 108,
+      "value": "w4"
+    }
+  ],
+  "lua_events": [
+    {
+      "tick": 60,
+      "actor": "Player",
+      "phase": "update_emit",
+      "name": "patrol.rounds",
+      "value": "1.0"
+    },
+    {
+      "tick": 60,
+      "actor": "Player",
+      "phase": "bus_observer",
+      "name": "patrol.rounds",
+      "value": "1.0"
+    },
+    {
+      "tick": 120,
+      "actor": "Player",
+      "phase": "update_emit",
+      "name": "patrol.rounds",
+      "value": "2.0"
+    },
+    {
+      "tick": 120,
+      "actor": "Player",
+      "phase": "bus_observer",
+      "name": "patrol.rounds",
+      "value": "2.0"
+    }
+  ],
+  "normalized_sha256": {
+    "steps": "3527f295b082fbabb6dd19fc7bf2b3b31d1cae226b44a4f042024dbe4b693054",
+    "events": "3a29aa1b24731be8a6108c8494133318eec39fd61ddfeab93e5a0d52639d4c30",
+    "presents": "81fa494053fd5fb0339a3a11e5f08581bbce9218e345983758b5f499a342297b",
+    "lua": "8b5b5c1fae0fa51b0fca667f425df501d36ec4fe54bf09c278863cbacdc5f778"
+  }
+}

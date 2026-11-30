@@ -343,12 +343,14 @@ public sealed class SequenceCommands
 
     [CliCommand("sequence.play",
         Description = "开始视口预览播放（DispatcherTimer @ 序列 fps 逐帧求值应用，相机 cut 自动切机位）。" +
-                      "已在播放时幂等返回。播到末帧自动停。",
+                      "已在播放时幂等返回。播到末帧自动停。surface Play 逐步驱动当前序列期间返回 NOT_READY，先 run.stop 再独立预览。",
         Example = "{}")]
     public object Play()
     {
         var doc = RequireOpenSequence();
         Playback.Start();
+        if (!Playback.IsRunning)
+            throw CliError.NotReady("当前序列正由运行时 Play 逐步驱动", "先 run.stop 退出运行时，再启动序列预览播放");
         return new { playing = true, fps = doc.Fps };
     }
 
@@ -480,7 +482,7 @@ public sealed class SequenceCommands
         public void Start()
         {
             var doc = SequenceEditorState.Current;
-            if (doc == null || _timer != null) return; // 幂等
+            if (doc == null || _timer != null || EditorServices.WorldEditor?.SceneSynchronizer.IsPlaying == true) return;
             if (SequenceEditorState.CurrentFrame >= doc.DurationFrames - 1)
                 SequenceEditorState.SetFrame(0);
             if (EditorServices.WorldEditor is { } world) ApplyCurrent(world, doc);

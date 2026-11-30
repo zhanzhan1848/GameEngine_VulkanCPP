@@ -394,6 +394,7 @@ GameEngine_VulkanCPP_Debug/
 *.ir
 *.model
 *.csv
+!/Testing/Baselines/runtime-clock-s0/*.steps.csv
 *.texture
 # EngineTest/assets/ holds heavy binaries (models, textures) that shouldn't be
 # tracked. Use contents-list pattern (assets/*) not dir pattern (assets/) so

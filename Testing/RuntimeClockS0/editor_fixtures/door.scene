@@ -1,0 +1,263 @@
+{
+  "SchemaVersion": 2,
+  "$id": "b8c4a02a-d08a-52ee-927c-c9a6e189d64c",
+  "Name": "Door",
+  "Entities": [
+    {
+      "IsEnabled": true,
+      "ParentEntityGuid": null,
+      "Components": [
+        {
+          "$type": "transform",
+          "Data": {
+            "PositionX": 10.0,
+            "PositionY": 0.5,
+            "PositionZ": 0.0,
+            "RotationX": 0.0,
+            "RotationY": 0.0,
+            "RotationZ": 0.0,
+            "ScaleX": 0.2,
+            "ScaleY": 0.2,
+            "ScaleZ": 0.2,
+            "IsEnabled": true
+          }
+        },
+        {
+          "$type": "meshRenderer",
+          "Data": {
+            "BuiltinMesh": 2,
+            "IsEnabled": true
+          }
+        },
+        {
+          "$type": "scriptLua",
+          "Data": {
+            "ScriptAssetGuid": "30de8a94-75b8-5779-a46b-04e4342e4086",
+            "ScriptName": "mover_probe.lua",
+            "Parameters": {},
+            "IsEnabled": true
+          }
+        }
+      ],
+      "Name": "Player",
+      "EntityGuid": "35d17f93-476b-5f5f-8f87-fd42c59464fe"
+    },
+    {
+      "IsEnabled": true,
+      "ParentEntityGuid": null,
+      "Components": [
+        {
+          "$type": "transform",
+          "Data": {
+            "PositionX": 0.0,
+            "PositionY": 0.25,
+            "PositionZ": 0.0,
+            "RotationX": 0.0,
+            "RotationY": 0.0,
+            "RotationZ": 0.0,
+            "ScaleX": 0.3,
+            "ScaleY": 0.5,
+            "ScaleZ": 0.3,
+            "IsEnabled": true
+          }
+        },
+        {
+          "$type": "meshRenderer",
+          "Data": {
+            "BuiltinMesh": 2,
+            "IsEnabled": true
+          }
+        },
+        {
+          "$type": "gameplayRules",
+          "Data": {
+            "InitialState": "",
+            "States": [],
+            "Transitions": [],
+            "Triggers": [
+              {
+                "Mode": "refire",
+                "Event": "button.near",
+                "Predicate": {
+                  "Kind": "dist",
+                  "Op": "lt",
+                  "Value": 2.0,
+                  "EntityA": "self",
+                  "EntityB": "Player"
+                }
+              }
+            ],
+            "Tasks": [],
+            "IsEnabled": true
+          }
+        }
+      ],
+      "Name": "Button",
+      "EntityGuid": "cfc4d957-0fc8-54be-b9d6-3a1453433e6e"
+    },
+    {
+      "IsEnabled": true,
+      "ParentEntityGuid": null,
+      "Components": [
+        {
+          "$type": "transform",
+          "Data": {
+            "PositionX": 0.0,
+            "PositionY": 1.0,
+            "PositionZ": -2.0,
+            "RotationX": 0.0,
+            "RotationY": 0.0,
+            "RotationZ": 0.0,
+            "ScaleX": 1.0,
+            "ScaleY": 2.0,
+            "ScaleZ": 0.2,
+            "IsEnabled": true
+          }
+        },
+        {
+          "$type": "meshRenderer",
+          "Data": {
+            "BuiltinMesh": 2,
+            "IsEnabled": true
+          }
+        },
+        {
+          "$type": "scriptLua",
+          "Data": {
+            "ScriptAssetGuid": "7ea5290e-65d3-5e27-b3e7-9ea1a405c626",
+            "ScriptName": "door.lua",
+            "Parameters": {},
+            "IsEnabled": true
+          }
+        },
+        {
+          "$type": "gameplayRules",
+          "Data": {
+            "InitialState": "closed",
+            "States": [
+              "closed",
+              "open"
+            ],
+            "Transitions": [
+              {
+                "From": "closed",
+                "To": "open",
+                "Event": "door.opened",
+                "Manual": true,
+                "Guards": []
+              },
+              {
+                "From": "open",
+                "To": "closed",
+                "Event": "door.closed",
+                "Manual": false,
+                "Guards": [
+                  {
+                    "Kind": "dist",
+                    "Op": "gte",
+                    "Value": 5.0,
+                    "EntityA": "Player",
+                    "EntityB": "Button"
+                  }
+                ]
+              }
+            ],
+            "Triggers": [],
+            "Tasks": [
+              {
+                "Id": "open_door",
+                "Complete": [
+                  {
+                    "Kind": "prop",
+                    "Op": "gte",
+                    "Value": 1.0,
+                    "EntityA": "self",
+                    "Key": "opened"
+                  }
+                ],
+                "Fail": []
+              }
+            ],
+            "IsEnabled": true
+          }
+        }
+      ],
+      "Name": "Door",
+      "EntityGuid": "e25f2033-07eb-5795-b68e-c6482ba504c5"
+    },
+    {
+      "IsEnabled": true,
+      "ParentEntityGuid": null,
+      "Components": [
+        {
+          "$type": "transform",
+          "Data": {
+            "PositionX": 0.0,
+            "PositionY": 1.5,
+            "PositionZ": -7.0,
+            "RotationX": 0.0,
+            "RotationY": 0.0,
+            "RotationZ": 0.0,
+            "ScaleX": 1.0,
+            "ScaleY": 1.0,
+            "ScaleZ": 1.0,
+            "IsEnabled": true
+          }
+        },
+        {
+          "$type": "camera",
+          "Data": {
+            "Projection": 0,
+            "FieldOfViewDegrees": 60.0,
+            "NearPlane": 0.1,
+            "FarPlane": 100.0,
+            "IsEnabled": true
+          }
+        }
+      ],
+      "Name": "Cam",
+      "EntityGuid": "db38df2c-e444-5219-a821-382352142504"
+    },
+    {
+      "IsEnabled": true,
+      "ParentEntityGuid": null,
+      "Components": [
+        {
+          "$type": "transform",
+          "Data": {
+            "PositionX": 3.0,
+            "PositionY": 6.0,
+            "PositionZ": 2.0,
+            "RotationX": 0.0,
+            "RotationY": 0.0,
+            "RotationZ": 0.0,
+            "ScaleX": 1.0,
+            "ScaleY": 1.0,
+            "ScaleZ": 1.0,
+            "IsEnabled": true
+          }
+        },
+        {
+          "$type": "light",
+          "Data": {
+            "LightType": 0,
+            "Intensity": 20.0,
+            "ColorR": 1.0,
+            "ColorG": 1.0,
+            "ColorB": 1.0,
+            "Range": 30.0,
+            "UmbraAngle": 0.0,
+            "PenumbraAngle": 0.0,
+            "CastShadow": true,
+            "IsEnabled": true
+          }
+        }
+      ],
+      "Name": "Sun",
+      "EntityGuid": "26b767f3-fd37-5a02-881a-9f733b1b95de"
+    }
+  ],
+  "Environment": {
+    "MainCameraEntityGuid": "db38df2c-e444-5219-a821-382352142504"
+  }
+}

@@ -359,6 +359,7 @@ EDITOR_INTERFACE void ResizeRenderSurface(u32 id, u32 width, u32 height)
 #if defined(_MSC_VER) || defined(__clang__)
 #include "../Graphics/RHI/Core/RHIDevice.h"
 #include "DiagnosticsAPI.h"
+#include "EngineAPIInternal.h"
 
 using namespace primal;
 
@@ -426,6 +427,7 @@ EDITOR_INTERFACE u32 InitializeEngine(u32 rhiPlatform, u32 enableDebug)
 
 EDITOR_INTERFACE void ShutdownEngine()
 {
+    engine_dll::ReleaseDefaultMaterial();
 	// 先 graphics::shutdown() 释放 metal::core 对 _external_device 的 retain + 所有 Metal 资源
 	// 再 shutdown_rhi() 释放 rhi::MetalDevice 对 mtlDevice_ 的所有权
 #if defined(__clang__)

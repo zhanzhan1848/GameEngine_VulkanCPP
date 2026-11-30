@@ -677,7 +677,11 @@ bool GPUDrivenDrawPipeline::EditorBlitToLayer(rhi::ResourceHandle src, rhi::Rend
     device_->UpdateDescriptorSets(3, writes);
 
     rhi::CommandBufferHandle cbh = device_->CreateCommandBuffer(rhi::CommandQueueType::Graphics);
-    if (cbh == rhi::handles::INVALID_COMMAND_BUFFER) { device_->DestroyBuffer(scaleCB); return false; }
+    if (cbh == rhi::handles::INVALID_COMMAND_BUFFER) {
+        device_->DestroyDescriptorSet(ds);
+        device_->DestroyBuffer(scaleCB);
+        return false;
+    }
     rhi::RHICommandBuffer* cmd = rhi::GetCommandBuffer(cbh);
     bool ok = false;
     if (cmd && cmd->Initialize() && cmd->Begin()) {
@@ -706,8 +710,7 @@ bool GPUDrivenDrawPipeline::EditorBlitToLayer(rhi::ResourceHandle src, rhi::Rend
         cmd->End();
         rhi::QueueSubmitInfo submit{};
         submit.cmdBuffer = cbh;
-        device_->Submit(submit);
-        ok = true;
+        ok = device_->Submit(submit);
     }
     device_->DestroyCommandBuffer(cbh);
     device_->DestroyBuffer(scaleCB);
@@ -760,15 +763,7 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
     if (!EnsureEditorCopyPipeline()) return 0;
 
     // 层视图 + 渲染通道（每次注册各建一份，层数 ≤16）
-    rhi::TextureViewDesc viewDesc{};
-    viewDesc.texture = editor_albedo_array_;
-    viewDesc.viewType = rhi::TextureType::Texture2D;
-    viewDesc.format = rhi::DataFormat::RGBA8_UNorm;
-    viewDesc.mostDetailedMip = 0;
-    viewDesc.mipCount = 1;
-    viewDesc.firstArraySlice = layer;
-    viewDesc.arraySize = 1;
-    rhi::ResourceHandle albedoLayerView = device_->CreateTextureView(viewDesc);
+    rhi::ResourceHandle albedoLayerView = CreateEditorArrayLayerView(editor_albedo_array_, layer);
     if (albedoLayerView == rhi::handles::INVALID_RESOURCE) return 0;
 
     rhi::RenderPassDesc passDesc{};
@@ -784,8 +779,10 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
     passDesc.scissor.extent.x = kCanvas;
     passDesc.scissor.extent.y = kCanvas;
     rhi::RenderPassHandle copyPass = device_->CreateRenderPass(passDesc);
-    editor_copy_passes_.push_back(copyPass);
-    if (copyPass == rhi::handles::INVALID_RENDER_PASS) return 0;
+    if (copyPass == rhi::handles::INVALID_RENDER_PASS) {
+        device_->DestroyTexture(albedoLayerView);
+        return 0;
+    }
 
     // uv_scale = 源尺寸 / 画布尺寸（≤1；源小于画布时只占用左上区域，
     // 实体 uv 0..1 映射到该区域）
@@ -798,7 +795,14 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
     // 源纹理始终拉伸铺满整层（uv_scale=1）：层 = 该实体自己的纹理。
     // 之前用 src/canvas 缩放会让小纹理（如 1×1 白色回退）只占一层的一角，
     // 其余为 clear 黑色 → 对应实体在 albedo 里变黑。
-    if (!EditorBlitToLayer(albedo_tex, copyPass, 1.0f, 1.0f, albedoLayerView)) return 0;
+    const bool copied = EditorBlitToLayer(albedo_tex, copyPass, 1.0f, 1.0f, albedoLayerView);
+    // Only the array is sampled afterwards. Retire the one-shot pass and its
+    // attachment view, in order, once submitted commands have finished.
+    device_->DestroyRenderPass(copyPass);
+    device_->GetGarbageCollector().DeferredDestroy([device = device_, albedoLayerView]() {
+        device->DestroyTexture(albedoLayerView);
+    });
+    if (!copied) return 0;
 
     // [PassDebugView 排查] 回读 albedo 层 4×4 像素验证拷贝落地；写 /tmp 文件
     //（open 启动的 .app stderr 不落盘，CLI 日志环被刷屏）。

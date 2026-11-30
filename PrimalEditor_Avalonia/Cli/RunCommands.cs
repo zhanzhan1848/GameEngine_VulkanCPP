@@ -27,7 +27,8 @@ public sealed class RunCommands
                       "（width/height 像素，16..8192，默认 1280x720）；" +
                       "surface=不开外部进程，编辑器内嵌渲染表面直接跑 runtime 渲染路径" +
                       "（deferred/RenderGraph，受 RENDER 组合框 pass 开关控制），透过场景 Camera 实体取景，" +
-                      "场景无 Camera 实体返回 ENGINE_ERROR；再次 run.launch 幂等。" +
+                      "surface Play 执行场景 Lua 和玩法规则，每个逻辑步后求值已打开的序列。" +
+                      "场景无 Camera 实体或玩法规则装配失败返回 ENGINE_ERROR；再次 run.launch 幂等。" +
                       "record=true 时录制逐帧 PNG（frame_%04d.png）：window/fixed 由 player 进程内捕获" +
                       "（渲染帧与捕获帧 1:1，录满 recordFrames 自动退出，0=跟随窗口关闭）；" +
                       "surface 由编辑器侧逐帧捕获（PNG 编码含 GPU WaitIdle，捕获率低于帧率，立即返回）。" +
@@ -107,10 +108,17 @@ public sealed class RunCommands
     {
         var viewport = EditorServices.FindViewport()
             ?? throw CliError.NotReady("3D 视口尚未创建", "打开项目并等 WorldEditor 视图就绪后重试");
-        if (!viewport.BeginRuntimePreview(worldEditor))
-            throw new CliError(CliErrorCodes.EngineError,
-                "render-surface runtime 预览启动失败",
-                "场景需要至少一个 Camera 实体且已同步到引擎（entity.create kind=Camera）");
+        if (!viewport.IsRuntimePreview)
+        {
+            var trace = SurfacePlayTrace.FromEnvironment(viewport);
+            try
+            {
+                if (!viewport.BeginRuntimePreview(worldEditor, trace == null ? null : SurfacePlayTrace.StepSeconds))
+                    throw new CliError(CliErrorCodes.EngineError, "render-surface runtime 预览启动失败",
+                        "检查场景相机、Lua 和玩法规则的引擎日志");
+            }
+            catch { trace?.Dispose(); throw; }
+        }
 
         string? recordDir = null;
         var frames = Math.Clamp(recordFrames, 0, 100_000);
