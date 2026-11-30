@@ -177,7 +177,10 @@ foreach ($g in $groupList) {
 
 $meta = Get-Content (Join-Path $OutDir 'meta.txt') -Raw
 $envArgs = @()
-foreach ($g in $groupList) { $envArgs += @('--log', "$g=" + (Join-Path $OutDir "$g.log")) }
+foreach ($g in $groupList) {
+    $logPath = Join-Path $OutDir "$g.log"
+    $envArgs += @('--log', "$g=$logPath")
+}
 $python = Get-Command python -ErrorAction SilentlyContinue
 if (-not $python) { $python = Get-Command py -ErrorAction SilentlyContinue }
 if (-not $python) { Write-Host '::error::python not found on runner'; exit 1 }
