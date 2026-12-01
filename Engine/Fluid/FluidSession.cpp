@@ -1,4 +1,5 @@
 #include "FluidSession.h"
+#include "SmokeVolumePresets.h"
 #include "Fluid/LiquidDropImpact.h"
 #include "Fluid/OceanSurface.h"
 #include "Graphics/Fluid/FluidCompute.h"
@@ -196,6 +197,12 @@ bool ParseFluidSessionCase(const char* path, SessionConfig& config, std::string&
         if (!obstacle->is_bool()) { error = "obstacle must be boolean"; return false; }
         next.obstacle = obstacle->as_bool();
     }
+    if (const auto* style = root.find("smokeStyle")) {
+        if (!style->is_string() || !ParseSmokeVolumeStyle(style->as_string(), next.smokeStyle)) {
+            error = "smokeStyle must be mushroom, trail-burst or cluster-bloom";
+            return false;
+        }
+    }
     if (const auto* seed = root.find("smokeSeed")) {
         if (!seed->is_number() || !std::isfinite(seed->as_number()) || seed->as_number() < 0.0 ||
             seed->as_number() > double(std::numeric_limits<std::uint32_t>::max()) ||
@@ -276,7 +283,7 @@ bool FluidSession::Configure(const SessionConfig& config, bool initializePhysics
         }
         initialMassKg_ = gas_.total_mass_kg();
     } else if (config.preset == SessionPreset::explosion) {
-        SmokeVolumeField::Config smokeConfig;
+        auto smokeConfig = DesktopSmokeVolumeConfig(config.smokeStyle);
         smokeConfig.seed = config.smokeSeed;
         if (!smokeVolume_.Initialize(smokeConfig,error)) {
             Reset();

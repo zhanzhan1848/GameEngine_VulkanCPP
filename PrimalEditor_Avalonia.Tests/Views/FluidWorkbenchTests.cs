@@ -116,6 +116,42 @@ public sealed class FluidWorkbenchTests
     }
 
     [Fact]
+    public async Task ExplosionStyleUsesLegacyDefaultAndRoundTripsThroughTheWorkbench()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"primal-plume-{Guid.NewGuid():N}.fluid");
+        try
+        {
+            File.WriteAllText(path, """{"schemaVersion":1,"id":"smoke","preset":"explosion","fps":30}""");
+            using var session = HeadlessUnitTestSession.StartNew(typeof(DockHeadlessTestApp));
+            await session.Dispatch(() =>
+            {
+                var window = ShowWorkbench();
+                try
+                {
+                    window.LoadCaseFromPath(path);
+                    var style = RowControl<ComboBox>(window, "Explosion style");
+                    Assert.Equal("mushroom", style.SelectedItem);
+                    foreach (var name in new[] { "trail-burst", "cluster-bloom" })
+                    {
+                        style.SelectedItem = name;
+                        window.SaveCaseToPath(path);
+                        using var saved = JsonDocument.Parse(File.ReadAllText(path));
+                        Assert.Equal(name, saved.RootElement.GetProperty("smokeStyle").GetString());
+                        style.SelectedItem = "mushroom";
+                        window.LoadCaseFromPath(path);
+                        Assert.Equal(name, style.SelectedItem);
+                    }
+                    File.WriteAllText(path, """{"schemaVersion":1,"id":"bad","preset":"explosion","smokeStyle":"invalid"}""");
+                    Assert.Throws<InvalidDataException>(() => window.LoadCaseFromPath(path));
+                    Assert.Equal("cluster-bloom", style.SelectedItem);
+                }
+                finally { window.Close(); }
+            }, CancellationToken.None);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public async Task SavedCaseClosesAndReopensWithIdentityRelativeCacheFractionalFpsAndExtensionFields()
     {
         var root = Path.Combine(Path.GetTempPath(), $"primal-fluid-roundtrip-{Guid.NewGuid():N}");

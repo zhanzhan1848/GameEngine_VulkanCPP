@@ -38,6 +38,9 @@ public sealed partial class FluidWorkbenchWindow : Window
     private readonly TextBox _densityRatio = new() { Text = "0.5", Width = 72 };
     private readonly TextBox _smokeTimeScale = new() { Text = "1", Width = 72 };
     private readonly TextBox _waterTimeScale = new() { Text = "1", Width = 72 };
+    private static readonly string[] SmokeStyles = { "mushroom", "trail-burst", "cluster-bloom" };
+    private readonly ComboBox _smokeStyle = new() { ItemsSource = SmokeStyles, SelectedIndex = 0, MinWidth = 120 };
+    private StackPanel _smokeStyleRow = null!;
     private readonly TextBox _smokeExtinction = new() { Text = "22", Width = 72 };
     private readonly ComboBox _liquidLayout = new() { ItemsSource = new[] { "drop-impact", "block" }, MinWidth = 105 };
     private readonly TextBox _particleSpacing = new() { Width = 66 };
@@ -98,6 +101,8 @@ public sealed partial class FluidWorkbenchWindow : Window
             FontWeight = Avalonia.Media.FontWeight.SemiBold,
         });
         root.Children.Add(Row(Label("Preset"), _preset, Label("Solver"), _backend, Button("Reset", (_, _) => ResetCase())));
+        _smokeStyleRow = Row(Label("Explosion style"), _smokeStyle);
+        root.Children.Add(_smokeStyleRow);
         root.Children.Add(_presetDescription);
         root.Children.Add(Row(Label("Cache"), _cachePath, Button("Choose…", async (_, _) => await ChooseCacheAsync()), Button("Import file…", async (_, _) => await ImportFileAsync())));
         root.Children.Add(Row(Label("Frame"), _frame, Label("FPS"), _fps, Label("Up axis"), _upAxis, _obstacle));
@@ -161,6 +166,7 @@ public sealed partial class FluidWorkbenchWindow : Window
         Id = _caseId,
         SolverBackend = _backend.SelectedItem?.ToString() ?? "cpu",
         Preset = _preset.SelectedItem?.ToString() ?? "explosion",
+        SmokeStyle = _smokeStyle.SelectedItem as string ?? SmokeStyles[0],
         Fps = ParseFloat(_fps.Text, 30),
         Cache = _cachePath.Text?.Trim() ?? "",
         UpAxis = _upAxis.SelectedItem?.ToString() ?? "Y",
@@ -186,6 +192,7 @@ public sealed partial class FluidWorkbenchWindow : Window
         _caseTemplate = value;
         _backend.SelectedItem = value.SolverBackend;
         _preset.SelectedItem = value.Preset;
+        _smokeStyle.SelectedItem = value.SmokeStyle;
         _fps.Text = value.Fps.ToString("G", CultureInfo.InvariantCulture);
         _cachePath.Text = value.Cache;
         _upAxis.SelectedItem = value.UpAxis;
@@ -214,6 +221,7 @@ public sealed partial class FluidWorkbenchWindow : Window
             text.TextChanged += (_, _) => TrackConfigurationChange();
         _smokeTimeScale.TextChanged += (_, _) => UpdateActivePlayerRates();
         _waterTimeScale.TextChanged += (_, _) => UpdateActivePlayerRates();
+        _smokeStyle.SelectionChanged += (_, _) => { UpdatePresetControls(); TrackConfigurationChange(); };
         _liquidLayout.SelectionChanged += (_, _) => { UpdatePresetControls(); TrackConfigurationChange(); };
         _backend.SelectionChanged += (_, _) => TrackConfigurationChange();
         _preset.SelectionChanged += (_, _) => { UpdatePresetControls(); TrackConfigurationChange(); };
@@ -229,7 +237,12 @@ public sealed partial class FluidWorkbenchWindow : Window
         var preset = _preset.SelectedItem as string;
         _presetDescription.Text = preset switch
         {
-            "explosion" => "Play in engine to follow the rising smoke column and rolling cap. Run frame shows a density slice.",
+            "explosion" => (_smokeStyle.SelectedItem as string) switch
+            {
+                "trail-burst" => "Smoke trails fan out before a central plume blooms.",
+                "cluster-bloom" => "Offset puffs bloom in sequence and rise together.",
+                _ => "A smoke column rises and rolls outward into a mushroom cap."
+            },
             "pour" => "Liquid release · Play in engine to see the reconstructed surface. Bake frame can export its triangle mesh.",
             "smoke" => "Particle smoke reference · Choose explosion for the 3D density-field example.",
             _ => null
@@ -245,6 +258,7 @@ public sealed partial class FluidWorkbenchWindow : Window
         _densityRatio.IsEnabled = preset == "float";
         _flow.IsEnabled = preset == "ocean";
         _smokeExtinction.IsEnabled = preset is "smoke" or "explosion";
+        _smokeStyleRow.IsVisible = preset == "explosion";
         _waterControls.IsVisible = preset == "pour";
         _liquidBlockSize.IsEnabled = preset == "pour" && _liquidLayout.SelectedItem as string == "block";
     }
@@ -344,6 +358,8 @@ public sealed partial class FluidWorkbenchWindow : Window
         if (string.IsNullOrWhiteSpace(value.Id)) value.Id = Guid.NewGuid().ToString("N");
         if (value.SolverBackend is not ("cpu" or "gpu") || value.Preset is not ("smoke" or "explosion" or "pour" or "float" or "ocean" or "points" or "grid"))
             throw new InvalidDataException("Unknown preset or solver backend.");
+        if (!SmokeStyles.Contains(value.SmokeStyle, StringComparer.Ordinal))
+            throw new InvalidDataException("Unknown explosion style.");
         if (!string.IsNullOrWhiteSpace(value.Cache) && !Path.IsPathRooted(value.Cache))
             value.Cache = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(fullPath)!, value.Cache));
         RecordUndo();
@@ -874,6 +890,7 @@ public sealed partial class FluidWorkbenchWindow : Window
         public float LiquidSurfaceCellSizeMeters { get; set; } = 0.04f;
         public float LiquidSurfaceSupportRadiusMeters { get; set; } = 0.14f;
         public float LiquidSurfaceIsoValue { get; set; } = 0.65f;
+        public string SmokeStyle { get; set; } = "mushroom";
         public float SmokeExtinctionM2PerKg { get; set; } = 8;
         public float SmokeTimeScale { get; set; } = 1;
         public float WaterTimeScale { get; set; } = 1;

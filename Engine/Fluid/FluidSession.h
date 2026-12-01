@@ -46,6 +46,7 @@ struct SessionConfig {
     float liquidImpactSpeedMetersPerSecond{1.2f};
     LiquidSurfaceMeshConfig liquidSurfaceMesh{};
     std::string solverBackend{"cpu"};
+    SmokeVolumeField::Style smokeStyle{SmokeVolumeField::Style::Mushroom};
 };
 
 struct SessionSnapshot {
