@@ -69,11 +69,17 @@ try {
     await until(() => evaluate("document.querySelector('#frame')?.contentDocument?.querySelector('[data-case]') != null"), '流体模拟 tab');
     const inside = script => evaluate("(() => { const doc = document.querySelector('#frame').contentDocument; " + script + " })()");
     const time = () => inside("return parseFloat(doc.querySelector('#time').textContent)");
-    for (let i = 0; i < 3; ++i) {
+    const cases = [
+        ['water', 0.28], ['explosion', 2.25], ['floating-sphere', 2.0],
+        ['fountain', 1.3], ['ocean', 1.0], ['dam-break', 0.53]
+    ];
+    assert.equal(await inside("return doc.querySelectorAll('button[data-case]').length"), cases.length);
+    for (const [i, [name, sampleTime]] of cases.entries()) {
         await inside("doc.querySelector('button[data-case=\"" + i + "\"]').click()");
         await until(() => inside("if(doc.body.dataset.state==='error') throw Error(doc.querySelector('#message').textContent); return doc.body.dataset.state==='ready' && doc.body.dataset.case==='" + i + "'"), 'case ' + i);
-        await until(async () => (await time()) >= [0.28, 2.25, 2.0][i], 'native steps for case ' + i, 90000);
+        await until(async () => (await time()) >= sampleTime, 'native steps for case ' + i, 90000);
         assert.ok(await inside("return !!doc.querySelector('canvas').getContext('webgl2')"));
+        assert.equal(await inside("return doc.querySelector('#speed').value"), '1');
         if (i === 1) {
             assert.match(await inside("return doc.querySelector('#grid').textContent"), /\d+/);
         } else {
@@ -91,14 +97,14 @@ try {
         await delay(250);
         assert.equal(await time(), paused, 'the displayed simulation clock must stop');
         const shot = await command('Page.captureScreenshot', {format: 'png'});
-        await writeFile(join(screenshots, ['water','explosion','floating-sphere'][i] + '.png'), Buffer.from(shot.data, 'base64'));
+        await writeFile(join(screenshots, name + '.png'), Buffer.from(shot.data, 'base64'));
         if (i < 2) {
             const media = await inside("return doc.querySelector('#recording').href");
             assert.equal((await fetch(media, {method:'HEAD'})).status, 200);
         }
         await inside("doc.querySelector('#restart').click()");
         await until(async () => (await time()) < paused, 'restart case ' + i);
-        console.log('Verified interactive case', i, 'at', paused, 's');
+        console.log('Verified interactive case', name, 'at', paused, 's');
     }
 } finally {
     socket?.close();

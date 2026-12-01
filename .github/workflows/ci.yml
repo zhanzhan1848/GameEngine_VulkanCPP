@@ -859,7 +859,7 @@ jobs:
           du -sh deploy/
           ls -la deploy/
 
-      - name: Exercise the three fluid examples in headless Chrome
+      - name: Exercise all fluid examples in headless Chrome
         run: |
           python3 -m http.server 8765 --bind 127.0.0.1 --directory deploy > fluid-http.log 2>&1 &
           server=$!
