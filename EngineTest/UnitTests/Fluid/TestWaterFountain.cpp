@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "Engine/Fluid/WaterFountain.h"
+#include "Engine/Fluid/FluidReferenceQuality.h"
 
 #include <algorithm>
 #include <cassert>
@@ -124,10 +125,10 @@ void test_spacing_and_nozzle_boundary_configuration() {
     assert(fountain.step_index()==0 && fountain.emitted_count()==0);
     assert(fountain.Advance(1.0/240.0,error));
     assert(fountain.step_index()==0 && fountain.emitted_count()==0);
-    assert(fountain.Advance(1.0/240.0,error));
-    assert(fountain.step_index()==1 && fountain.emitted_count()==1);
+    for(int step=0;step<24;++step) assert(fountain.AdvanceFixedStep(error));
+    assert(fountain.step_index()==24 && fountain.emitted_count()==1);
     assert(fountain.Advance(1.0/60.0,error));
-    assert(fountain.step_index()==3 && fountain.emitted_count()==3);
+    assert(fountain.step_index()==26 && fountain.emitted_count()==1);
 
     LiquidSolver solver;
     LiquidConfig liquid;
@@ -143,11 +144,39 @@ void test_spacing_and_nozzle_boundary_configuration() {
     assert(solver.particles()[0].position==before.position);
 }
 
+void test_high_resolution_preserves_fountain_discharge() {
+    const auto quality=WaterFountainReferenceResolution(FluidReferenceQuality::High);
+    WaterFountain fountain;
+    WaterFountainConfig config;
+    config.particleSpacingMeters=quality.particleSpacingMeters;
+    std::string error;
+    assert(fountain.Configure(config,error));
+    for(int step=0;step<120;++step) assert(fountain.AdvanceFixedStep(error));
+    const double referenceDischarge=120.0*1000.0*0.07*0.07*0.07;
+    const double actualDischarge=fountain.emitted_count()*
+        fountain.particles().back().massKg;
+    assert(std::abs(actualDischarge/referenceDischarge-1.0)<0.005);
+    assert(fountain.emission_capacity()>246);
+
+    const auto standard=WaterFountainReferenceResolution(FluidReferenceQuality::Standard);
+    WaterFountain standardFountain;
+    WaterFountainConfig standardConfig;
+    standardConfig.particleSpacingMeters=standard.particleSpacingMeters;
+    assert(standardFountain.Configure(standardConfig,error));
+    for(int step=0;step<120;++step) assert(standardFountain.AdvanceFixedStep(error));
+    LiquidSurfaceMeshData standardMesh,highMesh;
+    assert(standardFountain.BuildSurface(standard.surfaceMesh,standardMesh,error));
+    assert(fountain.BuildSurface(quality.surfaceMesh,highMesh,error));
+    assert(highMesh.vertices.size()>standardMesh.vertices.size());
+    assert(highMesh.indices.size()>standardMesh.indices.size());
+}
+
 } // namespace
 
 int main() {
     test_continuous_bounded_jet_and_recycling();
     test_spacing_and_nozzle_boundary_configuration();
+    test_high_resolution_preserves_fountain_discharge();
     std::puts("Water fountain native checks passed");
     return 0;
 }

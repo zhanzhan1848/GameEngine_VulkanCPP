@@ -8,6 +8,7 @@ namespace primal::fluid {
 namespace {
 
 constexpr double kMaximumAdvanceSeconds = 0.25;
+constexpr float kReferenceParticleSpacingMeters = 0.07f;
 bool finite(float value) { return std::isfinite(value); }
 
 } // namespace
@@ -66,7 +67,10 @@ bool WaterFountain::Configure(const WaterFountainConfig& requested, std::string&
         error = "Could not seed the fountain pool";
         return false;
     }
-    const double capacity = std::ceil(double(requested.particleLifetimeSeconds) / FixedTimeStepSeconds());
+    const double rateScale = std::pow(double(kReferenceParticleSpacingMeters) /
+                                      requested.particleSpacingMeters, 3.0);
+    const double emissionRate = rateScale / FixedTimeStepSeconds();
+    const double capacity = std::ceil(double(requested.particleLifetimeSeconds) * emissionRate);
     if (!std::isfinite(capacity) || capacity <= 0.0 ||
         capacity > double(std::numeric_limits<std::size_t>::max())) {
         error = "Invalid fountain recirculation capacity";
@@ -78,6 +82,7 @@ bool WaterFountain::Configure(const WaterFountainConfig& requested, std::string&
     particleMassKg_ = particleMass;
     poolParticleCount_ = pool.size();
     emissionCapacity_ = static_cast<std::size_t>(capacity);
+    emissionRateScale_ = rateScale;
     configured_ = true;
     error.clear();
     return true;
@@ -131,7 +136,11 @@ bool WaterFountain::AdvanceFixedStep(std::string& error) {
     }
     timeSeconds_ += FixedTimeStepSeconds();
     ++stepIndex_;
-    if (!EmitParticle(error)) return false;
+    emissionAccumulator_ += emissionRateScale_;
+    while (emissionAccumulator_ + 1.0e-10 >= 1.0) {
+        if (!EmitParticle(error)) return false;
+        emissionAccumulator_ -= 1.0;
+    }
     error.clear();
     return true;
 }
@@ -165,6 +174,8 @@ void WaterFountain::Reset() {
     emissionCapacity_ = 0;
     timeSeconds_ = 0.0;
     advanceAccumulatorSeconds_ = 0.0;
+    emissionAccumulator_ = 0.0;
+    emissionRateScale_ = 1.0;
     stepIndex_ = 0;
     emittedCount_ = 0;
     particleMassKg_ = 0.0f;

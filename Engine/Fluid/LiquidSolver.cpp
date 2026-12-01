@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <map>
+#include <unordered_map>
 #include <utility>
 
 namespace primal::fluid {
@@ -186,11 +186,34 @@ Vec3 spiky_gradient(const Vec3& difference, float distance, float radius) {
 
 struct NeighborCell {
     std::int64_t x{0}, y{0}, z{0};
-    bool operator<(const NeighborCell& rhs) const {
-        if (z != rhs.z) return z < rhs.z;
-        if (y != rhs.y) return y < rhs.y;
-        return x < rhs.x;
+    bool operator==(const NeighborCell&) const = default;
+};
+
+struct NeighborCellHash {
+    std::size_t operator()(const NeighborCell& cell) const noexcept {
+        const auto mix = [](std::uint64_t value) {
+            value ^= value >> 30;
+            value *= 0xbf58476d1ce4e5b9ull;
+            value ^= value >> 27;
+            value *= 0x94d049bb133111ebull;
+            return value ^ (value >> 31);
+        };
+        const std::uint64_t x = mix(static_cast<std::uint64_t>(cell.x));
+        const std::uint64_t y = mix(static_cast<std::uint64_t>(cell.y));
+        const std::uint64_t z = mix(static_cast<std::uint64_t>(cell.z));
+        return static_cast<std::size_t>(x ^ (y + 0x9e3779b97f4a7c15ull +
+                                              (x << 6) + (x >> 2)) ^
+                                        (z + 0x517cc1b727220a95ull +
+                                              (y << 6) + (y >> 2)));
     }
+};
+
+struct NeighborWorkspace {
+    std::vector<NeighborCell> particleCells;
+    std::vector<std::uint32_t> cellCounts;
+    std::vector<std::uint32_t> cellOffsets;
+    std::vector<std::uint32_t> cellWriteHeads;
+    std::vector<std::uint32_t> particleIndices;
 };
 
 NeighborCell neighbor_cell(const Vec3& position, float cellWidth) {
@@ -203,7 +226,8 @@ NeighborCell neighbor_cell(const Vec3& position, float cellWidth) {
 // accumulation order. The compact kernels return exactly zero outside this
 // support; spatial cells only skip those zero-contribution pairs.
 void build_neighbors(const std::vector<Vec3>& positions, float radius,
-                     std::vector<std::vector<std::uint32_t>>& neighbors) {
+                     std::vector<std::vector<std::uint32_t>>& neighbors,
+                     NeighborWorkspace& workspace) {
     const std::size_t count = positions.size();
     if (neighbors.size() != count) neighbors.resize(count);
     for (auto& list : neighbors) list.clear();
@@ -216,12 +240,86 @@ void build_neighbors(const std::vector<Vec3>& positions, float radius,
         return;
     }
 
-    std::map<NeighborCell, std::vector<std::uint32_t>> cells;
+    workspace.particleCells.resize(count);
+    NeighborCell minimum = neighbor_cell(positions[0], radius);
+    NeighborCell maximum = minimum;
+    for (std::size_t i = 0; i < count; ++i) {
+        const NeighborCell cell = neighbor_cell(positions[i], radius);
+        workspace.particleCells[i] = cell;
+        minimum.x = std::min(minimum.x, cell.x);
+        minimum.y = std::min(minimum.y, cell.y);
+        minimum.z = std::min(minimum.z, cell.z);
+        maximum.x = std::max(maximum.x, cell.x);
+        maximum.y = std::max(maximum.y, cell.y);
+        maximum.z = std::max(maximum.z, cell.z);
+    }
+
+    // Bounded water bodies occupy a compact area. Counting into flat cells
+    // avoids hashing 27 neighboring cells for every particle while preserving
+    // ascending particle IDs within each cell. Very sparse or unbounded scenes
+    // retain the hash-grid fallback to avoid memory proportional to empty space.
+    const std::int64_t originX = minimum.x - 1;
+    const std::int64_t originY = minimum.y - 1;
+    const std::int64_t originZ = minimum.z - 1;
+    const std::size_t spanX = static_cast<std::size_t>(maximum.x - minimum.x + 3);
+    const std::size_t spanY = static_cast<std::size_t>(maximum.y - minimum.y + 3);
+    const std::size_t spanZ = static_cast<std::size_t>(maximum.z - minimum.z + 3);
+    constexpr std::size_t kMaxDenseCells = 1u << 20;
+    const std::size_t maxAffordableCells = count * 16u + 4096u;
+    const bool multiplicationSafe = spanX <= kMaxDenseCells / spanY &&
+                                    spanX * spanY <= kMaxDenseCells / spanZ;
+    const std::size_t denseCellCount = multiplicationSafe ? spanX * spanY * spanZ : 0;
+    const bool useDenseGrid = multiplicationSafe && denseCellCount <= maxAffordableCells;
+
+    if (useDenseGrid) {
+        const auto cell_index = [=](std::int64_t x, std::int64_t y, std::int64_t z) {
+            const std::size_t ix = static_cast<std::size_t>(x - originX);
+            const std::size_t iy = static_cast<std::size_t>(y - originY);
+            const std::size_t iz = static_cast<std::size_t>(z - originZ);
+            return (iy * spanZ + iz) * spanX + ix;
+        };
+        workspace.cellCounts.assign(denseCellCount, 0);
+        for (const NeighborCell& cell : workspace.particleCells)
+            ++workspace.cellCounts[cell_index(cell.x, cell.y, cell.z)];
+
+        workspace.cellOffsets.resize(denseCellCount + 1);
+        workspace.cellOffsets[0] = 0;
+        for (std::size_t i = 0; i < denseCellCount; ++i)
+            workspace.cellOffsets[i + 1] = workspace.cellOffsets[i] + workspace.cellCounts[i];
+        workspace.cellWriteHeads.assign(workspace.cellOffsets.begin(),
+                                         workspace.cellOffsets.end() - 1);
+        workspace.particleIndices.resize(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const NeighborCell& cell = workspace.particleCells[i];
+            workspace.particleIndices[workspace.cellWriteHeads[cell_index(cell.x, cell.y, cell.z)]++] = i;
+        }
+
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const NeighborCell& center = workspace.particleCells[i];
+            auto& result = neighbors[i];
+            for (std::int64_t z = center.z - 1; z <= center.z + 1; ++z) {
+                for (std::int64_t y = center.y - 1; y <= center.y + 1; ++y) {
+                    for (std::int64_t x = center.x - 1; x <= center.x + 1; ++x) {
+                        const std::size_t cell = cell_index(x, y, z);
+                        result.insert(result.end(),
+                            workspace.particleIndices.begin() + workspace.cellOffsets[cell],
+                            workspace.particleIndices.begin() + workspace.cellOffsets[cell + 1]);
+                    }
+                }
+            }
+            std::sort(result.begin(), result.end());
+            result.erase(std::remove(result.begin(), result.end(), i), result.end());
+        }
+        return;
+    }
+
+    std::unordered_map<NeighborCell, std::vector<std::uint32_t>, NeighborCellHash> cells;
+    cells.reserve(count * 2);
     for (std::uint32_t i = 0; i < count; ++i)
-        cells[neighbor_cell(positions[i], radius)].push_back(i);
+        cells[workspace.particleCells[i]].push_back(i);
 
     for (std::uint32_t i = 0; i < count; ++i) {
-        const NeighborCell center = neighbor_cell(positions[i], radius);
+        const NeighborCell center = workspace.particleCells[i];
         auto& result = neighbors[i];
         for (std::int64_t z = center.z - 1; z <= center.z + 1; ++z) {
             for (std::int64_t y = center.y - 1; y <= center.y + 1; ++y) {
@@ -343,6 +441,7 @@ bool LiquidSolver::Step(float deltaSeconds) {
     std::vector<float> lambda(count, 0.0f);
     std::vector<Vec3> correction(count);
     std::vector<std::vector<std::uint32_t>> neighbors;
+    NeighborWorkspace neighborWorkspace;
 
     for (std::size_t i = 0; i < count; ++i) {
         previous[i] = original[i].position;
@@ -356,7 +455,7 @@ bool LiquidSolver::Step(float deltaSeconds) {
     const float poly6Self = poly6(0.0f, h);
     const float epsilon = 1.0e-6f;
     for (std::uint32_t iteration = 0; iteration < config_.solverIterations; ++iteration) {
-        build_neighbors(predicted, h, neighbors);
+        build_neighbors(predicted, h, neighbors, neighborWorkspace);
         parallel_for(count, [&](std::size_t i) {
             float sum = original[i].massKg * poly6Self;
             for (const std::uint32_t j : neighbors[i]) {
@@ -422,7 +521,7 @@ bool LiquidSolver::Step(float deltaSeconds) {
         }
     }
 
-    build_neighbors(predicted, h, neighbors);
+    build_neighbors(predicted, h, neighbors, neighborWorkspace);
     parallel_for(count, [&](std::size_t i) {
         float sum = original[i].massKg * poly6Self;
         for (const std::uint32_t j : neighbors[i]) {

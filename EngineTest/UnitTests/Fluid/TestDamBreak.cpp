@@ -45,4 +45,15 @@ int main() {
     assert(std::abs(liquid.total_mass_kg() - mass) < 0.001f);
     assert(InitializeDamBreak(liquid));
     assert(measure(liquid.particles()).front == initial.front);
+
+    LiquidSolver highResolution;
+    assert(InitializeDamBreak(highResolution,0.07f));
+    assert(highResolution.particles().size() > liquid.particles().size());
+    assert(std::abs(highResolution.total_mass_kg()-mass) < 0.01f);
+    const auto highInitial=measure(highResolution.particles());
+    for (int step=0;step<96;++step) assert(highResolution.Step(1.0f/120.0f));
+    const auto highReleased=measure(highResolution.particles());
+    assert(highInitial.top > 0.85f && highReleased.front > 0.0f);
+    assert(highReleased.meanX > highInitial.meanX+0.25f);
+    assert(std::abs(highResolution.total_mass_kg()-mass) < 0.01f);
 }

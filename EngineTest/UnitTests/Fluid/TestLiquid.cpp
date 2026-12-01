@@ -266,6 +266,24 @@ bool test_parallel_and_serial_order_match() {
     return same_particles(parallel.particles(), serial.particles());
 }
 
+bool test_sparse_neighbor_grid_fallback() {
+    LiquidConfig config;
+    config.bounds = {{-500.0f, -500.0f, -500.0f}, {500.0f, 500.0f, 500.0f}};
+    config.smoothingRadiusMeters = 0.1f;
+    config.particleRadiusMeters = 0.01f;
+    config.maximumStepSeconds = 1.0f / 120.0f;
+    config.gravityMetersPerSecond2 = {0.0f, 0.0f, 0.0f};
+    std::vector<Particle> particles;
+    for (int y = 0; y < 4; ++y) for (int z = 0; z < 4; ++z) for (int x = 0; x < 4; ++x)
+        particles.push_back({{-400.0f + x * 200.0f, -400.0f + y * 200.0f,
+                              -400.0f + z * 200.0f}, {}, 0.001f});
+    LiquidSolver solver;
+    if (!solver.Configure(config) || !solver.AddParticles(particles) ||
+        !solver.Step(config.maximumStepSeconds) || solver.particles().size() != particles.size())
+        return false;
+    return same_particles(particles, solver.particles());
+}
+
 } // namespace
 
 int main() {
@@ -277,11 +295,12 @@ int main() {
     const bool constraints = test_wall_and_sphere_constraints_are_atomic();
     const bool extreme = test_three_axis_invalid_and_extreme_inputs();
     const bool parallel = test_parallel_and_serial_order_match();
-    std::printf("F3 liquid CPU: conservation/replay=%s rollback=%s free-fall/contact=%s buoyancy=%s reset=%s constraints=%s extremes=%s parallel=%s\n",
+    const bool sparse = test_sparse_neighbor_grid_fallback();
+    std::printf("F3 liquid CPU: conservation/replay=%s rollback=%s free-fall/contact=%s buoyancy=%s reset=%s constraints=%s extremes=%s parallel=%s sparse=%s\n",
                 conservation ? "PASS" : "FAIL", rollback ? "PASS" : "FAIL",
                 freeFall ? "PASS" : "FAIL",
                 buoyancy ? "PASS" : "FAIL", reset ? "PASS" : "FAIL",
                 constraints ? "PASS" : "FAIL", extreme ? "PASS" : "FAIL",
-                parallel ? "PASS" : "FAIL");
-    return conservation && rollback && freeFall && buoyancy && reset && constraints && extreme && parallel ? 0 : 1;
+                parallel ? "PASS" : "FAIL", sparse ? "PASS" : "FAIL");
+    return conservation && rollback && freeFall && buoyancy && reset && constraints && extreme && parallel && sparse ? 0 : 1;
 }

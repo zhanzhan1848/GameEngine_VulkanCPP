@@ -57,6 +57,8 @@ private:
     std::size_t emissionCapacity_{};
     double timeSeconds_{};
     double advanceAccumulatorSeconds_{};
+    double emissionAccumulator_{};
+    double emissionRateScale_{1.0};
     std::uint64_t stepIndex_{};
     std::uint64_t emittedCount_{};
     float particleMassKg_{};
