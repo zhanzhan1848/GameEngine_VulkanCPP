@@ -35,6 +35,11 @@
         <button type="button" id="restart" disabled>重新开始</button>
         <button type="button" id="push" class="impulse" hidden disabled>向下推球</button>
       </div>
+      <label class="speed">模拟精度
+        <select id="quality" title="切换精度会重新开始当前示例">
+          <option value="high" selected>高精度</option><option value="standard">标准</option>
+        </select>
+      </label>
       <label class="speed">模拟速度
         <select id="speed" disabled>
           <option value="0.25">0.25×</option><option value="0.5">0.5×</option>
@@ -45,6 +50,7 @@
     </section>
     <dl class="metrics" aria-label="原生求解器数据">
       <div><dt>模拟时间</dt><dd><output id="time">—</output> <small>s</small></dd></div>
+      <div hidden><dt>水粒子数</dt><dd id="particles">—</dd></div>
       <div class="mesh-metric"><dt>表面三角形</dt><dd id="triangles">—</dd></div>
       <div class="smoke-metric" hidden><dt>烟场网格</dt><dd id="grid">—</dd></div>
       <div class="ball-metric" hidden><dt>水对球的竖直力</dt><dd><output id="lift">—</output> <small>N</small></dd></div>

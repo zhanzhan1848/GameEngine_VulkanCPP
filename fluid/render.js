@@ -186,10 +186,13 @@ uniform bool isSmoke;
 uniform sampler3D volume,material;
 uniform bool hasMaterial;
 uniform float extinction;
+uniform bool highQuality,manualMaterialFilter;
+uniform ivec3 volumeDimensions;
+uniform vec3 volumeCellSize, smokeLow, smokeHigh;
 const vec3 low=vec3(-2.7,-.45,-2.7), span=vec3(5.4,8.4,5.4);
 vec2 intersectBox(vec3 o,vec3 d) {
     vec3 inv=1./(d+vec3(1.e-7));
-    vec3 a=(low-o)*inv,b=(low+span-o)*inv;
+    vec3 a=(smokeLow-o)*inv,b=(smokeHigh-o)*inv;
     return vec2(max(max(min(a.x,b.x),min(a.y,b.y)),min(a.z,b.z)),
                 min(min(max(a.x,b.x),max(a.y,b.y)),max(a.z,b.z)));
 }
@@ -206,11 +209,28 @@ float noise3(vec3 p) {
     float e=mix(hash(i+vec3(0,1,1)),hash(i+vec3(1)),w.x);
     return mix(mix(a,b,w.y),mix(c,e,w.y),w.z);
 }
+vec3 sampleMaterial(vec3 uv) {
+    if(!manualMaterialFilter) return texture(material,uv).xyz;
+    vec3 p=uv*vec3(volumeDimensions)-.5, base=floor(p), f=fract(p);
+    ivec3 lo=ivec3(base), hi=lo+ivec3(1), last=volumeDimensions-ivec3(1);
+    vec3 c000=texelFetch(material,clamp(ivec3(lo.x,lo.y,lo.z),ivec3(0),last),0).xyz;
+    vec3 c100=texelFetch(material,clamp(ivec3(hi.x,lo.y,lo.z),ivec3(0),last),0).xyz;
+    vec3 c010=texelFetch(material,clamp(ivec3(lo.x,hi.y,lo.z),ivec3(0),last),0).xyz;
+    vec3 c110=texelFetch(material,clamp(ivec3(hi.x,hi.y,lo.z),ivec3(0),last),0).xyz;
+    vec3 c001=texelFetch(material,clamp(ivec3(lo.x,lo.y,hi.z),ivec3(0),last),0).xyz;
+    vec3 c101=texelFetch(material,clamp(ivec3(hi.x,lo.y,hi.z),ivec3(0),last),0).xyz;
+    vec3 c011=texelFetch(material,clamp(ivec3(lo.x,hi.y,hi.z),ivec3(0),last),0).xyz;
+    vec3 c111=texelFetch(material,clamp(ivec3(hi.x,hi.y,hi.z),ivec3(0),last),0).xyz;
+    return mix(mix(mix(c000,c100,f.x),mix(c010,c110,f.x),f.y),
+               mix(mix(c001,c101,f.x),mix(c011,c111,f.x),f.y),f.z);
+}
 float smokeShadow(vec3 p) {
     float rayLength=intersectBox(p,sun).y;
     float depth=0.;
-    for(int k=0;k<7;k++){
-        float a=float(k)/7., b=float(k+1)/7.;
+    int sampleCount=highQuality?16:7;
+    for(int k=0;k<16;k++){
+        if(k>=sampleCount)break;
+        float a=float(k)/float(sampleCount), b=float(k+1)/float(sampleCount);
         float s=.5*(a*a+b*b)*rayLength;
         depth+=texture(volume,(p+sun*s-low)/span).r*(b*b-a*a)*rayLength*extinction;
     }
@@ -233,20 +253,31 @@ void main(){
         vec2 interval=intersectBox(eye,d);
         float start=max(0.,interval.x), end=min(interval.y,opaque);
         if(end>start){
-            float stepSize=(end-start)/88., trans=1.;
+            float cell=min(volumeCellSize.x,min(volumeCellSize.y,volumeCellSize.z));
+            float targetStep=cell*(highQuality?.62:1.0);
+            float sampleCount=clamp(ceil((end-start)/targetStep),1.,highQuality?208.:96.);
+            float stepSize=(end-start)/sampleCount, trans=1.;
             vec3 lum=vec3(0.);
             // Use fixed screen jitter. The density and its material displacement are native fields.
             float jitter=.4+.2*fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
-            for(int i=0;i<88;i++) {
+            for(int i=0;i<208;i++) {
+                if(float(i)>=sampleCount)break;
                 vec3 p=eye+d*(start+(float(i)+jitter)*stepSize);
                 vec3 uv=(p-low)/span;
                 vec2 field=texture(volume,uv).rg;
                 if(field.x<.001) continue;
                 float rho=field.x, detail=.5;
                 if(hasMaterial){
-                    vec3 q=(p+texture(material,uv).xyz)*3.15;
+                    vec3 q=(p+sampleMaterial(uv).xyz)*3.15;
                     q+=.72*vec3(noise3(q*.6)-.5,noise3(q.yzx*.64+7.)-.5,noise3(q.zxy*.68+11.)-.5);
                     detail=smoothstep(.23,.77,.65*noise3(q)+.24*noise3(q.yzx*2.13+3.)+.11*noise3(q.zxy*4.49+11.));
+                    // Both detail bands use the advected coordinates. Fade the finer band
+                    // as the optical depth increases so it resolves the rim without mottling the core.
+                    if (highQuality) {
+                        float wisps=noise3(q.zxy*5.1+vec3(5.7,2.3,11.2))-.5;
+                        float edge=(1.-smoothstep(.12,.36,rho))*smoothstep(.005,.035,rho);
+                        detail=clamp(detail+wisps*.32*edge,0.,1.);
+                    }
                     float broken=max(0.,rho*(.55+1.42*detail)-.065*(1.-detail)*(1.-detail));
                     rho=mix(rho*smoothstep(.002,.022,rho),broken,smoothstep(.006,.043,rho));
                 }
@@ -295,7 +326,7 @@ export class FluidRenderer {
         this.uniforms=new Map();
         for(const p of [this.stage,this.water,this.fixture]){
             const u={};
-            for(const name of ['eye','forward','up','side','viewport','focal','floorY','cellSize','basinHalfExtent','sceneCase','ball','isSmoke','volume','material','hasMaterial','extinction','materialColor'])
+            for(const name of ['eye','forward','up','side','viewport','focal','floorY','cellSize','basinHalfExtent','sceneCase','ball','isSmoke','volume','material','hasMaterial','extinction','materialColor','highQuality','manualMaterialFilter','volumeDimensions','volumeCellSize','smokeLow','smokeHigh'])
                 u[name]=gl.getUniformLocation(p,name);
             this.uniforms.set(p,u);
         }
@@ -343,9 +374,18 @@ export class FluidRenderer {
     update(frame){
         const gl=this.gl;
         this.hasFrame=true;
+        this.highQuality=frame.highQuality!==false;
         this.ball=this.kind===2?frame.stats.slice(0,4):[0,0,0,0];
         if(this.kind===1){
+            // Keep one texel outside the occupied cells for trilinear filtering.
+            // This bounds only ray marching; the native simulation retains its full domain.
+            const low=[-2.7,-.45,-2.7], span=[5.4,8.4,5.4];
+            const bounds=frame.highQuality!==false && frame.smokeBounds;
+            this.smokeLow=low.map((origin,i)=>bounds ? origin+span[i]*Math.max(0,bounds[i]-1)/frame.dimensions[i] : origin);
+            this.smokeHigh=low.map((origin,i)=>origin+span[i]*(bounds ? Math.min(1,(bounds[i+3]+1)/frame.dimensions[i]) : 1));
             const [w,h,d]=frame.dimensions;const key=frame.dimensions.join('/');
+            this.volumeDimensions=[w,h,d];
+            this.volumeCellSize=[5.4/w,8.4/h,5.4/d];
             const changed=key!==this.volumeSize;
             gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_3D,this.volume);
             if(changed)gl.texImage3D(gl.TEXTURE_3D,0,gl.RG8,w,h,d,0,gl.RG,gl.UNSIGNED_BYTE,frame.volume);
@@ -368,7 +408,7 @@ export class FluidRenderer {
     draw(){
         const gl=this.gl,canvas=this.canvas;
         if(!canvas.clientWidth||!canvas.clientHeight||gl.isContextLost())return;
-        const cap=this.kind===1?880:1440;
+        const cap=this.highQuality?(this.kind===1?2000:2304):(this.kind===1?880:1440);
         const ratio=Math.min(window.devicePixelRatio||1,1.8,cap/canvas.clientWidth);
         const w=Math.max(1,Math.round(canvas.clientWidth*ratio)),h=Math.max(1,Math.round(canvas.clientHeight*ratio));
         if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
@@ -390,8 +430,14 @@ export class FluidRenderer {
             return u;
         };
         gl.clearDepth(1);gl.clear(gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);
-        const u=activate(this.stage);gl.uniform1i(u.isSmoke,this.kind===1&&this.hasFrame);
+        const u=activate(this.stage);
+        gl.uniform3fv(u.smokeLow,this.smokeLow||[-2.7,-.45,-2.7]);
+        gl.uniform3fv(u.smokeHigh,this.smokeHigh||[2.7,7.95,2.7]);gl.uniform1i(u.isSmoke,this.kind===1&&this.hasFrame);
         gl.uniform1f(u.extinction,this.extinction||22);gl.uniform1i(u.volume,0);gl.uniform1i(u.material,1);gl.uniform1i(u.hasMaterial,this.hasMaterial);
+        gl.uniform1i(u.highQuality,this.highQuality!==false);
+        gl.uniform1i(u.manualMaterialFilter,this.highQuality!==false&&!this.floatLinear);
+        gl.uniform3iv(u.volumeDimensions,this.volumeDimensions||[1,1,1]);
+        gl.uniform3fv(u.volumeCellSize,this.volumeCellSize||[1,1,1]);
         gl.bindVertexArray(this.empty);gl.drawArrays(gl.TRIANGLES,0,3);
         if(this.kind!==1&&this.count){
             activate(this.water);gl.bindVertexArray(this.mesh);gl.drawElements(gl.TRIANGLES,this.count,gl.UNSIGNED_INT,0);
