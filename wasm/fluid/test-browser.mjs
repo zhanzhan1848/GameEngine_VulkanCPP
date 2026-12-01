@@ -35,7 +35,7 @@ try {
     const port = await until(async () => {
         try { return (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]; }
         catch (err) { if (err.code !== 'ENOENT') throw err; }
-    }, 'Chrome debugging port', 15000);
+    }, 'Chrome debugging port');
     const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
     socket = new WebSocket(targets.find(target => target.type === 'page').webSocketDebuggerUrl);
     await once(socket, 'open');
