@@ -852,8 +852,7 @@ jobs:
           cp EngineTest/assets/Sponza.model deploy/assets/ 2>/dev/null || true
           cp EngineTest/assets/models/Sponza/*.png deploy/assets/models/Sponza/ 2>/dev/null || true
           mkdir -p deploy/fluid
-          cp wasm/fluid/index.html wasm/fluid/viewer.css wasm/fluid/viewer.js \
-             wasm/fluid/render.js wasm/fluid/viewer-worker.js wasm/fluid/*-reference.mp4 deploy/fluid/
+          cp wasm/fluid/index.html wasm/fluid/viewer.css wasm/fluid/*.js wasm/fluid/*-reference.mp4 deploy/fluid/
           cp build-fluid-pages/fluid-native.mjs build-fluid-pages/fluid-native.wasm deploy/fluid/
           echo "=== Deploy contents ==="
           du -sh deploy/

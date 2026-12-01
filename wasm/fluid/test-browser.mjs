@@ -71,18 +71,27 @@ try {
     const time = () => inside("return parseFloat(doc.querySelector('#time').textContent)");
     const cases = [
         ['water', 0.28], ['explosion', 2.25], ['floating-sphere', 2.0],
-        ['fountain', 1.3], ['ocean', 1.0], ['dam-break', 0.53]
+        ['fountain', 1.3], ['ocean', 1.0], ['dam-break', 0.53],
+        ['trail-burst', 1.45], ['cluster-bloom', 1.60]
     ];
     assert.equal(await inside("return doc.querySelectorAll('button[data-case]').length"), cases.length);
     for (const [i, [name, sampleTime]] of cases.entries()) {
         await inside("doc.querySelector('button[data-case=\"" + i + "\"]').click()");
         await until(() => inside("if(doc.body.dataset.state==='error') throw Error(doc.querySelector('#message').textContent); return doc.body.dataset.state==='ready' && doc.body.dataset.case==='" + i + "'"), 'case ' + i);
+        if (i === 6 || i === 7) {
+            await until(async () => (await time()) >= 0.45, 'staged smoke prelude');
+            await inside("doc.querySelector('#play').click()");
+            const prelude = await command('Page.captureScreenshot', {format: 'png'});
+            await writeFile(join(screenshots, name + '-prelude.png'), Buffer.from(prelude.data, 'base64'));
+            await inside("doc.querySelector('#play').click()");
+        }
         await until(async () => (await time()) >= sampleTime, 'native steps for case ' + i, 90000);
         assert.ok(await inside("return !!doc.querySelector('canvas').getContext('webgl2')"));
         assert.equal(await inside("return doc.querySelector('#speed').value"), '1');
         assert.equal(await inside("return doc.querySelector('#quality').value"), 'high');
-        if (i === 1) {
-            assert.match(await inside("return doc.querySelector('#grid').textContent"), /\d+/);
+        const volumeCase = i === 1 || i === 6 || i === 7;
+        if (volumeCase) {
+            assert.equal(await inside("return doc.querySelector('#grid').textContent"), '90 × 140 × 90');
         } else {
             assert.ok(await inside("return parseInt(doc.querySelector('#triangles').textContent.replace(/[^0-9]/g,'')) > 0"));
         }
@@ -99,13 +108,15 @@ try {
         assert.equal(await time(), paused, 'the displayed simulation clock must stop');
         const shot = await command('Page.captureScreenshot', {format: 'png'});
         await writeFile(join(screenshots, name + '.png'), Buffer.from(shot.data, 'base64'));
-        if (i < 2) {
+        if (i === 0 || volumeCase) {
             const media = await inside("return doc.querySelector('#recording').href");
-            assert.equal((await fetch(media, {method:'HEAD'})).status, 200);
+            const response = await fetch(media, {method:'HEAD'});
+            assert.equal(response.status, 200);
+            assert.match(response.headers.get('content-type') || '', /^video\/mp4/i);
         }
         await inside("doc.querySelector('#restart').click()");
         await until(async () => (await time()) < paused, 'restart case ' + i);
-        if (i < 2) {
+        if (i === 0 || volumeCase) {
             const selectQuality = value => inside("const q=doc.querySelector('#quality'); q.value='" + value + "'; q.dispatchEvent(new Event('change'));");
             const metric = () => inside(i === 0
                 ? "return Number(doc.querySelector('#particles').textContent.replace(/[^0-9]/g,''))"
@@ -118,6 +129,22 @@ try {
             await until(async () => (await metric()) === high, 'restore high simulation resolution');
         }
         console.log('Verified interactive case', name, 'at', paused, 's');
+    }
+    const selectScene = i => inside("doc.querySelector('button[data-case=\"" + i + "\"]').click()");
+    const readSpeed = () => inside("return doc.querySelector('#speed').value");
+    await selectScene(6);
+    await until(() => inside("return !doc.querySelector('#speed').disabled"), 'trail speed control');
+    await inside("const speed=doc.querySelector('#speed'); speed.value='0.5'; speed.dispatchEvent(new Event('change'))");
+    await selectScene(7);
+    assert.equal(await readSpeed(), '1', 'cluster speed must be independent of trail speed');
+    await selectScene(6);
+    assert.equal(await readSpeed(), '0.5', 'the trail speed must survive scene switching');
+    for (const [key, id] of [['trail-burst', 6], ['cluster-bloom', 7]]) {
+        const direct = new URL('fluid/', url);
+        direct.searchParams.set('case', key);
+        await command('Page.navigate', {url: direct.href});
+        await until(() => evaluate("document.body?.dataset.state==='ready' && document.body.dataset.case==='" + id + "'"), 'direct link ' + key);
+        assert.equal(await evaluate("document.querySelector('nav button[aria-pressed=true]').dataset.case"), String(id));
     }
 } finally {
     socket?.close();
