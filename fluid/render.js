@@ -1,3 +1,4 @@
+import {samples} from './cases.js';
 // Native snapshots are in world metres, with +Y up and X-fast density cells.
 const fullscreenVertex = `#version 300 es
 void main() {
@@ -354,11 +355,17 @@ export class FluidRenderer {
         for(const axis of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T,gl.TEXTURE_WRAP_R])gl.texParameteri(gl.TEXTURE_3D,axis,gl.CLAMP_TO_EDGE);
         gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
     }
-    setCase(kind){this.kind=kind;this.count=0;this.ball=[0,0,0,0];this.hasMaterial=false;this.hasFrame=false;this.resetCamera();}
+    setCase(kind){this.kind=kind;this.isSmoke=!!samples[kind].volume;this.count=0;this.ball=[0,0,0,0];this.hasMaterial=false;this.hasFrame=false;this.resetCamera();}
     resetCamera(){
-        const smoke=this.kind===1;
+        const smoke=this.isSmoke;
         this.yaw=smoke?-.23:.66;this.pitch=smoke?.105:.44;
-        if(this.kind===1){this.pitch=.105;this.distance=7.75;this.target=[.02,2.54,-.03];return;}
+        if(smoke){
+            const camera=samples[this.kind].camera;
+            this.pitch=camera?.pitch ?? .105;
+            this.distance=camera?.distance ?? 7.75;
+            this.target=[.02,camera?.targetY ?? 2.54,-.03];
+            return;
+        }
         if(this.kind===2){this.pitch=.44;this.distance=1.86;this.target=[0,.075,0];return;}
         if(this.kind===3){this.yaw=.08;this.pitch=.35;this.distance=3.2;this.target=[.02,.78,0];return;}
         if(this.kind===4){this.pitch=.27;this.distance=9.5;this.target=[0,.25,0];return;}
@@ -367,7 +374,7 @@ export class FluidRenderer {
     }
     rotate(dx,dy){this.yaw+=dx;this.pitch=Math.min(1.38,Math.max(.045,this.pitch+dy));}
     zoom(factor){
-        const smoke=this.kind===1;
+        const smoke=this.isSmoke;
         const ocean=this.kind===4;
         this.distance=Math.min(smoke?16:(ocean?32:6),Math.max(smoke?4.3:(ocean?4:1.15),this.distance*factor));
     }
@@ -376,7 +383,7 @@ export class FluidRenderer {
         this.hasFrame=true;
         this.highQuality=frame.highQuality!==false;
         this.ball=this.kind===2?frame.stats.slice(0,4):[0,0,0,0];
-        if(this.kind===1){
+        if(this.isSmoke){
             // Keep one texel outside the occupied cells for trilinear filtering.
             // This bounds only ray marching; the native simulation retains its full domain.
             const low=[-2.7,-.45,-2.7], span=[5.4,8.4,5.4];
@@ -393,8 +400,9 @@ export class FluidRenderer {
             this.hasMaterial=!!frame.material;
             if(frame.material) {
                 gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_3D,this.material);
-                if(changed)gl.texImage3D(gl.TEXTURE_3D,0,gl.RGB32F,w,h,d,0,gl.RGB,gl.FLOAT,frame.material);
-                else gl.texSubImage3D(gl.TEXTURE_3D,0,0,0,0,w,h,d,gl.RGB,gl.FLOAT,frame.material);
+                const origin=frame.materialOrigin ?? [0,0,0], size=frame.materialSize ?? frame.dimensions;
+                if(changed)gl.texImage3D(gl.TEXTURE_3D,0,gl.RGB32F,w,h,d,0,gl.RGB,gl.FLOAT,null);
+                gl.texSubImage3D(gl.TEXTURE_3D,0,...origin,...size,gl.RGB,gl.FLOAT,frame.material);
             }
             this.extinction=frame.extinction;
             this.volumeSize=key;
@@ -408,12 +416,12 @@ export class FluidRenderer {
     draw(){
         const gl=this.gl,canvas=this.canvas;
         if(!canvas.clientWidth||!canvas.clientHeight||gl.isContextLost())return;
-        const cap=this.highQuality?(this.kind===1?2000:2304):(this.kind===1?880:1440);
+        const cap=this.highQuality?(this.isSmoke?2000:2304):(this.isSmoke?880:1440);
         const ratio=Math.min(window.devicePixelRatio||1,1.8,cap/canvas.clientWidth);
         const w=Math.max(1,Math.round(canvas.clientWidth*ratio)),h=Math.max(1,Math.round(canvas.clientHeight*ratio));
         if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
         gl.viewport(0,0,w,h);
-        const aspect=w/h, distance=this.distance*Math.max(1,(this.kind===1?1.08:1.68)/aspect);
+        const aspect=w/h, distance=this.distance*Math.max(1,(this.isSmoke?1.08:1.68)/aspect);
         const x=Math.sin(this.yaw)*Math.cos(this.pitch),z=-Math.cos(this.yaw)*Math.cos(this.pitch);
         const forward=[-x,-Math.sin(this.pitch),-z];
         const side=normalize(cross([0,1,0],forward)),up=cross(forward,side);
@@ -421,25 +429,25 @@ export class FluidRenderer {
         const activate=(p)=>{
             const u=this.uniforms.get(p);gl.useProgram(p);
             gl.uniform3fv(u.eye,eye);gl.uniform3fv(u.side,side);gl.uniform3fv(u.up,up);gl.uniform3fv(u.forward,forward);
-            gl.uniform2f(u.viewport,w,h);gl.uniform1f(u.focal,this.kind===1?2.17:(this.kind===4?1.85:2.26));
+            gl.uniform2f(u.viewport,w,h);gl.uniform1f(u.focal,this.isSmoke?2.17:(this.kind===4?1.85:2.26));
             const ocean=this.kind===4;
             const extents=this.kind===0?[.60,.60]:(this.kind===2?[.74,.74]:(this.kind===3?[.78,.78]:(ocean?[12,9]:(this.kind===5?[1.30,.40]:[0,0]))));
             gl.uniform2fv(u.basinHalfExtent,extents);gl.uniform1i(u.sceneCase,this.kind);
-            gl.uniform1f(u.cellSize,this.kind===1?1.:(ocean?2.0:.15));
-            gl.uniform1f(u.floorY,this.kind===1?0.:(this.kind===4?-1.6:-.018));gl.uniform4fv(u.ball,this.ball);
+            gl.uniform1f(u.cellSize,this.isSmoke?1.:(ocean?2.0:.15));
+            gl.uniform1f(u.floorY,this.isSmoke?0.:(this.kind===4?-1.6:-.018));gl.uniform4fv(u.ball,this.ball);
             return u;
         };
         gl.clearDepth(1);gl.clear(gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);
         const u=activate(this.stage);
         gl.uniform3fv(u.smokeLow,this.smokeLow||[-2.7,-.45,-2.7]);
-        gl.uniform3fv(u.smokeHigh,this.smokeHigh||[2.7,7.95,2.7]);gl.uniform1i(u.isSmoke,this.kind===1&&this.hasFrame);
-        gl.uniform1f(u.extinction,this.extinction||22);gl.uniform1i(u.volume,0);gl.uniform1i(u.material,1);gl.uniform1i(u.hasMaterial,this.hasMaterial);
+        gl.uniform3fv(u.smokeHigh,this.smokeHigh||[2.7,7.95,2.7]);gl.uniform1i(u.isSmoke,this.isSmoke&&this.hasFrame);
+        gl.uniform1f(u.extinction,this.extinction ?? 22);gl.uniform1i(u.volume,0);gl.uniform1i(u.material,1);gl.uniform1i(u.hasMaterial,this.hasMaterial);
         gl.uniform1i(u.highQuality,this.highQuality!==false);
         gl.uniform1i(u.manualMaterialFilter,this.highQuality!==false&&!this.floatLinear);
         gl.uniform3iv(u.volumeDimensions,this.volumeDimensions||[1,1,1]);
         gl.uniform3fv(u.volumeCellSize,this.volumeCellSize||[1,1,1]);
         gl.bindVertexArray(this.empty);gl.drawArrays(gl.TRIANGLES,0,3);
-        if(this.kind!==1&&this.count){
+        if(!this.isSmoke&&this.count){
             activate(this.water);gl.bindVertexArray(this.mesh);gl.drawElements(gl.TRIANGLES,this.count,gl.UNSIGNED_INT,0);
         }
         if(this.kind===3){
