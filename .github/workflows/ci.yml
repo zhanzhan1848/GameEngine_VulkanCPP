@@ -714,6 +714,17 @@ jobs:
           git diff --exit-code -- wasm/dawn_assets_manifest.js
           node --test wasm/tests/dawn_asset_loader.test.cjs
 
+      - name: Set up Node for the fluid reference tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build and exercise the native fluid solvers in WebAssembly
+        run: |
+          bash wasm/fluid/test-native.sh
+          bash wasm/fluid/build.sh build-fluid-pages
+          node wasm/fluid/test-native.mjs build-fluid-pages
+
       - name: Configure (Emscripten + WebGPU)
         run: |
           emcmake cmake -B build_wasm \
@@ -840,12 +851,32 @@ jobs:
           # 管道）是独立事项，不在本 job 的门禁范围内。
           cp EngineTest/assets/Sponza.model deploy/assets/ 2>/dev/null || true
           cp EngineTest/assets/models/Sponza/*.png deploy/assets/models/Sponza/ 2>/dev/null || true
+          mkdir -p deploy/fluid
+          cp wasm/fluid/index.html wasm/fluid/viewer.css wasm/fluid/viewer.js \
+             wasm/fluid/render.js wasm/fluid/viewer-worker.js wasm/fluid/*-reference.mp4 deploy/fluid/
+          cp build-fluid-pages/fluid-native.mjs build-fluid-pages/fluid-native.wasm deploy/fluid/
           echo "=== Deploy contents ==="
           du -sh deploy/
           ls -la deploy/
 
+      - name: Exercise the three fluid examples in headless Chrome
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory deploy > fluid-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          node wasm/fluid/test-browser.mjs http://127.0.0.1:8765/ fluid-screenshots
+
+      - name: Save fluid reference screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fluid-pages-screenshots
+          path: fluid-screenshots/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Deploy to GitHub Pages
-        if: success()
+        if: success() && github.ref == 'refs/heads/dev'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
