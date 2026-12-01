@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { packSmokeMaterial } from './volume.js';
+import { initialCase } from './cases.js';
+
+for (const [query, expected] of [['',0], ['?case=unknown',0], ['?case=trail-burst',6], ['?case=cluster-bloom',7]]) {
+  assert.equal(initialCase(query),expected);
+}
 
 const directory = path.resolve(process.argv[2] ?? '.');
 const { default: createFluid } = await import(pathToFileURL(path.join(directory, 'fluid-native.mjs')));
@@ -40,15 +46,20 @@ function mesh(openSurface = false) {
   return maxY;
 }
 // The same case must allocate a finer physical representation at the high tier.
-for (const kind of [0, 1, 2, 3, 4, 5]) {
+const volumeKinds = [1, 6, 7];
+for (const kind of [0, 1, 2, 3, 4, 5, 6, 7]) {
   status(m._fluid_reset_quality(kind, 0));
   const standardParticles = m._fluid_particle_count();
   const standardIndices = m._fluid_index_count();
-  if (kind === 1) {
+  if (volumeKinds.includes(kind)) {
     assert.deepEqual([m._fluid_nx(),m._fluid_ny(),m._fluid_nz()], [45,70,45]);
   }
   status(m._fluid_reset(kind));
-  if (kind !== 1) assert.ok(m._fluid_index_count() > 1.3 * standardIndices);
+  if (volumeKinds.includes(kind)) {
+    assert.deepEqual([m._fluid_nx(),m._fluid_ny(),m._fluid_nz()], [90,140,90]);
+  } else {
+    assert.ok(m._fluid_index_count() > 1.3 * standardIndices);
+  }
   if (standardParticles > 0) assert.ok(m._fluid_particle_count() > 1.3 * standardParticles);
 }
 status(m._fluid_reset(0));
@@ -67,12 +78,13 @@ status(m._fluid_reset(1));
 assert.ok(m._fluid_extinction()>0);
 const nx=m._fluid_nx(),ny=m._fluid_ny(),nz=m._fluid_nz();
 assert.ok(nx >= 63 && ny >= 98 && nz === nx, "default smoke must use the high-resolution field");
-function smokeHeight() {
+function smokeSnapshot() {
   const view = new Uint8Array(m.HEAPU8.buffer,m._fluid_volume(),2*nx*ny*nz);
-  let weighted=0,total=0,peakHeat=0;
+  let weighted=0,total=0,heat=0,peakHeat=0;
   const bounds=[nx,ny,nz,0,0,0];
   for (let z=0;z<nz;z++) for (let y=0;y<ny;y++) for(let x=0;x<nx;x++) {
     const i=2*(x+nx*(y+ny*z)); weighted+=y*view[i]; total+=view[i];
+    heat+=view[i]*view[i+1];
     peakHeat=Math.max(peakHeat,view[i+1]);
     if (view[i]) {
       bounds[0]=Math.min(bounds[0],x); bounds[3]=Math.max(bounds[3],x+1);
@@ -83,13 +95,48 @@ function smokeHeight() {
   const pointer=m._fluid_smoke_bounds()/4;
   assert.deepEqual(Array.from(m.HEAPU32.subarray(pointer,pointer+6)),bounds,
     'the rendering bounds must include every nonempty density cell');
-  assert.ok(total>0 && peakHeat>12);
-  return weighted/total;
+  const material = m._fluid_material()/4;
+  const full = m.HEAPF32.subarray(material, material + nx*ny*nz*3);
+  const tile = packSmokeMaterial(full, [nx,ny,nz], bounds);
+  const [ox,oy,oz] = tile.materialOrigin, [w,h,d] = tile.materialSize;
+  assert.ok(tile.material.byteLength < full.byteLength);
+  for (const [origin, size, first, end, extent] of [
+    [ox,w,bounds[0],bounds[3],nx], [oy,h,bounds[1],bounds[4],ny], [oz,d,bounds[2],bounds[5],nz]
+  ]) {
+    assert.equal(origin, Math.max(0,first-1));
+    assert.equal(origin+size, Math.min(extent,end+1));
+  }
+  for (let z=0; z<d; ++z) for (let y=0; y<h; ++y) {
+    const src = 3*(ox+nx*(oy+y+ny*(oz+z))), dst = 3*w*(y+h*z);
+    assert.deepEqual(tile.material.subarray(dst,dst+3*w), full.subarray(src,src+3*w));
+  }
+  assert.ok(total>0);
+  return {height: weighted/total, total, peakHeat, meanHeat: heat/total};
 }
-const startY=smokeHeight();
+const start=smokeSnapshot();
+assert.ok(start.peakHeat > 12);
 advance(30);
-assert.ok(smokeHeight()>startY+1,'native smoke must rise');
+assert.ok(smokeSnapshot().height > start.height + 1,'native smoke must rise');
 assert.ok(m._fluid_material()>0);
+// At the same early time the trail sources cover more ground than the clustered puffs.
+// The trail effect has a hotter second phase; the cluster emits rising hot puffs.
+const plumeWidths = [];
+for (const kind of [6, 7]) {
+  status(m._fluid_reset(kind));
+  advance(24);
+  const early = smokeSnapshot();
+  const ptr = m._fluid_smoke_bounds()/4;
+  plumeWidths.push(m.HEAPU32[ptr+3]-m.HEAPU32[ptr]);
+  advance(24);
+  const bloom = smokeSnapshot();
+  assert.ok(bloom.total > early.total, 'the later bloom must add optical density');
+  if (kind === 6) {
+    assert.ok(bloom.meanHeat > 2*early.meanHeat, 'trails must precede a brighter central bloom');
+  } else {
+    assert.ok(bloom.height > early.height+1 && bloom.meanHeat > 20, 'heated clustered puffs must rise');
+  }
+}
+assert.ok(plumeWidths[0] > plumeWidths[1]*1.2, 'outgoing trails must extend beyond compact early puffs');
 status(m._fluid_reset(2));
 mesh();
 const initialBallY=getStats()[1];
@@ -178,6 +225,6 @@ const damTop = mesh(), damFront = frontX();
 advance(24);
 assert.ok(mesh() < damTop * 0.85, 'the dam-break column must collapse');
 assert.ok(frontX() > damFront + 0.7, 'the water front must move down the dry channel');
-assert.equal(m._fluid_reset(6),0);
+assert.equal(m._fluid_reset(8),0);
 assert.ok(m.UTF8ToString(m._fluid_error()).length>0);
-console.log('Six WebAssembly fluid reference cases passed.');
+console.log('Eight WebAssembly fluid reference cases passed.');

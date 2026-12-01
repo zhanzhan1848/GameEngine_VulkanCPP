@@ -6,7 +6,7 @@
 #include "Fluid/OceanWaveMesh.h"
 #include "Fluid/WaterFountain.h"
 #include "Fluid/SmokeOptics.h"
-#include "Fluid/SmokeVolume.h"
+#include "Fluid/SmokeVolumePresets.h"
 #include "FluidReferenceCases.h"
 
 #include <algorithm>
@@ -21,7 +21,7 @@
 namespace {
 using namespace primal::fluid;
 
-enum class Example { water, explosion, sphere, fountain, ocean, damBreak };
+enum class Example { water, explosion, sphere, fountain, ocean, damBreak, trailBurst, clusterBloom };
 constexpr double frameSeconds = 1.0 / 30.0;
 constexpr float solverStepSeconds = 1.0f / 120.0f;
 
@@ -32,6 +32,7 @@ struct Preview {
     bool ready{};
     LiquidSolver liquid;
     SmokeVolumeField smoke;
+    float smokeExtinction{reference_case::mushroom.extinction};
     CoupledWaterSphere coupled;
     WaterFountain fountain;
     OceanWaveMesh ocean;
@@ -73,7 +74,7 @@ struct Preview {
     }
 
     bool initialize(int kind) {
-        if (kind < 0 || kind > static_cast<int>(Example::damBreak)) {
+        if (kind < 0 || kind > static_cast<int>(Example::clusterBloom)) {
             error = "Unknown fluid example";
             return false;
         }
@@ -82,17 +83,15 @@ struct Preview {
         case Example::water:
             if (!initializeDrop()) return false;
             break;
-        case Example::explosion: {
-            SmokeVolumeField::Config config;
-            config.seed = reference_case::smokeSeed;
-            const bool high = quality == FluidReferenceQuality::High;
-            config.highFidelity = high;
-            config.resolutionX = high ? 72 : 45;
-            config.resolutionY = high ? 112 : 70;
-            config.resolutionZ = config.resolutionX;
-            if (!smoke.Initialize(config,error)) return false;
+        case Example::explosion:
+            if (!initializeSmoke(reference_case::mushroom)) return false;
             break;
-        }
+        case Example::trailBurst:
+            if (!initializeSmoke(reference_case::trailBurst)) return false;
+            break;
+        case Example::clusterBloom:
+            if (!initializeSmoke(reference_case::clusterBloom)) return false;
+            break;
         case Example::sphere:
             if (!initializeSphere()) return false;
             break;
@@ -121,6 +120,21 @@ struct Preview {
         if (quality == FluidReferenceQuality::High) meshSettings.anisotropyStrength = 0.75f;
         ready = publish(0.0);
         return ready;
+    }
+
+    bool initializeSmoke(const reference_case::SmokeCase& recipe) {
+        SmokeVolumeField::Config config;
+        config.seed = recipe.seed;
+        if (!ParseSmokeVolumeStyle(recipe.style, config.style)) {
+            error = "Unknown smoke style in the gallery recipe";
+            return false;
+        }
+        config.highFidelity = quality == FluidReferenceQuality::High;
+        config.resolutionX = config.highFidelity ? 90 : 45;
+        config.resolutionY = config.highFidelity ? 140 : 70;
+        config.resolutionZ = config.resolutionX;
+        smokeExtinction = recipe.extinction;
+        return smoke.Initialize(config, error);
     }
 
     bool initializeSphere() {
@@ -221,6 +235,8 @@ struct Preview {
             }
             break;
         case Example::explosion:
+        case Example::trailBurst:
+        case Example::clusterBloom:
             if (!smoke.Advance(frameSeconds,error)) return ready = false;
             break;
         case Example::sphere:
@@ -280,7 +296,7 @@ int fluid_advance(unsigned frames) { return preview.advance(frames); }
 unsigned fluid_particle_count() { return static_cast<unsigned>(preview.particleCount()); }
 int fluid_push() { return preview.ready && preview.example == Example::sphere && preview.pushSphere(); }
 double fluid_time() { return preview.frames * frameSeconds; }
-float fluid_extinction() { return reference_case::smokeExtinctionM2PerKg; }
+float fluid_extinction() { return preview.smokeExtinction; }
 const char* fluid_error() { return preview.error.c_str(); }
 const LiquidSurfaceVertex* fluid_vertices() { return preview.mesh().vertices.data(); }
 unsigned fluid_vertex_count() { return static_cast<unsigned>(preview.mesh().vertices.size()); }

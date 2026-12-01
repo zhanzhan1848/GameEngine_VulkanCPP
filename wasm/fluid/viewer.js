@@ -1,16 +1,9 @@
+import {initialCase, samples} from './cases.js';
 import {FluidRenderer} from './render.js';
 
 const get = id => document.getElementById(id);
-const samples = [
-  {name: '水滴撞击', end: 3.2, recording: './water-reference.mp4'},
-  {name: '爆炸烟云', end: 4.2, recording: './explosion-reference.mp4'},
-  {name: '水与浮球', end: Infinity},
-  {name: '循环喷泉', end: Infinity},
-  {name: '风浪海面', end: Infinity},
-  {name: '溃坝冲流', end: 3.2}
-];
 const speeds = samples.map(() => 1);
-let selected = 0, generation = 0, renderer, worker;
+let selected = initialCase(location.search), generation = 0, renderer, worker;
 let playing = true, busy = true, atEnd = false, time = 0;
 let debt = 0, previous = 0, callback = 0, lastFrame = null, pendingFrame = null;
 const canvas = get('view'), stepSeconds = 1/30;
@@ -68,9 +61,9 @@ function setScene(index, resetCamera=true) {
   get('speed').value=String(speeds[index]);
   get('push').hidden=index!==2;
   for(const field of document.querySelectorAll('.ball-metric')) field.hidden=index!==2;
-  get('triangles').closest('div').hidden=index===1;
-  get('grid').closest('div').hidden=index!==1;
-  get('particles').closest('div').hidden=index===1 || index===4;
+  get('triangles').closest('div').hidden=!!samples[index].volume;
+  get('grid').closest('div').hidden=!samples[index].volume;
+  get('particles').closest('div').hidden=!!samples[index].volume || index===4;
   for(const id of ['time','triangles','grid','particles','lift','reaction','level','submersion'])get(id).textContent='—';
   const recording=get('recording');
   recording.hidden=!samples[index].recording;
@@ -99,7 +92,7 @@ function acceptFrame(frame) {
     renderer.update(frame);renderer.draw();
   } catch(error) {showError(error.message);return;}
   get('time').textContent=fmt(time,2);
-  if(selected===1)get('grid').textContent=frame.dimensions.join(' × ');
+  if(samples[selected].volume)get('grid').textContent=frame.dimensions.join(' × ');
   else get('triangles').textContent=(frame.indices.length/3).toLocaleString();
   if(frame.particles>0)get('particles').textContent=frame.particles.toLocaleString();
   if(selected===2){
@@ -196,5 +189,5 @@ try {
   worker=new Worker(new URL('./viewer-worker.js',import.meta.url),{type:'module'});
   worker.onmessage=e=>acceptFrame(e.data);
   worker.onerror=e=>showError(e.message || '请检查 WebAssembly 文件是否加载成功。');
-  setScene(0);
-} catch(error) {setScene(0);showError(error.message);}
+  setScene(selected);
+} catch(error) {setScene(selected);showError(error.message);}

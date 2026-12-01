@@ -1,3 +1,5 @@
+import {samples} from './cases.js';
+import {packSmokeMaterial} from './volume.js';
 import createFluidModule from './fluid-native.mjs';
 
 const moduleReady = createFluidModule();
@@ -7,7 +9,7 @@ function readSnapshot(m, generation) {
   const stats = m.HEAPF32.slice(m._fluid_stats() / 4, m._fluid_stats() / 4 + 8);
   const frame = {type: 'frame', generation, kind, highQuality, particles: m._fluid_particle_count(), time: m._fluid_time(), stats};
   const buffers = [stats.buffer];
-  if (kind === 1) {
+  if (samples[kind].volume) {
     frame.extinction = m._fluid_extinction();
     const bounds = m._fluid_smoke_bounds() / 4;
     frame.smokeBounds = m.HEAPU32.slice(bounds, bounds + 6);
@@ -18,7 +20,9 @@ function readSnapshot(m, generation) {
     buffers.push(frame.volume.buffer);
     const material = m._fluid_material() / 4;
     if (material) {
-      frame.material = m.HEAPF32.slice(material, material + cells*3);
+      const full = m.HEAPF32.subarray(material, material + cells*3);
+      if (highQuality) Object.assign(frame, packSmokeMaterial(full, frame.dimensions, frame.smokeBounds));
+      else frame.material = full.slice();
       buffers.push(frame.material.buffer);
     }
   } else {

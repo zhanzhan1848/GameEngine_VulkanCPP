@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "native-trail-burst",
+  "preset": "explosion",
+  "solverBackend": "cpu",
+  "smokeStyle": "trail-burst",
+  "smokeSeed": 11501447,
+  "smokeExtinctionM2PerKg": 20,
+  "fps": 30
+}
