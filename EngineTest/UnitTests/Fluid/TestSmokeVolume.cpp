@@ -1,6 +1,7 @@
 #include "Engine/Fluid/SmokeVolume.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -682,6 +683,143 @@ int main() {
     SmokeVolumeField rejected;
     require(!rejected.Initialize(anisotropic,error) && !rejected.initialized(),
             "anisotropic cells are rejected instead of silently misinterpreted");
+
+    const auto configureStyle = [&](SmokeVolumeField::Style style, bool highFidelity) {
+        SmokeVolumeField::Config styledConfig = config;
+        styledConfig.style = style;
+        styledConfig.highFidelity = highFidelity;
+        return styledConfig;
+    };
+    const auto advanceTo = [&](SmokeVolumeField& field, float seconds) {
+        const int frames = int(std::round(seconds * 30.0f));
+        for (int frame = 0; frame < frames; ++frame)
+            require(field.Advance(1.0 / 30.0, error), "styled smoke fixed step succeeds");
+    };
+    const auto angularTrailSectors = [](const SmokeVolumeField::Snapshot& field) {
+        std::array<std::size_t,8> sectors{};
+        const float dx = field.extentMeters[0] / float(field.resolutionX);
+        const float dy = field.extentMeters[1] / float(field.resolutionY);
+        const float dz = field.extentMeters[2] / float(field.resolutionZ);
+        for (std::uint32_t z = 0; z < field.resolutionZ; ++z)
+            for (std::uint32_t y = 0; y < field.resolutionY; ++y)
+                for (std::uint32_t x = 0; x < field.resolutionX; ++x) {
+                    const std::size_t index = (std::size_t(z)*field.resolutionY+y)*field.resolutionX+x;
+                    if (field.densityKgPerM3[index] < 0.035f) continue;
+                    const float worldX = field.originMeters[0] + (float(x)+0.5f)*dx - 0.02f;
+                    const float worldY = field.originMeters[1] + (float(y)+0.5f)*dy;
+                    const float worldZ = field.originMeters[2] + (float(z)+0.5f)*dz + 0.03f;
+                    if (std::hypot(worldX,worldZ) < 0.55f || worldY < -0.05f || worldY > 2.0f) continue;
+                    float angle = std::atan2(worldZ,worldX);
+                    if (angle < 0.0f) angle += 2.0f*std::numbers::pi_v<float>;
+                    const std::size_t sector = std::min<std::size_t>(7,
+                        std::size_t(angle*(8.0f/(2.0f*std::numbers::pi_v<float>))));
+                    ++sectors[sector];
+                }
+        return std::count_if(sectors.begin(),sectors.end(),[](std::size_t count) {
+            return count > 8;
+        });
+    };
+    SmokeVolumeField trailBurst, trailBurstRepeat;
+    const auto trailConfig = configureStyle(SmokeVolumeField::Style::TrailBurst,true);
+    require(trailBurst.Initialize(trailConfig,error) && trailBurstRepeat.Initialize(trailConfig,error),
+            "high-fidelity multi-direction trail smoke initializes deterministically");
+    advanceTo(trailBurst,0.90f);
+    advanceTo(trailBurstRepeat,0.90f);
+    const auto trailsBeforeBloom = trailBurst.snapshot();
+    require(angularTrailSectors(trailsBeforeBloom) >= 6,
+            "the first phase leaves smoke in at least six distinct directions");
+    double earlyCoreDensity = 0.0;
+    const float trailDx = trailConfig.extentMeters[0] / float(trailConfig.resolutionX);
+    const float trailDy = trailConfig.extentMeters[1] / float(trailConfig.resolutionY);
+    const float trailDz = trailConfig.extentMeters[2] / float(trailConfig.resolutionZ);
+    for (std::uint32_t z = 0; z < trailConfig.resolutionZ; ++z)
+        for (std::uint32_t y = 0; y < trailConfig.resolutionY; ++y)
+            for (std::uint32_t x = 0; x < trailConfig.resolutionX; ++x) {
+                const float worldX = trailConfig.originMeters[0] + (float(x)+0.5f)*trailDx - 0.02f;
+                const float worldY = trailConfig.originMeters[1] + (float(y)+0.5f)*trailDy - 0.52f;
+                const float worldZ = trailConfig.originMeters[2] + (float(z)+0.5f)*trailDz + 0.03f;
+                if (worldX*worldX+worldY*worldY+worldZ*worldZ > 0.31f*0.31f) continue;
+                earlyCoreDensity += trailsBeforeBloom.densityKgPerM3[
+                    (std::size_t(z)*trailConfig.resolutionY+y)*trailConfig.resolutionX+x];
+            }
+    advanceTo(trailBurst,1.55f);
+    const auto trailsAfterBloom = trailBurst.snapshot();
+    double lateCoreDensity = 0.0;
+    for (std::uint32_t z = 0; z < trailConfig.resolutionZ; ++z)
+        for (std::uint32_t y = 0; y < trailConfig.resolutionY; ++y)
+            for (std::uint32_t x = 0; x < trailConfig.resolutionX; ++x) {
+                const float worldX = trailConfig.originMeters[0] + (float(x)+0.5f)*trailDx - 0.02f;
+                const float worldY = trailConfig.originMeters[1] + (float(y)+0.5f)*trailDy - 0.52f;
+                const float worldZ = trailConfig.originMeters[2] + (float(z)+0.5f)*trailDz + 0.03f;
+                if (worldX*worldX+worldY*worldY+worldZ*worldZ > 0.31f*0.31f) continue;
+                lateCoreDensity += trailsAfterBloom.densityKgPerM3[
+                    (std::size_t(z)*trailConfig.resolutionY+y)*trailConfig.resolutionX+x];
+            }
+    std::fprintf(stderr,"trail burst sectors=%zu earlyCore=%.4f lateCore=%.4f peaks=%zu\n",
+        angularTrailSectors(trailsBeforeBloom),earlyCoreDensity,lateCoreDensity,
+        localDensityPeaks(trailsAfterBloom));
+    require(lateCoreDensity > earlyCoreDensity * 1.35,
+            "the compact trails precede a denser expanding center bloom");
+    require(trailBurstRepeat.snapshot().densityKgPerM3 == trailsBeforeBloom.densityKgPerM3 &&
+            trailBurstRepeat.snapshot().velocityMetersPerSecond == trailsBeforeBloom.velocityMetersPerSecond &&
+            trailBurstRepeat.snapshot().temperatureKelvin == trailsBeforeBloom.temperatureKelvin,
+            "identical trail-burst seeds and fixed ticks produce identical fields");
+
+    SmokeVolumeField cluster, clusterRepeat;
+    const auto clusterConfig = configureStyle(SmokeVolumeField::Style::ClusterBloom,true);
+    require(cluster.Initialize(clusterConfig,error) && clusterRepeat.Initialize(clusterConfig,error),
+            "staggered cluster-bloom smoke initializes");
+    advanceTo(cluster,1.55f);
+    advanceTo(clusterRepeat,1.55f);
+    const auto clusters = cluster.snapshot();
+    const std::size_t clusterPeaks = localDensityPeaks(clusters);
+    std::fprintf(stderr,"cluster bloom peaks=%zu trail sectors=%zu\n",clusterPeaks,
+                 angularTrailSectors(clusters));
+    require(clusterPeaks >= 3,
+            "staggered bloom maintains several distinct density lobes");
+    require(clusterRepeat.snapshot().densityKgPerM3 == clusters.densityKgPerM3 &&
+            clusterRepeat.snapshot().temperatureKelvin == clusters.temperatureKelvin &&
+            clusterRepeat.snapshot().velocityMetersPerSecond == clusters.velocityMetersPerSecond,
+            "cluster-bloom transport remains deterministic across fixed ticks");
+    require(clusters.densityKgPerM3 != trailsAfterBloom.densityKgPerM3,
+            "the cluster bloom has a distinct advected volume from the trail burst");
+    for (SmokeVolumeField::Style style : {SmokeVolumeField::Style::TrailBurst,
+                                          SmokeVolumeField::Style::ClusterBloom}) {
+        SmokeVolumeField::Config standardStyleConfig = configureStyle(style,false);
+        standardStyleConfig.extentMeters = {5.4f,8.4f,5.4f};
+        standardStyleConfig.resolutionX = standardStyleConfig.resolutionZ = 45;
+        standardStyleConfig.resolutionY = 70;
+        SmokeVolumeField standardStyle;
+        require(standardStyle.Initialize(standardStyleConfig,error),
+                "the new smoke style initializes on the standard 45 by 70 by 45 grid");
+        advanceTo(standardStyle,1.55f);
+        require(activeCells(standardStyle.snapshot())>0,
+                "the standard-tier emitter keeps advecting visible smoke");
+        if (style == SmokeVolumeField::Style::ClusterBloom)
+            require(localDensityPeaks(standardStyle.snapshot())>=2,
+                    "the standard-tier cluster retains a multi-puff silhouette");
+
+        SmokeVolumeField::Config compactDesktopConfig = configureStyle(style,true);
+        compactDesktopConfig.originMeters = {-2.7f,-0.45f,-2.7f};
+        compactDesktopConfig.extentMeters = {5.4f,6.3f,5.4f};
+        compactDesktopConfig.resolutionX = compactDesktopConfig.resolutionZ = 60;
+        compactDesktopConfig.resolutionY = 70;
+        SmokeVolumeField compactDesktop;
+        require(compactDesktop.Initialize(compactDesktopConfig,error),
+                "the compact high-detail desktop smoke bounds initialize");
+        advanceTo(compactDesktop,4.0f);
+        const auto desktopTail = compactDesktop.snapshot();
+        const float tailTop = desktopTail.originMeters[1]+
+            (float(highestActiveRow(desktopTail))+0.5f)*
+            (desktopTail.extentMeters[1]/float(desktopTail.resolutionY));
+        require(tailTop < 5.85f,
+                "the four-second compact desktop plume remains below its volume ceiling");
+    }
+    SmokeVolumeField::Config invalidStyle = config;
+    invalidStyle.style = static_cast<SmokeVolumeField::Style>(255);
+    SmokeVolumeField invalidStyleField;
+    require(!invalidStyleField.Initialize(invalidStyle,error) && !invalidStyleField.initialized(),
+            "unsupported smoke style values are rejected");
 
     SmokeVolumeField::Config productionConfig;
     require(productionConfig.resolutionX==108 && productionConfig.resolutionY==168 &&

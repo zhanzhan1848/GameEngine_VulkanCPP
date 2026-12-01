@@ -1,6 +1,7 @@
 #include "SmokeVolume.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -36,61 +37,304 @@ Vec3 scaled(Vec3 value, float amount) noexcept {
     return {value[0]*amount, value[1]*amount, value[2]*amount};
 }
 
+struct SmokeSource {
+    float density{};
+    float heat{};
+    Vec3 velocityMomentum{};
+};
+
+struct EmitterFrame {
+    Vec3 center{};
+    Vec3 velocity{};
+    float inverseWidthSquared{};
+    float densityRate{};
+    float hotDensityRate{};
+    float smokeTemperature{};
+};
+
+struct CoreEmitterFrame {
+    Vec3 center{};
+    Vec3 velocity{};
+    float inverseHorizontalSquared{};
+    float inverseVerticalSquared{};
+    float densityRate{};
+    float temperature{};
+};
+
+std::array<EmitterFrame, 6> trailEmitters(float time, float dt,
+                                          std::uint32_t seed) noexcept {
+    constexpr std::array<float, 6> angles{0.12f, 0.91f, 2.04f,
+                                          3.08f, 4.18f, 5.26f};
+    constexpr std::array<float, 6> elevations{-0.10f, 0.80f, 0.28f,
+                                              -0.34f, 0.72f, -0.18f};
+    constexpr std::array<float, 6> durations{0.82f, 0.96f, 1.03f,
+                                             0.78f, 0.93f, 0.86f};
+    constexpr std::array<float, 6> lengths{1.55f, 2.08f, 1.76f,
+                                           1.38f, 2.16f, 1.72f};
+    constexpr std::array<float, 6> launches{0.00f, 0.045f, 0.085f,
+                                            0.02f, 0.12f,  0.065f};
+    std::array<EmitterFrame, 6> emitters{};
+    const float seedPhase = float(seed & 255u) * (6.28318530718f / 256.0f);
+    for (std::size_t i = 0; i < emitters.size(); ++i) {
+        const float age = time - launches[i];
+        if (age < 0.0f || age > durations[i])
+            continue;
+        const float progress = std::clamp(age / durations[i], 0.0f, 1.0f);
+        const float phase = seedPhase + 0.73f * float(i);
+        const float angle = angles[i] + 0.035f * std::sin(1.8f * age + phase);
+        const float directionX = std::cos(angle), directionZ = std::sin(angle);
+        const float distance = 0.16f + lengths[i] * progress;
+        const float wave = 0.14f * std::sin(3.4f * progress + phase) +
+                           0.07f * std::sin(7.2f * progress + 0.6f * phase);
+        auto &emitter = emitters[i];
+        const float correlatedBreakup = turbulence(
+            {directionX * distance * 0.73f, 0.52f + elevations[i] * distance,
+             -directionZ * distance * 0.73f},
+            seed ^ std::uint32_t(0x9e3779b9u + 0x85ebca6bu * std::uint32_t(i)));
+        const float lateral =
+            wave + 0.12f * (correlatedBreakup - 0.5f) * progress;
+        emitter.center = {
+            0.02f + directionX * distance - directionZ * lateral,
+            0.52f + elevations[i] * distance + 0.11f * progress + wave +
+                0.055f * (correlatedBreakup - 0.5f) * progress,
+            -0.03f + directionZ * distance + directionX * lateral};
+        emitter.velocity = {directionX * lengths[i] / durations[i] -
+                                directionZ * (0.22f + 0.12f * progress),
+                            elevations[i] * lengths[i] / durations[i] + 0.11f +
+                                0.10f * (correlatedBreakup - 0.5f),
+                            directionZ * lengths[i] / durations[i] +
+                                directionX * (0.22f + 0.12f * progress)};
+        const float width =
+            (0.13f - 0.055f * progress) * (0.88f + 0.24f * correlatedBreakup);
+        emitter.inverseWidthSquared = 1.0f / (width * width);
+        const float timing =
+            smooth(0.0f, 0.055f, age) *
+            (1.0f - smooth(durations[i] - 0.11f, durations[i], age));
+        const float varied = 0.85f + 0.15f * std::sin(phase * 1.37f);
+        emitter.densityRate = 1.35f * dt * timing * varied;
+    }
+    return emitters;
+}
+
+SmokeSource
+trailBurstSource(Vec3 position,
+                 const std::array<EmitterFrame, 6> &emitters) noexcept {
+    SmokeSource source;
+    for (const auto &emitter : emitters) {
+        if (emitter.densityRate <= 0.0f)
+            continue;
+        const float dx = position[0] - emitter.center[0];
+        const float dy = position[1] - emitter.center[1];
+        const float dz = position[2] - emitter.center[2];
+        const float density = emitter.densityRate *
+                              std::exp(-(dx * dx + dz * dz + 0.80f * dy * dy) *
+                                       emitter.inverseWidthSquared);
+        source.density += density;
+        source.heat += density * 500.0f;
+        source.velocityMomentum =
+            plus(source.velocityMomentum, scaled(emitter.velocity, density));
+    }
+    return source;
+}
+
+std::array<EmitterFrame, 7> clusterEmitters(float time, float dt,
+                                            std::uint32_t seed) noexcept {
+    constexpr std::array<float, 7> angles{0.22f, 1.15f, 2.12f, 3.18f,
+                                          4.23f, 5.17f, 5.78f};
+    constexpr std::array<float, 7> radii{0.55f, 0.96f, 1.26f, 0.68f,
+                                         1.45f, 0.91f, 1.18f};
+    constexpr std::array<float, 7> heights{0.66f, 1.40f, 2.12f, 1.02f,
+                                           2.48f, 1.68f, 2.76f};
+    constexpr std::array<float, 7> starts{0.12f, 0.31f, 0.49f, 0.72f,
+                                          0.91f, 1.08f, 0.58f};
+    constexpr std::array<float, 7> lifetimes{0.74f, 0.82f, 0.78f, 0.88f,
+                                             0.76f, 0.84f, 0.90f};
+    std::array<EmitterFrame, 7> emitters{};
+    const float seedPhase = float(seed & 255u) * (6.28318530718f / 256.0f);
+    for (std::size_t i = 0; i < emitters.size(); ++i) {
+        const float age = time - starts[i];
+        if (age < 0.0f || age > lifetimes[i])
+            continue;
+        const float progress = smooth(0.0f, lifetimes[i], age);
+        const float phase = seedPhase + 0.91f * float(i);
+        const float angle = angles[i] + 0.045f * std::sin(2.3f * age + phase);
+        const float radius = radii[i] + 0.16f * progress;
+        const float sway = 0.08f * std::sin(3.3f * age + phase);
+        auto &emitter = emitters[i];
+        emitter.center = {
+            0.02f + std::cos(angle) * radius - std::sin(angle) * sway,
+            heights[i] + 0.31f * progress + sway,
+            -0.03f + std::sin(angle) * radius + std::cos(angle) * sway};
+        emitter.velocity = {0.42f * std::cos(angle), 0.40f,
+                            0.42f * std::sin(angle)};
+        const float width = 0.24f + 0.12f * progress;
+        emitter.inverseWidthSquared = 1.0f / (width * width);
+        const float timing =
+            smooth(0.0f, 0.08f, age) *
+            (1.0f - smooth(lifetimes[i] - 0.12f, lifetimes[i], age));
+        const float variation = 0.84f + 0.16f * std::sin(phase * 1.21f);
+        emitter.densityRate = 1.15f * dt * timing * variation;
+        const float hotPulse =
+            smooth(0.0f, 0.05f, age) * (1.0f - smooth(0.21f, 0.28f, age));
+        emitter.hotDensityRate = 5.0f * dt * hotPulse * variation;
+        emitter.smokeTemperature = 390.0f + 115.0f * float(i % 3);
+    }
+    return emitters;
+}
+
+SmokeSource
+clusterBloomSource(Vec3 position,
+                   const std::array<EmitterFrame, 7> &emitters) noexcept {
+    SmokeSource source;
+    for (const auto &emitter : emitters) {
+        if (emitter.densityRate <= 0.0f)
+            continue;
+        const float dx = position[0] - emitter.center[0];
+        const float dy = position[1] - emitter.center[1];
+        const float dz = position[2] - emitter.center[2];
+        const float shape = (dx * dx + 1.12f * dz * dz + 1.55f * dy * dy) *
+                            emitter.inverseWidthSquared;
+        const float rollingDensity = emitter.densityRate * std::exp(-shape);
+        const float hotKernel =
+            emitter.hotDensityRate * std::exp(-4.2f * shape);
+        const float density = rollingDensity + hotKernel;
+        source.density += density;
+        source.heat +=
+            rollingDensity * emitter.smokeTemperature + hotKernel * 2550.0f;
+        source.velocityMomentum =
+            plus(source.velocityMomentum, scaled(emitter.velocity, density));
+    }
+    return source;
+}
+
+std::array<CoreEmitterFrame, 6> coreBloomEmitters(float time, float dt,
+                                                  std::uint32_t seed) noexcept {
+    constexpr std::array<float, 6> angles{0.18f, 1.28f, 2.35f,
+                                          3.41f, 4.48f, 5.55f};
+    constexpr std::array<float, 6> starts{1.02f, 1.12f, 1.20f,
+                                          1.28f, 1.36f, 1.44f};
+    constexpr std::array<float, 6> durations{0.42f, 0.40f, 0.38f,
+                                             0.36f, 0.34f, 0.32f};
+    std::array<CoreEmitterFrame, 6> emitters{};
+    const float seedPhase = float(seed & 255u) * (6.28318530718f / 256.0f);
+    for (std::size_t i = 0; i < emitters.size(); ++i) {
+        const float age = time - starts[i];
+        if (age < 0.0f || age > durations[i])
+            continue;
+        const float progress = smooth(0.0f, durations[i], age);
+        const float phase = seedPhase + 0.83f * float(i);
+        const float angle = angles[i] + 0.07f * std::sin(2.6f * age + phase);
+        const float radial = 0.12f + 0.47f * progress;
+        const float lobeHeight = 0.52f + 0.30f * progress +
+                                 0.14f * float(i % 3) +
+                                 0.07f * std::sin(3.0f * age + phase);
+        auto &emitter = emitters[i];
+        emitter.center = {0.02f + radial * std::cos(angle), lobeHeight,
+                          -0.03f + radial * std::sin(angle)};
+        emitter.velocity = {0.58f * std::cos(angle),
+                            0.52f + 0.12f * float(i % 2),
+                            0.58f * std::sin(angle)};
+        const float horizontal = 0.18f + 0.12f * progress;
+        const float vertical = 0.22f + 0.18f * progress;
+        emitter.inverseHorizontalSquared = 1.0f / (horizontal * horizontal);
+        emitter.inverseVerticalSquared = 1.0f / (vertical * vertical);
+        const float timing =
+            smooth(0.0f, 0.09f, age) *
+            (1.0f - smooth(durations[i] - 0.10f, durations[i], age));
+        const float variation = 0.84f + 0.16f * std::sin(phase * 1.23f);
+        const bool hotSite = i == 0 || i == 2 || i == 4;
+        emitter.densityRate =
+            (hotSite ? 2.55f : 1.25f) * dt * timing * variation;
+        emitter.temperature = hotSite ? 2450.0f : 580.0f + 95.0f * float(i % 3);
+    }
+    return emitters;
+}
+
+SmokeSource
+delayedCoreBloom(Vec3 position,
+                 const std::array<CoreEmitterFrame, 6> &emitters) noexcept {
+  SmokeSource source;
+  for (const auto &emitter : emitters) {
+    if (emitter.densityRate <= 0.0f)
+      continue;
+    const float dx = position[0] - emitter.center[0];
+    const float dy = position[1] - emitter.center[1];
+    const float dz = position[2] - emitter.center[2];
+    const float azimuthalBias =
+        1.0f + 0.10f * dx / (std::sqrt(dx * dx + dz * dz) + 0.08f);
+    const float shape =
+        (dx * dx + dz * dz) * emitter.inverseHorizontalSquared * azimuthalBias +
+        dy * dy * emitter.inverseVerticalSquared;
+    const float density = emitter.densityRate * std::exp(-shape);
+    source.density += density;
+    source.heat += density * emitter.temperature;
+    source.velocityMomentum =
+        plus(source.velocityMomentum, scaled(emitter.velocity, density));
+  }
+  return source;
+}
+
 } // namespace
 
 std::size_t SmokeVolumeField::Index(std::uint32_t x, std::uint32_t y,
                                     std::uint32_t z) const noexcept {
-    return (std::size_t(z) * current_.resolutionY + y) * current_.resolutionX + x;
+  return (std::size_t(z) * current_.resolutionY + y) * current_.resolutionX + x;
 }
 
-bool SmokeVolumeField::Initialize(const Config& config, std::string& error) {
-    Reset();
-    if (!finite3(config.originMeters) || !finite3(config.extentMeters) ||
-        config.extentMeters[0] <= 0.0f || config.extentMeters[1] <= 0.0f || config.extentMeters[2] <= 0.0f ||
-        config.resolutionX < 16 || config.resolutionY < 16 || config.resolutionZ < 16 ||
-        config.resolutionX > 256 || config.resolutionY > 256 || config.resolutionZ > 256) {
-        error = "Invalid smoke volume bounds or dimensions";
-        return false;
-    }
-    const float cellX = config.extentMeters[0] / float(config.resolutionX);
-    const float cellY = config.extentMeters[1] / float(config.resolutionY);
-    const float cellZ = config.extentMeters[2] / float(config.resolutionZ);
-    if (std::abs(cellX-cellY) > cellX*1e-4f || std::abs(cellX-cellZ) > cellX*1e-4f) {
-        error = "Smoke volume cells must have equal spacing";
-        return false;
-    }
-    const std::size_t count = std::size_t(config.resolutionX) * config.resolutionY * config.resolutionZ;
-    if (count > kMaximumCells) {
-        error = "Smoke volume cell count exceeds its configured memory limit";
-        return false;
-    }
+bool SmokeVolumeField::Initialize(const Config &config, std::string &error) {
+  Reset();
+  if (!finite3(config.originMeters) || !finite3(config.extentMeters) ||
+      config.extentMeters[0] <= 0.0f || config.extentMeters[1] <= 0.0f ||
+      config.extentMeters[2] <= 0.0f || config.resolutionX < 16 ||
+      config.resolutionY < 16 || config.resolutionZ < 16 ||
+      config.resolutionX > 256 || config.resolutionY > 256 ||
+      config.resolutionZ > 256 ||
+      (config.style != Style::Mushroom && config.style != Style::TrailBurst &&
+       config.style != Style::ClusterBloom)) {
+    error = "Invalid smoke volume bounds or dimensions";
+    return false;
+  }
+  const float cellX = config.extentMeters[0] / float(config.resolutionX);
+  const float cellY = config.extentMeters[1] / float(config.resolutionY);
+  const float cellZ = config.extentMeters[2] / float(config.resolutionZ);
+  if (std::abs(cellX - cellY) > cellX * 1e-4f ||
+      std::abs(cellX - cellZ) > cellX * 1e-4f) {
+    error = "Smoke volume cells must have equal spacing";
+    return false;
+  }
+  const std::size_t count =
+      std::size_t(config.resolutionX) * config.resolutionY * config.resolutionZ;
+  if (count > kMaximumCells) {
+    error = "Smoke volume cell count exceeds its configured memory limit";
+    return false;
+  }
 
-    config_ = config;
-    current_.originMeters = config.originMeters;
-    current_.extentMeters = config.extentMeters;
-    current_.resolutionX = config.resolutionX;
-    current_.resolutionY = config.resolutionY;
-    current_.resolutionZ = config.resolutionZ;
-    current_.densityKgPerM3.assign(count, 0.0f);
-    current_.temperatureKelvin.assign(count, kAmbientTemperatureKelvin);
-    current_.velocityMetersPerSecond.assign(count, Vec3{0.0f, 0.0f, 0.0f});
-    current_.materialOffsetMeters.assign(count, Vec3{0.0f, 0.0f, 0.0f});
-    next_.originMeters = config.originMeters;
-    next_.extentMeters = config.extentMeters;
-    next_.resolutionX = config.resolutionX;
-    next_.resolutionY = config.resolutionY;
-    next_.resolutionZ = config.resolutionZ;
-    next_.densityKgPerM3.resize(count);
-    next_.temperatureKelvin.resize(count);
-    next_.velocityMetersPerSecond.resize(count);
-    next_.materialOffsetMeters.resize(count);
-    initialized_ = true;
-    if (!SeedExplosion(error)) {
-        Reset();
-        return false;
-    }
-    generation_ = 1;
-    return true;
+  config_ = config;
+  current_.originMeters = config.originMeters;
+  current_.extentMeters = config.extentMeters;
+  current_.resolutionX = config.resolutionX;
+  current_.resolutionY = config.resolutionY;
+  current_.resolutionZ = config.resolutionZ;
+  current_.densityKgPerM3.assign(count, 0.0f);
+  current_.temperatureKelvin.assign(count, kAmbientTemperatureKelvin);
+  current_.velocityMetersPerSecond.assign(count, Vec3{0.0f, 0.0f, 0.0f});
+  current_.materialOffsetMeters.assign(count, Vec3{0.0f, 0.0f, 0.0f});
+  next_.originMeters = config.originMeters;
+  next_.extentMeters = config.extentMeters;
+  next_.resolutionX = config.resolutionX;
+  next_.resolutionY = config.resolutionY;
+  next_.resolutionZ = config.resolutionZ;
+  next_.densityKgPerM3.resize(count);
+  next_.temperatureKelvin.resize(count);
+  next_.velocityMetersPerSecond.resize(count);
+  next_.materialOffsetMeters.resize(count);
+  initialized_ = true;
+  if (!SeedExplosion(error)) {
+    Reset();
+    return false;
+  }
+  generation_ = 1;
+  return true;
 }
 
 bool SmokeVolumeField::SeedExplosion(std::string& error) {
@@ -110,6 +354,27 @@ bool SmokeVolumeField::SeedExplosion(std::string& error) {
                     current_.originMeters[2] + (float(z)+0.5f)*dz};
                 const float dx = position[0]-originX;
                 const float dz = position[2]-originZ;
+                if (config_.style != Style::Mushroom) {
+                    const float dy = position[1] - ignitionY;
+                    const float horizontalRadius = config_.style == Style::TrailBurst ? 0.092f : 0.16f;
+                    const float verticalRadius = config_.style == Style::TrailBurst ? 0.082f : 0.14f;
+                    const float envelope = std::exp(-(dx*dx+dz*dz)/(horizontalRadius*horizontalRadius) -
+                                                    dy*dy/(verticalRadius*verticalRadius));
+                    const std::size_t index = Index(x,y,z);
+                    const float density = 0.70f * envelope;
+                    const float radial = std::sqrt(dx*dx+dz*dz);
+                    const float radialSpeed = config_.style == Style::TrailBurst ? 0.0f : 0.28f;
+                    current_.densityKgPerM3[index] = density;
+                    if (density > 0.012f) {
+                        current_.temperatureKelvin[index] = kAmbientTemperatureKelvin +
+                            (config_.style == Style::TrailBurst ? 700.0f : 1450.0f) * envelope;
+                        current_.velocityMetersPerSecond[index] = {
+                            radialSpeed * dx / (radial + 0.02f), 0.28f,
+                            radialSpeed * dz / (radial + 0.02f)};
+                        ++seededCells;
+                    }
+                    continue;
+                }
                 const float radial = std::sqrt(dx*dx+dz*dz);
                 const float height = position[1]-ignitionY;
                 const float broad = turbulence({dx*0.9f,position[1]*0.8f,dz*0.9f},config_.seed);
@@ -153,7 +418,9 @@ bool SmokeVolumeField::SeedExplosion(std::string& error) {
         }
     }
     if (seededCells < 16) {
-        error = "Smoke volume resolution does not capture the initial explosion";
+        const std::size_t minimumSeedCells = config_.style == Style::Mushroom ? 16u : 1u;
+        if (seededCells >= minimumSeedCells) return true;
+        error = "Smoke volume resolution does not capture the initial smoke source";
         return false;
     }
     return true;
@@ -257,10 +524,13 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
     const float densityRetention = std::exp(-0.085f*dt);
     const float temperatureRetention = std::exp(-0.50f*dt);
     const float velocityRetention = std::exp(-0.38f*dt);
-    const float time = float(current_.timeSeconds);
+    const float effectTime = float(current_.timeSeconds);
+    const float delayedPlumeSeconds = config_.style == Style::TrailBurst ? 1.10f : 0.0f;
+    const float time = effectTime - delayedPlumeSeconds;
     const float headHeight = 0.52f+0.90f*time+0.03f*time*time;
     const float headRiseSpeed = 0.90f+0.06f*time;
-    const float circulationWindow = smooth(0.72f,1.02f,time)*(1.0f-smooth(4.65f,5.15f,time));
+    const float circulationWindow = config_.style == Style::ClusterBloom ? 0.0f :
+        smooth(0.72f,1.02f,time)*(1.0f-smooth(4.65f,5.15f,time));
     const float radiusProgress = std::clamp((time-0.72f)/0.93f,0.0f,1.0f);
     const float headRadius = 0.08f+0.72f*smooth(0.72f,1.65f,time)+
                              0.18f*std::max(0.0f,time-1.65f);
@@ -307,7 +577,8 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
     }
     const float crownGrowthForBounds=smooth(0.72f,1.05f,time);
     const float crownFadeForBounds=1.0f-smooth(3.85f,4.45f,time);
-    const bool activeCrown=crownGrowthForBounds*crownFadeForBounds>1.0e-4f || circulationWindow>0.0f;
+    const bool activeCrown=config_.style != Style::ClusterBloom &&
+        (crownGrowthForBounds*crownFadeForBounds>1.0e-4f || circulationWindow>0.0f);
     float sourceRadius=0.0f;
     float sourceMinimumY=maximum[1],sourceMaximumY=current_.originMeters[1];
     if (1.0f-smooth(3.15f,4.25f,time)>1.0e-4f) {
@@ -321,6 +592,16 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
         sourceRadius=std::max(sourceRadius,1.30f);
         sourceMinimumY=std::min(sourceMinimumY,0.52f-1.10f);
         sourceMaximumY=std::max(sourceMaximumY,0.52f+1.10f);
+    }
+    if (config_.style == Style::TrailBurst && effectTime < 1.42f) {
+        sourceRadius = std::max(sourceRadius, 2.24f);
+        sourceMinimumY = std::min(sourceMinimumY, -0.10f);
+        sourceMaximumY = std::max(sourceMaximumY, 2.70f);
+    }
+    if (config_.style == Style::ClusterBloom && effectTime < 2.08f) {
+        sourceRadius = std::max(sourceRadius, 2.40f);
+        sourceMinimumY = std::min(sourceMinimumY, -0.10f);
+        sourceMaximumY = std::max(sourceMaximumY, 3.45f);
     }
     if (activeCrown) {
         sourceRadius=std::max(sourceRadius,headRadius+1.55f);
@@ -360,6 +641,12 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
     std::fill(next_.temperatureKelvin.begin(),next_.temperatureKelvin.end(),kAmbientTemperatureKelvin);
     std::fill(next_.velocityMetersPerSecond.begin(),next_.velocityMetersPerSecond.end(),Vec3{0.0f,0.0f,0.0f});
     std::fill(next_.materialOffsetMeters.begin(),next_.materialOffsetMeters.end(),Vec3{0.0f,0.0f,0.0f});
+    const auto trailSourceFrames = config_.style == Style::TrailBurst
+        ? trailEmitters(effectTime,dt,config_.seed) : std::array<EmitterFrame,6>{};
+    const auto clusterSourceFrames = config_.style == Style::ClusterBloom
+        ? clusterEmitters(effectTime,dt,config_.seed) : std::array<EmitterFrame,7>{};
+    const auto coreSourceFrames = config_.style == Style::TrailBurst
+        ? coreBloomEmitters(effectTime,dt,config_.seed) : std::array<CoreEmitterFrame,6>{};
 
     // All transported channels use the same backtraced location. Resolve its
     // trilinear footprint once instead of repeating three coordinate clamps,
@@ -466,7 +753,10 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
                 const float crownGrowth = smooth(0.72f,1.05f,time);
                 const float crownSourceFade = 1.0f-smooth(3.85f,4.45f,time);
                 const float lateCrownFeed = 1.0f-0.55f*smooth(2.35f,3.35f,time);
-                const float wakeSourceFade = 1.0f-smooth(3.15f,4.25f,time);
+    const float wakeSourceFade = config_.style == Style::ClusterBloom ? 0.0f :
+        (config_.style == Style::TrailBurst ?
+            smooth(0.30f,0.55f,time)*(1.0f-smooth(3.15f,4.25f,time)) :
+            1.0f-smooth(3.15f,4.25f,time));
                 const float radialFromIgnition = std::sqrt((position[0]-0.02f)*(position[0]-0.02f)+
                                                            (position[2]+0.03f)*(position[2]+0.03f));
                 float crownDensity = 0.0f;
@@ -531,6 +821,7 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
                     crownDensity = 0.45f*dt*crownGrowth*crownSourceFade*lateCrownFeed*
                         (0.88f*crownRing+(0.14f+0.33f*centralCanopy)*crownTop+0.66f*lowerLip)*surfaceRoughness*
                         edgeFade*threeSigmaFade*lobePattern*sourcePulse;
+                    if (config_.style == Style::ClusterBloom) crownDensity = 0.0f;
                 }
                 float wakeDensity = 0.0f;
                 const float stemDeltaX=position[0]-stemAxisX[y];
@@ -544,7 +835,18 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
                         smooth(0.025f,0.085f,position[1])*
                         (1.0f-smooth(headHeight-0.45f,headHeight-0.16f,position[1]))*edgeFade;
                 }
-                const float addedDensity = crownDensity+wakeDensity;
+                SmokeSource styleSource;
+                if (config_.style == Style::TrailBurst) {
+                    styleSource = trailBurstSource(position, trailSourceFrames);
+                    const SmokeSource core = delayedCoreBloom(position,coreSourceFrames);
+                    styleSource.density += core.density;
+                    styleSource.heat += core.heat;
+                    styleSource.velocityMomentum = plus(styleSource.velocityMomentum,
+                                                        core.velocityMomentum);
+                } else if (config_.style == Style::ClusterBloom) {
+                    styleSource = clusterBloomSource(position, clusterSourceFrames);
+                }
+                const float addedDensity = crownDensity+wakeDensity+styleSource.density;
                 if (addedDensity > 1e-7f) {
                     const float mixedDensity = density+addedDensity;
                     const Vec3 wakeMaterial{0.02f+stemDeltaX,position[1],-0.03f+stemDeltaZ};
@@ -559,10 +861,14 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
                     const float targetVz = (position[2]+0.03f)/(radialFromIgnition+1e-3f)*targetRadialSpeed;
                     const float targetVy = 0.18f*crownDensity/(addedDensity+1e-6f)+0.08f*wakeDensity/(addedDensity+1e-6f);
                     const float crownTemperature = 730.0f+920.0f*(1.0f-smooth(0.35f,1.40f,time));
-                    const float sourceHeat = crownTemperature*crownDensity+460.0f*wakeDensity;
+                    const float sourceHeat = crownTemperature*crownDensity+460.0f*wakeDensity+
+                                             styleSource.heat;
                     temperature = (temperature*density+sourceHeat)/mixedDensity;
-                    velocity = scaled(plus(scaled(velocity,density),
-                        Vec3{targetVx*addedDensity,targetVy*addedDensity,targetVz*addedDensity}),1.0f/mixedDensity);
+                    const Vec3 baseMomentum{targetVx*addedDensity,
+                                            targetVy*addedDensity,
+                                            targetVz*addedDensity};
+                    velocity = scaled(plus(plus(scaled(velocity,density),baseMomentum),
+                                           styleSource.velocityMomentum),1.0f/mixedDensity);
                     density = mixedDensity;
                 }
 
@@ -651,7 +957,7 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
     current_.velocityMetersPerSecond.swap(next_.velocityMetersPerSecond);
     current_.materialOffsetMeters.swap(next_.materialOffsetMeters);
     current_.timeSeconds = next_.timeSeconds;
-    AdvanceFolds(dt,headHeight,headRadius);
+    if (config_.style != Style::ClusterBloom) AdvanceFolds(dt,headHeight,headRadius);
     ++generation_;
     return true;
 }

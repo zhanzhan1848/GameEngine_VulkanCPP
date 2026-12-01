@@ -12,6 +12,12 @@ namespace primal::fluid {
 // puff. Coordinates use metres with +Y up. Samples are stored X-fastest.
 class SmokeVolumeField {
 public:
+    enum class Style : std::uint8_t {
+        Mushroom,
+        TrailBurst,
+        ClusterBloom
+    };
+
     struct Config {
         Vec3 originMeters{-2.7f, -0.45f, -2.7f};
         Vec3 extentMeters{5.4f, 8.4f, 5.4f};
@@ -23,6 +29,7 @@ public:
         // the desktop/high-detail presentation. Standard bridge presets can
         // keep the legacy field evolution by setting this false.
         bool highFidelity{true};
+        Style style{Style::Mushroom};
     };
 
     struct Snapshot {
