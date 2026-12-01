@@ -15,6 +15,9 @@
         <button type="button" data-case="0" aria-pressed="true">水滴撞击</button>
         <button type="button" data-case="1" aria-pressed="false">爆炸烟云</button>
         <button type="button" data-case="2" aria-pressed="false">水与浮球</button>
+        <button type="button" data-case="3" aria-pressed="false">循环喷泉</button>
+        <button type="button" data-case="4" aria-pressed="false">风浪海面</button>
+        <button type="button" data-case="5" aria-pressed="false">溃坝冲流</button>
       </nav>
     </header>
     <section class="stage" aria-label="实时三维视图">
@@ -42,7 +45,7 @@
     </section>
     <dl class="metrics" aria-label="原生求解器数据">
       <div><dt>模拟时间</dt><dd><output id="time">—</output> <small>s</small></dd></div>
-      <div class="mesh-metric"><dt>水面三角形</dt><dd id="triangles">—</dd></div>
+      <div class="mesh-metric"><dt>表面三角形</dt><dd id="triangles">—</dd></div>
       <div class="smoke-metric" hidden><dt>烟场网格</dt><dd id="grid">—</dd></div>
       <div class="ball-metric" hidden><dt>水对球的竖直力</dt><dd><output id="lift">—</output> <small>N</small></dd></div>
       <div class="ball-metric" hidden><dt>球对水的竖直力</dt><dd><output id="reaction">—</output> <small>N</small></dd></div>

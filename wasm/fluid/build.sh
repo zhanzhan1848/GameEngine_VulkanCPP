@@ -9,6 +9,7 @@ python3 "$root/wasm/fluid/case-config.py" "$temp/FluidReferenceCases.h"
 em++ -std=c++20 -O3 -DNDEBUG -DPRIMAL_FLUID_SERIAL -I"$temp" -I"$root" -I"$root/Engine" \
   "$root/wasm/fluid/native.cpp" "$root/Engine/Fluid/SmokeVolume.cpp" \
   "$root/Engine/Fluid/LiquidSolver.cpp" "$root/Engine/Fluid/LiquidSurfaceMesh.cpp" \
+  "$root/Engine/Fluid/WaterFountain.cpp" "$root/Engine/Fluid/OceanSurface.cpp" "$root/Engine/Fluid/OceanWaveMesh.cpp" \
   "$root/Engine/Fluid/CoupledWaterSphere.cpp" --no-entry \
   -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=worker,web,node \
   -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=33554432 -sMAXIMUM_MEMORY=268435456 \

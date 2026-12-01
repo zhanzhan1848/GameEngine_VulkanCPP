@@ -10,7 +10,7 @@ const m = await createFluid({ wasmBinary: await readFile(path.join(directory, 'f
 const status = value => assert.equal(value, 1, m.UTF8ToString(m._fluid_error()));
 const advance = count => { for (let i=0; i<count; i++) status(m._fluid_step()); };
 const getStats = () => new Float32Array(m.HEAPF32.buffer, m._fluid_stats(), 8).slice();
-function mesh() {
+function mesh(openSurface = false) {
   const count = m._fluid_vertex_count(), indices = m._fluid_index_count();
   assert.ok(count > 16 && indices > 24 && indices % 3 === 0);
   const data = new Float32Array(m.HEAPF32.buffer, m._fluid_vertices(), 9*count);
@@ -19,7 +19,7 @@ function mesh() {
   let maxY = -Infinity;
   for (let v=0; v<count; ++v) {
     const i=v*9, normal=Math.hypot(data[i+3], data[i+4], data[i+5]);
-    assert.ok(normal > 0.98 && normal < 1.02 && data[i+8] > 0);
+    assert.ok(normal > 0.98 && normal < 1.02 && (openSurface || data[i+8] > 0));
     maxY=Math.max(maxY,data[i+1]);
   }
   for (let t=0; t<indices; t+=3) {
@@ -30,7 +30,13 @@ function mesh() {
       edges.set(key,1+(edges.get(key)??0));
     }
   }
-  for (const n of edges.values()) assert.equal(n,2,'closed surface');
+  if (openSurface) {
+    const counts = Array.from(edges.values());
+    assert.ok(counts.includes(1), 'ocean patch has an open boundary');
+    assert.ok(counts.every(n => n === 1 || n === 2), 'manifold ocean surface');
+  } else {
+    for (const n of edges.values()) assert.equal(n, 2, 'closed surface');
+  }
   return maxY;
 }
 status(m._fluid_reset(0));
@@ -107,6 +113,44 @@ mesh();
 status(m._fluid_reset(2));
 assert.equal(getStats()[1],initialBallY);
 assert.equal(m._fluid_time(),0);
-assert.equal(m._fluid_reset(3),0);
+// Measure the native output meshes rather than the screen-space shader.
+status(m._fluid_reset(3));
+const poolTop = mesh();
+advance(27);
+assert.ok(mesh() > poolTop + 1.0, 'the fountain must rise above its nozzle');
+advance(66);
+assert.ok(mesh() > poolTop + 1.0, 'the jet must continue after the first parcels fall');
+assert.equal(m._fluid_push(), 0);
+
+function vertices() {
+  return new Float32Array(m.HEAPF32.buffer, m._fluid_vertices(), 9*m._fluid_vertex_count());
+}
+status(m._fluid_reset(4));
+assert.ok(mesh(true) > 0.3, 'ocean swells have nonzero height');
+const initialOcean = vertices().slice();
+advance(12);
+const oceanNow = vertices();
+let heightChange = 0, normalChange = 0;
+for (let i = 0; i < initialOcean.length; i += 9) {
+  heightChange += Math.abs(initialOcean[i+1] - oceanNow[i+1]);
+  normalChange += Math.abs(initialOcean[i+3] - oceanNow[i+3]);
+}
+assert.ok(heightChange/m._fluid_vertex_count() > 0.08, 'waves must propagate across the patch');
+assert.ok(normalChange/m._fluid_vertex_count() > 0.02, 'wave normals must follow the changing geometry');
+status(m._fluid_reset(4));
+assert.deepEqual(vertices(), initialOcean, 'restart must restore the original wave phase');
+
+function frontX() {
+  const data = vertices(), x = [];
+  for (let i = 0; i < data.length; i += 9) x.push(data[i]);
+  x.sort((a,b) => a-b);
+  return x[Math.floor(x.length * 0.9)];
+}
+status(m._fluid_reset(5));
+const damTop = mesh(), damFront = frontX();
+advance(24);
+assert.ok(mesh() < damTop * 0.85, 'the dam-break column must collapse');
+assert.ok(frontX() > damFront + 0.7, 'the water front must move down the dry channel');
+assert.equal(m._fluid_reset(6),0);
 assert.ok(m.UTF8ToString(m._fluid_error()).length>0);
-console.log('Three WebAssembly fluid reference cases passed.');
+console.log('Six WebAssembly fluid reference cases passed.');

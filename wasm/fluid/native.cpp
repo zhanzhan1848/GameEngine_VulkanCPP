@@ -1,6 +1,9 @@
 #include "Fluid/CoupledWaterSphere.h"
+#include "Fluid/DamBreak.h"
 #include "Fluid/LiquidDropImpact.h"
 #include "Fluid/LiquidSurfaceMesh.h"
+#include "Fluid/OceanWaveMesh.h"
+#include "Fluid/WaterFountain.h"
 #include "Fluid/SmokeOptics.h"
 #include "Fluid/SmokeVolume.h"
 #include "FluidReferenceCases.h"
@@ -17,7 +20,7 @@
 namespace {
 using namespace primal::fluid;
 
-enum class Example { water, explosion, sphere };
+enum class Example { water, explosion, sphere, fountain, ocean, damBreak };
 constexpr double frameSeconds = 1.0 / 30.0;
 constexpr float solverStepSeconds = 1.0f / 120.0f;
 constexpr float dropSpacing = std::max(0.065f,reference_case::liquidParticleSpacingMeters);
@@ -29,6 +32,8 @@ struct Preview {
     LiquidSolver liquid;
     SmokeVolumeField smoke;
     CoupledWaterSphere coupled;
+    WaterFountain fountain;
+    OceanWaveMesh ocean;
     LiquidSurfaceMeshData surface;
     LiquidSurfaceMeshConfig meshSettings;
     std::vector<std::uint8_t> densityHeat;
@@ -64,7 +69,7 @@ struct Preview {
     }
 
     bool initialize(int kind) {
-        if (kind < 0 || kind > 2) {
+        if (kind < 0 || kind > static_cast<int>(Example::damBreak)) {
             error = "Unknown fluid example";
             return false;
         }
@@ -85,8 +90,21 @@ struct Preview {
         case Example::sphere:
             if (!initializeSphere()) return false;
             break;
+        case Example::fountain:
+            if (!fountain.Configure({}, error)) return false;
+            break;
+        case Example::ocean:
+            if (!ocean.Configure({}, error)) return false;
+            break;
+        case Example::damBreak:
+            meshSettings = {0.04f, 0.175f, 0.65f};
+            if (!InitializeDamBreak(liquid)) {
+                error = "Could not seed the dam-break reservoir";
+                return false;
+            }
+            break;
         }
-        ready = publish();
+        ready = publish(0.0);
         return ready;
     }
 
@@ -124,9 +142,17 @@ struct Preview {
         return BuildLiquidSurfaceMesh(coupled.waterParticles(),meshSettings,surface,&error);
     }
 
-    bool publish() {
+    const LiquidSurfaceMeshData& mesh() const {
+        return example == Example::ocean ? ocean.data() : surface;
+    }
+
+    bool publish(double seconds) {
+        if (example == Example::ocean)
+            return ocean.Update(kOceanReferenceWaves, seconds, error);
+        if (example == Example::fountain)
+            return fountain.BuildSurface(kFountainSurfaceMesh, surface, error);
         if (example == Example::sphere) return publishSphere();
-        if (example == Example::water)
+        if (example == Example::water || example == Example::damBreak)
             return BuildLiquidSurfaceMesh(liquid.particles(),meshSettings,surface,&error);
 
         const auto& field = smoke.snapshot();
@@ -149,6 +175,7 @@ struct Preview {
         if (!ready) return false;
         switch (example) {
         case Example::water:
+        case Example::damBreak:
             for (unsigned i = 0; i < 4; ++i) {
                 if (!liquid.Step(solverStepSeconds)) {
                     error = "The liquid solver rejected its fixed step";
@@ -162,8 +189,14 @@ struct Preview {
         case Example::sphere:
             if (!advanceSphere()) return ready = false;
             break;
+        case Example::fountain:
+            if (!fountain.Advance(frameSeconds, error)) return ready = false;
+            break;
+        case Example::ocean:
+            // The wave spectrum is evaluated at the next logical time in publish().
+            break;
         }
-        ready = publish();
+        ready = publish((frames + 1) * frameSeconds);
         if (ready) ++frames;
         return ready;
     }
@@ -190,10 +223,10 @@ int fluid_push() { return preview.ready && preview.example == Example::sphere &&
 double fluid_time() { return preview.frames * frameSeconds; }
 float fluid_extinction() { return reference_case::smokeExtinctionM2PerKg; }
 const char* fluid_error() { return preview.error.c_str(); }
-const LiquidSurfaceVertex* fluid_vertices() { return preview.surface.vertices.data(); }
-unsigned fluid_vertex_count() { return static_cast<unsigned>(preview.surface.vertices.size()); }
-const std::uint32_t* fluid_indices() { return preview.surface.indices.data(); }
-unsigned fluid_index_count() { return static_cast<unsigned>(preview.surface.indices.size()); }
+const LiquidSurfaceVertex* fluid_vertices() { return preview.mesh().vertices.data(); }
+unsigned fluid_vertex_count() { return static_cast<unsigned>(preview.mesh().vertices.size()); }
+const std::uint32_t* fluid_indices() { return preview.mesh().indices.data(); }
+unsigned fluid_index_count() { return static_cast<unsigned>(preview.mesh().indices.size()); }
 const std::uint8_t* fluid_volume() { return preview.densityHeat.data(); }
 const Vec3* fluid_material() { return preview.smoke.snapshot().materialOffsetMeters.data(); }
 unsigned fluid_nx() { return preview.smoke.snapshot().resolutionX; }

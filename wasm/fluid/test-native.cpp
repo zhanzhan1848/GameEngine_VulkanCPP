@@ -36,7 +36,7 @@ std::array<float,256> surfaceHeights() {
 int main() {
     // Launch and switch the same singleton used by the WASM worker. A reset
     // releases the old renderer's data and restores the initial state and clock.
-    for (int example : {0, 1, 2, 0}) {
+    for (int example : {0, 1, 2, 3, 4, 5, 0}) {
         assert(fluid_reset(example));
         assert(fluid_time() == 0.0);
         assert((fluid_index_count() > 0) == (example != 1));

@@ -21,7 +21,9 @@ vec3 cameraRay(vec2 pixel) {
 `;
 const sceneShader = `
 uniform vec4 ball;
-uniform float floorY, cellSize, basinHalfWidth;
+uniform float floorY, cellSize;
+uniform vec2 basinHalfExtent;
+uniform int sceneCase;
 const vec3 sun=vec3(.46,.79,-.40);
 vec3 sky(vec3 d) {
     vec3 base=mix(vec3(.30,.40,.49),vec3(.064,.12,.205),smoothstep(-.02,.68,d.y));
@@ -43,14 +45,18 @@ vec3 ballColor(vec3 p,vec3 d) {
     return paint*(.46+.57*l)+vec3(.82,.78,.65)*spec*.65;
 }
 vec3 floorColor(vec3 p) {
+    if(sceneCase == 4) {
+        float depth=mix(.48,.86,clamp((p.y+14.)/14.,0.,1.));
+        return mix(vec3(.012,.065,.105),vec3(.018,.22,.30),depth);
+    }
     vec2 q=p.xz/cellSize;
     vec2 dist=abs(fract(q+.5)-.5);
     float line=1.-smoothstep(.004,.020,min(dist.x,dist.y));
     float fade=exp(-.028*length(q));
     vec3 base=mix(vec3(.218,.287,.339),vec3(.28,.355,.399),fade);
     base=mix(base,base*1.24,line*fade*.55);
-    if(basinHalfWidth>0.) {
-        vec2 pos=abs(p.xz)/basinHalfWidth;
+    if(basinHalfExtent.x>0. && basinHalfExtent.y>0.) {
+        vec2 pos=abs(p.xz)/basinHalfExtent;
         float edge=max(pos.x,pos.y);
         float tile=1.-smoothstep(1.09,1.105,edge);
         float grout=1.-smoothstep(.008,.035,min(dist.x,dist.y));
@@ -98,16 +104,78 @@ void main(){
     vec3 reflection=reflect(d,n);
     float facing=max(dot(-d,n),0.);
     float fresnel=.022+.978*pow(1.-facing,5.);
-    float distanceInWater=clamp(wt/max(.22,dot(-d,n)),.045,2.);
-    vec3 trans=exp(-distanceInWater*vec3(4.1,1.14,.68));
+    float thinWater=sceneCase==3?.48:1.;
+    float distanceInWater=clamp(wt*thinWater/max(.22,dot(-d,n)),.045,2.);
+    vec3 absorption=sceneCase==3?vec3(2.1,.68,.42):vec3(4.1,1.14,.68);
+    vec3 trans=exp(-distanceInWater*absorption);
     vec3 through=environment(wp+bend*.002,bend)*trans+vec3(.025,.33,.40)*(1.-trans);
     vec3 reflected=environment(wp+reflection*.004,reflection);
-    float gloss=pow(max(dot(n,normalize(sun-d)),0.),105.);
+    float glossPower=sceneCase==4?44.:(sceneCase==3?74.:105.);
+    float gloss=pow(max(dot(n,normalize(sun-d)),0.),glossPower);
     float slope=clamp(1.-abs(n.y),0.,1.);
     vec3 water=mix(through,reflected,clamp(fresnel+.095,0.,1.))+
         vec3(.035,.10,.105)*slope+vec3(1.,.97,.86)*gloss*.80;
+    if(sceneCase == 4) {
+        float broad=sin(dot(wp.xz,vec2(.72,.38))*.91)*sin(dot(wp.xz,vec2(-.24,.87))*.64);
+        float crest=smoothstep(.24,.86,wp.y);
+        float foam=max(smoothstep(.24,.52,slope)*.54,crest*.48)*smoothstep(-.32,.38,broad);
+        water=mix(water,vec3(.78,.90,.93),foam*.84);
+        water=mix(water,vec3(.04,.28,.34),smoothstep(.17,.48,slope)*.16);
+        water=mix(water,vec3(.065,.28,.36),.23);
+        water+=vec3(.11,.18,.20)*gloss*.50;
+        float edgeDistance=min(basinHalfExtent.x-abs(wp.x),basinHalfExtent.y-abs(wp.z));
+        water=mix(water,floorColor(vec3(wp.x,-1.6,wp.z)),1.-smoothstep(0.,1.8,edgeDistance));
+    } else if(sceneCase == 3) {
+        water=mix(water,vec3(.08,.40,.49),.20);
+        water+=vec3(.14,.21,.22)*gloss*.42;
+    }
     color=vec4(water,1.);
 }`;
+const fixtureVertex = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 point;
+layout(location=1) in vec3 normal;
+out vec3 wp,wn;
+${cameraShader}
+void main(){wp=point;wn=normal;gl_Position=projectPoint(point);}
+`;
+const fixtureFragment = `#version 300 es
+precision highp float;
+in vec3 wp,wn;out vec4 color;
+uniform vec3 eye,materialColor;
+const vec3 sun=vec3(.46,.79,-.40);
+void main(){
+    vec3 n=normalize(wn),d=normalize(wp-eye);
+    float diffuse=.25+.72*max(dot(n,sun),0.);
+    float spec=pow(max(dot(reflect(-sun,n),-d),0.),42.);
+    color=vec4(materialColor*diffuse+vec3(.67,.76,.82)*spec*.7,1.);
+}`;
+
+function createFountainFixtures(gl) {
+    const fixture=(vertices,indices,color)=>{
+        const vao=gl.createVertexArray(),vbo=gl.createBuffer(),ibo=gl.createBuffer();
+        gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ibo);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);
+        for(const [i,n,offset] of [[0,3,0],[1,3,12]]){
+            gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,n,gl.FLOAT,false,36,offset);
+        }
+        return {vao,count:indices.length,color};
+    };
+    const nozzle=()=>{
+        const start=[-.47,.10,0],end=[-.4585,.17,0],axis=[end[0]-start[0],end[1]-start[1],0];
+        const length=Math.hypot(...axis);axis[0]/=length;axis[1]/=length;
+        const u=[axis[1],-axis[0],0],v=[0,0,1],segments=20,vertices=[],indices=[];
+        for(let ring=0;ring<2;ring++)for(let i=0;i<=segments;i++){
+            const angle=i/segments*Math.PI*2,c=Math.cos(angle),s=Math.sin(angle),radius=.024;
+            const normal=[u[0]*c,u[1]*c,s],center=ring?end:start;
+            vertices.push(center[0]+normal[0]*radius,center[1]+normal[1]*radius,center[2]+normal[2]*radius,
+                normal[0],normal[1],normal[2],0,0,0);
+        }
+        for(let i=0;i<segments;i++){const a=i,b=segments+1+i;indices.push(a,b,a+1,a+1,b,b+1);}
+        return fixture(new Float32Array(vertices),new Uint32Array(indices),[.12,.18,.22]);
+    };
+    return [nozzle()];
+}
 const stageFragment = `#version 300 es
 precision highp float;
 precision highp sampler3D;
@@ -223,10 +291,11 @@ export class FluidRenderer {
         this.gl=gl;
         this.stage=program(gl,fullscreenVertex,stageFragment);
         this.water=program(gl,waterVertex,waterFragment);
+        this.fixture=program(gl,fixtureVertex,fixtureFragment);
         this.uniforms=new Map();
-        for(const p of [this.stage,this.water]){
+        for(const p of [this.stage,this.water,this.fixture]){
             const u={};
-            for(const name of ['eye','forward','up','side','viewport','focal','floorY','cellSize','basinHalfWidth','ball','isSmoke','volume','material','hasMaterial','extinction'])
+            for(const name of ['eye','forward','up','side','viewport','focal','floorY','cellSize','basinHalfExtent','sceneCase','ball','isSmoke','volume','material','hasMaterial','extinction','materialColor'])
                 u[name]=gl.getUniformLocation(p,name);
             this.uniforms.set(p,u);
         }
@@ -239,6 +308,7 @@ export class FluidRenderer {
             gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,n,gl.FLOAT,false,36,offset);
         }
         this.volume=gl.createTexture();this.material=gl.createTexture();
+        this.fountainFixtures=createFountainFixtures(gl);
         this.floatLinear=!!gl.getExtension('OES_texture_float_linear');
         this.configureTexture(this.volume,0,gl.LINEAR);
         gl.texImage3D(gl.TEXTURE_3D,0,gl.RG8,1,1,1,0,gl.RG,gl.UNSIGNED_BYTE,new Uint8Array(2));
@@ -257,13 +327,18 @@ export class FluidRenderer {
     resetCamera(){
         const smoke=this.kind===1;
         this.yaw=smoke?-.23:.66;this.pitch=smoke?.105:.44;
-        this.distance=smoke?7.75:(this.kind===2?1.86:1.64);
-        this.target=smoke?[.02,2.54,-.03]:[0,this.kind===2?.075:.105,0];
+        if(this.kind===1){this.pitch=.105;this.distance=7.75;this.target=[.02,2.54,-.03];return;}
+        if(this.kind===2){this.pitch=.44;this.distance=1.86;this.target=[0,.075,0];return;}
+        if(this.kind===3){this.yaw=.08;this.pitch=.35;this.distance=3.2;this.target=[.02,.78,0];return;}
+        if(this.kind===4){this.pitch=.27;this.distance=9.5;this.target=[0,.25,0];return;}
+        if(this.kind===5){this.pitch=.32;this.distance=3.05;this.target=[0,.32,0];return;}
+        this.pitch=.44;this.distance=1.64;this.target=[0,.105,0];
     }
     rotate(dx,dy){this.yaw+=dx;this.pitch=Math.min(1.38,Math.max(.045,this.pitch+dy));}
     zoom(factor){
         const smoke=this.kind===1;
-        this.distance=Math.min(smoke?16:6,Math.max(smoke?4.3:1.15,this.distance*factor));
+        const ocean=this.kind===4;
+        this.distance=Math.min(smoke?16:(ocean?32:6),Math.max(smoke?4.3:(ocean?4:1.15),this.distance*factor));
     }
     update(frame){
         const gl=this.gl;
@@ -306,8 +381,12 @@ export class FluidRenderer {
         const activate=(p)=>{
             const u=this.uniforms.get(p);gl.useProgram(p);
             gl.uniform3fv(u.eye,eye);gl.uniform3fv(u.side,side);gl.uniform3fv(u.up,up);gl.uniform3fv(u.forward,forward);
-            gl.uniform2f(u.viewport,w,h);gl.uniform1f(u.focal,this.kind===1?2.17:2.26);
-            gl.uniform1f(u.basinHalfWidth,this.kind===0?.60:this.kind===2?.74:0.);gl.uniform1f(u.cellSize,this.kind===1?1.:.15);gl.uniform1f(u.floorY,this.kind===1?0.:-.018);gl.uniform4fv(u.ball,this.ball);
+            gl.uniform2f(u.viewport,w,h);gl.uniform1f(u.focal,this.kind===1?2.17:(this.kind===4?1.85:2.26));
+            const ocean=this.kind===4;
+            const extents=this.kind===0?[.60,.60]:(this.kind===2?[.74,.74]:(this.kind===3?[.78,.78]:(ocean?[12,9]:(this.kind===5?[1.30,.40]:[0,0]))));
+            gl.uniform2fv(u.basinHalfExtent,extents);gl.uniform1i(u.sceneCase,this.kind);
+            gl.uniform1f(u.cellSize,this.kind===1?1.:(ocean?2.0:.15));
+            gl.uniform1f(u.floorY,this.kind===1?0.:(this.kind===4?-1.6:-.018));gl.uniform4fv(u.ball,this.ball);
             return u;
         };
         gl.clearDepth(1);gl.clear(gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);
@@ -316,6 +395,14 @@ export class FluidRenderer {
         gl.bindVertexArray(this.empty);gl.drawArrays(gl.TRIANGLES,0,3);
         if(this.kind!==1&&this.count){
             activate(this.water);gl.bindVertexArray(this.mesh);gl.drawElements(gl.TRIANGLES,this.count,gl.UNSIGNED_INT,0);
+        }
+        if(this.kind===3){
+            const u=activate(this.fixture);
+            for(const fixture of this.fountainFixtures){
+                gl.uniform3fv(u.materialColor,fixture.color);
+                gl.bindVertexArray(fixture.vao);
+                gl.drawElements(gl.TRIANGLES,fixture.count,gl.UNSIGNED_INT,0);
+            }
         }
     }
 }
