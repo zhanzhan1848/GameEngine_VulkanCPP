@@ -384,7 +384,7 @@ file(GLOB_RECURSE COMMON_SOURCES
 # CPU fluid reference solvers are also compiled directly for the interactive Pages demos.
 set(fluid_reference_sources Fluid/LiquidSolver.cpp Fluid/LiquidSurfaceMesh.cpp
     Fluid/GasSolver.cpp Fluid/SmokeVolume.cpp Fluid/CoupledWaterSphere.cpp
-    Fluid/OceanSurface.cpp Fluid/OceanWaveMesh.cpp)
+    Fluid/OceanSurface.cpp Fluid/OceanWaveMesh.cpp Fluid/WaterFountain.cpp)
 list(APPEND COMMON_SOURCES ${fluid_reference_sources})
 if(MSVC)
     set_source_files_properties(${fluid_reference_sources} PROPERTIES COMPILE_OPTIONS "/fp:precise")

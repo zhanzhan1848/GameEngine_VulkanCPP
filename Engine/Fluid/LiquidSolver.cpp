@@ -81,6 +81,16 @@ bool valid_particle(const Particle& particle) {
            particle.massKg >= 1.0e-9f && particle.massKg <= 1.0e6f;
 }
 
+bool particle_inside_bounds(const Particle& particle, const LiquidConfig& config) {
+    const float radius = config.particleRadiusMeters;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        if (particle.position[axis] < config.bounds.minimum[axis] + radius ||
+            particle.position[axis] > config.bounds.maximum[axis] - radius)
+            return false;
+    }
+    return true;
+}
+
 template <typename Function>
 void parallel_for(std::size_t count, Function&& function) {
 #if !defined(PRIMAL_FLUID_SERIAL)
@@ -279,17 +289,27 @@ bool LiquidSolver::SetObstacles(const std::vector<SphereObstacle>& obstacles) {
 
 bool LiquidSolver::AddParticles(const std::vector<Particle>& particles) {
     if (!finite_particles(particles)) { error_ = LiquidError::invalid_particle; return false; }
-    const float radius = config_.particleRadiusMeters;
     for (const Particle& particle : particles) {
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            if (particle.position[axis] < config_.bounds.minimum[axis] + radius ||
-                particle.position[axis] > config_.bounds.maximum[axis] - radius) {
-                error_ = LiquidError::invalid_particle;
-                return false;
-            }
+        if (!particle_inside_bounds(particle,config_)) {
+            error_ = LiquidError::invalid_particle;
+            return false;
         }
     }
     particles_.insert(particles_.end(), particles.begin(), particles.end());
+    error_ = LiquidError::none;
+    return true;
+}
+
+bool LiquidSolver::SetParticleState(std::size_t particleIndex, const Particle& particle) {
+    if (particleIndex >= particles_.size() || !valid_particle(particle)) {
+        error_ = LiquidError::invalid_particle;
+        return false;
+    }
+    if (!particle_inside_bounds(particle,config_)) {
+        error_ = LiquidError::invalid_particle;
+        return false;
+    }
+    particles_[particleIndex] = particle;
     error_ = LiquidError::none;
     return true;
 }

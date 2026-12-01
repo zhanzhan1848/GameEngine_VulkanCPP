@@ -61,6 +61,7 @@ public:
     bool Configure(const LiquidConfig& config);
     bool SetObstacles(const std::vector<SphereObstacle>& obstacles);
     bool AddParticles(const std::vector<Particle>& particles);
+    bool SetParticleState(std::size_t particleIndex, const Particle& particle);
     bool ApplyParticleImpulse(std::size_t particleIndex, const Vec3& impulseNewtonSeconds);
     bool Step(float deltaSeconds);
     void Reset();
