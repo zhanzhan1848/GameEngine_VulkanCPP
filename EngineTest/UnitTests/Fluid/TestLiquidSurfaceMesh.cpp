@@ -106,6 +106,167 @@ bool validate_moving_dense_release(std::string& error) {
                 minimumTriangles, maximumTriangles);
     return true;
 }
+
+std::vector<Particle> make_sheet_particles() {
+    std::vector<Particle> particles;
+    constexpr std::uint32_t side = 11;
+    particles.reserve(side * side);
+    for (std::uint32_t z = 0; z < side; ++z) {
+        for (std::uint32_t x = 0; x < side; ++x) {
+            particles.push_back({{-0.375f + float(x) * 0.075f, 0.60f,
+                                  -0.375f + float(z) * 0.075f},
+                                 {0.0f, 0.0f, 0.0f}, 0.512f});
+        }
+    }
+    return particles;
+}
+
+std::vector<Particle> make_filament_particles() {
+    std::vector<Particle> particles;
+    for (std::uint32_t i = 0; i < 31; ++i) {
+        particles.push_back({{-0.525f + float(i) * 0.035f, 0.60f, 0.0f},
+                             {0.0f, 0.0f, 0.0f}, 0.512f});
+    }
+    return particles;
+}
+
+double mesh_volume(const LiquidSurfaceMeshData& mesh) {
+    double volume = 0.0;
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const auto& a = mesh.vertices[mesh.indices[i]].positionMeters;
+        const auto& b = mesh.vertices[mesh.indices[i + 1]].positionMeters;
+        const auto& c = mesh.vertices[mesh.indices[i + 2]].positionMeters;
+        volume += double(a[0]) * (double(b[1]) * c[2] - double(b[2]) * c[1]) +
+                  double(a[1]) * (double(b[2]) * c[0] - double(b[0]) * c[2]) +
+                  double(a[2]) * (double(b[0]) * c[1] - double(b[1]) * c[0]);
+    }
+    return std::abs(volume / 6.0);
+}
+
+std::array<float, 3> mesh_extent(const LiquidSurfaceMeshData& mesh) {
+    std::array<float, 3> minimum{
+        std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max()};
+    std::array<float, 3> maximum{
+        std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(),
+        std::numeric_limits<float>::lowest()};
+    for (const auto& vertex : mesh.vertices) {
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            minimum[axis] = std::min(minimum[axis], vertex.positionMeters[axis]);
+            maximum[axis] = std::max(maximum[axis], vertex.positionMeters[axis]);
+        }
+    }
+    return {maximum[0] - minimum[0], maximum[1] - minimum[1],
+            maximum[2] - minimum[2]};
+}
+
+bool validate_opt_in_anisotropy(std::string& error) {
+    LiquidSurfaceMeshConfig standard;
+    standard.cellSizeMeters = 0.025f;
+    standard.supportRadiusMeters = 0.14f;
+    standard.isoValue = 0.65f;
+    LiquidSurfaceMeshConfig high = standard;
+    high.anisotropyStrength = 0.75f;
+
+    for (const auto& [label, particles] : {
+             std::pair{"sheet", make_sheet_particles()},
+             std::pair{"filament", make_filament_particles()}}) {
+        LiquidSurfaceMeshData isotropic, anisotropic;
+        if (!BuildLiquidSurfaceMesh(particles, standard, isotropic, &error) ||
+            !ValidateClosedLiquidSurface(isotropic, &error)) {
+            error = std::string(label) + " isotropic mesh: " + error;
+            return false;
+        }
+        if (!BuildLiquidSurfaceMesh(particles, high, anisotropic, &error) ||
+            !ValidateClosedLiquidSurface(anisotropic, &error)) {
+            error = std::string(label) + " anisotropic mesh: " + error;
+            return false;
+        }
+        for (const auto& vertex : anisotropic.vertices) {
+            if (!std::isfinite(vertex.normalThicknessMeters) ||
+                vertex.normalThicknessMeters <= 0.0f) {
+                error = std::string(label) + " anisotropic mesh has invalid thickness";
+                return false;
+            }
+        }
+        const auto standardExtent = mesh_extent(isotropic);
+        const auto highExtent = mesh_extent(anisotropic);
+        const double standardVolume = mesh_volume(isotropic);
+        const double highVolume = mesh_volume(anisotropic);
+        std::printf("anisotropy %s extent=(%.3f,%.3f,%.3f)->(%.3f,%.3f,%.3f) volume=%.5f->%.5f\n",
+                    label, standardExtent[0], standardExtent[1], standardExtent[2],
+                    highExtent[0], highExtent[1], highExtent[2],
+                    standardVolume, highVolume);
+        if (!(standardVolume > 0.0) || !(highVolume > 0.0) ||
+            !std::isfinite(standardVolume) || !std::isfinite(highVolume) ||
+            highVolume / standardVolume < 0.60 ||
+            highVolume / standardVolume > 1.40) {
+            error = std::string(label) + " reconstructed volume changed excessively";
+            return false;
+        }
+        if (std::string(label) == "sheet" &&
+            !(highExtent[1] < standardExtent[1] * 0.90f)) {
+            error = "anisotropic sheet did not become thinner than isotropic sheet";
+            return false;
+        }
+        if (std::string(label) == "filament" &&
+            !(highExtent[0] > standardExtent[0] * 1.05f)) {
+            error = "anisotropic filament did not extend along its particle direction";
+            return false;
+        }
+    }
+
+    const std::vector<Particle> isolated{{{0.0f, 0.6f, 0.0f},
+                                          {0.0f, 0.0f, 0.0f}, 0.512f}};
+    LiquidSurfaceMeshData standardIsolated, highIsolated;
+    if (!BuildLiquidSurfaceMesh(isolated, standard, standardIsolated, &error) ||
+        !BuildLiquidSurfaceMesh(isolated, high, highIsolated, &error) ||
+        !ValidateClosedLiquidSurface(highIsolated, &error)) {
+        error = "isolated particle reconstruction: " + error;
+        return false;
+    }
+    const auto standardExtent = mesh_extent(standardIsolated);
+    const auto highExtent = mesh_extent(highIsolated);
+    const double standardVolume = mesh_volume(standardIsolated);
+    const double highVolume = mesh_volume(highIsolated);
+    if (std::abs(highExtent[0] - standardExtent[0]) > 0.06f ||
+        std::abs(highExtent[1] - standardExtent[1]) > 0.06f ||
+        std::abs(highExtent[2] - standardExtent[2]) > 0.06f ||
+        highVolume / standardVolume < 0.75 || highVolume / standardVolume > 1.25) {
+        error = "isolated particle did not retain the isotropic fallback shape";
+        return false;
+    }
+
+    // Dense, near-isotropic interiors that exceed the neighborhood budget
+    // must use the isotropic kernel instead of a traversal-order biased sample.
+    std::vector<Particle> denseVolume;
+    for (std::uint32_t z = 0; z < 7; ++z) {
+        for (std::uint32_t y = 0; y < 7; ++y) {
+            for (std::uint32_t x = 0; x < 7; ++x) {
+                denseVolume.push_back({{-0.24f + float(x) * 0.08f,
+                                        0.36f + float(y) * 0.08f,
+                                        -0.24f + float(z) * 0.08f},
+                                       {0.0f, 0.0f, 0.0f}, 0.512f});
+            }
+        }
+    }
+    LiquidSurfaceMeshData standardDense, highDense;
+    if (!BuildLiquidSurfaceMesh(denseVolume, standard, standardDense, &error) ||
+        !BuildLiquidSurfaceMesh(denseVolume, high, highDense, &error) ||
+        !ValidateClosedLiquidSurface(highDense, &error)) {
+        error = "dense volume reconstruction: " + error;
+        return false;
+    }
+    const auto standardDenseExtent = mesh_extent(standardDense);
+    const auto highDenseExtent = mesh_extent(highDense);
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        if (std::abs(highDenseExtent[axis] - standardDenseExtent[axis]) > 0.07f) {
+            error = "dense isotropic volume acquired a directional extent bias";
+            return false;
+        }
+    }
+    return true;
+}
 } // namespace
 
 int main() {
@@ -166,6 +327,10 @@ int main() {
     if (!validate_moving_dense_release(error)) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 6;
+    }
+    if (!validate_opt_in_anisotropy(error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 9;
     }
 
     std::printf("sparse particles=27 vertices=%zu triangles=%zu\n",

@@ -30,6 +30,9 @@ struct LiquidSurfaceMeshConfig {
     float isoValue{0.65f};
     std::uint32_t maximumGridSamples{1u << 20};
     std::uint32_t maximumVertices{1u << 20};
+    // Zero keeps the legacy isotropic reconstruction. Positive values use
+    // compact ellipsoids aligned with local particle neighborhoods.
+    float anisotropyStrength{0.0f};
 };
 
 // Reconstructs a closed indexed surface from SI-space PBF particle positions.
