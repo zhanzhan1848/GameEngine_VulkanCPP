@@ -39,6 +39,24 @@ function mesh(openSurface = false) {
   }
   return maxY;
 }
+// The same case must allocate a finer physical representation at the high tier.
+for (const kind of [0, 1, 2, 3, 4, 5]) {
+  status(m._fluid_reset_quality(kind, 0));
+  const standardParticles = m._fluid_particle_count();
+  const standardIndices = m._fluid_index_count();
+  if (kind === 1) {
+    assert.deepEqual([m._fluid_nx(),m._fluid_ny(),m._fluid_nz()], [45,70,45]);
+  }
+  status(m._fluid_reset(kind));
+  if (kind !== 1) assert.ok(m._fluid_index_count() > 1.3 * standardIndices);
+  if (standardParticles > 0) assert.ok(m._fluid_particle_count() > 1.3 * standardParticles);
+}
+status(m._fluid_reset(0));
+status(m._fluid_advance(3));
+const batchedWater = vertices().slice();
+status(m._fluid_reset(0));
+advance(3);
+assert.deepEqual(vertices(), batchedWater, 'batching snapshots must preserve fixed-tick dynamics');
 status(m._fluid_reset(0));
 assert.equal(m._fluid_time(),0);
 const dropTop = mesh();
@@ -48,14 +66,23 @@ assert.equal(m._fluid_push(),0);
 status(m._fluid_reset(1));
 assert.ok(m._fluid_extinction()>0);
 const nx=m._fluid_nx(),ny=m._fluid_ny(),nz=m._fluid_nz();
-assert.equal(nx,45); assert.equal(ny,70); assert.equal(nz,45);
+assert.ok(nx >= 63 && ny >= 98 && nz === nx, "default smoke must use the high-resolution field");
 function smokeHeight() {
   const view = new Uint8Array(m.HEAPU8.buffer,m._fluid_volume(),2*nx*ny*nz);
   let weighted=0,total=0,peakHeat=0;
+  const bounds=[nx,ny,nz,0,0,0];
   for (let z=0;z<nz;z++) for (let y=0;y<ny;y++) for(let x=0;x<nx;x++) {
     const i=2*(x+nx*(y+ny*z)); weighted+=y*view[i]; total+=view[i];
     peakHeat=Math.max(peakHeat,view[i+1]);
+    if (view[i]) {
+      bounds[0]=Math.min(bounds[0],x); bounds[3]=Math.max(bounds[3],x+1);
+      bounds[1]=Math.min(bounds[1],y); bounds[4]=Math.max(bounds[4],y+1);
+      bounds[2]=Math.min(bounds[2],z); bounds[5]=Math.max(bounds[5],z+1);
+    }
   }
+  const pointer=m._fluid_smoke_bounds()/4;
+  assert.deepEqual(Array.from(m.HEAPU32.subarray(pointer,pointer+6)),bounds,
+    'the rendering bounds must include every nonempty density cell');
   assert.ok(total>0 && peakHeat>12);
   return weighted/total;
 }

@@ -28,6 +28,7 @@ function status(state, text = '') {
   const disabled = state !== 'ready';
   for (const id of ['play','push','speed']) get(id).disabled = disabled;
   get('restart').disabled = state === 'loading' || !worker;
+  get('quality').disabled = !worker;
   parentReady();
 }
 function showError(reason) {
@@ -69,7 +70,8 @@ function setScene(index, resetCamera=true) {
   for(const field of document.querySelectorAll('.ball-metric')) field.hidden=index!==2;
   get('triangles').closest('div').hidden=index===1;
   get('grid').closest('div').hidden=index!==1;
-  for(const id of ['time','triangles','grid','lift','reaction','level','submersion'])get(id).textContent='—';
+  get('particles').closest('div').hidden=index===1 || index===4;
+  for(const id of ['time','triangles','grid','particles','lift','reaction','level','submersion'])get(id).textContent='—';
   const recording=get('recording');
   recording.hidden=!samples[index].recording;
   if(samples[index].recording)recording.href=samples[index].recording;
@@ -78,7 +80,7 @@ function setScene(index, resetCamera=true) {
   if(!worker)return;
   if(resetCamera)renderer.setCase(index);
   status('loading','正在初始化'+samples[index].name+'…');
-  worker.postMessage({type:'reset',kind:index,generation});
+  worker.postMessage({type:'reset',kind:index,highQuality:get('quality').value==='high',generation});
 }
 function acceptFrame(frame) {
   if(frame.generation!==generation)return;
@@ -99,6 +101,7 @@ function acceptFrame(frame) {
   get('time').textContent=fmt(time,2);
   if(selected===1)get('grid').textContent=frame.dimensions.join(' × ');
   else get('triangles').textContent=(frame.indices.length/3).toLocaleString();
+  if(frame.particles>0)get('particles').textContent=frame.particles.toLocaleString();
   if(selected===2){
     const s=frame.stats;
     get('lift').textContent=fmt(s[4],2);get('reaction').textContent=fmt(s[5],2);
@@ -131,6 +134,7 @@ get('push').addEventListener('click',()=>{
   generation++;pendingFrame=null;busy=true;playing=true;previous=0;debt=0;transport();
   worker.postMessage({type:'push',generation});
 });
+get('quality').addEventListener('change',()=>setScene(selected,false));
 get('speed').addEventListener('change',()=>{speeds[selected]=Number(get('speed').value);previous=0;debt=0;});
 get('camera').addEventListener('click',()=>{if(renderer){renderer.resetCamera();renderer.draw();}});
 

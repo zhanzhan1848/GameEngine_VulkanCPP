@@ -1,5 +1,6 @@
 #include "Fluid/CoupledWaterSphere.h"
 #include "Fluid/DamBreak.h"
+#include "Fluid/FluidReferenceQuality.h"
 #include "Fluid/LiquidDropImpact.h"
 #include "Fluid/LiquidSurfaceMesh.h"
 #include "Fluid/OceanWaveMesh.h"
@@ -23,10 +24,10 @@ using namespace primal::fluid;
 enum class Example { water, explosion, sphere, fountain, ocean, damBreak };
 constexpr double frameSeconds = 1.0 / 30.0;
 constexpr float solverStepSeconds = 1.0f / 120.0f;
-constexpr float dropSpacing = std::max(0.065f,reference_case::liquidParticleSpacingMeters);
 
 struct Preview {
     Example example{};
+    FluidReferenceQuality quality{FluidReferenceQuality::High};
     unsigned frames{};
     bool ready{};
     LiquidSolver liquid;
@@ -37,10 +38,13 @@ struct Preview {
     LiquidSurfaceMeshData surface;
     LiquidSurfaceMeshConfig meshSettings;
     std::vector<std::uint8_t> densityHeat;
+    std::array<unsigned,6> smokeBounds{}; // Half-open voxel bounds of the visible upload.
     std::array<float,8> sphereStats{};
     std::string error;
 
     bool initializeDrop() {
+        const auto resolution = WaterDropReferenceResolution(quality);
+        const float dropSpacing = std::max(resolution.particleSpacingMeters, reference_case::liquidParticleSpacingMeters);
         LiquidConfig config;
         const float halfWidth = reference_case::liquidBasinHalfWidthMeters;
         config.bounds = {{-halfWidth,0,-halfWidth},{halfWidth,2.0f,halfWidth}};
@@ -57,13 +61,13 @@ struct Preview {
         AppendDropImpactParticles(seed,reference_case::liquidPoolRadiusMeters,
             reference_case::liquidPoolDepthMeters,reference_case::liquidDropRadiusMeters,
             dropSpacing,config.particleRadiusMeters,mass,reference_case::liquidInitialVelocityMetersPerSecond,
-            reference_case::liquidImpactSpeedMetersPerSecond);
+            reference_case::liquidImpactSpeedMetersPerSecond, true);
         if (!liquid.AddParticles(seed)) {
             error = "Could not initialize the drop and pool particles";
             return false;
         }
-        meshSettings = {std::max(0.032f,reference_case::liquidSurfaceCellSizeMeters),
-            std::max(0.14f,reference_case::liquidSurfaceSupportRadiusMeters),
+        meshSettings = {std::max(resolution.surfaceMesh.cellSizeMeters,reference_case::liquidSurfaceCellSizeMeters),
+            std::max(resolution.surfaceMesh.supportRadiusMeters,reference_case::liquidSurfaceSupportRadiusMeters),
             reference_case::liquidSurfaceIsoValue};
         return true;
     }
@@ -81,37 +85,49 @@ struct Preview {
         case Example::explosion: {
             SmokeVolumeField::Config config;
             config.seed = reference_case::smokeSeed;
-            config.resolutionX = 45;
-            config.resolutionY = 70;
-            config.resolutionZ = 45;
+            const bool high = quality == FluidReferenceQuality::High;
+            config.highFidelity = high;
+            config.resolutionX = high ? 72 : 45;
+            config.resolutionY = high ? 112 : 70;
+            config.resolutionZ = config.resolutionX;
             if (!smoke.Initialize(config,error)) return false;
             break;
         }
         case Example::sphere:
             if (!initializeSphere()) return false;
             break;
-        case Example::fountain:
-            if (!fountain.Configure({}, error)) return false;
+        case Example::fountain: {
+            const auto resolution = WaterFountainReferenceResolution(quality);
+            WaterFountainConfig config;
+            config.particleSpacingMeters = resolution.particleSpacingMeters;
+            meshSettings = resolution.surfaceMesh;
+            if (!fountain.Configure(config, error)) return false;
             break;
-        case Example::ocean:
-            if (!ocean.Configure({}, error)) return false;
+        }
+        case Example::ocean: {
+            const auto config = quality == FluidReferenceQuality::High
+                ? kOceanHighQualityMeshConfig : OceanWaveMeshConfig{};
+            if (!ocean.Configure(config, error)) return false;
             break;
+        }
         case Example::damBreak:
-            meshSettings = {0.04f, 0.175f, 0.65f};
-            if (!InitializeDamBreak(liquid)) {
+            meshSettings = DamBreakReferenceResolution(quality).surfaceMesh;
+            if (!InitializeDamBreak(liquid, DamBreakReferenceResolution(quality).particleSpacingMeters)) {
                 error = "Could not seed the dam-break reservoir";
                 return false;
             }
             break;
         }
+        if (quality == FluidReferenceQuality::High) meshSettings.anisotropyStrength = 0.75f;
         ready = publish(0.0);
         return ready;
     }
 
     bool initializeSphere() {
         CoupledWaterSphereConfig config;
-        config.particleSpacingMeters = 0.105f;
-        meshSettings = {0.043f,1.95f*config.particleSpacingMeters,0.65f};
+        const auto resolution = FloatingSphereReferenceResolution(quality);
+        config.particleSpacingMeters = resolution.particleSpacingMeters;
+        meshSettings = resolution.surfaceMesh;
         return coupled.Configure(config,error);
     }
 
@@ -148,9 +164,11 @@ struct Preview {
 
     bool publish(double seconds) {
         if (example == Example::ocean)
-            return ocean.Update(kOceanReferenceWaves, seconds, error);
+            return quality == FluidReferenceQuality::High
+                ? ocean.Update(kOceanHighQualityWaves, seconds, error)
+                : ocean.Update(kOceanReferenceWaves, seconds, error);
         if (example == Example::fountain)
-            return fountain.BuildSurface(kFountainSurfaceMesh, surface, error);
+            return fountain.BuildSurface(meshSettings, surface, error);
         if (example == Example::sphere) return publishSphere();
         if (example == Example::water || example == Example::damBreak)
             return BuildLiquidSurfaceMesh(liquid.particles(),meshSettings,surface,&error);
@@ -158,12 +176,32 @@ struct Preview {
         const auto& field = smoke.snapshot();
         const auto& optical = field.opticalDensity();
         densityHeat.resize(2 * optical.size());
-        for (std::size_t i = 0; i < optical.size(); ++i) {
-            const float temperature = field.temperatureKelvin[i];
-            const float density = FlameScatteringDensity(optical[i],temperature);
-            densityHeat[2*i] = byte(density);
-            densityHeat[2*i+1] = byte((temperature-293.15f)/1600.0f);
+        const unsigned nx = field.resolutionX, ny = field.resolutionY, nz = field.resolutionZ;
+        smokeBounds = {nx, ny, nz, 0, 0, 0};
+        std::size_t i = 0;
+        for (unsigned z = 0; z < nz; ++z) {
+            for (unsigned y = 0; y < ny; ++y) {
+                unsigned firstX = nx, endX = 0;
+                for (unsigned x = 0; x < nx; ++x, ++i) {
+                    const float temperature = field.temperatureKelvin[i];
+                    const auto density = byte(FlameScatteringDensity(optical[i], temperature));
+                    densityHeat[2*i] = density;
+                    densityHeat[2*i+1] = byte((temperature-293.15f)/1600.0f);
+                    if (density != 0) {
+                        firstX = std::min(firstX, x);
+                        endX = x + 1;
+                    }
+                }
+                if (endX == 0) continue;
+                smokeBounds[0] = std::min(smokeBounds[0], firstX);
+                smokeBounds[1] = std::min(smokeBounds[1], y);
+                smokeBounds[2] = std::min(smokeBounds[2], z);
+                smokeBounds[3] = std::max(smokeBounds[3], endX);
+                smokeBounds[4] = std::max(smokeBounds[4], y + 1);
+                smokeBounds[5] = z + 1;
+            }
         }
+        if (smokeBounds[3] == 0) smokeBounds.fill(0);
         return true;
     }
 
@@ -171,8 +209,7 @@ struct Preview {
         return static_cast<std::uint8_t>(255.0f*std::clamp(normalized,0.0f,1.0f)+0.5f);
     }
 
-    bool step() {
-        if (!ready) return false;
+    bool simulateFrame() {
         switch (example) {
         case Example::water:
         case Example::damBreak:
@@ -196,9 +233,27 @@ struct Preview {
             // The wave spectrum is evaluated at the next logical time in publish().
             break;
         }
-        ready = publish((frames + 1) * frameSeconds);
-        if (ready) ++frames;
+        ++frames;
+        return true;
+    }
+
+    bool advance(unsigned count) {
+        if (!ready || count == 0 || count > 3) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!simulateFrame()) return false;
+        }
+        ready = publish(frames * frameSeconds);
         return ready;
+    }
+
+    std::size_t particleCount() const {
+        switch (example) {
+        case Example::water:
+        case Example::damBreak: return liquid.particles().size();
+        case Example::sphere: return coupled.waterParticles().size();
+        case Example::fountain: return fountain.particle_count();
+        default: return 0;
+        }
     }
 };
 
@@ -214,11 +269,15 @@ Preview preview;
 } // namespace
 
 extern "C" {
-int fluid_reset(int kind) {
+int fluid_reset_quality(int kind, int high) {
     preview = Preview{};
+    preview.quality = high ? FluidReferenceQuality::High : FluidReferenceQuality::Standard;
     return preview.initialize(kind);
 }
-int fluid_step() { return preview.step(); }
+int fluid_reset(int kind) { return fluid_reset_quality(kind, 1); }
+int fluid_step() { return preview.advance(1); }
+int fluid_advance(unsigned frames) { return preview.advance(frames); }
+unsigned fluid_particle_count() { return static_cast<unsigned>(preview.particleCount()); }
 int fluid_push() { return preview.ready && preview.example == Example::sphere && preview.pushSphere(); }
 double fluid_time() { return preview.frames * frameSeconds; }
 float fluid_extinction() { return reference_case::smokeExtinctionM2PerKg; }
@@ -229,6 +288,7 @@ const std::uint32_t* fluid_indices() { return preview.mesh().indices.data(); }
 unsigned fluid_index_count() { return static_cast<unsigned>(preview.mesh().indices.size()); }
 const std::uint8_t* fluid_volume() { return preview.densityHeat.data(); }
 const Vec3* fluid_material() { return preview.smoke.snapshot().materialOffsetMeters.data(); }
+const unsigned* fluid_smoke_bounds() { return preview.smokeBounds.data(); }
 unsigned fluid_nx() { return preview.smoke.snapshot().resolutionX; }
 unsigned fluid_ny() { return preview.smoke.snapshot().resolutionY; }
 unsigned fluid_nz() { return preview.smoke.snapshot().resolutionZ; }

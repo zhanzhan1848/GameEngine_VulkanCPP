@@ -80,6 +80,7 @@ try {
         await until(async () => (await time()) >= sampleTime, 'native steps for case ' + i, 90000);
         assert.ok(await inside("return !!doc.querySelector('canvas').getContext('webgl2')"));
         assert.equal(await inside("return doc.querySelector('#speed').value"), '1');
+        assert.equal(await inside("return doc.querySelector('#quality').value"), 'high');
         if (i === 1) {
             assert.match(await inside("return doc.querySelector('#grid').textContent"), /\d+/);
         } else {
@@ -104,6 +105,18 @@ try {
         }
         await inside("doc.querySelector('#restart').click()");
         await until(async () => (await time()) < paused, 'restart case ' + i);
+        if (i < 2) {
+            const selectQuality = value => inside("const q=doc.querySelector('#quality'); q.value='" + value + "'; q.dispatchEvent(new Event('change'));");
+            const metric = () => inside(i === 0
+                ? "return Number(doc.querySelector('#particles').textContent.replace(/[^0-9]/g,''))"
+                : "return parseInt(doc.querySelector('#grid').textContent)");
+            await until(async () => (await metric()) > 0, 'high resolution stats');
+            const high = await metric();
+            await selectQuality('standard');
+            await until(async () => { const n = await metric(); return n > 0 && n < high; }, 'standard simulation resolution');
+            await selectQuality('high');
+            await until(async () => (await metric()) === high, 'restore high simulation resolution');
+        }
         console.log('Verified interactive case', name, 'at', paused, 's');
     }
 } finally {
