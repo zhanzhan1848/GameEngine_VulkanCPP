@@ -4,9 +4,12 @@ const get = id => document.getElementById(id);
 const samples = [
   {name: '水滴撞击', end: 3.2, recording: './water-reference.mp4'},
   {name: '爆炸烟云', end: 4.2, recording: './explosion-reference.mp4'},
-  {name: '水与浮球', end: Infinity}
+  {name: '水与浮球', end: Infinity},
+  {name: '循环喷泉', end: Infinity},
+  {name: '风浪海面', end: Infinity},
+  {name: '溃坝冲流', end: 3.2}
 ];
-const speeds = [1,1,1];
+const speeds = samples.map(() => 1);
 let selected = 0, generation = 0, renderer, worker;
 let playing = true, busy = true, atEnd = false, time = 0;
 let debt = 0, previous = 0, callback = 0, lastFrame = null, pendingFrame = null;
