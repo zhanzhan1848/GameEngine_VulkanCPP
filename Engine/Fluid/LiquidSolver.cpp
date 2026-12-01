@@ -1,5 +1,7 @@
 #include "LiquidSolver.h"
+#if !defined(PRIMAL_FLUID_SERIAL)
 #include "JobSystem/JobSystem.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -81,6 +83,7 @@ bool valid_particle(const Particle& particle) {
 
 template <typename Function>
 void parallel_for(std::size_t count, Function&& function) {
+#if !defined(PRIMAL_FLUID_SERIAL)
     if (count >= 64 && count <= std::numeric_limits<std::uint32_t>::max() &&
         jobsystem::JobSystem::Get() && jobsystem::JobSystem::IsRunning()) {
         const auto job = jobsystem::JobSystem::ParallelFor(
@@ -88,6 +91,7 @@ void parallel_for(std::size_t count, Function&& function) {
         jobsystem::JobSystem::Wait(job);
         return;
     }
+#endif
     for (std::size_t index = 0; index < count; ++index) function(index);
 }
 
@@ -121,6 +125,30 @@ bool project_position_constraints(Vec3& position, float radius, const LiquidConf
             if (distance < minimumDistance) {
                 const Vec3 normal = normalized(offset, distance);
                 position = add(obstacle.center, multiply(normal, minimumDistance));
+            }
+        }
+        // Resolve a sphere cap against the basin floor analytically. Alternating
+        // sphere and floor projections converge too slowly near their tangent
+        // circle after position quantization, which can leave a particle a few
+        // micrometres below the valid floor on WebAssembly.
+        const float floorY = config.bounds.minimum[1] + radius;
+        if (position[1] <= floorY + 1.0e-4f) {
+            position[1] = std::max(position[1], floorY);
+            for (const SphereObstacle& obstacle : obstacles) {
+                const float separation = obstacle.radiusMeters + radius;
+                const float centerToFloor = floorY - obstacle.center[1];
+                if (centerToFloor >= 0.0f || centerToFloor <= -separation) continue;
+                const float minimumHorizontal = std::sqrt(std::max(
+                    0.0f, separation * separation - centerToFloor * centerToFloor));
+                const float dx = position[0] - obstacle.center[0];
+                const float dz = position[2] - obstacle.center[2];
+                const float horizontal = std::hypot(dx, dz);
+                if (horizontal >= minimumHorizontal) continue;
+                const float inverse = horizontal > 1.0e-8f ? 1.0f / horizontal : 0.0f;
+                const float outX = horizontal > 1.0e-8f ? dx * inverse : 1.0f;
+                const float outZ = horizontal > 1.0e-8f ? dz * inverse : 0.0f;
+                position[0] = obstacle.center[0] + outX * minimumHorizontal;
+                position[2] = obstacle.center[2] + outZ * minimumHorizontal;
             }
         }
         if (!finite(position)) return false;
@@ -263,6 +291,16 @@ bool LiquidSolver::AddParticles(const std::vector<Particle>& particles) {
     }
     particles_.insert(particles_.end(), particles.begin(), particles.end());
     error_ = LiquidError::none;
+    return true;
+}
+
+bool LiquidSolver::ApplyParticleImpulse(std::size_t particleIndex,
+                                       const Vec3& impulseNewtonSeconds) {
+    if (particleIndex >= particles_.size() || !finite(impulseNewtonSeconds)) return false;
+    Particle& particle = particles_[particleIndex];
+    const Vec3 velocity = add(particle.velocity, multiply(impulseNewtonSeconds, 1.0f / particle.massKg));
+    if (!finite(velocity)) return false;
+    particle.velocity = velocity;
     return true;
 }
 
