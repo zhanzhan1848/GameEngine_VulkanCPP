@@ -200,8 +200,8 @@ struct SurfaceBuilder {
         std::size_t axis = std::abs(n[1]) > std::abs(n[0]) ? 1 : 0;
         if (std::abs(n[2]) > std::abs(n[axis])) axis = 2;
         const int direction = n[axis] > 0.0f ? -1 : 1;
-        const std::ptrdiff_t strides[] = {1, grid.dimensions[0],
-            std::ptrdiff_t(grid.dimensions[0]) * grid.dimensions[1]};
+        const std::ptrdiff_t strides[] = {1, std::ptrdiff_t(grid.dimensions[0]),
+            std::ptrdiff_t(grid.dimensions[0]) * std::ptrdiff_t(grid.dimensions[1])};
         const auto stride = strides[axis] * direction;
         auto index = std::ptrdiff_t(inner);
         int coordinate = static_cast<int>(cell[axis]);

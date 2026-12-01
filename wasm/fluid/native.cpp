@@ -1,0 +1,204 @@
+#include "Fluid/CoupledWaterSphere.h"
+#include "Fluid/LiquidDropImpact.h"
+#include "Fluid/LiquidSurfaceMesh.h"
+#include "Fluid/SmokeOptics.h"
+#include "Fluid/SmokeVolume.h"
+#include "FluidReferenceCases.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace {
+using namespace primal::fluid;
+
+enum class Example { water, explosion, sphere };
+constexpr double frameSeconds = 1.0 / 30.0;
+constexpr float solverStepSeconds = 1.0f / 120.0f;
+constexpr float dropSpacing = std::max(0.065f,reference_case::liquidParticleSpacingMeters);
+
+struct Preview {
+    Example example{};
+    unsigned frames{};
+    bool ready{};
+    LiquidSolver liquid;
+    SmokeVolumeField smoke;
+    CoupledWaterSphere coupled;
+    LiquidSurfaceMeshData surface;
+    LiquidSurfaceMeshConfig meshSettings;
+    std::vector<std::uint8_t> densityHeat;
+    std::array<float,8> sphereStats{};
+    std::string error;
+
+    bool initializeDrop() {
+        LiquidConfig config;
+        const float halfWidth = reference_case::liquidBasinHalfWidthMeters;
+        config.bounds = {{-halfWidth,0,-halfWidth},{halfWidth,2.0f,halfWidth}};
+        config.smoothingRadiusMeters = 2.0f * dropSpacing;
+        config.particleRadiusMeters = 0.3125f * dropSpacing;
+        config.maximumStepSeconds = solverStepSeconds;
+        if (!liquid.Configure(config)) {
+            error = "Could not configure the water basin";
+            return false;
+        }
+        const float mass = config.restDensityKgPerM3 * dropSpacing * dropSpacing * dropSpacing;
+        std::vector<Particle> seed;
+        // Production water-release dimensions, gravity and impact velocity with a browser sampling budget.
+        AppendDropImpactParticles(seed,reference_case::liquidPoolRadiusMeters,
+            reference_case::liquidPoolDepthMeters,reference_case::liquidDropRadiusMeters,
+            dropSpacing,config.particleRadiusMeters,mass,reference_case::liquidInitialVelocityMetersPerSecond,
+            reference_case::liquidImpactSpeedMetersPerSecond);
+        if (!liquid.AddParticles(seed)) {
+            error = "Could not initialize the drop and pool particles";
+            return false;
+        }
+        meshSettings = {std::max(0.032f,reference_case::liquidSurfaceCellSizeMeters),
+            std::max(0.14f,reference_case::liquidSurfaceSupportRadiusMeters),
+            reference_case::liquidSurfaceIsoValue};
+        return true;
+    }
+
+    bool initialize(int kind) {
+        if (kind < 0 || kind > 2) {
+            error = "Unknown fluid example";
+            return false;
+        }
+        example = static_cast<Example>(kind);
+        switch (example) {
+        case Example::water:
+            if (!initializeDrop()) return false;
+            break;
+        case Example::explosion: {
+            SmokeVolumeField::Config config;
+            config.seed = reference_case::smokeSeed;
+            config.resolutionX = 45;
+            config.resolutionY = 70;
+            config.resolutionZ = 45;
+            if (!smoke.Initialize(config,error)) return false;
+            break;
+        }
+        case Example::sphere:
+            if (!initializeSphere()) return false;
+            break;
+        }
+        ready = publish();
+        return ready;
+    }
+
+    bool initializeSphere() {
+        CoupledWaterSphereConfig config;
+        config.particleSpacingMeters = 0.105f;
+        meshSettings = {0.043f,1.95f*config.particleSpacingMeters,0.65f};
+        return coupled.Configure(config,error);
+    }
+
+    bool advanceSphere() {
+        float sphereImpulse = 0.0f, waterImpulse = 0.0f;
+        for (unsigned i=0; i<4; ++i) {
+            if (!coupled.AdvanceFixedStep(error)) return false;
+            const auto& state = coupled.state();
+            sphereImpulse += state.sphereHydrodynamicForceNewtons[1]*solverStepSeconds;
+            waterImpulse += state.waterReactionImpulseNewtonSeconds[1];
+        }
+        sphereStats[4] = sphereImpulse / float(frameSeconds);
+        sphereStats[5] = waterImpulse / float(frameSeconds);
+        return true;
+    }
+
+    bool pushSphere() {
+        const float impulse = -1.15f*coupled.state().sphereMassKg;
+        return coupled.ApplySphereImpulse({0.0f,impulse,0.0f});
+    }
+
+    bool publishSphere() {
+        const auto& state = coupled.state();
+        std::copy(state.spherePositionMeters.begin(),state.spherePositionMeters.end(),sphereStats.begin());
+        sphereStats[3] = state.sphereRadiusMeters;
+        sphereStats[6] = state.localWaterSurfaceYMeters;
+        sphereStats[7] = state.submergedFraction;
+        return BuildLiquidSurfaceMesh(coupled.waterParticles(),meshSettings,surface,&error);
+    }
+
+    bool publish() {
+        if (example == Example::sphere) return publishSphere();
+        if (example == Example::water)
+            return BuildLiquidSurfaceMesh(liquid.particles(),meshSettings,surface,&error);
+
+        const auto& field = smoke.snapshot();
+        const auto& optical = field.opticalDensity();
+        densityHeat.resize(2 * optical.size());
+        for (std::size_t i = 0; i < optical.size(); ++i) {
+            const float temperature = field.temperatureKelvin[i];
+            const float density = FlameScatteringDensity(optical[i],temperature);
+            densityHeat[2*i] = byte(density);
+            densityHeat[2*i+1] = byte((temperature-293.15f)/1600.0f);
+        }
+        return true;
+    }
+
+    static std::uint8_t byte(float normalized) {
+        return static_cast<std::uint8_t>(255.0f*std::clamp(normalized,0.0f,1.0f)+0.5f);
+    }
+
+    bool step() {
+        if (!ready) return false;
+        switch (example) {
+        case Example::water:
+            for (unsigned i = 0; i < 4; ++i) {
+                if (!liquid.Step(solverStepSeconds)) {
+                    error = "The liquid solver rejected its fixed step";
+                    return ready = false;
+                }
+            }
+            break;
+        case Example::explosion:
+            if (!smoke.Advance(frameSeconds,error)) return ready = false;
+            break;
+        case Example::sphere:
+            if (!advanceSphere()) return ready = false;
+            break;
+        }
+        ready = publish();
+        if (ready) ++frames;
+        return ready;
+    }
+};
+
+static_assert(std::is_standard_layout_v<LiquidSurfaceVertex>);
+static_assert(offsetof(LiquidSurfaceVertex,positionMeters) == 0);
+static_assert(offsetof(LiquidSurfaceVertex,normal) == 3*sizeof(float));
+static_assert(offsetof(LiquidSurfaceVertex,uv) == 6*sizeof(float));
+static_assert(offsetof(LiquidSurfaceVertex,normalThicknessMeters) == 8*sizeof(float));
+static_assert(sizeof(LiquidSurfaceVertex) == 9*sizeof(float));
+static_assert(sizeof(Vec3) == 3*sizeof(float));
+Preview preview;
+
+} // namespace
+
+extern "C" {
+int fluid_reset(int kind) {
+    preview = Preview{};
+    return preview.initialize(kind);
+}
+int fluid_step() { return preview.step(); }
+int fluid_push() { return preview.ready && preview.example == Example::sphere && preview.pushSphere(); }
+double fluid_time() { return preview.frames * frameSeconds; }
+float fluid_extinction() { return reference_case::smokeExtinctionM2PerKg; }
+const char* fluid_error() { return preview.error.c_str(); }
+const LiquidSurfaceVertex* fluid_vertices() { return preview.surface.vertices.data(); }
+unsigned fluid_vertex_count() { return static_cast<unsigned>(preview.surface.vertices.size()); }
+const std::uint32_t* fluid_indices() { return preview.surface.indices.data(); }
+unsigned fluid_index_count() { return static_cast<unsigned>(preview.surface.indices.size()); }
+const std::uint8_t* fluid_volume() { return preview.densityHeat.data(); }
+const Vec3* fluid_material() { return preview.smoke.snapshot().materialOffsetMeters.data(); }
+unsigned fluid_nx() { return preview.smoke.snapshot().resolutionX; }
+unsigned fluid_ny() { return preview.smoke.snapshot().resolutionY; }
+unsigned fluid_nz() { return preview.smoke.snapshot().resolutionZ; }
+float fluid_floor_clearance() { return preview.coupled.state().sphereFloorClearanceMeters; }
+const float* fluid_stats() { return preview.sphereStats.data(); }
+}

@@ -29,13 +29,19 @@
     .tab {
       padding: 12px 20px;
       cursor: pointer;
-      color: #888;
+      color: #a9a9ba;
+      font: inherit;
+      background: transparent;
+      border: 0;
       border-bottom: 2px solid transparent;
       transition: color 0.15s, border-color 0.15s;
       user-select: none;
     }
 
     .tab:hover { color: #c0c0c0; }
+    .tab:focus-visible { outline: 2px solid #5cddeb; outline-offset: -3px; }
+    [hidden] { display: none !important; }
+    @media (max-width: 480px) { #tabs { padding: 0 3px; } .tab { padding: 11px 10px; } }
 
     .tab.active {
       color: #00d4ff;
@@ -96,70 +102,57 @@
   </style>
 </head>
 <body>
-  <div id="tabs">
-    <div class="tab active" data-src="wfc.html">WFC 演示</div>
-    <div class="tab"        data-src="wasm.html">基础渲染</div>
-  </div>
+  <nav id="tabs" aria-label="引擎演示分类">
+    <button type="button" class="tab active" data-tab="wfc" data-src="wfc.html" aria-pressed="true">WFC 演示</button>
+    <button type="button" class="tab" data-tab="render" data-src="wasm.html" aria-pressed="false">基础渲染</button>
+    <button type="button" class="tab" data-tab="fluid" data-src="fluid/index.html" aria-pressed="false">流体模拟</button>
+  </nav>
   <div id="frame-wrap">
-    <iframe id="frame" src="wfc.html" tabindex="0"></iframe>
-    <div id="switch-overlay">
-      <div class="spinner"></div>
-    </div>
+    <iframe id="frame" tabindex="0" title="引擎演示"></iframe>
+    <div id="fallback" role="status" hidden>此示例需要支持 WebGPU 的浏览器。也可以打开“流体模拟”查看 WebGL 2 实时示例。</div>
+    <div id="switch-overlay" aria-hidden="true"><div class="spinner"></div></div>
   </div>
 
   <script>
     (function() {
-      // WebGPU feature check — bail early with a friendly message.
-      if (!navigator.gpu) {
-        document.getElementById('frame-wrap').innerHTML =
-          '<div id="fallback">当前浏览器不支持 WebGPU。<br>' +
-          '请使用 Chrome 113+ / Edge 113+ 桌面版。</div>';
-        return;
-      }
-
-      var TABS = document.querySelectorAll('.tab');
-      var FRAME = document.getElementById('frame');
-      var OVERLAY = document.getElementById('switch-overlay');
-      var FALLBACK_TIMEOUT_MS = 5000;
-      var fallbackTimer = null;
-
-      function showOverlay() {
-        OVERLAY.classList.add('show');
-        // Defensive: if the child never signals, lift overlay anyway so the
-        // user sees the (possibly broken) child state instead of a frozen parent.
-        clearTimeout(fallbackTimer);
-        fallbackTimer = setTimeout(hideOverlay, FALLBACK_TIMEOUT_MS);
-      }
-
+      const tabs = Array.from(document.querySelectorAll('.tab'));
+      const frame = document.getElementById('frame');
+      const overlay = document.getElementById('switch-overlay');
+      const fallback = document.getElementById('fallback');
+      const readyTypes = {wfc: 'wfc-loaded', render: 'forward-loaded', fluid: 'fluid-loaded'};
+      let active = null, timer = null;
       function hideOverlay() {
-        OVERLAY.classList.remove('show');
-        clearTimeout(fallbackTimer);
+        clearTimeout(timer); overlay.classList.remove('show');
       }
-
-      TABS.forEach(function(tab) {
-        tab.addEventListener('click', function() {
-          if (tab.classList.contains('active')) return;
-          TABS.forEach(function(t) { t.classList.remove('active'); });
-          tab.classList.add('active');
-          showOverlay();
-          FRAME.src = tab.dataset.src;
-        });
-      });
-
-      // Child iframes postMessage on hideLoading() to lift the overlay.
-      window.addEventListener('message', function(e) {
-        if (!e.data) return;
-        if (e.data.type === 'wfc-loaded' || e.data.type === 'forward-loaded') {
-          hideOverlay();
-          // Auto-focus the iframe so keyboard events (WASD/QE/arrows) work
-          // immediately. Without this, the iframe lacks focus on initial
-          // load and keydown never fires until the user clicks inside it.
-          FRAME.focus();
+      function navigate() {
+        const tab = tabs.find(item => '#' + item.dataset.tab === location.hash) || tabs[0];
+        if (tab === active) return;
+        active = tab;
+        for (const item of tabs) {
+          item.classList.toggle('active', item === tab);
+          item.setAttribute('aria-pressed', String(item === tab));
         }
+        hideOverlay();
+        const unsupported = tab.dataset.tab !== 'fluid' && !navigator.gpu;
+        fallback.hidden = !unsupported;
+        frame.hidden = unsupported;
+        frame.title = tab.textContent;
+        if (unsupported) { frame.src = 'about:blank'; return; }
+        overlay.classList.add('show');
+        timer = setTimeout(hideOverlay, 5000);
+        frame.src = tab.dataset.src;
+      }
+      for (const tab of tabs) {
+        tab.addEventListener('click', () => { location.hash = tab.dataset.tab; });
+      }
+      window.addEventListener('message', event => {
+        if (event.source !== frame.contentWindow || event.origin !== location.origin ||
+            event.data?.type !== readyTypes[active?.dataset.tab]) return;
+        hideOverlay();
+        if (active.dataset.tab !== 'fluid') frame.focus();
       });
-
-      // Show overlay during the initial iframe load too.
-      showOverlay();
+      window.addEventListener('hashchange', navigate);
+      navigate();
     })();
   </script>
 </body>
