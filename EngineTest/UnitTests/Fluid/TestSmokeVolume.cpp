@@ -407,6 +407,18 @@ int main() {
             "temperature, velocity, and detail coordinates align with density cells");
     require(a.generation()==1 && initial.timeSeconds==0.0,
             "finite blast is seeded once at frame zero");
+    require(config.highFidelity,
+            "native smoke configuration defaults to high-fidelity transport");
+    SmokeVolumeField::Config standardConfig = config;
+    standardConfig.highFidelity = false;
+    SmokeVolumeField standard;
+    require(standard.Initialize(standardConfig,error),
+            "legacy standard smoke configuration initializes");
+    const std::size_t clearCorner = 0;
+    require(std::abs(standard.snapshot().velocityMetersPerSecond[clearCorner][1]-0.30f)<1e-5f,
+            "standard mode preserves the historical clear-air updraft");
+    require(initial.velocityMetersPerSecond[clearCorner][1]<0.01f,
+            "high-fidelity ignition keeps its updraft compact without a source halo");
     const std::size_t center = (std::size_t(28)*85+9)*56+28;
     require(initial.densityKgPerM3[center]>0.0f,
             "the field contains a volumetric center");
@@ -672,13 +684,13 @@ int main() {
             "anisotropic cells are rejected instead of silently misinterpreted");
 
     SmokeVolumeField::Config productionConfig;
-    require(productionConfig.resolutionX==90 && productionConfig.resolutionY==140 &&
-            productionConfig.resolutionZ==90,
+    require(productionConfig.resolutionX==108 && productionConfig.resolutionY==168 &&
+            productionConfig.resolutionZ==108,
             "the explosion preset defaults to the higher-resolution isotropic grid");
     SmokeVolumeField production;
     require(production.Initialize(productionConfig,error),"production-resolution smoke initializes");
     require(production.Advance(1.0/30.0,error),"production-resolution CPU smoke step succeeds");
-    require(production.snapshot().densityKgPerM3.size()==std::size_t(90)*140*90 &&
+    require(production.snapshot().densityKgPerM3.size()==std::size_t(108)*168*108 &&
             production.generation()==2,
             "production-resolution density and fixed clock advance together");
     std::puts("SmokeVolumeField checks passed");

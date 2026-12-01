@@ -132,7 +132,8 @@ bool SmokeVolumeField::SeedExplosion(std::string& error) {
                 const float radialImpulse = 0.40f+0.45f*smooth(0.12f,0.80f,position[1]);
                 const Vec3 velocity{
                     radialImpulse*dx*radialOut - dz*0.28f*radialOut,
-                    0.30f+2.10f*std::exp(-radial*radial/0.16f-height*height/0.3f),
+                    0.30f*(config_.highFidelity ? radialOut : 1.0f)+
+                        2.10f*std::exp(-radial*radial/0.16f-height*height/0.3f),
                     radialImpulse*dz*radialOut + dx*0.28f*radialOut};
                 const float density = envelope*0.43f*smooth(0.035f,0.11f,envelope);
                 if (!finite3(velocity) || !std::isfinite(density)) {
@@ -280,6 +281,86 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
                                     0.018f*std::sin(4.1f*worldY-0.53f*time+0.8f);
     }
 
+    // Bound the expensive transport/source loop to the occupied plume and
+    // the clear-air volume that can affect its next backtrace. Empty cells
+    // outside this box have zero smoke and zero velocity, so they do not need
+    // the per-cell turbulence, trigonometry, or interpolation work.
+    const std::array<std::uint32_t,3> dimensions{
+        current_.resolutionX,current_.resolutionY,current_.resolutionZ};
+    std::array<std::uint32_t,3> regionMinimum=dimensions;
+    std::array<std::uint32_t,3> regionMaximum{};
+    float maximumSpeedSquared=0.0f;
+    for (std::size_t i=0; i<current_.densityKgPerM3.size(); ++i) {
+        const Vec3& velocity=current_.velocityMetersPerSecond[i];
+        maximumSpeedSquared=std::max(maximumSpeedSquared,
+            velocity[0]*velocity[0]+velocity[1]*velocity[1]+velocity[2]*velocity[2]);
+        if (current_.densityKgPerM3[i]<=1.0e-8f) continue;
+        const std::uint32_t x=std::uint32_t(i%current_.resolutionX);
+        const std::uint32_t y=std::uint32_t((i/current_.resolutionX)%current_.resolutionY);
+        const std::uint32_t z=std::uint32_t(i/(std::size_t(current_.resolutionX)*current_.resolutionY));
+        regionMinimum[0]=std::min(regionMinimum[0],x);
+        regionMinimum[1]=std::min(regionMinimum[1],y);
+        regionMinimum[2]=std::min(regionMinimum[2],z);
+        regionMaximum[0]=std::max(regionMaximum[0],x+1);
+        regionMaximum[1]=std::max(regionMaximum[1],y+1);
+        regionMaximum[2]=std::max(regionMaximum[2],z+1);
+    }
+    const float crownGrowthForBounds=smooth(0.72f,1.05f,time);
+    const float crownFadeForBounds=1.0f-smooth(3.85f,4.45f,time);
+    const bool activeCrown=crownGrowthForBounds*crownFadeForBounds>1.0e-4f || circulationWindow>0.0f;
+    float sourceRadius=0.0f;
+    float sourceMinimumY=maximum[1],sourceMaximumY=current_.originMeters[1];
+    if (1.0f-smooth(3.15f,4.25f,time)>1.0e-4f) {
+        sourceRadius=0.98f;
+        sourceMinimumY=current_.originMeters[1];
+        sourceMaximumY=headHeight;
+    }
+    if (time<0.80f) {
+        // The ignition impulse has compact support. Keep its clear-air halo
+        // inside the transport box while the initial blast expands.
+        sourceRadius=std::max(sourceRadius,1.30f);
+        sourceMinimumY=std::min(sourceMinimumY,0.52f-1.10f);
+        sourceMaximumY=std::max(sourceMaximumY,0.52f+1.10f);
+    }
+    if (activeCrown) {
+        sourceRadius=std::max(sourceRadius,headRadius+1.55f);
+        sourceMinimumY=std::min(sourceMinimumY,headHeight-1.90f);
+        sourceMaximumY=std::max(sourceMaximumY,headHeight+1.90f);
+    }
+    if (sourceRadius>0.0f) {
+        const std::array<float,3> sourceMinimum{
+            0.02f-sourceRadius,sourceMinimumY,-0.03f-sourceRadius};
+        const std::array<float,3> sourceMaximum{
+            0.02f+sourceRadius,sourceMaximumY,-0.03f+sourceRadius};
+        for (std::size_t axis=0; axis<3; ++axis) {
+            const float cell=spacing[axis];
+            const int padding=2+int(std::ceil(std::sqrt(maximumSpeedSquared)*dt/cell));
+            const int from=int(std::floor((sourceMinimum[axis]-current_.originMeters[axis])/cell))-padding;
+            const int to=int(std::ceil((sourceMaximum[axis]-current_.originMeters[axis])/cell))+padding;
+            const int limit=int(dimensions[axis]);
+            regionMinimum[axis]=std::min(regionMinimum[axis],
+                std::uint32_t(std::clamp(from,0,limit)));
+            regionMaximum[axis]=std::max(regionMaximum[axis],
+                std::uint32_t(std::clamp(to,0,limit)));
+        }
+    }
+    for (std::size_t axis=0; axis<3; ++axis) {
+        const std::uint32_t padding=2u+std::uint32_t(std::ceil(
+            std::sqrt(maximumSpeedSquared)*dt/spacing[axis]));
+        regionMinimum[axis]=regionMinimum[axis]>padding ? regionMinimum[axis]-padding : 0u;
+        regionMaximum[axis]=std::min(dimensions[axis],regionMaximum[axis]+padding);
+    }
+    if (!config_.highFidelity) {
+        // Keep the standard preset's historical full-domain update and
+        // uniform clear-air updraft. The bounded loop is opt-in per config.
+        regionMinimum={0,0,0};
+        regionMaximum=dimensions;
+    }
+    std::fill(next_.densityKgPerM3.begin(),next_.densityKgPerM3.end(),0.0f);
+    std::fill(next_.temperatureKelvin.begin(),next_.temperatureKelvin.end(),kAmbientTemperatureKelvin);
+    std::fill(next_.velocityMetersPerSecond.begin(),next_.velocityMetersPerSecond.end(),Vec3{0.0f,0.0f,0.0f});
+    std::fill(next_.materialOffsetMeters.begin(),next_.materialOffsetMeters.end(),Vec3{0.0f,0.0f,0.0f});
+
     // All transported channels use the same backtraced location. Resolve its
     // trilinear footprint once instead of repeating three coordinate clamps,
     // floors, and index calculations for density, temperature, and velocity.
@@ -354,9 +435,9 @@ bool SmokeVolumeField::Step(float dt, std::string& error) {
                             sampledPosition};
     };
 
-    for (std::uint32_t z=0; z<current_.resolutionZ; ++z) {
-        for (std::uint32_t y=0; y<current_.resolutionY; ++y) {
-            for (std::uint32_t x=0; x<current_.resolutionX; ++x) {
+    for (std::uint32_t z=regionMinimum[2]; z<regionMaximum[2]; ++z) {
+        for (std::uint32_t y=regionMinimum[1]; y<regionMaximum[1]; ++y) {
+            for (std::uint32_t x=regionMinimum[0]; x<regionMaximum[0]; ++x) {
                 const Vec3 position{
                     current_.originMeters[0] + (float(x)+0.5f)*spacing[0],
                     current_.originMeters[1] + (float(y)+0.5f)*spacing[1],

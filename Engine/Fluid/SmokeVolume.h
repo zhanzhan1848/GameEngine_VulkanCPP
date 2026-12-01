@@ -15,10 +15,14 @@ public:
     struct Config {
         Vec3 originMeters{-2.7f, -0.45f, -2.7f};
         Vec3 extentMeters{5.4f, 8.4f, 5.4f};
-        std::uint32_t resolutionX{90};
-        std::uint32_t resolutionY{140};
-        std::uint32_t resolutionZ{90};
+        std::uint32_t resolutionX{108};
+        std::uint32_t resolutionY{168};
+        std::uint32_t resolutionZ{108};
         std::uint32_t seed{0x51A0E123u};
+        // Enables compact ignition and occupied-region transport intended for
+        // the desktop/high-detail presentation. Standard bridge presets can
+        // keep the legacy field evolution by setting this false.
+        bool highFidelity{true};
     };
 
     struct Snapshot {
