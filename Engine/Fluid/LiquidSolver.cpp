@@ -258,20 +258,34 @@ void build_neighbors(const std::vector<Vec3>& positions, float radius,
     // avoids hashing 27 neighboring cells for every particle while preserving
     // ascending particle IDs within each cell. Very sparse or unbounded scenes
     // retain the hash-grid fallback to avoid memory proportional to empty space.
-    const std::int64_t originX = minimum.x - 1;
-    const std::int64_t originY = minimum.y - 1;
-    const std::int64_t originZ = minimum.z - 1;
-    const std::size_t spanX = static_cast<std::size_t>(maximum.x - minimum.x + 3);
-    const std::size_t spanY = static_cast<std::size_t>(maximum.y - minimum.y + 3);
-    const std::size_t spanZ = static_cast<std::size_t>(maximum.z - minimum.z + 3);
     constexpr std::size_t kMaxDenseCells = 1u << 20;
-    const std::size_t maxAffordableCells = count * 16u + 4096u;
+    const auto padded_span = [](std::int64_t minCell, std::int64_t maxCell) {
+        if (maxCell < minCell || minCell == std::numeric_limits<std::int64_t>::min() ||
+            maxCell == std::numeric_limits<std::int64_t>::max()) return kMaxDenseCells + 1;
+        // Unsigned subtraction gives the ordered signed distance without
+        // overflowing when the endpoints have different signs. Reject wide
+        // extents before narrowing to size_t (which may be 32-bit in WASM).
+        const std::uint64_t distance = static_cast<std::uint64_t>(maxCell) -
+                                       static_cast<std::uint64_t>(minCell);
+        if (distance > static_cast<std::uint64_t>(kMaxDenseCells - 3u))
+            return kMaxDenseCells + 1;
+        return static_cast<std::size_t>(distance + 3u); // Include one padding cell on either side.
+    };
+    const std::size_t spanX = padded_span(minimum.x, maximum.x);
+    const std::size_t spanY = padded_span(minimum.y, maximum.y);
+    const std::size_t spanZ = padded_span(minimum.z, maximum.z);
+    const std::size_t sizeMax = std::numeric_limits<std::size_t>::max();
+    const std::size_t maxAffordableCells = count > (sizeMax - 4096u) / 16u
+        ? sizeMax : count * 16u + 4096u;
     const bool multiplicationSafe = spanX <= kMaxDenseCells / spanY &&
                                     spanX * spanY <= kMaxDenseCells / spanZ;
     const std::size_t denseCellCount = multiplicationSafe ? spanX * spanY * spanZ : 0;
     const bool useDenseGrid = multiplicationSafe && denseCellCount <= maxAffordableCells;
 
     if (useDenseGrid) {
+        const std::int64_t originX = minimum.x - 1;
+        const std::int64_t originY = minimum.y - 1;
+        const std::int64_t originZ = minimum.z - 1;
         const auto cell_index = [=](std::int64_t x, std::int64_t y, std::int64_t z) {
             const std::size_t ix = static_cast<std::size_t>(x - originX);
             const std::size_t iy = static_cast<std::size_t>(y - originY);
