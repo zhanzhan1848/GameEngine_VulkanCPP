@@ -4842,7 +4842,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 add_test(NAME UnitDawnProbeSchedule COMMAND UnitDawnProbeSchedule)
 
-foreach(domain Liquid LiquidSurfaceMesh Gas SmokeVolume CoupledWaterSphere DamBreak)
+foreach(domain Liquid LiquidSurfaceMesh Gas SmokeVolume CoupledWaterSphere DamBreak Ocean OceanWaveMesh)
     add_executable(TestFluid${domain} Fluid/Test${domain}.cpp)
     target_include_directories(TestFluid${domain} PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
     target_link_libraries(TestFluid${domain} PRIVATE Engine)
