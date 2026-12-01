@@ -118,25 +118,48 @@ assert.ok(start.peakHeat > 12);
 advance(30);
 assert.ok(smokeSnapshot().height > start.height + 1,'native smoke must rise');
 assert.ok(m._fluid_material()>0);
-// At the same early time the trail sources cover more ground than the clustered puffs.
-// The trail effect has a hotter second phase; the cluster emits rising hot puffs.
-const plumeWidths = [];
+// Count separate smoke tracks crossing a shell around the authored source, and
+// warm regions at different azimuths. Sample the same RG8 field the viewer shades.
+function plumePattern() {
+  const field = m.HEAPU8.subarray(m._fluid_volume(), m._fluid_volume()+2*nx*ny*nz);
+  const shell = new Uint32Array(36), hotDirections = new Uint32Array(8);
+  let hotCoreCells = 0;
+  for (let z=0; z<nz; ++z) for (let x=0; x<nx; ++x) {
+    const dx = -2.7+(x+0.5)*5.4/nx-0.02, dz = -2.7+(z+0.5)*5.4/nz+0.03;
+    const radius = Math.hypot(dx,dz);
+    const angle = (Math.atan2(dz,dx)/(2*Math.PI)+1)%1;
+    for (let y=0; y<ny; ++y) {
+      const i=2*(x+nx*(y+ny*z));
+      if (field[i]<8) continue;
+      if (radius>=1.3 && radius<=1.62) ++shell[Math.floor(angle*shell.length)];
+      if (field[i+1]<=90) continue;
+      if (radius>0.34) ++hotDirections[Math.floor(angle*hotDirections.length)];
+      const height = -0.45+(y+0.5)*8.4/ny;
+      if (radius<0.45 && Math.abs(height-0.52)<0.5) ++hotCoreCells;
+    }
+  }
+  const active = Array.from(shell, count => count>=6);
+  const arms = active.filter((on,i) => on && !active[(i+active.length-1)%active.length]).length;
+  return {arms, hotCoreCells, hotDirections: hotDirections.filter(count => count>12).length};
+}
 for (const kind of [6, 7]) {
   status(m._fluid_reset(kind));
-  advance(24);
-  const early = smokeSnapshot();
-  const ptr = m._fluid_smoke_bounds()/4;
-  plumeWidths.push(m.HEAPU32[ptr+3]-m.HEAPU32[ptr]);
+  advance(6);
+  const launch = plumePattern();
+  advance(18);
+  const early = smokeSnapshot(), prelude = plumePattern();
   advance(24);
   const bloom = smokeSnapshot();
   assert.ok(bloom.total > early.total, 'the later bloom must add optical density');
   if (kind === 6) {
-    assert.ok(bloom.meanHeat > 2*early.meanHeat, 'trails must precede a brighter central bloom');
+    assert.ok(launch.arms===0 && prelude.arms>=4, 'separate outgoing smoke trails must reach the outer shell');
+    assert.ok(bloom.meanHeat > 2*early.meanHeat && plumePattern().hotCoreCells > prelude.hotCoreCells+16,
+      'the central volume must brighten after the trails emerge');
   } else {
+    assert.ok(prelude.hotDirections >= launch.hotDirections+2, 'successive off-center pockets must light up in new directions');
     assert.ok(bloom.height > early.height+1 && bloom.meanHeat > 20, 'heated clustered puffs must rise');
   }
 }
-assert.ok(plumeWidths[0] > plumeWidths[1]*1.2, 'outgoing trails must extend beyond compact early puffs');
 status(m._fluid_reset(2));
 mesh();
 const initialBallY=getStats()[1];
