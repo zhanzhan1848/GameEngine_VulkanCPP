@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "native-water-surface-release",
+  "preset": "pour",
+  "liquidSeedLayout": "drop-impact",
+  "liquidBlockSize": 12,
+  "liquidParticleSpacingMeters": 0.028,
+  "liquidInitialVelocityMetersPerSecond": 0.25,
+  "liquidPoolRadiusMeters": 0.48,
+  "liquidPoolDepthMeters": 0.082,
+  "liquidDropRadiusMeters": 0.175,
+  "liquidImpactSpeedMetersPerSecond": 3.15,
+  "liquidSurfaceCellSizeMeters": 0.014,
+  "liquidSurfaceSupportRadiusMeters": 0.074,
+  "liquidSurfaceIsoValue": 0.65,
+  "liquidBasinHalfWidthMeters": 0.6,
+  "obstacle": false,
+  "fps": 30
+}
