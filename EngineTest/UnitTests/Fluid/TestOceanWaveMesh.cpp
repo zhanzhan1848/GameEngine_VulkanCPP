@@ -89,5 +89,37 @@ int main() {
     const OceanWave overturning{0.5f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f};
     if (ocean.Update({&overturning, 1}, 0.0, error) ||
         later.vertices.front().positionMeters != unchanged || error.empty()) return 10;
+
+    OceanWaveMesh highQuality;
+    const auto& highConfig = kOceanHighQualityMeshConfig;
+    if (!highQuality.Configure(highConfig, error) ||
+        !highQuality.Update(kOceanHighQualityWaves, 0.0, error)) return 12;
+    const auto highCell = std::max(highConfig.widthMeters / float(
+        std::ceil(highConfig.widthMeters / highConfig.sampleSpacingMeters)),
+        highConfig.lengthMeters / float(
+        std::ceil(highConfig.lengthMeters / highConfig.sampleSpacingMeters)));
+    const auto shortestWave = std::min_element(kOceanHighQualityWaves.begin(),
+        kOceanHighQualityWaves.end(), [](const auto& a, const auto& b) {
+            return a.wavelength < b.wavelength;
+        });
+    if (highQuality.data().vertices.size() < first.vertices.size() * 3.8 ||
+        shortestWave == kOceanHighQualityWaves.end() ||
+        shortestWave->wavelength / highCell < 4.9f) return 13;
+    bool foundHighBandDetail = false;
+    for (std::size_t i = 0; i < first.vertices.size(); ++i) {
+        const float x = -0.5f * config.widthMeters +
+            float(i % columns) * config.widthMeters / float(columns - 1);
+        const float z = -0.5f * config.lengthMeters +
+            float(i / columns) * config.lengthMeters / float(rows - 1);
+        OceanSample standard{}, detailed{};
+        if (!SampleOcean(kOceanReferenceWaves, config.waterDepthMeters,
+                         config.flowXMetersPerSecond, config.flowZMetersPerSecond,
+                         x, z, 0.0, standard) ||
+            !SampleOcean(kOceanHighQualityWaves, highConfig.waterDepthMeters,
+                         highConfig.flowXMetersPerSecond, highConfig.flowZMetersPerSecond,
+                         x, z, 0.0, detailed)) return 14;
+        foundHighBandDetail |= std::abs(detailed.position[1] - standard.position[1]) > 0.001f;
+    }
+    if (!foundHighBandDetail) return 15;
     return 0;
 }
