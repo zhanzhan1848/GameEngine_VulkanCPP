@@ -120,8 +120,6 @@ private:
     primal::pfx::particle_handle pfxTrailHandle_{};
     primal::pfx::emitter_id pfxWaterEmitter_{ 0 };
     primal::graphics::fluid::FluidRenderPass fluidPass_;
-    primal::graphics::rhi::ResourceHandle pfxWaterBuffer_{ primal::graphics::rhi::handles::INVALID_RESOURCE };
-    u32 pfxWaterStaged_{ 0 };
     bool fluidWired_{ false };
     float particleSpawnRate = 15.0f;
     float particleLifetime = 1.5f;

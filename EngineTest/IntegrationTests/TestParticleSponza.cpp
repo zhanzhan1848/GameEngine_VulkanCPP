@@ -556,14 +556,6 @@ bool TestParticleSponza::Initialize() {
         if (primal::pfx::compile_emitter_from_text(water_json, strlen(water_json), wprog, pfx_err)) {
             pfxWaterEmitter_ = primal::pfx::emitter_create_from_program(wprog);
         }
-        rhi::BufferDesc wbuf{};
-        wbuf.size = 4096 * sizeof(float) * 4;
-        wbuf.type = rhi::BufferType::Structured;
-        wbuf.usage = rhi::GPUMemoryUsage::Dynamic;
-        wbuf.memoryUsage = rhi::GPUMemoryUsage::Dynamic;
-        wbuf.structured.elementCount = 4096;
-        wbuf.structured.elementStride = sizeof(float) * 4;
-        pfxWaterBuffer_ = device->CreateBuffer(wbuf);
         std::cout << "[ParticleFX] water column emitter ready (id=" << pfxWaterEmitter_ << ")" << std::endl;
     }
     std::cout << "Particle pass initialized (depth test DISABLED for debugging)" << std::endl;
@@ -2185,28 +2177,23 @@ void TestParticleSponza::BuildRenderGraph(RenderGraph& graph, ResourceHandle bac
     }
 
     // ---- PFX fluid 渲染器接线（N6）：水柱粒子 → FluidSplat → 平滑/法线/着色 ----
+    primal::graphics::fluid::FluidOutput fluidOutput{};
     if (pfxWaterEmitter_ != 0 && renderWidth > 0 && renderHeight > 0)
     {
         pfx::pfx_emitter* wem = pfx::emitter_get(pfxWaterEmitter_);
         if (wem) wem->tick(1.f / 60.f);   // 先推进：首帧生成水柱粒子
         if (wem && wem->alive_count() > 0) {
-            // 打包 float4 (xyz, w=radius) 并上传
+            // Pack the same-frame simulation state for the shared fluid pass.
             const u32 n = wem->alive_count() < 4096u ? wem->alive_count() : 4096u;
-            static float wpos[4096 * 4];
+            std::vector<primal::graphics::fluid::FluidParticle> fluidParticles;
+            fluidParticles.reserve(n);
             u32 staged = 0;
             for (u32 row = 0; row < wem->store().capacity() && staged < n; ++row) {
                 if (!wem->store().is_row_alive(row)) continue;
                 const primal::math::v4* p = wem->store().v4_channel(pfx::attr::position) + row;
-                float* d = &wpos[staged * 4];
-                d[0] = p->x; d[1] = p->y; d[2] = p->z; d[3] = 0.05f;
+                fluidParticles.push_back({{p->x, p->y, p->z}, 0.05f});
                 ++staged;
             }
-            pfxWaterStaged_ = staged;
-            if (void* mapped = device->MapBuffer(pfxWaterBuffer_)) {
-                std::memcpy(mapped, wpos, (size_t)staged * 16);
-                device->UnmapBuffer(pfxWaterBuffer_);
-            }
-
             if (fluidPass_.Initialize(device, renderWidth, renderHeight)) {
                 fluidWired_ = true;
                 std::cout << "[ParticleFX] fluid pass wired (particles=" << staged << ")" << std::endl;
@@ -2217,8 +2204,7 @@ void TestParticleSponza::BuildRenderGraph(RenderGraph& graph, ResourceHandle bac
             float fAspect = (float)renderWidth / (float)renderHeight;
             primal::math::m4x4 fProj = primal::graphics::rhi::math::CreatePerspectiveMatrix(fFov, fAspect, 0.1f, 1000.0f);
             primal::graphics::fluid::FluidInputs fin;
-            fin.particle_buffer = pfxWaterBuffer_;
-            fin.particle_count = pfxWaterStaged_;
+            fin.frame_index = renderSystem.GetCurrentFrameIndex() % 3;
             fin.view_matrix = fView;
             fin.proj_matrix = fProj;
             fin.camera_position = m_camera.GetPosition();
@@ -2226,7 +2212,8 @@ void TestParticleSponza::BuildRenderGraph(RenderGraph& graph, ResourceHandle bac
             fin.gbuffer_depth = depth;
             fin.width = renderWidth;
             fin.height = renderHeight;
-            fluidPass_.AddPass(graph, fin);
+            if (fluidPass_.SetParticles(fluidParticles))
+                fluidOutput = fluidPass_.AddPass(graph, fin);
         }
     }
     
@@ -2234,7 +2221,7 @@ void TestParticleSponza::BuildRenderGraph(RenderGraph& graph, ResourceHandle bac
 #endif
     
     // 5. Final Blit and Debug
-    RGResourceHandle presentSource = lightingOutput; // skyboxData.output;
+    RGResourceHandle presentSource = fluidOutput.valid ? fluidOutput.fluid_color : lightingOutput;
     
     // Always add debug pass - it will check settings internally
     if (debugSettings.enable)
