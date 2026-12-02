@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Numerics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using PrimalEditor_Avalonia.Cli;
@@ -33,6 +34,7 @@ public sealed class PrimalScanPackageTests : IDisposable
 
         Assert.True(File.Exists(path));
         Assert.Equal("demo-studiodesk", manifest.ScanId);
+        Assert.Equal(2, manifest.Revision);
         Assert.Equal(2, manifest.Files.Count);
         Assert.Contains(manifest.Files, f => f.Path == PrimalScanFormat.ModelEntry);
         Assert.Contains(manifest.Files, f => f.Path == PrimalScanFormat.SceneEntry);
@@ -70,6 +72,38 @@ public sealed class PrimalScanPackageTests : IDisposable
         var posAcc = root.GetProperty("accessors")[prim.GetProperty("attributes").GetProperty("POSITION").GetInt32()];
         var spanX = posAcc.GetProperty("max")[0].GetDouble() - posAcc.GetProperty("min")[0].GetDouble();
         Assert.Equal(0.5, spanX, 3);
+
+        int binStart = 20 + jsonLen + 8;
+        int Offset(JsonElement accessor) => binStart + root.GetProperty("bufferViews")[accessor.GetProperty("bufferView").GetInt32()]
+            .GetProperty("byteOffset").GetInt32();
+        float FloatAt(int at) => BinaryPrimitives.ReadSingleLittleEndian(glb.AsSpan(at));
+        Vector3 VectorAt(int start, int index) => new(FloatAt(start + index * 12), FloatAt(start + index * 12 + 4), FloatAt(start + index * 12 + 8));
+        foreach (var model in root.GetProperty("meshes").EnumerateArray())
+        {
+            var primitive = Assert.Single(model.GetProperty("primitives").EnumerateArray());
+            var accessors = root.GetProperty("accessors");
+            var attrs = primitive.GetProperty("attributes");
+            var pos = accessors[attrs.GetProperty("POSITION").GetInt32()];
+            var normalStart = Offset(accessors[attrs.GetProperty("NORMAL").GetInt32()]);
+            var uvStart = Offset(accessors[attrs.GetProperty("TEXCOORD_0").GetInt32()]);
+            var indices = accessors[primitive.GetProperty("indices").GetInt32()];
+            var positionStart = Offset(pos);
+            var indexStart = Offset(indices);
+            int IndexAt(int i) => BinaryPrimitives.ReadInt32LittleEndian(glb.AsSpan(indexStart + i * 4));
+            Vector2 UvAt(int i) => new(FloatAt(uvStart + i * 8), FloatAt(uvStart + i * 8 + 4));
+            Assert.Equal(36, indices.GetProperty("count").GetInt32());
+            for (int i = 0; i < 36; i += 3)
+            {
+                int a = IndexAt(i), b = IndexAt(i + 1), c = IndexAt(i + 2);
+                foreach (int index in new[] { a, b, c }) Assert.InRange(index, 0, pos.GetProperty("count").GetInt32() - 1);
+                var edge1 = VectorAt(positionStart, b) - VectorAt(positionStart, a);
+                var edge2 = VectorAt(positionStart, c) - VectorAt(positionStart, a);
+                Assert.True(Vector3.Dot(Vector3.Cross(edge1, edge2), VectorAt(normalStart, a)) > 0);
+                var du = UvAt(b) - UvAt(a);
+                var dv = UvAt(c) - UvAt(a);
+                Assert.True(Math.Abs(du.X * dv.Y - du.Y * dv.X) > 0);
+            }
+        }
     }
 
     [Fact]
@@ -105,6 +139,35 @@ public sealed class PrimalScanPackageTests : IDisposable
 
         Assert.False(first.ReusedExisting);
         Assert.True(second.ReusedExisting);
+    }
+
+    [Fact]
+    public void ConflictingRevision_PreservesExistingAssets()
+    {
+        var package = Path.Combine(_dir, "demo.primalscan");
+        PrimalScanWriter.WriteDemoPackage(package);
+        var unpack = Path.Combine(_dir, "unpack");
+        PrimalScanReader.ValidateAndUnpack(package, unpack);
+        var model = Path.Combine(unpack, "model.glb");
+        File.WriteAllText(model, "different local model");
+        var cooked = Path.Combine(unpack, "model.mesh");
+        File.WriteAllText(cooked, "keep");
+        var conflict = Assert.Throws<PrimalScanException>(() => PrimalScanReader.ValidateAndUnpack(package, unpack));
+        Assert.Equal("model.glb", conflict.Path);
+        Assert.Equal("different local model", File.ReadAllText(model));
+        Assert.Equal("keep", File.ReadAllText(cooked));
+    }
+
+    [Fact]
+    public void ScanId_MustBeOneDirectoryName()
+    {
+        var path = Path.Combine(_dir, "invalid-id.primalscan");
+        using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
+        using (var stream = zip.CreateEntry(PrimalScanFormat.ManifestEntry).Open())
+            JsonSerializer.Serialize(stream, new PrimalScanManifest { ScanId = "desk/left" });
+        var error = Assert.Throws<PrimalScanException>(() => PrimalScanReader.ReadManifestOnly(path));
+        Assert.Equal(PrimalScanFormat.ManifestEntry, error.Path);
+        Assert.Contains("ScanId", error.Message);
     }
 
     [Fact]

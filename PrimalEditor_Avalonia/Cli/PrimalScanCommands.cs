@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading.Tasks;
 using System.Text.Json;
 using Primal.CliFramework;
@@ -114,21 +115,22 @@ public sealed class PrimalScanCommands
         // 2. 校验+解包（目录已在且校验和一致 → 复用）。
         var unpack = PrimalScanReader.ValidateAndUnpack(packagePath, unpackDir);
         var glbPath = Path.Combine(unpack.UnpackDir, PrimalScanFormat.ModelEntry);
+        var modelHash = manifest.Files.First(f => f.Path == PrimalScanFormat.ModelEntry).Sha256;
+        if (manifest.ScanId == PrimalScanWriter.DemoScanId && manifest.Revision == 1 &&
+            modelHash.Equals(PrimalScanWriter.DegenerateDemoGlbSha256, StringComparison.OrdinalIgnoreCase))
+            throw CliError.InvalidParams("已知演示 r1 的三角形索引均为零。", "请用 scan.export-demo 重新导出 r2，再执行 scan.import。");
 
         // 3. 重复导入守卫：同修订实体已存在 → 复用资产，不再建实体。
         var entityName = $"{manifest.ScanId}-r{manifest.Revision}";
-        if (scene.Entities.Any(e => e.Name == entityName))
+        var sidecar = Path.Combine(unpack.UnpackDir, "model", "model.model.json");
+        var bound = FindBoundModel(scene, sidecar, entityName);
+        object Reused(GameEntity existing) => new
         {
-            return new
-            {
-                imported = true,
-                reused = true,
-                entityName,
-                unpackDir = RelativeToProject(project, unpack.UnpackDir),
-                manifest.ScanId,
-                manifest.Revision,
-            };
-        }
+            imported = true, reused = true, entityName = existing.Name,
+            unpackDir = RelativeToProject(project, unpack.UnpackDir), manifest.ScanId, manifest.Revision,
+        };
+        if (bound != null && File.Exists(sidecar) && File.Exists(ModelSidecar.SiblingMeshPath(sidecar)))
+            return Reused(bound);
 
         // 4. 复用 GLB 导入管线烘焙网格（与内容浏览器同一插件）。
         var asset = await _importModel(new ImportRequest
@@ -147,6 +149,43 @@ public sealed class PrimalScanCommands
         var assetInfo = AssetRegistry.Register(asset.DestinationPath)
             ?? throw new CliError(CliErrorCodes.EngineError,
                 $"网格资产登记失败：{asset.DestinationPath}", "检查 AssetRegistry 后端状态");
+        if (bound != null)
+        {
+            worldEditor.SceneSynchronizer.RefreshEntityMesh(bound);
+            return Reused(bound);
+        }
+
+        if (manifest.ScanId == PrimalScanWriter.DemoScanId && manifest.Revision == PrimalScanWriter.DemoRevision)
+        {
+            var previousName = $"{manifest.ScanId}-r1";
+            var legacyDir = Path.Combine(project.ContentPath, "Scans", previousName);
+            var legacyModel = FindBoundModel(scene, Path.Combine(legacyDir, "model", "model.model.json"), previousName);
+            if (legacyModel != null && IsOriginalDemoUpgrade(legacyDir, modelHash))
+            {
+                var renderer = legacyModel.GetComponent<MeshRendererComponent>()!;
+                var oldGuid = renderer.MeshGuid;
+                var oldName = legacyModel.Name;
+                var newName = oldName == previousName ? entityName : oldName;
+                var newGuid = new AssetGuid(assetInfo.Guid);
+                void Bind(AssetGuid guid, string name)
+                {
+                    renderer.MeshGuid = guid;
+                    legacyModel.Name = name;
+                    worldEditor.SceneSynchronizer.RefreshEntityMesh(legacyModel);
+                    worldEditor.MarkProjectDirty();
+                }
+                Bind(newGuid, newName);
+                worldEditor.UndoRedo.Add(new DelegateAction("Upgrade demo scan",
+                    () => Bind(oldGuid, oldName), () => Bind(newGuid, newName)));
+                return new
+                {
+                    imported = true, reused = false, upgradedFromRevision = 1, entityName = newName,
+                    meshAsset = asset.DestinationPath, meshAssetGuid = assetInfo.Guid,
+                    entities = new[] { newName }, unpackDir = RelativeToProject(project, unpack.UnpackDir),
+                    manifest.ScanId, manifest.Revision,
+                };
+            }
+        }
 
         // 5. 经 Scene/GameEntity + UndoRedo 插入实体（一次 undo 整体撤销）。
         var scanEntity = new GameEntity(entityName);
@@ -214,6 +253,24 @@ public sealed class PrimalScanCommands
             manifest.ScanId,
             manifest.Revision,
         };
+    }
+
+    private static GameEntity? FindBoundModel(Scene scene, string sidecar, string defaultName)
+    {
+        var asset = AssetRegistry.Get(sidecar);
+        if (asset == null) return null;
+        var matches = RuntimeSceneExporter.Enumerate(scene.Entities)
+            .Where(entity => entity.GetComponent<MeshRendererComponent>()?.MeshGuid.Value == asset.Guid).ToArray();
+        return matches.FirstOrDefault(entity => entity.Name == defaultName) ?? (matches.Length == 1 ? matches[0] : null);
+    }
+
+    private static bool IsOriginalDemoUpgrade(string legacyDir, string newHash)
+    {
+        var oldPath = Path.Combine(legacyDir, PrimalScanFormat.ModelEntry);
+        if (!File.Exists(oldPath)) return false;
+        using var oldModel = File.OpenRead(oldPath);
+        return Convert.ToHexString(SHA256.HashData(oldModel)) == PrimalScanWriter.DegenerateDemoGlbSha256 &&
+            newHash.Equals(Convert.ToHexString(SHA256.HashData(PrimalScanWriter.BuildDemoGlb())), StringComparison.OrdinalIgnoreCase);
     }
 
     private static string ResolveOutputPath(string path)

@@ -568,7 +568,7 @@ public static class RuntimeSceneExporter
         }
     }
 
-    private static System.Collections.Generic.IEnumerable<GameEntity> Enumerate(
+    internal static System.Collections.Generic.IEnumerable<GameEntity> Enumerate(
         System.Collections.Generic.IEnumerable<GameEntity> roots)
     {
         foreach (var entity in roots)

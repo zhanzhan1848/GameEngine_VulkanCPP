@@ -87,11 +87,9 @@ public static class PrimalScanReader
         var manifest = ReadManifest(zip);
         ValidateEntries(zip, manifest);
 
-        if (Directory.Exists(unpackDir) && DirectoryMatches(unpackDir, manifest))
-            return new PrimalScanUnpackResult(manifest, unpackDir, ReusedExisting: true);
+        if (Directory.Exists(unpackDir)) return ReuseVerified(unpackDir, manifest);
 
-        var tmp = unpackDir + ".unpacking";
-        if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        var tmp = unpackDir + "." + Guid.NewGuid().ToString("N") + ".unpacking";
         Directory.CreateDirectory(tmp);
         try
         {
@@ -107,8 +105,8 @@ public static class PrimalScanReader
                 src.CopyTo(dst);
             }
             // 原子提交：整体校验通过后才落到正式目录。
-            if (Directory.Exists(unpackDir)) Directory.Delete(unpackDir, recursive: true);
-            Directory.Move(tmp, unpackDir);
+            try { Directory.Move(tmp, unpackDir); }
+            catch (IOException) when (Directory.Exists(unpackDir)) { return ReuseVerified(unpackDir, manifest); }
         }
         finally
         {
@@ -152,6 +150,9 @@ public static class PrimalScanReader
             throw new PrimalScanException(PrimalScanFormat.ManifestEntry,
                 $"不支持的格式版本 {manifest.FormatVersion}（本编辑器支持 {PrimalScanFormat.SupportedFormatVersion}）。" +
                 "包可能来自更新版本的 App，请升级编辑器或改用旧修订。");
+        if (string.IsNullOrWhiteSpace(manifest.ScanId) || manifest.ScanId is "." or ".." ||
+            manifest.ScanId.Any(c => char.IsControl(c) || "<>:\"/\\|?*".Contains(c)))
+            throw new PrimalScanException(PrimalScanFormat.ManifestEntry, "ScanId 必须是一个有效的目录名称。");
         if (manifest.Files.Count == 0)
             throw new PrimalScanException(PrimalScanFormat.ManifestEntry, "清单没有申报任何文件");
         foreach (var file in manifest.Files)
@@ -195,19 +196,19 @@ public static class PrimalScanReader
         }
     }
 
-    private static bool DirectoryMatches(string dir, PrimalScanManifest manifest)
+    private static PrimalScanUnpackResult ReuseVerified(string dir, PrimalScanManifest manifest)
     {
         foreach (var entry in manifest.Files)
         {
             var file = Path.Combine(dir, entry.Path);
-            if (!File.Exists(file)) return false;
+            if (!File.Exists(file)) throw new PrimalScanException(entry.Path, "当前修订的解包目录缺少文件");
             using var stream = File.OpenRead(file);
             var sha = Convert.ToHexString(SHA256.HashData(stream));
             if (stream.Length != entry.Bytes ||
                 !sha.Equals(entry.Sha256, StringComparison.OrdinalIgnoreCase))
-                return false;
+                throw new PrimalScanException(entry.Path, "同一修订的已有文件与包中内容冲突，请使用新修订");
         }
-        return true;
+        return new PrimalScanUnpackResult(manifest, dir, ReusedExisting: true);
     }
 }
 
@@ -219,6 +220,8 @@ public static class PrimalScanReader
 public static class PrimalScanWriter
 {
     public const string DemoScanId = "demo-studiodesk";
+    public const int DemoRevision = 2;
+    internal const string DegenerateDemoGlbSha256 = "F27C0CD06527178A09EE4D5CE298A5ADBDD4894FF5C7CB5705EC36370A3FB48C";
 
     private static readonly (string Name, float[] Translation, float[] Scale, int Material)[] DemoEntities =
     {
@@ -291,11 +294,12 @@ public static class PrimalScanWriter
             accessors.Add(acc);
         }
 
-        var posBytes = new byte[positions.Length * 4];
-        Buffer.BlockCopy(positions, 0, posBytes, 0, posBytes.Length);
         var nrmBytes = new byte[normals.Length * 4];
         Buffer.BlockCopy(normals, 0, nrmBytes, 0, nrmBytes.Length);
         var idxBytes = new byte[indices.Length * 4];
+        Buffer.BlockCopy(indices, 0, idxBytes, 0, idxBytes.Length);
+        var uvBytes = new byte[uvs.Length * 4];
+        Buffer.BlockCopy(uvs, 0, uvBytes, 0, uvBytes.Length);
         foreach (var (name, translation, scale, material) in DemoEntities)
         {
             // 每实体的几何 = 单位盒顶点 × 节点缩放（烘焙进顶点，节点只留平移——
@@ -311,10 +315,6 @@ public static class PrimalScanWriter
             Buffer.BlockCopy(scaledPos, 0, sp, 0, sp.Length);
             AddView(sp, 3, 4, "VEC3", indices: false);
             AddView(nrmBytes, 3, 4, "VEC3", indices: false);
-            // TEXCOORD_0：引擎打包格式按含 UV 的网格约定（缺 UV 的烘焙件被
-            // AsyncResourceLoader 拒收），M2 骨架用全零占位。
-            var uvBytes = new byte[uvs.Length * 4];
-            Buffer.BlockCopy(uvs, 0, uvBytes, 0, uvBytes.Length);
             AddView(uvBytes, 2, 4, "VEC2", indices: false);
             AddView(idxBytes, 1, 4, "SCALAR", indices: true);
             var base_ = accessors.Count - 4;
@@ -410,7 +410,7 @@ public static class PrimalScanWriter
         var manifest = new PrimalScanManifest
         {
             ScanId = DemoScanId,
-            Revision = 1,
+            Revision = DemoRevision,
             CreatedAtUtc = DateTime.UtcNow.ToString("o"),
             SceneName = "StudioDesk",
             Files =
@@ -459,7 +459,7 @@ public static class PrimalScanWriter
         return manifest;
     }
 
-    /// <summary>中心在原点、±0.5 的单位立方体（24 顶点带法线与占位 UV，36 索引）。</summary>
+    /// <summary>中心在原点、±0.5 的单位立方体，每面独立法线与 UV。</summary>
     private static (float[] Positions, float[] Normals, uint[] Indices, float[] Uvs) UnitBoxGeometry()
     {
         // 每面 4 顶点独立（法线不共享）。
@@ -484,12 +484,13 @@ public static class PrimalScanWriter
                     normals[(face * 4 + v) * 3 + c] = faceNormals[face][c];
         uint[] indices =
         {
-            0,2,1, 0,3,2,       4,6,5, 4,7,6,       8,10,9, 8,11,10,
-            12,14,13, 12,15,14, 16,18,17, 16,19,18, 20,22,21, 20,23,22,
+            0,2,1, 0,3,2,       4,5,6, 4,6,7,       8,10,9, 8,11,10,
+            12,13,14, 12,14,15, 16,18,17, 16,19,18, 20,21,22, 20,22,23,
         };
-        // 每顶点一个占位 UV（0,0）。M2 骨架无贴图；M4 关键帧投影颜色烘焙进
-        // UV 时会替换为真实图集坐标。
-        var uvs = new float[24 * 2];
+        float[] faceUvs = { 0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f };
+        var uvs = new float[6 * faceUvs.Length];
+        for (var face = 0; face < 6; face++)
+            faceUvs.CopyTo(uvs, face * faceUvs.Length);
         return (positions, normals, indices, uvs);
     }
 }

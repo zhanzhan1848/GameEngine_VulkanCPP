@@ -27,6 +27,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="../EngineTest/assets/models/Sponza/ChainTexture_Metallic.png;../EngineTest/assets/models/Sponza/ChainTexture_Normal.png;../EngineTest/assets/images/viking_room.png"
+          Link="Fixtures/textures/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
