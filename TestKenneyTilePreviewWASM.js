@@ -860,7 +860,7 @@ async function createWasm() {
   
       // Only cache full string reads (when maxBytesToRead is omitted).
       // We use `== null` here since its shorter than `=== undefined`
-      var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 17887237;
+      var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 17960325;
       if (useCache) {
         var rtn = UTF8ToString_cache[ptr];
         if (rtn != null) {
@@ -4167,13 +4167,6 @@ var stringToUTF8Array = (str, heap, outIdx, maxBytesToWrite) => {
         // canOwn this data in the filesystem, it is a slice of wasm memory that will never change
         FS.createDataFile(name, null, HEAP8.subarray(content, content + len), true, true, /*canOwn=*/true);
       } while (HEAPU32[((ptr)>>2)]);
-    };
-  var __emscripten_system = (command) => {
-      // int system(const char *command);
-      // http://pubs.opengroup.org/onlinepubs/000095399/functions/system.html
-      // Can't call external programs.
-      if (!command) return 0; // no shell available
-      return -ENOSYS;
     };
   const TZNAME_MAX = 16;
   var __tzset_js = (timezone, daylight, std_name, dst_name) => {
@@ -8280,8 +8273,6 @@ var wasmImports = {
   _abort_js: __abort_js,
   /** @export */
   _emscripten_fs_load_embedded_files: __emscripten_fs_load_embedded_files,
-  /** @export */
-  _emscripten_system: __emscripten_system,
   /** @export */
   _tzset_js: __tzset_js,
   /** @export */
