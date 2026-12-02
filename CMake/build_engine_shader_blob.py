@@ -27,7 +27,7 @@ import struct
 import sys
 
 
-def compile_metal(source_dir, air_dir, src_path):
+def compile_metal(source_dir, air_dir, src_path, sdk="macosx"):
     """Compile a .metal file to .air. Returns path to .air or None on failure."""
     rel = os.path.relpath(src_path, source_dir)
     out = os.path.join(air_dir, rel.replace("/", "_").replace(".metal", ".air"))
@@ -45,7 +45,7 @@ def compile_metal(source_dir, air_dir, src_path):
 
     proc = subprocess.run(
         [
-            "xcrun", "-sdk", "macosx", "metal", "-c", src_path,
+            "xcrun", "-sdk", sdk, "metal", "-c", src_path,
             *includes,
             "-o", out,
             "-Wno-unused-variable",
@@ -58,12 +58,12 @@ def compile_metal(source_dir, air_dir, src_path):
     return out
 
 
-def link_metallib(air_files, air_dir, metallib_out):
+def link_metallib(air_files, air_dir, metallib_out, sdk="macosx"):
     """Link all .air files into one .metallib."""
     # xcrun metallib on macOS doesn't accept -filelist; pass files
     # directly on the command line. For very large shader sets this
     # could hit ARG_MAX, but we have ~30 shaders so it's fine.
-    cmd = ["xcrun", "-sdk", "macosx", "metallib", "-o", metallib_out]
+    cmd = ["xcrun", "-sdk", sdk, "metallib", "-o", metallib_out]
     cmd.extend(air_files)
 
     proc = subprocess.run(
@@ -104,6 +104,9 @@ def main():
     parser.add_argument("--metallib-out", required=True)
     parser.add_argument("--packed-out", required=True)
     parser.add_argument("--air-temp-dir", required=True)
+    parser.add_argument("--sdk", default="macosx",
+                        help="xcrun SDK name (macosx|iphoneos|iphonesimulator) — "
+                             "AIR 产物目标平台随 SDK 走，iOS 包必须用 iphoneos")
     args = parser.parse_args()
 
     os.makedirs(args.air_temp_dir, exist_ok=True)
@@ -184,7 +187,7 @@ def main():
             if not has_entry:
                 skipped.append(src)
                 continue
-            air = compile_metal(args.source_dir, args.air_temp_dir, src)
+            air = compile_metal(args.source_dir, args.air_temp_dir, src, args.sdk)
             if air:
                 air_files.append(air)
             else:
@@ -197,7 +200,7 @@ def main():
     print(f"Compiled {len(air_files)} shaders, skipped {len(skipped)} (no entry point)")
 
     # 2. Link .metallib
-    if not link_metallib(air_files, args.air_temp_dir, args.metallib_out):
+    if not link_metallib(air_files, args.air_temp_dir, args.metallib_out, args.sdk):
         sys.exit(1)
     print(f"Linked metallib: {args.metallib_out}")
 

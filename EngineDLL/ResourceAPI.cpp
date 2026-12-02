@@ -162,6 +162,14 @@ namespace {
 // shader cache so that tests can inject pre-compiled metallib bytes.
 std::vector<u8> compile_msl_to_metallib(const char* source, const char* tag)
 {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    // iOS 无 xcrun/system()：运行时材质图 MSL 编译是桌面编辑器功能。
+    // 返回空 = 调用方走既有失败回退（白模/默认材质），与 metallib 缺失
+    // 的桌面行为一致。
+    (void)source; (void)tag;
+    std::fprintf(stderr, "[compile_msl_to_metallib] unavailable on iOS (tag=%s)\n", tag);
+    return {};
+#else
     namespace fs = std::filesystem;
     fs::path base = fs::temp_directory_path() / "primal_editor_shaders";
     std::error_code ec;
@@ -215,6 +223,7 @@ std::vector<u8> compile_msl_to_metallib(const char* source, const char* tag)
     f.seekg(0, std::ios::beg);
     f.read(reinterpret_cast<char*>(out.data()), size);
     return out;
+#endif // TARGET_OS_IPHONE
 }
 
 // Wraps a metallib blob in the legacy `compiled_shader` format expected

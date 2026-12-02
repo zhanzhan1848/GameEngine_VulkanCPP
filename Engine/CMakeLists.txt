@@ -9,7 +9,7 @@ project(${PROJECT_NAME})
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if(APPLE AND NOT EMSCRIPTEN)
+if(APPLE AND NOT EMSCRIPTEN AND NOT PRIMAL_IOS)
     execute_process(
             COMMAND xcrun --sdk macosx --show-sdk-path
             OUTPUT_VARIABLE MACOSX_PREFIX
@@ -18,6 +18,8 @@ if(APPLE AND NOT EMSCRIPTEN)
     set(CMAKE_OSX_SYSROOT "${MACOSX_PREFIX}")
     set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Build architectures for macOS")
 endif()
+# iOS：CMAKE_OSX_SYSROOT 由 CMAKE_OSX_SYSROOT=iphoneos 配置传入（Xcode/工具链
+# 按需展开具体 iphoneos SDK 路径），此处不得覆盖。
 
 # 根据平台分别收集源文件
 file(GLOB_RECURSE PLATFORM_UTILS
@@ -45,6 +47,14 @@ elseif(APPLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/RHI/Platforms/Metal/*.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/RHI/Platforms/Metal/*.mm"
     )
+    if(PRIMAL_IOS)
+        # iOS 无 AppKit：NSWindowWillClose 观察者与 NSEvent 键鼠桥整个排除
+        #（PlatformMac.cpp 的观察者安装只在 macOS 分支编译；iOS 触控由宿主
+        # Apps/LiveScanRelighting 的 player_window_ios.mm 直接进 Player 输入
+        # 快照，不经引擎 input 桥）。
+        list(FILTER PLATFORM_SOURCES EXCLUDE REGEX "PlatformMacWindowDelegate\\.mm$")
+        list(FILTER PLATFORM_SOURCES EXCLUDE REGEX "InputMac\\.(h|mm)$")
+    endif()
 elseif(LINUX)
     file(GLOB_RECURSE PLATFORM_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/Platform/PlatformLinux.cpp"
@@ -683,7 +693,11 @@ if(NOT TARGET lua_static)
         ../third_party/lua/ltablib.c ../third_party/lua/lutf8lib.c)
     add_library(lua_static STATIC ${PRIMAL_LUA_SRC})
     target_include_directories(lua_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/lua)
-    if(APPLE)
+    if(PRIMAL_IOS)
+        # iOS 不实现 system()（loslib.c 自带 LUA_USE_IOS 分支：os.execute 恒 -1）。
+        # 不能同时给 LUA_USE_MACOSX——那是 POSIX 路径，会再次引用 system。
+        target_compile_definitions(lua_static PRIVATE LUA_USE_IOS=1)
+    elseif(APPLE)
         target_compile_definitions(lua_static PRIVATE LUA_USE_MACOSX=1)
     elseif(WIN32)
         target_compile_definitions(lua_static PRIVATE LUA_USE_WINDOWS=1)
@@ -960,19 +974,13 @@ elseif(UNIX AND NOT APPLE)
     )
 elseif(APPLE AND NOT EMSCRIPTEN)
     find_library(FOUNDATION_LIBRARY Foundation)
-    find_library(COCOA_LIBRARY Cocoa)
     find_library(METAL_LIBRARY Metal)
     find_library(METALKIT_LIBRARY MetalKit)
     find_library(METALFX_LIBRARY MetalFX)
     find_library(QUARTZCORE_LIBRARY QuartzCore)
     find_package(ZLIB REQUIRED)
     target_link_libraries(${PROJECT_NAME} PRIVATE
-        ${FOUNDATION_LIBRARY}
-        ${COCOA_LIBRARY}
-        ${METAL_LIBRARY}
-        ${METALKIT_LIBRARY}
-        ${METALFX_LIBRARY}
-        ${QUARTZCORE_LIBRARY}
+        ${PRIMAL_APPLE_FRAMEWORKS}
         ZLIB::ZLIB
     )
 
@@ -987,6 +995,32 @@ elseif(WIN32)
     # 下游目标名不变）。include 路径经 zlibstatic 的 PUBLIC 接口传递（source dir
     # + binary dir 生成的 zconf.h），不再手挂 third_party 路径（vendor 副本已删）。
     # 非 WIN32 分支（上方 APPLE 的 find_package(ZLIB)）逐字不变。
+    if(PRIMAL_IOS)
+        # iOS：无 Cocoa/AppKit；UIKit 供 PassThroughMTKView 的 UIView 语境
+        # （Metal/MetalKit/QuartzCore 与 macOS 同名 framework）。
+        find_library(UIKIT_LIBRARY UIKit)
+        set(PRIMAL_APPLE_FRAMEWORKS
+            ${FOUNDATION_LIBRARY}
+            ${UIKIT_LIBRARY}
+            ${METAL_LIBRARY}
+            ${METALKIT_LIBRARY}
+            ${QUARTZCORE_LIBRARY}
+        )
+    else()
+        find_library(COCOA_LIBRARY Cocoa)
+        set(PRIMAL_APPLE_FRAMEWORKS
+            ${FOUNDATION_LIBRARY}
+            ${COCOA_LIBRARY}
+            ${METAL_LIBRARY}
+            ${METALKIT_LIBRARY}
+            ${QUARTZCORE_LIBRARY}
+        )
+    endif()
+    # MetalFX 仅真机 SDK 提供（模拟器 SDK 无此 framework）；引擎源码不引用
+    # 其符号，find 落空时省略链接即可（macOS/真机仍照常链接）。
+    if(METALFX_LIBRARY)
+        list(APPEND PRIMAL_APPLE_FRAMEWORKS ${METALFX_LIBRARY})
+    endif()
     if(TARGET primal_zlib_static)
         target_link_libraries(${PROJECT_NAME} PRIVATE primal_zlib_static)
     else()

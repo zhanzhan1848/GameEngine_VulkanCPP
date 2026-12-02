@@ -47,6 +47,7 @@
 #import <MetalKit/MetalKit.h>
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
+#import <TargetConditionals.h>
 #include <unordered_map>
 
 extern "C" void PassThroughMTKView_DrawCallback(void* mtk_view);
@@ -56,11 +57,22 @@ extern "C" void PassThroughMTKView_DrawCallback(void* mtk_view);
 
 @implementation PassThroughMTKView
 
+// 命中穿透签名按平台分派：AppKit=NSView/NSPoint，UIKit=UIView/CGPoint。
+// NSRect/NSPoint 在 macOS 头里就是 CGRect/CGPoint 的别名，drawRect: 用
+// CGRect 类型在两端都成立。
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+- (UIView *)hitTest:(CGPoint)point
+{
+    (void)point;
+    return nil;
+}
+#else
 - (NSView *)hitTest:(NSPoint)point
 {
     (void)point;
     return nil;
 }
+#endif
 
 // Override -drawRect: to drive the editor's render code from inside
 // AppKit's per-callout autoreleasepool. This is invoked either by
@@ -74,7 +86,7 @@ extern "C" void PassThroughMTKView_DrawCallback(void* mtk_view);
 // Note: when MTKView has a delegate installed, AppKit prefers the
 // delegate's drawInMTKView: over drawRect:. We do NOT install a delegate
 // here so drawRect: is always called.
-- (void)drawRect:(NSRect)dirtyRect
+- (void)drawRect:(CGRect)dirtyRect
 {
     (void)dirtyRect;
     PassThroughMTKView_DrawCallback((void*)self);

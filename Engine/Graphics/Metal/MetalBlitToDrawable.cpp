@@ -145,7 +145,12 @@ namespace primal::graphics::metal
 
         // mkstemps requires a writable char buffer; .data() on a non-const
         // std::string is fine in C++17.
-        std::string tmp{ "/tmp/primal_blit_to_drawable_XXXXXX.metallib" };
+        // iOS（2026-11-27 实机日志）：沙箱没有 /tmp，mkstemps 直接失败 →
+        // 库加载失败 → 每帧 "no PSO ... skipping blit" → 真机黑屏。iOS 给
+        // App 注入 TMPDIR 指向沙箱临时目录，优先用它；macOS 维持 /tmp。
+        const char* tmp_env = std::getenv("TMPDIR");
+        std::string tmp{ std::string(tmp_env && tmp_env[0] ? tmp_env : "/tmp") +
+                         "/primal_blit_to_drawable_XXXXXX.metallib" };
         int fd = mkstemps(tmp.data(), 9);  // 9 = strlen(".metallib")
         if (fd < 0) {
             PRIMAL_LOG_STREAM(Error, "RHI") << "[MetalBlitToDrawable] mkstemps failed\n";

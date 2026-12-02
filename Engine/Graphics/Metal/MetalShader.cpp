@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <string>
 #include <unistd.h>
+#include <limits.h>
 
 namespace primal::graphics::metal::shader 
 {
@@ -80,7 +81,21 @@ namespace primal::graphics::metal::shader
 			// read because Metal's URL loader does the file → buffer
 			// copy itself with proper alignment guarantees.
 			NS::String* tmp_path = [&]() -> NS::String* {
-				std::string s{ "/tmp/primal_engine_shaders_XXXXXX.metallib" };
+				// iOS 沙箱内不可写 /tmp——用 Darwin 用户临时目录
+				//（confstr(_CS_DARWIN_USER_TEMP_DIR)，macOS/iOS 通用，无需
+				// Foundation NSTemporaryDirectory 的 autorelease 交互）。
+				std::string base;
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+				{
+					char dir[PATH_MAX]{};
+					if (::confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof(dir)) == 0) return nullptr;
+					base = std::string{dir};
+					while (!base.empty() && base.back() == '/') base.pop_back();
+				}
+#else
+				base = "/tmp";
+#endif
+				std::string s{ base + "/primal_engine_shaders_XXXXXX.metallib" };
 				int fd = mkstemps(s.data(), 9);  // 9 = strlen(".metallib")
 				if (fd < 0) return nullptr;
 				ssize_t written = ::write(fd, first_shader->byte_code(),

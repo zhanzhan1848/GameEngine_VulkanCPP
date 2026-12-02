@@ -29,6 +29,83 @@ namespace primal::graphics::metal
 
 bool metal_surface::create()
     {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        // iOS 宿主路径：register_external_window 语义下 _window.handle() 是宿主
+        // UIView（PlatformMac.cpp::create_window 的 iOS 分支转 register_external_window）。
+        // 与桌面 create_external 同构——MTKView addSubview 到宿主视图并铺满。
+        // 注意：传入的 w/h 是渲染目标分辨率（像素）；frame 取宿主 bounds（点），
+        // drawableSize 显式设为渲染分辨率（与 blit 目标一致）。
+        //
+        // UIKit 线程纪律（2026-11-27 模拟器+真机实测，两处硬崩教训）：
+        //  1. 视图层级/frame 变更必须主线程——后台 addSubview 触发
+        //     NSInternalInconsistencyException；
+        //  2. MTKView 的 **创建**（UIView init 即触碰布局引擎）同样必须主
+        //     线程——宿主主线程建过 AutoLayout（加载遮罩）后，后台线程任何
+        //     布局访问都是硬崩。因此 iOS 分支的 创建+配置+挂载 全程
+        //     dispatch_sync 主队列；桌面分支维持原路径。
+        _is_external = true;
+        NS::View* host = static_cast<NS::View*>(_window.handle());
+        if (!host) {
+            PRIMAL_LOG_STREAM(Error, "RHI") << "[metal_surface::create] iOS host view is null" << std::endl;
+            return false;
+        }
+        _host_view = host;
+        __block BOOL attached = NO;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            const CGRect host_bounds = host->bounds();
+            _mtk_view = MTK::View::alloc()->init(
+                CGRect{ { 0.f, 0.f },
+                        { host_bounds.size.width, host_bounds.size.height } },
+                core::get_device());
+            if (!_mtk_view) return;
+            _mtk_view->setColorPixelFormat( MTL::PixelFormat::PixelFormatRGBA16Float );
+            _mtk_view->setClearColor( MTL::ClearColor::Make( 1.0, 0.0, 0.0, 1.0 ) );
+            _mtk_view->setPaused( true );
+            _mtk_view->setEnableSetNeedsDisplay( true );
+            _mtk_view->setAutoresizingMask(2u | 16u); // width+height sizable
+            reinterpret_cast<void (*)(struct objc_object*, SEL, BOOL)>(objc_msgSend)(
+                reinterpret_cast<struct objc_object*>(host),
+                sel_registerName("setClipsToBounds:"), YES);
+            host->addSubview(_mtk_view);
+            // 显式固定 drawable 尺寸并关闭自动重算：渲染线程 draw 期间不再
+            // 触碰布局引擎，渲染分辨率=引擎传入的 --width/--height。
+            // （MTK::View C++ 封装未暴露 autoResizeDrawable/frame，走 msgSend。）
+            reinterpret_cast<void (*)(struct objc_object*, SEL, BOOL)>(objc_msgSend)(
+                reinterpret_cast<struct objc_object*>(_mtk_view),
+                sel_registerName("setAutoResizeDrawable:"), NO);
+            _mtk_view->setDrawableSize(CGSizeMake(
+                static_cast<CGFloat>(_window.width()),
+                static_cast<CGFloat>(_window.height())));
+            // iOS UIView 只有无参 setNeedsDisplay（带 BOOL 的 setNeedsDisplay:
+            // 是 macOS NSView 形态——iOS 上 unrecognized selector 崩溃）。
+            reinterpret_cast<void (*)(struct objc_object*, SEL)>(objc_msgSend)(
+                reinterpret_cast<struct objc_object*>(_mtk_view),
+                sel_registerName("setNeedsDisplay"));
+            attached = YES;
+            // 层级诊断（纯 C++ 文件只能用 msgSend 取 POD；完整 UIKit 层级
+            // 枚举在宿主 player_window_ios.mm 首帧回调里打印）。
+            const CGRect host_frame = reinterpret_cast<CGRect (*)(struct objc_object*, SEL)>(
+                objc_msgSend)(reinterpret_cast<struct objc_object*>(host),
+                              sel_registerName("frame"));
+            const CGRect mtk_frame = reinterpret_cast<CGRect (*)(struct objc_object*, SEL)>(
+                objc_msgSend)(reinterpret_cast<struct objc_object*>(_mtk_view),
+                              sel_registerName("frame"));
+            const BOOL mtk_hidden = reinterpret_cast<BOOL (*)(struct objc_object*, SEL)>(
+                objc_msgSend)(reinterpret_cast<struct objc_object*>(_mtk_view),
+                              sel_registerName("isHidden"));
+            std::fprintf(stderr,
+                "[ios][surface] host frame=(%.0f,%.0f,%.0f,%.0f) mtkview frame=(%.0f,%.0f,%.0f,%.0f) hidden=%d drawable=%.0fx%.0f\n",
+                host_frame.origin.x, host_frame.origin.y, host_frame.size.width, host_frame.size.height,
+                mtk_frame.origin.x, mtk_frame.origin.y, mtk_frame.size.width, mtk_frame.size.height,
+                (int)mtk_hidden,
+                _mtk_view->drawableSize().width, _mtk_view->drawableSize().height);
+        });
+        if (attached != YES) {
+            PRIMAL_LOG_STREAM(Error, "RHI") << "[metal_surface::create] iOS MTKView create/attach failed" << std::endl;
+            return false;
+        }
+        return true;
+#else
         CGRect frame = (CGRect){ { 0.f, 0.f }, { static_cast<CGFloat>(_window.width()), static_cast<CGFloat>(_window.height()) } };
         _mtk_view = MTK::View::alloc()->init(
             frame,
@@ -62,6 +139,7 @@ bool metal_surface::create()
         window->makeKeyAndOrderFront( nullptr );
 
         return true;
+#endif
     }
 
     void metal_surface::release()
@@ -85,9 +163,19 @@ bool metal_surface::create()
                 // rather than `id` because primal::id is a namespace in
                 // Engine/Common/Id.h and shadows the Objective-C `id`
                 // typedef in this translation unit.
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+                // iOS：removeFromSuperview 同样是布局引擎变更——shutdown 在
+                // 渲染线程执行，必须回到主线程（同 create 的线程纪律）。
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    reinterpret_cast<void (*)(struct objc_object*, SEL)>(objc_msgSend)(
+                        reinterpret_cast<struct objc_object*>(_mtk_view),
+                        sel_registerName("removeFromSuperview"));
+                });
+#else
                 reinterpret_cast<void (*)(struct objc_object*, SEL)>(objc_msgSend)(
                     reinterpret_cast<struct objc_object*>(_mtk_view),
                     sel_registerName("removeFromSuperview"));
+#endif
             }
             _mtk_view->release();
         }
@@ -139,7 +227,7 @@ bool metal_surface::create()
         // to the Avalonia controls underneath.
         void* raw_view = PassThroughMTKView_Create(
             core::get_device(), 0.0, 0.0,
-            static_cast<double>(width), static_cast<double>(height));
+            hostBounds.size.width, hostBounds.size.height);
         if (!raw_view) {
             PRIMAL_LOG_STREAM(Error, "RHI") << "[metal_surface::create_external] PassThroughMTKView alloc failed" << std::endl;
             return false;
@@ -154,18 +242,12 @@ bool metal_surface::create()
         _mtk_view->setPaused(true);
         _mtk_view->setEnableSetNeedsDisplay(true);
 
-        // The editor explicitly sets the MTKView's frame via
-        // set_external_frame to align with its UI control's bounds, so
-        // we leave autoresizingMask at 0 (no auto-resize).
-        _mtk_view->setAutoresizingMask(0u);
-
-        // autoresizingMask = ViewWidthSizable (2) | ViewHeightSizable (16)
-        // keeps the MTKView filling the host view automatically whenever
-        // Avalonia resizes the host child NSView. Setting it to 0 triggers
-        // AppKit to dispatch setFrame:display: on the MTKView, which is not
-        // a recognized selector on the runtime subclass and crashes the
-        // process. With the sizing mask on, set_external_frame must NOT
-        // fight AppKit with explicit frames (see set_external_frame).
+        // AppKit sizes the embedded view with the Avalonia host. The renderer
+        // owns the drawable dimensions independently of the Retina backing scale.
+        reinterpret_cast<void (*)(struct objc_object*, SEL, BOOL)>(objc_msgSend)(
+            reinterpret_cast<struct objc_object*>(_mtk_view),
+            sel_registerName("setAutoResizeDrawable:"), NO);
+        _mtk_view->setDrawableSize(CGSizeMake(width, height));
         _mtk_view->setAutoresizingMask(2u | 16u);
 
         // NSView.clipsToBounds (macOS 14+): contain the MTKView within the
@@ -213,18 +295,21 @@ bool metal_surface::create()
 
         if (!_mtk_view) return;
 
-        // MTKView's frame and drawableSize are independent: frame is the
-        // on-screen position+size in points, drawableSize is the backing
-        // texture resolution in pixels (multiplied by the screen's scale
-        // factor if you go through CAMetalLayer directly, but MTKView
-        // handles the scaling for us when we set the same w/h as the
-        // frame). Setting only one leaves the GPU drawing into a stale-
-        // sized CAMetalDrawable, which is the root cause of the
-        // post-resize black surface.
-        _mtk_view->setFrame(CGRect{
-            { 0.f, 0.f },
-            { static_cast<CGFloat>(w), static_cast<CGFloat>(h) }
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        // UIKit sizes the view in points. The render target sizes its backing in pixels.
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            _mtk_view->setDrawableSize(CGSizeMake(w, h));
         });
+        return;
+#endif
+        // For embedded views AppKit will apply the host's frame delta. An
+        // explicit setFrame here would apply the same delta a second time.
+        if (!_is_external) {
+            _mtk_view->setFrame(CGRect{
+                { 0.f, 0.f },
+                { static_cast<CGFloat>(w), static_cast<CGFloat>(h) }
+            });
+        }
         _mtk_view->setDrawableSize(CGSizeMake(
             static_cast<CGFloat>(w), static_cast<CGFloat>(h)));
     }

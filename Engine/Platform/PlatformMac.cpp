@@ -136,6 +136,14 @@ namespace primal::platform
 
 	window create_window(const window_init_info* init_info /* = nullptr */)
 	{
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+		// iOS 宿主（Samples/LiveScanRelighting）没有 NSWindow：宿主把 UIView
+		// 经 parent 传入，语义与桌面嵌入路径一致——登记为 external 窗口，
+		// metal_surface::create() 走 iOS 分支把 MTKView addSubview 到宿主视图。
+		if (!init_info) return {};
+		return register_external_window(init_info->parent,
+			init_info->width, init_info->height);
+#else
 		// T4.6.5 part 29: install NSWindowWillCloseNotification observer on
 		// first window creation. The observer (defined in
 		// PlatformMacWindowDelegate.mm) sets g_any_window_closed on close,
@@ -181,6 +189,7 @@ namespace primal::platform
 		}
 
 		return {};
+#endif // TARGET_OS_IPHONE
 	}
 
 	void remove_window(window_id id)

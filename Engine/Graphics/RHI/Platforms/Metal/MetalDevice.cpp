@@ -20,6 +20,8 @@
 #include "MetalRenderPass.h"
 #include <iostream>
 #include <cstdlib>
+#include <cstring>
+#include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
 #include "Engine/Common/CoreLogStream.h"
 
@@ -379,6 +381,36 @@ MTL::Texture* MetalDevice::GetNullDepthFallback() {
         desc->setHeight(1);
         desc->setDepth(1);
         desc->setUsage(MTL::TextureUsageShaderRead);
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        // iOS（真机 + 模拟器）：Depth 纹理不接受 Shared 存储（MTL 校验断言），
+        // Private 纹理又不允许 replaceRegion——1×1 初值（1.0 = 远平面）经
+        // Shared 暂存缓冲 + 一次性 blit 上传。macOS 保持 Shared 直写。
+        desc->setStorageMode(MTL::StorageModePrivate);
+        nullDepthFallback_ = mtlDevice_->newTexture(desc);
+        desc->release();
+        if (nullDepthFallback_) {
+            const float farDepth = 1.0f;
+            if (MTL::Buffer* staging =
+                    mtlDevice_->newBuffer(sizeof(farDepth), MTL::ResourceStorageModeShared)) {
+                std::memcpy(staging->contents(), &farDepth, sizeof(farDepth));
+                if (MTL::CommandQueue* q = mtlDevice_->newCommandQueue()) {
+                    if (MTL::CommandBuffer* cmd = q->commandBuffer()) {
+                        if (MTL::BlitCommandEncoder* blit = cmd->blitCommandEncoder()) {
+                            blit->copyFromBuffer(
+                                staging, 0, sizeof(farDepth), sizeof(farDepth),
+                                MTL::Size(1, 1, 1), nullDepthFallback_, 0, 0,
+                                MTL::Origin(0, 0, 0));
+                            blit->endEncoding();
+                            cmd->commit();
+                            cmd->waitUntilCompleted();
+                        }
+                    }
+                    q->release();
+                }
+                staging->release();
+            }
+        }
+#else
         desc->setStorageMode(MTL::StorageModeShared);
         nullDepthFallback_ = mtlDevice_->newTexture(desc);
         desc->release();
@@ -388,6 +420,7 @@ MTL::Texture* MetalDevice::GetNullDepthFallback() {
             nullDepthFallback_->replaceRegion(
                 MTL::Region(0, 0, 0, 1, 1, 1), 0, &farDepth, sizeof(farDepth));
         }
+#endif
     }
     return nullDepthFallback_;
 }
@@ -537,7 +570,18 @@ bool MetalDevice::waitForSyncImpl(SyncHandle handle, u32 timeoutMs) {
 
 void MetalDevice::initializeMemoryPool() {
     if (!mtlDevice_) return;
-    
+
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+    // iOS 模拟器：MTLSimDevice 只接受 Private 存储模式的 MTLHeap（Shared
+    // Placement 堆触发 newHeapWithDescriptor 断言崩溃），Private 堆又无法
+    // 承载 CPU 映射的 Shared 缓冲——池化在模拟器无收益。保持 heap_ 为空，
+    // createBufferImpl 走独立分配路径（下方 heap_ 判空回退即为此设计）；
+    // 真机与 macOS 不受影响。
+    PRIMAL_LOG_STREAM(Info, "RHI")
+        << "[MetalDevice] Simulator: skip MTLHeap pool, buffers go standalone" << std::endl;
+    return;
+#endif
+
     // 创建 Heap (256MB Shared)
     // 注意：实际应用中应该根据显存大小和需求动态配置
     MTL::HeapDescriptor* heapDesc = MTL::HeapDescriptor::alloc()->init();

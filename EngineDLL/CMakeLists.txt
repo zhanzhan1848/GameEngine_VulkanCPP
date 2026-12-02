@@ -61,8 +61,13 @@ set(HEADER_FILES
     "EntityIdentityAPI.h"
 )
 
-# 添加共享库目标
-add_library(${PROJECT_NAME} SHARED ${SOURCE_FILES} ${HEADER_FILES})
+# 添加库目标：iOS 下静态链入宿主 App（.app 内嵌 dylib 需要独立 framework
+# 签名，静态链接省去整层打包复杂度）；桌面维持 SHARED（编辑器 P/Invoke 契约）。
+if(PRIMAL_IOS)
+    add_library(${PROJECT_NAME} STATIC ${SOURCE_FILES} ${HEADER_FILES})
+else()
+    add_library(${PROJECT_NAME} SHARED ${SOURCE_FILES} ${HEADER_FILES})
+endif()
 
 # 设置C++标准
 set_target_properties(${PROJECT_NAME} PROPERTIES
@@ -71,7 +76,9 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
 )
 
 # Keep the C ABI dependency in the same isolated tree as its test consumers.
-if(PRIMAL_ISOLATED_OUTPUTS AND APPLE)
+if(PRIMAL_IOS)
+    set(PRIMAL_DLL_OUTPUT_DIR "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
+elseif(PRIMAL_ISOLATED_OUTPUTS AND APPLE)
     set(PRIMAL_DLL_OUTPUT_DIR "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
 else()
     set(PRIMAL_DLL_OUTPUT_DIR "${CMAKE_SOURCE_DIR}/${CMAKE_SYSTEM_NAME}/$<CONFIG>/")
@@ -230,6 +237,7 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:${PROJECT_NAME}>
             ${CMAKE_BINARY_DIR}/Tests/UnitTests/
+if(NOT PRIMAL_IOS)
     COMMENT "Deploying EngineDLL to Tests/UnitTests (config + root layouts)"
 )
 
@@ -241,4 +249,5 @@ if(MSVC)
     set_target_properties(${PROJECT_NAME} PROPERTIES
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
     )
+endif()
 endif()

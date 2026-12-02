@@ -3,11 +3,42 @@
 #include "MetalCore.h"
 #include "MetalHelper.h"
 
+#include "Engine/Common/CoreLogStream.h"
+
+#include <TargetConditionals.h>
+#include <cstring>
+#include <memory>
+
 namespace primal::graphics::metal
 {
-    namespace 
+    namespace
     {
+        // iOS（真机 + 模拟器）：Depth/Stencil 纹理不接受 Shared 存储（MTL 校验
+        // 断言 "Depth, Stencil, DepthStencil textures cannot be allocated with
+        // MTLStorageModeShared"）。桌面路径靠 Shared 直接 replaceRegion 填充
+        // clear 色；iOS 上此类纹理改走 Private + 一次性 blit 初始化。
+        bool depth_like_pixel_format(MTL::PixelFormat fmt)
+        {
+            switch (fmt)
+            {
+                case MTL::PixelFormatDepth16Unorm:
+                case MTL::PixelFormatDepth32Float:
+                case MTL::PixelFormatDepth32Float_Stencil8:
+                case MTL::PixelFormatDepth24Unorm_Stencil8:
+                case MTL::PixelFormatX32_Stencil8:
+                case MTL::PixelFormatX24_Stencil8:
+                case MTL::PixelFormatStencil8:
+                    return true;
+                default:
+                    return false;
+            }
+        }
 
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        constexpr bool kIOSDepthNeedsPrivate{ true };
+#else
+        constexpr bool kIOSDepthNeedsPrivate{ false };
+#endif
     } // anonymous namespace
     
     ////	METAL BUFFER		///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -62,6 +93,8 @@ namespace primal::graphics::metal
 
         MTL::ClearColor clear_color{ info.clear_value };
 
+        bool ios_private_init{ false }; // Private 深度纹理 → blit 初始化（见下）
+
         if(info.resource)
         {
             assert(!info.heap);
@@ -75,7 +108,22 @@ namespace primal::graphics::metal
         else
         {
             assert(info.texture_desc);
-            _texture = device->newTexture(info.texture_desc);
+            // iOS 上 Depth/Stencil + Shared 非法 → 临时改 Private 创建（保存/
+            // 恢复调用方描述符：GPass 等复用同一 desc 连续创建多张纹理）。
+            ios_private_init = kIOSDepthNeedsPrivate &&
+                               info.texture_desc->storageMode() == MTL::StorageModeShared &&
+                               depth_like_pixel_format(info.texture_desc->pixelFormat());
+            if (ios_private_init)
+            {
+                const MTL::StorageMode saved{ info.texture_desc->storageMode() };
+                info.texture_desc->setStorageMode(MTL::StorageModePrivate);
+                _texture = device->newTexture(info.texture_desc);
+                info.texture_desc->setStorageMode(saved);
+            }
+            else
+            {
+                _texture = device->newTexture(info.texture_desc);
+            }
         }
 
         if(_texture)
@@ -157,15 +205,62 @@ namespace primal::graphics::metal
                 }
             }
 
-            // 为每个数组层上传相同的纹理数据
-            for (NS::UInteger z{ 0 }; z < array_size; ++z)
+            if (ios_private_init)
             {
-                _texture->replaceRegion( 
-                    MTL::Region( 0, 0, 0, width, height, 1 ), 
-                    0, z, 
-                    pTextureData, 
-                    bytes_per_row, bytes_per_image 
-                );
+                // Private 纹理不允许 replaceRegion：初值经 Shared 暂存缓冲 +
+                // 一次性 blit 上传（仅在纹理创建期同步等待，帧循环不经过此路径）。
+                MTL::Buffer* staging = device->newBuffer(
+                    bytes_per_image * array_size, MTL::ResourceStorageModeShared);
+                if (staging)
+                {
+                    for (NS::UInteger z{ 0 }; z < array_size; ++z)
+                    {
+                        std::memcpy(static_cast<u8*>(staging->contents()) + z * bytes_per_image,
+                                    pTextureData, static_cast<std::size_t>(bytes_per_image));
+                    }
+
+                    // 一次性命令队列（仅纹理创建期；metal-cpp 的设备级
+                    // newCommandBuffer 在 Metal 4 SDK 里解析为 MTL4 类型，
+                    // classic MTL::CommandBuffer 需经 CommandQueue 取）。
+                    MTL::CommandQueue* queue{ device->newCommandQueue() };
+                    MTL::CommandBuffer* cmd{ queue ? queue->commandBuffer() : nullptr };
+                    MTL::BlitCommandEncoder* blit{ cmd ? cmd->blitCommandEncoder() : nullptr };
+                    if (blit)
+                    {
+                        for (NS::UInteger z{ 0 }; z < array_size; ++z)
+                        {
+                            blit->copyFromBuffer(
+                                staging, z * bytes_per_image,
+                                bytes_per_row, bytes_per_image,
+                                MTL::Size(width, height, 1),
+                                _texture, z, 0, MTL::Origin(0, 0, 0));
+                        }
+                        blit->endEncoding();
+                        cmd->commit();
+                        cmd->waitUntilCompleted();
+                    }
+                    if (queue) queue->release();
+                    staging->release();
+                }
+                else
+                {
+                    PRIMAL_LOG_STREAM(Error, "RHI")
+                        << "[metal_texture] staging alloc failed for private depth init"
+                        << std::endl;
+                }
+            }
+            else
+            {
+                // 为每个数组层上传相同的纹理数据
+                for (NS::UInteger z{ 0 }; z < array_size; ++z)
+                {
+                    _texture->replaceRegion(
+                        MTL::Region( 0, 0, 0, width, height, 1 ),
+                        0, z,
+                        pTextureData,
+                        bytes_per_row, bytes_per_image
+                    );
+                }
             }
         }
 

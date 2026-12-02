@@ -31,6 +31,19 @@ file(MAKE_DIRECTORY ${_ENGINE_BLOB_OUT_DIR})
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
+# iOS 包的 AIR 目标平台必须与真机一致（air64-apple-ios），否则 metallib
+# 在设备上 newLibrary 失败；模拟器树必须编 iphonesimulator（设备 AIR 报
+# "library was not compiled for the simulator"）；桌面维持 macosx。
+if(PRIMAL_IOS)
+    if(CMAKE_OSX_SYSROOT MATCHES "iphonesimulator")
+        set(_ENGINE_SHADER_SDK "iphonesimulator")
+    else()
+        set(_ENGINE_SHADER_SDK "iphoneos")
+    endif()
+else()
+    set(_ENGINE_SHADER_SDK "macosx")
+endif()
+
 add_custom_command(
     OUTPUT ${_ENGINE_METALLIB} ${_ENGINE_PACKED_BLOB} ${_ENGINE_BLIT_METALLIB}
     COMMAND ${Python3_EXECUTABLE}
@@ -39,8 +52,19 @@ add_custom_command(
         --metallib-out "${_ENGINE_METALLIB}"
         --packed-out "${_ENGINE_PACKED_BLOB}"
         --air-temp-dir "${_ENGINE_BLOB_TEMP}"
+        --sdk "${_ENGINE_SHADER_SDK}"
+    # legacy 引擎 shader 加载器（ContentLoader→MetalShader.cpp）按 9 等份
+    # packed 格式消费 engine_shader_paths[] 命中的 "shaders/metal/shaders.metallib"
+    # ——桌面 Player 等以构建树为 cwd 的宿主此前读到的是裸 metallib，首 8 字节
+    # 被当 entry size 读炸（症状：mode 0 Metal 黑帧，2026-11-26 定位）。
+    # 裸 metallib 改名 .raw 供 BlitToDrawable 兜底等直接 newLibrary 的消费者。
+    COMMAND ${CMAKE_COMMAND} -E rename
+        "${_ENGINE_METALLIB}" "${_ENGINE_BLOB_OUT_DIR}/shaders.metallib.raw"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${_ENGINE_METALLIB}" "${_ENGINE_BLIT_METALLIB}"
+        "${_ENGINE_PACKED_BLOB}" "${_ENGINE_METALLIB}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_ENGINE_BLOB_OUT_DIR}/shaders.metallib.raw"
+        "${_ENGINE_BLIT_METALLIB}"
     DEPENDS
         "${CMAKE_SOURCE_DIR}/CMake/build_engine_shader_blob.py"
         ${_ENGINE_METAL_SHADER_SOURCES}
@@ -54,7 +78,8 @@ add_custom_target(BuildEngineShaderBlob
 )
 
 # Backend-isolated builds never deploy into the shared editor output.
-if(NOT PRIMAL_ISOLATED_OUTPUTS)
+# iOS 构建树同样不写桌面编辑器输出目录（产物随 App bundle 走）。
+if(NOT PRIMAL_ISOLATED_OUTPUTS AND NOT PRIMAL_IOS)
 # Make the editor copy the blob into its working directory at build time
 # so the engine can find it. This runs as part of the editor's PostBuild.
 add_custom_command(

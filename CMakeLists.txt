@@ -20,6 +20,20 @@ endif()
 set(CMAKE_OSX_ARCHITECTURES "arm64")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0")
 
+# iOS 真机/模拟器构建（Samples/LiveScanRelighting，M1 普通包）：
+#   cmake -S . -B Darwin/iOS -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
+#        -DCMAKE_OSX_SYSROOT=iphoneos
+# 必须在 project() 前判定（CMAKE_SYSTEM_NAME 由工具链在此时生效）。
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(PRIMAL_IOS ON)
+    # MetalFX 是 iOS 16+ 系统 framework；iPhone 17 Pro 出厂 iOS 26。
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "16.0")
+    # 离线烹饪工具链（FBX/DirectXTex/桌面目录布局）不进 iOS 构建树；
+    # 资产一律在桌面侧 cook 好，随 .primalrun 包进 App bundle。
+    set(BUILD_CONTENT_TOOLS OFF CACHE BOOL "" FORCE)
+    set(BUILD_VTBAKE OFF CACHE BOOL "" FORCE)
+endif()
+
 # 设置项目名称和版本
 project(GameEngine_VulkanCPP
     VERSION 1.0
@@ -33,7 +47,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(CMAKE_OSX_ARCHITECTURES "arm64")
-set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0")
+if(NOT PRIMAL_IOS)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0")
+endif()
 
 # Emscripten WASM build support
 if(EMSCRIPTEN)
@@ -51,7 +67,13 @@ endif()
 # Explicit macOS backend worktrees must not overwrite another tree's engine
 # archive or executable. Existing editor/CLI paths retain their defaults.
 option(PRIMAL_ISOLATED_OUTPUTS "Keep macOS build products or Windows integration test outputs inside the build tree" OFF)
-if(PRIMAL_ISOLATED_OUTPUTS AND APPLE)
+if(PRIMAL_IOS)
+    # iOS（Xcode 多配置）：一律隔离在构建树内——iOS 产物（.app/静态库）属于
+    # 构建树工件，绝不写回源码树 Darwin/。
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
+    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
+    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
+elseif(PRIMAL_ISOLATED_OUTPUTS AND APPLE)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
     set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
@@ -78,7 +100,7 @@ set(ENGINE_SHADERS_DIR ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/Shaders)
 set(ENGINE_RESOURCES_DIR ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/Resources)
 
 # Isolated configurations must not rewrite the shared source-tree header.
-if(PRIMAL_ISOLATED_OUTPUTS AND APPLE)
+if((PRIMAL_ISOLATED_OUTPUTS AND APPLE) OR PRIMAL_IOS)
     set(PRIMAL_CONFIG_INCLUDE_DIR ${CMAKE_BINARY_DIR}/generated/$<CONFIG>)
     file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated)
     # Expand configuration-dependent paths for Makefiles and Xcode alike.
@@ -114,6 +136,12 @@ elseif(APPLE AND NOT EMSCRIPTEN)
         -DAPPLE
         -DMACOS
     )
+    if(PRIMAL_IOS)
+        # iOS 分支：保留 MACOS 宏（引擎大量 Metal 门控挂在它上；语法级验证
+        # 通过），运行时差异一律以 TARGET_OS_IPHONE 守卫（见 PlatformMac.cpp /
+        # MetalSurface.cpp / MetalShader.cpp 的 iOS 分支）。
+        add_definitions(-DPRIMAL_IOS)
+    endif()
 
     # macOS特定设置
     set(CMAKE_MACOSX_RPATH ON)
@@ -524,11 +552,20 @@ endif()
 add_subdirectory(Engine)
 if(NOT EMSCRIPTEN)
     add_subdirectory(EngineDLL)
-    add_subdirectory(EngineTest)
-    # 离线通道 one-shot CLI（CLI 规划 §10 Phase 2）：engine info / render / schema
-    add_subdirectory(Tools/PrimalEngineCli)
-    # 运行时宿主（编辑器 Run 按钮启动目标，规划 §Run/Stop 2026-09-03）
-    add_subdirectory(Tools/PrimalPlayer)
+    if(NOT PRIMAL_IOS)
+        add_subdirectory(EngineTest)
+        # 离线通道 one-shot CLI（CLI 规划 §10 Phase 2）：engine info / render / schema
+        add_subdirectory(Tools/PrimalEngineCli)
+        # 运行时宿主（编辑器 Run 按钮启动目标，规划 §Run/Stop 2026-09-03）
+        add_subdirectory(Tools/PrimalPlayer)
+    else()
+        # Applications can provide their host from a separate repository.
+        set(PRIMAL_IOS_HOST_DIR "" CACHE PATH
+            "Optional directory containing the iOS application host CMakeLists.txt")
+        if(PRIMAL_IOS_HOST_DIR)
+            add_subdirectory("${PRIMAL_IOS_HOST_DIR}" "${CMAKE_BINARY_DIR}/primal-ios-host")
+        endif()
+    endif()
 else()
     # Emscripten WASM test executable
     if(ENABLE_WEBGPU)
