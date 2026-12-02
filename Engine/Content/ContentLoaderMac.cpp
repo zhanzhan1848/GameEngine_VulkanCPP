@@ -44,7 +44,14 @@ namespace primal::content
 	bool load_engine_shaders(std::unique_ptr<u8[]>& shaders, u64& size)
 	{
 		// 1) cwd 相对路径——测试可执行文件从 Darwin/<Config>/ 运行时的惯例。
-		if (read_file(graphics::get_engine_shaders_path(), shaders, size)) return true;
+		// [LOADER_DIAG] 临时诊断：定位 blob 读取失败步（验证后移除）。
+		std::fprintf(stderr, "[LOADER_DIAG] path1='%s'\n", graphics::get_engine_shaders_path());
+		if (read_file(graphics::get_engine_shaders_path(), shaders, size))
+		{
+			std::fprintf(stderr, "[LOADER_DIAG] path1 OK size=%llu\n", (unsigned long long)size);
+			return true;
+		}
+		std::fprintf(stderr, "[LOADER_DIAG] path1 MISS\n");
 
 		// 2) 可执行文件相对路径——Avalonia 编辑器经 LaunchServices (`open`)
 		// 启动时 cwd 为 "/"，从仓库根直接启动时 cwd 为仓库根，两种情况下
@@ -63,7 +70,12 @@ namespace primal::content
 				for (const char* rel : { "shaders/metal/shaders.metallib",
 										 "../Resources/shaders/metal/shaders.metallib" })
 				{
-					if (read_file(exe_dir / rel, shaders, size)) return true;
+					if (read_file(exe_dir / rel, shaders, size))
+					{
+						std::fprintf(stderr, "[LOADER_DIAG] fallback OK %s size=%llu\n", rel, (unsigned long long)size);
+						return true;
+					}
+					std::fprintf(stderr, "[LOADER_DIAG] fallback MISS %s\n", rel);
 				}
 			}
 		}
