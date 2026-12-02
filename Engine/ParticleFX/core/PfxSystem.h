@@ -65,6 +65,8 @@ public:
     // v1 仅平移（旋转让随 N 系列后续批次）。
     void set_position(const math::v3& position) { _position = position; }
     const math::v3& position() const { return _position; }
+    void set_position_owner(u32 entity) { _position_owner = entity; }
+    u32 position_owner() const { return _position_owner; }
 
     // 编辑器私有预览标记：带标记的发射器不进世界场景渲染（渲染桥 / mesh /
     // light 收集路径跳过）。PFX 编辑器的私有预览发射器与场景实体无关，
@@ -89,6 +91,7 @@ private:
     pcg32           _rng;
     f32             _elapsed{ 0.f };
     math::v3        _position{ 0.f, 0.f, 0.f };
+    u32             _position_owner{ ~0u };
 
     // 程序模式状态
     bool               _has_program{ false };
@@ -108,6 +111,7 @@ bool is_initialized();
 // 幂等 ensure（沿 ParticleEnsureSystems 先例）：未初始化时以默认配置初始化。
 // 生产接线：PipelineTick（EngineDLL/PhysicsAPI.cpp）每帧调用，渲染帧之前。
 void tick(f32 dt);
+void tick(f32 dt, bool (*read_position)(u32 entity, math::v3& position));
 
 emitter_id    emitter_create(const emitter_init& init);
 emitter_id    emitter_create_from_program(const emitter_program& program);

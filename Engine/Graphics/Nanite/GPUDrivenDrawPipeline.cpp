@@ -586,7 +586,11 @@ bool GPUDrivenDrawPipeline::EnsureEditorCopyPipeline() {
     bindings[0].descriptorType = rhi::DescriptorType::SampledImage;
     bindings[0].descriptorCount = 1;
     bindings[0].stageFlags = rhi::ShaderStage::Pixel;
-    bindings[1].binding = 1;
+    // Metal：纹理与 sampler 是独立命名空间。shader 声明 src_sampler
+    // [[sampler(0)]]——sampler 必须落在 sampler 索引 0（DSL binding 号
+    // 直接映射 Metal 索引，此前放 binding 1 → 采样器跑到索引 1，
+    // shader 读 sampler(0) 落空：真机校验断言+拷贝黑屏）。
+    bindings[1].binding = 0;
     bindings[1].descriptorType = rhi::DescriptorType::Sampler;
     bindings[1].descriptorCount = 1;
     bindings[1].stageFlags = rhi::ShaderStage::Pixel;
@@ -670,7 +674,7 @@ bool GPUDrivenDrawPipeline::EditorBlitToLayer(rhi::ResourceHandle src, rhi::Rend
     writes[0].dstSet = ds; writes[0].dstBinding = 0; writes[0].descriptorCount = 1;
     writes[0].descriptorType = rhi::DescriptorType::SampledImage; writes[0].imageInfo = &imgInfo;
     rhi::DescriptorImageInfo sampInfo{ editor_copy_sampler_, src, rhi::ResourceState::ShaderResource };
-    writes[1].dstSet = ds; writes[1].dstBinding = 1; writes[1].descriptorCount = 1;
+    writes[1].dstSet = ds; writes[1].dstBinding = 0; writes[1].descriptorCount = 1;
     writes[1].descriptorType = rhi::DescriptorType::Sampler; writes[1].imageInfo = &sampInfo;
     writes[2].dstSet = ds; writes[2].dstBinding = 2; writes[2].descriptorCount = 1;
     writes[2].descriptorType = rhi::DescriptorType::UniformBuffer; writes[2].bufferInfo = &cbInfo;

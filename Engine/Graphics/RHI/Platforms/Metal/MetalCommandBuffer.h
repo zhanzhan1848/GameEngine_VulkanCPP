@@ -158,7 +158,23 @@ private:
     MTL::PrimitiveType currentPrimitiveType_{MTL::PrimitiveTypeTriangle};
     MTL::IndexType currentIndexType_{MTL::IndexTypeUInt32};
     MTL::Buffer* currentIndexBuffer_{nullptr};
+    // 当前 render encoder 内是否成功绑定过 PSO（管线创建失败的模块发起的
+    // Draw 会被跳过——否则 Metal 校验层断言 "renderPipelineState must be
+    // set" 终止进程，2026-11-27 真机 GPU 捕获实测）。
+    bool renderPSOBound_{false};
     NS::UInteger currentIndexBufferOffset_{0};
+
+    // TEMP DIAG (2026-11-27 shadow layer-④): last-bound vertex-slot-0 buffer —
+    // the shadow VS reads its VP from [[buffer(0)]]. Draw-time log prints this
+    // pointer + the first floats of its contents, proving which matrix the GPU
+    // will actually consume for the shadow pass.
+    const void* diagLastSlot0Native_{nullptr};
+    u64 diagLastSlot0Offset_{0};
+    u64 diagLastSlot0Length_{0};
+    // TEMP DIAG: same tracking for vertex slot 3 (shadow VS instanceModels).
+    const void* diagLastSlot3Native_{nullptr};
+    u64 diagLastSlot3Offset_{0};
+    u64 diagLastSlot3Length_{0};
     
     // 计算状态跟踪
     MTL::Size currentThreadGroupSize_{1, 1, 1};

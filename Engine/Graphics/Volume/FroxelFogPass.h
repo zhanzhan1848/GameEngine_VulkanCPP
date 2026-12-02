@@ -43,7 +43,7 @@ struct FroxelInputs {
     // （同 cmd buffer 内图定序），读到的是"最近完成帧"——体积雾低频，计划
     // §4 WP2 认可的退路。INVALID 时 integrate 走硬编码天空色 fallback。
     // 有意不走 RG 跟踪（SPGI pass 自管理，跨帧直读与 froxel 纹理同模式）。
-    rhi::ResourceHandle spgi_ambient_tex;
+    rhi::ResourceHandle spgi_ambient_tex{ rhi::handles::INVALID_RESOURCE };
     VolumeCameraData camera_data;
     math::m4x4 shadow_matrix0;  // legacy（被 shadow_matrices[0..1] 取代）
     math::m4x4 shadow_matrix1;

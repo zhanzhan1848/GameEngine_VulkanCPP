@@ -34,6 +34,7 @@ set(SOURCE_FILES
     "DebugDrawAPI.cpp"
     "CaptureAPI.cpp"
     "RenderTargetAPI.cpp"
+    "PlayerVulkanSurface.cpp"
     "LightAPI.cpp"
     "CameraAPI.cpp"
     "PhysicsAPI.cpp"
@@ -47,6 +48,14 @@ set(SOURCE_FILES
 
 if(APPLE)
     list(APPEND SOURCE_FILES "EngineAPI_mac.mm")
+endif()
+
+if(APPLE AND ENABLE_VULKAN AND NOT PRIMAL_IOS)
+    # The Engine's Vulkan definitions and header search path are private.
+    # Only the Player WSI bridge uses backend-specific types in this DLL.
+    set_source_files_properties(PlayerVulkanSurface.cpp PROPERTIES
+        COMPILE_DEFINITIONS ENABLE_VULKAN=1
+        COMPILE_OPTIONS "-I${Vulkan_INCLUDE_DIR}")
 endif()
 
 set(HEADER_FILES
@@ -228,6 +237,7 @@ endif()
 # 启动时找不到 → STATUS_DLL_NOT_FOUND(0xc0000135)。VS 生成器把 exe 放在
 # Tests/UnitTests/$<CONFIG>/（自动追加配置子目录），Ninja/Makefile 直接放
 # Tests/UnitTests/——两个布局各拷一份（make_directory 保证目录存在）。
+if(NOT PRIMAL_IOS)
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory
             ${CMAKE_BINARY_DIR}/Tests/UnitTests/$<CONFIG>
@@ -237,9 +247,9 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:${PROJECT_NAME}>
             ${CMAKE_BINARY_DIR}/Tests/UnitTests/
-if(NOT PRIMAL_IOS)
     COMMENT "Deploying EngineDLL to Tests/UnitTests (config + root layouts)"
 )
+endif()
 
 # 配置编译器特性
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
@@ -249,5 +259,4 @@ if(MSVC)
     set_target_properties(${PROJECT_NAME} PROPERTIES
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
     )
-endif()
 endif()

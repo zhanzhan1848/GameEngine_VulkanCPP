@@ -25,13 +25,23 @@ BlurPass::~BlurPass() {
     Shutdown();
 }
 
-bool BlurPass::Initialize(rhi::RHIDeviceBase* device) {
+bool BlurPass::Initialize(rhi::RHIDeviceBase* device, rhi::DataFormat storageFormat) {
     device_ = device;
     if (!device_) return false;
 
     // 1. Load Shader
     auto platform = device_->GetPlatform();
-    std::string shaderPath = utils::ShaderRegistry::GetShaderPath(platform, "BlurPass");
+    const char* shaderName = "BlurPass";
+    if (platform == rhi::RHIPlatform::Vulkan) {
+        // The SPIR-V storage image type must match the bound image view.
+        if (storageFormat == rhi::DataFormat::RG32_Float) shaderName = "BlurPassRG32F";
+        else if (storageFormat != rhi::DataFormat::RGBA16_Float) {
+            PRIMAL_LOG_STREAM(Error, "Engine") << "BlurPass: Unsupported Vulkan storage format "
+                                               << static_cast<u32>(storageFormat) << std::endl;
+            return false;
+        }
+    }
+    std::string shaderPath = utils::ShaderRegistry::GetShaderPath(platform, shaderName);
     std::ifstream file(shaderPath, std::ios::ate | std::ios::binary);
     if (!file.is_open()) {
         // Portable fallback: $PRIMAL_SHADER_ROOT -> cwd ancestors -> exe
@@ -78,12 +88,8 @@ bool BlurPass::Initialize(rhi::RHIDeviceBase* device) {
         PRIMAL_LOG_STREAM(Error, "Engine") << "BlurPass: Failed to create compute shader" << std::endl;
         return false;
     }
-    // T8.13: 2D-texture variant (VSM moments blur passes plain 2D textures).
-    // Metal-only: the Vulkan blur SPIR-V predates blurCS2D and only exposes
-    // "blurCS" — creating the 2D pipeline there aborts MoltenVK (validation
-    // kills the process on the missing OpEntryPoint). On Vulkan the Execute
-    // path falls back to the array pipeline; SPIR-V doesn't type-check the
-    // texture dimension the way Metal validation does.
+    // Metal uses separate entry points for 2D and array textures.
+    // Both Vulkan modules use 2D views and export blurCS.
     if (platform == rhi::RHIPlatform::Metal) {
         computeShader2D_ = device_->CreateShader(buffer.data(), codeSize, rhi::ShaderStage::Compute, "blurCS2D");
         if (computeShader2D_ == rhi::handles::INVALID_SHADER) {

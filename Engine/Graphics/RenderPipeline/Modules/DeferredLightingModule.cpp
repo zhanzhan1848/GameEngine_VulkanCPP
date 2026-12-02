@@ -462,8 +462,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
         rendergraph::RGPassCategory::Lighting,
         [deferredRG, environmentRG, clearSentinel, visRG = inputs.shadow_visibility_rg,
              transRG = inputs.shadow_translucent_rg,
-             mom0RG = inputs.shadow_moments_rg[0],
-             mom1RG = inputs.shadow_moments_rg[1],
+             shadowMoments = inputs.shadow_moments_rg,
              albedoRG = inputs.gbuffer_albedo_rg,
              normalRG = inputs.gbuffer_normal_rg,
              ormRG = inputs.gbuffer_orm_rg,
@@ -480,10 +479,9 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                 builder.Read(visRG, ResourceState::ShaderResource);
             if (transRG.IsValid())
                 builder.Read(transRG, ResourceState::ShaderResource);
-            if (mom0RG.IsValid())
-                builder.Read(mom0RG, ResourceState::ShaderResource);
-            if (mom1RG.IsValid())
-                builder.Read(mom1RG, ResourceState::ShaderResource);
+            for (const auto moments : shadowMoments) {
+                if (moments.IsValid()) builder.Read(moments, ResourceState::ShaderResource);
+            }
 
             // Declare GBuffer texture reads so the render graph inserts
             // RenderTarget → ShaderResource barriers before this pass

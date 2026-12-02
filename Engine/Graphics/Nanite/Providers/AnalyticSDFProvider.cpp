@@ -9,13 +9,22 @@
 #include <sstream>
 #include <vector>
 #include "Engine/Common/CoreLogStream.h"
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+// iOS：dev 绝对路径不可用——真机缺文件；模拟器读 ~/Desktop（TCC 保护目录）
+// 令 open() 无限阻塞（2026-11-27 实测）。指向必然不存在的相对路径使候选
+// 快速失败，模块按既定路径软降级；桌面指向不变。
+#include <TargetConditionals.h>
+#define PRIMAL_DEV_ROOT "primal_dev_root_unavailable/"
+#else
+#define PRIMAL_DEV_ROOT "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/"
+#endif
 
 namespace primal::graphics::nanite {
 
 namespace {
 
 const std::string SHADER_DIR =
-    "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/Engine/Graphics/Metal/shaders/Nanite/";
+    PRIMAL_DEV_ROOT "Engine/Graphics/Metal/shaders/Nanite/";
 
 std::vector<u8> LoadShaderSource(const char* name) {
     std::string path = SHADER_DIR + std::string(name) + ".metal";

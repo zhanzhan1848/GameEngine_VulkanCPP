@@ -1,0 +1,138 @@
+#include "Common.h"
+#include "CommonHeaders.h"
+
+#if defined(__APPLE__) && defined(ENABLE_VULKAN) && ENABLE_VULKAN
+#include "EngineAPIInternal.h"
+#include "Engine/Common/CoreLogStream.h"
+#include "Engine/Graphics/Renderer.h"
+#include "Engine/Graphics/RenderTexture.h"
+#include "Engine/Graphics/RHI/Platforms/Vulkan/VulkanCommandBuffer.h"
+#include "Engine/Graphics/RHI/Platforms/Vulkan/VulkanDevice.h"
+#include "Engine/Graphics/RHI/Platforms/Vulkan/VulkanSwapChain.h"
+
+#include <vector>
+
+using namespace primal;
+namespace rhi = primal::graphics::rhi;
+
+namespace {
+struct ImageSubmission {
+    rhi::CommandBufferHandle command = rhi::handles::INVALID_COMMAND_BUFFER;
+    rhi::SyncHandle renderDone = rhi::handles::INVALID_SYNC;
+};
+
+// Single window, used on the Player thread. Each image keeps its own render
+// semaphore until reacquisition confirms that its previous present consumed it.
+struct WindowSurface {
+    rhi::VulkanDevice* device = nullptr;
+    rhi::VulkanSwapChain* chain = nullptr;
+    rhi::SyncHandle acquire = rhi::handles::INVALID_SYNC;
+    std::vector<ImageSubmission> images;
+    u64 presented = 0;
+} window;
+
+const char* present_mode_name(VkPresentModeKHR mode) {
+    switch (mode) {
+    case VK_PRESENT_MODE_IMMEDIATE_KHR: return "Immediate";
+    case VK_PRESENT_MODE_MAILBOX_KHR: return "Mailbox";
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFO_Relaxed";
+    default: return "FIFO";
+    }
+}
+} // namespace
+
+EDITOR_INTERFACE void PlayerVulkanSurfaceClose() {
+    if (!window.device) return;
+    window.device->WaitIdle();
+    for (auto& image : window.images) {
+        if (image.command != rhi::handles::INVALID_COMMAND_BUFFER)
+            window.device->DestroyCommandBuffer(image.command);
+        if (image.renderDone != rhi::handles::INVALID_SYNC)
+            window.device->DestroySync(image.renderDone);
+    }
+    if (window.acquire != rhi::handles::INVALID_SYNC)
+        window.device->DestroySync(window.acquire);
+    if (window.chain) {
+        PRIMAL_LOG_STREAM(Info, "Engine") << "[PlayerVulkanSurface] vkQueuePresentKHR successful="
+                                          << window.presented << std::endl;
+        window.device->DestroySwapChain(window.chain);
+    }
+    window = {};
+}
+
+EDITOR_INTERFACE u32 PlayerVulkanSurfaceOpen(void* nativeWindow, u32 width, u32 height) {
+    auto* device = graphics::get_rhi_device();
+    if (window.device || !nativeWindow || !width || !height || !device ||
+        device->GetPlatform() != rhi::RHIPlatform::Vulkan) return 0;
+    window.device = static_cast<rhi::VulkanDevice*>(device);
+    rhi::SwapChainDesc desc{};
+    desc.window = nativeWindow;
+    desc.width = width;
+    desc.height = height;
+    desc.presentMode = rhi::PresentMode::Immediate;
+    desc.enableVsync = false;
+    window.chain = static_cast<rhi::VulkanSwapChain*>(device->CreateSwapChain(desc));
+    window.acquire = device->CreateSync();
+    if (!window.chain || window.acquire == rhi::handles::INVALID_SYNC) {
+        PlayerVulkanSurfaceClose();
+        return 0;
+    }
+    PRIMAL_LOG_STREAM(Info, "Engine") << "[PlayerVulkanSurface] vkCreateSwapchainKHR device="
+                                      << device->GetDeviceInfo().deviceName << " mode="
+                                      << present_mode_name(window.chain->GetPresentMode()) << std::endl;
+    return 1;
+}
+
+EDITOR_INTERFACE u32 PlayerVulkanSurfacePresent(u64 target) {
+    auto* entry = engine_dll::GetRenderTarget(target);
+    if (!window.chain || !entry || !entry->texture) return 0;
+    const auto source = entry->texture->GetHandle();
+    auto* device = window.device;
+    if (!device->GetTexture(source)) return 0;
+
+    // This copy begins at TRANSFER, earlier than the default RHI submit wait
+    // stage (COLOR_ATTACHMENT_OUTPUT). Acquire by fence and wait before blitting.
+    auto* acquireFence = device->GetSync(window.acquire);
+    if (!acquireFence || !acquireFence->GetFence()) return 0;
+    acquireFence->ResetFence();
+    u32 index = 0;
+    if (!window.chain->AcquireNextImage(&index, rhi::handles::INVALID_SYNC, window.acquire) ||
+        !device->WaitForSync(window.acquire, 10000)) return 0;
+    const auto destination = window.chain->GetBackBuffer(index);
+    if (!device->GetTexture(destination)) return 0;
+    if (index >= window.images.size()) window.images.resize(index + 1);
+    auto& image = window.images[index];
+    if (image.command == rhi::handles::INVALID_COMMAND_BUFFER) {
+        image.command = device->CreateCommandBuffer(rhi::CommandQueueType::Graphics);
+        image.renderDone = device->CreateSync();
+        auto* command = device->GetCommandBuffer(image.command);
+        if (!command || image.renderDone == rhi::handles::INVALID_SYNC || !command->Initialize()) return 0;
+    }
+    auto* command = device->GetCommandBuffer(image.command);
+    if (!command || !command->Reset() || !command->Begin()) return 0;
+    const auto& sourceDesc = entry->texture->GetDesc();
+    const auto& destinationDesc = window.chain->GetDesc();
+    rhi::TextureBlitRegion region{};
+    region.srcOffsets[1] = {static_cast<s32>(sourceDesc.size.x), static_cast<s32>(sourceDesc.size.y), 1};
+    region.dstOffsets[1] = {static_cast<s32>(destinationDesc.width), static_cast<s32>(destinationDesc.height), 1};
+    command->BlitTexture(source, destination, &region, 1, rhi::FilterMode::Nearest);
+    rhi::ResourceBarrier present{};
+    present.resource = destination;
+    present.beforeState = rhi::ResourceState::Unknown;
+    present.afterState = rhi::ResourceState::Present;
+    present.subresource = 0xffffffffu;
+    present.queueFamily = 0xffffffffu;
+    command->InsertBarrier(&present, 1);
+    if (!command->End()) return 0;
+    rhi::QueueSubmitInfo submit{};
+    submit.cmdBuffer = image.command;
+    submit.signalSemaphore = image.renderDone;
+    if (!device->Submit(submit) || !window.chain->PresentChecked(image.renderDone)) return 0;
+    ++window.presented;
+    return 1;
+}
+#else
+EDITOR_INTERFACE u32 PlayerVulkanSurfaceOpen(void*, u32, u32) { return 0; }
+EDITOR_INTERFACE u32 PlayerVulkanSurfacePresent(u64) { return 0; }
+EDITOR_INTERFACE void PlayerVulkanSurfaceClose() {}
+#endif

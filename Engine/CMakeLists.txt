@@ -379,6 +379,8 @@ file(GLOB_RECURSE COMMON_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Geometry/Algorithms/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/JobSystem/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/JobSystem/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Fluid/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Fluid/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/Simulation/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/Simulation/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Particles/*.h"
@@ -391,18 +393,9 @@ file(GLOB_RECURSE COMMON_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Gameplay/*.cpp"
 )
 
-# CPU fluid reference solvers are also compiled directly for the interactive Pages demos.
-set(fluid_reference_sources Fluid/LiquidSolver.cpp Fluid/LiquidSurfaceMesh.cpp
-    Fluid/GasSolver.cpp Fluid/SmokeVolume.cpp Fluid/CoupledWaterSphere.cpp
-    Fluid/OceanSurface.cpp Fluid/OceanWaveMesh.cpp Fluid/WaterFountain.cpp)
-list(APPEND COMMON_SOURCES ${fluid_reference_sources} Fluid/PointCachePlayback.cpp)
-if(NOT EMSCRIPTEN)
-    list(APPEND COMMON_SOURCES Fluid/FluidSession.cpp)
-endif()
-if(MSVC)
-    set_source_files_properties(${fluid_reference_sources} PROPERTIES COMPILE_OPTIONS "/fp:precise")
-else()
-    set_source_files_properties(${fluid_reference_sources} PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off;$<$<CONFIG:Debug>:-O2>")
+if(EMSCRIPTEN)
+    # Session file loading and the rigid body fixture use native PFX/Jolt services.
+    list(FILTER COMMON_SOURCES EXCLUDE REGEX "/Fluid/FluidSession\.cpp$")
 endif()
 
 # 根据编译器排除特定文件
@@ -954,6 +947,31 @@ if(TARGET Jolt)
     endif()
 endif()
 
+# The reference solvers and cache readers validate non-finite input even in optimized builds.
+set(fluid_reference_sources Fluid/LiquidSolver.cpp Fluid/LiquidSurfaceMesh.cpp
+    Fluid/GasSolver.cpp Fluid/SmokeVolume.cpp Fluid/CoupledWaterSphere.cpp
+    Fluid/OceanSurface.cpp Fluid/OceanWaveMesh.cpp Fluid/WaterFountain.cpp)
+set(fluid_numeric_sources ${fluid_reference_sources} Fluid/PointCachePlayback.cpp
+    Fluid/FluidSession.cpp Graphics/Fluid/FluidRenderPass.cpp Graphics/Fluid/FluidCompute.cpp Graphics/Fluid/OceanMesh.cpp
+    ParticleFX/interop/GeometryCache.cpp ParticleFX/core/FieldSystem.cpp)
+if(MSVC)
+    set_source_files_properties(${fluid_numeric_sources} PROPERTIES COMPILE_OPTIONS "/fp:precise")
+else()
+    set_source_files_properties(${fluid_numeric_sources} PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
+
+# Interactive Debug previews rebuild neighborhoods and traverse the fluid grids each step.
+# Keep debug info and the precise FP settings above while optimizing their loops.
+if(CMAKE_GENERATOR STREQUAL "Xcode")
+    # Xcode keeps per-file flags in the Sources phase, shared by all configurations.
+    set_property(TARGET ${PROJECT_NAME} PROPERTY XCODE_ATTRIBUTE_PRIMAL_FLUID_LOOP_OPT "$<$<CONFIG:Debug>:-O2>")
+    set_property(SOURCE ${fluid_reference_sources}
+        APPEND_STRING PROPERTY COMPILE_FLAGS " $(PRIMAL_FLUID_LOOP_OPT)")
+elseif(NOT MSVC)
+    set_property(SOURCE ${fluid_reference_sources} APPEND PROPERTY
+        COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+endif()
+
 # 添加平台相关库
 # 注意：EMSCRIPTEN 下 UNIX=1 且 APPLE=0，必须排在 UNIX 分支前才能命中。
 if(EMSCRIPTEN)
@@ -982,22 +1000,6 @@ elseif(APPLE AND NOT EMSCRIPTEN)
     find_library(METALFX_LIBRARY MetalFX)
     find_library(QUARTZCORE_LIBRARY QuartzCore)
     find_package(ZLIB REQUIRED)
-    target_link_libraries(${PROJECT_NAME} PRIVATE
-        ${PRIMAL_APPLE_FRAMEWORKS}
-        ZLIB::ZLIB
-    )
-
-    # find_library(ACCELERATE Accelerate)
-    # target_link_libraries(${PROJECT_NAME} PRIVATE
-    #     ${ACCELERATE}
-    # )
-
-elseif(WIN32)
-    # R5（Windows 四测后续）：Windows 无系统 zlib——消费根 CMakeLists WIN32 段
-    # FetchContent 拉取的 zlib 1.3.1（zlibstatic，经 primal_zlib_static ALIAS 保
-    # 下游目标名不变）。include 路径经 zlibstatic 的 PUBLIC 接口传递（source dir
-    # + binary dir 生成的 zconf.h），不再手挂 third_party 路径（vendor 副本已删）。
-    # 非 WIN32 分支（上方 APPLE 的 find_package(ZLIB)）逐字不变。
     if(PRIMAL_IOS)
         # iOS：无 Cocoa/AppKit；UIKit 供 PassThroughMTKView 的 UIView 语境
         # （Metal/MetalKit/QuartzCore 与 macOS 同名 framework）。
@@ -1024,6 +1026,22 @@ elseif(WIN32)
     if(METALFX_LIBRARY)
         list(APPEND PRIMAL_APPLE_FRAMEWORKS ${METALFX_LIBRARY})
     endif()
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        ${PRIMAL_APPLE_FRAMEWORKS}
+        ZLIB::ZLIB
+    )
+
+    # find_library(ACCELERATE Accelerate)
+    # target_link_libraries(${PROJECT_NAME} PRIVATE
+    #     ${ACCELERATE}
+    # )
+
+elseif(WIN32)
+    # R5（Windows 四测后续）：Windows 无系统 zlib——消费根 CMakeLists WIN32 段
+    # FetchContent 拉取的 zlib 1.3.1（zlibstatic，经 primal_zlib_static ALIAS 保
+    # 下游目标名不变）。include 路径经 zlibstatic 的 PUBLIC 接口传递（source dir
+    # + binary dir 生成的 zconf.h），不再手挂 third_party 路径（vendor 副本已删）。
+    # 非 WIN32 分支（上方 APPLE 的 find_package(ZLIB)）逐字不变。
     if(TARGET primal_zlib_static)
         target_link_libraries(${PROJECT_NAME} PRIVATE primal_zlib_static)
     else()

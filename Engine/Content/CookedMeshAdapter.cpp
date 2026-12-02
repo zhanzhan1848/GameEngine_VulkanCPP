@@ -18,7 +18,8 @@ namespace primal::content
         constexpr std::uint32_t lightmap_uv_magic = 0x4D4C5655; // "UVLM"
         // T4.2 offline card bake ("CDBK"), flagged by bit 0x20.
         constexpr std::uint32_t card_bake_flag = 0x20;
-        constexpr std::uint32_t card_bake_magic = 0x4B424443; // "CDBK"
+        constexpr std::uint32_t card_bake_magic = 0x4B424443;      // "CDBK" (v1)
+        constexpr std::uint32_t card_bake_magic_v2 = 0x32424443;   // "CDB2" (pipeline SceneBlobWriter)
         constexpr std::size_t card_bake_card_size = 32;
         constexpr std::size_t card_bake_surfel_size = 32;
         constexpr std::size_t serialized_meshlet_size = 60;
@@ -168,13 +169,27 @@ namespace primal::content
             }
 
             // T4.2: card bake section, only when flagged in the header.
+            // Two writer generations exist in the wild: the legacy
+            // CookMesh path emits "CDBK" (v1, no version field), the
+            // pipeline SceneBlobWriter emits "CDB2" (v2, version u32 after
+            // the magic, then the same card/surfel counted arrays). Accept
+            // both — 2026-11-28 iOS LiveScanRelighting M2: fresh GLB imports
+            // hit the v2 writer and failed "invalid packed mesh body".
             if (element_type & card_bake_flag)
             {
                 std::uint32_t cb_magic{};
                 std::uint32_t card_count{};
                 std::uint32_t surfel_count{};
-                if (!input.read_u32(cb_magic) || cb_magic != card_bake_magic ||
-                    !input.read_u32(card_count) || card_count > 4096 ||
+                if (!input.read_u32(cb_magic) ||
+                    (cb_magic != card_bake_magic && cb_magic != card_bake_magic_v2))
+                    return false;
+                if (cb_magic == card_bake_magic_v2)
+                {
+                    std::uint32_t version{};
+                    if (!input.read_u32(version) || version == 0)
+                        return false;
+                }
+                if (!input.read_u32(card_count) || card_count > 4096 ||
                     !input.skip(static_cast<std::size_t>(card_count) * card_bake_card_size) ||
                     !input.read_u32(surfel_count) || surfel_count > (1u << 20) ||
                     !input.skip(static_cast<std::size_t>(surfel_count) * card_bake_surfel_size))

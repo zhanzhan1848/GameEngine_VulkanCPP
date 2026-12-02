@@ -6,6 +6,7 @@
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
 #include "Graphics/Passes/BlurPass.h"
 #include "Engine/Common/CoreLogStream.h"
+#include <array>
 #include <vector>
 
 namespace primal::graphics {
@@ -67,7 +68,7 @@ bool ShadowMapModule::Initialize(RHIDeviceBase* device, nanite::GPUDrivenDrawPip
     // enabled). BlurPass loads its own platform-aware shader.
     if (!moments_blur_) {
         moments_blur_ = std::make_unique<BlurPass>();
-        if (!moments_blur_->Initialize(device_)) {
+        if (!moments_blur_->Initialize(device_, DataFormat::RG32_Float)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[ShadowMapModule] BlurPass init failed — VSM unavailable" << std::endl;
             moments_blur_.reset();
         }
@@ -352,7 +353,7 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
     };
 
     struct ShadowPassData {};
-    bool rasteredThisFrame[4] = {false, false, false, false};
+    std::array<bool, 4> rasteredThisFrame{};
 
     // B17（2026-09-11）薄遮挡器泄漏修复：ShadowFilter 需要每级联的世界尺度
     // 参数才能做 slope 自适应 normal-offset + 世界单位 bias——常数 0.003 NDC

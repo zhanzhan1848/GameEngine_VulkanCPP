@@ -44,6 +44,7 @@ bool GlobalSDF::Initialize(rhi::RHIDeviceBase* device, const GlobalSDFConfig& co
     config_ = config;
     
     cascades_.resize(config.cascade_count);
+    cascade_bindings_.resize(config.cascade_count);
     
     for (u32 i = 0; i < config.cascade_count; ++i) {
         cascades_[i].cascade_index = i;
@@ -97,6 +98,19 @@ void GlobalSDF::Shutdown() {
     // issues device_->Destroy* calls that require a live device.
     data_provider_.reset();
 
+    for (auto& bindings : cascade_bindings_) {
+        for (auto& slot : bindings.frame) {
+            if (slot.set != rhi::handles::INVALID_DESCRIPTOR_SET)
+                device_->DestroyDescriptorSet(slot.set);
+            if (slot.uniforms != rhi::handles::INVALID_RESOURCE)
+                device_->DestroyBuffer(slot.uniforms);
+        }
+        for (auto set : bindings.mips) {
+            if (set != rhi::handles::INVALID_DESCRIPTOR_SET)
+                device_->DestroyDescriptorSet(set);
+        }
+    }
+    cascade_bindings_.clear();
     for (auto& cascade : cascades_) {
         if (cascade.sdf_texture != rhi::handles::INVALID_RESOURCE) {
             FreeTexture(cascade.sdf_texture);
@@ -662,19 +676,21 @@ bool GlobalSDF::InitVoxelization(const SDFVoxelizationResources& resources) {
         return false;
     }
 
-    // Create triple-buffered cascade constant buffers
-    for (int i = 0; i < 3; i++) {
-        // Cascade uniforms (matches Metal CascadeUniforms struct)
-        rhi::BufferDesc cbDesc{};
-        cbDesc.size = 64;  // CascadeUniforms: float4 + uint3 + uint + padding = 48 bytes, round to 64
-        cbDesc.type = rhi::BufferType::Constant;
-        cbDesc.usage = rhi::GPUMemoryUsage::Dynamic;
-        cbDesc.memoryUsage = rhi::GPUMemoryUsage::Dynamic;
-        vox_cascade_cb_[i] = device_->CreateBuffer(cbDesc);
-
-        // Descriptor sets
-        rhi::DescriptorSetDesc dsDesc{vox_set_layout_};
-        vox_descriptor_sets_[i] = device_->CreateDescriptorSet(dsDesc);
+    rhi::BufferDesc cbDesc{};
+    cbDesc.size = 64;
+    cbDesc.type = rhi::BufferType::Constant;
+    cbDesc.usage = rhi::GPUMemoryUsage::Dynamic;
+    cbDesc.memoryUsage = rhi::GPUMemoryUsage::Dynamic;
+    for (auto& bindings : cascade_bindings_) {
+        for (auto& slot : bindings.frame) {
+            slot.uniforms = device_->CreateBuffer(cbDesc);
+            slot.set = device_->CreateDescriptorSet({vox_set_layout_});
+            if (slot.uniforms == rhi::handles::INVALID_RESOURCE ||
+                slot.set == rhi::handles::INVALID_DESCRIPTOR_SET) {
+                Shutdown();
+                return false;
+            }
+        }
     }
 
     voxelization_ready_ = true;
@@ -750,29 +766,20 @@ void GlobalSDF::DispatchMipChain(rhi::RHICommandBuffer* cmd, u32 cascade_index) 
         cascade.mip_textures[0], cascade.mip_textures[1],
         cascade.mip_textures[2], cascade.mip_textures[3] };
 
-    // P0.1 (03047):每 [帧槽][mip 级] 一个 set——单 set 会在同一 recording
-    // 内被 4 级反复 update(第二次落在已绑定 set 上,MoltenVK 判 in-use)。
-    // 槽间由 BeginFrame 的 slot fence 隔离;0 与 INVALID 都视为未创建。
-    const u32 mipSlot = cascade_index % 3;
-    auto isValidMipSet = [](rhi::DescriptorSetHandle h) {
-        return h != rhi::handles::INVALID_DESCRIPTOR_SET && static_cast<u32>(h) != 0u;
-    };
-
     u32 prevRes = cascade.resolution;
     for (u32 k = 0; k < cascade.mip_count; ++k) {
         const u32 curRes = std::max<u32>(1u, prevRes >> 1);
 
-        auto& mipSet = mip_descriptor_sets_[mipSlot][k];
-        if (!isValidMipSet(mipSet)) {
+        auto& mipSet = cascade_bindings_[cascade_index].mips[k];
+        if (mipSet == rhi::handles::INVALID_DESCRIPTOR_SET) {
             mipSet = device_->CreateDescriptorSet({mip_set_layout_});
+            if (mipSet == rhi::handles::INVALID_DESCRIPTOR_SET) return;
+            const DescriptorData params[] = {
+                {0, rhi::DescriptorType::StorageImage, levels[k]},
+                {1, rhi::DescriptorType::StorageImage, levels[k + 1]},
+            };
+            UpdateDescriptorSet(device_, mipSet, params, 2);
         }
-        if (!isValidMipSet(mipSet)) return;
-
-        DescriptorData params[] = {
-            {0, rhi::DescriptorType::StorageImage, levels[k]},       // prev level
-            {1, rhi::DescriptorType::StorageImage, levels[k + 1]},   // current level
-        };
-        UpdateDescriptorSet(device_, mipSet, params, 2);
 
         // Storage-image 描述符固定绑 GENERAL,两侧必须真的处于 GENERAL:
         //   - 源 levels[k]:k==0 上一帧消费者(如 AnalyticSDFProvider)可能把它留在
@@ -831,6 +838,11 @@ void GlobalSDF::DispatchMipChain(rhi::RHICommandBuffer* cmd, u32 cascade_index) 
 }
 
 void GlobalSDF::DispatchVoxelization(rhi::RHICommandBuffer* cmd, u32 cascade_index) {
+    if (cascade_index < cascades_.size())
+        DispatchVoxelization(cmd, cascade_index, static_cast<u32>(cascades_[cascade_index].last_update_frame % kFrameSlots));
+}
+
+void GlobalSDF::DispatchVoxelization(rhi::RHICommandBuffer* cmd, u32 cascade_index, u32 frame_slot) {
     if (!cmd) return;
     if (cascade_index >= cascades_.size()) return;
 
@@ -885,7 +897,7 @@ void GlobalSDF::DispatchVoxelization(rhi::RHICommandBuffer* cmd, u32 cascade_ind
     }
 
     // Determine frame index for triple-buffered resources
-    u32 frameIdx = cascade_index % 3;
+    auto& slot = cascade_bindings_[cascade_index].frame[frame_slot % kFrameSlots];
 
     // Upload cascade uniforms
     {
@@ -901,7 +913,7 @@ void GlobalSDF::DispatchVoxelization(rhi::RHICommandBuffer* cmd, u32 cascade_ind
             u32 _pad[4];                                     // pad to 48 (align to 16)
         };
 
-        auto* mapped = static_cast<CascadeUniformsCB*>(device_->MapBuffer(vox_cascade_cb_[frameIdx]));
+        auto* mapped = static_cast<CascadeUniformsCB*>(device_->MapBuffer(slot.uniforms));
         if (mapped) {
             mapped->origin_x = cascade.origin.x;
             mapped->origin_y = cascade.origin.y;
@@ -911,7 +923,7 @@ void GlobalSDF::DispatchVoxelization(rhi::RHICommandBuffer* cmd, u32 cascade_ind
             mapped->res_y = cascade.resolution;
             mapped->res_z = cascade.resolution;
             mapped->num_instances = vox_resources_.num_instances;
-            device_->UnmapBuffer(vox_cascade_cb_[frameIdx]);
+            device_->UnmapBuffer(slot.uniforms);
         } else {
             static bool logMapFail = false;
             if (!logMapFail) {
@@ -930,7 +942,7 @@ void GlobalSDF::DispatchVoxelization(rhi::RHICommandBuffer* cmd, u32 cascade_ind
             // WebGPU/WGSL bindings: 0=texture, 1=UBO, 2-7=SSBOs (matches WGSL header).
             DescriptorData params[] = {
                 {0, rhi::DescriptorType::StorageImage,   cascade.sdf_texture},
-                {1, rhi::DescriptorType::UniformBuffer,  vox_cascade_cb_[frameIdx]},
+                {1, rhi::DescriptorType::UniformBuffer,  slot.uniforms},
                 {2, rhi::DescriptorType::StorageBuffer,  vox_resources_.vertex_buffer},
                 {3, rhi::DescriptorType::StorageBuffer,  vox_resources_.meshlet_buffer},
                 {4, rhi::DescriptorType::StorageBuffer,  vox_resources_.meshlet_vertices_buffer},
@@ -938,13 +950,13 @@ void GlobalSDF::DispatchVoxelization(rhi::RHICommandBuffer* cmd, u32 cascade_ind
                 {6, rhi::DescriptorType::StorageBuffer,  vox_resources_.cluster_map_buffer},
                 {7, rhi::DescriptorType::StorageBuffer,  vox_resources_.instance_data_buffer},
             };
-            UpdateDescriptorSet(device_, vox_descriptor_sets_[frameIdx], params, 8);
+            UpdateDescriptorSet(device_, slot.set, params, 8);
         } else {
             DescriptorData params[] = {
                 // Texture (SDF output)
                 {0, rhi::DescriptorType::StorageImage, cascade.sdf_texture},
                 // Buffers
-                {0, rhi::DescriptorType::UniformBuffer, vox_cascade_cb_[frameIdx]},
+                {0, rhi::DescriptorType::UniformBuffer, slot.uniforms},
                 {1, rhi::DescriptorType::StorageBuffer, vox_resources_.vertex_buffer},
                 {2, rhi::DescriptorType::StorageBuffer, vox_resources_.meshlet_buffer},
                 {3, rhi::DescriptorType::StorageBuffer, vox_resources_.meshlet_vertices_buffer},
@@ -952,7 +964,7 @@ void GlobalSDF::DispatchVoxelization(rhi::RHICommandBuffer* cmd, u32 cascade_ind
                 {5, rhi::DescriptorType::StorageBuffer, vox_resources_.cluster_map_buffer},
                 {6, rhi::DescriptorType::StorageBuffer, vox_resources_.instance_data_buffer},
             };
-            UpdateDescriptorSet(device_, vox_descriptor_sets_[frameIdx], params, 8);
+            UpdateDescriptorSet(device_, slot.set, params, 8);
         }
     }
 
@@ -968,7 +980,7 @@ void GlobalSDF::DispatchVoxelization(rhi::RHICommandBuffer* cmd, u32 cascade_ind
     }
 
     cmd->BindComputePipeline(vox_pipeline_);
-    const rhi::DescriptorSetHandle sets[] = { vox_descriptor_sets_[frameIdx] };
+    const rhi::DescriptorSetHandle sets[] = { slot.set };
     cmd->BindDescriptorSets(rhi::PipelineBindPoint::Compute, vox_layout_, 0, 1, sets, 0, nullptr);
 
     // Dispatch: (resolution/4, resolution/4, resolution/4) groups with threadGroupSize (4,4,4)

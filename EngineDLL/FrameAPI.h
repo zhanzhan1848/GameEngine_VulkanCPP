@@ -25,6 +25,10 @@ typedef struct RenderFrameParams {
 // Returns 1 on success, 0 on failure.
 u32 RenderFrame(const RenderFrameParams* params);
 
+// Select a graphics::BuiltinScenePipeline on the scene-renderer path, between frames.
+// Returns 1 when applied. An unsupported preset leaves the current selection active.
+u32 PipelineSetBuiltinScenePipeline(u32 preset);
+
 #ifdef __cplusplus
 }
 #endif

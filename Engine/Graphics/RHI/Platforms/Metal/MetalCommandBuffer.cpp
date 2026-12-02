@@ -7,6 +7,7 @@
  */
 
 #include "MetalCommandBuffer.h"
+#include <cstdlib>
 #include "MetalDevice.h"
 #include "MetalBuffer.h"
 #include "MetalSync.h"
@@ -29,6 +30,7 @@ MetalCommandBuffer::MetalCommandBuffer(MetalDevice& device, CommandQueueType typ
     : RHICommandBuffer(device, type), isSecondary_(true) {
     currentEncoder_ = encoder;
     currentEncoderType_ = EncoderType::Render;
+    renderPSOBound_ = false;
     // Secondary buffer starts in Recording state
     state_ = CommandBufferState::Recording;
 }
@@ -491,6 +493,7 @@ void MetalCommandBuffer::BeginRenderPass(const RenderPassDesc& desc) {
                 }
                 currentEncoder_ = encoder;
                 currentEncoderType_ = EncoderType::Render;
+    renderPSOBound_ = false;
                 
                 // Initial state setup (viewport, scissor)
                 SetViewport(desc.viewport);
@@ -524,6 +527,7 @@ void MetalCommandBuffer::BeginRenderPass(RenderPassHandle renderPass) {
         MTL::RenderCommandEncoder* encoder = mtlCommandBuffer_->renderCommandEncoder(passDesc);
         currentEncoder_ = encoder;
         currentEncoderType_ = EncoderType::Render;
+    renderPSOBound_ = false;
 
         if (!encoder) {
             static int nullEncoderCount = 0;
@@ -647,6 +651,7 @@ void MetalCommandBuffer::BeginParallelRenderPass(const RenderPassDesc& desc) {
     if (mtlCommandBuffer_) {
         parallelRenderEncoder_ = mtlCommandBuffer_->parallelRenderCommandEncoder(passDesc);
         currentEncoderType_ = EncoderType::Render;
+    renderPSOBound_ = false;
         currentEncoder_ = nullptr;
     }
 }
@@ -672,6 +677,7 @@ void MetalCommandBuffer::BeginParallelRenderPass(RenderPassHandle renderPass) {
     if (mtlCommandBuffer_) {
         parallelRenderEncoder_ = mtlCommandBuffer_->parallelRenderCommandEncoder(passDesc);
         currentEncoderType_ = EncoderType::Render;
+    renderPSOBound_ = false;
         currentEncoder_ = nullptr;
     }
 }
@@ -795,6 +801,7 @@ void MetalCommandBuffer::BindGraphicsPipeline(PipelineHandle pipeline) {
     if (mtlPipeline && mtlPipeline->GetRenderPipelineState()) {
         MTL::RenderCommandEncoder* encoder = static_cast<MTL::RenderCommandEncoder*>(currentEncoder_);
         encoder->setRenderPipelineState(mtlPipeline->GetRenderPipelineState());
+        renderPSOBound_ = true;
         
         // 更新图元类型
         currentPrimitiveType_ = MetalPipeline::ToMTLPrimitiveType(mtlPipeline->GetGraphicsDesc().topology);
@@ -845,6 +852,16 @@ void MetalCommandBuffer::BindVertexBuffers(u32 firstSlot, u32 slotCount, const R
                     offset,
                     firstSlot + i
                 );
+                if (firstSlot + i == 0) {
+                    diagLastSlot0Native_ = buffer->GetNativeBuffer();
+                    diagLastSlot0Offset_ = offset;
+                    diagLastSlot0Length_ = buffer->GetNativeBuffer()->length();
+                }
+                if (firstSlot + i == 3) {
+                    diagLastSlot3Native_ = buffer->GetNativeBuffer();
+                    diagLastSlot3Offset_ = offset;
+                    diagLastSlot3Length_ = buffer->GetNativeBuffer()->length();
+                }
     // std::cout << "[MetalCommandBuffer] Bound vertex buffer " << (firstSlot + i) << " (Size: " << buffer->GetDesc().size << ")" << std::endl;
             } else {
                  PRIMAL_LOG_STREAM(Error, "RHI") << "[MetalCommandBuffer] Failed to bind vertex buffer " << (firstSlot + i) << ": Buffer is null" << std::endl;
@@ -961,6 +978,12 @@ void MetalCommandBuffer::BindDescriptorSets(PipelineBindPoint bindPoint,
                                 if (renderEncoder) {
                                     if (static_cast<u8>(binding.stageFlags) & static_cast<u8>(ShaderStage::Vertex))
                                         renderEncoder->setVertexBuffer(buffer->GetNativeBuffer(), offset, slot);
+                                    if (slot == 0 &&
+                                        (static_cast<u8>(binding.stageFlags) & static_cast<u8>(ShaderStage::Vertex))) {
+                                        diagLastSlot0Native_ = buffer->GetNativeBuffer();
+                                        diagLastSlot0Offset_ = offset;
+                                        diagLastSlot0Length_ = buffer->GetNativeBuffer()->length();
+                                    }
                             if (static_cast<u8>(binding.stageFlags) & static_cast<u8>(ShaderStage::Pixel))
                                 renderEncoder->setFragmentBuffer(buffer->GetNativeBuffer(), offset, slot);
                         } else if (computeEncoder) {
@@ -1159,6 +1182,17 @@ void MetalCommandBuffer::WriteTimestamp(QueryPoolHandle queryPool, u32 queryInde
 }
 
 void MetalCommandBuffer::Draw(u32 vertexCount, u32 startVertex, u32 instanceCount, u32 startInstance) {
+    // 管线创建失败（INVALID_SHADER 等）的模块发起的 Draw：跳过而非撞 Metal
+    // 校验断言（"renderPipelineState must be set" 终止进程，2026-11-27 真机
+    // GPU 捕获实测）。软降级：该模块输出缺失，进程存活。
+    if (!renderPSOBound_) {
+        static bool drawSkipLogged = false;
+        if (!drawSkipLogged) {
+            drawSkipLogged = true;
+            PRIMAL_LOG_STREAM(Error, "RHI") << "[Metal] Draw skipped: no valid render PSO bound" << std::endl;
+        }
+        return;
+    }
     // DEBUG: Log ALL draw calls for first 10 calls
     static int totalDrawCount = 0;
     totalDrawCount++;
@@ -1183,9 +1217,20 @@ void MetalCommandBuffer::Draw(u32 vertexCount, u32 startVertex, u32 instanceCoun
 }
 
 void MetalCommandBuffer::DrawIndexed(u32 indexCount, u32 startIndex, u32 baseVertex, u32 instanceCount, u32 startInstance) {
+    if (!renderPSOBound_) {
+        static bool idxSkipLogged = false;
+        if (!idxSkipLogged) {
+            idxSkipLogged = true;
+            PRIMAL_LOG_STREAM(Error, "RHI") << "[Metal] DrawIndexed skipped: no valid render PSO bound" << std::endl;
+        }
+        return;
+    }
     static int indexedDrawCount = 0;
     indexedDrawCount++;
-    if (indexedDrawCount <= 20) {
+    // 绑定/绘制诊断整块挂 PRIMAL_IOS_SHADOW_DUMP 门控（shadow 排障专用，
+    // 平时零输出）。
+    static const bool drawDiagArmed = std::getenv("PRIMAL_IOS_SHADOW_DUMP") != nullptr;
+    if (drawDiagArmed && indexedDrawCount <= 20) {
         PRIMAL_LOG_STREAM(Info, "RHI") << "[Metal] DRAW_IDX #" << indexedDrawCount
                   << ": indexCount=" << indexCount
                   << " startIndex=" << startIndex
@@ -1195,6 +1240,36 @@ void MetalCommandBuffer::DrawIndexed(u32 indexCount, u32 startIndex, u32 baseVer
                   << " idxBufBound=" << (currentIndexBuffer_ ? "yes" : "no")
                   << " encoderType=" << (int)currentEncoderType_
                   << std::endl;
+        // TEMP DIAG (shadow layer-④): what the VS will read at [[buffer(0)]].
+        if (diagLastSlot0Native_) {
+            MTL::Buffer* b = static_cast<MTL::Buffer*>(const_cast<void*>(diagLastSlot0Native_));
+            const float* f = static_cast<const float*>(b->contents());
+            if (f) {
+                const u64 skip = diagLastSlot0Offset_ / 4;
+                PRIMAL_LOG_STREAM(Info, "RHI") << "[SLOT0] native=" << diagLastSlot0Native_
+                          << " off=" << diagLastSlot0Offset_
+                          << " f[" << skip << "..+3]=(" << f[skip + 0] << "," << f[skip + 1]
+                          << "," << f[skip + 2] << "," << f[skip + 3] << ")"
+                          << " len=" << diagLastSlot0Length_ << std::endl;
+            }
+        } else {
+            PRIMAL_LOG_STREAM(Info, "RHI") << "[SLOT0] nothing bound at vertex slot 0" << std::endl;
+        }
+        // TEMP DIAG: what the VS will read at [[buffer(3)]] (instanceModels).
+        if (diagLastSlot3Native_) {
+            MTL::Buffer* b3 = static_cast<MTL::Buffer*>(const_cast<void*>(diagLastSlot3Native_));
+            const float* f3 = static_cast<const float*>(b3->contents());
+            if (f3 && diagLastSlot3Offset_ + 16 <= diagLastSlot3Length_) {
+                const u64 skip3 = diagLastSlot3Offset_ / 4;
+                PRIMAL_LOG_STREAM(Info, "RHI") << "[SLOT3] native=" << diagLastSlot3Native_
+                          << " off=" << diagLastSlot3Offset_
+                          << " f[" << skip3 << "..+3]=(" << f3[skip3 + 0] << "," << f3[skip3 + 1]
+                          << "," << f3[skip3 + 2] << "," << f3[skip3 + 3] << ")"
+                          << " len=" << diagLastSlot3Length_ << std::endl;
+            }
+        } else {
+            PRIMAL_LOG_STREAM(Info, "RHI") << "[SLOT3] nothing bound at vertex slot 3" << std::endl;
+        }
     }
     if (currentEncoderType_ == EncoderType::Render && currentIndexBuffer_) {
         NS::UInteger indexStride = (currentIndexType_ == MTL::IndexTypeUInt16) ? 2 : 4;

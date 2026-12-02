@@ -17,6 +17,7 @@
 #include <array>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include "Engine/Common/CoreLogStream.h"
@@ -999,7 +1000,12 @@ rendergraph::RGResourceHandle LightmapModule::AddCompositePass(
                             device_->WaitForSync(sf, UINT32_MAX);
                             device_->DestroySync(sf);
                             device_->DestroyCommandBuffer(ch);
-                            std::system("mkdir -p /tmp/lm_pp");
+                            {
+                                // 诊断转储目录（UVDUMP 门控）；iOS 无 system()，
+                                // create_directories 两端可移植。
+                                std::error_code dumpEc;
+                                std::filesystem::create_directories("/tmp/lm_pp", dumpEc);
+                            }
                             const std::string path =
                                 "/tmp/lm_pp/composite_f" +
                                 std::to_string(inputs.frame_index) + ".bin";
@@ -1107,7 +1113,10 @@ void LightmapModule::DumpUvRT(const FrameInputs& inputs) {
     // [§20 取证] UVDUMP=3：uv_rt 全帧 RGBA16F 落盘（/tmp/lm_q4/uvrt_f<frame>.bin）
     // ——Python 后处理把屏幕暗桶像素映射回 atlas texel（天空占比统计/热图）。
     if (uvDumpLevel >= 3) {
-        std::system("mkdir -p /tmp/lm_q4");
+        {
+            std::error_code dumpEc;
+            std::filesystem::create_directories("/tmp/lm_q4", dumpEc);
+        }
         const std::string path = "/tmp/lm_q4/uvrt_f" + std::to_string(inputs.frame_index) + ".bin";
         if (FILE* mf = std::fopen(path.c_str(), "wb")) {
             std::fwrite(p, 8, (size_t)w * h, mf);

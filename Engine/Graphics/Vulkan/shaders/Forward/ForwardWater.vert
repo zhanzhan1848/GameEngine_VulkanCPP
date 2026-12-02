@@ -49,9 +49,10 @@ layout(set = SET_GLOBAL, binding = 1) uniform SceneData {
 // push constant block is exactly 64 + 16 = 80 bytes (matches PCGPushConsts).
 layout(push_constant) uniform PushConsts {
     mat4 transform;
-    vec4 _use_pad;  // .x = use_instances, .yzw = _pad[0..2]
+    uint use_instances;
+    uint liquid_surface;
+    uvec2 _pad;
 } pc;
-#define use_instances _use_pad.x
 
 layout(location = 0) in vec3  in_position;
 layout(location = 1) in uint  in_colorTSign;
@@ -67,6 +68,7 @@ layout(location = 4) out vec4 outShadowPos1;
 layout(location = 5) out vec4 outInstanceBaseColor;
 layout(location = 6) out float outInstanceRoughness;
 layout(location = 7) out float outInstanceMetallic;
+layout(location = 8) flat out uint outLiquidSurface;
 
 // T4.6.5 part 15.1 — wire use_instances code path. Mirrors Metal forwardWaterVS
 // (buffer 3 in Metal → global set binding 2 here; keep parity with ForwardSceneRenderer
@@ -97,6 +99,7 @@ vec3 UnpackNormal(uvec2 p) {
 }
 
 void main() {
+    outLiquidSurface = pc.liquid_surface;
     mat4 model;
     if (pc.use_instances != 0u) {
         InstanceData inst = instanceData.models[gl_InstanceIndex];

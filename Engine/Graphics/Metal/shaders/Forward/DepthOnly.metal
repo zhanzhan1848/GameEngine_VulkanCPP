@@ -22,6 +22,8 @@ struct PushConsts {
     uint _pad[3];
 };
 
+#include "InstanceData.metal"
+
 struct VertexOut {
     float4 position [[position]];
 };
@@ -31,7 +33,7 @@ vertex VertexOut shadow_mapping_vs(
     uint instanceId [[instance_id]],
     constant ViewData& viewData [[buffer(0)]],
     constant PushConsts& pushConsts [[buffer(2)]],
-    constant float4x4* instanceModels [[buffer(3)]],
+    constant InstanceData* instanceModels [[buffer(3)]],
     constant VertexInput* vertices [[buffer(20)]]
 ) {
     VertexOut out;
@@ -39,7 +41,7 @@ vertex VertexOut shadow_mapping_vs(
     float3 rawPos = vertices[vertexId].position;
 
     float4x4 model = (pushConsts.use_instances != 0)
-                     ? instanceModels[instanceId]
+                     ? instanceModels[instanceId].transform
                      : pushConsts.mvp;
 
     float4 worldPos = model * float4(rawPos, 1.0);

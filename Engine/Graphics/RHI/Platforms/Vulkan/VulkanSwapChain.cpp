@@ -202,6 +202,7 @@ bool VulkanSwapChain::createSwapchain(VkSwapchainKHR oldSwapchain) {
 
     imageFormat_ = surfaceFormat.format;
     imageColorSpace_ = surfaceFormat.colorSpace;
+    presentMode_ = presentMode;
     extent_ = extent;
     swapChainDesc_.width = extent.width;
     swapChainDesc_.height = extent.height;
@@ -415,7 +416,11 @@ bool VulkanSwapChain::AcquireNextImage(u32* imageIndex, SyncHandle semaphore,
 }
 
 void VulkanSwapChain::Present(SyncHandle semaphore) {
-    if (swapchain_ == VK_NULL_HANDLE) return;
+    PresentChecked(semaphore);
+}
+
+bool VulkanSwapChain::PresentChecked(SyncHandle semaphore) {
+    if (swapchain_ == VK_NULL_HANDLE) return false;
     VulkanDevice& vk = static_cast<VulkanDevice&>(device_);
 
     VkSemaphore sem = VK_NULL_HANDLE;
@@ -457,6 +462,7 @@ void VulkanSwapChain::Present(SyncHandle semaphore) {
     }
 
     currentIndex_ = (currentIndex_ + 1) % static_cast<u32>(backBufferHandles_.size());
+    return res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR;
 }
 
 void VulkanSwapChain::Resize(u32 width, u32 height) {

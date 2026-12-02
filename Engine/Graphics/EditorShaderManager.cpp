@@ -20,8 +20,16 @@ namespace primal::graphics
 
         int run_command(const std::string& cmd)
         {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+            // iOS 无 system()/xcrun：直接报失败，Initialize() 走既有
+            // "fallback to inline MSL" 回退（与桌面编译失败分支一致）。
+            (void)cmd;
+            std::fprintf(stderr, "[ESM] shell commands unavailable on iOS\n");
+            return -1;
+#else
             std::fprintf(stderr, "[ESM] %s\n", cmd.c_str());
             return std::system(cmd.c_str());
+#endif
         }
 
         bool write_source_file(const std::filesystem::path& path, const char* source)

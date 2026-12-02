@@ -1,0 +1,55 @@
+"""Regenerate native built-in scene pipelines from the WebGPU source."""
+from argparse import ArgumentParser
+from pathlib import Path
+from subprocess import run
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1] / "Engine/Graphics"
+WGSL = ROOT / "Dawn/shaders/ForwardScene"
+ENTRIES = {"DisplayHDR": "Illustration", "Monochrome": "Illustration", "Comic": "Illustration", "Anime": "Illustration",
+           "DeferredMultiLight": "DeferredMultiLight"}
+
+
+def compile_spirv(source, entry, target):
+    run(["naga", "--compact", "--entry-point", entry, source, target], check=True)
+    run(["spirv-val", "--target-env", "vulkan1.1", target], check=True)
+
+
+def generate(folder, check):
+    for entry, module in ENTRIES.items():
+        source = WGSL / (module + ".wgsl")
+        spirv = folder / (entry + ".frag.spv")
+        compile_spirv(source, entry, spirv)
+        msl = folder / (entry + ".metal")
+        hlsl = folder / (entry + ".frag.hlsl")
+        run(["spirv-cross", spirv, "--msl", "--msl-decoration-binding",
+             "--output", msl], check=True)
+        run(["spirv-cross", spirv, "--hlsl", "--shader-model", "60",
+             "--output", hlsl], check=True)
+        artifacts = [(msl, "Metal/shaders/Forward"), (spirv, "Vulkan/shaders/Forward"),
+                     (hlsl, "RHI/Platforms/D3D12/Shaders/Forward")]
+        if entry == "DeferredMultiLight":
+            # Vulkan stores both cascades as layers of a D32 2D array.
+            variant = folder / "array.wgsl"
+            variant.write_text(source.read_text().replace("shadowMap: texture_depth_2d;",
+                                "shadowMap: texture_depth_2d_array;").replace(
+                                "textureLoad(shadowMap, tap, 0)", "textureLoad(shadowMap, tap, 0, 0)"))
+            array_spirv = folder / "DeferredMultiLightArray.frag.spv"
+            compile_spirv(variant, entry, array_spirv)
+            artifacts.append((array_spirv, "Vulkan/shaders/Forward"))
+        for artifact, directory in artifacts:
+            target = ROOT / directory / artifact.name
+            data = artifact.read_bytes()
+            if target.is_file() and target.read_bytes() == data:
+                continue
+            if check:
+                raise SystemExit(f"Stale built-in shader: {target}")
+            target.write_bytes(data)
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    with TemporaryDirectory() as directory:
+        generate(Path(directory), args.check)

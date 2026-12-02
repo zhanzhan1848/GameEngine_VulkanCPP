@@ -121,9 +121,13 @@ bool LineBatchRenderer::Initialize(RHIDeviceBase* device) {
                                     ShaderStage::Pixel, "main");
     } else {
         // Metal path — read .metal text, use named entry points.
-        const char* shader_path =
-            "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/Engine/Graphics/Metal/shaders/Forward/Line.metal";
-
+        // iOS：绝对 dev 路径不可用——真机缺文件，模拟器更会读 Mac Desktop
+        // 触发 TCC 阻塞（open() 无限挂起，2026-11-27 实测）。LiveScanRelighting
+        // 宿主把 Engine/Graphics/Metal/shaders 树随包部署（ResolveShaderPath
+        // 按 exe 目录命中），先试包内相对路径；桌面原路径不变（ResolveShaderPath
+        // 经 cwd 祖先同样命中仓库文件，行为等价）。
+        std::string shader_path = utils::ShaderRegistry::ResolveShaderPath(
+            std::string("Engine/Graphics/Metal/shaders/Forward/Line.metal"));
         std::ifstream file(shader_path, std::ios::ate | std::ios::binary);
         if (!file.is_open()) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[LineBatchRenderer] Failed to open shader: " << shader_path << std::endl;

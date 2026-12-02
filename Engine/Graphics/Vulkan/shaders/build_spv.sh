@@ -119,6 +119,9 @@ freshness_candidates_for_spv() {
     fi
 
     case "$rel" in
+        BlurPassRG32F.spv)
+            printf '%s\n' "$ENGINE_DAWN_DIR/BlurPass.wgsl"
+            ;;
         Nanite/GPUDrivenDraw.spv)
             printf '%s\n' "$DEST_DIR/Nanite/GPUDrivenDraw.wgsl"
             ;;
@@ -215,6 +218,10 @@ freshness_candidates_for_spv() {
 check_spv_freshness() {
     local spv rel source source_mtime output_mtime candidate_count
     echo "==> Vulkan SPIR-V freshness check ===="
+    if [ ! -f "$DEST_DIR/BlurPassRG32F.spv" ]; then
+        echo "MISSING: BlurPassRG32F.spv (VSM moments). Regenerate with: $SCRIPT_DIR/build_spv.sh" >&2
+        return 1
+    fi
     # Shader paths in this tree do not contain whitespace.  Use a plain for
     # loop here instead of nested process substitutions: the latter can make
     # Bash 3.2 interleave the candidate stream with the recursive include
@@ -276,7 +283,7 @@ WGSL_SHADERS=(
     GBuffer                      # gbuffer fill
     ForwardPBR                   # forward PBR main
     ForwardPBR_NoShadow          # forward PBR no-shadow variant
-    BlurPass                     # VSM blur (compute)
+    BlurPass                     # RGBA16F bloom and RG32F VSM moments
     ToneMapping                  # tonemap
     IBL_BRDFIntegration          # IBL precompute
     IBL_IrradianceConvolution
@@ -335,6 +342,19 @@ for s in "${WGSL_SHADERS[@]}"; do
     else
         echo "FAIL  $s.wgsl"; SPV_FAILURES=$((SPV_FAILURES+1))
         sed 's/^/    /' "$tmpdir/err"
+    fi
+    if [ "$s" = BlurPass ]; then
+        # Use the same taps and uniform layout for VSM, with its RG32F image
+        # view and the same zero-valued out-of-bounds samples as Metal.
+        vsm_src="$tmpdir/BlurPassRG32F.wgsl"
+        if awk '{ n += sub(/texture_storage_2d<rgba16float, write>/, "texture_storage_2d<rg32float, write>"); print }
+                END { exit (n != 1) }' "$tmp" > "$vsm_src" &&
+            naga --image-load-bounds-check-policy ReadZeroSkipWrite "$vsm_src" "$DEST_DIR/BlurPassRG32F.spv"; then
+            echo "OK    BlurPassRG32F.spv"
+        else
+            echo "FAIL  BlurPassRG32F.spv (expected one RGBA16F storage image in BlurPass.wgsl)" >&2
+            SPV_FAILURES=$((SPV_FAILURES+1))
+        fi
     fi
     rm -rf "$tmpdir"
 done

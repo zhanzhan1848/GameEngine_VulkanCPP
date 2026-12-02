@@ -18,6 +18,8 @@
 #include <chrono>
 #include <limits>
 #include "Graphics/RenderScene.h"
+#include "Graphics/Fluid/OceanMesh.h"
+#include "Graphics/Fluid/LiquidMesh.h"
 #include "Graphics/RenderPipeline/StreamingMesh.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
@@ -56,6 +58,15 @@
 #include "stb_image.h"
 #include <zlib.h>
 #include "Engine/Common/CoreLogStream.h"
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+// iOS：dev 绝对路径不可用——真机缺文件；模拟器读 ~/Desktop（TCC 保护目录）
+// 令 open() 无限阻塞（2026-11-27 实测）。指向必然不存在的相对路径使候选
+// 快速失败，模块按既定路径软降级；桌面指向不变。
+#include <TargetConditionals.h>
+#define PRIMAL_DEV_ROOT "primal_dev_root_unavailable/"
+#else
+#define PRIMAL_DEV_ROOT "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/"
+#endif
 
 namespace primal::graphics {
 
@@ -158,7 +169,7 @@ static const std::string VULKAN_COMPUTE_SHADER_DIR =
     "Engine/Graphics/Vulkan/shaders/";
 
 static const char* SHADER_FALLBACK_ROOT =
-    "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/";
+    PRIMAL_DEV_ROOT "";
 
 // T4.6.5 part 16.2: try `relPath` first (matches POST_BUILD copy layout);
 // fall back to `<dev-machine-root>/<relPath>` if the test binary is run from
@@ -171,10 +182,10 @@ static std::string ResolveShaderPath(const std::string& relPath) {
 }
 
 static const std::string SHADER_DIR_WT =
-    "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/.worktrees/avalonia-migration/Engine/Graphics/Metal/shaders/Forward/";
+    PRIMAL_DEV_ROOT ".worktrees/avalonia-migration/Engine/Graphics/Metal/shaders/Forward/";
 
 static const std::string RHI_SHADER_DIR_WT =
-    "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/.worktrees/avalonia-migration/Engine/Graphics/RHI/Shaders/";
+    PRIMAL_DEV_ROOT ".worktrees/avalonia-migration/Engine/Graphics/RHI/Shaders/";
 
 static std::string ReadFileToString(const std::string& path) {
     std::ifstream file(path);
@@ -312,6 +323,75 @@ static void TransitionForSampling(RHICommandBuffer* cmd, ResourceHandle texture,
     barrier.beforeState = previous;
     barrier.afterState = ResourceState::ShaderResource;
     cmd->InsertBarrier(&barrier, 1);
+}
+
+// TEMP DIAG (2026-11-27 iOS): one-shot synchronous depth-texture readback.
+// Copies a D32 texture into a Readback buffer on a DEDICATED command buffer
+// (submitted between the previous frame's completion and the current frame's
+// submission, so it races no in-frame encoder), then writes the raw float32
+// texels to outPath for host-side visualization. Triggered only by
+// PRIMAL_IOS_SHADOW_DUMP=1 from ForwardSceneRenderer::Render.
+static void DumpDepthTextureImmediate(RHIDeviceBase* device, ResourceHandle tex,
+                                      u32 w, u32 h, const std::string& outPath) {
+    const u64 byteSize = u64(w) * h * 4;
+    BufferDesc bd{};
+    bd.size = byteSize;
+    bd.memoryUsage = GPUMemoryUsage::Readback;
+    ResourceHandle readback = device->CreateBuffer(bd);
+    if (readback == handles::INVALID_RESOURCE) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[ShadowDump] readback buffer alloc failed" << std::endl;
+        return;
+    }
+
+    SyncHandle fence = device->CreateSync();
+    auto cmdHandle = device->CreateCommandBuffer(CommandQueueType::Graphics);
+    auto* cmd = GetCommandBuffer(cmdHandle);
+    cmd->Begin();
+
+    ResourceBarrier toSrc{};
+    toSrc.resource = tex;
+    toSrc.beforeState = ResourceState::DepthStencil;
+    toSrc.afterState = ResourceState::CopySource;
+    cmd->InsertBarrier(&toSrc, 1);
+
+    BufferTextureCopyRegion region{};
+    region.imageSubresource.layerCount = 1;
+    region.bufferRowLength = w;
+    region.bufferImageHeight = h;
+    region.imageOffset = {0, 0, 0};
+    region.imageExtent = {w, h, 1};
+    cmd->CopyTextureToBuffer(tex, readback, &region, 1);
+
+    ResourceBarrier back{};
+    back.resource = tex;
+    back.beforeState = ResourceState::CopySource;
+    back.afterState = ResourceState::DepthStencil;
+    cmd->InsertBarrier(&back, 1);
+    cmd->End();
+
+    QueueSubmitInfo submitInfo{};
+    submitInfo.cmdBuffer = cmdHandle;
+    submitInfo.signalFence = fence;
+    device->Submit(submitInfo);
+    device->WaitForSync(fence, UINT32_MAX);
+
+    void* mapped = device->MapBuffer(readback);
+    if (mapped) {
+        std::ofstream f(outPath, std::ios::binary);
+        if (f && f.write((const char*)mapped, byteSize)) {
+            PRIMAL_LOG_STREAM(Info, "Render")
+                << "[ShadowDump] wrote " << outPath << " (" << byteSize << " B)" << std::endl;
+        } else {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[ShadowDump] file write failed: " << outPath << std::endl;
+        }
+        device->UnmapBuffer(readback);
+    } else {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[ShadowDump] MapBuffer failed" << std::endl;
+    }
+
+    device->DestroySync(fence);
+    device->DestroyCommandBuffer(cmdHandle);
+    device->DestroyBuffer(readback);
 }
 
 static void WriteTextureImmediate(RHIDeviceBase* device, ResourceHandle texture,
@@ -600,11 +680,12 @@ bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u
         for (auto& frame : shadow_cascades_) {
             for (auto& cascade : frame) {
                 cascade.view = device_->CreateBuffer(desc);
-                if (device_->GetPlatform() == RHIPlatform::Vulkan) {
-                    DescriptorSetDesc setDesc{};
-                    setDesc.layout = global_set_layout_;
-                    cascade.set = device_->CreateDescriptorSet(setDesc);
-                }
+                // 2026-11-27: Metal 也走描述符集。真机实测 slot-0 顶点别名覆盖
+                // 会被 global_ds_ 的 buffer(0)（相机 VP）压过（ShadowDump 读回
+                // 证实 shadow map 内容=相机视角深度），影子写/读矩阵不一致。
+                DescriptorSetDesc setDesc{};
+                setDesc.layout = global_set_layout_;
+                cascade.set = device_->CreateDescriptorSet(setDesc);
             }
         }
     }
@@ -635,30 +716,19 @@ bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u
     // flat_normal_texture_ exist (CreatePersistentResources runs below).
     // All streaming meshes share this default (white albedo, flat normal);
     // per-mesh Material on StreamingMeshRecord is deferred (v1).
-    {
-        DescriptorSetDesc desc{};
-        desc.layout = material_set_layout_;
-        streaming_material_ds_ = device_->CreateDescriptorSet(desc);
+    streaming_material_ds_ = CreateStreamingMaterial(white_texture_);
 
-        DescData params[] = {
-            {0, DescriptorType::SampledImage, white_texture_},
-            {1, DescriptorType::SampledImage, flat_normal_texture_},
-            {2, DescriptorType::SampledImage, white_texture_},
-            {3, DescriptorType::Sampler, static_cast<ResourceHandle>(default_sampler_)},
-        };
-        UpdateDesc(device_, streaming_material_ds_, params, 4);
-    }
-
+    // These optional modules currently ship native shaders only.
+    if (device_->GetPlatform() != RHIPlatform::Dawn) {
 #ifndef DISABLE_PARTICLE_SYSTEM
-    particle_pass_.initialize(device);
+        particle_pass_.initialize(device);
 #ifndef DISABLE_PARTICLE_FX
-    particle_fx_light_pass_.initialize(device);   // §7-N6：亮粒子加色灯（软失败无害）
-    particle_fx_mesh_pass_.initialize(device);    // §7-N2：mesh 粒子实例绘制（内置立方体）
+        particle_fx_light_pass_.initialize(device);
+        particle_fx_mesh_pass_.initialize(device);
 #endif
 #endif
-
-    // Geometry line renderer
-    line_renderer_.Initialize(device_);
+        line_renderer_.Initialize(device_);
+    }
 
     initialized_ = true;
     PRIMAL_LOG_STREAM(Info, "Render") << "[ForwardSceneRenderer] Initialized (" << render_width << "x" << render_height << ")" << std::endl;
@@ -668,6 +738,8 @@ bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u
 void ForwardSceneRenderer::Shutdown() {
     if (!initialized_) return;
     initialized_ = false;
+    ocean_mesh_ = nullptr;
+    liquid_mesh_ = nullptr;
 
     // 先卸载场景(mesh/content 资产释放;此前 Shutdown 不调 UnloadScene,
     // 直连使用方Shutdown 即泄漏 rhi_mesh_assets 条目 — 退出时 free_list assert)
@@ -692,12 +764,21 @@ void ForwardSceneRenderer::Shutdown() {
     if (graph_material_set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) { device_->DestroyDescriptorSetLayout(graph_material_set_layout_); graph_material_set_layout_ = handles::INVALID_DESCRIPTOR_SET_LAYOUT; }
     vt_mode_ = false;
 
+    if (streaming_shadow_vs_ != handles::INVALID_SHADER) {
+        device_->DestroyShader(streaming_shadow_vs_);
+        streaming_shadow_vs_ = handles::INVALID_SHADER;
+    }
+    if (streaming_material_ds_ != handles::INVALID_DESCRIPTOR_SET) {
+        device_->DestroyDescriptorSet(streaming_material_ds_);
+        streaming_material_ds_ = handles::INVALID_DESCRIPTOR_SET;
+    }
     // Destroy pipelines
     for (auto* p : {&gbuffer_pipeline_, &gbuffer_vt_pipeline_, &shadow_pipeline_, &lighting_pipeline_,
                     &skybox_pipeline_, &blit_pipeline_, &alphaclip_pipeline_, &unlit_pipeline_,
                     &foliage_pipeline_, &water_pipeline_, &transparent_pipeline_,
-                    &forward_water_pipeline_, &forward_transparent_pipeline_,
-                    &streaming_pipeline_}) {
+                    &forward_water_pipeline_, &forward_liquid_pipeline_,
+                    &forward_transparent_pipeline_,
+                    &streaming_pipeline_, &streaming_shadow_pipeline_}) {
         if (*p != handles::INVALID_PIPELINE) { device_->DestroyPipeline(*p); *p = handles::INVALID_PIPELINE; }
     }
     for (auto& frame : shadow_cascades_) {
@@ -707,13 +788,25 @@ void ForwardSceneRenderer::Shutdown() {
             cascade = {};
         }
     }
+    auto releasePreset = [this](PresetResources& preset) {
+        if (preset.pipeline != handles::INVALID_PIPELINE) device_->DestroyPipeline(preset.pipeline);
+        if (preset.fragment != handles::INVALID_SHADER) device_->DestroyShader(preset.fragment);
+        preset = {};
+    };
+    for (auto& preset : presets_) releasePreset(preset);
+    releasePreset(multi_light_);
+    for (auto& set : multi_light_sets_) {
+        if (set != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(set);
+        set = handles::INVALID_DESCRIPTOR_SET;
+    }
+    active_preset_ = BuiltinScenePipeline::Forward;
     // Destroy layouts
-    for (auto* l : {&gbuffer_layout_, &gbuffer_vt_layout_, &shadow_layout_, &lighting_layout_, &lighting_compute_layout_,
+    for (auto* l : {&multi_light_layout_, &gbuffer_layout_, &gbuffer_vt_layout_, &shadow_layout_, &lighting_layout_, &lighting_compute_layout_,
                     &skybox_layout_, &blit_layout_}) {
         if (*l != handles::INVALID_PIPELINE_LAYOUT) { device_->DestroyPipelineLayout(*l); *l = handles::INVALID_PIPELINE_LAYOUT; }
     }
     // Destroy descriptor set layouts
-    for (auto* d : {&global_set_layout_, &material_set_layout_, &lighting_set_layout_, &lighting_compute_set_layout_,
+    for (auto* d : {&multi_light_set_layout_, &global_set_layout_, &material_set_layout_, &lighting_set_layout_, &lighting_compute_set_layout_,
                     &skybox_set_layout_, &blit_set_layout_}) {
         if (*d != handles::INVALID_DESCRIPTOR_SET_LAYOUT) { device_->DestroyDescriptorSetLayout(*d); *d = handles::INVALID_DESCRIPTOR_SET_LAYOUT; }
     }
@@ -856,12 +949,8 @@ void ForwardSceneRenderer::CreateDescriptorLayouts() {
     // texture to a regular Float-sampled slot. Irradiance/prefilter (8/9) are
     // cube maps: isCube=true so Dawn creates a CubeView dimension.
     {
-        constexpr DescriptorType depthType =
-#ifdef __EMSCRIPTEN__
-            DescriptorType::SampledDepthImage;
-#else
-            DescriptorType::SampledImage;
-#endif
+        const auto depthType = device_->GetPlatform() == RHIPlatform::Dawn
+            ? DescriptorType::SampledDepthImage : DescriptorType::SampledImage;
         DescriptorSetLayoutBinding bindings[] = {
             {0, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel},
             {1, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel},
@@ -877,8 +966,13 @@ void ForwardSceneRenderer::CreateDescriptorLayouts() {
             {11, DescriptorType::Sampler, 1, ShaderStage::Pixel},
             {12, DescriptorType::Sampler, 1, ShaderStage::Pixel},
             {13, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel},
+            // iOS 真机（2026-11-27）：fragmentLighting_v3 声明 shadowMoments0/1
+            // 于 texture 13/14——缺失绑定时 Metal 校验断言终止进程（模拟器
+            // GPU 捕获实测）。VSM 路径未启用时不采样，占位绑定即可。
+            {13, DescriptorType::SampledImage, 1, ShaderStage::Pixel},
+            {14, DescriptorType::SampledImage, 1, ShaderStage::Pixel},
         };
-        lighting_set_layout_ = device_->CreateDescriptorSetLayout({14, bindings});
+        lighting_set_layout_ = device_->CreateDescriptorSetLayout({device_->GetPlatform() == RHIPlatform::Metal ? 16u : (device_->GetPlatform() == RHIPlatform::Dawn ? 13u : 14u), bindings});
     }
     // T4.6.5 part 4 Path B: Vulkan-only compute lighting set (matches existing
     // Engine/Graphics/Vulkan/shaders/DeferredLighting.spv bindings).
@@ -915,44 +1009,54 @@ void ForwardSceneRenderer::CreateDescriptorLayouts() {
         DescriptorSetLayoutBinding bindings[] = {
             {0, DescriptorType::SampledImage, 1, ShaderStage::Pixel},
             {1, DescriptorType::Sampler, 1, ShaderStage::Pixel},
+            {2, DescriptorType::SampledImage, 1, ShaderStage::Pixel}, // albedo
+            {3, DescriptorType::SampledImage, 1, ShaderStage::Pixel}, // world normals
+            {4, DescriptorType::SampledImage, 1, ShaderStage::Pixel}, // depth
+            {5, DescriptorType::SampledImage, 1, ShaderStage::Pixel}, // ORM
+            {6, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel}, // view and inverse VP
         };
-        blit_set_layout_ = device_->CreateDescriptorSetLayout({2, bindings});
+        blit_set_layout_ = device_->CreateDescriptorSetLayout({device_->GetPlatform() == RHIPlatform::Metal ? 7u : 2u, bindings});
     }
 }
 
-void ForwardSceneRenderer::CreateShaders() {
+static std::string LoadSceneWGSL(const char* module) {
 #ifdef __EMSCRIPTEN__
-    // WASM WGSL ports live in Engine/Graphics/Dawn/shaders/ForwardScene/.
-    // Technique variants (AlphaClip/Unlit/Foliage/Water/Transparent) and the
-    // StreamingGBuffer path are not ported — their handles stay INVALID and
-    // the corresponding pipelines become INVALID. Render() only routes
-    // standard-technique proxies through the GBuffer pipeline on WASM.
-    auto loadWgsl = [this](const char* name, const char* entry, ShaderStage stage) -> ShaderHandle {
-        std::string src = dawn::LoadWGSL(name);
-        if (src.empty()) {
-            PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] WASM: failed to load WGSL: "
-                      << name << "/" << entry << std::endl;
-            return handles::INVALID_SHADER;
-        }
-        auto handle = device_->CreateShader(src.data(), src.size(), stage, entry);
-        if (handle == handles::INVALID_SHADER) {
-            PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] WASM: failed to compile WGSL: "
-                      << name << "/" << entry << std::endl;
-        }
-        return handle;
-    };
-
-    gbuffer_vs_  = loadWgsl("ForwardScene/GBuffer",          "vertexMain",         ShaderStage::Vertex);
-    gbuffer_ps_  = loadWgsl("ForwardScene/GBuffer",          "fragmentMain",       ShaderStage::Pixel);
-    shadow_vs_   = loadWgsl("ForwardScene/DepthOnly",        "shadow_mapping_vs",  ShaderStage::Vertex);
-    lighting_vs_ = loadWgsl("ForwardScene/DeferredLighting", "vertexMain",         ShaderStage::Vertex);
-    lighting_ps_ = loadWgsl("ForwardScene/DeferredLighting", "fragmentLighting_v3", ShaderStage::Pixel);
-    blit_vs_     = loadWgsl("ForwardScene/Blit",             "vertexMain",         ShaderStage::Vertex);
-    blit_ps_     = loadWgsl("ForwardScene/Blit",             "fragmentBlit",       ShaderStage::Pixel);
-    skybox_vs_   = loadWgsl("ForwardScene/Skybox",           "vertexSkybox",       ShaderStage::Vertex);
-    skybox_ps_   = loadWgsl("ForwardScene/Skybox",           "fragmentSkybox",     ShaderStage::Pixel);
-    return;
+    return dawn::LoadWGSL(module);
 #else
+    return ReadFileToString(ResolveShaderPath(std::string("Engine/Graphics/Dawn/shaders/") + module + ".wgsl"));
+#endif
+}
+
+void ForwardSceneRenderer::CreateShaders() {
+    if (device_->GetPlatform() == RHIPlatform::Dawn) {
+        auto loadWgsl = [this](const char* name, const char* entry, ShaderStage stage) -> ShaderHandle {
+            std::string src = LoadSceneWGSL(name);
+            if (src.empty()) {
+                PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Dawn: failed to load WGSL: "
+                          << name << "/" << entry << std::endl;
+                return handles::INVALID_SHADER;
+            }
+            auto handle = device_->CreateShader(src.data(), src.size(), stage, entry);
+            if (handle == handles::INVALID_SHADER) {
+                PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Dawn: failed to compile WGSL: "
+                          << name << "/" << entry << std::endl;
+            }
+            return handle;
+        };
+
+        gbuffer_vs_  = loadWgsl("ForwardScene/GBuffer",          "vertexMain",         ShaderStage::Vertex);
+        gbuffer_ps_  = loadWgsl("ForwardScene/GBuffer",          "fragmentMain",       ShaderStage::Pixel);
+        shadow_vs_   = loadWgsl("ForwardScene/DepthOnly",        "shadow_mapping_vs",  ShaderStage::Vertex);
+        lighting_vs_ = loadWgsl("ForwardScene/DeferredLighting", "vertexMain",         ShaderStage::Vertex);
+        lighting_ps_ = loadWgsl("ForwardScene/DeferredLighting", "fragmentLighting_v3", ShaderStage::Pixel);
+        blit_vs_     = loadWgsl("ForwardScene/Blit",             "vertexMain",         ShaderStage::Vertex);
+        blit_ps_     = loadWgsl("ForwardScene/Blit",             "fragmentBlit",       ShaderStage::Pixel);
+        skybox_vs_   = loadWgsl("ForwardScene/Skybox",           "vertexSkybox",       ShaderStage::Vertex);
+        forward_water_vs_ = loadWgsl("ForwardScene/OceanWater", "vertexMain", ShaderStage::Vertex);
+        forward_water_ps_ = loadWgsl("ForwardScene/OceanWater", "fragmentMain", ShaderStage::Pixel);
+        skybox_ps_   = loadWgsl("ForwardScene/Skybox",           "fragmentSkybox",     ShaderStage::Pixel);
+        return;
+    }
     const RHIPlatform platform = device_->GetPlatform();
     auto load = [this, platform](const char* file, const char* entry, ShaderStage stage) -> ShaderHandle {
         auto src = LoadShaderSource(file, platform, stage);
@@ -1041,6 +1145,8 @@ void ForwardSceneRenderer::CreateShaders() {
     }
 
     // Streaming mesh shaders (Phase 9.3b Task 12) — SoA vertex pulling
+    if (device_->GetPlatform() == RHIPlatform::Metal)
+        streaming_shadow_vs_ = load("StreamingGBuffer", "streamingShadowMain", ShaderStage::Vertex);
     streaming_vs_ = load("StreamingGBuffer", "streamingVertexMain", ShaderStage::Vertex);
     streaming_ps_ = load("StreamingGBuffer", "streamingFragmentMain", ShaderStage::Pixel);
 
@@ -1052,7 +1158,6 @@ void ForwardSceneRenderer::CreateShaders() {
     if (platform == RHIPlatform::Metal) {
         material_graph_vs_ = load("MaterialGraphVertex", "vertexMainMaterialGraph", ShaderStage::Vertex);
     }
-#endif
 }
 
 // Configure vertex layout for geometry-rendering pipelines. Matches GBuffer.metal
@@ -1075,8 +1180,8 @@ void ForwardSceneRenderer::CreatePipelines() {
     // standard @location(N) attributes (5 vertex inputs at slot 0, stride 32B)
     // and instance-rate attributes for ForwardInstanceData at slot 1 (96B stride).
     // Metal keeps the legacy slot-20/3 vertex-pulling pattern.
-    auto populateWasmVertexInput = [](GraphicsPipelineDesc& desc) {
-#ifdef __EMSCRIPTEN__
+    auto populateDawnVertexInput = [this](GraphicsPipelineDesc& desc) {
+        if (device_->GetPlatform() != RHIPlatform::Dawn) return;
         // Vertex attributes (slot 0, 32B stride):
         //   position(0-11) | color_t_sign(12-15) | packed_normal(16-19)
         //   | packed_tangent(20-23) | uv(24-31)
@@ -1099,7 +1204,6 @@ void ForwardSceneRenderer::CreatePipelines() {
         binds[0] = {0, 32, true};   // perVertex
         binds[1] = {1, 96, false};  // perInstance
         desc.vertexBindings = binds;
-#endif
     };
 
     // Offset 0 is 4-byte aligned as Vulkan requires (VUID-VkPushConstantRange-
@@ -1148,7 +1252,7 @@ void ForwardSceneRenderer::CreatePipelines() {
         desc.enableDepthWrite = true;
         desc.depthFunc = ComparisonFunc::Less;
         desc.cullMode = CullMode::None;
-        populateWasmVertexInput(desc);
+        populateDawnVertexInput(desc);
 
         // T4.6.5 part 12: Vulkan needs explicit vertex input declaration.
         // Mirror ForwardRenderer bypassProd pattern (cpp:347-356): single
@@ -1191,7 +1295,7 @@ void ForwardSceneRenderer::CreatePipelines() {
         desc.enableDepthWrite = true;
         desc.depthFunc = ComparisonFunc::Less;
         desc.cullMode = CullMode::None;
-        populateWasmVertexInput(desc);
+        populateDawnVertexInput(desc);
         if (device_->GetPlatform() == RHIPlatform::Vulkan ||
             device_->GetPlatform() == RHIPlatform::D3D12) {
             utl::vector<VertexInputAttribute> attrs(5);
@@ -1243,11 +1347,11 @@ void ForwardSceneRenderer::CreatePipelines() {
         desc.enableDepthWrite = true;
         desc.depthFunc = ComparisonFunc::Less;
         desc.cullMode = CullMode::None;
-        populateWasmVertexInput(desc);
+        populateDawnVertexInput(desc);
         // T4.6.5 part 13: DepthOnly.vert reads only `in_position` at location 0.
         // Same 32-byte stride as GBuffer, but only the position attribute is
         // declared (shader doesn't read normal/uv/etc).
-        if (device_->GetPlatform() == RHIPlatform::Vulkan) {
+        if (device_->GetPlatform() == RHIPlatform::Vulkan || device_->GetPlatform() == RHIPlatform::D3D12) {
             utl::vector<VertexInputAttribute> attrs(1);
             attrs[0] = {0, 0, DataFormat::RGB32_Float, 0};
             desc.vertexAttributes = attrs;
@@ -1307,27 +1411,45 @@ void ForwardSceneRenderer::CreatePipelines() {
     {
         blit_layout_ = device_->CreatePipelineLayout({1, &blit_set_layout_});
 
-        GraphicsPipelineDesc desc{};
-        desc.layout = blit_layout_;
-        desc.vertexShader = blit_vs_;
-        desc.pixelShader = blit_ps_;
-        desc.renderTargetFormats[0] = blit_target_format_;
-        desc.renderTargetCount = 1;
-        desc.depthStencilFormat = DataFormat::Unknown;
-        desc.enableDepthTest = false;
-        desc.enableDepthWrite = false;
-        desc.cullMode = CullMode::None;
-        desc.vertexAttributes.clear();
-        desc.vertexBindings.clear();
-        blit_pipeline_ = device_->CreateGraphicsPipeline(desc);
+        blit_pipeline_ = CreateFullscreenPipeline(blit_ps_, blit_layout_, blit_target_format_);
     }
+    // Forward Water — single RT (lighting_output_), blend over deferred result, depth test against GBuffer
+    {
+        GraphicsPipelineDesc desc{};
+        desc.layout = gbuffer_layout_;
+        desc.vertexShader = forward_water_vs_;
+        desc.pixelShader = forward_water_ps_;
+        desc.renderTargetFormats[0] = DataFormat::RGBA16_Float;
+        desc.renderTargetCount = 1;
+        desc.depthStencilFormat = DataFormat::D32_Float;
+        desc.enableDepthTest = true;
+        desc.enableDepthWrite = false;
+        desc.depthFunc = ComparisonFunc::Less;
+        desc.cullMode = CullMode::None;
+        desc.enableBlend = true;
+        desc.srcColorBlendFactor = BlendFactor::SrcAlpha;
+        desc.dstColorBlendFactor = BlendFactor::InvSrcAlpha;
+        desc.colorBlendOp = BlendOp::Add;
+        desc.srcAlphaBlendFactor = BlendFactor::One;
+        desc.dstAlphaBlendFactor = BlendFactor::InvSrcAlpha;
+        desc.alphaBlendOp = BlendOp::Add;
+        if (device_->GetPlatform() == RHIPlatform::Dawn) {
+            populateDawnVertexInput(desc);
+            desc.vertexAttributes.resize(5);
+            desc.vertexBindings.resize(1);
+        } else {
+            applyGBufferVertexInput(desc);
+        }
+        forward_water_pipeline_ = device_->CreateGraphicsPipeline(desc);
+        GraphicsPipelineDesc liquidDesc = desc;
+        liquidDesc.enableDepthWrite = true;
+        liquidDesc.enableBlend = false;
+        liquidDesc.cullMode = CullMode::None;
+        forward_liquid_pipeline_ = device_->CreateGraphicsPipeline(liquidDesc);
+    }
+    // The remaining material techniques use native shaders.
+    if (device_->GetPlatform() == RHIPlatform::Dawn) return;
     // AlphaClip technique — shares gbuffer layout, different shader
-#ifndef __EMSCRIPTEN__
-    // Technique variants (AlphaClip/Unlit/Foliage/Water/Transparent/Forward*)
-    // are not ported to WASM yet — their Metal shaders don't load on WASM
-    // and CreateGraphicsPipeline fails with INVALID_SHADER vertex handles,
-    // cascading into device-level validation. Skip creation entirely; the
-    // WFC demo uses only standard GBuffer materials.
     {
         GraphicsPipelineDesc desc{};
         desc.layout = gbuffer_layout_;
@@ -1436,29 +1558,6 @@ void ForwardSceneRenderer::CreatePipelines() {
         applyGBufferVertexInput(desc);
         transparent_pipeline_ = device_->CreateGraphicsPipeline(desc);
     }
-    // Forward Water — single RT (lighting_output_), blend over deferred result, depth test against GBuffer
-    {
-        GraphicsPipelineDesc desc{};
-        desc.layout = gbuffer_layout_;
-        desc.vertexShader = forward_water_vs_;
-        desc.pixelShader = forward_water_ps_;
-        desc.renderTargetFormats[0] = DataFormat::RGBA16_Float;
-        desc.renderTargetCount = 1;
-        desc.depthStencilFormat = DataFormat::D32_Float;
-        desc.enableDepthTest = true;
-        desc.enableDepthWrite = false;
-        desc.depthFunc = ComparisonFunc::Less;
-        desc.cullMode = CullMode::None;
-        desc.enableBlend = true;
-        desc.srcColorBlendFactor = BlendFactor::SrcAlpha;
-        desc.dstColorBlendFactor = BlendFactor::InvSrcAlpha;
-        desc.colorBlendOp = BlendOp::Add;
-        desc.srcAlphaBlendFactor = BlendFactor::One;
-        desc.dstAlphaBlendFactor = BlendFactor::InvSrcAlpha;
-        desc.alphaBlendOp = BlendOp::Add;
-        applyGBufferVertexInput(desc);
-        forward_water_pipeline_ = device_->CreateGraphicsPipeline(desc);
-    }
     // Forward Transparent — same configuration
     {
         GraphicsPipelineDesc desc{};
@@ -1482,11 +1581,8 @@ void ForwardSceneRenderer::CreatePipelines() {
         applyGBufferVertexInput(desc);
         forward_transparent_pipeline_ = device_->CreateGraphicsPipeline(desc);
     }
-#endif // !__EMSCRIPTEN__
     // Streaming mesh pipeline — same layout/RTs/depth as GBuffer, different VS/PS
     // (Phase 9.3b Task 12). Reads SoA buffers at slots 20/21 instead of AoS.
-#ifndef __EMSCRIPTEN__
-    // Streaming mesh pipeline also uses Metal-only shaders on WASM.
     {
         GraphicsPipelineDesc desc{};
         desc.layout = gbuffer_layout_;
@@ -1510,8 +1606,14 @@ void ForwardSceneRenderer::CreatePipelines() {
             desc.vertexBindings.clear();
         }
         streaming_pipeline_ = device_->CreateGraphicsPipeline(desc);
+        if (streaming_shadow_vs_ != handles::INVALID_SHADER) {
+            desc.layout = shadow_layout_;
+            desc.vertexShader = streaming_shadow_vs_;
+            desc.pixelShader = handles::INVALID_SHADER;
+            desc.renderTargetCount = 0;
+            streaming_shadow_pipeline_ = device_->CreateGraphicsPipeline(desc);
+        }
     }
-#endif // !__EMSCRIPTEN__
 }
 
 void ForwardSceneRenderer::CreatePersistentResources() {
@@ -1810,6 +1912,7 @@ void ForwardSceneRenderer::UnloadScene() {
         }
     }
     mesh_infos_.clear();
+    free_registered_mesh_slots_.clear();
     material_textures_.clear();
     scene_loaded_ = false;
 }
@@ -2191,42 +2294,13 @@ void ForwardSceneRenderer::DestroyStaticEntities() {
     // Entity cleanup handled by caller via StandardRenderPipeline
 }
 
-u32 ForwardSceneRenderer::RegisterMeshResource(id::id_type geometry_content_id,
-                                                id::id_type albedo_texture_id,
-                                                id::id_type normal_texture_id,
-                                                id::id_type orm_texture_id,
-                                                id::id_type entity_id) {
-    // Create RenderMesh from content system asset. Caller may pass a
-    // distinct entity_id (StandardRenderPipeline::RegisterMeshEntity does
-    // this) so multiple ECS entities can share the same geometry asset
-    // without colliding in mesh_id_to_index_ (keyed by mesh.GetEntityId).
-    const id::id_type mesh_entity_id = (entity_id != id::invalid_id) ? entity_id : geometry_content_id;
-    RenderMesh* mesh = RenderMesh::CreateFromAsset(device_, geometry_content_id);
-    if (!mesh) {
-        PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] RegisterMeshResource: CreateFromAsset failed for id "
-                  << geometry_content_id << std::endl;
-        return (u32)-1;
-    }
-    if (mesh_entity_id != geometry_content_id) {
-        mesh->Unregister();
-        mesh->SetEntityId(mesh_entity_id);
-        mesh->Register();
-    }
-
-    // Create SceneDataMeshInfo
-    SceneDataMeshInfo info{};
-    info.mesh = mesh;
-    // meshEntityId is a content-system geometry ID, not the ECS entity ID.
-    // Editor-registered scene entities borrow this asset from the content
-    // system; the asset system releases it after the pipeline is gone.
-    info.meshEntityId = geometry_content_id;
-    info.ownsMeshContentResource = false;
-    info.name = "Imported_" + std::to_string(mesh_entity_id);
-
+void ForwardSceneRenderer::WriteMaterialTextures(rhi::DescriptorSetHandle matSet, id::id_type albedo_texture_id,
+        id::id_type normal_texture_id, id::id_type orm_texture_id,
+        ResourceHandle& albedo, ResourceHandle& normal, ResourceHandle& orm) {
     // Get texture handles from content system
-    ResourceHandle albedo = white_texture_;
-    ResourceHandle normal = flat_normal_texture_;
-    ResourceHandle orm = white_texture_;
+    albedo = white_texture_;
+    normal = flat_normal_texture_;
+    orm = white_texture_;
 
     if (albedo_texture_id != id::invalid_id) {
         auto h = content::get_rhi_texture_handle(albedo_texture_id);
@@ -2241,11 +2315,6 @@ u32 ForwardSceneRenderer::RegisterMeshResource(id::id_type geometry_content_id,
         if (h != handles::INVALID_RESOURCE) orm = h;
     }
 
-    // Create material descriptor set
-    DescriptorSetDesc desc{};
-    desc.layout = material_set_layout_;
-    auto matSet = device_->CreateDescriptorSet(desc);
-
     DescData params[] = {
         {0, DescriptorType::SampledImage, albedo},
         {1, DescriptorType::SampledImage, normal},
@@ -2253,15 +2322,68 @@ u32 ForwardSceneRenderer::RegisterMeshResource(id::id_type geometry_content_id,
         {3, DescriptorType::Sampler, static_cast<ResourceHandle>(default_sampler_)},
     };
     UpdateDesc(device_, matSet, params, 4);
+}
 
-    // Store
-    material_textures_.push_back(albedo);
-    material_textures_.push_back(normal);
-    material_textures_.push_back(orm);
-    material_ds_.push_back(matSet);
+u32 ForwardSceneRenderer::ReplaceMeshTextures(id::id_type eid, const id::id_type ids[3]) {
+    const auto found = mesh_id_to_index_.find(eid);
+    if (found == mesh_id_to_index_.end()) return u32_invalid_id;
+    const u32 slot = found->second;
+    const auto offset = slot * 3;
+    WriteMaterialTextures(material_ds_[slot], ids[0], ids[1], ids[2],
+                          material_textures_[offset], material_textures_[offset + 1], material_textures_[offset + 2]);
+    return slot;
+}
 
-    u32 slot = (u32)mesh_infos_.size();
-    mesh_infos_.push_back(info);
+u32 ForwardSceneRenderer::RegisterMeshResource(id::id_type geometry_content_id,
+                                                id::id_type albedo_texture_id,
+                                                id::id_type normal_texture_id,
+                                                id::id_type orm_texture_id,
+                                                id::id_type entity_id) {
+    // Create RenderMesh from content system asset. Caller may pass a
+    // distinct entity_id (StandardRenderPipeline::RegisterMeshEntity does
+    // this) so multiple ECS entities can share the same geometry asset
+    // without colliding in mesh_id_to_index_ (keyed by mesh.GetEntityId).
+    const id::id_type mesh_entity_id = (entity_id != id::invalid_id) ? entity_id : geometry_content_id;
+    RenderMesh* mesh = RenderMesh::CreateFromAsset(device_, geometry_content_id, mesh_entity_id);
+    if (!mesh) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] RegisterMeshResource: CreateFromAsset failed for id "
+                  << geometry_content_id << std::endl;
+        return (u32)-1;
+    }
+
+    // Create SceneDataMeshInfo
+    SceneDataMeshInfo info{};
+    info.mesh = mesh;
+    // meshEntityId is a content-system geometry ID, not the ECS entity ID.
+    // Editor-registered scene entities borrow this asset from the content
+    // system; the asset system releases it after the pipeline is gone.
+    info.meshEntityId = geometry_content_id;
+    info.ownsMeshContentResource = false;
+    info.name = "Imported_" + std::to_string(mesh_entity_id);
+
+    DescriptorSetDesc desc{};
+    desc.layout = material_set_layout_;
+    auto matSet = device_->CreateDescriptorSet(desc);
+    ResourceHandle albedo, normal, orm;
+    WriteMaterialTextures(matSet, albedo_texture_id, normal_texture_id, orm_texture_id, albedo, normal, orm);
+
+    u32 slot;
+    if (free_registered_mesh_slots_.empty()) {
+        slot = static_cast<u32>(mesh_infos_.size());
+        mesh_infos_.push_back(info);
+        material_ds_.push_back(matSet);
+        material_textures_.push_back(albedo);
+        material_textures_.push_back(normal);
+        material_textures_.push_back(orm);
+    } else {
+        slot = free_registered_mesh_slots_.back();
+        free_registered_mesh_slots_.pop_back();
+        mesh_infos_[slot] = info;
+        material_ds_[slot] = matSet;
+        material_textures_[slot * 3] = albedo;
+        material_textures_[slot * 3 + 1] = normal;
+        material_textures_[slot * 3 + 2] = orm;
+    }
     mesh_id_to_index_[mesh_entity_id] = slot;
 
     scene_loaded_ = true;
@@ -2277,6 +2399,7 @@ void ForwardSceneRenderer::UnregisterMeshResource(u32 slot_index) {
         mesh->Destroy(device_);
         delete mesh;
         mesh_infos_[slot_index].mesh = nullptr;
+        free_registered_mesh_slots_.push_back(slot_index);
     }
 
     if (slot_index < material_ds_.size() && material_ds_[slot_index] != handles::INVALID_DESCRIPTOR_SET) {
@@ -2556,13 +2679,34 @@ void ForwardSceneRenderer::RenderDynamicInstances(RHICommandBuffer* cmd,
     for (auto& [_, meshMap] : graph_groups)
         for (auto& [_, transforms] : meshMap)
             total += (u32)transforms.size();
+    // Padded span: every group occupies align8(count) slots (256B-aligned
+    // binding offsets, stride 96B → 8 instances = 768B). The span — not the
+    // raw total — is what must be capacity-checked, mapped and advanced:
+    // the GPU executes the whole frame's encodings AFTER later
+    // RenderDynamicInstances calls have rewritten the same buffer, so any
+    // group offset outside [firstInstance, firstInstance+span) gets
+    // clobbered before the shadow draws ever run (2026-11-27, ShadowDump +
+    // m00-encoding probe: shadow map filled with garbage-transformed
+    // geometry after the 256B-alignment fix).
+    u32 span = 0;
+    for (u32 t = 0; t < TechniqueCount; ++t)
+        for (auto& [_, transforms] : technique_groups[t])
+            span += u32((transforms.size() + 7u) & ~7ull);
+    for (auto& [_, meshMap] : graph_groups)
+        for (auto& [_, transforms] : meshMap)
+            span += u32((transforms.size() + 7u) & ~7ull);
     auto& instances = frame_instances_[frame_index % 3];
-    if (instances.used + u64(total) > instances.capacity) return;
-    const u32 firstInstance = instances.used;
+    // Metal：顶点缓冲绑定偏移须 256B 对齐。stride=96B → 每 8 实例=768B=3×256
+    // ✓——组起始实例索引与帧起始都向上取整到 8 的倍数（未对齐的绑定偏移在
+    // 真机校验层断言 "must be a multiple of 256 but was set to 672"，
+    // 2026-11-27 模拟器 GPU 捕获实测；未校验时静默错绑 = ShadowPass 读到
+    // 错误实例变换 → shadow map 空转 → 无影）。
+    const u32 firstInstance = instances.used; // each group already ends on an aligned boundary
+    if (u64(firstInstance) + span > instances.capacity) return;
     const u64 stride = sizeof(graphics::ForwardInstanceData);
-    void* buf = device_->MapBuffer(instances.buffer, firstInstance * stride, total * stride);
+    void* buf = device_->MapBuffer(instances.buffer, firstInstance * stride, u64(span) * stride);
     if (!buf) return;
-    instances.used += total;
+    instances.used = firstInstance + span;
 
     // Compute group offsets per technique
     struct GroupRange { u32 offset; u32 count; };
@@ -2571,24 +2715,56 @@ void ForwardSceneRenderer::RenderDynamicInstances(RHICommandBuffer* cmd,
     u32 off = 0;
     for (u32 t = 0; t < TechniqueCount; ++t) {
         for (auto& [meshIdx, instances] : technique_groups[t]) {
+            // 每组起始对齐到 8 的倍数（256B 对齐，见上）；组推进同样按
+            // align8(count)——保持写、绑、跨度三方一致
+            off = (off + 7u) & ~7u;
             all_ranges[t][meshIdx] = {firstInstance + off, (u32)instances.size()};
             for (u32 j = 0; j < instances.size(); j++) {
                 ((graphics::ForwardInstanceData*)buf)[off + j] = instances[j];
             }
-            off += (u32)instances.size();
+            off += u32((instances.size() + 7u) & ~7ull);
         }
     }
     for (auto& [hash, meshMap] : graph_groups) {
         for (auto& [meshIdx, instances] : meshMap) {
+            // 每组起始对齐到 8 的倍数（256B 对齐，见上）
+            off = (off + 7u) & ~7u;
             graph_ranges[hash][meshIdx] = {firstInstance + off, (u32)instances.size()};
             for (u32 j = 0; j < instances.size(); j++) {
                 ((graphics::ForwardInstanceData*)buf)[off + j] = instances[j];
             }
-            off += (u32)instances.size();
+            off += u32((instances.size() + 7u) & ~7ull);
         }
     }
     device_->UnmapBuffer(instances.buffer);
 
+#if defined(__APPLE__)
+    // TEMP DIAG (2026-11-27 iOS): per-group dump for the first few
+    // RenderDynamicInstances calls (shadow c0/c1 vs GBuffer/forward), to
+    // compare what each pass actually draws.
+    static bool instDumpArmed = std::getenv("PRIMAL_IOS_SHADOW_DUMP") != nullptr;
+    static int instDumpCalls = 0;
+    if (instDumpArmed && instDumpCalls < 6) {
+        ++instDumpCalls;
+        PRIMAL_LOG_STREAM(Info, "Render") << "[InstDump] call#" << instDumpCalls
+            << " shadow=" << shadow_pass << " forward=" << forward_pass
+            << " firstInstance=" << firstInstance << " total=" << total << std::endl;
+        for (u32 t = 0; t < TechniqueCount; ++t) {
+            for (auto& [meshIdx, r] : all_ranges[t]) {
+                const auto& inst = technique_groups[t][meshIdx][0].transform;
+                auto& mi = mesh_infos_[meshIdx];
+                const bool vbOk = mi.mesh && mi.mesh->GetVertexBuffer() != rhi::handles::INVALID_RESOURCE;
+                PRIMAL_LOG_STREAM(Info, "Render") << "  t=" << t << " mesh=" << meshIdx
+                    << " name=" << (mi.name.empty() ? "?" : mi.name.c_str())
+                    << " vb=" << (vbOk ? "ok" : "INVALID")
+                    << " off=" << r.offset << " cnt=" << r.count
+                    << " tx=(" << inst.columns[3][0] << "," << inst.columns[3][1] << "," << inst.columns[3][2] << ")" << std::endl;
+            }
+        }
+    }
+
+
+#endif
     // Select layout based on pass type
     auto layout = shadow_pass ? shadow_layout_ : gbuffer_layout_;
 
@@ -2618,15 +2794,11 @@ void ForwardSceneRenderer::RenderDynamicInstances(RHICommandBuffer* cmd,
             // T4.6.5 part 15.2: instance buffer bound via SSBO descriptor at binding 2
             // on Vulkan; Metal still uses BindVertexBuffers(3, 1, ...) at vertex stage.
             u64 inst_offset = range.offset * sizeof(graphics::ForwardInstanceData);
-#ifdef __EMSCRIPTEN__
-            // WASM uses standard vertex attributes (slot 0) + instance-rate
-            // attributes (slot 1). Metal keeps the legacy slot-20/3 vertex-pull.
-            cmd->BindVertexBuffers(1, 1, &instances.buffer, &inst_offset);
-#else
-            if (device_->GetPlatform() != RHIPlatform::Vulkan) {
+            if (device_->GetPlatform() == RHIPlatform::Dawn) {
+                cmd->BindVertexBuffers(1, 1, &instances.buffer, &inst_offset);
+            } else if (device_->GetPlatform() == RHIPlatform::Metal) {
                 cmd->BindVertexBuffers(3, 1, &instances.buffer, &inst_offset);
             }
-#endif
             auto matSet = (meshIdx < material_ds_.size()) ? material_ds_[meshIdx] : material_ds_[0];
             // VT M2:材质为 VT 且非 shadow/forward 桶 → 覆盖管线/set1(布局随管线)
             const bool meshVT = !shadow_pass && !forward_pass &&
@@ -2650,17 +2822,10 @@ void ForwardSceneRenderer::RenderDynamicInstances(RHICommandBuffer* cmd,
             pc.transform = MatrixIdentity();
             pc.use_instances = 1;
             cmd->PushConstants(layout, ShaderStage::Vertex, 0, sizeof(PCGPushConsts), &pc);
-#ifdef __EMSCRIPTEN__
-            mesh_infos_[meshIdx].mesh->Draw(cmd, range.count, 0, 0);
-#else
-            if (device_->GetPlatform() == RHIPlatform::Vulkan) {
-                // Vulkan:管线顶点输入在 binding 0(单 interleaved VB);
-                // 实例经 set0 binding2 SSBO,gl_InstanceIndex 需绝对偏移
-                mesh_infos_[meshIdx].mesh->Draw(cmd, range.count, range.offset, 0);
-            } else {
-                mesh_infos_[meshIdx].mesh->Draw(cmd, range.count, 0, 20);
-            }
-#endif
+            const auto platform = device_->GetPlatform();
+            const auto firstInstance = platform == RHIPlatform::Vulkan || platform == RHIPlatform::D3D12
+                ? range.offset : 0;
+            mesh_infos_[meshIdx].mesh->Draw(cmd, range.count, firstInstance, platform == RHIPlatform::Metal ? 20 : 0);
         }
     }
 
@@ -2725,15 +2890,52 @@ math::m4x4 ForwardSceneRenderer::ComputeCascadeVP(math::v3 lightDir, math::v3 ca
 // Streaming Mesh Pass (Phase 9.3b Task 12)
 // ============================================================================
 
+DescriptorSetHandle ForwardSceneRenderer::CreateStreamingMaterial(ResourceHandle albedo) {
+    DescriptorSetDesc desc{};
+    desc.layout = material_set_layout_;
+    auto set = device_->CreateDescriptorSet(desc);
+    if (set != handles::INVALID_DESCRIPTOR_SET) {
+        DescData bindings[] = {
+            {0, DescriptorType::SampledImage, albedo},
+            {1, DescriptorType::SampledImage, flat_normal_texture_},
+            {2, DescriptorType::SampledImage, white_texture_},
+            {3, DescriptorType::Sampler, static_cast<ResourceHandle>(default_sampler_)},
+        };
+        UpdateDesc(device_, set, bindings, 4);
+    }
+    return set;
+}
+
+void ForwardSceneRenderer::DrawPublishedStreams(RHICommandBuffer* cmd, bool shadows) {
+    if (!render_scene_ || device_->GetPlatform() != RHIPlatform::Metal) return;
+    const auto pipeline = shadows ? streaming_shadow_pipeline_ : streaming_pipeline_;
+    if (pipeline == handles::INVALID_PIPELINE) return;
+    bool bound = false;
+    render_scene_->ForEachStreamingMesh([&](const StreamingMeshRecord& record) {
+        if (record.slot != PublishedStreamingMesh::slot || record.tombstoned || !record.visible) return;
+        const auto& mesh = *static_cast<const PublishedStreamingMesh*>(record.mesh);
+        if (!bound) { cmd->BindGraphicsPipeline(pipeline); bound = true; }
+        ResourceHandle streams[] = {mesh.positions, mesh.elements, mesh.indices};
+        u64 offsets[3]{};
+        cmd->BindVertexBuffers(20, 3, streams, offsets);
+        for (const auto& section : mesh.sections) {
+            if (!shadows) {
+                const bool textured = section.material != handles::INVALID_DESCRIPTOR_SET;
+                auto set = textured ? section.material : streaming_material_ds_;
+                cmd->BindDescriptorSets(PipelineBindPoint::Graphics, gbuffer_layout_, 1, 1, &set, 0, nullptr);
+                PCGPushConsts pc{};
+                pc.transform = MatrixIdentity();
+                pc._pad[0] = textured ? 2 : 1;
+                cmd->PushConstants(gbuffer_layout_, ShaderStage::Vertex, 0, sizeof(pc), &pc);
+            }
+            cmd->Draw(section.index_count, section.first_index);
+        }
+    });
+}
+
 void ForwardSceneRenderer::RenderStreamingMeshes(RHICommandBuffer* cmd, u32 frame_index) {
     if (!render_scene_) return;
-#ifdef __EMSCRIPTEN__
-    // StreamingMesh binds positions/elements/indices at slots 20/21/22 with
-    // DrawIndirect — separate WASM port needed (slot-20 vertex pull won't work
-    // on Dawn). WFC demo uses RegisterMeshEntity path, not StreamingMesh, so
-    // skip on WASM until a separate port lands.
-    return;
-#endif
+    if (device_->GetPlatform() == RHIPlatform::Dawn) return;
     if (streaming_pipeline_ == handles::INVALID_PIPELINE) return;
     if (streaming_material_ds_ == handles::INVALID_DESCRIPTOR_SET) return;
 
@@ -2842,9 +3044,268 @@ void ForwardSceneRenderer::RenderStreamingMeshes(RHICommandBuffer* cmd, u32 fram
     cmd->EndRenderPass();
 }
 
+void ForwardSceneRenderer::RenderOceanMesh(RHICommandBuffer* cmd, u32 frame_index) {
+    if (!ocean_mesh_ || !ocean_mesh_->IsInitialized() ||
+        !ocean_mesh_->HasPublishedFrame(frame_index) || ocean_mesh_->IndexCount() == 0) return;
+    DrawWaterSurfaceMesh(cmd, frame_index, ocean_mesh_->VertexBuffer(frame_index),
+                         ocean_mesh_->IndexBuffer(frame_index),
+                         ocean_mesh_->IndexCount(), false);
+}
+
+void ForwardSceneRenderer::RenderLiquidMesh(RHICommandBuffer* cmd, u32 frame_index) {
+    if (!liquid_mesh_ || !liquid_mesh_->IsInitialized() ||
+        !liquid_mesh_->HasPublishedFrame(frame_index)) return;
+    DrawWaterSurfaceMesh(cmd, frame_index, liquid_mesh_->VertexBuffer(frame_index),
+                         liquid_mesh_->IndexBuffer(frame_index),
+                         liquid_mesh_->IndexCount(frame_index), true);
+}
+
+void ForwardSceneRenderer::DrawWaterSurfaceMesh(RHICommandBuffer* cmd,
+                                                 u32 frame_index,
+                                                 ResourceHandle vertex,
+                                                 ResourceHandle index,
+                                                 u32 index_count,
+                                                 bool liquid_surface) {
+    if (!cmd || vertex == handles::INVALID_RESOURCE ||
+        index == handles::INVALID_RESOURCE || index_count == 0) return;
+    const auto pipeline = liquid_surface ? forward_liquid_pipeline_ : forward_water_pipeline_;
+    if (pipeline == handles::INVALID_PIPELINE) return;
+
+    cmd->BindGraphicsPipeline(pipeline);
+    if (device_->GetPlatform() == RHIPlatform::D3D12) {
+        const auto& instances = frame_instances_[frame_index % 3];
+        if (instances.buffer != handles::INVALID_RESOURCE) {
+            DescData instanceBinding{2, DescriptorType::StorageBuffer, instances.buffer};
+            UpdateDesc(device_, global_ds_[frame_index % 3], &instanceBinding, 1);
+        }
+    }
+    const DescriptorSetHandle globalSets[] = {global_ds_[frame_index % 3]};
+    cmd->BindDescriptorSets(PipelineBindPoint::Graphics, gbuffer_layout_, 0, 1, globalSets, 0, nullptr);
+    const DescriptorSetHandle materialSets[] = {streaming_material_ds_};
+    cmd->BindDescriptorSets(PipelineBindPoint::Graphics, gbuffer_layout_, 1, 1, materialSets, 0, nullptr);
+    PCGPushConsts pc{};
+    pc.transform = MatrixIdentity();
+    pc.use_instances = 0;
+    pc._pad[0] = liquid_surface ? (fluid_preview_studio_ ? 3u : 1u) : 0u;
+    cmd->PushConstants(gbuffer_layout_, ShaderStage::Vertex, 0, sizeof(PCGPushConsts), &pc);
+
+    const u64 offset = 0;
+    if (device_->GetPlatform() == RHIPlatform::Metal) {
+        const auto& instances = frame_instances_[frame_index % 3];
+        cmd->BindVertexBuffers(3, 1, &instances.buffer, &offset);
+    }
+    const u32 vertexSlot = device_->GetPlatform() == RHIPlatform::Metal ? 20u : 0u;
+    cmd->BindVertexBuffers(vertexSlot, 1, &vertex, &offset);
+    cmd->BindIndexBuffer(index, DataFormat::R32_UInt, 0);
+    cmd->DrawIndexed(index_count, 0, 0, 1, 0);
+}
+
+bool ForwardSceneRenderer::HasOceanMesh() const {
+    return ocean_mesh_ && ocean_mesh_->IsInitialized();
+}
+
+bool ForwardSceneRenderer::HasLiquidMesh() const {
+    return liquid_mesh_ && liquid_mesh_->IsInitialized();
+}
+
+double ForwardSceneRenderer::OceanSeconds(u32 frame_index) const {
+    return HasOceanMesh() && ocean_mesh_->HasPublishedFrame(frame_index)
+        ? ocean_mesh_->PublishedSeconds(frame_index) : 0.0;
+}
+
+void ForwardSceneRenderer::RenderOceanToTarget(RHICommandBuffer* cmd,
+                                                ResourceHandle colorTarget,
+                                                ResourceHandle depthTarget,
+                                                u32 frame_index,
+                                                const math::m4x4& view_matrix,
+                                                const math::m4x4& proj_matrix,
+                                                const math::v3& camera_position,
+                                                double seconds,
+                                                u32 width, u32 height) {
+    if (!initialized_ || !cmd || colorTarget == handles::INVALID_RESOURCE ||
+        depthTarget == handles::INVALID_RESOURCE ||
+        (!HasOceanMesh() && !HasLiquidMesh()) ||
+        width == 0 || height == 0) return;
+
+    const u32 idx = frame_index % 3;
+    auto& instances = frame_instances_[idx];
+    // ForwardWater's shared descriptor layout includes binding 2 even when
+    // use_instances is zero. Keep a valid one-entry buffer for player frames
+    // that do not execute ForwardSceneRenderer::Render first.
+    if (instances.buffer == handles::INVALID_RESOURCE) {
+        BufferDesc bd{};
+        bd.size = sizeof(graphics::ForwardInstanceData);
+        bd.type = BufferType::Vertex;
+        bd.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
+        bd.memoryUsage = GPUMemoryUsage::Dynamic;
+        instances.buffer = device_->CreateBuffer(bd);
+        if (instances.buffer == handles::INVALID_RESOURCE) return;
+        instances.capacity = 1;
+    }
+
+    ViewData vd{};
+    // Vulkan framebuffer rows run opposite to the Metal reference convention
+    // used by the shared camera matrices. This is a surface-local projection
+    // conversion: keep the ordinary Vulkan camera/RHI path and all other
+    // draws untouched, while placing OceanSurface in the same screen-space
+    // rows as the deferred scene it is depth-tested against.
+    math::m4x4 surfaceProjection = proj_matrix;
+    if (device_->GetPlatform() == RHIPlatform::Vulkan) {
+        for (u32 column = 0; column < 4; ++column)
+            math::set_elem(surfaceProjection, column, 1,
+                           -math::elem(surfaceProjection, column, 1));
+    }
+    vd.viewProjection = surfaceProjection * view_matrix;
+    vd.invViewProjection = Inverse(vd.viewProjection);
+    vd.previousViewProjection = vd.viewProjection;
+    if (auto* mapped = static_cast<ViewData*>(device_->MapBuffer(view_cb_[idx]))) {
+        *mapped = vd;
+        device_->UnmapBuffer(view_cb_[idx]);
+    }
+
+    SceneData sd{};
+    sd.model = MatrixIdentity();
+    sd.previousModel = MatrixIdentity();
+    sd.lightPos = {0.35f, 0.82f, 0.45f, 0.0f};
+    sd.lightColor = light_color_;
+    sd.time = static_cast<float>(seconds);
+    sd.viewPos = {camera_position.x, camera_position.y, camera_position.z, 1.0f};
+    sd.shadowMatrix0 = MatrixIdentity();
+    sd.shadowMatrix1 = MatrixIdentity();
+    sd.shadowMatrix2 = MatrixIdentity();
+    sd.shadowMatrix3 = MatrixIdentity();
+    sd.ambientLight = ambient_light_;
+    if (auto* mapped = static_cast<SceneData*>(device_->MapBuffer(scene_cb_[idx]))) {
+        *mapped = sd;
+        device_->UnmapBuffer(scene_cb_[idx]);
+    }
+    DescData globals[] = {
+        {0, DescriptorType::UniformBuffer, view_cb_[idx]},
+        {1, DescriptorType::UniformBuffer, scene_cb_[idx]},
+        {2, DescriptorType::StorageBuffer, instances.buffer},
+    };
+    UpdateDesc(device_, global_ds_[idx], globals, device_->GetPlatform() == RHIPlatform::Metal ? 2u : 3u);
+
+    RenderPassDesc rp{};
+    rp.colorAttachments.resize(1);
+    rp.colorAttachments[0].texture = colorTarget;
+    rp.colorAttachments[0].loadOp = LoadAction::Load;
+    rp.colorAttachments[0].storeOp = StoreAction::Store;
+    rp.depthAttachment.texture = depthTarget;
+    rp.depthAttachment.loadOp = LoadAction::Load;
+    rp.depthAttachment.storeOp = StoreAction::Store;
+    cmd->BeginRenderPass(rp);
+    cmd->SetViewport({{0, 0}, {static_cast<float>(width), static_cast<float>(height)}, 0, 1});
+    cmd->SetScissor({{0, 0}, {width, height}});
+    RenderOceanMesh(cmd, idx);
+    RenderLiquidMesh(cmd, idx);
+    cmd->EndRenderPass();
+}
+
 // ============================================================================
 // Main Render Method
 // ============================================================================
+
+PipelineHandle ForwardSceneRenderer::CreateFullscreenPipeline(ShaderHandle fragment, PipelineLayoutHandle layout, DataFormat format) {
+    GraphicsPipelineDesc desc{};
+    desc.layout = layout;
+    desc.vertexShader = blit_vs_;
+    desc.pixelShader = fragment;
+    desc.renderTargetFormats[0] = format;
+    desc.renderTargetCount = 1;
+    desc.depthStencilFormat = DataFormat::Unknown;
+    desc.enableDepthTest = false;
+    desc.enableDepthWrite = false;
+    desc.cullMode = CullMode::None;
+    desc.vertexAttributes.clear();
+    desc.vertexBindings.clear();
+    return device_->CreateGraphicsPipeline(desc);
+}
+
+bool ForwardSceneRenderer::PrepareDeferredLayout() {
+    if (multi_light_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
+        auto depth = device_->GetPlatform() == RHIPlatform::Dawn
+            ? DescriptorType::SampledDepthImage : DescriptorType::SampledImage;
+        DescriptorSetLayoutBinding bindings[] = {
+            {0, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel},
+            {1, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel},
+            {2, DescriptorType::SampledImage, 1, ShaderStage::Pixel},
+            {3, DescriptorType::SampledImage, 1, ShaderStage::Pixel},
+            {4, DescriptorType::SampledImage, 1, ShaderStage::Pixel},
+            {5, depth, 1, ShaderStage::Pixel}, {6, depth, 1, ShaderStage::Pixel},
+            {13, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel},
+        };
+        multi_light_set_layout_ = device_->CreateDescriptorSetLayout({8, bindings});
+        if (multi_light_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return false;
+    }
+    if (multi_light_layout_ == handles::INVALID_PIPELINE_LAYOUT) {
+        multi_light_layout_ = device_->CreatePipelineLayout({1, &multi_light_set_layout_});
+        if (multi_light_layout_ == handles::INVALID_PIPELINE_LAYOUT) return false;
+    }
+    DescriptorSetDesc desc{};
+    desc.layout = multi_light_set_layout_;
+    for (auto& set : multi_light_sets_) {
+        if (set == handles::INVALID_DESCRIPTOR_SET) set = device_->CreateDescriptorSet(desc);
+        if (set == handles::INVALID_DESCRIPTOR_SET) return false;
+    }
+    return true;
+}
+
+ShaderHandle ForwardSceneRenderer::LoadBuiltinFragment(const char* sourceName, const char* entry, const char* wgslModule) {
+    if (device_->GetPlatform() == RHIPlatform::Dawn) {
+        auto source = LoadSceneWGSL(wgslModule);
+        if (source.empty()) return handles::INVALID_SHADER;
+        return device_->CreateShader(source.data(), source.size(), ShaderStage::Pixel, entry);
+    }
+    auto source = LoadShaderSource(sourceName, device_->GetPlatform(), ShaderStage::Pixel);
+    if (source.empty()) return handles::INVALID_SHADER;
+    return device_->CreateShader(source.data(), source.size(), ShaderStage::Pixel, entry);
+}
+
+bool ForwardSceneRenderer::SetBuiltinPipeline(BuiltinScenePipeline preset) {
+    const auto id = static_cast<unsigned>(preset);
+    if (!initialized_ || id >= std::size(presets_)) return false;
+    if (preset == BuiltinScenePipeline::Forward) {
+        active_preset_ = preset;
+        return true;
+    }
+    auto prepare = [this](PresetResources& resource, const char* source, const char* entry, const char* wgsl,
+                          PipelineLayoutHandle layout, DataFormat format) {
+        if (resource.pipeline != handles::INVALID_PIPELINE) return true;
+        if (resource.fragment == handles::INVALID_SHADER) resource.fragment = LoadBuiltinFragment(source, entry, wgsl);
+        if (resource.fragment == handles::INVALID_SHADER) return false;
+        resource.pipeline = CreateFullscreenPipeline(resource.fragment, layout, format);
+        return resource.pipeline != handles::INVALID_PIPELINE;
+    };
+
+    if (preset == BuiltinScenePipeline::DynamicGI) {
+        if (device_->GetPlatform() != RHIPlatform::Metal ||
+            !prepare(presets_[id], "DeferredLighting", "fragmentBlitSSGI", nullptr, blit_layout_, blit_target_format_))
+            return false;
+    } else {
+        // Each illustration pipeline uses the same HDR lighting inputs and its own final PSO.
+        if (shadow_pipeline_ == handles::INVALID_PIPELINE || !PrepareDeferredLayout()) return false;
+        const char* source = device_->GetPlatform() == RHIPlatform::Vulkan ? "DeferredMultiLightArray" : "DeferredMultiLight";
+        if (!prepare(multi_light_, source, "DeferredMultiLight", "ForwardScene/DeferredMultiLight",
+                     multi_light_layout_, DataFormat::RGBA16_Float)) return false;
+        const char* display = nullptr;
+        switch (preset) {
+            case BuiltinScenePipeline::DeferredShadowMultiLight: display = "DisplayHDR"; break;
+            case BuiltinScenePipeline::Monochrome: display = "Monochrome"; break;
+            case BuiltinScenePipeline::Comic: display = "Comic"; break;
+            case BuiltinScenePipeline::Anime: display = "Anime"; break;
+            default: return false;
+        }
+        if (!prepare(presets_[id], display, display, "ForwardScene/Illustration", blit_layout_, blit_target_format_))
+            return false;
+    }
+    active_preset_ = preset;
+    return true;
+}
+
+bool ForwardSceneRenderer::SetScreenSpaceGIEnabled(bool enabled) {
+    return SetBuiltinPipeline(enabled ? BuiltinScenePipeline::DynamicGI : BuiltinScenePipeline::Forward);
+}
 
 void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
                                     const math::m4x4& view_matrix,
@@ -2853,20 +3314,62 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
                                     ResourceHandle backbuffer,
                                     u32 frame_index,
                                     DataFormat backbuffer_format) {
-    if (!initialized_ || !scene_loaded_) return;
+    if (!initialized_) return;
+    if (!scene_loaded_) {
+        bool hasStream = false;
+        if (render_scene_) render_scene_->ForEachStreamingMesh([&](const StreamingMeshRecord& sm) {
+            if (!sm.tombstoned && sm.visible) hasStream = true;
+        });
+        if (!hasStream && !HasOceanMesh() && !HasLiquidMesh()) return;
+    }
 
     u32 idx = frame_index % 3;
+
+    // TEMP DIAG (2026-11-27 iOS): one-shot shadow map dump. Set
+    // PRIMAL_IOS_SHADOW_DUMP=1 in the launch env; at the 32nd Render call
+    // (past warm-up; frame_index here is the triple-buffer slot 0/1/2, not a
+    // global counter) both cascade maps are read back to $TMPDIR.
+    static bool shadowDumpDone = false;
+    static u32 shadowDumpCall = 0;
+    if (!shadowDumpDone && std::getenv("PRIMAL_IOS_SHADOW_DUMP") && ++shadowDumpCall >= 32) {
+        shadowDumpDone = true;
+        const char* tmpDir = std::getenv("TMPDIR");
+        std::string dir = (tmpDir && *tmpDir) ? tmpDir : "/tmp";
+        if (dir.back() != '/') dir += '/';
+        PRIMAL_LOG_STREAM(Info, "Render") << "[ShadowDump] dumping cascades to " << dir << std::endl;
+        // TEMP DIAG (shadow layer-④): texture handle identity — if the gbuffer
+        // depth texture aliases a shadow map handle, the gbuffer pass (which
+        // runs AFTER the shadow pass) overwrites it with camera-view depth.
+        for (int c = 0; c < 2; ++c) {
+            PRIMAL_LOG_STREAM(Info, "Render") << "[TexID] shadow_map_[" << c << "] handle="
+                      << (u32)shadow_map_[c] << std::endl;
+        }
+        PRIMAL_LOG_STREAM(Info, "Render") << "[TexID] gbuffer_depth_[idx] handle="
+                  << (u32)gbuffer_depth_[idx] << std::endl;
+        DumpDepthTextureImmediate(device_, shadow_map_[0], 2048, 2048, dir + "shadowdump_c0.bin");
+        DumpDepthTextureImmediate(device_, shadow_map_[1], 2048, 2048, dir + "shadowdump_c1.bin");
+        PRIMAL_LOG_STREAM(Info, "Render") << "[ShadowDump] done" << std::endl;
+    }
 
     auto& instances = frame_instances_[idx];
     instances.used = 0;
     const u64 proxyCount = render_scene_ ? render_scene_->GetProxies().size() : 0;
     // Both shadow cascades, opaque and transparent each visit at most all proxies.
-    const u64 capacity = std::max<u64>(1, 4 * proxyCount);
+    // 32×（原 16×）：Metal 实例绑定偏移须 256B 对齐 → 每组槽位按 8 对齐
+    // （stride 96B，8 实例=768B=3×256），每组实际占用的槽位数是
+    // align8(count) 而非 count——每帧 3 次 RenderDynamicInstances 调用
+    // （shadow c0/c1 + GBuffer），单次跨度可达 proxyCount + 8×组数 ≈
+    // 9×proxyCount，3 次合计 27×proxyCount ≤ 32×。
+    // ⚠️ 跨度记账必须与组偏移一致：2026-11-27 曾按 total_padded（未含组
+    // 对齐填充）记账，同帧 c1/gb 调用把 shadow 调用绑定偏移处的实例数据
+    // 覆盖成垃圾变换（GPU 整帧编码后才执行）→ shadow map 画面=巨型野
+    // 平面、其余实体错位/消失（桌面 ShadowDump+m00 深度编码探针实锤）。
+    const u64 capacity = std::max<u64>(1, 32 * proxyCount);
     if (capacity > instances.capacity) {
         BufferDesc desc{};
         desc.size = capacity * sizeof(graphics::ForwardInstanceData);
         desc.type = BufferType::Vertex;
-        if (device_->GetPlatform() == RHIPlatform::Vulkan)
+        if (device_->GetPlatform() == RHIPlatform::Vulkan || device_->GetPlatform() == RHIPlatform::D3D12)
             desc.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
         desc.memoryUsage = GPUMemoryUsage::Dynamic;
         const auto replacement = device_->CreateBuffer(desc);
@@ -2883,20 +3386,18 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
     // (e.g., headless creates RGBA16F, editor's MTKView backbuffer is BGRA8).
     if (backbuffer_format != blit_target_format_) {
         blit_target_format_ = backbuffer_format;
-        GraphicsPipelineDesc desc{};
-        desc.layout = blit_layout_;
-        desc.vertexShader = blit_vs_;
-        desc.pixelShader = blit_ps_;
-        desc.renderTargetFormats[0] = backbuffer_format;
-        desc.renderTargetCount = 1;
-        desc.depthStencilFormat = DataFormat::Unknown;
-        desc.enableDepthTest = false;
-        desc.enableDepthWrite = false;
-        desc.cullMode = CullMode::None;
-        desc.vertexAttributes.clear();
-        desc.vertexBindings.clear();
-        blit_pipeline_ = device_->CreateGraphicsPipeline(desc);
+        if (blit_pipeline_ != handles::INVALID_PIPELINE) device_->DestroyPipeline(blit_pipeline_);
+        blit_pipeline_ = CreateFullscreenPipeline(blit_ps_, blit_layout_, blit_target_format_);
+        for (unsigned i = 1; i < std::size(presets_); ++i) {
+            auto& pipe = presets_[i].pipeline;
+            if (pipe != handles::INVALID_PIPELINE) device_->DestroyPipeline(pipe);
+            pipe = handles::INVALID_PIPELINE;
+        }
+        if (!SetBuiltinPipeline(active_preset_)) active_preset_ = BuiltinScenePipeline::Forward;
     }
+
+    const bool screenSpaceGI = active_preset_ == BuiltinScenePipeline::DynamicGI;
+    const bool multiLight = active_preset_ != BuiltinScenePipeline::Forward && !screenSpaceGI;
 
     // Debug: first frame only
     static bool first_frame = true;
@@ -2946,9 +3447,108 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
     }
 
     math::v3 lightDir = Normalize(math::v3{-lightPos.x, -lightPos.y, -lightPos.z});
-    ComputeCascadeVP(lightDir, camera_position, 30.0f, 2048, 0, 0.1f, 1000.0f);
-    ComputeCascadeVP(lightDir, camera_position, 500.0f, 2048, 1, 0.1f, 5000.0f);
+    // 2026-11-27 shadow ortho fit: hardcoded 30m/500m extents + 0.1..1000/5000
+    // near/far overscan a ~1.5m scan scene by 20-300× — occluders shrank to
+    // ~7 texels / sub-texel footprint and per-meter depth deltas collapsed to
+    // 0.0002 of range (exactly the sampling bias) → sun shadows mathematically
+    // invisible on device (ShadowDump depth readback, 2026-11-27). Fit
+    // cascade 0's box to the scene's light-space AABB instead; cascade 1 =
+    // 3× extent (future CSM split). Light basis mirrors ComputeCascadeVP
+    // (lightEye = -lightDir*200, target origin, up {0,1,0}).
+    float c0Extent = 30.0f, c0Near = 0.1f, c0Far = 1000.0f;
+    if (render_scene_) {
+        math::v3 up{0.0f, 1.0f, 0.0f};
+        if (std::abs(lightDir.y) > 0.9f) up = math::v3{1.0f, 0.0f, 0.0f};
+        const math::v3 f = lightDir;
+        const math::v3 r = Normalize(Cross(f, up));
+        const math::v3 u = Cross(r, f);
+        math::v3 bmin{1e30f, 1e30f, 1e30f}, bmax{-1e30f, -1e30f, -1e30f};
+        u32 validProxies = 0;
+        auto includeBounds = [&](const math::v3& lo, const math::v3& hi) {
+            ++validProxies;
+            for (int cx = 0; cx < 2; ++cx)
+            for (int cy = 0; cy < 2; ++cy)
+            for (int cz = 0; cz < 2; ++cz) {
+                const math::v3 c{cx ? hi.x : lo.x,
+                                 cy ? hi.y : lo.y,
+                                 cz ? hi.z : lo.z};
+                const float du = Dot(c, r), dv = Dot(c, u), dt = Dot(c, f);
+                bmin.x = std::min(bmin.x, du); bmax.x = std::max(bmax.x, du);
+                bmin.y = std::min(bmin.y, dv); bmax.y = std::max(bmax.y, dv);
+                bmin.z = std::min(bmin.z, dt); bmax.z = std::max(bmax.z, dt);
+            }
+        };
+        for (const auto& p : render_scene_->GetProxies())
+            if (p.worldAABB.IsValid()) includeBounds(p.worldAABB.min, p.worldAABB.max);
+        render_scene_->ForEachStreamingMesh([&](const StreamingMeshRecord& sm) {
+            if (sm.slot == PublishedStreamingMesh::slot && sm.visible && !sm.tombstoned)
+                includeBounds(sm.bounds_min, sm.bounds_max);
+        });
+        if (validProxies > 0) {
+            c0Extent = std::max({1.0f, bmax.x, -bmin.x, bmax.y, -bmin.y}) * 1.15f + 0.25f;
+            // Forward distance from lightEye: t = Dot(c, f) + 200 (lightEye is
+            // at -lightDir*200). Pad 1m both sides.
+            c0Near = std::max(0.5f, 200.0f + bmin.z - 1.0f);
+            c0Far  = 200.0f + bmax.z + 1.0f;
+            PRIMAL_LOG_STREAM(Info, "Render") << "[ShadowFit] extent=" << c0Extent
+                      << " near=" << c0Near << " far=" << c0Far
+                      << " (proxies=" << validProxies << ")" << std::endl;
+        }
+    }
+#if defined(__APPLE__)
+    // TEMP DIAG (PRIMAL_IOS_SHADOW_DUMP): read back the GPU instance buffer's
+    // first slices — distinguishes CPU-side write offsets vs GPU-side binds.
+    // Fires at the dump frame (frame 31's writes are visible; frame 1 was
+    // pre-write zeros) and once at first Render for reference.
+    if (std::getenv("PRIMAL_IOS_SHADOW_DUMP")) {
+        static bool instBufLogged = false;
+        const bool atDump = shadowDumpDone;
+        if (!instBufLogged || atDump) {
+            instBufLogged = true;
+            auto& fb = frame_instances_[idx];
+            if (fb.buffer != handles::INVALID_RESOURCE) {
+                if (void* m = device_->MapBuffer(fb.buffer, 0, 96 * sizeof(graphics::ForwardInstanceData))) {
+                    auto* inst = static_cast<const graphics::ForwardInstanceData*>(m);
+                    // At this point used has already been reset for the current frame — use the fixed 96
+                    for (u32 i = 0; i < 96; i += 8) {
+                        const auto& t = inst[i].transform;
+                        PRIMAL_LOG_STREAM(Info, "Render") << "[InstBuf" << (atDump ? "@dump" : "@f1") << "] slice " << i
+                                  << " tx=(" << t.columns[3][0] << "," << t.columns[3][1] << "," << t.columns[3][2]
+                                  << ") m00=" << t.columns[0][0] << " m11=" << t.columns[1][1]
+                                  << " m22=" << t.columns[2][2] << std::endl;
+                    }
+                    device_->UnmapBuffer(fb.buffer);
+                } else {
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[InstBuf] MapBuffer FAILED (private storage?)" << std::endl;
+                }
+            }
+        }
+    }
 
+#endif
+    ComputeCascadeVP(lightDir, camera_position, c0Extent, 2048, 0, c0Near, c0Far);
+    ComputeCascadeVP(lightDir, camera_position, c0Extent * 3.0f, 2048, 1,
+                     std::max(0.5f, c0Near - 2.0f), c0Far + 2.0f);
+
+#if defined(__APPLE__)
+    // TEMP DIAG (PRIMAL_SHADOW_VP_SHIFT): translate the world by (N,0,0)
+    // before projection. Distinctive write-path probe: if the dumped shadow
+    // map shifts by the probe-predicted amount, the GPU consumed this exact
+    // matrix; if the image does not move, the write side is reading a stale
+    // or different VP (2026-11-27 layer-④ adjudication).
+    if (const char* sh = std::getenv("PRIMAL_SHADOW_VP_SHIFT")) {
+        const float shx = std::atof(sh);
+        if (shx != 0.0f) {
+            math::m4x4 T = MatrixIdentity();
+            T.columns[3][0] = shx;
+            cached_shadow_vp_[0] = cached_shadow_vp_[0] * T;
+            cached_shadow_vp_[1] = cached_shadow_vp_[1] * T;
+            PRIMAL_LOG_STREAM(Info, "Render") << "[VPShift] world x += " << shx << std::endl;
+        }
+    }
+
+
+#endif
     // Update ViewData CB
     {
         ViewData vd{};
@@ -2971,6 +3571,12 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         sd.shadowMatrix0 = cached_shadow_vp_[0];
         sd.shadowMatrix1 = cached_shadow_vp_[1];
         sd.shadowParams = {0.0f, 50.0f, 0.0f, 0.0f};
+        // NDC-to-image Y for world reconstruction and shadow projection in the dedicated pass.
+        if (multiLight) sd.shadowParams.w = device_->GetPlatform() == RHIPlatform::Vulkan ? 1.0f : -1.0f;
+        // TEMP DIAG: shadowParams.z = diag mode (PRIMAL_IOS_SHADOW_DIAG):
+        // 1=binary shadow mask, 2=raw sampled map depth, 3=raw reprojection z.
+        if (const char* diag = std::getenv("PRIMAL_IOS_SHADOW_DIAG"))
+            sd.shadowParams.z = float(std::atoi(diag));
         sd.ambientLight = ambient_light_;
         auto* mapped = static_cast<SceneData*>(device_->MapBuffer(scene_cb_[idx]));
         if (mapped) { *mapped = sd; device_->UnmapBuffer(scene_cb_[idx]); }
@@ -2988,7 +3594,7 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
     // T4.6.5 part 15.2: Vulkan wires instances.buffer as SSBO at binding 2 of
     // global_ds_. Metal path uses BindVertexBuffers(3, 1, ...) at vertex stage —
     // see RenderDynamicInstances (cpp:1621) — which has no equivalent on Vulkan.
-    if (device_->GetPlatform() == RHIPlatform::Vulkan &&
+    if ((device_->GetPlatform() == RHIPlatform::Vulkan || device_->GetPlatform() == RHIPlatform::D3D12) &&
         instances.buffer != handles::INVALID_RESOURCE) {
         DescData instParam = {2, DescriptorType::StorageBuffer, instances.buffer};
         UpdateDesc(device_, global_ds_[idx], &instParam, 1);
@@ -3026,28 +3632,20 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
                     }
                 }
             }
-            device_->UnmapBuffer(light_cb_[idx]);
-        }
-        {
-            static int s_dbg = 0;
-            if (s_dbg < 2) {
-                auto* lb = static_cast<const rhi::ForwardLightBuffer*>(device_->MapBuffer(light_cb_[idx], 0, 0));
-                if (lb) {
-                    PRIMAL_LOG_STREAM(Info, "Render") << "[LightBuf] dir=" << lb->directionalLightCount
-                              << " punc=" << lb->punctualLightCount;
-                    for (u32 d = 0; d < lb->directionalLightCount && d < 4; ++d)
-                        PRIMAL_LOG_STREAM(Info, "Render") << " | dir" << d << " col=(" << lb->directionalLights[d].colorAndShadow.x
-                                  << "," << lb->directionalLights[d].colorAndShadow.y
-                                  << "," << lb->directionalLights[d].colorAndShadow.z
-                                  << ") i=" << lb->directionalLights[d].directionAndIntensity.w
-                                  << " dirV=(" << lb->directionalLights[d].directionAndIntensity.x
-                                  << "," << lb->directionalLights[d].directionAndIntensity.y
-                                  << "," << lb->directionalLights[d].directionAndIntensity.z << ")";
-                    PRIMAL_LOG_STREAM(Info, "Render") << std::endl;
-                    device_->UnmapBuffer(light_cb_[idx]);
-                    ++s_dbg;
+            static unsigned loggedFrames = 0;
+            if (loggedFrames < 2) {
+                PRIMAL_LOG_STREAM(Info, "Render") << "[LightBuf] dir=" << lb->directionalLightCount
+                    << " punc=" << lb->punctualLightCount << std::endl;
+                for (u32 i = 0; i < lb->directionalLightCount; ++i) {
+                    const auto& sun = lb->directionalLights[i];
+                    PRIMAL_LOG_STREAM(Info, "Render") << "[LightBuf] dir" << i << " col=(" << sun.colorAndShadow.x
+                        << "," << sun.colorAndShadow.y << "," << sun.colorAndShadow.z << ") i=" << sun.directionAndIntensity.w
+                        << " dirV=(" << sun.directionAndIntensity.x << "," << sun.directionAndIntensity.y
+                        << "," << sun.directionAndIntensity.z << ")" << std::endl;
                 }
+                ++loggedFrames;
             }
+            device_->UnmapBuffer(light_cb_[idx]);
         }
     }
 
@@ -3061,32 +3659,53 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         svd.previousViewProjection = svd.viewProjection;
         auto* mapped = static_cast<ViewData*>(device_->MapBuffer(shadow_cascades_[idx][c].view));
         if (mapped) { *mapped = svd; device_->UnmapBuffer(shadow_cascades_[idx][c].view); }
+#if defined(__APPLE__)
+        // TEMP DIAG (PRIMAL_IOS_SHADOW_DUMP): one-shot VP + probe-point clip
+        // coords so the Mac-side Python reconstruction can be diffed exactly.
+        if (c == 0 && std::getenv("PRIMAL_IOS_SHADOW_DUMP")) {
+            static bool vpLogged = false;
+            if (!vpLogged) {
+                vpLogged = true;
+                const auto& m = cached_shadow_vp_[0];
+                PRIMAL_LOG_STREAM(Info, "Render") << "[VP] col0=(" << m.columns[0][0] << "," << m.columns[0][1]
+                          << "," << m.columns[0][2] << "," << m.columns[0][3] << ")" << std::endl;
+                PRIMAL_LOG_STREAM(Info, "Render") << "[VP] col1=(" << m.columns[1][0] << "," << m.columns[1][1]
+                          << "," << m.columns[1][2] << "," << m.columns[1][3] << ")" << std::endl;
+                PRIMAL_LOG_STREAM(Info, "Render") << "[VP] col2=(" << m.columns[2][0] << "," << m.columns[2][1]
+                          << "," << m.columns[2][2] << "," << m.columns[2][3] << ")" << std::endl;
+                PRIMAL_LOG_STREAM(Info, "Render") << "[VP] col3=(" << m.columns[3][0] << "," << m.columns[3][1]
+                          << "," << m.columns[3][2] << "," << m.columns[3][3] << ")" << std::endl;
+                for (const math::v3& p : {math::v3{0, 0, 0}, math::v3{0, 0, 2}, math::v3{3, 0, 0}}) {
+                    const math::v4 cl = m * math::v4{p.x, p.y, p.z, 1.0f};
+                    PRIMAL_LOG_STREAM(Info, "Render") << "[VP] probe (" << p.x << "," << p.y << "," << p.z
+                              << ") clip=(" << cl.x << "," << cl.y << "," << cl.z << "," << cl.w << ")" << std::endl;
+                }
+            }
+        }
+#endif
+
     }
 
-    // T4.6.5 part 15.3: write shadow_cascades_[idx][c].set bindings per-frame on Vulkan.
-    // Binding 0 = shadow_cascades_[idx][c].view (cascade-specific VP); 1+2 mirror global_ds_.
-    if (device_->GetPlatform() == RHIPlatform::Vulkan) {
-        for (int c = 0; c < 2; c++) {
-            DescData params[] = {
-                {0, DescriptorType::UniformBuffer, shadow_cascades_[idx][c].view},
-                {1, DescriptorType::UniformBuffer, scene_cb_[idx]},
-            };
-            UpdateDesc(device_, shadow_cascades_[idx][c].set, params, 2);
-            if (instances.buffer != handles::INVALID_RESOURCE) {
-                DescData instParam = {2, DescriptorType::StorageBuffer, instances.buffer};
-                UpdateDesc(device_, shadow_cascades_[idx][c].set, &instParam, 1);
-            }
+    // T4.6.5 part 15.3: write shadow_cascades_[idx][c].set bindings per-frame.
+    // Binding 0 = shadow_cascades_[idx][c].view (cascade-specific VP); 1 mirrors
+    // global_ds_. 2026-11-27: Metal 不再走 slot-0 顶点别名（真机实测被
+    // global_ds_ 的相机 VP 压过），与 Vulkan 同走描述符集；Metal 的
+    // global_set_layout_ 只有 2 个绑定，无 binding-2 SSBO。
+    for (int c = 0; c < 2; c++) {
+        DescData params[] = {
+            {0, DescriptorType::UniformBuffer, shadow_cascades_[idx][c].view},
+            {1, DescriptorType::UniformBuffer, scene_cb_[idx]},
+        };
+        UpdateDesc(device_, shadow_cascades_[idx][c].set, params, 2);
+        if ((device_->GetPlatform() == RHIPlatform::Vulkan || device_->GetPlatform() == RHIPlatform::D3D12) &&
+            instances.buffer != handles::INVALID_RESOURCE) {
+            DescData instParam = {2, DescriptorType::StorageBuffer, instances.buffer};
+            UpdateDesc(device_, shadow_cascades_[idx][c].set, &instParam, 1);
         }
     }
 
-    // Pass 1: Shadow cascade 0
-#ifndef __EMSCRIPTEN__
-    // Shadow pass is skipped on WASM — the Metal path uses a vertex-buffer
-    // slot-0 aliasing trick to override the per-cascade VP, which doesn't
-    // translate to WebGPU (vertex slot 0 is real vertex data; shadow VP needs
-    // to flow through a uniform). Lighting shader sees cleared depth (1.0)
-    // and treats all pixels as fully lit. WFC demo renders without shadows.
-    {
+    // Each cascade binds its own view uniform through set 0.
+    if (device_->GetPlatform() != RHIPlatform::Dawn || multiLight) {
         RenderPassDesc rpDesc{};
         rpDesc.depthAttachment.texture = shadow_map_[0];
         rpDesc.depthAttachment.loadOp = LoadAction::Clear;
@@ -3100,23 +3719,24 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         // T4.6.5 part 15.3: Vulkan uses shadow_cascades_[idx][0].set (binding 0 pre-set to
         // shadow_cascades_[idx][0].view). Metal keeps global_ds_[idx] + BindVertexBuffers override.
         const DescriptorSetHandle globalSets[] = {
-            (device_->GetPlatform() == RHIPlatform::Vulkan) ? shadow_cascades_[idx][0].set : global_ds_[idx]
+            shadow_cascades_[idx][0].set
         };
         cmd->BindDescriptorSets(PipelineBindPoint::Graphics, shadow_layout_, 0, 1, globalSets, 0, nullptr);
 
         // Metal-only: override vertex slot 0 with dedicated shadow VP CB for this cascade.
-        if (device_->GetPlatform() != RHIPlatform::Vulkan) {
+        if (device_->GetPlatform() == RHIPlatform::Metal) {
             u64 zeroOffset = 0;
             cmd->BindVertexBuffers(0, 1, &shadow_cascades_[idx][0].view, &zeroOffset);
         }
 
         RenderDynamicInstances(cmd, cached_shadow_vp_[0], idx, true);
+        DrawPublishedStreams(cmd, true);
 
         cmd->EndRenderPass();
     }
 
     // Pass 2: Shadow cascade 1
-    {
+    if (device_->GetPlatform() != RHIPlatform::Dawn) {
         RenderPassDesc rpDesc{};
         const bool arrayShadows = device_->GetPlatform() == RHIPlatform::Vulkan;
         rpDesc.depthAttachment.texture = arrayShadows ? shadow_map_[0] : shadow_map_[1];
@@ -3130,21 +3750,21 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         cmd->SetViewport({{0, 0}, {2048.0f, 2048.0f}, 0, 1});
         cmd->SetScissor({{0, 0}, {2048, 2048}});
         const DescriptorSetHandle globalSets[] = {
-            (device_->GetPlatform() == RHIPlatform::Vulkan) ? shadow_cascades_[idx][1].set : global_ds_[idx]
+            shadow_cascades_[idx][1].set
         };
         cmd->BindDescriptorSets(PipelineBindPoint::Graphics, shadow_layout_, 0, 1, globalSets, 0, nullptr);
 
         // Metal-only: override vertex slot 0 with dedicated shadow VP CB for this cascade.
-        if (device_->GetPlatform() != RHIPlatform::Vulkan) {
+        if (device_->GetPlatform() == RHIPlatform::Metal) {
             u64 zeroOffset = 0;
             cmd->BindVertexBuffers(0, 1, &shadow_cascades_[idx][1].view, &zeroOffset);
         }
 
         RenderDynamicInstances(cmd, cached_shadow_vp_[1], idx, true);
+        DrawPublishedStreams(cmd, true);
 
         cmd->EndRenderPass();
     }
-#endif // !__EMSCRIPTEN__
 
     // Pass 3: GBuffer
     {
@@ -3176,6 +3796,7 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
 
         // Unified rendering: all meshes (static + PCG) through RenderDynamicInstances
         RenderDynamicInstances(cmd, MatrixIdentity(), idx, false);
+        DrawPublishedStreams(cmd, false);
 
         cmd->EndRenderPass();
     }
@@ -3264,7 +3885,39 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
     }
 
     // Pass 4: Deferred Lighting
-    if (device_->GetPlatform() == RHIPlatform::Vulkan) {
+    if (multiLight) {
+        const auto platform = device_->GetPlatform();
+        const auto depth = platform == RHIPlatform::Dawn
+            ? DescriptorType::SampledDepthImage : DescriptorType::SampledImage;
+        if (platform == RHIPlatform::Vulkan || platform == RHIPlatform::D3D12) {
+            for (auto target : {gbuffer_albedo_[idx], gbuffer_normal_[idx], gbuffer_orm_[idx]})
+                TransitionForSampling(cmd, target, ResourceState::RenderTarget);
+            for (auto target : {gbuffer_depth_[idx], shadow_map_[0]})
+                TransitionForSampling(cmd, target, ResourceState::DepthStencil);
+        }
+        DescData inputs[] = {
+            {0, DescriptorType::UniformBuffer, view_cb_[idx]},
+            {1, DescriptorType::UniformBuffer, scene_cb_[idx]},
+            {2, DescriptorType::SampledImage, gbuffer_albedo_[idx]},
+            {3, DescriptorType::SampledImage, gbuffer_normal_[idx]},
+            {4, DescriptorType::SampledImage, gbuffer_orm_[idx]},
+            {5, depth, gbuffer_depth_[idx]}, {6, depth, shadow_map_[0]},
+            {13, DescriptorType::UniformBuffer, light_cb_[idx]},
+        };
+        UpdateDesc(device_, multi_light_sets_[idx], inputs, std::size(inputs));
+        RenderPassDesc pass{};
+        pass.colorAttachments.resize(1);
+        pass.colorAttachments[0].texture = lighting_output_[idx];
+        pass.colorAttachments[0].loadOp = LoadAction::DontCare;
+        pass.colorAttachments[0].storeOp = StoreAction::Store;
+        cmd->BeginRenderPass(pass);
+        cmd->BindGraphicsPipeline(multi_light_.pipeline);
+        cmd->BindDescriptorSets(PipelineBindPoint::Graphics, multi_light_layout_, 0, 1, &multi_light_sets_[idx], 0, nullptr);
+        cmd->SetViewport({{0, 0}, {float(render_width_), float(render_height_)}, 0, 1});
+        cmd->SetScissor({{0, 0}, {render_width_, render_height_}});
+        cmd->Draw(3, 0, 1, 0);
+        cmd->EndRenderPass();
+    } else if (device_->GetPlatform() == RHIPlatform::Vulkan) {
         // T4.6.5 part 7 Path B: compute dispatch using existing .spv. Writes
         // HDR output via OpImageStore (no render pass, no Draw).
         // Bindings match Engine/Graphics/Vulkan/shaders/DeferredLighting.spv.
@@ -3316,12 +3969,8 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         toSR.queueFamily = 0xFFFFFFFF;
         cmd->InsertBarrier(&toSR, 1);
     } else {
-        constexpr DescriptorType depthType =
-#ifdef __EMSCRIPTEN__
-            DescriptorType::SampledDepthImage;
-#else
-            DescriptorType::SampledImage;
-#endif
+        const auto depthType = device_->GetPlatform() == RHIPlatform::Dawn
+            ? DescriptorType::SampledDepthImage : DescriptorType::SampledImage;
         DescData params[] = {
             {0, DescriptorType::UniformBuffer, view_cb_[idx]},
             {1, DescriptorType::UniformBuffer, scene_cb_[idx]},
@@ -3329,16 +3978,21 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
             {3, DescriptorType::SampledImage, gbuffer_normal_[idx]},
             {4, DescriptorType::SampledImage, gbuffer_orm_[idx]},
             {5, depthType,                    gbuffer_depth_[idx]},
-            {6, DescriptorType::SampledImage, shadow_map_[0]},
-            {7, DescriptorType::SampledImage, shadow_map_[1]},
+            {6, depthType, shadow_map_[0]},
+            {7, depthType, shadow_map_[1]},
             {8, DescriptorType::SampledImage, ibl_ready_ ? irradiance_map_ : black_cube_texture_},
             {9, DescriptorType::SampledImage, ibl_ready_ ? prefiltered_map_ : black_cube_texture_},
             {10, DescriptorType::SampledImage, ibl_ready_ ? brdf_lut_ : white_texture_},
             {11, DescriptorType::Sampler, static_cast<ResourceHandle>(default_sampler_)},
             {12, DescriptorType::Sampler, static_cast<ResourceHandle>(brdf_sampler_)},
             {13, DescriptorType::StorageBuffer, light_cb_[idx]},
+            // iOS 真机（2026-11-27）：fragmentLighting_v3 声明 shadowMoments0/1
+            // 于 texture 13/14——缺失绑定时校验断言终止进程（模拟器 GPU 捕获
+            // 实测）。VSM 路径未启用时不采样，占位白图即可。
+            {13, DescriptorType::SampledImage, white_texture_},
+            {14, DescriptorType::SampledImage, white_texture_},
         };
-        UpdateDesc(device_, lighting_ds_[idx], params, 14);
+        UpdateDesc(device_, lighting_ds_[idx], params, device_->GetPlatform() == RHIPlatform::Metal ? 16 : (device_->GetPlatform() == RHIPlatform::Dawn ? 13 : 14));
 
         RenderPassDesc rpDesc{};
         rpDesc.colorAttachments.resize(1);
@@ -3378,7 +4032,7 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         rpDesc.colorAttachments[0].storeOp = StoreAction::Store;
         rpDesc.depthAttachment.texture = gbuffer_depth_[idx];
         rpDesc.depthAttachment.loadOp = LoadAction::Load;
-        rpDesc.depthAttachment.storeOp = StoreAction::DontCare;
+        rpDesc.depthAttachment.storeOp = screenSpaceGI ? StoreAction::Store : StoreAction::DontCare;
         cmd->BeginRenderPass(rpDesc);
 
         cmd->BindGraphicsPipeline(skybox_pipeline_);
@@ -3393,7 +4047,10 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
     // Pass 4b: Forward Transparency (Water/Transparent over deferred lighting)
     {
         // Check if any Water/Transparent instances exist
-        bool has_forward = false;
+        bool has_forward = ocean_mesh_ && ocean_mesh_->IsInitialized() &&
+                           ocean_mesh_->HasPublishedFrame(idx) && ocean_mesh_->IndexCount() > 0;
+        has_forward = has_forward || (liquid_mesh_ && liquid_mesh_->IsInitialized() &&
+                                        liquid_mesh_->HasPublishedFrame(idx));
         if (render_scene_) {
             for (auto& proxy : render_scene_->GetProxies()) {
                 u32 t = static_cast<u32>(proxy.technique);
@@ -3408,7 +4065,7 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
             rpDesc.colorAttachments[0].storeOp = StoreAction::Store;
             rpDesc.depthAttachment.texture = gbuffer_depth_[idx];
             rpDesc.depthAttachment.loadOp = LoadAction::Load;
-            rpDesc.depthAttachment.storeOp = StoreAction::DontCare;
+            rpDesc.depthAttachment.storeOp = screenSpaceGI ? StoreAction::Store : StoreAction::DontCare;
             cmd->BeginRenderPass(rpDesc);
 
             cmd->SetViewport({{0, 0}, {(float)render_width_, (float)render_height_}, 0, 1});
@@ -3416,6 +4073,10 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
             const DescriptorSetHandle globalSets[] = {global_ds_[idx]};
             cmd->BindDescriptorSets(PipelineBindPoint::Graphics, gbuffer_layout_, 0, 1, globalSets, 0, nullptr);
 
+            // Ocean runs before other transparent proxies so its depth-tested
+            // alpha composite establishes the water surface behind glass.
+            RenderOceanMesh(cmd, idx);
+            RenderLiquidMesh(cmd, idx);
             RenderDynamicInstances(cmd, MatrixIdentity(), idx, false, true);
 
             cmd->EndRenderPass();
@@ -3426,18 +4087,23 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
     // deferred-lit scene before Blit. ParticlePass internally gates on
     // active_count==0 (ParticlePass.cpp:336), so zero-particle frames are no-op.
 #ifndef DISABLE_PARTICLE_SYSTEM
-    RenderParticlePass(cmd, idx, view_matrix, proj_matrix);
+    if (device_->GetPlatform() != RHIPlatform::Dawn) RenderParticlePass(cmd, idx, view_matrix, proj_matrix);
 #endif
 
     // Pass 5: Blit to backbuffer
     {
-        if (device_->GetPlatform() == RHIPlatform::Vulkan)
+        if (device_->GetPlatform() == RHIPlatform::Vulkan || device_->GetPlatform() == RHIPlatform::D3D12)
             TransitionForSampling(cmd, lighting_output_[idx], ResourceState::RenderTarget);
         DescData params[] = {
             {0, DescriptorType::SampledImage, lighting_output_[idx]},
             {1, DescriptorType::Sampler, static_cast<ResourceHandle>(default_sampler_)},
+            {2, DescriptorType::SampledImage, gbuffer_albedo_[idx]},
+            {3, DescriptorType::SampledImage, gbuffer_normal_[idx]},
+            {4, DescriptorType::SampledImage, gbuffer_depth_[idx]},
+            {5, DescriptorType::SampledImage, gbuffer_orm_[idx]},
+            {6, DescriptorType::UniformBuffer, view_cb_[idx]},
         };
-        UpdateDesc(device_, blit_ds_[idx], params, 2);
+        UpdateDesc(device_, blit_ds_[idx], params, screenSpaceGI ? 7 : 2);
 
         RenderPassDesc rpDesc{};
         rpDesc.colorAttachments.resize(1);
@@ -3447,7 +4113,8 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         rpDesc.colorAttachments[0].clearValue = ClearValue{math::v4{1.0f, 0.0f, 0.0f, 1.0f}};
         cmd->BeginRenderPass(rpDesc);
 
-        cmd->BindGraphicsPipeline(blit_pipeline_);
+        cmd->BindGraphicsPipeline(active_preset_ == BuiltinScenePipeline::Forward
+            ? blit_pipeline_ : presets_[static_cast<unsigned>(active_preset_)].pipeline);
         cmd->SetViewport({{0, 0}, {(float)render_width_, (float)render_height_}, 0, 1});
         cmd->SetScissor({{0, 0}, {render_width_, render_height_}});
         const DescriptorSetHandle sets[] = {blit_ds_[idx]};
@@ -3518,7 +4185,7 @@ void ForwardSceneRenderer::RenderParticlePass(rhi::RHICommandBuffer* cmd, u32 fr
     rpDesc.colorAttachments[0].storeOp = StoreAction::Store;
     rpDesc.depthAttachment.texture  = gbuffer_depth_[idx];
     rpDesc.depthAttachment.loadOp   = LoadAction::Load;
-    rpDesc.depthAttachment.storeOp  = StoreAction::DontCare;
+    rpDesc.depthAttachment.storeOp  = active_preset_ == BuiltinScenePipeline::DynamicGI ? StoreAction::Store : StoreAction::DontCare;
     cmd->BeginRenderPass(rpDesc);
     cmd->SetViewport({{0, 0}, {(float)render_width_, (float)render_height_}, 0, 1});
     cmd->SetScissor ({{0, 0}, {render_width_, render_height_}});
@@ -3528,6 +4195,17 @@ void ForwardSceneRenderer::RenderParticlePass(rhi::RHICommandBuffer* cmd, u32 fr
     u32 pfx_total = 0;
     u32 pfx_blend_counts[4] = { 0, 0, 0, 0 };
     const auto* pfx_data = primal::pfx::packed_frame_pool(idx, &pfx_total, pfx_blend_counts);
+    // packed_frame_pool groups contiguous sprites by blend mode. Trim only the
+    // rendered prefix, keeping every emitter, simulation row and event intact.
+    last_omitted_sprites_ = pfx_total > sprite_draw_limit_ ? pfx_total - sprite_draw_limit_ : 0u;
+    if (last_omitted_sprites_) {
+        pfx_total = sprite_draw_limit_;
+        u32 remaining = pfx_total;
+        for (auto& count : pfx_blend_counts) {
+            count = std::min(count, remaining);
+            remaining -= count;
+        }
+    }
     particle_pass_.set_pfx_data(pfx_data, pfx_total, pfx_blend_counts);
 
     // mesh 渲染器：renderer_type=mesh 的发射器 → 48B 实例（几何源 = instance 声明

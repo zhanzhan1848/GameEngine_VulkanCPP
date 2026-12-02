@@ -249,7 +249,14 @@ bool MetalPipeline::Initialize(const GraphicsPipelineDesc& desc) {
 
     // Create Render Pipeline Descriptor
     MTL::RenderPipelineDescriptor* pipelineDesc = CreateRenderPipelineDescriptor(desc, vertexDesc);
-    
+
+    // 着色器缺失（INVALID_SHADER 句柄）时描述符为 null——返回失败而非继续
+    // （带 nil function 建 PSO 触发 Metal 校验硬断言终止进程）。
+    if (!pipelineDesc) {
+        if (vertexDesc) vertexDesc->release();
+        return false;
+    }
+
     // Create Render Pipeline State
     NS::Error* error = nullptr;
     renderPipelineState_ = device_.GetNativeDevice()->newRenderPipelineState(pipelineDesc, &error);
@@ -400,6 +407,16 @@ MTL::RenderPipelineDescriptor* MetalPipeline::CreateRenderPipelineDescriptor(con
         PRIMAL_LOG_STREAM(Error, "RHI") << "[PIPELINE_DIAG] FRAGMENT shader is NULL! handle=" << (u32)desc.pixelShader << std::endl;
     } else if (!ps->GetFunction()) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[PIPELINE_DIAG] FRAGMENT shader function is NULL!" << std::endl;
+    }
+
+    // iOS 真机（2026-11-27）：带 INVALID/nil 的 VERTEX 句柄建 PSO 会触发
+    // Metal 校验硬断言（"vertexFunction must not be nil"）直接终止进程。
+    // 此处返回 null 描述符，调用方按失败处理并跳过该管线（模块级软降级）。
+    // 注意：FRAGMENT 允许为空——深度专用管线（shadow pass，renderTargetCount=0
+    // + 只写深度）是 Metal 合法形态；此前误把 fragment 也纳入拒绝条件，
+    // 导致 shadow_pipeline_ 在真机上创建失败 → 影子全灭（2026-11-27 实测）。
+    if (!vs || !vs->GetFunction()) {
+        return nullptr;
     }
 
     if (vs) pipelineDesc->setVertexFunction(vs->GetFunction());

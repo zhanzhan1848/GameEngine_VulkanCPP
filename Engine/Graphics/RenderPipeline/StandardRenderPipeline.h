@@ -88,6 +88,11 @@ public:
     }
 
     void SetLumenConfig(const lumen::LumenConfig& config);
+    bool SetFluidParticles(const std::vector<fluid::FluidParticle>& particles);
+    bool PrepareFluidVolumeFrame();
+    bool SetFluidVolumeGrid(const fluid::FluidVolumeGrid& volume, u32 frame_index);
+    void ClearFluidVolumeGrid();
+    bool SetFluidPreviewStudio(bool enabled);
 
     const PipelineStatistics& GetStats() const { return stats_; }
 
@@ -566,6 +571,7 @@ public:
     // geometry_content_id: content system mesh ID (from create_resource)
     // texture_content_ids: [albedo, normal, ORM] content IDs (invalid_id for fallback)
     // Returns entity ID, or invalid_id on failure
+    bool UpdateMeshEntityTextures(id::id_type entityId, const id::id_type textureIds[3]);
     id::id_type RegisterMeshEntity(id::id_type geometry_content_id,
                                    const id::id_type* texture_content_ids,
                                    u32 texture_count);
@@ -743,6 +749,7 @@ private:
 
     // --- Fluid Rendering ---
     std::unique_ptr<fluid::FluidRenderPass> fluid_render_pass_;
+    bool fluid_preview_studio_{false};
 
     // --- Forward Renderer (Editor mode) ---
     std::unique_ptr<ForwardSceneRenderer> forward_renderer_;

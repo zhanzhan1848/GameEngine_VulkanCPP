@@ -9,6 +9,7 @@
 #include <sstream>
 #include <iostream>
 #include <cmath>
+#include <optional>
 #include <cstdlib>
 #include "Engine/Common/CoreLogStream.h"
 
@@ -49,6 +50,7 @@ static void* s_UpsampleParamsMapped[MAX_FRAMES] = {};
 // === Persistent textures ===
 static ResourceHandle s_TraceTexture = handles::INVALID_RESOURCE;       // half-res RGBA16F
 static ResourceHandle s_TemporalTexture = handles::INVALID_RESOURCE;    // half-res RGBA16F (this frame's output)
+static std::optional<u32> s_LastHistoryFrame;
 static ResourceHandle s_TemporalHistory[MAX_FRAMES] = {                 // half-res triple-buffered history
     handles::INVALID_RESOURCE, handles::INVALID_RESOURCE, handles::INVALID_RESOURCE
 };
@@ -284,8 +286,9 @@ static void CreatePersistentTextures(RHIDeviceBase& device, u32 width, u32 heigh
     u32 halfW = width / 2;
     u32 halfH = height / 2;
 
-    auto createHalfTex = [&]() -> ResourceHandle {
+    auto createHalfTex = [&](const char* name) -> ResourceHandle {
         TextureDesc desc{};
+        desc.name = name;
         desc.size = {halfW, halfH, 1};
         desc.format = DataFormat::RGBA16_Float;
         desc.type = TextureType::Texture2D;
@@ -295,11 +298,11 @@ static void CreatePersistentTextures(RHIDeviceBase& device, u32 width, u32 heigh
         return device.CreateTexture(desc);
     };
 
-    if (s_TraceTexture == handles::INVALID_RESOURCE) s_TraceTexture = createHalfTex();
-    if (s_TemporalTexture == handles::INVALID_RESOURCE) s_TemporalTexture = createHalfTex();
+    if (s_TraceTexture == handles::INVALID_RESOURCE) s_TraceTexture = createHalfTex("SSR trace");
+    if (s_TemporalTexture == handles::INVALID_RESOURCE) s_TemporalTexture = createHalfTex("SSR temporal");
     for (u32 i = 0; i < MAX_FRAMES; ++i)
         if (s_TemporalHistory[i] == handles::INVALID_RESOURCE)
-            s_TemporalHistory[i] = createHalfTex();
+            s_TemporalHistory[i] = createHalfTex("SSR history");
 }
 
 const SSRPassData& AddSSRPass(RenderGraph& graph,
@@ -411,6 +414,20 @@ const SSRPassData& AddSSRPass(RenderGraph& graph,
                 return;
             }
 
+            // These persistent images are private to SSR. The graph only
+            // transitions its declared inputs and output.
+            const bool hasHistory = s_LastHistoryFrame && frameIndex != 0 &&
+                                    *s_LastHistoryFrame == frameIndex - 1;
+            const ResourceHandle history = hasHistory ? s_TemporalHistory[histIdx] : s_TraceTexture;
+            ResourceBarrier initial[3]{};
+            initial[0].resource = s_TraceTexture;
+            initial[0].afterState = ResourceState::UnorderedAccess;
+            initial[1].resource = s_TemporalTexture;
+            initial[1].afterState = ResourceState::UnorderedAccess;
+            initial[2].resource = history;
+            initial[2].afterState = ResourceState::ShaderResource;
+            cmd->InsertBarrier(initial, hasHistory ? 3 : 2);
+
             // ============================================================
             // Sub-pass 1: Trace (half-res)
             //   bindings: 0=depth, 1=hzb, 2=color, 3=orm, 4=output, 5=params
@@ -511,7 +528,7 @@ const SSRPassData& AddSSRPass(RenderGraph& graph,
 
                 if (s_TemporalParamsMapped[fi]) {
                     auto* p = static_cast<TemporalParamsCPU*>(s_TemporalParamsMapped[fi]);
-                    p->feedback = ssrCfg.temporal_feedback;
+                    p->feedback = hasHistory ? ssrCfg.temporal_feedback : 0.0f;
                     p->halfWidth = halfW;
                     p->halfHeight = halfH;
                     p->fullWidth = width;
@@ -525,7 +542,7 @@ const SSRPassData& AddSSRPass(RenderGraph& graph,
                 DescriptorSetHandle ds = s_TemporalSets[fi][idx];
 
                 DescriptorImageInfo traceInfo; traceInfo.imageView = s_TraceTexture;
-                DescriptorImageInfo histInfo; histInfo.imageView = s_TemporalHistory[histIdx];
+                DescriptorImageInfo histInfo; histInfo.imageView = history;
                 DescriptorImageInfo velInfo; velInfo.imageView = velocityHandle;
                 DescriptorImageInfo outInfo; outInfo.imageView = s_TemporalTexture;
                 DescriptorBufferInfo bufInfo; bufInfo.buffer = s_TemporalParamsBuf[fi]; bufInfo.offset = 0;
@@ -626,6 +643,7 @@ const SSRPassData& AddSSRPass(RenderGraph& graph,
             blitRegion.dstOffsets[0] = {0, 0, 0};
             blitRegion.dstOffsets[1] = {(s32)halfW, (s32)halfH, 1};
             cmd->BlitTexture(s_TemporalTexture, s_TemporalHistory[fi], &blitRegion, 1, FilterMode::Nearest);
+            s_LastHistoryFrame = frameIndex;
 
             // Barrier: SSR output → SRV (for downstream FusionComposite)
             {

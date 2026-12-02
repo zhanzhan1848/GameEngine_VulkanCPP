@@ -12,6 +12,15 @@
 #include "Utilities/Vector.h"
 #include <set>
 #include "Engine/Common/CoreLogStream.h"
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+// iOS：dev 绝对路径不可用——真机缺文件；模拟器读 ~/Desktop（TCC 保护目录）
+// 令 open() 无限阻塞（2026-11-27 实测）。指向必然不存在的相对路径使候选
+// 快速失败，模块按既定路径软降级；桌面指向不变。
+#include <TargetConditionals.h>
+#define PRIMAL_DEV_ROOT "primal_dev_root_unavailable/"
+#else
+#define PRIMAL_DEV_ROOT "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/"
+#endif
 
 namespace primal::graphics::rhi {
 
@@ -65,7 +74,7 @@ namespace {
         searchPaths.push_back("../Engine/Graphics/RHI/Shaders/");
         searchPaths.push_back("../../Engine/Graphics/RHI/Shaders/");
         searchPaths.push_back("../../../Engine/Graphics/RHI/Shaders/");
-        searchPaths.push_back("/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/Engine/Graphics/RHI/Shaders/");
+        searchPaths.push_back(PRIMAL_DEV_ROOT "Engine/Graphics/RHI/Shaders/");
 
         std::string path;
         std::ifstream file;
@@ -132,13 +141,13 @@ ShaderHandle IBLPrecomputer::CreateComputeShader(const std::string& filename, co
             searchPaths.push_back("../EngineTest/shaders/d3d12/");
             searchPaths.push_back("../../EngineTest/shaders/d3d12/");
             searchPaths.push_back("../../../EngineTest/shaders/d3d12/");
-            searchPaths.push_back("/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/shaders/d3d12/");
+            searchPaths.push_back(PRIMAL_DEV_ROOT "EngineTest/shaders/d3d12/");
         }
         searchPaths.push_back("Engine/Graphics/Vulkan/shaders/");
         searchPaths.push_back("../Engine/Graphics/Vulkan/shaders/");
         searchPaths.push_back("../../Engine/Graphics/Vulkan/shaders/");
         searchPaths.push_back("../../../Engine/Graphics/Vulkan/shaders/");
-        searchPaths.push_back("/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/Engine/Graphics/Vulkan/shaders/");
+        searchPaths.push_back(PRIMAL_DEV_ROOT "Engine/Graphics/Vulkan/shaders/");
 
         for (const auto& prefix : searchPaths) {
             std::string path = prefix + filename;

@@ -7,6 +7,15 @@
 #include "Graphics/RenderPipeline/RenderPipeline.h"
 #include "Graphics/RenderPipeline/StandardRenderPipeline.h"
 #include "Graphics/RenderPipeline/StreamingMesh.h"
+#include "Graphics/Fluid/OceanMesh.h"
+#include "Graphics/Fluid/LiquidMesh.h"
+#include "Graphics/RenderPipeline/Modules/ForwardSceneRenderer.h"
+#include "Fluid/FluidSession.h"
+#include "Engine/Fluid/LiquidSurfaceMesh.h"
+#include "Fluid/PointCachePlayback.h"
+#include "ParticleFX/interop/CacheFileIO.h"
+#include "FluidAPI.h"
+#include "Simulation/SimulationAPI.h"
 #include "Graphics/RenderPipeline/PipelineQualityConfig.h"
 #include "Graphics/RenderPipeline/GIEditorPanel.h"   // M6/T6.1 GI 面板 API（轻量头）
 #include "Graphics/RenderPipeline/GIVolumeGizmo.h"   // M6/T6.2 GI volume gizmo（轻量头）
@@ -23,6 +32,7 @@
 #include "Graphics/Camera/RenderViewBuilder.h"
 #include "Graphics/Scene/LightSyncSystem.h"
 #include "Graphics/RHI/Core/RHITypes.h"  // for rhi::handles::INVALID_SYNC
+#include "Graphics/RHI/Core/RHICommand.h"
 #include "Graphics/RenderTexture.h"      // for RenderTexture::GetDesc/GetHandle
 #include "Graphics/Renderer.h"           // for graphics::render_surface definition
 #include "EngineAPIInternal.h"           // for engine_dll::GetRenderTarget/GetSurface
@@ -32,10 +42,15 @@
 #include "Graphics/Lumen/StaticProbe/StaticProbeBaker.h"
 #include "Content/ContentToEngine.h"
 #include <cmath>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <iostream>
+#include <memory>
+#include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include "Engine/Common/CoreLogStream.h"
@@ -46,6 +61,12 @@
 
 using namespace primal;
 using namespace primal::graphics;
+
+// Existing EngineDLL entry points used for the opaque buoyancy-body mesh.
+EDITOR_INTERFACE u64 ProceduralMeshCreate(u32 mesh_type, const f32* params, u32 param_count);
+EDITOR_INTERFACE void ProceduralMeshDestroy(u64 content_id);
+EDITOR_INTERFACE void SetEntityTransform(id::id_type entity_id, const f32* position,
+                                         const f32* rotation, const f32* scale);
 
 namespace {
 
@@ -268,6 +289,16 @@ EDITOR_INTERFACE u64 PipelineImportCookedTexture(const char* path) {
     return static_cast<u64>(texture_id);
 }
 
+// Releases a texture imported by PipelineImportCookedTexture once every
+// consumer is gone. An already released or failed import is harmless.
+EDITOR_INTERFACE u32 PipelineReleaseCookedTexture(u64 id64) {
+    const auto tid = static_cast<id::id_type>(id64);
+    if (tid == id::invalid_id || content::get_rhi_texture_handle(tid) == rhi::handles::INVALID_RESOURCE)
+        return 0;
+    content::destroy_resource(tid, content::asset_type::texture);
+    return 1;
+}
+
 // Register a mesh resource with the pipeline and create an ECS entity that
 // participates in rendering. geometry_content_id from ProceduralMeshCreate or
 // ImportSceneBinary; texture_content_ids is typically [albedo, normal, orm]
@@ -299,6 +330,29 @@ EDITOR_INTERFACE u64 PipelineRegisterMeshEntity(u64 geometry_content_id,
     const id::id_type eid = p->RegisterMeshEntity(
         static_cast<id::id_type>(geometry_content_id), tex_ptr, texture_count);
     return static_cast<u64>(eid);
+}
+
+// A budgeted material batch updates descriptors only after all earlier draws finish.
+EDITOR_INTERFACE u32 PipelineAssignMeshTextureBatch(const u32* entities, const u64* textureIds, u32 count) {
+    auto* p = GetStdPipeline();
+    if (!p || !p->GetDevice() || !entities || !textureIds || !count) return 0;
+    p->GetDevice()->WaitIdle();
+    for (u32 i = 0; i < count; ++i) {
+        const auto* ids = textureIds + size_t(i) * 3;
+        const id::id_type textures[] = {id::id_type(ids[0]), id::id_type(ids[1]), id::id_type(ids[2])};
+        if (!p->UpdateMeshEntityTextures(entities[i], textures)) return i;
+    }
+    return count;
+}
+
+EDITOR_INTERFACE void PipelineSetCosmeticSpriteLimit(u32 limit) {
+    if (auto* p = GetStdPipeline(); p && p->GetForwardRenderer())
+        p->GetForwardRenderer()->SetSpriteDrawLimit(limit);
+}
+
+EDITOR_INTERFACE u32 PipelineOmittedCosmeticSprites() {
+    auto* p = GetStdPipeline();
+    return p && p->GetForwardRenderer() ? p->GetForwardRenderer()->OmittedSprites() : 0;
 }
 
 // Unregister a mesh entity and destroy the underlying ECS entity.
@@ -361,6 +415,20 @@ EDITOR_INTERFACE u64 PipelineRegisterStreamingMeshEntity(
     // C ABI clients are single-buffered (no triple-buffering) — slot=0.
     const id::id_type eid = scene->RegisterStreamingMesh(streaming_mesh, 0, bmin, bmax);
     return eid == id::invalid_id ? 0u : static_cast<u64>(eid);
+}
+
+EDITOR_INTERFACE u64 PipelineRegisterPublishedStreamingMesh(primal::graphics::PublishedStreamingMesh* mesh,
+                                                          const f32* lo, const f32* hi) {
+    auto* p = GetStdPipeline();
+    auto* scene = p ? p->GetCurrentScene() : nullptr;
+    if (!scene || !mesh || !lo || !hi || mesh->sections.empty()) return 0;
+    return scene->RegisterStreamingMesh(mesh, mesh->slot, {lo[0],lo[1],lo[2]}, {hi[0],hi[1],hi[2]});
+}
+
+EDITOR_INTERFACE u64 PipelineCreateStreamingMaterial(u64 albedo) {
+    auto* p = GetStdPipeline();
+    auto* fwd = p ? p->GetForwardRenderer() : nullptr;
+    return fwd ? fwd->CreateStreamingMaterial(albedo) : primal::graphics::rhi::handles::INVALID_DESCRIPTOR_SET;
 }
 
 EDITOR_INTERFACE void PipelineUpdateStreamingMeshEntity(
@@ -456,6 +524,20 @@ EDITOR_INTERFACE void PipelineApplyModePreset(u32 mode) {
         config.quality = lumen::LumenQualityPreset::Medium;
         p->SetLumenConfig(config);
     }
+}
+
+// BuiltinScenePipeline IDs are stable. Call between frames on the scene-renderer path.
+EDITOR_INTERFACE u32 PipelineSetBuiltinScenePipeline(u32 preset) {
+    auto* p = GetStdPipeline();
+    auto* renderer = p && p->IsEditorMode() ? p->GetForwardRenderer() : nullptr;
+    return renderer && renderer->SetBuiltinPipeline(static_cast<BuiltinScenePipeline>(preset));
+}
+
+// Select the Metal forward renderer's screen-space diffuse GI pass.
+EDITOR_INTERFACE u32 PipelineSetForwardScreenSpaceGI(u32 enabled) {
+    auto* p = GetStdPipeline();
+    auto* renderer = p && p->IsEditorMode() ? p->GetForwardRenderer() : nullptr;
+    return renderer && renderer->SetScreenSpaceGIEnabled(enabled != 0);
 }
 
 // ============================================================================
@@ -621,7 +703,331 @@ EDITOR_INTERFACE u32 EntityGetWorldAABB(id::id_type id, f32* out_min, f32* out_m
 
 namespace {
 StandardRenderPipeline* g_owned_pipeline = nullptr;
+std::unique_ptr<primal::fluid::FluidSession> g_fluid_session;
+std::unique_ptr<primal::fluid::PointCachePlayback> g_point_cache_playback;
+double g_point_cache_elapsed_seconds = 0.0;
+std::unique_ptr<graphics::fluid::OceanMesh> g_fluid_ocean_mesh;
+std::unique_ptr<graphics::fluid::LiquidMesh> g_fluid_liquid_mesh;
+primal::fluid::LiquidSurfaceMeshData g_fluid_liquid_surface;
+bool g_fluid_restore_physics_paused = false;
+std::string g_fluid_backend_status;
+bool g_fluid_restore_pass_flags = false;
+bool g_previous_fluid_pass_enabled = false;
+bool g_previous_froxel_pass_enabled = false;
+bool g_fluid_smoke_source_logged = false;
+std::array<std::uint64_t, 3> g_fluid_volume_slot_generation{};
+std::array<std::uint64_t, 3> g_fluid_volume_pending_generation{};
+std::array<bool, 3> g_fluid_volume_pending{};
+bool g_fluid_restore_froxel_config = false;
+volume::FroxelGridConfig g_previous_froxel_config{};
+std::array<rhi::CommandBufferHandle,3> g_fluid_commands{
+    rhi::handles::INVALID_COMMAND_BUFFER,rhi::handles::INVALID_COMMAND_BUFFER,
+    rhi::handles::INVALID_COMMAND_BUFFER};
+std::array<rhi::SyncHandle,3> g_fluid_fences{
+    rhi::handles::INVALID_SYNC,rhi::handles::INVALID_SYNC,rhi::handles::INVALID_SYNC};
+constexpr u64 kInvalidFloatSphereId = static_cast<u64>(id::invalid_id);
+u64 g_float_sphere_geometry_id = kInvalidFloatSphereId;
+u64 g_float_sphere_entity_id = kInvalidFloatSphereId;
 
+void unregister_float_sphere_entity() {
+    if (g_float_sphere_entity_id == kInvalidFloatSphereId) return;
+    PipelineUnregisterMeshEntity(g_float_sphere_entity_id);
+    g_float_sphere_entity_id = kInvalidFloatSphereId;
+}
+
+void destroy_float_sphere_mesh_cache() {
+    unregister_float_sphere_entity();
+    if (g_float_sphere_geometry_id != kInvalidFloatSphereId) {
+        ProceduralMeshDestroy(g_float_sphere_geometry_id);
+        g_float_sphere_geometry_id = kInvalidFloatSphereId;
+    }
+}
+
+bool publish_float_sphere_pose(StandardRenderPipeline* pipeline,
+                               const primal::fluid::SessionSnapshot& snapshot) {
+    if (!pipeline || snapshot.positions.empty()) return true;
+    // Defer registration until the Player has created its scene. The following
+    // update republishes the live body pose and creates the opaque entity.
+    if (!pipeline->GetCurrentScene()) return true;
+    if (g_float_sphere_geometry_id == kInvalidFloatSphereId) {
+        const f32 params[] = {0.15f, 32.0f, 24.0f};
+        const u64 meshId = ProceduralMeshCreate(0, params, 3);
+        if (meshId == kInvalidFloatSphereId) return false;
+        g_float_sphere_geometry_id = meshId;
+    }
+    if (g_float_sphere_entity_id == kInvalidFloatSphereId) {
+        const u64 entityId = PipelineRegisterMeshEntity(g_float_sphere_geometry_id, nullptr, 0);
+        if (entityId == kInvalidFloatSphereId) return false;
+        g_float_sphere_entity_id = entityId;
+    }
+    const auto& p = snapshot.positions.front();
+    const auto orientation = snapshot.orientations.empty()
+        ? primal::fluid::Vec3{0.0f, 0.0f, 0.0f}
+        : snapshot.orientations.front();
+    const f32 position[] = {p[0], p[1], p[2]};
+    const f32 rotation[] = {orientation[0], orientation[1], orientation[2]};
+    const f32 scale[] = {1.0f, 1.0f, 1.0f};
+    SetEntityTransform(static_cast<id::id_type>(g_float_sphere_entity_id),
+                       position, rotation, scale);
+    return true;
+}
+
+void destroy_fluid_commands(rhi::RHIDeviceBase* device) {
+    if (!device) return;
+    for (size_t i=0;i<g_fluid_commands.size();++i) {
+        if (g_fluid_commands[i] != rhi::handles::INVALID_COMMAND_BUFFER)
+            device->DestroyCommandBuffer(g_fluid_commands[i]);
+        if (g_fluid_fences[i] != rhi::handles::INVALID_SYNC)
+            device->DestroySync(g_fluid_fences[i]);
+        g_fluid_commands[i] = rhi::handles::INVALID_COMMAND_BUFFER;
+        g_fluid_fences[i] = rhi::handles::INVALID_SYNC;
+    }
+}
+
+void stop_fluid_session() {
+    auto* pipeline = GetStdPipeline();
+    if (pipeline && g_point_cache_playback)
+        pipeline->SetFluidParticles({});
+    if (pipeline && g_fluid_session) {
+        if (g_fluid_session->smokeVolume()) {
+            pipeline->ClearFluidVolumeGrid();
+            pipeline->SetFluidParticles({});
+        }
+        if (g_fluid_session->preset() == primal::fluid::SessionPreset::pour)
+            pipeline->SetFluidParticles({});
+        if (g_fluid_session->preset() == primal::fluid::SessionPreset::floating_sphere)
+            unregister_float_sphere_entity();
+        if (g_fluid_session->preset() == primal::fluid::SessionPreset::smoke) {
+            pipeline->SetFluidParticles({});
+            if (auto* pass = pipeline->GetFroxelFogPass()) {
+                volume::SparseVolumeConfig emptyConfig;
+                pass->SetVolumeParticles({}, emptyConfig);
+            }
+        }
+    }
+    if ((g_fluid_session || g_point_cache_playback) && pipeline && pipeline->GetDevice()) {
+        pipeline->GetDevice()->WaitIdle();
+        destroy_fluid_commands(pipeline->GetDevice());
+    }
+    if (g_fluid_ocean_mesh) {
+        auto* device = pipeline ? pipeline->GetDevice() : nullptr;
+        auto* scene = pipeline ? pipeline->GetCurrentScene() : nullptr;
+        auto* renderer = pipeline ? pipeline->GetForwardRenderer() : nullptr;
+        if (renderer) renderer->SetOceanMesh(nullptr);
+        if (device && scene) {
+            g_fluid_ocean_mesh->Shutdown(device, scene);
+        }
+        g_fluid_ocean_mesh.reset();
+    }
+    if (g_fluid_liquid_mesh) {
+        auto* device = pipeline ? pipeline->GetDevice() : nullptr;
+        auto* renderer = pipeline ? pipeline->GetForwardRenderer() : nullptr;
+        if (renderer) renderer->SetLiquidMesh(nullptr);
+        if (device) g_fluid_liquid_mesh->Shutdown(device);
+        g_fluid_liquid_mesh.reset();
+    }
+    g_fluid_liquid_surface = {};
+    if (pipeline) pipeline->SetFluidPreviewStudio(false);
+    if (pipeline && g_fluid_restore_froxel_config) {
+        auto settings = pipeline->GetSettings();
+        settings.froxel = g_previous_froxel_config;
+        pipeline->UpdateSettings(settings);
+    }
+    g_fluid_restore_froxel_config = false;
+    if (pipeline && g_fluid_restore_pass_flags) {
+        pipeline->SetPassEnabled(RenderPassID::FluidRender, g_previous_fluid_pass_enabled);
+        pipeline->SetPassEnabled(RenderPassID::FroxelFog, g_previous_froxel_pass_enabled);
+    }
+    g_fluid_restore_pass_flags = false;
+    if (g_fluid_restore_physics_paused && primal::simulation::is_initialized())
+        primal::simulation::set_running(false);
+    g_fluid_restore_physics_paused = false;
+    g_fluid_session.reset();
+    g_fluid_backend_status.clear();
+    g_fluid_smoke_source_logged = false;
+    g_fluid_volume_slot_generation.fill(0);
+    g_fluid_volume_pending_generation.fill(0);
+    g_fluid_volume_pending.fill(false);
+    g_point_cache_playback.reset();
+    g_point_cache_elapsed_seconds = 0.0;
+}
+
+bool publish_fluid_ocean(StandardRenderPipeline* pipeline, RenderScene* scene,
+                         rhi::RHICommandBuffer* command, u32 frameIndex) {
+    if (!g_fluid_ocean_mesh || !pipeline || !scene) return true;
+    auto* device = pipeline->GetDevice();
+    return device && command && g_fluid_ocean_mesh->PublishFrame(
+        device, scene, command, frameIndex, g_fluid_session ? g_fluid_session->simulationSeconds() : 0.0);
+}
+
+bool publish_fluid_liquid(StandardRenderPipeline* pipeline,
+                          rhi::RHICommandBuffer* command, u32 frameIndex) {
+    if (!g_fluid_liquid_mesh || !pipeline) return true;
+    auto* device = pipeline->GetDevice();
+    return device && command && !g_fluid_liquid_surface.indices.empty() &&
+        g_fluid_liquid_mesh->PublishFrame(
+            device, command, frameIndex, g_fluid_liquid_surface,
+            g_fluid_session ? g_fluid_session->simulationSeconds() : 0.0);
+}
+
+bool publish_fluid_volume(StandardRenderPipeline* pipeline, u32 frameIndex) {
+    if (!pipeline || !g_fluid_session) return true;
+    const auto* field = g_fluid_session->smokeVolume();
+    if (!field) return true;
+    if (pipeline->PrepareFluidVolumeFrame()) {
+        g_fluid_volume_slot_generation.fill(0);
+        g_fluid_volume_pending.fill(false);
+    }
+    const u32 slot = frameIndex % static_cast<u32>(g_fluid_volume_slot_generation.size());
+    const std::uint64_t generation = g_fluid_session->smokeVolumeGeneration();
+    if (g_fluid_volume_slot_generation[slot] == generation) return true;
+    const size_t cellCount = size_t(field->resolutionX) * field->resolutionY * field->resolutionZ;
+    const auto& density = field->opticalDensity();
+    if (density.size() != cellCount || field->temperatureKelvin.size() != cellCount) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] explosion volume field has inconsistent dimensions" << std::endl;
+        return false;
+    }
+    std::vector<graphics::fluid::FluidVolumeCell> cells(cellCount);
+    for (size_t i = 0; i < cellCount; ++i)
+        cells[i] = {density[i], field->temperatureKelvin[i]};
+    graphics::fluid::FluidVolumeGrid volume;
+    volume.dimensions = {field->resolutionX, field->resolutionY, field->resolutionZ};
+    volume.originMeters = {field->originMeters[0], field->originMeters[1], field->originMeters[2]};
+    volume.extentMeters = {field->extentMeters[0], field->extentMeters[1], field->extentMeters[2]};
+    volume.cells = cells;
+    volume.materialOffsetMeters = field->materialOffsetMeters;
+    volume.extinctionSquareMetersPerKg = g_fluid_session->smokeExtinctionM2PerKg();
+    volume.heatEmissionScale = 2.8f;
+    if (!pipeline->SetFluidVolumeGrid(volume, frameIndex)) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] explosion volume upload rejected" << std::endl;
+        return false;
+    }
+    g_fluid_volume_pending_generation[slot] = generation;
+    g_fluid_volume_pending[slot] = true;
+    return true;
+}
+
+bool set_fluid_snapshot() {
+    auto* pipeline = GetStdPipeline();
+    if (!pipeline || !g_fluid_session) return false;
+    primal::fluid::SessionSnapshot snapshot;
+    std::string error;
+    if (!g_fluid_session->Sample(snapshot, error)) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] sample failed: " << error << std::endl;
+        return false;
+    }
+    const std::string backendStatus = snapshot.solverBackend +
+        (snapshot.solverDeviceName.empty() ? std::string{} : " on " + snapshot.solverDeviceName) +
+        (snapshot.solverFallbackReason.empty() ? std::string{} : ": " + snapshot.solverFallbackReason);
+    if (backendStatus != g_fluid_backend_status) {
+        g_fluid_backend_status = backendStatus;
+        PRIMAL_LOG_STREAM(Info, "Engine") << "[FluidSession] solver backend " << backendStatus << std::endl;
+    }
+    if (g_fluid_session->smokeVolume()) return true;
+    if (g_fluid_session->preset() == primal::fluid::SessionPreset::pour) {
+        primal::fluid::LiquidSurfaceMeshData surface;
+        std::string surfaceError;
+        if (!primal::fluid::BuildLiquidSurfaceMesh(
+                g_fluid_session->liquidParticles(), snapshot.liquidSurfaceMesh,
+                surface, &surfaceError)) {
+            PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] liquid mesh build failed: "
+                << surfaceError << std::endl;
+            return false;
+        }
+        g_fluid_liquid_surface = std::move(surface);
+        return pipeline->SetFluidParticles({});
+    }
+    if (g_fluid_session->preset() == primal::fluid::SessionPreset::smoke) {
+        auto* device = pipeline->GetDevice();
+        if (device && device->GetPlatform() == graphics::rhi::RHIPlatform::Dawn) {
+            std::vector<graphics::fluid::FluidParticle> particles;
+            particles.reserve(snapshot.positions.size());
+            const float extinctionAreaM2PerKg = g_fluid_session->smokeExtinctionM2PerKg();
+            bool hasExtinction = false;
+            for (size_t i = 0; i < snapshot.positions.size(); ++i) {
+                const auto& p = snapshot.positions[i];
+                const float rho = i < snapshot.densityKgPerM3.size() ? snapshot.densityKgPerM3[i] : 0.0f;
+                const float extinction = std::max(0.0f, rho) * extinctionAreaM2PerKg;
+                hasExtinction = hasExtinction || extinction > 0.0f;
+                particles.push_back({primal::math::v3{p[0], p[1], p[2]}, 0.18f,
+                                     extinction});
+            }
+            if (!hasExtinction) particles.clear();
+            if (!pipeline->SetFluidParticles(particles)) {
+                PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] Dawn smoke fallback rejected snapshot" << std::endl;
+                return false;
+            }
+            return true;
+        }
+        auto* pass = pipeline->GetFroxelFogPass();
+        // The pass is created lazily by the first render. Keep the session
+        // alive; the next Player update republishes this same native snapshot.
+        if (!pass) {
+            static bool deferredLogged = false;
+            if (!deferredLogged) {
+                PRIMAL_LOG_STREAM(Info, "Engine") << "[FluidSession] smoke snapshot deferred until FroxelFogPass initialization" << std::endl;
+                deferredLogged = true;
+            }
+            return true;
+        }
+        std::vector<volume::VolumeParticle> particles;
+        particles.reserve(snapshot.positions.size());
+        // Convert the smoke material's mass-specific extinction (m^2/kg) to
+        // the Froxel particle extinction coefficient (1/m): rho * kappa.
+        const float extinctionAreaM2PerKg = g_fluid_session->smokeExtinctionM2PerKg();
+        for (size_t i=0;i<snapshot.positions.size();++i) {
+            const auto& p = snapshot.positions[i];
+            const float rho = i < snapshot.densityKgPerM3.size() ? snapshot.densityKgPerM3[i] : 0.0f;
+            // SI map: density kg/m^3 times mass-specific extinction m^2/kg gives 1/m.
+            // Slightly wider reconstruction blobs avoid undersampling 8 cm solver
+            // particles on the default 8 cm sparse-volume voxel grid.
+            particles.push_back({p[0],p[1],p[2],0.18f,std::max(0.0f,rho)*extinctionAreaM2PerKg});
+        }
+        volume::SparseVolumeConfig config;
+        config.voxel_size = 0.08f;
+        if (!g_fluid_smoke_source_logged) {
+            float maxSourceDensity = 0.0f;
+            for (const auto& particle : particles) maxSourceDensity = std::max(maxSourceDensity, particle.density);
+            PRIMAL_LOG_STREAM(Info, "Engine") << "[FluidSession] smoke Froxel source particles=" << particles.size()
+                << " smokeExtinctionM2PerKg=" << extinctionAreaM2PerKg
+                << " maxExtinctionSource=" << maxSourceDensity << " 1/m"
+                << " radius=0.18m voxel=0.08m" << std::endl;
+            g_fluid_smoke_source_logged = true;
+        }
+        std::string volumeError;
+        if (!pass->SetVolumeParticles(particles, config, &volumeError)) {
+            PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] smoke Froxel source rejected: " << volumeError << std::endl;
+            return false;
+        }
+        return true;
+    }
+    if (g_fluid_session->preset() == primal::fluid::SessionPreset::floating_sphere) {
+        return publish_float_sphere_pose(pipeline, snapshot);
+    }
+    return true;
+}
+
+bool set_point_cache_snapshot(double seconds) {
+    auto* pipeline = GetStdPipeline();
+    if (!pipeline || !g_point_cache_playback) return false;
+    primal::fluid::PointCacheFrame frame;
+    std::string error;
+    if (!g_point_cache_playback->Sample(seconds, frame, error)) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[PointCachePlayback] sample failed: " << error << std::endl;
+        return false;
+    }
+    if (!frame.hasFrame) return pipeline->SetFluidParticles({});
+    std::vector<graphics::fluid::FluidParticle> particles;
+    particles.reserve(frame.positions.size());
+    for (const auto& p : frame.positions)
+        particles.push_back({primal::math::v3{p[0],p[1],p[2]},0.08f});
+    if (!pipeline->SetFluidParticles(particles)) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[PointCachePlayback] particle upload rejected at frame "
+            << frame.frameId << " (" << particles.size() << " points)" << std::endl;
+        return false;
+    }
+    return true;
+}
 // Forward declaration for PipelineRenderFrameInternal, defined later
 // in the file. Both extern "C" entry points (PipelineRenderFrame and
 // PipelineRenderFrameForEditorCamera) need to reach it; the full
@@ -663,11 +1069,291 @@ EDITOR_INTERFACE u32 CreateStandardRenderPipeline(u64 device_handle) {
 }
 
 EDITOR_INTERFACE void DestroyStandardRenderPipeline() {
+    stop_fluid_session();
+    destroy_float_sphere_mesh_cache();
     if (g_owned_pipeline) {
         g_owned_pipeline->Shutdown();
         delete g_owned_pipeline;
         g_owned_pipeline = nullptr;
     }
+}
+
+EDITOR_INTERFACE u32 FluidSessionStartCase(const char* case_file) {
+    auto* pipeline = GetStdPipeline();
+    if (!pipeline || !case_file || !*case_file) return 0;
+    primal::fluid::SessionConfig config;
+    std::string error;
+    if (!primal::fluid::ParseFluidSessionCase(case_file, config, error)) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] invalid case: " << error << std::endl;
+        return 0;
+    }
+    if (config.preset == primal::fluid::SessionPreset::grid) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] grid caches are viewed in the Fluid Workbench" << std::endl;
+        return 0;
+    }
+    if (config.preset == primal::fluid::SessionPreset::points) {
+        auto playback = std::make_unique<primal::fluid::PointCachePlayback>();
+        std::filesystem::path cachePath = std::filesystem::u8path(config.cachePath);
+        if (cachePath.is_relative())
+            cachePath = std::filesystem::u8path(case_file).parent_path() / cachePath;
+        if (!playback->Load(primal::pfx::cache_file::utf8(cachePath).c_str(), config.fps, config.metersPerUnit,
+                            config.upAxis.c_str(), error)) {
+            PRIMAL_LOG_STREAM(Error, "Engine") << "[PointCachePlayback] load failed: " << error << std::endl;
+            return 0;
+        }
+        const auto frameCount = playback->frameCount();
+        const auto pointCount = playback->pointCount();
+        const auto firstFrame = playback->firstFrameId();
+        const auto lastFrame = playback->lastFrameId();
+        stop_fluid_session();
+        pipeline = GetStdPipeline();
+        if (!pipeline) return 0;
+        g_previous_fluid_pass_enabled = pipeline->IsPassEnabled(RenderPassID::FluidRender);
+        g_previous_froxel_pass_enabled = pipeline->IsPassEnabled(RenderPassID::FroxelFog);
+        g_fluid_restore_pass_flags = true;
+        pipeline->SetPassEnabled(RenderPassID::FluidRender, true);
+        g_point_cache_playback = std::move(playback);
+        g_point_cache_elapsed_seconds = 0.0;
+        if (!set_point_cache_snapshot(0.0)) {
+            stop_fluid_session();
+            return 0;
+        }
+        PRIMAL_LOG_STREAM(Info, "Engine") << "[PointCachePlayback] loaded " << cachePath.string()
+            << " frames=" << frameCount << " points=" << pointCount
+            << " timeline=" << firstFrame << ".." << lastFrame
+            << " fps=" << config.fps << " metersPerUnit=" << config.metersPerUnit
+            << " upAxis=" << config.upAxis << std::endl;
+        return 1;
+    }
+    stop_fluid_session();
+    pipeline = GetStdPipeline();
+    if (!pipeline) return 0;
+    g_previous_fluid_pass_enabled = pipeline->IsPassEnabled(RenderPassID::FluidRender);
+    g_previous_froxel_pass_enabled = pipeline->IsPassEnabled(RenderPassID::FroxelFog);
+    g_fluid_restore_pass_flags = true;
+    if (config.preset == primal::fluid::SessionPreset::smoke) {
+        // Native smoke owns a temporary visible Froxel medium. A standalone
+        // Player scene commonly has fog disabled and zero fog RGB; the scene
+        // environment bridge maps those values to extinction/albedo zero,
+        // which leaves the gas source with no scattered radiance.
+        const auto& current = pipeline->GetSettings();
+        g_previous_froxel_config = current.froxel;
+        g_fluid_restore_froxel_config = true;
+        auto settings = current;
+        settings.froxel.extinction_scale = std::max(settings.froxel.extinction_scale, 0.1f);
+        settings.froxel.scattering_albedo = std::max(settings.froxel.scattering_albedo, 0.85f);
+        settings.froxel.ambient_intensity = std::max(settings.froxel.ambient_intensity, 0.3f);
+        settings.froxel.density_threshold = std::min(settings.froxel.density_threshold, 0.01f);
+        settings.froxel.density_fade_range = std::max(settings.froxel.density_fade_range, 10.0f);
+        pipeline->UpdateSettings(settings);
+        PRIMAL_LOG_STREAM(Info, "Engine") << "[FluidSession] smoke Froxel optics enabled (extinction="
+            << settings.froxel.extinction_scale << " albedo=" << settings.froxel.scattering_albedo
+            << " ambient=" << settings.froxel.ambient_intensity << ")" << std::endl;
+    }
+    const bool worldWasInitialized = primal::simulation::is_initialized();
+    const bool wasRunning = worldWasInitialized && primal::simulation::running();
+    auto session = std::make_unique<primal::fluid::FluidSession>();
+    const bool initializeWorld = config.preset == primal::fluid::SessionPreset::floating_sphere &&
+                                 !worldWasInitialized;
+    if (!session->Configure(config, initializeWorld, error, pipeline->GetDevice(), true)) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] configure failed: " << error << std::endl;
+        stop_fluid_session();
+        return 0;
+    }
+    if (config.preset == primal::fluid::SessionPreset::ocean ||
+        config.preset == primal::fluid::SessionPreset::floating_sphere) {
+        auto* scene = pipeline->GetCurrentScene();
+        auto* device = pipeline->GetDevice();
+        auto mesh = std::make_unique<graphics::fluid::OceanMesh>();
+        graphics::fluid::OceanGridDesc desc;
+        desc.minX = -8.0f; desc.maxX = 8.0f; desc.minZ = -8.0f; desc.maxZ = 8.0f;
+        desc.baseY = config.preset == primal::fluid::SessionPreset::floating_sphere ? 0.4f : 0.0f;
+        desc.depthMeters = 3.0f; desc.flowX = config.flowMetersPerSecond; desc.resolution = 64;
+        if (config.preset == primal::fluid::SessionPreset::ocean) {
+            const auto& waves = primal::fluid::kOceanPresetWaves;
+            desc.waves.assign(waves.begin(), waves.end());
+            desc.flowMap = config.flowMap;
+        }
+        if (!scene || !device || !mesh->Initialize(device, scene, desc)) {
+            if (scene && device) mesh->Shutdown(device, scene);
+            PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] OceanMesh initialization failed" << std::endl;
+            stop_fluid_session();
+            return 0;
+        }
+        g_fluid_ocean_mesh = std::move(mesh);
+        if (auto* renderer = pipeline->GetForwardRenderer())
+            renderer->SetOceanMesh(g_fluid_ocean_mesh.get());
+    }
+    if (config.preset == primal::fluid::SessionPreset::pour) {
+        auto* device = pipeline->GetDevice();
+        auto mesh = std::make_unique<graphics::fluid::LiquidMesh>();
+        if (!device || !mesh->Initialize(device)) {
+            PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] LiquidMesh initialization failed" << std::endl;
+            stop_fluid_session();
+            return 0;
+        }
+        g_fluid_liquid_mesh = std::move(mesh);
+        if (auto* renderer = pipeline->GetForwardRenderer())
+            renderer->SetLiquidMesh(g_fluid_liquid_mesh.get());
+        pipeline->SetPassEnabled(RenderPassID::FluidRender, false);
+    } else if (config.preset == primal::fluid::SessionPreset::explosion) {
+        pipeline->SetPassEnabled(RenderPassID::FluidRender, true);
+    } else if (config.preset == primal::fluid::SessionPreset::smoke)
+        pipeline->SetPassEnabled(RenderPassID::FroxelFog, true);
+    if (config.preset == primal::fluid::SessionPreset::floating_sphere && !wasRunning) {
+        primal::simulation::set_running(true);
+        g_fluid_restore_physics_paused = worldWasInitialized;
+    }
+    g_fluid_session = std::move(session);
+    if (!set_fluid_snapshot()) { stop_fluid_session(); return 0; }
+    return 1;
+}
+
+EDITOR_INTERFACE u32 FluidSessionAdvanceLogic(double elapsed_seconds) {
+    if (g_point_cache_playback) {
+        if (!std::isfinite(elapsed_seconds) || elapsed_seconds < 0.0f) {
+            PRIMAL_LOG_STREAM(Error, "Engine") << "[PointCachePlayback] invalid elapsed time" << std::endl;
+            return 0;
+        }
+        const double next = g_point_cache_elapsed_seconds + static_cast<double>(elapsed_seconds);
+        if (!std::isfinite(next)) return 0;
+        g_point_cache_elapsed_seconds = next;
+        return 1;
+    }
+    if (!g_fluid_session) return 0;
+    std::string error;
+    if (!g_fluid_session->Advance(elapsed_seconds, error)) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] advance failed: " << error << std::endl;
+        return 0;
+    }
+    return 1;
+}
+
+EDITOR_INTERFACE u32 FluidSessionPublish() {
+    if (g_point_cache_playback) return set_point_cache_snapshot(g_point_cache_elapsed_seconds);
+    return set_fluid_snapshot();
+}
+
+EDITOR_INTERFACE u32 FluidSessionSetTimeScales(f32 smoke, f32 water) {
+    if (!g_fluid_session) return 0;
+    std::string error;
+    if (g_fluid_session->SetTimeScales(smoke, water, error)) return 1;
+    PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] " << error << std::endl;
+    return 0;
+}
+
+EDITOR_INTERFACE u32 FluidSessionUpdate(f32 elapsed_seconds) {
+    const double previousCacheTime = g_point_cache_elapsed_seconds;
+    if (!FluidSessionAdvanceLogic(elapsed_seconds)) return 0;
+    if (FluidSessionPublish()) return 1;
+    g_point_cache_elapsed_seconds = previousCacheTime;
+    return 0;
+}
+
+EDITOR_INTERFACE u32 FluidSessionReadClockSample(FluidClockSample* sample) {
+    if (!sample || (!g_fluid_session && !g_point_cache_playback)) return 0;
+    FluidClockSample result{};
+    // FNV-1a over the actual fields, excluding time and object padding. Only
+    // the explicit observation path reads back or hashes simulation state.
+    result.state_hash = 14695981039346656037ull;
+    auto hashValues = [&](const auto& values) {
+        for (auto byte : std::as_bytes(std::span(values))) {
+            result.state_hash ^= std::to_integer<std::uint8_t>(byte);
+            result.state_hash *= 1099511628211ull;
+        }
+    };
+    std::string error;
+    if (g_point_cache_playback) {
+        primal::fluid::PointCacheFrame frame;
+        if (!g_point_cache_playback->Sample(g_point_cache_elapsed_seconds, frame, error)) return 0;
+        result.seconds = g_point_cache_elapsed_seconds;
+        result.count = static_cast<u32>(frame.positions.size());
+        if (result.count) std::copy_n(frame.positions.front().data(), 3, result.position);
+        hashValues(frame.positions);
+    } else if (const auto* volume = g_fluid_session->smokeVolume()) {
+        result.seconds = volume->timeSeconds;
+        result.count = static_cast<u32>(volume->densityKgPerM3.size());
+        hashValues(volume->densityKgPerM3);
+        hashValues(volume->temperatureKelvin);
+        hashValues(volume->velocityMetersPerSecond);
+    } else {
+        primal::fluid::SessionSnapshot state;
+        if (!g_fluid_session->Sample(state, error)) return 0;
+        result.seconds = state.seconds;
+        result.count = static_cast<u32>(state.positions.size());
+        if (result.count) {
+            std::copy_n(state.positions.front().data(), 3, result.position);
+            std::copy_n(state.velocities.front().data(), 3, result.velocity);
+        }
+        hashValues(state.positions);
+        hashValues(state.velocities);
+        hashValues(state.orientations);
+        hashValues(state.densityKgPerM3);
+        hashValues(std::array{state.totalMassKg, state.maxDensityError, state.submergedFraction});
+    }
+    *sample = result;
+    return 1;
+}
+
+EDITOR_INTERFACE void FluidSessionStop() { stop_fluid_session(); }
+
+EDITOR_INTERFACE u32 FluidSessionSetPreviewStudio(u32 enabled) {
+    auto* pipeline = GetStdPipeline();
+    return g_fluid_session && pipeline && pipeline->SetFluidPreviewStudio(enabled != 0);
+}
+
+EDITOR_INTERFACE u32 FluidSessionGetPreviewBounds(f32* minimum, f32* maximum) {
+    if (!minimum || !maximum || !g_fluid_session) return 0;
+    if (const auto* field = g_fluid_session->smokeVolume()) {
+        for (size_t axis = 0; axis < 3; ++axis) {
+            minimum[axis] = field->originMeters[axis];
+            maximum[axis] = minimum[axis] + field->extentMeters[axis];
+        }
+        // Frame the visible plume. Empty headroom in the solver domain is kept
+        // for advection and should not shrink the initial flash in the preview.
+        const std::array<u32,3> dimensions{field->resolutionX, field->resolutionY, field->resolutionZ};
+        std::array<std::vector<double>,3> massByAxis;
+        for (size_t axis = 0; axis < 3; ++axis) massByAxis[axis].resize(dimensions[axis], 0.0);
+        const float* density = field->opticalDensity().data();
+        double total = 0.0;
+        for (u32 z = 0; z < field->resolutionZ; ++z) {
+            double slab = 0.0;
+            for (u32 y = 0; y < field->resolutionY; ++y) {
+                double row = 0.0;
+                for (double& column : massByAxis[0]) {
+                    column += *density;
+                    row += *density++;
+                }
+                massByAxis[1][y] += row;
+                slab += row;
+            }
+            massByAxis[2][z] = slab;
+            total += slab;
+        }
+        if (total > 1e-6) {
+            for (size_t axis = 0; axis < 3; ++axis) {
+                const auto& weights = massByAxis[axis];
+                u32 lo = 0, hi = dimensions[axis] - 1;
+                const double tail = total * 0.003;
+                for (double sum = 0; lo < hi && sum + weights[lo] < tail; ++lo) sum += weights[lo];
+                for (double sum = 0; hi > lo && sum + weights[hi] < tail; --hi) sum += weights[hi];
+                const float cell = field->extentMeters[axis] / dimensions[axis];
+                const float center = field->originMeters[axis] + cell * (lo + hi + 1) * 0.5f;
+                const float halfSpan = std::max(axis == 1 ? 0.82f : 1.05f, cell * (hi - lo + 1) * 0.5f + 0.32f);
+                minimum[axis] = center - halfSpan;
+                maximum[axis] = center + halfSpan;
+            }
+        }
+        return 2;
+    }
+    if (g_fluid_session->preset() != primal::fluid::SessionPreset::pour) return 0;
+    // Includes the initial block, landing area and subsequent spread across the basin.
+    const float halfWidth = g_fluid_session->liquidBasinHalfWidthMeters() + 0.10f;
+    const std::array<f32,3> low{-halfWidth,0.0f,-halfWidth},
+        high{halfWidth,g_fluid_session->liquidPreviewHeightMeters(),halfWidth};
+    std::copy(low.begin(), low.end(), minimum);
+    std::copy(high.begin(), high.end(), maximum);
+    return 1;
 }
 
 // ============================================================================
@@ -865,8 +1551,82 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
     // Sync ECS lights to RenderScene (Path B lights source). Idempotent per-frame.
     scene_sync::SyncLightsFromECS(*scene);
 
-    p->Render(*scene, view, entry->texture->GetHandle(), desc,
-              rhi::handles::INVALID_SYNC);
+    if (g_fluid_session || g_point_cache_playback) {
+        auto* device = p->GetDevice();
+        if (!device) return 0;
+        const u32 frameIndex = static_cast<u32>(p->GetFrameCount());
+        const size_t slot = frameIndex % g_fluid_commands.size();
+        if (g_fluid_fences[slot] != rhi::handles::INVALID_SYNC) {
+            if (!device->WaitForSync(g_fluid_fences[slot], 10000)) {
+                PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] previous frame did not complete" << std::endl;
+                return 0;
+            }
+            device->DestroyCommandBuffer(g_fluid_commands[slot]);
+            device->DestroySync(g_fluid_fences[slot]);
+            g_fluid_commands[slot] = rhi::handles::INVALID_COMMAND_BUFFER;
+            g_fluid_fences[slot] = rhi::handles::INVALID_SYNC;
+        }
+        // Rotate the Vulkan upload arenas and tag transient framebuffer and
+        // image-view destruction before recording. The slot fence above proves
+        // completion of the submission that EndFrame is about to retire.
+        const bool vulkanFrame = device->GetPlatform() == rhi::RHIPlatform::Vulkan;
+        if (vulkanFrame) device->BeginFrame();
+        const auto abortFrame = [&]() -> u32 {
+            if (vulkanFrame) {
+                // A failed recording has no new slot fence. Finish older work
+                // before the caller can retry and rotate this slot again.
+                device->WaitIdle();
+                device->EndFrame();
+            }
+            return 0;
+        };
+        if (!publish_fluid_volume(p, frameIndex)) return abortFrame();
+        const auto commandHandle = device->CreateCommandBuffer(rhi::CommandQueueType::Graphics);
+        if (commandHandle == rhi::handles::INVALID_COMMAND_BUFFER) return abortFrame();
+        auto* command = rhi::GetCommandBuffer(commandHandle);
+        if (!command || !command->Initialize() || !command->Begin()) {
+            device->DestroyCommandBuffer(commandHandle);
+            return abortFrame();
+        }
+        if (!publish_fluid_ocean(p, scene, command, frameIndex) ||
+            !publish_fluid_liquid(p, command, frameIndex)) {
+            command->End();
+            device->DestroyCommandBuffer(commandHandle);
+            PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] water mesh frame publication failed" << std::endl;
+            return abortFrame();
+        }
+        p->RenderWithCommandBuffer(*scene, view, entry->texture->GetHandle(), desc,
+                                   command, frameIndex % 3u, commandHandle,
+                                   rhi::handles::INVALID_SYNC);
+        if (!command->End()) { device->DestroyCommandBuffer(commandHandle); return abortFrame(); }
+        const auto fence = device->CreateSync();
+        if (fence == rhi::handles::INVALID_SYNC) {
+            device->DestroyCommandBuffer(commandHandle);
+            return abortFrame();
+        }
+        rhi::QueueSubmitInfo submit{};
+        submit.cmdBuffer = commandHandle;
+        submit.signalFence = fence;
+        if (!device->Submit(submit)) {
+            device->DestroySync(fence);
+            device->DestroyCommandBuffer(commandHandle);
+            return abortFrame();
+        }
+        if (g_fluid_volume_pending[slot]) {
+            g_fluid_volume_slot_generation[slot] = g_fluid_volume_pending_generation[slot];
+            g_fluid_volume_pending_generation[slot] = 0;
+            g_fluid_volume_pending[slot] = false;
+        }
+        g_fluid_commands[slot] = commandHandle;
+        g_fluid_fences[slot] = fence;
+        if (vulkanFrame) {
+            device->EndFrame();
+            return 1;
+        }
+    } else {
+        p->Render(*scene, view, entry->texture->GetHandle(), desc,
+                  rhi::handles::INVALID_SYNC);
+    }
 
     // Drain the RHI garbage collector. The default RenderSystem path
     // calls device->BeginFrame()/EndFrame() which set currentFrame_ and
@@ -1388,6 +2148,13 @@ EDITOR_INTERFACE u32 UpdateSceneEnvironment(const f32* params)
 // ============================================================================
 // HDR Environment / Skybox
 // ============================================================================
+
+// Linear RGB radiance used by the forward preview when the scene has no sun.
+EDITOR_INTERFACE void PipelineSetFallbackDirectionalRadiance(f32 r, f32 g, f32 b) {
+    auto* pipeline = GetStdPipeline();
+    if (pipeline && pipeline->GetForwardRenderer())
+        pipeline->GetForwardRenderer()->SetLightColor({r,g,b,1.f});
+}
 
 // Load an equirectangular .hdr as the viewport environment: visible skybox
 // plus baked IBL (irradiance / prefilter / BRDF LUT). The bake runs

@@ -239,6 +239,7 @@ static float SampleShadow(float2 uv, texture2d<float> tex) {
     constexpr sampler s(coord::normalized, filter::nearest, mip_filter::none, address::clamp_to_edge);
     return tex.sample(s, uv).r;
 }
+
 static float3 SampleIrradiance(float3 dir, texturecube<float> tex) {
     constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);
     return tex.sample(s, dir).rgb;
@@ -331,10 +332,70 @@ fragment float4 fragmentLighting_v3(
             shadowCoord.y >= 0.0 && shadowCoord.y <= 1.0 &&
             shadowCoord.z >= 0.0 && shadowCoord.z <= 1.0) {
             float shadowDepth = SampleShadow(shadowCoord.xy, shadowVisibility);
-            shadow = (shadowCoord.z - 0.005) > shadowDepth ? 0.3 : 1.0;
+            // 2026-11-27 root fix: the slope-soft compare
+            // saturate((d-z)*500+0.5) placed LIT pixels at 0.5 and occluded
+            // pixels at ~0.4 (≈20% contrast → read as "sun casts no shadow").
+            // Proper binary compare. Bias must exceed the depth ramp across
+            // half a shadow texel (DIAG 2/3 showed z≈D pixelwise — the
+            // compare failed by ±1-texel slope noise, i.e. acne):
+            // texelDepth = (far-near)/2048 ≈ 0.0095 of range → half ≈ 0.005
+            // at 40° sun elevation; real occluders (0.72m tabletop) move
+            // depth by ~0.024 ≫ bias. Hard 0 in shadow for demo clarity.
+            shadow = (shadowCoord.z - 0.006 > shadowDepth) ? 0.0f : 1.0f;
         }
     }
+    // TEMP DIAG: shadowParams.z encodes the diag mode (PRIMAL_IOS_SHADOW_DIAG):
+    //   1 = binary shadow mask (white=lit, black=shadow)
+    //   2 = raw sampled map depth D(shadowCoord.xy) (0=black .. 1=white)
+    //   3 = raw reprojection depth shadowCoord.z (0=black .. 1=white)
+    //   4 = R=z, G=D in one frame (exposure-invariant per-pixel comparison)
+    if (sceneData.shadowParams.z > 1.5) {
+        float4 shadowClipD = sceneData.shadowMatrix0 * float4(worldPos, 1.0);
+        float3 scD = shadowClipD.xyz / shadowClipD.w;
+        float2 uvD = float2(scD.x * 0.5 + 0.5, scD.y * -0.5 + 0.5);
+        float rawZ = scD.z;
+        float rawD = SampleShadow(uvD, shadowVisibility);
+        if (sceneData.shadowParams.z > 3.5) {
+            return float4(saturate(rawZ), saturate(rawD), 0.0, 1.0);
+        }
+        float gray = (sceneData.shadowParams.z > 2.5) ? rawZ : rawD;
+        return float4(float3(saturate(gray)), 1.0f);
+    }
+    if (sceneData.shadowParams.z > 0.5) {
+        return float4(float3(shadow), 1.0f);
+    }
     Lo *= shadow;
+
+    // Punctual lights (Point/Spot) — P0 接线（2026-11-27）：ForwardLightBuffer
+    // 一直被 C++ 填充（[LightBuf] dir=1 punc=1）并绑在 buffer(13)，但本函数
+    // 从未读取——编辑器路径拖点光源完全无视觉反馈（桌面+真机同病，即
+    // 「点光接进 deferred」P0 欠账）。无影贡献：点光 cube shadow 未实现
+    // （shadowIndex 恒 -1）；M1 拖灯演示的可见性依赖此循环。M1 仅接点光
+    // （lightType=1）；聚光灯还用内外锥裁剪入射光。
+    for (uint pli = 0u; pli < lightBuffer.punctualLightCount; ++pli) {
+        const LightParameters pl = lightBuffer.lights[pli];
+        if (pl.lightType != 1 && pl.lightType != 2) continue;
+        const float3 delta = pl.position - worldPos;
+        const float dist = length(delta);
+        const float range = max(pl.range, 1e-4);
+        float att = saturate(1.0 - dist / range);
+        att *= att;
+        if (att <= 0.0) continue;
+        const float3 pl_l = delta / max(dist, 1e-4);
+        if (pl.lightType == 2) {
+            // ForwardLightBuffer stores outer and inner cosine in this order.
+            float cone = dot(pl.direction, -pl_l);
+            att *= saturate((cone - pl.cosUmbra) / max(pl.cosPenumbra - pl.cosUmbra, 1e-5f));
+        }
+        const float pl_ndl = saturate(dot(N, pl_l));
+        if (pl_ndl <= 0.0) continue;
+        const float3 pl_h = normalize(V + pl_l);
+        const float3 pl_spec = SpecularBRDF(N, V, pl_l, roughness, F0);
+        const float3 pl_f = FresnelSchlick(max(dot(pl_h, V), 0.0), F0);
+        const float3 pl_kd = (float3(1.0) - pl_f) * (1.0 - metallic);
+        Lo += (pl_kd * albedo / PI + pl_spec) * pl.color * pl.intensity * pl_ndl * att;
+    }
+
 
     // IBL ambient
     float3 F_ibl = FresnelSchlickRoughness(max(dot(N, V), 0.0), F0, roughness);
@@ -375,6 +436,62 @@ fragment float4 fragmentBlit(
     color = toneMap(color);
 
     return float4(color, 1.0);
+}
+
+// One diffuse bounce from the current frame. March in metres in the scan's
+// world space, testing each segment against the visible depth layer.
+fragment float4 fragmentBlitSSGI(
+    VertexOut in [[stage_in]],
+    texture2d<float> lit [[texture(0)]],
+    texture2d<float> albedo [[texture(2)]],
+    texture2d<float> normals [[texture(3)]],
+    texture2d<float> depth [[texture(4)]],
+    texture2d<float> orm [[texture(5)]],
+    constant ViewData& camera [[buffer(6)]])
+{
+    constexpr sampler linear(coord::normalized, filter::linear, address::clamp_to_edge);
+    constexpr sampler nearest(coord::normalized, filter::nearest, address::clamp_to_edge);
+    float3 color = lit.sample(linear, in.uv).rgb;
+    float z = depth.sample(nearest, in.uv).r;
+    if (z >= 1.0f) return float4(toneMap(color), 1);
+
+    float2 ndc = in.uv * float2(2,-2) + float2(-1,1);
+    float4 world = camera.invViewProjection * float4(ndc, z, 1);
+    float3 n = normalize(normals.sample(nearest, in.uv).xyz * 2 - 1);
+    float3 origin = world.xyz / world.w + n * .015f;
+    float3 axis = abs(n.z) < .9f ? float3(0,0,1) : float3(0,1,0);
+    float3 tangent = normalize(cross(axis,n));
+    float3 bitangent = cross(n,tangent);
+    float3 incoming = 0;
+    constexpr uint rayCount = 8;
+    for (uint ray = 0; ray < rayCount; ++ray) {
+        // Fixed cosine-weighted hemisphere samples avoid temporal noise on camera motion.
+        float u = (float(ray) + .5f) / rayCount;
+        float phi = float(ray) * 2.39996323f;
+        float3 direction = sqrt(u)*(cos(phi)*tangent + sin(phi)*bitangent) + sqrt(1-u)*n;
+        for (uint step = 1; step <= 8; ++step) {
+            float t = .023f * float(step*step);
+            float3 samplePos = origin + t*direction;
+            float4 clip = camera.viewProjection * float4(samplePos,1);
+            if (clip.w <= 0) break;
+            float3 pos = clip.xyz / clip.w;
+            float2 uv = pos.xy * float2(.5f,-.5f) + .5f;
+            if (any(uv <= 0) || any(uv >= 1) || pos.z < 0 || pos.z >= 1) break;
+            float sceneZ = depth.sample(nearest,uv).r;
+            if (pos.z < sceneZ) continue;
+            float4 hit = camera.invViewProjection * float4(pos.xy,sceneZ,1);
+            // Reject silhouettes and discontinuities where the ray has stepped
+            // behind unrelated foreground geometry.
+            if (distance(samplePos,hit.xyz/hit.w) > .025f + .046f*step) break;
+            float3 senderNormal = normalize(normals.sample(nearest,uv).xyz*2-1);
+            if (dot(senderNormal,-direction) > .05f)
+                incoming += lit.sample(nearest,uv).rgb;
+            break;
+        }
+    }
+    float3 material = orm.sample(nearest,in.uv).rgb;
+    float3 diffuse = albedo.sample(nearest,in.uv).rgb * (1-saturate(material.b));
+    return float4(toneMap(color + diffuse * incoming / rayCount),1);
 }
 
 // Final display contract: TAA and ToneMapping have already run. Match the

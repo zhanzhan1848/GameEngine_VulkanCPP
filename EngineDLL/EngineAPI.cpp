@@ -461,6 +461,12 @@ EDITOR_INTERFACE u32 IsEngineInitialized()
 	return graphics::is_rhi_initialized() ? 1 : 0;
 }
 
+EDITOR_INTERFACE u32 GetEngineRHIPlatform()
+{
+    const auto* device = graphics::get_rhi_device();
+    return device ? static_cast<u32>(device->GetPlatform()) : 0;
+}
+
 EDITOR_INTERFACE u64 GetEngineDeviceHandle()
 {
 	// 返回 RHIDeviceBase* 的整数值。Editor 传给 MaterialPreviewAPI 等需要 device 的子模块。

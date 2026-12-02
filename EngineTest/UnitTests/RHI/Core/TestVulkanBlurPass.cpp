@@ -11,7 +11,7 @@
  *   - Vulkan compute pipeline + descriptor set with mixed bindings:
  *       binding 0 = SampledImage (input tex, RGBA16F, ShaderResource)
  *       binding 1 = StorageImage (output tex, RGBA16F, UnorderedAccess)
- *       binding 2 = UniformBuffer (BlurParams, 16 B)
+ *       binding 2 = UniformBuffer (BlurParams, 32 B)
  *   - textureLoad OOB returns vec4(0) (WGSL semantics) — CPU reference matches.
  *   - Half-float (RGBA16F) round-trip precision in compute output.
  *
@@ -28,6 +28,7 @@
 #include "Graphics/RHI/Core/RHITypes.h"
 #include "Graphics/RHI/Core/RHIDescriptorSet.h"
 #include "Graphics/RHI/Core/RHIPipelineLayout.h"
+#include "Graphics/Utils/ShaderRegistry.h"
 
 #if defined(ENABLE_VULKAN) && ENABLE_VULKAN
 #include "Graphics/RHI/Platforms/Vulkan/VulkanDevice.h"
@@ -263,8 +264,11 @@ TestResult TestBlurPass_DispatchAndCompare() {
     TEST_ASSERT(fx.Init(), "Vulkan device init");
 
     // ----- 1. Shader -----
-    auto cs = ReadSPV("Assets/Shaders/BlurPass.spv");
-    TEST_ASSERT(!cs.empty(), "Read BlurPass SPIR-V (run build_spv.sh if missing)");
+    using primal::graphics::utils::ShaderRegistry;
+    const auto path = ShaderRegistry::ResolveShaderPath(
+        ShaderRegistry::GetShaderPath(RHIPlatform::Vulkan, "BlurPass"));
+    auto cs = ReadSPV(path.c_str());
+    TEST_ASSERT(!cs.empty(), "Read production RGBA16F BlurPass SPIR-V");
     ShaderHandle computeShader = fx.base->CreateShader(
         cs.data(), cs.size(), ShaderStage::Compute, "blurCS");
     TEST_ASSERT(computeShader != handles::INVALID_SHADER, "CreateShader compute (BlurPass)");

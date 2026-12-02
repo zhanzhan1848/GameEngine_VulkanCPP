@@ -18,10 +18,11 @@ public:
     BlurPass();
     ~BlurPass();
 
-    bool Initialize(rhi::RHIDeviceBase* device);
+    bool Initialize(rhi::RHIDeviceBase* device,
+                    rhi::DataFormat storageFormat = rhi::DataFormat::RGBA16_Float);
     void Shutdown();
 
-    // Execute Blur on Texture2DArray (RG32Float)
+    // Vulkan temp and output views must match the storage format used at initialization.
     // Performs two passes: Horizontal (Input -> Temp) and Vertical (Temp -> Output)
     void Execute(rhi::RHICommandBuffer* cmdBuffer,
                  rhi::ResourceHandle input,

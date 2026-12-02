@@ -20,16 +20,20 @@ set(UNITTEST_ASSETS_STAMP ${CMAKE_BINARY_DIR}/Tests/UnitTests/assets_copy.stamp)
 # asset is a separate WGSL export and can remain stale even after a clean build.
 # Keep this override in the shared copy action so parallel targets have one
 # writer, and depend on the module itself rather than only the assets directory.
-set(UNITTEST_VULKAN_IBL_COPY_COMMAND)
-set(UNITTEST_VULKAN_IBL_COPY_DEPENDS)
+set(UNITTEST_VULKAN_SHADER_COPY_COMMAND)
+set(UNITTEST_VULKAN_SHADER_INPUTS)
 if(ENABLE_VULKAN)
-    set(UNITTEST_VULKAN_IBL_MODULE
-        ${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/IBL_SpecularPrefilter.spv)
-    set(UNITTEST_VULKAN_IBL_COPY_COMMAND
+    # The Tier 3.6 SSR tests use frozen descriptor layouts and CPU reference
+    # images. Their matching .spv files live in the test fixture directory.
+    set(UNITTEST_VULKAN_SHADER_INPUTS
+        ${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/IBL_SpecularPrefilter.spv
+        ${CMAKE_SOURCE_DIR}/EngineTest/assets/shaders/SSRPass.spv
+        ${CMAKE_SOURCE_DIR}/EngineTest/assets/shaders/SSRTrace.spv
+        ${CMAKE_SOURCE_DIR}/EngineTest/assets/shaders/SSRComposite.spv)
+    set(UNITTEST_VULKAN_SHADER_COPY_COMMAND
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/Assets/Shaders
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${UNITTEST_VULKAN_IBL_MODULE}
-            ${CMAKE_BINARY_DIR}/Tests/UnitTests/Assets/Shaders/IBL_SpecularPrefilter.spv)
-    set(UNITTEST_VULKAN_IBL_COPY_DEPENDS ${UNITTEST_VULKAN_IBL_MODULE})
+            ${UNITTEST_VULKAN_SHADER_INPUTS} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/Assets/Shaders)
 endif()
 
 # Private actual ScreenProbePlace GPU fixture; never overwrites production SPV.
@@ -59,9 +63,9 @@ add_custom_command(OUTPUT ${UNITTEST_ASSETS_STAMP}
     COMMAND ${CMAKE_COMMAND} -E copy_directory
             ${CMAKE_SOURCE_DIR}/EngineTest/assets
             ${CMAKE_BINARY_DIR}/Tests/UnitTests/Assets
-    ${UNITTEST_VULKAN_IBL_COPY_COMMAND}
+    ${UNITTEST_VULKAN_SHADER_COPY_COMMAND}
     COMMAND ${CMAKE_COMMAND} -E touch ${UNITTEST_ASSETS_STAMP}
-    DEPENDS ${CMAKE_SOURCE_DIR}/EngineTest/assets ${UNITTEST_VULKAN_IBL_COPY_DEPENDS}
+    DEPENDS ${CMAKE_SOURCE_DIR}/EngineTest/assets ${UNITTEST_VULKAN_SHADER_INPUTS}
     COMMENT "Copying EngineTest/assets to Tests/UnitTests/Assets"
     VERBATIM
 )
@@ -780,8 +784,8 @@ if(ENABLE_VULKAN)
     # stale-test port: shared UnitTestAssetsCopy target replaces racy per-target POST_BUILD copy
     add_dependencies(TestVulkanShadowPass UnitTestAssetsCopy)
 
-    # Phase 4b-T3.3: BlurPass VSM (compute, 5-tap separable Gaussian).
-    # Dispatches BlurPass.spv on 32×32 RGBA16F pattern, compares against
+    # Phase 4b-T3.3: RGBA16F blur (compute, 5-tap separable Gaussian).
+    # Dispatches production BlurPass.spv on a 32×32 pattern, compares against
     # CPU-computed reference (no Metal reference needed — CPU is ground truth).
     add_executable(TestVulkanBlurPass
         RHI/Core/TestVulkanBlurPass.cpp
@@ -797,11 +801,22 @@ if(ENABLE_VULKAN)
     target_link_libraries(TestVulkanBlurPass PRIVATE Engine)
     target_compile_definitions(TestVulkanBlurPass PRIVATE ENABLE_VULKAN=1)
     add_test(NAME TestVulkanBlurPass COMMAND TestVulkanBlurPass)
+    set_tests_properties(TestVulkanBlurPass PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_target_properties(TestVulkanBlurPass PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
-    # stale-test port: shared UnitTestAssetsCopy target replaces racy per-target POST_BUILD copy
-    add_dependencies(TestVulkanBlurPass UnitTestAssetsCopy)
+    add_executable(TestVulkanVSMMomentsBlur RHI/Core/TestVulkanVSMMomentsBlur.cpp)
+    target_include_directories(TestVulkanVSMMomentsBlur PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(TestVulkanVSMMomentsBlur PRIVATE Engine)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(TestVulkanVSMMomentsBlur PRIVATE -fno-fast-math)
+    endif()
+    add_test(NAME TestVulkanVSMMomentsBlur COMMAND TestVulkanVSMMomentsBlur)
+    set_tests_properties(TestVulkanVSMMomentsBlur PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        FAIL_REGULAR_EXPRESSION "Vulkan validation\\] (WARN|ERROR);Validation requested but VK_LAYER_KHRONOS_validation not present;debug messenger setup failed")
 
     # Phase 4b-T3.4: ToneMap (ACES + gamma, full-screen triangle).
     # Renders HDR gradient via ToneMapping.spv (multi-entry-point SPIR-V),
@@ -1089,7 +1104,8 @@ if(ENABLE_VULKAN)
     )
     target_link_libraries(TestVulkanSSRPass PRIVATE Engine)
     target_compile_definitions(TestVulkanSSRPass PRIVATE ENABLE_VULKAN=1)
-    add_test(NAME TestVulkanSSRPass COMMAND TestVulkanSSRPass)
+    add_test(NAME TestVulkanSSRPass COMMAND TestVulkanSSRPass
+        WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
     set_target_properties(TestVulkanSSRPass PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
@@ -1110,7 +1126,8 @@ if(ENABLE_VULKAN)
     )
     target_link_libraries(TestVulkanSSRComposite PRIVATE Engine)
     target_compile_definitions(TestVulkanSSRComposite PRIVATE ENABLE_VULKAN=1)
-    add_test(NAME TestVulkanSSRComposite COMMAND TestVulkanSSRComposite)
+    add_test(NAME TestVulkanSSRComposite COMMAND TestVulkanSSRComposite
+        WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
     set_target_properties(TestVulkanSSRComposite PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
@@ -1131,7 +1148,8 @@ if(ENABLE_VULKAN)
     )
     target_link_libraries(TestVulkanSSRTrace PRIVATE Engine)
     target_compile_definitions(TestVulkanSSRTrace PRIVATE ENABLE_VULKAN=1)
-    add_test(NAME TestVulkanSSRTrace COMMAND TestVulkanSSRTrace)
+    add_test(NAME TestVulkanSSRTrace COMMAND TestVulkanSSRTrace
+        WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
     set_target_properties(TestVulkanSSRTrace PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
@@ -2084,6 +2102,12 @@ if(APPLE)
     set_target_properties(TestClusterComponent PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
+
+    add_executable(UnitClusterSlotReuse Components/TestClusterSlotReuse.cpp)
+    target_link_libraries(UnitClusterSlotReuse PRIVATE Engine)
+    target_include_directories(UnitClusterSlotReuse PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    add_test(NAME UnitClusterSlotReuse COMMAND UnitClusterSlotReuse)
 
     # 创建 Scene Snapshot 测试
     add_executable(TestSceneSnapshot Graphics/TestSceneSnapshot.cpp
@@ -4842,7 +4866,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 add_test(NAME UnitDawnProbeSchedule COMMAND UnitDawnProbeSchedule)
 
-set(fluid_tests Liquid LiquidSurfaceMesh Gas SmokeVolume CoupledWaterSphere DamBreak Ocean OceanWaveMesh WaterFountain DropImpact)
+add_executable(UnitPlayerVisualWorkBudget ${CMAKE_SOURCE_DIR}/Testing/PlayerBudget/TestVisualWorkBudget.cpp)
+target_include_directories(UnitPlayerVisualWorkBudget PRIVATE ${CMAKE_SOURCE_DIR})
+add_test(NAME UnitPlayerVisualWorkBudget COMMAND UnitPlayerVisualWorkBudget)
+
+set(fluid_tests Gas Liquid LiquidSurfaceMesh SmokeVolume Ocean OceanMesh OceanWaveMesh DamBreak WaterFountain CoupledWaterSphere DropImpact)
 if(NOT DISABLE_PARTICLE_SYSTEM)
     list(APPEND fluid_tests Cache Session PointPlayback)
 endif()
@@ -4853,10 +4881,12 @@ foreach(domain IN LISTS fluid_tests)
     add_test(NAME UnitFluid${domain} COMMAND TestFluid${domain})
 endforeach()
 
-add_executable(UnitClusterSlotReuse Components/TestClusterSlotReuse.cpp)
-target_link_libraries(UnitClusterSlotReuse PRIVATE Engine)
-target_include_directories(UnitClusterSlotReuse PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
-add_test(NAME UnitClusterSlotReuse COMMAND UnitClusterSlotReuse)
+if(NOT DISABLE_PARTICLE_SYSTEM)
+    add_executable(TestRuntimeClockPhysicsFluid Fluid/TestRuntimeClockPhysicsFluid.cpp)
+    target_include_directories(TestRuntimeClockPhysicsFluid PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(TestRuntimeClockPhysicsFluid PRIVATE Engine)
+    add_test(NAME UnitRuntimeClockPhysicsFluid COMMAND TestRuntimeClockPhysicsFluid)
+endif()
 
 add_executable(UnitTransformHierarchy Components/TestTransformHierarchy.cpp)
 target_include_directories(UnitTransformHierarchy PRIVATE ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)

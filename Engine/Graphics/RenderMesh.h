@@ -41,7 +41,8 @@ public:
      * @return 新创建的 RenderMesh 指针 (调用者拥有所有权)，失败返回 nullptr
      */
     static RenderMesh* CreateFromAsset(rhi::RHIDeviceBase* device,
-                                       primal::id::id_type geometry_content_id);
+                                       primal::id::id_type geometry_content_id,
+                                       primal::id::id_type entity_id = primal::id::invalid_id);
 
     /**
      * @brief 构造函数

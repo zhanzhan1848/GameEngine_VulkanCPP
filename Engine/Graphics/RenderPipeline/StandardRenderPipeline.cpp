@@ -4,6 +4,7 @@
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Graphics/RenderPipeline/PassChainCapture.h"
 #include "StandardRenderPipeline.h"
+#include "Graphics/Fluid/OceanMesh.h"
 #include "Graphics/Lumen/DDGIFitGrid.h"
 #include "Graphics/RenderPipeline/RenderPasses/ForwardPass.h"
 #include "Graphics/RenderPipeline/RenderPasses/PostProcess/SSAOPass.h"
@@ -948,6 +949,70 @@ bool StandardRenderPipeline::RefreshDDGIAnalyticFirstRhoSources() {
     return true;
 }
 
+bool StandardRenderPipeline::SetFluidParticles(const std::vector<fluid::FluidParticle>& particles) {
+    if (particles.empty())
+        return !fluid_render_pass_ || fluid_render_pass_->SetParticles(particles);
+    if (!device_ || render_width_ == 0 || render_height_ == 0) return false;
+    if (!fluid_render_pass_) fluid_render_pass_ = std::make_unique<fluid::FluidRenderPass>();
+    if (!fluid_render_pass_->Matches(device_, render_width_, render_height_)) {
+        auto replacement = std::make_unique<fluid::FluidRenderPass>();
+        if (!replacement->Initialize(device_, render_width_, render_height_, settings_.fluid) ||
+            !replacement->SetParticles(particles))
+            return false;
+        // A resized set of render targets can still be referenced by earlier
+        // frame submissions. Retire it before the replacement destroys it.
+        if (fluid_render_pass_->IsInitialized()) device_->WaitIdle();
+        replacement->SetPreviewStudio(fluid_preview_studio_);
+        fluid_render_pass_.swap(replacement);
+        return true;
+    }
+    return fluid_render_pass_->SetParticles(particles);
+}
+
+bool StandardRenderPipeline::PrepareFluidVolumeFrame() {
+    // Apply graph changes before staging this frame. Recreating the fluid pass
+    // inside RenderWithCommandBuffer would discard the freshly uploaded grid.
+    if (settings_dirty_ && device_) {
+        device_->WaitIdle();
+        ApplyConfigChanges();
+        return true;
+    }
+    return !fluid_render_pass_ || !fluid_render_pass_->Matches(device_, render_width_, render_height_);
+}
+
+bool StandardRenderPipeline::SetFluidVolumeGrid(const fluid::FluidVolumeGrid& volume, u32 frame_index) {
+    if (!device_ || render_width_ == 0 || render_height_ == 0) return false;
+    if (!fluid_render_pass_) fluid_render_pass_ = std::make_unique<fluid::FluidRenderPass>();
+    if (!fluid_render_pass_->Matches(device_, render_width_, render_height_)) {
+        auto replacement = std::make_unique<fluid::FluidRenderPass>();
+        if (!replacement->Initialize(device_, render_width_, render_height_, settings_.fluid) ||
+            !replacement->SetVolumeGrid(volume, frame_index))
+            return false;
+        if (fluid_render_pass_->IsInitialized()) device_->WaitIdle();
+        replacement->SetPreviewStudio(fluid_preview_studio_);
+        fluid_render_pass_.swap(replacement);
+        return true;
+    }
+    return fluid_render_pass_->SetVolumeGrid(volume, frame_index);
+}
+
+bool StandardRenderPipeline::SetFluidPreviewStudio(bool enabled) {
+    if (enabled && (!fluid_render_pass_ || !fluid_render_pass_->Matches(device_, render_width_, render_height_))) {
+        auto replacement = std::make_unique<fluid::FluidRenderPass>();
+        if (!replacement->Initialize(device_, render_width_, render_height_, settings_.fluid)) return false;
+        if (fluid_render_pass_ && fluid_render_pass_->IsInitialized()) device_->WaitIdle();
+        fluid_render_pass_.swap(replacement);
+    }
+    fluid_preview_studio_ = enabled;
+    if (forward_renderer_) forward_renderer_->SetFluidPreviewStudio(enabled);
+    if (fluid_render_pass_) fluid_render_pass_->SetPreviewStudio(enabled);
+    return true;
+}
+
+void StandardRenderPipeline::ClearFluidVolumeGrid() {
+    if (fluid_render_pass_) fluid_render_pass_->ClearVolumeGrid();
+}
+
 void StandardRenderPipeline::SetLumenConfig(const lumen::LumenConfig& config) {
     settings_.lumen = config;
     settings_.quality = PipelineQualityConfig::FromPreset(config.quality);
@@ -1592,8 +1657,23 @@ void StandardRenderPipeline::InitializeSubsystems() {
     // self-contained and does not touch any of the subsystems below. Skipping
     // their init avoids cascading pipeline-creation failures from missing
     // meshlet WGSL shaders (ClusterBinning, VisibilityBuffer, etc.).
+    //
+    // iOS（LiveScanRelighting，2026-11-27）：Nanite 全家族的 Metal 着色器仍从
+    // 桌面 dev 绝对路径读 .metal 源码（GPUDrivenDrawPipeline.cpp /
+    // GPUCullingPipeline.cpp / GlobalSDF SDF_SHADER_DIR / DepthHistoryManager），
+    // App bundle 不含这些文件——真机必然加载失败；模拟器更糟：能读到 Mac 上
+    // 的源文件，触发 newLibraryWithSource 运行时编译（分钟级 900% CPU 卡死）。
+    // M1 场景为内置几何（GPU-driven 路径 instances=0 无工作），整栈跳过；
+    // 后续里程碑把 Nanite 内核并入 shader blob 后再按能力开启。下游消费点
+    // （culling_pipeline_ / hzb_system_ / streaming_manager_ / depth_history_ /
+    // globalSDF）全部已判空或 IsInitialized() 守卫，置空即安全降级。
+#if defined(PRIMAL_IOS)
+    constexpr bool kNaniteSubsystemsEnabled = false;
+#else
+    constexpr bool kNaniteSubsystemsEnabled = true;
+#endif
     auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
-    if (!gpuDraw.IsInitialized()) {
+    if (kNaniteSubsystemsEnabled && !gpuDraw.IsInitialized()) {
         nanite::BinningConfig binningConfig{};
         nanite::VisibilityBufferConfig visConfig{};
         visConfig.width = render_width_;
@@ -1601,38 +1681,40 @@ void StandardRenderPipeline::InitializeSubsystems() {
         gpuDraw.Initialize(device_, binningConfig, visConfig);
     }
 
-    // Culling pipeline (singleton)
-    culling_pipeline_ = &nanite::GPUCullingPipeline::Get();
-    if (!culling_pipeline_->IsInitialized()) {
-        culling_pipeline_->Initialize(device_);
-        culling_pipeline_->SetGPUDrawPipeline(&gpuDraw);
+    if (kNaniteSubsystemsEnabled) {
+        // Culling pipeline (singleton)
+        culling_pipeline_ = &nanite::GPUCullingPipeline::Get();
+        if (!culling_pipeline_->IsInitialized()) {
+            culling_pipeline_->Initialize(device_);
+            culling_pipeline_->SetGPUDrawPipeline(&gpuDraw);
+        }
+        gpuDraw.SetCullingPipeline(culling_pipeline_);
+
+        // HZB
+        hzb_system_ = std::make_unique<nanite::HZBSystem>();
+        nanite::HZBSystem::Config hzbCfg;
+        hzbCfg.max_width = render_width_;
+        hzbCfg.max_height = render_height_;
+        hzbCfg.min_mip_size = 8;
+        hzbCfg.generate_on_gpu = true;
+        hzb_system_->Initialize(device_, hzbCfg);
+        gpuDraw.SetHZBSystem(hzb_system_.get());
+        culling_pipeline_->SetHZBSystem(hzb_system_.get());
+
+        // Streaming manager
+        streaming_manager_ = new nanite::NaniteStreamingManager();
+        nanite::NaniteStreamingConfig streamCfg{};
+        streaming_manager_->Initialize(device_, streamCfg);
     }
-    gpuDraw.SetCullingPipeline(culling_pipeline_);
-
-    // HZB
-    hzb_system_ = std::make_unique<nanite::HZBSystem>();
-    nanite::HZBSystem::Config hzbCfg;
-    hzbCfg.max_width = render_width_;
-    hzbCfg.max_height = render_height_;
-    hzbCfg.min_mip_size = 8;
-    hzbCfg.generate_on_gpu = true;
-    hzb_system_->Initialize(device_, hzbCfg);
-    gpuDraw.SetHZBSystem(hzb_system_.get());
-    culling_pipeline_->SetHZBSystem(hzb_system_.get());
-
-    // Streaming manager
-    streaming_manager_ = new nanite::NaniteStreamingManager();
-    nanite::NaniteStreamingConfig streamCfg{};
-    streaming_manager_->Initialize(device_, streamCfg);
 
     // Resource manager (needed by RenderSceneSnapshot::ExtractSceneData)
     auto& resourceManager = nanite::NaniteResourceManager::Get();
     resourceManager.Initialize(device_);
-    streaming_manager_->SetNaniteResourceManager(&resourceManager);
+    if (streaming_manager_) streaming_manager_->SetNaniteResourceManager(&resourceManager);
 
     // Depth/Color history — use default config then override fields
     depth_history_ = std::make_unique<nanite::DepthHistoryManager>();
-    {
+    if (kNaniteSubsystemsEnabled) {
         nanite::DepthHistoryManager::Config cfg;
         cfg.width = render_width_;
         cfg.height = render_height_;
@@ -1652,8 +1734,10 @@ void StandardRenderPipeline::InitializeSubsystems() {
     scene_snapshot_->Initialize(device_);
 
     // Global SDF — use larger cascades to cover the full Sponza scene.
+    //（iOS：GlobalSDF 的 Metal 着色器同样走桌面 dev 路径 .metal 源码，
+    // 随 Nanite 栈一并跳过；per-frame Update 等消费点已有 IsInitialized 守卫。）
     auto& globalSDF = nanite::GlobalSDF::Get();
-    if (!globalSDF.IsInitialized()) {
+    if (kNaniteSubsystemsEnabled && !globalSDF.IsInitialized()) {
         // SDF cascade tuned for Sponza: voxel 1.0 × res 80 = 80 units cascade 0
         nanite::GlobalSDFConfig sdfConfig;
         sdfConfig.cascade_count = 3;
@@ -1753,12 +1837,19 @@ void StandardRenderPipeline::InitializeSubsystems() {
 
     // Pass Debug View：着色器自加载（编辑器路径无 SetShaderHandles 引导），
     // 加载失败软降级——debug 视图整体禁用，正常出图不受影响。
+    // iOS：直接跳过——其 Metal 字节码仍走桌面 dev 绝对路径（PassDebugViewModule
+    // LoadPassDebugBytecode），真机缺文件、模拟器读 Mac 文件触发 TCC 阻塞；
+    // debug 视图不在 M1 验收面，blob 化后再按能力启用。
+#if defined(PRIMAL_IOS)
+    pass_debug_view_module_ = nullptr;
+#else
     pass_debug_view_module_ = std::make_unique<PassDebugViewModule>();
     if (!pass_debug_view_module_->Initialize(device_)) {
         PRIMAL_LOG_STREAM(Error, "Render")
             << "[StandardPipeline] PassDebugView module unavailable — pass debug views disabled" << std::endl;
         pass_debug_view_module_.reset();
     }
+#endif
 
     // PRIMAL_PASS_DEBUG=<name>（off/albedo/normal/.../sc_atlas）：headless 测试
     // 与复现用启动旋钮（UI/CLI 走 PipelineSetPassDebugView）。未知名告警忽略。
@@ -1865,8 +1956,13 @@ void StandardRenderPipeline::InitializeSubsystems() {
     // SPGI_PROBE_SPHERES=1 in the Sponza test).
     // B1 L3: probe 球 overlay——句柄未注入时模块自加载字节码（编辑器路径），
     // 测试注入路径不变。
+    // iOS：跳过——自加载回退走桌面 dev 绝对路径（同 PassDebugView 理由）。
+#if defined(PRIMAL_IOS)
+    probe_sphere_module_ = nullptr;
+#else
     probe_sphere_module_ = std::make_unique<DebugProbeSphereModule>();
     probe_sphere_module_->Initialize(device_, probe_sphere_vs_, probe_sphere_ps_);
+#endif
 
     // Vulkan also needs the HDR display composite when all GI features are off:
     // its deferred MRT keeps environment reflection separate from direct radiance.
@@ -1901,6 +1997,11 @@ void StandardRenderPipeline::InitializeSubsystems() {
 #endif // !__EMSCRIPTEN__
 
     // --- Forward renderer (editor mode) ---
+    // iOS：不可跳过——PipelineRegisterMeshEntity 以 forward_renderer_ 为前置
+    // （2026-11-27 实测：置空后注入实体全部注册失败 → 编辑器路径黑屏）。
+    // 其 Metal 着色器从 bundle 相对路径的 .metal 源运行时编译（宿主随包
+    // 部署 Engine/Graphics/Metal/shaders 树，ResolveShaderPath 按 exe 目录
+    // 命中）；桌面不变。
     forward_renderer_ = std::make_unique<ForwardSceneRenderer>();
     forward_renderer_->Initialize(device_, render_width_, render_height_);
 }
@@ -2688,11 +2789,13 @@ void StandardRenderPipeline::InitializeLumenPasses() {
     }
 
     // Fluid Render (splat-based fluid surface)
-    if (settings_.quality.enable_fluid_render) {
+    if (settings_.quality.enable_fluid_render || fluid_preview_studio_) {
         fluid_render_pass_ = std::make_unique<fluid::FluidRenderPass>();
         if (!fluid_render_pass_->Initialize(device_, render_width_, render_height_, settings_.fluid)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[FluidRender] Init failed" << std::endl;
             fluid_render_pass_.reset();
+        } else {
+            fluid_render_pass_->SetPreviewStudio(fluid_preview_studio_);
         }
     }
 
@@ -2716,6 +2819,7 @@ void StandardRenderPipeline::ShutdownLumenPasses() {
     if (static_probe_volume_) { static_probe_volume_->Shutdown(); static_probe_volume_.reset(); }
     if (screen_probe_pass_) { screen_probe_pass_->Shutdown(); screen_probe_pass_.reset(); }
     if (surface_cache_pass_) { surface_cache_pass_->Shutdown(); surface_cache_pass_.reset(); }
+    if (ssgi_pass_) { ssgi_pass_->Shutdown(); ssgi_pass_.reset(); }
     if (ssao_pass_) { ssao_pass_->Shutdown(); ssao_pass_.reset(); }
     for (u32 vi = 0; vi < ddgi_volume_count_; ++vi) {
         if (ddgi_volumes_[vi]) { ddgi_volumes_[vi]->Shutdown(); ddgi_volumes_[vi].reset(); }
@@ -3442,7 +3546,7 @@ id::id_type StandardRenderPipeline::RegisterMeshEntity(id::id_type geometry_cont
     if (slot != (u32)-1) {
         rhi::ResourceHandle ah, nh, oh;
         forward_renderer_->GetMeshTextureHandles(slot, ah, nh, oh);
-        if (ah != rhi::handles::INVALID_RESOURCE) {
+        if (texture_count && ah != rhi::handles::INVALID_RESOURCE) {
             gpu_material_id = nanite::GPUDrivenDrawPipeline::Get()
                                   .RegisterEditorMaterial(ah, nh, oh);
         }
@@ -3464,12 +3568,32 @@ id::id_type StandardRenderPipeline::RegisterMeshEntity(id::id_type geometry_cont
     return eid;
 }
 
+bool StandardRenderPipeline::UpdateMeshEntityTextures(id::id_type eid, const id::id_type textureIds[3]) {
+    game_entity::entity entity{game_entity::entity_id{eid}};
+    if (!forward_renderer_ || !game_entity::entity_exists(entity.get_id()) ||
+        !entity.Has<component::Material>()) return false;
+    const u32 slot = forward_renderer_->ReplaceMeshTextures(eid, textureIds);
+    if (slot == u32_invalid_id) return false;
+    auto mat = entity.Get<component::Material>();
+    mat.set_albedo_texture(textureIds[0]);
+    mat.set_normal_texture(textureIds[1]);
+    mat.set_orm_texture(textureIds[2]);
+    rhi::ResourceHandle albedo, normal, orm;
+    forward_renderer_->GetMeshTextureHandles(slot, albedo, normal, orm);
+    forward_renderer_->GetMeshInfoMutable(slot)->gpuMaterialId =
+        nanite::GPUDrivenDrawPipeline::Get().RegisterEditorMaterial(albedo, normal, orm);
+    // The proxy count stays constant when refining an existing material.
+    if (scene_snapshot_) scene_snapshot_->MarkFullRebuild();
+    return true;
+}
+
 void StandardRenderPipeline::UnregisterMeshEntity(id::id_type entity_id) {
     if (forward_renderer_) forward_renderer_->ClearEntityGraphMaterial(entity_id);
 
     // Find and remove from static entity lists
     for (size_t i = 0; i < static_entity_ids_.size(); i++) {
         if (static_entity_ids_[i] == entity_id) {
+            GetCurrentScene()->RemoveProxy(entity_id);
             forward_renderer_->UnregisterMeshResource(static_mesh_slot_indices_[i]);
 
             // Swap with last and pop
@@ -4002,7 +4126,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
 
                     for (u32 c = 0; c < globalSDF.GetConfig().cascade_count; ++c) {
                         if (globalSDF.CascadeNeedsVoxelization(c)) {
-                            globalSDF.DispatchVoxelization(cmd, c);
+                            globalSDF.DispatchVoxelization(cmd, c, data.buffer_index);
                         }
                     }
                 }
@@ -4073,7 +4197,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
 
                         for (u32 c = 0; c < globalSDF.GetConfig().cascade_count; ++c) {
                             if (globalSDF.CascadeNeedsVoxelization(c)) {
-                                globalSDF.DispatchVoxelization(ctx.cmdBuffer, c);
+                                globalSDF.DispatchVoxelization(ctx.cmdBuffer, c, data.buffer_index);
                             }
                         }
                     }
@@ -4167,12 +4291,10 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         // VSM: blurred moments + mode flag (shader falls back to the R8
         // visibility path when vsm_enabled is false).
         deferredIn.vsm_enabled = shadowOut.vsm_enabled;
-        deferredIn.shadow_moments_rg[0] = shadowOut.shadow_moments_rg[0];
-        deferredIn.shadow_moments_rg[1] = shadowOut.shadow_moments_rg[1];
-        deferredIn.shadow_moments_tex[0] = shadowOut.shadow_moments_tex[0];
-        deferredIn.shadow_moments_tex[1] = shadowOut.shadow_moments_tex[1];
-        deferredIn.shadow_moments_tex[2] = shadowOut.shadow_moments_tex[2];   // P4.2
-        deferredIn.shadow_moments_tex[3] = shadowOut.shadow_moments_tex[3];   // P4.2
+        for (u32 cascade = 0; cascade < 4; ++cascade) {
+            deferredIn.shadow_moments_rg[cascade] = shadowOut.shadow_moments_rg[cascade];
+            deferredIn.shadow_moments_tex[cascade] = shadowOut.shadow_moments_tex[cascade];
+        }
         deferredIn.shadow_translucent_rg = shadowOut.shadow_translucent_rg;   // P4.1
         deferredIn.shadow_translucent_tex = shadowOut.shadow_translucent_tex; // P4.1
         // sun-audit P2 第二步: 探针深度可见性输入（PRIMAL_PROBE_OCC 变体）
@@ -4398,17 +4520,6 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // ========================================================================
 
     fluid::FluidOutput fluidOut;
-    if (fluid_render_pass_ && fluid_render_pass_->IsInitialized()) {
-        fluid::FluidInputs fluidIn;
-        fluidIn.view_matrix = view_matrix_;
-        fluidIn.proj_matrix = proj_matrix_;
-        fluidIn.camera_position = camera_position_;
-        fluidIn.scene_color = deferredOut.deferred_output_rg;
-        fluidIn.gbuffer_depth = gbufferInRG ? gbufferDepthRG : graph.ImportResource("GBufferDepth_Fluid", gpuDraw.GetGBufferDepthSampleable());
-        fluidIn.width = render_width_;
-        fluidIn.height = render_height_;
-        fluidOut = fluid_render_pass_->AddPass(graph, fluidIn);
-    }
 
     // ========================================================================
     // Step 5: Surface Cache
@@ -4680,7 +4791,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // active ⇒ SSGI passes skipped; SSGI_FORCE=1 keeps both for A/B.
     const bool spgiActive = screen_probe_pass_ && screen_probe_pass_->IsInitialized();
     const bool ssgiSuppressed = spgiActive && !std::getenv("SSGI_FORCE");
-    if (!lmMutex && ssgi_pass_ && ssgi_pass_->IsInitialized() && !ssgiSuppressed) {
+    if (!lmMutex && ssgi_pass_ && ssgi_pass_->IsInitialized() && hzb_system_ && !ssgiSuppressed) {
         auto gbufferNormalSSGI = gbufferInRG ? gbufferNormalRG : graph.ImportResource("GBufferNormal_SSGI", gpuDraw.GetGBufferNormal());
         auto gbufferDepthSSGI = gbufferInRG ? gbufferDepthRG : graph.ImportResource("GBufferDepth_SSGI", gpuDraw.GetGBufferDepthSampleable());
         auto gbufferVelocitySSGI = graph.ImportResource("GBufferVelocity_SSGI", gpuDraw.GetGBufferVelocity());
@@ -4716,7 +4827,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // reflection-color texture that FusionComposite blends additively into the
     // scene. GBuffer ORM (.g=roughness, .b=metallic) gates reflection strength.
     PostProcess::SSRPassData ssrOut;
-    if (!lmMutex && settings_.quality.enable_ssr && frameCount_ > 0) {
+    if (!lmMutex && settings_.quality.enable_ssr && hzb_system_ && frameCount_ > 0) {
         RGResourceHandle hdrSSR;
         if (deferredOut.deferred_output_rg.IsValid()) {
             hdrSSR = deferredOut.deferred_output_rg;
@@ -4917,7 +5028,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     const bool fuseGI = !lmMutex &&
                         (settings_.quality.enable_ssgi || settings_.quality.enable_ssr ||
                          settings_.quality.enable_screen_probes) && lumen::GIDebug().fusion;
-    if (fusion_module_ && (fuseGI || deferredOut.environment_specular_rg.IsValid())) {
+    if (fusion_module_ && (fuseGI || deferredOut.environment_specular_rg.IsValid() || volumeOut.valid)) {
         const auto environmentVisibility=AddEnvironmentVisibility(graph,gpuDraw,cbIdx,gbufferDepthRG,gbufferNormalRG,gbufferOrmRG);
         FusionInputs fusionIn;
         fusionIn.environment_visibility_required=EnvironmentVisibilityRequested(device_);
@@ -5041,6 +5152,74 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     } else if (deferredOut.deferred_output_rg.IsValid()) {
         postProcessInputRG = deferredOut.deferred_output_rg;
     }
+    if (fluid_render_pass_ && fluid_render_pass_->IsInitialized() && postProcessInputRG.IsValid()) {
+        fluid::FluidInputs fluidIn;
+        fluidIn.frame_index = cbIdx;
+        fluidIn.view_matrix = view_matrix_;
+        fluidIn.proj_matrix = proj_matrix_;
+        fluidIn.camera_position = camera_position_;
+        fluidIn.scene_color = postProcessInputRG;
+        fluidIn.gbuffer_depth = gbufferInRG ? gbufferDepthRG
+            : graph.ImportResource("GBufferDepth_Fluid", gpuDraw.GetGBufferDepthSampleable());
+        fluidIn.width = render_width_;
+        fluidIn.height = render_height_;
+        fluidOut = fluid_render_pass_->AddPass(graph, fluidIn);
+        if (fluidOut.valid) postProcessInputRG = fluidOut.fluid_color;
+    }
+
+    // The production Player path is deferred and does not execute the editor
+    // ForwardSceneRenderer::Render function. Draw its borrowed ocean mesh here
+    // into the same HDR color/depth pair used by the particle-fluid composite.
+    // This preserves GPU-driven opaque geometry (including the float body) and
+    // lets the water depth-test against the scene rather than replacing it.
+    if (forward_renderer_ &&
+        (forward_renderer_->HasOceanMesh() || forward_renderer_->HasLiquidMesh()) &&
+        postProcessInputRG.IsValid()) {
+        struct OceanPassData {
+            RGResourceHandle color;
+            RGResourceHandle depth;
+            u32 frame_index;
+            u32 width;
+            u32 height;
+            math::m4x4 view;
+            math::m4x4 proj;
+            math::v3 camera;
+            double seconds;
+        };
+        const RGResourceHandle oceanColor = postProcessInputRG;
+        const RGResourceHandle oceanDepth = gbufferInRG ? gbufferDepthRG
+            : graph.ImportResource("OceanSurface_GBufferDepth", gpuDraw.GetGBufferDepthSampleable(),
+                                   ResourceState::DepthStencil);
+        graph.AddPass<OceanPassData>(
+            "OceanSurface",
+            RGPassType::Graphics,
+            RGPassCategory::Lighting,
+            [=](OceanPassData& data, RenderGraphBuilder& builder) {
+                builder.Read(oceanColor, ResourceState::RenderTarget);
+                builder.Write(oceanColor, ResourceState::RenderTarget);
+                builder.Read(oceanDepth, ResourceState::DepthStencil);
+                data.color = oceanColor;
+                data.depth = oceanDepth;
+                data.frame_index = cbIdx;
+                data.width = render_width_;
+                data.height = render_height_;
+                data.view = view_matrix_;
+                data.proj = proj_matrix_;
+                data.camera = camera_position_;
+                data.seconds = forward_renderer_->OceanSeconds(cbIdx);
+            },
+            [this](const OceanPassData& data, RenderGraphContext& ctx) {
+                if (!ctx.graph || !ctx.cmdBuffer) return;
+                auto* colorResource = ctx.graph->GetResource(data.color);
+                auto* depthResource = ctx.graph->GetResource(data.depth);
+                if (!colorResource || !depthResource) return;
+                forward_renderer_->RenderOceanToTarget(
+                    ctx.cmdBuffer, colorResource->GetPhysicalHandle(),
+                    depthResource->GetPhysicalHandle(), data.frame_index,
+                    data.view, data.proj, data.camera, data.seconds,
+                    data.width, data.height);
+            });
+    }
 
     // ========================================================================
     // Step 10.45: Planar reflection composite (optional, both platforms)
@@ -5072,7 +5251,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         // 后处理链退化为 composite→(bloom)→tonemap——与 RWCB 路径的既有
         // TAA_OFF 分支同语义（逐级消融归因矩阵旋钮）。
         const bool taaOffMain = std::getenv("TAA_OFF") != nullptr;
-        gpuDraw.SetJitterEnabled(taa_jitter_enabled_ && !taaOffMain);
+        gpuDraw.SetJitterEnabled(taa_jitter_enabled_ && !taaOffMain && !fluid_preview_studio_);
         // TAA — velocity from GBuffer MRT (NDC-space, matches TAA.comp expectation).
         auto velTAA = graph.ImportResource("GBufferVelocity_TAA", gpuDraw.GetGBufferVelocity());
         // Depth reprojection: curr/prev depth + view-projection pair. Active on
@@ -5112,7 +5291,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             hdrClean = postProcessInputRG;  // TAA_OFF：旁路累积，直读链上输入
         } else {
             auto taaOut = PostProcess::AddTAAPass(graph, postProcessInputRG, velTAA,
-                render_width_, render_height_, static_cast<u32>(frameCount_), taaDepthPtr);
+                render_width_, render_height_, static_cast<u32>(frameCount_), taaDepthPtr, !fluid_preview_studio_);
             hdrClean = taaOut.output;
         }
         taaResolvedColor = hdrClean;
@@ -5515,6 +5694,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                 blitIn.input_tex = deferredOut.deferred_output_tex;
             }
         }
+        blitIn.output_format = current_output_format_;
         blitIn.backbuffer_rg = graph.ImportResource("BackBuffer", backBuffer);
         blitIn.current_buffer_index = cbIdx;
         blitIn.render_width = target_width_ > 0 ? target_width_ : render_width_;
@@ -6920,8 +7100,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         // Sync entities to RenderScene
         if (!static_entity_ids_.empty() || !pcg_entity_ids_.empty()) {
             SyncEntitiesToRenderScene(scene);
-            forward_renderer_->SetRenderScene(&scene);
         }
+        forward_renderer_->SetRenderScene(&scene);
         // Sync geometry entities for line overlay
         if (!geometry_entity_ids_.empty()) {
             forward_renderer_->SetGeometryEntities(geometry_entity_ids_);
@@ -6934,7 +7114,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         // the RenderWithCommandBuffer entrypoint used by TestPCGScatter.
         auto& gsdf = nanite::GlobalSDF::Get();
         if (pcg_sdf_readback_initialized_ && gsdf.IsInitialized() && gsdf.IsVoxelizationReady()) {
-            gsdf.DispatchVoxelization(cmd, 0);
+            gsdf.DispatchVoxelization(cmd, 0, cbIdx);
         }
 
         frameCount_++;
@@ -6989,7 +7169,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 
             for (u32 c = 0; c < globalSDF.GetConfig().cascade_count; ++c) {
                 if (globalSDF.CascadeNeedsVoxelization(c)) {
-                    globalSDF.DispatchVoxelization(cmd, c);
+                    globalSDF.DispatchVoxelization(cmd, c, cbIdx);
                 }
             }
         }
@@ -7160,12 +7340,10 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         // VSM: blurred moments + mode flag (shader falls back to the R8
         // visibility path when vsm_enabled is false).
         deferredIn.vsm_enabled = shadowOut.vsm_enabled;
-        deferredIn.shadow_moments_rg[0] = shadowOut.shadow_moments_rg[0];
-        deferredIn.shadow_moments_rg[1] = shadowOut.shadow_moments_rg[1];
-        deferredIn.shadow_moments_tex[0] = shadowOut.shadow_moments_tex[0];
-        deferredIn.shadow_moments_tex[1] = shadowOut.shadow_moments_tex[1];
-        deferredIn.shadow_moments_tex[2] = shadowOut.shadow_moments_tex[2];   // P4.2
-        deferredIn.shadow_moments_tex[3] = shadowOut.shadow_moments_tex[3];   // P4.2
+        for (u32 cascade = 0; cascade < 4; ++cascade) {
+            deferredIn.shadow_moments_rg[cascade] = shadowOut.shadow_moments_rg[cascade];
+            deferredIn.shadow_moments_tex[cascade] = shadowOut.shadow_moments_tex[cascade];
+        }
         deferredIn.shadow_translucent_rg = shadowOut.shadow_translucent_rg;   // P4.1
         deferredIn.shadow_translucent_tex = shadowOut.shadow_translucent_tex; // P4.1
         deferredIn.gbuffer_albedo_rg = gbufferAlbedoDL;
@@ -7609,7 +7787,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     // active ⇒ SSGI passes skipped; SSGI_FORCE=1 keeps both for A/B.
     const bool spgiActive = screen_probe_pass_ && screen_probe_pass_->IsInitialized();
     const bool ssgiSuppressed = spgiActive && !std::getenv("SSGI_FORCE");
-    if (!lmMutex && ssgi_pass_ && ssgi_pass_->IsInitialized() && !ssgiSuppressed) {
+    if (!lmMutex && ssgi_pass_ && ssgi_pass_->IsInitialized() && hzb_system_ && !ssgiSuppressed) {
             auto gbufferNormalSSGI = graph.ImportResource("GBufferNormal_SSGI", gpuDraw.GetGBufferNormal());
             auto gbufferDepthSSGI = graph.ImportResource("GBufferDepth_SSGI", gpuDraw.GetGBufferDepthSampleable());
             auto gbufferVelocitySSGI = graph.ImportResource("GBufferVelocity_SSGI", gpuDraw.GetGBufferVelocity());
@@ -7738,6 +7916,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         volume::VolumeOutput volumeOut;
         if (!lmMutex && froxel_fog_pass_ && froxel_fog_pass_->IsInitialized()) {
             volume::FroxelInputs froxelIn;
+            if (screen_probe_pass_)
+                froxelIn.spgi_ambient_tex = screen_probe_pass_->GetFilteredOutputTexture();
             froxelIn.gbuffer_depth = graph.ImportResource("GBufferDepth_Volume", gpuDraw.GetGBufferDepthSampleable());
             froxelIn.scene_color = deferredOut.deferred_output_rg;
             froxelIn.shadow_map = shadowOut.shadow_visibility_rg;
@@ -7825,7 +8005,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         // Trace → Temporal → Upsample. Output is a pure reflection-color texture
         // (RGBA16F: RGB=reflection, A=strength). FusionComposite blends it in.
         PostProcess::SSRPassData ssrOutRWCB;
-        if (!lmMutex && settings_.quality.enable_ssr && frameCount_ > 0) {
+        if (!lmMutex && settings_.quality.enable_ssr && hzb_system_ && frameCount_ > 0) {
             RGResourceHandle hdrSSR;
             if (deferredOut.deferred_output_rg.IsValid()) {
                 hdrSSR = deferredOut.deferred_output_rg;
@@ -7845,17 +8025,6 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 
         // --- Fluid Render ---
         fluid::FluidOutput fluidOut;
-        if (fluid_render_pass_ && fluid_render_pass_->IsInitialized()) {
-            fluid::FluidInputs fluidIn;
-            fluidIn.view_matrix = view_matrix_;
-            fluidIn.proj_matrix = proj_matrix_;
-            fluidIn.camera_position = camera_position_;
-            fluidIn.scene_color = deferredOut.deferred_output_rg;
-            fluidIn.gbuffer_depth = graph.ImportResource("GBufferDepth_Fluid", gpuDraw.GetGBufferDepthSampleable());
-            fluidIn.width = render_width_;
-            fluidIn.height = render_height_;
-            fluidOut = fluid_render_pass_->AddPass(graph, fluidIn);
-        }
 
         // --- Volume Object Rendering (forward, into scatter texture) ---
         // Must run BEFORE graph.Execute() so scatter texture can be imported into FusionComposite.
@@ -7901,7 +8070,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         const bool fuseGI = !lmMutex &&
             (settings_.quality.enable_ssgi || settings_.quality.enable_ssr ||
              settings_.quality.enable_screen_probes) && lumen::GIDebug().fusion;
-        if (fusion_module_ && (fuseGI || deferredOut.environment_specular_rg.IsValid())) {
+        if (fusion_module_ && (fuseGI || deferredOut.environment_specular_rg.IsValid() || volumeOut.valid)) {
             const auto environmentVisibility=AddEnvironmentVisibility(graph,gpuDraw,cbIdx,gbufferDepthRG,gbufferNormalRG,gbufferOrmRG);
             FusionInputs fusionIn;
             fusionIn.environment_visibility_required=EnvironmentVisibilityRequested(device_);
@@ -8095,6 +8264,70 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         } else if (deferredOut.deferred_output_rg.IsValid()) {
             ppInputRG = deferredOut.deferred_output_rg;
         }
+        if (fluid_render_pass_ && fluid_render_pass_->IsInitialized() && ppInputRG.IsValid()) {
+            fluid::FluidInputs fluidIn;
+            fluidIn.frame_index = cbIdx;
+            fluidIn.view_matrix = view_matrix_;
+            fluidIn.proj_matrix = proj_matrix_;
+            fluidIn.camera_position = camera_position_;
+            fluidIn.scene_color = ppInputRG;
+            fluidIn.gbuffer_depth = graph.ImportResource("GBufferDepth_Fluid", gpuDraw.GetGBufferDepthSampleable());
+            fluidIn.width = render_width_;
+            fluidIn.height = render_height_;
+            fluidOut = fluid_render_pass_->AddPass(graph, fluidIn);
+            if (fluidOut.valid) ppInputRG = fluidOut.fluid_color;
+        }
+        // Player uses this RenderWithCommandBuffer path. Keep the ocean draw
+        // in the same RenderGraph and command buffer as the fluid sphere and
+        // deferred scene so color/depth ordering is identical to Render().
+        if (forward_renderer_ &&
+            (forward_renderer_->HasOceanMesh() || forward_renderer_->HasLiquidMesh()) &&
+            ppInputRG.IsValid()) {
+            struct OceanPassDataRWCB {
+                RGResourceHandle color;
+                RGResourceHandle depth;
+                u32 frame_index;
+                u32 width;
+                u32 height;
+                math::m4x4 view;
+                math::m4x4 proj;
+                math::v3 camera;
+                double seconds;
+            };
+            const RGResourceHandle oceanColor = ppInputRG;
+            const RGResourceHandle oceanDepth = graph.ImportResource(
+                "OceanSurface_GBufferDepth_RWCB", gpuDraw.GetGBufferDepthSampleable(),
+                ResourceState::DepthStencil);
+            graph.AddPass<OceanPassDataRWCB>(
+                "OceanSurface",
+                RGPassType::Graphics,
+                RGPassCategory::Lighting,
+                [=](OceanPassDataRWCB& data, RenderGraphBuilder& builder) {
+                    builder.Read(oceanColor, ResourceState::RenderTarget);
+                    builder.Write(oceanColor, ResourceState::RenderTarget);
+                    builder.Read(oceanDepth, ResourceState::DepthStencil);
+                    data.color = oceanColor;
+                    data.depth = oceanDepth;
+                    data.frame_index = cbIdx;
+                    data.width = render_width_;
+                    data.height = render_height_;
+                    data.view = view_matrix_;
+                    data.proj = proj_matrix_;
+                    data.camera = camera_position_;
+                    data.seconds = forward_renderer_->OceanSeconds(cbIdx);
+                },
+                [this](const OceanPassDataRWCB& data, RenderGraphContext& ctx) {
+                    if (!ctx.graph || !ctx.cmdBuffer) return;
+                    auto* colorResource = ctx.graph->GetResource(data.color);
+                    auto* depthResource = ctx.graph->GetResource(data.depth);
+                    if (!colorResource || !depthResource) return;
+                    forward_renderer_->RenderOceanToTarget(
+                        ctx.cmdBuffer, colorResource->GetPhysicalHandle(),
+                        depthResource->GetPhysicalHandle(), data.frame_index,
+                        data.view, data.proj, data.camera, data.seconds,
+                        data.width, data.height);
+                });
+        }
         // Planar reflection composite — mirrors BuildRenderGraph Step 10.45.
         if (reflection_module_ && reflection_module_->IsEnabled() && ppInputRG.IsValid() &&
             scene_snapshot_) {
@@ -8123,7 +8356,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         if (ppInputRG.IsValid() && !legacyPostRWCB) {
             // TAA resolve active on Vulkan + Metal — jitter is safe (see
             // BuildRenderGraph Step 10.5).
-            gpuDraw.SetJitterEnabled(taa_jitter_enabled_);
+            gpuDraw.SetJitterEnabled(taa_jitter_enabled_ && !fluid_preview_studio_);
             auto velRWCB = graph.ImportResource("GBufferVelocity_TAA_RWCB", gpuDraw.GetGBufferVelocity());
             // Depth reprojection inputs — same gating as BuildRenderGraph.
             PostProcess::TAADepthInputs taaDepthRWCB;
@@ -8161,7 +8394,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
                 hdrCleanRWCB = ppInputRG;
             } else {
                 auto taaRWCB = PostProcess::AddTAAPass(graph, ppInputRG, velRWCB,
-                    render_width_, render_height_, static_cast<u32>(frameCount_), taaDepthRWCBPtr);
+                    render_width_, render_height_, static_cast<u32>(frameCount_), taaDepthRWCBPtr, !fluid_preview_studio_);
                 hdrCleanRWCB = taaRWCB.output;
             }
             passcapture::Add(graph, ppInputRG, "taa-before", static_cast<u32>(frameCount_));
@@ -8512,6 +8745,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
                 blitIn.input_tex = deferredOut.deferred_output_tex;
             }
         }
+        blitIn.output_format = targetDesc.format;
         blitIn.backbuffer_rg = graph.ImportResource("BackBuffer", target);
         blitIn.current_buffer_index = cbIdx;
         blitIn.render_width = target_width_ > 0 ? target_width_ : render_width_;
@@ -8687,6 +8921,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         FinalBlitInputs blitIn;
         blitIn.input_rg = graph.ImportResource("ResolveOutput_DL", gpuDraw.GetResolveOutputTexture());
         blitIn.input_tex = gpuDraw.GetResolveOutputTexture();
+        blitIn.output_format = targetDesc.format;
         blitIn.backbuffer_rg = graph.ImportResource("BackBuffer", target);
         blitIn.current_buffer_index = cbIdx;
         blitIn.render_width = target_width_ > 0 ? target_width_ : render_width_;
@@ -8746,7 +8981,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         rpDesc.colorAttachments[0].storeOp = StoreAction::Store;
         cmd->BeginRenderPass(rpDesc);
 
-        auto blitPipeline = final_blit_module_ ? final_blit_module_->GetPipeline() : handles::INVALID_PIPELINE;
+        auto blitPipeline = final_blit_module_ ? final_blit_module_->GetPipeline(targetDesc.format) : handles::INVALID_PIPELINE;
         auto blitLayout = final_blit_module_ ? final_blit_module_->GetPipelineLayout() : handles::INVALID_PIPELINE_LAYOUT;
         auto blitDescSet = final_blit_module_ ? final_blit_module_->GetDescriptorSet(cbIdx) : handles::INVALID_DESCRIPTOR_SET;
 
@@ -8836,8 +9071,8 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
         // Sync entities to RenderScene
         if (!static_entity_ids_.empty() || !pcg_entity_ids_.empty()) {
             SyncEntitiesToRenderScene(scene);
-            forward_renderer_->SetRenderScene(&scene);
         }
+        forward_renderer_->SetRenderScene(&scene);
         // Sync geometry entities for line overlay
         if (!geometry_entity_ids_.empty()) {
             forward_renderer_->SetGeometryEntities(geometry_entity_ids_);
@@ -8859,7 +9094,7 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
             ++s_guard_checks;
         }
         if (pcg_sdf_readback_initialized_ && gsdf.IsInitialized() && gsdf.IsVoxelizationReady()) {
-            gsdf.DispatchVoxelization(cmd, 0);
+            gsdf.DispatchVoxelization(cmd, 0, cbIdx);
             pcg_sdf_readback_.IssueReadback(cmd, gsdf.GetCascade(0).sdf_texture);
         }
 

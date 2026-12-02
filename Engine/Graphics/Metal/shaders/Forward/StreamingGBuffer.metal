@@ -103,10 +103,17 @@ float3 UnpackNormal(packed_ushort2 p, float normalZSign) {
     f = f * InvIntervals - 1.0f;
     float d = dot(f, f);
     if (d > 1.0f) {
-        return float3(0.0f, 0.0f, normalZSign);
+        // Independent UNORM16 rounding can place a valid equatorial XY just
+        // outside the unit disk. Preserve its direction on the equator.
+        return d <= 1.0001f ? float3(f * rsqrt(d), 0.0f) : float3(0.0f, 0.0f, normalZSign);
     }
     float z = sqrt(max(0.0f, 1.0f - d));
     return float3(f.x, f.y, z * normalZSign); // Z sign from ColorTSign bit 25
+}
+
+vertex float4 streamingShadowMain(uint vid [[vertex_id]], constant ViewData& view [[buffer(0)]],
+    const device SPosition* positions [[buffer(20)]], const device uint* indices [[buffer(22)]]) {
+    return view.viewProjection * float4(positions[indices[vid]].position, 1.0);
 }
 
 vertex VertexOut streamingVertexMain(
@@ -129,8 +136,8 @@ vertex VertexOut streamingVertexMain(
     // StreamingMesh positions are already in world space; pushConsts.model is
     // identity in the streaming path. InstanceData is unused (use_instances=0).
     float4x4 model = pushConsts.model;
-    out.instanceBaseColor  = float4(1.0, 1.0, 1.0, 1.0);
-    out.instanceRoughness  = 0.5;
+    out.instanceBaseColor  = pushConsts._pad[0] == 1 ? float4(.32, .31, .30, 1) : float4(1);
+    out.instanceRoughness  = pushConsts._pad[0] ? .85 : .5;
     out.instanceMetallic   = 0.0;
 
     float3 rawPos = positions[vid].position;

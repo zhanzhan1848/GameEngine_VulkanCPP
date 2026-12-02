@@ -559,8 +559,11 @@ private:
     rhi::PipelineHandle page_clear_pipeline_{ rhi::handles::INVALID_PIPELINE };
     rhi::PipelineLayoutHandle page_clear_layout_{ rhi::handles::INVALID_PIPELINE_LAYOUT };
     rhi::DescriptorSetLayoutHandle page_clear_set_layout_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };
-    rhi::DescriptorSetHandle page_clear_set_{ rhi::handles::INVALID_DESCRIPTOR_SET };
-    rhi::ResourceHandle page_clear_rects_buffer_{ rhi::handles::INVALID_RESOURCE };
+    struct PageClearSlot {
+        rhi::DescriptorSetHandle set{rhi::handles::INVALID_DESCRIPTOR_SET};
+        rhi::ResourceHandle rects{rhi::handles::INVALID_RESOURCE};
+    };
+    PageClearSlot page_clear_slots_[3];
     uint32_t page_clear_epoch_{ 0xFFFFFFFFu };
     rhi::ResourceHandle indirect_out_tex_[3]{
         rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE,

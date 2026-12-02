@@ -5,6 +5,21 @@
 
 namespace primal::graphics::utils {
 
+// iOS（LiveScanRelighting，2026-11-27）：dev 绝对路径候选一律不试——真机缺
+// 文件本会快速失败，但模拟器共享 Mac 文件系统，读 ~/Desktop（TCC 保护目录）
+// 会令 open() **无限阻塞**等权限判定（症状：init 卡死、JobScheduler 空转
+// 假象 900% CPU；sample 抓栈见 __open_nocancel）。已实测命中三处：
+// GPUDrivenDrawPipeline/PassDebugView/LineBatch/ParticleFXLight。桌面不变。
+// 随包部署的着色器走 ResolveShaderPath（相对路径），不经过此判定。
+inline bool ShouldSkipCandidatePath(const std::string& path) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    return !path.empty() && path[0] == '/';
+#else
+    (void)path;
+    return false;
+#endif
+}
+
 class ShaderRegistry {
 public:
     static std::string GetShaderBaseDir(rhi::RHIPlatform platform) {

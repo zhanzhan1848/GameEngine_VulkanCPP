@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Graphics/RenderPipeline/BuiltinScenePipeline.h"
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RHI/Core/RHIShaderCommon.h"
 #include "Graphics/SceneDataAdapter.h"
@@ -19,6 +20,7 @@
 namespace primal::graphics {
 
 class RenderScene;
+namespace fluid { class OceanMesh; class LiquidMesh; }
 namespace rhi { class IBLPrecomputer; }
 
 class ForwardSceneRenderer {
@@ -59,6 +61,11 @@ public:
                 u32 frame_index,
                 rhi::DataFormat backbuffer_format = rhi::DataFormat::BGRA8_UNorm);
 
+    // Metal one-bounce screen-space diffuse GI, composited before tone mapping.
+    bool SetScreenSpaceGIEnabled(bool enabled);
+    // Applies exactly one preset between frames. Failure keeps the active preset.
+    bool SetBuiltinPipeline(BuiltinScenePipeline preset);
+
     void SetLightDirection(math::v3 dir);
     void SetLightColor(math::v4 color);
 
@@ -94,6 +101,24 @@ public:
 
     // RenderScene-based rendering (Phase 3d)
     void SetRenderScene(const RenderScene* scene);
+    void SetOceanMesh(fluid::OceanMesh* ocean) { ocean_mesh_ = ocean; }
+    void SetLiquidMesh(fluid::LiquidMesh* liquid) { liquid_mesh_ = liquid; }
+    void SetFluidPreviewStudio(bool enabled) { fluid_preview_studio_ = enabled; }
+    bool HasOceanMesh() const;
+    bool HasLiquidMesh() const;
+    double OceanSeconds(u32 frame_index) const;
+    // Draw only the borrowed ocean mesh into caller-owned HDR/depth targets.
+    // Used by StandardRenderPipeline's deferred RenderGraph path; the caller
+    // owns the render pass and its resource-state declarations.
+    void RenderOceanToTarget(rhi::RHICommandBuffer* cmd,
+                             rhi::ResourceHandle colorTarget,
+                             rhi::ResourceHandle depthTarget,
+                             u32 frame_index,
+                             const math::m4x4& view_matrix,
+                             const math::m4x4& proj_matrix,
+                             const math::v3& camera_position,
+                             double seconds,
+                             u32 width, u32 height);
     void SetEditorMode(bool enabled) { editor_mode_ = enabled; }
     void RenderDynamicInstances(rhi::RHICommandBuffer* cmd,
                                 const math::m4x4& vp_matrix,
@@ -127,6 +152,10 @@ public:
                              id::id_type orm_texture_id,
                              id::id_type entity_id = id::invalid_id);
     void UnregisterMeshResource(u32 slot_index);
+    // Caller synchronizes previous draws before updating descriptors in place.
+    u32 ReplaceMeshTextures(id::id_type eid, const id::id_type ids[3]);
+    void SetSpriteDrawLimit(u32 limit) { sprite_draw_limit_ = limit; last_omitted_sprites_ = 0; }
+    u32 OmittedSprites() const { return last_omitted_sprites_; }
 
     // === Material-graph compiled variants (editor world-material path) ===
     //
@@ -155,12 +184,18 @@ public:
         u32 _pad[3]{0, 0, 0};
     };
 
+    rhi::DescriptorSetHandle CreateStreamingMaterial(rhi::ResourceHandle albedo);
+
     // Geometry entity line rendering
     void SetGeometryEntities(const std::vector<id::id_type>& entity_ids);
     void ClearGeometryEntities();
 
 private:
     // Initialization sub-methods
+    rhi::PipelineHandle CreateFullscreenPipeline(rhi::ShaderHandle fragment,
+        rhi::PipelineLayoutHandle layout, rhi::DataFormat format);
+    bool PrepareDeferredLayout();
+    rhi::ShaderHandle LoadBuiltinFragment(const char* sourceName, const char* entry, const char* wgslModule);
     void CreateShaders();
     void CreatePipelines();
     void CreateDescriptorLayouts();
@@ -190,7 +225,14 @@ private:
     // the deferred lighting pass illuminates the streaming surface. No CPU
     // readback; positions/elements live in separate SoA buffers bound to slots
     // 20/21 (see StreamingGBuffer.metal).
+    void DrawPublishedStreams(rhi::RHICommandBuffer* cmd, bool shadows);
     void RenderStreamingMeshes(rhi::RHICommandBuffer* cmd, u32 frame_index);
+    void RenderOceanMesh(rhi::RHICommandBuffer* cmd, u32 frame_index);
+    void RenderLiquidMesh(rhi::RHICommandBuffer* cmd, u32 frame_index);
+    void DrawWaterSurfaceMesh(rhi::RHICommandBuffer* cmd, u32 frame_index,
+                              rhi::ResourceHandle vertex_buffer,
+                              rhi::ResourceHandle index_buffer,
+                              u32 index_count, bool liquid_surface);
 
     // Shader loading helper
     rhi::ShaderHandle LoadShader(const char* filename, const char* entry_point, rhi::ShaderStage stage);
@@ -207,7 +249,13 @@ private:
     // Scene data (loaded via SceneDataAdapter)
     SceneDataAdapter scene_adapter_;
     utl::vector<SceneDataMeshInfo> mesh_infos_;
+    std::vector<u32> free_registered_mesh_slots_;
     utl::vector<rhi::ResourceHandle> material_textures_; // albedo, normal, ORM per mesh
+    void WriteMaterialTextures(rhi::DescriptorSetHandle set, id::id_type albedoId, id::id_type normalId,
+                               id::id_type ormId, rhi::ResourceHandle& albedo,
+                               rhi::ResourceHandle& normal, rhi::ResourceHandle& orm);
+    u32 sprite_draw_limit_{~0u};
+    u32 last_omitted_sprites_{};
     bool scene_loaded_ = false;
     bool editor_mode_ = false;  // when true, render all techniques in forward pass
 
@@ -275,6 +323,17 @@ private:
     rhi::PipelineHandle shadow_pipeline_{rhi::handles::INVALID_PIPELINE};
     rhi::PipelineHandle lighting_pipeline_{rhi::handles::INVALID_PIPELINE};
     rhi::PipelineHandle skybox_pipeline_{rhi::handles::INVALID_PIPELINE};
+    struct PresetResources {
+        rhi::ShaderHandle fragment{rhi::handles::INVALID_SHADER};
+        rhi::PipelineHandle pipeline{rhi::handles::INVALID_PIPELINE};
+    };
+    BuiltinScenePipeline active_preset_ = BuiltinScenePipeline::Forward;
+    PresetResources multi_light_;
+    PresetResources presets_[static_cast<unsigned>(BuiltinScenePipeline::Anime) + 1]{};
+    rhi::DescriptorSetLayoutHandle multi_light_set_layout_{rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT};
+    rhi::PipelineLayoutHandle multi_light_layout_{rhi::handles::INVALID_PIPELINE_LAYOUT};
+    rhi::DescriptorSetHandle multi_light_sets_[3]{rhi::handles::INVALID_DESCRIPTOR_SET,
+        rhi::handles::INVALID_DESCRIPTOR_SET, rhi::handles::INVALID_DESCRIPTOR_SET};
     rhi::PipelineHandle blit_pipeline_{rhi::handles::INVALID_PIPELINE};
 
     // Technique-specific pipelines
@@ -284,9 +343,12 @@ private:
     rhi::PipelineHandle water_pipeline_{rhi::handles::INVALID_PIPELINE};
     rhi::PipelineHandle transparent_pipeline_{rhi::handles::INVALID_PIPELINE};
     rhi::PipelineHandle forward_water_pipeline_{rhi::handles::INVALID_PIPELINE};
+    rhi::PipelineHandle forward_liquid_pipeline_{rhi::handles::INVALID_PIPELINE};
     rhi::PipelineHandle forward_transparent_pipeline_{rhi::handles::INVALID_PIPELINE};
 
     // Streaming mesh pipeline — shares gbuffer_layout_, draws into GBuffer RTs
+    rhi::PipelineHandle streaming_shadow_pipeline_{rhi::handles::INVALID_PIPELINE};
+    rhi::ShaderHandle streaming_shadow_vs_{rhi::handles::INVALID_SHADER};
     rhi::PipelineHandle streaming_pipeline_{rhi::handles::INVALID_PIPELINE};
     // Default material DS for streaming meshes (white albedo, flat normal)
     rhi::DescriptorSetHandle streaming_material_ds_{rhi::handles::INVALID_DESCRIPTOR_SET};
@@ -453,6 +515,9 @@ private:
 
     // External RenderScene (for dynamic instances via ECS bridge)
     const RenderScene* render_scene_{nullptr};
+    fluid::OceanMesh* ocean_mesh_{nullptr}; // borrowed; clear before renderer shutdown
+    fluid::LiquidMesh* liquid_mesh_{nullptr}; // borrowed; clear before renderer shutdown
+    bool fluid_preview_studio_{false};
 
     // Geometry entity line rendering
     LineBatchRenderer line_renderer_;

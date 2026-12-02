@@ -965,7 +965,9 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         liveInstanceBuffer != last_bound_instance_buffer_ &&
         last_bound_instance_buffer_ != rhi::handles::INVALID_RESOURCE;
 
-    if (!basic_descriptor_sets_created_ && (callCount == 1 || snapshotBuffersRebuilt)) {
+    // A newly opened scene can spend its first frames with an empty snapshot.
+    // Allocate on its first populated snapshot, before any culling dispatch.
+    if (!basic_descriptor_sets_created_) {
 //        std::cout << "[GPUCulling] Frame " << bufferIndex << ": Creating basic descriptor sets (backface culling disabled until frame 3)..." << std::endl;
         if (!CreateDescriptorSets(snapshot)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "Failed to create basic descriptor sets" << std::endl;
@@ -1671,6 +1673,10 @@ bool GPUCullingPipeline::CreateDescriptorSets(const RenderSceneSnapshot& snapsho
         culling_descriptor_sets_[i] = device_->CreateDescriptorSet(desc);
         if (culling_descriptor_sets_[i] == rhi::handles::INVALID_DESCRIPTOR_SET) {
             PRIMAL_LOG_STREAM(Error, "Render") << "Failed to create culling descriptor set for frame " << i << std::endl;
+            for (u32 created = 0; created < i; ++created) {
+                device_->DestroyDescriptorSet(culling_descriptor_sets_[created]);
+                culling_descriptor_sets_[created] = rhi::handles::INVALID_DESCRIPTOR_SET;
+            }
             return false;
         }
 

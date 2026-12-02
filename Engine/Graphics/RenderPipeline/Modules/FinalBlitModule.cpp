@@ -40,7 +40,12 @@ static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set, const Des
 
 bool FinalBlitModule::Initialize(RHIDeviceBase* device,
                                   ShaderHandle vertex_shader, ShaderHandle pixel_shader) {
+    if (device_) Shutdown();
+    if (!device || vertex_shader == handles::INVALID_SHADER ||
+        pixel_shader == handles::INVALID_SHADER) return false;
     device_ = device;
+    vertex_shader_ = vertex_shader;
+    pixel_shader_ = pixel_shader;
 
     // T4.6.5 part 24.10: Vulkan needs both SampledImage + Sampler descriptors
     // to satisfy Blit.frag's combined sampler2D(inputTex, inputSamp) idiom.
@@ -65,35 +70,74 @@ bool FinalBlitModule::Initialize(RHIDeviceBase* device,
     samplerDesc.comparisonFunc = ComparisonFunc::Never;
     default_sampler_ = device->CreateSampler(samplerDesc);
 
-    if (vertex_shader != handles::INVALID_SHADER && pixel_shader != handles::INVALID_SHADER) {
-        GraphicsPipelineDesc pd{};
-        pd.layout = layout_;
-        pd.vertexShader = vertex_shader;
-        pd.pixelShader = pixel_shader;
-        pd.renderTargetFormats[0] = DataFormat::BGRA8_UNorm;
-        pd.renderTargetCount = 1;
-        pd.depthStencilFormat = DataFormat::Unknown;
-        pd.enableDepthTest = false;
-        pd.enableDepthWrite = false;
-        pd.cullMode = CullMode::None;
-        pd.vertexAttributes.clear();
-        pd.vertexBindings.clear();
-        pipeline_ = device->CreateGraphicsPipeline(pd);
-    }
-
-    return pipeline_ != handles::INVALID_PIPELINE;
+    // Preserve the legacy BGRA8 pipeline for existing no-format callers. Other
+    // output variants are created lazily from FinalBlitInputs::output_format.
+    return EnsurePipeline(DataFormat::BGRA8_UNorm) != handles::INVALID_PIPELINE;
 }
 
 void FinalBlitModule::Shutdown() {
     if (device_ == nullptr) return;
+    for (const auto& [format, pipeline] : pipelines_by_format_) {
+        (void)format;
+        if (pipeline != handles::INVALID_PIPELINE) device_->DestroyPipeline(pipeline);
+    }
+    pipelines_by_format_.clear();
+    pipeline_ = handles::INVALID_PIPELINE;
+    for (auto& set : descriptor_sets_) {
+        if (set != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(set);
+        set = handles::INVALID_DESCRIPTOR_SET;
+    }
+    if (layout_ != handles::INVALID_PIPELINE_LAYOUT) {
+        device_->DestroyPipelineLayout(layout_);
+        layout_ = handles::INVALID_PIPELINE_LAYOUT;
+    }
+    if (set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
+        device_->DestroyDescriptorSetLayout(set_layout_);
+        set_layout_ = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
+    }
     if (default_sampler_ != handles::INVALID_SAMPLER) {
         device_->DestroySampler(default_sampler_);
         default_sampler_ = handles::INVALID_SAMPLER;
     }
+    vertex_shader_ = handles::INVALID_SHADER;
+    pixel_shader_ = handles::INVALID_SHADER;
+    device_ = nullptr;
+}
+
+PipelineHandle FinalBlitModule::EnsurePipeline(DataFormat format) {
+    if (!device_ || vertex_shader_ == handles::INVALID_SHADER ||
+        pixel_shader_ == handles::INVALID_SHADER) return handles::INVALID_PIPELINE;
+    if (format == DataFormat::Unknown) format = DataFormat::BGRA8_UNorm;
+    const u32 key = static_cast<u32>(format);
+    if (auto it = pipelines_by_format_.find(key); it != pipelines_by_format_.end())
+        return it->second;
+
+    GraphicsPipelineDesc pd{};
+    pd.layout = layout_;
+    pd.vertexShader = vertex_shader_;
+    pd.pixelShader = pixel_shader_;
+    pd.renderTargetFormats[0] = format;
+    pd.renderTargetCount = 1;
+    pd.depthStencilFormat = DataFormat::Unknown;
+    pd.enableDepthTest = false;
+    pd.enableDepthWrite = false;
+    pd.cullMode = CullMode::None;
+    pd.vertexAttributes.clear();
+    pd.vertexBindings.clear();
+    const PipelineHandle created = device_->CreateGraphicsPipeline(pd);
+    if (created == handles::INVALID_PIPELINE) return created;
+    pipelines_by_format_.emplace(key, created);
+    if (format == DataFormat::BGRA8_UNorm) pipeline_ = created;
+    return created;
+}
+
+PipelineHandle FinalBlitModule::GetPipeline(DataFormat format) {
+    return EnsurePipeline(format);
 }
 
 void FinalBlitModule::AddPass(rendergraph::RenderGraph& graph, const FinalBlitInputs& inputs) {
-    if (pipeline_ == handles::INVALID_PIPELINE) return;
+    const PipelineHandle targetPipeline = EnsurePipeline(inputs.output_format);
+    if (targetPipeline == handles::INVALID_PIPELINE) return;
 
     struct BlitData {
         rendergraph::RGResourceHandle output;
@@ -116,7 +160,7 @@ void FinalBlitModule::AddPass(rendergraph::RenderGraph& graph, const FinalBlitIn
             });
             builder.DeclareRenderPass(rpDesc);
         },
-        [this, inputs](const BlitData&, rendergraph::RenderGraphContext& context) {
+        [this, inputs, targetPipeline](const BlitData&, rendergraph::RenderGraphContext& context) {
             auto cmd = context.cmdBuffer;
             u32 cbIdx = inputs.current_buffer_index % 3;
 
@@ -140,7 +184,7 @@ void FinalBlitModule::AddPass(rendergraph::RenderGraph& graph, const FinalBlitIn
             cmd->SetViewport({{0, 0}, {static_cast<float>(inputs.render_width), static_cast<float>(inputs.render_height)}, 0, 1});
             cmd->SetScissor({{0, 0}, {inputs.render_width, inputs.render_height}});
 
-            cmd->BindGraphicsPipeline(pipeline_);
+            cmd->BindGraphicsPipeline(targetPipeline);
             const DescriptorSetHandle sets[] = { descriptor_sets_[cbIdx] };
             cmd->BindDescriptorSets(PipelineBindPoint::Graphics, layout_, 0, 1, sets, 0, nullptr);
             cmd->Draw(3, 0, 1, 0);

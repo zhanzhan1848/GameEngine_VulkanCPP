@@ -38,6 +38,8 @@ public:
     bool AcquireNextImage(u32* imageIndex, SyncHandle semaphore = handles::INVALID_SYNC,
                           SyncHandle fence = handles::INVALID_SYNC) override;
     void Present(SyncHandle semaphore) override;
+    bool PresentChecked(SyncHandle semaphore);
+    VkPresentModeKHR GetPresentMode() const { return presentMode_; }
 
     u32 GetCurrentBackBufferIndex() const override { return currentIndex_; }
     ResourceHandle GetBackBuffer(u32 index) const override;
@@ -69,6 +71,7 @@ private:
     VkExtent2D chooseSwapExtent(const VkSurfaceCapabilitiesKHR& caps) const;
 
     VkSurfaceKHR  surface_{VK_NULL_HANDLE};
+    VkPresentModeKHR presentMode_{VK_PRESENT_MODE_FIFO_KHR};
     VkSwapchainKHR swapchain_{VK_NULL_HANDLE};
     VkFormat      imageFormat_{VK_FORMAT_UNDEFINED};
     VkColorSpaceKHR imageColorSpace_{VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};

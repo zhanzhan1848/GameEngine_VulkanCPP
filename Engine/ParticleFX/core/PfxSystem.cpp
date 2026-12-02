@@ -243,12 +243,23 @@ void shutdown() {
 bool is_initialized() { return g_initialized; }
 
 void tick(f32 dt) {
+    tick(dt, nullptr);
+}
+
+void tick(f32 dt, bool (*read_position)(u32, math::v3&)) {
     // 幂等 ensure：生产宿主（PipelineTick）无需关心初始化时序。
     if (!g_initialized) {
         if (!initialize({})) return;
     }
     for (const auto& kv : g_emitters) {
-        if (kv.second) kv.second->tick(dt);
+        if (!kv.second) continue;
+        auto& emitter = *kv.second;
+        if (read_position && emitter.position_owner() != ~0u) {
+            math::v3 position{};
+            if (read_position(emitter.position_owner(), position)) emitter.set_position(position);
+            else emitter.set_position_owner(~0u);
+        }
+        emitter.tick(dt);
     }
 }
 

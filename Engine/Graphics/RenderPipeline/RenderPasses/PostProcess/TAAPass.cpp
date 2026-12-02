@@ -278,7 +278,7 @@ static bool EnsurePipeline(RHIDeviceBase& device, u32 width, u32 height) {
 const TAAPassData& AddTAAPass(RenderGraph& graph, RGResourceHandle inputHDR,
                               RGResourceHandle velocityTexture,
                               u32 width, u32 height, u32 frameIndex,
-                              const TAADepthInputs* depth) {
+                              const TAADepthInputs* depth, bool accumulateHistory) {
     u32 fi = frameIndex % MAX_FRAMES;
     s_SetIndex[fi] = 0;
 
@@ -347,7 +347,7 @@ const TAAPassData& AddTAAPass(RenderGraph& graph, RGResourceHandle inputHDR,
     // the same command buffer. That write-after-read within one encoder trips
     // Dawn's WASM asyncify stack and crashes in EventManager::ProcessEvents.
     u32 histReadIdx = (fi + MAX_FRAMES - 1) % MAX_FRAMES;
-    bool histValid = s_HistoryInit[histReadIdx] && !firstEverFrame;
+    bool histValid = accumulateHistory && s_HistoryInit[histReadIdx] && !firstEverFrame;
 
     // Update params uniform for this frame slot
     if (s_ParamsMapped[fi]) {

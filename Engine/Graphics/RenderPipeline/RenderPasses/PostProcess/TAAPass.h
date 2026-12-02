@@ -52,7 +52,7 @@ struct TAADepthInputs {
 const TAAPassData& AddTAAPass(RenderGraph& graph, RGResourceHandle inputHDR,
                               RGResourceHandle velocityTexture,
                               u32 width, u32 height, u32 frameIndex,
-                              const TAADepthInputs* depth = nullptr);
+                              const TAADepthInputs* depth = nullptr, bool accumulateHistory = true);
 
 // Marks all internal history slots as uninitialized so the next TAA pass treats
 // the input as a fresh frame (no blend with stale HDR). Call on render-mode or

@@ -32,6 +32,16 @@
 #include <iostream>
 #include <fstream>
 #include "Engine/Common/CoreLogStream.h"
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+// iOS：dev 绝对路径不可用——真机缺文件；模拟器读 ~/Desktop（TCC 保护目录）
+// 令 open() 无限阻塞（2026-11-27 实测）。指向必然不存在的相对路径使候选
+// 快速失败，模块按既定路径软降级；桌面指向不变。
+#include <TargetConditionals.h>
+#define PRIMAL_DEV_ROOT "primal_dev_root_unavailable/"
+#else
+#define PRIMAL_DEV_ROOT "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/"
+#endif
+
 #ifdef __EMSCRIPTEN__
 #include "Graphics/Dawn/ShaderLoader.h"
 #endif
@@ -318,7 +328,7 @@ bool ForwardRenderer::Initialize(rhi::RHIDeviceBase* device) {
             std::string shaderPath = utils::ShaderRegistry::GetShaderPath(platform, "ShadowDepth");
             std::ifstream file(shaderPath, std::ios::ate | std::ios::binary);
             if (!file.is_open()) {
-                shaderPath = "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/" + shaderPath;
+                shaderPath = PRIMAL_DEV_ROOT "" + shaderPath;
                 file.open(shaderPath, std::ios::ate | std::ios::binary);
             }
             if (file.is_open()) {
@@ -414,7 +424,7 @@ bool ForwardRenderer::Initialize(rhi::RHIDeviceBase* device) {
         std::string shaderPath = utils::ShaderRegistry::GetShaderPath(platform, "CameraDepth");
         std::ifstream file(shaderPath, std::ios::ate | std::ios::binary);
         if (!file.is_open()) {
-            shaderPath = "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/" + shaderPath;
+            shaderPath = PRIMAL_DEV_ROOT "" + shaderPath;
             file.open(shaderPath, std::ios::ate | std::ios::binary);
         }
         if (file.is_open()) {
@@ -583,7 +593,7 @@ bool ForwardRenderer::Initialize(rhi::RHIDeviceBase* device) {
         std::string shaderPath = utils::ShaderRegistry::GetShaderPath(platform, "DeferredLighting");
         std::ifstream dlFile(shaderPath, std::ios::ate | std::ios::binary);
         if (!dlFile.is_open()) {
-            shaderPath = "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/" + shaderPath;
+            shaderPath = PRIMAL_DEV_ROOT "" + shaderPath;
             dlFile.open(shaderPath, std::ios::ate | std::ios::binary);
         }
         if (dlFile.is_open()) {
@@ -684,7 +694,7 @@ bool ForwardRenderer::Initialize(rhi::RHIDeviceBase* device) {
             std::string shaderPath = utils::ShaderRegistry::GetShaderPath(platform, "DeferredLighting_Meshlet");
             std::ifstream dlFile(shaderPath, std::ios::ate | std::ios::binary);
             if (!dlFile.is_open()) {
-                shaderPath = "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/" + shaderPath;
+                shaderPath = PRIMAL_DEV_ROOT "" + shaderPath;
                 dlFile.open(shaderPath, std::ios::ate | std::ios::binary);
             }
             if (dlFile.is_open()) {
@@ -1520,7 +1530,7 @@ bool ForwardRenderer::EnsureDawnGBufferPipeline() {
     std::string shaderPath = utils::ShaderRegistry::GetShaderPath(platform, "GBuffer");
     std::ifstream gbFile(shaderPath, std::ios::ate | std::ios::binary);
     if (!gbFile.is_open()) {
-        shaderPath = "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/" + shaderPath;
+        shaderPath = PRIMAL_DEV_ROOT "" + shaderPath;
         gbFile.open(shaderPath, std::ios::ate | std::ios::binary);
     }
     if (gbFile.is_open()) {

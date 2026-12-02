@@ -38,7 +38,7 @@ cbuffer SceneData : register(b1, space0)
 cbuffer PushConsts
 {
     row_major float4x4 pc_transform : packoffset(c0);
-    float4 pc_use_pad : packoffset(c4);
+    uint4 pc_flags : packoffset(c4);
 };
 
 struct StageInput
@@ -61,6 +61,7 @@ struct StageOutput
     float4 outInstanceBaseColor : TEXCOORD5;
     float outInstanceRoughness : TEXCOORD6;
     float outInstanceMetallic : TEXCOORD7;
+    nointerpolation uint outLiquidSurface : TEXCOORD8;
     float4 positionCS : SV_Position;
 };
 
@@ -69,8 +70,9 @@ struct StageOutput
 StageOutput main(StageInput input)
 {
     StageOutput output = (StageOutput)0;
+    output.outLiquidSurface = pc_flags.y;
     float4x4 model;
-    if (pc_use_pad.x != 0.0f)
+    if (pc_flags.x != 0u)
     {
         InstanceData _81;
         _81.transform = asfloat(uint4x4(instanceData.Load4(int(input.instanceID) * 96), instanceData.Load4(int(input.instanceID) * 96 + 16), instanceData.Load4(int(input.instanceID) * 96 + 32), instanceData.Load4(int(input.instanceID) * 96 + 48)));

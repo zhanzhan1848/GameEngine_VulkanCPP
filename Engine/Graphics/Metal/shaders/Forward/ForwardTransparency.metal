@@ -16,6 +16,7 @@ struct VertexOut {
     float4 instanceBaseColor;
     float  instanceRoughness;
     float  instanceMetallic;
+    uint   liquidSurface [[flat]];
 };
 
 struct SceneData {
@@ -70,6 +71,74 @@ float3 UnpackNormal(packed_ushort2 p, float normalZSign) {
     return float3(f.x, f.y, z * normalZSign); // Z sign from ColorTSign bit 25
 }
 
+float3 basinTiles(float2 ground, float filterWidth) {
+    float2 tile = ground * 6.0;
+    float width = max(filterWidth, 0.003);
+    float2 one = float2(1.0, 1.0);
+    float2 high = tile + one * (0.5 * width);
+    float2 low = tile - one * (0.5 * width);
+    // Integrate the checker and the narrow grout over the projected pixel.
+    float2 parity = (abs(2.0 * fract(0.5 * low) - one) - abs(2.0 * fract(0.5 * high) - one)) / width;
+    float alternating = clamp(0.5 - 0.5 * parity.x * parity.y, 0.0, 1.0);
+    float joint = 0.028;
+    float2 left = low + one * (0.5 * joint);
+    float2 right = high + one * (0.5 * joint);
+    float2 grout = ((floor(right) - floor(left)) * joint +
+        min(fract(right), one * joint) - min(fract(left), one * joint)) / width;
+    float enamelCoverage = clamp((1.0 - grout.x) * (1.0 - grout.y), 0.0, 1.0);
+    float3 enamel = mix(float3(0.44, 0.51, 0.52), float3(0.54, 0.56, 0.53), alternating);
+    return mix(float3(0.29, 0.35, 0.36), enamel, enamelCoverage);
+}
+
+float3 waterTransmission(float3 position, float3 normal, float3 toEye, float thickness, float curvature, float normalFootprint, bool studio) {
+    float3 inside = refract(-toEye, normal, 0.7502);
+    // Refract through both interfaces. A flat sheet has parallel faces;
+    // a rounded drop bends the exit normal according to its measured curvature.
+    float cosine = max(0.20, -dot(normal, inside));
+    float rounded = clamp(0.5 * thickness * curvature, 0.0, 1.0);
+    float path = min(thickness * mix(1.0 / cosine, cosine, rounded), 3.0);
+    float3 exitPoint = position + inside * path;
+    float3 exitNormal = normalize(mix(-normal, normal + 2.0 * cosine * inside, rounded));
+    float3 outgoing = refract(inside, -exitNormal, 1.333);
+    float2 floorHit = exitPoint.xz + outgoing.xz * max(exitPoint.y, 0.0) / max(-outgoing.y, 0.02);
+    float3 transmission = exp(-float3(2.2, 0.67, 0.42) * path);
+    float3 backing = float3(1.60, 1.95, 2.10);
+    if (studio) {
+        backing = mix(float3(1.60, 1.95, 2.10), float3(0.68, 0.93, 1.34), smoothstep(-0.04, 0.40, outgoing.y));
+        float coverage = 1.0 - smoothstep(0.98, 1.01, max(abs(floorHit.x), abs(floorHit.y)));
+        backing = mix(backing, basinTiles(floorHit, 0.008 + 6.0 * normalFootprint * (path + max(exitPoint.y, 0.0) / max(outgoing.y * outgoing.y, 0.025))) * 4.5, coverage * (1.0 - smoothstep(-0.09, 0.0, outgoing.y)));
+    }
+    return backing * transmission + float3(0.11, 0.29, 0.32) * (float3(1.0, 1.0, 1.0) - transmission);
+}
+
+float softboxReflection(float3 direction, float3 center,
+                        float halfWidth, float halfHeight) {
+    float centerDot = dot(direction, center);
+    if (centerDot <= 0.0f) return 0.0f;
+    float3 axisX = normalize(cross(float3(0.0f, 1.0f, 0.0f), center));
+    float3 axisY = normalize(cross(axisX, center));
+    float u = dot(direction, axisX) / centerDot;
+    float v = dot(direction, axisY) / centerDot;
+    float edgeX = 1.0f - smoothstep(halfWidth * 0.68f, halfWidth, abs(u));
+    float edgeY = 1.0f - smoothstep(halfHeight * 0.68f, halfHeight, abs(v));
+    return edgeX * edgeY;
+}
+
+float3 sampleLiquidEnvironment(float3 direction) {
+    direction = normalize(direction);
+    float skyBlend = smoothstep(-0.12f, 0.08f, direction.y);
+    float skyHeight = smoothstep(0.08f, 0.92f, direction.y);
+    float3 horizon = float3(1.70, 1.88, 2.05);
+    float3 zenith = float3(0.92, 1.18, 1.46);
+    float3 ground = float3(0.32, 0.37, 0.40);
+    float3 environment = mix(ground, mix(horizon, zenith, skyHeight), skyBlend);
+    environment += float3(13.4, 13.1, 12.6) * softboxReflection(
+        direction, normalize(float3(0.0f, 0.45f, 0.89f)), 0.85f, 0.40f);
+    environment += float3(6.6, 6.9, 7.2) * softboxReflection(
+        direction, normalize(float3(0.65f, 0.55f, -0.52f)), 0.46f, 0.38f);
+    return environment;
+}
+
 // === Water Forward ===
 
 vertex VertexOut forwardWaterVS(
@@ -82,6 +151,7 @@ vertex VertexOut forwardWaterVS(
     constant VertexInput* vertices [[buffer(20)]]
 ) {
     VertexOut out;
+    out.liquidSurface = pushConsts._pad[0];
     float4x4 model;
     if (pushConsts.use_instances != 0) {
         InstanceData inst = instanceData[instanceId];
@@ -121,6 +191,30 @@ fragment float4 forwardWaterFS(
     sampler defaultSampler [[sampler(3)]]
 ) {
     float t = sceneData.time;
+    bool liquidSurface = in.liquidSurface != 0u;
+    float3 dpX = dfdx(in.worldPos);
+    float3 dpY = dfdy(in.worldPos);
+    float curvature = (dot(dfdx(in.worldNormal), dpX) + dot(dfdy(in.worldNormal), dpY)) /
+        max(dot(dpX, dpX) + dot(dpY, dpY), 1.0e-10);
+    float normalFootprint = max(length(dfdx(in.worldNormal)), length(dfdy(in.worldNormal)));
+    if (liquidSurface) {
+        float3 view = normalize(sceneData.viewPos.xyz - in.worldPos);
+        float3 surfaceNormal = normalize(in.worldNormal);
+        float3 facing = surfaceNormal * sign(dot(surfaceNormal, view) + 1.0e-7);
+        float cosine = clamp(dot(facing, view), 0.0, 1.0);
+        float reflectance = 0.0204 + 0.9796 * pow(1.0 - cosine, 5.0);
+        float3 reflected = sampleLiquidEnvironment(reflect(-view, facing));
+        float3 transmitted = waterTransmission(in.worldPos, facing, view, in.uv.x, curvature, normalFootprint, in.liquidSurface == 3u);
+        float3 radiance = mix(transmitted, reflected, reflectance);
+        if (in.liquidSurface == 1u) {
+            float3 light = normalize(sceneData.lightPos.xyz);
+            float3 halfway = normalize(view + light);
+            float spec = DistributionGGX(facing, halfway, 0.14) * GeometrySmith(facing, view, light, 0.14);
+            float fresnelLight = 0.0204 + 0.9796 * pow(1.0 - clamp(dot(view, halfway), 0.0, 1.0), 5.0);
+            radiance += sceneData.lightColor.rgb * fresnelLight * spec / max(4.0 * cosine, 0.001);
+        }
+        return float4(radiance, 1.0);
+    }
     float3 waveNormal;
     waveNormal.x = sin(in.worldPos.x * 2.0 + t * 1.5) * cos(in.worldPos.z * 1.8 + t * 1.2) * 0.15;
     waveNormal.y = 1.0;
@@ -166,7 +260,6 @@ fragment float4 forwardWaterFS(
 
     float3 ambient = float3(0.03) * waterColor;
     float3 color = ambient + Lo * shadow;
-
     color = color / (color + float3(1.0));
     color = pow(color, float3(1.0 / 2.2));
 
@@ -185,6 +278,7 @@ vertex VertexOut forwardTransparentVS(
     constant VertexInput* vertices [[buffer(20)]]
 ) {
     VertexOut out;
+    out.liquidSurface = 0u;
     float4x4 model;
     if (pushConsts.use_instances != 0) {
         InstanceData inst = instanceData[instanceId];

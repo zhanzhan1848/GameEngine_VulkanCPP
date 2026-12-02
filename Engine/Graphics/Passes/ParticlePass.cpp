@@ -1,5 +1,15 @@
 #include "ParticlePass.h"
 #include "Engine/Common/CoreLogStream.h"
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+// iOS：dev 绝对路径不可用——真机缺文件；模拟器读 ~/Desktop（TCC 保护目录）
+// 令 open() 无限阻塞（2026-11-27 实测）。指向必然不存在的相对路径使候选
+// 快速失败，模块按既定路径软降级；桌面指向不变。
+#include <TargetConditionals.h>
+#define PRIMAL_DEV_ROOT "primal_dev_root_unavailable/"
+#else
+#define PRIMAL_DEV_ROOT "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/"
+#endif
+
 
 #ifndef DISABLE_PARTICLE_SYSTEM
 
@@ -50,7 +60,7 @@ bool ParticlePass::initialize(rhi::RHIDeviceBase* device) {
             f0.read(reinterpret_cast<char*>(bytes.data()), sz);
             return bytes;
         }
-        std::string fb = std::string("/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/") + relPath;
+        std::string fb = std::string(PRIMAL_DEV_ROOT "") + relPath;
         std::ifstream f1(fb, std::ios::ate | std::ios::binary);
         if (f1.is_open()) {
             const std::streamsize sz = f1.tellg();
@@ -388,7 +398,8 @@ void ParticlePass::execute(rhi::RHICommandBuffer* cmd_buffer,
     // Get particle data from system
     auto& pool = particles::get_frame_pool(frame_index);
     auto* particle_data = pool.data();
-    u32 active_count = pool.allocated_count();
+    constexpr u32 kMaxRecords = static_cast<u32>(MAX_PARTICLE_BUFFER_SIZE / sizeof(particles::particle_data));
+    const u32 active_count = std::min(pool.allocated_count(), kMaxRecords);
 
     const bool has_legacy = active_count > 0 && particle_data;
     const bool has_pfx = pfx_total_ > 0 && pfx_data_;
@@ -437,8 +448,7 @@ void ParticlePass::execute(rhi::RHICommandBuffer* cmd_buffer,
     // Update particle data buffer: legacy 池在前，PFX 分桶段在后
     u32 pfx_copied = 0;
     if (has_pfx) {
-        constexpr u32 kMaxRecords = (u32)(MAX_PARTICLE_BUFFER_SIZE / sizeof(particles::particle_data));
-        pfx_copied = std::min(pfx_total_, kMaxRecords > active_count ? kMaxRecords - active_count : 0u);
+        pfx_copied = std::min(pfx_total_, kMaxRecords - active_count);
     }
     size_t particle_data_size = (active_count + pfx_copied) * sizeof(particles::particle_data);
     void* particle_mapped = device_->MapBuffer(particle_buffers_[frame_index]);
@@ -510,24 +520,22 @@ void ParticlePass::execute(rhi::RHICommandBuffer* cmd_buffer,
     // 混合本身来自管线状态，视觉近似可接受）。
     if (has_pfx) {
         u32 start_instance = active_count;
-        u32 start_bucket = 0;
-        for (u32 b = 0; b < 4; ++b) {
-            if (pfx_blend_counts_[b] == 0) continue;
+        u32 remaining = pfx_copied;
+        for (u32 b = 0; b < 4 && remaining; ++b) {
+            const u32 drawCount = std::min(pfx_blend_counts_[b], remaining);
+            if (drawCount == 0) continue;
+            remaining -= drawCount;
             rhi::PipelineHandle bucket_pipeline = pipelines_[b];
-            if (bucket_pipeline == rhi::handles::INVALID_PIPELINE) {
-                start_instance += pfx_blend_counts_[b];
-                continue;
+            if (bucket_pipeline != rhi::handles::INVALID_PIPELINE) {
+                cmd_buffer->BindGraphicsPipeline(bucket_pipeline);
+                pc.blend_mode = b;
+                if (device_->GetPlatform() != rhi::RHIPlatform::Vulkan) {
+                    cmd_buffer->PushConstants(pipeline_layout_, rhi::ShaderStage::Vertex, 0, sizeof(pc), &pc);
+                }
+                cmd_buffer->Draw(6, 0, drawCount, start_instance);
             }
-            cmd_buffer->BindGraphicsPipeline(bucket_pipeline);
-            pc.blend_mode = b;
-            if (device_->GetPlatform() != rhi::RHIPlatform::Vulkan) {
-                cmd_buffer->PushConstants(pipeline_layout_, rhi::ShaderStage::Vertex, 0, sizeof(pc), &pc);
-            }
-            cmd_buffer->Draw(6, 0, pfx_blend_counts_[b], start_instance);
-            start_instance += pfx_blend_counts_[b];
-            start_bucket = b + 1;
+            start_instance += drawCount;
         }
-        (void)start_bucket;
         // 恢复 legacy 管线绑定（下一帧开头会重新绑定，此处仅保持状态卫生）
         cmd_buffer->BindGraphicsPipeline(pipeline);
     }

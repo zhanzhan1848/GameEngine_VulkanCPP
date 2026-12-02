@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CommonHeaders.h"
+#include <vector>
 #include "Graphics/RHI/Core/RHIDevice.h"
 
 namespace primal::graphics {
@@ -32,6 +33,17 @@ struct StreamingMesh {
             && counters      != rhi::handles::INVALID_RESOURCE
             && indirect_args != rhi::handles::INVALID_RESOURCE;
     }
+};
+
+// CPU producers publish explicit draw ranges on the graphics queue. Their
+// geometry remains visible across frame slots, including after capture stops.
+struct PublishedStreamingMesh : StreamingMesh {
+    static constexpr u32 slot = ~0u;
+    struct Section {
+        u32 first_index, index_count;
+        rhi::DescriptorSetHandle material{rhi::handles::INVALID_DESCRIPTOR_SET};
+    };
+    std::vector<Section> sections;
 };
 
 // Allocates all 5 buffers for worst-case capacity at the given resolution.

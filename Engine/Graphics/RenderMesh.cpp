@@ -12,6 +12,9 @@
 #include "RHI/Core/RHIMeshAsset.h"
 #include "Content/ContentToEngine.h"
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <iostream>
 #include <cstring>
 #include "Engine/Common/CoreLogStream.h"
@@ -33,12 +36,14 @@ RenderMesh* RenderMesh::GetByEntityId(primal::id::id_type entityId) {
 }
 
 RenderMesh* RenderMesh::CreateFromAsset(rhi::RHIDeviceBase* device,
-                                         primal::id::id_type geometry_content_id) {
+                                        primal::id::id_type geometry_content_id,
+                                        primal::id::id_type entity_id) {
     if (!device || geometry_content_id == primal::id::invalid_id) return nullptr;
 
-    // Already created?
-    if (auto* existing = GetByEntityId(geometry_content_id)) {
-        return existing;
+    // Entity registrations own their draw mesh. A content ID can have the same
+    // numeric value as an unrelated ECS entity in the shared registry.
+    if (entity_id == primal::id::invalid_id) {
+        if (auto* existing = GetByEntityId(geometry_content_id)) return existing;
     }
 
     // geometry_content_id is a geometry_hierarchies ID (from create_resource).
@@ -103,7 +108,7 @@ RenderMesh* RenderMesh::CreateFromAsset(rhi::RHIDeviceBase* device,
         : rhi::DataIndexType::UInt32;
 
     RenderMesh* mesh = new RenderMesh();
-    if (!mesh->Create(device, geometry_content_id,
+    if (!mesh->Create(device, entity_id == primal::id::invalid_id ? geometry_content_id : entity_id,
                       interleaved.data(), vertexCount, TARGET_VERTEX_STRIDE,
                       idxPtr, indexCount, idxType)) {
         delete mesh;
@@ -182,16 +187,7 @@ bool RenderMesh::Create(rhi::RHIDeviceBase* device,
     u64 alignedVertexSize = (vertexBufferSize + 255) & ~255;
     vertexBuffer_ = CreateBuffer(device, vertices, alignedVertexSize, rhi::BufferType::Vertex);
 
-    if (vertexBuffer_ != rhi::handles::INVALID_RESOURCE) {
-        // Upload actual vertex data via device's own handle→buffer map.
-        // ResourceManager singleton is unsafe across dylib boundaries — each module
-        // has its own Meyers singleton, so the executable creates buffers that the
-        // dylib can't look up. The device method bypasses the global map.
-        const u64 uploadSize = std::min(vertexBufferSize, alignedVertexSize);
-        device->UpdateBufferData(vertexBuffer_, vertices, uploadSize);
-    } else {
-        return false;
-    }
+    if (vertexBuffer_ == rhi::handles::INVALID_RESOURCE) return false;
 
     // 创建索引缓冲区（可选）
     if (indices && indexCount > 0) {
@@ -211,16 +207,17 @@ bool RenderMesh::Create(rhi::RHIDeviceBase* device,
 
         indexBuffer_ = device->CreateBuffer(desc);
 
-        if (indexBuffer_ != rhi::handles::INVALID_RESOURCE) {
-            device->UpdateBufferData(indexBuffer_, indices, indexBufferSize);
-        }
-
-        if (indexBuffer_ == rhi::handles::INVALID_RESOURCE) {
+        if (indexBuffer_ == rhi::handles::INVALID_RESOURCE ||
+            !device->UpdateBufferData(indexBuffer_, indices, indexBufferSize)) {
             Destroy(device);
             return false;
         }
     }
 
+    if (!device->UpdateBufferData(vertexBuffer_, vertices, vertexBufferSize)) {
+        Destroy(device);
+        return false;
+    }
     Register();
 
     return true;
@@ -277,12 +274,18 @@ void RenderMesh::Draw(rhi::RHICommandBuffer* cmdBuffer, u32 instanceCount, u32 s
 }
 
 rhi::ResourceHandle RenderMesh::CreateBuffer(rhi::RHIDeviceBase* device, const void* data, u64 size, rhi::BufferType type) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    // Player uploads geometry between renders, outside the frame staging ring.
+    // Shared storage on iOS lets each published revision own its uploaded bytes.
+    constexpr auto memory = rhi::GPUMemoryUsage::Dynamic;
+#else
+    constexpr auto memory = rhi::GPUMemoryUsage::Static;
+#endif
     rhi::BufferDesc desc{
         .size = size,
         .type = type,
-        // 优先使用静态内存以获得最佳性能
-        .usage = rhi::GPUMemoryUsage::Static,
-        .memoryUsage = rhi::GPUMemoryUsage::Static,
+        .usage = memory,
+        .memoryUsage = memory,
     };
 
     // 设置绑定标志

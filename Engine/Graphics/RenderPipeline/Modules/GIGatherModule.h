@@ -83,10 +83,10 @@ struct GIGatherOutputs {
     // UNITS: Irradiance（GIGather 已 ×π——PROBE_SH_RAD_TO_IRRAD；消费端
     // FusionIndirect 自行 ×albedo/π 得 Lo，见审计 §5 四量表）。
     rendergraph::RGResourceHandle gi_output_rg;
-    rhi::ResourceHandle gi_output_tex;
+    rhi::ResourceHandle gi_output_tex = rhi::handles::INVALID_RESOURCE;
     // T4.3: half-res glossy specular (RGB = SH(R) lobe radiance, A = NdotV).
     rendergraph::RGResourceHandle gi_specular_rg;
-    rhi::ResourceHandle gi_specular_tex;
+    rhi::ResourceHandle gi_specular_tex = rhi::handles::INVALID_RESOURCE;
 };
 
 class GIGatherModule {

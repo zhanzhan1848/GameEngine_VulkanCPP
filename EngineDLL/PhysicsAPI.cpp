@@ -17,6 +17,9 @@
 #include "Components/Collider.h"
 #include "Components/RigidBody.h"
 #include "Components/Entity.h"
+#include "Components/Transform.h"
+#include <algorithm>
+#include <cmath>
 #include "Components/Script.h"
 #include "EngineAPI/GameEntity.h"
 #include "EngineAPI/GameEntity_impl.h"
@@ -120,6 +123,14 @@ bool entity_has_component_raw(id::id_type entity, u8 bit)
     return game_entity::has_component_bit(game_entity::entity_id{ entity }, bit);
 }
 
+math::v3 hierarchy_body_euler(game_entity::entity e)
+{
+    const auto q = e.rotation();
+    return {std::atan2(2.f*(q.w*q.x+q.y*q.z),1.f-2.f*(q.x*q.x+q.y*q.y)),
+            std::asin(std::clamp(2.f*(q.w*q.y-q.z*q.x),-1.f,1.f)),
+            std::atan2(2.f*(q.w*q.z+q.x*q.y),1.f-2.f*(q.y*q.y+q.z*q.z))};
+}
+
 u64 materialize_body(id::id_type entity_id, game_entity::entity entity,
                      u32 shape, u32 mode, const math::v3& half,
                      f32 mass, f32 restitution, f32 friction,
@@ -133,6 +144,8 @@ u64 materialize_body(id::id_type entity_id, game_entity::entity entity,
     if (entity.is_valid()) {
         d.owner = entity;
         d.position = entity.position();
+        if (primal::transform::participates_in_hierarchy(primal::transform::component{primal::transform::transform_id{entity_id}}))
+            d.orientation_euler = hierarchy_body_euler(entity);
     }
     d.mass = mass;
     d.restitution = restitution;
@@ -186,6 +199,29 @@ EDITOR_INTERFACE u32 PhysicsSetRunning(u32 running)
     return 1;
 }
 
+static bool emitter_owner_position(u32 owner, math::v3& position)
+{
+    const game_entity::entity_id id{owner};
+    if (!game_entity::entity_exists(id) || !game_entity::has_component_bit(id,
+            static_cast<u8>(primal::component_bit::Transform))) return false;
+    position = game_entity::entity{id}.position();
+    return true;
+}
+
+// UINT32_MAX detaches while retaining the last world-space emission point.
+EDITOR_INTERFACE u32 PfxBindEmitterEntity(u32 emitter_id, u32 owner)
+{
+    auto* emitter = pfx::emitter_get(emitter_id);
+    if (!emitter) return 0;
+    if (owner != ~0u) {
+        math::v3 position{};
+        if (!emitter_owner_position(owner, position)) return 0;
+        emitter->set_position(position);
+    }
+    emitter->set_position_owner(owner);
+    return 1;
+}
+
 // 宿主每帧在渲染前调用（PrimalPlayer / 编辑器视口 / 测试）。
 // 帧内顺序契约（scripting S1 冻结 + navigation S1 扩展 + gameplay S1 冻结项）：
 // script → gameplay → nav → physics → pfx → bindings——脚本先产出意图
@@ -207,7 +243,7 @@ EDITOR_INTERFACE void PipelineTick(f32 dt_seconds)
     primal::gameplay::runtime::tick(dt_seconds);
     primal::navigation::runtime::tick(dt_seconds);
     simulation::step(dt_seconds);
-    pfx::tick(dt_seconds);
+    pfx::tick(dt_seconds, emitter_owner_position);
     // P2:逐粒子刚体绑定——drain 事件一次、路由、物理 transform 回写
     pfx::interop::physics_bindings_tick();
 }
@@ -549,6 +585,8 @@ EDITOR_INTERFACE u32 PhysicsMaterializeAll(void)
                      : simulation::body_desc::mode::static_body;
         d.half_extents = collider::half_extents(cc);
         d.position = e.position();
+        if (primal::transform::participates_in_hierarchy(primal::transform::component{primal::transform::transform_id{e.get_id()}}))
+            d.orientation_euler = hierarchy_body_euler(e);
         d.layer = collider::layer(cc);
         d.restitution = has_rb ? rigidbody::restitution(rc) : 0.05f;
         d.friction = has_rb ? rigidbody::friction(rc) : 0.5f;

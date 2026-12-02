@@ -863,7 +863,7 @@ void SurfaceCachePass::Shutdown() {
     experimental_light_dispatch_slots_ = false;
 
     card_view_depth_ = rhi::handles::INVALID_RESOURCE;
-    for (auto* resource : {&static_composite_info_buffer_, &static_composite_pool_buffer_, &ray_lookup_stats_buffer_, &page_clear_rects_buffer_, &triangle_atlas_buffer_, &triangle_support_buffer_, &ray_triangle_buffer_}) {
+    for (auto* resource : {&static_composite_info_buffer_, &static_composite_pool_buffer_, &ray_lookup_stats_buffer_, &triangle_atlas_buffer_, &triangle_support_buffer_, &ray_triangle_buffer_}) {
         if (*resource != handles::INVALID_RESOURCE) device_->DestroyBuffer(*resource);
         *resource = handles::INVALID_RESOURCE;
     }
@@ -888,14 +888,20 @@ void SurfaceCachePass::Shutdown() {
         if (pipeline != handles::INVALID_PIPELINE) device_->DestroyPipeline(pipeline);
     for (auto layout : {static_composite_layout_, page_clear_layout_})
         if (layout != handles::INVALID_PIPELINE_LAYOUT) device_->DestroyPipelineLayout(layout);
-    for (auto set : {static_composite_set_, page_clear_set_})
-        if (set != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(set);
+    if (static_composite_set_ != handles::INVALID_DESCRIPTOR_SET)
+        device_->DestroyDescriptorSet(static_composite_set_);
+    for (auto& slot : page_clear_slots_) {
+        if (slot.set != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(slot.set);
+        if (slot.rects != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.rects);
+        slot = {};
+    }
+    page_clear_epoch_ = 0xffffffffu;
     for (auto layout : {static_composite_set_layout_, page_clear_set_layout_})
         if (layout != handles::INVALID_DESCRIPTOR_SET_LAYOUT) device_->DestroyDescriptorSetLayout(layout);
 
     static_composite_pipeline_ = page_clear_pipeline_ = handles::INVALID_PIPELINE;
     static_composite_layout_ = page_clear_layout_ = handles::INVALID_PIPELINE_LAYOUT;
-    static_composite_set_ = page_clear_set_ = handles::INVALID_DESCRIPTOR_SET;
+    static_composite_set_ = handles::INVALID_DESCRIPTOR_SET;
     static_composite_set_layout_ = page_clear_set_layout_ = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
 
     if(card_fill_audit_.tables_staging!=handles::INVALID_RESOURCE)
@@ -2346,9 +2352,9 @@ void SurfaceCachePass::CreatePipelines() {
             DescriptorSetDesc dsDesc{static_composite_set_layout_};
             static_composite_set_ = device_->CreateDescriptorSet(dsDesc);
         }
-        if (i == 0 && page_clear_set_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
+        if (page_clear_set_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
             DescriptorSetDesc dsDesc{page_clear_set_layout_};
-            page_clear_set_ = device_->CreateDescriptorSet(dsDesc);
+            page_clear_slots_[i].set = device_->CreateDescriptorSet(dsDesc);
         }
         if (isVk && capture_gather_set_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
             DescriptorSetDesc dsDesc{capture_gather_set_layout_};
@@ -3582,8 +3588,11 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             //      页表模式 LRU 挤页释放的 atlas rect → 6 个 lighting atlas
             //      清零。旧引用在物理页复用前被显式拒绝（§3.1）。
             // ================================================================
+            // Reassigning atlas pages on consecutive frames requires separate
+            // descriptors and rectangle uploads until each submission completes.
+            auto& clearSlot = page_clear_slots_[frameIdx];
             if (page_clear_pipeline_ != handles::INVALID_PIPELINE &&
-                page_clear_set_ != handles::INVALID_DESCRIPTOR_SET &&
+                clearSlot.set != handles::INVALID_DESCRIPTOR_SET &&
                 card_generator_.GetAllocationEpoch() != page_clear_epoch_) {
                 // Whole allocation was repacked: reject every previous identity, not only LRU slices.
                 const std::vector<CardGenerator::EvictedRect> evicted = {{0, 0, atlas_size_, atlas_size_}};
@@ -3596,8 +3605,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         rectWords.push_back(r.w); rectWords.push_back(r.h);
                         clearTexels += r.w * r.h;
                     }
-                    if (page_clear_rects_buffer_ != handles::INVALID_RESOURCE)
-                        device_->DestroyBuffer(page_clear_rects_buffer_);
+                    if (clearSlot.rects != handles::INVALID_RESOURCE)
+                        device_->DestroyBuffer(clearSlot.rects);
                     rhi::BufferDesc rd{};
                     rd.size = u64(rectWords.size()) * sizeof(u32);
                     rd.type = rhi::BufferType::Structured;
@@ -3605,11 +3614,11 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     rd.memoryUsage = rhi::GPUMemoryUsage::Dynamic;
                     rd.structured.elementCount = (u32)rectWords.size();
                     rd.structured.elementStride = sizeof(u32);
-                    page_clear_rects_buffer_ = device_->CreateBuffer(rd);
-                    if (page_clear_rects_buffer_ != handles::INVALID_RESOURCE) {
-                        if (auto* mp = static_cast<u32*>(device_->MapBuffer(page_clear_rects_buffer_))) {
+                    clearSlot.rects = device_->CreateBuffer(rd);
+                    if (clearSlot.rects != handles::INVALID_RESOURCE) {
+                        if (auto* mp = static_cast<u32*>(device_->MapBuffer(clearSlot.rects))) {
                             memcpy(mp, rectWords.data(), rd.size);
-                            device_->UnmapBuffer(page_clear_rects_buffer_);
+                            device_->UnmapBuffer(clearSlot.rects);
                         }
                         DescriptorData pcParams[] = {
                             {0, DescriptorType::StorageImage,  lighting_atlas_[0]},
@@ -3618,7 +3627,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             {3, DescriptorType::StorageImage,  lighting_nodirect_atlas_[0]},
                             {4, DescriptorType::StorageImage,  lighting_nodirect_atlas_[1]},
                             {5, DescriptorType::StorageImage,  lighting_nodirect_atlas_[2]},
-                            {6, DescriptorType::StorageBuffer, page_clear_rects_buffer_},
+                            {6, DescriptorType::StorageBuffer, clearSlot.rects},
                         };
                         rhi::ResourceBarrier clearBarriers[6]{};
                         for (u32 k = 0; k < 6u; ++k) {
@@ -3630,9 +3639,9 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         cmd->InsertBarrier(clearBarriers, 6);
                         cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
                                            AccessFlag::HostWrite, AccessFlag::ShaderRead);
-                        UpdateDescriptorSet(device_, page_clear_set_, pcParams, 7);
+                        UpdateDescriptorSet(device_, clearSlot.set, pcParams, 7);
                         cmd->BindComputePipeline(page_clear_pipeline_);
-                        const DescriptorSetHandle pcSets[] = { page_clear_set_ };
+                        const DescriptorSetHandle pcSets[] = { clearSlot.set };
                         cmd->BindDescriptorSets(PipelineBindPoint::Compute, page_clear_layout_,
                                                 0, 1, pcSets, 0, nullptr);
                         const u32 pcGroups = (clearTexels + 255) / 256;

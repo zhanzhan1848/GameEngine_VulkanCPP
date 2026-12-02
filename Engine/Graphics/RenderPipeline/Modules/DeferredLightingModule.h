@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
@@ -47,7 +48,7 @@ struct DeferredLightingInputs {
     // pre-filtered R8 visibility. shadow_moments_tex[] must be valid when
     // vsm_enabled is set, otherwise binding 6 (R8) is used.
     bool vsm_enabled = false;
-    rendergraph::RGResourceHandle shadow_moments_rg[2];
+    std::array<rendergraph::RGResourceHandle, 4> shadow_moments_rg{};
     rhi::ResourceHandle shadow_moments_tex[4]{
         rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE,
         rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE};

@@ -252,7 +252,7 @@ bool FroxelFogPass::Initialize(RHIDeviceBase* device, u32 render_width, u32 rend
         dummyDesc.name = "FroxelDummyShadow2D";
         dummy_shadow_2d_ = device_->CreateTexture(dummyDesc);
     }
-    // WP2: 1x1 黑 2D——spgi_ambient 空槽位（RGB 采样需 RGBA 格式）。
+    // Optional SPGI binding. Procedural sky supplies the color when SPGI is absent.
     {
         TextureDesc dummyDesc{};
         dummyDesc.size = {1, 1, 1};
@@ -911,23 +911,6 @@ FroxelOutput FroxelFogPass::AddPass(RenderGraph& graph, const FroxelInputs& inpu
             };
 
             ResourceHandle depthTex  = ResolveTexture(inputs.gbuffer_depth);
-            ResourceHandle shadowTex = ResolveTexture(inputs.shadow_map);
-
-            // P2-B: resolve light-space moments (mode selector for the shader).
-            // 首帧把 2D 占位纹理 prime 到 SRO（创建时是 UNDEFINED，本帧描述符
-            // 即承诺 SRO；后端按 tracked 布局发射转换）。
-            {
-                static bool s_dummyPrimed = false;
-                if (!s_dummyPrimed && dummy_shadow_2d_ != handles::INVALID_RESOURCE) {
-                    ResourceBarrier primeBarrier{};
-                    primeBarrier.resource = dummy_shadow_2d_;
-                    primeBarrier.beforeState = ResourceState::ShaderResource;
-                    primeBarrier.afterState = ResourceState::ShaderResource;
-                    primeBarrier.subresource = 0xFFFFFFFF;
-                    cmd->InsertBarrier(&primeBarrier, 1);
-                    s_dummyPrimed = true;
-                }
-            }
             ResourceHandle momentTex[4] = {dummy_shadow_2d_, dummy_shadow_2d_,
                                            dummy_shadow_2d_, dummy_shadow_2d_};
             u32 shadowMode = 0;
@@ -959,23 +942,10 @@ FroxelOutput FroxelFogPass::AddPass(RenderGraph& graph, const FroxelInputs& inpu
             ResourceHandle sdfTex2 = ResolveTexture(inputs.sdf_cascade_2);
             if (sdfTex2 == handles::INVALID_RESOURCE) sdfTex2 = noise_texture_;
 
-            // WP2: SPGI 辐照纹理。无效句柄 → 1x1 黑占位；CB 里的
-            // ambient_source 在下方 Upload 段按同一有效性判定强制 0
-            //（shader 不采样，占位绑定只为描述符集完整）。
-            ResourceHandle ambientTex = inputs.spgi_ambient_tex;
-            if (ambientTex == handles::INVALID_RESOURCE)
-                ambientTex = dummy_ambient_2d_;
-            // 已知启动期瞬态（2026-09-30 记录）：SPGI 重建窗口（GI
-            // content-ready 同帧）内，output_texture_filtered_ 的句柄值被
-            // 复用而其 view 短暂为 0x0，binding 8 会报 ~18 条 validation
-            // 警告后自愈（句柄值不变故无法在 froxel 侧探测；任何消费该
-            // 纹理的裸绑定都会暴露）。不崩溃、结果正确，留待 SPGI 侧
-            // 重建时序治理。
-
-            // P2-B: 旧的 depthTex fallback 已删除——camera depth 数值不是
-            // visibility。无任何阴影输入时 shadowMode=0，shader 恒 lit，
-            // 槽位绑 1x1 占位纹理；mode 1=VSM moments，mode 2=PCSS 深度。
-            (void)shadowTex;
+            const u32 ambientSource = (ambient_spgi_override_ != 0xFFFFFFFFu)
+                ? ambient_spgi_override_ : config_.ambient_source_spgi;
+            const bool useSpgi = ambientSource && inputs.spgi_ambient_tex != handles::INVALID_RESOURCE;
+            const auto ambientTex = useSpgi ? inputs.spgi_ambient_tex : dummy_ambient_2d_;
 
             // ---- Upload FroxelParams ----
             {
@@ -1039,13 +1009,9 @@ FroxelOutput FroxelFogPass::AddPass(RenderGraph& graph, const FroxelInputs& inpu
                     {
                         const u32 marchSteps = (march_steps_override_ != 0xFFFFFFFFu)
                             ? march_steps_override_ : config_.march_steps;
-                        u32 ambientSrc = (ambient_spgi_override_ != 0xFFFFFFFFu)
-                            ? ambient_spgi_override_ : config_.ambient_source_spgi;
-                        if (inputs.spgi_ambient_tex == handles::INVALID_RESOURCE)
-                            ambientSrc = 0;
                         const float blend = temporal_enabled_ ? config_.temporal_blend : 0.0f;
                         fp.VolumeParams4 = {(float)marchSteps, config_.march_distance,
-                                            (float)ambientSrc, blend};
+                                            useSpgi ? 1.0f : 0.0f, blend};
                     }
 
                     // WP2: 当前帧 view-projection（世界→屏幕采 SPGI 辐照）
@@ -1229,10 +1195,18 @@ FroxelOutput FroxelFogPass::AddPass(RenderGraph& graph, const FroxelInputs& inpu
             // Sub-pass 2: Light Integrate
             // ================================================================
             if (light_integrate_pipeline_ != handles::INVALID_PIPELINE) {
+                // The fallback textures and the previous SPGI output are outside the render graph.
+                ResourceBarrier sampled[2];
+                sampled[0].resource = dummy_shadow_2d_;
+                sampled[1].resource = ambientTex;
+                for (auto& barrier : sampled) {
+                    barrier.afterState = ResourceState::ShaderResource;
+                }
+                cmd->InsertBarrier(sampled, 2);
                 DescriptorData params[] = {
                     {0, DescriptorType::SampledImage,  froxel_density_[outIdx]},
                     {1, DescriptorType::StorageImage,   froxel_scatter_[outIdx]},
-                    {2, DescriptorType::SampledImage,  shadowTex},
+                    {2, DescriptorType::SampledImage,  dummy_shadow_2d_}, // Reserved legacy binding.
                     {3, DescriptorType::UniformBuffer,  params_cb_[outIdx]},
                     // P2-B: light-space VSM moments（无阴影时为噪声占位，
                     // shadowMode=0 下 shader 不采样）
@@ -1240,7 +1214,7 @@ FroxelOutput FroxelFogPass::AddPass(RenderGraph& graph, const FroxelInputs& inpu
                     {5, DescriptorType::SampledImage,  momentTex[1]},
                     {6, DescriptorType::SampledImage,  momentTex[2]},
                     {7, DescriptorType::SampledImage,  momentTex[3]},
-                    // WP2: 上一帧 SPGI 辐照（无效时 1x1 黑，CB ambient_source=0）
+                    // SPGI irradiance or the unused binding for procedural sky.
                     {8, DescriptorType::SampledImage,  ambientTex},
                     {9, DescriptorType::SampledImage, cloud_texture_ != handles::INVALID_RESOURCE
                         ? cloud_texture_ : noise_texture_},

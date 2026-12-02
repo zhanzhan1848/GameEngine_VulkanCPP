@@ -6,6 +6,16 @@
 #include "Graphics/Utils/ShaderRegistry.h"
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
 #include "Graphics/RHI/Core/RHIMath.h"
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+// iOS：dev 绝对路径不可用——真机缺文件；模拟器读 ~/Desktop（TCC 保护目录）
+// 令 open() 无限阻塞（2026-11-27 实测）。指向必然不存在的相对路径使候选
+// 快速失败，模块按既定路径软降级；桌面指向不变。
+#include <TargetConditionals.h>
+#define PRIMAL_DEV_ROOT "primal_dev_root_unavailable/"
+#else
+#define PRIMAL_DEV_ROOT "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/"
+#endif
+
 
 #ifndef DISABLE_PARTICLE_SYSTEM
 
@@ -24,7 +34,7 @@ std::string load_light_shader_source() {
     const char* candidates[] = {
         "EngineTest/shaders/ParticleFXDecal.metal",
         "shaders/ParticleFXDecal.metal",
-        "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/shaders/ParticleFXDecal.metal",
+        PRIMAL_DEV_ROOT "EngineTest/shaders/ParticleFXDecal.metal",
     };
     for (const char* path : candidates) {
         std::ifstream f(path, std::ios::binary);
@@ -72,7 +82,7 @@ bool ParticleFXDecalPass::initialize(rhi::RHIDeviceBase* device) {
                 f0.read(reinterpret_cast<char*>(bytes.data()), sz);
                 return bytes;
             }
-            std::string fb = std::string("/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/") + relPath;
+            std::string fb = std::string(PRIMAL_DEV_ROOT "") + relPath;
             std::ifstream f1(fb, std::ios::ate | std::ios::binary);
             if (f1.is_open()) {
                 const std::streamsize sz = f1.tellg();

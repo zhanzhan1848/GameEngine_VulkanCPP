@@ -50,6 +50,12 @@ bool MetalShader::Initialize() {
     // it's a different problem (corrupt, wrong version, GPU-incompatible) and
     // the source fallback would only make things worse.
     if (!library_ && !is_binary) {
+        // iOS（LiveScanRelighting）：允许运行时 MSL 源编译——编辑器前向路径
+        // （ForwardSceneRenderer）的 .metal 源随 App bundle 部署，ResolveShaderPath
+        // 按 exe 目录命中后在此编译（一次性，秒级）。桌面 dev 绝对路径的
+        // 加载器已在宿主侧按能力跳过（Nanite/PassDebugView/ProbeSphere 等），
+        // 其文件读取在真机快速失败、不会走到这里。2026-11-27 曾在此设
+        // 「blob-only 禁令」，实测编辑器路径必须源编译后解除。
         if (error) {
             PRIMAL_LOG_STREAM(Error, "RHI") << "[MetalShader] Failed to create library from binary: "
                       << error->localizedDescription()->utf8String() << std::endl;

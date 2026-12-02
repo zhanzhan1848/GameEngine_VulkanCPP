@@ -13,6 +13,7 @@
 #include "Engine/Common/CoreLogStream.h"
 #if defined(__APPLE__)
 #include "Metal/MetalCore.h"
+#include "Metal/MetalCamera.h"
 #include "Graphics/RHI/Platforms/Metal/MetalDevice.h"
 #endif
 
@@ -89,7 +90,8 @@ namespace primal::graphics
 
 	void shutdown()
 	{
-		if(gfx.platform != (graphics_platform) - 1) gfx.shutdown();
+		if (gfx.shutdown) gfx.shutdown();
+		gfx = {};
 	}
 
 	const char* get_engine_shaders_path()
@@ -566,6 +568,19 @@ namespace primal::graphics
 			if (!native) return false;
 
 			metal::core::set_external_device(native);
+			return true;
+		}
+#endif
+#if defined(__APPLE__)
+		if (platform == rhi::RHIPlatform::Vulkan) {
+			// Apple's entity camera registry only stores CPU matrices. Share that
+			// table with Vulkan without initializing a Metal device or surfaces.
+			platform_interface apple{};
+			metal::get_platform_interface(apple);
+			gfx = {};
+			gfx.platform = graphics_platform::vulkan_1;
+			gfx.camera = apple.camera;
+			gfx.shutdown = metal::camera::shutdown;
 			return true;
 		}
 #endif
