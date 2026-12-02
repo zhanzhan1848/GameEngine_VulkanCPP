@@ -18,14 +18,19 @@ endif()
 # Player 编译失败点）。Windows 侧 Agility 暂存钩子（R9 F4b）仍挂在本 target 上，
 # 即 Windows+D3D12 树照常构建 PrimalPlayer（无窗口 exe），不排除出构建。
 if(APPLE)
-    add_executable(${PROJECT_NAME} "main.cpp" "player_window.mm")
+    add_executable(${PROJECT_NAME} "main.cpp" "player_window.mm" "PlayerContentUI.mm")
 else()
     add_executable(${PROJECT_NAME} "main.cpp")
+endif()
+
+if(APPLE AND ENABLE_VULKAN AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    target_compile_definitions(${PROJECT_NAME} PRIVATE PRIMAL_PLAYER_MAC_VULKAN=1)
 endif()
 
 if(APPLE)
     # .mm 走 C++ 编译器 + per-source `-x objective-c++`（enable_language(OBJCXX)
     # 在子目录启用太晚，缺 CMAKE_OBJCXX_COMPILE_OBJECT）。
+    set_source_files_properties("PlayerContentUI.mm" PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
     set_source_files_properties("player_window.mm" PROPERTIES
         LANGUAGE CXX
         COMPILE_FLAGS "-x objective-c++")
@@ -83,3 +88,13 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
 # R9: Agility runtime DLL staging (.\D3D12\ next to this exe; no-op outside
 # Windows+D3D12 trees).
 primal_stage_d3d12_agility(${PROJECT_NAME})
+
+if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND BUILD_TESTING)
+    add_executable(TestPlayerWindow "${CMAKE_SOURCE_DIR}/Testing/PlayerFoundations/TestPlayerWindow.mm" player_window.mm PlayerContentUI.mm)
+    set_source_files_properties("${CMAKE_SOURCE_DIR}/Testing/PlayerFoundations/TestPlayerWindow.mm"
+        PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+    target_compile_features(TestPlayerWindow PRIVATE cxx_std_20)
+    target_compile_definitions(TestPlayerWindow PRIVATE PRIMAL_WINDOW_TEST=1)
+    target_link_libraries(TestPlayerWindow PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework AVFoundation")
+    add_test(NAME PlayerWindowLifecycleAndContent COMMAND TestPlayerWindow "${CMAKE_SOURCE_DIR}/Testing/PlayerFoundations/player-ui.json")
+endif()

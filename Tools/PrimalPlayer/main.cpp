@@ -19,8 +19,28 @@
 // =============================================================================
 
 #include "player_window.h"
+#include "VisualWorkBudget.h"
+#include "../../Engine/Common/CoreLogStream.h"
+#include "PlayerActivity.h"
+#include "PlayerContentUI.h"
+#include "../../Engine/Simulation/RuntimeClock.h"
+#include "../../EngineDLL/FluidClockSample.h"
 
+#if defined(PRIMAL_SCAN_LIDAR)
+#include "live_scan_mesh.h"
+extern "C" void PlayerIOSPresentLightMarkers(std::uint32_t cameraId);
+#endif
+#if defined(PRIMAL_SCAN_TRACKING)
+// M3 ARKit 追踪桥（宿主 target 按能力编译，PRIMAL_SCAN_TRACKING 见
+// host/CMakeLists.txt 的 target_compile_definitions；头文件在宿主目录
+// include 路径上）。
+#include "ar_session_bridge.h"
+#endif
+
+#include <optional>
 #include <array>
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cfloat>
@@ -29,8 +49,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <sstream>
 #include <unordered_map>
@@ -43,6 +67,7 @@
 // GetModuleFileNameA，cwd 切换走 std::filesystem::current_path）。
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <TargetConditionals.h>
 #define PRIMAL_PLAYER_WINDOW 1
 #elif defined(_WIN32)
 #include <Windows.h>
@@ -87,18 +112,36 @@ static_assert(sizeof(PlayerGameplayTraceRecord) == 120, "PlayerGameplayTraceReco
 // 符号存在性由链接期 dyld 校验）。
 // ----------------------------------------------------------------------------
 extern "C" {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+std::uint64_t PlayerIOSViewportPixels();
+void PlayerIOSApplyRenderPipelineRequest();
+void PlayerIOSSetCameraProjection(std::uint32_t id, float aspect, const float* up, float fov);
+void ResizeRenderSurface(std::uint32_t id, std::uint32_t width, std::uint32_t height);
+#endif
+void FlushGPU();
 std::uint32_t InitializeEngine(std::uint32_t rhi_platform, std::uint32_t enable_debug);
 void          ShutdownEngine();
+std::uint32_t GetEngineRHIPlatform();
+#ifdef PRIMAL_PLAYER_MAC_VULKAN
+std::uint32_t PlayerVulkanSurfaceOpen(void* window, std::uint32_t width, std::uint32_t height);
+std::uint32_t PlayerVulkanSurfacePresent(std::uint64_t target);
+void PlayerVulkanSurfaceClose();
+#endif
 std::uint64_t GetEngineDeviceHandle();
 void          SetPipelineViewportSize(std::uint32_t width, std::uint32_t height);
 std::uint64_t CreateStandardRenderPipeline(std::uint64_t device_handle);
 void          DestroyStandardRenderPipeline();
 void          PipelineSetEditorMode(std::uint32_t enabled);
-std::uint32_t PipelineApplyModePreset(std::uint32_t mode);
+void          PipelineApplyModePreset(std::uint32_t mode);
 
 std::uint32_t CreateEntity(float pos_x, float pos_y, float pos_z);
+void          DestroyEntity(std::uint32_t entity_id);
+void          SetEntityLocalTransform(std::uint32_t id, const float* pos, const float* rot, const float* scale);
 void          SetEntityTransform(std::uint32_t id, const float* position,
                                  const float* rotation, const float* scale);
+std::uint32_t SetEntityTransformParent(std::uint32_t child, std::uint32_t parent, std::uint32_t keep_world);
+void          GetEntityTransform(std::uint32_t id, float* position, float* rotation, float* scale);
+std::uint32_t GetEntityOrientation(std::uint32_t id, float* forward);
 std::uint32_t AddEntityLight(std::uint32_t entity_id, std::uint32_t light_type,
                              float intensity, const float* color_rgb, float range,
                              float umbra_rad, float penumbra_rad, std::uint32_t is_enabled);
@@ -109,6 +152,7 @@ void          SetEntityLightIntensity(std::uint32_t entity_id, float value);
 std::uint32_t PfxSystemEnsure(void);
 std::uint32_t PfxEmitterCreateFromAsset(const char* json_path);
 std::uint32_t PfxEmitterRemove(std::uint32_t emitter_id);
+std::uint32_t PfxBindEmitterEntity(std::uint32_t emitter_id, std::uint32_t owner);
 std::uint32_t PfxSetEmitterPosition(std::uint32_t emitter_id, float x, float y, float z);
 std::uint32_t PfxGetEmitterStats(std::uint32_t emitter_id, std::uint32_t* out_active, std::uint32_t* out_capacity);
 // audio S2：空间声/混音/事件播放（EngineDLL AudioAPI）+ 平台声源更新
@@ -141,6 +185,10 @@ void          ShutdownAssetSystem();
 std::uint64_t ImportMeshAsync(const char* path);
 void          TryGetMeshImportResult(std::uint64_t request_id,
                                      std::uint64_t* out_mesh_content_id, std::uint32_t* out_status);
+std::uint32_t PipelineReleaseCookedTexture(std::uint64_t textureId);
+std::uint32_t PipelineAssignMeshTextureBatch(const std::uint32_t* entities, const std::uint64_t* textureIds, std::uint32_t count);
+void PipelineSetCosmeticSpriteLimit(std::uint32_t limit);
+std::uint32_t PipelineOmittedCosmeticSprites();
 std::uint64_t PipelineImportCookedTexture(const char* path);
 void          TickMainThreadJobs();
 void          TickAssetSystem();
@@ -162,8 +210,22 @@ std::uint32_t AddEntityCollider(std::uint32_t entity_id, std::uint32_t shape,
                                 std::uint32_t is_trigger, std::uint32_t layer);
 std::uint32_t AddEntityRigidBody(std::uint32_t entity_id, std::uint32_t mode, float mass,
                                  float restitution, float friction, const float* velocity);
+struct PlayerBodyPose {
+    float position[3];
+    float euler[3];
+    float velocity[3];
+    std::uint32_t sleeping;
+};
+static_assert(sizeof(PlayerBodyPose) == 40, "PhysicsBodyTransformPod ABI");
+std::uint64_t PhysicsEntityBody(std::uint32_t entity);
+std::uint32_t PhysicsBodyGetTransform(std::uint64_t body, PlayerBodyPose* pose);
 std::uint32_t PhysicsInitialize(const void* settings_pod);
 std::uint32_t PhysicsSetRunning(std::uint32_t running);
+void          PhysicsShutdown(void);
+void          PhysicsCharacterRemoveEntity(std::uint32_t entity_id);
+std::uint32_t RemoveEntityCollider(std::uint32_t entity_id);
+std::uint32_t RemoveEntityRigidBody(std::uint32_t entity_id);
+void          NavigationClear(void);
 // ai-navigation S1：EngineDLL NavigationAPI（烘焙三角汤 → 内存资产；移动由
 // Lua nav 表经同一运行态驱动，Player 只负责惰性烘焙）。
 std::uint32_t NavigationBake(const float* positions, std::uint32_t position_count,
@@ -205,7 +267,32 @@ std::uint32_t BlitRenderTargetToSurface(std::uint64_t target_handle, std::uint32
 std::uint32_t CreateRenderSurface(void* host, std::int32_t width, std::int32_t height);
 void          RemoveRenderSurface(std::uint32_t id);
 void          UpdateSceneEnvironment(const float* params);
+std::uint32_t FluidSessionStartCase(const char* case_file);
+std::uint32_t FluidSessionAdvanceLogic(double elapsed_seconds);
+std::uint32_t FluidSessionSetTimeScales(float smoke, float water);
+std::uint32_t FluidSessionPublish();
+std::uint32_t FluidSessionReadClockSample(FluidClockSample* sample);
+std::uint32_t FluidSessionSetPreviewStudio(std::uint32_t enabled);
+std::uint32_t FluidSessionGetPreviewBounds(float* minimum, float* maximum);
+void          FluidSessionStop();
+#if defined(PRIMAL_SCAN_LIDAR)
+std::uint32_t PipelineSetEnvironmentMap(const char* path);
+void          PipelineSetFallbackDirectionalRadiance(float r, float g, float b);
+void          PlayerIOSScanFinished(bool hasMesh);
+void          RemoveEntityLight(std::uint32_t entity);
+void          PipelineSetSkyboxEnabled(std::uint32_t enabled);
+#endif
 }
+
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+// iOS M1（LiveScanRelighting）：单指拖动点光源的累计像素增量。
+// 只在 player_window_ios.mm 提供（macOS 构建不引用本符号，链接面不变）：
+//   *out_dx/out_dy = 自上次 poll 的拖动增量（像素，右/下为正）
+//   *out_active    = 当前是否按住单指拖动
+bool PlayerIOSBeginMetalCapture();
+void PlayerIOSEndMetalCapture();
+void PlayerIOSPollLightDrag(float* out_dx, float* out_dy, int* out_active);
+#endif
 
 namespace {
 
@@ -224,11 +311,13 @@ constexpr std::uint32_t kMaxTextureSlots = 3;
 
 struct RuntimeEntity {
     std::string name;
+    std::string identity, transform_parent;
     float pos[3]{0.f, 0.f, 0.f};
     float rot[3]{0.f, 0.f, 0.f};
     float scl[3]{1.f, 1.f, 1.f};
     std::string mesh_path;
     std::string builtin;                      // v2：内置几何名（与 mesh_path 互斥）
+    unsigned materialAttempts{};
     std::string tex_paths[kMaxTextureSlots]; // 槽位空洞 = 空串
     std::string script_path;                 // v2：实体挂的 .lua（相对包根或绝对）
     std::vector<std::pair<std::string, std::string>> script_params; // param <k> "<v>"
@@ -337,12 +426,15 @@ struct RuntimeSequence {
     int duration = 0;
     std::vector<RuntimeSeqPropTrack> props;
     std::vector<RuntimeSeqPosTrack> positions;
-    std::vector<RuntimeSeqEvent> events;   // 帧序升序（按到达序即可——派发排序）
-    bool empty() const { return props.empty() && positions.empty(); }
+    std::vector<RuntimeSeqEvent> events;   // Frame order, then package declaration order.
+    bool empty() const { return props.empty() && positions.empty() && events.empty(); }
 };
 
 struct RuntimeScene {
+    primal::player::VisualWorkPolicy visual_budget;
+    std::deque<std::size_t> pending_materials;
     RuntimeSequence sequence;   // sequence S1：顶层序列行
+    std::string ui_catalog;
     std::vector<AudioMixRow> audio_mix;   // audio S2：顶层混音分组行
     std::vector<RuntimeJointRow> joints;  // physics S2：顶层关节行
     std::string scene_name = "Scene";
@@ -504,7 +596,27 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
             in_entity = false;
             continue;
         }
+        if (key == "visual_budget") {
+            auto& policy = out.visual_budget;
+            std::array<std::uint32_t, 4> fields{};
+            std::istringstream tokens(rest);
+            std::string token;
+            bool valid = !in_entity && !policy.targetWorkUs;
+            for (auto& field : fields) {
+                if (!(tokens >> token)) { valid = false; break; }
+                auto parsed = std::from_chars(token.data(), token.data() + token.size(), field);
+                if (parsed.ec != std::errc{} || parsed.ptr != token.data() + token.size()) valid = false;
+            }
+            if (!valid || (tokens >> token) || !fields[0] || !fields[1]) {
+                std::fprintf(stderr, "[player] line %d: invalid visual_budget (work_us recovery_frames material_batches sprite_limit)\n", line_no);
+                std::fclose(f);
+                return false;
+            }
+            policy = {fields[0], fields[1], fields[2], fields[3]};
+            continue;
+        }
         if (key == "scene") { out.scene_name = ParseQuoted(rest); continue; }
+        if (key == "player_ui") { out.ui_catalog = ParseQuoted(rest); if (out.ui_catalog.empty()) return false; continue; }
         if (key == "env") { ParseFloats(rest, out.env, 24); continue; }
 
         // physics S2：`joint "A" "B" <axis...> <anchor...> <limits> <motor>`
@@ -618,6 +730,8 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
 
         if (!in_entity) continue;
         if (key == "name") current.name = ParseQuoted(rest);
+        else if (key == "identity") current.identity = Trim(rest);
+        else if (key == "transform_parent") current.transform_parent = Trim(rest);
         else if (key == "pos") ParseFloats(rest, current.pos, 3);
         else if (key == "rot") ParseFloats(rest, current.rot, 3);
         else if (key == "scl") ParseFloats(rest, current.scl, 3);
@@ -867,6 +981,8 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
     }
     std::fclose(f);
 
+    std::stable_sort(out.sequence.events.begin(), out.sequence.events.end(),
+        [](const RuntimeSeqEvent& a, const RuntimeSeqEvent& b) { return a.frame < b.frame; });
     if (out.entities.empty()) {
         // 空场景也允许运行（用户可能想看 GI 环境光/天空盒），但留痕。
         std::fprintf(stderr, "[player] scene package has no entities: %s\n", path.c_str());
@@ -926,6 +1042,7 @@ static std::vector<std::pair<std::uint64_t, std::string>> g_scene_joints;
 struct AudioVoiceInfo
 {
     int voice_index = -1;
+    std::uint32_t entity = kInvalidEntityId;
     float x = 0, y = 0, z = 0;
     float volume = 1.f;
     std::string group;
@@ -950,50 +1067,180 @@ static std::uint32_t PlayerHostAudioPlay(const char* raw_path, float gain, float
     return 0u;
 #endif
 }
-static std::uint32_t camera_entity = 0xFFFFFFFFu;
-
-// EngineDLL EntityAPI（SetEntityTransform 已声明；读回用安全包装——相机位姿
-// 存于本文件 chosen 相机快照更简单，改用快照注入）。
-static float g_camera_pos[3] = { 0.f, 1.5f, -6.f };
-
-static bool GetEntityTransformSafe(std::uint32_t, float* pos, float*, float*)
-{
-    // S2：监听者取相机快照（InjectScene 记录）；逐帧实体读回是后续阶段
-    if (pos) { pos[0] = g_camera_pos[0]; pos[1] = g_camera_pos[1]; pos[2] = g_camera_pos[2]; }
-    return true;
-}
 static std::vector<std::uint32_t> g_seq_pos_entity;
+
+// The first committed step samples frame zero. Authored frame rate and
+// duration determine later samples even when a presentation covers several steps.
+void ApplySequenceStep(const RuntimeScene& scene, std::uint64_t logic_index, int& previous_frame)
+{
+    if (scene.sequence.empty()) return;
+    constexpr auto hz = primal::simulation::RuntimeClock::Frequency;
+    const auto fps = static_cast<std::uint64_t>((std::max)(1, scene.sequence.fps));
+    const auto last_frame = static_cast<std::uint64_t>((std::max)(1, scene.sequence.duration) - 1);
+    const auto end_step = (last_frame * hz + fps - 1) / fps;
+    const int seq_f = static_cast<int>(logic_index >= end_step ? last_frame : logic_index * fps / hz);
+    if (previous_frame >= 0 && seq_f > previous_frame) {
+        for (const auto& event : scene.sequence.events) {
+            if (event.frame > previous_frame && event.frame <= seq_f)
+                std::printf("seq event %s@%d\n", event.name.c_str(), event.frame);
+        }
+    }
+    const auto eval_scalar = [seq_f](const std::vector<RuntimeSeqKey>& keys) -> float {
+        if (keys.empty()) return 0.f;
+        std::size_t lo = 0;
+        while (lo + 1 < keys.size() && keys[lo + 1].frame <= seq_f) ++lo;
+        const RuntimeSeqKey& left = keys[lo];
+        if (lo == keys.size() - 1 || seq_f < keys[0].frame || left.interp == 1)
+            return left.value;
+        const RuntimeSeqKey& right = keys[lo + 1];
+        if (right.frame == left.frame) return left.value;
+        const float t = static_cast<float>(seq_f - left.frame)
+                      / static_cast<float>(right.frame - left.frame);
+        return left.value + (right.value - left.value) * t;
+    };
+    for (std::size_t i = 0; i < scene.sequence.props.size(); ++i) {
+        const auto& t = scene.sequence.props[i];
+        if (i >= g_seq_prop_entity.size()
+            || g_seq_prop_entity[i] == 0xFFFFFFFFu || t.keys.empty()) continue;
+        const float v = eval_scalar(t.keys);
+        if (t.component == "light" && t.property == "intensity")
+            SetEntityLightIntensity(g_seq_prop_entity[i], v);
+    }
+    const auto eval_pos9 = [&scene](std::size_t i, int f, float (&out9)[9]) {
+        const auto& keys = scene.sequence.positions[i].keys;
+        std::size_t lo = 0;
+        while (lo + 1 < keys.size() && keys[lo + 1].frame <= f) ++lo;
+        const RuntimeSeqPosKey& left = keys[lo];
+        for (int k = 0; k < 9; ++k) out9[k] = left.v[k];
+        if (lo + 1 < keys.size() && f >= keys[0].frame && left.interp == 0
+            && keys[lo + 1].frame > left.frame) {
+            const RuntimeSeqPosKey& right = keys[lo + 1];
+            const float tt = static_cast<float>(f - left.frame)
+                           / static_cast<float>(right.frame - left.frame);
+            for (int k = 0; k < 9; ++k)
+                out9[k] = left.v[k] + (right.v[k] - left.v[k]) * tt;
+        }
+    };
+    for (std::size_t i = 0; i < scene.sequence.positions.size(); ++i) {
+        const auto& t = scene.sequence.positions[i];
+        if (i >= g_seq_pos_entity.size()
+            || g_seq_pos_entity[i] == 0xFFFFFFFFu || t.keys.empty()) continue;
+        float out9[9];
+        eval_pos9(i, seq_f, out9);
+        SetEntityLocalTransform(g_seq_pos_entity[i], &out9[0], &out9[3], &out9[6]);
+    }
+    if (seq_f != previous_frame && seq_f % 15 == 0) {
+        std::string sample;
+        for (std::size_t i = 0; i < scene.sequence.props.size(); ++i) {
+            const auto& t = scene.sequence.props[i];
+            if (i >= g_seq_prop_entity.size()
+                || g_seq_prop_entity[i] == 0xFFFFFFFFu || t.keys.empty()) continue;
+            sample += " " + t.component + "." + t.property + "="
+                    + std::to_string(eval_scalar(t.keys));
+        }
+        for (std::size_t i = 0; i < scene.sequence.positions.size(); ++i) {
+            const auto& t = scene.sequence.positions[i];
+            if (i >= g_seq_pos_entity.size()
+                || g_seq_pos_entity[i] == 0xFFFFFFFFu || t.keys.empty()) continue;
+            // 采样插值后的 y（E2E 断言位移用——与实际写入实体的值同源）
+            float out9[9];
+            eval_pos9(i, seq_f, out9);
+            sample += " pos.y=" + std::to_string(out9[1]);
+        }
+        std::printf("seq f=%d%s\n", seq_f, sample.c_str());
+    }
+    previous_frame = seq_f;
+}
+
+#if defined(PRIMAL_PLAYER_WINDOW)
+struct FlyCameraControls {
+    float speed = 4.f;
+    float yaw = 0.f;
+
+    void Apply(std::uint32_t entity, const PlayerInputState& input, float dt,
+               int forward, int right, int up, bool fast)
+    {
+        if (input.scroll_dy)
+            speed = std::clamp(speed * std::exp(-input.scroll_dy * 0.05f), 0.5f, 50.f);
+
+        constexpr float radians = 3.14159265f / 180.f;
+        const auto held = [&](unsigned key) { return int((input.keys & key) != 0); };
+        const float yaw_delta = radians * (0.15f * input.look_dx
+            + 120.f * dt * (held(kPlayerKeyRightArrow) - held(kPlayerKeyLeftArrow)));
+        const float pitch_delta = radians * (0.15f * input.look_dy
+            + 120.f * dt * (held(kPlayerKeyUpArrow) - held(kPlayerKeyDownArrow)));
+        const bool looking = yaw_delta != 0.f || pitch_delta != 0.f;
+        const bool moving = dt > 0.f && (forward || right || up);
+        if (!moving && !looking) return;
+
+        // The runtime camera may also be authored or scripted. Begin each
+        // manipulation from the current world pose and write only changed fields.
+        float pos[3]{}, rotation[3]{}, direction[3]{};
+        if (!GetEntityOrientation(entity, direction)) return;
+        yaw = std::atan2(direction[0], direction[2]) + yaw_delta;
+        if (looking) {
+            const float pitch = std::atan2(-direction[1], std::hypot(direction[0], direction[2]));
+            rotation[0] = std::clamp(pitch + pitch_delta, -89.f * radians, 89.f * radians);
+            rotation[1] = yaw;
+        }
+        if (moving) {
+            GetEntityTransform(entity, pos, nullptr, nullptr);
+            const float distance = dt * speed * (fast ? 3.f : 1.f);
+            const float fx = std::sin(yaw), fz = std::cos(yaw);
+            pos[0] += distance * (forward * fx + right * fz);
+            pos[1] += distance * up;
+            pos[2] += distance * (forward * fz - right * fx);
+        }
+        SetEntityTransform(entity, moving ? pos : nullptr, looking ? rotation : nullptr, nullptr);
+    }
+};
+#endif
+
+std::uint32_t ReadMaterialTextures(const RuntimeEntity& e, const std::string& package_path,
+                                   std::unordered_map<std::string, std::uint64_t>& texture_cache,
+                                   std::array<std::uint64_t, kMaxTextureSlots>& ids, bool* complete = nullptr) {
+    if (complete) *complete = true;
+    ids.fill(kInvalidEntityId);
+    std::uint32_t count = 0;
+    for (std::uint32_t slot = 0; slot < kMaxTextureSlots; ++slot) {
+        if (e.tex_paths[slot].empty()) continue;
+        count = slot + 1;
+        const auto path = ResolveAssetPath(e.tex_paths[slot], package_path);
+        auto [entry, fresh] = texture_cache.try_emplace(path, kInvalidEntityId);
+        if (fresh) {
+            entry->second = PipelineImportCookedTexture(path.c_str());
+            if (static_cast<std::uint32_t>(entry->second) == kInvalidEntityId)
+                std::fprintf(stderr, "[player] texture import failed: %s\n", path.c_str());
+            else
+                std::fprintf(stderr, "[player] bound world texture '%s' (content=%llu)\n", path.c_str(),
+                             static_cast<unsigned long long>(entry->second));
+        }
+        ids[slot] = entry->second;
+        if (complete && static_cast<std::uint32_t>(entry->second) == kInvalidEntityId) {
+            *complete = false;
+            texture_cache.erase(entry);  // An asset streaming into the package may be readable next frame.
+        }
+    }
+    return count;
+}
 
 std::uint32_t InjectScene(RuntimeScene& scene,
                           const std::string& package_path,
                           std::unordered_map<std::string, std::uint64_t>& texture_cache,
                           ChosenCamera& out_camera,
                           std::vector<std::uint64_t>& out_mesh_entities,
-                          std::vector<std::uint64_t>& out_script_handles)
+                          std::vector<std::uint64_t>& out_script_handles,
+                          bool simulation_only = false)
 {
     // gameplay S1：清空上一场景的玩法规则运行态（机器/触发器/名字表/trace）。
     // 与"同 guid scene.load 不重建原生实体"的编辑器语义无关——这里是 Player
     // 的一次性注入，包级原子重置。
     GameplayClear();
-    UpdateSceneEnvironment(scene.env);
+    if (!simulation_only) UpdateSceneEnvironment(scene.env);
 
     ChosenCamera chosen{};
 
-    // v2 tex 槽位 → 纹理 content id（路径为键缓存去重，对齐编辑器
-    // SceneRuntimeSynchronizer._worldTextureIds 语义；失败槽留哨兵走白材质）。
-    const auto import_texture = [&](const std::string& raw) -> std::uint64_t {
-        const auto path = ResolveAssetPath(raw, package_path);
-        if (const auto it = texture_cache.find(path); it != texture_cache.end())
-            return it->second;
-        const auto id = PipelineImportCookedTexture(path.c_str());
-        if (id == 0xFFFFFFFFFFFFFFFFull)
-            std::fprintf(stderr, "[player] texture import failed: %s\n", path.c_str());
-        else
-            std::fprintf(stderr, "[player] bound world texture '%s' (content=%llu)\n",
-                         path.c_str(), static_cast<unsigned long long>(id));
-        texture_cache[path] = id;
-        return id;
-    };
+    scene.pending_materials.clear();
 
     // builtin 几何缓存（名称 → content id）：一次生成，多实体复用（同编辑器
     // EnsureBuiltinGeometry 的 per-kind 缓存语义）。
@@ -1001,6 +1248,14 @@ std::uint32_t InjectScene(RuntimeScene& scene,
 
     for (auto& e : scene.entities) {
         if (e.mesh_path.empty() && e.builtin.empty()) continue;
+
+        if (simulation_only) {
+            // Meshes still participate in scripts, triggers, transforms and physics.
+            e.engine_entity = CreateEntity(e.pos[0], e.pos[1], e.pos[2]);
+            if (e.engine_entity == kInvalidEntityId) return 0;
+            SetEntityTransform(e.engine_entity, e.pos, e.rot, e.scl);
+            continue;
+        }
 
         // 网格 content id 两路：内置几何现场生成；资产走 cooked 导入。
         std::uint64_t mesh_id = 0;
@@ -1049,25 +1304,14 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                 continue;
             }
         }
-        // 纹理槽位数组：有任一槽位则长度 = 最高非空洞槽 +1（空洞/失败 =
-        // 0xFFFFFFFF 哨兵，引擎按槽回退默认材质）；全空保持 {0} 白材质
-        // （primal-engine 同款默认）。
-        std::uint64_t texture_ids[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        std::uint32_t texture_count = 1;
-        int last_slot = -1;
-        for (std::uint32_t s = 0; s < kMaxTextureSlots; ++s)
-            if (!e.tex_paths[s].empty()) last_slot = static_cast<int>(s);
-        if (last_slot >= 0) {
-            texture_count = static_cast<std::uint32_t>(last_slot) + 1;
-            for (std::uint32_t s = 0; s < texture_count; ++s) {
-                texture_ids[s] = e.tex_paths[s].empty()
-                    ? 0xFFFFFFFFFFFFFFFFull
-                    : import_texture(e.tex_paths[s]);
-            }
-        }
-        const std::uint64_t entity =
-            PipelineRegisterMeshEntity(mesh_id, texture_ids, texture_count);
-        if (entity == 0xFFFFFFFFFFFFFFFFull) { // ECS slot 0 合法，只认 0xFFFFFFFF 哨兵（同 CreateEntity 约定）
+        // An empty texture list selects the default material. Asset ID zero
+        // is valid and must only be passed when an explicit slot resolves to it.
+        std::array<std::uint64_t, kMaxTextureSlots> texture_ids{};
+        const bool delay_material = scene.visual_budget.materialBatchesPerFrame &&
+            std::any_of(std::begin(e.tex_paths), std::end(e.tex_paths), [](const auto& path) { return !path.empty(); });
+        const auto texture_count = delay_material ? 0u : ReadMaterialTextures(e, package_path, texture_cache, texture_ids);
+        const auto entity = PipelineRegisterMeshEntity(mesh_id, texture_ids.data(), texture_count);
+        if (static_cast<std::uint32_t>(entity) == kInvalidEntityId) {
             std::fprintf(stderr, "[player] PipelineRegisterMeshEntity failed: %s\n",
                          e.builtin.empty() ? e.mesh_path.c_str() : e.builtin.c_str());
             continue;
@@ -1075,11 +1319,12 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         SetEntityTransform(static_cast<std::uint32_t>(entity), e.pos, e.rot, e.scl);
         e.engine_entity = static_cast<std::uint32_t>(entity);
         out_mesh_entities.push_back(entity);
+        if (delay_material) scene.pending_materials.push_back(static_cast<std::size_t>(&e - scene.entities.data()));
     }
 
     for (auto& e : scene.entities) {
         // 灯光/相机/纯脚本实体走 CreateEntity（带网格的已在上一循环建过）。
-        if (!e.has_light && !e.has_camera && e.script_path.empty()) continue;
+        // Pure transforms also own a runtime entity, including hierarchy pivots.
         if (e.engine_entity != kInvalidEntityId) continue;
         const std::uint32_t entity = CreateEntity(e.pos[0], e.pos[1], e.pos[2]);
         if (entity == kInvalidEntityId) {  // 只认哨兵——slot 0 是合法分配（primal-engine 同约定）
@@ -1104,8 +1349,29 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         }
     }
 
+    std::unordered_map<std::string,const RuntimeEntity*> identities;
+    for (const auto& e : scene.entities) {
+        if (!e.identity.empty() && !identities.emplace(e.identity,&e).second) {
+            std::fprintf(stderr,"[player] duplicate entity identity '%s'\n",e.identity.c_str());
+            return 0;
+        }
+    }
+    bool hierarchy_has_collider = false;
+    for (const auto& e : scene.entities) {
+        if (e.transform_parent.empty()) continue;
+        const auto p = identities.find(e.transform_parent);
+        if (p == identities.end() || p->second->engine_entity == kInvalidEntityId || e.engine_entity == kInvalidEntityId ||
+            !SetEntityTransformParent(e.engine_entity,p->second->engine_entity,0)) {
+            std::fprintf(stderr,"[player] invalid transform parent '%s' for '%s'\n",e.transform_parent.c_str(),e.name.c_str());
+            return 0;
+        }
+        hierarchy_has_collider |= e.has_collider || p->second->has_collider;
+    }
+    if (chosen.entity_id != kInvalidEntityId)
+        GetEntityTransform(chosen.entity_id,chosen.pos,chosen.rot,nullptr);
+
     // 场景没有相机：默认机位 (0,0,-8) 看 +Z。
-    if (chosen.entity_id == kInvalidEntityId) {
+    if (!simulation_only && chosen.entity_id == kInvalidEntityId) {
         const std::uint32_t entity = CreateEntity(0.f, 0.f, -8.f);
         if (entity == kInvalidEntityId) {  // 只认哨兵——slot 0 是合法分配（primal-engine 同约定）
             std::fprintf(stderr, "[player] default camera CreateEntity failed\n");
@@ -1156,7 +1422,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     // 契约）——渲染与脚本 entity.position() 都能看到下落。
     bool any_physics = false;
     for (const auto& e : scene.entities)
-        any_physics = any_physics || e.has_collider || e.has_rigidbody;
+        any_physics = any_physics || e.has_collider || e.has_rigidbody || e.has_character;
     if (any_physics) {
         // 惰性初始化（编辑器同款缺省 POD：gravity(0,-9.81,0)/4096 体/单线程
         // 确定性/固定步长 1:60/子步 5——28 字节，布局与 PhysicsAPI 一致）。
@@ -1173,7 +1439,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         if (PhysicsInitialize(&settings) == 0)
             std::fprintf(stderr, "[player] PhysicsInitialize failed — physics disabled\n");
     }
-    bool any_rigidbody = false;
+    bool run_physics = hierarchy_has_collider;
     for (auto& e : scene.entities) {
         if (e.engine_entity == kInvalidEntityId) continue;
         if (e.has_collider) {
@@ -1190,16 +1456,9 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                 std::fprintf(stderr, "[player] rigidbody attach failed (entity '%s')\n",
                              e.name.c_str());
             else
-                any_rigidbody = true;
+                run_physics = true;
         }
     }
-    // 引擎物理 running 默认 false（编辑器 SIM ▶ Play 才开）。Player 场景带
-    // 刚体 = 用户意图运行物理；无刚体场景保持关闭（不空转 step）。
-    if (any_rigidbody) {
-        const std::uint32_t running = PhysicsSetRunning(1);
-        std::fprintf(stderr, "[player] physics running=%u (scene has rigid bodies)\n", running);
-    }
-
     // ai-navigation S1：场景含 navagent → 从静态 collider 几何惰性烘焙导航网格。
     // 三角源 = 非 trigger、且自身不是 navagent 的实体 collider（盒/球按盒近似，
     // 用 half 外接盒）；首个 navagent 的 radius/height 作烘焙 profile（S1 单
@@ -1211,13 +1470,27 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     if (any_navagent) {
         std::vector<float> nav_pos;
         std::vector<std::uint32_t> nav_idx;
-        const auto add_box = [&](const float c[3], const float h[3]) {
-            const float v[8][3] = {
-                {c[0]-h[0], c[1]-h[1], c[2]-h[2]}, {c[0]+h[0], c[1]-h[1], c[2]-h[2]},
-                {c[0]+h[0], c[1]-h[1], c[2]+h[2]}, {c[0]-h[0], c[1]-h[1], c[2]+h[2]},
-                {c[0]-h[0], c[1]+h[1], c[2]-h[2]}, {c[0]+h[0], c[1]+h[1], c[2]-h[2]},
-                {c[0]+h[0], c[1]+h[1], c[2]+h[2]}, {c[0]-h[0], c[1]+h[1], c[2]+h[2]},
+        const auto add_box = [&](const PlayerBodyPose& pose, const float half[3]) {
+            // Use the actual Jolt world pose and its unscaled collider half extents.
+            // Rotate the local box corners in X/Y/Z order, as in JPH::Quat::sEulerAngles.
+            const float cx = std::cos(pose.euler[0]), sx = std::sin(pose.euler[0]);
+            const float cy = std::cos(pose.euler[1]), sy = std::sin(pose.euler[1]);
+            const float cz = std::cos(pose.euler[2]), sz = std::sin(pose.euler[2]);
+            static constexpr int signs[][3] = {
+                {-1,-1,-1},{1,-1,-1},{1,-1,1},{-1,-1,1},
+                {-1,1,-1},{1,1,-1},{1,1,1},{-1,1,1}
             };
+            float v[8][3];
+            for (unsigned i = 0; i < 8; ++i) {
+                const float x = half[0] * signs[i][0];
+                const float y = half[1] * signs[i][1];
+                const float z = half[2] * signs[i][2];
+                const float y1 = cx*y - sx*z, z1 = sx*y + cx*z;
+                const float x2 = cy*x + sy*z1;
+                v[i][0] = pose.position[0] + cz*x2 - sz*y1;
+                v[i][1] = pose.position[1] + sz*x2 + cz*y1;
+                v[i][2] = pose.position[2] - sy*x + cy*z1;
+            }
             static const std::uint32_t faces[6][4] = {
                 {0,1,2,3}, {5,4,7,6}, {4,0,3,7}, {1,5,6,2}, {4,5,1,0}, {3,2,6,7},
             };
@@ -1239,7 +1512,10 @@ std::uint32_t InjectScene(RuntimeScene& scene,
             float half[3] = { e.collider_half[0], e.collider_half[1], e.collider_half[2] };
             if (e.collider_shape == 1)   // Sphere：half[0]=半径 → 外接立方
                 half[0] = half[1] = half[2] = e.collider_half[0];
-            add_box(e.pos, half);
+            if (e.engine_entity == kInvalidEntityId) continue;
+            PlayerBodyPose pose{};
+            if (!PhysicsBodyGetTransform(PhysicsEntityBody(e.engine_entity), &pose)) continue;
+            add_box(pose, half);
         }
         float profile[4] = { 0.4f, 1.8f, 45.f, 0.35f };
         for (const auto& e : scene.entities) {
@@ -1273,7 +1549,13 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                                  e.name.c_str(), abs.c_str());
                     continue;
                 }
-                PfxSetEmitterPosition(emitter, e.pos[0], e.pos[1], e.pos[2]);
+                if (e.transform_parent.empty()) {
+                    PfxSetEmitterPosition(emitter, e.pos[0], e.pos[1], e.pos[2]);
+                } else if (!PfxBindEmitterEntity(emitter, e.engine_entity)) {
+                    PfxEmitterRemove(emitter);
+                    std::fprintf(stderr, "[player] cannot bind emitter to entity '%s'\n", e.name.c_str());
+                    return 0;
+                }
                 g_pfx_emitters.push_back({ e.engine_entity, emitter });
                 std::fprintf(stderr, "[player] pfx emitter %u created (entity '%s')\n",
                              emitter, e.name.c_str());
@@ -1285,16 +1567,24 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     // step 自动回写 transform）
     for (const auto& e : scene.entities) {
         if (!e.has_character || e.engine_entity == 0xFFFFFFFFu) continue;
+        float world_position[3]{};
+        GetEntityTransform(e.engine_entity, world_position, nullptr, nullptr);
         const float params[8] = {
-            e.pos[0], e.pos[1], e.pos[2],
+            world_position[0], world_position[1], world_position[2],
             e.char_radius, e.char_height, e.char_speed, e.char_mass, 0.f,
         };
         if (PhysicsCharacterCreateEntity(e.engine_entity, params) == 0)
             std::fprintf(stderr, "[player] character create failed (entity '%s')\n",
                          e.name.c_str());
-        else
+        else {
+            run_physics = true;
             std::fprintf(stderr, "[player] character created (entity '%s', speed %.1f)\n",
                          e.name.c_str(), e.char_speed);
+        }
+    }
+    if (run_physics) {
+        const auto running = PhysicsSetRunning(1);
+        std::fprintf(stderr, "[player] physics running=%u\n", running);
     }
 
     // physics S2：关节注入（实体对按名解析引擎实体；物化 body 表驱动）
@@ -1410,9 +1700,6 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         g_seq_pos_entity.push_back(found->engine_entity);
     }
 
-    g_camera_pos[0] = chosen.pos[0];
-    g_camera_pos[1] = chosen.pos[1];
-    g_camera_pos[2] = chosen.pos[2];
     out_camera = chosen;
     return 1;
 }
@@ -1511,32 +1798,144 @@ std::string ExeDir()
     return slash == std::string::npos ? std::string() : exe.substr(0, slash);
 }
 
+// Workbench replaces the two-number file atomically, including during Play.
+// Commit both rates together before advancing the next batch of logic steps.
+bool ApplyWorkbenchFluidRates(const std::filesystem::path& file, std::array<float, 2>& previous) {
+#if defined(_WIN32)
+    // Allow the editor to atomically replace this file while we read the old pair.
+    HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    char buffer[128];
+    DWORD size = 0;
+    const bool ok = ReadFile(handle, buffer, sizeof(buffer), &size, nullptr) != 0;
+    CloseHandle(handle);
+    if (!ok || size == sizeof(buffer)) return false;
+    std::istringstream input{std::string(buffer, size)};
+#else
+    std::ifstream input(file);
+#endif
+    std::array<float, 2> rates{};
+    char extra;
+    if (!(input >> rates[0] >> rates[1]) || (input >> extra)) return false;
+    if (rates == previous) return true;
+    if (!FluidSessionSetTimeScales(rates[0], rates[1])) return false;
+    previous = rates;
+    return true;
+}
+
 } // namespace
 
+#if !defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE
 int main(int argc, char** argv)
+#else
+// iOS 宿主（Samples/LiveScanRelighting/host）：UIApplicationMain 入口在
+// player_ios_main.mm，didFinishLaunching 后台线程调本函数（同一装配/主循环
+// 代码，单事实源）。签名 extern "C" 供 .mm 消费。
+extern "C" int player_main(int argc, char** argv)
+#endif
 {
+    if (argc == 2 && std::strcmp(argv[1], "--capabilities") == 0) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        constexpr auto host = "ios";
+        constexpr auto window = "true", audio = "false";
+#elif defined(PRIMAL_PLAYER_WINDOW)
+        constexpr auto host = "macos";
+        constexpr auto window = "true", audio = "true";
+#elif defined(_WIN32)
+        constexpr auto host = "windows";
+        constexpr auto window = "false", audio = "false";
+#else
+        constexpr auto host = "linux";
+        constexpr auto window = "false", audio = "false";
+#endif
+        std::printf("{\"host\":\"%s\",\"window\":%s,\"focusPause\":%s,\"contentMenu\":%s,"
+                    "\"audioPlayback\":%s,\"headlessSimulation\":true,\"deviceRecreation\":false}\n",
+                    host, window, window, window, audio);
+        return 0;
+    }
     std::string scene_path;
+    std::string fluid_case_path;
+    float fluid_view_yaw_offset = 0.0f;
+    std::optional<float> fluid_view_elevation;
+    std::filesystem::path fluid_rates_file;
+    bool mode_selected = false;
     std::uint32_t width = 1280, height = 720;
+#if defined(PRIMAL_PLAYER_WINDOW)
+    std::uint32_t platform = kPlatformMetal;
+#else
+    std::uint32_t platform = kPlatformVulkan;
+#endif
+    bool headless = false;
+    std::string incompatible_headless_option;
+    bool offscreen = false;
     bool debug_backend = false;
     bool fixed_size = false; // --fixed：窗口不可缩放（显示分辨率=渲染分辨率）
+#if defined(PRIMAL_IOS)
+    std::uint32_t render_mode = 0; // Mobile starts in Forward, including after scan finalization.
+#else
     std::uint32_t render_mode = 3; // Deferred+Shadow+AO+GI（编辑器默认档一致）
+#endif
     std::uint32_t editor_mode = 0; // 0=真 runtime 路径；1=编辑器路径（--editor-mode 诊断旗标）
     std::string input_bindings_path; // --input-bindings：显式映射文件（默认包旁 input.bindings）
     // gameplay S2：dry-run 固定步长模式（--dryrun N --trace-out <csv>）。
     long dryrun_frames = 0;
     std::string trace_out_path;
+    unsigned render_hz = 0;
+    std::uint64_t logic_limit = 0;
+    std::string clock_trace_path, fluid_trace_path;
     RecordConfig record;
 
     for (int i = 1; i < argc; ++i) {
+        const std::string_view option_name(argv[i]);
+        if (option_name == "--backend" || option_name == "--debug" || option_name == "--dryrun" ||
+            option_name == "--render-hz" || option_name == "--clock-trace" || option_name == "--fixed" ||
+            option_name == "--input-bindings" || option_name == "--mode" || option_name == "--editor-mode" ||
+            option_name == "--offscreen" || option_name == "--width" || option_name == "--height" ||
+            option_name.starts_with("--record") || option_name.starts_with("--fluid-"))
+            incompatible_headless_option = argv[i];
         const auto next = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : nullptr; };
         if (std::strcmp(argv[i], "--scene") == 0 && next()) scene_path = argv[i];
         else if (std::strcmp(argv[i], "--width") == 0 && next()) width = static_cast<std::uint32_t>(std::atoi(argv[i]));
         else if (std::strcmp(argv[i], "--height") == 0 && next()) height = static_cast<std::uint32_t>(std::atoi(argv[i]));
+        else if (std::strcmp(argv[i], "--headless") == 0) headless = true;
+        else if (std::strcmp(argv[i], "--offscreen") == 0) offscreen = true;
+        else if (std::strcmp(argv[i], "--backend") == 0) {
+            const char* name = next();
+            if (name && std::strcmp(name, "vulkan") == 0) platform = kPlatformVulkan;
+            else if (name && std::strcmp(name, "metal") == 0) platform = kPlatformMetal;
+            else { std::fprintf(stderr, "[player] --backend expects vulkan or metal\n"); return 2; }
+        }
         else if (std::strcmp(argv[i], "--debug") == 0) debug_backend = true;
         else if (std::strcmp(argv[i], "--fixed") == 0) fixed_size = true;
-        else if (std::strcmp(argv[i], "--mode") == 0 && next()) render_mode = static_cast<std::uint32_t>(std::atoi(argv[i]));
+        else if (std::strcmp(argv[i], "--mode") == 0 && next()) {
+            mode_selected = true;
+            render_mode = static_cast<std::uint32_t>(std::atoi(argv[i]));
+        }
         else if (std::strcmp(argv[i], "--editor-mode") == 0 && next()) editor_mode = static_cast<std::uint32_t>(std::atoi(argv[i]));
         else if (std::strcmp(argv[i], "--input-bindings") == 0 && next()) input_bindings_path = argv[i];
+        else if (std::strcmp(argv[i], "--fluid-case") == 0 && next()) fluid_case_path = argv[i];
+        else if (std::strcmp(argv[i], "--fluid-view-degrees") == 0 ||
+                 std::strcmp(argv[i], "--fluid-elevation-degrees") == 0) {
+            const char* option = argv[i];
+            const bool elevation = std::strcmp(option, "--fluid-elevation-degrees") == 0;
+            if (!next()) {
+                std::fprintf(stderr, "[player] %s requires an angle in degrees\n", option);
+                return 2;
+            }
+            char* end = nullptr;
+            const float degrees = std::strtof(argv[i], &end);
+            if (end == argv[i] || *end || !std::isfinite(degrees) ||
+                (elevation && (degrees < 0.0f || degrees >= 90.0f))) {
+                std::fprintf(stderr, "[player] %s expects %s\n", option,
+                    elevation ? "an elevation in [0, 90) degrees" : "a finite azimuth offset in degrees");
+                return 2;
+            }
+            if (elevation) fluid_view_elevation = degrees * 0.01745329252f;
+            else fluid_view_yaw_offset = std::remainder(degrees, 360.0f) * 0.01745329252f;
+        }
+        else if (std::strcmp(argv[i], "--fluid-rates-file") == 0 && next())
+            fluid_rates_file = std::filesystem::u8path(argv[i]);
         else if (std::strcmp(argv[i], "--record") == 0 && next()) {
             record.enabled = true;
             record.directory = argv[i];
@@ -1548,16 +1947,96 @@ int main(int argc, char** argv)
         //（确定性：同包同帧数两轮 CSV 逐位一致；供 gameplay.dryrun 命令消费）。
         else if (std::strcmp(argv[i], "--dryrun") == 0 && next()) dryrun_frames = std::atol(argv[i]);
         else if (std::strcmp(argv[i], "--trace-out") == 0 && next()) trace_out_path = argv[i];
+        else if (std::strcmp(argv[i], "--clock-trace") == 0 && next()) clock_trace_path = argv[i];
+        else if (std::strcmp(argv[i], "--fluid-trace") == 0 && next()) fluid_trace_path = argv[i];
+        else if (std::strcmp(argv[i], "--render-hz") == 0 || std::strcmp(argv[i], "--logic-steps") == 0) {
+            const char* option = argv[i];
+            const char* value = next();
+            std::uint64_t parsed{};
+            const char* end = value ? value + std::strlen(value) : nullptr;
+            if (!value || !*value) { std::fprintf(stderr, "[player] missing %s value\n", option); return 2; }
+            const auto result = std::from_chars(value, end, parsed);
+            if (result.ec != std::errc{} || result.ptr != end || parsed == 0) {
+                std::fprintf(stderr, "[player] %s needs a positive integer\n", option);
+                return 2;
+            }
+            if (std::strcmp(option, "--logic-steps") == 0) logic_limit = parsed;
+            else if (parsed <= 1000) render_hz = static_cast<unsigned>(parsed);
+            else { std::fprintf(stderr, "[player] --render-hz exceeds 1000 Hz\n"); return 2; }
+        }
         else {
             std::fprintf(stderr, "[player] unknown arg: %s\n", argv[i]);
-            std::fprintf(stderr, "usage: PrimalPlayer --scene <pkg> [--width W] [--height H] [--fixed] [--debug] [--mode 0..3] [--editor-mode 0|1]\n");
+            std::fprintf(stderr, "usage: PrimalPlayer --scene <pkg> [--fluid-case <file>] [--width W] [--height H] [--backend metal|vulkan] [--offscreen] [--fixed] [--debug] [--mode 0..3] [--editor-mode 0|1]\n");
             std::fprintf(stderr, "                   [--record <dir>] [--record-frames N] [--record-every N] [--record-metrics <file.csv>]\n");
             std::fprintf(stderr, "                   [--dryrun N] [--trace-out <file.csv>]\n");
+            std::fprintf(stderr, "                   [--render-hz H] [--logic-steps N] [--clock-trace <file.csv>] [--fluid-trace <file.csv>]\n");
+            std::fprintf(stderr, "                   [--fluid-rates-file <workbench live smoke and water rates file>]\n");
+            std::fprintf(stderr, "                   [--fluid-view-degrees <preview azimuth offset>] [--fluid-elevation-degrees <angle in [0,90)>]\n");
+            std::fprintf(stderr, "       PrimalPlayer --headless --scene <pkg> --logic-steps N [--trace-out <file.csv>]\n");
+            std::fprintf(stderr, "       PrimalPlayer --capabilities\n");
             return 2;
         }
     }
-    if (scene_path.empty() || width == 0 || height == 0) {
-        std::fprintf(stderr, "usage: PrimalPlayer --scene <pkg> [--width W] [--height H]\n");
+    if (headless && (!logic_limit || scene_path.empty() || !incompatible_headless_option.empty())) {
+        std::fprintf(stderr, "[player] --headless requires --scene and positive --logic-steps");
+        if (!incompatible_headless_option.empty())
+            std::fprintf(stderr, " and cannot use %s", incompatible_headless_option.c_str());
+        std::fputc('\n', stderr);
+        return 2;
+    }
+    if (dryrun_frames > 0 && (logic_limit || render_hz)) {
+        std::fprintf(stderr, "[player] --dryrun uses one fixed update per rendered frame; use --logic-steps with --render-hz for real-time scheduling\n");
+        return 2;
+    }
+    if (!fluid_trace_path.empty() && fluid_case_path.empty()) {
+        std::fprintf(stderr, "[player] --fluid-trace requires --fluid-case\n");
+        return 2;
+    }
+    if (!fluid_rates_file.empty()) {
+        std::error_code ec;
+        fluid_rates_file = std::filesystem::absolute(fluid_rates_file, ec);
+        if (ec || fluid_case_path.empty()) {
+            std::fprintf(stderr, "[player] --fluid-rates-file requires a valid path and --fluid-case\n");
+            return 2;
+        }
+    }
+    std::ofstream clock_trace, fluid_trace;
+    if (!clock_trace_path.empty()) {
+        clock_trace.open(clock_trace_path);
+        if (!clock_trace) { std::fprintf(stderr, "[player] cannot open clock trace %s\n", clock_trace_path.c_str()); return 2; }
+        clock_trace << "render_frame,elapsed_ns,first_step,step_count,last_step,render_ok,blit_ok,dropped_steps\n";
+    }
+    if (!fluid_trace_path.empty()) {
+        fluid_trace.open(fluid_trace_path);
+        if (!fluid_trace) { std::fprintf(stderr, "[player] cannot open fluid trace %s\n", fluid_trace_path.c_str()); return 2; }
+        fluid_trace << std::setprecision(17) << "step,seconds,count,state_hash,x,y,z,vx,vy,vz\n";
+    }
+    // Resolve CLI paths while the caller's working directory is still active.
+    // Older graphical launchers also pass inputs relative to the engine executable.
+    const std::string dir = ExeDir();
+    auto resolvePath = [&](std::string& arg, bool input) {
+        if (arg.empty()) return true;
+        std::error_code ec;
+        auto path = std::filesystem::u8path(arg);
+        if (path.is_absolute()) return true;
+        auto resolved = std::filesystem::absolute(path, ec);
+        if (ec) return false;
+        if (input && !headless && !dir.empty() && !std::filesystem::exists(resolved, ec)) {
+            auto bundled = std::filesystem::u8path(dir) / path;
+            if (std::filesystem::exists(bundled, ec)) resolved = bundled;
+        }
+        auto utf8 = resolved.u8string();
+        arg.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+        return true;
+    };
+    if (!resolvePath(scene_path, true) || !resolvePath(fluid_case_path, true) ||
+        !resolvePath(input_bindings_path, true) || !resolvePath(trace_out_path, false) ||
+        !resolvePath(record.directory, false) || !resolvePath(record.metrics_path, false)) {
+        std::fprintf(stderr, "[player] cannot resolve argument paths from the working directory\n");
+        return 2;
+    }
+    if ((scene_path.empty() && fluid_case_path.empty()) || width == 0 || height == 0) {
+        std::fprintf(stderr, "usage: PrimalPlayer [--scene <pkg>] [--fluid-case <file>] [--width W] [--height H]\n");
         return 2;
     }
     if (record.enabled) {
@@ -1572,8 +2051,7 @@ int main(int argc, char** argv)
 
     // 引擎 shader blob 按 cwd 相对路径解析——切到 exe 目录（Darwin/<config>）。
     // R16-B：chdir 换 std::filesystem::current_path（POSIX-only 符号，Windows 无）。
-    const std::string dir = ExeDir();
-    if (!dir.empty()) {
+    if (!headless && !dir.empty()) {
         std::error_code cwdEc;
         std::filesystem::current_path(std::filesystem::path(dir), cwdEc);
         if (cwdEc)
@@ -1581,58 +2059,200 @@ int main(int argc, char** argv)
     }
 
     RuntimeScene scene;
-    if (!LoadRuntimeScene(scene_path, scene)) return 2;
-
-#if defined(PRIMAL_PLAYER_WINDOW)
-    const std::uint32_t platform = kPlatformMetal;
-#else
-    const std::uint32_t platform = kPlatformVulkan;
-#endif
-    if (InitializeEngine(platform, debug_backend ? 1u : 0u) == 0) {
-        std::fprintf(stderr, "[player] InitializeEngine failed (cwd=%s)\n", dir.c_str());
-        return 3;
-    }
-
-    // ImportMeshAsync 依赖 JobSystem/AsyncResourceLoader（LoadMeshAsync 在
-    // JobSystem 未运行时直接拒绝请求）——编辑器在启动序列里调
-    // InitializeAssetSystem，宿主此前漏调导致所有 mesh 实体被拒（存量问题③）。
-    if (InitializeAssetSystem() == 0) {
-        std::fprintf(stderr, "[player] InitializeAssetSystem failed — mesh import unavailable\n");
-        return 3;
+    if (!scene_path.empty()) {
+        if (!LoadRuntimeScene(scene_path, scene)) return 2;
+    } else {
+        scene.scene_name = "Native Fluid";
+        if (!mode_selected) render_mode = 1;
+        scene.env[0] = 0.72f;
+        scene.env[1] = 0.81f;
+        scene.env[2] = 0.93f;
+        scene.env[3] = 0.45f;
+        RuntimeEntity camera;
+        camera.name = "Fluid preview camera";
+        camera.has_camera = camera.camera_is_main = true;
+        camera.pos[1] = 1.32f;
+        camera.pos[2] = -1.85f;
+        camera.rot[0] = 0.43f;
+        scene.entities.push_back(camera);
+        RuntimeEntity floor;
+        floor.name = "Fluid basin floor";
+        floor.builtin = "box";
+        floor.pos[1] = -0.06f;
+        floor.scl[0] = floor.scl[2] = 3.5f;
+        floor.scl[1] = 0.10f;
+        scene.entities.push_back(floor);
+        RuntimeEntity light;
+        light.name = "Fluid preview key light";
+        light.has_light = true;
+        light.pos[0] = -1.0f;
+        light.pos[1] = 2.0f;
+        light.pos[2] = -1.0f;
+        light.light_type = 1;
+        light.light_range = 8.0f;
+        light.light_intensity = 6.0f;
+        scene.entities.push_back(light);
+        std::fprintf(stderr, "[player] running native fluid preview scene\n");
     }
 
     void* host_view = nullptr;
+    if (!headless) {
+#if defined(PRIMAL_PLAYER_WINDOW) && !defined(PRIMAL_PLAYER_MAC_VULKAN)
+        if (platform == kPlatformVulkan) {
+            std::fprintf(stderr, "[player] Vulkan needs a desktop build configured with ENABLE_VULKAN=ON\n");
+            return 3;
+        }
+#endif
+        if (InitializeEngine(platform, debug_backend ? 1u : 0u) == 0) {
+            std::fprintf(stderr, "[player] InitializeEngine failed (cwd=%s)\n", dir.c_str());
+            return 3;
+        }
+
+        if (GetEngineRHIPlatform() != platform) {
+            std::fprintf(stderr, "[player] active RHI differs from the requested backend\n");
+            ShutdownEngine();
+            return 3;
+        }
+        std::fprintf(stderr, "[player] active RHI backend=%s\n", platform == kPlatformVulkan ? "vulkan" : "metal");
+
+        // ImportMeshAsync 依赖 JobSystem/AsyncResourceLoader（LoadMeshAsync 在
+        // JobSystem 未运行时直接拒绝请求）——编辑器在启动序列里调
+        // InitializeAssetSystem，宿主此前漏调导致所有 mesh 实体被拒（存量问题③）。
+        if (InitializeAssetSystem() == 0) {
+            std::fprintf(stderr, "[player] InitializeAssetSystem failed — mesh import unavailable\n");
+            return 3;
+        }
+
 #if defined(PRIMAL_PLAYER_WINDOW)
-    host_view = PlayerWindowCreate(static_cast<int>(width), static_cast<int>(height),
-                                   ("Primal Player — " + scene.scene_name).c_str(),
-                                   fixed_size ? 0 : 1);
-    if (!host_view) { std::fprintf(stderr, "[player] window create failed\n"); return 3; }
+        if (!offscreen) {
+            host_view = PlayerWindowCreate(static_cast<int>(width), static_cast<int>(height),
+                                           ("Primal Player — " + scene.scene_name).c_str(),
+                                           fixed_size ? 0 : 1);
+            if (!host_view) { std::fprintf(stderr, "[player] window create failed\n"); return 3; }
+        }
 #endif
 
-    SetPipelineViewportSize(width, height);
-    const std::uint64_t device = GetEngineDeviceHandle();
-    if (device == 0 || CreateStandardRenderPipeline(device) == 0) {
-        std::fprintf(stderr, "[player] CreateStandardRenderPipeline failed\n");
-        return 3;
+        SetPipelineViewportSize(width, height);
+        const std::uint64_t device = GetEngineDeviceHandle();
+        if (device == 0 || CreateStandardRenderPipeline(device) == 0) {
+            std::fprintf(stderr, "[player] CreateStandardRenderPipeline failed\n");
+            return 3;
+        }
+        PipelineSetEditorMode(editor_mode); // 0=runtime；1=编辑器路径（诊断对照用）
+#if defined(PRIMAL_SCAN_LIDAR)
+        PipelineApplyModePreset(0); // Lightweight preview until scan finalization.
+#else
+        PipelineApplyModePreset(render_mode);
+#endif
     }
-    PipelineSetEditorMode(editor_mode); // 0=runtime；1=编辑器路径（诊断对照用）
-    PipelineApplyModePreset(render_mode);
 
     ChosenCamera camera{};
     std::vector<std::uint64_t> mesh_entities;
     std::vector<std::uint64_t> script_handles;
     std::unordered_map<std::string, std::uint64_t> texture_cache;
-    if (InjectScene(scene, scene_path, texture_cache, camera, mesh_entities, script_handles) == 0 ||
-        camera.entity_id == kInvalidEntityId) {
-        std::fprintf(stderr, "[player] scene injection failed (no camera)\n");
+    const auto shutdown_scene = [&]() {
+        if (headless) {
+            for (const auto handle : script_handles) ScriptDestroyForEntity(handle);
+            for (const auto& emitter : g_pfx_emitters) PfxEmitterRemove(emitter.second);
+            GameplayClear();
+            NavigationClear();
+            for (const auto& joint : g_scene_joints) PhysicsJointRemove(joint.first);
+            for (const auto& e : scene.entities) {
+                if (e.engine_entity == kInvalidEntityId) continue;
+                if (e.has_character) PhysicsCharacterRemoveEntity(e.engine_entity);
+                if (e.has_rigidbody) RemoveEntityRigidBody(e.engine_entity);
+                if (e.has_collider) RemoveEntityCollider(e.engine_entity);
+                DestroyEntity(e.engine_entity);
+            }
+            PhysicsShutdown();
+            return;
+        }
+        FluidSessionStop();
+        DestroyStandardRenderPipeline();  // WaitIdle and release all borrowing descriptors first.
+        std::size_t owned = 0, released = 0;
+        for (const auto& entry : texture_cache) {
+            if (static_cast<std::uint32_t>(entry.second) == kInvalidEntityId) continue;
+            ++owned;
+            released += PipelineReleaseCookedTexture(entry.second);
+        }
+        if (scene.visual_budget.targetWorkUs || released != owned)
+            PRIMAL_LOG_STREAM(Info, "Player") << "[VisualBudget] owned_textures=" << owned
+                << " released_textures=" << released << std::endl;
+        texture_cache.clear();
+        for (const auto handle : script_handles) ScriptDestroyForEntity(handle);
+        ShutdownAssetSystem();
+        ShutdownEngine();
+#if defined(PRIMAL_PLAYER_WINDOW)
+        PlayerWindowDestroy();
+#endif
+    };
+    if (InjectScene(scene, scene_path, texture_cache, camera, mesh_entities, script_handles, headless) == 0 ||
+        (!headless && camera.entity_id == kInvalidEntityId)) {
+        std::fprintf(stderr, "[player] scene injection failed\n");
+        shutdown_scene();
         return 3;
     }
+    if (!fluid_case_path.empty() && !FluidSessionStartCase(fluid_case_path.c_str())) {
+        std::fprintf(stderr, "[player] fluid case failed to start: %s\n", fluid_case_path.c_str());
+        shutdown_scene();
+        return 3;
+    }
+    if (scene_path.empty() && !fluid_case_path.empty()) {
+        float minimum[3]{}, maximum[3]{};
+        const auto kind = FluidSessionGetPreviewBounds(minimum, maximum);
+        if (kind) {
+            if (!FluidSessionSetPreviewStudio(1)) {
+                std::fprintf(stderr, "[player] fluid preview lighting could not initialize\n");
+                shutdown_scene();
+                return 3;
+            }
+            const bool liquidBasin = kind == 1;
+            const float aspect = static_cast<float>(width) / height;
+            // Frame the whole burst once. A fixed ground reference makes lateral
+            // growth and the returning smoke at the rim visible throughout the shot.
+            const float heightMeters = liquidBasin ? maximum[1] - minimum[1] : 6.35f;
+            const float depthMeters = liquidBasin ? maximum[2] - minimum[2] : 3.5f;
+            const float subjectWidth = liquidBasin ? maximum[0] - minimum[0] : 4.8f;
+            const float frameHeight = std::max(heightMeters, subjectWidth / aspect);
+            const float distance = frameHeight * (liquidBasin ? 0.86f : 0.97f) +
+                depthMeters * (liquidBasin ? 0.38f : 0.18f);
+            camera.rot[0] = fluid_view_elevation.value_or(liquidBasin ? 0.35f : 0.07f);
+            camera.rot[1] = (liquidBasin ? 0.60f : 0.18f) + fluid_view_yaw_offset;
+            const float center[] = {(minimum[0] + maximum[0]) * 0.5f,
+                liquidBasin ? minimum[1] + heightMeters * 0.23f : heightMeters * 0.47f,
+                (minimum[2] + maximum[2]) * 0.5f};
+            const float offset[] = {-std::sin(camera.rot[1]) * std::cos(camera.rot[0]),
+                std::sin(camera.rot[0]), -std::cos(camera.rot[1]) * std::cos(camera.rot[0])};
+            for (int i = 0; i < 3; ++i) camera.pos[i] = center[i] + distance * offset[i];
+            const float scale[] = {1.f, 1.f, 1.f};
+            SetEntityTransform(camera.entity_id, camera.pos, camera.rot, scale);
+        }
+    }
+
+    // iOS M1（LiveScanRelighting）：捕获场景第一个点光源作为拖灯对象
+    //（InjectScene 已回填 engine_entity）。拖动增量在主循环里按相机基向量
+    // 投影到世界（见下方 windowed 输入块的 iOS 分支）。
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && !defined(PRIMAL_SCAN_LIDAR)
+    std::uint32_t drag_light_entity = kInvalidEntityId;
+    float drag_light_pos[3] = {0.f, 0.f, 0.f};
+    for (const auto& e : scene.entities) {
+        if (e.has_light && e.light_type == 1 /* Point */ &&
+            e.engine_entity != kInvalidEntityId) {
+            drag_light_entity = e.engine_entity;
+            GetEntityTransform(drag_light_entity, drag_light_pos, nullptr, nullptr);
+            std::fprintf(stderr, "[player] drag light entity=%u '%s' pos=(%.2f,%.2f,%.2f)\n",
+                         drag_light_entity, e.name.c_str(),
+                         drag_light_pos[0], drag_light_pos[1], drag_light_pos[2]);
+            break;
+        }
+    }
+#endif
     // 相机 slot：对选中的相机实体调一次 CreateCamera（fov 契约 degrees/180）。
     const std::uint32_t camera_id =
-        ::CreateCamera(camera.entity_id, camera.fov_deg / 180.f,
+        headless ? kInvalidEntityId : ::CreateCamera(camera.entity_id, camera.fov_deg / 180.f,
                        static_cast<float>(width) / static_cast<float>(height),
                        camera.near_z, camera.far_z);
-    if (camera_id == kInvalidEntityId) {  // 只认哨兵——slot 0 合法
+    if (!headless && camera_id == kInvalidEntityId) {  // 只认哨兵——slot 0 合法
         std::fprintf(stderr, "[player] CreateCamera failed\n");
         return 3;
     }
@@ -1652,13 +2272,15 @@ int main(int argc, char** argv)
     // audio S2：宿主播放回调（Lua audio.play → AudioPlay → 此处 → 平台）。
     // 路径走包内相对解析（与 script/audio 行同源）；分组混音在引擎侧完成。
     g_audio_scene_path = scene_path;
-    AudioSetHostPlay(reinterpret_cast<void*>(&PlayerHostAudioPlay));
+    const bool uses_scene_hierarchy = std::any_of(scene.entities.begin(), scene.entities.end(),
+        [](const RuntimeEntity& e) { return !e.transform_parent.empty(); });
+    AudioSetHostPlay(headless ? nullptr : reinterpret_cast<void*>(&PlayerHostAudioPlay));
 
     // audio S1（2026-10-14）：autoplay 音源注入后即播。解码层先过 WAV 头解析
     // （确定性元信息 + 坏文件早失败）；播放交平台（macOS AVAudioPlayer），
     // 无窗口平台只解码不发声（E2E/CI 路径仍可断言元信息）。
     for (const auto& e : scene.entities) {
-        if (e.audio_path.empty() || !e.audio_autoplay) continue;
+        if (headless || e.audio_path.empty() || !e.audio_autoplay) continue;
         const auto audio_abs = ResolveAssetPath(e.audio_path, scene_path);
         PlayerWavInfo info{};
         bool wav_parsed = false;
@@ -1674,6 +2296,7 @@ int main(int argc, char** argv)
             if (e.audio_spatial) {
                 // audio S2：空间声源（voice 登记供主循环求值）
                 AudioVoiceInfo info{};
+                info.entity = e.engine_entity;
                 info.x = e.pos[0]; info.y = e.pos[1]; info.z = e.pos[2];
                 info.volume = e.audio_volume;
                 info.group = e.audio_group;
@@ -1708,22 +2331,32 @@ int main(int argc, char** argv)
                          audio_abs.c_str(), e.audio_volume, e.audio_loop ? 1 : 0);
     }
 
-    const std::uint64_t target = CreateRenderTarget(width, height, kRtFormatRgba16F);
-    if (target == 0) { std::fprintf(stderr, "[player] CreateRenderTarget failed\n"); return 3; }
+    std::uint64_t target = headless ? 0 : CreateRenderTarget(width, height, kRtFormatRgba16F);
+    if (!headless && target == 0) { std::fprintf(stderr, "[player] CreateRenderTarget failed\n"); return 3; }
 
     std::uint32_t surface_id = kInvalidSurfaceId;
 #if defined(PRIMAL_PLAYER_WINDOW)
-    // 注意：CreateRenderSurface 返回向量索引，首个 surface 合法返回 0；
-    // 只有 host 为 null（无窗口路径）它才以 0 表示失败——用 host_view 区分。
-    surface_id = CreateRenderSurface(host_view, static_cast<std::int32_t>(width),
-                                     static_cast<std::int32_t>(height));
-    if (host_view == nullptr) {
-        std::fprintf(stderr, "[player] CreateRenderSurface unavailable (null host)\n");
-        return 3;
+    if (host_view) {
+#ifdef PRIMAL_PLAYER_MAC_VULKAN
+        if (platform == kPlatformVulkan) {
+            if (!PlayerVulkanSurfaceOpen(PlayerWindowNativeWindow(), width, height)) {
+                std::fprintf(stderr, "[player] Vulkan swapchain initialization failed\n");
+                DestroyRenderTarget(target);
+                shutdown_scene();
+                return 3;
+            }
+        } else
+#endif
+        {
+            surface_id = CreateRenderSurface(host_view, static_cast<std::int32_t>(width),
+                                              static_cast<std::int32_t>(height));
+        }
     }
 #endif
 
-    std::fprintf(stderr,
+    if (headless)
+        std::fprintf(stderr, "[player] headless scene '%s', fixed logic 60 Hz\n", scene.scene_name.c_str());
+    else std::fprintf(stderr,
                  "[player] running '%s' (%u entities, %ux%u, mode %u, pipeline %s) — "
                  "WASD/QE 移动 · 拖拽/方向键视角 · 滚轮调速 · Shift 加速 · Esc 退出\n",
                  scene.scene_name.c_str(), static_cast<unsigned>(scene.entities.size()),
@@ -1732,28 +2365,15 @@ int main(int argc, char** argv)
     // 主循环：事件泵 + 渲染都在主线程（编辑器 DispatcherTimer 同款约束，
     // 规避 PipelineRenderFrame 内部互斥锁的双线程崩溃）。无窗口平台跑固定
     // 帧数即退（CI/冒烟用）。
-    const bool windowed = surface_id != kInvalidSurfaceId;
+    const bool windowed = host_view != nullptr;
     int remaining_frames = windowed ? -1 : 120;
 
-    // 飞行相机（P3 相机桥）：从选中相机的初始 transform 播种，每帧积分
-    // 输入后回写 SetEntityTransform。yaw=0 朝 +Z（默认机位约定）；欧拉
-    // 写回 (pitch, yaw, 0)。单位勘误（2026-10-11）：SetEntityTransform 的
-    // 旋转全链按弧度消费（simd_quaternion 吃 rad，编辑器推送无转换），
-    // 灵敏度/钳位/步进全部按弧度。无窗口路径输入恒零，相机保持静止。
-    struct FlyCamera {
-        float pos[3]{0.f, 0.f, 0.f};
-        float yaw = 0.f;   // 弧度
-        float pitch = 0.f; // 弧度
-        float speed = 4.f; // 单位/秒
-        double last_seconds = 0.0;
-        bool seeded = false;
-    } fly;
-    fly.pos[0] = camera.pos[0]; fly.pos[1] = camera.pos[1]; fly.pos[2] = camera.pos[2];
+#if defined(PRIMAL_PLAYER_WINDOW)
+    FlyCameraControls fly;
     fly.yaw = camera.rot[1];
-    fly.pitch = camera.rot[0];
+#endif
 
-    // 帧计时（PipelineTick 的 dt 源）。
-    auto last_frame_time = std::chrono::steady_clock::now();
+    bool run_failed = false;
 
     // ---- input-camera S1：动作映射（键位→语义动作名）----
     // 行式文件 `# primal-input-bindings v1` + `action <名> <键> [<键>…]`；
@@ -1851,121 +2471,174 @@ int main(int argc, char** argv)
         }
     }
 
-    int seq_frame = 0;   // sequence S1：渲染帧驱动的序列时间轴
+    int previous_seq_frame = -1;
+#if defined(PRIMAL_IOS)
+    const char* capture_env = std::getenv("PRIMAL_IOS_CAPTURE_FRAME");
+    const long capture_frame = capture_env ? std::atol(capture_env) : 0;
+#endif
+    primal::player::VisualWorkBudget visualBudget(scene.visual_budget);
+    std::uint64_t previousWorkUs = 0;
     long frame_counter = 0;
+    const char* fluid_timing = std::getenv("PRIMAL_FLUID_FRAME_TIMING");
+    const bool measure_fluid_frames = fluid_timing && std::strcmp(fluid_timing, "1") == 0;
 
-    while (true) {
+    using Clock = std::chrono::steady_clock;
+    using Nanoseconds = std::chrono::nanoseconds;
+    const bool measureVisualWork = !headless && scene.visual_budget.targetWorkUs;
+    const auto budgetStamp = [&] { return measureVisualWork ? Clock::now() : Clock::time_point{}; };
+    const auto micros = [](Clock::duration duration) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+    };
+    struct {
+        long frame{};
+        Clock::duration total{};
+        std::int64_t logicUs{}, materialUs{}, renderUs{};
+        std::uint32_t materialBatches{}, omittedSprites{};
+        std::size_t deferredBatches{};
+    } slowestFrame;
+    using LogicClock = primal::simulation::RuntimeClock;
+    LogicClock logic_clock;
+    PlayerDrawableTimeout drawable_timeout;
+    std::uint64_t committed_steps = 0;
+#if defined(PRIMAL_PLAYER_WINDOW)
+    const bool has_content_ui = windowed && !scene.ui_catalog.empty();
+    if (has_content_ui && !PlayerContentUIOpen(host_view, ResolveAssetPath(scene.ui_catalog,scene_path).c_str())) {
+        std::fprintf(stderr, "[player] invalid or missing UI catalog: %s\n", scene.ui_catalog.c_str());
+        run_failed = true;
+    }
+#endif
+    auto last_frame_time = Clock::now();
+    auto next_presentation = last_frame_time;
+    auto next_rates_poll = last_frame_time;
+    std::array<float, 2> applied_rates{-1.0f, -1.0f};
+    bool rate_read_failed = false;
+#if defined(PRIMAL_PLAYER_WINDOW)
+    std::uint64_t observed_activity = 0;
+#endif
+    const auto render_period = render_hz ? Nanoseconds(1'000'000'000 / render_hz) : Nanoseconds::zero();
+    while (!run_failed) {
+        if (render_hz) {
+            next_presentation += render_period;
+            const auto now = Clock::now();
+            if (now < next_presentation) std::this_thread::sleep_until(next_presentation);
+            else if (now - next_presentation >= render_period) next_presentation = now;
+        }
+        auto workStart = budgetStamp(); // Exclude the intentional render-rate sleep.
 #if defined(PRIMAL_PLAYER_WINDOW)
         if (windowed && !PlayerWindowPump()) break;
+        if (windowed) {
+            const auto activity = PlayerWindowActivity();
+            if (activity != observed_activity) {
+                observed_activity = activity;
+                for (const auto& binding : actions.bindings) ScriptSetInputState(binding.first.c_str(), 0u);
+                last_frame_time = next_presentation = Clock::now();
+                workStart = last_frame_time; // The event pump may have blocked during suspension.
+                drawable_timeout.Expired(false, last_frame_time);
+                std::fprintf(stderr, "[player] activity=%s logic_step=%llu generation=%llu\n",
+                             PlayerActivity::Suspended(activity) ? "suspended" : "active",
+                             static_cast<unsigned long long>(committed_steps),
+                             static_cast<unsigned long long>(activity >> 1));
+            }
+            // Desktop dryrun is an explicit deterministic rendering replay, including unattended runs.
+#if TARGET_OS_IPHONE
+            const bool pauseOnFocusLoss = true;
+#else
+            const bool pauseOnFocusLoss = dryrun_frames == 0;
+#endif
+            if (pauseOnFocusLoss && PlayerActivity::Suspended(activity)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
+                continue;
+            }
+        }
+        PlayerInputState input{};
+        if (windowed) PlayerWindowPollInput(&input);
 #endif
 
-        // 宿主帧 tick（scripting S1）：script → physics → pfx → bindings
-        // （EngineDLL 顺序契约），渲染前驱动。dt 钳 0.1s 防切后台回来跳变。
-        {
-            const auto frame_now = std::chrono::steady_clock::now();
-            float dt = std::chrono::duration<float>(frame_now - last_frame_time).count();
-            last_frame_time = frame_now;
-            if (dt < 0.f) dt = 0.f;
-            if (dt > 0.1f) dt = 0.1f;
-            if (dryrun_frames > 0) dt = 1.f / 60.f;   // gameplay S2：固定步长=确定性回放
-            PipelineTick(dt);
+        const auto frame_now = Clock::now();
+        const auto elapsed = std::chrono::duration_cast<Nanoseconds>(frame_now - last_frame_time);
+        last_frame_time = frame_now;
+        // Recorded dryrun inputs advance one committed step per requested frame.
+        const auto due_steps = (headless || dryrun_frames > 0) ? 1u : logic_clock.Advance(elapsed);
+        auto step_count = due_steps;
+        if (logic_limit)
+            step_count = static_cast<unsigned>((std::min<std::uint64_t>)(step_count, logic_limit - committed_steps));
+        const auto steps_before = committed_steps;
+        if (step_count && !fluid_rates_file.empty() && frame_now >= next_rates_poll) {
+            const bool ok = ApplyWorkbenchFluidRates(fluid_rates_file, applied_rates);
+            if (!ok && !rate_read_failed)
+                std::fprintf(stderr, "[player] invalid or unavailable live fluid rates; keeping current rates\n");
+            rate_read_failed = !ok;
+            next_rates_poll = frame_now + std::chrono::milliseconds(100);
+        }
+        for (unsigned index = 0; index < step_count; ++index) {
+#if defined(PRIMAL_PLAYER_WINDOW)
+            if (windowed) {
+                unsigned keys = input.keys;
+#if !TARGET_OS_IPHONE
+                const auto later_steps = due_steps - index - 1;
+                const auto boundary = std::chrono::duration_cast<Nanoseconds>(frame_now.time_since_epoch())
+                    - logic_clock.Remainder() - Nanoseconds(1'000'000'000LL * later_steps / LogicClock::Frequency);
+                keys = PlayerWindowKeysAtTime(boundary.count());
+#endif
+                for (const auto& [name, mask] : actions.bindings)
+                    ScriptSetInputState(name.c_str(), (keys & mask) ? 1u : 0u);
+            }
+#endif
+            PipelineTick(static_cast<float>(LogicClock::StepSeconds));
+            if (!fluid_case_path.empty() && !FluidSessionAdvanceLogic(LogicClock::StepSeconds)) {
+                std::fprintf(stderr, "[player] native fluid session advance failed\n");
+                run_failed = true;
+                break;
+            }
+            ApplySequenceStep(scene, committed_steps, previous_seq_frame);
+            ++committed_steps;
+#if defined(PRIMAL_PLAYER_WINDOW)
+            if (has_content_ui) PlayerContentUIStep(committed_steps);
+#endif
+            if (fluid_trace.is_open()) {
+                FluidClockSample sample{};
+                if (!FluidSessionReadClockSample(&sample)) {
+                    std::fprintf(stderr, "[player] cannot sample fluid state after committed step\n");
+                    run_failed = true;
+                    break;
+                }
+                fluid_trace << committed_steps << ',' << sample.seconds << ',' << sample.count << ',' << sample.state_hash;
+                for (float value : sample.position) fluid_trace << ',' << value;
+                for (float value : sample.velocity) fluid_trace << ',' << value;
+                fluid_trace << '\n';
+            }
+        }
+        if (run_failed) break;
+        if (headless) {
+            if (committed_steps >= logic_limit) break;
+            continue;
+        }
+        const auto logicEnd = budgetStamp();
+        if (step_count && !fluid_case_path.empty() && !FluidSessionPublish()) {
+            std::fprintf(stderr, "[player] native fluid session publication failed\n");
+            run_failed = true;
+            break;
         }
 
-        // sequence S1（2026-10-15）：序列帧推进（每渲染帧 +1，到 duration-1
-        // 后 clamp 保持末帧）+ 求值应用。求值语义与编辑器 SequenceEvaluator
-        // 逐位一致（clamp/linear/constant）；在 PipelineTick 之后、渲染之前，
-        // 序列驱动的实体不应再挂 navagent/dynamic rigidbody（单写者纪律）。
-        if (!scene.sequence.empty()) {
-            const int seq_f = seq_frame;
-            // sequence S2：事件恰一次派发——(prev, cur] 帧区间事件发一次并打印；
-            // 推进即播放（Player 无 seek——编辑器 seek 语义在调度器 C# 侧已锁）
-            if (!scene.sequence.events.empty() && seq_frame > 0) {
-                for (const auto& ev : scene.sequence.events) {
-                    if (ev.frame > seq_frame - 1 && ev.frame <= seq_frame)
-                        std::printf("seq event %s@%d\n", ev.name.c_str(), ev.frame);
-                }
-            }
-            const auto eval_scalar = [seq_f](const std::vector<RuntimeSeqKey>& keys) -> float {
-                if (keys.empty()) return 0.f;
-                std::size_t lo = 0;
-                while (lo + 1 < keys.size() && keys[lo + 1].frame <= seq_f) ++lo;
-                const RuntimeSeqKey& left = keys[lo];
-                if (lo == keys.size() - 1 || seq_f < keys[0].frame || left.interp == 1)
-                    return left.value;
-                const RuntimeSeqKey& right = keys[lo + 1];
-                if (right.frame == left.frame) return left.value;
-                const float t = static_cast<float>(seq_f - left.frame)
-                              / static_cast<float>(right.frame - left.frame);
-                return left.value + (right.value - left.value) * t;
-            };
-            for (std::size_t i = 0; i < scene.sequence.props.size(); ++i) {
-                const auto& t = scene.sequence.props[i];
-                if (i >= g_seq_prop_entity.size()
-                    || g_seq_prop_entity[i] == 0xFFFFFFFFu || t.keys.empty()) continue;
-                const float v = eval_scalar(t.keys);
-                if (t.component == "light" && t.property == "intensity")
-                    SetEntityLightIntensity(g_seq_prop_entity[i], v);
-            }
-            const auto eval_pos9 = [&scene](std::size_t i, int f, float (&out9)[9]) {
-                const auto& keys = scene.sequence.positions[i].keys;
-                std::size_t lo = 0;
-                while (lo + 1 < keys.size() && keys[lo + 1].frame <= f) ++lo;
-                const RuntimeSeqPosKey& left = keys[lo];
-                for (int k = 0; k < 9; ++k) out9[k] = left.v[k];
-                if (lo + 1 < keys.size() && f >= keys[0].frame && left.interp == 0
-                    && keys[lo + 1].frame > left.frame) {
-                    const RuntimeSeqPosKey& right = keys[lo + 1];
-                    const float tt = static_cast<float>(f - left.frame)
-                                   / static_cast<float>(right.frame - left.frame);
-                    for (int k = 0; k < 9; ++k)
-                        out9[k] = left.v[k] + (right.v[k] - left.v[k]) * tt;
-                }
-            };
-            for (std::size_t i = 0; i < scene.sequence.positions.size(); ++i) {
-                const auto& t = scene.sequence.positions[i];
-                if (i >= g_seq_pos_entity.size()
-                    || g_seq_pos_entity[i] == 0xFFFFFFFFu || t.keys.empty()) continue;
-                float out9[9];
-                eval_pos9(i, seq_f, out9);
-                SetEntityTransform(g_seq_pos_entity[i], &out9[0], &out9[3], &out9[6]);
-            }
-            if (seq_f % 15 == 0) {
-                std::string sample;
-                for (std::size_t i = 0; i < scene.sequence.props.size(); ++i) {
-                    const auto& t = scene.sequence.props[i];
-                    if (i >= g_seq_prop_entity.size()
-                        || g_seq_prop_entity[i] == 0xFFFFFFFFu || t.keys.empty()) continue;
-                    sample += " " + t.component + "." + t.property + "="
-                            + std::to_string(eval_scalar(t.keys));
-                }
-                for (std::size_t i = 0; i < scene.sequence.positions.size(); ++i) {
-                    const auto& t = scene.sequence.positions[i];
-                    if (i >= g_seq_pos_entity.size()
-                        || g_seq_pos_entity[i] == 0xFFFFFFFFu || t.keys.empty()) continue;
-                    // 采样插值后的 y（E2E 断言位移用——与实际写入实体的值同源）
-                    float out9[9];
-                    eval_pos9(i, seq_f, out9);
-                    sample += " pos.y=" + std::to_string(out9[1]);
-                }
-                std::printf("seq f=%d%s\n", seq_f, sample.c_str());
-            }
-            if (seq_frame < (std::max)(1, scene.sequence.duration) - 1) ++seq_frame;
-        }
-
-        // audio S2：空间声源每帧求值（监听者=主相机实体位姿；S2 无自由yaw
-        // ——相机朝向由 fly 相机控制，yaw 用 0 近似正前方 +Z；声像仍随水平
-        // 方位变化）。voice volume = 分组级联 × 空间衰减；pan = 立体声像。
-        // R16-B：voice 更新桥（PlayerAudioUpdateVoice）与声源登记同源——
-        // 都只在 Apple 窗口路径存在；非窗口平台 g_audio_voices_info 恒空，
-        // 整块门控与原空容器短路语义一致（零行为差异，链接面清零）。
+        // Hierarchical scenes use the current world source/listener poses. Earlier
+        // packages retain their authored positions and the historical +Z listener.
 #if defined(PRIMAL_PLAYER_WINDOW)
         if (!g_audio_voices_info.empty()) {
-            float listener_pos[3] = { g_camera_pos[0], g_camera_pos[1], g_camera_pos[2] };
+            float listener_pos[3] = {camera.pos[0], camera.pos[1], camera.pos[2]};
+            float listener_yaw_degrees = 0.f;
+            if (uses_scene_hierarchy) {
+                GetEntityTransform(camera.entity_id, listener_pos, nullptr, nullptr);
+                float forward[3]{};
+                if (GetEntityOrientation(camera.entity_id, forward))
+                    listener_yaw_degrees = -std::atan2(forward[0], forward[2]) * (180.f / 3.14159265f);
+            }
             const float params5[5] = { 1.f, 1.f, 500.f, 1.f, 0.f };
             for (auto& v : g_audio_voices_info) {
                 float src[3] = { v.x, v.y, v.z };
+                if (uses_scene_hierarchy && v.entity != kInvalidEntityId)
+                    GetEntityTransform(v.entity, src, nullptr, nullptr);
                 float gain = 0.f, pan = 0.f;
-                if (AudioComputeSpatial(listener_pos, 0.f, src, params5, &gain, &pan)) {
+                if (AudioComputeSpatial(listener_pos, listener_yaw_degrees, src, params5, &gain, &pan)) {
                     float mixed = 0.f;
                     if (v.group.empty()) mixed = gain * v.volume;
                     else if (!AudioResolveGain(v.group.c_str(), gain * v.volume, &mixed))
@@ -2001,66 +2674,199 @@ int main(int argc, char** argv)
 
 #if defined(PRIMAL_PLAYER_WINDOW)
         if (windowed) {
-            PlayerInputState input{};
-            PlayerWindowPollInput(&input);
-            const auto now_ns = std::chrono::steady_clock::now().time_since_epoch();
-            const double seconds = std::chrono::duration<double>(now_ns).count();
-            if (!fly.seeded) { fly.last_seconds = seconds; fly.seeded = true; }
-            const float dt = static_cast<float>(
-                seconds - fly.last_seconds < 0.1 ? seconds - fly.last_seconds : 0.1);
-            fly.last_seconds = seconds;
+            const auto axis = [&](const char* positive, const char* negative) {
+                return int(actions.is_down(positive, input.keys)) - int(actions.is_down(negative, input.keys));
+            };
+            const float view_dt = (std::min)(0.1f, std::chrono::duration<float>(elapsed).count());
+            fly.Apply(camera.entity_id, input, view_dt, axis("MoveForward", "MoveBack"),
+                      axis("MoveRight", "MoveLeft"), axis("MoveUp", "MoveDown"),
+                      actions.is_down("Fast", input.keys));
 
-            // input-camera S1：动作状态每帧推送引擎（Lua input.is_down 读）。
-            // 键位→动作由映射表翻译——重绑定对脚本透明。
-            for (const auto& [name, mask] : actions.bindings)
-                ScriptSetInputState(name.c_str(), (input.keys & mask) ? 1u : 0u);
-
-            // 视角：拖拽（点→弧度，≈0.15°/px 手感）+ 方向键步进；pitch 钳 ±89°。
-            constexpr float kLookSensitivity = 0.15f * 3.14159265f / 180.f;
-            constexpr float kArrowStepRad = 2.f * 3.14159265f / 180.f;
-            constexpr float kPitchClamp = 89.f * 3.14159265f / 180.f;
-            fly.yaw += input.look_dx * kLookSensitivity;
-            fly.pitch += input.look_dy * kLookSensitivity;
-            if (input.keys & kPlayerKeyLeftArrow) fly.yaw -= kArrowStepRad;
-            if (input.keys & kPlayerKeyRightArrow) fly.yaw += kArrowStepRad;
-            if (input.keys & kPlayerKeyUpArrow) fly.pitch -= kArrowStepRad;
-            if (input.keys & kPlayerKeyDownArrow) fly.pitch += kArrowStepRad;
-            if (fly.pitch > kPitchClamp) fly.pitch = kPitchClamp;
-            if (fly.pitch < -kPitchClamp) fly.pitch = -kPitchClamp;
-
-            // 速度：滚轮指数调节，Fast 动作 ×3（默认 Shift，可重绑定）。
-            if (input.scroll_dy != 0.f) {
-                const float scaled = fly.speed * std::exp(-input.scroll_dy * 0.05f);
-                fly.speed = scaled < 0.5f ? 0.5f : (scaled > 50.f ? 50.f : scaled);
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+            PlayerIOSApplyRenderPipelineRequest();
+            const auto viewport = PlayerIOSViewportPixels();
+            const auto nextWidth = static_cast<std::uint32_t>(viewport >> 32);
+            const auto nextHeight = static_cast<std::uint32_t>(viewport);
+            if (nextWidth && nextHeight && (nextWidth != width || nextHeight != height)) {
+                FlushGPU();
+                auto resized = CreateRenderTarget(nextWidth, nextHeight, kRtFormatRgba16F);
+                if (resized) {
+                    DestroyRenderTarget(target);
+                    target = resized;
+                    width = nextWidth;
+                    height = nextHeight;
+                    ResizeRenderSurface(surface_id, width, height);
+                    SetPipelineViewportSize(width, height);
+                    PlayerIOSSetCameraProjection(camera_id, float(width)/height, nullptr, 0.f);
+                }
             }
-            const float speed =
-                fly.speed * (actions.is_down("Fast", input.keys) ? 3.f : 1.f);
+#if defined(PRIMAL_SCAN_LIDAR)
+            if (primal::scan::ApplyScanMeshes(mesh_entities)) {
+                // The bundled desk and its lights serve only the pre-scan preview.
+                for (const auto& e : scene.entities)
+                    if (e.has_light && e.engine_entity != kInvalidEntityId) RemoveEntityLight(e.engine_entity);
+                PipelineApplyModePreset(render_mode);
+                // Captured photo colors already include room lighting. Keep the
+                // preview sun a gentle fill after the demo lights are removed.
+                PipelineSetFallbackDirectionalRadiance(.65f,.65f,.65f);
+                const auto environment = std::filesystem::path(dir) / "ScanStudio.hdr";
+                if (PipelineSetEnvironmentMap(environment.c_str())) PipelineSetSkyboxEnabled(1);
+                else std::fprintf(stderr, "[scan] Could not load studio HDR: %s\n", environment.c_str());
+                PlayerIOSScanFinished(true);
+            }
+#else
+            // iOS M1 拖灯：单指拖动 → 点光源在相机屏幕平面移动（固定操作
+            // 深度，fov 定像素→世界换算；竖直分量直接世界 Y，与飞行相机的
+            // yaw-only 水平基向量一致）。拖动中每帧回写 SetEntityTransform，
+            // 松手保留位置——验收项「边扫边打灯」的宿主侧实现。
+            if (drag_light_entity != kInvalidEntityId) {
+                float ldx = 0.f, ldy = 0.f;
+                int lactive = 0;
+                PlayerIOSPollLightDrag(&ldx, &ldy, &lactive);
+                if (lactive && (ldx != 0.f || ldy != 0.f)) {
+                    GetEntityTransform(drag_light_entity, drag_light_pos, nullptr, nullptr);
+                    const float op_depth = 3.0f; // 相机前方操作深度（米）
+                    const float rx = std::cos(fly.yaw), rz = -std::sin(fly.yaw);
+                    const float fov_rad = camera.fov_deg / 180.f * 3.14159265f;
+                    const float world_per_px =
+                        (2.f * op_depth * std::tan(fov_rad * 0.5f)) /
+                        static_cast<float>(height > 0 ? height : 720u);
+                    drag_light_pos[0] += rx * (ldx * world_per_px);
+                    drag_light_pos[2] += rz * (ldx * world_per_px);
+                    drag_light_pos[1] -= ldy * world_per_px; // 屏幕 y 向下为正
+                    SetEntityTransform(drag_light_entity, drag_light_pos, nullptr, nullptr);
+                    // 诊断：每 30 次拖动事件打一条（确认事件到达+位置推进）。
+                    static int drag_log_count = 0;
+                    if ((++drag_log_count % 30) == 1) {
+                        std::fprintf(stderr,
+                                     "[player] drag light #%d pos=(%.2f,%.2f,%.2f) dx=%.0f dy=%.0f\n",
+                                     drag_log_count, drag_light_pos[0], drag_light_pos[1],
+                                     drag_light_pos[2], ldx, ldy);
+                    }
+                }
+            }
 
-            // 相机系移动：forward=(sin yaw, 0, cos yaw)，right=(cos yaw, 0, -sin yaw)。
-            // 动作名驱动（MoveForward 等）——默认表与历史 WASD/QE 等价。
-            const float fx = std::sin(fly.yaw), fz = std::cos(fly.yaw);
-            const float rx = std::cos(fly.yaw), rz = -std::sin(fly.yaw);
-            if (actions.is_down("MoveForward", input.keys)) { fly.pos[0] += fx * speed * dt; fly.pos[2] += fz * speed * dt; }
-            if (actions.is_down("MoveBack", input.keys))    { fly.pos[0] -= fx * speed * dt; fly.pos[2] -= fz * speed * dt; }
-            if (actions.is_down("MoveRight", input.keys))   { fly.pos[0] += rx * speed * dt; fly.pos[2] += rz * speed * dt; }
-            if (actions.is_down("MoveLeft", input.keys))    { fly.pos[0] -= rx * speed * dt; fly.pos[2] -= rz * speed * dt; }
-            if (actions.is_down("MoveUp", input.keys)) fly.pos[1] += speed * dt;
-            if (actions.is_down("MoveDown", input.keys)) fly.pos[1] -= speed * dt;
-
-            const float rot[3] = { fly.pitch, fly.yaw, 0.f };
-            const float scl[3] = { 1.f, 1.f, 1.f };
-            SetEntityTransform(camera.entity_id, fly.pos, rot, scl);
+#endif // PRIMAL_SCAN_LIDAR
+#if defined(PRIMAL_SCAN_TRACKING)
+            // M3 追踪：消费 ARKit 相机位姿汇 → 相机实体 SetEntityTransform。
+            // ARKit 世界 = 米制 Y-up 右手，欧拉角弧度，与引擎场景同约定
+            // （基变换细化留 M3 后续；初始方位差由首次扫描对齐吸收）。
+            if (primal::scan::TrackingPoseAvailable()) {
+                primal::scan::CameraPose tp{};
+                if (primal::scan::TryConsumeTrackingPose(&tp)) {
+                    const float tpos[3] = { tp.px, tp.py, tp.pz };
+                    const float trot[3] = { tp.pitch, tp.yaw, tp.roll };
+                    const float tscl[3] = { 1.f, 1.f, 1.f };
+                    SetEntityTransform(camera.entity_id, tpos, trot, tscl);
+                    if (tp.verticalFov > 0.f)
+                        PlayerIOSSetCameraProjection(camera_id, float(width)/height, tp.up, tp.verticalFov);
+                }
+            }
+            #endif // PRIMAL_SCAN_TRACKING
+#endif // TARGET_OS_IPHONE 拖灯/追踪块
         }
+#endif // PRIMAL_PLAYER_WINDOW
+#if defined(PRIMAL_IOS)
+        const bool capturing = capture_frame == rendered_frames + 1 && PlayerIOSBeginMetalCapture();
 #endif
-        if (PipelineRenderFrame(target, camera_id, surface_id) == 0) {
-            std::fprintf(stderr, "[player] PipelineRenderFrame failed\n");
+        const bool previouslyPressured = visualBudget.Pressured();
+        const auto pendingBefore = scene.pending_materials.size();
+        const auto materialCount = visualBudget.MaterialAllowance(pendingBefore);
+        std::uint32_t assignedMaterials = 0;
+        Clock::duration materialWork{};
+        if (scene.visual_budget.targetWorkUs) {
+            visualBudget.BeginFrame(pendingBefore, previousWorkUs);
+            PipelineSetCosmeticSpriteLimit(visualBudget.SpriteLimit());
+            if (materialCount) {
+                const auto materialStart = Clock::now();
+                std::vector<std::uint32_t> owners;
+                owners.reserve(materialCount);
+                std::vector<std::uint64_t> textures;
+                textures.reserve(materialCount * kMaxTextureSlots);
+                // Snapshot the allowance before requeueing. A failed material
+                // gets at most one attempt per frame and cannot block its peers.
+                for (std::size_t i = 0; i < materialCount; ++i) {
+                    const auto index = scene.pending_materials.front();
+                    scene.pending_materials.pop_front();
+                    auto& e = scene.entities[index];
+                    std::array<std::uint64_t, kMaxTextureSlots> ids{};
+                    bool complete = false;
+                    ReadMaterialTextures(e, scene_path, texture_cache, ids, &complete);
+                    ++e.materialAttempts;
+                    if (!complete && e.materialAttempts < 3) {
+                        scene.pending_materials.push_back(index);
+                        continue;
+                    }
+                    if (!complete)
+                        PRIMAL_LOG_STREAM(Warn, "Player") << "[VisualBudget] fallback entity=" << e.engine_entity
+                            << " after " << e.materialAttempts << " attempts" << std::endl;
+                    owners.push_back(e.engine_entity);
+                    textures.insert(textures.end(), ids.begin(), ids.end());
+                }
+                if (!owners.empty()) {
+                    assignedMaterials = PipelineAssignMeshTextureBatch(owners.data(), textures.data(),
+                                                                         static_cast<std::uint32_t>(owners.size()));
+                    if (assignedMaterials != owners.size()) {
+                        PRIMAL_LOG_STREAM(Error, "Player") << "Could not bind deferred material for entity "
+                            << owners[assignedMaterials] << std::endl;
+                        run_failed = true;
+                    }
+                }
+                materialWork = Clock::now() - materialStart;
+            }
+            if (run_failed) break;
+        }
+        const auto renderStart = budgetStamp();
+        const bool rendered = PipelineRenderFrame(target, camera_id, surface_id) != 0;
+        int blit_ok = -1;
+        if (rendered && windowed) {
+#ifdef PRIMAL_PLAYER_MAC_VULKAN
+            if (platform == kPlatformVulkan) blit_ok = int(PlayerVulkanSurfacePresent(target));
+            else
+#endif
+                blit_ok = int(BlitRenderTargetToSurface(target, surface_id));
+        }
+#if defined(PRIMAL_IOS)
+        if (capturing) PlayerIOSEndMetalCapture();
+#endif
+        const auto renderEnd = budgetStamp();
+        if (measureVisualWork) {
+            previousWorkUs = static_cast<std::uint64_t>(micros(renderEnd - frame_now));
+            if (pendingBefore || previouslyPressured != visualBudget.Pressured() || rendered_frames % 60 == 0)
+                PRIMAL_LOG_STREAM(Info, "Player") << "[VisualBudget] frame=" << rendered_frames + 1
+                    << " pressure=" << int(visualBudget.Pressured()) << " work_us=" << previousWorkUs
+                    << " material_batches=" << assignedMaterials << " queued=" << scene.pending_materials.size()
+                    << " sprite_limit=" << visualBudget.SpriteLimit()
+                    << " sprites_omitted=" << PipelineOmittedCosmeticSprites() << std::endl;
+        }
+        if (clock_trace.is_open()) {
+            clock_trace << rendered_frames + 1 << ',' << elapsed.count() << ','
+                        << (step_count ? steps_before + 1 : 0) << ',' << step_count << ','
+                        << committed_steps << ',' << int(rendered) << ',' << blit_ok << ','
+                        << logic_clock.DroppedSteps() << '\n';
+        }
+        const bool drawable_timed_out = drawable_timeout.Expired(blit_ok == 0, Clock::now());
+        if (!rendered || (blit_ok == 0 && (logic_limit || platform == kPlatformVulkan || drawable_timed_out))) {
+            std::fprintf(stderr, "[player] rendering failed (render=%d blit=%d)\n", int(rendered), blit_ok);
+            run_failed = true;
             break;
         }
-        if (windowed)
-            BlitRenderTargetToSurface(target, surface_id);
+#if defined(PRIMAL_SCAN_LIDAR)
+        if (windowed) PlayerIOSPresentLightMarkers(camera_id);
+#endif
         ++rendered_frames;
+        if (measure_fluid_frames) {
+            FlushGPU();
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - frame_now).count();
+            std::fprintf(stderr, "[FluidFrameTiming] frame=%ld completedMs=%.4f\n",
+                         rendered_frames, elapsed_ms);
+        }
 
         if (record.enabled && ((rendered_frames - 1) % record.stride) == 0) {
+            // PNG readback submits on a separate transfer queue. Finish the
+            // producer's graphics submission before copying this exact frame.
+            if (!measure_fluid_frames) FlushGPU();
             const auto capture_start = std::chrono::steady_clock::now();
             char frame_name[32];
             std::snprintf(frame_name, sizeof(frame_name), "frame_%04d.png",
@@ -2102,23 +2908,60 @@ int main(int argc, char** argv)
             if (record.max_frames > 0 && captured_frames >= record.max_frames) {
                 std::fprintf(stderr, "[player] record complete: %ld frames → %s\n",
                              captured_frames, record.directory.c_str());
-                break;
             }
         }
 
-        if (!windowed && --remaining_frames <= 0) break;
+        if (measureVisualWork) {
+            const auto total = Clock::now() - workStart;
+            if (!slowestFrame.frame || total > slowestFrame.total) {
+                slowestFrame = {rendered_frames, total, micros(logicEnd - frame_now), micros(materialWork),
+                                micros(renderEnd - renderStart), assignedMaterials, PipelineOmittedCosmeticSprites(),
+                                scene.pending_materials.size()};
+            }
+        }
+        if (record.enabled && record.max_frames > 0 && captured_frames >= record.max_frames) break;
+        if (logic_limit && committed_steps >= logic_limit) break;
+        if (!logic_limit && dryrun_frames <= 0 && !windowed && --remaining_frames <= 0) break;
         if (dryrun_frames > 0 && rendered_frames >= dryrun_frames) {
             std::fprintf(stderr, "[player] dryrun complete: %ld frames\n", rendered_frames);
             break;
         }
     }
 
+    if (slowestFrame.frame) {
+        const auto totalUs = micros(slowestFrame.total);
+        const auto hostUs = totalUs - slowestFrame.logicUs - slowestFrame.materialUs - slowestFrame.renderUs;
+        PRIMAL_LOG_STREAM(Info, "Player") << "[VisualBudget] slowest_frame=" << slowestFrame.frame
+            << " cpu_work_us=" << totalUs << " logic_us=" << slowestFrame.logicUs
+            << " material_us=" << slowestFrame.materialUs << " render_present_us=" << slowestFrame.renderUs
+            << " host_us=" << hostUs << " material_batches=" << slowestFrame.materialBatches
+            << " deferred_batches=" << slowestFrame.deferredBatches << " sprites_omitted=" << slowestFrame.omittedSprites
+            << std::endl;
+    }
+#if defined(PRIMAL_PLAYER_WINDOW)
+    if (has_content_ui) PlayerContentUIClose();
+#endif
+    if (logic_limit && committed_steps != logic_limit) {
+        std::fprintf(stderr, "[player] stopped before requested logic step\n");
+        run_failed = true;
+    }
+    for (auto* trace : {&fluid_trace, &clock_trace}) {
+        if (trace->is_open()) {
+            trace->close();
+            if (trace->fail()) {
+                std::fprintf(stderr, "[player] clock trace write failed\n");
+                run_failed = true;
+            }
+        }
+    }
+
     // gameplay S2：trace CSV（确定性回放比对口径：index/frame/kind/detail——
     // detail 已含 entity=<稳定名>，不含数值 id）。
-    if (dryrun_frames > 0 && !trace_out_path.empty()) {
+    if ((headless || dryrun_frames > 0) && !trace_out_path.empty()) {
         FILE* tf = std::fopen(trace_out_path.c_str(), "w");
         if (!tf) {
             std::fprintf(stderr, "[player] trace-out open failed: %s\n", trace_out_path.c_str());
+            if (headless) run_failed = true;
         } else {
             const std::uint32_t n = GameplayTraceRecordCount();
             std::fprintf(tf, "# gameplay trace v1 frames=%u records=%u\n",
@@ -2128,7 +2971,7 @@ int main(int argc, char** argv)
                 if (GameplayTraceGetRecord(i, &rec) != 0u) break;
                 std::fprintf(tf, "%u,%u,%u,%s\n", i, rec.frame, rec.kind, rec.detail);
             }
-            std::fclose(tf);
+            if (std::fclose(tf) != 0 && headless) run_failed = true;
             std::fprintf(stderr, "[player] trace-out: %u records → %s\n", n, trace_out_path.c_str());
         }
     }
@@ -2142,20 +2985,23 @@ int main(int argc, char** argv)
                      record.directory.c_str());
     }
 
+#if defined(PRIMAL_SCAN_LIDAR)
+    primal::scan::ReleaseScanMeshes();
+#endif
+#ifdef PRIMAL_PLAYER_MAC_VULKAN
+    if (windowed && platform == kPlatformVulkan) PlayerVulkanSurfaceClose();
+#endif
     if (surface_id != kInvalidSurfaceId)
         RemoveRenderSurface(surface_id);
-    DestroyRenderTarget(target);
-    DestroyStandardRenderPipeline();
-    // 脚本先行拆除（destroy 钩子解绑事件订阅，防止后续 tick 派发悬空句柄）。
-    for (const auto handle : script_handles)
-        ScriptDestroyForEntity(handle);
-    // 趁 graphics device 仍存活释放 mesh/texture content registries——
-    // AssetAPI 头注释：不这样做事后静态析构会对非空 free-list abort（存量问题②）。
-    ShutdownAssetSystem();
-    ShutdownEngine();
-#if defined(PRIMAL_PLAYER_WINDOW)
-    PlayerWindowDestroy();
-#endif
+    if (target) DestroyRenderTarget(target);
+    if (headless) {
+        const auto device = GetEngineDeviceHandle();
+        std::fprintf(stderr, "[player] headless complete: logic_steps=%llu rendered_frames=%ld rhi_device=%llu\n",
+            static_cast<unsigned long long>(committed_steps), rendered_frames,
+            static_cast<unsigned long long>(device));
+        if (device || rendered_frames) run_failed = true;
+    }
+    shutdown_scene();
     std::fprintf(stderr, "[player] clean exit\n");
-    return 0;
+    return run_failed ? 4 : 0;
 }

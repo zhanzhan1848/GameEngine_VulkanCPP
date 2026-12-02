@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 
 // Minimal AppKit window for PrimalPlayer (plan §Run/Stop Phase 1; 输入桥
 // 2026-10-09 关闭原留痕①的 Esc 缺口). The engine surface attaches to the
@@ -46,9 +47,16 @@ void* PlayerWindowCreate(int width, int height, const char* title, int resizable
 // should stay up.
 int PlayerWindowPump(void);
 
+// Low bit = suspended. Other bits change on each effective suspend/resume.
+uint64_t PlayerWindowActivity(void);
+
 // 拷出并消费本帧输入（累计量清零）。无窗口平台不链接本符号——调用方
 // 只在 windowed 路径使用。
 void PlayerWindowPollInput(PlayerInputState* out);
+
+// macOS keyboard state at a logic boundary in steady_clock nanoseconds.
+// Calls consume transitions up to the supplied (monotonically increasing) time.
+unsigned PlayerWindowKeysAtTime(int64_t boundary_ns);
 
 // audio S1（2026-10-14）：播放一个音频文件（macOS AVAudioPlayer）。
 // loop=1 → 无限循环；音量 0..1。返回 1=已开始播放，0=失败（文件缺/格式
@@ -62,6 +70,9 @@ void PlayerAudioUpdateVoice(int index, float volume, float pan);
 
 // Tears the window down. Call before ShutdownEngine.
 void PlayerWindowDestroy(void);
+
+// AppKit NSWindow for the macOS Vulkan WSI.
+void* PlayerWindowNativeWindow(void);
 
 #ifdef __cplusplus
 }

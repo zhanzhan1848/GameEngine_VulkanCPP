@@ -2,21 +2,55 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include "player_window.h"
+#include "PlayerActivity.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <deque>
+
+static void PlayerAudioSetSuspended(bool suspended);
 
 namespace {
 NSApplication* g_app = nullptr;
 NSWindow* g_window = nullptr;
 NSView* g_content = nullptr;
 bool g_shouldClose = false;
+PlayerActivity g_activity;
 
 // 输入状态（仅主线程触达——事件泵与 poll 都在主循环线程）。
 unsigned g_keys = 0;
+unsigned g_logic_keys = 0;
+struct KeyTransition { std::int64_t time_ns; unsigned keys; };
+std::deque<KeyTransition> g_key_transitions;
+
+void SetKeys(NSEvent* event, unsigned keys) {
+    if (keys == g_keys) return;
+    g_keys = keys;
+    using namespace std::chrono;
+    // Event timestamps and systemUptime share the AppKit boot-time epoch.
+    // Translate their difference to the same monotonic clock as the Player.
+    const double age = [NSProcessInfo processInfo].systemUptime - event.timestamp;
+    const auto now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch());
+    auto stamp = now - duration_cast<nanoseconds>(duration<double>(age > 0.0 ? age : 0.0));
+    if (!g_key_transitions.empty())
+        stamp = std::max(stamp, nanoseconds(g_key_transitions.back().time_ns));
+    g_key_transitions.push_back({stamp.count(), keys});
+}
 float g_look_dx = 0.f;
 float g_look_dy = 0.f;
 float g_scroll_dy = 0.f;
 bool g_dragging = false;
+
+void UpdateActivity(PlayerActivity::Reason reason, bool blocked) {
+    if (!g_activity.Set(reason, blocked)) return;
+    g_keys = g_logic_keys = 0;
+    g_key_transitions.clear();
+    g_look_dx = g_look_dy = g_scroll_dy = 0;
+    g_dragging = false;
+    PlayerAudioSetSuspended(PlayerActivity::Suspended(g_activity.Snapshot()));
+}
 
 void SetShouldClose() { g_shouldClose = true; }
 
@@ -43,9 +77,21 @@ unsigned KeyCodeBit(NSEvent* event)
 // Close-box handler: keep the window alive, flip the flag — the engine
 // loop owns teardown order (surface → pipeline → engine must unwind
 // before NSWindow goes away).
-@interface PlayerWindowDelegate : NSObject <NSWindowDelegate>
+@interface PlayerWindowDelegate : NSObject <NSWindowDelegate> {
+    NSUInteger menuDepth;
+}
 @end
 @implementation PlayerWindowDelegate
+- (void)windowDidResignKey:(NSNotification*)note { UpdateActivity(PlayerActivity::Focus, true); }
+- (void)windowDidBecomeKey:(NSNotification*)note { UpdateActivity(PlayerActivity::Focus, false); }
+- (void)windowDidMiniaturize:(NSNotification*)note { UpdateActivity(PlayerActivity::Background, true); }
+- (void)windowDidDeminiaturize:(NSNotification*)note { UpdateActivity(PlayerActivity::Background, false); }
+- (void)appInactive:(NSNotification*)note { UpdateActivity(PlayerActivity::Inactive, true); }
+- (void)appActive:(NSNotification*)note { UpdateActivity(PlayerActivity::Inactive, false); }
+- (void)appHidden:(NSNotification*)note { UpdateActivity(PlayerActivity::Hidden, true); }
+- (void)appVisible:(NSNotification*)note { UpdateActivity(PlayerActivity::Hidden, false); }
+- (void)menuOpened:(NSNotification*)note { if (menuDepth++ == 0) UpdateActivity(PlayerActivity::Menu, true); }
+- (void)menuClosed:(NSNotification*)note { if (menuDepth && --menuDepth == 0) UpdateActivity(PlayerActivity::Menu, false); }
 - (BOOL)windowShouldClose:(NSWindow*)window
 {
     (void)window;
@@ -76,7 +122,7 @@ unsigned KeyCodeBit(NSEvent* event)
     }
     const unsigned bit = KeyCodeBit(event);
     if (bit != 0) {
-        g_keys |= bit; // 按住语义（位集幂等，无 key repeat 重复计数）
+        SetKeys(event, g_keys | bit);
         return;
     }
     [super keyDown:event];
@@ -85,13 +131,13 @@ unsigned KeyCodeBit(NSEvent* event)
 - (void)keyUp:(NSEvent*)event
 {
     const unsigned bit = KeyCodeBit(event);
-    if (bit != 0) g_keys &= ~bit;
+    if (bit != 0) SetKeys(event, g_keys & ~bit);
 }
 
 - (void)flagsChanged:(NSEvent*)event
 {
     const bool shift = (event.modifierFlags & NSEventModifierFlagShift) != 0;
-    if (shift) g_keys |= kPlayerKeyShift; else g_keys &= ~kPlayerKeyShift;
+    SetKeys(event, shift ? g_keys | kPlayerKeyShift : g_keys & ~kPlayerKeyShift);
 }
 
 - (void)mouseDown:(NSEvent*)event { (void)event; g_dragging = true; }
@@ -118,6 +164,12 @@ unsigned KeyCodeBit(NSEvent* event)
 void* PlayerWindowCreate(int width, int height, const char* title, int resizable)
 {
     @autoreleasepool {
+        g_shouldClose = false;
+        UpdateActivity(PlayerActivity::Focus, false);
+        UpdateActivity(PlayerActivity::Background, false);
+        UpdateActivity(PlayerActivity::Menu, false);
+        UpdateActivity(PlayerActivity::Inactive, false);
+        UpdateActivity(PlayerActivity::Hidden, false);
         g_app = [NSApplication sharedApplication];
         [g_app setActivationPolicy:NSApplicationActivationPolicyRegular];
         [g_app finishLaunching];
@@ -142,9 +194,17 @@ void* PlayerWindowCreate(int width, int height, const char* title, int resizable
 
         PlayerWindowDelegate* delegate = [[PlayerWindowDelegate alloc] init];
         [g_window setDelegate:delegate];
+        NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
+        [center addObserver:delegate selector:@selector(appInactive:) name:NSApplicationDidResignActiveNotification object:g_app];
+        [center addObserver:delegate selector:@selector(appActive:) name:NSApplicationDidBecomeActiveNotification object:g_app];
+        [center addObserver:delegate selector:@selector(appHidden:) name:NSApplicationDidHideNotification object:g_app];
+        [center addObserver:delegate selector:@selector(appVisible:) name:NSApplicationDidUnhideNotification object:g_app];
         // Keep the delegate alive for the process lifetime (no ARC here —
         // matches the -fno-exceptions non-ARC build of the other tools).
-        [delegate retain];
+        [[NSNotificationCenter defaultCenter] addObserver:delegate selector:@selector(menuOpened:)
+            name:NSMenuDidBeginTrackingNotification object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:delegate selector:@selector(menuClosed:)
+            name:NSMenuDidEndTrackingNotification object:nil];
 
         // 相机桥：内容视图兼任 first responder 接收键鼠（Esc 在其 keyDown
         // 里走关闭路径）。退出路径 = 关闭按钮 / Esc，行为一致。
@@ -154,6 +214,10 @@ void* PlayerWindowCreate(int width, int height, const char* title, int resizable
         return (void*)g_content;
     }
 }
+
+void* PlayerWindowNativeWindow(void) { return (void*)g_window; }
+
+uint64_t PlayerWindowActivity(void) { return g_activity.Snapshot(); }
 
 int PlayerWindowPump(void)
 {
@@ -186,18 +250,34 @@ void PlayerWindowPollInput(PlayerInputState* out)
     g_scroll_dy = 0.f;
 }
 
+unsigned PlayerWindowKeysAtTime(int64_t boundary_ns)
+{
+    while (!g_key_transitions.empty() && g_key_transitions.front().time_ns <= boundary_ns) {
+        g_logic_keys = g_key_transitions.front().keys;
+        g_key_transitions.pop_front();
+    }
+    return g_logic_keys;
+}
+
 // audio S1 的停止入口在文件尾部定义（AVFoundation 段），此处前置声明。
 static void PlayerAudioStopAll(void);
 
 void PlayerWindowDestroy(void)
 {
+    g_keys = g_logic_keys = 0;
+    g_key_transitions.clear();
     @autoreleasepool {
         PlayerAudioStopAll();
         if (g_window) {
+            id delegate = g_window.delegate;
+            [[NSNotificationCenter defaultCenter] removeObserver:delegate];
+            g_window.delegate = nil;
             [g_window orderOut:nil];
             [g_window release];
+            [delegate release];
             g_window = nullptr;
         }
+        [g_content release];
         g_content = nullptr;
     }
 }
@@ -208,6 +288,38 @@ void PlayerWindowDestroy(void)
 // audio S2（2026-10-15）：带声像播放 + 活动声源更新（volume/pan 每帧写）。
 static NSMutableArray* g_audio_players = nil;
 static NSMutableArray* g_audio_voices = nil;   // 与 g_audio_players 并存：带声像源
+static NSMutableSet* g_paused_voices = nil;
+
+static bool StartVoice(AVAudioPlayer* voice) {
+    if (!PlayerActivity::Suspended(g_activity.Snapshot())) return [voice play];
+    if (![voice prepareToPlay]) return false;
+    if (!g_paused_voices) g_paused_voices = [[NSMutableSet alloc] init];
+    [g_paused_voices addObject:voice];
+    return true;
+}
+
+#ifdef PRIMAL_WINDOW_TEST
+unsigned PlayerTestPlayingVoices() {
+    unsigned count = 0;
+    for (AVAudioPlayer* voice in g_audio_players) if (voice.playing) ++count;
+    return count;
+}
+#endif
+
+static void PlayerAudioSetSuspended(bool suspended)
+{
+    if (suspended) {
+        if (!g_paused_voices) g_paused_voices = [[NSMutableSet alloc] init];
+        for (AVAudioPlayer* voice in g_audio_players) {
+            if (!voice.playing) continue;
+            [g_paused_voices addObject:voice];
+            [voice pause];
+        }
+    } else {
+        for (AVAudioPlayer* voice in g_paused_voices) [voice play];
+        [g_paused_voices removeAllObjects];
+    }
+}
 
 int PlayerAudioPlaySpatial(const char* path, float volume, float pan, int loop)
 {
@@ -222,11 +334,12 @@ int PlayerAudioPlaySpatial(const char* path, float volume, float pan, int loop)
         player.volume = volume < 0.f ? 0.f : (volume > 1.f ? 1.f : volume);
         player.pan = pan < -1.f ? -1.f : (pan > 1.f ? 1.f : pan);
         player.numberOfLoops = loop ? -1 : 0;
-        if (![player play]) return 0;
+        if (!StartVoice(player)) { [player release]; return 0; }
         if (!g_audio_voices) g_audio_voices = [[NSMutableArray alloc] init];
         [g_audio_voices addObject:player];
         if (!g_audio_players) g_audio_players = [[NSMutableArray alloc] init];
         [g_audio_players addObject:player];   // stop-all 共管
+        [player release];
         return 1;
     }
 }
@@ -262,12 +375,14 @@ int PlayerAudioPlayFile(const char* path, float volume, int loop)
         player.pan = 0.f;   // audio S2：声像由宿主每帧更新（见 UpdateAudioVoice）
         player.numberOfLoops = loop ? -1 : 0;   // -1 = 循环到 stop
         player.enableRate = NO;
-        if (![player play]) {
+        if (!StartVoice(player)) {
             std::fprintf(stderr, "[player] audio play failed: %s\n", path);
+            [player release];
             return 0;
         }
         if (!g_audio_players) g_audio_players = [[NSMutableArray alloc] init];
         [g_audio_players addObject:player];
+        [player release];
         return 1;
     }
 }
@@ -275,8 +390,9 @@ int PlayerAudioPlayFile(const char* path, float volume, int loop)
 static void PlayerAudioStopAll(void)
 {
     @autoreleasepool {
-        if (!g_audio_players) return;
         for (AVAudioPlayer* p in g_audio_players) [p stop];
         [g_audio_players removeAllObjects];
+        [g_audio_voices removeAllObjects];
+        [g_paused_voices removeAllObjects];
     }
 }
