@@ -1,0 +1,158 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle {
+    float px; float py; float pz;
+    float vx; float vy; float vz;
+    float massKg; float radiusMeters; float temperatureKelvin;
+};
+
+layout(set = 0, binding = 0, std430) buffer ParticleBuffer { Particle particles[]; };
+layout(set = 0, binding = 1, std430) readonly buffer ParameterBuffer {
+    vec4 containerMinimum;
+    vec4 containerMaximum;
+    vec4 gravity;
+    vec4 stepAndBuoyancy;
+    vec4 collisionAndCount;
+    vec4 obstacleMinimum;
+    vec4 obstacleMaximum;
+} params;
+
+bool insideContainer(vec3 p, float radius) {
+    for (uint axis = 0; axis < 3; ++axis) {
+        if (p[axis] < params.containerMinimum[axis] + radius - 1e-5 ||
+            p[axis] > params.containerMaximum[axis] - radius + 1e-5) return false;
+    }
+    return true;
+}
+
+bool projectOutsideBox(inout vec3 p, float radius) {
+    // The CPU acceptance path uses a strict radius^2 overlap test. A tiny
+    // outward bias prevents a mathematically exact GPU contact from rounding
+    // one ulp inside on readback.
+    float projectedRadius = radius + 1e-6;
+    vec3 closest = clamp(p, params.obstacleMinimum.xyz, params.obstacleMaximum.xyz);
+    vec3 offset = p - closest;
+    float distanceSquared = dot(offset, offset);
+    if (distanceSquared >= radius * radius) return true;
+    float distanceToBox = sqrt(distanceSquared);
+    if (distanceToBox > 1e-7) {
+        p = closest + offset * (projectedRadius / distanceToBox);
+        return true;
+    }
+
+    vec3 best = p;
+    float bestDistanceSquared = 3.402823466e+38;
+    bool found = false;
+    for (uint axis = 0; axis < 3; ++axis) {
+        for (int side = -1; side <= 1; side += 2) {
+            vec3 candidate = p;
+            float face = side < 0 ? params.obstacleMinimum[axis] : params.obstacleMaximum[axis];
+            candidate[axis] = face + float(side) * projectedRadius;
+            if (!insideContainer(candidate, radius)) continue;
+            vec3 delta = candidate - p;
+            float candidateDistanceSquared = dot(delta, delta);
+            if (candidateDistanceSquared < bestDistanceSquared) {
+                best = candidate;
+                bestDistanceSquared = candidateDistanceSquared;
+                found = true;
+            }
+        }
+    }
+    if (!found) return false;
+    p = best;
+    return true;
+}
+
+bool constraintsSatisfied(vec3 p, float radius) {
+    if (!insideContainer(p, radius)) return false;
+    if (params.collisionAndCount.z > 0.5) {
+        vec3 closest = clamp(p, params.obstacleMinimum.xyz, params.obstacleMaximum.xyz);
+        vec3 delta = p - closest;
+        float allowed = max(0.0, radius - 1e-5);
+        if (dot(delta, delta) < allowed * allowed) return false;
+    }
+    return true;
+}
+
+vec3 obstacleNormal(vec3 p) {
+    vec3 closest = clamp(p, params.obstacleMinimum.xyz, params.obstacleMaximum.xyz);
+    bool inside = all(greaterThanEqual(p, params.obstacleMinimum.xyz)) &&
+                  all(lessThanEqual(p, params.obstacleMaximum.xyz));
+    if (!inside) {
+        vec3 n = p - closest;
+        float lengthN = length(n);
+        return lengthN > 1e-7 ? n / lengthN : vec3(0.0);
+    }
+    uint nearestAxis = 0;
+    float nearestDistance = 3.402823466e+38;
+    float sign = 1.0;
+    for (uint axis = 0; axis < 3; ++axis) {
+        float low = p[axis] - params.obstacleMinimum[axis];
+        float high = params.obstacleMaximum[axis] - p[axis];
+        if (low < nearestDistance) { nearestDistance = low; nearestAxis = axis; sign = -1.0; }
+        if (high < nearestDistance) { nearestDistance = high; nearestAxis = axis; sign = 1.0; }
+    }
+    vec3 normal = vec3(0.0);
+    normal[nearestAxis] = sign;
+    return normal;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= uint(params.collisionAndCount.w)) return;
+
+    Particle particle = particles[index];
+    float dt = params.stepAndBuoyancy.x;
+    float buoyancy = params.stepAndBuoyancy.y *
+                     (particle.temperatureKelvin - params.stepAndBuoyancy.z);
+    vec3 velocity = vec3(particle.vx, particle.vy, particle.vz);
+    velocity += vec3(params.gravity.x, params.gravity.y + buoyancy, params.gravity.z) * dt;
+    velocity *= exp(-params.stepAndBuoyancy.w * dt);
+    vec3 position = vec3(particle.px, particle.py, particle.pz) + velocity * dt;
+    float radius = particle.radiusMeters;
+
+    if (params.collisionAndCount.z > 0.5) {
+        bool solved = false;
+        for (int iteration = 0; iteration < 64; ++iteration) {
+            vec3 before = position;
+            for (uint axis = 0; axis < 3; ++axis)
+                position[axis] = clamp(position[axis], params.containerMinimum[axis] + radius,
+                                       params.containerMaximum[axis] - radius);
+            if (!projectOutsideBox(position, radius)) break;
+            if (constraintsSatisfied(position, radius)) { solved = true; break; }
+            vec3 delta = position - before;
+            if (dot(delta, delta) <= 1e-14) break;
+        }
+        if (!solved && !constraintsSatisfied(position, radius))
+            position = vec3(uintBitsToFloat(0x7fc00000u));
+    } else {
+        for (uint axis = 0; axis < 3; ++axis)
+            position[axis] = clamp(position[axis], params.containerMinimum[axis] + radius,
+                                   params.containerMaximum[axis] - radius);
+    }
+
+    for (uint axis = 0; axis < 3; ++axis) {
+        float minimum = params.containerMinimum[axis] + radius;
+        float maximum = params.containerMaximum[axis] - radius;
+        if (position[axis] <= minimum + 1e-5 && velocity[axis] < 0.0)
+            velocity[axis] = -velocity[axis] * params.collisionAndCount.x;
+        else if (position[axis] >= maximum - 1e-5 && velocity[axis] > 0.0)
+            velocity[axis] = -velocity[axis] * params.collisionAndCount.x;
+    }
+    if (params.collisionAndCount.z > 0.5) {
+        vec3 closest = clamp(position, params.obstacleMinimum.xyz, params.obstacleMaximum.xyz);
+        float distanceToBox = length(position - closest);
+        if (abs(distanceToBox - radius) <= 1e-4) {
+            vec3 normal = obstacleNormal(position);
+            float normalVelocity = dot(velocity, normal);
+            if (normalVelocity < 0.0)
+                velocity -= normal * (1.0 + params.collisionAndCount.x) * normalVelocity;
+        }
+    }
+
+    particle.px = position.x; particle.py = position.y; particle.pz = position.z;
+    particle.vx = velocity.x; particle.vy = velocity.y; particle.vz = velocity.z;
+    particles[index] = particle;
+}

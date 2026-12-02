@@ -1,0 +1,158 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle { float px; float py; float pz; float vx; float vy; float vz; float massKg; };
+struct Sphere { vec4 centerRadius; };
+layout(set = 0, binding = 0, std430) buffer ParticleBuffer { Particle particles[]; };
+layout(set = 0, binding = 1, std430) readonly buffer ParameterBuffer {
+    vec4 boundsMinimum;
+    vec4 boundsMaximum;
+    vec4 gravityAndRestDensity;
+    vec4 fluid;
+    vec4 counts;
+} params;
+layout(set = 0, binding = 2, std430) readonly buffer ObstacleBuffer { Sphere obstacles[]; };
+
+const float PI = 3.14159265358979323846;
+const float POSITION_GRID_METERS = 1.52587890625e-5;
+
+float poly6(float distanceSquared, float radius) {
+    float radiusSquared = radius * radius;
+    if (distanceSquared >= radiusSquared) return 0.0;
+    float term = radiusSquared - distanceSquared;
+    return 315.0 / (64.0 * PI * pow(radius, 9.0)) * term * term * term;
+}
+
+vec3 spikyGradient(vec3 difference, float distance, float radius) {
+    if (distance <= 1.0e-6 || distance >= radius) return vec3(0.0);
+    float coefficient = -45.0 / (PI * pow(radius, 6.0));
+    return difference * (coefficient * (radius - distance) * (radius - distance) / distance);
+}
+
+vec3 safeNormal(vec3 value, float magnitude) {
+    return magnitude > 1.0e-8 ? value / magnitude : vec3(0.0, 1.0, 0.0);
+}
+
+vec3 quantizePosition(vec3 value) {
+    return sign(value) * floor(abs(value) / POSITION_GRID_METERS + 0.5) * POSITION_GRID_METERS;
+}
+
+bool positionFeasible(vec3 position, float radius, uint obstacleCount) {
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        if (position[axis] < params.boundsMinimum[axis] + radius - 1e-5 ||
+            position[axis] > params.boundsMaximum[axis] - radius + 1e-5) return false;
+    }
+    for (uint j = 0u; j < obstacleCount; ++j) {
+        vec4 sphere = obstacles[j].centerRadius;
+        if (length(position - sphere.xyz) < sphere.w + radius - 1e-5) return false;
+    }
+    return true;
+}
+
+bool projectPositionConstraints(inout vec3 position, float radius, uint obstacleCount) {
+    for (uint iteration = 0u; iteration < 64u; ++iteration) {
+        vec3 before = position;
+        position = clamp(position, params.boundsMinimum.xyz + radius,
+                         params.boundsMaximum.xyz - radius);
+        for (uint j = 0u; j < obstacleCount; ++j) {
+            vec4 sphere = obstacles[j].centerRadius;
+            vec3 offset = position - sphere.xyz;
+            float distance = length(offset);
+            float minimumDistance = sphere.w + radius;
+            if (distance < minimumDistance)
+                position = sphere.xyz + safeNormal(offset, distance) * minimumDistance;
+        }
+        if (positionFeasible(position, radius, obstacleCount)) return true;
+        vec3 motion = position - before;
+        if (dot(motion, motion) <= 1e-14) break;
+    }
+    return positionFeasible(position, radius, obstacleCount);
+}
+
+// One bounded workgroup, one lane per particle. All lanes cross every barrier.
+shared vec4 predictedMass[64];
+shared float lambda[64];
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint count = uint(params.counts.x);
+    bool live = i < count;
+    float h = params.fluid.x;
+    float radius = params.fluid.y;
+    float dt = params.fluid.z;
+    float damping = params.fluid.w;
+    float restDensity = params.gravityAndRestDensity.w;
+    vec3 previous = vec3(0);
+    if (live) {
+        Particle p = particles[i];
+        previous = vec3(p.px, p.py, p.pz);
+        predictedMass[i] = vec4(previous + vec3(p.vx, p.vy, p.vz) * dt +
+                                params.gravityAndRestDensity.xyz * (dt * dt), p.massKg);
+    }
+    barrier();
+    const float epsilon = 1.0e-6;
+    float reference = max(poly6(0.09 * h * h, h), epsilon);
+    // Fixed, uniform loop bound also satisfies WebGPU workgroup convergence.
+    for (uint iteration = 0u; iteration < 32u; ++iteration) {
+        bool solve = live && iteration < uint(params.counts.y);
+        if (solve) {
+            float density = predictedMass[i].w * poly6(0.0, h);
+            vec3 gradientSum = vec3(0);
+            float gradientSquares = 0.0;
+            for (uint j = 0u; j < count; ++j) {
+                if (j == i) continue;
+                vec3 d = predictedMass[i].xyz - predictedMass[j].xyz;
+                density += predictedMass[j].w * poly6(dot(d,d), h);
+                vec3 grad = spikyGradient(d, length(d), h) * (predictedMass[j].w / restDensity);
+                gradientSum += grad;
+                gradientSquares += dot(grad,grad);
+            }
+            lambda[i] = -max(0.0, density/restDensity - 1.02) /
+                        (gradientSquares + dot(gradientSum,gradientSum) + epsilon);
+        }
+        barrier();
+        vec3 delta = vec3(0);
+        if (solve) {
+            for (uint j = 0u; j < count; ++j) {
+                if (j == i) continue;
+                vec3 d = predictedMass[i].xyz - predictedMass[j].xyz;
+                float distance = length(d);
+                if (distance >= h) continue;
+                float ratio = poly6(distance * distance, h) / reference;
+                float pressure = lambda[i] + lambda[j] - 0.00001 * pow(ratio, 4.0);
+                delta += spikyGradient(d, distance, h) * (predictedMass[j].w * pressure / restDensity);
+            }
+        }
+        barrier();
+        if (solve) {
+            uint obstacleCount = uint(params.counts.z);
+            vec3 position = predictedMass[i].xyz + delta;
+            bool valid = projectPositionConstraints(position, radius, obstacleCount);
+            position = quantizePosition(position);
+            valid = valid && projectPositionConstraints(position, radius, obstacleCount);
+            if (!valid) position = vec3(uintBitsToFloat(0x7fc00000u));
+            predictedMass[i].xyz = position;
+        }
+        barrier();
+    }
+    if (live) {
+        vec3 position = predictedMass[i].xyz;
+        vec3 velocity = (position - previous) / dt;
+        for (uint j = 0u; j < uint(params.counts.z); ++j) {
+            vec4 sphere = obstacles[j].centerRadius;
+            vec3 d = position - sphere.xyz;
+            float distance = length(d);
+            vec3 n = safeNormal(d,distance);
+            float normalSpeed = dot(velocity, n);
+            if (distance <= sphere.w + radius + 1e-5 && normalSpeed < 0)
+                velocity -= n * ((1.0 + damping) * normalSpeed);
+        }
+        for (uint axis = 0u; axis < 3u; ++axis) {
+            if ((position[axis] <= params.boundsMinimum[axis] + radius + 1e-5 && velocity[axis] < 0) ||
+                (position[axis] >= params.boundsMaximum[axis] - radius - 1e-5 && velocity[axis] > 0))
+                velocity[axis] *= -damping;
+        }
+        particles[i].px=position.x; particles[i].py=position.y; particles[i].pz=position.z;
+        particles[i].vx=velocity.x; particles[i].vy=velocity.y; particles[i].vz=velocity.z;
+    }
+}
