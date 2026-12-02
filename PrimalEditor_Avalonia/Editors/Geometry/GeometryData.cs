@@ -6,7 +6,11 @@ namespace PrimalEditor_Avalonia.Editors.Geometry;
 public enum PrimitiveTopology { PointList = 1, LineList, LineStrip, TriangleList, TriangleStrip }
 
 [System.Flags]
-public enum ElementsType { Position = 0x00, Normals = 0x01, TSpace = 0x03, Joints = 0x04, Colors = 0x08 }
+public enum ElementsType
+{
+    Position = 0x00, Normals = 0x01, TSpace = 0x03, Joints = 0x04, Colors = 0x08,
+    LightmapUv = 0x10, CardBake = 0x20
+}
 
 public class Mesh
 {
@@ -67,7 +71,7 @@ public class Geometry
             //   per-mesh {name, lod_id, material_idx, element_size, elements_type,
             //             num_vertices, index_size, num_indices, lod_threshold,
             //             position_buffer, element_buffer, index_buffer,
-            //             MSHL meshlets block, SDF block}
+            //             MSHL meshlets, SDF, optional lightmap UV and card bake blocks}
             ReadU32LengthString(br); // scene name
             var materialCount = ReadBoundedCount(br, minimumBytesPerItem: 12, "material");
             for (uint i = 0; i < materialCount; ++i)
@@ -116,6 +120,10 @@ public class Geometry
 
                     SkipMeshletBlock(br);
                     SkipSdfBlock(br);
+                    if ((mesh.ElementsType & ElementsType.LightmapUv) != 0)
+                        SkipLightmapUvs(br, vertexCount);
+                    if ((mesh.ElementsType & ElementsType.CardBake) != 0)
+                        SkipCardBake(br);
 
                     lod.Meshes.Add(mesh);
                 }
@@ -173,6 +181,32 @@ public class Geometry
         SkipExact(br, CheckedByteCount(voxelSize, 1, "SDF voxel data"), "SDF voxel data");
         var vectorFieldSize = br.ReadUInt32();
         SkipExact(br, CheckedByteCount(vectorFieldSize, sizeof(ushort), "SDF vector field"), "SDF vector field");
+    }
+
+    private static void SkipLightmapUvs(BinaryReader br, uint vertexCount)
+    {
+        if (br.ReadUInt32() != 0x4D4C5655 || br.ReadUInt32() != vertexCount) // UVLM
+            throw new InvalidDataException("Invalid lightmap UV block");
+        SkipExact(br, CheckedByteCount(vertexCount, 2 * sizeof(float), "lightmap UVs"), "lightmap UVs");
+    }
+
+    private static void SkipCardBake(BinaryReader br)
+    {
+        var magic = br.ReadUInt32();
+        if (magic == 0x32424443) // CDB2 adds a version before the counted arrays.
+        {
+            if (br.ReadUInt32() == 0) throw new InvalidDataException("Invalid card bake version");
+        }
+        else if (magic != 0x4B424443) // CDBK
+            throw new InvalidDataException("Invalid card bake block");
+
+        // Wire sizes and count limits match CookedMeshAdapter and ContentTools/common/CardBake.h.
+        var cards = br.ReadUInt32();
+        if (cards > 4096) throw new InvalidDataException("Invalid baked card count");
+        SkipExact(br, CheckedByteCount(cards, 32, "baked cards"), "baked cards");
+        var surfels = br.ReadUInt32();
+        if (surfels > (1u << 20)) throw new InvalidDataException("Invalid baked surfel count");
+        SkipExact(br, CheckedByteCount(surfels, 32, "baked surfels"), "baked surfels");
     }
 
     private static uint ReadBoundedCount(BinaryReader br, int minimumBytesPerItem, string label)

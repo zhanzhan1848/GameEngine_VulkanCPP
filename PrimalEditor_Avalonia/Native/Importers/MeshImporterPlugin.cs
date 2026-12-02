@@ -62,7 +62,7 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
 
         var settings = (GeometryImportSettings)request.Settings;
 
-        if (!NativeEngineBridge.IsLoaded)
+        if (request.LoadMeshIntoRuntime && !NativeEngineBridge.IsLoaded)
         {
             return new ImportedAsset
             {
@@ -70,7 +70,7 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
                 DestinationPath = sidecarPath,
                 Type = AssetType.Model,
                 Success = false,
-                ErrorMessage = "ContentTools not loaded; cannot cook mesh.",
+                ErrorMessage = "Native engine not loaded; cannot load the imported mesh.",
             };
         }
 
@@ -90,8 +90,8 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
         Directory.CreateDirectory(assetDir);
 
         var pod = settings.ToPOD();
-        var cookOk = await Task.Run(() => NativeEngineBridge.CookMeshWithPipeline(request.SourcePath, cookedPath, pod), ct);
-        if (!cookOk)
+        var cookError = await Task.Run(() => NativeEngineBridge.CookMeshToDisk(request.SourcePath, cookedPath, ref pod), ct);
+        if (cookError != null || !File.Exists(sidecarPath))
         {
             return new ImportedAsset
             {
@@ -99,7 +99,7 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
                 DestinationPath = sidecarPath,
                 Type = AssetType.Model,
                 Success = false,
-                ErrorMessage = "ContentTools cooking failed",
+                ErrorMessage = cookError ?? $"ContentTools did not write '{sidecarPath}'.",
             };
         }
 
@@ -142,6 +142,15 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
         // .mesh is a hidden cooked artifact. Keeping .meta with the
         // user-facing file prevents GUID drift if the mesh is regenerated.
         AssetImportSettingsStore.Save<GeometryImportSettings>(sidecarPath, settings);
+
+        if (!request.LoadMeshIntoRuntime)
+            return new ImportedAsset
+            {
+                SourcePath = request.SourcePath,
+                DestinationPath = sidecarPath,
+                Type = AssetType.Model,
+                Success = true,
+            };
 
         var requestId = NativeEngineBridge.ImportMesh(cookedPath);
         if (requestId == 0)

@@ -14,14 +14,16 @@
 #     [-Frames 420] [-SilenceSecs 300] [-HardCapSecs 900]
 param(
     [Parameter(Mandatory = $true)][string]$Binary,
-    [string]$OutDir = 'ci-out/bvh-perf',
+    [string]$OutDir = 'bvh-out',
     [string]$Groups = 'gi0,dyn-gi,dyn-gi-sah,dyn-gi-upper,dyn-gi-lbvh,dyn-gi-hlbvh',
     [int]$Frames = 420,
     [int]$SilenceSecs = 300,
     [int]$HardCapSecs = 900
 )
 
-$ErrorActionPreference = 'Stop'
+# EAP=Stop 会让 native 子进程的任何 stderr 行（经 2>&1）变成终止 throw
+# （2026-11-27 run 46017993781：解析器 GBK stdout traceback → 全脚本静默死）。
+$ErrorActionPreference = 'Continue'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $OutDir = Join-Path $repoRoot $OutDir
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -81,7 +83,7 @@ function Run-Group([string]$name) {
             if ($_ -eq 'dyn-gi-hlbvh') { $env:PRIMAL_GEOMETRY_BVH_IMPL = 'hlbvh' }
         }
         default {
-            Write-Output "[run_bvh_perf] unknown group: $name"
+            Write-Host "[run_bvh_perf] unknown group: $name"
             return 9
         }
     }
@@ -94,7 +96,7 @@ function Run-Group([string]$name) {
     $env:PRIMAL_SPONZA_WATCHDOG_SECS = '300'
 
     $logPath = Join-Path $OutDir "$name.log"
-    Write-Output "[run_bvh_perf] group=$name frames=$Frames binary=$Binary"
+    Write-Host "[run_bvh_perf] group=$name frames=$Frames binary=$Binary"
 
     $proc = Start-Process -FilePath $Binary -WorkingDirectory $repoRoot `
         -RedirectStandardOutput $logPath -RedirectStandardError "$logPath.err" `
@@ -109,8 +111,11 @@ function Run-Group([string]$name) {
         if ($proc.HasExited) { $exitCode = $proc.ExitCode; break }
         $now = Get-Date
         if (($now - $started).TotalSeconds -gt $HardCapSecs) {
-            Write-Warning "[run_bvh_perf] group=$name hard cap ${HardCapSecs}s reached — killing"
-            try { $proc.Kill($true) } catch { try { $proc.Kill() } catch { } }
+            # Kill(bool) 树杀重载在 Windows PowerShell 5.1/.NET Framework 不存在，
+            # 看门狗路径自身会炸——统一 taskkill 树杀。
+            Write-Host "::error::watchdog hardcap group=$name secs=$HardCapSecs"
+            taskkill /PID $proc.Id /T /F 2>$null | Out-Null
+            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
             $exitCode = -1
             break
         }
@@ -122,8 +127,9 @@ function Run-Group([string]$name) {
             $lastOutputBytes = $bytes
             $lastProgress = $now
         } elseif (($now - $lastProgress).TotalSeconds -gt $SilenceSecs) {
-            Write-Warning "[run_bvh_perf] group=$name silent for ${SilenceSecs}s — killing"
-            try { $proc.Kill($true) } catch { try { $proc.Kill() } catch { } }
+            Write-Host "::error::watchdog silent group=$name secs=$SilenceSecs"
+            taskkill /PID $proc.Id /T /F 2>$null | Out-Null
+            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
             $exitCode = -2
             break
         }
@@ -134,8 +140,19 @@ function Run-Group([string]$name) {
         $hit = Select-String -Path $logPath -Pattern "SPONZA_MAX_FRAMES=$Frames reached" -SimpleMatch:$false
         if ($hit) { $anchorOk = $true }
     }
-    Write-Output ("[run_bvh_perf] group={0} exit={1} anchor={2}" -f $name, $exitCode, $anchorOk)
-    if ($exitCode -eq 0 -and $anchorOk) { return 0 } else { return 1 }
+    Write-Host ("[run_bvh_perf] group={0} exit={1} anchor={2}" -f $name, $exitCode, $anchorOk)
+    $exitClean = ($null -eq $exitCode -or $exitCode -eq 0)
+    if ($exitClean -and $anchorOk) { return 0 }
+    if (-not $anchorOk) { Write-Host "::error::anchor-missing group=$name exit=$exitCode" }
+    else { Write-Host "::error::group-failed $name exit=$exitCode" }
+    # 失败组的日志尾巴打注解（免贴日志通道，对齐 configure 步骤）。
+    if (Test-Path "$logPath.err") {
+        Get-Content "$logPath.err" -ErrorAction SilentlyContinue | Select-Object -Last 4 |
+          ForEach-Object { Write-Host "::error::gerr[$name] $_" }
+    }
+    Get-Content $logPath -ErrorAction SilentlyContinue | Select-Object -Last 4 |
+      ForEach-Object { Write-Host "::error::gout[$name] $_" }
+    return 1
 }
 
 Set-Content -Path (Join-Path $OutDir 'meta.txt') -Value @"
@@ -152,23 +169,37 @@ $groupList = $Groups -split ','
 $failed = @()
 foreach ($g in $groupList) {
     $rc = Run-Group $g
-    if ($rc -ne 0) { $failed += "$g(rc=$rc)" }
+    if ("$rc" -ne "0") {
+        $failed += "$g(rc=$rc)"
+        Write-Host "::error::group-failed-summary $g rc=$rc"
+    }
 }
 
 $meta = Get-Content (Join-Path $OutDir 'meta.txt') -Raw
 $envArgs = @()
-foreach ($g in $groupList) { $envArgs += @('--log', "$g=" + (Join-Path $OutDir "$g.log")) }
+foreach ($g in $groupList) {
+    $logPath = Join-Path $OutDir "$g.log"
+    $envArgs += @('--log', "$g=$logPath")
+}
 $python = Get-Command python -ErrorAction SilentlyContinue
 if (-not $python) { $python = Get-Command py -ErrorAction SilentlyContinue }
-if (-not $python) { Write-Error 'python not found on runner' }
-& $python.Source "$repoRoot/scripts/perf/parse_frame_timing.py" @envArgs `
+if (-not $python) { Write-Host '::error::python not found on runner'; exit 1 }
+$pyOut = & $python.Source "$repoRoot/scripts/perf/parse_frame_timing.py" @envArgs `
     --warm 60 --git-sha $gitSha --binary-sha $binarySha `
-    --out-json (Join-Path $OutDir 'report.json') --out-md (Join-Path $OutDir 'report.md')
-Write-Output "python parse exit: $LASTEXITCODE"
+    --out-json (Join-Path $OutDir 'report.json') --out-md (Join-Path $OutDir 'report.md') 2>&1
+$parseCode = $LASTEXITCODE
+$pyOut | Out-File (Join-Path $OutDir 'parse.log') -Encoding utf8
+Write-Output "python parse exit: $parseCode"
+if ($parseCode -ne 0) {
+    Get-Content (Join-Path $OutDir 'parse.log') | Select-Object -Last 6 |
+      ForEach-Object { Write-Host "::error::parse $_" }
+}
 
+Write-Host "::notice::bvh-final failed=$($failed -join '+') parse=$parseCode"
 if ($failed.Count -gt 0) {
     Write-Output "[run_bvh_perf] FAILED groups: $($failed -join ', ')"
     exit 1
 }
+if ($parseCode -ne 0) { exit 1 }
 Write-Output "[run_bvh_perf] all groups ok; report: $(Join-Path $OutDir 'report.md')"
 exit 0

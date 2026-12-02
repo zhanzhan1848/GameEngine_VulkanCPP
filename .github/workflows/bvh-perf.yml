@@ -28,6 +28,10 @@ on:
         description: '每组帧数'
         required: false
         default: '420'
+      mode:
+        description: 'full=完整链（默认）；build=配置+编译不跑组；configure=只验 configure（~2分钟，清空 build 目录）'
+        required: false
+        default: 'full'
 
 permissions:
   contents: read
@@ -92,9 +96,12 @@ jobs:
         run: |
           # self-hosted checkout 不做 git clean；先清零上轮产物，避免
           # 失败 run 把上一轮报告当本轮证据上传。
-          if (Test-Path ci-out/bvh-perf) {
-            Remove-Item ci-out/bvh-perf -Recurse -Force -ErrorAction SilentlyContinue
-            Write-Output "[cleanup] stale ci-out/bvh-perf removed"
+          # bvh-out：独立输出根（不寄生在共享 ci-out/ 下——parity 的清理步骤
+          # 会 Remove-Item ci-out 整目录，曾把本 job 的 exe-path 连环端掉，
+          # 2026-11-27 run 45986246770 Locate 假死根因）。
+          if (Test-Path bvh-out) {
+            Remove-Item bvh-out -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Output "[cleanup] stale bvh-out removed"
           }
           "# BVH perf run`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           "- ref: $env:BVH_PERF_REF`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
@@ -125,41 +132,97 @@ jobs:
       - name: Configure CMake (VS2022 x64 Release, Vulkan-only, 独立 build-bvhperf)
         shell: powershell
         run: |
-          # 独立目录：不碰 windows-parity 的 build-winparity（并发/缓存互不污染）。
-          # 显式 ON：build 目录跨 run 持久，CMakeCache 残留的 OFF 不会因旗标缺席翻转。
-          # BUILD_CONTENT_TOOLS 必须 ON——IntegrationTests 的可执行目标挂在
-          # if(TARGET ContentTools) 下（2026-11-25 worktree 实证）。
-          # 离线依赖（对齐 windows-parity）：根 CMakeLists 在 WIN32 无条件
-          # FetchContent 拉 zlib（CMakeLists.txt:403）；本 runner 的 git 把
-          # github.com https 重写为 SSH，对第三方库（madler/zlib）SSH 鉴权必败
-          # ——必须走 PRIMAL_ZLIB_SOURCE_DIR 本地源（2026-11-26 夜跑 run
-          # 45735651702 configure exit 1 的根因判读）。
-          $extra = @()
-          if ($env:PRIMAL_CI_SDK_MODULES) { $extra += "-DCMAKE_MODULE_PATH=$env:PRIMAL_CI_SDK_MODULES" }
-          if ($env:PRIMAL_CI_OFFLINE_DEPS) {
-            $zl = Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src'
-            if (Test-Path (Join-Path $zl 'CMakeLists.txt')) { $extra += "-DPRIMAL_ZLIB_SOURCE_DIR=$zl" }
-            else { Write-Host "::warning::PRIMAL_CI_OFFLINE_DEPS/zlib-src 缺 CMakeLists.txt，configure 将回退网络 FetchContent" }
-          } else {
-            Write-Host "::warning::PRIMAL_CI_OFFLINE_DEPS 未设——zlib 走网络 FetchContent（本 runner 可能在 SSH 重写下失败）"
-          }
-          $cmakeArgs = @('-S', '.', '-B', 'build-bvhperf',
-                         '-G', 'Visual Studio 17 2022', '-A', 'x64',
-                         '-DCMAKE_BUILD_TYPE=Release',
-                         '-DENABLE_VULKAN=ON',
-                         '-DENABLE_D3D12=OFF',
-                         '-DBUILD_CONTENT_TOOLS=ON') + $extra
-          $log = 'cmake-bvhperf.log'
-          & cmake @cmakeArgs 2>&1 | Tee-Object -FilePath $log | Out-Null
-          $code = $LASTEXITCODE
-          Write-Output "configure exit code: $code; log tail:"
-          Get-Content $log | Select-Object -Last 50
-          if ($code -ne 0) {
-            Get-Content $log | Select-Object -Last 40 | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-            exit $code
+          # GH Actions 的 PowerShell 步骤默认 ErrorActionPreference=Stop；
+          # native stderr 经 2>&1 变 ErrorRecord，Stop 下首个 stderr 行即 throw。
+          $ErrorActionPreference = 'Continue'
+          # 探针：验证注解通道本身是否工作（匿名 API 可读 /check-runs/annotations）。
+          Write-Host "::notice::cfg-probe step5 enter"
+          try {
+            $m = '${{ inputs.mode }}'
+            if ($m -eq 'configure') {
+              Write-Output "[mode=configure] 清空 build-bvhperf——干净 configure 快验"
+              if (Test-Path build-bvhperf) { Remove-Item build-bvhperf -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+            # 独立目录：不碰 windows-parity 的 build-winparity（并发/缓存互不污染）。
+            # 显式 ON：build 目录跨 run 持久，CMakeCache 残留的 OFF 不会因旗标缺席翻转。
+            # BUILD_CONTENT_TOOLS 必须 ON——IntegrationTests 的可执行目标挂在
+            # if(TARGET ContentTools) 下（2026-11-25 worktree 实证）。
+            # 离线依赖：OFFLINE_DEPS 未设时走网络 FetchContent（parity 同机同 env
+            # configure 绿，网络 zlib 可用；本地源保留为可选加速）。
+            $extra = @()
+            # 路径归一化（2026-11-27 用户实物判读定案）：PRIMAL_CI_SDK_MODULES 是
+            # Windows 反斜杠分号列表（C:\Users\...），-DCMAKE_MODULE_PATH 原样传入
+            # 后被写进 try_compile scratch 工程的 set()，反斜杠 \U（\Users）被
+            # CMake 判非法转义 → ABI 探测语法错（run 45956251046 实物）。全部转
+            # 正斜杠、保留分号分隔。缓存目录（parity/ci）不重写 scratch 工程，
+            # 故同机老树一直绿——只有全新目录踩中。
+            if ($env:PRIMAL_CI_SDK_MODULES) {
+              $mods = $env:PRIMAL_CI_SDK_MODULES -replace '\\', '/'
+              Write-Host "::notice::sdk-modules normalized=$mods"
+              $extra += "-DCMAKE_MODULE_PATH=$mods"
+            }
+            if ($env:PRIMAL_CI_OFFLINE_DEPS) {
+              $zl = Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src'
+              if (Test-Path (Join-Path $zl 'CMakeLists.txt')) {
+                # 同类雷预防：-D 传入的本地源路径同样归一化正斜杠。
+                $extra += "-DPRIMAL_ZLIB_SOURCE_DIR=$(([IO.Path]::GetFullPath($zl)) -replace '\\', '/')"
+              }
+            }
+            # 机器 env 编译器旗标隔离（2026-11-27 run 45956251046 实物判读）：
+            # 全新目录的 MSVC ABI try_compile 挂在 scratch 工程的 set() 语法错，
+            # 典型病因是机器级 CC/CXX/CFLAGS/CXXFLAGS/LDFLAGS/_CL_/_LINK_（为
+            # 其他工具链设的值）渗进 try_compile。VS 生成器不需要这些 env
+            # （cl.exe 经 vswhere 定位），清掉即恢复默认行为；原值打注解留证。
+            $polluters = 'CC','CXX','CFLAGS','CXXFLAGS','LDFLAGS','CPPFLAGS','_CL_','_LINK_',
+                         'CMAKE_GENERATOR','CMAKE_TOOLCHAIN_FILE','VCPKG_ROOT'
+            foreach ($p in $polluters) {
+              $v = [Environment]::GetEnvironmentVariable($p)
+              if ($v) {
+                $escaped = $v -replace '%','%25' -replace "\r","%0D" -replace "\n","%0A"
+                Write-Host "::notice::env-polluter $p=$escaped"
+                Remove-Item -Path "Env:$p" -ErrorAction SilentlyContinue
+              }
+            }
+            $cmakeArgs = @('-S', '.', '-B', 'build-bvhperf',
+                           '-G', 'Visual Studio 17 2022', '-A', 'x64',
+                           '-DCMAKE_BUILD_TYPE=Release',
+                           '-DENABLE_VULKAN=ON',
+                           '-DENABLE_D3D12=OFF',
+                           '-DBUILD_CONTENT_TOOLS=ON') + $extra
+            # 先整体捕获再落盘：无流式管道依赖，$lines 直接喂注解，log 文件存在性
+            # 不再是失败路径上的变量（2026-11-27 dispatch 45929556164 注解缺席教训）。
+            $output = & cmake @cmakeArgs 2>&1
+            $code = $LASTEXITCODE
+            $output | Out-File 'cmake-bvhperf.log' -Encoding utf8
+            $lines = @($output | ForEach-Object { $_.ToString() })
+            Write-Output "configure exit code: $code; total lines: $($lines.Count); tail:"
+            $lines | Select-Object -Last 50 | ForEach-Object { Write-Output $_ }
+            Get-Content 'cmake-bvhperf.log' -ErrorAction SilentlyContinue | Select-Object -Last 40 |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            if ($code -ne 0) {
+              # 命中行 + 后 2 行上下文一起注解（set/try_compile 的具体原因在次行）。
+              $idx = for ($k = 0; $k -lt $lines.Count; $k++) {
+                if ($lines[$k] -match 'CMake Error|FATAL_ERROR|Configuring incomplete|Could NOT find|No CMAKE_|Unknown CMake command|The system cannot|is not recognized') { $k }
+              }
+              $shown = @{}
+              foreach ($k in (@($idx | Select-Object -First 4))) {
+                for ($c = $k; $c -lt [Math]::Min($k + 3, $lines.Count); $c++) {
+                  if (-not $shown[$c]) { $shown[$c] = $true; Write-Host "::error::cfg[$c] $($lines[$c])" }
+                }
+              }
+              if ($shown.Count -eq 0) {
+                foreach ($line in ($lines | Select-Object -Last 6)) { Write-Host "::error::tail $line" }
+              }
+              Write-Host "::error::cfg-final exit=$code lines=$($lines.Count) sdkmods=$([bool]$env:PRIMAL_CI_SDK_MODULES) offline=$([bool]$env:PRIMAL_CI_OFFLINE_DEPS) mode=$m"
+              exit $code
+            }
+          } catch {
+            Write-Host "::error::cfg-catch $($_.Exception.Message) | at line $($_.InvocationInfo.ScriptLineNumber)"
+            exit 1
           }
 
       - name: Build TestVulkanSponzaRenderGraph
+        if: (inputs.mode || 'full') != 'configure'
         shell: powershell
         run: |
           $log = 'build-bvhperf.log'
@@ -174,45 +237,60 @@ jobs:
           }
 
       - name: Locate binary
+        if: (inputs.mode || 'full') != 'configure'
         shell: powershell
         run: |
-          $candidates = @(
-            'build-bvhperf/Tests/Release/TestVulkanSponzaRenderGraph.exe',
-            'build-bvhperf/EngineTest/IntegrationTests/Release/TestVulkanSponzaRenderGraph.exe',
-            'build-bvhperf/Release/TestVulkanSponzaRenderGraph.exe'
-          )
-          $exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          # 候选表对齐 windows-parity（Windows 侧 RUNTIME_OUTPUT_DIRECTORY 在
+          # 源码树 Windows\<config>，不在 build 目录内）+ 全工作区递归兜底。
+          $cands = @()
+          if ($env:PRIMAL_CI_BIN_DIR) { $cands += (Join-Path $env:PRIMAL_CI_BIN_DIR 'TestVulkanSponzaRenderGraph.exe') }
+          $cands += 'Windows\Release\TestVulkanSponzaRenderGraph.exe'
+          $cands += 'Windows\x64\Release\TestVulkanSponzaRenderGraph.exe'
+          $cands += 'build-bvhperf\bin\Release\TestVulkanSponzaRenderGraph.exe'
+          $cands += 'build-bvhperf\Release\TestVulkanSponzaRenderGraph.exe'
+          $cands += 'build-bvhperf\Tests\Release\TestVulkanSponzaRenderGraph.exe'
+          $cands += 'build-bvhperf\EngineTest\IntegrationTests\Release\TestVulkanSponzaRenderGraph.exe'
+          $exe = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $exe) {
-            $exe = Get-ChildItem -Recurse -Filter 'TestVulkanSponzaRenderGraph.exe' -Path 'build-bvhperf' |
+            $exe = Get-ChildItem -Path . -Recurse -Filter 'TestVulkanSponzaRenderGraph.exe' -ErrorAction SilentlyContinue |
                    Select-Object -First 1 -ExpandProperty FullName
           }
-          if (-not $exe) { Write-Host "::error::TestVulkanSponzaRenderGraph.exe not found"; exit 1 }
+          if (-not $exe) {
+            Write-Host "::error::TestVulkanSponzaRenderGraph.exe not found; probed:"
+            $cands | ForEach-Object { Write-Host "::error::cand $_" }
+            Select-String -Path 'build-bvhperf.log' -Pattern 'SponzaRenderGraph' -ErrorAction SilentlyContinue |
+              Select-Object -First 8 | ForEach-Object { Write-Host "::error::msbuild $($_.Line)" }
+            exit 1
+          }
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path bvh-out | Out-Null
           Write-Output "[bvh-perf] exe = $exe"
-          Write-Output $exe | Out-File -FilePath ci-out/exe-path.txt -Encoding utf8
+          Write-Output $exe | Out-File -FilePath bvh-out/exe-path.txt -Encoding utf8
 
       - name: Run perf groups (timing-only, Dynamic GI standard)
+        if: (inputs.mode || 'full') != 'configure'
         shell: powershell
         run: |
-          $exe = (Get-Content ci-out/exe-path.txt -Raw).Trim()
+          $exe = (Get-Content bvh-out/exe-path.txt -Raw).Trim()
           $groups = '${{ inputs.groups }}'
           if (-not $groups) { $groups = 'gi0,dyn-gi,dyn-gi-sah,dyn-gi-upper,dyn-gi-lbvh,dyn-gi-hlbvh' }
           $frames = '${{ inputs.frames }}'
           if (-not $frames) { $frames = '420' }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/perf/run_bvh_perf.ps1 `
-            -Binary $exe -OutDir ci-out/bvh-perf -Groups $groups -Frames ([int]$frames)
+            -Binary $exe -OutDir bvh-out -Groups $groups -Frames ([int]$frames)
 
       - name: Publish report to job summary
         if: always()
         shell: powershell
         run: |
-          $md = 'ci-out/bvh-perf/report.md'
+          $md = 'bvh-out/report.md'
           if (Test-Path $md) {
             Get-Content $md -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           } else {
             "## bvh-perf`n`nreport.md 未生成（见组日志）`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           }
-          if (Test-Path 'ci-out/bvh-perf/meta.txt') {
-            "``````" + "`n" + (Get-Content 'ci-out/bvh-perf/meta.txt' -Raw) + "``````" + "`n" |
+          if (Test-Path 'bvh-out/meta.txt') {
+            "``````" + "`n" + (Get-Content 'bvh-out/meta.txt' -Raw) + "``````" + "`n" |
               Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           }
 
@@ -222,8 +300,8 @@ jobs:
         with:
           name: bvh-perf-${{ github.run_id }}
           path: |
-            ci-out/bvh-perf/**
-            !ci-out/bvh-perf/**/*.err
+            bvh-out/**
+            !bvh-out/**/*.err
             cmake-bvhperf.log
             build-bvhperf.log
           retention-days: 30

@@ -37,6 +37,19 @@ public sealed class ModelSidecarTests
     }
 
     [Fact]
+    public void Load_ReadsContentToolsSubmeshMetadata()
+    {
+        using var temp = new TestInfrastructure.TemporaryDirectory();
+        var path = Path.Combine(temp.Path, "native.model.json");
+        File.WriteAllText(path, """
+            {"submeshes":[{"name":"Head","lod_id":1,"lod_index":2,"mesh_index":3,"material_index":4,"vertex_count":8,"index_count":12}]}
+            """);
+        var submesh = Assert.Single(Assert.IsType<ModelSidecar>(ModelSidecar.Load(path)).Submeshes);
+        Assert.Equal((1u, 2u, 3u, 4u, 8u, 12u),
+            (submesh.LodId, submesh.LodIndex, submesh.MeshIndex, submesh.MaterialIndex, submesh.VertexCount, submesh.IndexCount));
+    }
+
+    [Fact]
     public void Load_Returns_Null_For_Missing_File()
     {
         Assert.Null(ModelSidecar.Load("/tmp/does-not-exist-" + Guid.NewGuid() + ".model.json"));
@@ -64,6 +77,7 @@ public sealed class ModelSidecarTests
         Assert.Contains("\"submeshes\"", text);
         Assert.Contains("\"vertexCount\"", text);
         Assert.Contains("\"materialIndex\"", text);
+        Assert.DoesNotContain("\"material_index\"", text);
     }
 
     [Fact]

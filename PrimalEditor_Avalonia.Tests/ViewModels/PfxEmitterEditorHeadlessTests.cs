@@ -89,11 +89,15 @@ public sealed class PfxEmitterEditorHeadlessTests
         }
     }
 
-    [Fact]
-    public async Task TypedParamEdit_EnablesSaveButton_AndPersistsNumberOnSaveClick()
+    [Theory]
+    [InlineData(1500, 950, 1.0)]
+    [InlineData(900, 600, 2.0)]
+    public async Task TypedParamEdit_EnablesSaveButton_AndPersistsNumberOnSaveClick(
+        int width, int height, double scale)
     {
-        var session = HeadlessUnitTestSession.StartNew(typeof(ThemeHeadlessTestApp));
-        await session.Dispatch(() =>
+        // Use the headless input backend with the editor's Warcraft control templates.
+        using var session = HeadlessUnitTestSession.StartNew(typeof(ThemeTestApp));
+        await session.Dispatch<bool>(async () =>
         {
             InjectSchema();
             var path = Path.Combine(Path.GetTempPath(), $"pfx_headless_{Guid.NewGuid():N}.pfx_emitter");
@@ -108,8 +112,9 @@ public sealed class PfxEmitterEditorHeadlessTests
                 });
 
                 var view = new PfxEmitterEditorView { DataContext = vm };
-                var window = new Window { Content = view, Width = 1500, Height = 950 };
+                var window = new Window { Content = view, Width = width, Height = height };
                 window.Show();
+                window.SetRenderScaling(scale);
                 Dispatcher.UIThread.RunJobs();
                 try
                 {
@@ -133,6 +138,8 @@ public sealed class PfxEmitterEditorHeadlessTests
                     Dispatcher.UIThread.RunJobs();
 
                     Assert.True(vm.IsDirty, "typed param edit must raise the dirty flag");
+                    Assert.True(((PrimalEditor_Avalonia.Editors.IAssetEditor)vm).IsDirty,
+                        "the editor host must also see the unsaved edit");
                     Assert.Equal("200", vm.AllModules.Single(m => m.Name == "SpawnRate")
                         .Params.Single(p => p.Name == "rate").Value);
 
@@ -147,19 +154,36 @@ public sealed class PfxEmitterEditorHeadlessTests
                     Assert.True(discardButton.IsEnabled);
 
                     // 真实点击 Save（走输入管线的 Click 路径）
-                    var center = new Point(saveButton.Bounds.Width / 2, saveButton.Bounds.Height / 2);
+                    window.UpdateLayout();
+                    // Click the padding, so text glyphs cannot supply the button hit target.
+                    var insidePadding = new Point(saveButton.Padding.Left / 2, saveButton.Bounds.Height / 2);
                     var m = saveButton.TransformToVisual(window)
                         ?? throw new InvalidOperationException("Save button not laid out");
-                    var screenPoint = m.Transform(center);
+                    var screenPoint = m.Transform(insidePadding);
+                    var hit = window.InputHitTest(screenPoint) as Visual;
+                    Assert.True(hit == saveButton || hit?.GetVisualAncestors().Contains(saveButton) == true,
+                        $"Save at {screenPoint} should be hittable in {window.ClientSize} ({window.RenderScaling}x). Hit: {hit}.");
+                    var clicks = 0;
+                    saveButton.Click += (_, _) => clicks++;
                     window.MouseDown(screenPoint, MouseButton.Left);
                     window.MouseUp(screenPoint, MouseButton.Left);
                     Dispatcher.UIThread.RunJobs();
 
-                    Assert.False(vm.IsDirty, "Save click must clear the dirty flag");
+                    Assert.True(clicks == 1,
+                        $"Save did not receive the click at {screenPoint}. Hit: {window.InputHitTest(screenPoint)}.");
+                    Assert.False(vm.IsDirty, $"Save click must clear the dirty flag. Status: {vm.StatusLine}");
                     using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
                     var el = doc.RootElement.GetProperty("stages").GetProperty("spawn")[0].GetProperty("rate");
                     Assert.Equal(System.Text.Json.JsonValueKind.Number, el.ValueKind);
                     Assert.Equal(200f, el.GetSingle());
+                    Assert.Single(vm.UndoRedo.UndoStack);
+                    // Let the dispatcher pass the 700 ms text-edit coalescing deadline.
+                    await Task.Delay(TimeSpan.FromMilliseconds(800));
+                    Assert.False(vm.IsDirty, "a pending undo snapshot must not re-dirty the saved asset");
+                    Assert.False(saveButton.IsEnabled);
+                    vm.UndoRedo.Undo();
+                    Assert.Equal("50", vm.AllModules.Single(m => m.Name == "SpawnRate")
+                        .Params.Single(p => p.Name == "rate").Value);
                 }
                 finally
                 {
@@ -167,6 +191,7 @@ public sealed class PfxEmitterEditorHeadlessTests
                 }
             }
             finally { File.Delete(path); }
+            return true;
         }, CancellationToken.None);
     }
 }

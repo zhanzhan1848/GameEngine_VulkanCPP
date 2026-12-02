@@ -1,5 +1,5 @@
 {
-  "$version": "031d1796129426c6",
+  "$version": "b025e3544dc571c2",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -1099,6 +1099,34 @@
       "description": "结束运行：surface 模式的 runtime 预览先于外部进程——预览激活时退出预览并恢复编辑器渲染路径（PipelineSetEditorMode(true) + 编辑器相机 + 叠层）；否则停止 window/fixed 模式启动的 PrimalPlayer 进程（若有）。幂等：两者都不活跃时返回 stopped=false 而非错误。",
       "example": "{}",
       "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "scan.export-demo",
+      "channel": "editor",
+      "description": "把已知模型小样本（桌子+纸箱+0.5m 尺子尺寸标记，两种材质，一盏点光+相机）写成 .primalscan 交换包（版本化 ZIP：manifest.json + 自包含 model.glb + scene.json，全部带 SHA-256）。不依赖打开的项目——冻结 M2 交换格式用。临时文件→回读校验→原子提交。",
+      "example": "{\"path\":\"./studiodesk.primalscan\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "scan.import",
+      "channel": "editor",
+      "description": "导入 .primalscan 扫描包：校验版本/大小/SHA-256/路径范围 → 解包到 Content/Scans/<扫描ID>-r<修订>/（项目相对路径，随项目走）→ 复用 GLB 导入管线烘焙网格 → 经 Scene/GameEntity + UndoRedo 插入扫描模型、点光与相机实体。相同修订重复导入复用解包资产、不重复建实体（返回 reused=true）。包损坏/版本不符/校验失败返回错误并点名文件。",
+      "example": "{\"path\":\"./studiodesk.primalscan\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
       "returns": "object"
     },
     {

@@ -100,6 +100,40 @@ public sealed class GeometryDataTests
         Assert.False(geom.Load(path));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Load_ConsumesFlaggedLightmapAndCardSections(bool versionedCards, bool truncateSurfels)
+    {
+        using var temp = new TestInfrastructure.TemporaryDirectory();
+        var path = Path.Combine(temp.Path, "baked.mesh");
+        using (var bw = new BinaryWriter(File.Create(path)))
+        {
+            WriteU32String(bw, "Scene");
+            bw.Write(0u); // materials
+            bw.Write(1u); // LOD groups
+            WriteU32String(bw, "LOD0");
+            bw.Write(truncateSurfels ? 1u : 2u);
+            WriteMesh(bw, "Baked", 0, 0, 0, 0x30, 3, 2, 3, 0);
+            bw.Write(0x4D4C5655u); // UVLM
+            bw.Write(3u);
+            bw.Write(new byte[3 * 2 * sizeof(float)]);
+            bw.Write(versionedCards ? 0x32424443u : 0x4B424443u); // CDB2 or CDBK
+            if (versionedCards) bw.Write(2u);
+            bw.Write(1u);
+            bw.Write(new byte[32]);
+            bw.Write(1u);
+            bw.Write(new byte[truncateSurfels ? 31 : 32]);
+            if (!truncateSurfels) WriteMesh(bw, "Next", 0, 0, 0, 0, 3, 2, 3, 0);
+        }
+
+        var geometry = new MeshGeometry();
+        Assert.Equal(!truncateSurfels, geometry.Load(path));
+        if (truncateSurfels) Assert.Empty(geometry.LODs);
+        else Assert.Equal("Next", Assert.Single(geometry.LODs).Meshes[1].Name);
+    }
+
     [Fact]
     public void Load_Rejects_Buffer_Size_That_Exceeds_Remaining_File()
     {

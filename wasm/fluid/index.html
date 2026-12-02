@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>流体模拟 · Game Engine Demos</title>
+  <link rel="stylesheet" href="./viewer.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>流体模拟</h1>
+      <nav aria-label="流体示例">
+        <button type="button" data-case="0" aria-pressed="true">水滴撞击</button>
+        <button type="button" data-case="1" aria-pressed="false">蘑菇烟云</button>
+        <button type="button" data-case="6" aria-pressed="false">烟迹爆发</button>
+        <button type="button" data-case="7" aria-pressed="false">连环烟团</button>
+        <button type="button" data-case="2" aria-pressed="false">水与浮球</button>
+        <button type="button" data-case="3" aria-pressed="false">循环喷泉</button>
+        <button type="button" data-case="4" aria-pressed="false">风浪海面</button>
+        <button type="button" data-case="5" aria-pressed="false">溃坝冲流</button>
+      </nav>
+    </header>
+    <section class="stage" aria-label="实时三维视图">
+      <canvas id="view" tabindex="0" aria-label="模拟画面，可拖动旋转、滚轮或双指缩放，方向键旋转，加减键缩放"></canvas>
+      <div id="message" role="status">正在载入原生求解器…</div>
+      <div class="view-tools">
+        <span class="mouse-hint">拖动旋转 · 滚轮缩放</span>
+        <span class="touch-hint">单指旋转 · 双指缩放</span>
+        <button id="camera" type="button" title="恢复初始机位">复位视角</button>
+      </div>
+    </section>
+    <section class="controls" aria-label="模拟控制">
+      <div class="transport">
+        <button type="button" id="play" class="primary" disabled>暂停</button>
+        <button type="button" id="restart" disabled>重新开始</button>
+        <button type="button" id="push" class="impulse" hidden disabled>向下推球</button>
+      </div>
+      <label class="speed">模拟精度
+        <select id="quality" title="切换精度会重新开始当前示例">
+          <option value="high" selected>高精度</option><option value="standard">标准</option>
+        </select>
+      </label>
+      <label class="speed">模拟速度
+        <select id="speed" disabled>
+          <option value="0.25">0.25×</option><option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option><option value="2">2×</option>
+        </select>
+      </label>
+      <a id="recording" href="./water-reference.mp4" target="_blank" rel="noopener">原生 Player 实录 ↗</a>
+    </section>
+    <dl class="metrics" aria-label="原生求解器数据">
+      <div><dt>模拟时间</dt><dd><output id="time">—</output> <small>s</small></dd></div>
+      <div hidden><dt>水粒子数</dt><dd id="particles">—</dd></div>
+      <div class="mesh-metric"><dt>表面三角形</dt><dd id="triangles">—</dd></div>
+      <div class="smoke-metric" hidden><dt>烟场网格</dt><dd id="grid">—</dd></div>
+      <div class="ball-metric" hidden><dt>水对球的竖直力</dt><dd><output id="lift">—</output> <small>N</small></dd></div>
+      <div class="ball-metric" hidden><dt>球对水的竖直力</dt><dd><output id="reaction">—</output> <small>N</small></dd></div>
+      <div class="ball-metric" hidden><dt>局部水位</dt><dd><output id="level">—</output> <small>m</small></dd></div>
+      <div class="ball-metric" hidden><dt>球体浸没比例</dt><dd><output id="submersion">—</output> <small>%</small></dd></div>
+    </dl>
+  </main>
+  <script type="module" src="./viewer.js"></script>
+</body>
+</html>

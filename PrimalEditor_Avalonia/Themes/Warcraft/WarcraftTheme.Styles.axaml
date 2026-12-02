@@ -69,7 +69,7 @@
     <Setter Property="FocusAdorner" Value="{x:Null}"/>
     <Setter Property="Template">
       <ControlTemplate>
-        <Panel>
+        <Panel Background="Transparent">
           <ctrl:NineSliceImage Name="PART_Frame"
                                Source="avares://PrimalEditor_Avalonia/Assets/Textures/Warcraft/button-normal.png"
                                Slice="5" Scale="4.4"/>
