@@ -15,7 +15,6 @@ public class AssetEditorHost : Window
     public AssetEditorViewModel ViewModel { get; }
 
     private readonly AssetEditorStatusBar _statusBar = new();
-    private L? _initialWindowState;
     private DispatcherTimer? _saveLayoutTimer;
     // Bypass the dirty prompt on the follow-up Close() after the user
     // picked save/discard; otherwise OnClosing re-prompts forever.
@@ -24,32 +23,16 @@ public class AssetEditorHost : Window
     public AssetEditorHost(AssetEditorViewModel vm, L? initialState = null)
     {
         ViewModel = vm;
-        _initialWindowState = initialState;
         DataContext = vm;
-        ApplyInitialBounds();
+        var preferred = vm.PreferredInitialSize;
+        Width = initialState?.W > 0 ? initialState.W : preferred?.W ?? 900;
+        Height = initialState?.H > 0 ? initialState.H : preferred?.H ?? 700;
+        EditorWindowPlacement.Fit(this, initialState == null ? null : new PixelPoint(initialState.X, initialState.Y));
+        if (initialState?.State == 1) WindowState = Avalonia.Controls.WindowState.Maximized;
         Content = BuildLayout(vm);
         InstallKeyboardShortcuts();
         vm.PropertyChanged += OnViewModelPropertyChanged;
         UpdateTitle();
-    }
-
-    private void ApplyInitialBounds()
-    {
-        if (_initialWindowState != null)
-        {
-            var s = _initialWindowState;
-            WindowStartupLocation = WindowStartupLocation.Manual;
-            Position = new Avalonia.PixelPoint(s.X, s.Y);
-            Width = s.W;
-            Height = s.H;
-            WindowState = s.State == 1 ? Avalonia.Controls.WindowState.Maximized : Avalonia.Controls.WindowState.Normal;
-        }
-        else
-        {
-            var preferred = ViewModel.PreferredInitialSize;
-            Width = preferred?.W ?? 900;
-            Height = preferred?.H ?? 700;
-        }
     }
 
     private object BuildLayout(AssetEditorViewModel vm)

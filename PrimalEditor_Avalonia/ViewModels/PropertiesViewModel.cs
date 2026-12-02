@@ -802,6 +802,7 @@ public class PropertiesViewModel : ViewModelBase
     {
         set
         {
+            SetHierarchyError(string.Empty);
             var ms = new MSEntity();
             LuaActivate(this);
             if (value != null)
@@ -823,7 +824,7 @@ public class PropertiesViewModel : ViewModelBase
             }
             else
             {
-                Transform = new MSTransform(ms);
+                Transform = ms.SelectedEntities.Any(e => e.GetTransform() != null) ? new MSTransform(ms) : null;
                 Light = HasCommonComponent<LightComponent>(ms) ? new MSLight(ms) : null;
                 Camera = HasCommonComponent<CameraComponent>(ms) ? new MSCamera(ms) : null;
                 MeshRenderer = HasCommonComponent<MeshRendererComponent>(ms) ? new MSMeshRenderer(ms) : null;
@@ -990,6 +991,57 @@ public class PropertiesViewModel : ViewModelBase
                 _msEntity.SelectedEntities[0].Name = value;
                 OnPropertyChanged();
             }
+        }
+    }
+
+    public string HierarchyTransformError { get; private set; } = string.Empty;
+    public bool HasHierarchyTransformError => HierarchyTransformError.Length != 0;
+
+    private void SetHierarchyError(string error)
+    {
+        if (HierarchyTransformError == error) return;
+        HierarchyTransformError = error;
+        OnPropertyChanged(nameof(HierarchyTransformError));
+        OnPropertyChanged(nameof(HasHierarchyTransformError));
+        if (error.Length != 0) Logger.Warning(error);
+    }
+
+    internal void RefreshHierarchyTransform(GameEntity entity)
+    {
+        if (!_msEntity.SelectedEntities.Contains(entity)) return;
+        Transform = _msEntity.SelectedEntities.Any(e => e.GetTransform() != null) ? new MSTransform(_msEntity) : null;
+        OnPropertyChanged(nameof(Transform));
+        OnPropertyChanged(nameof(InheritParentTransform));
+        NotifyTransformPropertiesChanged();
+    }
+
+    public bool InheritParentTransform
+    {
+        get => _msEntity.SelectedEntities.Count == 1 && _msEntity.SelectedEntities[0].InheritParentTransform;
+        set
+        {
+            if (_msEntity.SelectedEntities.Count != 1) return;
+            var entity = _msEntity.SelectedEntities[0];
+            var old = entity.InheritParentTransform;
+            if (old == value) return;
+            var before = HierarchyTransform.Capture(entity);
+            if (!HierarchyTransform.TryKeepWorld(entity, value ? entity.Parent : null, out var after, out var error))
+            {
+                SetHierarchyError(error);
+                OnPropertyChanged(nameof(InheritParentTransform));
+                return;
+            }
+            void Apply(bool inherit, TransformData? pose)
+            {
+                SetHierarchyError(string.Empty);
+                entity.InheritParentTransform = inherit;
+                HierarchyTransform.Restore(entity, pose);
+                PushTransformsToNativeCallback?.Invoke(entity.Parent is { } parent ? new[] {parent, entity} : new[] {entity});
+                RefreshHierarchyTransform(entity);
+                MarkProjectDirty();
+            }
+            Apply(value, after);
+            TryGetUndoRedo()?.Add(new DelegateAction("Inherit parent transform", () => Apply(old, before), () => Apply(value, after)));
         }
     }
 
@@ -1320,6 +1372,7 @@ public class PropertiesViewModel : ViewModelBase
     {
         OnPropertyChanged(nameof(EntityName));
         OnPropertyChanged(nameof(IsEnabled));
+        OnPropertyChanged(nameof(InheritParentTransform));
         NotifyTransformPropertiesChanged();
 
         Light?.Refresh();

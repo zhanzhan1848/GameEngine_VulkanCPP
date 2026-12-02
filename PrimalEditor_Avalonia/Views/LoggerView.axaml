@@ -6,23 +6,16 @@
 
     <Grid RowDefinitions="Auto,*">
 
-        <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto" Margin="8,6">
-            <StackPanel Grid.Column="0" Orientation="Horizontal">
-                <TextBlock Text="▮ LOGGER"
-                           FontFamily="{DynamicResource FontDisplay}"
-                           FontWeight="SemiBold" FontSize="13" LetterSpacing="1"
-                           Foreground="{DynamicResource ElectricBlueBrush}"
-                           VerticalAlignment="Center"/>
-            </StackPanel>
-            <CheckBox Grid.Column="1" Content="Auto-scroll" IsChecked="{Binding AutoScroll}" Margin="8,0"
+        <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="4" Margin="4,2">
+            <CheckBox Content="Auto-scroll" IsChecked="{Binding AutoScroll}"
                       Foreground="{DynamicResource PrimaryTextBrush}"/>
-            <ComboBox Grid.Column="2" SelectedIndex="{Binding MinLevelIndex}" Margin="8,0" Width="110">
+            <ComboBox Grid.Column="1" SelectedIndex="{Binding MinLevelIndex}" MaxWidth="120" HorizontalAlignment="Stretch">
                 <ComboBoxItem Content="Debug"/>
                 <ComboBoxItem Content="Info"/>
                 <ComboBoxItem Content="Warning"/>
                 <ComboBoxItem Content="Error"/>
             </ComboBox>
-            <Button Grid.Column="3" Content="Clear" Click="OnClearClick" Margin="8,0,0,0" Width="70"/>
+            <Button Grid.Column="2" Content="Clear" Click="OnClearClick" Padding="8,2"/>
         </Grid>
 
         <Border Grid.Row="1" Background="{DynamicResource VoidBrush}" BorderBrush="{DynamicResource ElectricBlueBrush}"

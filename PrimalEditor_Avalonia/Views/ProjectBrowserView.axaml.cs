@@ -16,6 +16,7 @@ public partial class ProjectBrowserView : Window
     public ProjectBrowserView()
     {
         InitializeComponent();
+        Common.EditorWindowPlacement.Fit(this);
     }
 
     public ProjectBrowserView(ProjectBrowserViewModel vm) : this()

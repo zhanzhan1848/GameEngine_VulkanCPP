@@ -1,22 +1,44 @@
 using System;
+using System.Diagnostics;
 using Avalonia.Threading;
 using PrimalEditor_Avalonia.Common;
 
 namespace PrimalEditor_Avalonia.Native;
 
 /// <summary>
-/// Per-frame tick that drives async asset uploads and keeps the C++ engine in sync.
-/// Hooked into Avalonia's render loop.
+/// Application dispatcher timer for asset uploads. It also advances the shared
+/// simulation clock during standalone SIM, with or without a visible viewport.
 /// </summary>
 public static class EngineTick
 {
     private static DispatcherTimer? _timer;
     private static int _lastPendingCount;
+    internal static EditorSimulationClock Simulation { get; private set; } = new(Stopwatch.Frequency);
+
+    internal static void SetPhysicsRunning(bool running)
+    {
+        if (NativeEngineBridge.PhysicsIsRunning() == running) return;
+        if (!Simulation.HasPlayViewport)
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (!running) AdvanceStandaloneSimulation(now);
+            Simulation.Reset(now);
+        }
+        NativeEngineBridge.PhysicsSetRunning(running);
+    }
+
+    private static void AdvanceStandaloneSimulation(long now)
+    {
+        int steps = Simulation.StepsDue(null, now);
+        for (int i = 0; i < steps; ++i)
+            NativeEngineBridge.PipelineTick(EditorSimulationClock.StepSeconds);
+    }
 
     public static void Start()
     {
         if (_timer != null) return;
-        _timer = new DispatcherTimer
+        Simulation.Reset(Stopwatch.GetTimestamp());
+        _timer = new DispatcherTimer(DispatcherPriority.Normal)
         {
             Interval = TimeSpan.FromMilliseconds(16),
         };
@@ -29,6 +51,7 @@ public static class EngineTick
     {
         _timer?.Stop();
         _timer = null;
+        Simulation = new EditorSimulationClock(Stopwatch.Frequency);
         Logger.Info("Engine tick stopped");
     }
 
@@ -38,6 +61,8 @@ public static class EngineTick
 
         try
         {
+            if (!Simulation.HasPlayViewport && NativeEngineBridge.PhysicsIsRunning())
+                AdvanceStandaloneSimulation(Stopwatch.GetTimestamp());
             NativeEngineBridge.TickAssetSystem();
 
             var pending = (int)NativeEngineBridge.GetPendingUploadCount();

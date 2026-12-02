@@ -29,6 +29,7 @@ public sealed class SceneRuntimeSynchronizer
     public static void NotifyMaterialSaved(AssetGuid guid) => MaterialSavedOnDisk?.Invoke(guid);
 
     private readonly INativeEngineBridgeLike _bridge;
+    private static readonly Transform IdentityTransform = new();
     private readonly RuntimeEntityMap _entities;
     private readonly RuntimeAssetMap _assets;
     private readonly RuntimeMaterialMap _materials;
@@ -87,23 +88,58 @@ public sealed class SceneRuntimeSynchronizer
         if (!_bridge.IsLoaded) return;
         foreach (var entity in entities)
         {
-            var transform = entity.GetTransform();
-            if (transform is null) continue;
             if (_entities.GetEntityId(entity.EntityGuid) is not { } runtimeId) continue;
-
-            _bridge.SetEntityTransform(runtimeId,
-                new[] { transform.PositionX, transform.PositionY, transform.PositionZ },
-                new[] { transform.RotationX, transform.RotationY, transform.RotationZ },
-                new[] { transform.ScaleX, transform.ScaleY, transform.ScaleZ });
+            var transform = entity.GetTransform() ?? IdentityTransform;
+            PushAuthoredTransform(entity, runtimeId, transform);
 
             // PFX 发射器跟随实体位置（拖拽 gizmo / 属性面板改位置即生效）
             if (entity.GetComponent<PrimalEditor_Avalonia.Components.ParticleFXComponent>() != null
                 && PfxEmitterByRuntime.TryGetValue(runtimeId, out var pfxId))
             {
-                _bridge.PfxSetEmitterPosition(pfxId,
-                    transform.PositionX, transform.PositionY, transform.PositionZ);
+                PushEmitterPosition(entity, runtimeId, pfxId, transform);
             }
         }
+        RefreshParentedEmitters();
+    }
+
+    private void PushEmitterPosition(GameEntity entity, uint runtimeId, uint emitter, Transform authored)
+    {
+        var attached = entity.InheritParentTransform && entity.Parent is not null;
+        _bridge.PfxBindEmitterEntity(emitter, attached ? runtimeId : NativeEngineBridge.InvalidEntityId);
+        if (attached)
+        {
+            var world = _bridge.GetWorldPosition(runtimeId);
+            _bridge.PfxSetEmitterPosition(emitter, world.x, world.y, world.z);
+        }
+        else
+            _bridge.PfxSetEmitterPosition(emitter, authored.PositionX, authored.PositionY, authored.PositionZ);
+    }
+
+    internal void RefreshParentedEmitters()
+    {
+        if (PfxEmitterByRuntime.Count == 0) return;
+        foreach (var e in _live)
+            if (e.InheritParentTransform && e.Parent is not null
+                && _entities.GetEntityId(e.EntityGuid) is { } id && PfxEmitterByRuntime.TryGetValue(id, out var emitter))
+                PushEmitterPosition(e,id,emitter,e.GetTransform() ?? IdentityTransform);
+    }
+
+    private void PushAuthoredTransform(GameEntity entity, uint id, Transform t)
+    {
+        uint parentId = NativeEngineBridge.InvalidEntityId;
+        if (entity.InheritParentTransform && entity.Parent is { } parent)
+        {
+            if (_entities.GetEntityId(parent.EntityGuid) is not { } mapped)
+                throw new InvalidOperationException($"Unresolved transform parent for {entity.Name}");
+            parentId = mapped;
+        }
+        if (!_bridge.SetTransformParent(id, parentId))
+            throw new InvalidOperationException($"Invalid transform parent for {entity.Name}");
+        _bridge.SetRenderProxyInheritance(id, parentId != NativeEngineBridge.InvalidEntityId ||
+            entity.Children.Any(child => child.InheritParentTransform));
+        _bridge.SetLocalTransform(id,
+            new[] {t.PositionX,t.PositionY,t.PositionZ}, new[] {t.RotationX,t.RotationY,t.RotationZ},
+            new[] {t.ScaleX,t.ScaleY,t.ScaleZ});
     }
 
     public void Teardown()
@@ -196,11 +232,13 @@ public sealed class SceneRuntimeSynchronizer
                 position?.PositionX ?? 0f,
                 position?.PositionY ?? 0f,
                 position?.PositionZ ?? 0f);
-            if (entityId == 0 || entityId == NativeEngineBridge.InvalidEntityId) continue;
+            if (entityId == NativeEngineBridge.InvalidEntityId) continue;
             _entities.Register(entity.EntityGuid, entityId);
             _live.Add(entity);
         }
 
+        // Resolve all parent IDs before creating physics bodies from their world pose.
+        PushTransforms(_live);
         foreach (var entity in _live)
         {
             var meshRenderer = entity.GetComponent<MeshRendererComponent>();
@@ -383,10 +421,7 @@ public sealed class SceneRuntimeSynchronizer
                     continue;
                 }
                 RegisterPfxRuntimeEmitter(runtimeId, pfx.AssetPath, pfxEmitterId);
-                var emitTransform = entity.GetTransform();
-                if (emitTransform is not null)
-                    _bridge.PfxSetEmitterPosition(pfxEmitterId,
-                        emitTransform.PositionX, emitTransform.PositionY, emitTransform.PositionZ);
+                PushEmitterPosition(entity, runtimeId, pfxEmitterId, entity.GetTransform() ?? IdentityTransform);
                 foreach (var (paramName, paramValue) in pfx.ExposedParams)
                 {
                     _bridge.PfxSetExposedParam(pfxEmitterId, PfxHash.HashName(paramName), paramValue);
@@ -396,19 +431,14 @@ public sealed class SceneRuntimeSynchronizer
 
             BindEditorHelperMesh(entity, runtimeId);
 
-            var transform = entity.GetTransform();
-            if (transform is null) continue;
-            _bridge.SetEntityTransform(runtimeId,
-                new[] { transform.PositionX, transform.PositionY, transform.PositionZ },
-                new[] { transform.RotationX, transform.RotationY, transform.RotationZ },
-                new[] { transform.ScaleX, transform.ScaleY, transform.ScaleZ });
+            var transform = entity.GetTransform() ?? IdentityTransform;
+            PushAuthoredTransform(entity, runtimeId, transform);
 
             // PFX 发射器跟随实体位置（拖拽 gizmo / 属性面板改位置即生效）
             if (entity.GetComponent<PrimalEditor_Avalonia.Components.ParticleFXComponent>() != null
                 && PfxEmitterByRuntime.TryGetValue(runtimeId, out var pfxId))
             {
-                _bridge.PfxSetEmitterPosition(pfxId,
-                    transform.PositionX, transform.PositionY, transform.PositionZ);
+                PushEmitterPosition(entity, runtimeId, pfxId, transform);
             }
         }
 
@@ -521,7 +551,7 @@ public sealed class SceneRuntimeSynchronizer
         // editor document during Play must still serialize the authored transform.
         foreach (var (guid, data) in frame.Transforms)
             if (guid != Guid.Empty && _entities.GetEntityId(new EntityGuid(guid)) is { } id)
-                _bridge.SetEntityTransform(id,
+                _bridge.SetLocalTransform(id,
                     new[] { data.PositionX, data.PositionY, data.PositionZ },
                     new[] { data.RotationX, data.RotationY, data.RotationZ },
                     new[] { data.ScaleX, data.ScaleY, data.ScaleZ });
@@ -670,8 +700,7 @@ public sealed class SceneRuntimeSynchronizer
 
         var transform = entity.GetTransform();
         if (transform is not null)
-            _bridge.PfxSetEmitterPosition(newId,
-                transform.PositionX, transform.PositionY, transform.PositionZ);
+            PushEmitterPosition(entity, runtimeId, newId, transform);
         foreach (var (paramName, paramValue) in pfx.ExposedParams)
             _bridge.PfxSetExposedParam(newId, PfxHash.HashName(paramName), paramValue);
 
@@ -856,10 +885,7 @@ public sealed class SceneRuntimeSynchronizer
         var transform = entity.GetTransform();
         if (transform != null)
         {
-            _bridge.SetEntityTransform(runtimeId,
-                new[] { transform.PositionX, transform.PositionY, transform.PositionZ },
-                new[] { transform.RotationX, transform.RotationY, transform.RotationZ },
-                new[] { transform.ScaleX, transform.ScaleY, transform.ScaleZ });
+            PushAuthoredTransform(entity, runtimeId, transform);
         }
 
         var appliedAnyGraph = false;
@@ -992,9 +1018,10 @@ public sealed class SceneRuntimeSynchronizer
             position?.PositionX ?? 0f,
             position?.PositionY ?? 0f,
             position?.PositionZ ?? 0f);
-        if (entityId == 0 || entityId == NativeEngineBridge.InvalidEntityId) return;
+        if (entityId == NativeEngineBridge.InvalidEntityId) return;
         _entities.Register(entity.EntityGuid, entityId);
         if (!_live.Contains(entity)) _live.Add(entity);
+        PushAuthoredTransform(entity, entityId, position ?? IdentityTransform);
 
         var meshRenderer = entity.GetComponent<MeshRendererComponent>();
         if (meshRenderer != null
@@ -1064,13 +1091,7 @@ public sealed class SceneRuntimeSynchronizer
 
             BindEditorHelperMesh(entity, runtimeId);
 
-            if (position != null)
-            {
-                _bridge.SetEntityTransform(runtimeId,
-                    new[] { position.PositionX, position.PositionY, position.PositionZ },
-                    new[] { position.RotationX, position.RotationY, position.RotationZ },
-                    new[] { position.ScaleX, position.ScaleY, position.ScaleZ });
-            }
+            PushAuthoredTransform(entity, runtimeId, position ?? IdentityTransform);
         }
 
         // 新实体注册后全量重推（幂等；BindEditorHelperMesh 同样会产生管线

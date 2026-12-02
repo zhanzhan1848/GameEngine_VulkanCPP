@@ -7,13 +7,13 @@
         Title="PRIMAL EDITOR — Project Browser"
         Width="900" Height="600"
         WindowStartupLocation="CenterScreen"
-        CanResize="False"
+        MinWidth="560" MinHeight="460"
         Background="{DynamicResource VoidBrush}">
 
     <DockPanel Margin="24">
 
         <!-- HEADER -->
-        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,30" HorizontalAlignment="Center">
+        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,16" HorizontalAlignment="Center">
             <TextBlock Text="PRIMAL EDITOR"
                        FontFamily="{DynamicResource FontDisplay}"
                        FontWeight="SemiBold" FontSize="24" LetterSpacing="1"

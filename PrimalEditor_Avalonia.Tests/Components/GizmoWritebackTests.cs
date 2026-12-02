@@ -1,11 +1,58 @@
 using PrimalEditor_Avalonia.Common;
 using PrimalEditor_Avalonia.Components;
+using PrimalEditor_Avalonia.Views;
+using PrimalEditor_Avalonia.Views.Engine3D;
+using System.Numerics;
+using System;
 using Xunit;
 
 namespace PrimalEditor_Avalonia.Tests.Components;
 
 public sealed class GizmoWritebackTests
 {
+    [Fact]
+    public void WorldAxisTranslationUnderRotatedScaledParentPreservesLocalRotationAndScale()
+    {
+        var parent = new GameEntity();
+        parent.Components.Add(new Transform { PositionX = 4, RotationZ = MathF.PI / 2, ScaleX = 2, ScaleY = 3 });
+        var child = new GameEntity { InheritParentTransform = true, Parent = parent };
+        var local = new Transform { PositionX = 1, RotationX = .3f, ScaleZ = .4f };
+        child.Components.Add(local);
+        var before = HierarchyTransform.World(child).Translation;
+        Assert.True(WorldEditorView.TryGizmoWorldDelta(child, GizmoOverlay.GizmoMode.Translate,
+            GizmoOverlay.GizmoAxis.X, 1.5f, out var pose, out var error), error);
+        pose.ApplyTo(local);
+        Assert.True(Vector3.Distance(before + 1.5f * Vector3.UnitX, HierarchyTransform.World(child).Translation) < 1e-5f);
+        Assert.Equal(.3f, local.RotationX);
+        Assert.Equal(.4f, local.ScaleZ);
+        Assert.Equal(-.5f, local.PositionY, 5);
+
+        var legacy = new GameEntity { Parent = child };
+        legacy.Components.Add(new Transform());
+        Assert.Equal(new[] { parent, legacy }, WorldEditorView.GizmoSelectionRoots(new[] { child, parent, legacy }));
+    }
+
+    [Theory]
+    [InlineData(GizmoOverlay.GizmoMode.Rotate)]
+    [InlineData(GizmoOverlay.GizmoMode.Scale)]
+    public void AttachedWorldAxisEditRetainsPivotAndConvertsLocalBasis(GizmoOverlay.GizmoMode mode)
+    {
+        var parent = new GameEntity();
+        parent.Components.Add(new Transform { PositionY = 4, RotationZ = MathF.PI / 2 });
+        var child = new GameEntity { InheritParentTransform = true, Parent = parent };
+        child.Components.Add(new Transform { PositionX = 1 });
+        var world = HierarchyTransform.World(child);
+        var edit = mode == GizmoOverlay.GizmoMode.Rotate ? Matrix4x4.CreateRotationX(.5f)
+            : Matrix4x4.CreateScale(.5f, 1, 1);
+        Assert.True(WorldEditorView.TryGizmoWorldDelta(child, mode, GizmoOverlay.GizmoAxis.X,
+            .5f, out var local, out var error), error);
+        local.ApplyTo(child.GetTransform()!);
+        var expected = world * edit;
+        expected.Translation = world.Translation;
+        var actual = HierarchyTransform.World(child);
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) Assert.Equal(expected[i, j], actual[i, j], 5);
+    }
     [Fact]
     public void TranslateX_OnlyMutatesPositionX()
     {

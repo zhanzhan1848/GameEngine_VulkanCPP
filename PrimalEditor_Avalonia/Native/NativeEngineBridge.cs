@@ -99,6 +99,10 @@ public static class NativeEngineBridge
     /// </summary>
     private static IntPtr DllImportResolver(string libraryName, System.Reflection.Assembly assembly, DllImportSearchPath? searchPath)
     {
+        // Late-bound physics, viewport and shutdown calls must use the same
+        // native world even if a build replaces the dylib on disk mid-session.
+        if (_libraryHandle != IntPtr.Zero && (libraryName == "PrimalEngine" || libraryName == LibraryMacOS))
+            return _libraryHandle;
         if (NativeLibrary.TryLoad(libraryName, assembly, searchPath, out var lib))
             return lib;
 
@@ -1073,6 +1077,11 @@ public static class NativeEngineBridge
         catch (Exception ex) { Logger.Error($"PfxEmitterCreateFromAsset({path}) failed", ex); return 0; }
     }
 
+    [DllImport("PrimalEngine", EntryPoint = "PfxBindEmitterEntity", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint _PfxBindEmitterEntity(uint emitterId, uint entityId);
+    public static uint PfxBindEmitterEntity(uint emitterId, uint entityId) =>
+        _isLoaded ? _PfxBindEmitterEntity(emitterId, entityId) : 0;
+
     [DllImport("PrimalEngine", EntryPoint = "PfxSetEmitterPosition", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint _PfxSetEmitterPosition(uint emitterId, float x, float y, float z);
 
@@ -1439,6 +1448,20 @@ public static class NativeEngineBridge
         if (!_isLoaded) return false;
         try { return _SetEntityCameraAspectRatio(entityId, aspect) != 0; }
         catch (Exception ex) { Logger.Error("SetEntityCameraAspectRatio failed", ex); return false; }
+    }
+
+    [DllImport("PrimalEngine", EntryPoint = "SetEntityTransformParent", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint _SetEntityTransformParent(uint child, uint parent, uint keepWorld);
+
+    public static bool SetEntityTransformParent(uint child, uint parent) =>
+        _isLoaded && _SetEntityTransformParent(child, parent, 0) != 0;
+
+    [DllImport("PrimalEngine", EntryPoint = "SetEntityLocalTransform", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void _SetEntityLocalTransform(uint id, float[] position, float[] rotation, float[] scale);
+
+    public static void SetEntityLocalTransform(uint id, float[] position, float[] rotation, float[] scale)
+    {
+        if (_isLoaded) _SetEntityLocalTransform(id, position, rotation, scale);
     }
 
     [DllImport("PrimalEngine", EntryPoint = "SetEntityTransform", CallingConvention = CallingConvention.Cdecl)]
@@ -1834,6 +1857,9 @@ public static class NativeEngineBridge
         try { return _PhysicsSetRunning(running ? 1u : 0u) != 0; }
         catch (Exception ex) { Logger.Error("PhysicsSetRunning failed", ex); return false; }
     }
+
+    [DllImport("PrimalEngine", EntryPoint = "PhysicsStepOnce", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void PhysicsStepOnce();
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsIsRunning", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint _PhysicsIsRunning();

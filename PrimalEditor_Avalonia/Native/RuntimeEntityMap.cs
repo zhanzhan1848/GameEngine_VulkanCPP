@@ -14,7 +14,7 @@ public sealed class RuntimeEntityMap
     public void Register(EntityGuid guid, uint entityId)
     {
         if (guid.Value == Guid.Empty) return;
-        if (entityId == 0 || entityId == NativeEngineBridge.InvalidEntityId) return;
+        if (entityId == NativeEngineBridge.InvalidEntityId) return;
         _byGuid[guid] = entityId;
     }
 

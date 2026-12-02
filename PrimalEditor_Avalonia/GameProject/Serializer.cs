@@ -235,6 +235,7 @@ public static class Serializer
                 // only scene loads keep the original identity.
                 EntityGuid = reassignGuids ? new EntityGuid(Guid.NewGuid()) : doc.EntityGuid,
                 IsEnabled = doc.IsEnabled,
+                InheritParentTransform = doc.InheritParentTransform,
             };
             map[doc.EntityGuid] = entity;
         }
@@ -313,6 +314,7 @@ public static class Serializer
                 EntityGuid = entity.EntityGuid,
                 Name = entity.Name,
                 IsEnabled = entity.IsEnabled,
+                InheritParentTransform = entity.InheritParentTransform,
                 ParentEntityGuid = parentGuid,
                 Components = new List<ComponentDocument>()
             };
@@ -412,6 +414,7 @@ public static class Serializer
             {
                 EntityGuid = entityDoc.EntityGuid,
                 IsEnabled = entityDoc.IsEnabled,
+                InheritParentTransform = entityDoc.InheritParentTransform,
                 ParentScene = scene
             };
 

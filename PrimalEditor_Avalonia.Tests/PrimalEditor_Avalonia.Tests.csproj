@@ -42,11 +42,6 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>libfbxsdk.dylib</Link>
     </None>
-    <None Include="..\Darwin\PrimalEditor_Avalonia\$(Configuration)\libPrimalEngine.dylib"
-          Condition="Exists('..\Darwin\PrimalEditor_Avalonia\$(Configuration)\libPrimalEngine.dylib')">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <Link>libPrimalEngine.dylib</Link>
-    </None>
     <None Include="..\Darwin\PrimalEditor_Avalonia\$(Configuration)\libEngineDLL.dylib"
           Condition="Exists('..\Darwin\PrimalEditor_Avalonia\$(Configuration)\libEngineDLL.dylib')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -54,4 +49,11 @@
     </None>
   </ItemGroup>
 
+  <!-- The editor's macOS alias is a symlink. Its own timestamp can predate
+       many native rebuilds. Copy the actual binary under the P/Invoke name. -->
+  <Target Name="CopyMacEngineAliasForTests" AfterTargets="Build"
+          Condition="Exists('$(TargetDir)libEngineDLL.dylib')">
+    <Copy SourceFiles="$(TargetDir)libEngineDLL.dylib" DestinationFiles="$(TargetDir)libPrimalEngine.dylib"
+          SkipUnchangedFiles="true" />
+  </Target>
 </Project>

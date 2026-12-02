@@ -78,11 +78,10 @@ public static class RuntimeSceneExporter
     /// <summary>
     /// portable=true：包写到 <c>runtime/portable/&lt;scene&gt;.primalrun</c>，
     /// 引用的 cooked mesh/纹理/脚本复制进包旁 <c>_assets/</c>，行内路径改写为
-    /// 包相对——目录整体可搬移（zip 分发/换机器解压即跑）。复制失败：跳过该
-    /// 资产并警告（包仍生成，缺项在 player 侧按各自缺省处理，不静默成功）。
+    /// 包相对，目录整体可搬移。已引用资源复制失败会中止发布并保留既有场景包。
     /// </summary>
     public static string? Export(Scene? scene, string? projectDir, bool portable,
-        Sequence.SequenceDocument? sequence = null)
+        Sequence.SequenceDocument? sequence = null, string? portableOutputDirectory = null)
     {
         if (scene == null || string.IsNullOrEmpty(projectDir)) return null;
 
@@ -91,7 +90,7 @@ public static class RuntimeSceneExporter
         ExportContext ctx;
         if (portable)
         {
-            var packageDir = Path.Combine(runtimeDir, "portable");
+            var packageDir = portableOutputDirectory ?? Path.Combine(runtimeDir, "portable");
             Directory.CreateDirectory(packageDir);
             path = Path.Combine(packageDir, $"{SanitizeFileName(scene.Name)}.primalrun");
             ctx = new ExportContext(portable: true, Path.Combine(packageDir, PortableAssetsDirName));
@@ -105,13 +104,34 @@ public static class RuntimeSceneExporter
 
         var sb = ctx.Sb;
         sb.AppendLine(FormatHeader);
+        var budgetFile = Path.Combine(projectDir, "Settings", "VisualBudget.json");
+        if (File.Exists(budgetFile))
+        {
+            using var config = System.Text.Json.JsonDocument.Parse(File.ReadAllText(budgetFile));
+            var budget = config.RootElement;
+            var work = budget.GetProperty("TargetWorkUs").GetUInt32();
+            var recovery = budget.GetProperty("RecoveryFrames").GetUInt32();
+            var materials = budget.GetProperty("MaterialBatchesPerFrame").GetUInt32();
+            var sprites = budget.GetProperty("PressureSpriteLimit").GetUInt32();
+            if (work == 0 || recovery == 0)
+                throw new InvalidDataException("TargetWorkUs and RecoveryFrames must be positive in " + budgetFile);
+            sb.AppendLine(FormattableString.Invariant($"visual_budget {work} {recovery} {materials} {sprites}"));
+        }
         sb.AppendLine($"scene \"{scene.Name.Replace("\"", "'")}\"");
+        var catalog = Path.Combine(projectDir, "Content", "Localization", "player-ui.json");
+        if (File.Exists(catalog))
+            sb.AppendLine($"player_ui \"{ToPackagePath(ctx, Path.GetFullPath(catalog), scene.Name)}\"");
         AppendEnvironment(sb, scene);
 
         var mainCameraGuid = scene.Environment.MainCameraEntityGuid;
-        foreach (var entity in Enumerate(scene.Entities))
+        var sceneEntities = Enumerate(scene.Entities).ToArray();
+        bool hasTransformEdges = sceneEntities.Any(e => e.InheritParentTransform && e.Parent is not null);
+        foreach (var entity in sceneEntities)
         {
             sb.AppendLine("entity");
+            if (hasTransformEdges) sb.AppendLine($"identity {entity.EntityGuid.Value:D}");
+            if (entity.InheritParentTransform && entity.Parent is { } parent)
+                sb.AppendLine($"transform_parent {parent.EntityGuid.Value:D}");
             sb.AppendLine($"name \"{entity.Name.Replace("\"", "'")}\"");
             AppendTransform(sb, entity);
             AppendMesh(sb, ctx, entity);
@@ -202,10 +222,10 @@ public static class RuntimeSceneExporter
                 ctx.CopiedFiles[absolutePath] = packageRelative;
                 return packageRelative;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                PrimalEditor_Avalonia.Common.Logger.Warning(
-                    $"[Run] portable copy failed for '{absolutePath}' ({ex.Message}) — entity '{entityName}' 行回退项目相对路径");
+                throw new IOException(
+                    $"Cannot package '{absolutePath}' for '{entityName}' in '{ctx.AssetsDir}': {ex.Message}", ex);
             }
         }
         var rel = AssetRegistry.GetRelativePath(absolutePath);

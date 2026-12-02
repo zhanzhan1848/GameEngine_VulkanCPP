@@ -85,17 +85,21 @@ public static class RuntimeLauncher
             $"{safe}-{DateTime.Now:yyyyMMdd-HHmmss}");
     }
 
-    /// <summary>仓库根目录：编辑器二进制在
-    /// &lt;root&gt;/Darwin/PrimalEditor_Avalonia/&lt;config&gt;/ 下，上溯三级；
-    /// 打包/测试环境可用 PRIMAL_REPO_ROOT 覆盖。</summary>
+    /// <summary>Find the engine checkout from either the apphost or the macOS .app bundle.
+    /// Packaged/test environments can specify PRIMAL_REPO_ROOT.</summary>
     public static string? ResolveRepoRoot()
     {
         var env = Environment.GetEnvironmentVariable("PRIMAL_REPO_ROOT");
         if (!string.IsNullOrEmpty(env) && Directory.Exists(env)) return env;
         var asmDir = Path.GetDirectoryName(typeof(RuntimeLauncher).Assembly.Location);
         if (asmDir == null) return null;
-        var dir = Path.GetFullPath(Path.Combine(asmDir, "..", "..", ".."));
-        return Directory.Exists(Path.Combine(dir, "Darwin")) ? dir : null;
+        for (var dir = new DirectoryInfo(asmDir); dir != null; dir = dir.Parent)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "CMakeLists.txt")) &&
+                Directory.Exists(Path.Combine(dir.FullName, "Darwin")))
+                return dir.FullName;
+        }
+        return null;
     }
 
     /// <summary>

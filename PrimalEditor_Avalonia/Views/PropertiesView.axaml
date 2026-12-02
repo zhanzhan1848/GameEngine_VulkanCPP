@@ -35,12 +35,18 @@
                        Foreground="{DynamicResource CoralBrush}"
                        Margin="0,0,0,6"/>
 
+            <CheckBox Content="Use parent-relative transform" IsChecked="{Binding InheritParentTransform, Mode=OneWay}"
+                      Click="OnInheritParentTransformClick"
+                      IsEnabled="{Binding !HasMultipleSelection}"
+                      ToolTip.Tip="Keep the world pose when switching between world and parent-relative coordinates."/>
+            <TextBlock IsVisible="{Binding HasHierarchyTransformError}" Text="{Binding HierarchyTransformError}"
+                       Foreground="{DynamicResource CoralBrush}" TextWrapping="Wrap"/>
             <TextBlock Text="Position"
                        FontFamily="{DynamicResource FontDisplay}" FontWeight="SemiBold"
                        FontSize="10" LetterSpacing="2"
                        Foreground="{DynamicResource SecondaryTextBrush}"
                        Margin="0,4,0,0"/>
-            <Grid ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto,Auto" Margin="0,3">
+            <Grid ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto" Margin="0,3">
                 <TextBlock Grid.Row="0" Grid.Column="0" Text="X" VerticalAlignment="Center"
                            Foreground="{DynamicResource ElectricBlueBrush}"
                            FontFamily="{DynamicResource FontDisplay}" FontWeight="SemiBold"/>
@@ -64,15 +70,15 @@
                 <TextBlock Grid.Row="0" Grid.Column="0" Text="X" VerticalAlignment="Center"
                            Foreground="{DynamicResource ElectricBlueBrush}"
                            FontFamily="{DynamicResource FontDisplay}" FontWeight="SemiBold"/>
-                <TextBox Grid.Row="0" Grid.Column="0" Text="{Binding RotX, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="0,0,2,0"/>
+                <TextBox Grid.Row="1" Grid.Column="0" Text="{Binding RotX, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="0,0,2,0"/>
                 <TextBlock Grid.Row="0" Grid.Column="1" Text="Y" VerticalAlignment="Center"
                            Foreground="{DynamicResource ElectricBlueBrush}"
                            FontFamily="{DynamicResource FontDisplay}" FontWeight="SemiBold"/>
-                <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding RotY, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="2,0"/>
+                <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding RotY, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="2,0"/>
                 <TextBlock Grid.Row="0" Grid.Column="2" Text="Z" VerticalAlignment="Center"
                            Foreground="{DynamicResource ElectricBlueBrush}"
                            FontFamily="{DynamicResource FontDisplay}" FontWeight="SemiBold"/>
-                <TextBox Grid.Row="0" Grid.Column="2" Text="{Binding RotZ, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="2,0,0,0"/>
+                <TextBox Grid.Row="1" Grid.Column="2" Text="{Binding RotZ, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="2,0,0,0"/>
             </Grid>
 
             <TextBlock Text="Scale"
@@ -80,19 +86,19 @@
                        FontSize="10" LetterSpacing="2"
                        Foreground="{DynamicResource SecondaryTextBrush}"
                        Margin="0,4,0,0"/>
-            <Grid ColumnDefinitions="*,*,*" RowDefinitions="Auto" Margin="0,3">
+            <Grid ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto" Margin="0,3">
                 <TextBlock Grid.Row="0" Grid.Column="0" Text="X" VerticalAlignment="Center"
                            Foreground="{DynamicResource ElectricBlueBrush}"
                            FontFamily="{DynamicResource FontDisplay}" FontWeight="SemiBold"/>
-                <TextBox Grid.Row="0" Grid.Column="0" Text="{Binding ScaleX, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="0,0,2,0"/>
+                <TextBox Grid.Row="1" Grid.Column="0" Text="{Binding ScaleX, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="0,0,2,0"/>
                 <TextBlock Grid.Row="0" Grid.Column="1" Text="Y" VerticalAlignment="Center"
                            Foreground="{DynamicResource ElectricBlueBrush}"
                            FontFamily="{DynamicResource FontDisplay}" FontWeight="SemiBold"/>
-                <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding ScaleY, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="2,0"/>
+                <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding ScaleY, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="2,0"/>
                 <TextBlock Grid.Row="0" Grid.Column="2" Text="Z" VerticalAlignment="Center"
                            Foreground="{DynamicResource ElectricBlueBrush}"
                            FontFamily="{DynamicResource FontDisplay}" FontWeight="SemiBold"/>
-                <TextBox Grid.Row="0" Grid.Column="2" Text="{Binding ScaleZ, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="2,0,0,0"/>
+                <TextBox Grid.Row="1" Grid.Column="2" Text="{Binding ScaleZ, Mode=TwoWay}" KeyDown="OnTransformTextBoxKeyDown" Margin="2,0,0,0"/>
             </Grid>
 
             <!-- ===== COLLIDER（M2-D） ===== -->
@@ -104,7 +110,7 @@
                        FontWeight="SemiBold" FontSize="12" LetterSpacing="1"
                        Foreground="{DynamicResource CoralBrush}"
                        Margin="0,0,0,6"/>
-                <Grid ColumnDefinitions="120,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto" Margin="0,3">
+                <Grid ColumnDefinitions="2*,3*" RowDefinitions="Auto,Auto,Auto,Auto,Auto" Margin="0,3">
                     <TextBlock Grid.Row="0" Grid.Column="0" Text="Shape" VerticalAlignment="Center"
                                Foreground="{DynamicResource SecondaryTextBrush}"/>
                     <ComboBox Grid.Row="0" Grid.Column="1"
@@ -113,11 +119,11 @@
 
                     <TextBlock Grid.Row="1" Grid.Column="0" Text="Half Size" VerticalAlignment="Center"
                                Foreground="{DynamicResource SecondaryTextBrush}"/>
-                    <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="2">
-                        <TextBox Text="{Binding ColliderHalfX, Mode=TwoWay}" Width="60"/>
-                        <TextBox Text="{Binding ColliderHalfY, Mode=TwoWay}" Width="60"/>
-                        <TextBox Text="{Binding ColliderHalfZ, Mode=TwoWay}" Width="60"/>
-                    </StackPanel>
+                    <UniformGrid Grid.Row="1" Grid.Column="1" Rows="1" Columns="3" ColumnSpacing="2">
+                        <TextBox Text="{Binding ColliderHalfX, Mode=TwoWay}"/>
+                        <TextBox Text="{Binding ColliderHalfY, Mode=TwoWay}"/>
+                        <TextBox Text="{Binding ColliderHalfZ, Mode=TwoWay}"/>
+                    </UniformGrid>
 
                     <TextBlock Grid.Row="2" Grid.Column="0" Text="Layer" VerticalAlignment="Center"
                                Foreground="{DynamicResource SecondaryTextBrush}"/>
@@ -139,7 +145,7 @@
                        FontWeight="SemiBold" FontSize="12" LetterSpacing="1"
                        Foreground="{DynamicResource CoralBrush}"
                        Margin="0,0,0,6"/>
-                <Grid ColumnDefinitions="120,*" RowDefinitions="Auto,Auto,Auto,Auto" Margin="0,3">
+                <Grid ColumnDefinitions="2*,3*" RowDefinitions="Auto,Auto,Auto,Auto" Margin="0,3">
                     <TextBlock Grid.Row="0" Grid.Column="0" Text="Mode" VerticalAlignment="Center"
                                Foreground="{DynamicResource SecondaryTextBrush}"/>
                     <ComboBox Grid.Row="0" Grid.Column="1"
@@ -168,7 +174,7 @@
                        FontWeight="SemiBold" FontSize="12" LetterSpacing="1"
                        Foreground="{DynamicResource CoralBrush}"
                        Margin="0,0,0,6"/>
-                <Grid ColumnDefinitions="120,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto" Margin="0,3">
+                <Grid ColumnDefinitions="2*,3*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto" Margin="0,3">
                 <TextBlock Grid.Row="0" Grid.Column="0" Text="Type" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
                 <ComboBox Grid.Row="0" Grid.Column="1"
@@ -193,11 +199,11 @@
 
                 <TextBlock Grid.Row="5" Grid.Column="0" Text="Color RGB" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
-                <StackPanel Grid.Row="5" Grid.Column="1" Orientation="Horizontal" Spacing="2">
-                    <TextBox Text="{Binding Light.ColorR, Mode=TwoWay}" Width="60"/>
-                    <TextBox Text="{Binding Light.ColorG, Mode=TwoWay}" Width="60"/>
-                    <TextBox Text="{Binding Light.ColorB, Mode=TwoWay}" Width="60"/>
-                </StackPanel>
+                <UniformGrid Grid.Row="5" Grid.Column="1" Rows="1" Columns="3" ColumnSpacing="2">
+                    <TextBox Text="{Binding Light.ColorR, Mode=TwoWay}"/>
+                    <TextBox Text="{Binding Light.ColorG, Mode=TwoWay}"/>
+                    <TextBox Text="{Binding Light.ColorB, Mode=TwoWay}"/>
+                </UniformGrid>
 
                 <CheckBox Grid.Row="6" Grid.Column="1"
                           Content="Cast Shadow"
@@ -276,7 +282,7 @@
                     Margin="0,0,0,8" Padding="10,2"
                     HorizontalAlignment="Stretch"
                     HorizontalContentAlignment="Center"/>
-                <Grid ColumnDefinitions="120,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto" Margin="0,3">
+                <Grid ColumnDefinitions="2*,3*" RowDefinitions="Auto,Auto,Auto,Auto,Auto" Margin="0,3">
                 <TextBlock Grid.Row="0" Grid.Column="0" Text="Projection" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
                 <ComboBox Grid.Row="0" Grid.Column="1"
@@ -291,19 +297,19 @@
 
                 <TextBlock Grid.Row="2" Grid.Column="0" Text="Near / Far" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
-                <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Spacing="2">
-                    <TextBox Text="{Binding Camera.NearPlane, Mode=TwoWay}" Width="80"/>
-                    <TextBox Text="{Binding Camera.FarPlane, Mode=TwoWay}" Width="80"/>
-                </StackPanel>
+                <UniformGrid Grid.Row="2" Grid.Column="1" Rows="1" Columns="2" ColumnSpacing="2">
+                    <TextBox Text="{Binding Camera.NearPlane, Mode=TwoWay}"/>
+                    <TextBox Text="{Binding Camera.FarPlane, Mode=TwoWay}"/>
+                </UniformGrid>
 
                 <TextBlock Grid.Row="3" Grid.Column="0" Text="Clear Color" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
-                <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" Spacing="2">
-                    <TextBox Text="{Binding Camera.ClearColorR, Mode=TwoWay}" Width="50"/>
-                    <TextBox Text="{Binding Camera.ClearColorG, Mode=TwoWay}" Width="50"/>
-                    <TextBox Text="{Binding Camera.ClearColorB, Mode=TwoWay}" Width="50"/>
-                    <TextBox Text="{Binding Camera.ClearColorA, Mode=TwoWay}" Width="50"/>
-                </StackPanel>
+                <UniformGrid Grid.Row="3" Grid.Column="1" Rows="1" Columns="4" ColumnSpacing="2">
+                    <TextBox Text="{Binding Camera.ClearColorR, Mode=TwoWay}"/>
+                    <TextBox Text="{Binding Camera.ClearColorG, Mode=TwoWay}"/>
+                    <TextBox Text="{Binding Camera.ClearColorB, Mode=TwoWay}"/>
+                    <TextBox Text="{Binding Camera.ClearColorA, Mode=TwoWay}"/>
+                </UniformGrid>
 
                 <TextBlock Grid.Row="4" Grid.Column="0" Text="Ortho Size" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
@@ -534,13 +540,13 @@
                 <ItemsControl ItemsSource="{Binding MaterialOverrides}" Margin="4,3,0,0">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate DataType="components:MaterialOverrideViewModel">
-                        <Grid ColumnDefinitions="120,*" RowDefinitions="Auto" Margin="0,3">
+                        <Grid ColumnDefinitions="2*,3*" RowDefinitions="Auto" Margin="0,3">
                             <TextBlock Grid.Column="0" Text="{Binding SlotName}" VerticalAlignment="Center"
                                        Foreground="{DynamicResource SecondaryTextBrush}"/>
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2">
-                                <TextBox Text="{Binding MaterialGuid, Mode=TwoWay}" Width="220"/>
-                                <Button Content="…" Width="28" Click="OnPickMaterial"/>
-                            </StackPanel>
+                            <Grid Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="2">
+                                <TextBox Text="{Binding MaterialGuid, Mode=TwoWay}"/>
+                                <Button Grid.Column="1" Content="…" Width="28" Click="OnPickMaterial"/>
+                            </Grid>
                         </Grid>
                     </DataTemplate>
                 </ItemsControl.ItemTemplate>

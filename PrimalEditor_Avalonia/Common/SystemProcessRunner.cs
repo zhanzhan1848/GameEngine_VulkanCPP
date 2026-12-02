@@ -42,8 +42,16 @@ public sealed class SystemProcessRunner : IProcessRunner
         }
         public bool SubscribeExit(Action<int> onExit)
         {
-            if (_proc == null) return false;
-            _proc.Exited += (_, _) => onExit?.Invoke(_proc.ExitCode);
+            var process = _proc;
+            if (process == null) return false;
+            int notified = 0;
+            void Notify()
+            {
+                if (System.Threading.Interlocked.Exchange(ref notified, 1) == 0)
+                    onExit(process.ExitCode);
+            }
+            process.Exited += (_, _) => Notify();
+            if (process.HasExited) Notify();
             return true;
         }
         public void Dispose()

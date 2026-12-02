@@ -15,7 +15,6 @@ namespace PrimalEditor_Avalonia.Cli;
 /// </summary>
 public sealed class PhysicsCommands
 {
-    private static Avalonia.Threading.DispatcherTimer? _tickTimer;
     private static int _lastMaterialized;
 
     private static WorldEditorViewModel RequireWorldEditor() =>
@@ -45,7 +44,7 @@ public sealed class PhysicsCommands
     }
 
     [CliCommand("sim.play",
-        Description = "启动物理仿真（若未初始化则以缺省参数初始化物理世界）。此后引擎每帧以固定步长 1/60s 推进物理，并回写物理驱动实体的 Transform。无参数。",
+        Description = "启动物理仿真，按 60 Hz 逻辑时间推进刚体并回写实体 Transform，呈现帧率独立。无参数。须已打开项目；首次调用按默认参数初始化物理世界，初始化失败返回 NotReady。",
         Example = """{}""")]
     public object Play()
     {
@@ -58,8 +57,7 @@ public sealed class PhysicsCommands
             // ECS 但物化被跳过）——遍历全部存活实体补建物理体（幂等）
             _lastMaterialized = (int)NativeEngineBridge.PhysicsMaterializeAll();
         }
-        NativeEngineBridge.PhysicsSetRunning(true);
-        StartTickTimer();
+        EngineTick.SetPhysicsRunning(true);
         return new { running = true, tick_hz = 60, materialized_on_init = _lastMaterialized };
     }
 
@@ -81,20 +79,22 @@ public sealed class PhysicsCommands
     public object Pause()
     {
         RequireWorldEditor();
-        StopTickTimer();
-        NativeEngineBridge.PhysicsSetRunning(false);
+        EngineTick.SetPhysicsRunning(false);
         return new { running = false };
     }
 
     [CliCommand("sim.step",
-        Description = "暂停状态下手动推进 N 个固定步长（每步 1/60s，N∈[1,600]）。单位：秒/60。隐含暂停语义：运行中先暂停再步进。失败：参数越界 → InvalidParams。",
+        Description = "手动推进 N 个刚体求解步（默认每步 1/60 秒，N∈[1,600]）。运行中先暂停，完成后保持暂停。物理世界须先初始化，否则返回 NotReady；N 越界返回 InvalidParams。",
         Example = """{"frames":1}""")]
     public object Step(int? frames = 1)
     {
         RequireWorldEditor();
-        int n = Math.Clamp(frames ?? 1, 1, 600);
-        NativeEngineBridge.PhysicsSetRunning(false);
-        for (int i = 0; i < n; ++i) NativeEngineBridge.PipelineTick(1f / 60f);
+        int n = frames ?? 1;
+        if (n < 1 || n > 600) throw CliError.InvalidParams("frames 须在 [1,600] 范围内");
+        if (!NativeEngineBridge.PhysicsIsInitialized())
+            throw CliError.NotReady("物理世界未初始化", "先 sim.play");
+        EngineTick.SetPhysicsRunning(false);
+        for (int i = 0; i < n; ++i) NativeEngineBridge.PhysicsStepOnce();
         return new { stepped_frames = n, running = false };
     }
 
@@ -208,26 +208,4 @@ public sealed class PhysicsCommands
         };
     }
 
-    // CLI 定时器：UI 线程 DispatcherTimer（Background 优先级）。PipelineTick 与
-    // 视口渲染必须串行（ECS transform 无锁），线程池定时器会产生并发写——实测
-    // 不能用 System.Timers.Timer。CLI 命令可能来自 socket 线程，故经
-    // Dispatcher.UIThread.Post 派发到 UI 线程启动。
-    private static void StartTickTimer()
-    {
-        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-        {
-            if (_tickTimer != null) { _tickTimer.Start(); return; }
-            _tickTimer = new Avalonia.Threading.DispatcherTimer(
-                TimeSpan.FromMilliseconds(16),
-                Avalonia.Threading.DispatcherPriority.Background,
-                (_, _) => NativeEngineBridge.PipelineTick(1f / 60f));
-            _tickTimer.Start();
-        }, Avalonia.Threading.DispatcherPriority.Send);
-    }
-
-    private static void StopTickTimer()
-    {
-        Avalonia.Threading.Dispatcher.UIThread.Post(() => _tickTimer?.Stop(),
-            Avalonia.Threading.DispatcherPriority.Send);
-    }
 }

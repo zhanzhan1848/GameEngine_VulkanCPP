@@ -9,8 +9,11 @@ public partial class BuildLogView : UserControl
     public BuildLogView()
     {
         InitializeComponent();
-        BuildService.OnOutput += OnBuildOutput;
-        BuildService.OnCompleted += OnBuildCompleted;
+        Loaded += (_, _) =>
+        {
+            BuildService.OnOutput += OnBuildOutput;
+            BuildService.OnCompleted += OnBuildCompleted;
+        };
         Unloaded += (_, _) =>
         {
             BuildService.OnOutput -= OnBuildOutput;

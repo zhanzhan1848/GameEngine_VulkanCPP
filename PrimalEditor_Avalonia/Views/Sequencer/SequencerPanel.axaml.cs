@@ -7,6 +7,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Input;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Primal.CliFramework;
@@ -32,12 +33,12 @@ public partial class SequencerPanel : UserControl
     private const double NameColumnWidth = 170;
     private const double KeyHitRadius = 7;
 
-    private static readonly IBrush PlayheadBrush = new SolidColorBrush(Color.FromRgb(0x00, 0xB4, 0xFF));
-    private static readonly IBrush KeyBrush = new SolidColorBrush(Color.FromRgb(0xE8, 0xC4, 0x47));
-    private static readonly IBrush CutBrush = new SolidColorBrush(Color.FromArgb(0x90, 0xE8, 0x7D, 0x3C));
-    private static readonly IBrush RowBrush = new SolidColorBrush(Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF));
-    private static readonly IBrush RulerBrush = new SolidColorBrush(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF));
-    private static readonly IBrush TextBrush = new SolidColorBrush(Color.FromRgb(0xC8, 0xD0, 0xD8));
+    private static readonly IBrush PlayheadBrush = new ImmutableSolidColorBrush(Color.FromRgb(0x00, 0xB4, 0xFF));
+    private static readonly IBrush KeyBrush = new ImmutableSolidColorBrush(Color.FromRgb(0xE8, 0xC4, 0x47));
+    private static readonly IBrush CutBrush = new ImmutableSolidColorBrush(Color.FromArgb(0x90, 0xE8, 0x7D, 0x3C));
+    private static readonly IBrush RowBrush = new ImmutableSolidColorBrush(Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF));
+    private static readonly IBrush RulerBrush = new ImmutableSolidColorBrush(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF));
+    private static readonly IBrush TextBrush = new ImmutableSolidColorBrush(Color.FromRgb(0xC8, 0xD0, 0xD8));
 
     private readonly SequenceCommands _commands = new();
     private bool _scrubbing;

@@ -10,165 +10,240 @@
              xmlns:ctrl="using:PrimalEditor_Avalonia.Themes.Controls"
              x:Class="PrimalEditor_Avalonia.Views.WorldEditorView"
              x:DataType="vm:WorldEditorViewModel"
+             SizeChanged="OnWorkspaceSizeChanged"
              Background="{DynamicResource VoidBrush}">
+
+    <UserControl.Resources>
+        <DataTemplate x:Key="EntityPalette" DataType="vm:WorldEditorViewModel">
+            <ItemsControl ItemsSource="{Binding EntityFactoryItems}" MaxWidth="320" HorizontalAlignment="Left">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <WrapPanel Orientation="Horizontal"/>
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate DataType="entities:EntityFactoryDescriptor">
+                        <Button Tag="{Binding}"
+                                Click="OnAddEntityKindClick"
+                                Width="30" Height="24" Padding="0" Margin="0,0,4,4">
+                            <ToolTip.Tip>
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold"/>
+                                    <TextBlock Text="{Binding Tooltip}"/>
+                                </StackPanel>
+                            </ToolTip.Tip>
+                            <TextBlock Text="{Binding IconGlyph}" TextAlignment="Center"/>
+                        </Button>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </DataTemplate>
+    </UserControl.Resources>
+
+    <UserControl.Styles>
+        <Style Selector="Button.factoryMenu">
+            <Setter Property="IsVisible" Value="False"/>
+        </Style>
+        <Style Selector="ctrl|TextureFrame.compactHierarchy Button.factoryMenu">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
+        <Style Selector="ctrl|TextureFrame.compactHierarchy ContentControl.factoryInline">
+            <Setter Property="IsVisible" Value="False"/>
+        </Style>
+        <Style Selector="ToggleButton#ToolbarOptions">
+            <Setter Property="IsVisible" Value="False"/>
+        </Style>
+        <Style Selector="self|WorldEditorView.compact ToggleButton#ToolbarOptions">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
+        <Style Selector="self|WorldEditorView.compact StackPanel.toolbarOptions">
+            <Setter Property="IsVisible" Value="{Binding IsChecked, ElementName=ToolbarOptions}"/>
+        </Style>
+        <Style Selector="TabItem.workspaceTab">
+            <Setter Property="MinHeight" Value="26"/>
+            <Setter Property="Padding" Value="8,2"/>
+            <Setter Property="FontSize" Value="12"/>
+        </Style>
+    </UserControl.Styles>
 
     <Grid Name="WorkspaceGrid" Background="{DynamicResource VoidBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="280"/>
+            <RowDefinition Height="2*" MinHeight="204"/>
+            <RowDefinition Height="5"/>
+            <RowDefinition Height="*" MinHeight="174"/>
         </Grid.RowDefinitions>
 
         <!-- =========== ROW 0: Toolbar (floating glass) =========== -->
-        <!-- 功能按簇分组放进 WrapPanel：每簇是不可拆分的逻辑组，窗口不够宽时
-             整组换行而不是水平裁切/滚动——任何窗口宽度下所有功能保持可见。 -->
+        <!-- 工具按组换行；紧凑布局通过 Options 展开额外工具。 -->
         <ctrl:TextureFrame Grid.Row="0" Classes="floating tex-strip" Margin="6,6,6,2">
-            <WrapPanel Orientation="Horizontal" Margin="8,3">
+            <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
+                          MaxHeight="144">
+                <WrapPanel Orientation="Horizontal" Margin="8,3">
 
-                <!-- Build：构建配置 + Build/Rebuild/Run/Stop -->
-                <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
-                    <TextBlock Text="BUILD" FontFamily="{DynamicResource FontDisplay}"
-                               FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
-                               Foreground="{DynamicResource ElectricBlueBrush}"
-                               VerticalAlignment="Center" Margin="0,0,2,0"/>
-                    <ComboBox Width="110"
-                              ItemsSource="{Binding BuildConfigurations}"
-                              SelectedItem="{Binding Project.BuildConfigName}"/>
-                    <Button Content="Build" Click="OnBuildClick" Padding="10,2"
-                            IsEnabled="{Binding IsBuilding, RelativeSource={RelativeSource AncestorType=self:WorldEditorView}, Converter={x:Static conv:CommonConverters.InvertBool}}"/>
-                    <Button Content="Rebuild" Click="OnRebuildClick" Padding="10,2"
-                            IsEnabled="{Binding IsBuilding, RelativeSource={RelativeSource AncestorType=self:WorldEditorView}, Converter={x:Static conv:CommonConverters.InvertBool}}"/>
-                    <Button Content="Run" Click="OnRunClick" Padding="10,2" Classes="accent"
-                            IsEnabled="{Binding IsBuilding, RelativeSource={RelativeSource AncestorType=self:WorldEditorView}, Converter={x:Static conv:CommonConverters.InvertBool}}"/>
-                    <Button Name="StopBuild" Content="Stop" Click="OnBuildStopClick" Padding="10,2" Classes="danger"
-                            IsEnabled="{Binding IsBuilding, RelativeSource={RelativeSource AncestorType=self:WorldEditorView}}"/>
-                </StackPanel>
+                    <!-- Build：构建配置 + Build/Rebuild/Run/Stop -->
+                    <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
+                        <TextBlock Text="BUILD" FontFamily="{DynamicResource FontDisplay}"
+                                   FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
+                                   Foreground="{DynamicResource ElectricBlueBrush}"
+                                   VerticalAlignment="Center" Margin="0,0,2,0"/>
+                        <ComboBox MinWidth="110"
+                                  ItemsSource="{Binding BuildConfigurations}"
+                                  SelectedItem="{Binding Project.BuildConfigName}"/>
+                        <Button Content="Build" Click="OnBuildClick" Padding="10,2"
+                                IsEnabled="{Binding IsBuilding, RelativeSource={RelativeSource AncestorType=self:WorldEditorView}, Converter={x:Static conv:CommonConverters.InvertBool}}"/>
+                        <Button Content="Rebuild" Click="OnRebuildClick" Padding="10,2"
+                                IsEnabled="{Binding IsBuilding, RelativeSource={RelativeSource AncestorType=self:WorldEditorView}, Converter={x:Static conv:CommonConverters.InvertBool}}"/>
+                        <Button Content="Run" Click="OnRunClick" Padding="10,2" Classes="accent"
+                                IsEnabled="{Binding IsBuilding, RelativeSource={RelativeSource AncestorType=self:WorldEditorView}, Converter={x:Static conv:CommonConverters.InvertBool}}"/>
+                        <Button Name="RunOnIPhone" Content="Run on iPhone" Click="OnRunOnIPhoneClick" Padding="10,2"
+                                IsVisible="{Binding IsIosSample}"
+                                IsEnabled="{Binding IsBuilding, RelativeSource={RelativeSource AncestorType=self:WorldEditorView}, Converter={x:Static conv:CommonConverters.InvertBool}}"
+                                ToolTip.Tip="将当前场景打成 iOS 开发包，安装到连接的 iPhone 并启动"/>
+                        <Button Name="StopBuild" Content="Stop" Click="OnBuildStopClick" Padding="10,2" Classes="danger"
+                                IsEnabled="{Binding IsBuilding, RelativeSource={RelativeSource AncestorType=self:WorldEditorView}}"/>
+                    </StackPanel>
 
-                <!-- Render：视口管线模式 + Run 目标图形 API。
-                     Viewport render mode (plan §6.1 B3): Forward / Deferred /
-                     +Shadow+AO / +Shadow+AO+GI. Runs live in the render surface. -->
-                <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
-                    <TextBlock Text="RENDER" FontFamily="{DynamicResource FontDisplay}"
-                               FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
-                               Foreground="{DynamicResource ElectricBlueBrush}"
-                               VerticalAlignment="Center" Margin="0,0,2,0"/>
-                    <ComboBox Width="150"
-                              ItemsSource="{Binding RenderModeOptions}"
-                              SelectedIndex="{Binding EditorRenderModeIndex}"
-                              ToolTip.Tip="Viewport pipeline mode (applies live to the render surface)"/>
-                    <!-- Run target graphics API (plan §Run/Stop): Metal → Darwin/Debug|Release,
-                         Vulkan → Darwin/DebugVulkan tree. -->
-                    <TextBlock Text="API" FontFamily="{DynamicResource FontDisplay}"
-                               FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
-                               Foreground="{DynamicResource ElectricBlueBrush}"
-                               VerticalAlignment="Center" Margin="4,0,2,0"/>
-                    <ComboBox Width="75"
-                              ItemsSource="{Binding TargetGraphicsApis}"
-                              SelectedIndex="{Binding TargetGraphicsApiIndex}"
-                              ToolTip.Tip="Graphics API for the Run button's PrimalPlayer host"/>
-                </StackPanel>
+                    <ToggleButton Name="ToolbarOptions" Content="Options" Margin="4,2"
+                                  ToolTip.Tip="Show render, run, view and creation tools"/>
 
-                <!-- Run：路线三选一 + 固定分辨率宽高 + 录制。
-                     独立窗口（原路线 PrimalPlayer）/ 固定分辨率（PrimalPlayer
-                     width/height/fixed 参数）/ 渲染表面（不开外部进程，内嵌
-                     surface 切 runtime 渲染路径 + 场景相机取景）。 -->
-                <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
-                    <TextBlock Text="RUN" FontFamily="{DynamicResource FontDisplay}"
-                               FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
-                               Foreground="{DynamicResource ElectricBlueBrush}"
-                               VerticalAlignment="Center" Margin="0,0,2,0"/>
-                    <ComboBox Width="110"
-                              ItemsSource="{Binding RunModeOptions}"
-                              SelectedIndex="{Binding RunModeIndex}"
-                              ToolTip.Tip="Run 路线：Player Window=外部 PrimalPlayer 默认窗口；Fixed Resolution=固定分辨率窗口（确定性录制）；Render Surface=编辑器内嵌渲染表面直接跑 runtime 渲染路径（Stop 退出）"/>
-                    <TextBox Width="50" Height="24" Text="{Binding RunWidth}"
-                             IsVisible="{Binding IsFixedResolutionMode}"
-                             VerticalAlignment="Center" VerticalContentAlignment="Center"
-                             ToolTip.Tip="固定分辨率宽度（像素）"/>
-                    <TextBox Width="50" Height="24" Text="{Binding RunHeight}"
-                             IsVisible="{Binding IsFixedResolutionMode}"
-                             VerticalAlignment="Center" VerticalContentAlignment="Center"
-                             ToolTip.Tip="固定分辨率高度（像素）"/>
-                    <!-- Run 录制（Part B）：player 进程内逐帧 PNG 捕获（渲染帧与捕获帧
-                         1:1，无丢帧），录满帧数自动退出；产物在 <project>/Captures/。 -->
-                    <CheckBox Name="RecCheck" Content="Rec" VerticalAlignment="Center" Margin="6,0,0,0"
-                              IsChecked="{Binding RecordOnRun}"
-                              ToolTip.Tip="Run 时录制：PrimalPlayer 逐帧 PNG（渲染帧与捕获帧 1:1，无丢帧），录满自动退出"/>
-                    <TextBox Name="RecordFramesBox" Width="50" Height="24" Text="{Binding RecordFrames}"
-                             VerticalAlignment="Center" VerticalContentAlignment="Center"
-                             ToolTip.Tip="录制帧数上限（捕获帧数；0 = 跟随窗口关闭）"/>
-                </StackPanel>
+                    <!-- Render：视口管线模式 + Run 目标图形 API。
+                         Viewport render mode (plan §6.1 B3): Forward / Deferred /
+                         +Shadow+AO / +Shadow+AO+GI. Runs live in the render surface. -->
+                    <StackPanel Classes="toolbarOptions" Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
+                        <TextBlock Text="RENDER" FontFamily="{DynamicResource FontDisplay}"
+                                   FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
+                                   Foreground="{DynamicResource ElectricBlueBrush}"
+                                   VerticalAlignment="Center" Margin="0,0,2,0"/>
+                        <ComboBox MinWidth="150"
+                                  ItemsSource="{Binding RenderModeOptions}"
+                                  SelectedIndex="{Binding EditorRenderModeIndex}"
+                                  ToolTip.Tip="Viewport pipeline mode (applies live to the render surface)"/>
+                        <!-- Run target graphics API (plan §Run/Stop): Metal → Darwin/Debug|Release,
+                             Vulkan → Darwin/DebugVulkan tree. -->
+                        <TextBlock Text="API" FontFamily="{DynamicResource FontDisplay}"
+                                   FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
+                                   Foreground="{DynamicResource ElectricBlueBrush}"
+                                   VerticalAlignment="Center" Margin="4,0,2,0"/>
+                        <ComboBox MinWidth="75"
+                                  ItemsSource="{Binding TargetGraphicsApis}"
+                                  SelectedIndex="{Binding TargetGraphicsApiIndex}"
+                                  ToolTip.Tip="Graphics API for the Run button's PrimalPlayer host"/>
+                    </StackPanel>
 
-                <!-- View：着色模式 + AABB 显示 + 正交投影。
-                     Viewport view mode (plan §6.3 A7): Shaded / Wireframe.
-                     Orthogonal to RENDER (pass combos); applies per-frame. -->
-                <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
-                    <TextBlock Text="VIEW" FontFamily="{DynamicResource FontDisplay}"
-                               FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
-                               Foreground="{DynamicResource ElectricBlueBrush}"
-                               VerticalAlignment="Center" Margin="0,0,2,0"/>
-                    <ComboBox Name="ViewModeCombo" Width="90"
-                              ItemsSource="{Binding ViewModeOptions}"
-                              SelectedIndex="{Binding ViewModeIndex}"
-                              ToolTip.Tip="Viewport shading mode (Shaded / Wireframe; Unlit 预留)"/>
-                    <!-- Pass Debug View：选中后视口整屏显示该 pass 结果
-                         （强制切到完整渲染图路径；Off 恢复轻量前向）。 -->
-                    <TextBlock Text="PASS" FontFamily="{DynamicResource FontDisplay}"
-                               FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
-                               Foreground="{DynamicResource ElectricBlueBrush}"
-                               VerticalAlignment="Center" Margin="4,0,2,0"/>
-                    <ComboBox Width="120"
-                              ItemsSource="{Binding PassDebugViewOptions}"
-                              SelectedIndex="{Binding PassDebugViewIndex}"
-                              ToolTip.Tip="Pass 可视化：albedo/normal/depth/visibility/meshlet/cluster/mesh/SSAO/deferred/GI indirect/SPGI/SC atlas。选中非 Off 会切到完整渲染图路径（Deferred+GI），Off 恢复"/>
-                    <!-- WRC 探针球 overlay（world space radiance probe 可视化）。 -->
-                    <CheckBox Content="WRC" VerticalAlignment="Center" Margin="6,0,0,0"
-                              IsChecked="{Binding WrcProbeDebug}"
-                              ToolTip.Tip="WRC 探针球 overlay：按 64 方向 radiance 着色的 world space radiance probe（暗灰=invalid，偏红=inGeometry）"/>
-                    <CheckBox Name="BoundsToggle" Content="Bounds" VerticalAlignment="Center" Margin="6,0,0,0"
-                              IsChecked="{Binding ShowAllBounds}"
-                              ToolTip.Tip="A7: 显示全部带网格实体的 AABB 线框"/>
-                    <CheckBox Name="OrthoToggle" Content="Ortho" VerticalAlignment="Center" Margin="6,0,0,0"
-                              Click="OnOrthoToggleClick"/>
-                </StackPanel>
+                    <!-- Run：路线三选一 + 固定分辨率宽高 + 录制。
+                         独立窗口（原路线 PrimalPlayer）/ 固定分辨率（PrimalPlayer
+                         width/height/fixed 参数）/ 渲染表面（不开外部进程，内嵌
+                         surface 切 runtime 渲染路径 + 场景相机取景）。 -->
+                    <StackPanel Classes="toolbarOptions" Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
+                        <TextBlock Text="RUN" FontFamily="{DynamicResource FontDisplay}"
+                                   FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
+                                   Foreground="{DynamicResource ElectricBlueBrush}"
+                                   VerticalAlignment="Center" Margin="0,0,2,0"/>
+                        <ComboBox MinWidth="110"
+                                  ItemsSource="{Binding RunModeOptions}"
+                                  SelectedIndex="{Binding RunModeIndex}"
+                                  ToolTip.Tip="Run 路线：Player Window=外部 PrimalPlayer 默认窗口；Fixed Resolution=固定分辨率窗口（确定性录制）；Render Surface=编辑器内嵌渲染表面直接跑 runtime 渲染路径（Stop 退出）"/>
+                        <TextBox Width="50" Height="24" Text="{Binding RunWidth}"
+                                 IsVisible="{Binding IsFixedResolutionMode}"
+                                 VerticalAlignment="Center" VerticalContentAlignment="Center"
+                                 ToolTip.Tip="固定分辨率宽度（像素）"/>
+                        <TextBox Width="50" Height="24" Text="{Binding RunHeight}"
+                                 IsVisible="{Binding IsFixedResolutionMode}"
+                                 VerticalAlignment="Center" VerticalContentAlignment="Center"
+                                 ToolTip.Tip="固定分辨率高度（像素）"/>
+                        <!-- Run 录制（Part B）：player 进程内逐帧 PNG 捕获（渲染帧与捕获帧
+                             1:1，无丢帧），录满帧数自动退出；产物在 <project>/Captures/。 -->
+                        <CheckBox Name="RecCheck" Content="Rec" VerticalAlignment="Center" Margin="6,0,0,0"
+                                  IsChecked="{Binding RecordOnRun}"
+                                  ToolTip.Tip="Run 时录制：PrimalPlayer 逐帧 PNG（渲染帧与捕获帧 1:1，无丢帧），录满自动退出"/>
+                        <TextBox Name="RecordFramesBox" Width="50" Height="24" Text="{Binding RecordFrames}"
+                                 VerticalAlignment="Center" VerticalContentAlignment="Center"
+                                 ToolTip.Tip="录制帧数上限（捕获帧数；0 = 跟随窗口关闭）"/>
+                    </StackPanel>
 
-                <!-- Tools：图元网格 / 阵列 / 源码控制（Sequencer 已改为
-                     View 菜单开关的独立标签页） -->
-                <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
-                    <Button Content="Primitive Mesh…" Click="OnCreatePrimitiveMeshClick" Padding="10,2"
-                            ToolTip.Tip="创建图元网格实体（Sphere/Box/Plane 等）"/>
-                    <Button Content="Array…" Click="OnArrayDuplicateClick" Padding="10,2"
-                            ToolTip.Tip="把选中实体沿轴深拷 N 份（A5 批量布设）"/>
-                    <Button Content="SCM…" Click="OnSourceControlClick" Padding="10,2"
-                            ToolTip.Tip="A8 源码控制：git 状态列表 + 提交面板"/>
-                </StackPanel>
+                    <!-- View：着色模式 + AABB 显示 + 正交投影。
+                         Viewport view mode (plan §6.3 A7): Shaded / Wireframe.
+                         Orthogonal to RENDER (pass combos); applies per-frame. -->
+                    <StackPanel Classes="toolbarOptions" Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
+                        <TextBlock Text="VIEW" FontFamily="{DynamicResource FontDisplay}"
+                                   FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
+                                   Foreground="{DynamicResource ElectricBlueBrush}"
+                                   VerticalAlignment="Center" Margin="0,0,2,0"/>
+                        <ComboBox Name="ViewModeCombo" MinWidth="90"
+                                  ItemsSource="{Binding ViewModeOptions}"
+                                  SelectedIndex="{Binding ViewModeIndex}"
+                                  ToolTip.Tip="Viewport shading mode (Shaded / Wireframe; Unlit 预留)"/>
+                        <!-- Pass Debug View：选中后视口整屏显示该 pass 结果
+                             （强制切到完整渲染图路径；Off 恢复轻量前向）。 -->
+                        <TextBlock Text="PASS" FontFamily="{DynamicResource FontDisplay}"
+                                   FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
+                                   Foreground="{DynamicResource ElectricBlueBrush}"
+                                   VerticalAlignment="Center" Margin="4,0,2,0"/>
+                        <ComboBox MinWidth="120"
+                                  ItemsSource="{Binding PassDebugViewOptions}"
+                                  SelectedIndex="{Binding PassDebugViewIndex}"
+                                  ToolTip.Tip="Pass 可视化：albedo/normal/depth/visibility/meshlet/cluster/mesh/SSAO/deferred/GI indirect/SPGI/SC atlas。选中非 Off 会切到完整渲染图路径（Deferred+GI），Off 恢复"/>
+                        <!-- WRC 探针球 overlay（world space radiance probe 可视化）。 -->
+                        <CheckBox Content="WRC" VerticalAlignment="Center" Margin="6,0,0,0"
+                                  IsChecked="{Binding WrcProbeDebug}"
+                                  ToolTip.Tip="WRC 探针球 overlay：按 64 方向 radiance 着色的 world space radiance probe（暗灰=invalid，偏红=inGeometry）"/>
+                        <CheckBox Name="BoundsToggle" Content="Bounds" VerticalAlignment="Center" Margin="6,0,0,0"
+                                  IsChecked="{Binding ShowAllBounds}"
+                                  ToolTip.Tip="A7: 显示全部带网格实体的 AABB 线框"/>
+                        <CheckBox Name="OrthoToggle" Content="Ortho" VerticalAlignment="Center" Margin="6,0,0,0"
+                                  Click="OnOrthoToggleClick"/>
+                    </StackPanel>
 
-                <!-- Sim：物理/碰撞模拟播放（粒子 vs 世界静态碰撞、刚体验证的 UI 入口） -->
-                <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
-                    <TextBlock Text="SIM" FontFamily="{DynamicResource FontDisplay}"
-                               FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
-                               Foreground="{DynamicResource ElectricBlueBrush}"
-                               VerticalAlignment="Center" Margin="0,0,2,0"/>
-                    <Button Content="▶ Play" Click="OnSimPlayClick" Padding="10,2"
-                            ToolTip.Tip="初始化并启动物理模拟（视口每帧 PipelineTick 推进；粒子 PhysicsCollision 与刚体在此验证）"/>
-                    <Button Content="⏸ Pause" Click="OnSimPauseClick" Padding="10,2"
-                            ToolTip.Tip="暂停物理模拟（保留当前状态）"/>
-                </StackPanel>
+                    <!-- Tools：图元网格 / 阵列 / 源码控制（Sequencer 已改为
+                         View 菜单开关的独立标签页） -->
+                    <StackPanel Classes="toolbarOptions" Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
+                        <Button Content="Primitive Mesh…" Click="OnCreatePrimitiveMeshClick" Padding="10,2"
+                                ToolTip.Tip="创建图元网格实体（Sphere/Box/Plane 等）"/>
+                        <Button Content="Array…" Click="OnArrayDuplicateClick" Padding="10,2"
+                                ToolTip.Tip="把选中实体沿轴深拷 N 份（A5 批量布设）"/>
+                        <Button Content="SCM…" Click="OnSourceControlClick" Padding="10,2"
+                                ToolTip.Tip="A8 源码控制：git 状态列表 + 提交面板"/>
+                    </StackPanel>
 
-                <!-- Gizmo：变换手柄模式 -->
-                <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,0,2">
-                    <Button Content="W Move" Click="OnTranslateModeClick" Padding="8,2" ToolTip.Tip="Translate gizmo (W)"/>
-                    <Button Content="E Rotate" Click="OnRotateModeClick" Padding="8,2" ToolTip.Tip="Rotate gizmo (R)"/>
-                    <Button Content="R Scale" Click="OnScaleModeClick" Padding="8,2" ToolTip.Tip="Scale gizmo (R)"/>
-                </StackPanel>
-            </WrapPanel>
+                    <!-- Sim：物理/碰撞模拟播放（粒子 vs 世界静态碰撞、刚体验证的 UI 入口） -->
+                    <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,12,2">
+                        <TextBlock Text="SIM" FontFamily="{DynamicResource FontDisplay}"
+                                   FontWeight="SemiBold" FontSize="9" LetterSpacing="1"
+                                   Foreground="{DynamicResource ElectricBlueBrush}"
+                                   VerticalAlignment="Center" Margin="0,0,2,0"/>
+                        <Button Content="▶ Play" Click="OnSimPlayClick" Padding="10,2"
+                                ToolTip.Tip="初始化并启动物理模拟（视口每帧 PipelineTick 推进；粒子 PhysicsCollision 与刚体在此验证）"/>
+                        <Button Content="⏸ Pause" Click="OnSimPauseClick" Padding="10,2"
+                                ToolTip.Tip="暂停物理模拟（保留当前状态）"/>
+                    </StackPanel>
+
+                    <!-- Gizmo：变换手柄模式 -->
+                    <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,2,0,2">
+                        <Button Content="W Move" Click="OnTranslateModeClick" Padding="8,2" ToolTip.Tip="Translate gizmo (W)"/>
+                        <Button Content="E Rotate" Click="OnRotateModeClick" Padding="8,2" ToolTip.Tip="Rotate gizmo (R)"/>
+                        <Button Content="R Scale" Click="OnScaleModeClick" Padding="8,2" ToolTip.Tip="Scale gizmo (R)"/>
+                    </StackPanel>
+                </WrapPanel>
+            </ScrollViewer>
         </ctrl:TextureFrame>
 
         <!-- =========== ROW 1: Hierarchy | Viewport | Inspector =========== -->
-        <Grid Grid.Row="1" ColumnDefinitions="260,*,320" Background="Transparent">
+        <Grid Grid.Row="1" Background="Transparent">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="18*" MinWidth="192" MaxWidth="400"/>
+                <ColumnDefinition Width="5"/>
+                <ColumnDefinition Width="58*" MinWidth="204"/>
+                <ColumnDefinition Width="5"/>
+                <ColumnDefinition Width="24*" MinWidth="268" MaxWidth="520"/>
+            </Grid.ColumnDefinitions>
+            <GridSplitter Grid.Column="1" ResizeDirection="Columns" ResizeBehavior="PreviousAndNext"
+                          HorizontalAlignment="Stretch"/>
+            <GridSplitter Grid.Column="3" ResizeDirection="Columns" ResizeBehavior="PreviousAndNext"
+                          HorizontalAlignment="Stretch"/>
 
             <!-- Hierarchy panel (single, no TabControl) -->
-            <ctrl:TextureFrame Grid.Column="0" Classes="floating tex-panel" Margin="6,2,4,2">
+            <ctrl:TextureFrame Grid.Column="0" Classes="floating tex-panel" Margin="6,2,2,2" SizeChanged="OnHierarchySizeChanged">
                 <DockPanel>
                     <Border DockPanel.Dock="Top" Padding="8,8,8,4">
                         <StackPanel Spacing="6">
@@ -195,30 +270,15 @@
                                 </ComboBox.ItemTemplate>
                             </ComboBox>
 
-                            <!-- 实体工厂：图标按钮 + WrapPanel，面板太窄时换行，
-                                 不再横向滚动/裁切；名称与说明放 tooltip。 -->
-                            <ItemsControl ItemsSource="{Binding EntityFactoryItems}">
-                                <ItemsControl.ItemsPanel>
-                                    <ItemsPanelTemplate>
-                                        <WrapPanel Orientation="Horizontal"/>
-                                    </ItemsPanelTemplate>
-                                </ItemsControl.ItemsPanel>
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate DataType="entities:EntityFactoryDescriptor">
-                                        <Button Tag="{Binding}"
-                                                Click="OnAddEntityKindClick"
-                                                Width="30" Height="24" Padding="0" Margin="0,0,4,4">
-                                            <ToolTip.Tip>
-                                                <StackPanel Spacing="2">
-                                                    <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold"/>
-                                                    <TextBlock Text="{Binding Tooltip}"/>
-                                                </StackPanel>
-                                            </ToolTip.Tip>
-                                            <TextBlock Text="{Binding IconGlyph}" TextAlignment="Center"/>
-                                        </Button>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
+                            <ContentControl Classes="factoryInline" Content="{Binding}"
+                                            ContentTemplate="{StaticResource EntityPalette}"/>
+                            <Button Name="CreateEntityMenu" Classes="factoryMenu" Content="Create entity ▾" HorizontalAlignment="Stretch">
+                                <Button.Flyout>
+                                    <Flyout>
+                                        <ContentControl Content="{Binding}" ContentTemplate="{StaticResource EntityPalette}"/>
+                                    </Flyout>
+                                </Button.Flyout>
+                            </Button>
 
                             <Grid ColumnDefinitions="*,Auto,Auto">
                                 <TextBlock Grid.Column="0" Text="HIERARCHY"
@@ -236,6 +296,8 @@
                             <TextBox x:Name="HierarchyFilter"
                                      Watermark="Filter entities..."
                                      TextChanged="OnHierarchyFilterChanged"/>
+                            <TextBlock IsVisible="{Binding HasHierarchyTransformError}" Text="{Binding HierarchyTransformError}"
+                                       Foreground="{DynamicResource CoralBrush}" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Border>
 
@@ -274,7 +336,7 @@
             </ctrl:TextureFrame>
 
             <!-- Viewport panel -->
-            <Border Grid.Column="1" Classes="floating" Margin="2,2,2,2"
+            <Border Grid.Column="2" Classes="floating" Margin="2"
                     DragDrop.AllowDrop="True"
                     DragDrop.Drop="OnAssetDrop"
                     DragDrop.DragOver="OnDragOver">
@@ -287,13 +349,13 @@
                             Margin="0,8,0,0" Padding="10,4" CornerRadius="3"
                             Background="#CC302020" IsHitTestVisible="False" IsVisible="False">
                         <TextBlock Text="⚠ SIM 未运行 — 粒子碰撞/刚体停用，点击 ▶ Play 启动物理"
-                                   Foreground="#FFD0A0" FontSize="12"/>
+                                   Foreground="#FFD0A0" FontSize="12" TextWrapping="Wrap"/>
                     </Border>
                 </Grid>
             </Border>
 
             <!-- Inspector panel -->
-            <ctrl:TextureFrame Grid.Column="2" Classes="floating tex-panel" Margin="4,2,6,2">
+            <ctrl:TextureFrame Grid.Column="4" Classes="floating tex-panel" Margin="2,2,6,2">
                 <DockPanel>
                     <TextBlock DockPanel.Dock="Top" Text="INSPECTOR"
                                FontFamily="{DynamicResource FontDisplay}"
@@ -305,43 +367,45 @@
             </ctrl:TextureFrame>
         </Grid>
 
-        <!-- =========== ROW 2: Content Browser | Build Log / Logger tab =========== -->
-        <TabControl Name="BottomPanelTabs" Grid.Row="2" Margin="6,2,6,6"
+        <!-- =========== Bottom: Content Browser | Build Log / Logger tab =========== -->
+        <GridSplitter Grid.Row="2" ResizeDirection="Rows" ResizeBehavior="PreviousAndNext"
+                      VerticalAlignment="Stretch" HorizontalAlignment="Stretch" Margin="6,0"/>
+        <TabControl Name="BottomPanelTabs" Grid.Row="3" Margin="6,2,6,6"
                     SelectedIndex="{Binding BottomPanelIndex, Mode=TwoWay}"
                     Background="Transparent" Padding="0">
-            <TabItem>
+            <TabItem Classes="workspaceTab">
                 <TabItem.Header>
                     <TextBlock Text="Content &amp; Logs" FontSize="12"/>
                 </TabItem.Header>
-        <Grid Name="AssetAndLogPanel" ColumnDefinitions="*,*" Margin="6,2,6,6">
-            <!-- LEFT: Content Browser -->
-            <ctrl:TextureFrame Grid.Column="0" Classes="floating tex-panel" Margin="0,0,3,0">
-                <views:ContentBrowserView Name="ContentBrowserBottomView"/>
-            </ctrl:TextureFrame>
-            <!-- RIGHT: Build Log + Logger tab -->
-            <ctrl:TextureFrame Grid.Column="1" Classes="floating tex-panel" Margin="3,0,0,0">
-                <TabControl SelectedIndex="1" Background="Transparent" Padding="0">
-                    <TabItem>
-                        <TabItem.Header>
-                            <TextBlock Text="BUILD LOG" FontFamily="{DynamicResource FontDisplay}"
-                                       FontWeight="SemiBold" FontSize="10" LetterSpacing="2"
-                                       Margin="6,0"/>
-                        </TabItem.Header>
-                        <views:BuildLogView/>
-                    </TabItem>
-                    <TabItem>
-                        <TabItem.Header>
-                            <TextBlock Text="LOGGER" FontFamily="{DynamicResource FontDisplay}"
-                                       FontWeight="SemiBold" FontSize="10" LetterSpacing="2"
-                                       Margin="6,0"/>
-                        </TabItem.Header>
-                        <views:LoggerView Name="LoggerTabView"/>
-                    </TabItem>
-                </TabControl>
-            </ctrl:TextureFrame>
-        </Grid>
+                <Grid Name="AssetAndLogPanel" ColumnDefinitions="3*,2*">
+                    <!-- LEFT: Content Browser -->
+                    <ctrl:TextureFrame Grid.Column="0" Classes="floating tex-panel" Margin="0,0,3,0">
+                        <views:ContentBrowserView Name="ContentBrowserBottomView"/>
+                    </ctrl:TextureFrame>
+                    <!-- RIGHT: Build Log + Logger tab -->
+                    <ctrl:TextureFrame Grid.Column="1" Classes="floating tex-panel" Margin="3,0,0,0">
+                        <TabControl Name="LogTabs" SelectedIndex="1" Background="Transparent" Padding="0">
+                            <TabItem Classes="workspaceTab">
+                                <TabItem.Header>
+                                    <TextBlock Text="BUILD LOG" FontFamily="{DynamicResource FontDisplay}"
+                                               FontWeight="SemiBold" FontSize="10" LetterSpacing="2"
+                                               Margin="6,0"/>
+                                </TabItem.Header>
+                                <views:BuildLogView Name="BuildOutput"/>
+                            </TabItem>
+                            <TabItem Classes="workspaceTab">
+                                <TabItem.Header>
+                                    <TextBlock Text="LOGGER" FontFamily="{DynamicResource FontDisplay}"
+                                               FontWeight="SemiBold" FontSize="10" LetterSpacing="2"
+                                               Margin="6,0"/>
+                                </TabItem.Header>
+                                <views:LoggerView Name="LoggerTabView"/>
+                            </TabItem>
+                        </TabControl>
+                    </ctrl:TextureFrame>
+                </Grid>
             </TabItem>
-            <TabItem>
+            <TabItem Classes="workspaceTab">
                 <TabItem.Header>
                     <TextBlock Text="Sequencer" FontSize="12"/>
                 </TabItem.Header>

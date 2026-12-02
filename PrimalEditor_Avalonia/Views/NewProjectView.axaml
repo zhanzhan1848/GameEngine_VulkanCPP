@@ -4,19 +4,19 @@
              x:Class="PrimalEditor_Avalonia.Views.NewProjectView"
              x:DataType="vm:NewProjectViewModel">
 
-    <Grid Margin="20" RowDefinitions="Auto,*,Auto,Auto,Auto,Auto" ColumnDefinitions="*,*">
+    <Grid Margin="20" RowDefinitions="Auto,*,Auto,Auto,Auto,Auto" ColumnDefinitions="Auto,*" ColumnSpacing="12">
 
         <TextBlock Grid.Row="0" Grid.ColumnSpan="2" Text="CREATE NEW PROJECT"
                    FontFamily="{DynamicResource FontDisplay}"
                    FontWeight="SemiBold" FontSize="16" LetterSpacing="1"
                    Foreground="{DynamicResource ElectricBlueBrush}"
-                   Margin="0,0,0,20">
+                   Margin="0,0,0,10">
         </TextBlock>
 
         <ListBox Grid.Row="1" Grid.ColumnSpan="2"
                  ItemsSource="{Binding Templates}"
                  SelectedItem="{Binding SelectedTemplate}"
-                 Margin="0,0,0,20"
+                 Margin="0,0,0,10"
                  Background="{DynamicResource VoidBrush}"
                  BorderBrush="{DynamicResource ElectricBlueBrush}"
                  BorderThickness="1">

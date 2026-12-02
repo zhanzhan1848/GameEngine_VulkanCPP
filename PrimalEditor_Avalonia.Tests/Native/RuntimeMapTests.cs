@@ -23,7 +23,7 @@ public sealed class RuntimeMapTests
     }
 
     [Fact]
-    public void EntityMap_RejectsZeroAndInvalidIds()
+    public void EntityMap_AcceptsFirstNativeSlotAndRejectsInvalidId()
     {
         var map = new RuntimeEntityMap();
         var guid = new EntityGuid(Guid.NewGuid());
@@ -31,7 +31,7 @@ public sealed class RuntimeMapTests
         map.Register(guid, 0);
         map.Register(guid, NativeEngineBridge.InvalidEntityId);
 
-        Assert.Null(map.GetEntityId(guid));
+        Assert.Equal(0u, map.GetEntityId(guid));
     }
 
     [Fact]

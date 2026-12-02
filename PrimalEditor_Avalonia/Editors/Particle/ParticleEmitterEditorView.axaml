@@ -13,7 +13,12 @@
 
   <!-- Same shell as the material editor: top toolbar / left palette /
        center canvas / right parameter panel / bottom status line. -->
-  <Grid RowDefinitions="Auto,*,Auto" ColumnDefinitions="220,*,300" Background="{DynamicResource VoidBrush}">
+  <Grid RowDefinitions="Auto,*,Auto" Background="{DynamicResource VoidBrush}">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="18*" MinWidth="144" MaxWidth="300"/>
+      <ColumnDefinition Width="56*"/>
+      <ColumnDefinition Width="26*" MinWidth="300" MaxWidth="440"/>
+    </Grid.ColumnDefinitions>
 
     <!-- TOP: Save/Discard toolbar (Ctrl+S / Ctrl+Shift+S are already wired
          by AssetEditorHost — this row mirrors MaterialEditorView). -->
@@ -127,7 +132,7 @@
           <ItemsControl ItemsSource="{Binding Rows}" Padding="8">
             <ItemsControl.ItemTemplate>
               <DataTemplate x:DataType="vm:ParticleParamViewModel">
-                <StackPanel Orientation="Horizontal" Spacing="2" Margin="0,2">
+                <WrapPanel ItemSpacing="2" LineSpacing="2" Margin="0,2">
                   <TextBlock Text="{Binding Name}" Width="92"
                              FontFamily="{DynamicResource FontMono}" FontSize="11"
                              VerticalAlignment="Center"
@@ -162,7 +167,7 @@
                            Text="{Binding Z, Mode=TwoWay, Converter={StaticResource FloatConv}}"/>
                   <TextBox Width="48" FontSize="11" IsVisible="{Binding ShowW}"
                            Text="{Binding W, Mode=TwoWay, Converter={StaticResource FloatConv}}"/>
-                </StackPanel>
+                </WrapPanel>
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>

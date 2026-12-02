@@ -85,27 +85,32 @@ public static class BuildService
             Logger.Error("BuildService: StartPlayer requires an executable path");
             return false;
         }
+        return StartProcess(new BuildCommand(executable, arguments, workingDirectory), "player");
+    }
+
+    internal static bool StartProcess(BuildCommand command, string label, Action? onExited = null)
+    {
+        if (IsRunning) return false;
         try
         {
             _currentExitCode = 0;
             _currentExited = false;
-            _currentHandle = _runner.Start(
-                new BuildCommand(executable, arguments, workingDirectory),
-                line => OnOutput?.Invoke(line));
+            _currentHandle = _runner.Start(command, line => OnOutput?.Invoke(line));
             _currentHandle.SubscribeExit(code =>
             {
                 _currentExited = true;
                 _currentExitCode = code;
                 var ok = code == 0;
-                Logger.Info($"BuildService: player exited (code={code}, success={ok})");
+                onExited?.Invoke();
+                Logger.Info($"BuildService: {label} exited (code={code}, success={ok})");
                 OnCompleted?.Invoke(code, ok);
             });
-            Logger.Info($"BuildService: player started ({executable})");
+            Logger.Info($"BuildService: {label} started ({command.Executable})");
             return true;
         }
         catch (Exception ex)
         {
-            Logger.Error($"BuildService: StartPlayer failed — {ex.Message}", ex);
+            Logger.Error($"BuildService: {label} failed — {ex.Message}", ex);
             _currentHandle = null;
             return false;
         }

@@ -1,5 +1,7 @@
 using System;
 using System.Linq;
+using System.Numerics;
+using System.Collections.Generic;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -44,6 +46,17 @@ namespace PrimalEditor_Avalonia.Views;
                 UpdateSimInactiveHint();
             };
             _buildPollTimer.Start();
+        }
+
+        private void OnWorkspaceSizeChanged(object? sender, SizeChangedEventArgs e)
+        {
+            Classes.Set("compact", e.NewSize.Height < 600 || e.NewSize.Width < 1060);
+        }
+
+        private void OnHierarchySizeChanged(object? sender, SizeChangedEventArgs e)
+        {
+            if (sender is Control hierarchy)
+                hierarchy.Classes.Set("compactHierarchy", e.NewSize.Width < 230 || e.NewSize.Height < 320);
         }
 
         /// <summary>场景里存在物理相关组件（ParticleFX/Collider）但 SIM 未运行时，
@@ -198,6 +211,7 @@ private EngineViewport3D? _viewport;
     // at GizmoDragEnd if any delta was actually applied.
     private System.Collections.Generic.List<(Components.GameEntity entity, Common.TransformData before)>? _dragBefore;
     private bool _dragApplied;
+    private bool _dragRejected;
 
     // Accumulators for the current (mode, axis) gesture. Snapping applies
     // to the accumulated delta so tiny pointer moves add up until they
@@ -210,6 +224,7 @@ private EngineViewport3D? _viewport;
     {
         _dragBefore = null;
         _dragApplied = false;
+        _dragRejected = false;
         _dragKey = (GizmoOverlay.GizmoMode.Translate, GizmoOverlay.GizmoAxis.None);
         _dragAccum = 0f;
         _dragSnapped = 0f;
@@ -225,8 +240,17 @@ private EngineViewport3D? _viewport;
                 var t = entity.GetTransform();
                 if (t != null) after.Add((entity, Common.TransformData.FromTransform(t)));
             }
-            _vm.UndoRedo.Add(new Common.MultiEntityTransformAction(_dragBefore, after,
-                $"Gizmo {_dragKey.mode}"));
+            var vm = _vm;
+            var moved = after.Select(pair => pair.Item1).ToArray();
+            vm.UndoRedo.Add(new Common.MultiEntityTransformAction(_dragBefore, after,
+                $"Gizmo {_dragKey.mode}", () => {
+                    vm.PushTransformsToNative(moved);
+                    if (vm == _vm && vm.SelectedEntities.FirstOrDefault() is { } selected)
+                    {
+                        vm.Properties.RefreshFromTransform(selected.GetTransform());
+                        PlaceGizmo(selected);
+                    }
+                }));
         }
         _dragBefore = null;
         _dragApplied = false;
@@ -235,9 +259,7 @@ private EngineViewport3D? _viewport;
     private void OnGizmoDrag(object? sender, (PrimalEditor_Avalonia.Views.Engine3D.GizmoOverlay.GizmoMode mode, PrimalEditor_Avalonia.Views.Engine3D.GizmoOverlay.GizmoAxis axis, float delta) e)
     {
         if (_vm == null || _vm.SelectedEntities.Length == 0) return;
-        var entities = _vm.SelectedEntities
-            .Where(en => en.GetTransform() != null)
-            .ToArray();
+        var entities = GizmoSelectionRoots(_vm.SelectedEntities);
         if (entities.Length == 0) return;
 
         // Lazy capture: snapshot the pre-drag state once per drag, no
@@ -282,12 +304,29 @@ private EngineViewport3D? _viewport;
         }
 
         if (delta == 0f) return;
+        // Validate every world-space edit before mutating any member of a multi-selection.
+        var attachedEdits = new Dictionary<GameEntity, TransformData>();
+        foreach (var entity in entities.Where(entity => entity.InheritParentTransform && entity.Parent != null))
+        {
+            if (!TryGizmoWorldDelta(entity, e.mode, e.axis, delta, out var local, out var error))
+            {
+                if (!_dragRejected) Logger.Warning($"[Gizmo] {entity.Name}: {error}");
+                _dragRejected = true;
+                return;
+            }
+            attachedEdits.Add(entity, local);
+        }
         _dragApplied = true;
 
         foreach (var entity in entities)
         {
             var transform = entity.GetTransform();
             if (transform == null) continue;
+            if (attachedEdits.TryGetValue(entity, out var local))
+            {
+                local.ApplyTo(transform);
+                continue;
+            }
 
             var axis = e.axis;
             switch (e.mode)
@@ -321,10 +360,66 @@ private EngineViewport3D? _viewport;
         }
 
         _vm.PushTransformsToNative(entities);
-        _vm.Properties?.RefreshFromTransform(entities[0].GetTransform());
+        _vm.Properties?.RefreshFromTransform(_vm.SelectedEntities[0].GetTransform());
         _vm.MarkProjectDirty();
-        var first = entities[0].GetTransform();
-        if (first != null) _viewport?.SetGizmoTarget(first.PositionX, first.PositionY, first.PositionZ);
+        PlaceGizmo(_vm.SelectedEntities[0]);
+    }
+
+    internal static GameEntity[] GizmoSelectionRoots(GameEntity[] selection)
+    {
+        var selected = selection.Where(e => e.GetTransform() != null).ToHashSet();
+        bool MovedBySelectedAncestor(GameEntity entity)
+        {
+            while (entity.InheritParentTransform && entity.Parent is { } parent)
+            {
+                if (selected.Contains(parent)) return true;
+                entity = parent;
+            }
+            return false;
+        }
+        return selection.Where(e => selected.Contains(e) && !MovedBySelectedAncestor(e)).ToArray();
+    }
+
+    internal static bool TryGizmoWorldDelta(GameEntity entity, GizmoOverlay.GizmoMode mode,
+        GizmoOverlay.GizmoAxis axis, float delta, out TransformData result, out string error)
+    {
+        var direction = axis switch {
+            GizmoOverlay.GizmoAxis.X => Vector3.UnitX,
+            GizmoOverlay.GizmoAxis.Y => Vector3.UnitY,
+            _ => Vector3.UnitZ
+        };
+        var parent = entity.Parent;
+        result = TransformData.FromTransform(entity.GetTransform()!);
+        if (mode == GizmoOverlay.GizmoMode.Translate)
+        {
+            if (!Matrix4x4.Invert(HierarchyTransform.World(parent), out var inverse))
+            {
+                error = "The parent's transform is singular.";
+                return false;
+            }
+            var change = Vector3.TransformNormal(direction * delta, inverse);
+            result.PositionX += change.X;
+            result.PositionY += change.Y;
+            result.PositionZ += change.Z;
+            error = string.Empty;
+            return true;
+        }
+        var world = HierarchyTransform.World(entity);
+        var pivot = world.Translation;
+        var edit = mode == GizmoOverlay.GizmoMode.Rotate
+            ? Matrix4x4.CreateFromAxisAngle(direction, delta)
+            : Matrix4x4.CreateScale(Vector3.One + direction * (delta - 1f));
+        world *= edit;
+        world.Translation = pivot;
+        if (!HierarchyTransform.TryWorldToLocal(entity, world, parent, out var converted, out error)) return false;
+        result = converted!.Value;
+        return true;
+    }
+
+    private void PlaceGizmo(GameEntity entity)
+    {
+        var position = HierarchyTransform.World(entity).Translation;
+        _viewport?.SetGizmoTarget(position.X, position.Y, position.Z);
     }
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -364,10 +459,10 @@ private EngineViewport3D? _viewport;
         var sel = _vm.SelectedEntities;
         // Multi-select keeps the gizmo anchored on the first entity; drags
         // apply the same delta to every selected entity (plan §6.1 A2).
-        if (sel.Length >= 1 && sel[0].GetTransform() is { } t)
+        if (sel.Length >= 1 && sel[0].GetTransform() != null)
         {
             _viewport.SetGizmoVisible(true);
-            _viewport.SetGizmoTarget(t.PositionX, t.PositionY, t.PositionZ);
+            PlaceGizmo(sel[0]);
         }
         else
         {
@@ -553,7 +648,6 @@ private EngineViewport3D? _viewport;
                             (targetParent?.Name ?? "scene root"));
                 continue;
             }
-            vm.UndoRedo.Add(new Common.ReparentEntityAction(vm, entity, targetParent));
             Logger.Info($"[Hierarchy] '{entity.Name}' reparented under " +
                         (targetParent?.Name ?? "scene root"));
         }
@@ -612,6 +706,7 @@ private EngineViewport3D? _viewport;
         if (sender is not Avalonia.Controls.Button { Tag: EntityFactoryDescriptor descriptor }) return;
         if (DataContext is not WorldEditorViewModel vm) return;
 
+        CreateEntityMenu.Flyout?.Hide();
         if (descriptor.RequiresAssetSelection)
         {
             // Prop / Asset-selected kinds open a file picker filtered to
@@ -883,13 +978,13 @@ private EngineViewport3D? _viewport;
             }
             NativeEngineBridge.PhysicsMaterializeAll();
         }
-        NativeEngineBridge.PhysicsSetRunning(true);
+        EngineTick.SetPhysicsRunning(true);
         Logger.Info("[Sim] physics running (viewport tick)");
     }
 
     private void OnSimPauseClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
-        if (NativeEngineBridge.IsLoaded) NativeEngineBridge.PhysicsSetRunning(false);
+        if (NativeEngineBridge.IsLoaded) EngineTick.SetPhysicsRunning(false);
     }
 
     private void OnTranslateModeClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e) =>
@@ -908,6 +1003,23 @@ private EngineViewport3D? _viewport;
         AppendBuildLog($"[build] starting config={config}");
         IsBuilding = true;
         BuildService.Start(config);
+    }
+
+    private void OnRunOnIPhoneClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (DataContext is not WorldEditorViewModel vm || !vm.IsIosSample || BuildService.IsRunning) return;
+        vm.BottomPanelIndex = 0;
+        if (this.FindControl<TabControl>("LogTabs") is { } tabs) tabs.SelectedIndex = 0;
+        try
+        {
+            AppendBuildLog($"[iOS] 正在导出当前场景 {vm.ActiveScene?.Name}");
+            IsBuilding = IosSampleDeployment.Start(vm);
+        }
+        catch (Exception ex)
+        {
+            AppendBuildLog($"[iOS] {ex.Message}");
+            Logger.Error($"[iOS] {ex.Message}", ex);
+        }
     }
 
     private void OnRebuildClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
@@ -1016,9 +1128,9 @@ private EngineViewport3D? _viewport;
     // captured stdout / exit-code entries.
     private void AppendBuildLog(string line)
     {
-        if (this.FindControl<PrimalEditor_Avalonia.Views.BuildLogView>(null) is not { } logView) return;
+        if (this.FindControl<BuildLogView>("BuildOutput") is not { } logView) return;
         if (logView.FindControl<Avalonia.Controls.TextBox>("BuildLogText") is not Avalonia.Controls.TextBox textBox) return;
-        textBox.Text += (textBox.Text.Length > 0 ? "\n" : string.Empty) + line;
+        textBox.Text += (!string.IsNullOrEmpty(textBox.Text) ? "\n" : string.Empty) + line;
     }
 
     private void OnWorldEditorKeyDown(object? sender, Avalonia.Input.KeyEventArgs e)

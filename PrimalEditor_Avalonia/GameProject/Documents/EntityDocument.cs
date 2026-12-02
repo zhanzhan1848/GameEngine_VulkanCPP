@@ -19,6 +19,9 @@ public sealed class EntityDocument
     [JsonConverter(typeof(NullableEntityGuidConverter))]
     public EntityGuid? ParentEntityGuid { get; set; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool InheritParentTransform { get; set; }
+
     [JsonPropertyName("IsEnabled")]
     public bool IsEnabled { get; set; } = true;
 

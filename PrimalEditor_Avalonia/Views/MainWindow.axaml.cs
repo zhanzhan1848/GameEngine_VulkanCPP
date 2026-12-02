@@ -34,6 +34,13 @@ public partial class MainWindow : Window
     /// Build the View ▸ Theme submenu from <see cref="Themes.EditorThemeRegistry.All"/>
     /// (radio items) and keep the checks in sync with <see cref="Themes.ThemeManager"/>.
     /// </summary>
+    private void OnFluidWorkbench(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        foreach (var window in OwnedWindows)
+            if (window is Editors.Fluid.FluidWorkbenchWindow) { window.Activate(); return; }
+        new Editors.Fluid.FluidWorkbenchWindow().Show(this);
+    }
+
     private void InitializeThemeMenu()
     {
         foreach (var theme in Themes.EditorThemeRegistry.All)

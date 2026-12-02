@@ -69,7 +69,12 @@
 
   <!-- Material-editor shell: top toolbar / left palette / center canvas /
        right parameters / bottom status line. -->
-  <Grid RowDefinitions="Auto,*,Auto" ColumnDefinitions="240,*,300" Background="{DynamicResource VoidBrush}">
+  <Grid RowDefinitions="Auto,*,Auto" Background="{DynamicResource VoidBrush}">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="18*" MinWidth="144" MaxWidth="320"/>
+      <ColumnDefinition Width="56*"/>
+      <ColumnDefinition Width="26*" MinWidth="300" MaxWidth="440"/>
+    </Grid.ColumnDefinitions>
 
     <!-- TOP: Save/Discard toolbar (Ctrl+S / Ctrl+Shift+S via AssetEditorHost) -->
     <Border Grid.Row="0" Grid.ColumnSpan="3" Classes="floating"
@@ -316,7 +321,7 @@
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:PfxParamRow">
                           <StackPanel>
-                            <StackPanel Orientation="Horizontal" Spacing="2" Margin="0,2">
+                            <WrapPanel ItemSpacing="2" LineSpacing="2" Margin="0,2">
                               <TextBlock Text="{Binding Name}" Width="96"
                                          FontFamily="{DynamicResource FontMono}" FontSize="11"
                                          VerticalAlignment="Center"
@@ -352,7 +357,7 @@
                                          VerticalAlignment="Center"
                                          FontFamily="{DynamicResource FontMono}" FontSize="10"
                                          Foreground="{DynamicResource MutedTextBrush}"/>
-                            </StackPanel>
+                            </WrapPanel>
                             <!-- 曲线参数：内嵌曲线编辑器 -->
                             <Border IsVisible="{Binding IsCurve}" Margin="20,2,0,4"
                                     Background="{DynamicResource SlateBrush}" CornerRadius="2"

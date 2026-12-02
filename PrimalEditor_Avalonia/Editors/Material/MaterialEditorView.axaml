@@ -157,7 +157,12 @@
 
   </UserControl.Resources>
 
-  <Grid RowDefinitions="Auto,*,Auto" ColumnDefinitions="220,*,280" Background="{DynamicResource VoidBrush}">
+  <Grid RowDefinitions="Auto,*,Auto" Background="{DynamicResource VoidBrush}">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="18*" MinWidth="144" MaxWidth="300"/>
+      <ColumnDefinition Width="56*"/>
+      <ColumnDefinition Width="26*" MinWidth="280" MaxWidth="440"/>
+    </Grid.ColumnDefinitions>
 
     <!-- TOP: Save/Discard toolbar. The host's Ctrl+S already calls
          MaterialEditorViewModel.Save() — this row gives the same
@@ -269,7 +274,7 @@
           <ItemsControl ItemsSource="{Binding SelectedNode.Parameters}" Padding="8">
             <ItemsControl.ItemTemplate>
               <DataTemplate DataType="vm:MaterialParamViewModel">
-                <StackPanel Orientation="Horizontal" Spacing="2" Margin="0,2">
+                <WrapPanel ItemSpacing="2" LineSpacing="2" Margin="0,2">
                   <TextBlock Text="{Binding Name}" Width="72"
                              FontFamily="{DynamicResource FontMono}" FontSize="11"
                              VerticalAlignment="Center"
@@ -321,7 +326,7 @@
                                TextTrimming="CharacterEllipsis"
                                Foreground="{DynamicResource MutedTextBrush}"/>
                   </StackPanel>
-                </StackPanel>
+                </WrapPanel>
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>

@@ -20,7 +20,11 @@
         <StreamGeometry x:Key="FileIconGeometry">M0,0 L25,0 L40,15 L40,40 L0,40 Z M25,0 L25,15 L40,15</StreamGeometry>
     </UserControl.Resources>
 
-    <Grid ColumnDefinitions="140,*,0">
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="1*" MinWidth="90" MaxWidth="220"/>
+            <ColumnDefinition Width="4*"/>
+        </Grid.ColumnDefinitions>
 
         <!-- =========== LEFT: folder tree =========== -->
         <Border Grid.Column="0" Classes="floating" Margin="6,6,3,6">

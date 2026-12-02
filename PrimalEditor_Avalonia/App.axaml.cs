@@ -184,6 +184,7 @@ public partial class App : Application
         MainWindowViewModel vm,
         MainWindow mainWindow)
     {
+        mainWindow.Position = browser.Position;
         switch (browser.Result)
         {
             case ProjectBrowserView.BrowserResult.OpenProject:
@@ -253,8 +254,11 @@ public partial class App : Application
         MainWindowViewModel vm)
     {
         desktop.MainWindow = mainWindow;
-        mainWindow.Show();
-        mainWindow.WindowState = Avalonia.Controls.WindowState.Normal;
+        if (!mainWindow.IsVisible)
+        {
+            EditorWindowPlacement.Fit(mainWindow, fillWorkArea: true);
+            mainWindow.Show();
+        }
         mainWindow.Activate();
     }
 

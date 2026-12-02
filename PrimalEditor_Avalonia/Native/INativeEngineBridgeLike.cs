@@ -21,6 +21,11 @@ public interface INativeEngineBridgeLike
     uint CreateEntity(float x, float y, float z);
     void DestroyEntity(uint entityId);
     void SetEntityTransform(uint entityId, float[] position, float[] rotation, float[] scale);
+    (float x, float y, float z) GetWorldPosition(uint id) => NativeEngineBridge.GetEntityPosition(id);
+    void SetRenderProxyInheritance(uint id, bool enabled) { }
+    bool SetTransformParent(uint child, uint parent) => parent == NativeEngineBridge.InvalidEntityId;
+    void SetLocalTransform(uint id, float[] position, float[] rotation, float[] scale) =>
+        SetEntityTransform(id, position, rotation, scale);
     uint AddEntityLight(uint entityId, uint lightType, float intensity, float[] colorRgb, float range, float umbraRad, float penumbraRad, bool isEnabled);
     bool ParticleEnsureSystems();
     uint ParticleEmitterConfigSize();
@@ -40,6 +45,7 @@ public interface INativeEngineBridgeLike
 
     bool PfxSystemEnsure() => false;
     uint PfxEmitterCreateFromAsset(string path) => 0u;
+    uint PfxBindEmitterEntity(uint emitterId, uint entityId) => 0;
     uint PfxSetEmitterPosition(uint emitterId, float x, float y, float z) => 0u;
     uint PfxSetEditorPreview(uint emitterId, bool preview) => 0u;
     uint PfxEmitterRemove(uint emitterId) => 0u;
@@ -176,6 +182,7 @@ public interface INativeEngineBridgeLike
 public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
 {
     private readonly Dictionary<uint, ulong> _pipelineMeshEntities = new();
+    private readonly HashSet<uint> _hierarchyMeshOwners = new();
     /// <summary>How long ImportMesh waits for an async cook to land before
     /// giving up and returning 0. Editor scenes tolerate a few seconds
     /// here; gameplay pre-warm runs should pre-import.</summary>
@@ -192,14 +199,37 @@ public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
     {
         if (_pipelineMeshEntities.Remove(entityId, out var meshEntityId))
             NativeEngineBridge.PipelineUnregisterMeshEntity(meshEntityId);
+        _hierarchyMeshOwners.Remove(entityId);
         NativeEngineBridge.RemoveGameEntity(entityId);
     }
 
     public void SetEntityTransform(uint entityId, float[] position, float[] rotation, float[] scale)
     {
         NativeEngineBridge.SetEntityTransform(entityId, position, rotation, scale);
-        if (_pipelineMeshEntities.TryGetValue(entityId, out var meshEntityId))
-            NativeEngineBridge.SetEntityTransform((uint)meshEntityId, position, rotation, scale);
+        if (!_hierarchyMeshOwners.Contains(entityId) && _pipelineMeshEntities.TryGetValue(entityId, out var mesh))
+            NativeEngineBridge.SetEntityTransform((uint)mesh,position,rotation,scale);
+    }
+
+    public bool SetTransformParent(uint child, uint parent) => NativeEngineBridge.SetEntityTransformParent(child,parent);
+    public void SetLocalTransform(uint id, float[] position, float[] rotation, float[] scale)
+    {
+        NativeEngineBridge.SetEntityLocalTransform(id,position,rotation,scale);
+        if (!_hierarchyMeshOwners.Contains(id) && _pipelineMeshEntities.TryGetValue(id, out var mesh))
+            NativeEngineBridge.SetEntityTransform((uint)mesh,position,rotation,scale);
+    }
+
+    public void SetRenderProxyInheritance(uint id, bool enabled)
+    {
+        bool changed = enabled ? _hierarchyMeshOwners.Add(id) : _hierarchyMeshOwners.Remove(id);
+        if (!changed || !_pipelineMeshEntities.TryGetValue(id, out var mesh)) return;
+        if (enabled) AttachRenderProxy(id, mesh);
+        else NativeEngineBridge.SetEntityTransformParent((uint)mesh, NativeEngineBridge.InvalidEntityId);
+    }
+
+    private static void AttachRenderProxy(uint source, ulong mesh)
+    {
+        NativeEngineBridge.SetEntityLocalTransform((uint)mesh,new float[3],new float[3],new[] {1f,1f,1f});
+        NativeEngineBridge.SetEntityTransformParent((uint)mesh, source);
     }
 
     public uint AddEntityLight(uint entityId, uint lightType, float intensity, float[] colorRgb, float range, float umbraRad, float penumbraRad, bool isEnabled) =>
@@ -221,6 +251,7 @@ public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
 
     public bool PfxSystemEnsure() => NativeEngineBridge.PfxSystemEnsure();
     public uint PfxEmitterCreateFromAsset(string path) => NativeEngineBridge.PfxEmitterCreateFromAsset(path);
+    public uint PfxBindEmitterEntity(uint emitterId, uint entityId) => NativeEngineBridge.PfxBindEmitterEntity(emitterId, entityId);
     public uint PfxSetEmitterPosition(uint emitterId, float x, float y, float z) => NativeEngineBridge.PfxSetEmitterPosition(emitterId, x, y, z);
     public uint PfxSetEditorPreview(uint emitterId, bool preview) => NativeEngineBridge.PfxSetEditorPreview(emitterId, preview);
     public uint PfxEmitterRemove(uint emitterId) => NativeEngineBridge.PfxEmitterRemove(emitterId);
@@ -327,6 +358,7 @@ public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
             return;
         }
         _pipelineMeshEntities[entityId] = meshEntityId;
+        if (_hierarchyMeshOwners.Contains(entityId)) AttachRenderProxy(entityId,meshEntityId);
     }
 
     public void SetEntityMeshTextures(uint entityId, ulong geometryContentId, ulong[] textureContentIds)
@@ -343,6 +375,7 @@ public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
             textureContentIds.Length == 0 ? null : textureContentIds);
         if (meshEntityId == NativeEngineBridge.InvalidEntityId) return;
         _pipelineMeshEntities[entityId] = meshEntityId;
+        if (_hierarchyMeshOwners.Contains(entityId)) AttachRenderProxy(entityId,meshEntityId);
     }
 
     public void UnbindEntityMesh(uint entityId)

@@ -18,10 +18,11 @@ cxx=/usr/bin/clang++
     -DBlitRenderTargetToSurface=S0Blit -DPlayerWindowPump=S0WindowPump \
     -c "$player/main.cpp" -o "$out/main.o"
 "$cxx" "${flags[@]}" -c "$player/player_window.mm" -o "$out/window.o"
+"$cxx" "${flags[@]}" -fobjc-arc -c "$player/PlayerContentUI.mm" -o "$out/content_ui.o"
 "$cxx" "${flags[@]}" -I"$root/EngineDLL" -I"$player" \
     -c "$root/Testing/RuntimeClockS0/observer.cpp" -o "$out/observer.o"
 fbx="$root/third_party/FBX_SDK/Mac/lib"
-"$cxx" "${flags[@]}" "$out/main.o" "$out/window.o" "$out/observer.o" \
+"$cxx" "${flags[@]}" "$out/main.o" "$out/window.o" "$out/content_ui.o" "$out/observer.o" \
     "$native/libEngineDLL.dylib" "-Wl,-rpath,$native" "-Wl,-rpath,$fbx/debug" "-Wl,-rpath,$fbx/release" \
     -framework Cocoa -framework Metal -framework QuartzCore -framework AVFoundation \
     -o "$out/PrimalPlayerS0"

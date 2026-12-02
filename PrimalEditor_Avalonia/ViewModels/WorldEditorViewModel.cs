@@ -132,11 +132,13 @@ public class WorldEditorViewModel : Document, ISceneEntityContext, IDeferredCont
                 }
                 OnPropertyChanged(nameof(Project));
                 OnPropertyChanged(nameof(IsProjectLoaded));
+                OnPropertyChanged(nameof(IsIosSample));
             }
         }
     }
 
     public bool IsProjectLoaded => _project != null;
+    public bool IsIosSample => OperatingSystem.IsMacOS() && _project?.Guid.Value == IosSampleDeployment.ProjectId;
 
     public ObservableCollection<Scene> Scenes { get; } = new();
 
@@ -471,44 +473,70 @@ public class WorldEditorViewModel : Document, ISceneEntityContext, IDeferredCont
     // Hierarchy reparent (plan §6.1 A3)
     // =======================================================================
 
-    /// <summary>
-    /// Move <paramref name="entity"/> under <paramref name="newParent"/>
-    /// (null = scene root). Rejects self-parenting and moving an entity
-    /// into its own subtree. Document-model only: the engine has no
-    /// parent/child transform notion (SetEntityTransform is world-space),
-    /// so no transform compensation is needed and no native push is made.
-    /// </summary>
+    public string HierarchyTransformError { get; private set; } = string.Empty;
+    public bool HasHierarchyTransformError => HierarchyTransformError.Length != 0;
+
+    private void SetHierarchyError(string error)
+    {
+        if (HierarchyTransformError == error) return;
+        HierarchyTransformError = error;
+        OnPropertyChanged(nameof(HierarchyTransformError));
+        OnPropertyChanged(nameof(HasHierarchyTransformError));
+        if (error.Length != 0) Logger.Warning(error);
+    }
+
+    /// <summary>Move an entity while preserving its world pose and recording its original sibling position.</summary>
     public bool ReparentEntity(GameEntity entity, GameEntity? newParent)
     {
         if (entity == null) return false;
-        if (ReferenceEquals(entity, newParent)) return false;
-        if (newParent != null && IsDescendantOf(newParent, entity)) return false;
+        if (ReferenceEquals(entity, newParent) || (newParent != null && IsDescendantOf(newParent, entity)))
+        {
+            SetHierarchyError($"Cannot move '{entity.Name}' under itself or one of its descendants.");
+            return false;
+        }
         var oldParent = entity.Parent;
         if (ReferenceEquals(oldParent, newParent)) return false;
 
-        if (oldParent != null) oldParent.Children.Remove(entity);
-        else
+        var before = HierarchyTransform.Capture(entity);
+        if (!HierarchyTransform.TryKeepWorld(entity, entity.InheritParentTransform ? newParent : null,
+            out var after, out var error))
         {
-            _activeScene?.Entities.Remove(entity);
-            Entities.Remove(entity);
+            SetHierarchyError(error);
+            return false;
         }
 
-        if (newParent != null)
-        {
-            newParent.Children.Add(entity);
-        }
-        else
-        {
-            if (_activeScene != null && !_activeScene.Entities.Contains(entity))
-                _activeScene.Entities.Add(entity);
-            if (!Entities.Contains(entity)) Entities.Add(entity);
-        }
-        entity.Parent = newParent;
+        var scene = _activeScene;
+        var roots = (IList<GameEntity>?)scene?.Entities ?? _allEntities;
+        var oldIndex = oldParent?.Children.IndexOf(entity) ?? roots.IndexOf(entity);
+        var newIndex = newParent?.Children.Count ?? roots.Count;
 
-        // Keep the filtered tree consistent (a filtered-in root may have
-        // become a child, and vice versa).
-        ApplyFilter(FilterText);
-        MarkProjectDirty();
+        void Apply(GameEntity? parent, int index, TransformData? pose)
+        {
+            var fromParent = entity.Parent;
+            IList<GameEntity> origin = fromParent?.Children ?? roots;
+            IList<GameEntity> destination = parent?.Children ?? roots;
+            origin.Remove(entity);
+            entity.Parent = parent;
+            HierarchyTransform.Restore(entity, pose);
+            destination.Insert(Math.Clamp(index, 0, destination.Count), entity);
+
+            if (ReferenceEquals(scene, _activeScene))
+            {
+                if (scene != null)
+                {
+                    _allEntities.Clear();
+                    _allEntities.AddRange(scene.Entities);
+                }
+                ApplyFilter(FilterText);
+                PushTransformsToNative(new[] { fromParent, parent, entity }.OfType<GameEntity>());
+                Properties.RefreshHierarchyTransform(entity);
+                SetHierarchyError(string.Empty);
+            }
+            MarkProjectDirty();
+        }
+        Apply(newParent, newIndex, after);
+        UndoRedo.Add(new DelegateAction("Reparent Entity", () => Apply(oldParent, oldIndex, before),
+            () => Apply(newParent, newIndex, after)));
         return true;
     }
 
@@ -540,6 +568,7 @@ public class WorldEditorViewModel : Document, ISceneEntityContext, IDeferredCont
                 if (_activeScene != null)
                     _activeScene.PropertyChanged -= OnActiveScenePropertyChanged;
                 _activeScene = value;
+                SetHierarchyError(string.Empty);
                 if (_activeScene != null)
                     _activeScene.PropertyChanged += OnActiveScenePropertyChanged;
                 SelectedEntities = System.Array.Empty<GameEntity>();
@@ -821,7 +850,9 @@ public class WorldEditorViewModel : Document, ISceneEntityContext, IDeferredCont
             entity.Parent.Children.Add(entity);
 			wasAdded = true;
         }
-		if (wasAdded && NativeEngineBridge.IsLoaded) SceneSynchronizer.SyncEntity(entity);
+        if (wasAdded && NativeEngineBridge.IsLoaded)
+            foreach (var member in RuntimeSceneExporter.Enumerate(new[] { entity }))
+                SceneSynchronizer.SyncEntity(member);
         MarkProjectDirty();
     }
 
@@ -1404,15 +1435,23 @@ public uint GetNativeEntityId(GameEntity? entity)
     public int ArrayDuplicateSelected(string axis, int count, float offset)
     {
         if (ActiveScene == null || count <= 0) return 0;
-        var sources = SelectedEntities
-            .Where(e => e.GetTransform() != null)
-            .ToArray();
-        if (sources.Length == 0) return 0;
+        if (SelectedEntities.Length == 0) return 0;
+        var sources = new List<(GameEntity Entity, TransformData? RootPose)>();
+        foreach (var source in SelectedEntities)
+        {
+            if (!HierarchyTransform.TryKeepWorld(source, null, out var rootPose, out var error))
+            {
+                SetHierarchyError(error);
+                return 0;
+            }
+            sources.Add((source, rootPose));
+        }
+        SetHierarchyError(string.Empty);
 
         int created = 0;
-        using (UndoRedo.BeginTransaction($"Array duplicate {sources.Length}×{count} along {axis}"))
+        using (UndoRedo.BeginTransaction($"Array duplicate {sources.Count}×{count} along {axis}"))
         {
-            foreach (var source in sources)
+            foreach (var (source, rootPose) in sources)
             {
                 var documents = PrimalEditor_Avalonia.GameProject.Serializer.ToEntityDocuments(new[] { source });
                 for (int i = 1; i <= count; ++i)
@@ -1420,13 +1459,11 @@ public uint GetNativeEntityId(GameEntity? entity)
                     var clones = PrimalEditor_Avalonia.GameProject.Serializer.InstantiateEntityDocuments(
                         documents, reassignGuids: true);
                     var clone = clones[0];
-                    // 引擎无父子变换组合（transform 全世界系）——平移必须落到
-                    // 克隆子树的每个实体，否则子级在场景里"掉队"。
+                    HierarchyTransform.Restore(clone, rootPose);
                     OffsetSubtree(clone, axis, offset * i);
-                    AddEntity(clone);
                     var action = new AddEntityAction(this, clone);
-                    UndoRedo.Add(action);
                     action.Redo();
+                    UndoRedo.Add(action);
                     ++created;
                 }
             }
@@ -1515,20 +1552,19 @@ public uint GetNativeEntityId(GameEntity? entity)
 
     private static void OffsetSubtree(GameEntity root, string axis, float delta)
     {
-        void Walk(GameEntity entity)
+        if (delta == 0) return;
+        foreach (var entity in RuntimeSceneExporter.Enumerate(new[] { root }))
         {
-            if (entity.GetTransform() is { } t)
+            if (entity.InheritParentTransform && entity.Parent != null) continue;
+            var t = entity.GetTransform();
+            if (t == null) entity.Components.Add(t = new Transform());
+            switch (axis)
             {
-                switch (axis)
-                {
-                    case "Y": t.PositionY += delta; break;
-                    case "Z": t.PositionZ += delta; break;
-                    default: t.PositionX += delta; break;
-                }
+                case "Y": t.PositionY += delta; break;
+                case "Z": t.PositionZ += delta; break;
+                default: t.PositionX += delta; break;
             }
-            foreach (var child in entity.Children) Walk(child);
         }
-        Walk(root);
     }
 
     internal static (string? nativePath, string entityName) ResolveDropTarget(AssetInfo info)

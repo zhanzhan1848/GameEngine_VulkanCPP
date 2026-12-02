@@ -21,6 +21,14 @@ public partial class PropertiesView : UserControl
         AvaloniaXamlLoader.Load(this);
     }
 
+    private void OnInheritParentTransformClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (sender is not CheckBox check || DataContext is not PropertiesViewModel vm) return;
+        vm.InheritParentTransform = check.IsChecked == true;
+        // The document can reject a world-to-local conversion during this click.
+        check.SetCurrentValue(CheckBox.IsCheckedProperty, vm.InheritParentTransform);
+    }
+
     /// <summary>
     /// HDR environment map controls in the LIGHT section — delegate to the
     /// scene's <see cref="ViewModels.SceneEnvironmentViewModel"/> via

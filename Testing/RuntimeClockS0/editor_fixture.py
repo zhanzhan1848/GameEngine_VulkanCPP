@@ -136,6 +136,15 @@ def private_editor(editor, runtime):
     for dep in editor.parent.iterdir():
         if dep == main_assembly:
             continue
+        # P/Invoke resolves additional entry points lazily. An editor/test build
+        # may replace the deployed dylib mid-run; keep one engine image for
+        # every import, including the historical PrimalEngine alias.
+        if dep.name == "libPrimalEngine.dylib" and (editor.parent / "libEngineDLL.dylib").is_file():
+            (runtime / dep.name).symlink_to("libEngineDLL.dylib")
+            continue
+        if dep.name in ("libEngineDLL.dylib", "libContentTools.dylib"):
+            shutil.copy2(dep, runtime / dep.name)
+            continue
         if dep.suffix in (".dylib", ".dll", ".json", ".so") or dep.name in ("shaders", "assets", "runtimes"):
             (runtime / dep.name).symlink_to(dep)
     return executable

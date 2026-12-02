@@ -1,5 +1,5 @@
 {
-  "$version": "b025e3544dc571c2",
+  "$version": "4c3fab6249ea653f",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -1610,7 +1610,7 @@
     {
       "verb": "sim.play",
       "channel": "editor",
-      "description": "启动物理仿真（若未初始化则以缺省参数初始化物理世界）。此后引擎每帧以固定步长 1/60s 推进物理，并回写物理驱动实体的 Transform。无参数。",
+      "description": "启动物理仿真，按 60 Hz 逻辑时间推进刚体并回写实体 Transform，呈现帧率独立。无参数。须已打开项目；首次调用按默认参数初始化物理世界，初始化失败返回 NotReady。",
       "example": "{}",
       "params": [],
       "returns": "object"
@@ -1626,7 +1626,7 @@
     {
       "verb": "sim.step",
       "channel": "editor",
-      "description": "暂停状态下手动推进 N 个固定步长（每步 1/60s，N∈[1,600]）。单位：秒/60。隐含暂停语义：运行中先暂停再步进。失败：参数越界 → InvalidParams。",
+      "description": "手动推进 N 个刚体求解步（默认每步 1/60 秒，N∈[1,600]）。运行中先暂停，完成后保持暂停。物理世界须先初始化，否则返回 NotReady；N 越界返回 InvalidParams。",
       "example": "{\"frames\":1}",
       "params": [
         {

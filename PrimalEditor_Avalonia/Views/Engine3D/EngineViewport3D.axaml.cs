@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
@@ -324,7 +325,7 @@ public partial class EngineViewport3D : UserControl
 
     private DispatcherTimer? _renderTimer;
     private DispatcherTimer? _uiRefreshTimer;
-    private DateTime _lastTick;
+    private long _lastTimestamp;
     private int _renderInProgress;
     private uint _nativeRenderLoopId;
 
@@ -338,7 +339,12 @@ public partial class EngineViewport3D : UserControl
     private void StartRenderLoop()
     {
         if (_renderTimer != null) return;
-        _lastTick = DateTime.UtcNow;
+        _lastTimestamp = Stopwatch.GetTimestamp();
+        if (_runtimePreview)
+        {
+            EngineTick.Simulation.BeginPlay(this);
+            if (!NativeEngineBridge.PhysicsIsRunning()) EngineTick.Simulation.Reset(_lastTimestamp);
+        }
 
         // Only use the Avalonia DispatcherTimer. The native 60Hz render
         // loop (EditorRenderLoop.Start + GCD timer + InvokeAsync) races
@@ -377,7 +383,7 @@ public partial class EngineViewport3D : UserControl
         _uiRefreshTimer.Tick += (_, _) =>
         {
             if (!_viewportInitialized) return;
-            OnRenderFrameCore(0.033f);
+            OnRenderFrameCore();
             InvalidateOverlays();
         };
         _uiRefreshTimer.Start();
@@ -412,6 +418,9 @@ public partial class EngineViewport3D : UserControl
         }
         _renderTimer?.Stop();
         _renderTimer = null;
+        if (_playStepSeconds.HasValue && EngineTick.Simulation.IsOwner(this))
+            EngineTick.Simulation.Reset(Stopwatch.GetTimestamp());
+        EngineTick.Simulation.EndPlay(this);
     }
 
     /// <summary>
@@ -437,14 +446,14 @@ public partial class EngineViewport3D : UserControl
         // hard-kills the editor window with an unhandled exception.
         if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
         {
-            try { OnRenderFrameCore(dt); }
+            try { OnRenderFrameCore(); }
             catch (Exception ex) { Logger.Error("OnRenderFrameCore (UI) failed", ex); }
         }
         else
         {
             Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
             {
-                try { OnRenderFrameCore(dt); }
+                try { OnRenderFrameCore(); }
                 catch (Exception ex) { Logger.Error("OnRenderFrameCore (UI) failed", ex); }
             });
         }
@@ -452,20 +461,25 @@ public partial class EngineViewport3D : UserControl
 
     private void OnRenderTick(object? sender, EventArgs e)
     {
-        var now = DateTime.UtcNow;
-        var dt = (float)(now - _lastTick).TotalSeconds;
-        if (dt <= 0f) dt = 0.016f;
-        if (dt > 0.1f) dt = 0.1f;
-        _lastTick = now;
-        OnRenderFrameCore(dt);
+        OnRenderFrameCore();
     }
 
-    private void OnRenderFrameCore(float dt)
+    private void AdvanceSimulationStep(WorldEditorViewModel world, float stepSeconds)
+    {
+        NativeEngineBridge.PipelineTick(stepSeconds);
+        ++_playStep;
+        RuntimeStepCompleted?.Invoke(_playStep, stepSeconds, world);
+        if (_playSequence is { } sequence)
+        {
+            int frame = EditorSimulationClock.SequenceFrame(_playStep, sequence.Fps, sequence.DurationFrames);
+            _playEvents?.Advance(frame);
+            world.SceneSynchronizer.ApplyPlaySequence(SequenceEvaluator.Evaluate(sequence, frame));
+        }
+    }
+
+    private void OnRenderFrameCore()
     {
         if (!NativeEngineBridge.IsLoaded || !_viewportInitialized) return;
-        if (_renderTarget == 0) return;
-        if (_host == null || !_host.IsReady) return;
-        if (!NativeEngineBridge.IsValidCamera(_cameraId)) return;
 
         // PipelineRenderFrame is NOT thread-safe — the C++ renderer
         // uses a mutex internally that throws "mutex lock failed:
@@ -478,22 +492,25 @@ public partial class EngineViewport3D : UserControl
         if (System.Threading.Interlocked.CompareExchange(ref _renderInProgress, 1, 0) != 0) return;
         try
         {
+            long now = Stopwatch.GetTimestamp();
+            long elapsed = now - _lastTimestamp;
+            _lastTimestamp = now;
+            float renderSeconds = (float)Math.Min((double)elapsed / Stopwatch.Frequency, 0.1);
+            _animTime += renderSeconds;
+            bool canPresent = _renderTarget != 0 && _host is { IsReady: true } &&
+                              NativeEngineBridge.IsValidCamera(_cameraId);
             var world = _playWorld;
-            if (world != null && _playStepSeconds.HasValue) dt = _playStepSeconds.Value;
-            _animTime += dt;
-            NativeEngineBridge.PipelineTick(dt);
-            if (world != null)
+            var simulation = EngineTick.Simulation;
+            if (world != null && simulation.IsOwner(this))
             {
-                ++_playStep;
-                RuntimeStepCompleted?.Invoke(_playStep, dt, world);
-                if (_playSequence is { } sequence)
-                {
-                    // The Player samples frame zero after tick one and holds the last frame.
-                    int frame = Math.Min(_playStep - 1, Math.Max(0, sequence.DurationFrames - 1));
-                    _playEvents?.Advance(frame);
-                    world.SceneSynchronizer.ApplyPlaySequence(SequenceEvaluator.Evaluate(sequence, frame));
-                }
+                // The explicit step is the S0 trace's one-step/one-presentation mode.
+                int steps = _playStepSeconds.HasValue ? 1 : simulation.StepsDue(this, now);
+                for (int i = 0; i < steps; ++i)
+                    AdvanceSimulationStep(world, _playStepSeconds ?? EditorSimulationClock.StepSeconds);
             }
+            else if (canPresent && !simulation.HasPlayViewport && !NativeEngineBridge.PhysicsIsRunning())
+                NativeEngineBridge.PipelineTick(renderSeconds);
+            if (!canPresent) return;
 
             // Runtime 预览（Run 模式 Render Surface）下不画编辑器视觉
             // （网格 / 世界轴 / 光源图标 / gizmo 线）——与 PrimalPlayer 的画面
@@ -512,7 +529,7 @@ public partial class EngineViewport3D : UserControl
                     _gizmoMode);
             }
 
-            var surfaceId = (uint)_host.SurfaceId;
+            var surfaceId = (uint)_host!.SurfaceId;
             // Render through the editor's Track A camera by default
             // (IsEditorCamera=true, SyncCamerasFromECS bypassed). When the
             // user picks a scene Camera entity via LookThroughCamera, route
@@ -536,7 +553,7 @@ public partial class EngineViewport3D : UserControl
             }
             bool blitted = NativeEngineBridge.BlitRenderTargetToSurface(_renderTarget, surfaceId);
             if (world != null && rendered && blitted)
-                RuntimeFramePresented?.Invoke(_playStep, dt, world);
+                RuntimeFramePresented?.Invoke(_playStep, _playStepSeconds ?? renderSeconds, world);
 
             SyncOverlay();
         }
@@ -1509,6 +1526,11 @@ public partial class EngineViewport3D : UserControl
     public bool BeginRuntimePreview(ViewModels.WorldEditorViewModel vm, float? stepSeconds = null)
     {
         if (_runtimePreview) return true;
+        if (EngineTick.Simulation.HasPlayViewport)
+        {
+            Logger.Warning("[Run] 当前已有活动的 Play 视口");
+            return false;
+        }
         if (!NativeEngineBridge.IsLoaded || !_viewportInitialized || _renderTarget == 0)
         {
             Logger.Warning("[Run] render surface 未就绪，无法进入 runtime 预览");
@@ -1578,6 +1600,9 @@ public partial class EngineViewport3D : UserControl
         NativeEngineBridge.PipelineSetEditorMode(false);
         SetEditorOverlaysVisible(false);
         _runtimePreview = true;
+        _lastTimestamp = Stopwatch.GetTimestamp();
+        EngineTick.Simulation.BeginPlay(this);
+        EngineTick.Simulation.Reset(_lastTimestamp);
         Logger.Info($"[Run] runtime 预览开始：editor mode=false (pipeline readback={NativeEngineBridge.PipelineIsEditorMode()}), " +
                     $"camera='{cameraEntity.Name}' (native {nativeId})");
         // 已知引擎侧缺口（2026-09-06 实验）：runtime（deferred/GPUDriven）路径消费
@@ -1597,6 +1622,8 @@ public partial class EngineViewport3D : UserControl
         _playSequence = null;
         _playEvents = null;
         _playStepSeconds = null;
+        EngineTick.Simulation.EndPlay(this);
+        EngineTick.Simulation.Reset(Stopwatch.GetTimestamp());
         StopPreviewFrameCapture();
         if (NativeEngineBridge.IsLoaded)
             NativeEngineBridge.PipelineSetEditorMode(true);

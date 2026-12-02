@@ -23,7 +23,7 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - name: Exercise the surface Play contracts
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter 'FullyQualifiedName~SurfacePlay|FullyQualifiedName~SceneRuntimeSynchronizerTests|FullyQualifiedName~CliSchemaSnapshotTests'
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter 'FullyQualifiedName~SurfacePlay|FullyQualifiedName~ViewportSimulationClockTests|FullyQualifiedName~SceneRuntimeSynchronizerTests|FullyQualifiedName~CliSchemaSnapshotTests'
       - name: Reject missing steps, phases and captures
         run: python3 -m unittest discover -s Testing/RuntimeClockS0 -p 'test_*.py' -v
 
@@ -48,13 +48,15 @@ jobs:
         run: |
           if ! xcrun -sdk macosx metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
           cmake -S . -B Darwin/Debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=OFF
-          cmake --build Darwin/Debug --target PrimalPlayer TestGameplayE2E BuildEngineShaderBlob --parallel 3
+          cmake --build Darwin/Debug --target PrimalPlayer TestGameplayE2E TestRuntimeClockPhysicsFluid BuildEngineShaderBlob --parallel 3
           cp Darwin/Debug/shaders/metal/shaders.metallib.packed Darwin/Debug/shaders/metal/shaders.metallib
           dotnet build PrimalEditor_Avalonia -c DebugEditor
           dotnet build PrimalCli -c DebugEditor
           cmp Darwin/Debug/libEngineDLL.dylib Darwin/PrimalEditor_Avalonia/DebugEditor/libEngineDLL.dylib
       - name: Verify native Play teardown and restart
         run: ctest --test-dir Darwin/Debug -R '^UnitTestGameplayE2E$' --output-on-failure --no-tests=error
+      - name: Compare rigid bodies and fluid at three render cadences
+        run: ctest --test-dir Darwin/Debug -R '^UnitRuntimeClockPhysicsFluid$' --output-on-failure --no-tests=error
       - name: Compare Player steps and assert clean Metal shutdown
         run: python3 Testing/RuntimeClockS0/run_player_gate.py --runtime Darwin/Debug --output "$RUNNER_TEMP/s0-player"
       - name: Compare real in-process surface Play with the Player goldens

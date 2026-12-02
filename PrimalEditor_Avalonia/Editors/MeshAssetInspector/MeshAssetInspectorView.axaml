@@ -43,7 +43,12 @@
                        Padding="10,4"/>
 
             <!-- Three-column body -->
-            <Grid ColumnDefinitions="220,*,280">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="18*" MinWidth="144" MaxWidth="300"/>
+                <ColumnDefinition Width="56*"/>
+                <ColumnDefinition Width="26*" MinWidth="280" MaxWidth="440"/>
+              </Grid.ColumnDefinitions>
                 <!-- LEFT: tree -->
                 <Border Grid.Column="0" Classes="floating" Margin="2,2,2,2">
                     <TreeView Name="InspectorTree"

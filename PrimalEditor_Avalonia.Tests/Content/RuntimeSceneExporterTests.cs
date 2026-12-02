@@ -16,6 +16,76 @@ namespace PrimalEditor_Avalonia.Tests.Content;
 [Collection("AssetRegistry")]
 public sealed class RuntimeSceneExporterTests
 {
+    [Fact]
+    public void ParentRelativeTransform_RoundTripsAndExportsOnlyOptedInEdges()
+    {
+        using var fx = new Fixture();
+        var scene = new Scene {Name = "Door"};
+        var door = new GameEntity("Door");
+        var handle = new GameEntity("Handle") {Parent = door, InheritParentTransform = true};
+        var group = new GameEntity("Grouped") {Parent = door};
+        door.Children.Add(handle);
+        door.Children.Add(group);
+        scene.Entities.Add(door);
+        var restored = Serializer.FromSceneDocument(Serializer.ToSceneDocument(scene));
+        var children = restored.Entities.Single().Children;
+        Assert.True(children.Single(x => x.Name == "Handle").InheritParentTransform);
+        Assert.False(children.Single(x => x.Name == "Grouped").InheritParentTransform);
+        var path = RuntimeSceneExporter.Export(restored, fx.ProjectDir, portable: true)!;
+        var rows = File.ReadAllLines(path);
+        Assert.Equal(3, rows.Count(line => line.StartsWith("identity ")));
+        Assert.Equal($"transform_parent {door.EntityGuid.Value:D}", rows.Single(line => line.StartsWith("transform_parent ")));
+    }
+
+    [Fact]
+    public void VisualBudgetIsOptInAndExportsProjectLimits()
+    {
+        using var f = new Fixture();
+        var scene = new Scene();
+        Assert.DoesNotContain("visual_budget ", f.ExportScene(scene));
+        f.WriteAsset("Settings/VisualBudget.json",
+            """{"TargetWorkUs":20000,"RecoveryFrames":5,"MaterialBatchesPerFrame":2,"PressureSpriteLimit":256}""");
+        Assert.Contains("visual_budget 20000 5 2 256", f.ExportScene(scene));
+    }
+
+    [Fact]
+    public void PortableExportPackagesOnlyDeclaredContentMenu()
+    {
+        using var fixture = new Fixture();
+        var scene = new Scene { Name = "Courtyard" };
+        Assert.DoesNotContain("player_ui ", fixture.ExportScene(scene));
+        const string json = """{"version":1,"default":"en"}""";
+        fixture.WriteAsset("Content/Localization/player-ui.json", json);
+        var output = RuntimeSceneExporter.Export(scene, fixture.ProjectDir, portable: true)!;
+        var row = File.ReadLines(output).Single(line => line.StartsWith("player_ui "));
+        var relative = row.Split('"')[1];
+        Assert.False(Path.IsPathRooted(relative));
+        Assert.Equal(json, File.ReadAllText(Path.Combine(Path.GetDirectoryName(output)!, relative)));
+    }
+
+    [Fact]
+    public void PortableExportRefusesUncopiedReferencedAssetAndCanRetry()
+    {
+        using var fixture = new Fixture();
+        const string json = """{"version":1,"default":"en"}""";
+        fixture.WriteAsset("Content/Localization/player-ui.json", json);
+        var target = Path.Combine(fixture.Root, "distribution");
+        Directory.CreateDirectory(target);
+        var scene = new Scene {Name = "Courtyard"};
+        var output = Path.Combine(target, "Courtyard.primalrun");
+        File.WriteAllText(output, "previous package");
+        var assets = Path.Combine(target, "_assets");
+        File.WriteAllText(assets, "prevents directory creation");
+        var failure = Assert.Throws<IOException>(() =>
+            RuntimeSceneExporter.Export(scene, fixture.ProjectDir, portable: true, portableOutputDirectory: target));
+        Assert.Contains("player-ui.json", failure.Message);
+        Assert.Equal("previous package", File.ReadAllText(output));
+        File.Delete(assets);
+        Assert.Equal(output, RuntimeSceneExporter.Export(scene, fixture.ProjectDir, portable: true, portableOutputDirectory: target));
+        Assert.Contains("player_ui \"_assets/player-ui.json\"", File.ReadAllText(output));
+        Assert.Equal(json, File.ReadAllText(Path.Combine(assets, "player-ui.json")));
+    }
+
     private sealed class Fixture : IDisposable
     {
         public string Root { get; }

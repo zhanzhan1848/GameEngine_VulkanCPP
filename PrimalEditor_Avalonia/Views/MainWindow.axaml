@@ -86,6 +86,7 @@
                             <CheckBox IsChecked="{Binding IsSequencerVisible}" IsHitTestVisible="False"/>
                         </MenuItem.Icon>
                     </MenuItem>
+                    <MenuItem Header="Fluid Workbench…" Click="OnFluidWorkbench"/>
                     <MenuItem Header="Toggle _Logger" Click="OnToggleLogger" InputGesture="F6"/>
                     <Separator/>
                     <!-- Editor UI skin (frontend only). Items are populated
@@ -103,12 +104,13 @@
               ColumnDefinitions="*,Auto,Auto,Auto"
               Margin="6,2,6,6">
             <ctrl:TextureFrame Grid.Column="0" Classes="floating tex-chip">
-                <StackPanel Orientation="Horizontal" Margin="8,4">
+                <Grid ColumnDefinitions="Auto,*" Margin="8,4">
                     <Rectangle Width="10" Height="10"
                                Fill="{DynamicResource MintBrush}"
                                Margin="0,0,6,0" VerticalAlignment="Center"/>
-                    <TextBlock Text="{Binding ProjectPathDisplay}" Classes="mono"/>
-                </StackPanel>
+                    <TextBlock Grid.Column="1" Text="{Binding ProjectPathDisplay}" Classes="mono"
+                               TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding ProjectPathDisplay}"/>
+                </Grid>
             </ctrl:TextureFrame>
             <ctrl:TextureFrame Grid.Column="1" Classes="floating tex-chip" Margin="4,0,0,0">
                 <TextBlock Text="{Binding SceneCountDisplay}" Classes="mono" Margin="8,4"/>

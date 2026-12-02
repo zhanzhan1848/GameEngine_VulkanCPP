@@ -14,6 +14,12 @@ public class GameEntity : ViewModelBase
     private string _name = "Entity";
     private bool _isEnabled = true;
     private bool _isActive;
+    private bool _inheritParentTransform;
+    public bool InheritParentTransform
+    {
+        get => _inheritParentTransform;
+        set { if (_inheritParentTransform != value) { _inheritParentTransform = value; OnPropertyChanged(); } }
+    }
 
     [JsonPropertyName("Name")]
     public string Name
