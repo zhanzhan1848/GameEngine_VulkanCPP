@@ -92,6 +92,11 @@ bool     body_set_transform(u64 id, const math::v3& position, const math::v3& eu
 bool     body_set_linear_velocity(u64 id, const math::v3& v);
 bool     body_apply_impulse(u64 id, const math::v3& impulse);
 
+// Bind a Y-up, horizontal water surface to a dynamic spherical body. The physics
+// world applies buoyancy and submerged drag at every fixed substep until removal.
+bool body_set_water_surface(u64 id, f32 waterline_m, f32 density_kg_m3, f32 drag_per_second);
+void body_clear_water_surface(u64 id);
+
 // ---- 场景查询（N3：PFX IPhysicsQuery 适配后端）----
 // 从 from 沿 dir 发射长 max_dist 的射线，取最近命中。命中返回 true 并写点/法线（世界空间）。
 bool     raycast(const math::v3& from, const math::v3& dir, f32 max_dist,

@@ -4848,3 +4848,18 @@ foreach(domain Liquid LiquidSurfaceMesh Gas SmokeVolume CoupledWaterSphere DamBr
     target_link_libraries(TestFluid${domain} PRIVATE Engine)
     add_test(NAME UnitFluid${domain} COMMAND TestFluid${domain})
 endforeach()
+
+add_executable(UnitClusterSlotReuse Components/TestClusterSlotReuse.cpp)
+target_link_libraries(UnitClusterSlotReuse PRIVATE Engine)
+target_include_directories(UnitClusterSlotReuse PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+add_test(NAME UnitClusterSlotReuse COMMAND UnitClusterSlotReuse)
+
+add_executable(UnitTransformHierarchy Components/TestTransformHierarchy.cpp)
+target_include_directories(UnitTransformHierarchy PRIVATE ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(UnitTransformHierarchy PRIVATE Engine)
+add_test(NAME UnitTransformHierarchy COMMAND UnitTransformHierarchy)
+
+add_executable(UnitHierarchyPhysics ${CMAKE_SOURCE_DIR}/Testing/RuntimeClockS1/TestHierarchyPhysics.cpp)
+target_include_directories(UnitHierarchyPhysics PRIVATE ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(UnitHierarchyPhysics PRIVATE Engine)
+add_test(NAME UnitHierarchyPhysics COMMAND UnitHierarchyPhysics)

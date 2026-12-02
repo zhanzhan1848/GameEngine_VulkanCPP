@@ -1,13 +1,18 @@
 #include "PhysicsWorld.h"
 #include "ShapeFactory.h"
+#include "Fluid/LiquidSolver.h"
+#include <Jolt/Jolt.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <map>
+#include <algorithm>
 #include "SimulationLayers.h"
 #include "SimulationDebugDraw.h"
 #include "BodyEntityMap.h"
 
 #include "Common/CoreLogStream.h"
 #include "Components/Transform.h"
+#include "Components/Entity.h"
 
-#include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
@@ -78,6 +83,11 @@ struct world_state
     std::unique_ptr<simulation_debug_renderer>      debug_renderer;
 #endif
     body_entity_map                                 bodies;
+    struct water_surface {
+        JPH::BodyID jid;
+        float radius, mass, height, density, drag;
+    };
+    std::map<u64, water_surface> water_surfaces;
     // physics S2：关节表（引擎关节 id → Jolt ConstraintID + 端点 body id；
     // body_remove 时连带销毁防悬垂）
     struct joint_record
@@ -184,21 +194,117 @@ math::v3 quat_to_euler_xyz(const JPH::Quat& q)
     return math::v3{ e.GetX(), e.GetY(), e.GetZ() };
 }
 
-// M1：owner 绑定回写——物理 body 的位姿写回绑定实体的 ECS transform，
-// 渲染管线的 SyncEntitiesToRenderScene 由此自动取到（instanced mesh 路径）。
-void sync_bound_transforms()
+bool has_transform(game_entity::entity owner)
 {
-    world_state& ws = state();
-    const JPH::BodyInterface& bi = ws.system->GetBodyInterfaceNoLock();
+    return owner.is_valid() && game_entity::entity_exists(owner.get_id()) &&
+        game_entity::has_component_bit(owner.get_id(), static_cast<u8>(component_bit::Transform));
+}
+
+JPH::RVec3 world_position(transform::component tc)
+{
+    const auto p = tc.position();
+    return {p.x, p.y, p.z};
+}
+
+JPH::Quat world_rotation(transform::component tc)
+{
+    const auto r = tc.rotation();
+    const JPH::Quat q{r.x, r.y, r.z, r.w};
+    return q.LengthSq() > 0.f ? q.Normalized() : JPH::Quat::sIdentity();
+}
+
+void write_world_pose(transform::component tc, JPH::RVec3Arg position, JPH::QuatArg rotation, u32 flags)
+{
+    transform::component_cache pose{};
+    pose.id = tc.get_id();
+    pose.position = {static_cast<f32>(position.GetX()), static_cast<f32>(position.GetY()), static_cast<f32>(position.GetZ())};
+    pose.rotation = {rotation.GetX(), rotation.GetY(), rotation.GetZ(), rotation.GetW()};
+    pose.flags = flags;
+    transform::update(&pose, 1);
+}
+
+constexpr u32 pose_flags = transform::component_flags::position | transform::component_flags::rotation;
+
+struct hierarchy_body
+{
+    transform::component owner;
+    JPH::BodyID jid;
+    JPH::EMotionType motion;
+    u32 depth;
+    JPH::RVec3 beforePosition = JPH::RVec3::sZero();
+    JPH::Quat beforeRotation = JPH::Quat::sIdentity();
+};
+
+std::vector<hierarchy_body> hierarchy_bodies(world_state& ws)
+{
+    std::vector<hierarchy_body> result;
+    const auto& bi = ws.system->GetBodyInterfaceNoLock();
     ws.bodies.for_each_ordered([&](u64, const body_entity_map::record& r) {
-        if (!r.owner.is_valid()) return;
-        const JPH::RVec3 pos = bi.GetPosition(r.jid);
-        const JPH::Quat rot = bi.GetRotation(r.jid);
-        primal::transform::component tc{ primal::transform::transform_id{ r.owner.get_id() } };
-        primal::transform::set_position(tc, math::v3{ static_cast<f32>(pos.GetX()),
-                                                      static_cast<f32>(pos.GetY()),
-                                                      static_cast<f32>(pos.GetZ()) });
-        primal::transform::set_orientation(tc, quat_to_euler_xyz(rot));
+        if (!has_transform(r.owner)) return;
+        const transform::component tc{transform::transform_id{r.owner.get_id()}};
+        if (transform::participates_in_hierarchy(tc))
+            result.push_back({tc, r.jid, bi.GetMotionType(r.jid), transform::hierarchy_depth(tc)});
+    });
+    std::stable_sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.depth < b.depth; });
+    return result;
+}
+
+void place_follower(JPH::BodyInterface& bi, const hierarchy_body& body)
+{
+    bi.SetPositionAndRotationWhenChanged(body.jid, world_position(body.owner), world_rotation(body.owner),
+                                         JPH::EActivation::Activate);
+}
+
+void prepare_hierarchy(JPH::BodyInterface& bi, std::vector<hierarchy_body>& bindings)
+{
+    for (auto& body : bindings) {
+        if (body.motion == JPH::EMotionType::Dynamic) continue;
+        place_follower(bi, body);
+        if (body.motion == JPH::EMotionType::Kinematic)
+            bi.GetPositionAndRotation(body.jid, body.beforePosition, body.beforeRotation);
+    }
+}
+
+void publish_hierarchy(JPH::BodyInterface& bi, const std::vector<hierarchy_body>& bindings, bool stepped)
+{
+    // Children inherit the parent's final pose even when the solver just moved that parent.
+    for (const auto& body : bindings) {
+        JPH::RVec3 pos;
+        JPH::Quat rot;
+        if (body.motion == JPH::EMotionType::Dynamic) {
+            bi.GetPositionAndRotation(body.jid, pos, rot);
+            write_world_pose(body.owner, pos, rot, pose_flags);
+            continue;
+        }
+        if (stepped && body.motion == JPH::EMotionType::Kinematic) {
+            // Jolt can also integrate an explicit kinematic velocity. Add that world-space
+            // motion to the inherited pose without feeding the parent's motion back twice.
+            bi.GetPositionAndRotation(body.jid, pos, rot);
+            u32 flags = 0;
+            if (pos != body.beforePosition) flags |= transform::component_flags::position;
+            if (rot != body.beforeRotation) flags |= transform::component_flags::rotation;
+            if (flags) {
+                const auto moved = world_position(body.owner) + (pos - body.beforePosition);
+                const auto turned = rot * body.beforeRotation.Conjugated() * world_rotation(body.owner);
+                write_world_pose(body.owner, moved, turned.Normalized(), flags);
+            }
+        }
+        place_follower(bi, body); // Keep post-step broadphase queries on the visible pose.
+    }
+}
+
+void sync_independent_transforms(world_state& ws)
+{
+    const auto& bi = ws.system->GetBodyInterfaceNoLock();
+    ws.bodies.for_each_ordered([&](u64, const body_entity_map::record& r) {
+        if (!has_transform(r.owner)) return;
+        const transform::component tc{transform::transform_id{r.owner.get_id()}};
+        if (transform::participates_in_hierarchy(tc)) return;
+        JPH::RVec3 pos;
+        JPH::Quat rot;
+        bi.GetPositionAndRotation(r.jid, pos, rot);
+        transform::set_position(tc, {static_cast<f32>(pos.GetX()), static_cast<f32>(pos.GetY()), static_cast<f32>(pos.GetZ())});
+        transform::set_orientation(tc, quat_to_euler_xyz(rot));
     });
 }
 
@@ -269,6 +375,7 @@ bool initialize(const settings& s)
     ws.accumulator.fixed_dt = s.fixed_dt;
     ws.accumulator.max_sub_steps = s.max_sub_steps;
     ws.accumulator.reset();
+    ws.water_surfaces.clear();
     ws.bodies = body_entity_map{};
     ws.running = false;
     ws.initialized = true;
@@ -294,6 +401,7 @@ void shutdown()
 #ifdef JPH_DEBUG_RENDERER
     ws.debug_renderer.reset();
 #endif
+    ws.water_surfaces.clear();
     ws.bodies = body_entity_map{};
 
     delete JPH::Factory::sInstance;
@@ -350,26 +458,77 @@ static void characters_probe_stuck(world_state& ws, f32 sub_dt)
     }
 }
 
+bool body_set_water_surface(u64 id, f32 height, f32 density, f32 drag)
+{
+    auto& ws = state();
+    if (!ws.initialized || !std::isfinite(height) || !std::isfinite(density) || density <= 0 ||
+        !std::isfinite(drag) || drag < 0 || ws.cfg.gravity.y >= 0 ||
+        ws.cfg.gravity.x != 0 || ws.cfg.gravity.z != 0) return false;
+    JPH::BodyID jid;
+    game_entity::entity owner;
+    if (!ws.bodies.get(id, jid, owner)) return false;
+    JPH::BodyLockRead lock(ws.system->GetBodyLockInterface(), jid);
+    if (!lock.Succeeded()) return false;
+    const auto& body = lock.GetBody();
+    if (!body.IsDynamic() || body.GetShape()->GetSubType() != JPH::EShapeSubType::Sphere) return false;
+    const auto* shape = static_cast<const JPH::SphereShape*>(body.GetShape());
+    const float inverseMass = body.GetMotionProperties()->GetInverseMass();
+    if (inverseMass <= 0) return false;
+    ws.water_surfaces.insert_or_assign(id, world_state::water_surface{
+        jid, shape->GetRadius(), 1.f / inverseMass, height, density, drag});
+    return true;
+}
+
+void body_clear_water_surface(u64 id) { state().water_surfaces.erase(id); }
+
+static void apply_water_forces(world_state& ws)
+{
+    auto& bodies = ws.system->GetBodyInterface();
+    for (const auto& entry : ws.water_surfaces) {
+        const auto& water = entry.second;
+        const auto position = bodies.GetPosition(water.jid);
+        const float dt = ws.cfg.fixed_dt;
+        const auto force = fluid::ComputeSphereBuoyancy({float(position.GetX()), float(position.GetY()), float(position.GetZ())},
+            water.radius, water.height, water.density, water.mass, {0, ws.cfg.gravity.y, 0}, dt);
+        if (force.submergedFraction <= 0) continue;
+        const float drag = -std::expm1(-water.drag * dt * force.submergedFraction);
+        const auto impulse = JPH::Vec3(0, force.upwardImpulseNewtonSeconds, 0) -
+                             bodies.GetLinearVelocity(water.jid) * (water.mass * drag);
+        bodies.AddImpulse(water.jid, impulse);
+    }
+}
+
 void step(f32 host_dt)
 {
     world_state& ws = state();
     if (!ws.initialized || !ws.running) return;
 
+    auto bindings = hierarchy_bodies(ws);
+    auto& bi = ws.system->GetBodyInterfaceNoLock();
     const u32 n = ws.accumulator.advance(host_dt);
     for (u32 i = 0; i < n; ++i) {
+        prepare_hierarchy(bi, bindings);
         characters_apply_intents(ws);   // physics S2：角色意图 → 速度（子步前）
+        apply_water_forces(ws);
         ws.system->Update(ws.cfg.fixed_dt, 1, ws.temp.get(), ws.jobs);
+        publish_hierarchy(bi, bindings, true);
         characters_probe_stuck(ws, ws.cfg.fixed_dt);
     }
-    sync_bound_transforms();
+    if (!n) publish_hierarchy(bi, bindings, false);
+    sync_independent_transforms(ws);
 }
 
 void step_once()
 {
     world_state& ws = state();
     if (!ws.initialized) return;
+    auto bindings = hierarchy_bodies(ws);
+    auto& bi = ws.system->GetBodyInterfaceNoLock();
+    prepare_hierarchy(bi, bindings);
+    apply_water_forces(ws);
     ws.system->Update(ws.cfg.fixed_dt, 1, ws.temp.get(), ws.jobs);
-    sync_bound_transforms();
+    publish_hierarchy(bi, bindings, true);
+    sync_independent_transforms(ws);
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +615,7 @@ bool body_remove(u64 id)
     JPH::BodyID jid;
     game_entity::entity owner;
     if (!ws.bodies.get(id, jid, owner)) return false;
+    ws.water_surfaces.erase(id);
     ws.system->GetBodyInterface().RemoveBody(jid);
     ws.system->GetBodyInterface().DestroyBody(jid);
     return ws.bodies.remove(id);
@@ -494,10 +654,13 @@ bool body_set_transform(u64 id, const math::v3& position, const math::v3& euler)
     if (!ws.bodies.get(id, jid, owner)) return false;
 
     JPH::BodyInterface& bi = ws.system->GetBodyInterface();
-    bi.SetPosition(jid, JPH::RVec3{ position.x, position.y, position.z }, JPH::EActivation::Activate);
-    bi.SetRotation(jid,
-                   JPH::Quat::sEulerAngles(JPH::Vec3{ euler.x, euler.y, euler.z }),
-                   JPH::EActivation::Activate);
+    const JPH::RVec3 pos{position.x, position.y, position.z};
+    const auto rot = JPH::Quat::sEulerAngles(JPH::Vec3{euler.x, euler.y, euler.z});
+    bi.SetPositionAndRotation(jid, pos, rot, JPH::EActivation::Activate);
+    if (has_transform(owner)) {
+        const transform::component tc{transform::transform_id{owner.get_id()}};
+        if (transform::participates_in_hierarchy(tc)) write_world_pose(tc, pos, rot, pose_flags);
+    }
     return true;
 }
 

@@ -223,7 +223,7 @@ EDITOR_INTERFACE u32 SetEntityOrientation(id::id_type id, const f32* xyz)
 	return 1;
 }
 
-EDITOR_INTERFACE void SetEntityTransform(id::id_type id, const f32* position, const f32* rotation, const f32* scale)
+static void write_entity_transform(id::id_type id, const f32* position, const f32* rotation, const f32* scale, bool local)
 {
 	if (!id::is_valid(id)) return;
 	game_entity::entity entity{ entity_from_id(id) };
@@ -248,8 +248,38 @@ EDITOR_INTERFACE void SetEntityTransform(id::id_type id, const f32* position, co
 
 	if (flags) {
 		cache.flags = flags;
-		transform::update(&cache, 1);
+		if (local) transform::update_local(cache);
+		else transform::update(&cache, 1);
 	}
+}
+
+EDITOR_INTERFACE void SetEntityTransform(id::id_type id, const f32* position, const f32* rotation, const f32* scale)
+{
+	write_entity_transform(id,position,rotation,scale,false);
+}
+
+EDITOR_INTERFACE void SetEntityLocalTransform(id::id_type id, const f32* position, const f32* rotation, const f32* scale)
+{
+	const game_entity::entity_id eid{id};
+	if (!game_entity::entity_exists(eid) || !game_entity::has_component_bit(eid,static_cast<u8>(component_bit::Transform))) return;
+	write_entity_transform(id,position,rotation,scale,true);
+}
+
+EDITOR_INTERFACE u32 GetEntityWorldMatrix(id::id_type id, f32* column_major_16)
+{
+	const game_entity::entity_id eid{id};
+	if (!column_major_16 || !game_entity::entity_exists(eid) ||
+	    !game_entity::has_component_bit(eid,static_cast<u8>(component_bit::Transform))) return 0;
+	math::m4x4 world, inverse;
+	transform::get_transform_matrices(eid,world,inverse);
+	for (u32 c=0;c<4;++c) for (u32 r=0;r<4;++r) column_major_16[c*4+r] = math::elem(world,c,r);
+	return 1;
+}
+
+// UINT32_MAX detaches. keep_world=0 preserves authored local coordinates.
+EDITOR_INTERFACE u32 SetEntityTransformParent(id::id_type child, id::id_type parent, u32 keep_world)
+{
+	return transform::set_parent(game_entity::entity_id{child},game_entity::entity_id{parent},keep_world != 0);
 }
 
 // ============================================================================

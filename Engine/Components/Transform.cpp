@@ -1,5 +1,9 @@
 #include "Transform.h"
 #include "Entity.h"
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+#include <vector>
 
 namespace primal::transform {
 
@@ -15,7 +19,82 @@ namespace primal::transform {
 		utl::vector<u8>				changes_from_previous_frame;
 		u8							read_write_flag;
 
-		void calculate_transform_matrices(id::id_type index)
+		// Edges exist only for explicitly parent-relative transforms. Entity indices
+		// are removed from both maps before their ECS slot can be reused.
+		std::unordered_map<u32, u32> parents;
+		std::unordered_map<u32, std::vector<u32>> children;
+		struct affine_basis { math::m4x4 matrix, inverse; };
+		// Keeping world space on reparent may require shear. Retain the exact
+		// local basis until an explicit rotation or scale edit replaces it.
+		std::unordered_map<u32, affine_basis> retained_basis;
+
+		math::m4x4 multiply(const math::m4x4& a, const math::m4x4& b)
+		{
+			math::m4x4 result{};
+			for (u32 c = 0; c < 4; ++c) for (u32 r = 0; r < 4; ++r) {
+				f32 sum{};
+				for (u32 k = 0; k < 4; ++k) sum += math::elem(a,k,r) * math::elem(b,c,k);
+				math::set_elem(result,c,r,sum);
+			}
+			return result;
+		}
+
+		math::m4x4 linear_part(math::m4x4 m) {
+			math::set_column(m, 3, math::v4{0,0,0,1});
+			return m;
+		}
+		math::v4 quat_product(math::v4 a, math::v4 b) {
+			return math::v4{a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y, a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,
+			                a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w, a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z};
+		}
+		math::v4 conjugate(math::v4 q) { return math::v4{-q.x,-q.y,-q.z,q.w}; }
+		math::v3 rotated(math::v4 q, math::v3 v) {
+			return math::xyz(quat_product(quat_product(q,math::make_v4(v,0)),conjugate(q)));
+		}
+		bool invertible(u32 index) {
+			const auto& p = to_world[index];
+			auto a = math::column(p,0), b = math::column(p,1), c = math::column(p,2);
+			const auto det = a.x*(b.y*c.z-b.z*c.y)-b.x*(a.y*c.z-a.z*c.y)+c.x*(a.y*b.z-a.z*b.y);
+			return std::isfinite(det) && std::abs(det) > 1e-12f;
+		}
+		math::v4 world_rotation(u32 i) {
+			auto q = rotations[i];
+			for (auto it = parents.find(i); it != parents.end(); it = parents.find(it->second))
+				q = quat_product(rotations[it->second], q);
+			return q;
+		}
+		math::v3 relative_position(u32 parent, math::v3 world) {
+			const auto t = math::column(to_world[parent],3);
+			math::v3 out{};
+			for (u32 r=0; r<3; ++r)
+				math::set_component(out,r,math::elem(inv_world[parent],0,r)*(world.x-t.x)
+					+math::elem(inv_world[parent],1,r)*(world.y-t.y)+math::elem(inv_world[parent],2,r)*(world.z-t.z));
+			return out;
+		}
+		void begin_transform_writes()
+		{
+			if (read_write_flag) {
+				memset(changes_from_previous_frame.data(), 0, changes_from_previous_frame.size());
+				read_write_flag = 0;
+			}
+		}
+
+		void invalidate_children(u32 index)
+		{
+			auto first = children.find(index);
+			if (first == children.end()) return;
+			std::vector<u32> pending(first->second);
+			while (!pending.empty()) {
+				const auto child = pending.back();
+				pending.pop_back();
+				has_transform[child] = 0;
+				changes_from_previous_frame[child] |= component_flags::all;
+				auto next = children.find(child);
+				if (next != children.end()) pending.insert(pending.end(),next->second.begin(),next->second.end());
+			}
+		}
+
+		void build_world_matrix(id::id_type index)
 		{
 			assert(rotations.size() >= index);
 			assert(positions.size() >= index);
@@ -132,7 +211,43 @@ namespace primal::transform {
 			}
 #endif
 
+			if (auto keep = retained_basis.find(index); keep != retained_basis.end()) {
+				to_world[index] = keep->second.matrix;
+				math::set_column(to_world[index],3,math::make_v4(positions[index],1));
+				inv_world[index] = keep->second.inverse;
+			}
+			if (auto edge = parents.find(index); edge != parents.end()) {
+				const auto parent = edge->second;
+				to_world[index] = multiply(to_world[parent], to_world[index]);
+				inv_world[index] = multiply(linear_part(inv_world[index]),linear_part(inv_world[parent]));
+			}
+#if !defined(PRIMAL_MATH_BACKEND_SIMD) && !defined(PRIMAL_MATH_BACKEND_DIRECTXMATH)
+			// Portable callers receive the full affine inverse, including translation.
+			if (parents.count(index) || retained_basis.count(index)) {
+				const auto t = math::column(to_world[index],3);
+				for (u32 r=0; r<3; ++r) {
+					const auto& inverse = inv_world[index];
+					math::set_elem(inv_world[index],3,r,-math::elem(inverse,0,r)*t.x
+						-math::elem(inverse,1,r)*t.y-math::elem(inverse,2,r)*t.z);
+				}
+			}
+#endif
 			has_transform[index] = 1;
+		}
+
+		void calculate_transform_matrices(u32 index)
+		{
+			auto edge = parents.find(index);
+			if (edge == parents.end() || has_transform[edge->second]) {
+				build_world_matrix(index);
+				return;
+			}
+			std::vector<u32> pending{index};
+			while (edge != parents.end() && !has_transform[edge->second]) {
+				pending.push_back(edge->second);
+				edge = parents.find(edge->second);
+			}
+			for (auto it=pending.rbegin(); it!=pending.rend(); ++it) build_world_matrix(*it);
 		}
 
 		math::v3 calculate_orientation(math::v4 rotations)
@@ -259,9 +374,86 @@ namespace primal::transform {
 		return component{ transform_id{ entity.get_id() } };
 	}
 
-	void remove([[maybe_unused]] component c)
+	bool participates_in_hierarchy(component c)
 	{
-		assert(c.is_valid());
+		const auto i = id::index(c.get_id());
+		return parents.count(i) || children.count(i);
+	}
+	u32 hierarchy_depth(component c)
+	{
+		u32 n = 0;
+		for (auto it = parents.find(id::index(c.get_id())); it != parents.end(); it = parents.find(it->second)) ++n;
+		return n;
+	}
+
+	bool set_parent(game_entity::entity_id child_id, game_entity::entity_id parent_id, bool keep_world)
+	{
+		auto exists = [](game_entity::entity_id id) {
+			return game_entity::entity_exists(id) && (game_entity::get_component_mask(id) &
+				bit_mask(component_bit::Transform));
+		};
+		if (!exists(child_id) || (id::is_valid(parent_id) && !exists(parent_id))) return false;
+		const u32 child = id::index(child_id);
+		const u32 parent = id::is_valid(parent_id) ? id::index(parent_id) : id::invalid_id;
+		auto old = parents.find(child);
+		if ((old == parents.end() ? id::invalid_id : old->second) == parent) return true;
+		for (u32 i=parent; i!=id::invalid_id; ) {
+			if (i == child) return false;
+			auto next = parents.find(i);
+			i = next == parents.end() ? id::invalid_id : next->second;
+		}
+		if (keep_world) {
+			if (!has_transform[child]) calculate_transform_matrices(child);
+			auto local = linear_part(to_world[child]);
+			auto inverse = linear_part(inv_world[child]);
+			auto pos = math::xyz(math::column(to_world[child],3));
+			auto q = world_rotation(child);
+			if (parent != id::invalid_id) {
+				if (!has_transform[parent]) calculate_transform_matrices(parent);
+				const auto& p = to_world[parent];
+				if (!invertible(parent)) return false;
+				pos = relative_position(parent,pos);
+				q = quat_product(conjugate(world_rotation(parent)),q);
+				local = multiply(linear_part(inv_world[parent]),local);
+				inverse = multiply(inverse,linear_part(p));
+			}
+			retained_basis[child] = {local,inverse};
+			positions[child] = pos;
+			rotations[child] = q;
+			orientations[child] = calculate_orientation(q);
+			for (u32 axis=0; axis<3; ++axis) {
+				const auto v = math::column(local,axis);
+				math::set_component(scales[child],axis,std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z));
+			}
+		}
+		begin_transform_writes();
+		if (old != parents.end()) {
+			auto it = children.find(old->second);
+			auto& siblings = it->second;
+			siblings.erase(std::remove(siblings.begin(),siblings.end(),child),siblings.end());
+			if (siblings.empty()) children.erase(it);
+			parents.erase(old);
+		}
+		if (parent != id::invalid_id) {
+			parents.emplace(child,parent);
+			children[parent].push_back(child);
+		}
+		has_transform[child] = 0;
+		changes_from_previous_frame[child] = component_flags::all;
+		invalidate_children(child);
+		return true;
+	}
+
+	void remove(component c)
+	{
+		const u32 index = id::index(c.get_id());
+		if (auto it = children.find(index); it != children.end()) {
+			const auto descendants = it->second;
+			for (const auto child : descendants)
+				set_parent(game_entity::entity_id_from_index(child),game_entity::entity_id{id::invalid_id},true);
+		}
+		set_parent(game_entity::entity_id{c.get_id()},game_entity::entity_id{id::invalid_id},false);
+		retained_basis.erase(index);
 	}
 
 	void get_transform_matrices(const game_entity::entity_id id, math::m4x4& world, math::m4x4& inverse_world)
@@ -292,83 +484,111 @@ namespace primal::transform {
 		}
 	}
 
+	void update_local(const component_cache& c)
+	{
+		begin_transform_writes();
+		const auto i = id::index(c.id);
+		if (c.flags & (component_flags::rotation|component_flags::scale)) retained_basis.erase(i);
+		if (c.flags & component_flags::rotation) set_rotation(c.id,c.rotation);
+		if (c.flags & component_flags::orientation) set_orientation(c.id,c.orientation);
+		if (c.flags & component_flags::position) set_position(c.id,c.position);
+		if (c.flags & component_flags::scale) set_scale(c.id,c.scale);
+		invalidate_children(i);
+	}
+
 	void update(const component_cache *const cache, u32 count)
 	{
 		assert(cache && count);
 
-		//  NOTE: clearing "changes_from_previous_frame" happens once every frame when there will be no reads and the caches are
-		//		 about to be applied by calling this function( i.e. the rest of the current frame will only have writes.)
-		if (read_write_flag)
-		{
-			memset(changes_from_previous_frame.data(), 0, changes_from_previous_frame.size());
-			read_write_flag = 0;
-		}
-
 		for (u32 i{ 0 }; i < count; ++i)
 		{
-			const component_cache& c{ cache[i] };
-			assert(component{ c.id }.is_valid());
-
-			if (c.flags & component_flags::rotation)
-			{
-				set_rotation(c.id, c.rotation);
+			auto c = cache[i];
+			const u32 index = id::index(c.id);
+			if (auto edge = parents.find(index); edge != parents.end()) {
+				const auto parent = edge->second;
+				if (!has_transform[parent]) calculate_transform_matrices(parent);
+				if (!invertible(parent)) continue;
+				if (c.flags & component_flags::position) c.position = relative_position(parent,c.position);
+				if (c.flags & component_flags::rotation)
+					c.rotation = quat_product(conjugate(world_rotation(parent)),c.rotation);
+				if (c.flags & component_flags::scale) {
+					const auto q = (c.flags & component_flags::rotation) ? c.rotation : rotations[index];
+					for (u32 axis=0; axis<3; ++axis) {
+						math::v3 unit{};
+						math::set_component(unit,axis,1.f);
+						const auto local_axis = rotated(q,unit);
+						f32 length2 = 0;
+						for (u32 r=0; r<3; ++r) {
+							f32 value = 0;
+							for (u32 k=0; k<3; ++k)
+								value += math::elem(to_world[parent],k,r)*math::component(local_axis,k);
+							length2 += value*value;
+						}
+						math::set_component(c.scale,axis,math::component(c.scale,axis)/std::sqrt(length2));
+					}
+				}
 			}
-
-			if (c.flags & component_flags::orientation)
-			{
-				set_orientation(c.id, c.orientation);
-			}
-
-			if (c.flags & component_flags::position)
-			{
-				set_position(c.id, c.position);
-			}
-
-			if (c.flags & component_flags::scale)
-			{
-				set_scale(c.id, c.scale);
-			}
+			update_local(c);
 		}
 	}
 
 	math::v4 component::rotation() const
 	{
 		assert(is_valid());
-		return rotations[id::index(_id)];
+		return world_rotation(id::index(_id));
 	}
 
 	math::v3 component::orientation() const
 	{
 		assert(is_valid());
-		return orientations[id::index(_id)];
+		const auto i = id::index(_id);
+		auto edge = parents.find(i);
+		return edge != parents.end() ? rotated(world_rotation(edge->second),orientations[i]) : orientations[i];
 	}
 
 	math::v3 component::position() const
 	{
 		assert(is_valid());
-		return positions[id::index(_id)];
+		const auto i = id::index(_id);
+		if (!parents.count(i)) return positions[i];
+		if (!has_transform[i]) calculate_transform_matrices(i);
+		return math::xyz(math::column(to_world[i],3));
 	}
 
 	math::v3 component::scale() const
 	{
 		assert(is_valid());
-		return scales[id::index(_id)];
+		const auto i = id::index(_id);
+		if (!parents.count(i)) return scales[i];
+		if (!has_transform[i]) calculate_transform_matrices(i);
+		math::v3 result{};
+		for (u32 axis=0; axis<3; ++axis) {
+			const auto v = math::column(to_world[i],axis);
+			math::set_component(result,axis,std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z));
+		}
+		return result;
 	}
 
 	void set_position(component c, const math::v3& position)
 	{
 		assert(c.is_valid());
-		const u32 index{ id::index(c.get_id()) };
-		positions[index] = position;
-		has_transform[index] = 0;
-		changes_from_previous_frame[index] |= component_flags::position;
+		const auto i = id::index(c.get_id());
+		auto local = position;
+		if (auto edge = parents.find(i); edge != parents.end()) {
+			if (!has_transform[edge->second]) calculate_transform_matrices(edge->second);
+			if (!invertible(edge->second)) return;
+			local = relative_position(edge->second, position);
+		}
+		set_position(c.get_id(),local);
+		invalidate_children(i);
 	}
 
 	void set_orientation(component c, const math::v3& orientation)
 	{
 		assert(c.is_valid());
 		const u32 index{ id::index(c.get_id()) };
-		orientations[index] = orientation;
+		auto edge = parents.find(index);
+		orientations[index] = edge == parents.end() ? orientation : rotated(conjugate(world_rotation(edge->second)),orientation);
 		has_transform[index] = 0;
 		changes_from_previous_frame[index] |= component_flags::orientation;
 	}
