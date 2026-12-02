@@ -64,25 +64,27 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::strcmp(argv[1], "alembic") == 0) {
         const char* in = nullptr;
+        const char* object = nullptr;
         const char* out = nullptr;
         float fps = 24.f;
         for (int i = 2; i < argc; ++i) {
             if (std::strcmp(argv[i], "--in") == 0 && i + 1 < argc) in = argv[++i];
+            else if (std::strcmp(argv[i], "--object") == 0 && i + 1 < argc) object = argv[++i];
             else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out = argv[++i];
             else if (std::strcmp(argv[i], "--fps") == 0 && i + 1 < argc) fps = (float)std::atof(argv[++i]);
         }
         if (!in || !out) {
-            std::fprintf(stderr, "usage: pfx_converter alembic --in a.abc --out a.pcache [--fps 24]\n");
+            std::fprintf(stderr, "usage: pfx_converter alembic --in a.abc --out a.pcache [--object /path] [--fps 24]\n");
             return 2;
         }
-        if (!pfx_convert::alembic_to_pcache(in, "", fps, out, err)) {
+        if (!pfx_convert::alembic_to_pcache(in, object, fps, out, err)) {
             std::fprintf(stderr, "alembic_to_pcache failed: %s\n", err.c_str());
             return 2;
         }
         std::printf("converted: %s\n", out);
         return 0;
     }
-    std::fprintf(stderr, "usage:\n  pfx_converter alembic --in a.abc --out a.pcache [--fps 24]\n"
+    std::fprintf(stderr, "usage:\n  pfx_converter alembic --in a.abc --out a.pcache [--object /path] [--fps 24]\n"
                          "  pfx_converter --make-test-abc a.abc\n"
                          "  pfx_converter --verify a.pcache\n");
     return 2;

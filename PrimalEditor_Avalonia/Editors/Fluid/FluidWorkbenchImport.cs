@@ -43,6 +43,7 @@ public sealed partial class FluidWorkbenchWindow
                 return;
             }
 
+            string? objectPath = null;
             string? gridName = null, gridUnit = null;
             float importedFps = ParseFloat(_fps.Text, 30);
             if (isAlembic)
@@ -54,6 +55,9 @@ public sealed partial class FluidWorkbenchWindow
                     _status.Text = "FPS must be a finite positive number, for example 24 or 30.";
                     return;
                 }
+                objectPath = await new TextInputDialog("Alembic object path", "Optional object path (blank selects the first supported object):", "").ShowDialogAsync(this);
+                if (objectPath == null) return;
+                objectPath = objectPath.Trim();
             }
             else
             {
@@ -135,6 +139,11 @@ public sealed partial class FluidWorkbenchWindow
                     process.StartInfo.ArgumentList.Add("alembic");
                     process.StartInfo.ArgumentList.Add("--in");
                     process.StartInfo.ArgumentList.Add(source);
+                    if (!string.IsNullOrWhiteSpace(objectPath))
+                    {
+                        process.StartInfo.ArgumentList.Add("--object");
+                        process.StartInfo.ArgumentList.Add(objectPath);
+                    }
                     process.StartInfo.ArgumentList.Add("--fps");
                     process.StartInfo.ArgumentList.Add(importedFps.ToString("G9", CultureInfo.InvariantCulture));
                 }

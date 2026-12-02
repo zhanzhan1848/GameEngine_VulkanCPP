@@ -39,6 +39,8 @@ public:
     // ---- 采样（世界空间；三线性插值）----
     f32 sample_scalar(math::v3 world) const;
     math::v3 sample_vector(math::v3 world) const;
+    // Read one stored voxel without interpolation. Scalar fields use x and zero y/z.
+    bool voxel(u32 x, u32 y, u32 z, math::v3& value) const;
     // 中心差分梯度（标量场）：返回 (∂f/∂x, ∂f/∂y, ∂f/∂z)
     math::v3 sample_gradient(math::v3 world) const;
 

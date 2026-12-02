@@ -5,7 +5,12 @@
 
 #ifndef DISABLE_PARTICLE_FX
 
+#include "ParticleFX/interop/CacheFileIO.h"
+
 #include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <limits>
 
 namespace {
 
@@ -13,7 +18,6 @@ inline f32 lerp_m(f32 a, f32 b, f32 t) { return a + (b - a) * t; }
 
 } // namespace
 
-#include <cstdio>
 #include <cstring>
 
 namespace primal::pfx {
@@ -21,27 +25,37 @@ namespace primal::pfx {
 volume_grid::~volume_grid() { shutdown(); }
 
 bool volume_grid::init_scalar(u32 nx, u32 ny, u32 nz, math::v3 origin, f32 cell, f32 fill) {
-    shutdown();
-    if (nx == 0 || ny == 0 || nz == 0 || cell <= 0.f) return false;
+    if (nx == 0 || ny == 0 || nz == 0 || !std::isfinite(cell) || cell <= 0.f ||
+        !std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+        !std::isfinite(fill)) return false;
+    const size_t max_size = std::vector<f32>().max_size();
+    if ((size_t)nx > max_size / ny || (size_t)nx * ny > max_size / nz) return false;
+    std::vector<f32> data((size_t)nx * ny * nz, fill);
     _kind = kind::scalar;
     _dims[0] = nx;
     _dims[1] = ny;
     _dims[2] = nz;
     _origin = origin;
     _cell = cell;
-    _data.assign((size_t)nx * ny * nz, fill);
+    _data.swap(data);
     return true;
 }
 
 bool volume_grid::init_vector(u32 nx, u32 ny, u32 nz, math::v3 origin, f32 cell, math::v3 fill) {
+    if (!std::isfinite(fill.x) || !std::isfinite(fill.y) || !std::isfinite(fill.z)) return false;
+    const size_t max_size = std::vector<f32>().max_size();
+    if (nx == 0 || ny == 0 || nz == 0 || (size_t)nx > max_size / ny ||
+        (size_t)nx * ny > (max_size / 3) / nz) return false;
     if (!init_scalar(nx, ny, nz, origin, cell, 0.f)) return false;
     _kind = kind::vector3;
-    _data.assign((size_t)nx * ny * nz * 3, 0.f);
-    for (size_t i = 0; i < (size_t)nx * ny * nz; ++i) {
-        _data[i * 3] = fill.x;
-        _data[i * 3 + 1] = fill.y;
-        _data[i * 3 + 2] = fill.z;
+    const size_t voxel_count = (size_t)nx * ny * nz;
+    std::vector<f32> data(voxel_count * 3, 0.f);
+    for (size_t i = 0; i < voxel_count; ++i) {
+        data[i * 3] = fill.x;
+        data[i * 3 + 1] = fill.y;
+        data[i * 3 + 2] = fill.z;
     }
+    _data.swap(data);
     return true;
 }
 
@@ -122,6 +136,18 @@ math::v3 volume_grid::sample_vector(math::v3 world) const {
     return out;
 }
 
+bool volume_grid::voxel(u32 x, u32 y, u32 z, math::v3& value) const {
+    if (!is_initialized() || x >= _dims[0] || y >= _dims[1] || z >= _dims[2]) return false;
+    const size_t voxel_index = index(x, y, z);
+    if (_kind == kind::scalar) {
+        value = math::v3{ _data[voxel_index], 0.f, 0.f };
+    } else {
+        const size_t base = voxel_index * 3;
+        value = math::v3{ _data[base], _data[base + 1], _data[base + 2] };
+    }
+    return true;
+}
+
 math::v3 volume_grid::sample_gradient(math::v3 world) const {
     const f32 e = _cell;
     const f32 px = sample_scalar(world + math::v3{ e, 0.f, 0.f });
@@ -151,32 +177,44 @@ void volume_grid::set_vector(u32 ix, u32 iy, u32 iz, math::v3 v) {
 //             | f32 cell | f32 outside | f32 data[...]
 
 bool volume_grid::write_pgrid(const char* path, std::string& err) const {
-    if (!is_initialized()) {
+    if (!path || !path[0] || !is_initialized()) {
         err = "grid not initialized";
         return false;
     }
-    FILE* f = std::fopen(path, "wb");
+    for (f32 value : _data) {
+        if (!std::isfinite(value)) { err = "pgrid contains non-finite value"; return false; }
+    }
+    const std::string temporary = cache_file::temporary_path(path);
+    FILE* f = cache_file::open(temporary.c_str(), true);
     if (!f) {
-        err = std::string("cannot write '") + path + "'";
+        err = std::string("cannot write '") + temporary + "'";
         return false;
     }
     u32 header[5] = { 0x44524750u,   // "PGRD" 小端
                       1u, (u32)_kind, _dims[0], _dims[1] };
-    std::fwrite(header, sizeof(u32), 5, f);
+    bool ok = std::fwrite(header, sizeof(u32), 5, f) == 5;
     u32 nz = _dims[2];
-    std::fwrite(&nz, sizeof(u32), 1, f);
+    ok = std::fwrite(&nz, sizeof(u32), 1, f) == 1 && ok;
     f32 origin[3] = { _origin.x, _origin.y, _origin.z };
-    std::fwrite(origin, sizeof(f32), 3, f);
-    std::fwrite(&_cell, sizeof(f32), 1, f);
-    std::fwrite(&_outside, sizeof(f32), 1, f);
-    std::fwrite(_data.data(), sizeof(f32), _data.size(), f);
-    std::fclose(f);
+    ok = std::fwrite(origin, sizeof(f32), 3, f) == 3 && ok;
+    ok = std::fwrite(&_cell, sizeof(f32), 1, f) == 1 && ok;
+    ok = std::fwrite(&_outside, sizeof(f32), 1, f) == 1 && ok;
+    ok = std::fwrite(_data.data(), sizeof(f32), _data.size(), f) == _data.size() && ok;
+    if (std::fflush(f) != 0) ok = false;
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) {
+        cache_file::remove_incomplete(temporary); err = "failed writing pgrid temporary file"; return false;
+    }
+    if (!cache_file::replace_file(temporary, path)) {
+        cache_file::remove_incomplete(temporary); err = "failed replacing pgrid output"; return false;
+    }
+    err.clear();
     return true;
 }
 
 bool volume_grid::read_pgrid(const char* path, std::string& err) {
-    shutdown();
-    FILE* f = std::fopen(path, "rb");
+    if (!path || !path[0]) { err = "empty pgrid path"; return false; }
+    FILE* f = cache_file::open(path, false);
     if (!f) {
         err = std::string("cannot open '") + path + "'";
         return false;
@@ -192,7 +230,7 @@ bool volume_grid::read_pgrid(const char* path, std::string& err) {
         err = "unsupported pgrid version";
         return false;
     }
-    const u32 kind = header[2];
+    const u32 file_kind = header[2];
     const u32 nx = header[3];
     const u32 ny = header[4];
     u32 nz = 0;
@@ -209,19 +247,55 @@ bool volume_grid::read_pgrid(const char* path, std::string& err) {
         return false;
     }
 
-    if (kind == (u32)kind::scalar) {
-        init_scalar(nx, ny, nz, math::v3{ origin[0], origin[1], origin[2] }, cell, 0.f);
-    } else {
-        init_vector(nx, ny, nz, math::v3{ origin[0], origin[1], origin[2] }, cell,
-                    math::v3{ 0.f, 0.f, 0.f });
+    const bool is_scalar = file_kind == (u32)kind::scalar;
+    const bool is_vector = file_kind == (u32)kind::vector3;
+    if (!is_scalar && !is_vector) { std::fclose(f); err = "unsupported pgrid kind"; return false; }
+    if (nx == 0 || ny == 0 || nz == 0 || !std::isfinite(cell) || cell <= 0.f ||
+        !std::isfinite(outside) || !std::isfinite(origin[0]) || !std::isfinite(origin[1]) ||
+        !std::isfinite(origin[2])) {
+        std::fclose(f); err = "invalid pgrid dimensions or metadata"; return false;
     }
-    _outside = outside;
-    if (_data.size() && std::fread(_data.data(), sizeof(f32), _data.size(), f) != _data.size()) {
-        shutdown();
-        err = "truncated pgrid data";
-        return false;
+    size_t voxel_count = nx;
+    if (voxel_count > std::numeric_limits<size_t>::max() / ny) {
+        std::fclose(f); err = "pgrid dimensions overflow"; return false;
+    }
+    voxel_count *= ny;
+    if (voxel_count > std::numeric_limits<size_t>::max() / nz) {
+        std::fclose(f); err = "pgrid dimensions overflow"; return false;
+    }
+    voxel_count *= nz;
+    const size_t channel_count = is_vector ? 3 : 1;
+    if (voxel_count > std::vector<f32>().max_size() / channel_count) {
+        std::fclose(f); err = "pgrid dimensions exceed supported size"; return false;
+    }
+    const size_t value_count = voxel_count * channel_count;
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+        std::fclose(f); err = "cannot determine pgrid size"; return false;
+    }
+    const long file_size = std::ftell(f);
+    const size_t expected_size = 44 + value_count * sizeof(f32);
+    if (file_size < 0 || (uint64_t)file_size != (uint64_t)expected_size ||
+        std::fseek(f, 0, SEEK_SET) != 0) {
+        std::fclose(f); err = "pgrid size does not match its header"; return false;
+    }
+    // Header was read already. Return to the payload after the 40-byte header.
+    if (std::fseek(f, 44, SEEK_SET) != 0) {
+        std::fclose(f); err = "cannot seek to pgrid payload"; return false;
+    }
+    std::vector<f32> data(value_count);
+    if (std::fread(data.data(), sizeof(f32), value_count, f) != value_count) {
+        std::fclose(f); err = "truncated pgrid data"; return false;
     }
     std::fclose(f);
+    for (f32 value : data) {
+        if (!std::isfinite(value)) { err = "pgrid contains non-finite value"; return false; }
+    }
+    _kind = is_scalar ? kind::scalar : kind::vector3;
+    _dims[0] = nx; _dims[1] = ny; _dims[2] = nz;
+    _origin = math::v3{ origin[0], origin[1], origin[2] };
+    _cell = cell; _outside = outside;
+    _data.swap(data);
+    err.clear();
     return true;
 }
 
