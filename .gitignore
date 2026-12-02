@@ -609,5 +609,14 @@ scripts/gi_ownership_baseline.sh
 /wasm/libEngine.a
 /wasm/liblua_static.a
 
+# Locally generated shader binaries and GPU capture artifacts.
+# Already tracked SPIR-V files remain tracked until explicitly removed from Git.
+*.spv
+*.wpix
+
 # BVH perf local measurement outputs (scripts/perf/run_bvh_perf.sh)
 /perf-out/
+
+# Local project asset databases and generated runtime packages.
+/Samples/LiveScanRelighting/.Primal/
+/Samples/LiveScanRelighting/runtime/active.primalrun
