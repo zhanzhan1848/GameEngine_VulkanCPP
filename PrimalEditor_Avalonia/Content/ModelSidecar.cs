@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace PrimalEditor_Avalonia.Content;
 
@@ -19,6 +20,15 @@ public sealed class ModelSubmeshEntry
     public uint MaterialIndex { get; set; }
     public uint VertexCount { get; set; }
     public uint IndexCount { get; set; }
+
+    // ContentTools writes snake_case. Accept its keys when loading a native
+    // sidecar while continuing to save the editor's existing camelCase format.
+    [JsonInclude, JsonPropertyName("lod_id")] internal uint CookedLodId { set => LodId = value; }
+    [JsonInclude, JsonPropertyName("lod_index")] internal uint CookedLodIndex { set => LodIndex = value; }
+    [JsonInclude, JsonPropertyName("mesh_index")] internal uint CookedMeshIndex { set => MeshIndex = value; }
+    [JsonInclude, JsonPropertyName("material_index")] internal uint CookedMaterialIndex { set => MaterialIndex = value; }
+    [JsonInclude, JsonPropertyName("vertex_count")] internal uint CookedVertexCount { set => VertexCount = value; }
+    [JsonInclude, JsonPropertyName("index_count")] internal uint CookedIndexCount { set => IndexCount = value; }
 }
 
 /// <summary>

@@ -25,6 +25,20 @@ namespace PrimalEditor_Avalonia.Cli;
 /// </summary>
 public sealed class PrimalScanCommands
 {
+    private readonly Func<ImportRequest, Task<ImportedAsset>> _importModel;
+
+    public PrimalScanCommands() : this(ImportModelAsync) { }
+
+    internal PrimalScanCommands(Func<ImportRequest, Task<ImportedAsset>> importModel)
+        => _importModel = importModel;
+
+    private static Task<ImportedAsset> ImportModelAsync(ImportRequest request)
+    {
+        var plugin = AssetImporterRegistry.ResolveForFile(request.SourcePath)
+            ?? throw new CliError(CliErrorCodes.EngineError, "没有可导入 GLB 的插件", "检查 MeshImporterPlugin 注册");
+        return plugin.RunAsync(request, progress: null, System.Threading.CancellationToken.None);
+    }
+
     private static WorldEditorViewModel RequireWorldEditor() =>
         EditorServices.WorldEditor
         ?? throw CliError.NotReady("编辑器视图中没有世界编辑器实例", "先在编辑器中打开项目");
@@ -69,10 +83,9 @@ public sealed class PrimalScanCommands
     {
         if (string.IsNullOrWhiteSpace(path))
             throw CliError.InvalidParams("path 不能为空", "示例: ./studiodesk.primalscan");
-        var packagePath = Path.GetFullPath(path!);
         try
         {
-            return await ImportCore(packagePath, path!);
+            return await ImportCore(ResolveOutputPath(path!));
         }
         catch (CliError) { throw; }
         catch (Exception e)
@@ -87,10 +100,8 @@ public sealed class PrimalScanCommands
         }
     }
 
-    private async Task<object> ImportCore(string packagePath, string originalPath)
+    private async Task<object> ImportCore(string packagePath)
     {
-        // 相对路径与导出同基（项目目录），进程 CWD 无关。
-        packagePath = ResolveOutputPath(originalPath);
         var worldEditor = RequireWorldEditor();
         var project = RequireProject();
         var scene = RequireActiveScene();
@@ -120,15 +131,15 @@ public sealed class PrimalScanCommands
         }
 
         // 4. 复用 GLB 导入管线烘焙网格（与内容浏览器同一插件）。
-        var plugin = AssetImporterRegistry.ResolveForFile(glbPath)
-            ?? throw new CliError(CliErrorCodes.EngineError, "没有可导入 GLB 的插件", "检查 MeshImporterPlugin 注册");
-        var asset = await plugin.RunAsync(new ImportRequest
+        var asset = await _importModel(new ImportRequest
         {
             SourcePath = glbPath,
             DestinationDir = unpack.UnpackDir,
             Subfolder = "model",
+            // The scene synchronizer loads the registered mesh when it creates the entity.
+            LoadMeshIntoRuntime = false,
             Settings = new PrimalEditor_Avalonia.Editors.Geometry.GeometryImportSettings(),
-        }, progress: null, System.Threading.CancellationToken.None);
+        });
         if (asset is not { Success: true })
             throw new CliError(CliErrorCodes.EngineError,
                 $"GLB 导入失败：{asset?.ErrorMessage ?? "未知错误"}",
@@ -208,19 +219,12 @@ public sealed class PrimalScanCommands
     private static string ResolveOutputPath(string path)
     {
         if (Path.IsPathRooted(path)) return path;
-        var project = EditorServices.WorldEditor?.Project;
-        var root = project?.Path is { } p
-            ? Path.GetDirectoryName(Path.GetFullPath(p))
-            : Directory.GetCurrentDirectory();
-        return Path.Combine(root ?? Directory.GetCurrentDirectory(), path);
+        var projectRoot = EditorServices.WorldEditor?.Project?.Path;
+        return Path.GetFullPath(path, Path.GetFullPath(projectRoot ?? Directory.GetCurrentDirectory()));
     }
 
     private static string RelativeToProject(Project project, string fullPath)
     {
-        var root = Path.GetFullPath(project.ContentPath);
-        var full = Path.GetFullPath(fullPath);
-        return full.StartsWith(root, StringComparison.Ordinal)
-            ? full[root.Length..].TrimStart('/')
-            : full;
+        return Path.GetRelativePath(project.ContentPath, fullPath);
     }
 }

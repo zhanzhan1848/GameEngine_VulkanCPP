@@ -2731,10 +2731,10 @@ public static class NativeEngineBridge
     [DllImport("PrimalEngine", EntryPoint = "TryGetMeshImportResult", CallingConvention = CallingConvention.Cdecl)]
     private static extern void _TryGetMeshImportResult(ulong requestId, out ulong meshContentId, out uint status);
 
-    [DllImport("libContentTools", EntryPoint = "CookMesh", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    [DllImport("ContentTools", EntryPoint = "CookMesh", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern uint _CookMesh(IntPtr input, IntPtr output);
 
-    [DllImport("libContentTools", EntryPoint = "CookMeshWithSettings", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    [DllImport("ContentTools", EntryPoint = "CookMeshWithSettings", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern uint _CookMeshWithSettings(
         IntPtr input, IntPtr output,
         float smoothing_angle,
@@ -2746,14 +2746,14 @@ public static class NativeEngineBridge
         [MarshalAs(UnmanagedType.U1)] bool coalesce_meshes);
 
     // CookMeshWithPipeline: Phase 2 M13. Takes a fully-populated
-    // ai_asset_pipeline_params by value (Sequential layout, 208 bytes).
+    // ai_asset_pipeline_params* (Sequential layout, 216 bytes).
     // C# caller builds the struct from GeometryImportSettings; the native
     // side runs ProcessAIAsset then writes .mesh + .model.json sidecar.
-    [DllImport("libContentTools", EntryPoint = "CookMeshWithPipeline", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    [DllImport("ContentTools", EntryPoint = "CookMeshWithPipeline", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern uint _CookMeshWithPipeline(
         IntPtr input,
         IntPtr output,
-        AIAssetPipelineSettings settings);
+        ref AIAssetPipelineSettings settings);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct TextureCookResult
@@ -2778,7 +2778,7 @@ public static class NativeEngineBridge
         public uint ImportSucceeded;
     }
 
-    [DllImport("libContentTools", EntryPoint = "CookTexture", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    [DllImport("ContentTools", EntryPoint = "CookTexture", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern uint _CookTexture(
         IntPtr input,
         uint dimension, float alpha_threshold,
@@ -2788,7 +2788,7 @@ public static class NativeEngineBridge
         IntPtr icon_buffer,   uint icon_capacity,   out uint out_icon_size,
         out TextureCookResult out_info);
 
-    [DllImport("libContentTools", EntryPoint = "CookTextureQuery", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    [DllImport("ContentTools", EntryPoint = "CookTextureQuery", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern uint _CookTextureQuery(
         IntPtr input,
         uint dimension, float alpha_threshold,
@@ -2909,15 +2909,32 @@ public static class NativeEngineBridge
     /// true on success, false on cook failure or native bridge error.
     /// </summary>
     public static bool CookMeshWithPipeline(string input, string output, AIAssetPipelineSettings settings)
+        => CookMeshToDisk(input, output, ref settings) == null;
+
+    internal static string? CookMeshToDisk(string input, string output, ref AIAssetPipelineSettings settings)
     {
-        if (!_isLoaded) return false;
+        // ContentTools cooks disk assets independently of the viewport/EngineDLL.
+        var source = IntPtr.Zero;
+        var destination = IntPtr.Zero;
         try
         {
-            var i = MarshalUtf8(input);
-            var o = MarshalUtf8(output);
-            return _CookMeshWithPipeline(i, o, settings) != 0;
+            source = MarshalUtf8(input);
+            destination = MarshalUtf8(output);
+            return _CookMeshWithPipeline(source, destination, ref settings) != 0
+                ? null : $"ContentTools could not cook '{input}'.";
         }
-        catch (Exception ex) { Logger.Error("CookMeshWithPipeline failed", ex); return false; }
+        catch (Exception ex)
+        {
+            Logger.Error("CookMeshWithPipeline failed", ex);
+            return $"ContentTools mesh cook failed: {ex.Message}";
+        }
+        finally
+        {
+            settings.InputPath = IntPtr.Zero;
+            settings.OutData = IntPtr.Zero;
+            Marshal.FreeHGlobal(source);
+            Marshal.FreeHGlobal(destination);
+        }
     }
 
     public enum CookTextureStatus
@@ -2942,7 +2959,6 @@ public static class NativeEngineBridge
     public static (CookedTexturePayload? payload, CookTextureStatus status, uint nativeErrorCode) CookTexture(
         string input, Editors.Texture.TextureImportSettings settings)
     {
-        if (!_isLoaded) return (null, CookTextureStatus.NativeUnavailable, 0);
         if (string.IsNullOrEmpty(input)) return (null, CookTextureStatus.InvalidArgument, 0);
 
         IntPtr pInput = IntPtr.Zero;
@@ -3008,6 +3024,11 @@ public static class NativeEngineBridge
                 if (pSlices != IntPtr.Zero) Marshal.FreeHGlobal(pSlices);
                 if (pIcon   != IntPtr.Zero) Marshal.FreeHGlobal(pIcon);
             }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            Logger.Error("ContentTools texture cooker unavailable", ex);
+            return (null, CookTextureStatus.NativeUnavailable, 0);
         }
         catch (Exception ex)
         {
