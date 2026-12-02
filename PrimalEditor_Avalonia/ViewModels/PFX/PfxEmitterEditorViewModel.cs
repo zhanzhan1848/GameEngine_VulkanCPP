@@ -541,13 +541,16 @@ public sealed class PfxEmitterEditorViewModel : AssetEditorViewModel
     // ---- dirty / status --------------------------------------------------------
 
     private bool _isDirty;
-    public new bool IsDirty
+    public override bool IsDirty => _isDirty;
+    private void SetDirty(bool value)
     {
-        get => _isDirty;
-        private set { if (_isDirty != value) { _isDirty = value; Fire(nameof(IsDirty)); Fire(nameof(DirtyMarker)); } }
+        if (_isDirty == value) return;
+        _isDirty = value;
+        Fire(nameof(IsDirty));
+        Fire(nameof(DirtyMarker));
     }
-    public override void MarkDirty() => IsDirty = true;
-    public override void ClearDirty() => IsDirty = false;
+    public override void MarkDirty() => SetDirty(true);
+    public override void ClearDirty() => SetDirty(false);
     public string DirtyMarker => _isDirty ? "● unsaved" : string.Empty;
 
     public string StatusLine
@@ -579,6 +582,7 @@ public sealed class PfxEmitterEditorViewModel : AssetEditorViewModel
 
     public override void SetAsset(AssetInfo info)
     {
+        _snapshotTimer?.Stop();
         base.SetAsset(info);
         if (Schema == null)
         {
@@ -608,7 +612,17 @@ public sealed class PfxEmitterEditorViewModel : AssetEditorViewModel
         if (Asset == null) return;
         try
         {
-            SyncToJson();
+            // Finalize a pending text edit while it is still dirty. Its undo
+            // action must be available immediately and must not re-dirty a saved asset.
+            if (_snapshotTimer?.IsEnabled == true)
+            {
+                _snapshotTimer.Stop();
+                PushUndoSnapshot("edit");
+            }
+            else
+            {
+                SyncToJson();
+            }
             File.WriteAllText(Asset.FullPath, _json);
             ClearDirty();
             StatusLine = $"Saved {Asset.FileName}";
