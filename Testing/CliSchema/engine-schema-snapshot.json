@@ -10,6 +10,28 @@
       "returns": "object"
     },
     {
+      "verb": "fluid",
+      "description": "读取流体案例并在右手 Y-up 米制坐标采样指定帧。pour 可导出 OBJ 液面，explosion 可导出 PGRD 密度场（kg/m³），粒子可烘焙 PCH1 序列。无效格式、缺帧或求解失败会返回错误",
+      "params": [
+        {
+          "name": "--case",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "--frame",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "--out",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
       "verb": "render",
       "description": "离屏渲染测试场景存 PNG",
       "params": [

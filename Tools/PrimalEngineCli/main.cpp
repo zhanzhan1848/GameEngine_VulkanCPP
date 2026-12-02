@@ -65,6 +65,8 @@ namespace primal::engine_dll::diag {
 const void* GetCrashSnapshot(std::uint32_t* outLen);
 }
 
+int RunFluidCommand(int argc, char** argv);
+
 namespace {
 
 // ---- PFX（可编程粒子框架）函数声明镜像（§9：非 POD 内存镜像）----
@@ -205,6 +207,7 @@ extern "C" {
 // 生命周期 / 设备
 u32  InitializeEngine(u32 rhiPlatform, u32 enableDebug);
 void ShutdownEngine();
+void ShutdownContentSystem();
 void FlushGPU();
 u32  IsEngineInitialized();
 u64  GetEngineDeviceHandle();
@@ -452,6 +455,7 @@ int VerbRender(int argc, char** argv)
     if (lightEntity != 0) PipelineUnregisterLightEntity(lightEntity);
     DestroyRenderTarget(target);
     DestroyStandardRenderPipeline();
+    ShutdownContentSystem();
     ShutdownEngine();
 
     char data[512];
@@ -2180,6 +2184,7 @@ int VerbSchema()
     const char* table =
         "{\"$version\":\"offline-v3\",\"protocol\":\"primal.cli.v1\",\"channel\":\"offline\",\"commands\":["
         "{\"verb\":\"engine info\",\"description\":\"引擎健康检查 + 设备信息\",\"params\":[],\"returns\":\"object\"},"
+        "{\"verb\":\"fluid\",\"description\":\"读取流体案例并在右手 Y-up 米制坐标采样指定帧。pour 可导出 OBJ 液面，explosion 可导出 PGRD 密度场（kg/m³），粒子可烘焙 PCH1 序列。无效格式、缺帧或求解失败会返回错误\",\"params\":[{\"name\":\"--case\",\"type\":\"string\",\"required\":true},{\"name\":\"--frame\",\"type\":\"integer\",\"required\":false},{\"name\":\"--out\",\"type\":\"string\",\"required\":false}],\"returns\":\"object\"},"
         "{\"verb\":\"render\",\"description\":\"离屏渲染测试场景存 PNG\",\"params\":["
         "{\"name\":\"--out\",\"type\":\"string\",\"required\":true},"
         "{\"name\":\"--width\",\"type\":\"integer\",\"required\":false},"
@@ -2976,6 +2981,7 @@ int VerbSelftestEvents()
 
 int Run(int argc, char** argv)
 {
+    if (argc >= 2 && std::string_view(argv[1]) == "fluid") return RunFluidCommand(argc - 2, argv + 2);
     AnchorWorkingDirectoryToExecutable();
 
     if (argc < 2)
@@ -2992,6 +2998,7 @@ int Run(int argc, char** argv)
                      "  primal-engine import-texture --in t.png --out t.texture [--format bc7]\n"
                      "  primal-engine bake-vt --in t.png --out t.vtex [--kind color|normal|scalar|auto]\n"
                      "  primal-engine build-shaders [--build-dir DIR]\n"
+                     "  primal-engine fluid --case CASE.fluid --frame N [--out BAKE.pcache|SURFACE.obj|DENSITY.pgrid]\n"
                      "  primal-engine schema\n");
         return kExitUsage;
     }
@@ -3025,6 +3032,20 @@ int wmain(int argc, wchar_t** argv)
 {
     // Schema is independent of the Windows engine and asset tooling.
     if (argc >= 2 && std::wstring_view(argv[1]) == L"schema") return VerbSchema();
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"fluid") {
+        std::vector<std::string> utf8;
+        std::vector<char*> args;
+        for (int i = 2; i < argc; ++i) {
+            const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[i], -1, nullptr, 0, nullptr, nullptr);
+            if (!bytes) return kExitUsage;
+            std::string arg(bytes, '\0');
+            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[i], -1, arg.data(), bytes, nullptr, nullptr);
+            arg.pop_back();
+            utf8.push_back(std::move(arg));
+        }
+        for (auto& arg : utf8) args.push_back(arg.data());
+        return RunFluidCommand(static_cast<int>(args.size()), args.data());
+    }
     PrintError("NOT_SUPPORTED", "primal-engine 的离线 verbs 暂不支持 Windows",
                "使用 macOS/Linux 运行离线 verbs");
     return kExitEngine;

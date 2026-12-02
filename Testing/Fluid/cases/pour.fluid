@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "reference-pour",
+  "preset": "pour",
+  "fps": 30,
+  "obstacle": true
+}
