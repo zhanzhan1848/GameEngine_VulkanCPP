@@ -110,12 +110,12 @@ void MetalStagingAllocator::QueueBlit_Buffer(Allocation alloc,
     PendingBlit p{};
     p.srcBuffer     = alloc.stagingBuffer;
     p.srcOffset     = alloc.offset;
-    p.dstBuffer     = dstBuffer;
+    p.dstBuffer     = NS::RetainPtr(dstBuffer);
     p.dstBufferOffset = dstOffset;
     p.size          = size;
     p.isTexture     = false;
 
-    pools_[currentFrame_].pending.push_back(p);
+    pools_[currentFrame_].pending.push_back(std::move(p));
 }
 
 void MetalStagingAllocator::QueueBlit_Texture(Allocation alloc,
@@ -129,7 +129,7 @@ void MetalStagingAllocator::QueueBlit_Texture(Allocation alloc,
     PendingBlit p{};
     p.srcBuffer     = alloc.stagingBuffer;
     p.srcOffset     = alloc.offset;
-    p.dstTexture    = dstTexture;
+    p.dstTexture    = NS::RetainPtr(dstTexture);
     p.mipLevel      = mipLevel;
     p.slice         = slice;
     p.originX       = originX;
@@ -142,7 +142,7 @@ void MetalStagingAllocator::QueueBlit_Texture(Allocation alloc,
     p.bytesPerImage = bytesPerImage;
     p.isTexture     = true;
 
-    pools_[currentFrame_].pending.push_back(p);
+    pools_[currentFrame_].pending.push_back(std::move(p));
 }
 
 void MetalStagingAllocator::EncodePendingBlits(MTL::CommandBuffer* cmd) {
@@ -166,12 +166,12 @@ void MetalStagingAllocator::EncodePendingBlits(MTL::CommandBuffer* cmd) {
             enc->copyFromBuffer(p.srcBuffer, p.srcOffset,
                                 p.bytesPerRow, p.bytesPerImage,
                                 size,
-                                p.dstTexture,
+                                p.dstTexture.get(),
                                 p.slice, p.mipLevel,
                                 origin);
         } else {
             enc->copyFromBuffer(p.srcBuffer, p.srcOffset,
-                                p.dstBuffer, p.dstBufferOffset,
+                                p.dstBuffer.get(), p.dstBufferOffset,
                                 p.size);
         }
     }

@@ -1,3 +1,4 @@
+#include "Components/ScriptEventBus.h"
 #include "LuaBackend.h"
 #include "Components/Script.h"
 #include "Components/ScriptExternal.h"
@@ -13,6 +14,10 @@
 #include <unordered_map>
 #include <vector>
 #include <array>
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <unordered_set>
 #include <stdexcept>
 
 extern "C" {
@@ -69,6 +74,14 @@ LuaBackend& LuaBackend::instance() {
 static LuaBackend::lua_globals_registrar g_extra_globals_registrar = nullptr;
 void LuaBackend::set_extra_globals_registrar(lua_globals_registrar fn) {
     g_extra_globals_registrar = fn;
+}
+
+u64 LuaBackend::type_for_entity(u64 id) const {
+    if (id >= u32_invalid_id) return u64_invalid_id;
+    const auto component = script::get_component_for_entity(game_entity::entity_id{static_cast<u32>(id)});
+    auto found = instances_.find(static_cast<u64>(component.get_id()));
+    return found != instances_.end() && found->second->entity_id == id
+        ? found->second->type->type_id : u64_invalid_id;
 }
 
 void LuaBackend::initialize() {
@@ -448,7 +461,7 @@ static void lua_event_trampoline(void* user_data, const void* payload, u64 size)
     //——按字节串交给 handler（跨 lua_State 均可达，不受 same-state 契约
     // 约束——那是 Lua 表载荷的归属规则）。历史行为是静默丢弃；引入
     // gameplay 解释器前引擎无 C++ 发射方，本分支不改变既有可观测行为。
-    if (size != sizeof(LuaEventPayload)) {
+    if (primal::script::script_event_bus::instance().dispatch_deleter() != &lua_payload_deleter || size != sizeof(LuaEventPayload)) {
         lua_rawgeti(L, LUA_REGISTRYINDEX, rec->lua_fn_ref);
         if (!lua_isfunction(L, -1)) {
             std::fprintf(stderr, "lua_event_trampoline: fn ref not a function\n");
@@ -483,13 +496,7 @@ static void lua_event_trampoline(void* user_data, const void* payload, u64 size)
 
     // Push event table (dereference table_ref)
     lua_rawgeti(L, LUA_REGISTRYINDEX, p->table_ref);
-    if (!lua_istable(L, -1)) {
-        std::fprintf(stderr, "lua_event_trampoline: table ref not a table\n");
-        lua_pop(L, 2);
-        return;
-    }
-
-    // pcall(handler, table)
+    // pcall(handler, payload)
     if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
         const char* err = lua_tostring(L, -1);
         std::fprintf(stderr, "Lua event handler error: %s\n", err ? err : "(unknown)");
@@ -603,16 +610,146 @@ static int lua_bus_off(lua_State* L) {
 
 // bus.emit(name, table) → nil
 static int lua_bus_emit(lua_State* L) {
+    // Reconnecting a legacy begin_play callback must not publish a second
+    // copy of an event already captured at the last committed logic step.
+    if (LuaBackend::instance().restoring_world) return 0;
     const char* name = luaL_checkstring(L, 1);
-    luaL_checktype(L, 2, LUA_TTABLE);
+    const auto kind = lua_type(L, 2);
+    luaL_argcheck(L, kind == LUA_TTABLE || kind == LUA_TSTRING || kind == LUA_TNUMBER ||
+                  kind == LUA_TBOOLEAN, 2, "expected table, string, number or boolean");
 
-    // Ref the Lua table
+    // Keep normal dispatch by reference. Save slots encode a value copy.
     lua_pushvalue(L, 2);
     int table_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 
     auto* payload = new LuaEventPayload{ (void*)L, table_ref, 0 };
     script_event_emit(name, (void*)payload, sizeof(LuaEventPayload), &lua_payload_deleter);
     return 0;
+}
+
+namespace {
+// A keyed value tree is encoded with exact Lua integer/string tags, including
+// binary strings and integer array indices. Reject pointer, closure and shared
+// table identity rather than silently changing the behavior after restoration.
+bool encode_event_value(lua_State* L, int idx, script::StateValue& result, unsigned depth,
+                        std::unordered_set<const void*>& tables, size_t& budget)
+{
+    using V = script::StateValue;
+    idx = lua_absindex(L, idx);
+    if (depth > 32 || !budget || !lua_checkstack(L, 4)) return false;
+    --budget;
+    switch (lua_type(L, idx)) {
+        case LUA_TBOOLEAN: result = V::make_bool(lua_toboolean(L, idx)); return true;
+        case LUA_TNUMBER:
+            if (lua_isinteger(L, idx)) {
+                result = V::make_string("i" + std::to_string(lua_tointeger(L, idx)));
+            } else {
+                auto n = lua_tonumber(L, idx);
+                if (!std::isfinite(n)) return false;
+                result = V::make_number(n);
+            }
+            return true;
+        case LUA_TSTRING: {
+            size_t n{};
+            auto* s = lua_tolstring(L, idx, &n);
+            result = V::make_string("s" + std::string(s, n));
+            return true;
+        }
+        case LUA_TTABLE:
+            if (lua_getmetatable(L, idx)) { lua_pop(L, 1); return false; }
+            if (!tables.insert(lua_topointer(L, idx)).second) return false;
+            result = V::make_table();
+            lua_pushnil(L);
+            while (lua_next(L, idx)) {
+                std::string key;
+                if (lua_isinteger(L, -2)) key = "i" + std::to_string(lua_tointeger(L, -2));
+                else if (lua_type(L, -2) == LUA_TSTRING) {
+                    size_t n{};
+                    const char* s = lua_tolstring(L, -2, &n);
+                    key = "s" + std::string(s, n);
+                } else return false;
+                if (!encode_event_value(L, -1, result.t[key], depth + 1, tables, budget)) return false;
+                lua_pop(L, 1);
+            }
+            return true;
+        default: return false;
+    }
+}
+
+// With no VM this decodes just the tag grammar. Suspended scenes use the same
+// checks as a live restore without loading scripts or allocating Lua tables.
+bool decode_event_atom(lua_State* L, const std::string& value) {
+    if (value.empty()) return false;
+    if (value.front() == 's') {
+        if (L) lua_pushlstring(L, value.data() + 1, value.size() - 1);
+        return true;
+    }
+    if (value.front() != 'i') return false;
+    lua_Integer n{};
+    const char* end = value.data() + value.size();
+    auto [ptr, err] = std::from_chars(value.data()+1, end, n);
+    if (err != std::errc{} || ptr != end || value != "i" + std::to_string(n)) return false;
+    if (L) lua_pushinteger(L, n);
+    return true;
+}
+
+bool decode_event_value(lua_State* L, const script::StateValue& v) {
+    using Tag = script::StateValue::Tag;
+    if (L && !lua_checkstack(L, 4)) return false;
+    switch (v.tag) {
+        case Tag::String: return decode_event_atom(L, v.s);
+        case Tag::Bool: if (L) lua_pushboolean(L, v.b); return true;
+        case Tag::Number: if (L) lua_pushnumber(L, v.n); return true;
+        case Tag::Table:
+            if (L) lua_newtable(L);
+            for (const auto& [k, child] : v.t) {
+                if (!decode_event_atom(L, k) || !decode_event_value(L, child)) return false;
+                if (L) lua_rawset(L, -3);
+            }
+            return true;
+        default: return false;
+    }
+}
+}
+
+bool LuaBackend::validate_event(const script::StateValue& value) {
+    return decode_event_value(nullptr,value);
+}
+
+bool LuaBackend::capture_event(const void* bytes, u64 size, void(*deleter)(void*),
+                               u64& type_id, script::StateValue& value, std::string& error) {
+    if (deleter != &lua_payload_deleter || size != sizeof(LuaEventPayload) || !bytes) {
+        error = "pending native event has no portable codec";
+        return false;
+    }
+    auto* p = static_cast<const LuaEventPayload*>(bytes);
+    for (const auto& type : types_) {
+        if (type.lua_state != p->lua_state) continue;
+        auto* L = static_cast<lua_State*>(p->lua_state);
+        int top = lua_gettop(L);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, p->table_ref);
+        std::unordered_set<const void*> tables;
+        size_t budget = 131072;
+        bool valid = encode_event_value(L, -1, value, 0, tables, budget);
+        lua_settop(L, top);
+        type_id = type.type_id;
+        if (!valid) error = "unsupported Lua event payload (expected finite scalars or plain, unshared tables with string/integer keys)";
+        return valid;
+    }
+    error = "pending event belongs to an unavailable Lua type";
+    return false;
+}
+
+bool LuaBackend::restore_event(u64 type_id, const std::string& name, const script::StateValue& value, bool apply) {
+    auto* type = find_type(type_id);
+    if (!type) return false;
+    if (!apply) return validate_event(value);
+    auto* L = static_cast<lua_State*>(type->lua_state);
+    int top = lua_gettop(L);
+    if (!decode_event_value(L, value)) { lua_settop(L, top); return false; }
+    auto* p = new LuaEventPayload{L, luaL_ref(L, LUA_REGISTRYINDEX), 0};
+    script_event_emit(name.c_str(), p, sizeof(*p), &lua_payload_deleter);
+    return true;
 }
 
 // Register the `bus` global table on the given lua_State.
@@ -669,6 +806,7 @@ static void register_sandbox_globals(lua_State* L) {
 // Silently skips if called from inside a posted callback (re-entrant post
 // would trigger the engine's assert in Script.cpp:761).
 static int lua_post(lua_State* L) {
+    if (LuaBackend::instance().restoring_world) return 0;
     if (in_lua_post_callback_) {
         std::fprintf(stderr, "Lua post: cannot post from inside a posted callback (engine asserts)\n");
         return 0;  // silent skip — protects against engine assert
@@ -683,6 +821,7 @@ static int lua_post(lua_State* L) {
 // frame-delayed queue. fn fires when frame_elapsed_time_ reaches the delay
 // threshold. Silently skips if called from inside a posted callback.
 static int lua_post_delayed(lua_State* L) {
+    if (LuaBackend::instance().restoring_world) return 0;
     if (in_lua_post_callback_) {
         std::fprintf(stderr, "Lua post_delayed: cannot post from inside a posted callback (engine asserts)\n");
         return 0;
@@ -702,6 +841,7 @@ static int lua_post_delayed(lua_State* L) {
 // delay threshold, independent of frame dt accumulation. Silently skips if
 // called from inside a posted callback.
 static int lua_post_delayed_wall(lua_State* L) {
+    if (LuaBackend::instance().restoring_world) return 0;
     if (in_lua_post_callback_) {
         std::fprintf(stderr, "Lua post_delayed_wall: cannot post from inside a posted callback (engine asserts)\n");
         return 0;
@@ -989,6 +1129,7 @@ static int l_file_remove(lua_State* L) {
 }
 
 static int l_file_read_async(lua_State* L) {
+    if (LuaBackend::instance().restoring_world) { lua_pushnil(L); return 1; }
     const char* vpath = luaL_checkstring(L, 1);
     luaL_checktype(L, 2, LUA_TFUNCTION);
     size_t max_bytes = static_cast<size_t>(
@@ -996,6 +1137,7 @@ static int l_file_read_async(lua_State* L) {
     if (max_bytes > kLuaAbsoluteMaxBytes) max_bytes = kLuaAbsoluteMaxBytes;
 
     // luaL_ref pops the function; integer ref is safe to pass across threads.
+    lua_pushvalue(L, 2);
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
 
     primal::script::filesystem().read_async(vpath, max_bytes,
@@ -1093,8 +1235,8 @@ static int make_instance_table(LuaScriptType* type) {
 
 // Invoke a no-arg Lua hook on the instance table: function self:hook_name().
 // Silently skips missing hooks (Phase 2a §6.3). Stack-safe on every return path.
-static void invoke_lua_hook(LuaScriptInstance* inst, const char* hook_name) {
-    if (!inst || !inst->type || !inst->type->lua_state) return;
+static bool invoke_lua_hook(LuaScriptInstance* inst, const char* hook_name, std::string* error = nullptr) {
+    if (!inst || !inst->type || !inst->type->lua_state) return false;
     lua_State* L = (lua_State*)inst->type->lua_state;
 
     // Stack: (empty)
@@ -1103,7 +1245,7 @@ static void invoke_lua_hook(LuaScriptInstance* inst, const char* hook_name) {
     if (!lua_istable(L, -1)) {
         std::fprintf(stderr, "Lua %s: instance table missing\n", hook_name);
         lua_pop(L, 1);
-        return;
+        return false;
     }
 
     lua_getfield(L, -1, hook_name);
@@ -1111,7 +1253,7 @@ static void invoke_lua_hook(LuaScriptInstance* inst, const char* hook_name) {
     if (!lua_isfunction(L, -1)) {
         // Hook not defined — silently skip.
         lua_pop(L, 2);
-        return;
+        return true;
     }
 
     lua_pushvalue(L, -2);  // self (instance table)
@@ -1121,12 +1263,13 @@ static void invoke_lua_hook(LuaScriptInstance* inst, const char* hook_name) {
     // Stack: instance_table [err?]
     if (rc != LUA_OK) {
         const char* err = lua_tostring(L, -1);
+        if (error) *error = std::string(hook_name) + " (" + inst->type->file_path + "): " + (err ? err : "unknown Lua error");
         std::fprintf(stderr, "Lua error in %s: %s\n", hook_name,
                      err ? err : "(unknown)");
         lua_pop(L, 1);
     }
     lua_pop(L, 1);  // instance_table
-    // Stack: (empty)
+    return rc == LUA_OK;
 }
 
 // Invoke a one-arg Lua hook (self, dt) on the instance table:
@@ -1188,9 +1331,48 @@ static void my_begin_play(void* user_data) {
     {
         lua_State* L = (lua_State*)inst->type->lua_state;
         LuaWriterIdScope scope(L, inst->entity_id);
-        invoke_lua_hook(inst, "begin_play");
+        if (backend.restoring_world) {
+            lua_rawgeti(L, LUA_REGISTRYINDEX, inst->instance_table_ref);
+            lua_getfield(L, -1, "on_restore");
+            inst->pending_restore = lua_isfunction(L, -1);
+            inst->restore_order = backend.next_restore_order++;
+            lua_pop(L, 2);
+            if (inst->pending_restore) {
+                // Each type shares one VM: later instances overwrite global params.
+                lua_getglobal(L, "params");
+                inst->restore_params_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            }
+        }
+        if (!inst->pending_restore) invoke_lua_hook(inst, "begin_play");
     }
     backend.current_instance_ = prev;
+}
+
+bool LuaBackend::finish_world_restore(std::string& error) {
+    // Register listeners in the same script creation order as a fresh load.
+    std::vector<LuaScriptInstance*> pending;
+    for (auto& entry : instances_)
+        if (entry.second->pending_restore) pending.push_back(entry.second.get());
+    std::sort(pending.begin(), pending.end(), [](auto* a, auto* b) {
+        return a->restore_order < b->restore_order;
+    });
+    auto* previous = current_instance_;
+    const bool old_mode = restoring_world;
+    restoring_world = true;
+    for (auto* inst : pending) {
+        inst->pending_restore = false;
+        current_instance_ = inst;
+        auto* L = static_cast<lua_State*>(inst->type->lua_state);
+        LuaWriterIdScope scope(L, inst->entity_id);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, inst->restore_params_ref);
+        lua_setglobal(L, "params");
+        luaL_unref(L, LUA_REGISTRYINDEX, inst->restore_params_ref);
+        inst->restore_params_ref = LUA_NOREF;
+        if (!invoke_lua_hook(inst, "on_restore", &error)) break;
+    }
+    current_instance_ = previous;
+    restoring_world = old_mode;
+    return error.empty();
 }
 
 static void my_update(void* user_data, float dt) {
@@ -1288,6 +1470,11 @@ static void my_destroy(void* user_data) {
         lua_State* L = (lua_State*)inst->type->lua_state;
         luaL_unref(L, LUA_REGISTRYINDEX, inst->instance_table_ref);
         inst->instance_table_ref = LUA_NOREF;
+    }
+
+    if (inst->restore_params_ref != LUA_NOREF && inst->type && inst->type->lua_state) {
+        luaL_unref(static_cast<lua_State*>(inst->type->lua_state), LUA_REGISTRYINDEX, inst->restore_params_ref);
+        inst->restore_params_ref = LUA_NOREF;
     }
 
     // 3. Drop the LuaScriptInstance from the map. The `inst` pointer is now

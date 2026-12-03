@@ -1,0 +1,131 @@
+    const auto releaseWorldScene = [&] {
+        worldPlayer.accepting=false;
+        if (!headless) {
+            FlushGPU();
+            if (camera_id!=kInvalidEntityId) RemoveCamera(camera_id);
+            camera_id=kInvalidEntityId;
+        }
+#if defined(PRIMAL_PLAYER_WINDOW)
+        if (has_content_ui) { PlayerContentUIClose(); has_content_ui=false; }
+#if !TARGET_OS_IPHONE
+        if (!headless) PlayerAudioStopAll();
+#endif
+#endif
+        for (auto handle : script_handles) ScriptDestroyForEntity(handle);
+        script_handles.clear();
+        GameplayClear();
+        ScriptEndPlaySession();
+        WorldDiscardPendingState();
+        NavigationClear();
+        for (auto [entity, emitter] : g_pfx_emitters) PfxEmitterRemove(emitter);
+        for (const auto& joint : g_scene_joints) PhysicsJointRemove(joint.first);
+        g_pfx_emitters.clear(); g_scene_joints.clear(); g_audio_voices_info.clear();
+        std::set<uint64_t> meshes(mesh_entities.begin(),mesh_entities.end());
+        bool defaultCamera=camera.entity_id!=kInvalidEntityId;
+        for (const auto& e : scene.entities) {
+            if (e.engine_entity==kInvalidEntityId) continue;
+            if (e.engine_entity==camera.entity_id) defaultCamera=false;
+            if (e.has_character) PhysicsCharacterRemoveEntity(e.engine_entity);
+            if (e.has_rigidbody) RemoveEntityRigidBody(e.engine_entity);
+            if (e.has_collider) RemoveEntityCollider(e.engine_entity);
+            if (meshes.contains(e.engine_entity)) PipelineUnregisterMeshEntity(e.engine_entity);
+            else DestroyEntity(e.engine_entity);
+        }
+        if (defaultCamera) DestroyEntity(camera.entity_id);
+        camera=ChosenCamera{};
+        mesh_entities.clear();
+        ReleaseSceneGeometry(scene);
+        for (const auto& [_,texture] : texture_cache)
+            if (static_cast<uint32_t>(texture)!=kInvalidEntityId) PipelineReleaseCookedTexture(texture);
+        texture_cache.clear();
+        PhysicsShutdown();
+        worldPlayer.requests.clear();
+        worldPlayer.accepting=true;
+    };
+    const auto replaceWorld = [&](world::Session& state, RuntimeScene next) {
+        const auto id=state.active;
+        auto stored=state.scenes.find(id);
+        const auto* snapshot=stored==state.scenes.end() ? nullptr : &stored->second;
+        scene=std::move(next);
+        scene_path=worldPlayer.package.scenes.at(id);
+        worldPlayer.localStep=snapshot ? snapshot->steps : 0;
+        previous_seq_frame=snapshot ? snapshot->sequenceFrame : -1;
+        if (!injectWorldScene(snapshot)) return false;
+        if (!headless) {
+            camera_id=::CreateCamera(camera.entity_id,camera.fov_deg/180.f,static_cast<float>(width)/height,camera.near_z,camera.far_z);
+            if (camera_id==kInvalidEntityId) { worldError="could not create scene camera"; return false; }
+        }
+        startSceneAudio();
+#if defined(PRIMAL_PLAYER_WINDOW)
+        has_content_ui=windowed && !scene.ui_catalog.empty();
+        if (has_content_ui && !PlayerContentUIOpen(host_view,ResolveAssetPath(scene.ui_catalog,scene_path).c_str())) {
+            worldError="cannot open scene UI catalog"; return false;
+        }
+        if (has_content_ui) PlayerContentUIStep(worldPlayer.localStep);
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && !defined(PRIMAL_SCAN_LIDAR)
+        drag_light_entity=kInvalidEntityId;
+#endif
+#endif
+        visualBudget=primal::player::VisualWorkBudget(scene.visual_budget);
+        measureVisualWork=!headless && scene.visual_budget.targetWorkUs;
+        previousWorkUs=0;
+        logic_clock.Reset();
+        last_frame_time=next_presentation=Clock::now();
+        return true;
+    };
+
+    // Requests originate in Lua callbacks or the native menu. Commit between full
+    // simulation steps; queued operations from a retired world never run in its successor.
+    const auto commitWorldRequests = [&] {
+        std::vector<WorldPlayback::Request> batch;
+        batch.swap(worldPlayer.requests);
+        for (const auto& req : batch) {
+            worldError.clear();
+            if (req.op=="save") {
+                if (worldPlayer.capture(scene,previous_seq_frame,worldError)) worldPlayer.save(req.key,worldError);
+            } else if (req.op=="switch" && req.key==worldPlayer.session.active) {
+                continue;
+            } else {
+                world::Session next;
+                bool ready=true;
+                if (req.op=="load" || req.op=="previous") {
+                    ready=worldPlayer.load(req.key,next,worldError,req.op=="previous")
+                        && worldPlayer.validateSuspended(next,worldError);
+                }
+                else { next.project=worldPlayer.package.project; next.active=req.op=="new" ? worldPlayer.package.entry : req.key; }
+                if (ready) ready=worldPlayer.capture(scene,previous_seq_frame,worldError);
+                if (ready && req.op=="switch") { next.scenes=worldPlayer.session.scenes; next.step=worldPlayer.session.step; }
+                RuntimeScene targetScene;
+                if (ready) {
+                    auto saved=next.scenes.find(next.active);
+                    ready=worldPlayer.prepare(next.active,saved==next.scenes.end() ? nullptr : &saved->second,targetScene,worldError);
+                }
+                if (ready) {
+                    auto original=std::move(worldPlayer.session);
+                    releaseWorldScene();
+                    worldPlayer.session=std::move(next);
+                    if (replaceWorld(worldPlayer.session,std::move(targetScene))) {
+                        worldPlayer.lastError.clear();
+                        worldStatus(scene.scene_name);
+                        PRIMAL_LOG_STREAM(Info,"World") << "active=" << worldPlayer.session.active << " local=" << worldPlayer.localStep
+                            << " session=" << worldPlayer.session.step << std::endl;
+                        return true;
+                    }
+                    auto cause=worldError;
+                    releaseWorldScene();
+                    worldPlayer.session=std::move(original);
+                    RuntimeScene recovered;
+                    auto& old=worldPlayer.session;
+                    if (!worldPlayer.prepare(old.active,&old.scenes.at(old.active),recovered,worldError)
+                        || !replaceWorld(old,std::move(recovered))) {
+                        PRIMAL_LOG_STREAM(Error,"World") << "cannot recover previous scene: " << worldError << std::endl;
+                        run_failed=true;
+                    }
+                    worldError=std::move(cause);
+                }
+            }
+            worldPlayer.lastError=worldError;
+            if (!worldError.empty()) worldStatus(req.op+" "+req.key+": "+worldError);
+        }
+        return false;
+    };

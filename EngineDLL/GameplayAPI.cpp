@@ -29,6 +29,11 @@ EDITOR_INTERFACE void GameplayClear(void)
     gameplay::runtime::clear();
 }
 
+EDITOR_INTERFACE void GameplayRemoveEntity(unsigned int entity)
+{
+    gameplay::runtime::remove_entity(entity);
+}
+
 EDITOR_INTERFACE const char* GameplayLastError(void)
 {
     return gameplay::runtime::last_error();

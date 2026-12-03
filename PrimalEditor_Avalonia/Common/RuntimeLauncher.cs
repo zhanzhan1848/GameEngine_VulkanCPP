@@ -29,11 +29,13 @@ public static class RuntimeLauncher
         PlayerWindow = 0,
         FixedResolution = 1,
         RenderSurface = 2,
+        ProjectWorld = 3,
     }
 
     /// <summary>VM 的 RunModeIndex（0..2）→ RunMode；越界值收敛到 PlayerWindow。</summary>
     public static RunMode ResolveMode(int runModeIndex)
     {
+        if (runModeIndex == (int)RunMode.ProjectWorld) return RunMode.ProjectWorld;
         var clamped = Math.Clamp(runModeIndex, 0, 2);
         return (RunMode)clamped;
     }
@@ -46,6 +48,19 @@ public static class RuntimeLauncher
             return Path.Combine("Darwin", "DebugVulkan");
         var release = config.StartsWith("Release", StringComparison.OrdinalIgnoreCase);
         return Path.Combine("Darwin", release ? "Release" : "Debug");
+    }
+
+    internal static void AppendRendererArguments(List<string> arguments, string api, bool worldGI)
+    {
+        if (string.Equals(api, "Vulkan", StringComparison.OrdinalIgnoreCase)) {
+            arguments.AddRange(new[] { "--backend", "vulkan" });
+            if (worldGI) {
+                arguments.Add("--world-gi");
+                return;
+            }
+        }
+        // Preview uses the existing scene renderer. World GI selects the full deferred graph.
+        arguments.AddRange(new[] { "--editor-mode", "1" });
     }
 
     /// <summary>
@@ -139,7 +154,19 @@ public static class RuntimeLauncher
             return false;
         }
 
-        var package = RuntimeSceneExporter.Export(vm.ActiveScene, vm.Project.Path);
+        var world = ResolveMode(vm.RunModeIndex) == RunMode.ProjectWorld;
+        string? package;
+        try
+        {
+            package = world
+                ? RuntimeWorldExporter.Export(vm.Project, vm.ActiveScene, entrySequence: Sequence.SequenceEditorState.Current)
+                : RuntimeSceneExporter.Export(vm.ActiveScene, vm.Project.Path);
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[Run] Package export failed: {ex.Message}");
+            return false;
+        }
         if (package == null)
         {
             Logger.Error("[Run] runtime scene export failed.");
@@ -156,6 +183,11 @@ public static class RuntimeLauncher
         var api = vm.TargetGraphicsApi;
         var playerDir = ResolvePlayerDir(api, config);
         var playerPath = Path.GetFullPath(Path.Combine(root, playerDir!, "PrimalPlayer"));
+        if (string.Equals(api, "Vulkan", StringComparison.OrdinalIgnoreCase))
+        {
+            var isolated = Path.Combine(root, playerDir!, "artifacts", "Debug", "PrimalPlayer");
+            if (File.Exists(isolated)) playerPath = isolated;
+        }
         if (!File.Exists(playerPath))
         {
             Logger.Error(
@@ -164,14 +196,9 @@ public static class RuntimeLauncher
             return false;
         }
 
-        var arguments = new List<string> { "--scene", package };
+        var arguments = new List<string> { world ? "--world" : "--scene", package };
 
-        // 临时绕行（2026-10-09）：PipelineSetEditorMode(0) 的 Metal runtime 全延迟
-        // 路径当前输出全黑（编辑器视口/primal-engine 均走 mode 1 正常；证据见
-        // Docs/completed/2026-10-09-runtime-chain-material-injection.md 的引擎侧
-        // 移交段）。引擎侧修复后删除本段，恢复 Player 默认的 runtime 路径。
-        arguments.Add("--editor-mode");
-        arguments.Add("1");
+        AppendRendererArguments(arguments, api, vm.CanRunWorldGI && vm.RunWorldGI);
 
         // 固定分辨率模式：窗口内容恰为 WxH 且不可缩放（确定性录制/比对前置）。
         if (ResolveMode(vm.RunModeIndex) == RunMode.FixedResolution)

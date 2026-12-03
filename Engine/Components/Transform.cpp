@@ -532,6 +532,16 @@ namespace primal::transform {
 		}
 	}
 
+	bool read_local_trs(component c, math::v3& position, math::v4& rotation, math::v3& scale)
+	{
+		const auto i = id::index(c.get_id());
+		if (i >= positions.size() || retained_basis.count(i)) return false;
+		position = positions[i];
+		rotation = rotations[i];
+		scale = scales[i];
+		return true;
+	}
+
 	math::v4 component::rotation() const
 	{
 		assert(is_valid());

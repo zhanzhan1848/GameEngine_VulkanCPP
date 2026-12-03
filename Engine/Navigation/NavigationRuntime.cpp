@@ -42,6 +42,16 @@ bool load_asset_file(const char* path)
 bool has_asset() { return g_has_asset && !g_asset.grid.empty(); }
 
 u32 generation() { return g_asset.generation; }
+u64 asset_hash() { return g_asset.grid.source_hash; }
+const move_task* find_task(u64 entity) {
+    auto it = g_tasks.find(entity);
+    return it == g_tasks.end() ? nullptr : &it->second;
+}
+void restore_task(u64 entity, move_task task) {
+    task.id = next_task_id();
+    task.generation = g_asset.generation;
+    g_tasks[entity] = std::move(task);
+}
 
 nav_error move_to(u64 entity_id, const math::v3& target, f32 speed)
 {

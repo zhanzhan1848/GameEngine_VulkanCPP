@@ -41,6 +41,9 @@ namespace primal::script {
 	// (例如编辑器模式不调物理步)。所有颗粒化 API 都各自 check_main_thread,
 	// frame_tick 也独立 check 一次(冗余但明确)。
 	void frame_tick(f32 dt);
+    struct world_clock { u64 frame; f32 elapsed, dt; };
+    bool capture_world_clock(world_clock& clock);
+    void restore_world_clock(world_clock clock);
 
 	// === Phase 1 后续 task 占位声明(本 task 仅声明,实现见各 task)===
 	void drain_events();                       // Task 5:事件总线派发

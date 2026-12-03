@@ -30,3 +30,17 @@ if(WIN32)
 endif()
 add_test(NAME UnitTestGameplayE2E COMMAND TestGameplayE2E)
 set_tests_properties(UnitTestGameplayE2E PROPERTIES TIMEOUT 120)
+
+add_executable(TestWorldState TestWorldState.cpp)
+target_link_libraries(TestWorldState PRIVATE EngineDLL)
+if(WIN32)
+    add_custom_command(TARGET TestWorldState POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:EngineDLL> $<TARGET_FILE_DIR:TestWorldState>)
+endif()
+add_test(NAME UnitTestWorldState COMMAND TestWorldState)
+set_tests_properties(UnitTestWorldState PROPERTIES TIMEOUT 60)
+
+add_executable(TestWorldSlots TestWorldSlots.cpp)
+add_test(NAME UnitTestWorldSlots COMMAND TestWorldSlots)
+set_tests_properties(UnitTestWorldSlots PROPERTIES TIMEOUT 60)

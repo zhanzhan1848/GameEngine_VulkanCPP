@@ -51,6 +51,8 @@
 #include <type_traits>
 #include <cassert>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <typeinfo>
 #include <algorithm>
 
@@ -143,6 +145,8 @@ struct queued_event {
                       std::vector<subscription>& subs);   // templated path
     // NEW fields for string-keyed path:
     bool is_string_keyed = false;
+    std::string event_name;
+    bool portable_bytes{};
     void(*dispatcher_c)(void* payload, u64 size,
                         std::vector<subscription_c>& subs) = nullptr;
 };
@@ -300,7 +304,7 @@ public:
         const char* event_name,
         void* payload,
         u64 payload_size,
-        void(*deleter)(void*)
+        void(*deleter)(void*), bool portable_bytes = false
     ) {
         const event_id_type eid = detail::fnv1a(event_name);
 
@@ -310,6 +314,8 @@ public:
         qe.payload_size = payload_size;
         qe.deleter = deleter;
         qe.is_string_keyed = true;
+        qe.event_name = event_name;
+        qe.portable_bytes = portable_bytes;
         qe.dispatcher = nullptr;  // templated dispatcher unused for string-keyed
         qe.dispatcher_c = [](void* payload_raw, u64 size,
                              std::vector<detail::subscription_c>& subs) {
@@ -407,7 +413,9 @@ public:
                 if (qe.is_string_keyed) {
                     auto it = subscribers_c_.find(qe.type);
                     if (it != subscribers_c_.end() && qe.dispatcher_c) {
+                        dispatch_deleter_ = qe.deleter;
                         qe.dispatcher_c(qe.payload, qe.payload_size, it->second);
+                        dispatch_deleter_ = nullptr;
                     }
                 } else {
                     auto it = subscribers_.find(qe.type);
@@ -492,6 +500,24 @@ public:
         }
     }
 
+    using payload_deleter = void(*)(void*);
+    payload_deleter dispatch_deleter() const { return dispatch_deleter_; }
+
+    template<class Visitor>
+    bool visit_pending_events(Visitor visit) const {
+        if (draining_ || !re_emitted_.empty()) return false;
+        for (const auto& event : queue_)
+            if (!event.is_string_keyed || !visit(event)) return false;
+        return true;
+    }
+
+    void emit_portable_bytes(const std::string& name, const std::string& bytes) {
+        auto* data = new char[bytes.size()];
+        std::memcpy(data, bytes.data(), bytes.size());
+        emit_by_name(name.c_str(), data, bytes.size(),
+                     [](void* p) { delete[] static_cast<char*>(p); }, true);
+    }
+
     // Called between ticks after the outgoing Play session detached its listeners.
     // Process-wide host subscriptions survive a world change.
     void discard_pending_events() {
@@ -517,6 +543,7 @@ public:
     }
 
 private:
+    payload_deleter dispatch_deleter_ = nullptr;
     script_event_bus() = default;
     ~script_event_bus() {
         // 防止未 drain 的 events 泄漏(程序退出时)

@@ -16,6 +16,7 @@ public sealed class RuntimeLauncherRunModeTests
     [InlineData(0, RuntimeLauncher.RunMode.PlayerWindow)]
     [InlineData(1, RuntimeLauncher.RunMode.FixedResolution)]
     [InlineData(2, RuntimeLauncher.RunMode.RenderSurface)]
+    [InlineData(3, RuntimeLauncher.RunMode.ProjectWorld)]
     [InlineData(7, RuntimeLauncher.RunMode.RenderSurface)]  // 越界收敛（VM setter 本应钳位）
     [InlineData(-1, RuntimeLauncher.RunMode.PlayerWindow)]
     public void ResolveMode_MapsIndexToEnum(int index, RuntimeLauncher.RunMode expected)

@@ -913,7 +913,7 @@ private EngineViewport3D? _viewport;
             Guid = new PrimalEditor_Avalonia.Content.AssetGuid(Guid.NewGuid()),
             Entities = documents,
         };
-        var path = System.IO.Path.Combine(vm.Project.Path, safeName + ".prefab");
+        var path = System.IO.Path.Combine(vm.Project.ContentPath, safeName + ".prefab");
         PrimalEditor_Avalonia.Content.Prefabs.PrefabSerializer.Write(path, prefab);
         Logger.Info($"[Prefab] created {path} ({documents.Count} entity docs) — ContentWatcher will index it");
     }

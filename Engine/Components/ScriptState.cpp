@@ -50,6 +50,46 @@ void ScriptState::clear_entity(u64 entity_id) {
     entity_store_.erase(entity_id);
 }
 
+ScriptState::fields ScriptState::world_fields() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return game_store_;
+}
+
+ScriptState::fields ScriptState::entity_fields(u64 id) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    auto it = entity_store_.find(id);
+    return it == entity_store_.end() ? fields{} : it->second;
+}
+
+ScriptState::fields ScriptState::type_fields(u64 id) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    auto it = type_store_.find(id);
+    return it == type_store_.end() ? fields{} : it->second;
+}
+
+void ScriptState::restore_world_fields(fields values) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    game_store_ = std::move(values);
+}
+
+void ScriptState::restore_entity_fields(u64 id, fields values) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (values.empty()) entity_store_.erase(id);
+    else entity_store_[id] = std::move(values);
+}
+
+void ScriptState::restore_type_fields(u64 id, fields values) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    type_store_[id] = std::move(values);
+}
+
+void ScriptState::clear_world_fields() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    game_store_.clear();
+    for (auto& entry : type_store_) entry.second.clear();
+    entity_store_.clear();
+}
+
 void ScriptState::register_engine_getter(const std::string& key, std::function<StateValue()> getter) {
     std::lock_guard<std::mutex> lk(mutex_);
     engine_getters_[key] = std::move(getter);

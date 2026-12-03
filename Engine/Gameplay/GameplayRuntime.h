@@ -18,12 +18,29 @@
 #include "Gameplay/GameplayTypes.h"
 
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace primal::gameplay::runtime {
 
 // ---- 生命周期 ----
 // 清空全部实例/构建器/名字表/订阅/trace（场景卸载或测试隔离时调）。
 void clear();
+// Only committed values travel across worlds. Definitions and subscriptions are
+// rebuilt from the package. Trigger rows retain their per-entity declaration order.
+struct rule_progress {
+    std::string key;
+    f32 elapsed{};
+    std::unordered_map<std::string, u32> counts;
+    u32 flags{};
+};
+struct entity_progress {
+    std::vector<rule_progress> machines, triggers, tasks;
+};
+entity_progress capture_progress(u64 owner);
+bool restore_progress(u64 owner, const entity_progress& progress, bool apply);
+void restore_frame(u32 frame);
+void remove_entity(u64 owner);
 // 最近一次错误的可读描述（静态缓冲，下一次调用失效；主线程）。
 const char* last_error();
 

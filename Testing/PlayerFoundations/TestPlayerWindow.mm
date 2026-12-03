@@ -5,6 +5,7 @@
 #include "../../Tools/PrimalPlayer/PlayerContentUI.h"
 #include <cstdio>
 #include <limits>
+#include <string>
 unsigned PlayerTestPlayingVoices();
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); return 1; } } while (false)
@@ -86,6 +87,27 @@ int main(int argc, char** argv) {
         CHECK(caption.frame.size.height > caption.font.pointSize * 2);
         CHECK(NSContainsRect(view.bounds, caption.frame));
         PlayerContentUIClose();
+        const char* ids[]={"a","b"};
+        const char* names[]={"Hall","Courtyard"};
+        std::string request;
+        PlayerWorldMenuInstall(ids,names,2,[](void* ctx,const char* op,const char* value) {
+            *static_cast<std::string*>(ctx)=std::string(op)+":"+value;
+        },&request);
+        NSMenu* world=[NSApp.mainMenu itemWithTitle:@"World"].submenu;
+        CHECK(world);
+        for (auto pair : {std::pair{@"Save Game (Quick Slot)","save:quick"},
+                          std::pair{@"Continue (Quick Slot)","load:quick"},
+                          std::pair{@"Recover Previous Quick Save","previous:quick"},
+                          std::pair{@"New Game","new:"},std::pair{@"Courtyard","switch:b"}}) {
+            auto item=[world indexOfItemWithTitle:pair.first];
+            CHECK(item >= 0);
+            [world performActionForItemAtIndex:item];
+            CHECK(request==pair.second);
+        }
+        PlayerWorldMenuStatus("Hall");
+        CHECK([window.title hasSuffix:@"Hall"]);
+        PlayerWorldMenuClose();
+        CHECK(![NSApp.mainMenu itemWithTitle:@"World"]);
         PlayerWindowDestroy();
         [NSFileManager.defaultManager removeItemAtURL:wav error:nullptr];
         std::puts("PASS focus loss, held key, duplicate/overlapping events, language switch, fallback, subtitle interval, native accessibility role/value and caption toggle");

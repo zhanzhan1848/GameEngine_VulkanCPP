@@ -22,6 +22,10 @@
 #include "VisualWorkBudget.h"
 #include "../../Engine/Common/CoreLogStream.h"
 #include "PlayerActivity.h"
+#include "WorldSession.h"
+#include "../../EngineDLL/WorldScriptHost.h"
+#include <functional>
+#include <future>
 #include "PlayerContentUI.h"
 #include "../../Engine/Simulation/RuntimeClock.h"
 #include "../../EngineDLL/FluidClockSample.h"
@@ -37,7 +41,9 @@ extern "C" void PlayerIOSPresentLightMarkers(std::uint32_t cameraId);
 #include "ar_session_bridge.h"
 #endif
 
+
 #include <optional>
+#include <unordered_set>
 #include <array>
 #include <algorithm>
 #include <charconv>
@@ -140,6 +146,16 @@ void          SetEntityLocalTransform(std::uint32_t id, const float* pos, const 
 void          SetEntityTransform(std::uint32_t id, const float* position,
                                  const float* rotation, const float* scale);
 std::uint32_t SetEntityTransformParent(std::uint32_t child, std::uint32_t parent, std::uint32_t keep_world);
+void RemoveCamera(std::uint32_t id);
+std::uint32_t GetEntityLocalTransform(std::uint32_t id, float* values);
+int WorldCaptureState(const std::uint32_t*, const char* const*, std::uint32_t, void*, std::uint32_t);
+int WorldRestoreState(const std::uint32_t*, const char* const*, std::uint32_t, const void*, std::uint32_t);
+const char* WorldStateLastError();
+int WorldValidateState(const char* const* ids, std::uint32_t count, const void* bytes, std::uint32_t size);
+void AudioResetMixer();
+void WorldDiscardPendingState();
+void ScriptEndPlaySession();
+void WorldSetRestoringScripts(int);
 void          GetEntityTransform(std::uint32_t id, float* position, float* rotation, float* scale);
 std::uint32_t GetEntityOrientation(std::uint32_t id, float* forward);
 std::uint32_t AddEntityLightV2(std::uint32_t entity_id, std::uint32_t light_type,
@@ -205,6 +221,7 @@ std::uint64_t ScriptCreateForEntity(std::uint32_t entity_id, const char* lua_pat
                                     const char** param_keys, const char** param_values,
                                     std::uint32_t param_count);
 void          ScriptDestroyForEntity(std::uint64_t script_id);
+std::uint32_t ScriptPrepareWorldType(const char* path);
 void          ScriptSetInputState(const char* action, std::uint32_t down);
 std::uint32_t AddEntityCollider(std::uint32_t entity_id, std::uint32_t shape,
                                 const float* half_extents, const float* offset,
@@ -222,6 +239,9 @@ std::uint64_t PhysicsEntityBody(std::uint32_t entity);
 std::uint32_t PhysicsBodyGetTransform(std::uint64_t body, PlayerBodyPose* pose);
 std::uint32_t PhysicsInitialize(const void* settings_pod);
 std::uint32_t PhysicsSetRunning(std::uint32_t running);
+std::uint32_t PhysicsIsInitialized();
+std::uint32_t NavigationHasAsset();
+void PlayerReleaseMeshAsset(std::uint64_t content_id);
 void          PhysicsShutdown(void);
 void          PhysicsCharacterRemoveEntity(std::uint32_t entity_id);
 std::uint32_t RemoveEntityCollider(std::uint32_t entity_id);
@@ -312,7 +332,7 @@ constexpr std::uint32_t kMaxTextureSlots = 3;
 
 struct RuntimeEntity {
     std::string name;
-    std::string identity, transform_parent;
+    std::string identity, transform_parent, reference_scene, reference_entity;
     float pos[3]{0.f, 0.f, 0.f};
     float rot[3]{0.f, 0.f, 0.f};
     float scl[3]{1.f, 1.f, 1.f};
@@ -434,6 +454,7 @@ struct RuntimeSequence {
 };
 
 struct RuntimeScene {
+    std::unordered_map<std::string, std::uint64_t> geometry_assets;
     primal::player::VisualWorkPolicy visual_budget;
     std::deque<std::size_t> pending_materials;
     RuntimeSequence sequence;   // sequence S1：顶层序列行
@@ -734,6 +755,13 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
         if (!in_entity) continue;
         if (key == "name") current.name = ParseQuoted(rest);
         else if (key == "identity") current.identity = Trim(rest);
+        else if (key == "cross_ref") {
+            std::istringstream tokens(rest);
+            std::string extra;
+            if (!(tokens >> current.reference_scene >> current.reference_entity) || tokens >> extra) {
+                std::fclose(f); return false;
+            }
+        }
         else if (key == "transform_parent") current.transform_parent = Trim(rest);
         else if (key == "pos") ParseFloats(rest, current.pos, 3);
         else if (key == "rot") ParseFloats(rest, current.rot, 3);
@@ -1242,11 +1270,17 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                           ChosenCamera& out_camera,
                           std::vector<std::uint64_t>& out_mesh_entities,
                           std::vector<std::uint64_t>& out_script_handles,
-                          bool simulation_only = false)
+                          bool simulation_only = false, bool strict = false)
 {
     // gameplay S1：清空上一场景的玩法规则运行态（机器/触发器/名字表/trace）。
     // 与"同 guid scene.load 不重建原生实体"的编辑器语义无关——这里是 Player
     // 的一次性注入，包级原子重置。
+    if (strict) {
+        for (const auto& e : scene.entities) {
+            if (!e.script_path.empty() && !ScriptPrepareWorldType(ResolveAssetPath(e.script_path, package_path).c_str()))
+                return 0;
+        }
+    }
     GameplayClear();
     if (!simulation_only) UpdateSceneEnvironment(scene.env);
 
@@ -1256,7 +1290,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
 
     // builtin 几何缓存（名称 → content id）：一次生成，多实体复用（同编辑器
     // EnsureBuiltinGeometry 的 per-kind 缓存语义）。
-    std::unordered_map<std::string, std::uint64_t> builtin_geometry;
+    auto& geometries = scene.geometry_assets;
 
     for (auto& e : scene.entities) {
         if (e.mesh_path.empty() && e.builtin.empty()) continue;
@@ -1271,37 +1305,35 @@ std::uint32_t InjectScene(RuntimeScene& scene,
 
         // 网格 content id 两路：内置几何现场生成；资产走 cooked 导入。
         std::uint64_t mesh_id = 0;
-        if (!e.builtin.empty()) {
-            if (const auto it = builtin_geometry.find(e.builtin); it != builtin_geometry.end()) {
-                mesh_id = it->second;
-            } else {
-                std::uint32_t type = 0, count = 0;
-                float params[4] = {0, 0, 0, 0};
-                if (!ResolveBuiltinMesh(e.builtin, type, params, count)) {
-                    std::fprintf(stderr, "[player] unknown builtin mesh '%s' (entity '%s') skipped\n",
-                                 e.builtin.c_str(), e.name.c_str());
-                    builtin_geometry[e.builtin] = 0xFFFFFFFFFFFFFFFFull;
-                    continue;
-                }
-                mesh_id = ProceduralMeshCreate(type, params, count);
-                if (mesh_id == 0xFFFFFFFFFFFFFFFFull) {
-                    std::fprintf(stderr, "[player] ProceduralMeshCreate failed: %s (entity '%s')\n",
-                                 e.builtin.c_str(), e.name.c_str());
-                    builtin_geometry[e.builtin] = 0xFFFFFFFFFFFFFFFFull;
-                    continue;
-                }
-                builtin_geometry[e.builtin] = mesh_id;
-                std::fprintf(stderr, "[player] builtin geometry '%s' created (content=%llu)\n",
-                             e.builtin.c_str(), static_cast<unsigned long long>(mesh_id));
-            }
-        } else {
-            const auto mesh_path = ResolveAssetPath(e.mesh_path, package_path);
-            const std::uint64_t request = ImportMeshAsync(mesh_path.c_str());
-            if (request == 0) {
-                std::fprintf(stderr, "[player] ImportMeshAsync rejected: %s\n", mesh_path.c_str());
+        const std::string geometry_key = e.builtin.empty() ? ResolveAssetPath(e.mesh_path, package_path)
+                                                            : "builtin:" + e.builtin;
+        if (const auto it = geometries.find(geometry_key); it != geometries.end()) {
+            mesh_id = it->second;
+        } else if (!e.builtin.empty()) {
+            std::uint32_t type = 0, count = 0;
+            float params[4]{};
+            if (!ResolveBuiltinMesh(e.builtin, type, params, count)) {
+                PRIMAL_LOG_STREAM(Error, "Player") << "Unknown builtin mesh " << e.builtin << std::endl;
+                if (strict) return 0;
                 continue;
             }
-            std::uint32_t status = 0; // Pending
+            mesh_id = ProceduralMeshCreate(type, params, count);
+            if (static_cast<std::uint32_t>(mesh_id) == kInvalidEntityId) {
+                PRIMAL_LOG_STREAM(Error, "Player") << "Cannot create builtin mesh " << e.builtin << std::endl;
+                if (strict) return 0;
+                continue;
+            }
+            geometries.emplace(geometry_key, mesh_id);
+            std::fprintf(stderr, "[player] builtin geometry '%s' created (content=%llu)\n",
+                         e.builtin.c_str(), static_cast<unsigned long long>(mesh_id));
+        } else {
+            const std::uint64_t request = ImportMeshAsync(geometry_key.c_str());
+            if (request == 0) {
+                std::fprintf(stderr, "[player] ImportMeshAsync rejected: %s\n", geometry_key.c_str());
+                if (strict) return 0;
+                continue;
+            }
+            std::uint32_t status = 0;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
             while (std::chrono::steady_clock::now() < deadline) {
                 TickMainThreadJobs();
@@ -1310,22 +1342,27 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                 if (status != 0) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
-            if (status != 1 || mesh_id == 0xFFFFFFFFFFFFFFFFull) { // 1 = Success（编辑器同值）；content id 0 是合法首槽，只认 0xFFFFFFFF 哨兵
-                std::fprintf(stderr, "[player] mesh import failed (status=%u): %s\n",
-                             status, mesh_path.c_str());
+            if (status != 1 || static_cast<std::uint32_t>(mesh_id) == kInvalidEntityId) {
+                std::fprintf(stderr, "[player] mesh import failed (status=%u): %s\n", status, geometry_key.c_str());
+                if (strict) return 0;
                 continue;
             }
+            geometries.emplace(geometry_key, mesh_id);
         }
         // An empty texture list selects the default material. Asset ID zero
         // is valid and must only be passed when an explicit slot resolves to it.
         std::array<std::uint64_t, kMaxTextureSlots> texture_ids{};
         const bool delay_material = scene.visual_budget.materialBatchesPerFrame &&
             std::any_of(std::begin(e.tex_paths), std::end(e.tex_paths), [](const auto& path) { return !path.empty(); });
-        const auto texture_count = delay_material ? 0u : ReadMaterialTextures(e, package_path, texture_cache, texture_ids);
+        bool textures_loaded = true;
+        const auto texture_count = delay_material ? 0u : ReadMaterialTextures(e, package_path, texture_cache,
+            texture_ids, strict ? &textures_loaded : nullptr);
+        if (!textures_loaded) return 0;
         const auto entity = PipelineRegisterMeshEntity(mesh_id, texture_ids.data(), texture_count);
         if (static_cast<std::uint32_t>(entity) == kInvalidEntityId) {
             std::fprintf(stderr, "[player] PipelineRegisterMeshEntity failed: %s\n",
                          e.builtin.empty() ? e.mesh_path.c_str() : e.builtin.c_str());
+            if (strict) return 0;
             continue;
         }
         SetEntityTransform(static_cast<std::uint32_t>(entity), e.pos, e.rot, e.scl);
@@ -1337,18 +1374,20 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     for (auto& e : scene.entities) {
         // 灯光/相机/纯脚本实体走 CreateEntity（带网格的已在上一循环建过）。
         // Pure transforms also own a runtime entity, including hierarchy pivots.
-        if (e.engine_entity != kInvalidEntityId) continue;
-        const std::uint32_t entity = CreateEntity(e.pos[0], e.pos[1], e.pos[2]);
+        const std::uint32_t entity = e.engine_entity == kInvalidEntityId
+            ? CreateEntity(e.pos[0], e.pos[1], e.pos[2]) : e.engine_entity;
         if (entity == kInvalidEntityId) {  // 只认哨兵——slot 0 是合法分配（primal-engine 同约定）
             std::fprintf(stderr, "[player] CreateEntity failed: %s\n", e.name.c_str());
+            if (strict) return 0;
             continue;
         }
         SetEntityTransform(entity, e.pos, e.rot, e.scl);
         e.engine_entity = entity;
         if (e.has_light) {
-            AddEntityLightV2(entity, e.light_type, e.light_intensity, e.light_color,
+            const auto attached = AddEntityLightV2(entity, e.light_type, e.light_intensity, e.light_color,
                            e.light_range, e.light_umbra, e.light_penumbra,
                            e.light_enabled, e.light_cast_shadow, e.light_photometric);
+            if (!attached && strict) return 0;
         }
         if (e.has_camera &&
             (e.camera_is_main || chosen.entity_id == kInvalidEntityId)) {
@@ -1399,34 +1438,40 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     // 与实体在包中的出现顺序解耦）。无名实体不参与名字引用。
     for (const auto& e : scene.entities) {
         if (e.name.empty() || e.engine_entity == kInvalidEntityId) continue;
-        GameplayRegisterNamedEntity(e.engine_entity, e.name.c_str());
+        if (GameplayRegisterNamedEntity(e.engine_entity, e.name.c_str()) != 0 && strict) return 0;
     }
     // v2：脚本挂载（scripting S1）。mesh 实体用注册时的引擎 id，其余用上一
     // 循环回填的 id；坏脚本/缺文件由 ScriptAPI 报 stderr 并返回哨兵，宿主继续。
-    for (auto& e : scene.entities) {
-        if (e.script_path.empty() || e.engine_entity == kInvalidEntityId) continue;
-        const auto lua_path = ResolveAssetPath(e.script_path, package_path);
-        std::vector<const char*> keys, values;
-        keys.reserve(e.script_params.size());
-        values.reserve(e.script_params.size());
-        for (const auto& kv : e.script_params) {
-            keys.push_back(kv.first.c_str());
-            values.push_back(kv.second.c_str());
+    const auto attach_scripts = [&]() {
+        for (auto& e : scene.entities) {
+            if (e.script_path.empty() || e.engine_entity == kInvalidEntityId) continue;
+            const auto lua_path = ResolveAssetPath(e.script_path, package_path);
+            std::vector<const char*> keys, values;
+            keys.reserve(e.script_params.size());
+            values.reserve(e.script_params.size());
+            for (const auto& kv : e.script_params) {
+                keys.push_back(kv.first.c_str());
+                values.push_back(kv.second.c_str());
+            }
+            const std::uint64_t handle = ScriptCreateForEntity(
+                e.engine_entity, lua_path.c_str(),
+                keys.empty() ? nullptr : keys.data(),
+                values.empty() ? nullptr : values.data(),
+                static_cast<std::uint32_t>(keys.size()));
+            if (static_cast<std::uint32_t>(handle) == kInvalidEntityId) {
+                std::fprintf(stderr, "[player] script attach failed: %s (entity '%s')\n",
+                             lua_path.c_str(), e.name.c_str());
+                if (strict) return false;
+                continue;
+            }
+                std::fprintf(stderr, "[player] script attached '%s' → entity '%s' (handle=%llu)\n",
+                             lua_path.c_str(), e.name.c_str(),
+                             static_cast<unsigned long long>(handle));
+            out_script_handles.push_back(handle);
         }
-        const std::uint64_t handle = ScriptCreateForEntity(
-            e.engine_entity, lua_path.c_str(),
-            keys.empty() ? nullptr : keys.data(),
-            values.empty() ? nullptr : values.data(),
-            static_cast<std::uint32_t>(keys.size()));
-        if (handle == 0xFFFFFFFFFFFFFFFFull)
-            std::fprintf(stderr, "[player] script attach failed: %s (entity '%s')\n",
-                         lua_path.c_str(), e.name.c_str());
-        else
-            std::fprintf(stderr, "[player] script attached '%s' → entity '%s' (handle=%llu)\n",
-                         lua_path.c_str(), e.name.c_str(),
-                         static_cast<unsigned long long>(handle));
-        out_script_handles.push_back(handle);
-    }
+        return true;
+    };
+    if (!attach_scripts()) return 0;
 
     // physics S1（2026-10-14）：collider 先挂（RigidBody 依赖 Collider——
     // AddEntityRigidBody 无 Collider 直接拒）。字段序与导出行一一对应；
@@ -1448,8 +1493,10 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         static_assert(sizeof(PlayerPhysicsSettings) == 28, "PhysicsSettingsPod 布局");
         const PlayerPhysicsSettings settings{
             {0.f, -9.81f, 0.f}, 4096u, 0u, 1.f / 60.f, 5u};
-        if (PhysicsInitialize(&settings) == 0)
+        if (PhysicsInitialize(&settings) == 0) {
             std::fprintf(stderr, "[player] PhysicsInitialize failed — physics disabled\n");
+            if (strict) return 0;
+        }
     }
     bool run_physics = hierarchy_has_collider;
     for (auto& e : scene.entities) {
@@ -1458,16 +1505,19 @@ std::uint32_t InjectScene(RuntimeScene& scene,
             const float offset[3] = {0.f, 0.f, 0.f};
             if (AddEntityCollider(e.engine_entity, e.collider_shape,
                                   e.collider_half, offset,
-                                  e.collider_trigger ? 1u : 0u, e.collider_layer) == 0)
+                                  e.collider_trigger ? 1u : 0u, e.collider_layer) == 0) {
                 std::fprintf(stderr, "[player] collider attach failed (entity '%s')\n",
                              e.name.c_str());
+                if (strict) return 0;
+            }
         }
         if (e.has_rigidbody) {
             if (AddEntityRigidBody(e.engine_entity, e.rb_mode, e.rb_mass,
-                                   e.rb_restitution, e.rb_friction, e.rb_velocity) == 0)
+                                   e.rb_restitution, e.rb_friction, e.rb_velocity) == 0) {
                 std::fprintf(stderr, "[player] rigidbody attach failed (entity '%s')\n",
                              e.name.c_str());
-            else
+                if (strict) return 0;
+            } else
                 run_physics = true;
         }
     }
@@ -1542,6 +1592,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
             nav_idx.data(), static_cast<std::uint32_t>(nav_idx.size()), profile);
         std::fprintf(stderr, "[player] navigation baked from %zu tris, err=%u "
                              "(scene has nav agents)\n", nav_idx.size() / 3, nav_err);
+        if (strict && nav_err) return 0;
     }
 
     // pfx：惰性 Ensure + 从资产建发射器 + 创建时定位（逐帧跟随是后续阶段）
@@ -1550,8 +1601,10 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         bool any_pfx = false;
         for (const auto& e : scene.entities) any_pfx = any_pfx || !e.pfx_path.empty();
         if (any_pfx) {
-            if (PfxSystemEnsure() == 0)
+            if (PfxSystemEnsure() == 0) {
                 std::fprintf(stderr, "[player] PfxSystemEnsure failed — pfx disabled\n");
+                if (strict) return 0;
+            }
             for (const auto& e : scene.entities) {
                 if (e.pfx_path.empty() || e.engine_entity == 0xFFFFFFFFu) continue;
                 const auto abs = ResolveAssetPath(e.pfx_path, package_path);
@@ -1559,6 +1612,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                 if (emitter == 0) {
                     std::fprintf(stderr, "[player] pfx emitter create failed (entity '%s', %s)\n",
                                  e.name.c_str(), abs.c_str());
+                    if (strict) return 0;
                     continue;
                 }
                 if (e.transform_parent.empty()) {
@@ -1585,10 +1639,11 @@ std::uint32_t InjectScene(RuntimeScene& scene,
             world_position[0], world_position[1], world_position[2],
             e.char_radius, e.char_height, e.char_speed, e.char_mass, 0.f,
         };
-        if (PhysicsCharacterCreateEntity(e.engine_entity, params) == 0)
+        if (PhysicsCharacterCreateEntity(e.engine_entity, params) == 0) {
             std::fprintf(stderr, "[player] character create failed (entity '%s')\n",
                          e.name.c_str());
-        else {
+            if (strict) return 0;
+        } else {
             run_physics = true;
             std::fprintf(stderr, "[player] character created (entity '%s', speed %.1f)\n",
                          e.name.c_str(), e.char_speed);
@@ -1597,11 +1652,12 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     if (run_physics) {
         const auto running = PhysicsSetRunning(1);
         std::fprintf(stderr, "[player] physics running=%u\n", running);
+        if (!running && strict) return 0;
     }
 
     // physics S2：关节注入（实体对按名解析引擎实体；物化 body 表驱动）
     g_scene_joints.clear();
-    for (const auto& jr : scene.joints) {
+    for (auto& jr : scene.joints) {
         const RuntimeEntity* ea = nullptr;
         const RuntimeEntity* eb = nullptr;
         for (const auto& e : scene.entities) {
@@ -1611,6 +1667,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         if (!ea || !eb || ea->engine_entity == 0xFFFFFFFFu || eb->engine_entity == 0xFFFFFFFFu) {
             std::fprintf(stderr, "[player] joint '%s'-'%s' target not found — skipped\n",
                          jr.entity_a.c_str(), jr.entity_b.c_str());
+            if (strict) return 0;
             continue;
         }
         // PhysicsAPI 契约字段序：[anchor_xyz, axis_xyz, limits, motor, speed, torque]
@@ -1624,6 +1681,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         if (jid == 0) {
             std::fprintf(stderr, "[player] joint '%s'-'%s' create failed\n",
                          jr.entity_a.c_str(), jr.entity_b.c_str());
+            if (strict) return 0;
             continue;
         }
         g_scene_joints.push_back({ jid, jr.entity_a + "-" + jr.entity_b });
@@ -1655,30 +1713,36 @@ std::uint32_t InjectScene(RuntimeScene& scene,
             for (const auto& g : e.sm_guards) {
                 if (ok && GameplayMachineAddGuard(g.first, &g.second) != 0) { ok = false; fail("add_guard"); }
             }
-            if (ok && GameplayMachineEnd() != 0) fail("end");
+            if (ok && GameplayMachineEnd() != 0) { fail("end"); ok = false; }
+            if (!ok && strict) return 0;
         }
         for (const auto& t : e.sm_triggers) {
             if (GameplayTriggerAdd(e.engine_entity, &t.first,
                                    t.second.first.c_str(), t.second.second) != 0) {
                 std::fprintf(stderr, "[player] gameplay trigger add failed (entity '%s'): %s\n",
                              e.name.c_str(), GameplayLastError());
+                if (strict) return 0;
             }
         }
         for (const auto& k : e.sm_tasks) {
             if (GameplayTaskBegin(e.engine_entity, k.id.c_str()) != 0) {
                 std::fprintf(stderr, "[player] gameplay task begin failed (entity '%s'): %s\n",
                              e.name.c_str(), GameplayLastError());
+                if (strict) return 0;
                 continue;
             }
             for (const auto& c : k.conds) {
                 if (GameplayTaskAddCondition(c.kind, &c.pred) != 0) {
                     std::fprintf(stderr, "[player] gameplay task cond failed (entity '%s'): %s\n",
                                  e.name.c_str(), GameplayLastError());
+                    if (strict) return 0;
                 }
             }
-            if (GameplayTaskEnd() != 0)
+            if (GameplayTaskEnd() != 0) {
                 std::fprintf(stderr, "[player] gameplay task end failed (entity '%s'): %s\n",
                              e.name.c_str(), GameplayLastError());
+                if (strict) return 0;
+            }
         }
     }
 
@@ -1688,10 +1752,11 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     for (const auto& t : scene.sequence.props) {
         const RuntimeEntity* found = nullptr;
         for (const auto& e : scene.entities)
-            if (e.name == t.entity_name) { found = &e; break; }
+            if (e.name == t.entity_name || (!e.identity.empty() && t.entity_name == "@" + e.identity)) { found = &e; break; }
         if (!found || found->engine_entity == 0xFFFFFFFFu) {
             std::fprintf(stderr, "[player] seq prop track target '%s' not found — skipped\n",
                          t.entity_name.c_str());
+            if (strict) return 0;
             g_seq_prop_entity.push_back(0xFFFFFFFFu);
             continue;
         }
@@ -1702,10 +1767,11 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     for (const auto& t : scene.sequence.positions) {
         const RuntimeEntity* found = nullptr;
         for (const auto& e : scene.entities)
-            if (e.name == t.entity_name) { found = &e; break; }
+            if (e.name == t.entity_name || (!e.identity.empty() && t.entity_name == "@" + e.identity)) { found = &e; break; }
         if (!found || found->engine_entity == 0xFFFFFFFFu) {
             std::fprintf(stderr, "[player] seq pos track target '%s' not found — skipped\n",
                          t.entity_name.c_str());
+            if (strict) return 0;
             g_seq_pos_entity.push_back(0xFFFFFFFFu);
             continue;
         }
@@ -1715,6 +1781,16 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     out_camera = chosen;
     return 1;
 }
+
+static void ReleaseSceneGeometry(RuntimeScene& scene)
+{
+    for (const auto& [key, content] : scene.geometry_assets)
+        if (static_cast<std::uint32_t>(content) != kInvalidEntityId) PlayerReleaseMeshAsset(content);
+    scene.geometry_assets.clear();
+}
+
+
+#include "WorldPlayback.inl"
 
 // --- Run 录制（Part B，Docs/2026-09-05 规划）：渲染帧与捕获帧 1:1 ---
 // 主循环每帧 PipelineRenderFrame 之后对离屏 RT 调 SaveRenderTargetAsPng，
@@ -1866,7 +1942,8 @@ extern "C" int player_main(int argc, char** argv)
                     host, window, window, window, audio);
         return 0;
     }
-    std::string scene_path;
+    std::string scene_path, world_path, save_directory, load_slot;
+    bool previous_revision=false;
     std::string fluid_case_path;
     float fluid_view_yaw_offset = 0.0f;
     std::optional<float> fluid_view_elevation;
@@ -1908,6 +1985,12 @@ extern "C" int player_main(int argc, char** argv)
             incompatible_headless_option = argv[i];
         const auto next = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : nullptr; };
         if (std::strcmp(argv[i], "--scene") == 0 && next()) scene_path = argv[i];
+        else if (option_name == "--world" && next()) world_path = argv[i];
+        else if (option_name == "--save-dir" && next()) save_directory = argv[i];
+        else if ((option_name == "--load-slot" || option_name == "--load-previous") && next()) {
+            load_slot=argv[i];
+            previous_revision=option_name=="--load-previous";
+        }
         else if (std::strcmp(argv[i], "--width") == 0 && next()) width = static_cast<std::uint32_t>(std::atoi(argv[i]));
         else if (std::strcmp(argv[i], "--height") == 0 && next()) height = static_cast<std::uint32_t>(std::atoi(argv[i]));
         else if (std::strcmp(argv[i], "--headless") == 0) headless = true;
@@ -1985,11 +2068,12 @@ extern "C" int player_main(int argc, char** argv)
             std::fprintf(stderr, "                   [--fluid-rates-file <workbench live smoke and water rates file>]\n");
             std::fprintf(stderr, "                   [--fluid-view-degrees <preview azimuth offset>] [--fluid-elevation-degrees <angle in [0,90)>]\n");
             std::fprintf(stderr, "       PrimalPlayer --headless --scene <pkg> --logic-steps N [--trace-out <file.csv>]\n");
+            std::fprintf(stderr, "       PrimalPlayer --world <project.primalworld> [--save-dir <directory>] [--load-slot <slot> | --load-previous <slot>] [--headless --logic-steps N]\n");
             std::fprintf(stderr, "       PrimalPlayer --capabilities\n");
             return 2;
         }
     }
-    if (headless && (!logic_limit || scene_path.empty() || !incompatible_headless_option.empty())) {
+    if (headless && (!logic_limit || (scene_path.empty() && world_path.empty()) || !incompatible_headless_option.empty())) {
         std::fprintf(stderr, "[player] --headless requires --scene and positive --logic-steps");
         if (!incompatible_headless_option.empty())
             std::fprintf(stderr, " and cannot use %s", incompatible_headless_option.c_str());
@@ -2041,10 +2125,35 @@ extern "C" int player_main(int argc, char** argv)
         arg.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
         return true;
     };
-    if (!resolvePath(scene_path, true) || !resolvePath(fluid_case_path, true) ||
+    if (!resolvePath(world_path,true) || !resolvePath(save_directory,false) || !resolvePath(scene_path, true) || !resolvePath(fluid_case_path, true) ||
         !resolvePath(input_bindings_path, true) || !resolvePath(trace_out_path, false) ||
         !resolvePath(record.directory, false) || !resolvePath(record.metrics_path, false)) {
         std::fprintf(stderr, "[player] cannot resolve argument paths from the working directory\n");
+        return 2;
+    }
+    WorldPlayback worldPlayer;
+    const bool hasWorld = !world_path.empty();
+    std::string worldError;
+    if (hasWorld) {
+        if (!scene_path.empty() || !fluid_case_path.empty() || !worldPlayer.package.read(world_path,worldError)) {
+            PRIMAL_LOG_STREAM(Error,"World") << "invalid world launch " << worldError << std::endl;
+            return 2;
+        }
+        auto& session=worldPlayer.session;
+        session.project=worldPlayer.package.project;
+        session.active=worldPlayer.package.entry;
+        worldPlayer.slotDirectory=save_directory.empty() ? world::saveDirectory(session.project) : std::filesystem::path(save_directory);
+        if (worldPlayer.slotDirectory.empty() || (!load_slot.empty() &&
+            (!world::safeKey(load_slot) || !worldPlayer.load(load_slot,session,worldError,previous_revision)))) {
+            PRIMAL_LOG_STREAM(Error,"World") << "invalid save directory or slot " << worldError << std::endl;
+            return 2;
+        }
+        if (!load_slot.empty() && !worldPlayer.validateSuspended(session,worldError)) {
+            PRIMAL_LOG_STREAM(Error,"World") << worldError << std::endl; return 2;
+        }
+        scene_path=worldPlayer.package.scenes.at(session.active);
+    } else if (!load_slot.empty() || !save_directory.empty()) {
+        PRIMAL_LOG_STREAM(Error,"World") << "save options require --world" << std::endl;
         return 2;
     }
     if ((scene_path.empty() && fluid_case_path.empty()) || width == 0 || height == 0) {
@@ -2071,7 +2180,13 @@ extern "C" int player_main(int argc, char** argv)
     }
 
     RuntimeScene scene;
-    if (!scene_path.empty()) {
+    const world::Snapshot* initialSnapshot = load_slot.empty() ? nullptr : &worldPlayer.session.scenes.at(worldPlayer.session.active);
+    if (hasWorld) {
+        if (!worldPlayer.prepare(worldPlayer.session.active,initialSnapshot,scene,worldError)) {
+            PRIMAL_LOG_STREAM(Error,"World") << worldError << std::endl;
+            return 2;
+        }
+    } else if (!scene_path.empty()) {
         if (!LoadRuntimeScene(scene_path, scene)) return 2;
     } else {
         scene.scene_name = "Native Fluid";
@@ -2181,6 +2296,7 @@ extern "C" int player_main(int argc, char** argv)
         }
         FluidSessionStop();
         DestroyStandardRenderPipeline();  // WaitIdle and release all borrowing descriptors first.
+        ReleaseSceneGeometry(scene);
         std::size_t owned = 0, released = 0;
         for (const auto& entry : texture_cache) {
             if (static_cast<std::uint32_t>(entry.second) == kInvalidEntityId) continue;
@@ -2198,7 +2314,28 @@ extern "C" int player_main(int argc, char** argv)
         PlayerWindowDestroy();
 #endif
     };
-    if (InjectScene(scene, scene_path, texture_cache, camera, mesh_entities, script_handles, headless) == 0 ||
+    using WorldCallback = std::function<int(const char*,const char*,const float*,char*,unsigned)>;
+    WorldCallback callback=[&](const char* op,const char* key,const float* position,char* result,unsigned capacity) {
+        std::string message;
+        const bool ok=worldPlayer.request(scene,op,key,position,message);
+        if (capacity) std::snprintf(result,capacity,"%s",message.c_str());
+        return ok ? 1 : 0;
+    };
+    struct ClearWorldCallback {
+        bool active;
+        ~ClearWorldCallback() { if (active) WorldSetScriptHost(nullptr,nullptr); }
+    } clearWorldCallback{hasWorld};
+    if (hasWorld) WorldSetScriptHost([](void* ctx,const char* op,const char* key,const float* pos,char* result,unsigned cap) {
+        return (*static_cast<WorldCallback*>(ctx))(op,key,pos,result,cap);
+    },&callback);
+    auto injectWorldScene = [&](const world::Snapshot* saved) {
+        WorldSetRestoringScripts(saved!=nullptr);
+        const auto ok=InjectScene(scene,scene_path,texture_cache,camera,mesh_entities,script_handles,headless,hasWorld);
+        WorldSetRestoringScripts(0);
+        if (!ok) { worldError="scene injection failed"; return false; }
+        return !saved || worldPlayer.restore(scene,*saved,worldError);
+    };
+    if (!injectWorldScene(initialSnapshot) ||
         (!headless && camera.entity_id == kInvalidEntityId)) {
         std::fprintf(stderr, "[player] scene injection failed\n");
         shutdown_scene();
@@ -2260,7 +2397,7 @@ extern "C" int player_main(int argc, char** argv)
     }
 #endif
     // 相机 slot：对选中的相机实体调一次 CreateCamera（fov 契约 degrees/180）。
-    const std::uint32_t camera_id =
+    std::uint32_t camera_id =
         headless ? kInvalidEntityId : ::CreateCamera(camera.entity_id, camera.fov_deg / 180.f,
                        static_cast<float>(width) / static_cast<float>(height),
                        camera.near_z, camera.far_z);
@@ -2271,6 +2408,9 @@ extern "C" int player_main(int argc, char** argv)
 
     // audio S2：场景混音行注册（master/分组——未列出的分组 play 时会被拒，
     // 配置拼错要暴露；S2 场景级就是事实源）
+    bool uses_scene_hierarchy=false;
+    const auto startSceneAudio = [&] {
+    if (hasWorld) AudioResetMixer();
     if (!scene.audio_mix.empty()) {
         float master = -1.f;
         // master 行：group 名 "master" 保留
@@ -2284,14 +2424,15 @@ extern "C" int player_main(int argc, char** argv)
     // audio S2：宿主播放回调（Lua audio.play → AudioPlay → 此处 → 平台）。
     // 路径走包内相对解析（与 script/audio 行同源）；分组混音在引擎侧完成。
     g_audio_scene_path = scene_path;
-    const bool uses_scene_hierarchy = std::any_of(scene.entities.begin(), scene.entities.end(),
+    uses_scene_hierarchy = std::any_of(scene.entities.begin(), scene.entities.end(),
         [](const RuntimeEntity& e) { return !e.transform_parent.empty(); });
     AudioSetHostPlay(headless ? nullptr : reinterpret_cast<void*>(&PlayerHostAudioPlay));
 
     // audio S1（2026-10-14）：autoplay 音源注入后即播。解码层先过 WAV 头解析
     // （确定性元信息 + 坏文件早失败）；播放交平台（macOS AVAudioPlayer），
     // 无窗口平台只解码不发声（E2E/CI 路径仍可断言元信息）。
-    for (const auto& e : scene.entities) {
+    for (auto& e : scene.entities) {
+
         if (headless || e.audio_path.empty() || !e.audio_autoplay) continue;
         const auto audio_abs = ResolveAssetPath(e.audio_path, scene_path);
         PlayerWavInfo info{};
@@ -2342,6 +2483,8 @@ extern "C" int player_main(int argc, char** argv)
                          playing ? "playing" : "failed",
                          audio_abs.c_str(), e.audio_volume, e.audio_loop ? 1 : 0);
     }
+    };
+    startSceneAudio();
 
     std::uint64_t target = headless ? 0 : CreateRenderTarget(width, height, kRtFormatRgba16F);
     if (!headless && target == 0) { std::fprintf(stderr, "[player] CreateRenderTarget failed\n"); return 3; }
@@ -2483,7 +2626,8 @@ extern "C" int player_main(int argc, char** argv)
         }
     }
 
-    int previous_seq_frame = -1;
+    int previous_seq_frame = initialSnapshot ? initialSnapshot->sequenceFrame : -1;
+    worldPlayer.localStep=initialSnapshot ? initialSnapshot->steps : 0;
 #if defined(PRIMAL_IOS)
     const char* capture_env = std::getenv("PRIMAL_IOS_CAPTURE_FRAME");
     const long capture_frame = capture_env ? std::atol(capture_env) : 0;
@@ -2496,7 +2640,7 @@ extern "C" int player_main(int argc, char** argv)
 
     using Clock = std::chrono::steady_clock;
     using Nanoseconds = std::chrono::nanoseconds;
-    const bool measureVisualWork = !headless && scene.visual_budget.targetWorkUs;
+    bool measureVisualWork = !headless && scene.visual_budget.targetWorkUs;
     const auto budgetStamp = [&] { return measureVisualWork ? Clock::now() : Clock::time_point{}; };
     const auto micros = [](Clock::duration duration) {
         return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
@@ -2513,7 +2657,7 @@ extern "C" int player_main(int argc, char** argv)
     PlayerDrawableTimeout drawable_timeout;
     std::uint64_t committed_steps = 0;
 #if defined(PRIMAL_PLAYER_WINDOW)
-    const bool has_content_ui = windowed && !scene.ui_catalog.empty();
+    bool has_content_ui = windowed && !scene.ui_catalog.empty();
     if (has_content_ui && !PlayerContentUIOpen(host_view, ResolveAssetPath(scene.ui_catalog,scene_path).c_str())) {
         std::fprintf(stderr, "[player] invalid or missing UI catalog: %s\n", scene.ui_catalog.c_str());
         run_failed = true;
@@ -2528,7 +2672,39 @@ extern "C" int player_main(int argc, char** argv)
     std::uint64_t observed_activity = 0;
 #endif
     const auto render_period = render_hz ? Nanoseconds(1'000'000'000 / render_hz) : Nanoseconds::zero();
+    const auto worldStatus = [&](const std::string& message) {
+        PRIMAL_LOG_STREAM(Info,"World") << message << std::endl;
+#if defined(PRIMAL_PLAYER_WINDOW) && !TARGET_OS_IPHONE
+        if (windowed) PlayerWorldMenuStatus(message.c_str());
+#endif
+    };
+#if defined(PRIMAL_PLAYER_WINDOW) && !TARGET_OS_IPHONE
+    if (windowed && hasWorld) {
+        std::vector<std::string> labels;
+        std::vector<const char*> ids,names;
+        for (const auto& [id,file] : worldPlayer.package.scenes) {
+            std::ifstream input(file);
+            std::string line,name=id;
+            while (std::getline(input,line)) {
+                std::istringstream row(line); std::string kind;
+                if (row>>kind && kind=="scene" && row>>std::quoted(name)) break;
+            }
+            ids.push_back(id.c_str()); labels.push_back(std::move(name));
+        }
+        for (const auto& name : labels) names.push_back(name.c_str());
+        PlayerWorldMenuInstall(ids.data(),names.data(),static_cast<unsigned>(ids.size()),
+            [](void* ctx,const char* op,const char* key) {
+                char message[512]{};
+                if (!(*static_cast<WorldCallback*>(ctx))(op,key,nullptr,message,sizeof message)) PlayerWorldMenuStatus(message);
+            },&callback);
+    }
+#endif
+    #include "WorldCommands.inl"
     while (!run_failed) {
+        if (hasWorld && worldPlayer.saveReady()) {
+            if (!worldPlayer.waitSave(worldError)) { worldPlayer.lastError=worldError; worldStatus(worldError); }
+            else worldStatus(scene.scene_name+" — saved "+worldPlayer.lastSavedSlot);
+        }
         if (render_hz) {
             next_presentation += render_period;
             const auto now = Clock::now();
@@ -2602,11 +2778,16 @@ extern "C" int player_main(int argc, char** argv)
                 run_failed = true;
                 break;
             }
-            ApplySequenceStep(scene, committed_steps, previous_seq_frame);
+            ApplySequenceStep(scene, hasWorld ? worldPlayer.localStep : committed_steps, previous_seq_frame);
             ++committed_steps;
 #if defined(PRIMAL_PLAYER_WINDOW)
-            if (has_content_ui) PlayerContentUIStep(committed_steps);
+            if (has_content_ui) PlayerContentUIStep(hasWorld ? worldPlayer.localStep+1 : committed_steps);
 #endif
+            if (hasWorld) {
+                ++worldPlayer.localStep;
+                ++worldPlayer.session.step;
+                if (commitWorldRequests()) break;
+            }
             if (fluid_trace.is_open()) {
                 FluidClockSample sample{};
                 if (!FluidSessionReadClockSample(&sample)) {
@@ -2940,6 +3121,12 @@ extern "C" int player_main(int argc, char** argv)
         }
     }
 
+    if (hasWorld && !worldPlayer.waitSave(worldError)) {
+        PRIMAL_LOG_STREAM(Error,"World") << worldError << std::endl; run_failed=true;
+    }
+#if defined(PRIMAL_PLAYER_WINDOW) && !TARGET_OS_IPHONE
+    if (windowed && hasWorld) PlayerWorldMenuClose();
+#endif
     if (slowestFrame.frame) {
         const auto totalUs = micros(slowestFrame.total);
         const auto hostUs = totalUs - slowestFrame.logicUs - slowestFrame.materialUs - slowestFrame.renderUs;

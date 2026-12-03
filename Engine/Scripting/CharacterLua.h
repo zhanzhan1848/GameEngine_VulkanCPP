@@ -7,6 +7,8 @@
 //   character.state() → string               "moving"/"stuck"/"grounded"/"air"/"idle"
 // 与 InputLua/NavLua/AudioLua 同构（函数指针桥，EngineDLL ScriptAPI 注入实现）。
 
+#include "Common/PrimitiveTypes.h"
+
 extern "C" {
 #include "lua.h"
 #include "lauxlib.h"
@@ -25,7 +27,7 @@ inline character_api_bridge g_character_bridge{};
 inline unsigned long long lua_current_entity(lua_State* L)
 {
     lua_getglobal(L, "entity_id");
-    const unsigned long long e = (unsigned long long)lua_tonumber(L, -1);
+    const auto e = lua_type(L, -1) == LUA_TNUMBER ? (u64)lua_tonumber(L, -1) : u64_invalid_id;
     lua_pop(L, 1);
     return e;
 }
@@ -35,7 +37,7 @@ inline int lua_character_move(lua_State* L)
     const float x = (float)luaL_checknumber(L, 1);
     const float z = (float)luaL_checknumber(L, 2);
     const auto entity = lua_current_entity(L);
-    if (entity == 0 || !g_character_bridge.move)
+    if (entity == u64_invalid_id || !g_character_bridge.move)
     {
         lua_pushboolean(L, 0);
         return 1;
@@ -47,7 +49,7 @@ inline int lua_character_move(lua_State* L)
 inline int lua_character_stop(lua_State* L)
 {
     const auto entity = lua_current_entity(L);
-    if (entity == 0 || !g_character_bridge.move)
+    if (entity == u64_invalid_id || !g_character_bridge.move)
     {
         lua_pushboolean(L, 0);
         return 1;
@@ -60,7 +62,7 @@ inline int lua_character_state(lua_State* L)
 {
     const auto entity = lua_current_entity(L);
     float st[8] = { 0 };
-    if (entity == 0 || !g_character_bridge.state || !g_character_bridge.state(entity, st))
+    if (entity == u64_invalid_id || !g_character_bridge.state || !g_character_bridge.state(entity, st))
     {
         lua_pushstring(L, "none");
         return 1;

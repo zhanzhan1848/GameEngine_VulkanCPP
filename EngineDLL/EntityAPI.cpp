@@ -258,6 +258,19 @@ EDITOR_INTERFACE void SetEntityTransform(id::id_type id, const f32* position, co
 	write_entity_transform(id,position,rotation,scale,false);
 }
 
+EDITOR_INTERFACE u32 GetEntityLocalTransform(id::id_type id, f32* values)
+{
+	const game_entity::entity_id eid{id};
+	if (!values || !game_entity::entity_exists(eid)) return 0;
+	math::v3 position, scale;
+	math::v4 rotation;
+	if (!transform::read_local_trs(transform::component{transform::transform_id{id}},position,rotation,scale)) return 0;
+	values[0]=position.x; values[1]=position.y; values[2]=position.z;
+	quat_to_euler(rotation,values+3);
+	values[6]=scale.x; values[7]=scale.y; values[8]=scale.z;
+	return 1;
+}
+
 EDITOR_INTERFACE void SetEntityLocalTransform(id::id_type id, const f32* position, const f32* rotation, const f32* scale)
 {
 	const game_entity::entity_id eid{id};

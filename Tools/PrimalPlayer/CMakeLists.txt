@@ -98,3 +98,11 @@ if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND BUILD_TESTING)
     target_link_libraries(TestPlayerWindow PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework AVFoundation")
     add_test(NAME PlayerWindowLifecycleAndContent COMMAND TestPlayerWindow "${CMAKE_SOURCE_DIR}/Testing/PlayerFoundations/player-ui.json")
 endif()
+
+if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME PlayerWorldSession COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/Testing/WorldSession/static_world.py" $<TARGET_FILE:PrimalPlayer>)
+    endif()
+endif()
