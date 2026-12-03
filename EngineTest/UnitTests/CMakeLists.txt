@@ -4908,6 +4908,12 @@ foreach(domain IN LISTS fluid_tests)
     add_executable(TestFluid${domain} Fluid/Test${domain}.cpp)
     target_include_directories(TestFluid${domain} PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
     target_link_libraries(TestFluid${domain} PRIVATE Engine)
+    # These tests send NaN and infinity through the public solver interfaces.
+    if(MSVC)
+        target_compile_options(TestFluid${domain} PRIVATE /fp:precise)
+    else()
+        target_compile_options(TestFluid${domain} PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
     add_test(NAME UnitFluid${domain} COMMAND TestFluid${domain})
 endforeach()
 
