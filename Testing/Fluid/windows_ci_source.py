@@ -96,19 +96,17 @@ def checkout(archive, name, sha, repo, temp):
 
 
 def restore(source, output, sha):
-    if output.exists():
-        raise ValueError(f"Restore destination must be new: {output}")
-    output.parent.mkdir(parents=True, exist_ok=True)
+    # This directory is unique to the workflow run and attempt. Publish its path
+    # only after verification; moving a checked-out Git tree can fail on Windows.
+    output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp, zipfile.ZipFile(source) as archive:
         temp = Path(tmp)
-        root = temp / "src"
-        checkout(archive, "root", sha, root, temp)
+        checkout(archive, "root", sha, output, temp)
         revisions = json.loads(archive.read("revisions.json"))
         for name in DEPS:
             actual = revisions[name]
-            verify_dep(root, sha, name, actual)
-            checkout(archive, name, actual, root / "third_party" / name, temp)
-        root.rename(output)
+            verify_dep(output, sha, name, actual)
+            checkout(archive, name, actual, output / "third_party" / name, temp)
     print(f"Restored {sha} at {output}")
 
 
