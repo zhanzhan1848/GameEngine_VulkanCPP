@@ -6,8 +6,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 VK = ROOT / 'Engine/Graphics/Vulkan/shaders'
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(VK / 'Nanite'))
-from build_world_surface import surface_fragment
+from build_world_surface import surface_fragment, masked_shadow
 
 
 def player_fragment():
@@ -42,11 +43,16 @@ def main():
     out = args.destination
     for folder in ('Nanite', 'Forward', 'Lumen'):
         (out / folder).mkdir(parents=True, exist_ok=True)
+    equirect = ROOT / 'Engine/Graphics/Dawn/shaders/IBL_EquirectangularToCube.wgsl'
+    subprocess.run([args.naga, equirect, out / 'IBL_EquirectangularToCube.spv'], check=True)
     wgsl = out / 'Nanite/GPUDrivenDrawWorld.frag.wgsl'
     base = player_fragment()
     wgsl.write_text(base)
     surface = out / 'Nanite/GPUDrivenDrawWorldSurface.frag.wgsl'
     surface.write_text(surface_fragment(base))
+    masked = out / 'Nanite/ShadowDepthMasked.wgsl'
+    masked.write_text(masked_shadow((ROOT / 'Engine/Graphics/Dawn/shaders/Nanite/ShadowDepth.wgsl').read_text()))
+    subprocess.run([args.naga, masked, out / 'Nanite/ShadowDepthMasked.spv'], check=True)
     card = VK / 'Nanite/CardCapture.frag'
     subprocess.run([args.glslang, '--quiet', '-V', '-DPRIMAL_SURFACE_MATERIAL=1', card, '-o',
                     out / 'Nanite/CardCapture_surface.frag.spv'], check=True)

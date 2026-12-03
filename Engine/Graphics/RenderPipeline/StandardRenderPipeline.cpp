@@ -163,7 +163,7 @@ u32 StandardRenderPipeline::SelectWorldSun(math::v3& direction) const {
     if (!world_shadow_pages_ || !scene_snapshot_ || scene_snapshot_->NeedsFullRebuild()) return chosen;
     auto& draw = nanite::GPUDrivenDrawPipeline::Get();
     draw.UpdateGeometryData(*scene_snapshot_);
-    if (draw.HasWorldMaskedMaterials() || !draw.CanSupplyShadowDepth(scene_snapshot_->GetClusterRefCount())) return chosen;
+    if (!draw.CanSupplyShadowDepth(scene_snapshot_->GetClusterRefCount())) return chosen;
     for (u32 i=0; i<world_light_records_.size(); ++i) {
         const auto& light = world_light_records_[i];
         const auto d = math::v3{light.direction_outer.x, light.direction_outer.y, light.direction_outer.z};
@@ -273,7 +273,7 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
         frame.surface_emission_rg=graph.ImportResource("WorldSurfaceEmission",frame.surface_emission);
     else frame.surface_emission=black_texture_;
     WorldShadowPages pages;
-    if (world_shadow_pages_ && geometryReady && !surfaceDraw.HasWorldMaskedMaterials())
+    if (world_shadow_pages_ && geometryReady)
         pages = world_shadow_atlas_.AddPass(graph, nanite::GPUDrivenDrawPipeline::Get(), *scene_snapshot_,
                                             world_light_records_, index, world_shadow_pages_);
     frame.shadow_atlas_rg = pages.depth_rg;

@@ -122,6 +122,10 @@ freshness_candidates_for_spv() {
         BlurPassRG32F.spv)
             printf '%s\n' "$ENGINE_DAWN_DIR/BlurPass.wgsl"
             ;;
+        Nanite/ShadowDepthMasked.spv)
+            printf '%s\n' "$ENGINE_DAWN_DIR/Nanite/ShadowDepth.wgsl" "$DEST_DIR/Nanite/WorldSurfaceMaterial.wgsl" "$DEST_DIR/Nanite/build_world_surface.py"
+            return
+            ;;
         Nanite/GPUDrivenDrawSurface.spv)
             printf '%s\n' "$DEST_DIR/Nanite/GPUDrivenDraw.wgsl" "$DEST_DIR/Nanite/WorldSurfaceMaterial.wgsl"
             ;;
