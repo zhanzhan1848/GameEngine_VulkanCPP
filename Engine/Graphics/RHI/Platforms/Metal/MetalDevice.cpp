@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <TargetConditionals.h>
+#include "../NativeGpuAdapterKind.h"
 #include <dispatch/dispatch.h>
 #include "Engine/Common/CoreLogStream.h"
 
@@ -285,9 +286,11 @@ void MetalDevice::presentImpl() {
 }
 
 void MetalDevice::queryDeviceInfo(DeviceInfo& info) {
+    info.adapterKind = AdapterKind::Unknown;
     if (!mtlDevice_) return;
     
     info.platform = RHIPlatform::Metal;
+    info.adapterKind = NativeGpuAdapterKind();
     
     NS::String* name = mtlDevice_->name();
     if (name) {

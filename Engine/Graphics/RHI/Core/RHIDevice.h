@@ -39,6 +39,8 @@ struct DeviceDesc {
                   enableValidation(false), adapterIndex(0), maxFramesInFlight(3) {}
 };
 
+enum class AdapterKind : u8 { Unknown, Hardware, Software, Virtual };
+
 /**
  * @brief RHI设备信息
  * @details 包含设备的硬件信息和能力
@@ -62,6 +64,7 @@ struct DeviceInfo {
     bool supportsVariableRateShading;   ///< 是否支持可变速率着色
     bool supportsASTC;                  ///< 是否支持 ASTC 纹理采样(VT tile 格式,Apple/移动平台)
     bool supportsShaderSignedZeroInfNanPreserveFloat32; ///< Compute f32 float-controls 精确模式
+    AdapterKind adapterKind{AdapterKind::Unknown};
     
     DeviceInfo() : platform(RHIPlatform::Unknown), deviceName{0}, driverVersion{0},
                   dedicatedVideoMemory(0), sharedSystemMemory(0),

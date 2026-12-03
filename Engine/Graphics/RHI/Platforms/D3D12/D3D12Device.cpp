@@ -781,9 +781,15 @@ void D3D12Device::presentImpl() {
 
 void D3D12Device::queryDeviceInfo(DeviceInfo& info) {
     info.platform = RHIPlatform::D3D12;
+    info.adapterKind = warp_ ? AdapterKind::Software : AdapterKind::Unknown;
     if (adapter_) {
         DXGI_ADAPTER_DESC3 desc3{};
         if (SUCCEEDED(adapter_->GetDesc3(&desc3))) {
+            if (warp_ || (desc3.Flags & DXGI_ADAPTER_FLAG3_SOFTWARE)) {
+                info.adapterKind = AdapterKind::Software;
+            } else if (!(desc3.Flags & DXGI_ADAPTER_FLAG3_REMOTE)) {
+                info.adapterKind = AdapterKind::Hardware;
+            }
             // WCHAR -> char（设备名 ASCII 化；非 ASCII 截断为 '?'，诊断用途足够）
             for (u32 i = 0; i < 255 && desc3.Description[i]; ++i) {
                 info.deviceName[i] = static_cast<char>(

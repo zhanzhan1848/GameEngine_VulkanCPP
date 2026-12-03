@@ -4,6 +4,7 @@
 #if defined(ENABLE_WEBGPU) && ENABLE_WEBGPU
 
 #include "Engine/Common/CoreDiag.h"
+#include "../NativeGpuAdapterKind.h"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -470,12 +471,24 @@ void DawnDevice::presentImpl() {
 
 void DawnDevice::queryDeviceInfo(DeviceInfo& info) {
     info.platform = RHIPlatform::Dawn;
+    info.adapterKind = AdapterKind::Unknown;
 
     // Query adapter info for device name
     if (wgpuAdapter_) {
         WGPUAdapterInfo adapterInfo{};
         adapterInfo.nextInChain = nullptr;
         if (wgpuAdapterGetInfo(wgpuAdapter_, &adapterInfo) == WGPUStatus_Success) {
+            switch (adapterInfo.adapterType) {
+            case WGPUAdapterType_DiscreteGPU:
+            case WGPUAdapterType_IntegratedGPU:
+                info.adapterKind = NativeGpuAdapterKind();
+                break;
+            case WGPUAdapterType_CPU:
+                info.adapterKind = AdapterKind::Software;
+                break;
+            default:
+                break;
+            }
             // Build device name from adapter info
             std::string name;
             if (adapterInfo.vendor.data) {

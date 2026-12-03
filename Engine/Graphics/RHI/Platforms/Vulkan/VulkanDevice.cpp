@@ -11,6 +11,7 @@
 
 #include "Engine/Common/CommonHeaders.h"
 #include "Engine/Common/CoreDiag.h"
+#include "../NativeGpuAdapterKind.h"
 #include "Engine/Graphics/Utilities/CPUStallAudit.h"
 
 #include "Graphics/RHI/Core/RHICommand.h"
@@ -415,10 +416,25 @@ void VulkanDevice::presentImpl() {
 
 void VulkanDevice::queryDeviceInfo(DeviceInfo& info) {
     info.platform = RHIPlatform::Vulkan;
+    info.adapterKind = AdapterKind::Unknown;
 
     if (physicalDevice_ != VK_NULL_HANDLE) {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(physicalDevice_, &props);
+        switch (props.deviceType) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+            info.adapterKind = NativeGpuAdapterKind();
+            break;
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+            info.adapterKind = AdapterKind::Virtual;
+            break;
+        case VK_PHYSICAL_DEVICE_TYPE_CPU:
+            info.adapterKind = AdapterKind::Software;
+            break;
+        default:
+            break;
+        }
         std::strncpy(info.deviceName, props.deviceName, sizeof(info.deviceName) - 1);
         info.deviceName[sizeof(info.deviceName) - 1] = '\0';
 
