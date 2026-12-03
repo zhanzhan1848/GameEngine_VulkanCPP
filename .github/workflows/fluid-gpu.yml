@@ -38,6 +38,7 @@ jobs:
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
       windows_source_name: ${{ steps.resolve.outputs.source_name }}
+      matrix: ${{ steps.platforms.outputs.matrix }}
     steps:
       - id: resolve
         uses: actions/github-script@v7
@@ -50,13 +51,58 @@ jobs:
             core.setOutput('source_name', `fluid-source-${context.runId}-${process.env.GITHUB_RUN_ATTEMPT}`)
             core.info(data.sha)
 
+      - name: Read runner selection rules from the workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: fluid-ci-control
+          sparse-checkout: |
+            Testing/Fluid/ci_matrix.cjs
+            Testing/Fluid/ci_matrix.test.cjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Test platform selection
+        run: node --test fluid-ci-control/Testing/Fluid/ci_matrix.test.cjs
+
+      - name: Select available test machines
+        id: platforms
+        uses: actions/github-script@v7
+        env:
+          FLUID_LINUX_GPU_RUNNER: ${{ vars.FLUID_LINUX_GPU_RUNNER }}
+          FLUID_MACOS_RUNNER: ${{ vars.FLUID_MACOS_RUNNER }}
+          FLUID_MACOS_BACKENDS: ${{ vars.FLUID_MACOS_BACKENDS }}
+        with:
+          github-token: ${{ secrets.FLUID_RUNNERS_READ_TOKEN || github.token }}
+          script: |
+            const path = require('node:path')
+            const {hasIdleMacRunner, buildFluidMatrix} = require(
+              path.join(process.env.GITHUB_WORKSPACE, 'fluid-ci-control/Testing/Fluid/ci_matrix.cjs'))
+            let available = false
+            let reason
+            try {
+              const runners = await github.paginate(github.rest.actions.listSelfHostedRunnersForRepo,
+                {...context.repo, per_page: 100})
+              available = hasIdleMacRunner(runners, process.env)
+              reason = available ? 'Selected an online, idle self-hosted macOS runner.'
+                : 'Skipped macOS because no online, idle self-hosted runner matched the requested labels.'
+            } catch (error) {
+              const status = Number(error.status) || 'unavailable'
+              reason = `Skipped macOS because runner inventory was unavailable (HTTP ${status}).`
+            }
+            core.info(reason)
+            core.setOutput('matrix', JSON.stringify(buildFluidMatrix(available, process.env)))
+            await core.summary.addHeading('Fluid test machines', 3).addRaw(reason).write()
+
       - name: Prepare the portable Windows source checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.resolve.outputs.sha }}
+          path: fluid-src
           persist-credentials: false
 
       - name: Pack the tested commit and its native dependencies
+        working-directory: fluid-src
         shell: bash
         env:
           TEST_SHA: ${{ steps.resolve.outputs.sha }}
@@ -78,23 +124,7 @@ jobs:
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: windows
-            name: Windows · D3D12 and Vulkan
-            runner: [self-hosted, Windows, X64, D3D12, Vulkan]
-            backends: 'D3D12 Vulkan'
-            policy: hardware
-          - platform: macos
-            name: macOS · ${{ vars.FLUID_MACOS_BACKENDS || 'Metal' }}
-            runner: ${{ vars.FLUID_MACOS_RUNNER || 'macos-15' }}
-            backends: ${{ vars.FLUID_MACOS_BACKENDS || 'Metal' }}
-            policy: ${{ vars.FLUID_MACOS_RUNNER && 'hardware' || 'metal-hosted' }}
-          - platform: linux
-            name: ${{ vars.FLUID_LINUX_GPU_RUNNER && 'Linux · hardware Vulkan' || 'Linux · Vulkan software smoke' }}
-            runner: ${{ vars.FLUID_LINUX_GPU_RUNNER || 'ubuntu-24.04' }}
-            backends: 'Vulkan'
-            policy: ${{ vars.FLUID_LINUX_GPU_RUNNER && 'hardware' || 'software' }}
+      matrix: ${{ fromJSON(needs.revision.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 100
     concurrency:
