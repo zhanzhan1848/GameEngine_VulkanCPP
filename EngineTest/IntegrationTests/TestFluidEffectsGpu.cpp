@@ -32,6 +32,11 @@ double distance(const Vec3& a, const Vec3& b) {
     return std::hypot(double(a[0])-b[0], double(a[1])-b[1], double(a[2])-b[2]);
 }
 
+bool withinTolerance(float actual, float expected, float tolerance) {
+    const float error = std::abs(actual - expected);
+    return std::isfinite(error) && error <= tolerance;
+}
+
 bool comparePositions(const Vec3& a, const Vec3& b, Metrics& m) {
     const double d = distance(a,b);
     if (!std::isfinite(d)) return false;
@@ -212,21 +217,22 @@ bool compareCouplingOnly(Device& device, std::string& error) {
         const float expectedTotalImpulse=contactImpulse[axis]+(-1.0f*waterImpulse[axis]);
         const float rawExpectedVelocity=predictedVelocity[axis]+expectedTotalImpulse*(1.0f/body.sphereMassKg);
         const float expectedVelocity=quantizeCouplingDeltaVelocity(rawExpectedVelocity);
-        maxSphereQuantizationError=std::max(maxSphereQuantizationError,std::abs(expectedVelocity-rawExpectedVelocity));
+        const float quantizationError=std::abs(expectedVelocity-rawExpectedVelocity);
+        if(!std::isfinite(quantizationError)){error="Coupling-only sphere quantization is non-finite";return false;}
+        maxSphereQuantizationError=std::max(maxSphereQuantizationError,quantizationError);
         const float appliedTotalImpulse=(expectedVelocity-predictedVelocity[axis])*body.sphereMassKg;
         const float expectedForce=appliedTotalImpulse*(1.0f/dt);
         const float expectedReaction=waterImpulse[axis]-contactImpulse[axis];
-        if(std::abs(gpuBody.sphereVelocityMetersPerSecond[axis]-expectedVelocity)>2.0e-4f ||
-           std::abs(gpuBody.sphereHydrodynamicForceNewtons[axis]-expectedForce)>2.0e-3f ||
-           std::abs(gpuBody.waterReactionImpulseNewtonSeconds[axis]-expectedReaction)>2.0e-3f ||
-           !std::isfinite(expectedForce) || !std::isfinite(expectedReaction)){
+        if(!withinTolerance(gpuBody.sphereVelocityMetersPerSecond[axis],expectedVelocity,2.0e-4f) ||
+           !withinTolerance(gpuBody.sphereHydrodynamicForceNewtons[axis],expectedForce,2.0e-3f) ||
+           !withinTolerance(gpuBody.waterReactionImpulseNewtonSeconds[axis],expectedReaction,2.0e-3f)){
             std::fprintf(stderr,"coupling-only axis=%d bodyV expected=%.9g got=%.9g hydroForce expected=%.9g got=%.9g waterReaction expected=%.9g got=%.9g impulse=%.9g submerged=%.9g surface=%.9g\\n",
                 axis,expectedVelocity,gpuBody.sphereVelocityMetersPerSecond[axis],
                 expectedForce,gpuBody.sphereHydrodynamicForceNewtons[axis],expectedReaction,
                 gpuBody.waterReactionImpulseNewtonSeconds[axis],contactImpulse[axis],buoyancy.submergedFraction,surface);
             error="Coupling-only GPU body/momentum differs from CPU reference";return false;}}
-    if(std::abs(gpuBody.localWaterSurfaceYMeters-surface)>2.0e-4f ||
-       std::abs(gpuBody.submergedFraction-buoyancy.submergedFraction)>2.0e-4f){
+    if(!withinTolerance(gpuBody.localWaterSurfaceYMeters,surface,2.0e-4f) ||
+       !withinTolerance(gpuBody.submergedFraction,buoyancy.submergedFraction,2.0e-4f)){
         error="Coupling-only GPU free surface or buoyancy differs from CPU reference";return false;}
     if(gpuWater.size()!=solvedWater.size()){error="Coupling-only GPU water size mismatch";return false;}
     double velocitySquared=0;std::size_t velocityComponents=0;
@@ -239,7 +245,8 @@ bool compareCouplingOnly(Device& device, std::string& error) {
         contactImpulse[1]*contactImpulse[1]+contactImpulse[2]*contactImpulse[2]));
     std::printf("[FluidCouplingOnly] device=\"%s\" particles=%zu waterVelocityRms=%.9g contactImpulseNs=%.9g sphereQuantErrorMaxMps=%.9g\n",
         device.GetDeviceInfo().deviceName,gpuWater.size(),velocityRms,contactRms,maxSphereQuantizationError);
-    if(velocityRms>2.0e-4){error="Coupling-only GPU water reaction differs from CPU reference";return false;}
+    if(!std::isfinite(contactRms)){error="Coupling-only contact impulse is non-finite";return false;}
+    if(!std::isfinite(velocityRms) || velocityRms>2.0e-4){error="Coupling-only GPU water reaction differs from CPU reference";return false;}
     return true;
 }
 
@@ -344,12 +351,16 @@ bool runCase(Device& device, const std::string& name, int frames) {
         }
         if (config.preset==SessionPreset::coupled) {
             if (!a.coupledBody || !b.coupledBody) return false;
-            m.sphereDistance=std::max(m.sphereDistance,distance(a.coupledBody->spherePositionMeters,b.coupledBody->spherePositionMeters));
+            const double sphereError=distance(a.coupledBody->spherePositionMeters,b.coupledBody->spherePositionMeters);
+            if (!std::isfinite(sphereError)) return false;
+            m.sphereDistance=std::max(m.sphereDistance,sphereError);
             for (const auto* body : {&*a.coupledBody,&*b.coupledBody}) {
                 Vec3 residual{};
                 for (int axis=0;axis<3;++axis) residual[axis]=body->sphereHydrodynamicForceNewtons[axis]/120.0f
                     + body->waterReactionImpulseNewtonSeconds[axis];
-                m.momentumResidual=std::max(m.momentumResidual,distance(residual,{}));
+                const double impulseError=distance(residual,{});
+                if (!std::isfinite(impulseError)) return false;
+                m.momentumResidual=std::max(m.momentumResidual,impulseError);
             }
         }
     }
@@ -370,6 +381,16 @@ bool runCase(Device& device, const std::string& name, int frames) {
 }
 
 bool run(Device& device) {
+    using primal::graphics::rhi::AdapterKind;
+    const char* adapter = "unknown";
+    switch (device.GetDeviceInfo().adapterKind) {
+    case AdapterKind::Hardware: adapter = "hardware"; break;
+    case AdapterKind::Software: adapter = "software"; break;
+    case AdapterKind::Virtual: adapter = "virtual"; break;
+    case AdapterKind::Unknown: break;
+    }
+    std::printf("[FluidEffects] adapter=%s\n", adapter);
+    std::fflush(stdout);
     const char* selected=std::getenv("PRIMAL_FLUID_TEST_CASE");
     const char* limit=std::getenv("PRIMAL_FLUID_TEST_FRAMES");
     const int frames=limit ? std::atoi(limit) : 30;
