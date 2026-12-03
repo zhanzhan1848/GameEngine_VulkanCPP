@@ -1,6 +1,8 @@
 #include "Fluid/FluidSession.h"
+#include "Graphics/RHI/Core/RHIDeviceFactory.h"
 #include "Fluid/LiquidSurfaceMesh.h"
 #include "Fluid/SmokeVolume.h"
+#include "JobSystem/JobSystem.h"
 #include "ParticleFX/core/FieldSystem.h"
 #include "ParticleFX/interop/GeometryCache.h"
 #include "ParticleFX/interop/CacheFileIO.h"
@@ -44,6 +46,9 @@ const char* preset_name(SessionPreset preset) {
         case SessionPreset::explosion: return "explosion";
         case SessionPreset::pour: return "pour";
         case SessionPreset::floating_sphere: return "float";
+        case SessionPreset::fountain: return "fountain";
+        case SessionPreset::dam_break: return "dam-break";
+        case SessionPreset::coupled: return "coupled";
         case SessionPreset::ocean: return "ocean";
         case SessionPreset::points: return "points";
         case SessionPreset::grid: return "grid";
@@ -155,8 +160,26 @@ bool read_frame(const SessionConfig& c, const fs::path& cachePath, unsigned numb
 }
 
 bool simulate(const SessionConfig& c,unsigned last,const fs::path& output,Frame& frame,std::string& error) {
+    // The Player already owns a scheduler. Standalone frame runs use the same CPU solver workers.
+    struct SolverWorkers {
+        bool ownsScheduler = !jobsystem::JobSystem::IsRunning() && jobsystem::JobSystem::Initialize();
+        ~SolverWorkers() { if (ownsScheduler) jobsystem::JobSystem::Shutdown(); }
+    } workers;
+    namespace rhi = primal::graphics::rhi;
+    std::unique_ptr<rhi::RHIDeviceBase, decltype(&rhi::DestroyRHIDevice)> device(nullptr, &rhi::DestroyRHIDevice);
+    if (c.solverBackend == "gpu" && c.preset != SessionPreset::floating_sphere) {
+        rhi::DeviceDesc desc{};
+#if defined(__APPLE__)
+        desc.platform = rhi::RHIPlatform::Metal;
+#elif defined(_WIN32)
+        desc.platform = rhi::RHIPlatform::D3D12;
+#else
+        desc.platform = rhi::RHIPlatform::Vulkan;
+#endif
+        device.reset(rhi::CreateRHIDevice(desc));
+    }
     FluidSession session;
-    if (!session.Configure(c, c.preset==SessionPreset::floating_sphere, error)) return false;
+    if (!session.Configure(c, c.preset==SessionPreset::floating_sphere, error, device.get())) return false;
     pfx::interop::geometry_cache baked;
     const bool bakePoints = output.extension()==".pcache";
     for (unsigned f=0;f<=last;++f) {
@@ -165,22 +188,33 @@ bool simulate(const SessionConfig& c,unsigned last,const fs::path& output,Frame&
         if (f!=last && !bakePoints) continue;
         SessionSnapshot snapshot;
         if (!session.Sample(snapshot,error)) return false;
+        frame.extra.clear();
         frame.points = snapshot.positions;
         frame.total = frame.points.size();
-        if (c.preset==SessionPreset::smoke || c.preset==SessionPreset::pour)
+        if (c.preset==SessionPreset::smoke || HasLiquidSurface(c.preset))
             frame.extra=",\"massKg\":"+std::to_string(snapshot.totalMassKg)+
                 ",\"massErrorFraction\":"+std::to_string(snapshot.massErrorFraction);
         else if (c.preset==SessionPreset::floating_sphere)
             frame.extra=",\"bodyRadiusM\":0.15,\"waterlineM\":0.4,\"densityRatio\":"+
                 std::to_string(c.densityRatio)+",\"submergedFraction\":"+
                 std::to_string(snapshot.submergedFraction);
-        if (c.preset==SessionPreset::pour && f==last && !bakePoints) {
+        if (HasLiquidSurface(c.preset) && f==last && !bakePoints) {
             LiquidSurfaceMeshData surface;
             if (!BuildLiquidSurfaceMesh(session.liquidParticles(), snapshot.liquidSurfaceMesh,
                                         surface, &error)) return false;
             frame.extra += ",\"surfaceVertices\":"+std::to_string(surface.vertices.size())+
                 ",\"surfaceTriangles\":"+std::to_string(surface.indices.size()/3);
             if (!output.empty() && !write_surface(output,surface,error)) return false;
+        }
+        if (snapshot.coupledBody) {
+            const auto& body = *snapshot.coupledBody;
+            const auto xyz = [](const Vec3& v) {
+                return "[" + std::to_string(v[0]) + "," + std::to_string(v[1]) + "," + std::to_string(v[2]) + "]";
+            };
+            frame.extra += ",\"submergedFraction\":" + std::to_string(body.submergedFraction) +
+                ",\"spherePositionM\":" + xyz(body.spherePositionMeters) +
+                ",\"sphereHydrodynamicForceN\":" + xyz(body.sphereHydrodynamicForceNewtons) +
+                ",\"waterReactionImpulseNs\":" + xyz(body.waterReactionImpulseNewtonSeconds);
         }
         if (c.preset==SessionPreset::explosion) {
             const auto* volume=session.smokeVolume();
@@ -225,8 +259,8 @@ int RunFluidCommand(int argc,char** argv) {
     if (file.empty() || !ParseFluidSessionCase(casePath.c_str(), c, error)) return fail("INVALID_CASE",error.empty()?"Choose --case FILE":error);
     const bool cached=c.preset==SessionPreset::points || c.preset==SessionPreset::grid;
     if (!output.empty()) {
-        const bool pointCache = !cached && c.preset!=SessionPreset::explosion && output.extension()==".pcache";
-        const bool surface = c.preset==SessionPreset::pour && output.extension()==".obj";
+        const bool pointCache = !cached && c.preset!=SessionPreset::explosion && c.preset!=SessionPreset::fountain && output.extension()==".pcache";
+        const bool surface = HasLiquidSurface(c.preset) && output.extension()==".obj";
         const bool density = c.preset==SessionPreset::explosion && output.extension()==".pgrid";
         if (!pointCache && !surface && !density)
             return fail("INVALID_PARAMS","Choose .obj for a water surface, .pgrid for explosion density, or .pcache for native points");

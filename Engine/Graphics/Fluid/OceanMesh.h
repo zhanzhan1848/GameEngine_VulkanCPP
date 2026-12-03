@@ -55,7 +55,7 @@ public:
                     const OceanGridDesc& desc);
     bool PublishFrame(rhi::RHIDeviceBase* device, RenderScene* scene,
                       rhi::RHICommandBuffer* command, u32 frameIndex,
-                      double seconds);
+                      double seconds, std::span<const ::primal::fluid::OceanSample> samples = {});
     // Must be called after the GPU has completed use of all three slots.
     void Shutdown(rhi::RHIDeviceBase* device, RenderScene* scene);
 

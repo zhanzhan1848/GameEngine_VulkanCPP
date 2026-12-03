@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Engine/Fluid/GasSolver.h"
+#include "Engine/Fluid/CoupledWaterSphere.h"
+#include "Engine/Fluid/WaterFountain.h"
 #include "Engine/Fluid/LiquidSolver.h"
 #include "Engine/Fluid/LiquidSurfaceMesh.h"
 #include "Engine/Fluid/OceanSurface.h"
@@ -13,11 +15,15 @@
 #include <vector>
 
 namespace primal::graphics::rhi { class RHIDeviceBase; }
-namespace primal::graphics::fluid { class FluidComputeSession; }
+namespace primal::graphics::fluid { class FluidComputeSession; class FluidExtrasComputeSession; }
 
 namespace primal::fluid {
 
-enum class SessionPreset { smoke, pour, floating_sphere, ocean, points, grid, explosion };
+enum class SessionPreset { smoke, pour, floating_sphere, ocean, points, grid, explosion, fountain, coupled, dam_break };
+
+inline bool HasLiquidSurface(SessionPreset preset) {
+    return preset == SessionPreset::pour || preset == SessionPreset::dam_break || preset == SessionPreset::fountain || preset == SessionPreset::coupled;
+}
 
 struct SessionConfig {
     std::string id;
@@ -58,8 +64,10 @@ struct SessionSnapshot {
     std::vector<float> densityKgPerM3;
     float totalMassKg{0.0f};
     float massErrorFraction{0.0f};
-    float maxDensityError{0.0f};
+    // Available after the CPU PBF solver publishes its final density pass.
+    std::optional<float> maxDensityError;
     float submergedFraction{0.0f};
+    std::optional<CoupledWaterSphereState> coupledBody;
     double seconds{0.0};
     std::string solverBackend{"cpu"};
     std::string solverFallbackReason;
@@ -101,16 +109,28 @@ public:
     bool configured() const { return configured_; }
     double seconds() const { return elapsedSeconds_; }
     double simulationSeconds() const;
-    float liquidBasinHalfWidthMeters() const { return config_.liquidBasinHalfWidthMeters; }
+    float liquidBasinHalfWidthMeters() const { return config_.preset == SessionPreset::dam_break ? 1.30f : config_.liquidBasinHalfWidthMeters; }
     float liquidPreviewHeightMeters() const {
+        if (config_.preset == SessionPreset::dam_break) return 1.5f;
+        if (config_.preset == SessionPreset::fountain) return 1.9f;
+        if (config_.preset == SessionPreset::coupled) return 1.3f;
         if (config_.liquidSeedLayout == "drop-impact")
             return config_.liquidPoolDepthMeters + 2.0f * config_.liquidDropRadiusMeters + 0.72f;
         return 0.85f + float(config_.liquidBlockSize - 1) * config_.liquidParticleSpacingMeters;
     }
-    const std::vector<Particle>& liquidParticles() const { return liquid_.particles(); }
+    const std::vector<Particle>& liquidParticles() const;
+    // This is the very same solved patch the Player publishes for rendering.
+    static constexpr unsigned OceanPatchCells = 64;
+    static constexpr float OceanPatchHalfWidth = 8.0f;
+    std::span<const OceanSample> oceanSurface() const {
+        return std::span<const OceanSample>(oceanSamples_).first(oceanSamples_.empty() ? 0 : (OceanPatchCells+1)*(OceanPatchCells+1));
+    }
     static constexpr double FixedTimeStepSeconds() { return 1.0 / 120.0; }
 
 private:
+    bool UpdateOcean(double seconds, std::string& error);
+    bool AdvanceWaterEffectStep(std::string& error);
+    void UseCpuFallback(const std::string& reason);
     bool AdvanceGasStep(std::string& error);
     bool AdvanceLiquidStep(double simSeconds, std::string& error);
     bool AdvanceHostTicks(unsigned hostTicks, std::string& error, unsigned& completedTicks);
@@ -119,6 +139,10 @@ private:
     GasSolver gas_;
     LiquidSolver liquid_;
     SmokeVolumeField smokeVolume_;
+    WaterFountain fountain_;
+    CoupledWaterSphere coupled_;
+    std::vector<OceanSample> oceanSamples_;
+    std::unique_ptr<graphics::fluid::FluidExtrasComputeSession> gpuExtrasSession_;
     std::unique_ptr<graphics::fluid::FluidComputeSession> gpuComputeSession_;
     std::uint64_t sphereBody_{0};
     bool ownsPhysicsWorld_{false};

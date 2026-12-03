@@ -25,7 +25,7 @@ namespace PrimalEditor_Avalonia.Tests.Views;
 [Collection("ThemeHeadlessSerial")]
 public sealed class FluidWorkbenchTests
 {
-    private static readonly string[] NativePresets = { "smoke", "explosion", "pour", "float", "ocean" };
+    private static readonly string[] NativePresets = { "smoke", "explosion", "pour", "dam-break", "fountain", "coupled", "float", "ocean" };
 
     private readonly ITestOutputHelper _output;
 
@@ -90,6 +90,14 @@ public sealed class FluidWorkbenchTests
                     Dispatcher.UIThread.RunJobs();
                     window.UpdateLayout();
                     Assert.Equal(nativePreset, preset.SelectedItem);
+                    var solver = RowControl<ComboBox>(window, "Solver");
+                    Assert.Equal(nativePreset != "float", solver.IsEnabled);
+                    if (solver.IsEnabled)
+                    {
+                        solver.SelectedItem = "gpu";
+                        Assert.Equal("gpu", solver.SelectedItem);
+                        solver.SelectedItem = "cpu";
+                    }
                     Assert.False(cache.IsEnabled);
                     Assert.True(string.IsNullOrWhiteSpace(cache.Text));
                 }
@@ -371,9 +379,11 @@ public sealed class FluidWorkbenchTests
         }, CancellationToken.None);
     }
 
-    [Fact]
+    [Theory]
+    [InlineData("smoke", "cpu")]
+    [InlineData("ocean", "gpu")]
     [Trait("Category", "FluidCliE2E")]
-    public async Task RunFrameUsesVisibleWorkbenchActionAndShowsRealCliDataForNativePresets()
+    public async Task RunFrameUsesVisibleWorkbenchActionAndShowsRealCliDataForNativePresets(string presetName, string requestedBackend)
     {
         if (Environment.GetEnvironmentVariable("PRIMAL_SKIP_FLUID_UI_E2E") == "1")
         {
@@ -405,7 +415,8 @@ public sealed class FluidWorkbenchTests
                 Click(window, ButtonNamed(window, "Run frame"));
                 Assert.Contains("greater than or equal to zero", status.Text, StringComparison.OrdinalIgnoreCase);
                 frame.Text = "2";
-                preset.SelectedItem = "smoke";
+                preset.SelectedItem = presetName;
+                RowControl<ComboBox>(window, "Solver").SelectedItem = requestedBackend;
                 cache.Text = "";
                 Dispatcher.UIThread.RunJobs();
                 window.UpdateLayout();
@@ -413,7 +424,7 @@ public sealed class FluidWorkbenchTests
                 Assert.True(string.IsNullOrWhiteSpace(cache.Text));
                 Click(window, ButtonNamed(window, "Run frame"));
                 Assert.StartsWith("Running frame", status.Text, StringComparison.Ordinal);
-                _output.WriteLine("Launched real primal-engine fluid --case for native preset smoke, frame 2, with no cache path.");
+                _output.WriteLine($"Running {presetName} on {requestedBackend} at frame 2.");
 
                 var timer = Stopwatch.StartNew();
                 while (timer.Elapsed < TimeSpan.FromSeconds(20) && status.Text.StartsWith("Running frame", StringComparison.Ordinal))
@@ -422,11 +433,18 @@ public sealed class FluidWorkbenchTests
                     Thread.Sleep(20);
                 }
 
-                Assert.Contains("preset: smoke", status.Text, StringComparison.Ordinal);
+                Assert.Contains($"preset: {presetName}", status.Text, StringComparison.Ordinal);
+                if (requestedBackend == "gpu" && status.Text.Contains("solverBackend: cpu", StringComparison.Ordinal))
+                    Assert.Contains("solverFallbackReason:", status.Text, StringComparison.Ordinal);
+                else
+                {
+                    Assert.Contains($"solverBackend: {requestedBackend}", status.Text, StringComparison.Ordinal);
+                    if (requestedBackend == "gpu") Assert.Contains("solverDevice:", status.Text, StringComparison.Ordinal);
+                }
                 Assert.Contains("count:", status.Text, StringComparison.Ordinal);
                 var preview = Descendants<ListBox>(window).Single();
                 Assert.NotEmpty(preview.Items);
-                _output.WriteLine($"smoke: {status.Text}; visible preview rows={preview.Items.Count}.");
+                _output.WriteLine($"{presetName}: {status.Text}; visible preview rows={preview.Items.Count}.");
             }
             finally { window.Close(); }
         }, CancellationToken.None);

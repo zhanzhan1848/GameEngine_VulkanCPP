@@ -123,11 +123,21 @@ bool OceanMesh::Initialize(rhi::RHIDeviceBase* device, RenderScene* scene,
 
 bool OceanMesh::PublishFrame(rhi::RHIDeviceBase* device, RenderScene* scene,
                              rhi::RHICommandBuffer* command, u32 frameIndex,
-                             double seconds) {
+                             double seconds, std::span<const ::primal::fluid::OceanSample> samples) {
     (void)scene;
     if (!initialized_ || !device || !command) return false;
     OceanGridData next{};
-    if (!BuildOceanGrid(desc_, seconds, next)) return false;
+    if (samples.empty()) {
+        if (!BuildOceanGrid(desc_, seconds, next)) return false;
+    } else {
+        if (samples.size() != cpu_data_.vertices.size()) return false;
+        next = cpu_data_;
+        for (size_t i = 0; i < samples.size(); ++i) {
+            next.vertices[i].normal = samples[i].normal;
+            next.vertices[i].position = samples[i].position;
+            next.vertices[i].position[1] += desc_.baseY;
+        }
+    }
     const u32 slot = frameIndex % kSlotCount;
     void* vertices = device->MapBuffer(vertex_buffers_[slot]);
     void* indices = device->MapBuffer(index_buffers_[slot]);

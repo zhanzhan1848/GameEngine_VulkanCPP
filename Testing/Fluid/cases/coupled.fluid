@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "native-coupled",
+  "preset": "coupled",
+  "fps": 30,
+  "densityRatio": 0.4
+}

@@ -28,7 +28,7 @@ public sealed partial class FluidWorkbenchWindow : Window
     private readonly ComboBox _backend = new() { ItemsSource = new[] { "cpu", "gpu" }, SelectedIndex = 0, MinWidth = 76 };
     private FluidCase _caseTemplate = NewDemoCase();
     private readonly TextBlock _presetDescription = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
-    private readonly ComboBox _preset = new() { ItemsSource = new[] { "explosion", "pour", "smoke", "float", "ocean", "points", "grid" }, SelectedIndex = 0, MinWidth = 130 };
+    private readonly ComboBox _preset = new() { ItemsSource = new[] { "explosion", "pour", "dam-break", "fountain", "coupled", "smoke", "float", "ocean", "points", "grid" }, SelectedIndex = 0, MinWidth = 130 };
     private readonly TextBox _cachePath = new() { PlaceholderText = "Optional .pcache or .pgrid path", MinWidth = 270 };
     private readonly TextBox _frame = new() { Text = "0", Width = 72 };
     private readonly TextBox _fps = new() { Text = "30", Width = 72 };
@@ -66,7 +66,7 @@ public sealed partial class FluidWorkbenchWindow : Window
     private bool _cancelRequested;
     private readonly TextBlock _timeScaleDescription = new()
     {
-        Text = "Adjust speeds from 0× to 4× during Play. Set 0× to pause smoke (explosion or smoke) or water (pour or ocean).",
+        Text = "Adjust smoke and water speeds independently during Play. Set either speed to 0× to pause that simulation.",
         TextWrapping = Avalonia.Media.TextWrapping.Wrap,
     };
     private string _lastCaseSnapshot = "";
@@ -244,18 +244,21 @@ public sealed partial class FluidWorkbenchWindow : Window
                 _ => "A smoke column rises and rolls outward into a mushroom cap."
             },
             "pour" => "Liquid release · Play in engine to see the reconstructed surface. Bake frame can export its triangle mesh.",
+            "fountain" => "A recirculating jet of water. Bake frame exports the water surface.",
+            "coupled" => "A floating sphere exchanges momentum with the surrounding water.",
             "smoke" => "Particle smoke reference · Choose explosion for the 3D density-field example.",
             _ => null
         };
         _presetDescription.IsVisible = _presetDescription.Text != null;
         var cached = preset is "points" or "grid";
-        if (preset == "explosion") _backend.SelectedItem = "cpu";
         if (!_applyingCase && preset == "smoke" && _smokeExtinction.Text == "22") _smokeExtinction.Text = "8";
         if (!_applyingCase && preset == "explosion" && _smokeExtinction.Text == "8") _smokeExtinction.Text = "22";
-        _backend.IsEnabled = _obstacle.IsEnabled = preset is "smoke" or "pour";
+        _backend.IsEnabled = !cached && preset != "float";
+        if (!_backend.IsEnabled) _backend.SelectedItem = "cpu";
+        _obstacle.IsEnabled = preset is "smoke" or "pour";
         _upAxis.IsEnabled = _metersPerUnit.IsEnabled = _cachePath.IsEnabled = cached;
         _fieldName.IsEnabled = _fieldUnit.IsEnabled = preset == "grid";
-        _densityRatio.IsEnabled = preset == "float";
+        _densityRatio.IsEnabled = preset is "float" or "coupled";
         _flow.IsEnabled = preset == "ocean";
         _smokeExtinction.IsEnabled = preset is "smoke" or "explosion";
         _smokeStyleRow.IsVisible = preset == "explosion";
@@ -356,7 +359,7 @@ public sealed partial class FluidWorkbenchWindow : Window
         if (value is null || value.SchemaVersion != 1) throw new InvalidDataException("Unsupported fluid case schema.");
 
         if (string.IsNullOrWhiteSpace(value.Id)) value.Id = Guid.NewGuid().ToString("N");
-        if (value.SolverBackend is not ("cpu" or "gpu") || value.Preset is not ("smoke" or "explosion" or "pour" or "float" or "ocean" or "points" or "grid"))
+        if (value.SolverBackend is not ("cpu" or "gpu") || value.Preset is not ("smoke" or "explosion" or "pour" or "dam-break" or "fountain" or "coupled" or "float" or "ocean" or "points" or "grid"))
             throw new InvalidDataException("Unknown preset or solver backend.");
         if (!SmokeStyles.Contains(value.SmokeStyle, StringComparer.Ordinal))
             throw new InvalidDataException("Unknown explosion style.");
@@ -464,11 +467,11 @@ public sealed partial class FluidWorkbenchWindow : Window
         {
             var top = TopLevel.GetTopLevel(this);
             if (top?.StorageProvider == null) return;
-            var format = runCase.Preset switch { "explosion" => "pgrid", "pour" => "obj", _ => "pcache" };
+            var format = runCase.Preset switch { "explosion" => "pgrid", "pour" or "dam-break" or "fountain" or "coupled" => "obj", _ => "pcache" };
             var types = new List<FilePickerFileType>();
             if (format == "obj") types.Add(new FilePickerFileType("Water surface mesh") { Patterns = new[] { "*.obj" } });
             if (format == "pgrid") types.Add(new FilePickerFileType("Smoke density grid") { Patterns = new[] { "*.pgrid" } });
-            else types.Add(new FilePickerFileType("Point cache") { Patterns = new[] { "*.pcache" } });
+            else if (runCase.Preset != "fountain") types.Add(new FilePickerFileType("Point cache") { Patterns = new[] { "*.pcache" } });
             var output = await top.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
                 Title = "Bake fluid frame",
@@ -644,7 +647,7 @@ public sealed partial class FluidWorkbenchWindow : Window
     }
 
     private static bool UsesSimulationTimeScale(string preset) =>
-        preset is "smoke" or "explosion" or "pour" or "ocean";
+        preset is "smoke" or "explosion" or "pour" or "dam-break" or "fountain" or "coupled" or "ocean";
 
     private void UpdateActivePlayerRates()
     {
@@ -794,7 +797,7 @@ public sealed partial class FluidWorkbenchWindow : Window
         _previewTitle.Text = _projection.HasSlice ? "Volume cross-section (source X/Y)" : "Point projection (X/Z)";
         _projection.InvalidateVisual();
         var summary = new List<string>();
-        foreach (var key in new[] { "id", "preset", "frame", "seconds", "simulationSeconds", "solverBackend", "solverFallbackReason", "count", "surfaceVertices", "surfaceTriangles", "resolution", "peakDensityKgPerM3", "massKg", "massErrorFraction", "bodyRadiusM", "waterlineM", "densityRatio", "submergedFraction", "fieldName", "fieldUnit", "frames" })
+        foreach (var key in new[] { "id", "preset", "frame", "seconds", "simulationSeconds", "solverBackend", "solverDevice", "solverFallbackReason", "count", "surfaceVertices", "surfaceTriangles", "resolution", "peakDensityKgPerM3", "massKg", "massErrorFraction", "bodyRadiusM", "waterlineM", "densityRatio", "submergedFraction", "fieldName", "fieldUnit", "frames" })
             if (data.TryGetProperty(key, out var value)) summary.Add($"{key}: {value}");
         if (outputCache != null) summary.Add($"cache: {outputCache}");
         _status.Text = rows.Count == 0

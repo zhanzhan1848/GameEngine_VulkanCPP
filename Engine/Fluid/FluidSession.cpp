@@ -1,8 +1,10 @@
 #include "FluidSession.h"
 #include "SmokeVolumePresets.h"
 #include "Fluid/LiquidDropImpact.h"
+#include "Fluid/DamBreak.h"
 #include "Fluid/OceanSurface.h"
 #include "Graphics/Fluid/FluidCompute.h"
+#include "Graphics/Fluid/FluidExtrasCompute.h"
 
 #include "Simulation/SimulationAPI.h"
 
@@ -96,6 +98,9 @@ bool ParseFluidSessionCase(const char* path, SessionConfig& config, std::string&
     const auto& name = preset->as_string();
     if (name == "smoke") next.preset = SessionPreset::smoke;
     else if (name == "pour") next.preset = SessionPreset::pour;
+    else if (name == "dam-break") next.preset = SessionPreset::dam_break;
+    else if (name == "fountain") next.preset = SessionPreset::fountain;
+    else if (name == "coupled") next.preset = SessionPreset::coupled;
     else if (name == "float") next.preset = SessionPreset::floating_sphere;
     else if (name == "ocean") next.preset = SessionPreset::ocean;
     else if (name == "points") next.preset = SessionPreset::points;
@@ -104,7 +109,7 @@ bool ParseFluidSessionCase(const char* path, SessionConfig& config, std::string&
         next.preset = SessionPreset::explosion;
         next.smokeExtinctionM2PerKg = 22.0f;
     }
-    else { error = "Choose explosion, smoke, pour, float, ocean, points or grid"; return false; }
+    else { error = "Choose explosion, smoke, pour, fountain, dam-break, coupled, float, ocean, points or grid"; return false; }
     const bool imported = next.preset == SessionPreset::points || next.preset == SessionPreset::grid;
     auto readString = [&](const char* key, std::string& output) {
         const auto* value = root.find(key);
@@ -319,6 +324,23 @@ bool FluidSession::Configure(const SessionConfig& config, bool initializePhysics
         }
         if (!liquid_.AddParticles(seed)) { error = "Failed to seed liquid particles"; return false; }
         initialMassKg_ = liquid_.total_mass_kg();
+    } else if (config.preset == SessionPreset::dam_break) {
+        if (!InitializeDamBreak(liquid_, 0.06f)) {
+            error = "Could not initialize the dam-break reservoir";
+            return false;
+        }
+        config_.obstacle = false;
+        config_.liquidSurfaceMesh = kFountainSurfaceMesh;
+        initialMassKg_ = liquid_.total_mass_kg();
+    } else if (config.preset == SessionPreset::fountain) {
+        if (!fountain_.Configure({}, error)) return false;
+        config_.liquidSurfaceMesh = kFountainSurfaceMesh;
+    } else if (config.preset == SessionPreset::coupled) {
+        CoupledWaterSphereConfig settings;
+        settings.sphereDensityRatio = config.densityRatio;
+        if (!coupled_.Configure(settings, error)) return false;
+        config_.liquidSurfaceMesh = kFountainSurfaceMesh;
+        for (const auto& particle : coupled_.waterParticles()) initialMassKg_ += particle.massKg;
     } else if (config.preset == SessionPreset::floating_sphere) {
         if (initializePhysicsWorld) {
             simulation::settings settings;
@@ -348,14 +370,18 @@ bool FluidSession::Configure(const SessionConfig& config, bool initializePhysics
     if (config.solverBackend == "gpu") {
         if (!device) {
             solverFallbackReason_ = "GPU requested but no RHI device is attached; using CPU";
-        } else if (config.preset != SessionPreset::smoke && config.preset != SessionPreset::pour) {
-            solverFallbackReason_ = "GPU solver supports smoke and pour only; using CPU";
+        } else if (config.preset == SessionPreset::floating_sphere) {
+            solverFallbackReason_ = "Static-water buoyancy uses the CPU physics world; select coupled for GPU water/body interaction";
         } else {
             gpuBackendActive_ = true;
+            solverDeviceName_ = device->GetDeviceInfo().deviceName;
         }
     }
     if (gpuBackendActive_)
         gpuComputeSession_ = std::make_unique<graphics::fluid::FluidComputeSession>();
+    if (gpuBackendActive_ && (config.preset == SessionPreset::coupled || config.preset == SessionPreset::ocean))
+        gpuExtrasSession_ = std::make_unique<graphics::fluid::FluidExtrasComputeSession>();
+    if (config.preset == SessionPreset::ocean && !UpdateOcean(0.0, error)) return false;
     configured_ = true;
     return true;
 }
@@ -375,6 +401,9 @@ double FluidSession::simulationSeconds() const {
     switch (config_.preset) {
         case SessionPreset::smoke:
         case SessionPreset::explosion:
+        case SessionPreset::dam_break:
+        case SessionPreset::fountain:
+        case SessionPreset::coupled:
         case SessionPreset::pour:
         case SessionPreset::ocean: return domainSimulationSeconds_;
         default: return elapsedSeconds_;
@@ -419,7 +448,17 @@ bool FluidSession::AdvanceHostTicks(unsigned hostTicks, std::string& error,
         // lets every successful field step commit with matching session time.
         const double scaledDt = kDt * config_.smokeTimeScale;
         for (; completedTicks < hostTicks; ++completedTicks) {
-            if (scaledDt > 0.0 && !smokeVolume_.Advance(scaledDt, error)) {
+            bool advancedOnGpu = false;
+            if (scaledDt > 0.0 && gpuBackendActive_) {
+                advancedOnGpu = smokeVolume_.AdvanceGpu(*gpuDevice_, scaledDt, error);
+                if (!advancedOnGpu) {
+                    UseCpuFallback(error);
+                    error.clear();
+                } else if (smokeVolume_.lastAdvanceUsedGpu()) {
+                    gpuStepSucceeded_ = true;
+                }
+            }
+            if (scaledDt > 0.0 && !advancedOnGpu && !smokeVolume_.Advance(scaledDt, error)) {
                 elapsedSeconds_ += double(completedTicks) * kDt;
                 return false;
             }
@@ -431,9 +470,11 @@ bool FluidSession::AdvanceHostTicks(unsigned hostTicks, std::string& error,
 
     const double hostTime = double(hostTicks) * kDt;
     if (config_.preset == SessionPreset::ocean || config_.preset == SessionPreset::floating_sphere) {
-        if (config_.preset == SessionPreset::ocean)
-            domainSimulationSeconds_ += hostTime * config_.waterTimeScale;
-        else if (ownsPhysicsWorld_ && !physicsExternallyStepped_)
+        if (config_.preset == SessionPreset::ocean) {
+            const double target = domainSimulationSeconds_ + hostTime * config_.waterTimeScale;
+            if (target != domainSimulationSeconds_ && !UpdateOcean(target, error)) return false;
+            domainSimulationSeconds_ = target;
+        } else if (ownsPhysicsWorld_ && !physicsExternallyStepped_)
             for (unsigned i = 0; i < hostTicks; ++i) simulation::step_once();
         elapsedSeconds_ += hostTime;
         completedTicks = hostTicks;
@@ -446,6 +487,30 @@ bool FluidSession::AdvanceHostTicks(unsigned hostTicks, std::string& error,
     const unsigned dueSteps = unsigned(std::floor((total + 1e-12) / kDt));
     if (!dueSteps) {
         domainAccumulatorSeconds_ = total;
+        elapsedSeconds_ += hostTime;
+        completedTicks = hostTicks;
+        return true;
+    }
+    if (config_.preset == SessionPreset::fountain || config_.preset == SessionPreset::coupled) {
+        // A host tick can contain up to four water steps. Commit each batch with its clock.
+        const bool fountain = config_.preset == SessionPreset::fountain;
+        WaterFountain savedFountain;
+        CoupledWaterSphere savedCoupled;
+        if (dueSteps > 1) {
+            if (fountain) savedFountain = fountain_;
+            else savedCoupled = coupled_;
+        }
+        for (unsigned i = 0; i < dueSteps; ++i) {
+            if (!AdvanceWaterEffectStep(error)) {
+                if (dueSteps > 1) {
+                    if (fountain) fountain_ = std::move(savedFountain);
+                    else coupled_ = std::move(savedCoupled);
+                }
+                return false;
+            }
+        }
+        domainAccumulatorSeconds_ = std::max(0.0, total - double(dueSteps) * kDt);
+        domainSimulationSeconds_ += double(dueSteps) * kDt;
         elapsedSeconds_ += hostTime;
         completedTicks = hostTicks;
         return true;
@@ -479,6 +544,66 @@ bool FluidSession::AdvanceHostTicks(unsigned hostTicks, std::string& error,
     domainSimulationSeconds_ += double(dueSteps) * kDt;
     elapsedSeconds_ += hostTime;
     completedTicks = hostTicks;
+    return true;
+}
+
+const std::vector<Particle>& FluidSession::liquidParticles() const {
+    if (config_.preset == SessionPreset::fountain) return fountain_.particles();
+    if (config_.preset == SessionPreset::coupled) return coupled_.waterParticles();
+    return liquid_.particles();
+}
+
+void FluidSession::UseCpuFallback(const std::string& reason) {
+    solverFallbackReason_ = reason;
+    gpuBackendActive_ = false;
+    gpuStepSucceeded_ = false;
+}
+
+bool FluidSession::AdvanceWaterEffectStep(std::string& error) {
+    const bool fountain = config_.preset == SessionPreset::fountain;
+    if (gpuBackendActive_) {
+        const bool ok = fountain
+            ? fountain_.AdvanceFixedStepGpu(*gpuDevice_, *gpuComputeSession_, error)
+            : coupled_.AdvanceFixedStepGpu(*gpuDevice_, *gpuComputeSession_, *gpuExtrasSession_, error);
+        if (ok) {
+            gpuStepSucceeded_ = true;
+            return true;
+        }
+        UseCpuFallback(error);
+        error.clear();
+    }
+    return fountain ? fountain_.AdvanceFixedStep(error) : coupled_.AdvanceFixedStep(error);
+}
+
+bool FluidSession::UpdateOcean(double seconds, std::string& error) {
+    // Include the smaller CLI sampling window after the full visible water surface.
+    static const auto coordinates = [] {
+        std::vector<std::array<float,2>> result;
+        for (unsigned z=0; z<=OceanPatchCells; ++z) for (unsigned x=0; x<=OceanPatchCells; ++x)
+            result.push_back({OceanPatchHalfWidth * (2.0f*x/OceanPatchCells - 1.0f),
+                              OceanPatchHalfWidth * (2.0f*z/OceanPatchCells - 1.0f)});
+        for (int z=-8; z<=8; ++z) for (int x=-8; x<=8; ++x) result.push_back({x*.22f,z*.22f});
+        return result;
+    }();
+    const auto* flow = config_.flowMap ? &*config_.flowMap : nullptr;
+    if (gpuBackendActive_) {
+        const auto report = gpuExtrasSession_->DispatchOceanSamples(*gpuDevice_, coordinates, kOceanPresetWaves,
+            3.0f, config_.flowMetersPerSecond, 0.0f, seconds, flow, oceanSamples_);
+        if (report.success) {
+            gpuStepSucceeded_ = true;
+            return true;
+        }
+        UseCpuFallback(report.detail);
+    }
+    std::vector<OceanSample> next(coordinates.size());
+    for (size_t i=0; i<coordinates.size(); ++i) {
+        if (!SampleOcean(kOceanPresetWaves, 3, config_.flowMetersPerSecond, 0,
+                coordinates[i][0], coordinates[i][1], seconds, next[i], flow)) {
+            error = "Ocean surface sample failed";
+            return false;
+        }
+    }
+    oceanSamples_ = std::move(next);
     return true;
 }
 
@@ -584,14 +709,19 @@ bool FluidSession::Sample(SessionSnapshot& snapshot, std::string& error) const {
         }
         next.totalMassKg = smokeMassKg_;
         next.seconds = volume->timeSeconds;
-    } else if (config_.preset == SessionPreset::pour) {
-        for (const auto& p : liquid_.particles()) {
+    } else if (HasLiquidSurface(config_.preset)) {
+        for (const auto& p : liquidParticles()) {
+            next.totalMassKg += p.massKg;
             next.positions.push_back(p.position);
             next.velocities.push_back(p.velocity);
             next.densityKgPerM3.push_back(1000.0f);
         }
-        next.totalMassKg = liquid_.total_mass_kg();
-        next.maxDensityError = liquid_.last_max_density_error();
+        if (config_.preset == SessionPreset::pour && !gpuStepSucceeded_ && domainSimulationSeconds_ > 0.0)
+            next.maxDensityError = liquid_.last_max_density_error();
+        if (config_.preset == SessionPreset::coupled) {
+            next.coupledBody = coupled_.state();
+            next.submergedFraction = next.coupledBody->submergedFraction;
+        }
     } else if (config_.preset == SessionPreset::floating_sphere) {
         simulation::body_transform transform;
         if (!simulation::body_get_transform(sphereBody_, transform)) {
@@ -609,13 +739,7 @@ bool FluidSession::Sample(SessionSnapshot& snapshot, std::string& error) const {
             {transform.position.x,transform.position.y,transform.position.z}, kSphereRadius,
             kWaterline, 1000.0f, next.totalMassKg, {0,-9.81f,0}, kSolverDt).submergedFraction;
     } else if (config_.preset == SessionPreset::ocean) {
-        for (int z=-8;z<=8;++z) for (int x=-8;x<=8;++x) {
-            OceanSample sample;
-            if (!SampleOcean(kOceanPresetWaves,3,config_.flowMetersPerSecond,0,x*.22f,z*.22f,
-                             domainSimulationSeconds_, sample, config_.flowMap ? &*config_.flowMap : nullptr)) {
-                error = "Ocean surface sample failed";
-                return false;
-            }
+        for (const auto& sample : std::span<const OceanSample>(oceanSamples_).subspan(oceanSurface().size())) {
             next.positions.push_back(sample.position);
             next.velocities.push_back(sample.velocity);
         }
@@ -638,6 +762,10 @@ void FluidSession::Reset() {
         gpuComputeSession_->Reset();
         gpuComputeSession_.reset();
     }
+    gpuExtrasSession_.reset();
+    oceanSamples_.clear();
+    fountain_.Reset();
+    coupled_.Reset();
     smokeVolume_.Reset();
     if (sphereBody_) {
         simulation::body_clear_water_surface(sphereBody_);

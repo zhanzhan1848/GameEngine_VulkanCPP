@@ -750,7 +750,7 @@ bool publish_float_sphere_pose(StandardRenderPipeline* pipeline,
     // update republishes the live body pose and creates the opaque entity.
     if (!pipeline->GetCurrentScene()) return true;
     if (g_float_sphere_geometry_id == kInvalidFloatSphereId) {
-        const f32 params[] = {0.15f, 32.0f, 24.0f};
+        const f32 params[] = {1.0f, 32.0f, 24.0f};
         const u64 meshId = ProceduralMeshCreate(0, params, 3);
         if (meshId == kInvalidFloatSphereId) return false;
         g_float_sphere_geometry_id = meshId;
@@ -760,13 +760,14 @@ bool publish_float_sphere_pose(StandardRenderPipeline* pipeline,
         if (entityId == kInvalidFloatSphereId) return false;
         g_float_sphere_entity_id = entityId;
     }
-    const auto& p = snapshot.positions.front();
+    const auto& p = snapshot.coupledBody ? snapshot.coupledBody->spherePositionMeters : snapshot.positions.front();
     const auto orientation = snapshot.orientations.empty()
         ? primal::fluid::Vec3{0.0f, 0.0f, 0.0f}
         : snapshot.orientations.front();
     const f32 position[] = {p[0], p[1], p[2]};
     const f32 rotation[] = {orientation[0], orientation[1], orientation[2]};
-    const f32 scale[] = {1.0f, 1.0f, 1.0f};
+    const f32 radius = snapshot.coupledBody ? snapshot.coupledBody->sphereRadiusMeters : 0.15f;
+    const f32 scale[] = {radius, radius, radius};
     SetEntityTransform(static_cast<id::id_type>(g_float_sphere_entity_id),
                        position, rotation, scale);
     return true;
@@ -793,9 +794,10 @@ void stop_fluid_session() {
             pipeline->ClearFluidVolumeGrid();
             pipeline->SetFluidParticles({});
         }
-        if (g_fluid_session->preset() == primal::fluid::SessionPreset::pour)
+        if (primal::fluid::HasLiquidSurface(g_fluid_session->preset()))
             pipeline->SetFluidParticles({});
-        if (g_fluid_session->preset() == primal::fluid::SessionPreset::floating_sphere)
+        if (g_fluid_session->preset() == primal::fluid::SessionPreset::floating_sphere ||
+            g_fluid_session->preset() == primal::fluid::SessionPreset::coupled)
             unregister_float_sphere_entity();
         if (g_fluid_session->preset() == primal::fluid::SessionPreset::smoke) {
             pipeline->SetFluidParticles({});
@@ -857,7 +859,7 @@ bool publish_fluid_ocean(StandardRenderPipeline* pipeline, RenderScene* scene,
     if (!g_fluid_ocean_mesh || !pipeline || !scene) return true;
     auto* device = pipeline->GetDevice();
     return device && command && g_fluid_ocean_mesh->PublishFrame(
-        device, scene, command, frameIndex, g_fluid_session ? g_fluid_session->simulationSeconds() : 0.0);
+        device, scene, command, frameIndex, g_fluid_session->simulationSeconds(), g_fluid_session->oceanSurface());
 }
 
 bool publish_fluid_liquid(StandardRenderPipeline* pipeline,
@@ -924,7 +926,7 @@ bool set_fluid_snapshot() {
         PRIMAL_LOG_STREAM(Info, "Engine") << "[FluidSession] solver backend " << backendStatus << std::endl;
     }
     if (g_fluid_session->smokeVolume()) return true;
-    if (g_fluid_session->preset() == primal::fluid::SessionPreset::pour) {
+    if (primal::fluid::HasLiquidSurface(g_fluid_session->preset())) {
         primal::fluid::LiquidSurfaceMeshData surface;
         std::string surfaceError;
         if (!primal::fluid::BuildLiquidSurfaceMesh(
@@ -934,6 +936,7 @@ bool set_fluid_snapshot() {
                 << surfaceError << std::endl;
             return false;
         }
+        if (snapshot.coupledBody && !publish_float_sphere_pose(pipeline, snapshot)) return false;
         g_fluid_liquid_surface = std::move(surface);
         return pipeline->SetFluidParticles({});
     }
@@ -1166,9 +1169,10 @@ EDITOR_INTERFACE u32 FluidSessionStartCase(const char* case_file) {
         auto* device = pipeline->GetDevice();
         auto mesh = std::make_unique<graphics::fluid::OceanMesh>();
         graphics::fluid::OceanGridDesc desc;
-        desc.minX = -8.0f; desc.maxX = 8.0f; desc.minZ = -8.0f; desc.maxZ = 8.0f;
+        const float extent = primal::fluid::FluidSession::OceanPatchHalfWidth;
+        desc.minX = -extent; desc.maxX = extent; desc.minZ = -extent; desc.maxZ = extent;
         desc.baseY = config.preset == primal::fluid::SessionPreset::floating_sphere ? 0.4f : 0.0f;
-        desc.depthMeters = 3.0f; desc.flowX = config.flowMetersPerSecond; desc.resolution = 64;
+        desc.depthMeters = 3.0f; desc.flowX = config.flowMetersPerSecond; desc.resolution = primal::fluid::FluidSession::OceanPatchCells;
         if (config.preset == primal::fluid::SessionPreset::ocean) {
             const auto& waves = primal::fluid::kOceanPresetWaves;
             desc.waves.assign(waves.begin(), waves.end());
@@ -1184,7 +1188,7 @@ EDITOR_INTERFACE u32 FluidSessionStartCase(const char* case_file) {
         if (auto* renderer = pipeline->GetForwardRenderer())
             renderer->SetOceanMesh(g_fluid_ocean_mesh.get());
     }
-    if (config.preset == primal::fluid::SessionPreset::pour) {
+    if (primal::fluid::HasLiquidSurface(config.preset)) {
         auto* device = pipeline->GetDevice();
         auto mesh = std::make_unique<graphics::fluid::LiquidMesh>();
         if (!device || !mesh->Initialize(device)) {
@@ -1289,7 +1293,7 @@ EDITOR_INTERFACE u32 FluidSessionReadClockSample(FluidClockSample* sample) {
         hashValues(state.velocities);
         hashValues(state.orientations);
         hashValues(state.densityKgPerM3);
-        hashValues(std::array{state.totalMassKg, state.maxDensityError, state.submergedFraction});
+        hashValues(std::array{state.totalMassKg, state.maxDensityError.value_or(0.0f), state.submergedFraction});
     }
     *sample = result;
     return 1;
@@ -1346,7 +1350,7 @@ EDITOR_INTERFACE u32 FluidSessionGetPreviewBounds(f32* minimum, f32* maximum) {
         }
         return 2;
     }
-    if (g_fluid_session->preset() != primal::fluid::SessionPreset::pour) return 0;
+    if (!primal::fluid::HasLiquidSurface(g_fluid_session->preset())) return 0;
     // Includes the initial block, landing area and subsequent spread across the basin.
     const float halfWidth = g_fluid_session->liquidBasinHalfWidthMeters() + 0.10f;
     const std::array<f32,3> low{-halfWidth,0.0f,-halfWidth},
