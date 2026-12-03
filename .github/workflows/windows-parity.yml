@@ -214,15 +214,19 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
 
       - name: Build Vulkan shaders for the parity captures
-        shell: bash
+        shell: powershell
         env:
           PYTHONUTF8: '1'
           PRIMAL_SHADER_PYTHON: python
         run: |
-          export PATH="$(dirname "$(cygpath -u "$PRIMAL_CI_NAGA")"):$PATH"
-          shaders=Engine/Graphics/Vulkan/shaders
-          bash "$shaders/build_spv.sh"
-          bash "$shaders/Forward/build_spv.sh"
+          # The runner's system32 bash.exe launches WSL. Use Git for Windows
+          # so the native shader tools see the same checkout as MSBuild.
+          $bash = (Resolve-Path (Join-Path (git --exec-path) '../../../bin/bash.exe')).Path
+          $env:PATH = "$(Split-Path -Parent $env:PRIMAL_CI_NAGA);$env:PATH"
+          foreach ($script in 'Engine/Graphics/Vulkan/shaders/build_spv.sh', 'Engine/Graphics/Vulkan/shaders/Forward/build_spv.sh') {
+            & $bash --noprofile --norc $script
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           python scripts/build_vulkan_tangent_frame_spv.py
 
       - name: Configure CMake (VS2022 x64 Release, dual backend)
