@@ -1,0 +1,165 @@
+name: Fluid CPU and GPU
+run-name: Fluid comparison · ${{ inputs.ref || (github.event_name == 'schedule' && 'dev') || github.ref_name }}
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/fluid-gpu.yml'
+      - 'Testing/Fluid/**'
+      - 'EngineTest/IntegrationTests/*Fluid*'
+      - 'EngineTest/IntegrationTests/CMakeLists.txt'
+      - 'Engine/Fluid/**'
+      - 'Engine/Graphics/Fluid/**'
+      - 'Engine/Graphics/RHI/**'
+      - 'Engine/Graphics/**/Fluid/**'
+      - 'Engine/Graphics/Utils/ShaderRegistry.*'
+      - 'Engine/cmake/FluidGpuShaders.cmake'
+      - 'Engine/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'scripts/build_d3d12_shaders.py'
+      - 'scripts/dawn_native_revision.txt'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Repository branch, tag or SHA to test
+        default: dev
+        type: string
+      frames:
+        description: Frames per hardware scene (2–1800)
+        default: '65'
+        type: string
+  schedule:
+    - cron: '30 20 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  revision:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - id: resolve
+        uses: actions/github-script@v7
+        env:
+          TEST_REF: ${{ inputs.ref || (github.event_name == 'schedule' && 'dev') || github.sha }}
+        with:
+          script: |
+            const {data} = await github.rest.repos.getCommit({...context.repo, ref: process.env.TEST_REF})
+            core.setOutput('sha', data.sha)
+            core.info(data.sha)
+
+  compare:
+    needs: revision
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            name: Windows · D3D12 and Vulkan
+            runner: [self-hosted, Windows, X64, D3D12, Vulkan]
+            backends: 'D3D12 Vulkan'
+            policy: hardware
+          - platform: macos
+            name: macOS · ${{ vars.FLUID_MACOS_BACKENDS || 'Metal' }}
+            runner: ${{ vars.FLUID_MACOS_RUNNER || 'macos-15' }}
+            backends: ${{ vars.FLUID_MACOS_BACKENDS || 'Metal' }}
+            policy: ${{ vars.FLUID_MACOS_RUNNER && 'hardware' || 'metal-hosted' }}
+          - platform: linux
+            name: ${{ vars.FLUID_LINUX_GPU_RUNNER && 'Linux · hardware Vulkan' || 'Linux · Vulkan software smoke' }}
+            runner: ${{ vars.FLUID_LINUX_GPU_RUNNER || 'ubuntu-24.04' }}
+            backends: 'Vulkan'
+            policy: ${{ vars.FLUID_LINUX_GPU_RUNNER && 'hardware' || 'software' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 100
+    concurrency:
+      group: fluid-gpu-${{ matrix.platform }}-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      FLUID_BACKENDS: ${{ matrix.backends }}
+      FLUID_ADAPTER_POLICY: ${{ matrix.policy }}
+      FLUID_FRAMES: ${{ matrix.policy == 'software' && '3' || inputs.frames || '65' }}
+      FLUID_RUN_DIR: fluid-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: fluid-src
+          ref: ${{ needs.revision.outputs.sha }}
+          persist-credentials: false
+
+      - name: Initialize native dependencies
+        working-directory: fluid-src
+        shell: bash
+        run: |
+          git submodule update --init --depth 1 -- third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+
+      - name: Install Linux software Vulkan and build tools
+        if: matrix.policy == 'software'
+        shell: bash
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libvulkan-dev vulkan-validationlayers mesa-vulkan-drivers glslang-tools spirv-tools libx11-dev zlib1g-dev
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test -f "${icds[0]}"
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=${icds[0]}" >> "$GITHUB_ENV"
+
+      - name: Initialize pinned native Dawn
+        if: matrix.platform == 'macos' && contains(matrix.backends, 'Dawn')
+        working-directory: fluid-src
+        shell: bash
+        run: |
+          revision=$(cat scripts/dawn_native_revision.txt)
+          git init -q third_party/dawn
+          git -C third_party/dawn fetch --depth 1 https://github.com/google/dawn.git "$revision"
+          git -C third_party/dawn checkout -q --detach FETCH_HEAD
+          test "$(git -C third_party/dawn rev-parse HEAD)" = "$revision"
+
+      - name: Validate report contracts
+        working-directory: fluid-src
+        shell: python
+        run: |
+          import subprocess, sys
+          subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "Testing/Fluid", "-p", "test_run_gpu_ci.py"], check=True)
+
+      - name: Build fluid solvers and shaders
+        working-directory: fluid-src
+        shell: python
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+          build = Path(os.environ["RUNNER_TEMP"]) / (os.environ["FLUID_RUN_DIR"] + "-build")
+          output = Path(os.environ["RUNNER_TEMP"]) / os.environ["FLUID_RUN_DIR"]
+          subprocess.run([sys.executable, "Testing/Fluid/build_gpu_ci.py", "--build-dir", str(build),
+                          "--output", str(output), "--backends", *os.environ["FLUID_BACKENDS"].split()], check=True)
+
+      - name: Compare all eight scenes
+        working-directory: fluid-src
+        shell: python
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+          output = Path(os.environ["RUNNER_TEMP"]) / os.environ["FLUID_RUN_DIR"]
+          binary = (output / "binary-path.txt").read_text(encoding="utf-8").strip()
+          failed = []
+          for backend in os.environ["FLUID_BACKENDS"].split():
+              cmd = [sys.executable, "Testing/Fluid/run_gpu_ci.py", "--binary", binary, "--backend", backend,
+                     "--adapter-policy", os.environ["FLUID_ADAPTER_POLICY"], "--frames", os.environ["FLUID_FRAMES"],
+                     "--output", str(output / backend)]
+              if subprocess.run(cmd).returncode:
+                  failed.append(backend)
+          if failed:
+              sys.exit("Failed fluid comparison: " + ", ".join(failed))
+
+      - name: Keep build logs, measurements and machine details
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fluid-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ env.FLUID_RUN_DIR }}/
+          retention-days: 30
+          if-no-files-found: warn
