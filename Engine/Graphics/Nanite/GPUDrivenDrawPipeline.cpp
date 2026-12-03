@@ -3660,7 +3660,7 @@ bool GPUDrivenDrawPipeline::InitializeShadowResources(u32 num_instances, u32 max
 
     // --- Shadow depth descriptor layout (8 bindings) ---
     {
-        rhi::DescriptorSetLayoutBinding depthBindings[8];
+        rhi::DescriptorSetLayoutBinding depthBindings[10]{};
         for (int i = 0; i < 8; ++i) {
             depthBindings[i].binding = i;
             depthBindings[i].descriptorCount = 1;
@@ -3678,7 +3678,13 @@ bool GPUDrivenDrawPipeline::InitializeShadowResources(u32 num_instances, u32 max
         if (device_->GetPlatform() == rhi::RHIPlatform::Dawn)
             for (int i = 1; i < 8; ++i) depthBindings[i].readonly = true;
 
-        rhi::DescriptorSetLayoutDesc depthLayoutDesc{ .bindingCount = 8, .bindings = depthBindings };
+        u32 bindingCount = 8;
+        if (device_->GetPlatform()==rhi::RHIPlatform::Vulkan) {
+            depthBindings[8] = {8,rhi::DescriptorType::StorageBuffer,1,rhi::ShaderStage::Vertex,nullptr};
+            depthBindings[9] = {9,rhi::DescriptorType::StorageBuffer,1,rhi::ShaderStage::Pixel,nullptr};
+            bindingCount = 10;
+        }
+        rhi::DescriptorSetLayoutDesc depthLayoutDesc{ .bindingCount = bindingCount, .bindings = depthBindings };
         shadow_depth_set_layout_ = device_->CreateDescriptorSetLayout(depthLayoutDesc);
         if (shadow_depth_set_layout_ == rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) PRIMAL_SHADOW_INIT_FAIL();
 
@@ -3710,6 +3716,19 @@ bool GPUDrivenDrawPipeline::InitializeShadowResources(u32 num_instances, u32 max
         if (shadow_depth_pipeline_ == rhi::handles::INVALID_PIPELINE) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[Shadow] Failed to create shadow depth graphics pipeline" << std::endl;
             PRIMAL_SHADOW_INIT_FAIL();
+        }
+        if (device_->GetPlatform()==rhi::RHIPlatform::Vulkan) {
+            auto code=LoadShaderBytecode("ShadowDepthMasked","shadow_depth_vs",device_);
+            if (!code.empty()) {
+                const auto vs=device_->CreateShader(code.data(),code.size(),rhi::ShaderStage::Vertex,"shadow_depth_vs");
+                const auto fs=device_->CreateShader(code.data(),code.size(),rhi::ShaderStage::Pixel,"shadow_mask_fs");
+                if (vs!=rhi::handles::INVALID_SHADER && fs!=rhi::handles::INVALID_SHADER) {
+                    desc.vertexShader=vs; desc.pixelShader=fs;
+                    shadow_mask_pipeline_=device_->CreateGraphicsPipeline(desc);
+                }
+                if (vs!=rhi::handles::INVALID_SHADER) device_->DestroyShader(vs);
+                if (fs!=rhi::handles::INVALID_SHADER) device_->DestroyShader(fs);
+            }
         }
     }
 
@@ -3991,6 +4010,9 @@ void GPUDrivenDrawPipeline::ShutdownShadowResources() {
 
     if (shadow_cull_pipeline_ != rhi::handles::INVALID_PIPELINE) { device_->DestroyPipeline(shadow_cull_pipeline_); shadow_cull_pipeline_ = rhi::handles::INVALID_PIPELINE; }
     if (shadow_finalize_pipeline_ != rhi::handles::INVALID_PIPELINE) { device_->DestroyPipeline(shadow_finalize_pipeline_); shadow_finalize_pipeline_ = rhi::handles::INVALID_PIPELINE; }
+    if (shadow_mask_pipeline_ != rhi::handles::INVALID_PIPELINE) {
+        device_->DestroyPipeline(shadow_mask_pipeline_); shadow_mask_pipeline_=rhi::handles::INVALID_PIPELINE;
+    }
     if (shadow_depth_pipeline_ != rhi::handles::INVALID_PIPELINE) { device_->DestroyPipeline(shadow_depth_pipeline_); shadow_depth_pipeline_ = rhi::handles::INVALID_PIPELINE; }
     if (shadow_moments_pipeline_ != rhi::handles::INVALID_PIPELINE) { device_->DestroyPipeline(shadow_moments_pipeline_); shadow_moments_pipeline_ = rhi::handles::INVALID_PIPELINE; }
     if (shadow_blit_pipeline_ != rhi::handles::INVALID_PIPELINE) { device_->DestroyPipeline(shadow_blit_pipeline_); shadow_blit_pipeline_ = rhi::handles::INVALID_PIPELINE; }
@@ -4357,9 +4379,11 @@ bool GPUDrivenDrawPipeline::ExecuteShadowRaster(rhi::RHICommandBuffer* cmd_buffe
     }
 
     // Update descriptor set (8 bindings)
-    rhi::DescriptorBufferInfo bufInfos[8];
-    rhi::WriteDescriptorSet writes[8];
-    for (int i = 0; i < 8; ++i) {
+    const u32 bindingCount=HasWorldMaskedMaterials() ? 10u : 8u;
+    if (GetShadowDepthPipeline()==rhi::handles::INVALID_PIPELINE) return false;
+    rhi::DescriptorBufferInfo bufInfos[10];
+    rhi::WriteDescriptorSet writes[10];
+    for (u32 i = 0; i < bindingCount; ++i) {
         writes[i] = {};  // Zero-initialize to avoid uninitialized fields
         writes[i].dstSet = ds;
         writes[i].dstBinding = i;
@@ -4378,7 +4402,9 @@ bool GPUDrivenDrawPipeline::ExecuteShadowRaster(rhi::RHICommandBuffer* cmd_buffe
     bufInfos[6] = { global_meshlet_triangles_buffer_, 0, ~0ULL };
     bufInfos[7] = { global_vertex_buffer_, 0, ~0ULL };
 
-    device_->UpdateDescriptorSets(8, writes);
+    bufInfos[8] = {global_element_buffer_,0,~0ULL};
+    bufInfos[9] = {global_material_data_buffer_,0,~0ULL};
+    device_->UpdateDescriptorSets(bindingCount,writes);
 
     // Begin depth-only render pass
     rhi::RenderPassDesc rpDesc{};
@@ -4392,7 +4418,7 @@ bool GPUDrivenDrawPipeline::ExecuteShadowRaster(rhi::RHICommandBuffer* cmd_buffe
     cmd_buffer->SetViewport({{0, 0}, {2048.0f, 2048.0f}, 0, 1});
     cmd_buffer->SetScissor({{0, 0}, {2048, 2048}});
 
-    cmd_buffer->BindGraphicsPipeline(shadow_depth_pipeline_);
+    cmd_buffer->BindGraphicsPipeline(GetShadowDepthPipeline());
     rhi::DescriptorSetHandle dsHandle = ds;
     cmd_buffer->BindDescriptorSets(rhi::PipelineBindPoint::Graphics, shadow_depth_layout_, 0, 1, &dsHandle, 0, nullptr);
 

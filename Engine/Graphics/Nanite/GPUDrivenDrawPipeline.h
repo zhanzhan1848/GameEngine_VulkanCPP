@@ -263,12 +263,12 @@ public:
 
     rhi::DescriptorSetLayoutHandle GetShadowDepthSetLayout() const { return shadow_depth_set_layout_; }
     rhi::PipelineLayoutHandle GetShadowDepthLayout() const { return shadow_depth_layout_; }
-    rhi::PipelineHandle GetShadowDepthPipeline() const { return shadow_depth_pipeline_; }
+    rhi::PipelineHandle GetShadowDepthPipeline() const { return HasWorldMaskedMaterials() ? shadow_mask_pipeline_ : shadow_depth_pipeline_; }
 
     bool CanSupplyShadowDepth(u32 count) const {
         return shadow_initialized_ && count != 0 && count <= shadow_max_clusters_ &&
                count == cluster_map_entry_count_ && count == cpu_meshlet_cache_.size() &&
-               shadow_depth_pipeline_ != rhi::handles::INVALID_PIPELINE &&
+               GetShadowDepthPipeline() != rhi::handles::INVALID_PIPELINE &&
                shadow_blit_pipeline_ != rhi::handles::INVALID_PIPELINE;
     }
 
@@ -687,6 +687,7 @@ private:
 
     rhi::PipelineHandle shadow_cull_pipeline_{ rhi::handles::INVALID_PIPELINE };    // Compute: cluster culling
     rhi::PipelineHandle shadow_depth_pipeline_{ rhi::handles::INVALID_PIPELINE };   // Graphics: depth-only raster
+    rhi::PipelineHandle shadow_mask_pipeline_{ rhi::handles::INVALID_PIPELINE };
     rhi::PipelineHandle shadow_moments_pipeline_{ rhi::handles::INVALID_PIPELINE }; // Graphics: VSM moments raster (ShadowDepth VS + moments FS)
     rhi::PipelineHandle shadow_finalize_pipeline_{ rhi::handles::INVALID_PIPELINE }; // Compute: finalize indirect args
     rhi::PipelineHandle shadow_blit_pipeline_{ rhi::handles::INVALID_PIPELINE };    // Compute: D32→R32 blit

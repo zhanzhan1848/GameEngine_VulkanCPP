@@ -21,10 +21,41 @@ def surface_fragment(source):
     return source + "\n" + (ROOT / "WorldSurfaceMaterial.wgsl").read_text()
 
 
+def masked_shadow(source):
+    vs_interface="@builtin(position) position: vec4<f32>,"
+    vertex="    out.position = clip;"
+    if source.count(vs_interface)!=1 or source.count(vertex)!=1:
+        raise ValueError("Unexpected Nanite shadow vertex layout")
+    source=source.replace(vs_interface,vs_interface+"""
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) material_id: u32,""")
+    source=source.replace(vertex,vertex+"""
+    let offset=global_vertex_idx*6u+4u;
+    out.uv=vec2<f32>(bitcast<f32>(elements[offset]),1.0-bitcast<f32>(elements[offset+1u]));
+    out.material_id=cmap.data.z;""")
+    return source+"""
+@group(0) @binding(8) var<storage, read> elements: array<u32>;
+@group(0) @binding(9) var<storage, read> material_data: array<u32>;
+@fragment
+fn shadow_mask_fs(in: VSOut) {
+    let id=in.material_id;
+    let record=surface_record(id);
+    if (record!=0u) {
+        let scale=vec2<f32>(bitcast<f32>(material_data[id*12u+9u]),bitcast<f32>(material_data[id*12u+10u]));
+        if (!surface_covered(record,in.uv*scale)) {discard;}
+    }
+}
+"""+(ROOT/"WorldSurfaceMaterial.wgsl").read_text()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         variant = Path(directory) / "draw.wgsl"
         variant.write_text(surface_fragment((ROOT / "GPUDrivenDraw.wgsl").read_text()))
         out = ROOT / "GPUDrivenDrawSurface.spv"
+        subprocess.run(["naga", str(variant), str(out)], check=True)
+        subprocess.run(["spirv-val", str(out)], check=True)
+        variant.write_text(masked_shadow((ROOT / "../../../Dawn/shaders/Nanite/ShadowDepth.wgsl").read_text()))
+        out = ROOT / "ShadowDepthMasked.spv"
         subprocess.run(["naga", str(variant), str(out)], check=True)
         subprocess.run(["spirv-val", str(out)], check=True)

@@ -138,17 +138,20 @@ WorldShadowPages WorldShadowAtlas::AddPass(RenderGraph& graph, nanite::GPUDriven
     for (u32 i=0; i<pages.size(); ++i) {
         if (slot.sets[i] == handles::INVALID_DESCRIPTOR_SET) slot.sets[i] = d.CreateDescriptorSet({setLayout});
         if (slot.sets[i] == handles::INVALID_DESCRIPTOR_SET) return result;
-        std::array<DescriptorBufferInfo, 8> buffers{};
+        const u32 bindingCount=draw.HasWorldMaskedMaterials() ? 10u : 8u;
+        std::array<DescriptorBufferInfo, 10> buffers{};
         buffers[0] = {slot.uniforms, i*kUniformStride, sizeof(DepthUniform)};
         buffers[1] = {slot.clusters, 0, u64(clusters)*sizeof(u32)};
         for (u32 j=0; j<sources.size(); ++j) buffers[2+j] = {sources[j], 0, ~u64(0)};
-        std::array<WriteDescriptorSet, 8> writes{};
-        for (u32 j=0; j<writes.size(); ++j) {
+        buffers[8]={draw.GetGlobalElementBuffer(),0,~u64(0)};
+        buffers[9]={draw.GetMaterialDataBuffer(),0,~u64(0)};
+        std::array<WriteDescriptorSet, 10> writes{};
+        for (u32 j=0; j<bindingCount; ++j) {
             writes[j].dstSet = slot.sets[i]; writes[j].dstBinding = j;
             writes[j].descriptorType = j ? DescriptorType::StorageBuffer : DescriptorType::UniformBuffer;
             writes[j].bufferInfo = &buffers[j];
         }
-        d.UpdateDescriptorSets(u32(writes.size()), writes.data());
+        d.UpdateDescriptorSets(bindingCount, writes.data());
     }
     result.views = slot.views;
     result.count = u32(pages.size());
