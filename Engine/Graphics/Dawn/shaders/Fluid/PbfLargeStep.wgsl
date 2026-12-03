@@ -36,6 +36,9 @@ struct LambdaBuffer { values: array<f32> }
 // live makes each marked arithmetic boundary observable to WGSL lowering, so
 // multiply/add pairs cannot be contracted across the binary32 round trip.
 fn round32(value: f32) -> f32 { return bitcast<f32>(bitcast<u32>(value) ^ params.dispatchControl.z); }
+fn round2(value: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(round32(value.x), round32(value.y));
+}
 fn round3(value: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(round32(value.x), round32(value.y), round32(value.z));
 }
@@ -123,7 +126,7 @@ fn spikyGradient(difference: vec3<f32>, distance: f32, radius: f32) -> vec3<f32>
     return round3(difference * scale);
 }
 fn safeNormal(value: vec3<f32>, magnitude: f32) -> vec3<f32> {
-    if (magnitude > 1.0e-8) { return value * (1.0 / magnitude); }
+    if (magnitude > 1.0e-8) { return round3(value * round32(1.0 / magnitude)); }
     return vec3<f32>(0.0, 1.0, 0.0);
 }
 fn quantizePosition(value: vec3<f32>) -> vec3<f32> {
@@ -218,27 +221,34 @@ fn projectPositionConstraints(positionInput: vec3<f32>, radius: f32, obstacleCou
                          params.boundsMaximum.xyz - vec3<f32>(radius));
         for (var j = 0u; j < obstacleCount; j += 1u) {
             let sphere = obstacles.obstacles[j].centerRadius;
-            let offset = position - sphere.xyz;
+            let offset = round3(position - sphere.xyz);
             let distance = lengthStable(offset);
-            let minimumDistance = sphere.w + radius;
-            if (distance < minimumDistance) { position = sphere.xyz + safeNormal(offset, distance) * minimumDistance; }
+            let minimumDistance = round32(sphere.w + radius);
+            if (distance < minimumDistance) {
+                let projectedOffset = round3(safeNormal(offset, distance) * minimumDistance);
+                position = round3(sphere.xyz + projectedOffset);
+            }
         }
         let floorY = params.boundsMinimum.y + radius;
         if (position.y <= floorY + 1.0e-4) {
             position.y = max(position.y, floorY);
             for (var j = 0u; j < obstacleCount; j += 1u) {
                 let sphere = obstacles.obstacles[j].centerRadius;
-                let separation = sphere.w + radius;
-                let centerToFloor = floorY - sphere.y;
+                let separation = round32(sphere.w + radius);
+                let centerToFloor = round32(floorY - sphere.y);
                 if (centerToFloor >= 0.0 || centerToFloor <= -separation) { continue; }
-                let minimumHorizontal = sqrtBinary32(
-                    max(0.0, separation * separation - centerToFloor * centerToFloor));
-                let horizontalOffset = position.xz - sphere.xz;
+                let separationSquared = round32(separation * separation);
+                let heightSquared = round32(centerToFloor * centerToFloor);
+                let minimumHorizontal = sqrtBinary32(max(0.0, round32(separationSquared - heightSquared)));
+                let horizontalOffset = round2(position.xz - sphere.xz);
                 let horizontal = lengthStable2(horizontalOffset);
                 if (horizontal >= minimumHorizontal) { continue; }
                 var direction = vec2<f32>(1.0, 0.0);
-                if (horizontal > 1.0e-8) { direction = horizontalOffset * (1.0 / horizontal); }
-                let projectedHorizontal = sphere.xz + direction * minimumHorizontal;
+                if (horizontal > 1.0e-8) {
+                    direction = round2(horizontalOffset * round32(1.0 / horizontal));
+                }
+                let projectedOffset = round2(direction * minimumHorizontal);
+                let projectedHorizontal = round2(sphere.xz + projectedOffset);
                 position.x = projectedHorizontal.x;
                 position.z = projectedHorizontal.y;
             }
@@ -402,7 +412,7 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
                         let impulseProduct = round32(original.massKg * (1.0 + damping));
                         let impulseMagnitude = round32(-impulseProduct * incoming);
                         let impulse = round3(normal * impulseMagnitude);
-                        let inverseMass = 1.0 / original.massKg;
+                        let inverseMass = round32(1.0 / original.massKg);
                         velocity = round3(velocity + round3(impulse * inverseMass));
                     }
                 } else if (normalSpeed < 0.0) {
