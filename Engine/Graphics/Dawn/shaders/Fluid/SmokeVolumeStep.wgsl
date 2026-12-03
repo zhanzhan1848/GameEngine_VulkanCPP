@@ -22,12 +22,12 @@ struct DestinationBlock {
     destinationCells: array<Cell>,
 }
 
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<storage> _226_: SourceBlock;
 var<private> gl_GlobalInvocationID_1: vec3<u32>;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var<storage> _662_: ParametersBlock;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<storage, read_write> _3101_: DestinationBlock;
 
 fn turbulence_volume_u0028_vf3_u003b_u1_u003b(p: ptr<function, vec3<f32>>, seed: ptr<function, u32>) -> f32 {
@@ -2525,7 +2525,7 @@ fn main_1() {
     return;
 }
 
-@compute @workgroup_size(64, 1, 1) 
+@compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gl_GlobalInvocationID: vec3<u32>) {
     gl_GlobalInvocationID_1 = gl_GlobalInvocationID;
     main_1();

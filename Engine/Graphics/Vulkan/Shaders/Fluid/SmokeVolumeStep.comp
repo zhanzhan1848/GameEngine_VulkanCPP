@@ -711,4 +711,3 @@ void main()
     _3101.destinationCells[index].densityTemperatureVelocityXY = vec4(max(0.0, density), max(293.149993896484375, temperature), velocity.xy);
     _3101.destinationCells[index].velocityZMaterialXYZ = vec4(velocity.z, materialOffset);
 }
-
