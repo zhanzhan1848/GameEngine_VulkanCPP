@@ -17,6 +17,7 @@ def main():
     p.add_argument("scene", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--binary", type=Path, required=True)
+    p.add_argument("--render-scale", type=float, default=0.5)
     p.add_argument("--frame", type=int, default=48)
     p.add_argument("--passes", default="DeferredLighting")
     initial = p.add_mutually_exclusive_group()
@@ -36,6 +37,8 @@ def main():
     args = p.parse_args()
     scene = args.scene.resolve()
     out = args.output.resolve()
+    if not .1 < args.render_scale <= 2:
+        p.error("render scale must be greater than 0.1 and at most 2")
     if len(args.camera.split(",")) != 5 or args.frame < 2:
         p.error("expected a five-component camera and a frame of at least 2")
     if any(f < 1 or f > args.frame for f in args.sample_frames):
@@ -68,7 +71,7 @@ def main():
                DDGI_MEASURED_GEOMETRY="1", PRIMAL_SC_OWNER_CARD_DIRECTORY="1", SPGI_DDGI_VISIBILITY="2",
                SPGI_CAM=args.camera, SPONZA_FIT_AUTO="1", SPONZA_FIT_SPACING="0.5",
                PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0", PRIMAL_FIXED_DT="0.016",
-               PRIMAL_RENDER_SCALE="0.5")
+               PRIMAL_RENDER_SCALE=str(args.render_scale))
     for key, value in (("PRIMAL_TEST_STEP_FRAME", args.step_frame),
                        ("PRIMAL_TEST_STEP_LIGHT_FILE", args.step_lights.resolve() if args.step_lights else None),
                        ("PRIMAL_TEST_STEP_DOOR_Y", args.door_height),

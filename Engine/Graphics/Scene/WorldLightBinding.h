@@ -19,6 +19,9 @@ struct WorldLightBinding {
     std::array<u64, 4> geometry_bytes{};
     u64 table_bytes{};
     u32 slot{};
+    u32 sky_samples{};
+    rhi::ResourceHandle diffuse_sky{rhi::handles::INVALID_RESOURCE};
+    rhi::SamplerHandle sky_sampler{rhi::handles::INVALID_SAMPLER};
     rendergraph::RGResourceHandle shadow_atlas_rg{};
     rhi::ResourceHandle shadow_atlas{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle shadow_views{rhi::handles::INVALID_RESOURCE};

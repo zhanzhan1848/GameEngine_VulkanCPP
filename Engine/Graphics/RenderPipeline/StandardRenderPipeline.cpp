@@ -263,7 +263,17 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
             }
         }
     }
-    const u32 header[4]{kWorldLightRecordVersion, static_cast<u32>(world_light_records_.size()), geometryReady ? 1u : 0u, pages.count};
+    frame.sky_sampler = deferred_module_->GetSampler();
+    frame.diffuse_sky = deferred_module_->GetFallbackCube();
+    const char* sampleOption = std::getenv("PRIMAL_VK_WORLD_SKY_SAMPLES");
+    const long samples = sampleOption ? std::strtol(sampleOption, nullptr, 10) : (product_world_gi_ ? 32 : 0);
+    if (diffuse_sky_cube_ != handles::INVALID_RESOURCE && samples > 0) {
+        frame.diffuse_sky = diffuse_sky_cube_;
+        frame.sky_samples = static_cast<u32>(std::clamp(samples, 1L, 512L));
+    }
+    if (screen_probe_pass_) screen_probe_pass_->SetAuthoredSky(frame.sky_samples > 0);
+    if (ddgi_pass_) ddgi_pass_->SetAuthoredSky(frame.sky_samples > 0);
+    const u32 header[4]{kWorldLightRecordVersion | (frame.sky_samples << 16), static_cast<u32>(world_light_records_.size()), geometryReady ? 1u : 0u, pages.count};
     auto* mapped = static_cast<u8*>(device_->MapBuffer(slot.table));
     if (!mapped) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] upload mapping failed for slot " << index;
@@ -4530,6 +4540,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         deferredIn.shadow_matrix1 = shadowOut.shadow_matrix[1];
         deferredIn.shadow_matrix2 = shadowOut.shadow_matrix[2];   // P4.2
         deferredIn.shadow_matrix3 = shadowOut.shadow_matrix[3];   // P4.2
+        deferredIn.raster_frame = static_cast<u32>(frameCount_);
         deferredIn.current_buffer_index = cbIdx;
         deferredIn.world_lights = worldLights;
         deferredIn.shadow_visibility_rg = shadowOut.shadow_visibility_rg;
@@ -7571,6 +7582,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         deferredIn.shadow_matrix1 = shadowOut.shadow_matrix[1];
         deferredIn.shadow_matrix2 = shadowOut.shadow_matrix[2];   // P4.2
         deferredIn.shadow_matrix3 = shadowOut.shadow_matrix[3];   // P4.2
+        deferredIn.raster_frame = static_cast<u32>(frameCount_);
         deferredIn.current_buffer_index = cbIdx;
         deferredIn.world_lights = worldLights;
         deferredIn.shadow_visibility_rg = shadowOut.shadow_visibility_rg;

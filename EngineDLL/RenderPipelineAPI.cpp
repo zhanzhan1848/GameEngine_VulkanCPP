@@ -2189,7 +2189,9 @@ EDITOR_INTERFACE u32 PipelineSetEnvironmentMap(const char* path) {
     if (!p || !path || !*path) return 0;
     auto* fwd = p->GetForwardRenderer();
     if (!fwd) return 0;
-    return fwd->SetEnvironmentMap(path) ? 1u : 0u;
+    if (!fwd->SetEnvironmentMap(path)) return 0;
+    p->SetDiffuseSkyCube(fwd->GetEnvironmentCube());
+    return 1u;
 }
 
 // Remove both the visible environment cube and its baked IBL resources.
@@ -2199,6 +2201,7 @@ EDITOR_INTERFACE void PipelineClearEnvironmentMap() {
     if (!p) return;
     auto* fwd = p->GetForwardRenderer();
     if (!fwd) return;
+    p->SetDiffuseSkyCube(rhi::handles::INVALID_RESOURCE);
     fwd->ClearEnvironmentMap();
 }
 

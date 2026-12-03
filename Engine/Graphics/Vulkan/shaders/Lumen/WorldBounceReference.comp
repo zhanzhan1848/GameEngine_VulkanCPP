@@ -25,14 +25,17 @@ layout(set=0,binding=8,std430) readonly buffer Owners {SurfaceCacheCardLookup da
 #define GI_LIGHT_TRIANGLE_BINDING 12
 #define GI_LIGHT_INSTANCE_BINDING 13
 #include "../Lumen/WorldLights.glsl"
+#include "../Lumen/WorldSky.glsl"
+layout(set=0,binding=14) uniform textureCube diffuseSky;
+layout(set=0,binding=15) uniform sampler skySampler;
 
 shared vec4 sums[64];
 const float bouncePi = 3.141592653589793;
 
-vec4 incidentRadiance(vec3 origin, vec3 ray, float farT) {
+vec4 incidentRadiance(vec3 origin, vec3 ray, float farT, uint pathIndex) {
     float t; uint owner, primitive;
     int hit = geometryFirstHit(origin,ray,0.00001,farT,t,owner,primitive);
-    if (hit == 0) return vec4(0,0,0,1); // finite scene escape; black environment
+    if (hit == 0) return vec4(0,0,0,1); // Primary escape belongs to the deferred sky estimator.
     if (hit < 0 || owner >= min(frame.counts.y,uint(owners.data.length()))) return vec4(0);
     vec3 p = origin + t * ray;
     SurfaceCacheCardLookup lookup = owners.data[owner];
@@ -67,6 +70,12 @@ vec4 incidentRadiance(vec3 origin, vec3 ray, float farT) {
             }
         }
     }
+    if (worldSkySamples() > 0u && any(greaterThan(reflectance,vec3(0)))) {
+        // One secondary sky direction per path; sample dimensions differ from
+        // the primary Hammersley pair. The full receiver integrates all paths.
+        vec2 xi = fract((float(pathIndex) + 0.5) * vec2(0.754877666, 0.569840291));
+        light += bouncePi * worldSkyIncident(diffuseSky, skySampler, p, n, xi);
+    }
     return vec4(reflectance * light / bouncePi, 1.0);
 }
 void main() {
@@ -96,7 +105,7 @@ void main() {
         float r2 = (float(i)+0.5)/float(count);
         float angle = (float(bitfieldReverse(i))*2.3283064365386963e-10 + 0.137)*2.0*bouncePi;
         vec3 ray = n*sqrt(1.0-r2) + sqrt(r2)*(tangent*cos(angle)+bitangent*sin(angle));
-        sum += incidentRadiance(origin,ray,farT);
+        sum += incidentRadiance(origin,ray,farT,i);
     }
     sums[lane]=sum;
     barrier();

@@ -577,6 +577,9 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                 auto* sd = static_cast<SceneData*>(device_->MapBuffer(scene_cb_[cbIdx]));
                 if (sd) {
                     memset(sd, 0, sizeof(SceneData));
+                    sd->jitter = {0.f, 0.f};
+                    if (world_lights_ && inputs.gpu_draw_pipeline)
+                        inputs.gpu_draw_pipeline->GetLastRasterJitterNDC(inputs.raster_frame, sd->jitter);
                     sd->lightPos = inputs.light_pos;
                     sd->lightColor = inputs.light_color;
                     sd->reflectionPlane = inputs.cascade_splits;
@@ -710,7 +713,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                 // (R7-WIN 07752,旧 2D 白图 fallback 触发 viewType 验证错误);
                 // 12 是 2D 槽,保持 1x1 白图(white = no ambient tint added)。
                 {10, DescriptorType::SampledImage,
-                 validOrFallback(ibl_irradiance_, iblCubeFallback)},
+                 inputs.world_lights.sky_samples ? inputs.world_lights.diffuse_sky : validOrFallback(ibl_irradiance_, iblCubeFallback)},
                 {11, DescriptorType::SampledImage,
                  validOrFallback(ibl_prefilter_, iblCubeFallback)},
                 {12, DescriptorType::SampledImage,

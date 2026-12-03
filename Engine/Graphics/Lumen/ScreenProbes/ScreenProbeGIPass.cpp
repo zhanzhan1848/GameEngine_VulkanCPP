@@ -2172,9 +2172,8 @@ ScreenProbeGIOutput ScreenProbeGIPass::AddPass(
                 // volume 的 SkyColor 同源（GIDebug 单例，缺省 0.4）。
                 // [F1-a 2026-09-20] w = 失败射线低频回退限幅 k
                 //（PRIMAL_GI_FALLBACK_CLAMP，默认 0.3；0 = 回旧黑语义）。
-                gd.sky_params = {GIDebug().sky_color_intensity,
-                                 GIDebug().sky_color_intensity,
-                                 GIDebug().sky_color_intensity,
+                const float proceduralSky = authored_sky_ ? 0.f : GIDebug().sky_color_intensity;
+                gd.sky_params = {proceduralSky, proceduralSky, proceduralSky,
                                  [] {
                                      float k = 0.3f;
                                      if (const char* e = std::getenv("PRIMAL_GI_FALLBACK_CLAMP")) {

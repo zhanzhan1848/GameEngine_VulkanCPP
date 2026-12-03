@@ -2468,6 +2468,7 @@ bool TestVulkanSponzaRenderGraph::InitializeIBL() {
     std::cerr << "[Part37] brdfLUT ready (512^2)" << std::endl;
 
     // ----- 9. Forward to StandardRenderPipeline → DeferredLightingModule -----
+    pipeline_->SetDiffuseSkyCube(envCube_);
     pipeline_->SetIBLResources(iblIrradiance_, iblPrefilter_, iblBrdfLUT_);
     std::cerr << "[Part37] IBL wired to pipeline" << std::endl;
 

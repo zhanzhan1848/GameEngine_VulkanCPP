@@ -37,6 +37,9 @@
 #define GI_LIGHT_TRIANGLE_BINDING 20
 #define GI_LIGHT_INSTANCE_BINDING 21
 #include "WorldLights.glsl"
+#include "WorldSky.glsl"
+layout(set=0,binding=29) uniform textureCube diffuseSky;
+layout(set=0,binding=30) uniform sampler skySampler;
 #endif
 
 #include "SurfaceCacheData.glsl"
@@ -518,6 +521,7 @@ void surface_cache_light_eval()
     // Inline per-texel lighting (replaces separate LightCull pass)
     vec3 direct_light = vec3(0.0);
 #ifdef PRIMAL_WORLD_LIGHTS
+    direct_light = worldSkyIrradiance(diffuseSky,skySampler,world_pos,normal);
     for (uint i = 0u; i < worldLightCount(); ++i) {
         for (uint sampleIndex = 0u; sampleIndex < worldLightSampleCount(i); ++sampleIndex) {
             vec3 towardLight, incoming;
