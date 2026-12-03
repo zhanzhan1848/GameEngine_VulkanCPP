@@ -1,6 +1,6 @@
 # Fluid CPU and GPU comparisons
 
-Pushes to `dev` that touch the workflow, fluid implementation, test or graphics dependencies trigger the comparison. Each matrix job builds and runs the same commit. The Windows GPU runner restores the commit and its pinned native dependencies from a one-day Actions artifact. New pushes supersede older fluid runs on that machine. Once the workflow is on the default branch, it also checks `dev` at 20:30 UTC daily and accepts a manual ref and frame count in Actions.
+Pushes to `dev` that touch the workflow, fluid implementation, test or graphics dependencies trigger the comparison. Each matrix job builds and runs the same commit. The Windows GPU runner restores the exact commit and its pinned native dependencies from local Git objects when available. A one-day Actions artifact supplies a complete checkout on a cache miss. New pushes supersede older fluid runs on that machine. Once the workflow is on the default branch, it also checks `dev` at 20:30 UTC daily and accepts a manual ref and frame count in Actions.
 
 | Runner | Default backends | Frames per scene | Adapter requirement |
 | --- | --- | ---: | --- |

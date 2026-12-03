@@ -144,15 +144,47 @@ jobs:
           ref: ${{ needs.revision.outputs.sha }}
           persist-credentials: false
 
-      - name: Download the Windows source checkout
+      - name: Restore from exact local Windows Git objects when available
+        id: local_source
         if: matrix.platform == 'windows'
+        shell: python
+        env:
+          TEST_SHA: ${{ needs.revision.outputs.sha }}
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          temp = Path(os.environ["RUNNER_TEMP"])
+          sha = os.environ["TEST_SHA"]
+          offline = dict(os.environ, GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1",
+                         GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+          for index, cache in enumerate([workspace, workspace / "fluid-src", *temp.glob("fs-[0-9]*")]):
+              if not (cache / ".git").exists():
+                  continue
+              driver = subprocess.run(["git", "-C", str(cache), "show", sha + ":Testing/Fluid/windows_ci_source.py"],
+                                      capture_output=True, env=offline)
+              if driver.returncode:
+                  continue
+              source = temp / f"fc-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{index}"
+              cmd = [sys.executable, "-I", "-", "restore-cache", "--cache", str(cache), "--output", str(source), "--sha", sha]
+              if subprocess.run(cmd, input=driver.stdout, env=offline).returncode == 0:
+                  with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as file:
+                      print(f"FLUID_SOURCE={source}", file=file)
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+                      print("hit=true", file=file)
+                  break
+          else:
+              print("Exact local source unavailable; using the portable Windows checkout.")
+
+      - name: Download the Windows source checkout
+        if: matrix.platform == 'windows' && steps.local_source.outputs.hit != 'true'
         uses: actions/download-artifact@v4
         with:
           name: ${{ needs.revision.outputs.windows_source_name }}
           path: ${{ runner.temp }}/fluid-source-input
 
       - name: Restore the pinned revision on the Windows GPU runner
-        if: matrix.platform == 'windows'
+        if: matrix.platform == 'windows' && steps.local_source.outputs.hit != 'true'
         shell: powershell
         env:
           TEST_SHA: ${{ needs.revision.outputs.sha }}
