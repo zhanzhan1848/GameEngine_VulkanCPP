@@ -1,5 +1,9 @@
 #include "SmokeVolume.h"
 
+#if !defined(PRIMAL_FLUID_SERIAL)
+#include "Graphics/RHI/Core/RHIDevice.h"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1102,6 +1106,7 @@ void SmokeVolumeField::AdvanceFolds(float dt, float crownHeight, float crownRadi
 }
 
 bool SmokeVolumeField::Advance(double elapsedSeconds, std::string& error) {
+    lastAdvanceUsedGpu_ = false;
     if (!initialized_ || !std::isfinite(elapsedSeconds) || elapsedSeconds < 0.0 ||
         elapsedSeconds > kMaximumAdvanceSeconds) {
         error = "Invalid or unstable smoke volume elapsed time";
@@ -1120,6 +1125,72 @@ bool SmokeVolumeField::Advance(double elapsedSeconds, std::string& error) {
     return true;
 }
 
+bool SmokeVolumeField::AdvanceGpu(graphics::rhi::RHIDeviceBase& device,
+                                  double elapsedSeconds, std::string& error) {
+    lastAdvanceUsedGpu_ = false;
+    if (!initialized_ || !std::isfinite(elapsedSeconds) || elapsedSeconds < 0.0 ||
+        elapsedSeconds > kMaximumAdvanceSeconds) {
+        error = "Invalid or unstable smoke volume elapsed time";
+        return false;
+    }
+#if defined(PRIMAL_FLUID_SERIAL)
+    (void)device;
+    error = "GPU smoke volume is unavailable in the serial WebAssembly solver";
+    return false;
+#else
+    if (!config_.highFidelity) {
+        error = "GPU smoke volume currently requires the high-fidelity field configuration";
+        return false;
+    }
+    const double total = accumulatorSeconds_ + elapsedSeconds;
+    const auto steps = unsigned(std::floor((total + 1e-10) / kFixedStepSeconds));
+    if (steps > 8) {
+        error = "Smoke volume catch-up exceeds eight 30 Hz steps";
+        return false;
+    }
+    if (steps == 0) {
+        accumulatorSeconds_ = total;
+        return true;
+    }
+    if (!gpuCompute_) gpuCompute_ = std::make_shared<GpuCompute>();
+    Snapshot savedCurrent;
+    std::vector<FoldParcel> savedFolds;
+    const auto savedGeneration = generation_;
+    if (steps > 1) {
+        savedCurrent = current_;
+        savedFolds = folds_;
+    }
+    for (unsigned i=0; i<steps; ++i) {
+        const float effectTime = float(current_.timeSeconds) -
+            (config_.style == Style::TrailBurst ? 1.10f : 0.0f);
+        const float headHeight = 0.52f + 0.90f*effectTime + 0.03f*effectTime*effectTime;
+        const float headRadius = 0.08f + 0.72f*smooth(0.72f,1.65f,effectTime) +
+            0.18f*std::max(0.0f,effectTime-1.65f);
+        Snapshot next;
+        if (!gpuCompute_->Step(device, config_, current_, next,
+                               float(kFixedStepSeconds), error)) {
+            // Drop all cached handles after a failed initialization, map, or
+            // dispatch. A poisoned command buffer/device must not keep the
+            // large volume allocations alive while the caller falls back.
+            gpuCompute_.reset();
+            if (steps > 1) {
+                current_ = std::move(savedCurrent);
+                folds_ = std::move(savedFolds);
+                generation_ = savedGeneration;
+            }
+            return false;
+        }
+        current_ = std::move(next);
+        if (config_.style != Style::ClusterBloom)
+            AdvanceFolds(float(kFixedStepSeconds), headHeight, headRadius);
+        ++generation_;
+    }
+    accumulatorSeconds_ = std::max(0.0, total - double(steps) * kFixedStepSeconds);
+    lastAdvanceUsedGpu_ = true;
+    return true;
+#endif
+}
+
 void SmokeVolumeField::Reset() noexcept {
     folds_.clear();
     current_ = {};
@@ -1127,6 +1198,8 @@ void SmokeVolumeField::Reset() noexcept {
     config_ = {};
     accumulatorSeconds_ = 0.0;
     generation_ = 0;
+    lastAdvanceUsedGpu_ = false;
+    gpuCompute_.reset();
     initialized_ = false;
 }
 

@@ -3,8 +3,11 @@
 #include "Fluid/GasSolver.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace primal::graphics::rhi { class RHIDeviceBase; }
 
 namespace primal::fluid {
 
@@ -59,12 +62,28 @@ public:
     // A delayed frame may perform several steps, but is limited to 0.25 s.
     bool Advance(double elapsedSeconds, std::string& error);
 
+    // Executes whole 30 Hz simulation steps with the attached RHI device.
+    // Returns false without changing simulation state if the device path cannot
+    // complete, allowing the caller to retry the same elapsed time on CPU.
+    bool AdvanceGpu(graphics::rhi::RHIDeviceBase& device, double elapsedSeconds,
+                    std::string& error);
+    bool lastAdvanceUsedGpu() const noexcept { return lastAdvanceUsedGpu_; }
+
     const Snapshot& snapshot() const noexcept { return current_; }
     std::uint64_t generation() const noexcept { return generation_; }
     bool initialized() const noexcept { return initialized_; }
     void Reset() noexcept;
 
 private:
+    struct GpuCompute {
+        bool Step(graphics::rhi::RHIDeviceBase& device, const Config& config,
+                  const Snapshot& source, Snapshot& destination, float dt,
+                  std::string& error);
+    private:
+        struct Impl;
+        std::shared_ptr<Impl> impl_;
+    };
+
     bool SeedExplosion(std::string& error);
     bool Step(float dt, std::string& error);
 
@@ -87,6 +106,8 @@ private:
     double accumulatorSeconds_{};
     std::uint64_t generation_{};
     bool initialized_{};
+    bool lastAdvanceUsedGpu_{};
+    std::shared_ptr<GpuCompute> gpuCompute_;
 };
 
 } // namespace primal::fluid
