@@ -510,8 +510,10 @@ bool LiquidSolver::Step(float deltaSeconds) {
                 const float reference = poly6((0.3f * h) * (0.3f * h), h);
                 // Keep a small anti-clumping term, but keep it well below the
                 // compression correction so it cannot inflate a uniform block.
-                const float artificialPressure = -0.00001f *
-                    std::pow(poly6(distance * distance, h) / std::max(reference, epsilon), 4.0f);
+                const float ratio = poly6(distance * distance, h) / std::max(reference, epsilon);
+                const float ratioSquared = ratio * ratio;
+                const float ratioFourth = ratioSquared * ratioSquared;
+                const float artificialPressure = -0.00001f * ratioFourth;
                 const float pressure = lambda[i] + lambda[j] + artificialPressure;
                 delta = add(delta, multiply(spiky_gradient(difference, distance, h),
                                             original[j].massKg * pressure / targetDensity));

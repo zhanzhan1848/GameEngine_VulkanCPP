@@ -61,6 +61,7 @@ struct DeviceInfo {
     bool supportsMeshShaders;           ///< 是否支持网格着色器
     bool supportsVariableRateShading;   ///< 是否支持可变速率着色
     bool supportsASTC;                  ///< 是否支持 ASTC 纹理采样(VT tile 格式,Apple/移动平台)
+    bool supportsShaderSignedZeroInfNanPreserveFloat32; ///< Compute f32 float-controls 精确模式
     
     DeviceInfo() : platform(RHIPlatform::Unknown), deviceName{0}, driverVersion{0},
                   dedicatedVideoMemory(0), sharedSystemMemory(0),
@@ -68,7 +69,8 @@ struct DeviceInfo {
                   maxTextureCubeSize(0), maxRenderTargets(0), maxVertexAttributes(0),
                   maxSamplerStates(0), maxConstantBufferSize(0),
                   supportsRayTracing(false), supportsMeshShaders(false),
-                  supportsVariableRateShading(false), supportsASTC(false) {}
+                  supportsVariableRateShading(false), supportsASTC(false),
+                  supportsShaderSignedZeroInfNanPreserveFloat32(false) {}
 };
 
 

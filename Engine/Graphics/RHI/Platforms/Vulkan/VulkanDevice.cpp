@@ -457,6 +457,8 @@ void VulkanDevice::queryDeviceInfo(DeviceInfo& info) {
     info.supportsRayTracing = false;
     info.supportsMeshShaders = false;
     info.supportsVariableRateShading = false;
+    info.supportsShaderSignedZeroInfNanPreserveFloat32 =
+        shaderSignedZeroInfNanPreserveFloat32_;
 
     // VT M0.8: ASTC tile 格式采样能力(MoltenVK/Apple Silicon 为 true;
     // 桌面离散 GPU 通常 false — 烘焙管线据此选 BCn 或 ASTC 数据段)。
@@ -1598,6 +1600,8 @@ bool VulkanDevice::createLogicalDevice() {
     // P4c-F5: layered 渲染的 vertex-shader gl_Layer 写出需要该能力
     // (Vulkan 1.2 core;旧实例上以扩展形式提供)。按支持情况启用。
     bool hasExtShaderViewportIndexLayer = false;
+    bool hasExtShaderFloatControls = false;
+    shaderSignedZeroInfNanPreserveFloat32_ = false;
     // T6.3 sub-B: descriptor indexing(数组描述符 + partially-bound +
     // SSBO 数组非一致索引)。Vulkan 1.2 core;旧设备上以
     // VK_EXT_descriptor_indexing 扩展提供。枚举一次,两处共用。
@@ -1615,6 +1619,31 @@ bool VulkanDevice::createLogicalDevice() {
                 break;
             }
         }
+        for (const auto& e : avail) {
+            if (std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) {
+                hasExtShaderFloatControls = true;
+                break;
+            }
+        }
+        VkPhysicalDeviceProperties floatControlBase{};
+        vkGetPhysicalDeviceProperties(physicalDevice_, &floatControlBase);
+        const bool floatControlsCore = floatControlBase.apiVersion >= VK_API_VERSION_1_2;
+        if (floatControlsCore || hasExtShaderFloatControls) {
+            VkPhysicalDeviceFloatControlsProperties floatControlProperties{};
+            floatControlProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+            VkPhysicalDeviceProperties2 properties2{};
+            properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            properties2.pNext = &floatControlProperties;
+            vkGetPhysicalDeviceProperties2(physicalDevice_, &properties2);
+            shaderSignedZeroInfNanPreserveFloat32_ =
+                floatControlProperties.shaderSignedZeroInfNanPreserveFloat32 == VK_TRUE;
+            if (shaderSignedZeroInfNanPreserveFloat32_ && !floatControlsCore)
+                deviceExtensions.push_back(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+        }
+        PRIMAL_LOG_STREAM(Info, "RHI")
+            << "[VulkanDevice] float controls signed-zero/Inf/NaN preserve f32="
+            << (shaderSignedZeroInfNanPreserveFloat32_ ? "supported" : "unavailable")
+            << std::endl;
         if (hasExtShaderViewportIndexLayer)
             deviceExtensions.push_back(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
         for (const auto& e : avail) {

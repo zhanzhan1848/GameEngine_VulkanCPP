@@ -51,7 +51,8 @@ public:
         const primal::fluid::LiquidConfig& config,
         const std::vector<primal::fluid::SphereObstacle>& obstacles,
         const std::vector<primal::fluid::Particle>& particles,
-        std::vector<primal::fluid::Particle>& gpu_particles);
+        std::vector<primal::fluid::Particle>& gpu_particles,
+        std::vector<primal::fluid::Vec3>* obstacle_impulses_newton_seconds = nullptr);
     void Reset();
 
 private:
@@ -68,13 +69,14 @@ FluidComputeReport DispatchGasStep(
     const std::vector<primal::fluid::GasParticle>& particles,
     std::vector<primal::fluid::GasParticle>& gpu_particles);
 
-// PBF shares particle positions and multipliers across one 64-lane workgroup.
-// Larger sets and more than four spheres run through the CPU solver.
+// The small PBF path shares particle positions and multipliers across one
+// 64-lane workgroup. Larger particle sets use a spatial-grid multi-pass path.
 FluidComputeReport DispatchLiquidStep(
     rhi::RHIDeviceBase& device,
     const primal::fluid::LiquidConfig& config,
     const std::vector<primal::fluid::SphereObstacle>& obstacles,
     const std::vector<primal::fluid::Particle>& particles,
-    std::vector<primal::fluid::Particle>& gpu_particles);
+    std::vector<primal::fluid::Particle>& gpu_particles,
+    std::vector<primal::fluid::Vec3>* obstacle_impulses_newton_seconds = nullptr);
 
 } // namespace primal::graphics::fluid

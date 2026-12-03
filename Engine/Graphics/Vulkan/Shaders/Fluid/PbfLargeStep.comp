@@ -1,0 +1,324 @@
+#version 450
+#extension GL_EXT_spirv_intrinsics : require
+
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466],
+                     4461, 32);
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle { float px; float py; float pz; float vx; float vy; float vz; float massKg; };
+struct Sphere { vec4 centerRadius; vec4 velocityDynamic; };
+layout(set = 0, binding = 0, std430) readonly buffer ParticleInput { Particle inputParticles[]; };
+layout(set = 0, binding = 1, std140) uniform ParameterBuffer {
+    vec4 boundsMinimum;
+    vec4 boundsMaximum;
+    vec4 gravityAndRestDensity;
+    vec4 fluid;
+    vec4 counts;
+    uvec4 gridDimensions;
+    uvec4 dispatchControl;
+} params;
+layout(set = 0, binding = 2, std430) readonly buffer ObstacleBuffer { Sphere obstacles[]; };
+layout(set = 0, binding = 3, std430) buffer CellHeads { uint heads[]; };
+layout(set = 0, binding = 4, std430) buffer NextParticle { uint nextIndex[]; };
+layout(set = 0, binding = 5, std430) buffer PredictedA { vec4 predictedA[]; };
+layout(set = 0, binding = 6, std430) buffer PredictedB { vec4 predictedB[]; };
+layout(set = 0, binding = 7, std430) buffer LambdaBuffer { float lambda[]; };
+layout(set = 0, binding = 8, std430) buffer ParticleOutput { Particle outputParticles[]; };
+
+const float PI = 3.14159265358979323846;
+const float POSITION_GRID_METERS = 1.52587890625e-5;
+const uint INVALID_PARTICLE = 0xffffffffu;
+
+precise float dotStable(vec3 a, vec3 b) {
+    precise float x = a.x * b.x;
+    precise float y = a.y * b.y;
+    precise float z = a.z * b.z;
+    precise float xy = x + y;
+    return xy + z;
+}
+float lengthStable(vec3 value) {
+    return sqrt(dotStable(value, value));
+}
+float lengthStable2(vec2 value) {
+    precise float x = value.x * value.x;
+    precise float z = value.y * value.y;
+    precise float sum = x + z;
+    return sqrt(sum);
+}
+
+vec4 predicted(uint index, uint bufferIndex) {
+    return bufferIndex == 0u ? predictedA[index] : predictedB[index];
+}
+void storePredicted(uint index, uint bufferIndex, vec4 value) {
+    if (bufferIndex == 0u) predictedA[index] = value;
+    else predictedB[index] = value;
+}
+float poly6(float distanceSquared, float radius) {
+    precise float radiusSquared = radius * radius;
+    if (distanceSquared >= radiusSquared) return 0.0;
+    precise float term = radiusSquared - distanceSquared;
+    precise float value = params.boundsMinimum.w * term * term * term;
+    return value;
+}
+vec3 spikyGradient(vec3 difference, float distance, float radius) {
+    if (distance <= 1.0e-6 || distance >= radius) return vec3(0.0);
+    precise float delta = radius - distance;
+    precise float scale = params.boundsMaximum.w * delta * delta / distance;
+    precise vec3 result = difference * scale;
+    return result;
+}
+vec3 safeNormal(vec3 value, float magnitude) {
+    return magnitude > 1.0e-8 ? value * (1.0 / magnitude) : vec3(0.0, 1.0, 0.0);
+}
+vec3 quantizePosition(vec3 value) {
+    return sign(value) * floor(abs(value) / POSITION_GRID_METERS + 0.5) * POSITION_GRID_METERS;
+}
+uint cellIndex(vec3 position) {
+    vec3 local = clamp((position - params.boundsMinimum.xyz) / params.fluid.x,
+                       vec3(0.0), vec3(params.gridDimensions.xyz) - vec3(1.0));
+    uvec3 cell = uvec3(floor(local));
+    return (cell.y * params.gridDimensions.z + cell.z) * params.gridDimensions.x + cell.x;
+}
+bool positionFeasible(vec3 position, float radius, uint obstacleCount) {
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        if (position[axis] < params.boundsMinimum[axis] + radius - 1.0e-5 ||
+            position[axis] > params.boundsMaximum[axis] - radius + 1.0e-5) return false;
+    }
+    for (uint j = 0u; j < obstacleCount; ++j) {
+        vec4 sphere = obstacles[j].centerRadius;
+        if (lengthStable(position - sphere.xyz) < sphere.w + radius - 1.0e-5) return false;
+    }
+    return true;
+}
+bool projectPositionConstraints(inout vec3 position, float radius, uint obstacleCount) {
+    for (uint iteration = 0u; iteration < 64u; ++iteration) {
+        vec3 before = position;
+        position = clamp(position, params.boundsMinimum.xyz + radius,
+                         params.boundsMaximum.xyz - radius);
+        for (uint j = 0u; j < obstacleCount; ++j) {
+            vec4 sphere = obstacles[j].centerRadius;
+            vec3 offset = position - sphere.xyz;
+            precise float distance = lengthStable(offset);
+            float minimumDistance = sphere.w + radius;
+            if (distance < minimumDistance) {
+                precise vec3 normal = safeNormal(offset, distance);
+                precise vec3 projectedOffset = normal * minimumDistance;
+                position = sphere.xyz + projectedOffset;
+            }
+        }
+        float floorY = params.boundsMinimum.y + radius;
+        if (position.y <= floorY + 1.0e-4) {
+            position.y = max(position.y, floorY);
+            for (uint j = 0u; j < obstacleCount; ++j) {
+                vec4 sphere = obstacles[j].centerRadius;
+                float separation = sphere.w + radius;
+                float centerToFloor = floorY - sphere.y;
+                if (centerToFloor >= 0.0 || centerToFloor <= -separation) continue;
+                float minimumHorizontal = sqrt(max(0.0,
+                    separation * separation - centerToFloor * centerToFloor));
+                vec2 horizontalOffset = position.xz - sphere.xz;
+                precise float horizontal = lengthStable2(horizontalOffset);
+                if (horizontal >= minimumHorizontal) continue;
+                precise float inverseHorizontal = horizontal > 1.0e-8 ? 1.0 / horizontal : 0.0;
+                precise vec2 direction = horizontal > 1.0e-8
+                    ? horizontalOffset * inverseHorizontal : vec2(1.0, 0.0);
+                precise vec2 projectedOffset = direction * minimumHorizontal;
+                position.xz = sphere.xz + projectedOffset;
+            }
+        }
+        if (any(isnan(position)) || any(isinf(position))) return false;
+        if (positionFeasible(position, radius, obstacleCount)) return true;
+        vec3 motion = position - before;
+        if (dotStable(motion, motion) <= 1.0e-14) break;
+    }
+    return positionFeasible(position, radius, obstacleCount);
+}
+ivec3 particleCell(vec3 position) {
+    return ivec3(clamp(floor((position - params.boundsMinimum.xyz) / params.fluid.x),
+                       vec3(0.0), vec3(params.gridDimensions.xyz) - vec3(1.0)));
+}
+uint flattenCell(ivec3 cell) {
+    return (uint(cell.y) * params.gridDimensions.z + uint(cell.z)) *
+        params.gridDimensions.x + uint(cell.x);
+}
+void sortCell(uint cell, uint particleCount) {
+    uint current = heads[cell];
+    uint sortedHead = INVALID_PARTICLE;
+    uint guardCount = 0u;
+    while (current != INVALID_PARTICLE && guardCount++ < particleCount) {
+        uint next = nextIndex[current];
+        if (sortedHead == INVALID_PARTICLE || current < sortedHead) {
+            nextIndex[current] = sortedHead;
+            sortedHead = current;
+        } else {
+            uint previous = sortedHead;
+            uint following = nextIndex[previous];
+            while (following != INVALID_PARTICLE && following < current) {
+                previous = following;
+                following = nextIndex[previous];
+            }
+            nextIndex[current] = following;
+            nextIndex[previous] = current;
+        }
+        current = next;
+    }
+    heads[cell] = sortedHead;
+}
+#define FOR_EACH_NEIGHBOR(POSITION, BODY) \
+    { \
+        ivec3 centerCell = particleCell(POSITION); \
+        uint cursors[27]; \
+        uint cursorCount = 0u; \
+        for (int cy = max(centerCell.y - 1, 0); cy <= min(centerCell.y + 1, int(params.gridDimensions.y) - 1); ++cy) \
+            for (int cz = max(centerCell.z - 1, 0); cz <= min(centerCell.z + 1, int(params.gridDimensions.z) - 1); ++cz) \
+                for (int cx = max(centerCell.x - 1, 0); cx <= min(centerCell.x + 1, int(params.gridDimensions.x) - 1); ++cx) \
+                    cursors[cursorCount++] = heads[flattenCell(ivec3(cx, cy, cz))]; \
+        uint guardCount = 0u; \
+        while (guardCount++ < uint(params.counts.x)) { \
+            uint j = INVALID_PARTICLE; \
+            uint selected = 27u; \
+            for (uint slot = 0u; slot < cursorCount; ++slot) \
+                if (cursors[slot] < j) { j = cursors[slot]; selected = slot; } \
+            if (selected == 27u) break; \
+            cursors[selected] = nextIndex[j]; \
+            if (j != i) { BODY } \
+        } \
+    }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint particleCount = uint(params.counts.x);
+    uint cellCount = params.gridDimensions.w;
+
+    if (params.dispatchControl.x == 0u) {
+        if (i < cellCount) heads[i] = INVALID_PARTICLE;
+        return;
+    }
+    if (params.dispatchControl.x == 1u) {
+        if (i >= particleCount) return;
+        Particle p = inputParticles[i];
+        precise float dtSquared = params.fluid.z * params.fluid.z;
+        precise vec3 velocityStep = vec3(p.vx, p.vy, p.vz) * params.fluid.z;
+        precise vec3 gravityStep = params.gravityAndRestDensity.xyz * dtSquared;
+        precise vec3 position = (vec3(p.px, p.py, p.pz) + velocityStep) + gravityStep;
+        predictedA[i] = vec4(position, p.massKg);
+        uint cell = cellIndex(position);
+        nextIndex[i] = atomicExchange(heads[cell], i);
+        return;
+    }
+    if (params.dispatchControl.x == 2u) {
+        if (i >= particleCount) return;
+        vec3 position = predicted(i, params.dispatchControl.y).xyz;
+        uint cell = cellIndex(position);
+        nextIndex[i] = atomicExchange(heads[cell], i);
+        return;
+    }
+    if (params.dispatchControl.x == 6u) {
+        if (i < cellCount) sortCell(i, particleCount);
+        return;
+    }
+    if (params.dispatchControl.x == 3u) {
+        if (i >= particleCount) return;
+        vec4 state = predicted(i, params.dispatchControl.y);
+        vec3 position = state.xyz;
+        float h = params.fluid.x;
+        float restDensity = params.gravityAndRestDensity.w;
+        precise float density = state.w * poly6(0.0, h);
+        precise vec3 gradientSum = vec3(0.0);
+        precise float gradientSquares = 0.0;
+        FOR_EACH_NEIGHBOR(position, {
+            vec4 other = predicted(j, params.dispatchControl.y);
+            vec3 difference = position - other.xyz;
+            precise float distanceSquared = dotStable(difference, difference);
+            if (distanceSquared < h * h) {
+                float distance = sqrt(distanceSquared);
+                density += other.w * poly6(distanceSquared, h);
+                precise vec3 gradient = spikyGradient(difference, distance, h) * (other.w / restDensity);
+                gradientSum += gradient;
+                gradientSquares += dotStable(gradient, gradient);
+            }
+        });
+        precise float constraint = density / restDensity - 1.02;
+        precise float gradientSumSquares = dotStable(gradientSum, gradientSum);
+        precise float denominator = (gradientSquares + gradientSumSquares) + 1.0e-6;
+        lambda[i] = -max(0.0, constraint) / denominator;
+        return;
+    }
+    if (params.dispatchControl.x == 4u) {
+        if (i >= particleCount) return;
+        vec4 state = predicted(i, params.dispatchControl.y);
+        vec3 position = state.xyz;
+        float h = params.fluid.x;
+        float restDensity = params.gravityAndRestDensity.w;
+        float reference = max(poly6((0.3 * h) * (0.3 * h), h), 1.0e-6);
+        precise vec3 delta = vec3(0.0);
+        FOR_EACH_NEIGHBOR(position, {
+            vec4 other = predicted(j, params.dispatchControl.y);
+            vec3 difference = position - other.xyz;
+            precise float distanceSquared = dotStable(difference, difference);
+            if (distanceSquared < h * h) {
+                precise float distance = sqrt(distanceSquared);
+                precise float ratioDistanceSquared = distance * distance;
+                precise float ratio = poly6(ratioDistanceSquared, h) / reference;
+                precise float ratioSquared = ratio * ratio;
+                precise float ratioFourth = ratioSquared * ratioSquared;
+                precise float artificialPressure = -0.00001 * ratioFourth;
+                precise float pressure = (lambda[i] + lambda[j]) + artificialPressure;
+                precise float correctionScale = (other.w * pressure) / restDensity;
+                precise vec3 correction = spikyGradient(difference, distance, h) * correctionScale;
+                delta += correction;
+            }
+        });
+        uint obstacleCount = uint(params.counts.z);
+        position += delta;
+        bool valid = projectPositionConstraints(position, params.fluid.y, obstacleCount);
+        position = quantizePosition(position);
+        valid = valid && projectPositionConstraints(position, params.fluid.y, obstacleCount);
+        if (!valid) position = vec3(uintBitsToFloat(0x7fc00000u));
+        storePredicted(i, 1u - params.dispatchControl.y, vec4(position, state.w));
+        return;
+    }
+    if (params.dispatchControl.x == 5u) {
+        if (i >= particleCount) return;
+        Particle original = inputParticles[i];
+        vec3 previous = vec3(original.px, original.py, original.pz);
+        vec3 position = predicted(i, params.dispatchControl.y).xyz;
+        precise vec3 displacement = position - previous;
+        precise float inverseStep = 1.0 / params.fluid.z;
+        precise vec3 velocity = displacement * inverseStep;
+        float radius = params.fluid.y;
+        float damping = params.fluid.w;
+        uint obstacleCount = uint(params.counts.z);
+        for (uint j = 0u; j < obstacleCount; ++j) {
+            vec4 sphere = obstacles[j].centerRadius;
+            vec3 d = position - sphere.xyz;
+            precise float distance = lengthStable(d);
+            vec3 normal = safeNormal(d, distance);
+            precise float normalSpeed = dotStable(velocity, normal);
+            if (distance <= sphere.w + radius + 1.0e-5) {
+                if (obstacles[j].velocityDynamic.w > 0.5) {
+                    vec3 relativeVelocity = vec3(original.vx, original.vy, original.vz) -
+                                            obstacles[j].velocityDynamic.xyz;
+                    precise float incoming = dotStable(relativeVelocity, normal);
+                    if (incoming < 0.0) {
+                        precise float impulseMagnitude = -original.massKg *
+                            (1.0 + damping) * incoming;
+                        precise vec3 impulse = normal * impulseMagnitude;
+                        precise float inverseMass = 1.0 / original.massKg;
+                        velocity += impulse * inverseMass;
+                    }
+                } else if (normalSpeed < 0.0) {
+                    velocity -= normal * ((1.0 + damping) * normalSpeed);
+                }
+            }
+        }
+        for (uint axis = 0u; axis < 3u; ++axis) {
+            if ((position[axis] <= params.boundsMinimum[axis] + radius + 1.0e-5 && velocity[axis] < 0.0) ||
+                (position[axis] >= params.boundsMaximum[axis] - radius - 1.0e-5 && velocity[axis] > 0.0))
+                velocity[axis] *= -damping;
+        }
+        outputParticles[i] = Particle(position.x, position.y, position.z,
+                                      velocity.x, velocity.y, velocity.z, original.massKg);
+    }
+}
