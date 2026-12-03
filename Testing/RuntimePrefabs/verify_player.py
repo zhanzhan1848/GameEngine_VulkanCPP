@@ -100,7 +100,7 @@ def run(player, root, steps, mode, load=False):
         args.extend(["--offscreen", "--width", "128", "--height", "72"])
     if load:
         args.extend(["--load-slot", "live"])
-    result = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(args, capture_output=True, encoding="utf-8", errors="backslashreplace", timeout=120)
     output = result.stdout + result.stderr
     if result.returncode != 0 or "Lua error" in output or "assertion failed!" in output:
         raise AssertionError(f"Player returned {result.returncode}:\n{output}")

@@ -282,6 +282,27 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
 
+      - name: Build Vulkan shaders for the native tests
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/build_vulkan_shaders.ps1
+
+      - name: Stage the Sponza VT test scene
+        shell: powershell
+        run: |
+          if ($env:PRIMAL_CI_ASSET_SOURCE) {
+            python scripts/fetch_assets.py fetch sponza-vt --source $env:PRIMAL_CI_ASSET_SOURCE
+            exit $LASTEXITCODE
+          }
+          if ($env:PRIMAL_CI_ASSET_DIR) {
+            $manifest = Get-Content asset-manifests/sponza.json -Raw | ConvertFrom-Json
+            $model = $manifest.assets | Where-Object id -eq 'sponza-default'
+            $source = Join-Path $env:PRIMAL_CI_ASSET_DIR (Split-Path -Leaf $model.path)
+            if ((Get-FileHash -Algorithm SHA256 $source).Hash -ne $model.sha256) { throw "Sponza.model checksum mismatch: $source" }
+            Copy-Item -LiteralPath $source -Destination $model.path -Force
+          }
+          python scripts/fetch_assets.py verify sponza-vt
+          exit $LASTEXITCODE
+
       - name: 配置 CMake (Release + Vulkan RHI)
         shell: powershell
         run: |

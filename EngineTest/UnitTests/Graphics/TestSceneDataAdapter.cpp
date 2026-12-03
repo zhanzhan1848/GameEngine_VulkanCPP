@@ -1,4 +1,5 @@
 #include "TestFramework.h"
+#include "MockBufferStorage.h"
 #include "Graphics/SceneDataAdapter.h"
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RHI/Core/RHIResource.h"
@@ -15,20 +16,6 @@ using namespace primal::graphics::rhi;
 using namespace Engine::Test;
 
 // --- Mock Classes ---
-
-class MockResource : public RHIResource {
-public:
-    MockResource(RHIDeviceBase& device, const ResourceDesc& desc)
-        : RHIResource(device, desc) {}
-    
-    bool Initialize() override { return true; }
-    void SetPublicHandle(ResourceHandle h) { SetHandle(h); }
-    
-protected:
-    void* mapImpl(uint64_t, uint64_t) override { return nullptr; }
-    void unmapImpl() override {}
-    bool updateDataImpl(const void*, uint64_t, uint64_t) override { return true; }
-};
 
 class MockCommandBuffer : public RHICommandBuffer {
 public:
@@ -119,19 +106,20 @@ public:
     RenderPassHandle CreateRenderPass(const RenderPassDesc&) override { return handles::INVALID_RENDER_PASS; }
     void DestroyRenderPass(RenderPassHandle) override {}
     
+    Engine::Test::MockBufferStorage buffers;
     ResourceHandle CreateBuffer(const BufferDesc& desc) override {
         ++buffersCreated;
-        auto* res = new MockResource(*this, ResourceDesc(ResourceType::Buffer, (ResourceUsage)desc.bindFlags, desc.usage, desc.size));
-        ResourceHandle h = reinterpret_cast<ResourceHandle>(res);
-        res->SetPublicHandle(h);
-        return h;
+        return buffers.Create(desc.size);
     }
-    
+    bool UpdateBufferData(ResourceHandle handle, const void* data, u64 size, u64 offset) override {
+        return buffers.Update(handle, data, size, offset);
+    }
+
     ResourceHandle CreateTexture(const TextureDesc&) override { return handles::INVALID_RESOURCE; }
     ResourceHandle CreateTextureView(const TextureViewDesc&) override { return handles::INVALID_RESOURCE; }
-    void DestroyBuffer(ResourceHandle h) override {
+    void DestroyBuffer(ResourceHandle handle) override {
         ++buffersDestroyed;
-        delete reinterpret_cast<MockResource*>(h);
+        buffers.Destroy(handle);
     }
     void DestroyTexture(ResourceHandle) override {}
     ShaderHandle CreateShader(const void*, size_t, ShaderStage, const char*) override { return handles::INVALID_SHADER; }
@@ -139,7 +127,9 @@ public:
     PipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc&) override { return handles::INVALID_PIPELINE; }
     PipelineHandle CreateComputePipeline(const ComputePipelineDesc&) override { return handles::INVALID_PIPELINE; }
     void DestroyPipeline(PipelineHandle) override {}
-    void* MapBuffer(ResourceHandle, u64, u64) override { return nullptr; }
+    void* MapBuffer(ResourceHandle handle, u64 offset, u64 size) override {
+        return buffers.Map(handle, offset, size);
+    }
     void UnmapBuffer(ResourceHandle) override {}
     RHIGarbageCollector& GetGarbageCollector() override { static RHIGarbageCollector gc; return gc; }
     // stale-test port: pure virtuals added to RHIDeviceBase after the Dawn era

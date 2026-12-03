@@ -1,4 +1,5 @@
 #include "TestFramework.h"
+#include "MockBufferStorage.h"
 #include "../../Utils/TestEnv.h"
 #include "Graphics/RHI/Systems/RenderSystem.h"
 #include "Graphics/RHI/Core/RHIDevice.h"
@@ -187,21 +188,14 @@ public:
     RenderPassHandle createRenderPassImpl(const RenderPassDesc&) { return (RenderPassHandle)9001; }
     void destroyRenderPassImpl(RenderPassHandle) {}
 
-    // The renderer retains mapped pointers while allocating subsequent buffers.
-    std::unordered_map<ResourceHandle, std::vector<uint8_t>> buffers;
-    ResourceHandle nextBuffer = 1001;
-
-    ResourceHandle createBufferImpl(const BufferDesc& desc) {
-        const auto handle = nextBuffer++;
-        buffers[handle].resize(desc.size);
-        return handle;
-    }
-    void destroyBufferImpl(ResourceHandle handle) { buffers.erase(handle); }
+    Engine::Test::MockBufferStorage buffers;
+    ResourceHandle createBufferImpl(const BufferDesc& desc) { return buffers.Create(desc.size); }
+    void destroyBufferImpl(ResourceHandle handle) { buffers.Destroy(handle); }
     void* mapBufferImpl(ResourceHandle handle, u64 offset, u64 size) {
-        const auto it = buffers.find(handle);
-        if (it == buffers.end() || offset >= it->second.size() || size > it->second.size() - offset)
-            return nullptr;
-        return it->second.data() + offset;
+        return buffers.Map(handle, offset, size);
+    }
+    bool UpdateBufferData(ResourceHandle handle, const void* data, u64 size, u64 offset) override {
+        return buffers.Update(handle, data, size, offset);
     }
     void unmapBufferImpl(ResourceHandle) {}
 

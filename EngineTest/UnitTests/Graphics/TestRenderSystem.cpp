@@ -1,4 +1,5 @@
 #include "TestFramework.h"
+#include "MockBufferStorage.h"
 #include "../../Utils/TestEnv.h"
 #include "Graphics/RHI/Systems/RenderSystem.h" // Updated include path
 #include "Graphics/RHI/Core/RHIDevice.h"
@@ -172,27 +173,15 @@ public:
     DescriptorSetHandle createDescriptorSetImpl(const DescriptorSetDesc&) { return (DescriptorSetHandle)6001; }
     void destroyDescriptorSetImpl(DescriptorSetHandle) {}
     void updateDescriptorSetsImpl(uint32_t, const WriteDescriptorSet*) {}
-    // Mock Buffer Storage
-    std::unordered_map<uint64_t, std::vector<uint8_t>> bufferStorage;
-    uint64_t nextBufferHandle = 1000;
-
-    ResourceHandle createBufferImpl(const BufferDesc& desc) { 
-        ResourceHandle handle = (ResourceHandle)++nextBufferHandle;
-        bufferStorage[(uint64_t)handle].resize(desc.size);
-        return handle; 
+    Engine::Test::MockBufferStorage buffers;
+    ResourceHandle createBufferImpl(const BufferDesc& desc) { return buffers.Create(desc.size); }
+    void destroyBufferImpl(ResourceHandle handle) { buffers.Destroy(handle); }
+    void* mapBufferImpl(ResourceHandle handle, u64 offset, u64 size) {
+        return buffers.Map(handle, offset, size);
     }
-    
-    void destroyBufferImpl(ResourceHandle handle) {
-        bufferStorage.erase((uint64_t)handle);
+    bool UpdateBufferData(ResourceHandle handle, const void* data, u64 size, u64 offset) override {
+        return buffers.Update(handle, data, size, offset);
     }
-    
-    void* mapBufferImpl(ResourceHandle handle, u64 offset, u64 size) { 
-        if (bufferStorage.find((uint64_t)handle) != bufferStorage.end()) {
-            return bufferStorage[(uint64_t)handle].data() + offset;
-        }
-        return nullptr; 
-    }
-    
     void unmapBufferImpl(ResourceHandle) {}
 
     ResourceHandle createTextureImpl(const TextureDesc&) { return (ResourceHandle)2002; }

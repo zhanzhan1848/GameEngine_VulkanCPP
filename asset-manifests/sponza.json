@@ -27,6 +27,7 @@
       "key": "sha256/b0c1f2d5e583508aab922c6e4c2c38cf2a564f952709f45827ac10d4c4757390/Sponza.model",
       "groups": [
         "vulkan-default",
+        "sponza-vt",
         "windows-f350",
         "dawn-web"
       ],

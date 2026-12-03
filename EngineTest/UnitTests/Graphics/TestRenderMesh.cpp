@@ -10,6 +10,7 @@
 #include "Graphics/RHI/Core/RHICommand.h"
 #include "Graphics/RHI/Core/RHIResource.h"
 #include "TestFramework.h"
+#include "MockBufferStorage.h"
 #include <vector>
 #include <cstring>
 #include <iostream>
@@ -19,23 +20,6 @@ using namespace primal::graphics::rhi;
 using namespace Engine::Test;
 
 // Mock Classes
-
-class MockResource : public RHIResource {
-public:
-    MockResource(RHIDeviceBase& device, const ResourceDesc& desc)
-        : RHIResource(device, desc) {}
-    
-    // Implement RHIResource pure virtuals
-    bool Initialize() override { return true; }
-    
-    // Helper to access protected SetHandle
-    void SetPublicHandle(ResourceHandle h) { SetHandle(h); }
-
-protected:
-    void* mapImpl(uint64_t /*offset*/, uint64_t /*size*/) override { return nullptr; }
-    void unmapImpl() override {}
-    bool updateDataImpl(const void* /*data*/, uint64_t /*size*/, uint64_t /*offset*/) override { return true; }
-};
 
 class MockCommandBuffer : public RHICommandBuffer {
 public:
@@ -170,20 +154,19 @@ public:
     RenderPassHandle CreateRenderPass(const RenderPassDesc& /*desc*/) override { return handles::INVALID_RENDER_PASS; }
     void DestroyRenderPass(RenderPassHandle /*handle*/) override {}
 
+    Engine::Test::MockBufferStorage buffers;
     ResourceHandle CreateBuffer(const BufferDesc& desc) override {
-        auto* res = new MockResource(*this, ResourceDesc(ResourceType::Buffer, (ResourceUsage)desc.bindFlags, desc.usage, desc.size));
-        ResourceHandle h = reinterpret_cast<ResourceHandle>(res);
-        res->SetPublicHandle(h);
-        ResourceManager::Instance().RegisterResource(res);
-        return h;
+        return buffers.Create(desc.size);
     }
-    
+    bool UpdateBufferData(ResourceHandle handle, const void* data, u64 size, u64 offset) override {
+        return buffers.Update(handle, data, size, offset);
+    }
+
     ResourceHandle CreateTexture(const TextureDesc& /*desc*/) override { return handles::INVALID_RESOURCE; }
     
-    void DestroyBuffer(ResourceHandle /*handle*/) override {
-        // Mock implementation
+    void DestroyBuffer(ResourceHandle handle) override {
+        buffers.Destroy(handle);
     }
-    
     void DestroyTexture(ResourceHandle /*handle*/) override {}
     
     ShaderHandle CreateShader(const void* /*data*/, size_t /*size*/, ShaderStage /*stage*/, const char* /*entryPoint*/) override { return handles::INVALID_SHADER; }
@@ -192,7 +175,9 @@ public:
     PipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc& /*desc*/) override { return handles::INVALID_PIPELINE; }
     PipelineHandle CreateComputePipeline(const ComputePipelineDesc& /*desc*/) override { return handles::INVALID_PIPELINE; }
     void DestroyPipeline(PipelineHandle /*handle*/) override {}
-    void* MapBuffer(ResourceHandle /*handle*/, u64 /*offset*/, u64 /*size*/) override { return nullptr; }
+    void* MapBuffer(ResourceHandle handle, u64 offset, u64 size) override {
+        return buffers.Map(handle, offset, size);
+    }
     void UnmapBuffer(ResourceHandle /*handle*/) override {}
 
     RHIGarbageCollector& GetGarbageCollector() override {
@@ -231,6 +216,11 @@ TestResult TestRenderMeshCreation() {
     TEST_ASSERT(mesh.IsValid(), "RenderMesh should be valid");
     TEST_ASSERT_EQ(mesh.GetVertexCount(), 3, "Vertex count should be 3");
     TEST_ASSERT_EQ(mesh.GetEntityId(), testEntityId, "Entity ID should match");
+    const size_t byteCount = vertices.size() * sizeof(Vertex);
+    const void* uploaded = device.MapBuffer(mesh.GetVertexBuffer(), 0, byteCount);
+    TEST_ASSERT(uploaded && std::memcmp(uploaded, vertices.data(), byteCount) == 0,
+                "Vertex upload should preserve the input data");
+    device.UnmapBuffer(mesh.GetVertexBuffer());
     
     mesh.Destroy(&device);
     return TestResult::Passed;
@@ -271,7 +261,13 @@ TestResult TestRenderMeshIndexedDraw() {
     std::vector<Vertex> vertices = {{0.0f, 0.5f, 0.0f}, {0.5f, -0.5f, 0.0f}, {-0.5f, -0.5f, 0.0f}, {0.5f, 0.5f, 0.0f}};
     std::vector<uint16_t> indices = {0, 1, 2, 2, 1, 3};
     
-    mesh.Create(&device, 0, vertices.data(), vertices.size(), sizeof(Vertex), indices.data(), indices.size(), DataIndexType::UInt16);
+    TEST_ASSERT(mesh.Create(&device, 0, vertices.data(), vertices.size(), sizeof(Vertex),
+                            indices.data(), indices.size(), DataIndexType::UInt16), "Create indexed mesh");
+    const size_t byteCount = indices.size() * sizeof(uint16_t);
+    const void* uploaded = device.MapBuffer(mesh.GetIndexBuffer(), 0, byteCount);
+    TEST_ASSERT(uploaded && std::memcmp(uploaded, indices.data(), byteCount) == 0,
+                "Index upload should preserve the input data");
+    device.UnmapBuffer(mesh.GetIndexBuffer());
     
     MockCommandBuffer* cmd = reinterpret_cast<MockCommandBuffer*>(device.CreateCommandBuffer());
     cmd->Begin();

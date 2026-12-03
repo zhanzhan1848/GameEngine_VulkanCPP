@@ -5,7 +5,9 @@ import math
 import os
 from pathlib import Path
 import struct
+import shutil
 import subprocess
+import sys
 import tempfile
 import zlib
 
@@ -58,12 +60,21 @@ rot 0 {rotation} 0
 {lamp}
 end
 ''')
-    with (dest / (name + '.log')).open('w') as log:
-        subprocess.run([exe, '--world-gi', '--offscreen', '--scene', scene, '--width', '128',
-                        '--height', '96', '--fixed', '--record', dest / name, '--record-frames', '2',
-                        '--record-every', '4'], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
-                       env=dict(os.environ, PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0"))
-    image = rgba(dest / name / 'frame_0001.png')
+    log_path = dest / (name + '.log')
+    with log_path.open('w+b') as log:
+        try:
+            subprocess.run([exe, '--world-gi', '--offscreen', '--scene', scene, '--width', '128',
+                            '--height', '96', '--fixed', '--record', dest / name, '--record-frames', '2',
+                            '--record-every', '4'], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
+                           env=dict(os.environ, PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0"))
+            image = rgba(dest / name / 'frame_0001.png')
+        except Exception:
+            # CTest records this stream before TemporaryDirectory removes the case.
+            print(f"Player capture failed for {name}", file=sys.stderr, flush=True)
+            log.seek(0)
+            shutil.copyfileobj(log, sys.stderr.buffer)
+            sys.stderr.buffer.flush()
+            raise
     cx = 4 * (48 * 128 + 64)
     return list(image[cx:cx + 4])
 
