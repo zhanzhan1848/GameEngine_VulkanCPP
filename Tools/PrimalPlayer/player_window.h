@@ -66,6 +66,7 @@ int PlayerAudioPlayFile(const char* path, float volume, int loop);
 // audio S2：空间声源（带声像）+ 活动声源每帧 volume/pan 更新
 int PlayerAudioPlaySpatial(const char* path, float volume, float pan, int loop);
 int PlayerAudioVoiceCount(void);
+void PlayerAudioStopVoice(int index);
 void PlayerAudioStopAll(void);
 void PlayerAudioUpdateVoice(int index, float volume, float pan);
 

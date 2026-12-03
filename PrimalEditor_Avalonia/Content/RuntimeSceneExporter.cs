@@ -107,19 +107,19 @@ public static class RuntimeSceneExporter
     }
 
     internal static void ExportWorldMember(Scene scene, string projectDir, string path,
-        IReadOnlyDictionary<Guid, Guid> entityOwners, Sequence.SequenceDocument? sequence)
+        IReadOnlyDictionary<Guid, Guid> entityOwners, Sequence.SequenceDocument? sequence, bool isTemplate = false)
     {
         var assets = Path.Combine(Path.GetDirectoryName(path)!, PortableAssetsDirName);
-        WriteScene(scene, projectDir, path, new ExportContext(true, assets, entityOwners), sequence);
+        WriteScene(scene, projectDir, path, new ExportContext(true, assets, entityOwners), sequence, isTemplate);
     }
 
     private static string WriteScene(Scene scene, string projectDir, string path, ExportContext ctx,
-        Sequence.SequenceDocument? sequence)
+        Sequence.SequenceDocument? sequence, bool isTemplate = false)
     {
         var sb = ctx.Sb;
         sb.AppendLine(FormatHeader);
         var budgetFile = Path.Combine(projectDir, "Settings", "VisualBudget.json");
-        if (File.Exists(budgetFile))
+        if (!isTemplate && File.Exists(budgetFile))
         {
             using var config = System.Text.Json.JsonDocument.Parse(File.ReadAllText(budgetFile));
             var budget = config.RootElement;
@@ -133,7 +133,7 @@ public static class RuntimeSceneExporter
         }
         sb.AppendLine($"scene \"{scene.Name.Replace("\"", "'")}\"");
         var catalog = Path.Combine(projectDir, "Content", "Localization", "player-ui.json");
-        if (File.Exists(catalog))
+        if (!isTemplate && File.Exists(catalog))
             sb.AppendLine($"player_ui \"{ToPackagePath(ctx, Path.GetFullPath(catalog), scene.Name)}\"");
         AppendEnvironment(sb, scene);
 

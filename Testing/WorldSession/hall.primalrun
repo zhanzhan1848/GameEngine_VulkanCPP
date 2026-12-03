@@ -1,0 +1,21 @@
+# primal-runtime-scene v2
+scene "Hall"
+entity
+name "Door"
+identity door
+cross_ref hall door
+builtin box
+script "hall.lua"
+statemachine closed
+smstate closed
+smstate open
+smtrans closed open door.opened manual
+smend
+task open-door
+taskcond complete prop self opened gte 1
+taskend
+end
+entity
+name "Player"
+identity p1
+end

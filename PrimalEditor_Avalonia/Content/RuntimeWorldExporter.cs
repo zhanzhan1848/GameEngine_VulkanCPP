@@ -54,6 +54,7 @@ public static class RuntimeWorldExporter
                 rows.Add(("scene", scene.Guid.Value, file, null));
             }
 
+            rows.AddRange(Prefabs.RuntimePrefabExporter.Export(project, stage, entityOwners));
             var bundle = BundleHash(stage);
             var dataDir = Path.Combine(output, "data");
             Directory.CreateDirectory(dataDir);

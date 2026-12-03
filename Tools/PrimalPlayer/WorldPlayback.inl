@@ -6,11 +6,13 @@ class WorldPlayback {
 public:
     world::Package package;
     world::Session session;
+    PrefabInstances instances;
     uint64_t localStep{};
     std::filesystem::path slotDirectory;
     std::string lastError, lastSavedSlot;
     struct Request {
         std::string op, key;
+        PrefabInstance instance;
     };
     std::vector<Request> requests;
     bool accepting{true};
@@ -40,7 +42,7 @@ public:
         const std::string op(operation), key(value ? value : "");
         if (op == "error") { result=lastError; return true; }
         if (op == "resolve" || op == "reference") {
-            const RuntimeScene* regions[]{&scene};
+            const RuntimeScene* regions[]{&scene, scene.mounting_prefab};
             auto find = [&](auto matches) -> const RuntimeEntity* {
                 for (auto* region : regions) if (region) {
                     for (const auto& entity : region->entities)
@@ -70,6 +72,24 @@ public:
             if (req.key.empty()) { result="unknown or ambiguous scene: "+key; return false; }
         } else if (op=="save" || op=="load" || op=="previous") {
             if (!world::safeKey(key)) { result="invalid save slot"; return false; }
+        } else if (op=="spawn") {
+            if (!package.prefabs.contains(key)) {
+                auto alias=package.prefabNames.find(key);
+                if (alias==package.prefabNames.end() || alias->second.empty()) { result="unknown or ambiguous prefab: "+key; return false; }
+                req.key=alias->second;
+            }
+            req.instance.id=instances.reserveId(session.active);
+            if (req.instance.id.empty()) { result="instance identity exhausted"; return false; }
+            req.instance.prefab=req.key;
+            if (offset) std::copy_n(offset,3,req.instance.offset.begin());
+            result=req.instance.id;
+        } else if (op=="destroy") {
+            bool live=std::any_of(instances.live.begin(),instances.live.end(),[&](const auto& p){return p.id==key;});
+            for (const auto& prior : requests) {
+                if (prior.op=="spawn" && prior.instance.id==key) live=true;
+                if (prior.op=="destroy" && prior.key==key) live=false;
+            }
+            if (!live) { result="unknown prefab instance"; return false; }
         } else if (op!="new") { result="unknown world operation"; return false; }
         if (op=="switch") {
             std::erase_if(requests,[](const Request& pending) { return pending.op=="switch"; });
@@ -78,10 +98,20 @@ public:
     }
 
     bool prepare(const std::string& id, const world::Snapshot* saved, RuntimeScene& out,
-                 std::string& error) const {
+                 PrefabInstances& dynamic, std::string& error) const {
         const auto path=package.scenes.find(id);
         if (path==package.scenes.end() || !LoadRuntimeScene(path->second,out)) {
             error="cannot load scene "+id; return false;
+        }
+        if (saved) {
+            if (!dynamic.parse(saved->instances,error)) return false;
+            for (const auto& inst : dynamic.live) {
+                auto prefab=package.prefabs.find(inst.prefab);
+                if (prefab==package.prefabs.end() || !inst.id.starts_with(id+":")) {
+                    error="invalid prefab in saved scene "+id; return false;
+                }
+                if (!ExpandPrefab(out,prefab->second,inst,error)) return false;
+            }
         }
         std::map<std::string,const RuntimeEntity*> ids;
         for (auto& e : out.entities) {
@@ -129,8 +159,8 @@ public:
 
     bool validateSuspended(const world::Session& candidate, std::string& error) const {
         for (const auto& [id, snapshot] : candidate.scenes) {
-            RuntimeScene source;
-            if (!prepare(id,&snapshot,source,error)) return false;
+            RuntimeScene source; PrefabInstances dynamic;
+            if (!prepare(id,&snapshot,source,dynamic,error)) return false;
             std::vector<const char*> ids;
             for (const auto& e : source.entities) ids.push_back(e.identity.c_str());
             if (!WorldValidateState(ids.data(),static_cast<uint32_t>(ids.size()),snapshot.native.data(),
@@ -147,6 +177,7 @@ public:
     bool capture(const RuntimeScene& scene, int sequence, std::string& error) {
         world::Snapshot result;
         result.steps=localStep; result.sequenceFrame=sequence;
+        result.instances=instances.serialize();
         for (const auto& e : scene.entities) {
             if (e.has_character || (e.has_rigidbody && e.rb_mode!=0) || !scene.joints.empty()) {
                 error="persistent solver state is unsupported for "+e.name; return false;

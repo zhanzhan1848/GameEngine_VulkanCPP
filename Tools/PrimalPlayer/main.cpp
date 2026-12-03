@@ -23,6 +23,7 @@
 #include "../../Engine/Common/CoreLogStream.h"
 #include "PlayerActivity.h"
 #include "WorldSession.h"
+#include "PrefabInstances.h"
 #include "../../EngineDLL/WorldScriptHost.h"
 #include <functional>
 #include <future>
@@ -241,6 +242,8 @@ std::uint32_t PhysicsInitialize(const void* settings_pod);
 std::uint32_t PhysicsSetRunning(std::uint32_t running);
 std::uint32_t PhysicsIsInitialized();
 std::uint32_t NavigationHasAsset();
+void NavigationRemoveEntity(std::uint64_t entity);
+void GameplayRemoveEntity(std::uint32_t entity);
 void PlayerReleaseMeshAsset(std::uint64_t content_id);
 void          PhysicsShutdown(void);
 void          PhysicsCharacterRemoveEntity(std::uint32_t entity_id);
@@ -331,6 +334,9 @@ enum class CameraProjection : std::uint32_t { Perspective = 0, Orthographic = 1 
 constexpr std::uint32_t kMaxTextureSlots = 3;
 
 struct RuntimeEntity {
+    std::string prefab_instance;
+    std::uint64_t script_handle = ~std::uint64_t{0};
+    int prefab_voice = -1;
     std::string name;
     std::string identity, transform_parent, reference_scene, reference_entity;
     float pos[3]{0.f, 0.f, 0.f};
@@ -432,6 +438,8 @@ struct RuntimeSeqPosTrack {
 struct RuntimeJointRow
 {
     std::string entity_a, entity_b;
+    std::string prefab_instance;
+    std::uint64_t joint_handle{};
     float axis[3]{0, 1, 0};
     float anchor[3]{0, 0, 0};
     float limit_min = 0, limit_max = 0;
@@ -454,6 +462,7 @@ struct RuntimeSequence {
 };
 
 struct RuntimeScene {
+    const RuntimeScene* mounting_prefab{}; // Visible to synchronous begin_play reference queries.
     std::unordered_map<std::string, std::uint64_t> geometry_assets;
     primal::player::VisualWorkPolicy visual_budget;
     std::deque<std::size_t> pending_materials;
@@ -1270,7 +1279,8 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                           ChosenCamera& out_camera,
                           std::vector<std::uint64_t>& out_mesh_entities,
                           std::vector<std::uint64_t>& out_script_handles,
-                          bool simulation_only = false, bool strict = false)
+                          bool simulation_only = false, bool append = false,
+                          RuntimeScene* resident = nullptr, bool strict = false)
 {
     // gameplay S1：清空上一场景的玩法规则运行态（机器/触发器/名字表/trace）。
     // 与"同 guid scene.load 不重建原生实体"的编辑器语义无关——这里是 Player
@@ -1281,8 +1291,10 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                 return 0;
         }
     }
-    GameplayClear();
-    if (!simulation_only) UpdateSceneEnvironment(scene.env);
+    if (!append) {
+        GameplayClear();
+        if (!simulation_only) UpdateSceneEnvironment(scene.env);
+    }
 
     ChosenCamera chosen{};
 
@@ -1290,7 +1302,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
 
     // builtin 几何缓存（名称 → content id）：一次生成，多实体复用（同编辑器
     // EnsureBuiltinGeometry 的 per-kind 缓存语义）。
-    auto& geometries = scene.geometry_assets;
+    auto& geometries = resident ? resident->geometry_assets : scene.geometry_assets;
 
     for (auto& e : scene.entities) {
         if (e.mesh_path.empty() && e.builtin.empty()) continue;
@@ -1389,7 +1401,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                            e.light_enabled, e.light_cast_shadow, e.light_photometric);
             if (!attached && strict) return 0;
         }
-        if (e.has_camera &&
+        if (e.has_camera && e.prefab_instance.empty() &&
             (e.camera_is_main || chosen.entity_id == kInvalidEntityId)) {
             chosen.entity_id = entity;
             chosen.fov_deg = e.camera_fov_deg;
@@ -1422,7 +1434,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         GetEntityTransform(chosen.entity_id,chosen.pos,chosen.rot,nullptr);
 
     // 场景没有相机：默认机位 (0,0,-8) 看 +Z。
-    if (!simulation_only && chosen.entity_id == kInvalidEntityId) {
+    if (!append && !simulation_only && chosen.entity_id == kInvalidEntityId) {
         const std::uint32_t entity = CreateEntity(0.f, 0.f, -8.f);
         if (entity == kInvalidEntityId) {  // 只认哨兵——slot 0 是合法分配（primal-engine 同约定）
             std::fprintf(stderr, "[player] default camera CreateEntity failed\n");
@@ -1442,9 +1454,10 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     }
     // v2：脚本挂载（scripting S1）。mesh 实体用注册时的引擎 id，其余用上一
     // 循环回填的 id；坏脚本/缺文件由 ScriptAPI 报 stderr 并返回哨兵，宿主继续。
-    const auto attach_scripts = [&]() {
+    const auto attach_scripts = [&](bool dynamic) {
         for (auto& e : scene.entities) {
             if (e.script_path.empty() || e.engine_entity == kInvalidEntityId) continue;
+            if (e.prefab_instance.empty() == dynamic) continue;
             const auto lua_path = ResolveAssetPath(e.script_path, package_path);
             std::vector<const char*> keys, values;
             keys.reserve(e.script_params.size());
@@ -1464,14 +1477,15 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                 if (strict) return false;
                 continue;
             }
-                std::fprintf(stderr, "[player] script attached '%s' → entity '%s' (handle=%llu)\n",
+            e.script_handle = handle;
+            std::fprintf(stderr, "[player] script attached '%s' → entity '%s' (handle=%llu)\n",
                              lua_path.c_str(), e.name.c_str(),
                              static_cast<unsigned long long>(handle));
             out_script_handles.push_back(handle);
         }
         return true;
     };
-    if (!attach_scripts()) return 0;
+    if (!attach_scripts(false)) return 0;
 
     // physics S1（2026-10-14）：collider 先挂（RigidBody 依赖 Collider——
     // AddEntityRigidBody 无 Collider 直接拒）。字段序与导出行一一对应；
@@ -1480,7 +1494,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     bool any_physics = false;
     for (const auto& e : scene.entities)
         any_physics = any_physics || e.has_collider || e.has_rigidbody || e.has_character;
-    if (any_physics) {
+    if (any_physics && (!append || !PhysicsIsInitialized())) {
         // 惰性初始化（编辑器同款缺省 POD：gravity(0,-9.81,0)/4096 体/单线程
         // 确定性/固定步长 1:60/子步 5——28 字节，布局与 PhysicsAPI 一致）。
         struct PlayerPhysicsSettings {
@@ -1529,7 +1543,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     bool any_navagent = false;
     for (const auto& e : scene.entities)
         any_navagent = any_navagent || e.has_navagent;
-    if (any_navagent) {
+    if (any_navagent && (!append || !NavigationHasAsset())) {
         std::vector<float> nav_pos;
         std::vector<std::uint32_t> nav_idx;
         const auto add_box = [&](const PlayerBodyPose& pose, const float half[3]) {
@@ -1567,7 +1581,8 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                 nav_idx.push_back(base);     nav_idx.push_back(base + 2); nav_idx.push_back(base + 3);
             }
         };
-        for (const auto& e : scene.entities) {
+        const auto gather_geometry = [&](const RuntimeScene& source) {
+          for (const auto& e : source.entities) {
             // 只烘静态碰撞几何：带 rigidbody 的实体（dynamic/kinematic）会移动，
             // 一次性烘焙会把它们的瞬时脚印焊死进网格（动态障碍策略是 S2）。
             if (!e.has_collider || e.collider_trigger || e.has_navagent || e.has_rigidbody) continue;
@@ -1578,7 +1593,10 @@ std::uint32_t InjectScene(RuntimeScene& scene,
             PlayerBodyPose pose{};
             if (!PhysicsBodyGetTransform(PhysicsEntityBody(e.engine_entity), &pose)) continue;
             add_box(pose, half);
-        }
+          }
+        };
+        if (resident) gather_geometry(*resident);
+        gather_geometry(scene);
         float profile[4] = { 0.4f, 1.8f, 45.f, 0.35f };
         for (const auto& e : scene.entities) {
             if (e.has_navagent) {
@@ -1596,7 +1614,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     }
 
     // pfx：惰性 Ensure + 从资产建发射器 + 创建时定位（逐帧跟随是后续阶段）
-    g_pfx_emitters.clear();
+    if (!append) g_pfx_emitters.clear();
     {
         bool any_pfx = false;
         for (const auto& e : scene.entities) any_pfx = any_pfx || !e.pfx_path.empty();
@@ -1656,7 +1674,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     }
 
     // physics S2：关节注入（实体对按名解析引擎实体；物化 body 表驱动）
-    g_scene_joints.clear();
+    if (!append) g_scene_joints.clear();
     for (auto& jr : scene.joints) {
         const RuntimeEntity* ea = nullptr;
         const RuntimeEntity* eb = nullptr;
@@ -1684,6 +1702,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
             if (strict) return 0;
             continue;
         }
+        jr.joint_handle = jid;
         g_scene_joints.push_back({ jid, jr.entity_a + "-" + jr.entity_b });
         std::fprintf(stderr, "[player] joint %llu created ('%s'-'%s')\n",
                      (unsigned long long)jid, jr.entity_a.c_str(), jr.entity_b.c_str());
@@ -1747,6 +1766,8 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     }
 
     // sequence S1：序列轨按实体名绑定引擎实体（目标不在场景 → 跳过并记日志）。
+    if (!attach_scripts(true)) return 0;
+    if (append) return 1; // Existing scene tracks remain bound.
     g_seq_prop_entity.clear();
     g_seq_prop_entity.reserve(scene.sequence.props.size());
     for (const auto& t : scene.sequence.props) {
@@ -1789,6 +1810,7 @@ static void ReleaseSceneGeometry(RuntimeScene& scene)
     scene.geometry_assets.clear();
 }
 
+#include "PrefabRuntime.inl"
 
 #include "WorldPlayback.inl"
 
@@ -2182,7 +2204,7 @@ extern "C" int player_main(int argc, char** argv)
     RuntimeScene scene;
     const world::Snapshot* initialSnapshot = load_slot.empty() ? nullptr : &worldPlayer.session.scenes.at(worldPlayer.session.active);
     if (hasWorld) {
-        if (!worldPlayer.prepare(worldPlayer.session.active,initialSnapshot,scene,worldError)) {
+        if (!worldPlayer.prepare(worldPlayer.session.active,initialSnapshot,scene,worldPlayer.instances,worldError)) {
             PRIMAL_LOG_STREAM(Error,"World") << worldError << std::endl;
             return 2;
         }
@@ -2330,7 +2352,7 @@ extern "C" int player_main(int argc, char** argv)
     },&callback);
     auto injectWorldScene = [&](const world::Snapshot* saved) {
         WorldSetRestoringScripts(saved!=nullptr);
-        const auto ok=InjectScene(scene,scene_path,texture_cache,camera,mesh_entities,script_handles,headless,hasWorld);
+        const auto ok=InjectScene(scene,scene_path,texture_cache,camera,mesh_entities,script_handles,headless,false,nullptr,hasWorld);
         WorldSetRestoringScripts(0);
         if (!ok) { worldError="scene injection failed"; return false; }
         return !saved || worldPlayer.restore(scene,*saved,worldError);
@@ -2432,7 +2454,7 @@ extern "C" int player_main(int argc, char** argv)
     // （确定性元信息 + 坏文件早失败）；播放交平台（macOS AVAudioPlayer），
     // 无窗口平台只解码不发声（E2E/CI 路径仍可断言元信息）。
     for (auto& e : scene.entities) {
-
+        if (!e.prefab_instance.empty()) { StartPrefabAudio(e, headless); continue; }
         if (headless || e.audio_path.empty() || !e.audio_autoplay) continue;
         const auto audio_abs = ResolveAssetPath(e.audio_path, scene_path);
         PlayerWavInfo info{};

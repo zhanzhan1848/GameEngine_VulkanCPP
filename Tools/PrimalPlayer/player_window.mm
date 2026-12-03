@@ -403,6 +403,18 @@ int PlayerAudioPlaySpatial(const char* path, float volume, float pan, int loop)
     }
 }
 
+void PlayerAudioStopVoice(int index)
+{
+    if (index < 0 || index >= (int)g_audio_voices.count) return;
+    id voice = g_audio_voices[index];
+    if (voice == [NSNull null]) return;
+    [voice stop];
+    [g_paused_voices removeObject:voice];
+    [g_audio_players removeObject:voice];
+    g_audio_voices[index] = [NSNull null];
+    while (g_audio_voices.lastObject == [NSNull null]) [g_audio_voices removeLastObject];
+}
+
 int PlayerAudioVoiceCount(void) { return g_audio_voices ? (int)g_audio_voices.count : 0; }
 
 void PlayerAudioUpdateVoice(int index, float volume, float pan)

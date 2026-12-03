@@ -47,7 +47,17 @@ inline int lua_world_request(lua_State* L)
         key = identifier(1);
     }
     float position[3]{};
-    if (op == "resolve") {
+    if (op == "spawn") {
+        if (lua_gettop(L) != 1 && lua_gettop(L) != 4)
+            return luaL_error(L, "world.spawn expects a prefab or a prefab and three coordinates");
+        if (lua_gettop(L) == 4) {
+            for (int axis = 0; axis < 3; ++axis) {
+                position[axis] = static_cast<float>(luaL_checknumber(L, axis + 2));
+                if (!std::isfinite(position[axis]))
+                    return luaL_argerror(L, axis + 2, "expected a finite coordinate");
+            }
+        }
+    } else if (op == "resolve") {
         if (lua_gettop(L) != 2) return luaL_error(L, "world.resolve expects scene and entity identities");
         key.push_back('/');
         key += identifier(2);
@@ -67,7 +77,7 @@ inline int lua_world_request(lua_State* L)
         auto parsed = std::from_chars(result, end, entity);
         if (parsed.ec != std::errc{} || parsed.ptr != end) return luaL_error(L, "invalid entity handle from world");
         lua_pushinteger(L, entity);
-    } else if (op == "error") lua_pushstring(L, result);
+    } else if (op == "spawn" || op == "error") lua_pushstring(L, result);
     else lua_pushboolean(L, true);
     return 1;
 }
@@ -75,7 +85,7 @@ inline int lua_world_request(lua_State* L)
 inline void register_world_table(lua_State* L)
 {
     lua_newtable(L);
-    for (const char* name : {"switch", "save", "load", "resolve", "reference", "new", "error", "previous"}) {
+    for (const char* name : {"switch", "save", "load", "resolve", "reference", "new", "error", "previous", "spawn", "destroy"}) {
         lua_pushstring(L, name);
         lua_pushcclosure(L, lua_world_request, 1);
         lua_setfield(L, -2, name);

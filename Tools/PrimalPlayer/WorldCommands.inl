@@ -42,12 +42,13 @@
         worldPlayer.requests.clear();
         worldPlayer.accepting=true;
     };
-    const auto replaceWorld = [&](world::Session& state, RuntimeScene next) {
+    const auto replaceWorld = [&](world::Session& state, RuntimeScene next, PrefabInstances dynamic) {
         const auto id=state.active;
         auto stored=state.scenes.find(id);
         const auto* snapshot=stored==state.scenes.end() ? nullptr : &stored->second;
         scene=std::move(next);
         scene_path=worldPlayer.package.scenes.at(id);
+        worldPlayer.instances=std::move(dynamic);
         worldPlayer.localStep=snapshot ? snapshot->steps : 0;
         previous_seq_frame=snapshot ? snapshot->sequenceFrame : -1;
         if (!injectWorldScene(snapshot)) return false;
@@ -81,7 +82,18 @@
         batch.swap(worldPlayer.requests);
         for (const auto& req : batch) {
             worldError.clear();
-            if (req.op=="save") {
+            if (req.op=="spawn") {
+                // A begin_play hook can replace a previously queued scene switch.
+                // Restore the original requests if the instance fails to attach.
+                auto queuedBefore=worldPlayer.requests;
+                if (SpawnPrefab(scene,worldPlayer.package.prefabs.at(req.key),req.instance,texture_cache,
+                                mesh_entities,script_handles,headless,worldError))
+                    worldPlayer.instances.live.push_back(req.instance);
+                else worldPlayer.requests=std::move(queuedBefore);
+            } else if (req.op=="destroy") {
+                if (DestroyPrefab(scene,req.key,mesh_entities,script_handles,worldError))
+                    std::erase_if(worldPlayer.instances.live,[&](const auto& p){return p.id==req.key;});
+            } else if (req.op=="save") {
                 if (worldPlayer.capture(scene,previous_seq_frame,worldError)) worldPlayer.save(req.key,worldError);
             } else if (req.op=="switch" && req.key==worldPlayer.session.active) {
                 continue;
@@ -95,16 +107,16 @@
                 else { next.project=worldPlayer.package.project; next.active=req.op=="new" ? worldPlayer.package.entry : req.key; }
                 if (ready) ready=worldPlayer.capture(scene,previous_seq_frame,worldError);
                 if (ready && req.op=="switch") { next.scenes=worldPlayer.session.scenes; next.step=worldPlayer.session.step; }
-                RuntimeScene targetScene;
+                RuntimeScene targetScene; PrefabInstances dynamic;
                 if (ready) {
                     auto saved=next.scenes.find(next.active);
-                    ready=worldPlayer.prepare(next.active,saved==next.scenes.end() ? nullptr : &saved->second,targetScene,worldError);
+                    ready=worldPlayer.prepare(next.active,saved==next.scenes.end() ? nullptr : &saved->second,targetScene,dynamic,worldError);
                 }
                 if (ready) {
                     auto original=std::move(worldPlayer.session);
                     releaseWorldScene();
                     worldPlayer.session=std::move(next);
-                    if (replaceWorld(worldPlayer.session,std::move(targetScene))) {
+                    if (replaceWorld(worldPlayer.session,std::move(targetScene),std::move(dynamic))) {
                         worldPlayer.lastError.clear();
                         worldStatus(scene.scene_name);
                         PRIMAL_LOG_STREAM(Info,"World") << "active=" << worldPlayer.session.active << " local=" << worldPlayer.localStep
@@ -114,10 +126,10 @@
                     auto cause=worldError;
                     releaseWorldScene();
                     worldPlayer.session=std::move(original);
-                    RuntimeScene recovered;
+                    RuntimeScene recovered; PrefabInstances oldInstances;
                     auto& old=worldPlayer.session;
-                    if (!worldPlayer.prepare(old.active,&old.scenes.at(old.active),recovered,worldError)
-                        || !replaceWorld(old,std::move(recovered))) {
+                    if (!worldPlayer.prepare(old.active,&old.scenes.at(old.active),recovered,oldInstances,worldError)
+                        || !replaceWorld(old,std::move(recovered),std::move(oldInstances))) {
                         PRIMAL_LOG_STREAM(Error,"World") << "cannot recover previous scene: " << worldError << std::endl;
                         run_failed=true;
                     }

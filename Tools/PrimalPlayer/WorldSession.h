@@ -35,7 +35,7 @@ inline bool safeKey(const std::string& key) {
 
 struct Package {
     std::string project, entry;
-    std::map<std::string, std::string> scenes;
+    std::map<std::string, std::string> scenes, prefabs, prefabNames;
     bool read(const fs::path& file, std::string& error) {
         std::ifstream input(file);
         std::string line;
@@ -44,17 +44,19 @@ struct Package {
         }
         while (std::getline(input, line)) {
             std::istringstream row(line);
-            std::string kind, id, path, extra;
+            std::string kind, id, path, name, extra;
             if (!(row >> kind) || kind[0] == '#') continue;
             if (!(row >> id) || !safeKey(id)) { error = "invalid world identity: " + line; return false; }
             if (kind == "project" && project.empty()) project = id;
             else if (kind == "entry" && entry.empty()) entry = id;
-            else if (kind == "scene") {
+            else if (kind == "scene" || kind == "prefab") {
                 if (!(row >> std::quoted(path))) { error = "missing package path: " + line; return false; }
                 fs::path rel = fs::u8path(path).lexically_normal();
                 if (rel.empty() || rel.has_root_path() || *rel.begin() == "..") { error = "invalid package path: " + path; return false; }
-                if (!scenes.emplace(id, (file.parent_path() / rel).string()).second) {
-                    error="duplicate scene identity: "+id; return false;
+                auto& table = kind == "scene" ? scenes : prefabs;
+                if (!table.emplace(id, (file.parent_path() / rel).string()).second) { error = "duplicate identity: " + id; return false; }
+                if (kind == "prefab" && row >> std::quoted(name)) {
+                    if (!prefabNames.emplace(name, id).second) prefabNames[name].clear(); // ambiguous aliases require the GUID
                 }
             } else { error = "unexpected manifest row: " + line; return false; }
             if (row >> extra) { error = "unexpected manifest field: " + line; return false; }

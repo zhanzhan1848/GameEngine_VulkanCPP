@@ -104,5 +104,9 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     if(Python3_Interpreter_FOUND)
         add_test(NAME PlayerWorldSession COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_SOURCE_DIR}/Testing/WorldSession/static_world.py" $<TARGET_FILE:PrimalPlayer>)
+        add_test(NAME PlayerWorldPrefabs COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/Testing/WorldSession/verify.py" $<TARGET_FILE:PrimalPlayer>)
+        add_test(NAME PlayerPrefabLifecycle COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/Testing/RuntimePrefabs/verify_player.py" $<TARGET_FILE:PrimalPlayer>)
     endif()
 endif()
