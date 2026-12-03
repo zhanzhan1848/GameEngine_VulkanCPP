@@ -1,9 +1,11 @@
 """Build TestFluidEffectsGpu and its shaders for the requested native backends."""
 import argparse
+from collections import deque
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -33,8 +35,11 @@ def build_options(system, backends, config, env):
     supported = BACKENDS.get(system, ())
     if not set(backends).issubset(supported):
         raise ValueError(f"{system} supports these CI backends: {', '.join(supported)}")
-    options = ["-DBUILD_CONTENT_TOOLS=OFF", "-DBUILD_VTBAKE=OFF",
-               "-DDISABLE_PARTICLE_SYSTEM=OFF", "-DPRIMAL_ISOLATED_OUTPUTS=ON"]
+    # These fixtures dispatch engine RHI shaders. Jolt's optional GPU hair
+    # shaders would add unrelated offline Metal and DX12 compiler dependencies.
+    options = ["-DBUILD_CONTENT_TOOLS=OFF", "-DBUILD_VTBAKE=OFF", "-DPRIMAL_BUILD_PLAYER=OFF",
+               "-DDISABLE_PARTICLE_SYSTEM=OFF", "-DPRIMAL_ISOLATED_OUTPUTS=ON",
+               "-DJPH_USE_MTL=OFF", "-DJPH_USE_DX12=OFF"]
     for backend, option in (("D3D12", "ENABLE_D3D12"), ("Vulkan", "ENABLE_VULKAN"),
                             ("Dawn", "ENABLE_WEBGPU")):
         options.append(f"-D{option}={'ON' if backend in backends else 'OFF'}")
@@ -83,6 +88,39 @@ def run(argv, log, env):
         stream.write((json.dumps(argv) + "\n").encode())
         stream.flush()
         subprocess.run(argv, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
+
+
+def print_failure_log(log):
+    # A parallel build may finish printing successful compile commands long
+    # after the real error. Keep the first diagnostics as well as the tail.
+    error_line = re.compile(r"\b(?:error(?:\s+[a-z]+\d+)?:|cmake error\b|fatal:|"
+                            r"undefined references?\b|undefined symbols?\b|no rule to make target)",
+                            re.IGNORECASE)
+    diagnostics = {}
+    tail = deque(maxlen=35)
+    context_end = 0
+    first_error = None
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        for number, line in enumerate(stream, start=1):
+            line = line.rstrip()[:1800]
+            tail.append((number, line))
+            if len(diagnostics) >= 24:
+                continue
+            if error_line.search(line):
+                context_end = number + 2
+                if first_error is None:
+                    first_error = number
+            if number <= context_end:
+                diagnostics[number] = line
+    for number, line in sorted({**diagnostics, **dict(tail)}.items()):
+        print(f"[{log.name}:{number}] {line}")
+    if tail and os.environ.get("GITHUB_ACTIONS") == "true":
+        annotation = tail[-1][1]
+        if first_error is not None:
+            annotation = " ".join(diagnostics[n].strip() for n in range(first_error, first_error + 3)
+                                  if n in diagnostics and diagnostics[n].strip())
+        escaped = annotation.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error title=Fluid {log.stem} failed::{escaped}")
 
 
 def verify_products(system, backends, build, config):
@@ -138,6 +176,7 @@ def main(argv=None):
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         with log.open("a", encoding="utf-8") as stream:
             print(f"FAILED: {error}", file=stream)
+        print_failure_log(log)
         print(f"Fluid build failed: {error} (see {log})", file=sys.stderr)
         return 1
 
