@@ -24,6 +24,7 @@ struct ShadowMapInputs {
     math::v3 light_direction{ -0.9f, 1.5f, -0.8f };
     // sun-audit §5.3: PCSS 光源角直径（度）——见 SceneLightingParams 同名字段。
     float sun_angular_diameter_deg = 0.5357f;
+    bool refresh_world_depth = false;
     u32 current_buffer_index = 0;
     lumen::ShadowQuality shadow_quality = lumen::ShadowQuality::PCF_16;
 };

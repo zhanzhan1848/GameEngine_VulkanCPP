@@ -243,6 +243,17 @@ public:
     bool InitializeShadowResources(u32 num_instances, u32 max_clusters);
     void ShutdownShadowResources();
 
+    rhi::DescriptorSetLayoutHandle GetShadowDepthSetLayout() const { return shadow_depth_set_layout_; }
+    rhi::PipelineLayoutHandle GetShadowDepthLayout() const { return shadow_depth_layout_; }
+    rhi::PipelineHandle GetShadowDepthPipeline() const { return shadow_depth_pipeline_; }
+
+    bool CanSupplyShadowDepth(u32 count) const {
+        return shadow_initialized_ && count != 0 && count <= shadow_max_clusters_ &&
+               count == cluster_map_entry_count_ && count == cpu_meshlet_cache_.size() &&
+               shadow_depth_pipeline_ != rhi::handles::INVALID_PIPELINE &&
+               shadow_blit_pipeline_ != rhi::handles::INVALID_PIPELINE;
+    }
+
     bool ExecuteShadowCulling(rhi::RHICommandBuffer* cmd_buffer,
                               const RenderSceneSnapshot& scene_snapshot,
                               const DirectionalLightData& light_data,

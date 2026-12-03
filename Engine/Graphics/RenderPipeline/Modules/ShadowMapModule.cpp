@@ -312,7 +312,7 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
     u32 cbIdx = inputs.current_buffer_index % 3;
     math::v3 lightDir = Normalize(inputs.light_direction);
 
-    const bool vsm = vsm_enabled_ && moments_blur_ &&
+    const bool vsm = !inputs.refresh_world_depth && vsm_enabled_ && moments_blur_ &&
                      moments_temp_ != handles::INVALID_RESOURCE;
 
     rendergraph::RGResourceHandle shadowMapRG[4];
@@ -380,7 +380,7 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
         filterCascadeParams[cascade][2] = orthoExtent;
         filterCascadeParams[cascade][3] = 0.0f;
 
-        bool cache_hit = shadow_cache_globally_valid_ &&
+        bool cache_hit = !inputs.refresh_world_depth && shadow_cache_globally_valid_ &&
                          shadow_cache_valid_[cbIdx][cascade] &&
                          vp_equal(lightVP, cached_shadow_vp_[cbIdx][cascade]);
 

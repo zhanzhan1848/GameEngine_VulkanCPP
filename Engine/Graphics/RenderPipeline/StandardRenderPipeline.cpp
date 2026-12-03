@@ -128,7 +128,27 @@ void StandardRenderPipeline::CaptureWorldLights(const RenderScene& scene) {
     }
 }
 
-WorldLightBinding StandardRenderPipeline::UploadWorldLights(u32 index, bool synchronous) {
+u32 StandardRenderPipeline::SelectWorldSun(math::v3& direction) const {
+    u32 chosen = ~u32(0);
+    if (!world_shadow_pages_ || !scene_snapshot_ || scene_snapshot_->NeedsFullRebuild()) return chosen;
+    auto& draw = nanite::GPUDrivenDrawPipeline::Get();
+    draw.UpdateGeometryData(*scene_snapshot_);
+    if (!draw.CanSupplyShadowDepth(scene_snapshot_->GetClusterRefCount())) return chosen;
+    for (u32 i=0; i<world_light_records_.size(); ++i) {
+        const auto& light = world_light_records_[i];
+        const auto d = math::v3{light.direction_outer.x, light.direction_outer.y, light.direction_outer.z};
+        if (light.identity[1] == 0 && light.identity[2] && light.color_intensity.w > 0.f &&
+            rhi::math::Dot(d,d) > 1e-12f &&
+            (chosen == ~u32(0) || light.identity[0] < world_light_records_[chosen].identity[0])) {
+            chosen = i;
+            direction = rhi::math::Normalize(d);
+        }
+    }
+    return chosen;
+}
+
+WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderGraph& graph, u32 index, bool synchronous,
+                                                            u32 sun_index, const ShadowMapOutputs& shadows) {
     using namespace rhi;
     WorldLightBinding frame{};
     if (!world_lights_enabled_ || index >= world_light_slots_.size()) return frame;
@@ -173,7 +193,48 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(u32 index, bool sync
             std::copy_n(geometry.sizes, 4, frame.geometry_bytes.begin());
         }
     }
-    const u32 header[4]{1, static_cast<u32>(world_light_records_.size()), geometryReady ? 1u : 0u, 0};
+    WorldShadowPages pages;
+    if (world_shadow_pages_ && geometryReady)
+        pages = world_shadow_atlas_.AddPass(graph, nanite::GPUDrivenDrawPipeline::Get(), *scene_snapshot_,
+                                            world_light_records_, index, world_shadow_pages_);
+    frame.shadow_atlas_rg = pages.depth_rg;
+    frame.shadow_atlas = pages.count ? pages.depth : black_texture_;
+    frame.shadow_views = pages.count ? pages.views : slot.table;
+    frame.shadow_view_bytes = pages.count ? u64(pages.count) * 80 : 16;
+    frame.sun_depth.fill(black_texture_);
+    frame.sun_info = slot.table;
+    frame.sun_info_bytes = 16;
+    if (geometryReady && sun_index < world_light_records_.size() && !shadows.vsm_enabled &&
+        std::all_of(std::begin(shadows.shadow_depth_rg), std::end(shadows.shadow_depth_rg),
+                    [](auto handle){ return handle.IsValid(); })) {
+        struct alignas(16) SunInfo { u32 owner[4]; math::m4x4 matrices[4]; };
+        static_assert(sizeof(SunInfo) == 272);
+        SunInfo sun{{sun_index, world_light_records_[sun_index].identity[0], 4u, 0x43534d31u}, {}};
+        std::copy_n(shadows.shadow_matrix, 4, sun.matrices);
+        if (slot.sun_info == handles::INVALID_RESOURCE) {
+            BufferDesc desc{};
+            desc.name = "WorldSunCascades";
+            desc.size = sizeof(sun);
+            desc.type = BufferType::Structured;
+            desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
+            desc.bindFlags = u32(BufferUsageFlags::Storage);
+            slot.sun_info = device_->CreateBuffer(desc);
+        }
+        if (slot.sun_info != handles::INVALID_RESOURCE) {
+            if (void* dst = device_->MapBuffer(slot.sun_info)) {
+                std::memcpy(dst, &sun, sizeof(sun));
+                device_->UnmapBuffer(slot.sun_info);
+                frame.sun_info = slot.sun_info;
+                frame.sun_info_bytes = sizeof(sun);
+                auto& draw = nanite::GPUDrivenDrawPipeline::Get();
+                for (u32 c=0; c<4; ++c) {
+                    frame.sun_depth_rg[c] = shadows.shadow_depth_rg[c];
+                    frame.sun_depth[c] = draw.GetShadowMap(c, index);
+                }
+            }
+        }
+    }
+    const u32 header[4]{1, static_cast<u32>(world_light_records_.size()), geometryReady ? 1u : 0u, pages.count};
     auto* mapped = static_cast<u8*>(device_->MapBuffer(slot.table));
     if (!mapped) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] upload mapping failed for slot " << index;
@@ -1716,6 +1777,21 @@ void StandardRenderPipeline::InitializeSubsystems() {
     // 编辑器路径（无 SetShaderHandles 引导）先自加载 RG 必需着色器，
     // 否则 blit/deferred/gi_gather/fusion 系模块全部 INVALID、RG 输出链空转。
     world_lights_enabled_ = WantsWorldLights(device_->GetPlatform());
+    if (const char* option = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REFERENCE");
+        world_lights_enabled_ && option && std::strcmp(option, "1") == 0) {
+        auto bytes = SelfLoadShaderSource("Lumen/WorldBounceReference", device_->GetPlatform(), ShaderStage::Compute, "");
+        const auto shader = bytes.empty() ? handles::INVALID_SHADER
+            : device_->CreateShader(bytes.data(),bytes.size(),ShaderStage::Compute,"main");
+        if (!world_bounce_reference_.Initialize(*device_,shader,render_width_,render_height_))
+            PRIMAL_LOG_STREAM(Error,"Render") << "[WorldBounceReference] initialization failed";
+    }
+    world_shadow_pages_ = 0;
+    if (const char* value = std::getenv("PRIMAL_VK_LIGHT_SHADOW_PAGES"); world_lights_enabled_ && value) {
+        char* end = nullptr;
+        long requested = std::strtol(value, &end, 10);
+        if (end != value && !*end && requested >= 0 && requested <= WorldShadowAtlas::kPages)
+            world_shadow_pages_ = static_cast<u32>(requested);
+    }
     SelfLoadPipelineShaders();
     rhi::ShaderHandle glossySourceAuditShader = rhi::handles::INVALID_SHADER;
     if (device_->GetPlatform() == rhi::RHIPlatform::Vulkan &&
@@ -1889,14 +1965,14 @@ void StandardRenderPipeline::InitializeSubsystems() {
 
     deferred_module_ = std::make_unique<DeferredLightingModule>();
     if (world_lights_enabled_) {
-        auto bytes = SelfLoadShaderSource("Forward/DeferredLighting_world", device_->GetPlatform(), ShaderStage::Pixel, "");
+        auto bytes = SelfLoadShaderSource(world_shadow_pages_ ? "Forward/DeferredLighting_world_atlas" : "Forward/DeferredLighting_world", device_->GetPlatform(), ShaderStage::Pixel, "");
         if (!bytes.empty())
             world_light_shader_ = device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Pixel, "main");
         if (world_light_shader_ == handles::INVALID_SHADER)
             PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] missing deferred world-light shader";
     }
     deferred_module_->Initialize(device_, deferred_vs_, world_lights_enabled_ ? world_light_shader_ : deferred_ps_,
-                                 render_width_, render_height_, world_lights_enabled_);
+                                 render_width_, render_height_, world_lights_enabled_, world_shadow_pages_ != 0);
     // T4.6.5 part 37: forward cached IBL handles (if SetIBLResources was
     // called before SetLumenConfig).
     deferred_module_->SetIBLResources(ibl_irradiance_, ibl_prefilter_, ibl_brdf_lut_);
@@ -2109,8 +2185,11 @@ void StandardRenderPipeline::InitializeSubsystems() {
 void StandardRenderPipeline::ShutdownSubsystems() {
     for (auto& slot : world_light_slots_) {
         if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
+        if (slot.sun_info != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.sun_info);
         slot = {};
     }
+    world_bounce_reference_.Shutdown(*device_);
+    world_shadow_atlas_.Shutdown(*device_);
     world_light_records_.clear();
     if (world_light_shader_ != handles::INVALID_SHADER) {
         device_->DestroyShader(world_light_shader_);
@@ -2760,7 +2839,7 @@ void StandardRenderPipeline::InitializeLumenPasses() {
     // Surface Cache
     if (settings_.quality.enable_surface_cache) {
         surface_cache_pass_ = std::make_unique<lumen::SurfaceCachePass>();
-        if (!surface_cache_pass_->Initialize(device_, config, world_lights_enabled_)) {
+        if (!surface_cache_pass_->Initialize(device_, config, world_lights_enabled_, world_shadow_pages_ != 0)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[Lumen] Surface Cache init failed" << std::endl;
             surface_cache_pass_.reset();
         } else if (has_offline_sdf_) {
@@ -4320,9 +4399,9 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // Step 2: Shadow Map Module
     // ========================================================================
 
-    const auto worldLights = UploadWorldLights(cbIdx, true);
     ShadowMapOutputs shadowOut;
     math::v3 lightDir = Normalize(settings_.lighting.light_direction);
+    const u32 worldSun = SelectWorldSun(lightDir);
     {
         ShadowMapInputs shadowIn;
         shadowIn.gpu_draw_pipeline = &gpuDraw;
@@ -4330,6 +4409,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         shadowIn.camera_position = camera_position_;
         shadowIn.view_matrix = view_matrix_;
         shadowIn.proj_matrix = proj_matrix_;
+        shadowIn.refresh_world_depth = worldSun != ~u32(0);
         shadowIn.light_direction = lightDir;
         shadowIn.sun_angular_diameter_deg = settings_.lighting.sun_angular_diameter_deg;
         shadowIn.current_buffer_index = cbIdx;
@@ -4340,6 +4420,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         }
         shadowOut = shadow_module_->AddPasses(graph, shadowIn);
     }
+    const auto worldLights = UploadWorldLights(graph, cbIdx, true, worldSun, shadowOut);
     // P0: shadow 段之后输出——ShadowMapOutputs 的尺寸 provenance 已填充。
     LogSunContractOnce(settings_, view_matrix_, proj_matrix_,
                        GatherSunContractSizes(settings_, render_width_, render_height_,
@@ -7402,10 +7483,10 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         auto gbufferORMDL = graph.ImportResource("GBufferORM_DL", gpuDraw.GetGBufferORM());
         auto gbufferDepthDL = graph.ImportResource("GBufferDepth_DL", gpuDraw.GetGBufferDepthSampleable());
 
-        const auto worldLights = UploadWorldLights(cbIdx, false);
 
         // Unified light direction (shines in this direction)
         math::v3 lightDir = Normalize(settings_.lighting.light_direction);
+        const u32 worldSun = SelectWorldSun(lightDir);
 
         // Shadow Map
         ShadowMapOutputs shadowOut;
@@ -7416,6 +7497,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             shadowIn.camera_position = camera_position_;
             shadowIn.view_matrix = view_matrix_;
             shadowIn.proj_matrix = proj_matrix_;
+            shadowIn.refresh_world_depth = worldSun != ~u32(0);
             shadowIn.light_direction = lightDir;
             shadowIn.sun_angular_diameter_deg = settings_.lighting.sun_angular_diameter_deg;
             shadowIn.current_buffer_index = cbIdx;
@@ -7426,6 +7508,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         }
             shadowOut = shadow_module_->AddPasses(graph, shadowIn);
         }
+        const auto worldLights = UploadWorldLights(graph, cbIdx, false, worldSun, shadowOut);
         // P0: shadow 段之后输出——ShadowMapOutputs 的尺寸 provenance 已填充。
         LogSunContractOnce(settings_, view_matrix_, proj_matrix_,
                            GatherSunContractSizes(settings_, render_width_, render_height_,

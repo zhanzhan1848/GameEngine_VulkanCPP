@@ -1,0 +1,193 @@
+#include "WorldShadowAtlas.h"
+#include "Graphics/RHI/Core/RHIDevice.h"
+#include "Graphics/Nanite/GPUDrivenDrawPipeline.h"
+#include "Graphics/Nanite/MeshletSynthesis.h"
+#include "Graphics/RHI/Utils/ShadowUtils.h"
+#include "Graphics/Scene/RenderSceneSnapshot.h"
+#include "Graphics/RenderGraph/RenderGraph.h"
+#include "Graphics/RenderGraph/LumenCompareCapture.h"
+#include "Engine/Common/CoreLogStream.h"
+#include "Graphics/RenderGraph/RenderGraphBuilder.h"
+#include <numeric>
+
+namespace primal::graphics {
+using namespace rhi;
+using namespace rendergraph;
+namespace {
+
+struct alignas(16) Page {
+    math::m4x4 vp;
+    u32 light, entity, face, type;
+};
+static_assert(sizeof(Page) == 80 && offsetof(Page, light) == 64);
+struct DepthUniform { math::m4x4 vp; u32 count[4]; };
+static_assert(sizeof(DepthUniform) == 80);
+// A 256-byte multiple satisfies Vulkan's required maximum UBO offset alignment.
+constexpr u64 kUniformStride = 256;
+
+std::vector<Page> AllocateViews(std::span<const WorldLightRecord> lights, const RenderSceneSnapshot& snapshot, u32 budget) {
+    std::vector<Page> pages;
+    std::vector<u32> indices;
+    for (u32 i = 0; i < lights.size(); ++i) {
+        const auto& l = lights[i];
+        if (l.identity[2] && l.color_intensity.w > 0 && (l.position_range.w <= 0.f || l.position_range.w > .1f) &&
+            (l.identity[1] == 1 || (l.identity[1] == 2 && l.direction_outer.w > .001f &&
+                                     l.direction_outer.w < .99999f)))
+            indices.push_back(i);
+    }
+    std::stable_sort(indices.begin(), indices.end(), [&](u32 a, u32 b) {
+        return lights[a].identity[0] < lights[b].identity[0];
+    });
+    for (auto i : indices) {
+        auto& l = lights[i];
+        const u32 count = l.identity[1] == 1 ? 6 : 1;
+        if (pages.size() + count > budget) continue;
+        const math::v3 pos{l.position_range.x, l.position_range.y, l.position_range.z};
+        float farPlane = l.position_range.w;
+        if (farPlane <= 0.f) {
+            // An unbounded photometric source needs a finite projection.
+            // Receivers beyond these conservative instance bounds use BVH.
+            for (const auto& inst : snapshot.GetInstanceData())
+                farPlane = std::max(farPlane, math::Length(inst.bounds_center - pos) + inst.bounds_radius + .1f);
+        }
+        if (!(farPlane > .1f) || !std::isfinite(farPlane)) continue;
+        utl::vector<RenderView> views;
+        if (count == 6) {
+            utils::CreatePointShadowViews(pos, farPlane, WorldShadowAtlas::kPageSize, views);
+        } else {
+            const math::v3 dir{l.direction_outer.x, l.direction_outer.y, l.direction_outer.z};
+            if (math::Dot(dir, dir) < 1e-12f) continue;
+            views.resize(1);
+            utils::CreateSpotShadowView(pos, math::Normalize(dir), l.direction_outer.w, farPlane,
+                                        WorldShadowAtlas::kPageSize, views[0]);
+        }
+        for (u32 face = 0; face < count; ++face)
+            pages.push_back({views[face].GetProjectionMatrix() * views[face].GetViewMatrix(),
+                             i, l.identity[0], face, l.identity[1]});
+    }
+    return pages;
+}
+
+ResourceHandle UploadBuffer(RHIDeviceBase& d, u64 bytes, BufferType type, const char* name) {
+    BufferDesc desc{};
+    desc.name = name; desc.size = bytes; desc.type = type;
+    desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
+    desc.bindFlags = u32(type == BufferType::Constant ? BufferUsageFlags::Uniform : BufferUsageFlags::Storage);
+    return d.CreateBuffer(desc);
+}
+}
+
+WorldShadowPages WorldShadowAtlas::AddPass(RenderGraph& graph, nanite::GPUDrivenDrawPipeline& draw,
+                                            const RenderSceneSnapshot& snapshot,
+                                            std::span<const WorldLightRecord> lights, u32 index, u32 budget) {
+    WorldShadowPages result;
+    if (index >= slots_.size() || budget == 0 || snapshot.NeedsFullRebuild()) return result;
+    auto pages = AllocateViews(lights, snapshot, std::min(budget, kPages));
+    if (pages.empty()) return result;
+    draw.UpdateGeometryData(snapshot);
+    const u32 clusters = draw.GetClusterMapEntryCount();
+    auto pipeline = draw.GetShadowDepthPipeline();
+    auto layout = draw.GetShadowDepthLayout();
+    auto setLayout = draw.GetShadowDepthSetLayout();
+    if (!clusters || clusters != snapshot.GetClusterRefCount() || pipeline == handles::INVALID_PIPELINE ||
+        layout == handles::INVALID_PIPELINE_LAYOUT || setLayout == handles::INVALID_DESCRIPTOR_SET_LAYOUT)
+        return result;
+
+    auto& d = graph.GetDevice();
+    auto& slot = slots_[index];
+    std::array<ResourceHandle, 6> sources{draw.GetClusterMapBuffer(), draw.GetGlobalInstanceDataBuffer(),
+        draw.GetGlobalMeshletBuffer(), draw.GetGlobalMeshletVerticesBuffer(), draw.GetGlobalMeshletTrianglesBuffer(),
+        draw.GetGlobalVertexBuffer()};
+    if (std::find(sources.begin(), sources.end(), handles::INVALID_RESOURCE) != sources.end()) return result;
+    TextureDesc desc{};
+    desc.name = "WorldLightShadowAtlas";
+    desc.size = {kPageSize * kColumns, kPageSize * kColumns, 1};
+    desc.format = DataFormat::D32_Float;
+    desc.usage = TextureUsage::DepthStencil | TextureUsage::ShaderResource | TextureUsage::CopySource;
+    if (slot.atlas == handles::INVALID_RESOURCE) slot.atlas = d.CreateTexture(desc);
+    if (slot.views == handles::INVALID_RESOURCE)
+        slot.views = UploadBuffer(d, kPages*sizeof(Page), BufferType::Structured, "WorldLightShadowPages");
+    if (slot.uniforms == handles::INVALID_RESOURCE)
+        slot.uniforms = UploadBuffer(d, kPages*kUniformStride, BufferType::Constant, "WorldLightShadowVPs");
+    if (slot.atlas == handles::INVALID_RESOURCE || slot.views == handles::INVALID_RESOURCE ||
+        slot.uniforms == handles::INVALID_RESOURCE) return result;
+
+    // All snapshot clusters, including casters outside the camera frustum.
+    // Never truncate this list. An incomplete raster source takes the BVH route.
+    if (slot.cluster_count != clusters) {
+        auto replacement = UploadBuffer(d, u64(clusters)*sizeof(u32), BufferType::Structured, "WorldLightShadowCasters");
+        if (replacement == handles::INVALID_RESOURCE) return result;
+        auto* ids = static_cast<u32*>(d.MapBuffer(replacement));
+        if (!ids) { d.DestroyBuffer(replacement); return result; }
+        std::iota(ids, ids + clusters, 0u);
+        d.UnmapBuffer(replacement);
+        if (slot.clusters != handles::INVALID_RESOURCE) d.DestroyBuffer(slot.clusters);
+        slot.clusters = replacement; slot.cluster_count = clusters;
+    }
+    auto* viewData = d.MapBuffer(slot.views);
+    if (!viewData) return result;
+    std::memcpy(viewData, pages.data(), pages.size() * sizeof(Page));
+    d.UnmapBuffer(slot.views);
+    auto* uniform = static_cast<u8*>(d.MapBuffer(slot.uniforms));
+    if (!uniform) return result;
+    for (size_t i=0; i<pages.size(); ++i) {
+        const DepthUniform u{pages[i].vp, {clusters,0,0,0}};
+        std::memcpy(uniform + i*kUniformStride, &u, sizeof(u));
+    }
+    d.UnmapBuffer(slot.uniforms);
+    for (u32 i=0; i<pages.size(); ++i) {
+        if (slot.sets[i] == handles::INVALID_DESCRIPTOR_SET) slot.sets[i] = d.CreateDescriptorSet({setLayout});
+        if (slot.sets[i] == handles::INVALID_DESCRIPTOR_SET) return result;
+        std::array<DescriptorBufferInfo, 8> buffers{};
+        buffers[0] = {slot.uniforms, i*kUniformStride, sizeof(DepthUniform)};
+        buffers[1] = {slot.clusters, 0, u64(clusters)*sizeof(u32)};
+        for (u32 j=0; j<sources.size(); ++j) buffers[2+j] = {sources[j], 0, ~u64(0)};
+        std::array<WriteDescriptorSet, 8> writes{};
+        for (u32 j=0; j<writes.size(); ++j) {
+            writes[j].dstSet = slot.sets[i]; writes[j].dstBinding = j;
+            writes[j].descriptorType = j ? DescriptorType::StorageBuffer : DescriptorType::UniformBuffer;
+            writes[j].bufferInfo = &buffers[j];
+        }
+        d.UpdateDescriptorSets(u32(writes.size()), writes.data());
+    }
+    result.views = slot.views;
+    result.count = u32(pages.size());
+    result.depth = slot.atlas;
+    result.depth_rg = graph.ImportTexture(desc.name, slot.atlas, desc);
+    struct Data {};
+    graph.AddPass<Data>("WorldLightShadowRaster", RGPassType::Graphics, RGPassCategory::Lighting,
+        [rg=result.depth_rg](Data&, RenderGraphBuilder& builder) {
+            RGRenderPassDesc pass{};
+            pass.depthStencil.texture = rg;
+            pass.depthStencil.depthLoadOp = LoadAction::Clear;
+            pass.depthStencil.depthStoreOp = StoreAction::Store;
+            builder.DeclareRenderPass(pass);
+        },
+        [sets=slot.sets, count=result.count, clusters, pipeline, layout](const Data&, RenderGraphContext& ctx) {
+            auto* cmd = ctx.cmdBuffer;
+            if (lumencompare::enabled && lumencompare::Selected("WorldLightShadowRaster"))
+                PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightShadowRaster] pages=" << count
+                    << " caster_clusters=" << clusters << " pipeline=" << pipeline;
+            cmd->BindGraphicsPipeline(pipeline);
+            for (u32 i=0; i<count; ++i) {
+                const u32 x = (i % kColumns)*kPageSize, y = (i / kColumns)*kPageSize;
+                cmd->SetViewport({{float(x),float(y)},{float(kPageSize),float(kPageSize)},0.f,1.f});
+                cmd->SetScissor({{s32(x),s32(y)},{kPageSize,kPageSize}});
+                cmd->BindDescriptorSets(PipelineBindPoint::Graphics, layout, 0, 1, &sets[i], 0, nullptr);
+                cmd->Draw(nanite::kMeshletMaxTriangles*3, 0, clusters, 0);
+            }
+        });
+    return result;
+}
+
+void WorldShadowAtlas::Shutdown(RHIDeviceBase& d) {
+    for (auto& slot : slots_) {
+        for (auto set : slot.sets)
+            if (set != handles::INVALID_DESCRIPTOR_SET) d.DestroyDescriptorSet(set);
+        for (auto buffer : {slot.views,slot.uniforms,slot.clusters})
+            if (buffer != handles::INVALID_RESOURCE) d.DestroyBuffer(buffer);
+        if (slot.atlas != handles::INVALID_RESOURCE) d.DestroyTexture(slot.atlas);
+        slot = {};
+    }
+}
+} // namespace primal::graphics

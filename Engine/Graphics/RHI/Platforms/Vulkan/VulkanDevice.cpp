@@ -528,12 +528,17 @@ QueryPoolHandle VulkanDevice::createQueryPoolImpl(const QueryPoolDesc& desc) {
 
 void VulkanDevice::destroyQueryPoolImpl(QueryPoolHandle handle) {
     if (handle == handles::INVALID_QUERY_POOL) return;
-    // T4.6.5 part 24.2 (B9 fix): synchronous destroy. Previous DeferredDestroy
-    // lambda raced with ~VulkanQueryPool's own vkDestroyQueryPool call (no
-    // DetachNative method exists), causing "Couldn't find VkQueryPool" shutdown
-    // errors + GPU lost. Query pools aren't created per-frame, so deferred
-    // destruction adds no value — keep it simple.
+    auto* pool = GetQueryPool(handle);
+    if (!pool) return;
+    // Graph growth can replace a pool while a previously submitted frame
+    // still uses it. Transfer ownership before releasing the allocator slot.
+    const auto native = pool->DetachNativePool();
     queryPoolAllocator_.Free(static_cast<u32>(handle));
+    if (native != VK_NULL_HANDLE) {
+        gc_.DeferredDestroy([device = device_, native]() {
+            vkDestroyQueryPool(device, native, nullptr);
+        });
+    }
 }
 
 void VulkanDevice::ResetQueryPool(QueryPoolHandle handle, u32 firstQuery, u32 queryCount) {

@@ -2,6 +2,7 @@
 
 #include "RenderPipeline.h"
 #include "Graphics/Scene/WorldLightSnapshot.h"
+#include "Graphics/RenderPipeline/Modules/WorldShadowAtlas.h"
 #include "Graphics/Scene/WorldLightBinding.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RHI/Core/RHIGPUOptimizer.h"
@@ -619,12 +620,18 @@ private:
     void UpdatePerFrame(RenderScene& scene, RenderView& view);
     void BuildRenderGraph(rhi::ResourceHandle backBuffer, u32 currentBufferIndex);
     void CaptureWorldLights(const RenderScene& scene);
-    WorldLightBinding UploadWorldLights(u32 slot, bool synchronous);
+    WorldBounceReference world_bounce_reference_;
+    u32 SelectWorldSun(math::v3& direction) const;
+    WorldLightBinding UploadWorldLights(rendergraph::RenderGraph& graph, u32 slot, bool synchronous,
+                                        u32 sun_index, const ShadowMapOutputs& shadows);
+    WorldShadowAtlas world_shadow_atlas_;
+    u32 world_shadow_pages_ = 0;
     bool world_lights_enabled_ = false;
     rhi::ShaderHandle world_light_shader_{rhi::handles::INVALID_SHADER};
     std::vector<WorldLightRecord> world_light_records_;
     struct WorldLightSlot {
         rhi::ResourceHandle table{rhi::handles::INVALID_RESOURCE};
+        rhi::ResourceHandle sun_info{rhi::handles::INVALID_RESOURCE};
         u64 capacity{}, completion{};
         bool external = false;
     };

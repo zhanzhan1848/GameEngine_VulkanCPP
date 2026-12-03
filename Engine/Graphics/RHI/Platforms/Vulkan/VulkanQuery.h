@@ -26,6 +26,7 @@ public:
     VulkanQueryPool& operator=(const VulkanQueryPool&) = delete;
 
     VkQueryPool GetNativePool() const { return pool_; }
+    VkQueryPool DetachNativePool() { auto pool = pool_; pool_ = VK_NULL_HANDLE; return pool; }
     QueryType GetType() const { return type_; }
     u32 GetCount() const { return count_; }
 

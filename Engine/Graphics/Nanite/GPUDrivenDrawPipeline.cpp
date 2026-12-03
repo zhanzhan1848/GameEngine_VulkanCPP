@@ -4195,7 +4195,7 @@ bool GPUDrivenDrawPipeline::ExecuteShadowCulling(rhi::RHICommandBuffer* cmd_buff
             // Sort for deterministic ordering
             std::sort(visibleClusters.begin(), visibleClusters.end());
 
-            totalMeshlets = static_cast<u32>(visibleClusters.size());
+            totalMeshlets = std::min(static_cast<u32>(visibleClusters.size()), shadow_max_clusters_);
 
             // TEMP DIAGNOSTIC
             static u32 cullDiag = 0;

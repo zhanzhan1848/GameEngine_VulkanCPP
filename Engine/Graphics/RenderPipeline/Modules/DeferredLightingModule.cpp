@@ -91,8 +91,9 @@ static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set, const Des
 
 bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
                                          ShaderHandle vertex_shader, ShaderHandle pixel_shader,
-                                         u32 render_width, u32 render_height, bool world_lights) {
+                                         u32 render_width, u32 render_height, bool world_lights, bool shadow_atlas) {
     world_lights_ = world_lights;
+    shadow_atlas_ = shadow_atlas;
     device_ = device;
     render_width_ = render_width;
     render_height_ = render_height;
@@ -136,6 +137,13 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
             item.readonly = true;
             layoutBindings.push_back(item);
         }
+    }
+    if (shadow_atlas_) {
+        layoutBindings.push_back({25, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+        layoutBindings.push_back({26, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
+        layoutBindings.push_back({27, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+        for (u32 b=28; b<32; ++b)
+            layoutBindings.push_back({b, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
     }
     set_layout_ = device->CreateDescriptorSetLayout({static_cast<u32>(layoutBindings.size()), layoutBindings.data()});
     layout_ = device->CreatePipelineLayout({1, &set_layout_});
@@ -471,7 +479,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
     graph.AddPass<PassData>("DeferredLighting",
         rendergraph::RGPassType::Graphics,
         rendergraph::RGPassCategory::Lighting,
-        [deferredRG, environmentRG, clearSentinel, visRG = inputs.shadow_visibility_rg,
+        [deferredRG, environmentRG, clearSentinel, sunRG = inputs.world_lights.sun_depth_rg, atlasRG = inputs.world_lights.shadow_atlas_rg, visRG = inputs.shadow_visibility_rg,
              transRG = inputs.shadow_translucent_rg,
              shadowMoments = inputs.shadow_moments_rg,
              albedoRG = inputs.gbuffer_albedo_rg,
@@ -486,6 +494,8 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
             if (environmentRG.IsValid())
                 data.environment = builder.Write(environmentRG, ResourceState::RenderTarget);
 
+            if (atlasRG.IsValid()) builder.Read(atlasRG, ResourceState::ShaderResource);
+            for (auto rg : sunRG) if (rg.IsValid()) builder.Read(rg, ResourceState::ShaderResource);
             if (visRG.IsValid())
                 builder.Read(visRG, ResourceState::ShaderResource);
             if (transRG.IsValid())
@@ -729,6 +739,13 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                 for (u32 i = 0; i < 4; ++i)
                     world[1 + i] = {21 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
                 UpdateDesc(device_, descriptor_sets_[cbIdx], world, 5);
+                if (shadow_atlas_) {
+                    DescData atlas[7]{{25, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes},
+                                     {26, DescriptorType::SampledImage, frame.shadow_atlas},
+                                     {27, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes}};
+                    for (u32 c=0; c<4; ++c) atlas[3+c] = {28+c, DescriptorType::SampledImage, frame.sun_depth[c]};
+                    UpdateDesc(device_, descriptor_sets_[cbIdx], atlas, 7);
+                }
                 if (lumencompare::enabled && lumencompare::Selected("Deferred.WorldLights"))
                     PRIMAL_LOG_STREAM(Info, "Render") << "[Deferred.WorldLights] slot=" << cbIdx
                         << " table=" << frame.table << " bytes=" << frame.table_bytes

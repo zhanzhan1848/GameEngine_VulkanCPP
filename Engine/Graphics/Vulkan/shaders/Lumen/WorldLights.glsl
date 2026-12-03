@@ -14,6 +14,10 @@ layout(set=0, binding=WORLD_TABLE_BINDING, std430) readonly buffer WorldLights {
     WorldLightRecord records[];
 } worldLights;
 
+#ifdef PRIMAL_WORLD_SHADOW_ATLAS
+#include "../Lumen/WorldShadowAtlas.glsl"
+#endif
+
 uint worldLightCount() {
     return worldLights.header.x == 1u
         ? min(worldLights.header.y, uint(worldLights.records.length())) : 0u;
@@ -53,9 +57,17 @@ bool worldLightSample(uint index, vec3 world, vec3 normal, out vec3 L, out vec3 
         return false;
     if (light.identity.z != 0u) {
         bool ready = worldLights.header.z == 1u;
-        int visibility = type == 0u
-            ? analyticDirectionalVisibility(world, normal, L, light.coneBias.y, ready)
-            : analyticLocalVisibility(world, normal, light.positionRange.xyz, light.coneBias.y, ready);
+        int visibility = -1;
+#ifdef PRIMAL_WORLD_SHADOW_ATLAS
+        if (type == 0u && ready) visibility = worldSunVisibility(index, light, world, normal);
+        if ((type == 1u || type == 2u) && ready && worldLights.header.w > 0u)
+            visibility = worldAtlasVisibility(index, light, world, normal);
+#endif
+        if (visibility < 0) {
+            visibility = type == 0u
+                ? analyticDirectionalVisibility(world, normal, L, light.coneBias.y, ready)
+                : analyticLocalVisibility(world, normal, light.positionRange.xyz, light.coneBias.y, ready);
+        }
         if (visibility != 1) return false;
     }
     incoming = light.colorIntensity.rgb * (light.colorIntensity.w * attenuation);

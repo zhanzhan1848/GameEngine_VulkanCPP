@@ -99,7 +99,7 @@ public:
         sc_offline_sdf_signed_ = signed_field;
     }
 
-    bool Initialize(rhi::RHIDeviceBase* device, const LumenConfig& config, bool worldLights = false);
+    bool Initialize(rhi::RHIDeviceBase* device, const LumenConfig& config, bool worldLights = false, bool shadowAtlas = false);
     void Shutdown();
 
     SurfaceCacheOutput AddPass(
@@ -318,6 +318,7 @@ private:
     bool boundary_continuous_requested_{false};
     bool boundary_consumer_requested_{false};
     bool world_lights_ = false;
+    bool shadow_atlas_ = false;
     bool geometry_first_requested_ = false;
     ray_geometry::SceneBVH geometry_scene_;
     bool hybrid_certified_=false;u64 hybrid_owner_id_=environment_hybrid::NewProducerId(),hybrid_generation_=0;std::vector<u8> hybrid_field_;environment_hybrid::Binding hybrid_bindings_[3]{};

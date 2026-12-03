@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Graphics/RHI/Core/RHITypes.h"
+#include "Graphics/RenderGraph/RenderGraphDefinitions.h"
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,14 @@ struct WorldLightBinding {
     std::array<u64, 4> geometry_bytes{};
     u64 table_bytes{};
     u32 slot{};
+    rendergraph::RGResourceHandle shadow_atlas_rg{};
+    rhi::ResourceHandle shadow_atlas{rhi::handles::INVALID_RESOURCE};
+    rhi::ResourceHandle shadow_views{rhi::handles::INVALID_RESOURCE};
+    u64 shadow_view_bytes{};
+    rhi::ResourceHandle sun_info{rhi::handles::INVALID_RESOURCE};
+    u64 sun_info_bytes{};
+    std::array<rhi::ResourceHandle, 4> sun_depth{};
+    std::array<rendergraph::RGResourceHandle, 4> sun_depth_rg{};
 };
 
 } // namespace primal::graphics
