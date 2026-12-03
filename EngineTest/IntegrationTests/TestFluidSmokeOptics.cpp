@@ -225,12 +225,13 @@ bool run_smoke_optics(RHIDeviceBase& device) {
     const float phase = 0.25f + 0.75f * std::max(0.0f, -lightDirectionZ);
     const float scatterFactor = 0.25f * phase * (1.0f - transmittance);
     const float expectedRed = kSource[0] * transmittance + 0.9f * scatterFactor;
-    require(close(visible[0], expectedRed), "visible smoke matches analytic Beer-Lambert and single scatter");
     const float inScatteredRed = 0.9f * 0.25f * phase;
     const float measuredTransmission = (visible[0] - inScatteredRed) / (kSource[0] - inScatteredRed);
+    std::printf("[FluidSmokeOpticsGPU] visibleRed=%.7f expectedRed=%.7f measuredT=%.7f analyticT=%.7f absError=%.7f\n",
+                visible[0], expectedRed, measuredTransmission, transmittance,
+                std::abs(measuredTransmission - transmittance));
+    require(close(visible[0], expectedRed), "visible smoke matches analytic Beer-Lambert and single scatter");
     require(close(measuredTransmission, transmittance), "measured smoke transmittance is within 0.02");
-    std::printf("[FluidSmokeOpticsGPU] measuredT=%.7f analyticT=%.7f absError=%.7f\n",
-                measuredTransmission, transmittance, std::abs(measuredTransmission - transmittance));
     require(std::abs(visible[0] - kSource[0]) > 0.05f, "smoke visibly attenuates the source");
 
     const auto occluded = render_and_read(device, pass, color, depth, 1, smoke, 0.1f, ResourceState::ShaderResource);

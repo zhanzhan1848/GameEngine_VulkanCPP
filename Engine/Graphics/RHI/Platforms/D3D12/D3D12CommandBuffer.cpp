@@ -684,9 +684,8 @@ void D3D12CommandBufferImpl::BeginRenderPass(const RenderPassDesc& desc) {
             TransitionTexture(tex, desc.depthAttachment.texture,
                               ResourceState::DepthStencil, subresource);
             if (desc.depthAttachment.loadOp == LoadAction::Clear) {
-                // §7.2-2：[0,1] 正向 Z——清 1.0（模板 0）。
                 commandList_->ClearDepthStencilView(
-                    dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                    dsv, D3D12_CLEAR_FLAG_DEPTH, desc.depthAttachment.clearValue.depth, 0, 0, nullptr);
             }
         }
     }

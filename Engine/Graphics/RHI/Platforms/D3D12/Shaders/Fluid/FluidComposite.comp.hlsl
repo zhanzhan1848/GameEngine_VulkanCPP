@@ -11,13 +11,15 @@ cbuffer FluidParams : register(b0) {
     float4 volumeExtent;
     float4 volumeAppearance;
 };
-StructuredBuffer<float4> particles : register(t1);
+// D3D12 storage-buffer SRVs are raw. Byte offsets follow the GpuParticle
+// and GpuTileRange upload layouts in FluidRenderPass.
+ByteAddressBuffer particles : register(t1);
 Texture2D<float4> sceneColor : register(t2);
 Texture2D<float> sceneDepth : register(t3);
 RWTexture2D<float4> outputColor : register(u4);
-StructuredBuffer<uint2> tileRanges : register(t5);
-StructuredBuffer<uint> tileParticleIndices : register(t6);
-StructuredBuffer<float> extinctionPerMeter : register(t7);
+ByteAddressBuffer tileRanges : register(t5);
+ByteAddressBuffer tileParticleIndices : register(t6);
+ByteAddressBuffer extinctionPerMeter : register(t7);
 Texture3D<float2> smokeVolume : register(t8);
 SamplerState smokeVolumeSampler : register(s9);
 Texture3D<float4> smokeMaterial : register(t10);
@@ -247,11 +249,11 @@ void main(uint3 dispatchId : SV_DispatchThreadID) {
         float opticalDepth = 0.0;
         uint tilesX = (dimensions.x + 15) / 16;
         uint tileIndex = (pixel.y / 16) * tilesX + pixel.x / 16;
-        uint2 tileRange = tileRanges[tileIndex];
+        uint2 tileRange = tileRanges.Load2(tileIndex * 8u);
         for (uint j = 0; j < tileRange.y; ++j) {
-            uint i = tileParticleIndices[tileRange.x + j];
-            float4 particle = particles[i];
-            float extinction = extinctionPerMeter[i];
+            uint i = tileParticleIndices.Load((tileRange.x + j) * 4u);
+            float4 particle = asfloat(particles.Load4(i * 16u));
+            float extinction = asfloat(extinctionPerMeter.Load(i * 4u));
             if (extinction <= 0.0) continue;
             float radius = particle.w > 0.0 ? particle.w : fluidParams1.x;
             float3 toCenter = origin - particle.xyz;
@@ -283,10 +285,10 @@ void main(uint3 dispatchId : SV_DispatchThreadID) {
     float3 smoothNormal = 0.0;
     uint tilesX = (dimensions.x + 15) / 16;
     uint tileIndex = (pixel.y / 16) * tilesX + pixel.x / 16;
-    uint2 tileRange = tileRanges[tileIndex];
+    uint2 tileRange = tileRanges.Load2(tileIndex * 8u);
     for (uint j = 0; j < tileRange.y; ++j) {
-        uint i = tileParticleIndices[tileRange.x + j];
-        float4 particle = particles[i];
+        uint i = tileParticleIndices.Load((tileRange.x + j) * 4u);
+        float4 particle = asfloat(particles.Load4(i * 16u));
         float radius = particle.w > 0.0 ? particle.w : fluidParams1.x;
         float3 toCenter = origin - particle.xyz;
         float along = dot(toCenter, ray);

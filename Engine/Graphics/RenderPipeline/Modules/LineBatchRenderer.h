@@ -32,8 +32,7 @@ private:
     rhi::ShaderHandle          vertex_shader_{rhi::handles::INVALID_SHADER};
     rhi::ShaderHandle          pixel_shader_{rhi::handles::INVALID_SHADER};
 
-    // T4.6.5 part 16.4: Vulkan-only. SSBO binding (Line.vert reads vertices
-    // from set 0 / binding 1; Metal uses BindVertexBuffers(1, ...) instead).
+    // Line.vert reads vertex storage at set 0 / binding 1 on Vulkan and D3D12.
     rhi::DescriptorSetLayoutHandle set_layout_{rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT};
     rhi::DescriptorSetHandle       descriptor_set_{rhi::handles::INVALID_DESCRIPTOR_SET};
 

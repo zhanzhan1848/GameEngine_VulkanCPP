@@ -54,6 +54,7 @@ bool LineBatchRenderer::Initialize(RHIDeviceBase* device) {
 
     device_ = device;
     const bool isVulkan = (device->GetPlatform() == RHIPlatform::Vulkan);
+    const bool usesVertexStorage = isVulkan || device->GetPlatform() == RHIPlatform::D3D12;
 
 #ifdef __EMSCRIPTEN__
     // LineBatchRenderer is a debug overlay and is not yet ported to WGSL.
@@ -69,7 +70,7 @@ bool LineBatchRenderer::Initialize(RHIDeviceBase* device) {
     // D3D12 落到 Metal 文本分支（CI 上干净失败，模块惰性）。
     vertex_shader_ = handles::INVALID_SHADER;
     pixel_shader_ = handles::INVALID_SHADER;
-    if (isVulkan || device->GetPlatform() == RHIPlatform::D3D12) {
+    if (usesVertexStorage) {
         // SPIR-V / DXIL path: try relative, then dev-machine fallback (Vulkan).
         // D3D12: relPath 先经 ShaderRegistry 平台感知解析换镜像 .cso。
         RHIDeviceBase* deviceForLoader = device;
@@ -149,11 +150,9 @@ bool LineBatchRenderer::Initialize(RHIDeviceBase* device) {
         return false;
     }
 
-    // T4.6.5 part 16.4: Vulkan needs a descriptor set layout for the SSBO
-    // (vertex buffer bound at set 0 / binding 1; matches Line.vert). Metal
-    // path keeps the no-descriptor-set layout (uses BindVertexBuffers).
+    // Line.vert fetches vertices at binding 1 in SPIR-V and t1 in DXIL.
     DescriptorSetLayoutHandle set_layout = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
-    if (isVulkan) {
+    if (usesVertexStorage) {
         DescriptorSetLayoutBinding ssbo_binding{};
         ssbo_binding.binding = 1;
         ssbo_binding.descriptorType = DescriptorType::StorageBuffer;
@@ -187,7 +186,7 @@ bool LineBatchRenderer::Initialize(RHIDeviceBase* device) {
     pc_range.size       = 64; // sizeof(float4x4)
     pl_desc.pushConstantRanges = &pc_range;
 
-    if (isVulkan) {
+    if (usesVertexStorage) {
         pl_desc.setLayoutCount = 1;
         pl_desc.setLayouts = &set_layout;
     } else {
@@ -344,8 +343,7 @@ void LineBatchRenderer::Render(RHICommandBuffer* cmd, const math::m4x4& view_pro
     cmd->BindGraphicsPipeline(pipeline_);
     cmd->PushConstants(layout_, ShaderStage::Vertex, 0, sizeof(math::m4x4), &view_proj);
 
-    const bool isVulkan = (device_->GetPlatform() == RHIPlatform::Vulkan);
-    if (isVulkan) {
+    if (descriptor_set_ != handles::INVALID_DESCRIPTOR_SET) {
         // Write the SSBO to descriptor set binding 1, then bind the set.
         DescData params[] = {
             {1, DescriptorType::StorageBuffer, vertex_buffer_},
@@ -373,13 +371,10 @@ void LineBatchRenderer::ensure_buffer(u32 required_vertices) {
         device_->DestroyBuffer(vertex_buffer_);
     }
 
-    const bool isVulkan = (device_->GetPlatform() == RHIPlatform::Vulkan);
-
     BufferDesc desc{};
     desc.size          = required_bytes;
-    // T4.6.5 part 16.4: Vulkan reads vertices via SSBO (Line.vert binding 1).
-    // Metal uses the Vertex buffer type.
-    desc.type          = isVulkan ? BufferType::Structured : BufferType::Vertex;
+    desc.type          = descriptor_set_ != handles::INVALID_DESCRIPTOR_SET
+                             ? BufferType::Structured : BufferType::Vertex;
     desc.usage         = GPUMemoryUsage::Dynamic;
     desc.memoryUsage   = GPUMemoryUsage::Dynamic;
     desc.vertex.vertexCount  = required_vertices;
