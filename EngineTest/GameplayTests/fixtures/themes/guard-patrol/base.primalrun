@@ -46,7 +46,7 @@ end
 entity
 name "Sun"
 pos 3 8 2
-light 0 20 1 1 1 30 0 0 1
+light 0 20 1 1 1 30 0 0 1 v2_rad_half 1 0
 end
 seqmeta 60 240
 seqpos "Player"

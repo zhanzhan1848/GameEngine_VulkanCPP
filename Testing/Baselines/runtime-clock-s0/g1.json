@@ -6,7 +6,7 @@
   "actor": "Guard",
   "task": "patrol_quality",
   "package_sha256": {
-    "scene.primalrun": "18f7f841e257892d18d406e1e9af8c9e4e555b3bb8c0fdb0d1653807227ebd84",
+    "scene.primalrun": "dbd793e1de105a0030d90195f73fe54f30a998a5506f277f86215227ab52c923",
     "g1_fixed.lua": "f3d55473b6cffcdcf21be174eb65090f7e3651d54d888816f53cd1ed3f531d91",
     "probe_player.lua": "629aa6a4df9d6c5a2f9a7d01a6e77d9bcad9000daa8768f6f425c80aabeff210"
   },

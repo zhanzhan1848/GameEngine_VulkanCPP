@@ -6,7 +6,7 @@
   "actor": "Door",
   "task": "open_door",
   "package_sha256": {
-    "scene.primalrun": "1abb0a689f56106e3a07a3f4250a9cb785bc2a16dcdb695de5af5ceeeedfec34",
+    "scene.primalrun": "2020209922122bf2b52444c774d5edf54c6cd18900cee3c5dd9ed8ff2f82aaca",
     "door.lua": "3f519c8e96917fafe2e010f34c232842c10f392f32ac40b567990f5645ace11e",
     "mover_probe.lua": "fa0c33842ef4405d5dd2d768aa08a8a9fb08f6ff65776c55abcbb9b8745de096"
   },
