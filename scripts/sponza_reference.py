@@ -174,6 +174,7 @@ def merge_engine_reported(capture_path, log_path, ppm_path=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=("metal", "vulkan"))
+    parser.add_argument("--binary", type=Path, help="executable from the selected backend build tree")
     parser.add_argument("--output", type=Path, default=Path("/tmp/sponza-reference"))
     parser.add_argument("--frame", type=int, default=360)
     parser.add_argument("--frames", help="comma-separated discrete frames in one Vulkan run; requires same-frame pass completion")
@@ -207,8 +208,7 @@ def main():
         parser.error("fov must be finite and in the range 30..120 degrees")
     root = Path(__file__).resolve().parents[1]
     name = "TestModularPipeline" if args.backend == "metal" else "TestVulkanSponzaRenderGraph"
-    # Both CMake trees currently emit their executables into Darwin/Debug.
-    binary = root / "Darwin/Debug" / name
+    binary = args.binary.resolve() if args.binary else root / "Darwin/Debug" / name
     if not binary.is_file():
         parser.error(f"build {name} first: {binary}")
     output = args.output.resolve() / f"{args.backend}-{time.time_ns()}"
@@ -270,7 +270,7 @@ def main():
     # 覆盖 SPGI_CAM/CAM_LOCK 与诊断开关。
     # P0-A provenance: which binary x which assets x which shaders produced
     # this capture — makes every capture reproducible/attributable.
-    provenance = {"binary_sha256_16": _sha256(binary),
+    provenance = {"binary": str(binary), "binary_sha256_16": _sha256(binary),
                   "binary_mtime": int(binary.stat().st_mtime)}
     try:
         head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root,
@@ -281,7 +281,9 @@ def main():
         provenance["git_dirty_files"] = len(dirty.splitlines())
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
-    assets_dir = root / "EngineTest/assets"
+    assets_dir = Path(env.get("PRIMAL_TEST_ASSET_DIR", root / "EngineTest/assets")).resolve()
+    def asset_key(path):
+        return str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
     asset_paths = []
     # P0-A: 模型路径与测试同源——PRIMAL_TEST_MODEL 可替换消费的 .model
     model_name = os.environ.get("PRIMAL_TEST_MODEL", "Sponza.model")
@@ -291,7 +293,10 @@ def main():
     sponza_models = assets_dir / "models/Sponza"
     if sponza_models.is_dir():
         asset_paths.extend(sorted(p for p in sponza_models.iterdir() if p.suffix == ".png"))
-    provenance["assets"] = {str(p.relative_to(root)): _sha256(p) for p in asset_paths}
+    if env.get("PRIMAL_TEST_LIGHT_FILE"):
+        asset_paths.append(Path(env["PRIMAL_TEST_LIGHT_FILE"]).resolve())
+        asset_paths.extend(sorted(assets_dir.glob("*.png")))
+    provenance["assets"] = {asset_key(p): _sha256(p) for p in asset_paths}
     spv_dir = root / "Engine/Graphics/Vulkan/shaders"
     if spv_dir.is_dir():
         provenance["shaders"] = {str(p.relative_to(root)): _sha256(p)
@@ -300,9 +305,9 @@ def main():
     # 的实际输入；存在才记，缺失本身也是 provenance——IBL/SDF 降级会被读到）。
     consumed = {}
     hdr = assets_dir / "textures/hdr/sunset.hdr"
-    consumed[str(hdr.relative_to(root))] = _sha256(hdr) if hdr.is_file() else None
-    sdf_cache = assets_dir / "Sponza_global_sdf.v3.cache"
-    consumed[str(sdf_cache.relative_to(root))] = _sha256(sdf_cache) if sdf_cache.is_file() else None
+    consumed[asset_key(hdr)] = _sha256(hdr) if hdr.is_file() else None
+    sdf_cache = Path(env.get("PRIMAL_SDF_CACHE_PATH", assets_dir / "Sponza_global_sdf.v3.cache")).resolve()
+    consumed[asset_key(sdf_cache)] = _sha256(sdf_cache) if sdf_cache.is_file() else None
     provenance["consumed_env_inputs"] = consumed
     # Record the selected SC files even when they live outside the repository.
     # These are declared inputs; successful SC upload/snapshot audits separately
@@ -323,6 +328,8 @@ def main():
     # 追溯到构建配置。
     build_config = {}
     cache = binary.parent / "CMakeCache.txt"
+    if binary.parent.parent.name == "artifacts":
+        cache = binary.parents[2] / "CMakeCache.txt"
     if cache.is_file():
         wanted = {"CMAKE_BUILD_TYPE", "CMAKE_CXX_COMPILER", "CMAKE_CXX_COMPILER_ID",
                   "CMAKE_CXX_FLAGS", "CMAKE_CXX_FLAGS_DEBUG",
@@ -353,6 +360,7 @@ def main():
         "PRIMAL_RG_",
         # 测试通道
         "PRIMAL_TEST_",
+        "PRIMAL_VK_WORLD_LIGHTS", "PRIMAL_GI_SKY_", "PRIMAL_RENDER_SCALE", "PRIMAL_SDF_CACHE_PATH",
         # sun-audit P0: 直射色 / SC 标度 / 太阳角直径不在 PRIMAL_LIGHT 前缀内，
         # 漏记会让颜色 A/B 的 metadata 看起来"没改"。
         "PRIMAL_DIRECT", "PRIMAL_SC_", "PRIMAL_SUN_",
