@@ -9,6 +9,8 @@ on:
       - 'Testing/Fluid/**'
       - 'EngineTest/IntegrationTests/*Fluid*'
       - 'EngineTest/IntegrationTests/CMakeLists.txt'
+      - 'EngineTest/UnitTests/Fluid/**'
+      - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'Engine/**'
       - 'EngineTest/CMakeLists.txt'
       - 'CMakeLists.txt'

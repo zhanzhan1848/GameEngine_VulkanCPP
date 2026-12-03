@@ -1,4 +1,4 @@
-"""Build TestFluidEffectsGpu and its shaders for the requested native backends."""
+"""Build the native fluid fixtures and run their CPU reference tests."""
 import argparse
 from collections import deque
 import json
@@ -13,6 +13,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = "TestFluidEffectsGpu"
+CPU_CASES = ("Gas", "Liquid", "OceanMesh")
 SHADERS = ("FluidComposite", "GasStep", "PbfStep", "PbfLargeStep",
            "SmokeVolumeStep", "OceanSample", "CoupledSphereStep")
 BACKENDS = {"Windows": ("D3D12", "Vulkan"), "Darwin": ("Metal", "Vulkan", "Dawn"),
@@ -158,8 +159,10 @@ def main(argv=None):
     marker = output / "binary-path.txt"
     marker.unlink(missing_ok=True)
     configure_log, build_log = output / "configure.log", output / "build.log"
+    cpu_log = output / "cpu-tests.log"
     configure_log.write_bytes(b"")
     build_log.write_bytes(b"")
+    cpu_log.write_bytes(b"")
     log = configure_log
     try:
         env = os.environ.copy()
@@ -167,9 +170,21 @@ def main(argv=None):
         options = build_options(system, args.backends, args.config, env)
         run(["cmake", "-S", str(ROOT), "-B", str(build), *options], log, env)
         log = build_log
-        run(["cmake", "--build", str(build), "--config", args.config, "--target", TARGET,
+        cpu_targets = [f"TestFluid{case}" for case in CPU_CASES]
+        run(["cmake", "--build", str(build), "--config", args.config, "--target", TARGET, *cpu_targets,
              "--parallel", str(args.jobs)], log, env)
         binary = verify_products(system, args.backends, build, args.config)
+        log = cpu_log
+        failed = []
+        for case in CPU_CASES:
+            test = f"UnitFluid{case}"
+            try:
+                run(["ctest", "--test-dir", str(build), "-C", args.config, "-R", f"^{test}$",
+                     "--output-on-failure", "--no-tests=error"], log, env)
+            except subprocess.CalledProcessError:
+                failed.append(test)
+        if failed:
+            raise ValueError(f"CPU fluid reference tests failed: {', '.join(failed)}")
         marker.write_text(str(binary) + "\n", encoding="utf-8")
         print(binary)
         return 0
