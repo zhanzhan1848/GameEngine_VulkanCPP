@@ -82,8 +82,9 @@ target_link_libraries(${PROJECT_NAME} PRIVATE EngineDLL)
 
 if(ENABLE_VULKAN AND NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    find_program(PRIMAL_NAGA naga REQUIRED)
-    find_program(PRIMAL_GLSLANG glslangValidator REQUIRED)
+    # World shader tools are needed when the player target is built.
+    set(PRIMAL_NAGA "naga" CACHE STRING "WGSL compiler for the player world shaders")
+    set(PRIMAL_GLSLANG "glslangValidator" CACHE STRING "GLSL compiler for the player world shaders")
     set(vk_shader_dir "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders")
     set(world_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/world_shaders")
     file(GLOB_RECURSE world_shader_includes CONFIGURE_DEPENDS "${vk_shader_dir}/Lumen/*.glsl")
