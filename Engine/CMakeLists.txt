@@ -235,6 +235,10 @@ if(ENABLE_VULKAN)
         "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/RHI/Platforms/Vulkan/*.cpp"
     )
     list(APPEND GRAPHICS_SOURCES ${VULKAN_RHI_SOURCES})
+    if(NOT APPLE)
+        # Vulkan shares the CPU entity-camera registry with the Metal renderer.
+        list(APPEND GRAPHICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/Metal/MetalCamera.cpp")
+    endif()
     message(STATUS "Vulkan RHI backend enabled (Engine/Graphics/RHI/Platforms/Vulkan)")
 endif()
 

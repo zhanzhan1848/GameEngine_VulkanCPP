@@ -5,6 +5,9 @@
 #if defined(__APPLE__)
 #include "Metal/MetalInterface.h"
 #endif
+#if defined(__APPLE__) || (defined(ENABLE_VULKAN) && ENABLE_VULKAN)
+#include "Metal/MetalCamera.h"
+#endif
 #include "Graphics/RHI/Core/RHIDeviceFactory.h"
 // [R6/Windows] CoreLogStream.h 不能包在 __APPLE__ 里：PRIMAL_LOG_STREAM 在
 // add_material（L490/496）等非平台分支也使用，Windows 构建曾因此报
@@ -13,7 +16,6 @@
 #include "Engine/Common/CoreLogStream.h"
 #if defined(__APPLE__)
 #include "Metal/MetalCore.h"
-#include "Metal/MetalCamera.h"
 #include "Graphics/RHI/Platforms/Metal/MetalDevice.h"
 #endif
 
@@ -573,20 +575,21 @@ namespace primal::graphics
 			return true;
 		}
 #endif
-#if defined(__APPLE__)
+#if defined(__APPLE__) || (defined(ENABLE_VULKAN) && ENABLE_VULKAN)
 		if (platform == rhi::RHIPlatform::Vulkan) {
-			// Apple's entity camera registry only stores CPU matrices. Share that
-			// table with Vulkan without initializing a Metal device or surfaces.
-			platform_interface apple{};
-			metal::get_platform_interface(apple);
+			// Entity cameras store CPU matrices and need no native graphics device.
 			gfx = {};
 			gfx.platform = graphics_platform::vulkan_1;
-			gfx.camera = apple.camera;
+			gfx.camera.create = metal::camera::create;
+			gfx.camera.remove = metal::camera::remove;
+			gfx.camera.set_parameter = metal::camera::set_parameter;
+			gfx.camera.get_parameter = metal::camera::get_parameter;
+			gfx.camera.update = metal::camera::update;
 			gfx.shutdown = metal::camera::shutdown;
 			return true;
 		}
 #endif
-		if (platform == rhi::RHIPlatform::Vulkan || platform == rhi::RHIPlatform::Dawn) {
+		if (platform == rhi::RHIPlatform::Dawn) {
 			// RHI 直通路径 — 所有渲染走 rhi::*Device,不经 legacy core。
 			return true;
 		}

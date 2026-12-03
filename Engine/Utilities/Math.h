@@ -274,18 +274,12 @@ namespace primal::math
 	#elif defined(PRIMAL_MATH_BACKEND_DIRECTXMATH)
 	// DirectXMath 分支（左手系相机函数）。DXM 行向量约定下矩阵的行 i ==
 	// 引擎列主序矩阵的列 i，字节一致。投影/正交两个函数与可移植分支逐元素
-	// 等价；createLookToLH 的平移列与 Apple simd 分支一致，与可移植分支不同
-	// （见该函数注释）。
+	// 等价。
 	/**
 	 * @brief 创建左手坐标系的LookTo视图矩阵（DirectXMath 后端）
 	 * @details XMMatrixLookToLH：zaxis=normalize(eyeDirection)、
 	 * xaxis=normalize(cross(up,zaxis))、yaxis=cross(zaxis,xaxis)，
 	 * 平移 = (-dot(xaxis,eye), -dot(yaxis,eye), -dot(zaxis,eye))，行 i == 引擎列 i。
-	 * 平移与 Apple simd 分支（rotation_transpose * -eye）一致。可移植分支
-	 * （Linux/Emscripten）自 a7b3f1fa 起按转置下标求平移
-	 * （-(xaxis[i]*eye.x + yaxis[i]*eye.y + zaxis[i]*eye.z)），与另两个后端不同；
-	 * 这是既有问题，本分支不跟随。Windows 下该函数目前只有 Metal 代码与
-	 * Apple 专属集成测试调用，实际无调用方。
 	 * XMMatrixLookToLH 本身没有 eyeDirection 与 up 平行时的回退，这里按
 	 * 可移植分支的同一阈值（叉积长度平方 < 1e-6）与替代向量选择先算出
 	 * 有效 up，再交给 DXM 构建。
@@ -374,9 +368,9 @@ namespace primal::math
 
 		// translation = R^T * (-eye)
 		const math::v3 translation{
-			-(xAxis.x * eyePosition.x + yAxis.x * eyePosition.y + zAxis.x * eyePosition.z),
-			-(xAxis.y * eyePosition.x + yAxis.y * eyePosition.y + zAxis.y * eyePosition.z),
-			-(xAxis.z * eyePosition.x + yAxis.z * eyePosition.y + zAxis.z * eyePosition.z)
+			-(xAxis.x * eyePosition.x + xAxis.y * eyePosition.y + xAxis.z * eyePosition.z),
+			-(yAxis.x * eyePosition.x + yAxis.y * eyePosition.y + yAxis.z * eyePosition.z),
+			-(zAxis.x * eyePosition.x + zAxis.y * eyePosition.y + zAxis.z * eyePosition.z)
 		};
 
 		return math::m4x4{

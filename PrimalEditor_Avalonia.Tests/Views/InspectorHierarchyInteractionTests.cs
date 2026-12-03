@@ -9,7 +9,6 @@ using Avalonia.Input;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using PrimalEditor_Avalonia.Components;
-using PrimalEditor_Avalonia.Tests.ViewModels;
 using PrimalEditor_Avalonia.ViewModels;
 using PrimalEditor_Avalonia.Views;
 using Xunit;
@@ -24,7 +23,7 @@ public sealed class InspectorHierarchyInteractionTests
     [InlineData(2f, "shear")]
     public async Task ClickingParentRelativeCheckbox_ReflectsRejectedAndAcceptedPose(float scaleX, string reason)
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(DockHeadlessTestApp));
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(typeof(InspectorHierarchyInteractionTests).Assembly);
         await session.Dispatch(() =>
         {
             var parentTransform = new Transform { PositionX = 5, ScaleX = scaleX };

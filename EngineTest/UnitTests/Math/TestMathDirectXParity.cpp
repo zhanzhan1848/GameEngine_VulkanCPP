@@ -25,10 +25,8 @@
  *          边界（超限 1 ULP）必须报不一致，否则本测试失败。
  *
  *          已知历史差异（642829c9 即存在，非本次改造引入；不在此改语义）：
- *            1) 可移植 createLookToLH 的平移列按 R·(-eye) 计算（基向量下标
- *               转置），simd 分支与 DirectXMath 的 XMMatrixLookToLH 为
- *               -dot(axis_i, eye)。本测对 simd/DirectXMath 断言后者（Apple 语义），
- *               可移植后端只断言与冻结参考一致并打印 KNOWN-ISSUE；
+ *            1) 冻结参考中的 createLookToLH 平移仍保留旧下标顺序。所有后端
+ *               直接验证平移等于 -dot(axis_i, eye)，即相机原点映射到零。
  *            2) simd 的 Inverse 用 simd::inverse，无 |det|<1e-6 → 单位阵护栏；
  *               该奇异语义只在可移植/DirectXMath 后端断言。
  *            3) 引擎测试目标带 -ffast-math 编译：simd 分支 createLookToLH 的
@@ -676,8 +674,6 @@ TestResult TestProductsAndTransforms() {
 TestResult TestProjectionAndView() {
     const auto samples = corpus::make();
     cmp::Report rep;
-    bool knownIssuePrinted = false;
-    (void)knownIssuePrinted;
     float simdLookToMaxDelta[2] = { 0.f, 0.f };
     (void)simdLookToMaxDelta;
     for (const auto& s : samples) {
@@ -734,16 +730,8 @@ TestResult TestProjectionAndView() {
                 for (u32 r = 0; r < 3; ++r)
                     simdLookToMaxDelta[k] = std::max(simdLookToMaxDelta[k], std::fabs(elem(lt, c, r) - rlt.columns[c][r]));
             TEST_ASSERT(view_translation_ok(lt, s.eye, rep, k == 0 ? "lookto_translation" : "lookto_degenerate_translation"), rep.first.c_str());
-#elif defined(PRIMAL_MATH_BACKEND_PORTABLE)
-            // 可移植分支 = 冻结参考（含已知历史差异 1），整矩阵对 ref
-            TEST_ASSERT(cmp::mat_ok(lt, rlt, "pppz" "pppz" "pppz" "pppz", rep, tag, &unit), rep.first.c_str());
-            if (!knownIssuePrinted) {
-                std::cout << "[MATH_PARITY] KNOWN-ISSUE portable createLookToLH translation = R*(-eye) "
-                             "(differs from simd/DirectXMath -dot(axis,eye)); pre-existing since a7b3f1fa" << std::endl;
-                knownIssuePrinted = true;
-            }
 #else
-            // DirectXMath：基向量块对 ref（'p'），平移列按 Apple 语义（XMMatrixLookToLH）
+            // 比对基向量；相机平移由 eye 映射到原点的几何关系独立验证。
             TEST_ASSERT(cmp::mat_ok(lt, rlt, "pppz" "pppz" "pppz" "sssz", rep, tag, &unit), rep.first.c_str());
             TEST_ASSERT(view_translation_ok(lt, s.eye, rep, k == 0 ? "lookto_translation" : "lookto_degenerate_translation"), rep.first.c_str());
 #endif
@@ -760,7 +748,7 @@ TestResult TestProjectionAndView() {
               << "regular=" << simdLookToMaxDelta[0] << " degenerate=" << simdLookToMaxDelta[1]
               << " (not ULP-asserted on simd; see header item 3)" << std::endl;
 #endif
-    // 参考自检：已知历史差异 1 在非对称输入上真实存在（冻结参考平移 ≠ Apple 语义）
+    // 负对照：非对称输入能区分冻结参考中的转置错误和平移契约
     {
         const ref::v3r eye{ 1.f, 2.f, 3.f };
         const ref::m4x4r rlt = ref::createLookToLH(eye, ref::rnormalize(ref::v3r{ 0.3f, -0.2f, -1.f }), ref::v3r{ 0.f, 1.f, 0.f });

@@ -2,8 +2,8 @@
 
 #include "EngineAPI/GameEntity.h"
 
-// Defined in MacOS SDK
-// #define M_PI 3.14159265358979323846
+#include "Graphics/RHI/Core/RHIMath.h"
+#include <numbers>
 
 namespace primal::graphics::metal::camera
 {
@@ -224,8 +224,6 @@ namespace primal::graphics::metal::camera
 	void metal_camera::update()
 	{
 		game_entity::entity entity{ game_entity::entity_id{ _entity_id} };
-		math::v3 pos{ entity.transform().position() };
-		math::v3 dir{ entity.transform().orientation() };
 		_position = entity.transform().position();
 		_direction = entity.transform().orientation();
 		_view = math::createLookToLH(_position, _direction, _up);
@@ -233,14 +231,14 @@ namespace primal::graphics::metal::camera
 		if (_is_dirty)
 		{
 			_projection = (_projection_type == graphics::camera::perspective) ?
-				math::createPerspectiveFovLH(_field_of_view * M_PI, _aspect_ratio, _near_z, _far_z) :
+				math::createPerspectiveFovLH(static_cast<f32>(_field_of_view * std::numbers::pi), _aspect_ratio, _near_z, _far_z) :
 				math::createOrthographicLH(_view_width, _view_height, _near_z, _far_z);
-			_inverse_projection = simd_inverse(_projection);
+			_inverse_projection = rhi::math::Inverse(_projection);
 			_is_dirty = false;
 		}
 
 		_view_projection = _projection * _view;
-		_inverse_view_projection = simd_inverse(_view_projection);
+		_inverse_view_projection = rhi::math::Inverse(_view_projection);
 	}
 
 	void metal_camera::up(math::v3 up) 
@@ -266,7 +264,7 @@ namespace primal::graphics::metal::camera
 	{
 		assert(width);
 		assert(_projection_type == graphics::camera::orthographic);
-		_view_height = width;
+		_view_width = width;
 		_is_dirty = true;
 	}
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "MetalCommonHeaders.h"
+#include "Graphics/Renderer.h"
 
 namespace primal::graphics::metal::camera
 {
