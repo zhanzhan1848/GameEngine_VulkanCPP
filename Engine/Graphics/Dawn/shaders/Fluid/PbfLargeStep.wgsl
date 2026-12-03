@@ -32,25 +32,70 @@ struct LambdaBuffer { values: array<f32> }
 @group(0) @binding(7) var<storage, read_write> lambdas: LambdaBuffer;
 @group(0) @binding(8) var<storage, read_write> outputParticles: ParticleOutputBuffer;
 
+// dispatchControl.z is a runtime uniform zero. Keeping the XOR and bitcasts
+// live makes each marked arithmetic boundary observable to WGSL lowering, so
+// multiply/add pairs cannot be contracted across the binary32 round trip.
+fn round32(value: f32) -> f32 { return bitcast<f32>(bitcast<u32>(value) ^ params.dispatchControl.z); }
+fn round3(value: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(round32(value.x), round32(value.y), round32(value.z));
+}
 const INVALID_PARTICLE: u32 = 0xffffffffu;
 const POSITION_GRID_METERS: f32 = 1.52587890625e-5;
 const PI: f32 = 3.14159265358979323846;
 
+// Correctly round sqrt for positive normal f32 inputs. The restoring loop
+// consumes the 48-bit significand radicand as 24 two-bit groups. For the final
+// integer root r, the midpoint square is r*r + r + 1/4; because the remainder
+// is integral, remainder > r rounds up, and an exact tie cannot occur.
+// Preserve WGSL sqrt behavior for signed zero, negative values, subnormals,
+// infinities, and NaNs.
+fn sqrtBinary32(value: f32) -> f32 {
+    let bits = bitcast<u32>(value);
+    let exponentField = (bits >> 23u) & 0xffu;
+    if ((bits & 0x80000000u) != 0u || exponentField == 0u || exponentField == 0xffu) {
+        return sqrt(value);
+    }
+    let mantissa = (bits & 0x007fffffu) | 0x00800000u;
+    let exponent = i32(exponentField) - 127;
+    let oddExponent = exponent & 1;
+    let radicandShift = 23i + oddExponent;
+    var remainder = 0u;
+    var root = 0u;
+    for (var pair = 23i; pair >= 0i; pair -= 1i) {
+        let sourceBit = pair * 2i - radicandShift;
+        var nextPair = 0u;
+        if (sourceBit >= 0i) {
+            nextPair = (mantissa >> u32(sourceBit)) & 3u;
+        } else if (sourceBit == -1i) {
+            nextPair = (mantissa & 1u) << 1u;
+        }
+        remainder = (remainder << 2u) | nextPair;
+        root = root << 1u;
+        let trial = (root << 1u) | 1u;
+        if (remainder >= trial) {
+            remainder -= trial;
+            root += 1u;
+        }
+    }
+    if (remainder > root) { root += 1u; }
+    let resultExponent = (exponent - oddExponent) / 2i - 23i;
+    return f32(root) * exp2(f32(resultExponent));
+}
 fn dotStable(a: vec3<f32>, b: vec3<f32>) -> f32 {
-    let x = a.x * b.x;
-    let y = a.y * b.y;
-    let z = a.z * b.z;
-    let xy = x + y;
-    return xy + z;
+    let x = round32(a.x * b.x);
+    let y = round32(a.y * b.y);
+    let z = round32(a.z * b.z);
+    let xy = round32(x + y);
+    return round32(xy + z);
 }
 fn lengthStable(value: vec3<f32>) -> f32 {
-    return sqrt(dotStable(value, value));
+    return sqrtBinary32(dotStable(value, value));
 }
 fn lengthStable2(value: vec2<f32>) -> f32 {
-    let x = value.x * value.x;
-    let z = value.y * value.y;
-    let sum = x + z;
-    return sqrt(sum);
+    let x = round32(value.x * value.x);
+    let z = round32(value.y * value.y);
+    let sum = round32(x + z);
+    return sqrtBinary32(sum);
 }
 
 fn stateAt(index: u32, bufferIndex: u32) -> vec4<f32> {
@@ -62,26 +107,33 @@ fn storeState(index: u32, bufferIndex: u32, value: vec4<f32>) {
     else { predictedB.values[index] = value; }
 }
 fn poly6(distanceSquared: f32, radius: f32) -> f32 {
-    let radiusSquared = radius * radius;
+    let radiusSquared = round32(radius * radius);
     if (distanceSquared >= radiusSquared) { return 0.0; }
-    let term = radiusSquared - distanceSquared;
-    return params.boundsMinimum.w * term * term * term;
+    let term = round32(radiusSquared - distanceSquared);
+    let coefficientTimesTerm = round32(params.boundsMinimum.w * term);
+    let coefficientTimesTermSquared = round32(coefficientTimesTerm * term);
+    return round32(coefficientTimesTermSquared * term);
 }
 fn spikyGradient(difference: vec3<f32>, distance: f32, radius: f32) -> vec3<f32> {
     if (distance <= 1.0e-6 || distance >= radius) { return vec3<f32>(0.0); }
-    let delta = radius - distance;
-    let scale = params.boundsMaximum.w * delta * delta / distance;
-    return difference * scale;
+    let delta = round32(radius - distance);
+    let coefficientTimesDelta = round32(params.boundsMaximum.w * delta);
+    let weighted = round32(coefficientTimesDelta * delta);
+    let scale = round32(weighted / distance);
+    return round3(difference * scale);
 }
 fn safeNormal(value: vec3<f32>, magnitude: f32) -> vec3<f32> {
     if (magnitude > 1.0e-8) { return value * (1.0 / magnitude); }
     return vec3<f32>(0.0, 1.0, 0.0);
 }
 fn quantizePosition(value: vec3<f32>) -> vec3<f32> {
-    return sign(value) * floor(abs(value) / POSITION_GRID_METERS + vec3<f32>(0.5)) * POSITION_GRID_METERS;
+    let magnitudeInGridUnits = round3(abs(value) / POSITION_GRID_METERS);
+    let roundedGridUnits = round3(magnitudeInGridUnits + vec3<f32>(0.5));
+    let signedGridUnits = round3(sign(value) * floor(roundedGridUnits));
+    return signedGridUnits * POSITION_GRID_METERS;
 }
 fn particleCell(position: vec3<f32>) -> vec3<i32> {
-    let local = clamp((position - params.boundsMinimum.xyz) / params.fluid.x,
+    let local = clamp(round3(round3(position - params.boundsMinimum.xyz) / params.fluid.x),
                       vec3<f32>(0.0), vec3<f32>(params.gridDimensions.xyz) - vec3<f32>(1.0));
     return vec3<i32>(floor(local));
 }
@@ -179,7 +231,8 @@ fn projectPositionConstraints(positionInput: vec3<f32>, radius: f32, obstacleCou
                 let separation = sphere.w + radius;
                 let centerToFloor = floorY - sphere.y;
                 if (centerToFloor >= 0.0 || centerToFloor <= -separation) { continue; }
-                let minimumHorizontal = sqrt(max(0.0, separation * separation - centerToFloor * centerToFloor));
+                let minimumHorizontal = sqrtBinary32(
+                    max(0.0, separation * separation - centerToFloor * centerToFloor));
                 let horizontalOffset = position.xz - sphere.xz;
                 let horizontal = lengthStable2(horizontalOffset);
                 if (horizontal >= minimumHorizontal) { continue; }
@@ -215,10 +268,11 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
         if (i >= particleCount) { return; }
         let particle = inputParticles.particles[i];
         let velocity = vec3<f32>(particle.vx, particle.vy, particle.vz);
-        let dtSquared = params.fluid.z * params.fluid.z;
-        let velocityStep = velocity * params.fluid.z;
-        let gravityStep = params.gravityAndRestDensity.xyz * dtSquared;
-        let position = (vec3<f32>(particle.px, particle.py, particle.pz) + velocityStep) + gravityStep;
+        let dtSquared = round32(params.fluid.z * params.fluid.z);
+        let velocityStep = round3(velocity * params.fluid.z);
+        let gravityStep = round3(params.gravityAndRestDensity.xyz * dtSquared);
+        let positionStep = round3(vec3<f32>(particle.px, particle.py, particle.pz) + velocityStep);
+        let position = round3(positionStep + gravityStep);
         predictedA.values[i] = vec4<f32>(position, particle.massKg);
         let cell = particleCell(position);
         nextIndices.next[i] = atomicExchange(&cellHeads.heads[flattenCell(cell)], i);
@@ -241,7 +295,7 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let position = state.xyz;
         let h = params.fluid.x;
         let restDensity = params.gravityAndRestDensity.w;
-        var density = state.w * poly6(0.0, h);
+        var density = round32(state.w * poly6(0.0, h));
         var gradientSum = vec3<f32>(0.0);
         var gradientSquares = 0.0;
         var cursors = neighborCursors(position);
@@ -253,21 +307,24 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
             guardCount += 1u;
             if (j != i) {
                 let other = stateAt(j, predictedIndex);
-                let difference = position - other.xyz;
+                let difference = round3(position - other.xyz);
                 let distanceSquared = dotStable(difference, difference);
-                if (distanceSquared < h * h) {
-                    let distance = sqrt(distanceSquared);
-                    density += other.w * poly6(distanceSquared, h);
-                    let gradient = spikyGradient(difference, distance, h) * (other.w / restDensity);
-                    gradientSum += gradient;
-                    gradientSquares += dotStable(gradient, gradient);
+                if (distanceSquared < round32(h * h)) {
+                    let distance = round32(sqrtBinary32(distanceSquared));
+                    density = round32(density + round32(other.w * poly6(distanceSquared, h)));
+                    let gradientScale = round32(other.w / restDensity);
+                    let gradient = round3(spikyGradient(difference, distance, h) * gradientScale);
+                    gradientSum = round3(gradientSum + gradient);
+                    gradientSquares = round32(gradientSquares + dotStable(gradient, gradient));
                 }
             }
         }
-        let constraint = density / restDensity - 1.02;
+        let normalizedDensity = round32(density / restDensity);
+        let constraint = round32(normalizedDensity - 1.02);
         let gradientSumSquares = dotStable(gradientSum, gradientSum);
-        lambdas.values[i] = -max(0.0, constraint) /
-            ((gradientSquares + gradientSumSquares) + 1.0e-6);
+        let gradientDenominator = round32(gradientSquares + gradientSumSquares);
+        let denominator = round32(gradientDenominator + 1.0e-6);
+        lambdas.values[i] = round32(-max(0.0, constraint) / denominator);
         return;
     }
     if (mode == 4u) {
@@ -276,7 +333,9 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let position = state.xyz;
         let h = params.fluid.x;
         let restDensity = params.gravityAndRestDensity.w;
-        let reference = max(poly6((0.3 * h) * (0.3 * h), h), 1.0e-6);
+        let referenceOffset = round32(0.3 * h);
+        let referenceDistanceSquared = round32(referenceOffset * referenceOffset);
+        let reference = max(poly6(referenceDistanceSquared, h), 1.0e-6);
         var delta = vec3<f32>(0.0);
         var cursors = neighborCursors(position);
         var guardCount = 0u;
@@ -287,22 +346,24 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
             guardCount += 1u;
             if (j != i) {
                 let other = stateAt(j, predictedIndex);
-                let difference = position - other.xyz;
+                let difference = round3(position - other.xyz);
                 let distanceSquared = dotStable(difference, difference);
-                if (distanceSquared < h * h) {
-                    let distance = sqrt(distanceSquared);
-                    let ratio = poly6(distance * distance, h) / reference;
-                    let ratioSquared = ratio * ratio;
-                    let ratioFourth = ratioSquared * ratioSquared;
-                    let artificialPressure = -0.00001 * ratioFourth;
-                    let pressure = (lambdas.values[i] + lambdas.values[j]) + artificialPressure;
-                    let correctionScale = (other.w * pressure) / restDensity;
-                    delta += spikyGradient(difference, distance, h) * correctionScale;
+                if (distanceSquared < round32(h * h)) {
+                    let distance = round32(sqrtBinary32(distanceSquared));
+                    let ratio = round32(poly6(round32(distance * distance), h) / reference);
+                    let ratioSquared = round32(ratio * ratio);
+                    let ratioFourth = round32(ratioSquared * ratioSquared);
+                    let artificialPressure = round32(-0.00001 * ratioFourth);
+                    let pressurePair = round32(lambdas.values[i] + lambdas.values[j]);
+                    let pressure = round32(pressurePair + artificialPressure);
+                    let weightedPressure = round32(other.w * pressure);
+                    let correctionScale = round32(weightedPressure / restDensity);
+                    delta = round3(delta + round3(spikyGradient(difference, distance, h) * correctionScale));
                 }
             }
         }
         let obstacleCount = u32(params.counts.z);
-        let first = projectPositionConstraints(position + delta, params.fluid.y, obstacleCount);
+        let first = projectPositionConstraints(round3(position + delta), params.fluid.y, obstacleCount);
         let corrected = quantizePosition(first.xyz);
         let second = projectPositionConstraints(corrected, params.fluid.y, obstacleCount);
         var outputPosition = second.xyz;
@@ -319,9 +380,9 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let original = inputParticles.particles[i];
         let previous = vec3<f32>(original.px, original.py, original.pz);
         let position = stateAt(i, predictedIndex).xyz;
-        let displacement = position - previous;
-        let inverseStep = 1.0 / params.fluid.z;
-        var velocity = displacement * inverseStep;
+        let displacement = round3(position - previous);
+        let inverseStep = round32(1.0 / params.fluid.z);
+        var velocity = round3(displacement * inverseStep);
         let radius = params.fluid.y;
         let damping = params.fluid.w;
         let obstacleCount = u32(params.counts.z);
@@ -338,20 +399,22 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
                         obstacle.velocityDynamic.xyz;
                     let incoming = dotStable(relativeVelocity, normal);
                     if (incoming < 0.0) {
-                        let impulseMagnitude = -original.massKg * (1.0 + damping) * incoming;
-                        let impulse = normal * impulseMagnitude;
+                        let impulseProduct = round32(original.massKg * (1.0 + damping));
+                        let impulseMagnitude = round32(-impulseProduct * incoming);
+                        let impulse = round3(normal * impulseMagnitude);
                         let inverseMass = 1.0 / original.massKg;
-                        velocity += impulse * inverseMass;
+                        velocity = round3(velocity + round3(impulse * inverseMass));
                     }
                 } else if (normalSpeed < 0.0) {
-                    velocity -= normal * ((1.0 + damping) * normalSpeed);
+                    let bounceMagnitude = round32((1.0 + damping) * normalSpeed);
+                    velocity = round3(velocity - round3(normal * bounceMagnitude));
                 }
             }
         }
         for (var axis = 0u; axis < 3u; axis += 1u) {
             if ((position[axis] <= params.boundsMinimum[axis] + radius + 1.0e-5 && velocity[axis] < 0.0) ||
                 (position[axis] >= params.boundsMaximum[axis] - radius - 1.0e-5 && velocity[axis] > 0.0)) {
-                velocity[axis] *= -damping;
+                velocity[axis] = round32(velocity[axis] * -damping);
             }
         }
         outputParticles.particles[i] = Particle(position.x, position.y, position.z,

@@ -52,6 +52,7 @@ struct GpuLargeLiquidParams {
     std::array<float, 4> fluid{};
     std::array<float, 4> counts{};
     std::array<std::uint32_t, 4> grid_dimensions{};
+    // x=mode, y=predicted buffer, z=runtime-zero f32 rounding mask, w=reserved.
     std::array<std::uint32_t, 4> dispatch_control{};
 };
 
@@ -725,6 +726,10 @@ bool dispatch_large_liquid_step(RHIDeviceBase& device, CachedResources& resource
             phaseParams[slot] = base;
             phaseParams[slot].dispatch_control[0] = mode;
             phaseParams[slot].dispatch_control[1] = predictedIndex;
+            // round32 XORs each f32 bit pattern with this runtime uniform zero;
+            // the observable bitcast round trip prevents multiply/add contraction.
+            phaseParams[slot].dispatch_control[2] = 0u;
+            phaseParams[slot].dispatch_control[3] = 0u; // reserved
         }
     }
     std::array<GpuLargeSphere, kMaximumLiquidObstacles> spheres{};
