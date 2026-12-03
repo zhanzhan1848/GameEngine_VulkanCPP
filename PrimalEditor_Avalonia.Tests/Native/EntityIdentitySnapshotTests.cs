@@ -55,7 +55,7 @@ public sealed class EntityIdentitySnapshotTests
         public void ClearEntityIdentities() => Clears++;
 
         // 其余抽象成员：本测试面不触及——防误用即抛。
-        public uint AddEntityLight(uint entityId, uint lightType, float intensity, float[] colorRgb, float range, float umbraRad, float penumbraRad, bool isEnabled) => throw new NotSupportedException();
+        public uint AddEntityLight(uint entityId, PrimalEditor_Avalonia.Components.LightComponent light) => throw new NotSupportedException();
         public bool ParticleEnsureSystems() => throw new NotSupportedException();
         public uint ParticleEmitterConfigSize() => throw new NotSupportedException();
         public uint EmitterCreateForEntity(uint entityId, byte[] config) => throw new NotSupportedException();

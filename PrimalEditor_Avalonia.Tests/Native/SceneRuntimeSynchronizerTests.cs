@@ -44,9 +44,9 @@ public sealed class SceneRuntimeSynchronizerTests
             Calls.Add($"transform({entityId},{position[0]:0.##},{position[1]:0.##},{position[2]:0.##})");
         }
 
-        public uint AddEntityLight(uint entityId, uint lightType, float intensity, float[] colorRgb, float range, float umbraRad, float penumbraRad, bool isEnabled)
+        public uint AddEntityLight(uint entityId, PrimalEditor_Avalonia.Components.LightComponent light)
         {
-            Calls.Add($"light({entityId},{lightType})");
+            Calls.Add($"light({entityId},{(uint)light.LightType})");
             return entityId;
         }
         public bool ParticleEnsureSystems() { Calls.Add("particle.ensure"); return true; }

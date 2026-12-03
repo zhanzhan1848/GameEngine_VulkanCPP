@@ -59,6 +59,11 @@ void RenderScene::UpdateLight(id::id_type entityId, const RenderLight& newLight)
     lights_.push_back(newLight);
 }
 
+void RenderScene::SwapLights(utl::vector<RenderLight>& next) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::swap(lights_, next);
+}
+
 void RenderScene::ClearLights() {
     std::lock_guard<std::mutex> lock(mutex_);
     lights_.clear();

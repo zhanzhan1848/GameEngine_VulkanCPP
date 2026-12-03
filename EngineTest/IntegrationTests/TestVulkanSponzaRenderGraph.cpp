@@ -295,6 +295,7 @@ static bool LoadFixtureLights(const char* path, RenderScene& scene) {
         light.direction = {dx, dy, dz};
         light.color = {r, g, b};
         light.castShadow = shadows != 0;
+        light.photometric = true;
         lights.push_back(light);
     }
     if (!input.eof()) return false;

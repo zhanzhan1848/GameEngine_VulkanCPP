@@ -142,9 +142,10 @@ void          SetEntityTransform(std::uint32_t id, const float* position,
 std::uint32_t SetEntityTransformParent(std::uint32_t child, std::uint32_t parent, std::uint32_t keep_world);
 void          GetEntityTransform(std::uint32_t id, float* position, float* rotation, float* scale);
 std::uint32_t GetEntityOrientation(std::uint32_t id, float* forward);
-std::uint32_t AddEntityLight(std::uint32_t entity_id, std::uint32_t light_type,
-                             float intensity, const float* color_rgb, float range,
-                             float umbra_rad, float penumbra_rad, std::uint32_t is_enabled);
+std::uint32_t AddEntityLightV2(std::uint32_t entity_id, std::uint32_t light_type,
+                               float intensity, const float* color_rgb, float range,
+                               float inner_half_rad, float outer_half_rad, std::uint32_t is_enabled,
+                               std::uint32_t cast_shadow, std::uint32_t photometric);
 // sequence S1：属性轨驱动 light.intensity（EngineDLL LightAPI 导出）。
 void          SetEntityLightIntensity(std::uint32_t entity_id, float value);
 // pfx Player 接通（2026-10-15）：ParticleFXAPI——惰性 Ensure + 从 .pfx_emitter
@@ -330,6 +331,8 @@ struct RuntimeEntity {
     float light_umbra = 0.f;
     float light_penumbra = 0.f;
     bool light_enabled = true;
+    bool light_cast_shadow = false;
+    bool light_photometric = false;
     // physics S1：collider/rigidbody（字段序同 AddEntity* 导出）。
     bool has_collider = false;
     std::uint32_t collider_shape = 0;   // 0=Box 1=Sphere（Sphere 用 half[0] 当半径）
@@ -832,19 +835,28 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
             }
         }
         else if (key == "light") {
-            float v[9];
-            if (ParseFloats(rest, v, 9)) {
-                current.has_light = true;
-                current.light_type = static_cast<std::uint32_t>(v[0]);
-                current.light_intensity = v[1];
-                current.light_color[0] = v[2];
-                current.light_color[1] = v[3];
-                current.light_color[2] = v[4];
-                current.light_range = v[5];
-                current.light_umbra = v[6];
-                current.light_penumbra = v[7];
-                current.light_enabled = v[8] != 0.f;
+            std::istringstream row(rest);
+            int enabled{};
+            bool valid = bool(row >> current.light_type >> current.light_intensity
+                >> current.light_color[0] >> current.light_color[1] >> current.light_color[2]
+                >> current.light_range >> current.light_umbra >> current.light_penumbra >> enabled)
+                && current.light_type <= static_cast<std::uint32_t>(LightKind::Spot);
+            std::string version;
+            int cast_shadow{}, photometric{};
+            if (valid && row >> version) {
+                std::string extra;
+                valid = version == "v2_rad_half" && bool(row >> cast_shadow >> photometric) && !(row >> extra)
+                    && (cast_shadow == 0 || cast_shadow == 1) && (photometric == 0 || photometric == 1);
             }
+            if (!valid) {
+                std::fprintf(stderr, "[player] line %d: invalid light record for '%s'\n", line_no, current.name.c_str());
+                std::fclose(f);
+                return false;
+            }
+            current.has_light = true;
+            current.light_enabled = enabled != 0;
+            current.light_cast_shadow = cast_shadow != 0;
+            current.light_photometric = photometric != 0;
         } else if (key == "camera") {
             float v[5];
             if (ParseFloats(rest, v, 5)) {
@@ -1025,7 +1037,7 @@ bool ResolveBuiltinMesh(const std::string& name, std::uint32_t& out_type,
 }
 
 // deg 单位契约与编辑器 SceneRuntimeSynchronizer 一致：CreateCamera 的 fov 传
-// degrees/180；灯光角度原样直传（引擎 Light 组件自行换算）。
+// degrees/180；灯光半角沿用包内弧度。
 // 实体分两路：带网格的走 PipelineRegisterMeshEntity（注册即建实体），灯光/
 // 相机/空实体走 CreateEntity + AddEntityLight。相机组件不在此挂——由调用方
 // 对最终选中的相机实体调一次 CreateCamera 拿渲染用 camera slot。
@@ -1334,9 +1346,9 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         SetEntityTransform(entity, e.pos, e.rot, e.scl);
         e.engine_entity = entity;
         if (e.has_light) {
-            AddEntityLight(entity, e.light_type, e.light_intensity, e.light_color,
+            AddEntityLightV2(entity, e.light_type, e.light_intensity, e.light_color,
                            e.light_range, e.light_umbra, e.light_penumbra,
-                           e.light_enabled ? 1u : 0u);
+                           e.light_enabled, e.light_cast_shadow, e.light_photometric);
         }
         if (e.has_camera &&
             (e.camera_is_main || chosen.entity_id == kInvalidEntityId)) {

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "RenderPipeline.h"
+#include "Graphics/Scene/WorldLightSnapshot.h"
+#include "Graphics/Scene/WorldLightBinding.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RHI/Core/RHIGPUOptimizer.h"
 #include "Graphics/RenderPipeline/RenderPasses/Debug/GeometryDebugPass.h"
@@ -616,6 +618,16 @@ private:
 
     void UpdatePerFrame(RenderScene& scene, RenderView& view);
     void BuildRenderGraph(rhi::ResourceHandle backBuffer, u32 currentBufferIndex);
+    void CaptureWorldLights(const RenderScene& scene);
+    WorldLightBinding UploadWorldLights(u32 slot, bool synchronous);
+    bool world_lights_enabled_ = false;
+    std::vector<WorldLightRecord> world_light_records_;
+    struct WorldLightSlot {
+        rhi::ResourceHandle table{rhi::handles::INVALID_RESOURCE};
+        u64 capacity{}, completion{};
+        bool external = false;
+    };
+    std::array<WorldLightSlot, 3> world_light_slots_{};
 
     // 编辑器路径着色器自加载：SetShaderHandles 未被调用（编辑器 EngineDLL
     // 路径）时补齐 blit/deferred/gi_gather/fusion 系句柄，装配表对齐测试壳。

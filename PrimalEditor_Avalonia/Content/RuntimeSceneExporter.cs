@@ -23,7 +23,7 @@ namespace PrimalEditor_Avalonia.Content;
 ///   mesh "<cooked .mesh path>"
 ///   builtin <sphere|box|plane|capsule>        (内置几何——player 用 ProceduralMeshCreate 现场生成)
 ///   tex <slot> "<cooked .texture path>"     (slot 0=albedo 1=normal 2=orm)
-///   light type intensity r g b range umbra_deg penumbra_deg enabled
+///   light type intensity r g b range inner_half_rad outer_half_rad enabled v2_rad_half cast_shadow photometric
 ///   camera projection fov_deg near far is_main
 ///   end
 ///
@@ -158,12 +158,11 @@ public static class RuntimeSceneExporter
             }
             foreach (var light in entity.Components.OfType<LightComponent>())
             {
-                // type/intensity/rgb/range/umbra/penumbra/enabled — the same
-                // field order AddEntityLight takes; angles stay degrees, the
-                // player converts. (uint)LightType mirrors the synchronizer.
+                // The numeric prefix also replays on older players, which consume the first nine fields.
                 sb.AppendLine(
                     $"light {(uint)light.LightType} {Fmt(light.Intensity)} {Fmt(light.ColorR)} {Fmt(light.ColorG)} {Fmt(light.ColorB)} " +
-                    $"{Fmt(light.Range)} {Fmt(light.UmbraAngle)} {Fmt(light.PenumbraAngle)} {(light.IsEnabled ? 1 : 0)}");
+                    $"{Fmt(light.Range)} {Fmt(light.UmbraAngle)} {Fmt(light.PenumbraAngle)} {(light.IsEnabled ? 1 : 0)} " +
+                    $"v2_rad_half {(light.CastShadow ? 1 : 0)} {(light.Photometric ? 1 : 0)}");
             }
             foreach (var camera in entity.Components.OfType<CameraComponent>())
             {

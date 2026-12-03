@@ -36,19 +36,21 @@ game_entity::entity entity_from_id(id::id_type id)
 
 // --- Lifecycle ---
 
-EDITOR_INTERFACE u32 AddEntityLight(id::id_type entity_id,
+EDITOR_INTERFACE u32 AddEntityLightV2(id::id_type entity_id,
                                     u32 light_type,
                                     f32 intensity,
                                     const f32* color_rgb,
                                     f32 range,
                                     f32 umbra_rad,
                                     f32 penumbra_rad,
-                                    u32 is_enabled)
+                                    u32 is_enabled,
+                                    u32 cast_shadow,
+                                    u32 photometric)
 {
     if (!id::is_valid(entity_id)) return 0;
 	if (!game_entity::entity_exists(game_entity::entity_id{ entity_id })) return 0;
     if (light_type > static_cast<u32>(graphics::light::spot)) return 0;
-    if (!game_entity::entity_exists(game_entity::entity_id{ entity_id })) return 0;
+    if (cast_shadow > 1 || photometric > 1) return 0;
     game_entity::entity e = entity_from_id(entity_id);
     if (!e.is_valid() || e.Has<Light>()) return 0;
 
@@ -63,8 +65,43 @@ EDITOR_INTERFACE u32 AddEntityLight(id::id_type entity_id,
     info.penumbra  = penumbra_rad;
     info.is_enabled = is_enabled != 0;
 
+    info.cast_shadow = cast_shadow != 0;
+    info.photometric = photometric != 0;
     e.Add<Light>(info);
     return e.Has<Light>() ? 1u : 0u;
+}
+
+EDITOR_INTERFACE u32 AddEntityLight(id::id_type entity_id,
+                                    u32 light_type,
+                                    f32 intensity,
+                                    const f32* color_rgb,
+                                    f32 range,
+                                    f32 umbra_rad,
+                                    f32 penumbra_rad,
+                                    u32 is_enabled)
+{
+    return AddEntityLightV2(entity_id, light_type, intensity, color_rgb, range,
+                            umbra_rad, penumbra_rad, is_enabled, 0, 0);
+}
+
+EDITOR_INTERFACE u32 GetEntityLightOptionsV2(id::id_type entity_id, u32* cast_shadow, u32* photometric)
+{
+    if (!cast_shadow || !photometric || !game_entity::entity_exists(game_entity::entity_id{entity_id})) return 0;
+    auto e = entity_from_id(entity_id);
+    if (!e.Has<Light>()) return 0;
+    auto light = e.Get<Light>();
+    *cast_shadow = light.casts_shadow();
+    *photometric = light.is_photometric();
+    return 1;
+}
+
+EDITOR_INTERFACE u32 SetEntityLightOptionsV2(id::id_type entity_id, u32 cast_shadow, u32 photometric)
+{
+    if (cast_shadow > 1 || photometric > 1 || !game_entity::entity_exists(game_entity::entity_id{entity_id})) return 0;
+    auto e = entity_from_id(entity_id);
+    if (!e.Has<Light>()) return 0;
+    e.Get<Light>().set_lighting_options(cast_shadow != 0, photometric != 0);
+    return 1;
 }
 
 EDITOR_INTERFACE void RemoveEntityLight(id::id_type entity_id)

@@ -332,14 +332,7 @@ public sealed class SceneRuntimeSynchronizer
 
             foreach (var light in entity.Components.OfType<LightComponent>())
             {
-                _bridge.AddEntityLight(runtimeId,
-                    (uint)light.LightType,
-                    light.Intensity,
-                    new[] { light.ColorR, light.ColorG, light.ColorB },
-                    light.Range,
-                    light.UmbraAngle,
-                    light.PenumbraAngle,
-                    light.IsEnabled);
+                _bridge.AddEntityLight(runtimeId, light);
             }
 
             foreach (var camera in entity.Components.OfType<CameraComponent>())
@@ -1047,14 +1040,7 @@ public sealed class SceneRuntimeSynchronizer
 
             foreach (var light in entity.Components.OfType<LightComponent>())
             {
-                _bridge.AddEntityLight(runtimeId,
-                    (uint)light.LightType,
-                    light.Intensity,
-                    new[] { light.ColorR, light.ColorG, light.ColorB },
-                    light.Range,
-                    light.UmbraAngle,
-                    light.PenumbraAngle,
-                    light.IsEnabled);
+                _bridge.AddEntityLight(runtimeId, light);
             }
 
             foreach (var camera in entity.Components.OfType<CameraComponent>())

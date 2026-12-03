@@ -1,9 +1,22 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 
 namespace PrimalEditor_Avalonia.Components;
 
 public class MSLight : MSComponentBase<LightComponent>
 {
+    internal sealed record Edit(GameEntity Entity, LightSnapshot Before, LightSnapshot After);
+    internal event Action<List<Edit>>? Edited;
+
+    public string IntensityLabel => SelectedComponents.All(l => l.Photometric)
+        ? LightType switch
+        {
+            Components.LightType.Directional => "Intensity (lux)",
+            Components.LightType.Point or Components.LightType.Spot => "Flux (lm)",
+            _ => "Intensity",
+        }
+        : "Intensity";
     private LightType? _lightType;
     private float? _intensity, _range, _umbra, _penumbra;
     private float? _colorR, _colorG, _colorB;
@@ -12,8 +25,28 @@ public class MSLight : MSComponentBase<LightComponent>
     public LightType? LightType { get => _lightType; set { _lightType = value; OnPropertyChanged(); } }
     public float? Intensity { get => _intensity; set { if (!Same(_intensity, value)) { _intensity = value; OnPropertyChanged(); } } }
     public float? Range { get => _range; set { if (!Same(_range, value)) { _range = value; OnPropertyChanged(); } } }
-    public float? UmbraAngle { get => _umbra; set { if (!Same(_umbra, value)) { _umbra = value; OnPropertyChanged(); } } }
-    public float? PenumbraAngle { get => _penumbra; set { if (!Same(_penumbra, value)) { _penumbra = value; OnPropertyChanged(); } } }
+    public float? InnerHalfAngleDegrees
+    {
+        get => _umbra;
+        set
+        {
+            if (value is not float angle || !float.IsFinite(angle) || angle < 0f || angle > 90f ||
+                SelectedComponents.Exists(light => angle > light.OuterHalfAngleDegrees) || Same(_umbra, angle)) return;
+            _umbra = angle;
+            OnPropertyChanged();
+        }
+    }
+    public float? OuterHalfAngleDegrees
+    {
+        get => _penumbra;
+        set
+        {
+            if (value is not float angle || !float.IsFinite(angle) || angle < 0f || angle > 90f ||
+                SelectedComponents.Exists(light => angle < light.InnerHalfAngleDegrees) || Same(_penumbra, angle)) return;
+            _penumbra = angle;
+            OnPropertyChanged();
+        }
+    }
     public float? ColorR { get => _colorR; set { if (!Same(_colorR, value)) { _colorR = value; OnPropertyChanged(); } } }
     public float? ColorG { get => _colorG; set { if (!Same(_colorG, value)) { _colorG = value; OnPropertyChanged(); } } }
     public float? ColorB { get => _colorB; set { if (!Same(_colorB, value)) { _colorB = value; OnPropertyChanged(); } } }
@@ -27,15 +60,16 @@ public class MSLight : MSComponentBase<LightComponent>
         _lightType  = AggregateEnum(l => l.LightType);
         _intensity  = AggregateFloat(l => l.Intensity);
         _range      = AggregateFloat(l => l.Range);
-        _umbra      = AggregateFloat(l => l.UmbraAngle);
-        _penumbra   = AggregateFloat(l => l.PenumbraAngle);
+        _umbra      = AggregateFloat(l => l.InnerHalfAngleDegrees);
+        _penumbra   = AggregateFloat(l => l.OuterHalfAngleDegrees);
         _colorR     = AggregateFloat(l => l.ColorR);
         _colorG     = AggregateFloat(l => l.ColorG);
         _colorB     = AggregateFloat(l => l.ColorB);
         _castShadow = AggregateBool(l => l.CastShadow);
         OnPropertyChanged(nameof(LightType));
+        OnPropertyChanged(nameof(IntensityLabel));
         OnPropertyChanged(nameof(Intensity)); OnPropertyChanged(nameof(Range));
-        OnPropertyChanged(nameof(UmbraAngle)); OnPropertyChanged(nameof(PenumbraAngle));
+        OnPropertyChanged(nameof(InnerHalfAngleDegrees)); OnPropertyChanged(nameof(OuterHalfAngleDegrees));
         OnPropertyChanged(nameof(ColorR)); OnPropertyChanged(nameof(ColorG)); OnPropertyChanged(nameof(ColorB));
         OnPropertyChanged(nameof(CastShadow));
         return true;
@@ -43,21 +77,30 @@ public class MSLight : MSComponentBase<LightComponent>
 
     protected override bool UpdateComponents(string propertyName)
     {
-        foreach (var light in SelectedComponents)
+        var edits = new List<Edit>();
+        foreach (var entity in MSEntity.SelectedEntities)
         {
+            if (entity.GetComponent<LightComponent>() is not { } light) continue;
+            var before = LightSnapshot.From(light);
             switch (propertyName)
             {
                 case nameof(LightType):    if (_lightType.HasValue) light.LightType = _lightType.Value; break;
                 case nameof(Intensity):    if (_intensity.HasValue) light.Intensity = _intensity.Value; break;
                 case nameof(Range):        if (_range.HasValue) light.Range = _range.Value; break;
-                case nameof(UmbraAngle):   if (_umbra.HasValue) light.UmbraAngle = _umbra.Value; break;
-                case nameof(PenumbraAngle):if (_penumbra.HasValue) light.PenumbraAngle = _penumbra.Value; break;
+                case nameof(InnerHalfAngleDegrees):   if (_umbra.HasValue) light.InnerHalfAngleDegrees = _umbra.Value; break;
+                case nameof(OuterHalfAngleDegrees):if (_penumbra.HasValue) light.OuterHalfAngleDegrees = _penumbra.Value; break;
                 case nameof(ColorR):       if (_colorR.HasValue) light.ColorR = _colorR.Value; break;
                 case nameof(ColorG):       if (_colorG.HasValue) light.ColorG = _colorG.Value; break;
                 case nameof(ColorB):       if (_colorB.HasValue) light.ColorB = _colorB.Value; break;
                 case nameof(CastShadow):   if (_castShadow.HasValue) light.CastShadow = _castShadow.Value; break;
+                default: return false;
             }
+            var after = LightSnapshot.From(light);
+            if (before != after) edits.Add(new Edit(entity, before, after));
         }
+        if (edits.Count == 0) return false;
+        Edited?.Invoke(edits);
+        if (propertyName == nameof(LightType)) OnPropertyChanged(nameof(IntensityLabel));
         return true;
     }
 

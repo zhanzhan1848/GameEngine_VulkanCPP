@@ -67,7 +67,7 @@ public sealed class WorldEditorViewModelSynchronizationTests
 
         public void DestroyEntity(uint entityId) { }
         public void SetEntityTransform(uint entityId, float[] position, float[] rotation, float[] scale) => SetEntityTransformCalled = true;
-        public uint AddEntityLight(uint entityId, uint lightType, float intensity, float[] colorRgb, float range, float umbraRad, float penumbraRad, bool isEnabled) => 0;
+        public uint AddEntityLight(uint entityId, PrimalEditor_Avalonia.Components.LightComponent light) => 0;
         public uint AddEntityCamera(uint entityId, uint projectionType, float fieldOfView, float aspectRatio, float nearZ, float farZ, float[] upVector) => 0;
         public uint AddEntityCollider(uint entityId, uint shape, float[] halfExtents, float[] offset, bool isTrigger, uint layer) => 1;
         public uint RemoveEntityCollider(uint entityId) => 1;

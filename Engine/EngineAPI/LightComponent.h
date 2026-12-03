@@ -17,6 +17,8 @@ public:
 
     // Getters
     bool is_enabled() const;
+    bool casts_shadow() const;
+    bool is_photometric() const;
     f32 intensity() const;
     math::v3 color() const;
     math::v3 attenuation() const;
@@ -27,6 +29,7 @@ public:
 
     // Setters
     void set_enabled(bool value);
+    void set_lighting_options(bool cast_shadow, bool photometric);
     void set_intensity(f32 value);
     void set_color(math::v3 value);
     void set_attenuation(math::v3 value);

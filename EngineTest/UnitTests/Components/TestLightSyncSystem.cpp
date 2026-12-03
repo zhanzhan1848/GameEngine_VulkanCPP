@@ -15,7 +15,9 @@
 #include "Engine/EngineAPI/GameEntity_impl.h"
 #include "Engine/Graphics/RenderScene.h"
 #include "Engine/Graphics/Scene/LightSyncSystem.h"
+#include "Engine/Graphics/Scene/WorldLightSnapshot.h"
 #include <cmath>
+#include <vector>
 #include <iostream>
 
 using namespace Engine::Test;
@@ -163,9 +165,92 @@ TestResult TestEntityWithoutLightIgnored()
     return TestResult::Passed;
 }
 
-void RunLightSyncTests()
+TestResult TestSpotSnapshotAndReuse()
+{
+    RenderScene scene;
+    std::vector<entity> batch;
+    // Fill beyond the ECS free-list quarantine so an actual generation gets reused.
+    for (u32 i = 0; i < primal::id::min_deleted_elements + 16; ++i)
+        batch.push_back(create_entity_at(0, 0, 0));
+    init_info spot{};
+    spot.type = primal::graphics::light::spot;
+    spot.umbra = 0.34906585f;
+    spot.penumbra = 0.52359878f;
+    spot.photometric = spot.cast_shadow = true;
+    for (u32 i = 0; i < 65; ++i) batch[i].Add<Light>(spot);
+    SyncLightsFromECS(scene);
+    TEST_ASSERT_EQ(size_t(65), scene.GetLights().size(), "All 65 enabled spots are published");
+    const auto light = scene.GetLights()[64];
+    TEST_ASSERT(light.entityId == batch[64].get_id() && light.castShadow && light.photometric, "Authored flags and stable ID");
+    TEST_ASSERT(std::abs(light.innerCone - 0.93969262f) < 0.00001f &&
+                std::abs(light.outerCone - 0.8660254f) < 0.00001f, "Half-angle cosine decoded once");
+    for (auto e : batch) primal::game_entity::remove(e.get_id());
+    SyncLightsFromECS(scene);
+    TEST_ASSERT(scene.GetLights().empty(), "Deleted lights leave an explicit empty list");
+
+    bool reused_spot = false;
+    std::vector<entity> replacements;
+    for (u32 i = 0; i < 32 && !reused_spot; ++i) {
+        auto e = create_entity_at(0, 0, 0);
+        replacements.push_back(e);
+        for (u32 j = 0; j < 65; ++j) {
+            if (primal::id::index(batch[j].get_id()) != primal::id::index(e.get_id())) continue;
+            TEST_ASSERT(e.get_id() != batch[j].get_id(), "Reused slot has a new generation");
+            e.Add<Light>(init_info{});
+            SyncLightsFromECS(scene);
+            const auto& lights = scene.GetLights();
+            TEST_ASSERT(lights.size() == 1 && lights[0].entityId == e.get_id() &&
+                        !lights[0].castShadow && !lights[0].photometric, "Previous light state is gone");
+            reused_spot = true;
+            break;
+        }
+    }
+    for (auto e : replacements) primal::game_entity::remove(e.get_id());
+    TEST_ASSERT(reused_spot, "Fixture must observe a spot slot getting reused");
+    return TestResult::Passed;
+}
+
+static TestResult TestPackedLightList()
+{
+    using primal::graphics::PackWorldLights;
+    constexpr float pi = 3.14159265359f;
+    std::vector<RenderLight> lights(256);
+    for (u32 i = 0; i < lights.size(); ++i) {
+        lights[i].entityId = i + 1000;
+        lights[i].type = LightType::Point;
+        lights[i].intensity = 400 * pi;
+        lights[i].photometric = true;
+    }
+    auto& marker = lights[64];
+    marker.type = LightType::Spot;
+    marker.innerCone = std::cos(20.f * pi / 180.f);
+    marker.outerCone = std::cos(30.f * pi / 180.f);
+    marker.intensity = 100.f * pi * (2.f - marker.innerCone - marker.outerCone);
+    marker.castShadow = true;
+    for (int order = 0; order < 3; ++order) {
+        auto packed = PackWorldLights(lights, 50.f);
+        TEST_ASSERT(packed.size() == 256, "All lights must reach the upload table");
+        unsigned found = 0;
+        for (const auto& record : packed) {
+            TEST_ASSERT(std::abs(record.color_intensity[3] - 100.f) < 0.001f, "Point and spot flux -> cd");
+            if (record.identity[0] == 1064) {
+                TEST_ASSERT(record.identity[1] == 2 && record.identity[2] && record.identity[3],
+                            "65th light keeps full identity and authored flags");
+                ++found;
+            }
+        }
+        TEST_ASSERT(found == 1, "Marker must survive a reordered input");
+        std::rotate(lights.begin(), lights.begin() + 59, lights.end());
+    }
+    TEST_ASSERT(PackWorldLights({}, 50.f).empty(), "Explicit empty table stays empty");
+    return TestResult::Passed;
+}
+
+int RunLightSyncTests()
 {
     TestSuite suite("Light Sync System Tests (Phase 4.5)");
+    suite.AddTestCase(TestCase("World light upload layout and flux", TestPackedLightList,
+        "Decode the 65th spot among 256 lights in three different orderings"));
     suite.AddTestCase(TestCase("Sync One Directional Light",
         TestSyncOneDirectionalLight,
         "ECS Light + Transform → RenderScene.AddLight with correct position/color"));
@@ -178,11 +263,12 @@ void RunLightSyncTests()
     suite.AddTestCase(TestCase("Entity Without Light Ignored",
         TestEntityWithoutLightIgnored,
         "Entities without Light component should be skipped"));
-    suite.RunAllTests();
+    suite.AddTestCase(TestCase("Spot angles, 65 lights and generation reuse", TestSpotSnapshotAndReuse,
+        "Check the published ECS snapshot after destroying and reusing a real light slot"));
+    return suite.RunAllTests().failedTests ? 1 : 0;
 }
 
 int main()
 {
-    RunLightSyncTests();
-    return 0;
+    return RunLightSyncTests();
 }

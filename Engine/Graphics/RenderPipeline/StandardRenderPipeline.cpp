@@ -116,6 +116,86 @@ static f32 SCDirectIntensityScale() {
     return scale;
 }
 
+void StandardRenderPipeline::CaptureWorldLights(const RenderScene& scene) {
+    if (!world_lights_enabled_) return;
+    auto records = PackWorldLights(scene.CopyLights(), SCDirectIntensityScale());
+    const bool changed = records.size() != world_light_records_.size() ||
+        (!records.empty() && std::memcmp(records.data(), world_light_records_.data(),
+                                         records.size() * sizeof(WorldLightRecord)) != 0);
+    if (changed) {
+        world_light_records_ = std::move(records);
+        gi_history_dirty_ = true;
+    }
+}
+
+WorldLightBinding StandardRenderPipeline::UploadWorldLights(u32 index, bool synchronous) {
+    using namespace rhi;
+    WorldLightBinding frame{};
+    if (!world_lights_enabled_ || index >= world_light_slots_.size()) return frame;
+    auto& slot = world_light_slots_[index];
+    const auto& fences = device_->FrameSlotCompletions();
+    // Render waits for its own command to complete. The borrowed-command entry
+    // relies on the host publishing the completion for this actual slot.
+    if (slot.external && !fences.CanReuse(index, slot.completion)) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] in-flight slot " << index;
+        return frame;
+    }
+
+    const u64 bytes = 16 + world_light_records_.size() * sizeof(WorldLightRecord);
+    // Vulkan guarantees 128 MiB per storage-buffer range; avoid issuing an
+    // invalid descriptor even on a minimum-limit device.
+    if (bytes > 128ull * 1024 * 1024) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] snapshot exceeds storage range: " << bytes;
+        return frame;
+    }
+    if (slot.capacity < bytes) {
+        BufferDesc desc{};
+        desc.size = bytes;
+        desc.type = BufferType::Structured;
+        desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
+        desc.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
+        auto replacement = device_->CreateBuffer(desc);
+        if (replacement == handles::INVALID_RESOURCE) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] allocation failed: " << bytes;
+            return frame;
+        }
+        if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
+        slot.table = replacement;
+        slot.capacity = bytes;
+    }
+    bool geometryReady = false;
+    if (sc_registration_done_ && surface_cache_pass_ && scene_snapshot_ &&
+        !scene_snapshot_->NeedsFullRebuild() && surface_cache_pass_->PrepareGeometryConsumer(index)) {
+        const auto geometry = surface_cache_pass_->GetGeometryWitnessView(index);
+        geometryReady = geometry.ready && geometry.source_digest != 0;
+        if (geometryReady) {
+            std::copy_n(geometry.buffers, 4, frame.geometry.begin());
+            std::copy_n(geometry.sizes, 4, frame.geometry_bytes.begin());
+        }
+    }
+    const u32 header[4]{1, static_cast<u32>(world_light_records_.size()), geometryReady ? 1u : 0u, 0};
+    auto* mapped = static_cast<u8*>(device_->MapBuffer(slot.table));
+    if (!mapped) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] upload mapping failed for slot " << index;
+        return frame;
+    }
+    std::memcpy(mapped, header, sizeof(header));
+    if (!world_light_records_.empty())
+        std::memcpy(mapped + sizeof(header), world_light_records_.data(), bytes - sizeof(header));
+    device_->UnmapBuffer(slot.table);
+    if (!geometryReady) {
+        // All four descriptors remain valid even when geometry is unknown.
+        frame.geometry.fill(slot.table);
+        frame.geometry_bytes.fill(sizeof(header));
+    }
+    slot.external = !synchronous;
+    slot.completion = fences.Serial(index);
+    frame.table = slot.table;
+    frame.table_bytes = bytes;
+    frame.slot = index;
+    return frame;
+}
+
 static void FillSCLightList(lumen::SurfaceCacheFrameData& fd, const RenderScene* scene) {
     fd.sc_light_count = 0;
     if (!scene) return;
@@ -1624,6 +1704,7 @@ void StandardRenderPipeline::InitializeSubsystems() {
 #ifndef __EMSCRIPTEN__
     // 编辑器路径（无 SetShaderHandles 引导）先自加载 RG 必需着色器，
     // 否则 blit/deferred/gi_gather/fusion 系模块全部 INVALID、RG 输出链空转。
+    world_lights_enabled_ = WantsWorldLights(device_->GetPlatform());
     SelfLoadPipelineShaders();
     rhi::ShaderHandle glossySourceAuditShader = rhi::handles::INVALID_SHADER;
     if (device_->GetPlatform() == rhi::RHIPlatform::Vulkan &&
@@ -2007,6 +2088,11 @@ void StandardRenderPipeline::InitializeSubsystems() {
 }
 
 void StandardRenderPipeline::ShutdownSubsystems() {
+    for (auto& slot : world_light_slots_) {
+        if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
+        slot = {};
+    }
+    world_light_records_.clear();
     // GPUMesher shutdown before device goes away.
     pcg::GPUMesher::Get().Shutdown();
 
@@ -3148,7 +3234,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                         }
                     }
                 }
-                    if(surface_cache_pass_ && (surface_cache_pass_->WantsGeometryFirstHit() || environment_visibility_module_ || (ddgi_pass_ && ddgi_pass_->UsesMeasuredVisibility()))) {
+                    if(surface_cache_pass_ && (world_lights_enabled_ || surface_cache_pass_->WantsGeometryFirstHit() || environment_visibility_module_ || (ddgi_pass_ && ddgi_pass_->UsesMeasuredVisibility()))) {
                         std::vector<ray_geometry::InstanceInput> geometryInstances;
                         geometryInstances.reserve(instances.size());
                         for(u32 id=0;id<instances.size();++id) {
@@ -3237,7 +3323,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                 }
             }
             if (anyDirty && frameCount_ != lastDirtyRebuildFrame) {
-                if(surface_cache_pass_ && (surface_cache_pass_->WantsGeometryFirstHit() || environment_visibility_module_ || (ddgi_pass_ && ddgi_pass_->UsesMeasuredVisibility())))
+                if(surface_cache_pass_ && (world_lights_enabled_ || surface_cache_pass_->WantsGeometryFirstHit() || environment_visibility_module_ || (ddgi_pass_ && ddgi_pass_->UsesMeasuredVisibility())))
                     surface_cache_pass_->InvalidateGeometryScene();
                 lastDirtyRebuildFrame = static_cast<u32>(frameCount_);
                 scene_snapshot_->MarkFullRebuild();
@@ -3925,6 +4011,7 @@ bool StandardRenderPipeline::ResolvePassDebugViewSource(
 }
 
 void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbIdx) {
+    CaptureWorldLights(*current_scene_);
     auto& graph = *renderGraph_;
     auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
     // T1.2 (C3): the HZB texture's single RG identity, imported by the
@@ -4210,6 +4297,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // Step 2: Shadow Map Module
     // ========================================================================
 
+    const auto worldLights = UploadWorldLights(cbIdx, true);
     ShadowMapOutputs shadowOut;
     math::v3 lightDir = Normalize(settings_.lighting.light_direction);
     {
@@ -6318,6 +6406,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     SyncHandle signalFence)
 {
     cpu_stall_audit::Scope cpuRender("render.with_command_buffer");
+    CaptureWorldLights(scene);
     if(VarianceFenceRequested(device_)) {
         const auto varianceCommand=(cmd && cmd==rhi::GetCommandBuffer(cmdHandle) && cmd->GetType()==rhi::CommandQueueType::Graphics)
             ?cmdHandle:rhi::handles::INVALID_COMMAND_BUFFER;
@@ -7288,6 +7377,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         auto gbufferNormalDL = graph.ImportResource("GBufferNormal_DL", gpuDraw.GetGBufferNormal());
         auto gbufferORMDL = graph.ImportResource("GBufferORM_DL", gpuDraw.GetGBufferORM());
         auto gbufferDepthDL = graph.ImportResource("GBufferDepth_DL", gpuDraw.GetGBufferDepthSampleable());
+
+        const auto worldLights = UploadWorldLights(cbIdx, false);
 
         // Unified light direction (shines in this direction)
         math::v3 lightDir = Normalize(settings_.lighting.light_direction);

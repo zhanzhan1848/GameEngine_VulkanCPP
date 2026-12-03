@@ -33,6 +33,7 @@ struct RenderLight {
     
     bool castShadow{false};
     f32 shadowBias{0.005f};
+    bool photometric{false}; // Lux (directional) or total lumens (local); false keeps legacy falloff.
 };
 
 // --- Streaming Mesh Record (Phase 9.3b) ---
@@ -111,6 +112,8 @@ public:
      *          与 Clear() 不同，只清 lights_，不动 proxies_ 和 reflectionPlanes_。
      */
     void ClearLights();
+    // Publishes the complete frame atomically; the caller can reuse the old storage.
+    void SwapLights(utl::vector<RenderLight>& next);
 
     // --- Reflection Plane Management ---
 
@@ -132,6 +135,12 @@ public:
      * @return Const reference to all lights
      */
     const utl::vector<RenderLight>& GetLights() const { return lights_; }
+
+    std::vector<RenderLight> CopyLights() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (lights_.empty()) return {};
+        return {lights_.data(), lights_.data() + lights_.size()};
+    }
 
     /**
      * @brief Frustum Culling

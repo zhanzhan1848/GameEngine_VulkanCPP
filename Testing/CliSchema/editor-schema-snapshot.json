@@ -1,5 +1,5 @@
 {
-  "$version": "4c3fab6249ea653f",
+  "$version": "10d216bef3b52e2e",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -669,7 +669,7 @@
     {
       "verb": "light.set",
       "channel": "editor",
-      "description": "按 guid 修改实体上的 Light 组件参数。所有字段可选——只传的字段生效。lightType 取值 Directional/Point/Spot；intensity/range 必须 ≥ 0；color 为 RGB 线性值 0..1。修改后立即推送引擎（与 Inspector 编辑同路径），记入 undo。实体没有 Light 组件返回 NOT_FOUND（先 entity.create kind=Light/DirectionalLight）。",
+      "description": "按 guid 修改实体上的 Light 组件参数。所有字段可选——只传的字段生效。lightType 取值 Directional/Point/Spot；range 为米，intensity/range ≥ 0，color 为线性 RGB 0..1。新灯强度为 lux（方向）或总流明（点/聚光），旧灯沿用旧强度。innerHalfAngleDegrees 和 outerHalfAngleDegrees 为灯轴起算的半角，0 ≤ 内 ≤ 外 ≤ 90 度，越界返回 INVALID_PARAMS。修改后立即推送引擎（与 Inspector 编辑同路径），记入 undo。实体没有 Light 组件返回 NOT_FOUND（先 entity.create kind=Light/DirectionalLight）。",
       "example": "{\"entityGuid\":\"…\",\"intensity\":8,\"color\":[1,0.5,0.2]}",
       "params": [
         {
@@ -705,6 +705,16 @@
         {
           "name": "isEnabled",
           "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "innerHalfAngleDegrees",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "outerHalfAngleDegrees",
+          "type": "number",
           "required": false
         }
       ],

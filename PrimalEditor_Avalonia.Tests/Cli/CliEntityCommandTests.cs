@@ -183,10 +183,17 @@ public sealed class CliEntityCommandTests : IDisposable
             entityGuid = guid,
             intensity = 8f,
             color = new[] { 1f, 0.5f, 0.25f },
+            innerHalfAngleDegrees = 15f, outerHalfAngleDegrees = 40f,
+            castShadow = false,
         }));
 
         Assert.Equal(8f, lit["intensity"].Num());
         Assert.Equal(new[] { 1f, 0.5f, 0.25f }, lit["color"].Vec());
+
+        Assert.Equal(15f, lit["innerHalfAngleDegrees"].Num(), 4);
+        Assert.Equal(40f, lit["outerHalfAngleDegrees"].Num(), 4);
+        var invalidCone = Invoke("light.set", new { entityGuid = guid, outerHalfAngleDegrees = 10f });
+        Assert.Equal(CliErrorCodes.InvalidParams, invalidCone.Error!.Code);
 
         // 负强度 → INVALID_PARAMS 且不落盘
         var bad = Invoke("light.set", new { entityGuid = guid, intensity = -1f });
@@ -197,9 +204,16 @@ public sealed class CliEntityCommandTests : IDisposable
         var light = _scene.Entities.Single().GetComponent<LightComponent>()!;
         Assert.Equal(1f, light.Intensity);
         Assert.Equal(1f, light.ColorG);
+        Assert.Equal(20f, light.InnerHalfAngleDegrees, 4);
+        Assert.Equal(30f, light.OuterHalfAngleDegrees, 4);
+        Assert.True(light.CastShadow);
 
         Invoke("editor.redo");
         Assert.Equal(8f, _scene.Entities.Single().GetComponent<LightComponent>()!.Intensity);
+
+        Assert.Equal(15f, light.InnerHalfAngleDegrees, 4);
+        Assert.Equal(40f, light.OuterHalfAngleDegrees, 4);
+        Assert.False(light.CastShadow);
 
         // 非灯光实体 → NOT_FOUND
         var nonLight = Data(Invoke("entity.create", new { kind = "Empty" }));
