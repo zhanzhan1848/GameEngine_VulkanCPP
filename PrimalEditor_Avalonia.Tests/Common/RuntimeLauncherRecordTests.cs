@@ -77,6 +77,17 @@ public sealed class RuntimeLauncherRecordTests
         Assert.Contains("a_b__c", dir);
     }
 
+    [Fact]
+    public void VulkanWorldGILaunchSelectsRuntimeGraph()
+    {
+        var args = new List<string>();
+        RuntimeLauncher.AppendRendererArguments(args, "Vulkan", true);
+        Assert.Equal(new[] { "--backend", "vulkan", "--world-gi" }, args);
+        args.Clear();
+        RuntimeLauncher.AppendRendererArguments(args, "Metal", false);
+        Assert.Equal(new[] { "--editor-mode", "1" }, args);
+    }
+
     [Theory]
     [InlineData("Metal", "Debug", "Darwin/Debug")]
     [InlineData("metal", "Release", "Darwin/Release")]

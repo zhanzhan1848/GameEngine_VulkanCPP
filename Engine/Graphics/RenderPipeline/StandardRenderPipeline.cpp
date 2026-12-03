@@ -119,12 +119,41 @@ static f32 SCDirectIntensityScale() {
 void StandardRenderPipeline::CaptureWorldLights(const RenderScene& scene) {
     if (!world_lights_enabled_) return;
     auto records = PackWorldLights(scene.CopyLights(), SCDirectIntensityScale());
+    // ECS storage may reorder the same live lights after a swap-remove.
+    // Canonical ordering keeps identical snapshots from resetting GI history.
+    std::sort(records.begin(), records.end(), [](const auto& a, const auto& b) {
+        if (a.identity[0] != b.identity[0]) return a.identity[0] < b.identity[0];
+        return std::memcmp(&a, &b, sizeof(a)) < 0;
+    });
     const bool changed = records.size() != world_light_records_.size() ||
         (!records.empty() && std::memcmp(records.data(), world_light_records_.data(),
                                          records.size() * sizeof(WorldLightRecord)) != 0);
     if (changed) {
         world_light_records_ = std::move(records);
         gi_history_dirty_ = true;
+    }
+}
+
+void StandardRenderPipeline::RefreshLightingHistory() {
+    if (gi_history_dirty_) {
+        gi_history_dirty_ = false;
+        const u32 now = static_cast<u32>(frameCount_);
+        if (ddgi_pass_ && ddgi_pass_->IsInitialized()) {
+            for (u32 vi=0; vi<ddgi_volume_count_; ++vi)
+                if (ddgi_volumes_[vi]) ddgi_volumes_[vi]->NotifyLightingChanged(now);
+        }
+        if (surface_cache_pass_ && surface_cache_pass_->IsInitialized()) {
+            if (world_lights_enabled_) surface_cache_pass_->RequestWorldLightRefresh();
+            else surface_cache_pass_->RequestTileValidityReset();
+            surface_cache_pass_->SetPageBudget(0u);   // 一帧页预算拉满
+        }
+        if (screen_probe_pass_ && screen_probe_pass_->IsInitialized()) {
+            screen_probe_pass_->RequestTemporalReset();
+        }
+        PRIMAL_LOG_STREAM(Info, "Render")
+            << "[GIHistory] lighting changed — DDGI boost+alpha-hold, SC tile"
+               " reset+full page budget, SPGI temporal reset at frame " << now
+            << std::endl;
     }
 }
 
@@ -682,6 +711,8 @@ static void ApplyGIaxes(const lumen::GIFiveAxisConfig& axes,
 // ============================================================================
 // Lifecycle
 // ============================================================================
+
+StandardRenderPipeline::StandardRenderPipeline(bool vulkan_world_gi) : product_world_gi_(vulkan_world_gi) {}
 
 StandardRenderPipeline::~StandardRenderPipeline() {
     Shutdown();
@@ -1543,6 +1574,14 @@ bool StandardRenderPipeline::ApplyConfigChanges() {
 // Subsystem Init / Shutdown
 // ============================================================================
 
+bool StandardRenderPipeline::WorldGIReady() const {
+    return world_lights_enabled_ && !editor_mode_ && nanite::GPUDrivenDrawPipeline::Get().IsInitialized() &&
+           deferred_module_ && deferred_module_->GetPipeline() != handles::INVALID_PIPELINE &&
+           surface_cache_pass_ && surface_cache_pass_->HasWorldLightPipeline() &&
+           ddgi_pass_ && ddgi_pass_->IsInitialized() && gi_gather_module_ && gi_gather_module_->IsInitialized() &&
+           sc_ddgi_module_ && sc_ddgi_module_->IsInitialized() && fusion_module_ && fusion_module_->IsInitialized();
+}
+
 void StandardRenderPipeline::SetEditorMode(bool enabled) {
     // PassDebugView 激活期间强制留在完整渲染图路径：轻量前向没有 GBuffer/
     // SSAO/GI 资源，回编辑器前向会让 debug 视图静默失效（典型场景：退出
@@ -1776,10 +1815,11 @@ void StandardRenderPipeline::InitializeSubsystems() {
 #ifndef __EMSCRIPTEN__
     // 编辑器路径（无 SetShaderHandles 引导）先自加载 RG 必需着色器，
     // 否则 blit/deferred/gi_gather/fusion 系模块全部 INVALID、RG 输出链空转。
-    world_lights_enabled_ = WantsWorldLights(device_->GetPlatform());
+    world_lights_enabled_ = (product_world_gi_ && device_->GetPlatform() == RHIPlatform::Vulkan) ||
+                            WantsWorldLights(device_->GetPlatform());
     if (const char* option = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REFERENCE");
         world_lights_enabled_ && option && std::strcmp(option, "1") == 0) {
-        auto bytes = SelfLoadShaderSource("Lumen/WorldBounceReference", device_->GetPlatform(), ShaderStage::Compute, "");
+        auto bytes = SelfLoadShaderSource("Lumen/WorldBounceReference.comp", device_->GetPlatform(), ShaderStage::Compute, "");
         const auto shader = bytes.empty() ? handles::INVALID_SHADER
             : device_->CreateShader(bytes.data(),bytes.size(),ShaderStage::Compute,"main");
         if (!world_bounce_reference_.Initialize(*device_,shader,render_width_,render_height_))
@@ -1844,6 +1884,7 @@ void StandardRenderPipeline::InitializeSubsystems() {
     if (kNaniteSubsystemsEnabled && !gpuDraw.IsInitialized()) {
         nanite::BinningConfig binningConfig{};
         nanite::VisibilityBufferConfig visConfig{};
+        visConfig.player_world_materials = product_world_gi_;
         visConfig.width = render_width_;
         visConfig.height = render_height_;
         gpuDraw.Initialize(device_, binningConfig, visConfig);
@@ -3115,8 +3156,35 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
         camera_position_ = math::xyz(math::column(invView, 3));
     }
 
+    // Publish registered ECS transforms before extracting this frame's draw
+    // and shadow geometry. The legacy forward pass has its own later sync.
+    if (world_lights_enabled_ && !product_world_gi_ && !editor_mode_ && forward_renderer_ &&
+        (!static_entity_ids_.empty() || !pcg_entity_ids_.empty())) {
+        SyncEntitiesToRenderScene(scene);
+        forward_renderer_->SetRenderScene(&scene);
+    }
     // Update scene snapshot
     if (scene_snapshot_) {
+        const u64 revision = world_lights_enabled_ ? scene.GeometryRevision() : 0;
+        const bool moved = world_lights_enabled_ && revision != world_geometry_revision_;
+        if (moved) {
+            scene_snapshot_->MarkFullRebuild();
+            gi_history_dirty_ = true;
+            if (sc_registration_done_ && has_offline_sdf_) {
+                // A baked world field certifies the previous pose. Keep the
+                // fitted probe bounds, but route traces to the runtime field
+                // until a newly baked matching source is explicitly supplied.
+                const auto none = rhi::handles::INVALID_RESOURCE;
+                SetOfflineSDFSource(none, offline_sdf_origin_, offline_sdf_extent_, 0);
+                for (auto& volume : ddgi_volumes_)
+                    if (volume) volume->SetOfflineSDFSource(none, offline_sdf_origin_, offline_sdf_extent_, 0);
+                for (auto& volume : wrc_volumes_)
+                    if (volume) volume->SetOfflineSDFSource(none, offline_sdf_origin_, offline_sdf_extent_, 0);
+                if (screen_probe_pass_)
+                    screen_probe_pass_->SetOfflineSDFSource(none, offline_sdf_origin_, offline_sdf_extent_, 0);
+            }
+            nanite::GlobalSDF::Get().MarkAllCascadesForRevox();
+        }
         // A14: game-mode spawn unlock — the snapshot previously refreshed only
         // on its internal NeedsFullRebuild flag, so entities spawned after the
         // first frame never got extracted. Compare the live proxy count with
@@ -3133,7 +3201,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
             bool changed = sc_material_signatures_.size() != current.size();
             for (u32 i = 0; i < current.size() && !changed; ++i)
                 changed = sc_material_signatures_[i] != nanite::GPUDrivenDrawPipeline::Get().GetSurfaceBakeMaterialDigest(current[i].material_id);
-            for (const auto& proxy : scene.GetProxies()) {
+            if (!world_lights_enabled_) for (const auto& proxy : scene.GetProxies()) {
                 u8 flag = 0; game_entity::entity_id eid{proxy.entityId};
                 transform::get_updated_components_flags(&eid, 1, &flag);
                 changed |= flag != 0;
@@ -3141,7 +3209,13 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
             if (changed) scene_snapshot_->MarkFullRebuild();
         }
         if (scene_snapshot_->NeedsFullRebuild()) {
-            scene_snapshot_->Rebind(scene);
+            if (!scene_snapshot_->Rebind(scene)) {
+                if (surface_cache_pass_) surface_cache_pass_->InvalidateGeometryScene();
+                scene_snapshot_->MarkFullRebuild();
+                return;
+            }
+            const bool movingGeometry = moved && sc_registration_done_;
+            world_geometry_revision_ = revision;
             sc_material_signatures_.clear();
             for (const auto& inst : scene_snapshot_->GetInstanceData())
                 sc_material_signatures_.push_back(nanite::GPUDrivenDrawPipeline::Get().GetSurfaceBakeMaterialDigest(inst.material_id));
@@ -3343,7 +3417,9 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                             const auto& item=instances[id];
                             geometryInstances.push_back({primal::content::get_rhi_mesh_blas(item.geometry_id),item.world_matrix,id});
                         }
-                        surface_cache_pass_->SetGeometryScene(geometryInstances);
+                        if (!surface_cache_pass_->SetGeometryScene(geometryInstances, !movingGeometry) &&
+                            world_lights_enabled_ && !geometryInstances.empty())
+                            scene_snapshot_->MarkFullRebuild(); // retry incomplete streamed geometry
                     }
                     cardGen.RebuildCardAllocation();
                     PRIMAL_LOG_STREAM(Info, "Render") << "[LumenSC] Registered " << instances.size()
@@ -3375,7 +3451,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
         // （每帧查询变换脏旗标——旗标即事件源，30 帧冷却废除），增量路径：
         // 脏实体的 SC 卡片经 CardGenerator::RebuildInstance 单实例重建，
         // snapshot 全量 Rebind 与 GlobalSDF revox / probe boost 保持原语义。
-        {
+        if (!world_lights_enabled_) {
             static u32 lastDirtyRebuildFrame = 0;
             bool anyDirty = false;
             const auto& proxies = scene.GetProxies();
@@ -4167,31 +4243,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             GIAdaptiveGovernor::ScaleBudget(gi_base_page_budget_, gi_governor_.Scale()));
     }
 
-    // ========================================================================
-    // GIHistoryValidity 最小版（GI 能量所有权修复 Phase 5a）：灯光修改事件
-    // 消费。DDGI：BoostProbePriority + 30 帧 alpha=0.35 抬升窗；SC：tile
-    // validity 位图清零（下一帧 AddPass 生效）+ 本帧页预算拉满（0=全量，
-    // 下一帧 governor 恢复缩放）；SPGI：temporal reset。
-    // ========================================================================
-    if (gi_history_dirty_) {
-        gi_history_dirty_ = false;
-        const u32 now = static_cast<u32>(frameCount_);
-        if (ddgi_pass_ && ddgi_pass_->IsInitialized()) {
-            for (u32 vi=0; vi<ddgi_volume_count_; ++vi)
-                if (ddgi_volumes_[vi]) ddgi_volumes_[vi]->NotifyLightingChanged(now);
-        }
-        if (surface_cache_pass_ && surface_cache_pass_->IsInitialized()) {
-            surface_cache_pass_->RequestTileValidityReset();
-            surface_cache_pass_->SetPageBudget(0u);   // 一帧页预算拉满
-        }
-        if (screen_probe_pass_ && screen_probe_pass_->IsInitialized()) {
-            screen_probe_pass_->RequestTemporalReset();
-        }
-        PRIMAL_LOG_STREAM(Info, "Render")
-            << "[GIHistory] lighting changed — DDGI boost+alpha-hold, SC tile"
-               " reset+full page budget, SPGI temporal reset at frame " << now
-            << std::endl;
-    }
+    RefreshLightingHistory();
 
     // NOTE: GBuffer and culling buffers are NOT tracked through the render graph.
     // Matching TestNaniteStreamingPipeline's approach: each downstream pass imports
@@ -5298,6 +5350,14 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                 static_cast<u32>(frameCount_));
         }
 
+        if (world_bounce_reference_.IsEnabled() && surface_cache_pass_)
+            world_bounce_reference_.AddPass(graph,fusionIn,worldLights,surface_cache_pass_->GetCacheView(frameCount_),
+                surface_cache_pass_->GetNormalAtlas(),gpuDraw.GetGBufferDepthSampleable(),gpuDraw.GetGBufferNormal(),
+                gbufferInRG ? gbufferDepthRG : graph.ImportResource("GBufferDepth_DL",gpuDraw.GetGBufferDepthSampleable()),
+                gbufferInRG ? gbufferNormalRG : graph.ImportResource("GBufferNormal_DL",gpuDraw.GetGBufferNormal()),
+                scLightingRG,[&gpuDraw,frame=static_cast<u32>(frameCount_)](math::v2& jitter) {
+                    return gpuDraw.GetLastRasterJitterNDC(frame,jitter);
+                });
         fusionOut = fusion_module_->AddPasses(graph, fusionIn);
     }
 
@@ -6550,31 +6610,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             GIAdaptiveGovernor::ScaleBudget(gi_base_page_budget_, gi_governor_.Scale()));
     }
 
-    // ========================================================================
-    // GIHistoryValidity 最小版（GI 能量所有权修复 Phase 5a）：灯光修改事件
-    // 消费。DDGI：BoostProbePriority + 30 帧 alpha=0.35 抬升窗；SC：tile
-    // validity 位图清零（下一帧 AddPass 生效）+ 本帧页预算拉满（0=全量，
-    // 下一帧 governor 恢复缩放）；SPGI：temporal reset。
-    // ========================================================================
-    if (gi_history_dirty_) {
-        gi_history_dirty_ = false;
-        const u32 now = static_cast<u32>(frameCount_);
-        if (ddgi_pass_ && ddgi_pass_->IsInitialized()) {
-            for (u32 vi=0; vi<ddgi_volume_count_; ++vi)
-                if (ddgi_volumes_[vi]) ddgi_volumes_[vi]->NotifyLightingChanged(now);
-        }
-        if (surface_cache_pass_ && surface_cache_pass_->IsInitialized()) {
-            surface_cache_pass_->RequestTileValidityReset();
-            surface_cache_pass_->SetPageBudget(0u);   // 一帧页预算拉满
-        }
-        if (screen_probe_pass_ && screen_probe_pass_->IsInitialized()) {
-            screen_probe_pass_->RequestTemporalReset();
-        }
-        PRIMAL_LOG_STREAM(Info, "Render")
-            << "[GIHistory] lighting changed — DDGI boost+alpha-hold, SC tile"
-               " reset+full page budget, SPGI temporal reset at frame " << now
-            << std::endl;
-    }
+    if (product_world_gi_) SyncEntitiesToRenderScene(scene);
+    if (!world_lights_enabled_) RefreshLightingHistory();
     {cpu_stall_audit::Scope phase("render.scene_change");OnSceneChanged(scene, current_scene_ == nullptr);}
     current_scene_ = &scene;
     frame_view_ = &view;  // consumed by the optional GeometryDebug overlay
@@ -7279,12 +7316,13 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     }
 
     {cpu_stall_audit::Scope phase("render.update_per_frame");UpdatePerFrame(scene, view);}
+    if (world_lights_enabled_) RefreshLightingHistory();
 
     // RG 路径（Nanite 快照）的实例来源：RegisterMeshEntity 注册的 static
     // entities → RenderScene proxies。编辑器前向分支在下方自行同步；非前向
     // 分支（deferred/pass view/截屏）必须在此同步，否则快照 0 实例、
     // GBuffer 系 pass 视图全空（2026-09-20 pass view 排查）。
-    if (!editor_mode_ && (!static_entity_ids_.empty() || !pcg_entity_ids_.empty())) {
+    if (!editor_mode_ && !world_lights_enabled_ && !product_world_gi_ && (!static_entity_ids_.empty() || !pcg_entity_ids_.empty())) {
         {cpu_stall_audit::Scope phase("render.sync_scene");SyncEntitiesToRenderScene(scene);}
         forward_renderer_->SetRenderScene(&scene);
     }
@@ -8362,6 +8400,12 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             }
 
             sampleAttachments(true);
+            if (world_bounce_reference_.IsEnabled() && surface_cache_pass_)
+                world_bounce_reference_.AddPass(graph,fusionIn,worldLights,surface_cache_pass_->GetCacheView(frameCount_),
+                    surface_cache_pass_->GetNormalAtlas(),gpuDraw.GetGBufferDepthSampleable(),gpuDraw.GetGBufferNormal(),
+                    gbufferDepthDL,gbufferNormalDL,scLightingRG,[&gpuDraw,frame=static_cast<u32>(frameCount_)](math::v2& jitter) {
+                        return gpuDraw.GetLastRasterJitterNDC(frame,jitter);
+                    });
             fusionOut = fusion_module_->AddPasses(graph, fusionIn);
             if (deferred_samples_ != handles::INVALID_RESOURCE && std::getenv("PRIMAL_F350_GI_BINDINGS")) {
                 struct GISamples { RGResourceHandle textures[5]; };
@@ -9081,8 +9125,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 
         graph.Compile();
         if (world_lights_enabled_)
-            cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::FragmentShader | PipelineStage::ComputeShader,
-                               AccessFlag::HostWrite, AccessFlag::ShaderRead);
+            cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader,
+                               AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
         graph.Execute(cmd);
         ReportGraphPassTimes(graph);
         stats_.passExecutionTimes = graph.GetPassExecutionTimes();
@@ -9243,6 +9287,7 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
                                      SyncHandle signalFence) {
     if(environment_visibility_module_)environment_visibility_module_->ResetPairReceipt();
     if (gi_gather_module_) { gi_gather_module_->ResetCrossRayPairReceipt(); gi_gather_module_->ResetInstancePayloadReceipt(); gi_gather_module_->ResetEqualBoxReceipt(); gi_gather_module_->ResetGeometryCompactTraversalUsed(); gi_gather_module_->ResetGeometryUpperBVHUsed(); gi_gather_module_->ResetGeometryQueryKernelUsed(); gi_gather_module_->ResetGeometryBoundsFirstUsed(); }
+    if (product_world_gi_) SyncEntitiesToRenderScene(scene);
     OnSceneChanged(scene, current_scene_ == nullptr);
     current_scene_ = &scene;
     frame_view_ = &view;  // consumed by the optional GeometryDebug overlay
@@ -9333,8 +9378,8 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
     }
 
     if (world_lights_enabled_)
-        cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::FragmentShader | PipelineStage::ComputeShader,
-                           AccessFlag::HostWrite, AccessFlag::ShaderRead);
+        cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader,
+                           AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
     renderGraph_->Execute(cmd);
 
     auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();

@@ -675,6 +675,9 @@ LUMEN_GLSL_ENTRIES=( "ssao_trace" "ssao_filter" "ddgi_gi_gather" "fusion_indirec
 LUMEN_GLSL_STAGES=("comp" "comp" "comp" "frag" "frag" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp")
 # Keep the parallel name/entry/stage arrays in lockstep. SurfaceCacheShadow
 # and FroxelReproject are ordinary entries in the base arrays above.
+LUMEN_GLSL_NAMES+=( "Lumen/WorldBounceReference" )
+LUMEN_GLSL_ENTRIES+=( "main" )
+LUMEN_GLSL_STAGES+=( "comp" )
 LUMEN_GLSL_NAMES+=( "Lumen/SCSurfaceLookupTest" )
 LUMEN_GLSL_ENTRIES+=( "sc_surface_lookup_test" )
 LUMEN_GLSL_STAGES+=( "comp" )

@@ -1,0 +1,39 @@
+#pragma once
+
+#include "Graphics/Lumen/GICacheView.h"
+#include "Graphics/Scene/WorldLightBinding.h"
+#include "Graphics/RHI/Core/RHIDevice.h"
+#include <functional>
+
+namespace primal::graphics {
+namespace rendergraph { class RenderGraph; }
+struct FusionInputs;
+
+// Deterministic first-bounce irradiance for evaluating the probe approximation.
+// A single workgroup integrates a receiver on a coarse raster grid.
+class WorldBounceReference {
+public:
+    bool Initialize(rhi::RHIDeviceBase& device, rhi::ShaderHandle shader, u32 width, u32 height);
+    void Shutdown(rhi::RHIDeviceBase& device);
+    bool IsEnabled() const { return pipeline_ != rhi::handles::INVALID_PIPELINE; }
+    void AddPass(rendergraph::RenderGraph& graph, FusionInputs& fusion,
+                 const WorldLightBinding& lights, const lumen::SurfaceCacheView& cache,
+                 rhi::ResourceHandle normalAtlas, rhi::ResourceHandle depth, rhi::ResourceHandle normal,
+                 rendergraph::RGResourceHandle depthRG, rendergraph::RGResourceHandle normalRG,
+                 rendergraph::RGResourceHandle cacheRG,
+                 const std::function<bool(math::v2&)>& jitterProvider);
+private:
+    struct Slot {
+        rhi::ResourceHandle texture{rhi::handles::INVALID_RESOURCE};
+        rhi::ResourceHandle uniform{rhi::handles::INVALID_RESOURCE};
+        rhi::DescriptorSetHandle set{rhi::handles::INVALID_DESCRIPTOR_SET};
+    };
+    rhi::RHIDeviceBase* device_{};
+    rhi::DescriptorSetLayoutHandle set_layout_{rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT};
+    rhi::PipelineLayoutHandle layout_{rhi::handles::INVALID_PIPELINE_LAYOUT};
+    rhi::PipelineHandle pipeline_{rhi::handles::INVALID_PIPELINE};
+    rhi::ShaderHandle shader_{rhi::handles::INVALID_SHADER};
+    rhi::TextureDesc output_desc_{};
+    Slot slots_[3]{};
+};
+}

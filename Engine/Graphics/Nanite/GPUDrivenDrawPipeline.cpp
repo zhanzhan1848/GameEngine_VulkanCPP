@@ -1409,8 +1409,10 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
     const char* fragmentName = tangentFrame
         ? (useAlbedoMips ? "GPUDrivenDrawTangentFrameAlbedoMips.frag" : "GPUDrivenDrawTangentFrame")
         : (useAlbedoMips ? "GPUDrivenDrawAlbedoMips.frag" : "GPUDrivenDraw");
+    if (visibility_config_.player_world_materials) fragmentName = "GPUDrivenDrawWorld.frag";
     std::vector<u8> gpuDrawFragmentShaderCode = LoadShaderBytecode(fragmentName, "gpu_driven_fragment_shader", device_);
-    if (tangentFrame && (gpuDrawVertexShaderCode.empty() || gpuDrawFragmentShaderCode.empty())) {
+    if ((tangentFrame || visibility_config_.player_world_materials) &&
+        (gpuDrawVertexShaderCode.empty() || gpuDrawFragmentShaderCode.empty())) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[VK_TANGENT_FRAME] required shader missing" << std::endl;
         return false;
     }
@@ -1605,7 +1607,7 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to load GPU Draw shaders" << std::endl;
     }
 
-    if (tangentFrame && draw_pipeline_ == rhi::handles::INVALID_PIPELINE) {
+    if ((tangentFrame || visibility_config_.player_world_materials) && draw_pipeline_ == rhi::handles::INVALID_PIPELINE) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[VK_TANGENT_FRAME] pipeline creation failed" << std::endl;
         return false;
     }

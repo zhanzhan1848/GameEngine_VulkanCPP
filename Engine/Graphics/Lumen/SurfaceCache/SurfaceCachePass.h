@@ -176,6 +176,11 @@ public:
     void SetPageBudget(u32 pages) { config_.surface_cache_capture_budget = pages; }
     // GI 能量所有权修复 Phase 5a: 灯光修改事件 → 下帧 tile validity 清零。
     void RequestTileValidityReset() { tile_validity_reset_pending_ = true; boundary_radiance_cache_.Clear(); }
+    void RequestWorldLightRefresh() {
+        RequestTileValidityReset();
+        lighting_atlas_seed_mask_ = 0;
+        world_indirect_seed_mask_ = 0;
+    }
     rhi::ResourceHandle GetCardDataBuffer() const {
         return card_generator_.GetCardDataBuffer();
     }
@@ -275,10 +280,13 @@ public:
         return normal_owners_;
     }
     bool WantsGeometryFirstHit() const { return geometry_first_requested_; }
-    bool SetGeometryScene(std::span<const ray_geometry::InstanceInput> instances);
+    bool SetGeometryScene(std::span<const ray_geometry::InstanceInput> instances, bool persist = true);
     void InvalidateGeometryScene() { hybrid_certified_=false;hybrid_field_.clear();for(auto& b:hybrid_bindings_)b={}; geometry_scene_={}; geometry_equal_box_.reset(); geometry_compact_={}; geometry_upper_nodes_.clear(); geometry_upper_stats_={}; geometry_source_digest_=0; ++geometry_epoch_; RequestTileValidityReset(); }
 
     bool IsInitialized() const { return initialized_; }
+    bool HasWorldLightPipeline() const {
+        return initialized_ && world_lights_ && light_eval_pipeline_ != rhi::handles::INVALID_PIPELINE;
+    }
 
     CardGenerator& GetCardGenerator() { return card_generator_; }
     const CardGenerator& GetCardGenerator() const { return card_generator_; }
@@ -593,6 +601,7 @@ private:
     u32 atlas_size_ = 0;
     u32 page_size_ = 0;
     u32 light_eval_rr_cursor_ = 0;   // T1.4: round-robin card cursor for page-budget LightEval
+    u32 world_indirect_seed_mask_ = 0;
     u32 lighting_atlas_seed_mask_ = 0; // one bit per triple-buffered lighting slot
     GITemporalStrategy temporal_strategy_ = GITemporalStrategy::EMA;   // X2/A3 枚举存储（暂不改变行为）
 

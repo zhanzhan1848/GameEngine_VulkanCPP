@@ -36,6 +36,7 @@ struct VisibilityBufferConfig {
     rhi::DataFormat format{ rhi::DataFormat::R32_UInt };
     bool enable_depth{ true };
     bool enable_conservative_rasterization{ false };
+    bool player_world_materials{ false };
 };
 
 // T4.6.5 part 39: Stage2/Stage3 mutual exclusion. Determines which raster

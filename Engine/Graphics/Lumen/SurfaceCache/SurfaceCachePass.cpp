@@ -579,6 +579,7 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     page_size_ = config.surface_cache_page_size;
     light_eval_rr_cursor_ = 0;
     lighting_atlas_seed_mask_ = 0;
+    world_indirect_seed_mask_ = 0;
     instance_emissive_cpu_.fill(math::v4{});
     atlas_seeded_ = false;
     surface_seed_epoch_ = static_composite_epoch_ = page_clear_epoch_ = 0xFFFFFFFFu;
@@ -1201,7 +1202,7 @@ void SurfaceCachePass::CreateConstantBuffers() {
 // [SC per-mesh 计划 P4] 射线 lookup 分类统计缓冲（host-visible，原子累加；
 // 15×u32——布局见 SurfaceCacheIndirectResolve.comp binding 17 注释）。
 // PRIMAL_SC_RAY_LOOKUP_STATS=1 时定期读回。
-bool SurfaceCachePass::SetGeometryScene(std::span<const ray_geometry::InstanceInput> instances)
+bool SurfaceCachePass::SetGeometryScene(std::span<const ray_geometry::InstanceInput> instances, bool persist)
 {
     ++geometry_epoch_;
     hybrid_certified_=false;hybrid_field_.clear();for(auto& b:hybrid_bindings_)b={};
@@ -1213,8 +1214,12 @@ bool SurfaceCachePass::SetGeometryScene(std::span<const ray_geometry::InstanceIn
             PRIMAL_LOG_STREAM(Error,"Render") << "[SC_GEOMETRY_FIRST] BVH/SC geometry identity mismatch instance=" << instance.instance_id;
         }
     bool loaded=false,persisted=false;
-    const bool ok=identityValid && ray_geometry::LoadOrBuildSceneBVH(instances,
-        ray_geometry::GeometryCacheDirectory(),geometry_scene_,&loaded,&persisted);
+    // Moving blockers reuse the meshes' resident BLAS. Persisting a complete
+    // scene BVH at each distinct door pose would grow the disk cache per frame.
+    const bool ok = identityValid && (persist
+        ? ray_geometry::LoadOrBuildSceneBVH(instances, ray_geometry::GeometryCacheDirectory(),
+                                            geometry_scene_, &loaded, &persisted)
+        : geometry_scene_.Build(instances));
     geometry_source_digest_=ok?ray_geometry::SceneSourceDigest(instances):0;
     if(!ok)geometry_scene_={};
     else {
@@ -3237,8 +3242,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     // 暖启动窗口内 tile 求解器冻结（确定性相位 1——atlas 纯
                     // 直射收敛，无任何回路运行）；窗口后统一启动。
                     params.radiosity_gate[0] =
-                        scIndirectEnabled(device_) &&
-                        frame_data.gi_frame >= scWarmupFrames() ? 1u : 0u;
+                        scIndirectEnabled(device_) && frame_data.gi_frame >= scWarmupFrames() &&
+                        (!world_lights_ || (world_indirect_seed_mask_ & (1u << outIdx))) ? 1u : 0u;
                     // C3.5 slice 2: tile-radiosity tile size for the LightEval
                     // consumption read (0 = shader-side legacy 16).
                     params.radiosity_gate[2] = [] {
@@ -4683,7 +4688,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                       << "[SC_P4] indirect block: on=" << scIndirectOn
                       << " gi_frame=" << frame_data.gi_frame
                       << " warmup=" << scWarmupFrames() << std::endl; } }
-                if (scIndirectOn && frame_data.gi_frame >= scWarmupFrames())
+                const bool feedbackCurrent = !world_lights_ || (lighting_atlas_seed_mask_ & (1u << feedbackIdx));
+                if (scIndirectOn && feedbackCurrent && frame_data.gi_frame >= scWarmupFrames())
                 // trace: per-tile cosine ray fan → SDF march → ray_hits.
                 // resolve: aggregate ray_hits and expand into full-atlas indirect_out.
                 // Consumers (LightEval tile probe) land in the next slice.
@@ -5300,6 +5306,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         const DescriptorSetHandle rsets[] = { indirect_resolve_set_[frameIdx] };
                         cmd->BindDescriptorSets(PipelineBindPoint::Compute, indirect_resolve_layout_, 0, 1, rsets, 0, nullptr);
                         DispatchScNativeLabel(device_,cmd,"SC.main.resolve.base",kTilesEff,kTilesEff,1);
+                        if (world_lights_ && kTilesEff) world_indirect_seed_mask_ |= 1u << outIdx;
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.IndirectResolve", "tile-radiance", indirect_tile_tex_[outIdx], false);
                         }
                         if(boundaryProofNow && BoundaryProof().radio_traced && isVk && geometry_first_requested_){
@@ -5351,6 +5358,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             cmd->BindComputePipeline(indirect_resolve_pipeline_);
                             cmd->BindDescriptorSets(PipelineBindPoint::Compute,indirect_resolve_layout_,0,1,&indirect_resolve_set_[frameIdx],0,nullptr);
                             if(ready)BoundaryTimestamp(cmd,10);DispatchScNativeLabel(device_,cmd,"SC.main.resolve.consumer",kTilesEff,kTilesEff,1);if(ready)BoundaryTimestamp(cmd,11);
+                            if (world_lights_ && kTilesEff) world_indirect_seed_mask_ |= 1u << outIdx;
                             p.consumer_recorded=ready;
                             if(ready)PRIMAL_LOG_STREAM(Info,"Render")<<"[SC_BOUNDARY_CONSUMER] main resolve frame="<<current_frame_index<<" slot="<<frameIdx
                                 <<" completion="<<p.completion_serial<<" readback="<<p.readback_requested<<" reused="<<p.reused

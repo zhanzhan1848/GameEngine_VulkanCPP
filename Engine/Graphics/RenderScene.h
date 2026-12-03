@@ -85,6 +85,18 @@ public:
      */
     void UpdateProxy(id::id_type entityId, const RenderProxy& proxy);
 
+    // Monotonic identity for the instance geometry consumed by world-space
+    // lighting. Re-publishing an unchanged proxy leaves the revision intact.
+    u64 GeometryRevision() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return geometry_revision_;
+    }
+    std::vector<RenderProxy> CopyProxies() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (proxies_.empty()) return {};
+        return {proxies_.data(), proxies_.data() + proxies_.size()};
+    }
+
     // --- Light Management ---
 
     /**
@@ -193,6 +205,7 @@ public:
 
 private:
     utl::vector<RenderProxy> proxies_;      ///< Store all RenderProxies linearly
+    u64 geometry_revision_{};
     utl::vector<RenderLight> lights_;       ///< Store all RenderLights linearly
     utl::vector<RenderReflectionPlane> reflectionPlanes_;
     utl::vector<StreamingMeshRecord> streaming_meshes_;

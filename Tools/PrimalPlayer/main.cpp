@@ -136,7 +136,8 @@ void PlayerVulkanSurfaceClose();
 #endif
 std::uint64_t GetEngineDeviceHandle();
 void          SetPipelineViewportSize(std::uint32_t width, std::uint32_t height);
-std::uint64_t CreateStandardRenderPipeline(std::uint64_t device_handle);
+std::uint32_t CreateStandardRenderPipeline(std::uint64_t device_handle);
+std::uint32_t CreateVulkanWorldGIPipeline(std::uint64_t device_handle);
 void          DestroyStandardRenderPipeline();
 void          PipelineSetEditorMode(std::uint32_t enabled);
 void          PipelineApplyModePreset(std::uint32_t mode);
@@ -1959,9 +1960,14 @@ extern "C" int player_main(int argc, char** argv)
         constexpr auto host = "linux";
         constexpr auto window = "false", audio = "false";
 #endif
+#ifdef PRIMAL_PLAYER_WITH_VULKAN
+        constexpr auto world_gi_built = "true";
+#else
+        constexpr auto world_gi_built = "false";
+#endif
         std::printf("{\"host\":\"%s\",\"window\":%s,\"focusPause\":%s,\"contentMenu\":%s,"
-                    "\"audioPlayback\":%s,\"headlessSimulation\":true,\"deviceRecreation\":false}\n",
-                    host, window, window, window, audio);
+                    "\"audioPlayback\":%s,\"headlessSimulation\":true,\"deviceRecreation\":false,\"vulkanWorldGIBuilt\":%s}\n",
+                    host, window, window, window, audio, world_gi_built);
         return 0;
     }
     std::string scene_path, world_path, save_directory, load_slot;
@@ -1971,6 +1977,8 @@ extern "C" int player_main(int argc, char** argv)
     std::optional<float> fluid_view_elevation;
     std::filesystem::path fluid_rates_file;
     bool mode_selected = false;
+    bool world_gi = false;
+    bool backend_selected = false;
     std::uint32_t width = 1280, height = 720;
 #if defined(PRIMAL_PLAYER_WINDOW)
     std::uint32_t platform = kPlatformMetal;
@@ -1999,7 +2007,7 @@ extern "C" int player_main(int argc, char** argv)
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view option_name(argv[i]);
-        if (option_name == "--backend" || option_name == "--debug" || option_name == "--dryrun" ||
+        if (option_name == "--world-gi" || option_name == "--backend" || option_name == "--debug" || option_name == "--dryrun" ||
             option_name == "--render-hz" || option_name == "--clock-trace" || option_name == "--fixed" ||
             option_name == "--input-bindings" || option_name == "--mode" || option_name == "--editor-mode" ||
             option_name == "--offscreen" || option_name == "--width" || option_name == "--height" ||
@@ -2017,7 +2025,9 @@ extern "C" int player_main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--height") == 0 && next()) height = static_cast<std::uint32_t>(std::atoi(argv[i]));
         else if (std::strcmp(argv[i], "--headless") == 0) headless = true;
         else if (std::strcmp(argv[i], "--offscreen") == 0) offscreen = true;
+        else if (std::strcmp(argv[i], "--world-gi") == 0) world_gi = true;
         else if (std::strcmp(argv[i], "--backend") == 0) {
+            backend_selected = true;
             const char* name = next();
             if (name && std::strcmp(name, "vulkan") == 0) platform = kPlatformVulkan;
             else if (name && std::strcmp(name, "metal") == 0) platform = kPlatformMetal;
@@ -2083,7 +2093,7 @@ extern "C" int player_main(int argc, char** argv)
         }
         else {
             std::fprintf(stderr, "[player] unknown arg: %s\n", argv[i]);
-            std::fprintf(stderr, "usage: PrimalPlayer --scene <pkg> [--fluid-case <file>] [--width W] [--height H] [--backend metal|vulkan] [--offscreen] [--fixed] [--debug] [--mode 0..3] [--editor-mode 0|1]\n");
+            std::fprintf(stderr, "usage: PrimalPlayer --scene <pkg> [--fluid-case <file>] [--width W] [--height H] [--backend metal|vulkan] [--world-gi] [--offscreen] [--fixed] [--debug] [--mode 0..3] [--editor-mode 0|1]\n");
             std::fprintf(stderr, "                   [--record <dir>] [--record-frames N] [--record-every N] [--record-metrics <file.csv>]\n");
             std::fprintf(stderr, "                   [--dryrun N] [--trace-out <file.csv>]\n");
             std::fprintf(stderr, "                   [--render-hz H] [--logic-steps N] [--clock-trace <file.csv>] [--fluid-trace <file.csv>]\n");
@@ -2094,6 +2104,15 @@ extern "C" int player_main(int argc, char** argv)
             std::fprintf(stderr, "       PrimalPlayer --capabilities\n");
             return 2;
         }
+    }
+    if (world_gi) {
+        if ((backend_selected && platform != kPlatformVulkan) || editor_mode != 0 ||
+            (mode_selected && render_mode != 3) || !fluid_case_path.empty()) {
+            std::fprintf(stderr, "[player] --world-gi requires a Vulkan scene, runtime pipeline and mode 3\n");
+            return 2;
+        }
+        platform = kPlatformVulkan;
+        render_mode = 3;
     }
     if (headless && (!logic_limit || (scene_path.empty() && world_path.empty()) || !incompatible_headless_option.empty())) {
         std::fprintf(stderr, "[player] --headless requires --scene and positive --logic-steps");
@@ -2283,10 +2302,11 @@ extern "C" int player_main(int argc, char** argv)
 
         SetPipelineViewportSize(width, height);
         const std::uint64_t device = GetEngineDeviceHandle();
-        if (device == 0 || CreateStandardRenderPipeline(device) == 0) {
+        if (device == 0 || !(world_gi ? CreateVulkanWorldGIPipeline(device) : CreateStandardRenderPipeline(device))) {
             std::fprintf(stderr, "[player] CreateStandardRenderPipeline failed\n");
             return 3;
         }
+        if (world_gi) std::fprintf(stderr, "[player] world GI ready: Vulkan deferred, surface cache, software BVH and DDGI\n");
         PipelineSetEditorMode(editor_mode); // 0=runtime；1=编辑器路径（诊断对照用）
 #if defined(PRIMAL_SCAN_LIDAR)
         PipelineApplyModePreset(0); // Lightweight preview until scan finalization.

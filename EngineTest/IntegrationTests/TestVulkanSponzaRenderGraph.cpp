@@ -279,7 +279,7 @@ static bool LoadFixtureLights(const char* path, RenderScene& scene) {
     std::ifstream input(path);
     std::string line;
     if (!std::getline(input, line) || line != "world-lights-v1") return false;
-    std::vector<RenderLight> lights;
+    primal::utl::vector<RenderLight> lights;
     while (std::getline(input, line)) {
         std::istringstream row(line);
         RenderLight light;
@@ -299,8 +299,9 @@ static bool LoadFixtureLights(const char* path, RenderScene& scene) {
         lights.push_back(light);
     }
     if (!input.eof()) return false;
-    for (const auto& light : lights) scene.AddLight(light);
-    PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightFixture] loaded lights=" << lights.size()
+    const auto count = lights.size();
+    scene.SwapLights(lights);
+    PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightFixture] loaded lights=" << count
                                       << " file=" << path;
     return true;
 }
@@ -3427,8 +3428,45 @@ void TestVulkanSponzaRenderGraph::Run() {
                 << " scope=all_ddgi_volumes actual_scene_switch=0" << std::endl;
         }
     }
-    lumencompare::Begin(frameCount_ >= comparisonPrepViews
-        ? static_cast<u32>(frameCount_ - comparisonPrepViews + 1) : 0u);
+    const u32 comparisonFrame = frameCount_ >= comparisonPrepViews
+        ? static_cast<u32>(frameCount_ - comparisonPrepViews + 1) : 0u;
+    if (const char* step = std::getenv("PRIMAL_TEST_STEP_FRAME")) {
+        const char* restore = std::getenv("PRIMAL_TEST_STEP_RETURN_FRAME");
+        const bool stepping = comparisonFrame == std::strtoul(step, nullptr, 10);
+        const bool restoring = restore && comparisonFrame == std::strtoul(restore, nullptr, 10);
+        if (stepping || restoring) {
+            if (!std::getenv("PRIMAL_TEST_LIGHT_FILE")) std::exit(2);
+            const u64 previousRevision = activeScene.GeometryRevision();
+            if (const char* nextLights = std::getenv("PRIMAL_TEST_STEP_LIGHT_FILE")) {
+                const char* path = restoring ? std::getenv("PRIMAL_TEST_LIGHT_FILE") : nextLights;
+                if (!LoadFixtureLights(path, activeScene)) {
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] invalid step light list " << path;
+                    std::exit(2);
+                }
+            }
+            if (const char* height = std::getenv("PRIMAL_TEST_STEP_DOOR_Y")) {
+                char* end = nullptr;
+                const float y = std::strtof(height, &end);
+                const auto* door = std::find_if(sceneMeshes_.begin(), sceneMeshes_.end(),
+                    [](const SceneDataMeshInfo& info) { return info.name == "door"; });
+                if (end == height || *end || !std::isfinite(y) || door == sceneMeshes_.end()) {
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] expected a cooked door and finite height";
+                    std::exit(2);
+                }
+                auto proxies = activeScene.CopyProxies();
+                auto proxy = std::find_if(proxies.begin(), proxies.end(),
+                    [&](const RenderProxy& p) { return p.entityId == door->meshEntityId; });
+                if (proxy == proxies.end()) std::exit(2);
+                math::set_elem(proxy->transform, 3, 1, restoring ? 0.f : y);
+                proxy->worldAABB = door->mesh->GetLocalAABB().Transform(proxy->transform);
+                activeScene.UpdateProxy(proxy->entityId, *proxy);
+            }
+            PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightFixture] step frame=" << comparisonFrame
+                << " restore=" << restoring << " geometry_before=" << previousRevision
+                << " geometry_after=" << activeScene.GeometryRevision();
+        }
+    }
+    lumencompare::Begin(comparisonFrame);
     if (timingOnly) lumencompare::enabled = false;
     const auto renderStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
     const u64 varianceSubmissionTicket=pipeline_->BeginVarianceFenceFrame(frameIdx,cmdHandle,renderSystem_.GetFrameFence(frameIdx),frameCount_);
