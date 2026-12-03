@@ -64,6 +64,24 @@ std::string ShaderRegistry::ResolveShaderPath(const std::string& relPath) {
         if (std::filesystem::exists(candidate, ec)) return candidate.string();
     }
 
+#if defined(PRIMAL_FLUID_GPU_SHADER_BUILD_ROOT)
+    // Fluid Vulkan compute SPIR-V is generated under this build tree. Resolve
+    // it first so a stale ignored source-tree .spv can never shadow this build.
+    {
+        std::filesystem::path candidate =
+            std::filesystem::path(PRIMAL_FLUID_GPU_SHADER_BUILD_ROOT) / rel;
+        if (std::filesystem::exists(candidate, ec)) return candidate.string();
+    }
+#endif
+
+    // Install rules place generated fluid SPIR-V under share next to the
+    // executable's prefix. Resolve it relatively so --prefix staging and a
+    // moved install tree continue to work without a compiled absolute path.
+    if (const auto executableDir = GetExecutableDir(); !executableDir.empty()) {
+        const auto candidate = (executableDir / "../share/GameEngine_VulkanCPP" / rel).lexically_normal();
+        if (std::filesystem::exists(candidate, ec)) return candidate.string();
+    }
+
     // CWD-relative (and ancestors, so launching from a build subdirectory of
     // the repo still resolves).
     if (auto found = FindFromAnchor(std::filesystem::current_path(ec), rel); !found.empty())

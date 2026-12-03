@@ -462,6 +462,10 @@ set(ALL_SOURCES
 # 创建静态库
 add_library(${PROJECT_NAME} STATIC ${ALL_SOURCES})
 
+# Compile and stage native fluid shader modules for Vulkan builds.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/FluidGpuShaders.cmake")
+primal_add_fluid_gpu_shaders(${PROJECT_NAME})
+
 # 禁用某些可能导致问题的功能
 set_target_properties(${PROJECT_NAME} PROPERTIES
     SKIP_BUILD_RPATH TRUE
@@ -951,8 +955,9 @@ endif()
 set(fluid_reference_sources Fluid/LiquidSolver.cpp Fluid/LiquidSurfaceMesh.cpp
     Fluid/GasSolver.cpp Fluid/SmokeVolume.cpp Fluid/CoupledWaterSphere.cpp
     Fluid/OceanSurface.cpp Fluid/OceanWaveMesh.cpp Fluid/WaterFountain.cpp)
-set(fluid_numeric_sources ${fluid_reference_sources} Fluid/PointCachePlayback.cpp
-    Fluid/FluidSession.cpp Graphics/Fluid/FluidRenderPass.cpp Graphics/Fluid/FluidCompute.cpp Graphics/Fluid/OceanMesh.cpp
+file(GLOB fluid_gpu_sources "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/Fluid/*Gpu.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/Fluid/*Compute.cpp")
+set(fluid_numeric_sources ${fluid_gpu_sources} ${fluid_reference_sources} Fluid/PointCachePlayback.cpp
+    Fluid/FluidSession.cpp Graphics/Fluid/FluidRenderPass.cpp Graphics/Fluid/OceanMesh.cpp
     ParticleFX/interop/GeometryCache.cpp ParticleFX/core/FieldSystem.cpp)
 if(MSVC)
     set_source_files_properties(${fluid_numeric_sources} PROPERTIES COMPILE_OPTIONS "/fp:precise")
@@ -965,10 +970,10 @@ endif()
 if(CMAKE_GENERATOR STREQUAL "Xcode")
     # Xcode keeps per-file flags in the Sources phase, shared by all configurations.
     set_property(TARGET ${PROJECT_NAME} PROPERTY XCODE_ATTRIBUTE_PRIMAL_FLUID_LOOP_OPT "$<$<CONFIG:Debug>:-O2>")
-    set_property(SOURCE ${fluid_reference_sources}
+    set_property(SOURCE ${fluid_reference_sources} ${fluid_gpu_sources}
         APPEND_STRING PROPERTY COMPILE_FLAGS " $(PRIMAL_FLUID_LOOP_OPT)")
 elseif(NOT MSVC)
-    set_property(SOURCE ${fluid_reference_sources} APPEND PROPERTY
+    set_property(SOURCE ${fluid_reference_sources} ${fluid_gpu_sources} APPEND PROPERTY
         COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
 endif()
 

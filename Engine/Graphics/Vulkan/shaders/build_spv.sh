@@ -480,6 +480,18 @@ done
 echo
 echo "==> Nanite hand-written GLSL ===="
 
+# Rebuild the native fluid modules from the same GLSL used by CMake.
+for fluid_shader in FluidComposite GasStep PbfStep PbfLargeStep SmokeVolumeStep OceanSample CoupledSphereStep; do
+    src="$DEST_DIR/Fluid/$fluid_shader.comp"
+    out="$src.spv"
+    if glslangValidator --quiet -V "$src" -o "$out" && spirv-val "$out"; then
+        echo "OK    Fluid/$fluid_shader.comp.spv"
+    else
+        echo "FAIL  Fluid/$fluid_shader.comp"
+        SPV_FAILURES=$((SPV_FAILURES+1))
+    fi
+done
+
 # ClusterBinning (compute, entry cluster_binning_kernel)
 src="$DEST_DIR/Nanite/ClusterBinning.comp"
 if [ -f "$src" ]; then
