@@ -24,7 +24,7 @@ namespace primal::scripting {
 inline u64 lua_self_entity(lua_State* L)
 {
     lua_getglobal(L, "entity_id");
-    const u64 entity = (u64)lua_tonumber(L, -1);
+    const u64 entity = lua_type(L, -1) == LUA_TNUMBER ? (u64)lua_tonumber(L, -1) : u64_invalid_id;
     lua_pop(L, 1);
     return entity;
 }
@@ -33,7 +33,7 @@ inline int lua_game_state_get(lua_State* L)
 {
     const u64 entity = lua_self_entity(L);
     std::string state;
-    if (entity == 0 || !gameplay::runtime::state_get(entity, state)) {
+    if (entity == u64_invalid_id || !gameplay::runtime::state_get(entity, state)) {
         lua_pushnil(L);
         return 1;
     }
@@ -47,7 +47,7 @@ inline int lua_game_state_transition(lua_State* L)
     const u64 entity = lua_self_entity(L);
     std::string detail;
     const gameplay::gp_error err =
-        entity == 0 ? gameplay::gp_error::no_machine
+        entity == u64_invalid_id ? gameplay::gp_error::no_machine
                     : gameplay::runtime::state_transition(entity, to, detail);
     if (err == gameplay::gp_error::ok) {
         lua_pushboolean(L, 1);
@@ -67,7 +67,7 @@ inline int lua_game_task_finish(lua_State* L, bool complete)
     const u64 entity = lua_self_entity(L);
     std::string detail;
     const gameplay::gp_error err =
-        entity == 0 ? gameplay::gp_error::no_machine
+        entity == u64_invalid_id ? gameplay::gp_error::no_machine
                     : gameplay::runtime::task_force(entity, id, complete, detail);
     if (err == gameplay::gp_error::ok) {
         lua_pushboolean(L, 1);

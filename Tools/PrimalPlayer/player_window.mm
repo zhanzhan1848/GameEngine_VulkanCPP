@@ -100,6 +100,65 @@ unsigned KeyCodeBit(NSEvent* event)
 }
 @end
 
+// The menu operates on stable IDs. Labels can change or be translated independently.
+@interface PlayerWorldMenuTarget : NSObject {
+@public
+    PlayerWorldMenuCommand dispatch;
+    void* context;
+}
+- (void)invoke:(NSMenuItem*)sender;
+@end
+@implementation PlayerWorldMenuTarget
+- (void)invoke:(NSMenuItem*)sender {
+    NSArray* args = [sender representedObject];
+    if (dispatch) dispatch(context,[args[0] UTF8String],[args[1] UTF8String]);
+}
+@end
+
+static NSMenuItem* worldMenuItem;
+static PlayerWorldMenuTarget* worldMenuTarget;
+void PlayerWorldMenuClose(void) {
+    if (worldMenuItem.menu) [worldMenuItem.menu removeItem:worldMenuItem];
+    [worldMenuItem release];
+    [worldMenuTarget release];
+    worldMenuItem=nil;
+    worldMenuTarget=nil;
+}
+void PlayerWorldMenuInstall(const char* const* ids,const char* const* names,unsigned count,
+                            PlayerWorldMenuCommand command,void* context) {
+    PlayerWorldMenuClose();
+    NSMenu* bar=NSApp.mainMenu;
+    if (!bar) {
+        bar=[[[NSMenu alloc] init] autorelease];
+        NSMenuItem* app=[bar addItemWithTitle:@"Primal Player" action:nil keyEquivalent:@""];
+        app.submenu=[[[NSMenu alloc] initWithTitle:app.title] autorelease];
+        [app.submenu addItemWithTitle:@"Quit Primal Player" action:@selector(terminate:) keyEquivalent:@"q"];
+        NSApp.mainMenu=bar;
+    }
+    worldMenuTarget=[[PlayerWorldMenuTarget alloc] init];
+    worldMenuTarget->dispatch=command;
+    worldMenuTarget->context=context;
+    worldMenuItem=[[bar addItemWithTitle:@"World" action:nil keyEquivalent:@""] retain];
+    worldMenuItem.submenu=[[[NSMenu alloc] initWithTitle:@"World"] autorelease];
+    auto add=[&](NSString* title,NSString* key,NSString* op,NSString* value) {
+        auto* item=[worldMenuItem.submenu addItemWithTitle:title action:@selector(invoke:) keyEquivalent:key];
+        item.target=worldMenuTarget;
+        item.representedObject=@[op,value];
+    };
+    add(@"Save Game (Quick Slot)",@"s",@"save",@"quick");
+    add(@"Continue (Quick Slot)",@"o",@"load",@"quick");
+    add(@"Recover Previous Quick Save",@"",@"previous",@"quick");
+    add(@"New Game",@"",@"new",@"");
+    [worldMenuItem.submenu addItem:[NSMenuItem separatorItem]];
+    for (unsigned i=0;i<count;++i) {
+        NSString* title=[NSString stringWithUTF8String:names[i]];
+        add(title,@"",@"switch",[NSString stringWithUTF8String:ids[i]]);
+    }
+}
+void PlayerWorldMenuStatus(const char* text) {
+    if (g_window && text) g_window.title=[@"Primal Player — " stringByAppendingString:[NSString stringWithUTF8String:text]];
+}
+
 // 输入视图：吃掉内容区全部键鼠事件（hitTest 返回 self，引擎挂进来的
 // MTKView 只显示不参与命中），累计进全局状态供 PlayerWindowPollInput
 // 快照消费。不做 addLocalMonitorForEventsMatchingMask（无 GUI 会话报
@@ -260,7 +319,7 @@ unsigned PlayerWindowKeysAtTime(int64_t boundary_ns)
 }
 
 // audio S1 的停止入口在文件尾部定义（AVFoundation 段），此处前置声明。
-static void PlayerAudioStopAll(void);
+void PlayerAudioStopAll(void);
 
 void PlayerWindowDestroy(void)
 {
@@ -344,12 +403,25 @@ int PlayerAudioPlaySpatial(const char* path, float volume, float pan, int loop)
     }
 }
 
+void PlayerAudioStopVoice(int index)
+{
+    if (index < 0 || index >= (int)g_audio_voices.count) return;
+    id voice = g_audio_voices[index];
+    if (voice == [NSNull null]) return;
+    [voice stop];
+    [g_paused_voices removeObject:voice];
+    [g_audio_players removeObject:voice];
+    g_audio_voices[index] = [NSNull null];
+    while (g_audio_voices.lastObject == [NSNull null]) [g_audio_voices removeLastObject];
+}
+
 int PlayerAudioVoiceCount(void) { return g_audio_voices ? (int)g_audio_voices.count : 0; }
 
 void PlayerAudioUpdateVoice(int index, float volume, float pan)
 {
     if (!g_audio_voices || index < 0 || index >= (int)g_audio_voices.count) return;
     AVAudioPlayer* p = g_audio_voices[index];
+    if ((id)p == [NSNull null]) return;
     p.volume = volume < 0.f ? 0.f : (volume > 1.f ? 1.f : volume);
     p.pan = pan < -1.f ? -1.f : (pan > 1.f ? 1.f : pan);
 }
@@ -387,7 +459,7 @@ int PlayerAudioPlayFile(const char* path, float volume, int loop)
     }
 }
 
-static void PlayerAudioStopAll(void)
+void PlayerAudioStopAll(void)
 {
     @autoreleasepool {
         for (AVAudioPlayer* p in g_audio_players) [p stop];

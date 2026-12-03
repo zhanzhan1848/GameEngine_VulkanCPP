@@ -136,7 +136,8 @@ public static class AssetRegistry
             // written to disk before the registry moves on so a crash
             // between this point and the next SQLite write cannot
             // leave the asset GUID dangling.
-            var fresh = Guid.NewGuid();
+            var prefab = info.Type == AssetType.Prefab ? Prefabs.PrefabSerializer.Read(fullPath) : null;
+            var fresh = prefab?.Guid.Value ?? Guid.NewGuid();
             var written = false;
             if (File.Exists(fullPath))
             {

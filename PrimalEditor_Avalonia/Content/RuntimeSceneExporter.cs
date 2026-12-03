@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -23,7 +24,7 @@ namespace PrimalEditor_Avalonia.Content;
 ///   mesh "<cooked .mesh path>"
 ///   builtin <sphere|box|plane|capsule>        (内置几何——player 用 ProceduralMeshCreate 现场生成)
 ///   tex <slot> "<cooked .texture path>"     (slot 0=albedo 1=normal 2=orm)
-///   light type intensity r g b range umbra_deg penumbra_deg enabled
+///   light type intensity r g b range inner_half_rad outer_half_rad enabled v2_rad_half cast_shadow photometric
 ///   camera projection fov_deg near far is_main
 ///   end
 ///
@@ -102,10 +103,23 @@ public static class RuntimeSceneExporter
             ctx = new ExportContext(portable: false, assetsDir: null);
         }
 
+        return WriteScene(scene, projectDir, path, ctx, sequence);
+    }
+
+    internal static void ExportWorldMember(Scene scene, string projectDir, string path,
+        IReadOnlyDictionary<Guid, Guid> entityOwners, Sequence.SequenceDocument? sequence, bool isTemplate = false)
+    {
+        var assets = Path.Combine(Path.GetDirectoryName(path)!, PortableAssetsDirName);
+        WriteScene(scene, projectDir, path, new ExportContext(true, assets, entityOwners), sequence, isTemplate);
+    }
+
+    private static string WriteScene(Scene scene, string projectDir, string path, ExportContext ctx,
+        Sequence.SequenceDocument? sequence, bool isTemplate = false)
+    {
         var sb = ctx.Sb;
         sb.AppendLine(FormatHeader);
         var budgetFile = Path.Combine(projectDir, "Settings", "VisualBudget.json");
-        if (File.Exists(budgetFile))
+        if (!isTemplate && File.Exists(budgetFile))
         {
             using var config = System.Text.Json.JsonDocument.Parse(File.ReadAllText(budgetFile));
             var budget = config.RootElement;
@@ -119,7 +133,7 @@ public static class RuntimeSceneExporter
         }
         sb.AppendLine($"scene \"{scene.Name.Replace("\"", "'")}\"");
         var catalog = Path.Combine(projectDir, "Content", "Localization", "player-ui.json");
-        if (File.Exists(catalog))
+        if (!isTemplate && File.Exists(catalog))
             sb.AppendLine($"player_ui \"{ToPackagePath(ctx, Path.GetFullPath(catalog), scene.Name)}\"");
         AppendEnvironment(sb, scene);
 
@@ -129,7 +143,15 @@ public static class RuntimeSceneExporter
         foreach (var entity in sceneEntities)
         {
             sb.AppendLine("entity");
-            if (hasTransformEdges) sb.AppendLine($"identity {entity.EntityGuid.Value:D}");
+            if (hasTransformEdges || ctx.EntityOwners != null)
+                sb.AppendLine($"identity {entity.EntityGuid.Value:D}");
+            if (ctx.EntityOwners != null && entity.GetComponent<CrossSceneReferenceComponent>() is { } reference)
+            {
+                var target = reference.Target.Value;
+                if (!ctx.EntityOwners.TryGetValue(target, out var owner))
+                    throw new InvalidDataException($"Scene '{scene.Name}', entity '{entity.Name}' references missing entity {target:D}");
+                sb.AppendLine($"cross_ref {owner:D} {target:D}");
+            }
             if (entity.InheritParentTransform && entity.Parent is { } parent)
                 sb.AppendLine($"transform_parent {parent.EntityGuid.Value:D}");
             sb.AppendLine($"name \"{entity.Name.Replace("\"", "'")}\"");
@@ -153,17 +175,16 @@ public static class RuntimeSceneExporter
                 if (System.IO.File.Exists(pfxPath))
                     sb.AppendLine($"pfx \"{ToPackagePath(ctx, pfxPath, entity.Name)}\"");
                 else
-                    PrimalEditor_Avalonia.Common.Logger.Warning(
+                    ctx.MissingResource(
                         $"[Run] pfx asset missing, entity '{entity.Name}' skipped ({pfxComponent.AssetPath})");
             }
             foreach (var light in entity.Components.OfType<LightComponent>())
             {
-                // type/intensity/rgb/range/umbra/penumbra/enabled — the same
-                // field order AddEntityLight takes; angles stay degrees, the
-                // player converts. (uint)LightType mirrors the synchronizer.
+                // The numeric prefix also replays on older players, which consume the first nine fields.
                 sb.AppendLine(
                     $"light {(uint)light.LightType} {Fmt(light.Intensity)} {Fmt(light.ColorR)} {Fmt(light.ColorG)} {Fmt(light.ColorB)} " +
-                    $"{Fmt(light.Range)} {Fmt(light.UmbraAngle)} {Fmt(light.PenumbraAngle)} {(light.IsEnabled ? 1 : 0)}");
+                    $"{Fmt(light.Range)} {Fmt(light.UmbraAngle)} {Fmt(light.PenumbraAngle)} {(light.IsEnabled ? 1 : 0)} " +
+                    $"v2_rad_half {(light.CastShadow ? 1 : 0)} {(light.Photometric ? 1 : 0)}");
             }
             foreach (var camera in entity.Components.OfType<CameraComponent>())
             {
@@ -179,7 +200,9 @@ public static class RuntimeSceneExporter
         if (sequence != null)
         {
             var (lines, skipped) = Sequence.SequenceRows.Build(sequence, guid =>
-                scene?.Entities.FirstOrDefault(e => e.EntityGuid.Value == guid)?.Name);
+                sceneEntities.FirstOrDefault(e => e.EntityGuid.Value == guid) is { } target
+                    ? ctx.EntityOwners == null ? target.Name : $"@{guid:D}"
+                    : null);
             foreach (var line in lines) sb.AppendLine(line);
             foreach (var sk in skipped)
                 PrimalEditor_Avalonia.Common.Logger.Warning($"[Run] sequence track skipped (target not in scene): {sk}");
@@ -187,7 +210,7 @@ public static class RuntimeSceneExporter
 
         File.WriteAllText(path, sb.ToString());
         PrimalEditor_Avalonia.Common.Logger.Info(
-            $"[Run] runtime scene exported: {path}{(portable ? $"（portable，{ctx.CopiedFiles.Count} 个资产复制进 {ctx.AssetsDir}）" : "")}");
+            $"[Run] runtime scene exported: {path}{(ctx.Portable ? $"（portable，{ctx.CopiedFiles.Count} 个资产复制进 {ctx.AssetsDir}）" : "")}");
         return path;
     }
 
@@ -202,7 +225,7 @@ public static class RuntimeSceneExporter
             {
                 Directory.CreateDirectory(ctx.AssetsDir!);
                 var fileName = SanitizeFileName(Path.GetFileName(absolutePath));
-                var target = Path.Combine(ctx.AssetsDir, fileName);
+                var target = Path.Combine(ctx.AssetsDir!, fileName);
                 // 同名不同源：追加全路径短哈希，副本互不覆盖（原件永不改写）。
                 if (File.Exists(target))
                 {
@@ -214,7 +237,7 @@ public static class RuntimeSceneExporter
                             System.Text.Encoding.UTF8.GetBytes(absolutePath)))[..6];
                         var stem = Path.GetFileNameWithoutExtension(fileName);
                         fileName = $"{stem}_{hash}{Path.GetExtension(fileName)}";
-                        target = Path.Combine(ctx.AssetsDir, fileName);
+                        target = Path.Combine(ctx.AssetsDir!, fileName);
                     }
                 }
                 File.Copy(absolutePath, target, overwrite: true);
@@ -239,6 +262,7 @@ public static class RuntimeSceneExporter
     {
         foreach (var c in System.IO.Path.GetInvalidFileNameChars())
             name = name.Replace(c, '_');
+        name = name.Replace('"', '_').Replace('\\', '_').Replace('\r', '_').Replace('\n', '_');
         return string.IsNullOrEmpty(name) ? "asset" : name;
     }
 
@@ -293,7 +317,7 @@ public static class RuntimeSceneExporter
         var info = AssetRegistry.GetByGuid(mesh.MeshGuid.Value);
         if (info == null || string.IsNullOrEmpty(info.FullPath))
         {
-            PrimalEditor_Avalonia.Common.Logger.Warning(
+            ctx.MissingResource(
                 $"[Run] mesh asset not registered, entity '{entity.Name}' (guid={mesh.MeshGuid}) skipped");
             return;
         }
@@ -303,7 +327,7 @@ public static class RuntimeSceneExporter
         var cooked = CookedArtifactResolver.ResolveCookedPath(info);
         if (string.IsNullOrEmpty(cooked))
         {
-            PrimalEditor_Avalonia.Common.Logger.Warning(
+            ctx.MissingResource(
                 $"[Run] cooked mesh not found for entity '{entity.Name}' (source={info.FullPath}) skipped");
             return;
         }
@@ -357,7 +381,7 @@ public static class RuntimeSceneExporter
         var material = AssetRegistry.GetByGuid(mesh.MaterialGuids[0].Value);
         if (material == null || string.IsNullOrEmpty(material.FullPath))
         {
-            PrimalEditor_Avalonia.Common.Logger.Warning(
+            ctx.MissingResource(
                 $"[Run] material asset not registered, entity '{entity.Name}' — textures skipped");
             return;
         }
@@ -392,7 +416,7 @@ public static class RuntimeSceneExporter
         var info = AssetRegistry.GetByGuid(script.ScriptAssetGuid.Value);
         if (info == null || string.IsNullOrEmpty(info.FullPath))
         {
-            PrimalEditor_Avalonia.Common.Logger.Warning(
+            ctx.MissingResource(
                 $"[Run] script asset not registered, entity '{entity.Name}' (guid={script.ScriptAssetGuid}) skipped");
             return;
         }
@@ -421,7 +445,7 @@ public static class RuntimeSceneExporter
         var info = AssetRegistry.GetByGuid(audio.AudioAssetGuid.Value);
         if (info == null || string.IsNullOrEmpty(info.FullPath))
         {
-            PrimalEditor_Avalonia.Common.Logger.Warning(
+            ctx.MissingResource(
                 $"[Run] audio asset not registered, entity '{entity.Name}' (guid={audio.AudioAssetGuid}) skipped");
             return;
         }
@@ -581,21 +605,35 @@ public static class RuntimeSceneExporter
         public readonly string? AssetsDir;
         public readonly System.Collections.Generic.Dictionary<string, string> CopiedFiles = new();
 
-        public ExportContext(bool portable, string? assetsDir)
+        public readonly IReadOnlyDictionary<Guid, Guid>? EntityOwners;
+        public void MissingResource(string message)
         {
+            if (EntityOwners != null) throw new InvalidDataException(message);
+            Common.Logger.Warning(message);
+        }
+
+        public ExportContext(bool portable, string? assetsDir, IReadOnlyDictionary<Guid, Guid>? entityOwners = null)
+        {
+            EntityOwners = entityOwners;
             Portable = portable;
             AssetsDir = assetsDir;
         }
     }
 
-    internal static System.Collections.Generic.IEnumerable<GameEntity> Enumerate(
-        System.Collections.Generic.IEnumerable<GameEntity> roots)
+    internal static IEnumerable<GameEntity> Enumerate(IEnumerable<GameEntity> roots)
     {
-        foreach (var entity in roots)
+        // Some editor paths also list a child as a scene root. Visit each object once,
+        // while preserving distinct objects for duplicate GUID validation during world export.
+        var seen = new HashSet<GameEntity>();
+        IEnumerable<GameEntity> Visit(IEnumerable<GameEntity> nodes)
         {
-            yield return entity;
-            foreach (var child in Enumerate(entity.Children))
-                yield return child;
+            foreach (var node in nodes)
+            {
+                if (!seen.Add(node)) continue;
+                yield return node;
+                foreach (var child in Visit(node.Children)) yield return child;
+            }
         }
+        return Visit(roots);
     }
 }

@@ -1,4 +1,5 @@
 #include "DeferredLightingModule.h"
+#include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Engine/Common/CoreLogStream.h"
 #include "Graphics/Nanite/GPUDrivenDrawPipeline.h"
 #include "Graphics/RHI/Core/RHICommand.h"
@@ -57,6 +58,7 @@ struct DescData {
     DescriptorType type;
     ResourceHandle resource;
     u32 count = 1;
+    u64 range = ~0ull;
 };
 
 static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set, const DescData* params, u32 count) {
@@ -73,7 +75,7 @@ static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set, const Des
         if (params[i].type == DescriptorType::UniformBuffer || params[i].type == DescriptorType::StorageBuffer) {
             bufferInfos[i].buffer = params[i].resource;
             bufferInfos[i].offset = 0;
-            bufferInfos[i].range = ~0ull;
+            bufferInfos[i].range = params[i].range;
             writes[i].bufferInfo = &bufferInfos[i];
         } else if (params[i].type == DescriptorType::SampledImage || params[i].type == DescriptorType::StorageImage) {
             imageInfos[i].imageView = params[i].resource;
@@ -89,7 +91,9 @@ static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set, const Des
 
 bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
                                          ShaderHandle vertex_shader, ShaderHandle pixel_shader,
-                                         u32 render_width, u32 render_height) {
+                                         u32 render_width, u32 render_height, bool world_lights, bool shadow_atlas) {
+    world_lights_ = world_lights;
+    shadow_atlas_ = shadow_atlas;
     device_ = device;
     render_width_ = render_width;
     render_height_ = render_height;
@@ -126,7 +130,22 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
         {18, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr},  // 探针深度 SSBO
         {19, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel, nullptr},  // 探针参数
     };
-    set_layout_ = device->CreateDescriptorSetLayout({20, bindings});
+    std::vector<DescriptorSetLayoutBinding> layoutBindings(std::begin(bindings), std::end(bindings));
+    if (world_lights_) {
+        for (u32 binding = 20; binding < 25; ++binding) {
+            DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr};
+            item.readonly = true;
+            layoutBindings.push_back(item);
+        }
+    }
+    if (shadow_atlas_) {
+        layoutBindings.push_back({25, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+        layoutBindings.push_back({26, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
+        layoutBindings.push_back({27, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+        for (u32 b=28; b<32; ++b)
+            layoutBindings.push_back({b, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
+    }
+    set_layout_ = device->CreateDescriptorSetLayout({static_cast<u32>(layoutBindings.size()), layoutBindings.data()});
     layout_ = device->CreatePipelineLayout({1, &set_layout_});
 
     // sun-audit P2 第二步: 探针参数 UBO（三缓冲）+ 1-float dummy SSBO
@@ -460,7 +479,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
     graph.AddPass<PassData>("DeferredLighting",
         rendergraph::RGPassType::Graphics,
         rendergraph::RGPassCategory::Lighting,
-        [deferredRG, environmentRG, clearSentinel, visRG = inputs.shadow_visibility_rg,
+        [deferredRG, environmentRG, clearSentinel, sunRG = inputs.world_lights.sun_depth_rg, atlasRG = inputs.world_lights.shadow_atlas_rg, visRG = inputs.shadow_visibility_rg,
              transRG = inputs.shadow_translucent_rg,
              shadowMoments = inputs.shadow_moments_rg,
              albedoRG = inputs.gbuffer_albedo_rg,
@@ -475,6 +494,8 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
             if (environmentRG.IsValid())
                 data.environment = builder.Write(environmentRG, ResourceState::RenderTarget);
 
+            if (atlasRG.IsValid()) builder.Read(atlasRG, ResourceState::ShaderResource);
+            for (auto rg : sunRG) if (rg.IsValid()) builder.Read(rg, ResourceState::ShaderResource);
             if (visRG.IsValid())
                 builder.Read(visRG, ResourceState::ShaderResource);
             if (transRG.IsValid())
@@ -525,6 +546,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
         [this, inputs, cbIdx, currentTex](const PassData& data, rendergraph::RenderGraphContext& context) {
             auto cmd = context.cmdBuffer;
 
+            if (world_lights_ && inputs.world_lights.table == handles::INVALID_RESOURCE) return;
             // Upload ViewData
             {
                 math::m4x4 vp = inputs.proj_matrix * inputs.view_matrix;
@@ -607,6 +629,8 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                         // 是否产生过=(A) draw 层死 vs (B) SRV/采样器投递死。
                         if (std::strcmp(debug, "const") == 0) sd->shadowParams.z = 8.0f;
                         if (std::strcmp(debug, "gradient") == 0) sd->shadowParams.z = 9.0f;
+                        if (world_lights_ && std::strcmp(debug, "world_irradiance") == 0)
+                            sd->shadowParams.z = 14.0f;
                     }
                     // sun-audit P2 材质消融（z+10 编码，与 PRIMAL_LIGHTING_DEBUG
                     // 互斥，后写覆盖）：gray_albedo/flat_normal/fixed_roughness。
@@ -711,6 +735,25 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                 {19, DescriptorType::UniformBuffer, probe_param_cb_[cbIdx]},
             };
             UpdateDesc(device_, descriptor_sets_[cbIdx], params, 20);
+            if (world_lights_) {
+                const auto& frame = inputs.world_lights;
+                DescData world[5]{{20, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes}};
+                for (u32 i = 0; i < 4; ++i)
+                    world[1 + i] = {21 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
+                UpdateDesc(device_, descriptor_sets_[cbIdx], world, 5);
+                if (shadow_atlas_) {
+                    DescData atlas[7]{{25, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes},
+                                     {26, DescriptorType::SampledImage, frame.shadow_atlas},
+                                     {27, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes}};
+                    for (u32 c=0; c<4; ++c) atlas[3+c] = {28+c, DescriptorType::SampledImage, frame.sun_depth[c]};
+                    UpdateDesc(device_, descriptor_sets_[cbIdx], atlas, 7);
+                }
+                if (lumencompare::enabled && lumencompare::Selected("Deferred.WorldLights"))
+                    PRIMAL_LOG_STREAM(Info, "Render") << "[Deferred.WorldLights] slot=" << cbIdx
+                        << " table=" << frame.table << " bytes=" << frame.table_bytes
+                        << " set=" << descriptor_sets_[cbIdx] << " pipeline=" << pipeline_;
+
+            }
 
             // 探针参数上传（origin/spacing/counts；句柄无效时 counts=0）
             if (probe_param_cb_[cbIdx] != handles::INVALID_RESOURCE) {

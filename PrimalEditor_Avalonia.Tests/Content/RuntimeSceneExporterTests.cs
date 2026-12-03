@@ -86,6 +86,18 @@ public sealed class RuntimeSceneExporterTests
         Assert.Equal(json, File.ReadAllText(Path.Combine(assets, "player-ui.json")));
     }
 
+    [Fact]
+    public void ExportLight_PreservesRadianPrefixAndExplicitShadowAndUnits()
+    {
+        using var fx = new Fixture();
+        var scene = new Scene("Lights");
+        var entity = new GameEntity("Spot");
+        entity.Components.Add(new LightComponent { LightType = LightType.Spot, UmbraAngle = 0.25f,
+            PenumbraAngle = 0.5f, CastShadow = false, IsEnabled = true });
+        scene.Entities.Add(entity);
+        Assert.Contains("light 2 1 1 1 1 10 0.25 0.5 1 v2_rad_half 0 1", fx.ExportScene(scene));
+    }
+
     private sealed class Fixture : IDisposable
     {
         public string Root { get; }

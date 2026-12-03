@@ -70,7 +70,8 @@ public:
      * @param size 数据大小
      * @return 创建的 Mesh 信息列表
      */
-    utl::vector<SceneDataMeshInfo> LoadRenderItemData(rhi::RHIDeviceBase* device, const void* data, u32 size);
+    utl::vector<SceneDataMeshInfo> LoadRenderItemData(rhi::RHIDeviceBase* device, const void* data, u32 size,
+                                                    bool pipelineBaseLodOnly = false);
 
     /**
      * @brief Parse binary scene data and return content IDs (no GPU resource creation)
@@ -108,7 +109,7 @@ private:
     /// 3-field materials, LOD groups with names, meshlet+SDF per mesh).
     /// Returns empty vector on failure (caller falls back to old format).
     utl::vector<SceneDataMeshInfo> LoadPipelineFormat(
-        rhi::RHIDeviceBase* device, const void* data, u32 size, bool& cardBakeError);
+        rhi::RHIDeviceBase* device, const void* data, u32 size, bool& cardBakeError, bool baseLodOnly);
 };
 
 } // namespace primal::graphics

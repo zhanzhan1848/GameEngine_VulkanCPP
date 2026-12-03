@@ -23,9 +23,9 @@ inline int lua_nav_move_to(lua_State* L)
     const f32 z = (f32)luaL_checknumber(L, 3);
     const f32 speed = lua_gettop(L) >= 4 ? (f32)lua_tonumber(L, 4) : 0.f;
     lua_getglobal(L, "entity_id");
-    const u64 entity = (u64)lua_tonumber(L, -1);
+    const u64 entity = lua_type(L, -1) == LUA_TNUMBER ? (u64)lua_tonumber(L, -1) : u64_invalid_id;
     lua_pop(L, 1);
-    if (entity == 0) {
+    if (entity == u64_invalid_id) {
         lua_pushboolean(L, 0);
         return 1;
     }
@@ -37,20 +37,20 @@ inline int lua_nav_move_to(lua_State* L)
 inline int lua_nav_stop(lua_State* L)
 {
     lua_getglobal(L, "entity_id");
-    const u64 entity = (u64)lua_tonumber(L, -1);
+    const u64 entity = lua_type(L, -1) == LUA_TNUMBER ? (u64)lua_tonumber(L, -1) : u64_invalid_id;
     lua_pop(L, 1);
-    if (entity != 0) navigation::runtime::stop(entity);
+    if (entity != u64_invalid_id) navigation::runtime::stop(entity);
     return 0;
 }
 
 inline int lua_nav_state(lua_State* L)
 {
     lua_getglobal(L, "entity_id");
-    const u64 entity = (u64)lua_tonumber(L, -1);
+    const u64 entity = lua_type(L, -1) == LUA_TNUMBER ? (u64)lua_tonumber(L, -1) : u64_invalid_id;
     lua_pop(L, 1);
     using navigation::move_state;
     using navigation::nav_error;
-    const move_state s = entity != 0 ? navigation::runtime::state_of(entity) : move_state::idle;
+    const move_state s = entity != u64_invalid_id ? navigation::runtime::state_of(entity) : move_state::idle;
     const char* name = "idle";
     switch (s) {
         case move_state::idle:     name = "idle"; break;
@@ -58,7 +58,7 @@ inline int lua_nav_state(lua_State* L)
         case move_state::completed:name = "completed"; break;
         case move_state::cancelled:name = "cancelled"; break;
         case move_state::failed:
-            name = entity != 0
+            name = entity != u64_invalid_id
                 ? navigation::to_string(navigation::runtime::failure_of(entity))
                 : "failed";
             break;

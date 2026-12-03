@@ -333,6 +333,7 @@ public class WorldEditorViewModel : Document, ISceneEntityContext, IDeferredCont
                 _targetGraphicsApiIndex = value;
                 OnPropertyChanged(nameof(TargetGraphicsApiIndex));
                 OnPropertyChanged(nameof(TargetGraphicsApi));
+                OnPropertyChanged(nameof(CanRunWorldGI));
             }
         }
     }
@@ -351,6 +352,7 @@ public class WorldEditorViewModel : Document, ISceneEntityContext, IDeferredCont
         "Player Window",
         "Fixed Resolution",
         "Render Surface",
+        "Project World",
     };
 
     private int _runModeIndex;
@@ -367,12 +369,16 @@ public class WorldEditorViewModel : Document, ISceneEntityContext, IDeferredCont
                 _runModeIndex = clamped;
                 OnPropertyChanged(nameof(RunModeIndex));
                 OnPropertyChanged(nameof(IsFixedResolutionMode));
+                OnPropertyChanged(nameof(CanRunWorldGI));
             }
         }
     }
 
     /// <summary>固定分辨率模式的 W/H 输入框只在该模式下可见（AXAML IsVisible 绑定）。</summary>
     public bool IsFixedResolutionMode => _runModeIndex == 1;
+
+    public bool CanRunWorldGI => TargetGraphicsApi == "Vulkan" && RuntimeLauncher.ResolveMode(RunModeIndex) != RuntimeLauncher.RunMode.RenderSurface;
+    public bool RunWorldGI { get; set; }
 
     private int _runWidth = 1280;
 

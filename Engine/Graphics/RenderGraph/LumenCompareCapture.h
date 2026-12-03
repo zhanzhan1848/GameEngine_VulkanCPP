@@ -8,6 +8,7 @@
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RenderGraph/RHICaptureBridge.h"
 #include <cstdlib>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -22,6 +23,7 @@ struct Item {
     std::string pass, name, status = "pending", file;
     u32 index = 0, version = 0, width = 0, height = 0, depth = 1, bpp = 0, format = 0;
     u64 bytes = 0, physical = 0, sourceOffset = 0;
+    u32 sourceX = 0, sourceY = 0;
     ResourceHandle staging = handles::INVALID_RESOURCE;
 };
 inline std::vector<Item> items;
@@ -83,6 +85,30 @@ inline void AfterPass(RHIDeviceBase& base, RHICommandBuffer* cmd, const RenderGr
         if (!resource) continue;
         Item item;
         item.pass = pass.GetName(); item.name = resource->GetName();
+        // An explicit observer window keeps per-frame response traces small.
+        // Coordinates address the producer's native texture in pixels.
+        u32 roiWidth = 0, roiHeight = 0;
+        const char* rois = std::getenv("LUMEN_COMPARE_TEXTURE_ROIS");
+        if (rois && *rois) {
+            const std::string prefix = item.pass + "/" + item.name + "@";
+            std::istringstream list(rois);
+            std::string token;
+            bool found = false;
+            while (std::getline(list, token, ';')) {
+                if (token.compare(0, prefix.size(), prefix) != 0) continue;
+                char extra;
+                if (std::sscanf(token.c_str() + prefix.size(), "%u,%u,%u,%u%c",
+                        &item.sourceX, &item.sourceY, &roiWidth, &roiHeight, &extra) != 4 ||
+                    !roiWidth || !roiHeight) {
+                    item.status = "invalid_texture_rectangle";
+                    items.push_back(item);
+                    break;
+                }
+                found = true;
+                break;
+            }
+            if (!found) continue;
+        }
         item.index = resource->GetHandle().index; item.version = resource->GetHandle().version;
         item.physical = resource->GetPhysicalHandle();
         item.file = "pass-" + std::to_string(passIndex) + "-resource-" + std::to_string(item.index) + "-v" + std::to_string(item.version) + ".raw";
@@ -119,8 +145,15 @@ inline void AfterPass(RHIDeviceBase& base, RHICommandBuffer* cmd, const RenderGr
                 (desc.type != TextureType::Texture2D && desc.type != TextureType::Texture3D && desc.type != TextureType::Unknown)) {
                 item.status = "unsupported_texture_layout_or_format"; items.push_back(item); continue;
             }
+            if (roiWidth) {
+                if (item.depth != 1 || item.sourceX > item.width || roiWidth > item.width - item.sourceX ||
+                    item.sourceY > item.height || roiHeight > item.height - item.sourceY) {
+                    item.status = "invalid_texture_rectangle"; items.push_back(item); continue;
+                }
+                item.width = roiWidth; item.height = roiHeight;
+            }
             item.bytes = u64(item.width) * item.height * item.depth * item.bpp;
-        } else if (!base.GetBufferByteSize(item.physical, item.bytes)) {
+        } else if (roiWidth || !base.GetBufferByteSize(item.physical, item.bytes)) {
             item.status = "resource_unresolved"; items.push_back(item); continue;
         }
         u64 pendingBytes = 0;
@@ -140,6 +173,7 @@ inline void AfterPass(RHIDeviceBase& base, RHICommandBuffer* cmd, const RenderGr
             barrier.beforeState = output.state; barrier.afterState = ResourceState::CopySource;
             cmd->InsertBarrier(&barrier, 1);
             BufferTextureCopyRegion region{}; region.imageSubresource.layerCount = 1;
+            region.imageOffset = {static_cast<s32>(item.sourceX), static_cast<s32>(item.sourceY), 0};
             region.imageExtent = {item.width, item.height, item.depth};
             cmd->CopyTextureToBuffer(item.physical, item.staging, &region, 1);
             barrier.beforeState = ResourceState::CopySource; barrier.afterState = output.state;
@@ -241,6 +275,7 @@ inline bool Drain(RHIDeviceBase* device, u64 engineFrame, u32 giAgeAfterRender) 
              << ",\"index\":" << s.index << ",\"version\":" << s.version << ",\"physical\":" << s.physical
              << ",\"width\":" << s.width << ",\"height\":" << s.height << ",\"depth\":" << s.depth << ",\"bpp\":" << s.bpp
              << ",\"format\":" << s.format << ",\"bytes\":" << s.bytes
+             << ",\"source_x\":" << s.sourceX << ",\"source_y\":" << s.sourceY
              << ",\"source_offset\":" << s.sourceOffset << '}';
     }
     meta << "]}\n"; meta.close();

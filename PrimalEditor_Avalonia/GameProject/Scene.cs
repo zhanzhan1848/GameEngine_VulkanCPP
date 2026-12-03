@@ -11,6 +11,9 @@ public class Scene : ViewModelBase, IDirtyTrackable
 {
     public const string Extension = ".scene";
 
+    [JsonIgnore]
+    internal bool AwaitingPayload { get; set; }
+
     public SceneGuid Guid { get; set; } = new SceneGuid(System.Guid.NewGuid());
 
     private string _name = "New Scene";

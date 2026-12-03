@@ -17,6 +17,9 @@ bool bake(const bake_input& in, const agent_profile& p);
 bool load_asset_file(const char* path);
 bool has_asset();
 u32  generation();
+u64 asset_hash();
+const move_task* find_task(u64 entity);
+void restore_task(u64 entity, move_task task);
 
 // 任务面（宿主/Lua 共用）：move_to 以实体当前 transform 为起点建任务，
 // 同实体重复调用 = 替换旧任务（重复请求语义）。

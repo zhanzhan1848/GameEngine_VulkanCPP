@@ -14,6 +14,8 @@ namespace {
     utl::vector<f32>                        umbras;
     utl::vector<f32>                        penumbras;
     utl::vector<u8>                         enabled_flags;
+    utl::vector<u8>                         shadow_flags;
+    utl::vector<u8>                         photometric_flags;
 } // anonymous namespace
 
 component create(init_info info, game_entity::entity entity)
@@ -32,6 +34,8 @@ component create(init_info info, game_entity::entity entity)
         umbras.resize(eindex + 1, 0.0f);
         penumbras.resize(eindex + 1, 0.0f);
         enabled_flags.resize(eindex + 1, 1);
+        shadow_flags.resize(eindex + 1, 0);
+        photometric_flags.resize(eindex + 1, 0);
     }
 
     light_set_keys[eindex] = info.light_set_key;
@@ -42,7 +46,9 @@ component create(init_info info, game_entity::entity entity)
     ranges[eindex] = info.range;
     umbras[eindex] = info.umbra;
     penumbras[eindex] = info.penumbra;
-    enabled_flags[eindex] = info.is_enabled ? 1 : 0;
+    enabled_flags[eindex] = info.is_enabled;
+    shadow_flags[eindex] = info.cast_shadow;
+    photometric_flags[eindex] = info.photometric;
     exists_flags[eindex] = 1;
 
     return component{ light_component_id{ entity.get_id() } };
@@ -183,6 +189,17 @@ void set_light_type(component c, graphics::light::type type)
 // ============================================================================
 
 bool component::is_enabled() const { return light::is_enabled(*this); }
+bool component::casts_shadow() const { return shadow_flags[id::index(get_id())] != 0; }
+bool component::is_photometric() const { return photometric_flags[id::index(get_id())] != 0; }
+
+void component::set_lighting_options(bool cast_shadow, bool photometric)
+{
+    const auto i = id::index(get_id());
+    assert(i < exists_flags.size() && exists_flags[i]);
+    shadow_flags[i] = cast_shadow;
+    photometric_flags[i] = photometric;
+}
+
 f32 component::intensity() const { return light::intensity(*this); }
 math::v3 component::color() const { return light::color(*this); }
 math::v3 component::attenuation() const { return light::attenuation(*this); }

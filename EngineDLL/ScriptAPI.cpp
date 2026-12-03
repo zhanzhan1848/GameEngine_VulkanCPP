@@ -26,6 +26,7 @@
 #include "../Engine/Scripting/AudioLua.h"
 #include "../Engine/Scripting/CharacterLua.h"
 #include "../Engine/Scripting/GameLua.h"
+#include "../Engine/Scripting/WorldLua.h"
 
 // audio S2：EngineDLL AudioAPI 导出（同 dylib 内直链——extern "C" 转换单元可见）
 extern "C" {
@@ -63,6 +64,11 @@ namespace id = primal::id;
 namespace math = primal::math;
 namespace game_entity = primal::game_entity;
 namespace transform = primal::transform;
+
+EDITOR_INTERFACE void WorldSetScriptHost(WorldScriptRequest callback, void* context)
+{
+    primal::scripting::world_bridge = {callback, context};
+}
 
 namespace {
 
@@ -230,6 +236,7 @@ void register_script_globals(void* lua_state)
     // gameplay S1：玩法规则受控写入口（game.state.get/transition——同一
     // gameplay::runtime 运行态，宿主 ABI 与脚本共用单份实现）
     primal::scripting::register_game_table(L);
+    primal::scripting::register_world_table(L);
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +304,15 @@ EDITOR_INTERFACE u32 ScriptEnsureSystems()
 // 编辑器传 cooked/源路径，Player 传包解析出的绝对路径）。params 为并行数组。
 // 成功返回 script handle；失败返回 0xFFFFFFFF（含坏脚本/缺文件——stderr 定位，
 // 宿主不退出）。
+// Build/validate all script types before mounting a world or prefab. This deliberately
+// creates no instance and runs no begin_play hooks.
+EDITOR_INTERFACE u32 ScriptPrepareWorldType(const char* path)
+{
+    if (!path || !*path || !ScriptEnsureSystems()) return 0;
+    std::lock_guard<std::mutex> lock(g_script_mutex);
+    return find_or_register_type(path) != u64_invalid_id;
+}
+
 EDITOR_INTERFACE u64 ScriptCreateForEntity(u32 entity_id, const char* lua_path,
                                            const char** param_keys,
                                            const char** param_values,

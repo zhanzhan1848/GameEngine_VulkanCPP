@@ -40,6 +40,7 @@ set(SOURCE_FILES
     "PhysicsAPI.cpp"
     "NavigationAPI.cpp"
     "GameplayAPI.cpp"
+    "WorldStateAPI.cpp"
     "PrintAPI.cpp"
     "ProceduralMeshAPI.cpp"
     "HeadlessRender.cpp"

@@ -24,6 +24,7 @@ layout(set = 0, binding = 0) uniform CardParams {
 layout(set = 0, binding = 9)  readonly buffer MaterialDataBuffer { uint mats[]; } mdb;
 layout(set = 0, binding = 10) uniform texture2DArray albedo_textures;
 layout(set = 0, binding = 11) uniform sampler texture_sampler;
+layout(set = 0, binding = 12) uniform texture2DArray orm_textures;
 
 layout(location = 0) in VSOut {
     vec2 uv;
@@ -119,6 +120,18 @@ void main() {
                                 vec3(scaled_uv, float(mat.albedo_texture_idx)));
     }
     vec3 base_color = albedo_sample.rgb * mat.albedo_tint;
+    if (cb.misc.w > 0.5) {
+        // Match the GBuffer interpretation of the same material record and UV.
+        uint base = IN.material_id * 12u;
+        uint layer = mdb.mats[base + 2u];
+        float metallic = uintBitsToFloat(mdb.mats[base + 6u]);
+        if (layer < uint(textureSize(orm_textures, 0).z)) {
+            metallic = textureLod(sampler2DArray(orm_textures, texture_sampler),
+                                  vec3(scaled_uv, float(layer)), 0.0).b;
+        }
+        if (isnan(metallic) || isinf(metallic)) discard;
+        base_color *= 1.0 - clamp(metallic, 0.0, 1.0);
+    }
 
     float axis_depth = dot(IN.world_pos - cb.center.xyz, cb.fwd.xyz);
     if (any(isnan(base_color)) || any(isinf(base_color)) ||

@@ -100,7 +100,7 @@ struct CullingUniforms {
     force_pass_all: u32,
     enable_debug_output: u32,
     total_meshlet_count: u32,  // T4.6.5 part 35.2: OOB guard for cluster_map → meshlets lookup
-    _pad_cm0: u32,
+    view_forward_sign: f32, // +Z for Player cameras, -Z for RH views.
     _pad_cm1: u32,
     _pad_cm2: u32,
 };
@@ -244,9 +244,8 @@ fn stage1_instance_frustum_culling(@builtin(global_invocation_id) gid: vec3<u32>
     let bounds_radius = inst.bounds_radius;
     let view_center_4 = uniforms.view_matrix * vec4<f32>(bounds_center, 1.0);
 
-    // Behind-camera: in view space, camera looks down -Z, so visible objects
-    // have negative Z. If closest point is behind camera (Z > 0), cull.
-    if (view_center_4.z - bounds_radius > 0.0) {
+    let forward_depth = view_center_4.z * uniforms.view_forward_sign;
+    if (forward_depth + bounds_radius < 0.0) {
         var v: InstanceVis;
         v.is_visible = 0u;
         v.instance_index = instance_id;
@@ -257,7 +256,7 @@ fn stage1_instance_frustum_culling(@builtin(global_invocation_id) gid: vec3<u32>
     }
 
     // Beyond far plane.
-    if (view_center_4.z < -uniforms.far_plane - bounds_radius) {
+    if (forward_depth > uniforms.far_plane + bounds_radius) {
         var v: InstanceVis;
         v.is_visible = 0u;
         v.instance_index = instance_id;
@@ -282,7 +281,7 @@ fn stage1_instance_frustum_culling(@builtin(global_invocation_id) gid: vec3<u32>
         v.distance_rank = 0u;
     } else {
         v.is_visible = 1u;
-        let distance_z = max(0.0, -view_center_4.z);
+        let distance_z = max(0.0, forward_depth);
         v.distance_rank = u32(distance_z * 100.0);
     }
     store_instance_vis(instance_id, v);
@@ -304,7 +303,7 @@ fn stage2_distance_small_object_culling(@builtin(global_invocation_id) gid: vec3
     let view_center_4 = uniforms.view_matrix * vec4<f32>(
         inst.bounds_center_x, inst.bounds_center_y, inst.bounds_center_z, 1.0);
     var v = cur;
-    v.distance_rank = u32(max(0.0, -view_center_4.z) * 10.0);
+    v.distance_rank = u32(max(0.0, view_center_4.z * uniforms.view_forward_sign) * 10.0);
     store_instance_vis(instance_id, v);
 }
 
@@ -447,7 +446,7 @@ fn stage4_cluster_expansion(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (!force_pass_all) {
                 let view_center_4 = uniforms.view_matrix *
                                     vec4<f32>(cluster_world_center, 1.0);
-                if (view_center_4.z < -uniforms.far_plane - cluster_world_radius) {
+                if (view_center_4.z * uniforms.view_forward_sign > uniforms.far_plane + cluster_world_radius) {
                     cluster_visible = false;
                 }
             }

@@ -250,7 +250,8 @@ int run_pipeline(int argc, char* argv[]) {
                      "[--repair] [--remesh] [--subdivide] [--uvatlas] "
                      "[--uvatlas-lightmap] "
                      "[--repair-normal-signs] [--no-lod] [--no-meshlet] [--collision] "
-                     "[--lod-ratio <f>]\n"
+                     "[--lod-ratio <f>] [--gi-data]\n"
+                     "  --gi-data: bake per-mesh signed SDF and surface cards for world-space GI\n"
                      "  Input formats: .fbx .obj .gltf .glb (glTF 2.0, plain — no Draco)\n"
                      "  Subdivide:    --subdivide-levels N (default 1)\n"
                      "                --subdivide-scheme loop|catmull (default loop)\n"
@@ -308,6 +309,10 @@ int run_pipeline(int argc, char* argv[]) {
         else if (arg == "--no-lod")     params.enable_lod = 0;
         else if (arg == "--no-meshlet") params.enable_meshlet = 0;
         else if (arg == "--collision")  params.enable_collision = 1;
+        else if (arg == "--gi-data") {
+            params.enable_sdf = 1;
+            params.enable_card_bake = 1;
+        }
         else if (arg == "--derive")     params.enable_derive = 1;
         else if (arg == "--no-auto-derive") params.auto_derive_after_subdivide = 0;
         else if (arg == "--lod-ratio" && i + 1 < argc) {

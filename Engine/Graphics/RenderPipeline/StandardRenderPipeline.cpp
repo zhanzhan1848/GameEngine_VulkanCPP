@@ -116,6 +116,176 @@ static f32 SCDirectIntensityScale() {
     return scale;
 }
 
+void StandardRenderPipeline::CaptureWorldLights(const RenderScene& scene) {
+    if (!world_lights_enabled_) return;
+    auto records = PackWorldLights(scene.CopyLights(), SCDirectIntensityScale());
+    // ECS storage may reorder the same live lights after a swap-remove.
+    // Canonical ordering keeps identical snapshots from resetting GI history.
+    std::sort(records.begin(), records.end(), [](const auto& a, const auto& b) {
+        if (a.identity[0] != b.identity[0]) return a.identity[0] < b.identity[0];
+        return std::memcmp(&a, &b, sizeof(a)) < 0;
+    });
+    const bool changed = records.size() != world_light_records_.size() ||
+        (!records.empty() && std::memcmp(records.data(), world_light_records_.data(),
+                                         records.size() * sizeof(WorldLightRecord)) != 0);
+    if (changed) {
+        world_light_records_ = std::move(records);
+        gi_history_dirty_ = true;
+    }
+}
+
+void StandardRenderPipeline::RefreshLightingHistory() {
+    if (gi_history_dirty_) {
+        gi_history_dirty_ = false;
+        const u32 now = static_cast<u32>(frameCount_);
+        if (ddgi_pass_ && ddgi_pass_->IsInitialized()) {
+            for (u32 vi=0; vi<ddgi_volume_count_; ++vi)
+                if (ddgi_volumes_[vi]) ddgi_volumes_[vi]->NotifyLightingChanged(now);
+        }
+        if (surface_cache_pass_ && surface_cache_pass_->IsInitialized()) {
+            if (world_lights_enabled_) surface_cache_pass_->RequestWorldLightRefresh();
+            else surface_cache_pass_->RequestTileValidityReset();
+            surface_cache_pass_->SetPageBudget(0u);   // 一帧页预算拉满
+        }
+        if (screen_probe_pass_ && screen_probe_pass_->IsInitialized()) {
+            screen_probe_pass_->RequestTemporalReset();
+        }
+        PRIMAL_LOG_STREAM(Info, "Render")
+            << "[GIHistory] lighting changed — DDGI boost+alpha-hold, SC tile"
+               " reset+full page budget, SPGI temporal reset at frame " << now
+            << std::endl;
+    }
+}
+
+u32 StandardRenderPipeline::SelectWorldSun(math::v3& direction) const {
+    u32 chosen = ~u32(0);
+    if (!world_shadow_pages_ || !scene_snapshot_ || scene_snapshot_->NeedsFullRebuild()) return chosen;
+    auto& draw = nanite::GPUDrivenDrawPipeline::Get();
+    draw.UpdateGeometryData(*scene_snapshot_);
+    if (!draw.CanSupplyShadowDepth(scene_snapshot_->GetClusterRefCount())) return chosen;
+    for (u32 i=0; i<world_light_records_.size(); ++i) {
+        const auto& light = world_light_records_[i];
+        const auto d = math::v3{light.direction_outer.x, light.direction_outer.y, light.direction_outer.z};
+        if (light.identity[1] == 0 && light.identity[2] && light.color_intensity.w > 0.f &&
+            rhi::math::Dot(d,d) > 1e-12f &&
+            (chosen == ~u32(0) || light.identity[0] < world_light_records_[chosen].identity[0])) {
+            chosen = i;
+            direction = rhi::math::Normalize(d);
+        }
+    }
+    return chosen;
+}
+
+WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderGraph& graph, u32 index, bool synchronous,
+                                                            u32 sun_index, const ShadowMapOutputs& shadows) {
+    using namespace rhi;
+    WorldLightBinding frame{};
+    if (!world_lights_enabled_ || index >= world_light_slots_.size()) return frame;
+    auto& slot = world_light_slots_[index];
+    const auto& fences = device_->FrameSlotCompletions();
+    // Render waits for its own command to complete. The borrowed-command entry
+    // relies on the host publishing the completion for this actual slot.
+    if (slot.external && !fences.CanReuse(index, slot.completion)) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] in-flight slot " << index;
+        return frame;
+    }
+
+    const u64 bytes = 16 + world_light_records_.size() * sizeof(WorldLightRecord);
+    // Vulkan guarantees 128 MiB per storage-buffer range; avoid issuing an
+    // invalid descriptor even on a minimum-limit device.
+    if (bytes > 128ull * 1024 * 1024) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] snapshot exceeds storage range: " << bytes;
+        return frame;
+    }
+    if (slot.capacity < bytes) {
+        BufferDesc desc{};
+        desc.size = bytes;
+        desc.type = BufferType::Structured;
+        desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
+        desc.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
+        auto replacement = device_->CreateBuffer(desc);
+        if (replacement == handles::INVALID_RESOURCE) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] allocation failed: " << bytes;
+            return frame;
+        }
+        if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
+        slot.table = replacement;
+        slot.capacity = bytes;
+    }
+    bool geometryReady = false;
+    if (sc_registration_done_ && surface_cache_pass_ && scene_snapshot_ &&
+        !scene_snapshot_->NeedsFullRebuild() && surface_cache_pass_->PrepareGeometryConsumer(index)) {
+        const auto geometry = surface_cache_pass_->GetGeometryWitnessView(index);
+        geometryReady = geometry.ready && geometry.source_digest != 0;
+        if (geometryReady) {
+            std::copy_n(geometry.buffers, 4, frame.geometry.begin());
+            std::copy_n(geometry.sizes, 4, frame.geometry_bytes.begin());
+        }
+    }
+    WorldShadowPages pages;
+    if (world_shadow_pages_ && geometryReady)
+        pages = world_shadow_atlas_.AddPass(graph, nanite::GPUDrivenDrawPipeline::Get(), *scene_snapshot_,
+                                            world_light_records_, index, world_shadow_pages_);
+    frame.shadow_atlas_rg = pages.depth_rg;
+    frame.shadow_atlas = pages.count ? pages.depth : black_texture_;
+    frame.shadow_views = pages.count ? pages.views : slot.table;
+    frame.shadow_view_bytes = pages.count ? u64(pages.count) * 80 : 16;
+    frame.sun_depth.fill(black_texture_);
+    frame.sun_info = slot.table;
+    frame.sun_info_bytes = 16;
+    if (geometryReady && sun_index < world_light_records_.size() && !shadows.vsm_enabled &&
+        std::all_of(std::begin(shadows.shadow_depth_rg), std::end(shadows.shadow_depth_rg),
+                    [](auto handle){ return handle.IsValid(); })) {
+        struct alignas(16) SunInfo { u32 owner[4]; math::m4x4 matrices[4]; };
+        static_assert(sizeof(SunInfo) == 272);
+        SunInfo sun{{sun_index, world_light_records_[sun_index].identity[0], 4u, 0x43534d31u}, {}};
+        std::copy_n(shadows.shadow_matrix, 4, sun.matrices);
+        if (slot.sun_info == handles::INVALID_RESOURCE) {
+            BufferDesc desc{};
+            desc.name = "WorldSunCascades";
+            desc.size = sizeof(sun);
+            desc.type = BufferType::Structured;
+            desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
+            desc.bindFlags = u32(BufferUsageFlags::Storage);
+            slot.sun_info = device_->CreateBuffer(desc);
+        }
+        if (slot.sun_info != handles::INVALID_RESOURCE) {
+            if (void* dst = device_->MapBuffer(slot.sun_info)) {
+                std::memcpy(dst, &sun, sizeof(sun));
+                device_->UnmapBuffer(slot.sun_info);
+                frame.sun_info = slot.sun_info;
+                frame.sun_info_bytes = sizeof(sun);
+                auto& draw = nanite::GPUDrivenDrawPipeline::Get();
+                for (u32 c=0; c<4; ++c) {
+                    frame.sun_depth_rg[c] = shadows.shadow_depth_rg[c];
+                    frame.sun_depth[c] = draw.GetShadowMap(c, index);
+                }
+            }
+        }
+    }
+    const u32 header[4]{1, static_cast<u32>(world_light_records_.size()), geometryReady ? 1u : 0u, pages.count};
+    auto* mapped = static_cast<u8*>(device_->MapBuffer(slot.table));
+    if (!mapped) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] upload mapping failed for slot " << index;
+        return frame;
+    }
+    std::memcpy(mapped, header, sizeof(header));
+    if (!world_light_records_.empty())
+        std::memcpy(mapped + sizeof(header), world_light_records_.data(), bytes - sizeof(header));
+    device_->UnmapBuffer(slot.table);
+    if (!geometryReady) {
+        // All four descriptors remain valid even when geometry is unknown.
+        frame.geometry.fill(slot.table);
+        frame.geometry_bytes.fill(sizeof(header));
+    }
+    slot.external = !synchronous;
+    slot.completion = fences.Serial(index);
+    frame.table = slot.table;
+    frame.table_bytes = bytes;
+    frame.slot = index;
+    return frame;
+}
+
 static void FillSCLightList(lumen::SurfaceCacheFrameData& fd, const RenderScene* scene) {
     fd.sc_light_count = 0;
     if (!scene) return;
@@ -143,9 +313,16 @@ static void FillSCLightList(lumen::SurfaceCacheFrameData& fd, const RenderScene*
 //     移除前必须先追踪它在 SC hit/miss/fallback 各分支的消费）。
 static void FillSurfaceCacheSunLight(lumen::SurfaceCacheFrameData& fd,
                                      const RenderPipelineSettings& settings,
-                                     const RenderScene* scene) {
-    fd.light_count = 1;
+                                     const RenderScene* scene, bool explicitWorld,
+                                     const WorldLightBinding& worldLights) {
     fd.light_direction = rhi::math::Normalize(settings.lighting.light_direction);
+    fd.world_lights = worldLights;
+    if (explicitWorld) {
+        fd.light_count = 0;
+        fd.light_color = {};
+        return;
+    }
+    fd.light_count = 1;
     fd.light_color = {settings.lighting.light_color.x,
                       settings.lighting.light_color.y,
                       settings.lighting.light_color.z};
@@ -153,8 +330,12 @@ static void FillSurfaceCacheSunLight(lumen::SurfaceCacheFrameData& fd,
 }
 
 static void FillDDGISunLight(lumen::DDGICameraData& camData,
-                             const RenderPipelineSettings& settings) {
+                             const RenderPipelineSettings& settings, bool explicitWorld) {
     camData.light_direction = rhi::math::Normalize(settings.lighting.light_direction);
+    if (explicitWorld) {
+        camData.light_color = {};
+        return;
+    }
     camData.light_color = {settings.lighting.ddgi_light_color.x,
                            settings.lighting.ddgi_light_color.y,
                            settings.lighting.ddgi_light_color.z};
@@ -530,6 +711,8 @@ static void ApplyGIaxes(const lumen::GIFiveAxisConfig& axes,
 // ============================================================================
 // Lifecycle
 // ============================================================================
+
+StandardRenderPipeline::StandardRenderPipeline(bool vulkan_world_gi) : product_world_gi_(vulkan_world_gi) {}
 
 StandardRenderPipeline::~StandardRenderPipeline() {
     Shutdown();
@@ -1391,6 +1574,14 @@ bool StandardRenderPipeline::ApplyConfigChanges() {
 // Subsystem Init / Shutdown
 // ============================================================================
 
+bool StandardRenderPipeline::WorldGIReady() const {
+    return world_lights_enabled_ && !editor_mode_ && nanite::GPUDrivenDrawPipeline::Get().IsInitialized() &&
+           deferred_module_ && deferred_module_->GetPipeline() != handles::INVALID_PIPELINE &&
+           surface_cache_pass_ && surface_cache_pass_->HasWorldLightPipeline() &&
+           ddgi_pass_ && ddgi_pass_->IsInitialized() && gi_gather_module_ && gi_gather_module_->IsInitialized() &&
+           sc_ddgi_module_ && sc_ddgi_module_->IsInitialized() && fusion_module_ && fusion_module_->IsInitialized();
+}
+
 void StandardRenderPipeline::SetEditorMode(bool enabled) {
     // PassDebugView 激活期间强制留在完整渲染图路径：轻量前向没有 GBuffer/
     // SSAO/GI 资源，回编辑器前向会让 debug 视图静默失效（典型场景：退出
@@ -1624,6 +1815,23 @@ void StandardRenderPipeline::InitializeSubsystems() {
 #ifndef __EMSCRIPTEN__
     // 编辑器路径（无 SetShaderHandles 引导）先自加载 RG 必需着色器，
     // 否则 blit/deferred/gi_gather/fusion 系模块全部 INVALID、RG 输出链空转。
+    world_lights_enabled_ = (product_world_gi_ && device_->GetPlatform() == RHIPlatform::Vulkan) ||
+                            WantsWorldLights(device_->GetPlatform());
+    if (const char* option = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REFERENCE");
+        world_lights_enabled_ && option && std::strcmp(option, "1") == 0) {
+        auto bytes = SelfLoadShaderSource("Lumen/WorldBounceReference.comp", device_->GetPlatform(), ShaderStage::Compute, "");
+        const auto shader = bytes.empty() ? handles::INVALID_SHADER
+            : device_->CreateShader(bytes.data(),bytes.size(),ShaderStage::Compute,"main");
+        if (!world_bounce_reference_.Initialize(*device_,shader,render_width_,render_height_))
+            PRIMAL_LOG_STREAM(Error,"Render") << "[WorldBounceReference] initialization failed";
+    }
+    world_shadow_pages_ = 0;
+    if (const char* value = std::getenv("PRIMAL_VK_LIGHT_SHADOW_PAGES"); world_lights_enabled_ && value) {
+        char* end = nullptr;
+        long requested = std::strtol(value, &end, 10);
+        if (end != value && !*end && requested >= 0 && requested <= WorldShadowAtlas::kPages)
+            world_shadow_pages_ = static_cast<u32>(requested);
+    }
     SelfLoadPipelineShaders();
     rhi::ShaderHandle glossySourceAuditShader = rhi::handles::INVALID_SHADER;
     if (device_->GetPlatform() == rhi::RHIPlatform::Vulkan &&
@@ -1676,6 +1884,7 @@ void StandardRenderPipeline::InitializeSubsystems() {
     if (kNaniteSubsystemsEnabled && !gpuDraw.IsInitialized()) {
         nanite::BinningConfig binningConfig{};
         nanite::VisibilityBufferConfig visConfig{};
+        visConfig.player_world_materials = product_world_gi_;
         visConfig.width = render_width_;
         visConfig.height = render_height_;
         gpuDraw.Initialize(device_, binningConfig, visConfig);
@@ -1796,7 +2005,15 @@ void StandardRenderPipeline::InitializeSubsystems() {
     }
 
     deferred_module_ = std::make_unique<DeferredLightingModule>();
-    deferred_module_->Initialize(device_, deferred_vs_, deferred_ps_, render_width_, render_height_);
+    if (world_lights_enabled_) {
+        auto bytes = SelfLoadShaderSource(world_shadow_pages_ ? "Forward/DeferredLighting_world_atlas" : "Forward/DeferredLighting_world", device_->GetPlatform(), ShaderStage::Pixel, "");
+        if (!bytes.empty())
+            world_light_shader_ = device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Pixel, "main");
+        if (world_light_shader_ == handles::INVALID_SHADER)
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] missing deferred world-light shader";
+    }
+    deferred_module_->Initialize(device_, deferred_vs_, world_lights_enabled_ ? world_light_shader_ : deferred_ps_,
+                                 render_width_, render_height_, world_lights_enabled_, world_shadow_pages_ != 0);
     // T4.6.5 part 37: forward cached IBL handles (if SetIBLResources was
     // called before SetLumenConfig).
     deferred_module_->SetIBLResources(ibl_irradiance_, ibl_prefilter_, ibl_brdf_lut_);
@@ -2007,6 +2224,18 @@ void StandardRenderPipeline::InitializeSubsystems() {
 }
 
 void StandardRenderPipeline::ShutdownSubsystems() {
+    for (auto& slot : world_light_slots_) {
+        if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
+        if (slot.sun_info != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.sun_info);
+        slot = {};
+    }
+    world_bounce_reference_.Shutdown(*device_);
+    world_shadow_atlas_.Shutdown(*device_);
+    world_light_records_.clear();
+    if (world_light_shader_ != handles::INVALID_SHADER) {
+        device_->DestroyShader(world_light_shader_);
+        world_light_shader_ = handles::INVALID_SHADER;
+    }
     // GPUMesher shutdown before device goes away.
     pcg::GPUMesher::Get().Shutdown();
 
@@ -2651,7 +2880,7 @@ void StandardRenderPipeline::InitializeLumenPasses() {
     // Surface Cache
     if (settings_.quality.enable_surface_cache) {
         surface_cache_pass_ = std::make_unique<lumen::SurfaceCachePass>();
-        if (!surface_cache_pass_->Initialize(device_, config)) {
+        if (!surface_cache_pass_->Initialize(device_, config, world_lights_enabled_, world_shadow_pages_ != 0)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[Lumen] Surface Cache init failed" << std::endl;
             surface_cache_pass_.reset();
         } else if (has_offline_sdf_) {
@@ -2927,8 +3156,35 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
         camera_position_ = math::xyz(math::column(invView, 3));
     }
 
+    // Publish registered ECS transforms before extracting this frame's draw
+    // and shadow geometry. The legacy forward pass has its own later sync.
+    if (world_lights_enabled_ && !product_world_gi_ && !editor_mode_ && forward_renderer_ &&
+        (!static_entity_ids_.empty() || !pcg_entity_ids_.empty())) {
+        SyncEntitiesToRenderScene(scene);
+        forward_renderer_->SetRenderScene(&scene);
+    }
     // Update scene snapshot
     if (scene_snapshot_) {
+        const u64 revision = world_lights_enabled_ ? scene.GeometryRevision() : 0;
+        const bool moved = world_lights_enabled_ && revision != world_geometry_revision_;
+        if (moved) {
+            scene_snapshot_->MarkFullRebuild();
+            gi_history_dirty_ = true;
+            if (sc_registration_done_ && has_offline_sdf_) {
+                // A baked world field certifies the previous pose. Keep the
+                // fitted probe bounds, but route traces to the runtime field
+                // until a newly baked matching source is explicitly supplied.
+                const auto none = rhi::handles::INVALID_RESOURCE;
+                SetOfflineSDFSource(none, offline_sdf_origin_, offline_sdf_extent_, 0);
+                for (auto& volume : ddgi_volumes_)
+                    if (volume) volume->SetOfflineSDFSource(none, offline_sdf_origin_, offline_sdf_extent_, 0);
+                for (auto& volume : wrc_volumes_)
+                    if (volume) volume->SetOfflineSDFSource(none, offline_sdf_origin_, offline_sdf_extent_, 0);
+                if (screen_probe_pass_)
+                    screen_probe_pass_->SetOfflineSDFSource(none, offline_sdf_origin_, offline_sdf_extent_, 0);
+            }
+            nanite::GlobalSDF::Get().MarkAllCascadesForRevox();
+        }
         // A14: game-mode spawn unlock — the snapshot previously refreshed only
         // on its internal NeedsFullRebuild flag, so entities spawned after the
         // first frame never got extracted. Compare the live proxy count with
@@ -2945,7 +3201,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
             bool changed = sc_material_signatures_.size() != current.size();
             for (u32 i = 0; i < current.size() && !changed; ++i)
                 changed = sc_material_signatures_[i] != nanite::GPUDrivenDrawPipeline::Get().GetSurfaceBakeMaterialDigest(current[i].material_id);
-            for (const auto& proxy : scene.GetProxies()) {
+            if (!world_lights_enabled_) for (const auto& proxy : scene.GetProxies()) {
                 u8 flag = 0; game_entity::entity_id eid{proxy.entityId};
                 transform::get_updated_components_flags(&eid, 1, &flag);
                 changed |= flag != 0;
@@ -2953,7 +3209,13 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
             if (changed) scene_snapshot_->MarkFullRebuild();
         }
         if (scene_snapshot_->NeedsFullRebuild()) {
-            scene_snapshot_->Rebind(scene);
+            if (!scene_snapshot_->Rebind(scene)) {
+                if (surface_cache_pass_) surface_cache_pass_->InvalidateGeometryScene();
+                scene_snapshot_->MarkFullRebuild();
+                return;
+            }
+            const bool movingGeometry = moved && sc_registration_done_;
+            world_geometry_revision_ = revision;
             sc_material_signatures_.clear();
             for (const auto& inst : scene_snapshot_->GetInstanceData())
                 sc_material_signatures_.push_back(nanite::GPUDrivenDrawPipeline::Get().GetSurfaceBakeMaterialDigest(inst.material_id));
@@ -3148,14 +3410,16 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                         }
                     }
                 }
-                    if(surface_cache_pass_ && (surface_cache_pass_->WantsGeometryFirstHit() || environment_visibility_module_ || (ddgi_pass_ && ddgi_pass_->UsesMeasuredVisibility()))) {
+                    if(surface_cache_pass_ && (world_lights_enabled_ || surface_cache_pass_->WantsGeometryFirstHit() || environment_visibility_module_ || (ddgi_pass_ && ddgi_pass_->UsesMeasuredVisibility()))) {
                         std::vector<ray_geometry::InstanceInput> geometryInstances;
                         geometryInstances.reserve(instances.size());
                         for(u32 id=0;id<instances.size();++id) {
                             const auto& item=instances[id];
                             geometryInstances.push_back({primal::content::get_rhi_mesh_blas(item.geometry_id),item.world_matrix,id});
                         }
-                        surface_cache_pass_->SetGeometryScene(geometryInstances);
+                        if (!surface_cache_pass_->SetGeometryScene(geometryInstances, !movingGeometry) &&
+                            world_lights_enabled_ && !geometryInstances.empty())
+                            scene_snapshot_->MarkFullRebuild(); // retry incomplete streamed geometry
                     }
                     cardGen.RebuildCardAllocation();
                     PRIMAL_LOG_STREAM(Info, "Render") << "[LumenSC] Registered " << instances.size()
@@ -3187,7 +3451,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
         // （每帧查询变换脏旗标——旗标即事件源，30 帧冷却废除），增量路径：
         // 脏实体的 SC 卡片经 CardGenerator::RebuildInstance 单实例重建，
         // snapshot 全量 Rebind 与 GlobalSDF revox / probe boost 保持原语义。
-        {
+        if (!world_lights_enabled_) {
             static u32 lastDirtyRebuildFrame = 0;
             bool anyDirty = false;
             const auto& proxies = scene.GetProxies();
@@ -3237,7 +3501,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                 }
             }
             if (anyDirty && frameCount_ != lastDirtyRebuildFrame) {
-                if(surface_cache_pass_ && (surface_cache_pass_->WantsGeometryFirstHit() || environment_visibility_module_ || (ddgi_pass_ && ddgi_pass_->UsesMeasuredVisibility())))
+                if(surface_cache_pass_ && (world_lights_enabled_ || surface_cache_pass_->WantsGeometryFirstHit() || environment_visibility_module_ || (ddgi_pass_ && ddgi_pass_->UsesMeasuredVisibility())))
                     surface_cache_pass_->InvalidateGeometryScene();
                 lastDirtyRebuildFrame = static_cast<u32>(frameCount_);
                 scene_snapshot_->MarkFullRebuild();
@@ -3925,6 +4189,7 @@ bool StandardRenderPipeline::ResolvePassDebugViewSource(
 }
 
 void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbIdx) {
+    CaptureWorldLights(*current_scene_);
     auto& graph = *renderGraph_;
     auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
     // T1.2 (C3): the HZB texture's single RG identity, imported by the
@@ -3978,31 +4243,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             GIAdaptiveGovernor::ScaleBudget(gi_base_page_budget_, gi_governor_.Scale()));
     }
 
-    // ========================================================================
-    // GIHistoryValidity 最小版（GI 能量所有权修复 Phase 5a）：灯光修改事件
-    // 消费。DDGI：BoostProbePriority + 30 帧 alpha=0.35 抬升窗；SC：tile
-    // validity 位图清零（下一帧 AddPass 生效）+ 本帧页预算拉满（0=全量，
-    // 下一帧 governor 恢复缩放）；SPGI：temporal reset。
-    // ========================================================================
-    if (gi_history_dirty_) {
-        gi_history_dirty_ = false;
-        const u32 now = static_cast<u32>(frameCount_);
-        if (ddgi_pass_ && ddgi_pass_->IsInitialized()) {
-            for (u32 vi=0; vi<ddgi_volume_count_; ++vi)
-                if (ddgi_volumes_[vi]) ddgi_volumes_[vi]->NotifyLightingChanged(now);
-        }
-        if (surface_cache_pass_ && surface_cache_pass_->IsInitialized()) {
-            surface_cache_pass_->RequestTileValidityReset();
-            surface_cache_pass_->SetPageBudget(0u);   // 一帧页预算拉满
-        }
-        if (screen_probe_pass_ && screen_probe_pass_->IsInitialized()) {
-            screen_probe_pass_->RequestTemporalReset();
-        }
-        PRIMAL_LOG_STREAM(Info, "Render")
-            << "[GIHistory] lighting changed — DDGI boost+alpha-hold, SC tile"
-               " reset+full page budget, SPGI temporal reset at frame " << now
-            << std::endl;
-    }
+    RefreshLightingHistory();
 
     // NOTE: GBuffer and culling buffers are NOT tracked through the render graph.
     // Matching TestNaniteStreamingPipeline's approach: each downstream pass imports
@@ -4212,6 +4453,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
 
     ShadowMapOutputs shadowOut;
     math::v3 lightDir = Normalize(settings_.lighting.light_direction);
+    const u32 worldSun = SelectWorldSun(lightDir);
     {
         ShadowMapInputs shadowIn;
         shadowIn.gpu_draw_pipeline = &gpuDraw;
@@ -4219,6 +4461,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         shadowIn.camera_position = camera_position_;
         shadowIn.view_matrix = view_matrix_;
         shadowIn.proj_matrix = proj_matrix_;
+        shadowIn.refresh_world_depth = worldSun != ~u32(0);
         shadowIn.light_direction = lightDir;
         shadowIn.sun_angular_diameter_deg = settings_.lighting.sun_angular_diameter_deg;
         shadowIn.current_buffer_index = cbIdx;
@@ -4229,6 +4472,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         }
         shadowOut = shadow_module_->AddPasses(graph, shadowIn);
     }
+    const auto worldLights = UploadWorldLights(graph, cbIdx, true, worldSun, shadowOut);
     // P0: shadow 段之后输出——ShadowMapOutputs 的尺寸 provenance 已填充。
     LogSunContractOnce(settings_, view_matrix_, proj_matrix_,
                        GatherSunContractSizes(settings_, render_width_, render_height_,
@@ -4286,6 +4530,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         deferredIn.shadow_matrix2 = shadowOut.shadow_matrix[2];   // P4.2
         deferredIn.shadow_matrix3 = shadowOut.shadow_matrix[3];   // P4.2
         deferredIn.current_buffer_index = cbIdx;
+        deferredIn.world_lights = worldLights;
         deferredIn.shadow_visibility_rg = shadowOut.shadow_visibility_rg;
         deferredIn.shadow_visibility_tex = shadowOut.shadow_visibility_tex;
         // VSM: blurred moments + mode flag (shader falls back to the R8
@@ -4539,7 +4784,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         frameData.frame_index = static_cast<u32>(frameCount_);
         // T3.2/T3.2+: 方向与颜色来自单一太阳合同（真实太阳 light_color 进
         // SC 备用色；灯表经 FillSCLightList × SC_DIRECT_SCALE）。
-        FillSurfaceCacheSunLight(frameData, settings_, current_scene_);
+        FillSurfaceCacheSunLight(frameData, settings_, current_scene_, world_lights_enabled_, worldLights);
 
         // GBuffer-gather capture: real rendered surfaces → card atlas.
         frameData.inv_view_projection = Inverse(proj_matrix_ * view_matrix_);
@@ -4662,7 +4907,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         camData.proj_matrix = proj_matrix_;
         camData.prev_view_matrix = prev_view_matrix_;   // A10: true previous-frame VP
         camData.prev_proj_matrix = prev_proj_matrix_;
-        FillDDGISunLight(camData, settings_);
+        FillDDGISunLight(camData, settings_, world_lights_enabled_);
         camData.frame_index = static_cast<u32>(frameCount_);
         camData.gi_frame_index = giFrame;
         camData.gi_content_ready = gi_content_ready_frame_!=0xFFFFFFFFu;
@@ -5105,6 +5350,14 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                 static_cast<u32>(frameCount_));
         }
 
+        if (world_bounce_reference_.IsEnabled() && surface_cache_pass_)
+            world_bounce_reference_.AddPass(graph,fusionIn,worldLights,surface_cache_pass_->GetCacheView(frameCount_),
+                surface_cache_pass_->GetNormalAtlas(),gpuDraw.GetGBufferDepthSampleable(),gpuDraw.GetGBufferNormal(),
+                gbufferInRG ? gbufferDepthRG : graph.ImportResource("GBufferDepth_DL",gpuDraw.GetGBufferDepthSampleable()),
+                gbufferInRG ? gbufferNormalRG : graph.ImportResource("GBufferNormal_DL",gpuDraw.GetGBufferNormal()),
+                scLightingRG,[&gpuDraw,frame=static_cast<u32>(frameCount_)](math::v2& jitter) {
+                    return gpuDraw.GetLastRasterJitterNDC(frame,jitter);
+                });
         fusionOut = fusion_module_->AddPasses(graph, fusionIn);
     }
 
@@ -6318,6 +6571,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     SyncHandle signalFence)
 {
     cpu_stall_audit::Scope cpuRender("render.with_command_buffer");
+    CaptureWorldLights(scene);
     if(VarianceFenceRequested(device_)) {
         const auto varianceCommand=(cmd && cmd==rhi::GetCommandBuffer(cmdHandle) && cmd->GetType()==rhi::CommandQueueType::Graphics)
             ?cmdHandle:rhi::handles::INVALID_COMMAND_BUFFER;
@@ -6356,31 +6610,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             GIAdaptiveGovernor::ScaleBudget(gi_base_page_budget_, gi_governor_.Scale()));
     }
 
-    // ========================================================================
-    // GIHistoryValidity 最小版（GI 能量所有权修复 Phase 5a）：灯光修改事件
-    // 消费。DDGI：BoostProbePriority + 30 帧 alpha=0.35 抬升窗；SC：tile
-    // validity 位图清零（下一帧 AddPass 生效）+ 本帧页预算拉满（0=全量，
-    // 下一帧 governor 恢复缩放）；SPGI：temporal reset。
-    // ========================================================================
-    if (gi_history_dirty_) {
-        gi_history_dirty_ = false;
-        const u32 now = static_cast<u32>(frameCount_);
-        if (ddgi_pass_ && ddgi_pass_->IsInitialized()) {
-            for (u32 vi=0; vi<ddgi_volume_count_; ++vi)
-                if (ddgi_volumes_[vi]) ddgi_volumes_[vi]->NotifyLightingChanged(now);
-        }
-        if (surface_cache_pass_ && surface_cache_pass_->IsInitialized()) {
-            surface_cache_pass_->RequestTileValidityReset();
-            surface_cache_pass_->SetPageBudget(0u);   // 一帧页预算拉满
-        }
-        if (screen_probe_pass_ && screen_probe_pass_->IsInitialized()) {
-            screen_probe_pass_->RequestTemporalReset();
-        }
-        PRIMAL_LOG_STREAM(Info, "Render")
-            << "[GIHistory] lighting changed — DDGI boost+alpha-hold, SC tile"
-               " reset+full page budget, SPGI temporal reset at frame " << now
-            << std::endl;
-    }
+    if (product_world_gi_) SyncEntitiesToRenderScene(scene);
+    if (!world_lights_enabled_) RefreshLightingHistory();
     {cpu_stall_audit::Scope phase("render.scene_change");OnSceneChanged(scene, current_scene_ == nullptr);}
     current_scene_ = &scene;
     frame_view_ = &view;  // consumed by the optional GeometryDebug overlay
@@ -7085,12 +7316,13 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     }
 
     {cpu_stall_audit::Scope phase("render.update_per_frame");UpdatePerFrame(scene, view);}
+    if (world_lights_enabled_) RefreshLightingHistory();
 
     // RG 路径（Nanite 快照）的实例来源：RegisterMeshEntity 注册的 static
     // entities → RenderScene proxies。编辑器前向分支在下方自行同步；非前向
     // 分支（deferred/pass view/截屏）必须在此同步，否则快照 0 实例、
     // GBuffer 系 pass 视图全空（2026-09-20 pass view 排查）。
-    if (!editor_mode_ && (!static_entity_ids_.empty() || !pcg_entity_ids_.empty())) {
+    if (!editor_mode_ && !world_lights_enabled_ && !product_world_gi_ && (!static_entity_ids_.empty() || !pcg_entity_ids_.empty())) {
         {cpu_stall_audit::Scope phase("render.sync_scene");SyncEntitiesToRenderScene(scene);}
         forward_renderer_->SetRenderScene(&scene);
     }
@@ -7289,8 +7521,10 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         auto gbufferORMDL = graph.ImportResource("GBufferORM_DL", gpuDraw.GetGBufferORM());
         auto gbufferDepthDL = graph.ImportResource("GBufferDepth_DL", gpuDraw.GetGBufferDepthSampleable());
 
+
         // Unified light direction (shines in this direction)
         math::v3 lightDir = Normalize(settings_.lighting.light_direction);
+        const u32 worldSun = SelectWorldSun(lightDir);
 
         // Shadow Map
         ShadowMapOutputs shadowOut;
@@ -7301,6 +7535,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             shadowIn.camera_position = camera_position_;
             shadowIn.view_matrix = view_matrix_;
             shadowIn.proj_matrix = proj_matrix_;
+            shadowIn.refresh_world_depth = worldSun != ~u32(0);
             shadowIn.light_direction = lightDir;
             shadowIn.sun_angular_diameter_deg = settings_.lighting.sun_angular_diameter_deg;
             shadowIn.current_buffer_index = cbIdx;
@@ -7311,6 +7546,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         }
             shadowOut = shadow_module_->AddPasses(graph, shadowIn);
         }
+        const auto worldLights = UploadWorldLights(graph, cbIdx, false, worldSun, shadowOut);
         // P0: shadow 段之后输出——ShadowMapOutputs 的尺寸 provenance 已填充。
         LogSunContractOnce(settings_, view_matrix_, proj_matrix_,
                            GatherSunContractSizes(settings_, render_width_, render_height_,
@@ -7335,6 +7571,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         deferredIn.shadow_matrix2 = shadowOut.shadow_matrix[2];   // P4.2
         deferredIn.shadow_matrix3 = shadowOut.shadow_matrix[3];   // P4.2
         deferredIn.current_buffer_index = cbIdx;
+        deferredIn.world_lights = worldLights;
         deferredIn.shadow_visibility_rg = shadowOut.shadow_visibility_rg;
         deferredIn.shadow_visibility_tex = shadowOut.shadow_visibility_tex;
         // VSM: blurred moments + mode flag (shader falls back to the R8
@@ -7534,7 +7771,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             // 备用 SC 阳光写成 ddgi_light_color（比主路径 light_color 高
             // 1.5×），是两条 RenderGraph 站点漂移的实锤。现在两个站点都走
             // FillSurfaceCacheSunLight。
-            FillSurfaceCacheSunLight(frameData, settings_, current_scene_);
+            FillSurfaceCacheSunLight(frameData, settings_, current_scene_, world_lights_enabled_, worldLights);
             frameData.inv_view_projection = Inverse(proj_matrix_ * view_matrix_);
             frameData.render_width  = render_width_;
             frameData.render_height = render_height_;
@@ -7647,7 +7884,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             camData.proj_matrix = proj_matrix_;
             camData.prev_view_matrix = prev_view_matrix_;   // A10: true previous-frame VP
             camData.prev_proj_matrix = prev_proj_matrix_;
-            FillDDGISunLight(camData, settings_);
+            FillDDGISunLight(camData, settings_, world_lights_enabled_);
             camData.frame_index = static_cast<u32>(frameCount_);
             camData.gi_frame_index = giFrameT;
             camData.gi_content_ready = gi_content_ready_frame_!=0xFFFFFFFFu;
@@ -8163,6 +8400,12 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             }
 
             sampleAttachments(true);
+            if (world_bounce_reference_.IsEnabled() && surface_cache_pass_)
+                world_bounce_reference_.AddPass(graph,fusionIn,worldLights,surface_cache_pass_->GetCacheView(frameCount_),
+                    surface_cache_pass_->GetNormalAtlas(),gpuDraw.GetGBufferDepthSampleable(),gpuDraw.GetGBufferNormal(),
+                    gbufferDepthDL,gbufferNormalDL,scLightingRG,[&gpuDraw,frame=static_cast<u32>(frameCount_)](math::v2& jitter) {
+                        return gpuDraw.GetLastRasterJitterNDC(frame,jitter);
+                    });
             fusionOut = fusion_module_->AddPasses(graph, fusionIn);
             if (deferred_samples_ != handles::INVALID_RESOURCE && std::getenv("PRIMAL_F350_GI_BINDINGS")) {
                 struct GISamples { RGResourceHandle textures[5]; };
@@ -8881,6 +9124,9 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             AccessFlag::ShaderWrite, AccessFlag::ShaderRead);
 
         graph.Compile();
+        if (world_lights_enabled_)
+            cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader,
+                               AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
         graph.Execute(cmd);
         ReportGraphPassTimes(graph);
         stats_.passExecutionTimes = graph.GetPassExecutionTimes();
@@ -9041,6 +9287,7 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
                                      SyncHandle signalFence) {
     if(environment_visibility_module_)environment_visibility_module_->ResetPairReceipt();
     if (gi_gather_module_) { gi_gather_module_->ResetCrossRayPairReceipt(); gi_gather_module_->ResetInstancePayloadReceipt(); gi_gather_module_->ResetEqualBoxReceipt(); gi_gather_module_->ResetGeometryCompactTraversalUsed(); gi_gather_module_->ResetGeometryUpperBVHUsed(); gi_gather_module_->ResetGeometryQueryKernelUsed(); gi_gather_module_->ResetGeometryBoundsFirstUsed(); }
+    if (product_world_gi_) SyncEntitiesToRenderScene(scene);
     OnSceneChanged(scene, current_scene_ == nullptr);
     current_scene_ = &scene;
     frame_view_ = &view;  // consumed by the optional GeometryDebug overlay
@@ -9130,6 +9377,9 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
         return;
     }
 
+    if (world_lights_enabled_)
+        cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader,
+                           AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
     renderGraph_->Execute(cmd);
 
     auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();

@@ -51,6 +51,25 @@ TestResult TestRenderSceneUpdate() {
     return TestResult::Passed;
 }
 
+TestResult TestCasterRevision() {
+    RenderScene scene;
+    auto door = RenderProxy::Create(101, 201, 301);
+    scene.AddProxy(door);
+    const auto initial = scene.GeometryRevision();
+    scene.UpdateProxy(101, door);
+    scene.AddLight({});
+    TEST_ASSERT(scene.GeometryRevision() == initial, "An unchanged caster or a lamp edit must reuse the BVH");
+    door.transform = math::CreateTranslationMatrix(math::v3{0.f, 3.f, 0.f});
+    scene.UpdateProxy(101, door);
+    const auto moved = scene.GeometryRevision();
+    TEST_ASSERT(moved != initial, "Lifting the door must invalidate the BVH at constant instance count");
+    scene.RemoveProxy(101);
+    scene.AddProxy(RenderProxy::Create(102, 201, 301));
+    TEST_ASSERT(scene.GeometryRevision() != moved && scene.CopyProxies().size() == 1,
+                "Replacing a caster at constant count must change its geometry revision");
+    return TestResult::Passed;
+}
+
 TestResult TestRenderSceneCulling() {
     RenderScene scene;
     
@@ -108,6 +127,7 @@ int main() {
     TEST_CASE((*suite), "TestRenderSceneAddRemove", TestRenderSceneAddRemove);
     TEST_CASE((*suite), "TestRenderSceneUpdate", TestRenderSceneUpdate);
     TEST_CASE((*suite), "TestRenderSceneCulling", TestRenderSceneCulling);
+    TEST_CASE((*suite), "TestCasterRevision", TestCasterRevision);
     
     TestRunner::RegisterTestSuite(suite);
     TestStats stats = TestRunner::RunAllSuites();

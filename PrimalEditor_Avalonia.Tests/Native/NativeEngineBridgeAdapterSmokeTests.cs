@@ -41,7 +41,7 @@ public sealed class NativeEngineBridgeAdapterSmokeTests
             _ = adapter.CreateEntity(0, 0, 0);
             adapter.DestroyEntity(0);
             adapter.SetEntityTransform(0, new float[3], new float[3], new float[3]);
-            _ = adapter.AddEntityLight(0, 0, 1, new float[3], 1, 0, 0, true);
+            _ = adapter.AddEntityLight(0, new PrimalEditor_Avalonia.Components.LightComponent());
             _ = adapter.AddEntityCamera(0, 0, 1, 1, 0.1f, 1000, new float[3]);
             _ = adapter.ImportMesh("/nonexistent/path.cooked");
             _ = adapter.CreateMaterial(shader);

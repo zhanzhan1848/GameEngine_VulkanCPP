@@ -59,6 +59,14 @@ public:
 
     // === Entity lifecycle ===
     void clear_entity(u64 entity_id);
+    using fields = std::unordered_map<std::string, StateValue>;
+    fields world_fields() const;
+    fields entity_fields(u64 entity_id) const;
+    fields type_fields(u64 type_id) const;
+    void restore_world_fields(fields values);
+    void restore_entity_fields(u64 entity_id, fields values);
+    void restore_type_fields(u64 type_id, fields values);
+    void clear_world_fields();
 
     // === Singleton lifecycle ===
     void initialize();

@@ -1,0 +1,106 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : enable
+
+// Each workgroup integrates a world-space receiver using cosine-distributed
+// directions. Averaging incident radiance with this PDF yields E / pi.
+layout(local_size_x=64) in;
+layout(set=0,binding=0) uniform texture2D receiverDepth;
+layout(set=0,binding=1) uniform texture2D receiverNormal;
+layout(set=0,binding=2) uniform texture2D cardDepth;
+layout(set=0,binding=3) uniform texture2D cardAlbedo;
+layout(set=0,binding=4) uniform texture2D cardNormal;
+layout(set=0,binding=5,rgba16f) writeonly uniform image2D outputIrradiance;
+layout(set=0,binding=6,std140) uniform View {
+    mat4 inverseViewProjection;
+    vec4 jitter;
+    uvec4 counts; // cards, owners, sample count
+} frame;
+#include "SurfaceCacheData.glsl"
+layout(set=0,binding=7,std430) readonly buffer Cards {SurfaceCacheCard data[];} cards;
+layout(set=0,binding=8,std430) readonly buffer Owners {SurfaceCacheCardLookup data[];} owners;
+#define WORLD_TABLE_BINDING 9
+#define GI_LIGHT_TLAS_BINDING 10
+#define GI_LIGHT_BLAS_BINDING 11
+#define GI_LIGHT_TRIANGLE_BINDING 12
+#define GI_LIGHT_INSTANCE_BINDING 13
+#include "../Lumen/WorldLights.glsl"
+
+shared vec4 sums[64];
+const float bouncePi = 3.141592653589793;
+
+vec4 incidentRadiance(vec3 origin, vec3 ray, float farT) {
+    float t; uint owner, primitive;
+    int hit = geometryFirstHit(origin,ray,0.00001,farT,t,owner,primitive);
+    if (hit == 0) return vec4(0,0,0,1); // finite scene escape; black environment
+    if (hit < 0 || owner >= min(frame.counts.y,uint(owners.data.length()))) return vec4(0);
+    vec3 p = origin + t * ray;
+    SurfaceCacheCardLookup lookup = owners.data[owner];
+    uint limit = min(frame.counts.x,uint(cards.data.length()));
+    // The owner directory supplements the sorted grid. Without that sideband,
+    // scan all allocated cards and verify their actual mesh instance.
+    uint first = lookup._pad0, end = lookup._pad1;
+    if (end <= first || end > limit) {first = 0u; end = limit;}
+    float best = 1e30;
+    vec3 reflectance = vec3(0), n = vec3(0);
+    for (uint i = first; i < end; ++i) {
+        SurfaceCacheCard c = cards.data[i];
+        if (c.mesh_instance_id != owner) continue;
+        vec3 rho; float key;
+        if (!scQueryCardCandidate(c,p,-ray,0.0001,cardDepth,cardAlbedo,vec3(0),rho,key) || key >= best) continue;
+        vec2 uv;
+        if (!worldToCardUVMarginPad(p,c,uv,1.0/float(max(c.resolution,1u)),0.0)) continue;
+        ivec2 xy = ivec2(clamp(uv,vec2(c.atlas_offset_x,c.atlas_offset_y),
+                             vec2(c.atlas_offset_x+c.resolution-1u,c.atlas_offset_y+c.resolution-1u)));
+        if (texelFetch(cardAlbedo,xy,0).a < 0.5) continue;
+        vec3 materialNormal = octDecode(texelFetch(cardNormal,xy,0).rg);
+        if (dot(materialNormal,-ray) <= 0.0) continue;
+        reflectance = rho; n = materialNormal; best = key;
+    }
+    if (best == 1e30) return vec4(0);
+    vec3 light = vec3(0);
+    if (any(greaterThan(reflectance,vec3(0)))) {
+        for (uint i=0u;i<worldLightCount();++i) {
+            vec3 L, incoming;
+            if (worldLightSample(i,p,n,L,incoming)) light += incoming * max(dot(n,L),0.0);
+        }
+    }
+    return vec4(reflectance * light / bouncePi, 1.0);
+}
+void main() {
+    ivec2 tile = ivec2(gl_WorkGroupID.xy);
+    ivec2 full = textureSize(receiverDepth,0);
+    vec2 uv = (vec2(tile)+0.5)/vec2(imageSize(outputIrradiance));
+    ivec2 pixel = min(ivec2(uv*vec2(full)),full-1);
+    uv = (vec2(pixel)+0.5)/vec2(full);
+    float depth = texelFetch(receiverDepth,pixel,0).r;
+    uint lane = gl_LocalInvocationIndex;
+    if (frame.counts.z == 0u || depth >= 1.0 || !lightSceneAvailable(worldLights.header.z == 1u)) {
+        if (lane==0u) imageStore(outputIrradiance,tile,vec4(0));
+        return;
+    }
+    vec2 ndc = vec2(uv.x*2.0-1.0,1.0-uv.y*2.0) - frame.jitter.xy;
+    vec4 homogeneous = frame.inverseViewProjection * vec4(ndc,depth,1);
+    vec3 p = homogeneous.xyz / homogeneous.w;
+    vec3 n = normalize(texelFetch(receiverNormal,pixel,0).xyz*2.0-1.0);
+    vec3 origin = p + n*0.0002;
+    vec3 tangent = normalize(cross(abs(n.y)<0.9 ? vec3(0,1,0) : vec3(1,0,0),n));
+    vec3 bitangent = cross(n,tangent);
+    GeometryNode root = geometryTop.data[0];
+    float farT = length(max(abs(root.hi.xyz-origin),abs(root.lo.xyz-origin))) + 0.01;
+    vec4 sum = vec4(0);
+    uint count = frame.counts.z;
+    for (uint i=lane;i<count;i+=64u) {
+        float r2 = (float(i)+0.5)/float(count);
+        float angle = (float(bitfieldReverse(i))*2.3283064365386963e-10 + 0.137)*2.0*bouncePi;
+        vec3 ray = n*sqrt(1.0-r2) + sqrt(r2)*(tangent*cos(angle)+bitangent*sin(angle));
+        sum += incidentRadiance(origin,ray,farT);
+    }
+    sums[lane]=sum;
+    barrier();
+    for (uint stride=32u;stride>0u;stride/=2u) {
+        if(lane<stride) sums[lane]+=sums[lane+stride];
+        barrier();
+    }
+    if (lane==0u) imageStore(outputIrradiance,tile,sums[0]*vec4(vec3(bouncePi),1)/float(count));
+}

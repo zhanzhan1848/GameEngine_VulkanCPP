@@ -42,6 +42,8 @@ public:
     void read_async(const std::string& vpath, size_t max_bytes,
                     std::function<void(bool, std::string)> callback);
 
+    bool has_pending_reads() const { return pending_reads_.load() != 0; }
+
     // Lifecycle.
     void initialize();
     void shutdown();
@@ -60,6 +62,7 @@ private:
     std::condition_variable queue_cv_;
     std::deque<std::function<void()>> work_queue_;
     std::atomic<bool>       stop_{false};
+    std::atomic<size_t>     pending_reads_{};
 
     void worker_loop();
 

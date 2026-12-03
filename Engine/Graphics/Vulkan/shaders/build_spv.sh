@@ -197,10 +197,10 @@ freshness_candidates_for_spv() {
         Lumen/SurfaceCacheCaptureWrite.comp.spv|Lumen/SurfaceCacheCaptureClear.comp.spv)
             printf '%s\n' "$DEST_DIR/Lumen/SurfaceCacheCapture.comp"
             ;;
-        Forward/DeferredLighting_probeocc.frag.spv|Forward/DeferredLighting_specocc.frag.spv)
+        Forward/DeferredLighting_world_atlas.frag.spv|Forward/DeferredLighting_world.frag.spv|Forward/DeferredLighting_probeocc.frag.spv|Forward/DeferredLighting_specocc.frag.spv)
             printf '%s\n' "$DEST_DIR/Forward/DeferredLighting.frag"
             ;;
-        Lumen/SurfaceCacheLightEval_pi.comp.spv|Lumen/SurfaceCacheLightEval_pi_r2.comp.spv|Lumen/SurfaceCacheLightEval_r2.comp.spv)
+        Lumen/SurfaceCacheLightEval_world_atlas.comp.spv|Lumen/SurfaceCacheLightEval_world.comp.spv|Lumen/SurfaceCacheLightEval_pi.comp.spv|Lumen/SurfaceCacheLightEval_pi_r2.comp.spv|Lumen/SurfaceCacheLightEval_r2.comp.spv)
             printf '%s\n' "$DEST_DIR/Lumen/SurfaceCacheLightEval.comp"
             ;;
         *.spv)
@@ -564,6 +564,24 @@ if [ -f "$src" ]; then
     rm -rf "$tmpdir"
 else echo "MISS  PostProcess/Toon.comp (skipped)"; fi
 
+# Compile the ordinary card raster and both diagnostic MRT layouts from the
+# same material evaluation. The two audit vertex and fragment interfaces match.
+for stage in vert frag; do
+    for variant in base writer geometry; do
+        defines=()
+        suffix=""
+        if [ "$variant" != base ]; then
+            suffix="_$variant"
+            defines+=(-DSC_CAPTURE_SOURCE_AUDIT_VARIANT=1)
+        fi
+        if [ "$variant" = geometry ]; then
+            defines+=(-DSC_CAPTURE_GEOMETRY_AUDIT_VARIANT=1)
+        fi
+        glslangValidator --quiet -V "${defines[@]}" "$DEST_DIR/Nanite/CardCapture.$stage" \
+            -o "$DEST_DIR/Nanite/CardCapture$suffix.$stage.spv" || SPV_FAILURES=$((SPV_FAILURES+1))
+    done
+done
+
 # VSM shadow moments fragment (entry main) — lone fragment; the vertex stage
 # reuses ShadowDepth.spv's shadow_depth_vs. Mirrors
 # EngineTest/shaders/ShadowMoments.metal (entry shadow_moments_fs).
@@ -669,6 +687,9 @@ LUMEN_GLSL_ENTRIES=( "ssao_trace" "ssao_filter" "ddgi_gi_gather" "fusion_indirec
 LUMEN_GLSL_STAGES=("comp" "comp" "comp" "frag" "frag" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp" "comp")
 # Keep the parallel name/entry/stage arrays in lockstep. SurfaceCacheShadow
 # and FroxelReproject are ordinary entries in the base arrays above.
+LUMEN_GLSL_NAMES+=( "Lumen/WorldBounceReference" )
+LUMEN_GLSL_ENTRIES+=( "main" )
+LUMEN_GLSL_STAGES+=( "comp" )
 LUMEN_GLSL_NAMES+=( "Lumen/SCSurfaceLookupTest" )
 LUMEN_GLSL_ENTRIES+=( "sc_surface_lookup_test" )
 LUMEN_GLSL_STAGES+=( "comp" )
@@ -775,7 +796,9 @@ else
 fi
 rm -rf "$tmpdir"
 
-for v in "SurfaceCacheLightEval_pi:" \
+for v in "SurfaceCacheLightEval_world_atlas:PRIMAL_WORLD_SHADOW_ATLAS" \
+         "SurfaceCacheLightEval_world:PRIMAL_WORLD_LIGHTS" \
+         "SurfaceCacheLightEval_pi:" \
          "SurfaceCacheLightEval_r2:PRIMAL_SC_GATHER_R2" \
          "SurfaceCacheLightEval_pi_r2:PRIMAL_SC_GATHER_R2"; do
     out_name="${v%%:*}"; define="${v#*:}"
@@ -794,7 +817,9 @@ for v in "SurfaceCacheLightEval_pi:" \
     rm -rf "$tmpdir"
 done
 
-for v in "DeferredLighting_specocc:PRIMAL_SPEC_OCC" \
+for v in "DeferredLighting_world_atlas:PRIMAL_WORLD_SHADOW_ATLAS" \
+         "DeferredLighting_world:PRIMAL_WORLD_LIGHTS" \
+         "DeferredLighting_specocc:PRIMAL_SPEC_OCC" \
          "DeferredLighting_probeocc:PRIMAL_PROBE_OCC"; do
     out_name="${v%%:*}"; define="${v#*:}"
     if ! glslangValidator --quiet -V -I"$DEST_DIR" "-D$define" \

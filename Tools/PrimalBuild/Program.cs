@@ -50,8 +50,20 @@ internal static class PrimalBuild
     {
         string? projectFile = null;
         var saveOnly = false;
-        foreach (var arg in args)
+        string? worldOutput = null;
+        for (int index = 0; index < args.Length; ++index)
         {
+            var arg = args[index];
+            if (arg == "--export-world")
+            {
+                if (worldOutput != null || ++index >= args.Length || args[index].StartsWith("--"))
+                {
+                    Fail(2, "--export-world requires one output directory", "primal-build <project.primal> --export-world <directory>");
+                    return 2;
+                }
+                worldOutput = args[index];
+                continue;
+            }
             if (arg == "--save-only") saveOnly = true;
             else if (arg.EndsWith(".primal", StringComparison.OrdinalIgnoreCase)) projectFile = arg;
             else if (arg is "-h" or "--help")
@@ -60,7 +72,7 @@ internal static class PrimalBuild
                     primal-build — 场景/项目离线打包（断链路线 A）
 
                     用法:
-                      primal-build <project.primal> [--save-only]
+                      primal-build <project.primal> [--save-only | --export-world <directory>]
 
                     stdout=JSON（打包摘要），stderr=日志；退出码 0/2/4
                     """);
@@ -89,6 +101,21 @@ internal static class PrimalBuild
         {
             Fail(4, $"项目打开失败（迁移/清单校验）：{projectFile}", "查看 stderr 日志定位");
             return 4;
+        }
+
+        if (worldOutput != null)
+        {
+            if (saveOnly)
+            {
+                Fail(2, "--save-only and --export-world are mutually exclusive", "Choose one operation");
+                return 2;
+            }
+            var entry = project.ActiveScene ?? project.Scenes.FirstOrDefault()
+                ?? throw new InvalidDataException("Project has no entry scene");
+            PrimalEditor_Avalonia.Content.AssetRegistry.Initialize(project.ContentPath, project.Path);
+            var path = PrimalEditor_Avalonia.Content.RuntimeWorldExporter.Export(project, entry, worldOutput);
+            Console.Out.WriteLine(JsonSerializer.Serialize(new { ok = true, data = new { path, entry = entry.Guid.Value, scenes = project.Scenes.Count } }, JsonOpts));
+            return 0;
         }
 
         // manifest 类型由 BuildPipeline 返回值推断

@@ -39,9 +39,8 @@ LightType MapLightType(graphics::light::type t) {
 } // anonymous namespace
 
 void SyncLightsFromECS(RenderScene& scene) {
-    // Clear last frame's snapshot before re-pushing current ECS state.
-    // RenderScene::AddLight locks per-call, but ClearLights is one lock.
-    scene.ClearLights();
+    thread_local utl::vector<RenderLight> next;
+    next.clear();
 
     const u64 count = game_entity::entity_count();
     const component_mask light_mask = bit_mask(component_bit::Light);
@@ -100,10 +99,12 @@ void SyncLightsFromECS(RenderScene& scene) {
         rl.direction   = direction;
         rl.innerCone   = std::cos(lc.umbra());
         rl.outerCone   = std::cos(lc.penumbra());
-        rl.castShadow  = false;  // Light component doesn't expose castShadow yet.
+        rl.castShadow  = lc.casts_shadow();
+        rl.photometric = lc.is_photometric();
 
-        scene.AddLight(rl);
+        next.push_back(rl);
     }
+    scene.SwapLights(next);
 }
 
 } // namespace primal::graphics::scene_sync

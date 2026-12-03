@@ -47,5 +47,6 @@ move_event task_update(const navigation_asset& a, move_task& t, const math::v3& 
 
 // 取消任务（幂等）。
 void task_cancel(move_task& t);
+u64 next_task_id();
 
 } // namespace primal::navigation

@@ -13,6 +13,7 @@
 #include "EngineAPI/GameEntity.h"
 #include "EngineAPI/GameEntity_impl.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -182,11 +183,8 @@ const char* owner_label(u64 entity)
 void emit_string_event(const char* event_name, u64 entity)
 {
     std::string payload = std::string("entity=") + owner_label(entity);
-    const size_t len = payload.size() + 1;
-    char* buf = new char[len];
-    std::memcpy(buf, payload.c_str(), len);
-    script::script_event_bus::instance().emit_by_name(
-        event_name, buf, (u64)len, [](void* p) { delete[] static_cast<char*>(p); });
+    payload.push_back('\0'); // Preserve the original ABI payload length.
+    script::script_event_bus::instance().emit_portable_bytes(event_name, payload);
 }
 
 // 事件名订阅（引用计数；handler 捕获名字，drain 时给所有引用方计数）。
@@ -355,6 +353,91 @@ void clear()
     r.trace_overflow = false;
     r.frame = 0;
     r.warned.clear();
+}
+
+entity_progress capture_progress(u64 owner)
+{
+    entity_progress result;
+    const auto& r = rt();
+    if (const auto it = r.machine_by_entity.find(owner); it != r.machine_by_entity.end()) {
+        const auto& m = r.machines[it->second];
+        result.machines.push_back({m.current, m.time_in_state, m.counts, 0});
+    }
+    for (const auto& t : r.triggers) if (t.owner == owner)
+        result.triggers.push_back({t.event, t.age, t.counts, u32(t.prev) | (u32(t.armed) << 1)});
+    for (const auto& t : r.tasks) if (t.owner == owner)
+        result.tasks.push_back({t.id, t.age, t.counts, static_cast<u32>(t.state)});
+    return result;
+}
+
+bool restore_progress(u64 owner, const entity_progress& saved, bool apply)
+{
+    auto& r = rt();
+    auto counts_valid = [](const rule_progress& p, const auto& referenced) {
+        return std::isfinite(p.elapsed) && p.elapsed >= 0 &&
+            std::all_of(p.counts.begin(), p.counts.end(),
+                        [&](const auto& kv) { return referenced.count(kv.first) != 0; });
+    };
+    auto mi = r.machine_by_entity.find(owner);
+    if (saved.machines.size() != (mi == r.machine_by_entity.end() ? 0u : 1u)) return false;
+    if (!saved.machines.empty()) {
+        auto& m = r.machines[mi->second];
+        const auto& p = saved.machines.front();
+        if (!has_state(m.states, p.key) || !counts_valid(p, m.referenced) || p.flags) return false;
+        if (apply) { m.current = p.key; m.time_in_state = p.elapsed; m.counts = p.counts; }
+    }
+    size_t n = 0;
+    for (auto& t : r.triggers) if (t.owner == owner) {
+        if (n >= saved.triggers.size()) return false;
+        const auto& p = saved.triggers[n++];
+        if (t.event != p.key || !counts_valid(p, t.referenced) || p.flags > 3) return false;
+        if (apply) { t.prev = p.flags & 1; t.armed = p.flags & 2; t.age = p.elapsed; t.counts = p.counts; }
+    }
+    if (n != saved.triggers.size()) return false;
+    n = 0;
+    for (auto& t : r.tasks) if (t.owner == owner) {
+        if (n >= saved.tasks.size()) return false;
+        const auto& p = saved.tasks[n++];
+        if (t.id != p.key || !counts_valid(p, t.referenced) || p.flags > u32(task_state::failed)) return false;
+        if (apply) { t.state = static_cast<task_state>(p.flags); t.age = p.elapsed; t.counts = p.counts; }
+    }
+    return n == saved.tasks.size();
+}
+
+void restore_frame(u32 frame) { rt().frame = frame; }
+
+void remove_entity(u64 owner)
+{
+    auto& r = rt();
+    if (r.has_builder && r.builder.owner == owner) {
+        r.has_builder = false;
+        r.builder = {};
+    }
+    if (r.task_building && r.task_builder_state.owner == owner) {
+        r.task_building = false;
+        r.task_builder_state = {};
+    }
+    auto detach = [&](const auto& rule) {
+        if (rule.owner != owner) return false;
+        for (const auto& name : rule.referenced) {
+            auto it = r.name_subs.find(name);
+            if (it != r.name_subs.end() && --it->second.refs == 0) {
+                script::script_event_bus::instance().unsubscribe(it->second.sub_id);
+                r.name_subs.erase(it);
+            }
+        }
+        return true;
+    };
+    std::erase_if(r.machines, detach);
+    std::erase_if(r.triggers, detach);
+    std::erase_if(r.tasks, detach);
+    r.machine_by_entity.clear();
+    for (u32 i = 0; i < r.machines.size(); ++i) r.machine_by_entity[r.machines[i].owner] = i;
+    if (const auto it = r.entity_to_name.find(owner); it != r.entity_to_name.end()) {
+        const auto named = r.name_to_entity.find(it->second);
+        if (named != r.name_to_entity.end() && named->second == owner) r.name_to_entity.erase(named);
+        r.entity_to_name.erase(it);
+    }
 }
 
 const char* last_error()

@@ -258,16 +258,18 @@ public sealed class EntityCommands
 
     [CliCommand("light.set",
         Description = "按 guid 修改实体上的 Light 组件参数。所有字段可选——只传的字段生效。" +
-                      "lightType 取值 Directional/Point/Spot；intensity/range 必须 ≥ 0；color 为 RGB 线性值 0..1。" +
+                      "lightType 取值 Directional/Point/Spot；range 为米，intensity/range ≥ 0，color 为线性 RGB 0..1。新灯强度为 lux（方向）或总流明（点/聚光），旧灯沿用旧强度。" +
+                      "innerHalfAngleDegrees 和 outerHalfAngleDegrees 为灯轴起算的半角，0 ≤ 内 ≤ 外 ≤ 90 度，越界返回 INVALID_PARAMS。" +
                       "修改后立即推送引擎（与 Inspector 编辑同路径），记入 undo。" +
                       "实体没有 Light 组件返回 NOT_FOUND（先 entity.create kind=Light/DirectionalLight）。",
         Example = """{"entityGuid":"…","intensity":8,"color":[1,0.5,0.2]}""")]
     public object SetLight(Guid entityGuid, LightType? lightType = null, float? intensity = null,
-        Vec3? color = null, float? range = null, bool? castShadow = null, bool? isEnabled = null)
+        Vec3? color = null, float? range = null, bool? castShadow = null, bool? isEnabled = null,
+        float? innerHalfAngleDegrees = null, float? outerHalfAngleDegrees = null)
     {
         if (lightType == null && intensity == null && color == null && range == null
-            && castShadow == null && isEnabled == null)
-            throw CliError.InvalidParams("至少提供 lightType/intensity/color/range/castShadow/isEnabled 之一",
+            && castShadow == null && isEnabled == null && innerHalfAngleDegrees == null && outerHalfAngleDegrees == null)
+            throw CliError.InvalidParams("至少提供一项灯光参数",
                 "示例: {\"intensity\":8,\"color\":[1,0.5,0.2]}");
         if (intensity is { } i && i < 0) throw CliError.InvalidParams("intensity 必须 ≥ 0");
         if (range is { } rg && rg < 0) throw CliError.InvalidParams("range 必须 ≥ 0");
@@ -279,6 +281,13 @@ public sealed class EntityCommands
             ?? throw CliError.NotFound($"实体 '{entity.Name}' 没有 Light 组件",
                 "scene.tree 查看组件；用 entity.create kind=Light 先创建灯光实体");
 
+        if (innerHalfAngleDegrees.HasValue || outerHalfAngleDegrees.HasValue)
+        {
+            var inner = innerHalfAngleDegrees ?? light.InnerHalfAngleDegrees;
+            var outer = outerHalfAngleDegrees ?? light.OuterHalfAngleDegrees;
+            if (!float.IsFinite(inner) || !float.IsFinite(outer) || inner < 0f || inner > outer || outer > 90f)
+                throw CliError.InvalidParams("聚光半角须满足 0 ≤ innerHalfAngleDegrees ≤ outerHalfAngleDegrees ≤ 90");
+        }
         var worldEditor = RequireWorldEditor();
         var old = LightSnapshot.From(light);
         var newData = old with
@@ -289,6 +298,8 @@ public sealed class EntityCommands
             ColorG = color?.Y ?? old.ColorG,
             ColorB = color?.Z ?? old.ColorB,
             Range = range ?? old.Range,
+            UmbraRad = innerHalfAngleDegrees is float innerDeg ? innerDeg * (MathF.PI / 180f) : old.UmbraRad,
+            PenumbraRad = outerHalfAngleDegrees is float outerDeg ? outerDeg * (MathF.PI / 180f) : old.PenumbraRad,
             CastShadow = castShadow ?? old.CastShadow,
             IsEnabled = isEnabled ?? old.IsEnabled,
         };
@@ -305,6 +316,9 @@ public sealed class EntityCommands
             color = new[] { light.ColorR, light.ColorG, light.ColorB },
             intensity = light.Intensity,
             range = light.Range,
+            innerHalfAngleDegrees = light.InnerHalfAngleDegrees,
+            outerHalfAngleDegrees = light.OuterHalfAngleDegrees,
+            photometric = light.Photometric,
             castShadow = light.CastShadow,
             isEnabled = light.IsEnabled,
         };
@@ -313,48 +327,8 @@ public sealed class EntityCommands
     private static void PushLight(WorldEditorViewModel worldEditor, GameEntity entity, LightComponent light)
     {
         if (!NativeEngineBridge.IsLoaded) return;
-        var nativeId = worldEditor.GetNativeEntityId(entity);
-        if (nativeId == 0) return; // 实体尚未同步到引擎（引擎未加载/同步器未跑）——文档已改，引擎侧等 Sync
-        NativeEngineBridge.SetEntityLight(nativeId,
-            (uint)light.LightType,
-            light.Intensity,
-            new[] { light.ColorR, light.ColorG, light.ColorB },
-            light.Range,
-            light.UmbraAngle,
-            light.PenumbraAngle,
-            light.IsEnabled);
-    }
-
-    private sealed record LightSnapshot
-    {
-        public LightType LightType { get; init; }
-        public float ColorR { get; init; }
-        public float ColorG { get; init; }
-        public float ColorB { get; init; }
-        public float Intensity { get; init; }
-        public float Range { get; init; }
-        public bool CastShadow { get; init; }
-        public bool IsEnabled { get; init; }
-
-        public static LightSnapshot From(LightComponent l) => new()
-        {
-            LightType = l.LightType,
-            ColorR = l.ColorR, ColorG = l.ColorG, ColorB = l.ColorB,
-            Intensity = l.Intensity,
-            Range = l.Range,
-            CastShadow = l.CastShadow,
-            IsEnabled = l.IsEnabled,
-        };
-
-        public void ApplyTo(LightComponent l)
-        {
-            l.LightType = LightType;
-            l.ColorR = ColorR; l.ColorG = ColorG; l.ColorB = ColorB;
-            l.Intensity = Intensity;
-            l.Range = Range;
-            l.CastShadow = CastShadow;
-            l.IsEnabled = IsEnabled;
-        }
+        if (worldEditor.RuntimeEntityMap.GetEntityId(entity.EntityGuid) is not uint nativeId) return;
+        NativeEngineBridge.UpdateEntityLight(nativeId, light);
     }
 
     // undo/redo 两个方向都重推引擎，避免撤销后引擎残留新值的漂移。

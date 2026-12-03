@@ -26,7 +26,7 @@ public interface INativeEngineBridgeLike
     bool SetTransformParent(uint child, uint parent) => parent == NativeEngineBridge.InvalidEntityId;
     void SetLocalTransform(uint id, float[] position, float[] rotation, float[] scale) =>
         SetEntityTransform(id, position, rotation, scale);
-    uint AddEntityLight(uint entityId, uint lightType, float intensity, float[] colorRgb, float range, float umbraRad, float penumbraRad, bool isEnabled);
+    uint AddEntityLight(uint entityId, Components.LightComponent light);
     bool ParticleEnsureSystems();
     uint ParticleEmitterConfigSize();
     uint EmitterCreateForEntity(uint entityId, byte[] config);
@@ -232,8 +232,8 @@ public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
         NativeEngineBridge.SetEntityTransformParent((uint)mesh, source);
     }
 
-    public uint AddEntityLight(uint entityId, uint lightType, float intensity, float[] colorRgb, float range, float umbraRad, float penumbraRad, bool isEnabled) =>
-        NativeEngineBridge.AddEntityLight(entityId, lightType, intensity, colorRgb, range, umbraRad, penumbraRad, isEnabled);
+    public uint AddEntityLight(uint entityId, Components.LightComponent light) =>
+        NativeEngineBridge.AddEntityLightV2(entityId, light);
 
     public ulong ScriptCreateForEntity(uint entityId, string luaPath, string[]? paramKeys, string[]? paramValues) =>
         NativeEngineBridge.ScriptCreateForEntity(entityId, luaPath, paramKeys, paramValues);

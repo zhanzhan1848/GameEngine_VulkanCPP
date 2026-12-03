@@ -213,7 +213,7 @@ public sealed class SceneRuntimeSynchronizerBuiltinSphereTests
 
         public void DestroyEntity(uint entityId) { Calls.Add($"destroy({entityId})"); Alive.Remove(entityId); }
         public void SetEntityTransform(uint entityId, float[] position, float[] rotation, float[] scale) { Calls.Add($"transform({entityId})"); }
-        public uint AddEntityLight(uint entityId, uint lightType, float intensity, float[] colorRgb, float range, float umbraRad, float penumbraRad, bool isEnabled) { Calls.Add($"light({entityId})"); return entityId; }
+        public uint AddEntityLight(uint entityId, PrimalEditor_Avalonia.Components.LightComponent light) { Calls.Add($"light({entityId})"); return entityId; }
         public uint AddEntityCamera(uint entityId, uint projectionType, float fieldOfView, float aspectRatio, float nearZ, float farZ, float[] upVector) { Calls.Add($"camera({entityId})"); return entityId; }
 
         // === 物理组件（M2-D，测试桩） ===

@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include "Graphics/Scene/WorldLightBinding.h"
 
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
@@ -11,6 +12,7 @@ namespace nanite { class GPUDrivenDrawPipeline; }
 namespace lumen { class LumenSSAOPass; }
 
 struct DeferredLightingInputs {
+    WorldLightBinding world_lights;
     nanite::GPUDrivenDrawPipeline* gpu_draw_pipeline = nullptr;
     lumen::LumenSSAOPass* ssao_pass = nullptr;
 
@@ -72,7 +74,7 @@ class DeferredLightingModule {
 public:
     bool Initialize(rhi::RHIDeviceBase* device,
                     rhi::ShaderHandle vertex_shader, rhi::ShaderHandle pixel_shader,
-                    u32 render_width, u32 render_height);
+                    u32 render_width, u32 render_height, bool world_lights = false, bool shadow_atlas = false);
     void Shutdown();
 
     DeferredLightingOutputs AddPasses(rendergraph::RenderGraph& graph, const DeferredLightingInputs& inputs);
@@ -107,6 +109,8 @@ public:
 
 private:
     rhi::RHIDeviceBase* device_ = nullptr;
+    bool world_lights_ = false;
+    bool shadow_atlas_ = false;
     u32 render_width_ = 0;
     u32 render_height_ = 0;
 

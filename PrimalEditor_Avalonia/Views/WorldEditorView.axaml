@@ -143,7 +143,7 @@
                         <ComboBox MinWidth="110"
                                   ItemsSource="{Binding RunModeOptions}"
                                   SelectedIndex="{Binding RunModeIndex}"
-                                  ToolTip.Tip="Run 路线：Player Window=外部 PrimalPlayer 默认窗口；Fixed Resolution=固定分辨率窗口（确定性录制）；Render Surface=编辑器内嵌渲染表面直接跑 runtime 渲染路径（Stop 退出）"/>
+                                  ToolTip.Tip="Run 路线：Player Window=当前场景；Fixed Resolution=固定分辨率；Render Surface=编辑器预览；Project World=导出项目全部场景并以当前场景为入口运行（切场和存档）"/>
                         <TextBox Width="50" Height="24" Text="{Binding RunWidth}"
                                  IsVisible="{Binding IsFixedResolutionMode}"
                                  VerticalAlignment="Center" VerticalContentAlignment="Center"
@@ -154,6 +154,8 @@
                                  ToolTip.Tip="固定分辨率高度（像素）"/>
                         <!-- Run 录制（Part B）：player 进程内逐帧 PNG 捕获（渲染帧与捕获帧
                              1:1，无丢帧），录满帧数自动退出；产物在 <project>/Captures/。 -->
+                        <CheckBox Content="World GI" IsVisible="{Binding CanRunWorldGI}" IsChecked="{Binding RunWorldGI}"
+                                  ToolTip.Tip="Run Vulkan Player with world-space card lighting and software shadows"/>
                         <CheckBox Name="RecCheck" Content="Rec" VerticalAlignment="Center" Margin="6,0,0,0"
                                   IsChecked="{Binding RecordOnRun}"
                                   ToolTip.Tip="Run 时录制：PrimalPlayer 逐帧 PNG（渲染帧与捕获帧 1:1，无丢帧），录满自动退出"/>

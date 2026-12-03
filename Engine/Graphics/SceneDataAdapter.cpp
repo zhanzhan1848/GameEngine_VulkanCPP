@@ -10,6 +10,8 @@
 #include "Material.h"
 #include "MaterialInstance.h"
 #include "Content/ContentToEngine.h"
+#include "Utilities/Hash.h"
+#include <unordered_map>
 #include "Graphics/RHI/Core/RHIMeshAsset.h"
 #include "Engine/Common/CoreLogStream.h"
 
@@ -88,7 +90,8 @@ private:
 //   data: 二进制数据指针
 //   size: 数据大小
 // 返回: 加载的网格信息列表
-utl::vector<SceneDataMeshInfo> SceneDataAdapter::LoadRenderItemData(rhi::RHIDeviceBase* device, const void* data, u32 size) {
+utl::vector<SceneDataMeshInfo> SceneDataAdapter::LoadRenderItemData(rhi::RHIDeviceBase* device, const void* data, u32 size,
+                                                                  bool pipelineBaseLodOnly) {
     utl::vector<SceneDataMeshInfo> result;
     if (!data || !device) return result;
 
@@ -120,7 +123,7 @@ utl::vector<SceneDataMeshInfo> SceneDataAdapter::LoadRenderItemData(rhi::RHIDevi
 
         if (isPipelineFormat) {
             bool cardBakeError = false;
-            auto pipelineResult = LoadPipelineFormat(device, data, size, cardBakeError);
+            auto pipelineResult = LoadPipelineFormat(device, data, size, cardBakeError, pipelineBaseLodOnly);
             if (!pipelineResult.empty()) {
                 return pipelineResult;
             }
@@ -1458,7 +1461,7 @@ ImportedResources SceneDataAdapter::ImportResources(const void* data, u32 size) 
 //   [u32 magic_sdf][sdf data...]
 // ============================================================================
 utl::vector<SceneDataMeshInfo> SceneDataAdapter::LoadPipelineFormat(
-    rhi::RHIDeviceBase* device, const void* data, u32 size, bool& cardBakeError) {
+    rhi::RHIDeviceBase* device, const void* data, u32 size, bool& cardBakeError, bool baseLodOnly) {
 
     utl::vector<SceneDataMeshInfo> result;
     cardBakeError = false;
@@ -1511,10 +1514,14 @@ utl::vector<SceneDataMeshInfo> SceneDataAdapter::LoadPipelineFormat(
 
     struct MatInfo { std::string name, diffuse, normal; };
     utl::vector<MatInfo> materials(numMaterials);
+    std::unordered_map<u32, s32> materialByNameHash;
     for (u32 i = 0; i < numMaterials; ++i) {
         materials[i].name = readString();
         materials[i].diffuse = readString();
         materials[i].normal = readString();
+        u32 hash{};
+        utl::MurmurHash3_x86_32(materials[i].name.data(), static_cast<int>(materials[i].name.size()), 123, &hash);
+        if (!materialByNameHash.emplace(hash, static_cast<s32>(i)).second) materialByNameHash[hash] = -1;
     }
 
     // Create Material + MaterialInstance objects (mirrors old parser).
@@ -1555,7 +1562,13 @@ utl::vector<SceneDataMeshInfo> SceneDataAdapter::LoadPipelineFormat(
             // --- pack_mesh_data (Compact Format) ---
             std::string meshName = readString();
             u32 lodId = readU32();
-            s32 matIdx = (s32)readU32();
+            const u32 materialKey = readU32();
+            s32 matIdx = materialKey < numMaterials ? static_cast<s32>(materialKey) : -1;
+            // OBJ and glTF importers may store the material-name hash in this field.
+            if (matIdx < 0 && materialKey != u32_invalid_id) {
+                if (auto it = materialByNameHash.find(materialKey); it != materialByNameHash.end())
+                    matIdx = it->second;
+            }
             u32 elemSize = readU32();
             u32 elemType = readU32();
             // A9: bit 0x10 flags the lightmap UV sidecar section; strip it so
@@ -1706,6 +1719,7 @@ utl::vector<SceneDataMeshInfo> SceneDataAdapter::LoadPipelineFormat(
                 }
             }
 
+            if (baseLodOnly && lodId != 0 && lodId != u32_invalid_id) continue;
             // --- Create RenderMesh (same as old parser) ---
             // Interleave position + element data into TARGET_VERTEX_STRIDE.
             utl::vector<u8> interleaved(vertCount * TARGET_VERTEX_STRIDE, 0);

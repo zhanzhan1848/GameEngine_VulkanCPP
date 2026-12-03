@@ -90,6 +90,21 @@ const float SHADOW_AMBIENT_SCALE = 0.05;
 // 漫反射分支维持 0.05 压制语义不变（当前 diffuse IBL=0，实际无操作）。
 const float SHADOW_SPECULAR_SCALE = 0.35;
 
+#ifdef PRIMAL_WORLD_SHADOW_ATLAS
+#define PRIMAL_WORLD_LIGHTS 1
+#define WORLD_CSM_BINDING 27
+#define WORLD_ATLAS_VIEWS_BINDING 25
+#define WORLD_ATLAS_DEPTH_BINDING 26
+#endif
+#ifdef PRIMAL_WORLD_LIGHTS
+#define WORLD_TABLE_BINDING 20
+#define GI_LIGHT_TLAS_BINDING 21
+#define GI_LIGHT_BLAS_BINDING 22
+#define GI_LIGHT_TRIANGLE_BINDING 23
+#define GI_LIGHT_INSTANCE_BINDING 24
+#include "../Lumen/WorldLights.glsl"
+#endif
+
 layout(set = 0, binding = 0) uniform ViewData {
     mat4 viewProjection;
     mat4 invViewProjection;
@@ -479,6 +494,32 @@ void main() {
         return;
     }
 
+#ifdef PRIMAL_WORLD_LIGHTS
+    vec3 Lo = vec3(0.0);
+    for (uint i = 0u; i < worldLightCount(); ++i) {
+        vec3 towardLight, incoming;
+        if (!worldLightSample(i, worldPos, N, towardLight, incoming)) continue;
+        float nl = max(dot(N, towardLight), 0.0);
+        if (shadowParams.z == 14.0) {
+            Lo += incoming * nl;
+            continue;
+        }
+        vec3 halfSum = V + towardLight;
+        vec3 halfVector = halfSum * inversesqrt(max(dot(halfSum, halfSum), 1e-12));
+        vec3 f = FresnelSchlick(max(dot(halfVector, V), 0.0), F0);
+        vec3 spec = DistributionGGX(N, halfVector, roughness) *
+                    GeometrySmith(N, V, towardLight, roughness) * f /
+                    (4.0 * NdotV * nl + 0.001);
+        vec3 lambert = (vec3(1.0) - f) * (1.0 - metallic) * albedo / PI;
+        Lo += (lambert + spec) * incoming * nl;
+    }
+    // World-space environment visibility is independent of the legacy sun.
+    shadowVisibility = 1.0;
+    if (shadowParams.z == 14.0) {
+        outColor = vec4(Lo, 1.0);
+        return;
+    }
+#else
     vec3 Lo = (diffuse + specular) * lightColor.rgb * NdotL * shadowVisibility
             * DIRECT_INTENSITY;
 
@@ -493,6 +534,7 @@ void main() {
         Lo += albedo * lightColor.rgb * trans * DIRECT_INTENSITY;
     }
 
+#endif
     outColor = vec4(Lo, 1.0);
     if (ambientLight.a < 0.5) return;
 

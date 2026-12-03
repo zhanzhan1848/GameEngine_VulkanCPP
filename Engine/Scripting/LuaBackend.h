@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Common/PrimitiveTypes.h"
+#include "Components/ScriptState.h"
 #include "Components/ScriptExternal.h"  // for property_visitor_c
 
 #include <memory>
@@ -29,6 +30,9 @@ struct LuaScriptInstance {
     LuaScriptType* type;        // back-pointer for lua_State + root table
     int instance_table_ref;     // this instance's table (LUA_REGISTRYINDEX ref)
     u64 entity_id;
+    bool pending_restore{};
+    u64 restore_order{};
+    int restore_params_ref{-2}; // LUA_NOREF
     u64 script_id;              // engine-returned id; key in instances_ map
 };
 
@@ -84,6 +88,14 @@ public:
 
     // Lookup a registered type by type_id. Returns nullptr if not found.
     LuaScriptType* find_type(u64 type_id);
+    u64 type_for_entity(u64 entity_id) const;
+    bool restoring_world = false;
+    u64 next_restore_order{};
+    bool finish_world_restore(std::string& error);
+    bool capture_event(const void* bytes, u64 size, void(*deleter)(void*),
+                       u64& type_id, script::StateValue& value, std::string& error);
+    static bool validate_event(const script::StateValue& value);
+    bool restore_event(u64 type_id, const std::string& name, const script::StateValue& value, bool apply);
 
     // Lookup a live instance by script_id. Returns nullptr if not found
     // (already destroyed or never created).

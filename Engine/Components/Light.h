@@ -18,6 +18,8 @@ struct init_info
     f32                 umbra{ 0.0f };
     f32                 penumbra{ 0.0f };
     bool                is_enabled{ true };
+    bool                cast_shadow{ false };
+    bool                photometric{ false }; // Directional lux, point/spot total lumens
 };
 
 light::component create(init_info info, game_entity::entity entity);

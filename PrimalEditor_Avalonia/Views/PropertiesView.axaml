@@ -181,7 +181,7 @@
                           ItemsSource="{Binding LightTypeOptions}"
                           SelectedItem="{Binding Light.LightType, Mode=TwoWay}"/>
 
-                <TextBlock Grid.Row="1" Grid.Column="0" Text="Intensity" VerticalAlignment="Center"
+                <TextBlock Grid.Row="1" Grid.Column="0" Text="{Binding Light.IntensityLabel}" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
                 <TextBox  Grid.Row="1" Grid.Column="1" Text="{Binding Light.Intensity, Mode=TwoWay}"/>
 
@@ -189,13 +189,13 @@
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
                 <TextBox  Grid.Row="2" Grid.Column="1" Text="{Binding Light.Range, Mode=TwoWay}"/>
 
-                <TextBlock Grid.Row="3" Grid.Column="0" Text="Umbra" VerticalAlignment="Center"
+                <TextBlock Grid.Row="3" Grid.Column="0" Text="Inner half-angle (°)" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
-                <TextBox  Grid.Row="3" Grid.Column="1" Text="{Binding Light.UmbraAngle, Mode=TwoWay}"/>
+                <TextBox  Grid.Row="3" Grid.Column="1" Text="{Binding Light.InnerHalfAngleDegrees, Mode=TwoWay}"/>
 
-                <TextBlock Grid.Row="4" Grid.Column="0" Text="Penumbra" VerticalAlignment="Center"
+                <TextBlock Grid.Row="4" Grid.Column="0" Text="Outer half-angle (°)" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
-                <TextBox  Grid.Row="4" Grid.Column="1" Text="{Binding Light.PenumbraAngle, Mode=TwoWay}"/>
+                <TextBox  Grid.Row="4" Grid.Column="1" Text="{Binding Light.OuterHalfAngleDegrees, Mode=TwoWay}"/>
 
                 <TextBlock Grid.Row="5" Grid.Column="0" Text="Color RGB" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>

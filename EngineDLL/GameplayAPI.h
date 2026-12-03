@@ -48,6 +48,7 @@ static_assert(sizeof(gameplay_trace_record_pod) == 120,
 
 // ---- 生命周期 ----
 EDITOR_INTERFACE void         GameplayClear(void);
+EDITOR_INTERFACE void         GameplayRemoveEntity(unsigned int entity);
 EDITOR_INTERFACE const char*  GameplayLastError(void);
 
 // ---- 名字表（宿主在实体创建后登记；谓词按名惰性解析）----

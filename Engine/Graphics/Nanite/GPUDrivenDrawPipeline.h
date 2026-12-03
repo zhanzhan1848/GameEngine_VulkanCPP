@@ -36,6 +36,7 @@ struct VisibilityBufferConfig {
     rhi::DataFormat format{ rhi::DataFormat::R32_UInt };
     bool enable_depth{ true };
     bool enable_conservative_rasterization{ false };
+    bool player_world_materials{ false };
 };
 
 // T4.6.5 part 39: Stage2/Stage3 mutual exclusion. Determines which raster
@@ -243,6 +244,17 @@ public:
     bool InitializeShadowResources(u32 num_instances, u32 max_clusters);
     void ShutdownShadowResources();
 
+    rhi::DescriptorSetLayoutHandle GetShadowDepthSetLayout() const { return shadow_depth_set_layout_; }
+    rhi::PipelineLayoutHandle GetShadowDepthLayout() const { return shadow_depth_layout_; }
+    rhi::PipelineHandle GetShadowDepthPipeline() const { return shadow_depth_pipeline_; }
+
+    bool CanSupplyShadowDepth(u32 count) const {
+        return shadow_initialized_ && count != 0 && count <= shadow_max_clusters_ &&
+               count == cluster_map_entry_count_ && count == cpu_meshlet_cache_.size() &&
+               shadow_depth_pipeline_ != rhi::handles::INVALID_PIPELINE &&
+               shadow_blit_pipeline_ != rhi::handles::INVALID_PIPELINE;
+    }
+
     bool ExecuteShadowCulling(rhi::RHICommandBuffer* cmd_buffer,
                               const RenderSceneSnapshot& scene_snapshot,
                               const DirectionalLightData& light_data,
@@ -329,7 +341,8 @@ public:
                                 rhi::ResourceHandle geometry_rt0 = rhi::handles::INVALID_RESOURCE,
                                 rhi::ResourceHandle geometry_rt1 = rhi::handles::INVALID_RESOURCE,
                                 rhi::ResourceHandle geometry_rt2 = rhi::handles::INVALID_RESOURCE,
-                                rhi::ResourceHandle geometry_rt3 = rhi::handles::INVALID_RESOURCE);
+                                rhi::ResourceHandle geometry_rt3 = rhi::handles::INVALID_RESOURCE,
+                                bool diffuse_reflectance = false);
 
     const ShadowFrameResources& GetShadowFrameResources(u32 buffer_index) const {
         return shadow_frames_[buffer_index % 3];

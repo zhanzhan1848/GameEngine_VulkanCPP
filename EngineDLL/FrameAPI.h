@@ -25,6 +25,10 @@ typedef struct RenderFrameParams {
 // Returns 1 on success, 0 on failure.
 u32 RenderFrame(const RenderFrameParams* params);
 
+// Create the full Vulkan render graph with the authored scene light table. Requires a live
+// Vulkan device. Returns zero if the direct lighting, card lighting or probe chain is unavailable.
+u32 CreateVulkanWorldGIPipeline(u64 device_handle);
+
 // Select a graphics::BuiltinScenePipeline on the scene-renderer path, between frames.
 // Returns 1 when applied. An unsupported preset leaves the current selection active.
 u32 PipelineSetBuiltinScenePipeline(u32 preset);

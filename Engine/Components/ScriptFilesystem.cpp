@@ -332,12 +332,14 @@ void ScriptFilesystem::read_async(const std::string& vpath, size_t max_bytes,
     auto path = *resolved;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        work_queue_.push_back([path, max_bytes, cb = std::move(callback)]() {
+        ++pending_reads_;
+        work_queue_.push_back([this, path, max_bytes, cb = std::move(callback)]() {
             auto content = read_file_with_limit(path, max_bytes);
             bool ok = content.has_value();
             std::string data = ok ? *content : "";
             post_to_main_thread(
                 [cb, ok, data = std::move(data)]() { cb(ok, std::move(data)); });
+            --pending_reads_;
         });
     }
     queue_cv_.notify_one();

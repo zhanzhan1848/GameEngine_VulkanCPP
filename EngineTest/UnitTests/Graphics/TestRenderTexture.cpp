@@ -107,7 +107,17 @@ public:
     // Resource Ops
     void CopyBuffer(ResourceHandle, ResourceHandle, uint64_t, uint64_t, uint64_t) override {}
     void CopyBufferToTexture(ResourceHandle, ResourceHandle, const BufferTextureCopyRegion*, uint32_t) override {}
-    void CopyTextureToBuffer(ResourceHandle, ResourceHandle, const BufferTextureCopyRegion*, uint32_t) override {}
+    void CopyTextureToBuffer(ResourceHandle, ResourceHandle dst, const BufferTextureCopyRegion* region, uint32_t) override {
+        const auto count = region->imageExtent.width * region->imageExtent.height;
+        std::vector<uint32_t> pixels(count, 0xff563412u);
+        auto* buffer = ResourceManager::Instance().GetResource(dst);
+        if (buffer) {
+            if (void* mapped = buffer->Map(0, count * sizeof(uint32_t))) {
+                std::memcpy(mapped, pixels.data(), count * sizeof(uint32_t));
+                buffer->Unmap();
+            }
+        }
+    }
     void BlitTexture(ResourceHandle, ResourceHandle, const TextureBlitRegion*, uint32_t, FilterMode) override {}
     void GenerateMipmaps(ResourceHandle) override {}
     // ResolveTexture not in base
@@ -225,8 +235,14 @@ public:
     PipelineHandle CreateComputePipeline(const ComputePipelineDesc& /*desc*/) override { return handles::INVALID_PIPELINE; }
     void DestroyPipeline(PipelineHandle /*handle*/) override {}
     
-    void* MapBuffer(ResourceHandle /*handle*/, u64 /*offset*/, u64 /*size*/) override { return nullptr; }
-    void UnmapBuffer(ResourceHandle /*handle*/) override {}
+    bool failMap = false;
+    void* MapBuffer(ResourceHandle handle, u64 offset, u64 size) override {
+        auto* resource = ResourceManager::Instance().GetResource(handle);
+        return resource && !failMap ? resource->Map(offset, size) : nullptr;
+    }
+    void UnmapBuffer(ResourceHandle handle) override {
+        if (auto* resource = ResourceManager::Instance().GetResource(handle)) resource->Unmap();
+    }
 
     RHIGarbageCollector& GetGarbageCollector() override {
         static RHIGarbageCollector gc;
@@ -365,8 +381,11 @@ TEST_CASE(TestRenderTextureReadBack) {
     
     ASSERT(texture.Create(&device, primal::id::invalid_id, desc));
     
-    uint32_t data[16];
+    uint32_t data[16]{};
     ASSERT(texture.ReadBack(&device, data, sizeof(data)));
+    ASSERT(std::all_of(std::begin(data), std::end(data), [](uint32_t v) { return v == 0xff563412u; }));
+    device.failMap = true;
+    ASSERT(!texture.ReadBack(&device, data, sizeof(data)));
 }
 
 int main() {

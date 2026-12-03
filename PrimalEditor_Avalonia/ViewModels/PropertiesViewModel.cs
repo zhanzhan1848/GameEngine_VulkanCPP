@@ -53,9 +53,9 @@ public class PropertiesViewModel : ViewModelBase
         get => _light;
         private set
         {
-            if (_light != null) _light.PropertyChanged -= OnLightPropertyChanged;
+            if (_light != null) _light.Edited -= OnLightsEdited;
             _light = value;
-            if (_light != null) _light.PropertyChanged += OnLightPropertyChanged;
+            if (_light != null) _light.Edited += OnLightsEdited;
         }
     }
 
@@ -1120,13 +1120,22 @@ public class PropertiesViewModel : ViewModelBase
         }
     }
 
-    // Live-push light edits to the engine so the viewport reflects color /
-    // intensity / type / range changes without a scene resync. Same native
-    // lookup pattern as PushTransformsToNative. Refresh()-driven events
-    // (selection changes) re-push identical state, which is harmless.
-    private void OnLightPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    private void OnLightsEdited(List<MSLight.Edit> edits)
     {
-        PushLightsToNative();
+        var entities = edits.Select(edit => edit.Entity).ToArray();
+        void Restore(bool redo)
+        {
+            foreach (var edit in edits)
+                if (edit.Entity.GetComponent<LightComponent>() is { } light)
+                    (redo ? edit.After : edit.Before).ApplyTo(light);
+            Light?.Refresh();
+            PushLightsToNative(entities);
+            MarkProjectDirty();
+        }
+
+        TryGetUndoRedo()?.Add(new DelegateAction("Edit light", () => Restore(false), () => Restore(true)));
+        PushLightsToNative(entities);
+        MarkProjectDirty();
     }
 
     // 物理组件（M2-D）：inspector 编辑 → Remove+Add 重物化原生 body
@@ -1243,10 +1252,8 @@ public class PropertiesViewModel : ViewModelBase
         }
     }
 
-    private void PushLightsToNative()
+    private void PushLightsToNative(IEnumerable<GameEntity> selected)
     {
-        var selected = _msEntity.SelectedEntities;
-        if (selected.Count == 0 || Light == null) return;
         if (!NativeEngineBridge.IsLoaded) return;
         var lifetime = Avalonia.Application.Current?.ApplicationLifetime
             as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime;
@@ -1259,16 +1266,8 @@ public class PropertiesViewModel : ViewModelBase
         {
             var light = entity.GetComponent<LightComponent>();
             if (light == null) continue;
-            var nativeId = worldEditor.GetNativeEntityId(entity);
-            if (nativeId == 0) continue;
-            NativeEngineBridge.SetEntityLight(nativeId,
-                (uint)light.LightType,
-                light.Intensity,
-                new[] { light.ColorR, light.ColorG, light.ColorB },
-                light.Range,
-                light.UmbraAngle,
-                light.PenumbraAngle,
-                light.IsEnabled);
+            if (worldEditor.RuntimeEntityMap.GetEntityId(entity.EntityGuid) is not uint nativeId) continue;
+            NativeEngineBridge.UpdateEntityLight(nativeId, light);
         }
     }
 

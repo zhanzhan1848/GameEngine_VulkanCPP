@@ -94,6 +94,10 @@ public:
                     rhi::ShaderHandle composite_ps,
                     u32 render_width, u32 render_height);
     void Shutdown();
+    bool IsInitialized() const {
+        return indirect_pipeline_ != rhi::handles::INVALID_PIPELINE &&
+               composite_pipeline_ != rhi::handles::INVALID_PIPELINE;
+    }
 
     // Debug/testing: resolved fusion intermediate outputs.
     // Phase 1d: 参数 = 绝对帧号（原 cbIdx 槽号废除）。indirect 返回上一完成

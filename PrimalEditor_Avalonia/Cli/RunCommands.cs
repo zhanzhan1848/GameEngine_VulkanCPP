@@ -23,6 +23,7 @@ public sealed class RunCommands
     [CliCommand("run.launch",
         Description = "按 mode 启动运行：" +
                       "window=导出运行时场景包并启动外部 PrimalPlayer（与工具栏 Run 按钮原路线相同）；" +
+                      "world=导出整个项目，启动 Player，并以当前场景作为可切换、可存档的世界入口；" +
                       "fixed=同样外部 PrimalPlayer，但按 width/height 固定窗口分辨率且不可缩放" +
                       "（width/height 像素，16..8192，默认 1280x720）；" +
                       "surface=不开外部进程，编辑器内嵌渲染表面直接跑 runtime 渲染路径" +
@@ -48,9 +49,10 @@ public sealed class RunCommands
         if (string.Equals(mode, "surface", StringComparison.OrdinalIgnoreCase))
             return LaunchInSurface(worldEditor, record, recordFrames, recordMetrics);
         if (!string.Equals(mode, "window", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(mode, "world", StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(mode, "fixed", StringComparison.OrdinalIgnoreCase))
             throw CliError.InvalidParams($"未知 mode '{mode}'",
-                "有效取值: window / fixed / surface");
+                "有效取值: window / fixed / surface / world");
 
         // window/fixed：经 VM 传递（RuntimeLauncher.Run 的唯一参数源），启动后恢复原值。
         var oldMode = worldEditor.RunModeIndex;
@@ -59,7 +61,7 @@ public sealed class RunCommands
         var oldRecord = worldEditor.RecordOnRun;
         var oldFrames = worldEditor.RecordFrames;
         var oldMetrics = worldEditor.RecordMetrics;
-        worldEditor.RunModeIndex = string.Equals(mode, "fixed", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+        worldEditor.RunModeIndex = mode.ToLowerInvariant() switch { "world" => 3, "fixed" => 1, _ => 0 };
         worldEditor.RunWidth = Math.Clamp(width, 16, 8192);
         worldEditor.RunHeight = Math.Clamp(height, 16, 8192);
         worldEditor.RecordOnRun = record;
@@ -180,6 +182,27 @@ public sealed class RunCommands
             }
         }
         return new { path, portable, files, bytes };
+    }
+
+    [CliCommand("run.world.export",
+        Description = "将已加载项目的所有场景、稳定实体标识和运行依赖导出到 .Primal/runtime/world，" +
+                      "以当前激活场景为入口，返回可搬移的 project.primalworld 路径。资源路径相对于包，" +
+                      "跨场景引用按场景和实体 GUID 定位。无项目或场景返回 NOT_READY，身份冲突、悬空引用或依赖不可读返回 ENGINE_ERROR 并保留上次清单。",
+        Example = "{}")]
+    public object ExportWorld()
+    {
+        var editor = EditorServices.WorldEditor;
+        if (editor?.Project is not { } project || editor.ActiveScene is not { } scene)
+            throw CliError.NotReady("需要已加载项目和激活场景", "先打开项目并激活入口场景");
+        try
+        {
+            var path = Content.RuntimeWorldExporter.Export(project, scene, entrySequence: Sequence.SequenceEditorState.Current);
+            return new { path, entry = scene.Guid.Value, scenes = project.Scenes.Count };
+        }
+        catch (Exception ex)
+        {
+            throw new CliError(CliErrorCodes.EngineError, ex.Message, "修复场景或资源后重新导出");
+        }
     }
 
     [CliCommand("run.stop",

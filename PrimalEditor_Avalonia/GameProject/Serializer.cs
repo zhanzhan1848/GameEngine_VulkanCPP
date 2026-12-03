@@ -117,7 +117,7 @@ public static class Serializer
         };
 
         foreach (var sceneGuid in document.Scenes)
-            project.Scenes.Add(new Scene { Guid = sceneGuid, Name = sceneGuid.Value.ToString("D") });
+            project.Scenes.Add(new Scene { Guid = sceneGuid, Name = sceneGuid.Value.ToString("D"), AwaitingPayload = true });
 
         if (document.DefaultScene is { } defaultGuid)
             project.ActiveScene = project.Scenes.FirstOrDefault(scene => scene.Guid == defaultGuid);
@@ -160,7 +160,7 @@ public static class Serializer
             try
             {
                 var loaded = LoadScene(path);
-                if (loaded == null)
+                if (loaded == null || loaded.Guid != scene.Guid)
                 {
                     Logger.Warning($"Scene payload unreadable, keeping empty placeholder: {path}");
                     continue;
@@ -174,7 +174,8 @@ public static class Serializer
                 foreach (var entity in loaded.Entities)
                     scene.Entities.Add(entity);
                 CopyEnvironment(loaded.Environment, scene.Environment);
-            scene.LightmapPage = loaded.LightmapPage;
+                scene.LightmapPage = loaded.LightmapPage;
+                scene.AwaitingPayload = false;
                 scene.EditorCamera.CopyFrom(loaded.EditorCamera);
             }
             catch (Exception ex)

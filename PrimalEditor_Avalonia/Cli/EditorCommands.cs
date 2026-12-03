@@ -93,6 +93,10 @@ public sealed class EditorCommands
                 color = new[] { light.ColorR, light.ColorG, light.ColorB },
                 intensity = light.Intensity,
                 range = light.Range,
+                innerHalfAngleDegrees = light.InnerHalfAngleDegrees,
+                outerHalfAngleDegrees = light.OuterHalfAngleDegrees,
+                photometric = light.Photometric,
+                isEnabled = light.IsEnabled,
                 castShadow = light.CastShadow,
             };
         }

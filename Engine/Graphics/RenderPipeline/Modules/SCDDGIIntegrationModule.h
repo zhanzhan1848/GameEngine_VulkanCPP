@@ -62,6 +62,10 @@ public:
                     rhi::ShaderHandle probe_irradiance_shader,
                     u32 render_width, u32 render_height);
     void Shutdown();
+    bool IsInitialized() const {
+        return card_radiance_pipeline_ != rhi::handles::INVALID_PIPELINE &&
+               probe_irradiance_pipeline_ != rhi::handles::INVALID_PIPELINE;
+    }
 
     void AddPass(rendergraph::RenderGraph& graph, const SCDDGIInputs& inputs);
 

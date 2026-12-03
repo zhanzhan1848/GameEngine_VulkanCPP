@@ -1748,6 +1748,34 @@ public static class NativeEngineBridge
     // ====== Light (LightAPI.cpp) ======
 
     // light_type: 0=point, 1=spot (enum graphics::light::type)
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl, EntryPoint = "AddEntityLightV2")]
+    private static extern uint _AddEntityLightV2(uint entityId, uint type, float intensity, float[] rgb, float range,
+        float innerHalfRad, float outerHalfRad, uint enabled, uint castShadow, uint photometric);
+
+    public static uint AddEntityLightV2(uint entityId, Components.LightComponent light)
+    {
+        if (!_isLoaded) return 0;
+        try
+        {
+            return _AddEntityLightV2(entityId, (uint)light.LightType, light.Intensity,
+                new[] { light.ColorR, light.ColorG, light.ColorB }, light.Range, light.UmbraAngle, light.PenumbraAngle,
+                light.IsEnabled ? 1u : 0u, light.CastShadow ? 1u : 0u, light.Photometric ? 1u : 0u);
+        }
+        catch (Exception ex) { Logger.Error("AddEntityLightV2 failed", ex); return 0; }
+    }
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl, EntryPoint = "SetEntityLightOptionsV2")]
+    private static extern uint _SetEntityLightOptionsV2(uint entityId, uint castShadow, uint photometric);
+
+    internal static void UpdateEntityLight(uint entityId, Components.LightComponent light)
+    {
+        if (!_isLoaded) return;
+        SetEntityLight(entityId, (uint)light.LightType, light.Intensity, new[] { light.ColorR, light.ColorG, light.ColorB },
+            light.Range, light.UmbraAngle, light.PenumbraAngle, light.IsEnabled);
+        try { _SetEntityLightOptionsV2(entityId, light.CastShadow ? 1u : 0u, light.Photometric ? 1u : 0u); }
+        catch (Exception ex) { Logger.Error("SetEntityLightOptionsV2 failed", ex); }
+    }
+
     [DllImport("PrimalEngine", EntryPoint = "AddEntityLight", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint _AddEntityLight(uint entityId, uint lightType, float intensity, float[] colorRgb, float range, float umbraRad, float penumbraRad, uint isEnabled);
     public static uint AddEntityLight(uint entityId, uint lightType, float intensity, float[] colorRgb, float range, float umbraRad, float penumbraRad, bool isEnabled)

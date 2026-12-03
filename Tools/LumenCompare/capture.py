@@ -99,10 +99,13 @@ def primal(args):
     # Existing final-frame driver provides the locked camera/reference lighting.
     command = [sys.executable, str(ROOT / 'scripts/sponza_reference.py'), 'vulkan',
                '--frame', str(frames[-1] - 1 + prep_views), '--output', str(output / 'final'), '--timeout', str(args.timeout)]
+    binary = args.binary.resolve() if args.binary else ROOT / 'Darwin/Debug/TestVulkanSponzaRenderGraph'
+    command.extend(['--binary', str(binary)])
     write(output / 'run.json', {'engine': 'primal', 'frames': frames, 'raw_startup': args.raw_startup,
           'ordinal_origin': 'first GI view after raster-only preparation and GI history recreation', 'raster_preparation_views': prep_views, 'command': command,
-          'binary_sha256': digest(ROOT / 'Darwin/Debug/TestVulkanSponzaRenderGraph'),
-          'model_sha256': digest(ROOT / 'EngineTest/assets/Sponza.model'),
+          'binary_sha256': digest(binary),
+          'model_sha256': digest(Path(env.get('PRIMAL_TEST_ASSET_DIR', ROOT / 'EngineTest/assets'))
+                                 / env.get('PRIMAL_TEST_MODEL', 'Sponza.model')),
           'observer': str(ROOT / 'Engine/Graphics/RenderGraph/LumenCompareCapture.h'),
           'observer_sha256': digest(ROOT / 'Engine/Graphics/RenderGraph/LumenCompareCapture.h'),
           'environment': {k: v for k, v in env.items() if k.startswith(('PRIMAL_', 'SC_', 'DDGI_', 'SPGI_', 'SPONZA_', 'LUMEN_COMPARE_', 'GI_'))}})
@@ -309,6 +312,7 @@ def main():
     p = sub.add_parser('prepare-ue'); p.add_argument('--project', type=Path, required=True)
     p.add_argument('--plugin', type=Path, required=True); p.add_argument('--output', type=Path, required=True)
     p = sub.add_parser('primal'); p.add_argument('--output', type=Path, required=True); p.add_argument('--timeout', type=int, default=240)
+    p.add_argument('--binary', type=Path, help='Vulkan test executable, including isolated builds')
     p.add_argument('--frames', help='increasing comma-separated frame ordinals')
     p.add_argument('--raw-startup', action='store_true', help='observe native startup without resource preparation or history reset')
     p.add_argument('--passes', help='comma-separated producer-name fragments')

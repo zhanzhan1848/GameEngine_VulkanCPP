@@ -1045,13 +1045,14 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
 // GetEngineDeviceHandle. Triggers InitializeSubsystems via SetLumenConfig(Low)
 // so forward_renderer_ exists for PipelineRegisterMeshEntity. Returns 1 on
 // success (including the "already created" case), 0 on failure.
-EDITOR_INTERFACE u32 CreateStandardRenderPipeline(u64 device_handle) {
-    if (g_owned_pipeline) return 1;
+static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi) {
+    if (g_owned_pipeline) return !world_gi || g_owned_pipeline->WorldGIReady();
     if (device_handle == 0) return 0;
     auto* device = reinterpret_cast<rhi::RHIDeviceBase*>(device_handle);
     if (!device) return 0;
 
-    auto* pipeline = new StandardRenderPipeline();
+    if (world_gi && device->GetPlatform() != rhi::RHIPlatform::Vulkan) return 0;
+    auto* pipeline = new StandardRenderPipeline(world_gi);
     if (!pipeline->Initialize(device)) {
         PRIMAL_LOG_STREAM(Error, "Engine") << "[CreateStandardRenderPipeline] Initialize failed" << std::endl;
         delete pipeline;
@@ -1064,11 +1065,30 @@ EDITOR_INTERFACE u32 CreateStandardRenderPipeline(u64 device_handle) {
     // InitializeSubsystems is lazy-triggered from SetLumenConfig. Low preset
     // keeps memory + startup cost down for tests.
     lumen::LumenConfig config{};
-    config.quality = lumen::LumenQualityPreset::Low;
+    config.quality = world_gi ? lumen::LumenQualityPreset::High : lumen::LumenQualityPreset::Low;
+    if (world_gi) {
+        config.axes.use_surface_cache = true;
+        config.axes.use_ddgi_volume = true;
+        config.axes.use_screen_probes = true;
+        pipeline->SetEditorMode(false);
+    }
     pipeline->SetLumenConfig(config);
+    if (world_gi && !pipeline->WorldGIReady()) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] Vulkan world GI modules failed to initialize";
+        delete pipeline;
+        return 0;
+    }
 
     g_owned_pipeline = pipeline;
     return 1;
+}
+
+EDITOR_INTERFACE u32 CreateStandardRenderPipeline(u64 device_handle) {
+    return CreateOwnedPipeline(device_handle, false);
+}
+
+EDITOR_INTERFACE u32 CreateVulkanWorldGIPipeline(u64 device_handle) {
+    return CreateOwnedPipeline(device_handle, true);
 }
 
 EDITOR_INTERFACE void DestroyStandardRenderPipeline() {

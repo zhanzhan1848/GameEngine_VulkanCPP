@@ -335,6 +335,7 @@ bool RenderSceneSnapshot::Rebind(const RenderScene& scene) {
     
     instance_count_ = static_cast<u32>(instances.size());
     cluster_ref_count_ = static_cast<u32>(cluster_refs.size());
+    instance_data_cpu_ = std::move(instances);
     needs_full_rebuild_ = false;
 
     // [PassDebugView 排查] Rebind 完成摘要（实例/引用计数 + GPU 缓冲有效性）。
@@ -431,7 +432,7 @@ bool RenderSceneSnapshot::UploadClusterRefs(const ClusterRef* refs, u32 count) {
 bool RenderSceneSnapshot::ExtractSceneData(const RenderScene& scene,
                                           utl::vector<InstanceData>& out_instances,
                                           utl::vector<ClusterRef>& out_cluster_refs) {
-    const utl::vector<RenderProxy>& proxies = scene.GetProxies();
+    const auto proxies = scene.CopyProxies();
 
     // std::cout << "[RenderSceneSnapshot] ExtractSceneData: " << proxies.size() << " proxies" << std::endl;
 
@@ -540,7 +541,6 @@ bool RenderSceneSnapshot::ExtractSceneData(const RenderScene& scene,
         out_instances.push_back(instance);
     }
 
-    instance_data_cpu_ = out_instances;
 
     // std::cout << "[RenderSceneSnapshot] ExtractSceneData complete:" << std::endl;
     // std::cout << "  Valid cluster resources: " << valid_cluster_count << std::endl;

@@ -23,6 +23,9 @@ else()
     add_executable(${PROJECT_NAME} "main.cpp")
 endif()
 
+if(ENABLE_VULKAN)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE PRIMAL_PLAYER_WITH_VULKAN=1)
+endif()
 if(APPLE AND ENABLE_VULKAN AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_compile_definitions(${PROJECT_NAME} PRIVATE PRIMAL_PLAYER_MAC_VULKAN=1)
 endif()
@@ -77,6 +80,36 @@ endif()
 # C ABI 消费者：只依赖 EngineDLL 的导出面（与编辑器/primal-engine 平级）。
 target_link_libraries(${PROJECT_NAME} PRIVATE EngineDLL)
 
+if(ENABLE_VULKAN AND NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    find_program(PRIMAL_NAGA naga REQUIRED)
+    find_program(PRIMAL_GLSLANG glslangValidator REQUIRED)
+    set(vk_shader_dir "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders")
+    set(world_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/world_shaders")
+    file(GLOB_RECURSE world_shader_includes CONFIGURE_DEPENDS "${vk_shader_dir}/Lumen/*.glsl")
+    add_custom_command(OUTPUT "${world_shader_dir}/built.stamp"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/build_player_world_shaders.py"
+                "${world_shader_dir}" --naga "${PRIMAL_NAGA}" --glslang "${PRIMAL_GLSLANG}"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${world_shader_dir}/built.stamp"
+        DEPENDS "${CMAKE_SOURCE_DIR}/scripts/build_player_world_shaders.py"
+                "${CMAKE_SOURCE_DIR}/Engine/Graphics/Dawn/shaders/Nanite/GPUCullingPipeline.wgsl"
+                "${vk_shader_dir}/Nanite/GPUDrivenDraw.wgsl"
+                "${vk_shader_dir}/Forward/DeferredLighting.frag" "${vk_shader_dir}/Lumen/SurfaceCacheLightEval.comp"
+                ${world_shader_includes}
+        VERBATIM)
+    set(player_shader_dir "$<TARGET_FILE_DIR:PrimalPlayer>/Engine/Graphics/Vulkan/shaders")
+    # Shader-only edits must also refresh an already-linked Player.
+    add_custom_target(PrimalPlayerWorldShaders
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory "${vk_shader_dir}" "${player_shader_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory "${world_shader_dir}" "${player_shader_dir}"
+        DEPENDS "${world_shader_dir}/built.stamp" VERBATIM)
+    add_dependencies(PrimalPlayer PrimalPlayerWorldShaders)
+    if(BUILD_TESTING)
+        add_test(NAME PlayerVulkanWorldLights COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/Testing/DynamicGI/player_world_lights.py" $<TARGET_FILE:PrimalPlayer>)
+    endif()
+endif()
+
 # 运行时依赖部署：dylib 与宿主同目录（引擎 shader blob 亦按 cwd=exe 目录解析，
 # main() 自己 chdir 到 exe 目录）。
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
@@ -97,4 +130,16 @@ if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND BUILD_TESTING)
     target_compile_definitions(TestPlayerWindow PRIVATE PRIMAL_WINDOW_TEST=1)
     target_link_libraries(TestPlayerWindow PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework AVFoundation")
     add_test(NAME PlayerWindowLifecycleAndContent COMMAND TestPlayerWindow "${CMAKE_SOURCE_DIR}/Testing/PlayerFoundations/player-ui.json")
+endif()
+
+if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME PlayerWorldSession COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/Testing/WorldSession/static_world.py" $<TARGET_FILE:PrimalPlayer>)
+        add_test(NAME PlayerWorldPrefabs COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/Testing/WorldSession/verify.py" $<TARGET_FILE:PrimalPlayer>)
+        add_test(NAME PlayerPrefabLifecycle COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/Testing/RuntimePrefabs/verify_player.py" $<TARGET_FILE:PrimalPlayer>)
+    endif()
 endif()

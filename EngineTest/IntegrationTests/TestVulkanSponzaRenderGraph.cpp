@@ -68,6 +68,7 @@
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#include <sstream>
 #include <vector>
 #include <cmath>
 #include <cstdio>
@@ -271,6 +272,40 @@ std::string ResolveTexturePath(const std::string& base, const std::string& filen
     return "";
 }
 
+// Replay the complete author-independent light list for the photometry fixture.
+// Positions are in metres, directions point away from the lamp, cone values
+// are cosines of half-angles. A header with zero records is an explicit dark room.
+static bool LoadFixtureLights(const char* path, RenderScene& scene) {
+    std::ifstream input(path);
+    std::string line;
+    if (!std::getline(input, line) || line != "world-lights-v1") return false;
+    primal::utl::vector<RenderLight> lights;
+    while (std::getline(input, line)) {
+        std::istringstream row(line);
+        RenderLight light;
+        unsigned type, shadows;
+        std::string extra;
+        float px, py, pz, dx, dy, dz, r, g, b;
+        if (!(row >> light.entityId >> type >> px >> py >> pz >> dx >> dy >> dz
+                  >> r >> g >> b >> light.intensity >> light.range
+                  >> light.innerCone >> light.outerCone >> shadows) || row >> extra ||
+            type > 2 || shadows > 1 || light.entityId == primal::id::invalid_id) return false;
+        light.type = static_cast<LightType>(type);
+        light.position = {px, py, pz};
+        light.direction = {dx, dy, dz};
+        light.color = {r, g, b};
+        light.castShadow = shadows != 0;
+        light.photometric = true;
+        lights.push_back(light);
+    }
+    if (!input.eof()) return false;
+    const auto count = lights.size();
+    scene.SwapLights(lights);
+    PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightFixture] loaded lights=" << count
+                                      << " file=" << path;
+    return true;
+}
+
 #include "SCGeometrySupportProof.inl"
 #include "SCBoundGeometryWitness.inl"
 #include "SCGeometryFirstHitTest.inl"
@@ -444,6 +479,7 @@ bool TestVulkanSponzaRenderGraph::Initialize() {
     // binds a 1x1 white fallback when IBL handles are INVALID). Test still
     // passes without IBL; visible fidelity is degraded.
     if (!InitializeIBL()) {
+        if (std::getenv("PRIMAL_TEST_LIGHT_FILE")) return false;
         std::cerr << "[Part37] InitializeIBL failed — continuing without IBL" << std::endl;
     }
     SponzaWatchdogTouch();  // r7: IBL 预计算（或其降级）完成
@@ -453,7 +489,7 @@ bool TestVulkanSponzaRenderGraph::Initialize() {
     // ForwardSceneRenderer::RenderParticlePass (Pass 4c) drains the frame pool.
     // Failure is non-fatal — test still renders Sponza without particles.
 #ifndef DISABLE_PARTICLE_SYSTEM
-    if (primal::particles::initialize()) {
+    if (!std::getenv("PRIMAL_TEST_LIGHT_FILE") && primal::particles::initialize()) {
         primal::particles::emitter_config cfg;
         cfg.max_particles   = 5000;
         cfg.spawn_rate      = 50.0f;            // particles/sec
@@ -476,7 +512,7 @@ bool TestVulkanSponzaRenderGraph::Initialize() {
         } else {
             std::cerr << "[Part38] create_emitter returned invalid_id" << std::endl;
         }
-    } else {
+    } else if (!std::getenv("PRIMAL_TEST_LIGHT_FILE")) {
         std::cerr << "[Part38] particles::initialize failed — continuing without particles" << std::endl;
     }
 #endif
@@ -964,7 +1000,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
 
     SceneDataAdapter adapter;
     sceneMeshes_ = adapter.LoadRenderItemData(
-        device_, modelBuffer.data(), (u32)modelBuffer.size());
+        device_, modelBuffer.data(), (u32)modelBuffer.size(), std::getenv("PRIMAL_TEST_LIGHT_FILE") != nullptr);
     if (sceneMeshes_.empty()) {
         std::cerr << "[Part30.4] LoadRenderItemData returned 0 meshes" << std::endl;
         return false;
@@ -1901,9 +1937,14 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         // A/B cache path: rebuild experiments must not overwrite the normal
         // 108 MB Sponza cache or make subsequent baseline runs ambiguous.
         const char* cacheOverride = std::getenv("PRIMAL_SDF_CACHE_PATH");
+        if (std::getenv("PRIMAL_TEST_LIGHT_FILE") && (!cacheOverride || !cacheOverride[0])) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] fixture requires its own SDF cache path";
+            return false;
+        }
         const std::string sdfCache = cacheOverride && cacheOverride[0]
             ? cacheOverride : baseDir + "Sponza_global_sdf.v3.cache";
-        std::string pipeModelPath = baseDir + "Sponza_pipeline_signed_v5.model";
+        std::string pipeModelPath = std::getenv("PRIMAL_TEST_LIGHT_FILE")
+            ? modelPath : baseDir + "Sponza_pipeline_signed_v5.model";
         // SDF_REBAKE_V6=1: propagate the per-mesh SDF fields in-place into a
         // v6 model (M3-A1 — the v5 bake clamped air beyond the 3³ search to
         // max_dim), then trace from v6 with a forced re-merge.
@@ -2011,7 +2052,14 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         sunLight.color = {light.light_color.x / 3.0f, light.light_color.y / 3.0f,
                           light.light_color.z / 3.0f};
     }
-    scene_.AddLight(sunLight);
+    if (const char* file = std::getenv("PRIMAL_TEST_LIGHT_FILE")) {
+        if (!LoadFixtureLights(file, scene_)) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] invalid light list " << file;
+            return false;
+        }
+    } else {
+        scene_.AddLight(sunLight);
+    }
 
     const u32 W = window_.width();
     const u32 H = window_.height();
@@ -3380,8 +3428,45 @@ void TestVulkanSponzaRenderGraph::Run() {
                 << " scope=all_ddgi_volumes actual_scene_switch=0" << std::endl;
         }
     }
-    lumencompare::Begin(frameCount_ >= comparisonPrepViews
-        ? static_cast<u32>(frameCount_ - comparisonPrepViews + 1) : 0u);
+    const u32 comparisonFrame = frameCount_ >= comparisonPrepViews
+        ? static_cast<u32>(frameCount_ - comparisonPrepViews + 1) : 0u;
+    if (const char* step = std::getenv("PRIMAL_TEST_STEP_FRAME")) {
+        const char* restore = std::getenv("PRIMAL_TEST_STEP_RETURN_FRAME");
+        const bool stepping = comparisonFrame == std::strtoul(step, nullptr, 10);
+        const bool restoring = restore && comparisonFrame == std::strtoul(restore, nullptr, 10);
+        if (stepping || restoring) {
+            if (!std::getenv("PRIMAL_TEST_LIGHT_FILE")) std::exit(2);
+            const u64 previousRevision = activeScene.GeometryRevision();
+            if (const char* nextLights = std::getenv("PRIMAL_TEST_STEP_LIGHT_FILE")) {
+                const char* path = restoring ? std::getenv("PRIMAL_TEST_LIGHT_FILE") : nextLights;
+                if (!LoadFixtureLights(path, activeScene)) {
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] invalid step light list " << path;
+                    std::exit(2);
+                }
+            }
+            if (const char* height = std::getenv("PRIMAL_TEST_STEP_DOOR_Y")) {
+                char* end = nullptr;
+                const float y = std::strtof(height, &end);
+                const auto* door = std::find_if(sceneMeshes_.begin(), sceneMeshes_.end(),
+                    [](const SceneDataMeshInfo& info) { return info.name == "door"; });
+                if (end == height || *end || !std::isfinite(y) || door == sceneMeshes_.end()) {
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] expected a cooked door and finite height";
+                    std::exit(2);
+                }
+                auto proxies = activeScene.CopyProxies();
+                auto proxy = std::find_if(proxies.begin(), proxies.end(),
+                    [&](const RenderProxy& p) { return p.entityId == door->meshEntityId; });
+                if (proxy == proxies.end()) std::exit(2);
+                math::set_elem(proxy->transform, 3, 1, restoring ? 0.f : y);
+                proxy->worldAABB = door->mesh->GetLocalAABB().Transform(proxy->transform);
+                activeScene.UpdateProxy(proxy->entityId, *proxy);
+            }
+            PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightFixture] step frame=" << comparisonFrame
+                << " restore=" << restoring << " geometry_before=" << previousRevision
+                << " geometry_after=" << activeScene.GeometryRevision();
+        }
+    }
+    lumencompare::Begin(comparisonFrame);
     if (timingOnly) lumencompare::enabled = false;
     const auto renderStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
     const u64 varianceSubmissionTicket=pipeline_->BeginVarianceFenceFrame(frameIdx,cmdHandle,renderSystem_.GetFrameFence(frameIdx),frameCount_);

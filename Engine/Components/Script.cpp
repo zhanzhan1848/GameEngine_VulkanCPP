@@ -813,6 +813,22 @@ namespace primal::script {
 	// 颗粒化 API 的 try/catch 各自独立——一个 hook 抛异常不阻止同帧后续阶段执行。
 	// drain_*_impl 当前为空实现(Task 5/7/8 填充),但 frame_tick 仍然按顺序调用它们,
 	// 保证后续 task 接入时调用顺序立即可用,无需改 frame_tick 自身。
+    bool capture_world_clock(world_clock& clock)
+    {
+        std::lock_guard<std::mutex> lock(delayed_mutex_);
+        clock = {frame_count_, frame_elapsed_time_, last_frame_dt_};
+        return !mpsc_head_.load(std::memory_order_acquire) && deferred_reloads_.empty() &&
+               frame_delayed_queue_.empty() && wall_delayed_queue_.empty();
+    }
+
+    void restore_world_clock(world_clock clock)
+    {
+        std::lock_guard<std::mutex> lock(delayed_mutex_);
+        frame_count_ = clock.frame;
+        frame_elapsed_time_ = clock.elapsed;
+        last_frame_dt_ = clock.dt;
+    }
+
 	void frame_tick(f32 dt)
 	{
 		detail::check_main_thread();

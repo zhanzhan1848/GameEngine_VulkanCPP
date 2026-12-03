@@ -64,11 +64,13 @@ nav_error asset_load(navigation_asset& a, const char* path)
     return nav_error::ok;
 }
 
+u64 next_task_id() { return g_next_task_id.fetch_add(1); }
+
 nav_error task_create(const navigation_asset& a, const math::v3& from, const math::v3& to,
                       f32 speed, f32 nearest_radius, move_task& out)
 {
     out = move_task{};
-    out.id = g_next_task_id.fetch_add(1);
+    out.id = next_task_id();
     out.target = to;
     out.speed = speed > 0.f ? speed : 2.f;
     out.generation = a.generation;

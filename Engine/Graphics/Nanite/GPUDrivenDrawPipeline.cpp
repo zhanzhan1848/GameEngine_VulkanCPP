@@ -1409,8 +1409,10 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
     const char* fragmentName = tangentFrame
         ? (useAlbedoMips ? "GPUDrivenDrawTangentFrameAlbedoMips.frag" : "GPUDrivenDrawTangentFrame")
         : (useAlbedoMips ? "GPUDrivenDrawAlbedoMips.frag" : "GPUDrivenDraw");
+    if (visibility_config_.player_world_materials) fragmentName = "GPUDrivenDrawWorld.frag";
     std::vector<u8> gpuDrawFragmentShaderCode = LoadShaderBytecode(fragmentName, "gpu_driven_fragment_shader", device_);
-    if (tangentFrame && (gpuDrawVertexShaderCode.empty() || gpuDrawFragmentShaderCode.empty())) {
+    if ((tangentFrame || visibility_config_.player_world_materials) &&
+        (gpuDrawVertexShaderCode.empty() || gpuDrawFragmentShaderCode.empty())) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[VK_TANGENT_FRAME] required shader missing" << std::endl;
         return false;
     }
@@ -1605,7 +1607,7 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to load GPU Draw shaders" << std::endl;
     }
 
-    if (tangentFrame && draw_pipeline_ == rhi::handles::INVALID_PIPELINE) {
+    if ((tangentFrame || visibility_config_.player_world_materials) && draw_pipeline_ == rhi::handles::INVALID_PIPELINE) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[VK_TANGENT_FRAME] pipeline creation failed" << std::endl;
         return false;
     }
@@ -4195,7 +4197,7 @@ bool GPUDrivenDrawPipeline::ExecuteShadowCulling(rhi::RHICommandBuffer* cmd_buff
             // Sort for deterministic ordering
             std::sort(visibleClusters.begin(), visibleClusters.end());
 
-            totalMeshlets = static_cast<u32>(visibleClusters.size());
+            totalMeshlets = std::min(static_cast<u32>(visibleClusters.size()), shadow_max_clusters_);
 
             // TEMP DIAGNOSTIC
             static u32 cullDiag = 0;
@@ -5231,13 +5233,14 @@ bool GPUDrivenDrawPipeline::InitializeCardCaptureResources(u32 max_clusters,
     auto fs = device_->CreateShader(fsCode.data(), fsCode.size(), rhi::ShaderStage::Pixel, fsEntry);
     if (vs == rhi::handles::INVALID_SHADER || fs == rhi::handles::INVALID_SHADER) return false;
 
-    // 12 bindings — matches CardCapture.vert/.frag:
+    // Vulkan also samples the packed ORM array at binding 12 for diffuse transport.
     //   0 UBO params (VS|PS), 1..8 SSBOs (VS: meshlets/mverts/mtris/positions/
     //   visible-clusters/cluster-map/instances/elements), 9 material SSBO (PS),
     //   10 albedo texture2DArray (PS), 11 sampler (PS).
     {
-        rhi::DescriptorSetLayoutBinding b[12];
-        for (int i = 0; i < 12; ++i) {
+        const u32 count = device_->GetPlatform() == rhi::RHIPlatform::Vulkan ? 13u : 12u;
+        rhi::DescriptorSetLayoutBinding b[13]{};
+        for (u32 i = 0; i < count; ++i) {
             b[i].binding = i;
             b[i].descriptorCount = 1;
         }
@@ -5257,7 +5260,9 @@ bool GPUDrivenDrawPipeline::InitializeCardCaptureResources(u32 max_clusters,
         b[11].descriptorType = rhi::DescriptorType::Sampler;
         b[11].stageFlags = rhi::ShaderStage::Pixel;
 
-        rhi::DescriptorSetLayoutDesc dslDesc{12, b};
+        b[12].descriptorType = rhi::DescriptorType::SampledImage;
+        b[12].stageFlags = rhi::ShaderStage::Pixel;
+        rhi::DescriptorSetLayoutDesc dslDesc{count, b};
         card_capture_set_layout_ = device_->CreateDescriptorSetLayout(dslDesc);
         if (card_capture_set_layout_ == rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) return false;
 
@@ -5400,7 +5405,8 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
                                                    rhi::ResourceHandle geometry_rt0,
                                                    rhi::ResourceHandle geometry_rt1,
                                                    rhi::ResourceHandle geometry_rt2,
-                                                   rhi::ResourceHandle geometry_rt3) {
+                                                   rhi::ResourceHandle geometry_rt3,
+                                                   bool diffuse_reflectance) {
     if (!card_capture_initialized_ || !cmd_buffer) return false;
     if (face_slot >= kCardCaptureSlots) return false;
     if (albedo_rt == rhi::handles::INVALID_RESOURCE ||
@@ -5530,7 +5536,7 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
             p->proj = proj;
             p->center = card_center;
             p->fwd = card_fwd;
-            p->misc = math::v4{depth_near, depth_far, 0.0f, 0.0f};
+            p->misc = math::v4{depth_near, depth_far, 0.0f, diffuse_reflectance ? 1.0f : 0.0f};
             if (writer) {
                 // CardCapture_writer.frag consumes misc.z as raw uint bits.
                 // memcpy avoids a float conversion/rounding step.
@@ -5545,11 +5551,11 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
         }
     }
 
-    // Descriptor set — 12 bindings (see layout above).
+    const u32 bindingCount = device_->GetPlatform() == rhi::RHIPlatform::Vulkan ? 13u : 12u;
     rhi::DescriptorBufferInfo bufInfos[10];
-    rhi::DescriptorImageInfo imgInfos[2];
-    rhi::WriteDescriptorSet writes[12];
-    for (int i = 0; i < 12; ++i) {
+    rhi::DescriptorImageInfo imgInfos[3]{};
+    rhi::WriteDescriptorSet writes[13];
+    for (u32 i = 0; i < bindingCount; ++i) {
         writes[i] = {};
         writes[i].dstSet = card_capture_ds_[slot];
         writes[i].dstBinding = i;
@@ -5582,7 +5588,13 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
     imgInfos[0].imageLayout = rhi::ResourceState::ShaderResource;
     imgInfos[1].sampler = texture_sampler_;
 
-    device_->UpdateDescriptorSets(12, writes);
+    if (bindingCount == 13) {
+        imgInfos[2].imageView = orm_texture_array_;
+        imgInfos[2].imageLayout = rhi::ResourceState::ShaderResource;
+        writes[12].descriptorType = rhi::DescriptorType::SampledImage;
+        writes[12].imageInfo = &imgInfos[2];
+    }
+    device_->UpdateDescriptorSets(bindingCount, writes);
 
     // Render one card face into the atlas region. Colors LOAD (preserve every
     // other card's pages); depth CLEARS (scratch, pass-local).

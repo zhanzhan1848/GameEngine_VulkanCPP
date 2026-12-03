@@ -2,10 +2,22 @@
 struct GeometryNode { vec4 lo; vec4 hi; uvec4 links; };
 struct GeometryTriangle { vec4 a; vec4 e1; vec4 e2; };
 struct GeometryInstance { vec4 inverse0; vec4 inverse1; vec4 inverse2; uvec4 identity; };
-layout(set=0,binding=13,std430) readonly buffer GeometryTop { GeometryNode data[]; } geometryTop;
-layout(set=0,binding=14,std430) readonly buffer GeometryBottom { GeometryNode data[]; } geometryBottom;
-layout(set=0,binding=15,std430) readonly buffer GeometryTriangles { GeometryTriangle data[]; } geometryTriangles;
-layout(set=0,binding=16,std430) readonly buffer GeometryInstances { GeometryInstance data[]; } geometryInstances;
+#ifndef GI_LIGHT_TLAS_BINDING
+#define GI_LIGHT_TLAS_BINDING 13
+#endif
+#ifndef GI_LIGHT_BLAS_BINDING
+#define GI_LIGHT_BLAS_BINDING 14
+#endif
+#ifndef GI_LIGHT_TRIANGLE_BINDING
+#define GI_LIGHT_TRIANGLE_BINDING 15
+#endif
+#ifndef GI_LIGHT_INSTANCE_BINDING
+#define GI_LIGHT_INSTANCE_BINDING 16
+#endif
+layout(set=0,binding=GI_LIGHT_TLAS_BINDING,std430) readonly buffer GeometryTop { GeometryNode data[]; } geometryTop;
+layout(set=0,binding=GI_LIGHT_BLAS_BINDING,std430) readonly buffer GeometryBottom { GeometryNode data[]; } geometryBottom;
+layout(set=0,binding=GI_LIGHT_TRIANGLE_BINDING,std430) readonly buffer GeometryTriangles { GeometryTriangle data[]; } geometryTriangles;
+layout(set=0,binding=GI_LIGHT_INSTANCE_BINDING,std430) readonly buffer GeometryInstances { GeometryInstance data[]; } geometryInstances;
 #ifdef DDGI_INSTANCE_NORMAL_CACHE
 layout(set=0,binding=28,std430) readonly buffer InstanceNormalOwners { uint data[]; } instanceNormalOwners;
 layout(set=0,binding=29,std430) readonly buffer InstanceNormals { vec4 data[]; } instanceNormals;

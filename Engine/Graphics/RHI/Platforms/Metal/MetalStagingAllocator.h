@@ -128,9 +128,10 @@ private:
         MTL::Buffer*  srcBuffer  = nullptr;
         u64           srcOffset  = 0;
 
-        // Destination (one of)
-        MTL::Buffer*  dstBuffer  = nullptr;
-        MTL::Texture* dstTexture = nullptr;
+        // Scene unload may release the RHI owner before the next encoder
+        // consumes this upload. The command buffer retains it after encoding.
+        NS::SharedPtr<MTL::Buffer>  dstBuffer;
+        NS::SharedPtr<MTL::Texture> dstTexture;
 
         // Buffer blit params
         u64           dstBufferOffset = 0;

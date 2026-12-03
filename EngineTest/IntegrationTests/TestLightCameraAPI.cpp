@@ -24,6 +24,9 @@ extern "C" {
     u32 AddEntityLight(id::id_type entity_id, u32 light_type, f32 intensity,
                        const f32* color_rgb, f32 range,
                        f32 umbra_rad, f32 penumbra_rad, u32 is_enabled);
+    u32 AddEntityLightV2(id::id_type, u32, f32, const f32*, f32, f32, f32, u32, u32, u32);
+    u32 SetEntityLightOptionsV2(id::id_type, u32, u32);
+    u32 GetEntityLightOptionsV2(id::id_type, u32*, u32*);
     void RemoveEntityLight(id::id_type entity_id);
     u32 HasEntityLight(id::id_type entity_id);
     u32 GetEntityLightType(id::id_type entity_id, u32* out);
@@ -98,6 +101,16 @@ TestResult TestAddLightAndReadback()
     TEST_ASSERT_EQ(static_cast<u32>(1), IsEntityLightEnabled(e, &enabled), "Get enabled");
     TEST_ASSERT_EQ(static_cast<u32>(1), enabled, "Should be enabled");
 
+    u32 cast_shadow = 99, photometric = 99;
+    TEST_ASSERT(GetEntityLightOptionsV2(e, &cast_shadow, &photometric) && !cast_shadow && !photometric,
+                "Legacy C ABI preserves shadow and intensity defaults");
+    RemoveEntityLight(e);
+    TEST_ASSERT(AddEntityLightV2(e, 2, 1256.f, color, 10.f, 0.34906585f, 0.5235988f, 1, 1, 1),
+                "Add a versioned photometric spot");
+    TEST_ASSERT(GetEntityLightOptionsV2(e, &cast_shadow, &photometric) && cast_shadow && photometric,
+                "Shadow and physical units survive native add");
+    TEST_ASSERT(SetEntityLightOptionsV2(e, 0, 1) && GetEntityLightOptionsV2(e, &cast_shadow, &photometric)
+                && !cast_shadow && photometric, "Shadow may be disabled independently");
     RemoveEntityLight(e);
     TEST_ASSERT_EQ(static_cast<u32>(0), HasEntityLight(e), "HasEntityLight should be 0 after remove");
 
@@ -240,7 +253,7 @@ TestResult TestCameraSetters()
     return TestResult::Passed;
 }
 
-void RunLightCameraAPITests()
+int RunLightCameraAPITests()
 {
     TestSuite suite("Light/Camera API C ABI Tests (Phase 5)");
     suite.AddTestCase(TestCase("Add Light + Readback",
@@ -258,11 +271,10 @@ void RunLightCameraAPITests()
     suite.AddTestCase(TestCase("Camera Setters",
         TestCameraSetters,
         "All SetEntityCamera* mutate state"));
-    suite.RunAllTests();
+    return suite.RunAllTests().failedTests ? 1 : 0;
 }
 
 int main()
 {
-    RunLightCameraAPITests();
-    return 0;
+    return RunLightCameraAPITests();
 }

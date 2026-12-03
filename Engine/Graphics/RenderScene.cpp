@@ -1,12 +1,14 @@
 #include "RenderScene.h"
 #include "Graphics/RenderPipeline/StreamingMesh.h"
 #include <algorithm>
+#include <cstring>
 
 namespace primal::graphics {
 
 void RenderScene::AddProxy(const RenderProxy& proxy) {
     std::lock_guard<std::mutex> lock(mutex_);
     proxies_.push_back(proxy);
+    ++geometry_revision_;
 }
 
 void RenderScene::RemoveProxy(id::id_type entityId) {
@@ -14,6 +16,7 @@ void RenderScene::RemoveProxy(id::id_type entityId) {
     for (u64 i = 0; i < proxies_.size(); ++i) {
         if (proxies_[i].entityId == entityId) {
             proxies_.erase(i);
+            ++geometry_revision_;
             return;
         }
     }
@@ -25,12 +28,19 @@ void RenderScene::UpdateProxy(id::id_type entityId, const RenderProxy& newProxy)
     // 注意：如果 proxies_ 数量很大，这里需要优化（例如使用 map 索引或 spatial partitioning）
     for (auto& proxy : proxies_) {
         if (proxy.entityId == entityId) {
+            if (proxy.entityId != newProxy.entityId || proxy.meshId != newProxy.meshId ||
+                proxy.contentMeshId != newProxy.contentMeshId || proxy.materialId != newProxy.materialId ||
+                proxy.technique != newProxy.technique || proxy.graphVariant != newProxy.graphVariant ||
+                proxy.alpha_cutoff != newProxy.alpha_cutoff ||
+                std::memcmp(&proxy.transform, &newProxy.transform, sizeof(proxy.transform)) != 0)
+                ++geometry_revision_;
             proxy = newProxy;
             return;
         }
     }
     // If not found, add it to maintain consistency
     proxies_.push_back(newProxy);
+    ++geometry_revision_;
 }
 
 void RenderScene::AddLight(const RenderLight& light) {
@@ -57,6 +67,11 @@ void RenderScene::UpdateLight(id::id_type entityId, const RenderLight& newLight)
         }
     }
     lights_.push_back(newLight);
+}
+
+void RenderScene::SwapLights(utl::vector<RenderLight>& next) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::swap(lights_, next);
 }
 
 void RenderScene::ClearLights() {
@@ -134,6 +149,7 @@ void RenderScene::Cull(const rhi::Frustum& frustum, utl::vector<const RenderProx
 
 void RenderScene::Clear() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!proxies_.empty()) ++geometry_revision_;
     proxies_.clear();
     lights_.clear();
 }

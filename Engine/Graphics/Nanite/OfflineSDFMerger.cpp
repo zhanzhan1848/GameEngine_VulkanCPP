@@ -117,12 +117,13 @@ u32 OfflineSDFMerger::LoadFromPipelineModel(const char* filePath, bool signed_en
     const u8* data = buffer.data();
     size_t off = 0;
 
-    // Prefix u32(0)
-    u32 prefix = ReadU32(data, off); off += 4;
-    if (prefix != 0) {
-        // No prefix — rewind (some pipeline models don't have it).
-        off = 0;
-    }
+    // Current pipeline blobs lead with a length-prefixed scene name, often
+    // empty in Sponza. Older blobs started directly with the material count.
+    if (buffer.size() < 8) return 0;
+    const u32 nameSize = ReadU32(data, 0);
+    if (nameSize <= 200 && nameSize <= buffer.size() - 8 &&
+        std::all_of(data + 4, data + 4 + nameSize, [](u8 c) { return c >= 32 && c <= 126; }))
+        off = 4 + nameSize;
 
     // num_materials
     u32 numMat = ReadU32(data, off); off += 4;
@@ -133,13 +134,15 @@ u32 OfflineSDFMerger::LoadFromPipelineModel(const char* filePath, bool signed_en
     // Skip materials (3 fields each: name, diffuse, normal — all length-prefixed strings)
     for (u32 mi = 0; mi < numMat; ++mi) {
         for (u32 fi = 0; fi < 3; ++fi) {
+            if (buffer.size() - off < 4) return 0;
             u32 slen = ReadU32(data, off); off += 4;
-            if (slen > 10000) { PRIMAL_LOG_STREAM(Error, "Render") << "[OfflineSDFMerger] Bad string len" << std::endl; return 0; }
+            if (slen > 10000 || slen > buffer.size() - off) { PRIMAL_LOG_STREAM(Error, "Render") << "[OfflineSDFMerger] Bad string len" << std::endl; return 0; }
             off += slen;
         }
     }
 
     // num_lod_groups
+    if (buffer.size() - off < 4) return 0;
     u32 numLods = ReadU32(data, off); off += 4;
     // 2026-09 signed_v4 bake: one group per submesh cluster (381 groups for
     // Sponza). The old 100-group cap rejected the new layout outright.
@@ -356,14 +359,20 @@ u32 OfflineSDFMerger::LoadFromPipelineModel(const char* filePath, bool signed_en
         // T4.2 card bake: flagged by bit 0x20, a "CDBK" section (magic |
         // card_count | cards | surfel_count | surfels, 32 B per record)
         // trails the UVLM section. Same consume-or-misparse contract.
-        if ((elemType & 0x20) && off + 8 <= (size_t)size) {
-            off += 4; // CDBK magic
+        if (elemType & 0x20) {
+            if (off + 8 > buffer.size()) return 0;
+            const u32 magic = ReadU32(data, off); off += 4;
+            if (magic == 0x32424443u) {
+                if (off + 8 > buffer.size() || ReadU32(data, off) != 2u) return 0;
+                off += 4;
+            } else if (magic != 0x4B424443u) return 0;
             u32 cardCount = ReadU32(data, off); off += 4;
+            if (cardCount > (buffer.size() - off) / 32) return 0;
             off += (size_t)cardCount * 32;
-            if (off + 4 <= (size_t)size) {
-                u32 surfelCount = ReadU32(data, off); off += 4;
-                off += (size_t)surfelCount * 32;
-            }
+            if (off + 4 > buffer.size()) return 0;
+            u32 surfelCount = ReadU32(data, off); off += 4;
+            if (surfelCount > (buffer.size() - off) / 32) return 0;
+            off += (size_t)surfelCount * 32;
         }
         continue;
     } // end mesh loop

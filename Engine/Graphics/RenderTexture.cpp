@@ -170,58 +170,41 @@ bool RenderTexture::UploadDataAsync(rhi::RHIDeviceBase* device, const void* data
 bool RenderTexture::ReadBack(rhi::RHIDeviceBase* device, void* data, u64 size) {
     if (!device || !IsValid() || !data || size == 0) return false;
     
-    // 1. Create Readback Buffer
-    rhi::BufferDesc bufDesc{
-        size,
-        rhi::BufferType::Unknown,
-        rhi::GPUMemoryUsage::Readback,
-        rhi::GPUMemoryUsage::Readback,
-        0,
-    };
-    
-    rhi::ResourceHandle readbackBuffer = device->CreateBuffer(bufDesc);
-    if (readbackBuffer == rhi::handles::INVALID_RESOURCE) return false;
-    
-    // 2. Create Command Buffer & Record
-    auto cmdHandle = device->CreateCommandBuffer(rhi::CommandQueueType::Transfer);
-    auto* cmd = rhi::GetCommandBuffer(cmdHandle);
-    if (!cmd) {
-        device->DestroyBuffer(readbackBuffer);
-        return false;
-    }
-    
-    cmd->Begin();
-    
-    rhi::BufferTextureCopyRegion region{
-        0, 0, 0,
-        { 0, 0, 1 },
-        rhi::Offset3D{0, 0, 0},
-        rhi::Extent3D{ desc_.size.x, desc_.size.y, desc_.size.z },
-    };
-    
-    cmd->CopyTextureToBuffer(textureHandle_, readbackBuffer, &region, 1);
-    
-    cmd->End();
-    
-    // 3. Submit and Wait
-    rhi::QueueSubmitInfo submitInfo{};
-    submitInfo.cmdBuffer = cmdHandle;
-    device->Submit(submitInfo);
-    cmd->WaitForCompletion();
-    
-    // 4. Map and Copy
-    auto* bufRes = rhi::ResourceManager::Instance().GetResource(readbackBuffer);
-    if (bufRes) {
-        void* mapped = bufRes->Map(0, size);
-        if (mapped) {
-            memcpy(data, mapped, size);
-            bufRes->Unmap();
+    rhi::BufferDesc buffer{};
+    buffer.size = size;
+    buffer.usage = buffer.memoryUsage = rhi::GPUMemoryUsage::Readback;
+    buffer.bindFlags = static_cast<u32>(rhi::BufferUsageFlags::TransferDst);
+    const auto staging = device->CreateBuffer(buffer);
+    if (staging == rhi::handles::INVALID_RESOURCE) return false;
+
+    // Record on the producer queue so Vulkan does not require image ownership transfers.
+    const auto handle = device->CreateCommandBuffer(rhi::CommandQueueType::Graphics);
+    auto* cmd = rhi::GetCommandBuffer(handle);
+    bool copied = false;
+    if (cmd && cmd->Begin()) {
+        rhi::BufferTextureCopyRegion region{};
+        region.imageSubresource = {0, 0, 1};
+        region.imageExtent = {desc_.size.x, desc_.size.y, desc_.size.z};
+        cmd->CopyTextureToBuffer(textureHandle_, staging, &region, 1);
+        cmd->MemoryBarrier(rhi::PipelineStage::Transfer, rhi::PipelineStage::Host,
+                           rhi::AccessFlag::TransferWrite, rhi::AccessFlag::HostRead);
+        rhi::QueueSubmitInfo submit{};
+        submit.cmdBuffer = handle;
+        if (cmd->End() && device->Submit(submit)) {
+            if (cmd->WaitForCompletion()) {
+                if (const void* mapped = device->MapBuffer(staging, 0, size)) {
+                    std::memcpy(data, mapped, size);
+                    device->UnmapBuffer(staging);
+                    copied = true;
+                }
+            } else {
+                device->WaitIdle();
+            }
         }
     }
-    
-    device->DestroyBuffer(readbackBuffer);
-    
-    return true;
+    if (handle != rhi::handles::INVALID_COMMAND_BUFFER) device->DestroyCommandBuffer(handle);
+    device->DestroyBuffer(staging);
+    return copied;
 }
 
 bool RenderTexture::GenerateMipmaps(rhi::RHIDeviceBase* device) {

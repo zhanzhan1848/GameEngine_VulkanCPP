@@ -39,6 +39,7 @@ namespace primal::transform {
 	void get_updated_components_flags(const game_entity::entity_id *const ids, u32 count, u8 *const flags);
 	bool set_parent(game_entity::entity_id child, game_entity::entity_id parent, bool keep_world);
 	void update_local(const component_cache& cache);
+	bool read_local_trs(component c, math::v3& position, math::v4& rotation, math::v3& scale);
 	bool participates_in_hierarchy(component c);
 	u32 hierarchy_depth(component c);
 	void update(const component_cache *const cache, u32 count);

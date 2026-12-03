@@ -470,7 +470,8 @@ void ConfigurePipelineFromPOD(const ai_asset_pipeline_params& p, Config& cfg) {
 // Phase 2 contract: byte-identical legacy output when this is false.
 bool any_opt_in_module_on(const ai_asset_pipeline_params& p) {
     return p.enable_repair || p.enable_remesh || p.enable_subdivide ||
-           p.enable_uvatlas || p.enable_derive || p.enable_collision;
+           p.enable_uvatlas || p.enable_derive || p.enable_collision ||
+           p.enable_sdf || p.enable_card_bake;
 }
 
 // Re-run pipeline::Run on the imported blob, replacing `p->out_data` with

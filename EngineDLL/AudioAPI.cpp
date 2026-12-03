@@ -90,6 +90,7 @@ EDITOR_INTERFACE u32 AudioComputeSpatial(const f32* listener_pos_xyz, f32 listen
 }
 
 // 分组混音：master → 分组 → voice 级联。未知分组返回 0（配置拼错要暴露）。
+EDITOR_INTERFACE void AudioResetMixer() { g_mixer = {}; }
 EDITOR_INTERFACE u32 AudioSetMasterGain(f32 gain) { return g_mixer.set_master_gain(gain) ? 1u : 0u; }
 EDITOR_INTERFACE u32 AudioSetGroupGain(const char* group, f32 gain)
 {

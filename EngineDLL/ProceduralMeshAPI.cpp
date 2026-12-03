@@ -105,6 +105,14 @@ EDITOR_INTERFACE void ProceduralMeshDestroy(u64 content_id) {
                                        primal::content::asset_type::mesh);
 }
 
+// Player scene caches own both imported and procedural mesh IDs. Slot zero is
+// a valid first allocation; the invalid ID is the 32-bit all-ones sentinel.
+EDITOR_INTERFACE void PlayerReleaseMeshAsset(u64 content_id) {
+    const auto geometry = static_cast<id::id_type>(content_id);
+    if (id::is_valid(geometry))
+        primal::content::destroy_resource(geometry, primal::content::asset_type::mesh);
+}
+
 // Release all engine-side content-system resources (meshes, shaders, textures).
 // Call BEFORE ShutdownEngine in test programs that registered procedural meshes
 // or pipeline mesh entities. Without this, the engine's static destructors trip

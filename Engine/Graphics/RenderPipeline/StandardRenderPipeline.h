@@ -1,6 +1,10 @@
 #pragma once
 
 #include "RenderPipeline.h"
+#include "Graphics/Scene/WorldLightSnapshot.h"
+#include "Graphics/RenderPipeline/Modules/WorldShadowAtlas.h"
+#include "Graphics/Scene/WorldLightBinding.h"
+#include "Graphics/RenderPipeline/Modules/WorldBounceReference.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RHI/Core/RHIGPUOptimizer.h"
 #include "Graphics/RenderPipeline/RenderPasses/Debug/GeometryDebugPass.h"
@@ -65,6 +69,8 @@ class NaniteStreamingManager;
 class StandardRenderPipeline : public RenderPipeline {
 public:
     StandardRenderPipeline() = default;
+    explicit StandardRenderPipeline(bool vulkan_world_gi);
+    bool WorldGIReady() const;
     ~StandardRenderPipeline() override;
 
     bool Initialize(rhi::RHIDeviceBase* device) override;
@@ -616,6 +622,26 @@ private:
 
     void UpdatePerFrame(RenderScene& scene, RenderView& view);
     void BuildRenderGraph(rhi::ResourceHandle backBuffer, u32 currentBufferIndex);
+    void CaptureWorldLights(const RenderScene& scene);
+    void RefreshLightingHistory();
+    u64 world_geometry_revision_{};
+    WorldBounceReference world_bounce_reference_;
+    u32 SelectWorldSun(math::v3& direction) const;
+    WorldLightBinding UploadWorldLights(rendergraph::RenderGraph& graph, u32 slot, bool synchronous,
+                                        u32 sun_index, const ShadowMapOutputs& shadows);
+    WorldShadowAtlas world_shadow_atlas_;
+    u32 world_shadow_pages_ = 0;
+    bool product_world_gi_ = false;
+    bool world_lights_enabled_ = false;
+    rhi::ShaderHandle world_light_shader_{rhi::handles::INVALID_SHADER};
+    std::vector<WorldLightRecord> world_light_records_;
+    struct WorldLightSlot {
+        rhi::ResourceHandle table{rhi::handles::INVALID_RESOURCE};
+        rhi::ResourceHandle sun_info{rhi::handles::INVALID_RESOURCE};
+        u64 capacity{}, completion{};
+        bool external = false;
+    };
+    std::array<WorldLightSlot, 3> world_light_slots_{};
 
     // 编辑器路径着色器自加载：SetShaderHandles 未被调用（编辑器 EngineDLL
     // 路径）时补齐 blit/deferred/gi_gather/fusion 系句柄，装配表对齐测试壳。

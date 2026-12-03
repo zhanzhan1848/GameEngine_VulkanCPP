@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CommonHeaders.h"
+#include "Graphics/Scene/WorldLightBinding.h"
 #include "Graphics/RHI/Core/RHITypes.h"
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
 
@@ -158,6 +159,7 @@ struct FlattenedLightingParams {
 };
 
 struct SurfaceCacheFrameData {
+    WorldLightBinding world_lights{};
     // [双稳态修复] GI 暖启动时钟（frame - 内容就绪帧）——暖启动门禁
     // 以此计数，消除异步内容加载时序导致的分支选择。
     uint32_t gi_frame = 0;
