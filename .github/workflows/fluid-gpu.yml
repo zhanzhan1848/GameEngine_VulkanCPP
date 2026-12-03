@@ -85,12 +85,44 @@ jobs:
       FLUID_RUN_DIR: fluid-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        if: matrix.platform != 'windows'
         with:
           path: fluid-src
           ref: ${{ needs.revision.outputs.sha }}
           persist-credentials: false
 
+      - name: Check out the pinned revision on the Windows GPU runner
+        if: matrix.platform == 'windows'
+        shell: powershell
+        env:
+          TEST_SHA: ${{ needs.revision.outputs.sha }}
+        run: |
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          git init -q fluid-src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Set-Location fluid-src
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            git fetch --depth 1 --no-tags --no-recurse-submodules $url $env:TEST_SHA
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 5) { exit $LASTEXITCODE }
+            Start-Sleep -Seconds (10 * $attempt)
+          }
+          git checkout -q --detach --force FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((git rev-parse HEAD) -ne $env:TEST_SHA) { throw "Fluid checkout revision mismatch" }
+          git clean -ffdx -- EngineTest/shaders/d3d12
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            git submodule update --init --depth 1 -- third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 5) { exit $LASTEXITCODE }
+            Start-Sleep -Seconds (10 * $attempt)
+          }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ci_meshopt_fallback.ps1
+          exit $LASTEXITCODE
+
       - name: Initialize native dependencies
+        if: matrix.platform != 'windows'
         working-directory: fluid-src
         shell: bash
         run: |
