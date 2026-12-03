@@ -647,6 +647,11 @@ FluidExtrasReport FluidExtrasComputeSession::DispatchCoupledSphereStep(
         report.detail = "FluidExtrasComputeSession cannot be reused with another RHI device";
         return report;
     }
+    if (device.GetPlatform() == RHIPlatform::Vulkan &&
+        !device.GetDeviceInfo().supportsShaderSignedZeroInfNanPreserveFloat32) {
+        report.detail = "Vulkan coupled-water compute requires signed-zero/Inf/NaN float controls; use CPU fallback";
+        return report;
+    }
     impl_->owner = &device;
     if (gpuSolvedWater.empty() || gpuSolvedWater.size() > 100000 ||
         !std::isfinite(initialWaterSurfaceYMeters) || !std::isfinite(deltaSeconds) ||
