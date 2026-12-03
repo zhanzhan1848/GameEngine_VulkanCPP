@@ -1,5 +1,7 @@
 #version 450
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+#include "Binary32.glsl"
 
 spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466],
                      4461, 32);
@@ -38,13 +40,13 @@ precise float dotStable(vec3 a, vec3 b) {
     return xy + z;
 }
 float lengthStable(vec3 value) {
-    return sqrt(dotStable(value, value));
+    return fluidSqrt(dotStable(value, value));
 }
 float lengthStable2(vec2 value) {
     precise float x = value.x * value.x;
     precise float z = value.y * value.y;
     precise float sum = x + z;
-    return sqrt(sum);
+    return fluidSqrt(sum);
 }
 
 vec4 predicted(uint index, uint bufferIndex) {
@@ -64,12 +66,12 @@ float poly6(float distanceSquared, float radius) {
 vec3 spikyGradient(vec3 difference, float distance, float radius) {
     if (distance <= 1.0e-6 || distance >= radius) return vec3(0.0);
     precise float delta = radius - distance;
-    precise float scale = params.boundsMaximum.w * delta * delta / distance;
+    precise float scale = fluidDivide(params.boundsMaximum.w * delta * delta, distance);
     precise vec3 result = difference * scale;
     return result;
 }
 vec3 safeNormal(vec3 value, float magnitude) {
-    return magnitude > 1.0e-8 ? value * (1.0 / magnitude) : vec3(0.0, 1.0, 0.0);
+    return magnitude > 1.0e-8 ? value * (fluidDivide(1.0, magnitude)) : vec3(0.0, 1.0, 0.0);
 }
 vec3 quantizePosition(vec3 value) {
     return sign(value) * floor(abs(value) / POSITION_GRID_METERS + 0.5) * POSITION_GRID_METERS;
@@ -115,12 +117,12 @@ bool projectPositionConstraints(inout vec3 position, float radius, uint obstacle
                 float separation = sphere.w + radius;
                 float centerToFloor = floorY - sphere.y;
                 if (centerToFloor >= 0.0 || centerToFloor <= -separation) continue;
-                float minimumHorizontal = sqrt(max(0.0,
+                float minimumHorizontal = fluidSqrt(max(0.0,
                     separation * separation - centerToFloor * centerToFloor));
                 vec2 horizontalOffset = position.xz - sphere.xz;
                 precise float horizontal = lengthStable2(horizontalOffset);
                 if (horizontal >= minimumHorizontal) continue;
-                precise float inverseHorizontal = horizontal > 1.0e-8 ? 1.0 / horizontal : 0.0;
+                precise float inverseHorizontal = horizontal > 1.0e-8 ? fluidDivide(1.0, horizontal) : 0.0;
                 precise vec2 direction = horizontal > 1.0e-8
                     ? horizontalOffset * inverseHorizontal : vec2(1.0, 0.0);
                 precise vec2 projectedOffset = direction * minimumHorizontal;
@@ -232,17 +234,17 @@ void main() {
             vec3 difference = position - other.xyz;
             precise float distanceSquared = dotStable(difference, difference);
             if (distanceSquared < h * h) {
-                float distance = sqrt(distanceSquared);
+                float distance = fluidSqrt(distanceSquared);
                 density += other.w * poly6(distanceSquared, h);
-                precise vec3 gradient = spikyGradient(difference, distance, h) * (other.w / restDensity);
+                precise vec3 gradient = spikyGradient(difference, distance, h) * (fluidDivide(other.w, restDensity));
                 gradientSum += gradient;
                 gradientSquares += dotStable(gradient, gradient);
             }
         });
-        precise float constraint = density / restDensity - 1.02;
+        precise float constraint = fluidDivide(density, restDensity) - 1.02;
         precise float gradientSumSquares = dotStable(gradientSum, gradientSum);
         precise float denominator = (gradientSquares + gradientSumSquares) + 1.0e-6;
-        lambda[i] = -max(0.0, constraint) / denominator;
+        lambda[i] = fluidDivide(-max(0.0, constraint), denominator);
         return;
     }
     if (params.dispatchControl.x == 4u) {
@@ -258,14 +260,14 @@ void main() {
             vec3 difference = position - other.xyz;
             precise float distanceSquared = dotStable(difference, difference);
             if (distanceSquared < h * h) {
-                precise float distance = sqrt(distanceSquared);
+                precise float distance = fluidSqrt(distanceSquared);
                 precise float ratioDistanceSquared = distance * distance;
-                precise float ratio = poly6(ratioDistanceSquared, h) / reference;
+                precise float ratio = fluidDivide(poly6(ratioDistanceSquared, h), reference);
                 precise float ratioSquared = ratio * ratio;
                 precise float ratioFourth = ratioSquared * ratioSquared;
                 precise float artificialPressure = -0.00001 * ratioFourth;
                 precise float pressure = (lambda[i] + lambda[j]) + artificialPressure;
-                precise float correctionScale = (other.w * pressure) / restDensity;
+                precise float correctionScale = fluidDivide(other.w * pressure, restDensity);
                 precise vec3 correction = spikyGradient(difference, distance, h) * correctionScale;
                 delta += correction;
             }
@@ -285,7 +287,7 @@ void main() {
         vec3 previous = vec3(original.px, original.py, original.pz);
         vec3 position = predicted(i, params.dispatchControl.y).xyz;
         precise vec3 displacement = position - previous;
-        precise float inverseStep = 1.0 / params.fluid.z;
+        precise float inverseStep = fluidDivide(1.0, params.fluid.z);
         precise vec3 velocity = displacement * inverseStep;
         float radius = params.fluid.y;
         float damping = params.fluid.w;
@@ -305,7 +307,7 @@ void main() {
                         precise float impulseMagnitude = -original.massKg *
                             (1.0 + damping) * incoming;
                         precise vec3 impulse = normal * impulseMagnitude;
-                        precise float inverseMass = 1.0 / original.massKg;
+                        precise float inverseMass = fluidDivide(1.0, original.massKg);
                         velocity += impulse * inverseMass;
                     }
                 } else if (normalSpeed < 0.0) {

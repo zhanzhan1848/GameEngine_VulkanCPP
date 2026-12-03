@@ -12,7 +12,7 @@ from build_world_surface import surface_fragment, masked_shadow
 
 
 def player_fragment():
-    source = (VK / 'Nanite/GPUDrivenDraw.wgsl').read_text()
+    source = (VK / 'Nanite/GPUDrivenDraw.wgsl').read_text(encoding='utf-8')
     # The baseline is also a hash-qualified Sponza experiment input. Derive the
     # Player fragment from the same material layout and UV/normal decode.
     start = source.index('    // Double-sided normal orientation')
@@ -47,11 +47,12 @@ def main():
     subprocess.run([args.naga, equirect, out / 'IBL_EquirectangularToCube.spv'], check=True)
     wgsl = out / 'Nanite/GPUDrivenDrawWorld.frag.wgsl'
     base = player_fragment()
-    wgsl.write_text(base)
+    wgsl.write_text(base, encoding='utf-8')
     surface = out / 'Nanite/GPUDrivenDrawWorldSurface.frag.wgsl'
-    surface.write_text(surface_fragment(base))
+    surface.write_text(surface_fragment(base), encoding='utf-8')
     masked = out / 'Nanite/ShadowDepthMasked.wgsl'
-    masked.write_text(masked_shadow((ROOT / 'Engine/Graphics/Dawn/shaders/Nanite/ShadowDepth.wgsl').read_text()))
+    shadow = (ROOT / 'Engine/Graphics/Dawn/shaders/Nanite/ShadowDepth.wgsl').read_text(encoding='utf-8')
+    masked.write_text(masked_shadow(shadow), encoding='utf-8')
     subprocess.run([args.naga, masked, out / 'Nanite/ShadowDepthMasked.spv'], check=True)
     card = VK / 'Nanite/CardCapture.frag'
     subprocess.run([args.glslang, '--quiet', '-V', '-DPRIMAL_SURFACE_MATERIAL=1', card, '-o',

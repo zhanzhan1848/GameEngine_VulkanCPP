@@ -638,6 +638,6 @@ public static class RuntimeSceneExporter
                 foreach (var child in Visit(node.Children)) yield return child;
             }
         }
-        return Visit(roots);
+        foreach (var entity in Visit(roots)) yield return entity;
     }
 }

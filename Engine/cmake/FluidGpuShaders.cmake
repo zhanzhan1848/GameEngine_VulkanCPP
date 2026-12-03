@@ -46,6 +46,11 @@ function(primal_add_fluid_gpu_shaders engine_target)
             message(FATAL_ERROR "Fluid Vulkan shader source is missing: ${shader_source}")
         endif()
 
+        set(shader_dependencies "${shader_source}")
+        if(shader_name STREQUAL "PbfLargeStep" OR shader_name STREQUAL "CoupledSphereStep")
+            list(APPEND shader_dependencies "${shader_source_root}/Binary32.glsl")
+        endif()
+
         if(PRIMAL_SPIRV_VAL)
             add_custom_command(
                 OUTPUT "${shader_output}"
@@ -53,7 +58,7 @@ function(primal_add_fluid_gpu_shaders engine_target)
                 COMMAND "${PRIMAL_GLSLANG_VALIDATOR}" --quiet -V
                         --source-entrypoint main -e main "${shader_source}" -o "${shader_output}"
                 COMMAND "${PRIMAL_SPIRV_VAL}" "${shader_output}"
-                DEPENDS "${shader_source}"
+                DEPENDS ${shader_dependencies}
                 COMMENT "Compiling and validating ${shader_name}.comp for Vulkan"
                 VERBATIM)
         else()
@@ -62,7 +67,7 @@ function(primal_add_fluid_gpu_shaders engine_target)
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${shader_output_root}"
                 COMMAND "${PRIMAL_GLSLANG_VALIDATOR}" --quiet -V
                         --source-entrypoint main -e main "${shader_source}" -o "${shader_output}"
-                DEPENDS "${shader_source}"
+                DEPENDS ${shader_dependencies}
                 COMMENT "Compiling ${shader_name}.comp for Vulkan"
                 VERBATIM)
         endif()

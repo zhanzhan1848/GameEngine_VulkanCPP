@@ -278,6 +278,10 @@ jobs:
           cmake --version
           git --version
 
+      - name: Set up the Player WGSL compiler
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
+
       - name: 配置 CMake (Release + Vulkan RHI)
         shell: powershell
         run: |
@@ -290,7 +294,7 @@ jobs:
           # 这同时补偿 CMAKE_SUPPRESS_REGENERATION ON（工程文件每轮重新生成，
           # CMakeLists 变更必然生效）。深层清理走 dispatch 的 clean_build
           # （git clean -ffdx 连 build/ 一起清）。
-          cmake -S . -B build -DENABLE_VULKAN=ON -DBUILD_CONTENT_TOOLS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake -S . -B build -DENABLE_VULKAN=ON -DBUILD_CONTENT_TOOLS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "-DPRIMAL_NAGA=$env:PRIMAL_CI_NAGA"
           # 诊断哨兵：确认生成的 Engine.vcxproj Release 运行时与缓存标志
           # （MDd 类回归的第一现场，异常时直接对比此输出）
           Write-Host '--- Engine.vcxproj RuntimeLibrary (Release) ---'
@@ -465,6 +469,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $ws rev-parse HEAD
 
+      - name: Set up the Player WGSL compiler
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
+
       - name: 配置 CMake (Release + Vulkan + D3D12 双后端)
         shell: powershell
         run: |
@@ -475,7 +483,7 @@ jobs:
           # Windows SDK 自带 d3d12.h 回退（PRIMAL_D3D12_AGILITY_RUNTIME=0，
           # 仅 WARNING 不 FAIL）。免预装、零机器特定配置。
           # BUILD_CONTENT_TOOLS=OFF 同原 job（FBX SDK 缺失）。
-          cmake -S . -B build-d3d12 -DENABLE_VULKAN=ON -DENABLE_D3D12=ON -DBUILD_CONTENT_TOOLS=OFF
+          cmake -S . -B build-d3d12 -DENABLE_VULKAN=ON -DENABLE_D3D12=ON -DBUILD_CONTENT_TOOLS=OFF "-DPRIMAL_NAGA=$env:PRIMAL_CI_NAGA"
           Write-Host '--- D3D12 gate markers ---'
           Select-String -Path build-d3d12/CMakeCache.txt -Pattern 'ENABLE_D3D12|PRIMAL_D3D12_AGILITY' | ForEach-Object { Write-Host $_.Line.Trim() }
 

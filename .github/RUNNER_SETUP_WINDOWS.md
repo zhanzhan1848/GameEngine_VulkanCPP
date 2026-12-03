@@ -18,6 +18,7 @@ Vulkan SDK 1.3.250.1, Python 3.10.9 (anaconda).
 | CMake | 3.20+ on PATH | generator must support VS 2022 |
 | Python | 3.8+ on PATH (`python`) | stdlib-only scripts; no numpy/PIL needed anywhere in this CI |
 | Vulkan SDK (runtime + headers) | 1.3.250+ | engine links `vulkan-1.lib`; the SDK also ships glslangValidator |
+| Naga WGSL compiler | 30.0.0, provisioned by CI | Full builds reuse a matching `naga.exe` on PATH or in `RUNNER_TOOL_CACHE`. A cold runner builds the pinned crate with Rust 1.97.1 and needs access to static.rust-lang.org and crates.io. |
 | dxc (DXC standalone) | **required** | native HLSL compilation, via `D3D12_DXC` or PATH |
 | Git | required | checkout fetches submodules recursively |
 | GitHub Actions runner | registered with labels `Windows, X64, D3D12, Vulkan` | see the session note below |

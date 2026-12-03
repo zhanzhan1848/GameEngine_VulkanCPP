@@ -17,6 +17,18 @@ namespace PrimalEditor_Avalonia.Tests.Content;
 public sealed class RuntimeSceneExporterTests
 {
     [Fact]
+    public void SurfacePlayCanLookUpActorAndPlayerInTheSameEntitySequence()
+    {
+        var actor = new GameEntity("Door");
+        var player = new GameEntity("Player") { Parent = actor };
+        actor.Children.Add(player);
+        var entities = RuntimeSceneExporter.Enumerate(new[] { actor, player });
+
+        Assert.Same(actor, entities.Single(e => e.Name == "Door"));
+        Assert.Same(player, entities.Single(e => e.Name == "Player"));
+    }
+
+    [Fact]
     public void ParentRelativeTransform_RoundTripsAndExportsOnlyOptedInEdges()
     {
         using var fx = new Fixture();

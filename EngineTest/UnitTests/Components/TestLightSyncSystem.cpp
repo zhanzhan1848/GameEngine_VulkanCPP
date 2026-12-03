@@ -232,7 +232,7 @@ static TestResult TestPackedLightList()
         TEST_ASSERT(packed.size() == 256, "All lights must reach the upload table");
         unsigned found = 0;
         for (const auto& record : packed) {
-            TEST_ASSERT(std::abs(record.color_intensity[3] - 100.f) < 0.001f, "Point and spot flux -> cd");
+            TEST_ASSERT(std::abs(record.color_intensity.w - 100.f) < 0.001f, "Point and spot flux -> cd");
             if (record.identity[0] == 1064) {
                 TEST_ASSERT(record.identity[1] == 2 && record.identity[2] && record.identity[3],
                             "65th light keeps full identity and authored flags");

@@ -156,13 +156,13 @@ TestResult TestVSMMoments() {
     TEST_ASSERT(CheckMoments("horizontal", gpuHorizontal, expectedH), "Horizontal RG32F moments");
     TEST_ASSERT(CheckMoments("horizontal + vertical", gpuFinal, expectedHV), "Final RG32F moments");
     constexpr int row = 17 * kWidth;
-    const float near = Visibility(gpuFinal[row + 14], 0.15f);
+    const float frontVisibility = Visibility(gpuFinal[row + 14], 0.15f);
     const float shadow = Visibility(gpuFinal[row + 14], 0.65f);
     const float edge = Visibility(gpuFinal[row + 8], 0.65f);
     const float lit = Visibility(gpuFinal[row + 25], 0.65f);
-    std::cout << "VSM visibility: front=" << near << " shadow=" << shadow
+    std::cout << "VSM visibility: front=" << frontVisibility << " shadow=" << shadow
               << " edge=" << edge << " lit=" << lit << '\n';
-    TEST_ASSERT(near == 1.0f && shadow == 0.0f && lit == 1.0f, "Light before and shadow behind the caster");
+    TEST_ASSERT(frontVisibility == 1.0f && shadow == 0.0f && lit == 1.0f, "Light before and shadow behind the caster");
     TEST_ASSERT(edge > 0.1f && edge < 0.9f, "Filtered shadow edge has partial visibility");
     return TestResult::Passed;
 }

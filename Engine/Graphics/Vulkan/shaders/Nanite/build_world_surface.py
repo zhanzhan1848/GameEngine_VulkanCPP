@@ -18,7 +18,7 @@ def surface_fragment(source):
         if source.count(anchor) != 1:
             raise ValueError(f"Expected exactly one shader insertion point {anchor!r}")
         source = source.replace(anchor, anchor + "\n    " + addition)
-    return source + "\n" + (ROOT / "WorldSurfaceMaterial.wgsl").read_text()
+    return source + "\n" + (ROOT / "WorldSurfaceMaterial.wgsl").read_text(encoding="utf-8")
 
 
 def masked_shadow(source):
@@ -45,17 +45,19 @@ fn shadow_mask_fs(in: VSOut) {
         if (!surface_covered(record,in.uv*scale)) {discard;}
     }
 }
-"""+(ROOT/"WorldSurfaceMaterial.wgsl").read_text()
+"""+(ROOT/"WorldSurfaceMaterial.wgsl").read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         variant = Path(directory) / "draw.wgsl"
-        variant.write_text(surface_fragment((ROOT / "GPUDrivenDraw.wgsl").read_text()))
+        draw_source = (ROOT / "GPUDrivenDraw.wgsl").read_text(encoding="utf-8")
+        variant.write_text(surface_fragment(draw_source), encoding="utf-8")
         out = ROOT / "GPUDrivenDrawSurface.spv"
         subprocess.run(["naga", str(variant), str(out)], check=True)
         subprocess.run(["spirv-val", str(out)], check=True)
-        variant.write_text(masked_shadow((ROOT / "../../../Dawn/shaders/Nanite/ShadowDepth.wgsl").read_text()))
+        shadow_source = (ROOT / "../../../Dawn/shaders/Nanite/ShadowDepth.wgsl").read_text(encoding="utf-8")
+        variant.write_text(masked_shadow(shadow_source), encoding="utf-8")
         out = ROOT / "ShadowDepthMasked.spv"
         subprocess.run(["naga", str(variant), str(out)], check=True)
         subprocess.run(["spirv-val", str(out)], check=True)

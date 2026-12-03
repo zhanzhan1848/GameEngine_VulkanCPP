@@ -16,20 +16,46 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
 # target runs the copy exactly once and all test targets depend on it.
 # ======================
 set(UNITTEST_ASSETS_STAMP ${CMAKE_BINARY_DIR}/Tests/UnitTests/assets_copy.stamp)
-# Vulkan IBL tests must consume the production module. The historical test
-# asset is a separate WGSL export and can remain stale even after a clean build.
-# Keep this override in the shared copy action so parallel targets have one
-# writer, and depend on the module itself rather than only the assets directory.
+# Build Vulkan fixtures in this tree. Copy them after the asset directory so
+# stale developer-generated SPIR-V cannot overwrite the modules under test.
 set(UNITTEST_VULKAN_SHADER_COPY_COMMAND)
 set(UNITTEST_VULKAN_SHADER_INPUTS)
 if(ENABLE_VULKAN)
-    # The Tier 3.6 SSR tests use frozen descriptor layouts and CPU reference
-    # images. Their matching .spv files live in the test fixture directory.
-    set(UNITTEST_VULKAN_SHADER_INPUTS
-        ${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/IBL_SpecularPrefilter.spv
-        ${CMAKE_SOURCE_DIR}/EngineTest/assets/shaders/SSRPass.spv
-        ${CMAKE_SOURCE_DIR}/EngineTest/assets/shaders/SSRTrace.spv
-        ${CMAKE_SOURCE_DIR}/EngineTest/assets/shaders/SSRComposite.spv)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    find_program(UNITTEST_GLSLANG NAMES glslangValidator REQUIRED)
+    set(PRIMAL_NAGA "naga" CACHE STRING "WGSL to SPIR-V compiler")
+    set(fixture_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/fixture_shaders")
+    set(dawn_shader_dir "${CMAKE_SOURCE_DIR}/Engine/Graphics/Dawn/shaders")
+    set(prefilter_source "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/IBL_SpecularPrefilter.comp")
+    set(prefilter_spv "${fixture_spv_dir}/IBL_SpecularPrefilter.spv")
+    add_custom_command(OUTPUT "${prefilter_spv}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${fixture_spv_dir}"
+        COMMAND "${UNITTEST_GLSLANG}" -V --source-entrypoint main -e cs_main
+                "${prefilter_source}" -o "${prefilter_spv}"
+        DEPENDS "${prefilter_source}"
+        VERBATIM)
+    list(APPEND UNITTEST_VULKAN_SHADER_INPUTS "${prefilter_spv}")
+
+    # SSRTrace and SSRComposite use the Tier 3.6 bindings and CPU references.
+    # SSRPass and the IBL tests use the corresponding engine sources.
+    set(compile_wgsl "${CMAKE_CURRENT_SOURCE_DIR}/compile_test_wgsl.py")
+    foreach(source IN ITEMS
+            "${CMAKE_CURRENT_SOURCE_DIR}/RHI/Core/Shaders/SSRTrace.wgsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/RHI/Core/Shaders/SSRComposite.wgsl"
+            "${dawn_shader_dir}/SSRPass.wgsl"
+            "${dawn_shader_dir}/IBL_IrradianceConvolution.wgsl")
+        get_filename_component(name "${source}" NAME_WE)
+        set(spv "${fixture_spv_dir}/${name}.spv")
+        set(includes)
+        if(name STREQUAL "IBL_IrradianceConvolution")
+            set(includes "${dawn_shader_dir}/IBL_Hammersley.wgsl")
+        endif()
+        add_custom_command(OUTPUT "${spv}"
+            COMMAND "${Python3_EXECUTABLE}" "${compile_wgsl}" "${PRIMAL_NAGA}" "${source}" "${spv}"
+            DEPENDS "${compile_wgsl}" "${source}" ${includes}
+            VERBATIM)
+        list(APPEND UNITTEST_VULKAN_SHADER_INPUTS "${spv}")
+    endforeach()
     set(UNITTEST_VULKAN_SHADER_COPY_COMMAND
         COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/Assets/Shaders
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -38,12 +64,11 @@ endif()
 
 # Private actual ScreenProbePlace GPU fixture; never overwrites production SPV.
 if(ENABLE_VULKAN)
-    find_program(SPGI_PLACE_TEST_GLSLANG NAMES glslangValidator REQUIRED)
     set(SPGI_PLACE_TEST_LUMEN ${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Lumen)
     set(SPGI_PLACE_TEST_SPV ${CMAKE_BINARY_DIR}/Tests/UnitTests/ScreenProbePlaceShaders/ScreenProbePlace.comp.spv)
     add_custom_command(OUTPUT ${SPGI_PLACE_TEST_SPV}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/Tests/UnitTests/ScreenProbePlaceShaders
-        COMMAND ${SPGI_PLACE_TEST_GLSLANG} -V -I${SPGI_PLACE_TEST_LUMEN} --source-entrypoint main
+        COMMAND ${UNITTEST_GLSLANG} -V -I${SPGI_PLACE_TEST_LUMEN} --source-entrypoint main
             -e screen_probe_place ${SPGI_PLACE_TEST_LUMEN}/ScreenProbePlace.comp -o ${SPGI_PLACE_TEST_SPV}
         DEPENDS ${SPGI_PLACE_TEST_LUMEN}/ScreenProbePlace.comp ${SPGI_PLACE_TEST_LUMEN}/ShaderLib/EncodeLib.glsl
         VERBATIM)

@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Avalonia.Threading;
 
 namespace PrimalEditor_Avalonia.Themes.Controls;
 
@@ -67,7 +68,9 @@ public class NineSliceImage : Control
             }
             catch (Exception ex)
             {
-                Common.Logger.Warning($"NineSliceImage: failed to load '{uri}': {ex.Message}");
+                // The log panel updates its visuals. Defer that work until this render pass ends.
+                var message = $"NineSliceImage: failed to load '{uri}': {ex.Message}";
+                Dispatcher.UIThread.Post(() => Common.Logger.Warning(message));
                 return null;
             }
         });

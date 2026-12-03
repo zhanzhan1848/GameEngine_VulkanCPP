@@ -17,8 +17,8 @@ struct Particle
 
 static const uint3 gl_WorkGroupSize = uint3(64u, 1u, 1u);
 
-RWByteAddressBuffer _158 : register(u5, space0);
-RWByteAddressBuffer _168 : register(u6, space0);
+RWByteAddressBuffer _445 : register(u5, space0);
+RWByteAddressBuffer _454 : register(u6, space0);
 cbuffer ParameterBuffer : register(b1, space0)
 {
     float4 params_boundsMinimum : packoffset(c0);
@@ -30,12 +30,12 @@ cbuffer ParameterBuffer : register(b1, space0)
     uint4 params_dispatchControl : packoffset(c6);
 };
 
-ByteAddressBuffer _379 : register(t2, space0);
-RWByteAddressBuffer _684 : register(u3, space0);
-RWByteAddressBuffer _710 : register(u4, space0);
-ByteAddressBuffer _804 : register(t0, space0);
-RWByteAddressBuffer _1181 : register(u7, space0);
-RWByteAddressBuffer _1742 : register(u8, space0);
+ByteAddressBuffer _667 : register(t2, space0);
+RWByteAddressBuffer _974 : register(u3, space0);
+RWByteAddressBuffer _999 : register(u4, space0);
+ByteAddressBuffer _1093 : register(t0, space0);
+RWByteAddressBuffer _1474 : register(u7, space0);
+RWByteAddressBuffer _2045 : register(u8, space0);
 
 static uint3 gl_GlobalInvocationID;
 struct SPIRV_Cross_Input
@@ -52,56 +52,56 @@ uint cellIndex(float3 position)
 
 float4 predicted(uint index, uint bufferIndex)
 {
-    float4 _152;
+    float4 _439;
     if (bufferIndex == 0u)
     {
-        _152 = asfloat(_158.Load4(index * 16 + 0));
+        _439 = asfloat(_445.Load4(index * 16 + 0));
     }
     else
     {
-        _152 = asfloat(_168.Load4(index * 16 + 0));
+        _439 = asfloat(_454.Load4(index * 16 + 0));
     }
-    return _152;
+    return _439;
 }
 
 void sortCell(uint cell, uint particleCount)
 {
-    uint current = _684.Load(cell * 4 + 0);
+    uint current = _974.Load(cell * 4 + 0);
     uint sortedHead = 4294967295u;
     uint guardCount = 0u;
     for (;;)
     {
-        bool _698 = current != 4294967295u;
-        bool _705;
-        if (_698)
+        bool _987 = current != 4294967295u;
+        bool _994;
+        if (_987)
         {
-            uint _701 = guardCount;
-            guardCount = _701 + uint(1);
-            _705 = _701 < particleCount;
+            uint _990 = guardCount;
+            guardCount = _990 + uint(1);
+            _994 = _990 < particleCount;
         }
         else
         {
-            _705 = _698;
+            _994 = _987;
         }
-        if (_705)
+        if (_994)
         {
-            uint next = _710.Load(current * 4 + 0);
+            uint next = _999.Load(current * 4 + 0);
             if ((sortedHead == 4294967295u) || (current < sortedHead))
             {
-                _710.Store(current * 4 + 0, sortedHead);
+                _999.Store(current * 4 + 0, sortedHead);
                 sortedHead = current;
             }
             else
             {
                 uint previous = sortedHead;
-                uint following = _710.Load(previous * 4 + 0);
+                uint following = _999.Load(previous * 4 + 0);
                 while ((following != 4294967295u) && (following < current))
                 {
                     previous = following;
-                    following = _710.Load(previous * 4 + 0);
+                    following = _999.Load(previous * 4 + 0);
                 }
-                _710.Store(current * 4 + 0, following);
-                _710.Store(previous * 4 + 0, current);
+                _999.Store(current * 4 + 0, following);
+                _999.Store(previous * 4 + 0, current);
             }
             current = next;
             continue;
@@ -111,23 +111,23 @@ void sortCell(uint cell, uint particleCount)
             break;
         }
     }
-    _684.Store(cell * 4 + 0, sortedHead);
+    _974.Store(cell * 4 + 0, sortedHead);
 }
 
 float poly6(float distanceSquared, float radius)
 {
-    precise float _189 = radius * radius;
-    float radiusSquared = _189;
+    precise float _475 = radius * radius;
+    float radiusSquared = _475;
     if (distanceSquared >= radiusSquared)
     {
         return 0.0f;
     }
-    precise float _200 = radiusSquared - distanceSquared;
-    float term = _200;
-    precise float _211 = params_boundsMinimum.w * term;
-    precise float _213 = _211 * term;
-    precise float _215 = _213 * term;
-    float value = _215;
+    precise float _486 = radiusSquared - distanceSquared;
+    float term = _486;
+    precise float _497 = params_boundsMinimum.w * term;
+    precise float _499 = _497 * term;
+    precise float _501 = _499 * term;
+    float value = _501;
     return value;
 }
 
@@ -143,16 +143,131 @@ uint flattenCell(int3 cell)
 
 float dotStable(float3 a, float3 b)
 {
-    precise float _98 = a.x * b.x;
-    float x = _98;
-    precise float _105 = a.y * b.y;
-    float y = _105;
-    precise float _112 = a.z * b.z;
-    float z = _112;
-    precise float _116 = x + y;
-    float xy = _116;
-    precise float _119 = xy + z;
-    return _119;
+    precise float _385 = a.x * b.x;
+    float x = _385;
+    precise float _391 = a.y * b.y;
+    float y = _391;
+    precise float _397 = a.z * b.z;
+    float z = _397;
+    precise float _401 = x + y;
+    float xy = _401;
+    precise float _404 = xy + z;
+    return _404;
+}
+
+float fluidSqrt(float value)
+{
+    uint bits = asuint(value);
+    if ((bits < 8388608u) || (bits >= 2139095040u))
+    {
+        return sqrt(value);
+    }
+    int exponent = int(bits >> 23u) - 127;
+    uint odd = uint(exponent) & 1u;
+    uint mantissa = (bits & 8388607u) | 8388608u;
+    float normalized = asfloat(((127u + odd) << 23u) | (bits & 8388607u));
+    uint root = uint(sqrt(normalized) * 8388608.0f);
+    int residual = int((mantissa << (23u + odd)) - (root * root));
+    while (residual > int(root))
+    {
+        residual -= int((2u * root) + 1u);
+        root++;
+    }
+    while (residual < (1 - int(root)))
+    {
+        residual += int((2u * root) - 1u);
+        root--;
+    }
+    uint resultExponent = uint(((exponent - int(odd)) / 2) + 127);
+    return asfloat(((resultExponent - 1u) << 23u) + root);
+}
+
+float fluidDivide(float a, float b)
+{
+    uint aBits = asuint(a);
+    uint bBits = asuint(b);
+    int aExponent = int((aBits >> 23u) & 255u);
+    int bExponent = int((bBits >> 23u) & 255u);
+    uint numerator = (aBits & 8388607u) | 8388608u;
+    uint denominator = (bBits & 8388607u) | 8388608u;
+    uint shift = uint(numerator < denominator);
+    int exponent = ((aExponent - bExponent) - int(shift)) + 127;
+    if ((((((aExponent == 0) || (aExponent == 255)) || (bExponent == 0)) || (bExponent == 255)) || (exponent <= 0)) || (exponent >= 255))
+    {
+        return a / b;
+    }
+    float estimate = float(numerator << shift) / float(denominator);
+    uint quotient = uint(estimate * 8388608.0f);
+    int residual = int((numerator << (23u + shift)) - (quotient * denominator));
+    int twiceResidual = 2 * residual;
+    for (;;)
+    {
+        bool _309 = twiceResidual > int(denominator);
+        bool _323;
+        if (!_309)
+        {
+            bool _316 = twiceResidual == int(denominator);
+            bool _322;
+            if (_316)
+            {
+                _322 = (quotient & 1u) != 0u;
+            }
+            else
+            {
+                _322 = _316;
+            }
+            _323 = _322;
+        }
+        else
+        {
+            _323 = _309;
+        }
+        if (_323)
+        {
+            twiceResidual -= int(2u * denominator);
+            quotient++;
+            continue;
+        }
+        else
+        {
+            break;
+        }
+    }
+    for (;;)
+    {
+        bool _340 = twiceResidual < (-int(denominator));
+        bool _355;
+        if (!_340)
+        {
+            bool _348 = twiceResidual == (-int(denominator));
+            bool _354;
+            if (_348)
+            {
+                _354 = (quotient & 1u) != 0u;
+            }
+            else
+            {
+                _354 = _348;
+            }
+            _355 = _354;
+        }
+        else
+        {
+            _355 = _340;
+        }
+        if (_355)
+        {
+            twiceResidual += int(2u * denominator);
+            quotient--;
+            continue;
+        }
+        else
+        {
+            break;
+        }
+    }
+    uint magnitude = ((uint(exponent) - 1u) << 23u) + quotient;
+    return asfloat(((aBits ^ bBits) & 2147483648u) | magnitude);
 }
 
 float3 spikyGradient(float3 difference, float _distance, float radius)
@@ -161,14 +276,15 @@ float3 spikyGradient(float3 difference, float _distance, float radius)
     {
         return 0.0f.xxx;
     }
-    precise float _233 = radius - _distance;
-    float delta = _233;
-    precise float _239 = params_boundsMaximum.w * delta;
-    precise float _241 = _239 * delta;
-    precise float _243 = _241 / _distance;
-    float scale = _243;
-    precise float3 _247 = difference * scale;
-    float3 result = _247;
+    precise float _519 = radius - _distance;
+    float delta = _519;
+    precise float _524 = params_boundsMaximum.w * delta;
+    precise float _526 = _524 * delta;
+    float param = _526;
+    float param_1 = _distance;
+    float scale = fluidDivide(param, param_1);
+    precise float3 _534 = difference * scale;
+    float3 result = _534;
     return result;
 }
 
@@ -176,56 +292,60 @@ float lengthStable(float3 value)
 {
     float3 param = value;
     float3 param_1 = value;
-    return sqrt(dotStable(param, param_1));
+    float param_2 = dotStable(param, param_1);
+    return fluidSqrt(param_2);
 }
 
 float3 safeNormal(float3 value, float magnitude)
 {
-    float3 _254;
+    float3 _541;
     if (magnitude > 9.9999999392252902907785028219223e-09f)
     {
-        _254 = value * (1.0f / magnitude);
+        float param = 1.0f;
+        float param_1 = magnitude;
+        _541 = value * fluidDivide(param, param_1);
     }
     else
     {
-        _254 = float3(0.0f, 1.0f, 0.0f);
+        _541 = float3(0.0f, 1.0f, 0.0f);
     }
-    return _254;
+    return _541;
 }
 
 float lengthStable2(float2 value)
 {
-    precise float _135 = value.x * value.x;
-    float x = _135;
-    precise float _141 = value.y * value.y;
-    float z = _141;
-    precise float _145 = x + z;
-    float sum = _145;
-    return sqrt(sum);
+    precise float _421 = value.x * value.x;
+    float x = _421;
+    precise float _427 = value.y * value.y;
+    float z = _427;
+    precise float _431 = x + z;
+    float sum = _431;
+    float param = sum;
+    return fluidSqrt(param);
 }
 
 bool positionFeasible(float3 position, float radius, uint obstacleCount)
 {
     for (uint axis = 0u; axis < 3u; axis++)
     {
-        bool _344 = position[axis] < ((params_boundsMinimum[axis] + radius) - 9.9999997473787516355514526367188e-06f);
-        bool _358;
-        if (!_344)
+        bool _632 = position[axis] < ((params_boundsMinimum[axis] + radius) - 9.9999997473787516355514526367188e-06f);
+        bool _646;
+        if (!_632)
         {
-            _358 = position[axis] > ((params_boundsMaximum[axis] - radius) + 9.9999997473787516355514526367188e-06f);
+            _646 = position[axis] > ((params_boundsMaximum[axis] - radius) + 9.9999997473787516355514526367188e-06f);
         }
         else
         {
-            _358 = _344;
+            _646 = _632;
         }
-        if (_358)
+        if (_646)
         {
             return false;
         }
     }
     for (uint j = 0u; j < obstacleCount; j++)
     {
-        float4 sphere = asfloat(_379.Load4(j * 32 + 0));
+        float4 sphere = asfloat(_667.Load4(j * 32 + 0));
         float3 param = position - sphere.xyz;
         if (lengthStable(param) < ((sphere.w + radius) - 9.9999997473787516355514526367188e-06f))
         {
@@ -237,132 +357,134 @@ bool positionFeasible(float3 position, float radius, uint obstacleCount)
 
 bool projectPositionConstraints(inout float3 position, float radius, uint obstacleCount)
 {
-    float _559;
-    float2 _569;
+    float _848;
+    float2 _860;
     for (uint iteration = 0u; iteration < 64u; iteration++)
     {
         float3 before = position;
-        precise float3 _420 = params_boundsMinimum.xyz + radius.xxx;
-        precise float3 _426 = params_boundsMaximum.xyz - radius.xxx;
-        position = clamp(position, _420, _426);
+        precise float3 _708 = params_boundsMinimum.xyz + radius.xxx;
+        precise float3 _714 = params_boundsMaximum.xyz - radius.xxx;
+        position = clamp(position, _708, _714);
         for (uint j = 0u; j < obstacleCount; j++)
         {
-            float4 sphere = asfloat(_379.Load4(j * 32 + 0));
-            precise float3 _445 = position - sphere.xyz;
-            float3 offset = _445;
+            float4 sphere = asfloat(_667.Load4(j * 32 + 0));
+            precise float3 _733 = position - sphere.xyz;
+            float3 offset = _733;
             float3 param = offset;
             float _distance = lengthStable(param);
-            precise float _454 = sphere.w + radius;
-            float minimumDistance = _454;
+            precise float _742 = sphere.w + radius;
+            float minimumDistance = _742;
             if (_distance < minimumDistance)
             {
                 float3 param_1 = offset;
                 float param_2 = _distance;
                 float3 normal = safeNormal(param_1, param_2);
-                precise float3 _469 = normal * minimumDistance;
-                float3 projectedOffset = _469;
-                precise float3 _473 = sphere.xyz + projectedOffset;
-                position = _473;
+                precise float3 _757 = normal * minimumDistance;
+                float3 projectedOffset = _757;
+                precise float3 _761 = sphere.xyz + projectedOffset;
+                position = _761;
             }
         }
-        precise float _480 = params_boundsMinimum.y + radius;
-        float floorY = _480;
+        precise float _768 = params_boundsMinimum.y + radius;
+        float floorY = _768;
         if (position.y <= (floorY + 9.9999997473787516355514526367188e-05f))
         {
             position.y = max(position.y, floorY);
             for (uint j_1 = 0u; j_1 < obstacleCount; j_1++)
             {
-                float4 sphere_1 = asfloat(_379.Load4(j_1 * 32 + 0));
-                precise float _511 = sphere_1.w + radius;
-                float separation = _511;
-                precise float _516 = floorY - sphere_1.y;
-                float centerToFloor = _516;
-                bool _518 = centerToFloor >= 0.0f;
-                bool _526;
-                if (!_518)
+                float4 sphere_1 = asfloat(_667.Load4(j_1 * 32 + 0));
+                precise float _799 = sphere_1.w + radius;
+                float separation = _799;
+                precise float _804 = floorY - sphere_1.y;
+                float centerToFloor = _804;
+                bool _806 = centerToFloor >= 0.0f;
+                bool _814;
+                if (!_806)
                 {
-                    _526 = centerToFloor <= (-separation);
+                    _814 = centerToFloor <= (-separation);
                 }
                 else
                 {
-                    _526 = _518;
+                    _814 = _806;
                 }
-                if (_526)
+                if (_814)
                 {
                     continue;
                 }
-                precise float _533 = separation * separation;
-                precise float _536 = centerToFloor * centerToFloor;
-                precise float _537 = _533 - _536;
-                float minimumHorizontal = sqrt(max(0.0f, _537));
-                precise float2 _545 = position.xz - sphere_1.xz;
-                float2 horizontalOffset = _545;
-                float2 param_3 = horizontalOffset;
-                float horizontal = lengthStable2(param_3);
+                precise float _821 = separation * separation;
+                precise float _824 = centerToFloor * centerToFloor;
+                precise float _825 = _821 - _824;
+                float param_3 = max(0.0f, _825);
+                float minimumHorizontal = fluidSqrt(param_3);
+                precise float2 _834 = position.xz - sphere_1.xz;
+                float2 horizontalOffset = _834;
+                float2 param_4 = horizontalOffset;
+                float horizontal = lengthStable2(param_4);
                 if (horizontal >= minimumHorizontal)
                 {
                     continue;
                 }
                 if (horizontal > 9.9999999392252902907785028219223e-09f)
                 {
-                    precise float _563 = 1.0f / horizontal;
-                    _559 = _563;
+                    float param_5 = 1.0f;
+                    float param_6 = horizontal;
+                    _848 = fluidDivide(param_5, param_6);
                 }
                 else
                 {
-                    _559 = 0.0f;
+                    _848 = 0.0f;
                 }
-                float inverseHorizontal = _559;
+                float inverseHorizontal = _848;
                 if (horizontal > 9.9999999392252902907785028219223e-09f)
                 {
-                    precise float2 _574 = horizontalOffset * inverseHorizontal;
-                    _569 = _574;
+                    precise float2 _865 = horizontalOffset * inverseHorizontal;
+                    _860 = _865;
                 }
                 else
                 {
-                    _569 = float2(1.0f, 0.0f);
+                    _860 = float2(1.0f, 0.0f);
                 }
-                float2 direction = _569;
-                precise float2 _581 = direction * minimumHorizontal;
-                float2 projectedOffset_1 = _581;
-                precise float2 _585 = sphere_1.xz + projectedOffset_1;
-                position.x = _585.x;
-                position.z = _585.y;
+                float2 direction = _860;
+                precise float2 _872 = direction * minimumHorizontal;
+                float2 projectedOffset_1 = _872;
+                precise float2 _876 = sphere_1.xz + projectedOffset_1;
+                position.x = _876.x;
+                position.z = _876.y;
             }
         }
-        bool _595 = any(isnan(position));
-        bool _602;
-        if (!_595)
+        bool _886 = any(isnan(position));
+        bool _893;
+        if (!_886)
         {
-            _602 = any(isinf(position));
+            _893 = any(isinf(position));
         }
         else
         {
-            _602 = _595;
+            _893 = _886;
         }
-        if (_602)
+        if (_893)
         {
             return false;
         }
-        float3 param_4 = position;
-        float param_5 = radius;
-        uint param_6 = obstacleCount;
-        if (positionFeasible(param_4, param_5, param_6))
+        float3 param_7 = position;
+        float param_8 = radius;
+        uint param_9 = obstacleCount;
+        if (positionFeasible(param_7, param_8, param_9))
         {
             return true;
         }
         float3 motion = position - before;
-        float3 param_7 = motion;
-        float3 param_8 = motion;
-        if (dotStable(param_7, param_8) <= 9.9999998245167004418121337039338e-15f)
+        float3 param_10 = motion;
+        float3 param_11 = motion;
+        if (dotStable(param_10, param_11) <= 9.9999998245167004418121337039338e-15f)
         {
             break;
         }
     }
-    float3 param_9 = position;
-    float param_10 = radius;
-    uint param_11 = obstacleCount;
-    return positionFeasible(param_9, param_10, param_11);
+    float3 param_12 = position;
+    float param_13 = radius;
+    uint param_14 = obstacleCount;
+    return positionFeasible(param_12, param_13, param_14);
 }
 
 float3 quantizePosition(float3 value)
@@ -374,11 +496,11 @@ void storePredicted(uint index, uint bufferIndex, float4 value)
 {
     if (bufferIndex == 0u)
     {
-        _158.Store4(index * 16 + 0, asuint(value));
+        _445.Store4(index * 16 + 0, asuint(value));
     }
     else
     {
-        _168.Store4(index * 16 + 0, asuint(value));
+        _454.Store4(index * 16 + 0, asuint(value));
     }
 }
 
@@ -391,7 +513,7 @@ void comp_main()
     {
         if (i < cellCount)
         {
-            _684.Store(i * 4 + 0, 4294967295u);
+            _974.Store(i * 4 + 0, 4294967295u);
         }
         return;
     }
@@ -401,37 +523,37 @@ void comp_main()
         {
             return;
         }
-        Particle _808;
-        _808.px = asfloat(_804.Load(i * 28 + 0));
-        _808.py = asfloat(_804.Load(i * 28 + 4));
-        _808.pz = asfloat(_804.Load(i * 28 + 8));
-        _808.vx = asfloat(_804.Load(i * 28 + 12));
-        _808.vy = asfloat(_804.Load(i * 28 + 16));
-        _808.vz = asfloat(_804.Load(i * 28 + 20));
-        _808.massKg = asfloat(_804.Load(i * 28 + 24));
+        Particle _1097;
+        _1097.px = asfloat(_1093.Load(i * 28 + 0));
+        _1097.py = asfloat(_1093.Load(i * 28 + 4));
+        _1097.pz = asfloat(_1093.Load(i * 28 + 8));
+        _1097.vx = asfloat(_1093.Load(i * 28 + 12));
+        _1097.vy = asfloat(_1093.Load(i * 28 + 16));
+        _1097.vz = asfloat(_1093.Load(i * 28 + 20));
+        _1097.massKg = asfloat(_1093.Load(i * 28 + 24));
         Particle p;
-        p.px = _808.px;
-        p.py = _808.py;
-        p.pz = _808.pz;
-        p.vx = _808.vx;
-        p.vy = _808.vy;
-        p.vz = _808.vz;
-        p.massKg = _808.massKg;
-        precise float _829 = params_fluid.z * params_fluid.z;
-        float dtSquared = _829;
-        precise float3 _840 = float3(p.vx, p.vy, p.vz) * params_fluid.z;
-        float3 velocityStep = _840;
-        precise float3 _846 = params_gravityAndRestDensity.xyz * dtSquared;
-        float3 gravityStep = _846;
-        precise float3 _856 = float3(p.px, p.py, p.pz) + velocityStep;
-        precise float3 _858 = _856 + gravityStep;
-        float3 position = _858;
-        _158.Store4(i * 16 + 0, asuint(float4(position, p.massKg)));
+        p.px = _1097.px;
+        p.py = _1097.py;
+        p.pz = _1097.pz;
+        p.vx = _1097.vx;
+        p.vy = _1097.vy;
+        p.vz = _1097.vz;
+        p.massKg = _1097.massKg;
+        precise float _1117 = params_fluid.z * params_fluid.z;
+        float dtSquared = _1117;
+        precise float3 _1128 = float3(p.vx, p.vy, p.vz) * params_fluid.z;
+        float3 velocityStep = _1128;
+        precise float3 _1134 = params_gravityAndRestDensity.xyz * dtSquared;
+        float3 gravityStep = _1134;
+        precise float3 _1144 = float3(p.px, p.py, p.pz) + velocityStep;
+        precise float3 _1146 = _1144 + gravityStep;
+        float3 position = _1146;
+        _445.Store4(i * 16 + 0, asuint(float4(position, p.massKg)));
         float3 param = position;
         uint cell = cellIndex(param);
-        uint _876;
-        _684.InterlockedExchange(cell * 4 + 0, i, _876);
-        _710.Store(i * 4 + 0, _876);
+        uint _1164;
+        _974.InterlockedExchange(cell * 4 + 0, i, _1164);
+        _999.Store(i * 4 + 0, _1164);
         return;
     }
     if (params_dispatchControl.x == 2u)
@@ -445,9 +567,9 @@ void comp_main()
         float3 position_1 = predicted(param_1, param_2).xyz;
         float3 param_3 = position_1;
         uint cell_1 = cellIndex(param_3);
-        uint _906;
-        _684.InterlockedExchange(cell_1 * 4 + 0, i, _906);
-        _710.Store(i * 4 + 0, _906);
+        uint _1194;
+        _974.InterlockedExchange(cell_1 * 4 + 0, i, _1194);
+        _999.Store(i * 4 + 0, _1194);
         return;
     }
     if (params_dispatchControl.x == 6u)
@@ -474,38 +596,38 @@ void comp_main()
         float restDensity = params_gravityAndRestDensity.w;
         float param_8 = 0.0f;
         float param_9 = h;
-        precise float _960 = state.w * poly6(param_8, param_9);
-        float density = _960;
+        precise float _1248 = state.w * poly6(param_8, param_9);
+        float density = _1248;
         float3 gradientSum = 0.0f.xxx;
         float gradientSquares = 0.0f;
         float3 param_10 = position_2;
         int3 centerCell = particleCell(param_10);
         uint cursorCount = 0u;
-        int _972 = max((centerCell.y - 1), 0);
+        int _1260 = max((centerCell.y - 1), 0);
         uint cursors[27];
-        for (int cy = _972; cy <= min((centerCell.y + 1), (int(params_gridDimensions.y) - 1)); cy++)
+        for (int cy = _1260; cy <= min((centerCell.y + 1), (int(params_gridDimensions.y) - 1)); cy++)
         {
-            int _992 = max((centerCell.z - 1), 0);
-            for (int cz = _992; cz <= min((centerCell.z + 1), (int(params_gridDimensions.z) - 1)); cz++)
+            int _1280 = max((centerCell.z - 1), 0);
+            for (int cz = _1280; cz <= min((centerCell.z + 1), (int(params_gridDimensions.z) - 1)); cz++)
             {
-                int _1012 = max((centerCell.x - 1), 0);
-                for (int cx = _1012; cx <= min((centerCell.x + 1), (int(params_gridDimensions.x) - 1)); cx++)
+                int _1300 = max((centerCell.x - 1), 0);
+                for (int cx = _1300; cx <= min((centerCell.x + 1), (int(params_gridDimensions.x) - 1)); cx++)
                 {
-                    uint _1032 = cursorCount;
-                    cursorCount = _1032 + uint(1);
+                    uint _1320 = cursorCount;
+                    cursorCount = _1320 + uint(1);
                     int3 param_11 = int3(cx, cy, cz);
-                    cursors[_1032] = _684.Load(flattenCell(param_11) * 4 + 0);
+                    cursors[_1320] = _974.Load(flattenCell(param_11) * 4 + 0);
                 }
             }
         }
         uint guardCount = 0u;
         for (;;)
         {
-            uint _1055 = guardCount;
-            uint _1056 = _1055 + uint(1);
-            guardCount = _1056;
-            uint _1059 = uint(params_counts.x);
-            if (_1055 < _1059)
+            uint _1343 = guardCount;
+            uint _1344 = _1343 + uint(1);
+            guardCount = _1344;
+            uint _1347 = uint(params_counts.x);
+            if (_1343 < _1347)
             {
                 uint j = 4294967295u;
                 uint selected = 27u;
@@ -521,37 +643,39 @@ void comp_main()
                 {
                     break;
                 }
-                cursors[selected] = _710.Load(j * 4 + 0);
+                cursors[selected] = _999.Load(j * 4 + 0);
                 if (j != i)
                 {
                     uint param_12 = j;
                     uint param_13 = params_dispatchControl.y;
                     float4 other = predicted(param_12, param_13);
-                    precise float3 _1111 = position_2 - other.xyz;
-                    float3 difference = _1111;
+                    precise float3 _1399 = position_2 - other.xyz;
+                    float3 difference = _1399;
                     float3 param_14 = difference;
                     float3 param_15 = difference;
                     float distanceSquared = dotStable(param_14, param_15);
                     if (distanceSquared < (h * h))
                     {
-                        float _distance = sqrt(distanceSquared);
                         float param_16 = distanceSquared;
-                        float param_17 = h;
-                        precise float _1135 = other.w * poly6(param_16, param_17);
-                        precise float _1137 = density + _1135;
-                        density = _1137;
-                        float3 param_18 = difference;
-                        float param_19 = _distance;
-                        float param_20 = h;
-                        precise float _1149 = other.w / restDensity;
-                        precise float3 _1150 = spikyGradient(param_18, param_19, param_20) * _1149;
-                        float3 gradient = _1150;
-                        precise float3 _1153 = gradientSum + gradient;
-                        gradientSum = _1153;
-                        float3 param_21 = gradient;
-                        float3 param_22 = gradient;
-                        precise float _1160 = gradientSquares + dotStable(param_21, param_22);
-                        gradientSquares = _1160;
+                        float _distance = fluidSqrt(param_16);
+                        float param_17 = distanceSquared;
+                        float param_18 = h;
+                        precise float _1424 = other.w * poly6(param_17, param_18);
+                        precise float _1426 = density + _1424;
+                        density = _1426;
+                        float3 param_19 = difference;
+                        float param_20 = _distance;
+                        float param_21 = h;
+                        float param_22 = other.w;
+                        float param_23 = restDensity;
+                        precise float3 _1441 = spikyGradient(param_19, param_20, param_21) * fluidDivide(param_22, param_23);
+                        float3 gradient = _1441;
+                        precise float3 _1444 = gradientSum + gradient;
+                        gradientSum = _1444;
+                        float3 param_24 = gradient;
+                        float3 param_25 = gradient;
+                        precise float _1451 = gradientSquares + dotStable(param_24, param_25);
+                        gradientSquares = _1451;
                     }
                 }
                 continue;
@@ -561,17 +685,19 @@ void comp_main()
                 break;
             }
         }
-        precise float _1164 = density / restDensity;
-        precise float _1166 = _1164 - 1.019999980926513671875f;
-        float constraint = _1166;
-        float3 param_23 = gradientSum;
-        float3 param_24 = gradientSum;
-        float gradientSumSquares = dotStable(param_23, param_24);
-        precise float _1176 = gradientSquares + gradientSumSquares;
-        precise float _1177 = _1176 + 9.9999999747524270787835121154785e-07f;
-        float denominator = _1177;
-        precise float _1187 = (-max(0.0f, constraint)) / denominator;
-        _1181.Store(i * 4 + 0, asuint(_1187));
+        float param_26 = density;
+        float param_27 = restDensity;
+        precise float _1459 = fluidDivide(param_26, param_27) - 1.019999980926513671875f;
+        float constraint = _1459;
+        float3 param_28 = gradientSum;
+        float3 param_29 = gradientSum;
+        float gradientSumSquares = dotStable(param_28, param_29);
+        precise float _1469 = gradientSquares + gradientSumSquares;
+        precise float _1470 = _1469 + 9.9999999747524270787835121154785e-07f;
+        float denominator = _1470;
+        float param_30 = -max(0.0f, constraint);
+        float param_31 = denominator;
+        _1474.Store(i * 4 + 0, asuint(fluidDivide(param_30, param_31)));
         return;
     }
     if (params_dispatchControl.x == 4u)
@@ -580,47 +706,47 @@ void comp_main()
         {
             return;
         }
-        uint param_25 = i;
-        uint param_26 = params_dispatchControl.y;
-        float4 state_1 = predicted(param_25, param_26);
+        uint param_32 = i;
+        uint param_33 = params_dispatchControl.y;
+        float4 state_1 = predicted(param_32, param_33);
         float3 position_3 = state_1.xyz;
         float h_1 = params_fluid.x;
         float restDensity_1 = params_gravityAndRestDensity.w;
-        precise float _1222 = 0.300000011920928955078125f * h_1;
-        precise float _1224 = 0.300000011920928955078125f * h_1;
-        precise float _1225 = _1222 * _1224;
-        float param_27 = _1225;
-        float param_28 = h_1;
-        float reference = max(poly6(param_27, param_28), 9.9999999747524270787835121154785e-07f);
+        precise float _1516 = 0.300000011920928955078125f * h_1;
+        precise float _1518 = 0.300000011920928955078125f * h_1;
+        precise float _1519 = _1516 * _1518;
+        float param_34 = _1519;
+        float param_35 = h_1;
+        float reference = max(poly6(param_34, param_35), 9.9999999747524270787835121154785e-07f);
         float3 delta = 0.0f.xxx;
-        float3 param_29 = position_3;
-        int3 centerCell_1 = particleCell(param_29);
+        float3 param_36 = position_3;
+        int3 centerCell_1 = particleCell(param_36);
         uint cursorCount_1 = 0u;
-        int _1241 = max((centerCell_1.y - 1), 0);
+        int _1535 = max((centerCell_1.y - 1), 0);
         uint cursors_1[27];
-        for (int cy_1 = _1241; cy_1 <= min((centerCell_1.y + 1), (int(params_gridDimensions.y) - 1)); cy_1++)
+        for (int cy_1 = _1535; cy_1 <= min((centerCell_1.y + 1), (int(params_gridDimensions.y) - 1)); cy_1++)
         {
-            int _1261 = max((centerCell_1.z - 1), 0);
-            for (int cz_1 = _1261; cz_1 <= min((centerCell_1.z + 1), (int(params_gridDimensions.z) - 1)); cz_1++)
+            int _1555 = max((centerCell_1.z - 1), 0);
+            for (int cz_1 = _1555; cz_1 <= min((centerCell_1.z + 1), (int(params_gridDimensions.z) - 1)); cz_1++)
             {
-                int _1281 = max((centerCell_1.x - 1), 0);
-                for (int cx_1 = _1281; cx_1 <= min((centerCell_1.x + 1), (int(params_gridDimensions.x) - 1)); cx_1++)
+                int _1575 = max((centerCell_1.x - 1), 0);
+                for (int cx_1 = _1575; cx_1 <= min((centerCell_1.x + 1), (int(params_gridDimensions.x) - 1)); cx_1++)
                 {
-                    uint _1298 = cursorCount_1;
-                    cursorCount_1 = _1298 + uint(1);
-                    int3 param_30 = int3(cx_1, cy_1, cz_1);
-                    cursors_1[_1298] = _684.Load(flattenCell(param_30) * 4 + 0);
+                    uint _1592 = cursorCount_1;
+                    cursorCount_1 = _1592 + uint(1);
+                    int3 param_37 = int3(cx_1, cy_1, cz_1);
+                    cursors_1[_1592] = _974.Load(flattenCell(param_37) * 4 + 0);
                 }
             }
         }
         uint guardCount_1 = 0u;
         for (;;)
         {
-            uint _1321 = guardCount_1;
-            uint _1322 = _1321 + uint(1);
-            guardCount_1 = _1322;
-            uint _1325 = uint(params_counts.x);
-            if (_1321 < _1325)
+            uint _1615 = guardCount_1;
+            uint _1616 = _1615 + uint(1);
+            guardCount_1 = _1616;
+            uint _1619 = uint(params_counts.x);
+            if (_1615 < _1619)
             {
                 uint j_1 = 4294967295u;
                 uint selected_1 = 27u;
@@ -636,45 +762,48 @@ void comp_main()
                 {
                     break;
                 }
-                cursors_1[selected_1] = _710.Load(j_1 * 4 + 0);
+                cursors_1[selected_1] = _999.Load(j_1 * 4 + 0);
                 if (j_1 != i)
                 {
-                    uint param_31 = j_1;
-                    uint param_32 = params_dispatchControl.y;
-                    float4 other_1 = predicted(param_31, param_32);
-                    precise float3 _1377 = position_3 - other_1.xyz;
-                    float3 difference_1 = _1377;
-                    float3 param_33 = difference_1;
-                    float3 param_34 = difference_1;
-                    float distanceSquared_1 = dotStable(param_33, param_34);
+                    uint param_38 = j_1;
+                    uint param_39 = params_dispatchControl.y;
+                    float4 other_1 = predicted(param_38, param_39);
+                    precise float3 _1671 = position_3 - other_1.xyz;
+                    float3 difference_1 = _1671;
+                    float3 param_40 = difference_1;
+                    float3 param_41 = difference_1;
+                    float distanceSquared_1 = dotStable(param_40, param_41);
                     if (distanceSquared_1 < (h_1 * h_1))
                     {
-                        float _distance_1 = sqrt(distanceSquared_1);
-                        precise float _1397 = _distance_1 * _distance_1;
-                        float ratioDistanceSquared = _1397;
-                        float param_35 = ratioDistanceSquared;
-                        float param_36 = h_1;
-                        precise float _1405 = poly6(param_35, param_36) / reference;
-                        float ratio = _1405;
-                        precise float _1409 = ratio * ratio;
-                        float ratioSquared = _1409;
-                        precise float _1413 = ratioSquared * ratioSquared;
-                        float ratioFourth = _1413;
-                        precise float _1417 = (-9.9999997473787516355514526367188e-06f) * ratioFourth;
-                        float artificialPressure = _1417;
-                        precise float _1425 = asfloat(_1181.Load(i * 4 + 0)) + asfloat(_1181.Load(j_1 * 4 + 0));
-                        precise float _1427 = _1425 + artificialPressure;
-                        float pressure = _1427;
-                        precise float _1432 = other_1.w * pressure;
-                        precise float _1434 = _1432 / restDensity_1;
-                        float correctionScale = _1434;
-                        float3 param_37 = difference_1;
-                        float param_38 = _distance_1;
-                        float param_39 = h_1;
-                        precise float3 _1444 = spikyGradient(param_37, param_38, param_39) * correctionScale;
-                        float3 correction = _1444;
-                        precise float3 _1447 = delta + correction;
-                        delta = _1447;
+                        float param_42 = distanceSquared_1;
+                        float _distance_1 = fluidSqrt(param_42);
+                        precise float _1692 = _distance_1 * _distance_1;
+                        float ratioDistanceSquared = _1692;
+                        float param_43 = ratioDistanceSquared;
+                        float param_44 = h_1;
+                        float param_45 = poly6(param_43, param_44);
+                        float param_46 = reference;
+                        float ratio = fluidDivide(param_45, param_46);
+                        precise float _1706 = ratio * ratio;
+                        float ratioSquared = _1706;
+                        precise float _1710 = ratioSquared * ratioSquared;
+                        float ratioFourth = _1710;
+                        precise float _1714 = (-9.9999997473787516355514526367188e-06f) * ratioFourth;
+                        float artificialPressure = _1714;
+                        precise float _1722 = asfloat(_1474.Load(i * 4 + 0)) + asfloat(_1474.Load(j_1 * 4 + 0));
+                        precise float _1724 = _1722 + artificialPressure;
+                        float pressure = _1724;
+                        precise float _1729 = other_1.w * pressure;
+                        float param_47 = _1729;
+                        float param_48 = restDensity_1;
+                        float correctionScale = fluidDivide(param_47, param_48);
+                        float3 param_49 = difference_1;
+                        float param_50 = _distance_1;
+                        float param_51 = h_1;
+                        precise float3 _1743 = spikyGradient(param_49, param_50, param_51) * correctionScale;
+                        float3 correction = _1743;
+                        precise float3 _1746 = delta + correction;
+                        delta = _1746;
                     }
                 }
                 continue;
@@ -685,39 +814,39 @@ void comp_main()
             }
         }
         uint obstacleCount = uint(params_counts.z);
-        precise float3 _1454 = position_3 + delta;
-        position_3 = _1454;
-        float3 param_40 = position_3;
-        float param_41 = params_fluid.y;
-        uint param_42 = obstacleCount;
-        bool _1464 = projectPositionConstraints(param_40, param_41, param_42);
-        position_3 = param_40;
-        bool valid = _1464;
-        float3 param_43 = position_3;
-        position_3 = quantizePosition(param_43);
-        bool _1481;
+        precise float3 _1753 = position_3 + delta;
+        position_3 = _1753;
+        float3 param_52 = position_3;
+        float param_53 = params_fluid.y;
+        uint param_54 = obstacleCount;
+        bool _1763 = projectPositionConstraints(param_52, param_53, param_54);
+        position_3 = param_52;
+        bool valid = _1763;
+        float3 param_55 = position_3;
+        position_3 = quantizePosition(param_55);
+        bool _1780;
         if (valid)
         {
-            float3 param_44 = position_3;
-            float param_45 = params_fluid.y;
-            uint param_46 = obstacleCount;
-            bool _1479 = projectPositionConstraints(param_44, param_45, param_46);
-            position_3 = param_44;
-            _1481 = _1479;
+            float3 param_56 = position_3;
+            float param_57 = params_fluid.y;
+            uint param_58 = obstacleCount;
+            bool _1778 = projectPositionConstraints(param_56, param_57, param_58);
+            position_3 = param_56;
+            _1780 = _1778;
         }
         else
         {
-            _1481 = valid;
+            _1780 = valid;
         }
-        valid = _1481;
+        valid = _1780;
         if (!valid)
         {
             position_3 = asfloat(2143289344u).xxx;
         }
-        uint param_47 = i;
-        uint param_48 = 1u - params_dispatchControl.y;
-        float4 param_49 = float4(position_3, state_1.w);
-        storePredicted(param_47, param_48, param_49);
+        uint param_59 = i;
+        uint param_60 = 1u - params_dispatchControl.y;
+        float4 param_61 = float4(position_3, state_1.w);
+        storePredicted(param_59, param_60, param_61);
         return;
     }
     if (params_dispatchControl.x == 5u)
@@ -726,130 +855,132 @@ void comp_main()
         {
             return;
         }
-        Particle _1520;
-        _1520.px = asfloat(_804.Load(i * 28 + 0));
-        _1520.py = asfloat(_804.Load(i * 28 + 4));
-        _1520.pz = asfloat(_804.Load(i * 28 + 8));
-        _1520.vx = asfloat(_804.Load(i * 28 + 12));
-        _1520.vy = asfloat(_804.Load(i * 28 + 16));
-        _1520.vz = asfloat(_804.Load(i * 28 + 20));
-        _1520.massKg = asfloat(_804.Load(i * 28 + 24));
+        Particle _1819;
+        _1819.px = asfloat(_1093.Load(i * 28 + 0));
+        _1819.py = asfloat(_1093.Load(i * 28 + 4));
+        _1819.pz = asfloat(_1093.Load(i * 28 + 8));
+        _1819.vx = asfloat(_1093.Load(i * 28 + 12));
+        _1819.vy = asfloat(_1093.Load(i * 28 + 16));
+        _1819.vz = asfloat(_1093.Load(i * 28 + 20));
+        _1819.massKg = asfloat(_1093.Load(i * 28 + 24));
         Particle original;
-        original.px = _1520.px;
-        original.py = _1520.py;
-        original.pz = _1520.pz;
-        original.vx = _1520.vx;
-        original.vy = _1520.vy;
-        original.vz = _1520.vz;
-        original.massKg = _1520.massKg;
+        original.px = _1819.px;
+        original.py = _1819.py;
+        original.pz = _1819.pz;
+        original.vx = _1819.vx;
+        original.vy = _1819.vy;
+        original.vz = _1819.vz;
+        original.massKg = _1819.massKg;
         float3 previous = float3(original.px, original.py, original.pz);
-        uint param_50 = i;
-        uint param_51 = params_dispatchControl.y;
-        float3 position_4 = predicted(param_50, param_51).xyz;
-        precise float3 _1554 = position_4 - previous;
-        float3 displacement = _1554;
-        precise float _1558 = 1.0f / params_fluid.z;
-        float inverseStep = _1558;
-        precise float3 _1562 = displacement * inverseStep;
-        float3 velocity = _1562;
+        uint param_62 = i;
+        uint param_63 = params_dispatchControl.y;
+        float3 position_4 = predicted(param_62, param_63).xyz;
+        precise float3 _1853 = position_4 - previous;
+        float3 displacement = _1853;
+        float param_64 = 1.0f;
+        float param_65 = params_fluid.z;
+        float inverseStep = fluidDivide(param_64, param_65);
+        precise float3 _1863 = displacement * inverseStep;
+        float3 velocity = _1863;
         float radius = params_fluid.y;
         float damping = params_fluid.w;
         uint obstacleCount_1 = uint(params_counts.z);
         for (uint j_2 = 0u; j_2 < obstacleCount_1; j_2++)
         {
-            float4 sphere = asfloat(_379.Load4(j_2 * 32 + 0));
-            precise float3 _1590 = position_4 - sphere.xyz;
-            float3 d = _1590;
-            float3 param_52 = d;
-            float _distance_2 = lengthStable(param_52);
-            float3 param_53 = d;
-            float param_54 = _distance_2;
-            float3 normal = safeNormal(param_53, param_54);
-            float3 param_55 = velocity;
-            float3 param_56 = normal;
-            float normalSpeed = dotStable(param_55, param_56);
+            float4 sphere = asfloat(_667.Load4(j_2 * 32 + 0));
+            precise float3 _1891 = position_4 - sphere.xyz;
+            float3 d = _1891;
+            float3 param_66 = d;
+            float _distance_2 = lengthStable(param_66);
+            float3 param_67 = d;
+            float param_68 = _distance_2;
+            float3 normal = safeNormal(param_67, param_68);
+            float3 param_69 = velocity;
+            float3 param_70 = normal;
+            float normalSpeed = dotStable(param_69, param_70);
             if (_distance_2 <= ((sphere.w + radius) + 9.9999997473787516355514526367188e-06f))
             {
-                if (asfloat(_379.Load(j_2 * 32 + 28)) > 0.5f)
+                if (asfloat(_667.Load(j_2 * 32 + 28)) > 0.5f)
                 {
-                    precise float3 _1634 = float3(original.vx, original.vy, original.vz) - asfloat(_379.Load4(j_2 * 32 + 16)).xyz;
-                    float3 relativeVelocity = _1634;
-                    float3 param_57 = relativeVelocity;
-                    float3 param_58 = normal;
-                    float incoming = dotStable(param_57, param_58);
+                    precise float3 _1935 = float3(original.vx, original.vy, original.vz) - asfloat(_667.Load4(j_2 * 32 + 16)).xyz;
+                    float3 relativeVelocity = _1935;
+                    float3 param_71 = relativeVelocity;
+                    float3 param_72 = normal;
+                    float incoming = dotStable(param_71, param_72);
                     if (incoming < 0.0f)
                     {
-                        precise float _1650 = 1.0f + damping;
-                        precise float _1651 = (-original.massKg) * _1650;
-                        precise float _1653 = _1651 * incoming;
-                        float impulseMagnitude = _1653;
-                        precise float3 _1657 = normal * impulseMagnitude;
-                        float3 impulse = _1657;
-                        precise float _1661 = 1.0f / original.massKg;
-                        float inverseMass = _1661;
-                        precise float3 _1664 = impulse * inverseMass;
-                        precise float3 _1666 = velocity + _1664;
-                        velocity = _1666;
+                        precise float _1951 = 1.0f + damping;
+                        precise float _1952 = (-original.massKg) * _1951;
+                        precise float _1954 = _1952 * incoming;
+                        float impulseMagnitude = _1954;
+                        precise float3 _1958 = normal * impulseMagnitude;
+                        float3 impulse = _1958;
+                        float param_73 = 1.0f;
+                        float param_74 = original.massKg;
+                        float inverseMass = fluidDivide(param_73, param_74);
+                        precise float3 _1967 = impulse * inverseMass;
+                        precise float3 _1969 = velocity + _1967;
+                        velocity = _1969;
                     }
                 }
                 else
                 {
                     if (normalSpeed < 0.0f)
                     {
-                        precise float _1674 = 1.0f + damping;
-                        precise float _1676 = _1674 * normalSpeed;
-                        precise float3 _1677 = normal * _1676;
-                        precise float3 _1679 = velocity - _1677;
-                        velocity = _1679;
+                        precise float _1977 = 1.0f + damping;
+                        precise float _1979 = _1977 * normalSpeed;
+                        precise float3 _1980 = normal * _1979;
+                        precise float3 _1982 = velocity - _1980;
+                        velocity = _1982;
                     }
                 }
             }
         }
         for (uint axis = 0u; axis < 3u; axis++)
         {
-            bool _1699 = position_4[axis] <= ((params_boundsMinimum[axis] + radius) + 9.9999997473787516355514526367188e-06f);
-            bool _1706;
-            if (_1699)
+            bool _2002 = position_4[axis] <= ((params_boundsMinimum[axis] + radius) + 9.9999997473787516355514526367188e-06f);
+            bool _2009;
+            if (_2002)
             {
-                _1706 = velocity[axis] < 0.0f;
+                _2009 = velocity[axis] < 0.0f;
             }
             else
             {
-                _1706 = _1699;
+                _2009 = _2002;
             }
-            bool _1727;
-            if (!_1706)
+            bool _2030;
+            if (!_2009)
             {
-                bool _1719 = position_4[axis] >= ((params_boundsMaximum[axis] - radius) - 9.9999997473787516355514526367188e-06f);
-                bool _1726;
-                if (_1719)
+                bool _2022 = position_4[axis] >= ((params_boundsMaximum[axis] - radius) - 9.9999997473787516355514526367188e-06f);
+                bool _2029;
+                if (_2022)
                 {
-                    _1726 = velocity[axis] > 0.0f;
+                    _2029 = velocity[axis] > 0.0f;
                 }
                 else
                 {
-                    _1726 = _1719;
+                    _2029 = _2022;
                 }
-                _1727 = _1726;
+                _2030 = _2029;
             }
             else
             {
-                _1727 = _1706;
+                _2030 = _2009;
             }
-            if (_1727)
+            if (_2030)
             {
-                precise float _1735 = velocity[axis] * (-damping);
-                velocity[axis] = _1735;
+                precise float _2038 = velocity[axis] * (-damping);
+                velocity[axis] = _2038;
             }
         }
-        Particle _1758 = { position_4.x, position_4.y, position_4.z, velocity.x, velocity.y, velocity.z, original.massKg };
-        _1742.Store(i * 28 + 0, asuint(_1758.px));
-        _1742.Store(i * 28 + 4, asuint(_1758.py));
-        _1742.Store(i * 28 + 8, asuint(_1758.pz));
-        _1742.Store(i * 28 + 12, asuint(_1758.vx));
-        _1742.Store(i * 28 + 16, asuint(_1758.vy));
-        _1742.Store(i * 28 + 20, asuint(_1758.vz));
-        _1742.Store(i * 28 + 24, asuint(_1758.massKg));
+        Particle _2061 = { position_4.x, position_4.y, position_4.z, velocity.x, velocity.y, velocity.z, original.massKg };
+        _2045.Store(i * 28 + 0, asuint(_2061.px));
+        _2045.Store(i * 28 + 4, asuint(_2061.py));
+        _2045.Store(i * 28 + 8, asuint(_2061.pz));
+        _2045.Store(i * 28 + 12, asuint(_2061.vx));
+        _2045.Store(i * 28 + 16, asuint(_2061.vy));
+        _2045.Store(i * 28 + 20, asuint(_2061.vz));
+        _2045.Store(i * 28 + 24, asuint(_2061.massKg));
     }
 }
 

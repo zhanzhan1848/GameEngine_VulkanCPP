@@ -209,6 +209,10 @@ jobs:
           }
           exit 0
 
+      - name: Set up the Player WGSL compiler
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
+
       - name: Configure CMake (VS2022 x64 Release, dual backend)
         shell: powershell
         run: |
@@ -224,7 +228,7 @@ jobs:
           Write-Output "[configure] cmake extra args: $extra"
           $cmakeArgs = @('-S', '.', '-B', $build,
                          '-G', 'Visual Studio 17 2022', '-A', 'x64',
-                         '-DCMAKE_BUILD_TYPE=Release',
+                         '-DCMAKE_BUILD_TYPE=Release', "-DPRIMAL_NAGA=$env:PRIMAL_CI_NAGA",
                          '-DENABLE_D3D12=ON', '-DENABLE_VULKAN=ON', '-DPRIMAL_ISOLATED_OUTPUTS=ON',
                          # 显式 ON：build 目录跨 run 持久（clean:false），
                          # CMakeCache 里残留的 OFF 不会因旗标缺席而翻转。
