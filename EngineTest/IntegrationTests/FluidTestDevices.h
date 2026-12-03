@@ -5,13 +5,15 @@
 #include "Graphics/RHI/Platforms/Dawn/DawnDevice.h"
 #endif
 #include <cstdio>
+#include <string_view>
 
 // Each compiled backend must actually create a device and execute the fixture.
 template<class Fixture>
-int RunFluidDevices(Fixture fixture) {
+int RunFluidDevices(Fixture fixture, std::string_view requestedBackend = {}) {
     using namespace primal::graphics::rhi;
     bool ran = false, passed = true;
     auto run = [&](RHIPlatform platform, const char* name) {
+        if (!requestedBackend.empty() && requestedBackend != name) return;
         ran = true;
         DeviceDesc desc{};
         desc.platform = platform;
@@ -24,15 +26,17 @@ int RunFluidDevices(Fixture fixture) {
         DestroyRHIDevice(device);
     };
 #if defined(ENABLE_WEBGPU) && ENABLE_WEBGPU
-    DeviceDesc desc{};
-    desc.platform = RHIPlatform::Dawn;
-    desc.enableValidation = true;
-    DawnDevice dawn(desc);
-    if (!dawn.Initialize()) return 1;
-    ran = true;
-    std::puts("[FluidTest] Dawn/WebGPU");
-    passed = fixture(dawn);
-    dawn.WaitIdle();
+    if (requestedBackend.empty() || requestedBackend == "Dawn") {
+        DeviceDesc desc{};
+        desc.platform = RHIPlatform::Dawn;
+        desc.enableValidation = true;
+        DawnDevice dawn(desc);
+        if (!dawn.Initialize()) return 1;
+        ran = true;
+        std::puts("[FluidTest] Dawn/WebGPU");
+        passed = fixture(dawn);
+        dawn.WaitIdle();
+    }
 #endif
 #ifdef __APPLE__
     run(RHIPlatform::Metal, "Metal");

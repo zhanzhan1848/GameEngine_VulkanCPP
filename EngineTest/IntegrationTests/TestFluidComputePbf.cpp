@@ -2,6 +2,7 @@
 #include "Engine/Fluid/LiquidDropImpact.h"
 #include "Engine/Fluid/CoupledWaterSphere.h"
 #include "Graphics/Fluid/FluidCompute.h"
+#include "Graphics/Fluid/FluidExtrasCompute.h"
 #include "FluidTestDevices.h"
 
 #include <algorithm>
@@ -156,6 +157,129 @@ bool check_coupled_dynamic_obstacle_probe(RHIDeviceBase& device) {
     return true;
 }
 
+bool check_full_coupled_cpu_gpu_probe(RHIDeviceBase& device) {
+    CoupledWaterSphere cpu, gpu;
+    CoupledWaterSphereConfig config;
+    std::string error;
+    if (!cpu.Configure(config, error) || !gpu.Configure(config, error)) {
+        std::fprintf(stderr, "[FluidCompute] full coupled probe seed failed: %s\n", error.c_str());
+        return false;
+    }
+    primal::graphics::fluid::FluidComputeSession liquidGpu;
+    primal::graphics::fluid::FluidExtrasComputeSession extrasGpu;
+    constexpr unsigned steps = 36;
+    double maxWaterPositionError = 0.0, maxWaterVelocityError = 0.0;
+    double maxSpherePositionError = 0.0, maxSphereVelocityError = 0.0;
+    double maxReactionImpulseError = 0.0, maxHydrodynamicForceError = 0.0;
+    double maxSurfaceError = 0.0, maxSubmergedFractionError = 0.0;
+    unsigned firstDifferentStep = steps;
+    std::size_t firstDifferentParticle = 0;
+    int firstDifferentField = -1;
+    float firstCpuValue = 0.0f, firstGpuValue = 0.0f;
+    for (unsigned step = 0; step < steps; ++step) {
+        if (!cpu.AdvanceFixedStep(error) ||
+            !gpu.AdvanceFixedStepGpu(device, liquidGpu, extrasGpu, error)) {
+            std::fprintf(stderr, "[FluidCompute] full coupled probe step %u failed: %s\n",
+                         step, error.c_str());
+            return false;
+        }
+        const auto& cpuWater = cpu.waterParticles();
+        const auto& gpuWater = gpu.waterParticles();
+        if (cpuWater.size() != gpuWater.size()) return false;
+        for (std::size_t particle = 0; particle < cpuWater.size(); ++particle) {
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                const float posError = std::abs(cpuWater[particle].position[axis] -
+                                                gpuWater[particle].position[axis]);
+                const float velError = std::abs(cpuWater[particle].velocity[axis] -
+                                                gpuWater[particle].velocity[axis]);
+                maxWaterPositionError = std::max(maxWaterPositionError, double(posError));
+                maxWaterVelocityError = std::max(maxWaterVelocityError, double(velError));
+                if (firstDifferentStep == steps && (posError != 0.0f || velError != 0.0f)) {
+                    firstDifferentStep = step;
+                    firstDifferentParticle = particle;
+                    firstDifferentField = posError != 0.0f ? int(axis) : int(axis + 3);
+                    firstCpuValue = posError != 0.0f ? cpuWater[particle].position[axis]
+                                                     : cpuWater[particle].velocity[axis];
+                    firstGpuValue = posError != 0.0f ? gpuWater[particle].position[axis]
+                                                     : gpuWater[particle].velocity[axis];
+                }
+            }
+        }
+        const auto& cpuBody = cpu.state();
+        const auto& gpuBody = gpu.state();
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            const float posError = std::abs(cpuBody.spherePositionMeters[axis] -
+                                            gpuBody.spherePositionMeters[axis]);
+            const float velError = std::abs(cpuBody.sphereVelocityMetersPerSecond[axis] -
+                                            gpuBody.sphereVelocityMetersPerSecond[axis]);
+            maxSpherePositionError = std::max(maxSpherePositionError, double(posError));
+            maxSphereVelocityError = std::max(maxSphereVelocityError, double(velError));
+            if (firstDifferentStep == steps && (posError != 0.0f || velError != 0.0f)) {
+                firstDifferentStep = step;
+                firstDifferentParticle = cpuWater.size();
+                firstDifferentField = posError != 0.0f ? int(axis + 6) : int(axis + 9);
+                firstCpuValue = posError != 0.0f ? cpuBody.spherePositionMeters[axis]
+                                                 : cpuBody.sphereVelocityMetersPerSecond[axis];
+                firstGpuValue = posError != 0.0f ? gpuBody.spherePositionMeters[axis]
+                                                 : gpuBody.sphereVelocityMetersPerSecond[axis];
+            }
+            const float reactionError = std::abs(cpuBody.waterReactionImpulseNewtonSeconds[axis] -
+                                                 gpuBody.waterReactionImpulseNewtonSeconds[axis]);
+            maxReactionImpulseError = std::max(maxReactionImpulseError, double(reactionError));
+            if (firstDifferentStep == steps && reactionError != 0.0f) {
+                firstDifferentStep = step;
+                firstDifferentParticle = cpuWater.size();
+                firstDifferentField = int(axis + 12);
+                firstCpuValue = cpuBody.waterReactionImpulseNewtonSeconds[axis];
+                firstGpuValue = gpuBody.waterReactionImpulseNewtonSeconds[axis];
+            }
+            const float forceError = std::abs(cpuBody.sphereHydrodynamicForceNewtons[axis] -
+                                              gpuBody.sphereHydrodynamicForceNewtons[axis]);
+            maxHydrodynamicForceError = std::max(maxHydrodynamicForceError, double(forceError));
+            if (firstDifferentStep == steps && forceError != 0.0f) {
+                firstDifferentStep = step;
+                firstDifferentParticle = cpuWater.size();
+                firstDifferentField = int(axis + 15);
+                firstCpuValue = cpuBody.sphereHydrodynamicForceNewtons[axis];
+                firstGpuValue = gpuBody.sphereHydrodynamicForceNewtons[axis];
+            }
+        }
+        const float surfaceError = std::abs(cpuBody.localWaterSurfaceYMeters -
+                                            gpuBody.localWaterSurfaceYMeters);
+        const float submergedError = std::abs(cpuBody.submergedFraction - gpuBody.submergedFraction);
+        maxSurfaceError = std::max(maxSurfaceError, double(surfaceError));
+        maxSubmergedFractionError = std::max(maxSubmergedFractionError, double(submergedError));
+        if (firstDifferentStep == steps && surfaceError != 0.0f) {
+            firstDifferentStep = step;
+            firstDifferentParticle = cpuWater.size();
+            firstDifferentField = 18;
+            firstCpuValue = cpuBody.localWaterSurfaceYMeters;
+            firstGpuValue = gpuBody.localWaterSurfaceYMeters;
+        }
+        if (firstDifferentStep == steps &&
+            submergedError != 0.0f) {
+            firstDifferentStep = step;
+            firstDifferentParticle = cpuWater.size();
+            firstDifferentField = 19;
+            firstCpuValue = cpuBody.submergedFraction;
+            firstGpuValue = gpuBody.submergedFraction;
+        }
+    }
+    std::printf("[FluidCompute] full-coupled CPU/GPU probe device=\"%s\" particles=%zu steps=%u "
+                "maxWaterPositionError=%.9g m maxWaterVelocityError=%.9g m/s "
+                "maxSpherePositionError=%.9g m maxSphereVelocityError=%.9g m/s "
+                "maxReactionImpulseError=%.9g Ns maxHydrodynamicForceError=%.9g N "
+                "maxSurfaceError=%.9g m maxSubmergedFractionError=%.9g "
+                "firstDifferentStep=%u particle=%zu field=%d cpu=%a gpu=%a\n",
+                device.GetDeviceInfo().deviceName, cpu.waterParticles().size(), steps,
+                maxWaterPositionError, maxWaterVelocityError, maxSpherePositionError,
+                maxSphereVelocityError, maxReactionImpulseError, maxHydrodynamicForceError,
+                maxSurfaceError, maxSubmergedFractionError,
+                firstDifferentStep, firstDifferentParticle,
+                firstDifferentField, firstCpuValue, firstGpuValue);
+    return true;
+}
+
 bool check_cpu_gpu_step(RHIDeviceBase& device) {
     const LiquidConfig config = fixture_config();
     const std::vector<SphereObstacle> obstacles = {{{0.25f, 0.65f, 0.0f}, 0.13f}};
@@ -280,6 +404,7 @@ bool check_high_resolution_water(RHIDeviceBase& device) {
 int main() {
     return RunFluidDevices([](RHIDeviceBase& device) {
         return check_cpu_gpu_step(device) && check_high_resolution_water(device) &&
-               check_coupled_dynamic_obstacle_probe(device);
+               check_coupled_dynamic_obstacle_probe(device) &&
+               check_full_coupled_cpu_gpu_probe(device);
     });
 }
