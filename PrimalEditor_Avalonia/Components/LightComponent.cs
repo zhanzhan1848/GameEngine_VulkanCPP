@@ -22,6 +22,7 @@ public sealed class LightComponent : Component, IJsonOnDeserializing
     public float HeightMeters { get => _heightMeters; set => _heightMeters = Dimension(value); }
     public bool TwoSided { get; set; }
     public bool LuminanceNits { get; set; }
+    public bool UseEntityMeshAsEmitter { get; set; }
     private static float Dimension(float value) => float.IsFinite(value) && value > 0f
         ? value : throw new ArgumentOutOfRangeException(nameof(value), "Rectangle dimensions must be positive finite metres");
 
@@ -73,6 +74,7 @@ internal sealed record LightSnapshot
     public float HeightMeters { get; init; }
     public bool TwoSided { get; init; }
     public bool LuminanceNits { get; init; }
+    public bool UseEntityMeshAsEmitter { get; init; }
     public float UmbraRad { get; init; }
     public float PenumbraRad { get; init; }
     public bool CastShadow { get; init; }
@@ -84,7 +86,7 @@ internal sealed record LightSnapshot
         ColorR = l.ColorR, ColorG = l.ColorG, ColorB = l.ColorB,
         Intensity = l.Intensity,
         Range = l.Range, WidthMeters = l.WidthMeters, HeightMeters = l.HeightMeters,
-        TwoSided = l.TwoSided, LuminanceNits = l.LuminanceNits,
+        TwoSided = l.TwoSided, LuminanceNits = l.LuminanceNits, UseEntityMeshAsEmitter = l.UseEntityMeshAsEmitter,
         UmbraRad = l.UmbraAngle,
         PenumbraRad = l.PenumbraAngle,
         CastShadow = l.CastShadow,
@@ -98,7 +100,7 @@ internal sealed record LightSnapshot
         l.Intensity = Intensity;
         l.Range = Range;
         l.WidthMeters = WidthMeters; l.HeightMeters = HeightMeters;
-        l.TwoSided = TwoSided; l.LuminanceNits = LuminanceNits;
+        l.TwoSided = TwoSided; l.LuminanceNits = LuminanceNits; l.UseEntityMeshAsEmitter = UseEntityMeshAsEmitter;
         l.UmbraAngle = UmbraRad;
         l.PenumbraAngle = PenumbraRad;
         l.CastShadow = CastShadow;

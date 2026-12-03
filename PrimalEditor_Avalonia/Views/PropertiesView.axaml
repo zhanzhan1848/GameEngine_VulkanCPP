@@ -247,6 +247,7 @@
                           Margin="0,4,0,0"/>
                 </Grid>
                 <StackPanel IsVisible="{Binding Light.IsRectangle}" Spacing="4">
+                    <CheckBox Content="Use this entity’s mesh as the emitter display" IsChecked="{Binding Light.UseEntityMeshAsEmitter, Mode=TwoWay}"/>
                     <CheckBox Content="Emit on both sides" IsChecked="{Binding Light.TwoSided, Mode=TwoWay}"/>
                     <CheckBox Content="Use luminance (cd/m²)" IsChecked="{Binding Light.LuminanceNits, Mode=TwoWay}"/>
                 </StackPanel>

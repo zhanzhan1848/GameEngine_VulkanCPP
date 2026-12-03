@@ -91,13 +91,13 @@ public sealed class LightSerializationTests
     public void RectanglePersistsDimensionsSidednessAndFluxUnit()
     {
         var source = new LightComponent { LightType = LightType.Rectangle, Intensity = 600f,
-            WidthMeters = 2.5f, HeightMeters = 1.2f, TwoSided = true, LuminanceNits = true };
+            WidthMeters = 2.5f, HeightMeters = 1.2f, TwoSided = true, LuminanceNits = true, UseEntityMeshAsEmitter = true };
         var saved = JsonSerializer.Serialize(source, SceneDocument.JsonOptions);
         var light = JsonSerializer.Deserialize<LightComponent>(saved, SceneDocument.JsonOptions)!;
         Assert.Equal(LightType.Rectangle, light.LightType);
         Assert.Equal(2.5f, light.WidthMeters);
         Assert.Equal(1.2f, light.HeightMeters);
-        Assert.True(light.TwoSided && light.LuminanceNits && light.Photometric);
+        Assert.True(light.UseEntityMeshAsEmitter && light.TwoSided && light.LuminanceNits && light.Photometric);
         Assert.Throws<ArgumentOutOfRangeException>(() => light.HeightMeters = 0);
     }
 

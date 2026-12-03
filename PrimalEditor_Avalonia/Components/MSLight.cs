@@ -22,11 +22,12 @@ public class MSLight : MSComponentBase<LightComponent>
     private LightType? _lightType;
     private float? _intensity, _range, _umbra, _penumbra;
     private float? _colorR, _colorG, _colorB;
-    private bool? _castShadow, _twoSided, _luminanceNits;
+    private bool? _castShadow, _twoSided, _luminanceNits, _useEntityMeshAsEmitter;
     private float? _widthMeters, _heightMeters;
     public bool IsRectangle => LightType == Components.LightType.Rectangle;
     public float? WidthMeters { get => _widthMeters; set { if (value is float v && v > 0 && float.IsFinite(v) && !Same(_widthMeters, v)) { _widthMeters = v; OnPropertyChanged(); } } }
     public float? HeightMeters { get => _heightMeters; set { if (value is float v && v > 0 && float.IsFinite(v) && !Same(_heightMeters, v)) { _heightMeters = v; OnPropertyChanged(); } } }
+    public bool? UseEntityMeshAsEmitter { get => _useEntityMeshAsEmitter; set { _useEntityMeshAsEmitter = value; OnPropertyChanged(); } }
     public bool? TwoSided { get => _twoSided; set { _twoSided = value; OnPropertyChanged(); } }
     public bool? LuminanceNits { get => _luminanceNits; set { _luminanceNits = value; OnPropertyChanged(); } }
 
@@ -75,6 +76,8 @@ public class MSLight : MSComponentBase<LightComponent>
         _colorB     = AggregateFloat(l => l.ColorB);
         _widthMeters = AggregateFloat(l => l.WidthMeters);
         _heightMeters = AggregateFloat(l => l.HeightMeters);
+        _useEntityMeshAsEmitter = AggregateBool(l => l.UseEntityMeshAsEmitter);
+        OnPropertyChanged(nameof(UseEntityMeshAsEmitter));
         _twoSided = AggregateBool(l => l.TwoSided);
         _luminanceNits = AggregateBool(l => l.LuminanceNits);
         OnPropertyChanged(nameof(IsRectangle));
@@ -106,6 +109,7 @@ public class MSLight : MSComponentBase<LightComponent>
                 case nameof(OuterHalfAngleDegrees):if (_penumbra.HasValue) light.OuterHalfAngleDegrees = _penumbra.Value; break;
                 case nameof(WidthMeters): if (_widthMeters.HasValue) light.WidthMeters = _widthMeters.Value; break;
                 case nameof(HeightMeters): if (_heightMeters.HasValue) light.HeightMeters = _heightMeters.Value; break;
+                case nameof(UseEntityMeshAsEmitter): if (_useEntityMeshAsEmitter.HasValue) light.UseEntityMeshAsEmitter = _useEntityMeshAsEmitter.Value; break;
                 case nameof(TwoSided): if (_twoSided.HasValue) light.TwoSided = _twoSided.Value; break;
                 case nameof(LuminanceNits): if (_luminanceNits.HasValue) light.LuminanceNits = _luminanceNits.Value; break;
                 case nameof(ColorR):       if (_colorR.HasValue) light.ColorR = _colorR.Value; break;

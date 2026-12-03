@@ -94,7 +94,7 @@ public sealed class EditorCommands
                 intensity = light.Intensity,
                 range = light.Range,
                 widthMeters = light.WidthMeters, heightMeters = light.HeightMeters,
-                twoSided = light.TwoSided, luminanceNits = light.LuminanceNits,
+                twoSided = light.TwoSided, luminanceNits = light.LuminanceNits, useEntityMeshAsEmitter = light.UseEntityMeshAsEmitter,
                 innerHalfAngleDegrees = light.InnerHalfAngleDegrees,
                 outerHalfAngleDegrees = light.OuterHalfAngleDegrees,
                 photometric = light.Photometric,

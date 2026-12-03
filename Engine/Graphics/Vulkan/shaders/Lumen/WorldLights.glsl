@@ -25,6 +25,14 @@ uint worldAnalyticCount() {
         ? min(worldLights.header.y, uint(worldLights.records.length())) : 0u;
 }
 
+bool worldLightOwnsEmitter(uint owner) {
+    for (uint i=0u; i<worldAnalyticCount(); ++i) {
+        WorldLightRecord light=worldLights.records[i];
+        if (light.identity.y==3u && light.coneBias.z!=0.0 && light.coneBias.w==float(owner+1u)) return true;
+    }
+    return false;
+}
+
 uint worldLightCount() {
     uint count=worldAnalyticCount();
 #ifdef GI_SURFACE_TABLE_BINDING
@@ -42,6 +50,7 @@ bool worldMeshLightSample(uint idx,uint sampleIndex,vec3 world,vec3 normal,out v
     uint start=hitGeometry.data[3]+idx*16u;
     if (start+15u>=uint(hitGeometry.data.length())) return false;
     uint owner=hitGeometry.data[start], primitive=hitGeometry.data[start+1u];
+    if (worldLightOwnsEmitter(owner)) return false;
     float area=uintBitsToFloat(hitGeometry.data[start+3u]);
     vec2 xi=(vec2(sampleIndex%meshSampleSide,sampleIndex/meshSampleSide)+.5)/float(meshSampleSide);
     float root=sqrt(xi.x);
@@ -131,9 +140,16 @@ bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out
             visibility = worldAtlasVisibility(index, light, world, normal);
 #endif
         if (visibility < 0) {
+#ifdef GI_SURFACE_TABLE_BINDING
+            if (type==3u && light.coneBias.w>0.0)
+                worldEmitterEndpoint=uvec2(uint(light.coneBias.w)-1u,0xffffffffu);
+#endif
             visibility = type == 0u
                 ? analyticDirectionalVisibility(world, normal, L, light.coneBias.y, ready)
                 : analyticLocalVisibility(world, normal, source, light.coneBias.y, ready);
+#ifdef GI_SURFACE_TABLE_BINDING
+            worldEmitterEndpoint=uvec2(0xffffffffu);
+#endif
         }
         if (visibility != 1) return false;
     }

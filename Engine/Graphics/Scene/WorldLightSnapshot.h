@@ -16,7 +16,7 @@ struct alignas(16) WorldLightRecord {
     math::v4 position_range;
     math::v4 color_intensity;
     math::v4 direction_outer;
-    math::v4 cone_bias;
+    math::v4 cone_bias; // inner cosine, bias, owns display mesh, frame-local owner + 1
     u32 identity[4]; // entity, type (directional/point/spot/rectangle), casts shadow, physical units
     math::v4 half_right_area; // xyz world vector centre→right edge, w total area in m²
     math::v4 half_up_sides;   // xyz world vector centre→top edge, w two-sided flag
@@ -78,7 +78,7 @@ inline std::vector<WorldLightRecord> PackWorldLights(std::span<const RenderLight
             {light.position.x, light.position.y, light.position.z, light.range},
             {light.color.x, light.color.y, light.color.z, intensity},
             {light.direction.x, light.direction.y, light.direction.z, outer},
-            {inner, std::max(0.f, light.shadowBias), 0.f, 0.f},
+            {inner, std::max(0.f, light.shadowBias), type == 3 && light.useEntityMeshAsEmitter ? 1.f : 0.f, 0.f},
             {light.entityId, type, light.castShadow ? 1u : 0u, (light.photometric || type == 3) ? 1u : 0u},
             half_right, half_up
         });

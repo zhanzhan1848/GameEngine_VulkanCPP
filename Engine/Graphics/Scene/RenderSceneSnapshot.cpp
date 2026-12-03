@@ -465,6 +465,7 @@ bool RenderSceneSnapshot::ExtractSceneData(const RenderScene& scene,
 
         instance.geometry_id = cluster_cache->geometry_content_id;
         instance.material_id = proxy.materialId;
+        instance.entity_id = proxy.entityId;
         instance.cluster_start = static_cast<u32>(out_cluster_refs.size());
 
         nanite::NaniteRuntimeResource* resource =
@@ -590,6 +591,7 @@ bool RenderSceneSnapshot::UpdateInstances(const RenderScene& scene,
 
         instance.geometry_id = cluster_cache->geometry_content_id;
         instance.material_id = proxy.materialId;
+        instance.entity_id = proxy.entityId;
         instance.cluster_start = static_cast<u32>(cluster_refs.size());
         instance.cluster_map_base = global_cluster_offset; // CRITICAL: Set cluster_map base index
         instance.padding = 0;

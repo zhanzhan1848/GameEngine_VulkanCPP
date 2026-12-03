@@ -42,7 +42,7 @@ vec4 incidentRadiance(vec3 origin, vec3 ray, float farT, uint pathIndex) {
     uint materialRecord;
     vec2 materialUV;
     if (!worldSurfaceUV(owner,primitive,worldClosestBary,materialRecord,materialUV)) return vec4(0);
-    vec3 emitted = worldEmitterExplicit(owner) ? vec3(0) :
+    vec3 emitted = (worldEmitterExplicit(owner) || worldLightOwnsEmitter(owner)) ? vec3(0) :
         surfaceEmission(materialRecord,materialUV,worldClosestFront);
     vec3 p = origin + t * ray;
     SurfaceCacheCardLookup lookup = owners.data[owner];

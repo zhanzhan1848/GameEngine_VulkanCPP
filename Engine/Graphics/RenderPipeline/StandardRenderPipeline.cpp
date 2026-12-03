@@ -330,8 +330,24 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
         return frame;
     }
     std::memcpy(mapped, header, sizeof(header));
-    if (!world_light_records_.empty())
-        std::memcpy(mapped + sizeof(header), world_light_records_.data(), bytes - sizeof(header));
+    if (!world_light_records_.empty()) {
+        auto* uploaded = reinterpret_cast<WorldLightRecord*>(mapped + sizeof(header));
+        std::memcpy(uploaded, world_light_records_.data(), bytes - sizeof(header));
+        // TLAS owners are compact ordinals, recreated when the scene changes.
+        // Resolve the complete authored entity ID against this frame's instances.
+        if (geometryReady) {
+            const auto& instances = scene_snapshot_->GetInstanceData();
+            for (size_t i = 0; i < world_light_records_.size(); ++i) {
+                if (uploaded[i].cone_bias.z == 0.f) continue;
+                for (u32 owner = 0; owner < instances.size(); ++owner) {
+                    if (instances[owner].entity_id != uploaded[i].identity[0]) continue;
+                    // 128 MiB descriptor limit bounds the instance count below 2^24.
+                    uploaded[i].cone_bias.w = float(owner + 1u);
+                    break;
+                }
+            }
+        }
+    }
     device_->UnmapBuffer(slot.table);
     if (!geometryReady) {
         // All four descriptors remain valid even when geometry is unknown.

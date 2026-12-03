@@ -115,6 +115,7 @@ void SyncLightsFromECS(RenderScene& scene) {
             rl.heightMeters = rectangle.height_m;
             rl.twoSided = rectangle.two_sided;
             rl.luminanceNits = rectangle.luminance_nits;
+            rl.useEntityMeshAsEmitter = rectangle.use_entity_mesh;
             rl.photometric = true;
         }
         next.push_back(rl);
