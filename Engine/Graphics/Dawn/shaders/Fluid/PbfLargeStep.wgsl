@@ -302,19 +302,16 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
             }
         }
         let obstacleCount = u32(params.counts.z);
-        var result = projectPositionConstraints(position + delta, params.fluid.y, obstacleCount);
-        var valid = result.w >= 0.5;
-        var corrected = quantizePosition(result.xyz);
-        if (valid) {
-            result = projectPositionConstraints(corrected, params.fluid.y, obstacleCount);
-            valid = result.w >= 0.5;
+        let first = projectPositionConstraints(position + delta, params.fluid.y, obstacleCount);
+        let corrected = quantizePosition(first.xyz);
+        let second = projectPositionConstraints(corrected, params.fluid.y, obstacleCount);
+        var outputPosition = second.xyz;
+        if (min(first.w, second.w) < 0.5) {
+            // Keep the quiet NaN runtime-valued: Tint cannot intern a constant NaN.
+            let invalidBits = 0x7fc00000u | (i & 0x003fffffu);
+            outputPosition = vec3<f32>(bitcast<f32>(invalidBits));
         }
-        if (!valid) {
-            result = vec4<f32>(vec3<f32>(bitcast<f32>(0x7fc00000u)), state.w);
-        } else {
-            result.w = state.w;
-        }
-        storeState(i, 1u - predictedIndex, vec4<f32>(result.xyz, state.w));
+        storeState(i, 1u - predictedIndex, vec4<f32>(outputPosition, state.w));
         return;
     }
     if (mode == 5u) {
