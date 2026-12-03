@@ -20,6 +20,7 @@ struct init_info
     bool                is_enabled{ true };
     bool                cast_shadow{ false };
     bool                photometric{ false }; // Directional lux, point/spot total lumens
+    rectangle_shape     rectangle{};
 };
 
 light::component create(init_info info, game_entity::entity entity);

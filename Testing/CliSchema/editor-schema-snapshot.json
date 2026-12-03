@@ -1,5 +1,5 @@
 {
-  "$version": "dcf6cc5055a352db",
+  "$version": "0b76d7e51a5199e0",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -669,7 +669,7 @@
     {
       "verb": "light.set",
       "channel": "editor",
-      "description": "按 guid 修改实体上的 Light 组件参数。所有字段可选——只传的字段生效。lightType 取值 Directional/Point/Spot；range 为米，intensity/range ≥ 0，color 为线性 RGB 0..1。新灯强度为 lux（方向）或总流明（点/聚光），旧灯沿用旧强度。innerHalfAngleDegrees 和 outerHalfAngleDegrees 为灯轴起算的半角，0 ≤ 内 ≤ 外 ≤ 90 度，越界返回 INVALID_PARAMS。修改后立即推送引擎（与 Inspector 编辑同路径），记入 undo。实体没有 Light 组件返回 NOT_FOUND（先 entity.create kind=Light/DirectionalLight）。",
+      "description": "按 guid 修改实体上的 Light 组件参数。所有字段可选——只传的字段生效。lightType 取值 Directional/Point/Spot/Rectangle；range 为米，intensity/range ≥ 0，color 为线性 RGB 0..1。新灯强度为 lux（方向）或总流明（点/聚光），旧灯沿用旧强度。矩形 widthMeters/heightMeters 为正的世界米，自身 +Z 面发光，twoSided 可开双面。默认总流明（计所有发光面），luminanceNits=true 时 intensity 为 cd/m²。innerHalfAngleDegrees 和 outerHalfAngleDegrees 为灯轴起算的半角，0 ≤ 内 ≤ 外 ≤ 90 度，越界返回 INVALID_PARAMS。修改后立即推送引擎（与 Inspector 编辑同路径），记入 undo。实体没有 Light 组件返回 NOT_FOUND（先 entity.create kind=Light/DirectionalLight）。",
       "example": "{\"entityGuid\":\"…\",\"intensity\":8,\"color\":[1,0.5,0.2]}",
       "params": [
         {
@@ -679,7 +679,7 @@
         },
         {
           "name": "lightType",
-          "type": "enum(Directional|Point|Spot)",
+          "type": "enum(Directional|Point|Spot|Rectangle)",
           "required": false
         },
         {
@@ -715,6 +715,26 @@
         {
           "name": "outerHalfAngleDegrees",
           "type": "number",
+          "required": false
+        },
+        {
+          "name": "widthMeters",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "heightMeters",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "twoSided",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "luminanceNits",
+          "type": "boolean",
           "required": false
         }
       ],

@@ -1752,11 +1752,22 @@ public static class NativeEngineBridge
     private static extern uint _AddEntityLightV2(uint entityId, uint type, float intensity, float[] rgb, float range,
         float innerHalfRad, float outerHalfRad, uint enabled, uint castShadow, uint photometric);
 
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl, EntryPoint = "AddEntityRectangleLight")]
+    private static extern uint _AddEntityRectangleLight(uint entity, float intensity, float[] rgb, float range,
+        uint enabled, uint shadow, float width, float height, uint twoSided, uint nits);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl, EntryPoint = "SetEntityLightRectangle")]
+    private static extern uint _SetEntityLightRectangle(uint entity, float width, float height, uint twoSided, uint nits);
+
     public static uint AddEntityLightV2(uint entityId, Components.LightComponent light)
     {
         if (!_isLoaded) return 0;
         try
         {
+            if (light.LightType == Components.LightType.Rectangle)
+                return _AddEntityRectangleLight(entityId, light.Intensity, new[] { light.ColorR, light.ColorG, light.ColorB },
+                    light.Range, light.IsEnabled ? 1u : 0u, light.CastShadow ? 1u : 0u, light.WidthMeters,
+                    light.HeightMeters, light.TwoSided ? 1u : 0u, light.LuminanceNits ? 1u : 0u);
             return _AddEntityLightV2(entityId, (uint)light.LightType, light.Intensity,
                 new[] { light.ColorR, light.ColorG, light.ColorB }, light.Range, light.UmbraAngle, light.PenumbraAngle,
                 light.IsEnabled ? 1u : 0u, light.CastShadow ? 1u : 0u, light.Photometric ? 1u : 0u);
@@ -1772,7 +1783,11 @@ public static class NativeEngineBridge
         if (!_isLoaded) return;
         SetEntityLight(entityId, (uint)light.LightType, light.Intensity, new[] { light.ColorR, light.ColorG, light.ColorB },
             light.Range, light.UmbraAngle, light.PenumbraAngle, light.IsEnabled);
-        try { _SetEntityLightOptionsV2(entityId, light.CastShadow ? 1u : 0u, light.Photometric ? 1u : 0u); }
+        try {
+            _SetEntityLightOptionsV2(entityId, light.CastShadow ? 1u : 0u, light.Photometric ? 1u : 0u);
+            if (light.LightType == Components.LightType.Rectangle)
+                _SetEntityLightRectangle(entityId, light.WidthMeters, light.HeightMeters, light.TwoSided ? 1u : 0u, light.LuminanceNits ? 1u : 0u);
+        }
         catch (Exception ex) { Logger.Error("SetEntityLightOptionsV2 failed", ex); }
     }
 

@@ -519,9 +519,11 @@ void surface_cache_light_eval()
     vec3 direct_light = vec3(0.0);
 #ifdef PRIMAL_WORLD_LIGHTS
     for (uint i = 0u; i < worldLightCount(); ++i) {
-        vec3 towardLight, incoming;
-        if (worldLightSample(i, world_pos, normal, towardLight, incoming))
-            direct_light += incoming * max(dot(normal, towardLight), 0.0);
+        for (uint sampleIndex = 0u; sampleIndex < worldLightSampleCount(i); ++sampleIndex) {
+            vec3 towardLight, incoming;
+            if (worldLightSample(i, sampleIndex, world_pos, normal, towardLight, incoming))
+                direct_light += incoming * max(dot(normal, towardLight), 0.0);
+        }
     }
 #else
     uint lightCount = min(flp.params.light_count, 256u);

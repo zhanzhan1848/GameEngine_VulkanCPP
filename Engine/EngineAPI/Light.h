@@ -14,6 +14,7 @@ namespace primal::graphics
 			directional,
 			point,
 			spot,
+			rectangle,
 
 			count
 		};

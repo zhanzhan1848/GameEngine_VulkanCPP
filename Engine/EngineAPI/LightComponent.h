@@ -7,6 +7,14 @@ namespace primal::light {
 
 DEFINE_TYPED_ID(light_component_id);
 
+struct rectangle_shape
+{
+    f32 width_m{1.f};
+    f32 height_m{1.f};
+    bool two_sided{};
+    bool luminance_nits{};  // Otherwise total emitted lumens across active faces.
+};
+
 class component final
 {
 public:
@@ -19,6 +27,8 @@ public:
     bool is_enabled() const;
     bool casts_shadow() const;
     bool is_photometric() const;
+    rectangle_shape rectangle() const;
+    void set_rectangle(rectangle_shape value);
     f32 intensity() const;
     math::v3 color() const;
     math::v3 attenuation() const;

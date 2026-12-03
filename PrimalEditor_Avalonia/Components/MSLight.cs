@@ -12,6 +12,8 @@ public class MSLight : MSComponentBase<LightComponent>
     public string IntensityLabel => SelectedComponents.All(l => l.Photometric)
         ? LightType switch
         {
+            Components.LightType.Rectangle when LuminanceNits == true => "Luminance (cd/m²)",
+            Components.LightType.Rectangle when LuminanceNits == false => "Flux (lm)",
             Components.LightType.Directional => "Intensity (lux)",
             Components.LightType.Point or Components.LightType.Spot => "Flux (lm)",
             _ => "Intensity",
@@ -20,7 +22,13 @@ public class MSLight : MSComponentBase<LightComponent>
     private LightType? _lightType;
     private float? _intensity, _range, _umbra, _penumbra;
     private float? _colorR, _colorG, _colorB;
-    private bool? _castShadow;
+    private bool? _castShadow, _twoSided, _luminanceNits;
+    private float? _widthMeters, _heightMeters;
+    public bool IsRectangle => LightType == Components.LightType.Rectangle;
+    public float? WidthMeters { get => _widthMeters; set { if (value is float v && v > 0 && float.IsFinite(v) && !Same(_widthMeters, v)) { _widthMeters = v; OnPropertyChanged(); } } }
+    public float? HeightMeters { get => _heightMeters; set { if (value is float v && v > 0 && float.IsFinite(v) && !Same(_heightMeters, v)) { _heightMeters = v; OnPropertyChanged(); } } }
+    public bool? TwoSided { get => _twoSided; set { _twoSided = value; OnPropertyChanged(); } }
+    public bool? LuminanceNits { get => _luminanceNits; set { _luminanceNits = value; OnPropertyChanged(); } }
 
     public LightType? LightType { get => _lightType; set { _lightType = value; OnPropertyChanged(); } }
     public float? Intensity { get => _intensity; set { if (!Same(_intensity, value)) { _intensity = value; OnPropertyChanged(); } } }
@@ -65,6 +73,13 @@ public class MSLight : MSComponentBase<LightComponent>
         _colorR     = AggregateFloat(l => l.ColorR);
         _colorG     = AggregateFloat(l => l.ColorG);
         _colorB     = AggregateFloat(l => l.ColorB);
+        _widthMeters = AggregateFloat(l => l.WidthMeters);
+        _heightMeters = AggregateFloat(l => l.HeightMeters);
+        _twoSided = AggregateBool(l => l.TwoSided);
+        _luminanceNits = AggregateBool(l => l.LuminanceNits);
+        OnPropertyChanged(nameof(IsRectangle));
+        OnPropertyChanged(nameof(WidthMeters)); OnPropertyChanged(nameof(HeightMeters));
+        OnPropertyChanged(nameof(TwoSided)); OnPropertyChanged(nameof(LuminanceNits));
         _castShadow = AggregateBool(l => l.CastShadow);
         OnPropertyChanged(nameof(LightType));
         OnPropertyChanged(nameof(IntensityLabel));
@@ -89,6 +104,10 @@ public class MSLight : MSComponentBase<LightComponent>
                 case nameof(Range):        if (_range.HasValue) light.Range = _range.Value; break;
                 case nameof(InnerHalfAngleDegrees):   if (_umbra.HasValue) light.InnerHalfAngleDegrees = _umbra.Value; break;
                 case nameof(OuterHalfAngleDegrees):if (_penumbra.HasValue) light.OuterHalfAngleDegrees = _penumbra.Value; break;
+                case nameof(WidthMeters): if (_widthMeters.HasValue) light.WidthMeters = _widthMeters.Value; break;
+                case nameof(HeightMeters): if (_heightMeters.HasValue) light.HeightMeters = _heightMeters.Value; break;
+                case nameof(TwoSided): if (_twoSided.HasValue) light.TwoSided = _twoSided.Value; break;
+                case nameof(LuminanceNits): if (_luminanceNits.HasValue) light.LuminanceNits = _luminanceNits.Value; break;
                 case nameof(ColorR):       if (_colorR.HasValue) light.ColorR = _colorR.Value; break;
                 case nameof(ColorG):       if (_colorG.HasValue) light.ColorG = _colorG.Value; break;
                 case nameof(ColorB):       if (_colorB.HasValue) light.ColorB = _colorB.Value; break;
@@ -100,7 +119,8 @@ public class MSLight : MSComponentBase<LightComponent>
         }
         if (edits.Count == 0) return false;
         Edited?.Invoke(edits);
-        if (propertyName == nameof(LightType)) OnPropertyChanged(nameof(IntensityLabel));
+        if (propertyName == nameof(LightType)) OnPropertyChanged(nameof(IsRectangle));
+        if (propertyName == nameof(LightType) || propertyName == nameof(LuminanceNits)) OnPropertyChanged(nameof(IntensityLabel));
         return true;
     }
 

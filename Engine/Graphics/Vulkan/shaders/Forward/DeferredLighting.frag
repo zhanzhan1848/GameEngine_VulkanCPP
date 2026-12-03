@@ -497,21 +497,23 @@ void main() {
 #ifdef PRIMAL_WORLD_LIGHTS
     vec3 Lo = vec3(0.0);
     for (uint i = 0u; i < worldLightCount(); ++i) {
-        vec3 towardLight, incoming;
-        if (!worldLightSample(i, worldPos, N, towardLight, incoming)) continue;
-        float nl = max(dot(N, towardLight), 0.0);
-        if (shadowParams.z == 14.0) {
-            Lo += incoming * nl;
-            continue;
+        for (uint sampleIndex = 0u; sampleIndex < worldLightSampleCount(i); ++sampleIndex) {
+            vec3 towardLight, incoming;
+            if (!worldLightSample(i, sampleIndex, worldPos, N, towardLight, incoming)) continue;
+            float nl = max(dot(N, towardLight), 0.0);
+            if (shadowParams.z == 14.0) {
+                Lo += incoming * nl;
+                continue;
+            }
+            vec3 halfSum = V + towardLight;
+            vec3 halfVector = halfSum * inversesqrt(max(dot(halfSum, halfSum), 1e-12));
+            vec3 f = FresnelSchlick(max(dot(halfVector, V), 0.0), F0);
+            vec3 spec = DistributionGGX(N, halfVector, roughness) *
+                        GeometrySmith(N, V, towardLight, roughness) * f /
+                        (4.0 * NdotV * nl + 0.001);
+            vec3 lambert = (vec3(1.0) - f) * (1.0 - metallic) * albedo / PI;
+            Lo += (lambert + spec) * incoming * nl;
         }
-        vec3 halfSum = V + towardLight;
-        vec3 halfVector = halfSum * inversesqrt(max(dot(halfSum, halfSum), 1e-12));
-        vec3 f = FresnelSchlick(max(dot(halfVector, V), 0.0), F0);
-        vec3 spec = DistributionGGX(N, halfVector, roughness) *
-                    GeometrySmith(N, V, towardLight, roughness) * f /
-                    (4.0 * NdotV * nl + 0.001);
-        vec3 lambert = (vec3(1.0) - f) * (1.0 - metallic) * albedo / PI;
-        Lo += (lambert + spec) * incoming * nl;
     }
     // World-space environment visibility is independent of the legacy sun.
     shadowVisibility = 1.0;

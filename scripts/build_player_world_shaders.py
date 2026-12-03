@@ -44,6 +44,8 @@ def main():
     cull = ROOT / 'Engine/Graphics/Dawn/shaders/Nanite/GPUCullingPipeline.wgsl'
     for source, name in ((wgsl, 'GPUDrivenDrawWorld.frag.spv'), (cull, 'GPUCullingPipeline.spv')):
         subprocess.run([args.naga, source, out / 'Nanite' / name], check=True)
+    bounce = VK / 'Lumen/WorldBounceReference.comp'
+    subprocess.run([args.glslang, '--quiet', '-V', bounce, '-o', out / 'Lumen/WorldBounceReference.comp.spv'], check=True)
     for suffix, define in (('world', 'PRIMAL_WORLD_LIGHTS'), ('world_atlas', 'PRIMAL_WORLD_SHADOW_ATLAS')):
         for folder, name, stage in (('Forward', 'DeferredLighting', 'frag'), ('Lumen', 'SurfaceCacheLightEval', 'comp')):
             source = VK / folder / f'{name}.{stage}'

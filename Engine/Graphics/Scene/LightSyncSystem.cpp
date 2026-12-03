@@ -21,6 +21,7 @@
 #include "EngineAPI/LightComponent.h"
 
 #include <cmath>
+#include "Graphics/RHI/Core/RHIMath.h"
 
 namespace primal::graphics::scene_sync {
 
@@ -32,6 +33,7 @@ LightType MapLightType(graphics::light::type t) {
         case graphics::light::directional: return LightType::Directional;
         case graphics::light::point:       return LightType::Point;
         case graphics::light::spot:        return LightType::Spot;
+        case graphics::light::rectangle:   return LightType::Area;
         default:                           return LightType::Directional;
     }
 }
@@ -102,6 +104,19 @@ void SyncLightsFromECS(RenderScene& scene) {
         rl.castShadow  = lc.casts_shadow();
         rl.photometric = lc.is_photometric();
 
+        if (rl.type == LightType::Area) {
+            const auto rectangle = lc.rectangle();
+            // Dimensions are real world metres; the transform supplies rotation.
+            const math::v3 x{math::elem(world, 0, 0), math::elem(world, 0, 1), math::elem(world, 0, 2)};
+            const math::v3 right = x - rhi::math::Dot(x, direction) * direction;
+            if (dlen <= 1e-5f || rhi::math::Dot(right, right) <= 1e-10f) continue;
+            rl.rectangleRight = rhi::math::Normalize(right);
+            rl.widthMeters = rectangle.width_m;
+            rl.heightMeters = rectangle.height_m;
+            rl.twoSided = rectangle.two_sided;
+            rl.luminanceNits = rectangle.luminance_nits;
+            rl.photometric = true;
+        }
         next.push_back(rl);
     }
     scene.SwapLights(next);

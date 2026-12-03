@@ -263,7 +263,7 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
             }
         }
     }
-    const u32 header[4]{1, static_cast<u32>(world_light_records_.size()), geometryReady ? 1u : 0u, pages.count};
+    const u32 header[4]{kWorldLightRecordVersion, static_cast<u32>(world_light_records_.size()), geometryReady ? 1u : 0u, pages.count};
     auto* mapped = static_cast<u8*>(device_->MapBuffer(slot.table));
     if (!mapped) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] upload mapping failed for slot " << index;
@@ -292,6 +292,7 @@ static void FillSCLightList(lumen::SurfaceCacheFrameData& fd, const RenderScene*
     u32 n = 0;
     const f32 directScale = SCDirectIntensityScale();
     for (const auto& rl : scene->GetLights()) {
+        if (rl.type == LightType::Area) continue;
         if (n >= lumen::SurfaceCacheFrameData::kSCMaxLights) break;
         const f32 intensity = std::max(rl.intensity, 0.0f) * directScale;
         fd.sc_lights[n * 3 + 0] = math::v4{rl.position.x, rl.position.y, rl.position.z, rl.range};

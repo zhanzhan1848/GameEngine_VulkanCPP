@@ -258,19 +258,25 @@ public sealed class EntityCommands
 
     [CliCommand("light.set",
         Description = "按 guid 修改实体上的 Light 组件参数。所有字段可选——只传的字段生效。" +
-                      "lightType 取值 Directional/Point/Spot；range 为米，intensity/range ≥ 0，color 为线性 RGB 0..1。新灯强度为 lux（方向）或总流明（点/聚光），旧灯沿用旧强度。" +
+                      "lightType 取值 Directional/Point/Spot/Rectangle；range 为米，intensity/range ≥ 0，color 为线性 RGB 0..1。新灯强度为 lux（方向）或总流明（点/聚光），旧灯沿用旧强度。" +
+                      "矩形 widthMeters/heightMeters 为正的世界米，自身 +Z 面发光，twoSided 可开双面。默认总流明（计所有发光面），luminanceNits=true 时 intensity 为 cd/m²。" +
                       "innerHalfAngleDegrees 和 outerHalfAngleDegrees 为灯轴起算的半角，0 ≤ 内 ≤ 外 ≤ 90 度，越界返回 INVALID_PARAMS。" +
                       "修改后立即推送引擎（与 Inspector 编辑同路径），记入 undo。" +
                       "实体没有 Light 组件返回 NOT_FOUND（先 entity.create kind=Light/DirectionalLight）。",
         Example = """{"entityGuid":"…","intensity":8,"color":[1,0.5,0.2]}""")]
     public object SetLight(Guid entityGuid, LightType? lightType = null, float? intensity = null,
         Vec3? color = null, float? range = null, bool? castShadow = null, bool? isEnabled = null,
-        float? innerHalfAngleDegrees = null, float? outerHalfAngleDegrees = null)
+        float? innerHalfAngleDegrees = null, float? outerHalfAngleDegrees = null,
+        float? widthMeters = null, float? heightMeters = null, bool? twoSided = null, bool? luminanceNits = null)
     {
         if (lightType == null && intensity == null && color == null && range == null
-            && castShadow == null && isEnabled == null && innerHalfAngleDegrees == null && outerHalfAngleDegrees == null)
+            && castShadow == null && isEnabled == null && innerHalfAngleDegrees == null && outerHalfAngleDegrees == null
+            && widthMeters == null && heightMeters == null && twoSided == null && luminanceNits == null)
             throw CliError.InvalidParams("至少提供一项灯光参数",
                 "示例: {\"intensity\":8,\"color\":[1,0.5,0.2]}");
+        if ((widthMeters is float w && (!float.IsFinite(w) || w <= 0)) ||
+            (heightMeters is float h && (!float.IsFinite(h) || h <= 0)))
+            throw CliError.InvalidParams("矩形宽、高必须是正的有限米数");
         if (intensity is { } i && i < 0) throw CliError.InvalidParams("intensity 必须 ≥ 0");
         if (range is { } rg && rg < 0) throw CliError.InvalidParams("range 必须 ≥ 0");
         if (color is { } c && (c.X < 0 || c.Y < 0 || c.Z < 0 || c.X > 1 || c.Y > 1 || c.Z > 1))
@@ -298,6 +304,8 @@ public sealed class EntityCommands
             ColorG = color?.Y ?? old.ColorG,
             ColorB = color?.Z ?? old.ColorB,
             Range = range ?? old.Range,
+            WidthMeters = widthMeters ?? old.WidthMeters, HeightMeters = heightMeters ?? old.HeightMeters,
+            TwoSided = twoSided ?? old.TwoSided, LuminanceNits = luminanceNits ?? old.LuminanceNits,
             UmbraRad = innerHalfAngleDegrees is float innerDeg ? innerDeg * (MathF.PI / 180f) : old.UmbraRad,
             PenumbraRad = outerHalfAngleDegrees is float outerDeg ? outerDeg * (MathF.PI / 180f) : old.PenumbraRad,
             CastShadow = castShadow ?? old.CastShadow,
@@ -316,6 +324,8 @@ public sealed class EntityCommands
             color = new[] { light.ColorR, light.ColorG, light.ColorB },
             intensity = light.Intensity,
             range = light.Range,
+                widthMeters = light.WidthMeters, heightMeters = light.HeightMeters,
+                twoSided = light.TwoSided, luminanceNits = light.LuminanceNits,
             innerHalfAngleDegrees = light.InnerHalfAngleDegrees,
             outerHalfAngleDegrees = light.OuterHalfAngleDegrees,
             photometric = light.Photometric,

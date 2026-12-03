@@ -17,6 +17,7 @@
 #include "Common.h"
 #include "CommonHeaders.h"
 #include "Id.h"
+#include <cmath>
 #include "Components/Light.h"
 #include "EngineAPI/GameEntity.h"
 #include "EngineAPI/GameEntity_impl.h"
@@ -36,7 +37,7 @@ game_entity::entity entity_from_id(id::id_type id)
 
 // --- Lifecycle ---
 
-EDITOR_INTERFACE u32 AddEntityLightV2(id::id_type entity_id,
+static u32 AddLight(id::id_type entity_id,
                                     u32 light_type,
                                     f32 intensity,
                                     const f32* color_rgb,
@@ -45,11 +46,11 @@ EDITOR_INTERFACE u32 AddEntityLightV2(id::id_type entity_id,
                                     f32 penumbra_rad,
                                     u32 is_enabled,
                                     u32 cast_shadow,
-                                    u32 photometric)
+                                    u32 photometric, light::rectangle_shape rectangle = {})
 {
     if (!id::is_valid(entity_id)) return 0;
 	if (!game_entity::entity_exists(game_entity::entity_id{ entity_id })) return 0;
-    if (light_type > static_cast<u32>(graphics::light::spot)) return 0;
+    if (light_type > static_cast<u32>(graphics::light::rectangle)) return 0;
     if (cast_shadow > 1 || photometric > 1) return 0;
     game_entity::entity e = entity_from_id(entity_id);
     if (!e.is_valid() || e.Has<Light>()) return 0;
@@ -65,10 +66,50 @@ EDITOR_INTERFACE u32 AddEntityLightV2(id::id_type entity_id,
     info.penumbra  = penumbra_rad;
     info.is_enabled = is_enabled != 0;
 
+    info.rectangle = rectangle;
     info.cast_shadow = cast_shadow != 0;
     info.photometric = photometric != 0;
     e.Add<Light>(info);
     return e.Has<Light>() ? 1u : 0u;
+}
+
+EDITOR_INTERFACE u32 AddEntityLightV2(id::id_type id, u32 type, f32 intensity, const f32* rgb,
+                                      f32 range, f32 inner, f32 outer, u32 enabled, u32 shadow, u32 photometric) {
+    if (type > graphics::light::spot) return 0;
+    return AddLight(id, type, intensity, rgb, range, inner, outer, enabled, shadow, photometric);
+}
+
+static bool ValidRectangle(f32 width, f32 height, u32 two_sided, u32 nits) {
+    return std::isfinite(width) && std::isfinite(height) && width > 0.f && height > 0.f &&
+           two_sided <= 1 && nits <= 1;
+}
+
+EDITOR_INTERFACE u32 AddEntityRectangleLight(id::id_type id, f32 intensity, const f32* rgb,
+                                             f32 range, u32 enabled, u32 shadow, f32 width, f32 height,
+                                             u32 two_sided, u32 nits) {
+    if (!ValidRectangle(width, height, two_sided, nits)) return 0;
+    return AddLight(id, graphics::light::rectangle, intensity, rgb, range, 0.f, 0.f, enabled, shadow, 1,
+                    {width, height, two_sided != 0, nits != 0});
+}
+
+EDITOR_INTERFACE u32 SetEntityLightRectangle(id::id_type id, f32 width, f32 height, u32 two_sided, u32 nits) {
+    if (!ValidRectangle(width, height, two_sided, nits) || !game_entity::entity_exists(game_entity::entity_id{id})) return 0;
+    auto e = entity_from_id(id);
+    if (!e.Has<Light>()) return 0;
+    e.Get<Light>().set_rectangle({width, height, two_sided != 0, nits != 0});
+    return 1;
+}
+
+EDITOR_INTERFACE u32 GetEntityLightRectangle(id::id_type id, f32* width, f32* height, u32* two_sided, u32* nits) {
+    if (!width || !height || !two_sided || !nits || !game_entity::entity_exists(game_entity::entity_id{id})) return 0;
+    auto e = entity_from_id(id);
+    if (!e.Has<Light>()) return 0;
+    const auto rectangle = e.Get<Light>().rectangle();
+    *width = rectangle.width_m;
+    *height = rectangle.height_m;
+    *two_sided = rectangle.two_sided;
+    *nits = rectangle.luminance_nits;
+    return 1;
 }
 
 EDITOR_INTERFACE u32 AddEntityLight(id::id_type entity_id,
@@ -194,7 +235,7 @@ EDITOR_INTERFACE u32 SetEntityLightType(id::id_type entity_id, u32 light_type)
 {
     if (!id::is_valid(entity_id)) return 0;
 	if (!game_entity::entity_exists(game_entity::entity_id{ entity_id })) return 0;
-    if (light_type > static_cast<u32>(graphics::light::spot)) return 0;
+    if (light_type > static_cast<u32>(graphics::light::rectangle)) return 0;
     if (!game_entity::entity_exists(game_entity::entity_id{ entity_id })) return 0;
     game_entity::entity e = entity_from_id(entity_id);
     if (!e.is_valid() || !e.Has<Light>()) return 0;

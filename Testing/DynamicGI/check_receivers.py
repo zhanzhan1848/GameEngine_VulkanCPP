@@ -52,7 +52,20 @@ def transform(v, columns):
     return [sum(a*b for a, b in zip(v, row)) for row in zip(*columns)]
 
 
-def check(run, frame, surface):
+def rectangle_irradiance(point, side):
+    # Independent double-precision integration of the white 100 nit lamp in
+    # rectangle-lights.txt. The panel and the emitter are parallel, 2 m apart.
+    dz = point[2] + .1
+    total = 0.
+    for u in range(side):
+        dx = -1.5 + 1.5*((u+.5)/side-.5) - point[0]
+        for v in range(side):
+            dy = 1.5 + .5*((v+.5)/side-.5) - point[1]
+            total += dz*dz / (dx*dx + dy*dy + dz*dz)**2
+    return 100.*.75*total/(side*side)
+
+
+def check(run, frame, surface, rectangle=False):
     data = Frame(run, frame)
     case = json.loads((run / 'fixture-capture.json').read_text())
     if case['validation_errors'] or set(REQUIRED) - set(case['actual_passes']):
@@ -106,7 +119,12 @@ def check(run, frame, surface):
         raise ValueError('Screen and card sample different materials')
     screen_e = data.read('DeferredLighting', 'DeferredOutput', '<4e', pixel)[:3]
     rho = [c/255 for c in rgba[:3]]
-    ref = irradiance(world, (0, 0, -1), True)
+    if rectangle:
+        ref = rectangle_irradiance(world, 256)
+        if abs(rectangle_irradiance(world, 128) - ref) > .001:
+            raise ValueError("Rectangle reference failed to converge")
+    else:
+        ref = irradiance(world, (0, 0, -1), True)
     full = data.read('SurfaceCache.LightEval', 'lighting', '<4e', xy)
     excluded = data.read('SurfaceCache.DirectReference', 'without_direct', '<4e', xy)
     lo = [a-b for a,b in zip(full[:3], excluded[:3])]
@@ -135,7 +153,8 @@ if __name__ == '__main__':
     parser.add_argument('capture', type=Path)
     parser.add_argument('--frame', type=int, default=48)
     parser.add_argument('--surface', choices=('red', 'white', 'metal', 'mirror'), default='red')
+    parser.add_argument('--rectangle', action='store_true', help='use the source in rectangle-lights.txt')
     opts = parser.parse_args()
-    result = check(opts.capture, opts.frame, opts.surface)
+    result = check(opts.capture, opts.frame, opts.surface, opts.rectangle)
     print(json.dumps(result, indent=2, allow_nan=False))
     raise SystemExit(0 if result['passed'] else 1)

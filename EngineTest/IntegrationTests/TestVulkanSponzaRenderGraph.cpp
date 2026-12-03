@@ -288,8 +288,19 @@ static bool LoadFixtureLights(const char* path, RenderScene& scene) {
         float px, py, pz, dx, dy, dz, r, g, b;
         if (!(row >> light.entityId >> type >> px >> py >> pz >> dx >> dy >> dz
                   >> r >> g >> b >> light.intensity >> light.range
-                  >> light.innerCone >> light.outerCone >> shadows) || row >> extra ||
-            type > 2 || shadows > 1 || light.entityId == primal::id::invalid_id) return false;
+                  >> light.innerCone >> light.outerCone >> shadows) ||
+            type > 3 || shadows > 1 || light.entityId == primal::id::invalid_id) return false;
+        if (type == 3) {
+            float rx, ry, rz;
+            unsigned twoSided, nits;
+            if (!(row >> light.widthMeters >> light.heightMeters >> twoSided >> nits >> rx >> ry >> rz) ||
+                !std::isfinite(light.widthMeters) || light.widthMeters <= 0 ||
+                !std::isfinite(light.heightMeters) || light.heightMeters <= 0 || twoSided > 1 || nits > 1) return false;
+            light.rectangleRight = {rx, ry, rz};
+            light.twoSided = twoSided != 0;
+            light.luminanceNits = nits != 0;
+        }
+        if (row >> extra) return false;
         light.type = static_cast<LightType>(type);
         light.position = {px, py, pz};
         light.direction = {dx, dy, dz};

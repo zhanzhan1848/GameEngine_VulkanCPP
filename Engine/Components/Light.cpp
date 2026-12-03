@@ -14,6 +14,7 @@ namespace {
     utl::vector<f32>                        umbras;
     utl::vector<f32>                        penumbras;
     utl::vector<u8>                         enabled_flags;
+    utl::vector<rectangle_shape>            rectangles;
     utl::vector<u8>                         shadow_flags;
     utl::vector<u8>                         photometric_flags;
 } // anonymous namespace
@@ -34,6 +35,7 @@ component create(init_info info, game_entity::entity entity)
         umbras.resize(eindex + 1, 0.0f);
         penumbras.resize(eindex + 1, 0.0f);
         enabled_flags.resize(eindex + 1, 1);
+        rectangles.resize(eindex + 1);
         shadow_flags.resize(eindex + 1, 0);
         photometric_flags.resize(eindex + 1, 0);
     }
@@ -47,6 +49,7 @@ component create(init_info info, game_entity::entity entity)
     umbras[eindex] = info.umbra;
     penumbras[eindex] = info.penumbra;
     enabled_flags[eindex] = info.is_enabled;
+    rectangles[eindex] = info.rectangle;
     shadow_flags[eindex] = info.cast_shadow;
     photometric_flags[eindex] = info.photometric;
     exists_flags[eindex] = 1;
@@ -189,6 +192,8 @@ void set_light_type(component c, graphics::light::type type)
 // ============================================================================
 
 bool component::is_enabled() const { return light::is_enabled(*this); }
+rectangle_shape component::rectangle() const { return rectangles[id::index(get_id())]; }
+void component::set_rectangle(rectangle_shape value) { rectangles[id::index(get_id())] = value; }
 bool component::casts_shadow() const { return shadow_flags[id::index(get_id())] != 0; }
 bool component::is_photometric() const { return photometric_flags[id::index(get_id())] != 0; }
 
