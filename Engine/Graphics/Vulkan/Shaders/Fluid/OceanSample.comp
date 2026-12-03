@@ -1,0 +1,56 @@
+#version 450
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer CoordinateBuffer { vec2 coordinates[]; };
+layout(set=0,binding=1,std430) writeonly buffer SampleBuffer { float samples[]; };
+layout(set=0,binding=2,std430) readonly buffer ParameterBuffer {
+    vec4 metadata;
+    vec4 currentBounds;
+    vec4 currents[4];
+    vec4 waves[4];
+    vec4 waveInfo[4];
+    uvec4 counts;
+} params;
+
+void main() {
+    uint index=gl_GlobalInvocationID.x;
+    if (index>=params.counts.x) return;
+    float depth=params.metadata.x, flowX=params.metadata.y, flowZ=params.metadata.z, time=params.metadata.w;
+    float x=coordinates[index].x, z=coordinates[index].y;
+    vec2 current=vec2(flowX,flowZ), gradientX=vec2(0.0), gradientZ=vec2(0.0);
+    if (params.counts.y!=0u) {
+        vec4 bounds=params.currentBounds;
+        float width=bounds.y-bounds.x, height=bounds.w-bounds.z;
+        float s=clamp((x-bounds.x)/width,0.0,1.0), t=clamp((z-bounds.z)/height,0.0,1.0);
+        for (uint component=0u;component<2u;++component) {
+            float a=params.currents[0][component], b=params.currents[1][component];
+            float c=params.currents[2][component], d=params.currents[3][component];
+            current[component]+=mix(mix(a,b,s),mix(c,d,s),t);
+            if (x>=bounds.x && x<=bounds.y) gradientX[component]=mix(b-a,d-c,t)/width;
+            if (z>=bounds.z && z<=bounds.w) gradientZ[component]=mix(c-a,d-b,s)/height;
+        }
+    }
+    vec3 position=vec3(x,0.0,z), velocity=vec3(0.0);
+    float dxx=1.0, dxz=0.0, dzx=0.0, dzz=1.0, dyx=0.0, dyz=0.0, totalSteepness=0.0;
+    for (uint i=0u;i<params.counts.z;++i) {
+        vec4 wave=params.waves[i], info=params.waveInfo[i];
+        vec2 direction=normalize(wave.zw);
+        float k=6.28318530718/wave.x;
+        float omega=sqrt(9.81*k*tanh(k*depth))+k*dot(current,direction);
+        float phase=k*dot(vec2(x,z),direction)-omega*time+info.y;
+        float c=cos(phase), s=sin(phase), a=wave.y, b=info.x*a;
+        totalSteepness+=b*k;
+        if (totalSteepness>=1.0) return;
+        position+=vec3(b*direction.x*c,a*s,b*direction.y*c);
+        velocity+=vec3(omega*b*direction.x*s,-omega*a*c,omega*b*direction.y*s);
+        float phaseX=k*(direction.x-time*dot(gradientX,direction));
+        float phaseZ=k*(direction.y-time*dot(gradientZ,direction));
+        dxx-=b*direction.x*phaseX*s; dxz-=b*direction.x*phaseZ*s;
+        dzx-=b*direction.y*phaseX*s; dzz-=b*direction.y*phaseZ*s;
+        dyx+=a*phaseX*c; dyz+=a*phaseZ*c;
+    }
+    vec3 normal=normalize(vec3(dyz*dzx-dzz*dyx,dzz*dxx-dxz*dzx,dxz*dyx-dxx*dyz));
+    uint outputOffset=index*9u;
+    samples[outputOffset+0u]=position.x; samples[outputOffset+1u]=position.y; samples[outputOffset+2u]=position.z;
+    samples[outputOffset+3u]=normal.x; samples[outputOffset+4u]=normal.y; samples[outputOffset+5u]=normal.z;
+    samples[outputOffset+6u]=velocity.x; samples[outputOffset+7u]=velocity.y; samples[outputOffset+8u]=velocity.z;
+}
