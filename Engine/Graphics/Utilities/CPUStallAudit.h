@@ -47,7 +47,7 @@ inline void SceneWitness(uint64_t epoch,uint64_t digest){if(state.active){state.
 inline void GovernorScale(float scale){if(state.active){std::memcpy(&state.governor_scale_bits,&scale,sizeof(scale));state.governor_valid=true;}}
 struct RunGuard {
     Clock::time_point begin{};bool enabled=false,begin_ok=false,submit_called=false,submit_ok=false,frame_complete=false;static inline thread_local Clock::time_point last_start{};static inline thread_local double last_run=0,last_emit=0;double interval=0,outside=0;
-    explicit RunGuard(uint64_t frame){enabled=Timing()||History();if(!enabled)return;begin=Clock::now();interval=last_start==Clock::time_point{}?0:std::chrono::duration<double,std::milli>(begin-last_start).count();outside=last_start==Clock::time_point{}?0:interval-last_run;last_start=begin;state={};state.active=true;state.frame=frame;state.start=begin;}
+    explicit RunGuard(uint64_t frame){enabled=Timing()||History();if(!enabled)return;begin=Clock::now();interval=last_start==Clock::time_point{}?0:std::chrono::duration<double,std::milli>(begin-last_start).count();outside=last_start==Clock::time_point{}?0:interval-last_run;last_start=begin;state=State{};state.active=true;state.frame=frame;state.start=begin;}
     void BeginResult(bool value){if(enabled)begin_ok=value;}
     void SubmitResult(bool value){if(enabled){submit_called=true;submit_ok=value;}}
     void ReachedFrameTail(){if(enabled)frame_complete=begin_ok&&submit_called&&submit_ok;}
