@@ -32,9 +32,22 @@ bool DawnShader::Initialize(const void* data, size_t size, ShaderStage stage, co
     // `data` as a raw C string would walk past EOF into stale memory — that
     // previously corrupted WGSL parsing with fragments from other shaders.
     std::string sourceStr(static_cast<const char*>(data), size);
+    const bool requestsStrictMath = sourceStr.starts_with("// primal:strict-math");
 
     WGPUShaderSourceWGSL wgslDesc{};
+#if PRIMAL_DAWN_NATIVE_C_API
+    WGPUShaderModuleCompilationOptions compilationOptions{};
+    compilationOptions.chain.next = nullptr;
+    compilationOptions.chain.sType = WGPUSType_ShaderModuleCompilationOptions;
+    compilationOptions.strictMath = WGPU_TRUE;
+    const bool strictMathSupported = wgpuDeviceHasFeature(
+        device_.GetNativeDevice(), WGPUFeatureName_ShaderModuleCompilationOptions);
+    wgslDesc.chain.next = requestsStrictMath && strictMathSupported
+        ? &compilationOptions.chain
+        : nullptr;
+#else
     wgslDesc.chain.next = nullptr;
+#endif
     wgslDesc.chain.sType = WGPUSType_ShaderSourceWGSL;
     wgslDesc.code = ToWGPUStringView(sourceStr.c_str());
 

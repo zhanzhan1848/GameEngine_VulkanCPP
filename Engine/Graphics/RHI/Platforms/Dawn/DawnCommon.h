@@ -5,7 +5,15 @@
 #if defined(ENABLE_WEBGPU) && ENABLE_WEBGPU
 
 #include "../../Core/RHITypes.h"
+// Native Dawn's generated C header adds Dawn's compilation-options extension.
+// Emscripten supplies its own WebGPU API and deliberately rejects this header.
+#if !defined(__EMSCRIPTEN__) && __has_include(<dawn/webgpu.h>)
+#include <dawn/webgpu.h>
+#define PRIMAL_DAWN_NATIVE_C_API 1
+#else
 #include <webgpu/webgpu.h>
+#define PRIMAL_DAWN_NATIVE_C_API 0
+#endif
 
 // Emscripten's webgpu.h transitively includes X11 headers which define
 // macros like None, Success, etc. that conflict with C++ enum values.

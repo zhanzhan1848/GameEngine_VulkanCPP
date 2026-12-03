@@ -154,8 +154,18 @@ bool DawnDevice::initializeImpl() {
     WGPUDeviceDescriptor deviceDesc{};
     deviceDesc.nextInChain = nullptr;
     deviceDesc.label = ToWGPUStringView("Primal Dawn Device");
+    WGPUFeatureName requestedFeatures[1]{};
     deviceDesc.requiredFeatureCount = 0;
     deviceDesc.requiredFeatures = nullptr;
+#if PRIMAL_DAWN_NATIVE_C_API
+    const bool adapterSupportsStrictShaderMath =
+        wgpuAdapterHasFeature(wgpuAdapter_, WGPUFeatureName_ShaderModuleCompilationOptions);
+    if (adapterSupportsStrictShaderMath) {
+        requestedFeatures[0] = WGPUFeatureName_ShaderModuleCompilationOptions;
+        deviceDesc.requiredFeatureCount = 1;
+        deviceDesc.requiredFeatures = requestedFeatures;
+    }
+#endif
     deviceDesc.requiredLimits = &requiredLimits;
     deviceDesc.defaultQueue.nextInChain = nullptr;
     deviceDesc.defaultQueue.label = ToWGPUStringView("Default Queue");
