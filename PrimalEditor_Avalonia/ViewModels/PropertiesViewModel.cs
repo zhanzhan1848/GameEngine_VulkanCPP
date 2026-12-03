@@ -796,7 +796,7 @@ public class PropertiesViewModel : ViewModelBase
     /// selection changes — MSLight is rebuilt every time the user picks
     /// a new entity, which would invalidate any ItemsSource bound to a
     /// view-model property on it.</summary>
-    public IReadOnlyList<LightType> LightTypeOptions { get; } = new[] { LightType.Directional, LightType.Point, LightType.Spot };
+    public IReadOnlyList<LightType> LightTypeOptions { get; } = Enum.GetValues<LightType>();
 
     public GameEntity[] Entities
     {

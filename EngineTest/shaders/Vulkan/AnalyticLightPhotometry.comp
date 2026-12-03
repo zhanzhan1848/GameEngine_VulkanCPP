@@ -19,9 +19,11 @@ void main() {
     uint count = worldLightCount();
     Receiver r = receivers[i];
     for (uint j = 0; j < count; ++j) {
-        vec3 L, incident;
-        if (worldLightSample(j, r.position.xyz, r.normal.xyz, L, incident))
-            E += incident * max(dot(r.normal.xyz, L), 0.0);
+        for (uint sampleIndex = 0u; sampleIndex < worldLightSampleCount(j); ++sampleIndex) {
+            vec3 L, incident;
+            if (worldLightSample(j, sampleIndex, r.position.xyz, r.normal.xyz, L, incident))
+                E += incident * max(dot(r.normal.xyz, L), 0.0);
+        }
     }
     results[i] = vec4(E, count);
 }

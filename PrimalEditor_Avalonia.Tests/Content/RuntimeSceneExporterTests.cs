@@ -98,6 +98,18 @@ public sealed class RuntimeSceneExporterTests
         Assert.Contains("light 2 1 1 1 1 10 0.25 0.5 1 v2_rad_half 0 1", fx.ExportScene(scene));
     }
 
+    [Fact]
+    public void RectangleExportsPhysicalShapeAndUnits()
+    {
+        using var fx = new Fixture();
+        var scene = new Scene("Area");
+        var entity = new GameEntity("Emitter");
+        entity.Components.Add(new LightComponent { LightType = LightType.Rectangle, Intensity = 200,
+            WidthMeters = 2.5f, HeightMeters = 1.25f, TwoSided = true, LuminanceNits = true });
+        scene.Entities.Add(entity);
+        Assert.Contains("v3_rect 1 2.5 1.25 1 1", fx.ExportScene(scene));
+    }
+
     private sealed class Fixture : IDisposable
     {
         public string Root { get; }

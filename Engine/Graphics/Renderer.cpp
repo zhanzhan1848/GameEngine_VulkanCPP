@@ -172,11 +172,13 @@ namespace primal::graphics
 #if defined(_MSC_VER)
 	light create_light(light_init_info info)
 	{
+		if (info.type >= light::rectangle) return {}; // Rectangles are ECS world lights.
 		return gfx.light.create(info);
 	}
 #elif defined(__clang__)
 	light create_light(light_init_info& info)
 	{
+		if (info.type >= light::rectangle) return {}; // Rectangles are ECS world lights.
 		return gfx.light.create(info);
 	}
 #endif

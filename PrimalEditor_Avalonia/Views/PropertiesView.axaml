@@ -189,14 +189,18 @@
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
                 <TextBox  Grid.Row="2" Grid.Column="1" Text="{Binding Light.Range, Mode=TwoWay}"/>
 
-                <TextBlock Grid.Row="3" Grid.Column="0" Text="Inner half-angle (°)" VerticalAlignment="Center"
+                <TextBlock IsVisible="{Binding !Light.IsRectangle}" Grid.Row="3" Grid.Column="0" Text="Inner half-angle (°)" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
-                <TextBox  Grid.Row="3" Grid.Column="1" Text="{Binding Light.InnerHalfAngleDegrees, Mode=TwoWay}"/>
+                <TextBox  IsVisible="{Binding !Light.IsRectangle}" Grid.Row="3" Grid.Column="1" Text="{Binding Light.InnerHalfAngleDegrees, Mode=TwoWay}"/>
 
-                <TextBlock Grid.Row="4" Grid.Column="0" Text="Outer half-angle (°)" VerticalAlignment="Center"
+                <TextBlock IsVisible="{Binding !Light.IsRectangle}" Grid.Row="4" Grid.Column="0" Text="Outer half-angle (°)" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
-                <TextBox  Grid.Row="4" Grid.Column="1" Text="{Binding Light.OuterHalfAngleDegrees, Mode=TwoWay}"/>
+                <TextBox  IsVisible="{Binding !Light.IsRectangle}" Grid.Row="4" Grid.Column="1" Text="{Binding Light.OuterHalfAngleDegrees, Mode=TwoWay}"/>
 
+                <TextBlock IsVisible="{Binding Light.IsRectangle}" Grid.Row="3" Text="Width (m)"/>
+                <TextBox IsVisible="{Binding Light.IsRectangle}" Grid.Row="3" Grid.Column="1" Text="{Binding Light.WidthMeters, Mode=TwoWay}"/>
+                <TextBlock IsVisible="{Binding Light.IsRectangle}" Grid.Row="4" Text="Height (m)"/>
+                <TextBox IsVisible="{Binding Light.IsRectangle}" Grid.Row="4" Grid.Column="1" Text="{Binding Light.HeightMeters, Mode=TwoWay}"/>
                 <TextBlock Grid.Row="5" Grid.Column="0" Text="Color RGB" VerticalAlignment="Center"
                            Foreground="{DynamicResource SecondaryTextBrush}"/>
                 <UniformGrid Grid.Row="5" Grid.Column="1" Rows="1" Columns="3" ColumnSpacing="2">
@@ -242,6 +246,10 @@
                           IsChecked="{Binding SkyboxEnabled, Mode=TwoWay}"
                           Margin="0,4,0,0"/>
                 </Grid>
+                <StackPanel IsVisible="{Binding Light.IsRectangle}" Spacing="4">
+                    <CheckBox Content="Emit on both sides" IsChecked="{Binding Light.TwoSided, Mode=TwoWay}"/>
+                    <CheckBox Content="Use luminance (cd/m²)" IsChecked="{Binding Light.LuminanceNits, Mode=TwoWay}"/>
+                </StackPanel>
 
                 <!-- Environment light: selecting an Env Light entity swaps the
                      inspector to the scene environment panel. -->

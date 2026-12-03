@@ -14,7 +14,7 @@ enum class LightType {
     Directional,
     Point,
     Spot,
-    Area // Reserved
+    Area // Rectangular Lambertian emitter
 };
 
 struct RenderLight {
@@ -34,6 +34,11 @@ struct RenderLight {
     bool castShadow{false};
     f32 shadowBias{0.005f};
     bool photometric{false}; // Lux (directional) or total lumens (local); false keeps legacy falloff.
+    math::v3 rectangleRight{1.f, 0.f, 0.f};
+    f32 widthMeters{1.f};
+    f32 heightMeters{1.f};
+    bool twoSided{};
+    bool luminanceNits{};
 };
 
 // --- Streaming Mesh Record (Phase 9.3b) ---

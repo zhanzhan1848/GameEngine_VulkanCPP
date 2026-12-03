@@ -8,6 +8,8 @@ struct WorldLightRecord {
     vec4 directionOuter;
     vec4 coneBias;
     uvec4 identity;
+    vec4 halfRightArea;
+    vec4 halfUpSides;
 };
 layout(set=0, binding=WORLD_TABLE_BINDING, std430) readonly buffer WorldLights {
     uvec4 header; // version, count, geometryReady, reserved
@@ -19,19 +21,32 @@ layout(set=0, binding=WORLD_TABLE_BINDING, std430) readonly buffer WorldLights {
 #endif
 
 uint worldLightCount() {
-    return worldLights.header.x == 1u
+    return (worldLights.header.x & 0xffffu) == 2u
         ? min(worldLights.header.y, uint(worldLights.records.length())) : 0u;
 }
 
-bool worldLightSample(uint index, vec3 world, vec3 normal, out vec3 L, out vec3 incoming) {
+const uint rectSampleSide = 8u;
+const uint rectSampleCount = rectSampleSide * rectSampleSide;
+
+uint worldLightSampleCount(uint index) {
+    return worldLights.records[index].identity.y == 3u ? rectSampleCount : 1u;
+}
+
+bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out vec3 L, out vec3 incoming) {
     WorldLightRecord light = worldLights.records[index];
     uint type = light.identity.y;
     float attenuation = 1.0;
+    vec3 source = light.positionRange.xyz;
+    if (type == 3u) {
+        vec2 cell = vec2(sampleIndex % rectSampleSide, sampleIndex / rectSampleSide);
+        vec2 uv = (cell + vec2(0.5)) * (2.0 / float(rectSampleSide)) - 1.0;
+        source += uv.x * light.halfRightArea.xyz + uv.y * light.halfUpSides.xyz;
+    }
     if (type == 0u) {
         if (dot(light.directionOuter.xyz, light.directionOuter.xyz) < 1e-12) return false;
         L = -normalize(light.directionOuter.xyz);
     } else {
-        vec3 delta = light.positionRange.xyz - world;
+        vec3 delta = source - world;
         float d2 = dot(delta, delta);
         float radius = light.positionRange.w;
         if (d2 <= 1e-12 || (radius > 0.0 && d2 >= radius * radius)) return false;
@@ -44,6 +59,11 @@ bool worldLightSample(uint index, vec3 world, vec3 normal, out vec3 L, out vec3 
         } else {
             if (radius <= 0.0) return false;
             attenuation = 1.0 - d2 / (radius * radius);
+        }
+        if (type == 3u) {
+            float emissionCosine = dot(normalize(light.directionOuter.xyz), -L);
+            emissionCosine = light.halfUpSides.w > 0.5 ? abs(emissionCosine) : max(emissionCosine, 0.0);
+            attenuation *= emissionCosine * light.halfRightArea.w / float(rectSampleCount);
         }
         if (type == 2u) {
             if (dot(light.directionOuter.xyz, light.directionOuter.xyz) < 1e-12) return false;
@@ -66,7 +86,7 @@ bool worldLightSample(uint index, vec3 world, vec3 normal, out vec3 L, out vec3 
         if (visibility < 0) {
             visibility = type == 0u
                 ? analyticDirectionalVisibility(world, normal, L, light.coneBias.y, ready)
-                : analyticLocalVisibility(world, normal, light.positionRange.xyz, light.coneBias.y, ready);
+                : analyticLocalVisibility(world, normal, source, light.coneBias.y, ready);
         }
         if (visibility != 1) return false;
     }

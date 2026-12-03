@@ -180,11 +180,14 @@ public static class RuntimeSceneExporter
             }
             foreach (var light in entity.Components.OfType<LightComponent>())
             {
+                var options = light.LightType == LightType.Rectangle
+                    ? $"v3_rect {(light.CastShadow ? 1 : 0)} {Fmt(light.WidthMeters)} {Fmt(light.HeightMeters)} {(light.TwoSided ? 1 : 0)} {(light.LuminanceNits ? 1 : 0)}"
+                    : $"v2_rad_half {(light.CastShadow ? 1 : 0)} {(light.Photometric ? 1 : 0)}";
                 // The numeric prefix also replays on older players, which consume the first nine fields.
                 sb.AppendLine(
                     $"light {(uint)light.LightType} {Fmt(light.Intensity)} {Fmt(light.ColorR)} {Fmt(light.ColorG)} {Fmt(light.ColorB)} " +
                     $"{Fmt(light.Range)} {Fmt(light.UmbraAngle)} {Fmt(light.PenumbraAngle)} {(light.IsEnabled ? 1 : 0)} " +
-                    $"v2_rad_half {(light.CastShadow ? 1 : 0)} {(light.Photometric ? 1 : 0)}");
+                    options);
             }
             foreach (var camera in entity.Components.OfType<CameraComponent>())
             {

@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -33,9 +34,12 @@ def rgba(path):
     return pixels
 
 
-def capture(exe, dest, name, rgb, yaw):
+def capture(exe, dest, name, rgb, yaw, *, rectangle=None, rotation=0.):
     scene = dest / (name + '.primalrun')
     camera_x, camera_z = -5 * math.sin(yaw), -5 * math.cos(yaw)
+    lamp = f'light 1 1000 {rgb} 8 0 0 1 v2_rad_half 1 1'
+    if rectangle is not None:
+        lamp = f'light 3 200 {rgb} 8 0 0 1 v3_rect 1 1.5 0.5 {int(rectangle)} 1'
     scene.write_text(f'''# primal-runtime-scene v2
 entity
 name "camera"
@@ -50,13 +54,15 @@ end
 entity
 name "point"
 pos 0 0 -2.5
-light 1 1000 {rgb} 8 0 0 1 v2_rad_half 1 1
+rot 0 {rotation} 0
+{lamp}
 end
 ''')
     with (dest / (name + '.log')).open('w') as log:
         subprocess.run([exe, '--world-gi', '--offscreen', '--scene', scene, '--width', '128',
-                        '--height', '96', '--record', dest / name, '--record-frames', '2',
-                        '--record-every', '4'], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
+                        '--height', '96', '--fixed', '--record', dest / name, '--record-frames', '2',
+                        '--record-every', '4'], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
+                       env=dict(os.environ, PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0"))
     image = rgba(dest / name / 'frame_0001.png')
     cx = 4 * (48 * 128 + 64)
     return list(image[cx:cx + 4])
@@ -70,6 +76,16 @@ def check(exe, dest):
         print(json.dumps(dict(camera=name, dark=dark, red=red, blue=blue)), flush=True)
         assert red[0] > dark[0] + 20 and red[0] > red[2] + 20
         assert blue[2] > dark[2] + 20 and blue[2] > blue[0] + 20
+    front = capture(exe, dest, 'rectangle-front', '1 0 0', 0, rectangle=False)
+    back = capture(exe, dest, 'rectangle-back', '1 0 0', 0, rectangle=False, rotation=math.pi)
+    two = capture(exe, dest, 'rectangle-both', '1 0 0', 0, rectangle=True, rotation=math.pi)
+    print(json.dumps(dict(rectangle_front=front, back=back, both=two)), flush=True)
+    assert min(front[0], two[0]) > back[0] + 15
+    # Quantitative fixed-nit equality is checked before tone mapping in the
+    # photometry GPU test. A red emitter adds red relative to both neutral channels.
+    assert min(front[0] - max(front[1:3]), two[0] - max(two[1:3])) > 20
+    assert back[0] - min(back[1:3]) < 15
+    assert abs(front[0] - two[0]) <= 8
 
 
 if __name__ == '__main__':

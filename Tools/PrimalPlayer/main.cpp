@@ -164,6 +164,9 @@ std::uint32_t AddEntityLightV2(std::uint32_t entity_id, std::uint32_t light_type
                                float intensity, const float* color_rgb, float range,
                                float inner_half_rad, float outer_half_rad, std::uint32_t is_enabled,
                                std::uint32_t cast_shadow, std::uint32_t photometric);
+std::uint32_t AddEntityRectangleLight(std::uint32_t entity, float intensity, const float* rgb, float range,
+                                      std::uint32_t enabled, std::uint32_t shadow, float width, float height,
+                                      std::uint32_t two_sided, std::uint32_t nits);
 // sequence S1：属性轨驱动 light.intensity（EngineDLL LightAPI 导出）。
 void          SetEntityLightIntensity(std::uint32_t entity_id, float value);
 // pfx Player 接通（2026-10-15）：ParticleFXAPI——惰性 Ensure + 从 .pfx_emitter
@@ -327,7 +330,7 @@ constexpr std::uint32_t kRtFormatRgba16F = 1;
 constexpr std::uint32_t kInvalidSurfaceId = 0xFFFFFFFFu;
 constexpr std::uint32_t kInvalidEntityId  = 0xFFFFFFFFu;
 
-enum class LightKind : std::uint32_t { Directional = 0, Point = 1, Spot = 2 };
+enum class LightKind : std::uint32_t { Directional = 0, Point = 1, Spot = 2, Rectangle = 3 };
 enum class CameraProjection : std::uint32_t { Perspective = 0, Orthographic = 1 };
 
 // 引擎 PipelineRegisterMeshEntity 的纹理槽契约：[albedo, normal, orm]
@@ -360,6 +363,8 @@ struct RuntimeEntity {
     bool light_enabled = true;
     bool light_cast_shadow = false;
     bool light_photometric = false;
+    float light_width = 1.f, light_height = 1.f;
+    bool light_two_sided = false, light_nits = false;
     // physics S1：collider/rigidbody（字段序同 AddEntity* 导出）。
     bool has_collider = false;
     std::uint32_t collider_shape = 0;   // 0=Box 1=Sphere（Sphere 用 half[0] 当半径）
@@ -878,14 +883,24 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
             bool valid = bool(row >> current.light_type >> current.light_intensity
                 >> current.light_color[0] >> current.light_color[1] >> current.light_color[2]
                 >> current.light_range >> current.light_umbra >> current.light_penumbra >> enabled)
-                && current.light_type <= static_cast<std::uint32_t>(LightKind::Spot);
+                && current.light_type <= static_cast<std::uint32_t>(LightKind::Rectangle);
             std::string version;
             int cast_shadow{}, photometric{};
-            if (valid && row >> version) {
-                std::string extra;
-                valid = version == "v2_rad_half" && bool(row >> cast_shadow >> photometric) && !(row >> extra)
-                    && (cast_shadow == 0 || cast_shadow == 1) && (photometric == 0 || photometric == 1);
+            if (valid && current.light_type == static_cast<std::uint32_t>(LightKind::Rectangle)) {
+                int two_sided{}, nits{};
+                valid = bool(row >> version >> cast_shadow >> current.light_width >> current.light_height >> two_sided >> nits)
+                    && version == "v3_rect" && std::isfinite(current.light_width) && current.light_width > 0.f
+                    && std::isfinite(current.light_height) && current.light_height > 0.f
+                    && (two_sided == 0 || two_sided == 1) && (nits == 0 || nits == 1);
+                current.light_two_sided = two_sided != 0;
+                current.light_nits = nits != 0;
+                photometric = 1;
+            } else if (valid && row >> version) {
+                valid = version == "v2_rad_half" && bool(row >> cast_shadow >> photometric)
+                    && (photometric == 0 || photometric == 1);
             }
+            std::string extra;
+            valid = valid && (cast_shadow == 0 || cast_shadow == 1) && !(row >> extra);
             if (!valid) {
                 std::fprintf(stderr, "[player] line %d: invalid light record for '%s'\n", line_no, current.name.c_str());
                 std::fclose(f);
@@ -1397,9 +1412,11 @@ std::uint32_t InjectScene(RuntimeScene& scene,
         SetEntityTransform(entity, e.pos, e.rot, e.scl);
         e.engine_entity = entity;
         if (e.has_light) {
-            const auto attached = AddEntityLightV2(entity, e.light_type, e.light_intensity, e.light_color,
-                           e.light_range, e.light_umbra, e.light_penumbra,
-                           e.light_enabled, e.light_cast_shadow, e.light_photometric);
+            const auto attached = e.light_type == static_cast<std::uint32_t>(LightKind::Rectangle)
+                ? AddEntityRectangleLight(entity, e.light_intensity, e.light_color, e.light_range, e.light_enabled,
+                                          e.light_cast_shadow, e.light_width, e.light_height, e.light_two_sided, e.light_nits)
+                : AddEntityLightV2(entity, e.light_type, e.light_intensity, e.light_color, e.light_range,
+                                   e.light_umbra, e.light_penumbra, e.light_enabled, e.light_cast_shadow, e.light_photometric);
             if (!attached && strict) return 0;
         }
         if (e.has_camera && e.prefab_instance.empty() &&

@@ -2198,6 +2198,7 @@ void ForwardRenderer::SetupLights(const RenderScene& scene,
                 dl.colorAndShadow = {light.color.x, light.color.y, light.color.z, 1.0f}; // Shadow Enabled
             }
         } else {
+            if (light.type == LightType::Area) continue;
             // Punctual lights only in Full mode (renderMode >= 3)
             if (dawnRenderMode_ < 3) continue;
             if (buffer->punctualLightCount < 128) {

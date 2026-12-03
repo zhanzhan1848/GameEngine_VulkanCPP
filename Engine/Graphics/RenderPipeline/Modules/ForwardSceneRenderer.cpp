@@ -3615,7 +3615,7 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
                         auto& dl = lb->directionalLights[lb->directionalLightCount++];
                         dl.directionAndIntensity = { rl.direction.x, rl.direction.y, rl.direction.z, rl.intensity };
                         dl.colorAndShadow = { rl.color.x, rl.color.y, rl.color.z, 1.0f };
-                    } else {
+                    } else if (rl.type == LightType::Point || rl.type == LightType::Spot) {
                         if (lb->punctualLightCount >= 128) continue;
                         auto& pl = lb->lights[lb->punctualLightCount++];
                         pl.position = rl.position;
@@ -3855,7 +3855,7 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
                             dl.directionAndIntensity = {rl.direction.x, rl.direction.y, rl.direction.z, rl.intensity};
                             dl.colorAndShadow = {rl.color.x, rl.color.y, rl.color.z, 1.0f};
                         }
-                    } else {
+                    } else if (rl.type == LightType::Point || rl.type == LightType::Spot) {
                         if (lightBuf->punctualLightCount < 128) {
                             auto& pl = lightBuf->lights[lightBuf->punctualLightCount++];
                             pl.position = rl.position;

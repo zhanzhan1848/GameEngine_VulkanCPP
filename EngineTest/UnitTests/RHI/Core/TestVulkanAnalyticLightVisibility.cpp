@@ -37,7 +37,7 @@ int panelVisibility(const Query& q) {
     return 0;
 }
 
-ray_geometry::SceneBVH makeScene() {
+ray_geometry::SceneBVH makeScene(float panelX=0.f) {
     RHIMeshAsset mesh{};
     const float vertices[][3] = {{-.5f,-.5f,4}, {.5f,-.5f,4}, {.5f,.5f,4}, {-.5f,.5f,4}};
     const u32 indices[] = {0,1,2,0,2,3};
@@ -49,7 +49,7 @@ ray_geometry::SceneBVH makeScene() {
     auto blas = ray_geometry::BuildMeshBLAS(mesh);
     check(bool(blas), "Build fixture BLAS");
     auto matrix = primal::math::make_m4x4(primal::math::v4{-2,0,0,0}, primal::math::v4{0,3,0,0},
-                                  primal::math::v4{0,0,.25f,0}, primal::math::v4{0,0,2,1});
+                                  primal::math::v4{0,0,.25f,0}, primal::math::v4{panelX,0,2,1});
     const ray_geometry::InstanceInput instances[] = {{blas, matrix, 17}};
     ray_geometry::SceneBVH scene;
     check(scene.Build(instances), "Build fixture TLAS");
@@ -132,9 +132,9 @@ static_assert(sizeof(Receiver) == 32);
 
 void verifyLightValues(const char* label, const ray_geometry::SceneBVH& scene,
                        const std::vector<RenderLight>& lights, const std::vector<Receiver>& samples,
-                       const std::vector<std::array<double, 3>>& expected, bool ready=true) {
+                       const std::vector<std::array<double, 3>>& expected, bool ready=true, double relativeTolerance=.0002) {
     auto records = PackWorldLights(lights, 1.f);
-    u32 header[4] = {1, u32(records.size()), ready ? 1u : 0u, 0};
+    u32 header[4] = {kWorldLightRecordVersion, u32(records.size()), ready ? 1u : 0u, 0};
     std::vector<u8> table(sizeof(header) + sizeof(WorldLightRecord) * records.size());
     std::memcpy(table.data(), header, sizeof(header));
     if (!records.empty())
@@ -147,7 +147,7 @@ void verifyLightValues(const char* label, const ray_geometry::SceneBVH& scene,
         if (measured[3] != float(lights.size())) throw std::runtime_error("Incorrect light count");
         for (unsigned k = 0; k < 3; ++k) {
             const double E = expected[i][k];
-            if (!(std::abs(measured[k] - E) <= std::max(1e-5, .0002 * std::abs(E))))
+            if (!(std::abs(measured[k] - E) <= std::max(1e-5, relativeTolerance * std::abs(E))))
                 throw std::runtime_error(std::string(label) + " receiver " + std::to_string(i) +
                     " channel " + std::to_string(k) + ": expected " + std::to_string(E) +
                     " got " + std::to_string(measured[k]));
@@ -155,6 +155,85 @@ void verifyLightValues(const char* label, const ray_geometry::SceneBVH& scene,
         std::cout << "[LIGHT_REFERENCE] " << label << " count=" << lights.size() << " sample=" << i
                   << " measured=" << measured[0] << "," << measured[1] << "," << measured[2] << '\n';
     }
+}
+
+// Double-precision reference integrates actual source area independently of the
+// shader grid. The finite blocker is the test mesh at z=3, x∈[-1,1], y∈[-1.5,1.5].
+double integrateRectangle(double x, double sourceZ, double width, double height,
+                          double nits, bool blocked, bool rotated=false, double panelX=0., int side=512) {
+    double incident = 0.;
+    for (int u=0; u<side; ++u) {
+        for (int v=0; v<side; ++v) {
+            const double a = width * ((u+.5)/side - .5), b = height * ((v+.5)/side - .5);
+            const double sx = rotated ? -b : a, sy = rotated ? a : b;
+            const double dx = sx-x;
+            const double d2 = dx*dx + sy*sy + sourceZ*sourceZ;
+            const double atPanel = 3./sourceZ;
+            if (blocked && atPanel < 1. && std::abs(x+atPanel*dx-panelX) <= 1. &&
+                std::abs(atPanel*sy) <= 1.5) continue;
+            // cos(receiver) * cos(emitter) / |source-receiver|².
+            incident += nits * sourceZ*sourceZ / (d2*d2);
+        }
+    }
+    return incident * width * height / double(side * side);
+}
+
+TestResult runRectangle() {
+    const auto scene = makeScene();
+    RenderLight area{};
+    area.type = LightType::Area;
+    area.position = {0,0,6};
+    area.direction = {0,0,-1};
+    area.rectangleRight = {1,0,0};
+    area.widthMeters = 4.f; area.heightMeters = 2.f;
+    area.range = 0; area.castShadow = true; area.luminanceNits = true;
+    area.intensity = 100;
+    auto check = [&](const char* name, double nits, bool facesReceiver, bool turned=false) {
+        std::vector<Receiver> receivers;
+        std::vector<std::array<double,3>> expected;
+        for (int x=0; x<=4; ++x) {
+            receivers.push_back({{float(x),0,0,1},{0,0,1,0}});
+            const double E = facesReceiver ? integrateRectangle(x, area.position.z, area.widthMeters,
+                area.heightMeters, nits, area.castShadow, turned) : 0.;
+            expected.push_back({E,E,E});
+        }
+        verifyLightValues(name, scene, {area}, receivers, expected, true, .025);
+    };
+    // Move the physical blocker across a stationary emitter and receiver.
+    // At z=3 the projected source spans x∈[-1,1]. The five panel offsets
+    // uncover respectively 0%, 25%, 50%, 75% and 100% of its area.
+    for (float panelX : {0.f, .5f, 1.f, 1.5f, 2.f}) {
+        auto moved = makeScene(panelX);
+        const double fine = integrateRectangle(0., 6., 4., 2., 100., true, false, panelX);
+        const double coarse = integrateRectangle(0., 6., 4., 2., 100., true, false, panelX, 256);
+        if (std::abs(coarse-fine) > .001)
+            throw std::runtime_error("Rectangle occlusion reference failed to converge");
+        std::string name = "rect-panel-x" + std::to_string(panelX);
+        verifyLightValues(name.c_str(), moved, {area}, {{{0,0,0,1},{0,0,1,0}}},
+                          {{fine,fine,fine}}, true, .025);
+    }
+    check("rect-partial-blocker", 100., true);
+    area.castShadow = false;
+    check("rect-no-shadow", 100., true);
+    area.direction = {0,0,1};
+    check("rect-backface", 100., false);
+    area.twoSided = true;
+    check("rect-two-sided-nits", 100., true);
+    area.luminanceNits = false;
+    area.intensity = float(100. * 8. * std::numbers::pi);
+    check("rect-two-sided-total-lumens", 50., true);
+    area.direction = {0,0,-1}; area.twoSided = false;
+    area.rectangleRight = {0,1,0};
+    check("rect-rotated-lumens", 100., true, true);
+    area.widthMeters = 2.f;
+    check("rect-half-area-fixed-flux", 200., true, true);
+    area.luminanceNits = true;
+    area.intensity = 100.f;
+    check("rect-half-area-fixed-nits", 100., true, true);
+    area.widthMeters = 0.f;
+    if (!PackWorldLights(std::span(&area, 1), 1.f).empty())
+        throw std::runtime_error("Degenerate rectangle must not enter the light table");
+    return TestResult::Passed;
 }
 
 TestResult runPhotometry() {
@@ -219,8 +298,9 @@ TestResult runPhotometry() {
 int main() {
     auto suite = std::make_shared<TestSuite>("VulkanAnalyticLightVisibility");
     suite->AddTestCase(TestCase("finite_segments_and_directional_escape",run));
+    suite->AddTestCase(TestCase("rectangle_flux_sidedness_and_penumbra",runRectangle));
     suite->AddTestCase(TestCase("photometry_independent_shadows_and_65th_light",runPhotometry));
     TestRunner::RegisterTestSuite(suite);
     const auto results = TestRunner::RunAllSuites();
-    return results.totalTests == 2 && results.passedTests == 2 ? 0 : 1;
+    return results.totalTests > 0 && results.passedTests == results.totalTests ? 0 : 1;
 }

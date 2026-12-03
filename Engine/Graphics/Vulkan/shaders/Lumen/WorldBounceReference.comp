@@ -62,7 +62,9 @@ vec4 incidentRadiance(vec3 origin, vec3 ray, float farT) {
     if (any(greaterThan(reflectance,vec3(0)))) {
         for (uint i=0u;i<worldLightCount();++i) {
             vec3 L, incoming;
-            if (worldLightSample(i,p,n,L,incoming)) light += incoming * max(dot(n,L),0.0);
+            for (uint sampleIndex = 0u; sampleIndex < worldLightSampleCount(i); ++sampleIndex) {
+                if (worldLightSample(i, sampleIndex, p, n, L, incoming)) light += incoming * max(dot(n,L),0.0);
+            }
         }
     }
     return vec4(reflectance * light / bouncePi, 1.0);
