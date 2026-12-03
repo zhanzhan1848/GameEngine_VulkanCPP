@@ -231,6 +231,7 @@ struct hierarchy_body
     JPH::BodyID jid;
     JPH::EMotionType motion;
     u32 depth;
+    u64 engineBodyId;
     JPH::RVec3 beforePosition = JPH::RVec3::sZero();
     JPH::Quat beforeRotation = JPH::Quat::sIdentity();
 };
@@ -239,13 +240,17 @@ std::vector<hierarchy_body> hierarchy_bodies(world_state& ws)
 {
     std::vector<hierarchy_body> result;
     const auto& bi = ws.system->GetBodyInterfaceNoLock();
-    ws.bodies.for_each_ordered([&](u64, const body_entity_map::record& r) {
+    ws.bodies.for_each_ordered([&](u64 id, const body_entity_map::record& r) {
         if (!has_transform(r.owner)) return;
         const transform::component tc{transform::transform_id{r.owner.get_id()}};
         if (transform::participates_in_hierarchy(tc))
-            result.push_back({tc, r.jid, bi.GetMotionType(r.jid), transform::hierarchy_depth(tc)});
+            result.push_back({tc, r.jid, bi.GetMotionType(r.jid), transform::hierarchy_depth(tc), id});
     });
-    std::stable_sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.depth < b.depth; });
+    // Apply parents first and preserve the body map's deterministic order within each depth.
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+        if (a.depth != b.depth) return a.depth < b.depth;
+        return a.engineBodyId < b.engineBodyId;
+    });
     return result;
 }
 
