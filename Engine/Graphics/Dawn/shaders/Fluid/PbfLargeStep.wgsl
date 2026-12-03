@@ -46,13 +46,40 @@ const INVALID_PARTICLE: u32 = 0xffffffffu;
 const POSITION_GRID_METERS: f32 = 1.52587890625e-5;
 const PI: f32 = 3.14159265358979323846;
 
+fn square24(value: u32) -> vec2<u32> {
+    // Return {high, low} for value*value. The 16-bit limbs keep every
+    // intermediate product within u32, including the doubled cross term.
+    let low16 = value & 0xffffu;
+    let high16 = value >> 16u;
+    let p00 = low16 * low16;
+    let p01 = low16 * high16;
+    let p11 = high16 * high16;
+    let crossLow = (p01 & 0x7fffu) << 17u;
+    let crossHigh = p01 >> 15u;
+    let low = p00 + crossLow;
+    let carry = select(0u, 1u, low < p00);
+    let high = p11 + crossHigh + carry;
+    return vec2<u32>(high, low);
+}
+fn subtract64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let low = a.y - b.y;
+    let borrow = select(0u, 1u, a.y < b.y);
+    return vec2<u32>(a.x - b.x - borrow, low);
+}
+fn packSqrtRoot(rootInput: u32, exponentInput: i32) -> f32 {
+    var root = rootInput;
+    var exponent = exponentInput;
+    if (root == 0x01000000u) { root = 0x00800000u; exponent += 1; }
+    let bits = (u32(exponent + 127) << 23u) | (root & 0x007fffffu);
+    return bitcast<f32>(bits);
+}
 // Correctly round sqrt for positive normal f32 inputs. The restoring loop
 // consumes the 48-bit significand radicand as 24 two-bit groups. For the final
 // integer root r, the midpoint square is r*r + r + 1/4; because the remainder
 // is integral, remainder > r rounds up, and an exact tie cannot occur.
 // Preserve WGSL sqrt behavior for signed zero, negative values, subnormals,
 // infinities, and NaNs.
-fn sqrtBinary32(value: f32) -> f32 {
+fn sqrtRestoringBinary32(value: f32) -> f32 {
     let bits = bitcast<u32>(value);
     let exponentField = (bits >> 23u) & 0xffu;
     if ((bits & 0x80000000u) != 0u || exponentField == 0u || exponentField == 0xffu) {
@@ -81,8 +108,60 @@ fn sqrtBinary32(value: f32) -> f32 {
         }
     }
     if (remainder > root) { root += 1u; }
-    let resultExponent = (exponent - oddExponent) / 2i - 23i;
-    return f32(root) * exp2(f32(resultExponent));
+    let resultExponent = (exponent - oddExponent) / 2i;
+    return packSqrtRoot(root, resultExponent);
+}
+fn sqrtBinary32(value: f32) -> f32 {
+    let bits = bitcast<u32>(value);
+    let exponentField = (bits >> 23u) & 0xffu;
+    if ((bits & 0x80000000u) != 0u || exponentField == 0u || exponentField == 0xffu) {
+        return sqrt(value);
+    }
+
+    let mantissa = (bits & 0x007fffffu) | 0x00800000u;
+    let exponent = i32(exponentField) - 127;
+    let oddExponent = exponent & 1;
+    let resultExponent = (exponent - oddExponent) / 2i;
+    let radicandShift = 23u + u32(oddExponent);
+    let radicand = vec2<u32>(mantissa >> (32u - radicandShift), mantissa << radicandShift);
+
+    // Native sqrt supplies only an initial 24-bit root candidate. Correctness
+    // comes from exact 48-bit integer comparisons, not native sqrt accuracy.
+    let candidate = sqrt(value);
+    let candidateBits = bitcast<u32>(candidate);
+    let candidateExponent = i32((candidateBits >> 23u) & 0xffu);
+    let expectedExponent = resultExponent + 127;
+    var root: u32;
+    if (candidateExponent == expectedExponent) {
+        root = (candidateBits & 0x007fffffu) | 0x00800000u;
+    } else if (candidateExponent == expectedExponent + 1 &&
+               (candidateBits & 0x007fffffu) == 0u) {
+        root = 0x01000000u;
+    } else {
+        return sqrtRestoringBinary32(value);
+    }
+
+    // With an integer radicand N, the midpoint between r and r + 1
+    // squares to r² + r + 1/4. Both comparisons below are exact integers.
+    for (var attempt = 0u; attempt < 3u; attempt += 1u) {
+        let square = square24(root);
+        let radicandAtLeastSquare = radicand.x > square.x ||
+            (radicand.x == square.x && radicand.y >= square.y);
+        if (radicandAtLeastSquare) {
+            let delta = subtract64(radicand, square);
+            if (delta.x == 0u && delta.y <= root) {
+                return packSqrtRoot(root, resultExponent);
+            }
+            root += 1u;
+        } else {
+            let delta = subtract64(square, radicand);
+            if (delta.x == 0u && delta.y < root) {
+                return packSqrtRoot(root, resultExponent);
+            }
+            root -= 1u;
+        }
+    }
+    return sqrtRestoringBinary32(value);
 }
 fn dotStable(a: vec3<f32>, b: vec3<f32>) -> f32 {
     let x = round32(a.x * b.x);
