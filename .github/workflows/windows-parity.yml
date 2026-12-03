@@ -213,6 +213,18 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
 
+      - name: Build Vulkan shaders for the parity captures
+        shell: bash
+        env:
+          PYTHONUTF8: '1'
+          PRIMAL_SHADER_PYTHON: python
+        run: |
+          export PATH="$(dirname "$(cygpath -u "$PRIMAL_CI_NAGA")"):$PATH"
+          shaders=Engine/Graphics/Vulkan/shaders
+          bash "$shaders/build_spv.sh"
+          bash "$shaders/Forward/build_spv.sh"
+          python scripts/build_vulkan_tangent_frame_spv.py
+
       - name: Configure CMake (VS2022 x64 Release, dual backend)
         shell: powershell
         run: |

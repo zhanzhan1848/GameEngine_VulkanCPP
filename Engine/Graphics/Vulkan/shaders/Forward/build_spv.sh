@@ -64,6 +64,8 @@ declare -a SHADERS=(
     # D3D12 M4 F4-3: deferred full-screen light FS (vertex stage reuses
     # M3Post.vert bytes — no separate M4 vert file).
     "M4DeferredLight      frag"
+    "M5Cull               comp"
+    "M5Mipmap             comp"
     # D3D12 M6 F6-2: probe-grid GI temporal accumulation compute (EMA over
     # the inject-produced SH grid; typed UAV load + 3D SRV history).
     # Single-source GLSL also feeding the D3D12 chain.

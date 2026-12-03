@@ -32,7 +32,18 @@ if (-not (Test-NagaVersion $naga)) {
     $env:PATH = "$(Join-Path $env:CARGO_HOME 'bin');$env:PATH"
     & $rustup toolchain install $toolchain --profile minimal --no-self-update
     if ($LASTEXITCODE -ne 0) { throw "Could not install Rust $toolchain" }
-    & $rustup run $toolchain cargo install naga-cli --version "=$version" --locked --root $root --force
+    # cargo install discovers .cargo/config in ancestors of both the working
+    # directory and CARGO_HOME. The runner's work and tool directories can
+    # both be under a developer profile with a private registry replacement.
+    $account = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $env:CARGO_HOME = Join-Path $env:ProgramData "PrimalCI-Cargo-$account"
+    New-Item -ItemType Directory -Path $env:CARGO_HOME -Force | Out-Null
+    Push-Location ([IO.Path]::GetPathRoot($env:CARGO_HOME))
+    try {
+        & $rustup run $toolchain cargo install naga-cli --version "=$version" --locked --root $root --force
+    } finally {
+        Pop-Location
+    }
     if ($LASTEXITCODE -ne 0 -or -not (Test-NagaVersion $cached)) { throw "Could not install Naga $version" }
 }
 

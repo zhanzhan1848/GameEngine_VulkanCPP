@@ -26,6 +26,7 @@ cd "$SCRIPT_DIR"
 
 ENGINE_DAWN_DIR="../../Dawn/shaders"
 DEST_DIR="."
+SHADER_PYTHON="${PRIMAL_SHADER_PYTHON:-python3}"
 
 # The Vulkan integration tests load checked-in/generated .spv files directly
 # from this directory.  Keep an explicit freshness check next to the compiler
@@ -277,8 +278,8 @@ check_spv_freshness() {
 }
 
 if [ "${1:-}" = "--check-freshness" ]; then
-    python3 "$DEST_DIR/../../../../scripts/build_vulkan_albedo_mips_spv.py" --check-source || exit 1
-    python3 "$DEST_DIR/../../../../scripts/build_ddgi_connections_spv.py" --check-adapter || exit 1
+    "$SHADER_PYTHON" "$DEST_DIR/../../../../scripts/build_vulkan_albedo_mips_spv.py" --check-source || exit 1
+    "$SHADER_PYTHON" "$DEST_DIR/../../../../scripts/build_ddgi_connections_spv.py" --check-adapter || exit 1
 
     check_spv_freshness
     exit $?
@@ -335,7 +336,7 @@ inline_includes() {
     '
 }
 
-python3 "$DEST_DIR/../../../../scripts/build_ddgi_connections_spv.py" --adapter-only || exit 1
+"$SHADER_PYTHON" "$DEST_DIR/../../../../scripts/build_ddgi_connections_spv.py" --adapter-only || exit 1
 echo "==> WGSL (naga) ===="
 for s in "${WGSL_SHADERS[@]}"; do
     src="$ENGINE_DAWN_DIR/$s.wgsl"
@@ -347,7 +348,7 @@ for s in "${WGSL_SHADERS[@]}"; do
     tmp="$tmpdir/$s.wgsl"
     inline_includes "$src" > "$tmp"
     if naga "$tmp" "$DEST_DIR/$s.spv" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$DEST_DIR/$s.spv")
+        sz=$(wc -c < "$DEST_DIR/$s.spv")
         printf "OK    %-36s (%d bytes)\n" "$s.spv" "$sz"
     else
         echo "FAIL  $s.wgsl"; SPV_FAILURES=$((SPV_FAILURES+1))
@@ -395,7 +396,7 @@ if [ -f "$DEST_DIR/Bloom.vert" ] && [ -f "$DEST_DIR/Bloom.frag" ]; then
            "$DEST_DIR/Bloom.frag" -o "$tmpdir/Bloom.frag.spv" 2>"$tmpdir/err_f" && \
        spirv-link "$tmpdir/Bloom.vert.spv" "$tmpdir/Bloom.frag.spv" \
            -o "$DEST_DIR/Bloom.spv" 2>"$tmpdir/err_link"; then
-        sz=$(stat -f %z "$DEST_DIR/Bloom.spv")
+        sz=$(wc -c < "$DEST_DIR/Bloom.spv")
         printf "OK    Bloom.spv (Vulkan GLSL soft-knee, %d bytes)\n" "$sz"
     else
         echo "FAIL  Bloom.vert/Bloom.frag"
@@ -435,7 +436,7 @@ for s in "${NANITE_SHADERS[@]}"; do
     tmp="$tmpdir/$s.wgsl"
     inline_includes "$src" > "$tmp"
     if naga "$tmp" "$DEST_DIR/Nanite/$s.spv" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$DEST_DIR/Nanite/$s.spv")
+        sz=$(wc -c < "$DEST_DIR/Nanite/$s.spv")
         printf "OK    Nanite/%-30s (%d bytes)\n" "$s.spv" "$sz"
     else
         echo "FAIL  Nanite/$s.wgsl"; SPV_FAILURES=$((SPV_FAILURES+1))
@@ -471,7 +472,7 @@ for pair in "${GLSL_NAMES[@]}"; do
         tmp="$tmpdir/$src_name.$stage"
         inline_includes "$src" > "$tmp"
         if glslangValidator --quiet -V "$tmp" -o "$out" 2>"$tmpdir/err"; then
-            sz=$(stat -f %z "$out")
+            sz=$(wc -c < "$out")
             printf "OK    %-36s (%d bytes)\n" "$src_dir/$src_name.$stage.spv" "$sz"
         else
             echo "FAIL  $src_dir/$src_name.$stage"; SPV_FAILURES=$((SPV_FAILURES+1))
@@ -509,7 +510,7 @@ if [ -f "$src" ]; then
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/ClusterBinning.comp"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V --source-entrypoint main -e cluster_binning_kernel "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out"); printf "OK    Nanite/ClusterBinning.spv          (%d bytes)\n" "$sz"
+        sz=$(wc -c < "$out"); printf "OK    Nanite/ClusterBinning.spv          (%d bytes)\n" "$sz"
     else echo "FAIL  Nanite/ClusterBinning.comp"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
     rm -rf "$tmpdir"
 else echo "MISS  Nanite/ClusterBinning.comp (skipped)"; fi
@@ -525,7 +526,7 @@ if [ -f "$vb_dir/VisibilityBuffer.vert" ] && [ -f "$vb_dir/VisibilityBuffer.frag
        glslangValidator --quiet -V --source-entrypoint main -e visibility_fragment_shader \
            "$tmpdir/vb.frag" -o "$tmpdir/vb.frag.spv" 2>"$tmpdir/err_f" && \
        spirv-link "$tmpdir/vb.vert.spv" "$tmpdir/vb.frag.spv" -o "$vb_dir/VisibilityBuffer.spv" 2>"$tmpdir/err_link"; then
-        sz=$(stat -f %z "$vb_dir/VisibilityBuffer.spv")
+        sz=$(wc -c < "$vb_dir/VisibilityBuffer.spv")
         printf "OK    Nanite/VisibilityBuffer.spv         (%d bytes)\n" "$sz"
     else echo "FAIL  Nanite/VisibilityBuffer (vert+frag link)"; SPV_FAILURES=$((SPV_FAILURES+1));
         [ -s "$tmpdir/err_v" ] && sed 's/^/    [v] /' "$tmpdir/err_v"
@@ -542,7 +543,7 @@ if [ -f "$src" ]; then
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/VisibilityBufferResolve.comp"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V --source-entrypoint main -e ComputeMain "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out"); printf "OK    Nanite/VisibilityBufferResolve.spv (%d bytes)\n" "$sz"
+        sz=$(wc -c < "$out"); printf "OK    Nanite/VisibilityBufferResolve.spv (%d bytes)\n" "$sz"
     else echo "FAIL  Nanite/VisibilityBufferResolve.comp"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
     rm -rf "$tmpdir"
 else echo "MISS  Nanite/VisibilityBufferResolve.comp (skipped)"; fi
@@ -556,7 +557,7 @@ if [ -f "$src" ]; then
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/ShadowFilter.comp"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V --source-entrypoint main -e main "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out"); printf "OK    ShadowFilter.spv                       (%d bytes)\n" "$sz"
+        sz=$(wc -c < "$out"); printf "OK    ShadowFilter.spv                       (%d bytes)\n" "$sz"
     else echo "FAIL  ShadowFilter.comp"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
     rm -rf "$tmpdir"
 else echo "MISS  ShadowFilter.comp (skipped)"; fi
@@ -569,12 +570,12 @@ if [ -f "$src" ]; then
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/Toon.comp"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V --source-entrypoint main -e main "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out"); printf "OK    PostProcess/Toon.comp.spv              (%d bytes)\n" "$sz"
+        sz=$(wc -c < "$out"); printf "OK    PostProcess/Toon.comp.spv              (%d bytes)\n" "$sz"
     else echo "FAIL  PostProcess/Toon.comp"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
     rm -rf "$tmpdir"
 else echo "MISS  PostProcess/Toon.comp (skipped)"; fi
 
-python3 "$DEST_DIR/Nanite/build_world_surface.py" || SPV_FAILURES=$((SPV_FAILURES+1))
+"$SHADER_PYTHON" "$DEST_DIR/Nanite/build_world_surface.py" || SPV_FAILURES=$((SPV_FAILURES+1))
 glslangValidator --quiet -V -DPRIMAL_SURFACE_MATERIAL=1 "$DEST_DIR/Nanite/CardCapture.frag" \
     -o "$DEST_DIR/Nanite/CardCapture_surface.frag.spv" || SPV_FAILURES=$((SPV_FAILURES+1))
 
@@ -605,7 +606,7 @@ if [ -f "$src" ]; then
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/ShadowMoments.frag"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out"); printf "OK    Nanite/ShadowMoments.frag.spv         (%d bytes)\n" "$sz"
+        sz=$(wc -c < "$out"); printf "OK    Nanite/ShadowMoments.frag.spv         (%d bytes)\n" "$sz"
     else echo "FAIL  Nanite/ShadowMoments.frag"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
     rm -rf "$tmpdir"
 else echo "MISS  Nanite/ShadowMoments.frag (skipped)"; fi
@@ -618,7 +619,7 @@ if [ -f "$DEST_DIR/Nanite/MirrorReflection.vert" ] && [ -f "$DEST_DIR/Nanite/Mir
         tmpdir="$(mktemp -d)"
         inline_includes "$DEST_DIR/Nanite/MirrorReflection.$stage" > "$tmpdir/mr.$stage"
         if glslangValidator --quiet -V "$tmpdir/mr.$stage" -o "$DEST_DIR/Nanite/MirrorReflection.$stage.spv" 2>"$tmpdir/err"; then
-            sz=$(stat -f %z "$DEST_DIR/Nanite/MirrorReflection.$stage.spv")
+            sz=$(wc -c < "$DEST_DIR/Nanite/MirrorReflection.$stage.spv")
             printf "OK    Nanite/MirrorReflection.%s.spv        (%d bytes)\n" "$stage" "$sz"
         else echo "FAIL  Nanite/MirrorReflection.$stage"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
         rm -rf "$tmpdir"
@@ -632,7 +633,7 @@ if [ -f "$DEST_DIR/PostProcess/MirrorComposite.vert" ] && [ -f "$DEST_DIR/PostPr
         tmpdir="$(mktemp -d)"
         inline_includes "$DEST_DIR/PostProcess/MirrorComposite.$stage" > "$tmpdir/mc.$stage"
         if glslangValidator --quiet -V "$tmpdir/mc.$stage" -o "$DEST_DIR/PostProcess/MirrorComposite.$stage.spv" 2>"$tmpdir/err"; then
-            sz=$(stat -f %z "$DEST_DIR/PostProcess/MirrorComposite.$stage.spv")
+            sz=$(wc -c < "$DEST_DIR/PostProcess/MirrorComposite.$stage.spv")
             printf "OK    PostProcess/MirrorComposite.%s.spv   (%d bytes)\n" "$stage" "$sz"
         else echo "FAIL  PostProcess/MirrorComposite.$stage"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
         rm -rf "$tmpdir"
@@ -667,7 +668,7 @@ for s in "${LUMEN_WGSL_SHADERS[@]}"; do
     tmp="$tmpdir/$s.wgsl"
     inline_includes "$src" > "$tmp"
     if naga "$tmp" "$DEST_DIR/Lumen/$s.spv" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$DEST_DIR/Lumen/$s.spv")
+        sz=$(wc -c < "$DEST_DIR/Lumen/$s.spv")
         printf "OK    Lumen/%-26s (%d bytes)\n" "$s.spv" "$sz"
     else
         printf "FAIL  Lumen/%s.wgsl\n" "$s"; SPV_FAILURES=$((SPV_FAILURES+1))
@@ -751,7 +752,7 @@ for i in "${!LUMEN_GLSL_NAMES[@]}"; do
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/$src_name.$stage"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V --source-entrypoint main -e "$entry" "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out")
+        sz=$(wc -c < "$out")
         printf "OK    %s/%-26s (%d bytes)\n" "$src_dir" "$src_name.$stage.spv" "$sz"
     else
         printf "FAIL  %s/%s.%s\n" "$src_dir" "$src_name" "$stage"
@@ -895,7 +896,7 @@ if [ -f "$src" ]; then
     out="$DEST_DIR/Lumen/RadianceCascadeUpdate.comp.spv"
     tmpdir="$(mktemp -d)"
     if glslangValidator --quiet -V "$src" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out")
+        sz=$(wc -c < "$out")
         printf "OK    Lumen/RadianceCascadeUpdate.comp.spv (%d bytes)\n" "$sz"
     else
         echo "FAIL  Lumen/RadianceCascadeUpdate.comp.spv"
@@ -911,7 +912,7 @@ if [ -f "$src" ]; then
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/DDGITraceSDF.comp"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V -DPRIMAL_SDF_CONE --source-entrypoint main -e ddgi_trace_sdf "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out")
+        sz=$(wc -c < "$out")
         printf "OK    Lumen/DDGITraceSDFCone.comp.spv (%d bytes)\n" "$sz"
     else
         echo "FAIL  Lumen/DDGITraceSDFCone.comp.spv"
@@ -920,11 +921,11 @@ if [ -f "$src" ]; then
     rm -rf "$tmpdir"
 fi
 
-if ! python3 "$DEST_DIR/../../../../scripts/build_environment_pair_spv.py"; then
+if ! "$SHADER_PYTHON" "$DEST_DIR/../../../../scripts/build_environment_pair_spv.py"; then
     echo "Error: Environment Visibility pair shader build failed" >&2
     exit 1
 fi
-if ! python3 "$DEST_DIR/../../../../scripts/build_environment_trace_workgroup_spv.py"; then
+if ! "$SHADER_PYTHON" "$DEST_DIR/../../../../scripts/build_environment_trace_workgroup_spv.py"; then
     SPV_FAILURES=$((SPV_FAILURES+1))
 fi
 
@@ -1016,7 +1017,7 @@ if [ -f "$src" ]; then
             -DDDGI_FIRST_SURFACE_VARIANT=1 \
             -DDDGI_FIRST_ZERO_CROSS_VARIANT=1 \
             --source-entrypoint main -e ddgi_trace_sdf "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out")
+        sz=$(wc -c < "$out")
         printf "OK    Lumen/DDGITraceSDF_first_zero_cross.comp.spv (%d bytes)\n" "$sz"
     else
         echo "FAIL  Lumen/DDGITraceSDF_first_zero_cross.comp.spv"
@@ -1034,7 +1035,7 @@ if [ -f "$src" ]; then
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/GlobalSDFVoxelizationGLSL.comp"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V --source-entrypoint main -e global_sdf_mipmap "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out")
+        sz=$(wc -c < "$out")
         printf "OK    Nanite/GlobalSDFMipmap.spv         (%d bytes)\n" "$sz"
     else
         echo "FAIL  Nanite/GlobalSDFMipmap"
@@ -1079,7 +1080,7 @@ for v in "surface_cache_capture_write:SurfaceCacheCaptureWrite" \
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/SurfaceCacheCapture.comp"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V --source-entrypoint main -e "$entry" "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out")
+        sz=$(wc -c < "$out")
         printf "OK    Lumen/%-26s (%d bytes)\n" "$out_name.comp.spv" "$sz"
     else
         printf "FAIL  Lumen/%s.comp.spv\n" "$out_name"
@@ -1117,7 +1118,7 @@ for variant in "analytic_first_rho:ddgi_analytic_first_rho" \
             --source-entrypoint ddgi_trace_finalize -e "$entry" "$tmp" \
             -o "$DEST_DIR/Lumen/DDGITraceFinalize_${suffix}.comp.spv" \
             2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$DEST_DIR/Lumen/DDGITraceFinalize_${suffix}.comp.spv")
+        sz=$(wc -c < "$DEST_DIR/Lumen/DDGITraceFinalize_${suffix}.comp.spv")
         printf "OK    Lumen/DDGITraceFinalize_%s.comp.spv (%d bytes)\n" "$suffix" "$sz"
     else
         printf "FAIL  Lumen/DDGITraceFinalize_%s.comp.spv\n" "$suffix"
@@ -1172,7 +1173,7 @@ fi
 # and supported float32 RTE/SignedZeroInfNanPreserve execution modes.
 if glslangValidator --quiet -V -DDDGI_FIRST_RECORD_STRICT=1 --source-entrypoint main -e ddgi_first_record_proof \
         "$tmp" -o "$tmpdir/strict-uncontrolled.spv" 2>"$tmpdir/strict-err" && \
-   python3 "$SCRIPT_DIR/../../../../scripts/make_ddgi_strict_spirv.py" \
+   "$SHADER_PYTHON" "$SCRIPT_DIR/../../../../scripts/make_ddgi_strict_spirv.py" \
         "$tmpdir/strict-uncontrolled.spv" "$DEST_DIR/Lumen/DDGIFirstRecordProof_strict.comp.spv" \
         >"$tmpdir/strict-metadata" && \
    spirv-val --target-env vulkan1.2 "$DEST_DIR/Lumen/DDGIFirstRecordProof_strict.comp.spv" 2>>"$tmpdir/strict-err"; then
@@ -1185,7 +1186,7 @@ fi
 # Single-variable private fallback-axis alignment; original strict stays control.
 if glslangValidator --quiet -V -DDDGI_FIRST_RECORD_STRICT=1 -DDDGI_FIRST_RECORD_PRIMARY_FRAME=1 --source-entrypoint main -e ddgi_first_record_proof \
         "$tmp" -o "$tmpdir/strict-primary-uncontrolled.spv" 2>"$tmpdir/primary-err" && \
-   python3 "$SCRIPT_DIR/../../../../scripts/make_ddgi_strict_spirv.py" \
+   "$SHADER_PYTHON" "$SCRIPT_DIR/../../../../scripts/make_ddgi_strict_spirv.py" \
         "$tmpdir/strict-primary-uncontrolled.spv" "$DEST_DIR/Lumen/DDGIFirstRecordProof_strict_primary.comp.spv" \
         >"$tmpdir/primary-metadata" && \
    spirv-val --target-env vulkan1.2 "$DEST_DIR/Lumen/DDGIFirstRecordProof_strict_primary.comp.spv" 2>>"$tmpdir/primary-err"; then
@@ -1202,7 +1203,7 @@ fi
 if glslangValidator --quiet -V -DDDGI_FIRST_RECORD_STRICT=1 -DDDGI_FIRST_RECORD_PRIMARY_FRAME=1 \
         -DDDGI_FIRST_RECORD_INTERVAL=1 --source-entrypoint main -e ddgi_first_record_proof \
         "$tmp" -o "$tmpdir/strict-primary-interval-uncontrolled.spv" 2>"$tmpdir/interval-err" && \
-   python3 "$SCRIPT_DIR/../../../../scripts/make_ddgi_strict_spirv.py" \
+   "$SHADER_PYTHON" "$SCRIPT_DIR/../../../../scripts/make_ddgi_strict_spirv.py" \
         "$tmpdir/strict-primary-interval-uncontrolled.spv" \
         "$DEST_DIR/Lumen/DDGIFirstRecordProof_strict_primary_interval.comp.spv" \
         >"$tmpdir/interval-metadata" && \
@@ -1287,7 +1288,7 @@ for pair in "DDGITraceFinalize:ddgi_trace_finalize" "DDGIGIGather:ddgi_gi_gather
         tmpdir="$(mktemp -d)"; tmp="$tmpdir/$name.comp"
         inline_includes "$src" > "$tmp"
         if glslangValidator --quiet -V -DDDGI_LEGACY_CONSUMERS --source-entrypoint main -e "$entry" "$tmp" -o "$out" 2>"$tmpdir/err"; then
-            sz=$(stat -f %z "$out"); printf "OK    Lumen/%-26s (%d bytes)\n" "${name}_legacy.comp.spv" "$sz"
+            sz=$(wc -c < "$out"); printf "OK    Lumen/%-26s (%d bytes)\n" "${name}_legacy.comp.spv" "$sz"
         else
             echo "FAIL  Lumen/${name}_legacy.comp.spv"; sed 's/^/    /' "$tmpdir/err"; SPV_FAILURES=$((SPV_FAILURES+1))
         fi
@@ -1324,8 +1325,9 @@ echo
 echo "==> Debug GLSL ===="
 mkdir -p "$DEST_DIR/Debug"
 
-DEBUG_GLSL_NAMES=( "Debug/SDFVisualization" "Debug/ProbeSphere" "Debug/ProbeSphere" )
-DEBUG_GLSL_STAGES=( "frag" "vert" "frag" )
+DEBUG_GLSL_NAMES=( "Debug/SDFVisualization" "Debug/SDFVisualization" "Debug/OfflineSDFViz" "Debug/SDFVizBlit"
+                   "Debug/ProbeSphere" "Debug/ProbeSphere" "Debug/ProbeSphereIrradiance" )
+DEBUG_GLSL_STAGES=( "frag" "comp" "comp" "frag" "vert" "frag" "frag" )
 
 for i in "${!DEBUG_GLSL_NAMES[@]}"; do
     pair="${DEBUG_GLSL_NAMES[$i]}"
@@ -1341,7 +1343,7 @@ for i in "${!DEBUG_GLSL_NAMES[@]}"; do
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/$src_name.$stage"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out")
+        sz=$(wc -c < "$out")
         printf "OK    %s/%-26s (%d bytes)\n" "$src_dir" "$src_name.$stage.spv" "$sz"
     else
         printf "FAIL  %s/%s.%s\n" "$src_dir" "$src_name" "$stage"
@@ -1359,7 +1361,7 @@ if [ -f "$src" ]; then
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/MLPInfer.comp"
     inline_includes "$src" > "$tmp"
     if glslangValidator --quiet -V --source-entrypoint main -e main "$tmp" -o "$out" 2>"$tmpdir/err"; then
-        sz=$(stat -f %z "$out"); printf "OK    Neural/MLPInfer.comp.spv              (%d bytes)\n" "$sz"
+        sz=$(wc -c < "$out"); printf "OK    Neural/MLPInfer.comp.spv              (%d bytes)\n" "$sz"
     else echo "FAIL  Neural/MLPInfer.comp"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
     rm -rf "$tmpdir"
 else echo "MISS  Neural/MLPInfer.comp (skipped)"; fi
@@ -1371,7 +1373,7 @@ for stage in vert frag; do
         tmpdir="$(mktemp -d)"; tmp="$tmpdir/NeuralDebugView.$stage"
         inline_includes "$src" > "$tmp"
         if glslangValidator --quiet -V "$tmp" -o "$out" 2>"$tmpdir/err"; then
-            sz=$(stat -f %z "$out"); printf "OK    Neural/NeuralDebugView.%s.spv        (%d bytes)\n" "$stage" "$sz"
+            sz=$(wc -c < "$out"); printf "OK    Neural/NeuralDebugView.%s.spv        (%d bytes)\n" "$stage" "$sz"
         else echo "FAIL  Neural/NeuralDebugView.$stage"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
         rm -rf "$tmpdir"
     else echo "MISS  Neural/NeuralDebugView.$stage (skipped)"; fi
@@ -1385,7 +1387,7 @@ for s in Neural/NeuralCaptureUpdate.comp Neural/NeuralCapturePack.comp Neural/Ne
         tmpdir="$(mktemp -d)"; tmp="$tmpdir/$(basename "$s")"
         inline_includes "$DEST_DIR/$s" > "$tmp"
         if glslangValidator --quiet -V --source-entrypoint main -e main "$tmp" -o "$out" 2>"$tmpdir/err"; then
-            sz=$(stat -f %z "$out"); printf "OK    %-37s (%d bytes)\n" "$s.spv" "$sz"
+            sz=$(wc -c < "$out"); printf "OK    %-37s (%d bytes)\n" "$s.spv" "$sz"
         else echo "FAIL  $s"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
         rm -rf "$tmpdir"
     else echo "MISS  $s (skipped)"; fi
@@ -1417,15 +1419,15 @@ if ! glslangValidator --quiet -V -DSC_BOUNDARY_CONSUMER=1 -DSC_GEOMETRY_FIRST=1 
 fi
 
 # Geometry bindings adapter is generated from the canonical query helper.
-if ! python3 "$DEST_DIR/../../../../scripts/build_ddgi_instance_cache_spv.py"; then
+if ! "$SHADER_PYTHON" "$DEST_DIR/../../../../scripts/build_ddgi_instance_cache_spv.py"; then
     SPV_FAILURES=$((SPV_FAILURES+1))
 fi
-if ! python3 "$DEST_DIR/../../../../scripts/build_ddgi_connections_spv.py"; then
+if ! "$SHADER_PYTHON" "$DEST_DIR/../../../../scripts/build_ddgi_connections_spv.py"; then
     echo "FAIL Lumen/DDGIGIGather_geometry.comp.spv"
     exit 1
 fi
 
-if ! python3 "$DEST_DIR/../../../../scripts/build_vulkan_albedo_mips_spv.py"; then
+if ! "$SHADER_PYTHON" "$DEST_DIR/../../../../scripts/build_vulkan_albedo_mips_spv.py"; then
     echo "FAIL Nanite/GPUDrivenDrawAlbedoMips.frag.spv"
     exit 1
 fi
