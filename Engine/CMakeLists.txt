@@ -781,6 +781,8 @@ if(ENABLE_D3D12)
     if(NOT WIN32)
         message(WARNING "ENABLE_D3D12=ON is ignored on non-Windows platforms (D3D12 needs Agility SDK/d3d12.h)")
     else()
+        # Native D3D12 consumers need the Windows import libraries even with Dawn disabled.
+        target_link_libraries(${PROJECT_NAME} PRIVATE d3d12 dxgi)
         set(PRIMAL_D3D12_AGILITY_SDK_DIR "" CACHE PATH
             "Agility SDK root (contains build/native/include) or a directory directly containing d3d12.h; empty = auto-download from nuget.org")
         set(PRIMAL_D3D12_AGILITY_SHA "414858c5cf25e43022938ab992d78a9639b1a9a48efe5b4a05fca2df9294388c" CACHE STRING
