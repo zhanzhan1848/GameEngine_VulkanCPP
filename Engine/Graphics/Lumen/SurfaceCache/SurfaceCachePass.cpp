@@ -179,6 +179,7 @@ struct DescriptorData {
     DescriptorType type;
     ResourceHandle resource;
     uint32_t count = 1;
+    u64 range = ~0ull;
 };
 
 static void UpdateDescriptorSet(RHIDeviceBase* device, DescriptorSetHandle set,
@@ -197,7 +198,7 @@ static void UpdateDescriptorSet(RHIDeviceBase* device, DescriptorSetHandle set,
             params[i].type == DescriptorType::StorageBuffer) {
             bufferInfos[i].buffer = params[i].resource;
             bufferInfos[i].offset = 0;
-            bufferInfos[i].range = ~0ull;
+            bufferInfos[i].range = params[i].range;
             writes[i].bufferInfo = &bufferInfos[i];
         } else if (params[i].type == DescriptorType::SampledImage ||
                    params[i].type == DescriptorType::SampledDepthImage ||
@@ -558,7 +559,8 @@ uint32_t SurfaceCachePass::ResolveStaticSlot(uint64_t geometry_digest, uint64_t 
     return static_pages_->FindMesh(geometry_digest, layout_digest, material_digest);
 }
 
-bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& config) {
+bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& config, bool worldLights) {
+    world_lights_ = worldLights;
     if (initialized_) return true;
 
     device_ = device;
@@ -1573,7 +1575,15 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         b[13].readonly = true;
         b[14].readonly = true;
         b[15].readonly = true;
-        light_eval_set_layout_ = device_->CreateDescriptorSetLayout({17, bindings});
+        std::vector<DescriptorSetLayoutBinding> layoutBindings(std::begin(bindings), std::end(bindings));
+        if (world_lights_) {
+            for (u32 binding = 17; binding < 22; ++binding) {
+                DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
+                item.readonly = true;
+                layoutBindings.push_back(item);
+            }
+        }
+        light_eval_set_layout_ = device_->CreateDescriptorSetLayout({static_cast<u32>(layoutBindings.size()), layoutBindings.data()});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
             {0, DescriptorType::StorageImage, 1, ShaderStage::Compute, nullptr},   // albedo_atlas  [[texture(0)]]
@@ -2012,6 +2022,7 @@ void SurfaceCachePass::CreatePipelines() {
     if (const char* e = std::getenv("PRIMAL_SC_GATHER_RADIUS")) {
         if (std::atoi(e) >= 2) lightEvalName = "SurfaceCacheLightEval_r2";
     }
+    if (world_lights_) lightEvalName = "SurfaceCacheLightEval_world";
     auto lightEvalShader    = CompileComputeShader(lightEvalName,
         isVk ? "surface_cache_light_eval" : "surfaceCacheLightEval");
     auto indirectTraceShader  = CompileComputeShader(geometry_first_requested_ ? "SurfaceCacheIndirectTrace_geometry" : "SurfaceCacheIndirectTrace",
@@ -2910,7 +2921,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 ResetSurfaceAtlas(cmd, frameIdx);
 
             // Guard: pipeline must be valid
-            if (light_eval_pipeline_ == handles::INVALID_PIPELINE) return;
+            if (light_eval_pipeline_ == handles::INVALID_PIPELINE ||
+                (world_lights_ && frame_data.world_lights.table == handles::INVALID_RESOURCE)) return;
 
             // ================================================================
             // 1. Build CardDispatchInfo from active cards (prefix-sum)
@@ -4108,7 +4120,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             // buffer/image-only LightEval consumes the visibility buffer.
             // Skipped when GlobalSDF is unavailable — visibility stays 1.0.
             // ================================================================
-            const bool boundaryProofNow=PrepareBoundaryLightingProof(current_frame_index,frameIdx);
+            const bool boundaryProofNow=!world_lights_ && PrepareBoundaryLightingProof(current_frame_index,frameIdx);
             {
                 auto& globalSDF = nanite::GlobalSDF::Get();
                 if (GIDebug().sc_shadow &&   // [F3-V4] 死旋钮接门控（visibility 保持上帧）
@@ -4310,7 +4322,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 // direct·ρ/π 同样稳定。
                 const ResourceHandle prevLightingAtlas = lighting_atlas_[feedbackIdx];
                 // Vulkan 17 项 / Metal 15 项（[E0-B] nodirect 输出各 +1）。
-                DescriptorData evalParams[18];
+                DescriptorData evalParams[22];
                 u32 evalParamCount = 0;
                 // [WRC 计划 Stream D2]: 页表缓冲（页表模式用真表；关闭时绑
                 // stand-in，flag=0 shader 不读）。
@@ -4425,7 +4437,14 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     }
                 }
 
-                UpdateDescriptorSet(device_, light_eval_set_[frameIdx], evalParams, evalParamCount);
+                const u32 evalSlot = world_lights_ ? frame_data.world_lights.slot : frameIdx;
+                if (world_lights_) {
+                    const auto& frame = frame_data.world_lights;
+                    evalParams[evalParamCount++] = {17, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes};
+                    for (u32 i = 0; i < 4; ++i)
+                        evalParams[evalParamCount++] = {18 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
+                }
+                UpdateDescriptorSet(device_, light_eval_set_[evalSlot], evalParams, evalParamCount);
 
                 // Explicit GENERAL transition for the lighting atlases — do not
                 // rely on the render graph's Write declaration having put them
@@ -4532,12 +4551,17 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     }
                 }
                 cmd->BindComputePipeline(light_eval_pipeline_);
-                const DescriptorSetHandle sets[] = { light_eval_set_[frameIdx] };
+                const DescriptorSetHandle sets[] = { light_eval_set_[evalSlot] };
                 cmd->BindDescriptorSets(PipelineBindPoint::Compute, light_eval_layout_, 0, 1, sets, 0, nullptr);
 
                 u32 groups = (total_texels + 255) / 256;
                 cmd->Dispatch(groups, 1, 1);
                 if (lumencompare::enabled) {
+                    if (world_lights_ && lumencompare::Selected("SurfaceCache.WorldLights")) {
+                        const auto& frame = frame_data.world_lights;
+                        cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::Transfer, AccessFlag::HostWrite, AccessFlag::TransferRead);
+                        lumencompare::BufferSlice(device_, cmd, "SurfaceCache.WorldLights", "table", frame.table, 0, frame.table_bytes);
+                    }
                     lumencompare::Output(device_, cmd, "SurfaceCache.Policy", "params", params_cb_[frameIdx], true);
                     lumencompare::Output(device_, cmd, "SurfaceCache.Policy", "dispatch", GetCardDispatchBuffer(frameIdx), true);
                     lumencompare::Output(device_, cmd, "SurfaceCache.Policy", "cards", card_generator_.GetCardDataBuffer(), true);

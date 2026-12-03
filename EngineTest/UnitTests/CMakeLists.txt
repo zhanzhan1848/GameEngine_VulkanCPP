@@ -778,6 +778,7 @@ if(ENABLE_VULKAN)
     target_link_libraries(TestVulkanShadowPass PRIVATE Engine)
     target_compile_definitions(TestVulkanShadowPass PRIVATE ENABLE_VULKAN=1)
     add_test(NAME TestVulkanShadowPass COMMAND TestVulkanShadowPass)
+    set_tests_properties(TestVulkanShadowPass PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/Tests/UnitTests")
     set_target_properties(TestVulkanShadowPass PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
@@ -4015,7 +4016,7 @@ if(ENABLE_VULKAN)
             ${ENV_VIS_TEST_LUMEN}/EnvironmentVisibility.comp -o ${ENV_VIS_TEST_TRACE}
         COMMAND ${ENV_VIS_TEST_GLSLANG} -V -I${ENV_VIS_TEST_LUMEN} -DENV_VIS_RESOLVE=1
             ${ENV_VIS_TEST_LUMEN}/EnvironmentVisibility.comp -o ${ENV_VIS_TEST_RESOLVE}
-        DEPENDS ${ENV_VIS_TEST_LUMEN}/EnvironmentVisibility.comp
+        DEPENDS ${ENV_VIS_TEST_LUMEN}/EnvironmentVisibility.comp ${ENV_VIS_TEST_LUMEN}/OpaqueSegment.glsl
             ${ENV_VIS_TEST_LUMEN}/GeometryFirstHit.glsl
         VERBATIM)
     add_custom_target(EnvironmentVisibilityTestShaders DEPENDS ${ENV_VIS_TEST_TRACE} ${ENV_VIS_TEST_RESOLVE})
@@ -4483,6 +4484,35 @@ if(ENABLE_VULKAN)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
     add_dependencies(TestVulkanDDGITraversalAudit GatherGeometryAnyHitTestShaders GatherTraversalAuditTestShaders)
     add_test(NAME TestVulkanDDGITraversalAudit COMMAND TestVulkanDDGITraversalAudit)
+    set(ANALYTIC_LIGHT_VISIBILITY_SPV ${GG_CONNECTION_DIR}/analytic-light-visibility.comp.spv)
+    set(ANALYTIC_LIGHT_VISIBILITY_TEST ${CMAKE_SOURCE_DIR}/EngineTest/shaders/Vulkan/AnalyticLightVisibility.comp)
+    add_custom_command(OUTPUT ${ANALYTIC_LIGHT_VISIBILITY_SPV}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${GG_CONNECTION_DIR}
+        COMMAND ${GG_CONNECTION_GLSLANG} -V -I${GG_CONNECTION_LUMEN}
+            ${ANALYTIC_LIGHT_VISIBILITY_TEST} -o ${ANALYTIC_LIGHT_VISIBILITY_SPV}
+        DEPENDS ${ANALYTIC_LIGHT_VISIBILITY_TEST} ${GG_CONNECTION_LUMEN}/AnalyticLightVisibility.glsl
+            ${GG_CONNECTION_LUMEN}/OpaqueSegment.glsl ${GG_CONNECTION_LUMEN}/GeometryFirstHit.glsl VERBATIM)
+    set(ANALYTIC_LIGHT_PHOTOMETRY_SPV ${GG_CONNECTION_DIR}/analytic-light-photometry.comp.spv)
+    set(ANALYTIC_LIGHT_PHOTOMETRY_TEST ${CMAKE_SOURCE_DIR}/EngineTest/shaders/Vulkan/AnalyticLightPhotometry.comp)
+    add_custom_command(OUTPUT ${ANALYTIC_LIGHT_PHOTOMETRY_SPV}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${GG_CONNECTION_DIR}
+        COMMAND ${GG_CONNECTION_GLSLANG} -V -I${GG_CONNECTION_LUMEN}
+            ${ANALYTIC_LIGHT_PHOTOMETRY_TEST} -o ${ANALYTIC_LIGHT_PHOTOMETRY_SPV}
+        DEPENDS ${ANALYTIC_LIGHT_PHOTOMETRY_TEST} ${GG_CONNECTION_LUMEN}/WorldLights.glsl
+            ${GG_CONNECTION_LUMEN}/AnalyticLightVisibility.glsl ${GG_CONNECTION_LUMEN}/OpaqueSegment.glsl
+            ${GG_CONNECTION_LUMEN}/GeometryFirstHit.glsl VERBATIM)
+    add_executable(TestVulkanAnalyticLightVisibility RHI/Core/TestVulkanAnalyticLightVisibility.cpp
+        ${ANALYTIC_LIGHT_VISIBILITY_SPV} ${ANALYTIC_LIGHT_PHOTOMETRY_SPV})
+    target_include_directories(TestVulkanAnalyticLightVisibility PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(TestVulkanAnalyticLightVisibility PRIVATE Engine)
+    target_compile_definitions(TestVulkanAnalyticLightVisibility PRIVATE ENABLE_VULKAN=1
+        ANALYTIC_LIGHT_VISIBILITY_SPV="${ANALYTIC_LIGHT_VISIBILITY_SPV}"
+        ANALYTIC_LIGHT_PHOTOMETRY_SPV="${ANALYTIC_LIGHT_PHOTOMETRY_SPV}")
+    set_target_properties(TestVulkanAnalyticLightVisibility PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+    add_test(NAME TestVulkanAnalyticLightVisibility COMMAND TestVulkanAnalyticLightVisibility)
+
     set(GEOMETRY_BOX_TEST_SPV ${GG_CONNECTION_DIR}/geometry-box-test.comp.spv)
     add_custom_command(OUTPUT ${GEOMETRY_BOX_TEST_SPV}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${GG_CONNECTION_DIR}

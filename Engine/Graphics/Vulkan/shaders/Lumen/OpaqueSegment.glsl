@@ -1,0 +1,70 @@
+// Visibility needs an existential opaque witness, not the nearest triangle.
+// The complete/current opaque scene certificate is still required by caller.
+// A valid interior witness suffices even if a different branch is irrelevant;
+// without such a witness every intersected branch must complete before miss.
+bool environmentNodeValid(GeometryNode node) {
+    return finite3(node.lo.xyz)&&finite3(node.hi.xyz)&&
+        all(lessThanEqual(node.lo.xyz,node.hi.xyz));
+}
+int environmentAnyHit(vec3 origin,vec3 direction,float nearT,float farT) {
+    if(!finite3(origin)||!finite3(direction)||!finite1(nearT)||!finite1(farT)||
+       nearT<0.||farT<=nearT||dot(direction,direction)<=0.)return -1;
+    bool endpoint=false;
+    uint topStack[64];uint topSize=1u,topVisited=0u;topStack[0]=0u;
+    while(topSize!=0u) {
+        if(topVisited++>=geometryTop.data.length())return -1;
+        uint at=topStack[--topSize];if(at>=geometryTop.data.length())return -1;
+        GeometryNode node=geometryTop.data[at];if(!environmentNodeValid(node))return -1;
+        if(!geometryBox(node,origin,direction,nearT,farT))continue;
+        if(node.links.w==0u) {
+            if(topSize+2u>64u||node.links.x>=geometryTop.data.length()||node.links.y>=geometryTop.data.length())return -1;
+            topStack[topSize++]=node.links.x;topStack[topSize++]=node.links.y;continue;
+        }
+        if(node.links.w!=1u||node.links.z>=geometryInstances.data.length())return -1;
+        GeometryInstance instance=geometryInstances.data[node.links.z];
+        if(any(isnan(instance.inverse0))||any(isinf(instance.inverse0))||
+           any(isnan(instance.inverse1))||any(isinf(instance.inverse1))||
+           any(isnan(instance.inverse2))||any(isinf(instance.inverse2)))return -1;
+        float inverseDet=dot(instance.inverse0.xyz,cross(instance.inverse1.xyz,instance.inverse2.xyz));
+        if(!finite1(inverseDet)||inverseDet==0.)return -1;
+        vec3 localOrigin=vec3(dot(instance.inverse0,vec4(origin,1)),
+            dot(instance.inverse1,vec4(origin,1)),dot(instance.inverse2,vec4(origin,1)));
+        // Preserve WORLD t; inverse-scaled local direction is not normalized.
+        vec3 localDirection=vec3(dot(instance.inverse0.xyz,direction),
+            dot(instance.inverse1.xyz,direction),dot(instance.inverse2.xyz,direction));
+        float directionSquared=dot(localDirection,localDirection);
+        if(!finite3(localOrigin)||!finite3(localDirection)||!finite1(directionSquared)||directionSquared<=0.)return -1;
+        uint bottomStack[64];uint bottomSize=1u,bottomVisited=0u;bottomStack[0]=instance.identity.x;
+        while(bottomSize!=0u) {
+            if(bottomVisited++>=geometryBottom.data.length())return -1;
+            at=bottomStack[--bottomSize];if(at>=geometryBottom.data.length())return -1;
+            GeometryNode bottom=geometryBottom.data[at];if(!environmentNodeValid(bottom))return -1;
+            if(!geometryBox(bottom,localOrigin,localDirection,nearT,farT))continue;
+            if(bottom.links.w==0u) {
+                if(bottomSize+2u>64u||bottom.links.x>=geometryBottom.data.length()||bottom.links.y>=geometryBottom.data.length())return -1;
+                bottomStack[bottomSize++]=bottom.links.x;bottomStack[bottomSize++]=bottom.links.y;continue;
+            }
+            if(bottom.links.z>geometryTriangles.data.length()||bottom.links.w>geometryTriangles.data.length()-bottom.links.z)return -1;
+            for(uint i=0u;i<bottom.links.w;++i) {
+                GeometryTriangle triangle=geometryTriangles.data[bottom.links.z+i];
+                if(!finite3(triangle.a.xyz)||!finite3(triangle.e1.xyz)||!finite3(triangle.e2.xyz))return -1;
+                vec3 p=cross(localDirection,triangle.e2.xyz);float det=dot(triangle.e1.xyz,p);
+                if(!finite1(det))return -1;if(det==0.)continue;
+                vec3 delta=localOrigin-triangle.a.xyz;float u=dot(delta,p)/det;
+                if(!finite1(u))return -1;if(u<0.||u>1.)continue;
+                vec3 q=cross(delta,triangle.e1.xyz);float v=dot(localDirection,q)/det;
+                if(!finite1(v))return -1;if(v<0.||u+v>1.)continue;
+                // Same compensated plane solve as the mature closest helper;
+                // only run it after containment, then stop at the first proof.
+                vec3 normal=geometryTriangleNormal(triangle.e1.xyz,triangle.e2.xyz);
+                float planeDet=dot(localDirection,normal);
+                if(!finite3(normal)||!finite1(planeDet)||planeDet==0.)return -1;
+                float t=dot(triangle.a.xyz-localOrigin,normal)/planeDet;
+                if(!finite1(t))return -1;if(t<nearT||t>farT)continue;
+                if(t<=nearT+2e-5||t>=farT-2e-5){endpoint=true;continue;}
+                return 1;
+            }
+        }
+    }
+    return endpoint?-1:0;
+}

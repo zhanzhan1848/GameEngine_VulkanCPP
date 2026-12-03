@@ -1,4 +1,5 @@
 #include "DeferredLightingModule.h"
+#include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Engine/Common/CoreLogStream.h"
 #include "Graphics/Nanite/GPUDrivenDrawPipeline.h"
 #include "Graphics/RHI/Core/RHICommand.h"
@@ -57,6 +58,7 @@ struct DescData {
     DescriptorType type;
     ResourceHandle resource;
     u32 count = 1;
+    u64 range = ~0ull;
 };
 
 static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set, const DescData* params, u32 count) {
@@ -73,7 +75,7 @@ static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set, const Des
         if (params[i].type == DescriptorType::UniformBuffer || params[i].type == DescriptorType::StorageBuffer) {
             bufferInfos[i].buffer = params[i].resource;
             bufferInfos[i].offset = 0;
-            bufferInfos[i].range = ~0ull;
+            bufferInfos[i].range = params[i].range;
             writes[i].bufferInfo = &bufferInfos[i];
         } else if (params[i].type == DescriptorType::SampledImage || params[i].type == DescriptorType::StorageImage) {
             imageInfos[i].imageView = params[i].resource;
@@ -89,7 +91,8 @@ static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set, const Des
 
 bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
                                          ShaderHandle vertex_shader, ShaderHandle pixel_shader,
-                                         u32 render_width, u32 render_height) {
+                                         u32 render_width, u32 render_height, bool world_lights) {
+    world_lights_ = world_lights;
     device_ = device;
     render_width_ = render_width;
     render_height_ = render_height;
@@ -126,7 +129,15 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
         {18, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr},  // 探针深度 SSBO
         {19, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel, nullptr},  // 探针参数
     };
-    set_layout_ = device->CreateDescriptorSetLayout({20, bindings});
+    std::vector<DescriptorSetLayoutBinding> layoutBindings(std::begin(bindings), std::end(bindings));
+    if (world_lights_) {
+        for (u32 binding = 20; binding < 25; ++binding) {
+            DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr};
+            item.readonly = true;
+            layoutBindings.push_back(item);
+        }
+    }
+    set_layout_ = device->CreateDescriptorSetLayout({static_cast<u32>(layoutBindings.size()), layoutBindings.data()});
     layout_ = device->CreatePipelineLayout({1, &set_layout_});
 
     // sun-audit P2 第二步: 探针参数 UBO（三缓冲）+ 1-float dummy SSBO
@@ -525,6 +536,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
         [this, inputs, cbIdx, currentTex](const PassData& data, rendergraph::RenderGraphContext& context) {
             auto cmd = context.cmdBuffer;
 
+            if (world_lights_ && inputs.world_lights.table == handles::INVALID_RESOURCE) return;
             // Upload ViewData
             {
                 math::m4x4 vp = inputs.proj_matrix * inputs.view_matrix;
@@ -711,6 +723,18 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                 {19, DescriptorType::UniformBuffer, probe_param_cb_[cbIdx]},
             };
             UpdateDesc(device_, descriptor_sets_[cbIdx], params, 20);
+            if (world_lights_) {
+                const auto& frame = inputs.world_lights;
+                DescData world[5]{{20, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes}};
+                for (u32 i = 0; i < 4; ++i)
+                    world[1 + i] = {21 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
+                UpdateDesc(device_, descriptor_sets_[cbIdx], world, 5);
+                if (lumencompare::enabled && lumencompare::Selected("Deferred.WorldLights"))
+                    PRIMAL_LOG_STREAM(Info, "Render") << "[Deferred.WorldLights] slot=" << cbIdx
+                        << " table=" << frame.table << " bytes=" << frame.table_bytes
+                        << " set=" << descriptor_sets_[cbIdx] << " pipeline=" << pipeline_;
+
+            }
 
             // 探针参数上传（origin/spacing/counts；句柄无效时 counts=0）
             if (probe_param_cb_[cbIdx] != handles::INVALID_RESOURCE) {

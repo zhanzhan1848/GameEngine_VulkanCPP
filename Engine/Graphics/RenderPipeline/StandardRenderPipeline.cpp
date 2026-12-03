@@ -223,9 +223,16 @@ static void FillSCLightList(lumen::SurfaceCacheFrameData& fd, const RenderScene*
 //     移除前必须先追踪它在 SC hit/miss/fallback 各分支的消费）。
 static void FillSurfaceCacheSunLight(lumen::SurfaceCacheFrameData& fd,
                                      const RenderPipelineSettings& settings,
-                                     const RenderScene* scene) {
-    fd.light_count = 1;
+                                     const RenderScene* scene, bool explicitWorld,
+                                     const WorldLightBinding& worldLights) {
     fd.light_direction = rhi::math::Normalize(settings.lighting.light_direction);
+    fd.world_lights = worldLights;
+    if (explicitWorld) {
+        fd.light_count = 0;
+        fd.light_color = {};
+        return;
+    }
+    fd.light_count = 1;
     fd.light_color = {settings.lighting.light_color.x,
                       settings.lighting.light_color.y,
                       settings.lighting.light_color.z};
@@ -233,8 +240,12 @@ static void FillSurfaceCacheSunLight(lumen::SurfaceCacheFrameData& fd,
 }
 
 static void FillDDGISunLight(lumen::DDGICameraData& camData,
-                             const RenderPipelineSettings& settings) {
+                             const RenderPipelineSettings& settings, bool explicitWorld) {
     camData.light_direction = rhi::math::Normalize(settings.lighting.light_direction);
+    if (explicitWorld) {
+        camData.light_color = {};
+        return;
+    }
     camData.light_color = {settings.lighting.ddgi_light_color.x,
                            settings.lighting.ddgi_light_color.y,
                            settings.lighting.ddgi_light_color.z};
@@ -1877,7 +1888,15 @@ void StandardRenderPipeline::InitializeSubsystems() {
     }
 
     deferred_module_ = std::make_unique<DeferredLightingModule>();
-    deferred_module_->Initialize(device_, deferred_vs_, deferred_ps_, render_width_, render_height_);
+    if (world_lights_enabled_) {
+        auto bytes = SelfLoadShaderSource("Forward/DeferredLighting_world", device_->GetPlatform(), ShaderStage::Pixel, "");
+        if (!bytes.empty())
+            world_light_shader_ = device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Pixel, "main");
+        if (world_light_shader_ == handles::INVALID_SHADER)
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] missing deferred world-light shader";
+    }
+    deferred_module_->Initialize(device_, deferred_vs_, world_lights_enabled_ ? world_light_shader_ : deferred_ps_,
+                                 render_width_, render_height_, world_lights_enabled_);
     // T4.6.5 part 37: forward cached IBL handles (if SetIBLResources was
     // called before SetLumenConfig).
     deferred_module_->SetIBLResources(ibl_irradiance_, ibl_prefilter_, ibl_brdf_lut_);
@@ -2093,6 +2112,10 @@ void StandardRenderPipeline::ShutdownSubsystems() {
         slot = {};
     }
     world_light_records_.clear();
+    if (world_light_shader_ != handles::INVALID_SHADER) {
+        device_->DestroyShader(world_light_shader_);
+        world_light_shader_ = handles::INVALID_SHADER;
+    }
     // GPUMesher shutdown before device goes away.
     pcg::GPUMesher::Get().Shutdown();
 
@@ -2737,7 +2760,7 @@ void StandardRenderPipeline::InitializeLumenPasses() {
     // Surface Cache
     if (settings_.quality.enable_surface_cache) {
         surface_cache_pass_ = std::make_unique<lumen::SurfaceCachePass>();
-        if (!surface_cache_pass_->Initialize(device_, config)) {
+        if (!surface_cache_pass_->Initialize(device_, config, world_lights_enabled_)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[Lumen] Surface Cache init failed" << std::endl;
             surface_cache_pass_.reset();
         } else if (has_offline_sdf_) {
@@ -4374,6 +4397,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         deferredIn.shadow_matrix2 = shadowOut.shadow_matrix[2];   // P4.2
         deferredIn.shadow_matrix3 = shadowOut.shadow_matrix[3];   // P4.2
         deferredIn.current_buffer_index = cbIdx;
+        deferredIn.world_lights = worldLights;
         deferredIn.shadow_visibility_rg = shadowOut.shadow_visibility_rg;
         deferredIn.shadow_visibility_tex = shadowOut.shadow_visibility_tex;
         // VSM: blurred moments + mode flag (shader falls back to the R8
@@ -4627,7 +4651,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         frameData.frame_index = static_cast<u32>(frameCount_);
         // T3.2/T3.2+: 方向与颜色来自单一太阳合同（真实太阳 light_color 进
         // SC 备用色；灯表经 FillSCLightList × SC_DIRECT_SCALE）。
-        FillSurfaceCacheSunLight(frameData, settings_, current_scene_);
+        FillSurfaceCacheSunLight(frameData, settings_, current_scene_, world_lights_enabled_, worldLights);
 
         // GBuffer-gather capture: real rendered surfaces → card atlas.
         frameData.inv_view_projection = Inverse(proj_matrix_ * view_matrix_);
@@ -4750,7 +4774,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         camData.proj_matrix = proj_matrix_;
         camData.prev_view_matrix = prev_view_matrix_;   // A10: true previous-frame VP
         camData.prev_proj_matrix = prev_proj_matrix_;
-        FillDDGISunLight(camData, settings_);
+        FillDDGISunLight(camData, settings_, world_lights_enabled_);
         camData.frame_index = static_cast<u32>(frameCount_);
         camData.gi_frame_index = giFrame;
         camData.gi_content_ready = gi_content_ready_frame_!=0xFFFFFFFFu;
@@ -7426,6 +7450,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         deferredIn.shadow_matrix2 = shadowOut.shadow_matrix[2];   // P4.2
         deferredIn.shadow_matrix3 = shadowOut.shadow_matrix[3];   // P4.2
         deferredIn.current_buffer_index = cbIdx;
+        deferredIn.world_lights = worldLights;
         deferredIn.shadow_visibility_rg = shadowOut.shadow_visibility_rg;
         deferredIn.shadow_visibility_tex = shadowOut.shadow_visibility_tex;
         // VSM: blurred moments + mode flag (shader falls back to the R8
@@ -7625,7 +7650,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             // 备用 SC 阳光写成 ddgi_light_color（比主路径 light_color 高
             // 1.5×），是两条 RenderGraph 站点漂移的实锤。现在两个站点都走
             // FillSurfaceCacheSunLight。
-            FillSurfaceCacheSunLight(frameData, settings_, current_scene_);
+            FillSurfaceCacheSunLight(frameData, settings_, current_scene_, world_lights_enabled_, worldLights);
             frameData.inv_view_projection = Inverse(proj_matrix_ * view_matrix_);
             frameData.render_width  = render_width_;
             frameData.render_height = render_height_;
@@ -7738,7 +7763,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             camData.proj_matrix = proj_matrix_;
             camData.prev_view_matrix = prev_view_matrix_;   // A10: true previous-frame VP
             camData.prev_proj_matrix = prev_proj_matrix_;
-            FillDDGISunLight(camData, settings_);
+            FillDDGISunLight(camData, settings_, world_lights_enabled_);
             camData.frame_index = static_cast<u32>(frameCount_);
             camData.gi_frame_index = giFrameT;
             camData.gi_content_ready = gi_content_ready_frame_!=0xFFFFFFFFu;
@@ -8972,6 +8997,9 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             AccessFlag::ShaderWrite, AccessFlag::ShaderRead);
 
         graph.Compile();
+        if (world_lights_enabled_)
+            cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::FragmentShader | PipelineStage::ComputeShader,
+                               AccessFlag::HostWrite, AccessFlag::ShaderRead);
         graph.Execute(cmd);
         ReportGraphPassTimes(graph);
         stats_.passExecutionTimes = graph.GetPassExecutionTimes();
@@ -9221,6 +9249,9 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
         return;
     }
 
+    if (world_lights_enabled_)
+        cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::FragmentShader | PipelineStage::ComputeShader,
+                           AccessFlag::HostWrite, AccessFlag::ShaderRead);
     renderGraph_->Execute(cmd);
 
     auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();

@@ -24,6 +24,15 @@
 #extension GL_EXT_samplerless_texture_functions : enable
 #extension GL_GOOGLE_include_directive : require
 
+#ifdef PRIMAL_WORLD_LIGHTS
+#define WORLD_TABLE_BINDING 17
+#define GI_LIGHT_TLAS_BINDING 18
+#define GI_LIGHT_BLAS_BINDING 19
+#define GI_LIGHT_TRIANGLE_BINDING 20
+#define GI_LIGHT_INSTANCE_BINDING 21
+#include "WorldLights.glsl"
+#endif
+
 #include "SurfaceCacheData.glsl"
 // Phase 1b: DDGI 评基单源（cos-lobe 因子只存在于 EvalLib——原 gatherProbeSH
 // 内联展开的交叉引用警告随之撤销）。
@@ -502,6 +511,13 @@ void surface_cache_light_eval()
 
     // Inline per-texel lighting (replaces separate LightCull pass)
     vec3 direct_light = vec3(0.0);
+#ifdef PRIMAL_WORLD_LIGHTS
+    for (uint i = 0u; i < worldLightCount(); ++i) {
+        vec3 towardLight, incoming;
+        if (worldLightSample(i, world_pos, normal, towardLight, incoming))
+            direct_light += incoming * max(dot(normal, towardLight), 0.0);
+    }
+#else
     uint lightCount = min(flp.params.light_count, 256u);
 
     // T3.3: directional visibility from the shadow pass (atlas-space index).
@@ -535,6 +551,8 @@ void surface_cache_light_eval()
         float backTerm = max(-signedNdotL, 0.0) * backTransmittance;
         direct_light += lights.data[li].color.xyz * (frontTerm + backTerm) * attenuation;
     }
+
+#endif
 
     // Phase 3 (Lumen hierarchy): incoming INDIRECT light gathered from the
     // DDGI probes. This is what keeps shadowed texels (arcade interiors,

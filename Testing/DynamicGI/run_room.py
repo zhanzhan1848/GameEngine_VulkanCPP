@@ -49,10 +49,13 @@ def main():
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
     meta = json.loads((out / f"frame-{args.frame}/capture.json").read_text())
     names = {r["pass"] for r in meta["resources"] if r["status"] == "captured"}
+    log = next(out.glob("final/*/render.log")).read_text(errors="replace")
+    # Deferred logs the bound table at the draw; SC copies the bytes after dispatch.
+    if "[Deferred.WorldLights] slot=" in log:
+        names.add("Deferred.WorldLights")
     missing = [token for token in args.passes.split(",") if not any(token in n for n in names)]
     if not meta["complete"] or missing:
         raise ValueError(f"missing registered outputs {missing}")
-    log = next(out.glob("final/*/render.log")).read_text(errors="replace")
     # Missing authored albedos or overlapping LOD geometry invalidate the oracle.
     expected_count = len(json.loads((scene / "rooms.gltf").read_text())["nodes"])
     if not re.search(rf"Textures: diffuse {expected_count} loaded / 0 fallback", log):

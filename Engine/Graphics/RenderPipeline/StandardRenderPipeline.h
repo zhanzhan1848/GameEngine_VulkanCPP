@@ -621,6 +621,7 @@ private:
     void CaptureWorldLights(const RenderScene& scene);
     WorldLightBinding UploadWorldLights(u32 slot, bool synchronous);
     bool world_lights_enabled_ = false;
+    rhi::ShaderHandle world_light_shader_{rhi::handles::INVALID_SHADER};
     std::vector<WorldLightRecord> world_light_records_;
     struct WorldLightSlot {
         rhi::ResourceHandle table{rhi::handles::INVALID_RESOURCE};

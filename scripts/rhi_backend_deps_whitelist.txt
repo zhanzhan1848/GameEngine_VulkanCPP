@@ -121,7 +121,6 @@ EngineTest/UnitTests/RHI/Core/TestVulkanEnvironmentVisibility.cpp|后端专属�
 EngineTest/UnitTests/RHI/Core/TestVulkanFormatParity.cpp|后端专属测试|后端专属测试二进制/诊断 include（仅对应后端配置编译，测试目标自身即后端消费者）|2026-11-03
 EngineTest/UnitTests/RHI/Core/TestVulkanForwardPBR_Lite.cpp|后端专属测试|后端专属测试二进制/诊断 include（仅对应后端配置编译，测试目标自身即后端消费者）|2026-11-03
 EngineTest/UnitTests/RHI/Core/TestVulkanForwardRendererIntegration.cpp|后端专属测试|后端专属测试二进制/诊断 include（仅对应后端配置编译，测试目标自身即后端消费者）|2026-11-03
-EngineTest/UnitTests/RHI/Core/TestVulkanGeometryBoxContainment.cpp|后端专属测试|后端专属测试二进制/诊断 include（仅对应后端配置编译，测试目标自身即后端消费者）|2026-11-03
 EngineTest/UnitTests/RHI/Core/TestVulkanIBLPrecomputer.cpp|后端专属测试|后端专属测试二进制/诊断 include（仅对应后端配置编译，测试目标自身即后端消费者）|2026-11-03
 EngineTest/UnitTests/RHI/Core/TestVulkanIBL_BRDFLUT.cpp|后端专属测试|后端专属测试二进制/诊断 include（仅对应后端配置编译，测试目标自身即后端消费者）|2026-11-03
 EngineTest/UnitTests/RHI/Core/TestVulkanIBL_Equirect.cpp|后端专属测试|后端专属测试二进制/诊断 include（仅对应后端配置编译，测试目标自身即后端消费者）|2026-11-03

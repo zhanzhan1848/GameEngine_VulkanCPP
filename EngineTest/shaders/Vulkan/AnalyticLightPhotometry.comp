@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define GI_LIGHT_TLAS_BINDING 2
+#define GI_LIGHT_BLAS_BINDING 3
+#define GI_LIGHT_TRIANGLE_BINDING 4
+#define GI_LIGHT_INSTANCE_BINDING 5
+#define WORLD_TABLE_BINDING 6
+#include "WorldLights.glsl"
+
+layout(local_size_x=8) in;
+struct Receiver { vec4 position; vec4 normal; };
+layout(std430, binding=0) readonly buffer Receivers { Receiver receivers[]; };
+layout(std430, binding=1) writeonly buffer Results { vec4 results[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= receivers.length()) return;
+    vec3 E = vec3(0);
+    uint count = worldLightCount();
+    Receiver r = receivers[i];
+    for (uint j = 0; j < count; ++j) {
+        vec3 L, incident;
+        if (worldLightSample(j, r.position.xyz, r.normal.xyz, L, incident))
+            E += incident * max(dot(r.normal.xyz, L), 0.0);
+    }
+    results[i] = vec4(E, count);
+}

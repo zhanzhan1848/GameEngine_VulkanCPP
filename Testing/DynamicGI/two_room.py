@@ -94,8 +94,11 @@ def reference(boxes, samples, lights_on):
 def texture(path, rgb):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
-    rows = (b"\0" + bytes(rgb) * 2) * 2
+    # Match the production material array's canonical resolution. Unsupported
+    # sizes resolve to its white default layer, even after a successful PNG load.
+    size = 1024
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    rows = (b"\0" + bytes(rgb) * size) * size
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
                      + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
