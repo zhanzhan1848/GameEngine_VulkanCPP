@@ -688,6 +688,7 @@ FluidExtrasReport FluidExtrasComputeSession::DispatchCoupledSphereStep(
                                    previousState.spherePositionMeters[2],0};
     params.contactImpulse={contactImpulseNewtonSeconds[0],contactImpulseNewtonSeconds[1],
                            contactImpulseNewtonSeconds[2],0};
+    // counts.y is the runtime-zero XOR mask used by WGSL's binary32 round trip.
     params.counts={static_cast<std::uint32_t>(gpuSolvedWater.size()),0,0,0};
     std::array<float,20> outputState{};
     std::vector<primal::fluid::Particle> output;
