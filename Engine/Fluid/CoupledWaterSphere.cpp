@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <numbers>
 
@@ -33,6 +34,48 @@ float dot(const Vec3& a, const Vec3& b) {
 }
 
 float lengthSquared(const Vec3& value) { return dot(value, value); }
+
+std::size_t water_surface_sector(float dx, float dz) {
+    constexpr float tan30 = 0.57735026919f;
+    constexpr float tan60 = 1.73205080757f;
+    if (dz == 0.0f) return dx < 0.0f ? 6u : 0u;
+    if (dx == 0.0f) return dz > 0.0f ? 3u : 9u;
+    const float ax = std::abs(dx), az = std::abs(dz);
+    if (dx > 0.0f && dz > 0.0f)
+        return az < ax * tan30 ? 0u : az < ax * tan60 ? 1u : 2u;
+    if (dx < 0.0f && dz > 0.0f)
+        return ax < az * tan30 ? 3u : ax < az * tan60 ? 4u : 5u;
+    if (dx < 0.0f && dz < 0.0f)
+        return az < ax * tan30 ? 6u : az < ax * tan60 ? 7u : 8u;
+    return ax < az * tan30 ? 9u : ax < az * tan60 ? 10u : 11u;
+}
+
+float one_minus_exp_neg(float x) {
+    if (x >= 0.0f && x <= 0.125f)
+        return x * (1.0f + x * (-0.5f + x * (1.0f/6.0f + x * (-1.0f/24.0f +
+            x * (1.0f/120.0f - x * (1.0f/720.0f))))));
+    return -std::expm1(-x);
+}
+
+float quantize_coupling_impulse(float impulse) {
+    constexpr float scale = 65536.0f;
+    const float scaled = impulse * scale;
+    const float rounded = scaled >= 0.0f ? std::floor(scaled + 0.5f) : -std::floor(-scaled + 0.5f);
+    return rounded * (1.0f / scale);
+}
+
+float quantize_coupling_delta_velocity(float deltaVelocity) {
+    constexpr float scale = 262144.0f;
+    const float scaled = deltaVelocity * scale;
+    const float rounded = scaled >= 0.0f ? std::floor(scaled + 0.5f) : -std::floor(-scaled + 0.5f);
+    return rounded * (1.0f / scale);
+}
+
+std::uint32_t coupling_distance_key(float distanceSquared) {
+    const float scaled = distanceSquared * 1048576.0f;
+    const auto base = static_cast<std::uint32_t>(scaled);
+    return base + (scaled - float(base) >= 0.5f ? 1u : 0u);
+}
 
 } // namespace
 
@@ -174,10 +217,7 @@ bool CoupledWaterSphere::SampleWaterSurface(float x, float z, float& surfaceYMet
         // displaces and splashes it. Keep the upper bound to reject detached
         // spray, but never reject a valid lower column by its initial height.
         if (height > initialWaterSurfaceYMeters_ + 0.20f) continue;
-        float angle = std::atan2(dz, dx);
-        if (angle < 0.0f) angle += 2.0f * kPi;
-        const std::size_t sector = std::min(sectors - 1,
-            static_cast<std::size_t>(angle * (float(sectors) / (2.0f * kPi))));
+        const std::size_t sector = water_surface_sector(dx, dz);
         sectorHeights[sector] = std::max(sectorHeights[sector], height);
     }
     std::vector<float> validSectors;
@@ -197,26 +237,28 @@ Vec3 CoupledWaterSphere::ApplyWaterReactionImpulse(const Vec3& bodyImpulseNewton
     if (particles.empty() || lengthSquared(bodyImpulseNewtonSeconds) <= 1.0e-16f)
         return appliedWaterImpulse;
 
-    std::vector<std::pair<float, std::size_t>> nearby;
+    std::vector<std::pair<std::uint32_t, std::size_t>> nearby;
     const float reach = state_.sphereRadiusMeters + 2.5f * config_.particleSpacingMeters;
     const float reachSquared = reach * reach;
+    const std::uint32_t reachKey = coupling_distance_key(reachSquared);
     for (std::size_t index = 0; index < particles.size(); ++index) {
         const Vec3 offset = subtract(particles[index].position, state_.spherePositionMeters);
         const float distanceSquared = lengthSquared(offset);
-        if (distanceSquared > reachSquared || particles[index].position[1] > state_.localWaterSurfaceYMeters +
+        const std::uint32_t distanceKey = coupling_distance_key(distanceSquared);
+        if (distanceKey > reachKey || particles[index].position[1] > state_.localWaterSurfaceYMeters +
                                                                       config_.liquid.particleRadiusMeters) continue;
-        nearby.emplace_back(distanceSquared, index);
+        nearby.emplace_back(distanceKey, index);
     }
     if (nearby.empty()) return appliedWaterImpulse;
     const std::size_t maxParticipants = 64;
-    if (nearby.size() > maxParticipants) {
-        std::partial_sort(nearby.begin(), nearby.begin() + maxParticipants, nearby.end());
-        nearby.resize(maxParticipants);
-    }
+    const std::size_t participantCount = std::min(maxParticipants, nearby.size());
+    std::partial_sort(nearby.begin(), nearby.begin() + participantCount, nearby.end());
+    nearby.resize(participantCount);
     float weightSum = 0.0f;
     std::vector<float> weights;
     weights.reserve(nearby.size());
-    for (const auto& [distanceSquared, index] : nearby) {
+    for (const auto& [distanceKey, index] : nearby) {
+        const float distanceSquared = float(distanceKey) * (1.0f / 1048576.0f);
         const float weight = particles[index].massKg * std::max(0.02f, 1.0f -
             std::sqrt(distanceSquared) / reach);
         weights.push_back(weight);
@@ -225,8 +267,14 @@ Vec3 CoupledWaterSphere::ApplyWaterReactionImpulse(const Vec3& bodyImpulseNewton
     if (weightSum <= 1.0e-8f) return appliedWaterImpulse;
     for (std::size_t i = 0; i < nearby.size(); ++i) {
         const Vec3 particleImpulse = multiply(bodyImpulseNewtonSeconds, -weights[i] / weightSum);
-        if (liquid_.ApplyParticleImpulse(nearby[i].second, particleImpulse))
-            appliedWaterImpulse = add(appliedWaterImpulse, particleImpulse);
+        const std::size_t particleIndex = nearby[i].second;
+        Particle updated = particles[particleIndex];
+        Vec3 deltaVelocity = multiply(particleImpulse, 1.0f / updated.massKg);
+        for (float& component : deltaVelocity)
+            component = quantize_coupling_delta_velocity(component);
+        updated.velocity = add(updated.velocity, deltaVelocity);
+        if (liquid_.SetParticleState(particleIndex, updated))
+            appliedWaterImpulse = add(appliedWaterImpulse, multiply(deltaVelocity, updated.massKg));
     }
     return appliedWaterImpulse;
 }
@@ -288,16 +336,24 @@ bool CoupledWaterSphere::Step(std::string& error) {
     if (velocityWeight > 1.0e-8f) waterVelocity = multiply(waterVelocity, 1.0f / velocityWeight);
 
     const float submergedDrag = hasLocalFreeSurface
-        ? -std::expm1(-config_.sphereDragPerSecond * dt * displaced.submergedFraction) : 0.0f;
+        ? one_minus_exp_neg(config_.sphereDragPerSecond * dt * displaced.submergedFraction) : 0.0f;
     const Vec3 dragImpulse = multiply(subtract(waterVelocity, velocity), state_.sphereMassKg * submergedDrag);
     const Vec3 hydroImpulse{0.0f, displaced.upwardImpulseNewtonSeconds, 0.0f};
-    const Vec3 desiredFluidCouplingImpulse = add(hydroImpulse, dragImpulse);
+    Vec3 desiredFluidCouplingImpulse = add(hydroImpulse, dragImpulse);
+    for (float& component : desiredFluidCouplingImpulse)
+        component = quantize_coupling_impulse(component);
     const Vec3 appliedWaterImpulse = ApplyWaterReactionImpulse(desiredFluidCouplingImpulse);
     const Vec3 appliedBodyCouplingImpulse = multiply(appliedWaterImpulse, -1.0f);
-    const Vec3 totalBodyImpulse = add(contactImpulse, appliedBodyCouplingImpulse);
+    Vec3 totalBodyImpulse = add(contactImpulse, appliedBodyCouplingImpulse);
     state_.spherePositionMeters = position;
     state_.sphereVelocityMetersPerSecond = add(velocity,
         multiply(totalBodyImpulse, 1.0f / state_.sphereMassKg));
+    // Snap the final body velocity to the same 2^-18 m/s grid as water delta-V.
+    // The maximum speed change is half a grid cell (1.91 micrometres/second).
+    for (float& component : state_.sphereVelocityMetersPerSecond)
+        component = quantize_coupling_delta_velocity(component);
+    totalBodyImpulse = multiply(subtract(state_.sphereVelocityMetersPerSecond, velocity),
+                                state_.sphereMassKg);
     state_.sphereFloorClearanceMeters = position[1] - state_.sphereRadiusMeters;
     if (hasLocalFreeSurface) state_.localWaterSurfaceYMeters = waterSurface;
     state_.submergedFraction = displaced.submergedFraction;

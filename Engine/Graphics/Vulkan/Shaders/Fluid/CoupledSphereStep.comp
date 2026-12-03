@@ -1,0 +1,72 @@
+#version 450
+layout(local_size_x=1,local_size_y=1,local_size_z=1) in;
+struct Particle { float px,py,pz,vx,vy,vz,massKg; };
+layout(set=0,binding=0,std430) readonly buffer InputParticles { Particle inputParticles[]; };
+layout(set=0,binding=1,std430) buffer OutputParticles { Particle outputParticles[]; };
+layout(set=0,binding=2,std430) readonly buffer ParameterBuffer {
+    vec4 metadata0; vec4 metadata1; vec4 metadata2; vec4 spherePosition; vec4 sphereVelocity;
+    vec4 previousSpherePosition; vec4 contactImpulse; uvec4 counts;
+} params;
+layout(set=0,binding=3,std430) buffer StateBuffer { float state[]; };
+const float PI=3.14159265359;
+float oneMinusExpNeg(float x){return x<=0.125?x*(1.0+x*(-0.5+x*(1.0/6.0+x*(-1.0/24.0+x*(1.0/120.0-x*(1.0/720.0)))))):1.0-exp(-x);}
+float quantizeCouplingImpulse(float value){float scaled=value*65536.0;float rounded=scaled>=0.0?floor(scaled+0.5):-floor(-scaled+0.5);return rounded*(1.0/65536.0);}
+float quantizeCouplingDeltaVelocity(float value){float scaled=value*262144.0;float rounded=scaled>=0.0?floor(scaled+0.5):-floor(-scaled+0.5);return rounded*(1.0/262144.0);}
+uint waterSurfaceSector(float dx,float dz){const float tan30=0.57735026919,tan60=1.73205080757;
+    if(dz==0.0)return dx<0.0?6u:0u;if(dx==0.0)return dz>0.0?3u:9u;float ax=abs(dx),az=abs(dz);
+    if(dx>0.0&&dz>0.0)return az<ax*tan30?0u:(az<ax*tan60?1u:2u);
+    if(dx<0.0&&dz>0.0)return ax<az*tan30?3u:(ax<az*tan60?4u:5u);
+    if(dx<0.0&&dz<0.0)return az<ax*tan30?6u:(az<ax*tan60?7u:8u);return ax<az*tan30?9u:(ax<az*tan60?10u:11u);}
+uint couplingDistanceKey(float distanceSquared){float scaled=distanceSquared*1048576.0;uint base=uint(scaled);return base+(scaled-float(base)>=0.5?1u:0u);}
+void main() {
+    uint count=params.counts.x;
+    vec3 center=params.spherePosition.xyz, velocity=params.sphereVelocity.xyz;
+    float radius=params.metadata2.y, mass=params.metadata2.z, spacing=params.metadata0.y;
+    float particleRadius=params.metadata0.z, initialSurface=params.metadata0.x;
+    float dt=params.metadata1.x, density=params.metadata1.y;
+    vec3 gravity=vec3(params.metadata1.z,params.metadata1.w,params.metadata2.x);
+    float sectorHeights[12]; for(uint i=0u;i<12u;++i)sectorHeights[i]=-3.402823466e+38;
+    float inner=radius+0.5*spacing,outer=2.5*radius+spacing;
+    for(uint i=0u;i<count;++i){Particle p=inputParticles[i];vec2 d=vec2(p.px-center.x,p.pz-center.z);float d2=dot(d,d);
+        if(d2<inner*inner||d2>outer*outer||p.py>initialSurface+0.20)continue;
+        uint sector=waterSurfaceSector(d.x,d.y);
+        sectorHeights[sector]=max(sectorHeights[sector],p.py);}
+    float valid[12];uint validCount=0u;
+    for(uint i=0u;i<12u;++i)if(sectorHeights[i]>-3.0e+38)valid[validCount++]=sectorHeights[i]+particleRadius;
+    for(uint i=1u;i<validCount;++i){float item=valid[i];uint j=i;while(j>0u&&valid[j-1u]>item){valid[j]=valid[j-1u];--j;}valid[j]=item;}
+    float surface=params.metadata2.w;bool hasSurface=validCount>=4u;
+    if(hasSurface)surface=clamp(valid[validCount/2u],particleRadius,initialSurface+0.20);
+    vec3 waterVelocity=vec3(0.0);float velocityWeight=0.0;float velocityReach=radius+2.0*spacing,velocityReach2=velocityReach*velocityReach;
+    for(uint i=0u;i<count;++i){Particle p=inputParticles[i];vec3 d=vec3(p.px,p.py,p.pz)-center;float d2=dot(d,d);if(d2>velocityReach2)continue;
+        float w=p.massKg*exp(-d2/(0.5*velocityReach2));waterVelocity+=vec3(p.vx,p.vy,p.vz)*w;velocityWeight+=w;}
+    if(velocityWeight>1.0e-8)waterVelocity*=1.0/velocityWeight;
+    float submerged=0.0;if(hasSurface){float cap=clamp(surface-(center.y-radius),0.0,2.0*radius);float volume=(4.0/3.0)*PI*radius*radius*radius;submerged=PI*cap*cap*(radius-cap/3.0)/volume;}
+    float volume=(4.0/3.0)*PI*radius*radius*radius;
+    float upward=hasSurface?density*volume*submerged*length(gravity)*dt:0.0;
+    float drag=hasSurface?oneMinusExpNeg(params.metadata0.w*dt*submerged):0.0;
+    vec3 bodyImpulse=vec3(0.0,upward,0.0)+(waterVelocity-velocity)*(mass*drag);
+    bodyImpulse=vec3(quantizeCouplingImpulse(bodyImpulse.x),quantizeCouplingImpulse(bodyImpulse.y),quantizeCouplingImpulse(bodyImpulse.z));
+    float reach=radius+2.5*spacing,reach2=reach*reach;vec3 reactionCenter=params.previousSpherePosition.xyz;
+    float previousSurface=params.metadata2.w;uint reachKey=couplingDistanceKey(reach2);uint bestDistanceKey[64];uint bestIndex[64];
+    for(uint i=0u;i<64u;++i){bestDistanceKey[i]=0xffffffffu;bestIndex[i]=0xffffffffu;}
+    for(uint i=0u;i<count;++i){Particle p=inputParticles[i];vec3 d=vec3(p.px,p.py,p.pz)-reactionCenter;float d2=dot(d,d);
+        uint distanceKey=couplingDistanceKey(d2);if(distanceKey>reachKey||p.py>previousSurface+particleRadius)continue;uint insertion=64u;
+        for(uint j=0u;j<64u;++j)if(distanceKey<bestDistanceKey[j]||(distanceKey==bestDistanceKey[j]&&i<bestIndex[j])){insertion=j;break;}
+        if(insertion<64u){for(uint j=63u;j>insertion;--j){bestDistanceKey[j]=bestDistanceKey[j-1u];bestIndex[j]=bestIndex[j-1u];}bestDistanceKey[insertion]=distanceKey;bestIndex[insertion]=i;}}
+    float weights[64];float weightSum=0.0;uint participants=0u;
+    for(uint i=0u;i<64u&&bestIndex[i]!=0xffffffffu;++i){float distanceSquared=float(bestDistanceKey[i])*(1.0/1048576.0);float w=inputParticles[bestIndex[i]].massKg*max(0.02,1.0-sqrt(distanceSquared)/reach);weights[i]=w;weightSum+=w;participants=i+1u;}
+    if(participants==0u||weightSum<=1.0e-8)bodyImpulse=vec3(0.0);
+    for(uint i=0u;i<count;++i)outputParticles[i]=inputParticles[i];vec3 reaction=vec3(0.0);
+    if(weightSum>1.0e-8)for(uint i=0u;i<participants;++i){uint index=bestIndex[i];float impulseScale=-weights[i]/weightSum;vec3 impulse=bodyImpulse*impulseScale;Particle p=outputParticles[index];
+        vec3 deltaVelocity=impulse*(1.0/p.massKg);deltaVelocity=vec3(quantizeCouplingDeltaVelocity(deltaVelocity.x),quantizeCouplingDeltaVelocity(deltaVelocity.y),quantizeCouplingDeltaVelocity(deltaVelocity.z));
+        p.vx+=deltaVelocity.x;p.vy+=deltaVelocity.y;p.vz+=deltaVelocity.z;outputParticles[index]=p;reaction+=deltaVelocity*p.massKg;}
+    vec3 totalBodyImpulse=params.contactImpulse.xyz+(-1.0*reaction);
+    vec3 bodyVelocity=velocity+totalBodyImpulse*(1.0/mass);
+    bodyVelocity=vec3(quantizeCouplingDeltaVelocity(bodyVelocity.x),quantizeCouplingDeltaVelocity(bodyVelocity.y),quantizeCouplingDeltaVelocity(bodyVelocity.z));
+    totalBodyImpulse=(bodyVelocity-velocity)*mass;
+    state[0]=center.x;state[1]=center.y;state[2]=center.z;state[3]=bodyVelocity.x;state[4]=bodyVelocity.y;state[5]=bodyVelocity.z;
+    state[6]=totalBodyImpulse.x*(1.0/dt);state[7]=totalBodyImpulse.y*(1.0/dt);state[8]=totalBodyImpulse.z*(1.0/dt);
+    vec3 totalWaterReaction=reaction-params.contactImpulse.xyz;
+    state[9]=totalWaterReaction.x;state[10]=totalWaterReaction.y;state[11]=totalWaterReaction.z;state[12]=radius;state[13]=mass;
+    state[14]=center.y-radius;state[15]=surface;state[16]=submerged;state[17]=0.0;state[18]=0.0;state[19]=0.0;
+}

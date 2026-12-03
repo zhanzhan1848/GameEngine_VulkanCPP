@@ -6,6 +6,9 @@
 #include <string>
 #include <vector>
 
+namespace primal::graphics::rhi { class RHIDeviceBase; }
+namespace primal::graphics::fluid { class FluidComputeSession; class FluidExtrasComputeSession; }
+
 namespace primal::fluid {
 
 struct CoupledWaterSphereConfig {
@@ -42,6 +45,10 @@ public:
     bool Configure(const CoupledWaterSphereConfig& config, std::string& error);
     bool Advance(double elapsedSeconds, std::string& error);
     bool AdvanceFixedStep(std::string& error);
+    bool AdvanceFixedStepGpu(graphics::rhi::RHIDeviceBase& device,
+                             graphics::fluid::FluidComputeSession& liquidCompute,
+                             graphics::fluid::FluidExtrasComputeSession& extrasCompute,
+                             std::string& error);
     bool ApplySphereImpulse(const Vec3& impulseNewtonSeconds);
     void Reset();
 
