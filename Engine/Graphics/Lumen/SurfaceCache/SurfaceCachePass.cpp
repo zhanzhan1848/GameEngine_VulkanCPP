@@ -537,7 +537,9 @@ bool SurfaceCachePass::AttachBoundarySamples(const char* path)
 
 uint32_t SurfaceCachePass::ResolveStaticSlot(uint64_t geometry_digest, uint64_t layout_digest, uint64_t material_digest) const
 {
-    if (!StaticPagesEnabled() || atlas_init_pipeline_ == handles::INVALID_PIPELINE ||
+    // Existing baked pages store base color, without a metallic plane. World
+    // lighting needs diffuse reflectance, reconstructed by the owner raster.
+    if (world_lights_ || !StaticPagesEnabled() || atlas_init_pipeline_ == handles::INVALID_PIPELINE ||
         page_clear_pipeline_ == handles::INVALID_PIPELINE ||
         static_composite_pipeline_ == handles::INVALID_PIPELINE ||
         static_composite_set_ == handles::INVALID_DESCRIPTOR_SET)
@@ -2683,7 +2685,8 @@ void SurfaceCachePass::AddCardCapturePasses(
                     /*geometry_rt0=*/geometry_audit_enabled_ ? geometry_witness_[0] : handles::INVALID_RESOURCE,
                     /*geometry_rt1=*/geometry_audit_enabled_ ? geometry_witness_[1] : handles::INVALID_RESOURCE,
                     /*geometry_rt2=*/geometry_audit_enabled_ ? geometry_witness_[2] : handles::INVALID_RESOURCE,
-                    /*geometry_rt3=*/geometry_audit_enabled_ ? geometry_witness_[3] : handles::INVALID_RESOURCE);
+                    /*geometry_rt3=*/geometry_audit_enabled_ ? geometry_witness_[3] : handles::INVALID_RESOURCE,
+                    /*diffuse_reflectance=*/world_lights_);
                 if (!captureOk && (source_writer_audit_requested_ || geometry_audit_requested_)) {
                     source_writer_audit_failed_ = true;
                     source_writer_audit_enabled_ = false;
@@ -4603,6 +4606,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         << ",\"offline_signed\":" << (sc_offline_sdf_signed_ ? "true" : "false") << "}\n";
                 }
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.LightEval", "lighting", lighting_atlas_[outIdx], false);
+                if (lumencompare::enabled && world_lights_)
+                    lumencompare::Output(device_, cmd, "SurfaceCache.DirectReference", "without_direct", lighting_nodirect_atlas_[outIdx], false);
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.LightEval", "albedo", albedo_atlas_, false);
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.LightEval", "normal", normal_atlas_, false);
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.LightEval", "depth", depth_atlas_, false);

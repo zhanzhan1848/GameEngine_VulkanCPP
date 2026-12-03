@@ -71,7 +71,9 @@ def irradiance(point, normal, lights_on):
     return (100 if lights_on else 0) * weight**2 * (3 - 2 * weight) * cos_incidence / r**2
 
 
-def reference(boxes, samples, lights_on):
+def reference(boxes, samples, lights_on, panel_diffuse=None):
+    if panel_diffuse is None:
+        panel_diffuse = [srgb(c) for c in COLORS["red"]]
     _, low, high, _ = next(b for b in boxes if b[0] == "red_wall")
     area = (high[0] - low[0]) * (high[1] - low[1])
     accum = dict.fromkeys(RECEIVERS, 0.0)
@@ -87,8 +89,8 @@ def reference(boxes, samples, lights_on):
             r2 = math.dist(wall, p)**2
             # cos(wall)*cos(receiver)/r²; each Lambert reflection adds rho/pi.
             accum[name] += incident * (wall[2]-p[2]) * (wall[1]-p[1]) / r2**2
-    return {name: [v * area / samples**2 * srgb(c) * srgb(188) / math.pi**2
-                   for c in COLORS["red"]] for name, v in accum.items()}
+    return {name: [v * area / samples**2 * rho * srgb(188) / math.pi**2
+                   for rho in panel_diffuse] for name, v in accum.items()}
 
 
 def texture(path, rgb):
@@ -103,7 +105,7 @@ def texture(path, rgb):
                      + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-def write_geometry(out, boxes):
+def write_geometry(out, boxes, panel_surface):
     views, accessors, meshes, nodes, data = [], [], [], [], bytearray()
 
     def accessor(rows, kind, fmt, component):
@@ -142,11 +144,25 @@ def write_geometry(out, boxes):
         meshes.append({"name": name, "primitives": [primitive]})
     materials, images, textures = [], [], []
     for index, (name, rgb) in enumerate(COLORS.items()):
-        texture(out / (name + ".png"), rgb)
-        images.append({"uri": name + ".png"})
+        panel_control = name == "red" and panel_surface != "red"
+        basename = "panel_diffuse" if panel_control else name
+        texture(out / (basename + ".png"), (255, 255, 255) if panel_control else rgb)
+        images.append({"uri": basename + ".png"})
         textures.append({"source": index})
         materials.append({"name": name, "pbrMetallicRoughness": {"baseColorTexture": {"index": index},
                           "metallicFactor": 0, "roughnessFactor": 1}})
+    if panel_surface != "red":
+        # The existing separated-map importer and the glTF packed-ORM path
+        # describe the same controls. Their texels and material factors agree.
+        metallic = int(panel_surface in ("metal", "mirror"))
+        roughness = 0 if panel_surface == "mirror" else 255
+        texture(out / "panel_metallic.png", (255*metallic,)*3)
+        texture(out / "panel_roughness.png", (roughness,)*3)
+        texture(out / "panel_orm.png", (255, roughness, 255*metallic))
+        images.append({"uri": "panel_orm.png"})
+        textures.append({"source": len(images)-1})
+        materials[0]["pbrMetallicRoughness"].update(
+            metallicFactor=1, roughnessFactor=1, metallicRoughnessTexture={"index": len(textures)-1})
     asset = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}],
              "nodes": nodes, "meshes": meshes, "materials": materials, "textures": textures,
              "images": images, "buffers": [{"uri": "rooms.bin", "byteLength": len(data)}],
@@ -158,6 +174,7 @@ def write_geometry(out, boxes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--panel-surface", choices=("red", "white", "metal", "mirror"), default="red")
     parser.add_argument("--closed", action="store_true")
     parser.add_argument("--dark", action="store_true")
     parser.add_argument("--cook", type=Path, help="path to ContentToolsCLI")
@@ -170,20 +187,22 @@ def main():
     hdr.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 32 +X 64\n"
                     + (bytes((2, 2, 0, 64)) + bytes((192, 0)) * 4) * 32)
     boxes = [b for b in BOXES if b[0] != "door" or args.closed]
-    write_geometry(out, boxes)
+    write_geometry(out, boxes, args.panel_surface)
+    panel_diffuse = ([srgb(c) for c in COLORS["red"]] if args.panel_surface == "red" else
+                     [float(args.panel_surface == "white")] * 3)
     light = () if args.dark else (7002, 2, *SOURCE, 0, 0, 1, 1, 1, 1, FLUX, 0, C_IN, C_OUT, 1)
     (out / "lights.txt").write_text("world-lights-v1\n" + (" ".join(map(str, light)) + "\n" if light else ""))
     (out / "empty-lights.txt").write_text("world-lights-v1\n")
-    coarse = reference(boxes, 48, not args.dark)
-    fine = reference(boxes, 96, not args.dark)
+    coarse = reference(boxes, 48, not args.dark, panel_diffuse)
+    fine = reference(boxes, 96, not args.dark, panel_diffuse)
     if fine["sealed"] != [0.0]*3 or any(irradiance(p, (0, 1, 0), not args.dark) for p in RECEIVERS.values()):
         raise ValueError("Control room leaks or receivers see the spotlight")
     for a, b in zip(coarse["corner"], fine["corner"]):
         if (args.closed or args.dark) and b != 0 or abs(a-b) > 0.025*abs(b):
             raise ValueError("One-bounce quadrature failed to converge")
-    if not (args.closed or args.dark) and fine["corner"][0] <= 0:
+    if any(panel_diffuse) and not (args.closed or args.dark) and fine["corner"][0] <= 0:
         raise ValueError("Open doorway failed to receive the red reflection")
-    result = {"lights_on": not args.dark, "door_closed": args.closed, "receiver_positions": RECEIVERS,
+    result = {"panel_surface": args.panel_surface, "panel_diffuse": panel_diffuse, "lights_on": not args.dark, "door_closed": args.closed, "receiver_positions": RECEIVERS,
               "red_panel_center_incident_lux": irradiance((-1.5, 1.5, 1.9), (0, 0, -1), not args.dark),
               "direct_receiver_lux": {n: 0.0 for n in RECEIVERS},
               "receiver_one_bounce_Lo_48": coarse, "receiver_one_bounce_Lo_96": fine}

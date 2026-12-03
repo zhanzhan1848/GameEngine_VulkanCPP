@@ -500,6 +500,10 @@ void main() {
         vec3 towardLight, incoming;
         if (!worldLightSample(i, worldPos, N, towardLight, incoming)) continue;
         float nl = max(dot(N, towardLight), 0.0);
+        if (shadowParams.z == 14.0) {
+            Lo += incoming * nl;
+            continue;
+        }
         vec3 halfSum = V + towardLight;
         vec3 halfVector = halfSum * inversesqrt(max(dot(halfSum, halfSum), 1e-12));
         vec3 f = FresnelSchlick(max(dot(halfVector, V), 0.0), F0);
@@ -511,6 +515,10 @@ void main() {
     }
     // World-space environment visibility is independent of the legacy sun.
     shadowVisibility = 1.0;
+    if (shadowParams.z == 14.0) {
+        outColor = vec4(Lo, 1.0);
+        return;
+    }
 #else
     vec3 Lo = (diffuse + specular) * lightColor.rgb * NdotL * shadowVisibility
             * DIRECT_INTENSITY;

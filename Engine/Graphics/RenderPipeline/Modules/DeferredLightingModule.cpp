@@ -629,6 +629,8 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                         // 是否产生过=(A) draw 层死 vs (B) SRV/采样器投递死。
                         if (std::strcmp(debug, "const") == 0) sd->shadowParams.z = 8.0f;
                         if (std::strcmp(debug, "gradient") == 0) sd->shadowParams.z = 9.0f;
+                        if (world_lights_ && std::strcmp(debug, "world_irradiance") == 0)
+                            sd->shadowParams.z = 14.0f;
                     }
                     // sun-audit P2 材质消融（z+10 编码，与 PRIMAL_LIGHTING_DEBUG
                     // 互斥，后写覆盖）：gray_albedo/flat_normal/fixed_roughness。

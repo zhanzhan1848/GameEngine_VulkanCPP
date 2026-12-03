@@ -340,7 +340,8 @@ public:
                                 rhi::ResourceHandle geometry_rt0 = rhi::handles::INVALID_RESOURCE,
                                 rhi::ResourceHandle geometry_rt1 = rhi::handles::INVALID_RESOURCE,
                                 rhi::ResourceHandle geometry_rt2 = rhi::handles::INVALID_RESOURCE,
-                                rhi::ResourceHandle geometry_rt3 = rhi::handles::INVALID_RESOURCE);
+                                rhi::ResourceHandle geometry_rt3 = rhi::handles::INVALID_RESOURCE,
+                                bool diffuse_reflectance = false);
 
     const ShadowFrameResources& GetShadowFrameResources(u32 buffer_index) const {
         return shadow_frames_[buffer_index % 3];

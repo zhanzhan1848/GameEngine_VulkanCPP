@@ -552,6 +552,24 @@ if [ -f "$src" ]; then
     rm -rf "$tmpdir"
 else echo "MISS  PostProcess/Toon.comp (skipped)"; fi
 
+# Compile the ordinary card raster and both diagnostic MRT layouts from the
+# same material evaluation. The two audit vertex and fragment interfaces match.
+for stage in vert frag; do
+    for variant in base writer geometry; do
+        defines=()
+        suffix=""
+        if [ "$variant" != base ]; then
+            suffix="_$variant"
+            defines+=(-DSC_CAPTURE_SOURCE_AUDIT_VARIANT=1)
+        fi
+        if [ "$variant" = geometry ]; then
+            defines+=(-DSC_CAPTURE_GEOMETRY_AUDIT_VARIANT=1)
+        fi
+        glslangValidator --quiet -V "${defines[@]}" "$DEST_DIR/Nanite/CardCapture.$stage" \
+            -o "$DEST_DIR/Nanite/CardCapture$suffix.$stage.spv" || SPV_FAILURES=$((SPV_FAILURES+1))
+    done
+done
+
 # VSM shadow moments fragment (entry main) — lone fragment; the vertex stage
 # reuses ShadowDepth.spv's shadow_depth_vs. Mirrors
 # EngineTest/shaders/ShadowMoments.metal (entry shadow_moments_fs).
