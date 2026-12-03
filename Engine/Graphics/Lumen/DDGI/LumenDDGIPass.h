@@ -180,7 +180,9 @@ struct DDGIRayData {
  *   - Ray data storage buffer
  */
 class LumenDDGIPass {
+    bool authored_sky_ = false;
 public:
+    void SetAuthoredSky(bool active) { authored_sky_ = active; }
     LumenDDGIPass();
     ~LumenDDGIPass();
 

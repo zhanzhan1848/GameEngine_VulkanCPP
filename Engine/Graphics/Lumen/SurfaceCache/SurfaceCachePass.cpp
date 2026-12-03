@@ -1585,6 +1585,10 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         b[15].readonly = true;
         std::vector<DescriptorSetLayoutBinding> layoutBindings(std::begin(bindings), std::end(bindings));
         if (world_lights_) {
+            layoutBindings.push_back({31, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
+            layoutBindings.push_back({32, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
+            layoutBindings.push_back({29, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});
+            layoutBindings.push_back({30, DescriptorType::Sampler, 1, ShaderStage::Compute, nullptr});
             for (u32 binding = 17; binding < 22; ++binding) {
                 DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
                 item.readonly = true;
@@ -2589,21 +2593,23 @@ void SurfaceCachePass::AddCardCapturePasses(
             // Storage (GENERAL) → color-attachment layouts.  Diagnostic
             // attachments start in ShaderResource after their blocking zero
             // upload, then remain in UnorderedAccess between frames.
-            ResourceHandle pages[8] = {
+            const bool materialSurface = world_lights_ && gpuDraw.HasWorldSurfaceMaterials();
+            ResourceHandle pages[9] = {
                 albedo_atlas_, normal_atlas_, depth_atlas_,
-                source_writer_audit_enabled_ ? source_writer_atlas_ : handles::INVALID_RESOURCE,
+                source_writer_audit_enabled_ ? source_writer_atlas_ : (materialSurface ? emissive_atlas_ : handles::INVALID_RESOURCE),
                 geometry_audit_enabled_ ? geometry_witness_[0] : handles::INVALID_RESOURCE,
                 geometry_audit_enabled_ ? geometry_witness_[1] : handles::INVALID_RESOURCE,
                 geometry_audit_enabled_ ? geometry_witness_[2] : handles::INVALID_RESOURCE,
                 geometry_audit_enabled_ ? geometry_witness_[3] : handles::INVALID_RESOURCE
             };
-            const u32 pageCount = geometry_audit_enabled_ ? 8u :
-                (source_writer_audit_enabled_ ? 4u : 3u);
+            u32 pageCount = geometry_audit_enabled_ ? 8u :
+                (source_writer_audit_enabled_ || materialSurface ? 4u : 3u);
+            if (source_writer_audit_enabled_ && materialSurface) pages[pageCount++] = emissive_atlas_;
             for (u32 page = 0; page < pageCount; ++page) {
                 const auto h = pages[page];
                 ResourceBarrier b{};
                 b.resource = h;
-                const bool diagnostic = page >= 3u;
+                const bool diagnostic = page >= 3u && h != emissive_atlas_;
                 const bool inUav = page == 3u ? source_writer_atlas_in_uav_
                                               : geometry_witness_in_uav_;
                 b.beforeState = diagnostic && !inUav
@@ -2691,7 +2697,7 @@ void SurfaceCachePass::AddCardCapturePasses(
                     /*geometry_rt1=*/geometry_audit_enabled_ ? geometry_witness_[1] : handles::INVALID_RESOURCE,
                     /*geometry_rt2=*/geometry_audit_enabled_ ? geometry_witness_[2] : handles::INVALID_RESOURCE,
                     /*geometry_rt3=*/geometry_audit_enabled_ ? geometry_witness_[3] : handles::INVALID_RESOURCE,
-                    /*diffuse_reflectance=*/world_lights_);
+                    /*diffuse_reflectance=*/world_lights_, materialSurface ? emissive_atlas_ : handles::INVALID_RESOURCE);
                 if (!captureOk && (source_writer_audit_requested_ || geometry_audit_requested_)) {
                     source_writer_audit_failed_ = true;
                     source_writer_audit_enabled_ = false;
@@ -4340,7 +4346,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 // direct·ρ/π 同样稳定。
                 const ResourceHandle prevLightingAtlas = lighting_atlas_[feedbackIdx];
                 // Vulkan 17 项 / Metal 15 项（[E0-B] nodirect 输出各 +1）。
-                DescriptorData evalParams[29];
+                DescriptorData evalParams[33];
                 u32 evalParamCount = 0;
                 // [WRC 计划 Stream D2]: 页表缓冲（页表模式用真表；关闭时绑
                 // stand-in，flag=0 shader 不读）。
@@ -4458,6 +4464,10 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 const u32 evalSlot = world_lights_ ? frame_data.world_lights.slot : frameIdx;
                 if (world_lights_) {
                     const auto& frame = frame_data.world_lights;
+                    evalParams[evalParamCount++] = {31,DescriptorType::StorageBuffer,frame.surface_table,1,frame.surface_table_bytes};
+                    evalParams[evalParamCount++] = {32,DescriptorType::StorageBuffer,frame.surface_geometry,1,frame.surface_geometry_bytes};
+                    evalParams[evalParamCount++] = {29, DescriptorType::SampledImage, frame.diffuse_sky};
+                    evalParams[evalParamCount++] = {30, DescriptorType::Sampler, static_cast<ResourceHandle>(frame.sky_sampler)};
                     evalParams[evalParamCount++] = {17, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes};
                     for (u32 i = 0; i < 4; ++i)
                         evalParams[evalParamCount++] = {18 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
@@ -5103,7 +5113,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         // env PRIMAL_SC_TILE_SKY_OVERRIDE="r,g,b" 回退常量基色
                         // 路径（w=0，旧语义；旧观感传 "1.1,1.152,1.2"）。
                         {
-                            const float tier = GIDebug().sky_color_intensity;
+                            const float tier = frame_data.world_lights.sky_samples ? 0.f : GIDebug().sky_color_intensity;
                             math::v4 sky{tier, tier, tier, 1.0f};
                             if (const char* e = std::getenv("PRIMAL_SC_TILE_SKY_OVERRIDE")) {
                                 float r, g, b;

@@ -38,6 +38,7 @@ struct DeferredLightingInputs {
     math::m4x4 shadow_matrix3{};   // P4.2: 级联 3
 
     u32 current_buffer_index = 0;
+    u32 raster_frame = 0;
 
     // From ShadowMapModule outputs
     rendergraph::RGResourceHandle shadow_visibility_rg;
@@ -105,6 +106,7 @@ public:
     rhi::DescriptorSetHandle GetDescriptorSet(u32 idx) const { return idx < 3 ? descriptor_sets_[idx] : rhi::handles::INVALID_DESCRIPTOR_SET; }
     rhi::PipelineHandle GetPipeline() const { return pipeline_; }
     rhi::PipelineLayoutHandle GetPipelineLayout() const { return layout_; }
+    rhi::ResourceHandle GetFallbackCube() const { return fallback_cube_tex_; }
     rhi::SamplerHandle GetSampler() const { return sampler_; }
 
 private:

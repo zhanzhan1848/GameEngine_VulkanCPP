@@ -2,9 +2,12 @@
 from pathlib import Path
 import argparse
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 VK = ROOT / 'Engine/Graphics/Vulkan/shaders'
+sys.path.insert(0, str(VK / 'Nanite'))
+from build_world_surface import surface_fragment
 
 
 def player_fragment():
@@ -40,9 +43,16 @@ def main():
     for folder in ('Nanite', 'Forward', 'Lumen'):
         (out / folder).mkdir(parents=True, exist_ok=True)
     wgsl = out / 'Nanite/GPUDrivenDrawWorld.frag.wgsl'
-    wgsl.write_text(player_fragment())
+    base = player_fragment()
+    wgsl.write_text(base)
+    surface = out / 'Nanite/GPUDrivenDrawWorldSurface.frag.wgsl'
+    surface.write_text(surface_fragment(base))
+    card = VK / 'Nanite/CardCapture.frag'
+    subprocess.run([args.glslang, '--quiet', '-V', '-DPRIMAL_SURFACE_MATERIAL=1', card, '-o',
+                    out / 'Nanite/CardCapture_surface.frag.spv'], check=True)
     cull = ROOT / 'Engine/Graphics/Dawn/shaders/Nanite/GPUCullingPipeline.wgsl'
-    for source, name in ((wgsl, 'GPUDrivenDrawWorld.frag.spv'), (cull, 'GPUCullingPipeline.spv')):
+    for source, name in ((wgsl, 'GPUDrivenDrawWorld.frag.spv'),
+                         (surface, 'GPUDrivenDrawWorldSurface.frag.spv'), (cull, 'GPUCullingPipeline.spv')):
         subprocess.run([args.naga, source, out / 'Nanite' / name], check=True)
     bounce = VK / 'Lumen/WorldBounceReference.comp'
     subprocess.run([args.glslang, '--quiet', '-V', bounce, '-o', out / 'Lumen/WorldBounceReference.comp.spv'], check=True)

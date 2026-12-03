@@ -61,6 +61,14 @@ int environmentAnyHit(vec3 origin,vec3 direction,float nearT,float farT) {
                 if(!finite3(normal)||!finite1(planeDet)||planeDet==0.)return -1;
                 float t=dot(triangle.a.xyz-localOrigin,normal)/planeDet;
                 if(!finite1(t))return -1;if(t<nearT||t>farT)continue;
+#ifdef GI_SURFACE_TABLE_BINDING
+                int coverage=worldHitCoverage(instance.identity.y,floatBitsToUint(triangle.a.w),vec2(u,v));
+                if (coverage<0) return -1;
+                if (coverage==0) continue;
+                if (t>=farT-2e-5 && t>nearT+2e-5 &&
+                    worldEmitterEndpoint.x!=0xffffffffu && worldEmitterEndpoint.x==instance.identity.y &&
+                    (worldEmitterEndpoint.y==0xffffffffu || worldEmitterEndpoint.y==floatBitsToUint(triangle.a.w))) continue;
+#endif
                 if(t<=nearT+2e-5||t>=farT-2e-5){endpoint=true;continue;}
                 return 1;
             }

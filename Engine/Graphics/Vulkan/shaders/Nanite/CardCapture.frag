@@ -1,5 +1,6 @@
 #version 450 core
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
 
 #if defined(SC_CAPTURE_GEOMETRY_AUDIT_VARIANT) && !defined(SC_CAPTURE_SOURCE_AUDIT_VARIANT)
 #error "SC_CAPTURE_GEOMETRY_AUDIT_VARIANT requires SC_CAPTURE_SOURCE_AUDIT_VARIANT"
@@ -43,6 +44,13 @@ layout(location = 0) in VSOut {
 #endif
 } IN;
 
+#if defined(PRIMAL_SURFACE_MATERIAL) || defined(SC_CAPTURE_SOURCE_AUDIT_VARIANT)
+#define SURFACE_WORDS mdb.mats
+#include "../Nanite/WorldSurfaceMaterial.glsl"
+#endif
+#ifdef PRIMAL_SURFACE_MATERIAL
+layout(location = 3) out vec4 out_emission;
+#endif
 layout(location = 0) out vec4 out_albedo;
 layout(location = 1) out vec4 out_normal;
 layout(location = 2) out float out_axis_depth;
@@ -110,6 +118,13 @@ void main() {
         any(lessThan(mat.albedo_tint, vec3(0.0)))) discard;
     vec2 scaled_uv = fract(IN.uv * mat.uv_scale);
 
+#if defined(PRIMAL_SURFACE_MATERIAL) || defined(SC_CAPTURE_SOURCE_AUDIT_VARIANT)
+    uint surface=surfaceRecord(IN.material_id);
+    if (!surfaceCovered(surface,scaled_uv)) discard;
+#endif
+#ifdef PRIMAL_SURFACE_MATERIAL
+    out_emission=vec4(surfaceEmission(surface,scaled_uv,dot(IN.normal,cb.fwd.xyz)<0.0),1.0);
+#endif
     int albedo_layers = textureSize(albedo_textures, 0).z;
     // The main material path uses the tint for a constant material. An
     // invalid array index cannot create a measured neutral-gray surface.

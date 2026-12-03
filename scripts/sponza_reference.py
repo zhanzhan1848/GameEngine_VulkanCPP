@@ -360,7 +360,7 @@ def main():
         "PRIMAL_RG_",
         # 测试通道
         "PRIMAL_TEST_",
-        "PRIMAL_VK_WORLD_LIGHTS", "PRIMAL_GI_SKY_", "PRIMAL_RENDER_SCALE", "PRIMAL_SDF_CACHE_PATH",
+        "PRIMAL_VK_WORLD_", "PRIMAL_GI_SKY_", "PRIMAL_RENDER_SCALE", "PRIMAL_SDF_CACHE_PATH",
         # sun-audit P0: 直射色 / SC 标度 / 太阳角直径不在 PRIMAL_LIGHT 前缀内，
         # 漏记会让颜色 A/B 的 metadata 看起来"没改"。
         "PRIMAL_DIRECT", "PRIMAL_SC_", "PRIMAL_SUN_",

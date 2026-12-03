@@ -25,7 +25,7 @@ struct InstanceData {
     u32 cluster_count;                    // 4 bytes - offset 140
     u32 cluster_map_base;                 // 4 bytes - offset 144
     u32 padding;                         // 4 bytes - offset 148
-    u32 padding1;                         // 4 bytes - offset 152 (extra padding for 16-byte alignment)
+    id::id_type entity_id{id::invalid_id}; // Offset 152; complete ECS identity for emitter ownership.
     u32 padding2;                         // 4 bytes - offset 156 (extra padding for alignment)
     math::v3 bounds_center;               // 16 bytes - offsets 160-175 (simd::float3 is 16 B on arm64; lane 4 = padding)
     f32 bounds_radius;                    // 4 bytes - offset 176 (verified via offsetof; all shader mirrors must read @176)

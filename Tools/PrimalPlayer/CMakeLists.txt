@@ -94,6 +94,8 @@ if(ENABLE_VULKAN AND NOT CMAKE_CROSSCOMPILING)
         DEPENDS "${CMAKE_SOURCE_DIR}/scripts/build_player_world_shaders.py"
                 "${CMAKE_SOURCE_DIR}/Engine/Graphics/Dawn/shaders/Nanite/GPUCullingPipeline.wgsl"
                 "${vk_shader_dir}/Nanite/GPUDrivenDraw.wgsl"
+                "${vk_shader_dir}/Nanite/build_world_surface.py" "${vk_shader_dir}/Nanite/WorldSurfaceMaterial.wgsl"
+                "${vk_shader_dir}/Nanite/CardCapture.frag" "${vk_shader_dir}/Nanite/WorldSurfaceMaterial.glsl"
                 "${vk_shader_dir}/Forward/DeferredLighting.frag" "${vk_shader_dir}/Lumen/SurfaceCacheLightEval.comp"
                 "${vk_shader_dir}/Lumen/WorldBounceReference.comp"
                 ${world_shader_includes}

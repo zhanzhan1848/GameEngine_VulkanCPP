@@ -98,11 +98,14 @@ const float SHADOW_SPECULAR_SCALE = 0.35;
 #endif
 #ifdef PRIMAL_WORLD_LIGHTS
 #define WORLD_TABLE_BINDING 20
+#define GI_SURFACE_TABLE_BINDING 33
+#define GI_SURFACE_GEOMETRY_BINDING 34
 #define GI_LIGHT_TLAS_BINDING 21
 #define GI_LIGHT_BLAS_BINDING 22
 #define GI_LIGHT_TRIANGLE_BINDING 23
 #define GI_LIGHT_INSTANCE_BINDING 24
 #include "../Lumen/WorldLights.glsl"
+#include "../Lumen/WorldSky.glsl"
 #endif
 
 layout(set = 0, binding = 0) uniform ViewData {
@@ -146,7 +149,7 @@ layout(set = 0, binding = 5) uniform texture2D depthTex;
 layout(set = 0, binding = 6) uniform texture2D shadowVisTex;
 layout(set = 0, binding = 7) uniform texture2D ssaoTex;   // SSAO filter output (R16F, 1.0=unoccluded)
 layout(set = 0, binding = 8) uniform sampler defaultSampler;
-layout(set = 0, binding = 9) uniform texture2D fallbackTex;  // unused
+layout(set = 0, binding = 9) uniform texture2D surfaceEmissionTex;  // world-light Le, black for unextended materials
 // T4.6.5 part 37: IBL resources (cube + 2D).
 layout(set = 0, binding = 10) uniform textureCube irradianceMap;
 layout(set = 0, binding = 11) uniform textureCube prefilterMap;
@@ -298,11 +301,24 @@ void main() {
             return;
         }
         vec2 skyNdc = vec2(inUv.x * 2.0 - 1.0, 1.0 - inUv.y * 2.0);
+#ifdef PRIMAL_WORLD_LIGHTS
+        skyNdc -= jitter;
+#endif
         vec4 pFar = invViewProjection * vec4(skyNdc, 1.0, 1.0);
         vec3 skyDir = normalize(pFar.xyz / max(pFar.w, 1e-6) - viewPos.xyz);
         // P1.1: 内联程序化天空 → 共享 EvaluateSky（含前向散射日晕），
         // 数值与原实现一致；GI miss 项经同文件 EvaluateSkyBase 统一档位。
         // sun-audit §7 P2: 日晕色度跟随太阳线性色（Y 归一保能量档）。
+#ifdef PRIMAL_WORLD_LIGHTS
+        if (shadowParams.z == 14.0 || shadowParams.z == 15.0) {
+            outColor = vec4(0,0,0,1);
+            return;
+        }
+        if (worldSkySamples() > 0u) {
+            outColor = vec4(textureLod(samplerCube(irradianceMap, defaultSampler), skyDir, 0.0).rgb, 1.0);
+            return;
+        }
+#endif
         vec3 sky = EvaluateSky(skyDir, normalize(lightPos.xyz), lightColor.rgb);
         outColor = vec4(sky, 1.0);
         return;
@@ -315,6 +331,11 @@ void main() {
     // every shadow lookup sampled the mirrored location, inverting the
     // apparent light direction.
     vec2 ndcXY = vec2(inUv.x * 2.0 - 1.0, 1.0 - inUv.y * 2.0);
+#ifdef PRIMAL_WORLD_LIGHTS
+    // Match the jitter used to rasterize this exact GBuffer. Ignoring it can
+    // place an oblique receiver behind its own triangle every few frames.
+    ndcXY -= jitter;
+#endif
     vec4 ndc = vec4(ndcXY, depth, 1.0);
     vec4 worldPosH = invViewProjection * ndc;
     vec3 worldPos = worldPosH.xyz / max(worldPosH.w, 1e-6);
@@ -515,6 +536,13 @@ void main() {
             Lo += (lambert + spec) * incoming * nl;
         }
     }
+    vec3 surfaceLe = textureLod(sampler2D(surfaceEmissionTex,defaultSampler),inUv,0.0).rgb;
+    if (shadowParams.z == 15.0) { outColor=vec4(surfaceLe,1.0); return; }
+    if (shadowParams.z != 14.0) Lo += surfaceLe;
+    vec3 skyE = worldSkyIrradiance(irradianceMap, defaultSampler, worldPos, N);
+    vec3 skyDiffuse = (vec3(1.0) - FresnelSchlickRoughness(NdotV, F0, roughness)) *
+                      (1.0 - metallic) * albedo / PI;
+    Lo += shadowParams.z == 14.0 ? skyE : skyDiffuse * skyE;
     // World-space environment visibility is independent of the legacy sun.
     shadowVisibility = 1.0;
     if (shadowParams.z == 14.0) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "../Engine/Content/ModelSurfaceMaterial.h"
 
 #include "ToolsCommon.h"
 #include "common/CardBake.h"  // mesh::card_bake（T4.2 离线卡片烘焙）
@@ -228,6 +229,7 @@ namespace primal::tools {
 		std::string								name;
 		std::string								diffuse_texture;
 		std::string								normal_texture;
+		content::ModelSurfaceMaterial surface;
 	};
 
 	struct scene
@@ -282,6 +284,7 @@ namespace primal::tools {
 		std::string					name;
 		std::string					diffuse_texture;
 		std::string					normal_texture;
+		content::ModelSurfaceMaterial surface;
 	};
 
 	// Walks a cooked scene_data buffer and returns one submesh_meta per mesh,

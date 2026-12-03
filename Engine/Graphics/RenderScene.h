@@ -39,6 +39,7 @@ struct RenderLight {
     f32 heightMeters{1.f};
     bool twoSided{};
     bool luminanceNits{};
+    bool useEntityMeshAsEmitter{};
 };
 
 // --- Streaming Mesh Record (Phase 9.3b) ---

@@ -205,6 +205,11 @@ public:
                          rhi::ResourceHandle prefilter,
                          rhi::ResourceHandle brdfLUT);
 
+    void SetDiffuseSkyCube(rhi::ResourceHandle cube) {
+        if (diffuse_sky_cube_ != cube) gi_history_dirty_ = true;
+        diffuse_sky_cube_ = cube;
+    }
+
     lumen::SurfaceCachePass* GetSurfaceCachePass() const {
         return surface_cache_pass_ ? surface_cache_pass_.get() : nullptr;
     }
@@ -633,9 +638,17 @@ private:
     u32 world_shadow_pages_ = 0;
     bool product_world_gi_ = false;
     bool world_lights_enabled_ = false;
+    rhi::ResourceHandle diffuse_sky_cube_{rhi::handles::INVALID_RESOURCE};
     rhi::ShaderHandle world_light_shader_{rhi::handles::INVALID_SHADER};
     std::vector<WorldLightRecord> world_light_records_;
+    u64 surface_scene_epoch_{};
+    u64 surface_geometry_epoch_{~u64(0)};
+    rhi::ResourceHandle surface_geometry_table_{rhi::handles::INVALID_RESOURCE};
+    std::vector<u32> surface_geometry_words_;
     struct WorldLightSlot {
+        rhi::ResourceHandle surface_geometry{rhi::handles::INVALID_RESOURCE};
+        rhi::ResourceHandle surface_table{rhi::handles::INVALID_RESOURCE};
+        u64 surface_epoch{~u64(0)}, surface_capacity{};
         rhi::ResourceHandle table{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle sun_info{rhi::handles::INVALID_RESOURCE};
         u64 capacity{}, completion{};

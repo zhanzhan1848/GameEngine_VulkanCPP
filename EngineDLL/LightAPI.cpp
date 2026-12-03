@@ -96,7 +96,21 @@ EDITOR_INTERFACE u32 SetEntityLightRectangle(id::id_type id, f32 width, f32 heig
     if (!ValidRectangle(width, height, two_sided, nits) || !game_entity::entity_exists(game_entity::entity_id{id})) return 0;
     auto e = entity_from_id(id);
     if (!e.Has<Light>()) return 0;
-    e.Get<Light>().set_rectangle({width, height, two_sided != 0, nits != 0});
+    auto shape = e.Get<Light>().rectangle();
+    shape.width_m = width; shape.height_m = height;
+    shape.two_sided = two_sided != 0; shape.luminance_nits = nits != 0;
+    e.Get<Light>().set_rectangle(shape);
+    return 1;
+}
+
+EDITOR_INTERFACE u32 SetEntityRectangleMeshEmitter(id::id_type id, u32 enable) {
+    if (enable > 1 || !game_entity::entity_exists(game_entity::entity_id{id})) return 0;
+    auto entity = entity_from_id(id);
+    if (!entity.Has<Light>()) return 0;
+    auto light = entity.Get<Light>();
+    auto shape = light.rectangle();
+    shape.use_entity_mesh = enable != 0;
+    light.set_rectangle(shape);
     return 1;
 }
 

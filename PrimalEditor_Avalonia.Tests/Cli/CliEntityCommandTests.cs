@@ -216,15 +216,15 @@ public sealed class CliEntityCommandTests : IDisposable
         Assert.False(light.CastShadow);
 
         Data(Invoke("light.set", new { entityGuid = guid, lightType = "Rectangle", widthMeters = 2.5f,
-            heightMeters = 1.25f, twoSided = true, luminanceNits = true }));
+            heightMeters = 1.25f, twoSided = true, luminanceNits = true, useEntityMeshAsEmitter = true }));
         Assert.Equal(LightType.Rectangle, light.LightType);
         Assert.Equal(2.5f, light.WidthMeters);
-        Assert.True(light.TwoSided && light.LuminanceNits);
+        Assert.True(light.UseEntityMeshAsEmitter && light.TwoSided && light.LuminanceNits);
         Assert.Equal(CliErrorCodes.InvalidParams,
             Invoke("light.set", new { entityGuid = guid, widthMeters = 0f }).Error!.Code);
         Invoke("editor.undo");
         Assert.Equal(1f, light.WidthMeters);
-        Assert.False(light.TwoSided || light.LuminanceNits);
+        Assert.False(light.UseEntityMeshAsEmitter || light.TwoSided || light.LuminanceNits);
         // 非灯光实体 → NOT_FOUND
         var nonLight = Data(Invoke("entity.create", new { kind = "Empty" }));
         var noLight = Invoke("light.set", new { entityGuid = nonLight["entityGuid"].Str(), intensity = 2f });

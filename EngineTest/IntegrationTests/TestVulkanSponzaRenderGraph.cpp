@@ -275,7 +275,8 @@ std::string ResolveTexturePath(const std::string& base, const std::string& filen
 // Replay the complete author-independent light list for the photometry fixture.
 // Positions are in metres, directions point away from the lamp, cone values
 // are cosines of half-angles. A header with zero records is an explicit dark room.
-static bool LoadFixtureLights(const char* path, RenderScene& scene) {
+static bool LoadFixtureLights(const char* path, RenderScene& scene,
+                              const primal::utl::vector<SceneDataMeshInfo>& meshes) {
     std::ifstream input(path);
     std::string line;
     if (!std::getline(input, line) || line != "world-lights-v1") return false;
@@ -299,6 +300,16 @@ static bool LoadFixtureLights(const char* path, RenderScene& scene) {
             light.rectangleRight = {rx, ry, rz};
             light.twoSided = twoSided != 0;
             light.luminanceNits = nits != 0;
+            // Optional explicit named mesh for reproducing the same-entity editor contract.
+            if (row >> extra) {
+                constexpr std::string_view prefix = "display=";
+                if (!extra.starts_with(prefix)) return false;
+                const std::string name = extra.substr(prefix.size());
+                const auto match = [&](const auto& mesh) { return mesh.name == name; };
+                if (std::count_if(meshes.begin(), meshes.end(), match) != 1) return false;
+                light.entityId = std::find_if(meshes.begin(), meshes.end(), match)->meshEntityId;
+                light.useEntityMeshAsEmitter = true;
+            }
         }
         if (row >> extra) return false;
         light.type = static_cast<LightType>(type);
@@ -1466,6 +1477,21 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             lmBakeAlbedoTex_[meshInfo.meshEntityId] = std::move(dst);
             lmBakeAlbedoDims_[meshInfo.meshEntityId] = {dw, dh};
         }
+        if (!meshInfo.surface.IsDefault()) {
+            auto surface = std::make_shared<WorldSurfaceMaterial>();
+            surface->values = meshInfo.surface;
+            if (surface->values.masked && decAlbedo[i].valid)
+                surface->opacity.Set(decAlbedo[i].data, decAlbedo[i].width, decAlbedo[i].height);
+            if (!surface->values.emission_texture.empty()) {
+                const auto path = ResolveTexturePath(baseDir, surface->values.emission_texture);
+                int w{},h{},channels{};
+                if (auto* rgba = stbi_load(path.c_str(), &w, &h, &channels, 4)) {
+                    surface->emission.Set(rgba,w,h);
+                    stbi_image_free(rgba);
+                }
+            }
+            matInst->SetWorldSurface(std::move(surface));
+        }
         // Free stbi buffers now that CreateTextureFromData has copied the pixels.
         if (decAlbedo[i].data) stbi_image_free(decAlbedo[i].data);
         if (decNormal[i].data) stbi_image_free(decNormal[i].data);
@@ -2064,7 +2090,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
                           light.light_color.z / 3.0f};
     }
     if (const char* file = std::getenv("PRIMAL_TEST_LIGHT_FILE")) {
-        if (!LoadFixtureLights(file, scene_)) {
+        if (!LoadFixtureLights(file, scene_, sceneMeshes_)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] invalid light list " << file;
             return false;
         }
@@ -2468,6 +2494,7 @@ bool TestVulkanSponzaRenderGraph::InitializeIBL() {
     std::cerr << "[Part37] brdfLUT ready (512^2)" << std::endl;
 
     // ----- 9. Forward to StandardRenderPipeline → DeferredLightingModule -----
+    pipeline_->SetDiffuseSkyCube(envCube_);
     pipeline_->SetIBLResources(iblIrradiance_, iblPrefilter_, iblBrdfLUT_);
     std::cerr << "[Part37] IBL wired to pipeline" << std::endl;
 
@@ -3450,7 +3477,7 @@ void TestVulkanSponzaRenderGraph::Run() {
             const u64 previousRevision = activeScene.GeometryRevision();
             if (const char* nextLights = std::getenv("PRIMAL_TEST_STEP_LIGHT_FILE")) {
                 const char* path = restoring ? std::getenv("PRIMAL_TEST_LIGHT_FILE") : nextLights;
-                if (!LoadFixtureLights(path, activeScene)) {
+                if (!LoadFixtureLights(path, activeScene, sceneMeshes_)) {
                     PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] invalid step light list " << path;
                     std::exit(2);
                 }

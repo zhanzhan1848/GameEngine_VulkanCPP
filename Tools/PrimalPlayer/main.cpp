@@ -164,6 +164,7 @@ std::uint32_t AddEntityLightV2(std::uint32_t entity_id, std::uint32_t light_type
                                float intensity, const float* color_rgb, float range,
                                float inner_half_rad, float outer_half_rad, std::uint32_t is_enabled,
                                std::uint32_t cast_shadow, std::uint32_t photometric);
+std::uint32_t SetEntityRectangleMeshEmitter(std::uint32_t entity, std::uint32_t enabled);
 std::uint32_t AddEntityRectangleLight(std::uint32_t entity, float intensity, const float* rgb, float range,
                                       std::uint32_t enabled, std::uint32_t shadow, float width, float height,
                                       std::uint32_t two_sided, std::uint32_t nits);
@@ -364,7 +365,7 @@ struct RuntimeEntity {
     bool light_cast_shadow = false;
     bool light_photometric = false;
     float light_width = 1.f, light_height = 1.f;
-    bool light_two_sided = false, light_nits = false;
+    bool light_two_sided = false, light_nits = false, light_uses_entity_mesh = false;
     // physics S1：collider/rigidbody（字段序同 AddEntity* 导出）。
     bool has_collider = false;
     std::uint32_t collider_shape = 0;   // 0=Box 1=Sphere（Sphere 用 half[0] 当半径）
@@ -889,9 +890,10 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
             if (valid && current.light_type == static_cast<std::uint32_t>(LightKind::Rectangle)) {
                 int two_sided{}, nits{};
                 valid = bool(row >> version >> cast_shadow >> current.light_width >> current.light_height >> two_sided >> nits)
-                    && version == "v3_rect" && std::isfinite(current.light_width) && current.light_width > 0.f
+                    && (version == "v3_rect" || version == "v4_rect_mesh") && std::isfinite(current.light_width) && current.light_width > 0.f
                     && std::isfinite(current.light_height) && current.light_height > 0.f
                     && (two_sided == 0 || two_sided == 1) && (nits == 0 || nits == 1);
+                current.light_uses_entity_mesh = version == "v4_rect_mesh";
                 current.light_two_sided = two_sided != 0;
                 current.light_nits = nits != 0;
                 photometric = 1;
@@ -1418,6 +1420,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                 : AddEntityLightV2(entity, e.light_type, e.light_intensity, e.light_color, e.light_range,
                                    e.light_umbra, e.light_penumbra, e.light_enabled, e.light_cast_shadow, e.light_photometric);
             if (!attached && strict) return 0;
+            if (attached && e.light_uses_entity_mesh && !SetEntityRectangleMeshEmitter(entity, 1) && strict) return 0;
         }
         if (e.has_camera && e.prefab_instance.empty() &&
             (e.camera_is_main || chosen.entity_id == kInvalidEntityId)) {

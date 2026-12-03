@@ -50,6 +50,7 @@ public:
     void ClearEnvironmentMap();
     void SetAmbientLight(math::v3 color, float intensity);
     void SetSkyboxEnabled(bool enabled) { skybox_enabled_ = enabled; }
+    rhi::ResourceHandle GetEnvironmentCube() const { return env_cube_; }
     const std::string& GetEnvironmentMapPath() const { return env_map_path_; }
 
     // Main render entry point

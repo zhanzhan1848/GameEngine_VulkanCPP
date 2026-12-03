@@ -4,6 +4,7 @@
 #include "Graphics/RHI/Core/RHITypes.h"
 #include "Graphics/RHI/Core/RHIResource.h"
 #include "Graphics/Material.h"
+#include "Graphics/Scene/WorldSurfaceMaterial.h"
 #include <vector>
 #include <mutex>
 
@@ -82,6 +83,8 @@ namespace primal::graphics {
         /**
          * @brief Get the parent material
          */
+        void SetWorldSurface(std::shared_ptr<const WorldSurfaceMaterial> source) { world_surface_ = std::move(source); }
+        const std::shared_ptr<const WorldSurfaceMaterial>& GetWorldSurface() const { return world_surface_; }
         void CertifySurfaceBakeTexture(u64 digest) { surface_bake_texture_digest_ = digest; }
         u64 GetSurfaceBakeDigest() const;
         std::weak_ptr<void> SurfaceBakeLifetime() const { return surface_bake_lifetime_; }
@@ -149,6 +152,7 @@ namespace primal::graphics {
         // ============================================================================
 
     private:
+        std::shared_ptr<const WorldSurfaceMaterial> world_surface_;
         u64 surface_bake_texture_digest_{0};
         std::shared_ptr<void> surface_bake_lifetime_{std::make_shared<int>(0)};
         Material* material_{nullptr};

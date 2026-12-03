@@ -13,6 +13,7 @@ struct rectangle_shape
     f32 height_m{1.f};
     bool two_sided{};
     bool luminance_nits{};  // Otherwise total emitted lumens across active faces.
+    bool use_entity_mesh{};
 };
 
 class component final

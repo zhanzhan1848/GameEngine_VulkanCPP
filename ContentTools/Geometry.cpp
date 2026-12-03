@@ -715,7 +715,7 @@ namespace primal::tools
 				size += lod_size;
 			}
 
-			return size;
+			return size + content::ModelSurfaceTrailerSize(scene.materials);
 		}
 
 		void pack_mesh_data(const mesh& m, utl::blob_stream_writer& blob)
@@ -992,6 +992,7 @@ namespace primal::tools
 				pack_mesh_data(m, blob);
 			}
 		}
+		content::WriteModelSurfaceTrailer(scene.materials, blob);
 		assert(scene_size == blob.offset());
 	}
 
@@ -1171,6 +1172,8 @@ namespace primal::tools
 
 		// materials
 		const u32 material_count{ blob.read<u32>() };
+		std::vector<content::ModelSurfaceMaterial> surfaces;
+		if (!content::ReadModelSurfaceTrailer(buffer, buffer_size, material_count, surfaces)) return false;
 		if (out_materials) out_materials->reserve(material_count);
 		for (u32 i{ 0 }; i < material_count; ++i)
 		{
@@ -1178,6 +1181,7 @@ namespace primal::tools
 			read_or_skip_string(out_materials ? &mat.name : nullptr);          // name
 			read_or_skip_string(out_materials ? &mat.diffuse_texture : nullptr); // diffuse_texture
 			read_or_skip_string(out_materials ? &mat.normal_texture : nullptr);  // normal_texture
+			if (!surfaces.empty()) mat.surface = std::move(surfaces[i]);
 			if (out_materials) out_materials->emplace_back(std::move(mat));
 		}
 

@@ -180,8 +180,9 @@ public static class RuntimeSceneExporter
             }
             foreach (var light in entity.Components.OfType<LightComponent>())
             {
+                var rectangleVersion = light.UseEntityMeshAsEmitter ? "v4_rect_mesh" : "v3_rect";
                 var options = light.LightType == LightType.Rectangle
-                    ? $"v3_rect {(light.CastShadow ? 1 : 0)} {Fmt(light.WidthMeters)} {Fmt(light.HeightMeters)} {(light.TwoSided ? 1 : 0)} {(light.LuminanceNits ? 1 : 0)}"
+                    ? $"{rectangleVersion} {(light.CastShadow ? 1 : 0)} {Fmt(light.WidthMeters)} {Fmt(light.HeightMeters)} {(light.TwoSided ? 1 : 0)} {(light.LuminanceNits ? 1 : 0)}"
                     : $"v2_rad_half {(light.CastShadow ? 1 : 0)} {(light.Photometric ? 1 : 0)}";
                 // The numeric prefix also replays on older players, which consume the first nine fields.
                 sb.AppendLine(

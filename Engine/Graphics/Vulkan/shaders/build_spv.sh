@@ -122,6 +122,12 @@ freshness_candidates_for_spv() {
         BlurPassRG32F.spv)
             printf '%s\n' "$ENGINE_DAWN_DIR/BlurPass.wgsl"
             ;;
+        Nanite/GPUDrivenDrawSurface.spv)
+            printf '%s\n' "$DEST_DIR/Nanite/GPUDrivenDraw.wgsl" "$DEST_DIR/Nanite/WorldSurfaceMaterial.wgsl"
+            ;;
+        */CardCapture_surface.frag.spv)
+            printf '%s\n' "$DEST_DIR/Nanite/CardCapture.frag"
+            ;;
         Nanite/GPUDrivenDraw.spv)
             printf '%s\n' "$DEST_DIR/Nanite/GPUDrivenDraw.wgsl"
             ;;
@@ -563,6 +569,10 @@ if [ -f "$src" ]; then
     else echo "FAIL  PostProcess/Toon.comp"; SPV_FAILURES=$((SPV_FAILURES+1)); sed 's/^/    /' "$tmpdir/err"; fi
     rm -rf "$tmpdir"
 else echo "MISS  PostProcess/Toon.comp (skipped)"; fi
+
+python3 "$DEST_DIR/Nanite/build_world_surface.py" || SPV_FAILURES=$((SPV_FAILURES+1))
+glslangValidator --quiet -V -DPRIMAL_SURFACE_MATERIAL=1 "$DEST_DIR/Nanite/CardCapture.frag" \
+    -o "$DEST_DIR/Nanite/CardCapture_surface.frag.spv" || SPV_FAILURES=$((SPV_FAILURES+1))
 
 # Compile the ordinary card raster and both diagnostic MRT layouts from the
 # same material evaluation. The two audit vertex and fragment interfaces match.

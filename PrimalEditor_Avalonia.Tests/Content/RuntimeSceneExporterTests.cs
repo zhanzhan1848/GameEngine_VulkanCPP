@@ -105,9 +105,9 @@ public sealed class RuntimeSceneExporterTests
         var scene = new Scene("Area");
         var entity = new GameEntity("Emitter");
         entity.Components.Add(new LightComponent { LightType = LightType.Rectangle, Intensity = 200,
-            WidthMeters = 2.5f, HeightMeters = 1.25f, TwoSided = true, LuminanceNits = true });
+            WidthMeters = 2.5f, HeightMeters = 1.25f, TwoSided = true, LuminanceNits = true, UseEntityMeshAsEmitter = true });
         scene.Entities.Add(entity);
-        Assert.Contains("v3_rect 1 2.5 1.25 1 1", fx.ExportScene(scene));
+        Assert.Contains("v4_rect_mesh 1 2.5 1.25 1 1", fx.ExportScene(scene));
     }
 
     private sealed class Fixture : IDisposable
