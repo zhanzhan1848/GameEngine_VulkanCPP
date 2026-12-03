@@ -20,19 +20,66 @@ layout(set=0, binding=WORLD_TABLE_BINDING, std430) readonly buffer WorldLights {
 #include "../Lumen/WorldShadowAtlas.glsl"
 #endif
 
-uint worldLightCount() {
+uint worldAnalyticCount() {
     return (worldLights.header.x & 0xffffu) == 2u
         ? min(worldLights.header.y, uint(worldLights.records.length())) : 0u;
 }
+
+uint worldLightCount() {
+    uint count=worldAnalyticCount();
+#ifdef GI_SURFACE_TABLE_BINDING
+    if (worldSurfaceSnapshot()) count+=hitGeometry.data[2];
+#endif
+    return count;
+}
+
+#ifdef GI_SURFACE_TABLE_BINDING
+const uint meshSampleSide=4u;
+vec3 worldEmitterVector(uint base) {
+    return uintBitsToFloat(uvec3(hitGeometry.data[base],hitGeometry.data[base+1u],hitGeometry.data[base+2u]));
+}
+bool worldMeshLightSample(uint idx,uint sampleIndex,vec3 world,vec3 normal,out vec3 L,out vec3 incoming) {
+    uint start=hitGeometry.data[3]+idx*16u;
+    if (start+15u>=uint(hitGeometry.data.length())) return false;
+    uint owner=hitGeometry.data[start], primitive=hitGeometry.data[start+1u];
+    float area=uintBitsToFloat(hitGeometry.data[start+3u]);
+    vec2 xi=(vec2(sampleIndex%meshSampleSide,sampleIndex/meshSampleSide)+.5)/float(meshSampleSide);
+    float root=sqrt(xi.x);
+    vec2 bary=vec2(1.-root,root*xi.y);
+    vec3 a=worldEmitterVector(start+4u), e1=worldEmitterVector(start+8u), e2=worldEmitterVector(start+12u);
+    vec3 target=a+e1*bary.x+e2*bary.y;
+    vec3 delta=target-world;
+    float d2=dot(delta,delta);
+    if (!(d2>1e-8) || area<=0.) return false;
+    L=delta*inversesqrt(d2);
+    if (dot(normal,L)<=0.) return false;
+    float emitCos=dot(cross(e1,e2),-L)/(2.*area);
+    uint record; vec2 uv;
+    if (!worldSurfaceUV(owner,primitive,bary,record,uv) || record==0u || !surfaceCovered(record,uv)) return false;
+    incoming=surfaceEmission(record,uv,emitCos>0.)*(abs(emitCos)*area/(d2*float(meshSampleSide*meshSampleSide)));
+    if (!any(greaterThan(incoming,vec3(0)))) return false;
+    worldEmitterEndpoint=uvec2(owner,primitive);
+    int visible=analyticLocalVisibility(world,normal,target,0.0002,worldLights.header.z==1u);
+    worldEmitterEndpoint=uvec2(0xffffffffu);
+    return visible==1;
+}
+#endif
 
 const uint rectSampleSide = 8u;
 const uint rectSampleCount = rectSampleSide * rectSampleSide;
 
 uint worldLightSampleCount(uint index) {
+#ifdef GI_SURFACE_TABLE_BINDING
+    if (index>=worldAnalyticCount()) return meshSampleSide*meshSampleSide;
+#endif
     return worldLights.records[index].identity.y == 3u ? rectSampleCount : 1u;
 }
 
 bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out vec3 L, out vec3 incoming) {
+#ifdef GI_SURFACE_TABLE_BINDING
+    if (index>=worldAnalyticCount())
+        return worldMeshLightSample(index-worldAnalyticCount(),sampleIndex,world,normal,L,incoming);
+#endif
     WorldLightRecord light = worldLights.records[index];
     uint type = light.identity.y;
     float attenuation = 1.0;

@@ -132,6 +132,8 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
     };
     std::vector<DescriptorSetLayoutBinding> layoutBindings(std::begin(bindings), std::end(bindings));
     if (world_lights_) {
+        layoutBindings.push_back({33, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+        layoutBindings.push_back({34, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
         for (u32 binding = 20; binding < 25; ++binding) {
             DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr};
             item.readonly = true;
@@ -479,7 +481,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
     graph.AddPass<PassData>("DeferredLighting",
         rendergraph::RGPassType::Graphics,
         rendergraph::RGPassCategory::Lighting,
-        [deferredRG, environmentRG, clearSentinel, sunRG = inputs.world_lights.sun_depth_rg, atlasRG = inputs.world_lights.shadow_atlas_rg, visRG = inputs.shadow_visibility_rg,
+        [deferredRG, environmentRG, clearSentinel, emissionRG = inputs.world_lights.surface_emission_rg, sunRG = inputs.world_lights.sun_depth_rg, atlasRG = inputs.world_lights.shadow_atlas_rg, visRG = inputs.shadow_visibility_rg,
              transRG = inputs.shadow_translucent_rg,
              shadowMoments = inputs.shadow_moments_rg,
              albedoRG = inputs.gbuffer_albedo_rg,
@@ -494,6 +496,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
             if (environmentRG.IsValid())
                 data.environment = builder.Write(environmentRG, ResourceState::RenderTarget);
 
+            if (emissionRG.IsValid()) builder.Read(emissionRG, ResourceState::ShaderResource);
             if (atlasRG.IsValid()) builder.Read(atlasRG, ResourceState::ShaderResource);
             for (auto rg : sunRG) if (rg.IsValid()) builder.Read(rg, ResourceState::ShaderResource);
             if (visRG.IsValid())
@@ -634,6 +637,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                         if (std::strcmp(debug, "gradient") == 0) sd->shadowParams.z = 9.0f;
                         if (world_lights_ && std::strcmp(debug, "world_irradiance") == 0)
                             sd->shadowParams.z = 14.0f;
+                        if (world_lights_ && std::strcmp(debug, "world_emission") == 0) sd->shadowParams.z = 15.0f;
                     }
                     // sun-audit P2 材质消融（z+10 编码，与 PRIMAL_LIGHTING_DEBUG
                     // 互斥，后写覆盖）：gray_albedo/flat_normal/fixed_roughness。
@@ -707,7 +711,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                 {6, DescriptorType::SampledImage, shadowVisTex},
                 {7, DescriptorType::SampledImage, ssaoTex},
                 {8, DescriptorType::Sampler, static_cast<ResourceHandle>(sampler_)},
-                {9, DescriptorType::SampledImage, fallback_tex_},
+                {9, DescriptorType::SampledImage, world_lights_ ? inputs.world_lights.surface_emission : fallback_tex_},
                 // T4.6.5 part 37: IBL bindings 10/11/12. Fall back when IBL
                 // isn't configured — 10/11 是 cube 槽,占位必须是 cube 视图
                 // (R7-WIN 07752,旧 2D 白图 fallback 触发 viewType 验证错误);
@@ -740,10 +744,12 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
             UpdateDesc(device_, descriptor_sets_[cbIdx], params, 20);
             if (world_lights_) {
                 const auto& frame = inputs.world_lights;
-                DescData world[5]{{20, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes}};
+                DescData world[7]{{20, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes}};
                 for (u32 i = 0; i < 4; ++i)
                     world[1 + i] = {21 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
-                UpdateDesc(device_, descriptor_sets_[cbIdx], world, 5);
+                world[5] = {33,DescriptorType::StorageBuffer,frame.surface_table,1,frame.surface_table_bytes};
+                world[6] = {34,DescriptorType::StorageBuffer,frame.surface_geometry,1,frame.surface_geometry_bytes};
+                UpdateDesc(device_, descriptor_sets_[cbIdx], world, 7);
                 if (shadow_atlas_) {
                     DescData atlas[7]{{25, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes},
                                      {26, DescriptorType::SampledImage, frame.shadow_atlas},

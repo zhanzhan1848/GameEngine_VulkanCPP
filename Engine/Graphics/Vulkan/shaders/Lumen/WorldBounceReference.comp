@@ -20,6 +20,8 @@ layout(set=0,binding=6,std140) uniform View {
 layout(set=0,binding=7,std430) readonly buffer Cards {SurfaceCacheCard data[];} cards;
 layout(set=0,binding=8,std430) readonly buffer Owners {SurfaceCacheCardLookup data[];} owners;
 #define WORLD_TABLE_BINDING 9
+#define GI_SURFACE_TABLE_BINDING 16
+#define GI_SURFACE_GEOMETRY_BINDING 17
 #define GI_LIGHT_TLAS_BINDING 10
 #define GI_LIGHT_BLAS_BINDING 11
 #define GI_LIGHT_TRIANGLE_BINDING 12
@@ -37,6 +39,11 @@ vec4 incidentRadiance(vec3 origin, vec3 ray, float farT, uint pathIndex) {
     int hit = geometryFirstHit(origin,ray,0.00001,farT,t,owner,primitive);
     if (hit == 0) return vec4(0,0,0,1); // Primary escape belongs to the deferred sky estimator.
     if (hit < 0 || owner >= min(frame.counts.y,uint(owners.data.length()))) return vec4(0);
+    uint materialRecord;
+    vec2 materialUV;
+    if (!worldSurfaceUV(owner,primitive,worldClosestBary,materialRecord,materialUV)) return vec4(0);
+    vec3 emitted = worldEmitterExplicit(owner) ? vec3(0) :
+        surfaceEmission(materialRecord,materialUV,worldClosestFront);
     vec3 p = origin + t * ray;
     SurfaceCacheCardLookup lookup = owners.data[owner];
     uint limit = min(frame.counts.x,uint(cards.data.length()));
@@ -60,7 +67,7 @@ vec4 incidentRadiance(vec3 origin, vec3 ray, float farT, uint pathIndex) {
         if (dot(materialNormal,-ray) <= 0.0) continue;
         reflectance = rho; n = materialNormal; best = key;
     }
-    if (best == 1e30) return vec4(0);
+    if (best == 1e30) return vec4(emitted, any(greaterThan(emitted,vec3(0))) ? 1.0 : 0.0);
     vec3 light = vec3(0);
     if (any(greaterThan(reflectance,vec3(0)))) {
         for (uint i=0u;i<worldLightCount();++i) {
@@ -76,7 +83,7 @@ vec4 incidentRadiance(vec3 origin, vec3 ray, float farT, uint pathIndex) {
         vec2 xi = fract((float(pathIndex) + 0.5) * vec2(0.754877666, 0.569840291));
         light += bouncePi * worldSkyIncident(diffuseSky, skySampler, p, n, xi);
     }
-    return vec4(reflectance * light / bouncePi, 1.0);
+    return vec4(emitted + reflectance * light / bouncePi, 1.0);
 }
 void main() {
     ivec2 tile = ivec2(gl_WorkGroupID.xy);

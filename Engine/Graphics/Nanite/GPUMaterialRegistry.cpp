@@ -375,8 +375,19 @@ bool GPUMaterialRegistry::UploadToGPU(RHIDeviceBase* device) {
     }
 
     // Create storage buffer for material data
+    std::vector<uint32_t> words(materials_.size()*12);
+    std::memcpy(words.data(), materials_.data(), words.size()*4);
+    if (device->GetPlatform() == rhi::RHIPlatform::Vulkan) {
+        std::vector<std::shared_ptr<const WorldSurfaceMaterial>> surfaces;
+        for (auto* instance : registeredInstances_)
+            surfaces.push_back(instance ? instance->GetWorldSurface() : nullptr);
+        if (!AppendWorldSurfaceMaterials(surfaces, words)) {
+            buildError_ = "Surface material table exceeds storage range or contains malformed texels";
+            return false;
+        }
+    }
     rhi::BufferDesc materialBufferDesc{};
-    materialBufferDesc.size = materials_.size() * sizeof(MaterialData);
+    materialBufferDesc.size = words.size()*sizeof(uint32_t);
     materialBufferDesc.type = rhi::BufferType::Structured;
     materialBufferDesc.bindFlags = (u32)(rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferDst);
     // Metal's Dynamic buffers come from the transient shared placement heap;
@@ -396,10 +407,16 @@ bool GPUMaterialRegistry::UploadToGPU(RHIDeviceBase* device) {
     }
 
     // Upload the complete table directly into the persistent host-visible buffer.
-    const u64 uploadSize = materials_.size() * sizeof(MaterialData);
+    if (words.size() > materials_.size()*12) {
+        const bool masked=std::any_of(registeredInstances_.begin(),registeredInstances_.end(),[](const auto* instance){
+            return instance && instance->GetWorldSurface() && instance->GetWorldSurface()->values.masked;
+        });
+        GPUDrivenDrawPipeline::Get().RegisterWorldSurfaceTable(materialDataBuffer_, masked, materialBufferDesc.size);
+    }
+    const u64 uploadSize = materialBufferDesc.size;
     void* mappedData = device->MapBuffer(materialDataBuffer_);
     if (mappedData) {
-        memcpy(mappedData, materials_.data(), uploadSize);
+        memcpy(mappedData, words.data(), uploadSize);
         device->UnmapBuffer(materialDataBuffer_);
         // Diagnostic: verify what was uploaded
         PRIMAL_LOG_STREAM(Info, "Render") << "[GPUMaterialRegistry] UploadToGPU: " << materials_.size()

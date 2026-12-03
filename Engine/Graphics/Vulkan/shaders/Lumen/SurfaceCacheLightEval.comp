@@ -32,6 +32,8 @@
 #endif
 #ifdef PRIMAL_WORLD_LIGHTS
 #define WORLD_TABLE_BINDING 17
+#define GI_SURFACE_TABLE_BINDING 31
+#define GI_SURFACE_GEOMETRY_BINDING 32
 #define GI_LIGHT_TLAS_BINDING 18
 #define GI_LIGHT_BLAS_BINDING 19
 #define GI_LIGHT_TRIANGLE_BINDING 20
@@ -510,8 +512,16 @@ void surface_cache_light_eval()
     vec2 enc_n = imageLoad(normal_atlas, ivec2(atlas_uv)).rg;
     vec3 normal = octDecode(enc_n);
     vec3 emissive = imageLoad(emissive_atlas, ivec2(atlas_uv)).rgb;
+#ifdef PRIMAL_WORLD_LIGHTS
+    // Explicitly sampled compact emitters contribute at the receiver. Gather
+    // only the reflected radiance of these surfaces to avoid counting Le twice.
+    uint surfaceOwner=cards.data[card_idx].mesh_instance_id;
+    if (worldEmitterExplicit(surfaceOwner)) emissive=vec3(0);
+#endif
     // Radiosity Intensity Clamp (UE 0x32): cap the SC↔probe feedback gain.
+#ifndef PRIMAL_WORLD_LIGHTS
     emissive = min(emissive, vec3(8.0));
+#endif
 
     // Reconstruct the texel's surface point from the depth atlas (same recipe
     // as the shadow pass). Nonnegative depth, including a genuinely measured
@@ -648,12 +658,18 @@ void surface_cache_light_eval()
                             ? tileRadiance * scRadiosityWeight(flp.params.radiosity_gate.y)
                             : tileRadiance + prev_light * albedo.rgb * 0.31830988))
                 + emissive;
+#ifdef PRIMAL_WORLD_LIGHTS
+    result = min(result, vec3(65504.0));
+#else
     result = min(result, vec3(64.0));
+#endif
     imageStore(lighting_out, ivec2(atlas_uv), vec4(result, 1.0));
     // [E0-B] 直射剥离副本——探针查询读这份（同 clamp 上限，同帧同 texel）。
     vec3 result_nodirect = result - direct_light * albedo.rgb * 0.31830988;
     result_nodirect = max(result_nodirect, vec3(0.0));
+#ifndef PRIMAL_WORLD_LIGHTS
     result_nodirect = min(result_nodirect, vec3(64.0));
+#endif
     imageStore(nodirect_out, ivec2(atlas_uv), vec4(result_nodirect, 1.0));
 }
 #else

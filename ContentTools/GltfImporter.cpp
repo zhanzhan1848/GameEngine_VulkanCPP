@@ -839,7 +839,26 @@ namespace primal::tools
 					m.normal_texture = resolve_texture(get_u32(*nt, "index", u32_invalid_id));
 				}
 
-				scene_ptr->materials.emplace_back(std::move(m));
+				auto number = [&](const pfx::json::value* value, float fallback) {
+                    return value && value->is_number() && std::isfinite(value->as_f32()) ? value->as_f32() : fallback;
+                };
+                if (const auto* f = array_member(*gm, "emissiveFactor"))
+                    for (u32 c=0; c<3; ++c) m.surface.emission[c] = std::max(0.f, number(f->array_at(c), 0.f));
+                if (const auto* e = obj_at(*gm, "emissiveTexture"))
+                    m.surface.emission_texture = resolve_texture(get_u32(*e,"index",u32_invalid_id));
+                if (const auto* ext = obj_at(*gm, "extensions"))
+                    if (const auto* es = obj_at(*ext, "KHR_materials_emissive_strength"))
+                        m.surface.strength = std::max(0.f, number(obj_at(*es,"emissiveStrength"),1.f));
+                if (const auto* pbr = obj_at(*gm, "pbrMetallicRoughness"))
+                    if (const auto* value = array_member(*pbr,"baseColorFactor"))
+                        m.surface.opacity = std::clamp(number(value->array_at(3),1.f),0.f,1.f);
+                if (const auto* mode = obj_at(*gm,"alphaMode"))
+                    m.surface.masked = mode->is_string() && mode->as_string() == "MASK";
+                m.surface.cutoff = std::clamp(number(obj_at(*gm,"alphaCutoff"),.5f),0.f,1.f);
+                if (const auto* sided = obj_at(*gm, "doubleSided"))
+                    m.surface.two_sided = sided->is_bool() && sided->as_bool();
+
+                scene_ptr->materials.emplace_back(std::move(m));
 			}
 		}
 

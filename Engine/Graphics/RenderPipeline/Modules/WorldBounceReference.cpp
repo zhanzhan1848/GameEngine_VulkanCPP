@@ -15,7 +15,7 @@ constexpr DescriptorType types[]{
     DescriptorType::UniformBuffer, DescriptorType::StorageBuffer, DescriptorType::StorageBuffer,
     DescriptorType::StorageBuffer, DescriptorType::StorageBuffer, DescriptorType::StorageBuffer,
     DescriptorType::StorageBuffer, DescriptorType::StorageBuffer,
-    DescriptorType::SampledImage, DescriptorType::Sampler
+    DescriptorType::SampledImage, DescriptorType::Sampler, DescriptorType::StorageBuffer, DescriptorType::StorageBuffer
 };
 struct alignas(16) BounceView {
     math::m4x4 inverse_view_projection;
@@ -103,6 +103,8 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
         lights.geometry[0],lights.geometry[1],lights.geometry[2],lights.geometry[3]};
     for (auto image : images) if (image == handles::INVALID_RESOURCE) return;
     for (auto buffer : buffers) if (buffer == handles::INVALID_RESOURCE) return;
+    DescriptorBufferInfo surface[2]{{lights.surface_table,0,lights.surface_table_bytes},
+                                    {lights.surface_geometry,0,lights.surface_geometry_bytes}};
     const u64 sizes[]{sizeof(BounceView),u64(cache.card_count)*64,u64(cache.lookup_count)*48,lights.table_bytes,
         lights.geometry_bytes[0],lights.geometry_bytes[1],lights.geometry_bytes[2],lights.geometry_bytes[3]};
     DescriptorImageInfo ii[std::size(images)]{};
@@ -119,6 +121,8 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
             ii[i].imageView = images[i];
             ii[i].imageLayout = types[i] == DescriptorType::StorageImage ? ResourceState::UnorderedAccess : ResourceState::ShaderResource;
             writes[i].imageInfo = &ii[i];
+        } else if (i >= 16) {
+            writes[i].bufferInfo = &surface[i-16];
         } else if (i >= std::size(images) + std::size(buffers)) {
             writes[i].imageInfo = i == 14 ? &skyImage : &skySampler;
         } else {

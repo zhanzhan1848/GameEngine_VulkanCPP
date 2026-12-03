@@ -3,6 +3,9 @@
 // Consume 1 as visible, 0 as blocked and -1 as unknown (conservative retry).
 #ifndef PRIMAL_ANALYTIC_LIGHT_VISIBILITY
 #define PRIMAL_ANALYTIC_LIGHT_VISIBILITY
+#ifdef GI_SURFACE_TABLE_BINDING
+#include "../Lumen/WorldSurfaceHit.glsl"
+#endif
 #include "../Lumen/GeometryFirstHit.glsl"
 
 bool lightFinite3(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }

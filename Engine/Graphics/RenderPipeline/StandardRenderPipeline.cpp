@@ -3,6 +3,7 @@
 #include "Graphics/RenderPipeline/Modules/ExperimentalSAHWitness.h"
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Graphics/RenderPipeline/PassChainCapture.h"
+#include "Graphics/Scene/WorldSurfaceGeometry.h"
 #include "StandardRenderPipeline.h"
 #include "Graphics/Fluid/OceanMesh.h"
 #include "Graphics/Lumen/DDGIFitGrid.h"
@@ -162,7 +163,7 @@ u32 StandardRenderPipeline::SelectWorldSun(math::v3& direction) const {
     if (!world_shadow_pages_ || !scene_snapshot_ || scene_snapshot_->NeedsFullRebuild()) return chosen;
     auto& draw = nanite::GPUDrivenDrawPipeline::Get();
     draw.UpdateGeometryData(*scene_snapshot_);
-    if (!draw.CanSupplyShadowDepth(scene_snapshot_->GetClusterRefCount())) return chosen;
+    if (draw.HasWorldMaskedMaterials() || !draw.CanSupplyShadowDepth(scene_snapshot_->GetClusterRefCount())) return chosen;
     for (u32 i=0; i<world_light_records_.size(); ++i) {
         const auto& light = world_light_records_[i];
         const auto d = math::v3{light.direction_outer.x, light.direction_outer.y, light.direction_outer.z};
@@ -222,8 +223,57 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
             std::copy_n(geometry.sizes, 4, frame.geometry_bytes.begin());
         }
     }
+    auto& surfaceDraw=nanite::GPUDrivenDrawPipeline::Get();
+    frame.surface_table = frame.surface_geometry = slot.table;
+    frame.surface_table_bytes = frame.surface_geometry_bytes = 16;
+    if (surfaceDraw.HasWorldSurfaceMaterials() && geometryReady) {
+        const auto table = surfaceDraw.GetWorldSurfaceTable();
+        if (surface_geometry_epoch_ != surface_scene_epoch_ || surface_geometry_table_ != table) {
+            if (BuildWorldSurfaceGeometry(*scene_snapshot_, surface_geometry_words_)) {
+                surface_geometry_epoch_ = surface_scene_epoch_;
+                surface_geometry_table_ = table;
+            } else {
+                surface_geometry_words_.clear();
+                geometryReady = false;
+            }
+        }
+        const u64 size = surface_geometry_words_.size() * sizeof(u32);
+        if (size > slot.surface_capacity) {
+            BufferDesc desc{};
+            desc.name = "WorldSurfacePrimitiveUV";
+            desc.size = size;
+            desc.type = BufferType::Structured;
+            desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
+            desc.bindFlags = u32(BufferUsageFlags::Storage);
+            auto replacement = device_->CreateBuffer(desc);
+            if (replacement != handles::INVALID_RESOURCE) {
+                if (slot.surface_geometry != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.surface_geometry);
+                slot.surface_geometry = replacement;
+                slot.surface_capacity = size;
+            }
+        }
+        if (!size || slot.surface_capacity < size) geometryReady = false;
+        if (geometryReady && (slot.surface_epoch != surface_scene_epoch_ || slot.surface_table != table)) {
+            if (void* dst = device_->MapBuffer(slot.surface_geometry)) {
+                std::memcpy(dst, surface_geometry_words_.data(), size);
+                device_->UnmapBuffer(slot.surface_geometry);
+                slot.surface_epoch = surface_scene_epoch_;
+                slot.surface_table = table;
+            } else geometryReady = false;
+        }
+        if (geometryReady) {
+            frame.surface_table = table;
+            frame.surface_table_bytes = surfaceDraw.GetWorldSurfaceBytes();
+            frame.surface_geometry = slot.surface_geometry;
+            frame.surface_geometry_bytes = size;
+        }
+    }
+    frame.surface_emission=surfaceDraw.GetSurfaceEmission();
+    if (frame.surface_emission != handles::INVALID_RESOURCE)
+        frame.surface_emission_rg=graph.ImportResource("WorldSurfaceEmission",frame.surface_emission);
+    else frame.surface_emission=black_texture_;
     WorldShadowPages pages;
-    if (world_shadow_pages_ && geometryReady)
+    if (world_shadow_pages_ && geometryReady && !surfaceDraw.HasWorldMaskedMaterials())
         pages = world_shadow_atlas_.AddPass(graph, nanite::GPUDrivenDrawPipeline::Get(), *scene_snapshot_,
                                             world_light_records_, index, world_shadow_pages_);
     frame.shadow_atlas_rg = pages.depth_rg;
@@ -2238,6 +2288,7 @@ void StandardRenderPipeline::ShutdownSubsystems() {
     for (auto& slot : world_light_slots_) {
         if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
         if (slot.sun_info != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.sun_info);
+        if (slot.surface_geometry != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.surface_geometry);
         slot = {};
     }
     world_bounce_reference_.Shutdown(*device_);
@@ -3225,6 +3276,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                 scene_snapshot_->MarkFullRebuild();
                 return;
             }
+            ++surface_scene_epoch_;
             const bool movingGeometry = moved && sc_registration_done_;
             world_geometry_revision_ = revision;
             sc_material_signatures_.clear();

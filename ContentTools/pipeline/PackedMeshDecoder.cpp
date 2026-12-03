@@ -283,6 +283,15 @@ bool DecodeScene(const scene_data& src, ProcessableScene& dst,
 
     dst.name      = std::move(header.scene_name);
     dst.materials = std::move(header.materials);
+    std::vector<content::ModelSurfaceMaterial> surfaces;
+    if (!content::ReadModelSurfaceTrailer(src.buffer, src.buffer_size, dst.materials.size(), surfaces)) {
+        errors.emplace_back(ErrorReport{Severity::Error, "blob_decode.invalid_surface_material",
+            "invalid surface material trailer", "blob_decode"});
+        return false;
+    }
+    for (size_t i = 0; i < surfaces.size(); ++i)
+        dst.materials[i].surface = std::move(surfaces[i]);
+
 
     // Phase 2: walk lod_groups + meshes, distributing meshes into lods[]
     // by their PackedMeshView.lod_id. This preserves the source asset's

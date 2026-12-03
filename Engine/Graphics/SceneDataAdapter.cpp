@@ -1512,6 +1512,12 @@ utl::vector<SceneDataMeshInfo> SceneDataAdapter::LoadPipelineFormat(
         return {};
     }
 
+    std::vector<content::ModelSurfaceMaterial> surfaces;
+    if (!content::ReadModelSurfaceTrailer(data, size, numMaterials, surfaces)) {
+        PRIMAL_LOG_STREAM(Error, "Scene") << "Invalid cooked surface material trailer";
+        cardBakeError = true;
+        return {};
+    }
     struct MatInfo { std::string name, diffuse, normal; };
     utl::vector<MatInfo> materials(numMaterials);
     std::unordered_map<u32, s32> materialByNameHash;
@@ -1793,6 +1799,7 @@ utl::vector<SceneDataMeshInfo> SceneDataAdapter::LoadPipelineFormat(
                 if (matIdx >= 0 && (size_t)matIdx < matObjs.size())
                     info.material = matObjs[matIdx];
                 if (matIdx >= 0 && (size_t)matIdx < materials.size()) {
+                    if (!surfaces.empty()) info.surface = surfaces[matIdx];
                     info.diffuseTexturePath = materials[matIdx].diffuse;
                     info.normalTexturePath = materials[matIdx].normal;
                 }

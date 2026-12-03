@@ -362,7 +362,7 @@ size_t GetSceneSize(const std::string& scene_name,
     for (const auto& pm : meshes) {
         size += GetPackedMeshSize(pm);
     }
-    return (size_t)size;
+    return (size_t)size + content::ModelSurfaceTrailerSize(materials);
 }
 
 void SerializeScene(const std::string& scene_name,
@@ -391,6 +391,7 @@ void SerializeScene(const std::string& scene_name,
     for (const auto& pm : meshes) {
         Serialize(pm, blob);
     }
+    content::WriteModelSurfaceTrailer(materials, blob);
 }
 
 }  // namespace primal::tools::pipeline

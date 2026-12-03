@@ -329,6 +329,11 @@ int geometryFirstHit(vec3 o,vec3 d,float nearT,float farT,out float bestT,out ui
                 if(isnan(t)||isinf(t)||isnan(bary)||isinf(bary)||isnan(u)||isinf(u)) GEO_UNKNOWN(8u);
                 if(bary<0. || u+bary>1. || t<nearT || t>bestT) continue;
                 uint primitive=floatBitsToUint(tri.a.w);
+#ifdef GI_SURFACE_TABLE_BINDING
+                int coverage=worldHitCoverage(inst.identity.y,primitive,vec2(u,bary));
+                if (coverage<0) GEO_UNKNOWN(8u);
+                if (coverage==0) continue;
+#endif
 #if defined(DDGI_GEOMETRY_ANY_HIT) && defined(DDGI_GEOMETRY_REPLACE)
                 // Only OPEN versus non-OPEN is consumed by this variant.
                 bestT=t; owner=inst.identity.y; bestPrimitive=primitive;
@@ -336,6 +341,10 @@ int geometryFirstHit(vec3 o,vec3 d,float nearT,float farT,out float bestT,out ui
 #endif
                 if(found && t==bestT && (inst.identity.y>owner || (inst.identity.y==owner && primitive>=bestPrimitive))) continue;
                 owner=inst.identity.y; bestPrimitive=primitive; bestT=t; found=true;
+#ifdef GI_SURFACE_TABLE_BINDING
+                worldClosestBary=vec2(u,bary);
+                worldClosestFront=(planeDet*dot(inst.inverse0.xyz,cross(inst.inverse1.xyz,inst.inverse2.xyz))<0.0);
+#endif
             }
         }
     } return found?1:0;

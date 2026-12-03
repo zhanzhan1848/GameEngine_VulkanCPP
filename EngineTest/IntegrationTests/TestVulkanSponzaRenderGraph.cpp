@@ -1466,6 +1466,21 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             lmBakeAlbedoTex_[meshInfo.meshEntityId] = std::move(dst);
             lmBakeAlbedoDims_[meshInfo.meshEntityId] = {dw, dh};
         }
+        if (!meshInfo.surface.IsDefault()) {
+            auto surface = std::make_shared<WorldSurfaceMaterial>();
+            surface->values = meshInfo.surface;
+            if (surface->values.masked && decAlbedo[i].valid)
+                surface->opacity.Set(decAlbedo[i].data, decAlbedo[i].width, decAlbedo[i].height);
+            if (!surface->values.emission_texture.empty()) {
+                const auto path = ResolveTexturePath(baseDir, surface->values.emission_texture);
+                int w{},h{},channels{};
+                if (auto* rgba = stbi_load(path.c_str(), &w, &h, &channels, 4)) {
+                    surface->emission.Set(rgba,w,h);
+                    stbi_image_free(rgba);
+                }
+            }
+            matInst->SetWorldSurface(std::move(surface));
+        }
         // Free stbi buffers now that CreateTextureFromData has copied the pixels.
         if (decAlbedo[i].data) stbi_image_free(decAlbedo[i].data);
         if (decNormal[i].data) stbi_image_free(decNormal[i].data);

@@ -409,6 +409,32 @@ bool test_read_scene_header_extracts_name_and_materials() {
     return true;
 }
 
+bool test_surface_material_trailer_survives_reencoding() {
+    utl::vector<material> materials;
+    material m;
+    m.name = "lamp";
+    m.surface.emission = {1.f, .25f, .75f};
+    m.surface.strength = 23.f;
+    m.surface.emission_texture = "lamp_rgba.png";
+    m.surface.masked = true;
+    m.surface.two_sided = true;
+    m.surface.cutoff = .375f;
+    m.surface.opacity = .75f;
+    materials.push_back(m);
+    utl::vector<ErrorReport> errors;
+    utl::vector<PackedMesh> meshes;
+    meshes.push_back(BuildPackedMesh(make_static_normal_texture_mesh(), {}, u32_invalid_id, -1.f, errors));
+    scene_buffer original("lighting", materials, meshes);
+    ProcessableScene decoded;
+    if (!DecodeScene(original.sd, decoded, errors) || decoded.materials.size()!=1) return false;
+    scene_buffer encoded("lighting", decoded.materials, meshes);
+    if (encoded.bytes.size()!=original.bytes.size() ||
+        std::memcmp(encoded.bytes.data(),original.bytes.data(),original.bytes.size())!=0) return false;
+    // Keep the footer tag recognizable and corrupt the record span.
+    std::memset(original.bytes.data()+original.bytes.size()-4,0xff,4);
+    return !DecodeScene(original.sd,decoded,errors);
+}
+
 // ---- Test runner -----------------------------------------------------------
 
 struct Case { const char* name; bool (*fn)(); };
@@ -416,6 +442,7 @@ struct Case { const char* name; bool (*fn)(); };
 
 int main() {
     const Case cases[] = {
+        CASE(test_surface_material_trailer_survives_reencoding),
         CASE(test_position_only_round_trip),
         CASE(test_static_color_round_trip),
         CASE(test_static_normal_round_trip),

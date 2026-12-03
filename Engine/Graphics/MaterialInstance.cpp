@@ -31,6 +31,7 @@ MaterialInstance::MaterialInstance(MaterialInstance&& other) noexcept
       transmission_factor_(other.transmission_factor_),
       thickness_factor_(other.thickness_factor_),
       device_(other.device_) {
+    world_surface_ = std::move(other.world_surface_);
     surface_bake_texture_digest_ = other.surface_bake_texture_digest_;
     other.surface_bake_texture_digest_ = 0;
 
@@ -62,7 +63,8 @@ MaterialInstance& MaterialInstance::operator=(MaterialInstance&& other) noexcept
         }
         
         // Move resources
-        surface_bake_texture_digest_ = other.surface_bake_texture_digest_;
+        world_surface_ = std::move(other.world_surface_);
+    surface_bake_texture_digest_ = other.surface_bake_texture_digest_;
         other.surface_bake_texture_digest_ = 0;
         material_ = other.material_;
         descriptorSets_ = std::move(other.descriptorSets_);
@@ -171,7 +173,7 @@ bool MaterialInstance::Initialize(rhi::RHIDeviceBase* device) {
 
 u64 MaterialInstance::GetSurfaceBakeDigest() const {
     // SCS v2 supports opaque materials. Transport/unknown sources use owner capture.
-    if (transmission_factor_ != 0.f || thickness_factor_ != 0.f) return 0;
+    if (transmission_factor_ != 0.f || thickness_factor_ != 0.f || world_surface_) return 0;
     math::v3 tint; float metallic, roughness;
     GetMaterialFactors(tint, metallic, roughness);
     const float rgb[3] = {tint.x, tint.y, tint.z};

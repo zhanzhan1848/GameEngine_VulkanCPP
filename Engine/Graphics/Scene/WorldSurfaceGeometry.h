@@ -1,0 +1,90 @@
+#pragma once
+
+#include "Graphics/Scene/RenderSceneSnapshot.h"
+#include "Graphics/Nanite/GPUDrivenDrawPipeline.h"
+#include "Content/ContentToEngine.h"
+#include "Graphics/Scene/WorldSurfaceMaterial.h"
+#include "Graphics/RHI/Core/RHIMath.h"
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace primal::graphics {
+
+// Instance identity and primitive identity come directly from the current
+// scene TLAS and the unsorted source index buffer, independent of BLAS order.
+inline bool BuildWorldSurfaceGeometry(const RenderSceneSnapshot& scene,
+                                      std::vector<u32>& words) {
+    const auto& instances = scene.GetInstanceData();
+    constexpr size_t maxWords = (128ull << 20) / sizeof(u32);
+    if (instances.size() > (maxWords - 4) / 4) return false;
+    words.assign(4 + 4 * instances.size(), 0);
+    words[0] = 0x53555631u;
+    words[1] = u32(instances.size());
+    std::vector<u32> emitters; // 16 words per luminous triangle (owner, primitive, material, positions, area)
+    auto& draw = nanite::GPUDrivenDrawPipeline::Get();
+    for (u32 i = 0; i < instances.size(); ++i) {
+        const auto& inst = instances[i];
+        const size_t record = 4 + 4 * i;
+        words[record] = inst.material_id;
+        const auto source = draw.GetWorldSurfaceSource(inst.material_id);
+        if (!source) continue;
+        rhi::RHIMeshAsset mesh{};
+        if (!content::get_rhi_mesh_asset(content::get_rhi_mesh_id(inst.geometry_id), mesh)) return false;
+        if (!mesh.num_vertices || mesh.num_indices % 3 || (mesh.index_size != 2 && mesh.index_size != 4) ||
+            mesh.index_buffer.size() != size_t(mesh.num_indices) * mesh.index_size ||
+            mesh.element_buffer.size() % mesh.num_vertices) return false;
+        const size_t stride = mesh.element_buffer.size() / mesh.num_vertices;
+        if (stride != 20 && stride != 24) return false;
+        if (words.size() + 2ull * mesh.num_indices > maxWords) return false;
+        words[record + 1] = u32(words.size());
+        words[record + 2] = mesh.num_indices / 3;
+        const auto& emission = source->values.emission;
+        const bool luminous = source->values.strength * *std::max_element(emission.begin(), emission.end()) >= 1.f;
+        if (luminous && mesh.position_buffer.size() != size_t(mesh.num_vertices) * 12) return false;
+        const size_t firstEmitter = emitters.size();
+        float totalArea = 0.f;
+        math::v3 triangle[3]{};
+        for (u32 k = 0; k < mesh.num_indices; ++k) {
+            u32 vertex = 0;
+            std::memcpy(&vertex, mesh.index_buffer.data() + size_t(k) * mesh.index_size, mesh.index_size);
+            if (vertex >= mesh.num_vertices) return false;
+            if (luminous) {
+                float xyz[3];
+                std::memcpy(xyz, mesh.position_buffer.data() + size_t(vertex) * 12, sizeof(xyz));
+                triangle[k%3] = rhi::math::TransformPoint(inst.world_matrix,{xyz[0],xyz[1],xyz[2]});
+                if (k%3 == 2) {
+                    const auto e1 = triangle[1] - triangle[0];
+                    const auto e2 = triangle[2] - triangle[0];
+                    const float area = .5f * rhi::math::Length(rhi::math::Cross(e1,e2));
+                    if (!std::isfinite(area)) return false;
+                    totalArea += area;
+                    if (area > 0 && totalArea <= 1.f) {
+                        emitters.insert(emitters.end(), {i, k/3, inst.material_id, std::bit_cast<u32>(area)});
+                        for (const auto& p : {triangle[0], e1, e2})
+                            emitters.insert(emitters.end(),{std::bit_cast<u32>(float(p.x)), std::bit_cast<u32>(float(p.y)),
+                                                            std::bit_cast<u32>(float(p.z)), 0});
+                    }
+                }
+            }
+            float uv[2];
+            std::memcpy(uv, mesh.element_buffer.data() + vertex * stride + stride - sizeof(uv), sizeof(uv));
+            if (!std::isfinite(uv[0]) || !std::isfinite(uv[1])) return false;
+            // Match CardCapture and the GBuffer vertex stage before UV tiling.
+            uv[1] = 1.f - uv[1];
+            for (float f : uv) words.push_back(std::bit_cast<u32>(f));
+        }
+        // Classify by the total world-space area of this mesh. All faces of
+        // a luminaire share one estimator, including back faces of thin shells.
+        if (totalArea > 1.f) emitters.resize(firstEmitter);
+        else if (emitters.size() != firstEmitter) words[record+3] = 1;
+    }
+    if (words.size() + emitters.size() > maxWords) return false;
+    words[2] = u32(emitters.size()/16);
+    words[3] = u32(words.size());
+    words.insert(words.end(), emitters.begin(), emitters.end());
+    return true;
+}
+
+} // namespace primal::graphics

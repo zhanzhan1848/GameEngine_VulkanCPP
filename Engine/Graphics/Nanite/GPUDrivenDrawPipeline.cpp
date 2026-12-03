@@ -1,5 +1,6 @@
 #include "Graphics/MaterialInstance.h"
 #include "GPUDrivenDrawPipeline.h"
+#include "../Scene/WorldSurfaceMaterial.h"
 #include "QualifiedLegacyNormalSigns.h"
 #include "GPUCullingPipeline.h"
 #include "NaniteResourceManager.h"
@@ -275,6 +276,12 @@ void GPUDrivenDrawPipeline::RemoveSurfaceBakeMaterialSource(const MaterialInstan
     }
 }
 
+std::shared_ptr<const WorldSurfaceMaterial> GPUDrivenDrawPipeline::GetWorldSurfaceSource(u32 id) const {
+    const auto it = surface_bake_materials_.find(id);
+    if (it == surface_bake_materials_.end() || it->second.lifetime.expired()) return {};
+    return it->second.instance->GetWorldSurface();
+}
+
 u64 GPUDrivenDrawPipeline::GetSurfaceBakeMaterialDigest(u32 id) const {
     const auto it = surface_bake_materials_.find(id);
     return it == surface_bake_materials_.end() || it->second.lifetime.expired() ? 0 : it->second.instance->GetSurfaceBakeDigest();
@@ -329,6 +336,11 @@ void GPUDrivenDrawPipeline::Shutdown() {
         
         // Destroy render passes and textures
         if (visibility_render_pass_ != rhi::handles::INVALID_RENDER_PASS) device_->DestroyRenderPass(visibility_render_pass_);
+        if (surface_pass_ != rhi::handles::INVALID_RENDER_PASS) device_->DestroyRenderPass(surface_pass_);
+        if (surface_pipeline_ != rhi::handles::INVALID_PIPELINE) device_->DestroyPipeline(surface_pipeline_);
+        if (surface_emission_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(surface_emission_);
+        surface_pass_=rhi::handles::INVALID_RENDER_PASS; surface_pipeline_=rhi::handles::INVALID_PIPELINE;
+        surface_emission_=world_surface_table_=rhi::handles::INVALID_RESOURCE;
         if (final_render_pass_ != rhi::handles::INVALID_RENDER_PASS) device_->DestroyRenderPass(final_render_pass_);
         if (final_color_texture_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(final_color_texture_);
         if (final_depth_texture_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(final_depth_texture_);
@@ -894,6 +906,45 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
     return layer;
 }
 
+bool GPUDrivenDrawPipeline::EnsureWorldSurfaceRaster() {
+    using namespace rhi;
+    if (surface_pipeline_ != handles::INVALID_PIPELINE) return true;
+    if (!device_ || device_->GetPlatform()!=RHIPlatform::Vulkan ||
+        draw_pipeline_layout_==handles::INVALID_PIPELINE_LAYOUT) return false;
+    const char* name = visibility_config_.player_world_materials ? "GPUDrivenDrawWorldSurface.frag" : "GPUDrivenDrawSurface";
+    auto bytes=LoadShaderBytecode(name,"gpu_driven_fragment_shader",device_);
+    if (bytes.empty() || device_->GetDeviceInfo().maxRenderTargets<5) return false;
+    auto shader=device_->CreateShader(bytes.data(),bytes.size(),ShaderStage::Pixel,"gpu_driven_fragment_shader");
+    if (shader==handles::INVALID_SHADER) return false;
+    auto pso=surface_base_pipeline_;
+    pso.pixelShader=shader;
+    pso.renderTargetCount=5;
+    pso.renderTargetFormats[4]=DataFormat::RGBA16_Float;
+    auto pipeline=device_->CreateGraphicsPipeline(pso);
+    device_->DestroyShader(shader);
+    if (pipeline==handles::INVALID_PIPELINE) return false;
+    TextureDesc desc{};
+    desc.name="WorldSurfaceEmission"; desc.size={visibility_config_.width,visibility_config_.height,1};
+    desc.format=DataFormat::RGBA16_Float;
+    desc.usage=TextureUsage::RenderTarget|TextureUsage::ShaderResource|TextureUsage::CopySource;
+    auto texture=device_->CreateTexture(desc);
+    if (texture==handles::INVALID_RESOURCE) {device_->DestroyPipeline(pipeline);return false;}
+    auto pass=surface_base_pass_;
+    auto attachment=pass.colorAttachments[0];
+    attachment.texture=texture; attachment.format=desc.format;
+    attachment.clearValue.color=math::v4{0,0,0,0};
+    pass.colorAttachments.push_back(attachment);
+    auto handle=device_->CreateRenderPass(pass);
+    if (handle==handles::INVALID_RENDER_PASS) {
+        device_->DestroyPipeline(pipeline);device_->DestroyTexture(texture);return false;
+    }
+    surface_pipeline_=pipeline;
+    surface_emission_=texture;
+    surface_pass_=handle;
+    PRIMAL_LOG_STREAM(Info,"Render") << "[WorldSurface] GBuffer emission target ready; shader=" << name;
+    return true;
+}
+
 bool GPUDrivenDrawPipeline::CreateRenderPasses() {
     // std::cout << "[GPUDrivenDrawPipeline] Creating render passes..." << std::endl;
 
@@ -1066,6 +1117,7 @@ bool GPUDrivenDrawPipeline::CreateRenderPasses() {
     finalPassDesc.scissor.extent.x = visibility_config_.width;
     finalPassDesc.scissor.extent.y = visibility_config_.height;
 
+    surface_base_pass_ = finalPassDesc;
     final_render_pass_ = device_->CreateRenderPass(finalPassDesc);
     if (final_render_pass_ == rhi::handles::INVALID_RENDER_PASS) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create final render pass" << std::endl;
@@ -1582,6 +1634,7 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
 
             gpuDrawPipelineDesc.cullMode = rhi::CullMode::None; // Keep disabled - meshlet winding may vary
 
+            surface_base_pipeline_ = gpuDrawPipelineDesc;
             draw_pipeline_ = device_->CreateGraphicsPipeline(gpuDrawPipelineDesc);
             if (draw_pipeline_ != rhi::handles::INVALID_PIPELINE) {
                 // std::cout << "[GPUDrivenDrawPipeline] GPU Driven Draw pipeline created successfully!" << std::endl;
@@ -3072,8 +3125,12 @@ bool GPUDrivenDrawPipeline::Stage3_GPUDrawCalls(rhi::RHICommandBuffer* cmd_buffe
         results_.total_clusters_rendered = 0;
     }
 
-    // Begin final render pass directly
-    cmd_buffer->BeginRenderPass(final_render_pass_);
+    const bool materialSurface=HasWorldSurfaceMaterials();
+    if (materialSurface && !EnsureWorldSurfaceRaster()) {
+        PRIMAL_LOG_STREAM(Error,"Render")<<"Could not initialize world surface material raster";
+        return false;
+    }
+    cmd_buffer->BeginRenderPass(materialSurface ? surface_pass_ : final_render_pass_);
 
     // Set viewport and scissor for final output
     cmd_buffer->SetViewport({
@@ -3321,7 +3378,7 @@ bool GPUDrivenDrawPipeline::Stage3_GPUDrawCalls(rhi::RHICommandBuffer* cmd_buffe
         (view_mode_ == 1 && draw_pipeline_wireframe_ != rhi::handles::INVALID_PIPELINE)
             ? draw_pipeline_wireframe_
             : draw_pipeline_;
-    cmd_buffer->BindGraphicsPipeline(gbufferPipeline);
+    cmd_buffer->BindGraphicsPipeline(materialSurface ? surface_pipeline_ : gbufferPipeline);
 
     rhi::DescriptorSetHandle dsHandles[1] = { globalDrawDS };
     u32 dynOffsets[1] = { 0 };
@@ -5297,6 +5354,26 @@ bool GPUDrivenDrawPipeline::InitializeCardCaptureResources(u32 max_clusters,
         }
     }
 
+    if (device_->GetPlatform() == rhi::RHIPlatform::Vulkan) {
+        auto surfaceCode=LoadShaderBytecode("CardCapture_surface.frag","main",device_);
+        if (!surfaceCode.empty()) {
+            auto shader=device_->CreateShader(surfaceCode.data(),surfaceCode.size(),rhi::ShaderStage::Pixel,"main");
+            if (shader != rhi::handles::INVALID_SHADER) {
+                rhi::GraphicsPipelineDesc desc{};
+                desc.layout=card_capture_layout_; desc.vertexShader=vs; desc.pixelShader=shader;
+                desc.renderTargetCount=4;
+                desc.renderTargetFormats[0]=rhi::DataFormat::RGBA8_UNorm;
+                desc.renderTargetFormats[1]=rhi::DataFormat::RG16_Float;
+                desc.renderTargetFormats[2]=rhi::DataFormat::R32_Float;
+                desc.renderTargetFormats[3]=rhi::DataFormat::RGBA16_Float;
+                desc.depthStencilFormat=rhi::DataFormat::D32_Float;
+                desc.enableDepthTest=desc.enableDepthWrite=true;
+                desc.depthFunc=rhi::ComparisonFunc::Less; desc.cullMode=rhi::CullMode::None;
+                card_surface_pipeline_=device_->CreateGraphicsPipeline(desc);
+                device_->DestroyShader(shader);
+            }
+        }
+    }
     if (writer_audit && !ensureWriterPipeline()) {
         // Keep the failure explicit.  The caller must not silently fall back
         // to the production three-RT pipeline for an audit run.
@@ -5366,6 +5443,8 @@ void GPUDrivenDrawPipeline::ShutdownCardCaptureResources() {
         card_capture_params_buffer_[f] = rhi::handles::INVALID_RESOURCE;
         card_capture_ds_[f] = rhi::handles::INVALID_DESCRIPTOR_SET;
     }
+    if (card_surface_pipeline_ != rhi::handles::INVALID_PIPELINE) device_->DestroyPipeline(card_surface_pipeline_);
+    card_surface_pipeline_=rhi::handles::INVALID_PIPELINE;
     if (card_capture_pipeline_ != rhi::handles::INVALID_PIPELINE)
         device_->DestroyPipeline(card_capture_pipeline_);
     if (card_capture_writer_pipeline_ != rhi::handles::INVALID_PIPELINE)
@@ -5406,7 +5485,9 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
                                                    rhi::ResourceHandle geometry_rt1,
                                                    rhi::ResourceHandle geometry_rt2,
                                                    rhi::ResourceHandle geometry_rt3,
-                                                   bool diffuse_reflectance) {
+                                                   bool diffuse_reflectance, rhi::ResourceHandle emission_rt) {
+    const bool surface=emission_rt!=rhi::handles::INVALID_RESOURCE;
+    if (surface && card_surface_pipeline_==rhi::handles::INVALID_PIPELINE) return false;
     if (!card_capture_initialized_ || !cmd_buffer) return false;
     if (face_slot >= kCardCaptureSlots) return false;
     if (albedo_rt == rhi::handles::INVALID_RESOURCE ||
@@ -5599,7 +5680,7 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
     // Render one card face into the atlas region. Colors LOAD (preserve every
     // other card's pages); depth CLEARS (scratch, pass-local).
     rhi::RenderPassDesc rpDesc{};
-    rpDesc.colorAttachments.resize(geometry ? 8u : (writer ? 4u : 3u));
+    rpDesc.colorAttachments.resize(geometry ? 8u : (writer || surface ? 4u : 3u));
     rpDesc.colorAttachments[0].texture = albedo_rt;
     rpDesc.colorAttachments[0].format = rhi::DataFormat::RGBA8_UNorm;
     rpDesc.colorAttachments[0].loadOp = rhi::LoadAction::Load;
@@ -5612,6 +5693,11 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
     rpDesc.colorAttachments[2].format = rhi::DataFormat::R32_Float;
     rpDesc.colorAttachments[2].loadOp = rhi::LoadAction::Load;
     rpDesc.colorAttachments[2].storeOp = rhi::StoreAction::Store;
+    if (surface) {
+        rpDesc.colorAttachments[3] = rpDesc.colorAttachments[0];
+        rpDesc.colorAttachments[3].texture = emission_rt;
+        rpDesc.colorAttachments[3].format = rhi::DataFormat::RGBA16_Float;
+    }
     if (writer) {
         rpDesc.colorAttachments[3].texture = writer_rt;
         rpDesc.colorAttachments[3].format = rhi::DataFormat::RGBA32_UInt;
@@ -5635,21 +5721,28 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
     rpDesc.depthAttachment.storeOp = rhi::StoreAction::DontCare;
     rpDesc.depthAttachment.clearValue.depth = 1.0f;
 
-    cmd_buffer->BeginRenderPass(rpDesc);
-    cmd_buffer->SetViewport({{float(viewport_x), float(viewport_y)},
-                             {float(resolution), float(resolution)}, 0.0f, 1.0f});
-    cmd_buffer->SetScissor({{int(viewport_x), int(viewport_y)}, {resolution, resolution}});
-
-    cmd_buffer->BindGraphicsPipeline(geometry ? card_capture_geometry_pipeline_
-                                              : (writer ? card_capture_writer_pipeline_
-                                                         : card_capture_pipeline_));
-    rhi::DescriptorSetHandle dsHandle = card_capture_ds_[slot];
-    cmd_buffer->BindDescriptorSets(rhi::PipelineBindPoint::Graphics, card_capture_layout_, 0, 1, &dsHandle, 0, nullptr);
-
-    if (totalVisible > 0)
-        cmd_buffer->DrawIndirect(card_capture_indirect_buffer_[slot], 0, 1);
-
-    cmd_buffer->EndRenderPass();
+    auto drawFace = [&](rhi::PipelineHandle pipeline) {
+        cmd_buffer->BeginRenderPass(rpDesc);
+        cmd_buffer->SetViewport({{float(viewport_x), float(viewport_y)},
+                                 {float(resolution), float(resolution)}, 0.0f, 1.0f});
+        cmd_buffer->SetScissor({{int(viewport_x), int(viewport_y)}, {resolution, resolution}});
+        cmd_buffer->BindGraphicsPipeline(pipeline);
+        const auto ds = card_capture_ds_[slot];
+        cmd_buffer->BindDescriptorSets(rhi::PipelineBindPoint::Graphics,card_capture_layout_,0,1,&ds,0,nullptr);
+        if (totalVisible > 0) cmd_buffer->DrawIndirect(card_capture_indirect_buffer_[slot],0,1);
+        cmd_buffer->EndRenderPass();
+    };
+    drawFace(geometry ? card_capture_geometry_pipeline_ : writer ? card_capture_writer_pipeline_ :
+             surface ? card_surface_pipeline_ : card_capture_pipeline_);
+    if (writer && surface) {
+        // An eight-target geometry receipt fills the device MRT budget. Replay
+        // its exact draw and descriptor set into the four material attachments.
+        rpDesc.colorAttachments.resize(4);
+        rpDesc.colorAttachments[3] = rpDesc.colorAttachments[0];
+        rpDesc.colorAttachments[3].texture = emission_rt;
+        rpDesc.colorAttachments[3].format = rhi::DataFormat::RGBA16_Float;
+        drawFace(card_surface_pipeline_);
+    }
     return true;
 }
 

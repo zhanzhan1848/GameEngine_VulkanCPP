@@ -98,6 +98,8 @@ const float SHADOW_SPECULAR_SCALE = 0.35;
 #endif
 #ifdef PRIMAL_WORLD_LIGHTS
 #define WORLD_TABLE_BINDING 20
+#define GI_SURFACE_TABLE_BINDING 33
+#define GI_SURFACE_GEOMETRY_BINDING 34
 #define GI_LIGHT_TLAS_BINDING 21
 #define GI_LIGHT_BLAS_BINDING 22
 #define GI_LIGHT_TRIANGLE_BINDING 23
@@ -147,7 +149,7 @@ layout(set = 0, binding = 5) uniform texture2D depthTex;
 layout(set = 0, binding = 6) uniform texture2D shadowVisTex;
 layout(set = 0, binding = 7) uniform texture2D ssaoTex;   // SSAO filter output (R16F, 1.0=unoccluded)
 layout(set = 0, binding = 8) uniform sampler defaultSampler;
-layout(set = 0, binding = 9) uniform texture2D fallbackTex;  // unused
+layout(set = 0, binding = 9) uniform texture2D surfaceEmissionTex;  // world-light Le, black for unextended materials
 // T4.6.5 part 37: IBL resources (cube + 2D).
 layout(set = 0, binding = 10) uniform textureCube irradianceMap;
 layout(set = 0, binding = 11) uniform textureCube prefilterMap;
@@ -534,6 +536,9 @@ void main() {
             Lo += (lambert + spec) * incoming * nl;
         }
     }
+    vec3 surfaceLe = textureLod(sampler2D(surfaceEmissionTex,defaultSampler),inUv,0.0).rgb;
+    if (shadowParams.z == 15.0) { outColor=vec4(surfaceLe,1.0); return; }
+    if (shadowParams.z != 14.0) Lo += surfaceLe;
     vec3 skyE = worldSkyIrradiance(irradianceMap, defaultSampler, worldPos, N);
     vec3 skyDiffuse = (vec3(1.0) - FresnelSchlickRoughness(NdotV, F0, roughness)) *
                       (1.0 - metallic) * albedo / PI;

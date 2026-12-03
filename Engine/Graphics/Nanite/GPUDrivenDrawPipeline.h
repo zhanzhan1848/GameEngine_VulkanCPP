@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CommonHeaders.h"
-#include "../RHI/Core/RHITypes.h"
+#include "../RHI/Core/RHIDevice.h"
 #include "../RHI/Core/RHIMeshAsset.h"
 #include "GPUCullingPipeline.h"
 #include <mutex>
@@ -16,6 +16,7 @@ namespace primal::graphics::rhi {
 namespace primal::graphics {
     class RenderScene;
     class MaterialInstance;
+    struct WorldSurfaceMaterial;
 }
 
 namespace primal::graphics::nanite {
@@ -143,6 +144,7 @@ public:
 
     void SetMaterialDataBuffer(rhi::ResourceHandle material_buffer) {
         global_material_data_buffer_ = material_buffer;
+        if (HasWorldSurfaceMaterials()) EnsureWorldSurfaceRaster();
     }
 
     // [PassDebugView 排查] 编辑器材质注册：内容纹理 blit 进编辑器纹理数组
@@ -160,6 +162,21 @@ public:
         normal_texture_array_ = normal_array;
         orm_texture_array_ = orm_array;
         texture_sampler_ = sampler;
+    }
+
+    void RegisterWorldSurfaceTable(rhi::ResourceHandle table, bool masked, u64 bytes) {
+        world_surface_bytes_ = bytes;
+        world_surface_table_ = table; world_masked_ = masked;
+    }
+    bool HasWorldSurfaceMaterials() const {
+        return world_surface_table_ != rhi::handles::INVALID_RESOURCE && global_material_data_buffer_ == world_surface_table_;
+    }
+    rhi::ResourceHandle GetWorldSurfaceTable() const { return world_surface_table_; }
+    u64 GetWorldSurfaceBytes() const { return world_surface_bytes_; }
+    std::shared_ptr<const WorldSurfaceMaterial> GetWorldSurfaceSource(u32 id) const;
+    bool HasWorldMaskedMaterials() const { return HasWorldSurfaceMaterials() && world_masked_; }
+    rhi::ResourceHandle GetSurfaceEmission() const {
+        return HasWorldSurfaceMaterials() ? surface_emission_ : rhi::handles::INVALID_RESOURCE;
     }
 
     // Get the final output texture that was rendered to
@@ -342,7 +359,7 @@ public:
                                 rhi::ResourceHandle geometry_rt1 = rhi::handles::INVALID_RESOURCE,
                                 rhi::ResourceHandle geometry_rt2 = rhi::handles::INVALID_RESOURCE,
                                 rhi::ResourceHandle geometry_rt3 = rhi::handles::INVALID_RESOURCE,
-                                bool diffuse_reflectance = false);
+                                bool diffuse_reflectance = false, rhi::ResourceHandle emission_rt = rhi::handles::INVALID_RESOURCE);
 
     const ShadowFrameResources& GetShadowFrameResources(u32 buffer_index) const {
         return shadow_frames_[buffer_index % 3];
@@ -576,6 +593,14 @@ private:
     rhi::DescriptorSetHandle draw_descriptor_set_{ rhi::handles::INVALID_DESCRIPTOR_SET };
 
     rhi::RenderPassHandle visibility_render_pass_{ rhi::handles::INVALID_RENDER_PASS };
+    bool EnsureWorldSurfaceRaster();
+    rhi::RenderPassDesc surface_base_pass_{};
+    rhi::GraphicsPipelineDesc surface_base_pipeline_{};
+    rhi::ResourceHandle world_surface_table_{rhi::handles::INVALID_RESOURCE}, surface_emission_{rhi::handles::INVALID_RESOURCE};
+    rhi::RenderPassHandle surface_pass_{rhi::handles::INVALID_RENDER_PASS};
+    rhi::PipelineHandle surface_pipeline_{rhi::handles::INVALID_PIPELINE}, card_surface_pipeline_{rhi::handles::INVALID_PIPELINE};
+    bool world_masked_{};
+    u64 world_surface_bytes_{};
     rhi::RenderPassHandle final_render_pass_{ rhi::handles::INVALID_RENDER_PASS };
     rhi::ResourceHandle final_color_texture_{ rhi::handles::INVALID_RESOURCE };
     rhi::ResourceHandle final_depth_texture_{ rhi::handles::INVALID_RESOURCE };
