@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import statistics
 import subprocess
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 CAMERA = "1,1,-0.251,-89.9427,90"
@@ -25,11 +26,11 @@ def distribution(data):
             "worst": ordered[-1]}
 
 
-def read_measurements(lines, last, required):
+def read_measurements(lines, last, required, start=120, stop=720, all_passes=False):
     gpu = collections.defaultdict(dict)
     cpu = collections.defaultdict(dict)
     rejected = collections.Counter()
-    expected = set(range(120, min(720, last - 3)))
+    expected = set(range(start, min(stop, 720, last - 3)))
     for line in lines:
         if "[VK_PASS_TIMESTAMP_AUDIT]" in line:
             item = dict(re.findall(r"(\w+)=([^ ]+)", line))
@@ -58,6 +59,15 @@ def read_measurements(lines, last, required):
             for key in ["render_cpu_ms","interval_ms","submit_ms","endframe_ms","fence_ms","acquire_ms"]:
                 cpu[key][frame] = float(item[key])
     missing = {key: sorted(expected - gpu[key].keys()) for key in required if gpu[key].keys() != expected}
+    # A missing optional graph pass costs zero on a certified completed graph.
+    # This metric includes shadow-reuse frames with no raster submission.
+    if all_passes and not missing and not rejected:
+        raster = {frame: 0.0 for frame in expected}
+        for key, per_frame in gpu.items():
+            if key.split(".")[0] == "WorldLightShadowRaster":
+                for frame, ms in per_frame.items():
+                    raster[frame] += ms
+        gpu["WorldLightShadowRaster_per_frame"] = raster
     return {"expected": len(expected), "unavailable": missing, "rejected": rejected,
             "gpu_ms": {key: distribution(per_frame.values()) for key, per_frame in gpu.items() if per_frame},
             "host_ms": {key: distribution(per_frame.values()) for key, per_frame in cpu.items()},
@@ -70,6 +80,13 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--shader-root", type=Path, help="frozen root containing Engine/Graphics/Vulkan/shaders")
     parser.add_argument("--reuse", action="store_true", help="cache invariant inputs at the same camera and actual raster jitter")
+    parser.add_argument("--moving-camera", action="store_true", help="Sponza slow move, fast yaw, translation, cut and settle")
+    parser.add_argument("--spacing",type=int,choices=[16,32,48,64], default=16)
+    parser.add_argument("--sc-pages", type=int, help="surface cache updated pages/frame; zero selects the engine's full-update setting")
+    parser.add_argument("--wrc", choices=["on","off"])
+    parser.add_argument("--light-grid", choices=["on","off"])
+    parser.add_argument("--cell-capacity", type=int, choices=range(1,257), metavar="1..256")
+    parser.add_argument("--shadow-reuse", choices=["on","off"])
     parser.add_argument("--shadow-pages", type=int, choices=range(17), default=0)
     parser.add_argument("--scene", type=Path, help="two_room.py output; omit to render full Sponza and its sun")
     parser.add_argument("--camera", help="x,y,z,pitch,yaw (degrees); defaults to saved Sponza or two-room pose")
@@ -80,6 +97,8 @@ def main():
     args = parser.parse_args()
     if not 124 <= args.frames <= 723:
         parser.error("need 124..723 frames")
+    if (args.moving_camera and (args.camera or args.scene)) or (args.sc_pages is not None and args.sc_pages < 0):
+        parser.error("Sponza trajectory needs default Sponza scene/camera; page count must be nonnegative")
     binary = args.binary.resolve()
     config = dict(PRIMAL_TEST_NATIVE_1080="1", PRIMAL_RENDER_SCALE="0.5", PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0",
                   PRIMAL_FIXED_DT="0.016", PRIMAL_FRAME_TIMING="1", SPONZA_TIMING_ONLY="1", SPONZA_REFERENCE="1",
@@ -101,8 +120,19 @@ def main():
     shader_dir = workdir / "Engine/Graphics/Vulkan/shaders"
     config["PRIMAL_SHADER_ROOT"] = str(workdir)
     config["PRIMAL_VK_LIGHT_SHADOW_PAGES"] = str(args.shadow_pages)
+    config["PRIMAL_VK_WORLD_BOUNCE_SPACING"] = str(args.spacing)
     if args.reuse:
         config["PRIMAL_VK_WORLD_BOUNCE_REUSE"] = "1"
+    for setting, option in [("PRIMAL_VK_LIGHT_GRID",args.light_grid),("PRIMAL_VK_SHADOW_PAGE_REUSE",args.shadow_reuse),
+                            ("PRIMAL_WRC_ENABLE",args.wrc)]:
+        if option is not None:
+            config[setting] = "1" if option == "on" else "0"
+    if args.cell_capacity is not None:
+        config["PRIMAL_VK_LIGHT_CELL_CAPACITY"] = str(args.cell_capacity)
+    if args.sc_pages is not None:
+        config["PRIMAL_SC_BUDGET"] = str(args.sc_pages)
+    if args.moving_camera:
+        config["SPONZA_CAM_SCRIPT"] = "1"
     config.setdefault("PRIMAL_TEST_ASSET_DIR", str(scene))
     required = ["FrameCommandBuffer"]
     if args.mode.isdigit():
@@ -123,13 +153,41 @@ def main():
            "light_source": light_file or "Sponza sun entity 7001",
            "lights_sha256": digest(Path(light_file)) if light_file else None}
     (out / "run.json").write_text(json.dumps(run, indent=2) + "\n")
-    with (out / "render.log").open("w") as log:
-        subprocess.run([str(binary)], cwd=workdir, env=env | config, check=True, stdout=log, stderr=subprocess.STDOUT)
+    with (out / "render.log").open("w") as log, (out / "gpu-processes.jsonl").open("w") as observations:
+        started = time.time()
+        with subprocess.Popen([str(binary)], cwd=workdir, env=env | config, stdout=log, stderr=subprocess.STDOUT) as process:
+            overlapping = set()
+            while process.poll() is None:
+                listing = subprocess.check_output(["ps","-A","-o","pid=,comm="],text=True)
+                others = []
+                for line in listing.splitlines():
+                    pid, command = line.strip().split(maxsplit=1)
+                    if int(pid) != process.pid and re.fullmatch(r"Test(?:Fluid|Vulkan|Metal|Modular)\w*|Primal(?:Player|Editor_Avalonia)",Path(command).name):
+                        others.append(line.strip())
+                overlapping.update(others)
+                print(json.dumps([time.time(),others]),file=observations,flush=True)
+                try:
+                    process.wait(timeout=.75)
+                except subprocess.TimeoutExpired:
+                    pass
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode,[str(binary)])
+    run["hardware_window"] = {"start_unix": started, "end_unix": time.time(),
+                              "overlapping_engine_processes": sorted(overlapping)}
+    (out / "run.json").write_text(json.dumps(run,indent=2)+"\n")
     log = (out / "render.log").read_text(errors="replace")
     if ("[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080" not in log or " render=1920x1080" not in log or
         "[Vulkan validation] ERROR:" in log or f"clean exit at frame {args.frames}" not in log):
         raise ValueError("invalid resolution, render or session completion")
-    metrics = read_measurements(log.splitlines(), args.frames, required)
+    lines = log.splitlines()
+    metrics = read_measurements(lines,args.frames,required,all_passes=args.profile=="passes")
+    if args.moving_camera:
+        for marker in ("frame=120 phase=1","frame=240 phase=2","frame=300 phase=3","frame=360 phase=4"):
+            if args.frames>int(marker.split(" ")[0][6:]) and "[CamScript] "+marker not in log:
+                raise ValueError("trajectory did not reach "+marker)
+        metrics["camera_phases"] = {name: read_measurements(lines,args.frames,required,start,stop,args.profile=="passes")
+            for name,start,stop in [("slow",120,240),("fast_yaw",240,300),("translation",300,360),
+                                    ("cut_and_reseed",360,376),("settled",376,720)] if start < args.frames-3}
     metrics.update(unit="ms", mode=args.mode, profile=args.profile, internal_and_present=[1920,1080],
                    frame_gpu_budget_ms=1000/30, frames=args.frames,
                    scope="one submitted graphics command buffer per rendered frame")

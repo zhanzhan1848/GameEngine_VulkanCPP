@@ -277,7 +277,8 @@ std::string ResolveTexturePath(const std::string& base, const std::string& filen
 // Positions are in metres, directions point away from the lamp, cone values
 // are cosines of half-angles. A header with zero records is an explicit dark room.
 static bool LoadFixtureLights(const char* path, RenderScene& scene,
-                              const primal::utl::vector<SceneDataMeshInfo>& meshes) {
+                              const primal::utl::vector<SceneDataMeshInfo>& meshes,
+                              std::optional<u32> singleSource = std::nullopt) {
     std::ifstream input(path);
     std::string line;
     if (!std::getline(input, line) || line != "world-lights-v1") return false;
@@ -322,6 +323,15 @@ static bool LoadFixtureLights(const char* path, RenderScene& scene,
         lights.push_back(light);
     }
     if (!input.eof()) return false;
+    if (singleSource) {
+        // The capture driver renders retirement frames after its last sample.
+        if (*singleSource >= lights.size()) return true;
+        const RenderLight selected = lights[*singleSource];
+        lights.clear();
+        lights.push_back(selected);
+        PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightFixture] single_source=" << *singleSource
+                                         << " entity=" << selected.entityId;
+    }
     const auto count = lights.size();
     scene.SwapLights(lights);
     PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightFixture] loaded lights=" << count
@@ -3505,6 +3515,13 @@ void TestVulkanSponzaRenderGraph::Run() {
     }
     const u32 comparisonFrame = frameCount_ >= comparisonPrepViews
         ? static_cast<u32>(frameCount_ - comparisonPrepViews + 1) : 0u;
+    if (const char* sweep = std::getenv("PRIMAL_TEST_SINGLE_SOURCE_FRAME")) {
+        const u32 start = static_cast<u32>(std::strtoul(sweep, nullptr, 10));
+        if (start && comparisonFrame >= start) {
+            const char* file = std::getenv("PRIMAL_TEST_LIGHT_FILE");
+            if (!file || !LoadFixtureLights(file, activeScene, sceneMeshes_, comparisonFrame-start)) std::exit(2);
+        }
+    }
     if (const char* step = std::getenv("PRIMAL_TEST_STEP_FRAME")) {
         const char* restore = std::getenv("PRIMAL_TEST_STEP_RETURN_FRAME");
         const bool stepping = comparisonFrame == std::strtoul(step, nullptr, 10);
