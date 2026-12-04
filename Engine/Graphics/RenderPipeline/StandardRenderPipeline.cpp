@@ -386,7 +386,8 @@ void StandardRenderPipeline::UploadWorldLightCandidates(u32 index, WorldLightBin
     if (candidate_scene_epoch_!=surface_scene_epoch_ || capacity!=candidate_cell_capacity_ ||
         candidate_lights_.size()!=world_light_records_.size() ||
         std::memcmp(candidate_lights_.data(),world_light_records_.data(),world_light_records_.size()*sizeof(WorldLightRecord))!=0) {
-        candidate_words_=BuildWorldLightGrid(*scene_snapshot_,world_light_records_,capacity);
+        const auto& instances = scene_snapshot_->GetInstanceData();
+        candidate_words_=BuildWorldLightGrid({instances.data(), instances.size()},world_light_records_,capacity);
         candidate_lights_=world_light_records_;
         candidate_cell_capacity_=capacity;
         candidate_scene_epoch_=surface_scene_epoch_;

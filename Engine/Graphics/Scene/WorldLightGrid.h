@@ -13,23 +13,26 @@ namespace primal::graphics {
 
 // Flattened std430 words shared with WorldLightGrid.glsl. Off-grid receivers
 // and overflowing cells use the complete light snapshot, in submission order.
-inline std::vector<u32> BuildWorldLightGrid(const RenderSceneSnapshot& scene,
+inline std::vector<u32> BuildWorldLightGrid(std::span<const InstanceData> instances,
                                             std::span<const WorldLightRecord> lights, u32 capacity) {
     constexpr u32 side = 8;
     constexpr u32 cellCount = side * side * side;
     constexpr u32 headerWords = 20;
     std::vector<u32> words(headerWords + 2 * cellCount);
-    if (scene.GetInstanceData().empty()) return {};
+    if (instances.empty()) return {};
 
-    const float infinity = std::numeric_limits<float>::infinity();
-    std::array<float,3> low{infinity, infinity, infinity};
-    std::array<float,3> high{-infinity, -infinity, -infinity};
-    for (const auto& instance : scene.GetInstanceData()) {
+    constexpr float limit = std::numeric_limits<float>::max();
+    std::array<float,3> low{limit, limit, limit};
+    std::array<float,3> high{-limit, -limit, -limit};
+    // Engine release targets enable finite-math optimizations. Check the
+    // representation before using incoming bounds in floating-point operations.
+    const auto finite = [](float v) { return (std::bit_cast<u32>(v) & 0x7f800000u) != 0x7f800000u; };
+    for (const auto& instance : instances) {
         const float centre[]{instance.bounds_center.x, instance.bounds_center.y, instance.bounds_center.z};
         const float radius = instance.bounds_radius;
-        if (!std::isfinite(radius) || radius < 0) return {};
+        if (!finite(radius) || radius < 0) return {};
         for (u32 axis = 0; axis < 3; ++axis) {
-            if (!std::isfinite(centre[axis])) return {};
+            if (!finite(centre[axis]) || std::abs(double(centre[axis])) + double(radius) > limit) return {};
             low[axis] = std::min(low[axis], centre[axis] - radius);
             high[axis] = std::max(high[axis], centre[axis] + radius);
         }
@@ -38,13 +41,19 @@ inline std::vector<u32> BuildWorldLightGrid(const RenderSceneSnapshot& scene,
     words[1] = side;
     words[2] = capacity;
     words[3] = u32(lights.size());
-    float step[3];
+    float step[3], cellPadding[3];
     for (u32 axis = 0; axis < 3; ++axis) {
         // Include receiver bias, boundary rounding and flat geometry.
         low[axis] -= .01f;
         high[axis] += .01f;
-        step[axis] = (high[axis] - low[axis]) / side;
-        if (!std::isfinite(step[axis]) || step[axis] <= 0) return {};
+        const double extent = double(high[axis]) - double(low[axis]);
+        if (extent <= 0 || extent > limit) return {};
+        step[axis] = float(extent) / side;
+        // Receiver lookup subtracts the origin and multiplies by the stored
+        // reciprocal. Those rounded operations can assign a boundary point
+        // to the adjacent cell. Fixed millimetre padding rounds away on large scenes.
+        const float scale = std::max({std::abs(low[axis]), std::abs(high[axis]), float(extent)});
+        cellPadding[axis] = std::max(.001f, 8 * std::numeric_limits<float>::epsilon() * scale);
         words[4+axis] = std::bit_cast<u32>(low[axis]);
         words[8+axis] = std::bit_cast<u32>(1.f / step[axis]);
     }
@@ -53,8 +62,8 @@ inline std::vector<u32> BuildWorldLightGrid(const RenderSceneSnapshot& scene,
         const u32 coordinate[]{cell % side, (cell / side) % side, cell / (side * side)};
         float cellLow[3], cellHigh[3];
         for (u32 axis = 0; axis < 3; ++axis) {
-            cellLow[axis] = low[axis] + coordinate[axis] * step[axis] - .001f;
-            cellHigh[axis] = low[axis] + (coordinate[axis]+1) * step[axis] + .001f;
+            cellLow[axis] = low[axis] + coordinate[axis] * step[axis] - cellPadding[axis];
+            cellHigh[axis] = low[axis] + (coordinate[axis]+1) * step[axis] + cellPadding[axis];
         }
         const u32 start = u32(words.size());
         for (u32 i = 0; i < lights.size(); ++i) {

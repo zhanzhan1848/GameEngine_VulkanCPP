@@ -16,6 +16,7 @@
 #include "Engine/Graphics/RenderScene.h"
 #include "Engine/Graphics/Scene/LightSyncSystem.h"
 #include "Engine/Graphics/Scene/WorldLightSnapshot.h"
+#include "Engine/Graphics/Scene/WorldLightGrid.h"
 #include <cmath>
 #include <vector>
 #include <iostream>
@@ -246,9 +247,40 @@ static TestResult TestPackedLightList()
     return TestResult::Passed;
 }
 
+static TestResult TestWorldGridCoordinateRounding() {
+    using namespace primal::graphics;
+    std::array<InstanceData,2> instances{};
+    instances[0].bounds_center = {121.221146f, 0.f, 0.f};
+    instances[1].bounds_center = {53549.36f, 0.f, 0.f};
+    const float x = 46870.84765625f;
+    WorldLightRecord lamp{};
+    lamp.identity[1] = 1;
+    lamp.position_range = {x,.001f,0.f,.002f};
+    const auto grid = BuildWorldLightGrid(instances, {&lamp,1}, 32);
+    TEST_ASSERT(!grid.empty(), "A finite kilometre-scale scene must have a valid grid");
+    // Reproduce the shader arithmetic with the uploaded binary32 values.
+    const std::array<float,3> receiver{x,0.f,0.f};
+    u32 cell = 0;
+    for (u32 axis = 0, stride = 1; axis < 3; ++axis, stride *= grid[1]) {
+        const auto origin = std::bit_cast<float>(grid[4+axis]);
+        const auto inv = std::bit_cast<float>(grid[8+axis]);
+        const auto coordinate = static_cast<u32>(std::floor((receiver[axis]-origin)*inv));
+        TEST_ASSERT(coordinate < grid[1], "The receiver is inside the grid");
+        cell += stride * coordinate;
+    }
+    const auto first = grid[20+cell*2];
+    TEST_ASSERT_EQ(1u, grid[21+cell*2], "The 1 mm receiver-to-light segment must not be culled");
+    TEST_ASSERT_EQ(0u, grid[first], "The only light remains in this cell");
+    instances[0].bounds_center.x = std::bit_cast<float>(0x7fc00000u);
+    TEST_ASSERT(BuildWorldLightGrid(instances, {&lamp,1}, 32).empty(), "Nonfinite bounds must select the full scan");
+    return TestResult::Passed;
+}
+
 int RunLightSyncTests()
 {
     TestSuite suite("Light Sync System Tests (Phase 4.5)");
+    suite.AddTestCase(TestCase("World grid floating-point cell boundary", TestWorldGridCoordinateRounding,
+        "A finite 2 mm radius still encloses a receiver at a rounded 46.8 km cell boundary"));
     suite.AddTestCase(TestCase("World light upload layout and flux", TestPackedLightList,
         "Decode the 65th spot among 256 lights in three different orderings"));
     suite.AddTestCase(TestCase("Sync One Directional Light",
