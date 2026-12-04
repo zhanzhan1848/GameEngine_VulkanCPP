@@ -20,6 +20,7 @@ layout(set=0,binding=6,std140) uniform View {
 layout(set=0,binding=7,std430) readonly buffer Cards {SurfaceCacheCard data[];} cards;
 layout(set=0,binding=8,std430) readonly buffer Owners {SurfaceCacheCardLookup data[];} owners;
 #define WORLD_TABLE_BINDING 9
+#define WORLD_GRID_BINDING 20
 #define GI_SURFACE_TABLE_BINDING 16
 #define GI_SURFACE_GEOMETRY_BINDING 17
 #define GI_LIGHT_TLAS_BINDING 10
@@ -75,7 +76,9 @@ vec4 incidentRadiance(vec3 origin, vec3 ray, float farT, uint pathIndex) {
     if (best == 1e30) return vec4(emitted, any(greaterThan(emitted,vec3(0))) ? 1.0 : 0.0);
     vec3 light = vec3(0);
     if (any(greaterThan(reflectance,vec3(0)))) {
-        for (uint i=0u;i<worldLightCount();++i) {
+        WorldLightCandidates candidates=worldLightCandidates(p);
+        for (uint ordinal=0u; ordinal<candidates.count; ++ordinal) {
+            uint i=worldCandidateIndex(candidates,ordinal);
             vec3 L, incoming;
             for (uint sampleIndex = 0u; sampleIndex < worldLightSampleCount(i); ++sampleIndex) {
                 if (worldLightSample(i, sampleIndex, p, n, L, incoming)) light += incoming * max(dot(n,L),0.0);

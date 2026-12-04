@@ -1,5 +1,5 @@
 // View matrices and the depth attachment come from the same completed host
-// slot. Each page is rendered this frame with the opaque Nanite depth shader.
+// slot. A retained page has the same owner, projection and caster revision.
 struct WorldShadowPage {
     mat4 vp;
     uvec4 owner; // snapshot index, full entity ID, cube face, type

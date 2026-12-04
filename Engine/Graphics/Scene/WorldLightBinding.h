@@ -32,6 +32,8 @@ struct WorldLightBinding {
     u64 shadow_view_bytes{};
     rhi::ResourceHandle sun_info{rhi::handles::INVALID_RESOURCE};
     u64 sun_info_bytes{};
+    rhi::ResourceHandle candidates{rhi::handles::INVALID_RESOURCE};
+    u64 candidate_bytes{};
     rhi::ResourceHandle surface_table{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle surface_geometry{rhi::handles::INVALID_RESOURCE};
     u64 surface_table_bytes{}, surface_geometry_bytes{};

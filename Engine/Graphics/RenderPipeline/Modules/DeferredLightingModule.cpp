@@ -133,6 +133,7 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
     std::vector<DescriptorSetLayoutBinding> layoutBindings(std::begin(bindings), std::end(bindings));
     if (world_lights_) {
         layoutBindings.push_back({35, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
+        layoutBindings.push_back({36, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
         layoutBindings.push_back({33, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
         layoutBindings.push_back({34, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
         for (u32 binding = 20; binding < 25; ++binding) {
@@ -746,13 +747,14 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
             UpdateDesc(device_, descriptor_sets_[cbIdx], params, 20);
             if (world_lights_) {
                 const auto& frame = inputs.world_lights;
-                DescData world[8]{{20, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes}};
+                DescData world[9]{{20, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes}};
                 for (u32 i = 0; i < 4; ++i)
                     world[1 + i] = {21 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
                 world[5] = {33,DescriptorType::StorageBuffer,frame.surface_table,1,frame.surface_table_bytes};
                 world[6] = {34,DescriptorType::StorageBuffer,frame.surface_geometry,1,frame.surface_geometry_bytes};
                 world[7] = {35,DescriptorType::SampledImage,validOrFallback(frame.display_sky,iblCubeFallback)};
-                UpdateDesc(device_, descriptor_sets_[cbIdx], world, 8);
+                world[8] = {36,DescriptorType::StorageBuffer,frame.candidates,1,frame.candidate_bytes};
+                UpdateDesc(device_, descriptor_sets_[cbIdx], world, 9);
                 if (shadow_atlas_) {
                     DescData atlas[7]{{25, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes},
                                      {26, DescriptorType::SampledImage, frame.shadow_atlas},

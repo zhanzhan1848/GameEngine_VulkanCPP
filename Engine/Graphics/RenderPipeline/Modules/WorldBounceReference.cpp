@@ -18,7 +18,7 @@ constexpr DescriptorType types[]{
     DescriptorType::StorageBuffer, DescriptorType::StorageBuffer, DescriptorType::StorageBuffer,
     DescriptorType::StorageBuffer, DescriptorType::StorageBuffer,
     DescriptorType::SampledImage, DescriptorType::Sampler, DescriptorType::StorageBuffer, DescriptorType::StorageBuffer,
-    DescriptorType::StorageBuffer, DescriptorType::StorageBuffer
+    DescriptorType::StorageBuffer, DescriptorType::StorageBuffer, DescriptorType::StorageBuffer
 };
 struct alignas(16) BounceView {
     math::m4x4 inverse_view_projection;
@@ -39,7 +39,7 @@ bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader
     DescriptorSetLayoutBinding bindings[std::size(types)]{};
     for (u32 i=0; i<std::size(types); ++i) {
         bindings[i] = {i,types[i],1,ShaderStage::Compute,nullptr};
-        bindings[i].readonly = types[i] == DescriptorType::StorageBuffer && i < 18;
+        bindings[i].readonly = types[i] == DescriptorType::StorageBuffer && (i < 18 || i == 20);
     }
     set_layout_ = device.CreateDescriptorSetLayout({u32(std::size(types)),bindings});
     if (set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) layout_ = device.CreatePipelineLayout({1,&set_layout_});
@@ -132,6 +132,7 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
     const u64 sizes[]{sizeof(BounceView),u64(cache.card_count)*64,u64(cache.lookup_count)*48,lights.table_bytes,
         lights.geometry_bytes[0],lights.geometry_bytes[1],lights.geometry_bytes[2],lights.geometry_bytes[3]};
     const u64 cacheBytes = reuse_ ? u64(output_desc_.size.x) * output_desc_.size.y * 16 * 32 : 32;
+    DescriptorBufferInfo candidates{lights.candidates,0,lights.candidate_bytes};
     DescriptorBufferInfo history{cache_buffer_,0,cacheBytes};
     DescriptorBufferInfo work{slot.work,0,u64(output_desc_.size.x) * output_desc_.size.y * sizeof(u32)};
     DescriptorImageInfo ii[std::size(images)]{};
@@ -148,6 +149,8 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
             ii[i].imageView = images[i];
             ii[i].imageLayout = types[i] == DescriptorType::StorageImage ? ResourceState::UnorderedAccess : ResourceState::ShaderResource;
             writes[i].imageInfo = &ii[i];
+        } else if (i == 20) {
+            writes[i].bufferInfo = &candidates;
         } else if (i == 19) {
             writes[i].bufferInfo = &work;
         } else if (i == 18) {

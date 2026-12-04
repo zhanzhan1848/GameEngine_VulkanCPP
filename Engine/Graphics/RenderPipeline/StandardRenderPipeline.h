@@ -632,6 +632,7 @@ private:
     void UpdatePerFrame(RenderScene& scene, RenderView& view);
     void BuildRenderGraph(rhi::ResourceHandle backBuffer, u32 currentBufferIndex);
     void CaptureWorldLights(const RenderScene& scene);
+    void UploadWorldLightCandidates(u32 index, WorldLightBinding& frame);
     void RefreshLightingHistory();
     u64 world_geometry_revision_{};
     WorldBounceReference world_bounce_reference_;
@@ -648,11 +649,18 @@ private:
     rhi::ResourceHandle diffuse_sky_cube_{rhi::handles::INVALID_RESOURCE};
     rhi::ShaderHandle world_light_shader_{rhi::handles::INVALID_SHADER};
     std::vector<WorldLightRecord> world_light_records_;
+    u64 candidate_scene_epoch_{~u64(0)}, candidate_revision_{};
+    u32 candidate_cell_capacity_{};
+    std::vector<WorldLightRecord> candidate_lights_;
+    std::vector<u32> candidate_words_;
     u64 surface_scene_epoch_{};
     u64 surface_geometry_epoch_{~u64(0)};
     rhi::ResourceHandle surface_geometry_table_{rhi::handles::INVALID_RESOURCE};
     std::vector<u32> surface_geometry_words_;
     struct WorldLightSlot {
+        rhi::ResourceHandle candidates{rhi::handles::INVALID_RESOURCE};
+        u64 candidate_revision{}, candidate_capacity{};
+        bool candidate_audit{};
         rhi::ResourceHandle surface_geometry{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle surface_table{rhi::handles::INVALID_RESOURCE};
         u64 surface_epoch{~u64(0)}, surface_capacity{};

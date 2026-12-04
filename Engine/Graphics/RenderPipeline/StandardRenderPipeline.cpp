@@ -4,6 +4,7 @@
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Graphics/RenderPipeline/PassChainCapture.h"
 #include "Graphics/Scene/WorldSurfaceGeometry.h"
+#include "Graphics/Scene/WorldLightGrid.h"
 #include "StandardRenderPipeline.h"
 #include "Graphics/Fluid/OceanMesh.h"
 #include "Graphics/Lumen/DDGIFitGrid.h"
@@ -368,8 +369,57 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
     slot.completion = fences.Serial(index);
     frame.table = slot.table;
     frame.table_bytes = bytes;
+    UploadWorldLightCandidates(index,frame);
     frame.slot = index;
     return frame;
+}
+
+void StandardRenderPipeline::UploadWorldLightCandidates(u32 index, WorldLightBinding& frame) {
+    auto& slot=world_light_slots_[index];
+    frame.candidates=slot.table;
+    frame.candidate_bytes=16;
+    const char* option=std::getenv("PRIMAL_VK_LIGHT_GRID");
+    if ((option && std::strcmp(option,"0")==0) || !scene_snapshot_ || scene_snapshot_->NeedsFullRebuild() ||
+        world_light_records_.empty() || (!option && world_light_records_.size()<8)) return;
+    const char* cap=std::getenv("PRIMAL_VK_LIGHT_CELL_CAPACITY");
+    const u32 capacity=u32(std::clamp(cap ? std::atoi(cap) : 32,1,256));
+    if (candidate_scene_epoch_!=surface_scene_epoch_ || capacity!=candidate_cell_capacity_ ||
+        candidate_lights_.size()!=world_light_records_.size() ||
+        std::memcmp(candidate_lights_.data(),world_light_records_.data(),world_light_records_.size()*sizeof(WorldLightRecord))!=0) {
+        candidate_words_=BuildWorldLightGrid(*scene_snapshot_,world_light_records_,capacity);
+        candidate_lights_=world_light_records_;
+        candidate_cell_capacity_=capacity;
+        candidate_scene_epoch_=surface_scene_epoch_;
+        ++candidate_revision_;
+    }
+    if (candidate_words_.empty()) return;
+    const u64 bytes=candidate_words_.size()*sizeof(u32);
+    if (slot.candidate_capacity<bytes) {
+        rhi::BufferDesc desc{};
+        desc.name="WorldLightCandidates"; desc.size=bytes;
+        desc.type=rhi::BufferType::Structured;
+        desc.usage=desc.memoryUsage=rhi::GPUMemoryUsage::Dynamic;
+        desc.bindFlags=u32(rhi::BufferUsageFlags::Storage|rhi::BufferUsageFlags::TransferSrc);
+        auto replacement=device_->CreateBuffer(desc);
+        if (replacement==rhi::handles::INVALID_RESOURCE) return;
+        if (slot.candidates!=rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.candidates);
+        slot.candidates=replacement; slot.candidate_capacity=bytes; slot.candidate_revision=0;
+    }
+    const bool audit=lumencompare::enabled && lumencompare::Selected("SurfaceCache.LightCandidates");
+    if (slot.candidate_revision!=candidate_revision_ || slot.candidate_audit!=audit || audit) {
+        auto* dst=static_cast<u32*>(device_->MapBuffer(slot.candidates));
+        if (!dst) return;
+        if (slot.candidate_revision!=candidate_revision_) std::memcpy(dst,candidate_words_.data(),bytes);
+        dst[14]=audit;
+        if (audit) {
+            dst[7] = 0; // unknown shadow queries
+            std::fill_n(dst+15,5,0u);
+        }
+        device_->UnmapBuffer(slot.candidates);
+        slot.candidate_revision=candidate_revision_;
+        slot.candidate_audit=audit;
+    }
+    frame.candidates=slot.candidates; frame.candidate_bytes=bytes;
 }
 
 static void FillSCLightList(lumen::SurfaceCacheFrameData& fd, const RenderScene* scene) {
@@ -2323,6 +2373,7 @@ void StandardRenderPipeline::ShutdownSubsystems() {
         if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
         if (slot.sun_info != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.sun_info);
         if (slot.surface_geometry != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.surface_geometry);
+        if (slot.candidates != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.candidates);
         slot = {};
     }
     world_bounce_reference_.Shutdown(*device_);

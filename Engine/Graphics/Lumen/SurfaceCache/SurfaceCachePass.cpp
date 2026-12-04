@@ -1587,6 +1587,7 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         b[15].readonly = true;
         std::vector<DescriptorSetLayoutBinding> layoutBindings(std::begin(bindings), std::end(bindings));
         if (world_lights_) {
+            layoutBindings.push_back({33, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
             layoutBindings.push_back({31, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
             layoutBindings.push_back({32, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
             layoutBindings.push_back({29, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});
@@ -4356,7 +4357,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 // direct·ρ/π 同样稳定。
                 const ResourceHandle prevLightingAtlas = lighting_atlas_[feedbackIdx];
                 // Vulkan 17 项 / Metal 15 项（[E0-B] nodirect 输出各 +1）。
-                DescriptorData evalParams[33];
+                DescriptorData evalParams[34];
                 u32 evalParamCount = 0;
                 // [WRC 计划 Stream D2]: 页表缓冲（页表模式用真表；关闭时绑
                 // stand-in，flag=0 shader 不读）。
@@ -4474,6 +4475,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 const u32 evalSlot = world_lights_ ? frame_data.world_lights.slot : frameIdx;
                 if (world_lights_) {
                     const auto& frame = frame_data.world_lights;
+                    evalParams[evalParamCount++] = {33,DescriptorType::StorageBuffer,frame.candidates,1,frame.candidate_bytes};
                     evalParams[evalParamCount++] = {31,DescriptorType::StorageBuffer,frame.surface_table,1,frame.surface_table_bytes};
                     evalParams[evalParamCount++] = {32,DescriptorType::StorageBuffer,frame.surface_geometry,1,frame.surface_geometry_bytes};
                     evalParams[evalParamCount++] = {29, DescriptorType::SampledImage, frame.diffuse_sky};
@@ -4602,6 +4604,13 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 u32 groups = (total_texels + 255) / 256;
                 cmd->Dispatch(groups, 1, 1);
                 if (lumencompare::enabled) {
+                    if (world_lights_ && lumencompare::Selected("SurfaceCache.LightCandidates") &&
+                        frame_data.world_lights.candidate_bytes>=80) {
+                        const auto& binding=frame_data.world_lights;
+                        cmd->MemoryBarrier(PipelineStage::ComputeShader,PipelineStage::Transfer,
+                                           AccessFlag::ShaderWrite,AccessFlag::TransferRead);
+                        lumencompare::BufferSlice(device_,cmd,"SurfaceCache.LightCandidates","counts",binding.candidates,0,80);
+                    }
                     if (world_lights_ && lumencompare::Selected("SurfaceCache.WorldLights")) {
                         const auto& frame = frame_data.world_lights;
                         cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::Transfer, AccessFlag::HostWrite, AccessFlag::TransferRead);

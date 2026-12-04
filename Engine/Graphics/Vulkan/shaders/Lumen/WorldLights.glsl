@@ -41,6 +41,10 @@ uint worldLightCount() {
     return count;
 }
 
+#ifdef WORLD_GRID_BINDING
+#include "../Lumen/WorldLightGrid.glsl"
+#endif
+
 #ifdef GI_SURFACE_TABLE_BINDING
 const uint meshSampleSide=4u;
 vec3 worldEmitterVector(uint base) {
@@ -139,6 +143,13 @@ bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out
         if ((type == 1u || type == 2u) && ready && worldLights.header.w > 0u)
             visibility = worldAtlasVisibility(index, light, world, normal);
 #endif
+#ifdef WORLD_GRID_AUDIT
+        bool audit=worldGrid.words.length()>=20 && worldGrid.words[0]==0x574c4731u && worldGrid.words[14]!=0u;
+        if (audit) {
+            if (visibility < 0) atomicAdd(worldGrid.words[19],1u);
+            else atomicAdd(worldGrid.words[18],1u);
+        }
+#endif
         if (visibility < 0) {
 #ifdef GI_SURFACE_TABLE_BINDING
             if (type==3u && light.coneBias.w>0.0)
@@ -151,6 +162,9 @@ bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out
             worldEmitterEndpoint=uvec2(0xffffffffu);
 #endif
         }
+#ifdef WORLD_GRID_AUDIT
+        if (audit && visibility < 0) atomicAdd(worldGrid.words[7],1u);
+#endif
         if (visibility != 1) return false;
     }
     incoming = light.colorIntensity.rgb * (light.colorIntensity.w * attenuation);

@@ -99,6 +99,7 @@ const float SHADOW_SPECULAR_SCALE = 0.35;
 #ifdef PRIMAL_WORLD_LIGHTS
 layout(set=0,binding=35) uniform textureCube displaySky;
 #define WORLD_TABLE_BINDING 20
+#define WORLD_GRID_BINDING 36
 #define GI_SURFACE_TABLE_BINDING 33
 #define GI_SURFACE_GEOMETRY_BINDING 34
 #define GI_LIGHT_TLAS_BINDING 21
@@ -520,7 +521,9 @@ void main() {
 
 #ifdef PRIMAL_WORLD_LIGHTS
     vec3 Lo = vec3(0.0);
-    for (uint i = 0u; i < worldLightCount(); ++i) {
+    WorldLightCandidates candidates=worldLightCandidates(worldPos);
+    for (uint ordinal=0u; ordinal<candidates.count; ++ordinal) {
+        uint i=worldCandidateIndex(candidates,ordinal);
         for (uint sampleIndex = 0u; sampleIndex < worldLightSampleCount(i); ++sampleIndex) {
             vec3 towardLight, incoming;
             if (!worldLightSample(i, sampleIndex, worldPos, N, towardLight, incoming)) continue;
