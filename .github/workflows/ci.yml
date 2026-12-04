@@ -379,8 +379,8 @@ jobs:
           $runVulkanTests = $env:PRIMAL_CI_RUN_VULKAN_TESTS -eq '1'
           $exclude = ''
           if (-not $runVulkanTests) {
-            $exclude = '-E "TestVulkan.*"'
-            Write-Host '::warning::TestVulkan* excluded (no Vulkan runtime assumed on this runner); set PRIMAL_CI_RUN_VULKAN_TESTS=1 to run them'
+            $exclude = '-E "TestVulkan.*|PlayerVulkan.*"'
+            Write-Host '::warning::TestVulkan* and PlayerVulkan* excluded (no Vulkan runtime assumed on this runner); set PRIMAL_CI_RUN_VULKAN_TESTS=1 to run them'
           }
           # TestVTSVTRuntime 在无显示会话下挂 600s（Timeout 档），一并排除。
           if ($exclude -ne '') { $exclude = $exclude.TrimEnd('"') + '|TestVTSVTRuntime"' }

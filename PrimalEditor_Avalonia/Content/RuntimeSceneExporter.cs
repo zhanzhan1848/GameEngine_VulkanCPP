@@ -136,7 +136,6 @@ public static class RuntimeSceneExporter
         if (!isTemplate && File.Exists(catalog))
             sb.AppendLine($"player_ui \"{ToPackagePath(ctx, Path.GetFullPath(catalog), scene.Name)}\"");
         AppendEnvironment(sb, scene);
-
         if (!isTemplate) {
             foreach (var (field, value) in new[] { ("env_display", scene.Environment.EnvMapPath),
                                                   ("env_diffuse", scene.Environment.DiffuseEnvMapPath) }) {

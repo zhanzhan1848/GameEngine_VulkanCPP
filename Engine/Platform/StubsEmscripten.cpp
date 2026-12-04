@@ -28,8 +28,12 @@ std::mutex& asset_mutex() {
     static std::mutex m;
     return m;
 }
-std::unordered_map<id::id_type, graphics::rhi::RHIMeshAsset>& asset_table() {
-    static std::unordered_map<id::id_type, graphics::rhi::RHIMeshAsset> t;
+struct MeshEntry {
+    graphics::rhi::RHIMeshAsset asset;
+    std::shared_ptr<const graphics::WorldSurfaceMaterial> surface;
+};
+std::unordered_map<id::id_type, MeshEntry>& asset_table() {
+    static std::unordered_map<id::id_type, MeshEntry> t;
     return t;
 }
 std::unordered_map<id::id_type, std::unique_ptr<graphics::rhi::RHIGpuMesh>>& gpu_mesh_table() {
@@ -59,7 +63,7 @@ graphics::rhi::RHIDeviceBase* first_device() {
 id::id_type register_mesh_asset(graphics::rhi::RHIMeshAsset& asset) {
     std::lock_guard<std::mutex> lock(asset_mutex());
     id::id_type id = next_mesh_id++;
-    asset_table()[id] = std::move(asset);
+    asset_table().emplace(id, MeshEntry{std::move(asset), {}});
     return id;
 }
 
@@ -75,7 +79,7 @@ bool get_rhi_mesh_asset(id::id_type id, graphics::rhi::RHIMeshAsset& out) {
     std::lock_guard<std::mutex> lock(asset_mutex());
     auto it = asset_table().find(id);
     if (it == asset_table().end()) return false;
-    out = it->second;
+    out = it->second.asset;
     return true;
 }
 
@@ -125,13 +129,34 @@ id::id_type get_rhi_mesh_id(id::id_type geometry_id) {
     return geometry_id;
 }
 
+std::vector<id::id_type> get_base_mesh_parts(id::id_type id) {
+    // Browser loaders register each decoded primitive with its own content ID.
+    std::lock_guard lock(asset_mutex());
+    if (!asset_table().contains(id)) return {};
+    return {id};
+}
+
+void attach_mesh_surfaces(id::id_type id, const WorldSurfaceTable& materials) {
+    std::lock_guard lock(asset_mutex());
+    const auto mesh = asset_table().find(id);
+    if (mesh == asset_table().end()) return;
+    const auto material = materials.find(mesh->second.asset.material_idx);
+    if (material != materials.end() && material->second) mesh->second.surface = material->second;
+}
+
+std::shared_ptr<const graphics::WorldSurfaceMaterial> get_mesh_surface(id::id_type id) {
+    std::lock_guard lock(asset_mutex());
+    const auto mesh = asset_table().find(id);
+    return mesh == asset_table().end() ? nullptr : mesh->second.surface;
+}
+
 // The browser owns the decoded mesh in this table. Build the same BLAS
 // as native once per mesh, without a disk cache in MEMFS.
 std::shared_ptr<const graphics::ray_geometry::MeshBLAS> get_rhi_mesh_blas(id::id_type id) {
     std::lock_guard lock(asset_mutex());
     auto it = asset_table().find(id);
     if (it == asset_table().end()) return {};
-    auto& asset = it->second;
+    auto& asset = it->second.asset;
     if (!asset.triangle_blas)
         asset.triangle_blas = graphics::ray_geometry::BuildMeshBLAS(asset);
     return asset.triangle_blas;
@@ -140,14 +165,14 @@ std::shared_ptr<const graphics::ray_geometry::MeshBLAS> get_rhi_mesh_blas(id::id
 bool get_rhi_mesh_card_bake(id::id_type id, graphics::rhi::RHICardBakeData& out) {
     std::lock_guard lock(asset_mutex());
     auto it = asset_table().find(id);
-    out = it == asset_table().end() ? graphics::rhi::RHICardBakeData{} : it->second.card_bake;
+    out = it == asset_table().end() ? graphics::rhi::RHICardBakeData{} : it->second.asset.card_bake;
     return !out.cards.empty();
 }
 
 bool has_rhi_mesh_card_bake(id::id_type id) {
     std::lock_guard lock(asset_mutex());
     auto it = asset_table().find(id);
-    return it != asset_table().end() && !it->second.card_bake.cards.empty();
+    return it != asset_table().end() && !it->second.asset.card_bake.cards.empty();
 }
 
 // 签名必须与 ContentToEngine.h 的声明逐参一致（第 4 参 preferred_device 带默认

@@ -82,7 +82,7 @@ def verify(exe, root):
     results = {}
     for name, lights in (('mixed',LIGHTS), ('empty','')):
         package = root / (name + '.primalrun')
-        package.write_text(BASE + lights)
+        package.write_bytes((BASE + lights).encode('utf-8'))
         normal = capture(exe, package, False, root / name / 'render')
         borrowed = capture(exe, package, True, root / name / 'external')
         if normal != borrowed:

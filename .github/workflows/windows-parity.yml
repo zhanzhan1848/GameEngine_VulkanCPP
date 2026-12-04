@@ -51,12 +51,14 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - name: Build exporter and package the four cameras
+      - name: Build exporter and package the four cameras and scripted door
         run: |
           dotnet publish Tools/PrimalBuild/PrimalBuild.csproj -c Release --nologo -o "$RUNNER_TEMP/gi-exporter"
           python3 Testing/DynamicGI/player_bounce_room.py gi-room-inputs --exporter "$RUNNER_TEMP/gi-exporter/PrimalBuild"
-          mkdir gi-room-package
+          python3 Testing/DynamicGI/player_door_response.py gi-door-inputs --exporter "$RUNNER_TEMP/gi-exporter/PrimalBuild"
+          mkdir -p gi-room-package/door
           cp -R gi-room-inputs/{onscreen,offscreen,panel,sealed}-world gi-room-inputs/reference.json gi-room-package/
+          cp -R gi-door-inputs/offscreen-world gi-door-inputs/reference.json gi-room-package/door/
       - uses: actions/upload-artifact@v4
         with:
           name: dynamic-gi-room-inputs
@@ -360,9 +362,28 @@ jobs:
           $env:PYTHONUTF8 = '1'
           $env:PRIMAL_GI_VIS_DIVISOR = '4'
           $env:PRIMAL_SC_RADIOSITY_STRIDE = '4'
-          & $python.Source Testing/DynamicGI/player_bounce_room.py $out --player $player --bounce-samples 256 --spacing 64
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $roomOut = & $python.Source Testing/DynamicGI/player_bounce_room.py $out --player $player --bounce-samples 256 --spacing 64 2>&1
+          $rc = $LASTEXITCODE
+          $roomOut | ForEach-Object { Write-Output $_ }
+          if ($rc -ne 0) {
+            $tail = ($roomOut | Select-Object -Last 6) -join ' | '
+            Write-Output "::error::gi_room bounce failed (rc=$rc): $tail"
+            exit $rc
+          }
           if (!(Test-Path -LiteralPath "$out/native-measurements.json")) { throw 'Missing two-room measurements' }
+          $m = Get-Content -LiteralPath "$out/native-measurements.json" -Raw | ConvertFrom-Json
+          Write-Output "::notice::gi_room PASS onscreen=$($m.measured.onscreen.indirect -join ',') offscreen=$($m.measured.offscreen.indirect -join ',') sealed=$($m.measured.sealed.indirect -join ',') panel=$($m.measured.panel.direct -join ',')"
+          $doorDir = Join-Path $out 'door'
+          $doorOut = & $python.Source Testing/DynamicGI/player_door_response.py $doorDir --player $player 2>&1
+          $drc = $LASTEXITCODE
+          $doorOut | ForEach-Object { Write-Output $_ }
+          if ($drc -ne 0) {
+            $dtail = ($doorOut | Select-Object -Last 6) -join ' | '
+            Write-Output "::error::gi_room door failed (rc=$drc): $dtail"
+            exit $drc
+          }
+          $dr = Get-Content -LiteralPath "$doorDir/native-door/door-response.json" -Raw | ConvertFrom-Json
+          Write-Output "::notice::gi_door PASS close_frames=$($dr.transitions.close.settled_frames) reopen_frames=$($dr.transitions.reopen.settled_frames)"
 
       - name: Upload Vulkan Dynamic GI evidence
         if: ${{ !cancelled() && (steps.gi_analytic.outcome != 'skipped' || steps.gi_player.outcome != 'skipped' || steps.gi_room.outcome != 'skipped') }}
@@ -497,21 +518,26 @@ jobs:
         shell: powershell
         run: |
           $red = $false
+          $verdictParts = @()
           foreach ($result in @('analytic=${{ steps.gi_analytic.outcome }}', 'player=${{ steps.gi_player.outcome }}', 'two-room=${{ steps.gi_room.outcome }}')) {
             Write-Output "[verdict] Vulkan Dynamic GI $result"
+            $verdictParts += $result
             if ($result -notlike '*=success') { $red = $true }
           }
           foreach ($g in @(@{ n = 'harness'; f = 'ci-out/harness_gate_exit.txt' },
                            @{ n = 'parity';  f = 'ci-out/parity_gate_exit.txt' })) {
             if (Test-Path $g.f) {
               $v = (Get-Content $g.f -Raw).Trim()
+              $verdictParts += "$($g.n)=$v"
               if ($v -eq '0') { Write-Output "[verdict] $($g.n): PASS" }
               else { Write-Output "[verdict] $($g.n): FAIL (exit $v)"; $red = $true }
             } else {
+              $verdictParts += "$($g.n)=missing"
               Write-Output "[verdict] $($g.n): no result recorded (earlier step did not run)"
               $red = $true
             }
           }
+          Write-Output "::notice::winparity verdict $($verdictParts -join ' ')"
           # Build / configure / shader / unit-test steps fail fast on their
           # own; reaching this step means they were green.
           if ($red) {

@@ -60,7 +60,7 @@ def make_materials(directory):
                   connections=[dict(from_node=0,from_pin=0,to_node=1,to_pin=4)]))
 
 
-def prepare(exporter, directory):
+def prepare(exporter, directory, door_script=None):
     project = directory/'input'
     materials = project/'Content/Materials'
     materials.mkdir(parents=True)
@@ -70,13 +70,26 @@ def prepare(exporter, directory):
     walls = [entity(name,transform(tuple((a+b)*.5 for a,b in zip(lo,hi)),tuple(b-a for a,b in zip(lo,hi))),
                     component('meshRenderer',BuiltinMesh=2, MaterialGuids=[guid(color)]))
              for name,lo,hi,color in boxes]
+    poses = CAMERAS.items()
+    if door_script is not None:
+        scripts = project/'Content/Scripts'
+        scripts.mkdir()
+        (scripts/'door.lua').write_text(door_script, encoding='utf-8')
+        save(scripts/'door.lua.meta',dict(MetaVersion=1,Guid=guid('door.lua'),Importer='UnknownImporter',Settings={}))
+        name, lo, hi, color = next(box for box in BOXES if box[0] == 'door')
+        center = [(a+b)*.5 for a,b in zip(lo,hi)]
+        center[1] += 3
+        walls.append(entity(name, transform(center, tuple(b-a for a,b in zip(lo,hi))),
+                            component('meshRenderer', BuiltinMesh=2, MaterialGuids=[guid(color)]),
+                            component('scriptLua', ScriptAssetGuid=guid('door.lua'), ScriptName='door.lua')))
+        poses = [('offscreen', CAMERAS['offscreen'])]
     spot = entity('spot',transform(SOURCE),component('light',LightType=2,ColorR=1.,ColorG=1.,ColorB=1.,
                   Intensity=FLUX,Range=0.,UmbraAngle=math.radians(20),PenumbraAngle=math.radians(30),
                   CastShadow=True,Photometric=True))
     scene_id = guid('scene')
     save(project/'Rooms.primal',dict(SchemaVersion=2,ProjectGuid=guid('project'),Name='Rooms',
          BuildConfig='Debug',DefaultScene=scene_id,Scenes=[scene_id]))
-    for pose,(eye,target) in CAMERAS.items():
+    for pose,(eye,target) in poses:
         d = [v-w for v,w in zip(target,eye)]
         angles = (-math.atan2(d[1],math.hypot(d[0],d[2])),math.atan2(d[0],d[2]),0.)
         camera = entity('camera',transform(eye,rotation=angles),component('camera',ProjectionType=0,
@@ -93,8 +106,23 @@ def prepare(exporter, directory):
         rows=scene.read_text().splitlines()
         if rows.count('builtin box')!=len(walls) or sum(v.startswith('tex 0 ') for v in rows)!=len(walls):
             raise ValueError(f'Export failed to retain all {len(walls)} textured boxes in {scene}')
+        if door_script is not None:
+            script, = [row.split('"')[1] for row in rows if row.startswith('script "')]
+            if Path(script).is_absolute() or (scene.parent/script).read_text(encoding='utf-8') != door_script:
+                raise ValueError(f'Export failed to package the door script in {scene}')
     project.rename(directory/'disconnected-source')
     save(directory/'reference.json',reference(boxes,96,True))
+
+
+def capture_environment(output, samples_per_receiver, receiver_spacing, frames, passes, rois):
+    env=dict(os.environ, PRIMAL_RENDER_SCALE='.5',PRIMAL_TONE_ADAPT='0',PRIMAL_TONE_EV='0',
+             PRIMAL_VK_WORLD_BOUNCE_SAMPLES=str(samples_per_receiver),PRIMAL_VK_WORLD_BOUNCE_REUSE='1',
+             PRIMAL_VK_WORLD_BOUNCE_SPACING=str(receiver_spacing),
+             PRIMAL_VK_WORLD_SKY_SAMPLES='0',LUMEN_COMPARE_DIR=str(output),
+             LUMEN_COMPARE_FRAMES=frames, LUMEN_COMPARE_PASSES=passes,LUMEN_COMPARE_TEXTURE_ROIS=';'.join(rois))
+    env.pop('PRIMAL_LIGHTING_DEBUG',None)
+    env.pop('PRIMAL_VK_WORLD_BOUNCE_REFERENCE',None)
+    return env
 
 
 def capture(player, directory, pose, run_name, samples_per_receiver=128, receiver_spacing=16):
@@ -107,24 +135,26 @@ def capture(player, directory, pose, run_name, samples_per_receiver=128, receive
     rois=['DeferredLighting/DeferredOutput@956,536,8,8','FusionIndirect/FusionIndirect@956,536,8,8',
           f'WorldBounceReference/WorldBounceIrradiance@{(columns-1)//2},{(rows-1)//2},2,2','GI.GBuffer/albedo@956,536,8,8',
           'GI.GBuffer/depth@956,536,8,8','GI.GBuffer/normal@956,536,8,8']
-    env=dict(os.environ, PRIMAL_RENDER_SCALE='.5',PRIMAL_TONE_ADAPT='0',PRIMAL_TONE_EV='0',
-             PRIMAL_VK_WORLD_BOUNCE_SAMPLES=str(samples_per_receiver),PRIMAL_VK_WORLD_BOUNCE_REUSE='1',
-             PRIMAL_VK_WORLD_BOUNCE_SPACING=str(receiver_spacing),
-             PRIMAL_VK_WORLD_SKY_SAMPLES='0',LUMEN_COMPARE_DIR=str(output),
-             LUMEN_COMPARE_FRAMES='32,40', LUMEN_COMPARE_PASSES=passes,LUMEN_COMPARE_TEXTURE_ROIS=';'.join(rois))
-    env.pop('PRIMAL_LIGHTING_DEBUG',None)
-    env.pop('PRIMAL_VK_WORLD_BOUNCE_REFERENCE',None)
+    env = capture_environment(output, samples_per_receiver, receiver_spacing, '32,40', passes, rois)
     log_path = output/'player.log'
-    with log_path.open('w') as log:
-        subprocess.run([player,'--backend','vulkan','--world-gi','--debug','--offscreen','--fixed',
-                        '--world',world,'--width','1920','--height','1080','--record',output/'final',
-                        '--record-frames','2','--record-every','39'],env=env,stdout=log,stderr=subprocess.STDOUT,
-                       timeout=180,check=True)
-    log=log_path.read_text(errors='replace')
-    if 'validation layers enabled' not in log or '[Vulkan validation] ERROR:' in log:
-        raise ValueError(f'Expected clean Vulkan validation at {log_path}')
-    if f'[WorldBounceReference] grid={columns}x{rows} cosine_samples={samples_per_receiver} ' not in log:
-        raise ValueError(f'Unexpected one-bounce grid or ray budget at {log_path}')
+    try:
+        with log_path.open('w') as log:
+            subprocess.run([player,'--backend','vulkan','--world-gi','--debug','--offscreen','--fixed',
+                            '--world',world,'--width','1920','--height','1080','--record',output/'final',
+                            '--record-frames','2','--record-every','39'],env=env,stdout=log,stderr=subprocess.STDOUT,
+                           timeout=180,check=True)
+        log=log_path.read_text(errors='replace')
+        if 'validation layers enabled' not in log or '[Vulkan validation] ERROR:' in log:
+            raise ValueError(f'Expected clean Vulkan validation at {log_path}')
+        if f'[WorldBounceReference] grid={columns}x{rows} cosine_samples={samples_per_receiver} ' not in log:
+            raise ValueError(f'Unexpected one-bounce grid or ray budget at {log_path}')
+    except Exception:
+        if log_path.exists():
+            lines = log_path.read_text(errors='replace').splitlines()
+            interesting = [ln for ln in lines if 'ERROR' in ln or 'Validation' in ln or 'failed' in ln or '[player]' in ln]
+            for ln in (interesting[-12:] or lines[-12:]):
+                print(f'[{pose}] {ln}', flush=True)
+        raise
     return output
 
 
