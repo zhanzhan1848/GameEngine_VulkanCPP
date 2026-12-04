@@ -97,19 +97,23 @@ def prepare(exporter, directory):
     save(directory/'reference.json',reference(boxes,96,True))
 
 
-def capture(player, directory, pose, run_name):
+def capture(player, directory, pose, run_name, samples_per_receiver=128, receiver_spacing=16):
     world = directory/(pose+'-world')/'project.primalworld'
     output = directory / (pose + '-' + run_name)
     output.mkdir(parents=True)
     passes='DeferredLighting,FusionIndirect,WorldBounceReference,SurfaceCache.WorldLights,SurfaceCache.Policy,GI.GBuffer'
+    columns = (1920 + receiver_spacing - 1) // receiver_spacing
+    rows = (1080 + receiver_spacing - 1) // receiver_spacing
     rois=['DeferredLighting/DeferredOutput@956,536,8,8','FusionIndirect/FusionIndirect@956,536,8,8',
-          'WorldBounceReference/WorldBounceIrradiance@59,33,2,2','GI.GBuffer/albedo@956,536,8,8',
+          f'WorldBounceReference/WorldBounceIrradiance@{(columns-1)//2},{(rows-1)//2},2,2','GI.GBuffer/albedo@956,536,8,8',
           'GI.GBuffer/depth@956,536,8,8','GI.GBuffer/normal@956,536,8,8']
     env=dict(os.environ, PRIMAL_RENDER_SCALE='.5',PRIMAL_TONE_ADAPT='0',PRIMAL_TONE_EV='0',
-             PRIMAL_VK_WORLD_BOUNCE_SAMPLES='128',PRIMAL_VK_WORLD_BOUNCE_REUSE='1',
+             PRIMAL_VK_WORLD_BOUNCE_SAMPLES=str(samples_per_receiver),PRIMAL_VK_WORLD_BOUNCE_REUSE='1',
+             PRIMAL_VK_WORLD_BOUNCE_SPACING=str(receiver_spacing),
              PRIMAL_VK_WORLD_SKY_SAMPLES='0',LUMEN_COMPARE_DIR=str(output),
              LUMEN_COMPARE_FRAMES='32,40', LUMEN_COMPARE_PASSES=passes,LUMEN_COMPARE_TEXTURE_ROIS=';'.join(rois))
     env.pop('PRIMAL_LIGHTING_DEBUG',None)
+    env.pop('PRIMAL_VK_WORLD_BOUNCE_REFERENCE',None)
     log_path = output/'player.log'
     with log_path.open('w') as log:
         subprocess.run([player,'--backend','vulkan','--world-gi','--debug','--offscreen','--fixed',
@@ -119,6 +123,8 @@ def capture(player, directory, pose, run_name):
     log=log_path.read_text(errors='replace')
     if 'validation layers enabled' not in log or '[Vulkan validation] ERROR:' in log:
         raise ValueError(f'Expected clean Vulkan validation at {log_path}')
+    if f'[WorldBounceReference] grid={columns}x{rows} cosine_samples={samples_per_receiver} ' not in log:
+        raise ValueError(f'Unexpected one-bounce grid or ray budget at {log_path}')
     return output
 
 
@@ -166,6 +172,8 @@ if __name__ == '__main__':
     parser.add_argument('--exporter', type=Path, help='Build four portable packages in a new directory')
     parser.add_argument('--player', type=Path, help='Run and verify all four packages')
     parser.add_argument('--run-name', default='native')
+    parser.add_argument('--bounce-samples', type=int, choices=(64,128,256,512), default=128)
+    parser.add_argument('--spacing', type=int, choices=(16,32,48,64), default=16)
     args = parser.parse_args()
     root = args.directory.resolve()
     if args.exporter:
@@ -173,7 +181,7 @@ if __name__ == '__main__':
     if args.player:
         results = {}
         for pose in CAMERAS:
-            output = capture(args.player.resolve(), root, pose, args.run_name)
+            output = capture(args.player.resolve(), root, pose, args.run_name, args.bounce_samples, args.spacing)
             results[pose] = read_pixels(output)
             save(output / 'measurements.json', results[pose])
         reference_values = json.loads((root / 'reference.json').read_text())
