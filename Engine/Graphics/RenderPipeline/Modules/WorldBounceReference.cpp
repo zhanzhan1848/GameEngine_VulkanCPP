@@ -227,6 +227,9 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
             math::v2 jitter{};
             const bool valid = jitterProvider(jitter);
             BounceView view{inv,{jitter.x,jitter.y,0,0},{cache.card_count,cache.lookup_count,valid ? samples_ : 0u,0}};
+            // Independent receiver observers can restrict extra integration to the
+            // exact requested capture ordinals. Production consumes jitter.xy only.
+            if (lumencompare::ordinal) view.jitter.z = lumencompare::enabled ? float(lumencompare::ordinal) : -1.f;
             if (reuse_ && valid && lights.scene_epoch && cache.material_capture_revision &&
                 lights.immutable_material != handles::INVALID_RESOURCE) {
                 if (!have_camera_ || std::memcmp(&previous_camera_,&inv,sizeof(inv)) != 0) {
