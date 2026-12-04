@@ -66,8 +66,11 @@ int environmentAnyHit(vec3 origin,vec3 direction,float nearT,float farT) {
                 if (coverage<0) return -1;
                 if (coverage==0) continue;
                 if (t>=farT-2e-5 && t>nearT+2e-5 &&
-                    worldEmitterEndpoint.x!=0xffffffffu && worldEmitterEndpoint.x==instance.identity.y &&
-                    (worldEmitterEndpoint.y==0xffffffffu || worldEmitterEndpoint.y==floatBitsToUint(triangle.a.w))) continue;
+                    worldEmitterEndpoint.x!=0xffffffffu) {
+                    if (worldEmitterEndpoint.y==0xffffffffu) {
+                        if (worldDisplayMeshOwner(instance.identity.y)==worldEmitterEndpoint.x) continue;
+                    } else if (worldEmitterEndpoint==uvec2(instance.identity.y,floatBitsToUint(triangle.a.w))) continue;
+                }
 #endif
                 if(t<=nearT+2e-5||t>=farT-2e-5){endpoint=true;continue;}
                 return 1;

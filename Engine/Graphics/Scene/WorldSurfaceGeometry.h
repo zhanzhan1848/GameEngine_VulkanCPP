@@ -9,12 +9,14 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
+#include <unordered_map>
 
 namespace primal::graphics {
 
 // Instance identity and primitive identity come directly from the current
 // scene TLAS and the unsorted source index buffer, independent of BLAS order.
 inline bool BuildWorldSurfaceGeometry(const RenderSceneSnapshot& scene,
+                                      const std::unordered_map<id::id_type, std::vector<id::id_type>>& meshParts,
                                       std::vector<u32>& words) {
     const auto& instances = scene.GetInstanceData();
     constexpr size_t maxWords = (128ull << 20) / sizeof(u32);
@@ -23,6 +25,20 @@ inline bool BuildWorldSurfaceGeometry(const RenderSceneSnapshot& scene,
     words[0] = 0x53555631u;
     words[1] = u32(instances.size());
     std::vector<u32> emitters; // 16 words per luminous triangle (owner, primitive, material, positions, area)
+    // Bit 0 identifies explicit mesh emitters. Higher bits carry the TLAS
+    // ordinal of a model's primary part for analytic rectangle ownership.
+    if (!meshParts.empty()) {
+        std::unordered_map<id::id_type, u32> ordinal;
+        for (u32 i = 0; i < instances.size(); ++i) ordinal.emplace(instances[i].entity_id, i);
+        for (const auto& [entity, children] : meshParts) {
+            const auto parent = ordinal.find(entity);
+            if (parent == ordinal.end()) continue;
+            for (auto child : children) {
+                const auto part = ordinal.find(child);
+                if (part != ordinal.end()) words[4 + 4 * part->second + 3] = (parent->second + 1) << 1;
+            }
+        }
+    }
     auto& draw = nanite::GPUDrivenDrawPipeline::Get();
     for (u32 i = 0; i < instances.size(); ++i) {
         const auto& inst = instances[i];
@@ -78,7 +94,7 @@ inline bool BuildWorldSurfaceGeometry(const RenderSceneSnapshot& scene,
         // Classify by the total world-space area of this mesh. All faces of
         // a luminaire share one estimator, including back faces of thin shells.
         if (totalArea > 1.f) emitters.resize(firstEmitter);
-        else if (emitters.size() != firstEmitter) words[record+3] = 1;
+        else if (emitters.size() != firstEmitter) words[record+3] |= 1;
     }
     if (words.size() + emitters.size() > maxWords) return false;
     words[2] = u32(emitters.size()/16);

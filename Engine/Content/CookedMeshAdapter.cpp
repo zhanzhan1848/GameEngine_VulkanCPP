@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 
 namespace primal::content
 {
@@ -82,7 +83,6 @@ namespace primal::content
         {
             std::size_t begin;
             std::size_t end;
-            std::uint32_t group_index;
             std::uint32_t lod_id;
             float threshold;
         };
@@ -335,7 +335,8 @@ namespace primal::content
             return false;
         }
 
-        std::vector<mesh_record> meshes;
+        std::map<std::uint32_t, std::vector<mesh_record>> levels;
+        std::size_t total_meshes = 0;
         for (std::uint32_t lod = 0; lod < source_lod_group_count; ++lod)
         {
             std::uint32_t mesh_count{};
@@ -353,72 +354,51 @@ namespace primal::content
                     set_error(error, "invalid packed mesh body");
                     return false;
                 }
-                record.group_index = lod;
-                meshes.push_back(record);
+                // A cooked model group contains submeshes from multiple levels.
+                // The unnumbered base level and explicit level zero are equivalent.
+                const auto level = record.lod_id == UINT32_MAX ? 0u : record.lod_id;
+                if (++total_meshes >= (1u << 16)) {
+                    set_error(error, "too many normalized submeshes");
+                    return false;
+                }
+                levels[level].push_back(record);
             }
         }
 
         std::vector<ModelSurfaceMaterial> surfaceData;
-        if (meshes.empty() || !finish_scene(input, material_count, surfaceData))
-        {
-            set_error(error, meshes.empty() ? "scene contains no meshes" : "unexpected trailing scene data");
+        if (levels.empty() || !finish_scene(input, material_count, surfaceData)) {
+            set_error(error, levels.empty() ? "scene contains no meshes" : "unexpected trailing scene data");
             return false;
         }
-        if (source_lod_group_count >= (1u << 16))
-        {
-            set_error(error, "too many normalized LOD groups");
-            return false;
-        }
-
-        if (surfaces && !surfaceData.empty()) {
-            for (std::size_t i = 0; i < entries.size(); ++i)
-                entries[i].surface = std::move(surfaceData[i]);
-            *surfaces = std::move(entries);
-        }
-
         float previous_threshold{};
         bool have_previous_threshold = false;
-        for (std::uint32_t group_index = 0; group_index < source_lod_group_count; ++group_index)
-        {
-            const auto first = std::find_if(meshes.begin(), meshes.end(),
-                [group_index](const mesh_record& mesh) { return mesh.group_index == group_index; });
-            if (first == meshes.end()) return false;
-            if (have_previous_threshold && first->threshold <= previous_threshold)
-            {
+        append_value(geometry_blob, static_cast<std::uint32_t>(levels.size()));
+        for (const auto& [level, meshes] : levels) {
+            const float threshold = meshes.front().threshold;
+            if (have_previous_threshold && threshold <= previous_threshold) {
                 set_error(error, "LOD thresholds are not strictly increasing");
+                geometry_blob.clear();
                 return false;
             }
-            previous_threshold = first->threshold;
+            previous_threshold = threshold;
             have_previous_threshold = true;
-        }
-
-        append_value(geometry_blob, source_lod_group_count);
-        for (std::uint32_t group_index = 0; group_index < source_lod_group_count; ++group_index)
-        {
-            const auto first = std::find_if(meshes.begin(), meshes.end(),
-                [group_index](const mesh_record& mesh) { return mesh.group_index == group_index; });
-            const auto count = static_cast<std::uint32_t>(std::count_if(
-                meshes.begin(), meshes.end(),
-                [group_index](const mesh_record& mesh) { return mesh.group_index == group_index; }));
-
             std::size_t bodies_size = 0;
-            for (const auto& mesh : meshes)
-                if (mesh.group_index == group_index) bodies_size += mesh.end - mesh.begin;
-            if (bodies_size > std::numeric_limits<std::uint32_t>::max())
-            {
+            for (const auto& mesh : meshes) bodies_size += mesh.end - mesh.begin;
+            if (bodies_size > std::numeric_limits<std::uint32_t>::max()) {
                 set_error(error, "normalized mesh group is too large");
                 geometry_blob.clear();
                 return false;
             }
-
-            append_value(geometry_blob, first->threshold);
-            append_value(geometry_blob, count);
+            append_value(geometry_blob, threshold);
+            append_value(geometry_blob, static_cast<std::uint32_t>(meshes.size()));
             append_value(geometry_blob, static_cast<std::uint32_t>(bodies_size));
             for (const auto& mesh : meshes)
-            {
-                if (mesh.group_index == group_index)
-                    append_bytes(geometry_blob, input.data + mesh.begin, mesh.end - mesh.begin);
-            }
+                append_bytes(geometry_blob, input.data + mesh.begin, mesh.end - mesh.begin);
+        }
+        if (surfaces && !surfaceData.empty()) {
+            for (std::size_t i = 0; i < entries.size(); ++i)
+                entries[i].surface = std::move(surfaceData[i]);
+            *surfaces = std::move(entries);
         }
         return true;
     }

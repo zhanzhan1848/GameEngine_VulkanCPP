@@ -14,7 +14,12 @@ bool worldSurfaceSnapshot() {
     return hitGeometry.data.length()>=4 && hitGeometry.data[0]==0x53555631u;
 }
 bool worldEmitterExplicit(uint owner) {
-    return worldSurfaceSnapshot() && owner<hitGeometry.data[1] && hitGeometry.data[4u+4u*owner+3u]!=0u;
+    return worldSurfaceSnapshot() && owner<hitGeometry.data[1] && (hitGeometry.data[4u+4u*owner+3u] & 1u)!=0u;
+}
+uint worldDisplayMeshOwner(uint owner) {
+    if (!worldSurfaceSnapshot() || owner>=hitGeometry.data[1]) return owner;
+    uint parent=hitGeometry.data[4u+4u*owner+3u] >> 1u;
+    return parent!=0u ? parent-1u : owner;
 }
 bool worldSurfaceUV(uint owner,uint primitive,vec2 bary,out uint record,out vec2 texcoord) {
     record=0u; texcoord=vec2(0);

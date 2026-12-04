@@ -26,6 +26,9 @@ uint worldAnalyticCount() {
 }
 
 bool worldLightOwnsEmitter(uint owner) {
+#ifdef GI_SURFACE_TABLE_BINDING
+    owner=worldDisplayMeshOwner(owner);
+#endif
     for (uint i=0u; i<worldAnalyticCount(); ++i) {
         WorldLightRecord light=worldLights.records[i];
         if (light.identity.y==3u && light.coneBias.z!=0.0 && light.coneBias.w==float(owner+1u)) return true;

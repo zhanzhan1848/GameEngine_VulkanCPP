@@ -142,6 +142,29 @@ int main(int argc, char** argv)
         scene.data(), scene.size() - 1, geometry, &error));
     assert(geometry.empty());
 
+    // Two model groups contain independent primitives. Both base meshes must
+    // survive together; the second LOD from either group belongs in level one.
+    {
+        std::vector<std::uint8_t> model;
+        write_string(model, "fixture");
+        write(model, std::uint32_t{0});
+        write(model, std::uint32_t{2});
+        for (auto base : {UINT32_MAX, 0u}) {
+            write_string(model, "group");
+            write(model, std::uint32_t{2});
+            write_mesh(model, base, 0.5f);
+            write_mesh(model, 1, 20.0f);
+        }
+        std::vector<std::uint8_t> normalized;
+        assert(primal::content::normalize_cooked_mesh_scene(model.data(), model.size(), normalized));
+        assert(read_u32(normalized, 0) == 2 && read_u32(normalized, 8) == 2);
+        const auto second = 16 + read_u32(normalized, 12);
+        assert(read_u32(normalized, second + 4) == 2);
+        std::vector<std::uint8_t> legacy;
+        assert(primal::content::normalize_cooked_mesh_scene(normalized.data(), normalized.size(), legacy));
+        assert(legacy == normalized);
+    }
+
     // A9: lightmap UV sidecar — accepted, and the section survives
     // normalization verbatim (bodies are copied byte-for-byte).
     {

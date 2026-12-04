@@ -958,6 +958,9 @@ private:
     std::vector<u32> pcg_mesh_slot_indices_;
 
     // --- Static Entity → RenderScene bridge (Phase 3e) ---
+    id::id_type RegisterMeshPart(id::id_type geometry, const id::id_type* textures, u32 texture_count);
+    bool UpdateMeshPartTextures(id::id_type entity, const id::id_type textures[3]);
+    std::unordered_map<id::id_type, std::vector<id::id_type>> mesh_parts_by_owner_;
     std::vector<id::id_type> static_entity_ids_;
     std::vector<u32> static_mesh_slot_indices_;
 

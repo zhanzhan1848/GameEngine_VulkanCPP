@@ -130,6 +130,8 @@ namespace primal::content
 		// RHI Mesh Assets
 		utl::free_list<graphics::rhi::RHIMeshAsset>     rhi_mesh_assets;
 		std::mutex                                      rhi_mesh_mutex;
+        // Protected by geometry_mutex. Secondary views borrow the parent RHI assets.
+        std::unordered_map<id::id_type, std::vector<id::id_type>> mesh_part_views;
         std::unordered_map<id::id_type,std::shared_ptr<const graphics::WorldSurfaceMaterial>> mesh_surfaces;
 
         // RHI GPU Meshes (created on demand)
@@ -741,6 +743,11 @@ namespace primal::content
 			// Editor teardown may converge here after an entity/resource was
 			// already unregistered. Never index an empty or freed free-list slot.
 			if (!geometry_hierarchies.is_valid(id)) return;
+            if (const auto parts = mesh_part_views.find(id); parts != mesh_part_views.end()) {
+                for (auto view : parts->second)
+                    if (view != id) geometry_hierarchies.remove(view);
+                mesh_part_views.erase(parts);
+            }
 			u8* const pointer{ geometry_hierarchies[id] };
 			if ((uintptr_t)pointer & single_mesh_marker)
 			{
@@ -1469,6 +1476,41 @@ namespace primal::content
         return first_rhi_mesh_locked(geometry_id);
     }
 
+    std::vector<id::id_type> get_base_mesh_parts(id::id_type geometry)
+    {
+        std::scoped_lock lock{geometry_mutex, rhi_mesh_mutex};
+        if (!geometry_hierarchies.is_valid(geometry)) return {};
+        auto* ptr = geometry_hierarchies[geometry];
+        if (reinterpret_cast<uintptr_t>(ptr) & single_mesh_marker) return {geometry};
+        if (auto entry = mesh_part_views.find(geometry); entry != mesh_part_views.end()) return entry->second;
+
+        geometry_hierarchy_stream stream{ptr};
+        id::id_type* meshes{};
+        u32 count{};
+        stream.gpu_ids(0, meshes, count);
+        if (count == 1) return {geometry};
+
+        // Older normalized blobs stored lower-detail alternatives beside the
+        // full-detail primitives in the first group. Keep only the finest level.
+        auto level = [&](u32 i) {
+            const auto lod = rhi_mesh_assets[meshes[i]].lod_id;
+            return lod == u32_invalid_id ? 0u : lod;
+        };
+        u32 finest = u32_invalid_id;
+        for (u32 i = 0; i < count; ++i) {
+            if (!rhi_mesh_assets.is_valid(meshes[i])) return {};
+            finest = std::min(finest, level(i));
+        }
+        auto& parts = mesh_part_views[geometry];
+        constexpr auto shift = (sizeof(uintptr_t) - sizeof(id::id_type)) * 8;
+        for (u32 i = 0; i < count; ++i) {
+            if (level(i) != finest) continue;
+            const auto marker = (uintptr_t(meshes[i]) << shift) | single_mesh_marker;
+            parts.push_back(i == 0 ? geometry : geometry_hierarchies.add(reinterpret_cast<u8*>(marker)));
+        }
+        return parts;
+    }
+
     void attach_mesh_surfaces(id::id_type geometry, const WorldSurfaceTable& materials)
     {
         std::scoped_lock lock{geometry_mutex, rhi_mesh_mutex};
@@ -1560,6 +1602,7 @@ namespace primal::content
             std::lock_guard lock{ geometry_mutex };
             // Note: This leaks memory if geometry_hierarchies contained pointers to malloc'd memory
             // But since we are shutting down, it's acceptable to bypass the free_list assertion
+            mesh_part_views.clear();
             geometry_hierarchies.clear();
         }
 

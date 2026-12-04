@@ -110,6 +110,22 @@ def run(player, cooker, exporter, root):
         if not (bundle/mesh_name).is_file() or len(list((bundle/'_assets/world-surfaces').glob('*.png'))) < 2:
             raise ValueError('Portable world lacks the cooked mesh, emission image or alpha-mask dependency')
         packages[side]=portable/'project.primalworld'
+    # One model entity, two LOD0 primitives, two independent material records.
+    # Both cook with their normal lower-detail chains.
+    write_geometry(assets, [('left', (-1.35,-.65,-.05), (-.15,.65,.05), 'red'),
+                            ('right', (.15,-.65,-.05), (1.35,.65,.05), 'black')], 'red')
+    pair = json.loads(asset_file.read_text())
+    pair['extensionsUsed'] = ['KHR_materials_emissive_strength']
+    for material, color in ((pair['materials'][0], [1,0,0]), (pair['materials'][2], [0,0,1])):
+        material.update(emissiveFactor=color, doubleSided=True,
+                        extensions={'KHR_materials_emissive_strength': {'emissiveStrength':8}})
+    asset_file.write_text(json.dumps(pair))
+    with (root/'parts-cook.log').open('w') as log:
+        subprocess.run([cooker,'--pipeline','rooms.gltf','panel.mesh','--no-lod','--no-remesh','--gi-data'],
+                       cwd=assets,stdout=log,stderr=subprocess.STDOUT,check=True)
+    with (root/'parts-export.log').open('w') as log:
+        subprocess.run([exporter,project/'Panel.primal','--export-world',root/'parts'],
+                       stdout=log,stderr=subprocess.STDOUT,check=True,timeout=120)
     # Move the entire source away before launch so a source or working-directory fallback fails.
     project.rename(root/'unavailable-source')
     report={}
@@ -145,6 +161,25 @@ def run(player, cooker, exporter, root):
         delta_bottom=original['bottom'][0]-reversed_['bottom'][0]
         report[mode]=dict(red_delta=[delta_top,delta_bottom],passed=delta_top*delta_bottom<0 and
                           min(abs(delta_top),abs(delta_bottom))>20)
+    with (root/'parts.log').open('w') as log:
+        subprocess.run([player, '--backend', 'vulkan', '--debug', '--world-gi', '--fixed', '--offscreen',
+                        '--world', root/'parts/project.primalworld', '--width', '128', '--height', '96',
+                        '--record', root/'parts-final', '--record-frames', '2', '--record-every', '4'],
+                       env=dict(os.environ, PRIMAL_TONE_ADAPT='0', PRIMAL_TONE_EV='0'),
+                       stdout=log,stderr=subprocess.STDOUT,check=True,timeout=120)
+    partlog = (root/'parts.log').read_text(errors='replace')
+    if 'validation layers enabled' not in partlog or '[Vulkan validation] ERROR:' in partlog:
+        raise ValueError('Multi-material Player validation failed: ' + str(root/'parts.log'))
+    texels = rgba(root/'parts-final/frame_0001.png')
+    def sample(x):
+        offset = 4 * (48 * 128 + x)
+        return list(texels[offset:offset+3])
+    pair_colors = [sample(49), sample(79)]
+    report['model_parts'] = pair_colors
+    left, right = pair_colors
+    if (left[0] <= left[2] + 30 or right[2] <= right[0] + 30 or
+        '[SnapshotRebind] instances=2 ' not in partlog):
+        raise ValueError(f'Expected independent red and blue model primitives: {pair_colors}')
     report['imported_albedo'] = check_albedo_upload(player, root)
     (root/'surface-result.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(report),flush=True)

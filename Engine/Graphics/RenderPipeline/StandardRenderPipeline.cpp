@@ -238,7 +238,7 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
     if (surfaceDraw.HasWorldSurfaceMaterials() && geometryReady) {
         const auto table = surfaceDraw.GetWorldSurfaceTable();
         if (surface_geometry_epoch_ != surface_scene_epoch_ || surface_geometry_table_ != table) {
-            if (BuildWorldSurfaceGeometry(*scene_snapshot_, surface_geometry_words_)) {
+            if (BuildWorldSurfaceGeometry(*scene_snapshot_, mesh_parts_by_owner_, surface_geometry_words_)) {
                 surface_geometry_epoch_ = surface_scene_epoch_;
                 surface_geometry_table_ = table;
             } else {
@@ -932,6 +932,10 @@ void StandardRenderPipeline::Shutdown() {
         device_->WaitIdle();
         device_->DestroyBuffer(deferred_samples_);
         deferred_samples_ = handles::INVALID_RESOURCE;
+    }
+    if (!mesh_parts_by_owner_.empty()) {
+        device_->WaitIdle();
+        while (!mesh_parts_by_owner_.empty()) UnregisterMeshEntity(mesh_parts_by_owner_.begin()->first);
     }
     ShutdownSubsystems();
     ShutdownLumenPasses();
@@ -3936,7 +3940,33 @@ id::id_type StandardRenderPipeline::RegisterMeshEntity(id::id_type geometry_cont
                                                          const id::id_type* texture_content_ids,
                                                          u32 texture_count) {
     if (!forward_renderer_ || geometry_content_id == id::invalid_id) return id::invalid_id;
+    if (!product_world_gi_) return RegisterMeshPart(geometry_content_id, texture_content_ids, texture_count);
+    const auto parts = content::get_base_mesh_parts(geometry_content_id);
+    if (parts.empty()) return id::invalid_id;
+    const auto owner = RegisterMeshPart(parts.front(), texture_content_ids, texture_count);
+    if (owner == id::invalid_id || parts.size() == 1) return owner;
 
+    // One authored entity owns the model. Its other primitives inherit the same
+    // world transform while keeping independent material slots and BLAS geometry.
+    auto& children = mesh_parts_by_owner_[owner];
+    for (size_t i = 1; i < parts.size(); ++i) {
+        const auto child = RegisterMeshPart(parts[i], texture_content_ids, texture_count);
+        if (child == id::invalid_id) {
+            UnregisterMeshEntity(owner);
+            return id::invalid_id;
+        }
+        children.push_back(child);
+        if (!transform::set_parent(game_entity::entity_id{child}, game_entity::entity_id{owner}, false)) {
+            UnregisterMeshEntity(owner);
+            return id::invalid_id;
+        }
+    }
+    return owner;
+}
+
+id::id_type StandardRenderPipeline::RegisterMeshPart(id::id_type geometry_content_id,
+                                                     const id::id_type* texture_content_ids,
+                                                     u32 texture_count) {
     // Create ECS entity FIRST so we have a unique id to pass to
     // RegisterMeshResource. The mesh's entity_id is what mesh_id_to_index_
     // is keyed by — if multiple entities share the same geometry asset we
@@ -4022,6 +4052,14 @@ id::id_type StandardRenderPipeline::RegisterMeshEntity(id::id_type geometry_cont
 }
 
 bool StandardRenderPipeline::UpdateMeshEntityTextures(id::id_type eid, const id::id_type textureIds[3]) {
+    if (!UpdateMeshPartTextures(eid, textureIds)) return false;
+    if (auto parts = mesh_parts_by_owner_.find(eid); parts != mesh_parts_by_owner_.end())
+        for (auto child : parts->second)
+            if (!UpdateMeshPartTextures(child, textureIds)) return false;
+    return true;
+}
+
+bool StandardRenderPipeline::UpdateMeshPartTextures(id::id_type eid, const id::id_type textureIds[3]) {
     game_entity::entity entity{game_entity::entity_id{eid}};
     if (!forward_renderer_ || !game_entity::entity_exists(entity.get_id()) ||
         !entity.Has<component::Material>()) return false;
@@ -4048,6 +4086,8 @@ bool StandardRenderPipeline::UpdateMeshEntityTextures(id::id_type eid, const id:
 }
 
 void StandardRenderPipeline::UnregisterMeshEntity(id::id_type entity_id) {
+    if (auto group = mesh_parts_by_owner_.extract(entity_id); !group.empty())
+        for (auto child : group.mapped()) UnregisterMeshEntity(child);
     if (forward_renderer_) forward_renderer_->ClearEntityGraphMaterial(entity_id);
 
     // Find and remove from static entity lists
