@@ -509,6 +509,9 @@ private:
         // Previously a single visibility_descriptor_set_ was written every frame;
         // the prior frame's cmd buffer was still pending when the next frame's
         // vkUpdateDescriptorSets fired → VUID-vkUpdateDescriptorSets-None-03047.
+        rhi::ResourceHandle resolve_constants{ rhi::handles::INVALID_RESOURCE };
+        rhi::DescriptorSetHandle resolve_set{ rhi::handles::INVALID_DESCRIPTOR_SET };
+        std::array<rhi::ResourceHandle, 4> resolve_inputs{};
         rhi::ResourceHandle visibility_cb{ rhi::handles::INVALID_RESOURCE };
         rhi::DescriptorSetHandle visibility_descriptor_set{ rhi::handles::INVALID_DESCRIPTOR_SET };
     };
@@ -628,14 +631,10 @@ private:
     rhi::PipelineLayoutHandle resolve_pipeline_layout_{ rhi::handles::INVALID_PIPELINE_LAYOUT };
     rhi::PipelineHandle resolve_pipeline_{ rhi::handles::INVALID_PIPELINE };
     rhi::DescriptorSetLayoutHandle resolve_descriptor_layout_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };
-    rhi::DescriptorSetHandle resolve_descriptor_set_{ rhi::handles::INVALID_DESCRIPTOR_SET };
+    u32 resolve_slot_{ 0 };
 
     rhi::ResourceHandle resolve_output_texture_{ rhi::handles::INVALID_RESOURCE };
     rhi::SamplerHandle resolve_sampler_{ rhi::handles::INVALID_SAMPLER };
-
-    // T4.6.5 part 20: per-frame DrawConstants CB for the resolve compute shader + one-shot descriptor write flag.
-    rhi::ResourceHandle resolve_cb_{ rhi::handles::INVALID_RESOURCE };
-    bool resolve_descriptor_written_{ false };
 
     // T4.6.5 part 22: Stage2 visibility-buffer raster resources.
     // Per-frame CB + descriptor set live in FrameResource (triple-buffered, X10 fix).

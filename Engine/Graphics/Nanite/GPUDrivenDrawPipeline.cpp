@@ -319,6 +319,16 @@ void GPUDrivenDrawPipeline::Shutdown() {
                 res.global_draw_descriptor_set = rhi::handles::INVALID_DESCRIPTOR_SET;
             }
         }
+        for (auto& fr : frame_resources_) {
+            if (fr.resolve_set != rhi::handles::INVALID_DESCRIPTOR_SET)
+                device_->DestroyDescriptorSet(fr.resolve_set);
+            if (fr.resolve_constants != rhi::handles::INVALID_RESOURCE)
+                device_->DestroyBuffer(fr.resolve_constants);
+            if (fr.visibility_descriptor_set != rhi::handles::INVALID_DESCRIPTOR_SET)
+                device_->DestroyDescriptorSet(fr.visibility_descriptor_set);
+            if (fr.visibility_cb != rhi::handles::INVALID_RESOURCE)
+                device_->DestroyBuffer(fr.visibility_cb);
+        }
         frame_resources_.clear();
 
         // Destroy single buffers
@@ -383,23 +393,17 @@ void GPUDrivenDrawPipeline::Shutdown() {
         if (texture_sampler_ != rhi::handles::INVALID_SAMPLER) device_->DestroySampler(texture_sampler_);
 
         // T4.6.5 part 20: resolve pipeline resources
-        if (resolve_cb_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(resolve_cb_);
+        if (resolve_pipeline_ != rhi::handles::INVALID_PIPELINE) device_->DestroyPipeline(resolve_pipeline_);
+        if (resolve_pipeline_layout_ != rhi::handles::INVALID_PIPELINE_LAYOUT) device_->DestroyPipelineLayout(resolve_pipeline_layout_);
+        if (resolve_descriptor_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) device_->DestroyDescriptorSetLayout(resolve_descriptor_layout_);
         if (resolve_output_texture_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(resolve_output_texture_);
         if (resolve_sampler_ != rhi::handles::INVALID_SAMPLER) device_->DestroySampler(resolve_sampler_);
-        resolve_descriptor_written_ = false;
+        resolve_pipeline_ = rhi::handles::INVALID_PIPELINE;
+        resolve_pipeline_layout_ = rhi::handles::INVALID_PIPELINE_LAYOUT;
+        resolve_descriptor_layout_ = rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT;
+        resolve_output_texture_ = rhi::handles::INVALID_RESOURCE;
+        resolve_sampler_ = rhi::handles::INVALID_SAMPLER;
 
-        // T4.6.5 part 22 + part 30 X10: Stage2 visibility pipeline resources.
-        // Per-frame CB + descriptor set are triple-buffered in frame_resources_.
-        for (auto& fr : frame_resources_) {
-            if (fr.visibility_cb != rhi::handles::INVALID_RESOURCE) {
-                device_->DestroyBuffer(fr.visibility_cb);
-                fr.visibility_cb = rhi::handles::INVALID_RESOURCE;
-            }
-            if (fr.visibility_descriptor_set != rhi::handles::INVALID_DESCRIPTOR_SET) {
-                device_->DestroyDescriptorSet(fr.visibility_descriptor_set);
-                fr.visibility_descriptor_set = rhi::handles::INVALID_DESCRIPTOR_SET;
-            }
-        }
         if (visibility_descriptor_set_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
             device_->DestroyDescriptorSetLayout(visibility_descriptor_set_layout_);
         }
@@ -1802,6 +1806,7 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
     resolvePipelineDesc.computeShader = resolveShader;
     resolvePipelineDesc.threadGroupSize = {8, 8, 1};
     resolve_pipeline_ = device_->CreateComputePipeline(resolvePipelineDesc);
+    device_->DestroyShader(resolveShader);
     if (resolve_pipeline_ == rhi::handles::INVALID_PIPELINE) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create resolve compute pipeline" << std::endl;
         return true;
@@ -1836,9 +1841,12 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
     resolveCbDesc.size = 256;
     resolveCbDesc.bindFlags = (u32)(rhi::BufferUsageFlags::Uniform | rhi::BufferUsageFlags::TransferDst);
     resolveCbDesc.memoryUsage = rhi::GPUMemoryUsage::Dynamic;
-    resolve_cb_ = device_->CreateBuffer(resolveCbDesc);
-
-    resolve_descriptor_set_ = device_->CreateDescriptorSet({resolve_descriptor_layout_});
+    for (auto& frame : frame_resources_) {
+        frame.resolve_constants = device_->CreateBuffer(resolveCbDesc);
+        frame.resolve_set = device_->CreateDescriptorSet({resolve_descriptor_layout_});
+        if (frame.resolve_constants == rhi::handles::INVALID_RESOURCE || frame.resolve_set == rhi::handles::INVALID_DESCRIPTOR_SET)
+            PRIMAL_LOG_STREAM(Error, "Render") << "Visibility resolve frame resource allocation failed" << std::endl;
+    }
     
     // std::cout << "[GPUDrivenDrawPipeline] Visibility Buffer Resolve resources created successfully!" << std::endl;
     
@@ -2873,6 +2881,7 @@ bool GPUDrivenDrawPipeline::Execute(rhi::RHICommandBuffer* cmd_buffer,
     // T4.6.5 part 23: auto-resolve. Execute() now leaves resolve_output_texture_
     // populated; callers no longer need a separate ResolveVisibilityBuffer() call.
     // Self-gates on INVALID handles, so this is safe even when Stage2 was skipped.
+    resolve_slot_ = buffer_index;
     ResolveVisibilityBuffer(cmd_buffer);
 
     // [PassDebugView 排查] PRIMAL_NANITE_DIAG=1：读回 indirect args（GPU 写入的
@@ -3531,8 +3540,11 @@ void GPUDrivenDrawPipeline::ResolveVisibilityBuffer(rhi::RHICommandBuffer* cmd_b
     if (resolve_pipeline_ == rhi::handles::INVALID_PIPELINE) return;
     if (visibility_buffer_ == rhi::handles::INVALID_RESOURCE) return;
     if (final_depth_texture_ == rhi::handles::INVALID_RESOURCE) return;
-    if (resolve_cb_ == rhi::handles::INVALID_RESOURCE) return;
-    if (resolve_descriptor_set_ == rhi::handles::INVALID_DESCRIPTOR_SET) return;
+    if (global_meshlet_buffer_ == rhi::handles::INVALID_RESOURCE ||
+        resolve_output_texture_ == rhi::handles::INVALID_RESOURCE || resolve_slot_ >= frame_resources_.size()) return;
+    auto& frame = frame_resources_[resolve_slot_];
+    if (frame.resolve_constants == rhi::handles::INVALID_RESOURCE) return;
+    if (frame.resolve_set == rhi::handles::INVALID_DESCRIPTOR_SET) return;
 
     // 1. Fill DrawConstants CB (matches shader layout at VisibilityBufferResolve.comp:23-31).
     struct ResolveDrawConstants {
@@ -3553,22 +3565,24 @@ void GPUDrivenDrawPipeline::ResolveVisibilityBuffer(rhi::RHICommandBuffer* cmd_b
         total_meshlet_count_,
         0
     };
-    void* mapped = device_->MapBuffer(resolve_cb_);
+    void* mapped = device_->MapBuffer(frame.resolve_constants);
     if (mapped) {
         memcpy(mapped, &dc, sizeof(dc));
-        device_->UnmapBuffer(resolve_cb_);
+        device_->UnmapBuffer(frame.resolve_constants);
     }
 
-    // 2. Write descriptor set (once — resource handles don't change across frames).
-    if (!resolve_descriptor_written_) {
+    // Only touch the retired slot. Topology changes can replace the meshlet buffer.
+    const std::array<rhi::ResourceHandle, 4> inputs{
+        visibility_buffer_, final_depth_texture_, resolve_output_texture_, global_meshlet_buffer_};
+    if (frame.resolve_inputs != inputs) {
         rhi::DescriptorImageInfo visInfo{ resolve_sampler_, visibility_buffer_, rhi::ResourceState::ShaderResource };
         rhi::DescriptorImageInfo depthInfo{ resolve_sampler_, final_depth_texture_, rhi::ResourceState::ShaderResource };
         rhi::DescriptorImageInfo outInfo{ rhi::handles::INVALID_SAMPLER, resolve_output_texture_, rhi::ResourceState::UnorderedAccess };
-        rhi::DescriptorBufferInfo cbInfo{ resolve_cb_, 0, ~0ULL };
+        rhi::DescriptorBufferInfo cbInfo{ frame.resolve_constants, 0, ~0ULL };
         rhi::DescriptorBufferInfo meshletInfo{ global_meshlet_buffer_, 0, ~0ULL };
 
         rhi::WriteDescriptorSet writes[5];
-        writes[0].dstSet = resolve_descriptor_set_;
+        writes[0].dstSet = frame.resolve_set;
         writes[0].dstBinding = 0;
         writes[0].descriptorCount = 1;
         writes[0].descriptorType = rhi::DescriptorType::CombinedImageSampler;
@@ -3591,7 +3605,7 @@ void GPUDrivenDrawPipeline::ResolveVisibilityBuffer(rhi::RHICommandBuffer* cmd_b
         writes[4].bufferInfo = &meshletInfo;
 
         device_->UpdateDescriptorSets(5, writes);
-        resolve_descriptor_written_ = true;
+        frame.resolve_inputs = inputs;
     }
 
     // 3. Layout transitions before dispatch.
@@ -3615,7 +3629,7 @@ void GPUDrivenDrawPipeline::ResolveVisibilityBuffer(rhi::RHICommandBuffer* cmd_b
 
     // 4. Bind + dispatch.
     cmd_buffer->BindComputePipeline(resolve_pipeline_);
-    const rhi::DescriptorSetHandle sets[] = { resolve_descriptor_set_ };
+    const rhi::DescriptorSetHandle sets[] = { frame.resolve_set };
     cmd_buffer->BindDescriptorSets(
         rhi::PipelineBindPoint::Compute,
         resolve_pipeline_layout_,

@@ -39,6 +39,7 @@
 #include "Engine/Graphics/DebugDraw/DebugDrawQueue.h"
 
 #include <memory>
+#include <optional>
 #include <vector>
 #include <string>
 
@@ -59,6 +60,7 @@ public:
     void Shutdown() override;
 
 private:
+    std::optional<primal::graphics::RenderProxy> removedFixtureProxy_;
     bool InitializeDevice();
     bool InitializeWindowAndRenderSystem();
     bool InitializePipeline();

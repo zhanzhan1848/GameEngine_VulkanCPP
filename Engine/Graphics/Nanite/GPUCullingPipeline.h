@@ -249,12 +249,9 @@ private:
     // the new device → null descriptor set cascade.
     u32 execute_call_count_{ 0 };
     bool basic_descriptor_sets_created_{ false };
-    bool backface_descriptor_sets_created_{ false };
     bool hzb_bindings_updated_{ false };
-    // [PassDebugView/RG] 编辑器场景异步加载：ResizeBuffersIfNeeded 重建
-    // snapshot GPU buffers 后，已绑定的旧句柄失效（dispatch 读空 → 全剔）。
-    // 记录上次绑定的 instance buffer，句柄变化即重建 descriptor sets。
-    rhi::ResourceHandle last_bound_instance_buffer_{ rhi::handles::INVALID_RESOURCE };
+    // Bind only the retired frame slot. Snapshot and merged geometry have independent lifetimes.
+    std::array<std::array<rhi::ResourceHandle, 4>, 3> bound_geometry_{};
     u32 matrix_print_count_{ 0 };
 
     // T4.6.5 part 30.2: converted from function-scope statics for the same reason.

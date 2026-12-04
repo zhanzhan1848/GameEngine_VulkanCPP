@@ -3536,6 +3536,25 @@ void TestVulkanSponzaRenderGraph::Run() {
                     std::exit(2);
                 }
             }
+            if (const char* name = std::getenv("PRIMAL_TEST_STEP_REMOVE_MESH")) {
+                const auto mesh = std::find_if(sceneMeshes_.begin(), sceneMeshes_.end(),
+                    [&](const SceneDataMeshInfo& m) { return m.name == name; });
+                if (mesh == sceneMeshes_.end()) std::exit(2);
+                if (restoring) {
+                    if (!removedFixtureProxy_) std::exit(2);
+                    activeScene.AddProxy(*removedFixtureProxy_);
+                    removedFixtureProxy_.reset();
+                } else {
+                    const auto proxies = activeScene.CopyProxies();
+                    const auto proxy = std::find_if(proxies.begin(), proxies.end(),
+                        [&](const RenderProxy& p) { return p.entityId == mesh->meshEntityId; });
+                    if (proxy == proxies.end() || removedFixtureProxy_) std::exit(2);
+                    removedFixtureProxy_ = *proxy;
+                    activeScene.RemoveProxy(proxy->entityId);
+                }
+                PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightFixture] mesh=" << name << " entity="
+                    << mesh->meshEntityId << " resident=" << restoring << " frame=" << comparisonFrame;
+            }
             if (const char* height = std::getenv("PRIMAL_TEST_STEP_DOOR_Y")) {
                 char* end = nullptr;
                 const float y = std::strtof(height, &end);

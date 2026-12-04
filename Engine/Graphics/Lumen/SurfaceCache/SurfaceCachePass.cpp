@@ -4634,6 +4634,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     policy << "{\"frame\":" << current_frame_index << ",\"legacy_surface\":" << (legacy ? "true" : "false")
                         << ",\"allocation_epoch\":" << card_generator_.GetAllocationEpoch()
                         << ",\"card_count\":" << card_generator_.GetCardCount()
+                        << ",\"dispatch_cards\":" << card_count
+                        << ",\"dispatch_texels\":" << total_texels
                         << ",\"qualified_writers\":\"owner_raster_or_offline_page\""
                         << ",\"unqualified_SDF_surface_valid\":" << (legacy ? "true" : "false")
                         << ",\"fill_offline\":" << (fillOffline ? "true" : "false")

@@ -643,7 +643,7 @@ void GPUCullingPipeline::Shutdown() {
     destroyPipe(indirect_command_pipeline_);
     execute_call_count_ = 0;
     basic_descriptor_sets_created_ = false;
-    backface_descriptor_sets_created_ = false;
+    bound_geometry_ = {};
     hzb_bindings_updated_ = false;
     matrix_print_count_ = 0;
     warned_streaming_constants_invalid_ = false;
@@ -949,70 +949,33 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         rhi::AccessFlag::ShaderRead
     );
 
-    // Create descriptor sets on first frame (now we have snapshot data)
-    // 🔥 FIX: Handle meshlet buffer availability across triple buffering
-    // Frame 1: Create basic descriptor sets (meshlet buffer not ready yet)
-    // Frame 3: Recreate descriptor sets with meshlet buffer binding for backface culling
-    // T4.6.5 part 30.2: basic_/backface_descriptor_sets_created_ are members now (reset on Shutdown).
-
-    // [PassDebugView/RG] 场景异步加载时 ResizeBuffersIfNeeded 会重建 snapshot
-    // GPU buffers（instance/cluster 句柄变化）——已创建的 descriptor set 绑定
-    // 旧句柄，dispatch 读空 → 全部剔除 → indirect args 全零 → GBuffer 空。
-    // 句柄变化即重建 descriptor sets（每帧比对，开销可忽略）。
-    const rhi::ResourceHandle liveInstanceBuffer = snapshot.GetInstanceBuffer();
-    const bool snapshotBuffersRebuilt =
-        liveInstanceBuffer != rhi::handles::INVALID_RESOURCE &&
-        liveInstanceBuffer != last_bound_instance_buffer_ &&
-        last_bound_instance_buffer_ != rhi::handles::INVALID_RESOURCE;
-
-    // A newly opened scene can spend its first frames with an empty snapshot.
-    // Allocate on its first populated snapshot, before any culling dispatch.
+    // The first snapshot supplies the initial storage bindings.
     if (!basic_descriptor_sets_created_) {
-//        std::cout << "[GPUCulling] Frame " << bufferIndex << ": Creating basic descriptor sets (backface culling disabled until frame 3)..." << std::endl;
-        if (!CreateDescriptorSets(snapshot)) {
-            PRIMAL_LOG_STREAM(Error, "Render") << "Failed to create basic descriptor sets" << std::endl;
-            return false;
-        }
+        if (!CreateDescriptorSets(snapshot)) return false;
         basic_descriptor_sets_created_ = true;
-        last_bound_instance_buffer_ = liveInstanceBuffer;
-        if (snapshotBuffersRebuilt) {
-            PRIMAL_LOG_STREAM(Info, "Render")
-                << "[GPUCulling] descriptor sets recreated — snapshot buffers were rebuilt (async scene load)" << std::endl;
-        }
     }
-
-    // Frame 3: Recreate descriptor sets with meshlet buffer for backface culling
-    if (!backface_descriptor_sets_created_ && (callCount >= 3 || snapshotBuffersRebuilt)) {
-        // Check if meshlet buffer is now available
-        if (gpuDrawPipeline_) {
-            auto meshlet_buffer = gpuDrawPipeline_->GetGlobalMeshletBuffer();
-            if (meshlet_buffer != rhi::handles::INVALID_RESOURCE) {
-//                std::cout << "[GPUCulling] Frame " << bufferIndex << ": Global meshlet buffer ready! Recreating descriptor sets with backface culling..." << std::endl;
-
-                // Destroy old descriptor sets first
-                for (u32 i = 0; i < 3; i++) {
-                    if (culling_descriptor_sets_[i] != rhi::handles::INVALID_DESCRIPTOR_SET) {
-                        device_->DestroyDescriptorSet(culling_descriptor_sets_[i]);
-                        culling_descriptor_sets_[i] = rhi::handles::INVALID_DESCRIPTOR_SET;
-                    }
-                }
-
-                // Recreate descriptor sets with meshlet buffer binding
-                if (!CreateDescriptorSets(snapshot)) {
-                    PRIMAL_LOG_STREAM(Error, "Render") << "Failed to recreate descriptor sets with meshlet buffer" << std::endl;
-                    return false;
-                }
-                backface_descriptor_sets_created_ = true;
-                if (snapshotBuffersRebuilt) {
-                    last_bound_instance_buffer_ = liveInstanceBuffer;
-                }
-//                std::cout << "[GPUCulling] Frame " << bufferIndex << ": Backface culling descriptor sets created successfully!" << std::endl;
-            } else {
-                if (bufferIndex == 0) {
-//                    std::cout << "[GPUCulling] Frame " << bufferIndex << ": Meshlet buffer still not ready, will retry next frame..." << std::endl;
-                }
-            }
+    // All three descriptors may refer to an older meshlet/cluster-map pair after an
+    // instance is inserted or removed. The submitted slots are updated on their own fences.
+    const auto meshlets = gpuDrawPipeline_ ? gpuDrawPipeline_->GetGlobalMeshletBuffer() : rhi::handles::INVALID_RESOURCE;
+    const auto clusterMap = gpuDrawPipeline_ ? gpuDrawPipeline_->GetClusterMapBuffer() : rhi::handles::INVALID_RESOURCE;
+    const std::array<rhi::ResourceHandle, 4> geometry{
+        snapshot.GetInstanceBuffer(), snapshot.GetClusterRefBuffer(),
+        meshlets == rhi::handles::INVALID_RESOURCE ? placeholder_meshlet_buffer_ : meshlets,
+        clusterMap == rhi::handles::INVALID_RESOURCE ? placeholder_meshlet_buffer_ : clusterMap};
+    if (bound_geometry_[bufferIndex] != geometry) {
+        constexpr u32 bindings[]{0, 3, 11, 12};
+        rhi::DescriptorBufferInfo info[4]{};
+        rhi::WriteDescriptorSet writes[4]{};
+        for (u32 i = 0; i < geometry.size(); ++i) {
+            info[i] = {geometry[i], 0, ~u64(0)};
+            writes[i].dstSet = culling_descriptor_sets_[bufferIndex];
+            writes[i].dstBinding = bindings[i];
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = rhi::DescriptorType::StorageBuffer;
+            writes[i].bufferInfo = &info[i];
         }
+        device_->UpdateDescriptorSets(4, writes);
+        bound_geometry_[bufferIndex] = geometry;
     }
 
     // Update culling constants data
@@ -1828,7 +1791,7 @@ bool GPUCullingPipeline::CreateDescriptorSets(const RenderSceneSnapshot& snapsho
         }
 
         // Binding 11: Global meshlet buffer (for Normal Cone backface culling) - CRITICAL: Always bind
-        auto global_meshlet_buffer = gpuDrawPipeline_->GetGlobalMeshletBuffer();
+        auto global_meshlet_buffer = gpuDrawPipeline_ ? gpuDrawPipeline_->GetGlobalMeshletBuffer() : rhi::handles::INVALID_RESOURCE;
         if (global_meshlet_buffer == rhi::handles::INVALID_RESOURCE) {
             // Create a placeholder buffer if meshlet buffer is not available yet
             // This prevents Metal validation errors while waiting for meshlet buffer to be ready

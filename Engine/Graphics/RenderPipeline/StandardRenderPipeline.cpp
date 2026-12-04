@@ -3377,6 +3377,8 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                 scene_snapshot_->MarkFullRebuild();
                 return;
             }
+            // Current merged geometry must exist before the first culling pass reads the new snapshot.
+            if (world_lights_enabled_) nanite::GPUDrivenDrawPipeline::Get().UpdateGeometryData(*scene_snapshot_);
             ++surface_scene_epoch_;
             const bool movingGeometry = moved && sc_registration_done_;
             world_geometry_revision_ = revision;

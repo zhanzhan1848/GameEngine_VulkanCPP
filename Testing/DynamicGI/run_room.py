@@ -39,6 +39,7 @@ def main():
     p.add_argument("--step-camera", help="x,y,z,pitch,yaw camera pose on the step frame")
     p.add_argument("--step-lights", type=Path, help="complete replacement world-lights-v1 file")
     p.add_argument("--door-height", type=float, help="world Y translation of the closed room's door in metres")
+    p.add_argument("--remove-mesh", help="remove a named render mesh at the step and reinsert it at the return frame")
     p.add_argument("--return-frame", type=int, help="1-based frame to restore the initial lights and door pose")
     args = p.parse_args()
     scene = args.scene.resolve()
@@ -50,8 +51,8 @@ def main():
     if any(f < 1 or f > args.frame for f in args.sample_frames):
         p.error("sample frames must be within the run")
     frames = sorted(set(args.sample_frames + [args.frame]))
-    if bool(args.step_frame) != (args.step_camera is not None or args.step_lights is not None or args.door_height is not None):
-        p.error("a step requires a frame and a light, door or camera state")
+    if bool(args.step_frame) != (args.step_camera is not None or args.step_lights is not None or args.door_height is not None or args.remove_mesh is not None):
+        p.error("a step requires a frame and a light, door, camera or mesh state")
     if args.step_frame is not None and not 1 <= args.step_frame <= args.frame:
         p.error("step frame must be within the run")
     if args.return_frame is not None and (args.step_frame is None or not args.step_frame < args.return_frame <= args.frame):
@@ -81,6 +82,7 @@ def main():
     for key, value in (("PRIMAL_TEST_STEP_FRAME", args.step_frame),
                        ("PRIMAL_TEST_STEP_LIGHT_FILE", args.step_lights.resolve() if args.step_lights else None),
                        ("PRIMAL_TEST_STEP_DOOR_Y", args.door_height),
+                       ("PRIMAL_TEST_STEP_REMOVE_MESH", args.remove_mesh),
                        ("PRIMAL_TEST_STEP_CAMERA", args.step_camera),
                        ("PRIMAL_TEST_STEP_RETURN_FRAME", args.return_frame)):
         if value is None:
@@ -133,14 +135,16 @@ def main():
         if f is None:
             continue
         match = re.search(rf"\[WorldLightFixture\] step frame={f} restore={str(bool(restoring)).lower()} geometry_before=(\d+) geometry_after=(\d+)", log)
-        if not match or args.door_height and match[1] == match[2]:
+        if not match or (args.door_height is not None or args.remove_mesh) and match[1] == match[2]:
             raise ValueError(f"fixture state was not applied at frame {f}")
         if args.step_camera and f"[WorldLightFixture] camera frame={f} pose={args.camera if restoring else args.step_camera}" not in log:
             raise ValueError("camera event was not applied")
+        if args.remove_mesh and not re.search(rf"\[WorldLightFixture\] mesh={re.escape(args.remove_mesh)} entity=\d+ resident={str(bool(restoring)).lower()} frame={f}\b", log):
+            raise ValueError(f"Mesh removal/restore was not applied at frame {f}")
         steps.append({"frame": f, "restored": bool(restoring), "geometry_before": int(match[1]), "geometry_after": int(match[2])})
     manifest = {"bounce_reference": env.get("PRIMAL_VK_WORLD_BOUNCE_REFERENCE") == "1",
                 "bounce_samples": expected_samples, "texture_rois": args.texture_roi, "steps": steps, "sample_frames": frames, "door_height": args.door_height,
-                "step_lights_sha256": hashlib.sha256(args.step_lights.read_bytes()).hexdigest() if args.step_lights else None,
+                "removed_mesh": args.remove_mesh, "step_lights_sha256": hashlib.sha256(args.step_lights.read_bytes()).hexdigest() if args.step_lights else None,
                 "reference_sha256": hashlib.sha256((scene / "reference.json").read_bytes()).hexdigest(),
                 "lights_sha256": hashlib.sha256(lamp_file.read_bytes()).hexdigest(),
                 "camera": args.camera, "frame": args.frame, "actual_passes": sorted(names),
