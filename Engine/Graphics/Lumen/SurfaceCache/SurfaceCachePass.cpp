@@ -4204,7 +4204,12 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             const bool boundaryProofNow=!world_lights_ && PrepareBoundaryLightingProof(current_frame_index,frameIdx);
             {
                 auto& globalSDF = nanite::GlobalSDF::Get();
-                if (GIDebug().sc_shadow &&   // [F3-V4] 死旋钮接门控（visibility 保持上帧）
+                // The world shader resolves every light against its own occluders.
+                // Its legacy single-sun SDF buffer is read only by explicit diagnostics.
+                const bool legacyShadowConsumer = !world_lights_ || std::getenv("PRIMAL_VK_BOUNCE_KEEP_PRODUCERS") ||
+                    std::getenv("SC_DUMP_CARDS") || std::getenv("DDGI_DUMP") ||
+                    (lumencompare::enabled && lumencompare::Selected("SurfaceCache.Shadow"));
+                if (legacyShadowConsumer && GIDebug().sc_shadow &&   // [F3-V4] 死旋钮接门控（visibility 保持上帧）
                     shadow_pipeline_ != handles::INVALID_PIPELINE &&
                     shadow_visibility_buffer_ != handles::INVALID_RESOURCE &&
                     (globalSDF.IsInitialized() || HasOfflineSDFSource())) {

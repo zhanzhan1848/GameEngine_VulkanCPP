@@ -2039,6 +2039,29 @@ bool StandardRenderPipeline::NeedsWorldRadianceCache() const {
            neural_nr_module_ || refl_specular_pass_ || IsWRCProbeDebugEnabled() || lumen::WRCDumpEnabled();
 }
 
+bool StandardRenderPipeline::NeedsFarProbeUpdates() const {
+    // World bounce replaces the diffuse gather. In measured mode only volume zero
+    // supplies glossy irradiance. Keep the far volume for explicit field consumers.
+    return !world_bounce_reference_.ReusesStaticInputs() || std::getenv("PRIMAL_VK_BOUNCE_KEEP_PRODUCERS") ||
+           !ddgi_pass_ || !ddgi_pass_->UsesMeasuredVisibility() ||
+           debug_view_ || IsProbeSphereDebugEnabled() || neural_capture_module_ || neural_denoise_module_ ||
+           neural_nr_module_ || (std::getenv("LUMEN_COMPARE_DIR") && lumencompare::Selected("LumenDDGI_Far"));
+}
+
+bool StandardRenderPipeline::NeedsScreenSpaceAO() const {
+    // In world mode the measured reflection lobe uses material AO, and the
+    // one-bounce diffuse already includes geometric visibility. Neither samples SSAO.
+    if (!world_bounce_reference_.ReusesStaticInputs() || std::getenv("PRIMAL_VK_BOUNCE_KEEP_PRODUCERS") ||
+        !EnvironmentVisibilityRequested(device_) ||
+        !fusion_module_ || !fusion_module_->IsInitialized() || !lumen::GIDebug().fusion ||
+        !(settings_.quality.enable_ssr || settings_.quality.enable_ssgi || settings_.quality.enable_screen_probes)) return true;
+    if ((lightmap_module_ && lightmap_module_->IsActive()) || pendingAsyncLightmapLoad_.load() ||
+        debug_view_ || neural_capture_module_ || neural_denoise_module_ || neural_nr_module_) return true;
+    return std::getenv("PRIMAL_LIGHTING_DEBUG") || std::getenv("PRIMAL_SHADOW_VIS_DEBUG") ||
+           std::getenv("GI_LADDER_DUMP") || std::getenv("PRIMAL_GI_ROI_AUDIT") ||
+           (std::getenv("LUMEN_COMPARE_DIR") && lumencompare::Selected("LumenSSAO"));
+}
+
 void StandardRenderPipeline::InitializeSubsystems() {
 #ifndef __EMSCRIPTEN__
     // 编辑器路径（无 SetShaderHandles 引导）先自加载 RG 必需着色器，
@@ -4824,7 +4847,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // ========================================================================
 
     lumen::LumenSSAOOutput ssaoOut{};
-    if (ssao_pass_ && ssao_pass_->IsInitialized()) {
+    if (ssao_pass_ && ssao_pass_->IsInitialized() && NeedsScreenSpaceAO()) {
         // Import GBuffer under UNIQUE names for SSAO — the RG should NOT know
         // these are the same physical textures written by NaniteSceneRender.
         // Metal's encoder boundary synchronization handles transitions.
@@ -4855,7 +4878,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
 
         DeferredLightingInputs deferredIn;
         deferredIn.gpu_draw_pipeline = &gpuDraw;
-        deferredIn.ssao_pass = ssao_pass_.get();
+        deferredIn.ssao_pass = NeedsScreenSpaceAO() ? ssao_pass_.get() : nullptr;
         deferredIn.measured_environment_visibility=EnvironmentVisibilityRequested(device_);
         deferredIn.view_matrix = view_matrix_;
         deferredIn.proj_matrix = proj_matrix_;
@@ -5292,7 +5315,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                                        static_cast<u32>(frameCount_), scLightingRG);
 
         // T5.5: secondary volumes (no SC atlas — card data is near-field).
-        if (lumen::GIDebug().ddgi_far_volume) {
+        if (lumen::GIDebug().ddgi_far_volume && NeedsFarProbeUpdates()) {
             for (u32 vi = 1; vi < ddgi_volume_count_; ++vi) {
                 if (ddgi_volumes_[vi] && ddgi_volumes_[vi]->IsInitialized()) {
                     ddgi_volumes_[vi]->AddPass(graph, prevColor, camData,
@@ -5633,7 +5656,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         fusionIn.spgi_pass = screen_probe_pass_.get();
         fusionIn.gbuffer_albedo = gpuDraw.GetGBufferAlbedo();
         fusionIn.ssao_rg = ssaoOut.ssao_output;
-        fusionIn.ssao_tex = ssao_pass_ ? ssao_pass_->GetFilterTexture() : black_texture_;
+        fusionIn.ssao_tex = ssao_pass_ && NeedsScreenSpaceAO() ? ssao_pass_->GetFilterTexture() : black_texture_;
         fusionIn.ssr_rg = ssrOut.outputColor;
         fusionIn.ssr_tex = handles::INVALID_RESOURCE;  // RG-resolved inside module
         fusionIn.gbuffer_orm = gpuDraw.GetGBufferORM();
@@ -7897,7 +7920,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         // Deferred Lighting — lightPos = direction TO light = -lightDir
         DeferredLightingInputs deferredIn;
         deferredIn.gpu_draw_pipeline = &gpuDraw;
-        deferredIn.ssao_pass = ssao_pass_.get();
+        deferredIn.ssao_pass = NeedsScreenSpaceAO() ? ssao_pass_.get() : nullptr;
         deferredIn.measured_environment_visibility=EnvironmentVisibilityRequested(device_);
         deferredIn.view_matrix = view_matrix_;
         deferredIn.proj_matrix = proj_matrix_;
@@ -8086,7 +8109,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 
         // --- SSAO ---
         lumen::LumenSSAOOutput ssaoOut{};
-        if (ssao_pass_ && ssao_pass_->IsInitialized()) {
+        if (ssao_pass_ && ssao_pass_->IsInitialized() && NeedsScreenSpaceAO()) {
             auto gbufferNormalSSAO = graph.ImportResource("GBufferNormal_SSAO", gpuDraw.GetGBufferNormal());
             auto gbufferDepthSSAO = graph.ImportResource("GBufferDepth_SSAO", gpuDraw.GetGBufferDepthSampleable());
             lumen::SSAOCameraData camData{};
@@ -8266,7 +8289,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         ddgiOut = ddgi_pass_->AddPass(graph, prevColor, camData, static_cast<u32>(frameCount_), scLightingRG);
 
             // T5.5: secondary volumes (no SC atlas — near-field data only).
-            if (lumen::GIDebug().ddgi_far_volume) {
+            if (lumen::GIDebug().ddgi_far_volume && NeedsFarProbeUpdates()) {
                 for (u32 vi = 1; vi < ddgi_volume_count_; ++vi) {
                     if (ddgi_volumes_[vi] && ddgi_volumes_[vi]->IsInitialized()) {
                         ddgi_volumes_[vi]->AddPass(graph, prevColor, camData,
@@ -8685,7 +8708,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             fusionIn.gbuffer_albedo = gpuDraw.GetGBufferAlbedo();
             fusionIn.ssao_rg = std::getenv("SSAO_SILENCE")
                 ? rendergraph::RGResourceHandle{} : ssaoOut.ssao_output;
-            fusionIn.ssao_tex = ssao_pass_ ? ssao_pass_->GetFilterTexture() : black_texture_;
+            fusionIn.ssao_tex = ssao_pass_ && NeedsScreenSpaceAO() ? ssao_pass_->GetFilterTexture() : black_texture_;
             fusionIn.ssr_rg = ssrOutRWCB.outputColor;
             fusionIn.ssr_tex = handles::INVALID_RESOURCE;
             fusionIn.gbuffer_orm = gpuDraw.GetGBufferORM();

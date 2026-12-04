@@ -637,6 +637,8 @@ private:
     void RefreshLightingHistory();
     u64 world_geometry_revision_{};
     bool NeedsWorldRadianceCache() const;
+    bool NeedsFarProbeUpdates() const;
+    bool NeedsScreenSpaceAO() const;
     WorldBounceReference world_bounce_reference_;
     u64 world_bounce_material_signature_{};
     u32 SelectWorldSun(math::v3& direction, ShadowMapInputs& shadow, u32 slot) const;
