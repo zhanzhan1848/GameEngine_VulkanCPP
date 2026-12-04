@@ -39,6 +39,40 @@ layout(set=0,binding=18,std430) buffer ReceiverCache {ReceiverHistory entries[];
 layout(set=0,binding=19,std430) writeonly buffer WorkMask { uint state[]; } work;
 shared vec4 sums[64];
 const float bouncePi = 3.141592653589793;
+shared vec4 guideCone;
+
+// A spotlight footprint is a proposal for a bounce direction, never a radiance
+// or visibility estimate. The cosine component retains support on every surface.
+vec4 spotFootprint(vec3 receiver, GeometryNode root) {
+    uint selected = 0u;
+    float maxWeight = 0.0;
+    for (uint i=0u; i<worldAnalyticCount(); ++i) {
+        WorldLightRecord light = worldLights.records[i];
+        if (light.identity.y!=2u || light.directionOuter.w<=0.01 || light.directionOuter.w>=1.0) continue;
+        vec3 d=light.positionRange.xyz-receiver;
+        float weight=max(max(light.colorIntensity.r,light.colorIntensity.g),light.colorIntensity.b)*
+                     light.colorIntensity.a / max(dot(d,d),.0001);
+        if (weight>maxWeight) {selected=i; maxWeight=weight;}
+    }
+    if (maxWeight<=0.0) return vec4(0);
+    WorldLightRecord light=worldLights.records[selected];
+    vec3 origin=light.positionRange.xyz, direction=normalize(light.directionOuter.xyz);
+    float extent=length(max(abs(root.hi.xyz-origin),abs(root.lo.xyz-origin)))+.01;
+    if(light.positionRange.w>0.0) extent=min(extent,light.positionRange.w);
+    float t; uint owner,primitive;
+    if(geometryFirstHit(origin,direction,.0002,extent,t,owner,primitive)!=1) return vec4(0);
+    vec3 delta=origin+t*direction-receiver;
+    float dist2=dot(delta,delta);
+    float cosOuter=light.directionOuter.w;
+    float radius2=t*t*(1.0-cosOuter*cosOuter)/(cosOuter*cosOuter);
+    if (dist2<=radius2 || radius2<=1e-8) return vec4(0);
+    return vec4(delta*inversesqrt(dist2),sqrt(max(0.0,1.0-radius2/dist2)));
+}
+
+vec3 orientedDirection(vec3 axis, float cosine, float angle) {
+    vec3 tangent=normalize(cross(abs(axis.y)<.9 ? vec3(0,1,0) : vec3(1,0,0),axis));
+    return axis*cosine+sqrt(max(0.0,1.0-cosine*cosine))*(tangent*cos(angle)+cross(axis,tangent)*sin(angle));
+}
 
 vec4 incidentRadiance(vec3 origin, vec3 ray, float farT, uint pathIndex) {
     float t; uint owner, primitive;
@@ -136,7 +170,22 @@ void main() {
     float farT = length(max(abs(root.hi.xyz-origin),abs(root.lo.xyz-origin))) + 0.01;
     vec4 sum = vec4(0);
     uint count = frame.counts.z;
+    if (lane==0u) guideCone=count<2048u ? spotFootprint(p,root) : vec4(0);
+    barrier();
+    bool guided=guideCone.w>0.0 && guideCone.w<.999999;
     for (uint i=lane;i<count;i+=64u) {
+        if (guided) {
+            uint halfCount=count/2u, index=i%halfCount;
+            float r=(float(index)+.5)/float(halfCount);
+            float azimuth=(float(bitfieldReverse(index))*2.3283064365386963e-10+
+                           (i<halfCount ? .137 : .618033989))*2.0*bouncePi;
+            vec3 ray=i<halfCount ? orientedDirection(n,sqrt(1.0-r),azimuth)
+                                 : orientedDirection(guideCone.xyz,mix(1.0,guideCone.w,r),azimuth);
+            float cosPDF=max(0.0,dot(n,ray))/bouncePi;
+            float conePDF=dot(guideCone.xyz,ray)>=guideCone.w ? 1.0/(2.0*bouncePi*(1.0-guideCone.w)) : 0.0;
+            if(cosPDF>0.0) sum += incidentRadiance(origin,ray,farT,i)*(2.0*cosPDF/(cosPDF+conePDF));
+            continue;
+        }
         float r2 = (float(i)+0.5)/float(count);
         float angle = (float(bitfieldReverse(i))*2.3283064365386963e-10 + 0.137)*2.0*bouncePi;
         vec3 ray = n*sqrt(1.0-r2) + sqrt(r2)*(tangent*cos(angle)+bitangent*sin(angle));
