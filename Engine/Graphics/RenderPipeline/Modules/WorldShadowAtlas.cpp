@@ -10,9 +10,6 @@
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
 #include <numeric>
 #include <bit>
-#if defined(ENABLE_VULKAN) && ENABLE_VULKAN
-#include "Graphics/RHI/Platforms/Vulkan/VulkanCommandBuffer.h"
-#endif
 
 namespace primal::graphics {
 using namespace rhi;
@@ -142,7 +139,7 @@ WorldShadowPages WorldShadowAtlas::AddPass(RenderGraph& graph, nanite::GPUDriven
     d.UnmapBuffer(slot.uniforms);
     const auto maskTable=draw.HasWorldMaskedMaterials() ? draw.GetMaterialDataBuffer() : handles::INVALID_RESOURCE;
     const char* cacheOption=std::getenv("PRIMAL_VK_SHADOW_PAGE_REUSE");
-    const bool cache=d.GetPlatform()==RHIPlatform::Vulkan && (!cacheOption || std::strcmp(cacheOption,"0")!=0);
+    const bool cache=d.SupportsDepthAttachmentRectClear() && (!cacheOption || std::strcmp(cacheOption,"0")!=0);
     const bool sameScene=cache && slot.geometry_epoch==geometryEpoch && slot.geometry_digest==geometryDigest &&
                          slot.mask_table==maskTable;
     std::array<PageKey,kPages> keys{};
@@ -200,9 +197,7 @@ WorldShadowPages WorldShadowAtlas::AddPass(RenderGraph& graph, nanite::GPUDriven
             for (u32 i=0; i<count; ++i) {
                 if ((dirty & (1u<<i))==0) continue;
                 const u32 x = (i % kColumns)*kPageSize, y = (i / kColumns)*kPageSize;
-#if defined(ENABLE_VULKAN) && ENABLE_VULKAN
-                if (!clearAll) static_cast<VulkanCommandBuffer*>(cmd)->ClearDepthAttachmentRect(x,y,kPageSize,kPageSize);
-#endif
+                if (!clearAll) cmd->ClearDepthAttachmentRect(x,y,kPageSize,kPageSize);
                 cmd->SetViewport({{float(x),float(y)},{float(kPageSize),float(kPageSize)},0.f,1.f});
                 cmd->SetScissor({{s32(x),s32(y)},{kPageSize,kPageSize}});
                 cmd->BindDescriptorSets(PipelineBindPoint::Graphics, layout, 0, 1, &sets[i], 0, nullptr);

@@ -65,7 +65,7 @@ public:
     void SetViewport(const ViewportDesc& viewport) override;
     void SetScissor(const Rect& scissor) override;
     // Clear only one tile of the active depth attachment and preserve all other tiles.
-    void ClearDepthAttachmentRect(u32 x,u32 y,u32 width,u32 height);
+    void ClearDepthAttachmentRect(u32 x,u32 y,u32 width,u32 height) override;
     void BindGraphicsPipeline(PipelineHandle pipeline) override;
     void BindVertexBuffers(u32 firstSlot, u32 slotCount, const ResourceHandle* buffers, const u64* offsets) override;
     void BindIndexBuffer(ResourceHandle buffer, DataFormat format, u64 offset = 0) override;

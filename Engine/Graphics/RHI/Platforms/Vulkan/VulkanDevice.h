@@ -138,6 +138,7 @@ public:
     /// createLogicalDevice 时查询 + 启用（Vulkan 1.2 core 或 VK_EXT_descriptor_indexing），
     /// 需 descriptorBindingPartiallyBound + shaderStorageBufferArrayNonUniformIndexing 同时支持。
     bool SupportsDescriptorIndexing() const override { return descriptorIndexingSupported_; }
+    bool SupportsDepthAttachmentRectClear() const override { return true; }
     /// Phase 3: Per-type lookup(tests + 外部 caller 用)
     /// Buffer/Sync/QueryPool 在 protected 区域,future 可能 hoist 出来
     VulkanTexture* GetTexture(ResourceHandle handle);

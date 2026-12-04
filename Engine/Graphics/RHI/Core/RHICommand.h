@@ -451,6 +451,10 @@ public:
      * @param scissor 裁剪矩形
      */
     virtual void SetScissor(const Rect& scissor) = 0;
+
+    /// Clear depth to 1 inside a single-layer render pass. Check
+    /// RHIDeviceBase::SupportsDepthAttachmentRectClear before recording it.
+    virtual void ClearDepthAttachmentRect(u32, u32, u32, u32) {}
     
     /**
      * @brief 绑定图形管线

@@ -301,6 +301,9 @@ public:
     /// 非 Vulkan 后端继承默认 false。
     virtual bool SupportsDescriptorIndexing() const { return false; }
 
+    /// Allows an active render pass to clear one rectangle of its depth attachment.
+    virtual bool SupportsDepthAttachmentRectClear() const { return false; }
+
     /**
      * @brief 获取垃圾回收器
      * @return 垃圾回收器引用
