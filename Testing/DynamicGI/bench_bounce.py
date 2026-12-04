@@ -81,6 +81,9 @@ def main():
     parser.add_argument("--shader-root", type=Path, help="frozen root containing Engine/Graphics/Vulkan/shaders")
     parser.add_argument("--reuse", action="store_true", help="cache invariant inputs at the same camera and actual raster jitter")
     parser.add_argument("--moving-camera", action="store_true", help="Sponza slow move, fast yaw, translation, cut and settle")
+    parser.add_argument("--present-timing",action="store_true",help="request the physical displayed timestamps reported by VK_GOOGLE_display_timing")
+    parser.add_argument("--workload-audit", action="store_true",help="log actual per-frame near/far probe updates in a separate workload run")
+    parser.add_argument("--keep-producers", action="store_true",help="restore far-probe and SSAO producers to compare final output against their removal")
     parser.add_argument("--memory-budget",action="store_true",help="sample device-local Vulkan heap usage every 30 frames")
     parser.add_argument("--visibility-divisor",type=int,choices=range(1,9),help="environment-visibility pixels per logical viewport dimension")
     parser.add_argument("--radiosity-stride",type=int,choices=range(1,65),help="Surface Cache tile trace phases")
@@ -103,8 +106,8 @@ def main():
     parser.add_argument("--mode", choices=["legacy","probes","64","128","256","512","2048"], required=True)
     parser.add_argument("--frames", type=int, default=723, help="120 warmup frames, then up to 600 measured and 3 for fence retirement")
     args = parser.parse_args()
-    if not 124 <= args.frames <= 723:
-        parser.error("need 124..723 frames")
+    if not 124 <= args.frames <= 747:
+        parser.error("need 124..747 frames")
     if (args.moving_camera and (args.camera or args.scene)) or (args.sc_pages is not None and args.sc_pages < 0):
         parser.error("Sponza trajectory needs default Sponza scene/camera; page count must be nonnegative")
     binary = args.binary.resolve()
@@ -138,6 +141,12 @@ def main():
     shader_dir = workdir / "Engine/Graphics/Vulkan/shaders"
     config["PRIMAL_SHADER_ROOT"] = str(workdir)
     config["PRIMAL_VK_LIGHT_SHADOW_PAGES"] = str(args.shadow_pages)
+    if args.workload_audit:
+        config["DDGI_FAR_UPDATE_AUDIT"] = "1"
+    if args.keep_producers:
+        config["PRIMAL_VK_BOUNCE_KEEP_PRODUCERS"] = "1"
+    if args.present_timing:
+        config["PRIMAL_VK_PRESENT_TIMING"] = "1"
     if args.memory_budget:
         config["PRIMAL_VK_MEM_BUDGET_DIAG"] = "1"
     if args.visibility_divisor:
@@ -222,6 +231,32 @@ def main():
     metrics.update(unit="ms", mode=args.mode, profile=args.profile, internal_and_present=[1920,1080],
                    frame_gpu_budget_ms=1000/30, frames=args.frames,
                    scope="one submitted graphics command buffer per rendered frame")
+    if args.present_timing:
+        events = {}
+        invalid = []
+        for frame_id,ns in re.findall(r"\[WorldGI.Displayed\] id=(\d+) actual_ns=(\d+)",log):
+            frame=int(frame_id)-1
+            if frame in events: invalid.append(frame)
+            events[frame]=int(ns)
+        expected=set(range(120,min(720,args.frames-3)))
+        missing=sorted(frame for frame in expected if frame not in events or frame-1 not in events)
+        deltas=[(events[frame]-events[frame-1])/1e6 for frame in sorted(expected) if frame in events and frame-1 in events]
+        valid=not invalid and not missing and all(value>0 for value in deltas)
+        metrics["physical_display"]={"valid":valid,"missing_frames":missing,"duplicate_frames":invalid,
+                                     "interval_ms":distribution(deltas) if valid else None,
+                                     "source":"VK_GOOGLE_display_timing.actualPresentTime",
+                                     "swapchain_reports":[line for line in lines if "[WorldGI.DisplayTiming]" in line]}
+        if valid and args.moving_camera:
+            for phase, start, stop in (("slow",120,240),("fast_yaw",240,300),("translation",300,360),
+                                      ("cut_and_reseed",360,376),("settled",376,720)):
+                part=[(events[f]-events[f-1])/1e6 for f in sorted(expected) if start<=f<stop]
+                if part:
+                    metrics["camera_phases"][phase]["physical_display_interval_ms"]=distribution(part)
+    if args.workload_audit:
+        counts={int(f):(int(n),int(v)) for f,n,v in re.findall(
+            r"\[DDGI_FAR_FRAME\] native_frame=(\d+) near_count=(\d+) far_count=(\d+)",log)}
+        measured=range(120,min(720,args.frames-3))
+        metrics["near_far_updates"]={str(k):v for k,v in collections.Counter(counts[f] for f in measured).items()}
     if args.memory_budget:
         heaps = collections.defaultdict(list)
         for line in lines:

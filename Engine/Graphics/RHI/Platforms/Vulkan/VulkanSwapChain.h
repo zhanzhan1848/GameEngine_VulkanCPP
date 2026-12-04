@@ -71,6 +71,8 @@ private:
     VkExtent2D chooseSwapExtent(const VkSurfaceCapabilitiesKHR& caps) const;
 
     VkSurfaceKHR  surface_{VK_NULL_HANDLE};
+    PFN_vkGetPastPresentationTimingGOOGLE past_timing_{};
+    bool display_timing_started_{};
     VkPresentModeKHR presentMode_{VK_PRESENT_MODE_FIFO_KHR};
     VkSwapchainKHR swapchain_{VK_NULL_HANDLE};
     VkFormat      imageFormat_{VK_FORMAT_UNDEFINED};

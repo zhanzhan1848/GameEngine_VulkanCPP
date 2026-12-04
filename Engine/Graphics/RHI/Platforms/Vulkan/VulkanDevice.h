@@ -80,6 +80,8 @@ public:
     VkInstance GetNativeInstance() const { return instance_; }
     VkPhysicalDevice GetNativePhysicalDevice() const { return physicalDevice_; }
     VkDevice GetNativeDevice() const { return device_; }
+    void SetDisplayAuditFrame(u32 frame) { audit_present_id_ = display_timing_enabled_ ? frame+1u : 0u; }
+    u32 ConsumeDisplayAuditId() { const u32 id=audit_present_id_; audit_present_id_=0; return id; }
     VkResult GetLastWaitIdleResult() const { return lastWaitIdleResult_.load(std::memory_order_acquire); }
     u64 GetLifecycleGeneration() const { return lifecycleGeneration_; }
     VkQueue GetGraphicsQueue() const { return graphicsQueue_; }
@@ -247,6 +249,8 @@ protected:
     void destroyRenderPassImpl(RenderPassHandle handle);
 
 private:
+    bool display_timing_enabled_{};
+    u32 audit_present_id_{};
     bool createInstance();
     void destroyInstance();
     bool pickPhysicalDevice();

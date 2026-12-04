@@ -3897,6 +3897,7 @@ void TestVulkanSponzaRenderGraph::Run() {
     // 悬空 semaphore 等待；槽位推进与 GC 照常。设备真实失效时后续帧的
     // acquire/submit 会继续报错并最终由 watchdog 收口。
     if (submitted) {
+        if (device_->GetPlatform()==RHIPlatform::Vulkan) static_cast<VulkanDevice*>(device_)->SetDisplayAuditFrame(frameCount_);
         { primal::graphics::cpu_stall_audit::Scope phase("frame.end");renderSystem_.EndFrame(renderDoneSem); }
     } else {
         std::cerr << "[SponzaRun] frame " << frameCount_

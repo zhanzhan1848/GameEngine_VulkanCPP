@@ -1634,6 +1634,16 @@ bool VulkanDevice::createLogicalDevice() {
         if (extCount > 0) {
             vkEnumerateDeviceExtensionProperties(physicalDevice_, nullptr, &extCount, avail.data());
         }
+        display_timing_enabled_ = false;
+        audit_present_id_ = 0;
+        const char* displayTiming = std::getenv("PRIMAL_VK_PRESENT_TIMING");
+        if (displayTiming && std::strcmp(displayTiming,"1")==0) {
+            display_timing_enabled_ = std::any_of(avail.begin(),avail.end(),[](const auto& e) {
+                return std::strcmp(e.extensionName,VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)==0;
+            });
+            if (display_timing_enabled_) deviceExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+            PRIMAL_LOG_STREAM(Info,"RHI") << "[WorldGI.DisplayTiming] extension_supported=" << display_timing_enabled_;
+        }
         for (const auto& e : avail) {
             if (std::strcmp(e.extensionName, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME) == 0) {
                 hasExtShaderViewportIndexLayer = true;

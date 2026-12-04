@@ -202,6 +202,8 @@ bool VulkanSwapChain::createSwapchain(VkSwapchainKHR oldSwapchain) {
 
     imageFormat_ = surfaceFormat.format;
     imageColorSpace_ = surfaceFormat.colorSpace;
+    display_timing_started_ = false;
+    past_timing_ = nullptr;
     presentMode_ = presentMode;
     extent_ = extent;
     swapChainDesc_.width = extent.width;
@@ -213,6 +215,8 @@ void VulkanSwapChain::destroySwapchain() {
     if (swapchain_ == VK_NULL_HANDLE) return;
     VulkanDevice& vk = static_cast<VulkanDevice&>(device_);
     vkDeviceWaitIdle(vk.GetNativeDevice());
+    display_timing_started_=false;
+    past_timing_=nullptr;
     vkDestroySwapchainKHR(vk.GetNativeDevice(), swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
     nativeImages_.clear();
@@ -431,7 +435,20 @@ bool VulkanSwapChain::PresentChecked(SyncHandle semaphore) {
 
     VkPresentInfoKHR pi{};
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    pi.pNext = nullptr;
+    const u32 auditId = vk.ConsumeDisplayAuditId();
+    VkPresentTimeGOOGLE time{auditId,0}; // desiredPresentTime zero preserves normal FIFO scheduling
+    VkPresentTimesInfoGOOGLE times{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,nullptr,1,&time};
+    if (auditId && !display_timing_started_) {
+        display_timing_started_=true;
+        const auto native=vk.GetNativeDevice();
+        past_timing_=reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(vkGetDeviceProcAddr(native,"vkGetPastPresentationTimingGOOGLE"));
+        const auto refresh=reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(vkGetDeviceProcAddr(native,"vkGetRefreshCycleDurationGOOGLE"));
+        VkRefreshCycleDurationGOOGLE duration{};
+        const auto result=refresh ? refresh(native,swapchain_,&duration) : VK_ERROR_EXTENSION_NOT_PRESENT;
+        PRIMAL_LOG_STREAM(Info,"RHI") << "[WorldGI.DisplayTiming] mode=" << int(presentMode_)
+            << " refresh_result=" << int(result) << " refresh_ns=" << duration.refreshDuration;
+    }
+    pi.pNext = auditId && past_timing_ ? &times : nullptr;
     pi.waitSemaphoreCount = sem != VK_NULL_HANDLE ? 1 : 0;
     pi.pWaitSemaphores = &sem;
     pi.swapchainCount = 1;
@@ -444,6 +461,18 @@ bool VulkanSwapChain::PresentChecked(SyncHandle semaphore) {
     {
         hangdiag::ScopedHangWatch watch("present", "queuePresent");
         res = vkQueuePresentKHR(vk.GetGraphicsQueue(), &pi);
+    }
+    if (auditId && past_timing_ && res == VK_SUCCESS) {
+        VkPastPresentationTimingGOOGLE observed[32]{};
+        u32 count=32;
+        const auto query=past_timing_(vk.GetNativeDevice(),swapchain_,&count,observed);
+        if (query==VK_SUCCESS || query==VK_INCOMPLETE) {
+            for (u32 i=0; i<count; ++i) {
+                const auto& item=observed[i];
+                PRIMAL_LOG_STREAM(Info,"RHI") << "[WorldGI.Displayed] id=" << item.presentID
+                    << " actual_ns=" << item.actualPresentTime << " queried_id=" << auditId;
+            }
+        } else PRIMAL_LOG_STREAM(Warn,"RHI") << "[WorldGI.DisplayTiming] past_result=" << int(query);
     }
     if (res == VK_ERROR_DEVICE_LOST) hangdiag::ReportDeviceLost("present", res);
     if (res == VK_SUCCESS) hangdiag::NotePresentOk(currentIndex_);
