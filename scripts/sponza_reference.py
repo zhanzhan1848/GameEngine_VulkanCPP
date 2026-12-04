@@ -314,6 +314,16 @@ def main():
     if spv_dir.is_dir():
         provenance["shaders"] = {str(p.relative_to(root)): _sha256(p)
                                  for p in sorted(spv_dir.rglob("*.spv"))}
+    if env.get("PRIMAL_SHADER_ROOT"):
+        # Record files in the requested override independently. A partial
+        # override can still fall back to other search paths at runtime.
+        override = (root / env["PRIMAL_SHADER_ROOT"]).resolve()
+        override_dir = override / "Engine/Graphics/Vulkan/shaders"
+        provenance["shader_override"] = {
+            "root": str(override),
+            "files": {p.relative_to(override).as_posix(): _sha256(p)
+                      for p in sorted(override_dir.rglob("*.spv"))},
+        }
     # sun-audit P0: 已消费 HDR/SDF 清单（测试 InitializeIBL / OfflineSDFMerger
     # 的实际输入；存在才记，缺失本身也是 provenance——IBL/SDF 降级会被读到）。
     consumed = {}
@@ -372,7 +382,7 @@ def main():
         # RenderGraph / 资源导入诊断
         "PRIMAL_RG_",
         # 测试通道
-        "PRIMAL_TEST_",
+        "PRIMAL_TEST_", "PRIMAL_SHADER_ROOT",
         "PRIMAL_VK_WORLD_", "PRIMAL_GI_SKY_", "PRIMAL_RENDER_SCALE", "PRIMAL_SDF_CACHE_PATH",
         # sun-audit P0: 直射色 / SC 标度 / 太阳角直径不在 PRIMAL_LIGHT 前缀内，
         # 漏记会让颜色 A/B 的 metadata 看起来"没改"。
@@ -400,7 +410,10 @@ def main():
         try:
             started = time.monotonic()
             deadline = started + args.timeout
-            while time.monotonic() < deadline and process.poll() is None:
+            while time.monotonic() < deadline:
+                code = process.poll()
+                if code is not None and code != 0:
+                    break
                 if capture.exists():
                     with capture.open("rb") as image:
                         magic, size, maximum = image.readline(), image.readline(), image.readline()
@@ -411,6 +424,8 @@ def main():
                         if time.monotonic() - started >= args.min_runtime and readbacks_ready(args.readback_json, started_wall) and discrete_ready():
                             succeeded = True
                             break
+                if code is not None:
+                    break
                 time.sleep(0.5)
         finally:
             if process.poll() is None:
