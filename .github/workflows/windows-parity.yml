@@ -42,8 +42,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  export-gi-rooms:
+    name: Export Dynamic GI two-room inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build exporter and package the four cameras
+        run: |
+          dotnet publish Tools/PrimalBuild/PrimalBuild.csproj -c Release --nologo -o "$RUNNER_TEMP/gi-exporter"
+          python3 Testing/DynamicGI/player_bounce_room.py gi-room-inputs --exporter "$RUNNER_TEMP/gi-exporter/PrimalBuild"
+          mkdir gi-room-package
+          cp -R gi-room-inputs/{onscreen,offscreen,panel,sealed}-world gi-room-inputs/reference.json gi-room-package/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dynamic-gi-room-inputs
+          path: gi-room-package/
+          if-no-files-found: error
+          retention-days: 14
+
   windows-parity:
     name: Windows parity (MSVC / Vulkan+D3D12 / f350 gates)
+    needs: export-gi-rooms
+    if: ${{ !cancelled() }}
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 180
 
@@ -314,16 +338,21 @@ jobs:
           [IO.File]::WriteAllText("$out/player.json", ($result -join [Environment]::NewLine))
           exit 0
 
+      - name: Retrieve exported Dynamic GI worlds
+        id: gi_inputs
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: dynamic-gi-room-inputs
+          path: ci-out/dynamic-gi/rooms
+
       - name: Vulkan Dynamic GI exported two-room bounce
         id: gi_room
+        if: ${{ success() && steps.gi_inputs.outcome == 'success' }}
         continue-on-error: true
         shell: powershell
         run: |
           $out = Join-Path (Get-Location).Path 'ci-out/dynamic-gi/rooms'
-          $exportDir = Join-Path $env:RUNNER_TEMP "gi-exporter-$env:GITHUB_RUN_ID"
-          & dotnet publish Tools/PrimalBuild/PrimalBuild.csproj -c Release --nologo -o $exportDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exporter = (Resolve-Path -LiteralPath (Join-Path $exportDir 'PrimalBuild.exe')).Path
           $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
           $python = Get-Command python -ErrorAction SilentlyContinue
           if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
@@ -331,8 +360,9 @@ jobs:
           $env:PYTHONUTF8 = '1'
           $env:PRIMAL_GI_VIS_DIVISOR = '4'
           $env:PRIMAL_SC_RADIOSITY_STRIDE = '4'
-          & $python.Source Testing/DynamicGI/player_bounce_room.py $out --exporter $exporter --player $player --bounce-samples 256 --spacing 64
-          exit $LASTEXITCODE
+          & $python.Source Testing/DynamicGI/player_bounce_room.py $out --player $player --bounce-samples 256 --spacing 64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path -LiteralPath "$out/native-measurements.json")) { throw 'Missing two-room measurements' }
 
       - name: Upload Vulkan Dynamic GI evidence
         if: ${{ !cancelled() && (steps.gi_analytic.outcome != 'skipped' || steps.gi_player.outcome != 'skipped' || steps.gi_room.outcome != 'skipped') }}
