@@ -645,6 +645,7 @@ private:
     u32 world_shadow_pages_ = 0;
     bool product_world_gi_ = false;
     bool world_lights_enabled_ = false;
+    bool world_bounce_requested_ = false;
     int sky_display_mode_{-1};
     rhi::ResourceHandle display_sky_cube_{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle diffuse_sky_cube_{rhi::handles::INVALID_RESOURCE};

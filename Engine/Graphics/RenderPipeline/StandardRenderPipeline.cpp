@@ -1730,6 +1730,7 @@ bool StandardRenderPipeline::ApplyConfigChanges() {
 
 bool StandardRenderPipeline::WorldGIReady() const {
     return world_lights_enabled_ && !editor_mode_ && nanite::GPUDrivenDrawPipeline::Get().IsInitialized() &&
+           (!world_bounce_requested_ || world_bounce_reference_.IsEnabled()) &&
            deferred_module_ && deferred_module_->GetPipeline() != handles::INVALID_PIPELINE &&
            surface_cache_pass_ && surface_cache_pass_->HasWorldLightPipeline() &&
            ddgi_pass_ && ddgi_pass_->IsInitialized() && gi_gather_module_ && gi_gather_module_->IsInitialized() &&
@@ -1986,7 +1987,8 @@ void StandardRenderPipeline::InitializeSubsystems() {
     }
     if (const char* option = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REFERENCE");
         option && std::strcmp(option, "1") == 0) bounceSamples = 2048;
-    if (world_lights_enabled_ && bounceSamples) {
+    world_bounce_requested_ = world_lights_enabled_ && bounceSamples != 0;
+    if (world_bounce_requested_) {
         auto bytes = SelfLoadShaderSource("Lumen/WorldBounceReference.comp", device_->GetPlatform(), ShaderStage::Compute, "");
         const auto shader = bytes.empty() ? handles::INVALID_SHADER
             : device_->CreateShader(bytes.data(),bytes.size(),ShaderStage::Compute,"main");

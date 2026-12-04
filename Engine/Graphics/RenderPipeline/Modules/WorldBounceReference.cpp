@@ -30,7 +30,10 @@ static_assert(sizeof(BounceView) == 96);
 
 bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader, u32 width, u32 height, u32 samples,
                                       u32 spacing, ShaderHandle reconstructShader) {
-    if (shader == handles::INVALID_SHADER) return false;
+    if (shader == handles::INVALID_SHADER) {
+        if (reconstructShader != handles::INVALID_SHADER) device.DestroyShader(reconstructShader);
+        return false;
+    }
     device_ = &device;
     shader_ = shader;
     reconstruct_shader_ = reconstructShader;
