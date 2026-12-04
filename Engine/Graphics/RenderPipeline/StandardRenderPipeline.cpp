@@ -1949,6 +1949,13 @@ void StandardRenderPipeline::SelfLoadPipelineShaders() {
         << "[Pipeline] self-loaded pipeline shaders: " << loaded << "/9" << std::endl;
 }
 
+bool StandardRenderPipeline::NeedsWorldRadianceCache() const {
+    // Only the optional screen probes, offscreen specular, or probe diagnostics consume WRC.
+    // The near/far DDGI gather remains active and supplies independent glossy irradiance.
+    return !world_bounce_reference_.ReusesStaticInputs() || neural_capture_module_ || neural_denoise_module_ ||
+           neural_nr_module_ || refl_specular_pass_ || IsWRCProbeDebugEnabled() || lumen::WRCDumpEnabled();
+}
+
 void StandardRenderPipeline::InitializeSubsystems() {
 #ifndef __EMSCRIPTEN__
     // 编辑器路径（无 SetShaderHandles 引导）先自加载 RG 必需着色器，
@@ -1967,7 +1974,16 @@ void StandardRenderPipeline::InitializeSubsystems() {
         auto bytes = SelfLoadShaderSource("Lumen/WorldBounceReference.comp", device_->GetPlatform(), ShaderStage::Compute, "");
         const auto shader = bytes.empty() ? handles::INVALID_SHADER
             : device_->CreateShader(bytes.data(),bytes.size(),ShaderStage::Compute,"main");
-        if (!world_bounce_reference_.Initialize(*device_,shader,render_width_,render_height_,bounceSamples))
+        u32 spacing = 16;
+        if (const char* option = std::getenv("PRIMAL_VK_WORLD_BOUNCE_SPACING"); option && bounceSamples < 2048) {
+            for (u32 value : {32u,48u,64u}) if (std::to_string(value)==option) spacing = value;
+        }
+        auto reconstruct = handles::INVALID_SHADER;
+        if (spacing > 16) {
+            auto code = SelfLoadShaderSource("Lumen/WorldBounceReconstruct.comp",device_->GetPlatform(),ShaderStage::Compute,"");
+            if (!code.empty()) reconstruct = device_->CreateShader(code.data(),code.size(),ShaderStage::Compute,"main");
+        }
+        if (!world_bounce_reference_.Initialize(*device_,shader,render_width_,render_height_,bounceSamples,spacing,reconstruct))
             PRIMAL_LOG_STREAM(Error,"Render") << "[WorldBounceReference] initialization failed";
     }
     world_shadow_pages_ = 0;
@@ -5017,8 +5033,8 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         // T8.12: card-view capture (SC_CARDVIEW=1) — runs instead of the
         // screen-space gather inside AddPass.
         if (surface_cache_pass_->IsCardViewEnabled() && scene_snapshot_) {
-            surface_cache_pass_->AddCardCapturePasses(graph, *scene_snapshot_,
-                                                      static_cast<u32>(frameCount_));
+            surface_cache_pass_->AddCardCapturePasses(graph, *scene_snapshot_, static_cast<u32>(frameCount_),
+                    worldLights.immutable_material != handles::INVALID_RESOURCE ? worldLights.scene_epoch : 0);
         }
         {
             lumen::SurfaceCacheFrameData frameDataGi = frameData;
@@ -5155,7 +5171,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // 变化）。能量单向律：WRC 只在此被 SC 填充（trace 采样），消费在 SPGI
     // 远场（fallback_spgi_to_wrc 边，A3）——绝不回灌 SC/DDGI。
     // ========================================================================
-    if (!lmMutex && wrc_volume_count_ > 0) {
+    if (!lmMutex && wrc_volume_count_ > 0 && NeedsWorldRadianceCache()) {
         for (u32 vi = 0; vi < wrc_volume_count_; ++vi) {
             if (!wrc_volumes_[vi] || !wrc_volumes_[vi]->IsInitialized()) continue;
             if (vi == 0 && surface_cache_pass_) {
@@ -8000,8 +8016,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             // the atlas keeps AtlasInit seed values (flat gray albedo / +Z
             // normals) forever.
             if (surface_cache_pass_->IsCardViewEnabled() && scene_snapshot_) {
-                surface_cache_pass_->AddCardCapturePasses(graph, *scene_snapshot_,
-                                                          static_cast<u32>(frameCount_));
+                surface_cache_pass_->AddCardCapturePasses(graph, *scene_snapshot_, static_cast<u32>(frameCount_),
+                    worldLights.immutable_material != handles::INVALID_RESOURCE ? worldLights.scene_epoch : 0);
             }
             // [双稳态修复] twin 站点同步闩锁（幂等——先到先锁）。
             TryLatchGIContentReady();
@@ -8125,7 +8141,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         }
 
         // --- [WRC] twin 站点同步（Step 6.7 的 RWCB 路径镜像，独立接线 block）。
-        if (!lmMutex && wrc_volume_count_ > 0) {
+        if (!lmMutex && wrc_volume_count_ > 0 && NeedsWorldRadianceCache()) {
             for (u32 vi = 0; vi < wrc_volume_count_; ++vi) {
                 if (!wrc_volumes_[vi] || !wrc_volumes_[vi]->IsInitialized()) continue;
                 if (vi == 0 && surface_cache_pass_) {

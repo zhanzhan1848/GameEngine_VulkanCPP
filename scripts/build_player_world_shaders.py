@@ -62,6 +62,8 @@ def main():
                          (surface, 'GPUDrivenDrawWorldSurface.frag.spv'),
                          (VK / 'Nanite/EditorTextureCopy.wgsl', 'EditorTextureCopy.spv'), (cull, 'GPUCullingPipeline.spv')):
         subprocess.run([args.naga, source, out / 'Nanite' / name], check=True)
+    reconstruct = VK / 'Lumen/WorldBounceReconstruct.comp'
+    subprocess.run([args.glslang, '--quiet', '-V', reconstruct, '-o', out / 'Lumen/WorldBounceReconstruct.comp.spv'], check=True)
     bounce = VK / 'Lumen/WorldBounceReference.comp'
     subprocess.run([args.glslang, '--quiet', '-V', bounce, '-o', out / 'Lumen/WorldBounceReference.comp.spv'], check=True)
     for suffix, define in (('world', 'PRIMAL_WORLD_LIGHTS'), ('world_atlas', 'PRIMAL_WORLD_SHADOW_ATLAS')):

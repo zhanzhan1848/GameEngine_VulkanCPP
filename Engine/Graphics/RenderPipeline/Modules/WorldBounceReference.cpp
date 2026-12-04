@@ -28,10 +28,12 @@ struct alignas(16) BounceView {
 static_assert(sizeof(BounceView) == 96);
 }
 
-bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader, u32 width, u32 height, u32 samples) {
+bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader, u32 width, u32 height, u32 samples,
+                                      u32 spacing, ShaderHandle reconstructShader) {
     if (shader == handles::INVALID_SHADER) return false;
     device_ = &device;
     shader_ = shader;
+    reconstruct_shader_ = reconstructShader;
     samples_ = samples;
     const char* reuse = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REUSE");
     reuse_ = samples != 2048 && reuse && std::strcmp(reuse,"1") == 0;
@@ -52,10 +54,31 @@ bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader
     }
     if (!IsEnabled()) {Shutdown(device); return false;}
     output_desc_.type = TextureType::Texture2D;
-    output_desc_.size = {(width+15)/16,(height+15)/16,1};
+    output_desc_.size = {(width+spacing-1)/spacing,(height+spacing-1)/spacing,1};
     output_desc_.format = DataFormat::RGBA16_Float;
     output_desc_.usage = TextureUsage::ShaderResource | TextureUsage::UnorderedAccess | TextureUsage::CopySource;
     output_desc_.name = "WorldBounceIrradiance";
+    if (spacing > 16) {
+        DescriptorSetLayoutBinding reconstructBindings[]{
+            {0,DescriptorType::SampledDepthImage,1,ShaderStage::Compute,nullptr},
+            {1,DescriptorType::SampledImage,1,ShaderStage::Compute,nullptr},
+            {2,DescriptorType::SampledImage,1,ShaderStage::Compute,nullptr},
+            {3,DescriptorType::StorageImage,1,ShaderStage::Compute,nullptr},
+            {4,DescriptorType::UniformBuffer,1,ShaderStage::Compute,nullptr}
+        };
+        reconstruct_set_layout_ = device.CreateDescriptorSetLayout({5,reconstructBindings});
+        reconstruct_layout_ = device.CreatePipelineLayout({1,&reconstruct_set_layout_});
+        ComputePipelineDesc desc{};
+        desc.computeShader = reconstruct_shader_;
+        desc.layout = reconstruct_layout_;
+        desc.threadGroupSize = {8,8,1};
+        if (reconstruct_shader_ != handles::INVALID_SHADER && reconstruct_layout_ != handles::INVALID_PIPELINE_LAYOUT)
+            reconstruct_pipeline_ = device.CreateComputePipeline(desc);
+        if (reconstruct_pipeline_ == handles::INVALID_PIPELINE) {Shutdown(device); return false;}
+        reconstruct_desc_ = output_desc_;
+        reconstruct_desc_.size = {(width+3)/4,(height+3)/4,1};
+        reconstruct_desc_.name = "WorldBounceReconstructed";
+    }
     BufferDesc uniform{};
     uniform.type = BufferType::Constant;
     uniform.size = sizeof(BounceView);
@@ -71,6 +94,13 @@ bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader
     cache_buffer_ = device.CreateBuffer(history);
     if (cache_buffer_ == handles::INVALID_RESOURCE) {Shutdown(device); return false;}
     for (auto& slot : slots_) {
+        if (spacing > 16) {
+            slot.reconstructed = device.CreateTexture(reconstruct_desc_);
+            slot.reconstruct_set = device.CreateDescriptorSet({reconstruct_set_layout_});
+            if (slot.reconstructed == handles::INVALID_RESOURCE || slot.reconstruct_set == handles::INVALID_DESCRIPTOR_SET) {
+                Shutdown(device); return false;
+            }
+        }
         auto work = history;
         work.name = "WorldBounceWork";
         work.size = u64(output_desc_.size.x) * output_desc_.size.y * sizeof(u32);
@@ -91,12 +121,22 @@ void WorldBounceReference::Shutdown(RHIDeviceBase& device) {
     if (cache_buffer_ != handles::INVALID_RESOURCE) device.DestroyBuffer(cache_buffer_);
     cache_buffer_ = handles::INVALID_RESOURCE;
     for (auto& slot : slots_) {
+        if (slot.reconstruct_set != handles::INVALID_DESCRIPTOR_SET) device.DestroyDescriptorSet(slot.reconstruct_set);
+        if (slot.reconstructed != handles::INVALID_RESOURCE) device.DestroyTexture(slot.reconstructed);
         if (slot.set != handles::INVALID_DESCRIPTOR_SET) device.DestroyDescriptorSet(slot.set);
         if (slot.texture != handles::INVALID_RESOURCE) device.DestroyTexture(slot.texture);
         if (slot.uniform != handles::INVALID_RESOURCE) device.DestroyBuffer(slot.uniform);
         if (slot.work != handles::INVALID_RESOURCE) device.DestroyBuffer(slot.work);
         slot = {};
     }
+    if (reconstruct_pipeline_ != handles::INVALID_PIPELINE) device.DestroyPipeline(reconstruct_pipeline_);
+    if (reconstruct_layout_ != handles::INVALID_PIPELINE_LAYOUT) device.DestroyPipelineLayout(reconstruct_layout_);
+    if (reconstruct_set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) device.DestroyDescriptorSetLayout(reconstruct_set_layout_);
+    if (reconstruct_shader_ != handles::INVALID_SHADER) device.DestroyShader(reconstruct_shader_);
+    reconstruct_pipeline_ = handles::INVALID_PIPELINE;
+    reconstruct_layout_ = handles::INVALID_PIPELINE_LAYOUT;
+    reconstruct_set_layout_ = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
+    reconstruct_shader_ = handles::INVALID_SHADER;
     if (pipeline_ != handles::INVALID_PIPELINE) device.DestroyPipeline(pipeline_);
     if (layout_ != handles::INVALID_PIPELINE_LAYOUT) device.DestroyPipelineLayout(layout_);
     if (set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) device.DestroyDescriptorSetLayout(set_layout_);
@@ -211,5 +251,37 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
         });
     fusion.ddgi_rg = out;
     fusion.ddgi_tex = slot.texture;
+    if (reconstruct_pipeline_ != handles::INVALID_PIPELINE) {
+        DescriptorImageInfo inputs[4]{};
+        const ResourceHandle handles[]{depth,normal,slot.texture,slot.reconstructed};
+        const DescriptorType kinds[]{DescriptorType::SampledDepthImage,DescriptorType::SampledImage,
+                                    DescriptorType::SampledImage,DescriptorType::StorageImage,DescriptorType::UniformBuffer};
+        WriteDescriptorSet bindings[5]{};
+        for (u32 i=0; i<5; ++i) {
+            bindings[i].dstSet = slot.reconstruct_set;
+            bindings[i].dstBinding = i;
+            bindings[i].descriptorCount = 1;
+            bindings[i].descriptorType = kinds[i];
+            if (i < 4) {
+                inputs[i].imageView = handles[i];
+                inputs[i].imageLayout = i == 3 ? ResourceState::UnorderedAccess : ResourceState::ShaderResource;
+                bindings[i].imageInfo = &inputs[i];
+            } else bindings[i].bufferInfo = &bi[0];
+        }
+        device_->UpdateDescriptorSets(5,bindings);
+        const auto filtered = graph.ImportTexture(reconstruct_desc_.name,slot.reconstructed,reconstruct_desc_);
+        graph.AddPass<Pass>("WorldBounceReconstruct",RGPassType::Compute,RGPassCategory::Lighting,
+            [=](Pass&,RenderGraphBuilder& builder) {
+                for (auto src : {depthRG,normalRG,out}) builder.Read(src,ResourceState::ShaderResource);
+                builder.Write(filtered,ResourceState::UnorderedAccess);
+            }, [this,slot](const Pass&,RenderGraphContext& context) {
+                auto* cmd = context.cmdBuffer;
+                cmd->BindComputePipeline(reconstruct_pipeline_);
+                cmd->BindDescriptorSets(PipelineBindPoint::Compute,reconstruct_layout_,0,1,&slot.reconstruct_set,0,nullptr);
+                cmd->Dispatch((reconstruct_desc_.size.x+7)/8,(reconstruct_desc_.size.y+7)/8,1);
+            });
+        fusion.ddgi_rg = filtered;
+        fusion.ddgi_tex = slot.reconstructed;
+    }
 }
 }

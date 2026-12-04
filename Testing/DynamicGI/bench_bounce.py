@@ -81,6 +81,9 @@ def main():
     parser.add_argument("--shader-root", type=Path, help="frozen root containing Engine/Graphics/Vulkan/shaders")
     parser.add_argument("--reuse", action="store_true", help="cache invariant inputs at the same camera and actual raster jitter")
     parser.add_argument("--moving-camera", action="store_true", help="Sponza slow move, fast yaw, translation, cut and settle")
+    parser.add_argument("--memory-budget",action="store_true",help="sample device-local Vulkan heap usage every 30 frames")
+    parser.add_argument("--visibility-divisor",type=int,choices=range(1,9),help="environment-visibility pixels per logical viewport dimension")
+    parser.add_argument("--radiosity-stride",type=int,choices=range(1,65),help="Surface Cache tile trace phases")
     parser.add_argument("--spacing",type=int,choices=[16,32,48,64], default=16)
     parser.add_argument("--sc-pages", type=int, help="surface cache updated pages/frame; zero selects the engine's full-update setting")
     parser.add_argument("--wrc", choices=["on","off"])
@@ -120,6 +123,12 @@ def main():
     shader_dir = workdir / "Engine/Graphics/Vulkan/shaders"
     config["PRIMAL_SHADER_ROOT"] = str(workdir)
     config["PRIMAL_VK_LIGHT_SHADOW_PAGES"] = str(args.shadow_pages)
+    if args.memory_budget:
+        config["PRIMAL_VK_MEM_BUDGET_DIAG"] = "1"
+    if args.visibility_divisor:
+        config["PRIMAL_GI_VIS_DIVISOR"] = str(args.visibility_divisor)
+    if args.radiosity_stride:
+        config["PRIMAL_SC_RADIOSITY_STRIDE"] = str(args.radiosity_stride)
     config["PRIMAL_VK_WORLD_BOUNCE_SPACING"] = str(args.spacing)
     if args.reuse:
         config["PRIMAL_VK_WORLD_BOUNCE_REUSE"] = "1"
@@ -191,6 +200,14 @@ def main():
     metrics.update(unit="ms", mode=args.mode, profile=args.profile, internal_and_present=[1920,1080],
                    frame_gpu_budget_ms=1000/30, frames=args.frames,
                    scope="one submitted graphics command buffer per rendered frame")
+    if args.memory_budget:
+        heaps = collections.defaultdict(list)
+        for line in lines:
+            if "[VK-MEMBUDGET]" not in line or "DEVICE_LOCAL" not in line.upper().replace("-","_"): continue
+            values = re.search(r"heap=(\d+) used=([\d.]+)MB budget=([\d.]+)MB.*frame=(\d+)",line)
+            if values and 120 <= int(values[4]) < min(720,args.frames-3):
+                heaps[int(values[1])].append(dict(used_mib=float(values[2]),budget_mib=float(values[3]),frame=int(values[4])))
+        metrics["device_local_heap_observations"] = {key: {"samples":len(values),"max_used":max(values,key=lambda v:v["used_mib"])} for key,values in heaps.items()} or "unavailable"
     if args.mode.isdigit():
         resolution = re.search(rf"\[WorldBounceReference\] grid=(\d+)x(\d+) cosine_samples={args.mode}\b", log)
         if not resolution:

@@ -13,7 +13,8 @@ struct FusionInputs;
 // A single workgroup integrates a receiver on a coarse raster grid.
 class WorldBounceReference {
 public:
-    bool Initialize(rhi::RHIDeviceBase& device, rhi::ShaderHandle shader, u32 width, u32 height, u32 samples);
+    bool Initialize(rhi::RHIDeviceBase& device, rhi::ShaderHandle shader, u32 width, u32 height, u32 samples,
+                    u32 spacing, rhi::ShaderHandle reconstructShader);
     bool ReusesStaticInputs() const { return IsEnabled() && reuse_; }
     void Invalidate() { for (auto& phase : phases_) phase.valid = false; }
     void Shutdown(rhi::RHIDeviceBase& device);
@@ -29,6 +30,8 @@ private:
         rhi::ResourceHandle texture{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle work{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle uniform{rhi::handles::INVALID_RESOURCE};
+        rhi::ResourceHandle reconstructed{rhi::handles::INVALID_RESOURCE};
+        rhi::DescriptorSetHandle reconstruct_set{rhi::handles::INVALID_DESCRIPTOR_SET};
         rhi::DescriptorSetHandle set{rhi::handles::INVALID_DESCRIPTOR_SET};
     };
     rhi::RHIDeviceBase* device_{};
@@ -37,6 +40,11 @@ private:
     rhi::PipelineHandle pipeline_{rhi::handles::INVALID_PIPELINE};
     rhi::ShaderHandle shader_{rhi::handles::INVALID_SHADER};
     rhi::TextureDesc output_desc_{};
+    rhi::TextureDesc reconstruct_desc_{};
+    rhi::ShaderHandle reconstruct_shader_{rhi::handles::INVALID_SHADER};
+    rhi::PipelineHandle reconstruct_pipeline_{rhi::handles::INVALID_PIPELINE};
+    rhi::PipelineLayoutHandle reconstruct_layout_{rhi::handles::INVALID_PIPELINE_LAYOUT};
+    rhi::DescriptorSetLayoutHandle reconstruct_set_layout_{rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT};
     struct Phase {
         math::m4x4 inverse_view_projection{};
         math::v2 jitter{};

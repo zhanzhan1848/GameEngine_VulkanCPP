@@ -635,6 +635,7 @@ private:
     void UploadWorldLightCandidates(u32 index, WorldLightBinding& frame);
     void RefreshLightingHistory();
     u64 world_geometry_revision_{};
+    bool NeedsWorldRadianceCache() const;
     WorldBounceReference world_bounce_reference_;
     u64 world_bounce_material_signature_{};
     u32 SelectWorldSun(math::v3& direction) const;

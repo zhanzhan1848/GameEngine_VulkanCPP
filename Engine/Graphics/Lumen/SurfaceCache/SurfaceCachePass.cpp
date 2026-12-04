@@ -2461,7 +2461,7 @@ void SurfaceCachePass::CreatePipelines() {
 void SurfaceCachePass::AddCardCapturePasses(
     RenderGraph& graph,
     const RenderSceneSnapshot& scene_snapshot,
-    u32 current_frame_index) {
+    u32 current_frame_index, u64 immutableSceneEpoch) {
     if (!card_view_enabled_ || !initialized_) return;
 
     if (source_writer_audit_requested_) {
@@ -2558,6 +2558,18 @@ void SurfaceCachePass::AddCardCapturePasses(
 
     const bool qualified = ((device_->GetPlatform() == RHIPlatform::Vulkan ||
                             device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform()));
+    // Owner-only card rasterization is view independent. A geometry or material change
+    // publishes a new scene epoch; an atlas reallocation clears the per-card receipt.
+    const bool reuseMaterial = immutableSceneEpoch && qualified && !source_writer_audit_requested_ && !geometry_audit_requested_;
+    if (material_reuse_epoch_ != immutableSceneEpoch) {
+        if (material_reuse_epoch_) {
+            atlas_seeded_ = false;
+            card_view_seeded_ = false;
+            card_view_cursor_ = 0;
+        }
+        material_card_captured_.clear();
+        material_reuse_epoch_ = immutableSceneEpoch;
+    }
     RGResourceHandle materialDependency{};
     if (qualified) {
         materialDependency = graph.ImportResource("SC_SurfaceValidity", albedo_atlas_);
@@ -2573,6 +2585,14 @@ void SurfaceCachePass::AddCardCapturePasses(
             });
     }
 
+    if (reuseMaterial && atlas_seeded_ && surface_seed_epoch_ == card_generator_.GetAllocationEpoch() &&
+        material_card_captured_.size() == total && !lumencompare::enabled) {
+        bool complete = true;
+        for (u32 i=0; i<total; ++i) {
+            if (cards[i].resolution && !(cards[i]._pad1[1] & 1u) && !material_card_captured_[i]) { complete=false; break; }
+        }
+        if (complete) return;
+    }
     struct CapPassData {};
     graph.AddPass<CapPassData>(
         "SurfaceCacheCardCapture",
@@ -2582,7 +2602,7 @@ void SurfaceCachePass::AddCardCapturePasses(
             if (materialDependency.IsValid()) builder.Write(materialDependency, ResourceState::RenderTarget);
             builder.SideEffect();  // atlases are manually barriered module RTs
         },
-        [this, &scene_snapshot, &gpuDraw, total, current_frame_index, qualified](const CapPassData&, RenderGraphContext& ctx) {
+        [this, &scene_snapshot, &gpuDraw, total, current_frame_index, qualified, reuseMaterial](const CapPassData&, RenderGraphContext& ctx) {
             auto* cmd = ctx.cmdBuffer;
             const auto& cards = card_generator_.GetCards();
 
@@ -2629,6 +2649,8 @@ void SurfaceCachePass::AddCardCapturePasses(
                 // 离线 owner 页（§3.2 生产约束，非诊断开关——合成管线不可用的
                 // 后端不设旗标，走原路径）。
                 if (card._pad1[1] & 1u) return false;
+                const size_t materialIndex = &card - cards.data();
+                if (reuseMaterial && materialIndex < material_card_captured_.size() && material_card_captured_[materialIndex]) return false;
                 if (source_writer_audit_requested_ && !source_writer_audit_enabled_)
                     return false;
                 if (geometry_audit_requested_ && !geometry_audit_enabled_)

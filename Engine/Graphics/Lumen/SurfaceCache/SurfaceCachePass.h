@@ -130,7 +130,7 @@ public:
     bool IsGeometryWitnessInUAV() const { return geometry_witness_in_uav_; }
     void AddCardCapturePasses(rendergraph::RenderGraph& graph,
                               const RenderSceneSnapshot& scene_snapshot,
-                              u32 current_frame_index);
+                              u32 current_frame_index, u64 immutableSceneEpoch = 0);
 
     rhi::ResourceHandle GetLightingAtlas(u32 frame_index) const {
         return lighting_atlas_[frame_index % 3];
@@ -393,6 +393,7 @@ private:
     u32  card_view_cursor_{ 0 };          // face cursor over card indices
     u64 material_capture_revision_{};
     std::vector<u8> material_card_captured_;
+    u64 material_reuse_epoch_{};
     bool card_view_seeded_{ false };      // all faces captured at least once
     u32  card_view_faces_total_{ 0 };
     rhi::ResourceHandle card_view_depth_{ rhi::handles::INVALID_RESOURCE };  // scratch D32 (atlas-sized)

@@ -20,6 +20,8 @@ def main():
     p.add_argument("--render-scale", type=float, default=0.5)
     p.add_argument("--frame", type=int, default=48)
     p.add_argument("--reuse", action="store_true", help="reuse only exact matches of verified static world-space input")
+    p.add_argument("--spacing",type=int,choices=[16,32,48,64],default=16,help="native pixels per one-bounce quadrature receiver")
+    p.add_argument("--sc-pages",type=int,help="ceiling on steady-state Surface Cache pages updated per frame")
     p.add_argument("--native-1080", action="store_true", help="request and verify 1920x1080 render and present textures")
     p.add_argument("--passes", default="DeferredLighting")
     initial = p.add_mutually_exclusive_group()
@@ -91,6 +93,10 @@ def main():
             env[key] = str(value)
     env.pop("PRIMAL_VK_WORLD_BOUNCE_REFERENCE", None)
     env.pop("PRIMAL_VK_WORLD_BOUNCE_SAMPLES", None)
+    env["PRIMAL_VK_WORLD_BOUNCE_SPACING"] = str(args.spacing)
+    if args.sc_pages is not None:
+        if args.sc_pages < 0: p.error("page budget must be nonnegative")
+        env["PRIMAL_SC_BUDGET"] = str(args.sc_pages)
     if args.reuse:
         env["PRIMAL_VK_WORLD_BOUNCE_REUSE"] = "1"
     if args.native_1080:
