@@ -173,12 +173,16 @@ internal static class Program
         var env = Environment.GetEnvironmentVariable("PRIMAL_ENGINE_BIN");
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
 
-        var candidates = new[]
-        {
-            Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "DebugEditor", "primal-engine"),
-            Path.Combine(AppContext.BaseDirectory, "primal-engine"),
-            Path.Combine(AppContext.BaseDirectory, "..", "..", "DebugEditor", "primal-engine"),
-        };
+        var clientDirectory = new DirectoryInfo(AppContext.BaseDirectory);
+        var executable = OperatingSystem.IsWindows() ? "primal-engine.exe" : "primal-engine";
+        var candidates = new System.Collections.Generic.List<string>();
+        // A repository build carries render assets beside the native executable.
+        // The CLI output can also contain a copied engine without these assets.
+        if (clientDirectory.Parent?.Name == "PrimalCli")
+            candidates.Add(Path.Combine(AppContext.BaseDirectory, "..", "..", clientDirectory.Name, executable));
+        candidates.Add(Path.Combine(AppContext.BaseDirectory, executable));
+        candidates.Add(Path.Combine(AppContext.BaseDirectory, "..", "..", "DebugEditor", executable));
+        candidates.Add(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "DebugEditor", executable));
         foreach (var raw in candidates)
         {
             var full = Path.GetFullPath(raw);
