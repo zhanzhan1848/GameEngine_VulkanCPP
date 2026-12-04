@@ -1,4 +1,5 @@
 #pragma once
+#include <future>
 
 #include "RenderPipeline.h"
 #include "Graphics/Scene/WorldLightSnapshot.h"
@@ -662,16 +663,25 @@ private:
     struct WorldLightSlot {
         rhi::ResourceHandle candidates{rhi::handles::INVALID_RESOURCE};
         u64 candidate_revision{}, candidate_capacity{};
-        bool candidate_audit{};
+        u32 candidate_audit{};
         rhi::ResourceHandle surface_geometry{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle surface_table{rhi::handles::INVALID_RESOURCE};
         u64 surface_epoch{~u64(0)}, surface_capacity{};
         rhi::ResourceHandle table{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle sun_info{rhi::handles::INVALID_RESOURCE};
+        u64 sun_capacity{}, sun_generation{};
         u64 capacity{}, completion{};
         bool external = false;
     };
     std::array<WorldLightSlot, 3> world_light_slots_{};
+    std::vector<std::array<float,4>> world_sun_bounds_;
+    std::array<float,3> world_sun_bounds_direction_{};
+    u64 world_sun_bounds_digest_{}, world_sun_bounds_generation_{};
+    u64 world_sun_pending_digest_{}, world_sun_stable_frames_{};
+    bool world_sun_needs_build_{true};
+    std::shared_ptr<std::atomic_bool> world_sun_cancel_;
+    std::array<float,3> world_sun_pending_direction_{};
+    std::future<std::vector<std::array<float,4>>> world_sun_pending_;
 
     // 编辑器路径着色器自加载：SetShaderHandles 未被调用（编辑器 EngineDLL
     // 路径）时补齐 blit/deferred/gi_gather/fusion 系句柄，装配表对齐测试壳。

@@ -303,6 +303,8 @@ public:
 
     /// Allows an active render pass to clear one rectangle of its depth attachment.
     virtual bool SupportsDepthAttachmentRectClear() const { return false; }
+    /// Allows pixel shaders to write a storage buffer.
+    virtual bool SupportsFragmentStorageWrites() const { return false; }
 
     /**
      * @brief 获取垃圾回收器

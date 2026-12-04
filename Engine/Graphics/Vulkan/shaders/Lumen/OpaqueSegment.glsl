@@ -6,6 +6,24 @@ bool environmentNodeValid(GeometryNode node) {
     return finite3(node.lo.xyz)&&finite3(node.hi.xyz)&&
         all(lessThanEqual(node.lo.xyz,node.hi.xyz));
 }
+int environmentTriangleHit(GeometryTriangle triangle,vec3 localOrigin,vec3 localDirection,
+                           float nearT,float farT,out float u,out float v,out float t) {
+    if(!finite3(triangle.a.xyz)||!finite3(triangle.e1.xyz)||!finite3(triangle.e2.xyz))return -1;
+    vec3 p=cross(localDirection,triangle.e2.xyz);float det=dot(triangle.e1.xyz,p);
+    if(!finite1(det))return -1;if(det==0.)return 0;
+    vec3 delta=localOrigin-triangle.a.xyz;u=dot(delta,p)/det;
+    if(!finite1(u))return -1;if(u<0.||u>1.)return 0;
+    vec3 q=cross(delta,triangle.e1.xyz);v=dot(localDirection,q)/det;
+    if(!finite1(v))return -1;if(v<0.||u+v>1.)return 0;
+    // Same compensated plane solve as the mature closest helper;
+    // only run it after containment, then stop at the first proof.
+    vec3 normal=geometryTriangleNormal(triangle.e1.xyz,triangle.e2.xyz);
+    float planeDet=dot(localDirection,normal);
+    if(!finite3(normal)||!finite1(planeDet)||planeDet==0.)return -1;
+    t=dot(triangle.a.xyz-localOrigin,normal)/planeDet;
+    if(!finite1(t))return -1;if(t<nearT||t>farT)return 0;
+    return 1;
+}
 int environmentAnyHit(vec3 origin,vec3 direction,float nearT,float farT) {
     if(!finite3(origin)||!finite3(direction)||!finite1(nearT)||!finite1(farT)||
        nearT<0.||farT<=nearT||dot(direction,direction)<=0.)return -1;
@@ -47,20 +65,10 @@ int environmentAnyHit(vec3 origin,vec3 direction,float nearT,float farT) {
             if(bottom.links.z>geometryTriangles.data.length()||bottom.links.w>geometryTriangles.data.length()-bottom.links.z)return -1;
             for(uint i=0u;i<bottom.links.w;++i) {
                 GeometryTriangle triangle=geometryTriangles.data[bottom.links.z+i];
-                if(!finite3(triangle.a.xyz)||!finite3(triangle.e1.xyz)||!finite3(triangle.e2.xyz))return -1;
-                vec3 p=cross(localDirection,triangle.e2.xyz);float det=dot(triangle.e1.xyz,p);
-                if(!finite1(det))return -1;if(det==0.)continue;
-                vec3 delta=localOrigin-triangle.a.xyz;float u=dot(delta,p)/det;
-                if(!finite1(u))return -1;if(u<0.||u>1.)continue;
-                vec3 q=cross(delta,triangle.e1.xyz);float v=dot(localDirection,q)/det;
-                if(!finite1(v))return -1;if(v<0.||u+v>1.)continue;
-                // Same compensated plane solve as the mature closest helper;
-                // only run it after containment, then stop at the first proof.
-                vec3 normal=geometryTriangleNormal(triangle.e1.xyz,triangle.e2.xyz);
-                float planeDet=dot(localDirection,normal);
-                if(!finite3(normal)||!finite1(planeDet)||planeDet==0.)return -1;
-                float t=dot(triangle.a.xyz-localOrigin,normal)/planeDet;
-                if(!finite1(t))return -1;if(t<nearT||t>farT)continue;
+                float u,v,t;
+                int intersection=environmentTriangleHit(triangle,localOrigin,localDirection,nearT,farT,u,v,t);
+                if (intersection<0)return -1;
+                if (intersection==0)continue;
 #ifdef GI_SURFACE_TABLE_BINDING
                 int coverage=worldHitCoverage(instance.identity.y,floatBitsToUint(triangle.a.w),vec2(u,v));
                 if (coverage<0) return -1;

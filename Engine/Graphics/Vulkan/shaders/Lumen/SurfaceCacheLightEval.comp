@@ -27,6 +27,7 @@
 #ifdef PRIMAL_WORLD_SHADOW_ATLAS
 #define PRIMAL_WORLD_LIGHTS 1
 #define WORLD_CSM_BINDING 24
+#define WORLD_SC_SUN_CACHE 34
 #define WORLD_ATLAS_VIEWS_BINDING 22
 #define WORLD_ATLAS_DEPTH_BINDING 23
 #endif
@@ -533,6 +534,9 @@ void surface_cache_light_eval()
     // Inline per-texel lighting (replaces separate LightCull pass)
     vec3 direct_light = vec3(0.0);
 #ifdef PRIMAL_WORLD_LIGHTS
+    #ifdef WORLD_SC_SUN_CACHE
+    scSunIndex = atlas_uv.x + flp.params.sc_params.atlas_size*atlas_uv.y;
+    #endif
     direct_light = worldSkyIrradiance(diffuseSky,skySampler,world_pos,normal);
     WorldLightCandidates candidates=worldLightCandidates(world_pos);
     for (uint ordinal=0u; ordinal<candidates.count; ++ordinal) {

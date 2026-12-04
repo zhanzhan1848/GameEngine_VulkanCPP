@@ -21,7 +21,7 @@ WorldLightCandidates worldLightCandidates(vec3 p) {
     uint at=20u+2u*(cell.x+side*(cell.y+side*cell.z));
     uint first=worldGrid.words[at], count=worldGrid.words[at+1u];
 #ifdef WORLD_GRID_AUDIT
-    if (worldGrid.words[14]!=0u) {
+    if (worldGrid.words[14]==1u) {
         atomicAdd(worldGrid.words[15],1u); // actual SC queries within the grid
         if (count==0xffffffffu) atomicAdd(worldGrid.words[16],1u); // actual full-scan fallbacks
         atomicAdd(worldGrid.words[17],count==0xffffffffu ? analytic : count);

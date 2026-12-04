@@ -268,6 +268,7 @@ public:
     std::span<const u8> GetHybridField() const {return hybrid_certified_?std::span<const u8>(hybrid_field_):std::span<const u8>{};}
     // Publish fenced geometry to independent visibility consumers without
     // changing the Surface Cache trace/resolve algorithm.
+    const ray_geometry::SceneBVH& GetCertifiedSceneGeometry() const { return geometry_scene_; }
     bool PrepareGeometryConsumer(u32 frame) { return device_ && UploadGeometryScene(frame % 3u); }
     bool PrepareEqualBoxConsumer(u32 frame);
     bool EqualBoxSlotComplete(u32 frame) const;
@@ -327,6 +328,7 @@ private:
     bool boundary_continuous_requested_{false};
     bool boundary_consumer_requested_{false};
     bool world_lights_ = false;
+    rhi::ResourceHandle sun_visibility_cache_{rhi::handles::INVALID_RESOURCE};
     bool shadow_atlas_ = false;
     bool geometry_first_requested_ = false;
     ray_geometry::SceneBVH geometry_scene_;

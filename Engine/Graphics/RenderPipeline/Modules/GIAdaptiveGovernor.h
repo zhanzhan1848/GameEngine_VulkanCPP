@@ -19,6 +19,8 @@
 #include "PrimitiveTypes.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 
 namespace primal::graphics {
@@ -62,7 +64,18 @@ public:
         }
     }
 
-    f32  Scale() const { return scale_; }
+    f32 Scale() const {
+        // An explicit quality lock allows separate timings of identical real probe/page work.
+        static const float fixed=[] {
+            const char* value=std::getenv("PRIMAL_GI_FIXED_SCALE");
+            if(!value) return 0.f;
+            if(std::strcmp(value,"0.25")==0) return .25f;
+            if(std::strcmp(value,"0.5")==0) return .5f;
+            if(std::strcmp(value,"1.0")==0 || std::strcmp(value,"1")==0) return 1.f;
+            return 0.f;
+        }();
+        return fixed>0.f ? fixed : scale_;
+    }
     double EmaMs() const { return ema_ms_; }
 
     // Budget helpers — scale a base count, always ≥ 1 so the caches tick.

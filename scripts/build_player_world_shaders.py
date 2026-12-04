@@ -73,6 +73,11 @@ def main():
             if stage == 'comp':
                 command += ['--source-entrypoint', 'main', '-e', 'surface_cache_light_eval', '-Dsurface_cache_light_eval=main']
             subprocess.run(command + [source, '-o', out / folder / f'{name}_{suffix}.{stage}.spv'], check=True)
+    screen = VK / 'Forward/DeferredLighting.frag'
+    for suffix, diagnostic in (('screen', []), ('screen_audit', ['-DPRIMAL_WORLD_SCREEN_AUDIT'])):
+        subprocess.run([args.glslang, '--quiet', '-V', '-DPRIMAL_WORLD_SHADOW_ATLAS',
+                        '-DPRIMAL_WORLD_SCREEN_CACHE', *diagnostic, screen, '-o',
+                        out / 'Forward' / f'DeferredLighting_world_atlas_{suffix}.frag.spv'], check=True)
 
 
 if __name__ == '__main__':

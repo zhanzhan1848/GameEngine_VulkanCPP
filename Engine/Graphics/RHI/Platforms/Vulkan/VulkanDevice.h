@@ -139,6 +139,7 @@ public:
     /// 需 descriptorBindingPartiallyBound + shaderStorageBufferArrayNonUniformIndexing 同时支持。
     bool SupportsDescriptorIndexing() const override { return descriptorIndexingSupported_; }
     bool SupportsDepthAttachmentRectClear() const override { return true; }
+    bool SupportsFragmentStorageWrites() const override { return fragmentStorageWrites_; }
     /// Phase 3: Per-type lookup(tests + 外部 caller 用)
     /// Buffer/Sync/QueryPool 在 protected 区域,future 可能 hoist 出来
     VulkanTexture* GetTexture(ResourceHandle handle);
@@ -339,6 +340,7 @@ private:
 
     // T6.3 sub-B: descriptor indexing feature trio enabled at device creation.
     bool descriptorIndexingSupported_{false};
+    bool fragmentStorageWrites_{false};
     bool shaderSignedZeroInfNanPreserveFloat32_{false};
 
     // === Phase 5: Shader → Pipelines 依赖图(热重载用)===

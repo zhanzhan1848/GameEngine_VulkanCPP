@@ -7,6 +7,7 @@
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
 #include "Graphics/Lumen/SSAO/LumenSSAOPass.h"
+#include <cstring>
 
 namespace primal::graphics {
 
@@ -91,9 +92,12 @@ static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set, const Des
 
 bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
                                          ShaderHandle vertex_shader, ShaderHandle pixel_shader,
-                                         u32 render_width, u32 render_height, bool world_lights, bool shadow_atlas) {
+                                         u32 render_width, u32 render_height, bool world_lights, bool shadow_atlas,
+                                         bool screen_sun_cache, bool screen_sun_audit) {
     world_lights_ = world_lights;
     shadow_atlas_ = shadow_atlas;
+    screen_sun_cache_ = screen_sun_cache && world_lights && shadow_atlas && device->GetPlatform() == RHIPlatform::Vulkan;
+    screen_sun_audit_ = screen_sun_audit && screen_sun_cache_;
     device_ = device;
     render_width_ = render_width;
     render_height_ = render_height;
@@ -143,6 +147,10 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
         }
     }
     if (shadow_atlas_) {
+        if (screen_sun_cache_)
+            layoutBindings.push_back({37, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+        if (screen_sun_audit_)
+            layoutBindings.push_back({38, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
         layoutBindings.push_back({25, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
         layoutBindings.push_back({26, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
         layoutBindings.push_back({27, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
@@ -392,12 +400,145 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
 }
 
 void DeferredLightingModule::Shutdown() {
+    for (auto& buffer : screen_sun_audit_buffers_) {
+        if (device_ && buffer != handles::INVALID_RESOURCE) device_->DestroyBuffer(buffer);
+        buffer = handles::INVALID_RESOURCE;
+    }
+    for (auto& phase : screen_sun_phases_) {
+        if (device_ && phase.buffer != handles::INVALID_RESOURCE) device_->DestroyBuffer(phase.buffer);
+        phase = {};
+    }
+    screen_sun_bindings_ = {};
+    last_screen_sun_camera_valid_ = false;
     for (auto& environment : environment_textures_) {
         if (device_ && environment != handles::INVALID_RESOURCE)
             device_->DestroyTexture(environment);
         environment = handles::INVALID_RESOURCE;
     }
     // Resources are owned by the device; nothing else to clean up
+}
+
+bool DeferredLightingModule::ScreenSunKey::Matches(const ScreenSunKey& other) const {
+    return sun_entity == other.sun_entity && sun_generation == other.sun_generation &&
+           std::memcmp(matrices.data(), other.matrices.data(), sizeof(matrices)) == 0 &&
+           std::memcmp(receiver.data(), other.receiver.data(), sizeof(receiver)) == 0;
+}
+
+static bool ClearScreenBuffer(RHIDeviceBase& device, ResourceHandle buffer, u64 bytes) {
+    static constexpr std::array<u32, 16384> zeros{};
+    for (u64 offset = 0; offset < bytes; offset += sizeof(zeros)) {
+        if (!device.UpdateBufferData(buffer, zeros.data(), std::min<u64>(sizeof(zeros), bytes - offset), offset))
+            return false;
+    }
+    return true;
+}
+
+// CPU header followed by a native-row-order u32 per pixel. Leave untouched words
+// zero so a skipped draw or partial viewport cannot masquerade as a complete capture.
+static constexpr u64 screenAuditHeaderBytes = 8 * sizeof(u32);
+static constexpr char screenAuditPass[] = "DeferredLighting.SunScreenAudit";
+ResourceHandle DeferredLightingModule::PrepareScreenSunAudit(const DeferredLightingInputs& inputs, RHICommandBuffer& cmd) {
+    const auto& frame = inputs.world_lights;
+    const u32 slot = inputs.current_buffer_index % 3;
+    const u64 pixels = u64(render_width_) * render_height_;
+    if (frame.table == handles::INVALID_RESOURCE || frame.slot != slot || pixels <= 1 ||
+        pixels > ((128ull << 20) - screenAuditHeaderBytes) / 4) return handles::INVALID_RESOURCE;
+    const u64 bytes = screenAuditHeaderBytes + pixels * 4;
+    auto& buffer = screen_sun_audit_buffers_[slot];
+    if (buffer == handles::INVALID_RESOURCE) {
+        BufferDesc desc{};
+        desc.name = "DeferredSunScreenAudit";
+        desc.size = bytes;
+        desc.type = BufferType::Structured;
+        desc.bindFlags = static_cast<u32>(BufferUsageFlags::Storage) | static_cast<u32>(BufferUsageFlags::TransferSrc);
+        desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
+        buffer = device_->CreateBuffer(desc);
+    }
+    if (buffer == handles::INVALID_RESOURCE || !ClearScreenBuffer(*device_, buffer, bytes)) return handles::INVALID_RESOURCE;
+    const u32 header[]{0x31535357u, 1u, render_width_, render_height_, inputs.raster_frame, lumencompare::ordinal,
+                       static_cast<u32>(frame.sun_cache_generation), screen_sun_bindings_[slot].generation};
+    static_assert(sizeof(header) == screenAuditHeaderBytes);
+    if (!device_->UpdateBufferData(buffer, header, sizeof(header))) return handles::INVALID_RESOURCE;
+    cmd.MemoryBarrier(PipelineStage::Host, PipelineStage::FragmentShader, AccessFlag::HostWrite,
+                      AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+    return buffer;
+}
+
+void DeferredLightingModule::PrepareScreenSun(const DeferredLightingInputs& inputs, RHICommandBuffer& cmd) {
+    const u32 slot = inputs.current_buffer_index % 3;
+    const auto& frame = inputs.world_lights;
+    screen_sun_bindings_[slot] = {};
+    if (frame.table == handles::INVALID_RESOURCE || frame.slot != slot) {
+        last_screen_sun_camera_valid_ = false;
+        return;
+    }
+
+    // A successfully uploaded world table certifies this descriptor slot's previous
+    // submission (host fence or synchronous Render). Other slots can still be in flight.
+    const u32 slotBit = 1u << slot;
+    for (auto& phase : screen_sun_phases_) phase.pending_slots &= ~slotBit;
+    if (!frame.sun_cache_generation || !inputs.gpu_draw_pipeline) {
+        last_screen_sun_camera_valid_ = false;
+        return;
+    }
+    math::v2 jitter{};
+    if (!inputs.gpu_draw_pipeline->GetLastRasterJitterNDC(inputs.raster_frame, jitter)) {
+        last_screen_sun_camera_valid_ = false;
+        return;
+    }
+    // The actual TAA offset is tracked per phase. A changed unjittered camera
+    // cannot reuse the immediately preceding view, so keep moving draws off the table.
+    const std::array<math::m4x4, 2> cameraMatrices{inputs.view_matrix, inputs.proj_matrix};
+    const std::array<float, 3> cameraPosition{inputs.camera_position.x, inputs.camera_position.y, inputs.camera_position.z};
+    const bool stationary = last_screen_sun_camera_valid_ &&
+        std::memcmp(cameraMatrices.data(), last_screen_sun_camera_matrices_.data(), sizeof(cameraMatrices)) == 0 &&
+        std::memcmp(cameraPosition.data(), last_screen_sun_camera_position_.data(), sizeof(cameraPosition)) == 0;
+    last_screen_sun_camera_matrices_ = cameraMatrices;
+    last_screen_sun_camera_position_ = cameraPosition;
+    last_screen_sun_camera_valid_ = true;
+    if (!stationary) return;
+    const auto normal = inputs.gpu_draw_pipeline->GetGBufferNormal();
+    const auto depth = inputs.gpu_draw_pipeline->GetGBufferDepthSampleable();
+    u32 width{}, height{}, depthWidth{}, depthHeight{};
+    if (device_->GetTextureFormat(normal) != DataFormat::BGRA8_UNorm ||
+        device_->GetTextureFormat(depth) != DataFormat::D32_Float ||
+        !device_->GetTextureSize(normal, width, height) || width != render_width_ || height != render_height_ ||
+        !device_->GetTextureSize(depth, depthWidth, depthHeight) || depthWidth != width || depthHeight != height) return;
+    const u64 pixels = u64(width) * height;
+    if (pixels <= 1 || pixels > (128ull << 20) / 8) return;
+    const u64 bytes = pixels * 8;
+
+    const bool zeroJitter = jitter.x == 0.f && jitter.y == 0.f;
+    auto& phase = screen_sun_phases_[zeroJitter ? 0 : inputs.raster_frame % screen_sun_phases_.size()];
+    const ScreenSunKey key{{inputs.view_matrix, inputs.proj_matrix, inputs.shadow_matrix0, inputs.shadow_matrix1,
+                            inputs.shadow_matrix2, inputs.shadow_matrix3},
+                           {inputs.camera_position.x, inputs.camera_position.y, inputs.camera_position.z,
+                            jitter.x, jitter.y, frame.sun_bias}, frame.sun_entity, frame.sun_cache_generation};
+    if (phase.buffer == handles::INVALID_RESOURCE) {
+        BufferDesc desc{};
+        desc.name = "DeferredSunScreenPhase";
+        desc.size = bytes;
+        desc.type = BufferType::Structured;
+        desc.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
+        desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
+        phase.buffer = device_->CreateBuffer(desc);
+        if (phase.buffer == handles::INVALID_RESOURCE) return;
+    }
+    if (phase.generation == 0 || !phase.key.Matches(key)) {
+        if (phase.generation == 0 || phase.generation == 127) {
+            // Generation zero always misses. Never recycle a seven-bit tag until all
+            // previous slot users retired and the entire allocation was cleared.
+            if (phase.pending_slots != 0) return;
+            phase.generation = 0;
+            if (!ClearScreenBuffer(*device_, phase.buffer, bytes)) return;
+        }
+        phase.key = key;
+        ++phase.generation;
+    }
+    cmd.MemoryBarrier(PipelineStage::Host | PipelineStage::FragmentShader, PipelineStage::FragmentShader,
+                      AccessFlag::HostWrite | AccessFlag::ShaderWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+    screen_sun_bindings_[slot] = {phase.buffer, phase.generation};
+    phase.pending_slots |= slotBit;
 }
 
 ResourceHandle DeferredLightingModule::GetOutputTexture(u32 buffer_index) const {
@@ -480,6 +621,23 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
         rendergraph::RGResourceHandle environment;
     };
 
+    auto auditBuffer = screen_sun_audit_ && lumencompare::enabled && lumencompare::Selected(screenAuditPass)
+        ? std::make_shared<ResourceHandle>(handles::INVALID_RESOURCE) : nullptr;
+    if (screen_sun_cache_) {
+        // Actual raster jitter is published during GBuffer execution. Record the
+        // cross-draw buffer barrier here, outside the deferred render pass.
+        struct CachePass {};
+        graph.AddPass<CachePass>("PrepareDeferredSunScreen", rendergraph::RGPassType::Compute,
+            rendergraph::RGPassCategory::Lighting,
+            [normal = inputs.gbuffer_normal_rg](CachePass&, rendergraph::RenderGraphBuilder& builder) {
+                builder.SideEffect();
+                if (normal.IsValid()) builder.Read(normal, ResourceState::ShaderResource);
+            },
+            [this, inputs, auditBuffer](const CachePass&, rendergraph::RenderGraphContext& context) {
+                PrepareScreenSun(inputs, *context.cmdBuffer);
+                if (auditBuffer) *auditBuffer = PrepareScreenSunAudit(inputs, *context.cmdBuffer);
+            });
+    }
     graph.AddPass<PassData>("DeferredLighting",
         rendergraph::RGPassType::Graphics,
         rendergraph::RGPassCategory::Lighting,
@@ -548,14 +706,16 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                     .storeOp = StoreAction::Store, .clearColor = {math::v4{0, 0, 0, 0}}});
             builder.DeclareRenderPass(rpDesc);
         },
-        [this, inputs, cbIdx, currentTex](const PassData& data, rendergraph::RenderGraphContext& context) {
+        [this, inputs, cbIdx, auditBuffer](const PassData& data, rendergraph::RenderGraphContext& context) {
             auto cmd = context.cmdBuffer;
 
             if (world_lights_ && inputs.world_lights.table == handles::INVALID_RESOURCE) return;
+            ScreenSunBinding screen = screen_sun_cache_ ? screen_sun_bindings_[cbIdx] : ScreenSunBinding{};
             // Upload ViewData
             {
                 math::m4x4 vp = inputs.proj_matrix * inputs.view_matrix;
-                auto* vd = static_cast<ViewData*>(device_->MapBuffer(view_cb_[cbIdx]));
+                ViewData localView{};
+                auto* vd = screen_sun_cache_ ? &localView : static_cast<ViewData*>(device_->MapBuffer(view_cb_[cbIdx]));
                 if (vd) {
                     vd->viewProjection = vp;
                     vd->invViewProjection = Inverse(vp);
@@ -573,18 +733,22 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                                      math::elem(iv, 2, 0), math::elem(iv, 2, 1), math::elem(iv, 2, 2), math::elem(iv, 2, 3),
                                      math::elem(iv, 3, 0), math::elem(iv, 3, 1), math::elem(iv, 3, 2), math::elem(iv, 3, 3));
                     }
-                    device_->UnmapBuffer(view_cb_[cbIdx]);
+                    if (screen_sun_cache_) {
+                        if (!device_->UpdateBufferData(view_cb_[cbIdx], vd, sizeof(*vd))) screen = {};
+                    } else device_->UnmapBuffer(view_cb_[cbIdx]);
                 }
             }
 
             // Upload SceneData
             {
-                auto* sd = static_cast<SceneData*>(device_->MapBuffer(scene_cb_[cbIdx]));
+                SceneData localScene{};
+                auto* sd = screen_sun_cache_ ? &localScene : static_cast<SceneData*>(device_->MapBuffer(scene_cb_[cbIdx]));
                 if (sd) {
                     memset(sd, 0, sizeof(SceneData));
                     sd->jitter = {0.f, 0.f};
                     if (world_lights_ && inputs.gpu_draw_pipeline)
                         inputs.gpu_draw_pipeline->GetLastRasterJitterNDC(inputs.raster_frame, sd->jitter);
+                    sd->_timePad = float(screen.generation);
                     sd->lightPos = inputs.light_pos;
                     sd->lightColor = inputs.light_color;
                     sd->reflectionPlane = inputs.cascade_splits;
@@ -653,7 +817,9 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                         return 0.0f;
                     }();
                     if (s_materialAblation > 0.0f) sd->shadowParams.z = s_materialAblation;
-                    device_->UnmapBuffer(scene_cb_[cbIdx]);
+                    if (screen_sun_cache_) {
+                        if (!device_->UpdateBufferData(scene_cb_[cbIdx], sd, sizeof(*sd))) screen = {};
+                    } else device_->UnmapBuffer(scene_cb_[cbIdx]);
                     // TEMP-DIAG: SceneData 上传字节真值（PRIMAL_DUMP_MATRIX=1）
                     if (std::getenv("PRIMAL_DUMP_MATRIX")) {
                         auto* chk = static_cast<const SceneData*>(0);
@@ -761,6 +927,18 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                                      {27, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes}};
                     for (u32 c=0; c<4; ++c) atlas[3+c] = {28+c, DescriptorType::SampledImage, frame.sun_depth[c]};
                     UpdateDesc(device_, descriptor_sets_[cbIdx], atlas, 7);
+                    if (screen_sun_cache_) {
+                        const DescData cache{37, DescriptorType::StorageBuffer,
+                            screen.generation ? screen.buffer : frame.table, 1,
+                            screen.generation ? u64(render_width_) * render_height_ * 8 : 8};
+                        UpdateDesc(device_, descriptor_sets_[cbIdx], &cache, 1);
+                    }
+                    if (screen_sun_audit_) {
+                        const bool active = auditBuffer && *auditBuffer != handles::INVALID_RESOURCE;
+                        const DescData audit{38, DescriptorType::StorageBuffer, active ? *auditBuffer : frame.table, 1,
+                            active ? screenAuditHeaderBytes + u64(render_width_) * render_height_ * 4 : 4};
+                        UpdateDesc(device_, descriptor_sets_[cbIdx], &audit, 1);
+                    }
                 }
                 if (lumencompare::enabled && lumencompare::Selected("Deferred.WorldLights"))
                     PRIMAL_LOG_STREAM(Info, "Render") << "[Deferred.WorldLights] slot=" << cbIdx
@@ -857,6 +1035,17 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
             // 仪器待换机制（独立 cmd 在 EndRenderPass 后读）。
         }
     );
+    if (auditBuffer) {
+        struct ReadSunAudit {};
+        graph.AddPass<ReadSunAudit>(screenAuditPass, rendergraph::RGPassType::Copy, rendergraph::RGPassCategory::Copy,
+            [](ReadSunAudit&, rendergraph::RenderGraphBuilder& builder) { builder.SideEffect(); },
+            [this, auditBuffer](const ReadSunAudit&, rendergraph::RenderGraphContext& context) {
+                const u64 bytes = screenAuditHeaderBytes + u64(render_width_) * render_height_ * 4;
+                // BufferSlice records the shader-write -> transfer-read and transfer-write
+                // -> host-read barriers. Drain waits for the actual graphics queue fence.
+                lumencompare::BufferSlice(device_, context.cmdBuffer, screenAuditPass, "SunVisibility", *auditBuffer, 0, bytes);
+            });
+    }
 
     return outputs;
 }

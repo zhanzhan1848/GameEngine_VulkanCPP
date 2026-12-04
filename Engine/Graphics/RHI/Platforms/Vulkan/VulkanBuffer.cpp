@@ -280,12 +280,14 @@ void VulkanBuffer::unmapImpl() {
 
 bool VulkanBuffer::updateDataImpl(const void* data, u64 size, u64 offset) {
     if (!data || size == 0) return false;
-    if (offset + size > desc_.size) return false;
+    if (offset > desc_.size || size > desc_.size-offset) return false;
 
     // Fast path:persistent-mapped(Dynamic/Staging/Readback)
     if (persistentMappedPtr_) {
         std::memcpy(static_cast<u8*>(persistentMappedPtr_) + offset, data, size);
-        return true;
+        // VMA rounds to the non-coherent atom size and skips coherent heaps.
+        const auto& vk = static_cast<VulkanDevice&>(device_);
+        return vmaFlushAllocation(vk.GetVmaAllocator(), allocation_, offset, size) == VK_SUCCESS;
     }
 
     // T4.6.5 part 30.11 (Bug H): slow path — Static/Immutable buffers are

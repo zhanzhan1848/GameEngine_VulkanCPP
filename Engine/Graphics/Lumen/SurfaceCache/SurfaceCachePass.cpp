@@ -879,7 +879,7 @@ void SurfaceCachePass::Shutdown() {
     experimental_light_dispatch_slots_ = false;
 
     card_view_depth_ = rhi::handles::INVALID_RESOURCE;
-    for (auto* resource : {&static_composite_info_buffer_, &static_composite_pool_buffer_, &ray_lookup_stats_buffer_, &triangle_atlas_buffer_, &triangle_support_buffer_, &ray_triangle_buffer_}) {
+    for (auto* resource : {&sun_visibility_cache_, &static_composite_info_buffer_, &static_composite_pool_buffer_, &ray_lookup_stats_buffer_, &triangle_atlas_buffer_, &triangle_support_buffer_, &ray_triangle_buffer_}) {
         if (*resource != handles::INVALID_RESOURCE) device_->DestroyBuffer(*resource);
         *resource = handles::INVALID_RESOURCE;
     }
@@ -1196,6 +1196,26 @@ void SurfaceCachePass::CreateConstantBuffers() {
 
     // T3.3: atlas-space visibility buffer (float per atlas texel), CPU-
     // initialized to 1.0 so untraced texels / SDF-unavailable frames stay lit.
+    const char* receiverCache = std::getenv("PRIMAL_VK_SUN_RECEIVER_CACHE");
+    if (world_lights_ && shadow_atlas_ && receiverCache && std::strcmp(receiverCache, "1") == 0 &&
+        sun_visibility_cache_==handles::INVALID_RESOURCE && atlas_size_>1 && atlas_size_<=2048) {
+        BufferDesc desc{};
+        desc.name="WorldSunCardVisibility";
+        desc.size=u64(atlas_size_)*atlas_size_*16;
+        desc.type=BufferType::Structured;
+        desc.usage=desc.memoryUsage=GPUMemoryUsage::Dynamic;
+        desc.bindFlags=u32(BufferUsageFlags::Storage);
+        sun_visibility_cache_=device_->CreateBuffer(desc);
+        if (sun_visibility_cache_!=handles::INVALID_RESOURCE) {
+            const std::vector<u32> zero(65536,0u);
+            for(u64 offset=0;offset<desc.size;offset+=zero.size()*4) {
+                if(device_->UpdateBufferData(sun_visibility_cache_,zero.data(),std::min<u64>(zero.size()*4,desc.size-offset),offset)) continue;
+                device_->DestroyBuffer(sun_visibility_cache_);
+                sun_visibility_cache_=handles::INVALID_RESOURCE;
+                break;
+            }
+        }
+    }
     if (shadow_visibility_buffer_ == handles::INVALID_RESOURCE && atlas_size_ > 0) {
         BufferDesc visDesc{};
         visDesc.size = (u64)atlas_size_ * atlas_size_ * sizeof(float);
@@ -1607,6 +1627,7 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
             }
         }
         if (shadow_atlas_) {
+            layoutBindings.push_back({34, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
             layoutBindings.push_back({22, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
             layoutBindings.push_back({23, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});
             layoutBindings.push_back({24, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
@@ -4382,7 +4403,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 // direct·ρ/π 同样稳定。
                 const ResourceHandle prevLightingAtlas = lighting_atlas_[feedbackIdx];
                 // Vulkan 17 项 / Metal 15 项（[E0-B] nodirect 输出各 +1）。
-                DescriptorData evalParams[34];
+                DescriptorData evalParams[35];
                 u32 evalParamCount = 0;
                 // [WRC 计划 Stream D2]: 页表缓冲（页表模式用真表；关闭时绑
                 // stand-in，flag=0 shader 不读）。
@@ -4509,6 +4530,11 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     for (u32 i = 0; i < 4; ++i)
                         evalParams[evalParamCount++] = {18 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
                     if (shadow_atlas_) {
+                        const bool cache=sun_visibility_cache_!=handles::INVALID_RESOURCE;
+                        evalParams[evalParamCount++]={34,DescriptorType::StorageBuffer,cache?sun_visibility_cache_:frame.table,1,
+                            cache ? u64(atlas_size_)*atlas_size_*16 : 16u};
+                        if(cache) cmd->MemoryBarrier(PipelineStage::ComputeShader,PipelineStage::ComputeShader,
+                            AccessFlag::ShaderWrite,AccessFlag::ShaderRead|AccessFlag::ShaderWrite);
                         evalParams[evalParamCount++] = {22, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes};
                         evalParams[evalParamCount++] = {23, DescriptorType::SampledImage, frame.shadow_atlas};
                         evalParams[evalParamCount++] = {24, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes};

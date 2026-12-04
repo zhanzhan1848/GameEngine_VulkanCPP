@@ -92,6 +92,9 @@ const float SHADOW_SPECULAR_SCALE = 0.35;
 
 #ifdef PRIMAL_WORLD_SHADOW_ATLAS
 #define PRIMAL_WORLD_LIGHTS 1
+#ifdef PRIMAL_WORLD_SCREEN_CACHE
+#define WORLD_SCREEN_SUN_CACHE 37
+#endif
 #define WORLD_CSM_BINDING 27
 #define WORLD_ATLAS_VIEWS_BINDING 25
 #define WORLD_ATLAS_DEPTH_BINDING 26
@@ -208,6 +211,50 @@ layout(set = 0, binding = 16) uniform texture2D shadowMoments3;  // P4.2
 layout(set = 0, binding = 17) uniform texture2D translucentTex;  // P4.1 透光强度
 
 layout(location = 0) in vec2 inUv;
+#ifdef WORLD_SCREEN_SUN_CACHE
+layout(set=0, binding=WORLD_SCREEN_SUN_CACHE, std430) buffer ScreenSunCache {
+    uvec2 entries[];
+} screenSun;
+vec3 screenSampledNormal;
+float screenSampledDepth;
+int screenSunPixel = -1;
+uvec2 screenSunKey;
+
+int loadWorldSunScreen(uint index, WorldLightRecord light, vec3 world, vec3 normal) {
+    screenSunPixel = -1;
+    uint generation = uint(_timePad);
+    if (generation == 0u || gl_HelperInvocation || !worldSunOwner(index, light) ||
+        (worldSun.owner.z >> 8) == 0u || shadowParams.z == 12.0) return -1;
+    ivec2 size = textureSize(normalTex, 0);
+    if (screenSun.entries.length() <= 1 || screenSun.entries.length() != size.x * size.y) return -1;
+    // The lighting pass uses filtered texture(). Its value can differ from
+    // the source texel at silhouettes, so require an exact match before the
+    // 24-bit UNorm key can represent the normal used for this ray.
+    ivec2 source = clamp(ivec2(inUv * vec2(size)), ivec2(0), size - ivec2(1));
+    vec3 rawNormal = texelFetch(normalTex, source, 0).rgb;
+    if (any(notEqual(floatBitsToUint(rawNormal), floatBitsToUint(screenSampledNormal)))) return -1;
+    uint depthBits = floatBitsToUint(screenSampledDepth);
+    if (depthBits != floatBitsToUint(texelFetch(depthTex, source, 0).r)) return -1;
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    screenSunPixel = pixel.y * size.x + pixel.x;
+    screenSunKey = uvec2(depthBits, packUnorm4x8(vec4(rawNormal, 0.0)) | (generation << 24));
+    uvec2 saved = screenSun.entries[screenSunPixel];
+    if (saved.x != screenSunKey.x || (saved.y & 0x7fffffffu) != screenSunKey.y) return -1;
+    screenSunPixel = -1; // This pixel already holds the certified result.
+    return int(saved.y >> 31);
+}
+
+void storeWorldSunScreen(uint index, WorldLightRecord light, vec3 world, vec3 normal, int visibility) {
+    // One invocation shades each pixel of the fullscreen triangle. The matching
+    // load set this private index only for the primary sun and exact receiver.
+    if (screenSunPixel >= 0 && visibility >= 0 && visibility <= 1)
+        screenSun.entries[screenSunPixel] = screenSunKey | uvec2(0u, uint(visibility) << 31);
+    screenSunPixel = -1;
+}
+#endif
+#ifdef PRIMAL_WORLD_SCREEN_AUDIT
+#include "ScreenSunAudit.glsl"
+#endif
 layout(location = 0) out vec4 outColor;
 // Separate display reflection from the direct radiance sampled by GI.
 layout(location = 1) out vec4 outEnvironmentSpecular;
@@ -270,6 +317,9 @@ vec3 SamplePrefilteredEnvironment(vec3 direction, float roughness) {
 }
 
 void main() {
+#ifdef PRIMAL_WORLD_SCREEN_AUDIT
+    markScreenSunAudit(0u);
+#endif
     outEnvironmentSpecular = vec4(0.0);
 #ifdef PRIMAL_D3D12_DEFERRED_DIAGNOSTICS
     // Only the scene constant buffer is required for the draw diagnostics.
@@ -288,6 +338,10 @@ void main() {
     // 透光项无法区分材质——石墙背光面也会被加"透光"。
     float transmissionMask = texture(sampler2D(ormTex, defaultSampler), inUv).a;
     float depth = texture(sampler2D(depthTex, defaultSampler), inUv).r;
+#ifdef WORLD_SCREEN_SUN_CACHE
+    screenSampledNormal = normalEnc;
+    screenSampledDepth = depth;
+#endif
 
 
     // 2026-09-06 P1 天空接入：背景像素写程序化天空（原输出黑底）。
@@ -298,6 +352,9 @@ void main() {
     // （216）。只影响可见天空像素的显示——探针 GI 供给走独立的
     // DDGI_SKY_COLOR×SkyColor.x 门（C3.3），此改动不进 GI 回路。
     if (depth >= 1.0) {
+#ifdef PRIMAL_WORLD_SCREEN_AUDIT
+        markScreenSunAudit(1u);
+#endif
         if (shadowParams.z > 0.5 && shadowParams.z < 10.5) {
             outColor = vec4(0.0, 0.0, 0.0, 1.0);
             return;
@@ -521,6 +578,11 @@ void main() {
 
 #ifdef PRIMAL_WORLD_LIGHTS
     vec3 Lo = vec3(0.0);
+#ifdef PRIMAL_WORLD_SCREEN_AUDIT
+    // Surface arrived at the real light loop. Backfacing receivers and other
+    // receivers without a primary-sun visibility query retain this marker.
+    markScreenSunAudit(2u);
+#endif
     WorldLightCandidates candidates=worldLightCandidates(worldPos);
     for (uint ordinal=0u; ordinal<candidates.count; ++ordinal) {
         uint i=worldCandidateIndex(candidates,ordinal);

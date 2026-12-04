@@ -75,7 +75,8 @@ class DeferredLightingModule {
 public:
     bool Initialize(rhi::RHIDeviceBase* device,
                     rhi::ShaderHandle vertex_shader, rhi::ShaderHandle pixel_shader,
-                    u32 render_width, u32 render_height, bool world_lights = false, bool shadow_atlas = false);
+                    u32 render_width, u32 render_height, bool world_lights = false, bool shadow_atlas = false,
+                    bool screen_sun_cache = false, bool screen_sun_audit = false);
     void Shutdown();
 
     DeferredLightingOutputs AddPasses(rendergraph::RenderGraph& graph, const DeferredLightingInputs& inputs);
@@ -113,6 +114,34 @@ private:
     rhi::RHIDeviceBase* device_ = nullptr;
     bool world_lights_ = false;
     bool shadow_atlas_ = false;
+    bool screen_sun_cache_ = false;
+    bool screen_sun_audit_ = false;
+    std::array<rhi::ResourceHandle, 3> screen_sun_audit_buffers_{
+        rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE};
+    rhi::ResourceHandle PrepareScreenSunAudit(const DeferredLightingInputs& inputs, rhi::RHICommandBuffer& cmd);
+    struct ScreenSunKey {
+        std::array<math::m4x4, 6> matrices{}; // view, projection, four CSM projections
+        std::array<float, 6> receiver{};      // camera xyz, actual raster jitter xy, sun bias
+        u32 sun_entity{};
+        u64 sun_generation{};
+        bool Matches(const ScreenSunKey& other) const;
+    };
+    struct ScreenSunPhase {
+        ScreenSunKey key{};
+        rhi::ResourceHandle buffer{rhi::handles::INVALID_RESOURCE};
+        u32 generation{};
+        u32 pending_slots{};
+    };
+    struct ScreenSunBinding {
+        rhi::ResourceHandle buffer{rhi::handles::INVALID_RESOURCE};
+        u32 generation{};
+    };
+    std::array<ScreenSunPhase, 16> screen_sun_phases_{};
+    std::array<ScreenSunBinding, 3> screen_sun_bindings_{};
+    std::array<math::m4x4, 2> last_screen_sun_camera_matrices_{};
+    std::array<float, 3> last_screen_sun_camera_position_{};
+    bool last_screen_sun_camera_valid_ = false;
+    void PrepareScreenSun(const DeferredLightingInputs& inputs, rhi::RHICommandBuffer& cmd);
     u32 render_width_ = 0;
     u32 render_height_ = 0;
 

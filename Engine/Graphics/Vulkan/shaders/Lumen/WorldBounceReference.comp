@@ -21,6 +21,7 @@ layout(set=0,binding=7,std430) readonly buffer Cards {SurfaceCacheCard data[];} 
 layout(set=0,binding=8,std430) readonly buffer Owners {SurfaceCacheCardLookup data[];} owners;
 #define WORLD_TABLE_BINDING 9
 #define WORLD_GRID_BINDING 20
+#define WORLD_CSM_BINDING 21
 #define GI_SURFACE_TABLE_BINDING 16
 #define GI_SURFACE_GEOMETRY_BINDING 17
 #define GI_LIGHT_TLAS_BINDING 10

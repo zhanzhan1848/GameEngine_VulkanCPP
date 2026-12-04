@@ -11,6 +11,13 @@ struct WorldLightRecord {
     vec4 halfRightArea;
     vec4 halfUpSides;
 };
+#ifdef WORLD_SCREEN_SUN_CACHE
+int loadWorldSunScreen(uint index, WorldLightRecord light, vec3 world, vec3 normal);
+void storeWorldSunScreen(uint index, WorldLightRecord light, vec3 world, vec3 normal, int visibility);
+#ifdef PRIMAL_WORLD_SCREEN_AUDIT
+void auditWorldSunScreen(uint index, WorldLightRecord light, vec3 world, vec3 normal, vec3 L, int saved, int finalVisibility);
+#endif
+#endif
 layout(set=0, binding=WORLD_TABLE_BINDING, std430) readonly buffer WorldLights {
     uvec4 header; // version, count, geometryReady, reserved
     WorldLightRecord records[];
@@ -18,6 +25,13 @@ layout(set=0, binding=WORLD_TABLE_BINDING, std430) readonly buffer WorldLights {
 
 #ifdef PRIMAL_WORLD_SHADOW_ATLAS
 #include "../Lumen/WorldShadowAtlas.glsl"
+#elif defined(WORLD_CSM_BINDING)
+#include "../Lumen/WorldSunBounds.glsl"
+#endif
+
+#ifdef WORLD_SC_SUN_CACHE
+layout(set=0,binding=WORLD_SC_SUN_CACHE,std430) buffer WorldSunCardCache { uvec4 entries[]; } sunCards;
+uint scSunIndex=0xffffffffu;
 #endif
 
 uint worldAnalyticCount() {
@@ -142,12 +156,52 @@ bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out
         bool ready = worldLights.header.z == 1u;
         int visibility = -1;
 #ifdef PRIMAL_WORLD_SHADOW_ATLAS
-        if (type == 0u && ready) visibility = worldSunVisibility(index, light, world, normal);
+        #ifdef WORLD_SC_SUN_CACHE
+        uint generation=worldSun.owner.z>>8;
+        bool cacheSun=type==0u && ready && generation!=0u && worldSunOwner(index,light) &&
+                      sunCards.entries.length()>1 && scSunIndex<uint(sunCards.entries.length());
+        uvec3 originKey=floatBitsToUint(world+normalize(normal)*light.coneBias.y);
+        if(cacheSun) {
+            uvec4 saved=sunCards.entries[scSunIndex];
+            if((saved.w>>1)==generation && all(equal(saved.xyz,originKey))) visibility=int(saved.w&1u);
+            else {
+                // This persistent result survives camera and cascade motion. Only
+                // certify an actual projected triangle or the complete scene BVH.
+                visibility=worldSunBoundVisibility(uintBitsToFloat(originKey),L);
+                if (visibility<0) visibility=analyticDirectionalVisibility(world,normal,L,light.coneBias.y,true);
+            }
+        }
+        #endif
+        #ifdef WORLD_SCREEN_SUN_CACHE
+        bool screenSun=type==0u && ready && (worldSun.owner.z>>8)!=0u && worldSunOwner(index,light);
+        if(screenSun) visibility=loadWorldSunScreen(index,light,world,normal);
+        #ifdef PRIMAL_WORLD_SCREEN_AUDIT
+        int screenAuditSaved=visibility;
+        #endif
+        #endif
+        if (type == 0u && ready && visibility<0
+        #ifdef WORLD_SC_SUN_CACHE
+            && !cacheSun
+        #endif
+        ) visibility = worldSunVisibility(index, light, world, normal);
         if ((type == 1u || type == 2u) && ready && worldLights.header.w > 0u)
             visibility = worldAtlasVisibility(index, light, world, normal);
+#elif defined(WORLD_CSM_BINDING)
+        if (type==0u && ready && worldSunOwner(index,light))
+            visibility=worldSunBoundVisibility(world+normalize(normal)*light.coneBias.y,L);
 #endif
 #ifdef WORLD_GRID_AUDIT
-        bool audit=worldGrid.words.length()>=20 && worldGrid.words[0]==0x574c4731u && worldGrid.words[14]!=0u;
+        bool audit=worldGrid.words.length()>=20 && worldGrid.words[0]==0x574c4731u && worldGrid.words[14]==1u;
+        #ifdef PRIMAL_WORLD_SHADOW_ATLAS
+        if (type==0u && ready && worldGrid.words.length()>=20 && worldGrid.words[14]==2u && worldSunOwner(index,light)) {
+            int bounds=worldSunBoundVisibility(world+normalize(normal)*light.coneBias.y,L);
+            int exact=analyticDirectionalVisibility(world,normal,L,light.coneBias.y,true);
+            atomicAdd(worldGrid.words[15],1u);
+            atomicAdd(worldGrid.words[bounds<0 ? 18u : (bounds==1 ? 16u : 17u)],1u);
+            if(exact<0) atomicAdd(worldGrid.words[19],1u);
+            if(bounds>=0 && exact>=0 && bounds!=exact) atomicAdd(worldGrid.words[7],1u);
+        }
+        #endif
         if (audit) {
             if (visibility < 0) atomicAdd(worldGrid.words[19],1u);
             else atomicAdd(worldGrid.words[18],1u);
@@ -168,6 +222,15 @@ bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out
 #ifdef WORLD_GRID_AUDIT
         if (audit && visibility < 0) atomicAdd(worldGrid.words[7],1u);
 #endif
+        #ifdef WORLD_SCREEN_SUN_CACHE
+        #ifdef PRIMAL_WORLD_SCREEN_AUDIT
+        if(screenSun) auditWorldSunScreen(index,light,world,normal,L,screenAuditSaved,visibility);
+        #endif
+        if(screenSun && visibility>=0) storeWorldSunScreen(index,light,world,normal,visibility);
+        #endif
+        #ifdef WORLD_SC_SUN_CACHE
+        if (cacheSun && visibility>=0) sunCards.entries[scSunIndex]=uvec4(originKey,(generation<<1)|uint(visibility));
+        #endif
         if (visibility != 1) return false;
     }
     incoming = light.colorIntensity.rgb * (light.colorIntensity.w * attenuation);

@@ -103,6 +103,11 @@ def main():
     parser.add_argument("--moving-camera", action="store_true", help="Sponza slow move, fast yaw, translation, cut and settle")
     parser.add_argument("--present-timing",action="store_true",help="request the physical displayed timestamps reported by VK_GOOGLE_display_timing")
     parser.add_argument("--workload-audit", action="store_true",help="log actual per-frame near/far probe updates in a separate workload run")
+    parser.add_argument("--sun-receiver-cache",action="store_true",help="retain source-certified individual directional visibility results")
+    parser.add_argument("--sun-screen-cache",action="store_true",help="reuse exact primary directional visibility per raster phase and receiver")
+    parser.add_argument("--sun-depth-reuse",action="store_true",help="reuse identical opaque cascade depths only when proven by the renderer")
+    parser.add_argument("--sun-intervals",action="store_true",help="use conservative bounds of the primary directional light on certified opaque geometry")
+    parser.add_argument("--fixed-gi-scale",type=float,choices=(.25,.5,1.0),help="freeze the adaptive probe and page budget for a workload-matched separate run")
     parser.add_argument("--keep-producers", action="store_true",help="restore far-probe and SSAO producers to compare final output against their removal")
     parser.add_argument("--memory-budget",action="store_true",help="sample device-local Vulkan heap usage every 30 frames")
     parser.add_argument("--visibility-divisor",type=int,choices=range(1,9),help="environment-visibility pixels per logical viewport dimension")
@@ -121,6 +126,7 @@ def main():
     caster_motion.add_argument("--shadow-motion-lights", type=Path, metavar="FILE",
                                help="alternate the specified and initial complete light lists each frame")
     parser.add_argument("--camera", help="x,y,z,pitch,yaw (degrees); defaults to saved Sponza or two-room pose")
+    parser.add_argument("--sdf-cache", type=Path, help="isolated copy of the matching SDF cache for a Sponza light override")
     parser.add_argument("--lights", type=Path, help="world-lights-v1 file (two-room defaults to its authored spot)")
     parser.add_argument("--profile", choices=["frame","passes"], default="frame")
     parser.add_argument("--mode", choices=["legacy","probes","64","128","256","512","2048"], required=True)
@@ -143,6 +149,10 @@ def main():
                       PRIMAL_SDF_CACHE_PATH=str(scene / "rooms.sdf.cache"), PRIMAL_TEST_LIGHT_FILE=str(scene / "lights.txt"),
                       SPONZA_FIT_AUTO="1", SPONZA_FIT_SPACING="0.5", SPGI_CAM=CAMERA,
                       PRIMAL_DIRECT_LIGHT="0,0,0", PRIMAL_DDGI_LIGHT="0,0,0", PRIMAL_GI_SKY_INTENSITY="0")
+    if args.sdf_cache:
+        config["PRIMAL_SDF_CACHE_PATH"] = str(args.sdf_cache.resolve(strict=True))
+    if args.lights and not args.scene and not args.sdf_cache:
+        parser.error("Sponza with an explicit light list needs --sdf-cache")
     if args.lights:
         config["PRIMAL_TEST_LIGHT_FILE"] = str(args.lights.resolve())
     if args.shadow_motion_lights is not None or args.shadow_motion_door is not None:
@@ -163,6 +173,16 @@ def main():
     config["PRIMAL_VK_LIGHT_SHADOW_PAGES"] = str(args.shadow_pages)
     if args.workload_audit:
         config["DDGI_FAR_UPDATE_AUDIT"] = "1"
+    if args.sun_receiver_cache:
+        config["PRIMAL_VK_SUN_RECEIVER_CACHE"]="1"
+    if args.sun_screen_cache:
+        config["PRIMAL_VK_SUN_SCREEN_CACHE"]="1"
+    if args.sun_depth_reuse:
+        config["PRIMAL_VK_SUN_DEPTH_REUSE"]="1"
+    if args.sun_intervals:
+        config["PRIMAL_VK_SUN_INTERVALS"] = "1"
+    if args.fixed_gi_scale is not None:
+        config["PRIMAL_GI_FIXED_SCALE"] = str(args.fixed_gi_scale)
     if args.keep_producers:
         config["PRIMAL_VK_BOUNCE_KEEP_PRODUCERS"] = "1"
     if args.present_timing:

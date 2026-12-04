@@ -18,6 +18,7 @@
 #include "Graphics/RenderPipeline/RenderPasses/PostProcess/SSRPass.h"
 #include "Graphics/RenderPipeline/RenderPasses/PostProcess/TAAPass.h"
 #include "Graphics/RenderScene.h"
+#include "Graphics/Scene/WorldSunBounds.h"
 #include "Graphics/RenderView.h"
 
 #include "Graphics/RHI/Core/RHICommand.h"
@@ -310,21 +311,85 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
         static_assert(sizeof(SunInfo) == 272);
         SunInfo sun{{sun_index, world_light_records_[sun_index].identity[0], 4u, 0x43534d31u}, {}};
         std::copy_n(shadows.shadow_matrix, 4, sun.matrices);
-        if (slot.sun_info == handles::INVALID_RESOURCE) {
+        const char* gridOption = std::getenv("PRIMAL_VK_SUN_INTERVALS");
+        bool useBounds = gridOption && std::strcmp(gridOption,"1")==0 && !surfaceDraw.HasWorldMaskedMaterials();
+        const auto& d=world_light_records_[sun_index].direction_outer;
+        const std::array<float,3> direction{-d.x,-d.y,-d.z};
+        if (useBounds) {
+            if (world_sun_bounds_digest_!=rasterGeometryDigest || world_sun_bounds_direction_!=direction) {
+                if(world_sun_cancel_) world_sun_cancel_->store(true,std::memory_order_relaxed);
+                world_sun_bounds_.clear();
+                world_sun_bounds_digest_=rasterGeometryDigest;
+                world_sun_bounds_direction_=direction;
+                world_sun_stable_frames_=0;
+                world_sun_needs_build_=true;
+                ++world_sun_bounds_generation_;
+            }
+            if (world_sun_pending_.valid() && world_sun_pending_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+                auto completed=world_sun_pending_.get();
+                if(world_sun_cancel_ && !world_sun_cancel_->load(std::memory_order_relaxed) &&
+                   world_sun_pending_digest_==rasterGeometryDigest && world_sun_pending_direction_==direction) {
+                    world_sun_bounds_=std::move(completed);
+                    world_sun_needs_build_=false;
+                    ++world_sun_bounds_generation_;
+                    PRIMAL_LOG_STREAM(Info,"Render")<<"[WorldSunBounds] digest="<<rasterGeometryDigest
+                        <<" bytes="<<world_sun_bounds_.size()*16<<" generation="<<world_sun_bounds_generation_;
+                }
+            }
+            if (++world_sun_stable_frames_>=8 && world_sun_needs_build_ && !world_sun_pending_.valid()) {
+                world_sun_needs_build_=false;
+                const auto& geometry=surface_cache_pass_->GetCertifiedSceneGeometry();
+                const size_t geometryBytes=(geometry.top.size()+geometry.bottom.size())*sizeof(ray_geometry::Node)+
+                    geometry.triangles.size()*sizeof(ray_geometry::Triangle)+geometry.instances.size()*sizeof(ray_geometry::Instance);
+                if (geometryBytes<=64u*1024u*1024u) {
+                    std::vector<math::m4x4> transforms;
+                    for(const auto& instance:scene_snapshot_->GetInstanceData()) transforms.push_back(instance.world_matrix);
+                    world_sun_pending_digest_=rasterGeometryDigest;
+                    world_sun_pending_direction_=direction;
+                    world_sun_cancel_=std::make_shared<std::atomic_bool>(false);
+                    world_sun_pending_=std::async(std::launch::async,
+                        [geometry,transforms=std::move(transforms),direction,cancel=world_sun_cancel_]() {
+                            return BuildWorldSunBounds(geometry,transforms,math::v3{direction[0],direction[1],direction[2]},cancel.get());
+                        });
+                }
+            }
+        }
+        const u64 boundBytes=useBounds ? world_sun_bounds_.size()*16 : 0;
+        const char* receiverOption=std::getenv("PRIMAL_VK_SUN_RECEIVER_CACHE");
+        const char* screenOption=std::getenv("PRIMAL_VK_SUN_SCREEN_CACHE");
+        const bool cacheRequested=(receiverOption && std::strcmp(receiverOption,"1")==0) ||
+                                  (screenOption && std::strcmp(screenOption,"1")==0);
+        if (boundBytes && cacheRequested && world_sun_bounds_generation_<0xffffffu)
+            sun.owner[2] |= u32(world_sun_bounds_generation_)<<8;
+        const u64 bytes=sizeof(sun)+boundBytes;
+        if (slot.sun_capacity < bytes) {
             BufferDesc desc{};
             desc.name = "WorldSunCascades";
-            desc.size = sizeof(sun);
+            desc.size = bytes;
             desc.type = BufferType::Structured;
             desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
             desc.bindFlags = u32(BufferUsageFlags::Storage);
-            slot.sun_info = device_->CreateBuffer(desc);
+            const auto buffer=device_->CreateBuffer(desc);
+            if (buffer!=handles::INVALID_RESOURCE) {
+                if(slot.sun_info!=handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.sun_info);
+                slot.sun_info=buffer; slot.sun_capacity=bytes; slot.sun_generation=0;
+            }
         }
-        if (slot.sun_info != handles::INVALID_RESOURCE) {
-            if (void* dst = device_->MapBuffer(slot.sun_info)) {
-                std::memcpy(dst, &sun, sizeof(sun));
-                device_->UnmapBuffer(slot.sun_info);
+        if (slot.sun_capacity>=sizeof(sun) && slot.sun_info != handles::INVALID_RESOURCE) {
+            if (device_->UpdateBufferData(slot.sun_info,&sun,sizeof(sun))) {
+                bool fits=bytes<=slot.sun_capacity;
+                if (fits && boundBytes && slot.sun_generation!=world_sun_bounds_generation_) {
+                    fits=device_->UpdateBufferData(slot.sun_info,world_sun_bounds_.data(),boundBytes,sizeof(sun));
+                    if (fits) slot.sun_generation=world_sun_bounds_generation_;
+                }
                 frame.sun_info = slot.sun_info;
-                frame.sun_info_bytes = sizeof(sun);
+                frame.sun_info_bytes = fits ? bytes : sizeof(sun);
+                if (fits && boundBytes && (sun.owner[2]>>8)!=0u) {
+                    frame.sun_cache_generation=world_sun_bounds_generation_;
+                    frame.sun_entity=world_light_records_[sun_index].identity[0];
+                    frame.sun_bias=world_light_records_[sun_index].cone_bias.y;
+                }
+
                 auto& draw = nanite::GPUDrivenDrawPipeline::Get();
                 for (u32 c=0; c<4; ++c) {
                     frame.sun_depth_rg[c] = shadows.shadow_depth_rg[c];
@@ -417,7 +482,8 @@ void StandardRenderPipeline::UploadWorldLightCandidates(u32 index, WorldLightBin
         if (slot.candidates!=rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.candidates);
         slot.candidates=replacement; slot.candidate_capacity=bytes; slot.candidate_revision=0;
     }
-    const bool audit=lumencompare::enabled && lumencompare::Selected("SurfaceCache.LightCandidates");
+    const u32 audit=lumencompare::enabled && lumencompare::Selected("SurfaceCache.LightCandidates") ?
+        (std::getenv("PRIMAL_VK_SUN_VERIFY") ? 2u : 1u) : 0u;
     if (slot.candidate_revision!=candidate_revision_ || slot.candidate_audit!=audit || audit) {
         auto* dst=static_cast<u32*>(device_->MapBuffer(slot.candidates));
         if (!dst) return;
@@ -2184,15 +2250,32 @@ void StandardRenderPipeline::InitializeSubsystems() {
     }
 
     deferred_module_ = std::make_unique<DeferredLightingModule>();
+    const char* screenCacheOption = std::getenv("PRIMAL_VK_SUN_SCREEN_CACHE");
+    bool screenCache = screenCacheOption && std::strcmp(screenCacheOption, "1") == 0 &&
+                       world_shadow_pages_ && device_->SupportsFragmentStorageWrites();
+    const char* auditOption = std::getenv("PRIMAL_VK_SUN_SCREEN_AUDIT");
+    const bool screenAudit = screenCache && auditOption && std::strcmp(auditOption, "1") == 0;
     if (world_lights_enabled_) {
-        auto bytes = SelfLoadShaderSource(world_shadow_pages_ ? "Forward/DeferredLighting_world_atlas" : "Forward/DeferredLighting_world", device_->GetPlatform(), ShaderStage::Pixel, "");
-        if (!bytes.empty())
-            world_light_shader_ = device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Pixel, "main");
+        auto loadWorldShader = [&](const char* name) {
+            auto bytes = SelfLoadShaderSource(name, device_->GetPlatform(), ShaderStage::Pixel, "");
+            return bytes.empty() ? handles::INVALID_SHADER :
+                   device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Pixel, "main");
+        };
+        if (screenCache) {
+            world_light_shader_ = loadWorldShader(screenAudit ? "Forward/DeferredLighting_world_atlas_screen_audit" :
+                                                                "Forward/DeferredLighting_world_atlas_screen");
+            screenCache = world_light_shader_ != handles::INVALID_SHADER;
+        }
+        if (!screenCache) {
+            world_light_shader_ = loadWorldShader(world_shadow_pages_ ? "Forward/DeferredLighting_world_atlas" :
+                                                                       "Forward/DeferredLighting_world");
+        }
         if (world_light_shader_ == handles::INVALID_SHADER)
             PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] missing deferred world-light shader";
     }
     deferred_module_->Initialize(device_, deferred_vs_, world_lights_enabled_ ? world_light_shader_ : deferred_ps_,
-                                 render_width_, render_height_, world_lights_enabled_, world_shadow_pages_ != 0);
+                                 render_width_, render_height_, world_lights_enabled_, world_shadow_pages_ != 0,
+                                 screenCache, screenCache && screenAudit);
     // T4.6.5 part 37: forward cached IBL handles (if SetIBLResources was
     // called before SetLumenConfig).
     deferred_module_->SetIBLResources(ibl_irradiance_, ibl_prefilter_, ibl_brdf_lut_);
@@ -2403,6 +2486,11 @@ void StandardRenderPipeline::InitializeSubsystems() {
 }
 
 void StandardRenderPipeline::ShutdownSubsystems() {
+    if(world_sun_cancel_) world_sun_cancel_->store(true,std::memory_order_relaxed);
+    world_sun_pending_={};
+    world_sun_bounds_.clear();
+    world_sun_bounds_digest_=world_sun_bounds_generation_=0;
+    world_sun_needs_build_=true;
     for (auto& slot : world_light_slots_) {
         if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
         if (slot.sun_info != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.sun_info);

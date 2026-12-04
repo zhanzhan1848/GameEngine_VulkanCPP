@@ -44,10 +44,7 @@ int worldAtlasVisibility(uint index, WorldLightRecord light, vec3 world, vec3 no
 
 // These are the four R32 depth blit outputs of the current CSM render. The
 // first metadata word is always bound, including for an absent primary sun.
-layout(set=0,binding=WORLD_CSM_BINDING,std430) readonly buffer WorldSunShadow {
-    uvec4 owner; // snapshot index, full entity ID, cascade count, signature
-    mat4 vp[];
-} worldSun;
+#include "../Lumen/WorldSunBounds.glsl"
 layout(set=0,binding=WORLD_CSM_BINDING+1) uniform texture2D worldSunDepth0;
 layout(set=0,binding=WORLD_CSM_BINDING+2) uniform texture2D worldSunDepth1;
 layout(set=0,binding=WORLD_CSM_BINDING+3) uniform texture2D worldSunDepth2;
@@ -66,9 +63,14 @@ int worldSunBlocker(texture2D depthMap, vec3 ndc) {
 }
 
 int worldSunVisibility(uint index, WorldLightRecord light, vec3 world, vec3 normal) {
-    if (worldSun.owner.w != 0x43534d31u || worldSun.owner.x != index ||
-        worldSun.owner.y != light.identity.x || worldSun.vp.length() < 4) return -1;
+    if (!worldSunOwner(index,light)) return -1;
     vec3 receiver = world + normalize(normal) * light.coneBias.y;
+    int bound=worldSunBoundVisibility(receiver,-normalize(light.directionOuter.xyz));
+    if (bound>=0) return bound;
+    // Raster depth conservatively covers a texel, whereas this query concerns
+    // a single receiver ray. A complete projected scene sends unresolved rays
+    // back to its exact geometry traversal, including geometric silhouettes.
+    if (worldSun.bounds.length()>=5) return -1;
     // Only a fully covered foreground blocker terminates the query. Clear,
     // partial, biased self-depth and outside-coverage samples query the BVH,
     // including casters upstream of the finite orthographic volume.
