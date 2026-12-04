@@ -45,7 +45,8 @@ public:
 public:
     CardGenerator() = default;
 
-    void Initialize(rhi::RHIDeviceBase* device, uint32_t atlas_size, uint32_t page_size, uint32_t max_cards);
+    void Initialize(rhi::RHIDeviceBase* device, uint32_t atlas_size, uint32_t page_size, uint32_t max_cards,
+                    float fallback_capture_near = -1.f);
     void RegisterMesh(const math::v3& aabb_min, const math::v3& aabb_max, uint32_t instance_id);
     // T4.2: register an instance whose mesh carries offline card bake data.
     // Baked cards are mesh-local; `world` places them into the same space the
@@ -136,6 +137,7 @@ private:
     uint32_t atlas_size_ = 0;
     uint32_t page_size_ = 0;
     uint32_t max_cards_ = 0;
+    float fallback_capture_near_ = -1.f;
 
     std::vector<MeshInstanceInfo> meshes_;
     std::vector<SurfaceCacheCard> baked_cards_pool_;

@@ -170,6 +170,18 @@ static void DispatchScNativeLabel(RHIDeviceBase* device, RHICommandBuffer* cmd,
 
 namespace {
 
+static float CardCaptureNear() {
+    static const float nearDepth = [] {
+        if (const char* value = std::getenv("PRIMAL_SC_CAPTURE_NEAR")) {
+            const float near = static_cast<float>(std::atof(value));
+            if (near >= 0.f && near < 1.f) return near;
+        }
+        return rhi::card_surface_identity::CaptureNear;
+    }();
+    return nearDepth;
+}
+
+
 // ============================================================================
 // Descriptor update helper (same pattern as LumenDDGIPass)
 // ============================================================================
@@ -548,12 +560,7 @@ uint32_t SurfaceCachePass::ResolveStaticSlot(uint64_t geometry_digest, uint64_t 
     {
         return SurfaceStaticPages::kInvalidSlot;
     }
-    float nearDepth = rhi::card_surface_identity::CaptureNear;
-    if (const char* e = std::getenv("PRIMAL_SC_CAPTURE_NEAR")) {
-        const float v = std::atof(e);
-        if (v >= 0.f && v < 1.f) nearDepth = v;
-    }
-    if (nearDepth != static_pages_->CaptureNear()) return SurfaceStaticPages::kInvalidSlot;
+    if (CardCaptureNear() != static_pages_->CaptureNear()) return SurfaceStaticPages::kInvalidSlot;
     float density = 64.f;
     if (const char* e = std::getenv("PRIMAL_SC_TEXELS_PER_UNIT")) {
         const float v = std::atof(e);
@@ -588,7 +595,8 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
 
     // Initialize card generator (meshes registered later by the pipeline
     // when the scene snapshot rebuilds — real per-mesh AABBs, not test data).
-    card_generator_.Initialize(device, atlas_size_, page_size_, config.surface_cache_max_cards);
+    card_generator_.Initialize(device, atlas_size_, page_size_, config.surface_cache_max_cards,
+                               worldLights && device->GetPlatform() == RHIPlatform::Vulkan ? CardCaptureNear() : -1.f);
     // [WRC 计划 Stream D2]（PRIMAL_SC_PAGE_TABLE=1）: 页表间接化分配——
     // 卡片分配记账页坐标 + LRU 挤页（D3）；默认 0 = 行为不变。
     if (const char* ptEnv = std::getenv("PRIMAL_SC_PAGE_TABLE"); ptEnv && ptEnv[0] == '1') {
@@ -2695,22 +2703,17 @@ void SurfaceCachePass::AddCardCapturePasses(
                 // 裁剪（存储的 axis-depth 与 near 解耦——机制排查见
                 // Docs/2026-09-20-sc-capture-near-plane-mechanism.md）；
                 // near<0.05 实验须同时开捕获端 min-depth 无效化（同文档 §4）。
-                static const f32 kCaptureNear = [] {
-                    const char* e = std::getenv("PRIMAL_SC_CAPTURE_NEAR");
-                    if (!e) return 0.05f;
-                    const f32 v = static_cast<f32>(std::atof(e));
-                    return (v >= 0.0f && v < 1.0f) ? v : 0.05f;
-                }();
+                const f32 nearDepth = CardCaptureNear();
                 const f32 captureFar = 2.0f * halfAxis * rhi::card_surface_identity::CaptureFarScale + rhi::card_surface_identity::CaptureFarBias;
                 const math::m4x4 proj = rhimath::CreateOrthographicMatrix(
                     mirror_u ? hu : -hu, mirror_u ? -hu : hu, -hv, hv,
-                    kCaptureNear, captureFar);
+                    nearDepth, captureFar);
 
                 const bool captureOk = gpuDraw.ExecuteCardCapturePass(
                     cmd, scene_snapshot, view, proj,
                     math::v4{center.x, center.y, center.z, 1.0f},
                     math::v4{fwd.x, fwd.y, fwd.z, 0.0f},
-                    kCaptureNear, captureFar,
+                    nearDepth, captureFar,
                     faceSlot,       // face_slot — unique within this frame
                     current_frame_index,
                     card.atlas_offset_x, card.atlas_offset_y, card.resolution,

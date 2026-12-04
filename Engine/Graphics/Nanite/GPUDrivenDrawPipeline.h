@@ -268,7 +268,7 @@ public:
 
     bool CanSupplyShadowDepth(u32 count) const {
         return shadow_initialized_ && count != 0 && count <= shadow_max_clusters_ &&
-               count == cluster_map_entry_count_ && count == cpu_meshlet_cache_.size() &&
+               count == cluster_map_entry_count_ && cpu_cluster_meshlets_valid_ &&
                GetShadowDepthPipeline() != rhi::handles::INVALID_PIPELINE &&
                shadow_blit_pipeline_ != rhi::handles::INVALID_PIPELINE;
     }
@@ -584,6 +584,9 @@ private:
     // CPU-side mirror of global_meshlet_buffer_. Dawn Storage buffers are
     // GPU-only: MapBuffer returns zeroed staging, so reads must come from CPU.
     utl::vector<rhi::RHIMeshlet> cpu_meshlet_cache_;
+    // CPU culling uses the same flattened instance-cluster to merged meshlet map as vertex pulling.
+    utl::vector<u32> cpu_cluster_meshlets_;
+    bool cpu_cluster_meshlets_valid_{};
 
     math::m4x4 cached_view_matrix_;
     math::m4x4 cached_proj_matrix_;

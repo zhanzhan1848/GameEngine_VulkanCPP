@@ -62,6 +62,20 @@ namespace {
             <<" qualified="<<result.qualified<<" max_xy_delta="<<result.maxXYDelta<<" mismatch="<<result.mismatch
             <<" positive="<<result.positive<<" source_tangent_SC_unchanged=1"<<std::endl;
     }
+    float BoundingSphereScale(const math::m4x4& world) {
+        float maxColumn = 0.f, maxRow = 0.f;
+        for (u32 a = 0; a < 3; ++a) {
+            float column = 0.f, row = 0.f;
+            for (u32 b = 0; b < 3; ++b) {
+                column += std::abs(math::elem(world, b, a));
+                row += std::abs(math::elem(world, a, b));
+            }
+            maxColumn = std::max(maxColumn, column);
+            maxRow = std::max(maxRow, row);
+        }
+        return std::sqrt(maxColumn * maxRow);
+    }
+
     // N0c: Forks shader loading on backend.
     //   Metal:  loads from EngineTest/shaders/<name>.metal (existing path).
     //   Dawn:   loads from Engine/Graphics/Dawn/shaders/Nanite/<name>.wgsl
@@ -1943,6 +1957,8 @@ void GPUDrivenDrawPipeline::DestroyGlobalGeometryBuffers() {
     cluster_map_buffer_ = rhi::handles::INVALID_RESOURCE;
     total_meshlet_count_ = 0;
     cluster_map_entry_count_ = 0;
+    cpu_cluster_meshlets_.clear();
+    cpu_cluster_meshlets_valid_ = false;
     results_ = {};
 }
 
@@ -2398,6 +2414,9 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
     
     utl::vector<ClusterMap> clusterMapData;
     clusterMapData.reserve(totalClusters);
+    cpu_cluster_meshlets_.clear();
+    cpu_cluster_meshlets_.reserve(totalClusters);
+    cpu_cluster_meshlets_valid_ = true;
     
     for(u32 i=0; i<(u32)instanceData.size(); ++i) {
         const auto& instance = instanceData[i];
@@ -2413,6 +2432,7 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
             // Fallback: use sequential indexing to prevent crashes
             // This may render incorrectly but won't cause flickering from OOB access
             baseMeshletIndex = static_cast<u32>(clusterMapData.size());
+            cpu_cluster_meshlets_valid_ = false;
         }
 
         // 🔥 NEW DEBUG: Print material info for each instance
@@ -2441,6 +2461,8 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
             map.materialID = (instance.material_id == id::invalid_id) ? 0u : instance.material_id;
             map.padding = 0;
             clusterMapData.push_back(map);
+            cpu_cluster_meshlets_.push_back(map.globalMeshletIndex);
+            if (map.globalMeshletIndex >= cpu_meshlet_cache_.size()) cpu_cluster_meshlets_valid_ = false;
 
             // 只显示前3个和后3个cluster的详细信息
             if (c < 3 || c >= instance.cluster_count - 3) {
@@ -4253,18 +4275,7 @@ bool GPUDrivenDrawPipeline::ExecuteShadowCulling(rhi::RHICommandBuffer* cmd_buff
                 math::v3 instCenter = inst.bounds_center;
                 float instRadius = inst.bounds_radius;
 
-                // Uniform-ish scale estimate = max abs component over the 3x3
-                // (same convention as RenderSceneSnapshot's bounds_radius).
-                f32 instScale = std::max({
-                    std::abs(math::elem(inst.world_matrix, 0, 0)),
-                    std::abs(math::elem(inst.world_matrix, 0, 1)),
-                    std::abs(math::elem(inst.world_matrix, 0, 2)),
-                    std::abs(math::elem(inst.world_matrix, 1, 0)),
-                    std::abs(math::elem(inst.world_matrix, 1, 1)),
-                    std::abs(math::elem(inst.world_matrix, 1, 2)),
-                    std::abs(math::elem(inst.world_matrix, 2, 0)),
-                    std::abs(math::elem(inst.world_matrix, 2, 1)),
-                    std::abs(math::elem(inst.world_matrix, 2, 2)) });
+                const f32 instScale = BoundingSphereScale(inst.world_matrix);
                 if (cullDiag17) {
                     diagMaxScale = std::max(diagMaxScale, instScale);
                     diagMinScale = std::min(diagMinScale, instScale);
@@ -4282,8 +4293,10 @@ bool GPUDrivenDrawPipeline::ExecuteShadowCulling(rhi::RHICommandBuffer* cmd_buff
                 // Per-cluster cull
                 for (u32 c = 0; c < inst.cluster_count; ++c) {
                     u32 globalIdx = inst.cluster_start + c;
-                    if (globalIdx >= cpu_meshlet_cache_.size()) continue;
-                    const auto& meshlet = meshlets[globalIdx];
+                    if (globalIdx >= cpu_cluster_meshlets_.size()) continue;
+                    const u32 meshletId = cpu_cluster_meshlets_[globalIdx];
+                    if (meshletId >= cpu_meshlet_cache_.size()) continue;
+                    const auto& meshlet = meshlets[meshletId];
 
                     // Transform meshlet center to world space
                     math::v3 localCenter{meshlet.center[0], meshlet.center[1], meshlet.center[2]};
@@ -5121,18 +5134,21 @@ bool GPUDrivenDrawPipeline::ExecuteReflectionPass(rhi::RHICommandBuffer* cmd_buf
             for (u32 instIdx = 0; instIdx < instances.size(); ++instIdx) {
                 const auto& inst = instances[instIdx];
                 if (!sphereVsFrustum(inst.bounds_center, inst.bounds_radius)) continue;
+                const float instScale = BoundingSphereScale(inst.world_matrix);
                 for (u32 c = 0; c < inst.cluster_count; ++c) {
                     u32 globalIdx = inst.cluster_start + c;
-                    if (globalIdx >= cpu_meshlet_cache_.size()) continue;
-                    const auto& meshlet = meshlets[globalIdx];
+                    if (globalIdx >= cpu_cluster_meshlets_.size()) continue;
+                    const u32 meshletId = cpu_cluster_meshlets_[globalIdx];
+                    if (meshletId >= cpu_meshlet_cache_.size()) continue;
+                    const auto& meshlet = meshlets[meshletId];
                     math::v3 localCenter{meshlet.center[0], meshlet.center[1], meshlet.center[2]};
                     math::v4 worldCenter4 = inst.world_matrix *
                         math::v4{localCenter.x, localCenter.y, localCenter.z, 1.0f};
                     if (!sphereVsFrustum(math::v3{worldCenter4.x, worldCenter4.y, worldCenter4.z},
-                                         meshlet.radius)) continue;
+                                         meshlet.radius * instScale)) continue;
                     // uvec4 payload: meshletIdx, instanceIdx, materialId, pad
                     // (bit-exact via memcpy — f32 array is just transport).
-                    u32 payload[4] = { globalIdx, instIdx, inst.material_id, 0u };
+                    u32 payload[4] = { meshletId, instIdx, inst.material_id, 0u };
                     f32 asF32[4];
                     static_assert(sizeof(payload) == sizeof(asF32), "u32/f32 size mismatch");
                     memcpy(asF32, payload, sizeof(payload));
@@ -5618,6 +5634,7 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
         return false;
     }
     if (scene_snapshot.GetInstanceCount() == 0) return true;
+    if (diffuse_reflectance && !cpu_cluster_meshlets_valid_) return false;
 
     if (cluster_map_buffer_ == rhi::handles::INVALID_RESOURCE ||
         global_instance_data_buffer_ == rhi::handles::INVALID_RESOURCE ||
@@ -5632,7 +5649,7 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
         // The historical production path treats an unavailable Nanite source
         // as a no-op.  A writer audit must instead report that no actual card
         // source was bound, so the caller can close the evidence run.
-        return !writer;
+        return !writer && !diffuse_reflectance;
     }
 
     // Triple-buffered scratch: (frame%3) selects the per-frame copy so the
@@ -5669,15 +5686,18 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
                 // "卡片负责的表面 = owning 表面"，近邻遮挡物不再抢深度。
                 if (owner_only && instIdx != owning_instance_id) continue;
                 if (!sphereVsFrustum(inst.bounds_center, inst.bounds_radius)) continue;
+                const float instScale = BoundingSphereScale(inst.world_matrix);
                 for (u32 c = 0; c < inst.cluster_count; ++c) {
                     u32 globalIdx = inst.cluster_start + c;
-                    if (globalIdx >= cpu_meshlet_cache_.size()) continue;
-                    const auto& meshlet = meshlets[globalIdx];
+                    if (globalIdx >= cpu_cluster_meshlets_.size()) continue;
+                    const u32 meshletId = cpu_cluster_meshlets_[globalIdx];
+                    if (meshletId >= cpu_meshlet_cache_.size()) continue;
+                    const auto& meshlet = meshlets[meshletId];
                     math::v3 localCenter{meshlet.center[0], meshlet.center[1], meshlet.center[2]};
                     math::v4 worldCenter4 = inst.world_matrix *
                         math::v4{localCenter.x, localCenter.y, localCenter.z, 1.0f};
                     if (!sphereVsFrustum(math::v3{worldCenter4.x, worldCenter4.y, worldCenter4.z},
-                                         meshlet.radius)) continue;
+                                         meshlet.radius * instScale)) continue;
                     visibleClusters.push_back(globalIdx);
                 }
             }
@@ -5692,7 +5712,7 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
         if (vis) {
             memcpy(vis, visibleClusters.data(), totalVisible * sizeof(u32));
             device_->UnmapBuffer(card_capture_visible_buffer_[slot]);
-        } else if (writer) {
+        } else if (writer || diffuse_reflectance) {
             // A writer run cannot claim a fresh MRT tag if its visible-list
             // upload did not happen.  Preserve the historical default path's
             // behavior, but fail the opt-in evidence path closed.
@@ -5708,7 +5728,7 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
             p[2] = 0;
             p[3] = 0;
             device_->UnmapBuffer(card_capture_indirect_buffer_[slot]);
-        } else if (writer) {
+        } else if (writer || diffuse_reflectance) {
             return false;
         }
     }
@@ -5731,7 +5751,7 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
                             &frame_bits, sizeof(frame_bits));
             }
             device_->UnmapBuffer(card_capture_params_buffer_[slot]);
-        } else if (writer) {
+        } else if (writer || diffuse_reflectance) {
             return false;
         }
     }

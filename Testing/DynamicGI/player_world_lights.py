@@ -12,7 +12,7 @@ import tempfile
 import zlib
 
 
-def rgba(path):
+def rgba(path, expected_size=(128, 96)):
     png = path.read_bytes()
     assert png.startswith(b'\x89PNG\r\n\x1a\n')
     data = bytearray()
@@ -22,7 +22,7 @@ def rgba(path):
         payload = png[offset + 8:offset + 8 + length]
         if kind == b'IHDR':
             width, height, bits, color = struct.unpack_from('>IIBB', payload)
-            assert (width, height, bits, color) == (128, 96, 8, 6)
+            assert (width, height) == expected_size and (bits, color) == (8, 6)
         if kind == b'IDAT':
             data.extend(payload)
         offset += length + 12

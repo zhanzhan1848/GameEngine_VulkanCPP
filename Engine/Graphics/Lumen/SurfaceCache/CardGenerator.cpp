@@ -12,11 +12,13 @@
 
 namespace primal::graphics::lumen {
 
-void CardGenerator::Initialize(rhi::RHIDeviceBase* device, uint32_t atlas_size, uint32_t page_size, uint32_t max_cards) {
+void CardGenerator::Initialize(rhi::RHIDeviceBase* device, uint32_t atlas_size, uint32_t page_size, uint32_t max_cards,
+                               float fallback_capture_near) {
     device_ = device;
     atlas_size_ = atlas_size;
     page_size_ = page_size;
     max_cards_ = max_cards;
+    fallback_capture_near_ = fallback_capture_near;
 
     rhi::BufferDesc card_desc{};
     card_desc.size = max_cards * sizeof(SurfaceCacheCard);
@@ -545,8 +547,20 @@ void CardGenerator::RebuildCardAllocation() {
             // Fallback source: legacy 6-direction AABB derivation.
             for (uint8_t axis = 0; axis < 3 && !capacity_full; ++axis) {
                 for (uint8_t dir = 0; dir < 2 && !capacity_full; ++dir) {
-                    emit_card(math::v4{center.x, center.y, center.z, 0.0f},
-                              math::v4{half_extent.x, half_extent.y, half_extent.z, 0.0f},
+                    float origin[3]{center.x, center.y, center.z};
+                    float extent[3]{half_extent.x, half_extent.y, half_extent.z};
+                    if (fallback_capture_near_ >= 0.f) {
+                        // An exterior eye sees the actual front face even on a pane
+                        // thinner than the capture near plane. Keep the opposite face
+                        // inside the card bounds used for spatial queries.
+                        const float padding = std::max(.001f, 8.f * std::numeric_limits<float>::epsilon() *
+                                                              std::abs(origin[axis]));
+                        const float shift = extent[axis] + fallback_capture_near_ + padding;
+                        origin[axis] += dir ? -shift : shift;
+                        extent[axis] += shift;
+                    }
+                    emit_card(math::v4{origin[0], origin[1], origin[2], 0.f},
+                              math::v4{extent[0], extent[1], extent[2], 0.f},
                               static_cast<uint32_t>(axis) | (static_cast<uint32_t>(dir) << 8));
                 }
                 if (cards_.size() >= max_cards_) break;
