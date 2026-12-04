@@ -295,6 +295,9 @@ std::uint32_t PipelineRenderFrame(std::uint64_t target_handle, std::uint32_t cam
 std::uint32_t BlitRenderTargetToSurface(std::uint64_t target_handle, std::uint32_t surface_id);
 std::uint32_t CreateRenderSurface(void* host, std::int32_t width, std::int32_t height);
 void          RemoveRenderSurface(std::uint32_t id);
+std::uint32_t PipelineSetEnvironmentMaps(const char* display, const char* diffuse);
+void          PipelineClearEnvironmentMap();
+void          PipelineSetSkyboxEnabled(std::uint32_t enabled);
 void          UpdateSceneEnvironment(const float* params);
 std::uint32_t FluidSessionStartCase(const char* case_file);
 std::uint32_t FluidSessionAdvanceLogic(double elapsed_seconds);
@@ -309,7 +312,6 @@ std::uint32_t PipelineSetEnvironmentMap(const char* path);
 void          PipelineSetFallbackDirectionalRadiance(float r, float g, float b);
 void          PlayerIOSScanFinished(bool hasMesh);
 void          RemoveEntityLight(std::uint32_t entity);
-void          PipelineSetSkyboxEnabled(std::uint32_t enabled);
 #endif
 }
 
@@ -479,6 +481,7 @@ struct RuntimeScene {
     std::vector<RuntimeJointRow> joints;  // physics S2：顶层关节行
     std::string scene_name = "Scene";
     float env[24]{};
+    std::string display_sky, diffuse_sky;
     std::vector<RuntimeEntity> entities;
 };
 
@@ -657,6 +660,14 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
         }
         if (key == "scene") { out.scene_name = ParseQuoted(rest); continue; }
         if (key == "player_ui") { out.ui_catalog = ParseQuoted(rest); if (out.ui_catalog.empty()) return false; continue; }
+        if (key == "env_display" || key == "env_diffuse") {
+            auto& path = key == "env_display" ? out.display_sky : out.diffuse_sky;
+            if (in_entity || !path.empty() || (path = ParseQuoted(rest)).empty()) {
+                std::fprintf(stderr,"[player] line %d: invalid HDR environment path\n",line_no);
+                std::fclose(f); return false;
+            }
+            continue;
+        }
         if (key == "env") { ParseFloats(rest, out.env, 24); continue; }
 
         // physics S2：`joint "A" "B" <axis...> <anchor...> <limits> <motor>`
@@ -1311,7 +1322,17 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     }
     if (!append) {
         GameplayClear();
-        if (!simulation_only) UpdateSceneEnvironment(scene.env);
+        if (!simulation_only) {
+            UpdateSceneEnvironment(scene.env);
+            const auto display = scene.display_sky.empty() ? std::string{} : ResolveAssetPath(scene.display_sky, package_path);
+            const auto diffuse = scene.diffuse_sky.empty() ? std::string{} : ResolveAssetPath(scene.diffuse_sky, package_path);
+            if ((!display.empty() || !diffuse.empty()) && !PipelineSetEnvironmentMaps(display.c_str(),diffuse.c_str())) {
+                PRIMAL_LOG_STREAM(Error,"Player") << "Cannot load authored HDR environment " << display << " / " << diffuse;
+                return 0;
+            }
+            if (display.empty() && diffuse.empty()) PipelineClearEnvironmentMap();
+            PipelineSetSkyboxEnabled(!display.empty() && scene.env[14] > .5f);
+        }
     }
 
     ChosenCamera chosen{};

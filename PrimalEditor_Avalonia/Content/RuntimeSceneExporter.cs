@@ -137,6 +137,16 @@ public static class RuntimeSceneExporter
             sb.AppendLine($"player_ui \"{ToPackagePath(ctx, Path.GetFullPath(catalog), scene.Name)}\"");
         AppendEnvironment(sb, scene);
 
+        if (!isTemplate) {
+            foreach (var (field, value) in new[] { ("env_display", scene.Environment.EnvMapPath),
+                                                  ("env_diffuse", scene.Environment.DiffuseEnvMapPath) }) {
+                if (string.IsNullOrWhiteSpace(value)) continue;
+                var source = Path.GetFullPath(value, Path.GetFullPath(projectDir));
+                if (!File.Exists(source)) throw new FileNotFoundException($"Missing HDR environment for {scene.Name}", source);
+                sb.AppendLine($"{field} \"{ToPackagePath(ctx, source, scene.Name)}\"");
+            }
+        }
+
         var mainCameraGuid = scene.Environment.MainCameraEntityGuid;
         var sceneEntities = Enumerate(scene.Entities).ToArray();
         bool hasTransformEdges = sceneEntities.Any(e => e.InheritParentTransform && e.Parent is not null);

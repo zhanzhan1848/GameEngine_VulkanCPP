@@ -1,3 +1,4 @@
+#include "Graphics/RenderPipeline/Modules/ForwardSceneRenderer.h"
 #include "../Utils/ProbeDiagnosticReadback.h"
 #include "Engine/Graphics/Utilities/CPUStallAudit.h"
 #include "Engine/Graphics/Lumen/SurfaceCache/BoundaryPointIndex.h"
@@ -2200,6 +2201,16 @@ bool TestVulkanSponzaRenderGraph::InitializeIBL() {
                   << " (source=" << hdrSource << ")" << std::endl;
     }
 
+    if (!skyIbl && std::getenv("PRIMAL_TEST_PRODUCT_ENVIRONMENT")) {
+        auto* renderer = pipeline_->GetForwardRenderer();
+        const char* diffuse = std::getenv("PRIMAL_TEST_DIFFUSE_HDR");
+        if (!renderer || !renderer->SetEnvironmentMaps(hdrPath, diffuse ? diffuse : "")) return false;
+        pipeline_->SetDiffuseSkyCube(renderer->GetDiffuseEnvironmentCube());
+        pipeline_->SetDisplayedSky(renderer->GetEnvironmentCube(), true);
+        pipeline_->SetIBLResources(renderer->GetIrradianceMap(), renderer->GetPrefilteredMap(), renderer->GetBrdfLut());
+        return true;
+    }
+
     // ----- 2. HDR source: sunset.hdr（默认）或解析天空（PRIMAL_SKY_IBL=1）-----
     // sun-audit P2（同源天空）: skyIbl 时 equirect 由解析天空填充
     // ——SkyAtmosphere.glsl::EvaluateSkyBase 的 CPU 逐位镜像（horizon 4.40,
@@ -2499,6 +2510,7 @@ bool TestVulkanSponzaRenderGraph::InitializeIBL() {
 
     // ----- 9. Forward to StandardRenderPipeline → DeferredLightingModule -----
     pipeline_->SetDiffuseSkyCube(envCube_);
+    pipeline_->SetDisplayedSky(envCube_,true);
     pipeline_->SetIBLResources(iblIrradiance_, iblPrefilter_, iblBrdfLUT_);
     std::cerr << "[Part37] IBL wired to pipeline" << std::endl;
 

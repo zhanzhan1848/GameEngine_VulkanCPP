@@ -2184,14 +2184,19 @@ EDITOR_INTERFACE void PipelineSetFallbackDirectionalRadiance(f32 r, f32 g, f32 b
 // plus baked IBL (irradiance / prefilter / BRDF LUT). The bake runs
 // synchronously once per unique path; later calls with the same path are
 // cached no-ops. Returns 1 on success.
-EDITOR_INTERFACE u32 PipelineSetEnvironmentMap(const char* path) {
+EDITOR_INTERFACE u32 PipelineSetEnvironmentMaps(const char* display_path, const char* diffuse_path) {
     auto* p = GetStdPipeline();
-    if (!p || !path || !*path) return 0;
+    if (!p || !display_path || !diffuse_path) return 0;
     auto* fwd = p->GetForwardRenderer();
-    if (!fwd) return 0;
-    if (!fwd->SetEnvironmentMap(path)) return 0;
-    p->SetDiffuseSkyCube(fwd->GetEnvironmentCube());
-    return 1u;
+    if (!fwd || !fwd->SetEnvironmentMaps(display_path, diffuse_path)) return 0;
+    p->SetDiffuseSkyCube(fwd->GetDiffuseEnvironmentCube());
+    p->SetIBLResources(fwd->GetIrradianceMap(),fwd->GetPrefilteredMap(),fwd->GetBrdfLut());
+    p->SetDisplayedSky(fwd->GetEnvironmentCube(), fwd->IsSkyboxEnabled());
+    return 1;
+}
+
+EDITOR_INTERFACE u32 PipelineSetEnvironmentMap(const char* path) {
+    return path && *path ? PipelineSetEnvironmentMaps(path, "") : 0;
 }
 
 // Remove both the visible environment cube and its baked IBL resources.
@@ -2202,6 +2207,8 @@ EDITOR_INTERFACE void PipelineClearEnvironmentMap() {
     auto* fwd = p->GetForwardRenderer();
     if (!fwd) return;
     p->SetDiffuseSkyCube(rhi::handles::INVALID_RESOURCE);
+    p->SetDisplayedSky(rhi::handles::INVALID_RESOURCE,false);
+    p->SetIBLResources(rhi::handles::INVALID_RESOURCE,rhi::handles::INVALID_RESOURCE,rhi::handles::INVALID_RESOURCE);
     fwd->ClearEnvironmentMap();
 }
 
@@ -2213,6 +2220,7 @@ EDITOR_INTERFACE void PipelineSetSkyboxEnabled(u32 enable) {
     auto* fwd = p->GetForwardRenderer();
     if (!fwd) return;
     fwd->SetSkyboxEnabled(enable != 0);
+    p->SetDisplayedSky(fwd->GetEnvironmentCube(),enable != 0);
 }
 
 // ============================================================================

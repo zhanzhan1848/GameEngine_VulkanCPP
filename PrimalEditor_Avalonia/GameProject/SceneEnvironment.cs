@@ -42,6 +42,12 @@ public sealed class SceneEnvironment : ViewModelBase, IDirtyTrackable
 
     private System.Guid? _mainCameraEntityGuid;
     private string _envMapPath = string.Empty;
+    private string _diffuseEnvMapPath = string.Empty;
+    public string DiffuseEnvMapPath
+    {
+        get => _diffuseEnvMapPath;
+        set => Set(ref _diffuseEnvMapPath, value ?? string.Empty);
+    }
 
     public float AmbientR { get => _ambientR; set => Set(ref _ambientR, value); }
     public float AmbientG { get => _ambientG; set => Set(ref _ambientG, value); }

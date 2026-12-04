@@ -241,7 +241,7 @@ bool IBLPrecomputer::CreatePipelines() {
     eqBindings[2].stageFlags = ShaderStage::Compute;
 
     DescriptorSetLayoutDesc eqDesc;
-    eqDesc.bindingCount = static_cast<u32>(eqBindings.size());
+    eqDesc.bindingCount = device_->GetPlatform() == RHIPlatform::Vulkan ? 2u : 3u;
     eqDesc.bindings = eqBindings.data();
 
     equirectToCubeDescLayout_ = device_->CreateDescriptorSetLayout(eqDesc);
@@ -296,18 +296,11 @@ bool IBLPrecomputer::CreatePipelines() {
     ShaderHandle prefilterShader = CreateComputeShader(std::string("IBL_SpecularPrefilter") + ext, prefilterEntry);
     ShaderHandle brdfShader = CreateComputeShader(std::string("IBL_BRDFIntegration") + ext, brdfEntry);
 
-    // Optional equirect→cube helper (env-map convenience path). Only the Metal
-    // runtime-compile source exists today — there is no EquirectangularToCube
-    // .spv, so on Vulkan this stays INVALID and CreatePipelines must NOT fail:
-    // the core irradiance/prefilter/BRDF maps are what every IBL consumer needs
-    // (TestVulkanSponzaRenderGraph regressed to IBL-less rendering when this
-    // was fatal). The bake entry (EquirectToCube) self-guards on the pipeline
-    // handle and returns INVALID_RESOURCE.
     ShaderHandle equirectToCubeShader = handles::INVALID_SHADER;
-    if (platform == rhi::RHIPlatform::Metal) {
-        equirectToCubeShader = CreateComputeShader(std::string("EquirectangularToCube") + ext,
-                                                   "CS_EquirectangularToCube");
-    }
+    if (platform == RHIPlatform::Metal)
+        equirectToCubeShader = CreateComputeShader("EquirectangularToCube.metal", "CS_EquirectangularToCube");
+    else if (platform == RHIPlatform::Vulkan)
+        equirectToCubeShader = CreateComputeShader("IBL_EquirectangularToCube.spv", "cs_main");
 
     if (irradianceShader == handles::INVALID_SHADER ||
         prefilterShader == handles::INVALID_SHADER ||
@@ -333,6 +326,7 @@ bool IBLPrecomputer::CreatePipelines() {
     brdfPipeline_ = device_->CreateComputePipeline(pipeDesc);
 
     if (equirectToCubeShader != handles::INVALID_SHADER) {
+        if (platform == RHIPlatform::Vulkan) pipeDesc.threadGroupSize = {16,16,1};
         pipeDesc.computeShader = equirectToCubeShader;
         pipeDesc.layout = equirectToCubePipelineLayout_;
         equirectToCubePipeline_ = device_->CreateComputePipeline(pipeDesc);
@@ -377,71 +371,46 @@ ResourceHandle IBLPrecomputer::ComputeEnvironmentCube(ResourceHandle equirectMap
 
     CommandBufferHandle cmdHandle = device_->CreateCommandBuffer(CommandQueueType::Graphics);
     RHICommandBuffer* cmd = GetCommandBuffer(cmdHandle);
-    if (!cmd) {
-        device_->DestroySampler(sampler);
-        device_->DestroyCommandBuffer(cmdHandle);
-        return handles::INVALID_RESOURCE;
+    const bool arrayView = device_->GetPlatform() == RHIPlatform::Vulkan;
+    ResourceHandle outputView = outputTexture;
+    if (arrayView) {
+        TextureViewDesc vd{};
+        vd.texture = outputTexture; vd.viewType = TextureType::Texture2DArray;
+        vd.format = desc.format; vd.mipCount = 1; vd.arraySize = 6;
+        outputView = device_->CreateTextureView(vd);
     }
-
-    cmd->Begin();
-    cmd->BindComputePipeline(equirectToCubePipeline_);
-
-    DescriptorSetDesc dsDesc;
+    DescriptorSetDesc dsDesc{};
     dsDesc.layout = equirectToCubeDescLayout_;
-    DescriptorSetHandle ds = device_->CreateDescriptorSet(dsDesc);
-
-    DescriptorImageInfo inputInfo;
-    inputInfo.imageView = equirectMap;
-    inputInfo.imageLayout = ResourceState::ShaderResource;
-    inputInfo.sampler = handles::INVALID_SAMPLER;
-
-    DescriptorImageInfo outputInfo;
-    outputInfo.imageView = outputTexture;
-    outputInfo.imageLayout = ResourceState::UnorderedAccess;
-    outputInfo.sampler = handles::INVALID_SAMPLER;
-
-    DescriptorImageInfo samplerInfo;
-    samplerInfo.sampler = sampler;
-    samplerInfo.imageView = handles::INVALID_RESOURCE;
-    samplerInfo.imageLayout = ResourceState::Unknown;
-
-    WriteDescriptorSet writes[3];
-    writes[0] = {};
-    writes[0].dstSet = ds;
-    writes[0].dstBinding = 0;
-    writes[0].descriptorType = DescriptorType::SampledImage;
-    writes[0].descriptorCount = 1;
-    writes[0].imageInfo = &inputInfo;
-    writes[1] = {};
-    writes[1].dstSet = ds;
-    writes[1].dstBinding = 1;
-    writes[1].descriptorType = DescriptorType::StorageImage;
-    writes[1].descriptorCount = 1;
-    writes[1].imageInfo = &outputInfo;
-    writes[2] = {};
-    writes[2].dstSet = ds;
-    writes[2].dstBinding = 2;
-    writes[2].descriptorType = DescriptorType::CombinedImageSampler;
-    writes[2].descriptorCount = 1;
-    writes[2].imageInfo = &samplerInfo;
-
-    device_->UpdateDescriptorSets(3, writes);
-    cmd->BindDescriptorSets(PipelineBindPoint::Compute, equirectToCubePipelineLayout_, 0, 1, &ds, 0, nullptr);
-
-    u32 groups = (outputSize + 7) / 8;
-    cmd->Dispatch(groups, groups, 6); // gid.z = face
-
-    cmd->End();
-
-    QueueSubmitInfo submitInfo;
-    submitInfo.cmdBuffer = cmdHandle;
-    device_->Submit(submitInfo);
-    device_->WaitIdle();
-
-    device_->DestroyDescriptorSet(ds);
-    device_->DestroySampler(sampler);
-    device_->DestroyCommandBuffer(cmdHandle);
-
+    auto ds = device_->CreateDescriptorSet(dsDesc);
+    bool ok = cmd && outputView != handles::INVALID_RESOURCE && ds != handles::INVALID_DESCRIPTOR_SET &&
+              sampler != handles::INVALID_SAMPLER && cmd->Begin();
+    if (ok) {
+        DescriptorImageInfo src{handles::INVALID_SAMPLER,equirectMap,ResourceState::ShaderResource};
+        DescriptorImageInfo dst{handles::INVALID_SAMPLER,outputView,ResourceState::UnorderedAccess};
+        DescriptorImageInfo smp{sampler,handles::INVALID_RESOURCE,ResourceState::Unknown};
+        WriteDescriptorSet writes[]{
+            {ds,0,0,1,DescriptorType::SampledImage,&src,nullptr},
+            {ds,1,0,1,DescriptorType::StorageImage,&dst,nullptr},
+            {ds,2,0,1,DescriptorType::CombinedImageSampler,&smp,nullptr}};
+        device_->UpdateDescriptorSets(arrayView ? 2 : 3, writes);
+        ResourceBarrier barrier{};
+        barrier.resource = outputTexture;
+        barrier.beforeState = ResourceState::Unknown; barrier.afterState = ResourceState::UnorderedAccess;
+        barrier.subresource = barrier.queueFamily = 0xffffffffu;
+        cmd->InsertBarrier(&barrier, 1);
+        cmd->BindComputePipeline(equirectToCubePipeline_);
+        cmd->BindDescriptorSets(PipelineBindPoint::Compute,equirectToCubePipelineLayout_,0,1,&ds,0,nullptr);
+        u32 side = arrayView ? 16u : 8u;
+        cmd->Dispatch((outputSize+side-1)/side,(outputSize+side-1)/side,6);
+        barrier.beforeState = ResourceState::UnorderedAccess; barrier.afterState = ResourceState::ShaderResource;
+        cmd->InsertBarrier(&barrier, 1);
+        ok = cmd->End() && cmd->Submit() && cmd->WaitForCompletion();
+    }
+    if (ds != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(ds);
+    if (sampler != handles::INVALID_SAMPLER) device_->DestroySampler(sampler);
+    if (cmd) device_->DestroyCommandBuffer(cmdHandle);
+    if (arrayView && outputView != handles::INVALID_RESOURCE) device_->DestroyTexture(outputView);
+    if (!ok) { device_->DestroyTexture(outputTexture); return handles::INVALID_RESOURCE; }
     return outputTexture;
 }
 

@@ -53,7 +53,7 @@ public sealed class SceneEnvironmentViewModel : ViewModelBase
                 nameof(FogEnabled), nameof(FogR), nameof(FogG), nameof(FogB),
                 nameof(FogNear), nameof(FogFar), nameof(FogDensity),
                 nameof(SkyboxEnabled), nameof(SkyR), nameof(SkyG), nameof(SkyB),
-                nameof(ToneMapping), nameof(Exposure), nameof(EnvMapPath), nameof(StaticGIFrozen),
+                nameof(ToneMapping), nameof(Exposure), nameof(EnvMapPath), nameof(DiffuseEnvMapPath), nameof(StaticGIFrozen),
             })
         {
             OnPropertyChanged(p);
@@ -99,12 +99,12 @@ public sealed class SceneEnvironmentViewModel : ViewModelBase
         // pipeline APIs (UpdateSceneEnvironment is still a stub). The sky
         // only renders when there is an env map to show.
         var hasEnv = !string.IsNullOrWhiteSpace(_env.EnvMapPath);
-        if (hasEnv)
+        if (hasEnv || !string.IsNullOrWhiteSpace(_env.DiffuseEnvMapPath))
         {
-            var envApplied = NativeEngineBridge.PipelineSetEnvironmentMap(_env.EnvMapPath);
+            var envApplied = NativeEngineBridge.PipelineSetEnvironmentMaps(_env.EnvMapPath, _env.DiffuseEnvMapPath);
             if (!envApplied && NativeEngineBridge.IsLoaded)
             {
-                Logger.Warning($"Failed to apply HDR environment map: {_env.EnvMapPath}");
+                Logger.Warning($"Failed to apply HDR environment maps: display={_env.EnvMapPath}, diffuse={_env.DiffuseEnvMapPath}");
             }
         }
         else
@@ -140,6 +140,11 @@ public sealed class SceneEnvironmentViewModel : ViewModelBase
     public float SkyG { get => _env?.SkyG ?? 0; set { if (_env != null) _env.SkyG = value; } }
     public float SkyB { get => _env?.SkyB ?? 0; set { if (_env != null) _env.SkyB = value; } }
 
+    public string DiffuseEnvMapPath
+    {
+        get => _env?.DiffuseEnvMapPath ?? string.Empty;
+        set { if (_env != null) _env.DiffuseEnvMapPath = value; }
+    }
     public string EnvMapPath
     {
         get => _env?.EnvMapPath ?? string.Empty;

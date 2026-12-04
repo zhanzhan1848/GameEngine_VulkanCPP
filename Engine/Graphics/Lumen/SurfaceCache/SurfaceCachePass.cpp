@@ -4613,7 +4613,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     }
                     lumencompare::Output(device_, cmd, "SurfaceCache.Policy", "params", params_cb_[frameIdx], true);
                     lumencompare::Output(device_, cmd, "SurfaceCache.Policy", "dispatch", GetCardDispatchBuffer(frameIdx), true);
-                    lumencompare::Output(device_, cmd, "SurfaceCache.Policy", "cards", card_generator_.GetCardDataBuffer(), true);
+                    lumencompare::BufferSlice(device_, cmd, "SurfaceCache.Policy", "cards", card_generator_.GetCardDataBuffer(),
+                                              u64{0}, u64(card_generator_.GetCardCount()) * sizeof(SurfaceCacheCard));
                     const auto directory = std::filesystem::path(std::getenv("LUMEN_COMPARE_DIR")) /
                         ("frame-" + std::to_string(lumencompare::ordinal));
                     std::filesystem::create_directories(directory);

@@ -61,6 +61,31 @@ public sealed class RuntimeSceneExporterTests
     }
 
     [Fact]
+    public void PortableEnvironmentRetainsDistinctMainAndDiffuseSourcesAfterMove()
+    {
+        using var fx = new Fixture();
+        var main = fx.WriteAsset("Content/A/sky.hdr", "main with disk");
+        var diffuse = fx.WriteAsset("Content/B/sky.hdr", "diskless diffuse");
+        var scene = new Scene {Name = "Environment"};
+        scene.Environment.EnvMapPath = main;
+        scene.Environment.DiffuseEnvMapPath = diffuse;
+        scene.Environment.SkyboxEnabled = false;
+        var restored = Serializer.FromSceneDocument(Serializer.ToSceneDocument(scene));
+        Assert.Equal(diffuse, restored.Environment.DiffuseEnvMapPath);
+        var pkg = RuntimeSceneExporter.Export(restored, fx.ProjectDir, true)!;
+        var moved = Path.Combine(fx.Root, "moved");
+        Directory.Move(Path.GetDirectoryName(pkg)!, moved);
+        var rows = File.ReadAllLines(Path.Combine(moved, Path.GetFileName(pkg)));
+        foreach (var (key, expected) in new[] {("env_display", "main with disk"), ("env_diffuse", "diskless diffuse")})
+        {
+            var relative = rows.Single(r => r.StartsWith(key+" ")).Split('"')[1];
+            Assert.StartsWith("_assets/", relative);
+            Assert.Equal(expected, File.ReadAllText(Path.Combine(moved, relative)));
+        }
+        Assert.Equal("0", rows.Single(r => r.StartsWith("env ")).Split(' ')[15]);
+    }
+
+    [Fact]
     public void PortableExportPackagesOnlyDeclaredContentMenu()
     {
         using var fixture = new Fixture();

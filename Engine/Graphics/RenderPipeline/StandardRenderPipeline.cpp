@@ -322,6 +322,8 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
         }
     }
     frame.sky_sampler = deferred_module_->GetSampler();
+    frame.sky_display_mode = sky_display_mode_;
+    frame.display_sky = display_sky_cube_ != handles::INVALID_RESOURCE ? display_sky_cube_ : deferred_module_->GetFallbackCube();
     frame.diffuse_sky = deferred_module_->GetFallbackCube();
     const char* sampleOption = std::getenv("PRIMAL_VK_WORLD_SKY_SAMPLES");
     const long samples = sampleOption ? std::strtol(sampleOption, nullptr, 10) : (product_world_gi_ ? 32 : 0);

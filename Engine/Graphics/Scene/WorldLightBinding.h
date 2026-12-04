@@ -20,6 +20,8 @@ struct WorldLightBinding {
     u64 table_bytes{};
     u32 slot{};
     u32 sky_samples{};
+    int sky_display_mode{-1}; // -1 legacy procedural, 0 hidden, 1 authored HDR
+    rhi::ResourceHandle display_sky{rhi::handles::INVALID_RESOURCE};
     u64 scene_epoch{};
     rhi::ResourceHandle immutable_material{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle diffuse_sky{rhi::handles::INVALID_RESOURCE};

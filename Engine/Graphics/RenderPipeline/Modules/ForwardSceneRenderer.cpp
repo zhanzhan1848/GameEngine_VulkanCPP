@@ -845,10 +845,11 @@ void ForwardSceneRenderer::Shutdown() {
     if (flat_normal_texture_ != handles::INVALID_RESOURCE) { device_->DestroyTexture(flat_normal_texture_); flat_normal_texture_ = handles::INVALID_RESOURCE; }
     if (black_cube_texture_ != handles::INVALID_RESOURCE) { device_->DestroyTexture(black_cube_texture_); black_cube_texture_ = handles::INVALID_RESOURCE; }
     // Destroy environment/IBL maps (owned when created via SetEnvironmentMap)
-    for (auto* t : {&env_cube_, &irradiance_map_, &prefiltered_map_, &brdf_lut_}) {
+    for (auto* t : {&diffuse_cube_, &env_cube_, &irradiance_map_, &prefiltered_map_, &brdf_lut_}) {
         if (*t != handles::INVALID_RESOURCE) { device_->DestroyTexture(*t); *t = handles::INVALID_RESOURCE; }
     }
     env_map_path_.clear();
+    diffuse_map_path_.clear();
     if (ibl_precomputer_) { ibl_precomputer_->Shutdown(); ibl_precomputer_.reset(); }
     // Destroy samplers
     if (default_sampler_ != handles::INVALID_SAMPLER) { device_->DestroySampler(default_sampler_); default_sampler_ = handles::INVALID_SAMPLER; }
@@ -1942,8 +1943,9 @@ void ForwardSceneRenderer::SetAmbientLight(math::v3 color, float intensity) {
 }
 
 void ForwardSceneRenderer::ClearEnvironmentMap() {
-    if (!device_) return;
-    for (auto* texture : {&env_cube_, &irradiance_map_, &prefiltered_map_, &brdf_lut_}) {
+    if (!device_ || (env_cube_ == handles::INVALID_RESOURCE && diffuse_cube_ == handles::INVALID_RESOURCE)) return;
+    device_->WaitIdle();
+    for (auto* texture : {&diffuse_cube_, &env_cube_, &irradiance_map_, &prefiltered_map_, &brdf_lut_}) {
         if (*texture != handles::INVALID_RESOURCE) {
             device_->DestroyTexture(*texture);
             *texture = handles::INVALID_RESOURCE;
@@ -1951,22 +1953,11 @@ void ForwardSceneRenderer::ClearEnvironmentMap() {
     }
     ibl_ready_ = false;
     env_map_path_.clear();
+    diffuse_map_path_.clear();
     skybox_enabled_ = false;
 }
 
-bool ForwardSceneRenderer::SetEnvironmentMap(const std::string& hdr_path) {
-    if (hdr_path.empty() || !device_) return false;
-    if (env_map_path_ == hdr_path && env_cube_ != handles::INVALID_RESOURCE) return true;
-
-    if (!ibl_precomputer_) {
-        ibl_precomputer_ = std::make_unique<rhi::IBLPrecomputer>(device_);
-        if (!ibl_precomputer_->Initialize()) {
-            PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] IBLPrecomputer init failed" << std::endl;
-            ibl_precomputer_.reset();
-            return false;
-        }
-    }
-
+ResourceHandle ForwardSceneRenderer::LoadEnvironmentCube(const std::string& hdr_path) {
     // Decode equirect pixels — .hdr via stb (f32→f16), .texture (TEXR) via
     // container parse (ASTC blocks uploaded as-is, RGBA converted to f16).
     int w = 0, h = 0;
@@ -1979,19 +1970,19 @@ bool ForwardSceneRenderer::SetEnvironmentMap(const std::string& hdr_path) {
         u32 tw = 0, th = 0;
         if (!LoadTexrEquirect(hdr_path, tw, th, equirectFormat, pixels)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Failed to load TEXR: " << hdr_path << std::endl;
-            return false;
+            return handles::INVALID_RESOURCE;
         }
         w = (int)tw; h = (int)th;
         PRIMAL_LOG_STREAM(Info, "Render") << "[ForwardSceneRenderer] TEXR equirect: " << w << "x" << h << std::endl;
     } else {
-        stbi_set_flip_vertically_on_load(1);
+        stbi_set_flip_vertically_on_load_thread(1);
         int comp = 0;
         float* hdr = stbi_loadf(hdr_path.c_str(), &w, &h, &comp, 4);
-        stbi_set_flip_vertically_on_load(0);
+        stbi_set_flip_vertically_on_load_thread(0);
         if (!hdr || w <= 0 || h <= 0) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Failed to load HDR: " << hdr_path << std::endl;
             if (hdr) stbi_image_free(hdr);
-            return false;
+            return handles::INVALID_RESOURCE;
         }
         pixels.resize((size_t)w * h * 8);
         for (size_t i = 0; i < (size_t)w * h * 4; ++i) {
@@ -2010,7 +2001,7 @@ bool ForwardSceneRenderer::SetEnvironmentMap(const std::string& hdr_path) {
     eqDesc.usage = TextureUsage::ShaderResource | TextureUsage::CopyDest;
     ResourceHandle equirect = device_->CreateTexture(eqDesc);
     if (equirect == handles::INVALID_RESOURCE) {
-        return false;
+        return handles::INVALID_RESOURCE;
     }
     WriteTextureImmediate(device_, equirect, pixels.data(),
                           (u64)pixels.size(), (u32)w, (u32)h, 0);
@@ -2020,37 +2011,60 @@ bool ForwardSceneRenderer::SetEnvironmentMap(const std::string& hdr_path) {
     device_->DestroyTexture(equirect);
     if (newCube == handles::INVALID_RESOURCE) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Equirect→cube bake failed" << std::endl;
-        return false;
+        return handles::INVALID_RESOURCE;
     }
-    ResourceHandle newIrr = ibl_precomputer_->ComputeIrradianceMap(newCube, 32);
-    ResourceHandle newPre = ibl_precomputer_->ComputePrefilteredEnvironmentMap(newCube, 128);
-    ResourceHandle newLut = ibl_precomputer_->ComputeBRDFIntegrationMap(512);
-    if (newIrr == handles::INVALID_RESOURCE ||
-        newPre == handles::INVALID_RESOURCE ||
-        newLut == handles::INVALID_RESOURCE) {
-        PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] IBL bake failed" << std::endl;
-        for (auto h2 : {newCube, newIrr, newPre, newLut}) {
-            if (h2 != handles::INVALID_RESOURCE) device_->DestroyTexture(h2);
-        }
-        return false;
-    }
-
-    // Swap in the new maps, release previous ones
-    ResourceHandle oldCube = env_cube_;
-    ResourceHandle oldIrr = irradiance_map_;
-    ResourceHandle oldPre = prefiltered_map_;
-    ResourceHandle oldLut = brdf_lut_;
-    env_cube_ = newCube;
-    SetIBLMaps(newIrr, newPre, newLut);
-    env_map_path_ = hdr_path;
-    for (auto h2 : {oldCube, oldIrr, oldPre, oldLut}) {
-        if (h2 != handles::INVALID_RESOURCE) device_->DestroyTexture(h2);
-    }
-    PRIMAL_LOG_STREAM(Info, "Render") << "[ForwardSceneRenderer] Environment map set: " << hdr_path
-              << " (" << w << "x" << h << ")" << std::endl;
-    return true;
+    return newCube;
 }
 
+bool ForwardSceneRenderer::SetEnvironmentMaps(const std::string& path, const std::string& diffusePath) {
+    if (!device_) return false;
+    const std::string overridePath = diffusePath == path ? "" : diffusePath;
+    const bool changedMain = path != env_map_path_;
+    const bool changedDiffuse = overridePath != diffuse_map_path_;
+    if (!changedMain && !changedDiffuse) return true;
+    if (!ibl_precomputer_) {
+        ibl_precomputer_ = std::make_unique<rhi::IBLPrecomputer>(device_);
+        if (!ibl_precomputer_->Initialize()) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] IBLPrecomputer init failed" << std::endl;
+            ibl_precomputer_.reset();
+            return false;
+        }
+    }
+
+    auto cube = env_cube_, irr = irradiance_map_, pre = prefiltered_map_, lut = brdf_lut_, diffuse = diffuse_cube_;
+    if (changedDiffuse) {
+        diffuse = overridePath.empty() ? handles::INVALID_RESOURCE : LoadEnvironmentCube(overridePath);
+        if (!overridePath.empty() && diffuse == handles::INVALID_RESOURCE) return false;
+    }
+    if (changedMain) {
+        cube = path.empty() ? handles::INVALID_RESOURCE : LoadEnvironmentCube(path);
+        irr = pre = lut = handles::INVALID_RESOURCE;
+        if (cube != handles::INVALID_RESOURCE) {
+            irr = ibl_precomputer_->ComputeIrradianceMap(cube,32);
+            pre = ibl_precomputer_->ComputePrefilteredEnvironmentMap(cube,128);
+            lut = ibl_precomputer_->ComputeBRDFIntegrationMap(512);
+        }
+        if (!path.empty() && (irr==handles::INVALID_RESOURCE || pre==handles::INVALID_RESOURCE || lut==handles::INVALID_RESOURCE)) {
+            for (auto handle : {cube,irr,pre,lut})
+                if (handle != handles::INVALID_RESOURCE) device_->DestroyTexture(handle);
+            if (changedDiffuse && diffuse != handles::INVALID_RESOURCE) device_->DestroyTexture(diffuse);
+            return false;
+        }
+    }
+    device_->WaitIdle();
+    if (changedMain) {
+        for (auto handle : {env_cube_,irradiance_map_,prefiltered_map_,brdf_lut_})
+            if (handle != handles::INVALID_RESOURCE) device_->DestroyTexture(handle);
+        env_cube_=cube; SetIBLMaps(irr,pre,lut); env_map_path_=path;
+    }
+    if (changedDiffuse) {
+        if (diffuse_cube_ != handles::INVALID_RESOURCE) device_->DestroyTexture(diffuse_cube_);
+        diffuse_cube_=diffuse; diffuse_map_path_=overridePath;
+    }
+    PRIMAL_LOG_STREAM(Info,"Render") << "[EnvironmentMaps] display=" << path << " diffuse=" <<
+        (overridePath.empty() ? path : overridePath) << " prefilter=" << pre << " lut=" << lut;
+    return true;
+}
 
 void ForwardSceneRenderer::SetLightDirection(math::v3 dir) { light_dir_ = dir; }
 void ForwardSceneRenderer::SetLightColor(math::v4 color) { light_color_ = color; }

@@ -46,7 +46,13 @@ public:
     // HDR environment map (equirect .hdr): loads, converts to a cube and
     // bakes the IBL triple (irradiance / prefilter / BRDF LUT). The cube is
     // also used by the skybox pass. Returns false on load/bake failure.
-    bool SetEnvironmentMap(const std::string& hdr_path);
+    bool SetEnvironmentMaps(const std::string& hdr_path, const std::string& diffuse_path);
+    bool SetEnvironmentMap(const std::string& path) { return SetEnvironmentMaps(path, ""); }
+    bool IsSkyboxEnabled() const { return skybox_enabled_; }
+    rhi::ResourceHandle GetDiffuseEnvironmentCube() const { return diffuse_cube_ == rhi::handles::INVALID_RESOURCE ? env_cube_ : diffuse_cube_; }
+    rhi::ResourceHandle GetIrradianceMap() const { return irradiance_map_; }
+    rhi::ResourceHandle GetPrefilteredMap() const { return prefiltered_map_; }
+    rhi::ResourceHandle GetBrdfLut() const { return brdf_lut_; }
     void ClearEnvironmentMap();
     void SetAmbientLight(math::v3 color, float intensity);
     void SetSkyboxEnabled(bool enabled) { skybox_enabled_ = enabled; }
@@ -269,7 +275,9 @@ private:
 
     // HDR environment (skybox + IBL source)
     rhi::ResourceHandle env_cube_{rhi::handles::INVALID_RESOURCE};
-    std::string env_map_path_;
+    rhi::ResourceHandle LoadEnvironmentCube(const std::string& path);
+    rhi::ResourceHandle diffuse_cube_{rhi::handles::INVALID_RESOURCE};
+    std::string env_map_path_, diffuse_map_path_;
     bool skybox_enabled_ = false;
     std::unique_ptr<rhi::IBLPrecomputer> ibl_precomputer_;
 

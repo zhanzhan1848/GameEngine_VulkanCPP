@@ -297,6 +297,7 @@ public static class Serializer
             Exposure = env.Exposure,
             MainCameraEntityGuid = env.MainCameraEntityGuid?.ToString("D"),
             EnvMapPath = env.EnvMapPath,
+            DiffuseEnvMapPath = env.DiffuseEnvMapPath,
             StaticGIFrozen = env.StaticGIFrozen,
         };
     }
@@ -461,6 +462,7 @@ public static class Serializer
             ? mainCameraGuid
             : null;
         target.EnvMapPath = source.EnvMapPath ?? string.Empty;
+        target.DiffuseEnvMapPath = source.DiffuseEnvMapPath ?? string.Empty;
         target.StaticGIFrozen = source.StaticGIFrozen;
     }
 

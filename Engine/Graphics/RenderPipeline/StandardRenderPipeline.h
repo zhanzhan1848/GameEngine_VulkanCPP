@@ -205,6 +205,10 @@ public:
                          rhi::ResourceHandle prefilter,
                          rhi::ResourceHandle brdfLUT);
 
+    void SetDisplayedSky(rhi::ResourceHandle cube, bool enabled) {
+        display_sky_cube_ = cube;
+        sky_display_mode_ = enabled && cube != rhi::handles::INVALID_RESOURCE ? 1 : 0;
+    }
     void SetDiffuseSkyCube(rhi::ResourceHandle cube) {
         if (diffuse_sky_cube_ != cube) gi_history_dirty_ = true;
         diffuse_sky_cube_ = cube;
@@ -639,6 +643,8 @@ private:
     u32 world_shadow_pages_ = 0;
     bool product_world_gi_ = false;
     bool world_lights_enabled_ = false;
+    int sky_display_mode_{-1};
+    rhi::ResourceHandle display_sky_cube_{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle diffuse_sky_cube_{rhi::handles::INVALID_RESOURCE};
     rhi::ShaderHandle world_light_shader_{rhi::handles::INVALID_SHADER};
     std::vector<WorldLightRecord> world_light_records_;

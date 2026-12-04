@@ -36,6 +36,9 @@ public sealed class SceneEnvironmentDocument
     [JsonPropertyName("MainCameraEntityGuid")]
     public string? MainCameraEntityGuid { get; set; }
 
+    [JsonPropertyName("DiffuseEnvMapPath")]
+    public string DiffuseEnvMapPath { get; set; } = string.Empty;
+
     [JsonPropertyName("EnvMapPath")]
     public string EnvMapPath { get; set; } = string.Empty;
 

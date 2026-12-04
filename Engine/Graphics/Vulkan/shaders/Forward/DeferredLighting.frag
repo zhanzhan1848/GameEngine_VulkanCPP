@@ -97,6 +97,7 @@ const float SHADOW_SPECULAR_SCALE = 0.35;
 #define WORLD_ATLAS_DEPTH_BINDING 26
 #endif
 #ifdef PRIMAL_WORLD_LIGHTS
+layout(set=0,binding=35) uniform textureCube displaySky;
 #define WORLD_TABLE_BINDING 20
 #define GI_SURFACE_TABLE_BINDING 33
 #define GI_SURFACE_GEOMETRY_BINDING 34
@@ -314,8 +315,10 @@ void main() {
             outColor = vec4(0,0,0,1);
             return;
         }
-        if (worldSkySamples() > 0u) {
-            outColor = vec4(textureLod(samplerCube(irradianceMap, defaultSampler), skyDir, 0.0).rgb, 1.0);
+        if (ambientLight.x >= 0.0) {
+            vec3 background = ambientLight.x > 0.5
+                ? textureLod(samplerCube(displaySky,defaultSampler),skyDir,0.0).rgb : vec3(0.0);
+            outColor = vec4(background,1.0);
             return;
         }
 #endif

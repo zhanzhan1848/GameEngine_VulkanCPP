@@ -819,6 +819,16 @@ public static class NativeEngineBridge
     // when the map was loaded and baked (or was already cached).
     [DllImport("PrimalEngine", EntryPoint = "PipelineSetEnvironmentMap", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern uint _PipelineSetEnvironmentMap(IntPtr path);
+    [DllImport("PrimalEngine", EntryPoint = "PipelineSetEnvironmentMaps", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint _PipelineSetEnvironmentMaps([MarshalAs(UnmanagedType.LPUTF8Str)] string display,
+                                                           [MarshalAs(UnmanagedType.LPUTF8Str)] string diffuse);
+    public static bool PipelineSetEnvironmentMaps(string display, string diffuse)
+    {
+        if (!_isLoaded) return false;
+        try { return _PipelineSetEnvironmentMaps(display, diffuse) != 0; }
+        catch (Exception ex) { Logger.Error("PipelineSetEnvironmentMaps failed", ex); return false; }
+    }
+
     public static bool PipelineSetEnvironmentMap(string path)
     {
         if (!_isLoaded || string.IsNullOrWhiteSpace(path)) return false;

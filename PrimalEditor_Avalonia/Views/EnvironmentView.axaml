@@ -149,7 +149,7 @@
                        FontWeight="SemiBold" FontSize="12" LetterSpacing="1"
                        Foreground="{DynamicResource CoralBrush}"
                        Margin="0,12,0,4"/>
-            <Grid ColumnDefinitions="120,*" RowDefinitions="Auto,Auto,Auto" Margin="0,2">
+            <Grid ColumnDefinitions="120,*" RowDefinitions="Auto,Auto,Auto,Auto" Margin="0,2">
                 <CheckBox Grid.Row="0" Grid.Column="1" Content="Enabled"
                           IsChecked="{Binding SkyboxEnabled, Mode=TwoWay}"
                           Margin="0,0,0,4"/>
@@ -186,6 +186,14 @@
                                 ToolTip.Tip="Clear the environment map"/>
                     </Grid>
                 </Border>
+                <TextBlock Grid.Row="3" Text="Diffuse HDR" VerticalAlignment="Center"
+                           Foreground="{DynamicResource SecondaryTextBrush}"/>
+                <Grid Grid.Row="3" Grid.Column="1" ColumnDefinitions="*,Auto,Auto" Margin="0,4,0,0">
+                    <TextBox Text="{Binding DiffuseEnvMapPath, Mode=OneWay}" IsReadOnly="True"
+                             Watermark="Use main HDR" ToolTip.Tip="Optional HDR without the sun disk when using a directional sun"/>
+                    <Button Grid.Column="1" Content="…" Click="OnBrowseEnvMapClick" Tag="diffuse"/>
+                    <Button Grid.Column="2" Content="✕" Click="OnClearDiffuseMapClick"/>
+                </Grid>
             </Grid>
 
             <TextBlock Text="TONE MAPPING"

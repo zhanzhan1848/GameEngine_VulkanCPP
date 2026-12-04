@@ -12,7 +12,7 @@ fn sampleSphericalMap(v: vec3<f32>) -> vec2<f32> {
 @compute @workgroup_size(16, 16, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = vec2<u32>(textureDimensions(equirectMap));
-    let faceSize = dims.x / 4u;
+    let faceSize = textureDimensions(outputCube).x;
     if (gid.x >= faceSize || gid.y >= faceSize || gid.z >= 6u) { return; }
 
     let localUV = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(f32(faceSize), f32(faceSize)) * 2.0 - 1.0;

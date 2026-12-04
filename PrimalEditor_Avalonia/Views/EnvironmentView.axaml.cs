@@ -35,7 +35,7 @@ public partial class EnvironmentView : UserControl
             {
                 new FilePickerFileType("HDR environment")
                 {
-                    Patterns = new[] { "*.hdr", "*.exr" },
+                    Patterns = new[] { "*.hdr", "*.texture" },
                 },
                 new FilePickerFileType("All files")
                 {
@@ -44,7 +44,13 @@ public partial class EnvironmentView : UserControl
             },
         });
         if (files.Count == 0) return;
-        vm.EnvMapPath = files[0].Path.LocalPath;
+        if (sender is Button { Tag: "diffuse" }) vm.DiffuseEnvMapPath = files[0].Path.LocalPath;
+        else vm.EnvMapPath = files[0].Path.LocalPath;
+    }
+
+    private void OnClearDiffuseMapClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (DataContext is SceneEnvironmentViewModel vm) vm.DiffuseEnvMapPath = string.Empty;
     }
 
     private static bool IsHdrEnvCandidate(string path) =>
