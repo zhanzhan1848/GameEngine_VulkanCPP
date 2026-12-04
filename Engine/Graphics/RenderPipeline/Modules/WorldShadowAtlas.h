@@ -19,16 +19,25 @@ struct WorldShadowPages {
 
 class WorldShadowAtlas {
 public:
-    // The reference allocator redraws selected views into this completed slot.
+    // Page residency belongs to the completed physical frame slot.
     // Every remaining light continues to use the scene BVH.
     static constexpr u32 kPages = 16, kPageSize = 256, kColumns = 4;
     WorldShadowPages AddPass(rendergraph::RenderGraph& graph, nanite::GPUDrivenDrawPipeline& draw,
                              const RenderSceneSnapshot& snapshot, std::span<const WorldLightRecord> lights,
-                             u32 slot, u32 budget);
+                             u32 slot, u32 budget, u64 geometry_epoch, u64 geometry_digest);
     void Shutdown(rhi::RHIDeviceBase& device);
 
 private:
+    struct PageKey {
+        std::array<float,16> projection{};
+        u32 entity{}, face{}, type{};
+        bool operator==(const PageKey&) const = default;
+    };
     struct Slot {
+        std::array<PageKey,kPages> resident{};
+        u64 geometry_epoch{}, geometry_digest{};
+        rhi::ResourceHandle mask_table{rhi::handles::INVALID_RESOURCE};
+        u32 resident_count{};
         rhi::ResourceHandle atlas{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle views{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle uniforms{rhi::handles::INVALID_RESOURCE};

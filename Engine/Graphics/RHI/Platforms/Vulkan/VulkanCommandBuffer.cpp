@@ -1386,6 +1386,14 @@ void VulkanCommandBuffer::SetViewport(const ViewportDesc& viewport) {
     }
 }
 
+void VulkanCommandBuffer::ClearDepthAttachmentRect(u32 x,u32 y,u32 width,u32 height) {
+    VkClearAttachment attachment{};
+    attachment.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;
+    attachment.clearValue.depthStencil={1.f,0};
+    VkClearRect rect{{{s32(x),s32(y)},{width,height}},0,1};
+    vkCmdClearAttachments(cmdBuffer_,1,&attachment,1,&rect);
+}
+
 void VulkanCommandBuffer::SetScissor(const Rect& scissor) {
     if (scope_ != Scope::RenderPass) return;
     VkRect2D r{};

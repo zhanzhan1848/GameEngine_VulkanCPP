@@ -216,10 +216,12 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
         slot.capacity = bytes;
     }
     bool geometryReady = false;
+    u64 rasterGeometryDigest=0;
     if (sc_registration_done_ && surface_cache_pass_ && scene_snapshot_ &&
         !scene_snapshot_->NeedsFullRebuild() && surface_cache_pass_->PrepareGeometryConsumer(index)) {
         const auto geometry = surface_cache_pass_->GetGeometryWitnessView(index);
         geometryReady = geometry.ready && geometry.source_digest != 0;
+        rasterGeometryDigest=geometry.source_digest;
         if (geometryReady) {
             std::copy_n(geometry.buffers, 4, frame.geometry.begin());
             std::copy_n(geometry.sizes, 4, frame.geometry_bytes.begin());
@@ -281,7 +283,7 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
     WorldShadowPages pages;
     if (world_shadow_pages_ && geometryReady)
         pages = world_shadow_atlas_.AddPass(graph, nanite::GPUDrivenDrawPipeline::Get(), *scene_snapshot_,
-                                            world_light_records_, index, world_shadow_pages_);
+                                            world_light_records_, index, world_shadow_pages_,surface_scene_epoch_,rasterGeometryDigest);
     frame.shadow_atlas_rg = pages.depth_rg;
     frame.shadow_atlas = pages.count ? pages.depth : black_texture_;
     frame.shadow_views = pages.count ? pages.views : slot.table;

@@ -9,6 +9,10 @@
 #include "Engine/Common/CoreLogStream.h"
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
 #include <numeric>
+#include <bit>
+#if defined(ENABLE_VULKAN) && ENABLE_VULKAN
+#include "Graphics/RHI/Platforms/Vulkan/VulkanCommandBuffer.h"
+#endif
 
 namespace primal::graphics {
 using namespace rhi;
@@ -79,7 +83,8 @@ ResourceHandle UploadBuffer(RHIDeviceBase& d, u64 bytes, BufferType type, const 
 
 WorldShadowPages WorldShadowAtlas::AddPass(RenderGraph& graph, nanite::GPUDrivenDrawPipeline& draw,
                                             const RenderSceneSnapshot& snapshot,
-                                            std::span<const WorldLightRecord> lights, u32 index, u32 budget) {
+                                            std::span<const WorldLightRecord> lights, u32 index, u32 budget,
+                                            u64 geometryEpoch, u64 geometryDigest) {
     WorldShadowPages result;
     if (index >= slots_.size() || budget == 0 || snapshot.NeedsFullRebuild()) return result;
     auto pages = AllocateViews(lights, snapshot, std::min(budget, kPages));
@@ -135,7 +140,19 @@ WorldShadowPages WorldShadowAtlas::AddPass(RenderGraph& graph, nanite::GPUDriven
         std::memcpy(uniform + i*kUniformStride, &u, sizeof(u));
     }
     d.UnmapBuffer(slot.uniforms);
+    const auto maskTable=draw.HasWorldMaskedMaterials() ? draw.GetMaterialDataBuffer() : handles::INVALID_RESOURCE;
+    const char* cacheOption=std::getenv("PRIMAL_VK_SHADOW_PAGE_REUSE");
+    const bool cache=d.GetPlatform()==RHIPlatform::Vulkan && (!cacheOption || std::strcmp(cacheOption,"0")!=0);
+    const bool sameScene=cache && slot.geometry_epoch==geometryEpoch && slot.geometry_digest==geometryDigest &&
+                         slot.mask_table==maskTable;
+    std::array<PageKey,kPages> keys{};
+    u32 dirty=0;
     for (u32 i=0; i<pages.size(); ++i) {
+        auto& key=keys[i];
+        std::memcpy(key.projection.data(),&pages[i].vp,sizeof(key.projection));
+        key.entity=pages[i].entity; key.face=pages[i].face; key.type=pages[i].type;
+        if (sameScene && i<slot.resident_count && slot.resident[i]==key) continue;
+        dirty |= 1u<<i;
         if (slot.sets[i] == handles::INVALID_DESCRIPTOR_SET) slot.sets[i] = d.CreateDescriptorSet({setLayout});
         if (slot.sets[i] == handles::INVALID_DESCRIPTOR_SET) return result;
         const u32 bindingCount=draw.HasWorldMaskedMaterials() ? 10u : 8u;
@@ -157,28 +174,42 @@ WorldShadowPages WorldShadowAtlas::AddPass(RenderGraph& graph, nanite::GPUDriven
     result.count = u32(pages.size());
     result.depth = slot.atlas;
     result.depth_rg = graph.ImportTexture(desc.name, slot.atlas, desc);
+    const bool clearAll=dirty==((1u<<pages.size())-1u);
+    if (lumencompare::enabled && lumencompare::Selected("SurfaceCache.WorldLights"))
+        PRIMAL_LOG_STREAM(Info,"Render") << "[WorldShadowPages] slot=" << index << " views=" << pages.size()
+            << " dirty=" << std::popcount(dirty) << " reused=" << pages.size()-std::popcount(dirty);
+    if (!dirty) {
+        slot.resident_count=result.count;
+        return result;
+    }
     struct Data {};
     graph.AddPass<Data>("WorldLightShadowRaster", RGPassType::Graphics, RGPassCategory::Lighting,
-        [rg=result.depth_rg](Data&, RenderGraphBuilder& builder) {
+        [rg=result.depth_rg,clearAll](Data&, RenderGraphBuilder& builder) {
             RGRenderPassDesc pass{};
             pass.depthStencil.texture = rg;
-            pass.depthStencil.depthLoadOp = LoadAction::Clear;
+            pass.depthStencil.depthLoadOp = clearAll ? LoadAction::Clear : LoadAction::Load;
             pass.depthStencil.depthStoreOp = StoreAction::Store;
             builder.DeclareRenderPass(pass);
         },
-        [sets=slot.sets, count=result.count, clusters, pipeline, layout](const Data&, RenderGraphContext& ctx) {
+        [sets=slot.sets, count=result.count, clusters, pipeline, layout,dirty,clearAll,&slot,keys,geometryEpoch,geometryDigest,maskTable](const Data&, RenderGraphContext& ctx) {
             auto* cmd = ctx.cmdBuffer;
             if (lumencompare::enabled && lumencompare::Selected("WorldLightShadowRaster"))
                 PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightShadowRaster] pages=" << count
                     << " caster_clusters=" << clusters << " pipeline=" << pipeline;
             cmd->BindGraphicsPipeline(pipeline);
             for (u32 i=0; i<count; ++i) {
+                if ((dirty & (1u<<i))==0) continue;
                 const u32 x = (i % kColumns)*kPageSize, y = (i / kColumns)*kPageSize;
+#if defined(ENABLE_VULKAN) && ENABLE_VULKAN
+                if (!clearAll) static_cast<VulkanCommandBuffer*>(cmd)->ClearDepthAttachmentRect(x,y,kPageSize,kPageSize);
+#endif
                 cmd->SetViewport({{float(x),float(y)},{float(kPageSize),float(kPageSize)},0.f,1.f});
                 cmd->SetScissor({{s32(x),s32(y)},{kPageSize,kPageSize}});
                 cmd->BindDescriptorSets(PipelineBindPoint::Graphics, layout, 0, 1, &sets[i], 0, nullptr);
                 cmd->Draw(nanite::kMeshletMaxTriangles*3, 0, clusters, 0);
             }
+            slot.resident=keys; slot.resident_count=count;
+            slot.geometry_epoch=geometryEpoch; slot.geometry_digest=geometryDigest; slot.mask_table=maskTable;
         });
     return result;
 }
