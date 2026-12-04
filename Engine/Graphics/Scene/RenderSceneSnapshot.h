@@ -31,6 +31,9 @@ struct InstanceData {
     f32 bounds_radius;                    // 4 bytes - offset 176 (verified via offsetof; all shader mirrors must read @176)
     u32 bounds_padding[2];                // 4 bytes - offsets 180-187
     u32 bounds_padding2;                  // 4 bytes - offset 188-191 (total 192 bytes)
+    // Geometry handles (including individual views of a multi-primitive asset)
+    // and RHI mesh slots have separate lifetimes and numbering.
+    id::id_type ResolveRHIMeshId() const;
 };
 
 static_assert(sizeof(InstanceData) == 192, "InstanceData must be 192 bytes for GPU alignment");

@@ -22,6 +22,10 @@
 
 namespace primal::graphics {
 
+id::id_type InstanceData::ResolveRHIMeshId() const {
+    return content::get_rhi_mesh_id(geometry_id);
+}
+
 namespace {
 
 // Cache of local-space AABB (center + extent) keyed by geometry_id.

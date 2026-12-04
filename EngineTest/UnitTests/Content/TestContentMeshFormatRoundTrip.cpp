@@ -8,6 +8,8 @@
 // 运行时崩溃报错。
 #include "TestFramework.h"
 #include "Content/ContentToEngine.h"
+#include "Graphics/Scene/RenderSceneSnapshot.h"
+#include "Graphics/Utilities/GeometryFirstHit.h"
 #include "Common/CommonHeaders.h"
 #include <cmath>
 #include <cstring>
@@ -177,6 +179,34 @@ public:
         if (!content::get_rhi_mesh_asset(subs[0], b) || b.meshlets.size() != 2) return TestResult::Failed;
         if (b.meshlets[1].vertex_offset != 14 || b.meshlets[1].radius != 4.5f) return TestResult::Failed;
 
+        // The snapshot used by culling, card capture and BLAS assembly contains
+        // geometry views; each view must resolve to its own backing mesh.
+        // Keep a second hierarchy alive before creating borrowed views, so its
+        // public handle occupies a slot independent of these two backing meshes.
+        const auto other = content::create_resource(blob.data(), content::asset_type::mesh);
+        if (!id::is_valid(other)) return TestResult::Failed;
+        const auto views = content::get_base_mesh_parts(geom);
+        if (views.size() != 2u || (views[0] == subs[0] && views[1] == subs[1])) {
+            std::cerr << "Expected independent primitive handles, got " << views.size() << std::endl;
+            return TestResult::Failed;
+        }
+        for (u32 part = 0; part < 2; ++part) {
+            graphics::InstanceData instance{};
+            instance.geometry_id = views[part];
+            const auto meshId = instance.ResolveRHIMeshId();
+            if (meshId != subs[part]) {
+                std::cerr << "Wrong RHI mesh for primitive " << part << std::endl;
+                return TestResult::Failed;
+            }
+            const auto acceleration = content::get_rhi_mesh_blas(meshId);
+            if (!acceleration || acceleration->triangles.size() != (part == 0 ? 8u : 4u)) {
+                std::cerr << "Primitive " << part << " has " << (acceleration ? acceleration->triangles.size() : 0)
+                          << " BLAS triangles" << std::endl;
+                return TestResult::Failed;
+            }
+        }
+
+        content::destroy_resource(other, content::asset_type::mesh);
         content::destroy_resource(geom, content::asset_type::mesh);
         return TestResult::Passed;
     }
