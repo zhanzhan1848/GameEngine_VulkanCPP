@@ -114,6 +114,8 @@ if(ENABLE_VULKAN AND NOT CMAKE_CROSSCOMPILING)
     if(BUILD_TESTING)
         add_test(NAME PlayerVulkanSceneEnvironment COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_SOURCE_DIR}/Testing/DynamicGI/player_environment.py" $<TARGET_FILE:PrimalPlayer>)
+        add_test(NAME PlayerVulkanGraphLightParity COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/Testing/DynamicGI/player_graph_lights.py" $<TARGET_FILE:PrimalPlayer>)
         add_test(NAME PlayerVulkanWorldLights COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_SOURCE_DIR}/Testing/DynamicGI/player_world_lights.py" $<TARGET_FILE:PrimalPlayer>)
     endif()

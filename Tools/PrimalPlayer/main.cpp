@@ -292,6 +292,8 @@ std::uint32_t DebugReadRenderTarget(std::uint64_t target_handle, void* out_buffe
 int           SaveRenderTargetAsPng(std::uint64_t target_handle, const char* path);
 std::uint32_t PipelineRenderFrame(std::uint64_t target_handle, std::uint32_t camera_id,
                                   std::uint32_t surface_id);
+std::uint32_t PipelineRenderFrameRWCB(std::uint64_t target_handle, std::uint32_t camera_id,
+                                      std::uint32_t surface_id);
 std::uint32_t BlitRenderTargetToSurface(std::uint64_t target_handle, std::uint32_t surface_id);
 std::uint32_t CreateRenderSurface(void* host, std::int32_t width, std::int32_t height);
 void          RemoveRenderSurface(std::uint32_t id);
@@ -2695,6 +2697,10 @@ extern "C" int player_main(int argc, char** argv)
     // 录制状态：rendered 计渲染帧，captured 计已捕获帧（第 1、1+stride、…
     // 渲染帧落盘，文件名按捕获序号）。录满 max_frames 即退出进程——编辑器侧
     // 依赖"进程退出 = 录制完成"的契约做后续编码/通知。
+    // Replay a package through the editor's caller-command-buffer entry for GPU capture.
+    const char* graphEntry = std::getenv("PRIMAL_TEST_PLAYER_GRAPH_ENTRY");
+    const auto render = graphEntry && std::strcmp(graphEntry, "external") == 0
+        ? PipelineRenderFrameRWCB : PipelineRenderFrame;
     long rendered_frames = 0;
     long captured_frames = 0;
     double total_capture_ms = 0.0;
@@ -3093,7 +3099,7 @@ extern "C" int player_main(int argc, char** argv)
             if (run_failed) break;
         }
         const auto renderStart = budgetStamp();
-        const bool rendered = PipelineRenderFrame(target, camera_id, surface_id) != 0;
+        const bool rendered = render(target, camera_id, surface_id) != 0;
         int blit_ok = -1;
         if (rendered && windowed) {
 #ifdef PRIMAL_PLAYER_MAC_VULKAN

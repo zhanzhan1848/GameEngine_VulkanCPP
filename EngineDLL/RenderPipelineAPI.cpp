@@ -21,6 +21,7 @@
 #include "Graphics/RenderPipeline/GIVolumeGizmo.h"   // M6/T6.2 GI volume gizmo（轻量头）
 #include "Graphics/Lumen/LumenTypes.h"
 #include "Graphics/Scene/RenderSceneSnapshot.h"
+#include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "PipelineLightDesc.h"
 #include "DiagnosticsAPI.h"
 #include "Components/Transform.h"
@@ -703,6 +704,36 @@ EDITOR_INTERFACE u32 EntityGetWorldAABB(id::id_type id, f32* out_min, f32* out_m
 
 namespace {
 StandardRenderPipeline* g_owned_pipeline = nullptr;
+
+// This offscreen entry waits for each Vulkan command before releasing it. Keep
+// the proof slot-specific when switching between editor and runtime frames.
+std::array<bool, 3> g_editor_slot_completed{};
+void publish_editor_completion(rhi::RHIDeviceBase* device, u32 index) {
+    if (g_editor_slot_completed[index]) {
+        device->FrameSlotCompletions().Publish(index);
+        g_editor_slot_completed[index] = false;
+    }
+}
+
+class PlayerGraphCapture {
+public:
+    explicit PlayerGraphCapture(StandardRenderPipeline* pipeline) : pipeline_(pipeline) {
+        if (pipeline_ && std::getenv("LUMEN_COMPARE_DIR")) {
+            lumencompare::Begin(static_cast<u32>(pipeline_->GetFrameCount()) + 1);
+            active_ = lumencompare::enabled;
+        }
+    }
+    bool Finish(bool rendered) const {
+        if (!active_) return rendered;
+        const auto count = pipeline_->GetFrameCount();
+        const bool drained = lumencompare::Drain(pipeline_->GetDevice(), count ? count - 1 : 0,
+                                                pipeline_->GetGIFrameIndex());
+        return rendered && drained;
+    }
+private:
+    StandardRenderPipeline* pipeline_;
+    bool active_{false};
+};
 std::unique_ptr<primal::fluid::FluidSession> g_fluid_session;
 std::unique_ptr<primal::fluid::PointCachePlayback> g_point_cache_playback;
 double g_point_cache_elapsed_seconds = 0.0;
@@ -1095,6 +1126,7 @@ EDITOR_INTERFACE void DestroyStandardRenderPipeline() {
     stop_fluid_session();
     destroy_float_sphere_mesh_cache();
     if (g_owned_pipeline) {
+        g_editor_slot_completed = {};
         g_owned_pipeline->Shutdown();
         delete g_owned_pipeline;
         g_owned_pipeline = nullptr;
@@ -1492,7 +1524,8 @@ EDITOR_INTERFACE void PipelineUnregisterLightEntity(u64 entity_id) {
 
 EDITOR_INTERFACE u32 PipelineRenderFrame(u64 target_handle, u32 camera_id_in, u32 surface_id) {
     primal::engine_dll::diag::AdvanceFrameCounter();
-    return PipelineRenderFrameInternal(target_handle, camera_id_in, surface_id, false, id::invalid_id);
+    PlayerGraphCapture capture(GetStdPipeline());
+    return capture.Finish(PipelineRenderFrameInternal(target_handle, camera_id_in, surface_id, false, id::invalid_id) != 0);
 }
 
 EDITOR_INTERFACE u32 PipelineRenderFrameForEditorCamera(u64 target_handle, u32 camera_id_in, u32 surface_id) {
@@ -1571,6 +1604,8 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
     RenderView view = BuildRenderViewFromCameraId(camera_id{camera_id_in}, viewport);
     view.SetIsEditorCamera(is_editor_camera);
     view.SetSceneCameraEntityId(scene_camera_entity_id);
+
+    publish_editor_completion(p->GetDevice(), static_cast<u32>(p->GetFrameCount() % 3));
 
     // Sync ECS lights to RenderScene (Path B lights source). Idempotent per-frame.
     scene_sync::SyncLightsFromECS(*scene);
@@ -1707,6 +1742,11 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     RenderView view = BuildRenderViewFromCameraId(camera_id{camera_id_in}, viewport);
     view.SetIsEditorCamera(true);
 
+    auto* device = p->GetDevice();
+    const bool vulkan = device && device->GetPlatform() == rhi::RHIPlatform::Vulkan;
+    const u32 bufferIndex = static_cast<u32>(p->GetFrameCount() % 3);
+    publish_editor_completion(device, bufferIndex);
+    PlayerGraphCapture capture(p);
     scene_sync::SyncLightsFromECS(*scene);
 
     // 命令缓冲生命周期由本入口管理（编辑器无 RenderSystem 宿主）。
@@ -1718,17 +1758,21 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
         return 0;
     }
 
-    static std::atomic<u32> s_rwcbFrame{0};
-    const u32 bufferIndex = s_rwcbFrame.fetch_add(1, std::memory_order_relaxed) % 3;
     p->RenderWithCommandBuffer(*scene, view, entry->texture->GetHandle(), desc,
-                               cmd, bufferIndex, cmdHandle,
-                               rhi::handles::INVALID_SYNC);
+                               cmd, bufferIndex, cmdHandle, rhi::handles::INVALID_SYNC);
 
-    cmd->End();
     QueueSubmitInfo submitInfo{};
     submitInfo.cmdBuffer = cmdHandle;
-    get_rhi_device()->Submit(submitInfo);
-    get_rhi_device()->DestroyCommandBuffer(cmdHandle);
+    if (!cmd->End() || !device->Submit(submitInfo)) {
+        device->DestroyCommandBuffer(cmdHandle);
+        return 0;
+    }
+    // Vulkan DestroyCommandBuffer already waits internally. Check that same fence
+    // before publishing completion and before this offscreen host advances its GC.
+    bool completed = !vulkan || cmd->WaitForCompletion();
+    if (vulkan) g_editor_slot_completed[bufferIndex] = completed;
+    device->DestroyCommandBuffer(cmdHandle);
+    if (!completed) return 0;
 
     // GC drain（同 PipelineRenderFrameInternal，防 deferred-destroy 积压）。
     if (auto* dev = graphics::get_rhi_device()) {
@@ -1739,7 +1783,7 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
         gc.SetCurrentFrame(cur);
         gc.Update(completed);
     }
-    return 1;
+    return capture.Finish(true);
 }
 
 // ============================================================================
