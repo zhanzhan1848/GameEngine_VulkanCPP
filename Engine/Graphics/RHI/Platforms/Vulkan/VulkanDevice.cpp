@@ -1432,7 +1432,6 @@ bool VulkanDevice::createInstance() {
 #if defined(__APPLE__)
     // MoltenVK requires the portability subset flag on physical device selection.
     enabledExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-    portabilitySubsetEnabled_ = true;
 #endif
 
     VkInstanceCreateInfo createInfo{};
@@ -1613,10 +1612,6 @@ bool VulkanDevice::createLogicalDevice() {
 
     std::vector<const char*> deviceExtensions;
     deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-#if defined(__APPLE__)
-    // MoltenVK portability subset is mandatory on macOS.
-    deviceExtensions.push_back("VK_KHR_portability_subset");
-#endif
 
     // P4c-F5: layered 渲染的 vertex-shader gl_Layer 写出需要该能力
     // (Vulkan 1.2 core;旧实例上以扩展形式提供)。按支持情况启用。
@@ -1634,6 +1629,13 @@ bool VulkanDevice::createLogicalDevice() {
         if (extCount > 0) {
             vkEnumerateDeviceExtensionProperties(physicalDevice_, nullptr, &extCount, avail.data());
         }
+        // A device advertising the portability subset requires it at vkCreateDevice.
+        // Native and software ICDs can share the same instance with MoltenVK.
+        static constexpr char portabilitySubset[] = "VK_KHR_portability_subset";
+        portabilitySubsetEnabled_ = std::any_of(avail.begin(), avail.end(), [](const auto& ext) {
+            return std::strcmp(ext.extensionName, portabilitySubset) == 0;
+        });
+        if (portabilitySubsetEnabled_) deviceExtensions.push_back(portabilitySubset);
         display_timing_enabled_ = false;
         audit_present_id_ = 0;
         const char* displayTiming = std::getenv("PRIMAL_VK_PRESENT_TIMING");
