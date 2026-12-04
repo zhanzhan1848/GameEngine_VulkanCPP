@@ -173,8 +173,8 @@ namespace {
 static float CardCaptureNear() {
     static const float nearDepth = [] {
         if (const char* value = std::getenv("PRIMAL_SC_CAPTURE_NEAR")) {
-            const float near = static_cast<float>(std::atof(value));
-            if (near >= 0.f && near < 1.f) return near;
+            const float requestedDepth = static_cast<float>(std::atof(value));
+            if (requestedDepth >= 0.f && requestedDepth < 1.f) return requestedDepth;
         }
         return rhi::card_surface_identity::CaptureNear;
     }();

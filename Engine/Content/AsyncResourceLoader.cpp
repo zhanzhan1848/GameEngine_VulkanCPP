@@ -247,12 +247,13 @@ jobsystem::JobHandle AsyncResourceLoader::LoadTexturesAsync(
     return handle;
 }
 
-static bool decode_model_surface(const std::filesystem::path& directory,
+static bool decode_model_surface(const std::string& modelPath,
                                  const std::vector<CookedSurfaceEntry>& entries,
                                  WorldSurfaceTable& materials)
 {
     // The editor's cooked mirror retains the source folder below platform/configuration.
     // Direct project runs can resolve original image URIs until a portable export relocates them.
+    const auto directory = std::filesystem::path(modelPath).parent_path();
     std::filesystem::path sourceDirectory;
     for (auto folder = directory; !folder.empty() && folder != folder.root_path(); folder = folder.parent_path()) {
         if (folder.filename() != "Cooked" || folder.parent_path().filename() != ".Primal") continue;
@@ -354,7 +355,7 @@ jobsystem::JobHandle AsyncResourceLoader::LoadMeshAsync(
         if (normalize_cooked_mesh_scene(buffer.data(), buffer.size(), geometry_blob, &parse_error, &surfaces))
         {
             WorldSurfaceTable materials;
-            if (decode_model_surface(std::filesystem::path(path).parent_path(), surfaces, materials)) {
+            if (decode_model_surface(path, surfaces, materials)) {
                 mesh_id = create_resource(geometry_blob.data(), asset_type::mesh);
                 if (mesh_id != id::invalid_id && !materials.empty()) attach_mesh_surfaces(mesh_id, materials);
             }
