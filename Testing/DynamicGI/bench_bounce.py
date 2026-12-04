@@ -27,6 +27,34 @@ def distribution(data):
             "worst": ordered[-1]}
 
 
+def displayed_intervals(log, frames):
+    events = {}
+    duplicates = set()
+    for present_id, timestamp in re.findall(r"\[WorldGI.Displayed\] id=(\d+) actual_ns=(\d+)", log):
+        frame = int(present_id) - 1
+        if frame in events:
+            duplicates.add(frame)
+        events[frame] = int(timestamp)
+    intervals = {}
+    missing = []
+    invalid = []
+    for frame in frames:
+        if frame not in events or frame - 1 not in events:
+            missing.append(frame)
+            continue
+        previous, current = events[frame - 1], events[frame]
+        if previous <= 0 or current <= previous:
+            invalid.append({"frame": frame, "previous_ns": previous, "actual_ns": current})
+            continue
+        intervals[frame] = (current - previous) / 1e6
+    valid = bool(intervals) and not (missing or invalid or duplicates)
+    report = {"valid": valid, "missing_frames": missing, "duplicate_frames": sorted(duplicates),
+              "invalid_intervals": invalid, "interval_ms": distribution(intervals.values()) if valid else None,
+              "source": "VK_GOOGLE_display_timing.actualPresentTime",
+              "swapchain_reports": [line for line in log.splitlines() if "[WorldGI.DisplayTiming]" in line]}
+    return report, intervals
+
+
 def other_engine_processes(renderer_pid):
     if os.name == "nt":
         listing = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"],
@@ -267,24 +295,12 @@ def main():
                    frame_gpu_budget_ms=1000/30, frames=args.frames,
                    scope="one submitted graphics command buffer per rendered frame")
     if args.present_timing:
-        events = {}
-        invalid = []
-        for frame_id,ns in re.findall(r"\[WorldGI.Displayed\] id=(\d+) actual_ns=(\d+)",log):
-            frame=int(frame_id)-1
-            if frame in events: invalid.append(frame)
-            events[frame]=int(ns)
-        expected=set(range(120,min(720,args.frames-3)))
-        missing=sorted(frame for frame in expected if frame not in events or frame-1 not in events)
-        deltas=[(events[frame]-events[frame-1])/1e6 for frame in sorted(expected) if frame in events and frame-1 in events]
-        valid=not invalid and not missing and all(value>0 for value in deltas)
-        metrics["physical_display"]={"valid":valid,"missing_frames":missing,"duplicate_frames":invalid,
-                                     "interval_ms":distribution(deltas) if valid else None,
-                                     "source":"VK_GOOGLE_display_timing.actualPresentTime",
-                                     "swapchain_reports":[line for line in lines if "[WorldGI.DisplayTiming]" in line]}
-        if valid and args.moving_camera:
+        display, intervals = displayed_intervals(log, range(120, min(720, args.frames - 3)))
+        metrics["physical_display"] = display
+        if display["valid"] and args.moving_camera:
             for phase, start, stop in (("slow",120,240),("fast_yaw",240,300),("translation",300,360),
                                       ("cut_and_reseed",360,376),("settled",376,720)):
-                part=[(events[f]-events[f-1])/1e6 for f in sorted(expected) if start<=f<stop]
+                part = [ms for frame, ms in intervals.items() if start <= frame < stop]
                 if part:
                     metrics["camera_phases"][phase]["physical_display_interval_ms"]=distribution(part)
     if args.workload_audit:
