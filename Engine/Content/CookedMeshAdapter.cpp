@@ -54,6 +54,14 @@ namespace primal::content
                 return true;
             }
 
+            bool read_string(std::string& value)
+            {
+                std::uint32_t n{};
+                if (!read_u32(n) || n > size - offset) return false;
+                value.assign(reinterpret_cast<const char*>(data + offset), n);
+                return skip(n);
+            }
+
             bool skip_string()
             {
                 std::uint32_t length{};
@@ -78,6 +86,17 @@ namespace primal::content
             std::uint32_t lod_id;
             float threshold;
         };
+
+        bool finish_scene(cursor& input, std::size_t count, std::vector<ModelSurfaceMaterial>& records)
+        {
+            if (input.offset == input.size) return true;
+            const auto remaining = input.size - input.offset;
+            if (!ReadModelSurfaceTrailer(input.data + input.offset, remaining, count, records) ||
+                records.empty()) return false;
+            uint32_t trailerSize{};
+            std::memcpy(&trailerSize, input.data + input.size - 4, 4);
+            return trailerSize == remaining;
+        }
 
         bool checked_size(std::uint32_t count, std::size_t stride, std::size_t& result)
         {
@@ -266,9 +285,10 @@ namespace primal::content
         const void* data,
         std::size_t size,
         std::vector<std::uint8_t>& geometry_blob,
-        std::string* error)
+        std::string* error, std::vector<CookedSurfaceEntry>* surfaces)
     {
         geometry_blob.clear();
+        if (surfaces) surfaces->clear();
         if (!data || size < sizeof(std::uint32_t) * 3)
         {
             set_error(error, "cooked mesh is empty or truncated");
@@ -295,10 +315,12 @@ namespace primal::content
             set_error(error, "invalid material count");
             return false;
         }
+        std::vector<CookedSurfaceEntry> entries(surfaces ? material_count : 0);
         for (std::uint32_t i = 0; i < material_count; ++i)
         {
-            // Current ContentTools scene format stores name, diffuse and normal.
-            if (!input.skip_string() || !input.skip_string() || !input.skip_string())
+            bool named = surfaces ? input.read_string(entries[i].name) && input.read_string(entries[i].albedo_path)
+                                  : input.skip_string() && input.skip_string();
+            if (!named || !input.skip_string())
             {
                 set_error(error, "invalid material table");
                 return false;
@@ -336,7 +358,8 @@ namespace primal::content
             }
         }
 
-        if (meshes.empty() || input.offset != input.size)
+        std::vector<ModelSurfaceMaterial> surfaceData;
+        if (meshes.empty() || !finish_scene(input, material_count, surfaceData))
         {
             set_error(error, meshes.empty() ? "scene contains no meshes" : "unexpected trailing scene data");
             return false;
@@ -345,6 +368,12 @@ namespace primal::content
         {
             set_error(error, "too many normalized LOD groups");
             return false;
+        }
+
+        if (surfaces && !surfaceData.empty()) {
+            for (std::size_t i = 0; i < entries.size(); ++i)
+                entries[i].surface = std::move(surfaceData[i]);
+            *surfaces = std::move(entries);
         }
 
         float previous_threshold{};
@@ -540,7 +569,8 @@ namespace primal::content
             set_error(error, "scene contains no meshes");
             return false;
         }
-        if (input.offset != input.size)
+        std::vector<ModelSurfaceMaterial> ignored;
+        if (!finish_scene(input, material_count, ignored))
         {
             set_error(error, "unexpected trailing scene data");
             return false;

@@ -901,15 +901,28 @@ FusionOutputs FusionCompositeModule::AddPasses(rendergraph::RenderGraph& graph, 
         rendergraph::RGResourceHandle output;
     };
 
+    // Declare the textures actually bound, including non-graph view and fallback
+    // handles. RenderGraph transitions them before it starts the graphics pass.
+    auto sampled = [&](const char* name, ResourceHandle texture, rendergraph::RGResourceHandle edge = {}) {
+        if (texture != handles::INVALID_RESOURCE) return graph.ImportResource(name, texture);
+        return edge.IsValid() ? edge : graph.ImportResource("FusionBlack", inputs.black_texture);
+    };
+    const std::array sampledInputs{
+        sampled("FusionSSGI", inputs.ssgi_tex, inputs.ssgi_rg),
+        sampled("FusionDDGI", inputs.ddgi_tex),
+        sampled("FusionSPGI", inputs.spgi_tex, inputs.spgi_rg),
+        sampled("FusionAlbedo", inputs.gbuffer_albedo),
+        sampled("FusionAO", inputs.ssao_tex)};
     graph.AddPass<IndirectData>("FusionIndirect",
         rendergraph::RGPassType::Graphics,
         rendergraph::RGPassCategory::PostProcess,
-        [inputs, indirectRG](IndirectData& data, rendergraph::RenderGraphBuilder& builder) {
+        [inputs, indirectRG, sampledInputs](IndirectData& data, rendergraph::RenderGraphBuilder& builder) {
             builder.SideEffect(); // prevent RG culling
             if (inputs.ssgi_rg.IsValid()) builder.Read(inputs.ssgi_rg, ResourceState::ShaderResource);
             if (inputs.ddgi_rg.IsValid()) builder.Read(inputs.ddgi_rg, ResourceState::ShaderResource);
             if (inputs.spgi_rg.IsValid()) builder.Read(inputs.spgi_rg, ResourceState::ShaderResource);
             if (inputs.ssao_rg.IsValid()) builder.Read(inputs.ssao_rg, ResourceState::ShaderResource);
+            for (const auto& sample : sampledInputs) builder.Read(sample, ResourceState::ShaderResource);
             data.output = builder.Write(indirectRG, ResourceState::RenderTarget);
 
             rendergraph::RGRenderPassDesc rpDesc;
@@ -946,48 +959,6 @@ FusionOutputs FusionCompositeModule::AddPasses(rendergraph::RenderGraph& graph, 
                           << " resolved=" << ssgiTex
                           << " black=" << inputs.black_texture << std::endl;
                 s_ssgi_resolve++;
-            }
-
-            // Force SSGI texture to SRV layout — it may be left in TRANSFER_DST
-            // by SSGI's internal blit or layout tracking issues.
-            if (ssgiTex != inputs.black_texture) {
-                ResourceBarrier ssgiBar{};
-                ssgiBar.resource = ssgiTex;
-                ssgiBar.beforeState = ResourceState::ShaderResource;
-                ssgiBar.afterState = ResourceState::ShaderResource;
-                ssgiBar.subresource = 0xFFFFFFFF;
-                ssgiBar.queueFamily = 0xFFFFFFFF;
-                cmd->InsertBarrier(&ssgiBar, 1);
-            }
-
-            // P0-B（queue-submit 09600 收尾）: 对其余全部 sampled 输入做同样
-            // 的 ensure-SRO。SRO→SRO 声明是通用收敛原语：后端按 tracked 解析
-            // ——tracked 停在 XFER_*/GENERAL（上游 blit/storage 写遗留）时发
-            // 一次精确转换，已 SRO 时 no-op。ddgi/spgi 槽承载的纹理有 blit
-            // 上游（probe radiance fused supply / SPGI blit），首帧绑定早于
-            // 其首次转换时正是 "expects SRO, actual TRANSFER_*/UNDEFINED"
-            // 预热错误的来源。black 占位纹理除外（常驻 SRO）。
-            {
-                ResourceHandle ensureList[4] = {
-                    inputs.ddgi_tex != handles::INVALID_RESOURCE ? inputs.ddgi_tex : inputs.black_texture,
-                    spgiTex != inputs.black_texture ? spgiTex : inputs.black_texture,
-                    inputs.gbuffer_albedo != handles::INVALID_RESOURCE ? inputs.gbuffer_albedo : inputs.black_texture,
-                    inputs.ssao_tex != handles::INVALID_RESOURCE ? inputs.ssao_tex : inputs.black_texture,
-                };
-                ResourceBarrier ensureBars[4]{};
-                u32 ensureCount = 0;
-                for (u32 i = 0; i < 4; ++i) {
-                    if (ensureList[i] == inputs.black_texture ||
-                        ensureList[i] == handles::INVALID_RESOURCE ||
-                        ensureList[i] == ssgiTex) continue;  // ssgi 已单独处理
-                    ensureBars[ensureCount].resource = ensureList[i];
-                    ensureBars[ensureCount].beforeState = ResourceState::ShaderResource;
-                    ensureBars[ensureCount].afterState  = ResourceState::ShaderResource;
-                    ensureBars[ensureCount].subresource = 0xFFFFFFFF;
-                    ensureBars[ensureCount].queueFamily = 0xFFFFFFFF;
-                    ++ensureCount;
-                }
-                if (ensureCount > 0) cmd->InsertBarrier(ensureBars, ensureCount);
             }
 
             // GI 能量根治方案 Phase 1.1（Docs/2026-09-18-gi-energy-root-cure-plan.md）：

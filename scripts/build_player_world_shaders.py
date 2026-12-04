@@ -59,7 +59,8 @@ def main():
                     out / 'Nanite/CardCapture_surface.frag.spv'], check=True)
     cull = ROOT / 'Engine/Graphics/Dawn/shaders/Nanite/GPUCullingPipeline.wgsl'
     for source, name in ((wgsl, 'GPUDrivenDrawWorld.frag.spv'),
-                         (surface, 'GPUDrivenDrawWorldSurface.frag.spv'), (cull, 'GPUCullingPipeline.spv')):
+                         (surface, 'GPUDrivenDrawWorldSurface.frag.spv'),
+                         (VK / 'Nanite/EditorTextureCopy.wgsl', 'EditorTextureCopy.spv'), (cull, 'GPUCullingPipeline.spv')):
         subprocess.run([args.naga, source, out / 'Nanite' / name], check=True)
     bounce = VK / 'Lumen/WorldBounceReference.comp'
     subprocess.run([args.glslang, '--quiet', '-V', bounce, '-o', out / 'Lumen/WorldBounceReference.comp.spv'], check=True)

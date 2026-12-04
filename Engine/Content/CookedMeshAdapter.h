@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ModelSurfaceMaterial.h"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -7,6 +8,12 @@
 
 namespace primal::content
 {
+    struct CookedSurfaceEntry {
+        std::string name;
+        std::string albedo_path;
+        ModelSurfaceMaterial surface;
+    };
+
     // Convert ContentTools' cooked scene container into the geometry blob
     // consumed by create_resource(asset_type::mesh). The parser is fully
     // bounds checked so untrusted/truncated files never reach assert-driven
@@ -15,7 +22,7 @@ namespace primal::content
         const void* data,
         std::size_t size,
         std::vector<std::uint8_t>& geometry_blob,
-        std::string* error = nullptr);
+        std::string* error = nullptr, std::vector<CookedSurfaceEntry>* surfaces = nullptr);
 
     // 提取容器内全部网格的三角形汤（3d-printing S1 资产桥接，2026-10-15）：
     //   positions_out：xyz 三元组浮点（所有 LOD 组的全部 mesh 顶点拼接）；

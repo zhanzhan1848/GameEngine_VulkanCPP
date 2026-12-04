@@ -130,6 +130,7 @@ namespace primal::content
 		// RHI Mesh Assets
 		utl::free_list<graphics::rhi::RHIMeshAsset>     rhi_mesh_assets;
 		std::mutex                                      rhi_mesh_mutex;
+        std::unordered_map<id::id_type,std::shared_ptr<const graphics::WorldSurfaceMaterial>> mesh_surfaces;
 
         // RHI GPU Meshes (created on demand)
         std::unordered_map<id::id_type, std::unique_ptr<graphics::rhi::RHIGpuMesh>> rhi_gpu_meshes;
@@ -749,6 +750,7 @@ namespace primal::content
 				
 				{
 					std::lock_guard rhi_lock{ rhi_mesh_mutex };
+					mesh_surfaces.erase(rhi_id);
 					rhi_mesh_assets.remove(rhi_id);
 				}
 
@@ -770,6 +772,7 @@ namespace primal::content
 						
 						{
 							std::lock_guard rhi_lock{ rhi_mesh_mutex };
+							mesh_surfaces.erase(rhi_id);
 							rhi_mesh_assets.remove(rhi_id);
 						}
 
@@ -1117,7 +1120,7 @@ namespace primal::content
 					// the RHI abstraction). Same blob format as Metal/Dawn:
 					// header (width,height,array_size,flags,mip_levels,format)
 					// then per (slice, mip): row_pitch(u32) + slice_pitch(u32) + pixels.
-					utl::blob_stream_reader blob((const u8*)data);
+					utl::blob_stream_reader blob(raw_ptr);
 					const u32 width{ blob.read<u32>() };
 					const u32 height{ blob.read<u32>() };
 					const u32 array_size{ blob.read<u32>() };
@@ -1177,6 +1180,7 @@ namespace primal::content
 					// Single staging buffer + per-region CopyBufferToTexture via
 					// one cmd buffer submit. Pattern from TestVulkanStandardPipelineSmoke.cpp
 					// CreateTextureFromData helper.
+					bool uploaded = false;
 					if (!pixels.empty()) {
 						using namespace graphics::rhi;
 						BufferDesc sdesc{};
@@ -1205,16 +1209,20 @@ namespace primal::content
 										cr.bufferOffset = r.bufferOffset;
 										cr.bufferRowLength = 0;  // tightly packed
 										cr.bufferImageHeight = 0;
-										cr.imageSubresource = { r.slice, r.mip, 1 };  // { baseArrayLayer, mipLevel, layerCount }
+										cr.imageSubresource = { r.mip, r.slice, 1 };
 										cr.imageOffset = { 0, 0, 0 };
 										cr.imageExtent = { mipW, mipH, 1 };
 										copyRegions.push_back(cr);
 									}
 									vcmd->CopyBufferToTexture(staging, handle, copyRegions.data(),
 									                          (u32)copyRegions.size());
-									vcmd->End();
-									vcmd->Submit(0);
-									vcmd->WaitForCompletion();
+									ResourceBarrier sampled{};
+									sampled.resource = handle;
+									sampled.beforeState = ResourceState::CopyDest;
+									sampled.afterState = ResourceState::ShaderResource;
+									sampled.subresource = RHI_ALL_SUBRESOURCES;
+									vcmd->InsertBarrier(&sampled, 1);
+									uploaded = vcmd->End() && vcmd->Submit(0) && vcmd->WaitForCompletion();
 								}
 								device->DestroyCommandBuffer(cmd);
 							}
@@ -1222,7 +1230,11 @@ namespace primal::content
 						}
 					}
 
-					id::id_type new_id = rhi_texture_id_counter++;
+					if (!uploaded) {
+                        device->DestroyTexture(handle);
+                        return id::invalid_id;
+                    }
+                    id::id_type new_id = rhi_texture_id_counter++;
 					{
 						std::lock_guard lock(rhi_texture_mutex());
 						rhi_texture_map()[new_id] = {handle, device};
@@ -1410,6 +1422,7 @@ namespace primal::content
 
     void release_mesh_asset(id::id_type rhi_mesh_id) {
         std::lock_guard rhi_lock{ rhi_mesh_mutex };
+        mesh_surfaces.erase(rhi_mesh_id);
         rhi_mesh_assets.remove(rhi_mesh_id);
     }
 
@@ -1431,9 +1444,8 @@ namespace primal::content
         return geometry_hierarchies.add(fake_pointer);
     }
 
-    id::id_type get_rhi_mesh_id(id::id_type geometry_id)
+    static id::id_type first_rhi_mesh_locked(id::id_type geometry_id)
     {
-        std::lock_guard lock{ geometry_mutex };
         // 同 get_rhi_mesh_asset：未注册的 geometry_id 必须安全返回 invalid_id，
         // 不能直接 operator[]（Debug 断言 / Release 越界读）。
         if (!geometry_hierarchies.is_valid(geometry_id)) return id::invalid_id;
@@ -1449,6 +1461,44 @@ namespace primal::content
             geometry_hierarchy_stream stream{ pointer };
             return stream.gpu_ids()[0];
         }
+    }
+
+    id::id_type get_rhi_mesh_id(id::id_type geometry_id)
+    {
+        std::lock_guard lock{geometry_mutex};
+        return first_rhi_mesh_locked(geometry_id);
+    }
+
+    void attach_mesh_surfaces(id::id_type geometry, const WorldSurfaceTable& materials)
+    {
+        std::scoped_lock lock{geometry_mutex, rhi_mesh_mutex};
+        if (!geometry_hierarchies.is_valid(geometry)) return;
+        auto attach = [&](id::id_type mesh) {
+            if (!rhi_mesh_assets.is_valid(mesh)) return;
+            const auto found = materials.find(rhi_mesh_assets[mesh].material_idx);
+            if (found != materials.end() && found->second) mesh_surfaces[mesh] = found->second;
+        };
+        auto* pointer = geometry_hierarchies[geometry];
+        if (reinterpret_cast<uintptr_t>(pointer) & single_mesh_marker) {
+            constexpr auto shift = (sizeof(uintptr_t) - sizeof(id::id_type)) * 8;
+            attach(static_cast<id::id_type>(reinterpret_cast<uintptr_t>(pointer) >> shift));
+        } else {
+            geometry_hierarchy_stream hierarchy{pointer};
+            for (u32 lod = 0; lod < hierarchy.lod_count(); ++lod) {
+                id::id_type* meshes{};
+                u32 count{};
+                hierarchy.gpu_ids(lod, meshes, count);
+                for (u32 i = 0; i < count; ++i) attach(meshes[i]);
+            }
+        }
+    }
+
+    std::shared_ptr<const graphics::WorldSurfaceMaterial> get_mesh_surface(id::id_type geometry)
+    {
+        std::scoped_lock lock{geometry_mutex, rhi_mesh_mutex};
+        const auto mesh = first_rhi_mesh_locked(geometry);
+        const auto i = mesh_surfaces.find(mesh);
+        return i != mesh_surfaces.end() ? i->second : nullptr;
     }
 
     void foreach_gpu_mesh(GpuMeshCallback callback)
@@ -1503,6 +1553,7 @@ namespace primal::content
         {
             std::lock_guard lock{ rhi_mesh_mutex };
             rhi_mesh_assets.clear();
+            mesh_surfaces.clear();
         }
         
         {

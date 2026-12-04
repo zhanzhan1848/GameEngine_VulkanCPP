@@ -152,7 +152,8 @@ public:
     // 记录 0 = 无纹理白模默认，首个注册材质从 1 开始。
     u32 RegisterEditorMaterial(rhi::ResourceHandle albedo_tex,
                                rhi::ResourceHandle normal_tex,
-                               rhi::ResourceHandle orm_tex);
+                               rhi::ResourceHandle orm_tex,
+                               std::shared_ptr<const WorldSurfaceMaterial> surface = {});
 
     void SetTextureArrays(rhi::ResourceHandle albedo_array,
                           rhi::ResourceHandle normal_array,
@@ -556,14 +557,19 @@ private:
     rhi::ResourceHandle editor_normal_array_{ rhi::handles::INVALID_RESOURCE };
     rhi::ResourceHandle editor_orm_array_{ rhi::handles::INVALID_RESOURCE };
     u32 editor_array_layers_{ 0 };
+    u32 editor_next_texture_layer_{1};
+    u32 AppendEditorMaterial(u32 albedo, u32 normal, u32 orm, std::shared_ptr<const WorldSurfaceMaterial> surface);
     u32 editor_material_count_{ 1 };   // 记录 0 = 白模默认，注册材质从 1 开始
     std::vector<u32> editor_material_words_;
+    std::vector<std::shared_ptr<const WorldSurfaceMaterial>> editor_surfaces_{1};
+    rhi::ResourceHandle editor_material_buffer_{rhi::handles::INVALID_RESOURCE};
     // 拷贝 PSO（源纹理采样 → RGBA8 层视图渲染；块压缩源必须走采样路径）
     rhi::PipelineHandle editor_copy_pipeline_{ rhi::handles::INVALID_PIPELINE };
     rhi::PipelineLayoutHandle editor_copy_layout_{ rhi::handles::INVALID_PIPELINE_LAYOUT };
     rhi::DescriptorSetLayoutHandle editor_copy_dsl_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };
     rhi::SamplerHandle editor_copy_sampler_{ rhi::handles::INVALID_SAMPLER };
     bool EnsureEditorCopyPipeline();
+    void DestroyEditorCopyPipeline();
     rhi::ResourceHandle CreateEditorArrayLayerView(rhi::ResourceHandle array, u32 layer);
     bool EditorBlitToLayer(rhi::ResourceHandle src, rhi::RenderPassHandle pass,
                            float uv_scale_x, float uv_scale_y,

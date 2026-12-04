@@ -277,6 +277,8 @@ void GPUDrivenDrawPipeline::RemoveSurfaceBakeMaterialSource(const MaterialInstan
 }
 
 std::shared_ptr<const WorldSurfaceMaterial> GPUDrivenDrawPipeline::GetWorldSurfaceSource(u32 id) const {
+    if (global_material_data_buffer_ == editor_material_buffer_ && id < editor_surfaces_.size())
+        return editor_surfaces_[id];
     const auto it = surface_bake_materials_.find(id);
     if (it == surface_bake_materials_.end() || it->second.lifetime.expired()) return {};
     return it->second.instance->GetWorldSurface();
@@ -293,6 +295,12 @@ u64 GPUDrivenDrawPipeline::GetSurfaceBakeMaterialDigest(u32 id) const {
 }
 
 void GPUDrivenDrawPipeline::Shutdown() {
+    editor_material_buffer_ = rhi::handles::INVALID_RESOURCE;
+    editor_surfaces_.assign(1, nullptr);
+    editor_material_words_.clear();
+    editor_next_texture_layer_ = 1;
+    editor_material_count_ = 1;
+    editor_array_layers_ = 0;
     surface_bake_materials_.clear();
     if (!initialized_) return;
 
@@ -365,6 +373,8 @@ void GPUDrivenDrawPipeline::Shutdown() {
         }
         // Reset albedo handle (actual resource already destroyed via final_color_texture_)
         gbuffer_albedo_texture_ = rhi::handles::INVALID_RESOURCE;
+
+        DestroyEditorCopyPipeline();
 
         // 🎨 Cleanup texture arrays and sampler
         if (albedo_texture_array_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(albedo_texture_array_);
@@ -582,6 +592,17 @@ bool GPUDrivenDrawPipeline::CreateResources() {
 // 把内容系统纹理 blit 进编辑器纹理数组的新层，追加一条 MaterialData 记录
 //（与 GPUDrivenDraw.metal 的 12-word 布局一致），返回记录索引。
 // 记录 0/层 0 保留给无纹理白模默认；首个注册材质 = 1。
+void GPUDrivenDrawPipeline::DestroyEditorCopyPipeline() {
+    if (editor_copy_pipeline_ != rhi::handles::INVALID_PIPELINE) device_->DestroyPipeline(editor_copy_pipeline_);
+    if (editor_copy_layout_ != rhi::handles::INVALID_PIPELINE_LAYOUT) device_->DestroyPipelineLayout(editor_copy_layout_);
+    if (editor_copy_dsl_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) device_->DestroyDescriptorSetLayout(editor_copy_dsl_);
+    if (editor_copy_sampler_ != rhi::handles::INVALID_SAMPLER) device_->DestroySampler(editor_copy_sampler_);
+    editor_copy_pipeline_ = rhi::handles::INVALID_PIPELINE;
+    editor_copy_layout_ = rhi::handles::INVALID_PIPELINE_LAYOUT;
+    editor_copy_dsl_ = rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT;
+    editor_copy_sampler_ = rhi::handles::INVALID_SAMPLER;
+}
+
 bool GPUDrivenDrawPipeline::EnsureEditorCopyPipeline() {
     if (editor_copy_pipeline_ != rhi::handles::INVALID_PIPELINE) return true;
 
@@ -594,6 +615,8 @@ bool GPUDrivenDrawPipeline::EnsureEditorCopyPipeline() {
     rhi::ShaderHandle vsh = device_->CreateShader(vs.data(), vs.size(), rhi::ShaderStage::Vertex, "editor_texture_copy_vs");
     rhi::ShaderHandle fsh = device_->CreateShader(fs.data(), fs.size(), rhi::ShaderStage::Pixel, "editor_texture_copy_fs");
     if (vsh == rhi::handles::INVALID_SHADER || fsh == rhi::handles::INVALID_SHADER) {
+        if (vsh != rhi::handles::INVALID_SHADER) device_->DestroyShader(vsh);
+        if (fsh != rhi::handles::INVALID_SHADER) device_->DestroyShader(fsh);
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] EditorTextureCopy shader creation failed" << std::endl;
         return false;
     }
@@ -607,7 +630,7 @@ bool GPUDrivenDrawPipeline::EnsureEditorCopyPipeline() {
     // [[sampler(0)]]——sampler 必须落在 sampler 索引 0（DSL binding 号
     // 直接映射 Metal 索引，此前放 binding 1 → 采样器跑到索引 1，
     // shader 读 sampler(0) 落空：真机校验断言+拷贝黑屏）。
-    bindings[1].binding = 0;
+    bindings[1].binding = device_->GetPlatform() == rhi::RHIPlatform::Vulkan ? 1u : 0u;
     bindings[1].descriptorType = rhi::DescriptorType::Sampler;
     bindings[1].descriptorCount = 1;
     bindings[1].stageFlags = rhi::ShaderStage::Pixel;
@@ -624,8 +647,8 @@ bool GPUDrivenDrawPipeline::EnsureEditorCopyPipeline() {
     if (editor_copy_dsl_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
         layoutDesc.setLayoutCount = 1;
         layoutDesc.setLayouts = &editor_copy_dsl_;
+        editor_copy_layout_ = device_->CreatePipelineLayout(layoutDesc);
     }
-    editor_copy_layout_ = device_->CreatePipelineLayout(layoutDesc);
 
     rhi::GraphicsPipelineDesc pso{};
     pso.vertexShader = vsh;
@@ -636,8 +659,12 @@ bool GPUDrivenDrawPipeline::EnsureEditorCopyPipeline() {
     pso.enableDepthTest = false;
     pso.enableBlend = false;
     pso.cullMode = rhi::CullMode::None; // 全屏三角形，默认 Back 会把它整个剔掉
-    editor_copy_pipeline_ = device_->CreateGraphicsPipeline(pso);
+    if (editor_copy_layout_ != rhi::handles::INVALID_PIPELINE_LAYOUT)
+        editor_copy_pipeline_ = device_->CreateGraphicsPipeline(pso);
+    device_->DestroyShader(vsh);
+    device_->DestroyShader(fsh);
     if (editor_copy_pipeline_ == rhi::handles::INVALID_PIPELINE) {
+        DestroyEditorCopyPipeline();
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] EditorTextureCopy pipeline creation failed" << std::endl;
         return false;
     }
@@ -651,7 +678,11 @@ bool GPUDrivenDrawPipeline::EnsureEditorCopyPipeline() {
     samp.addressV = rhi::TextureAddressMode::Clamp;
     samp.addressW = rhi::TextureAddressMode::Clamp;
     editor_copy_sampler_ = device_->CreateSampler(samp);
-    return editor_copy_pipeline_ != rhi::handles::INVALID_PIPELINE;
+    if (editor_copy_sampler_ == rhi::handles::INVALID_SAMPLER) {
+        DestroyEditorCopyPipeline();
+        return false;
+    }
+    return true;
 }
 
 rhi::ResourceHandle GPUDrivenDrawPipeline::CreateEditorArrayLayerView(rhi::ResourceHandle array, u32 layer) {
@@ -680,6 +711,9 @@ bool GPUDrivenDrawPipeline::EditorBlitToLayer(rhi::ResourceHandle src, rhi::Rend
         float v[4] = { uv_scale_x, uv_scale_y, 0.f, 0.f };
         std::memcpy(mapped, v, sizeof(v));
         device_->UnmapBuffer(scaleCB);
+    } else {
+        device_->DestroyBuffer(scaleCB);
+        return false;
     }
 
     // 描述符集
@@ -691,7 +725,7 @@ bool GPUDrivenDrawPipeline::EditorBlitToLayer(rhi::ResourceHandle src, rhi::Rend
     writes[0].dstSet = ds; writes[0].dstBinding = 0; writes[0].descriptorCount = 1;
     writes[0].descriptorType = rhi::DescriptorType::SampledImage; writes[0].imageInfo = &imgInfo;
     rhi::DescriptorImageInfo sampInfo{ editor_copy_sampler_, src, rhi::ResourceState::ShaderResource };
-    writes[1].dstSet = ds; writes[1].dstBinding = 0; writes[1].descriptorCount = 1;
+    writes[1].dstSet = ds; writes[1].dstBinding = device_->GetPlatform() == rhi::RHIPlatform::Vulkan ? 1u : 0u; writes[1].descriptorCount = 1;
     writes[1].descriptorType = rhi::DescriptorType::Sampler; writes[1].imageInfo = &sampInfo;
     writes[2].dstSet = ds; writes[2].dstBinding = 2; writes[2].descriptorCount = 1;
     writes[2].descriptorType = rhi::DescriptorType::UniformBuffer; writes[2].bufferInfo = &cbInfo;
@@ -741,9 +775,17 @@ bool GPUDrivenDrawPipeline::EditorBlitToLayer(rhi::ResourceHandle src, rhi::Rend
 
 u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex,
                                                   rhi::ResourceHandle normal_tex,
-                                                  rhi::ResourceHandle orm_tex) {
+                                                  rhi::ResourceHandle orm_tex,
+                                                  std::shared_ptr<const WorldSurfaceMaterial> surface) {
     if (!device_) return 0;
 
+    if (surface && albedo_tex == rhi::handles::INVALID_RESOURCE &&
+        normal_tex == rhi::handles::INVALID_RESOURCE && orm_tex == rhi::handles::INVALID_RESOURCE) {
+        for (u32 i = 1; i < editor_surfaces_.size(); ++i)
+            if (editor_surfaces_[i] == surface && editor_material_words_[12*i] == u32_invalid_id)
+                return i;
+        return AppendEditorMaterial(u32_invalid_id, u32_invalid_id, u32_invalid_id, std::move(surface));
+    }
     constexpr u32 kCanvas = 1024;
     constexpr u32 kLayers = 16;
     if (editor_array_layers_ == 0) {
@@ -759,7 +801,13 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
         editor_albedo_array_ = device_->CreateTexture(arr);
         editor_normal_array_ = device_->CreateTexture(arr);
         editor_orm_array_ = device_->CreateTexture(arr);
-        if (editor_albedo_array_ == rhi::handles::INVALID_RESOURCE) return 0;
+        if (editor_albedo_array_ == rhi::handles::INVALID_RESOURCE ||
+            editor_normal_array_ == rhi::handles::INVALID_RESOURCE || editor_orm_array_ == rhi::handles::INVALID_RESOURCE) {
+            for (auto texture : {editor_albedo_array_, editor_normal_array_, editor_orm_array_})
+                if (texture != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(texture);
+            editor_albedo_array_ = editor_normal_array_ = editor_orm_array_ = rhi::handles::INVALID_RESOURCE;
+            return 0;
+        }
         editor_array_layers_ = kLayers;
         // 释放 1×1 占位数组（成员已被编辑器数组接管）
         if (albedo_texture_array_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(albedo_texture_array_);
@@ -774,7 +822,7 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
         orm_texture_array_ = editor_orm_array_;
     }
 
-    const u32 layer = editor_material_count_;
+    const u32 layer = editor_next_texture_layer_;
     if (layer >= editor_array_layers_) {
         PRIMAL_LOG_STREAM(Error, "Render")
             << "[GPUDrivenDrawPipeline] editor material slots exhausted (" << layer << ")" << std::endl;
@@ -783,47 +831,40 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
 
     if (!EnsureEditorCopyPipeline()) return 0;
 
-    // 层视图 + 渲染通道（每次注册各建一份，层数 ≤16）
-    rhi::ResourceHandle albedoLayerView = CreateEditorArrayLayerView(editor_albedo_array_, layer);
-    if (albedoLayerView == rhi::handles::INVALID_RESOURCE) return 0;
+    auto copyLayer = [&](rhi::ResourceHandle source, rhi::ResourceHandle array) {
+        if (source == rhi::handles::INVALID_RESOURCE) return true;
+        rhi::ResourceHandle layerView = CreateEditorArrayLayerView(array, layer);
+        if (layerView == rhi::handles::INVALID_RESOURCE) return false;
 
-    rhi::RenderPassDesc passDesc{};
-    rhi::RenderPassDesc::Attachment colorAtt{};
-    colorAtt.texture = albedoLayerView;
-    colorAtt.format = rhi::DataFormat::RGBA8_UNorm;
-    colorAtt.loadOp = rhi::LoadAction::Clear;
-    colorAtt.storeOp = rhi::StoreAction::Store;
-    colorAtt.clearValue.color = math::v4{0.0f, 0.0f, 0.0f, 1.0f};
-    passDesc.colorAttachments.push_back(colorAtt);
-    passDesc.viewport.size.x = kCanvas;
-    passDesc.viewport.size.y = kCanvas;
-    passDesc.scissor.extent.x = kCanvas;
-    passDesc.scissor.extent.y = kCanvas;
-    rhi::RenderPassHandle copyPass = device_->CreateRenderPass(passDesc);
-    if (copyPass == rhi::handles::INVALID_RENDER_PASS) {
-        device_->DestroyTexture(albedoLayerView);
-        return 0;
-    }
+        rhi::RenderPassDesc passDesc{};
+        rhi::RenderPassDesc::Attachment colorAtt{};
+        colorAtt.texture = layerView;
+        colorAtt.format = rhi::DataFormat::RGBA8_UNorm;
+        colorAtt.loadOp = rhi::LoadAction::Clear;
+        colorAtt.storeOp = rhi::StoreAction::Store;
+        colorAtt.clearValue.color = math::v4{0.0f, 0.0f, 0.0f, 1.0f};
+        passDesc.colorAttachments.push_back(colorAtt);
+        passDesc.viewport.size.x = kCanvas;
+        passDesc.viewport.size.y = kCanvas;
+        passDesc.scissor.extent.x = kCanvas;
+        passDesc.scissor.extent.y = kCanvas;
+        rhi::RenderPassHandle copyPass = device_->CreateRenderPass(passDesc);
+        if (copyPass == rhi::handles::INVALID_RENDER_PASS) {
+            device_->DestroyTexture(layerView);
+            return false;
+        }
 
-    // uv_scale = 源尺寸 / 画布尺寸（≤1；源小于画布时只占用左上区域，
-    // 实体 uv 0..1 映射到该区域）
-    u32 sw = 0, sh = 0;
-    device_->GetTextureSize(albedo_tex, sw, sh);
-    if (sw == 0 || sh == 0) { sw = kCanvas; sh = kCanvas; }
-    const float sx = std::min(1.0f, float(sw) / kCanvas);
-    const float sy = std::min(1.0f, float(sh) / kCanvas);
-
-    // 源纹理始终拉伸铺满整层（uv_scale=1）：层 = 该实体自己的纹理。
-    // 之前用 src/canvas 缩放会让小纹理（如 1×1 白色回退）只占一层的一角，
-    // 其余为 clear 黑色 → 对应实体在 albedo 里变黑。
-    const bool copied = EditorBlitToLayer(albedo_tex, copyPass, 1.0f, 1.0f, albedoLayerView);
-    // Only the array is sampled afterwards. Retire the one-shot pass and its
-    // attachment view, in order, once submitted commands have finished.
-    device_->DestroyRenderPass(copyPass);
-    device_->GetGarbageCollector().DeferredDestroy([device = device_, albedoLayerView]() {
-        device->DestroyTexture(albedoLayerView);
-    });
-    if (!copied) return 0;
+        const bool copied = EditorBlitToLayer(source, copyPass, 1.0f, 1.0f, layerView);
+        // Only the array is sampled afterwards. Retire the one-shot pass and its
+        // attachment view, in order, once submitted commands have finished.
+        device_->DestroyRenderPass(copyPass);
+        device_->GetGarbageCollector().DeferredDestroy([device = device_, layerView]() {
+            device->DestroyTexture(layerView);
+        });
+        return copied;
+    };
+    if (!copyLayer(albedo_tex, editor_albedo_array_) || !copyLayer(normal_tex, editor_normal_array_) ||
+        !copyLayer(orm_tex, editor_orm_array_)) return 0;
 
     // [PassDebugView 排查] 回读 albedo 层 4×4 像素验证拷贝落地；写 /tmp 文件
     //（open 启动的 .app stderr 不落盘，CLI 日志环被刷屏）。
@@ -834,6 +875,8 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
     // InvalidCommandBuffer-VkFramebuffer destroyed 实锤）。默认关闭，
     // 仅 PRIMAL_NANITE_DIAG=1 时启用。
     if (const char* diag=std::getenv("PRIMAL_NANITE_DIAG"); diag && diag[0]=='1') {
+        u32 sw{}, sh{};
+        device_->GetTextureSize(albedo_tex, sw, sh);
         rhi::BufferDesc rbDesc{};
         rbDesc.size = 4 * 4 * 4;
         rbDesc.bindFlags = (u32)(rhi::BufferUsageFlags::TransferDst);
@@ -871,44 +914,60 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
         }
     }
 
-    // 追加 MaterialData 记录（12 words，见 GPUDrivenDraw.metal）。
-    // normal/orm 未提供时 idx=0xFFFFFFFF → PS 回退顶点法线/标量。
-    u32 oneBits = 0;
-    { const f32 one = 1.0f; std::memcpy(&oneBits, &one, sizeof(oneBits)); }
-    const u32 nIdx = (normal_tex != rhi::handles::INVALID_RESOURCE) ? layer : 0xFFFFFFFFu;
-    const u32 oIdx = (orm_tex != rhi::handles::INVALID_RESOURCE) ? layer : 0xFFFFFFFFu;
+    const u32 id = AppendEditorMaterial(albedo_tex == rhi::handles::INVALID_RESOURCE ? u32_invalid_id : layer,
+                                  normal_tex == rhi::handles::INVALID_RESOURCE ? u32_invalid_id : layer,
+                                  orm_tex == rhi::handles::INVALID_RESOURCE ? u32_invalid_id : layer, std::move(surface));
+    if (id != 0) ++editor_next_texture_layer_;
+    return id;
+}
+
+u32 GPUDrivenDrawPipeline::AppendEditorMaterial(u32 albedo, u32 normal, u32 orm,
+                                                std::shared_ptr<const WorldSurfaceMaterial> surface) {
+    constexpr u32 oneBits = std::bit_cast<u32>(1.f);
     const u32 words[12] = {
-        layer, nIdx, oIdx,
+        albedo, normal, orm,
         oneBits, oneBits, oneBits,          // albedo_tint = (1,1,1)
         0u, oneBits, oneBits,               // metallic=0, roughness=1, normal_scale=1
         oneBits, oneBits, 0u,               // uv_scale=(1,1), flags=0
     };
-    for (u32 w : words) editor_material_words_.push_back(w);
-    ++editor_material_count_;
+    auto packed = editor_material_words_;
+    packed.insert(packed.end(), std::begin(words), std::end(words));
+    auto sources = editor_surfaces_;
+    sources.push_back(std::move(surface));
+    const bool hasSurface = std::any_of(sources.begin(),sources.end(),[](const auto& m){ return bool(m); });
+    if (hasSurface && !AppendWorldSurfaceMaterials(sources, packed)) {
+        PRIMAL_LOG_STREAM(Error,"Render") << "Editor material table exceeds the storage buffer limit";
+        return 0;
+    }
 
-    // 重建材质数据缓冲（含记录 0 默认白模 + 全部已注册记录）
-    if (global_material_data_buffer_ != rhi::handles::INVALID_RESOURCE) {
+    rhi::BufferDesc desc{};
+    desc.size = packed.size() * sizeof(u32);
+    desc.type = rhi::BufferType::Structured;
+    desc.bindFlags = u32(rhi::BufferUsageFlags::Storage);
+    desc.memoryUsage = device_->GetPlatform() == rhi::RHIPlatform::Metal
+                         ? rhi::GPUMemoryUsage::Unknown : rhi::GPUMemoryUsage::Dynamic;
+    desc.name = "GPUDrivenDrawPipeline_editor_material_data";
+    const auto replacement = device_->CreateBuffer(desc);
+    if (replacement == rhi::handles::INVALID_RESOURCE) return 0;
+    auto* mapped = device_->MapBuffer(replacement);
+    if (!mapped) { device_->DestroyBuffer(replacement); return 0; }
+    std::memcpy(mapped, packed.data(), desc.size);
+    device_->UnmapBuffer(replacement);
+    if (owns_material_data_buffer_ && global_material_data_buffer_ != rhi::handles::INVALID_RESOURCE)
         device_->DestroyBuffer(global_material_data_buffer_);
-        global_material_data_buffer_ = rhi::handles::INVALID_RESOURCE;
-    }
-    rhi::BufferDesc matDesc{};
-    matDesc.size = (u64)editor_material_words_.size() * sizeof(u32);
-    matDesc.type = rhi::BufferType::Structured;
-    matDesc.bindFlags = (u32)(rhi::BufferUsageFlags::Storage);
-    // Metal 上 Static→Private 不可 MapBuffer 写入（同上）
-    matDesc.memoryUsage = device_->GetPlatform() == rhi::RHIPlatform::Metal
-                              ? rhi::GPUMemoryUsage::Unknown
-                              : rhi::GPUMemoryUsage::Dynamic;
-    matDesc.name = "GPUDrivenDrawPipeline_editor_material_data";
-    global_material_data_buffer_ = device_->CreateBuffer(matDesc);
-    if (global_material_data_buffer_ == rhi::handles::INVALID_RESOURCE) return 0;
+    editor_material_buffer_ = global_material_data_buffer_ = replacement;
     owns_material_data_buffer_ = true;
-    if (auto* mapped = device_->MapBuffer(global_material_data_buffer_)) {
-        std::memcpy(mapped, editor_material_words_.data(), editor_material_words_.size() * sizeof(u32));
-        device_->UnmapBuffer(global_material_data_buffer_);
+    editor_material_words_.insert(editor_material_words_.end(),std::begin(words),std::end(words));
+    editor_surfaces_ = std::move(sources);
+    const u32 id = editor_material_count_++;
+    if (hasSurface) {
+        const bool mask = std::any_of(editor_surfaces_.begin(), editor_surfaces_.end(),
+                                      [](const auto& m){ return m && m->values.masked; });
+        RegisterWorldSurfaceTable(replacement,mask,desc.size);
+        SetMaterialDataBuffer(replacement);
     }
 
-    return layer;
+    return id;
 }
 
 bool GPUDrivenDrawPipeline::EnsureWorldSurfaceRaster() {

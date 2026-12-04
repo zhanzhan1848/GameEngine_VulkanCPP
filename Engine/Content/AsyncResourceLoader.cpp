@@ -1,5 +1,8 @@
 #include "AsyncResourceLoader.h"
 #include "CookedMeshAdapter.h"
+#include "Graphics/Scene/WorldSurfaceMaterial.h"
+#include "Utilities/Hash.h"
+#include <filesystem>
 #include "ContentToEngine.h"
 #include "../JobSystem/JobSystem.h"
 
@@ -244,6 +247,62 @@ jobsystem::JobHandle AsyncResourceLoader::LoadTexturesAsync(
     return handle;
 }
 
+static bool decode_model_surface(const std::filesystem::path& directory,
+                                 const std::vector<CookedSurfaceEntry>& entries,
+                                 WorldSurfaceTable& materials)
+{
+    // The editor's cooked mirror retains the source folder below platform/configuration.
+    // Direct project runs can resolve original image URIs until a portable export relocates them.
+    std::filesystem::path sourceDirectory;
+    for (auto folder = directory; !folder.empty() && folder != folder.root_path(); folder = folder.parent_path()) {
+        if (folder.filename() != "Cooked" || folder.parent_path().filename() != ".Primal") continue;
+        auto relative = directory.lexically_relative(folder);
+        auto it = relative.begin();
+        if (it == relative.end() || ++it == relative.end()) break;
+        sourceDirectory = folder.parent_path().parent_path();
+        for (++it; it != relative.end(); ++it) sourceDirectory /= *it;
+        break;
+    }
+    auto readImage = [&](const std::string& name, graphics::WorldSurfaceImage& image) {
+        if (name.empty()) return true;
+        auto candidate = directory / std::filesystem::u8path(name);
+        std::error_code ec;
+        if (!sourceDirectory.empty() && !std::filesystem::is_regular_file(candidate,ec))
+            candidate = sourceDirectory / std::filesystem::u8path(name);
+        const auto file = candidate.string();
+        int w{}, h{}, channels{};
+        if (!stbi_info(file.c_str(), &w, &h, &channels) || w <= 0 || h <= 0 ||
+            uint64_t(w)*h > (128u << 20)/4) return false;
+        auto* pixels = stbi_load(file.c_str(), &w, &h, &channels, 4);
+        if (!pixels) return false;
+        image.Set(pixels, u32(w), u32(h));
+        stbi_image_free(pixels);
+        return true;
+    };
+    for (u32 i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        if (entry.surface.IsDefault()) continue;
+        auto material = std::make_shared<graphics::WorldSurfaceMaterial>();
+        material->values = entry.surface;
+        if (!readImage(entry.surface.emission_texture, material->emission) ||
+            (entry.surface.masked && !readImage(entry.albedo_path, material->opacity))) {
+            PRIMAL_LOG_STREAM(Error,"Asset") << "Required surface image missing for " << entry.name;
+            return false;
+        }
+        if (!materials.emplace(i, material).second) {
+            PRIMAL_LOG_STREAM(Error, "Asset") << "Ambiguous cooked material index " << i;
+            return false;
+        }
+        u32 hash{};
+        utl::MurmurHash3_x86_32(entry.name.data(), int(entry.name.size()), 123, &hash);
+        if (!materials.emplace(hash, material).second && hash != i) {
+            PRIMAL_LOG_STREAM(Error,"Asset") << "Ambiguous cooked material key for " << entry.name;
+            return false;
+        }
+    }
+    return true;
+}
+
 jobsystem::JobHandle AsyncResourceLoader::LoadMeshAsync(
     const std::string& path,
     MeshCompleteCallback complete_callback)
@@ -291,9 +350,14 @@ jobsystem::JobHandle AsyncResourceLoader::LoadMeshAsync(
         std::vector<u8> geometry_blob;
         std::string parse_error;
         id::id_type mesh_id = id::invalid_id;
-        if (normalize_cooked_mesh_scene(buffer.data(), buffer.size(), geometry_blob, &parse_error))
+        std::vector<CookedSurfaceEntry> surfaces;
+        if (normalize_cooked_mesh_scene(buffer.data(), buffer.size(), geometry_blob, &parse_error, &surfaces))
         {
-            mesh_id = create_resource(geometry_blob.data(), asset_type::mesh);
+            WorldSurfaceTable materials;
+            if (decode_model_surface(std::filesystem::path(path).parent_path(), surfaces, materials)) {
+                mesh_id = create_resource(geometry_blob.data(), asset_type::mesh);
+                if (mesh_id != id::invalid_id && !materials.empty()) attach_mesh_surfaces(mesh_id, materials);
+            }
         }
         else
         {

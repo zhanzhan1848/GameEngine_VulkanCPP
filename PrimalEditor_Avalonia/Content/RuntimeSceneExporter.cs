@@ -345,6 +345,11 @@ public static class RuntimeSceneExporter
                 $"[Run] cooked mesh not found for entity '{entity.Name}' (source={info.FullPath}) skipped");
             return;
         }
+        if (ctx.Portable && !ctx.CopiedFiles.ContainsKey(cooked))
+        {
+            var packed = CookedSurfacePackage.Package(cooked, info.FullPath, ctx.AssetsDir!);
+            if (packed != null) ctx.CopiedFiles[cooked] = packed;
+        }
         sb.AppendLine($"mesh \"{ToPackagePath(ctx, cooked, entity.Name)}\"");
     }
 

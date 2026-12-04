@@ -133,6 +133,9 @@ freshness_candidates_for_spv() {
         */CardCapture_surface.frag.spv)
             printf '%s\n' "$DEST_DIR/Nanite/CardCapture.frag"
             ;;
+        Nanite/EditorTextureCopy.spv)
+            printf '%s\n' "$DEST_DIR/Nanite/EditorTextureCopy.wgsl"
+            ;;
         Nanite/GPUDrivenDraw.spv)
             printf '%s\n' "$DEST_DIR/Nanite/GPUDrivenDraw.wgsl"
             ;;
@@ -414,6 +417,7 @@ fi
 NANITE_SHADERS=(
     HZBCopy                      # HZB base mip copy (compute, depth-tex read)
     HZBMip                       # HZB mip reduction (compute, color-tex read)
+    EditorTextureCopy            # Player material atlas layer copy (vertex and fragment)
     ShadowBlit                   # D32 → R32 depth blit (compute, depth-tex read)
     GlobalSDFVoxelization        # T4.4.2: SDF voxelization (3D storage image write)
     ShadowDepth                  # T4.4.3: shadow depth vertex shader (vertex pulling)
@@ -427,7 +431,7 @@ echo "==> Nanite WGSL (naga) ===="
 mkdir -p "$DEST_DIR/Nanite"
 for s in "${NANITE_SHADERS[@]}"; do
     src="$ENGINE_DAWN_DIR/Nanite/$s.wgsl"
-    if [ "$s" = GPUDrivenDraw ]; then src="$DEST_DIR/Nanite/$s.wgsl"; fi
+    if [ "$s" = GPUDrivenDraw ] || [ "$s" = EditorTextureCopy ]; then src="$DEST_DIR/Nanite/$s.wgsl"; fi
     if [ ! -f "$src" ]; then
         echo "MISS  Nanite/$s.wgsl (skipped)"
         continue

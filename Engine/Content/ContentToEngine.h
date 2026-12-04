@@ -1,5 +1,7 @@
 #pragma once
 #include "CommonHeaders.h"
+#include <unordered_map>
+namespace primal::graphics { struct WorldSurfaceMaterial; }
 #include "Graphics/RHI/Core/RHITypes.h"
 #include "Graphics/RHI/Core/RHIMeshAsset.h"
 
@@ -94,6 +96,9 @@ namespace primal::content
 
     // Extract the internal rhi_mesh_assets ID from a geometry_hierarchies ID
     id::id_type get_rhi_mesh_id(id::id_type geometry_id);
+    using WorldSurfaceTable = std::unordered_map<u32, std::shared_ptr<const graphics::WorldSurfaceMaterial>>;
+    void attach_mesh_surfaces(id::id_type geometry_id, const WorldSurfaceTable& materials);
+    std::shared_ptr<const graphics::WorldSurfaceMaterial> get_mesh_surface(id::id_type geometry_id);
 
     // Insert a pre-encoded fake_pointer (single_mesh_marker | submesh_view_id
     // in the high bits) into geometry_hierarchies and return the new

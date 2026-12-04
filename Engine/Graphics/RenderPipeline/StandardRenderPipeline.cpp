@@ -3923,9 +3923,15 @@ id::id_type StandardRenderPipeline::RegisterMeshEntity(id::id_type geometry_cont
     if (slot != (u32)-1) {
         rhi::ResourceHandle ah, nh, oh;
         forward_renderer_->GetMeshTextureHandles(slot, ah, nh, oh);
-        if (texture_count && ah != rhi::handles::INVALID_RESOURCE) {
+        auto surface = product_world_gi_ ? content::get_mesh_surface(geometry_content_id) : nullptr;
+        if (product_world_gi_) {
+            if (albedo_id == id::invalid_id) ah = rhi::handles::INVALID_RESOURCE;
+            if (normal_id == id::invalid_id) nh = rhi::handles::INVALID_RESOURCE;
+            if (orm_id == id::invalid_id) oh = rhi::handles::INVALID_RESOURCE;
+        }
+        if (texture_count || surface) {
             gpu_material_id = nanite::GPUDrivenDrawPipeline::Get()
-                                  .RegisterEditorMaterial(ah, nh, oh);
+                                  .RegisterEditorMaterial(ah, nh, oh, std::move(surface));
         }
         if (auto* mi = forward_renderer_->GetMeshInfoMutable(slot)) {
             mi->gpuMaterialId = gpu_material_id;
@@ -3957,8 +3963,15 @@ bool StandardRenderPipeline::UpdateMeshEntityTextures(id::id_type eid, const id:
     mat.set_orm_texture(textureIds[2]);
     rhi::ResourceHandle albedo, normal, orm;
     forward_renderer_->GetMeshTextureHandles(slot, albedo, normal, orm);
-    forward_renderer_->GetMeshInfoMutable(slot)->gpuMaterialId =
-        nanite::GPUDrivenDrawPipeline::Get().RegisterEditorMaterial(albedo, normal, orm);
+    auto* info = forward_renderer_->GetMeshInfoMutable(slot);
+    auto surface = product_world_gi_ ? content::get_mesh_surface(info->meshEntityId) : nullptr;
+    if (product_world_gi_) {
+        if (textureIds[0] == id::invalid_id) albedo = rhi::handles::INVALID_RESOURCE;
+        if (textureIds[1] == id::invalid_id) normal = rhi::handles::INVALID_RESOURCE;
+        if (textureIds[2] == id::invalid_id) orm = rhi::handles::INVALID_RESOURCE;
+    }
+    info->gpuMaterialId = nanite::GPUDrivenDrawPipeline::Get().RegisterEditorMaterial(
+        albedo, normal, orm, std::move(surface));
     // The proxy count stays constant when refining an existing material.
     if (scene_snapshot_) scene_snapshot_->MarkFullRebuild();
     return true;
@@ -4322,11 +4335,13 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                              (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
                               device_->GetPlatform() == rhi::RHIPlatform::D3D12) &&
                              [](const char* e) { return !(e && e[0] == '0'); }(std::getenv("PRIMAL_GBUFFER_RG"));
-    RGResourceHandle gbufferDepthRG{}, gbufferAlbedoRG{}, gbufferNormalRG{}, gbufferOrmRG{};
+    RGResourceHandle gbufferDepthRG{}, gbufferAlbedoRG{}, gbufferNormalRG{}, gbufferOrmRG{}, surfaceEmissionRG{};
     if (gbufferInRG) {
         gbufferDepthRG = graph.ImportResource("GBufferDepth", gpuDraw.GetGBufferDepthSampleable());
         gbufferAlbedoRG = graph.ImportResource("GBufferAlbedo", gpuDraw.GetGBufferAlbedo());
         gbufferNormalRG = graph.ImportResource("GBufferNormal", gpuDraw.GetGBufferNormal());
+        if (gpuDraw.GetSurfaceEmission() != handles::INVALID_RESOURCE)
+            surfaceEmissionRG = graph.ImportResource("WorldSurfaceEmission", gpuDraw.GetSurfaceEmission());
         gbufferOrmRG = graph.ImportResource("GBufferORM", gpuDraw.GetGBufferORM());
     }
 
@@ -4418,9 +4433,13 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             [&](NanitePassData& data, RenderGraphBuilder& builder) {
                 builder.SideEffect();
                 if (gbufferDepthRG.IsValid()) builder.Write(gbufferDepthRG, ResourceState::ShaderResource);
-                if (gbufferAlbedoRG.IsValid()) builder.Write(gbufferAlbedoRG, ResourceState::ShaderResource);
-                if (gbufferNormalRG.IsValid()) builder.Write(gbufferNormalRG, ResourceState::ShaderResource);
-                if (gbufferOrmRG.IsValid()) builder.Write(gbufferOrmRG,ResourceState::ShaderResource);
+                // Vulkan retains COLOR_ATTACHMENT_OPTIMAL after the Nanite raster.
+                const auto colorState = device_->GetPlatform() == rhi::RHIPlatform::Vulkan
+                    ? ResourceState::RenderTarget : ResourceState::ShaderResource;
+                if (gbufferAlbedoRG.IsValid()) builder.Write(gbufferAlbedoRG, colorState);
+                if (gbufferNormalRG.IsValid()) builder.Write(gbufferNormalRG, colorState);
+                if (gbufferOrmRG.IsValid()) builder.Write(gbufferOrmRG, colorState);
+                if (surfaceEmissionRG.IsValid()) builder.Write(surfaceEmissionRG, colorState);
                 data.culling_pipeline = culling_pipeline_;
                 data.streaming_manager = streaming_manager_;
                 data.scene_snapshot = scene_snapshot_.get();
@@ -4625,7 +4644,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         // different RG identities.  No dependency chain with NaniteSceneRender.
         auto gbufferAlbedoDL = gbufferInRG ? gbufferAlbedoRG : graph.ImportResource("GBufferAlbedo_DL", gpuDraw.GetGBufferAlbedo());
         auto gbufferNormalDL = gbufferInRG ? gbufferNormalRG : graph.ImportResource("GBufferNormal_DL", gpuDraw.GetGBufferNormal());
-        auto gbufferORMDL = graph.ImportResource("GBufferORM_DL", gpuDraw.GetGBufferORM());
+        auto gbufferORMDL = gbufferInRG ? gbufferOrmRG : graph.ImportResource("GBufferORM_DL", gpuDraw.GetGBufferORM());
         auto gbufferDepthDL = gbufferInRG ? gbufferDepthRG : graph.ImportResource("GBufferDepth_DL", gpuDraw.GetGBufferDepthSampleable());
 
         DeferredLightingInputs deferredIn;
