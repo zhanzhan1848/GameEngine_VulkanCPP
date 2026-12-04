@@ -3524,8 +3524,16 @@ void TestVulkanSponzaRenderGraph::Run() {
     }
     if (const char* step = std::getenv("PRIMAL_TEST_STEP_FRAME")) {
         const char* restore = std::getenv("PRIMAL_TEST_STEP_RETURN_FRAME");
-        const bool stepping = comparisonFrame == std::strtoul(step, nullptr, 10);
-        const bool restoring = restore && comparisonFrame == std::strtoul(restore, nullptr, 10);
+        const u32 first = static_cast<u32>(std::strtoul(step, nullptr, 10));
+        const u32 restored = restore ? static_cast<u32>(std::strtoul(restore, nullptr, 10)) : 0u;
+        const char* periodText = std::getenv("PRIMAL_TEST_STEP_PERIOD");
+        const u32 period = periodText ? static_cast<u32>(std::strtoul(periodText, nullptr, 10)) : 0u;
+        const auto eventDue = [&](u32 firstFrame) {
+            return firstFrame && comparisonFrame >= firstFrame &&
+                   (period ? (comparisonFrame-firstFrame) % period == 0u : comparisonFrame == firstFrame);
+        };
+        const bool stepping = eventDue(first);
+        const bool restoring = eventDue(restored);
         if (stepping || restoring) {
             if (!std::getenv("PRIMAL_TEST_LIGHT_FILE")) std::exit(2);
             const u64 previousRevision = activeScene.GeometryRevision();

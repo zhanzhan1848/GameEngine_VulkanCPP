@@ -92,6 +92,11 @@ def main():
     parser.add_argument("--shadow-reuse", choices=["on","off"])
     parser.add_argument("--shadow-pages", type=int, choices=range(17), default=0)
     parser.add_argument("--scene", type=Path, help="two_room.py output; omit to render full Sponza and its sun")
+    caster_motion = parser.add_mutually_exclusive_group()
+    caster_motion.add_argument("--shadow-motion-door", type=float, metavar="METRES",
+                               help="alternate the fixture door's Y translation and rest pose each frame")
+    caster_motion.add_argument("--shadow-motion-lights", type=Path, metavar="FILE",
+                               help="alternate the specified and initial complete light lists each frame")
     parser.add_argument("--camera", help="x,y,z,pitch,yaw (degrees); defaults to saved Sponza or two-room pose")
     parser.add_argument("--lights", type=Path, help="world-lights-v1 file (two-room defaults to its authored spot)")
     parser.add_argument("--profile", choices=["frame","passes"], default="frame")
@@ -117,6 +122,16 @@ def main():
                       PRIMAL_DIRECT_LIGHT="0,0,0", PRIMAL_DDGI_LIGHT="0,0,0", PRIMAL_GI_SKY_INTENSITY="0")
     if args.lights:
         config["PRIMAL_TEST_LIGHT_FILE"] = str(args.lights.resolve())
+    if args.shadow_motion_lights is not None or args.shadow_motion_door is not None:
+        if not args.scene:
+            parser.error("shadow motion needs the cooked two-room fixture")
+        config.update(PRIMAL_TEST_STEP_FRAME="2", PRIMAL_TEST_STEP_RETURN_FRAME="3", PRIMAL_TEST_STEP_PERIOD="2")
+        if args.shadow_motion_lights is not None:
+            config["PRIMAL_TEST_STEP_LIGHT_FILE"] = str(args.shadow_motion_lights.resolve(strict=True))
+        else:
+            if not math.isfinite(args.shadow_motion_door) or args.shadow_motion_door == 0:
+                parser.error("door movement must be a nonzero finite distance")
+            config["PRIMAL_TEST_STEP_DOOR_Y"] = str(args.shadow_motion_door)
     if args.camera:
         config["SPGI_CAM"] = args.camera
     workdir = args.shader_root.resolve() if args.shader_root else ROOT
@@ -190,6 +205,13 @@ def main():
         raise ValueError("invalid resolution, render or session completion")
     lines = log.splitlines()
     metrics = read_measurements(lines,args.frames,required,all_passes=args.profile=="passes")
+    if args.shadow_motion_lights is not None or args.shadow_motion_door is not None:
+        motion = re.findall(r"\[WorldLightFixture\] step frame=(\d+) restore=(true|false) geometry_before=(\d+) geometry_after=(\d+)", log)
+        observed = {int(frame): (restored == "true", before != after) for frame, restored, before, after in motion}
+        for ordinal in range(2, args.frames+1):
+            if observed.get(ordinal) != (ordinal % 2 == 1, args.shadow_motion_door is not None):
+                raise ValueError(f"missing or incorrect shadow movement at ordinal {ordinal}")
+        metrics["moving_shadow_frames"] = args.frames - 1
     if args.moving_camera:
         for marker in ("frame=120 phase=1","frame=240 phase=2","frame=300 phase=3","frame=360 phase=4"):
             if args.frames>int(marker.split(" ")[0][6:]) and "[CamScript] "+marker not in log:

@@ -101,6 +101,7 @@ if(ENABLE_VULKAN AND NOT CMAKE_CROSSCOMPILING)
                 "${vk_shader_dir}/Nanite/CardCapture.frag" "${vk_shader_dir}/Nanite/WorldSurfaceMaterial.glsl"
                 "${vk_shader_dir}/Forward/DeferredLighting.frag" "${vk_shader_dir}/Lumen/SurfaceCacheLightEval.comp"
                 "${vk_shader_dir}/Lumen/WorldBounceReference.comp"
+                "${vk_shader_dir}/Lumen/WorldBounceReconstruct.comp"
                 ${world_shader_includes}
         VERBATIM)
     set(player_shader_dir "$<TARGET_FILE_DIR:PrimalPlayer>/Engine/Graphics/Vulkan/shaders")
