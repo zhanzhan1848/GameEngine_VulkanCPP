@@ -3942,6 +3942,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 add_test(NAME UnitTriangleNormal COMMAND UnitTriangleNormal)
 
+add_executable(UnitWorldSunBounds Graphics/TestWorldSunBounds.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/Graphics/Scene/WorldSunBounds.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/Graphics/Utilities/GeometryFirstHit.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/Graphics/Utilities/BVH.cpp)
+target_include_directories(UnitWorldSunBounds PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+add_test(NAME UnitWorldSunBounds COMMAND UnitWorldSunBounds)
+
 add_executable(UnitGeometryFirstHit Graphics/TestGeometryFirstHit.cpp
     ${CMAKE_SOURCE_DIR}/Engine/Graphics/Utilities/GeometryFirstHit.cpp
     ${CMAKE_SOURCE_DIR}/Engine/Graphics/Utilities/GeometryBVHStore.cpp

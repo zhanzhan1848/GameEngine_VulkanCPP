@@ -1,0 +1,242 @@
+#include "WorldSunBounds.h"
+#include "Graphics/Utilities/GeometryFirstHit.h"
+#include "Graphics/RHI/Core/RHIMath.h"
+#include <algorithm>
+#include <cmath>
+#include <bit>
+#include <limits>
+
+namespace primal::graphics {
+namespace {
+using Point = std::array<double,3>;
+constexpr int side = 256;
+constexpr float emptyDepth = -1e25f;
+constexpr size_t tableBudget = 64u << 20;
+
+bool finite(double value) {
+    // Like GeometryFirstHit, preserve the IEEE-bit test under -ffast-math.
+    volatile u64 bits=std::bit_cast<u64>(value);
+    return (bits & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
+}
+bool finite(float value) {
+    volatile u32 bits=std::bit_cast<u32>(value);
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+double dot(const Point& a, const Point& b) {
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+Point cross(const Point& a, const Point& b) {
+    return {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
+}
+Point normalized(Point p) {
+    const double inv = 1 / std::sqrt(dot(p,p));
+    for (auto& x:p) x = float(x*inv); // The shader must use these same axes.
+    return p;
+}
+
+struct Grid {
+    Point axes[3], origin;
+    double low[2]{}, step[2]{}, epsilon{};
+    WorldSunBounds data;
+    struct ProjectedTriangle { std::array<float,4> origin,edge1,edge2; u32 instance,triangle; };
+    std::vector<ProjectedTriangle> projected;
+    std::vector<std::vector<u32>> candidates{side*side};
+    size_t references{};
+    size_t indexCapacity{};
+    size_t remainingVisits = 16u * 1024u * 1024u;
+    // Charge the replacement allocation before reserve(), while the old
+    // allocation is still live. Shared BLAS instances can expand to many more
+    // projected triangles than the original scene contains.
+    bool canGrowTables(size_t extraBytes) const {
+        const size_t allocated = data.capacity() * sizeof(WorldSunBounds::value_type)
+            + candidates.capacity() * sizeof(std::vector<u32>) + projected.capacity() * sizeof(ProjectedTriangle)
+            + indexCapacity * sizeof(u32);
+        return allocated <= tableBudget && extraBytes <= tableBudget - allocated;
+    }
+    Point project(Point world) const {
+        for (int k=0;k<3;++k) world[k]-=origin[k];
+        return {(dot(axes[0],world)-low[0])/step[0],
+                (dot(axes[1],world)-low[1])/step[1],dot(axes[2],world)};
+    }
+    bool triangle(Point a,Point b,Point c,u32 instanceIndex,u32 triangleIndex) {
+        for (int k=0;k<3;++k) if (!finite(a[k]) || !finite(b[k]) || !finite(c[k])) return false;
+        double ax=b[0]-a[0], ay=b[1]-a[1], bx=c[0]-a[0], by=c[1]-a[1];
+        double det=ax*by-ay*bx;
+        if (det<0) {std::swap(b,c);std::swap(ax,bx);std::swap(ay,by);det=-det;}
+        const double gx = det>1e-12 ? ((b[2]-a[2])*by-(c[2]-a[2])*ay)/det : 0;
+        const double gy = det>1e-12 ? (ax*(c[2]-a[2])-bx*(b[2]-a[2]))/det : 0;
+        const double highZ=std::max({a[2],b[2],c[2]});
+        const double uvError=epsilon/std::min(step[0],step[1]);
+        const double planeError=epsilon+uvError*(std::abs(gx)+std::abs(gy));
+        const auto cellRange=[](double lo,double hi,int& begin,int& end) {
+            if (!finite(lo) || !finite(hi) || lo>hi || lo>=side || hi<0) return false;
+            begin=static_cast<int>(std::floor(std::clamp(lo,0.,double(side-1))));
+            end=static_cast<int>(std::floor(std::clamp(hi,0.,double(side-1))));
+            return true;
+        };
+        int x0,x1,y0,y1;
+        if (!cellRange(std::min({a[0],b[0],c[0]})-uvError,std::max({a[0],b[0],c[0]})+uvError,x0,x1) ||
+            !cellRange(std::min({a[1],b[1],c[1]})-uvError,std::max({a[1],b[1],c[1]})+uvError,y0,y1)) return false;
+        const size_t visits=size_t(x1-x0+1)*size_t(y1-y0+1);
+        if(visits>remainingVisits) return false;
+        remainingVisits-=visits;
+        const Point corners[]{a,b,c};
+        if (projected.size()==projected.capacity()) {
+            const size_t capacity=std::max<size_t>(1,2*projected.capacity());
+            if (!canGrowTables(capacity*sizeof(ProjectedTriangle))) return false;
+            projected.reserve(capacity);
+        }
+        const u32 id=u32(projected.size());
+        projected.push_back({{float(a[0]),float(a[1]),float(a[2]),float(highZ+epsilon)},
+                             {float(ax),float(ay),float(gx),float(planeError)},
+                             {float(bx),float(by),float(gy),float(det)},instanceIndex,triangleIndex});
+        for (int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) {
+            bool outside=false, covered=det>1e-12;
+            for(int edge=0;edge<3;++edge) {
+                const auto& start=corners[edge];const auto& end=corners[(edge+1)%3];
+                const double dx=end[0]-start[0],dy=end[1]-start[1];
+                const double middle=dx*(y+.5-start[1])-dy*(x+.5-start[0]);
+                const double radius=(.5+uvError)*(std::abs(dx)+std::abs(dy));
+                if(middle < -radius){outside=true;break;}
+                if(middle <= radius) covered=false;
+            }
+            if(outside) continue;
+            auto& list=candidates[y*side+x];
+            if(list.size()<129) {
+                if (list.size()==list.capacity()) {
+                    const size_t old=list.capacity();
+                    const size_t capacity=std::min<size_t>(129,std::max<size_t>(1,2*old));
+                    if (!canGrowTables(capacity*sizeof(u32))) return false;
+                    list.reserve(capacity);
+                    indexCapacity+=list.capacity()-old;
+                }
+                list.push_back(id);
+                ++references;
+            }
+            const double center=a[2]+gx*(x+.5-a[0])+gy*(y+.5-a[1]);
+            // Both the true plane and the global vertex maximum bound depth
+            // from above. Choose one affine bound for the entire square.
+            const bool usePlane=det>1e-12 && center+planeError<highZ+epsilon;
+            std::array<float,4>& upper=data[5+2*(y*side+x)];
+            std::array<float,4>& lower=data[6+2*(y*side+x)];
+            const bool replace=covered && 4*(center-planeError)>double(lower[0])+lower[1]+lower[2]+lower[3];
+            for(int i=0;i<4;++i) {
+                const double z=center+gx*((i&1)-.5)+gy*((i>>1)-.5);
+                upper[i]=std::max(upper[i],float(usePlane ? z+planeError : highZ+epsilon));
+                if(replace) lower[i]=float(z-planeError);
+            }
+        }
+        return true;
+    }
+};
+}
+
+WorldSunBounds BuildWorldSunBounds(const ray_geometry::SceneBVH& geometry,
+                                  std::span<const math::m4x4> transforms, math::v3 towardSun, const std::atomic_bool* cancel) {
+    if(geometry.top.empty() || geometry.instances.empty() || transforms.empty()) return {};
+    if(geometry.instances.size()>std::numeric_limits<u32>::max()) return {};
+    const auto& box=geometry.top.front();
+    for (int k=0;k<3;++k)
+        if (!finite(box.lo[k]) || !finite(box.hi[k]) || box.lo[k]>box.hi[k]) return {};
+    Point direction{towardSun.x,towardSun.y,towardSun.z};
+    if(!finite(dot(direction,direction)) || dot(direction,direction)<1e-10) return {};
+    Grid grid{};
+    grid.axes[2]=normalized(direction);
+    grid.axes[0]=normalized(cross(std::abs(grid.axes[2][1])<.9?Point{0,1,0}:Point{1,0,0},grid.axes[2]));
+    grid.axes[1]=normalized(cross(grid.axes[2],grid.axes[0]));
+    double magnitude=1,extent[3]{};
+    for(int k=0;k<3;++k) {
+        grid.origin[k]=float((double(box.lo[k])+box.hi[k])*.5);
+        extent[k]=std::max(box.hi[k]-grid.origin[k],grid.origin[k]-box.lo[k]);
+        magnitude=std::max({magnitude,std::abs(double(box.lo[k])),std::abs(double(box.hi[k]))});
+    }
+    if(magnitude>10000) return {}; // Large-coordinate error needs independent certification.
+    grid.epsilon=std::max(.00015,magnitude*64*std::numeric_limits<float>::epsilon());
+    for(int k=0;k<2;++k) {
+        double span=grid.epsilon;
+        for(int j=0;j<3;++j) span+=extent[j]*std::abs(grid.axes[k][j]);
+        grid.low[k]=float(-span);
+        grid.step[k]=float((span-grid.low[k])/side);
+    }
+    grid.data.assign(5+2*side*side,{emptyDepth,emptyDepth,emptyDepth,emptyDepth});
+    for(int k=0;k<3;++k) grid.data[k]={float(grid.axes[k][0]),float(grid.axes[k][1]),float(grid.axes[k][2]),float(k<2?grid.low[k]:0)};
+    grid.data[3]={float(grid.step[0]),float(grid.step[1]),float(side),float(grid.epsilon)};
+    grid.data[4]={float(grid.origin[0]),float(grid.origin[1]),float(grid.origin[2]),0};
+    std::vector<u32> stack;
+    // Shared mesh BLASes may be revisited by another instance. Within a single
+    // traversal each node may be visited once, bounding even cyclic input.
+    std::vector<u32> lastInstance(geometry.bottom.size(), std::numeric_limits<u32>::max());
+    for(u32 idx=0;idx<geometry.instances.size();++idx) {
+        const auto& instance=geometry.instances[idx];
+        if(instance.instance_id>=transforms.size()) return {};
+        const auto& world=transforms[instance.instance_id];
+        // Refuse numerically ill-conditioned transforms. The exact-scene ray
+        // works in the original instance frame and stays available for them.
+        double worldNorm=0,inverseNorm=0;
+        for(int r=0;r<3;++r) for(int c=0;c<3;++c) {
+            worldNorm=std::max(worldNorm,std::abs(double(math::elem(world,c,r))));
+            inverseNorm=std::max(inverseNorm,std::abs(double(instance.inverse_rows[r][c])));
+        }
+        if(worldNorm*inverseNorm>4 || worldNorm*inverseNorm<.01) return {};
+        stack.assign(1,instance.root);
+        while(!stack.empty()) {
+            if(cancel && cancel->load(std::memory_order_relaxed)) return {};
+            const auto at=stack.back();stack.pop_back();
+            if(at>=geometry.bottom.size() || lastInstance[at]==idx)return {};
+            lastInstance[at]=idx;
+            const auto& n=geometry.bottom[at];
+            if(n.links[3]==0) {stack.push_back(n.links[0]);stack.push_back(n.links[1]);continue;}
+            if(u64(n.links[2])+n.links[3]>geometry.triangles.size())return {};
+            for(u32 i=0;i<n.links[3];++i) {
+                const auto& triangle=geometry.triangles[n.links[2]+i];
+                Point projected[3];
+                for(int v=0;v<3;++v) {
+                    Point p{};for(int r=0;r<3;++r) {
+                        p[r]=math::elem(world,3,r);
+                        for(int c=0;c<3;++c) p[r]+=double(math::elem(world,c,r))*(double(triangle.a[c])+
+                            (v==1?triangle.e1[c]:(v==2?triangle.e2[c]:0)));
+                        if(!finite(p[r]) || p[r]<box.lo[r]-grid.epsilon || p[r]>box.hi[r]+grid.epsilon)return {};
+                    }
+                    projected[v]=grid.project(p);
+                }
+                if(!grid.triangle(projected[0],projected[1],projected[2],idx,n.links[2]+i)) return {};
+            }
+        }
+    }
+    // Every uncertain cell either has its complete conservative triangle list
+    // or requests the existing scene traversal. Store densely packed indices.
+    const size_t cells=grid.data.size(), tris=cells+side*side;
+    const size_t maxRecords=tris+3*grid.projected.size()+(grid.references+3)/4+(grid.projected.size()+1)/2;
+    if (maxRecords>tableBudget/sizeof(WorldSunBounds::value_type) ||
+        !grid.canGrowTables(maxRecords*sizeof(WorldSunBounds::value_type))) return std::move(grid.data);
+    grid.data.reserve(maxRecords);
+    grid.data.resize(tris);
+    for(const auto& t:grid.projected) {
+        grid.data.push_back(t.origin);grid.data.push_back(t.edge1);grid.data.push_back(t.edge2);
+    }
+    grid.data[4][3]=std::bit_cast<float>(u32(grid.data.size()));
+    u32 packedCount=0;
+    for(size_t cell=0;cell<grid.candidates.size();++cell) {
+        auto& list=grid.candidates[cell];
+        auto& range=grid.data[cells+cell];
+        if(list.size()>128) {range={-1,0,0,0};continue;}
+        std::sort(list.begin(),list.end(),[&](u32 a,u32 b){return grid.projected[a].origin[3]>grid.projected[b].origin[3];});
+        range={std::bit_cast<float>(packedCount),float(list.size()),0,0};
+        for (u32 id:list) {
+            if ((packedCount%4)==0) grid.data.emplace_back();
+            grid.data.back()[packedCount%4]=std::bit_cast<float>(id);
+            ++packedCount;
+        }
+    }
+    grid.data[2][3]=std::bit_cast<float>(u32(grid.data.size()));
+    for(size_t i=0;i<grid.projected.size();i+=2) {
+        std::array<float,4> packed{};
+        for(size_t j=0;j<2 && i+j<grid.projected.size();++j) {
+            const auto& t=grid.projected[i+j];packed[2*j]=std::bit_cast<float>(t.instance);
+            packed[2*j+1]=std::bit_cast<float>(t.triangle);
+        }
+        grid.data.push_back(packed);
+    }
+    return std::move(grid.data);
+}
+}

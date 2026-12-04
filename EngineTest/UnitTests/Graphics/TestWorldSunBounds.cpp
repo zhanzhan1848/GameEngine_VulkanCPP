@@ -1,0 +1,340 @@
+#include "Graphics/Scene/WorldSunBounds.h"
+#include "Graphics/Utilities/GeometryFirstHit.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace {
+using namespace primal;
+using namespace primal::graphics;
+
+using Point = std::array<float, 3>;
+using Triangle = std::array<Point, 3>;
+using Record = WorldSunBounds::value_type;
+
+constexpr size_t headerSize = 5;
+enum Result { BoundsClear, BoundsBlocked, TriangleClear, TriangleBlocked, Ambiguous, Dense, Outside };
+
+struct Coverage {
+    std::array<unsigned, Outside + 1> samples{};
+    unsigned largestList{};
+    unsigned mismatches{};
+};
+
+float weightedDepth(const Record& depths, const Record& weights) {
+    float depth = 0;
+    for (size_t i = 0; i < weights.size(); ++i) depth += depths[i] * weights[i];
+    return depth;
+}
+
+// Evaluate the packed float records with the shader's comparisons. Trace() below
+// independently checks every certified result against the original 3D triangles.
+Result classify(const WorldSunBounds& grid, const Point& receiver, unsigned& largestList) {
+    Point projected{};
+    for (size_t axis = 0; axis < 3; ++axis) {
+        for (size_t k = 0; k < 3; ++k) {
+            projected[axis] += grid[axis][k] * (receiver[k] - grid[4][k]);
+        }
+    }
+    const auto& params = grid[3];
+    const float x = (projected[0] - grid[0][3]) / params[0];
+    const float y = (projected[1] - grid[1][3]) / params[1];
+    const float z = projected[2], epsilon = params[3];
+    if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0 || x >= params[2] || y >= params[2])
+        return Outside;
+
+    const auto side = static_cast<size_t>(params[2]);
+    const size_t cell = static_cast<size_t>(y) * side + static_cast<size_t>(x);
+    const size_t firstBound = headerSize + 2 * cell;
+    const float fx = x - std::floor(x), fy = y - std::floor(y);
+    const Record weights{(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy};
+    if (z > weightedDepth(grid.at(firstBound), weights) + epsilon) return BoundsClear;
+    if (z < weightedDepth(grid.at(firstBound + 1), weights) - epsilon) return BoundsBlocked;
+
+    const size_t firstRange = headerSize + 2 * side * side;
+    const size_t firstTriangle = firstRange + side * side;
+    const auto firstPackedIndex = std::bit_cast<u32>(grid[4][3]);
+    if (firstPackedIndex == 0 || firstTriangle >= grid.size()) return Ambiguous;
+    const auto& range = grid.at(firstRange + cell);
+    if (range[0] < 0) return Dense;
+
+    const auto start = std::bit_cast<u32>(range[0]);
+    const auto count = static_cast<u32>(range[1]);
+    largestList = std::max(largestList, count);
+    const float uvError = epsilon / std::min(params[0], params[1]);
+    bool uncertain = false;
+    for (u32 i = 0; i < count; ++i) {
+        const u32 offset = start + i;
+        const u32 id = std::bit_cast<u32>(grid.at(firstPackedIndex + offset / 4)[offset % 4]);
+        const size_t first = firstTriangle + 3 * size_t(id);
+        const auto& a = grid.at(first);
+        if (a[3] + epsilon < z) break; // Ranges are sorted by descending maximum depth.
+        const auto& ab = grid.at(first + 1);
+        const auto& ac = grid.at(first + 2);
+        const float bcx = ac[0] - ab[0], bcy = ac[1] - ab[1];
+        const float longestSquared = std::max({ab[0]*ab[0] + ab[1]*ab[1],
+                                                ac[0]*ac[0] + ac[1]*ac[1], bcx*bcx + bcy*bcy});
+        if (ac[3] <= std::max(1e-12f, longestSquared * .001f)) {
+            uncertain = true;
+            continue;
+        }
+        const float dx = x - a[0], dy = y - a[1];
+        const float zHit = a[2] + (dx * ab[2] + dy * ac[2]);
+        const float slack = ab[3] + epsilon;
+        if (zHit + slack < z) continue;
+
+        const float fromBx = dx - ab[0], fromBy = dy - ab[1];
+        const float sideAB = ab[0] * dy - ab[1] * dx;
+        const float sideCA = dx * ac[1] - dy * ac[0];
+        const float sideBC = bcx * fromBy - bcy * fromBx;
+        const float rounding = 16 * std::numeric_limits<float>::epsilon()
+            * (std::max(std::hypot(dx, dy), std::hypot(fromBx, fromBy)) + std::sqrt(longestSquared) + 1);
+        const float error = uvError + rounding;
+        const float errorAB = error * (std::abs(ab[0]) + std::abs(ab[1]));
+        const float errorCA = error * (std::abs(ac[0]) + std::abs(ac[1]));
+        const float errorBC = error * (std::abs(bcx) + std::abs(bcy));
+        if (sideAB < -errorAB || sideCA < -errorCA || sideBC < -errorBC) continue;
+        if (sideAB > errorAB && sideCA > errorCA && sideBC > errorBC && zHit - slack > z)
+            return TriangleBlocked;
+        uncertain = true;
+    }
+    return uncertain ? Ambiguous : TriangleClear;
+}
+
+math::m4x4 pose(float yaw, Point translation, Point scale) {
+    const float c = std::cos(yaw), s = std::sin(yaw);
+    math::m4x4 world{};
+    math::set_column(world, 0, math::v4{c * scale[0], 0, -s * scale[0], 0});
+    math::set_column(world, 1, math::v4{0, scale[1], 0, 0});
+    math::set_column(world, 2, math::v4{s * scale[2], 0, c * scale[2], 0});
+    math::set_column(world, 3, math::v4{translation[0], translation[1], translation[2], 1});
+    return world;
+}
+
+Point transformPoint(const math::m4x4& world, const Point& point) {
+    Point result{};
+    for (int row = 0; row < 3; ++row) {
+        result[row] = math::elem(world, 3, row);
+        for (int col = 0; col < 3; ++col) result[row] += math::elem(world, col, row) * point[col];
+    }
+    return result;
+}
+
+ray_geometry::SceneBVH makeScene(const std::vector<Triangle>& triangles,
+                                 const std::vector<math::m4x4>& transforms) {
+    auto mesh = std::make_shared<ray_geometry::MeshBLAS>();
+    mesh->geometry_digest = 912;
+    ray_geometry::Node leaf{};
+    for (int k = 0; k < 3; ++k) {
+        leaf.lo[k] = std::numeric_limits<float>::max();
+        leaf.hi[k] = std::numeric_limits<float>::lowest();
+    }
+    for (const auto& vertices : triangles) {
+        ray_geometry::Triangle triangle{};
+        for (int k = 0; k < 3; ++k) {
+            triangle.a[k] = vertices[0][k];
+            triangle.e1[k] = vertices[1][k] - vertices[0][k];
+            triangle.e2[k] = vertices[2][k] - vertices[0][k];
+            for (const auto& vertex : vertices) {
+                leaf.lo[k] = std::min(leaf.lo[k], vertex[k] - .0001f);
+                leaf.hi[k] = std::max(leaf.hi[k], vertex[k] + .0001f);
+            }
+        }
+        triangle.a[3] = std::bit_cast<float>(static_cast<u32>(mesh->triangles.size()));
+        mesh->triangles.push_back(triangle);
+    }
+    leaf.links[3] = static_cast<u32>(mesh->triangles.size());
+    mesh->nodes.push_back(leaf);
+
+    std::vector<ray_geometry::InstanceInput> instances;
+    for (const auto& world : transforms)
+        instances.push_back({mesh, world, static_cast<u32>(instances.size())});
+    ray_geometry::SceneBVH scene;
+    if (!scene.Build(instances)) throw std::runtime_error("Could not build test scene");
+    return scene;
+}
+
+void checkReceiver(std::string_view name, const WorldSunBounds& grid, const ray_geometry::SceneBVH& scene,
+                   const Point& receiver, Coverage& coverage) {
+    const Result result = classify(grid, receiver, coverage.largestList);
+    ++coverage.samples[result];
+    if (result == Outside || result == Dense || result == Ambiguous) return;
+    const int certifiedHit = result == BoundsBlocked || result == TriangleBlocked;
+    ray_geometry::Hit hit{};
+    const int actualHit = ray_geometry::Trace(scene, receiver.data(), grid[2].data(), .00001f, 1000.f, hit);
+    if (certifiedHit == actualHit) return;
+    if (++coverage.mismatches <= 2) {
+        std::cerr << name << " at (" << receiver[0] << ", " << receiver[1] << ", " << receiver[2]
+                  << ") classified hit=" << certifiedHit << " trace=" << actualHit << '\n';
+    }
+}
+
+bool checkBoundsOnly(const std::vector<Triangle>& triangles, const math::m4x4& identity) {
+    auto scene = makeScene(triangles, {identity});
+    for (int k = 0; k < 3; ++k) {
+        scene.top.front().lo[k] = scene.bottom.front().lo[k] = -2.f;
+        scene.top.front().hi[k] = scene.bottom.front().hi[k] = 2.f;
+    }
+    for (const auto direction : {math::v3{0, -.5f, 0}, math::v3{1e30f, .95f, 0}}) {
+        const auto grid = BuildWorldSunBounds(scene, {&identity, 1}, direction);
+        if (grid.size() < headerSize || !std::isfinite(grid[0][0]) || !std::isfinite(grid[3][0])) {
+            std::cerr << "Invalid projection for scaled axial direction\n";
+            return false;
+        }
+    }
+    auto grid = BuildWorldSunBounds(scene, {&identity, 1}, math::v3{.12f, .97f, -.22f});
+    if (grid.size() < headerSize) return false;
+    // A bounds-only upload has no optional triangle records.
+    grid[4][3] = 0;
+    const auto width = static_cast<size_t>(grid[3][2]);
+    grid.resize(headerSize + 2 * width * width);
+    Coverage coverage{};
+    std::mt19937 random(723923);
+    std::uniform_real_distribution<float> uniform(-1.6f, 1.6f);
+    for (int i = 0; i < 25000; ++i) {
+        checkReceiver("bounds-only", grid, scene, {uniform(random), uniform(random), uniform(random)}, coverage);
+    }
+    const auto& samples = coverage.samples;
+    std::cout << "bounds-only clear=" << samples[BoundsClear] << " blocked=" << samples[BoundsBlocked]
+              << " fallback=" << samples[Ambiguous] << " wrong=" << coverage.mismatches << '\n';
+    return coverage.mismatches == 0 && samples[BoundsClear] > 1000 &&
+           samples[BoundsBlocked] > 1000 && samples[Ambiguous] > 0;
+}
+
+bool checkInvalidGeometry(const std::vector<Triangle>& triangles, const math::m4x4& identity) {
+    const auto valid = makeScene(triangles, {identity});
+    const auto rejects = [&](const ray_geometry::SceneBVH& scene, std::string_view name) {
+        if (BuildWorldSunBounds(scene, {&identity, 1}, math::v3{0, 1, 0}).empty()) return true;
+        std::cerr << "Unexpected bounds for " << name << " lo/hi bits";
+        for (int k = 0; k < 3; ++k)
+            std::cerr << ' ' << std::hex << std::bit_cast<u32>(scene.top.front().lo[k]) << '/'
+                      << std::bit_cast<u32>(scene.top.front().hi[k]);
+        std::cerr << std::dec << '\n';
+        return false;
+    };
+    bool passed = true;
+    for (int k = 0; k < 3; ++k) {
+        for (u32 bits : {0x7fc00000u, 0x7f800000u, 0xff800000u}) {
+            auto bad = valid;
+            bad.top.front().lo[k] = std::bit_cast<float>(bits);
+            passed &= rejects(bad, "nonfinite root minimum");
+            bad = valid;
+            bad.top.front().hi[k] = std::bit_cast<float>(bits);
+            passed &= rejects(bad, "nonfinite root maximum");
+        }
+        auto reversed = valid;
+        std::swap(reversed.top.front().lo[k], reversed.top.front().hi[k]);
+        passed &= rejects(reversed, "reversed root bounds");
+    }
+    auto bad = valid;
+    const auto leaf = valid.bottom.front();
+    bad.bottom.assign(8, leaf); // Unrelated nodes must not mask a repeated child.
+    bad.bottom[0].links[3] = 0;
+    bad.bottom[0].links[0] = 1;
+    bad.bottom[0].links[1] = 1;
+    passed &= rejects(bad, "duplicate child");
+    bad.bottom[0].links[1] = 2;
+    bad.bottom[2].links[3] = 0;
+    bad.bottom[2].links[0] = 1;
+    bad.bottom[2].links[1] = 0;
+    passed &= rejects(bad, "indirect cycle");
+    return passed;
+}
+
+bool checkExpandedTableBudget(const math::m4x4& identity) {
+    // A small shared BLAS expands beyond the projected-record budget while
+    // visiting only a few cells per triangle and storing few references.
+    const Triangle tiny{Point{.43f, .4f, .43f}, Point{.4301f, .4f, .43f}, Point{.43f, .4f, .4301f}};
+    const std::vector<math::m4x4> transforms(129, identity);
+    auto scene = makeScene(std::vector<Triangle>(4096, tiny), transforms);
+    for (int k = 0; k < 3; ++k) {
+        scene.top.front().lo[k] = -2.f;
+        scene.top.front().hi[k] = 2.f;
+    }
+    if (BuildWorldSunBounds(scene, transforms, math::v3{0, 1, 0}).empty()) return true;
+    std::cerr << "Projected scratch budget failed to reject instance expansion\n";
+    return false;
+}
+
+bool checkTriangleLists(std::string_view name, const std::vector<Triangle>& triangles,
+                        const std::vector<math::m4x4>& transforms, math::v3 direction,
+                        int edgeSamples, bool requireDense = false) {
+    const auto scene = makeScene(triangles, transforms);
+    const auto grid = BuildWorldSunBounds(scene, transforms, direction);
+    if (grid.size() < headerSize) throw std::runtime_error("Could not build projected bounds");
+    const auto& box = scene.top.front();
+    Coverage coverage{};
+    std::mt19937 random(921738);
+    std::uniform_real_distribution<float> uniform(0, 1);
+    for (int i = 0; i < 40000; ++i) {
+        Point receiver{};
+        for (int j = 0; j < 3; ++j)
+            receiver[j] = box.lo[j] - .25f + uniform(random) * (.5f + box.hi[j] - box.lo[j]);
+        checkReceiver(name, grid, scene, receiver, coverage);
+    }
+
+    // Sample both sides of BC by perturbing the opposite barycentric weight.
+    // Every fourth ray spans a larger region, including the other two edges.
+    for (int i = 0; i < edgeSamples; ++i) {
+        const auto& t = triangles[random() % triangles.size()];
+        const float v = uniform(random);
+        const float radius = i % 4 == 0 ? 1.f : .0001f;
+        const float u = (2 * uniform(random) - 1) * radius;
+        Point p{};
+        for (int j = 0; j < 3; ++j) p[j] = u * t[0][j] + v * t[1][j] + (1 - v - u) * t[2][j];
+        p = transformPoint(transforms[random() % transforms.size()], p);
+        const float distance = uniform(random) * 1.9f + .1f;
+        for (int j = 0; j < 3; ++j) p[j] -= grid[2][j] * distance;
+        checkReceiver(name, grid, scene, p, coverage);
+    }
+    const auto& samples = coverage.samples;
+    std::cout << name << " bounds-clear=" << samples[BoundsClear] << " bounds-blocked=" << samples[BoundsBlocked]
+              << " triangle-clear=" << samples[TriangleClear] << " triangle-blocked=" << samples[TriangleBlocked]
+              << " ambiguous=" << samples[Ambiguous] << " dense=" << samples[Dense] << " outside=" << samples[Outside]
+              << " largest-list=" << coverage.largestList << " wrong=" << coverage.mismatches << '\n';
+    return coverage.mismatches == 0 && samples[TriangleClear] > 0 && samples[TriangleBlocked] > 0 &&
+           samples[Ambiguous] > 0 && (!requireDense || samples[Dense] > 0);
+}
+} // namespace
+
+int main() {
+    std::vector<Triangle> triangles{
+        {Point{-1, .1f, -1}, Point{1, .7f, -1}, Point{1, .8f, 1}},
+        {Point{-1, .1f, -1}, Point{1, .8f, 1}, Point{-1, .2f, 1}},
+        {Point{-.013f, .95f, -1.5f}, Point{.003f, 1.05f, 1.6f}, Point{.008f, 1.15f, 1.59f}},
+    };
+    const auto identity = pose(0, {0, 0, 0}, {1, 1, 1});
+    const auto rotated = pose(.431f, {-1, .3f, 1.2f}, {1.4f, .7f, 1.2f});
+    bool passed = checkBoundsOnly(triangles, identity);
+    passed &= checkInvalidGeometry(triangles, identity);
+    passed &= checkExpandedTableBudget(identity);
+    for (const math::v3 direction : {math::v3{0, -.5f, 0}, math::v3{.12f, .97f, -.22f}, math::v3{1, .02f, .001f}}) {
+        passed &= checkTriangleLists("overlap-two-instances", triangles, {identity, rotated}, direction, 50000);
+    }
+
+    for (int i = 0; i < 132; ++i) {
+        const float layer = i * .002f;
+        triangles.push_back({Point{-.034f, .31f + layer, -.03f}, Point{.038f, .32f + layer, -.017f},
+                             Point{.016f, .33f + layer, .043f}});
+    }
+    passed &= checkTriangleLists("dense", triangles, {identity}, math::v3{0, 1, 0}, 50000, true);
+
+    for (float width : {.000002f, .00001f, .00007f, .0003f}) {
+        const std::vector<Triangle> needles{
+            {Point{-1, .01f, -1}, Point{1, .1f, .84f}, Point{1 - width, .1f, .84f + width}},
+            {Point{-1.1f, -.4f, -1.2f}, Point{-1.f, -.4f, -1.1f}, Point{-.95f, -.3f, -1.15f}},
+        };
+        std::cout << "width=" << width << ' ';
+        passed &= checkTriangleLists("needle", needles, {identity}, math::v3{0, 1, 0}, 170000);
+    }
+    return passed ? 0 : 1;
+}
