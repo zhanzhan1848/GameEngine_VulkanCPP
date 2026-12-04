@@ -24,9 +24,12 @@ inline std::vector<u32> BuildWorldLightGrid(std::span<const InstanceData> instan
     constexpr float limit = std::numeric_limits<float>::max();
     std::array<float,3> low{limit, limit, limit};
     std::array<float,3> high{-limit, -limit, -limit};
-    // Engine release targets enable finite-math optimizations. Check the
-    // representation before using incoming bounds in floating-point operations.
-    const auto finite = [](float v) { return (std::bit_cast<u32>(v) & 0x7f800000u) != 0x7f800000u; };
+    // Under fast-math the optimizer can fold even a bit_cast finiteness check.
+    // Read back integer bits before using these bounds in floating-point arithmetic.
+    const auto finite = [](float value) {
+        const volatile u32 bits = std::bit_cast<u32>(value);
+        return (bits & 0x7f800000u) != 0x7f800000u;
+    };
     for (const auto& instance : instances) {
         const float centre[]{instance.bounds_center.x, instance.bounds_center.y, instance.bounds_center.z};
         const float radius = instance.bounds_radius;
