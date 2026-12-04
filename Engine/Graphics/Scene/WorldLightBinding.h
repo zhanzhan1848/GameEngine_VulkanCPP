@@ -20,6 +20,8 @@ struct WorldLightBinding {
     u64 table_bytes{};
     u32 slot{};
     u32 sky_samples{};
+    u64 scene_epoch{};
+    rhi::ResourceHandle immutable_material{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle diffuse_sky{rhi::handles::INVALID_RESOURCE};
     rhi::SamplerHandle sky_sampler{rhi::handles::INVALID_SAMPLER};
     rendergraph::RGResourceHandle shadow_atlas_rg{};

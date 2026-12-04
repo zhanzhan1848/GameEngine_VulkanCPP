@@ -31,6 +31,11 @@ layout(set=0,binding=8,std430) readonly buffer Owners {SurfaceCacheCardLookup da
 layout(set=0,binding=14) uniform textureCube diffuseSky;
 layout(set=0,binding=15) uniform sampler skySampler;
 
+// Per-phase entries have exact depth/normal bits; the host separately certifies
+// camera, actual jitter, material, geometry, lighting and newly captured cards.
+struct ReceiverHistory { uvec4 key; uvec4 irradiance; };
+layout(set=0,binding=18,std430) buffer ReceiverCache {ReceiverHistory entries[];} history;
+layout(set=0,binding=19,std430) writeonly buffer WorkMask { uint state[]; } work;
 shared vec4 sums[64];
 const float bouncePi = 3.141592653589793;
 
@@ -93,14 +98,34 @@ void main() {
     uv = (vec2(pixel)+0.5)/vec2(full);
     float depth = texelFetch(receiverDepth,pixel,0).r;
     uint lane = gl_LocalInvocationIndex;
+    uvec2 grid = uvec2(imageSize(outputIrradiance));
+    uint tileIndex = uint(tile.y)*grid.x + uint(tile.x);
+    uint phase = frame.counts.w & 0xffu;
+    uint address = phase > 0u ? (phase - 1u)*grid.x*grid.y+tileIndex : 0u;
     if (frame.counts.z == 0u || depth >= 1.0 || !lightSceneAvailable(worldLights.header.z == 1u)) {
-        if (lane==0u) imageStore(outputIrradiance,tile,vec4(0));
+        if (lane==0u) {
+            imageStore(outputIrradiance,tile,vec4(0));
+            work.state[tileIndex] = 0u;
+            if (phase>0u) history.entries[address].key.x = 0x7fc00000u;
+        }
         return;
     }
     vec2 ndc = vec2(uv.x*2.0-1.0,1.0-uv.y*2.0) - frame.jitter.xy;
     vec4 homogeneous = frame.inverseViewProjection * vec4(ndc,depth,1);
     vec3 p = homogeneous.xyz / homogeneous.w;
-    vec3 n = normalize(texelFetch(receiverNormal,pixel,0).xyz*2.0-1.0);
+    vec3 rawNormal = texelFetch(receiverNormal,pixel,0).xyz;
+    vec3 n = normalize(rawNormal*2.0-1.0);
+    uvec4 receiverKey = floatBitsToUint(vec4(depth,rawNormal));
+    if (phase > 0u) {
+        if ((frame.counts.w & 0x100u) != 0u && all(equal(history.entries[address].key,receiverKey))) {
+            if (lane == 0u) {
+                work.state[tileIndex] = 2u;
+                uvec2 stored = history.entries[address].irradiance.xy;
+                imageStore(outputIrradiance,tile,vec4(unpackHalf2x16(stored.x),unpackHalf2x16(stored.y)));
+            }
+            return;
+        }
+    }
     vec3 origin = p + n*0.0002;
     vec3 tangent = normalize(cross(abs(n.y)<0.9 ? vec3(0,1,0) : vec3(1,0,0),n));
     vec3 bitangent = cross(n,tangent);
@@ -120,5 +145,13 @@ void main() {
         if(lane<stride) sums[lane]+=sums[lane+stride];
         barrier();
     }
-    if (lane==0u) imageStore(outputIrradiance,tile,sums[0]*vec4(vec3(bouncePi),1)/float(count));
+    if (lane == 0u) {
+        work.state[tileIndex] = 1u;
+        vec4 value = sums[0]*vec4(vec3(bouncePi),1)/float(count);
+        imageStore(outputIrradiance,tile,value);
+        if (phase > 0u) {
+            history.entries[address].key = receiverKey;
+            history.entries[address].irradiance = uvec4(packHalf2x16(value.xy),packHalf2x16(value.zw),0u,0u);
+        }
+    }
 }

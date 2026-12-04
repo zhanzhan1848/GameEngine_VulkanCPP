@@ -631,6 +631,7 @@ private:
     void RefreshLightingHistory();
     u64 world_geometry_revision_{};
     WorldBounceReference world_bounce_reference_;
+    u64 world_bounce_material_signature_{};
     u32 SelectWorldSun(math::v3& direction) const;
     WorldLightBinding UploadWorldLights(rendergraph::RenderGraph& graph, u32 slot, bool synchronous,
                                         u32 sun_index, const ShadowMapOutputs& shadows);

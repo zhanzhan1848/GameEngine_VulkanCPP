@@ -372,6 +372,8 @@ void SurfaceCachePass::ResetSurfaceAtlas(RHICommandBuffer* cmd, u32 slot) {
                       AccessFlag::ShaderWrite, AccessFlag::MemoryRead | AccessFlag::MemoryWrite);
     atlas_seeded_ = true;
     surface_seed_epoch_ = card_generator_.GetAllocationEpoch();
+    material_card_captured_.clear();
+    ++material_capture_revision_;
     RequestTileValidityReset();
 }
 
@@ -2708,6 +2710,14 @@ void SurfaceCachePass::AddCardCapturePasses(
                                                        : "[SC_CAPTURE_SOURCE_AUDIT] ")
                         << "card writer draw preparation failed; "
                         << "diagnostic closed without production fallback" << std::endl;
+                }
+                if (captureOk && world_lights_) {
+                    material_card_captured_.resize(cards.size(), 0);
+                    const size_t index = &card - cards.data();
+                    if (!material_card_captured_[index]) {
+                        material_card_captured_[index] = 1;
+                        ++material_capture_revision_;
+                    }
                 }
                 return captureOk;
             };

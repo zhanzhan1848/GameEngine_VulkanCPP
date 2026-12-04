@@ -1,9 +1,11 @@
 #include "WorldBounceReference.h"
 #include "FusionCompositeModule.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
+#include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Graphics/RHI/Core/RHICommand.h"
 #include "Engine/Common/CoreLogStream.h"
 #include <array>
+#include <cstring>
 
 namespace primal::graphics {
 using namespace rhi;
@@ -15,7 +17,8 @@ constexpr DescriptorType types[]{
     DescriptorType::UniformBuffer, DescriptorType::StorageBuffer, DescriptorType::StorageBuffer,
     DescriptorType::StorageBuffer, DescriptorType::StorageBuffer, DescriptorType::StorageBuffer,
     DescriptorType::StorageBuffer, DescriptorType::StorageBuffer,
-    DescriptorType::SampledImage, DescriptorType::Sampler, DescriptorType::StorageBuffer, DescriptorType::StorageBuffer
+    DescriptorType::SampledImage, DescriptorType::Sampler, DescriptorType::StorageBuffer, DescriptorType::StorageBuffer,
+    DescriptorType::StorageBuffer, DescriptorType::StorageBuffer
 };
 struct alignas(16) BounceView {
     math::m4x4 inverse_view_projection;
@@ -25,14 +28,18 @@ struct alignas(16) BounceView {
 static_assert(sizeof(BounceView) == 96);
 }
 
-bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader, u32 width, u32 height) {
+bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader, u32 width, u32 height, u32 samples) {
     if (shader == handles::INVALID_SHADER) return false;
     device_ = &device;
     shader_ = shader;
+    samples_ = samples;
+    const char* reuse = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REUSE");
+    reuse_ = samples != 2048 && reuse && std::strcmp(reuse,"1") == 0;
+    Invalidate();
     DescriptorSetLayoutBinding bindings[std::size(types)]{};
     for (u32 i=0; i<std::size(types); ++i) {
         bindings[i] = {i,types[i],1,ShaderStage::Compute,nullptr};
-        bindings[i].readonly = types[i] == DescriptorType::StorageBuffer;
+        bindings[i].readonly = types[i] == DescriptorType::StorageBuffer && i < 18;
     }
     set_layout_ = device.CreateDescriptorSetLayout({u32(std::size(types)),bindings});
     if (set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) layout_ = device.CreatePipelineLayout({1,&set_layout_});
@@ -54,23 +61,40 @@ bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader
     uniform.size = sizeof(BounceView);
     uniform.usage = uniform.memoryUsage = GPUMemoryUsage::Dynamic;
     uniform.bindFlags = u32(BufferUsageFlags::Uniform);
+    BufferDesc history{};
+    history.type = BufferType::Structured;
+    history.name = "WorldBounceReceiverHistory";
+    // One exact GBuffer key and one RGBA16F irradiance per receiver and Halton phase.
+    history.size = reuse_ ? u64(output_desc_.size.x) * output_desc_.size.y * 16 * 32 : 32;
+    history.usage = history.memoryUsage = GPUMemoryUsage::Static;
+    history.bindFlags = u32(BufferUsageFlags::Storage);
+    cache_buffer_ = device.CreateBuffer(history);
+    if (cache_buffer_ == handles::INVALID_RESOURCE) {Shutdown(device); return false;}
     for (auto& slot : slots_) {
+        auto work = history;
+        work.name = "WorldBounceWork";
+        work.size = u64(output_desc_.size.x) * output_desc_.size.y * sizeof(u32);
+        work.bindFlags = u32(BufferUsageFlags::Storage | BufferUsageFlags::TransferSrc);
+        slot.work = device.CreateBuffer(work);
         slot.set = device.CreateDescriptorSet({set_layout_});
         slot.texture = device.CreateTexture(output_desc_);
         slot.uniform = device.CreateBuffer(uniform);
         if (slot.set == handles::INVALID_DESCRIPTOR_SET || slot.texture == handles::INVALID_RESOURCE ||
-            slot.uniform == handles::INVALID_RESOURCE) {Shutdown(device); return false;}
+            (slot.uniform == handles::INVALID_RESOURCE || slot.work == handles::INVALID_RESOURCE)) {Shutdown(device); return false;}
     }
     PRIMAL_LOG_STREAM(Info,"Render") << "[WorldBounceReference] grid=" << output_desc_.size.x << "x"
-        << output_desc_.size.y << " cosine_samples=2048 material=owner_card direct=world_snapshot";
+        << output_desc_.size.y << " cosine_samples=" << samples_ << " material=owner_card direct=world_snapshot";
     return true;
 }
 
 void WorldBounceReference::Shutdown(RHIDeviceBase& device) {
+    if (cache_buffer_ != handles::INVALID_RESOURCE) device.DestroyBuffer(cache_buffer_);
+    cache_buffer_ = handles::INVALID_RESOURCE;
     for (auto& slot : slots_) {
         if (slot.set != handles::INVALID_DESCRIPTOR_SET) device.DestroyDescriptorSet(slot.set);
         if (slot.texture != handles::INVALID_RESOURCE) device.DestroyTexture(slot.texture);
         if (slot.uniform != handles::INVALID_RESOURCE) device.DestroyBuffer(slot.uniform);
+        if (slot.work != handles::INVALID_RESOURCE) device.DestroyBuffer(slot.work);
         slot = {};
     }
     if (pipeline_ != handles::INVALID_PIPELINE) device.DestroyPipeline(pipeline_);
@@ -107,6 +131,9 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
                                     {lights.surface_geometry,0,lights.surface_geometry_bytes}};
     const u64 sizes[]{sizeof(BounceView),u64(cache.card_count)*64,u64(cache.lookup_count)*48,lights.table_bytes,
         lights.geometry_bytes[0],lights.geometry_bytes[1],lights.geometry_bytes[2],lights.geometry_bytes[3]};
+    const u64 cacheBytes = reuse_ ? u64(output_desc_.size.x) * output_desc_.size.y * 16 * 32 : 32;
+    DescriptorBufferInfo history{cache_buffer_,0,cacheBytes};
+    DescriptorBufferInfo work{slot.work,0,u64(output_desc_.size.x) * output_desc_.size.y * sizeof(u32)};
     DescriptorImageInfo ii[std::size(images)]{};
     DescriptorImageInfo skyImage{}, skySampler{};
     skyImage.imageView = lights.diffuse_sky;
@@ -121,6 +148,10 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
             ii[i].imageView = images[i];
             ii[i].imageLayout = types[i] == DescriptorType::StorageImage ? ResourceState::UnorderedAccess : ResourceState::ShaderResource;
             writes[i].imageInfo = &ii[i];
+        } else if (i == 19) {
+            writes[i].bufferInfo = &work;
+        } else if (i == 18) {
+            writes[i].bufferInfo = &history;
         } else if (i >= 16) {
             writes[i].bufferInfo = &surface[i-16];
         } else if (i >= std::size(images) + std::size(buffers)) {
@@ -143,17 +174,37 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
                 builder.Read(input,ResourceState::ShaderResource);
             builder.Write(out,ResourceState::UnorderedAccess);
         },
-        [this,slot,inv=fusion.inv_view_projection,cache,jitterProvider](const Pass&,RenderGraphContext& ctx) {
+        [this,slot,inv=fusion.inv_view_projection,frame=fusion.frame_index,cache,lights,jitterProvider](const Pass&,RenderGraphContext& ctx) {
             math::v2 jitter{};
             const bool valid = jitterProvider(jitter);
-            BounceView view{inv,{jitter.x,jitter.y,0,0},{cache.card_count,cache.lookup_count,valid ? 2048u : 0u,0}};
+            BounceView view{inv,{jitter.x,jitter.y,0,0},{cache.card_count,cache.lookup_count,valid ? samples_ : 0u,0}};
+            if (reuse_ && valid && lights.scene_epoch && cache.material_capture_revision &&
+                lights.immutable_material != handles::INVALID_RESOURCE) {
+                if (!have_camera_ || std::memcmp(&previous_camera_,&inv,sizeof(inv)) != 0) {
+                    Invalidate();
+                    previous_camera_ = inv;
+                    have_camera_ = true;
+                }
+                const u32 index = frame % 16;
+                auto& phase = phases_[index];
+                const u64 captureRevision = *cache.material_capture_revision;
+                const bool same = phase.valid && phase.scene_epoch == lights.scene_epoch &&
+                    phase.capture_revision == captureRevision && phase.material == lights.immutable_material &&
+                    phase.sky == lights.diffuse_sky &&
+                    std::memcmp(&phase.inverse_view_projection,&inv,sizeof(inv)) == 0 &&
+                    phase.jitter.x == jitter.x && phase.jitter.y == jitter.y;
+                view.counts[3] = (index + 1u) | (same ? 0x100u : 0u);
+                phase = {inv,jitter,lights.scene_epoch,captureRevision,lights.immutable_material,lights.diffuse_sky,true};
+            }
             device_->UpdateBufferData(slot.uniform,&view,sizeof(view),0);
             auto* cmd = ctx.cmdBuffer;
             cmd->MemoryBarrier(PipelineStage::Host | PipelineStage::AllCommands,PipelineStage::ComputeShader,
-                               AccessFlag::HostWrite | AccessFlag::MemoryWrite,AccessFlag::ShaderRead);
+                               AccessFlag::HostWrite | AccessFlag::MemoryWrite,AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
             cmd->BindComputePipeline(pipeline_);
             cmd->BindDescriptorSets(PipelineBindPoint::Compute,layout_,0,1,&slot.set,0,nullptr);
             cmd->Dispatch(output_desc_.size.x,output_desc_.size.y,1);
+            lumencompare::BufferSlice(device_,cmd,"WorldBounce.Work","receivers",slot.work,0,
+                                      u64(output_desc_.size.x)*output_desc_.size.y*sizeof(u32));
         });
     fusion.ddgi_rg = out;
     fusion.ddgi_tex = slot.texture;

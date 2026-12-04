@@ -184,6 +184,23 @@ u64 MaterialInstance::GetSurfaceBakeDigest() const {
         u8(std::clamp(metallic, 0.f, 1.f) * 255.f + .5f));
 }
 
+// The bounce cache observes the same live material that the GPU registry
+// packed. A missing decoded-albedo identity disables reuse for the scene.
+u64 MaterialInstance::GetWorldBounceSourceDigest() const {
+    if (!surface_bake_texture_digest_) return 0;
+    math::v3 tint;
+    float metallic, roughness;
+    GetMaterialFactors(tint,metallic,roughness);
+    const float values[]{tint.x,tint.y,tint.z,metallic,roughness,transmission_factor_,thickness_factor_};
+    u64 signature = rhi::card_surface_identity::Hash(values,sizeof(values),surface_bake_texture_digest_);
+    rhi::ResourceHandle textures[3];
+    GetBoundTextures(textures[0],textures[1],textures[2]);
+    signature = rhi::card_surface_identity::Hash(textures,sizeof(textures),signature);
+    // Authored masks/emission are immutable snapshots in the GPU material buffer.
+    const auto* authored = world_surface_.get();
+    return rhi::card_surface_identity::Hash(&authored,sizeof(authored),signature);
+}
+
 void MaterialInstance::SetTexture(u32 binding, rhi::ResourceHandle texture, u32 arrayElement) {
     if (binding == 0) surface_bake_texture_digest_ = 0;
     TextureUpdate update;

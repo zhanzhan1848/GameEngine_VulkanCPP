@@ -604,8 +604,10 @@ bool TestVulkanSponzaRenderGraph::InitializeWindowAndRenderSystem() {
 #endif
     wi.left = 100;
     wi.top = 100;
-    wi.width = 1280;
-    wi.height = 720;
+    const char* profile = std::getenv("PRIMAL_TEST_NATIVE_1080");
+    const bool native1080 = profile && std::strcmp(profile, "1") == 0;
+    wi.width = native1080 ? 1920 : 1280;
+    wi.height = native1080 ? 1080 : 720;
     window_ = primal::platform::create_window(&wi);
 
     if (!window_.is_valid()) {
@@ -638,6 +640,7 @@ bool TestVulkanSponzaRenderGraph::InitializeWindowAndRenderSystem() {
 
 bool TestVulkanSponzaRenderGraph::InitializePipeline() {
     pipeline_ = std::make_unique<StandardRenderPipeline>();
+    pipeline_->SetViewportSize(window_.width(), window_.height());
     if (!pipeline_->Initialize(device_)) {
         std::cerr << "[Part30.4] StandardRenderPipeline::Initialize failed" << std::endl;
         return false;
@@ -1212,6 +1215,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         defaultORMBuf[i * 4 + 2] = 0;    // metallic=0
         defaultORMBuf[i * 4 + 3] = 255;
     }
+    const u64 fallbackDiffuseDigest = rhi::card_surface_identity::Texture(FALLBACK_SIZE,FALLBACK_SIZE,whiteBuf.data());
     fallbackDiffuse_ = CreateTextureFromData(
         device_, FALLBACK_SIZE, FALLBACK_SIZE, whiteBuf.data(), DataFormat::RGBA8_sRGB);
     fallbackNormal_ = CreateTextureFromData(
@@ -1430,8 +1434,8 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             }
         } else ormLoaded++;
 
-        const u64 surfaceTextureDigest = decAlbedo[i].valid
-            ? rhi::card_surface_identity::Texture(u32(decAlbedo[i].width), u32(decAlbedo[i].height), decAlbedo[i].data) : 0;
+        const u64 surfaceTextureDigest = diffuseTex == fallbackDiffuse_ ? fallbackDiffuseDigest :
+            rhi::card_surface_identity::Texture(u32(decAlbedo[i].width), u32(decAlbedo[i].height), decAlbedo[i].data);
         // §13/§14（stbi 释放前）：全分辨率线性平均色（方案 A）+ ≤256²
         // 盒滤波降采样 u8 副本（方案 B per-texel 采样源）。
         if (decAlbedo[i].valid && decAlbedo[i].data && decAlbedo[i].width > 0) {
@@ -2769,6 +2773,19 @@ void TestVulkanSponzaRenderGraph::Run() {
             lastPhase = phase;
         }
         camera_.Initialize({cx, cy, cz}, {cp, cyw, 0.0f});
+    } else if (const char* stepCamera = std::getenv("PRIMAL_TEST_STEP_CAMERA")) {
+        const char* step = std::getenv("PRIMAL_TEST_STEP_FRAME");
+        const char* restore = std::getenv("PRIMAL_TEST_STEP_RETURN_FRAME");
+        const u32 ordinal = frameCount_ + 1;
+        const bool stepping = step && ordinal == std::strtoul(step,nullptr,10);
+        const bool restoring = restore && ordinal == std::strtoul(restore,nullptr,10);
+        if (stepping || restoring) {
+            const char* pose = restoring ? std::getenv("SPGI_CAM") : stepCamera;
+            float x, y, z, pitch, yaw;
+            if (!pose || std::sscanf(pose,"%f,%f,%f,%f,%f",&x,&y,&z,&pitch,&yaw)!=5) std::exit(2);
+            camera_.Initialize({x,y,z},{pitch,yaw,0.f});
+            PRIMAL_LOG_STREAM(Info,"Render") << "[WorldLightFixture] camera frame=" << ordinal << " pose=" << pose;
+        }
     } else if (!std::getenv("SPGI_CAM_LOCK")) {
         camera_.Update(dt);
     }
@@ -3274,11 +3291,19 @@ void TestVulkanSponzaRenderGraph::Run() {
     if (!cmd->Begin()) return;
     // F0-11: 中立入口，传 RHIDeviceBase*（特化内部做后端分派与转型）。
     u64 passTimestampTicket=0;
+    int frameTimestampPair=-1;
     if (auto* const passTimestampEntry=pass_timestamp::GetEntry()) {
         passTimestampTicket=passTimestampEntry->Begin(device_,cmd,cmdHandle,frameIdx,renderSystem_.GetFrameFence(frameIdx),frameCount_);
+        if (passTimestampTicket) frameTimestampPair = passTimestampEntry->BeginPass(cmd,"FrameCommandBuffer",false);
     }
 
     TextureDesc targetDesc = renderSystem_.GetBackBufferDesc();
+    if (frameCount_ == 0 && std::getenv("PRIMAL_TEST_NATIVE_1080")) {
+        u32 extentX = 0, extentY = 0;
+        const bool valid = device_->GetTextureSize(backBuffer, extentX, extentY);
+        PRIMAL_LOG_STREAM(Info,"Render") << "[WorldGI.NativeExtent] image=" << (valid ? extentX : 0) << "x"
+            << (valid ? extentY : 0) << " desc=" << targetDesc.size.x << "x" << targetDesc.size.y;
+    }
     const char* requestedFrame = std::getenv("SPONZA_CAPTURE_FRAME");
     const u32 captureStart = requestedFrame
         ? static_cast<u32>(std::max(0, std::atoi(requestedFrame))) : 360u;
@@ -3782,6 +3807,9 @@ void TestVulkanSponzaRenderGraph::Run() {
         cmd->InsertBarrier(&toPresent, 1);
     }
 
+    if (frameTimestampPair >= 0) {
+        pass_timestamp::GetEntry()->EndPass(cmd,frameTimestampPair);
+    }
     const bool varianceCommandEnded=cmd->End();
 
     // T4.6.5 part 30.13 (X5 fix): pick render-done semaphore by acquired

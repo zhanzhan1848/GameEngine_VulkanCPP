@@ -87,6 +87,7 @@ namespace primal::graphics {
         const std::shared_ptr<const WorldSurfaceMaterial>& GetWorldSurface() const { return world_surface_; }
         void CertifySurfaceBakeTexture(u64 digest) { surface_bake_texture_digest_ = digest; }
         u64 GetSurfaceBakeDigest() const;
+        u64 GetWorldBounceSourceDigest() const;
         std::weak_ptr<void> SurfaceBakeLifetime() const { return surface_bake_lifetime_; }
         Material* GetMaterial() const { return material_; }
 

@@ -13,7 +13,9 @@ struct FusionInputs;
 // A single workgroup integrates a receiver on a coarse raster grid.
 class WorldBounceReference {
 public:
-    bool Initialize(rhi::RHIDeviceBase& device, rhi::ShaderHandle shader, u32 width, u32 height);
+    bool Initialize(rhi::RHIDeviceBase& device, rhi::ShaderHandle shader, u32 width, u32 height, u32 samples);
+    bool ReusesStaticInputs() const { return IsEnabled() && reuse_; }
+    void Invalidate() { for (auto& phase : phases_) phase.valid = false; }
     void Shutdown(rhi::RHIDeviceBase& device);
     bool IsEnabled() const { return pipeline_ != rhi::handles::INVALID_PIPELINE; }
     void AddPass(rendergraph::RenderGraph& graph, FusionInputs& fusion,
@@ -25,6 +27,7 @@ public:
 private:
     struct Slot {
         rhi::ResourceHandle texture{rhi::handles::INVALID_RESOURCE};
+        rhi::ResourceHandle work{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle uniform{rhi::handles::INVALID_RESOURCE};
         rhi::DescriptorSetHandle set{rhi::handles::INVALID_DESCRIPTOR_SET};
     };
@@ -34,6 +37,19 @@ private:
     rhi::PipelineHandle pipeline_{rhi::handles::INVALID_PIPELINE};
     rhi::ShaderHandle shader_{rhi::handles::INVALID_SHADER};
     rhi::TextureDesc output_desc_{};
+    struct Phase {
+        math::m4x4 inverse_view_projection{};
+        math::v2 jitter{};
+        u64 scene_epoch{}, capture_revision{};
+        rhi::ResourceHandle material{}, sky{};
+        bool valid{};
+    };
+    Phase phases_[16]{};
+    math::m4x4 previous_camera_{};
+    bool have_camera_{};
+    rhi::ResourceHandle cache_buffer_{rhi::handles::INVALID_RESOURCE};
+    bool reuse_{};
+    u32 samples_{};
     Slot slots_[3]{};
 };
 }

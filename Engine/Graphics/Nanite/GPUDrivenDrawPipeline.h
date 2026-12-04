@@ -428,6 +428,7 @@ public:
     void RemoveSurfaceBakeMaterialSource(const MaterialInstance* source);
     void SetSurfaceBakeMaterialSource(u32 id, MaterialInstance* source);
     u64 GetSurfaceBakeMaterialDigest(u32 id) const;
+    u64 GetWorldBounceMaterialDigest(u32 id) const;
     rhi::ResourceHandle GetMaterialDataBuffer() const { return global_material_data_buffer_; }
     rhi::ResourceHandle GetAlbedoTextureArray() const { return albedo_texture_array_; }
     // Read-only diagnostic access for the opt-in DDGI first-surface proof.

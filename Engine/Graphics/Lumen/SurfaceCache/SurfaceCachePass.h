@@ -207,6 +207,7 @@ public:
         view.grid_offsets = card_generator_.GetGridOffsetsBuffer();
         view.grid_cards = card_generator_.GetGridCardsBuffer();
         view.depth_atlas = depth_atlas_;               // T3.4 (D3)
+        view.material_capture_revision = &material_capture_revision_;
         view.atlas_size = atlas_size_;                 // == LumenConfig::surface_cache_atlas_size
         view.card_count = card_generator_.GetCardCount();
         view.max_card_count = card_generator_.GetMaxCardCount();
@@ -390,6 +391,8 @@ private:
     // T8.12 card-view capture state
     bool card_view_enabled_{ false };
     u32  card_view_cursor_{ 0 };          // face cursor over card indices
+    u64 material_capture_revision_{};
+    std::vector<u8> material_card_captured_;
     bool card_view_seeded_{ false };      // all faces captured at least once
     u32  card_view_faces_total_{ 0 };
     rhi::ResourceHandle card_view_depth_{ rhi::handles::INVALID_RESOURCE };  // scratch D32 (atlas-sized)

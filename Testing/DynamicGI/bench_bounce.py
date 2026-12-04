@@ -1,0 +1,151 @@
+"""Profile native Vulkan frame or pass queries independently from GPU image readback."""
+import argparse
+import collections
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[2]
+CAMERA = "1,1,-0.251,-89.9427,90"
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def distribution(data):
+    ordered = sorted(data)
+    return {"samples": len(data), "median": statistics.median(data),
+            "p95": ordered[math.ceil(.95*len(ordered))-1], "p99": ordered[math.ceil(.99*len(ordered))-1],
+            "worst": ordered[-1]}
+
+
+def read_measurements(lines, last, required):
+    gpu = collections.defaultdict(dict)
+    cpu = collections.defaultdict(dict)
+    rejected = collections.Counter()
+    expected = set(range(120, min(720, last - 3)))
+    for line in lines:
+        if "[VK_PASS_TIMESTAMP_AUDIT]" in line:
+            item = dict(re.findall(r"(\w+)=([^ ]+)", line))
+            frame = int(item.get("source_frame", -1))
+            if frame not in expected:
+                continue
+            key = item.get("pass", "")
+            if item.get("status") != "accepted":
+                rejected[f'{key}/{item.get("status","unknown")}'] += 1
+                continue
+            if item["occurrence"] != "0":
+                key += "." + item["occurrence"]
+            ms = float(item["elapsed_ns"]) / 1e6
+            if not math.isfinite(ms) or ms <= 0 or frame in gpu[key]:
+                rejected[key + "/invalid_or_duplicate"] += 1
+            else:
+                gpu[key][frame] = ms
+        elif "[FRAME_TIMING]" in line:
+            item = dict(re.findall(r"(\w+)=([^ ]+)", line))
+            frame = int(item.get("frame", -1))
+            if frame not in expected:
+                continue
+            if item.get("acquire_ok") != "1" or item.get("fence_valid") != "1":
+                rejected["frame_acquire_or_fence"] += 1
+                continue
+            for key in ["render_cpu_ms","interval_ms","submit_ms","endframe_ms","fence_ms","acquire_ms"]:
+                cpu[key][frame] = float(item[key])
+    missing = {key: sorted(expected - gpu[key].keys()) for key in required if gpu[key].keys() != expected}
+    return {"expected": len(expected), "unavailable": missing, "rejected": rejected,
+            "gpu_ms": {key: distribution(per_frame.values()) for key, per_frame in gpu.items() if per_frame},
+            "host_ms": {key: distribution(per_frame.values()) for key, per_frame in cpu.items()},
+            "valid_frame_window": not missing and not rejected and cpu["interval_ms"].keys() == expected}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--shader-root", type=Path, help="frozen root containing Engine/Graphics/Vulkan/shaders")
+    parser.add_argument("--reuse", action="store_true", help="cache invariant inputs at the same camera and actual raster jitter")
+    parser.add_argument("--shadow-pages", type=int, choices=range(17), default=0)
+    parser.add_argument("--scene", type=Path, help="two_room.py output; omit to render full Sponza and its sun")
+    parser.add_argument("--camera", help="x,y,z,pitch,yaw (degrees); defaults to saved Sponza or two-room pose")
+    parser.add_argument("--lights", type=Path, help="world-lights-v1 file (two-room defaults to its authored spot)")
+    parser.add_argument("--profile", choices=["frame","passes"], default="frame")
+    parser.add_argument("--mode", choices=["legacy","probes","64","128","256","512","2048"], required=True)
+    parser.add_argument("--frames", type=int, default=723, help="120 warmup frames, then up to 600 measured and 3 for fence retirement")
+    args = parser.parse_args()
+    if not 124 <= args.frames <= 723:
+        parser.error("need 124..723 frames")
+    binary = args.binary.resolve()
+    config = dict(PRIMAL_TEST_NATIVE_1080="1", PRIMAL_RENDER_SCALE="0.5", PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0",
+                  PRIMAL_FIXED_DT="0.016", PRIMAL_FRAME_TIMING="1", SPONZA_TIMING_ONLY="1", SPONZA_REFERENCE="1",
+                  SPGI_CAM_LOCK="1", SPONZA_MAX_FRAMES=str(args.frames), PRIMAL_RG_TIMESTAMPS="0",
+                  PRIMAL_VK_PASS_TIMESTAMP_AUDIT="1", PRIMAL_VK_BOUNCE_TIMESTAMPS="all" if args.profile == "passes" else "1",
+                  PRIMAL_VK_WORLD_LIGHTS="0" if args.mode == "legacy" else "1", PRIMAL_SC_OWNER_CARD_DIRECTORY="1",
+                  DDGI_RAY_SAMPLE="7", DDGI_MEASURED_GEOMETRY="1", SPGI_DDGI_VISIBILITY="2")
+    scene = args.scene.resolve() if args.scene else ROOT / "EngineTest/assets"
+    if args.scene:
+        config.update(PRIMAL_TEST_ASSET_DIR=str(scene), PRIMAL_TEST_MODEL="rooms.model",
+                      PRIMAL_SDF_CACHE_PATH=str(scene / "rooms.sdf.cache"), PRIMAL_TEST_LIGHT_FILE=str(scene / "lights.txt"),
+                      SPONZA_FIT_AUTO="1", SPONZA_FIT_SPACING="0.5", SPGI_CAM=CAMERA,
+                      PRIMAL_DIRECT_LIGHT="0,0,0", PRIMAL_DDGI_LIGHT="0,0,0", PRIMAL_GI_SKY_INTENSITY="0")
+    if args.lights:
+        config["PRIMAL_TEST_LIGHT_FILE"] = str(args.lights.resolve())
+    if args.camera:
+        config["SPGI_CAM"] = args.camera
+    workdir = args.shader_root.resolve() if args.shader_root else ROOT
+    shader_dir = workdir / "Engine/Graphics/Vulkan/shaders"
+    config["PRIMAL_SHADER_ROOT"] = str(workdir)
+    config["PRIMAL_VK_LIGHT_SHADOW_PAGES"] = str(args.shadow_pages)
+    if args.reuse:
+        config["PRIMAL_VK_WORLD_BOUNCE_REUSE"] = "1"
+    config.setdefault("PRIMAL_TEST_ASSET_DIR", str(scene))
+    required = ["FrameCommandBuffer"]
+    if args.mode.isdigit():
+        required.append("WorldBounceReference")
+        if args.mode == "2048":
+            config["PRIMAL_VK_WORLD_BOUNCE_REFERENCE"] = "1"
+        else:
+            config["PRIMAL_VK_WORLD_BOUNCE_SAMPLES"] = args.mode
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("LUMEN_COMPARE_", "PRIMAL_", "DDGI_", "SPGI_", "SPONZA_", "GI_", "SC_"))}
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    model = scene / config.get("PRIMAL_TEST_MODEL","Sponza.model")
+    light_file = config.get("PRIMAL_TEST_LIGHT_FILE")
+    artifacts = {str(path.relative_to(shader_dir)): digest(path) for path in sorted(shader_dir.rglob("*.spv"))}
+    shader_manifest = json.dumps(artifacts, sort_keys=True).encode()
+    run = {"vulkan_shader_manifest_sha256": hashlib.sha256(shader_manifest).hexdigest(), "binary_sha256": digest(binary), "environment": config, "model_sha256": digest(model), "mode": args.mode,
+           "light_source": light_file or "Sponza sun entity 7001",
+           "lights_sha256": digest(Path(light_file)) if light_file else None}
+    (out / "run.json").write_text(json.dumps(run, indent=2) + "\n")
+    with (out / "render.log").open("w") as log:
+        subprocess.run([str(binary)], cwd=workdir, env=env | config, check=True, stdout=log, stderr=subprocess.STDOUT)
+    log = (out / "render.log").read_text(errors="replace")
+    if ("[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080" not in log or " render=1920x1080" not in log or
+        "[Vulkan validation] ERROR:" in log or f"clean exit at frame {args.frames}" not in log):
+        raise ValueError("invalid resolution, render or session completion")
+    metrics = read_measurements(log.splitlines(), args.frames, required)
+    metrics.update(unit="ms", mode=args.mode, profile=args.profile, internal_and_present=[1920,1080],
+                   frame_gpu_budget_ms=1000/30, frames=args.frames,
+                   scope="one submitted graphics command buffer per rendered frame")
+    if args.mode.isdigit():
+        resolution = re.search(rf"\[WorldBounceReference\] grid=(\d+)x(\d+) cosine_samples={args.mode}\b", log)
+        if not resolution:
+            raise ValueError("configured estimator not active")
+        metrics["workgroup_grid"] = list(map(int, resolution.groups()))
+        metrics["max_primary_rays_per_frame"] = int(resolution[1]) * int(resolution[2]) * int(args.mode)
+    for marker, name in (("[SunContract] ", "render_contract"), ("[ScreenProbeGI] Initialized", "screen_probes")):
+        match = [line.split(marker)[1] for line in log.splitlines() if marker in line]
+        if match:
+            metrics[name] = json.loads(match[-1]) if name == "render_contract" else match[-1]
+    (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+    print(json.dumps({k: metrics[k] for k in ["mode","expected","valid_frame_window","rejected","gpu_ms","host_ms"]}))
+
+
+if __name__ == "__main__":
+    main()

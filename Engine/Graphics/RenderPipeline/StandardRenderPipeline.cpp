@@ -21,6 +21,7 @@
 
 #include "Graphics/RHI/Core/RHICommand.h"
 #include "Graphics/RHI/Core/RHIMath.h"
+#include "Graphics/RHI/Core/CardSurfaceIdentity.h"
 #include "Graphics/RHI/Core/RHIGpuMesh.h"  // T4.3: detail-SDF slot selection
 #include "Graphics/Nanite/GPUDrivenDrawPipeline.h"
 #include "Graphics/Nanite/GPUCullingPipeline.h"
@@ -138,6 +139,7 @@ void StandardRenderPipeline::CaptureWorldLights(const RenderScene& scene) {
 void StandardRenderPipeline::RefreshLightingHistory() {
     if (gi_history_dirty_) {
         gi_history_dirty_ = false;
+        world_bounce_reference_.Invalidate();
         const u32 now = static_cast<u32>(frameCount_);
         if (ddgi_pass_ && ddgi_pass_->IsInitialized()) {
             for (u32 vi=0; vi<ddgi_volume_count_; ++vi)
@@ -224,6 +226,10 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
         }
     }
     auto& surfaceDraw=nanite::GPUDrivenDrawPipeline::Get();
+    if (world_bounce_reference_.ReusesStaticInputs() && geometryReady) {
+        frame.scene_epoch = surface_scene_epoch_;
+        if (world_bounce_material_signature_) frame.immutable_material = surfaceDraw.GetMaterialDataBuffer();
+    }
     frame.surface_table = frame.surface_geometry = slot.table;
     frame.surface_table_bytes = frame.surface_geometry_bytes = 16;
     if (surfaceDraw.HasWorldSurfaceMaterials() && geometryReady) {
@@ -1895,12 +1901,19 @@ void StandardRenderPipeline::InitializeSubsystems() {
     // 否则 blit/deferred/gi_gather/fusion 系模块全部 INVALID、RG 输出链空转。
     world_lights_enabled_ = (product_world_gi_ && device_->GetPlatform() == RHIPlatform::Vulkan) ||
                             WantsWorldLights(device_->GetPlatform());
+    u32 bounceSamples = 0;
+    if (const char* option = std::getenv("PRIMAL_VK_WORLD_BOUNCE_SAMPLES"); option) {
+        for (u32 count : {64u, 128u, 256u, 512u}) {
+            if (std::to_string(count) == option) bounceSamples = count;
+        }
+    }
     if (const char* option = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REFERENCE");
-        world_lights_enabled_ && option && std::strcmp(option, "1") == 0) {
+        option && std::strcmp(option, "1") == 0) bounceSamples = 2048;
+    if (world_lights_enabled_ && bounceSamples) {
         auto bytes = SelfLoadShaderSource("Lumen/WorldBounceReference.comp", device_->GetPlatform(), ShaderStage::Compute, "");
         const auto shader = bytes.empty() ? handles::INVALID_SHADER
             : device_->CreateShader(bytes.data(),bytes.size(),ShaderStage::Compute,"main");
-        if (!world_bounce_reference_.Initialize(*device_,shader,render_width_,render_height_))
+        if (!world_bounce_reference_.Initialize(*device_,shader,render_width_,render_height_,bounceSamples))
             PRIMAL_LOG_STREAM(Error,"Render") << "[WorldBounceReference] initialization failed";
     }
     world_shadow_pages_ = 0;
@@ -3274,6 +3287,22 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
         if (!scene_snapshot_->NeedsFullRebuild() &&
             liveProxies != snapshot_proxy_count_) {
             scene_snapshot_->MarkFullRebuild();
+        }
+        if (world_bounce_reference_.ReusesStaticInputs()) {
+            const auto& instances = scene_snapshot_->GetInstanceData();
+            auto& draw = nanite::GPUDrivenDrawPipeline::Get();
+            const u64 bindings[]{draw.GetMaterialDataBuffer(),draw.GetAlbedoTextureArray(),draw.GetNormalTextureArray()};
+            u64 signature = instances.empty() ? 0 : rhi::card_surface_identity::Hash(bindings,sizeof(bindings));
+            for (const auto& instance : instances) {
+                const u64 digest = draw.GetWorldBounceMaterialDigest(instance.material_id);
+                if (!digest) {signature = 0; break;}
+                signature = rhi::card_surface_identity::Hash(&digest,sizeof(digest),signature);
+            }
+            if (world_bounce_material_signature_ != signature) {
+                world_bounce_material_signature_ = signature;
+                scene_snapshot_->MarkFullRebuild();
+                gi_history_dirty_ = true;
+            }
         }
         if (surface_cache_pass_ && surface_cache_pass_->StaticPagesEnabled()) {
             const auto& current = scene_snapshot_->GetInstanceData();
@@ -5116,7 +5145,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // contribution (T8.7 A/B: SSGI ≈ 0 where SPGI exists). Policy: SPGI
     // active ⇒ SSGI passes skipped; SSGI_FORCE=1 keeps both for A/B.
     const bool spgiActive = screen_probe_pass_ && screen_probe_pass_->IsInitialized();
-    const bool ssgiSuppressed = spgiActive && !std::getenv("SSGI_FORCE");
+    const bool ssgiSuppressed = (spgiActive || world_bounce_reference_.ReusesStaticInputs()) && !std::getenv("SSGI_FORCE");
     if (!lmMutex && ssgi_pass_ && ssgi_pass_->IsInitialized() && hzb_system_ && !ssgiSuppressed) {
         auto gbufferNormalSSGI = gbufferInRG ? gbufferNormalRG : graph.ImportResource("GBufferNormal_SSGI", gpuDraw.GetGBufferNormal());
         auto gbufferDepthSSGI = gbufferInRG ? gbufferDepthRG : graph.ImportResource("GBufferDepth_SSGI", gpuDraw.GetGBufferDepthSampleable());
@@ -5179,7 +5208,8 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // ========================================================================
 
     lumen::ScreenProbeGIOutput spgiOut;
-    if (!lmMutex && screen_probe_pass_ && screen_probe_pass_->IsInitialized() && frameCount_ > 0) {
+    if (!lmMutex && screen_probe_pass_ && screen_probe_pass_->IsInitialized() && frameCount_ > 0 &&
+        (!world_bounce_reference_.ReusesStaticInputs() || neural_capture_module_ || neural_denoise_module_ || neural_nr_module_)) {
         // [WRC] A3（fallback_spgi_to_wrc 边）：远场段优先消费 WRC。near volume
         // 的 cache view + 消费计数缓冲传入；边关断/WRC 未启用 → 空视图
         // （shader 走冻结的 DDGI 回退边，行为与 A3 前一致）。
@@ -8105,7 +8135,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     // contribution (T8.7 A/B: SSGI ≈ 0 where SPGI exists). Policy: SPGI
     // active ⇒ SSGI passes skipped; SSGI_FORCE=1 keeps both for A/B.
     const bool spgiActive = screen_probe_pass_ && screen_probe_pass_->IsInitialized();
-    const bool ssgiSuppressed = spgiActive && !std::getenv("SSGI_FORCE");
+    const bool ssgiSuppressed = (spgiActive || world_bounce_reference_.ReusesStaticInputs()) && !std::getenv("SSGI_FORCE");
     if (!lmMutex && ssgi_pass_ && ssgi_pass_->IsInitialized() && hzb_system_ && !ssgiSuppressed) {
             auto gbufferNormalSSGI = graph.ImportResource("GBufferNormal_SSGI", gpuDraw.GetGBufferNormal());
             auto gbufferDepthSSGI = graph.ImportResource("GBufferDepth_SSGI", gpuDraw.GetGBufferDepthSampleable());
@@ -8132,7 +8162,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 
         // --- SPGI (Screen Probe GI) ---
         lumen::ScreenProbeGIOutput spgiOut;
-        if (!lmMutex && screen_probe_pass_ && screen_probe_pass_->IsInitialized() && frameCount_ > 0) {
+        if (!lmMutex && screen_probe_pass_ && screen_probe_pass_->IsInitialized() && frameCount_ > 0 &&
+        (!world_bounce_reference_.ReusesStaticInputs() || neural_capture_module_ || neural_denoise_module_ || neural_nr_module_)) {
             // T2.2: DDGI probe fallback for miss rays
             if (ddgi_pass_ && ddgi_pass_->IsInitialized()) {
                 if (settings_.lumen.axes.fallback_spgi_to_ddgi) {

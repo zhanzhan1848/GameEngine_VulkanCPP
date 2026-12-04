@@ -14,14 +14,32 @@
 namespace primal::graphics::rhi::pass_timestamp {
 // Sponza diagnostic only. Native query pools never enter production RG stats.
 class Audit {
-    static constexpr uint32_t MaxPairs=48, QueryCount=MaxPairs*2;
+    static constexpr uint32_t MaxPairs=192, QueryCount=MaxPairs*2;
     struct Pair {char name[80]{};uint32_t graph=0,occurrence=0,first=0;bool start=false,end=false,graphics=false;};
     struct Slot {VkQueryPool pool=VK_NULL_HANDLE;std::array<Pair,MaxPairs> pairs{};uint32_t count=0,graphs=0;bool reset=false,overflow=false;std::chrono::steady_clock::time_point begin{};};
     BoundTickets owner_;std::array<Slot,3> slots_{};VulkanDevice* device_=nullptr;VulkanCommandBuffer* cmd_=nullptr;
     uint32_t active_=~0u,graph_=0,validBits_=0;uint64_t nextTicket_=0;double period_=0;
     static bool Enabled(){static const bool v=[] {const char* p=std::getenv("PRIMAL_VK_PASS_TIMESTAMP_AUDIT");return p&&std::strcmp(p,"1")==0;}();return v;}
-    static bool Selected(uint64_t f){return f>=128 && f<=240 && (f-128)%16==0;}
-    static bool Requested(const char* s){for(const char* x:{"DDGIGIGather","LumenDDGI","LumenDDGI_Far","ScreenProbeGI","EnvironmentVisibility.Trace","EnvironmentVisibility.Resolve","LumenSurfaceCache","DeferredLighting","FinalBlit"})if(std::strcmp(x,s)==0)return true;return false;}
+    static int ContinuousProfile() {
+        static const int selected = [] {
+            const char* mode = std::getenv("PRIMAL_VK_BOUNCE_TIMESTAMPS");
+            if (mode && std::strcmp(mode, "all") == 0) return 2;
+            return mode && std::strcmp(mode, "1") == 0 ? 1 : 0;
+        }();
+        return selected;
+    }
+    static bool Selected(uint64_t frame) {
+        if (ContinuousProfile()) return frame >= 120 && frame < 720;
+        return frame >= 128 && frame <= 240 && (frame - 128) % 16 == 0;
+    }
+    static bool Requested(const char* name) {
+        if (ContinuousProfile() == 2) return true;
+        if (ContinuousProfile() == 1) return std::strcmp(name, "FrameCommandBuffer") == 0 ||
+                                             std::strcmp(name, "WorldBounceReference") == 0;
+        for (const char* pass : {"DDGIGIGather","LumenDDGI","LumenDDGI_Far","ScreenProbeGI","EnvironmentVisibility.Trace","EnvironmentVisibility.Resolve","LumenSurfaceCache","DeferredLighting","FinalBlit"})
+            if (std::strcmp(pass, name) == 0) return true;
+        return false;
+    }
     static void Log(const char* s){primal::diag::Emit(primal::diag::kLevelInfo,"Render",s);}
     static void Reject(uint64_t frame,uint32_t slot,const char* reason){char out[256];std::snprintf(out,sizeof(out),"[VK_PASS_TIMESTAMP_AUDIT] source_frame=%llu slot=%u status=%s",(unsigned long long)frame,slot,reason);Log(out);}
     bool Pools(VulkanDevice* v){
@@ -49,7 +67,7 @@ class Audit {
                 (unsigned long long)ticket->frame,(unsigned long long)readFrame,slot,p.graph,p.name,p.occurrence,p.first,p.first+1,(unsigned long long)(uintptr_t)data.pool,(unsigned long long)ticket->generation,(unsigned long long)ticket->command,(unsigned long long)ticket->fence,(unsigned long long)ticket->ticket,(unsigned long long)ticket->serial,(unsigned long long)serial,(unsigned long long)owner_.binding.Generation(),elapsed,unsigned(called),int(result),(unsigned long long)q[0].tick,(unsigned long long)q[1].tick,(unsigned long long)q[0].available,(unsigned long long)q[1].available,validBits_,period_,duration,status);Log(out);
         }
         if(!data.graphs)Reject(ticket->frame,slot,"no_executed_graph");
-        for(uint32_t g=0;g<data.graphs && g<4;++g)for(int j=0;j<9;++j)if(!seen[g][j]){char out[256];std::snprintf(out,sizeof(out),"[VK_PASS_TIMESTAMP_AUDIT] source_frame=%llu read_frame=%llu slot=%u graph=%u pass=%s status=missing",(unsigned long long)ticket->frame,(unsigned long long)readFrame,slot,g+1,names[j]);Log(out);}
+        if (!ContinuousProfile()) for(uint32_t g=0;g<data.graphs && g<4;++g)for(int j=0;j<9;++j)if(!seen[g][j]){char out[256];std::snprintf(out,sizeof(out),"[VK_PASS_TIMESTAMP_AUDIT] source_frame=%llu read_frame=%llu slot=%u graph=%u pass=%s status=missing",(unsigned long long)ticket->frame,(unsigned long long)readFrame,slot,g+1,names[j]);Log(out);}
         if(data.overflow)Log("[VK_PASS_TIMESTAMP_AUDIT] status=capacity_overflow");owner_.tickets.Retire(slot,ticket->generation);
     }
 public:
@@ -70,12 +88,29 @@ public:
         vkCmdResetQueryPool(cmd->GetNativeCmdBuffer(),s.pool,0,QueryCount);active_=slot;cmd_=cmd;return ticket;
     }
     void Graph(VulkanCommandBuffer* cmd){if(active_!=~0u&&cmd==cmd_){++graph_;slots_[active_].graphs=graph_;if(graph_>4)slots_[active_].overflow=true;}}
-    int BeginPass(VulkanCommandBuffer* cmd,const char* name,bool graphics){
-        if(active_==~0u||cmd!=cmd_||!Requested(name)||graph_==0||graph_>4)return -1;auto& s=slots_[active_];
-        if(s.count>=MaxPairs){s.overflow=true;return -1;}const uint32_t i=s.count++;auto& p=s.pairs[i];p={};std::snprintf(p.name,sizeof(p.name),"%s",name);p.graph=graph_;p.first=i*2;p.graphics=graphics;
-        for(uint32_t j=0;j<i;++j)if(s.pairs[j].graph==graph_&&std::strcmp(s.pairs[j].name,name)==0)++p.occurrence;
-        if(!graphics && s.reset && s.pool && cmd->GetNativeCmdBuffer() && cmd->IsRecordingOutsideRenderPass()) {vkCmdWriteTimestamp(cmd->GetNativeCmdBuffer(),VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.pool,p.first);p.start=true;}
-        return int(i);
+    int BeginPass(VulkanCommandBuffer* cmd, const char* name, bool graphics) {
+        const bool frame = ContinuousProfile() && std::strcmp(name, "FrameCommandBuffer") == 0;
+        if (active_ == ~0u || cmd != cmd_ || !Requested(name) || (!frame && !graph_) || graph_ > 4) return -1;
+        auto& slot = slots_[active_];
+        if (slot.count >= MaxPairs) {slot.overflow = true; return -1;}
+        const uint32_t index = slot.count++;
+        auto& pair = slot.pairs[index];
+        pair = {};
+        std::snprintf(pair.name, sizeof(pair.name), "%s", name);
+        pair.graph = graph_;
+        pair.first = index * 2;
+        // The full-profile markers enclose BeginRenderPass/EndRenderPass.
+        // Both native timestamp writes must run outside the render pass.
+        pair.graphics = graphics && ContinuousProfile() != 2;
+        for (uint32_t i = 0; i < index; ++i) {
+            if (slot.pairs[i].graph == graph_ && std::strcmp(slot.pairs[i].name,name) == 0) ++pair.occurrence;
+        }
+        if (!pair.graphics && slot.reset && slot.pool && cmd->GetNativeCmdBuffer() && cmd->IsRecordingOutsideRenderPass()) {
+            const VkPipelineStageFlagBits stage = frame ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+            vkCmdWriteTimestamp(cmd->GetNativeCmdBuffer(),stage,slot.pool,pair.first);
+            pair.start = true;
+        }
+        return int(index);
     }
     void EndPass(VulkanCommandBuffer* cmd,int index){if(active_==~0u||cmd!=cmd_||index<0)return;auto& s=slots_[active_];auto& p=s.pairs[uint32_t(index)];if(p.start && cmd->GetNativeCmdBuffer() && cmd->IsRecordingOutsideRenderPass()){vkCmdWriteTimestamp(cmd->GetNativeCmdBuffer(),VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.pool,p.first+1);p.end=true;}}
     void Commit(uint32_t slot,uint64_t cmd,uint64_t fence,uint64_t frame,uint64_t ticket,bool ended,bool submitted){if(!ticket)return;if(!owner_.tickets.Commit(slot,cmd,fence,frame,ticket,ended,submitted))Reject(frame,slot,"submission_not_certified");active_=~0u;cmd_=nullptr;}

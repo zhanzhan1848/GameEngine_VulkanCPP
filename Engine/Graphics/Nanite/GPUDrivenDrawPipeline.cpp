@@ -282,6 +282,11 @@ std::shared_ptr<const WorldSurfaceMaterial> GPUDrivenDrawPipeline::GetWorldSurfa
     return it->second.instance->GetWorldSurface();
 }
 
+u64 GPUDrivenDrawPipeline::GetWorldBounceMaterialDigest(u32 id) const {
+    const auto it = surface_bake_materials_.find(id);
+    return it == surface_bake_materials_.end() || it->second.lifetime.expired() ? 0 : it->second.instance->GetWorldBounceSourceDigest();
+}
+
 u64 GPUDrivenDrawPipeline::GetSurfaceBakeMaterialDigest(u32 id) const {
     const auto it = surface_bake_materials_.find(id);
     return it == surface_bake_materials_.end() || it->second.lifetime.expired() ? 0 : it->second.instance->GetSurfaceBakeDigest();

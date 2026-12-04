@@ -19,11 +19,16 @@ def main():
     p.add_argument("--binary", type=Path, required=True)
     p.add_argument("--render-scale", type=float, default=0.5)
     p.add_argument("--frame", type=int, default=48)
+    p.add_argument("--reuse", action="store_true", help="reuse only exact matches of verified static world-space input")
+    p.add_argument("--native-1080", action="store_true", help="request and verify 1920x1080 render and present textures")
     p.add_argument("--passes", default="DeferredLighting")
     initial = p.add_mutually_exclusive_group()
     initial.add_argument("--dark", action="store_true", help="submit an explicit empty light list")
     initial.add_argument("--lights", type=Path, help="initial world-lights-v1 file")
-    p.add_argument("--bounce-reference", action="store_true", help="use deterministic one-bounce world integration")
+    bounce = p.add_mutually_exclusive_group()
+    bounce.add_argument("--bounce-reference", action="store_true", help="use the deterministic 2048-ray one-bounce reference")
+    bounce.add_argument("--bounce-samples", type=int, choices=[64, 128, 256, 512],
+                        help="measure a reduced ray budget with the same integration and scene")
     p.add_argument("--legacy", action="store_true", help="baseline legacy light consumers")
     p.add_argument("--camera", default="1.5,1.5,-1.4,-15,130")
     p.add_argument("--sample-frames", type=int, nargs="+", default=[],
@@ -31,6 +36,7 @@ def main():
     p.add_argument("--texture-roi", action="append", default=[], metavar="PASS/NAME@X,Y,W,H",
                    help="read a native texture rectangle instead of full producer outputs")
     p.add_argument("--step-frame", type=int, help="1-based frame to publish the new state before drawing")
+    p.add_argument("--step-camera", help="x,y,z,pitch,yaw camera pose on the step frame")
     p.add_argument("--step-lights", type=Path, help="complete replacement world-lights-v1 file")
     p.add_argument("--door-height", type=float, help="world Y translation of the closed room's door in metres")
     p.add_argument("--return-frame", type=int, help="1-based frame to restore the initial lights and door pose")
@@ -44,8 +50,8 @@ def main():
     if any(f < 1 or f > args.frame for f in args.sample_frames):
         p.error("sample frames must be within the run")
     frames = sorted(set(args.sample_frames + [args.frame]))
-    if bool(args.step_frame) != (args.step_lights is not None or args.door_height is not None):
-        p.error("a step requires a frame and a lamp list or a door translation")
+    if bool(args.step_frame) != (args.step_camera is not None or args.step_lights is not None or args.door_height is not None):
+        p.error("a step requires a frame and a light, door or camera state")
     if args.step_frame is not None and not 1 <= args.step_frame <= args.frame:
         p.error("step frame must be within the run")
     if args.return_frame is not None and (args.step_frame is None or not args.step_frame < args.return_frame <= args.frame):
@@ -75,13 +81,22 @@ def main():
     for key, value in (("PRIMAL_TEST_STEP_FRAME", args.step_frame),
                        ("PRIMAL_TEST_STEP_LIGHT_FILE", args.step_lights.resolve() if args.step_lights else None),
                        ("PRIMAL_TEST_STEP_DOOR_Y", args.door_height),
+                       ("PRIMAL_TEST_STEP_CAMERA", args.step_camera),
                        ("PRIMAL_TEST_STEP_RETURN_FRAME", args.return_frame)):
         if value is None:
             env.pop(key, None)
         else:
             env[key] = str(value)
+    env.pop("PRIMAL_VK_WORLD_BOUNCE_REFERENCE", None)
+    env.pop("PRIMAL_VK_WORLD_BOUNCE_SAMPLES", None)
+    if args.reuse:
+        env["PRIMAL_VK_WORLD_BOUNCE_REUSE"] = "1"
+    if args.native_1080:
+        env["PRIMAL_TEST_NATIVE_1080"] = "1"
     if args.bounce_reference:
         env["PRIMAL_VK_WORLD_BOUNCE_REFERENCE"] = "1"
+    elif args.bounce_samples:
+        env["PRIMAL_VK_WORLD_BOUNCE_SAMPLES"] = str(args.bounce_samples)
     if args.texture_roi:
         env["LUMEN_COMPARE_TEXTURE_ROIS"] = ";".join(args.texture_roi)
     env.pop("PRIMAL_SKY_IBL", None)
@@ -107,8 +122,12 @@ def main():
                    f"model path: {scene}/rooms.model", f"Loading HDR: {scene}/textures/hdr/sunset.hdr"):
         if marker not in log:
             raise ValueError(f"fixture input was not consumed: {marker}")
-    if args.bounce_reference and "[WorldBounceReference] grid=" not in log:
-        raise ValueError("world-space reference pipeline was not initialized")
+    expected_samples = 2048 if args.bounce_reference else args.bounce_samples
+    if expected_samples and not re.search(rf"\[WorldBounceReference\] grid=\d+x\d+ cosine_samples={expected_samples} ", log):
+        raise ValueError("requested bounce sample budget was not initialized")
+    if args.native_1080 and ("[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080" not in log or
+                             " render=1920x1080" not in log):
+        raise ValueError("render and present images did not both reach native 1920x1080")
     steps = []
     for f, restoring in ((args.step_frame, 0), (args.return_frame, 1)):
         if f is None:
@@ -116,9 +135,11 @@ def main():
         match = re.search(rf"\[WorldLightFixture\] step frame={f} restore={str(bool(restoring)).lower()} geometry_before=(\d+) geometry_after=(\d+)", log)
         if not match or args.door_height and match[1] == match[2]:
             raise ValueError(f"fixture state was not applied at frame {f}")
+        if args.step_camera and f"[WorldLightFixture] camera frame={f} pose={args.camera if restoring else args.step_camera}" not in log:
+            raise ValueError("camera event was not applied")
         steps.append({"frame": f, "restored": bool(restoring), "geometry_before": int(match[1]), "geometry_after": int(match[2])})
     manifest = {"bounce_reference": env.get("PRIMAL_VK_WORLD_BOUNCE_REFERENCE") == "1",
-                "texture_rois": args.texture_roi, "steps": steps, "sample_frames": frames, "door_height": args.door_height,
+                "bounce_samples": expected_samples, "texture_rois": args.texture_roi, "steps": steps, "sample_frames": frames, "door_height": args.door_height,
                 "step_lights_sha256": hashlib.sha256(args.step_lights.read_bytes()).hexdigest() if args.step_lights else None,
                 "reference_sha256": hashlib.sha256((scene / "reference.json").read_bytes()).hexdigest(),
                 "lights_sha256": hashlib.sha256(lamp_file.read_bytes()).hexdigest(),

@@ -36,6 +36,7 @@ struct SurfaceCacheView {
     /// 可选：管线侧把 atlas 以某个 RG 名字 import 后回填（视图本身不建图）。
     rendergraph::RGResourceHandle lighting_rg{};
 
+    const u64* material_capture_revision{}; ///< Read on the render thread after the card capture pass.
     u32 atlas_size = 0;       ///< == SurfaceCachePass::GetAtlasSize()（来自 LumenConfig）
     u32 card_count = 0;       ///< 当前帧实际分配的卡片数（CardGenerator::GetCardCount，活跃值）
     u32 max_card_count = 0;   ///< 卡片缓冲容量（CardGenerator::GetMaxCardCount == LumenConfig::surface_cache_max_cards）
