@@ -1,6 +1,7 @@
 """Profile native Vulkan frame or pass queries independently from GPU image readback."""
 import argparse
 import collections
+import csv
 import hashlib
 import json
 import math
@@ -24,6 +25,25 @@ def distribution(data):
     return {"samples": len(data), "median": statistics.median(data),
             "p95": ordered[math.ceil(.95*len(ordered))-1], "p99": ordered[math.ceil(.99*len(ordered))-1],
             "worst": ordered[-1]}
+
+
+def other_engine_processes(renderer_pid):
+    if os.name == "nt":
+        listing = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"],
+                                          encoding="oem", errors="replace")
+        processes = ((row[1], row[0]) for row in csv.reader(listing.splitlines()) if row)
+    else:
+        listing = subprocess.check_output(["ps", "-A", "-o", "pid=,comm="], text=True)
+        processes = (line.strip().split(maxsplit=1) for line in listing.splitlines())
+
+    others = []
+    for pid, command in processes:
+        name = Path(command).name
+        if int(pid) != renderer_pid and re.fullmatch(
+                r"(?:Test(?:Fluid|Vulkan|Metal|Modular)\w*|Primal(?:Player|Editor_Avalonia))(?:\.exe)?",
+                name, re.IGNORECASE):
+            others.append(f"{pid} {command}")
+    return others
 
 
 def read_measurements(lines, last, required, start=120, stop=720, all_passes=False):
@@ -180,7 +200,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     model = scene / config.get("PRIMAL_TEST_MODEL","Sponza.model")
     light_file = config.get("PRIMAL_TEST_LIGHT_FILE")
-    artifacts = {str(path.relative_to(shader_dir)): digest(path) for path in sorted(shader_dir.rglob("*.spv"))}
+    artifacts = {path.relative_to(shader_dir).as_posix(): digest(path) for path in sorted(shader_dir.rglob("*.spv"))}
     shader_manifest = json.dumps(artifacts, sort_keys=True).encode()
     run = {"vulkan_shader_manifest_sha256": hashlib.sha256(shader_manifest).hexdigest(), "binary_sha256": digest(binary), "environment": config, "model_sha256": digest(model), "mode": args.mode,
            "light_source": light_file or "Sponza sun entity 7001",
@@ -191,12 +211,7 @@ def main():
         with subprocess.Popen([str(binary)], cwd=workdir, env=env | config, stdout=log, stderr=subprocess.STDOUT) as process:
             overlapping = set()
             while process.poll() is None:
-                listing = subprocess.check_output(["ps","-A","-o","pid=,comm="],text=True)
-                others = []
-                for line in listing.splitlines():
-                    pid, command = line.strip().split(maxsplit=1)
-                    if int(pid) != process.pid and re.fullmatch(r"Test(?:Fluid|Vulkan|Metal|Modular)\w*|Primal(?:Player|Editor_Avalonia)",Path(command).name):
-                        others.append(line.strip())
+                others = other_engine_processes(process.pid)
                 overlapping.update(others)
                 print(json.dumps([time.time(),others]),file=observations,flush=True)
                 try:

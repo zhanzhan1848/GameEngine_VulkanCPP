@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a bounded, locked-camera Sponza reference capture (macOS)."""
+"""Run a bounded, locked-camera Sponza reference capture."""
 import argparse
 import hashlib
 import json
@@ -36,6 +36,19 @@ def _sha256(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()[:16]
+
+
+def write_capture_png(capture, png):
+    from m6_gi_verify import write_png
+
+    with capture.open("rb") as stream:
+        magic, size, maximum = stream.readline(), stream.readline(), stream.readline()
+        if magic != b"P6\n" or maximum != b"255\n":
+            raise ValueError(f"unsupported capture header in {capture}")
+        width, height = map(int, size.split())
+        if width <= 0 or height <= 0:
+            raise ValueError(f"invalid capture dimensions in {capture}")
+        write_png(png, width, height, stream.read())
 
 
 def _parse_rgb(value):
@@ -416,9 +429,8 @@ def main():
         print(f"Capture failed or timed out; inspect {log}")
         return 1
     png = output / "frame.png"
-    converted = subprocess.run(["sips", "-s", "format", "png", str(capture), "--out", str(png)],
-                               stdout=subprocess.DEVNULL, check=False)
-    print(png if converted.returncode == 0 else capture)
+    write_capture_png(capture, png)
+    print(png)
     print(f"Log: {log}")
     errors = log.read_text(errors="replace").count("[Vulkan validation] ERROR:")
     if errors:
