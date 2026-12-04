@@ -4,7 +4,9 @@
 #include "../RHI/Core/RHIDevice.h"
 #include "../RHI/Core/RHIMeshAsset.h"
 #include "GPUCullingPipeline.h"
+#include <array>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <iostream>
 
@@ -154,6 +156,9 @@ public:
                                rhi::ResourceHandle normal_tex,
                                rhi::ResourceHandle orm_tex,
                                std::shared_ptr<const WorldSurfaceMaterial> surface = {});
+
+    u32 RegisterContentMaterial(const std::array<u32, 3>& textureIds,
+                                std::shared_ptr<const WorldSurfaceMaterial> surface);
 
     void SetTextureArrays(rhi::ResourceHandle albedo_array,
                           rhi::ResourceHandle normal_array,
@@ -541,7 +546,6 @@ private:
     u32 cluster_map_entry_count_{ 0 };
     rhi::ResourceHandle global_instance_data_buffer_{ rhi::handles::INVALID_RESOURCE }; // Instance ID -> World Matrix
     rhi::ResourceHandle global_material_data_buffer_{ rhi::handles::INVALID_RESOURCE }; // Material Data (for material sampling)
-    bool owns_material_data_buffer_{ false };     // True if pipeline allocated a dummy buffer
     bool placeholder_textures_layout_done_{ false }; // True after first Execute transitions placeholder arrays to ShaderResource
 
     // 🎨 Texture arrays for material sampling
@@ -561,6 +565,10 @@ private:
     rhi::ResourceHandle editor_orm_array_{ rhi::handles::INVALID_RESOURCE };
     u32 editor_array_layers_{ 0 };
     u32 editor_next_texture_layer_{1};
+    // Only the content loader supplies immutable, process-unique texture IDs.
+    std::vector<std::optional<std::array<u32, 3>>> content_material_textures_;
+    u32 editor_material_revision_{};
+
     u32 AppendEditorMaterial(u32 albedo, u32 normal, u32 orm, std::shared_ptr<const WorldSurfaceMaterial> surface);
     u32 editor_material_count_{ 1 };   // 记录 0 = 白模默认，注册材质从 1 开始
     std::vector<u32> editor_material_words_;

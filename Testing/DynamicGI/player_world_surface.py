@@ -23,13 +23,17 @@ def check_albedo_upload(player, root):
                              16, 16, 1, 0, 1, 28, len(compressed))
         (root / (name + '.texture')).write_bytes(header + compressed)
         scene = root / (name + '.primalrun')
+        # The visible object is registered after the atlas would be full if
+        # each mesh reserved its own layer for these two immutable textures.
+        hidden = ''.join(f'entity\nname "Shared {i}"\npos {30+i} 0 0\nbuiltin box\n'
+                         f'tex 0 "{name}.texture"\nend\n' for i in range(17))
         scene.write_text(f'''# primal-runtime-scene v2
 entity
 name "Camera"
 pos 0 0 -5
 camera 0 52 0.1 80 1
 end
-entity
+{hidden}entity
 name "Textured box"
 builtin box
 tex 0 "{name}.texture"
@@ -48,7 +52,8 @@ end
                            env=dict(os.environ, PRIMAL_TONE_ADAPT='0', PRIMAL_TONE_EV='0'),
                            stdout=output, stderr=subprocess.STDOUT, check=True, timeout=120)
         message = log.read_text(errors='replace')
-        if 'validation layers enabled' not in message or '[Vulkan validation] ERROR:' in message:
+        if ('validation layers enabled' not in message or '[Vulkan validation] ERROR:' in message or
+                'material slots exhausted' in message):
             raise ValueError('Texture upload failed validation: ' + str(log))
         pixels = rgba(root/name/'frame_0001.png')
         center = 4 * (48 * 128 + 64)

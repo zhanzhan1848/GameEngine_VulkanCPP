@@ -299,6 +299,17 @@ std::shared_ptr<const WorldSurfaceMaterial> GPUDrivenDrawPipeline::GetWorldSurfa
 }
 
 u64 GPUDrivenDrawPipeline::GetWorldBounceMaterialDigest(u32 id) const {
+    if (editor_material_buffer_ != rhi::handles::INVALID_RESOURCE &&
+        global_material_data_buffer_ == editor_material_buffer_ && id < editor_material_count_) {
+        if (id == 0) return (u64(editor_material_revision_) << 32) | 1u;
+        if (id >= content_material_textures_.size() || !content_material_textures_[id]) return 0;
+        // A caller may bind another atlas while retaining the material SSBO.
+        const auto& textures = *content_material_textures_[id];
+        if ((textures[0] != u32_invalid_id && albedo_texture_array_ != editor_albedo_array_) ||
+            (textures[1] != u32_invalid_id && normal_texture_array_ != editor_normal_array_) ||
+            (textures[2] != u32_invalid_id && orm_texture_array_ != editor_orm_array_)) return 0;
+        return (u64(editor_material_revision_) << 32) | (u64(id) + 1);
+    }
     const auto it = surface_bake_materials_.find(id);
     return it == surface_bake_materials_.end() || it->second.lifetime.expired() ? 0 : it->second.instance->GetWorldBounceSourceDigest();
 }
@@ -309,7 +320,7 @@ u64 GPUDrivenDrawPipeline::GetSurfaceBakeMaterialDigest(u32 id) const {
 }
 
 void GPUDrivenDrawPipeline::Shutdown() {
-    editor_material_buffer_ = rhi::handles::INVALID_RESOURCE;
+    content_material_textures_.clear();
     editor_surfaces_.assign(1, nullptr);
     editor_material_words_.clear();
     editor_next_texture_layer_ = 1;
@@ -359,11 +370,11 @@ void GPUDrivenDrawPipeline::Shutdown() {
         if (global_element_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_element_buffer_); // 🔥 NEW
         if (cluster_map_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(cluster_map_buffer_);
         if (global_instance_data_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_instance_data_buffer_);
-        if (owns_material_data_buffer_ && global_material_data_buffer_ != rhi::handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(global_material_data_buffer_);
+        if (editor_material_buffer_ != rhi::handles::INVALID_RESOURCE) {
+            device_->DestroyBuffer(editor_material_buffer_);
         }
         global_material_data_buffer_ = rhi::handles::INVALID_RESOURCE;
-        owns_material_data_buffer_ = false;
+        editor_material_buffer_ = rhi::handles::INVALID_RESOURCE;
         
         // Destroy test geometry buffers
         if (vertex_position_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(vertex_position_buffer_);
@@ -579,7 +590,6 @@ bool GPUDrivenDrawPipeline::CreateResources() {
         matDesc.name = "GPUDrivenDrawPipeline_default_material_data";
         global_material_data_buffer_ = device_->CreateBuffer(matDesc);
         if (global_material_data_buffer_ != rhi::handles::INVALID_RESOURCE) {
-            owns_material_data_buffer_ = true;
             const u32 default_words[12] = {
                 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,          // albedo/normal/orm 纹理 idx：无效
                 0x3F800000u, 0x3F800000u, 0x3F800000u,          // albedo_tint = (1,1,1)
@@ -589,11 +599,17 @@ bool GPUDrivenDrawPipeline::CreateResources() {
             // [PassDebugView 排查] 默认记录必须同时进入 editor_material_words_，
             // 否则 RegisterEditorMaterial 重建缓冲时记录 0（白模）丢失 →
             // 未绑材质实体读到错误记录（此前表现为 albedo 全黑/洋红）。
-            for (u32 w : default_words) editor_material_words_.push_back(w);
-            if (auto* mapped = device_->MapBuffer(global_material_data_buffer_)) {
-                std::memcpy(mapped, default_words, sizeof(default_words));
-                device_->UnmapBuffer(global_material_data_buffer_);
+            void* mapped = device_->MapBuffer(global_material_data_buffer_);
+            if (!mapped) {
+                device_->DestroyBuffer(global_material_data_buffer_);
+                global_material_data_buffer_ = rhi::handles::INVALID_RESOURCE;
+                return false;
             }
+            std::memcpy(mapped, default_words, sizeof(default_words));
+            device_->UnmapBuffer(global_material_data_buffer_);
+            editor_material_words_.assign(std::begin(default_words), std::end(default_words));
+            editor_material_buffer_ = global_material_data_buffer_;
+            ++editor_material_revision_;
         } else {
             PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create default material data buffer" << std::endl;
             return false;
@@ -791,6 +807,44 @@ bool GPUDrivenDrawPipeline::EditorBlitToLayer(rhi::ResourceHandle src, rhi::Rend
     return ok;
 }
 
+u32 GPUDrivenDrawPipeline::RegisterContentMaterial(const std::array<u32, 3>& textureIds,
+                                                   std::shared_ptr<const WorldSurfaceMaterial> surface) {
+    std::array<rhi::ResourceHandle, 3> handles;
+    bool resolved = true;
+    bool textured = false;
+    for (size_t i = 0; i < textureIds.size(); ++i) {
+        handles[i] = rhi::handles::INVALID_RESOURCE;
+        if (textureIds[i] == id::invalid_id) continue;
+        handles[i] = content::get_rhi_texture_handle(textureIds[i]);
+        resolved &= handles[i] != rhi::handles::INVALID_RESOURCE;
+        textured |= handles[i] != rhi::handles::INVALID_RESOURCE;
+    }
+    if (!textured && !surface) return 0;
+
+    // Meshes can share baked textures while retaining independent emission and opacity.
+    u32 existing = 0;
+    if (resolved) {
+        for (u32 i = 1; i < content_material_textures_.size(); ++i) {
+            if (content_material_textures_[i] != textureIds) continue;
+            existing = i;
+            if (editor_surfaces_[existing] == surface) return existing;
+        }
+    }
+    u32 materialId;
+    if (existing) {
+        const size_t offset = size_t(existing) * 12;
+        materialId = AppendEditorMaterial(editor_material_words_[offset], editor_material_words_[offset+1],
+                                          editor_material_words_[offset+2], std::move(surface));
+    } else {
+        materialId = RegisterEditorMaterial(handles[0], handles[1], handles[2], std::move(surface));
+    }
+    if (resolved && materialId) {
+        if (content_material_textures_.size() <= materialId) content_material_textures_.resize(size_t(materialId) + 1);
+        content_material_textures_[materialId] = textureIds;
+    }
+    return materialId;
+}
+
 u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex,
                                                   rhi::ResourceHandle normal_tex,
                                                   rhi::ResourceHandle orm_tex,
@@ -800,7 +854,8 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
     if (surface && albedo_tex == rhi::handles::INVALID_RESOURCE &&
         normal_tex == rhi::handles::INVALID_RESOURCE && orm_tex == rhi::handles::INVALID_RESOURCE) {
         for (u32 i = 1; i < editor_surfaces_.size(); ++i)
-            if (editor_surfaces_[i] == surface && editor_material_words_[12*i] == u32_invalid_id)
+            if (editor_surfaces_[i] == surface && editor_material_words_[12*i] == u32_invalid_id &&
+                editor_material_words_[12*i+1] == u32_invalid_id && editor_material_words_[12*i+2] == u32_invalid_id)
                 return i;
         return AppendEditorMaterial(u32_invalid_id, u32_invalid_id, u32_invalid_id, std::move(surface));
     }
@@ -971,10 +1026,10 @@ u32 GPUDrivenDrawPipeline::AppendEditorMaterial(u32 albedo, u32 normal, u32 orm,
     if (!mapped) { device_->DestroyBuffer(replacement); return 0; }
     std::memcpy(mapped, packed.data(), desc.size);
     device_->UnmapBuffer(replacement);
-    if (owns_material_data_buffer_ && global_material_data_buffer_ != rhi::handles::INVALID_RESOURCE)
-        device_->DestroyBuffer(global_material_data_buffer_);
+    if (editor_material_buffer_ != rhi::handles::INVALID_RESOURCE)
+        device_->DestroyBuffer(editor_material_buffer_);
     editor_material_buffer_ = global_material_data_buffer_ = replacement;
-    owns_material_data_buffer_ = true;
+    ++editor_material_revision_;
     editor_material_words_.insert(editor_material_words_.end(),std::begin(words),std::end(words));
     editor_surfaces_ = std::move(sources);
     const u32 id = editor_material_count_++;
@@ -1939,7 +1994,7 @@ bool GPUDrivenDrawPipeline::CreateDescriptorSets() {
 
 void GPUDrivenDrawPipeline::DestroyGlobalGeometryBuffers() {
     // [PassDebugView 排查] 几何集签名重建用：销毁一次构建的全局几何缓冲。
-    // 材质数据缓冲（owns_material_data_buffer_）不在此列——记录索引随
+    // 材质数据缓冲（editor_material_buffer_）不在此列——记录索引随
     // 注册递增，与几何集无关。
     if (global_meshlet_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_meshlet_buffer_);
     if (global_meshlet_vertices_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_meshlet_vertices_buffer_);

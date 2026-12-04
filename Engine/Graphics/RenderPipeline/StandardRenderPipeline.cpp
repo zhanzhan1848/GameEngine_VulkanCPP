@@ -4021,17 +4021,14 @@ id::id_type StandardRenderPipeline::RegisterMeshPart(id::id_type geometry_conten
     // 纹理句柄取 forward 路径已解析的同一句柄，保证 off/albedo 两路一致。
     u32 gpu_material_id = 0;
     if (slot != (u32)-1) {
-        rhi::ResourceHandle ah, nh, oh;
-        forward_renderer_->GetMeshTextureHandles(slot, ah, nh, oh);
-        auto surface = product_world_gi_ ? content::get_mesh_surface(geometry_content_id) : nullptr;
+        auto& draw = nanite::GPUDrivenDrawPipeline::Get();
         if (product_world_gi_) {
-            if (albedo_id == id::invalid_id) ah = rhi::handles::INVALID_RESOURCE;
-            if (normal_id == id::invalid_id) nh = rhi::handles::INVALID_RESOURCE;
-            if (orm_id == id::invalid_id) oh = rhi::handles::INVALID_RESOURCE;
-        }
-        if (texture_count || surface) {
-            gpu_material_id = nanite::GPUDrivenDrawPipeline::Get()
-                                  .RegisterEditorMaterial(ah, nh, oh, std::move(surface));
+            gpu_material_id = draw.RegisterContentMaterial({albedo_id, normal_id, orm_id},
+                                                          content::get_mesh_surface(geometry_content_id));
+        } else if (texture_count) {
+            rhi::ResourceHandle ah, nh, oh;
+            forward_renderer_->GetMeshTextureHandles(slot, ah, nh, oh);
+            gpu_material_id = draw.RegisterEditorMaterial(ah, nh, oh);
         }
         if (auto* mi = forward_renderer_->GetMeshInfoMutable(slot)) {
             mi->gpuMaterialId = gpu_material_id;
@@ -4069,17 +4066,16 @@ bool StandardRenderPipeline::UpdateMeshPartTextures(id::id_type eid, const id::i
     mat.set_albedo_texture(textureIds[0]);
     mat.set_normal_texture(textureIds[1]);
     mat.set_orm_texture(textureIds[2]);
-    rhi::ResourceHandle albedo, normal, orm;
-    forward_renderer_->GetMeshTextureHandles(slot, albedo, normal, orm);
     auto* info = forward_renderer_->GetMeshInfoMutable(slot);
-    auto surface = product_world_gi_ ? content::get_mesh_surface(info->meshEntityId) : nullptr;
+    auto& draw = nanite::GPUDrivenDrawPipeline::Get();
     if (product_world_gi_) {
-        if (textureIds[0] == id::invalid_id) albedo = rhi::handles::INVALID_RESOURCE;
-        if (textureIds[1] == id::invalid_id) normal = rhi::handles::INVALID_RESOURCE;
-        if (textureIds[2] == id::invalid_id) orm = rhi::handles::INVALID_RESOURCE;
+        info->gpuMaterialId = draw.RegisterContentMaterial({textureIds[0], textureIds[1], textureIds[2]},
+                                                         content::get_mesh_surface(info->meshEntityId));
+    } else {
+        rhi::ResourceHandle albedo, normal, orm;
+        forward_renderer_->GetMeshTextureHandles(slot, albedo, normal, orm);
+        info->gpuMaterialId = draw.RegisterEditorMaterial(albedo, normal, orm);
     }
-    info->gpuMaterialId = nanite::GPUDrivenDrawPipeline::Get().RegisterEditorMaterial(
-        albedo, normal, orm, std::move(surface));
     // The proxy count stays constant when refining an existing material.
     if (scene_snapshot_) scene_snapshot_->MarkFullRebuild();
     return true;
