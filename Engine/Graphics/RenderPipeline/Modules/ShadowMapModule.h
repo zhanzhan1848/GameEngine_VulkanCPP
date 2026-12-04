@@ -4,6 +4,7 @@
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
 #include "Graphics/RenderPipeline/PipelineQualityConfig.h"
 #include "Graphics/Passes/BlurPass.h"
+#include "WorldCascadeResidency.h"
 
 #include <memory>
 
@@ -25,6 +26,8 @@ struct ShadowMapInputs {
     // sun-audit §5.3: PCSS 光源角直径（度）——见 SceneLightingParams 同名字段。
     float sun_angular_diameter_deg = 0.5357f;
     bool refresh_world_depth = false;
+    u32 world_sun_id = ~u32(0);
+    u64 world_scene_epoch{}, world_geometry_digest{};
     u32 current_buffer_index = 0;
     lumen::ShadowQuality shadow_quality = lumen::ShadowQuality::PCF_16;
 };
@@ -94,6 +97,8 @@ private:
     math::m4x4 cached_shadow_vp_[3][4]{};       // [buffer][cascade]
     bool shadow_cache_valid_[3][4]{false};
     bool shadow_cache_globally_valid_{false};
+    WorldCascadeResidency world_depth_[3][4]{};
+    bool world_recording_ok_[3][4]{};
 
     // VSM moments blur (BlurPass ping-pong H+V, radius 3 / sigma 1.0 — same
     // parameters as Metal's ForwardRenderer VSM loop)

@@ -139,6 +139,7 @@ public:
     void SetRenderScene(RenderScene* scene) { render_scene_ = scene; }
 
     void UpdateGeometryData(const RenderSceneSnapshot& scene_snapshot);
+    void UpdateGeometryData(const RenderSceneSnapshot& scene_snapshot, bool refreshInstances);
     // [PassDebugView 排查] 几何集签名重建：销毁一次构建的全局几何缓冲
     void DestroyGlobalGeometryBuffers();
     bool CreateGeometryBuffers(u32 vertex_count, u32 index_count);
@@ -274,6 +275,7 @@ public:
     bool CanSupplyShadowDepth(u32 count) const {
         return shadow_initialized_ && count != 0 && count <= shadow_max_clusters_ &&
                count == cluster_map_entry_count_ && cpu_cluster_meshlets_valid_ &&
+               global_instance_data_buffer_ != rhi::handles::INVALID_RESOURCE &&
                GetShadowDepthPipeline() != rhi::handles::INVALID_PIPELINE &&
                shadow_blit_pipeline_ != rhi::handles::INVALID_PIPELINE;
     }
@@ -559,6 +561,7 @@ private:
     // [PassDebugView 排查] 几何集签名：实例集（geometry_id+cluster_count 序列）
     // 变化时触发全局几何缓冲重建，晚注册实体不再缺 mesh
     u64 geometry_signature_{ 0 };
+    bool ReplaceMergedInstances(const RenderSceneSnapshot& scene_snapshot);
     // 编辑器材质数组（GPUMaterialRegistry 未接入前的轻量路径）
     rhi::ResourceHandle editor_albedo_array_{ rhi::handles::INVALID_RESOURCE };
     rhi::ResourceHandle editor_normal_array_{ rhi::handles::INVALID_RESOURCE };

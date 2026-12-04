@@ -638,7 +638,7 @@ private:
     bool NeedsWorldRadianceCache() const;
     WorldBounceReference world_bounce_reference_;
     u64 world_bounce_material_signature_{};
-    u32 SelectWorldSun(math::v3& direction) const;
+    u32 SelectWorldSun(math::v3& direction, ShadowMapInputs& shadow, u32 slot) const;
     WorldLightBinding UploadWorldLights(rendergraph::RenderGraph& graph, u32 slot, bool synchronous,
                                         u32 sun_index, const ShadowMapOutputs& shadows);
     WorldShadowAtlas world_shadow_atlas_;

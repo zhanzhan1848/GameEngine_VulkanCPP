@@ -1,3 +1,4 @@
+#include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "ShadowMapModule.h"
 #include "Graphics/Nanite/GPUDrivenDrawPipeline.h"
 #include "Graphics/Scene/RenderSceneSnapshot.h"
@@ -91,7 +92,7 @@ void ShadowMapModule::Shutdown() {
     shadow_cache_globally_valid_ = false;
     for (int b = 0; b < 3; ++b)
         for (int c = 0; c < 4; ++c)
-            shadow_cache_valid_[b][c] = false;
+            shadow_cache_valid_[b][c] = world_depth_[b][c].encoded = false;
 
     // T4.6.5 part 40: sampler cleanup. Other resources (pipeline/layout/DS/
     // CB/texture) are owned by gpu_draw_pipeline_ via ShutdownShadowResources
@@ -370,6 +371,24 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
     // 由各 extent 对角近似推得，供 cascadeSplits/选择使用。
     const float kCascadeExtents[4] = { 12.0f, 30.0f, 90.0f, 270.0f };
     for (u32 c = 0; c < 4; ++c) outputs.shadow_cascade_extents[c] = kCascadeExtents[c];
+    const auto& completions = device_->FrameSlotCompletions();
+    const auto& draw = *gpu_draw_pipeline_;
+    WorldCascadeSource worldSource{};
+    worldSource.sunId = inputs.world_sun_id;
+    worldSource.sceneEpoch = inputs.world_scene_epoch;
+    worldSource.geometryDigest = inputs.world_geometry_digest;
+    worldSource.casterBuffers = {draw.GetClusterMapBuffer(), draw.GetGlobalInstanceDataBuffer(),
+        draw.GetGlobalMeshletBuffer(), draw.GetGlobalMeshletVerticesBuffer(),
+        draw.GetGlobalMeshletTrianglesBuffer(), draw.GetGlobalVertexBuffer()};
+    worldSource.pipeline = draw.GetShadowDepthPipeline();
+    worldSource.disableFrustumCull = std::getenv("PRIMAL_SHADOW_NO_CULL") != nullptr;
+    const char* reuseOption = std::getenv("PRIMAL_VK_SUN_DEPTH_REUSE");
+    const bool certify = inputs.refresh_world_depth && worldSource.sunId != ~u32(0) &&
+        worldSource.sceneEpoch && worldSource.geometryDigest && !draw.HasWorldMaskedMaterials() &&
+        (reuseOption && std::strcmp(reuseOption,"1") == 0) &&
+        std::none_of(worldSource.casterBuffers.begin(), worldSource.casterBuffers.end(),
+                     [](auto buffer){ return buffer == handles::INVALID_RESOURCE; });
+
     for (u32 cascade = 0; cascade < 4; ++cascade) {
         float orthoExtent = kCascadeExtents[cascade];
         float cascadeNear = 0.0f, cascadeFar = 0.0f;
@@ -380,9 +399,17 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
         filterCascadeParams[cascade][2] = orthoExtent;
         filterCascadeParams[cascade][3] = 0.0f;
 
-        bool cache_hit = !inputs.refresh_world_depth && shadow_cache_globally_valid_ &&
-                         shadow_cache_valid_[cbIdx][cascade] &&
-                         vp_equal(lightVP, cached_shadow_vp_[cbIdx][cascade]);
+        auto& resident = world_depth_[cbIdx][cascade];
+        static_assert(sizeof(worldSource.projection) == sizeof(lightVP));
+        std::memcpy(worldSource.projection.data(), &lightVP, sizeof(lightVP));
+        worldSource.depthTarget = draw.GetShadowDepthRenderTarget(cascade, cbIdx);
+        worldSource.sampledDepth = draw.GetShadowMap(cascade, cbIdx);
+        const bool canPublish = certify && worldSource.depthTarget != handles::INVALID_RESOURCE &&
+            worldSource.sampledDepth != handles::INVALID_RESOURCE;
+        const bool cache_hit = inputs.refresh_world_depth
+            ? canPublish && resident.Matches(worldSource, completions.CanReuse(cbIdx, resident.completionSerial))
+            : shadow_cache_globally_valid_ && shadow_cache_valid_[cbIdx][cascade] &&
+              vp_equal(lightVP, cached_shadow_vp_[cbIdx][cascade]);
 
         outputs.shadow_matrix[cascade] = lightVP;
 
@@ -404,7 +431,12 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
             }
         }
 
+        if (lumencompare::enabled && lumencompare::Selected("WorldSunDepth") && inputs.refresh_world_depth)
+            PRIMAL_LOG_STREAM(Info,"Render") << "[WorldSunDepth] slot=" << cbIdx << " cascade=" << cascade
+                << " sun=" << inputs.world_sun_id << " epoch=" << worldSource.sceneEpoch
+                << " certified=" << canPublish << " reused=" << cache_hit;
         if (cache_hit) continue;
+        resident.encoded = false;
         rasteredThisFrame[cascade] = true;
 
         nanite::GPUDrivenDrawPipeline::DirectionalLightData lightData{};
@@ -428,7 +460,8 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
             [](ShadowPassData&, rendergraph::RenderGraphBuilder& builder) { builder.SideEffect(); },
             [this, lightData, cascade, bufIdx = inputs.current_buffer_index, snap = inputs.scene_snapshot]
             (const ShadowPassData&, rendergraph::RenderGraphContext& context) {
-                gpu_draw_pipeline_->ExecuteShadowCulling(context.cmdBuffer, *snap, lightData, cascade, bufIdx);
+                world_recording_ok_[bufIdx % 3][cascade] =
+                    gpu_draw_pipeline_->ExecuteShadowCulling(context.cmdBuffer, *snap, lightData, cascade, bufIdx);
             }
         );
 
@@ -442,7 +475,8 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
                 if (vsm) {
                     gpu_draw_pipeline_->ExecuteShadowMomentsRaster(context.cmdBuffer, lightVP, cascade, bufIdx);
                 } else {
-                    gpu_draw_pipeline_->ExecuteShadowRaster(context.cmdBuffer, lightVP, cascade, bufIdx);
+                    world_recording_ok_[bufIdx % 3][cascade] &=
+                        gpu_draw_pipeline_->ExecuteShadowRaster(context.cmdBuffer, lightVP, cascade, bufIdx);
                 }
             }
         );
@@ -456,15 +490,18 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
                     if (shadowMapRG[cascade].IsValid())
                         builder.Write(shadowMapRG[cascade], ResourceState::UnorderedAccess);
                 },
-                [this, cascade, bufIdx = inputs.current_buffer_index]
+                [this, cascade, bufIdx = inputs.current_buffer_index, canPublish, worldSource,
+                 serial = completions.Serial(cbIdx)]
                 (const ShadowPassData&, rendergraph::RenderGraphContext& context) {
-                    gpu_draw_pipeline_->ExecuteShadowDepthBlit(context.cmdBuffer, cascade, bufIdx);
+                    const bool blit = gpu_draw_pipeline_->ExecuteShadowDepthBlit(context.cmdBuffer, cascade, bufIdx);
+                    if (canPublish && blit && world_recording_ok_[bufIdx % 3][cascade])
+                        world_depth_[bufIdx % 3][cascade] = {worldSource, serial, true};
                 }
             );
         }
 
         cached_shadow_vp_[cbIdx][cascade] = lightVP;
-        shadow_cache_valid_[cbIdx][cascade] = true;
+        shadow_cache_valid_[cbIdx][cascade] = !inputs.refresh_world_depth;
     }
 
     shadow_cache_globally_valid_ = true;
@@ -761,6 +798,11 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
                     }
                 }
                 cmd->Dispatch((render_width_ / 2 + 7) / 8, (render_height_ / 2 + 7) / 8, 1);
+                if (lumencompare::enabled && lumencompare::Selected("WorldSunDepth") && inputs.refresh_world_depth)
+                    for (u32 c = 0; c < 4; ++c)
+                        lumencompare::Output(device_, cmd, "WorldSunDepth", "Cascade" + std::to_string(c),
+                                             sm[c], false, ResourceState::ShaderResource);
+
 
                 // 2026-09-07 修复：imageStore 使 vis 纹理处于 GENERAL 布局，
                 // 下游 deferred 的 sampled 读取需要 SHADER_READ_ONLY。RG 状态

@@ -3153,6 +3153,11 @@ set_target_properties(TestLightSyncSystem PROPERTIES
 target_compile_definitions(TestLightSyncSystem PRIVATE $<$<CONFIG:Debug>:DEBUG> $<$<CONFIG:Debug>:_DEBUG>)
 set_target_properties(TestLightSyncSystem PROPERTIES FOLDER "Tests/Components")
 
+add_executable(UnitWorldCascadeResidency Graphics/TestWorldCascadeResidency.cpp)
+target_include_directories(UnitWorldCascadeResidency PRIVATE "${CMAKE_SOURCE_DIR}/Engine")
+add_test(NAME UnitWorldCascadeResidency COMMAND UnitWorldCascadeResidency)
+
+
 # ==================================
 # Phase 3: CameraSyncSystem Integration Tests
 # 验证 ECS Camera + Transform → RenderView 矩阵闭环

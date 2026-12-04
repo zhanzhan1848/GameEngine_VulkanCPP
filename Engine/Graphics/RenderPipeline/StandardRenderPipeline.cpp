@@ -161,7 +161,7 @@ void StandardRenderPipeline::RefreshLightingHistory() {
     }
 }
 
-u32 StandardRenderPipeline::SelectWorldSun(math::v3& direction) const {
+u32 StandardRenderPipeline::SelectWorldSun(math::v3& direction, ShadowMapInputs& shadow, u32 slot) const {
     u32 chosen = ~u32(0);
     if (!world_shadow_pages_ || !scene_snapshot_ || scene_snapshot_->NeedsFullRebuild()) return chosen;
     auto& draw = nanite::GPUDrivenDrawPipeline::Get();
@@ -175,6 +175,17 @@ u32 StandardRenderPipeline::SelectWorldSun(math::v3& direction) const {
             (chosen == ~u32(0) || light.identity[0] < world_light_records_[chosen].identity[0])) {
             chosen = i;
             direction = rhi::math::Normalize(d);
+        }
+    }
+    if (chosen != ~u32(0)) {
+        shadow.refresh_world_depth = true;
+        shadow.world_sun_id = world_light_records_[chosen].identity[0];
+        if (surface_cache_pass_ && sc_registration_done_) {
+            const auto view = surface_cache_pass_->GetGeometryWitnessView(slot);
+            if (view.ready) {
+                shadow.world_geometry_digest = view.source_digest;
+                shadow.world_scene_epoch = surface_scene_epoch_;
+            }
         }
     }
     return chosen;
@@ -3399,7 +3410,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                 return;
             }
             // Current merged geometry must exist before the first culling pass reads the new snapshot.
-            if (world_lights_enabled_) nanite::GPUDrivenDrawPipeline::Get().UpdateGeometryData(*scene_snapshot_);
+            if (world_lights_enabled_) nanite::GPUDrivenDrawPipeline::Get().UpdateGeometryData(*scene_snapshot_, true);
             ++surface_scene_epoch_;
             const bool movingGeometry = moved && sc_registration_done_;
             world_geometry_revision_ = revision;
@@ -4691,15 +4702,14 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
 
     ShadowMapOutputs shadowOut;
     math::v3 lightDir = Normalize(settings_.lighting.light_direction);
-    const u32 worldSun = SelectWorldSun(lightDir);
+    ShadowMapInputs shadowIn;
+    const u32 worldSun = SelectWorldSun(lightDir, shadowIn, cbIdx);
     {
-        ShadowMapInputs shadowIn;
         shadowIn.gpu_draw_pipeline = &gpuDraw;
         shadowIn.scene_snapshot = scene_snapshot_.get();
         shadowIn.camera_position = camera_position_;
         shadowIn.view_matrix = view_matrix_;
         shadowIn.proj_matrix = proj_matrix_;
-        shadowIn.refresh_world_depth = worldSun != ~u32(0);
         shadowIn.light_direction = lightDir;
         shadowIn.sun_angular_diameter_deg = settings_.lighting.sun_angular_diameter_deg;
         shadowIn.current_buffer_index = cbIdx;
@@ -7764,18 +7774,17 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 
         // Unified light direction (shines in this direction)
         math::v3 lightDir = Normalize(settings_.lighting.light_direction);
-        const u32 worldSun = SelectWorldSun(lightDir);
+        ShadowMapInputs shadowIn;
+        const u32 worldSun = SelectWorldSun(lightDir, shadowIn, cbIdx);
 
         // Shadow Map
         ShadowMapOutputs shadowOut;
         if (shadow_module_) {
-            ShadowMapInputs shadowIn;
             shadowIn.gpu_draw_pipeline = &gpuDraw;
             shadowIn.scene_snapshot = scene_snapshot_.get();
             shadowIn.camera_position = camera_position_;
             shadowIn.view_matrix = view_matrix_;
             shadowIn.proj_matrix = proj_matrix_;
-            shadowIn.refresh_world_depth = worldSun != ~u32(0);
             shadowIn.light_direction = lightDir;
             shadowIn.sun_angular_diameter_deg = settings_.lighting.sun_angular_diameter_deg;
             shadowIn.current_buffer_index = cbIdx;
