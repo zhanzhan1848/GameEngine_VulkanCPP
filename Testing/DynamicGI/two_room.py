@@ -63,15 +63,16 @@ def occluded(a, b, boxes):
     return False
 
 
-def irradiance(point, normal, lights_on):
-    d = [s - p for s, p in zip(SOURCE, point)]
+def irradiance(point, normal, lights_on, source=SOURCE, direction=(0, 0, 1)):
+    d = [s - p for s, p in zip(source, point)]
     r = math.hypot(*d)
-    weight = min(1, max(0, (-d[2] / r - C_OUT) / (C_IN - C_OUT)))
+    cosine = -sum(axis * v for axis, v in zip(direction, d)) / r
+    weight = min(1, max(0, (cosine - C_OUT) / (C_IN - C_OUT)))
     cos_incidence = max(0, sum(n * v for n, v in zip(normal, d)) / r)
     return (100 if lights_on else 0) * weight**2 * (3 - 2 * weight) * cos_incidence / r**2
 
 
-def reference(boxes, samples, lights_on, panel_diffuse=None):
+def reference(boxes, samples, lights_on, panel_diffuse=None, *, source=SOURCE, direction=(0, 0, 1)):
     if panel_diffuse is None:
         panel_diffuse = [srgb(c) for c in COLORS["red"]]
     _, low, high, _ = next(b for b in boxes if b[0] == "red_wall")
@@ -80,8 +81,8 @@ def reference(boxes, samples, lights_on, panel_diffuse=None):
     for i, j in itertools.product(range(samples), repeat=2):
         wall = (low[0] + (i + .5) * (high[0] - low[0]) / samples,
                 low[1] + (j + .5) * (high[1] - low[1]) / samples, low[2])
-        incident = irradiance(wall, (0, 0, -1), lights_on)
-        if not incident or occluded(SOURCE, wall, boxes):
+        incident = irradiance(wall, (0, 0, -1), lights_on, source, direction)
+        if not incident or occluded(source, wall, boxes):
             continue
         for name, p in RECEIVERS.items():
             if occluded(wall, p, boxes):

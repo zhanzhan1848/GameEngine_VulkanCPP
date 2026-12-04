@@ -177,7 +177,9 @@ void main() {
         if (guided) {
             uint halfCount=count/2u, index=i%halfCount;
             float r=(float(index)+.5)/float(halfCount);
-            float azimuth=(float(bitfieldReverse(index))*2.3283064365386963e-10+
+            // Golden-angle spirals distribute each proposal across the footprint
+            // as the spotlight translates. The radial strata and both PDFs stay fixed.
+            float azimuth=(fract(float(index)*.61803398875)+
                            (i<halfCount ? .137 : .618033989))*2.0*bouncePi;
             vec3 ray=i<halfCount ? orientedDirection(n,sqrt(1.0-r),azimuth)
                                  : orientedDirection(guideCone.xyz,mix(1.0,guideCone.w,r),azimuth);
