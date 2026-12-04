@@ -114,7 +114,7 @@ jobs:
             Remove-Item ci-out -Recurse -Force -ErrorAction SilentlyContinue
             Write-Output "[cleanup] stale ci-out removed"
           }
-          foreach ($f in @('msbuild-winparity.log', 'ctest-unit.log')) {
+          foreach ($f in @('msbuild-winparity.log', 'msbuild-winparity-retry.log', 'ctest-unit.log')) {
             if (Test-Path $f) { Remove-Item $f -Force -ErrorAction SilentlyContinue }
           }
 
@@ -245,20 +245,103 @@ jobs:
           exit 0
 
       - name: Build (Release, all targets)
+        id: build_windows
         shell: powershell
         run: |
           $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
           $log = 'msbuild-winparity.log'
-          cmd /c "cmake --build $build --config Release --parallel > $log 2>&1"
+          $clOptions = $env:_CL_
+          # /MP is already set in the projects; _CL_ is appended by cl.exe.
+          # Bound both layers on this runner to two projects x two compilers.
+          $env:_CL_ = "$clOptions /MP2".Trim()
+          cmd /d /c "cmake --build `"$build`" --config Release --parallel 2 > $log 2>&1"
           $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $codes = @(Select-String -LiteralPath $log -Pattern '\berror\s+([A-Z]+\d+)\s*:' |
+              ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
+            if ($codes.Count -gt 0 -and !($codes | Where-Object { $_ -notin @('D8040','C1001') })) {
+              Write-Output "::warning::MSVC reported $($codes -join ', '); retrying the incremental build once with one compiler"
+              'retried=true' | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+              $log = 'msbuild-winparity-retry.log'
+              $env:_CL_ = "$clOptions /MP1".Trim()
+              cmd /d /c "cmake --build `"$build`" --config Release --parallel 1 > $log 2>&1"
+              $code = $LASTEXITCODE
+            }
+          }
           Write-Output "build exit code: $code; log tail:"
           Get-Content $log | Select-Object -Last 60
           if ($code -ne 0) {
-            $err = Get-Content $log | Where-Object { $_ -match '(fatal error C\d+|error C\d+|error LNK\d+|error MSB\d+)' }
+            $err = Get-Content $log | Where-Object { $_ -match '\berror\s+[A-Z]+\d+\s*:' }
             if ($err) { $err | Select-Object -First 40 | ForEach-Object { Write-Output $_ } }
             exit $code
           }
           exit 0
+
+      - name: Vulkan Dynamic GI analytic visibility and photometry
+        id: gi_analytic
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $out = Join-Path (Get-Location).Path 'ci-out/dynamic-gi'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $info = Get-Command vulkaninfo -ErrorAction SilentlyContinue
+          if ($info) { & $info.Source --text -o "$out/vulkaninfo.txt" }
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          $log = "$out/analytic.log"
+          & ctest --test-dir $build -C Release -R '^TestVulkanAnalyticLightVisibility$' --no-tests=error --timeout 300 --verbose --output-log $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Select-String -LiteralPath $log -SimpleMatch '[VulkanDevice] Picked physical device:') -or
+              !(Select-String -LiteralPath $log -SimpleMatch '[VulkanDevice] Initialized with validation layers enabled.') -or
+              (Select-String -LiteralPath $log -Pattern '\[Vulkan validation\] ERROR:|Validation Error')) {
+            throw 'Vulkan analytic run lacks device/validation evidence or reported a validation error'
+          }
+          exit 0
+
+      - name: Vulkan Dynamic GI packaged Player light table
+        id: gi_player
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $out = Join-Path (Get-Location).Path 'ci-out/dynamic-gi'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
+          $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
+          $env:PRIMAL_SHADER_ROOT = Split-Path -Parent $player
+          $env:PYTHONUTF8 = '1'
+          $result = & $python.Source Testing/DynamicGI/player_graph_lights.py $player --evidence "$out/player"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [IO.File]::WriteAllText("$out/player.json", ($result -join [Environment]::NewLine))
+          exit 0
+
+      - name: Vulkan Dynamic GI exported two-room bounce
+        id: gi_room
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $out = Join-Path (Get-Location).Path 'ci-out/dynamic-gi/rooms'
+          $exportDir = Join-Path $env:RUNNER_TEMP "gi-exporter-$env:GITHUB_RUN_ID"
+          & dotnet publish Tools/PrimalBuild/PrimalBuild.csproj -c Release --nologo -o $exportDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exporter = (Resolve-Path -LiteralPath (Join-Path $exportDir 'PrimalBuild.exe')).Path
+          $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
+          $env:PRIMAL_SHADER_ROOT = Split-Path -Parent $player
+          $env:PYTHONUTF8 = '1'
+          $env:PRIMAL_GI_VIS_DIVISOR = '4'
+          $env:PRIMAL_SC_RADIOSITY_STRIDE = '4'
+          & $python.Source Testing/DynamicGI/player_bounce_room.py $out --exporter $exporter --player $player --bounce-samples 256 --spacing 64
+          exit $LASTEXITCODE
+
+      - name: Upload Vulkan Dynamic GI evidence
+        if: ${{ !cancelled() && (steps.gi_analytic.outcome != 'skipped' || steps.gi_player.outcome != 'skipped' || steps.gi_room.outcome != 'skipped') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vulkan-dynamic-gi
+          path: ci-out/dynamic-gi
+          if-no-files-found: error
+          retention-days: 14
 
       - name: D3D12 shader mirrors (generate + freshness check)
         shell: powershell
@@ -384,6 +467,10 @@ jobs:
         shell: powershell
         run: |
           $red = $false
+          foreach ($result in @('analytic=${{ steps.gi_analytic.outcome }}', 'player=${{ steps.gi_player.outcome }}', 'two-room=${{ steps.gi_room.outcome }}')) {
+            Write-Output "[verdict] Vulkan Dynamic GI $result"
+            if ($result -notlike '*=success') { $red = $true }
+          }
           foreach ($g in @(@{ n = 'harness'; f = 'ci-out/harness_gate_exit.txt' },
                            @{ n = 'parity';  f = 'ci-out/parity_gate_exit.txt' })) {
             if (Test-Path $g.f) {
@@ -563,8 +650,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Upload build log (failure)
-        if: failure()
+      - name: Upload build log (failure or compiler retry)
+        if: failure() || steps.build_windows.outputs.retried == 'true'
         id: build_log_upload
         continue-on-error: true
         uses: actions/upload-artifact@v4
@@ -572,11 +659,12 @@ jobs:
           name: build-winparity-log
           path: |
             msbuild-winparity.log
+            msbuild-winparity-retry.log
             ctest-unit.log
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Retry upload build log (failure)
+      - name: Retry upload build log
         if: always() && steps.build_log_upload.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
@@ -584,6 +672,7 @@ jobs:
           name: build-winparity-log
           path: |
             msbuild-winparity.log
+            msbuild-winparity-retry.log
             ctest-unit.log
           if-no-files-found: ignore
           retention-days: 14
