@@ -354,6 +354,7 @@ jobs:
         continue-on-error: true
         shell: powershell
         run: |
+          $ErrorActionPreference = 'Continue'
           $out = Join-Path (Get-Location).Path 'ci-out/dynamic-gi/rooms'
           $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
           $python = Get-Command python -ErrorAction SilentlyContinue
@@ -362,24 +363,32 @@ jobs:
           $env:PYTHONUTF8 = '1'
           $env:PRIMAL_GI_VIS_DIVISOR = '4'
           $env:PRIMAL_SC_RADIOSITY_STRIDE = '4'
-          $roomOut = & $python.Source Testing/DynamicGI/player_bounce_room.py $out --player $player --bounce-samples 256 --spacing 64 2>&1
-          $rc = $LASTEXITCODE
-          $roomOut | ForEach-Object { Write-Output $_ }
+          $roomOutLog = "$out/gi_room_stdout.log"
+          $roomErrLog = "$out/gi_room_stderr.log"
+          $p1 = Start-Process -FilePath $python.Source -ArgumentList @('Testing/DynamicGI/player_bounce_room.py', $out, '--player', $player, '--bounce-samples', '256', '--spacing', '64') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $roomOutLog -RedirectStandardError $roomErrLog
+          $rc = $p1.ExitCode
+          if (Test-Path -LiteralPath $roomOutLog) { Get-Content -LiteralPath $roomOutLog | ForEach-Object { Write-Output $_ } }
+          if (Test-Path -LiteralPath $roomErrLog) { Get-Content -LiteralPath $roomErrLog | ForEach-Object { Write-Output $_ } }
           if ($rc -ne 0) {
-            $tail = ($roomOut | Select-Object -Last 6) -join ' | '
-            Write-Output "::error::gi_room bounce failed (rc=$rc): $tail"
+            $tailErr = if (Test-Path -LiteralPath $roomErrLog) { (Get-Content -LiteralPath $roomErrLog | Select-Object -Last 6) -join ' | ' } else { '' }
+            $tailOut = if (Test-Path -LiteralPath $roomOutLog) { (Get-Content -LiteralPath $roomOutLog | Select-Object -Last 6) -join ' | ' } else { '' }
+            Write-Output "::error::gi_room bounce failed (rc=$rc): $tailErr || $tailOut"
             exit $rc
           }
-          if (!(Test-Path -LiteralPath "$out/native-measurements.json")) { throw 'Missing two-room measurements' }
+          if (!(Test-Path -LiteralPath "$out/native-measurements.json")) { Write-Output '::error::Missing two-room measurements'; exit 2 }
           $m = Get-Content -LiteralPath "$out/native-measurements.json" -Raw | ConvertFrom-Json
           Write-Output "::notice::gi_room PASS onscreen=$($m.measured.onscreen.indirect -join ',') offscreen=$($m.measured.offscreen.indirect -join ',') sealed=$($m.measured.sealed.indirect -join ',') panel=$($m.measured.panel.direct -join ',')"
           $doorDir = Join-Path $out 'door'
-          $doorOut = & $python.Source Testing/DynamicGI/player_door_response.py $doorDir --player $player 2>&1
-          $drc = $LASTEXITCODE
-          $doorOut | ForEach-Object { Write-Output $_ }
+          $doorOutLog = "$out/gi_door_stdout.log"
+          $doorErrLog = "$out/gi_door_stderr.log"
+          $p2 = Start-Process -FilePath $python.Source -ArgumentList @('Testing/DynamicGI/player_door_response.py', $doorDir, '--player', $player) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $doorOutLog -RedirectStandardError $doorErrLog
+          $drc = $p2.ExitCode
+          if (Test-Path -LiteralPath $doorOutLog) { Get-Content -LiteralPath $doorOutLog | ForEach-Object { Write-Output $_ } }
+          if (Test-Path -LiteralPath $doorErrLog) { Get-Content -LiteralPath $doorErrLog | ForEach-Object { Write-Output $_ } }
           if ($drc -ne 0) {
-            $dtail = ($doorOut | Select-Object -Last 6) -join ' | '
-            Write-Output "::error::gi_room door failed (rc=$drc): $dtail"
+            $dtailErr = if (Test-Path -LiteralPath $doorErrLog) { (Get-Content -LiteralPath $doorErrLog | Select-Object -Last 6) -join ' | ' } else { '' }
+            $dtailOut = if (Test-Path -LiteralPath $doorOutLog) { (Get-Content -LiteralPath $doorOutLog | Select-Object -Last 6) -join ' | ' } else { '' }
+            Write-Output "::error::gi_room door failed (rc=$drc): $dtailErr || $dtailOut"
             exit $drc
           }
           $dr = Get-Content -LiteralPath "$doorDir/native-door/door-response.json" -Raw | ConvertFrom-Json

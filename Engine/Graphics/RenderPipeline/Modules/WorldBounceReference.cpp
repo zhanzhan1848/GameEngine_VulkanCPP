@@ -3,6 +3,7 @@
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Graphics/RHI/Core/RHICommand.h"
+#include "Graphics/RHI/Core/RHIMath.h"
 #include "Engine/Common/CoreLogStream.h"
 #include <array>
 #include <cstring>
@@ -24,8 +25,10 @@ struct alignas(16) BounceView {
     math::m4x4 inverse_view_projection;
     math::v4 jitter;
     u32 counts[4];
+    math::m4x4 forward[16];
+    math::v4 poses[16];
 };
-static_assert(sizeof(BounceView) == 96);
+static_assert(sizeof(BounceView) == 96 + 16 * 80);
 }
 
 bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader, u32 width, u32 height, u32 samples,
@@ -40,6 +43,7 @@ bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader
     samples_ = samples;
     const char* reuse = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REUSE");
     reuse_ = samples != 2048 && reuse && std::strcmp(reuse,"1") == 0;
+    fine_field_ = reuse_ && spacing > 16;
     Invalidate();
     DescriptorSetLayoutBinding bindings[std::size(types)]{};
     for (u32 i=0; i<std::size(types); ++i) {
@@ -67,9 +71,11 @@ bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader
             {1,DescriptorType::SampledImage,1,ShaderStage::Compute,nullptr},
             {2,DescriptorType::SampledImage,1,ShaderStage::Compute,nullptr},
             {3,DescriptorType::StorageImage,1,ShaderStage::Compute,nullptr},
-            {4,DescriptorType::UniformBuffer,1,ShaderStage::Compute,nullptr}
+            {4,DescriptorType::UniformBuffer,1,ShaderStage::Compute,nullptr},
+            {5,DescriptorType::StorageBuffer,1,ShaderStage::Compute,nullptr}
         };
-        reconstruct_set_layout_ = device.CreateDescriptorSetLayout({5,reconstructBindings});
+        reconstructBindings[5].readonly = true;
+        reconstruct_set_layout_ = device.CreateDescriptorSetLayout({6,reconstructBindings});
         reconstruct_layout_ = device.CreatePipelineLayout({1,&reconstruct_set_layout_});
         ComputePipelineDesc desc{};
         desc.computeShader = reconstruct_shader_;
@@ -90,8 +96,8 @@ bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader
     BufferDesc history{};
     history.type = BufferType::Structured;
     history.name = "WorldBounceReceiverHistory";
-    // One exact GBuffer key and one RGBA16F irradiance per receiver and Halton phase.
-    history.size = reuse_ ? u64(output_desc_.size.x) * output_desc_.size.y * 16 * 32 : 32;
+    // One exact GBuffer/world receiver record and one RGBA16F irradiance per receiver and Halton phase.
+    history.size = reuse_ ? u64(output_desc_.size.x) * output_desc_.size.y * (fine_field_ ? 64u : 1u) * 16u * 32u : 32u;
     history.usage = history.memoryUsage = GPUMemoryUsage::Static;
     history.bindFlags = u32(BufferUsageFlags::Storage);
     cache_buffer_ = device.CreateBuffer(history);
@@ -174,7 +180,7 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
                                     {lights.surface_geometry,0,lights.surface_geometry_bytes}};
     const u64 sizes[]{sizeof(BounceView),u64(cache.card_count)*64,u64(cache.lookup_count)*48,lights.table_bytes,
         lights.geometry_bytes[0],lights.geometry_bytes[1],lights.geometry_bytes[2],lights.geometry_bytes[3]};
-    const u64 cacheBytes = reuse_ ? u64(output_desc_.size.x) * output_desc_.size.y * 16 * 32 : 32;
+    const u64 cacheBytes = reuse_ ? u64(output_desc_.size.x) * output_desc_.size.y * (fine_field_ ? 64u : 1u) * 16u * 32u : 32u;
     DescriptorBufferInfo sun{lights.sun_info,0,lights.sun_info_bytes};
     DescriptorBufferInfo candidates{lights.candidates,0,lights.candidate_bytes};
     DescriptorBufferInfo history{cache_buffer_,0,cacheBytes};
@@ -232,7 +238,7 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
             if (lumencompare::ordinal) view.jitter.z = lumencompare::enabled ? float(lumencompare::ordinal) : -1.f;
             if (reuse_ && valid && lights.scene_epoch && cache.material_capture_revision &&
                 lights.immutable_material != handles::INVALID_RESOURCE) {
-                if (!have_camera_ || std::memcmp(&previous_camera_,&inv,sizeof(inv)) != 0) {
+                if (!fine_field_ && (!have_camera_ || std::memcmp(&previous_camera_,&inv,sizeof(inv)) != 0)) {
                     Invalidate();
                     previous_camera_ = inv;
                     have_camera_ = true;
@@ -245,8 +251,18 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
                     phase.sky == lights.diffuse_sky &&
                     std::memcmp(&phase.inverse_view_projection,&inv,sizeof(inv)) == 0 &&
                     phase.jitter.x == jitter.x && phase.jitter.y == jitter.y;
-                view.counts[3] = (index + 1u) | (same ? 0x100u : 0u);
                 phase = {inv,jitter,lights.scene_epoch,captureRevision,lights.immutable_material,lights.diffuse_sky,true};
+                view.counts[3] = (index + 1u) | (same ? 0x100u : 0u) | (fine_field_ ? 0x200u : 0u);
+                if (fine_field_) {
+                    for (u32 i = 0; i < 16; ++i) {
+                        const auto& h = phases_[i];
+                        if (!h.valid || h.scene_epoch != lights.scene_epoch ||
+                            h.capture_revision != captureRevision ||
+                            h.material != lights.immutable_material || h.sky != lights.diffuse_sky) continue;
+                        view.forward[i] = rhi::math::Inverse(h.inverse_view_projection);
+                        view.poses[i] = {h.jitter.x, h.jitter.y, 1.0f, 0.0f};
+                    }
+                }
             }
             device_->UpdateBufferData(slot.uniform,&view,sizeof(view),0);
             auto* cmd = ctx.cmdBuffer;
@@ -264,9 +280,10 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
         DescriptorImageInfo inputs[4]{};
         const ResourceHandle handles[]{depth,normal,slot.texture,slot.reconstructed};
         const DescriptorType kinds[]{DescriptorType::SampledDepthImage,DescriptorType::SampledImage,
-                                    DescriptorType::SampledImage,DescriptorType::StorageImage,DescriptorType::UniformBuffer};
-        WriteDescriptorSet bindings[5]{};
-        for (u32 i=0; i<5; ++i) {
+                                    DescriptorType::SampledImage,DescriptorType::StorageImage,
+                                    DescriptorType::UniformBuffer,DescriptorType::StorageBuffer};
+        WriteDescriptorSet bindings[6]{};
+        for (u32 i=0; i<6; ++i) {
             bindings[i].dstSet = slot.reconstruct_set;
             bindings[i].dstBinding = i;
             bindings[i].descriptorCount = 1;
@@ -275,9 +292,9 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
                 inputs[i].imageView = handles[i];
                 inputs[i].imageLayout = i == 3 ? ResourceState::UnorderedAccess : ResourceState::ShaderResource;
                 bindings[i].imageInfo = &inputs[i];
-            } else bindings[i].bufferInfo = &bi[0];
+            } else bindings[i].bufferInfo = i == 4 ? &bi[0] : &history;
         }
-        device_->UpdateDescriptorSets(5,bindings);
+        device_->UpdateDescriptorSets(6,bindings);
         const auto filtered = graph.ImportTexture(reconstruct_desc_.name,slot.reconstructed,reconstruct_desc_);
         graph.AddPass<Pass>("WorldBounceReconstruct",RGPassType::Compute,RGPassCategory::Lighting,
             [=](Pass&,RenderGraphBuilder& builder) {
@@ -285,6 +302,8 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
                 builder.Write(filtered,ResourceState::UnorderedAccess);
             }, [this,slot](const Pass&,RenderGraphContext& context) {
                 auto* cmd = context.cmdBuffer;
+                cmd->MemoryBarrier(PipelineStage::ComputeShader,PipelineStage::ComputeShader,
+                                   AccessFlag::ShaderWrite,AccessFlag::ShaderRead);
                 cmd->BindComputePipeline(reconstruct_pipeline_);
                 cmd->BindDescriptorSets(PipelineBindPoint::Compute,reconstruct_layout_,0,1,&slot.reconstruct_set,0,nullptr);
                 cmd->Dispatch((reconstruct_desc_.size.x+7)/8,(reconstruct_desc_.size.y+7)/8,1);

@@ -638,6 +638,7 @@ private:
     u64 world_geometry_revision_{};
     bool NeedsWorldRadianceCache() const;
     bool NeedsFarProbeUpdates() const;
+    bool NeedsGlossyProbeIrradiance() const;
     bool NeedsScreenSpaceAO() const;
     WorldBounceReference world_bounce_reference_;
     u64 world_bounce_material_signature_{};

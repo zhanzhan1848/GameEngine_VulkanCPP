@@ -2049,6 +2049,30 @@ bool StandardRenderPipeline::NeedsFarProbeUpdates() const {
            neural_nr_module_ || (std::getenv("LUMEN_COMPARE_DIR") && lumencompare::Selected("LumenDDGI_Far"));
 }
 
+bool StandardRenderPipeline::NeedsGlossyProbeIrradiance() const {
+    // When valid IBL specular cubemaps and measured environment visibility are active,
+    // FusionComposite sets environmentWeight = 1.0 on every evaluated geometry pixel,
+    // multiplying ddgiGlossy by zero (while GIGather still supplies NoV in alpha).
+    if (!world_bounce_reference_.ReusesStaticInputs() || std::getenv("PRIMAL_VK_BOUNCE_KEEP_PRODUCERS") ||
+        !EnvironmentVisibilityRequested(device_) ||
+        ibl_irradiance_ == handles::INVALID_RESOURCE || ibl_irradiance_ == 0 ||
+        ibl_prefilter_ == handles::INVALID_RESOURCE || ibl_prefilter_ == 0 ||
+        ibl_brdf_lut_ == handles::INVALID_RESOURCE || ibl_brdf_lut_ == 0 ||
+        !deferred_module_ || !fusion_module_ || !fusion_module_->IsInitialized() || !lumen::GIDebug().fusion ||
+        !(settings_.quality.enable_ssr || settings_.quality.enable_ssgi || settings_.quality.enable_screen_probes)) return true;
+    if ((lightmap_module_ && lightmap_module_->IsActive()) || pendingAsyncLightmapLoad_.load() ||
+        debug_view_ || IsProbeSphereDebugEnabled() || refl_specular_pass_ ||
+        neural_capture_module_ || neural_denoise_module_ || neural_nr_module_) return true;
+    return std::getenv("PRIMAL_LIGHTING_DEBUG") || std::getenv("PRIMAL_SHADOW_VIS_DEBUG") ||
+           std::getenv("GI_LADDER_DUMP") || std::getenv("PRIMAL_GI_ROI_AUDIT") ||
+           std::getenv("DDGI_DUMP") || std::getenv("DDGI_GATHER_AUDIT") || std::getenv("PRIMAL_F350_GI_BINDINGS") ||
+           (std::getenv("LUMEN_COMPARE_DIR") &&
+            (lumencompare::Selected("LumenDDGI") || lumencompare::Selected("SC_DDGI_Integration") ||
+             lumencompare::Selected("SurfaceCache.LightEval") || lumencompare::Selected("SurfaceCache.DirectReference") ||
+             lumencompare::Selected("SurfaceCache.Policy") || lumencompare::Selected("SurfaceCache.WorldLights") ||
+             lumencompare::Selected("SurfaceCache.LightCandidates")));
+}
+
 bool StandardRenderPipeline::NeedsScreenSpaceAO() const {
     // In world mode the measured reflection lobe uses material AO, and the
     // one-bounce diffuse already includes geometric visibility. Neither samples SSAO.
@@ -5200,6 +5224,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         {
             lumen::SurfaceCacheFrameData frameDataGi = frameData;
             frameDataGi.gi_frame = giFrame;
+            frameDataGi.lighting_needed = NeedsGlossyProbeIrradiance() || NeedsWorldRadianceCache();
             const auto scOut = surface_cache_pass_->AddPass(graph, RGResourceHandle{}, nullLightBuf,
                                                             frameDataGi, static_cast<u32>(frameCount_));
             // T1.1 (C2): reuse the producer's own RG identity instead of
@@ -5375,7 +5400,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
 
     // X3/A6 轴4: propagate_sc_to_ddgi=false 跳过喂食边（RG 不声明该 pass，
     // DDGI 回落自身 trace 链）；默认 true 保持 SC→DDGI AddPass 不变。
-    if (!lmMutex && settings_.lumen.axes.propagate_sc_to_ddgi &&
+    if (!lmMutex && settings_.lumen.axes.propagate_sc_to_ddgi && NeedsGlossyProbeIrradiance() &&
         sc_ddgi_module_ && surface_cache_pass_ && ddgi_pass_) {
         SCDDGIInputs scDDGIIn;
         scDDGIIn.ddgi_pass = ddgi_pass_.get();
@@ -8185,6 +8210,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             {
                 lumen::SurfaceCacheFrameData frameDataGi = frameData;
                 frameDataGi.gi_frame = giFrameT;
+                frameDataGi.lighting_needed = NeedsGlossyProbeIrradiance() || NeedsWorldRadianceCache();
                 const auto scOut = surface_cache_pass_->AddPass(graph, RGResourceHandle{}, nullLightBuf, frameDataGi, static_cast<u32>(frameCount_));
                 // T1.1 (C2): producer's RG identity — see BuildRenderGraph twin.
                 scLightingRG = scOut.lighting_atlas;
@@ -8330,7 +8356,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 
         // --- SC-DDGI Integration ---
         // X3/A6 轴4: propagate_sc_to_ddgi=false 跳过喂食边（同 Step 7 路径）
-        if (!lmMutex && settings_.lumen.axes.propagate_sc_to_ddgi &&
+        if (!lmMutex && settings_.lumen.axes.propagate_sc_to_ddgi && NeedsGlossyProbeIrradiance() &&
             sc_ddgi_module_ && surface_cache_pass_ && ddgi_pass_) {
             SCDDGIInputs scDDGIIn;
             scDDGIIn.ddgi_pass = ddgi_pass_.get();

@@ -14,7 +14,9 @@ layout(set=0,binding=5,rgba16f) writeonly uniform image2D outputIrradiance;
 layout(set=0,binding=6,std140) uniform View {
     mat4 inverseViewProjection;
     vec4 jitter;
-    uvec4 counts; // cards, owners, sample count
+    uvec4 counts; // cards, owners, sample count, phase flags
+    mat4 forward[16];
+    vec4 poses[16];
 } frame;
 #include "SurfaceCacheData.glsl"
 layout(set=0,binding=7,std430) readonly buffer Cards {SurfaceCacheCard data[];} cards;
@@ -39,12 +41,15 @@ struct ReceiverHistory { uvec4 key; uvec4 irradiance; };
 layout(set=0,binding=18,std430) buffer ReceiverCache {ReceiverHistory entries[];} history;
 layout(set=0,binding=19,std430) writeonly buffer WorkMask { uint state[]; } work;
 shared vec4 sums[64];
+shared uint sharedCounts[64];
+shared uint sharedSpotLane;
+shared uint sharedStateFlags;
 const float bouncePi = 3.141592653589793;
 shared vec4 guideCone;
 
 // A spotlight footprint is a proposal for a bounce direction, never a radiance
 // or visibility estimate. The cosine component retains support on every surface.
-vec4 spotFootprint(vec3 receiver, GeometryNode root) {
+vec4 spotHitSphere(vec3 receiver, GeometryNode root) {
     uint selected = 0u;
     float maxWeight = 0.0;
     for (uint i=0u; i<worldAnalyticCount(); ++i) {
@@ -62,12 +67,19 @@ vec4 spotFootprint(vec3 receiver, GeometryNode root) {
     if(light.positionRange.w>0.0) extent=min(extent,light.positionRange.w);
     float t; uint owner,primitive;
     if(geometryFirstHit(origin,direction,.0002,extent,t,owner,primitive)!=1) return vec4(0);
-    vec3 delta=origin+t*direction-receiver;
-    float dist2=dot(delta,delta);
     float cosOuter=light.directionOuter.w;
     float radius2=t*t*(1.0-cosOuter*cosOuter)/(cosOuter*cosOuter);
-    if (dist2<=radius2 || radius2<=1e-8) return vec4(0);
-    return vec4(delta*inversesqrt(dist2),sqrt(max(0.0,1.0-radius2/dist2)));
+    if (radius2<=1e-8) return vec4(0);
+    return vec4(origin+t*direction,radius2);
+}
+
+vec4 spotFootprint(vec3 receiver, GeometryNode root) {
+    vec4 hit = spotHitSphere(receiver, root);
+    if (hit.w <= 1e-8) return vec4(0);
+    vec3 delta = hit.xyz - receiver;
+    float dist2 = dot(delta, delta);
+    if (dist2 <= hit.w) return vec4(0);
+    return vec4(delta*inversesqrt(dist2),sqrt(max(0.0,1.0-hit.w/dist2)));
 }
 
 vec3 orientedDirection(vec3 axis, float cosine, float angle) {
@@ -128,85 +140,274 @@ vec4 incidentRadiance(vec3 origin, vec3 ray, float farT, uint pathIndex) {
     }
     return vec4(emitted + reflectance * light / bouncePi, 1.0);
 }
+float unitPhase(uint i) {
+    return float(bitfieldReverse(i))*2.3283064365386963e-10;
+}
+
+uint bayer2x2(uvec2 p) {
+    uint x = p.x & 1u, y = p.y & 1u;
+    return ((x ^ y) << 1u) | y;
+}
+
+uint bayer4x4(uvec2 p) {
+    return (bayer2x2(p) << 2u) | bayer2x2(p >> 1u);
+}
+
+uint spacetimeRank64(uvec2 fxy, uint age) {
+    return bayer2x2(fxy) + 4u * ((bayer4x4(fxy >> 1u) + age) & 15u);
+}
+
+vec3 worldAt(vec2 pixel, float depth, vec2 dimensions) {
+    vec2 ndc = (pixel + 0.5)/dimensions * vec2(2.0,-2.0) + vec2(-1.0,1.0) - frame.jitter.xy;
+    vec4 h = frame.inverseViewProjection * vec4(ndc,depth,1.0);
+    return h.xyz / h.w;
+}
+
+bool receiverPlane(ivec2 p, float z, ivec2 full, vec3 world, out vec3 plane) {
+    vec3 axis[2];
+    for (int i = 0; i < 2; ++i) {
+        ivec2 d = i == 0 ? ivec2(1,0) : ivec2(0,1);
+        ivec2 lo = p - 2*d, hi = p + 2*d;
+        bool left = all(greaterThanEqual(lo,ivec2(0)));
+        bool right = all(lessThan(hi,full));
+        if (!left && !right) return false;
+        float zl1 = texelFetch(receiverDepth,clamp(p-d,ivec2(0),full-1),0).r;
+        float zl2 = texelFetch(receiverDepth,clamp(lo,ivec2(0),full-1),0).r;
+        float zr1 = texelFetch(receiverDepth,clamp(p+d,ivec2(0),full-1),0).r;
+        float zr2 = texelFetch(receiverDepth,clamp(hi,ivec2(0),full-1),0).r;
+        left = left && zl1 < 1.0 && zl2 < 1.0;
+        right = right && zr1 < 1.0 && zr2 < 1.0;
+        if (!left && !right) return false;
+        float el = abs((z-zl1)-(zl1-zl2)), er = abs((z-zr1)-(zr1-zr2));
+        bool useLeft = left && (!right || el < er);
+        axis[i] = worldAt(vec2(useLeft ? lo : hi), useLeft ? zl2 : zr2, vec2(full)) - world;
+    }
+    plane = cross(axis[0], axis[1]);
+    float len2 = dot(plane, plane);
+    if (!(len2 > 1e-20)) return false;
+    plane *= inversesqrt(len2);
+    return true;
+}
+
 void main() {
     ivec2 tile = ivec2(gl_WorkGroupID.xy);
     ivec2 full = textureSize(receiverDepth,0);
-    vec2 uv = (vec2(tile)+0.5)/vec2(imageSize(outputIrradiance));
-    ivec2 pixel = min(ivec2(uv*vec2(full)),full-1);
-    uv = (vec2(pixel)+0.5)/vec2(full);
-    float depth = texelFetch(receiverDepth,pixel,0).r;
     uint lane = gl_LocalInvocationIndex;
     uvec2 grid = uvec2(imageSize(outputIrradiance));
     uint tileIndex = uint(tile.y)*grid.x + uint(tile.x);
     uint phase = frame.counts.w & 0xffu;
-    uint address = phase > 0u ? (phase - 1u)*grid.x*grid.y+tileIndex : 0u;
-    if (frame.counts.z == 0u || depth >= 1.0 || !lightSceneAvailable(worldLights.header.z == 1u)) {
-        if (lane==0u) {
-            imageStore(outputIrradiance,tile,vec4(0));
-            work.state[tileIndex] = 0u;
-            if (phase>0u) history.entries[address].key.x = 0x7fc00000u;
+    uint tileWorkState = 0u;
+
+    if ((frame.counts.w & 0x200u) != 0u && phase > 0u) {
+        uint age = phase - 1u;
+        ivec2 fine = ivec2(grid) * 8;
+        ivec2 fxy = tile * 8 + ivec2(int(lane & 7u), int(lane >> 3u));
+        uint at = uint(fine.x * fine.y) * age + uint(fxy.y * fine.x + fxy.x);
+        vec2 off = vec2((float(age) + 0.5) / 16.0, fract(unitPhase(age) + 1.0 / 32.0));
+        ivec2 fpixel = clamp(ivec2((vec2(fxy) + off) / vec2(fine) * vec2(full)), ivec2(0), full - 1);
+        float fdepth = texelFetch(receiverDepth, fpixel, 0).r;
+        bool sceneValid = frame.counts.z > 0u && lightSceneAvailable(worldLights.header.z == 1u);
+        bool laneValid = sceneValid && fdepth < 1.0;
+
+        vec3 fp = vec3(0.0);
+        vec3 fn = vec3(0.0, 1.0, 0.0);
+        uint packedRawN = 0u;
+        uint depthBits = 0u;
+        bool reused = false;
+        vec4 laneValue = vec4(0.0);
+
+        if (lane == 0u) {
+            sharedSpotLane = 64u;
+            sharedStateFlags = 0u;
         }
-        return;
-    }
-    vec2 ndc = vec2(uv.x*2.0-1.0,1.0-uv.y*2.0) - frame.jitter.xy;
-    vec4 homogeneous = frame.inverseViewProjection * vec4(ndc,depth,1);
-    vec3 p = homogeneous.xyz / homogeneous.w;
-    vec3 rawNormal = texelFetch(receiverNormal,pixel,0).xyz;
-    vec3 n = normalize(rawNormal*2.0-1.0);
-    uvec4 receiverKey = floatBitsToUint(vec4(depth,rawNormal));
-    if (phase > 0u) {
-        if ((frame.counts.w & 0x100u) != 0u && all(equal(history.entries[address].key,receiverKey))) {
-            if (lane == 0u) {
-                work.state[tileIndex] = 2u;
-                uvec2 stored = history.entries[address].irradiance.xy;
-                imageStore(outputIrradiance,tile,vec4(unpackHalf2x16(stored.x),unpackHalf2x16(stored.y)));
-            }
-            return;
-        }
-    }
-    vec3 origin = p + n*0.0002;
-    vec3 tangent = normalize(cross(abs(n.y)<0.9 ? vec3(0,1,0) : vec3(1,0,0),n));
-    vec3 bitangent = cross(n,tangent);
-    GeometryNode root = geometryTop.data[0];
-    float farT = length(max(abs(root.hi.xyz-origin),abs(root.lo.xyz-origin))) + 0.01;
-    vec4 sum = vec4(0);
-    uint count = frame.counts.z;
-    if (lane==0u) guideCone=count<2048u ? spotFootprint(p,root) : vec4(0);
-    barrier();
-    bool guided=guideCone.w>0.0 && guideCone.w<.999999;
-    for (uint i=lane;i<count;i+=64u) {
-        if (guided) {
-            uint halfCount=count/2u, index=i%halfCount;
-            float r=(float(index)+.5)/float(halfCount);
-            // Golden-angle spirals distribute each proposal across the footprint
-            // as the spotlight translates. The radial strata and both PDFs stay fixed.
-            float azimuth=(fract(float(index)*.61803398875)+
-                           (i<halfCount ? .137 : .618033989))*2.0*bouncePi;
-            vec3 ray=i<halfCount ? orientedDirection(n,sqrt(1.0-r),azimuth)
-                                 : orientedDirection(guideCone.xyz,mix(1.0,guideCone.w,r),azimuth);
-            float cosPDF=max(0.0,dot(n,ray))/bouncePi;
-            float conePDF=dot(guideCone.xyz,ray)>=guideCone.w ? 1.0/(2.0*bouncePi*(1.0-guideCone.w)) : 0.0;
-            if(cosPDF>0.0) sum += incidentRadiance(origin,ray,farT,i)*(2.0*cosPDF/(cosPDF+conePDF));
-            continue;
-        }
-        float r2 = (float(i)+0.5)/float(count);
-        float angle = (float(bitfieldReverse(i))*2.3283064365386963e-10 + 0.137)*2.0*bouncePi;
-        vec3 ray = n*sqrt(1.0-r2) + sqrt(r2)*(tangent*cos(angle)+bitangent*sin(angle));
-        sum += incidentRadiance(origin,ray,farT,i);
-    }
-    sums[lane]=sum;
-    barrier();
-    for (uint stride=32u;stride>0u;stride/=2u) {
-        if(lane<stride) sums[lane]+=sums[lane+stride];
+        sums[lane] = vec4(0.0);
         barrier();
+
+        if (laneValid) {
+            fp = worldAt(vec2(fpixel), fdepth, vec2(full));
+            vec3 frawNormal = texelFetch(receiverNormal, fpixel, 0).xyz;
+            fn = normalize(frawNormal * 2.0 - 1.0);
+            packedRawN = packUnorm4x8(vec4(frawNormal, 1.0));
+            depthBits = floatBitsToUint(fdepth);
+            atomicOr(sharedStateFlags, 1u);
+            if ((frame.counts.w & 0x100u) != 0u &&
+                history.entries[at].key.w == packedRawN &&
+                history.entries[at].irradiance.w == depthBits) {
+                reused = true;
+                uvec2 stored = history.entries[at].irradiance.xy;
+                laneValue = vec4(unpackHalf2x16(stored.x), unpackHalf2x16(stored.y));
+            } else {
+                atomicOr(sharedStateFlags, 2u);
+                atomicMin(sharedSpotLane, lane);
+                sums[lane] = vec4(fp, 1.0);
+            }
+        } else {
+            history.entries[at].key = uvec4(0u);
+            history.entries[at].irradiance = uvec4(0u);
+        }
+        barrier();
+
+        if (lane == 0u) {
+            guideCone = (sharedSpotLane < 64u && frame.counts.z < 2048u)
+                ? spotHitSphere(sums[sharedSpotLane].xyz, geometryTop.data[0])
+                : vec4(0.0);
+        }
+        barrier();
+
+        if (laneValid && !reused) {
+            vec3 geom;
+            if (!receiverPlane(fpixel, fdepth, full, fp, geom)) geom = fn;
+            if (dot(geom, fn) < 0.0) geom = -geom;
+            vec3 origin = fp + 0.0002 * fn;
+            GeometryNode root = geometryTop.data[0];
+            float farT = length(max(abs(root.hi.xyz - origin), abs(root.lo.xyz - origin))) + 0.01;
+            vec3 tangent = normalize(cross(abs(fn.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0), fn));
+            vec3 bitangent = cross(fn, tangent);
+
+            vec4 localCone = vec4(0.0);
+            if (guideCone.w > 1e-8) {
+                vec3 delta = guideCone.xyz - fp;
+                float dist2 = dot(delta, delta);
+                if (dist2 > guideCone.w) {
+                    localCone = vec4(delta * inversesqrt(dist2), sqrt(max(0.0, 1.0 - guideCone.w / dist2)));
+                }
+            }
+            bool guided = localCone.w > 0.0 && localCone.w < 0.999999;
+
+            uint count = frame.counts.z;
+            uint nRays = max(count >> 6u, 1u);
+            uint b = spacetimeRank64(uvec2(fxy), age);
+            vec4 accum = vec4(0.0);
+            for (uint k = 0u; k < nRays; ++k) {
+                uint i = min(k * 64u + b, count - 1u);
+                uint skyPath = age * count + i;
+                if (guided) {
+                    uint halfCount = max(count >> 1u, 1u);
+                    uint index = i % halfCount;
+                    float r = (float(index) + 0.5) / float(halfCount);
+                    float azimuth = (fract(float(index) * 0.61803398875) +
+                                     (i < halfCount ? 0.137 : 0.618033989)) * 2.0 * bouncePi;
+                    vec3 ray = i < halfCount
+                        ? orientedDirection(fn, sqrt(1.0 - r), azimuth)
+                        : orientedDirection(localCone.xyz, mix(1.0, localCone.w, r), azimuth);
+                    float cosPDF = max(0.0, dot(fn, ray)) / bouncePi;
+                    float conePDF = dot(localCone.xyz, ray) >= localCone.w
+                        ? 1.0 / (2.0 * bouncePi * (1.0 - localCone.w)) : 0.0;
+                    if (cosPDF > 0.0)
+                        accum += incidentRadiance(origin, ray, farT, skyPath) * (2.0 * cosPDF / (cosPDF + conePDF));
+                } else {
+                    float r2 = (float(i) + 0.5) / float(count);
+                    float angle = (unitPhase(i) + 0.137) * 2.0 * bouncePi;
+                    vec3 ray = fn * sqrt(1.0 - r2) + sqrt(r2) * (tangent * cos(angle) + bitangent * sin(angle));
+                    accum += incidentRadiance(origin, ray, farT, skyPath);
+                }
+            }
+            laneValue = accum * vec4(vec3(bouncePi), 1.0) / float(nRays);
+            history.entries[at].key = uvec4(floatBitsToUint(fp), packedRawN);
+            history.entries[at].irradiance = uvec4(
+                packHalf2x16(laneValue.xy),
+                packHalf2x16(laneValue.zw),
+                packUnorm2x16(octEncode(geom)),
+                depthBits);
+        }
+
+        sums[lane] = laneValid ? laneValue : vec4(0.0);
+        sharedCounts[lane] = laneValid ? 1u : 0u;
+        barrier();
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) {
+                sums[lane] += sums[lane + stride];
+                sharedCounts[lane] += sharedCounts[lane + stride];
+            }
+            barrier();
+        }
+        if (lane == 0u) {
+            uint cnt = sharedCounts[0];
+            imageStore(outputIrradiance, tile, cnt > 0u ? sums[0] / float(cnt) : vec4(0.0));
+            tileWorkState = (sharedStateFlags & 1u) == 0u ? 0u : ((sharedStateFlags & 2u) != 0u ? 1u : 2u);
+        }
+    } else {
+        vec2 uv = (vec2(tile)+0.5)/vec2(grid);
+        ivec2 pixel = min(ivec2(uv*vec2(full)),full-1);
+        uv = (vec2(pixel)+0.5)/vec2(full);
+        float depth = texelFetch(receiverDepth,pixel,0).r;
+        uint address = phase > 0u ? (phase - 1u)*grid.x*grid.y+tileIndex : 0u;
+        if (frame.counts.z == 0u || depth >= 1.0 || !lightSceneAvailable(worldLights.header.z == 1u)) {
+            if (lane == 0u) {
+                imageStore(outputIrradiance,tile,vec4(0));
+                if (phase > 0u) history.entries[address].key.x = 0x7fc00000u;
+                tileWorkState = 0u;
+            }
+        } else {
+            vec2 ndc = vec2(uv.x*2.0-1.0,1.0-uv.y*2.0) - frame.jitter.xy;
+            vec4 homogeneous = frame.inverseViewProjection * vec4(ndc,depth,1);
+            vec3 p = homogeneous.xyz / homogeneous.w;
+            vec3 rawNormal = texelFetch(receiverNormal,pixel,0).xyz;
+            vec3 n = normalize(rawNormal*2.0-1.0);
+            uvec4 receiverKey = floatBitsToUint(vec4(depth,rawNormal));
+            bool legacyReused = phase > 0u && (frame.counts.w & 0x100u) != 0u &&
+                                all(equal(history.entries[address].key,receiverKey));
+            if (legacyReused) {
+                if (lane == 0u) {
+                    uvec2 stored = history.entries[address].irradiance.xy;
+                    imageStore(outputIrradiance,tile,vec4(unpackHalf2x16(stored.x),unpackHalf2x16(stored.y)));
+                    tileWorkState = 2u;
+                }
+            } else {
+                vec3 origin = p + n*0.0002;
+                vec3 tangent = normalize(cross(abs(n.y)<0.9 ? vec3(0,1,0) : vec3(1,0,0),n));
+                vec3 bitangent = cross(n,tangent);
+                GeometryNode root = geometryTop.data[0];
+                float farT = length(max(abs(root.hi.xyz-origin),abs(root.lo.xyz-origin))) + 0.01;
+                vec4 sum = vec4(0);
+                uint count = frame.counts.z;
+                if (lane==0u) guideCone=count<2048u ? spotFootprint(p,root) : vec4(0);
+                barrier();
+                bool guided=guideCone.w>0.0 && guideCone.w<.999999;
+                for (uint i=lane;i<count;i+=64u) {
+                    if (guided) {
+                        uint halfCount=count/2u, index=i%halfCount;
+                        float r=(float(index)+.5)/float(halfCount);
+                        float azimuth=(fract(float(index)*.61803398875)+
+                                       (i<halfCount ? .137 : .618033989))*2.0*bouncePi;
+                        vec3 ray=i<halfCount ? orientedDirection(n,sqrt(1.0-r),azimuth)
+                                             : orientedDirection(guideCone.xyz,mix(1.0,guideCone.w,r),azimuth);
+                        float cosPDF=max(0.0,dot(n,ray))/bouncePi;
+                        float conePDF=dot(guideCone.xyz,ray)>=guideCone.w ? 1.0/(2.0*bouncePi*(1.0-guideCone.w)) : 0.0;
+                        if(cosPDF>0.0) sum += incidentRadiance(origin,ray,farT,i)*(2.0*cosPDF/(cosPDF+conePDF));
+                        continue;
+                    }
+                    float r2 = (float(i)+0.5)/float(count);
+                    float angle = (unitPhase(i) + 0.137)*2.0*bouncePi;
+                    vec3 ray = n*sqrt(1.0-r2) + sqrt(r2)*(tangent*cos(angle)+bitangent*sin(angle));
+                    sum += incidentRadiance(origin,ray,farT,i);
+                }
+                sums[lane]=sum;
+                barrier();
+                for (uint stride=32u;stride>0u;stride/=2u) {
+                    if(lane<stride) sums[lane]+=sums[lane+stride];
+                    barrier();
+                }
+                if (lane == 0u) {
+                    vec4 value = sums[0]*vec4(vec3(bouncePi),1)/float(count);
+                    imageStore(outputIrradiance,tile,value);
+                    if (phase > 0u) {
+                        history.entries[address].key = receiverKey;
+                        history.entries[address].irradiance = uvec4(packHalf2x16(value.xy),packHalf2x16(value.zw),0u,0u);
+                    }
+                    tileWorkState = 1u;
+                }
+            }
+        }
     }
+
     if (lane == 0u) {
-        work.state[tileIndex] = 1u;
-        vec4 value = sums[0]*vec4(vec3(bouncePi),1)/float(count);
-        imageStore(outputIrradiance,tile,value);
-        if (phase > 0u) {
-            history.entries[address].key = receiverKey;
-            history.entries[address].irradiance = uvec4(packHalf2x16(value.xy),packHalf2x16(value.zw),0u,0u);
+        if (tileWorkState == 0u) {
+            work.state[tileIndex] = 0u;
+        } else if (tileWorkState == 2u) {
+            work.state[tileIndex] = 2u;
+        } else {
+            work.state[tileIndex] = 1u;
         }
     }
 }

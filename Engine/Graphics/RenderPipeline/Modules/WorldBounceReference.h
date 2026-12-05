@@ -57,6 +57,7 @@ private:
     bool have_camera_{};
     rhi::ResourceHandle cache_buffer_{rhi::handles::INVALID_RESOURCE};
     bool reuse_{};
+    bool fine_field_{};
     u32 samples_{};
     Slot slots_[3]{};
 };

@@ -219,6 +219,7 @@ struct SurfaceCacheFrameData {
     float      ddgi_spacing = 0.0f;
     uint32_t   ddgi_counts[3] = {0, 0, 0};
     uint32_t   ddgi_valid = 0;
+    bool       lighting_needed = true;
 };
 
 // ============================================================================

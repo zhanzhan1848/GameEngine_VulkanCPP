@@ -4202,6 +4202,36 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             // Skipped when GlobalSDF is unavailable — visibility stays 1.0.
             // ================================================================
             const bool boundaryProofNow=!world_lights_ && PrepareBoundaryLightingProof(current_frame_index,frameIdx);
+            if (!frame_data.lighting_needed && !boundaryProofNow) {
+                const u32 feedbackIdx = DDGISlotsForFrame(current_frame_index).previousIndex;
+                ResourceBarrier lb[5]{};
+                lb[0].resource = lighting_atlas_[outIdx];
+                lb[1].resource = lighting_atlas_[feedbackIdx];
+                lb[2].resource = indirect_out_tex_[outIdx];
+                lb[3].resource = lighting_nodirect_atlas_[outIdx];
+                lb[4].resource = lighting_nodirect_atlas_[feedbackIdx];
+                for (auto& b : lb) {
+                    b.beforeState = ResourceState::UnorderedAccess;
+                    b.afterState  = ResourceState::UnorderedAccess;
+                    b.subresource = 0xFFFFFFFF;
+                }
+                cmd->InsertBarrier(lb, 5);
+                lighting_atlas_seed_mask_ |= 1u << outIdx;
+
+                ResourceBarrier srBarriers[5]{};
+                srBarriers[0].resource = lighting_atlas_[outIdx];
+                srBarriers[1].resource = albedo_atlas_;
+                srBarriers[2].resource = normal_atlas_;
+                srBarriers[3].resource = depth_atlas_;
+                srBarriers[4].resource = emissive_atlas_;
+                for (auto& b : srBarriers) {
+                    b.beforeState = ResourceState::UnorderedAccess;
+                    b.afterState  = ResourceState::ShaderResource;
+                    b.subresource = 0xFFFFFFFF;
+                }
+                cmd->InsertBarrier(srBarriers, 5);
+                return;
+            }
             {
                 auto& globalSDF = nanite::GlobalSDF::Get();
                 // The world shader resolves every light against its own occluders.
