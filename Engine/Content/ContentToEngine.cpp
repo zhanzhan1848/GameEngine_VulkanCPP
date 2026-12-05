@@ -25,10 +25,11 @@
 #include "Graphics/RHI/Platforms/Vulkan/VulkanCommandBuffer.h"
 #endif
 
+#include <zlib.h>
+
 // Metal Headers for parsing and upload
 #ifdef __APPLE__
 #include <Metal/Metal.hpp>
-#include <zlib.h>
 #endif
 
 namespace primal::graphics::rhi {
@@ -830,7 +831,6 @@ namespace primal::content
 			utl::vector<u8> converted_buffer;
 
 			if (raw_ptr[0] == 'T' && raw_ptr[1] == 'E' && raw_ptr[2] == 'X' && raw_ptr[3] == 'R') {
-#ifdef __APPLE__
 				utl::blob_stream_reader hdr(raw_ptr);
 				hdr.skip(4);
 				hdr.skip(4);
@@ -861,9 +861,15 @@ namespace primal::content
 					decSize += 16 + (mw * mh * 4);
 				}
 				decSize *= tex_array;
-				
+				decSize = std::max<uLongf>(decSize, static_cast<uLongf>(compLen) * 4u + 1024u);
+
 				utl::vector<u8> decBuf(decSize);
 				int zret = uncompress(decBuf.data(), &decSize, compData, compLen);
+				while (zret == Z_BUF_ERROR && decSize <= (256u << 20)) {
+					decSize *= 4u;
+					decBuf.resize(decSize);
+					zret = uncompress(decBuf.data(), &decSize, compData, compLen);
+				}
 				if (zret != Z_OK) {
 					PRIMAL_LOG_STREAM(Error, "Asset") << "TEXR: zlib decompress failed (" << zret
 					          << ") compLen=" << compLen << " decSize=" << decSize << std::endl;
@@ -906,10 +912,6 @@ namespace primal::content
 					}
 				}
 				raw_ptr = converted_buffer.data();
-#else
-				PRIMAL_LOG_STREAM(Error, "Asset") << "TEXR: not supported on this platform" << std::endl;
-				return id::invalid_id;
-#endif
 			}
 
 			// Try RHI first
