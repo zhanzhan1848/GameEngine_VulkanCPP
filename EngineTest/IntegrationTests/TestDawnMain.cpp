@@ -10,6 +10,7 @@
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include "TestDawnSponza.h"
+#include "DawnWebWorldGISuite.h"
 #include <cstdlib>
 
 extern "C" void EmscriptenInitInput();
@@ -30,11 +31,43 @@ void main_loop() {
 int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
     std::cout << "=== Dawn WebGPU WASM ===" << std::endl;
 
+    if (EM_ASM_INT({ return new URLSearchParams(location.search).get("mode") === "12"; })) {
+        const int tierCode = EM_ASM_INT({
+            const t = new URLSearchParams(location.search).get("tier");
+            return t === "high" ? 1 : (t === "constrained" ? 2 : 0);
+        });
+        if (tierCode == 1) setenv("PRIMAL_DAWN_GI_TIER", "high", 1);
+        else if (tierCode == 2) setenv("PRIMAL_DAWN_GI_TIER", "constrained", 1);
+        else setenv("PRIMAL_DAWN_GI_TIER", "balanced", 1);
+        static primal::tests::dawn_web_gi::DawnWebWorldGISuite suite;
+        if (!suite.Initialize()) {
+            std::cerr << "Failed to initialize Mode 12 (WebGPU World GI Suite)" << std::endl;
+            return 1;
+        }
+        EmscriptenInitInput();
+        EM_ASM({
+            window.setRenderMode?.(12, "World GI Suite", "Two-Room & Multi-Light WebGPU");
+            window.hideLoading?.();
+        });
+        emscripten_set_main_loop([] { suite.RenderLiveFrame(); }, 0, true);
+    }
+
     if (EM_ASM_INT({ return new URLSearchParams(location.search).get("mode") === "11"; })) {
         static DawnSponzaRenderer renderer;
         setenv("PRIMAL_DAWN_SCREEN_PROBES_STAGE1", "1", 1);
         setenv("PRIMAL_DAWN_REFERENCE_RESOLUTION", "1", 1);
         setenv("PRIMAL_TEST_MODEL", "SponzaTangentFrames.model", 1);
+        if (EM_ASM_INT({ return new URLSearchParams(location.search).get("world_gi") === "1"; })) {
+            setenv("PRIMAL_DAWN_WORLD_GI", "1", 1);
+            setenv("PRIMAL_TONE_ADAPT", "0", 1);
+            setenv("PRIMAL_TONE_EV", "0.0", 1);
+            const int tierCode = EM_ASM_INT({
+                const t = new URLSearchParams(location.search).get("tier");
+                return t === "high" ? 1 : (t === "constrained" ? 2 : 0);
+            });
+            if (tierCode == 1) setenv("PRIMAL_DAWN_GI_TIER", "high", 1);
+            else if (tierCode == 2) setenv("PRIMAL_DAWN_GI_TIER", "constrained", 1);
+        }
         if (!renderer.initialize()) {
             std::cerr << "Failed to initialize Mode 11" << std::endl;
             return 1;

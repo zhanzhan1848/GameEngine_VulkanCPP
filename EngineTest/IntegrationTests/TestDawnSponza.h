@@ -12,6 +12,7 @@
 #include "DawnSponzaFusion.h"
 #include "DawnSponzaShadows.h"
 #include "DawnSponzaGeometry.h"
+#include "DawnSponzaWorldLights.h"
 
 #ifdef __APPLE__
 #include <AppKit/AppKit.hpp>
@@ -77,6 +78,9 @@ private:
     void UpdateCamera(float dt);
 
     primal::tests::dawn_sponza::DeferredLighting deferredLighting_;
+    primal::tests::dawn_sponza::WorldLightsPipeline worldLightsPipeline_;
+    std::vector<primal::graphics::RenderLight> worldLights_;
+    bool worldGIEnabled_{false};
 
     // Device & Window
     primal::graphics::rhi::DawnDevice* device_{nullptr};

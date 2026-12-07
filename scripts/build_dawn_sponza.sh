@@ -18,4 +18,4 @@ cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DDAWN_ENABLE_DESKTOP_GL=OFF -DDAWN_ENABLE_OPENGLES=OFF \
   -DTINT_BUILD_TESTS=OFF -DTINT_BUILD_SPV_READER=OFF -DTINT_BUILD_SPV_WRITER=OFF \
   -DTINT_BUILD_GLSL_WRITER=OFF -DTINT_BUILD_HLSL_WRITER=OFF
-cmake --build "$build" --target TestDawnReadback TestDawnMaterialTextures TestDawnShadows TestDawnShadowFit TestDawnSponza -j "${PRIMAL_BUILD_JOBS:-8}"
+cmake --build "$build" --target TestDawnReadback TestDawnMaterialTextures TestDawnShadows TestDawnShadowFit TestDawnAnalyticLightVisibility TestDawnWorldGI TestDawnSponza -j "${PRIMAL_BUILD_JOBS:-8}"

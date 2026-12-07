@@ -975,7 +975,7 @@ if(APPLE)
         set_tests_properties(Engine_Integration_Tests_TestDawnShadowFit PROPERTIES
             LABELS "CPU;Dawn;NativeRegression" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
-        foreach(native_test TestDawnShadows TestDawnMaterialTextures TestDawnReadback)
+        foreach(native_test TestDawnShadows TestDawnMaterialTextures TestDawnReadback TestDawnAnalyticLightVisibility TestDawnWorldGI)
             add_executable(${native_test} "${native_test}.cpp")
             setup_test_target(${native_test})
             target_compile_definitions(${native_test} PRIVATE ENABLE_WEBGPU=1)

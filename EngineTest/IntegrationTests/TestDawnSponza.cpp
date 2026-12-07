@@ -704,7 +704,18 @@ bool DawnSponzaRenderer::LoadScene() {
 #ifdef __EMSCRIPTEN__
 void DawnSponzaRenderer::SetSunDirection(float yaw, float pitch) {
     sunDirection_ = {std::cos(pitch)*std::sin(yaw), std::sin(pitch), std::cos(pitch)*std::cos(yaw)};
-    CaptureRequire(surfaceLighting_.SetSunDirection(sunDirection_), "surface light update failed");
+    if (surfaceLightingEnabled_) {
+        CaptureRequire(surfaceLighting_.SetSunDirection(sunDirection_), "surface light update failed");
+    }
+    if (worldGIEnabled_ && !worldLights_.empty()) {
+        for (auto& l : worldLights_) {
+            if (l.type == primal::graphics::LightType::Directional) {
+                l.direction = sunDirection_;
+                break;
+            }
+        }
+        worldLightsPipeline_.SetLights(worldLights_, 50.0f);
+    }
     rotateSun_ = false;
 }
 #endif
@@ -788,11 +799,15 @@ bool DawnSponzaRenderer::initialize() {
         return false;
     }
 
+    const char* worldGIMode = std::getenv("PRIMAL_DAWN_WORLD_GI");
+    const char* lightFileEnv = std::getenv("PRIMAL_TEST_LIGHT_FILE");
+    worldGIEnabled_ = (worldGIMode && std::strcmp(worldGIMode, "1") == 0) || (lightFileEnv && *lightFileEnv);
+
     // 2. Create Dawn device
     DeviceDesc deviceDesc{};
     deviceDesc.platform = RHIPlatform::Dawn;
     deviceDesc.enableDebug = true;
-    deviceDesc.enableValidation = false;
+    deviceDesc.enableValidation = worldGIEnabled_ || (std::getenv("PRIMAL_DAWN_VALIDATION") != nullptr);
     deviceDesc.maxFramesInFlight = kFrameCount;
 
     device_ = new DawnDevice(deviceDesc);
@@ -817,7 +832,7 @@ bool DawnSponzaRenderer::initialize() {
 
     const char* gatherMode=std::getenv("PRIMAL_DAWN_SCREEN_GATHER");
     const char* spgiStage=std::getenv("PRIMAL_DAWN_SCREEN_PROBES_STAGE1");
-    screenProbePlacementEnabled_=spgiStage&&std::strcmp(spgiStage,"1")==0;
+    screenProbePlacementEnabled_=worldGIEnabled_ || (spgiStage&&std::strcmp(spgiStage,"1")==0);
     taaEnabled_=screenProbePlacementEnabled_&&std::getenv("TAA_OFF")==nullptr;
     screenGatherEnabled_=screenProbePlacementEnabled_||(gatherMode&&std::strcmp(gatherMode,"1")==0);
     // 4. Create pipelines and shaders
@@ -950,6 +965,57 @@ bool DawnSponzaRenderer::initialize() {
         if (const char* e=std::getenv("PRIMAL_GI_INDIRECT_GAIN")) { const float v=std::strtof(e,nullptr); if(std::isfinite(v))fusionParameters_.gainMode[0]=std::clamp(v,0.f,8.f); }
         for(auto set:globalSets_){DescriptorImageInfo images[2]{{handles::INVALID_SAMPLER,environmentColor_.Output(),ResourceState::ShaderResource},{handles::INVALID_SAMPLER,environmentColor_.Output(),ResourceState::ShaderResource}};DescriptorBufferInfo bi{environmentPolicy_,0,16};WriteDescriptorSet writes[3]{};for(u32 i=0;i<3;++i){writes[i].dstSet=set;writes[i].dstBinding=7+i;writes[i].descriptorCount=1;writes[i].descriptorType=i==2?DescriptorType::UniformBuffer:DescriptorType::SampledImage;if(i==2)writes[i].bufferInfo=&bi;else writes[i].imageInfo=&images[i];}device_->UpdateDescriptorSets(3,writes);}
         PRIMAL_LOG_STREAM(Info,"DawnSponza") << "Native environment color/visibility/composition enabled; HDR=" << hdrW << "x" << hdrH << " prefilter_mips=" << environmentIBL_.Mips() << " scale=" << displayScale;
+    }
+    if (worldGIEnabled_) {
+        const bool isBrowser =
+#ifdef __EMSCRIPTEN__
+            true;
+#else
+            false;
+#endif
+        const auto tier = primal::tests::dawn_sponza::SelectDawnWorldGITier(*device_, isBrowser);
+        const auto sv = measuredGeometry_.GetSceneView();
+        const auto cardSpan = surfaceCache_.CardData();
+        if (!worldLightsPipeline_.Initialize(*device_, width_, height_,
+                depthTexture_, normalTexture_, ormTexture_, albedoTexture_,
+                shadows_.Visibility(), directTexture_, tier,
+                surfaceCache_.Atlas(2), surfaceCache_.Atlas(0), surfaceCache_.Atlas(1),
+                surfaceCache_.Cards(), static_cast<u32>(cardSpan.size()))) {
+            std::cerr << "[DawnSponza] Failed to initialize WorldLightsPipeline" << std::endl;
+            return false;
+        }
+        std::vector<primal::tests::dawn_sponza::WorldLightsPipeline::BounceOwnerMaterial> ownerMats(sceneMeshes_.size());
+        for (u32 i = 0; i < sceneMeshes_.size(); ++i) {
+            ownerMats[i].albedoFlags[0] = ownerMats[i].albedoFlags[1] = ownerMats[i].albedoFlags[2] = 0.5f;
+            ownerMats[i].emissiveMeta[3] = cardSpan.empty() ? 0.0f : 1.0f;
+            ownerMats[i].cardRange[0] = 0u;
+            ownerMats[i].cardRange[1] = static_cast<u32>(cardSpan.size());
+        }
+        const std::array<u64, 4> bvhBytes{
+            u64(sv.counts[0]) * sizeof(graphics::ray_geometry::Node),
+            u64(sv.counts[1]) * sizeof(graphics::ray_geometry::Node),
+            u64(sv.counts[2]) * sizeof(graphics::ray_geometry::Triangle),
+            u64(sv.counts[3]) * sizeof(graphics::ray_geometry::Instance),
+        };
+        if (!worldLightsPipeline_.BindExternalGeometry(sv.buffers, bvhBytes, ownerMats)) {
+            std::cerr << "[DawnSponza] Failed to bind Sponza BVH to WorldLightsPipeline" << std::endl;
+            return false;
+        }
+        if (lightFileEnv && *lightFileEnv) {
+            worldLights_ = primal::tests::dawn_sponza::LoadWorldLightFile(lightFileEnv);
+        }
+        if (worldLights_.empty()) {
+            worldLights_ = primal::tests::dawn_sponza::MakeSponzaFourCornerLights();
+        }
+        for (const auto& l : worldLights_) {
+            if (l.type == primal::graphics::LightType::Directional) {
+                sunDirection_ = l.direction;
+                break;
+            }
+        }
+        worldLightsPipeline_.SetLights(worldLights_, 50.0f);
+        PRIMAL_LOG_STREAM(Info, "DawnSponza") << "World GI multi-light active: lights=" << worldLights_.size()
+            << " tier=" << tier.name << " bounce=" << tier.bounceSamples << "spp";
     }
     std::cerr << "[DawnSponza] Initialized. Rendering Sponza at " << width_ << "x" << height_ << std::endl;
     return true;
@@ -1129,6 +1195,11 @@ void DawnSponzaRenderer::run() {
     CaptureRequire(shadows_.RecordMaps(*dawnCmd,shadowParams,frameIndex_,[&](DawnCommandBuffer& c){
         for(const auto& mesh:sceneMeshes_)if(mesh.mesh)mesh.mesh->Draw(&c,1,0,0);
     }),"shadow raster encoding failed");
+    if (worldGIEnabled_) {
+        CaptureRequire(worldLightsPipeline_.RecordLocalShadows(*dawnCmd, frameIndex_, 30.0f, [&](DawnCommandBuffer& c){
+            for (const auto& mesh : sceneMeshes_) if (mesh.mesh) mesh.mesh->Draw(&c, 1, 0, 0);
+        }), "local shadow atlas encoding failed");
+    }
     const char* lightingCapturePrefix=std::getenv("SPONZA_SURFACE_LIGHTING_CAPTURE_PREFIX");
     const bool lightingCapture=surfaceLightingEnabled_ && lightingCapturePrefix && frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350);
     const char* tileCapturePrefix=std::getenv("SPONZA_TILE_CAPTURE_PREFIX");
@@ -1194,11 +1265,22 @@ void DawnSponzaRenderer::run() {
     const char* deferredPrefix=std::getenv("SPONZA_DEFERRED_CAPTURE_PREFIX");
     const bool deferredCapture=screenProbePlacementEnabled_&&deferredPrefix&&(frameIndex_==0||frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350));
     if(screenProbePlacementEnabled_){
-        primal::tests::dawn_sponza::DeferredLighting::Params p{};p.camera[0]=cameraPos_.x;p.camera[1]=cameraPos_.y;p.camera[2]=cameraPos_.z;
-        p.lightDirection[0]=sunDirection_.x;p.lightDirection[1]=sunDirection_.y;p.lightDirection[2]=sunDirection_.z;p.lightDirection[3]=3;
-        p.lightColor[0]=p.lightColor[1]=p.lightColor[2]=1;
-        CaptureRequire(deferredLighting_.Record(*dawnCmd,frameIndex_,p,raster),"deferred direct encoding failed");
-        if(deferredCapture)CaptureRequire(deferredLighting_.Capture(*dawnCmd),"deferred direct capture failed");
+        if (worldGIEnabled_) {
+            rhimath::v3 sunCol{1.0f, 0.96f, 0.90f};
+            for (const auto& l : worldLights_) {
+                if (l.type == primal::graphics::LightType::Directional) { sunCol = l.color; break; }
+            }
+            CaptureRequire(worldLightsPipeline_.RecordLightingAndBounce(
+                *dawnCmd, frameIndex_, viewProj, cameraPos_, true, true, sunDirection_, sunCol, true,
+                {rasterJitter.x, rasterJitter.y}),
+                "world multi-light deferred/bounce encoding failed");
+        } else {
+            primal::tests::dawn_sponza::DeferredLighting::Params p{};p.camera[0]=cameraPos_.x;p.camera[1]=cameraPos_.y;p.camera[2]=cameraPos_.z;
+            p.lightDirection[0]=sunDirection_.x;p.lightDirection[1]=sunDirection_.y;p.lightDirection[2]=sunDirection_.z;p.lightDirection[3]=3;
+            p.lightColor[0]=p.lightColor[1]=p.lightColor[2]=1;
+            CaptureRequire(deferredLighting_.Record(*dawnCmd,frameIndex_,p,raster),"deferred direct encoding failed");
+            if(deferredCapture)CaptureRequire(deferredLighting_.Capture(*dawnCmd),"deferred direct capture failed");
+        }
     }
     const char* placementPrefix=std::getenv("SPONZA_SCREEN_PROBE_CAPTURE_PREFIX");
     const bool placementCapture=screenProbePlacementEnabled_&&placementPrefix&&(frameIndex_==0||frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350));
@@ -1279,8 +1361,8 @@ void DawnSponzaRenderer::run() {
     if (screenProbePlacementEnabled_) {
         using Fusion = primal::tests::dawn_sponza::Fusion;
         auto inputs=Fusion::EmptyInputs();
-        inputs[Fusion::DDGI]=screenGather_.Diffuse();
-        inputs[Fusion::SPGI]=screenProbeGather_.Filtered();
+        inputs[Fusion::DDGI]=worldGIEnabled_ ? worldLightsPipeline_.BounceIrradianceTexture() : screenGather_.Diffuse();
+        inputs[Fusion::SPGI]=worldGIEnabled_ ? worldLightsPipeline_.BounceIrradianceTexture() : screenProbeGather_.Filtered();
         inputs[Fusion::Albedo]=albedoTexture_;
         inputs[Fusion::Direct]=directTexture_;
         inputs[Fusion::ORM]=ormTexture_;
@@ -1462,6 +1544,7 @@ void DawnSponzaRenderer::shutdown() {
     probeUpdate_.Shutdown();
     measuredRadiance_.Shutdown();
     fusion_.Shutdown();
+    worldLightsPipeline_.Shutdown();
     deferredLighting_.Shutdown();
     environmentColor_.Shutdown();
     environmentIBL_.Shutdown();
