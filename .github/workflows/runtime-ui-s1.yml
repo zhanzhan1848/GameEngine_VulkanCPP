@@ -47,26 +47,32 @@ jobs:
         run: ctest --test-dir build -R "UnitTestUiRuntime|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
 
   windows:
+    # 与 windows-parity / character-animation-s1 同一自托管机；checkout 偶发 EBUSY
+    # 时用独立 worktree 目录规避默认 workspace 锁。
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 45
     defaults:
       run:
         shell: powershell
+        working-directory: ${{ github.workspace }}
     steps:
-      - name: Clean stale build tree
-        run: |
-          $ErrorActionPreference = 'Continue'
-          if (Test-Path build-rui) { Remove-Item -Recurse -Force build-rui -ErrorAction SilentlyContinue }
       - uses: actions/checkout@v4
         with:
-          clean: true
+          clean: false
+          path: runtime-ui-s1
       - name: Configure
-        run: cmake -S . -B build-rui -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
+        working-directory: ${{ github.workspace }}/runtime-ui-s1
+        run: |
+          if (Test-Path build-rui) { Remove-Item -Recurse -Force build-rui -ErrorAction SilentlyContinue }
+          cmake -S . -B build-rui -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
       - name: Build tests
+        working-directory: ${{ github.workspace }}/runtime-ui-s1
         run: cmake --build build-rui --target UnitTestUiRuntime UnitTestPlayerWindowHost --config Release
       - name: ctest Headless
+        working-directory: ${{ github.workspace }}/runtime-ui-s1
         run: ctest --test-dir build-rui -C Release -R "UnitTestUiRuntime|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
       - name: Native window smoke（有桌面会话时）
+        working-directory: ${{ github.workspace }}/runtime-ui-s1
         continue-on-error: true
         run: |
           $exe = Get-ChildItem -Recurse build-rui -Filter UnitTestPlayerWindowHost.exe | Select-Object -First 1
