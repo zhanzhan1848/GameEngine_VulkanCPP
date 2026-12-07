@@ -176,7 +176,9 @@ def read_pixels(directory):
 
 def verify(results, ref):
     if not results['onscreen']['bright_red_pixels'] or results['offscreen']['bright_red_pixels']:
-        raise ValueError('The two views did not bracket visibility of the illuminated panel')
+        summary = {k: {m: v[m] for m in ('direct', 'indirect', 'final_rgba8', 'bright_red_pixels')}
+                   for k, v in results.items()}
+        raise ValueError(f'The two views did not bracket visibility of the illuminated panel: {summary}')
     panel = results['panel']
     if panel['direct'][0] < 4 or panel['final_rgba8'][0] < 120:
         raise ValueError(f'Red wall did not receive the spot: {panel}')

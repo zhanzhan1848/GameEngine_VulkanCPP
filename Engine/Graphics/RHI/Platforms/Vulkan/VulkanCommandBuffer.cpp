@@ -855,10 +855,18 @@ void VulkanCommandBuffer::InsertBarrier(const ResourceBarrier* barriers, u32 bar
         b.srcAccessMask = srcAccess;
         b.dstAccessMask = dstLA.access;
         b.subresourceRange.aspectMask = tex->GetAspectMask();
-        b.subresourceRange.baseMipLevel = (rb.subresource == 0xFFFFFFFF) ? 0 : rb.subresource;
-        b.subresourceRange.levelCount   = (rb.subresource == 0xFFFFFFFF) ? VK_REMAINING_MIP_LEVELS : 1;
-        b.subresourceRange.baseArrayLayer = 0;
-        b.subresourceRange.layerCount   = VK_REMAINING_ARRAY_LAYERS;
+        if (tex->IsView()) {
+            const auto& vd = tex->GetViewDesc();
+            b.subresourceRange.baseMipLevel   = (rb.subresource == 0xFFFFFFFF) ? vd.mostDetailedMip : rb.subresource;
+            b.subresourceRange.levelCount     = (rb.subresource == 0xFFFFFFFF) ? std::max<u32>(1u, vd.mipCount) : 1;
+            b.subresourceRange.baseArrayLayer = vd.firstArraySlice;
+            b.subresourceRange.layerCount     = std::max<u32>(1u, vd.arraySize);
+        } else {
+            b.subresourceRange.baseMipLevel   = (rb.subresource == 0xFFFFFFFF) ? 0 : rb.subresource;
+            b.subresourceRange.levelCount     = (rb.subresource == 0xFFFFFFFF) ? VK_REMAINING_MIP_LEVELS : 1;
+            b.subresourceRange.baseArrayLayer = 0;
+            b.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
+        }
         imgBarriers.push_back(b);
 
         // Update tracked layout: per-mip for specific mip, global for all-mip.
@@ -996,10 +1004,18 @@ void VulkanCommandBuffer::TransitionImageLayout(VulkanTexture* tex, VkImageLayou
             break;
     }
     b.subresourceRange.aspectMask = tex->GetAspectMask();
-    b.subresourceRange.baseMipLevel = baseMip;
-    b.subresourceRange.levelCount = mipCount;
-    b.subresourceRange.baseArrayLayer = 0;
-    b.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+    if (tex->IsView()) {
+        const auto& vd = tex->GetViewDesc();
+        b.subresourceRange.baseMipLevel   = vd.mostDetailedMip + baseMip;
+        b.subresourceRange.levelCount     = std::min(mipCount, std::max<u32>(1u, vd.mipCount));
+        b.subresourceRange.baseArrayLayer = vd.firstArraySlice;
+        b.subresourceRange.layerCount     = std::max<u32>(1u, vd.arraySize);
+    } else {
+        b.subresourceRange.baseMipLevel   = baseMip;
+        b.subresourceRange.levelCount     = mipCount;
+        b.subresourceRange.baseArrayLayer = 0;
+        b.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
+    }
 
     // T4.6.5 part 22.1: stage masks must match the access masks above, or
     // validation rejects the barrier (VUID-vkCmdPipelineBarrier-pImageMemoryBarriers-02819).

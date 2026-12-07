@@ -372,7 +372,8 @@ jobs:
           if ($rc -ne 0) {
             $tailErr = if (Test-Path -LiteralPath $roomErrLog) { (Get-Content -LiteralPath $roomErrLog | Select-Object -Last 6) -join ' | ' } else { '' }
             $tailOut = if (Test-Path -LiteralPath $roomOutLog) { (Get-Content -LiteralPath $roomOutLog | Select-Object -Last 6) -join ' | ' } else { '' }
-            Write-Output "::error::gi_room bounce failed (rc=$rc): $tailErr || $tailOut"
+            $meas = if (Test-Path -LiteralPath "$out/native-measurements.json") { (Get-Content -LiteralPath "$out/native-measurements.json" -Raw) -replace '\s+', ' ' } else { '' }
+            Write-Output "::error::gi_room bounce failed (rc=$rc): $tailErr || $tailOut || $meas"
             exit $rc
           }
           if (!(Test-Path -LiteralPath "$out/native-measurements.json")) { Write-Output '::error::Missing two-room measurements'; exit 2 }

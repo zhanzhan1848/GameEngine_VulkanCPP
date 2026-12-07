@@ -1,6 +1,8 @@
 #include "ContentToEngine.h"
 #include "Graphics/Renderer.h"
 #include "Utilities/IOStream.h"
+#include <algorithm>
+#include <cstring>
 #include <iostream>
 
 // RHI Headers

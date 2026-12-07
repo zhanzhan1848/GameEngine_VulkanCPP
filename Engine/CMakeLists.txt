@@ -999,12 +999,11 @@ if(EMSCRIPTEN)
     target_compile_options(${PROJECT_NAME} PRIVATE
         "-include" "${CMAKE_CURRENT_SOURCE_DIR}/Common/WasmStdIncludeShim.h")
 elseif(UNIX AND NOT APPLE)
-    find_package(ZLIB REQUIRED)
     target_link_libraries(${PROJECT_NAME} PRIVATE
         X11
         dl
         pthread
-        ZLIB::ZLIB
+        z
     )
 elseif(APPLE AND NOT EMSCRIPTEN)
     find_library(FOUNDATION_LIBRARY Foundation)

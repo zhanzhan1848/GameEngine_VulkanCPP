@@ -269,8 +269,15 @@ void* VulkanBuffer::mapImpl(u64 offset, u64 /*size*/) {
 }
 
 void VulkanBuffer::unmapImpl() {
-    // Persistent-mapped 缓冲区永远不应该 unmap(VMA 拥有映射)
-    if (persistentMappedPtr_) return;
+    // Persistent-mapped 缓冲区永远不应该 unmap(VMA 拥有映射),但在非 coherent 堆上
+    // CPU 写入后必须 flush(coherent 堆上 VMA 内部为 no-op)。
+    if (persistentMappedPtr_) {
+        if (allocation_ && desc_.memoryUsage != GPUMemoryUsage::Readback) {
+            VulkanDevice& vkDev = static_cast<VulkanDevice&>(device_);
+            vmaFlushAllocation(vkDev.GetVmaAllocator(), allocation_, 0, VK_WHOLE_SIZE);
+        }
+        return;
+    }
     if (!allocation_) return;
 
     VulkanDevice& vkDevice = static_cast<VulkanDevice&>(device_);
@@ -322,6 +329,7 @@ bool VulkanBuffer::updateDataImpl(const void* data, u64 size, u64 offset) {
         return false;
     }
     std::memcpy(stagingInfo.pMappedData, data, size);
+    vmaFlushAllocation(allocator, stagingAlloc, 0, size);
 
     // 2. One-time-use command buffer on the graphics queue.
     // T4.6.5 part 30.11: each VulkanCommandBuffer owns its own VkCommandPool;

@@ -53,6 +53,8 @@ public:
     VkImageView GetNativeView() const { return vkView_; }
     VmaAllocation GetAllocation() const { return allocation_; }
     bool OwnsImage() const { return ownsImage_; }
+    bool IsView() const { return isView_; }
+    const TextureViewDesc& GetViewDesc() const { return viewDesc_; }
 
     /// 获取 array texture 的某层 view(layer=N),viewType=2D,baseArrayLayer=N,layerCount=1。
     /// 用于 BeginRenderPass 把 render target 绑到特定 cascade layer(Metal 用 setSlice 实现同等语义)。

@@ -741,11 +741,8 @@ bool GPUDrivenDrawPipeline::EditorBlitToLayer(rhi::ResourceHandle src, rhi::Rend
     cbDesc.memoryUsage = rhi::GPUMemoryUsage::Dynamic;
     rhi::ResourceHandle scaleCB = device_->CreateBuffer(cbDesc);
     if (scaleCB == rhi::handles::INVALID_RESOURCE) return false;
-    if (auto* mapped = device_->MapBuffer(scaleCB)) {
-        float v[4] = { uv_scale_x, uv_scale_y, 0.f, 0.f };
-        std::memcpy(mapped, v, sizeof(v));
-        device_->UnmapBuffer(scaleCB);
-    } else {
+    float v[4] = { uv_scale_x, uv_scale_y, 0.f, 0.f };
+    if (!device_->UpdateBufferData(scaleCB, v, sizeof(v), 0)) {
         device_->DestroyBuffer(scaleCB);
         return false;
     }
@@ -893,6 +890,36 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
         albedo_texture_array_ = editor_albedo_array_;
         normal_texture_array_ = editor_normal_array_;
         orm_texture_array_ = editor_orm_array_;
+        // Transition all layers of the newly-created editor arrays out of UNDEFINED
+        // once BEFORE per-layer blits run. Otherwise layer views inherit UNDEFINED
+        // and Execute()'s first-frame placeholder barrier emits UNDEFINED -> SRO
+        // across all 16 layers, discarding copied layers on discrete Vulkan GPUs.
+        if (rhi::CommandBufferHandle initCbh = device_->CreateCommandBuffer(rhi::CommandQueueType::Graphics);
+            initCbh != rhi::handles::INVALID_COMMAND_BUFFER) {
+            rhi::RHICommandBuffer* initCmd = rhi::GetCommandBuffer(initCbh);
+            if (initCmd && initCmd->Initialize() && initCmd->Begin()) {
+                rhi::ResourceBarrier initBarriers[3]{};
+                initBarriers[0].resource = editor_albedo_array_;
+                initBarriers[0].beforeState = rhi::ResourceState::Unknown;
+                initBarriers[0].afterState = rhi::ResourceState::ShaderResource;
+                initBarriers[0].subresource = rhi::RHI_ALL_SUBRESOURCES;
+                initBarriers[1].resource = editor_normal_array_;
+                initBarriers[1].beforeState = rhi::ResourceState::Unknown;
+                initBarriers[1].afterState = rhi::ResourceState::ShaderResource;
+                initBarriers[1].subresource = rhi::RHI_ALL_SUBRESOURCES;
+                initBarriers[2].resource = editor_orm_array_;
+                initBarriers[2].beforeState = rhi::ResourceState::Unknown;
+                initBarriers[2].afterState = rhi::ResourceState::ShaderResource;
+                initBarriers[2].subresource = rhi::RHI_ALL_SUBRESOURCES;
+                initCmd->InsertBarrier(initBarriers, 3);
+                initCmd->End();
+                rhi::QueueSubmitInfo initSub{};
+                initSub.cmdBuffer = initCbh;
+                device_->Submit(initSub);
+            }
+            device_->DestroyCommandBuffer(initCbh);
+        }
+        placeholder_textures_layout_done_ = true;
     }
 
     const u32 layer = editor_next_texture_layer_;
