@@ -196,8 +196,26 @@ namespace primal::utl
 					{
 						for (u64 i = 0; i < _size; ++i)
 						{
+							if constexpr (!destruct && sizeof(T) > sizeof(u32))
+							{
+								// utl::free_list tombstones removed slots with 0xCC in
+								// [sizeof(u32), sizeof(T)). Never invoke T(T&&) on a dead
+								// slot — moving poisoned bytes corrupts std::string/ComPtr
+								// and clears the tombstone, causing Shutdown() to crash.
+								const u8* raw = reinterpret_cast<const u8*>(std::addressof(_data[i]));
+								bool dead = true;
+								for (u64 b = sizeof(u32); b < sizeof(T); ++b)
+								{
+									if (raw[b] != 0xcc) { dead = false; break; }
+								}
+								if (dead)
+								{
+									memcpy(std::addressof(new_buffer[i]), std::addressof(_data[i]), sizeof(T));
+									continue;
+								}
+							}
 							new (std::addressof(new_buffer[i])) T(std::move(_data[i]));
-							if constexpr (destruct) _data[i].~T();
+							_data[i].~T();
 						}
 						if (_data) free(_data);
 						_data = new_buffer;

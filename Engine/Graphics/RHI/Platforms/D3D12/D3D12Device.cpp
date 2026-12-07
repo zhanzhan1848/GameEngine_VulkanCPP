@@ -602,16 +602,16 @@ bool D3D12Device::createResourceSubsystems() {
     // pipeline 池预留另防 D3D12CommandBufferImpl 绑定镜像
     // bound{Graphics,Compute}Pipeline_（非拥有 D3D12Pipeline*）在
     // bind→draw 之间因管线池扩容而悬垂的同族隐患。
-    commandBufferAllocator_.Reserve(32);
-    bufferAllocator_.Reserve(256);
-    textureAllocator_.Reserve(128);
-    shaderAllocator_.Reserve(256);
-    samplerAllocator_.Reserve(64);
-    descriptorSetLayoutAllocator_.Reserve(128);
-    pipelineLayoutAllocator_.Reserve(128);
-    descriptorSetAllocator_.Reserve(1024);
-    pipelineAllocator_.Reserve(256);
-    syncAllocator_.Reserve(64);
+    commandBufferAllocator_.Reserve(64);
+    bufferAllocator_.Reserve(2048);
+    textureAllocator_.Reserve(1024);
+    shaderAllocator_.Reserve(512);
+    samplerAllocator_.Reserve(128);
+    descriptorSetLayoutAllocator_.Reserve(256);
+    pipelineLayoutAllocator_.Reserve(256);
+    descriptorSetAllocator_.Reserve(2048);
+    pipelineAllocator_.Reserve(512);
+    syncAllocator_.Reserve(128);
 
     if (!descriptorHeaps_.Initialize(device_.Get(),
                                      d3d12::D3D12DescriptorHeapManager::Config{})) {
@@ -693,10 +693,11 @@ void D3D12Device::shutdownImpl() {
         }
     }
 
-    // M1 资源层子系统：逆初始化序（先 staging/描述符，再 allocator/device）。
+    // M1 资源层子系统：逆初始化序（先停上传/mip 资产，再整队释放资源池并排干 GC
+    // 让 D3D12Texture/D3D12Sampler 的描述符槽位回调在 descriptorHeaps_ 存活期内完成，
+    // 最后释放 descriptorHeaps_ 与 D3D12MA allocator）。
     uploadRing_.Shutdown();
     mipGenerator_.Shutdown();
-    descriptorHeaps_.Shutdown();
 
     // 各类型分配器整队释放（触发资源析构 → GC 延迟入队），随后强制排干
     // （基类 gc_.Shutdown 在本函数之前已跑过一次 Flush；析构期间新入队的
@@ -714,6 +715,7 @@ void D3D12Device::shutdownImpl() {
     renderPasses_.clear();
     stateTracker_ = d3d12::D3D12StateTracker{};
     gc_.Flush();
+    descriptorHeaps_.Shutdown();
 
     // F0-4: D3D12MA allocator 释放（Release，与 createAllocator 严格成对）。
     // 先于 device_.Reset()——allocator 持有 device/adapter 引用。
