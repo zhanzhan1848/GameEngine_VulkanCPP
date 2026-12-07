@@ -286,7 +286,7 @@ namespace primal::platform
 - (void)keyUp:(NSEvent*)e { if (self.host) self.host->OnKey(e.keyCode, false, nil); }
 - (void)mouseMoved:(NSEvent*)e {
     if (self.host) self.host->OnPointer(primal::platform::PlayerWindowEventType::PointerMove,
-        [self convertPoint:e.locationInWindow fromView:nil], primal::platform::PlayerPointerButton::None, 0.f);
+        [self convertPoint:e.locationInWindow fromView:nil], primal::platform::PlayerPointerButton::NoButton, 0.f);
 }
 - (void)mouseDown:(NSEvent*)e {
     if (self.host) self.host->OnPointer(primal::platform::PlayerWindowEventType::PointerDown,
@@ -298,7 +298,7 @@ namespace primal::platform
 }
 - (void)scrollWheel:(NSEvent*)e {
     if (self.host) self.host->OnPointer(primal::platform::PlayerWindowEventType::PointerWheel,
-        [self convertPoint:e.locationInWindow fromView:nil], primal::platform::PlayerPointerButton::None,
+        [self convertPoint:e.locationInWindow fromView:nil], primal::platform::PlayerPointerButton::NoButton,
         static_cast<float>(e.scrollingDeltaY));
 }
 @end

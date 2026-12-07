@@ -311,7 +311,7 @@ namespace primal::platform
                     e.button = ev.xbutton.button == 1 ? PlayerPointerButton::Left
                              : ev.xbutton.button == 3 ? PlayerPointerButton::Right
                              : ev.xbutton.button == 2 ? PlayerPointerButton::Middle
-                                                      : PlayerPointerButton::None;
+                                                      : PlayerPointerButton::NoButton;
                     out.push_back(e);
                     break;
                 default:

@@ -46,7 +46,8 @@ namespace primal::platform
 
     enum class PlayerPointerButton : std::uint8_t
     {
-        None = 0,
+        // 不用名 None：X11 头把 None 定义为 0L 宏，会弄坏枚举限定名。
+        NoButton = 0,
         Left = 1,
         Right = 2,
         Middle = 3,
@@ -100,7 +101,7 @@ namespace primal::platform
         float dy = 0.f;
         float wheelX = 0.f;
         float wheelY = 0.f;
-        PlayerPointerButton button = PlayerPointerButton::None;
+        PlayerPointerButton button = PlayerPointerButton::NoButton;
         bool pressed = false;
     };
 
