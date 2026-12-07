@@ -63,10 +63,10 @@ def analyze(output, backend='vulkan'):
                 or f'[player] dryrun complete: {END} frames' not in log):
             raise ValueError(f'Missing Vulkan execution evidence or validation failed in {output}')
     else:
-        if ('[player] active RHI backend=metal' not in log
+        if (f'[player] active RHI backend={backend}' not in log
                 or '[WorldBounceReference] grid=30x17 cosine_samples=256 ' not in log
                 or f'[player] dryrun complete: {END} frames' not in log):
-            raise ValueError(f'Missing Metal execution evidence in {output}')
+            raise ValueError(f'Missing {backend} execution evidence in {output}')
     events = read_events(log)
     with (output/'clock.csv').open(newline='') as clock:
         ticks = list(csv.DictReader(clock))
@@ -137,7 +137,7 @@ if __name__ == '__main__':
     p.add_argument('--exporter', type=Path)
     p.add_argument('--player', type=Path)
     p.add_argument('--run-name', default='native-door')
-    p.add_argument('--backend', choices=('vulkan', 'metal'), default='vulkan')
+    p.add_argument('--backend', choices=('vulkan', 'metal', 'd3d12'), default='vulkan')
     args = p.parse_args()
     if not args.exporter and not args.player:
         p.error('provide --exporter and/or --player')

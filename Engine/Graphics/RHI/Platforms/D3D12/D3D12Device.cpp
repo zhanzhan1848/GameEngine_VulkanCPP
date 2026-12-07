@@ -16,6 +16,25 @@
 #include "D3D12DescriptorSlotPolicy.h"
 
 #include "Engine/Common/CoreLogStream.h"
+#include "Graphics/RenderGraph/RHICaptureBridge.h"
+
+namespace primal::graphics::rhicapture {
+namespace {
+bool ResolveTextureD3D12(rhi::RHIDeviceBase& base, rhi::ResourceHandle handle, TextureResolve& out) {
+    if (base.GetPlatform() != rhi::RHIPlatform::D3D12) return false;
+    auto& device = static_cast<rhi::D3D12Device&>(base);
+    auto* texture = device.GetTexture(handle);
+    if (!texture) return false;
+    out.isTexture = true;
+    out.hasNativeImage = texture->GetNativeResource() != nullptr;
+    out.desc = texture->GetTextureDesc();
+    base.GetTextureSize(handle, out.width, out.height);
+    return true;
+}
+const bool kD3D12TextureResolverRegistered =
+    (RegisterTextureResolver(rhi::RHIPlatform::D3D12, &ResolveTextureD3D12), true);
+} // namespace
+} // namespace primal::graphics::rhicapture
 
 #if defined(PRIMAL_D3D12_AGILITY_RUNTIME) && PRIMAL_D3D12_AGILITY_RUNTIME
 // Agility SDK 运行时导出（Engine/CMakeLists.txt 动态接入链在场时定义）：
@@ -781,6 +800,7 @@ void D3D12Device::presentImpl() {
 
 void D3D12Device::queryDeviceInfo(DeviceInfo& info) {
     info.platform = RHIPlatform::D3D12;
+    info.maxRenderTargets = 8;
     info.adapterKind = warp_ ? AdapterKind::Software : AdapterKind::Unknown;
     if (adapter_) {
         DXGI_ADAPTER_DESC3 desc3{};

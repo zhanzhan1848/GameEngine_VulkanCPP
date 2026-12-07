@@ -57,8 +57,8 @@ end
                     'material slots exhausted' in message):
                 raise ValueError('Texture upload failed validation: ' + str(log))
         else:
-            if '[player] active RHI backend=metal' not in message or 'material slots exhausted' in message:
-                raise ValueError('Metal texture upload failed: ' + str(log))
+            if f'[player] active RHI backend={backend}' not in message or 'material slots exhausted' in message:
+                raise ValueError(f'{backend} texture upload failed: ' + str(log))
         pixels = rgba(root/name/'frame_0001.png')
         center = 4 * (48 * 128 + 64)
         colors[name] = list(pixels[center:center+3])
@@ -159,8 +159,8 @@ def run(player, cooker, exporter, root, backend='vulkan'):
                     '[Vulkan validation] ERROR:' in log):
                     raise ValueError('Expected the product surface material pipeline and a clean capture: '+str(log_path))
             else:
-                if expected_shader not in log or '[player] active RHI backend=metal' not in log:
-                    raise ValueError('Expected the Metal surface material pipeline: '+str(log_path))
+                if expected_shader not in log or f'[player] active RHI backend={backend}' not in log:
+                    raise ValueError(f'Expected the {backend} surface material pipeline: '+str(log_path))
             pixels=rgba(root/run_name/'frame_0001.png')
             # The panel's front face maps U vertically. Both samples lie well inside it.
             colors=[]
@@ -184,8 +184,8 @@ def run(player, cooker, exporter, root, backend='vulkan'):
     partlog = (root/'parts.log').read_text(errors='replace')
     if backend == 'vulkan' and ('validation layers enabled' not in partlog or '[Vulkan validation] ERROR:' in partlog):
         raise ValueError('Multi-material Player validation failed: ' + str(root/'parts.log'))
-    if backend == 'metal' and '[player] active RHI backend=metal' not in partlog:
-        raise ValueError('Multi-material Metal backend failed: ' + str(root/'parts.log'))
+    if backend != 'vulkan' and f'[player] active RHI backend={backend}' not in partlog:
+        raise ValueError(f'Multi-material {backend} backend failed: ' + str(root/'parts.log'))
     texels = rgba(root/'parts-final/frame_0001.png')
     def sample(x):
         offset = 4 * (48 * 128 + x)
@@ -206,6 +206,6 @@ if __name__ == '__main__':
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('player','cooker','exporter','output'):
         p.add_argument(name,type=Path)
-    p.add_argument('--backend', choices=('vulkan', 'metal'), default='vulkan')
+    p.add_argument('--backend', choices=('vulkan', 'metal', 'd3d12'), default='vulkan')
     args=p.parse_args()
     raise SystemExit(0 if run(args.player.resolve(),args.cooker.resolve(),args.exporter.resolve(),args.output.resolve(),args.backend) else 1)

@@ -1,0 +1,558 @@
+// Frozen V5 WorldBounceReference compute shader for D3D12 (HLSL 2021).
+// Exact line-for-line port of Engine/Graphics/Vulkan/shaders/Lumen/WorldBounceReference.comp.
+
+#define WORLD_TABLE_REG         t9
+#define WORLD_GEOM_TOP_REG      t10
+#define WORLD_GEOM_BOTTOM_REG   t11
+#define WORLD_GEOM_TRIS_REG     t12
+#define WORLD_GEOM_INST_REG     t13
+#define WORLD_SURFACE_TABLE_REG t16
+#define WORLD_SURFACE_GEOM_REG  t17
+#define WORLD_GRID_REG          t20
+#define WORLD_CSM_REG           t21
+
+#include "WorldLightsCommon.hlsli"
+
+Texture2D<float4>   receiverDepth    : register(t0, space0);
+Texture2D<float4>   receiverNormal   : register(t1, space0);
+Texture2D<float4>   cardDepth        : register(t2, space0);
+Texture2D<float4>   cardAlbedo       : register(t3, space0);
+Texture2D<float4>   cardNormal       : register(t4, space0);
+RWTexture2D<float4> outputIrradiance : register(u5, space0);
+
+cbuffer View : register(b6, space0) {
+    row_major float4x4 inverseViewProjection : packoffset(c0);
+    float4             jitter                : packoffset(c4);
+    uint4              counts                : packoffset(c5); // cards, owners, sample count, phase flags
+    row_major float4x4 forward[16]           : packoffset(c6);
+    float4             poses[16]             : packoffset(c70);
+};
+
+ByteAddressBuffer   cardsBuf   : register(t7, space0);
+ByteAddressBuffer   ownersBuf  : register(t8, space0);
+TextureCube<float4> diffuseSky : register(t14, space0);
+SamplerState        skySampler : register(s15, space0);
+RWByteAddressBuffer historyBuf : register(u18, space0);
+RWByteAddressBuffer workBuf    : register(u19, space0);
+
+groupshared float4 g_sums[64];
+groupshared uint   g_sharedCounts[64];
+groupshared uint   g_sharedSpotLane;
+groupshared uint   g_sharedStateFlags;
+groupshared float4 g_guideCone;
+
+static const float BOUNCE_PI = 3.141592653589793f;
+
+struct SCCard {
+    float4 center;
+    float4 extent;
+    uint   axis_direction;
+    uint   resolution;
+    uint   atlas_offset_x;
+    uint   atlas_offset_y;
+    uint   mesh_instance_id;
+    uint   static_mesh_slot;
+    uint   flags;
+    uint   page_card;
+};
+
+struct SCLookup {
+    uint card_indices[6];
+    uint _pad0;
+    uint _pad1;
+};
+
+SCCard wbLoadCard(uint idx) {
+    uint off = idx * 64u;
+    SCCard c;
+    c.center = asfloat(cardsBuf.Load4(off + 0u));
+    c.extent = asfloat(cardsBuf.Load4(off + 16u));
+    uint4 m0 = cardsBuf.Load4(off + 32u);
+    uint4 m1 = cardsBuf.Load4(off + 48u);
+    c.axis_direction   = m0.x;
+    c.resolution       = m0.y;
+    c.atlas_offset_x   = m0.z;
+    c.atlas_offset_y   = m0.w;
+    c.mesh_instance_id = m1.x;
+    c.static_mesh_slot = m1.y;
+    c.flags            = m1.z;
+    c.page_card        = m1.w;
+    return c;
+}
+
+SCLookup wbLoadLookup(uint owner) {
+    uint off = owner * 32u;
+    uint4 a = ownersBuf.Load4(off);
+    uint4 b = ownersBuf.Load4(off + 16u);
+    SCLookup l;
+    l.card_indices[0] = a.x; l.card_indices[1] = a.y;
+    l.card_indices[2] = a.z; l.card_indices[3] = a.w;
+    l.card_indices[4] = b.x; l.card_indices[5] = b.y;
+    l._pad0 = b.z; l._pad1 = b.w;
+    return l;
+}
+
+uint wbPackHalf2x16(float2 v) {
+    return (f32tof16(v.x) & 0xffffu) | ((f32tof16(v.y) & 0xffffu) << 16u);
+}
+
+float2 wbUnpackHalf2x16(uint p) {
+    return float2(f16tof32(p & 0xffffu), f16tof32((p >> 16u) & 0xffffu));
+}
+
+uint wbPackUnorm4x8(float4 v) {
+    uint4 q = uint4(round(clamp(v, 0.0f, 1.0f) * 255.0f));
+    return q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+}
+
+uint wbPackUnorm2x16(float2 v) {
+    uint2 q = uint2(round(clamp(v, 0.0f, 1.0f) * 65535.0f));
+    return q.x | (q.y << 16u);
+}
+
+float2 wbOctEncode(float3 n) {
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    float2 r = n.xy / max(l1, 1e-12f);
+    if (n.z < 0.0f) {
+        r = (1.0f - abs(r.yx)) * float2(r.x >= 0.0f ? 1.0f : -1.0f, r.y >= 0.0f ? 1.0f : -1.0f);
+    }
+    return r * 0.5f + 0.5f;
+}
+
+float3 wbOctDecode(float2 f) {
+    f = f * 2.0f - 1.0f;
+    float3 n = float3(f.x, f.y, 1.0f - abs(f.x) - abs(f.y));
+    float t = clamp(-n.z, 0.0f, 1.0f);
+    n.xy += lerp(float2(t, t), float2(-t, -t), step(float2(0.0f, 0.0f), n.xy));
+    return normalize(n);
+}
+
+float3 wbCardNormalDir(SCCard c) {
+    uint axis = c.axis_direction & 0xffu;
+    uint dir  = (c.axis_direction >> 8u) & 0xffu;
+    float s = (dir > 0u) ? 1.0f : -1.0f;
+    if (axis == 0u) return float3(s, 0.0f, 0.0f);
+    if (axis == 1u) return float3(0.0f, s, 0.0f);
+    return float3(0.0f, 0.0f, s);
+}
+
+bool wbWorldToCardUVMarginPad(float3 worldPos, SCCard card, out float2 atlasUV, float uvMargin, float depthPad) {
+    atlasUV = float2(0.0f, 0.0f);
+    if (card.resolution == 0u) return false;
+    float3 lp = worldPos - card.center.xyz;
+    uint axis = card.axis_direction & 0xffu;
+    uint dir  = (card.axis_direction >> 8u) & 0xffu;
+    float u = 0.0f, v = 0.0f, depth = 0.0f, maxDepth = 0.0f;
+    if (axis == 0u) {
+        if (card.extent.y <= 0.0f || card.extent.z <= 0.0f) return false;
+        depth = (dir > 0u ? 1.0f : -1.0f) * lp.x;
+        maxDepth = card.extent.x * 2.0f;
+        u = lp.y / (2.0f * card.extent.y) + 0.5f;
+        v = lp.z / (2.0f * card.extent.z) + 0.5f;
+    } else if (axis == 1u) {
+        if (card.extent.x <= 0.0f || card.extent.z <= 0.0f) return false;
+        depth = (dir > 0u ? 1.0f : -1.0f) * lp.y;
+        maxDepth = card.extent.y * 2.0f;
+        u = lp.x / (2.0f * card.extent.x) + 0.5f;
+        v = lp.z / (2.0f * card.extent.z) + 0.5f;
+    } else {
+        if (card.extent.x <= 0.0f || card.extent.y <= 0.0f) return false;
+        depth = (dir > 0u ? 1.0f : -1.0f) * lp.z;
+        maxDepth = card.extent.z * 2.0f;
+        u = lp.x / (2.0f * card.extent.x) + 0.5f;
+        v = lp.y / (2.0f * card.extent.y) + 0.5f;
+    }
+    if (depth < -depthPad || depth > maxDepth + depthPad) return false;
+    if (u < -uvMargin || u > 1.0f + uvMargin || v < -uvMargin || v > 1.0f + uvMargin) return false;
+    float uc = clamp(u, 0.0f, 0.999999f);
+    float vc = clamp(v, 0.0f, 0.999999f);
+    atlasUV = float2(float(card.atlas_offset_x) + uc * float(card.resolution),
+                     float(card.atlas_offset_y) + vc * float(card.resolution));
+    return true;
+}
+
+bool wbQueryCardCandidate(SCCard c, float3 worldPos, float3 towardRay, float minAlign,
+                          out float3 outAlbedo, out float outKey) {
+    outAlbedo = float3(0.0f, 0.0f, 0.0f);
+    outKey = 1e30f;
+    float3 cFwd = wbCardNormalDir(c);
+    float align = dot(-cFwd, towardRay);
+    if (align < minAlign) return false;
+    float2 uv;
+    if (!wbWorldToCardUVMarginPad(worldPos, c, uv, 1.0f / float(max(c.resolution, 1u)), 0.05f))
+        return false;
+    int2 xy = int2(clamp(uv, float2(float(c.atlas_offset_x), float(c.atlas_offset_y)),
+                         float2(float(c.atlas_offset_x + c.resolution - 1u),
+                                float(c.atlas_offset_y + c.resolution - 1u))));
+    float4 alb = cardAlbedo.Load(int3(xy, 0));
+    if (alb.a < 0.5f) return false;
+    float cd = cardDepth.Load(int3(xy, 0)).r;
+    if (cd < 0.0f || isnan(cd) || isinf(cd)) return false;
+    uint axis = c.axis_direction & 0xffu;
+    uint dir  = (c.axis_direction >> 8u) & 0xffu;
+    float3 lp = worldPos - c.center.xyz;
+    float expected = (axis == 0u ? lp.x : (axis == 1u ? lp.y : lp.z)) * (dir > 0u ? 1.0f : -1.0f);
+    float depthErr = abs(cd - expected);
+    if (depthErr > 0.35f) return false;
+    outAlbedo = alb.rgb;
+    outKey = depthErr + (1.0f - align) * 0.1f;
+    return true;
+}
+
+float4 wbSpotHitSphere(float3 receiver, WLNode root) {
+    uint selected = 0u;
+    float maxWeight = 0.0f;
+    uint analytic = wlAnalyticCount();
+    for (uint i = 0u; i < analytic; ++i) {
+        WorldLightRecord light = wlLoadLight(i);
+        if (light.identity.y != 2u || light.directionOuter.w <= 0.01f || light.directionOuter.w >= 1.0f) continue;
+        float3 d = light.positionRange.xyz - receiver;
+        float weight = max(max(light.colorIntensity.r, light.colorIntensity.g), light.colorIntensity.b) *
+                       light.colorIntensity.w / max(dot(d, d), 0.0001f);
+        if (weight > maxWeight) { selected = i; maxWeight = weight; }
+    }
+    if (maxWeight <= 0.0f) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    WorldLightRecord light = wlLoadLight(selected);
+    float3 origin = light.positionRange.xyz;
+    float3 direction = normalize(light.directionOuter.xyz);
+    float extent = length(max(abs(root.hi.xyz - origin), abs(root.lo.xyz - origin))) + 0.01f;
+    if (light.positionRange.w > 0.0f) extent = min(extent, light.positionRange.w);
+    WLHit h;
+    if (wlGeometryFirstHit(origin, direction, 0.0002f, extent, h) != 1) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float cosOuter = light.directionOuter.w;
+    float radius2 = h.t * h.t * (1.0f - cosOuter * cosOuter) / (cosOuter * cosOuter);
+    if (radius2 <= 1e-8f) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return float4(origin + h.t * direction, radius2);
+}
+
+float4 wbSpotFootprint(float3 receiver, WLNode root) {
+    float4 hit = wbSpotHitSphere(receiver, root);
+    if (hit.w <= 1e-8f) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float3 delta = hit.xyz - receiver;
+    float dist2 = dot(delta, delta);
+    if (dist2 <= hit.w) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return float4(delta * rsqrt(dist2), sqrt(max(0.0f, 1.0f - hit.w / dist2)));
+}
+
+float3 wbOrientedDirection(float3 axis, float cosine, float angle) {
+    float3 tangent = normalize(cross(abs(axis.y) < 0.9f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f), axis));
+    return axis * cosine + sqrt(max(0.0f, 1.0f - cosine * cosine)) * (tangent * cos(angle) + cross(axis, tangent) * sin(angle));
+}
+
+float4 wbIncidentRadiance(float3 origin, float3 ray, float farT, uint pathIndex) {
+    WLHit h;
+    int hit = wlGeometryFirstHit(origin, ray, 0.00001f, farT, h);
+    if (hit == 0) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    uint ownerCap = min(counts.y, byteSize(ownersBuf) / 32u);
+    if (hit < 0 || h.owner >= ownerCap) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    uint matRec;
+    float2 matUV;
+    if (!wlSurfaceUV(h.owner, h.primitive, h.bary, matRec, matUV)) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float3 emitted = (wlEmitterExplicit(h.owner) || wlLightOwnsEmitter(h.owner))
+        ? float3(0.0f, 0.0f, 0.0f)
+        : wlSurfaceEmission(matRec, matUV, h.front);
+    float3 p = origin + h.t * ray;
+    SCLookup lookup = wbLoadLookup(h.owner);
+    uint limit = min(counts.x, byteSize(cardsBuf) / 64u);
+    uint first = lookup._pad0, end = lookup._pad1;
+    if (end <= first || end > limit) { first = 0u; end = limit; }
+    float best = 1e30f;
+    float3 reflectance = float3(0.0f, 0.0f, 0.0f), n = float3(0.0f, 0.0f, 0.0f);
+    for (uint i = first; i < end; ++i) {
+        SCCard c = wbLoadCard(i);
+        if (c.mesh_instance_id != h.owner) continue;
+        float3 rho;
+        float key;
+        if (!wbQueryCardCandidate(c, p, -ray, 0.0001f, rho, key) || key >= best) continue;
+        float2 uv;
+        if (!wbWorldToCardUVMarginPad(p, c, uv, 1.0f / float(max(c.resolution, 1u)), 0.0f)) continue;
+        int2 xy = int2(clamp(uv, float2(float(c.atlas_offset_x), float(c.atlas_offset_y)),
+                             float2(float(c.atlas_offset_x + c.resolution - 1u),
+                                    float(c.atlas_offset_y + c.resolution - 1u))));
+        if (cardAlbedo.Load(int3(xy, 0)).a < 0.5f) continue;
+        float3 matN = wbOctDecode(cardNormal.Load(int3(xy, 0)).rg);
+        if (dot(matN, -ray) <= 0.0f) continue;
+        reflectance = rho; n = matN; best = key;
+    }
+    if (best == 1e30f) return float4(emitted, any(emitted > float3(0.0f, 0.0f, 0.0f)) ? 1.0f : 0.0f);
+    float3 light = float3(0.0f, 0.0f, 0.0f);
+    if (any(reflectance > float3(0.0f, 0.0f, 0.0f))) {
+        WorldLightCandidates cands = wlLightCandidates(p);
+        for (uint ord = 0u; ord < cands.count; ++ord) {
+            uint li = wlCandidateIndex(cands, ord);
+            uint sc = wlLightSampleCount(li);
+            for (uint si = 0u; si < sc; ++si) {
+                float3 L, inc;
+                if (wlSampleLight(li, si, p, n, L, inc)) light += inc * max(dot(n, L), 0.0f);
+            }
+        }
+    }
+    if ((wlTableHeader().x >> 16u) > 0u && any(reflectance > float3(0.0f, 0.0f, 0.0f))) {
+        float2 xi = frac((float(pathIndex) + 0.5f) * float2(0.754877666f, 0.569840291f));
+        light += BOUNCE_PI * wlSkyIncident(diffuseSky, skySampler, p, n, xi);
+    }
+    return float4(emitted + reflectance * light / BOUNCE_PI, 1.0f);
+}
+
+float wbUnitPhase(uint i) { return float(reversebits(i)) * 2.3283064365386963e-10f; }
+uint wbBayer2x2(uint2 p) { uint x = p.x & 1u, y = p.y & 1u; return ((x ^ y) << 1u) | y; }
+uint wbBayer4x4(uint2 p) { return (wbBayer2x2(p) << 2u) | wbBayer2x2(p >> 1u); }
+uint wbSpacetimeRank64(uint2 fxy, uint age) { return wbBayer2x2(fxy) + 4u * ((wbBayer4x4(fxy >> 1u) + age) & 15u); }
+
+float3 wbWorldAt(float2 pixel, float depth, float2 dimensions) {
+    float2 ndc = (pixel + 0.5f) / dimensions * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f) - jitter.xy;
+    float4 h = mul(float4(ndc, depth, 1.0f), inverseViewProjection);
+    return h.xyz / h.w;
+}
+
+bool wbReceiverPlane(int2 p, float z, int2 full, float3 world, out float3 plane) {
+    plane = float3(0.0f, 1.0f, 0.0f);
+    float3 axis[2];
+    [unroll]
+    for (int i = 0; i < 2; ++i) {
+        int2 d = (i == 0) ? int2(1, 0) : int2(0, 1);
+        int2 lo = p - 2 * d, hi = p + 2 * d;
+        bool left  = all(lo >= int2(0, 0));
+        bool right = all(hi < full);
+        if (!left && !right) return false;
+        float zl1 = receiverDepth.Load(int3(clamp(p - d, int2(0, 0), full - 1), 0)).r;
+        float zl2 = receiverDepth.Load(int3(clamp(lo,    int2(0, 0), full - 1), 0)).r;
+        float zr1 = receiverDepth.Load(int3(clamp(p + d, int2(0, 0), full - 1), 0)).r;
+        float zr2 = receiverDepth.Load(int3(clamp(hi,    int2(0, 0), full - 1), 0)).r;
+        left  = left  && zl1 < 1.0f && zl2 < 1.0f;
+        right = right && zr1 < 1.0f && zr2 < 1.0f;
+        if (!left && !right) return false;
+        float el = abs((z - zl1) - (zl1 - zl2));
+        float er = abs((z - zr1) - (zr1 - zr2));
+        bool useLeft = left && (!right || el < er);
+        axis[i] = wbWorldAt(float2(useLeft ? lo : hi), useLeft ? zl2 : zr2, float2(full)) - world;
+    }
+    plane = cross(axis[0], axis[1]);
+    float len2 = dot(plane, plane);
+    if (!(len2 > 1e-20f)) return false;
+    plane *= rsqrt(len2);
+    return true;
+}
+
+[numthreads(64, 1, 1)]
+void main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
+    int2 tile = int2(groupID.xy);
+    uint fullW, fullH, gridW, gridH;
+    receiverDepth.GetDimensions(fullW, fullH);
+    outputIrradiance.GetDimensions(gridW, gridH);
+    int2 full = int2(int(fullW), int(fullH));
+    uint2 grid = uint2(gridW, gridH);
+    uint tileIndex = uint(tile.y) * grid.x + uint(tile.x);
+    uint phase = counts.w & 0xffu;
+    uint tileWorkState = 0u;
+
+    if ((counts.w & 0x200u) != 0u && phase > 0u) {
+        uint age = phase - 1u;
+        int2 fine = int2(grid) * 8;
+        int2 fxy = tile * 8 + int2(int(lane & 7u), int(lane >> 3u));
+        uint at = uint(fine.x * fine.y) * age + uint(fxy.y * fine.x + fxy.x);
+        float2 off = float2((float(age) + 0.5f) / 16.0f, frac(wbUnitPhase(age) + 1.0f / 32.0f));
+        int2 fpixel = clamp(int2((float2(fxy) + off) / float2(fine) * float2(full)), int2(0, 0), full - 1);
+        float fdepth = receiverDepth.Load(int3(fpixel, 0)).r;
+        bool sceneValid = counts.z > 0u && wlSceneAvailable(wlTableHeader().z == 1u);
+        bool laneValid = sceneValid && fdepth < 1.0f;
+
+        float3 fp = float3(0.0f, 0.0f, 0.0f);
+        float3 fn = float3(0.0f, 1.0f, 0.0f);
+        uint packedRawN = 0u, depthBits = 0u;
+        bool reused = false;
+        float4 laneValue = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        if (lane == 0u) {
+            g_sharedSpotLane = 64u;
+            g_sharedStateFlags = 0u;
+        }
+        g_sums[lane] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        GroupMemoryBarrierWithGroupSync();
+
+        if (laneValid) {
+            fp = wbWorldAt(float2(fpixel), fdepth, float2(full));
+            float3 frawNormal = receiverNormal.Load(int3(fpixel, 0)).xyz;
+            fn = normalize(frawNormal * 2.0f - 1.0f);
+            packedRawN = wbPackUnorm4x8(float4(frawNormal, 1.0f));
+            depthBits = asuint(fdepth);
+            InterlockedOr(g_sharedStateFlags, 1u);
+            uint4 histKey = historyBuf.Load4(at * 32u);
+            uint4 histIrr = historyBuf.Load4(at * 32u + 16u);
+            if ((counts.w & 0x100u) != 0u && histKey.w == packedRawN && histIrr.w == depthBits) {
+                reused = true;
+                laneValue = float4(wbUnpackHalf2x16(histIrr.x), wbUnpackHalf2x16(histIrr.y));
+            } else {
+                InterlockedOr(g_sharedStateFlags, 2u);
+                InterlockedMin(g_sharedSpotLane, lane);
+                g_sums[lane] = float4(fp, 1.0f);
+            }
+        } else {
+            historyBuf.Store4(at * 32u, uint4(0u, 0u, 0u, 0u));
+            historyBuf.Store4(at * 32u + 16u, uint4(0u, 0u, 0u, 0u));
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (lane == 0u) {
+            g_guideCone = (g_sharedSpotLane < 64u && counts.z < 2048u)
+                ? wbSpotHitSphere(g_sums[g_sharedSpotLane].xyz, wlLoadTopNode(0u))
+                : float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (laneValid && !reused) {
+            float3 geom;
+            if (!wbReceiverPlane(fpixel, fdepth, full, fp, geom)) geom = fn;
+            if (dot(geom, fn) < 0.0f) geom = -geom;
+            float3 origin = fp + 0.0002f * fn;
+            WLNode root = wlLoadTopNode(0u);
+            float farT = length(max(abs(root.hi.xyz - origin), abs(root.lo.xyz - origin))) + 0.01f;
+            float3 tangent = normalize(cross(abs(fn.y) < 0.9f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f), fn));
+            float3 bitangent = cross(fn, tangent);
+
+            float4 localCone = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (g_guideCone.w > 1e-8f) {
+                float3 delta = g_guideCone.xyz - fp;
+                float dist2 = dot(delta, delta);
+                if (dist2 > g_guideCone.w) {
+                    localCone = float4(delta * rsqrt(dist2), sqrt(max(0.0f, 1.0f - g_guideCone.w / dist2)));
+                }
+            }
+            bool guided = localCone.w > 0.0f && localCone.w < 0.999999f;
+
+            uint count = counts.z;
+            uint nRays = max(count >> 6u, 1u);
+            uint b = wbSpacetimeRank64(uint2(fxy), age);
+            float4 accum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint k = 0u; k < nRays; ++k) {
+                uint i = min(k * 64u + b, count - 1u);
+                uint skyPath = age * count + i;
+                if (guided) {
+                    uint halfCount = max(count >> 1u, 1u);
+                    uint idx = i % halfCount;
+                    float r = (float(idx) + 0.5f) / float(halfCount);
+                    float azimuth = (frac(float(idx) * 0.61803398875f) +
+                                     (i < halfCount ? 0.137f : 0.618033989f)) * 2.0f * BOUNCE_PI;
+                    float3 ray = (i < halfCount)
+                        ? wbOrientedDirection(fn, sqrt(1.0f - r), azimuth)
+                        : wbOrientedDirection(localCone.xyz, lerp(1.0f, localCone.w, r), azimuth);
+                    float cosPDF = max(0.0f, dot(fn, ray)) / BOUNCE_PI;
+                    float conePDF = dot(localCone.xyz, ray) >= localCone.w
+                        ? 1.0f / (2.0f * BOUNCE_PI * (1.0f - localCone.w)) : 0.0f;
+                    if (cosPDF > 0.0f) {
+                        accum += wbIncidentRadiance(origin, ray, farT, skyPath) * (2.0f * cosPDF / (cosPDF + conePDF));
+                    }
+                } else {
+                    float r2 = (float(i) + 0.5f) / float(count);
+                    float angle = (wbUnitPhase(i) + 0.137f) * 2.0f * BOUNCE_PI;
+                    float3 ray = fn * sqrt(1.0f - r2) + sqrt(r2) * (tangent * cos(angle) + bitangent * sin(angle));
+                    accum += wbIncidentRadiance(origin, ray, farT, skyPath);
+                }
+            }
+            laneValue = accum * float4(BOUNCE_PI, BOUNCE_PI, BOUNCE_PI, 1.0f) / float(nRays);
+            historyBuf.Store4(at * 32u, uint4(asuint(fp.x), asuint(fp.y), asuint(fp.z), packedRawN));
+            historyBuf.Store4(at * 32u + 16u, uint4(
+                wbPackHalf2x16(laneValue.xy),
+                wbPackHalf2x16(laneValue.zw),
+                wbPackUnorm2x16(wbOctEncode(geom)),
+                depthBits));
+        }
+
+        g_sums[lane] = laneValid ? laneValue : float4(0.0f, 0.0f, 0.0f, 0.0f);
+        g_sharedCounts[lane] = laneValid ? 1u : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) {
+                g_sums[lane] += g_sums[lane + stride];
+                g_sharedCounts[lane] += g_sharedCounts[lane + stride];
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (lane == 0u) {
+            uint cnt = g_sharedCounts[0];
+            outputIrradiance[uint2(tile)] = cnt > 0u ? (g_sums[0] / float(cnt)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+            tileWorkState = (g_sharedStateFlags & 1u) == 0u ? 0u : ((g_sharedStateFlags & 2u) != 0u ? 1u : 2u);
+        }
+    } else {
+        float2 uv = (float2(tile) + 0.5f) / float2(grid);
+        int2 pixel = min(int2(uv * float2(full)), full - 1);
+        uv = (float2(pixel) + 0.5f) / float2(full);
+        float depth = receiverDepth.Load(int3(pixel, 0)).r;
+        uint address = phase > 0u ? (phase - 1u) * grid.x * grid.y + tileIndex : 0u;
+        if (counts.z == 0u || depth >= 1.0f || !wlSceneAvailable(wlTableHeader().z == 1u)) {
+            if (lane == 0u) {
+                outputIrradiance[uint2(tile)] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (phase > 0u) historyBuf.Store(address * 32u, 0x7fc00000u);
+                tileWorkState = 0u;
+            }
+        } else {
+            float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f) - jitter.xy;
+            float4 h = mul(float4(ndc, depth, 1.0f), inverseViewProjection);
+            float3 p = h.xyz / h.w;
+            float3 rawNormal = receiverNormal.Load(int3(pixel, 0)).xyz;
+            float3 n = normalize(rawNormal * 2.0f - 1.0f);
+            uint4 receiverKey = asuint(float4(depth, rawNormal));
+            uint4 storedKey = historyBuf.Load4(address * 32u);
+            bool legacyReused = phase > 0u && (counts.w & 0x100u) != 0u && all(storedKey == receiverKey);
+            if (legacyReused) {
+                if (lane == 0u) {
+                    uint4 storedIrr = historyBuf.Load4(address * 32u + 16u);
+                    outputIrradiance[uint2(tile)] = float4(wbUnpackHalf2x16(storedIrr.x), wbUnpackHalf2x16(storedIrr.y));
+                    tileWorkState = 2u;
+                }
+            } else {
+                float3 origin = p + n * 0.0002f;
+                float3 tangent = normalize(cross(abs(n.y) < 0.9f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f), n));
+                float3 bitangent = cross(n, tangent);
+                WLNode root = wlLoadTopNode(0u);
+                float farT = length(max(abs(root.hi.xyz - origin), abs(root.lo.xyz - origin))) + 0.01f;
+                float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                uint count = counts.z;
+                if (lane == 0u) g_guideCone = count < 2048u ? wbSpotFootprint(p, root) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+                GroupMemoryBarrierWithGroupSync();
+                bool guided = g_guideCone.w > 0.0f && g_guideCone.w < 0.999999f;
+                for (uint i = lane; i < count; i += 64u) {
+                    if (guided) {
+                        uint halfCount = count / 2u, idx = i % halfCount;
+                        float r = (float(idx) + 0.5f) / float(halfCount);
+                        float azimuth = (frac(float(idx) * 0.61803398875f) +
+                                         (i < halfCount ? 0.137f : 0.618033989f)) * 2.0f * BOUNCE_PI;
+                        float3 ray = (i < halfCount)
+                            ? wbOrientedDirection(n, sqrt(1.0f - r), azimuth)
+                            : wbOrientedDirection(g_guideCone.xyz, lerp(1.0f, g_guideCone.w, r), azimuth);
+                        float cosPDF = max(0.0f, dot(n, ray)) / BOUNCE_PI;
+                        float conePDF = dot(g_guideCone.xyz, ray) >= g_guideCone.w
+                            ? 1.0f / (2.0f * BOUNCE_PI * (1.0f - g_guideCone.w)) : 0.0f;
+                        if (cosPDF > 0.0f) {
+                            sum += wbIncidentRadiance(origin, ray, farT, i) * (2.0f * cosPDF / (cosPDF + conePDF));
+                        }
+                        continue;
+                    }
+                    float r2 = (float(i) + 0.5f) / float(count);
+                    float angle = (wbUnitPhase(i) + 0.137f) * 2.0f * BOUNCE_PI;
+                    float3 ray = n * sqrt(1.0f - r2) + sqrt(r2) * (tangent * cos(angle) + bitangent * sin(angle));
+                    sum += wbIncidentRadiance(origin, ray, farT, i);
+                }
+                g_sums[lane] = sum;
+                GroupMemoryBarrierWithGroupSync();
+                for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+                    if (lane < stride) g_sums[lane] += g_sums[lane + stride];
+                    GroupMemoryBarrierWithGroupSync();
+                }
+                if (lane == 0u) {
+                    float4 value = g_sums[0] * float4(BOUNCE_PI, BOUNCE_PI, BOUNCE_PI, 1.0f) / float(count);
+                    outputIrradiance[uint2(tile)] = value;
+                    if (phase > 0u) {
+                        historyBuf.Store4(address * 32u, receiverKey);
+                        historyBuf.Store4(address * 32u + 16u, uint4(wbPackHalf2x16(value.xy), wbPackHalf2x16(value.zw), 0u, 0u));
+                    }
+                    tileWorkState = 1u;
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        workBuf.Store(tileIndex * 4u, tileWorkState);
+    }
+}

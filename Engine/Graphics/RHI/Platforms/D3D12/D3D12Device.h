@@ -118,6 +118,7 @@ public:
     u32 GetTextureCopyMipCount(ResourceHandle texture) override;
     DataFormat GetTextureFormat(ResourceHandle texture) override;
     bool GetBufferByteSize(ResourceHandle buffer, u64& bytes) override;
+    bool SupportsDepthAttachmentRectClear() const override { return true; }
 
     // --- M5 F5-2：indirect command signature（惰性创建，进程级每设备一份）---
     // 布局契约（阶段文档 §3）：以 Vulkan 现行 indirect buffer 布局为单一

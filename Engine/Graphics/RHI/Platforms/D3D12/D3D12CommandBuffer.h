@@ -153,6 +153,7 @@ public:
     void BeginRenderPass(RenderPassHandle renderPass) override;
     void EndRenderPass() override;
     void SetViewport(const ViewportDesc& viewport) override;
+    void ClearDepthAttachmentRect(u32 x, u32 y, u32 width, u32 height) override;
     void SetScissor(const Rect& scissor) override;
     void BindGraphicsPipeline(PipelineHandle pipeline) override;
     void BindVertexBuffers(u32 firstSlot, u32 slotCount,
@@ -260,6 +261,8 @@ private:
     bool warnedEnsureNullPso_ = false;     // Ensure* 撞空 PSO 管线（一次性，R21-B）
     bool warnedPushRsDiverge_ = false;     // PushConstants 布局签名与槽位分歧（一次性，R21-B）
     bool isRecording_ = false;                       // 设备 IsFrameRecording 镜像
+    D3D12_CPU_DESCRIPTOR_HANDLE currentDsv_{};
+    bool hasCurrentDsv_ = false;
 };
 
 } // namespace primal::graphics::rhi::d3d12

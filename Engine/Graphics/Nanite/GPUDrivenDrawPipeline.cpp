@@ -145,24 +145,21 @@ namespace {
             std::vector<std::string> candidates;
             candidates.push_back(relPath);
             if (platform == rhi::RHIPlatform::D3D12) {
-                candidates.push_back(utils::ShaderRegistry::GetShaderBaseDir(platform) +
-                                     "Nanite/" + shaderName + "." + entryPoint + ".cso");
-                // R12-G（2026-11-13，VisibilityBuffer 装载缺口）：另一族镜像
-                // 产物名是 stage 后缀 <name>.vert/.frag.cso（
-                // build_d3d12_shaders.py 对 (Nanite/VisibilityBuffer.vert,
-                // visibility_vertex_shader) 类条目按源文件基名出产物）。
-                // VisibilityBuffer.vert/.frag.cso 已在盘（Vulkan 侧是
-                // vert+frag 双入口单模块 .spv，直拼可载，不受影响）；
-                // MirrorReflection/ShadowMoments 同名族候选同步补上——
-                // 其 .cso 镜像待 SHADER_LIST 增条目后即命中（r12 报告移交项）。
+                const std::string entryRel = utils::ShaderRegistry::GetShaderBaseDir(platform) +
+                                             "Nanite/" + shaderName + "." + entryPoint + ".cso";
+                candidates.push_back(entryRel);
+                candidates.push_back(utils::ShaderRegistry::ResolveShaderPath(entryRel));
                 const char* stageSuffix = nullptr;
                 if (std::strstr(entryPoint, "vert") || std::strstr(entryPoint, "_vs"))
                     stageSuffix = ".vert";
                 else if (std::strstr(entryPoint, "frag") || std::strstr(entryPoint, "_fs"))
                     stageSuffix = ".frag";
-                if (stageSuffix)
-                    candidates.push_back(utils::ShaderRegistry::GetShaderBaseDir(platform) +
-                                         "Nanite/" + shaderName + stageSuffix + ".cso");
+                if (stageSuffix) {
+                    const std::string stageRel = utils::ShaderRegistry::GetShaderBaseDir(platform) +
+                                                 "Nanite/" + shaderName + stageSuffix + ".cso";
+                    candidates.push_back(stageRel);
+                    candidates.push_back(utils::ShaderRegistry::ResolveShaderPath(stageRel));
+                }
             }
             candidates.push_back(utils::ShaderRegistry::ResolveShaderPath(relPath));
 
@@ -1074,11 +1071,13 @@ bool GPUDrivenDrawPipeline::EnsureWorldSurfaceRaster() {
     using namespace rhi;
     if (surface_pipeline_ != handles::INVALID_PIPELINE) return true;
     const auto platform = device_ ? device_->GetPlatform() : RHIPlatform::Unknown;
-    if (!device_ || (platform != RHIPlatform::Vulkan && platform != RHIPlatform::Metal) ||
+    if (!device_ || (platform != RHIPlatform::Vulkan && platform != RHIPlatform::Metal &&
+                     platform != RHIPlatform::D3D12) ||
         draw_pipeline_layout_==handles::INVALID_PIPELINE_LAYOUT) return false;
     const char* name = platform == RHIPlatform::Metal
         ? "GPUDrivenDraw"
-        : (visibility_config_.player_world_materials ? "GPUDrivenDrawWorldSurface.frag" : "GPUDrivenDrawSurface");
+        : ((visibility_config_.player_world_materials || platform == RHIPlatform::D3D12)
+               ? "GPUDrivenDrawWorldSurface.frag" : "GPUDrivenDrawSurface");
     const char* entry = platform == RHIPlatform::Metal
         ? "gpu_driven_surface_fragment_shader"
         : "gpu_driven_fragment_shader";
@@ -3892,7 +3891,8 @@ bool GPUDrivenDrawPipeline::InitializeShadowResources(u32 num_instances, u32 max
             for (int i = 1; i < 8; ++i) depthBindings[i].readonly = true;
 
         u32 bindingCount = 8;
-        if (device_->GetPlatform()==rhi::RHIPlatform::Vulkan || device_->GetPlatform()==rhi::RHIPlatform::Metal) {
+        if (device_->GetPlatform()==rhi::RHIPlatform::Vulkan || device_->GetPlatform()==rhi::RHIPlatform::Metal ||
+            device_->GetPlatform()==rhi::RHIPlatform::D3D12) {
             depthBindings[8] = {8,rhi::DescriptorType::StorageBuffer,1,rhi::ShaderStage::Vertex,nullptr};
             depthBindings[9] = {9,rhi::DescriptorType::StorageBuffer,1,rhi::ShaderStage::Pixel,nullptr};
             bindingCount = 10;
@@ -3930,14 +3930,19 @@ bool GPUDrivenDrawPipeline::InitializeShadowResources(u32 num_instances, u32 max
             PRIMAL_LOG_STREAM(Error, "Render") << "[Shadow] Failed to create shadow depth graphics pipeline" << std::endl;
             PRIMAL_SHADOW_INIT_FAIL();
         }
-        if (device_->GetPlatform()==rhi::RHIPlatform::Vulkan || device_->GetPlatform()==rhi::RHIPlatform::Metal) {
+        if (device_->GetPlatform()==rhi::RHIPlatform::Vulkan || device_->GetPlatform()==rhi::RHIPlatform::Metal ||
+            device_->GetPlatform()==rhi::RHIPlatform::D3D12) {
             const bool isMetalShadow = device_->GetPlatform() == rhi::RHIPlatform::Metal;
+            const bool isD3D12Shadow = device_->GetPlatform() == rhi::RHIPlatform::D3D12;
             const char* maskShader = isMetalShadow ? "ShadowDepth" : "ShadowDepthMasked";
             const char* maskVsEntry = isMetalShadow ? "shadow_mask_vs" : "shadow_depth_vs";
-            auto code=LoadShaderBytecode(maskShader,maskVsEntry,device_);
-            if (!code.empty()) {
-                const auto vs=device_->CreateShader(code.data(),code.size(),rhi::ShaderStage::Vertex,maskVsEntry);
-                const auto fs=device_->CreateShader(code.data(),code.size(),rhi::ShaderStage::Pixel,"shadow_mask_fs");
+            auto vsCode = LoadShaderBytecode(maskShader, maskVsEntry, device_);
+            auto fsCode = isD3D12Shadow ? LoadShaderBytecode(maskShader, "shadow_mask_fs", device_) : vsCode;
+            if (!vsCode.empty() && !fsCode.empty()) {
+                const auto vs=device_->CreateShader(vsCode.data(),vsCode.size(),rhi::ShaderStage::Vertex,
+                                                    isD3D12Shadow ? "main" : maskVsEntry);
+                const auto fs=device_->CreateShader(fsCode.data(),fsCode.size(),rhi::ShaderStage::Pixel,
+                                                    isD3D12Shadow ? "main" : "shadow_mask_fs");
                 if (vs!=rhi::handles::INVALID_SHADER && fs!=rhi::handles::INVALID_SHADER) {
                     desc.vertexShader=vs; desc.pixelShader=fs;
                     shadow_mask_pipeline_=device_->CreateGraphicsPipeline(desc);
@@ -5537,7 +5542,8 @@ bool GPUDrivenDrawPipeline::InitializeCardCaptureResources(u32 max_clusters,
     //   10 albedo texture2DArray (PS), 11 sampler (PS).
     {
         const bool hasOrmBinding = (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
-                                    device_->GetPlatform() == rhi::RHIPlatform::Metal);
+                                    device_->GetPlatform() == rhi::RHIPlatform::Metal ||
+                                    device_->GetPlatform() == rhi::RHIPlatform::D3D12);
         const u32 count = hasOrmBinding ? 13u : 12u;
         rhi::DescriptorSetLayoutBinding b[13]{};
         for (u32 i = 0; i < count; ++i) {
@@ -5597,7 +5603,8 @@ bool GPUDrivenDrawPipeline::InitializeCardCaptureResources(u32 max_clusters,
         }
     }
 
-    if (device_->GetPlatform() == rhi::RHIPlatform::Vulkan || device_->GetPlatform() == rhi::RHIPlatform::Metal) {
+    if (device_->GetPlatform() == rhi::RHIPlatform::Vulkan || device_->GetPlatform() == rhi::RHIPlatform::Metal ||
+        device_->GetPlatform() == rhi::RHIPlatform::D3D12) {
         const bool isMetalCard = device_->GetPlatform() == rhi::RHIPlatform::Metal;
         const char* surfShaderName = isMetalCard ? "CardCapture" : "CardCapture_surface.frag";
         const char* surfEntry = isMetalCard ? "card_capture_surface_fragment" : "main";
@@ -5888,7 +5895,8 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
     }
 
     const u32 bindingCount = (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
-                              device_->GetPlatform() == rhi::RHIPlatform::Metal) ? 13u : 12u;
+                              device_->GetPlatform() == rhi::RHIPlatform::Metal ||
+                              device_->GetPlatform() == rhi::RHIPlatform::D3D12) ? 13u : 12u;
     rhi::DescriptorBufferInfo bufInfos[10];
     rhi::DescriptorImageInfo imgInfos[3]{};
     rhi::WriteDescriptorSet writes[13];

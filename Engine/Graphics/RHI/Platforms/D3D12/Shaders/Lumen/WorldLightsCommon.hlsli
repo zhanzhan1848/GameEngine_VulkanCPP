@@ -1,0 +1,961 @@
+// Frozen V5 multi-light Dynamic GI shared HLSL 2021 module for D3D12.
+// Mirrors Engine/Graphics/Vulkan/shaders/Lumen/{WorldLights,AnalyticLightVisibility,
+// WorldShadowAtlas,WorldSunBounds,WorldLightGrid,WorldSurfaceHit,WorldSky,
+// GeometryFirstHit,OpaqueSegment}.glsl and Metal WorldLightsCommon.metal.
+#ifndef PRIMAL_D3D12_WORLD_LIGHTS_COMMON_HLSLI
+#define PRIMAL_D3D12_WORLD_LIGHTS_COMMON_HLSLI
+
+#include "RawBufferDimensions.hlsli"
+
+// --- Structs matching Engine/Graphics/Scene/WorldLightRecord.h & GeometryFirstHit.h ---
+struct WLNode {
+    float4 lo;
+    float4 hi;
+    uint4  links;
+}; // 48 B
+
+struct WLTriangle {
+    float4 a;
+    float4 e1;
+    float4 e2;
+}; // 48 B
+
+struct WLInstance {
+    float4 inverse0;
+    float4 inverse1;
+    float4 inverse2;
+    uint4  identity; // x=bottomRoot, y=owner, z=flags, w=reserved
+}; // 64 B
+
+struct WorldLightRecord {
+    float4 positionRange;  // xyz=pos (m), w=range (0=unbounded)
+    float4 colorIntensity; // rgb=linear color, w=intensity (lux/lumen/nit)
+    float4 directionOuter; // xyz=dir (from light), w=cos(outer)
+    float4 coneBias;       // x=cos(inner), y=receiverBias, z=ownerEntityId(bits), w=reserved
+    uint4  identity;       // x=entityId, y=type(0 dir,1 pt,2 spot,3 rect), z=castShadow, w=photometric
+    float4 halfRightArea;  // xyz=halfRight, w=area(m^2)
+    float4 halfUpSides;    // xyz=halfUp, w=twoSided(0/1)
+}; // 112 B
+
+struct WorldShadowPage {
+    row_major float4x4 vp;
+    uint4              owner; // x=snapshotIdx, y=entityId, z=face, w=type
+}; // 80 B
+
+struct WLHit {
+    bool   hit;
+    bool   front;
+    float  t;
+    uint   owner;
+    uint   primitive;
+    float2 bary;
+    float3 normal;
+};
+
+struct WorldLightCandidates {
+    uint first;
+    uint analytic;
+    uint count;
+};
+
+// --- Resource Bindings (consumer defines register macros before including) ---
+ByteAddressBuffer wlTableBuf      : register(WORLD_TABLE_REG, space0);
+ByteAddressBuffer wlGeomTopBuf    : register(WORLD_GEOM_TOP_REG, space0);
+ByteAddressBuffer wlGeomBottomBuf : register(WORLD_GEOM_BOTTOM_REG, space0);
+ByteAddressBuffer wlGeomTriBuf    : register(WORLD_GEOM_TRIS_REG, space0);
+ByteAddressBuffer wlGeomInstBuf   : register(WORLD_GEOM_INST_REG, space0);
+
+#ifdef WORLD_ATLAS_VIEWS_REG
+ByteAddressBuffer wlShadowViewsBuf : register(WORLD_ATLAS_VIEWS_REG, space0);
+Texture2D<float4> wlShadowDepthTex : register(WORLD_ATLAS_DEPTH_REG, space0);
+#endif
+
+#ifdef WORLD_CSM_REG
+ByteAddressBuffer wlSunBuf : register(WORLD_CSM_REG, space0);
+#ifdef WORLD_SUN_DEPTH0_REG
+Texture2D<float4> wlSunDepth0 : register(WORLD_SUN_DEPTH0_REG, space0);
+Texture2D<float4> wlSunDepth1 : register(WORLD_SUN_DEPTH1_REG, space0);
+Texture2D<float4> wlSunDepth2 : register(WORLD_SUN_DEPTH2_REG, space0);
+Texture2D<float4> wlSunDepth3 : register(WORLD_SUN_DEPTH3_REG, space0);
+#endif
+#endif
+
+#ifdef WORLD_SURFACE_TABLE_REG
+ByteAddressBuffer wlHitSurfacesBuf : register(WORLD_SURFACE_TABLE_REG, space0);
+ByteAddressBuffer wlHitGeometryBuf : register(WORLD_SURFACE_GEOM_REG, space0);
+#endif
+
+#ifdef WORLD_GRID_REG
+ByteAddressBuffer wlGridBuf : register(WORLD_GRID_REG, space0);
+#endif
+
+// --- ByteAddressBuffer Load Helpers ---
+uint4 wlTableHeader() {
+    return byteSize(wlTableBuf) >= 16u ? wlTableBuf.Load4(0u) : uint4(0u, 0u, 0u, 0u);
+}
+
+uint wlAnalyticCount() {
+    uint4 h = wlTableHeader();
+    if ((h.x & 0xffffu) != 2u) return 0u;
+    uint cap = byteSize(wlTableBuf) >= 16u ? (byteSize(wlTableBuf) - 16u) / 112u : 0u;
+    return min(h.y, cap);
+}
+
+WorldLightRecord wlLoadLight(uint index) {
+    uint off = 16u + index * 112u;
+    WorldLightRecord r;
+    r.positionRange  = asfloat(wlTableBuf.Load4(off + 0u));
+    r.colorIntensity = asfloat(wlTableBuf.Load4(off + 16u));
+    r.directionOuter = asfloat(wlTableBuf.Load4(off + 32u));
+    r.coneBias       = asfloat(wlTableBuf.Load4(off + 48u));
+    r.identity       = wlTableBuf.Load4(off + 64u);
+    r.halfRightArea  = asfloat(wlTableBuf.Load4(off + 80u));
+    r.halfUpSides    = asfloat(wlTableBuf.Load4(off + 96u));
+    return r;
+}
+
+WLNode wlLoadTopNode(uint index) {
+    uint off = index * 48u;
+    WLNode n;
+    n.lo    = asfloat(wlGeomTopBuf.Load4(off + 0u));
+    n.hi    = asfloat(wlGeomTopBuf.Load4(off + 16u));
+    n.links = wlGeomTopBuf.Load4(off + 32u);
+    return n;
+}
+
+WLNode wlLoadBottomNode(uint index) {
+    uint off = index * 48u;
+    WLNode n;
+    n.lo    = asfloat(wlGeomBottomBuf.Load4(off + 0u));
+    n.hi    = asfloat(wlGeomBottomBuf.Load4(off + 16u));
+    n.links = wlGeomBottomBuf.Load4(off + 32u);
+    return n;
+}
+
+WLTriangle wlLoadTriangle(uint index) {
+    uint off = index * 48u;
+    WLTriangle t;
+    t.a  = asfloat(wlGeomTriBuf.Load4(off + 0u));
+    t.e1 = asfloat(wlGeomTriBuf.Load4(off + 16u));
+    t.e2 = asfloat(wlGeomTriBuf.Load4(off + 32u));
+    return t;
+}
+
+WLInstance wlLoadInstance(uint index) {
+    uint off = index * 64u;
+    WLInstance inst;
+    inst.inverse0 = asfloat(wlGeomInstBuf.Load4(off + 0u));
+    inst.inverse1 = asfloat(wlGeomInstBuf.Load4(off + 16u));
+    inst.inverse2 = asfloat(wlGeomInstBuf.Load4(off + 32u));
+    inst.identity = wlGeomInstBuf.Load4(off + 48u);
+    return inst;
+}
+
+row_major float4x4 wlLoadMat4(ByteAddressBuffer buf, uint byteOffset) {
+    return asfloat(uint4x4(
+        buf.Load4(byteOffset + 0u),
+        buf.Load4(byteOffset + 16u),
+        buf.Load4(byteOffset + 32u),
+        buf.Load4(byteOffset + 48u)));
+}
+
+// --- Math & Predicates ---
+static const float WL_PI = 3.14159265359f;
+static const uint  WL_GEOMETRY_INVALID = 0xffffffffu;
+static const uint  WL_GEOMETRY_NODE_STACK_MAX = 64u;
+static const uint  WL_GEOMETRY_MAX_STEPS = 4096u;
+static const uint  WL_SURFACE_MAGIC = 0x54414d53u; // "SMAT"
+static const uint  WL_SURFACE_STRIDE = 16u;
+static const uint  WL_SURFACE_EMISSIVE = 4u;
+static const uint  WL_SURFACE_DOUBLE_SIDED = 16u;
+static const uint  WL_MESH_SAMPLE_SIDE = 4u;
+static const uint  WL_RECT_SAMPLE_SIDE = 8u;
+static const uint  WL_RECT_SAMPLE_COUNT = WL_RECT_SAMPLE_SIDE * WL_RECT_SAMPLE_SIDE;
+
+static uint2 g_wlEmitterEndpoint = uint2(0xffffffffu, 0xffffffffu);
+
+bool wlFinite1(float v)  { return !isnan(v) && !isinf(v); }
+bool wlFinite3(float3 v) { return !any(isnan(v)) && !any(isinf(v)); }
+
+float wlDifferenceOfProducts(float a, float b, float c, float d) {
+    precise float cd = c * d;
+    precise float err = mad(-c, d, cd);
+    precise float diff = mad(a, b, -cd);
+    return diff + err;
+}
+
+float3 wlTriangleNormal(float3 a, float3 b) {
+    return float3(
+        wlDifferenceOfProducts(a.y, b.z, a.z, b.y),
+        wlDifferenceOfProducts(a.z, b.x, a.x, b.z),
+        wlDifferenceOfProducts(a.x, b.y, a.y, b.x));
+}
+
+bool wlBox(WLNode n, float3 o, float3 d, float nearT, float farT) {
+    [unroll]
+    for (uint k = 0u; k < 3u; ++k) {
+        if (d[k] == 0.0f) {
+            if (o[k] < n.lo[k] || o[k] > n.hi[k]) return false;
+        } else {
+            float a = (n.lo[k] - o[k]) / d[k];
+            float b = (n.hi[k] - o[k]) / d[k];
+            nearT = max(nearT, min(a, b));
+            farT  = min(farT,  max(a, b));
+            if (nearT > farT) return false;
+        }
+    }
+    return true;
+}
+
+bool wlNodeValid(WLNode n) {
+    return wlFinite3(n.lo.xyz) && wlFinite3(n.hi.xyz) && all(n.lo.xyz <= n.hi.xyz);
+}
+
+bool wlInstanceValid(WLInstance inst) {
+    return wlFinite3(inst.inverse0.xyz) && wlFinite1(inst.inverse0.w) &&
+           wlFinite3(inst.inverse1.xyz) && wlFinite1(inst.inverse1.w) &&
+           wlFinite3(inst.inverse2.xyz) && wlFinite1(inst.inverse2.w);
+}
+
+int wlTriangleHit(WLTriangle tri, float3 o, float3 d, float nearT, float farT,
+                  out float u, out float v, out float t) {
+    u = 0.0f; v = 0.0f; t = 0.0f;
+    if (!wlFinite3(tri.a.xyz) || !wlFinite3(tri.e1.xyz) || !wlFinite3(tri.e2.xyz)) return -1;
+    float3 p = cross(d, tri.e2.xyz);
+    float det = dot(tri.e1.xyz, p);
+    float3 s = o - tri.a.xyz;
+    float3 q = cross(s, tri.e1.xyz);
+    float scale = (length(tri.e1.xyz) * length(tri.e2.xyz)) * length(d);
+    if (!wlFinite1(det) || !wlFinite1(scale)) return -1;
+    if (abs(det) <= 1e-12f * max(scale, 1.0f)) return 0;
+    float inv = 1.0f / det;
+    u = dot(s, p) * inv;
+    v = dot(d, q) * inv;
+    t = dot(tri.e2.xyz, q) * inv;
+    if (!wlFinite1(u) || !wlFinite1(v) || !wlFinite1(t)) return -1;
+    if (u < -1e-6f || v < -1e-6f || u + v > 1.0f + 1e-6f || t < nearT || t > farT) return 0;
+    return 1;
+}
+
+// --- SMAT v1 Surface Evaluation (mirrors WorldSurfaceHit.glsl) ---
+#ifdef WORLD_SURFACE_TABLE_REG
+#include "../Nanite/WorldSurfaceMaterial.hlsli"
+
+uint wlSurfaceGeomWordCount() { return byteSize(wlHitGeometryBuf) / 4u; }
+
+bool wlSurfaceSnapshot() {
+    return wlSurfaceGeomWordCount() >= 4u && wlHitGeometryBuf.Load(0u) == 0x53555631u;
+}
+
+bool wlEmitterExplicit(uint owner) {
+    return wlSurfaceSnapshot() && owner < wlHitGeometryBuf.Load(4u) &&
+           (wlHitGeometryBuf.Load((4u + 4u * owner + 3u) * 4u) & 1u) != 0u;
+}
+
+uint wlDisplayMeshOwner(uint owner) {
+    if (!wlSurfaceSnapshot() || owner >= wlHitGeometryBuf.Load(4u)) return owner;
+    uint parent = wlHitGeometryBuf.Load((4u + 4u * owner + 3u) * 4u) >> 1u;
+    return parent != 0u ? parent - 1u : owner;
+}
+
+bool wlSurfaceUV(uint owner, uint primitive, float2 bary, out uint record, out float2 texcoord) {
+    record = 0u;
+    texcoord = float2(0.0f, 0.0f);
+    if (!wlSurfaceSnapshot()) return true;
+    uint gwords = wlSurfaceGeomWordCount();
+    if (owner >= wlHitGeometryBuf.Load(4u)) return false;
+    uint i = 4u + 4u * owner;
+    if (i + 3u >= gwords) return false;
+    uint id = wlHitGeometryBuf.Load(i * 4u);
+    record = smatRecord(wlHitSurfacesBuf, id);
+    if (record == 0u) return true;
+    uint base = wlHitGeometryBuf.Load((i + 1u) * 4u);
+    if (primitive >= wlHitGeometryBuf.Load((i + 2u) * 4u) || base == 0u) return false;
+    uint uv = base + 6u * primitive;
+    if (uv + 5u >= gwords) return false;
+    float2 a = float2(asfloat(wlHitGeometryBuf.Load(uv * 4u)), asfloat(wlHitGeometryBuf.Load((uv + 1u) * 4u)));
+    float2 b = float2(asfloat(wlHitGeometryBuf.Load((uv + 2u) * 4u)), asfloat(wlHitGeometryBuf.Load((uv + 3u) * 4u)));
+    float2 c = float2(asfloat(wlHitGeometryBuf.Load((uv + 4u) * 4u)), asfloat(wlHitGeometryBuf.Load((uv + 5u) * 4u)));
+    float2 scale = float2(asfloat(wlHitSurfacesBuf.Load((id * 12u + 9u) * 4u)),
+                          asfloat(wlHitSurfacesBuf.Load((id * 12u + 10u) * 4u)));
+    texcoord = (a * (1.0f - bary.x - bary.y) + b * bary.x + c * bary.y) * scale;
+    return true;
+}
+
+bool wlSurfaceCovered(uint record, float2 uv) {
+    return smatCovered(wlHitSurfacesBuf, record, uv);
+}
+
+float3 wlSurfaceEmission(uint record, float2 uv, bool frontFacing) {
+    return smatEmission(wlHitSurfacesBuf, record, uv, frontFacing);
+}
+
+bool wlSurfaceHitOpaque(uint owner, uint primitive, float2 bary) {
+    if (g_wlEmitterEndpoint.x != WL_GEOMETRY_INVALID) {
+        if (g_wlEmitterEndpoint.y == WL_GEOMETRY_INVALID) {
+            if (wlDisplayMeshOwner(owner) == g_wlEmitterEndpoint.x) return false;
+        } else if (owner == g_wlEmitterEndpoint.x && primitive == g_wlEmitterEndpoint.y) {
+            return false;
+        }
+    }
+    if (!wlSurfaceSnapshot()) return true;
+    uint record;
+    float2 uv;
+    if (!wlSurfaceUV(owner, primitive, bary, record, uv)) return true;
+    return smatCovered(wlHitSurfacesBuf, record, uv);
+}
+
+uint wlMeshLightCount() {
+    if (!wlSurfaceSnapshot()) return 0u;
+    uint count = wlHitGeometryBuf.Load(8u);
+    uint start = wlHitGeometryBuf.Load(12u);
+    uint gwords = wlSurfaceGeomWordCount();
+    if (start >= gwords) return 0u;
+    return min(count, (gwords - start) / 16u);
+}
+
+bool wlLightOwnsEmitter(uint owner) {
+    owner = wlDisplayMeshOwner(owner);
+    uint n = wlAnalyticCount();
+    for (uint i = 0u; i < n; ++i) {
+        WorldLightRecord l = wlLoadLight(i);
+        if (l.identity.y == 3u && l.coneBias.z != 0.0f && l.coneBias.w == float(owner + 1u)) return true;
+    }
+    return false;
+}
+#else
+bool wlSurfaceHitOpaque(uint owner, uint primitive, float2 bary) {
+    return !(owner == g_wlEmitterEndpoint.x && primitive == g_wlEmitterEndpoint.y);
+}
+uint wlMeshLightCount() { return 0u; }
+bool wlEmitterExplicit(uint owner) { return false; }
+bool wlLightOwnsEmitter(uint owner) { return false; }
+#endif
+
+// --- BVH Any-Hit & Closest-Hit Traversal ---
+int wlEnvironmentAnyHit(float3 origin, float3 direction, float nearT, float farT) {
+    uint topCount  = byteSize(wlGeomTopBuf) / 48u;
+    uint botCount  = byteSize(wlGeomBottomBuf) / 48u;
+    uint triCount  = byteSize(wlGeomTriBuf) / 48u;
+    uint instCount = byteSize(wlGeomInstBuf) / 64u;
+    if (!wlFinite3(origin) || !wlFinite3(direction) || !wlFinite1(nearT) || !wlFinite1(farT) ||
+        !(farT > nearT) || topCount == 0u || botCount == 0u || triCount == 0u || instCount == 0u)
+        return -1;
+    uint topStack[WL_GEOMETRY_NODE_STACK_MAX];
+    uint botStack[WL_GEOMETRY_NODE_STACK_MAX];
+    uint topSize = 0u;
+    WLNode root = wlLoadTopNode(0u);
+    if (!wlNodeValid(root)) return -1;
+    if (!wlBox(root, origin, direction, nearT, farT)) return 0;
+    topStack[topSize++] = 0u;
+    uint steps = 0u;
+    while (topSize > 0u) {
+        if (++steps > WL_GEOMETRY_MAX_STEPS) return -1;
+        uint idx = topStack[--topSize];
+        if (idx >= topCount) return -1;
+        WLNode n = wlLoadTopNode(idx);
+        if (!wlNodeValid(n)) return -1;
+        if (!wlBox(n, origin, direction, nearT, farT)) continue;
+        if (n.links.w == 0u) {
+            uint first = n.links.z;
+            uint count = n.links.y;
+            if (first + count > instCount) return -1;
+            for (uint ii = 0u; ii < count; ++ii) {
+                WLInstance inst = wlLoadInstance(first + ii);
+                if (!wlInstanceValid(inst)) return -1;
+                uint rootBot = inst.identity.x;
+                if (rootBot >= botCount) return -1;
+                float3 o = float3(dot(inst.inverse0, float4(origin, 1.0f)),
+                                  dot(inst.inverse1, float4(origin, 1.0f)),
+                                  dot(inst.inverse2, float4(origin, 1.0f)));
+                float3 d = float3(dot(inst.inverse0.xyz, direction),
+                                  dot(inst.inverse1.xyz, direction),
+                                  dot(inst.inverse2.xyz, direction));
+                if (!wlFinite3(o) || !wlFinite3(d)) return -1;
+                WLNode bRoot = wlLoadBottomNode(rootBot);
+                if (!wlNodeValid(bRoot)) return -1;
+                if (!wlBox(bRoot, o, d, nearT, farT)) continue;
+                uint botSize = 0u;
+                botStack[botSize++] = rootBot;
+                while (botSize > 0u) {
+                    if (++steps > WL_GEOMETRY_MAX_STEPS) return -1;
+                    uint bIdx = botStack[--botSize];
+                    if (bIdx >= botCount) return -1;
+                    WLNode bn = wlLoadBottomNode(bIdx);
+                    if (!wlNodeValid(bn)) return -1;
+                    if (!wlBox(bn, o, d, nearT, farT)) continue;
+                    if (bn.links.w == 0u) {
+                        uint tFirst = bn.links.z;
+                        uint tCount = bn.links.y;
+                        if (tFirst + tCount > triCount) return -1;
+                        for (uint ti = 0u; ti < tCount; ++ti) {
+                            float u, v, t;
+                            int res = wlTriangleHit(wlLoadTriangle(tFirst + ti), o, d, nearT, farT, u, v, t);
+                            if (res < 0) return -1;
+                            if (res > 0) {
+                                uint prim = asuint(wlLoadTriangle(tFirst + ti).a.w);
+                                if (wlSurfaceHitOpaque(inst.identity.y, prim, float2(u, v))) return 1;
+                            }
+                        }
+                    } else {
+                        uint l = bn.links.x, r = bn.links.y;
+                        if (r != WL_GEOMETRY_INVALID) { if (botSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; botStack[botSize++] = r; }
+                        if (l != WL_GEOMETRY_INVALID) { if (botSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; botStack[botSize++] = l; }
+                    }
+                }
+            }
+        } else {
+            uint l = n.links.x, r = n.links.y;
+            if (r != WL_GEOMETRY_INVALID) { if (topSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; topStack[topSize++] = r; }
+            if (l != WL_GEOMETRY_INVALID) { if (topSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; topStack[topSize++] = l; }
+        }
+    }
+    return 0;
+}
+
+int wlGeometryFirstHit(float3 origin, float3 direction, float nearT, float farT, out WLHit outHit) {
+    outHit.hit = false;
+    outHit.front = true;
+    outHit.t = farT;
+    outHit.owner = WL_GEOMETRY_INVALID;
+    outHit.primitive = WL_GEOMETRY_INVALID;
+    outHit.bary = float2(0.0f, 0.0f);
+    outHit.normal = float3(0.0f, 0.0f, 0.0f);
+    uint topCount  = byteSize(wlGeomTopBuf) / 48u;
+    uint botCount  = byteSize(wlGeomBottomBuf) / 48u;
+    uint triCount  = byteSize(wlGeomTriBuf) / 48u;
+    uint instCount = byteSize(wlGeomInstBuf) / 64u;
+    if (!wlFinite3(origin) || !wlFinite3(direction) || !wlFinite1(nearT) || !wlFinite1(farT) ||
+        !(farT > nearT) || topCount == 0u || botCount == 0u || triCount == 0u || instCount == 0u)
+        return -1;
+    uint topStack[WL_GEOMETRY_NODE_STACK_MAX];
+    uint botStack[WL_GEOMETRY_NODE_STACK_MAX];
+    uint topSize = 0u;
+    WLNode root = wlLoadTopNode(0u);
+    if (!wlNodeValid(root)) return -1;
+    if (!wlBox(root, origin, direction, nearT, farT)) return 0;
+    topStack[topSize++] = 0u;
+    uint steps = 0u;
+    float bestT = farT;
+    while (topSize > 0u) {
+        if (++steps > WL_GEOMETRY_MAX_STEPS) return -1;
+        uint idx = topStack[--topSize];
+        if (idx >= topCount) return -1;
+        WLNode n = wlLoadTopNode(idx);
+        if (!wlNodeValid(n)) return -1;
+        if (!wlBox(n, origin, direction, nearT, bestT)) continue;
+        if (n.links.w == 0u) {
+            uint first = n.links.z;
+            uint count = n.links.y;
+            if (first + count > instCount) return -1;
+            for (uint ii = 0u; ii < count; ++ii) {
+                WLInstance inst = wlLoadInstance(first + ii);
+                if (!wlInstanceValid(inst)) return -1;
+                uint rootBot = inst.identity.x;
+                if (rootBot >= botCount) return -1;
+                float3 o = float3(dot(inst.inverse0, float4(origin, 1.0f)),
+                                  dot(inst.inverse1, float4(origin, 1.0f)),
+                                  dot(inst.inverse2, float4(origin, 1.0f)));
+                float3 d = float3(dot(inst.inverse0.xyz, direction),
+                                  dot(inst.inverse1.xyz, direction),
+                                  dot(inst.inverse2.xyz, direction));
+                if (!wlFinite3(o) || !wlFinite3(d)) return -1;
+                WLNode bRoot = wlLoadBottomNode(rootBot);
+                if (!wlNodeValid(bRoot)) return -1;
+                if (!wlBox(bRoot, o, d, nearT, bestT)) continue;
+                uint botSize = 0u;
+                botStack[botSize++] = rootBot;
+                while (botSize > 0u) {
+                    if (++steps > WL_GEOMETRY_MAX_STEPS) return -1;
+                    uint bIdx = botStack[--botSize];
+                    if (bIdx >= botCount) return -1;
+                    WLNode bn = wlLoadBottomNode(bIdx);
+                    if (!wlNodeValid(bn)) return -1;
+                    if (!wlBox(bn, o, d, nearT, bestT)) continue;
+                    if (bn.links.w == 0u) {
+                        uint tFirst = bn.links.z;
+                        uint tCount = bn.links.y;
+                        if (tFirst + tCount > triCount) return -1;
+                        for (uint ti = 0u; ti < tCount; ++ti) {
+                            WLTriangle tri = wlLoadTriangle(tFirst + ti);
+                            float u, v, t;
+                            int res = wlTriangleHit(tri, o, d, nearT, bestT, u, v, t);
+                            if (res < 0) return -1;
+                            if (res > 0) {
+                                uint prim = asuint(tri.a.w);
+                                if (!wlSurfaceHitOpaque(inst.identity.y, prim, float2(u, v))) continue;
+                                float3 localN = wlTriangleNormal(tri.e1.xyz, tri.e2.xyz);
+                                float3 worldN = float3(
+                                    dot(float3(inst.inverse0.x, inst.inverse1.x, inst.inverse2.x), localN),
+                                    dot(float3(inst.inverse0.y, inst.inverse1.y, inst.inverse2.y), localN),
+                                    dot(float3(inst.inverse0.z, inst.inverse1.z, inst.inverse2.z), localN));
+                                float det = dot(inst.inverse0.xyz, cross(inst.inverse1.xyz, inst.inverse2.xyz));
+                                if (det < 0.0f) worldN = -worldN;
+                                float nLen = length(worldN);
+                                if (nLen > 1e-12f && wlFinite1(nLen)) worldN /= nLen;
+                                else worldN = float3(0.0f, 1.0f, 0.0f);
+                                bestT = t;
+                                outHit.hit = true;
+                                outHit.front = dot(worldN, -direction) > 0.0f;
+                                outHit.t = t;
+                                outHit.owner = inst.identity.y;
+                                outHit.primitive = prim;
+                                outHit.bary = float2(u, v);
+                                outHit.normal = worldN;
+                            }
+                        }
+                    } else {
+                        uint l = bn.links.x, r = bn.links.y;
+                        if (r != WL_GEOMETRY_INVALID) { if (botSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; botStack[botSize++] = r; }
+                        if (l != WL_GEOMETRY_INVALID) { if (botSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; botStack[botSize++] = l; }
+                    }
+                }
+            }
+        } else {
+            uint l = n.links.x, r = n.links.y;
+            if (r != WL_GEOMETRY_INVALID) { if (topSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; topStack[topSize++] = r; }
+            if (l != WL_GEOMETRY_INVALID) { if (topSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; topStack[topSize++] = l; }
+        }
+    }
+    return outHit.hit ? 1 : 0;
+}
+
+// --- Analytic Light Visibility (mirrors AnalyticLightVisibility.glsl) ---
+bool wlSceneAvailable(bool geometryReady) {
+    return geometryReady && byteSize(wlGeomTopBuf) >= 48u && byteSize(wlGeomBottomBuf) >= 48u &&
+           byteSize(wlGeomTriBuf) >= 48u && byteSize(wlGeomInstBuf) >= 64u;
+}
+
+bool wlRayOrigin(float3 position, float3 geometricNormal, float receiverBias,
+                 out float3 unitNormal, out float3 origin) {
+    unitNormal = float3(0.0f, 0.0f, 0.0f);
+    origin = float3(0.0f, 0.0f, 0.0f);
+    float nLen = length(geometricNormal);
+    if (!wlFinite3(position) || !wlFinite1(nLen) || nLen <= 0.0f ||
+        !wlFinite1(receiverBias) || receiverBias < 0.0f) return false;
+    unitNormal = geometricNormal / nLen;
+    origin = position + unitNormal * receiverBias;
+    return wlFinite3(origin);
+}
+
+int wlSegmentVisibility(float3 origin, float3 direction, float farT) {
+    if (!wlFinite1(farT) || farT <= 0.0f) return -1;
+    float metresPerT = max(farT * (1.0f / 2048.0f), 1.0f);
+    int hit = wlEnvironmentAnyHit(origin, direction * metresPerT, 0.0f, farT / metresPerT + 1e-5f);
+    return hit < 0 ? -1 : 1 - hit;
+}
+
+int wlAnalyticLocalVisibility(float3 position, float3 geometricNormal, float3 lightPosition,
+                              float receiverBias, bool geometryReady) {
+    float3 normal, origin;
+    if (!wlSceneAvailable(geometryReady) || !wlFinite3(lightPosition) ||
+        !wlRayOrigin(position, geometricNormal, receiverBias, normal, origin)) return -1;
+    if (all(lightPosition == position)) return -1;
+    if (dot(normal, lightPosition - position) <= 0.0f) return 0;
+    float3 segment = lightPosition - origin;
+    float distanceToLight = length(segment);
+    if (!wlFinite1(distanceToLight) || distanceToLight <= 0.0f || dot(segment, normal) <= 0.0f) return -1;
+    return wlSegmentVisibility(origin, segment / distanceToLight, distanceToLight);
+}
+
+int wlAnalyticDirectionalVisibility(float3 position, float3 geometricNormal, float3 towardLight,
+                                    float receiverBias, bool geometryReady) {
+    float3 normal, origin;
+    float dirLen = length(towardLight);
+    if (!wlSceneAvailable(geometryReady) || !wlFinite1(dirLen) || dirLen <= 0.0f ||
+        !wlRayOrigin(position, geometricNormal, receiverBias, normal, origin)) return -1;
+    float3 direction = towardLight / dirLen;
+    if (dot(normal, direction) <= 0.0f) return 0;
+    WLNode root = wlLoadTopNode(0u);
+    if (!wlNodeValid(root)) return -1;
+    float radius = length(max(abs(root.lo.xyz - origin), abs(root.hi.xyz - origin)));
+    float farT = radius + max(0.001f, radius * 1e-5f);
+    if (!wlFinite1(farT)) return -1;
+    return wlSegmentVisibility(origin, direction, farT);
+}
+
+// --- WorldSunBounds & WorldShadowAtlas (mirrors WorldSunBounds.glsl & WorldShadowAtlas.glsl) ---
+#ifdef WORLD_CSM_REG
+uint wlSunBoundsVec4s() {
+    uint sz = byteSize(wlSunBuf);
+    return sz > 272u ? (sz - 272u) / 16u : 0u;
+}
+
+float4 wlLoadSunBound(uint idx) {
+    return asfloat(wlSunBuf.Load4(272u + idx * 16u));
+}
+
+bool wlSunOwner(uint index, WorldLightRecord light) {
+    if (byteSize(wlSunBuf) < 272u) return false;
+    uint4 owner = wlSunBuf.Load4(0u);
+    return owner.w == 0x43534d31u && owner.x == index && owner.y == light.identity.x;
+}
+
+int wlSunOriginalTriangle(float3 origin, float3 scaled, float farT, uint id) {
+    uint vec4s = wlSunBoundsVec4s();
+    uint ids = asuint(wlLoadSunBound(2u).w);
+    if (ids == 0u || ids + id / 2u >= vec4s) return -1;
+    uint4 pair = asuint(wlLoadSunBound(ids + id / 2u));
+    uint2 entry = (id & 1u) == 0u ? pair.xy : pair.zw;
+    if (entry.x >= byteSize(wlGeomInstBuf) / 64u || entry.y >= byteSize(wlGeomTriBuf) / 48u) return -1;
+    WLInstance inst = wlLoadInstance(entry.x);
+    WLTriangle tri = wlLoadTriangle(entry.y);
+    float3 o = float3(dot(inst.inverse0, float4(origin, 1.0f)),
+                      dot(inst.inverse1, float4(origin, 1.0f)),
+                      dot(inst.inverse2, float4(origin, 1.0f)));
+    float3 d = float3(dot(inst.inverse0.xyz, scaled),
+                      dot(inst.inverse1.xyz, scaled),
+                      dot(inst.inverse2.xyz, scaled));
+    float u, v, t;
+    int inter = wlTriangleHit(tri, o, d, 0.0f, farT, u, v, t);
+    if (inter < 0) return -1;
+    if (inter == 0) return 1;
+    return t <= 2e-5f || t >= farT - 2e-5f ? -1 : 0;
+}
+
+int wlSunBoundVisibility(float3 receiver, float3 towardLight) {
+    uint vec4s = wlSunBoundsVec4s();
+    if (vec4s < 5u) return -1;
+    float4 b0 = wlLoadSunBound(0u), b1 = wlLoadSunBound(1u), b2 = wlLoadSunBound(2u),
+           grid = wlLoadSunBound(3u), b4 = wlLoadSunBound(4u);
+    float3 p = receiver - b4.xyz;
+    float2 q = (float2(dot(p, b0.xyz), dot(p, b1.xyz)) - float2(b0.w, b1.w)) / grid.xy;
+    if (any(isnan(q)) || any(isinf(q)) || any(q < float2(0.0f, 0.0f)) || any(q >= float2(grid.z, grid.z)))
+        return -1;
+    uint side = uint(grid.z);
+    uint cell = uint(floor(q.x)) + side * uint(floor(q.y));
+    uint cellWord = 5u + cell / 2u;
+    if (cellWord >= vec4s) return -1;
+    uint4 cellVec = asuint(wlLoadSunBound(cellWord));
+    uint2 range = (cell & 1u) == 0u ? cellVec.xy : cellVec.zw;
+    uint firstIndex = range.x;
+    uint count = range.y;
+    uint indexStart = 5u + (side * side + 1u) / 2u;
+    uint triStart = asuint(b2.z);
+    if (triStart == 0u || indexStart + (firstIndex + count + 3u) / 4u > triStart) return -1;
+    float z = dot(p, b2.xyz);
+    float uvError = 16.0f * 1.1920929e-7f * (length(p) / max(min(grid.x, grid.y), 1e-6f) + 1.0f);
+    WLNode root = wlLoadTopNode(0u);
+    if (!wlNodeValid(root)) return -1;
+    float radius = length(max(abs(root.lo.xyz - receiver), abs(root.hi.xyz - receiver)));
+    float farT = radius + max(0.001f, radius * 1e-5f);
+    float metresPerT = max(farT * (1.0f / 2048.0f), 1.0f);
+    float3 scaled = towardLight * metresPerT;
+    float segmentEnd = farT / metresPerT + 1e-5f;
+    bool uncertain = false;
+    for (uint i = 0u; i < count; ++i) {
+        uint offset = firstIndex + i;
+        uint4 idxVec = asuint(wlLoadSunBound(indexStart + offset / 4u));
+        uint id = idxVec[offset % 4u];
+        uint t = triStart + 3u * id;
+        float4 a = wlLoadSunBound(t);
+        if (a.w + grid.w < z) break;
+        float4 e1 = wlLoadSunBound(t + 1u), e2 = wlLoadSunBound(t + 2u);
+        float2 d = q - a.xy, bc = e2.xy - e1.xy;
+        float edge2 = max(dot(e1.xy, e1.xy), max(dot(e2.xy, e2.xy), dot(bc, bc)));
+        if (e2.w <= max(1e-12f, edge2 * 0.001f)) {
+            int actual = wlSunOriginalTriangle(receiver, scaled, segmentEnd, id);
+            if (actual == 0) return 0;
+            uncertain = uncertain || actual < 0;
+            continue;
+        }
+        float zHit = a.z + dot(d, float2(e1.z, e2.z));
+        float slack = e1.w + grid.w;
+        if (e2.w > 1e-12f && zHit + slack < z) continue;
+        float2 fromB = d - e1.xy;
+        float3 sides = float3(e1.x * d.y - e1.y * d.x, d.x * e2.y - d.y * e2.x,
+                              bc.x * fromB.y - bc.y * fromB.x);
+        float3 l1 = float3(abs(e1.x) + abs(e1.y), abs(e2.x) + abs(e2.y), abs(bc.x) + abs(bc.y));
+        float rounding = 16.0f * 1.1920929e-7f * (max(length(d), length(fromB)) + sqrt(edge2) + 1.0f);
+        float3 errors = (uvError + rounding) * l1;
+        if (any(sides < -errors)) continue;
+        if (e2.w > 1e-12f && all(sides > errors) && zHit - slack > z) return 0;
+        int actual = wlSunOriginalTriangle(receiver, scaled, segmentEnd, id);
+        if (actual == 0) return 0;
+        uncertain = uncertain || actual < 0;
+    }
+    return uncertain ? -1 : 1;
+}
+
+#ifdef WORLD_SUN_DEPTH0_REG
+int wlSunBlocker(Texture2D<float4> depthMap, float3 ndc) {
+    uint w, h;
+    depthMap.GetDimensions(w, h);
+    int2 size = int2(int(w), int(h));
+    float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
+    int2 pixel = int2(floor(uv * float2(size)));
+    if (ndc.z <= 0.0f || ndc.z >= 1.0f || any(pixel < int2(2, 2)) || any(pixel >= size - int2(2, 2)))
+        return -1;
+    float furthest = 0.0f;
+    [unroll]
+    for (int y = -1; y <= 1; ++y) {
+        [unroll]
+        for (int x = -1; x <= 1; ++x) {
+            furthest = max(furthest, depthMap.Load(int3(pixel + int2(x, y), 0)).r);
+        }
+    }
+    return ndc.z > furthest + 1e-5f ? 0 : -1;
+}
+
+int wlSunVisibility(uint index, WorldLightRecord light, float3 world, float3 normal) {
+    if (!wlSunOwner(index, light)) return -1;
+    float3 receiver = world + normalize(normal) * light.coneBias.y;
+    int bound = wlSunBoundVisibility(receiver, -normalize(light.directionOuter.xyz));
+    if (bound >= 0) return bound;
+    if (wlSunBoundsVec4s() >= 5u) return -1;
+    for (uint c = 0u; c < 4u; ++c) {
+        row_major float4x4 vp = wlLoadMat4(wlSunBuf, 16u + c * 64u);
+        float4 clip = mul(float4(receiver, 1.0f), vp);
+        if (!(clip.w > 0.0f)) continue;
+        float3 ndc = clip.xyz / clip.w;
+        int v = -1;
+        if (c == 0u)      v = wlSunBlocker(wlSunDepth0, ndc);
+        else if (c == 1u) v = wlSunBlocker(wlSunDepth1, ndc);
+        else if (c == 2u) v = wlSunBlocker(wlSunDepth2, ndc);
+        else              v = wlSunBlocker(wlSunDepth3, ndc);
+        if (v == 0) return 0;
+    }
+    return -1;
+}
+#endif
+#endif
+
+#ifdef WORLD_ATLAS_VIEWS_REG
+int wlAtlasVisibility(uint index, WorldLightRecord light, float3 world, float3 normal) {
+    float3 receiver = world + normalize(normal) * light.coneBias.y;
+    uint count = min(wlTableHeader().w, byteSize(wlShadowViewsBuf) / 80u);
+    for (uint i = 0u; i < count; ++i) {
+        uint off = i * 80u;
+        uint4 owner = wlShadowViewsBuf.Load4(off + 64u);
+        if (owner.x != index || owner.y != light.identity.x || owner.w != light.identity.y) continue;
+        row_major float4x4 vp = wlLoadMat4(wlShadowViewsBuf, off);
+        float4 clip = mul(float4(receiver, 1.0f), vp);
+        if (!(clip.w > 0.0f)) continue;
+        float3 ndc = clip.xyz / clip.w;
+        float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
+        const int side = 256;
+        if (ndc.z <= 0.0f || ndc.z >= 1.0f || any(uv < float2(2.0f / float(side), 2.0f / float(side))) ||
+            any(uv >= float2(1.0f - 2.0f / float(side), 1.0f - 2.0f / float(side)))) continue;
+        int2 texel = int2(int(i % 4u), int(i / 4u)) * side + int2(uv * float(side));
+        float hi = 0.0f;
+        [unroll]
+        for (int y = -1; y <= 1; ++y) {
+            [unroll]
+            for (int x = -1; x <= 1; ++x) {
+                hi = max(hi, wlShadowDepthTex.Load(int3(texel + int2(x, y), 0)).r);
+            }
+        }
+        if (ndc.z > hi + 1e-6f) return 0;
+        return -1;
+    }
+    return -1;
+}
+#endif
+
+// --- Candidate Grid (mirrors WorldLightGrid.glsl) ---
+WorldLightCandidates wlLightCandidates(float3 p) {
+    uint analytic = wlAnalyticCount();
+    uint total = analytic + wlMeshLightCount();
+    WorldLightCandidates allLights = { 0u, analytic, total };
+#ifdef WORLD_GRID_REG
+    uint words = byteSize(wlGridBuf) / 4u;
+    if (words < 20u || wlGridBuf.Load(0u) != 0x574c4731u) return allLights;
+    uint side = wlGridBuf.Load(4u);
+    if (side == 0u || 20u + 2u * side * side * side > words) return allLights;
+    float3 origin = float3(asfloat(wlGridBuf.Load(16u)), asfloat(wlGridBuf.Load(20u)), asfloat(wlGridBuf.Load(24u)));
+    float3 inv    = float3(asfloat(wlGridBuf.Load(32u)), asfloat(wlGridBuf.Load(36u)), asfloat(wlGridBuf.Load(40u)));
+    float3 q = floor((p - origin) * inv);
+    if (any(isnan(q)) || any(isinf(q)) || any(q < float3(0.0f, 0.0f, 0.0f)) || any(q >= float3(float(side), float(side), float(side))))
+        return allLights;
+    uint3 cell = uint3(q);
+    uint at = 20u + 2u * (cell.x + side * (cell.y + side * cell.z));
+    if (at + 1u >= words) return allLights;
+    uint first = wlGridBuf.Load(at * 4u);
+    uint count = wlGridBuf.Load((at + 1u) * 4u);
+    if (count == 0xffffffffu) return allLights;
+    WorldLightCandidates res = { first, count, count + total - analytic };
+    return res;
+#else
+    return allLights;
+#endif
+}
+
+uint wlCandidateIndex(WorldLightCandidates list, uint ordinal) {
+#ifdef WORLD_GRID_REG
+    if (list.first == 0u) return ordinal;
+    return ordinal < list.analytic ? wlGridBuf.Load((list.first + ordinal) * 4u)
+                                   : wlAnalyticCount() + ordinal - list.analytic;
+#else
+    return ordinal;
+#endif
+}
+
+// --- Mesh & Analytic Light Evaluation ---
+#ifdef WORLD_SURFACE_TABLE_REG
+float3 wlEmitterVec(uint baseWord) {
+    return float3(
+        asfloat(wlHitGeometryBuf.Load(baseWord * 4u)),
+        asfloat(wlHitGeometryBuf.Load((baseWord + 1u) * 4u)),
+        asfloat(wlHitGeometryBuf.Load((baseWord + 2u) * 4u)));
+}
+
+bool wlMeshLightSample(uint idx, uint sampleIndex, float3 world, float3 normal,
+                       out float3 L, out float3 incoming) {
+    L = float3(0.0f, 0.0f, 0.0f);
+    incoming = float3(0.0f, 0.0f, 0.0f);
+    uint start = wlHitGeometryBuf.Load(12u) + idx * 16u;
+    if (start + 15u >= wlSurfaceGeomWordCount()) return false;
+    uint owner = wlHitGeometryBuf.Load(start * 4u);
+    uint primitive = wlHitGeometryBuf.Load((start + 1u) * 4u);
+    if (wlLightOwnsEmitter(owner)) return false;
+    float area = asfloat(wlHitGeometryBuf.Load((start + 3u) * 4u));
+    float2 xi = (float2(float(sampleIndex % WL_MESH_SAMPLE_SIDE), float(sampleIndex / WL_MESH_SAMPLE_SIDE)) + 0.5f) /
+                float(WL_MESH_SAMPLE_SIDE);
+    float root = sqrt(xi.x);
+    float2 bary = float2(1.0f - root, root * xi.y);
+    float3 a  = wlEmitterVec(start + 4u);
+    float3 e1 = wlEmitterVec(start + 8u);
+    float3 e2 = wlEmitterVec(start + 12u);
+    float3 target = a + e1 * bary.x + e2 * bary.y;
+    float3 delta = target - world;
+    float d2 = dot(delta, delta);
+    if (!(d2 > 1e-8f) || area <= 0.0f) return false;
+    L = delta * rsqrt(d2);
+    if (dot(normal, L) <= 0.0f) return false;
+    float emitCos = dot(cross(e1, e2), -L) / (2.0f * area);
+    uint record;
+    float2 uv;
+    if (!wlSurfaceUV(owner, primitive, bary, record, uv) || record == 0u ||
+        !wlSurfaceCovered(record, uv)) return false;
+    incoming = wlSurfaceEmission(record, uv, emitCos > 0.0f) *
+               (abs(emitCos) * area / (d2 * float(WL_MESH_SAMPLE_SIDE * WL_MESH_SAMPLE_SIDE)));
+    if (!any(incoming > float3(0.0f, 0.0f, 0.0f))) return false;
+    g_wlEmitterEndpoint = uint2(owner, primitive);
+    int visible = wlAnalyticLocalVisibility(world, normal, target, 0.0002f, wlTableHeader().z == 1u);
+    g_wlEmitterEndpoint = uint2(0xffffffffu, 0xffffffffu);
+    return visible == 1;
+}
+#endif
+
+uint wlLightSampleCount(uint index) {
+    if (index >= wlAnalyticCount()) return WL_MESH_SAMPLE_SIDE * WL_MESH_SAMPLE_SIDE;
+    return wlLoadLight(index).identity.y == 3u ? WL_RECT_SAMPLE_COUNT : 1u;
+}
+
+bool wlSampleLight(uint index, uint sampleIndex, float3 world, float3 normal,
+                   out float3 L, out float3 incoming) {
+    L = float3(0.0f, 0.0f, 0.0f);
+    incoming = float3(0.0f, 0.0f, 0.0f);
+    if (index >= wlAnalyticCount()) {
+#ifdef WORLD_SURFACE_TABLE_REG
+        return wlMeshLightSample(index - wlAnalyticCount(), sampleIndex, world, normal, L, incoming);
+#else
+        return false;
+#endif
+    }
+    WorldLightRecord light = wlLoadLight(index);
+    uint type = light.identity.y;
+    float attenuation = 1.0f;
+    float3 source = light.positionRange.xyz;
+    if (type == 3u) {
+        float2 cell = float2(float(sampleIndex % WL_RECT_SAMPLE_SIDE), float(sampleIndex / WL_RECT_SAMPLE_SIDE));
+        float2 uv = (cell + 0.5f) * (2.0f / float(WL_RECT_SAMPLE_SIDE)) - 1.0f;
+        source += uv.x * light.halfRightArea.xyz + uv.y * light.halfUpSides.xyz;
+    }
+    if (type == 0u) {
+        if (dot(light.directionOuter.xyz, light.directionOuter.xyz) < 1e-12f) return false;
+        L = -normalize(light.directionOuter.xyz);
+    } else {
+        float3 delta = source - world;
+        float d2 = dot(delta, delta);
+        float radius = light.positionRange.w;
+        if (d2 <= 1e-12f || (radius > 0.0f && d2 >= radius * radius)) return false;
+        L = delta * rsqrt(d2);
+        if (light.identity.w != 0u) {
+            attenuation = 1.0f / max(d2, 1e-4f);
+            if (radius > 0.0f) attenuation *= 1.0f - smoothstep(0.8f, 1.0f, sqrt(d2) / radius);
+        } else {
+            if (radius <= 0.0f) return false;
+            attenuation = 1.0f - d2 / (radius * radius);
+        }
+        if (type == 3u) {
+            float emitCos = dot(normalize(light.directionOuter.xyz), -L);
+            emitCos = light.halfUpSides.w > 0.5f ? abs(emitCos) : max(emitCos, 0.0f);
+            attenuation *= emitCos * light.halfRightArea.w / float(WL_RECT_SAMPLE_COUNT);
+        }
+        if (type == 2u) {
+            if (dot(light.directionOuter.xyz, light.directionOuter.xyz) < 1e-12f) return false;
+            float cosine = dot(normalize(light.directionOuter.xyz), -L);
+            float inner = light.coneBias.x;
+            float outer = light.directionOuter.w;
+            attenuation *= (inner == outer) ? step(outer, cosine) : smoothstep(outer, inner, cosine);
+        }
+    }
+    if (attenuation <= 0.0f || dot(normal, L) <= 0.0f || light.colorIntensity.w <= 0.0f) return false;
+    if (light.identity.z != 0u) {
+        bool ready = wlTableHeader().z == 1u;
+        int visible = -1;
+#ifdef WORLD_ATLAS_VIEWS_REG
+        if (type != 0u && type != 3u) visible = wlAtlasVisibility(index, light, world, normal);
+#endif
+#if defined(WORLD_CSM_REG) && defined(WORLD_SUN_DEPTH0_REG)
+        if (type == 0u && visible < 0) visible = wlSunVisibility(index, light, world, normal);
+#elif defined(WORLD_CSM_REG)
+        if (type == 0u && visible < 0 && wlSunOwner(index, light)) {
+            visible = wlSunBoundVisibility(world + normalize(normal) * light.coneBias.y, L);
+        }
+#endif
+        if (visible < 0) {
+            if (type == 3u && light.coneBias.w > 0.0f) {
+                g_wlEmitterEndpoint = uint2(uint(light.coneBias.w) - 1u, WL_GEOMETRY_INVALID);
+            }
+            visible = (type == 0u)
+                ? wlAnalyticDirectionalVisibility(world, normal, L, light.coneBias.y, ready)
+                : wlAnalyticLocalVisibility(world, normal, source, light.coneBias.y, ready);
+            g_wlEmitterEndpoint = uint2(0xffffffffu, 0xffffffffu);
+        }
+        if (visible != 1) return false;
+    }
+    incoming = light.colorIntensity.rgb * (light.colorIntensity.w * attenuation);
+    return true;
+}
+
+// --- Authored Diffuse Sky Visibility (mirrors WorldSky.glsl) ---
+float3 wlSkyIrradiance(TextureCube<float4> skyCube, SamplerState skySamp, float3 world, float3 normal) {
+    uint samples = wlTableHeader().x >> 16u;
+    if (samples == 0u || wlTableHeader().z != 1u) return float3(0.0f, 0.0f, 0.0f);
+    float3 N, origin;
+    if (!wlRayOrigin(world, normal, 0.0005f, N, origin)) return float3(0.0f, 0.0f, 0.0f);
+    float3 up = abs(N.y) < 0.999f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
+    float3 T = normalize(cross(up, N));
+    float3 B = cross(N, T);
+    float3 total = float3(0.0f, 0.0f, 0.0f);
+    for (uint i = 0u; i < samples; ++i) {
+        float u = (float(i) + 0.5f) / float(samples);
+        float phi = float(i) * 2.39996322973f;
+        float r = sqrt(u);
+        float z = sqrt(max(1.0f - u, 0.0f));
+        float3 dir = normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * z);
+        if (wlAnalyticDirectionalVisibility(world, N, dir, 0.0005f, true) == 1) {
+            total += max(skyCube.SampleLevel(skySamp, dir, 0.0f).rgb, float3(0.0f, 0.0f, 0.0f));
+        }
+    }
+    return total * (WL_PI / float(samples));
+}
+
+float3 wlSkyIncident(TextureCube<float4> skyCube, SamplerState skySamp, float3 world, float3 normal, float2 xi) {
+    if ((wlTableHeader().x >> 16u) == 0u || wlTableHeader().z != 1u) return float3(0.0f, 0.0f, 0.0f);
+    float3 N, origin;
+    if (!wlRayOrigin(world, normal, 0.0005f, N, origin)) return float3(0.0f, 0.0f, 0.0f);
+    float3 up = abs(N.y) < 0.999f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
+    float3 T = normalize(cross(up, N));
+    float3 B = cross(N, T);
+    float r = sqrt(clamp(xi.x, 0.0f, 1.0f));
+    float phi = xi.y * (2.0f * WL_PI);
+    float z = sqrt(max(1.0f - clamp(xi.x, 0.0f, 1.0f), 0.0f));
+    float3 dir = normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * z);
+    if (wlAnalyticDirectionalVisibility(world, N, dir, 0.0005f, true) != 1) return float3(0.0f, 0.0f, 0.0f);
+    return max(skyCube.SampleLevel(skySamp, dir, 0.0f).rgb, float3(0.0f, 0.0f, 0.0f));
+}
+
+#endif // PRIMAL_D3D12_WORLD_LIGHTS_COMMON_HLSLI

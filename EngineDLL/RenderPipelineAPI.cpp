@@ -1083,7 +1083,8 @@ static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi) {
     if (!device) return 0;
 
     if (world_gi && device->GetPlatform() != rhi::RHIPlatform::Vulkan &&
-        device->GetPlatform() != rhi::RHIPlatform::Metal) return 0;
+        device->GetPlatform() != rhi::RHIPlatform::Metal &&
+        device->GetPlatform() != rhi::RHIPlatform::D3D12) return 0;
     auto* pipeline = new StandardRenderPipeline(world_gi);
     if (!pipeline->Initialize(device)) {
         PRIMAL_LOG_STREAM(Error, "Engine") << "[CreateStandardRenderPipeline] Initialize failed" << std::endl;
@@ -1629,7 +1630,8 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
         // Rotate the Vulkan upload arenas and tag transient framebuffer and
         // image-view destruction before recording. The slot fence above proves
         // completion of the submission that EndFrame is about to retire.
-        const bool vulkanFrame = device->GetPlatform() == rhi::RHIPlatform::Vulkan;
+        const bool vulkanFrame = device->GetPlatform() == rhi::RHIPlatform::Vulkan ||
+                                 device->GetPlatform() == rhi::RHIPlatform::D3D12;
         if (vulkanFrame) device->BeginFrame();
         const auto abortFrame = [&]() -> u32 {
             if (vulkanFrame) {
@@ -1745,7 +1747,8 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
 
     auto* device = p->GetDevice();
     const bool trackCompletion = device && (device->GetPlatform() == rhi::RHIPlatform::Vulkan ||
-                                            device->GetPlatform() == rhi::RHIPlatform::Metal);
+                                            device->GetPlatform() == rhi::RHIPlatform::Metal ||
+                                            device->GetPlatform() == rhi::RHIPlatform::D3D12);
     const u32 bufferIndex = static_cast<u32>(p->GetFrameCount() % 3);
     publish_editor_completion(device, bufferIndex);
     PlayerGraphCapture capture(p);

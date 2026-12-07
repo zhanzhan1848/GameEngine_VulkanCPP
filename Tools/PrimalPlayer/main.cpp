@@ -329,6 +329,7 @@ void PlayerIOSPollLightDrag(float* out_dx, float* out_dy, int* out_active);
 
 namespace {
 
+constexpr std::uint32_t kPlatformD3D12  = 1;
 constexpr std::uint32_t kPlatformVulkan = 2;
 constexpr std::uint32_t kPlatformMetal  = 3;
 constexpr std::uint32_t kRtFormatRgba16F = 1;
@@ -2074,7 +2075,8 @@ extern "C" int player_main(int argc, char** argv)
             const char* name = next();
             if (name && std::strcmp(name, "vulkan") == 0) platform = kPlatformVulkan;
             else if (name && std::strcmp(name, "metal") == 0) platform = kPlatformMetal;
-            else { std::fprintf(stderr, "[player] --backend expects vulkan or metal\n"); return 2; }
+            else if (name && std::strcmp(name, "d3d12") == 0) platform = kPlatformD3D12;
+            else { std::fprintf(stderr, "[player] --backend expects vulkan, metal, or d3d12\n"); return 2; }
         }
         else if (std::strcmp(argv[i], "--debug") == 0) debug_backend = true;
         else if (std::strcmp(argv[i], "--fixed") == 0) fixed_size = true;
@@ -2149,10 +2151,11 @@ extern "C" int player_main(int argc, char** argv)
         }
     }
     if (world_gi) {
-        const bool allowedBackend = !backend_selected || platform == kPlatformVulkan || platform == kPlatformMetal;
+        const bool allowedBackend = !backend_selected || platform == kPlatformVulkan ||
+                                    platform == kPlatformMetal || platform == kPlatformD3D12;
         if (!allowedBackend || editor_mode != 0 ||
             (mode_selected && render_mode != 3) || !fluid_case_path.empty()) {
-            std::fprintf(stderr, "[player] --world-gi requires a Vulkan or Metal scene, runtime pipeline and mode 3\n");
+            std::fprintf(stderr, "[player] --world-gi requires a Vulkan, Metal, or D3D12 scene, runtime pipeline and mode 3\n");
             return 2;
         }
         if (!backend_selected) {
@@ -2331,7 +2334,8 @@ extern "C" int player_main(int argc, char** argv)
             ShutdownEngine();
             return 3;
         }
-        std::fprintf(stderr, "[player] active RHI backend=%s\n", platform == kPlatformVulkan ? "vulkan" : "metal");
+        std::fprintf(stderr, "[player] active RHI backend=%s\n",
+                     platform == kPlatformVulkan ? "vulkan" : (platform == kPlatformD3D12 ? "d3d12" : "metal"));
 
         // ImportMeshAsync 依赖 JobSystem/AsyncResourceLoader（LoadMeshAsync 在
         // JobSystem 未运行时直接拒绝请求）——编辑器在启动序列里调
@@ -2357,7 +2361,7 @@ extern "C" int player_main(int argc, char** argv)
             return 3;
         }
         if (world_gi) {
-            const char* api = (platform == kPlatformMetal) ? "Metal" : "Vulkan";
+            const char* api = (platform == kPlatformMetal) ? "Metal" : (platform == kPlatformD3D12 ? "D3D12" : "Vulkan");
             std::fprintf(stderr, "[player] world GI ready: %s deferred, surface cache, software BVH and bounce GI\n", api);
         }
         PipelineSetEditorMode(editor_mode); // 0=runtime；1=编辑器路径（诊断对照用）

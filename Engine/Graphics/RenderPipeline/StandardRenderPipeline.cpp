@@ -2138,7 +2138,9 @@ void StandardRenderPipeline::InitializeSubsystems() {
     // 编辑器路径（无 SetShaderHandles 引导）先自加载 RG 必需着色器，
     // 否则 blit/deferred/gi_gather/fusion 系模块全部 INVALID、RG 输出链空转。
     const auto wlPlatform = device_->GetPlatform();
-    world_lights_enabled_ = (product_world_gi_ && (wlPlatform == RHIPlatform::Vulkan || wlPlatform == RHIPlatform::Metal)) ||
+    world_lights_enabled_ = (product_world_gi_ &&
+                             (wlPlatform == RHIPlatform::Vulkan || wlPlatform == RHIPlatform::Metal ||
+                              wlPlatform == RHIPlatform::D3D12)) ||
                             WantsWorldLights(wlPlatform);
     u32 bounceSamples = 0;
     const char* bounceSamplesOpt = std::getenv("PRIMAL_WORLD_BOUNCE_SAMPLES");

@@ -151,6 +151,7 @@ void D3D12CommandBufferImpl::ClearBindingMirrors() {
     effectivePso_.Invalidate();
     graphicsRootSigSet_.Invalidate();
     computeRootSigSet_.Invalidate();
+    hasCurrentDsv_ = false;
     descriptorHeapsBound_ = false;
 }
 
@@ -691,6 +692,8 @@ void D3D12CommandBufferImpl::BeginRenderPass(const RenderPassDesc& desc) {
     }
 
     commandList_->OMSetRenderTargets(rtCount, rtvs, FALSE, hasDepth ? &dsv : nullptr);
+    currentDsv_ = dsv;
+    hasCurrentDsv_ = hasDepth != FALSE;
     // R57：前 8 次 render pass 的 RT 绑定快照（一次性诊断）——rtCount、
     // 逐附件 handle:rtvSlot。deferred 恒零的槽位复用冲突假说对账面：
     // deferred pass 的两个附件槽位若与其他活纹理的 RTV 槽重合即实锤。
@@ -737,8 +740,16 @@ void D3D12CommandBufferImpl::BeginRenderPass(RenderPassHandle renderPass) {
 
 void D3D12CommandBufferImpl::EndRenderPass() {
     UpdateStats(CommandType::EndRenderPass);
+    hasCurrentDsv_ = false;
     // 附件结束态由调用方 InsertBarrier 驱动（tracker 已记录当前态）；
     // D3D12 无 render pass 对象边界。
+}
+
+void D3D12CommandBufferImpl::ClearDepthAttachmentRect(u32 x, u32 y, u32 width, u32 height) {
+    if (!hasCurrentDsv_ || !commandList_ || width == 0 || height == 0) return;
+    D3D12_RECT rect{static_cast<LONG>(x), static_cast<LONG>(y),
+                    static_cast<LONG>(x + width), static_cast<LONG>(y + height)};
+    commandList_->ClearDepthStencilView(currentDsv_, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 1, &rect);
 }
 
 void D3D12CommandBufferImpl::SetViewport(const ViewportDesc& viewport) {

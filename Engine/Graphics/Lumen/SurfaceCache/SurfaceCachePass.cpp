@@ -597,7 +597,8 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     // when the scene snapshot rebuilds — real per-mesh AABBs, not test data).
     card_generator_.Initialize(device, atlas_size_, page_size_, config.surface_cache_max_cards,
                                worldLights && (device->GetPlatform() == RHIPlatform::Vulkan ||
-                                               device->GetPlatform() == RHIPlatform::Metal) ? CardCaptureNear() : -1.f);
+                                               device->GetPlatform() == RHIPlatform::Metal ||
+                                               device->GetPlatform() == RHIPlatform::D3D12) ? CardCaptureNear() : -1.f);
     // [WRC 计划 Stream D2]（PRIMAL_SC_PAGE_TABLE=1）: 页表间接化分配——
     // 卡片分配记账页坐标 + LRU 挤页（D3）；默认 0 = 行为不变。
     if (const char* ptEnv = std::getenv("PRIMAL_SC_PAGE_TABLE"); ptEnv && ptEnv[0] == '1') {

@@ -62,8 +62,8 @@ def capture(exe, package, external, directory, backend='vulkan'):
             raise ValueError(f'Vulkan validation was disabled in {log}')
         if '[Vulkan validation] ERROR:' in content or 'Validation Error' in content or '[WorldLights] in-flight slot' in content:
             raise ValueError(f'Vulkan error or failed frame retirement in {log}')
-    elif '[WorldLights] in-flight slot' in content or '[player] active RHI backend=metal' not in content:
-        raise ValueError(f'Metal error or unexpected backend in {log}')
+    elif '[WorldLights] in-flight slot' in content or f'[player] active RHI backend={backend}' not in content:
+        raise ValueError(f'{backend} error or unexpected backend in {log}')
     snapshots = []
     for frame in (2, 6):
         frame_dir = directory / f'frame-{frame}'
@@ -112,7 +112,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('player', type=Path)
     parser.add_argument('--evidence', type=Path)
-    parser.add_argument('--backend', choices=('vulkan', 'metal'), default='vulkan')
+    parser.add_argument('--backend', choices=('vulkan', 'metal', 'd3d12'), default='vulkan')
     args = parser.parse_args()
     if args.evidence:
         args.evidence.mkdir(parents=True, exist_ok=True)

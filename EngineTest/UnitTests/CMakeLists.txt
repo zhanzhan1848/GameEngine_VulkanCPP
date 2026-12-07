@@ -4983,3 +4983,19 @@ if(APPLE AND NOT IOS)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
     add_test(NAME TestMetalAnalyticLightVisibility COMMAND TestMetalAnalyticLightVisibility)
 endif()
+
+if(WIN32 AND ENABLE_D3D12)
+    add_executable(TestD3D12AnalyticLightVisibility RHI/Core/TestD3D12AnalyticLightVisibility.cpp)
+    target_include_directories(TestD3D12AnalyticLightVisibility PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(TestD3D12AnalyticLightVisibility PRIVATE Engine)
+    target_compile_definitions(TestD3D12AnalyticLightVisibility PRIVATE
+        ENABLE_D3D12=1
+        D3D12_SHADER_ROOT="${CMAKE_SOURCE_DIR}/EngineTest/shaders/d3d12")
+    set_target_properties(TestD3D12AnalyticLightVisibility PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+    if(COMMAND primal_stage_d3d12_agility)
+        primal_stage_d3d12_agility(TestD3D12AnalyticLightVisibility)
+    endif()
+    add_test(NAME TestD3D12AnalyticLightVisibility COMMAND TestD3D12AnalyticLightVisibility)
+endif()

@@ -146,8 +146,8 @@ def capture(player, directory, pose, run_name, samples_per_receiver=128, receive
         log=log_path.read_text(errors='replace')
         if backend == 'vulkan' and ('validation layers enabled' not in log or '[Vulkan validation] ERROR:' in log):
             raise ValueError(f'Expected clean Vulkan validation at {log_path}')
-        if backend == 'metal' and '[player] active RHI backend=metal' not in log:
-            raise ValueError(f'Expected Metal backend at {log_path}')
+        if backend != 'vulkan' and f'[player] active RHI backend={backend}' not in log:
+            raise ValueError(f'Expected {backend} backend at {log_path}')
         if f'[WorldBounceReference] grid={columns}x{rows} cosine_samples={samples_per_receiver} ' not in log:
             raise ValueError(f'Unexpected one-bounce grid or ray budget at {log_path}')
     except Exception:
@@ -206,7 +206,7 @@ if __name__ == '__main__':
     parser.add_argument('--exporter', type=Path, help='Build four portable packages in a new directory')
     parser.add_argument('--player', type=Path, help='Run and verify all four packages')
     parser.add_argument('--run-name', default='native')
-    parser.add_argument('--backend', choices=('vulkan', 'metal'), default='vulkan')
+    parser.add_argument('--backend', choices=('vulkan', 'metal', 'd3d12'), default='vulkan')
     parser.add_argument('--bounce-samples', type=int, choices=(64,128,256,512), default=128)
     parser.add_argument('--spacing', type=int, choices=(16,32,48,64), default=16)
     args = parser.parse_args()

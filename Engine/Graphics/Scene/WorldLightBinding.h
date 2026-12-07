@@ -11,7 +11,8 @@ namespace primal::graphics {
 inline bool WantsWorldLights(rhi::RHIPlatform platform) {
     if (const char* shared = std::getenv("PRIMAL_WORLD_LIGHTS");
         shared && std::strcmp(shared, "1") == 0 &&
-        (platform == rhi::RHIPlatform::Vulkan || platform == rhi::RHIPlatform::Metal)) {
+        (platform == rhi::RHIPlatform::Vulkan || platform == rhi::RHIPlatform::Metal ||
+         platform == rhi::RHIPlatform::D3D12)) {
         return true;
     }
     if (platform == rhi::RHIPlatform::Vulkan) {
@@ -20,6 +21,10 @@ inline bool WantsWorldLights(rhi::RHIPlatform platform) {
     }
     if (platform == rhi::RHIPlatform::Metal) {
         const char* option = std::getenv("PRIMAL_METAL_WORLD_LIGHTS");
+        return option && std::strcmp(option, "1") == 0;
+    }
+    if (platform == rhi::RHIPlatform::D3D12) {
+        const char* option = std::getenv("PRIMAL_D3D12_WORLD_LIGHTS");
         return option && std::strcmp(option, "1") == 0;
     }
     return false;

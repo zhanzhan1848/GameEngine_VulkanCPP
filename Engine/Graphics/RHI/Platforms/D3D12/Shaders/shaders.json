@@ -206,5 +206,18 @@
   {"out": "PFX/ParticleFXRibbon.vert", "profile": "vs_6_0", "vulkan": "PFX/ParticleFXRibbon.vert", "entry": "main"},
   {"out": "PFX/ParticleFXRibbon.frag", "profile": "ps_6_0", "vulkan": "PFX/ParticleFXRibbon.frag", "entry": "main"},
   {"out": "PFX/ParticleFXDecal.vert", "profile": "vs_6_0", "vulkan": "PFX/ParticleFXDecal.vert", "entry": "main"},
-  {"out": "PFX/ParticleFXDecal.frag", "profile": "ps_6_0", "vulkan": "PFX/ParticleFXDecal.frag", "entry": "main"}
+  {"out": "PFX/ParticleFXDecal.frag", "profile": "ps_6_0", "vulkan": "PFX/ParticleFXDecal.frag", "entry": "main"},
+  {"out": "Forward/DeferredLighting_world.frag", "profile": "ps_6_0", "vulkan": "Forward/DeferredLighting_world.frag", "entry": "main", "source": "Forward/DeferredLighting_world.frag.hlsl"},
+  {"out": "Forward/DeferredLighting_world_atlas.frag", "profile": "ps_6_0", "vulkan": "Forward/DeferredLighting_world_atlas.frag", "entry": "main", "source": "Forward/DeferredLighting_world.frag.hlsl", "defines": ["PRIMAL_WORLD_SHADOW_ATLAS=1"]},
+  {"out": "Lumen/SurfaceCacheLightEval_world.comp", "profile": "cs_6_0", "vulkan": "Lumen/SurfaceCacheLightEval_world.comp", "entry": "surface_cache_light_eval", "source": "Lumen/SurfaceCacheLightEval_world.comp.hlsl"},
+  {"out": "Lumen/SurfaceCacheLightEval_world_atlas.comp", "profile": "cs_6_0", "vulkan": "Lumen/SurfaceCacheLightEval_world_atlas.comp", "entry": "surface_cache_light_eval", "source": "Lumen/SurfaceCacheLightEval_world.comp.hlsl", "defines": ["PRIMAL_WORLD_SHADOW_ATLAS=1"]},
+  {"out": "Lumen/WorldBounceReference.comp", "profile": "cs_6_0", "vulkan": "Lumen/WorldBounceReference.comp", "entry": "main", "source": "Lumen/WorldBounceReference.comp.hlsl"},
+  {"out": "Lumen/WorldBounceReconstruct.comp", "profile": "cs_6_0", "vulkan": "Lumen/WorldBounceReconstruct.comp", "entry": "main", "source": "Lumen/WorldBounceReconstruct.comp.hlsl"},
+  {"out": "Nanite/CardCapture_surface.frag", "profile": "ps_6_0", "vulkan": "Nanite/CardCapture_surface.frag", "entry": "main", "source": "Nanite/CardCapture_surface.frag.hlsl"},
+  {"out": "Nanite/GPUDrivenDrawWorld.frag", "profile": "ps_6_0", "vulkan": "Nanite/GPUDrivenDrawWorld.frag", "entry": "gpu_driven_fragment_shader", "source": "Nanite/GPUDrivenDrawWorld.frag.hlsl"},
+  {"out": "Nanite/GPUDrivenDrawWorldSurface.frag", "profile": "ps_6_0", "vulkan": "Nanite/GPUDrivenDrawWorldSurface.frag", "entry": "gpu_driven_fragment_shader", "source": "Nanite/GPUDrivenDrawWorld.frag.hlsl", "defines": ["PRIMAL_SURFACE_MATERIAL=1"]},
+  {"out": "Nanite/ShadowDepthMasked.shadow_depth_vs", "profile": "vs_6_0", "vulkan": "Nanite/ShadowDepthMasked.spv", "entry": "shadow_depth_vs", "source": "Nanite/ShadowDepthMasked.shadow_depth_vs.hlsl"},
+  {"out": "Nanite/ShadowDepthMasked.shadow_mask_fs", "profile": "ps_6_0", "vulkan": "Nanite/ShadowDepthMasked.spv", "entry": "shadow_mask_fs", "source": "Nanite/ShadowDepthMasked.shadow_mask_fs.hlsl"},
+  {"out": "Tests/AnalyticLightVisibility.comp", "profile": "cs_6_0", "vulkan": "EngineTest/shaders/Vulkan/AnalyticLightVisibility.comp", "entry": "main", "source": "Tests/AnalyticLightVisibility.comp.hlsl", "hlsl_entry": "analyticLightVisibility"},
+  {"out": "Tests/AnalyticLightPhotometry.comp", "profile": "cs_6_0", "vulkan": "EngineTest/shaders/Vulkan/AnalyticLightPhotometry.comp", "entry": "main", "source": "Tests/AnalyticLightVisibility.comp.hlsl", "hlsl_entry": "analyticLightPhotometry"}
 ]
