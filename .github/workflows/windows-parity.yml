@@ -542,6 +542,8 @@ jobs:
             if ($p1.ExitCode -ne 0) {
               EmitDiag "D3D12 player_bounce_room(rc=$($p1.ExitCode))" $bErr
               EmitDiag "D3D12 player_bounce_room_out" $bOut
+              $bLogs = Get-ChildItem -Path $rooms -Filter 'player.log' -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*d3d12*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 2
+              foreach ($bl in $bLogs) { EmitDiag "D3D12 $($bl.Directory.Name)/player.log" $bl.FullName }
               if ($anyFail -eq 0) { $anyFail = $p1.ExitCode }
             } else {
               Copy-Item -LiteralPath "$rooms/d3d12-measurements.json" -Destination "$out/d3d12-measurements.json" -Force

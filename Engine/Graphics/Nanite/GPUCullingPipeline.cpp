@@ -95,9 +95,12 @@ namespace {
             // 部加载失败 → "Failed to create frustum culling pipeline"（r12
             // Windows 实测 log #110-135）。补 r5w2 同款中缀候选（与
             // GPUDrivenDrawPipeline.cpp LoadShaderBytecode 的既有回退一致）。
-            if (platform == rhi::RHIPlatform::D3D12)
-                candidates.push_back(utils::ShaderRegistry::GetShaderBaseDir(platform) +
-                                     "Nanite/" + shaderName + "." + entryPoint + ".cso");
+            if (platform == rhi::RHIPlatform::D3D12) {
+                const std::string entryRel = utils::ShaderRegistry::GetShaderBaseDir(platform) +
+                                             "Nanite/" + shaderName + "." + entryPoint + ".cso";
+                candidates.push_back(entryRel);
+                candidates.push_back(utils::ShaderRegistry::ResolveShaderPath(entryRel));
+            }
             candidates.push_back(utils::ShaderRegistry::ResolveShaderPath(relPath));
 
             std::ifstream file;
