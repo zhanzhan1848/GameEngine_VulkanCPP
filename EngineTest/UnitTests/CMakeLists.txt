@@ -5000,6 +5000,56 @@ if(WIN32 AND ENABLE_D3D12)
     add_test(NAME TestD3D12AnalyticLightVisibility COMMAND TestD3D12AnalyticLightVisibility)
 endif()
 
+# ---- runtime-ui S1: Engine/UI Headless（布局/命中/文档/诊断）----
+add_executable(UnitTestUiRuntime
+    UI/TestUiRuntime.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiDocument.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiLayoutEngine.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiFontAtlas.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiDrawList.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiInput.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiRuntime.cpp
+)
+target_include_directories(UnitTestUiRuntime PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/Engine
+    ${CMAKE_SOURCE_DIR}/third_party/stb)
+add_test(NAME UnitTestUiRuntime COMMAND UnitTestUiRuntime
+    "${CMAKE_SOURCE_DIR}/Testing/RuntimeUI/fixtures/hud_s1.pui.json")
+set_target_properties(UnitTestUiRuntime PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
+# ---- runtime-ui S1: PlayerWindowHost 契约（Headless；可选 --native）----
+set(PWH_TEST_SOURCES
+    Platform/TestPlayerWindowHost.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/Platform/PlayerWindowHost.cpp
+)
+if(WIN32)
+    list(APPEND PWH_TEST_SOURCES ${CMAKE_SOURCE_DIR}/Engine/Platform/PlayerWindowHostWin32.cpp)
+elseif(APPLE AND NOT IOS)
+    list(APPEND PWH_TEST_SOURCES ${CMAKE_SOURCE_DIR}/Engine/Platform/PlayerWindowHostAppKit.mm)
+elseif(UNIX AND NOT APPLE)
+    list(APPEND PWH_TEST_SOURCES ${CMAKE_SOURCE_DIR}/Engine/Platform/PlayerWindowHostLinux.cpp)
+endif()
+add_executable(UnitTestPlayerWindowHost ${PWH_TEST_SOURCES})
+target_include_directories(UnitTestPlayerWindowHost PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine)
+if(WIN32)
+    target_link_libraries(UnitTestPlayerWindowHost PRIVATE user32 gdi32 imm32)
+elseif(APPLE AND NOT IOS)
+    set_source_files_properties(
+        ${CMAKE_SOURCE_DIR}/Engine/Platform/PlayerWindowHostAppKit.mm
+        PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+    target_link_libraries(UnitTestPlayerWindowHost PRIVATE
+        "-framework Cocoa" "-framework AppKit" "-framework Foundation")
+elseif(UNIX AND NOT APPLE)
+    find_package(X11 REQUIRED)
+    target_link_libraries(UnitTestPlayerWindowHost PRIVATE ${X11_LIBRARIES} ${CMAKE_DL_LIBS})
+endif()
+add_test(NAME UnitTestPlayerWindowHost COMMAND UnitTestPlayerWindowHost)
+set_target_properties(UnitTestPlayerWindowHost PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
 # ---- character-animation S1: 动画运行时（FK/CPU 蒙皮/注册表/组件）----
 add_executable(UnitTestAnimationRuntime
     Animation/TestAnimationRuntime.cpp

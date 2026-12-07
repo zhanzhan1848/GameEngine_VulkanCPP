@@ -6,11 +6,14 @@ using System.Text.Json.Serialization;
 
 namespace PrimalEditor_Avalonia.Ui;
 
-/// <summary>UI 节点类型（runtime-ui S1 基础控件集；渲染由宿主实现）。</summary>
+/// <summary>UI 节点类型（runtime-ui S1 v2：Anchor/Flex 基础控件；渲染由 Engine/UI 宿主实现）。</summary>
 public static class UiTypes
 {
     public static readonly string[] Supported =
-        { "StackPanel", "Text", "Button", "Slider", "Image" };
+    {
+        "Panel", "Flex", "StackPanel", // StackPanel = v1 别名 → Flex column
+        "Text", "Button", "Slider", "Image", "ProgressBar",
+    };
 }
 
 /// <summary>UI 节点：控件树 + 属性 + 绑定声明。</summary>
@@ -50,7 +53,8 @@ public sealed class ResolvedUiNode
 /// <summary>UI 文档（schemaVersion；ID 全树唯一）。</summary>
 public sealed class UiDocument
 {
-    public const int CurrentSchemaVersion = 1;
+    /// <summary>v2：Anchor/Flex 布局键与 Panel/Flex/ProgressBar；仍可加载 v1。</summary>
+    public const int CurrentSchemaVersion = 2;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public string Name { get; set; } = "hud";

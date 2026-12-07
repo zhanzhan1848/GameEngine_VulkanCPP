@@ -28,12 +28,16 @@ file(GLOB_RECURSE PLATFORM_UTILS
     "${CMAKE_CURRENT_SOURCE_DIR}/Platform/Platform.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/Platform/PlatformTypes.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/Platform/IncludeWindowCPP.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Platform/PlayerWindowHost.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Platform/PlayerWindowHost.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Platform/PlayerWindowHostTestHooks.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/Input/Input.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/Input/Input.cpp"
 )
 if(WIN32)
     file(GLOB_RECURSE PLATFORM_SOURCES 
         "${CMAKE_CURRENT_SOURCE_DIR}/Platform/PlatformWin32.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Platform/PlayerWindowHostWin32.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/Input/InputWin32.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/Input/InputWin32.cpp"
     )
@@ -58,6 +62,7 @@ elseif(APPLE)
 elseif(LINUX)
     file(GLOB_RECURSE PLATFORM_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/Platform/PlatformLinux.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Platform/PlayerWindowHostLinux.cpp"
     )
 elseif(EMSCRIPTEN)
     file(GLOB_RECURSE PLATFORM_SOURCES
@@ -399,6 +404,8 @@ file(GLOB_RECURSE COMMON_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Navigation/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Gameplay/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/Gameplay/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/UI/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/UI/*.cpp"
 )
 
 if(EMSCRIPTEN)
@@ -1063,6 +1070,8 @@ elseif(WIN32)
     else()
         message(FATAL_ERROR "Engine(WIN32): primal_zlib_static target missing — root CMakeLists zlib FetchContent block did not run")
     endif()
+    # PlayerWindowHost Win32：IME（ImmGetContext 等）
+    target_link_libraries(${PROJECT_NAME} PRIVATE imm32)
 endif()
 
 # === moodycamel::ConcurrentQueue 支持 ===

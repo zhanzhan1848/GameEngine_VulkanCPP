@@ -12,13 +12,18 @@ if(APPLE)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -stdlib=libc++")
 endif()
 
-# R16-B：player_window.mm（AppKit NSView/AVAudioPlayer 窗口宿主）只属于 Apple
-# 窗口路径（main.cpp 的 PRIMAL_PLAYER_WINDOW 门控对应）；Windows/Linux 为无窗口
-# 运行时宿主——.mm 以 C++ 编译时 #import <AppKit/AppKit.h> 直接报错（十五测
-# Player 编译失败点）。Windows 侧 Agility 暂存钩子（R9 F4b）仍挂在本 target 上，
-# 即 Windows+D3D12 树照常构建 PrimalPlayer（无窗口 exe），不排除出构建。
+# Apple：既有 AppKit player_window.mm；Win/Linux：PlayerWindowHost 桌面桥
+# （runtime-ui S1——零外部依赖 Win32/X11/Wayland）。
 if(APPLE)
     add_executable(${PROJECT_NAME} "main.cpp" "player_window.mm" "PlayerContentUI.mm")
+elseif(WIN32)
+    add_executable(${PROJECT_NAME} "main.cpp" "player_window_desktop.cpp"
+        "${CMAKE_SOURCE_DIR}/Engine/Platform/PlayerWindowHost.cpp"
+        "${CMAKE_SOURCE_DIR}/Engine/Platform/PlayerWindowHostWin32.cpp")
+elseif(UNIX)
+    add_executable(${PROJECT_NAME} "main.cpp" "player_window_desktop.cpp"
+        "${CMAKE_SOURCE_DIR}/Engine/Platform/PlayerWindowHost.cpp"
+        "${CMAKE_SOURCE_DIR}/Engine/Platform/PlayerWindowHostLinux.cpp")
 else()
     add_executable(${PROJECT_NAME} "main.cpp")
 endif()
@@ -65,16 +70,19 @@ if(WIN32)
         "_WINDOWS"
         "UNICODE"
         "_UNICODE"
+        "PRIMAL_PLAYER_WINDOW=1"
     )
     target_compile_options(${PROJECT_NAME} PRIVATE /W4 /GR /EHs-c- /Y- /MP)
+    target_link_libraries(${PROJECT_NAME} PRIVATE user32 gdi32 imm32)
 elseif(APPLE)
     target_compile_definitions(${PROJECT_NAME} PRIVATE "PRIMAL_PLUS" "USE_WITH_EDITOR")
     target_compile_options(${PROJECT_NAME} PRIVATE -Wall -fno-exceptions)
     target_link_libraries(${PROJECT_NAME} PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework Metal" "-framework AVFoundation")
 else()
-    target_compile_definitions(${PROJECT_NAME} PRIVATE "PRIMAL_PLUS" "USE_WITH_EDITOR")
+    target_compile_definitions(${PROJECT_NAME} PRIVATE "PRIMAL_PLUS" "USE_WITH_EDITOR" "PRIMAL_PLAYER_WINDOW=1")
     target_compile_options(${PROJECT_NAME} PRIVATE -Wall -fno-exceptions -fPIC)
-    target_link_libraries(${PROJECT_NAME} PRIVATE dl pthread)
+    find_package(X11 REQUIRED)
+    target_link_libraries(${PROJECT_NAME} PRIVATE dl pthread ${X11_LIBRARIES})
 endif()
 
 # C ABI 消费者：只依赖 EngineDLL 的导出面（与编辑器/primal-engine 平级）。

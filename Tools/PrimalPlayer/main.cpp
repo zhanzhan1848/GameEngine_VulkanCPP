@@ -78,8 +78,15 @@ extern "C" void PlayerIOSPresentLightMarkers(std::uint32_t cameraId);
 #define PRIMAL_PLAYER_WINDOW 1
 #elif defined(_WIN32)
 #include <Windows.h>
+// runtime-ui S1：Win32 PlayerWindowHost 经 player_window_desktop.cpp 提供同名 C API。
+#ifndef PRIMAL_PLAYER_WINDOW
+#define PRIMAL_PLAYER_WINDOW 1
+#endif
 #elif defined(__linux__)
 #include <unistd.h>
+#ifndef PRIMAL_PLAYER_WINDOW
+#define PRIMAL_PLAYER_WINDOW 1
+#endif
 #endif
 
 // audio S1：EngineDLL AudioAPI 的 POD 镜像（32B，static_assert 锁尺寸——
@@ -2109,15 +2116,23 @@ extern "C" int player_main(int argc, char** argv)
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
         constexpr auto host = "ios";
         constexpr auto window = "true", audio = "false";
-#elif defined(PRIMAL_PLAYER_WINDOW)
+#elif defined(__APPLE__)
         constexpr auto host = "macos";
         constexpr auto window = "true", audio = "true";
 #elif defined(_WIN32)
         constexpr auto host = "windows";
+#if defined(PRIMAL_PLAYER_WINDOW)
+        constexpr auto window = "true", audio = "false";
+#else
         constexpr auto window = "false", audio = "false";
+#endif
 #else
         constexpr auto host = "linux";
+#if defined(PRIMAL_PLAYER_WINDOW)
+        constexpr auto window = "true", audio = "false";
+#else
         constexpr auto window = "false", audio = "false";
+#endif
 #endif
 #ifdef PRIMAL_PLAYER_WITH_VULKAN
         constexpr auto world_gi_built = "true";
@@ -2139,8 +2154,10 @@ extern "C" int player_main(int argc, char** argv)
     bool world_gi = false;
     bool backend_selected = false;
     std::uint32_t width = 1280, height = 720;
-#if defined(PRIMAL_PLAYER_WINDOW)
+#if defined(__APPLE__)
     std::uint32_t platform = kPlatformMetal;
+#elif defined(_WIN32)
+    std::uint32_t platform = kPlatformD3D12; // 无 Vulkan 树时由启动参数/能力覆盖
 #else
     std::uint32_t platform = kPlatformVulkan;
 #endif

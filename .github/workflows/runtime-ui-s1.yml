@@ -1,0 +1,98 @@
+# runtime-ui S1：跨平台窗口宿主 + Engine/UI Headless 门禁
+#
+# 布局（对齐 character-animation-s1 / runtime-clock-s0）：
+#   contracts  ubuntu：C# UiDocument schema + Linux Headless 单测（UI + PlayerWindowHost）
+#   windows    自托管 Windows：Headless 单测 +（可选）native 窗口烟雾
+#   play       hosted macos：同上 + AppKit 宿主可链接；Player capabilities 含 window
+#
+# 门禁 B（3 名非实现者）标待验，不阻塞本工作流。
+# Wayland 完整表面 / 四端 UiOverlay 视觉：本地取证；CI 以 Headless 契约为准。
+name: Runtime UI S1
+on:
+  push:
+    branches: [dev, 'codex/runtime-ui-s1-*']
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-ui-s1-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: C# UiDocument schema / evaluator
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests"
+      - name: Native deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
+          bash scripts/ci_meshopt_fallback.sh
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
+      - name: Build UI + window host unit tests
+        run: cmake --build build --target UnitTestUiRuntime UnitTestPlayerWindowHost --parallel 4
+      - name: ctest Headless
+        run: ctest --test-dir build -R "UnitTestUiRuntime|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+
+  windows:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        shell: pwsh
+        run: cmake -S . -B build-rui -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
+      - name: Build tests
+        shell: pwsh
+        run: cmake --build build-rui --target UnitTestUiRuntime UnitTestPlayerWindowHost --config Release
+      - name: ctest Headless
+        shell: pwsh
+        run: ctest --test-dir build-rui -C Release -R "UnitTestUiRuntime|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+      - name: Native window smoke（有桌面会话时）
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Recurse build-rui -Filter UnitTestPlayerWindowHost.exe | Select-Object -First 1
+          if ($null -eq $exe) { throw "UnitTestPlayerWindowHost.exe missing" }
+          & $exe.FullName --native
+          if ($LASTEXITCODE -ne 0) { throw "native smoke failed: $LASTEXITCODE" }
+        continue-on-error: true
+
+  play:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Native deps
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
+          bash scripts/ci_meshopt_fallback.sh
+      - name: Configure
+        run: cmake -S . -B Darwin/Debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
+      - name: Build tests + Player
+        run: |
+          if ! xcrun -sdk macosx metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
+          cmake --build Darwin/Debug --target UnitTestUiRuntime UnitTestPlayerWindowHost PrimalPlayer --parallel 3
+      - name: ctest
+        run: ctest --test-dir Darwin/Debug -R "UnitTestUiRuntime|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+      - name: Player capabilities（window=true）
+        run: |
+          out=$(Darwin/Debug/PrimalPlayer --capabilities)
+          echo "$out"
+          echo "$out" | grep -q '"window":true'
+      - name: C# UiDocument
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests"

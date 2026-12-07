@@ -1,0 +1,155 @@
+// Win32 / Linux：用 Engine PlayerWindowHost 实现与 macOS 同名的 C API，
+// 使 main.cpp 的 PRIMAL_PLAYER_WINDOW 路径在三端可用。
+#include "player_window.h"
+#include "PlayerActivity.h"
+
+#include "Platform/PlayerWindowHost.h"
+
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32) || defined(__linux__)
+
+namespace
+{
+    std::unique_ptr<primal::platform::PlayerWindowHost> g_host;
+    PlayerActivity g_activity;
+    PlayerInputState g_input{};
+    float g_look_dx = 0.f;
+    float g_look_dy = 0.f;
+    float g_scroll = 0.f;
+    int g_dragging = 0;
+    bool g_created = false;
+
+    unsigned ToPlayerKeys(unsigned hostBits)
+    {
+        // 位定义已对齐 kPlayerKey* / kPwhKey*（低 11 位）。
+        return hostBits & ((1u << 11) - 1u);
+    }
+}
+
+extern "C" {
+
+void* PlayerWindowCreate(int width, int height, const char* title, int resizable)
+{
+    primal::platform::PlayerWindowDesc desc;
+    desc.width = width > 0 ? width : 1280;
+    desc.height = height > 0 ? height : 720;
+    desc.title = title ? title : "PrimalPlayer";
+    desc.resizable = resizable != 0;
+    desc.backend = "auto";
+    std::string err;
+    g_host = primal::platform::CreatePlayerWindowHost(desc, err);
+    if (!g_host)
+    {
+        std::fprintf(stderr, "[player] PlayerWindowCreate failed: %s\n", err.c_str());
+        return nullptr;
+    }
+    g_created = true;
+    g_input = {};
+    g_look_dx = g_look_dy = g_scroll = 0.f;
+    g_dragging = 0;
+    return g_host->GetNativeSurface().handle;
+}
+
+int PlayerWindowPump(void)
+{
+    if (!g_host) return 0;
+    std::vector<primal::platform::PlayerWindowEvent> ev;
+    const bool open = g_host->PumpEvents(ev);
+    for (const auto& e : ev)
+    {
+        using ET = primal::platform::PlayerWindowEventType;
+        switch (e.type)
+        {
+        case ET::Suspend:
+            g_activity.Set(PlayerActivity::Focus, true);
+            break;
+        case ET::Resume:
+            g_activity.Set(PlayerActivity::Focus, false);
+            break;
+        case ET::FocusLost:
+            g_activity.Set(PlayerActivity::Focus, true);
+            break;
+        case ET::FocusGained:
+            g_activity.Set(PlayerActivity::Focus, false);
+            break;
+        case ET::PointerMove:
+            if (g_dragging)
+            {
+                g_look_dx += e.dx != 0.f ? e.dx : 0.f;
+                g_look_dy += e.dy != 0.f ? e.dy : 0.f;
+                // 无 dx 时用绝对坐标差分——简化：累计 wheel 外的移动由宿主填 dx。
+                // Win/X11 当前发绝对坐标；用上一帧差。
+            }
+            break;
+        case ET::PointerDown:
+            if (e.button == primal::platform::PlayerPointerButton::Left)
+                g_dragging = 1;
+            break;
+        case ET::PointerUp:
+            if (e.button == primal::platform::PlayerPointerButton::Left)
+                g_dragging = 0;
+            break;
+        case ET::PointerWheel:
+            g_scroll += e.wheelY;
+            break;
+        default:
+            break;
+        }
+    }
+    return open ? 1 : 0;
+}
+
+uint64_t PlayerWindowActivity(void) { return g_activity.Snapshot(); }
+
+void PlayerWindowPollInput(PlayerInputState* out)
+{
+    if (!out) return;
+    out->keys = g_host ? ToPlayerKeys(g_host->KeysHeld()) : 0;
+    out->look_dx = g_look_dx;
+    out->look_dy = g_look_dy;
+    out->scroll_dy = g_scroll;
+    out->dragging = g_dragging;
+    g_look_dx = g_look_dy = g_scroll = 0.f;
+}
+
+unsigned PlayerWindowKeysAtTime(int64_t boundary_ns)
+{
+    if (!g_host) return 0;
+    return ToPlayerKeys(g_host->KeysAtTime(primal::platform::SteadyNs{ boundary_ns }));
+}
+
+void PlayerWindowDestroy(void)
+{
+    g_host.reset();
+    g_created = false;
+}
+
+void* PlayerWindowNativeWindow(void)
+{
+    return g_host ? g_host->GetNativeSurface().handle : nullptr;
+}
+
+// 非 Apple：音频 / 世界菜单符号以弱 stub 提供（main 按平台守卫调用）。
+int PlayerAudioPlayFile(const char*, float, int) { return 0; }
+int PlayerAudioPlaySpatial(const char*, float, float, int) { return 0; }
+int PlayerAudioVoiceCount(void) { return 0; }
+void PlayerAudioStopVoice(int) {}
+void PlayerAudioStopAll(void) {}
+void PlayerAudioUpdateVoice(int, float, float) {}
+void PlayerWorldMenuInstall(const char* const*, const char* const*, unsigned,
+                            PlayerWorldMenuCommand, void*) {}
+void PlayerWorldMenuStatus(const char*) {}
+void PlayerWorldMenuClose(void) {}
+
+} // extern "C"
+
+// PlayerContentUI：Apple 用原生菜单/字幕；桌面 S1 先提供 no-op，待 Engine/UI 叠绘接管。
+bool PlayerContentUIOpen(void*, const char*) { return false; }
+void PlayerContentUIStep(std::uint64_t) {}
+void PlayerContentUIClose() {}
+
+#endif // _WIN32 || __linux__

@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 2,
+  "name": "hud_s1",
+  "root": {
+    "id": "root",
+    "type": "Panel",
+    "properties": {
+      "background": "#00000000",
+      "blockInput": "false"
+    },
+    "children": [
+      {
+        "id": "statusBar",
+        "type": "Flex",
+        "properties": {
+          "layoutMode": "anchor",
+          "anchor": "left|top|right",
+          "height": "48",
+          "padding": "8,8,8,8",
+          "gap": "12",
+          "flexDirection": "row",
+          "alignItems": "center",
+          "background": "#202428CC"
+        },
+        "children": [
+          {
+            "id": "title",
+            "type": "Text",
+            "properties": {
+              "text": "状态：就绪 / Status Ready",
+              "fontSize": "18",
+              "color": "#FFFFFFFF",
+              "width": "360",
+              "height": "32"
+            }
+          },
+          {
+            "id": "hpBar",
+            "type": "ProgressBar",
+            "properties": {
+              "value": "0.75",
+              "min": "0",
+              "max": "1",
+              "width": "160",
+              "height": "12",
+              "background": "#333333FF",
+              "fill": "#3CC85AFF"
+            }
+          }
+        ]
+      },
+      {
+        "id": "actionBtn",
+        "type": "Button",
+        "properties": {
+          "layoutMode": "anchor",
+          "anchor": "hcenter|bottom",
+          "offset": "0,-48",
+          "width": "200",
+          "height": "48",
+          "text": "开始 / Start",
+          "fontSize": "18",
+          "background": "#3478DFFF",
+          "color": "#FFFFFFFF"
+        }
+      }
+    ]
+  }
+}

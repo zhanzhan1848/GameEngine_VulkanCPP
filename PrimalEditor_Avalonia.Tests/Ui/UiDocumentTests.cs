@@ -91,6 +91,22 @@ public sealed class UiDocumentTests
     }
 
     [Fact]
+    public void Document_AcceptsV2PanelFlexProgressBar()
+    {
+        var json = """
+            {"schemaVersion":2,"name":"hud","root":{"id":"root","type":"Panel","children":[
+              {"id":"row","type":"Flex","properties":{"flexDirection":"row","gap":"8"},
+               "children":[{"id":"hp","type":"ProgressBar","properties":{"value":"0.5"}}]}
+            ]}}
+            """;
+        var (doc, err) = UiDocument.Load(json);
+        Assert.Null(err);
+        Assert.Equal(2, doc!.SchemaVersion);
+        Assert.Empty(doc.Validate());
+        Assert.Equal("ProgressBar", doc.Root.Children[0].Children[0].Type);
+    }
+
+    [Fact]
     public void Document_RoundTrip_AndValidation()
     {
         var doc = Hud();
@@ -100,7 +116,7 @@ public sealed class UiDocumentTests
         Assert.Equal("health", loaded!.Root.Children[0].Id);
 
         var (future, futureErr) = UiDocument.Load(
-            doc.Serialize().Replace("\"schemaVersion\": 1", "\"schemaVersion\": 7"));
+            doc.Serialize().Replace($"\"schemaVersion\": {UiDocument.CurrentSchemaVersion}", "\"schemaVersion\": 7"));
         Assert.Null(future);
         Assert.Contains("不静默覆写", futureErr);
 
