@@ -250,16 +250,20 @@ jobs:
           $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
           $extra = @()
           if ($env:PRIMAL_CI_OFFLINE_DEPS) {
-            $agi = Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk'
-            $zl  = Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src'
-            if (Test-Path (Join-Path $agi 'build\native\include\d3d12.h')) { $extra += "-DPRIMAL_D3D12_AGILITY_SDK_DIR=$agi" }
-            if (Test-Path (Join-Path $zl 'CMakeLists.txt')) { $extra += "-DPRIMAL_ZLIB_SOURCE_DIR=$zl" }
+            $agi = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk') -replace '\\', '/'
+            $zl  = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src') -replace '\\', '/'
+            if (Test-Path (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk\build\native\include\d3d12.h')) { $extra += "-DPRIMAL_D3D12_AGILITY_SDK_DIR=$agi" }
+            if (Test-Path (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src\CMakeLists.txt')) { $extra += "-DPRIMAL_ZLIB_SOURCE_DIR=$zl" }
           }
-          if ($env:PRIMAL_CI_SDK_MODULES) { $extra += "-DCMAKE_MODULE_PATH=$env:PRIMAL_CI_SDK_MODULES" }
+          if ($env:PRIMAL_CI_SDK_MODULES) {
+            $sdkMod = $env:PRIMAL_CI_SDK_MODULES -replace '\\', '/'
+            $extra += "-DCMAKE_MODULE_PATH=$sdkMod"
+          }
+          $nagaPath = if ($env:PRIMAL_CI_NAGA) { $env:PRIMAL_CI_NAGA -replace '\\', '/' } else { '' }
           Write-Output "[configure] cmake extra args: $extra"
           $cmakeArgs = @('-S', '.', '-B', $build,
                          '-G', 'Visual Studio 17 2022', '-A', 'x64',
-                         '-DCMAKE_BUILD_TYPE=Release', "-DPRIMAL_NAGA=$env:PRIMAL_CI_NAGA",
+                         '-DCMAKE_BUILD_TYPE=Release', "-DPRIMAL_NAGA=$nagaPath",
                          '-DENABLE_D3D12=ON', '-DENABLE_VULKAN=ON', '-DPRIMAL_ISOLATED_OUTPUTS=ON',
                          # 显式 ON：build 目录跨 run 持久（clean:false），
                          # CMakeCache 里残留的 OFF 不会因旗标缺席而翻转。
