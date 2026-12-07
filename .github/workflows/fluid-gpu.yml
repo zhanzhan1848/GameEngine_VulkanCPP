@@ -12,6 +12,10 @@ on:
       - 'EngineTest/UnitTests/Fluid/**'
       - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'Engine/**'
+      # character-animation 等非流体专项：Engine 子树内的动画/蒙皮路径排除
+      # （negation 须排在 'Engine/**' 之后）。
+      - '!Engine/Animation/**'
+      - '!Engine/Graphics/Animation/**'
       - 'EngineTest/CMakeLists.txt'
       - 'CMakeLists.txt'
       - 'scripts/build_d3d12_shaders.py'

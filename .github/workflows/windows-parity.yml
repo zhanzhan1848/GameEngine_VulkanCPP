@@ -34,6 +34,28 @@ name: windows-parity
 on:
   push:
     branches: [dev, d3d12-windows-test-20261103, 'codex/windows-parity-gtx1060']
+    # character-animation / runtime-ui 等非渲染专项的 dev 推送不再空跑本
+    # 重量级工作流（自托管单机，并发会与其他 job 抢 _work/_temp 造成
+    # checkout EBUSY）。GitHub 语义：全部变更文件命中忽略集才跳过——
+    # 任何渲染文件（hlsl/cpp/metal）照常触发；CMakeLists 属共享 plumbing，
+    # 其渲染侧单改场景由 ci.yml windows job 的无条件全量 ctest 兜底。
+    paths-ignore:
+      - 'ContentTools/Skeletal*'
+      - 'ContentTools/GltfSkeletal.cpp'
+      - 'ContentTools/FbxSkeletal.cpp'
+      - 'ContentTools/tests/Skeletal*'
+      - 'ContentTools/tests/Test*Skeletal*'
+      - 'Engine/Animation/**'
+      - 'Engine/Graphics/Animation/**'
+      - 'EngineDLL/AnimationAPI.*'
+      - 'PrimalEditor_Avalonia/Components/AnimationPlayerComponent.cs'
+      - 'PrimalEditor_Avalonia/Components/MSAnimationPlayer.cs'
+      - 'Testing/CharacterAnimation/**'
+      - '.github/workflows/character-animation-s1.yml'
+      - 'Engine/CMakeLists.txt'
+      - 'EngineTest/UnitTests/CMakeLists.txt'
+      - 'ContentTools/CMakeLists.txt'
+      - 'ContentTools/tests/CMakeLists.txt'
   pull_request:
   workflow_dispatch:
 
