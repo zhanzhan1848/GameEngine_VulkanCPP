@@ -1082,7 +1082,8 @@ static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi) {
     auto* device = reinterpret_cast<rhi::RHIDeviceBase*>(device_handle);
     if (!device) return 0;
 
-    if (world_gi && device->GetPlatform() != rhi::RHIPlatform::Vulkan) return 0;
+    if (world_gi && device->GetPlatform() != rhi::RHIPlatform::Vulkan &&
+        device->GetPlatform() != rhi::RHIPlatform::Metal) return 0;
     auto* pipeline = new StandardRenderPipeline(world_gi);
     if (!pipeline->Initialize(device)) {
         PRIMAL_LOG_STREAM(Error, "Engine") << "[CreateStandardRenderPipeline] Initialize failed" << std::endl;
@@ -1743,7 +1744,8 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     view.SetIsEditorCamera(true);
 
     auto* device = p->GetDevice();
-    const bool vulkan = device && device->GetPlatform() == rhi::RHIPlatform::Vulkan;
+    const bool trackCompletion = device && (device->GetPlatform() == rhi::RHIPlatform::Vulkan ||
+                                            device->GetPlatform() == rhi::RHIPlatform::Metal);
     const u32 bufferIndex = static_cast<u32>(p->GetFrameCount() % 3);
     publish_editor_completion(device, bufferIndex);
     PlayerGraphCapture capture(p);
@@ -1767,10 +1769,10 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
         device->DestroyCommandBuffer(cmdHandle);
         return 0;
     }
-    // Vulkan DestroyCommandBuffer already waits internally. Check that same fence
-    // before publishing completion and before this offscreen host advances its GC.
-    bool completed = !vulkan || cmd->WaitForCompletion();
-    if (vulkan) g_editor_slot_completed[bufferIndex] = completed;
+    // Check fence completion before publishing slot reuse and before this
+    // offscreen host advances its GC.
+    bool completed = !trackCompletion || cmd->WaitForCompletion();
+    if (trackCompletion) g_editor_slot_completed[bufferIndex] = completed;
     device->DestroyCommandBuffer(cmdHandle);
     if (!completed) return 0;
 

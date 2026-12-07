@@ -113,12 +113,12 @@ static bool LegacySurfacePolicy() {
 }
 
 // Native Metal parity path; the frozen Vulkan/D3D12 policy remains unchanged.
-static bool MetalQualifiedSurface(RHIPlatform platform) {
+static bool MetalQualifiedSurface(RHIPlatform platform, bool worldLights = false) {
     static const bool enabled = [] {
         const char* value = std::getenv("PRIMAL_METAL_SC_QUALIFIED");
         return value && std::strcmp(value, "1") == 0;
     }();
-    return platform == RHIPlatform::Metal && enabled;
+    return platform == RHIPlatform::Metal && (enabled || worldLights);
 }
 
 bool SurfaceCachePass::HasOfflineSDFSource() const {
@@ -596,7 +596,8 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     // Initialize card generator (meshes registered later by the pipeline
     // when the scene snapshot rebuilds — real per-mesh AABBs, not test data).
     card_generator_.Initialize(device, atlas_size_, page_size_, config.surface_cache_max_cards,
-                               worldLights && device->GetPlatform() == RHIPlatform::Vulkan ? CardCaptureNear() : -1.f);
+                               worldLights && (device->GetPlatform() == RHIPlatform::Vulkan ||
+                                               device->GetPlatform() == RHIPlatform::Metal) ? CardCaptureNear() : -1.f);
     // [WRC 计划 Stream D2]（PRIMAL_SC_PAGE_TABLE=1）: 页表间接化分配——
     // 卡片分配记账页坐标 + LRU 挤页（D3）；默认 0 = 行为不变。
     if (const char* ptEnv = std::getenv("PRIMAL_SC_PAGE_TABLE"); ptEnv && ptEnv[0] == '1') {
@@ -647,7 +648,7 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     const bool ownerIsolation = !(ownerEnv && std::strcmp(ownerEnv, "0") == 0);
     if (!card_view_enabled_ && (ownerIsolation ||
         (((device_->GetPlatform() == RHIPlatform::Vulkan ||
-          device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy()) || MetalQualifiedSurface(device_->GetPlatform())))) {
+          device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy()) || MetalQualifiedSurface(device_->GetPlatform(), world_lights_)))) {
         card_view_enabled_ = true;
         PRIMAL_LOG_STREAM(Warn, "Render") << "[SurfaceCache] owner isolation requires card-view capture; overriding SC_CARDVIEW=0" << std::endl;
     }
@@ -822,7 +823,7 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     if (shadow_visibility_buffer_ == handles::INVALID_RESOURCE) return false;
     if (((device_->GetPlatform() == RHIPlatform::Vulkan ||
          device_->GetPlatform() == RHIPlatform::D3D12) &&
-        !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform())) && atlas_reset_cb_ == handles::INVALID_RESOURCE) {
+        !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform(), world_lights_)) && atlas_reset_cb_ == handles::INVALID_RESOURCE) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] surface reset CB unavailable" << std::endl;
         return false;
     }
@@ -833,7 +834,7 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     // Create pipelines and triple-buffered descriptor sets
     CreatePipelines();
     if (((device_->GetPlatform() == RHIPlatform::Vulkan ||
-         device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform()))) {
+         device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform(), world_lights_))) {
         bool resetReady = atlas_init_pipeline_ != handles::INVALID_PIPELINE &&
             atlas_init_layout_ != handles::INVALID_PIPELINE_LAYOUT;
         for (const auto set : atlas_init_set_) resetReady &= set != handles::INVALID_DESCRIPTOR_SET;
@@ -1154,7 +1155,7 @@ void SurfaceCachePass::CreateConstantBuffers() {
     CreateCBs(global_cb_, 512);    // GlobalShaderData (padded)
     CreateCBs(params_cb_, 512);    // SurfaceCacheParams (padded)
     if (device_->GetPlatform() == RHIPlatform::Vulkan ||
-        device_->GetPlatform() == RHIPlatform::D3D12 || MetalQualifiedSurface(device_->GetPlatform())) {
+        device_->GetPlatform() == RHIPlatform::D3D12 || MetalQualifiedSurface(device_->GetPlatform(), world_lights_)) {
         BufferDesc reset{};
         reset.size = 512;
         reset.type = BufferType::Constant;
@@ -1636,7 +1637,7 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         }
         light_eval_set_layout_ = device_->CreateDescriptorSetLayout({static_cast<u32>(layoutBindings.size()), layoutBindings.data()});
     } else {
-        DescriptorSetLayoutBinding bindings[] = {
+        std::vector<DescriptorSetLayoutBinding> bindings = {
             {0, DescriptorType::StorageImage, 1, ShaderStage::Compute, nullptr},   // albedo_atlas  [[texture(0)]]
             {1, DescriptorType::StorageImage, 1, ShaderStage::Compute, nullptr},   // normal_atlas  [[texture(1)]]
             {2, DescriptorType::StorageImage, 1, ShaderStage::Compute, nullptr},   // emissive_atlas [[texture(2)]]
@@ -1656,16 +1657,32 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
             {8, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},  // GI 根治 Phase 3.2: ddgi openSky [[buffer(8)]] (天空分类)
             {7, DescriptorType::StorageImage, 1, ShaderStage::Compute, nullptr},   // [E0-B] nodirect 副本输出 [[texture(7)]]
         };
-        DescriptorSetLayoutBinding* bm = bindings;
-        bm[5].readonly = true;
-        bm[8].readonly = true;  // ddgi irradiance
-        bm[13].readonly = true; // ddgi depth
-        bm[14].readonly = true; // GI 根治 Phase 3.2: ddgi openSky
-        // 修复：15 个条目（含 openSky buffer(8)）但 count 传 14——最后一个
-        // 条目从未进布局，Metal LightEval 编码期断言
-        // "missing Buffer binding at index 8 for ddgi_opensky_buffer"。
-        // [E0-B] +1：nodirect 副本输出 [[texture(7)]]（纹理命名空间 7 空闲）。
-        DescriptorSetLayoutDesc layoutDesc{16, bindings};
+        bindings[5].readonly = true;
+        bindings[8].readonly = true;  // ddgi irradiance
+        bindings[13].readonly = true; // ddgi depth
+        bindings[14].readonly = true; // GI 根治 Phase 3.2: ddgi openSky
+        if (world_lights_) {
+            for (u32 b : {9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u}) {
+                DescriptorSetLayoutBinding item{b, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
+                item.readonly = true;
+                bindings.push_back(item);
+            }
+            bindings.push_back({19, DescriptorType::UniformBuffer, 1, ShaderStage::Compute, nullptr}); // metalMeta [[buffer(19)]]
+            bindings.push_back({8, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});   // diffuseSky [[texture(8)]]
+            bindings.push_back({0, DescriptorType::Sampler, 1, ShaderStage::Compute, nullptr});        // skySampler [[sampler(0)]]
+        }
+        if (shadow_atlas_) {
+            for (u32 b : {17u, 18u}) {
+                DescriptorSetLayoutBinding item{b, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
+                item.readonly = true;
+                bindings.push_back(item);
+            }
+            bindings.push_back({9u, DescriptorType::SampledDepthImage, 1, ShaderStage::Compute, nullptr});
+            for (u32 t = 10u; t <= 13u; ++t) {
+                bindings.push_back({t, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});
+            }
+        }
+        DescriptorSetLayoutDesc layoutDesc{static_cast<u32>(bindings.size()), bindings.data()};
         light_eval_set_layout_ = device_->CreateDescriptorSetLayout(layoutDesc);
     }
 
@@ -2073,9 +2090,16 @@ void SurfaceCachePass::CreatePipelines() {
     if (const char* e = std::getenv("PRIMAL_SC_GATHER_RADIUS")) {
         if (std::atoi(e) >= 2) lightEvalName = "SurfaceCacheLightEval_r2";
     }
-    if (world_lights_) lightEvalName = shadow_atlas_ ? "SurfaceCacheLightEval_world_atlas" : "SurfaceCacheLightEval_world";
-    auto lightEvalShader    = CompileComputeShader(lightEvalName,
-        isVk ? "surface_cache_light_eval" : "surfaceCacheLightEval");
+    const char* lightEvalEntry = isVk ? "surface_cache_light_eval" : "surfaceCacheLightEval";
+    if (world_lights_) {
+        if (isVk) {
+            lightEvalName = shadow_atlas_ ? "SurfaceCacheLightEval_world_atlas" : "SurfaceCacheLightEval_world";
+        } else {
+            lightEvalName = "SurfaceCacheLightEval_world";
+            lightEvalEntry = shadow_atlas_ ? "surfaceCacheLightEval_world_atlas" : "surfaceCacheLightEval_world";
+        }
+    }
+    auto lightEvalShader    = CompileComputeShader(lightEvalName, lightEvalEntry);
     auto indirectTraceShader  = CompileComputeShader(geometry_first_requested_ ? "SurfaceCacheIndirectTrace_geometry" : "SurfaceCacheIndirectTrace",
         isVk ? "surface_cache_indirect_trace" : "surfaceCacheIndirectTrace");
     auto indirectResolveShader = CompileComputeShader(boundary_consumer_requested_ ? "SurfaceCacheIndirectResolve_consumer" : geometry_first_requested_ ? "SurfaceCacheIndirectResolve_geometry" : "SurfaceCacheIndirectResolve",
@@ -2086,7 +2110,7 @@ void SurfaceCachePass::CreatePipelines() {
     {
         atlasInitShader = CompileComputeShader("SurfaceCacheAtlasInit",
             isVk ? "surface_cache_atlas_init" :
-                MetalQualifiedSurface(device_->GetPlatform()) ? "surfaceCacheAtlasReset" : "surfaceCacheAtlasInit");
+                MetalQualifiedSurface(device_->GetPlatform(), world_lights_) ? "surfaceCacheAtlasReset" : "surfaceCacheAtlasInit");
     }
     // Vulkan-only: GBuffer-gather capture (real rendered surfaces → card atlas)
     ShaderHandle captureGatherShader = handles::INVALID_SHADER;
@@ -2586,7 +2610,7 @@ void SurfaceCachePass::AddCardCapturePasses(
     if (total == 0) return;
 
     const bool qualified = ((device_->GetPlatform() == RHIPlatform::Vulkan ||
-                            device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform()));
+                            device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform(), world_lights_));
     // Owner-only card rasterization is view independent. A geometry or material change
     // publishes a new scene epoch; an atlas reallocation clears the per-card receipt.
     const bool reuseMaterial = immutableSceneEpoch && qualified && !source_writer_audit_requested_ && !geometry_audit_requested_;
@@ -2953,7 +2977,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
     output.lighting_atlas = lightingHandle;
     output.lighting_nodirect_atlas = nodirectHandle;
     const bool qualifiedSurface = ((device_->GetPlatform() == RHIPlatform::Vulkan ||
-                                   device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform()));
+                                   device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform(), world_lights_));
     const auto materialDependency = qualifiedSurface
         ? graph.ImportResource("SC_SurfaceValidity", albedo_atlas_) : RGResourceHandle{};
 
@@ -2998,7 +3022,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
 
             const u32 frameIdx = DDGISlotsForFrame(current_frame_index).writeIndex;
             if (((device_->GetPlatform() == RHIPlatform::Vulkan ||
-                 device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform())))
+                 device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform(), world_lights_)))
                 ResetSurfaceAtlas(cmd, frameIdx);
 
             // Guard: pipeline must be valid
@@ -3421,7 +3445,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             //     alpha=1 albedo to process even before Capture covers texels.
             // ================================================================
             if (atlas_init_pipeline_ != handles::INVALID_PIPELINE &&
-                !MetalQualifiedSurface(device_->GetPlatform()) &&
+                !MetalQualifiedSurface(device_->GetPlatform(), world_lights_) &&
                 ((device_->GetPlatform() != RHIPlatform::Vulkan &&
                   device_->GetPlatform() != RHIPlatform::D3D12) ||
                  LegacySurfacePolicy()) &&
@@ -4437,8 +4461,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 // result 本体（含 prev 直射库）稳定，nodirect = result −
                 // direct·ρ/π 同样稳定。
                 const ResourceHandle prevLightingAtlas = lighting_atlas_[feedbackIdx];
-                // Vulkan 17 项 / Metal 15 项（[E0-B] nodirect 输出各 +1）。
-                DescriptorData evalParams[35];
+                // Vulkan 17 项 / Metal 16 项 + world_lights/shadow_atlas 附加项。
+                DescriptorData evalParams[40];
                 u32 evalParamCount = 0;
                 // [WRC 计划 Stream D2]: 页表缓冲（页表模式用真表；关闭时绑
                 // stand-in，flag=0 shader 不读）。
@@ -4556,25 +4580,44 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 const u32 evalSlot = world_lights_ ? frame_data.world_lights.slot : frameIdx;
                 if (world_lights_) {
                     const auto& frame = frame_data.world_lights;
-                    evalParams[evalParamCount++] = {33,DescriptorType::StorageBuffer,frame.candidates,1,frame.candidate_bytes};
-                    evalParams[evalParamCount++] = {31,DescriptorType::StorageBuffer,frame.surface_table,1,frame.surface_table_bytes};
-                    evalParams[evalParamCount++] = {32,DescriptorType::StorageBuffer,frame.surface_geometry,1,frame.surface_geometry_bytes};
-                    evalParams[evalParamCount++] = {29, DescriptorType::SampledImage, frame.diffuse_sky};
-                    evalParams[evalParamCount++] = {30, DescriptorType::Sampler, static_cast<ResourceHandle>(frame.sky_sampler)};
-                    evalParams[evalParamCount++] = {17, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes};
-                    for (u32 i = 0; i < 4; ++i)
-                        evalParams[evalParamCount++] = {18 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
-                    if (shadow_atlas_) {
-                        const bool cache=sun_visibility_cache_!=handles::INVALID_RESOURCE;
-                        evalParams[evalParamCount++]={34,DescriptorType::StorageBuffer,cache?sun_visibility_cache_:frame.table,1,
-                            cache ? u64(atlas_size_)*atlas_size_*16 : 16u};
-                        if(cache) cmd->MemoryBarrier(PipelineStage::ComputeShader,PipelineStage::ComputeShader,
-                            AccessFlag::ShaderWrite,AccessFlag::ShaderRead|AccessFlag::ShaderWrite);
-                        evalParams[evalParamCount++] = {22, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes};
-                        evalParams[evalParamCount++] = {23, DescriptorType::SampledImage, frame.shadow_atlas};
-                        evalParams[evalParamCount++] = {24, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes};
-                        for (u32 c=0; c<4; ++c)
-                            evalParams[evalParamCount++] = {25+c, DescriptorType::SampledImage, frame.sun_depth[c]};
+                    if (isVk) {
+                        evalParams[evalParamCount++] = {33,DescriptorType::StorageBuffer,frame.candidates,1,frame.candidate_bytes};
+                        evalParams[evalParamCount++] = {31,DescriptorType::StorageBuffer,frame.surface_table,1,frame.surface_table_bytes};
+                        evalParams[evalParamCount++] = {32,DescriptorType::StorageBuffer,frame.surface_geometry,1,frame.surface_geometry_bytes};
+                        evalParams[evalParamCount++] = {29, DescriptorType::SampledImage, frame.diffuse_sky};
+                        evalParams[evalParamCount++] = {30, DescriptorType::Sampler, static_cast<ResourceHandle>(frame.sky_sampler)};
+                        evalParams[evalParamCount++] = {17, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes};
+                        for (u32 i = 0; i < 4; ++i)
+                            evalParams[evalParamCount++] = {18 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
+                        if (shadow_atlas_) {
+                            const bool cache=sun_visibility_cache_!=handles::INVALID_RESOURCE;
+                            evalParams[evalParamCount++]={34,DescriptorType::StorageBuffer,cache?sun_visibility_cache_:frame.table,1,
+                                cache ? u64(atlas_size_)*atlas_size_*16 : 16u};
+                            if(cache) cmd->MemoryBarrier(PipelineStage::ComputeShader,PipelineStage::ComputeShader,
+                                AccessFlag::ShaderWrite,AccessFlag::ShaderRead|AccessFlag::ShaderWrite);
+                            evalParams[evalParamCount++] = {22, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes};
+                            evalParams[evalParamCount++] = {23, DescriptorType::SampledImage, frame.shadow_atlas};
+                            evalParams[evalParamCount++] = {24, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes};
+                            for (u32 c=0; c<4; ++c)
+                                evalParams[evalParamCount++] = {25+c, DescriptorType::SampledImage, frame.sun_depth[c]};
+                        }
+                    } else {
+                        evalParams[evalParamCount++] = {9, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes};
+                        for (u32 i = 0; i < 4; ++i)
+                            evalParams[evalParamCount++] = {10 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
+                        evalParams[evalParamCount++] = {14, DescriptorType::StorageBuffer, frame.surface_table, 1, frame.surface_table_bytes};
+                        evalParams[evalParamCount++] = {15, DescriptorType::StorageBuffer, frame.surface_geometry, 1, frame.surface_geometry_bytes};
+                        evalParams[evalParamCount++] = {16, DescriptorType::StorageBuffer, frame.candidates, 1, frame.candidate_bytes};
+                        evalParams[evalParamCount++] = {19, DescriptorType::UniformBuffer, frame.metal_meta, 1, sizeof(WorldLightMetalMeta)};
+                        evalParams[evalParamCount++] = {8, DescriptorType::SampledImage, frame.diffuse_sky};
+                        evalParams[evalParamCount++] = {0, DescriptorType::Sampler, static_cast<ResourceHandle>(frame.sky_sampler)};
+                        if (shadow_atlas_) {
+                            evalParams[evalParamCount++] = {17, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes};
+                            evalParams[evalParamCount++] = {18, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes};
+                            evalParams[evalParamCount++] = {9, DescriptorType::SampledDepthImage, frame.shadow_atlas};
+                            for (u32 c = 0; c < 4; ++c)
+                                evalParams[evalParamCount++] = {10 + c, DescriptorType::SampledImage, frame.sun_depth[c]};
+                        }
                     }
                 }
                 UpdateDescriptorSet(device_, light_eval_set_[evalSlot], evalParams, evalParamCount);

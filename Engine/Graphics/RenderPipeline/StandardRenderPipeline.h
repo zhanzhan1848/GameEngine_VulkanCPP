@@ -672,6 +672,7 @@ private:
         u64 surface_epoch{~u64(0)}, surface_capacity{};
         rhi::ResourceHandle table{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle sun_info{rhi::handles::INVALID_RESOURCE};
+        rhi::ResourceHandle metal_meta{rhi::handles::INVALID_RESOURCE};
         u64 sun_capacity{}, sun_generation{};
         u64 capacity{}, completion{};
         bool external = false;

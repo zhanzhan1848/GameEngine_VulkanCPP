@@ -78,7 +78,9 @@ static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set, const Des
             bufferInfos[i].offset = 0;
             bufferInfos[i].range = params[i].range;
             writes[i].bufferInfo = &bufferInfos[i];
-        } else if (params[i].type == DescriptorType::SampledImage || params[i].type == DescriptorType::StorageImage) {
+        } else if (params[i].type == DescriptorType::SampledImage ||
+                   params[i].type == DescriptorType::SampledDepthImage ||
+                   params[i].type == DescriptorType::StorageImage) {
             imageInfos[i].imageView = params[i].resource;
             imageInfos[i].imageLayout = ResourceState::ShaderResource;
             writes[i].imageInfo = &imageInfos[i];
@@ -135,27 +137,49 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
         {19, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel, nullptr},  // 探针参数
     };
     std::vector<DescriptorSetLayoutBinding> layoutBindings(std::begin(bindings), std::end(bindings));
+    const bool isMetalWorld = device->GetPlatform() == RHIPlatform::Metal;
     if (world_lights_) {
-        layoutBindings.push_back({35, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
-        layoutBindings.push_back({36, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
-        layoutBindings.push_back({33, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
-        layoutBindings.push_back({34, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
-        for (u32 binding = 20; binding < 25; ++binding) {
-            DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr};
-            item.readonly = true;
-            layoutBindings.push_back(item);
+        if (isMetalWorld) {
+            // Metal has separate buffer (max 31) and texture (max 128) namespaces:
+            // buffers 2..9 = worldLights, geometry[0..3], hitSurfaces, hitGeometry, worldGrid;
+            // buffer 12 = metalMeta; texture 18 = displaySky.
+            for (u32 binding = 2; binding <= 9; ++binding) {
+                DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr};
+                item.readonly = true;
+                layoutBindings.push_back(item);
+            }
+            layoutBindings.push_back({12, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel, nullptr});
+            layoutBindings.push_back({18, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
+        } else {
+            layoutBindings.push_back({35, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
+            layoutBindings.push_back({36, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+            layoutBindings.push_back({33, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+            layoutBindings.push_back({34, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+            for (u32 binding = 20; binding < 25; ++binding) {
+                DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr};
+                item.readonly = true;
+                layoutBindings.push_back(item);
+            }
         }
     }
     if (shadow_atlas_) {
-        if (screen_sun_cache_)
-            layoutBindings.push_back({37, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
-        if (screen_sun_audit_)
-            layoutBindings.push_back({38, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
-        layoutBindings.push_back({25, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
-        layoutBindings.push_back({26, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
-        layoutBindings.push_back({27, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
-        for (u32 b=28; b<32; ++b)
-            layoutBindings.push_back({b, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
+        if (isMetalWorld) {
+            layoutBindings.push_back({10, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+            layoutBindings.push_back({11, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+            layoutBindings.push_back({19, DescriptorType::SampledDepthImage, 1, ShaderStage::Pixel, nullptr});
+            for (u32 b = 20; b < 24; ++b)
+                layoutBindings.push_back({b, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
+        } else {
+            if (screen_sun_cache_)
+                layoutBindings.push_back({37, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+            if (screen_sun_audit_)
+                layoutBindings.push_back({38, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+            layoutBindings.push_back({25, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+            layoutBindings.push_back({26, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
+            layoutBindings.push_back({27, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+            for (u32 b=28; b<32; ++b)
+                layoutBindings.push_back({b, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
+        }
     }
     set_layout_ = device->CreateDescriptorSetLayout({static_cast<u32>(layoutBindings.size()), layoutBindings.data()});
     layout_ = device->CreatePipelineLayout({1, &set_layout_});
@@ -789,7 +813,8 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                     // 一轮拆分。仅诊断组 env 门控，canonical 组不受影响。
                     if (const char* debug = std::getenv("PRIMAL_LIGHTING_DEBUG");
                         debug && (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
-                                  device_->GetPlatform() == rhi::RHIPlatform::D3D12)) {
+                                  device_->GetPlatform() == rhi::RHIPlatform::D3D12 ||
+                                  device_->GetPlatform() == rhi::RHIPlatform::Metal)) {
                         if (std::strcmp(debug, "normal") == 0) sd->shadowParams.z = 1.0f;
                         if (std::strcmp(debug, "ndotl") == 0) sd->shadowParams.z = 2.0f;
                         if (std::strcmp(debug, "shadow") == 0) sd->shadowParams.z = 3.0f;
@@ -913,31 +938,59 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
             UpdateDesc(device_, descriptor_sets_[cbIdx], params, 20);
             if (world_lights_) {
                 const auto& frame = inputs.world_lights;
-                DescData world[9]{{20, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes}};
-                for (u32 i = 0; i < 4; ++i)
-                    world[1 + i] = {21 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
-                world[5] = {33,DescriptorType::StorageBuffer,frame.surface_table,1,frame.surface_table_bytes};
-                world[6] = {34,DescriptorType::StorageBuffer,frame.surface_geometry,1,frame.surface_geometry_bytes};
-                world[7] = {35,DescriptorType::SampledImage,validOrFallback(frame.display_sky,iblCubeFallback)};
-                world[8] = {36,DescriptorType::StorageBuffer,frame.candidates,1,frame.candidate_bytes};
-                UpdateDesc(device_, descriptor_sets_[cbIdx], world, 9);
-                if (shadow_atlas_) {
-                    DescData atlas[7]{{25, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes},
-                                     {26, DescriptorType::SampledImage, frame.shadow_atlas},
-                                     {27, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes}};
-                    for (u32 c=0; c<4; ++c) atlas[3+c] = {28+c, DescriptorType::SampledImage, frame.sun_depth[c]};
-                    UpdateDesc(device_, descriptor_sets_[cbIdx], atlas, 7);
-                    if (screen_sun_cache_) {
-                        const DescData cache{37, DescriptorType::StorageBuffer,
-                            screen.generation ? screen.buffer : frame.table, 1,
-                            screen.generation ? u64(render_width_) * render_height_ * 8 : 8};
-                        UpdateDesc(device_, descriptor_sets_[cbIdx], &cache, 1);
+                if (device_->GetPlatform() == RHIPlatform::Metal) {
+                    DescData world[10]{
+                        {2, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes},
+                        {3, DescriptorType::StorageBuffer, frame.geometry[0], 1, frame.geometry_bytes[0]},
+                        {4, DescriptorType::StorageBuffer, frame.geometry[1], 1, frame.geometry_bytes[1]},
+                        {5, DescriptorType::StorageBuffer, frame.geometry[2], 1, frame.geometry_bytes[2]},
+                        {6, DescriptorType::StorageBuffer, frame.geometry[3], 1, frame.geometry_bytes[3]},
+                        {7, DescriptorType::StorageBuffer, frame.surface_table, 1, frame.surface_table_bytes},
+                        {8, DescriptorType::StorageBuffer, frame.surface_geometry, 1, frame.surface_geometry_bytes},
+                        {9, DescriptorType::StorageBuffer, frame.candidates, 1, frame.candidate_bytes},
+                        {12, DescriptorType::UniformBuffer, frame.metal_meta, 1, sizeof(WorldLightMetalMeta)},
+                        {18, DescriptorType::SampledImage, validOrFallback(frame.display_sky, iblCubeFallback)},
+                    };
+                    UpdateDesc(device_, descriptor_sets_[cbIdx], world, 10);
+                    if (shadow_atlas_) {
+                        DescData atlas[7]{
+                            {10, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes},
+                            {11, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes},
+                            {19, DescriptorType::SampledDepthImage, frame.shadow_atlas},
+                            {20, DescriptorType::SampledImage, frame.sun_depth[0]},
+                            {21, DescriptorType::SampledImage, frame.sun_depth[1]},
+                            {22, DescriptorType::SampledImage, frame.sun_depth[2]},
+                            {23, DescriptorType::SampledImage, frame.sun_depth[3]},
+                        };
+                        UpdateDesc(device_, descriptor_sets_[cbIdx], atlas, 7);
                     }
-                    if (screen_sun_audit_) {
-                        const bool active = auditBuffer && *auditBuffer != handles::INVALID_RESOURCE;
-                        const DescData audit{38, DescriptorType::StorageBuffer, active ? *auditBuffer : frame.table, 1,
-                            active ? screenAuditHeaderBytes + u64(render_width_) * render_height_ * 4 : 4};
-                        UpdateDesc(device_, descriptor_sets_[cbIdx], &audit, 1);
+                } else {
+                    DescData world[9]{{20, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes}};
+                    for (u32 i = 0; i < 4; ++i)
+                        world[1 + i] = {21 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
+                    world[5] = {33,DescriptorType::StorageBuffer,frame.surface_table,1,frame.surface_table_bytes};
+                    world[6] = {34,DescriptorType::StorageBuffer,frame.surface_geometry,1,frame.surface_geometry_bytes};
+                    world[7] = {35,DescriptorType::SampledImage,validOrFallback(frame.display_sky,iblCubeFallback)};
+                    world[8] = {36,DescriptorType::StorageBuffer,frame.candidates,1,frame.candidate_bytes};
+                    UpdateDesc(device_, descriptor_sets_[cbIdx], world, 9);
+                    if (shadow_atlas_) {
+                        DescData atlas[7]{{25, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes},
+                                         {26, DescriptorType::SampledImage, frame.shadow_atlas},
+                                         {27, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes}};
+                        for (u32 c=0; c<4; ++c) atlas[3+c] = {28+c, DescriptorType::SampledImage, frame.sun_depth[c]};
+                        UpdateDesc(device_, descriptor_sets_[cbIdx], atlas, 7);
+                        if (screen_sun_cache_) {
+                            const DescData cache{37, DescriptorType::StorageBuffer,
+                                screen.generation ? screen.buffer : frame.table, 1,
+                                screen.generation ? u64(render_width_) * render_height_ * 8 : 8};
+                            UpdateDesc(device_, descriptor_sets_[cbIdx], &cache, 1);
+                        }
+                        if (screen_sun_audit_) {
+                            const bool active = auditBuffer && *auditBuffer != handles::INVALID_RESOURCE;
+                            const DescData audit{38, DescriptorType::StorageBuffer, active ? *auditBuffer : frame.table, 1,
+                                active ? screenAuditHeaderBytes + u64(render_width_) * render_height_ * 4 : 4};
+                            UpdateDesc(device_, descriptor_sets_[cbIdx], &audit, 1);
+                        }
                     }
                 }
                 if (lumencompare::enabled && lumencompare::Selected("Deferred.WorldLights"))

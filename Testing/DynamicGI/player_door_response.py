@@ -40,7 +40,7 @@ def read_events(log):
     return events
 
 
-def capture(player, root, output):
+def capture(player, root, output, backend='vulkan'):
     output.mkdir(parents=True)
     world = root/'offscreen-world'
     save(output/'package-sha256.json', {path.relative_to(world).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -48,19 +48,25 @@ def capture(player, root, output):
     env = capture_environment(output, 256, 64, ','.join(map(str, range(1, END+1))),
                               'DeferredLighting,FusionIndirect', [r+'@956,536,8,8' for r in (DIRECT, INDIRECT)])
     with (output/'player.log').open('w') as log:
-        subprocess.run([player, '--world', world/'project.primalworld', '--backend', 'vulkan',
+        subprocess.run([player, '--world', world/'project.primalworld', '--backend', backend,
                         '--world-gi', '--offscreen', '--debug', '--width', '1920', '--height', '1080',
                         '--dryrun', str(END), '--clock-trace', output/'clock.csv'],
                        env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=360)
 
 
-def analyze(output):
+def analyze(output, backend='vulkan'):
     log = (output/'player.log').read_text(errors='replace')
-    if ('Initialized with validation layers enabled.' not in log or '[Vulkan validation] ERROR:' in log
-            or 'Validation Error' in log or '[player] active RHI backend=vulkan' not in log
-            or '[WorldBounceReference] grid=30x17 cosine_samples=256 ' not in log
-            or f'[player] dryrun complete: {END} frames' not in log):
-        raise ValueError(f'Missing Vulkan execution evidence or validation failed in {output}')
+    if backend == 'vulkan':
+        if ('Initialized with validation layers enabled.' not in log or '[Vulkan validation] ERROR:' in log
+                or 'Validation Error' in log or '[player] active RHI backend=vulkan' not in log
+                or '[WorldBounceReference] grid=30x17 cosine_samples=256 ' not in log
+                or f'[player] dryrun complete: {END} frames' not in log):
+            raise ValueError(f'Missing Vulkan execution evidence or validation failed in {output}')
+    else:
+        if ('[player] active RHI backend=metal' not in log
+                or '[WorldBounceReference] grid=30x17 cosine_samples=256 ' not in log
+                or f'[player] dryrun complete: {END} frames' not in log):
+            raise ValueError(f'Missing Metal execution evidence in {output}')
     events = read_events(log)
     with (output/'clock.csv').open(newline='') as clock:
         ticks = list(csv.DictReader(clock))
@@ -131,6 +137,7 @@ if __name__ == '__main__':
     p.add_argument('--exporter', type=Path)
     p.add_argument('--player', type=Path)
     p.add_argument('--run-name', default='native-door')
+    p.add_argument('--backend', choices=('vulkan', 'metal'), default='vulkan')
     args = p.parse_args()
     if not args.exporter and not args.player:
         p.error('provide --exporter and/or --player')
@@ -139,5 +146,5 @@ if __name__ == '__main__':
         prepare(args.exporter.resolve(), root, DOOR_SCRIPT)
     if args.player:
         output = root/args.run_name
-        capture(args.player.resolve(), root, output)
-        print(json.dumps(analyze(output), indent=2))
+        capture(args.player.resolve(), root, output, args.backend)
+        print(json.dumps(analyze(output, args.backend), indent=2))

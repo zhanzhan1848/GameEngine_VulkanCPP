@@ -4970,3 +4970,16 @@ add_executable(UnitHierarchyPhysics ${CMAKE_SOURCE_DIR}/Testing/RuntimeClockS1/T
 target_include_directories(UnitHierarchyPhysics PRIVATE ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(UnitHierarchyPhysics PRIVATE Engine)
 add_test(NAME UnitHierarchyPhysics COMMAND UnitHierarchyPhysics)
+
+if(APPLE AND NOT IOS)
+    add_executable(TestMetalAnalyticLightVisibility RHI/Core/TestMetalAnalyticLightVisibility.cpp)
+    target_include_directories(TestMetalAnalyticLightVisibility PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(TestMetalAnalyticLightVisibility PRIVATE Engine)
+    target_compile_definitions(TestMetalAnalyticLightVisibility PRIVATE
+        METAL_ANALYTIC_LIGHT_TEST_MSL="${CMAKE_SOURCE_DIR}/EngineTest/shaders/Metal/AnalyticLightVisibility.metal"
+        METAL_SHADER_ROOT="${CMAKE_SOURCE_DIR}/Engine/Graphics/Metal/shaders")
+    set_target_properties(TestMetalAnalyticLightVisibility PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+    add_test(NAME TestMetalAnalyticLightVisibility COMMAND TestMetalAnalyticLightVisibility)
+endif()

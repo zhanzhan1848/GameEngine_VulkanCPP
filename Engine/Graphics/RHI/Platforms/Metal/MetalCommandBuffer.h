@@ -72,6 +72,7 @@ public:
 
     void EndRenderPass() override;
     void SetViewport(const ViewportDesc& viewport) override;
+    void ClearDepthAttachmentRect(u32 x, u32 y, u32 width, u32 height) override;
     void SetScissor(const Rect& scissor) override;
     void BindGraphicsPipeline(PipelineHandle pipeline) override;
     void BindVertexBuffers(u32 firstSlot, u32 slotCount, const ResourceHandle* buffers, const u64* offsets) override;
@@ -162,6 +163,7 @@ private:
     // Draw 会被跳过——否则 Metal 校验层断言 "renderPipelineState must be
     // set" 终止进程，2026-11-27 真机 GPU 捕获实测）。
     bool renderPSOBound_{false};
+    PipelineHandle currentGraphicsPipeline_{handles::INVALID_PIPELINE};
     NS::UInteger currentIndexBufferOffset_{0};
 
     // TEMP DIAG (2026-11-27 shadow layer-④): last-bound vertex-slot-0 buffer —

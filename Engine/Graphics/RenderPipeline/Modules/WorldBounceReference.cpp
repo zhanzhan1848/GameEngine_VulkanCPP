@@ -41,16 +41,51 @@ bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader
     shader_ = shader;
     reconstruct_shader_ = reconstructShader;
     samples_ = samples;
-    const char* reuse = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REUSE");
+    const char* reuse = std::getenv("PRIMAL_WORLD_BOUNCE_REUSE");
+    if (!reuse) reuse = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REUSE");
     reuse_ = samples != 2048 && reuse && std::strcmp(reuse,"1") == 0;
     fine_field_ = reuse_ && spacing > 16;
     Invalidate();
-    DescriptorSetLayoutBinding bindings[std::size(types)]{};
-    for (u32 i=0; i<std::size(types); ++i) {
-        bindings[i] = {i,types[i],1,ShaderStage::Compute,nullptr};
-        bindings[i].readonly = types[i] == DescriptorType::StorageBuffer && (i < 18 || i >= 20);
+    const bool isMetal = device.GetPlatform() == RHIPlatform::Metal;
+    if (isMetal) {
+        DescriptorSetLayoutBinding bindings[] = {
+            {0, DescriptorType::SampledDepthImage, 1, ShaderStage::Compute, nullptr},
+            {1, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr},
+            {2, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr},
+            {3, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr},
+            {4, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr},
+            {5, DescriptorType::StorageImage, 1, ShaderStage::Compute, nullptr},
+            {6, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr},
+            {0, DescriptorType::Sampler, 1, ShaderStage::Compute, nullptr},
+            {0, DescriptorType::UniformBuffer, 1, ShaderStage::Compute, nullptr},
+            {1, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {2, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {3, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {4, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {5, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {6, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {7, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {8, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {9, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {10, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {11, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {12, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {13, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
+            {14, DescriptorType::UniformBuffer, 1, ShaderStage::Compute, nullptr},
+        };
+        for (auto& b : bindings) {
+            if (b.descriptorType == DescriptorType::StorageBuffer && b.binding != 10 && b.binding != 11)
+                b.readonly = true;
+        }
+        set_layout_ = device.CreateDescriptorSetLayout({u32(std::size(bindings)), bindings});
+    } else {
+        DescriptorSetLayoutBinding bindings[std::size(types)]{};
+        for (u32 i=0; i<std::size(types); ++i) {
+            bindings[i] = {i,types[i],1,ShaderStage::Compute,nullptr};
+            bindings[i].readonly = types[i] == DescriptorType::StorageBuffer && (i < 18 || i >= 20);
+        }
+        set_layout_ = device.CreateDescriptorSetLayout({u32(std::size(types)),bindings});
     }
-    set_layout_ = device.CreateDescriptorSetLayout({u32(std::size(types)),bindings});
     if (set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) layout_ = device.CreatePipelineLayout({1,&set_layout_});
     if (layout_ != handles::INVALID_PIPELINE_LAYOUT) {
         ComputePipelineDesc desc{};
@@ -191,33 +226,65 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
     skyImage.imageLayout = ResourceState::ShaderResource;
     skySampler.sampler = lights.sky_sampler;
     DescriptorBufferInfo bi[std::size(buffers)]{};
-    WriteDescriptorSet writes[std::size(types)]{};
-    for (u32 i=0; i<std::size(writes); ++i) {
-        writes[i].dstSet = slot.set; writes[i].dstBinding = i; writes[i].descriptorCount = 1;
-        writes[i].descriptorType = types[i];
-        if (i < std::size(images)) {
-            ii[i].imageView = images[i];
-            ii[i].imageLayout = types[i] == DescriptorType::StorageImage ? ResourceState::UnorderedAccess : ResourceState::ShaderResource;
-            writes[i].imageInfo = &ii[i];
-        } else if (i == 20) {
-            writes[i].bufferInfo = &candidates;
-        } else if (i == 21) {
-            writes[i].bufferInfo = &sun;
-        } else if (i == 19) {
-            writes[i].bufferInfo = &work;
-        } else if (i == 18) {
-            writes[i].bufferInfo = &history;
-        } else if (i >= 16) {
-            writes[i].bufferInfo = &surface[i-16];
-        } else if (i >= std::size(images) + std::size(buffers)) {
-            writes[i].imageInfo = i == 14 ? &skyImage : &skySampler;
-        } else {
-            const auto b = i-std::size(images);
-            bi[b] = {buffers[b],0,sizes[b]};
-            writes[i].bufferInfo = &bi[b];
-        }
+    for (u32 b = 0; b < std::size(buffers); ++b) bi[b] = {buffers[b], 0, sizes[b]};
+    for (u32 i = 0; i < std::size(images); ++i) {
+        ii[i].imageView = images[i];
+        ii[i].imageLayout = (i == 5) ? ResourceState::UnorderedAccess : ResourceState::ShaderResource;
     }
-    device_->UpdateDescriptorSets(u32(std::size(writes)),writes);
+    if (device_->GetPlatform() == RHIPlatform::Metal) {
+        DescriptorBufferInfo metaInfo{lights.metal_meta, 0, sizeof(WorldLightMetalMeta)};
+        WriteDescriptorSet mwrites[23]{};
+        auto setImg = [&](u32 idx, u32 binding, DescriptorType type, const DescriptorImageInfo* info) {
+            mwrites[idx] = {slot.set, binding, 0, 1, type, info, nullptr};
+        };
+        auto setBuf = [&](u32 idx, u32 binding, DescriptorType type, const DescriptorBufferInfo* info) {
+            mwrites[idx] = {slot.set, binding, 0, 1, type, nullptr, info};
+        };
+        setImg(0, 0, DescriptorType::SampledDepthImage, &ii[0]);
+        setImg(1, 1, DescriptorType::SampledImage, &ii[1]);
+        setImg(2, 2, DescriptorType::SampledImage, &ii[2]);
+        setImg(3, 3, DescriptorType::SampledImage, &ii[3]);
+        setImg(4, 4, DescriptorType::SampledImage, &ii[4]);
+        setImg(5, 5, DescriptorType::StorageImage, &ii[5]);
+        setImg(6, 6, DescriptorType::SampledImage, &skyImage);
+        setImg(7, 0, DescriptorType::Sampler, &skySampler);
+        setBuf(8, 0, DescriptorType::UniformBuffer, &bi[0]);
+        for (u32 b = 1; b < std::size(buffers); ++b)
+            setBuf(8 + b, b, DescriptorType::StorageBuffer, &bi[b]);
+        setBuf(16, 8, DescriptorType::StorageBuffer, &surface[0]);
+        setBuf(17, 9, DescriptorType::StorageBuffer, &surface[1]);
+        setBuf(18, 10, DescriptorType::StorageBuffer, &history);
+        setBuf(19, 11, DescriptorType::StorageBuffer, &work);
+        setBuf(20, 12, DescriptorType::StorageBuffer, &candidates);
+        setBuf(21, 13, DescriptorType::StorageBuffer, &sun);
+        setBuf(22, 14, DescriptorType::UniformBuffer, &metaInfo);
+        device_->UpdateDescriptorSets(23, mwrites);
+    } else {
+        WriteDescriptorSet writes[std::size(types)]{};
+        for (u32 i=0; i<std::size(writes); ++i) {
+            writes[i].dstSet = slot.set; writes[i].dstBinding = i; writes[i].descriptorCount = 1;
+            writes[i].descriptorType = types[i];
+            if (i < std::size(images)) {
+                writes[i].imageInfo = &ii[i];
+            } else if (i == 20) {
+                writes[i].bufferInfo = &candidates;
+            } else if (i == 21) {
+                writes[i].bufferInfo = &sun;
+            } else if (i == 19) {
+                writes[i].bufferInfo = &work;
+            } else if (i == 18) {
+                writes[i].bufferInfo = &history;
+            } else if (i >= 16) {
+                writes[i].bufferInfo = &surface[i-16];
+            } else if (i >= std::size(images) + std::size(buffers)) {
+                writes[i].imageInfo = i == 14 ? &skyImage : &skySampler;
+            } else {
+                const auto b = i-std::size(images);
+                writes[i].bufferInfo = &bi[b];
+            }
+        }
+        device_->UpdateDescriptorSets(u32(std::size(writes)),writes);
+    }
     const auto out = graph.ImportTexture(output_desc_.name,slot.texture,output_desc_);
     const auto albedoRG = graph.ImportResource("SC_SurfaceValidity",cache.albedo_atlas);
     const auto sourceDepth = graph.ImportResource("WorldBounceCardDepth",cache.depth_atlas);

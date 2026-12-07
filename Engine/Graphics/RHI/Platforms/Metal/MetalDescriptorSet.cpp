@@ -116,6 +116,7 @@ void MetalDescriptorSet::Update(const WriteDescriptorSet* writes, u32 writeCount
                     // Range is not stored in MetalDescriptorBinding currently
                 }
             } else if (write.descriptorType == DescriptorType::SampledImage ||
+                       write.descriptorType == DescriptorType::SampledDepthImage ||
                        write.descriptorType == DescriptorType::StorageImage ||
                        write.descriptorType == DescriptorType::CombinedImageSampler) {
                 

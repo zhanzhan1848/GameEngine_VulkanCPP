@@ -1073,12 +1073,18 @@ u32 GPUDrivenDrawPipeline::AppendEditorMaterial(u32 albedo, u32 normal, u32 orm,
 bool GPUDrivenDrawPipeline::EnsureWorldSurfaceRaster() {
     using namespace rhi;
     if (surface_pipeline_ != handles::INVALID_PIPELINE) return true;
-    if (!device_ || device_->GetPlatform()!=RHIPlatform::Vulkan ||
+    const auto platform = device_ ? device_->GetPlatform() : RHIPlatform::Unknown;
+    if (!device_ || (platform != RHIPlatform::Vulkan && platform != RHIPlatform::Metal) ||
         draw_pipeline_layout_==handles::INVALID_PIPELINE_LAYOUT) return false;
-    const char* name = visibility_config_.player_world_materials ? "GPUDrivenDrawWorldSurface.frag" : "GPUDrivenDrawSurface";
-    auto bytes=LoadShaderBytecode(name,"gpu_driven_fragment_shader",device_);
+    const char* name = platform == RHIPlatform::Metal
+        ? "GPUDrivenDraw"
+        : (visibility_config_.player_world_materials ? "GPUDrivenDrawWorldSurface.frag" : "GPUDrivenDrawSurface");
+    const char* entry = platform == RHIPlatform::Metal
+        ? "gpu_driven_surface_fragment_shader"
+        : "gpu_driven_fragment_shader";
+    auto bytes=LoadShaderBytecode(name,entry,device_);
     if (bytes.empty() || device_->GetDeviceInfo().maxRenderTargets<5) return false;
-    auto shader=device_->CreateShader(bytes.data(),bytes.size(),ShaderStage::Pixel,"gpu_driven_fragment_shader");
+    auto shader=device_->CreateShader(bytes.data(),bytes.size(),ShaderStage::Pixel,entry);
     if (shader==handles::INVALID_SHADER) return false;
     auto pso=surface_base_pipeline_;
     pso.pixelShader=shader;
@@ -1625,7 +1631,10 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
     const char* fragmentName = tangentFrame
         ? (useAlbedoMips ? "GPUDrivenDrawTangentFrameAlbedoMips.frag" : "GPUDrivenDrawTangentFrame")
         : (useAlbedoMips ? "GPUDrivenDrawAlbedoMips.frag" : "GPUDrivenDraw");
-    if (visibility_config_.player_world_materials) fragmentName = "GPUDrivenDrawWorld.frag";
+    if (visibility_config_.player_world_materials &&
+        device_->GetPlatform() != rhi::RHIPlatform::Metal) {
+        fragmentName = "GPUDrivenDrawWorld.frag";
+    }
     std::vector<u8> gpuDrawFragmentShaderCode = LoadShaderBytecode(fragmentName, "gpu_driven_fragment_shader", device_);
     if ((tangentFrame || visibility_config_.player_world_materials) &&
         (gpuDrawVertexShaderCode.empty() || gpuDrawFragmentShaderCode.empty())) {
@@ -3429,7 +3438,8 @@ bool GPUDrivenDrawPipeline::Stage3_GPUDrawCalls(rhi::RHICommandBuffer* cmd_buffe
     drawConsts.prev_proj_matrix = prev_proj_matrix_;
     drawConsts.has_prev_frame = has_prev_frame_ ? 1u : 0u;
     drawConsts.debug_mode = meshlet_debug_mode_;
-    drawConsts.padding2[0] = drawConsts.padding2[1] = 0;
+    drawConsts.padding2[0] = HasWorldSurfaceMaterials() ? static_cast<u32>(world_surface_bytes_ / sizeof(u32)) : 0u;
+    drawConsts.padding2[1] = 0;
     // TAA sub-pixel jitter (Halton(2,3) sequence, 16-sample cycle).
     drawConsts.jitter = jitter_enabled_
         ? utils::GetJitterOffset(frame_index, visibility_config_.width, visibility_config_.height)
@@ -3882,7 +3892,7 @@ bool GPUDrivenDrawPipeline::InitializeShadowResources(u32 num_instances, u32 max
             for (int i = 1; i < 8; ++i) depthBindings[i].readonly = true;
 
         u32 bindingCount = 8;
-        if (device_->GetPlatform()==rhi::RHIPlatform::Vulkan) {
+        if (device_->GetPlatform()==rhi::RHIPlatform::Vulkan || device_->GetPlatform()==rhi::RHIPlatform::Metal) {
             depthBindings[8] = {8,rhi::DescriptorType::StorageBuffer,1,rhi::ShaderStage::Vertex,nullptr};
             depthBindings[9] = {9,rhi::DescriptorType::StorageBuffer,1,rhi::ShaderStage::Pixel,nullptr};
             bindingCount = 10;
@@ -3920,10 +3930,13 @@ bool GPUDrivenDrawPipeline::InitializeShadowResources(u32 num_instances, u32 max
             PRIMAL_LOG_STREAM(Error, "Render") << "[Shadow] Failed to create shadow depth graphics pipeline" << std::endl;
             PRIMAL_SHADOW_INIT_FAIL();
         }
-        if (device_->GetPlatform()==rhi::RHIPlatform::Vulkan) {
-            auto code=LoadShaderBytecode("ShadowDepthMasked","shadow_depth_vs",device_);
+        if (device_->GetPlatform()==rhi::RHIPlatform::Vulkan || device_->GetPlatform()==rhi::RHIPlatform::Metal) {
+            const bool isMetalShadow = device_->GetPlatform() == rhi::RHIPlatform::Metal;
+            const char* maskShader = isMetalShadow ? "ShadowDepth" : "ShadowDepthMasked";
+            const char* maskVsEntry = isMetalShadow ? "shadow_mask_vs" : "shadow_depth_vs";
+            auto code=LoadShaderBytecode(maskShader,maskVsEntry,device_);
             if (!code.empty()) {
-                const auto vs=device_->CreateShader(code.data(),code.size(),rhi::ShaderStage::Vertex,"shadow_depth_vs");
+                const auto vs=device_->CreateShader(code.data(),code.size(),rhi::ShaderStage::Vertex,maskVsEntry);
                 const auto fs=device_->CreateShader(code.data(),code.size(),rhi::ShaderStage::Pixel,"shadow_mask_fs");
                 if (vs!=rhi::handles::INVALID_SHADER && fs!=rhi::handles::INVALID_SHADER) {
                     desc.vertexShader=vs; desc.pixelShader=fs;
@@ -4566,7 +4579,8 @@ bool GPUDrivenDrawPipeline::ExecuteShadowRaster(rhi::RHICommandBuffer* cmd_buffe
     // Copy m4x4 to float[16] (column-major)
     memcpy(depthCB.light_view_projection, &light_view_projection, sizeof(float) * 16);
     depthCB.visible_cluster_count = shadow_max_clusters_; // Will be clamped by indirect draw
-    depthCB.padding[0] = depthCB.padding[1] = depthCB.padding[2] = 0;
+    depthCB.padding[0] = HasWorldSurfaceMaterials() ? static_cast<u32>(world_surface_bytes_ / sizeof(u32)) : 0u;
+    depthCB.padding[1] = depthCB.padding[2] = 0;
 
     void* mapped = device_->MapBuffer(frame.shadow_depth_cb[cascade_index]);
     if (!mapped) return false;
@@ -5522,7 +5536,9 @@ bool GPUDrivenDrawPipeline::InitializeCardCaptureResources(u32 max_clusters,
     //   visible-clusters/cluster-map/instances/elements), 9 material SSBO (PS),
     //   10 albedo texture2DArray (PS), 11 sampler (PS).
     {
-        const u32 count = device_->GetPlatform() == rhi::RHIPlatform::Vulkan ? 13u : 12u;
+        const bool hasOrmBinding = (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
+                                    device_->GetPlatform() == rhi::RHIPlatform::Metal);
+        const u32 count = hasOrmBinding ? 13u : 12u;
         rhi::DescriptorSetLayoutBinding b[13]{};
         for (u32 i = 0; i < count; ++i) {
             b[i].binding = i;
@@ -5581,10 +5597,13 @@ bool GPUDrivenDrawPipeline::InitializeCardCaptureResources(u32 max_clusters,
         }
     }
 
-    if (device_->GetPlatform() == rhi::RHIPlatform::Vulkan) {
-        auto surfaceCode=LoadShaderBytecode("CardCapture_surface.frag","main",device_);
+    if (device_->GetPlatform() == rhi::RHIPlatform::Vulkan || device_->GetPlatform() == rhi::RHIPlatform::Metal) {
+        const bool isMetalCard = device_->GetPlatform() == rhi::RHIPlatform::Metal;
+        const char* surfShaderName = isMetalCard ? "CardCapture" : "CardCapture_surface.frag";
+        const char* surfEntry = isMetalCard ? "card_capture_surface_fragment" : "main";
+        auto surfaceCode=LoadShaderBytecode(surfShaderName,surfEntry,device_);
         if (!surfaceCode.empty()) {
-            auto shader=device_->CreateShader(surfaceCode.data(),surfaceCode.size(),rhi::ShaderStage::Pixel,"main");
+            auto shader=device_->CreateShader(surfaceCode.data(),surfaceCode.size(),rhi::ShaderStage::Pixel,surfEntry);
             if (shader != rhi::handles::INVALID_SHADER) {
                 rhi::GraphicsPipelineDesc desc{};
                 desc.layout=card_capture_layout_; desc.vertexShader=vs; desc.pixelShader=shader;
@@ -5856,6 +5875,11 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
                 static_assert(sizeof(math::v4) == 4u * sizeof(f32));
                 std::memcpy(reinterpret_cast<u8*>(&p->misc) + 2u * sizeof(f32),
                             &frame_bits, sizeof(frame_bits));
+            } else if (surface) {
+                u32 surface_words = static_cast<u32>(world_surface_bytes_ / sizeof(u32));
+                static_assert(sizeof(math::v4) == 4u * sizeof(f32));
+                std::memcpy(reinterpret_cast<u8*>(&p->misc) + 2u * sizeof(f32),
+                            &surface_words, sizeof(surface_words));
             }
             device_->UnmapBuffer(card_capture_params_buffer_[slot]);
         } else if (writer || diffuse_reflectance) {
@@ -5863,7 +5887,8 @@ bool GPUDrivenDrawPipeline::ExecuteCardCapturePass(rhi::RHICommandBuffer* cmd_bu
         }
     }
 
-    const u32 bindingCount = device_->GetPlatform() == rhi::RHIPlatform::Vulkan ? 13u : 12u;
+    const u32 bindingCount = (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
+                              device_->GetPlatform() == rhi::RHIPlatform::Metal) ? 13u : 12u;
     rhi::DescriptorBufferInfo bufInfos[10];
     rhi::DescriptorImageInfo imgInfos[3]{};
     rhi::WriteDescriptorSet writes[13];

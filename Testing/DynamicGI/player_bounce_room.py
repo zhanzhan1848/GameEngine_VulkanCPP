@@ -125,7 +125,7 @@ def capture_environment(output, samples_per_receiver, receiver_spacing, frames, 
     return env
 
 
-def capture(player, directory, pose, run_name, samples_per_receiver=128, receiver_spacing=16):
+def capture(player, directory, pose, run_name, samples_per_receiver=128, receiver_spacing=16, backend='vulkan'):
     world = directory/(pose+'-world')/'project.primalworld'
     output = directory / (pose + '-' + run_name)
     output.mkdir(parents=True)
@@ -139,13 +139,15 @@ def capture(player, directory, pose, run_name, samples_per_receiver=128, receive
     log_path = output/'player.log'
     try:
         with log_path.open('w') as log:
-            subprocess.run([player,'--backend','vulkan','--world-gi','--debug','--offscreen','--fixed',
+            subprocess.run([player,'--backend',backend,'--world-gi','--debug','--offscreen','--fixed',
                             '--world',world,'--width','1920','--height','1080','--record',output/'final',
                             '--record-frames','2','--record-every','39'],env=env,stdout=log,stderr=subprocess.STDOUT,
                            timeout=180,check=True)
         log=log_path.read_text(errors='replace')
-        if 'validation layers enabled' not in log or '[Vulkan validation] ERROR:' in log:
+        if backend == 'vulkan' and ('validation layers enabled' not in log or '[Vulkan validation] ERROR:' in log):
             raise ValueError(f'Expected clean Vulkan validation at {log_path}')
+        if backend == 'metal' and '[player] active RHI backend=metal' not in log:
+            raise ValueError(f'Expected Metal backend at {log_path}')
         if f'[WorldBounceReference] grid={columns}x{rows} cosine_samples={samples_per_receiver} ' not in log:
             raise ValueError(f'Unexpected one-bounce grid or ray budget at {log_path}')
     except Exception:
@@ -204,6 +206,7 @@ if __name__ == '__main__':
     parser.add_argument('--exporter', type=Path, help='Build four portable packages in a new directory')
     parser.add_argument('--player', type=Path, help='Run and verify all four packages')
     parser.add_argument('--run-name', default='native')
+    parser.add_argument('--backend', choices=('vulkan', 'metal'), default='vulkan')
     parser.add_argument('--bounce-samples', type=int, choices=(64,128,256,512), default=128)
     parser.add_argument('--spacing', type=int, choices=(16,32,48,64), default=16)
     args = parser.parse_args()
@@ -213,7 +216,7 @@ if __name__ == '__main__':
     if args.player:
         results = {}
         for pose in CAMERAS:
-            output = capture(args.player.resolve(), root, pose, args.run_name, args.bounce_samples, args.spacing)
+            output = capture(args.player.resolve(), root, pose, args.run_name, args.bounce_samples, args.spacing, args.backend)
             results[pose] = read_pixels(output)
             save(output / 'measurements.json', results[pose])
         reference_values = json.loads((root / 'reference.json').read_text())

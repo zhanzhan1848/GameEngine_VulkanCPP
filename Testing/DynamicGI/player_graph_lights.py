@@ -46,21 +46,24 @@ end
 '''
 
 
-def capture(exe, package, external, directory):
+def capture(exe, package, external, directory, backend='vulkan'):
     directory.mkdir(parents=True)
     env = dict(os.environ, LUMEN_COMPARE_DIR=str(directory), LUMEN_COMPARE_FRAMES='2,6',
                LUMEN_COMPARE_PASSES='SurfaceCache.WorldLights', PRIMAL_VK_WORLD_SKY_SAMPLES='0',
                PRIMAL_VK_LIGHT_SHADOW_PAGES='0', PRIMAL_TEST_PLAYER_GRAPH_ENTRY='external' if external else 'internal')
     log = directory / 'player.log'
     with log.open('w') as stream:
-        subprocess.run([exe, '--backend', 'vulkan', '--world-gi', '--offscreen', '--debug', '--scene', package,
+        subprocess.run([exe, '--backend', backend, '--world-gi', '--offscreen', '--debug', '--scene', package,
                         '--width', '128', '--height', '96', '--dryrun', '6'],
                        env=env, stdout=stream, stderr=subprocess.STDOUT, timeout=90, check=True)
     content = log.read_text(errors='replace')
-    if 'Initialized with validation layers enabled' not in content:
-        raise ValueError(f'Vulkan validation was disabled in {log}')
-    if '[Vulkan validation] ERROR:' in content or 'Validation Error' in content or '[WorldLights] in-flight slot' in content:
-        raise ValueError(f'Vulkan error or failed frame retirement in {log}')
+    if backend == 'vulkan':
+        if 'Initialized with validation layers enabled' not in content:
+            raise ValueError(f'Vulkan validation was disabled in {log}')
+        if '[Vulkan validation] ERROR:' in content or 'Validation Error' in content or '[WorldLights] in-flight slot' in content:
+            raise ValueError(f'Vulkan error or failed frame retirement in {log}')
+    elif '[WorldLights] in-flight slot' in content or '[player] active RHI backend=metal' not in content:
+        raise ValueError(f'Metal error or unexpected backend in {log}')
     snapshots = []
     for frame in (2, 6):
         frame_dir = directory / f'frame-{frame}'
@@ -78,13 +81,13 @@ def capture(exe, package, external, directory):
     return snapshots[0]
 
 
-def verify(exe, root):
+def verify(exe, root, backend='vulkan'):
     results = {}
     for name, lights in (('mixed',LIGHTS), ('empty','')):
         package = root / (name + '.primalrun')
         package.write_bytes((BASE + lights).encode('utf-8'))
-        normal = capture(exe, package, False, root / name / 'render')
-        borrowed = capture(exe, package, True, root / name / 'external')
+        normal = capture(exe, package, False, root / name / 'render', backend)
+        borrowed = capture(exe, package, True, root / name / 'external', backend)
         if normal != borrowed:
             raise ValueError(f'The two native graph entries produced different GPU records for {package}')
         records = list(RECORD.iter_unpack(normal[HEADER.size:]))
@@ -109,10 +112,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('player', type=Path)
     parser.add_argument('--evidence', type=Path)
+    parser.add_argument('--backend', choices=('vulkan', 'metal'), default='vulkan')
     args = parser.parse_args()
     if args.evidence:
         args.evidence.mkdir(parents=True, exist_ok=True)
-        print(json.dumps(verify(args.player.resolve(), args.evidence.resolve()), indent=2))
+        print(json.dumps(verify(args.player.resolve(), args.evidence.resolve(), args.backend), indent=2))
     else:
         with tempfile.TemporaryDirectory() as temp:
-            print(json.dumps(verify(args.player.resolve(), Path(temp))))
+            print(json.dumps(verify(args.player.resolve(), Path(temp), args.backend)))

@@ -31,6 +31,7 @@ MetalCommandBuffer::MetalCommandBuffer(MetalDevice& device, CommandQueueType typ
     currentEncoder_ = encoder;
     currentEncoderType_ = EncoderType::Render;
     renderPSOBound_ = false;
+    currentGraphicsPipeline_ = handles::INVALID_PIPELINE;
     // Secondary buffer starts in Recording state
     state_ = CommandBufferState::Recording;
 }
@@ -494,6 +495,7 @@ void MetalCommandBuffer::BeginRenderPass(const RenderPassDesc& desc) {
                 currentEncoder_ = encoder;
                 currentEncoderType_ = EncoderType::Render;
     renderPSOBound_ = false;
+    currentGraphicsPipeline_ = handles::INVALID_PIPELINE;
                 
                 // Initial state setup (viewport, scissor)
                 SetViewport(desc.viewport);
@@ -528,6 +530,7 @@ void MetalCommandBuffer::BeginRenderPass(RenderPassHandle renderPass) {
         currentEncoder_ = encoder;
         currentEncoderType_ = EncoderType::Render;
     renderPSOBound_ = false;
+    currentGraphicsPipeline_ = handles::INVALID_PIPELINE;
 
         if (!encoder) {
             static int nullEncoderCount = 0;
@@ -652,6 +655,7 @@ void MetalCommandBuffer::BeginParallelRenderPass(const RenderPassDesc& desc) {
         parallelRenderEncoder_ = mtlCommandBuffer_->parallelRenderCommandEncoder(passDesc);
         currentEncoderType_ = EncoderType::Render;
     renderPSOBound_ = false;
+    currentGraphicsPipeline_ = handles::INVALID_PIPELINE;
         currentEncoder_ = nullptr;
     }
 }
@@ -678,6 +682,7 @@ void MetalCommandBuffer::BeginParallelRenderPass(RenderPassHandle renderPass) {
         parallelRenderEncoder_ = mtlCommandBuffer_->parallelRenderCommandEncoder(passDesc);
         currentEncoderType_ = EncoderType::Render;
     renderPSOBound_ = false;
+    currentGraphicsPipeline_ = handles::INVALID_PIPELINE;
         currentEncoder_ = nullptr;
     }
 }
@@ -780,6 +785,29 @@ void MetalCommandBuffer::SetScissor(const Rect& scissor) {
     }
 }
 
+void MetalCommandBuffer::ClearDepthAttachmentRect(u32 x, u32 y, u32 width, u32 height) {
+    if (currentEncoderType_ != EncoderType::Render || !currentEncoder_ || width == 0 || height == 0) return;
+    MetalDevice& metalDevice = static_cast<MetalDevice&>(device_);
+    MTL::RenderPipelineState* pso = metalDevice.GetDepthRectClearPipeline();
+    MTL::DepthStencilState* dss = metalDevice.GetDepthRectClearDepthState();
+    if (!pso || !dss) return;
+    auto* encoder = static_cast<MTL::RenderCommandEncoder*>(currentEncoder_);
+    MTL::Viewport vp{static_cast<double>(x), static_cast<double>(y),
+                     static_cast<double>(width), static_cast<double>(height), 0.0, 1.0};
+    MTL::ScissorRect sc{static_cast<NS::UInteger>(x), static_cast<NS::UInteger>(y),
+                        static_cast<NS::UInteger>(width), static_cast<NS::UInteger>(height)};
+    encoder->setViewport(vp);
+    encoder->setScissorRect(sc);
+    encoder->setCullMode(MTL::CullModeNone);
+    encoder->setDepthBias(0.0f, 0.0f, 0.0f);
+    encoder->setRenderPipelineState(pso);
+    encoder->setDepthStencilState(dss);
+    encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
+    if (currentGraphicsPipeline_ != handles::INVALID_PIPELINE) {
+        BindGraphicsPipeline(currentGraphicsPipeline_);
+    }
+}
+
 void MetalCommandBuffer::BindGraphicsPipeline(PipelineHandle pipeline) {
     if (currentEncoderType_ != EncoderType::Render) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "BindGraphicsPipeline: Not in render pass!" << std::endl;
@@ -802,6 +830,7 @@ void MetalCommandBuffer::BindGraphicsPipeline(PipelineHandle pipeline) {
         MTL::RenderCommandEncoder* encoder = static_cast<MTL::RenderCommandEncoder*>(currentEncoder_);
         encoder->setRenderPipelineState(mtlPipeline->GetRenderPipelineState());
         renderPSOBound_ = true;
+        currentGraphicsPipeline_ = pipeline;
         
         // 更新图元类型
         currentPrimitiveType_ = MetalPipeline::ToMTLPrimitiveType(mtlPipeline->GetGraphicsDesc().topology);
@@ -1018,6 +1047,7 @@ void MetalCommandBuffer::BindDescriptorSets(PipelineBindPoint bindPoint,
                     break;
                 }
                 case DescriptorType::SampledImage:
+                case DescriptorType::SampledDepthImage:
                 case DescriptorType::StorageImage:
                 case DescriptorType::CombinedImageSampler:
                 case DescriptorType::InputAttachment: {

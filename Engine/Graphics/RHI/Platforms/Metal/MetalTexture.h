@@ -46,6 +46,7 @@ public:
      * @return MTLTexture指针
      */
     MTL::Texture* GetNativeTexture() const { return mtlTexture_; }
+    const TextureDesc& GetTextureDesc() const { return textureDesc_; }
 
     /**
      * @brief 设置原生Metal纹理对象

@@ -13,7 +13,7 @@ from surface_material import half_texture
 from two_room import write_geometry
 
 
-def check_albedo_upload(player, root):
+def check_albedo_upload(player, root, backend='vulkan'):
     colors = {}
     for name, color in (('red', (255, 20, 20, 255)), ('blue', (20, 20, 255, 255))):
         # Imported TEXR stores each subresource stride in the compressed payload.
@@ -46,15 +46,19 @@ end
 ''')
         log = root / (name + '.log')
         with log.open('w') as output:
-            subprocess.run([player, '--backend', 'vulkan', '--debug', '--world-gi', '--offscreen',
+            subprocess.run([player, '--backend', backend, '--debug', '--world-gi', '--offscreen',
                             '--scene', scene, '--fixed', '--width', '128', '--height', '96',
                             '--record', root/name, '--record-frames', '2', '--record-every', '4'],
                            env=dict(os.environ, PRIMAL_TONE_ADAPT='0', PRIMAL_TONE_EV='0'),
                            stdout=output, stderr=subprocess.STDOUT, check=True, timeout=120)
         message = log.read_text(errors='replace')
-        if ('validation layers enabled' not in message or '[Vulkan validation] ERROR:' in message or
-                'material slots exhausted' in message):
-            raise ValueError('Texture upload failed validation: ' + str(log))
+        if backend == 'vulkan':
+            if ('validation layers enabled' not in message or '[Vulkan validation] ERROR:' in message or
+                    'material slots exhausted' in message):
+                raise ValueError('Texture upload failed validation: ' + str(log))
+        else:
+            if '[player] active RHI backend=metal' not in message or 'material slots exhausted' in message:
+                raise ValueError('Metal texture upload failed: ' + str(log))
         pixels = rgba(root/name/'frame_0001.png')
         center = 4 * (48 * 128 + 64)
         colors[name] = list(pixels[center:center+3])
@@ -64,7 +68,7 @@ end
     return colors
 
 
-def run(player, cooker, exporter, root):
+def run(player, cooker, exporter, root, backend='vulkan'):
     project = root / 'source-project'
     assets = project / 'Content/Panel'
     assets.mkdir(parents=True, exist_ok=True)
@@ -144,14 +148,19 @@ def run(player, cooker, exporter, root):
             run_name=side+'-'+mode
             log_path=root/(run_name+'.log')
             with log_path.open('w') as log:
-                subprocess.run([player,'--backend','vulkan','--world-gi','--debug','--offscreen','--world',world,
+                subprocess.run([player,'--backend',backend,'--world-gi','--debug','--offscreen','--world',world,
                                 '--width','128','--height','96','--fixed','--record',root/run_name,
                                 '--record-frames','2','--record-every','4'],env=env,stdout=log,stderr=subprocess.STDOUT,
                                check=True,timeout=120)
             log=log_path.read_text(errors='replace')
-            if ('shader=GPUDrivenDrawWorldSurface.frag' not in log or 'validation layers enabled' not in log or
-                '[Vulkan validation] ERROR:' in log):
-                raise ValueError('Expected the product surface material pipeline and a clean capture: '+str(log_path))
+            expected_shader = 'shader=GPUDrivenDraw' if backend == 'metal' else 'shader=GPUDrivenDrawWorldSurface.frag'
+            if backend == 'vulkan':
+                if (expected_shader not in log or 'validation layers enabled' not in log or
+                    '[Vulkan validation] ERROR:' in log):
+                    raise ValueError('Expected the product surface material pipeline and a clean capture: '+str(log_path))
+            else:
+                if expected_shader not in log or '[player] active RHI backend=metal' not in log:
+                    raise ValueError('Expected the Metal surface material pipeline: '+str(log_path))
             pixels=rgba(root/run_name/'frame_0001.png')
             # The panel's front face maps U vertically. Both samples lie well inside it.
             colors=[]
@@ -167,14 +176,16 @@ def run(player, cooker, exporter, root):
         report[mode]=dict(red_delta=[delta_top,delta_bottom],passed=delta_top*delta_bottom<0 and
                           min(abs(delta_top),abs(delta_bottom))>20)
     with (root/'parts.log').open('w') as log:
-        subprocess.run([player, '--backend', 'vulkan', '--debug', '--world-gi', '--fixed', '--offscreen',
+        subprocess.run([player, '--backend', backend, '--debug', '--world-gi', '--fixed', '--offscreen',
                         '--world', root/'parts/project.primalworld', '--width', '128', '--height', '96',
                         '--record', root/'parts-final', '--record-frames', '2', '--record-every', '4'],
                        env=dict(os.environ, PRIMAL_TONE_ADAPT='0', PRIMAL_TONE_EV='0'),
                        stdout=log,stderr=subprocess.STDOUT,check=True,timeout=120)
     partlog = (root/'parts.log').read_text(errors='replace')
-    if 'validation layers enabled' not in partlog or '[Vulkan validation] ERROR:' in partlog:
+    if backend == 'vulkan' and ('validation layers enabled' not in partlog or '[Vulkan validation] ERROR:' in partlog):
         raise ValueError('Multi-material Player validation failed: ' + str(root/'parts.log'))
+    if backend == 'metal' and '[player] active RHI backend=metal' not in partlog:
+        raise ValueError('Multi-material Metal backend failed: ' + str(root/'parts.log'))
     texels = rgba(root/'parts-final/frame_0001.png')
     def sample(x):
         offset = 4 * (48 * 128 + x)
@@ -185,7 +196,7 @@ def run(player, cooker, exporter, root):
     if (left[0] <= left[2] + 30 or right[2] <= right[0] + 30 or
         '[SnapshotRebind] instances=2 ' not in partlog):
         raise ValueError(f'Expected independent red and blue model primitives: {pair_colors}')
-    report['imported_albedo'] = check_albedo_upload(player, root)
+    report['imported_albedo'] = check_albedo_upload(player, root, backend)
     (root/'surface-result.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(report),flush=True)
     return all(report[mode]['passed'] for mode in ('world_emission','final'))
@@ -195,5 +206,6 @@ if __name__ == '__main__':
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('player','cooker','exporter','output'):
         p.add_argument(name,type=Path)
+    p.add_argument('--backend', choices=('vulkan', 'metal'), default='vulkan')
     args=p.parse_args()
-    raise SystemExit(0 if run(args.player.resolve(),args.cooker.resolve(),args.exporter.resolve(),args.output.resolve()) else 1)
+    raise SystemExit(0 if run(args.player.resolve(),args.cooker.resolve(),args.exporter.resolve(),args.output.resolve(),args.backend) else 1)

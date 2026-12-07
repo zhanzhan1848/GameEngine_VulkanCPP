@@ -1077,19 +1077,64 @@ bool TestModularPipeline::LoadSponzaScene() {
     std::cout << "[TestModularPipeline] Added " << scene_.GetProxies().size()
               << " proxies, " << registeredCount << " materials" << std::endl;
 
-    RenderLight sunLight;
-    sunLight.type = LightType::Directional;
-    sunLight.direction = {0.5f, -0.7f, 0.3f};
-    sunLight.color = {1.0f, 0.95f, 0.9f};
-    sunLight.intensity = 3.0f;
-    if (sponza_reference::Enabled() || std::getenv("PRIMAL_LIGHT_DIR") ||
-        std::getenv("PRIMAL_DIRECT_LIGHT")) {
-        const auto& light = pipeline_->GetSettings().lighting;
-        sunLight.direction = light.light_direction;
-        sunLight.color = {light.light_color.x / 3.0f, light.light_color.y / 3.0f,
-                          light.light_color.z / 3.0f};
+    if (const char* lightFile = std::getenv("PRIMAL_TEST_LIGHT_FILE"); lightFile && *lightFile) {
+        std::ifstream input(lightFile);
+        std::string line;
+        if (!std::getline(input, line) || line != "world-lights-v1") {
+            std::cerr << "[TestModularPipeline] Failed to parse PRIMAL_TEST_LIGHT_FILE: " << lightFile << std::endl;
+            return false;
+        }
+        u32 loaded = 0;
+        while (std::getline(input, line)) {
+            if (line.empty()) continue;
+            std::istringstream row(line);
+            RenderLight light;
+            unsigned type = 0, shadows = 0;
+            float px, py, pz, dx, dy, dz, r, g, b;
+            if (!(row >> light.entityId >> type >> px >> py >> pz >> dx >> dy >> dz
+                      >> r >> g >> b >> light.intensity >> light.range
+                      >> light.innerCone >> light.outerCone >> shadows) ||
+                type > 3 || shadows > 1) {
+                std::cerr << "[TestModularPipeline] Invalid light row in " << lightFile << std::endl;
+                return false;
+            }
+            if (type == 3) {
+                float rx, ry, rz;
+                unsigned twoSided = 0, nits = 0;
+                if (!(row >> light.widthMeters >> light.heightMeters >> twoSided >> nits >> rx >> ry >> rz)) {
+                    std::cerr << "[TestModularPipeline] Invalid rect light row in " << lightFile << std::endl;
+                    return false;
+                }
+                light.rectangleRight = {rx, ry, rz};
+                light.twoSided = twoSided != 0;
+                light.luminanceNits = nits != 0;
+            }
+            light.type = static_cast<LightType>(type);
+            light.position = {px, py, pz};
+            light.direction = {dx, dy, dz};
+            light.color = {r, g, b};
+            light.castShadow = shadows != 0;
+            light.photometric = true;
+            scene_.AddLight(light);
+            ++loaded;
+        }
+        std::cout << "[TestModularPipeline] Loaded " << loaded << " lights from " << lightFile << std::endl;
+    } else {
+        RenderLight sunLight;
+        sunLight.type = LightType::Directional;
+        sunLight.direction = {0.5f, -0.7f, 0.3f};
+        sunLight.color = {1.0f, 0.95f, 0.9f};
+        sunLight.intensity = 3.0f;
+        sunLight.castShadow = true;
+        if (sponza_reference::Enabled() || std::getenv("PRIMAL_LIGHT_DIR") ||
+            std::getenv("PRIMAL_DIRECT_LIGHT")) {
+            const auto& light = pipeline_->GetSettings().lighting;
+            sunLight.direction = light.light_direction;
+            sunLight.color = {light.light_color.x / 3.0f, light.light_color.y / 3.0f,
+                              light.light_color.z / 3.0f};
+        }
+        scene_.AddLight(sunLight);
     }
-    scene_.AddLight(sunLight);
 
         RegisterSceneCardsWithSurfaceCache();
 

@@ -25,6 +25,25 @@
 #include "../NativeGpuAdapterKind.h"
 #include <dispatch/dispatch.h>
 #include "Engine/Common/CoreLogStream.h"
+#include "Graphics/RenderGraph/RHICaptureBridge.h"
+
+namespace primal::graphics::rhicapture {
+namespace {
+bool ResolveTextureMetal(rhi::RHIDeviceBase& base, rhi::ResourceHandle handle, TextureResolve& out) {
+    if (base.GetPlatform() != rhi::RHIPlatform::Metal) return false;
+    auto& device = static_cast<rhi::MetalDevice&>(base);
+    auto* texture = device.GetTexture(handle);
+    if (!texture) return false;
+    out.isTexture = true;
+    out.hasNativeImage = texture->GetNativeTexture() != nullptr;
+    out.desc = texture->GetTextureDesc();
+    base.GetTextureSize(handle, out.width, out.height);
+    return true;
+}
+const bool kMetalTextureResolverRegistered =
+    (RegisterTextureResolver(rhi::RHIPlatform::Metal, &ResolveTextureMetal), true);
+} // namespace
+} // namespace primal::graphics::rhicapture
 
 namespace primal::graphics::rhi {
 
@@ -120,6 +139,14 @@ void MetalDevice::shutdownImpl() {
     // Neural wrapper is detect-only — shutdown is a no-op, but call for symmetry
     neuralWrapper_.Shutdown();
 
+    if (depthRectClearDepthState_) {
+        depthRectClearDepthState_->release();
+        depthRectClearDepthState_ = nullptr;
+    }
+    if (depthRectClearPipeline_) {
+        depthRectClearPipeline_->release();
+        depthRectClearPipeline_ = nullptr;
+    }
     if (transferQueue_) {
         transferQueue_->release();
         transferQueue_ = nullptr;
@@ -315,6 +342,7 @@ void MetalDevice::queryDeviceInfo(DeviceInfo& info) {
     // 设置一些合理的默认值
     info.maxTexture2DSize = 16384;
     info.maxTexture3DSize = 2048;
+    info.maxRenderTargets = 8;
 }
 
 u32 MetalDevice::getCurrentFrameIndexImpl() const {
@@ -426,6 +454,42 @@ MTL::Texture* MetalDevice::GetNullDepthFallback() {
 #endif
     }
     return nullDepthFallback_;
+}
+
+MTL::RenderPipelineState* MetalDevice::GetDepthRectClearPipeline() {
+    if (depthRectClearPipeline_ || !mtlDevice_) return depthRectClearPipeline_;
+    static constexpr const char* kClearDepthMSL =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "vertex float4 clearDepthRectVS(uint vid [[vertex_id]]) {\n"
+        "    float2 p = float2((vid << 1) & 2, vid & 2);\n"
+        "    return float4(p * 2.0f - 1.0f, 1.0f, 1.0f);\n"
+        "}\n";
+    NS::Error* err = nullptr;
+    auto* src = NS::String::string(kClearDepthMSL, NS::UTF8StringEncoding);
+    MTL::Library* lib = mtlDevice_->newLibrary(src, nullptr, &err);
+    if (!lib) return nullptr;
+    MTL::Function* fn = lib->newFunction(NS::String::string("clearDepthRectVS", NS::UTF8StringEncoding));
+    if (fn) {
+        auto* psoDesc = MTL::RenderPipelineDescriptor::alloc()->init();
+        psoDesc->setVertexFunction(fn);
+        psoDesc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
+        depthRectClearPipeline_ = mtlDevice_->newRenderPipelineState(psoDesc, &err);
+        psoDesc->release();
+        fn->release();
+    }
+    lib->release();
+    return depthRectClearPipeline_;
+}
+
+MTL::DepthStencilState* MetalDevice::GetDepthRectClearDepthState() {
+    if (depthRectClearDepthState_ || !mtlDevice_) return depthRectClearDepthState_;
+    auto* dsDesc = MTL::DepthStencilDescriptor::alloc()->init();
+    dsDesc->setDepthCompareFunction(MTL::CompareFunctionAlways);
+    dsDesc->setDepthWriteEnabled(true);
+    depthRectClearDepthState_ = mtlDevice_->newDepthStencilState(dsDesc);
+    dsDesc->release();
+    return depthRectClearDepthState_;
 }
 
 MetalCommandBuffer* MetalDevice::GetCommandBuffer(CommandBufferHandle handle) {

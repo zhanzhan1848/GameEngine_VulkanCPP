@@ -2149,12 +2149,19 @@ extern "C" int player_main(int argc, char** argv)
         }
     }
     if (world_gi) {
-        if ((backend_selected && platform != kPlatformVulkan) || editor_mode != 0 ||
+        const bool allowedBackend = !backend_selected || platform == kPlatformVulkan || platform == kPlatformMetal;
+        if (!allowedBackend || editor_mode != 0 ||
             (mode_selected && render_mode != 3) || !fluid_case_path.empty()) {
-            std::fprintf(stderr, "[player] --world-gi requires a Vulkan scene, runtime pipeline and mode 3\n");
+            std::fprintf(stderr, "[player] --world-gi requires a Vulkan or Metal scene, runtime pipeline and mode 3\n");
             return 2;
         }
-        platform = kPlatformVulkan;
+        if (!backend_selected) {
+#ifdef PRIMAL_PLAYER_WITH_VULKAN
+            platform = kPlatformVulkan;
+#else
+            platform = kPlatformMetal;
+#endif
+        }
         render_mode = 3;
     }
     if (headless && (!logic_limit || (scene_path.empty() && world_path.empty()) || !incompatible_headless_option.empty())) {
@@ -2349,7 +2356,10 @@ extern "C" int player_main(int argc, char** argv)
             std::fprintf(stderr, "[player] CreateStandardRenderPipeline failed\n");
             return 3;
         }
-        if (world_gi) std::fprintf(stderr, "[player] world GI ready: Vulkan deferred, surface cache, software BVH and DDGI\n");
+        if (world_gi) {
+            const char* api = (platform == kPlatformMetal) ? "Metal" : "Vulkan";
+            std::fprintf(stderr, "[player] world GI ready: %s deferred, surface cache, software BVH and bounce GI\n", api);
+        }
         PipelineSetEditorMode(editor_mode); // 0=runtime；1=编辑器路径（诊断对照用）
 #if defined(PRIMAL_SCAN_LIDAR)
         PipelineApplyModePreset(0); // Lightweight preview until scan finalization.

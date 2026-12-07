@@ -132,8 +132,10 @@ WorldShadowPages WorldShadowAtlas::AddPass(RenderGraph& graph, nanite::GPUDriven
     d.UnmapBuffer(slot.views);
     auto* uniform = static_cast<u8*>(d.MapBuffer(slot.uniforms));
     if (!uniform) return result;
+    const u32 surfaceWords = draw.HasWorldSurfaceMaterials()
+        ? static_cast<u32>(draw.GetWorldSurfaceBytes() / sizeof(u32)) : 0u;
     for (size_t i=0; i<pages.size(); ++i) {
-        const DepthUniform u{pages[i].vp, {clusters,0,0,0}};
+        const DepthUniform u{pages[i].vp, {clusters, surfaceWords, 0, 0}};
         std::memcpy(uniform + i*kUniformStride, &u, sizeof(u));
     }
     d.UnmapBuffer(slot.uniforms);
@@ -161,7 +163,7 @@ WorldShadowPages WorldShadowAtlas::AddPass(RenderGraph& graph, nanite::GPUDriven
         buffers[9]={draw.GetMaterialDataBuffer(),0,~u64(0)};
         std::array<WriteDescriptorSet, 10> writes{};
         for (u32 j=0; j<bindingCount; ++j) {
-            writes[j].dstSet = slot.sets[i]; writes[j].dstBinding = j;
+            writes[j].dstSet = slot.sets[i]; writes[j].dstBinding = j; writes[j].descriptorCount = 1;
             writes[j].descriptorType = j ? DescriptorType::StorageBuffer : DescriptorType::UniformBuffer;
             writes[j].bufferInfo = &buffers[j];
         }

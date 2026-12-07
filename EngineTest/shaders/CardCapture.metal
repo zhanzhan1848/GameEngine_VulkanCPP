@@ -154,11 +154,13 @@ vertex CardCaptureVSOut card_capture_vertex(
     return OUT;
 }
 
-// Material SSBO entry stride: 12 uints (48 B) — albedo idx at 0, tint at 3..5.
+// Material SSBO entry stride: 12 uints (48 B) — albedo idx at 0, orm at 2, tint at 3..5,
+// metallic at 6, uv_scale at 9..10, flags at 11.
 struct CardMaterialInfo {
-    uint  albedo_texture_idx;
+    uint   albedo_texture_idx;
     float3 albedo_tint;
-    uint  flags;
+    float2 uv_scale;
+    uint   flags;
 };
 
 static CardMaterialInfo cardLoadMaterial(device const uint* mats, uint idx) {
@@ -169,8 +171,47 @@ static CardMaterialInfo cardLoadMaterial(device const uint* mats, uint idx) {
         as_type<float>(mats[base + 3u]),
         as_type<float>(mats[base + 4u]),
         as_type<float>(mats[base + 5u]));
+    m.uv_scale = float2(as_type<float>(mats[base + 9u]),
+                        as_type<float>(mats[base + 10u]));
     m.flags = mats[base + 11u];
     return m;
+}
+
+// SMAT v1 material emission / alpha-cutoff helpers (mirrors WorldSurfaceMaterial.glsl).
+static inline uint cardSurfaceRecord(device const uint* words, uint n, uint id) {
+    if (n < 4u || words[n - 4u] != 0x534d4154u || words[n - 3u] != 1u || id >= words[n - 2u]) return 0u;
+    uint index = words[n - 1u] + 12u * id;
+    return index + 12u <= n - 4u && (words[index] & 1u) != 0u ? index : 0u;
+}
+static inline float4 cardSurfaceTexel(device const uint* words, uint offset, int2 pixel, int2 size) {
+    int2 p = ((pixel % size) + size) % size;
+    float4 c = unpack_unorm4x8_to_float(words[offset + uint(p.y * size.x + p.x)]);
+    c.rgb = select(c.rgb / 12.92f, pow((c.rgb + 0.055f) / 1.055f, float3(2.4f)), c.rgb > float3(0.04045f));
+    return c;
+}
+static inline float4 cardSurfaceTexture(device const uint* words, uint field, float2 uv) {
+    uint offset = words[field];
+    int2 size = int2(int(words[field + 1u]), int(words[field + 2u]));
+    if (size.x == 0 || size.y == 0) return float4(1.0f);
+    float2 pixel = fract(uv) * float2(size) - 0.5f;
+    int2 p = int2(floor(pixel));
+    float2 w = fract(pixel);
+    return mix(mix(cardSurfaceTexel(words, offset, p, size),
+                   cardSurfaceTexel(words, offset, p + int2(1, 0), size), w.x),
+               mix(cardSurfaceTexel(words, offset, p + int2(0, 1), size),
+                   cardSurfaceTexel(words, offset, p + int2(1, 1), size), w.x), w.y);
+}
+static inline bool cardSurfaceCovered(device const uint* words, uint record, float2 uv) {
+    return record == 0u || (words[record] & 2u) == 0u ||
+        as_type<float>(words[record + 4u]) * cardSurfaceTexture(words, record + 9u, uv).a >=
+        as_type<float>(words[record + 5u]);
+}
+static inline float3 cardSurfaceEmission(device const uint* words, uint record, float2 uv, bool front) {
+    if (record == 0u || (!front && (words[record] & 4u) == 0u)) return float3(0.0f);
+    float3 factor = float3(as_type<float>(words[record + 1u]),
+                           as_type<float>(words[record + 2u]),
+                           as_type<float>(words[record + 3u]));
+    return factor * cardSurfaceTexture(words, record + 6u, uv).rgb;
 }
 
 // bit7 validity, bits[3:7) transmission UNorm4, bits[0:3) thickness UNorm3
@@ -193,10 +234,65 @@ static float2 cardOctEncode(float3 n) {
 }
 
 struct CardCapturePSOut {
-    float4 albedo     [[color(0)]];   // rgba8  = base_color, alpha 1
+    float4 albedo     [[color(0)]];   // rgba8  = base_color, alpha transport/validity
     float4 normal     [[color(1)]];   // rg16f  = oct-encoded world normal
     float  axis_depth [[color(2)]];   // r32f   = dot(world_pos - center, fwd)
 };
+
+struct CardCaptureSurfacePSOut {
+    float4 albedo     [[color(0)]];
+    float4 normal     [[color(1)]];
+    float  axis_depth [[color(2)]];
+    float4 emission   [[color(3)]];   // rgba16f = linear surface Le
+};
+
+static inline CardCapturePSOut cardCaptureCommon(
+    CardCaptureVSOut IN,
+    constant CardParams& cb,
+    device const uint* mats,
+    texture2d_array<float> albedo_textures,
+    sampler texture_sampler,
+    texture2d_array<float> orm_textures,
+    thread float2& out_scaled_uv)
+{
+    CardMaterialInfo mat = cardLoadMaterial(mats, IN.material_id);
+    if (!all(isfinite(mat.albedo_tint)) || !all(isfinite(mat.uv_scale)) ||
+        any(mat.albedo_tint < float3(0.0f))) discard_fragment();
+    float2 scaled_uv = fract(IN.uv * mat.uv_scale);
+    out_scaled_uv = scaled_uv;
+
+    float4 albedo_sample = float4(1.0f);
+    const uint layers = albedo_textures.get_array_size();
+    if (mat.albedo_texture_idx != 0xFFFFFFFFu) {
+        if (mat.albedo_texture_idx >= layers) discard_fragment();
+        albedo_sample = albedo_textures.sample(texture_sampler, scaled_uv, mat.albedo_texture_idx);
+    }
+    float3 base_color = albedo_sample.rgb * mat.albedo_tint;
+    if (cb.misc.w > 0.5f) {
+        uint base = IN.material_id * 12u;
+        uint ormLayer = mats[base + 2u];
+        float metallic = as_type<float>(mats[base + 6u]);
+        if (ormLayer < orm_textures.get_array_size()) {
+            metallic = orm_textures.sample(texture_sampler, scaled_uv, ormLayer, level(0.0f)).b;
+        }
+        if (!isfinite(metallic)) discard_fragment();
+        base_color *= 1.0f - clamp(metallic, 0.0f, 1.0f);
+    }
+
+    const float axis_depth = dot(IN.world_pos - cb.center.xyz, cb.fwd.xyz);
+    if (!all(isfinite(base_color)) || !all(isfinite(IN.normal)) ||
+        dot(IN.normal, IN.normal) < 1e-8f || !isfinite(axis_depth) || axis_depth < 0.0f)
+        discard_fragment();
+
+    float3 N = normalize(IN.normal);
+    if (dot(N, cb.fwd.xyz) > 0.0f) N = -N;
+
+    CardCapturePSOut OUT;
+    OUT.albedo = float4(base_color, float(cardEncodeTransportAlpha(mat.flags)) / 255.0f);
+    OUT.normal = float4(cardOctEncode(N), 0.0f, 1.0f);
+    OUT.axis_depth = axis_depth;
+    return OUT;
+}
 
 fragment CardCapturePSOut card_capture_fragment(
     CardCaptureVSOut IN              [[stage_in]],
@@ -205,30 +301,34 @@ fragment CardCapturePSOut card_capture_fragment(
     constant CardParams& cb          [[buffer(0)]],
     device const uint* mats          [[buffer(9)]],
     texture2d_array<float> albedo_textures [[texture(10)]],
-    sampler texture_sampler          [[sampler(11)]])
+    sampler texture_sampler          [[sampler(11)]],
+    texture2d_array<float> orm_textures    [[texture(12)]])
 {
-    CardMaterialInfo mat = cardLoadMaterial(mats, IN.material_id);
-    float2 scaled_uv = fract(IN.uv);
-    float4 albedo_sample = float4(1.0f);
-    const uint layers = albedo_textures.get_array_size();
-    if (mat.albedo_texture_idx != 0xFFFFFFFFu) {
-        if (mat.albedo_texture_idx >= layers) discard_fragment();
-        albedo_sample = albedo_textures.sample(texture_sampler, scaled_uv, mat.albedo_texture_idx);
-    }
-    const float3 base_color = albedo_sample.rgb * mat.albedo_tint;
-    const float axis_depth = dot(IN.world_pos - cb.center.xyz, cb.fwd.xyz);
-    if (!all(isfinite(base_color)) || !all(isfinite(IN.normal)) ||
-        dot(IN.normal, IN.normal) < 1e-8f || !isfinite(axis_depth) || axis_depth < 0.0f)
-        discard_fragment();
+    (void)front_facing;
+    float2 scaled_uv;
+    return cardCaptureCommon(IN, cb, mats, albedo_textures, texture_sampler, orm_textures, scaled_uv);
+}
 
-    float3 N = normalize(IN.normal);
-    // Mirroring the card projection must not reverse the physical normal.
-    if (dot(N, cb.fwd.xyz) > 0.0f) N = -N;
+fragment CardCaptureSurfacePSOut card_capture_surface_fragment(
+    CardCaptureVSOut IN              [[stage_in]],
+    bool front_facing                [[front_facing]],
 
-    CardCapturePSOut OUT;
-    OUT.albedo = float4(base_color,
-                        float(cardEncodeTransportAlpha(mat.flags)) / 255.0f);
-    OUT.normal = float4(cardOctEncode(N), 0.0f, 1.0f);
-    OUT.axis_depth = axis_depth;
+    constant CardParams& cb          [[buffer(0)]],
+    device const uint* mats          [[buffer(9)]],
+    texture2d_array<float> albedo_textures [[texture(10)]],
+    sampler texture_sampler          [[sampler(11)]],
+    texture2d_array<float> orm_textures    [[texture(12)]])
+{
+    (void)front_facing;
+    float2 scaled_uv;
+    CardCapturePSOut base = cardCaptureCommon(IN, cb, mats, albedo_textures, texture_sampler, orm_textures, scaled_uv);
+    uint surfaceWords = as_type<uint>(cb.misc.z);
+    uint surface = cardSurfaceRecord(mats, surfaceWords, IN.material_id);
+    if (!cardSurfaceCovered(mats, surface, scaled_uv)) discard_fragment();
+    CardCaptureSurfacePSOut OUT;
+    OUT.albedo = base.albedo;
+    OUT.normal = base.normal;
+    OUT.axis_depth = base.axis_depth;
+    OUT.emission = float4(cardSurfaceEmission(mats, surface, scaled_uv, dot(IN.normal, cb.fwd.xyz) < 0.0f), 1.0f);
     return OUT;
 }

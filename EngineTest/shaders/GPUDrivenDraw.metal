@@ -48,6 +48,14 @@ struct GBufferOutput {
     float2 velocity [[color(3)]];
 };
 
+struct GBufferSurfaceOutput {
+    float4 albedo   [[color(0)]];
+    float4 normal   [[color(1)]];
+    float4 orm      [[color(2)]];
+    float2 velocity [[color(3)]];
+    float4 emission [[color(4)]];
+};
+
 // Constants per draw
 struct DrawConstants {
     // --- Existing fields (DO NOT REORDER) ---
@@ -62,7 +70,9 @@ struct DrawConstants {
     float4x4 prev_view_matrix;
     float4x4 prev_proj_matrix;
     uint has_prev_frame;
-    uint padding2[3];
+    uint debug_mode;
+    uint surface_word_count;
+    uint padding2;
     float2 jitter;
     float2 prev_jitter;
 };
@@ -332,13 +342,19 @@ fragment GBufferOutput gpu_driven_fragment_shader(
 
     out.albedo = float4(baseColor, 1.0);
 
-    // Match the frozen two-sided Vulkan receiver orientation. Preserve the
-    // authored UV-frame handedness while orienting N to the visible surface.
+    // Orient the geometric normal towards the eye in either view convention
+    // (RH Sponza and LH PrimalPlayer). Orthographic rays are parallel to view Z;
+    // perspective rays pass through the eye.
     float3 sourceN = normalize(in.normal);
     float3 T = normalize(in.tangent);
     float handedness = dot(cross(sourceN, T), in.bitangent) < 0.0f ? -1.0f : 1.0f;
     float3 N = sourceN;
-    float3 geometricNormal = normalize(cross(dfdy(in.worldPosition), dfdx(in.worldPosition)));
+    float3 geometricNormal = cross(dfdy(in.worldPosition), dfdx(in.worldPosition));
+    float3 viewPos = (uniforms.view_matrix * float4(in.worldPosition, 1.0f)).xyz;
+    float3 viewGeom = (uniforms.view_matrix * float4(geometricNormal, 0.0f)).xyz;
+    float3 toEye = (uniforms.proj_matrix[3].w != 0.0f) ? float3(0.0f, 0.0f, -viewPos.z) : -viewPos;
+    if (dot(viewGeom, toEye) < 0.0f) geometricNormal = -geometricNormal;
+    geometricNormal = normalize(geometricNormal);
     if (dot(N, geometricNormal) < 0.0f) N = -N;
     float3 B = normalize(cross(N, T)) * handedness;
 
@@ -393,6 +409,145 @@ fragment GBufferOutput gpu_driven_fragment_shader(
         out.velocity = currentNDC - previousNDC;
     } else {
         out.velocity = float2(0.0, 0.0);
+    }
+
+    return out;
+}
+
+static inline uint gdSurfaceRecord(device const uint* words, uint wordCount, uint id) {
+    if (wordCount < 4u || words[wordCount - 4u] != 0x534d4154u || words[wordCount - 3u] != 1u ||
+        id >= words[wordCount - 2u]) return 0u;
+    uint index = words[wordCount - 1u] + 12u * id;
+    return (index + 12u <= wordCount - 4u && (words[index] & 1u) != 0u) ? index : 0u;
+}
+
+static inline float4 gdSurfaceTexel(device const uint* words, uint offset, int2 pixel, int2 size) {
+    int2 p = (pixel % size + size) % size;
+    uint packed = words[offset + uint(p.y * size.x + p.x)];
+    float4 color = float4(
+        float(packed & 0xffu) / 255.0f,
+        float((packed >> 8u) & 0xffu) / 255.0f,
+        float((packed >> 16u) & 0xffu) / 255.0f,
+        float((packed >> 24u) & 0xffu) / 255.0f);
+    color.rgb = select(color.rgb / 12.92f, pow((color.rgb + 0.055f) / 1.055f, float3(2.4f)), color.rgb > float3(0.04045f));
+    return color;
+}
+
+static inline float4 gdSurfaceTexture(device const uint* words, uint field, float2 uv) {
+    uint offset = words[field];
+    int2 size = int2(words[field + 1u], words[field + 2u]);
+    if (size.x == 0 || size.y == 0) return float4(1.0f);
+    float2 pixel = fract(uv) * float2(size) - 0.5f;
+    int2 p = int2(floor(pixel));
+    float2 w = fract(pixel);
+    return mix(mix(gdSurfaceTexel(words, offset, p, size), gdSurfaceTexel(words, offset, p + int2(1, 0), size), w.x),
+               mix(gdSurfaceTexel(words, offset, p + int2(0, 1), size), gdSurfaceTexel(words, offset, p + int2(1, 1), size), w.x), w.y);
+}
+
+static inline bool gdSurfaceCovered(device const uint* words, uint record, float2 uv) {
+    return record == 0u || (words[record] & 2u) == 0u ||
+        as_type<float>(words[record + 4u]) * gdSurfaceTexture(words, record + 9u, uv).a >= as_type<float>(words[record + 5u]);
+}
+
+static inline float3 gdSurfaceEmission(device const uint* words, uint record, float2 uv, bool front) {
+    if (record == 0u || (!front && (words[record] & 4u) == 0u)) return float3(0.0f);
+    float3 factor = float3(
+        as_type<float>(words[record + 1u]),
+        as_type<float>(words[record + 2u]),
+        as_type<float>(words[record + 3u]));
+    return factor * gdSurfaceTexture(words, record + 6u, uv).rgb;
+}
+
+fragment GBufferSurfaceOutput gpu_driven_surface_fragment_shader(
+    VertexOut in [[stage_in]],
+    constant DrawConstants& uniforms [[buffer(0)]],
+    device const uint* material_words [[buffer(9)]],
+    texture2d_array<float> albedo_textures [[texture(10)]],
+    texture2d_array<float> normal_textures [[texture(11)]],
+    texture2d_array<float> orm_textures [[texture(12)]],
+    sampler texture_sampler [[sampler(13)]])
+{
+    GBufferSurfaceOutput out;
+
+    const uint material_base = in.materialID * 12u;
+    const uint albedo_texture_idx = material_words[material_base + 0u];
+    const uint normal_texture_idx = material_words[material_base + 1u];
+    const uint orm_texture_idx = material_words[material_base + 2u];
+    const float3 albedo_tint = float3(
+        as_type<float>(material_words[material_base + 3u]),
+        as_type<float>(material_words[material_base + 4u]),
+        as_type<float>(material_words[material_base + 5u]));
+    const float metallic_factor = as_type<float>(material_words[material_base + 6u]);
+    const float roughness_factor = as_type<float>(material_words[material_base + 7u]);
+    const float2 uv_scale = float2(
+        as_type<float>(material_words[material_base + 9u]),
+        as_type<float>(material_words[material_base + 10u]));
+    const uint material_flags = material_words[material_base + 11u];
+
+    float2 scaled_uv = in.uv * uv_scale;
+    const float2 albedo_dx = dfdx(scaled_uv);
+    const float2 albedo_dy = dfdy(scaled_uv);
+
+    float3 sourceN = normalize(in.normal);
+    float3 T = normalize(in.tangent);
+    float handedness = dot(cross(sourceN, T), in.bitangent) < 0.0f ? -1.0f : 1.0f;
+    float3 N = sourceN;
+    float3 geometricNormal = cross(dfdy(in.worldPosition), dfdx(in.worldPosition));
+    float3 viewPos = (uniforms.view_matrix * float4(in.worldPosition, 1.0f)).xyz;
+    float3 viewGeom = (uniforms.view_matrix * float4(geometricNormal, 0.0f)).xyz;
+    float3 toEye = (uniforms.proj_matrix[3].w != 0.0f) ? float3(0.0f, 0.0f, -viewPos.z) : -viewPos;
+    if (dot(viewGeom, toEye) < 0.0f) geometricNormal = -geometricNormal;
+    geometricNormal = normalize(geometricNormal);
+    if (dot(N, geometricNormal) < 0.0f) N = -N;
+    float3 B = normalize(cross(N, T)) * handedness;
+
+    const uint surfaceRec = gdSurfaceRecord(material_words, uniforms.surface_word_count, in.materialID);
+    const float2 frac_uv = fract(scaled_uv);
+    if (!gdSurfaceCovered(material_words, surfaceRec, frac_uv)) {
+        discard_fragment();
+    }
+    out.emission = float4(gdSurfaceEmission(material_words, surfaceRec, frac_uv, dot(sourceN, geometricNormal) >= 0.0f), 1.0f);
+
+    uint albedo_array_size = albedo_textures.get_array_size();
+    float4 albedo_sample = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (albedo_texture_idx != 0xFFFFFFFFu && albedo_texture_idx < albedo_array_size) {
+        albedo_sample = albedo_textures.sample(texture_sampler, scaled_uv, albedo_texture_idx, gradient2d(albedo_dx, albedo_dy));
+    }
+    out.albedo = float4(albedo_sample.rgb * albedo_tint, 1.0f);
+
+    uint normal_array_size = normal_textures.get_array_size();
+    if (normal_texture_idx != 0xFFFFFFFFu && normal_texture_idx < normal_array_size) {
+        float3 normalSample = normal_textures.sample(texture_sampler, scaled_uv, normal_texture_idx, level(0.0f)).rgb;
+        if (length(normalSample) > 0.1f) {
+            float3 tangentNormal = normalSample * 2.0f - 1.0f;
+            float3x3 TBN = float3x3(T, B, N);
+            out.normal = float4(normalize(TBN * tangentNormal) * 0.5f + 0.5f, 1.0f);
+        } else {
+            out.normal = float4(N * 0.5f + 0.5f, 1.0f);
+        }
+    } else {
+        out.normal = float4(N * 0.5f + 0.5f, 1.0f);
+    }
+
+    float occlusion = 1.0f;
+    float roughness = roughness_factor;
+    float metallic = metallic_factor;
+    uint orm_array_size = orm_textures.get_array_size();
+    if (orm_texture_idx != 0xFFFFFFFFu && orm_texture_idx < orm_array_size) {
+        float4 orm_sample = orm_textures.sample(texture_sampler, scaled_uv, orm_texture_idx, level(0.0f));
+        occlusion = orm_sample.r;
+        roughness = orm_sample.g;
+        metallic = orm_sample.b;
+    }
+    const float transmission = float((material_flags >> 8u) & 0xFFu) / 255.0f;
+    out.orm = float4(occlusion, roughness, metallic, transmission);
+
+    if (uniforms.has_prev_frame) {
+        float2 currentNDC = in.currentPos.xy / in.currentPos.w;
+        float2 previousNDC = in.previousPos.xy / in.previousPos.w;
+        out.velocity = currentNDC - previousNDC;
+    } else {
+        out.velocity = float2(0.0f, 0.0f);
     }
 
     return out;

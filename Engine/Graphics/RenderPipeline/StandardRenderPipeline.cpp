@@ -213,20 +213,21 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
         PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] snapshot exceeds storage range: " << bytes;
         return frame;
     }
-    if (slot.capacity < bytes) {
+    const u64 allocBytes = std::max<u64>(bytes, 512);
+    if (slot.capacity < allocBytes) {
         BufferDesc desc{};
-        desc.size = bytes;
+        desc.size = allocBytes;
         desc.type = BufferType::Structured;
         desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
         desc.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
         auto replacement = device_->CreateBuffer(desc);
         if (replacement == handles::INVALID_RESOURCE) {
-            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] allocation failed: " << bytes;
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] allocation failed: " << allocBytes;
             return frame;
         }
         if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
         slot.table = replacement;
-        slot.capacity = bytes;
+        slot.capacity = allocBytes;
     }
     bool geometryReady = false;
     u64 rasterGeometryDigest=0;
@@ -298,7 +299,9 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
         pages = world_shadow_atlas_.AddPass(graph, nanite::GPUDrivenDrawPipeline::Get(), *scene_snapshot_,
                                             world_light_records_, index, world_shadow_pages_,surface_scene_epoch_,rasterGeometryDigest);
     frame.shadow_atlas_rg = pages.depth_rg;
-    frame.shadow_atlas = pages.count ? pages.depth : black_texture_;
+    frame.shadow_atlas = pages.count
+        ? pages.depth
+        : (device_->GetPlatform() == RHIPlatform::Metal ? handles::INVALID_RESOURCE : black_texture_);
     frame.shadow_views = pages.count ? pages.views : slot.table;
     frame.shadow_view_bytes = pages.count ? u64(pages.count) * 80 : 16;
     frame.sun_depth.fill(black_texture_);
@@ -362,17 +365,18 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
         if (boundBytes && cacheRequested && world_sun_bounds_generation_<0xffffffu)
             sun.owner[2] |= u32(world_sun_bounds_generation_)<<8;
         const u64 bytes=sizeof(sun)+boundBytes;
-        if (slot.sun_capacity < bytes) {
+        const u64 sunAllocBytes = std::max<u64>(bytes, 288);
+        if (slot.sun_capacity < sunAllocBytes) {
             BufferDesc desc{};
             desc.name = "WorldSunCascades";
-            desc.size = bytes;
+            desc.size = sunAllocBytes;
             desc.type = BufferType::Structured;
             desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
             desc.bindFlags = u32(BufferUsageFlags::Storage);
             const auto buffer=device_->CreateBuffer(desc);
             if (buffer!=handles::INVALID_RESOURCE) {
                 if(slot.sun_info!=handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.sun_info);
-                slot.sun_info=buffer; slot.sun_capacity=bytes; slot.sun_generation=0;
+                slot.sun_info=buffer; slot.sun_capacity=sunAllocBytes; slot.sun_generation=0;
             }
         }
         if (slot.sun_capacity>=sizeof(sun) && slot.sun_info != handles::INVALID_RESOURCE) {
@@ -446,6 +450,34 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
     frame.table = slot.table;
     frame.table_bytes = bytes;
     UploadWorldLightCandidates(index,frame);
+    if (device_->GetPlatform() == RHIPlatform::Metal) {
+        if (slot.metal_meta == handles::INVALID_RESOURCE) {
+            BufferDesc mdesc{};
+            mdesc.name = "WorldLightMetalMeta";
+            mdesc.size = sizeof(WorldLightMetalMeta);
+            mdesc.type = BufferType::Constant;
+            mdesc.usage = mdesc.memoryUsage = GPUMemoryUsage::Dynamic;
+            mdesc.bindFlags = u32(BufferUsageFlags::Uniform);
+            slot.metal_meta = device_->CreateBuffer(mdesc);
+        }
+        if (slot.metal_meta != handles::INVALID_RESOURCE) {
+            WorldLightMetalMeta meta{};
+            if (geometryReady) {
+                meta.geom_counts[0] = u32(frame.geometry_bytes[0] / sizeof(ray_geometry::Node));
+                meta.geom_counts[1] = u32(frame.geometry_bytes[1] / sizeof(ray_geometry::Node));
+                meta.geom_counts[2] = u32(frame.geometry_bytes[2] / sizeof(ray_geometry::Triangle));
+                meta.geom_counts[3] = u32(frame.geometry_bytes[3] / sizeof(ray_geometry::Instance));
+            }
+            meta.surface_words = u32(frame.surface_table_bytes / sizeof(u32));
+            meta.surface_geom_words = u32(frame.surface_geometry_bytes / sizeof(u32));
+            meta.grid_words = u32(frame.candidate_bytes / sizeof(u32));
+            meta.sun_bounds_vec4s = frame.sun_info_bytes > 272 ? u32((frame.sun_info_bytes - 272) / 16) : 0u;
+            meta.shadow_pages = u32(frame.shadow_view_bytes / 80);
+            meta.analytic_records = u32(world_light_records_.size());
+            device_->UpdateBufferData(slot.metal_meta, &meta, sizeof(meta), 0);
+            frame.metal_meta = slot.metal_meta;
+        }
+    }
     frame.slot = index;
     return frame;
 }
@@ -1891,8 +1923,22 @@ static void SelfLoadInlineIncludes(std::string& source, const std::string& dir,
             if (q0 != std::string::npos && q1 > q0) {
                 std::string name = trimmed.substr(q0 + 1, q1 - q0 - 1);
                 if (included.insert(name).second) {
-                    std::string inc = SelfLoadReadFile(dir + name);
-                    SelfLoadInlineIncludes(inc, dir, included, depth + 1);
+                    std::string resolvedPath = dir + name;
+                    std::string inc = SelfLoadReadFile(resolvedPath);
+                    if (inc.empty()) {
+                        resolvedPath = SelfLoadResolve(std::string("Engine/Graphics/Metal/shaders/") + name);
+                        inc = SelfLoadReadFile(resolvedPath);
+                    }
+                    if (inc.empty()) {
+                        resolvedPath = SelfLoadResolve(std::string("Engine/Graphics/Metal/shaders/Lumen/") + name);
+                        inc = SelfLoadReadFile(resolvedPath);
+                    }
+                    std::string incDir = dir;
+                    if (!inc.empty()) {
+                        auto slash = resolvedPath.find_last_of("/\\");
+                        if (slash != std::string::npos) incDir = resolvedPath.substr(0, slash + 1);
+                    }
+                    SelfLoadInlineIncludes(inc, incDir, included, depth + 1);
                     result += inc;
                     result += '\n';
                 }
@@ -2091,38 +2137,50 @@ void StandardRenderPipeline::InitializeSubsystems() {
 #ifndef __EMSCRIPTEN__
     // 编辑器路径（无 SetShaderHandles 引导）先自加载 RG 必需着色器，
     // 否则 blit/deferred/gi_gather/fusion 系模块全部 INVALID、RG 输出链空转。
-    world_lights_enabled_ = (product_world_gi_ && device_->GetPlatform() == RHIPlatform::Vulkan) ||
-                            WantsWorldLights(device_->GetPlatform());
+    const auto wlPlatform = device_->GetPlatform();
+    world_lights_enabled_ = (product_world_gi_ && (wlPlatform == RHIPlatform::Vulkan || wlPlatform == RHIPlatform::Metal)) ||
+                            WantsWorldLights(wlPlatform);
     u32 bounceSamples = 0;
-    if (const char* option = std::getenv("PRIMAL_VK_WORLD_BOUNCE_SAMPLES"); option) {
+    const char* bounceSamplesOpt = std::getenv("PRIMAL_WORLD_BOUNCE_SAMPLES");
+    if (!bounceSamplesOpt) bounceSamplesOpt = std::getenv("PRIMAL_VK_WORLD_BOUNCE_SAMPLES");
+    if (bounceSamplesOpt) {
         for (u32 count : {64u, 128u, 256u, 512u}) {
-            if (std::to_string(count) == option) bounceSamples = count;
+            if (std::to_string(count) == bounceSamplesOpt) bounceSamples = count;
         }
     }
     if (const char* option = std::getenv("PRIMAL_VK_WORLD_BOUNCE_REFERENCE");
         option && std::strcmp(option, "1") == 0) bounceSamples = 2048;
     world_bounce_requested_ = world_lights_enabled_ && bounceSamples != 0;
     if (world_bounce_requested_) {
-        auto bytes = SelfLoadShaderSource("Lumen/WorldBounceReference.comp", device_->GetPlatform(), ShaderStage::Compute, "");
+        const bool isMetalBounce = wlPlatform == RHIPlatform::Metal;
+        auto bytes = SelfLoadShaderSource(isMetalBounce ? "WorldBounceReference.metal" : "Lumen/WorldBounceReference.comp",
+                                          wlPlatform, ShaderStage::Compute, isMetalBounce ? "Lumen/" : "");
         const auto shader = bytes.empty() ? handles::INVALID_SHADER
-            : device_->CreateShader(bytes.data(),bytes.size(),ShaderStage::Compute,"main");
+            : device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Compute,
+                                    isMetalBounce ? "worldBounceReference" : "main");
         u32 spacing = 16;
-        if (const char* option = std::getenv("PRIMAL_VK_WORLD_BOUNCE_SPACING"); option && bounceSamples < 2048) {
-            for (u32 value : {32u,48u,64u}) if (std::to_string(value)==option) spacing = value;
+        const char* spacingOpt = std::getenv("PRIMAL_WORLD_BOUNCE_SPACING");
+        if (!spacingOpt) spacingOpt = std::getenv("PRIMAL_VK_WORLD_BOUNCE_SPACING");
+        if (spacingOpt && bounceSamples < 2048) {
+            for (u32 value : {32u,48u,64u}) if (std::to_string(value)==spacingOpt) spacing = value;
         }
         auto reconstruct = handles::INVALID_SHADER;
         if (spacing > 16) {
-            auto code = SelfLoadShaderSource("Lumen/WorldBounceReconstruct.comp",device_->GetPlatform(),ShaderStage::Compute,"");
-            if (!code.empty()) reconstruct = device_->CreateShader(code.data(),code.size(),ShaderStage::Compute,"main");
+            auto code = SelfLoadShaderSource(isMetalBounce ? "WorldBounceReconstruct.metal" : "Lumen/WorldBounceReconstruct.comp",
+                                             wlPlatform, ShaderStage::Compute, isMetalBounce ? "Lumen/" : "");
+            if (!code.empty()) reconstruct = device_->CreateShader(code.data(), code.size(), ShaderStage::Compute,
+                                                                   isMetalBounce ? "worldBounceReconstruct" : "main");
         }
         if (!world_bounce_reference_.Initialize(*device_,shader,render_width_,render_height_,bounceSamples,spacing,reconstruct))
             PRIMAL_LOG_STREAM(Error,"Render") << "[WorldBounceReference] initialization failed";
     }
     world_shadow_pages_ = 0;
-    if (const char* value = std::getenv("PRIMAL_VK_LIGHT_SHADOW_PAGES"); world_lights_enabled_ && value) {
+    const char* shadowPagesOpt = std::getenv("PRIMAL_LIGHT_SHADOW_PAGES");
+    if (!shadowPagesOpt) shadowPagesOpt = std::getenv("PRIMAL_VK_LIGHT_SHADOW_PAGES");
+    if (world_lights_enabled_ && shadowPagesOpt) {
         char* end = nullptr;
-        long requested = std::strtol(value, &end, 10);
-        if (end != value && !*end && requested >= 0 && requested <= WorldShadowAtlas::kPages)
+        long requested = std::strtol(shadowPagesOpt, &end, 10);
+        if (end != shadowPagesOpt && !*end && requested >= 0 && requested <= WorldShadowAtlas::kPages)
             world_shadow_pages_ = static_cast<u32>(requested);
     }
     SelfLoadPipelineShaders();
@@ -2304,19 +2362,27 @@ void StandardRenderPipeline::InitializeSubsystems() {
     const char* auditOption = std::getenv("PRIMAL_VK_SUN_SCREEN_AUDIT");
     const bool screenAudit = screenCache && auditOption && std::strcmp(auditOption, "1") == 0;
     if (world_lights_enabled_) {
-        auto loadWorldShader = [&](const char* name) {
-            auto bytes = SelfLoadShaderSource(name, device_->GetPlatform(), ShaderStage::Pixel, "");
-            return bytes.empty() ? handles::INVALID_SHADER :
-                   device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Pixel, "main");
-        };
-        if (screenCache) {
-            world_light_shader_ = loadWorldShader(screenAudit ? "Forward/DeferredLighting_world_atlas_screen_audit" :
-                                                                "Forward/DeferredLighting_world_atlas_screen");
-            screenCache = world_light_shader_ != handles::INVALID_SHADER;
-        }
-        if (!screenCache) {
-            world_light_shader_ = loadWorldShader(world_shadow_pages_ ? "Forward/DeferredLighting_world_atlas" :
-                                                                       "Forward/DeferredLighting_world");
+        if (device_->GetPlatform() == RHIPlatform::Metal) {
+            auto bytes = SelfLoadShaderSource("DeferredLighting_world.metal", RHIPlatform::Metal, ShaderStage::Pixel, "Forward/");
+            const char* entry = world_shadow_pages_ ? "fragmentLighting_world_atlas" : "fragmentLighting_world";
+            world_light_shader_ = bytes.empty() ? handles::INVALID_SHADER
+                : device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Pixel, entry);
+            screenCache = false;
+        } else {
+            auto loadWorldShader = [&](const char* name) {
+                auto bytes = SelfLoadShaderSource(name, device_->GetPlatform(), ShaderStage::Pixel, "");
+                return bytes.empty() ? handles::INVALID_SHADER :
+                       device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Pixel, "main");
+            };
+            if (screenCache) {
+                world_light_shader_ = loadWorldShader(screenAudit ? "Forward/DeferredLighting_world_atlas_screen_audit" :
+                                                                    "Forward/DeferredLighting_world_atlas_screen");
+                screenCache = world_light_shader_ != handles::INVALID_SHADER;
+            }
+            if (!screenCache) {
+                world_light_shader_ = loadWorldShader(world_shadow_pages_ ? "Forward/DeferredLighting_world_atlas" :
+                                                                           "Forward/DeferredLighting_world");
+            }
         }
         if (world_light_shader_ == handles::INVALID_SHADER)
             PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] missing deferred world-light shader";
@@ -2542,6 +2608,7 @@ void StandardRenderPipeline::ShutdownSubsystems() {
     for (auto& slot : world_light_slots_) {
         if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
         if (slot.sun_info != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.sun_info);
+        if (slot.metal_meta != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.metal_meta);
         if (slot.surface_geometry != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.surface_geometry);
         if (slot.candidates != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.candidates);
         slot = {};

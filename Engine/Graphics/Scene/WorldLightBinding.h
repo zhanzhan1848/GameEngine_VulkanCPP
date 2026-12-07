@@ -9,9 +9,34 @@
 namespace primal::graphics {
 
 inline bool WantsWorldLights(rhi::RHIPlatform platform) {
-    const char* option = std::getenv("PRIMAL_VK_WORLD_LIGHTS");
-    return platform == rhi::RHIPlatform::Vulkan && option && std::strcmp(option, "1") == 0;
+    if (const char* shared = std::getenv("PRIMAL_WORLD_LIGHTS");
+        shared && std::strcmp(shared, "1") == 0 &&
+        (platform == rhi::RHIPlatform::Vulkan || platform == rhi::RHIPlatform::Metal)) {
+        return true;
+    }
+    if (platform == rhi::RHIPlatform::Vulkan) {
+        const char* option = std::getenv("PRIMAL_VK_WORLD_LIGHTS");
+        return option && std::strcmp(option, "1") == 0;
+    }
+    if (platform == rhi::RHIPlatform::Metal) {
+        const char* option = std::getenv("PRIMAL_METAL_WORLD_LIGHTS");
+        return option && std::strcmp(option, "1") == 0;
+    }
+    return false;
 }
+
+// Companion element-count metadata for Metal MSL (where raw device pointers have no .length()).
+struct alignas(16) WorldLightMetalMeta {
+    u32 geom_counts[4]{};
+    u32 surface_words{};
+    u32 surface_geom_words{};
+    u32 grid_words{};
+    u32 sun_bounds_vec4s{};
+    u32 shadow_pages{};
+    u32 analytic_records{};
+    u32 _pad[2]{};
+};
+static_assert(sizeof(WorldLightMetalMeta) == 48, "WorldLightMetalMeta ABI");
 
 struct WorldLightBinding {
     rhi::ResourceHandle table{rhi::handles::INVALID_RESOURCE};
@@ -44,6 +69,7 @@ struct WorldLightBinding {
     rendergraph::RGResourceHandle surface_emission_rg{};
     std::array<rhi::ResourceHandle, 4> sun_depth{};
     std::array<rendergraph::RGResourceHandle, 4> sun_depth_rg{};
+    rhi::ResourceHandle metal_meta{rhi::handles::INVALID_RESOURCE};
 };
 
 } // namespace primal::graphics

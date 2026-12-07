@@ -108,6 +108,9 @@ public:
     MTL::Texture* GetNullTextureFallback();
     /// 深度比较槽位（SampledDepthImage）专用回退（1×1 d32 = 1.0，远平面）。
     MTL::Texture* GetNullDepthFallback();
+    bool SupportsDepthAttachmentRectClear() const override { return true; }
+    MTL::RenderPipelineState* GetDepthRectClearPipeline();
+    MTL::DepthStencilState* GetDepthRectClearDepthState();
 
     /**
      * @brief 获取命令缓冲区对象 (内部使用)
@@ -360,6 +363,8 @@ private:
     // null 绑定回退纹理（惰性创建，设备生命周期持有）
     MTL::Texture* nullTexFallback_{nullptr};
     MTL::Texture* nullDepthFallback_{nullptr};
+    MTL::RenderPipelineState* depthRectClearPipeline_{nullptr};
+    MTL::DepthStencilState* depthRectClearDepthState_{nullptr};
     
     // Shader 依赖图: ShaderHandle -> [PipelineHandle]
     std::mutex pipelineDependencyMutex_;
