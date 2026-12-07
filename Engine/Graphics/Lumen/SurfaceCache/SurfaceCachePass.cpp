@@ -1617,9 +1617,11 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         b[15].readonly = true;
         std::vector<DescriptorSetLayoutBinding> layoutBindings(std::begin(bindings), std::end(bindings));
         if (world_lights_) {
-            layoutBindings.push_back({33, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
-            layoutBindings.push_back({31, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
-            layoutBindings.push_back({32, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
+            for (u32 binding : {33u, 31u, 32u}) {
+                DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
+                item.readonly = true;
+                layoutBindings.push_back(item);
+            }
             layoutBindings.push_back({29, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});
             layoutBindings.push_back({30, DescriptorType::Sampler, 1, ShaderStage::Compute, nullptr});
             for (u32 binding = 17; binding < 22; ++binding) {
@@ -1630,9 +1632,17 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         }
         if (shadow_atlas_) {
             layoutBindings.push_back({34, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
-            layoutBindings.push_back({22, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
+            {
+                DescriptorSetLayoutBinding item{22, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
+                item.readonly = true;
+                layoutBindings.push_back(item);
+            }
             layoutBindings.push_back({23, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});
-            layoutBindings.push_back({24, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
+            {
+                DescriptorSetLayoutBinding item{24, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
+                item.readonly = true;
+                layoutBindings.push_back(item);
+            }
             for (u32 b=25; b<29; ++b)
                 layoutBindings.push_back({b, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});
         }

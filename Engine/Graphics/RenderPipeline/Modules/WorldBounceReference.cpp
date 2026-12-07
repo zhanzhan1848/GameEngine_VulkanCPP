@@ -334,11 +334,14 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
             device_->UpdateBufferData(slot.uniform,&view,sizeof(view),0);
             auto* cmd = ctx.cmdBuffer;
             if (device_->GetPlatform() == RHIPlatform::D3D12) {
-                ResourceBarrier workUav{};
-                workUav.resource = slot.work;
-                workUav.beforeState = ResourceState::General;
-                workUav.afterState = ResourceState::UnorderedAccess;
-                cmd->InsertBarrier(&workUav, 1);
+                ResourceBarrier uavBarriers[2]{};
+                uavBarriers[0].resource = slot.work;
+                uavBarriers[0].beforeState = ResourceState::Unknown;
+                uavBarriers[0].afterState = ResourceState::UnorderedAccess;
+                uavBarriers[1].resource = cache_buffer_;
+                uavBarriers[1].beforeState = ResourceState::Unknown;
+                uavBarriers[1].afterState = ResourceState::UnorderedAccess;
+                cmd->InsertBarrier(uavBarriers, 2);
             }
             cmd->MemoryBarrier(PipelineStage::Host | PipelineStage::AllCommands,PipelineStage::ComputeShader,
                                AccessFlag::HostWrite | AccessFlag::MemoryWrite,AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
@@ -376,6 +379,13 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
                 builder.Write(filtered,ResourceState::UnorderedAccess);
             }, [this,slot](const Pass&,RenderGraphContext& context) {
                 auto* cmd = context.cmdBuffer;
+                if (device_->GetPlatform() == RHIPlatform::D3D12) {
+                    ResourceBarrier cacheSrv{};
+                    cacheSrv.resource = cache_buffer_;
+                    cacheSrv.beforeState = ResourceState::Unknown;
+                    cacheSrv.afterState = ResourceState::ShaderResource;
+                    cmd->InsertBarrier(&cacheSrv, 1);
+                }
                 cmd->MemoryBarrier(PipelineStage::ComputeShader,PipelineStage::ComputeShader,
                                    AccessFlag::ShaderWrite,AccessFlag::ShaderRead);
                 cmd->BindComputePipeline(reconstruct_pipeline_);

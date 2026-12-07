@@ -705,10 +705,13 @@ EDITOR_INTERFACE u32 EntityGetWorldAABB(id::id_type id, f32* out_min, f32* out_m
 namespace {
 StandardRenderPipeline* g_owned_pipeline = nullptr;
 
-// This offscreen entry waits for each Vulkan command before releasing it. Keep
+// This offscreen entry waits for each submitted command before releasing it. Keep
 // the proof slot-specific when switching between editor and runtime frames.
-std::array<bool, 3> g_editor_slot_completed{};
+// Fresh slots 0..2 have zero in-flight GPU work (matching RenderSystem's pre-signaled fences).
+std::array<bool, 3> g_editor_slot_completed{true, true, true};
 void publish_editor_completion(rhi::RHIDeviceBase* device, u32 index) {
+    if (!device) return;
+    device->FrameSlotCompletions().Invalidate();
     if (g_editor_slot_completed[index]) {
         device->FrameSlotCompletions().Publish(index);
         g_editor_slot_completed[index] = false;
@@ -1128,7 +1131,7 @@ EDITOR_INTERFACE void DestroyStandardRenderPipeline() {
     stop_fluid_session();
     destroy_float_sphere_mesh_cache();
     if (g_owned_pipeline) {
-        g_editor_slot_completed = {};
+        g_editor_slot_completed = {true, true, true};
         g_owned_pipeline->Shutdown();
         delete g_owned_pipeline;
         g_owned_pipeline = nullptr;
@@ -1686,8 +1689,18 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
             return 1;
         }
     } else {
+        auto* device = p->GetDevice();
+        const u32 slot = static_cast<u32>(p->GetFrameCount() % 3);
+        const bool d3d12Frame = device && device->GetPlatform() == rhi::RHIPlatform::D3D12;
+        if (d3d12Frame) device->BeginFrame();
         p->Render(*scene, view, entry->texture->GetHandle(), desc,
                   rhi::handles::INVALID_SYNC);
+        // StandardRenderPipeline::Render waits on cmd->WaitForCompletion() before returning.
+        g_editor_slot_completed[slot] = true;
+        if (d3d12Frame) {
+            device->EndFrame();
+            return 1;
+        }
     }
 
     // Drain the RHI garbage collector. The default RenderSystem path
@@ -1787,14 +1800,17 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     finishD3D12Frame();
     if (!completed) return 0;
 
-    // GC drain（同 PipelineRenderFrameInternal，防 deferred-destroy 积压）。
-    if (auto* dev = graphics::get_rhi_device()) {
-        static std::atomic<u64> s_frame_counter{0};
-        const u64 cur = s_frame_counter.fetch_add(1, std::memory_order_relaxed) + 1;
-        const u64 completed = (cur > 3) ? (cur - 3) : 0;
-        auto& gc = dev->GetGarbageCollector();
-        gc.SetCurrentFrame(cur);
-        gc.Update(completed);
+    // GC drain（同 PipelineRenderFrameInternal，防 deferred-destroy 积压；
+    // D3D12 已在上方 BeginFrame/EndFrame 中驱动设备级 GC，避免双时钟竞争）。
+    if (!d3d12Frame) {
+        if (auto* dev = graphics::get_rhi_device()) {
+            static std::atomic<u64> s_frame_counter{0};
+            const u64 cur = s_frame_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+            const u64 completed = (cur > 3) ? (cur - 3) : 0;
+            auto& gc = dev->GetGarbageCollector();
+            gc.SetCurrentFrame(cur);
+            gc.Update(completed);
+        }
     }
     return capture.Finish(true);
 }
