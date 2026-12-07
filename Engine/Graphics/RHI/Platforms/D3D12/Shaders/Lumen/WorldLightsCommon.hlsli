@@ -332,85 +332,103 @@ bool wlEmitterExplicit(uint owner) { return false; }
 bool wlLightOwnsEmitter(uint owner) { return false; }
 #endif
 
-// --- BVH Any-Hit & Closest-Hit Traversal ---
+int wlHitCoverage(uint owner, uint primitive, float2 bary) {
+#ifdef WORLD_SURFACE_TABLE_REG
+    if (!wlSurfaceSnapshot()) return 1;
+    uint record;
+    float2 uv;
+    if (!wlSurfaceUV(owner, primitive, bary, record, uv)) return -1;
+    return smatCovered(wlHitSurfacesBuf, record, uv) ? 1 : 0;
+#else
+    return 1;
+#endif
+}
+
+// --- BVH Any-Hit & Closest-Hit Traversal (exact mirror of OpaqueSegment.glsl & GeometryFirstHit.glsl) ---
 int wlEnvironmentAnyHit(float3 origin, float3 direction, float nearT, float farT) {
-    uint topCount  = byteSize(wlGeomTopBuf) / 48u;
-    uint botCount  = byteSize(wlGeomBottomBuf) / 48u;
-    uint triCount  = byteSize(wlGeomTriBuf) / 48u;
-    uint instCount = byteSize(wlGeomInstBuf) / 64u;
+    uint topN  = byteSize(wlGeomTopBuf) / 48u;
+    uint botN  = byteSize(wlGeomBottomBuf) / 48u;
+    uint triN  = byteSize(wlGeomTriBuf) / 48u;
+    uint instN = byteSize(wlGeomInstBuf) / 64u;
     if (!wlFinite3(origin) || !wlFinite3(direction) || !wlFinite1(nearT) || !wlFinite1(farT) ||
-        !(farT > nearT) || topCount == 0u || botCount == 0u || triCount == 0u || instCount == 0u)
+        nearT < 0.0f || farT <= nearT || dot(direction, direction) <= 0.0f ||
+        topN == 0u || botN == 0u || triN == 0u || instN == 0u)
         return -1;
-    uint topStack[WL_GEOMETRY_NODE_STACK_MAX];
-    uint botStack[WL_GEOMETRY_NODE_STACK_MAX];
-    uint topSize = 0u;
-    WLNode root = wlLoadTopNode(0u);
-    if (!wlNodeValid(root)) return -1;
-    if (!wlBox(root, origin, direction, nearT, farT)) return 0;
-    topStack[topSize++] = 0u;
-    uint steps = 0u;
-    while (topSize > 0u) {
-        if (++steps > WL_GEOMETRY_MAX_STEPS) return -1;
-        uint idx = topStack[--topSize];
-        if (idx >= topCount) return -1;
-        WLNode n = wlLoadTopNode(idx);
-        if (!wlNodeValid(n)) return -1;
-        if (!wlBox(n, origin, direction, nearT, farT)) continue;
-        if (n.links.w == 0u) {
-            uint first = n.links.z;
-            uint count = n.links.y;
-            if (first + count > instCount) return -1;
-            for (uint ii = 0u; ii < count; ++ii) {
-                WLInstance inst = wlLoadInstance(first + ii);
-                if (!wlInstanceValid(inst)) return -1;
-                uint rootBot = inst.identity.x;
-                if (rootBot >= botCount) return -1;
-                float3 o = float3(dot(inst.inverse0, float4(origin, 1.0f)),
-                                  dot(inst.inverse1, float4(origin, 1.0f)),
-                                  dot(inst.inverse2, float4(origin, 1.0f)));
-                float3 d = float3(dot(inst.inverse0.xyz, direction),
-                                  dot(inst.inverse1.xyz, direction),
-                                  dot(inst.inverse2.xyz, direction));
-                if (!wlFinite3(o) || !wlFinite3(d)) return -1;
-                WLNode bRoot = wlLoadBottomNode(rootBot);
-                if (!wlNodeValid(bRoot)) return -1;
-                if (!wlBox(bRoot, o, d, nearT, farT)) continue;
-                uint botSize = 0u;
-                botStack[botSize++] = rootBot;
-                while (botSize > 0u) {
-                    if (++steps > WL_GEOMETRY_MAX_STEPS) return -1;
-                    uint bIdx = botStack[--botSize];
-                    if (bIdx >= botCount) return -1;
-                    WLNode bn = wlLoadBottomNode(bIdx);
-                    if (!wlNodeValid(bn)) return -1;
-                    if (!wlBox(bn, o, d, nearT, farT)) continue;
-                    if (bn.links.w == 0u) {
-                        uint tFirst = bn.links.z;
-                        uint tCount = bn.links.y;
-                        if (tFirst + tCount > triCount) return -1;
-                        for (uint ti = 0u; ti < tCount; ++ti) {
-                            float u, v, t;
-                            int res = wlTriangleHit(wlLoadTriangle(tFirst + ti), o, d, nearT, farT, u, v, t);
-                            if (res < 0) return -1;
-                            if (res > 0) {
-                                uint prim = asuint(wlLoadTriangle(tFirst + ti).a.w);
-                                if (wlSurfaceHitOpaque(inst.identity.y, prim, float2(u, v))) return 1;
-                            }
-                        }
-                    } else {
-                        uint l = bn.links.x, r = bn.links.y;
-                        if (r != WL_GEOMETRY_INVALID) { if (botSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; botStack[botSize++] = r; }
-                        if (l != WL_GEOMETRY_INVALID) { if (botSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; botStack[botSize++] = l; }
+    bool endpoint = false;
+    uint topStack[64];
+    uint bottomStack[64];
+    uint topSize = 1u, topVisited = 0u;
+    topStack[0] = 0u;
+    while (topSize != 0u) {
+        if (topVisited++ >= topN) return -1;
+        uint at = topStack[--topSize];
+        if (at >= topN) return -1;
+        WLNode node = wlLoadTopNode(at);
+        if (!wlNodeValid(node)) return -1;
+        if (!wlBox(node, origin, direction, nearT, farT)) continue;
+        if (node.links.w == 0u) {
+            if (topSize + 2u > 64u || node.links.x >= topN || node.links.y >= topN) return -1;
+            topStack[topSize++] = node.links.x;
+            topStack[topSize++] = node.links.y;
+            continue;
+        }
+        if (node.links.w != 1u || node.links.z >= instN) return -1;
+        WLInstance inst = wlLoadInstance(node.links.z);
+        if (!wlInstanceValid(inst)) return -1;
+        float inverseDet = dot(inst.inverse0.xyz, cross(inst.inverse1.xyz, inst.inverse2.xyz));
+        if (!wlFinite1(inverseDet) || inverseDet == 0.0f) return -1;
+        float3 localOrigin = float3(dot(inst.inverse0, float4(origin, 1.0f)),
+                                    dot(inst.inverse1, float4(origin, 1.0f)),
+                                    dot(inst.inverse2, float4(origin, 1.0f)));
+        float3 localDirection = float3(dot(inst.inverse0.xyz, direction),
+                                       dot(inst.inverse1.xyz, direction),
+                                       dot(inst.inverse2.xyz, direction));
+        float dirSq = dot(localDirection, localDirection);
+        if (!wlFinite3(localOrigin) || !wlFinite3(localDirection) || !wlFinite1(dirSq) || dirSq <= 0.0f)
+            return -1;
+        uint bottomSize = 1u, bottomVisited = 0u;
+        bottomStack[0] = inst.identity.x;
+        while (bottomSize != 0u) {
+            if (bottomVisited++ >= botN) return -1;
+            uint bat = bottomStack[--bottomSize];
+            if (bat >= botN) return -1;
+            WLNode bottom = wlLoadBottomNode(bat);
+            if (!wlNodeValid(bottom)) return -1;
+            if (!wlBox(bottom, localOrigin, localDirection, nearT, farT)) continue;
+            if (bottom.links.w == 0u) {
+                if (bottomSize + 2u > 64u || bottom.links.x >= botN || bottom.links.y >= botN) return -1;
+                bottomStack[bottomSize++] = bottom.links.x;
+                bottomStack[bottomSize++] = bottom.links.y;
+                continue;
+            }
+            if (bottom.links.z > triN || bottom.links.w > triN - bottom.links.z) return -1;
+            for (uint i = 0u; i < bottom.links.w; ++i) {
+                WLTriangle tri = wlLoadTriangle(bottom.links.z + i);
+                float u, v, t;
+                int inter = wlTriangleHit(tri, localOrigin, localDirection, nearT, farT, u, v, t);
+                if (inter < 0) return -1;
+                if (inter == 0) continue;
+                uint prim = asuint(tri.a.w);
+                int cov = wlHitCoverage(inst.identity.y, prim, float2(u, v));
+                if (cov < 0) return -1;
+                if (cov == 0) continue;
+                if (t >= farT - 2e-5f && t > nearT + 2e-5f && g_wlEmitterEndpoint.x != WL_GEOMETRY_INVALID) {
+                    if (g_wlEmitterEndpoint.y == WL_GEOMETRY_INVALID) {
+#ifdef WORLD_SURFACE_TABLE_REG
+                        if (wlDisplayMeshOwner(inst.identity.y) == g_wlEmitterEndpoint.x) continue;
+#else
+                        if (inst.identity.y == g_wlEmitterEndpoint.x) continue;
+#endif
+                    } else if (g_wlEmitterEndpoint.x == inst.identity.y && g_wlEmitterEndpoint.y == prim) {
+                        continue;
                     }
                 }
+                if (t <= nearT + 2e-5f || t >= farT - 2e-5f) { endpoint = true; continue; }
+                return 1;
             }
-        } else {
-            uint l = n.links.x, r = n.links.y;
-            if (r != WL_GEOMETRY_INVALID) { if (topSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; topStack[topSize++] = r; }
-            if (l != WL_GEOMETRY_INVALID) { if (topSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; topStack[topSize++] = l; }
         }
     }
-    return 0;
+    return endpoint ? -1 : 0;
 }
 
 int wlGeometryFirstHit(float3 origin, float3 direction, float nearT, float farT, out WLHit outHit) {
@@ -421,103 +439,102 @@ int wlGeometryFirstHit(float3 origin, float3 direction, float nearT, float farT,
     outHit.primitive = WL_GEOMETRY_INVALID;
     outHit.bary = float2(0.0f, 0.0f);
     outHit.normal = float3(0.0f, 0.0f, 0.0f);
-    uint topCount  = byteSize(wlGeomTopBuf) / 48u;
-    uint botCount  = byteSize(wlGeomBottomBuf) / 48u;
-    uint triCount  = byteSize(wlGeomTriBuf) / 48u;
-    uint instCount = byteSize(wlGeomInstBuf) / 64u;
-    if (!wlFinite3(origin) || !wlFinite3(direction) || !wlFinite1(nearT) || !wlFinite1(farT) ||
-        !(farT > nearT) || topCount == 0u || botCount == 0u || triCount == 0u || instCount == 0u)
+    uint topN  = byteSize(wlGeomTopBuf) / 48u;
+    uint botN  = byteSize(wlGeomBottomBuf) / 48u;
+    uint triN  = byteSize(wlGeomTriBuf) / 48u;
+    uint instN = byteSize(wlGeomInstBuf) / 64u;
+    if (topN == 0u || botN == 0u || triN == 0u || instN == 0u ||
+        !wlFinite3(origin) || !wlFinite3(direction) || !wlFinite1(nearT) || !wlFinite1(farT) ||
+        nearT < 0.0f || farT < nearT || dot(direction, direction) == 0.0f)
         return -1;
-    uint topStack[WL_GEOMETRY_NODE_STACK_MAX];
-    uint botStack[WL_GEOMETRY_NODE_STACK_MAX];
-    uint topSize = 0u;
-    WLNode root = wlLoadTopNode(0u);
-    if (!wlNodeValid(root)) return -1;
-    if (!wlBox(root, origin, direction, nearT, farT)) return 0;
-    topStack[topSize++] = 0u;
-    uint steps = 0u;
     float bestT = farT;
-    while (topSize > 0u) {
-        if (++steps > WL_GEOMETRY_MAX_STEPS) return -1;
-        uint idx = topStack[--topSize];
-        if (idx >= topCount) return -1;
-        WLNode n = wlLoadTopNode(idx);
+    bool found = false;
+    uint ts[64];
+    uint bs[64];
+    uint tp = 1u, topVisited = 0u;
+    ts[0] = 0u;
+    while (tp != 0u) {
+        if (topVisited++ >= topN) return -1;
+        uint at = ts[--tp];
+        if (at >= topN) return -1;
+        WLNode n = wlLoadTopNode(at);
         if (!wlNodeValid(n)) return -1;
         if (!wlBox(n, origin, direction, nearT, bestT)) continue;
         if (n.links.w == 0u) {
-            uint first = n.links.z;
-            uint count = n.links.y;
-            if (first + count > instCount) return -1;
-            for (uint ii = 0u; ii < count; ++ii) {
-                WLInstance inst = wlLoadInstance(first + ii);
-                if (!wlInstanceValid(inst)) return -1;
-                uint rootBot = inst.identity.x;
-                if (rootBot >= botCount) return -1;
-                float3 o = float3(dot(inst.inverse0, float4(origin, 1.0f)),
-                                  dot(inst.inverse1, float4(origin, 1.0f)),
-                                  dot(inst.inverse2, float4(origin, 1.0f)));
-                float3 d = float3(dot(inst.inverse0.xyz, direction),
-                                  dot(inst.inverse1.xyz, direction),
-                                  dot(inst.inverse2.xyz, direction));
-                if (!wlFinite3(o) || !wlFinite3(d)) return -1;
-                WLNode bRoot = wlLoadBottomNode(rootBot);
-                if (!wlNodeValid(bRoot)) return -1;
-                if (!wlBox(bRoot, o, d, nearT, bestT)) continue;
-                uint botSize = 0u;
-                botStack[botSize++] = rootBot;
-                while (botSize > 0u) {
-                    if (++steps > WL_GEOMETRY_MAX_STEPS) return -1;
-                    uint bIdx = botStack[--botSize];
-                    if (bIdx >= botCount) return -1;
-                    WLNode bn = wlLoadBottomNode(bIdx);
-                    if (!wlNodeValid(bn)) return -1;
-                    if (!wlBox(bn, o, d, nearT, bestT)) continue;
-                    if (bn.links.w == 0u) {
-                        uint tFirst = bn.links.z;
-                        uint tCount = bn.links.y;
-                        if (tFirst + tCount > triCount) return -1;
-                        for (uint ti = 0u; ti < tCount; ++ti) {
-                            WLTriangle tri = wlLoadTriangle(tFirst + ti);
-                            float u, v, t;
-                            int res = wlTriangleHit(tri, o, d, nearT, bestT, u, v, t);
-                            if (res < 0) return -1;
-                            if (res > 0) {
-                                uint prim = asuint(tri.a.w);
-                                if (!wlSurfaceHitOpaque(inst.identity.y, prim, float2(u, v))) continue;
-                                float3 localN = wlTriangleNormal(tri.e1.xyz, tri.e2.xyz);
-                                float3 worldN = float3(
-                                    dot(float3(inst.inverse0.x, inst.inverse1.x, inst.inverse2.x), localN),
-                                    dot(float3(inst.inverse0.y, inst.inverse1.y, inst.inverse2.y), localN),
-                                    dot(float3(inst.inverse0.z, inst.inverse1.z, inst.inverse2.z), localN));
-                                float det = dot(inst.inverse0.xyz, cross(inst.inverse1.xyz, inst.inverse2.xyz));
-                                if (det < 0.0f) worldN = -worldN;
-                                float nLen = length(worldN);
-                                if (nLen > 1e-12f && wlFinite1(nLen)) worldN /= nLen;
-                                else worldN = float3(0.0f, 1.0f, 0.0f);
-                                bestT = t;
-                                outHit.hit = true;
-                                outHit.front = dot(worldN, -direction) > 0.0f;
-                                outHit.t = t;
-                                outHit.owner = inst.identity.y;
-                                outHit.primitive = prim;
-                                outHit.bary = float2(u, v);
-                                outHit.normal = worldN;
-                            }
-                        }
-                    } else {
-                        uint l = bn.links.x, r = bn.links.y;
-                        if (r != WL_GEOMETRY_INVALID) { if (botSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; botStack[botSize++] = r; }
-                        if (l != WL_GEOMETRY_INVALID) { if (botSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; botStack[botSize++] = l; }
-                    }
-                }
+            if (tp + 2u > 64u || n.links.x >= topN || n.links.y >= topN) return -1;
+            ts[tp++] = n.links.x;
+            ts[tp++] = n.links.y;
+            continue;
+        }
+        if (n.links.z >= instN) return -1;
+        WLInstance inst = wlLoadInstance(n.links.z);
+        if (!wlInstanceValid(inst)) return -1;
+        float3 localO = float3(dot(inst.inverse0, float4(origin, 1.0f)),
+                               dot(inst.inverse1, float4(origin, 1.0f)),
+                               dot(inst.inverse2, float4(origin, 1.0f)));
+        float3 localD = float3(dot(inst.inverse0.xyz, direction),
+                               dot(inst.inverse1.xyz, direction),
+                               dot(inst.inverse2.xyz, direction));
+        if (!wlFinite3(localO) || !wlFinite3(localD)) return -1;
+        uint bp = 1u, bottomVisited = 0u;
+        bs[0] = inst.identity.x;
+        while (bp != 0u) {
+            if (bottomVisited++ >= botN) return -1;
+            uint bat = bs[--bp];
+            if (bat >= botN) return -1;
+            WLNode b = wlLoadBottomNode(bat);
+            if (!wlNodeValid(b)) return -1;
+            if (!wlBox(b, localO, localD, nearT, bestT)) continue;
+            if (b.links.w == 0u) {
+                if (bp + 2u > 64u || b.links.x >= botN || b.links.y >= botN) return -1;
+                bs[bp++] = b.links.x;
+                bs[bp++] = b.links.y;
+                continue;
             }
-        } else {
-            uint l = n.links.x, r = n.links.y;
-            if (r != WL_GEOMETRY_INVALID) { if (topSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; topStack[topSize++] = r; }
-            if (l != WL_GEOMETRY_INVALID) { if (topSize >= WL_GEOMETRY_NODE_STACK_MAX) return -1; topStack[topSize++] = l; }
+            if (b.links.z > triN || b.links.w > triN - b.links.z) return -1;
+            for (uint i = 0u; i < b.links.w; ++i) {
+                WLTriangle tri = wlLoadTriangle(b.links.z + i);
+                float3 p = cross(localD, tri.e2.xyz);
+                float det = dot(tri.e1.xyz, p);
+                if (det == 0.0f) continue;
+                float3 v = localO - tri.a.xyz;
+                float u = dot(v, p) / det;
+                if (u < 0.0f || u > 1.0f) continue;
+                float3 q = cross(v, tri.e1.xyz);
+                float bary = dot(localD, q) / det;
+                if (bary < 0.0f || u + bary > 1.0f) continue;
+                float3 normal = wlTriangleNormal(tri.e1.xyz, tri.e2.xyz);
+                float planeDet = dot(localD, normal);
+                if (planeDet == 0.0f) return -1;
+                float t = dot(tri.a.xyz - localO, normal) / planeDet;
+                if (!wlFinite1(t) || !wlFinite1(u) || !wlFinite1(bary)) return -1;
+                if (t < nearT || t > bestT) continue;
+                uint prim = asuint(tri.a.w);
+                int cov = wlHitCoverage(inst.identity.y, prim, float2(u, bary));
+                if (cov < 0) return -1;
+                if (cov == 0) continue;
+                float3 worldN = float3(
+                    dot(float3(inst.inverse0.x, inst.inverse1.x, inst.inverse2.x), normal),
+                    dot(float3(inst.inverse0.y, inst.inverse1.y, inst.inverse2.y), normal),
+                    dot(float3(inst.inverse0.z, inst.inverse1.z, inst.inverse2.z), normal));
+                float instDet = dot(inst.inverse0.xyz, cross(inst.inverse1.xyz, inst.inverse2.xyz));
+                if (instDet < 0.0f) worldN = -worldN;
+                float nLen = length(worldN);
+                if (nLen > 1e-12f && wlFinite1(nLen)) worldN /= nLen;
+                else worldN = float3(0.0f, 1.0f, 0.0f);
+                bestT = t;
+                found = true;
+                outHit.hit = true;
+                outHit.front = (instDet < 0.0f) ? (planeDet > 0.0f) : (planeDet < 0.0f);
+                outHit.t = t;
+                outHit.owner = inst.identity.y;
+                outHit.primitive = prim;
+                outHit.bary = float2(u, bary);
+                outHit.normal = worldN;
+            }
         }
     }
-    return outHit.hit ? 1 : 0;
+    return found ? 1 : 0;
 }
 
 // --- Analytic Light Visibility (mirrors AnalyticLightVisibility.glsl) ---
