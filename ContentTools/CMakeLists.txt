@@ -151,10 +151,6 @@ add_subdirectory(modules/derive_attributes)
 # Phase 1 M8: pipeline orchestration layer (AssetPipeline + SceneBlobWriter).
 add_subdirectory(pipeline)
 
-# Phase 1 unit tests (M2.6+). Each module ships its own test binary here as
-# it lands (M3 repair, M4 remesh, etc.).
-add_subdirectory(tests)
-
 # Compose Phase 1 module static libs into the SHARED ContentTools dylib.
 # Each module exposes its symbols as PUBLIC so callers of the dylib can
 # reach them.
@@ -273,6 +269,11 @@ else()
     # target_include_directories(${PROJECT_NAME} PRIVATE ${OPENGL_INCLUDE_DIRS})
     # target_link_libraries(${PROJECT_NAME} PRIVATE ${OPENGL_LIBRARIES})
 endif()
+
+# Phase 1 unit tests (M2.6+) and skeletal importer tests. Added after platform
+# SDK discovery so WIN32 (FBX_INCLUDE_DIRS/FBX_LIBRARIES) and APPLE
+# (FBX_LIB_DEBUG/FBX_LIB_RELEASE) are populated before tests configure.
+add_subdirectory(tests)
 
 # 编译器选项
 target_compile_options(${PROJECT_NAME} PRIVATE

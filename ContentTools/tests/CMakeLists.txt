@@ -565,15 +565,18 @@ if(APPLE OR WIN32)
         ${CMAKE_SOURCE_DIR}/Engine
         ${CMAKE_SOURCE_DIR}/Engine/Common
         ${CMAKE_SOURCE_DIR}/OSAPI/MAC
-        ${FBX_SDK_ROOT}/include
     )
 
     target_link_libraries(TestFbxSkeletalImporter PRIVATE ContentTools)
 
     if(APPLE)
+        target_include_directories(TestFbxSkeletalImporter PRIVATE ${FBX_SDK_ROOT}/include)
         target_link_libraries(TestFbxSkeletalImporter PRIVATE
             debug ${FBX_LIB_DEBUG}
             optimized ${FBX_LIB_RELEASE})
+    elseif(WIN32)
+        target_include_directories(TestFbxSkeletalImporter PRIVATE ${FBX_INCLUDE_DIRS})
+        target_link_libraries(TestFbxSkeletalImporter PRIVATE ${FBX_LIBRARIES})
     endif()
 
     target_compile_options(TestFbxSkeletalImporter PRIVATE

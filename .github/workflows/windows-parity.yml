@@ -246,6 +246,7 @@ jobs:
       - name: Configure CMake (VS2022 x64 Release, dual backend)
         shell: powershell
         run: |
+          $ErrorActionPreference = 'Continue'
           $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
           $extra = @()
           if ($env:PRIMAL_CI_OFFLINE_DEPS) {
@@ -263,8 +264,17 @@ jobs:
                          # 显式 ON：build 目录跨 run 持久（clean:false），
                          # CMakeCache 里残留的 OFF 不会因旗标缺席而翻转。
                          '-DBUILD_CONTENT_TOOLS=ON') + $extra
-          & cmake @cmakeArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cfgLog = 'cmake-configure-winparity.log'
+          & cmake @cmakeArgs 2>&1 | Tee-Object -FilePath $cfgLog
+          $cfgRc = $LASTEXITCODE
+          if ($cfgRc -ne 0) {
+            if (Test-Path -LiteralPath $cfgLog) {
+              $tail = (Get-Content -LiteralPath $cfgLog | Where-Object { $_.Trim() -ne '' } | Select-Object -Last 10) -join ' | '
+              if ($tail.Length -gt 900) { $tail = $tail.Substring($tail.Length - 900) }
+              Write-Output "::error::Configure CMake(rc=$cfgRc): $tail"
+            }
+            exit $cfgRc
+          }
           Write-Output '--- D3D12 gate markers ---'
           Select-String -Path (Join-Path $build 'CMakeCache.txt') -Pattern 'ENABLE_D3D12|ENABLE_VULKAN|PRIMAL_D3D12_AGILITY' |
             ForEach-Object { Write-Output $_.Line.Trim() }
