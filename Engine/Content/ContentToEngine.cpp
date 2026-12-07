@@ -1256,6 +1256,94 @@ namespace primal::content
 					return id::invalid_id;
 #endif
 				}
+				else if (device && device->GetDesc().platform == graphics::rhi::RHIPlatform::D3D12) {
+#if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
+					utl::blob_stream_reader blob(raw_ptr);
+					const u32 width{ blob.read<u32>() };
+					const u32 height{ blob.read<u32>() };
+					const u32 array_size{ blob.read<u32>() };
+					[[maybe_unused]] const u32 flags{ blob.read<u32>() };
+					const u32 mip_levels{ blob.read<u32>() };
+					const u32 format_u32{ blob.read<u32>() };
+
+					graphics::rhi::TextureDesc desc{};
+					desc.size = { width, height, 1 };
+					desc.arraySize = array_size;
+					desc.mipLevels = mip_levels;
+					desc.type = (array_size > 1) ? graphics::rhi::TextureType::Texture2DArray : graphics::rhi::TextureType::Texture2D;
+
+					if (format_u32 == 28) desc.format = graphics::rhi::DataFormat::RGBA8_UNorm;
+					else if (format_u32 == 29) desc.format = graphics::rhi::DataFormat::RGBA8_sRGB;
+					else if (format_u32 == 71) desc.format = graphics::rhi::DataFormat::BC1_UNorm;
+					else if (format_u32 == 72) desc.format = graphics::rhi::DataFormat::BC1_sRGB;
+					else if (format_u32 == 98) desc.format = graphics::rhi::DataFormat::BC7_UNorm;
+					else if (format_u32 == 99) desc.format = graphics::rhi::DataFormat::BC7_sRGB;
+					else desc.format = graphics::rhi::DataFormat::RGBA8_UNorm;
+
+					desc.usage = graphics::rhi::TextureUsage::ShaderResource | graphics::rhi::TextureUsage::CopyDest | graphics::rhi::TextureUsage::CopySource;
+
+					auto handle = device->CreateTexture(desc);
+					if (handle == graphics::rhi::handles::INVALID_RESOURCE) {
+						PRIMAL_LOG_STREAM(Error, "Asset") << "[CTE/D3D12] Failed to create texture." << std::endl;
+						return id::invalid_id;
+					}
+
+					const bool isCompressed = (desc.format == graphics::rhi::DataFormat::BC1_UNorm ||
+					                           desc.format == graphics::rhi::DataFormat::BC1_sRGB ||
+					                           desc.format == graphics::rhi::DataFormat::BC7_UNorm ||
+					                           desc.format == graphics::rhi::DataFormat::BC7_sRGB);
+					bool uploaded = true;
+					if (!isCompressed) {
+						std::vector<u8> compact;
+						for (u32 i = 0; i < array_size && uploaded; ++i) {
+							for (u32 j = 0; j < mip_levels && uploaded; ++j) {
+								const u32 row_pitch = blob.read<u32>();
+								const u32 slice_pitch = blob.read<u32>();
+								const u8* p = blob.position();
+								const u32 mipW = std::max(1u, width >> j);
+								const u32 mipH = std::max(1u, height >> j);
+								const u32 tightRow = mipW * 4u;
+								const u64 tightSize = u64(tightRow) * mipH;
+								const u8* srcPtr = p;
+								if (row_pitch != tightRow || slice_pitch != tightSize) {
+									compact.resize(tightSize);
+									for (u32 y = 0; y < mipH; ++y) {
+										const u32 copyBytes = std::min(row_pitch, tightRow);
+										std::memcpy(compact.data() + u64(y) * tightRow,
+										            p + u64(y) * row_pitch, copyBytes);
+									}
+									srcPtr = compact.data();
+								}
+								graphics::rhi::TextureRegionUpdate region{};
+								region.mipLevel = j;
+								region.baseArrayLayer = i;
+								region.width = mipW;
+								region.height = mipH;
+								region.depth = 1;
+								uploaded = device->UpdateTextureRegion(handle, srcPtr, tightSize, region);
+								blob.skip(slice_pitch);
+							}
+						}
+					} else {
+						uploaded = false;
+						PRIMAL_LOG_STREAM(Error, "Asset") << "[CTE/D3D12] Compressed cooked texture format "
+						                                  << format_u32 << " not supported in UpdateTextureRegion." << std::endl;
+					}
+
+					if (!uploaded) {
+						device->DestroyTexture(handle);
+						return id::invalid_id;
+					}
+					id::id_type new_id = rhi_texture_id_counter++;
+					{
+						std::lock_guard lock(rhi_texture_mutex());
+						rhi_texture_map()[new_id] = {handle, device};
+					}
+					return new_id;
+#else
+					return id::invalid_id;
+#endif
+				}
 			}
 
 

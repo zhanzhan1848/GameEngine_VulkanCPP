@@ -520,6 +520,8 @@ jobs:
           if ($p0.ExitCode -ne 0) {
             EmitDiag "D3D12 player_graph_lights(rc=$($p0.ExitCode))" $pErr
             EmitDiag "D3D12 player_graph_lights_out" $pOut
+            $pLogs = Get-ChildItem -Path "$out/player" -Filter 'player.log' -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2
+            foreach ($pl in $pLogs) { EmitDiag "D3D12 $($pl.Directory.Parent.Name)/$($pl.Directory.Name)/player.log" $pl.FullName }
             if ($anyFail -eq 0) { $anyFail = $p0.ExitCode }
           } else {
             Copy-Item -LiteralPath $pOut -Destination "$out/player.json" -Force
@@ -556,6 +558,8 @@ jobs:
             if ($p2.ExitCode -ne 0) {
               EmitDiag "D3D12 player_door_response(rc=$($p2.ExitCode))" $dErr
               EmitDiag "D3D12 player_door_response_out" $dOut
+              $dLogs = Get-ChildItem -Path "$doorDir/d3d12-door" -Filter '*.log' -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2
+              foreach ($dl in $dLogs) { EmitDiag "D3D12 door/$($dl.Name)" $dl.FullName }
               if ($anyFail -eq 0) { $anyFail = $p2.ExitCode }
             } else {
               Copy-Item -LiteralPath "$doorDir/d3d12-door/door-response.json" -Destination "$out/door-response.json" -Force
