@@ -41,7 +41,9 @@ jobs:
         run: |
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
           bash scripts/ci_meshopt_fallback.sh
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev
+          # libx11-dev（Engine Platform 头）+ libvulkan-dev（runtime-ui 起 Vulkan
+          # xlib 头进 Engine Linux 构建链）——对齐 ci.yml linux job 的安装集。
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev
       - name: Configure（Linux 无 FBX，ContentTools 不参与）
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
       - name: Build engine + animation runtime test
@@ -54,7 +56,11 @@ jobs:
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 60
     steps:
+      # clean:false：该自托管机与 windows-parity 等工作流并发共享 _work/_temp，
+      # 默认清理曾因 EBUSY（他人进程锁）直接打挂 checkout。
       - uses: actions/checkout@v4
+        with:
+          clean: false
       - name: Configure（ContentTools + FBX）
         shell: pwsh
         run: cmake -S . -B build-skel -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=ON -DENABLE_VULKAN=OFF
