@@ -1707,7 +1707,26 @@ void D3D12CommandBufferImpl::CopyTextureToBuffer(ResourceHandle srcTexture,
         dstLoc.pResource = buf->GetNativeResource();
         dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         dstLoc.PlacedFootprint.Offset = r.bufferOffset;
-        dstLoc.PlacedFootprint.Footprint.Format = texDesc.Format;
+        // D3D12 CopyTextureRegion requires a concrete (non-TYPELESS) footprint
+        // format; typeless depth/color resources (e.g. R32_TYPELESS for D32_Float)
+        // must resolve to their concrete copyable format.
+        DXGI_FORMAT fpFormat = texDesc.Format;
+        switch (fpFormat) {
+            case DXGI_FORMAT_R32_TYPELESS:          fpFormat = DXGI_FORMAT_R32_FLOAT; break;
+            case DXGI_FORMAT_R16_TYPELESS:          fpFormat = DXGI_FORMAT_R16_UNORM; break;
+            case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+                fpFormat = (tex->GetTextureDesc().format == DataFormat::RGBA8_sRGB)
+                               ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                               : DXGI_FORMAT_R8G8B8A8_UNORM;
+                break;
+            case DXGI_FORMAT_B8G8R8A8_TYPELESS:     fpFormat = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+            case DXGI_FORMAT_R16G16B16A16_TYPELESS: fpFormat = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+            case DXGI_FORMAT_R32G32B32A32_TYPELESS: fpFormat = DXGI_FORMAT_R32G32B32A32_FLOAT; break;
+            case DXGI_FORMAT_R32G8X24_TYPELESS:     fpFormat = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
+            case DXGI_FORMAT_R24G8_TYPELESS:        fpFormat = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;
+            default: break;
+        }
+        dstLoc.PlacedFootprint.Footprint.Format = fpFormat;
         dstLoc.PlacedFootprint.Footprint.Width = srcRowTexels;
         dstLoc.PlacedFootprint.Footprint.Height = r.imageExtent.height;
         dstLoc.PlacedFootprint.Footprint.Depth = r.imageExtent.depth;

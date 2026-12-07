@@ -333,6 +333,13 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
             }
             device_->UpdateBufferData(slot.uniform,&view,sizeof(view),0);
             auto* cmd = ctx.cmdBuffer;
+            if (device_->GetPlatform() == RHIPlatform::D3D12) {
+                ResourceBarrier workUav{};
+                workUav.resource = slot.work;
+                workUav.beforeState = ResourceState::General;
+                workUav.afterState = ResourceState::UnorderedAccess;
+                cmd->InsertBarrier(&workUav, 1);
+            }
             cmd->MemoryBarrier(PipelineStage::Host | PipelineStage::AllCommands,PipelineStage::ComputeShader,
                                AccessFlag::HostWrite | AccessFlag::MemoryWrite,AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
             cmd->BindComputePipeline(pipeline_);

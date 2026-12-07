@@ -144,11 +144,24 @@ struct D3D12Dispatch {
         auto* c = GetCommandBuffer(cmd);
         check(c != nullptr, "Get command buffer");
         check(c->Reset() && c->Begin(), "Begin command buffer");
+        // D3D12 state tracker: explicitly transition DEFAULT-heap output buffer
+        // COMMON -> UNORDERED_ACCESS before Dispatch so CopyBuffer emits the
+        // required UNORDERED_ACCESS -> COPY_SOURCE barrier (avoids #538).
+        ResourceBarrier toUav{};
+        toUav.resource = output;
+        toUav.beforeState = ResourceState::General;
+        toUav.afterState = ResourceState::UnorderedAccess;
+        c->InsertBarrier(&toUav, 1);
         c->BindComputePipeline(pipe);
         c->BindDescriptorSets(PipelineBindPoint::Compute, pl, 0, 1, &ds, 0, nullptr);
         c->Dispatch(groupsX, 1, 1);
         c->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::Transfer,
                          AccessFlag::ShaderWrite, AccessFlag::TransferRead);
+        ResourceBarrier toCopySrc{};
+        toCopySrc.resource = output;
+        toCopySrc.beforeState = ResourceState::UnorderedAccess;
+        toCopySrc.afterState = ResourceState::CopySource;
+        c->InsertBarrier(&toCopySrc, 1);
         c->CopyBuffer(output, rb, 0, 0, bytes);
         check(c->End() && c->Submit(0) && c->WaitForCompletion(), "Complete GPU dispatch");
         base->DestroyCommandBuffer(cmd);

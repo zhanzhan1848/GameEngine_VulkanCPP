@@ -444,60 +444,80 @@ jobs:
           $env:PYTHONUTF8 = '1'
           $env:PRIMAL_GI_VIS_DIVISOR = '4'
           $env:PRIMAL_SC_RADIOSITY_STRIDE = '4'
+          $anyFail = 0
+          function EmitDiag([string]$tag, [string]$file) {
+            if (Test-Path -LiteralPath $file) {
+              $tail = (Get-Content -LiteralPath $file | Where-Object { $_.Trim() -ne '' } | Select-Object -Last 8) -join ' | '
+              if ($tail.Length -gt 900) { $tail = $tail.Substring($tail.Length - 900) }
+              Write-Output "::error::${tag}: $tail"
+            }
+          }
 
           # 1. D3D12 analytic visibility, rectangle penumbra, photometry & 65/256 lights
           $analyticLog = "$out/analytic-d3d12.log"
           & ctest --test-dir $build -C Release -R '^TestD3D12AnalyticLightVisibility$' --no-tests=error --timeout 300 --verbose --output-log $analyticLog
           if ($LASTEXITCODE -ne 0) {
             Get-Content $analyticLog | Select-Object -Last 60 | ForEach-Object { Write-Output $_ }
-            Write-Output "::error::TestD3D12AnalyticLightVisibility failed (rc=$LASTEXITCODE)"
-            exit $LASTEXITCODE
+            EmitDiag "TestD3D12AnalyticLightVisibility(rc=$LASTEXITCODE)" $analyticLog
+            $anyFail = $LASTEXITCODE
+          } else {
+            Write-Output '::notice::gi_d3d12 analytic PASS'
           }
-          Write-Output '::notice::gi_d3d12 analytic PASS'
 
           # 2. D3D12 packaged Player dual-entry light table (must match Vulkan SHA256)
           $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
-          $playerResult = & $python Testing/DynamicGI/player_graph_lights.py $player --backend d3d12 --evidence "$out/player"
-          if ($LASTEXITCODE -ne 0) {
-            Write-Output "::error::D3D12 player_graph_lights failed (rc=$LASTEXITCODE)"
-            exit $LASTEXITCODE
+          $pOut = "$out/player_stdout.log"
+          $pErr = "$out/player_stderr.log"
+          $p0 = Start-Process -FilePath $python -ArgumentList @('Testing/DynamicGI/player_graph_lights.py', $player, '--backend', 'd3d12', '--evidence', "$out/player") -NoNewWindow -Wait -PassThru -RedirectStandardOutput $pOut -RedirectStandardError $pErr
+          if (Test-Path -LiteralPath $pOut) { Get-Content -LiteralPath $pOut | ForEach-Object { Write-Output $_ } }
+          if (Test-Path -LiteralPath $pErr) { Get-Content -LiteralPath $pErr | ForEach-Object { Write-Output $_ } }
+          if ($p0.ExitCode -ne 0) {
+            EmitDiag "D3D12 player_graph_lights(rc=$($p0.ExitCode))" $pErr
+            EmitDiag "D3D12 player_graph_lights_out" $pOut
+            if ($anyFail -eq 0) { $anyFail = $p0.ExitCode }
+          } else {
+            Copy-Item -LiteralPath $pOut -Destination "$out/player.json" -Force
+            Write-Output '::notice::gi_d3d12 player_graph_lights PASS'
           }
-          [IO.File]::WriteAllText("$out/player.json", ($playerResult -join [Environment]::NewLine))
-          Write-Output '::notice::gi_d3d12 player_graph_lights PASS'
 
           # 3. D3D12 1080p two-room bounce & door response (using downloaded room inputs)
           $rooms = Join-Path $repo 'ci-out/dynamic-gi/rooms'
           if (!(Test-Path -LiteralPath "$rooms/reference.json")) {
             Write-Output '::error::Missing downloaded room inputs for D3D12 bounce test'
-            exit 2
-          }
-          $bOut = "$out/bounce_stdout.log"
-          $bErr = "$out/bounce_stderr.log"
-          $p1 = Start-Process -FilePath $python -ArgumentList @('Testing/DynamicGI/player_bounce_room.py', $rooms, '--player', $player, '--run-name', 'd3d12', '--backend', 'd3d12', '--bounce-samples', '256', '--spacing', '64') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $bOut -RedirectStandardError $bErr
-          if (Test-Path -LiteralPath $bOut) { Get-Content -LiteralPath $bOut | ForEach-Object { Write-Output $_ } }
-          if (Test-Path -LiteralPath $bErr) { Get-Content -LiteralPath $bErr | ForEach-Object { Write-Output $_ } }
-          if ($p1.ExitCode -ne 0) {
-            Write-Output "::error::D3D12 player_bounce_room failed (rc=$($p1.ExitCode))"
-            exit $p1.ExitCode
-          }
-          Copy-Item -LiteralPath "$rooms/d3d12-measurements.json" -Destination "$out/d3d12-measurements.json" -Force
-          $m = Get-Content -LiteralPath "$out/d3d12-measurements.json" -Raw | ConvertFrom-Json
-          Write-Output "::notice::gi_d3d12 bounce PASS onscreen=$($m.measured.onscreen.indirect -join ',') offscreen=$($m.measured.offscreen.indirect -join ',') sealed=$($m.measured.sealed.indirect -join ',') panel=$($m.measured.panel.direct -join ',')"
+            if ($anyFail -eq 0) { $anyFail = 2 }
+          } else {
+            $bOut = "$out/bounce_stdout.log"
+            $bErr = "$out/bounce_stderr.log"
+            $p1 = Start-Process -FilePath $python -ArgumentList @('Testing/DynamicGI/player_bounce_room.py', $rooms, '--player', $player, '--run-name', 'd3d12', '--backend', 'd3d12', '--bounce-samples', '256', '--spacing', '64') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $bOut -RedirectStandardError $bErr
+            if (Test-Path -LiteralPath $bOut) { Get-Content -LiteralPath $bOut | ForEach-Object { Write-Output $_ } }
+            if (Test-Path -LiteralPath $bErr) { Get-Content -LiteralPath $bErr | ForEach-Object { Write-Output $_ } }
+            if ($p1.ExitCode -ne 0) {
+              EmitDiag "D3D12 player_bounce_room(rc=$($p1.ExitCode))" $bErr
+              EmitDiag "D3D12 player_bounce_room_out" $bOut
+              if ($anyFail -eq 0) { $anyFail = $p1.ExitCode }
+            } else {
+              Copy-Item -LiteralPath "$rooms/d3d12-measurements.json" -Destination "$out/d3d12-measurements.json" -Force
+              $m = Get-Content -LiteralPath "$out/d3d12-measurements.json" -Raw | ConvertFrom-Json
+              Write-Output "::notice::gi_d3d12 bounce PASS onscreen=$($m.measured.onscreen.indirect -join ',') offscreen=$($m.measured.offscreen.indirect -join ',') sealed=$($m.measured.sealed.indirect -join ',') panel=$($m.measured.panel.direct -join ',')"
+            }
 
-          $doorDir = Join-Path $rooms 'door'
-          $dOut = "$out/door_stdout.log"
-          $dErr = "$out/door_stderr.log"
-          $p2 = Start-Process -FilePath $python -ArgumentList @('Testing/DynamicGI/player_door_response.py', $doorDir, '--player', $player, '--run-name', 'd3d12-door', '--backend', 'd3d12') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $dOut -RedirectStandardError $dErr
-          if (Test-Path -LiteralPath $dOut) { Get-Content -LiteralPath $dOut | ForEach-Object { Write-Output $_ } }
-          if (Test-Path -LiteralPath $dErr) { Get-Content -LiteralPath $dErr | ForEach-Object { Write-Output $_ } }
-          if ($p2.ExitCode -ne 0) {
-            Write-Output "::error::D3D12 player_door_response failed (rc=$($p2.ExitCode))"
-            exit $p2.ExitCode
+            $doorDir = Join-Path $rooms 'door'
+            $dOut = "$out/door_stdout.log"
+            $dErr = "$out/door_stderr.log"
+            $p2 = Start-Process -FilePath $python -ArgumentList @('Testing/DynamicGI/player_door_response.py', $doorDir, '--player', $player, '--run-name', 'd3d12-door', '--backend', 'd3d12') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $dOut -RedirectStandardError $dErr
+            if (Test-Path -LiteralPath $dOut) { Get-Content -LiteralPath $dOut | ForEach-Object { Write-Output $_ } }
+            if (Test-Path -LiteralPath $dErr) { Get-Content -LiteralPath $dErr | ForEach-Object { Write-Output $_ } }
+            if ($p2.ExitCode -ne 0) {
+              EmitDiag "D3D12 player_door_response(rc=$($p2.ExitCode))" $dErr
+              EmitDiag "D3D12 player_door_response_out" $dOut
+              if ($anyFail -eq 0) { $anyFail = $p2.ExitCode }
+            } else {
+              Copy-Item -LiteralPath "$doorDir/d3d12-door/door-response.json" -Destination "$out/door-response.json" -Force
+              $dr = Get-Content -LiteralPath "$out/door-response.json" -Raw | ConvertFrom-Json
+              Write-Output "::notice::gi_d3d12 door PASS close_frames=$($dr.transitions.close.settled_frames) reopen_frames=$($dr.transitions.reopen.settled_frames)"
+            }
           }
-          Copy-Item -LiteralPath "$doorDir/d3d12-door/door-response.json" -Destination "$out/door-response.json" -Force
-          $dr = Get-Content -LiteralPath "$out/door-response.json" -Raw | ConvertFrom-Json
-          Write-Output "::notice::gi_d3d12 door PASS close_frames=$($dr.transitions.close.settled_frames) reopen_frames=$($dr.transitions.reopen.settled_frames)"
-          exit 0
+          exit $anyFail
 
       - name: Upload D3D12 Dynamic GI evidence
         if: ${{ !cancelled() && steps.gi_d3d12.outcome != 'skipped' }}

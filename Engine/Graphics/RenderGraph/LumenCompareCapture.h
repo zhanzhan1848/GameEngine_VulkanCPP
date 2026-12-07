@@ -22,7 +22,7 @@ using namespace rendergraph;
 struct Item {
     std::string pass, name, status = "pending", file;
     u32 index = 0, version = 0, width = 0, height = 0, depth = 1, bpp = 0, format = 0;
-    u64 bytes = 0, physical = 0, sourceOffset = 0;
+    u64 bytes = 0, stagingBytes = 0, rowBytes = 0, stagingRowPitch = 0, physical = 0, sourceOffset = 0;
     u32 sourceX = 0, sourceY = 0;
     ResourceHandle staging = handles::INVALID_RESOURCE;
 };
@@ -153,15 +153,22 @@ inline void AfterPass(RHIDeviceBase& base, RHICommandBuffer* cmd, const RenderGr
                 item.width = roiWidth; item.height = roiHeight;
             }
             item.bytes = u64(item.width) * item.height * item.depth * item.bpp;
+            item.rowBytes = u64(item.width) * item.bpp;
+            item.stagingRowPitch = (base.GetPlatform() == RHIPlatform::D3D12)
+                ? ((item.rowBytes + 255u) & ~u64(255u))
+                : item.rowBytes;
+            item.stagingBytes = item.stagingRowPitch * item.height * item.depth;
         } else if (roiWidth || !base.GetBufferByteSize(item.physical, item.bytes)) {
             item.status = "resource_unresolved"; items.push_back(item); continue;
+        } else {
+            item.stagingBytes = item.bytes;
         }
         u64 pendingBytes = 0;
-        for (const auto& i : items) if (i.staging != handles::INVALID_RESOURCE) pendingBytes += i.bytes;
-        if (!item.bytes || pendingBytes + item.bytes > stagingBudgetBytes) {
+        for (const auto& i : items) if (i.staging != handles::INVALID_RESOURCE) pendingBytes += i.stagingBytes;
+        if (!item.bytes || !item.stagingBytes || pendingBytes + item.stagingBytes > stagingBudgetBytes) {
             item.status = "staging_budget_exceeded"; items.push_back(item); continue;
         }
-        BufferDesc staging{}; staging.size = item.bytes;
+        BufferDesc staging{}; staging.size = item.stagingBytes;
         staging.bindFlags = u32(BufferUsageFlags::TransferDst); staging.memoryUsage = GPUMemoryUsage::Readback;
         item.staging = base.CreateBuffer(staging);
         if (item.staging == handles::INVALID_RESOURCE) {
@@ -208,10 +215,10 @@ inline void BufferSlice(RHIDeviceBase* base, RHICommandBuffer* cmd, const std::s
     if (!enabled || !base || !cmd || !Selected(stage)) return;
     if (!rhicapture::BackendCaptureSupported(*base)) return;  // F0-11: 后端能力门（同旧 Vulkan 门语义）
     Item item; item.pass=stage; item.name=name; item.physical=source;
-    item.sourceOffset=offset; item.bytes=bytes;
+    item.sourceOffset=offset; item.bytes=bytes; item.stagingBytes=bytes;
     item.file="slice-"+std::to_string(++passIndex)+".raw";
     u64 size=0, pending=0;
-    for (const auto& i:items) if(i.staging!=handles::INVALID_RESOURCE) pending+=i.bytes;
+    for (const auto& i:items) if(i.staging!=handles::INVALID_RESOURCE) pending+=i.stagingBytes;
     if (!bytes || !base->GetBufferByteSize(source,size) || offset>size || bytes>size-offset) {
         item.status="invalid_buffer_slice";items.push_back(item);return;
     }
@@ -246,10 +253,20 @@ inline bool Drain(RHIDeviceBase* device, u64 engineFrame, u32 giAgeAfterRender) 
         if (item.staging == handles::INVALID_RESOURCE) continue;
         item.status = "submission_failed";
         if (completed) {
-            void* data = device->MapBuffer(item.staging, 0, item.bytes);
+            const u64 mapBytes = item.stagingBytes ? item.stagingBytes : item.bytes;
+            void* data = device->MapBuffer(item.staging, 0, mapBytes);
             if (data) {
                 std::ofstream out(directory / item.file, std::ios::binary);
-                out.write(static_cast<const char*>(data), item.bytes); out.close();
+                if (item.stagingRowPitch > item.rowBytes && item.rowBytes > 0) {
+                    const char* src = static_cast<const char*>(data);
+                    const u64 totalRows = u64(item.height) * std::max(1u, item.depth);
+                    for (u64 row = 0; row < totalRows; ++row) {
+                        out.write(src + row * item.stagingRowPitch, item.rowBytes);
+                    }
+                } else {
+                    out.write(static_cast<const char*>(data), item.bytes);
+                }
+                out.close();
                 item.status = out ? "captured" : "write_failed";
                 device->UnmapBuffer(item.staging);
             } else item.status = "map_failed";

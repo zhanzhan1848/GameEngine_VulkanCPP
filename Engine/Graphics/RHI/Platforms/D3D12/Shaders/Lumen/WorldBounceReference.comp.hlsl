@@ -56,10 +56,14 @@ struct SCCard {
     uint   page_card;
 };
 
+// Matches C++ SurfaceCacheCardLookup (48 bytes).
 struct SCLookup {
-    uint card_indices[6];
-    uint _pad0;
-    uint _pad1;
+    float4 aabb_min;
+    float4 aabb_max;
+    uint   card_start;
+    uint   card_count;
+    uint   _pad0;
+    uint   _pad1;
 };
 
 SCCard wbLoadCard(uint idx) {
@@ -81,14 +85,15 @@ SCCard wbLoadCard(uint idx) {
 }
 
 SCLookup wbLoadLookup(uint owner) {
-    uint off = owner * 32u;
-    uint4 a = ownersBuf.Load4(off);
-    uint4 b = ownersBuf.Load4(off + 16u);
+    uint off = owner * 48u;
     SCLookup l;
-    l.card_indices[0] = a.x; l.card_indices[1] = a.y;
-    l.card_indices[2] = a.z; l.card_indices[3] = a.w;
-    l.card_indices[4] = b.x; l.card_indices[5] = b.y;
-    l._pad0 = b.z; l._pad1 = b.w;
+    l.aabb_min = asfloat(ownersBuf.Load4(off + 0u));
+    l.aabb_max = asfloat(ownersBuf.Load4(off + 16u));
+    uint4 meta = ownersBuf.Load4(off + 32u);
+    l.card_start = meta.x;
+    l.card_count = meta.y;
+    l._pad0 = meta.z;
+    l._pad1 = meta.w;
     return l;
 }
 
@@ -136,34 +141,57 @@ float3 wbCardNormalDir(SCCard c) {
     return float3(0.0f, 0.0f, s);
 }
 
-bool wbWorldToCardUVMarginPad(float3 worldPos, SCCard card, out float2 atlasUV, float uvMargin, float depthPad) {
-    atlasUV = float2(0.0f, 0.0f);
-    if (card.resolution == 0u) return false;
-    float3 lp = worldPos - card.center.xyz;
+float3 wbCardTexelToWorld(uint2 atlasUV, float depth, SCCard card) {
+    float u = (float(atlasUV.x - card.atlas_offset_x) + 0.5f) / float(card.resolution);
+    float v = (float(atlasUV.y - card.atlas_offset_y) + 0.5f) / float(card.resolution);
     uint axis = card.axis_direction & 0xffu;
     uint dir  = (card.axis_direction >> 8u) & 0xffu;
-    float u = 0.0f, v = 0.0f, depth = 0.0f, maxDepth = 0.0f;
+    float s = (dir > 0u) ? 1.0f : -1.0f;
+    float3 localPos;
+    if (axis == 0u) {
+        localPos = float3(s * depth, (u - 0.5f) * card.extent.y * 2.0f, (v - 0.5f) * card.extent.z * 2.0f);
+    } else if (axis == 1u) {
+        localPos = float3((u - 0.5f) * card.extent.x * 2.0f, s * depth, (v - 0.5f) * card.extent.z * 2.0f);
+    } else {
+        localPos = float3((u - 0.5f) * card.extent.x * 2.0f, (v - 0.5f) * card.extent.y * 2.0f, s * depth);
+    }
+    return localPos + card.center.xyz;
+}
+
+bool wbWorldToCardUVMarginPad(float3 worldPos, SCCard card, out float2 atlasUV, float marginUV, float padM) {
+    atlasUV = float2(0.0f, 0.0f);
+    if (card.resolution == 0u) return false;
+    float3 local = worldPos - card.center.xyz;
+    uint axis = card.axis_direction & 0xffu;
+    uint dir  = (card.axis_direction >> 8u) & 0xffu;
+    float s = (dir > 0u) ? 1.0f : -1.0f;
+    float u = 0.0f, v = 0.0f, depth = 0.0f;
     if (axis == 0u) {
         if (card.extent.y <= 0.0f || card.extent.z <= 0.0f) return false;
-        depth = (dir > 0u ? 1.0f : -1.0f) * lp.x;
-        maxDepth = card.extent.x * 2.0f;
-        u = lp.y / (2.0f * card.extent.y) + 0.5f;
-        v = lp.z / (2.0f * card.extent.z) + 0.5f;
+        depth = local.x * s;
+        u = local.y / (2.0f * card.extent.y) + 0.5f;
+        v = local.z / (2.0f * card.extent.z) + 0.5f;
     } else if (axis == 1u) {
         if (card.extent.x <= 0.0f || card.extent.z <= 0.0f) return false;
-        depth = (dir > 0u ? 1.0f : -1.0f) * lp.y;
-        maxDepth = card.extent.y * 2.0f;
-        u = lp.x / (2.0f * card.extent.x) + 0.5f;
-        v = lp.z / (2.0f * card.extent.z) + 0.5f;
+        depth = local.y * s;
+        u = local.x / (2.0f * card.extent.x) + 0.5f;
+        v = local.z / (2.0f * card.extent.z) + 0.5f;
     } else {
         if (card.extent.x <= 0.0f || card.extent.y <= 0.0f) return false;
-        depth = (dir > 0u ? 1.0f : -1.0f) * lp.z;
-        maxDepth = card.extent.z * 2.0f;
-        u = lp.x / (2.0f * card.extent.x) + 0.5f;
-        v = lp.y / (2.0f * card.extent.y) + 0.5f;
+        depth = local.z * s;
+        u = local.x / (2.0f * card.extent.x) + 0.5f;
+        v = local.y / (2.0f * card.extent.y) + 0.5f;
     }
-    if (depth < -depthPad || depth > maxDepth + depthPad) return false;
-    if (u < -uvMargin || u > 1.0f + uvMargin || v < -uvMargin || v > 1.0f + uvMargin) return false;
+    if (depth < 0.0f) return false;
+    float padU = 0.0f, padV = 0.0f;
+    if (padM > 0.0f) {
+        float eu = (axis == 0u) ? card.extent.y : card.extent.x;
+        float ev = (axis == 2u) ? card.extent.y : card.extent.z;
+        padU = (eu > 1e-4f) ? padM / (eu * 2.0f) : 0.0f;
+        padV = (ev > 1e-4f) ? padM / (ev * 2.0f) : 0.0f;
+    }
+    if (u < -marginUV - padU || u >= 1.0f + marginUV + padU ||
+        v < -marginUV - padV || v >= 1.0f + marginUV + padV) return false;
     float uc = clamp(u, 0.0f, 0.999999f);
     float vc = clamp(v, 0.0f, 0.999999f);
     atlasUV = float2(float(card.atlas_offset_x) + uc * float(card.resolution),
@@ -171,31 +199,32 @@ bool wbWorldToCardUVMarginPad(float3 worldPos, SCCard card, out float2 atlasUV, 
     return true;
 }
 
-bool wbQueryCardCandidate(SCCard c, float3 worldPos, float3 towardRay, float minAlign,
+bool wbQueryCardCandidate(SCCard c, float3 hitPos, float3 surfaceFacing, float tolFloor,
                           out float3 outAlbedo, out float outKey) {
     outAlbedo = float3(0.0f, 0.0f, 0.0f);
     outKey = 1e30f;
-    float3 cFwd = wbCardNormalDir(c);
-    float align = dot(-cFwd, towardRay);
-    if (align < minAlign) return false;
-    float2 uv;
-    if (!wbWorldToCardUVMarginPad(worldPos, c, uv, 1.0f / float(max(c.resolution, 1u)), 0.05f))
+    float2 atlasUV;
+    if (!wbWorldToCardUVMarginPad(hitPos, c, atlasUV, 1.0f / float(max(c.resolution, 1u)), 0.0f))
         return false;
-    int2 xy = int2(clamp(uv, float2(float(c.atlas_offset_x), float(c.atlas_offset_y)),
-                         float2(float(c.atlas_offset_x + c.resolution - 1u),
-                                float(c.atlas_offset_y + c.resolution - 1u))));
-    float4 alb = cardAlbedo.Load(int3(xy, 0));
-    if (alb.a < 0.5f) return false;
-    float cd = cardDepth.Load(int3(xy, 0)).r;
-    if (cd < 0.0f || isnan(cd) || isinf(cd)) return false;
-    uint axis = c.axis_direction & 0xffu;
-    uint dir  = (c.axis_direction >> 8u) & 0xffu;
-    float3 lp = worldPos - c.center.xyz;
-    float expected = (axis == 0u ? lp.x : (axis == 1u ? lp.y : lp.z)) * (dir > 0u ? 1.0f : -1.0f);
-    float depthErr = abs(cd - expected);
-    if (depthErr > 0.35f) return false;
-    outAlbedo = alb.rgb;
-    outKey = depthErr + (1.0f - align) * 0.1f;
+    float3 n = wbCardNormalDir(c);
+    if (dot(n, surfaceFacing) >= 0.0f) return false;
+    uint2 texel = uint2(clamp(atlasUV, float2(0.0f, 0.0f),
+                              float2(float(c.atlas_offset_x + c.resolution - 1u),
+                                     float(c.atlas_offset_y + c.resolution - 1u))));
+    float depth = cardDepth.Load(int3(int2(texel), 0)).r;
+    if (isnan(depth) || isinf(depth) || depth < 0.0f) return false;
+    float3 captured = wbCardTexelToWorld(texel, depth, c);
+    float3 delta = captured - hitPos;
+    float along = dot(delta, n);
+    float perp = length(delta - n * along);
+    float footprint = length(c.extent.xyz) / float(max(c.resolution, 1u));
+    float tolAlong = tolFloor + footprint;
+    float tolPerp = max(footprint * 1.5f, tolFloor);
+    if (abs(along) > tolAlong || perp > tolPerp) return false;
+    float3 col = cardAlbedo.Load(int3(int2(texel), 0)).rgb;
+    if (any(isnan(col)) || any(isinf(col))) return false;
+    outAlbedo = col;
+    outKey = perp + 0.5f * abs(along);
     return true;
 }
 
@@ -243,7 +272,7 @@ float4 wbIncidentRadiance(float3 origin, float3 ray, float farT, uint pathIndex)
     WLHit h;
     int hit = wlGeometryFirstHit(origin, ray, 0.00001f, farT, h);
     if (hit == 0) return float4(0.0f, 0.0f, 0.0f, 1.0f);
-    uint ownerCap = min(counts.y, byteSize(ownersBuf) / 32u);
+    uint ownerCap = min(counts.y, byteSize(ownersBuf) / 48u);
     if (hit < 0 || h.owner >= ownerCap) return float4(0.0f, 0.0f, 0.0f, 0.0f);
     uint matRec;
     float2 matUV;
