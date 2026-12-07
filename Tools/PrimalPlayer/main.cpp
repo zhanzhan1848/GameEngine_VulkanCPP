@@ -2453,7 +2453,7 @@ extern "C" int player_main(int argc, char** argv)
 
     void* host_view = nullptr;
     if (!headless) {
-#if defined(PRIMAL_PLAYER_WINDOW) && !defined(PRIMAL_PLAYER_MAC_VULKAN)
+#if defined(__APPLE__) && defined(PRIMAL_PLAYER_WINDOW) && !defined(PRIMAL_PLAYER_MAC_VULKAN)
         if (platform == kPlatformVulkan) {
             std::fprintf(stderr, "[player] Vulkan needs a desktop build configured with ENABLE_VULKAN=ON\n");
             return 3;

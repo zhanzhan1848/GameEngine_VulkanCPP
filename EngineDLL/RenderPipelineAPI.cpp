@@ -1749,17 +1749,23 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     const bool trackCompletion = device && (device->GetPlatform() == rhi::RHIPlatform::Vulkan ||
                                             device->GetPlatform() == rhi::RHIPlatform::Metal ||
                                             device->GetPlatform() == rhi::RHIPlatform::D3D12);
+    const bool d3d12Frame = device && device->GetPlatform() == rhi::RHIPlatform::D3D12;
     const u32 bufferIndex = static_cast<u32>(p->GetFrameCount() % 3);
     publish_editor_completion(device, bufferIndex);
+    if (d3d12Frame) device->BeginFrame();
+    const auto finishD3D12Frame = [&]() {
+        if (d3d12Frame) device->EndFrame();
+    };
     PlayerGraphCapture capture(p);
     scene_sync::SyncLightsFromECS(*scene);
 
     // 命令缓冲生命周期由本入口管理（编辑器无 RenderSystem 宿主）。
     CommandBufferHandle cmdHandle = get_rhi_device()->CreateCommandBuffer(CommandQueueType::Graphics);
-    if (cmdHandle == handles::INVALID_COMMAND_BUFFER) return 0;
+    if (cmdHandle == handles::INVALID_COMMAND_BUFFER) { finishD3D12Frame(); return 0; }
     RHICommandBuffer* cmd = rhi::GetCommandBuffer(cmdHandle);
     if (!cmd || !cmd->Initialize() || !cmd->Begin()) {
         get_rhi_device()->DestroyCommandBuffer(cmdHandle);
+        finishD3D12Frame();
         return 0;
     }
 
@@ -1770,6 +1776,7 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     submitInfo.cmdBuffer = cmdHandle;
     if (!cmd->End() || !device->Submit(submitInfo)) {
         device->DestroyCommandBuffer(cmdHandle);
+        finishD3D12Frame();
         return 0;
     }
     // Check fence completion before publishing slot reuse and before this
@@ -1777,6 +1784,7 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     bool completed = !trackCompletion || cmd->WaitForCompletion();
     if (trackCompletion) g_editor_slot_completed[bufferIndex] = completed;
     device->DestroyCommandBuffer(cmdHandle);
+    finishD3D12Frame();
     if (!completed) return 0;
 
     // GC drain（同 PipelineRenderFrameInternal，防 deferred-destroy 积压）。

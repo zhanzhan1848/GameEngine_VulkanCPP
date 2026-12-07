@@ -264,6 +264,10 @@ if(WIN32 AND ENABLE_D3D12)
         "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/RHI/Platforms/D3D12/*.cpp"
     )
     list(APPEND GRAPHICS_SOURCES ${D3D12_RHI_SOURCES})
+    if(NOT ENABLE_VULKAN)
+        # D3D12 shares the CPU entity-camera registry with Vulkan/Metal.
+        list(APPEND GRAPHICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/Metal/MetalCamera.cpp")
+    endif()
     # F0-4: D3D12MemAlloc v3.0.1（third_party，版本+SHA 见
     # third_party/D3D12MemAlloc/VENDOR.md）。仅 Windows 树编入——
     # src/D3D12MemAlloc.cpp 直接 include <d3d12.h>/<dxgi.h>，进 macOS

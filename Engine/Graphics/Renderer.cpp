@@ -5,7 +5,7 @@
 #if defined(__APPLE__)
 #include "Metal/MetalInterface.h"
 #endif
-#if defined(__APPLE__) || (defined(ENABLE_VULKAN) && ENABLE_VULKAN)
+#if defined(__APPLE__) || (defined(ENABLE_VULKAN) && ENABLE_VULKAN) || (defined(ENABLE_D3D12) && ENABLE_D3D12)
 #include "Metal/MetalCamera.h"
 #endif
 #include "Graphics/RHI/Core/RHIDeviceFactory.h"
@@ -580,6 +580,20 @@ namespace primal::graphics
 			// Entity cameras store CPU matrices and need no native graphics device.
 			gfx = {};
 			gfx.platform = graphics_platform::vulkan_1;
+			gfx.camera.create = metal::camera::create;
+			gfx.camera.remove = metal::camera::remove;
+			gfx.camera.set_parameter = metal::camera::set_parameter;
+			gfx.camera.get_parameter = metal::camera::get_parameter;
+			gfx.camera.update = metal::camera::update;
+			gfx.shutdown = metal::camera::shutdown;
+			return true;
+		}
+#endif
+#if defined(ENABLE_D3D12) && ENABLE_D3D12
+		if (platform == rhi::RHIPlatform::D3D12) {
+			// Self-contained RHI backend; entity cameras use the CPU camera registry.
+			gfx = {};
+			gfx.platform = graphics_platform::direct3d12;
 			gfx.camera.create = metal::camera::create;
 			gfx.camera.remove = metal::camera::remove;
 			gfx.camera.set_parameter = metal::camera::set_parameter;
