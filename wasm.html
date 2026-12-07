@@ -589,12 +589,15 @@
       }
       requestAnimationFrame(updateFps);
 
-      const referenceGI = new URLSearchParams(location.search).get('mode') === '11';
+      const pageMode = new URLSearchParams(location.search).get('mode');
+      const referenceGI = pageMode === '11';
+      const proceduralWorldGI = pageMode === '12';
       let mountFileSystem;
       const fileSystemReady = new Promise(resolve => { mountFileSystem = resolve; });
       let sceneReady;
 
       function prepareScene() {
+        if (proceduralWorldGI) return Promise.resolve();
         var items = referenceGI
           ? window.DAWN_ASSETS.filter(item => item.fsPath !== '/assets/Sponza.model').concat(window.DAWN_GI_INPUTS)
           : window.DAWN_ASSETS;
