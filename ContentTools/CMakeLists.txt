@@ -33,6 +33,11 @@ set(PROJECTION_SOURCES
     ObjImporter.h
     PrimitiveMesh.h
     NormalMapIdentification.h
+    # character-animation S1：双格式骨骼/蒙皮/动画导入（FbxSkeletal 在有 FBX
+    # SDK 的平台经 target_sources 追加）
+    SkeletalTypes.h
+    SkeletalTypes.cpp
+    GltfSkeletal.cpp
     # glTF 解析复用引擎自研无异常 JSON 解析器（单一事实源，见 PfxJson.h 头注释）
     ${CMAKE_SOURCE_DIR}/Engine/ParticleFX/core/PfxJson.cpp
     # Phase 1 asset pipeline shared sources (M2)
@@ -168,6 +173,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 # 平台特定设置
 if(WIN32)
     # Windows平台设置
+    target_sources(${PROJECT_NAME} PRIVATE FbxSkeletal.cpp)
     target_compile_definitions(${PROJECT_NAME} PRIVATE
         _WINDOWS
         _USRDLL
@@ -187,6 +193,7 @@ if(WIN32)
     target_link_libraries(${PROJECT_NAME} PRIVATE ${DirectXTex_LIBRARIES})
 
 elseif(APPLE)
+    target_sources(${PROJECT_NAME} PRIVATE FbxSkeletal.cpp)
     target_compile_definitions(${PROJECT_NAME} PRIVATE
         APPLE
         __APPLE__

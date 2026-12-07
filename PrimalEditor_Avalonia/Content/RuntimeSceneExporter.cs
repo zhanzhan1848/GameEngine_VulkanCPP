@@ -169,6 +169,7 @@ public static class RuntimeSceneExporter
             AppendTextures(sb, ctx, entity);
             AppendScript(sb, ctx, entity);
             AppendPhysics(sb, entity);
+            AppendAnimation(sb, ctx, entity, projectDir);
             AppendAudio(sb, ctx, entity);
             AppendNavigation(sb, entity);
             AppendGameplay(sb, entity);
@@ -386,6 +387,44 @@ public static class RuntimeSceneExporter
                 $"{Fmt(body.VelocityX)} {Fmt(body.VelocityY)} {Fmt(body.VelocityZ)}");
         }
     }
+
+    /// <summary>
+    /// character-animation S1（2026-12-07）：`animation "&lt;skel&gt;" "&lt;anims&gt;"
+    /// &lt;clipIndex&gt; &lt;speed&gt; &lt;loop 0|1&gt;`——骨骼/片段路径为项目根相对
+    ///（CookCharacter 产出的 .skel/.anims；解析惯例同 pfx 行：绝对路径原样，
+    /// 否则按项目根拼接）。portable 打包经 ToPackagePath 复制进 _assets/。
+    /// Playing/StartTime 不随行（S1 契约只覆盖这五个字段）。路径缺失/文件不存在
+    /// 时跳过并留痕（pfx 同款 MissingResource 语义）。
+    /// </summary>
+    private static void AppendAnimation(StringBuilder sb, ExportContext ctx, GameEntity entity, string projectDir)
+    {
+        var player = entity.GetComponent<Components.AnimationPlayerComponent>();
+        if (player == null) return;
+        if (string.IsNullOrWhiteSpace(player.SkeletonPath) || string.IsNullOrWhiteSpace(player.ClipPath))
+        {
+            ctx.MissingResource(
+                $"[Run] animationplayer skeleton/clip path empty, entity '{entity.Name}' skipped");
+            return;
+        }
+
+        ResolveProjectPath(player.SkeletonPath, projectDir, out var skeletonAbs);
+        ResolveProjectPath(player.ClipPath, projectDir, out var clipsAbs);
+        if (!File.Exists(skeletonAbs) || !File.Exists(clipsAbs))
+        {
+            ctx.MissingResource(
+                $"[Run] animationplayer asset missing, entity '{entity.Name}' skipped " +
+                $"({player.SkeletonPath} / {player.ClipPath})");
+            return;
+        }
+
+        sb.AppendLine(
+            $"animation \"{ToPackagePath(ctx, skeletonAbs, entity.Name)}\" \"{ToPackagePath(ctx, clipsAbs, entity.Name)}\" " +
+            $"{player.ClipIndex} {Fmt(player.Speed)} {(player.Loop ? 1 : 0)}");
+    }
+
+    /// <summary>项目根相对路径 → 绝对路径（绝对路径原样返回；惯例同 pfx 行）。</summary>
+    private static void ResolveProjectPath(string path, string projectDir, out string absolute)
+        => absolute = Path.IsPathRooted(path) ? path : Path.Combine(projectDir ?? "", path);
 
     private static void AppendTextures(StringBuilder sb, ExportContext ctx, GameEntity entity)
     {

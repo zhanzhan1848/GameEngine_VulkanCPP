@@ -83,7 +83,16 @@ namespace primal::tools
 				{
 					m.indices[refs[j]] = (u32)m.vertices.size();
 					vertex& v{ m.vertices.emplace_back() };
-					v.position = m.positions[m.raw_indices[refs[j]]];
+					const u32 pos_idx{ m.raw_indices[refs[j]] };
+					v.position = m.positions[pos_idx];
+					// character-animation S1: weights belong to a position and
+					// welding only merges index slots of the same position, so
+					// the per-position table carries through unchanged.
+					if (m.skin_weights.size() == m.positions.size())
+					{
+						v.joint_weights = m.skin_weights[pos_idx];
+						v.joint_indices = m.skin_joints[pos_idx];
+					}
 
 					math::v3 n1{ m.normals[refs[j]].x, m.normals[refs[j]].y, m.normals[refs[j]].z };
 					if (!is_hard_edge)
@@ -149,7 +158,16 @@ namespace primal::tools
 				{
 					m.indices[refs[j]] = (u32)m.vertices.size();
 					vertex& v{ m.vertices.emplace_back() };
-					v.position = m.positions[m.raw_indices[refs[j]]];
+					const u32 pos_idx{ m.raw_indices[refs[j]] };
+					v.position = m.positions[pos_idx];
+					// character-animation S1: weights belong to a position and
+					// welding only merges index slots of the same position, so
+					// the per-position table carries through unchanged.
+					if (m.skin_weights.size() == m.positions.size())
+					{
+						v.joint_weights = m.skin_weights[pos_idx];
+						v.joint_indices = m.skin_joints[pos_idx];
+					}
 
 					math::v3 n1{ m.normals[refs[j]].x, m.normals[refs[j]].y, m.normals[refs[j]].z };
 					if(!is_hard_edge)
@@ -450,8 +468,20 @@ namespace primal::tools
 				for (u32 i{ 0 }; i < num_vertices; ++i)
 				{
 					vertex& v{ m.vertices[i] };
-					element_buffer[i] = { {v.red, v.green, v.blue}, t_signs[i],
-						{normals[i].x, normals[i].y}, {tangents[i].x, tangents[i].y}, v.uv };
+					// 值初始化（T e{}）把整个存储（含 8 对齐 v2 前的填充字节）清零，
+					// 再逐字段赋值——聚合 brace 临时量的填充字节未定义，曾使同一
+					// 输入跨进程产出逐字节不同的 blob（破坏字节级对账）。
+					static_normal_texture e{};
+					e.color[0] = v.red;
+					e.color[1] = v.green;
+					e.color[2] = v.blue;
+					e.t_sign = t_signs[i];
+					e.normal[0] = normals[i].x;
+					e.normal[1] = normals[i].y;
+					e.tangent[0] = tangents[i].x;
+					e.tangent[1] = tangents[i].y;
+					e.uv = v.uv;
+					element_buffer[i] = e;
 				}
 			} break;
 			case elements_type::skeletal:							
@@ -842,6 +872,15 @@ namespace primal::tools
 			const u32 num_polys{ (u32)m.raw_indices.size() / 3 };
 			utl::vector<u32> vertex_ref(m.positions.size(), u32_invalid_id);
 
+			// character-animation S1: carry the per-position skin tables into
+			// the submesh with the same first-seen remap as positions.
+			const bool has_skin{ m.skin_weights.size() == m.positions.size() };
+			if (has_skin)
+			{
+				submesh.skin_weights.resize(m.positions.size());
+				submesh.skin_joints.resize(m.positions.size());
+			}
+
 			for (u32 i{ 0 }; i < num_polys; ++i)
 			{
 				const u32 mtl_idx{ m.material_indices[i] };
@@ -860,6 +899,11 @@ namespace primal::tools
 						submesh.raw_indices.emplace_back((u32)submesh.positions.size());
 						vertex_ref[v_idx] = submesh.raw_indices.back();
 						submesh.positions.emplace_back(m.positions[v_idx]);
+						if (has_skin)
+						{
+							submesh.skin_weights[submesh.positions.size() - 1] = m.skin_weights[v_idx];
+							submesh.skin_joints[submesh.positions.size() - 1] = m.skin_joints[v_idx];
+						}
 					}
 
 					if (m.normals.size())
@@ -959,6 +1003,9 @@ namespace primal::tools
 #endif
 		assert(data.buffer);
 
+		// 先整体清零：元素结构体的对齐填充字节随后不会被写值，不清零会让
+		// 同一输入在不同进程产出逐字节不同的 blob（破坏字节级对账/确定性门禁）。
+		std::memset(data.buffer, 0, scene_size);
 		utl::blob_stream_writer blob{ data.buffer, data.buffer_size };
 
 		// scene name
@@ -999,6 +1046,14 @@ namespace primal::tools
 	bool coalesce_meshes(const lod_group& lod, mesh& combined_mesh, progression *const progression)
 	{
 		assert(lod.meshes.size());
+		// character-animation S1: coalescing merges several meshes into one —
+		// per-position joint indices would collide across sources. Skinned
+		// imports therefore force coalesce off (skeletal cook), and this guard
+		// keeps the shared path safe if a caller ever mixes the two.
+		for (const mesh& m : lod.meshes)
+		{
+			if (!m.skin_weights.empty()) return false;
+		}
 		const mesh& first_mesh{ lod.meshes[0] };
 		combined_mesh.name = first_mesh.name;
 		combined_mesh.elements_type = determine_elements_type(first_mesh);

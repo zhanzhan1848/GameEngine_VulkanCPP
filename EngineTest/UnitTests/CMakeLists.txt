@@ -4999,3 +4999,23 @@ if(WIN32 AND ENABLE_D3D12)
     endif()
     add_test(NAME TestD3D12AnalyticLightVisibility COMMAND TestD3D12AnalyticLightVisibility)
 endif()
+
+# ---- character-animation S1: 动画运行时（FK/CPU 蒙皮/注册表/组件）----
+add_executable(UnitTestAnimationRuntime
+    Animation/TestAnimationRuntime.cpp
+)
+target_link_libraries(UnitTestAnimationRuntime PRIVATE Engine)
+add_test(NAME UnitTestAnimationRuntime COMMAND UnitTestAnimationRuntime)
+
+# character-animation S1: Compute Skinning Pass 的 GPU(Metal)/CPU 对账单测。
+# 模式同 TestMetalAnalyticLightVisibility（Metal 真机 compute + MapBuffer 读回），
+# 仅 APPLE 非 iOS 注册。
+if(APPLE AND NOT IOS)
+    add_executable(UnitTestMetalAnimationSkinning Animation/TestMetalAnimationSkinning.cpp)
+    target_include_directories(UnitTestMetalAnimationSkinning PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(UnitTestMetalAnimationSkinning PRIVATE Engine)
+    set_target_properties(UnitTestMetalAnimationSkinning PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+    add_test(NAME UnitTestMetalAnimationSkinning COMMAND UnitTestMetalAnimationSkinning)
+endif()

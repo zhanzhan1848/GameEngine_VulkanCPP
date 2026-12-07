@@ -1,4 +1,5 @@
 #include "ContentToEngine.h"
+#include "../Animation/AnimationRuntime.h"
 #include "Graphics/Renderer.h"
 #include "Utilities/IOStream.h"
 #include <algorithm>
@@ -1296,16 +1297,19 @@ namespace primal::content
 
 		switch (type)
 		{
-		case asset_type::animation:																		break;
+		case asset_type::animation:			// 骨骼/动画 blob 需显式 extent → 走 (data,size) 重载
+		case asset_type::skeleton:
+			std::cerr << "ContentToEngine: skeleton/animation resources require the sized create_resource overload\n";
+			assert(false);
+			break;
 		case asset_type::audio:																			break;
 		case asset_type::material:			id = create_material_resource(data);						break;
-		case asset_type::mesh:				
+		case asset_type::mesh:
 			if (api == GraphicsAPI::Legacy)
 				id = create_geometry_resource(data);
 			else
 				id = create_rhi_geometry_resource(data);
 			break;
-		case asset_type::skeleton:																		break;
 		case asset_type::texture:			id = create_texture_resource(data, preferred_device);				break;
 		case asset_type::unkonwn:																		break;
 		case asset_type::count:																			break;
@@ -1314,6 +1318,32 @@ namespace primal::content
 		assert(id::is_valid(id));
 
 		return id;
+	}
+
+	id::id_type create_resource(const void * const data, u64 size, asset_type::type type, GraphicsAPI api,
+		graphics::rhi::RHIDeviceBase* preferred_device)
+	{
+		if (type == asset_type::skeleton || type == asset_type::animation)
+		{
+			// character-animation S1：骨架/动画容器（blob 需要显式 extent）。
+			animation::parse_error error{};
+			id::id_type id{ id::invalid_id };
+			if (type == asset_type::skeleton)
+			{
+				id = animation::register_skeleton_resource(data, size, error);
+			}
+			else
+			{
+				id = animation::register_clip_resource(data, size, nullptr, error);
+			}
+			if (!id::is_valid(id))
+			{
+				std::cerr << "ContentToEngine: skeleton/animation resource rejected (code "
+						  << error.code << " — " << error.message << ")\n";
+			}
+			return id;
+		}
+		return create_resource(data, type, api, preferred_device);
 	}
 
     graphics::rhi::ResourceHandle get_rhi_texture_handle(id::id_type id)
@@ -1562,7 +1592,7 @@ namespace primal::content
 		assert(id::is_valid(id));
 		switch (type)
 		{
-		case asset_type::animation:																		break;
+		case asset_type::animation:			animation::destroy_clip_resource(id);						break;
 		case asset_type::audio:																			break;
 		case asset_type::material:			destory_material_resource(id);								break;
 		case asset_type::mesh:
@@ -1571,7 +1601,7 @@ namespace primal::content
 			else
 				destroy_rhi_geometry_resource(id);
 			break;
-		case asset_type::skeleton:																		break;
+		case asset_type::skeleton:			animation::destroy_skeleton_resource(id);					break;
 		case asset_type::texture:			destory_texture_resource(id);								break;
 		default:
 			assert(false);

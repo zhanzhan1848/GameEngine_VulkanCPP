@@ -18,6 +18,7 @@
 #include "Components/RigidBody.h"
 #include "Components/Entity.h"
 #include "Components/Transform.h"
+#include "Components/AnimationPlayer.h"
 #include <algorithm>
 #include <cmath>
 #include "Components/Script.h"
@@ -242,6 +243,10 @@ EDITOR_INTERFACE void PipelineTick(f32 dt_seconds)
         primal::script::frame_tick(dt_seconds);
     primal::gameplay::runtime::tick(dt_seconds);
     primal::navigation::runtime::tick(dt_seconds);
+    // character-animation S1：动画播放器推进固定逻辑步（相位累计；求值在
+    // 消费端按需做——蒙皮矩阵写 GPU 或 headless trace）。编辑器预览 / Player
+    // / --headless 共用这一个入口，跨帧率同逻辑步可复现。
+    primal::animation_player::tick(dt_seconds);
     simulation::step(dt_seconds);
     pfx::tick(dt_seconds, emitter_owner_position);
     // P2:逐粒子刚体绑定——drain 事件一次、路由、物理 transform 回写

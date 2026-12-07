@@ -35,6 +35,16 @@ public class ImportedAsset
     public int Height { get; set; }
     public bool Success { get; set; }
     public string? ErrorMessage { get; set; }
+
+    // ---- character-animation S1（CookCharacter 产物/报告镜像）----
+    /// <summary>骨骼资产（.skel）路径；仅骨骼化导入成功时非空。</summary>
+    public string? SkeletonPath { get; set; }
+    /// <summary>动画片段集合（.anims）路径；仅骨骼化导入成功时非空。</summary>
+    public string? ClipPath { get; set; }
+    /// <summary>.anims 内片段数（report.json 的 clips）。</summary>
+    public int ClipCount { get; set; }
+    /// <summary>cook 报告摘要：成功=joints/skinVertices/clips；失败=errorCode/location/message。</summary>
+    public string? ImportReport { get; set; }
 }
 
 public static class AssetImporter
@@ -145,13 +155,36 @@ public static class AssetImporter
         else if (type == AssetType.Mesh)
         {
             var cookedPath = Path.ChangeExtension(destPath, ".mesh");
-            var ok = await Task.Run(() => NativeEngineBridge.CookMesh(destPath, cookedPath));
-            if (!ok)
+
+            // character-animation S1：导入策略=「对 glb/gltf/fbx 一律先 CookCharacter，
+            // 成功则以 CookCharacter 的 .mesh 为准并跳过 CookMesh；失败则回退既有
+            // CookMesh 静态路径」。理由：无骨骼的静态 glb/gltf/fbx 会被 CookCharacter
+            // 以 errorCode=4 (no_skeleton) 拒绝——若按「CookMesh 先行、CookCharacter
+            // 失败即置败」的顺序，所有静态 glTF/FBX 导入都会被误报失败（既有行为
+            // 回归）。先试 CookCharacter + 失败回退静态路径，静态导入的成败语义与
+            // 产物保持不变，骨骼文件则一次拿到骨骼版 .mesh + .skel/.anims。
+            var cookedByCharacter = false;
+            var extension = Path.GetExtension(destPath);
+            if (extension.Equals(".glb", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".gltf", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".fbx", StringComparison.OrdinalIgnoreCase))
             {
-                asset.ErrorMessage = "ContentTools cooking failed";
-                asset.Success = false;
-                Logger.Warning($"Mesh cooking failed: {fileName}");
-                return asset;
+                // 输出前缀 = cookedPath 去扩展名（产物落源文件旁：<stem>.mesh/.skel/.anims/...）。
+                var outputPrefix = Path.ChangeExtension(cookedPath, null);
+                cookedByCharacter = await Task.Run(() => NativeEngineBridge.CookCharacter(destPath, outputPrefix));
+                ApplyCharacterCookReport(asset, outputPrefix);
+            }
+
+            if (!cookedByCharacter)
+            {
+                var ok = await Task.Run(() => NativeEngineBridge.CookMesh(destPath, cookedPath));
+                if (!ok)
+                {
+                    asset.ErrorMessage = "ContentTools cooking failed";
+                    asset.Success = false;
+                    Logger.Warning($"Mesh cooking failed: {fileName}");
+                    return asset;
+                }
             }
 
             var requestId = NativeEngineBridge.ImportMesh(cookedPath);
@@ -190,6 +223,61 @@ public static class AssetImporter
 
         return asset;
     }
+
+    /// <summary>
+    /// character-animation S1：读取 CookCharacter 写下的
+    /// &lt;prefix&gt;.skel.report.json 并把摘要填进 asset。成功（ok=true）：
+    /// 记录 .skel/.anims 路径 + joints/skinVertices/clips 计数（Info 日志）；
+    /// 失败：ImportReport = errorCode/location/message（Warning 日志）——
+    /// 调用方随后回退 CookMesh 静态路径，导入成败仍由静态路径决定，
+    /// 报告内容仅作呈现（B03 门禁的最小可用形态）。报告缺失/损坏只降级为
+    /// 一条 ImportReport 文本，绝不抛出（导入路径不能因报告可读性中断）。
+    /// </summary>
+    private static void ApplyCharacterCookReport(ImportedAsset asset, string outputPrefix)
+    {
+        var reportPath = outputPrefix + ".skel.report.json";
+        var stem = Path.GetFileName(outputPrefix);
+        try
+        {
+            if (!File.Exists(reportPath))
+            {
+                asset.ImportReport = $"skeletal cook report missing: {Path.GetFileName(reportPath)}";
+                Logger.Warning($"Character cook failed: {stem} — {asset.ImportReport}");
+                return;
+            }
+
+            using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(reportPath));
+            var root = document.RootElement;
+            if (root.TryGetProperty("ok", out var okProperty) && okProperty.GetBoolean())
+            {
+                asset.SkeletonPath = outputPrefix + ".skel";
+                asset.ClipPath = outputPrefix + ".anims";
+                asset.ClipCount = TryGetInt(root, "clips");
+                var joints = TryGetInt(root, "joints");
+                var skinVertices = TryGetInt(root, "skinVertices");
+                asset.ImportReport = $"character cook ok: joints={joints}, skinVertices={skinVertices}, clips={asset.ClipCount}";
+                Logger.Info($"Character cooked: {stem} — {asset.ImportReport} " +
+                            $"(.skel/.anims: {Path.GetFileName(asset.SkeletonPath)} / {Path.GetFileName(asset.ClipPath)})");
+                return;
+            }
+
+            var code = root.TryGetProperty("errorCode", out var errorCode) ? errorCode.GetUInt32() : 0u;
+            var location = root.TryGetProperty("location", out var locationProperty) ? locationProperty.GetString() : "";
+            var message = root.TryGetProperty("message", out var messageProperty) ? messageProperty.GetString() : "";
+            asset.ImportReport = $"skeletal cook failed (errorCode={code}, location={location}): {message}";
+            Logger.Warning($"Character cook failed: {stem} — {asset.ImportReport}（回退静态网格导入）");
+        }
+        catch (Exception ex)
+        {
+            asset.ImportReport = $"skeletal cook report unreadable: {ex.Message}";
+            Logger.Warning($"Character cook failed: {stem} — {asset.ImportReport}");
+        }
+    }
+
+    private static int TryGetInt(System.Text.Json.JsonElement root, string property)
+        => root.TryGetProperty(property, out var value) && value.ValueKind == System.Text.Json.JsonValueKind.Number
+            ? value.GetInt32()
+            : 0;
 
     private static async Task<(ulong meshContentId, NativeEngineBridge.MeshImportResultStatus status)> WaitForMeshAsync(ulong requestId)
     {

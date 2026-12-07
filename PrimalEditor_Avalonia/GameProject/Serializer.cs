@@ -344,6 +344,7 @@ public static class Serializer
                     PrimalEditor_Avalonia.Components.RigidBodyComponent rigidBody => JsonSerializer.SerializeToElement(rigidBody, SceneDocument.JsonOptions),
                     PrimalEditor_Avalonia.Components.ParticleFXComponent particleFx => JsonSerializer.SerializeToElement(particleFx, SceneDocument.JsonOptions),
                     PrimalEditor_Avalonia.Components.GameplayRulesComponent gameplayRules => JsonSerializer.SerializeToElement(gameplayRules, SceneDocument.JsonOptions),
+                    PrimalEditor_Avalonia.Components.AnimationPlayerComponent animationPlayer => JsonSerializer.SerializeToElement(animationPlayer, SceneDocument.JsonOptions),
                     _ => throw new NotSupportedException($"Unknown component type: {component.GetType().Name}")
                 };
                 var componentDoc = new ComponentDocument
@@ -386,6 +387,7 @@ public static class Serializer
             PrimalEditor_Avalonia.Components.RigidBodyComponent => "rigidbody",
             PrimalEditor_Avalonia.Components.ParticleFXComponent => "particleFX",
             PrimalEditor_Avalonia.Components.GameplayRulesComponent => "gameplayRules",
+            PrimalEditor_Avalonia.Components.AnimationPlayerComponent => "animationplayer",
             _ => throw new NotSupportedException($"Unknown component type: {component.GetType().Name}")
         };
     }
@@ -503,6 +505,7 @@ public static class Serializer
             "rigidbody" => JsonSerializer.Deserialize<PrimalEditor_Avalonia.Components.RigidBodyComponent>(componentDoc.Data.GetRawText(), SceneDocument.JsonOptions),
             "particlefx" => JsonSerializer.Deserialize<PrimalEditor_Avalonia.Components.ParticleFXComponent>(componentDoc.Data.GetRawText(), SceneDocument.JsonOptions),
             "gameplayrules" => JsonSerializer.Deserialize<PrimalEditor_Avalonia.Components.GameplayRulesComponent>(componentDoc.Data.GetRawText(), SceneDocument.JsonOptions),
+            "animationplayer" => JsonSerializer.Deserialize<PrimalEditor_Avalonia.Components.AnimationPlayerComponent>(componentDoc.Data.GetRawText(), SceneDocument.JsonOptions),
             _ => throw new NotSupportedException($"Unknown component type discriminator: '{componentDoc.Type}'")
         };
     }

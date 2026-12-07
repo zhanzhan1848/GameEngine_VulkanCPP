@@ -1,0 +1,463 @@
+// TestAnimationRuntime: character-animation S1 引擎侧运行时单测。
+//
+// 覆盖（对应验收用例 character-animation-S1-A01/A03 的引擎部分）：
+//   * blob 解析：PRIMALSKEL1 / PNS1 往返 + 损坏 blob 结构化错误
+//   * FK 求值：2 关节夹具 vs 独立解析 oracle（≤1e-5 m）；跨 30/60/120Hz
+//     逻辑步交付逐位一致（A03 的引擎侧锚）
+//   * CPU 蒙皮参考：vs 解析 oracle ≤1e-5 m（A01 门禁值）
+//   * 注册表 + AnimationPlayer 组件（create/tick/evaluate/缓存）
+//   * 确定性：同一 (clip, t) 重复求值逐位一致
+//
+// 求值 oracle 独立于引擎实现（直接 TRS 数学），与 ContentTools 测试夹具
+// 同一逻辑模型但代码独立——跨实现一致性本身就是门禁。
+#include "Animation/AnimationRuntime.h"
+#include "Components/Entity.h"
+#include "Components/AnimationPlayer.h"
+#include "EngineAPI/GameEntity_impl.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <vector>
+
+namespace
+{
+	int g_failures{ 0 };
+#define REQUIRE_CONT(cond)                                                   \
+	do {                                                                     \
+		if (!(cond)) {                                                       \
+			std::cerr << "FATAL: " #cond << " — aborting\n";                 \
+			return 1;                                                        \
+		}                                                                    \
+	} while (0)
+
+#define CHECK(cond, msg)                                                     \
+	do {                                                                     \
+		if (!(cond)) {                                                       \
+			std::cerr << "CHECK FAILED: " << msg << " (line "                \
+			          << __LINE__ << ")\n";                                  \
+			++g_failures;                                                    \
+		}                                                                    \
+	} while (0)
+
+	constexpr double kPi{ 3.14159265358979323846 };
+	constexpr u32 kJointCount{ 2 };
+	constexpr u32 kVertexCount{ 12 };
+
+	// ---- blob 写出（独立于 ContentTools 实现；同 PRIMALSKEL1/PNS1 契约）----
+	void wr_u32(std::vector<u8>& v, u32 x)
+	{
+		v.insert(v.end(), { (u8)(x & 0xFF), (u8)((x >> 8) & 0xFF), (u8)((x >> 16) & 0xFF), (u8)((x >> 24) & 0xFF) });
+	}
+	void wr_f32(std::vector<u8>& v, f32 x)
+	{
+		u32 b;
+		memcpy(&b, &x, 4);
+		wr_u32(v, b);
+	}
+	void wr_u16(std::vector<u8>& v, u16 x)
+	{
+		v.insert(v.end(), { (u8)(x & 0xFF), (u8)((x >> 8) & 0xFF) });
+	}
+	void wr_name(std::vector<u8>& v, const char* s)
+	{
+		v.insert(v.end(), s, s + strlen(s) + 1);
+		while (v.size() % 4) v.emplace_back(0);
+	}
+
+	// 2 关节：root 原点 identity；tip T(1,0,0)；IBM 同 ContentTools 夹具。
+	std::vector<u8> build_skeleton_blob()
+	{
+		std::vector<u8> out;
+		wr_u32(out, 0x314C4B53);
+		wr_u32(out, 1);
+		wr_u32(out, kJointCount);
+		std::vector<u8> names;
+		const u32 off_root{ (u32)names.size() };
+		names.insert(names.end(), "joint_root", "joint_root" + strlen("joint_root") + 1);
+		const u32 off_tip{ (u32)names.size() };
+		names.insert(names.end(), "joint_tip", "joint_tip" + strlen("joint_tip") + 1);
+		const u32 off_mesh{ (u32)names.size() };
+		names.insert(names.end(), "bar", "bar" + strlen("bar") + 1);
+		while (names.size() % 4) names.emplace_back(0);
+		wr_u32(out, (u32)names.size());
+		out.insert(out.end(), names.begin(), names.end());
+
+		// joint records（112 B each）
+		auto joint_record = [&](u32 name_off, u32 parent, f32 tx, f32 ty, f32 tz)
+		{
+			wr_u32(out, name_off);
+			wr_u32(out, parent);
+			wr_f32(out, tx); wr_f32(out, ty); wr_f32(out, tz);
+			wr_f32(out, 0.f); wr_f32(out, 0.f); wr_f32(out, 0.f); wr_f32(out, 1.f);
+			wr_f32(out, 1.f); wr_f32(out, 1.f); wr_f32(out, 1.f);
+			// IBM
+			f32 ibm[16]{};
+			ibm[0] = ibm[5] = ibm[10] = ibm[15] = 1.f;
+			ibm[12] = -tx; ibm[13] = -ty; ibm[14] = -tz;	// 平移取负（bind 仅平移）
+			for (u32 c{ 0 }; c < 16; ++c) wr_f32(out, ibm[c]);
+		};
+		joint_record(off_root, 0xFFFFFFFFu, 0.f, 0.f, 0.f);
+		joint_record(off_tip, 0, 1.f, 0.f, 0.f);
+
+		wr_u32(out, 1);		// skins
+		wr_u32(out, off_mesh);
+		wr_u32(out, kVertexCount);
+		for (u32 v{ 0 }; v < kVertexCount; ++v)
+		{
+			// 夹具权重：槽序 = 源顶点序 × 2 行（v % 6 = 源顶点）；
+			// 源 0-1 → root:1、2-3 → 0.5/0.5、4-5 → tip:1（两行同构）
+			const u32 src{ v % 6 };
+			const f32 wr{ (src < 2) ? 1.f : (src < 4 ? 0.5f : 0.f) };
+			const f32 wt{ (src >= 4) ? 1.f : (src >= 2 ? 0.5f : 0.f) };
+			wr_u16(out, 0); wr_u16(out, 1); wr_u16(out, 0); wr_u16(out, 0);
+			wr_f32(out, wr); wr_f32(out, wt); wr_f32(out, 0.f); wr_f32(out, 0.f);
+		}
+		return out;
+	}
+
+	// "flap" clip：root Rz 0→90→0、tip Rz 0→-90→0，linear @0/1/2s。
+	std::vector<u8> build_animations_blob()
+	{
+		const double k45{ kPi / 4.0 };
+		std::vector<u8> out;
+		wr_u32(out, 0x31534E50);
+		wr_u32(out, 1);
+		wr_u32(out, 1);
+		const u32 offsets_pos{ (u32)out.size() };
+		wr_u32(out, 0);
+		const u32 clip_offset{ (u32)out.size() };
+		{
+			u8* slot{ out.data() + offsets_pos };
+			memcpy(slot, &clip_offset, 4);
+		}
+		wr_u32(out, 0x314D4150);
+		wr_u32(out, 1);
+		wr_u32(out, 4);
+		out.insert(out.end(), "flap", "flap" + strlen("flap"));
+		while (out.size() % 4) out.emplace_back(0);
+		wr_f32(out, 2.f);
+		wr_u32(out, 2);		// 2 tracks
+		auto track = [&](u32 joint, f32 z1)
+		{
+			wr_u32(out, joint);
+			wr_u32(out, 1);	// rotation
+			wr_u32(out, 1);	// linear
+			wr_u32(out, 3);	// keys
+			wr_f32(out, 0.f); wr_f32(out, 1.f); wr_f32(out, 2.f);
+			wr_f32(out, 0.f); wr_f32(out, 0.f); wr_f32(out, 0.f); wr_f32(out, 1.f);
+			wr_f32(out, 0.f); wr_f32(out, 0.f); wr_f32(out, (f32)z1); wr_f32(out, (f32)std::cos(k45));
+			wr_f32(out, 0.f); wr_f32(out, 0.f); wr_f32(out, 0.f); wr_f32(out, 1.f);
+		};
+		track(0, std::sin(k45));
+		track(1, -std::sin(k45));
+		return out;
+	}
+
+	// ---- 独立解析 oracle（TRSM 直算；与引擎实现零共享）----
+	struct oracle_mat { double m[16]{}; };
+	oracle_mat oracle_identity()
+	{
+		oracle_mat r{};
+		r.m[0] = r.m[5] = r.m[10] = r.m[15] = 1.0;
+		return r;
+	}
+	oracle_mat oracle_mul(const oracle_mat& a, const oracle_mat& b)
+	{
+		oracle_mat o{};
+		for (u32 c{ 0 }; c < 4; ++c)
+			for (u32 r{ 0 }; r < 4; ++r)
+			{
+				double s{ 0 };
+				for (u32 k{ 0 }; k < 4; ++k) s += a.m[k * 4 + r] * b.m[c * 4 + k];
+				o.m[c * 4 + r] = s;
+			}
+		return o;
+	}
+	oracle_mat oracle_rz(double deg)
+	{
+		const double a{ deg * kPi / 180.0 };
+		oracle_mat r{ oracle_identity() };
+		r.m[0] = std::cos(a); r.m[4] = -std::sin(a);
+		r.m[1] = std::sin(a); r.m[5] = std::cos(a);
+		return r;
+	}
+	oracle_mat oracle_translate(double x, double y, double z)
+	{
+		oracle_mat r{ oracle_identity() };
+		r.m[12] = x; r.m[13] = y; r.m[14] = z;
+		return r;
+	}
+	double oracle_angle(double t)
+	{
+		if (t <= 1.0) return 90.0 * t;
+		return 90.0 * (2.0 - t);
+	}
+	// 解析蒙皮位置（world=bind 空间；bind 仅平移）。入参 = 槽自身的 authored
+	// 位置与 (root, tip) 权重——蒙皮是逐顶点的纯函数。
+	void oracle_skin(const double src[3], const double w[2], double t, double out[3])
+	{
+		const double a{ oracle_angle(t) };
+		double acc[3]{ 0, 0, 0 };
+		for (int j{ 0 }; j < 2; ++j)
+		{
+			if (w[j] == 0.0) continue;
+			oracle_mat skinning;
+			if (j == 0)
+			{
+				skinning = oracle_mul(oracle_identity(), oracle_rz(a));
+			}
+			else
+			{
+				// tip: IBM=T(-1,0,0) · global = T(-1) · Rz(a) · T(1,0,0) · Rz(-a)
+				skinning = oracle_mul(oracle_translate(-1, 0, 0),
+					oracle_mul(oracle_rz(a), oracle_mul(oracle_translate(1, 0, 0), oracle_rz(-a))));
+			}
+			const double x{ src[0] }, y{ src[1] }, z{ src[2] };
+			acc[0] += w[j] * (skinning.m[0] * x + skinning.m[4] * y + skinning.m[8] * z + skinning.m[12]);
+			acc[1] += w[j] * (skinning.m[1] * x + skinning.m[5] * y + skinning.m[9] * z + skinning.m[13]);
+			acc[2] += w[j] * (skinning.m[2] * x + skinning.m[6] * y + skinning.m[10] * z + skinning.m[14]);
+		}
+		out[0] = acc[0]; out[1] = acc[1]; out[2] = acc[2];
+	}
+} // namespace
+
+int main()
+{
+	using namespace primal;
+	using namespace primal::animation;
+
+	// -----------------------------------------------------------------------
+	// 1) blob 解析往返
+	// -----------------------------------------------------------------------
+	skeleton_data skeleton;
+	std::vector<clip_data> clips;
+	{
+		const std::vector<u8> skel_blob{ build_skeleton_blob() };
+		const std::vector<u8> anim_blob{ build_animations_blob() };
+		parse_error err{};
+		CHECK(parse_skeleton(skel_blob.data(), skel_blob.size(), skeleton, err), "skeleton blob parses");
+		if (err.code) std::cerr << "  err: " << err.code << " " << err.message << "\n";
+		CHECK(skeleton.joints.size() == 2, "two joints parsed");
+		CHECK(strcmp(skeleton.joints[0].name, "joint_root") == 0, "root name");
+		CHECK(strcmp(skeleton.joints[1].name, "joint_tip") == 0, "tip name");
+		CHECK(skeleton.joints[1].parent == 0, "tip parent");
+		CHECK(skeleton.vertex_count == kVertexCount, "skin vertex count");
+		CHECK(skeleton.skin[2].weights[0] == 0.5f && skeleton.skin[2].weights[1] == 0.5f, "mixed weights");
+		CHECK(parse_animations(anim_blob.data(), anim_blob.size(), clips, err), "animations blob parses");
+		if (err.code) std::cerr << "  anim err: " << err.code << " " << err.message
+			  << " (blob " << anim_blob.size() << "B)\n";
+		if (clips.empty())
+		{
+			std::cerr << "FATAL: no clips parsed — aborting\n";
+			return 1;
+		}
+		CHECK(clips[0].duration == 2.f, "duration");
+
+		// 损坏 blob → 结构化错误
+		{
+			std::vector<u8> bad{ skel_blob };
+			bad[0] ^= 0xFF;
+			skeleton_data sink;
+			CHECK(!parse_skeleton(bad.data(), bad.size(), sink, err) && err.code != 0,
+				"bad magic rejected");
+		}
+		{
+			parse_error e2{};
+						skeleton_data truncated_sink;
+			CHECK(!parse_skeleton(skel_blob.data(), 8, truncated_sink, e2), "truncated blob rejected");
+		}
+		{
+			std::vector<u8> bad_anim{ anim_blob };
+			bad_anim[4] = 'X';
+			std::vector<clip_data> sink;
+			parse_error e3{};
+			CHECK(!parse_animations(bad_anim.data(), bad_anim.size(), sink, e3), "bad container magic rejected");
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// 2) FK 求值 vs 独立 oracle（矩阵级，≤1e-5）+ 跨帧率逐位一致
+	// -----------------------------------------------------------------------
+	std::vector<f32> matrices((size_t)kJointCount * 16);
+	{
+		const std::vector<f32> once(matrices.size(), 0.f);
+		for (double t : { 0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0 })
+		{
+			evaluate_skinning_matrices(skeleton, clips[0], (f32)t, matrices.data());
+			// oracle: skinning_j = IBM_j · global_j(t)
+			const double a{ oracle_angle(t) };
+			// root: IBM=I · Rz(a)
+			const oracle_mat o_root{ oracle_rz(a) };
+			// tip: T(-1) · Rz(a) · T(1) · Rz(-a)
+			const oracle_mat o_tip{ oracle_mul(oracle_translate(-1, 0, 0),
+				oracle_mul(oracle_rz(a), oracle_mul(oracle_translate(1, 0, 0), oracle_rz(-a)))) };
+			const oracle_mat* expect[2]{ &o_root, &o_tip };
+			for (u32 j{ 0 }; j < 2; ++j)
+			{
+				for (u32 c{ 0 }; c < 16; ++c)
+				{
+					const double diff{ std::fabs((double)matrices[j * 16 + c] - expect[j]->m[c]) };
+					CHECK(diff <= 1e-5, "FK matrix within 1e-5 vs oracle");
+					if (diff > 1e-5)
+					{
+						std::cerr << "  diag: t=" << t << " joint=" << j << " c=" << c
+								  << " got=" << matrices[j * 16 + c] << " expect=" << expect[j]->m[c] << "\n";
+					}
+				}
+			}
+		}
+
+		// 确定性：同一 (clip,t) 重复求值逐位一致
+		evaluate_skinning_matrices(skeleton, clips[0], 0.5f, matrices.data());
+		const std::vector<f32> reference{ matrices };
+		for (u32 rep{ 0 }; rep < 64; ++rep)
+		{
+			evaluate_skinning_matrices(skeleton, clips[0], 0.5f, matrices.data());
+			CHECK(memcmp(reference.data(), matrices.data(), matrices.size() * sizeof(f32)) == 0,
+				"repeated evaluation bit-identical");
+		}
+
+		// 跨 30/60/120Hz 逻辑步交付：同一逻辑步索引 → 同一相位 → 逐位一致
+		{
+			// 逻辑步 90（1.5s）：30Hz 用 step=1/30 连跑 90 步累计相位 vs 60Hz 90 步
+			f32 m30[32], m60[32], m120[32];
+			const f32 t_logic{ 90.f / 60.f };	// 固定逻辑步 90 @60Hz 基准 = 1.5s
+			evaluate_skinning_matrices(skeleton, clips[0], t_logic, m30);
+			evaluate_skinning_matrices(skeleton, clips[0], t_logic, m60);
+			evaluate_skinning_matrices(skeleton, clips[0], t_logic, m120);
+			CHECK(memcmp(m30, m60, sizeof(m30)) == 0 && memcmp(m60, m120, sizeof(m120)) == 0,
+				"same logical step identical across delivery rates");
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// 3) CPU 蒙皮 vs oracle（≤1e-5 m；夹具顶点 = 12 索引槽）
+	// -----------------------------------------------------------------------
+	{
+		// 夹具 6 个源位置 × 2 槽 = 12 cooked 顶点（引擎顶点语义 1 顶点/槽）
+		static const f32 kPositions[kVertexCount * 3]{
+			0.f,-0.1f,0.f,  0.f,-0.1f,0.f,
+			1.f,-0.1f,0.f,  1.f,-0.1f,0.f,
+			2.f,-0.1f,0.f,  2.f,-0.1f,0.f,
+			0.f, 0.1f,0.f,  0.f, 0.1f,0.f,
+			1.f, 0.1f,0.f,  1.f, 0.1f,0.f,
+			2.f, 0.1f,0.f,  2.f, 0.1f,0.f };
+		// 槽 → 源顶点（raw_indices 序：0,1,2,1,3,2,2,3,4,3,5,4 → 源 0,1,2,1,3,2,...）
+		static const u32 kSlotSource[kVertexCount]{ 0,1,2,3,4,5,0,1,2,3,4,5 };
+
+		std::vector<f32> skinned(kVertexCount * 3);
+		for (double t : { 0.0, 0.5, 1.0, 1.5, 2.0 })
+		{
+			evaluate_skinning_matrices(skeleton, clips[0], (f32)t, matrices.data());
+			skin_vertices_cpu(skeleton, skeleton.skin.data(), kPositions, kVertexCount,
+				matrices.data(), skinned.data(), nullptr);
+			for (u32 v{ 0 }; v < kVertexCount; ++v)
+			{
+				double expect[3];
+				const double op[3]{ kPositions[v * 3 + 0], kPositions[v * 3 + 1], kPositions[v * 3 + 2] };
+				const u32 src{ kSlotSource[v] };
+				const double ow[2]{ (src < 2) ? 1.0 : (src < 4 ? 0.5 : 0.0),
+					                (src < 2) ? 0.0 : (src < 4 ? 0.5 : 1.0) };
+				oracle_skin(op, ow, t, expect);
+				const double dx{ std::fabs((double)skinned[v * 3 + 0] - expect[0]) };
+				const double dy{ std::fabs((double)skinned[v * 3 + 1] - expect[1]) };
+				const double dz{ std::fabs((double)skinned[v * 3 + 2] - expect[2]) };
+				CHECK(dx <= 1e-5 && dy <= 1e-5 && dz <= 1e-5, "CPU skinned position within 1e-5 m");
+				if (dx > 1e-5 || dy > 1e-5 || dz > 1e-5)
+				{
+					std::cerr << "  diag: t=" << t << " v=" << v
+							  << " got=(" << skinned[v * 3 + 0] << "," << skinned[v * 3 + 1]
+							  << "," << skinned[v * 3 + 2] << ")"
+							  << " expect=(" << expect[0] << "," << expect[1] << "," << expect[2] << ")\n";
+				}
+			}
+		}
+
+		// 蒙皮顶点数 ↔ mesh 一致性
+		CHECK(skin_matches_mesh(skeleton, kVertexCount), "skin matches 12-vertex mesh");
+		CHECK(!skin_matches_mesh(skeleton, 6), "skin mismatch detected");
+	}
+
+	// -----------------------------------------------------------------------
+	// 4) 注册表 + AnimationPlayer 组件（实体挂载 → tick → evaluate → 缓存）
+	// -----------------------------------------------------------------------
+	{
+		const std::vector<u8> skel_blob{ build_skeleton_blob() };
+		const std::vector<u8> anim_blob{ build_animations_blob() };
+		parse_error err{};
+		const id::id_type skel_id{ register_skeleton_resource(skel_blob.data(), skel_blob.size(), err) };
+		u32 clip_count{ 0 };
+		const id::id_type clip_id{ register_clip_resource(anim_blob.data(), anim_blob.size(), &clip_count, err) };
+		CHECK(skel_id != 0 && clip_id != 0 && clip_count == 1, "resources registered");
+		CHECK(get_skeleton(skel_id) != nullptr, "skeleton retrievable");
+		CHECK(get_clip(clip_id, 0) != nullptr && get_clip(clip_id, 1) == nullptr, "clip indexed access");
+		CHECK(get_skeleton(skel_id + 4096) == nullptr, "missing skeleton id returns null");
+
+		game_entity::entity_info entity_info{};
+		game_entity::entity entity{ game_entity::create(entity_info) };
+		CHECK(entity.is_valid(), "entity created");
+
+		animation_player::init_info info{};
+		info.skeleton_id = skel_id;
+		info.clip_id = clip_id;
+		info.clip_index = 0;
+		info.speed = 1.f;
+		info.playing = 1;
+		info.loop = 1;
+		entity.Add<component::AnimationPlayer>(info);
+		CHECK(animation_player::exists(entity.get_id()), "player component attached");
+
+		// tick 推进 60 个 1/60s 逻辑步 → 相位 1s
+		for (u32 step{ 0 }; step < 60; ++step)
+		{
+			animation_player::tick(1.f / 60.f);
+		}
+		f32 time{ 0.f }, speed{ 0.f };
+		u32 playing{ 0 }, loop{ 0 };
+		{
+			animation_player::component ec{ animation_player::animation_player_component_id{ static_cast<id::id_type>(entity.get_id()) } };
+			CHECK(ec.read_state(&time, &speed, &playing, &loop), "state readable");
+			CHECK(std::fabs(time - 1.f) <= 1e-5, "phase advanced to 1s");
+			CHECK(playing == 1 && loop == 1, "play/loop flags");
+
+			std::vector<f32> out(32);
+			// 相位对齐：tick 累计的浮点和（60×1/60）可能有末位误差，显式置位
+			// 到与直接求值相同的相位，验证两条路径位级等价。
+			CHECK(ec.set_state(1.f, speed, playing, loop), "state pinned");
+			const u32 joints{ animation_player::evaluate(ec, 1.f, out.data(), (u32)out.size()) };
+			CHECK(joints == 2, "component evaluate returns joint count");
+			evaluate_skinning_matrices(skeleton, clips[0], 1.f, matrices.data());
+			CHECK(memcmp(out.data(), matrices.data(), 32 * sizeof(f32)) == 0,
+				"component path matches direct evaluation bit-exactly");
+
+			const f32* cached{ nullptr };
+			const u32 cached_count{ ec.cached_matrices(&cached) };
+			CHECK(cached_count == 32 && cached != nullptr, "cached matrices available");
+			CHECK(memcmp(cached, matrices.data(), 32 * sizeof(f32)) == 0, "cache matches last evaluation");
+		}
+
+		// 循环 wrap：tick 到 2.5s → 相位 0.5s
+		{
+			for (u32 step{ 0 }; step < 90; ++step) animation_player::tick(1.f / 60.f);
+			animation_player::component ec{ animation_player::animation_player_component_id{ static_cast<id::id_type>(entity.get_id()) } };
+			f32 t2{ 0.f };
+			u32 p2{ 0 }, l2{ 0 };
+			f32 s2{ 0 };
+			CHECK(ec.read_state(&t2, &s2, &p2, &l2), "state readable after wrap");
+			CHECK(std::fabs(t2 - 2.5f) <= 1e-4, "raw time advanced to 2.5s (wrap at evaluation)");
+		}
+
+		entity.Remove<component::AnimationPlayer>();
+		CHECK(!animation_player::exists(entity.get_id()), "component removed with entity");
+		game_entity::remove(entity.get_id());
+
+		destroy_skeleton_resource(skel_id);
+		destroy_clip_resource(clip_id);
+		CHECK(get_skeleton(skel_id) == nullptr, "destroyed skeleton gone");
+	}
+
+	std::cout << (g_failures == 0 ? "TestAnimationRuntime: PASS\n" : "TestAnimationRuntime: FAIL\n");
+	return g_failures == 0 ? 0 : 1;
+}

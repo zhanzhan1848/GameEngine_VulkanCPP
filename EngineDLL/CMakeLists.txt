@@ -13,6 +13,7 @@ set(SOURCE_FILES
     "EngineEventsAPI.cpp"
     "CrashHandler.cpp"
     "EntityAPI.cpp"
+    "AnimationAPI.cpp"
     "AssetAPI.cpp"
     "RenderPipelineAPI.cpp"
     "LightmapAPI.cpp"

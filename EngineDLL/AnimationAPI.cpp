@@ -1,0 +1,201 @@
+#include "AnimationAPI.h"
+
+#include "CommonHeaders.h"
+#include "Content/ContentToEngine.h"
+#include "Animation/AnimationRuntime.h"
+#include "EngineAPI/GameEntity.h"
+#include "EngineAPI/GameEntity_impl.h"
+#include "Components/AnimationPlayer.h"
+
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <vector>
+
+namespace
+{
+	bool read_file_bytes(const char* path, std::vector<u8>& out)
+	{
+		std::ifstream f{ path, std::ios::binary };
+		if (!f.is_open()) return false;
+		f.seekg(0, std::ios::end);
+		const std::streamoff size{ f.tellg() };
+		if (size <= 0) return false;
+		f.seekg(0, std::ios::beg);
+		out.resize((size_t)size);
+		f.read(reinterpret_cast<char*>(out.data()), size);
+		return (size_t)f.gcount() == (size_t)size;
+	}
+} // anonymous namespace
+
+extern "C" {
+
+EDITOR_INTERFACE std::uint64_t CreateSkeletonResourceFromFile(const char* path)
+{
+	if (!path) return 0;
+	std::vector<u8> bytes;
+	if (!read_file_bytes(path, bytes))
+	{
+		std::cerr << "AnimationAPI: cannot read skeleton file '" << path << "'\n";
+		return 0;
+	}
+	primal::animation::parse_error error{};
+	const primal::id::id_type id{ primal::animation::register_skeleton_resource(bytes.data(), bytes.size(), error) };
+	if (!primal::id::is_valid(id))
+	{
+		std::cerr << "AnimationAPI: skeleton rejected (code " << error.code
+				  << " — " << error.message << ")\n";
+		return 0;
+	}
+	return (std::uint64_t)id;
+}
+
+EDITOR_INTERFACE std::uint64_t CreateAnimationResourceFromFile(const char* path, std::uint32_t* out_clip_count)
+{
+	if (!path) return 0;
+	std::vector<u8> bytes;
+	if (!read_file_bytes(path, bytes))
+	{
+		std::cerr << "AnimationAPI: cannot read animations file '" << path << "'\n";
+		return 0;
+	}
+	primal::animation::parse_error error{};
+	u32 count{ 0 };
+	const primal::id::id_type id{ primal::animation::register_clip_resource(bytes.data(), bytes.size(), &count, error) };
+	if (!primal::id::is_valid(id))
+	{
+		std::cerr << "AnimationAPI: animations rejected (code " << error.code
+				  << " — " << error.message << ")\n";
+		return 0;
+	}
+	if (out_clip_count) *out_clip_count = count;
+	return (std::uint64_t)id;
+}
+
+EDITOR_INTERFACE void DestroyAnimationResource(std::uint64_t id, std::uint32_t is_skeleton)
+{
+	if (is_skeleton)
+	{
+		primal::animation::destroy_skeleton_resource((primal::id::id_type)id);
+	}
+	else
+	{
+		primal::animation::destroy_clip_resource((primal::id::id_type)id);
+	}
+}
+
+EDITOR_INTERFACE std::uint32_t GetSkeletonJointCount(std::uint64_t skeleton_id)
+{
+	const primal::animation::skeleton_data* skeleton{ primal::animation::get_skeleton((primal::id::id_type)skeleton_id) };
+	return skeleton ? (std::uint32_t)skeleton->joints.size() : 0;
+}
+
+EDITOR_INTERFACE std::uint32_t GetSkeletonSkinVertexCount(std::uint64_t skeleton_id)
+{
+	const primal::animation::skeleton_data* skeleton{ primal::animation::get_skeleton((primal::id::id_type)skeleton_id) };
+	return skeleton ? skeleton->vertex_count : 0;
+}
+
+EDITOR_INTERFACE std::uint32_t SkinMatchesMesh(std::uint64_t skeleton_id, std::uint32_t mesh_vertex_count)
+{
+	const primal::animation::skeleton_data* skeleton{ primal::animation::get_skeleton((primal::id::id_type)skeleton_id) };
+	return (skeleton && primal::animation::skin_matches_mesh(*skeleton, mesh_vertex_count)) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t GetSkeletonJointName(std::uint64_t skeleton_id, std::uint32_t joint_index,
+	char* dst, std::uint32_t capacity)
+{
+	const primal::animation::skeleton_data* skeleton{ primal::animation::get_skeleton((primal::id::id_type)skeleton_id) };
+	if (!skeleton || joint_index >= skeleton->joints.size() || !dst || capacity == 0) return 0;
+	const char* name{ skeleton->joints[joint_index].name };
+	std::uint32_t len{ 0 };
+	while (name[len] != '\0' && len < capacity - 1) ++len;
+	memcpy(dst, name, len);
+	dst[len] = '\0';
+	return len;
+}
+
+EDITOR_INTERFACE std::uint32_t EvaluateAnimation(std::uint64_t skeleton_id, std::uint64_t clip_id,
+	std::uint32_t clip_index, float time, float* out_matrices, std::uint32_t capacity_f32)
+{
+	const primal::animation::skeleton_data* skeleton{ primal::animation::get_skeleton((primal::id::id_type)skeleton_id) };
+	const primal::animation::clip_data* clip{ primal::animation::get_clip((primal::id::id_type)clip_id, clip_index) };
+	if (!skeleton || !clip || !out_matrices) return 0;
+	const std::uint32_t joint_count{ (std::uint32_t)skeleton->joints.size() };
+	if (capacity_f32 < joint_count * 16) return 0;
+	primal::animation::evaluate_skinning_matrices(*skeleton, *clip, time, out_matrices);
+	return joint_count;
+}
+
+EDITOR_INTERFACE std::uint32_t AddEntityAnimationPlayer(std::uint64_t entity_id,
+	std::uint64_t skeleton_id, std::uint64_t clip_id, std::uint32_t clip_index,
+	float speed, float start_time, std::uint32_t playing, std::uint32_t loop)
+{
+	primal::game_entity::entity entity{ primal::game_entity::entity_id{(primal::id::id_type)entity_id} };
+	if (!entity.is_valid()) return 0;
+
+	primal::animation_player::init_info info{};
+	info.skeleton_id = skeleton_id;
+	info.clip_id = clip_id;
+	info.clip_index = clip_index;
+	info.speed = speed;
+	info.time = start_time;
+	info.playing = playing;
+	info.loop = loop;
+
+	if (primal::animation_player::exists(primal::game_entity::entity_id{(primal::id::id_type)entity_id}))
+	{
+		// 幂等重建：先移除旧状态再挂（与 Serializer 的"组件唯一"语义一致）
+		primal::animation_player::remove(primal::animation_player::component{
+			primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} });
+	}
+	entity.Add<primal::component::AnimationPlayer>(info);
+	return primal::animation_player::exists(primal::game_entity::entity_id{(primal::id::id_type)entity_id}) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE void RemoveEntityAnimationPlayer(std::uint64_t entity_id)
+{
+	primal::game_entity::entity entity{ primal::game_entity::entity_id{(primal::id::id_type)entity_id} };
+	if (!entity.is_valid()) return;
+	entity.Remove<primal::component::AnimationPlayer>();
+}
+
+EDITOR_INTERFACE std::uint32_t HasEntityAnimationPlayer(std::uint64_t entity_id)
+{
+	return primal::animation_player::exists(primal::game_entity::entity_id{(primal::id::id_type)entity_id}) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t SetEntityAnimationState(std::uint64_t entity_id,
+	float time, float speed, std::uint32_t playing, std::uint32_t loop)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return c.set_state(time, speed, playing, loop) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t GetEntityAnimationState(std::uint64_t entity_id,
+	float* out_time, float* out_speed, std::uint32_t* out_playing, std::uint32_t* out_loop)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return c.read_state(out_time, out_speed, out_playing, out_loop) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t AnimationTick(float step_seconds)
+{
+	return primal::animation_player::tick(step_seconds);
+}
+
+EDITOR_INTERFACE std::uint32_t EvaluateEntityAnimation(std::uint64_t entity_id,
+	float time, float* out_matrices, std::uint32_t capacity_f32)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::evaluate(c, time, out_matrices, capacity_f32);
+}
+
+EDITOR_INTERFACE std::uint32_t GetEntityAnimationCachedMatrices(std::uint64_t entity_id,
+	const float** out_matrices)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return c.cached_matrices(out_matrices);
+}
+
+} // extern "C"

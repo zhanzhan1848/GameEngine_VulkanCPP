@@ -661,12 +661,17 @@ public class ContentBrowserViewModel : Document, IDeferredContentPresentation
                 {
                     imported++;
                     AssetRegistry.Register(asset.DestinationPath);
-                    Logger.Info($"Imported: {Path.GetFileName(asset.DestinationPath)} ({asset.Type})");
+                    // character-animation S1：附带 cook 报告摘要（joints/skinVertices/clips
+                    // 或骨骼化失败原因），沿用既有导入结果日志通道（B03 最小形态）。
+                    var report = asset.ImportReport;
+                    Logger.Info(report is { Length: > 0 }
+                        ? $"Imported: {Path.GetFileName(asset.DestinationPath)} ({asset.Type}) — {report}"
+                        : $"Imported: {Path.GetFileName(asset.DestinationPath)} ({asset.Type})");
                 }
                 else
                 {
                     failed++;
-                    var msg = asset?.ErrorMessage ?? "unknown error";
+                    var msg = asset?.ErrorMessage ?? asset?.ImportReport ?? "unknown error";
                     Logger.Warning($"Import failed: {name} - {msg}");
                     if (string.IsNullOrEmpty(firstError)) firstError = $"{name}: {msg}";
                 }

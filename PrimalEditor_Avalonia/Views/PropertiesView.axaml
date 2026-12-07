@@ -166,6 +166,47 @@
                 </Grid>
             </StackPanel>
 
+            <!-- ===== ANIMATION PLAYER（character-animation S1） ===== -->
+            <StackPanel IsVisible="{Binding HasAnimationPlayerComponent}" Spacing="6">
+                <Separator Margin="0,12"/>
+
+                <TextBlock Text="ANIMATION PLAYER"
+                       FontFamily="{DynamicResource FontDisplay}"
+                       FontWeight="SemiBold" FontSize="12" LetterSpacing="1"
+                       Foreground="{DynamicResource CoralBrush}"
+                       Margin="0,0,0,6"/>
+                <Grid ColumnDefinitions="2*,3*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" Margin="0,3">
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Skeleton" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"
+                               ToolTip.Tip="项目根相对 .skel 路径（CookCharacter 产出）"/>
+                    <TextBox  Grid.Row="0" Grid.Column="1" Text="{Binding AnimationPlayerSkeletonPath, Mode=TwoWay}"
+                              Watermark="Content/Characters/hero.skel"/>
+
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="Clips" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"
+                               ToolTip.Tip="项目根相对 .anims 路径（CookCharacter 产出）"/>
+                    <TextBox  Grid.Row="1" Grid.Column="1" Text="{Binding AnimationPlayerClipPath, Mode=TwoWay}"
+                              Watermark="Content/Characters/hero.anims"/>
+
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Clip Index" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"/>
+                    <TextBox  Grid.Row="2" Grid.Column="1" Text="{Binding AnimationPlayerClipIndex, Mode=TwoWay}"/>
+
+                    <TextBlock Grid.Row="3" Grid.Column="0" Text="Speed" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"/>
+                    <TextBox  Grid.Row="3" Grid.Column="1" Text="{Binding AnimationPlayerSpeed, Mode=TwoWay}"/>
+
+                    <CheckBox Grid.Row="4" Grid.Column="1"
+                              Content="Playing"
+                              IsChecked="{Binding AnimationPlayerPlaying, Mode=TwoWay}"
+                              Margin="0,4,0,0"/>
+                    <CheckBox Grid.Row="5" Grid.Column="1"
+                              Content="Loop"
+                              IsChecked="{Binding AnimationPlayerLoop, Mode=TwoWay}"
+                              Margin="0,4,0,0"/>
+                </Grid>
+            </StackPanel>
+
             <StackPanel IsVisible="{Binding HasLightComponent}" Spacing="6">
                 <Separator Margin="0,12"/>
 

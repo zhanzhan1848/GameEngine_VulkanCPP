@@ -1,5 +1,11 @@
 #include "FbxImporter.h"
 #include "Geometry.h"
+#include "SkeletalTypes.h"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <vector>
 
 /// <summary>
 /// IF you gey any compilation or linker errors than make sure that
@@ -343,6 +349,114 @@ namespace primal::tools
 			}
 		}
 
+		// character-animation S1: skinned meshes carry their FbxSkin deformer
+		// into the per-control-point tables (aligned with the deduped
+		// positions: control point i ↔ position slot i via vertex_ref).
+		if (_import_skin && !extract_skin(fbx_mesh, m))
+		{
+			return false;
+		}
+
+		return true;
+	}
+
+	bool fbx_context::extract_skin(FbxMesh* fbx_mesh, mesh& m)
+	{
+		assert(fbx_mesh && _import_skin);
+		const s32 num_control_points{ fbx_mesh->GetControlPointsCount() };
+		if (num_control_points <= 0)
+		{
+			std::cerr << "FbxImporter: skinned mesh has no control points\n";
+			return false;
+		}
+
+		// Joint identity at this layer = cluster index within the FIRST
+		// FbxSkin deformer (skin-local, like glTF's JOINTS_0 indexing into
+		// skin.joints). The skeletal wrapper maps cluster index → skeleton
+		// joint by re-walking the same deterministic deformer order.
+		struct influence
+		{
+			u32 cluster{ u32_invalid_id };
+			double weight{ 0.0 };
+		};
+		std::vector<std::vector<influence>> per_point((size_t)num_control_points);
+
+		s32 skin_deformer_index{ -1 };
+		const s32 deformer_count{ fbx_mesh->GetDeformerCount() };
+		for (s32 di{ 0 }; di < deformer_count; ++di)
+		{
+			FbxDeformer* deformer{ fbx_mesh->GetDeformer(di) };
+			if (!deformer || deformer->GetDeformerType() != FbxDeformer::eSkin) continue;
+			if (skin_deformer_index >= 0)
+			{
+				std::cerr << "FbxImporter: mesh '" << m.name
+						  << "' has more than one FbxSkin deformer (unsupported)\n";
+				_skin_error = skeletal_error_code::unsupported_feature;
+				return false;
+			}
+			skin_deformer_index = di;
+			FbxSkin* skin{ (FbxSkin*)deformer };
+			const u32 cluster_total{ (u32)skin->GetClusterCount() };
+			for (u32 ci{ 0 }; ci < cluster_total; ++ci)
+			{
+				FbxCluster* cluster{ skin->GetCluster((s32)ci) };
+				if (!cluster) continue;
+				const s32 point_count{ cluster->GetControlPointIndicesCount() };
+				const s32* indices{ cluster->GetControlPointIndices() };
+				const double* weights{ cluster->GetControlPointWeights() };
+				if (!indices || !weights) continue;
+				for (s32 i{ 0 }; i < point_count; ++i)
+				{
+					const s32 pi{ indices[i] };
+					if (pi < 0 || pi >= num_control_points)
+					{
+						std::cerr << "FbxImporter: mesh '" << m.name << "' cluster " << ci
+								  << " references control point " << pi << " out of range\n";
+						_skin_error = skeletal_error_code::joint_index_out_of_range;
+						return false;
+					}
+					const double w{ weights[i] };
+					if (!(w > 0.0) || !std::isfinite((f32)w)) continue;	// 零权不占 4 槽
+					per_point[(size_t)pi].emplace_back(influence{ ci, w });
+				}
+			}
+		}
+		if (skin_deformer_index < 0)
+		{
+			// 非蒙皮网格（场景里的静态附件）合法：表留空走静态路径。
+			return true;
+		}
+
+		m.skin_weights.resize((u32)num_control_points);
+		m.skin_joints.resize((u32)num_control_points);
+		for (s32 pi{ 0 }; pi < num_control_points; ++pi)
+		{
+			auto& list{ per_point[(size_t)pi] };
+			// top-4 by weight (stable → cluster order breaks ties); weights
+			// normalized over the retained four (contract §1).
+			std::stable_sort(list.begin(), list.end(),
+				[](const influence& a, const influence& b) { return a.weight > b.weight; });
+			if (list.size() > 4) list.resize(4);
+			double sum{ 0.0 };
+			for (const influence& inf : list) sum += inf.weight;
+			if (list.empty() || sum <= 0.0)
+			{
+				std::cerr << "FbxImporter: mesh '" << m.name << "' control point " << pi
+						  << " has no positive skin weights\n";
+				_skin_error = skeletal_error_code::weights_invalid;
+				return false;
+			}
+
+			f32 w_arr[4]{};
+			u32 j_arr[4]{ u32_invalid_id, u32_invalid_id, u32_invalid_id, u32_invalid_id };
+			for (u32 c{ 0 }; c < list.size() && c < 4; ++c)
+			{
+				w_arr[c] = (f32)(list[c].weight / sum);
+				j_arr[c] = list[c].cluster;
+			}
+			m.skin_weights[pi] = skeletal_math::make_v4(w_arr);
+			m.skin_joints[pi] = skeletal_math::make_u32v4(j_arr);
+		}
 		return true;
 	}
 

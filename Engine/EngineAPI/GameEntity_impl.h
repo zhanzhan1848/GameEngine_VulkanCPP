@@ -14,6 +14,7 @@
 #include "Components/Camera.h"
 #include "Components/Collider.h"
 #include "Components/RigidBody.h"
+#include "Components/AnimationPlayer.h"
 
 namespace primal {
 
@@ -29,6 +30,7 @@ template<> struct component_init_info<component::Light>         { using type = l
 template<> struct component_init_info<component::Camera>        { using type = camera::init_info; };
 template<> struct component_init_info<component::Collider>      { using type = collider::init_info; };
 template<> struct component_init_info<component::RigidBody>     { using type = rigidbody::init_info; };
+template<> struct component_init_info<component::AnimationPlayer> { using type = animation_player::init_info; };
 
 namespace game_entity {
 
@@ -54,6 +56,8 @@ template<typename T>
         return primal::collider::component{ primal::collider::collider_component_id{_id} };
     } else if constexpr (std::is_same_v<T, component::RigidBody>) {
         return primal::rigidbody::component{ primal::rigidbody::rigidbody_component_id{_id} };
+    } else if constexpr (std::is_same_v<T, component::AnimationPlayer>) {
+        return primal::animation_player::component{ primal::animation_player::animation_player_component_id{_id} };
     }
 }
 
@@ -102,6 +106,10 @@ void entity::Add(const typename component_init_info<T>::type& info) {
         auto c = rigidbody::create(info, *this);
         assert(c.is_valid());
         set_component_bit(_id, static_cast<u8>(component_bit::RigidBody));
+    } else if constexpr (std::is_same_v<T, component::AnimationPlayer>) {
+        auto c = animation_player::create(info, *this);
+        assert(c.is_valid());
+        set_component_bit(_id, static_cast<u8>(component_bit::AnimationPlayer));
     }
 }
 
@@ -148,6 +156,10 @@ void entity::Remove() {
         rigidbody::component rc{ rigidbody::rigidbody_component_id{_id} };
         rigidbody::remove(rc);
         clear_component_bit(_id, static_cast<u8>(component_bit::RigidBody));
+    } else if constexpr (std::is_same_v<T, component::AnimationPlayer>) {
+        animation_player::component ac{ animation_player::animation_player_component_id{_id} };
+        animation_player::remove(ac);
+        clear_component_bit(_id, static_cast<u8>(component_bit::AnimationPlayer));
     }
 }
 

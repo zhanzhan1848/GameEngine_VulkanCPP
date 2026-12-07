@@ -1,6 +1,7 @@
 #include "GltfImporter.h"
 
 #include "Geometry.h"
+#include "SkeletalTypes.h"
 #include "../Engine/Utilities/Hash.h"
 #include "../Engine/ParticleFX/core/PfxJson.h"
 #include "meshoptimizer.h"
@@ -273,6 +274,11 @@ namespace primal::tools
 			{
 				mesh submesh{};
 				submesh.positions = m.positions;
+				// character-animation S1: positions are copied wholesale, the
+				// per-position skin tables follow verbatim (simplification only
+				// drops index references, never renumbers positions).
+				submesh.skin_weights = m.skin_weights;
+				submesh.skin_joints = m.skin_joints;
 				submesh.name = m.name;
 				submesh.lod_id = lod_id;
 				submesh.lod_threshold = lod_threshold;
@@ -325,6 +331,14 @@ namespace primal::tools
 		scene* scene_ptr{ nullptr };
 		scene_data* scene_data_ptr{ nullptr };
 		progression* prog{ nullptr };
+		// character-animation S1: skeletal imports set this to read JOINTS_0 /
+		// WEIGHTS_0 and fill the per-position skin tables. Null (static
+		// imports) keeps every existing behavior byte-identical — including
+		// the skins/animations rejection below.
+		bool import_skin{ false };
+		// character-animation S1: structured skeletal_error_code from the skin
+		// read path; 0 when the failure is unrelated to skinning.
+		u32 skin_error{ 0 };
 
 		std::string source_path;
 		std::string source_dir;     // with trailing separator ("" if cwd)
@@ -475,9 +489,9 @@ namespace primal::tools
 			// (Draco compression, mesh quantization, BasisU textures…).
 			// character-animation S1（2026-10-15）导入审计落地：skins/animations
 			// 此前从未检查——含骨骼/动画的文件被静默按静态导入（与头文件声明的
-			// "拒绝"矛盾）。现在按声明拒绝并点名特性：蒙皮/动画导入属
-			// character-animation 后续阶段（蒙皮渲染待渲染专项协调）。
-			if (array_count(*json.root, "skins") > 0)
+			// "拒绝"矛盾）。现在按声明拒绝并点名特性；骨骼化导入路径
+			// (import_skin=true) 则需要它们，跳过这两条拒绝。
+			if (!import_skin && array_count(*json.root, "skins") > 0)
 			{
 				std::cerr << "GltfImporter: skins are not supported yet — "
 						  << "file contains " << array_count(*json.root, "skins")
@@ -485,7 +499,7 @@ namespace primal::tools
 						  << "drop deformation (character-animation 阶段引入蒙皮)\n";
 				return false;
 			}
-			if (array_count(*json.root, "animations") > 0)
+			if (!import_skin && array_count(*json.root, "animations") > 0)
 			{
 				std::cerr << "GltfImporter: animations are not supported yet — "
 						  << "file contains " << array_count(*json.root, "animations")
@@ -1026,19 +1040,77 @@ namespace primal::tools
 				m.material_used.emplace_back(mtl_hash);
 			}
 
+			// character-animation S1: skinned primitives carry JOINTS_0 /
+			// WEIGHTS_0 per glTF vertex; morph targets stay unsupported.
+			accessor_reader joints_a, weights_a;
+			bool has_skin{ false };
+			if (import_skin)
+			{
+				if (obj_at(prim, "targets"))
+				{
+					std::cerr << "GltfImporter: '" << mesh_name << "' primitive " << prim_index
+							  << " carries morph targets (unsupported)\n";
+					skin_error = skeletal_error_code::unsupported_extension;
+					return false;
+				}
+				const pfx::json::value* ja{ obj_at(*attributes, "JOINTS_0") };
+				const pfx::json::value* wa{ obj_at(*attributes, "WEIGHTS_0") };
+				if (ja && wa && ja->is_number() && wa->is_number())
+				{
+					// JOINTS_0 may be u8/u16 (normalized or not); WEIGHTS_0
+					// u8/u16 arrive normalized or f32.
+					has_skin = build_accessor(ja->as_u32(), 4, true, joints_a)
+							&& build_accessor(wa->as_u32(), 4, true, weights_a);
+					if (!has_skin)
+					{
+						std::cerr << "GltfImporter: '" << mesh_name
+								  << "' JOINTS_0/WEIGHTS_0 accessor invalid\n";
+						skin_error = skeletal_error_code::accessor_invalid;
+						return false;
+					}
+					if (joints_a.count != pos_a.count || weights_a.count != pos_a.count)
+					{
+						std::cerr << "GltfImporter: '" << mesh_name
+								  << "' JOINTS_0/WEIGHTS_0 count mismatch vs POSITION\n";
+						skin_error = skeletal_error_code::accessor_invalid;
+						return false;
+					}
+				}
+				else
+				{
+					std::cerr << "GltfImporter: '" << mesh_name
+							  << "' is a skin target but has no JOINTS_0/WEIGHTS_0\n";
+					skin_error = skeletal_error_code::accessor_invalid;
+					return false;
+				}
+			}
+
 			// Dedupe by attribute-index tuple (OBJ convention (v, vn, vt) plus the
 			// tangent slot): glTF splits/shares attribute streams independently,
 			// so the tuple — not any single index — defines a unique vertex.
+			// Skinned imports extend the tuple with the exact joint/weight bits
+			// so vertices that differ only in influences stay distinct.
 			struct vert_key
 			{
 				u32 p, n, uv, t;
-				bool operator==(const vert_key& o) const { return p == o.p && n == o.n && uv == o.uv && t == o.t; }
+				u64 skin_joints{ 0 };	// 4×u16 packed
+				u64 skin_w01{ 0 };		// weight[0..1] f32 bits packed
+				u64 skin_w23{ 0 };		// weight[2..3] f32 bits packed
+				bool operator==(const vert_key& o) const
+				{
+					return p == o.p && n == o.n && uv == o.uv && t == o.t &&
+						skin_joints == o.skin_joints && skin_w01 == o.skin_w01 && skin_w23 == o.skin_w23;
+				}
 			};
 			struct vert_key_hash
 			{
 				size_t operator()(const vert_key& k) const
 				{
-					return (k.p * 73856093u) ^ (k.n * 19349663u) ^ (k.uv * 83492791u) ^ (k.t * 2654435761u);
+					size_t h{ (k.p * 73856093u) ^ (k.n * 19349663u) ^ (k.uv * 83492791u) ^ (k.t * 2654435761u) };
+					h ^= k.skin_joints * 0x9E3779B97F4A7C15ull;
+					h ^= k.skin_w01 * 0xC2B2AE3D27D4EB4Full;
+					h ^= k.skin_w23 * 0x165667B19E3779F9ull;
+					return h;
 				}
 			};
 			std::unordered_map<vert_key, u32, vert_key_hash> unique;
@@ -1053,10 +1125,77 @@ namespace primal::tools
 							  << " out of range (" << vertex_count << " verts); primitive skipped\n";
 					return false;
 				}
-				const vert_key key{ pi,
+
+				vert_key key{ pi,
 					has_normals ? pi : u32_invalid_id,
 					has_uv ? pi : u32_invalid_id,
 					has_tangents ? pi : u32_invalid_id };
+				math::v4 skin_w{};
+				math::u32v4 skin_j{ u32_invalid_id, u32_invalid_id, u32_invalid_id, u32_invalid_id };
+				if (has_skin)
+				{
+					// weights: NaN / negative / all-zero are hard errors; a
+					// non-unit sum is normalized (contract §1).
+					f32 sum{ 0.f };
+					for (u32 c{ 0 }; c < 4; ++c)
+					{
+						const f32 w{ accessor_comp(weights_a, pi, c) };
+						if (!std::isfinite(w) || w < 0.f)
+						{
+							std::cerr << "GltfImporter: '" << m.name << "' vertex " << pi
+									  << " has an invalid joint weight\n";
+							skin_error = skeletal_error_code::weights_invalid;
+							return false;
+						}
+						sum += w;
+					}
+					if (sum <= 1e-8f)
+					{
+						std::cerr << "GltfImporter: '" << m.name << "' vertex " << pi
+								  << " has all-zero joint weights\n";
+						skin_error = skeletal_error_code::weights_invalid;
+						return false;
+					}
+					const f32 inv{ 1.f / sum };
+					skin_w = math::v4{
+						accessor_comp(weights_a, pi, 0) * inv,
+						accessor_comp(weights_a, pi, 1) * inv,
+						accessor_comp(weights_a, pi, 2) * inv,
+						accessor_comp(weights_a, pi, 3) * inv };
+					u16 j16[4]{};
+					u32 j_arr[4]{};
+					for (u32 c{ 0 }; c < 4; ++c)
+					{
+						const f32 jf{ accessor_comp(joints_a, pi, c) };
+						if (!(jf >= 0.f))
+						{
+							std::cerr << "GltfImporter: '" << m.name << "' vertex " << pi
+									  << " has a negative joint index\n";
+							skin_error = skeletal_error_code::joint_index_out_of_range;
+							return false;
+						}
+						const u32 ju{ (u32)jf };
+						// Range is validated against the skin's joint list by
+						// the skeletal wrapper (it owns the joint map); here we
+						// only reject absurd values that cannot fit u16.
+						if (ju > 0xFFFF)
+						{
+							std::cerr << "GltfImporter: '" << m.name << "' vertex " << pi
+									  << " joint index " << ju << " exceeds u16\n";
+							skin_error = skeletal_error_code::joint_index_out_of_range;
+							return false;
+						}
+						j16[c] = (u16)ju;
+						j_arr[c] = ju;
+					}
+					skin_j = skeletal_math::make_u32v4(j_arr);
+					key.skin_joints = (u64)j16[0] | ((u64)j16[1] << 16) | ((u64)j16[2] << 32) | ((u64)j16[3] << 48);
+					u32 wbits[4];
+					const f32 wc[4]{ skin_w.x, skin_w.y, skin_w.z, skin_w.w };
+					for (u32 c{ 0 }; c < 4; ++c) std::memcpy(&wbits[c], &wc[c], 4);
+					key.skin_w01 = (u64)wbits[0] | ((u64)wbits[1] << 32);
+					key.skin_w23 = (u64)wbits[2] | ((u64)wbits[3] << 32);
+				}
 
 				auto it{ unique.find(key) };
 				if (it == unique.end())
@@ -1069,6 +1208,11 @@ namespace primal::tools
 					};
 					transform_point(world, p);
 					m.positions.emplace_back(p);
+					if (has_skin)
+					{
+						m.skin_weights.emplace_back(skin_w);
+						m.skin_joints.emplace_back(skin_j);
+					}
 					it = unique.emplace(key, slot).first;
 				}
 				m.raw_indices.emplace_back(it->second);
@@ -1206,18 +1350,25 @@ namespace primal::tools
 		}
 	};
 
-	gltf_context::gltf_context(const char* file, scene* scene, scene_data* data, progression* const progression)
-		: _scene{ scene }, _scene_data{ data }, _progression{ progression }
+	gltf_context::gltf_context(const char* file, scene* scene, scene_data* data, progression* const progression,
+		bool import_skin)
+		: _scene{ scene }, _scene_data{ data }, _progression{ progression }, _import_skin{ import_skin }
 	{
 		assert(file && _scene && _scene_data && _progression);
 		_impl = std::make_unique<impl>();
 		_impl->scene_ptr = scene;
 		_impl->scene_data_ptr = data;
 		_impl->prog = progression;
+		_impl->import_skin = import_skin;
 		if (!_impl->load(file))
 		{
 			_impl.reset();
 		}
+	}
+
+	u32 gltf_context::skin_error_code() const
+	{
+		return _impl ? _impl->skin_error : 0u;
 	}
 
 	gltf_context::~gltf_context() = default;
@@ -1229,7 +1380,11 @@ namespace primal::tools
 		lod_group lod{};
 		_impl->build_base_meshes(lod.meshes);
 
-		if (_scene_data->settings.coalesce_meshes && lod.meshes.size())
+		// character-animation S1: coalescing is incompatible with skinning
+		// (per-position joint indices collide across sources) — the skeletal
+		// cook always passes coalesce_meshes=0; this guard makes the flag
+		// self-consistent even if a caller forgets.
+		if (!import_skin() && _scene_data->settings.coalesce_meshes && lod.meshes.size())
 		{
 			mesh combined{};
 			if (coalesce_meshes(lod, combined, _progression))

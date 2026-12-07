@@ -234,6 +234,38 @@ std::uint32_t AddEntityCollider(std::uint32_t entity_id, std::uint32_t shape,
                                 std::uint32_t is_trigger, std::uint32_t layer);
 std::uint32_t AddEntityRigidBody(std::uint32_t entity_id, std::uint32_t mode, float mass,
                                  float restitution, float friction, const float* velocity);
+// character-animation S1（EngineDLL/AnimationAPI）：
+std::uint64_t CreateSkeletonResourceFromFile(const char* path);
+std::uint64_t CreateAnimationResourceFromFile(const char* path, std::uint32_t* out_clip_count);
+std::uint32_t AddEntityAnimationPlayer(std::uint64_t entity_id, std::uint64_t skeleton_id,
+                                       std::uint64_t clip_id, std::uint32_t clip_index,
+                                       float speed, float start_time,
+                                       std::uint32_t playing, std::uint32_t loop);
+std::uint32_t GetEntityAnimationState(std::uint64_t entity_id, float* out_time, float* out_speed,
+                                      std::uint32_t* out_playing, std::uint32_t* out_loop);
+std::uint32_t EvaluateEntityAnimation(std::uint64_t entity_id, float time, float* out_matrices,
+                                      std::uint32_t capacity_f32);
+std::uint32_t GetSkeletonJointCount(std::uint64_t skeleton_id);
+
+// character-animation S1：--animation-trace 缓冲（文件级：InjectScene 与主循环
+// 共用；trace 目标 = 注入时解析出的首个动画实体）。
+namespace {
+struct AnimTraceRow {
+    std::uint64_t step;
+    std::uint32_t phase_bits;
+    std::uint32_t tx[2], ty[2], tz[2];
+    std::uint32_t joints;
+};
+std::vector<AnimTraceRow> g_anim_trace_rows;
+std::vector<float> g_anim_trace_matrices;
+std::uint32_t g_anim_trace_entity = 0xFFFFFFFFu;
+std::uint32_t anim_trace_bit_cast(float v)
+{
+    std::uint32_t b;
+    std::memcpy(&b, &v, 4);
+    return b;
+}
+} // anonymous namespace
 struct PlayerBodyPose {
     float position[3];
     float euler[3];
@@ -387,6 +419,18 @@ struct RuntimeEntity {
     float camera_near = 0.1f;
     float camera_far = 1000.f;
     bool camera_is_main = false;
+    // character-animation S1：`animation "<skel>" "<clip>" <clipIndex> <speed> <loop>`
+    // （路径相对包根或绝对；loop 1 时相位按 clip 时长 wrap）
+    std::string anim_skeleton_path;
+    std::string anim_clip_path;
+    std::uint32_t anim_clip_index = 0;
+    float anim_speed = 1.f;
+    float anim_start_time = 0.f;
+    bool anim_playing = true;
+    bool anim_loop = true;
+    bool has_animation = false;
+    std::uint64_t anim_skeleton_resource = 0;
+    std::uint64_t anim_clip_resource = 0;
     // audio S1：`audio "<path>" <volume 0..1> <loop 0|1> <autoplay 0|1>`
     std::string audio_path;
     float audio_volume = 1.f;
@@ -890,6 +934,47 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
                 current.nav_radius = v[0];
                 current.nav_height = v[1];
                 current.nav_speed = v[2] > 0.f ? v[2] : 2.f;
+            }
+        }
+        else if (key == "animation") {
+            // character-animation S1：`animation "<skel>" "<clip>" <clipIndex> <speed> <loop>`
+            // 路径支持引号形式（与 script 行一致）或裸 token；引号时走 ParseQuoted。
+            std::string skel, clip;
+            std::uint32_t clip_index{};
+            float speed{};
+            int loop{};
+            bool ok = false;
+            if (!rest.empty() && rest.front() == '"') {
+                // 第一个引号段 = skel 路径；数值流从第二个引号段之后开始
+                //（此前直接对整行 >> 会让 clip 吃掉 skel token、clip_index
+                // 解析到第二个引号路径而失败）。
+                const size_t first_q{ rest.find('"') };
+                const size_t second_q{ rest.find('"', first_q + 1) };
+                if (first_q != std::string::npos && second_q != std::string::npos) {
+                    skel = rest.substr(first_q + 1, second_q - first_q - 1);
+                    const std::string remainder{ Trim(rest.substr(second_q + 1)) };
+                    std::istringstream row(remainder);
+                    ok = bool(row >> clip >> clip_index >> speed >> loop);
+                    if (ok && !clip.empty() && clip.front() == '"') {
+                        clip = ParseQuoted(remainder);
+                    }
+                }
+            } else {
+                std::istringstream row(rest);
+                ok = bool(row >> skel >> clip >> clip_index >> speed >> loop);
+            }
+            if (ok && !skel.empty() && !clip.empty() && (loop == 0 || loop == 1)) {
+                current.anim_skeleton_path = skel;
+                current.anim_clip_path = clip;
+                current.anim_clip_index = clip_index;
+                current.anim_speed = speed;
+                current.anim_loop = loop != 0;
+                current.has_animation = true;
+            } else {
+                std::fprintf(stderr, "[player] line %d: invalid animation record for '%s'\n",
+                             line_no, current.name.c_str());
+                std::fclose(f);
+                return false;
             }
         }
         else if (key == "light") {
@@ -1579,6 +1664,29 @@ std::uint32_t InjectScene(RuntimeScene& scene,
             } else
                 run_physics = true;
         }
+        // character-animation S1：骨架/动画资源装载 + 播放组件挂载。
+        // 资源 id 记回 RuntimeEntity（关闭场景时销毁）；蒙皮顶点数与 mesh 的
+        // 一致性由编辑器导入端保证（契约 §2.1），Player 只校验骨架可读。
+        if (e.has_animation) {
+            const auto skel_path = ResolveAssetPath(e.anim_skeleton_path, package_path);
+            const auto clip_path = ResolveAssetPath(e.anim_clip_path, package_path);
+            e.anim_skeleton_resource = CreateSkeletonResourceFromFile(skel_path.c_str());
+            std::uint32_t clip_count = 0;
+            e.anim_clip_resource = CreateAnimationResourceFromFile(clip_path.c_str(), &clip_count);
+            const bool ok = e.anim_skeleton_resource != 0 && e.anim_clip_resource != 0
+                && e.anim_clip_index < clip_count
+                && AddEntityAnimationPlayer(e.engine_entity, e.anim_skeleton_resource,
+                                            e.anim_clip_resource, e.anim_clip_index,
+                                            e.anim_speed, e.anim_start_time,
+                                            e.anim_playing ? 1u : 0u,
+                                            e.anim_loop ? 1u : 0u) != 0;
+            if (!ok) {
+                std::fprintf(stderr, "[player] animation attach failed (entity '%s' skel='%s' clip='%s')\n",
+                             e.name.c_str(), e.anim_skeleton_path.c_str(), e.anim_clip_path.c_str());
+                if (strict) return 0;
+                e.has_animation = false;
+            }
+        }
     }
     // ai-navigation S1：场景含 navagent → 从静态 collider 几何惰性烘焙导航网格。
     // 三角源 = 非 trigger、且自身不是 navagent 的实体 collider（盒/球按盒近似，
@@ -1588,6 +1696,13 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     bool any_navagent = false;
     for (const auto& e : scene.entities)
         any_navagent = any_navagent || e.has_navagent;
+    // character-animation S1：trace 目标 = 首个动画实体（确定性 E2E 用）
+    for (const auto& e : scene.entities) {
+        if (e.has_animation && e.engine_entity != kInvalidEntityId) {
+            g_anim_trace_entity = e.engine_entity;
+            break;
+        }
+    }
     if (any_navagent && (!append || !NavigationHasAsset())) {
         std::vector<float> nav_pos;
         std::vector<std::uint32_t> nav_idx;
@@ -2047,6 +2162,7 @@ extern "C" int player_main(int argc, char** argv)
     unsigned render_hz = 0;
     std::uint64_t logic_limit = 0;
     std::string clock_trace_path, fluid_trace_path;
+    std::string animation_trace_path;	// character-animation S1：逐逻辑步关节位姿 CSV
     RecordConfig record;
 
     for (int i = 1; i < argc; ++i) {
@@ -2121,6 +2237,7 @@ extern "C" int player_main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--trace-out") == 0 && next()) trace_out_path = argv[i];
         else if (std::strcmp(argv[i], "--clock-trace") == 0 && next()) clock_trace_path = argv[i];
         else if (std::strcmp(argv[i], "--fluid-trace") == 0 && next()) fluid_trace_path = argv[i];
+        else if (std::strcmp(argv[i], "--animation-trace") == 0 && next()) animation_trace_path = argv[i];
         else if (std::strcmp(argv[i], "--render-hz") == 0 || std::strcmp(argv[i], "--logic-steps") == 0) {
             const char* option = argv[i];
             const char* value = next();
@@ -2221,6 +2338,7 @@ extern "C" int player_main(int argc, char** argv)
     };
     if (!resolvePath(world_path,true) || !resolvePath(save_directory,false) || !resolvePath(scene_path, true) || !resolvePath(fluid_case_path, true) ||
         !resolvePath(input_bindings_path, true) || !resolvePath(trace_out_path, false) ||
+        !resolvePath(animation_trace_path, false) ||
         !resolvePath(record.directory, false) || !resolvePath(record.metrics_path, false)) {
         std::fprintf(stderr, "[player] cannot resolve argument paths from the working directory\n");
         return 2;
@@ -2883,6 +3001,29 @@ extern "C" int player_main(int argc, char** argv)
             }
             ApplySequenceStep(scene, hasWorld ? worldPlayer.localStep : committed_steps, previous_seq_frame);
             ++committed_steps;
+            // character-animation S1：--animation-trace 逐逻辑步捕获（首个动画
+            // 实体的关节平移；float 以 u32 位型十六进制落盘，逐位比对口径）。
+            if (!animation_trace_path.empty() && g_anim_trace_entity != 0xFFFFFFFFu) {
+                float phase{ 0.f }, speed{ 0.f };
+                std::uint32_t playing{ 0 }, loop{ 0 };
+                if (GetEntityAnimationState(g_anim_trace_entity, &phase, &speed, &playing, &loop)) {
+                    g_anim_trace_matrices.resize(64 * 16);
+                    const std::uint32_t joints = EvaluateEntityAnimation(
+                        g_anim_trace_entity, phase, g_anim_trace_matrices.data(),
+                        static_cast<std::uint32_t>(g_anim_trace_matrices.size()));
+                    AnimTraceRow row{};
+                    row.step = committed_steps;
+                    row.phase_bits = anim_trace_bit_cast(phase);
+                    const std::uint32_t traced = joints < 2 ? joints : 2;
+                    for (std::uint32_t j = 0; j < traced; ++j) {
+                        row.tx[j] = anim_trace_bit_cast(g_anim_trace_matrices[j * 16 + 12]);
+                        row.ty[j] = anim_trace_bit_cast(g_anim_trace_matrices[j * 16 + 13]);
+                        row.tz[j] = anim_trace_bit_cast(g_anim_trace_matrices[j * 16 + 14]);
+                    }
+                    row.joints = traced;
+                    g_anim_trace_rows.emplace_back(row);
+                }
+            }
 #if defined(PRIMAL_PLAYER_WINDOW)
             if (has_content_ui) PlayerContentUIStep(hasWorld ? worldPlayer.localStep+1 : committed_steps);
 #endif
@@ -3275,6 +3416,25 @@ extern "C" int player_main(int argc, char** argv)
             }
             if (std::fclose(tf) != 0 && headless) run_failed = true;
             std::fprintf(stderr, "[player] trace-out: %u records → %s\n", n, trace_out_path.c_str());
+        }
+    }
+
+    // character-animation S1：动画 trace CSV（float 位型十六进制 → 逐位比对）。
+    if ((headless || dryrun_frames > 0) && !animation_trace_path.empty()) {
+        FILE* atf = std::fopen(animation_trace_path.c_str(), "w");
+        if (!atf) {
+            std::fprintf(stderr, "[player] animation-trace open failed: %s\n", animation_trace_path.c_str());
+            if (headless) run_failed = true;
+        } else {
+            std::fprintf(atf, "# animation trace v1 rows=%zu joints<=2\n", g_anim_trace_rows.size());
+            for (const AnimTraceRow& r : g_anim_trace_rows) {
+                std::fprintf(atf, "%llu,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%u\n",
+                    static_cast<unsigned long long>(r.step), r.phase_bits,
+                    r.tx[0], r.ty[0], r.tz[0], r.tx[1], r.ty[1], r.tz[1], r.joints);
+            }
+            std::fclose(atf);
+            std::fprintf(stderr, "[player] animation-trace: %zu rows → %s\n",
+                         g_anim_trace_rows.size(), animation_trace_path.c_str());
         }
     }
 

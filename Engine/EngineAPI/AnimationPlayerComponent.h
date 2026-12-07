@@ -1,0 +1,29 @@
+#pragma once
+
+#include "Components/ComponentsCommon.h"
+
+namespace primal::animation_player {
+
+DEFINE_TYPED_ID(animation_player_component_id);
+
+class component final
+{
+public:
+    constexpr explicit component(animation_player_component_id id) : _id{ id } {}
+    constexpr component() : _id{ id::invalid_id } {}
+    [[nodiscard]] constexpr animation_player_component_id get_id() const { return _id; }
+    [[nodiscard]] constexpr bool is_valid() const { return id::is_valid(_id); }
+
+    bool set_state(f32 time, f32 speed, u32 playing, u32 loop);
+    bool read_state(f32* out_time, f32* out_speed, u32* out_playing, u32* out_loop) const;
+    bool set_references(u64 skeleton_id, u64 clip_id, u32 clip_index);
+    bool read_references(u64* out_skeleton_id, u64* out_clip_id, u32* out_clip_index) const;
+
+    // 蒙皮矩阵缓存（joints*16 列主序；tick/evaluate 后有效）。
+    u32 cached_matrices(const f32** out_matrices) const;
+
+private:
+    animation_player_component_id _id;
+};
+
+} // namespace primal::animation_player

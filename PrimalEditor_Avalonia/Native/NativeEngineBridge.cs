@@ -2822,6 +2822,12 @@ public static class NativeEngineBridge
     [DllImport("ContentTools", EntryPoint = "CookMesh", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern uint _CookMesh(IntPtr input, IntPtr output);
 
+    // character-animation S1（2026-12-07）：角色 cook 入口——一次产出
+    // <prefix>.mesh/.model.json/.skel/.anims/.skel.report.json 四件套+报告；
+    // 返回 0 = 失败（结构化错误在 report.json 的 errorCode/location/message）。
+    [DllImport("ContentTools", EntryPoint = "CookCharacter", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    private static extern uint _CookCharacter(IntPtr input, IntPtr outputPrefix);
+
     [DllImport("ContentTools", EntryPoint = "CookMeshWithSettings", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern uint _CookMeshWithSettings(
         IntPtr input, IntPtr output,
@@ -2968,6 +2974,24 @@ public static class NativeEngineBridge
             return _CookMesh(i, o) != 0;
         }
         catch (Exception ex) { Logger.Error("CookMesh failed", ex); return false; }
+    }
+
+    /// <summary>
+    /// character-animation S1：角色 cook（ContentTools CookCharacter）。输入为
+    /// glb/gltf/fbx 源文件，outputPrefix 为去扩展名的输出前缀；产物/错误契约
+    /// 见 _CookCharacter 注释。失败时调用方读 &lt;prefix&gt;.skel.report.json 取
+    /// 结构化错误（静态网格会以 no_skeleton 被拒——属预期回退路径）。
+    /// </summary>
+    public static bool CookCharacter(string input, string outputPrefix)
+    {
+        if (!_isLoaded) return false;
+        try
+        {
+            var i = MarshalUtf8(input);
+            var o = MarshalUtf8(outputPrefix);
+            return _CookCharacter(i, o) != 0;
+        }
+        catch (Exception ex) { Logger.Error("CookCharacter failed", ex); return false; }
     }
 
     public static bool CookMesh(string input, string output, GeometryImportSettings settings)

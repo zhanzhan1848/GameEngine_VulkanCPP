@@ -1,5 +1,8 @@
 #include "ToolsCommon.h"
 #include "Geometry.h"
+#include "SkeletalTypes.h"
+#include "GltfImporter.h"
+#include "FbxImporter.h"
 #include "../Engine/Utilities/Utilities.h"
 #include "pipeline/Validator.h"
 #include "pipeline/SceneBlobReader.h"
@@ -744,4 +747,136 @@ EDITOR_INTERFACE u32 WriteModelSidecar(const char* cooked_mesh_path, const char*
 	if (r != buffer.size()) return 0;
 
 	return write_model_sidecar(buffer.data(), buffer.size(), sidecar_path, "", cooked_mesh_path);
+}
+
+// -----------------------------------------------------------------------------
+// character-animation S1（2026-12-07）：角色 cook 入口。一次导入产出四件套
+// <prefix>.mesh / .model.json / .skel / .anims（契约见
+// Docs/reports/production/character-animation/S1/scope-and-contracts.md）。
+// 任何骨骼化导入失败：写 <prefix>.skel.report.json（结构化错误码 + 定位）并
+// 返回 0，绝不静默按静态网格产出。
+// -----------------------------------------------------------------------------
+EDITOR_INTERFACE u32 CookCharacter(const char* input, const char* output_prefix)
+{
+	using namespace primal::tools;
+
+	if (!input || !output_prefix) return 0;
+
+	const char* ext = strrchr(input, '.');
+	if (!ext) return 0;
+
+	skeletal_import_result result{};
+	if (strcasecmp(ext, ".fbx") == 0)
+	{
+		ImportFbxSkeletal(input, &result, nullptr);
+	}
+	else if (strcasecmp(ext, ".gltf") == 0 || strcasecmp(ext, ".glb") == 0)
+	{
+		ImportGltfSkeletal(input, &result, nullptr);
+	}
+	else
+	{
+		return 0;
+	}
+
+	// 报告路径（成功与失败都写，供编辑器导入报告面板读取）
+	char report_path[1024];
+	snprintf(report_path, sizeof(report_path), "%s.skel.report.json", output_prefix);
+
+	if (result.error.code != 0)
+	{
+		FILE* rf = std::fopen(report_path, "wb");
+		if (rf)
+		{
+			std::fprintf(rf,
+				"{\"ok\": false, \"errorCode\": %u, \"location\": \"%s\", \"message\": \"%s\"}\n",
+				result.error.code, result.error.location, result.error.message);
+			std::fclose(rf);
+		}
+		skeletal_import_result_clear(result);
+		return 0;
+	}
+
+	// mesh blob + sidecar
+	{
+		FILE* f = std::fopen((std::string(output_prefix) + ".mesh").c_str(), "wb");
+		if (!f)
+		{
+			skeletal_import_result_clear(result);
+			return 0;
+		}
+		const size_t written = std::fwrite(result.mesh_blob, 1, result.mesh_blob_size, f);
+		std::fclose(f);
+		if (written != result.mesh_blob_size)
+		{
+			skeletal_import_result_clear(result);
+			return 0;
+		}
+		char sidecar_path[1024];
+		derive_sidecar_path((std::string(output_prefix) + ".mesh").c_str(),
+			sidecar_path, sizeof(sidecar_path));
+		if (sidecar_path[0] != '\0')
+		{
+			write_model_sidecar(result.mesh_blob, result.mesh_blob_size,
+				sidecar_path, input, (std::string(output_prefix) + ".mesh").c_str());
+		}
+	}
+	// .skel / .anims
+	{
+		FILE* f = std::fopen((std::string(output_prefix) + ".skel").c_str(), "wb");
+		if (f)
+		{
+			std::fwrite(result.skeleton_blob, 1, result.skeleton_blob_size, f);
+			std::fclose(f);
+		}
+	}
+	{
+		FILE* f = std::fopen((std::string(output_prefix) + ".anims").c_str(), "wb");
+		if (f)
+		{
+			std::fwrite(result.animations_blob, 1, result.animations_blob_size, f);
+			std::fclose(f);
+		}
+	}
+
+	// 报告：从 blob 头部提取关节摘要（格式自解析，契约 §3/§4）
+	u32 joint_count{ 0 };
+	u32 skin_vertex_count{ 0 };
+	u32 clip_count{ 0 };
+	{
+		const u8* skel{ result.skeleton_blob };
+		if (result.skeleton_blob_size >= 16)
+		{
+			u32 pos{ 8 };	// magic|version 已跳过
+			memcpy(&joint_count, skel + pos, 4); pos += 4;
+			u32 name_table_size{ 0 };
+			memcpy(&name_table_size, skel + pos, 4); pos += 4;
+			pos += name_table_size;
+			if (result.skeleton_blob_size > pos + 8)
+			{
+				pos += 4;	// skin_count（=1）
+				pos += 4;	// mesh_name_offset
+				memcpy(&skin_vertex_count, skel + pos, 4);
+			}
+		}
+		if (result.animations_blob_size >= 12)
+		{
+			memcpy(&clip_count, result.animations_blob + 8, 4);
+		}
+	}
+	{
+		FILE* rf = std::fopen(report_path, "wb");
+		if (rf)
+		{
+			std::fprintf(rf,
+				"{\"ok\": true, \"joints\": %u, \"skinVertices\": %u, \"clips\": %u, "
+				"\"meshBytes\": %u, \"skelBytes\": %u, \"animsBytes\": %u}\n",
+				joint_count, skin_vertex_count, clip_count,
+				result.mesh_blob_size, result.skeleton_blob_size, result.animations_blob_size);
+			std::fclose(rf);
+		}
+	}
+
+	skeletal_import_result_clear(result);
+	return 1u;
 }

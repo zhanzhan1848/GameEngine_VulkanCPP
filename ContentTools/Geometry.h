@@ -150,6 +150,18 @@ namespace primal::tools {
 	{
 		// Initial data
 		utl::vector<math::v3>					positions;
+		// character-animation S1 (2026-12-07): per-position skin influence
+		// tables, parallel to `positions`. Populated ONLY by skeletal imports
+		// (GltfSkeletal / FbxSkeletal); empty for static imports so every
+		// existing path stays byte-identical. Carried through vertex
+		// construction & welding (weights belong to a position and welding
+		// only merges index slots of the same position), remapped by
+		// split_meshes_by_material, copied by LOD chains, and read back from
+		// m.vertices after process_scene to emit the PRIMALSKEL1 skin table
+		// at full f32 precision (the legacy 3×u8 elements::skeletal weights
+		// are NOT used for skinning).
+		utl::vector<math::v4>					skin_weights;	// normalized, 4 influences (0 = unused)
+		utl::vector<math::u32v4>				skin_joints;	// joint indices (u32_invalid_id = unused)
 		utl::vector<math::v3>					normals;
 		utl::vector<math::v4>					tangents;
 		// Importer certifies one tangent per raw index slot.

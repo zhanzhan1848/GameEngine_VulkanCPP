@@ -19,6 +19,7 @@ namespace component {
     struct Camera {};
     struct Collider {};
     struct RigidBody {};
+    struct AnimationPlayer {};
 }
 
 enum class component_bit : u8 {
@@ -35,6 +36,7 @@ enum class component_bit : u8 {
     Camera = 10,
     Collider = 11,
     RigidBody = 12,
+    AnimationPlayer = 13,
     Count
 };
 
@@ -59,6 +61,7 @@ constexpr component_bit component_bit_of() {
     else if constexpr (std::is_same_v<T, component::Camera>)        return component_bit::Camera;
     else if constexpr (std::is_same_v<T, component::Collider>)      return component_bit::Collider;
     else if constexpr (std::is_same_v<T, component::RigidBody>)     return component_bit::RigidBody;
+    else if constexpr (std::is_same_v<T, component::AnimationPlayer>) return component_bit::AnimationPlayer;
     else static_assert(!std::is_same_v<T, T>, "Unknown component type");
 }
 

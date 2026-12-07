@@ -499,6 +499,41 @@ set_target_properties(TestGltfImporter PROPERTIES
 
 # Legacy corner tangent generation, shared with Geometry.cpp.
 add_executable(TestLegacyTangents TestLegacyTangents.cpp)
+
+# ---- character-animation S1: glTF skeletal importer (A01/A02 用例) ----
+
+add_executable(TestGltfSkeletalImporter TestGltfSkeletalImporter.cpp)
+
+target_include_directories(TestGltfSkeletalImporter PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/Engine
+    ${CMAKE_SOURCE_DIR}/Engine/Common
+    ${CMAKE_SOURCE_DIR}/OSAPI/MAC
+)
+
+target_link_libraries(TestGltfSkeletalImporter PRIVATE ContentTools contenttools_pipeline)
+
+target_compile_options(TestGltfSkeletalImporter PRIVATE
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:
+    -std=c++17
+    -stdlib=libc++
+    -Wno-deprecated-declarations
+    -Wno-unused-parameter
+    >
+)
+
+add_test(NAME TestGltfSkeletalImporter COMMAND TestGltfSkeletalImporter)
+set_target_properties(TestGltfSkeletalImporter PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/ContentTools
+)
+if(APPLE AND FBX_LIB_DEBUG)
+    # ContentTools links the SDK with @executable_path; this test executable
+    # lives outside the CLI's directory containing the SDK runtime copy.
+    get_filename_component(SKEL_FBX_DIR "${FBX_LIB_DEBUG}" DIRECTORY)
+    set_tests_properties(TestGltfSkeletalImporter PROPERTIES
+        ENVIRONMENT "DYLD_LIBRARY_PATH=${SKEL_FBX_DIR}:$<TARGET_FILE_DIR:ContentTools>")
+endif()
 target_link_libraries(TestLegacyTangents PRIVATE contenttools_derive)
 add_test(NAME TestLegacyTangents COMMAND TestLegacyTangents)
 set_target_properties(TestLegacyTangents PROPERTIES
@@ -518,4 +553,45 @@ if(APPLE AND FBX_LIB_DEBUG)
     get_filename_component(LEGACY_TANGENT_FBX_DIR "${FBX_LIB_DEBUG}" DIRECTORY)
     set_tests_properties(TestLegacyTangentPipeline PROPERTIES
         ENVIRONMENT "DYLD_LIBRARY_PATH=${LEGACY_TANGENT_FBX_DIR}:$<TARGET_FILE_DIR:ContentTools>")
+endif()
+
+# ---- character-animation S1: FBX skeletal importer (需要 FBX SDK) ----
+if(APPLE OR WIN32)
+    add_executable(TestFbxSkeletalImporter TestFbxSkeletalImporter.cpp)
+
+    target_include_directories(TestFbxSkeletalImporter PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/Engine
+        ${CMAKE_SOURCE_DIR}/Engine/Common
+        ${CMAKE_SOURCE_DIR}/OSAPI/MAC
+        ${FBX_SDK_ROOT}/include
+    )
+
+    target_link_libraries(TestFbxSkeletalImporter PRIVATE ContentTools)
+
+    if(APPLE)
+        target_link_libraries(TestFbxSkeletalImporter PRIVATE
+            debug ${FBX_LIB_DEBUG}
+            optimized ${FBX_LIB_RELEASE})
+    endif()
+
+    target_compile_options(TestFbxSkeletalImporter PRIVATE
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:
+        -std=c++17
+        -stdlib=libc++
+        -Wno-deprecated-declarations
+        -Wno-unused-parameter
+        >
+    )
+
+    add_test(NAME TestFbxSkeletalImporter COMMAND TestFbxSkeletalImporter)
+    set_target_properties(TestFbxSkeletalImporter PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/ContentTools
+    )
+    if(APPLE AND FBX_LIB_DEBUG)
+        get_filename_component(FSKEL_FBX_DIR "${FBX_LIB_DEBUG}" DIRECTORY)
+        set_tests_properties(TestFbxSkeletalImporter PROPERTIES
+            ENVIRONMENT "DYLD_LIBRARY_PATH=${FSKEL_FBX_DIR}:$<TARGET_FILE_DIR:ContentTools>")
+    endif()
 endif()

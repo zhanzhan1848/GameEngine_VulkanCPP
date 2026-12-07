@@ -73,6 +73,12 @@ namespace primal::content
 [[nodiscard]] id::id_type create_resource(const void *const data, asset_type::type type,
                                           GraphicsAPI api = GraphicsAPI::RHI,
                                           graphics::rhi::RHIDeviceBase* preferred_device = nullptr);
+
+    // character-animation S1：带显式尺寸的导入（skeleton/animation blob 自身不
+    // 携带总长，需要调用方给 extent；其余类型忽略 size 并转发无尺寸版本）。
+[[nodiscard]] id::id_type create_resource(const void *const data, u64 size, asset_type::type type,
+                                          GraphicsAPI api = GraphicsAPI::RHI,
+                                          graphics::rhi::RHIDeviceBase* preferred_device = nullptr);
     void destroy_resource(id::id_type id, asset_type::type type, GraphicsAPI api = GraphicsAPI::RHI);
 
     // 释放 register_mesh_asset 返回的裸 rhi_mesh_assets id(destroy_resource

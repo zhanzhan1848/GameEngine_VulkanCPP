@@ -1,0 +1,49 @@
+#pragma once
+
+#include "CommonHeaders.h"
+#include "AnimationAssets.h"
+
+#include <vector>
+
+// character-animation S1 运行时：确定性 FK 求值 + CPU 蒙皮参考 + 资源注册表。
+//
+//   Clip FK采样 ─▶ 分层混合（S3） ─▶ IK叠算（S2） ─▶ 限位钳制（S2） ─▶ FinalJointMatrices
+// S1 落地首尾两端：采样 → 蒙皮矩阵；同一 C++ 求解器供编辑器预览、Player 与
+// --headless 共用（规划 §架构）。
+//
+// 输出矩阵为 f32[16] 列主序（跨后端可移植；EngineDLL/GPU 共享同一布局）。
+
+namespace primal::animation
+{
+	// 每关节蒙皮矩阵 = inverseBind · 全局（骨架根空间），f32[16] 列主序。
+	// time 为已换算的相位（秒，不自动循环；见 wrap_time）。
+	// 求值顺序：拓扑序（父先于子，注册时计算 eval_order），同一输入逐位可复现。
+	void evaluate_skinning_matrices(const skeleton_data& skeleton, const clip_data& clip,
+		f32 time, f32* out_matrices /*joints*16*/);
+
+	// 循环相位换算：t<0 → 0；t>duration → fmod（duration<=0 时恒 0）。
+	f32 wrap_time(const clip_data& clip, f32 time);
+
+	// CPU 蒙皮参考（与 Compute Skinning 逐字节对账的基准实现）。
+	//   positions: vertex_count*3 f32；skin: 顶点序蒙皮表；
+	//   matrices: joint_count*16 列主序蒙皮矩阵；
+	//   out_positions: vertex_count*3；out_normals 非空时同时变换法线（mat3 + 归一化）。
+	void skin_vertices_cpu(const skeleton_data& skeleton, const skin_vertex* skin,
+		const f32* positions, u32 vertex_count, const f32* matrices,
+		f32* out_positions, f32* out_normals);
+
+	// --- 资源注册表（ContentToEngine asset_type::skeleton / animation 的后端）---
+	// id 从 1 开始；0 = 无效。线程安全（全局锁；S1 编辑器/Player 单线程使用）。
+	[[nodiscard]] id::id_type register_skeleton_resource(const void* data, u64 size, parse_error& error);
+	// 动画容器注册：一个 id 持有全部 clip；out_clip_count 可空。
+	[[nodiscard]] id::id_type register_clip_resource(const void* data, u64 size,
+		u32* out_clip_count, parse_error& error);
+	void destroy_skeleton_resource(id::id_type id);
+	void destroy_clip_resource(id::id_type id);
+	const skeleton_data* get_skeleton(id::id_type id);
+	const clip_data* get_clip(id::id_type id, u32 clip_index);
+	u32 clip_count(id::id_type id);
+
+	// 蒙皮顶点数 ↔ mesh 顶点数的一致性校验（契约 §2.1；编辑器/Player 加载时调用）。
+	bool skin_matches_mesh(const skeleton_data& skeleton, u32 mesh_vertex_count);
+} // namespace primal::animation

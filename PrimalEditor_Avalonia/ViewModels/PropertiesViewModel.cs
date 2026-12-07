@@ -87,8 +87,12 @@ public class PropertiesViewModel : ViewModelBase
         }
     }
 
+    // ---- 角色动画（character-animation S1；声明式组件，无原生推送）----
+    public MSAnimationPlayer? AnimationPlayer { get; private set; }
+
     public bool HasColliderComponent => Collider != null;
     public bool HasRigidBodyComponent => RigidBody != null;
+    public bool HasAnimationPlayerComponent => AnimationPlayer != null;
 
     // Inspector 绑定包装（ComboBox 用 SelectedIndex；nullable float 直绑）
     public System.Collections.Generic.IReadOnlyList<string> ColliderShapeOptions { get; } =
@@ -114,6 +118,15 @@ public class PropertiesViewModel : ViewModelBase
     public float? RigidBodyMass { get => RigidBody?.Mass; set { if (RigidBody != null) RigidBody.Mass = value; } }
     public float? RigidBodyRestitution { get => RigidBody?.Restitution; set { if (RigidBody != null) RigidBody.Restitution = value; } }
     public float? RigidBodyFriction { get => RigidBody?.Friction; set { if (RigidBody != null) RigidBody.Friction = value; } }
+
+    // character-animation S1：Inspector 绑定包装（两个路径 + ClipIndex/Speed + Playing/Loop；
+    // 混合选中时为 null/空，输入即写回全部选中组件——Collider 段同款语义）。
+    public string? AnimationPlayerSkeletonPath { get => AnimationPlayer?.SkeletonPath; set { if (AnimationPlayer != null) AnimationPlayer.SkeletonPath = value; } }
+    public string? AnimationPlayerClipPath { get => AnimationPlayer?.ClipPath; set { if (AnimationPlayer != null) AnimationPlayer.ClipPath = value; } }
+    public int? AnimationPlayerClipIndex { get => AnimationPlayer?.ClipIndex; set { if (AnimationPlayer != null) AnimationPlayer.ClipIndex = value; } }
+    public float? AnimationPlayerSpeed { get => AnimationPlayer?.Speed; set { if (AnimationPlayer != null) AnimationPlayer.Speed = value; } }
+    public bool? AnimationPlayerPlaying { get => AnimationPlayer?.Playing; set { if (AnimationPlayer != null) AnimationPlayer.Playing = value; } }
+    public bool? AnimationPlayerLoop { get => AnimationPlayer?.Loop; set { if (AnimationPlayer != null) AnimationPlayer.Loop = value; } }
 
     /// <summary>
     /// Component sections are visible only when every selected entity owns
@@ -817,6 +830,7 @@ public class PropertiesViewModel : ViewModelBase
                 MeshRenderer = null;
                 Collider = null;
                 RigidBody = null;
+                AnimationPlayer = null;
                 MeshAsset = null;
                 HasMaterialOverrideComponent = false;
                 MaterialOverrides.Clear();
@@ -830,6 +844,7 @@ public class PropertiesViewModel : ViewModelBase
                 MeshRenderer = HasCommonComponent<MeshRendererComponent>(ms) ? new MSMeshRenderer(ms) : null;
                 Collider = HasCommonComponent<ColliderComponent>(ms) ? new MSCollider(ms) : null;
                 RigidBody = HasCommonComponent<RigidBodyComponent>(ms) ? new MSRigidBody(ms) : null;
+                AnimationPlayer = HasCommonComponent<AnimationPlayerComponent>(ms) ? new MSAnimationPlayer(ms) : null;
                 RebuildMeshAsset(ms.SelectedEntities);
                 HasMaterialOverrideComponent = HasCommonComponent<MaterialOverrideComponent>(ms);
                 RebuildMaterialOverrides(ms.SelectedEntities);
@@ -1384,6 +1399,7 @@ public class PropertiesViewModel : ViewModelBase
         OnPropertyChanged(nameof(HasLightComponent));
         OnPropertyChanged(nameof(HasColliderComponent));
         OnPropertyChanged(nameof(HasRigidBodyComponent));
+        OnPropertyChanged(nameof(HasAnimationPlayerComponent));
         OnPropertyChanged(nameof(HasEnvironmentComponent));
         OnPropertyChanged(nameof(EnvironmentVM));
         OnPropertyChanged(nameof(HasCameraComponent));
