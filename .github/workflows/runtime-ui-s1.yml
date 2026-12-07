@@ -11,8 +11,30 @@ name: Runtime UI S1
 on:
   push:
     branches: [dev, 'codex/runtime-ui-s1-*']
+    paths:
+      - '.github/workflows/runtime-ui-s1.yml'
+      - 'Engine/UI/**'
+      - 'Engine/Platform/PlayerWindowHost*'
+      - 'Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
+      - 'EngineTest/UnitTests/UI/**'
+      - 'EngineTest/UnitTests/Platform/TestPlayerWindowHost.cpp'
+      - 'Testing/RuntimeUI/**'
+      - 'Tools/PrimalPlayer/player_window*'
+      - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia.Tests/Ui/**'
   pull_request:
     branches: [dev]
+    paths:
+      - '.github/workflows/runtime-ui-s1.yml'
+      - 'Engine/UI/**'
+      - 'Engine/Platform/PlayerWindowHost*'
+      - 'Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
+      - 'EngineTest/UnitTests/UI/**'
+      - 'EngineTest/UnitTests/Platform/TestPlayerWindowHost.cpp'
+      - 'Testing/RuntimeUI/**'
+      - 'Tools/PrimalPlayer/player_window*'
+      - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia.Tests/Ui/**'
   workflow_dispatch:
 
 permissions:

@@ -22,6 +22,24 @@ on:
   push:
     branches:
       - dev
+    # 仅改 runtime-ui / 角色动画等非渲染专项时跳过本重量级全平台流水线。
+    # GitHub 语义：本次 push 的全部变更文件都命中忽略集才跳过。
+    paths-ignore:
+      - 'Engine/UI/**'
+      - 'Engine/Platform/PlayerWindowHost*'
+      - 'Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
+      - 'EngineTest/UnitTests/UI/**'
+      - 'EngineTest/UnitTests/Platform/TestPlayerWindowHost.cpp'
+      - 'Testing/RuntimeUI/**'
+      - 'Tools/PrimalPlayer/player_window_desktop.cpp'
+      - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia.Tests/Ui/**'
+      - '.github/workflows/runtime-ui-s1.yml'
+      - 'Engine/Animation/**'
+      - 'Engine/Graphics/Animation/**'
+      - 'EngineDLL/AnimationAPI.*'
+      - 'Testing/CharacterAnimation/**'
+      - '.github/workflows/character-animation-s1.yml'
   workflow_dispatch:
     inputs:
       platform:
