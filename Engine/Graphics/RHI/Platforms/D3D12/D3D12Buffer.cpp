@@ -241,6 +241,9 @@ bool D3D12Buffer::Initialize() {
 }
 
 void D3D12Buffer::destroyImpl() {
+    mappedData_ = nullptr;
+    state_ = ResourceState::Destroyed;
+    handle_ = handles::INVALID_RESOURCE;
     if (!resource_ && !allocation_) return;
     // GC 延迟释放（与 VulkanBuffer 的 DeferredDestroy vmaDestroyBuffer 同款
     // 护栏——in-flight 提交引用期间不释放）。

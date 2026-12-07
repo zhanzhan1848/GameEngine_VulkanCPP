@@ -134,11 +134,14 @@ public:
     
     /**
      * @brief 虚析构函数
+     * @note 派生类析构函数必须自行释放底层资源（不可在基类析构里调虚 Destroy()/
+     *       Unmap()，此时派生类已析构、虚表回退到 RHIResource，经 mappedData_ 触发
+     *       纯虚 unmapImpl() 会直接 _purecall → MSVC 0xC0000409）。
      */
     virtual ~RHIResource() {
-        if (state_ != ResourceState::Destroyed) {
-            Destroy();
-        }
+        mappedData_ = nullptr;
+        handle_ = handles::INVALID_RESOURCE;
+        state_ = ResourceState::Destroyed;
     }
     
     // === 禁用拷贝，支持移动 ===

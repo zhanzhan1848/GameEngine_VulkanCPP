@@ -1114,12 +1114,14 @@ void D3D12Device::destroyBufferImpl(ResourceHandle handle) {
 
 void* D3D12Device::mapBufferImpl(ResourceHandle handle, u64 offset, u64 size) {
     d3d12::D3D12Buffer* buffer = GetBuffer(handle);
-    return buffer ? buffer->Map(offset, size) : nullptr;
+    // 与 VulkanDevice / DawnDevice 对齐：直调 mapImpl(offset, size)，
+    // 避开 RHIResource::Map() 缓存首次 offset 的 mappedData_ 及基类析构副作用。
+    return buffer ? buffer->mapImpl(offset, size) : nullptr;
 }
 
 void D3D12Device::unmapBufferImpl(ResourceHandle handle) {
     d3d12::D3D12Buffer* buffer = GetBuffer(handle);
-    if (buffer) buffer->Unmap();
+    if (buffer) buffer->unmapImpl();
 }
 
 void D3D12Device::setBufferDirtySizeImpl(ResourceHandle /*handle*/, u64 /*size*/) {
