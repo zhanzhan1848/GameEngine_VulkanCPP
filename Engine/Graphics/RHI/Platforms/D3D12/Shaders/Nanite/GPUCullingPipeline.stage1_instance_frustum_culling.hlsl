@@ -59,7 +59,7 @@ struct CullingUniforms
     uint force_pass_all;
     uint enable_debug_output;
     uint total_meshlet_count;
-    uint _pad_cm0;
+    float view_forward_sign;
     uint _pad_cm1;
     uint _pad_cm2;
 };
@@ -162,7 +162,8 @@ void main(StageInput input)
     _376._pad_br1 = instances.Load(input.dispatchThreadID.x * 192 + 184);
     _376._pad_br2 = instances.Load(input.dispatchThreadID.x * 192 + 188);
     float4 _386 = mul(float4(float3(_376.bounds_center_x, _376.bounds_center_y, _376.bounds_center_z), 1.0f), uniforms_1_m0.view_matrix);
-    if ((_386.z - _376.bounds_radius) > 0.0f)
+    float forward_depth = _386.z * uniforms_1_m0.view_forward_sign;
+    if ((forward_depth + _376.bounds_radius) < 0.0f)
     {
         v.is_visible = 0u;
         v.instance_index = input.dispatchThreadID.x;
@@ -171,7 +172,7 @@ void main(StageInput input)
         store_instance_vis(input.dispatchThreadID.x, v);
         return;
     }
-    if (_386.z < ((-uniforms_1_m0.far_plane) - _376.bounds_radius))
+    if (forward_depth > (uniforms_1_m0.far_plane + _376.bounds_radius))
     {
         v_2.is_visible = 0u;
         v_2.instance_index = input.dispatchThreadID.x;
@@ -190,7 +191,7 @@ void main(StageInput input)
     else
     {
         v_1.is_visible = 1u;
-        v_1.distance_rank = uint(clamp(max(0.0f, -_386.z) * 100.0f, 0.0f, 4294967040.0f));
+        v_1.distance_rank = uint(clamp(max(0.0f, forward_depth) * 100.0f, 0.0f, 4294967040.0f));
     }
     store_instance_vis(input.dispatchThreadID.x, v_1);
 }

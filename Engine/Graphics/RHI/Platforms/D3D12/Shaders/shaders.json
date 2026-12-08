@@ -216,6 +216,8 @@
   {"out": "Nanite/CardCapture_surface.frag", "profile": "ps_6_0", "vulkan": "Nanite/CardCapture_surface.frag", "entry": "main", "source": "Nanite/CardCapture_surface.frag.hlsl"},
   {"out": "Nanite/GPUDrivenDrawWorld.frag", "profile": "ps_6_0", "vulkan": "Nanite/GPUDrivenDrawWorld.frag", "entry": "gpu_driven_fragment_shader", "source": "Nanite/GPUDrivenDrawWorld.frag.hlsl"},
   {"out": "Nanite/GPUDrivenDrawWorldSurface.frag", "profile": "ps_6_0", "vulkan": "Nanite/GPUDrivenDrawWorldSurface.frag", "entry": "gpu_driven_fragment_shader", "source": "Nanite/GPUDrivenDrawWorld.frag.hlsl", "defines": ["PRIMAL_SURFACE_MATERIAL=1"]},
+  {"out": "Nanite/EditorTextureCopy.editor_texture_copy_vs", "profile": "vs_6_0", "vulkan": "Nanite/EditorTextureCopy.spv", "entry": "editor_texture_copy_vs", "source": "Nanite/EditorTextureCopy.editor_texture_copy_vs.hlsl"},
+  {"out": "Nanite/EditorTextureCopy.editor_texture_copy_fs", "profile": "ps_6_0", "vulkan": "Nanite/EditorTextureCopy.spv", "entry": "editor_texture_copy_fs", "source": "Nanite/EditorTextureCopy.editor_texture_copy_fs.hlsl"},
   {"out": "Nanite/ShadowDepthMasked.shadow_depth_vs", "profile": "vs_6_0", "vulkan": "Nanite/ShadowDepthMasked.spv", "entry": "shadow_depth_vs", "source": "Nanite/ShadowDepthMasked.shadow_depth_vs.hlsl"},
   {"out": "Nanite/ShadowDepthMasked.shadow_mask_fs", "profile": "ps_6_0", "vulkan": "Nanite/ShadowDepthMasked.spv", "entry": "shadow_mask_fs", "source": "Nanite/ShadowDepthMasked.shadow_mask_fs.hlsl"},
   {"out": "Tests/AnalyticLightVisibility.comp", "profile": "cs_6_0", "vulkan": "EngineTest/shaders/Vulkan/AnalyticLightVisibility.comp", "entry": "main", "source": "Tests/AnalyticLightVisibility.comp.hlsl", "hlsl_entry": "analyticLightVisibility"},

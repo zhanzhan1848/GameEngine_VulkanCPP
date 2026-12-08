@@ -59,7 +59,7 @@ struct CullingUniforms
     uint force_pass_all;
     uint enable_debug_output;
     uint total_meshlet_count;
-    uint _pad_cm0;
+    float view_forward_sign;
     uint _pad_cm1;
     uint _pad_cm2;
 };
@@ -176,6 +176,6 @@ void main(StageInput input)
     _462._pad_br1 = instances.Load(input.dispatchThreadID.x * 192 + 184);
     _462._pad_br2 = instances.Load(input.dispatchThreadID.x * 192 + 188);
     v = _456;
-    v.distance_rank = uint(clamp(max(0.0f, -mul(float4(_462.bounds_center_x, _462.bounds_center_y, _462.bounds_center_z, 1.0f), uniforms_1_m0.view_matrix).z) * 10.0f, 0.0f, 4294967040.0f));
+    v.distance_rank = uint(clamp(max(0.0f, mul(float4(_462.bounds_center_x, _462.bounds_center_y, _462.bounds_center_z, 1.0f), uniforms_1_m0.view_matrix).z * uniforms_1_m0.view_forward_sign) * 10.0f, 0.0f, 4294967040.0f));
     store_instance_vis(input.dispatchThreadID.x, v);
 }

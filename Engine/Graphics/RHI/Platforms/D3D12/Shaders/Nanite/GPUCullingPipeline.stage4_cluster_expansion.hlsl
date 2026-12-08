@@ -44,7 +44,7 @@ cbuffer CullingUniforms : register(b2)
     uint force_pass_all;
     uint enable_debug_output;
     uint total_meshlet_count;
-    uint _pad_cm0; uint _pad_cm1; uint _pad_cm2;
+    float view_forward_sign; uint _pad_cm1; uint _pad_cm2;
 };
 
 ByteAddressBuffer instances : register(t0);
@@ -170,7 +170,7 @@ void main(uint3 gid : SV_DispatchThreadID)
             if (!fpa) {
                 const float4 view_center_4 = mul(float4(cluster_world_center, 1.0f),
                     view_matrix);
-                if (view_center_4.z < -far_plane - cluster_world_radius) {
+                if (view_center_4.z * view_forward_sign > far_plane + cluster_world_radius) {
                     cluster_visible = false;
                 }
             }

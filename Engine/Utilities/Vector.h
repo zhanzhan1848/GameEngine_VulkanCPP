@@ -210,7 +210,8 @@ namespace primal::utl
 								}
 								if (dead)
 								{
-									memcpy(std::addressof(new_buffer[i]), std::addressof(_data[i]), sizeof(T));
+									memcpy(static_cast<void*>(std::addressof(new_buffer[i])),
+									       static_cast<const void*>(std::addressof(_data[i])), sizeof(T));
 									continue;
 								}
 							}

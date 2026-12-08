@@ -123,11 +123,11 @@ StageOutput main(StageInput input) {
         float2 skyNdc = float2(input.inUv.x * 2.0f - 1.0f, 1.0f - input.inUv.y * 2.0f);
         float4 pFar = mul(float4(skyNdc, 1.0f, 1.0f), invViewProjection);
         float3 skyDir = normalize(pFar.xyz / max(pFar.w, 1e-6f) - viewPos.xyz);
-        if (shadowParams.w > 1.5f) {
-            output.outColor = float4(max(displaySky.SampleLevel(defaultSampler, skyDir, 0.0f).rgb, float3(0.0f, 0.0f, 0.0f)), 1.0f);
-            return output;
-        }
-        if (shadowParams.w > 0.5f) {
+        if (ambientLight.x >= 0.0f) {
+            float3 background = (ambientLight.x > 0.5f)
+                ? max(displaySky.SampleLevel(defaultSampler, skyDir, 0.0f).rgb, float3(0.0f, 0.0f, 0.0f))
+                : float3(0.0f, 0.0f, 0.0f);
+            output.outColor = float4(background, 1.0f);
             return output;
         }
         float3 sky = wlEvaluateProceduralSky(skyDir, lightPos.xyz, lightColor.rgb);
