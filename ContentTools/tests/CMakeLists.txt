@@ -594,13 +594,17 @@ if(APPLE OR WIN32)
     )
 
     if(WIN32)
-        # Windows：ContentTools 为 DLL，测试 exe 旁需要它的副本。FBX SDK 的
-        # libfbxsdk-md.lib 为静态库（随 /MD 运行时），运行时无 fbxsdk.dll 依赖。
+        # Windows：ContentTools 为 DLL——双保险：①POST_BUILD 复制到测试 exe 旁
+        # ②ctest ENVIRONMENT_MODIFICATION 前置 PATH（含 bin/Release 与 exe 目录）
         foreach(tg TestGltfSkeletalImporter TestFbxSkeletalImporter)
             add_custom_command(TARGET ${tg} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "$<TARGET_FILE:ContentTools>" "$<TARGET_FILE_DIR:${tg}>")
         endforeach()
+        set_tests_properties(TestGltfSkeletalImporter TestFbxSkeletalImporter PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:ContentTools>")
+        set_tests_properties(TestGltfSkeletalImporter TestFbxSkeletalImporter PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CMAKE_BINARY_DIR}/bin/Release")
     endif()
     if(APPLE AND FBX_LIB_DEBUG)
         get_filename_component(FSKEL_FBX_DIR "${FBX_LIB_DEBUG}" DIRECTORY)

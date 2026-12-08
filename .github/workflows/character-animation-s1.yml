@@ -135,6 +135,13 @@ jobs:
       - name: Build skeletal importer tests
         shell: powershell
         run: cmake --build build-skel --target TestGltfSkeletalImporter TestFbxSkeletalImporter --config Release
+      - name: Test dir diagnostics（DLL 复制与缺失定位）
+        shell: powershell
+        run: |
+          Write-Output "[diag] Tests/ContentTools/Release:"
+          Get-ChildItem build-skel/Tests/ContentTools/Release -ErrorAction SilentlyContinue | Select-Object Name,Length | Format-Table | Out-String | Write-Output
+          Write-Output "[diag] bin/Release DLLs:"
+          Get-ChildItem build-skel/bin/Release -Filter *.dll -ErrorAction SilentlyContinue | Select-Object Name | Format-Table | Out-String | Write-Output
       - name: Dual-format skeletal importer ctest
         shell: powershell
         run: ctest --test-dir build-skel -C Release -R "TestGltfSkeletalImporter|TestFbxSkeletalImporter" --output-on-failure --no-tests=error
