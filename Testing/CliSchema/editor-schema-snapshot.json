@@ -1,5 +1,5 @@
 {
-  "$version": "4ce323d1dd674ef9",
+  "$version": "8e3d6936b4652ca7",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -1712,6 +1712,264 @@
           "name": "taskId",
           "type": "string",
           "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.anchor3d.attach",
+      "channel": "editor",
+      "description": "将节点标为 WorldAnchor（若尚不是）并写入 3D 锚点属性：entityGuid（文档元数据）、socket、worldX/Y/Z（米，右手系）、avoidGroup。运行时世界位姿仍可由引擎 SetWorldAnchorPose 注入；缺实体不崩溃，validate 可另报。",
+      "example": "{\"id\":\"tag1\",\"entityGuid\":\"00000000-0000-0000-0000-000000000001\",\"worldX\":0,\"worldY\":1.5,\"worldZ\":0}",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "entityGuid",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "socket",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "worldX",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "worldY",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "worldZ",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "avoidGroup",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.bind.set",
+      "channel": "editor",
+      "description": "为节点设置/覆盖一条绑定：UI property ← 数据上下文 path（点分层）。同 property 覆盖；不校验路径是否存在（由 ui.validate 报 missing_binding）。",
+      "example": "{\"id\":\"hp\",\"path\":\"player.health\",\"property\":\"text\"}",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "property",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.doc.create",
+      "channel": "editor",
+      "description": "新建空 .pui.json 文档并打开（schemaVersion=2，root=Panel）。name 为文档名；path 可选（相对项目根或绝对），省略则仅内存（Dirty）。新建即替换当前打开文档。单位：逻辑布局键见节点 properties。",
+      "example": "{\"name\":\"hud\",\"path\":\"Content/UI/hud.pui.json\"}",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.doc.info",
+      "channel": "editor",
+      "description": "返回当前打开 UI 文档摘要：name/schemaVersion/path/dirty/nodeCount。未打开返回 NOT_READY。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.doc.open",
+      "channel": "editor",
+      "description": "打开 .pui.json（相对路径按项目根解析，也可绝对路径）。文件不存在/JSON 非法/schema 过高返回错误。打开即替换当前文档。",
+      "example": "{\"path\":\"Content/UI/hud.pui.json\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.doc.save",
+      "channel": "editor",
+      "description": "保存当前 UI 文档。path 可选；省略时用 CurrentPath，首次保存缺省 <project>/Content/UI/<name>.pui.json。返回落盘路径。",
+      "example": "{}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.node.add",
+      "channel": "editor",
+      "description": "在 parentId 下新增子节点。type 须为 UiTypes.Supported 之一；id 可选（默认 type+序号）；propertiesJson 为 JSON 对象字符串（值均为字符串）。冲突/未知 type/缺父节点失败。前置：ui.doc.create|open。",
+      "example": "{\"parentId\":\"root\",\"type\":\"Text\",\"id\":\"title\",\"propertiesJson\":\"{\\\"text\\\":\\\"你好\\\",\\\"width\\\":\\\"200\\\",\\\"height\\\":\\\"32\\\"}\"}",
+      "params": [
+        {
+          "name": "parentId",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "type",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "id",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "propertiesJson",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.node.remove",
+      "channel": "editor",
+      "description": "按 id 删除节点（禁止删除 root）。子树一并删除。",
+      "example": "{\"id\":\"title\"}",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.node.set",
+      "channel": "editor",
+      "description": "按 id 合并设置属性。propertiesJson 为 JSON 对象字符串（值均为字符串；layout 键如 width/height/anchor 亦写入 properties）。未传的键保留。节点不存在 → NOT_FOUND。",
+      "example": "{\"id\":\"title\",\"propertiesJson\":\"{\\\"text\\\":\\\"新标题\\\",\\\"width\\\":\\\"240\\\"}\"}",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "propertiesJson",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.preview.capture",
+      "channel": "editor",
+      "description": "用 Engine 软件栅格导出当前 UI 文档预览 PNG（与 Designer 同源）。path 为目标文件；width/height 物理像素；contentScale 为 DPI 倍率。需 EngineDLL；失败 → ENGINE_ERROR。",
+      "example": "{\"path\":\"/tmp/ui_preview.png\",\"width\":1280,\"height\":720,\"contentScale\":1}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "width",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "height",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "contentScale",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.validate",
+      "channel": "editor",
+      "description": "校验当前 UI 文档：结构错误、断绑、重叠、越界/安全区、文本截断启发式。width/height 为预览视口物理像素（默认 1280×720）；safe* 为安全区 inset。有 issue 仍 ok（issueCount>0），便于 LLM 自修；未打开文档 → NOT_READY。几何项需 EngineDLL 已加载，否则仅返回结构+绑定。",
+      "example": "{\"width\":1280,\"height\":720,\"safeLeft\":0,\"safeTop\":0,\"safeRight\":0,\"safeBottom\":0}",
+      "params": [
+        {
+          "name": "width",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "height",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "safeLeft",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "safeTop",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "safeRight",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "safeBottom",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "contentScale",
+          "type": "number",
+          "required": false
         }
       ],
       "returns": "object"

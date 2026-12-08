@@ -1,4 +1,4 @@
-# runtime-ui S3：主题 / 可复用组件（T3.1）Headless 门禁
+# runtime-ui S3：主题 / 组件 / Designer / ui.* CLI（T3.1–T3.3）Headless 门禁
 #
 # 布局对齐 runtime-ui-s2：contracts(ubuntu) / windows(自托管) / play(macos)。
 name: Runtime UI S3
@@ -12,10 +12,15 @@ on:
       - 'EngineTest/UnitTests/UI/**'
       - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'Testing/RuntimeUI/**'
+      - 'Testing/CliSchema/**'
       - 'PrimalEditor_Avalonia/Ui/**'
       - 'PrimalEditor_Avalonia/Editors/Ui/**'
+      - 'PrimalEditor_Avalonia/Cli/UiCommands.cs'
+      - 'PrimalEditor_Avalonia/Cli/CliHost.cs'
       - 'PrimalEditor_Avalonia/Native/UiRuntimeNative.cs'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
+      - 'PrimalEditor_Avalonia.Tests/Cli/UiCommandsTests.cs'
+      - 'PrimalEditor_Avalonia.Tests/Cli/CliSchemaSnapshotTests.cs'
   pull_request:
     branches: [dev]
     paths:
@@ -25,10 +30,15 @@ on:
       - 'EngineTest/UnitTests/UI/**'
       - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'Testing/RuntimeUI/**'
+      - 'Testing/CliSchema/**'
       - 'PrimalEditor_Avalonia/Ui/**'
       - 'PrimalEditor_Avalonia/Editors/Ui/**'
+      - 'PrimalEditor_Avalonia/Cli/UiCommands.cs'
+      - 'PrimalEditor_Avalonia/Cli/CliHost.cs'
       - 'PrimalEditor_Avalonia/Native/UiRuntimeNative.cs'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
+      - 'PrimalEditor_Avalonia.Tests/Cli/UiCommandsTests.cs'
+      - 'PrimalEditor_Avalonia.Tests/Cli/CliSchemaSnapshotTests.cs'
   workflow_dispatch:
 
 permissions:
@@ -48,7 +58,7 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - name: C# UiDocument / Theme
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests"
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests|FullyQualifiedName~UiValidateTests|FullyQualifiedName~UiCommandsTests|FullyQualifiedName~CliSchemaSnapshotTests"
       - name: Native deps
         run: |
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
@@ -159,4 +169,4 @@ jobs:
       - name: ctest
         run: ctest --test-dir Darwin/Debug -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestUiTheme|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
       - name: C# UiDocument / Theme
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests"
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests|FullyQualifiedName~UiValidateTests|FullyQualifiedName~UiCommandsTests|FullyQualifiedName~CliSchemaSnapshotTests"

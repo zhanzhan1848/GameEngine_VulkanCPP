@@ -49,6 +49,7 @@ public static class CliHost
             Registry.Register(new IntegrationCommands());
             Registry.Register(new PrefabCommands());
             Registry.Register(new DeviceDataCommands());
+            Registry.Register(new UiCommands());
             Registry.Register(new PrimalScanCommands());
             Registry.Register(new PrintCommands());
 
