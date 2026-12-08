@@ -67,10 +67,23 @@ on:
       - 'ContentTools/CMakeLists.txt'
       - 'ContentTools/tests/CMakeLists.txt'
   pull_request:
+  schedule:
+    # Nightly full parity sweep (04:00 Beijing time) so dev pushes stay fast (~5 min).
+    - cron: '0 20 * * *'
   workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Gate tier: fast (build + Dynamic GI + Unit, ~5m), full (+ M2-M6 + 6 gated f350, ~35m), full_with_ablations (+ historical diagnostics)'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - fast
+          - full
+          - full_with_ablations
 
 concurrency:
-  group: windows-parity-${{ github.ref }}
+  group: windows-parity-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'ci' }}
   cancel-in-progress: true
 
 jobs:
@@ -104,6 +117,9 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 180
+    env:
+      PRIMAL_PARITY_HEAVY: ${{ (github.event_name == 'schedule' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.suite != 'fast')) && '1' || '0' }}
+      PRIMAL_PARITY_ABLATIONS_INPUT: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite == 'full_with_ablations') && '1' || '0' }}
 
     steps:
       - name: Checkout (submodules recursive, retry x5 for flaky github.com connectivity)
@@ -582,6 +598,7 @@ jobs:
           retention-days: 14
 
       - name: Native fluid compute, display and cache workflow
+        if: ${{ env.PRIMAL_PARITY_HEAVY == '1' }}
         shell: powershell
         run: |
           $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
@@ -616,6 +633,7 @@ jobs:
           exit 0
 
       - name: Harness M2-M6 regression (18 runs + baseline byte gate + M6 strict)
+        if: ${{ env.PRIMAL_PARITY_HEAVY == '1' }}
         shell: powershell
         run: |
           # This step records the gate result instead of failing fast, so the
@@ -642,6 +660,7 @@ jobs:
           exit 0
 
       - name: Four f350 capture groups (watchdogged, never fails the step)
+        if: ${{ env.PRIMAL_PARITY_HEAVY == '1' }}
         env:
           PARITY_HISTORICAL_ABLATIONS: ${{ vars.PRIMAL_PARITY_HISTORICAL_ABLATIONS }}
         shell: powershell
@@ -651,15 +670,15 @@ jobs:
           $exe = (Resolve-Path -LiteralPath (Join-Path $build 'bin\Release\TestVulkanSponzaRenderGraph.exe') -ErrorAction Stop).Path
           Write-Output "[f350] exe = $exe"
           Write-Output $exe | Out-File -FilePath ci-out\exe-path.txt -Encoding utf8
-          # Keep the full historical ablation suite available on demand.
-          $historical = [string]::Equals($env:PARITY_HISTORICAL_ABLATIONS, '1')
+          # Keep the full historical ablation suite available on demand (vars or workflow_dispatch).
+          $historical = [string]::Equals($env:PARITY_HISTORICAL_ABLATIONS, '1') -or [string]::Equals($env:PRIMAL_PARITY_ABLATIONS_INPUT, '1')
           foreach ($group in @('TAAOFF','SHADOW_RENDER_OFF','FRAME50_DUMP','LIGHTING_ALBEDO',
-              'LIGHTING_SHADOW','LIGHTING_ALBEDOLOAD','LIGHTING_SHADOWLOAD','LIGHTING_GRADIENT','MINENV')) {
+              'LIGHTING_SHADOW','LIGHTING_ALBEDOLOAD','LIGHTING_SHADOWLOAD','LIGHTING_CONST',
+              'LIGHTING_GRADIENT','MINENV','PIXLIKE')) {
             Set-Item "Env:PRIMAL_F350_${group}_DIAG" ([int]$historical).ToString()
           }
-          $env:PRIMAL_F350_LIGHTING_CONST_DIAG = '1'
-          $env:PRIMAL_F350_DEFERRED_SAMPLES = '1'
-          $env:PRIMAL_F350_PIXLIKE_DIAG = '1'
+          $env:PRIMAL_F350_MODE0_PAIR = '1'
+          $env:PRIMAL_F350_DEFERRED_SAMPLES = ([int]$historical).ToString()
           $env:PRIMAL_F350_GBV_DIAG = '0'
           # Exercise the native measured shaders on the software adapter first.
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/run_f350.ps1 -Repo (Get-Location).Path -Exe $exe -OutDir ci-out/f350/warp -MeasuredWarpSmoke
@@ -668,6 +687,7 @@ jobs:
           exit 0
 
       - name: PSNR/SSIM gate + summary (verdict deferred to the final step)
+        if: ${{ env.PRIMAL_PARITY_HEAVY == '1' }}
         shell: powershell
         run: |
           # Records the gate result; the final verdict step fails the job.
@@ -681,24 +701,32 @@ jobs:
         shell: powershell
         run: |
           $red = $false
-          $verdictParts = @()
+          $heavy = $env:PRIMAL_PARITY_HEAVY -eq '1'
+          $mode = if ($heavy) { 'full' } else { 'fast' }
+          $verdictParts = @("mode=$mode")
           foreach ($result in @('analytic=${{ steps.gi_analytic.outcome }}', 'player=${{ steps.gi_player.outcome }}', 'two-room=${{ steps.gi_room.outcome }}', 'd3d12=${{ steps.gi_d3d12.outcome }}')) {
             Write-Output "[verdict] Dynamic GI $result"
             $verdictParts += $result
             if ($result -notlike '*=success') { $red = $true }
           }
-          foreach ($g in @(@{ n = 'harness'; f = 'ci-out/harness_gate_exit.txt' },
-                           @{ n = 'parity';  f = 'ci-out/parity_gate_exit.txt' })) {
-            if (Test-Path $g.f) {
-              $v = (Get-Content $g.f -Raw).Trim()
-              $verdictParts += "$($g.n)=$v"
-              if ($v -eq '0') { Write-Output "[verdict] $($g.n): PASS" }
-              else { Write-Output "[verdict] $($g.n): FAIL (exit $v)"; $red = $true }
-            } else {
-              $verdictParts += "$($g.n)=missing"
-              Write-Output "[verdict] $($g.n): no result recorded (earlier step did not run)"
-              $red = $true
+          if ($heavy) {
+            foreach ($g in @(@{ n = 'harness'; f = 'ci-out/harness_gate_exit.txt' },
+                             @{ n = 'parity';  f = 'ci-out/parity_gate_exit.txt' })) {
+              if (Test-Path $g.f) {
+                $v = (Get-Content $g.f -Raw).Trim()
+                $verdictParts += "$($g.n)=$v"
+                if ($v -eq '0') { Write-Output "[verdict] $($g.n): PASS" }
+                else { Write-Output "[verdict] $($g.n): FAIL (exit $v)"; $red = $true }
+              } else {
+                $verdictParts += "$($g.n)=missing"
+                Write-Output "[verdict] $($g.n): no result recorded (earlier step did not run)"
+                $red = $true
+              }
             }
+          } else {
+            $verdictParts += 'harness=skipped'
+            $verdictParts += 'parity=skipped'
+            Write-Output '[verdict] fast tier: harness/f350 deferred to PR, nightly schedule, or workflow_dispatch(suite=full)'
           }
           Write-Output "::notice::winparity verdict $($verdictParts -join ' ')"
           # Build / configure / shader / unit-test steps fail fast on their
@@ -711,7 +739,7 @@ jobs:
           exit 0
 
       - name: Upload harness evidence
-        if: always()
+        if: always() && env.PRIMAL_PARITY_HEAVY == '1'
         uses: actions/upload-artifact@v4
         with:
           name: harness-m2-m6
@@ -725,7 +753,7 @@ jobs:
           retention-days: 14
 
       - name: Upload f350 parity evidence
-        if: always()
+        if: always() && env.PRIMAL_PARITY_HEAVY == '1'
         id: f350_upload
         continue-on-error: true
         uses: actions/upload-artifact@v4
@@ -742,7 +770,7 @@ jobs:
           retention-days: 14
 
       - name: Retry upload f350 parity evidence
-        if: always() && steps.f350_upload.outcome == 'failure'
+        if: always() && env.PRIMAL_PARITY_HEAVY == '1' && steps.f350_upload.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           overwrite: true

@@ -1,4 +1,4 @@
-# run_f350.ps1 - Four TestVulkanSponzaRenderGraph f350 capture groups for the
+﻿# run_f350.ps1 - Four TestVulkanSponzaRenderGraph f350 capture groups for the
 # Windows parity CI (D3D12 GI-on/GI-off, Vulkan GI-on/GI-off).
 #
 # Reproduces the official r11 launchers (run_win_d3d12_f350.cmd family):
@@ -124,16 +124,20 @@ if ($env:PRIMAL_F350_GBV_DIAG -eq '1') {
 # QUERY_KERNEL → 凶手在其余 5 旋钮。R67 续分（minenv=4/5）：
 # A=DDGI_RAY_SAMPLE+SPGI_DDGI_VISIBILITY（采样/可见性查询侧）；
 # B=DDGI_MEASURED_GEOMETRY+GEOMETRY_VISIBILITY+TRAVERSAL_AUDIT（几何侧）。
-if ($env:PRIMAL_F350_DEFERRED_SAMPLES -eq '1') {
-    foreach ($api in @('d3d12','vulkan')) {
-        $diagGroups += @{ name = "$api-gion-samples"; api = $api; gi = 1;
-                          ppm = "art2_win_${api}_gion_samples_f350.ppm"; diag = 13 }
-    }
+# Gated explicit mode-0 pair (always required by parity_report.py in full mode).
+if ($env:PRIMAL_F350_MODE0_PAIR -eq '1' -or $env:PRIMAL_F350_DEFERRED_SAMPLES -eq '1') {
     $diagGroups += @{ name = 'vulkan-gion-mode0'; api = 'vulkan'; gi = 1;
                       ppm = 'art2_win_vulkan_mode0_f350.ppm'; diag = 12 }
     # Explicit mode 0 remains the history-on control against the frozen capture.
     $diagGroups += @{ name = 'd3d12-gion-mode0'; api = 'd3d12'; gi = 1;
                       ppm = 'art2_win_d3d12_mode0_f350.ppm'; diag = 12 }
+}
+# Ungated deferred-sample / no-history ablations (opt-in via PRIMAL_F350_DEFERRED_SAMPLES=1).
+if ($env:PRIMAL_F350_DEFERRED_SAMPLES -eq '1') {
+    foreach ($api in @('d3d12','vulkan')) {
+        $diagGroups += @{ name = "$api-gion-samples"; api = $api; gi = 1;
+                          ppm = "art2_win_${api}_gion_samples_f350.ppm"; diag = 13 }
+    }
     # The frozen mode-0 reference includes analytic history. Keep the ablation
     # in separate captures so the parity gate still tests production lighting.
     foreach ($api in @('d3d12','vulkan')) {
