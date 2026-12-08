@@ -148,6 +148,109 @@ public static class SequenceUndoActions
         public void Redo() => _track.Keys.Remove(_key);
     }
 
+    /// <summary>FK 关节轨关键帧增改（character-animation T2.2）——语义与
+    /// TransformKey 版一致（同帧替换型、插入保序）。</summary>
+    public sealed class AddFkKeyAction : IUndoRedoAction
+    {
+        private readonly FkTrack _track;
+        private readonly FkKey _key;
+        private FkKey? _replaced;
+
+        public string Name => "Sequence Add FK Key";
+        public AddFkKeyAction(FkTrack track, FkKey key) { _track = track; _key = key; }
+
+        public void Undo()
+        {
+            _track.Keys.Remove(_key);
+            if (_replaced != null) InsertSorted(_replaced);
+        }
+        public void Redo()
+        {
+            _replaced = null;
+            for (int i = 0; i < _track.Keys.Count; i++)
+                if (_track.Keys[i].Frame == _key.Frame) { _replaced = _track.Keys[i]; _track.Keys[i] = _key; return; }
+            InsertSorted(_key);
+        }
+        private void InsertSorted(FkKey key)
+        {
+            for (int i = 0; i < _track.Keys.Count; i++)
+                if (_track.Keys[i].Frame > key.Frame) { _track.Keys.Insert(i, key); return; }
+            _track.Keys.Add(key);
+        }
+    }
+
+    /// <summary>IK 目标轨关键帧增改（character-animation T2.2）。</summary>
+    public sealed class AddIkKeyAction : IUndoRedoAction
+    {
+        private readonly IkTrack _track;
+        private readonly IkKey _key;
+        private IkKey? _replaced;
+
+        public string Name => "Sequence Add IK Key";
+        public AddIkKeyAction(IkTrack track, IkKey key) { _track = track; _key = key; }
+
+        public void Undo()
+        {
+            _track.Keys.Remove(_key);
+            if (_replaced != null) InsertSorted(_replaced);
+        }
+        public void Redo()
+        {
+            _replaced = null;
+            for (int i = 0; i < _track.Keys.Count; i++)
+                if (_track.Keys[i].Frame == _key.Frame) { _replaced = _track.Keys[i]; _track.Keys[i] = _key; return; }
+            InsertSorted(_key);
+        }
+        private void InsertSorted(IkKey key)
+        {
+            for (int i = 0; i < _track.Keys.Count; i++)
+                if (_track.Keys[i].Frame > key.Frame) { _track.Keys.Insert(i, key); return; }
+            _track.Keys.Add(key);
+        }
+    }
+
+    /// <summary>FK 关节轨关键帧删除（character-animation T2.2）。</summary>
+    public sealed class RemoveFkKeyAction : IUndoRedoAction
+    {
+        private readonly FkTrack _track;
+        private readonly FkKey _key;
+        private readonly int _index;
+
+        public string Name => "Sequence Remove FK Key";
+        public RemoveFkKeyAction(FkTrack track, FkKey key)
+        {
+            _track = track; _key = key; _index = track.Keys.IndexOf(key);
+        }
+
+        public void Undo()
+        {
+            if (_index >= 0 && !_track.Keys.Contains(_key))
+                _track.Keys.Insert(Math.Min(_index, _track.Keys.Count), _key);
+        }
+        public void Redo() => _track.Keys.Remove(_key);
+    }
+
+    /// <summary>IK 目标轨关键帧删除（character-animation T2.2）。</summary>
+    public sealed class RemoveIkKeyAction : IUndoRedoAction
+    {
+        private readonly IkTrack _track;
+        private readonly IkKey _key;
+        private readonly int _index;
+
+        public string Name => "Sequence Remove IK Key";
+        public RemoveIkKeyAction(IkTrack track, IkKey key)
+        {
+            _track = track; _key = key; _index = track.Keys.IndexOf(key);
+        }
+
+        public void Undo()
+        {
+            if (_index >= 0 && !_track.Keys.Contains(_key))
+                _track.Keys.Insert(Math.Min(_index, _track.Keys.Count), _key);
+        }
+        public void Redo() => _track.Keys.Remove(_key);
+    }
+
     public sealed class AddShotAction : IUndoRedoAction
     {
         private readonly CameraCutTrack _track;

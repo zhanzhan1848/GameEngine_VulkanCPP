@@ -24,6 +24,8 @@ namespace PrimalEditor_Avalonia.Sequence;
 [JsonDerivedType(typeof(CameraCutTrack), "cameraCut")]
 [JsonDerivedType(typeof(PropertyTrack), "property")]
 [JsonDerivedType(typeof(EventTrack), "event")]
+[JsonDerivedType(typeof(FkTrack), "fk")]
+[JsonDerivedType(typeof(IkTrack), "ik")]
 public abstract class SequenceTrack
 {
     /// <summary>轨道在时间轴面板上的显示名（如 "Camera" / 实体名）。</summary>
@@ -46,6 +48,26 @@ public enum KeyInterpolation
 
     /// <summary>阶梯：取区间左关键帧值，直到下一关键帧。</summary>
     Constant,
+
+    /// <summary>贝塞尔 F-Curve（character-animation T2.2）：区间内三次贝塞尔，
+    /// 句柄取键上 InHandle/OutHandle（null = 自动直线 = Linear 等价）。
+    /// 仅供 FkKey/IkKey 使用——TransformKey/PropertyKey 不消费该值。</summary>
+    Bezier = 2,
+}
+
+/// <summary>
+/// 贝塞尔切线句柄（character-animation T2.2）：相对关键帧自身的偏移对。
+/// DeltaFrame 通常 OutHandle &gt; 0 / InHandle &lt; 0（帧轴左右两侧）；求值时
+/// 句柄帧分量钳制进区间（x 单调保证），值分量不钳（允许过冲缓动）。
+/// 两句柄均为 null 时曲线退化为直线（与 Linear 逐位一致）。
+/// </summary>
+public sealed class CurveHandle
+{
+    /// <summary>相对关键帧的帧偏移。</summary>
+    public float DeltaFrame { get; set; }
+
+    /// <summary>相对关键帧值的偏移。</summary>
+    public float DeltaValue { get; set; }
 }
 
 public sealed class TransformKey
@@ -149,6 +171,95 @@ public sealed class EventTrack : SequenceTrack
     public List<EventKey> Keys { get; set; } = new();
 }
 
+/// <summary>
+/// FK 关节轨（character-animation T2.2，契约 §4）：动画一个关节的局部
+/// 旋转/平移关键帧。Joint 引用规则（契约冻结）：配置了 RigProfile 的实体
+/// 走语义别名；未配置的实体只能用原始骨名。欧拉角单位度、平移米——
+/// 与 TransformKey 同契约；键插值支持 Linear/Constant/Bezier。
+/// </summary>
+public sealed class FkTrack : SequenceTrack
+{
+    /// <summary>骨架根实体 guid（关节姿态经该实体的 AnimationPlayer 应用）。</summary>
+    public Guid EntityGuid { get; set; }
+
+    /// <summary>关节引用：语义别名（RigProfile semanticJoints 键）或原始骨名。</summary>
+    public string Joint { get; set; } = "";
+
+    public List<FkKey> Keys { get; set; } = new();
+}
+
+public sealed class FkKey
+{
+    /// <summary>关键帧所在帧号（0 起，整数帧）。</summary>
+    public int Frame { get; set; }
+
+    /// <summary>关节局部旋转欧拉角 [x,y,z]，度。</summary>
+    public float[] RotationEuler { get; set; } = new float[3];
+
+    /// <summary>关节局部平移 [x,y,z]，米。仅 AnimateTranslation=true 时生效
+    /// （false = 平移保持 bind——旋转键的常规形态，避免把骨长清零；
+    /// 引擎 set_sequence_joint_pose 的 update_translation 语义同源）。</summary>
+    public float[] Translation { get; set; } = new float[3];
+
+    /// <summary>本键是否动画平移（默认 false = 只动画旋转）。</summary>
+    public bool AnimateTranslation { get; set; }
+
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public KeyInterpolation Interpolation { get; set; } = KeyInterpolation.Linear;
+
+    /// <summary>入切线句柄（仅 Bezier；null = 自动 (−span/3, 0) = 直线）。</summary>
+    public CurveHandle? InHandle { get; set; }
+
+    /// <summary>出切线句柄（仅 Bezier；null = 自动 (+span/3, 0) = 直线）。</summary>
+    public CurveHandle? OutHandle { get; set; }
+}
+
+/// <summary>
+/// IK 目标轨（character-animation T2.2，契约 §4）：动画一条 IK 链的目标
+/// 位置/朝向、极向量与混合权重。Chain 引用 = RigProfile ikChains[].name；
+/// 未配置 RigProfile 的实体无法消费该轨（求值端跳过）。播放端混合语义
+/// （契约冻结）：weight=0 该链完全回 FK；=1 完全 IK；中间逐关节
+/// Slerp/lerp。TargetRotationEuler 仅 LookAt/Aim 链消费（twoBone/fabrik/
+/// ccd 只用目标位置——引擎 S2 消费面 = pos/pole/weight）。
+/// </summary>
+public sealed class IkTrack : SequenceTrack
+{
+    /// <summary>骨架根实体 guid。</summary>
+    public Guid EntityGuid { get; set; }
+
+    /// <summary>IK 链名（RigProfile ikChains[].name）。</summary>
+    public string Chain { get; set; } = "";
+
+    public List<IkKey> Keys { get; set; } = new();
+}
+
+public sealed class IkKey
+{
+    /// <summary>关键帧所在帧号（0 起，整数帧）。</summary>
+    public int Frame { get; set; }
+
+    /// <summary>目标位置 [x,y,z]，米（世界系）。</summary>
+    public float[] TargetPosition { get; set; } = new float[3];
+
+    /// <summary>目标朝向欧拉角 [x,y,z]，度（仅 LookAt/Aim 链消费）。</summary>
+    public float[] TargetRotationEuler { get; set; } = new float[3];
+
+    /// <summary>极向量位置 [x,y,z]，米（世界系）。</summary>
+    public float[] PolePosition { get; set; } = new float[3] { 0f, 1f, 0f };
+
+    /// <summary>混合权重 0..1（求值端 clamp；0=全 FK、1=全 IK）。</summary>
+    public float Weight { get; set; } = 1f;
+
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public KeyInterpolation Interpolation { get; set; } = KeyInterpolation.Linear;
+
+    /// <summary>入切线句柄（仅 Bezier；null = 自动直线）。</summary>
+    public CurveHandle? InHandle { get; set; }
+
+    /// <summary>出切线句柄（仅 Bezier；null = 自动直线）。</summary>
+    public CurveHandle? OutHandle { get; set; }
+}
+
 public sealed class SequenceDocument
 {
     public const int CurrentVersion = 1;
@@ -179,6 +290,16 @@ public sealed class SequenceDocument
     public PropertyTrack? FindPropertyTrack(Guid entityGuid, string component, string property) =>
         Tracks.OfType<PropertyTrack>().FirstOrDefault(
             t => t.EntityGuid == entityGuid && t.Component == component && t.Property == property);
+
+    /// <summary>实体+关节的 FK 轨（character-animation T2.2；同关节多轨取首条）。</summary>
+    public FkTrack? FindFkTrack(Guid entityGuid, string joint) =>
+        Tracks.OfType<FkTrack>().FirstOrDefault(
+            t => t.EntityGuid == entityGuid && t.Joint == joint);
+
+    /// <summary>实体+链的 IK 轨（character-animation T2.2；同链多轨取首条）。</summary>
+    public IkTrack? FindIkTrack(Guid entityGuid, string chain) =>
+        Tracks.OfType<IkTrack>().FirstOrDefault(
+            t => t.EntityGuid == entityGuid && t.Chain == chain);
 
     // ------------------------------------------------------------------
     // 持久化（&lt;project&gt;/Sequences/*.pseq）
