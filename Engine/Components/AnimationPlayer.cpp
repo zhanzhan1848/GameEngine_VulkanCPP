@@ -37,6 +37,11 @@ namespace primal::animation_player
 				u32		active{ 1 };
 			};
 			std::vector<ik_goal>	ik_goals;
+			// Sequence 姿态直通（S2-T2.2b）：每关节一槽；mode=0 保持 bind，
+			// 1=只覆盖旋转（平移保持 bind），2=旋转+平移。rot 存欧拉度。
+			std::vector<f32>	seq_rot;	// joints*3（欧拉度）
+			std::vector<f32>	seq_trans;	// joints*3（米）
+			std::vector<u8>		seq_mask;	// joints（0=bind 1=rot 2=rot+trans）
 		};
 
 		std::mutex& state_mutex()
@@ -57,6 +62,75 @@ namespace primal::animation_player
 		{
 			auto it{ states().find(entity_id) };
 			return it != states().end() ? &it->second : nullptr;
+		}
+
+		// 关节全局 → 绑定实体局部 TRS 写回（evaluate_and_writeback 与
+		// evaluate_sequence_pose 共用；S2-T2.2b 从前者提取）。实体缺 Transform
+		// 组件位时跳过（transform 数组按实体索引存放，缺失时下标会越界）。
+		u32 writeback_joint_globals(state& s, u32 joint_count, const f32* globals)
+		{
+			u32 written{ 0 };
+			for (const auto& kv : s.joint_entities)
+			{
+				const u32 j{ kv.first };
+				if (j >= joint_count) continue;
+				if (!game_entity::has_component_bit(game_entity::entity_id{ (id::id_type)kv.second },
+					(u8)component_bit::Transform)) continue;
+				// 关节全局 → 实体世界 TRS（实体的 InheritParentTransform 链已与
+				// 骨架父链同构——机械臂模板的装配约定）
+				f32 const* g{ &globals[(size_t)j * 16] };
+				transform::component tc{ transform::transform_id{ (id::id_type)kv.second } };
+				if (!tc.is_valid()) continue;
+				// 世界 TRS 分解（列主序）：平移 [12..14]，旋转由矩阵提取，缩放取列长
+				math::v3 position{ g[12], g[13], g[14] };
+				const f32 sx{ std::sqrt(g[0]*g[0] + g[1]*g[1] + g[2]*g[2]) };
+				const f32 sy{ std::sqrt(g[4]*g[4] + g[5]*g[5] + g[6]*g[6]) };
+				const f32 sz{ std::sqrt(g[8]*g[8] + g[9]*g[9] + g[10]*g[10]) };
+				// 归一化旋转列（假设无非均匀剪切的骨架约定；保留缩放）
+				f32 r00{ g[0]/sx }, r10{ g[1]/sx }, r20{ g[2]/sx };
+				f32 r01{ g[4]/sy }, r11{ g[5]/sy }, r21{ g[6]/sy };
+				f32 r02{ g[8]/sz }, r12{ g[9]/sz }, r22{ g[10]/sz };
+				const f32 trace{ r00 + r11 + r22 };
+				f32 q[4];
+				if (trace > 0.f)
+				{
+					const f32 rr{ std::sqrt(trace + 1.f) * 2.f };
+					q[0] = (r21 - r12) / rr; q[1] = (r02 - r20) / rr;
+					q[2] = (r10 - r01) / rr; q[3] = 0.25f * rr;
+				}
+				else if (r00 > r11 && r00 > r22)
+				{
+					const f32 rr{ std::sqrt(1.f + r00 - r11 - r22) * 2.f };
+					q[0] = 0.25f * rr; q[1] = (r01 + r10) / rr;
+					q[2] = (r02 + r20) / rr; q[3] = (r21 - r12) / rr;
+				}
+				else if (r11 > r22)
+				{
+					const f32 rr{ std::sqrt(1.f + r11 - r00 - r22) * 2.f };
+					q[0] = (r01 + r10) / rr; q[1] = 0.25f * rr;
+					q[2] = (r12 + r21) / rr; q[3] = (r02 - r20) / rr;
+				}
+				else
+				{
+					const f32 rr{ std::sqrt(1.f + r22 - r00 - r11) * 2.f };
+					q[0] = (r02 + r20) / rr; q[1] = (r12 + r21) / rr;
+					q[2] = 0.25f * rr; q[3] = (r10 - r01) / rr;
+				}
+				const f32 qlen{ std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]) };
+				if (qlen > 1e-12f) { q[0]/=qlen; q[1]/=qlen; q[2]/=qlen; q[3]/=qlen; }
+
+				transform::component_cache cache{};
+				cache.id = tc.get_id();
+				cache.position = position;
+				cache.rotation = math::v4{ q[0], q[1], q[2], q[3] };
+				cache.scale = math::v3{ sx, sy, sz };
+				cache.flags = transform::component_flags::position
+					| transform::component_flags::rotation
+					| transform::component_flags::scale;
+				transform::update_local(cache);
+				++written;
+			}
+			return written;
 		}
 	} // anonymous namespace
 
@@ -199,73 +273,10 @@ namespace primal::animation_player
 
 		// 关节局部 TRS 提取：全局 = 父全局 · 局部（列主序），父全局可逆时
 		// 局部 = 父全局⁻¹ · 关节全局。Transform::update_local 写入实体局部。
-		u32 written{ 0 };
 		std::vector<f32> globals((size_t)joint_count * 16);
 		animation::evaluate_joint_globals(*skeleton, *clip, phase, globals.data());
 
-		for (const auto& kv : s->joint_entities)
-		{
-			const u32 j{ kv.first };
-			if (j >= joint_count) continue;
-			// 无 Transform 组件的实体不参与写回（组件位是事实源；transform
-			// 数组按实体索引存放，缺失时直接下标会越界）
-			if (!game_entity::has_component_bit(game_entity::entity_id{ (id::id_type)kv.second },
-				(u8)component_bit::Transform)) continue;
-			// 关节全局 → 实体世界 TRS（实体的 InheritParentTransform 链已与
-			// 骨架父链同构——机械臂模板的装配约定）
-			f32 const* g{ &globals[(size_t)j * 16] };
-			transform::component tc{ transform::transform_id{ (id::id_type)kv.second } };
-			if (!tc.is_valid()) continue;
-			// 世界 TRS 分解（列主序）：平移 [12..14]，旋转由矩阵提取，缩放取列长
-			math::v3 position{ g[12], g[13], g[14] };
-			const f32 sx{ std::sqrt(g[0]*g[0] + g[1]*g[1] + g[2]*g[2]) };
-			const f32 sy{ std::sqrt(g[4]*g[4] + g[5]*g[5] + g[6]*g[6]) };
-			const f32 sz{ std::sqrt(g[8]*g[8] + g[9]*g[9] + g[10]*g[10]) };
-			// 归一化旋转列（假设无非均匀剪切的骨架约定；保留缩放）
-			f32 r00{ g[0]/sx }, r10{ g[1]/sx }, r20{ g[2]/sx };
-			f32 r01{ g[4]/sy }, r11{ g[5]/sy }, r21{ g[6]/sy };
-			f32 r02{ g[8]/sz }, r12{ g[9]/sz }, r22{ g[10]/sz };
-			const f32 trace{ r00 + r11 + r22 };
-			f32 q[4];
-			if (trace > 0.f)
-			{
-				const f32 rr{ std::sqrt(trace + 1.f) * 2.f };
-				q[0] = (r21 - r12) / rr; q[1] = (r02 - r20) / rr;
-				q[2] = (r10 - r01) / rr; q[3] = 0.25f * rr;
-			}
-			else if (r00 > r11 && r00 > r22)
-			{
-				const f32 rr{ std::sqrt(1.f + r00 - r11 - r22) * 2.f };
-				q[0] = 0.25f * rr; q[1] = (r01 + r10) / rr;
-				q[2] = (r02 + r20) / rr; q[3] = (r21 - r12) / rr;
-			}
-			else if (r11 > r22)
-			{
-				const f32 rr{ std::sqrt(1.f + r11 - r00 - r22) * 2.f };
-				q[0] = (r01 + r10) / rr; q[1] = 0.25f * rr;
-				q[2] = (r12 + r21) / rr; q[3] = (r02 - r20) / rr;
-			}
-			else
-			{
-				const f32 rr{ std::sqrt(1.f + r22 - r00 - r11) * 2.f };
-				q[0] = (r02 + r20) / rr; q[1] = (r12 + r21) / rr;
-				q[2] = 0.25f * rr; q[3] = (r10 - r01) / rr;
-			}
-			const f32 qlen{ std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]) };
-			if (qlen > 1e-12f) { q[0]/=qlen; q[1]/=qlen; q[2]/=qlen; q[3]/=qlen; }
-
-			transform::component_cache cache{};
-			cache.id = tc.get_id();
-			cache.position = position;
-			cache.rotation = math::v4{ q[0], q[1], q[2], q[3] };
-			cache.scale = math::v3{ sx, sy, sz };
-			cache.flags = transform::component_flags::position
-				| transform::component_flags::rotation
-				| transform::component_flags::scale;
-			transform::update_local(cache);
-			++written;
-		}
-		return written;
+		return writeback_joint_globals(*s, joint_count, globals.data());
 	}
 
 	bool set_rig_profile(component c, u64 rig_id)
@@ -353,6 +364,119 @@ namespace primal::animation_player
 		animation::compute_skinning_from_locals(*skeleton, locals.data(), s->matrices.data());
 		s->joint_count = joint_count;
 		return joint_count;
+	}
+
+	// ---- Sequence 姿态直通（S2-T2.2b）--------------------------------
+
+	bool set_sequence_joint_pose(component c, u32 joint_index,
+		const f32 rotation_euler_deg[3], const f32 translation[3],
+		u32 update_translation)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		state* s{ find(static_cast<u64>(static_cast<id::id_type>(c.get_id()))) };
+		if (!s) return false;
+		const animation::skeleton_data* skeleton{ animation::get_skeleton((id::id_type)s->skeleton_id) };
+		if (!skeleton) return false;
+		const u32 joint_count{ (u32)skeleton->joints.size() };
+		if (joint_index >= joint_count) return false;
+		if (s->seq_rot.size() < (size_t)joint_count * 3)
+		{
+			s->seq_rot.assign((size_t)joint_count * 3, 0.f);
+			s->seq_trans.assign((size_t)joint_count * 3, 0.f);
+			s->seq_mask.assign(joint_count, 0);
+		}
+		for (u32 k{ 0 }; k < 3; ++k)
+		{
+			s->seq_rot[(size_t)joint_index * 3 + k] = rotation_euler_deg[k];
+			s->seq_trans[(size_t)joint_index * 3 + k] = translation[k];
+		}
+		s->seq_mask[joint_index] = update_translation ? 2 : 1;
+		return true;
+	}
+
+	void clear_sequence_poses(component c)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		state* s{ find(static_cast<u64>(static_cast<id::id_type>(c.get_id()))) };
+		if (!s) return;
+		s->seq_rot.clear();
+		s->seq_trans.clear();
+		s->seq_mask.clear();
+	}
+
+	u32 sequence_pose_count(component c)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		state* s{ find(static_cast<u64>(static_cast<id::id_type>(c.get_id()))) };
+		if (!s) return 0;
+		u32 count{ 0 };
+		for (u8 m : s->seq_mask) count += m ? 1u : 0u;
+		return count;
+	}
+
+	u32 evaluate_sequence_pose(component c, u32 writeback)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		state* s{ find(static_cast<u64>(static_cast<id::id_type>(c.get_id()))) };
+		if (!s) return 0;
+
+		const animation::skeleton_data* skeleton{ animation::get_skeleton((id::id_type)s->skeleton_id) };
+		if (!skeleton) return 0;
+		const u32 joint_count{ (u32)skeleton->joints.size() };
+		if (s->matrices.size() < (size_t)joint_count * 16) s->matrices.resize((size_t)joint_count * 16);
+		std::vector<f32> locals((size_t)joint_count * 10);
+
+		// 默认 = bind 姿态（未覆盖关节保持骨架绑定 TRS）
+		for (u32 j{ 0 }; j < joint_count; ++j)
+		{
+			const auto& joint{ skeleton->joints[j] };
+			for (u32 k{ 0 }; k < 3; ++k) locals[j * 10 + k] = joint.bind_translation[k];
+			for (u32 k{ 0 }; k < 4; ++k) locals[j * 10 + 3 + k] = joint.bind_rotation[k];
+			locals[j * 10 + 7] = locals[j * 10 + 8] = locals[j * 10 + 9] = 1.f;
+		}
+		// pose 槽覆盖（mode：1=只旋转——平移保持 bind；2=旋转+平移）
+		for (u32 j{ 0 }; j < joint_count && j < s->seq_mask.size(); ++j)
+		{
+			const u8 mode{ s->seq_mask[j] };
+			if (!mode) continue;
+			animation::quat_from_euler_deg(&s->seq_rot[(size_t)j * 3], &locals[j * 10 + 3]);
+			if (mode >= 2)
+				for (u32 k{ 0 }; k < 3; ++k) locals[j * 10 + k] = s->seq_trans[(size_t)j * 3 + k];
+		}
+
+		// IK 叠算（需 RigProfile；语义同 evaluate_with_ik）
+		const animation::rig_profile* rig{ s->rig_id ? animation::get_rig_profile((id::id_type)s->rig_id) : nullptr };
+		if (rig)
+		{
+			for (const auto& goal : s->ik_goals)
+			{
+				if (!goal.active || goal.weight <= 0.f) continue;
+				if (goal.chain_index >= rig->ik_chains.size()) continue;
+				animation::ik_chain chain{};
+				if (!animation::build_chain(*rig, goal.chain_index, chain)) continue;
+				animation::ik_solve_input in{};
+				in.skeleton = skeleton;
+				in.locals = locals.data();
+				in.chain = &chain;
+				memcpy(in.target, goal.target, sizeof(in.target));
+				memcpy(in.pole, goal.pole, sizeof(in.pole));
+				in.weight = goal.weight;
+				switch (chain.solver)
+				{
+				case 0: animation::solve_two_bone_ik(in); break;
+				case 1: animation::solve_fabrik_ik(in); break;
+				case 2: animation::solve_ccd_ik(in); break;
+				}
+			}
+		}
+
+		animation::compute_skinning_from_locals(*skeleton, locals.data(), s->matrices.data());
+		s->joint_count = joint_count;
+
+		if (!writeback) return joint_count;
+		std::vector<f32> globals((size_t)joint_count * 16);
+		animation::compute_globals_from_locals(*skeleton, locals.data(), globals.data());
+		return writeback_joint_globals(*s, joint_count, globals.data());
 	}
 
 	u32 tick(f32 step_seconds)

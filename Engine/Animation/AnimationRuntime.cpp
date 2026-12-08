@@ -423,6 +423,25 @@ namespace primal::animation
 		compute_globals_from_locals_impl(skeleton, locals, out_globals);
 	}
 
+	void quat_from_euler_deg(const f32 euler_deg[3], f32 out_xyzw[4])
+	{
+		// 引擎欧拉契约（同 EngineDLL/EntityAPI.cpp euler_to_quat：XM
+		// RollPitchYaw / clang 分支 qz⊗qy⊗qx）：q = qz(z) ⊗ qy(y) ⊗ qx(x)，
+		// 度→弧度在函数内换算。Sequence FK 轨（编辑器欧拉）与引擎局部四元数
+		// 之间的单一转换事实源——新调用方一律走这里，勿再各写一份。
+		constexpr f32 kDeg2Rad{ 3.14159265358979323846f / 180.f };
+		const f32 ex{ euler_deg[0] * kDeg2Rad * 0.5f };
+		const f32 ey{ euler_deg[1] * kDeg2Rad * 0.5f };
+		const f32 ez{ euler_deg[2] * kDeg2Rad * 0.5f };
+		const f32 cx{ std::cos(ex) }, sx{ std::sin(ex) };
+		const f32 cy{ std::cos(ey) }, sy{ std::sin(ey) };
+		const f32 cz{ std::cos(ez) }, sz{ std::sin(ez) };
+		out_xyzw[0] = cz*cy*sx - sz*sy*cx;
+		out_xyzw[1] = cz*sy*cx + sz*cy*sx;
+		out_xyzw[2] = sz*cy*cx - cz*sy*sx;
+		out_xyzw[3] = cz*cy*cx + sz*sy*sx;
+	}
+
 	f32 wrap_time(const clip_data& clip, f32 time)
 	{
 		if (time < 0.f || clip.duration <= 0.f) return 0.f;

@@ -66,6 +66,22 @@ namespace primal::animation_player
 	// 求值（FK → IK 叠算）并把蒙皮矩阵缓存；返回 joint_count。
 	u32 evaluate_with_ik(component c, f32 time);
 
+	// ---- Sequence 姿态直通（S2-T2.2b；编辑器 Sequence FK/IK 轨的应用端）----
+	// 直写单关节局部姿态（绕过 clip 采样；每关节一槽，未覆盖关节保持 bind）。
+	// rotation_euler_deg 为度（引擎欧拉契约，内部经 quat_from_euler_deg）。
+	// update_translation=0 时该槽只覆盖旋转（平移保持 bind——FK 轨道键的
+	// 常见形态，避免旋转键把骨长清零）；=1 时同时覆盖平移。重复设置即覆盖。
+	bool set_sequence_joint_pose(component c, u32 joint_index,
+		const f32 rotation_euler_deg[3], const f32 translation[3],
+		u32 update_translation);
+	void clear_sequence_poses(component c);
+	u32 sequence_pose_count(component c);
+	// 求值：pose 槽 → locals（未覆盖=bind）→ IK 叠算（需 RigProfile，语义同
+	// evaluate_with_ik）→ 蒙皮矩阵缓存；writeback=1 时按 evaluate_and_writeback
+	// 同款把关节全局写回绑定实体。返回 joint_count（无组件/无骨架返回 0）。
+	// 无 time 参数——Sequence 是关键帧直通，相位由编辑器逐帧下发。
+	u32 evaluate_sequence_pose(component c, u32 writeback);
+
 	// 全局：所有有刚体绑定的播放器做求值+写回（PipelineTick 每步一次）。
 	u32 evaluate_all_writebacks();
 

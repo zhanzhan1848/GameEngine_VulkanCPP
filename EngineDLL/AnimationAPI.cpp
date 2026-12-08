@@ -198,4 +198,55 @@ EDITOR_INTERFACE std::uint32_t GetEntityAnimationCachedMatrices(std::uint64_t en
 	return c.cached_matrices(out_matrices);
 }
 
+// ---- S2：刚体写回 + IK 叠算 + Sequence 姿态直通 ------------------------
+
+EDITOR_INTERFACE std::uint32_t BindEntityJointEntity(std::uint64_t entity_id,
+	std::uint32_t joint_index, std::uint64_t bound_entity_id)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::bind_joint_entity(c, joint_index, bound_entity_id) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t SetEntityRigProfile(std::uint64_t entity_id, std::uint64_t rig_id)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::set_rig_profile(c, rig_id) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t SetEntityIkTarget(std::uint64_t entity_id,
+	std::uint32_t chain_index, const float target[3], const float pole[3],
+	float weight, std::uint32_t active)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::set_ik_target(c, chain_index, target, pole, weight, active) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t EntityEvaluateAndWriteback(std::uint64_t entity_id, float time)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::evaluate_and_writeback(c, time);
+}
+
+EDITOR_INTERFACE std::uint32_t SetEntitySequenceJointPose(std::uint64_t entity_id,
+	std::uint32_t joint_index, const float rotation_euler_deg[3],
+	const float translation[3], std::uint32_t update_translation)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::set_sequence_joint_pose(c, joint_index,
+		rotation_euler_deg, translation, update_translation) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE void ClearEntitySequencePoses(std::uint64_t entity_id)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	primal::animation_player::clear_sequence_poses(c);
+}
+
+EDITOR_INTERFACE std::uint32_t EntityEvaluateSequencePose(std::uint64_t entity_id,
+	std::uint32_t writeback)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::evaluate_sequence_pose(c, writeback);
+}
+
 } // extern "C"

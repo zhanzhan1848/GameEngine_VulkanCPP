@@ -309,8 +309,13 @@ int main()
 		locals[2*10+0] = 1.f;
 		const std::vector<f32> fk{ locals };
 		solve_two_bone_ik(in);
-		CHECK(memcmp(fk.data(), locals.data(), locals.size()*sizeof(f32))==0,
-			"weight=0 leaves FK pose untouched");
+		// 语义门（≤1e-5）：weight=0 回 FK 姿态。不用 memcmp——求解器经
+		// 矩阵↔四元数重组 + slerp(t=0)，Mac -ffast-math 与 MSVC /fp 收缩在
+		// 末位 ulp 必然分叉（跨平台逐位是过紧的假门；同平台自洽比对仍逐位）。
+		f32 w0_diff{ 0.f };
+		for (size_t i{ 0 }; i < locals.size(); ++i)
+			w0_diff = std::max(w0_diff, std::fabs(fk[i] - locals[i]));
+		CHECK(w0_diff <= 1e-5f, "weight=0 leaves FK pose untouched");
 	}
 
 	// -----------------------------------------------------------------------
@@ -592,6 +597,107 @@ int main()
 		const f32 err_pos{ dist3(written_pos, mid_pos) };
 		CHECK(err_pos <= 1e-4f, "mid entity position within 1e-4 of oracle");
 		std::cout << "  diag: writeback mid err=" << err_pos << "\n";
+
+		root_entity.Remove<component::AnimationPlayer>();
+		game_entity::remove(root_entity.get_id());
+		game_entity::remove(mid_entity.get_id());
+		destroy_skeleton_resource(skel_id);
+		destroy_clip_resource(clip_id);
+	}
+
+	// -----------------------------------------------------------------------
+	// Sequence 姿态直通（S2-T2.2b）：set_sequence_joint_pose →
+	// evaluate_sequence_pose(writeback) → bind-pose 直通 + 欧拉契约对账
+	// -----------------------------------------------------------------------
+	{
+		// 欧拉→四元数契约：q((0,0,90°)) = (0, 0, sin45°, cos45°)——与引擎
+		// 边界（EntityAPI euler_to_quat 的 qz⊗qy⊗qx 约定）同序同值。
+		const f32 euler_z90[3]{ 0.f, 0.f, 90.f };
+		f32 q[4];
+		animation::quat_from_euler_deg(euler_z90, q);
+		CHECK(std::fabs(q[0]) < 1e-6 && std::fabs(q[1]) < 1e-6, "euler z90 quat xy=0");
+		CHECK(std::fabs(q[2] - 0.70710678f) < 1e-5 && std::fabs(q[3] - 0.70710678f) < 1e-5,
+			"euler z90 quat z/w = sin45/cos45");
+
+		const std::vector<u8> skel_blob{ build_skeleton_blob() };
+		const std::vector<u8> anim_blob{ build_animations_blob() };
+		parse_error err{};
+		const id::id_type skel_id{ register_skeleton_resource(skel_blob.data(), skel_blob.size(), err) };
+		const id::id_type clip_id{ register_clip_resource(anim_blob.data(), anim_blob.size(), nullptr, err) };
+
+		game_entity::entity_info root_info{};
+		transform::init_info root_tinfo{};
+		root_tinfo.rotation[3] = 1.f;
+		root_info.transform = &root_tinfo;
+		game_entity::entity root_entity{ game_entity::create(root_info) };
+		game_entity::entity_info mid_info{};
+		transform::init_info mid_tinfo{};
+		mid_tinfo.rotation[3] = 1.f;
+		mid_info.transform = &mid_tinfo;
+		game_entity::entity mid_entity{ game_entity::create(mid_info) };
+
+		animation_player::init_info info{};
+		info.skeleton_id = skel_id;
+		info.clip_id = clip_id;
+		info.clip_index = 0;
+		root_entity.Add<component::AnimationPlayer>(info);
+		animation_player::component ec{ animation_player::animation_player_component_id{ static_cast<id::id_type>(root_entity.get_id()) } };
+		CHECK(animation_player::bind_joint_entity(ec, 0, static_cast<u64>(static_cast<id::id_type>(root_entity.get_id()))), "seq bind j0");
+		CHECK(animation_player::bind_joint_entity(ec, 1, static_cast<u64>(static_cast<id::id_type>(mid_entity.get_id()))), "seq bind j1");
+
+		// ①pose 直写（rot-only：平移保持 bind）：j0 局部 Rz(90°) → 子级 tip
+		// 全局 = Rz(90)·T(1,0,0) = (0,1,0)。注意转动的是【父关节】——关节
+		// 自身的局部旋转只影响子级/内容，不动自己的原点（首版 oracle 曾错）。
+		// update_translation=0 是旋转键的常规形态——平移沿用 bind。
+		const f32 zero3[3]{};
+		CHECK(animation_player::set_sequence_joint_pose(ec, 0, euler_z90, zero3, 0), "set j0 pose (rot-only)");
+		CHECK(animation_player::sequence_pose_count(ec) == 1, "one pose slot set");
+		const u32 seq_joints{ animation_player::evaluate_sequence_pose(ec, 1) };
+		CHECK(seq_joints == 2, "sequence pose evaluated 2 joints");
+		{
+			math::v3 mpos{}, msc{};
+			math::v4 mrot{};
+			CHECK(transform::read_local_trs(transform::component{ transform::transform_id{ static_cast<id::id_type>(mid_entity.get_id()) } }, mpos, mrot, msc),
+				"seq mid TRS readable");
+			const f32 oracle[3]{ 0.f, 1.f, 0.f };
+			const f32 written_pos[3]{ mpos.x, mpos.y, mpos.z };
+			const f32 pos_err{ dist3(written_pos, oracle) };
+			CHECK(pos_err <= 1e-4f, "sequence pose mid entity at Rz(90)·T(1,0,0)");
+			std::cout << "  diag: sequence pose mid err=" << pos_err << "\n";
+		}
+
+		// ①b rot+trans 覆盖：j1 局部平移改 (2,0,0)，j0 保持 Rz(90°)（mode=2
+		// 仍在 j1 槽——覆盖其局部平移）→ tip 全局 = Rz(90)·T(2,0,0) = (0,2,0)
+		const f32 t200[3]{ 2.f, 0.f, 0.f };
+		CHECK(animation_player::set_sequence_joint_pose(ec, 1, euler_z90, t200, 1), "set j1 pose (rot+trans)");
+		CHECK(animation_player::evaluate_sequence_pose(ec, 1) == 2, "rot+trans evaluated");
+		{
+			math::v3 mpos{}, msc{};
+			math::v4 mrot{};
+			CHECK(transform::read_local_trs(transform::component{ transform::transform_id{ static_cast<id::id_type>(mid_entity.get_id()) } }, mpos, mrot, msc),
+				"rot+trans mid TRS readable");
+			const f32 oracle[3]{ 0.f, 2.f, 0.f };
+			const f32 written_pos[3]{ mpos.x, mpos.y, mpos.z };
+			const f32 pos_err{ dist3(written_pos, oracle) };
+			CHECK(pos_err <= 1e-4f, "rot+trans mid entity at Rz(90)·T(2,0,0)");
+			std::cout << "  diag: rot+trans mid err=" << pos_err << "\n";
+		}
+
+		// ②清空回 bind：tip 全局 = T(1,0,0)
+		animation_player::clear_sequence_poses(ec);
+		CHECK(animation_player::sequence_pose_count(ec) == 0, "poses cleared");
+		CHECK(animation_player::evaluate_sequence_pose(ec, 1) == 2, "bind passthrough evaluated");
+		{
+			math::v3 mpos{}, msc{};
+			math::v4 mrot{};
+			CHECK(transform::read_local_trs(transform::component{ transform::transform_id{ static_cast<id::id_type>(mid_entity.get_id()) } }, mpos, mrot, msc),
+				"bind mid TRS readable");
+			const f32 oracle[3]{ 1.f, 0.f, 0.f };
+			const f32 written_pos[3]{ mpos.x, mpos.y, mpos.z };
+			const f32 pos_err{ dist3(written_pos, oracle) };
+			CHECK(pos_err <= 1e-4f, "bind passthrough mid entity at T(1,0,0)");
+			std::cout << "  diag: bind passthrough mid err=" << pos_err << "\n";
+		}
 
 		root_entity.Remove<component::AnimationPlayer>();
 		game_entity::remove(root_entity.get_id());

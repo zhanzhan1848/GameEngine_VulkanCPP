@@ -40,6 +40,10 @@ namespace primal::animation
 	void compute_globals_from_locals(const skeleton_data& skeleton,
 		const f32* locals, f32* out_globals);
 
+	// 欧拉角（度，XYZ 序，外旋）→ 四元数（x,y,z,w）。Sequence FK 轨（编辑器
+	// 欧拉契约）与引擎局部四元数之间的单一转换事实源——IK 内部与调用方共用。
+	void quat_from_euler_deg(const f32 euler_deg[3], f32 out_xyzw[4]);
+
 
 	// CPU 蒙皮参考（与 Compute Skinning 逐字节对账的基准实现）。
 	//   positions: vertex_count*3 f32；skin: 顶点序蒙皮表；

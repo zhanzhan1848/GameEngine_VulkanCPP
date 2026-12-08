@@ -54,4 +54,32 @@ EDITOR_INTERFACE std::uint32_t EvaluateEntityAnimation(std::uint64_t entity_id,
 EDITOR_INTERFACE std::uint32_t GetEntityAnimationCachedMatrices(std::uint64_t entity_id,
 	const float** out_matrices);
 
+// ---- S2（character-animation T2.1/T2.2）：刚体写回 + IK 叠算 + Sequence
+// 姿态直通（只增不改；语义同 Engine/Components/AnimationPlayer.h 注释）----
+
+// 绑定关节 → 实体（刚体层级写回；机械臂模板每关节一实体）。返回 1=成功。
+EDITOR_INTERFACE std::uint32_t BindEntityJointEntity(std::uint64_t entity_id,
+	std::uint32_t joint_index, std::uint64_t bound_entity_id);
+// 挂 RigProfile（.prig.json 注册 id；0=卸下）。返回 1=成功。
+EDITOR_INTERFACE std::uint32_t SetEntityRigProfile(std::uint64_t entity_id, std::uint64_t rig_id);
+// 设置链 IK 目标（世界系）+ 极向量 + 权重 0..1；active=0 该链回 FK。
+EDITOR_INTERFACE std::uint32_t SetEntityIkTarget(std::uint64_t entity_id,
+	std::uint32_t chain_index, const float target[3], const float pole[3],
+	float weight, std::uint32_t active);
+// FK 采样 + IK 叠算 + 刚体写回。返回写回的关节数（0=无组件/资源缺失）。
+EDITOR_INTERFACE std::uint32_t EntityEvaluateAndWriteback(std::uint64_t entity_id, float time);
+
+// Sequence FK 轨姿态直写（rotation_euler_deg 度 / translation 米；
+// update_translation=0 只覆盖旋转——平移保持 bind，避免旋转键清零骨长）。
+// 返回 1=成功。
+EDITOR_INTERFACE std::uint32_t SetEntitySequenceJointPose(std::uint64_t entity_id,
+	std::uint32_t joint_index, const float rotation_euler_deg[3],
+	const float translation[3], std::uint32_t update_translation);
+// 清空全部 sequence 姿态槽（回 bind）。
+EDITOR_INTERFACE void ClearEntitySequencePoses(std::uint64_t entity_id);
+// sequence 姿态求值（→ IK 叠算 → 蒙皮缓存；writeback=1 时写回绑定实体）。
+// 返回 joint_count。
+EDITOR_INTERFACE std::uint32_t EntityEvaluateSequencePose(std::uint64_t entity_id,
+	std::uint32_t writeback);
+
 } // extern "C"
