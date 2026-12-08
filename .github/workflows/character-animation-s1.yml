@@ -103,7 +103,21 @@ jobs:
 
       - name: Configure（ContentTools + FBX）
         shell: powershell
-        run: cmake -S . -B build-skel -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=ON -DENABLE_VULKAN=OFF
+        shell: powershell
+        run: |
+          $extra = @()
+          Write-Output "[configure] SDK_MODULES='($env:PRIMAL_CI_SDK_MODULES)'"
+          if ($env:PRIMAL_CI_SDK_MODULES) {
+            $sdkMod = $env:PRIMAL_CI_SDK_MODULES -replace '\\', '/'
+            $extra += "-DCMAKE_MODULE_PATH=$sdkMod"
+          }
+          Write-Output "[configure] extra args: $extra"
+          $cmakeArgs = @('-S', '.', '-B', 'build-skel',
+                         '-G', 'Visual Studio 17 2022', '-A', 'x64',
+                         '-DCMAKE_BUILD_TYPE=Release', '-DENABLE_VULKAN=OFF',
+                         '-DBUILD_CONTENT_TOOLS=ON') + $extra
+          & cmake @cmakeArgs 2>&1 | Tee-Object -FilePath cmake-configure-skel.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build skeletal importer tests
         shell: powershell
         run: cmake --build build-skel --target TestGltfSkeletalImporter TestFbxSkeletalImporter --config Release
