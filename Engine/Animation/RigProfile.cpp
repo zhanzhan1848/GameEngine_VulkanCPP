@@ -1,5 +1,10 @@
 #include "RigProfile.h"
+
+// JSON 解析依赖 ParticleFX 的 pfx::json；WASM 构建（DISABLE_PARTICLE_FX=1）
+// 下该头整体清空——RigProfile 在该配置降级为结构化拒绝（契约语义不变）。
+#ifndef DISABLE_PARTICLE_FX
 #include "../ParticleFX/core/PfxJson.h"
+#endif
 
 #include <cmath>
 #include <cstring>
@@ -11,8 +16,6 @@ namespace primal::animation
 {
 	namespace
 	{
-		constexpr u32 kMaxJoints{ 65535 };
-
 		void set_err(rig_parse_error& e, u32 code, const char* msg)
 		{
 			e.code = code;
@@ -22,6 +25,9 @@ namespace primal::animation
 				e.message[sizeof(e.message) - 1] = '\0';
 			}
 		}
+
+#ifndef DISABLE_PARTICLE_FX
+		constexpr u32 kMaxJoints{ 65535 };
 
 		void norm3(f32 v[3])
 		{
@@ -88,6 +94,7 @@ namespace primal::animation
 			memcpy(dst, src.c_str(), len);
 			dst[len] = '\0';
 		}
+#endif // DISABLE_PARTICLE_FX
 	} // anonymous namespace
 
 	bool parse_rig_profile(const char* json_text, u64 size, const skeleton_data& skeleton,
@@ -98,6 +105,7 @@ namespace primal::animation
 			set_err(error, rig_error_parse, "empty rig profile");
 			return false;
 		}
+#ifndef DISABLE_PARTICLE_FX
 		const pfx::json::parse_result parsed{ pfx::json::parse(json_text, (size_t)size) };
 		if (!parsed.ok || !parsed.root)
 		{
@@ -268,6 +276,12 @@ namespace primal::animation
 		out = std::move(profile);
 		error = rig_parse_error{};
 		return true;
+#else
+		(void)skeleton;
+		(void)out;
+		set_err(error, rig_error_parse, "rig JSON support unavailable (DISABLE_PARTICLE_FX)");
+		return false;
+#endif // DISABLE_PARTICLE_FX
 	}
 
 	bool build_chain(const rig_profile& profile, u32 chain_index, ik_chain& out)

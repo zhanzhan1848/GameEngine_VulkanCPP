@@ -207,6 +207,10 @@ namespace primal::animation_player
 		{
 			const u32 j{ kv.first };
 			if (j >= joint_count) continue;
+			// 无 Transform 组件的实体不参与写回（组件位是事实源；transform
+			// 数组按实体索引存放，缺失时直接下标会越界）
+			if (!game_entity::has_component_bit(game_entity::entity_id{ (id::id_type)kv.second },
+				(u8)component_bit::Transform)) continue;
 			// 关节全局 → 实体世界 TRS（实体的 InheritParentTransform 链已与
 			// 骨架父链同构——机械臂模板的装配约定）
 			f32 const* g{ &globals[(size_t)j * 16] };

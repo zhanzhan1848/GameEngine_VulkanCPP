@@ -13,6 +13,7 @@
 #include "Components/AnimationPlayer.h"
 #include "EngineAPI/GameEntity_impl.h"
 #include "Animation/AnimationRuntime.h"
+#include "SkeletalTestBlobs.h"
 
 #include <cmath>
 #include <cstring>
@@ -34,6 +35,14 @@ namespace
 	} while (0)
 
 	constexpr u32 kJointCount{ 2 };		// twoBone 夹具：root + tip
+
+	// 刚体写回用例的 blob 夹具与 TestAnimationRuntime 同源（SkeletalTestBlobs.h）
+	using skeletal_test::build_skeleton_blob;
+	using skeletal_test::build_animations_blob;
+
+	// MSVC C4576：C99 复合字面量 (f32[3]){...} 在 C++ 模式非法，一律用具名常量
+	constexpr f32 kUpY[3]{ 0.f, 1.f, 0.f };
+	constexpr f32 kOrigin[3]{};
 
 	// 夹具：root 原点 identity、链骨各局部 T(1,0,0)（骨长 1；三关节链 root/
 	// mid/tip 沿 +x 伸直）。count 必须覆盖链的每个关节——未初始化的零四元数
@@ -139,6 +148,7 @@ namespace
 int main()
 {
 	using namespace primal::animation;
+	using namespace primal;	// 写回用例的 id::/game_entity::/transform:: 全限定段名
 	const skeleton_data sk{ build_skeleton() };
 	std::vector<f32> locals(3 * 10);	// 三关节（twoBone 链 root/mid/tip）
 	std::vector<f32> locals_backup{ locals };
@@ -212,7 +222,7 @@ int main()
 		in.chain = &chain;
 		const f32 target[3]{ 0.3f, 0.6f, 0.f };
 		memcpy(in.target, target, sizeof(in.target));
-		memcpy(in.pole, (f32[3]){0.f,1.f,0.f}, sizeof(in.pole));
+		memcpy(in.pole, kUpY, sizeof(in.pole));
 		in.weight = 1.f;
 
 		build_locals(locals.data());
@@ -243,7 +253,7 @@ int main()
 		in.skeleton = &sk3; in.locals = locals.data(); in.chain = &chain;
 		const f32 target[3]{ 3.f, 0.f, 0.f };
 		memcpy(in.target, target, sizeof(in.target));
-		memcpy(in.pole, (f32[3]){0.f,1.f,0.f}, sizeof(in.pole));
+		memcpy(in.pole, kUpY, sizeof(in.pole));
 		in.weight = 1.f;
 		build_locals(locals.data());
 
@@ -252,7 +262,7 @@ int main()
 		CHECK(all_finite(locals.data(), (u32)locals.size()), "no NaN on over-reach");
 		f32 e[3];
 		effector_position(sk3, locals.data(), e);
-		const f32 reach_err{ std::fabs(dist3(e, (f32[3]){0,0,0}) - 2.f) };
+		const f32 reach_err{ std::fabs(dist3(e, kOrigin) - 2.f) };
 		CHECK(reach_err <= 1e-3f, "chain fully extended (|end| == total length)");
 	}
 
@@ -270,7 +280,7 @@ int main()
 		in.skeleton = &sk3; in.locals = locals.data(); in.chain = &chain;
 		const f32 target[3]{ 0.f, 0.f, 0.f };
 		memcpy(in.target, target, sizeof(in.target));
-		memcpy(in.pole, (f32[3]){0.f,1.f,0.f}, sizeof(in.pole));
+		memcpy(in.pole, kUpY, sizeof(in.pole));
 		in.weight = 1.f;
 		build_locals(locals.data());
 
@@ -293,7 +303,7 @@ int main()
 		in.skeleton = &sk3; in.locals = locals.data(); in.chain = &chain;
 		const f32 target[3]{ 0.5f, 0.5f, 0.f };
 		memcpy(in.target, target, sizeof(in.target));
-		memcpy(in.pole, (f32[3]){0.f,1.f,0.f}, sizeof(in.pole));
+		memcpy(in.pole, kUpY, sizeof(in.pole));
 		in.weight = 0.f;
 		build_locals(locals.data());
 		locals[2*10+0] = 1.f;
@@ -341,7 +351,7 @@ int main()
 		in.skeleton = &sk3; in.locals = l3.data(); in.chain = &chain;
 		const f32 target[3]{ 1.2f, 0.8f, 0.f };
 		memcpy(in.target, target, sizeof(in.target));
-		memcpy(in.pole, (f32[3]){0.f,1.f,0.f}, sizeof(in.pole));
+		memcpy(in.pole, kUpY, sizeof(in.pole));
 		in.weight = 1.f;
 
 		const ik_state st{ solve_ccd_ik(in) };
@@ -380,7 +390,7 @@ int main()
 		in.skeleton = &sk; in.locals = locals.data(); in.chain = &chain;
 		const f32 target[3]{ 0.f, 1.5f, 0.f };
 		memcpy(in.target, target, sizeof(in.target));
-		memcpy(in.pole, (f32[3]){0.f,1.f,0.f}, sizeof(in.pole));
+		memcpy(in.pole, kUpY, sizeof(in.pole));
 		in.weight = 1.f;
 		build_locals(locals.data());
 
@@ -398,7 +408,7 @@ int main()
 			x[1]+=qw*t[1]+(qz*t[0]-qx*t[2]);
 			x[2]+=qw*t[2]+(qx*t[1]-qy*t[0]);
 		}
-		const f32 aim_err{ std::acos(std::clamp(dot3(x, (f32[3]){0.f,1.f,0.f}), -1.f, 1.f)) };
+		const f32 aim_err{ std::acos(std::clamp(dot3(x, kUpY), -1.f, 1.f)) };
 		CHECK(aim_err <= 0.01f, "lookAt aim within 0.01 rad");
 		std::cout << "  diag: lookAt aim_err=" << aim_err << "\n";
 	}
@@ -423,7 +433,7 @@ int main()
 		in.skeleton = &sk3; in.locals = l3.data(); in.chain = &chain;
 		const f32 target[3]{ 1.2f, 0.8f, 0.f };
 		memcpy(in.target, target, sizeof(in.target));
-		memcpy(in.pole, (f32[3]){0.f,1.f,0.f}, sizeof(in.pole));
+		memcpy(in.pole, kUpY, sizeof(in.pole));
 		in.weight = 1.f;
 
 		const ik_state st{ solve_fabrik_ik(in) };
@@ -544,28 +554,31 @@ int main()
 		const id::id_type clip_id{ register_clip_resource(anim_blob.data(), anim_blob.size(), nullptr, err) };
 
 		game_entity::entity_info root_info{};
+		transform::init_info root_tinfo{};
+		root_tinfo.rotation[3] = 1.f;	// identity 四元数（w=1）
+		root_info.transform = &root_tinfo;
 		game_entity::entity root_entity{ game_entity::create(root_info) };
 		game_entity::entity_info mid_info{};
+		transform::init_info mid_tinfo{};
+		mid_tinfo.rotation[3] = 1.f;
+		mid_info.transform = &mid_tinfo;
 		game_entity::entity mid_entity{ game_entity::create(mid_info) };
-		// 父子链：mid 挂 root 下（InheritParentTransform 约定）
-		CHECK(mid_entity.set_parent(root_entity.get_id(), false), "parent set");
+		CHECK(root_entity.is_valid() && mid_entity.is_valid(), "writeback entities created");
 
 		animation_player::init_info info{};
 		info.skeleton_id = skel_id;
 		info.clip_id = clip_id;
 		info.clip_index = 0;
-		animation_player::component ac{ animation_player::animation_player_component_id{ static_cast<id::id_type>(root_entity.get_id()) } };
-		// 直接 state 接口挂组件（照 contracts 用例的 Add 模式）
 		root_entity.Add<component::AnimationPlayer>(info);
 		animation_player::component ec{ animation_player::animation_player_component_id{ static_cast<id::id_type>(root_entity.get_id()) } };
-		CHECK(ec.bind_joint_entity(0, static_cast<u64>(static_cast<id::id_type>(root_entity.get_id()))), "bind j0→root entity");
-		CHECK(ec.bind_joint_entity(1, static_cast<u64>(static_cast<id::id_type>(mid_entity.get_id()))), "bind j1→mid entity");
+		CHECK(animation_player::bind_joint_entity(ec, 0, static_cast<u64>(static_cast<id::id_type>(root_entity.get_id()))), "bind j0→root entity");
+		CHECK(animation_player::bind_joint_entity(ec, 1, static_cast<u64>(static_cast<id::id_type>(mid_entity.get_id()))), "bind j1→mid entity");
 
-		const u32 written{ animation_player::evaluate_and_writeback(ec, 0.5f, 32) };
+		const u32 written{ animation_player::evaluate_and_writeback(ec, 0.5f) };
 		CHECK(written == 2, "writeback wrote 2 joints");
 
 		// oracle：j1（tip）全局位置 @ t=0.5（a=45°）：j1 = Rz(45°)·T(1,0,0) 的平移
-		const double a{ 45.0 * kPi / 180.0 };
+		const double a{ 45.0 * skeletal_test::kPi / 180.0 };
 		// j1 全局 = Rz(45) · T(1,0,0) → 平移 = Rz(45)·(1,0,0) = (cos45, sin45, 0)
 		f32 mid_pos[3]{ static_cast<f32>(std::cos(a)), static_cast<f32>(std::sin(a)), 0.f };
 		math::v3 mpos{};
@@ -573,11 +586,12 @@ int main()
 		math::v3 msc{};
 		CHECK(transform::read_local_trs(transform::component{ transform::transform_id{ static_cast<id::id_type>(mid_entity.get_id()) } }, mpos, mrot, msc),
 			"mid entity local TRS readable");
-		// mid 实体的【局部】= 关节全局（无父偏移假设下由 update_local 写入）——
-		// 这里直接比较世界位置：read_local_trs 给局部；父(root)为 identity 时局部==世界
-		const f32 err{ dist3(&mpos.x, mid_pos) };
-		CHECK(err <= 1e-4f, "mid entity position within 1e-4 of oracle");
-		std::cout << "  diag: writeback mid err=" << err << "\n";
+		// mid 实体的【局部】= 关节全局（无父实体时 update_local 写入的即世界 TRS）
+		// Apple simd math::v3 禁止取址（&v.x），先拷出分量
+		const f32 written_pos[3]{ mpos.x, mpos.y, mpos.z };
+		const f32 err_pos{ dist3(written_pos, mid_pos) };
+		CHECK(err_pos <= 1e-4f, "mid entity position within 1e-4 of oracle");
+		std::cout << "  diag: writeback mid err=" << err_pos << "\n";
 
 		root_entity.Remove<component::AnimationPlayer>();
 		game_entity::remove(root_entity.get_id());
