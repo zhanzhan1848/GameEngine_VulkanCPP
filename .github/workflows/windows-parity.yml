@@ -525,7 +525,8 @@ jobs:
             if ($anyFail -eq 0) { $anyFail = $p0.ExitCode }
           } else {
             Copy-Item -LiteralPath $pOut -Destination "$out/player.json" -Force
-            Write-Output '::notice::gi_d3d12 player_graph_lights PASS'
+            $pj = Get-Content -LiteralPath "$out/player.json" -Raw | ConvertFrom-Json
+            Write-Output "::notice::gi_d3d12 player_graph_lights PASS mixed=$($pj.mixed.snapshot_sha256) empty=$($pj.empty.snapshot_sha256)"
           }
 
           # 3. D3D12 1080p two-room bounce & door response (using downloaded room inputs)
