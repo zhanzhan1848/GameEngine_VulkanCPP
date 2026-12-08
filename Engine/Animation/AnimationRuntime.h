@@ -24,6 +24,23 @@ namespace primal::animation
 	// 循环相位换算：t<0 → 0；t>duration → fmod（duration<=0 时恒 0）。
 	f32 wrap_time(const clip_data& clip, f32 time);
 
+	// 关节【全局】矩阵导出（列主序 f32[16]*joints；不含 inverseBind——刚体
+	// 层级写回直接用世界 TRS，与蒙皮路径区分）。同一纯函数契约。
+	void evaluate_joint_globals(const skeleton_data& skeleton, const clip_data& clip,
+		f32 time, f32* out_globals /*joints*16*/);
+
+	// ---- IK 叠算两段式（S2 契约 §2 求解顺序：FK 采样 → IK 叠算 → 输出）----
+	// ①FK 采样：局部 TRS 写出 out_locals（n*10，IK 求解器的入参格式）
+	void evaluate_fk_locals(const skeleton_data& skeleton, const clip_data& clip,
+		f32 time, f32* out_locals);
+	// ②局部 → 蒙皮矩阵（IK 求解器改写 locals 后调用）
+	void compute_skinning_from_locals(const skeleton_data& skeleton,
+		const f32* locals, f32* out_skinning /*joints*16*/);
+	// 局部 TRS → 关节全局（写回路径用；out_globals n*16 列主序）
+	void compute_globals_from_locals(const skeleton_data& skeleton,
+		const f32* locals, f32* out_globals);
+
+
 	// CPU 蒙皮参考（与 Compute Skinning 逐字节对账的基准实现）。
 	//   positions: vertex_count*3 f32；skin: 顶点序蒙皮表；
 	//   matrices: joint_count*16 列主序蒙皮矩阵；

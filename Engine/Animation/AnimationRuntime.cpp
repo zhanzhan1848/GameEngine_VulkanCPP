@@ -277,8 +277,10 @@ namespace primal::animation
 		return skeleton.vertex_count == mesh_vertex_count;
 	}
 
-	void evaluate_skinning_matrices(const skeleton_data& skeleton, const clip_data& clip,
-		f32 time, f32* out_matrices)
+	// 共享内核：FK 采样 → 局部 TRS → 全局（列主序）。globals 允许为 null
+	//（只要蒙皮矩阵）；out_globals（关节全局）同样可选。
+	void evaluate_pose_internal(const skeleton_data& skeleton, const clip_data& clip,
+		f32 time, f32* out_globals, f32* out_skinning)
 	{
 		const u32 count{ (u32)skeleton.joints.size() };
 		if (count == 0) return;
@@ -322,12 +324,103 @@ namespace primal::animation
 			}
 		}
 
-		// 蒙皮矩阵 = inverseBind · 全局
+		if (out_globals)
+		{
+			memcpy(out_globals, globals.data(), sizeof(f32) * (size_t)count * 16);
+		}
+		if (out_skinning)
+		{
+			// 蒙皮矩阵 = inverseBind · 全局
+			for (u32 j{ 0 }; j < count; ++j)
+			{
+				mat_mul(skeleton.joints[j].inverse_bind, &globals[(size_t)j * 16],
+					&out_skinning[(size_t)j * 16]);
+			}
+		}
+	}
+
+	void compute_globals_from_locals_impl(const skeleton_data& skeleton,
+		const f32* locals, f32* globals)
+	{
+		const u32 count{ (u32)skeleton.joints.size() };
+		for (u32 j{ 0 }; j < count; ++j) globals[j * 16 + 15] = 0.f;
+		bool more{ true };
+		while (more)
+		{
+			more = false;
+			for (u32 j{ 0 }; j < count; ++j)
+			{
+				if (globals[j * 16 + 15] != 0.f) continue;
+				const skeleton_joint& joint{ skeleton.joints[j] };
+				const bool parent_ready{ joint.parent == invalid_joint || globals[joint.parent * 16 + 15] != 0.f };
+				if (!parent_ready) { more = true; continue; }
+				f32 m[16];
+				mat_from_trs(&locals[j * 10], &locals[j * 10 + 3], &locals[j * 10 + 7], m);
+				if (joint.parent != invalid_joint)
+					mat_mul(&globals[joint.parent * 16], m, &globals[j * 16]);
+				else
+					memcpy(&globals[j * 16], m, sizeof(m));
+				globals[j * 16 + 15] = 1.f;
+			}
+		}
+	}
+
+
+	void evaluate_skinning_matrices(const skeleton_data& skeleton, const clip_data& clip,
+		f32 time, f32* out_matrices)
+	{
+		if (skeleton.joints.empty()) return;
+		evaluate_pose_internal(skeleton, clip, time, nullptr, out_matrices);
+	}
+
+	void evaluate_joint_globals(const skeleton_data& skeleton, const clip_data& clip,
+		f32 time, f32* out_globals)
+	{
+		if (skeleton.joints.empty() || !out_globals) return;
+		evaluate_pose_internal(skeleton, clip, time, out_globals, nullptr);
+	}
+
+	void evaluate_fk_locals(const skeleton_data& skeleton, const clip_data& clip,
+		f32 time, f32* out_locals)
+	{
+		if (skeleton.joints.empty() || !out_locals) return;
+		const u32 count{ (u32)skeleton.joints.size() };
+		// 局部 TRS：bind 灌底 + 轨道采样（与 evaluate_pose_internal 相同逻辑）
+		for (u32 j{ 0 }; j < count; ++j)
+		{
+			const skeleton_joint& joint{ skeleton.joints[j] };
+			memcpy(&out_locals[j * 10 + 0], joint.bind_translation, sizeof(f32) * 3);
+			memcpy(&out_locals[j * 10 + 3], joint.bind_rotation, sizeof(f32) * 4);
+			memcpy(&out_locals[j * 10 + 7], joint.bind_scale, sizeof(f32) * 3);
+		}
+		for (const anim_track& track : clip.tracks)
+		{
+			if (track.joint >= count) continue;
+			f32* dst{ &out_locals[(size_t)track.joint * 10 + (track.target == 0 ? 0 : track.target == 1 ? 3 : 7)] };
+			sample_track(track, time, dst);
+		}
+	}
+
+	void compute_skinning_from_locals(const skeleton_data& skeleton,
+		const f32* locals, f32* out_skinning)
+	{
+		const u32 count{ (u32)skeleton.joints.size() };
+		if (count == 0 || !out_skinning) return;
+		std::vector<f32> globals((size_t)count * 16);
+		compute_globals_from_locals_impl(skeleton, locals, globals.data());
 		for (u32 j{ 0 }; j < count; ++j)
 		{
 			mat_mul(skeleton.joints[j].inverse_bind, &globals[(size_t)j * 16],
-				&out_matrices[(size_t)j * 16]);
+				&out_skinning[(size_t)j * 16]);
 		}
+	}
+
+	void compute_globals_from_locals(const skeleton_data& skeleton,
+		const f32* locals, f32* out_globals)
+	{
+		const u32 count{ (u32)skeleton.joints.size() };
+		if (count == 0 || !out_globals) return;
+		compute_globals_from_locals_impl(skeleton, locals, out_globals);
 	}
 
 	f32 wrap_time(const clip_data& clip, f32 time)

@@ -247,6 +247,10 @@ EDITOR_INTERFACE void PipelineTick(f32 dt_seconds)
     // 消费端按需做——蒙皮矩阵写 GPU 或 headless trace）。编辑器预览 / Player
     // / --headless 共用这一个入口，跨帧率同逻辑步可复现。
     primal::animation_player::tick(dt_seconds);
+    // character-animation S2：有刚体绑定的播放器做 FK→IK 求值并把关节世界
+    // TRS 写回绑定实体（InheritParentTransform 链；物理 step 之前——运动学
+    // 刚体读到解算后位姿，与 S1 门厅父子回写同构）。
+    primal::animation_player::evaluate_all_writebacks();
     simulation::step(dt_seconds);
     pfx::tick(dt_seconds, emitter_owner_position);
     // P2:逐粒子刚体绑定——drain 事件一次、路由、物理 transform 回写

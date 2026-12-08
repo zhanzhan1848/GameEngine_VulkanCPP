@@ -44,6 +44,31 @@ namespace primal::animation_player
 	// 返回活动组件数。宿主（Player PipelineTick / 编辑器预览）每步调用一次。
 	u32 tick(f32 step_seconds);
 
+	// ---- 刚体层级写回（S2-T2.1；机械臂模板：每关节一个实体，父子链）----
+	// 绑定关节 → 实体（entity_id 为 game_entity id）。写回 = 把求值后的关节
+	// 局部 TRS（父空间）经 Transform::update_local 写入绑定实体的局部变换
+	// （InheritParentTransform 世界累乘沿用引擎既有路径；物理 step 之前）。
+	bool bind_joint_entity(component c, u32 joint_index, u64 entity_id);
+	u32 joint_entity_count(component c);
+
+	// 求值并把关节局部 TRS 写回绑定的实体 Transform（有绑定的关节才写）。
+	// time 为调用方给的相位；返回写回的关节数。
+	u32 evaluate_and_writeback(component c, f32 time);
+
+	// ---- IK 叠算（S2-T2.1）----
+	// 挂 RigProfile（.prig.json 资源 id，RigProfile 解析注册）。
+	bool set_rig_profile(component c, u64 rig_id);
+	// 设置链的 IK 目标（世界系）+ 极向量 + 权重；active=0 时该链回 FK。
+	bool set_ik_target(component c, u32 chain_index, const f32 target[3],
+		const f32 pole[3], f32 weight, u32 active);
+	u32 ik_target_count(component c);
+
+	// 求值（FK → IK 叠算）并把蒙皮矩阵缓存；返回 joint_count。
+	u32 evaluate_with_ik(component c, f32 time);
+
+	// 全局：所有有刚体绑定的播放器做求值+写回（PipelineTick 每步一次）。
+	u32 evaluate_all_writebacks();
+
 	// 蒙皮矩阵缓存（最近一次 tick/evaluate 的结果；GPU Compute Skinning 上传源）。
 	// 返回矩阵 f32 数量（joints*16），无组件返回 0。
 	u32 cached_matrices(component c, const f32** out_matrices);

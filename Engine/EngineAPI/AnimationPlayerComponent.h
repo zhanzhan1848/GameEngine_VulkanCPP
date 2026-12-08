@@ -22,6 +22,13 @@ public:
     // 蒙皮矩阵缓存（joints*16 列主序；tick/evaluate 后有效）。
     u32 cached_matrices(const f32** out_matrices) const;
 
+    // ---- IK 叠算（S2-T2.1）----
+    bool set_rig_profile(u64 rig_id);
+    bool set_ik_target(u32 chain_index, const f32 target[3], const f32 pole[3],
+        f32 weight, u32 active);
+    u32 ik_target_count() const;
+    u32 evaluate_with_ik(f32 time);
+
 private:
     animation_player_component_id _id;
 };
