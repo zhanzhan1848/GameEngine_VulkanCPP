@@ -592,6 +592,16 @@ if(APPLE OR WIN32)
     set_target_properties(TestFbxSkeletalImporter PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/ContentTools
     )
+
+    if(WIN32)
+        # Windows：ContentTools 为 DLL，测试 exe 旁需要它的副本。FBX SDK 的
+        # libfbxsdk-md.lib 为静态库（随 /MD 运行时），运行时无 fbxsdk.dll 依赖。
+        foreach(tg TestGltfSkeletalImporter TestFbxSkeletalImporter)
+            add_custom_command(TARGET ${tg} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:ContentTools>" "$<TARGET_FILE_DIR:${tg}>")
+        endforeach()
+    endif()
     if(APPLE AND FBX_LIB_DEBUG)
         get_filename_component(FSKEL_FBX_DIR "${FBX_LIB_DEBUG}" DIRECTORY)
         set_tests_properties(TestFbxSkeletalImporter PROPERTIES
