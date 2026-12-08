@@ -361,7 +361,7 @@ int main()
 			"ccd terminates in a defined state");
 		CHECK(all_finite(l3.data(), (u32)l3.size()), "ccd no NaN");
 		// 末端验证：tip 全局（三次局部链乘）
-		f32 acc[16]; memcpy(acc, (f32[16]){1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}, sizeof(acc));
+		f32 acc[16]{ 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 		for (u32 j{0}; j<N3; ++j)
 		{
 			f32 m[16];
@@ -441,7 +441,7 @@ int main()
 			"fabrik terminates in a defined state");
 		CHECK(all_finite(l3.data(), (u32)l3.size()), "fabrik no NaN");
 		// 末端位置：三段链乘
-		f32 acc[16]; memcpy(acc, (f32[16]){1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}, sizeof(acc));
+		f32 acc[16]{ 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 		for (u32 j{0}; j<N3; ++j)
 		{
 			f32 m[16];
