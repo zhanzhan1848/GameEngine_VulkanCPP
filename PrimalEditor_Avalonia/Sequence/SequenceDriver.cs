@@ -65,20 +65,36 @@ public static class SequenceDriver
             }
         }
 
-        // FK/IK 姿态直通（character-animation T2.2）：姿态是逐帧绝对态——
-        // 同一实体的旧槽先清（残留槽会污染下一帧），再逐关节/链下发，最后
-        // 统一求值写回。关节引用（语义别名/骨名）与链名由引擎解析；未命中
-        // 跳过（合同 A02：目标缺失优雅回退）。
+        ApplySequencePoses(snapshot, scene?.Entities, worldEditor);
+
+        uint cameraNativeId = 0;
+        if (snapshot.CameraEntityGuid.HasValue)
+        {
+            var cam = FindEntity(scene?.Entities, snapshot.CameraEntityGuid.Value);
+            if (cam != null) cameraNativeId = worldEditor.GetNativeEntityId(cam);
+        }
+        return (touched.Count, cameraNativeId);
+    }
+
+    /// <summary>
+    /// FK/IK 姿态直通（character-animation T2.2）：姿态是逐帧绝对态——同一
+    /// 实体的旧槽先清（残留槽会污染下一帧），再逐关节/链下发，最后统一求值
+    /// 写回。关节引用（语义别名/骨名）与链名由引擎解析；未命中跳过（合同
+    /// A02：目标缺失优雅回退）。从 ApplyFrame 抽出（T2.3 Bake 逐帧回调复用）。
+    /// </summary>
+    public static void ApplySequencePoses(SequenceFrame snapshot,
+        IEnumerable<GameEntity>? sceneEntities, WorldEditorViewModel worldEditor)
+    {
         var sequenceIds = new HashSet<uint>();
         foreach (var pose in snapshot.JointPoses)
         {
-            var fkEntity = FindEntity(scene?.Entities, pose.EntityGuid);
+            var fkEntity = FindEntity(sceneEntities, pose.EntityGuid);
             var fkNative = fkEntity != null ? worldEditor.GetNativeEntityId(fkEntity) : 0;
             if (fkNative != 0) sequenceIds.Add(fkNative);
         }
         foreach (var goal in snapshot.IkGoals)
         {
-            var ikEntity = FindEntity(scene?.Entities, goal.EntityGuid);
+            var ikEntity = FindEntity(sceneEntities, goal.EntityGuid);
             var ikNative = ikEntity != null ? worldEditor.GetNativeEntityId(ikEntity) : 0;
             if (ikNative != 0) sequenceIds.Add(ikNative);
         }
@@ -86,7 +102,7 @@ public static class SequenceDriver
             PrimalEditor_Avalonia.Native.NativeEngineBridge.ClearEntitySequencePoses(nativeId);
         foreach (var pose in snapshot.JointPoses)
         {
-            var entity = FindEntity(scene?.Entities, pose.EntityGuid);
+            var entity = FindEntity(sceneEntities, pose.EntityGuid);
             var nativeId = entity != null ? worldEditor.GetNativeEntityId(entity) : 0;
             if (nativeId == 0) continue;
             var jointIndex = PrimalEditor_Avalonia.Native.NativeEngineBridge.GetEntityJointIndex(nativeId, pose.Joint);
@@ -98,7 +114,7 @@ public static class SequenceDriver
         }
         foreach (var goal in snapshot.IkGoals)
         {
-            var entity = FindEntity(scene?.Entities, goal.EntityGuid);
+            var entity = FindEntity(sceneEntities, goal.EntityGuid);
             var nativeId = entity != null ? worldEditor.GetNativeEntityId(entity) : 0;
             if (nativeId == 0) continue;
             var chainIndex = PrimalEditor_Avalonia.Native.NativeEngineBridge.GetEntityRigChainIndex(nativeId, goal.Chain);
@@ -110,14 +126,6 @@ public static class SequenceDriver
         }
         foreach (var nativeId in sequenceIds)
             PrimalEditor_Avalonia.Native.NativeEngineBridge.EntityEvaluateSequencePose(nativeId, writeback: true);
-
-        uint cameraNativeId = 0;
-        if (snapshot.CameraEntityGuid.HasValue)
-        {
-            var cam = FindEntity(scene?.Entities, snapshot.CameraEntityGuid.Value);
-            if (cam != null) cameraNativeId = worldEditor.GetNativeEntityId(cam);
-        }
-        return (touched.Count, cameraNativeId);
     }
 
     /// <summary>序列所有 Transform 轨目标实体的当前 pose 快照（渲染前调用）。</summary>

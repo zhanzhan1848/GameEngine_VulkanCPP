@@ -1,5 +1,5 @@
 {
-  "$version": "8e3d6936b4652ca7",
+  "$version": "70b78fb9ce5de630",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -1306,6 +1306,94 @@
       "returns": "object"
     },
     {
+      "verb": "sequence.add-fk-key",
+      "channel": "editor",
+      "description": "在 FK 关节轨写入关节局部旋转/平移关键帧（欧拉度/米）。轨不存在自动创建。animateTranslation=false 时平移保持 bind（旋转键常规形态）。同帧替换，记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"joint\":\"right_hand\",\"frame\":12,\"rotationEuler\":[0,0,45]}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "joint",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "rotationEuler",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "translation",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "animateTranslation",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "interp",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.add-ik-key",
+      "channel": "editor",
+      "description": "在 IK 目标轨写入链目标关键帧（目标位置米/世界系；极向量、权重 0..1）。轨不存在自动创建（chain = RigProfile ikChains[].name）。同帧替换，记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"chain\":\"right_arm\",\"frame\":12,\"target\":[0.5,1.2,0],\"weight\":1}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "target",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "pole",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "weight",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "interp",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
       "verb": "sequence.add-key",
       "channel": "editor",
       "description": "给实体变换轨加关键帧（无轨时自动建轨）。frame 缺省 = 当前播放头；position/rotationEuler/scale（Vec3，米/度）可省——省略的字段取实体当前值（即对齐当前视角的 K 帧）。同帧已有 key 则替换。interp: Linear|Constant（缺省 Linear）。记入 undo。",
@@ -1354,6 +1442,35 @@
           "name": "entityGuid",
           "type": "guid",
           "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.bake-fk",
+      "channel": "editor",
+      "description": "烘焙：逐帧应用该实体 FK/IK 轨 → 引擎求值 → 关节局部姿态回写为纯 FK 轨键（帧升序，AnimateTranslation=false）。中途姿态读取失败整体失败（不产半成品轨）。整轨替换，记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"joint\":\"right_hand\",\"fromFrame\":0,\"toFrame\":59}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "joint",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "fromFrame",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "toFrame",
+          "type": "integer",
+          "required": false
         }
       ],
       "returns": "object"
@@ -1563,6 +1680,54 @@
         {
           "name": "interp",
           "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.snap-fk-to-ik",
+      "channel": "editor",
+      "description": "FK→IK Snap：把绑定末端实体的当前世界位置写为该实体 IK 轨当前帧目标（权重 1、极向量默认 (0,1,0)）。tipEntityGuid = 末端绑定实体。记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"chain\":\"right_arm\",\"tipEntityGuid\":\"…\",\"frame\":12}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "tipEntityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.snap-ik-to-fk",
+      "channel": "editor",
+      "description": "IK→FK Snap：对该实体全部 FK 关节轨，把最近一次求解的关节局部姿态回写为当前帧 FkKey（引擎求值先跑一次）。无 FK 轨返回 NOT_FOUND。记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"frame\":12}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
           "required": false
         }
       ],

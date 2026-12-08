@@ -617,4 +617,161 @@ public sealed class SequenceCommands
             _ => new { type = t.GetType().Name },
         }).ToArray(),
     };
+
+    // ---- character-animation S2 T2.3：FK/IK 轨键 + Snap/Bake ------------
+
+    [CliCommand("sequence.add-fk-key",
+        Description = "在 FK 关节轨写入关节局部旋转/平移关键帧（欧拉度/米）。轨不存在自动创建。animateTranslation=false 时平移保持 bind（旋转键常规形态）。同帧替换，记入 undo。",
+        Example = """{"entityGuid":"…","joint":"right_hand","frame":12,"rotationEuler":[0,0,45]}""")]
+    public object AddFkKey(Guid entityGuid, string joint, int? frame = null,
+        Vec3? rotationEuler = null, Vec3? translation = null,
+        bool animateTranslation = false, string? interp = null)
+    {
+        var doc = RequireOpenSequence();
+        var worldEditor = RequireWorldEditor();
+        RequireEntity(worldEditor, entityGuid);
+        var at = Math.Clamp(frame ?? SequenceEditorState.CurrentFrame, 0, doc.DurationFrames - 1);
+        var track = doc.FindFkTrack(entityGuid, joint);
+        var actions = new List<IUndoRedoAction>();
+        if (track == null)
+        {
+            track = new FkTrack { EntityGuid = entityGuid, Joint = joint, Name = $"FK {joint}" };
+            actions.Add(new SequenceUndoActions.AddTrackAction(doc, track));
+        }
+        var key = new FkKey
+        {
+            Frame = at,
+            RotationEuler = rotationEuler is { } r ? new[] { r.X, r.Y, r.Z } : new float[3],
+            Translation = translation is { } t ? new[] { t.X, t.Y, t.Z } : new float[3],
+            AnimateTranslation = animateTranslation,
+            Interpolation = ParseInterp(interp),
+        };
+        actions.Add(new SequenceUndoActions.AddFkKeyAction(track, key));
+        PushUndo(worldEditor, "Sequence Add FK Key", actions.ToArray());
+        return new { joint, frame = at, keys = track.Keys.Count };
+    }
+
+    [CliCommand("sequence.add-ik-key",
+        Description = "在 IK 目标轨写入链目标关键帧（目标位置米/世界系；极向量、权重 0..1）。轨不存在自动创建（chain = RigProfile ikChains[].name）。同帧替换，记入 undo。",
+        Example = """{"entityGuid":"…","chain":"right_arm","frame":12,"target":[0.5,1.2,0],"weight":1}""")]
+    public object AddIkKey(Guid entityGuid, string chain, int? frame = null,
+        Vec3? target = null, Vec3? pole = null, float? weight = null, string? interp = null)
+    {
+        var doc = RequireOpenSequence();
+        var worldEditor = RequireWorldEditor();
+        RequireEntity(worldEditor, entityGuid);
+        var at = Math.Clamp(frame ?? SequenceEditorState.CurrentFrame, 0, doc.DurationFrames - 1);
+        if (weight is { } w && (w < 0 || w > 1))
+            throw CliError.InvalidParams("weight 必须在 0..1");
+        var track = doc.FindIkTrack(entityGuid, chain);
+        var actions = new List<IUndoRedoAction>();
+        if (track == null)
+        {
+            track = new IkTrack { EntityGuid = entityGuid, Chain = chain, Name = $"IK {chain}" };
+            actions.Add(new SequenceUndoActions.AddTrackAction(doc, track));
+        }
+        var key = new IkKey
+        {
+            Frame = at,
+            TargetPosition = target is { } tg ? new[] { tg.X, tg.Y, tg.Z } : new float[3],
+            TargetRotationEuler = new float[3],
+            PolePosition = pole is { } p ? new[] { p.X, p.Y, p.Z } : new[] { 0f, 1f, 0f },
+            Weight = weight ?? 1f,
+            Interpolation = ParseInterp(interp),
+        };
+        actions.Add(new SequenceUndoActions.AddIkKeyAction(track, key));
+        PushUndo(worldEditor, "Sequence Add IK Key", actions.ToArray());
+        return new { chain, frame = at, keys = track.Keys.Count };
+    }
+
+    [CliCommand("sequence.snap-ik-to-fk",
+        Description = "IK→FK Snap：对该实体全部 FK 关节轨，把最近一次求解的关节局部姿态回写为当前帧 FkKey（引擎求值先跑一次）。无 FK 轨返回 NOT_FOUND。记入 undo。",
+        Example = """{"entityGuid":"…","frame":12}""")]
+    public object SnapIkToFk(Guid entityGuid, int? frame = null)
+    {
+        var doc = RequireOpenSequence();
+        var worldEditor = RequireWorldEditor();
+        RequireEntity(worldEditor, entityGuid);
+        var nativeId = worldEditor.GetNativeEntityId(RequireEntity(worldEditor, entityGuid));
+        if (nativeId == 0)
+            throw CliError.NotFound("实体的原生代理", "确认实体在场景中并已注册");
+        var at = Math.Clamp(frame ?? SequenceEditorState.CurrentFrame, 0, doc.DurationFrames - 1);
+        PrimalEditor_Avalonia.Native.NativeEngineBridge.EntityEvaluateSequencePose(nativeId, writeback: false);
+        var src = NativeSequencePoseSource.Instance;
+        var actions = new List<IUndoRedoAction>();
+        var snapped = 0;
+        foreach (var track in doc.Tracks.OfType<FkTrack>().Where(t => t.EntityGuid == entityGuid))
+        {
+            var key = SequenceSnapBake.SnapFkKeyFromSolvedPose(src, nativeId, track.Joint, at);
+            if (key == null) continue;
+            actions.Add(new SequenceUndoActions.AddFkKeyAction(track, key));
+            snapped++;
+        }
+        if (snapped == 0)
+            throw CliError.NotFound("可回写的 FK 关节轨", "sequence.add-fk-key 先建轨");
+        PushUndo(worldEditor, "Sequence Snap IK→FK", actions.ToArray());
+        return new { frame = at, snapped };
+    }
+
+    [CliCommand("sequence.snap-fk-to-ik",
+        Description = "FK→IK Snap：把绑定末端实体的当前世界位置写为该实体 IK 轨当前帧目标（权重 1、极向量默认 (0,1,0)）。tipEntityGuid = 末端绑定实体。记入 undo。",
+        Example = """{"entityGuid":"…","chain":"right_arm","tipEntityGuid":"…","frame":12}""")]
+    public object SnapFkToIk(Guid entityGuid, string chain, Guid tipEntityGuid, int? frame = null)
+    {
+        var doc = RequireOpenSequence();
+        var worldEditor = RequireWorldEditor();
+        RequireEntity(worldEditor, entityGuid);
+        var tipNative = worldEditor.GetNativeEntityId(RequireEntity(worldEditor, tipEntityGuid));
+        if (tipNative == 0)
+            throw CliError.NotFound("末端绑定实体的原生代理", "确认 tip 实体在场景中");
+        var at = Math.Clamp(frame ?? SequenceEditorState.CurrentFrame, 0, doc.DurationFrames - 1);
+        var key = SequenceSnapBake.SnapIkKeyFromBoundTip(NativeSequencePoseSource.Instance, tipNative, at)
+            ?? throw CliError.NotFound("末端实体世界位置", "确认实体有效");
+        var track = doc.FindIkTrack(entityGuid, chain);
+        var actions = new List<IUndoRedoAction>();
+        if (track == null)
+        {
+            track = new IkTrack { EntityGuid = entityGuid, Chain = chain, Name = $"IK {chain}" };
+            actions.Add(new SequenceUndoActions.AddTrackAction(doc, track));
+        }
+        actions.Add(new SequenceUndoActions.AddIkKeyAction(track, key));
+        PushUndo(worldEditor, "Sequence Snap FK→IK", actions.ToArray());
+        return new { chain, frame = at, target = new[] { key.TargetPosition[0], key.TargetPosition[1], key.TargetPosition[2] } };
+    }
+
+    [CliCommand("sequence.bake-fk",
+        Description = "烘焙：逐帧应用该实体 FK/IK 轨 → 引擎求值 → 关节局部姿态回写为纯 FK 轨键（帧升序，AnimateTranslation=false）。中途姿态读取失败整体失败（不产半成品轨）。整轨替换，记入 undo。",
+        Example = """{"entityGuid":"…","joint":"right_hand","fromFrame":0,"toFrame":59}""")]
+    public object BakeFk(Guid entityGuid, string joint, int? fromFrame = null, int? toFrame = null)
+    {
+        var doc = RequireOpenSequence();
+        var worldEditor = RequireWorldEditor();
+        RequireEntity(worldEditor, entityGuid);
+        var nativeId = worldEditor.GetNativeEntityId(RequireEntity(worldEditor, entityGuid));
+        if (nativeId == 0)
+            throw CliError.NotFound("实体的原生代理", "确认实体在场景中并已注册");
+        var jointIndex = PrimalEditor_Avalonia.Native.NativeEngineBridge.GetEntityJointIndex(nativeId, joint)
+            ?? throw CliError.NotFound($"关节 '{joint}'（别名/骨名）", "检查 RigProfile 语义别名或骨名");
+        var from = Math.Clamp(fromFrame ?? 0, 0, doc.DurationFrames - 1);
+        var to = Math.Clamp(toFrame ?? doc.DurationFrames - 1, from, doc.DurationFrames - 1);
+        var snapshot = SequenceEvaluator.Evaluate(doc, from);
+        var keys = SequenceSnapBake.BakeFkKeys(NativeSequencePoseSource.Instance, nativeId, jointIndex,
+            from, to, frame =>
+            {
+                var frameSnapshot = SequenceEvaluator.Evaluate(doc, frame);
+                SequenceDriver.ApplySequencePoses(frameSnapshot, worldEditor.ActiveScene?.Entities, worldEditor);
+            });
+        if (keys == null)
+            throw CliError.NotFound("烘焙中的关节局部姿态", "确认实体的 AnimationPlayer 已挂载并可求值");
+        var track = doc.FindFkTrack(entityGuid, joint);
+        var actions = new List<IUndoRedoAction>();
+        if (track == null)
+        {
+            track = new FkTrack { EntityGuid = entityGuid, Joint = joint, Name = $"FK {joint} (baked)" };
+            actions.Add(new SequenceUndoActions.AddTrackAction(doc, track));
+        }
+        actions.Add(new BakeFkKeysAction(track, keys));
+        PushUndo(worldEditor, "Sequence Bake FK Keys", actions.ToArray());
+        return new { joint, from, to, keys = keys.Count };
+    }
 }
