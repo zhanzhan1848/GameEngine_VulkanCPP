@@ -47,8 +47,6 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=ON
       - name: Build engine + animation runtime test + Linux Player（无窗口宿主）
         run: cmake --build build --target UnitTestAnimationRuntime PrimalPlayer --parallel 4
-        # Vulkan 后端编译/链接失败（用户 Linux 可移植性收敛前）时，E2E 与单测
-        # 仍需可跑：构建失败不阻断 ctest——ctest 在 build 目录已注册的测试上运行。
       - name: Animation runtime ctest
         run: ctest --test-dir build -R "^UnitTestAnimationRuntime$" --output-on-failure --no-tests=error
       - name: Headless E2E（预 cook 夹具；oracle ≤1e-5 m + 双跑逐位）
