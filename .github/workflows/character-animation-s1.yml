@@ -56,24 +56,47 @@ jobs:
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 60
     steps:
-      # 前置清扫：推送风暴的取消残留（孤儿进程占句柄 + 旧 temp 目录）会让
-      # checkout 在删除自己的 temp 时 EBUSY。只删 30 分钟前的陈旧目录，
-      # 活跃目录不碰；静默忽略权限/锁残留。
-      - name: Clean stale runner temp
+      # 检出仓库：git 重试 ×5（照搬 ci.yml windows 的加固模式——自托管机
+      # _work/_temp 与并发/取消残留 job 相互锁，checkout@v4 曾 EBUSY 打挂）。
+      - name: 检出仓库（git 重试 ×5）
         shell: powershell
         run: |
-          $root = Join-Path $env:RUNNER_WORKSPACE ".." | Resolve-Path -ErrorAction SilentlyContinue
-          $temp = Join-Path $root "_temp"
-          if (Test-Path $temp) {
-            Get-ChildItem $temp -Directory -ErrorAction SilentlyContinue |
-              Where-Object { $_.LastWriteTime -lt (Get-Date).AddMinutes(-30) } |
-              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          $ErrorActionPreference = 'Continue'
+          $ws  = $env:GITHUB_WORKSPACE
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $ref = $env:GITHUB_SHA
+          $max = 5
+          git config --global --add safe.directory "$ws" 2>$null | Out-Null
+          $done = $false
+          for ($i = 1; $i -le $max -and -not $done; $i++) {
+            Write-Host "::group::checkout attempt $i/$max"
+            $rc = 0
+            if (Test-Path "$ws/.git") {
+              git -C $ws fetch --depth 1 origin $ref
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+            } else {
+              Get-ChildItem $ws -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+              git clone --depth 1 --no-checkout $url $ws
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws fetch --depth 1 origin $ref; $rc = $LASTEXITCODE
+                if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+              }
+            }
+            if ($rc -eq 0) { $done = $true } else {
+              Write-Host "::warning::checkout attempt $i failed (rc=$rc); backing off"
+              Start-Sleep -Seconds (20 * $i)
+            }
           }
-      # clean:false：该自托管机与 windows-parity 等工作流并发共享 _work/_temp，
-      # 默认清理曾因 EBUSY（他人进程锁）直接打挂 checkout。
-      - uses: actions/checkout@v4
-        with:
-          clean: false
+          if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
+          # submodule（meshoptimizer 走 ci_meshopt_fallback.ps1；VHACD 无 .gitmodules
+          # 映射须排除——骨骼导入只编 ContentTools 本体 + FBX）
+          git submodule update --init --recursive --depth 1 -- '(exclude)third_party/meshoptimizer' '(exclude)third_party/VHACD'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git rev-parse HEAD
+
       - name: Configure（ContentTools + FBX）
         shell: powershell
         run: cmake -S . -B build-skel -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=ON -DENABLE_VULKAN=OFF
