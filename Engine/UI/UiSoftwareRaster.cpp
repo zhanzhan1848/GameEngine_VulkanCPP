@@ -4,6 +4,11 @@
 #include <cstdio>
 #include <cstring>
 
+// 与 LightmapPagePng 同：STATIC 隔离，避免与 EngineTest 内多份 stb 实现冲突。
+#define STB_IMAGE_WRITE_STATIC
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
 namespace primal::ui
 {
     namespace
@@ -144,5 +149,14 @@ namespace primal::ui
         }
         std::fclose(f);
         return true;
+    }
+
+    bool WritePng(const char* path, const UiSoftwareImage& image)
+    {
+        if (!path || image.width <= 0 || image.height <= 0
+            || image.rgba.size() < static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height) * 4u)
+            return false;
+        const int stride = image.width * 4;
+        return stbi_write_png(path, image.width, image.height, 4, image.rgba.data(), stride) != 0;
     }
 }

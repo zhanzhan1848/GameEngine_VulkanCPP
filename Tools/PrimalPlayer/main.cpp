@@ -278,6 +278,7 @@ std::uint32_t UiProcessPointer(float x_px, float y_px, std::uint32_t phase, std:
 std::uint32_t UiConsumeClicked(char* dst, std::uint32_t capacity);
 std::uint32_t UiPushOverlay(void);
 std::uint32_t UiDumpSoftwareRaster(const char* tga_path);
+std::uint32_t UiDumpSoftwareRasterPng(const char* png_path);
 std::uint32_t UiSetBindingValue(const char* path, const char* utf8_value);
 void          UiClearBindings(void);
 std::uint32_t UiConsumeEvent(char* type_dst, std::uint32_t type_cap,
@@ -2575,7 +2576,8 @@ extern "C" int player_main(int argc, char** argv)
     std::uint32_t editor_mode = 0; // 0=真 runtime 路径；1=编辑器路径（--editor-mode 诊断旗标）
     std::string input_bindings_path; // --input-bindings：显式映射文件（默认包旁 input.bindings）
     std::string ui_doc_cli;          // runtime-ui S1：--ui-doc <path.pui.json>
-    std::string ui_dump_tga;         // --ui-dump-tga <path>：首帧布局后写软件栅格
+    std::string ui_dump_tga;         // --ui-dump-tga <path>：首帧布局后写软件栅格 TGA
+    std::string ui_dump_png;         // --ui-dump-png <path>：同上写 PNG（Gate A / editor.diff）
     // gameplay S2：dry-run 固定步长模式（--dryrun N --trace-out <csv>）。
     long dryrun_frames = 0;
     std::string trace_out_path;
@@ -2624,6 +2626,7 @@ extern "C" int player_main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--input-bindings") == 0 && next()) input_bindings_path = argv[i];
         else if (std::strcmp(argv[i], "--ui-doc") == 0 && next()) ui_doc_cli = argv[i];
         else if (std::strcmp(argv[i], "--ui-dump-tga") == 0 && next()) ui_dump_tga = argv[i];
+        else if (std::strcmp(argv[i], "--ui-dump-png") == 0 && next()) ui_dump_png = argv[i];
         else if (std::strcmp(argv[i], "--fluid-case") == 0 && next()) fluid_case_path = argv[i];
         else if (std::strcmp(argv[i], "--fluid-view-degrees") == 0 ||
                  std::strcmp(argv[i], "--fluid-elevation-degrees") == 0) {
@@ -3330,6 +3333,13 @@ extern "C" int player_main(int argc, char** argv)
                         std::fprintf(stderr, "[player] UiDumpSoftwareRaster failed: %s\n", ui_dump_tga.c_str());
                     else
                         std::fprintf(stderr, "[player] ui dump written: %s\n", ui_dump_tga.c_str());
+                }
+                if (!ui_dump_png.empty())
+                {
+                    if (!UiDumpSoftwareRasterPng(ui_dump_png.c_str()))
+                        std::fprintf(stderr, "[player] UiDumpSoftwareRasterPng failed: %s\n", ui_dump_png.c_str());
+                    else
+                        std::fprintf(stderr, "[player] ui png dump written: %s\n", ui_dump_png.c_str());
                 }
                 std::fprintf(stderr, "[player] runtime ui loaded: %s\n", ui_path.c_str());
             }

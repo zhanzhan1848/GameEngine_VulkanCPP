@@ -20,4 +20,7 @@ namespace primal::ui
 
     /// 写出未压缩 TGA（BGRA 翻转），失败返回 false。
     bool WriteTga(const char* path, const UiSoftwareImage& image);
+
+    /// 写出 PNG（RGBA8），失败返回 false。供 Player/CI 与 editor.diff 对账。
+    bool WritePng(const char* path, const UiSoftwareImage& image);
 }

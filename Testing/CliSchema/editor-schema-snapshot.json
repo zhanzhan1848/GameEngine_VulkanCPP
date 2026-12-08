@@ -1,5 +1,5 @@
 {
-  "$version": "70b78fb9ce5de630",
+  "$version": "a1a433387f476c7f",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -2069,8 +2069,8 @@
     {
       "verb": "ui.preview.capture",
       "channel": "editor",
-      "description": "用 Engine 软件栅格导出当前 UI 文档预览 PNG（与 Designer 同源）。path 为目标文件；width/height 物理像素；contentScale 为 DPI 倍率。需 EngineDLL；失败 → ENGINE_ERROR。",
-      "example": "{\"path\":\"/tmp/ui_preview.png\",\"width\":1280,\"height\":720,\"contentScale\":1}",
+      "description": "用 Engine 软件栅格导出当前 UI 文档预览 PNG（与 Designer 同源）。path 为目标文件；width/height 物理像素；contentScale 为 DPI 倍率。themePath/componentLibraryPath 可选（与 Designer RequestPreview 对齐）。需 EngineDLL；失败 → ENGINE_ERROR。",
+      "example": "{\"path\":\"/tmp/ui_preview.png\",\"width\":1280,\"height\":720,\"themePath\":\"Testing/RuntimeUI/themes/game_dark_hud.ptheme.json\",\"componentLibraryPath\":\"Testing/RuntimeUI/components/status_card.pui.comp.json\"}",
       "params": [
         {
           "name": "path",
@@ -2091,6 +2091,16 @@
           "name": "contentScale",
           "type": "number",
           "required": false
+        },
+        {
+          "name": "themePath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "componentLibraryPath",
+          "type": "string",
+          "required": false
         }
       ],
       "returns": "object"
@@ -2098,8 +2108,8 @@
     {
       "verb": "ui.validate",
       "channel": "editor",
-      "description": "校验当前 UI 文档：结构错误、断绑、重叠、越界/安全区、文本截断启发式。width/height 为预览视口物理像素（默认 1280×720）；safe* 为安全区 inset。有 issue 仍 ok（issueCount>0），便于 LLM 自修；未打开文档 → NOT_READY。几何项需 EngineDLL 已加载，否则仅返回结构+绑定。",
-      "example": "{\"width\":1280,\"height\":720,\"safeLeft\":0,\"safeTop\":0,\"safeRight\":0,\"safeBottom\":0}",
+      "description": "校验当前 UI 文档：结构错误、断绑、重叠、越界/安全区、文本截断启发式。width/height 为预览视口物理像素（默认 1280×720）；safe* 为安全区 inset。themePath/componentLibraryPath 可选（与 Designer 同源加载）。有 issue 仍 ok（issueCount>0），便于 LLM 自修；未打开文档 → NOT_READY。几何项需 EngineDLL 已加载，否则仅返回结构+绑定。",
+      "example": "{\"width\":1280,\"height\":720,\"themePath\":\"Testing/RuntimeUI/themes/game_dark_hud.ptheme.json\"}",
       "params": [
         {
           "name": "width",
@@ -2134,6 +2144,16 @@
         {
           "name": "contentScale",
           "type": "number",
+          "required": false
+        },
+        {
+          "name": "themePath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "componentLibraryPath",
+          "type": "string",
           "required": false
         }
       ],

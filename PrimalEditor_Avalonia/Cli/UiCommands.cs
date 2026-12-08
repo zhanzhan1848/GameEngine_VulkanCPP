@@ -287,9 +287,10 @@ public sealed class UiCommands
     [CliCommand("ui.validate",
         Description = "校验当前 UI 文档：结构错误、断绑、重叠、越界/安全区、文本截断启发式。" +
                       "width/height 为预览视口物理像素（默认 1280×720）；safe* 为安全区 inset。" +
+                      "themePath/componentLibraryPath 可选（与 Designer 同源加载）。" +
                       "有 issue 仍 ok（issueCount>0），便于 LLM 自修；未打开文档 → NOT_READY。" +
                       "几何项需 EngineDLL 已加载，否则仅返回结构+绑定。",
-        Example = """{"width":1280,"height":720,"safeLeft":0,"safeTop":0,"safeRight":0,"safeBottom":0}""")]
+        Example = """{"width":1280,"height":720,"themePath":"Testing/RuntimeUI/themes/game_dark_hud.ptheme.json"}""")]
     public object Validate(
         int width = 1280,
         int height = 720,
@@ -297,7 +298,9 @@ public sealed class UiCommands
         float safeTop = 0,
         float safeRight = 0,
         float safeBottom = 0,
-        float contentScale = 1f)
+        float contentScale = 1f,
+        string? themePath = null,
+        string? componentLibraryPath = null)
     {
         var doc = RequireOpenDoc();
         if (width < 1 || height < 1)
@@ -313,6 +316,7 @@ public sealed class UiCommands
                 engineNote = "Engine 加载文档失败，跳过几何检查";
             else
             {
+                ApplyThemeAndComponents(themePath, componentLibraryPath);
                 UiRuntimeNative.Layout(width, height, contentScale);
                 getRect = id =>
                 {
@@ -358,9 +362,16 @@ public sealed class UiCommands
     [CliCommand("ui.preview.capture",
         Description = "用 Engine 软件栅格导出当前 UI 文档预览 PNG（与 Designer 同源）。" +
                       "path 为目标文件；width/height 物理像素；contentScale 为 DPI 倍率。" +
+                      "themePath/componentLibraryPath 可选（与 Designer RequestPreview 对齐）。" +
                       "需 EngineDLL；失败 → ENGINE_ERROR。",
-        Example = """{"path":"/tmp/ui_preview.png","width":1280,"height":720,"contentScale":1}""")]
-    public object PreviewCapture(string path, int width = 1280, int height = 720, float contentScale = 1f)
+        Example = """{"path":"/tmp/ui_preview.png","width":1280,"height":720,"themePath":"Testing/RuntimeUI/themes/game_dark_hud.ptheme.json","componentLibraryPath":"Testing/RuntimeUI/components/status_card.pui.comp.json"}""")]
+    public object PreviewCapture(
+        string path,
+        int width = 1280,
+        int height = 720,
+        float contentScale = 1f,
+        string? themePath = null,
+        string? componentLibraryPath = null)
     {
         var doc = RequireOpenDoc();
         if (string.IsNullOrWhiteSpace(path))
@@ -374,6 +385,7 @@ public sealed class UiCommands
 
         if (!UiRuntimeNative.LoadDocumentJson(doc.Serialize()))
             throw new CliError(CliErrorCodes.EngineError, "UiLoadDocumentJson 失败", "检查 .pui.json 是否可被引擎解析");
+        ApplyThemeAndComponents(themePath, componentLibraryPath);
         UiRuntimeNative.Layout(width, height, contentScale);
         var bytes = new byte[width * height * 4];
         if (!UiRuntimeNative.TryCopyRaster(bytes, out var w, out var h) || w <= 0 || h <= 0)
@@ -427,6 +439,45 @@ public sealed class UiCommands
         var chars = name.Select(c => invalid.Contains(c) ? '_' : c).ToArray();
         var s = new string(chars).Trim();
         return string.IsNullOrEmpty(s) ? "hud" : s;
+    }
+
+    private static void ApplyThemeAndComponents(string? themePath, string? componentLibraryPath)
+    {
+        if (!string.IsNullOrWhiteSpace(themePath))
+        {
+            var resolved = ResolveMaybeRelative(themePath!);
+            if (!File.Exists(resolved))
+                throw CliError.NotFound($"主题文件 '{themePath}'", "传仓库相对或绝对 .ptheme.json 路径");
+            if (!UiRuntimeNative.LoadThemeFile(resolved))
+                throw new CliError(CliErrorCodes.EngineError, $"UiLoadThemeFile 失败: {resolved}",
+                    "检查 .ptheme.json schema");
+        }
+        if (!string.IsNullOrWhiteSpace(componentLibraryPath))
+        {
+            var resolved = ResolveMaybeRelative(componentLibraryPath!);
+            if (!File.Exists(resolved))
+                throw CliError.NotFound($"组件库 '{componentLibraryPath}'", "传 .pui.comp.json 路径");
+            if (!UiRuntimeNative.LoadComponentLibraryFile(resolved))
+                throw new CliError(CliErrorCodes.EngineError, $"UiLoadComponentLibraryFile 失败: {resolved}",
+                    "检查组件库 JSON");
+        }
+    }
+
+    private static string ResolveMaybeRelative(string path)
+    {
+        if (Path.IsPathRooted(path)) return Path.GetFullPath(path);
+        // 优先项目根，否则仓库 cwd（CI / 冒烟脚本常用 Testing/RuntimeUI/...）
+        try
+        {
+            var project = EditorServices.WorldEditor?.Project;
+            if (project != null)
+            {
+                var underProject = Path.GetFullPath(Path.Combine(project.Path, path));
+                if (File.Exists(underProject)) return underProject;
+            }
+        }
+        catch { /* ignore */ }
+        return Path.GetFullPath(path);
     }
 
     private static Dictionary<string, string>? ParsePropertiesJson(string? propertiesJson)

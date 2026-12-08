@@ -13,6 +13,8 @@ on:
       - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'Testing/RuntimeUI/**'
       - 'Testing/CliSchema/**'
+      - 'Tools/PngDiff/**'
+      - 'scripts/runtime_ui_t34_gate_a.sh'
       - 'PrimalEditor_Avalonia/Ui/**'
       - 'PrimalEditor_Avalonia/Editors/Ui/**'
       - 'PrimalEditor_Avalonia/Cli/UiCommands.cs'
@@ -20,7 +22,9 @@ on:
       - 'PrimalEditor_Avalonia/Native/UiRuntimeNative.cs'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
       - 'PrimalEditor_Avalonia.Tests/Cli/UiCommandsTests.cs'
+      - 'PrimalEditor_Avalonia.Tests/Cli/UiT34AcceptanceTests.cs'
       - 'PrimalEditor_Avalonia.Tests/Cli/CliSchemaSnapshotTests.cs'
+      - 'Tools/PrimalPlayer/main.cpp'
   pull_request:
     branches: [dev]
     paths:
@@ -31,6 +35,8 @@ on:
       - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'Testing/RuntimeUI/**'
       - 'Testing/CliSchema/**'
+      - 'Tools/PngDiff/**'
+      - 'scripts/runtime_ui_t34_gate_a.sh'
       - 'PrimalEditor_Avalonia/Ui/**'
       - 'PrimalEditor_Avalonia/Editors/Ui/**'
       - 'PrimalEditor_Avalonia/Cli/UiCommands.cs'
@@ -38,7 +44,9 @@ on:
       - 'PrimalEditor_Avalonia/Native/UiRuntimeNative.cs'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
       - 'PrimalEditor_Avalonia.Tests/Cli/UiCommandsTests.cs'
+      - 'PrimalEditor_Avalonia.Tests/Cli/UiT34AcceptanceTests.cs'
       - 'PrimalEditor_Avalonia.Tests/Cli/CliSchemaSnapshotTests.cs'
+      - 'Tools/PrimalPlayer/main.cpp'
   workflow_dispatch:
 
 permissions:
@@ -58,7 +66,7 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - name: C# UiDocument / Theme
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests|FullyQualifiedName~UiValidateTests|FullyQualifiedName~UiCommandsTests|FullyQualifiedName~CliSchemaSnapshotTests"
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests|FullyQualifiedName~UiValidateTests|FullyQualifiedName~UiCommandsTests|FullyQualifiedName~UiT34AcceptanceTests|FullyQualifiedName~CliSchemaSnapshotTests"
       - name: Native deps
         run: |
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
@@ -168,5 +176,7 @@ jobs:
           cmake --build Darwin/Debug --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestUiTheme UnitTestPlayerWindowHost PrimalPlayer --parallel 3
       - name: ctest
         run: ctest --test-dir Darwin/Debug -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestUiTheme|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
-      - name: C# UiDocument / Theme
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests|FullyQualifiedName~UiValidateTests|FullyQualifiedName~UiCommandsTests|FullyQualifiedName~CliSchemaSnapshotTests"
+      - name: C# UiDocument / Theme / T3.4
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests|FullyQualifiedName~UiValidateTests|FullyQualifiedName~UiCommandsTests|FullyQualifiedName~UiT34AcceptanceTests|FullyQualifiedName~CliSchemaSnapshotTests"
+      - name: Gate A Player PNG vs baselines
+        run: ./scripts/runtime_ui_t34_gate_a.sh

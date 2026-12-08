@@ -31,6 +31,8 @@ EDITOR_INTERFACE std::uint32_t UiPushOverlay(void);
 
 // Headless / CI：软件栅格化当前 DrawList 并写 TGA；返回 1=成功。
 EDITOR_INTERFACE std::uint32_t UiDumpSoftwareRaster(const char* tga_path);
+// Headless / CI：同上写 PNG（RGBA8）；供 editor.diff / Gate A 对账。返回 1=成功。
+EDITOR_INTERFACE std::uint32_t UiDumpSoftwareRasterPng(const char* png_path);
 
 // ---- S2 绑定 / 事件 -----------------------------------------------------------------
 // 写入点分路径叶值（创建中间表）；触发绑定脏标。返回 1=已写入。

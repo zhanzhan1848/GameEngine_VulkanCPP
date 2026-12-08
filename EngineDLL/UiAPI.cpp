@@ -137,24 +137,43 @@ EDITOR_INTERFACE std::uint32_t UiPushOverlay(void)
     return overlay->HasContent() ? 1u : 0u;
 }
 
+namespace
+{
+    void PrepareSoftwareRaster(primal::ui::UiSoftwareImage& img)
+    {
+        std::uint32_t w = g_layout_w ? g_layout_w : 1280u;
+        std::uint32_t h = g_layout_h ? g_layout_h : 720u;
+        if (auto* pipe = GetPipeline())
+        {
+            if (auto* overlay = pipe->GetUiOverlayModule())
+            {
+                if (overlay->Width() > 0 && overlay->Height() > 0)
+                {
+                    w = overlay->Width();
+                    h = overlay->Height();
+                }
+            }
+        }
+        img.width = static_cast<int>(w);
+        img.height = static_cast<int>(h);
+        RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u);
+    }
+}
+
 EDITOR_INTERFACE std::uint32_t UiDumpSoftwareRaster(const char* tga_path)
 {
     if (!g_ui || !tga_path) return 0;
     primal::ui::UiSoftwareImage img;
-    // 优先用 overlay 视口；否则按布局结果估算。
-    std::uint32_t w = 1280, h = 720;
-    if (auto* pipe = GetPipeline())
-    {
-        if (auto* overlay = pipe->GetUiOverlayModule())
-        {
-            w = overlay->Width();
-            h = overlay->Height();
-        }
-    }
-    img.width = static_cast<int>(w);
-    img.height = static_cast<int>(h);
-    RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u);
+    PrepareSoftwareRaster(img);
     return WriteTga(tga_path, img) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t UiDumpSoftwareRasterPng(const char* png_path)
+{
+    if (!g_ui || !png_path) return 0;
+    primal::ui::UiSoftwareImage img;
+    PrepareSoftwareRaster(img);
+    return WritePng(png_path, img) ? 1u : 0u;
 }
 
 EDITOR_INTERFACE std::uint32_t UiSetBindingValue(const char* path, const char* utf8_value)
