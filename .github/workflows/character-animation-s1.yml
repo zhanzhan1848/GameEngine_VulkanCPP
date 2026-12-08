@@ -122,9 +122,13 @@ jobs:
             $extra += "-DCMAKE_MODULE_PATH=$sdkMod"
           }
           Write-Output "[configure] extra args: $extra"
+          # 双后端配置（主 CI 'Windows Vulkan+D3D12 dual backend' 同款已验证绿）：
+          # Vulkan-only/全关会编 legacy DirectX 耦合后端——新引擎代码已漂移脱离
+          # 该路径（Windows Vulkan-only 配置为仓库级预存破损）。
           $cmakeArgs = @('-S', '.', '-B', 'build-skel',
                          '-G', 'Visual Studio 17 2022', '-A', 'x64',
-                         '-DCMAKE_BUILD_TYPE=Release', '-DENABLE_VULKAN=OFF',
+                         '-DCMAKE_BUILD_TYPE=Release', '-DENABLE_VULKAN=ON',
+                         '-DENABLE_D3D12=ON',
                          '-DBUILD_CONTENT_TOOLS=ON') + $extra
           & cmake @cmakeArgs 2>&1 | Tee-Object -FilePath cmake-configure-skel.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
