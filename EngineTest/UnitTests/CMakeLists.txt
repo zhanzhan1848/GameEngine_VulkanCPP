@@ -5101,9 +5101,9 @@ if(APPLE AND NOT IOS)
     add_test(NAME UnitTestMetalAnimationSkinning COMMAND UnitTestMetalAnimationSkinning)
 endif()
 
-# ---- character-animation S2: IK 求解器 + 刚体层级写回（含 RigProfile 解析）----
-add_executable(UnitTestIK
-    Animation/TestIK.cpp
-)
-target_link_libraries(UnitTestIK PRIVATE Engine)
-add_test(NAME UnitTestIK COMMAND UnitTestIK)
+# ---- character-animation S2: IK（源未入库时跳过，避免 runtime-ui CI configure 失败）----
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Animation/TestIK.cpp")
+    add_executable(UnitTestIK Animation/TestIK.cpp)
+    target_link_libraries(UnitTestIK PRIVATE Engine)
+    add_test(NAME UnitTestIK COMMAND UnitTestIK)
+endif()
