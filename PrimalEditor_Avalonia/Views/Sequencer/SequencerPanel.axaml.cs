@@ -134,6 +134,36 @@ public partial class SequencerPanel : UserControl
         Run(() => _commands.AddTransformTrack(entity.EntityGuid.Value));
     }
 
+    // ---- character-animation T2.3：Snap/Bake 入口 -------------------------
+
+    private string JointName()
+    {
+        var name = JointBox.Text?.Trim();
+        return string.IsNullOrEmpty(name) ? "joint_root" : name;
+    }
+
+    private void OnSnapIkToFkClick(object? sender, RoutedEventArgs e)
+    {
+        var entity = SelectedEntity();
+        if (entity == null)
+        {
+            StatusLabel.Text = "先在左侧层级面板选中实体（rig 根），再做 IK→FK Snap。";
+            return;
+        }
+        Run(() => _commands.SnapIkToFk(entity.EntityGuid.Value));
+    }
+
+    private void OnBakeClick(object? sender, RoutedEventArgs e)
+    {
+        var entity = SelectedEntity();
+        if (entity == null)
+        {
+            StatusLabel.Text = "先在左侧层级面板选中实体（rig 根），再烘焙。";
+            return;
+        }
+        Run(() => _commands.BakeFk(entity.EntityGuid.Value, JointName()));
+    }
+
     private void OnAddCutClick(object? sender, RoutedEventArgs e)
     {
         var entity = SelectedEntity();
@@ -275,6 +305,38 @@ public partial class SequencerPanel : UserControl
                 var cx = FrameToX(key.Frame);
                 var cy = y + RowHeight / 2;
                 canvas.Children.Add(Diamond(cx, cy, 5, KeyBrush));
+            }
+            y += RowHeight;
+        }
+
+        // FK 关节轨行（character-animation T2.3：青色菱形 = 旋转键；橙 = 平移键）
+        var fkBrush = new SolidColorBrush(Color.FromRgb(0x38, 0xB0, 0xC8));
+        foreach (var track in tracks.OfType<FkTrack>())
+        {
+            canvas.Children.Add(Rect(NameColumnWidth, y + 2, canvasWidth - NameColumnWidth - 4, RowHeight - 4, RowBrush));
+            DrawText(canvas, string.IsNullOrEmpty(track.Name) || track.Name == "Track" ? $"FK {track.Joint}" : track.Name,
+                8, y + (RowHeight - 12) / 2);
+            foreach (var key in track.Keys)
+            {
+                var cx = FrameToX(key.Frame);
+                var cy = y + RowHeight / 2;
+                canvas.Children.Add(Diamond(cx, cy, 5, key.AnimateTranslation ? KeyBrush : fkBrush));
+            }
+            y += RowHeight;
+        }
+
+        // IK 目标轨行（洋红菱形；B03 告警语义留给视口 marker——面板先给轨存在性）
+        var ikBrush = new SolidColorBrush(Color.FromRgb(0xC8, 0x58, 0xB0));
+        foreach (var track in tracks.OfType<IkTrack>())
+        {
+            canvas.Children.Add(Rect(NameColumnWidth, y + 2, canvasWidth - NameColumnWidth - 4, RowHeight - 4, RowBrush));
+            DrawText(canvas, string.IsNullOrEmpty(track.Name) || track.Name == "Track" ? $"IK {track.Chain}" : track.Name,
+                8, y + (RowHeight - 12) / 2);
+            foreach (var key in track.Keys)
+            {
+                var cx = FrameToX(key.Frame);
+                var cy = y + RowHeight / 2;
+                canvas.Children.Add(Diamond(cx, cy, 5, ikBrush));
             }
             y += RowHeight;
         }

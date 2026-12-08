@@ -50,6 +50,16 @@
                     <Button Name="AddCutButton" Content="+ Cut" Click="OnAddCutClick" Padding="8,2"
                             ToolTip.Tip="加相机分镜头：[当前帧, 当前帧+24) 由选中相机实体取景"/>
                 </StackPanel>
+                <!-- character-animation T2.3：FK/IK Snap/Bake 簇。JointBox = 关节名
+                     （RigProfile 语义别名或原始骨名；引擎解析）。 -->
+                <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,2,0,2">
+                    <TextBox Name="JointBox" Width="100" Height="24" Text="joint_root"
+                             VerticalContentAlignment="Center" ToolTip.Tip="关节名（语义别名或骨名）——FK/Snap/Bake 共用"/>
+                    <Button Name="SnapIkToFkButton" Content="IK→FK" Click="OnSnapIkToFkClick" Padding="8,2"
+                            ToolTip.Tip="Snap：把当前 IK 求解姿态按关节回写 FK 关键帧（当前帧）"/>
+                    <Button Name="BakeButton" Content="Bake" Click="OnBakeClick" Padding="8,2"
+                            ToolTip.Tip="烘焙：逐帧应用 FK/IK 轨并把该关节姿态烤成纯 FK 关键帧（整轨替换）"/>
+                </StackPanel>
                 <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,2,0,2">
                     <Button Name="CaptureButton" Content="Capture frame" Click="OnCaptureFrameClick" Padding="8,2" ToolTip.Tip="保存当前序列帧 PNG，用于比较渲染结果"/>
                     <Button Name="RenderButton" Content="Render…" Click="OnRenderClick" Padding="8,2"
