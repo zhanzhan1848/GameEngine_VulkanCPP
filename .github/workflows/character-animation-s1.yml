@@ -60,7 +60,7 @@ jobs:
       # checkout 在删除自己的 temp 时 EBUSY。只删 30 分钟前的陈旧目录，
       # 活跃目录不碰；静默忽略权限/锁残留。
       - name: Clean stale runner temp
-        shell: pwsh
+        shell: powershell
         run: |
           $root = Join-Path $env:RUNNER_WORKSPACE ".." | Resolve-Path -ErrorAction SilentlyContinue
           $temp = Join-Path $root "_temp"
@@ -75,13 +75,13 @@ jobs:
         with:
           clean: false
       - name: Configure（ContentTools + FBX）
-        shell: pwsh
+        shell: powershell
         run: cmake -S . -B build-skel -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=ON -DENABLE_VULKAN=OFF
       - name: Build skeletal importer tests
-        shell: pwsh
+        shell: powershell
         run: cmake --build build-skel --target TestGltfSkeletalImporter TestFbxSkeletalImporter --config Release
       - name: Dual-format skeletal importer ctest
-        shell: pwsh
+        shell: powershell
         run: ctest --test-dir build-skel -C Release -R "TestGltfSkeletalImporter|TestFbxSkeletalImporter" --output-on-failure --no-tests=error
       - name: Upload test logs on failure
         if: failure()
