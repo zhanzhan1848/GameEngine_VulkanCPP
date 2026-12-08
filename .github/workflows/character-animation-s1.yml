@@ -114,7 +114,6 @@ jobs:
 
       - name: Configure（ContentTools + FBX）
         shell: powershell
-        shell: powershell
         run: |
           $extra = @()
           Write-Output "[configure] SDK_MODULES='($env:PRIMAL_CI_SDK_MODULES)'"
