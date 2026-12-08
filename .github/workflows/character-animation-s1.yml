@@ -1,16 +1,12 @@
 # character-animation S1（双格式角色导入、蒙皮与基础播放）
 #
-# 布局（对齐 runtime-clock-s0.yml 的阶段交付骨架）：
-#   contracts        ubuntu：C# 命令面/序列化门禁 + Linux 引擎构建 + 动画运行时单测
+# 布局（2026-12-08 修订：移除 hosted macos job——额度有限；E2E 并入 contracts
+#   的 Linux 无窗口 Player，预 cook 夹具模式不需要 ContentTools/FBX）：
+#   contracts        ubuntu：C# 门禁 + Linux 引擎/Player 构建 + 动画运行时单测 + headless E2E
 #   windows-skeletal 自托管 Windows：ContentTools+FBX 全量双格式骨骼导入测试
 #                    （FBX SDK 经 runner 级 env PRIMAL_CI_SDK_MODULES 提供，同 windows-parity）
-#   play             hosted macos：引擎 + Player 构建 + 动画运行时单测 + headless E2E
-#                    （ContentTools=OFF——hosted 无 FBX SDK；E2E 走提交的预 cook 夹具，
-#                     与本地 CookCharacter 产物逐字节同源，见 Testing/CharacterAnimation/）
 #
-# 精度门禁：E2E 关节位姿 vs 解析 oracle ≤1e-5 m；双跑 trace 逐位一致。
-# 待验边界：Compute Skinning GPU 对账（Metal）与编辑器视觉链路不在本工作流内
-# （无 GPU/Metal runner），本地验收取证；D3D12/Dawn 蒙皮路径标"视觉待验"。
+# Metal Compute Skinning 对账与编辑器视觉链路不在 CI（本地取证）；D3D12/Dawn 蒙皮标"视觉待验"。
 name: Character animation S1
 on:
   push:
@@ -46,10 +42,19 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev libvolk-dev
       - name: Configure（Linux 无 FBX，ContentTools 不参与）
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
-      - name: Build engine + animation runtime test
-        run: cmake --build build --target UnitTestAnimationRuntime --parallel 4
+      - name: Build engine + animation runtime test + Linux Player（无窗口宿主）
+        run: cmake --build build --target UnitTestAnimationRuntime PrimalPlayer --parallel 4
       - name: Animation runtime ctest
         run: ctest --test-dir build -R "^UnitTestAnimationRuntime$" --output-on-failure --no-tests=error
+      - name: Headless E2E（预 cook 夹具；oracle ≤1e-5 m + 双跑逐位）
+        run: python3 -I Testing/CharacterAnimation/e2e_headless.py --player build/PrimalPlayer --fixtures Testing/CharacterAnimation/fixtures
+      - name: Upload traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: animation-traces-linux
+          path: /tmp/anim_e2e_*/trace_run*.csv
+          if-no-files-found: ignore
 
   windows-skeletal:
     # 与 windows-parity 同一台自托管机（FBX SDK / DirectXTex 经机器 env 提供）。
@@ -112,35 +117,4 @@ jobs:
         with:
           name: skeletal-importer-logs
           path: build-skel/Testing/LastTest.log
-          if-no-files-found: ignore
-
-  play:
-    runs-on: macos-15
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Native deps
-        run: |
-          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
-          bash scripts/ci_meshopt_fallback.sh
-      - name: Configure（hosted mac 无 FBX SDK → ContentTools=OFF；E2E 走预 cook 夹具）
-        run: cmake -S . -B Darwin/Debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
-      - name: Build player + animation runtime test
-        run: |
-          if ! xcrun -sdk macosx metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
-          cmake --build Darwin/Debug --target PrimalPlayer UnitTestAnimationRuntime BuildEngineShaderBlob --parallel 3
-          cp Darwin/Debug/shaders/metal/shaders.metallib.packed Darwin/Debug/shaders/metal/shaders.metallib
-      - name: Animation runtime ctest
-        run: ctest --test-dir Darwin/Debug -R "^UnitTestAnimationRuntime$" --output-on-failure --no-tests=error
-      - name: Headless E2E（预 cook 夹具；oracle ≤1e-5 m + 双跑逐位）
-        run: python3 -I Testing/CharacterAnimation/e2e_headless.py --player Darwin/Debug/PrimalPlayer --fixtures Testing/CharacterAnimation/fixtures
-      - name: Upload traces on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: animation-traces
-          path: /tmp/anim_e2e_*/trace_run*.csv
           if-no-files-found: ignore
