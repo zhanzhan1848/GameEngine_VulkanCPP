@@ -60,6 +60,17 @@ jobs:
         run: cmake --build build --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestUiTheme UnitTestPlayerWindowHost --parallel 4
       - name: ctest Headless
         run: ctest --test-dir build -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestUiTheme|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+      # gcc 默认编过不足以覆盖主 CI 的 clang+libstdc++；递归 Json 等 incomplete-type
+      # 只在 clang 侧炸，这里单独编 UnitTestUiTheme（拉齐 UiDocument.cpp）。
+      - name: clang+libstdc++ compile UiDocument
+        run: |
+          sudo apt-get install -y --no-install-recommends clang
+          cmake -S . -B build-clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_CONTENT_TOOLS=OFF \
+            -DENABLE_VULKAN=OFF
+          cmake --build build-clang --target UnitTestUiTheme --parallel 4
 
   windows:
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]

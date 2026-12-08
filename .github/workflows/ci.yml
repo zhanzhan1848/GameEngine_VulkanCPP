@@ -22,19 +22,21 @@ on:
   push:
     branches:
       - dev
-    # 仅改 runtime-ui / 角色动画等非渲染专项时跳过本重量级全平台流水线。
+    # 仅改角色动画等非渲染专项时跳过本重量级全平台流水线。
     # GitHub 语义：本次 push 的全部变更文件都命中忽略集才跳过。
+    #
+    # 注意：Engine/UI/** 等进 libEngine 的源码不得忽略——clang+libstdc++ 会
+    # 编到这些 TU；忽略后 UI-only 修复无法重跑「CI · Linux (clang)」必过项，
+    # 红灯会卡在旧 SHA（2026-12 runtime-ui Json recursive type 教训）。
     paths-ignore:
-      - 'Engine/UI/**'
-      - 'Engine/Platform/PlayerWindowHost*'
-      - 'Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
-      - 'EngineTest/UnitTests/UI/**'
-      - 'EngineTest/UnitTests/Platform/TestPlayerWindowHost.cpp'
       - 'Testing/RuntimeUI/**'
       - 'Tools/PrimalPlayer/player_window_desktop.cpp'
       - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia/Editors/Ui/**'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
       - '.github/workflows/runtime-ui-s1.yml'
+      - '.github/workflows/runtime-ui-s2.yml'
+      - '.github/workflows/runtime-ui-s3.yml'
       - 'Engine/Animation/**'
       - 'Engine/Graphics/Animation/**'
       - 'EngineDLL/AnimationAPI.*'
