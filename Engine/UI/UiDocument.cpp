@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <sstream>
 
@@ -66,6 +67,8 @@ namespace primal::ui
         // ================================================================================
         // 手写 JSON 解析器（无异常）
         // ================================================================================
+        // 递归成员用 unique_ptr：clang + libstdc++15 不允许
+        // vector<pair<string, Json>> 在 Json 尚未完整时实例化析构。
         struct Json
         {
             enum class Kind { Null, Bool, Num, Str, Arr, Obj };
@@ -73,13 +76,13 @@ namespace primal::ui
             bool b = false;
             double num = 0.0;
             std::string str;
-            std::vector<Json> arr;
-            std::vector<std::pair<std::string, Json>> obj;
+            std::vector<std::unique_ptr<Json>> arr;
+            std::vector<std::pair<std::string, std::unique_ptr<Json>>> obj;
 
             const Json* Find(std::string_view key) const
             {
                 for (const auto& kv : obj)
-                    if (kv.first == key) return &kv.second;
+                    if (kv.first == key) return kv.second.get();
                 return nullptr;
             }
         };
@@ -265,9 +268,9 @@ namespace primal::ui
                 if (p_ < s_.size() && s_[p_] == ']') { ++p_; return true; }
                 while (true)
                 {
-                    out.arr.emplace_back();
+                    out.arr.push_back(std::make_unique<Json>());
                     SkipWs();
-                    if (!Value(out.arr.back(), depth + 1)) return false;
+                    if (!Value(*out.arr.back(), depth + 1)) return false;
                     SkipWs();
                     if (p_ >= s_.size()) return Fail("unterminated array");
                     if (s_[p_] == ',') { ++p_; continue; }
@@ -292,8 +295,8 @@ namespace primal::ui
                     if (p_ >= s_.size() || s_[p_] != ':') return Fail("expected ':'");
                     ++p_;
                     SkipWs();
-                    out.obj.emplace_back(std::move(key), Json{});
-                    if (!Value(out.obj.back().second, depth + 1)) return false;
+                    out.obj.emplace_back(std::move(key), std::make_unique<Json>());
+                    if (!Value(*out.obj.back().second, depth + 1)) return false;
                     SkipWs();
                     if (p_ >= s_.size()) return Fail("unterminated object");
                     if (s_[p_] == ',') { ++p_; continue; }
@@ -518,8 +521,9 @@ namespace primal::ui
                 for (size_t i = 0; i < v.arr.size(); ++i)
                 {
                     std::string part;
-                    if (v.arr[i].kind == Json::Kind::Arr || v.arr[i].kind == Json::Kind::Obj) return false;
-                    JsonToText(v.arr[i], part);
+                    const Json& elem = *v.arr[i];
+                    if (elem.kind == Json::Kind::Arr || elem.kind == Json::Kind::Obj) return false;
+                    JsonToText(elem, part);
                     if (i) out += ',';
                     out += part;
                 }
@@ -540,7 +544,7 @@ namespace primal::ui
             for (const auto& kv : obj.obj)
             {
                 std::string text;
-                if (!JsonToText(kv.second, text))
+                if (!JsonToText(*kv.second, text))
                 {
                     error = "node '" + node.id + "': value of '" + kv.first + "' must be a scalar or array of scalars";
                     return false;
@@ -588,8 +592,9 @@ namespace primal::ui
             if (const Json* b = j.Find("bindings"))
             {
                 if (b->kind != Json::Kind::Arr) { error = "node '" + node.id + "': 'bindings' must be an array"; return false; }
-                for (const Json& e : b->arr)
+                for (const auto& ep : b->arr)
                 {
+                    const Json& e = *ep;
                     const Json* path = e.Find("path");
                     const Json* prop = e.Find("property");
                     if (e.kind != Json::Kind::Obj || !path || !prop
@@ -607,7 +612,7 @@ namespace primal::ui
                 if (c->kind != Json::Kind::Arr) { error = "node '" + node.id + "': 'children' must be an array"; return false; }
                 node.children.resize(c->arr.size());
                 for (size_t i = 0; i < c->arr.size(); ++i)
-                    if (!ParseNode(c->arr[i], node.children[i], depth + 1, error)) return false;
+                    if (!ParseNode(*c->arr[i], node.children[i], depth + 1, error)) return false;
             }
             return true;
         }
@@ -710,7 +715,7 @@ namespace primal::ui
             for (const auto& kv : obj.obj)
             {
                 std::string val;
-                if (!JsonScalarToString(kv.second, val))
+                if (!JsonScalarToString(*kv.second, val))
                 {
                     error = "value for '" + kv.first + "' must be a scalar";
                     return false;
@@ -758,7 +763,7 @@ namespace primal::ui
                 for (const auto& kv : roles->obj)
                 {
                     std::map<std::string, std::string> props;
-                    if (!ParseStringMap(kv.second, props, error))
+                    if (!ParseStringMap(*kv.second, props, error))
                     {
                         error = "roles." + kv.first + ": " + error;
                         return false;
@@ -795,7 +800,7 @@ namespace primal::ui
             for (const auto& kv : comps->obj)
             {
                 UiNode tmpl;
-                if (!ParseNode(kv.second, tmpl, 0, error))
+                if (!ParseNode(*kv.second, tmpl, 0, error))
                 {
                     error = "components." + kv.first + ": " + error;
                     return false;
@@ -851,7 +856,7 @@ namespace primal::ui
                 for (const auto& kv : comps->obj)
                 {
                     UiNode tmpl;
-                    if (!ParseNode(kv.second, tmpl, 0, error))
+                    if (!ParseNode(*kv.second, tmpl, 0, error))
                     {
                         error = "components." + kv.first + ": " + error;
                         return false;
