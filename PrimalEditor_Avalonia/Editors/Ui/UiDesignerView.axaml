@@ -1,0 +1,81 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="using:PrimalEditor_Avalonia.Editors.Ui"
+             x:Class="PrimalEditor_Avalonia.Editors.Ui.UiDesignerView"
+             x:DataType="ui:UiDesignerViewModel"
+             Background="{DynamicResource VoidBrush}">
+
+  <Grid ColumnDefinitions="240,*,280" RowDefinitions="Auto,*" Margin="6">
+
+    <StackPanel Grid.Row="0" Grid.ColumnSpan="3" Orientation="Horizontal" Spacing="8" Margin="0,0,0,6">
+      <TextBlock Text="UI DESIGNER" FontWeight="SemiBold" VerticalAlignment="Center"
+                 Foreground="{DynamicResource ElectricBlueBrush}"/>
+      <ComboBox Width="120" ItemsSource="{Binding PresetSizes}"
+                SelectionChanged="OnPresetSizeChanged"/>
+      <TextBlock Text="Scale" VerticalAlignment="Center"/>
+      <ComboBox Width="80" SelectionChanged="OnScaleChanged">
+        <ComboBoxItem Content="100%" Tag="1" IsSelected="True"/>
+        <ComboBoxItem Content="150%" Tag="1.5"/>
+        <ComboBoxItem Content="200%" Tag="2"/>
+      </ComboBox>
+      <TextBlock Text="Theme" VerticalAlignment="Center"/>
+      <ComboBox Width="220" ItemsSource="{Binding ThemeOptions}"
+                SelectedItem="{Binding SelectedThemePath}"/>
+      <Button Content="Refresh" Click="OnRefreshClick"/>
+      <TextBlock Text="{Binding Status}" VerticalAlignment="Center"
+                 Foreground="{DynamicResource MutedTextBrush}" Margin="8,0,0,0"/>
+    </StackPanel>
+
+    <!-- Tree -->
+    <Border Grid.Row="1" Grid.Column="0" Classes="floating" Margin="0,0,4,0" Padding="4">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Spacing="4" Margin="0,4,0,0">
+          <Button Content="+Text" Click="OnAddText"/>
+          <Button Content="+Btn" Click="OnAddButton"/>
+          <Button Content="+Card" Click="OnAddCard"/>
+        </StackPanel>
+        <TreeView ItemsSource="{Binding TreeRoots}"
+                  SelectedItem="{Binding SelectedNode, Mode=TwoWay}">
+          <TreeView.ItemTemplate>
+            <TreeDataTemplate ItemsSource="{Binding Children}">
+              <TextBlock Text="{Binding Display}"/>
+            </TreeDataTemplate>
+          </TreeView.ItemTemplate>
+        </TreeView>
+      </DockPanel>
+    </Border>
+
+    <!-- Canvas -->
+    <Border Grid.Row="1" Grid.Column="1" Classes="floating" Margin="2,0" Padding="2">
+      <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+        <ui:UiCanvasControl Width="{Binding PreviewWidth}" Height="{Binding PreviewHeight}"
+                            Preview="{Binding Preview}"
+                            HasSelection="{Binding HasSelectionRect}"
+                            SelX="{Binding SelectionX}" SelY="{Binding SelectionY}"
+                            SelW="{Binding SelectionW}" SelH="{Binding SelectionH}"
+                            DataContext="{Binding}"/>
+      </ScrollViewer>
+    </Border>
+
+    <!-- Props -->
+    <Border Grid.Row="1" Grid.Column="2" Classes="floating" Margin="4,0,0,0" Padding="8">
+      <StackPanel Spacing="8">
+        <TextBlock Text="PROPERTIES" FontWeight="SemiBold"
+                   Foreground="{DynamicResource ElectricBlueBrush}"/>
+        <TextBlock Text="{Binding SelectedNode.Display}" TextWrapping="Wrap"/>
+        <TextBox PlaceholderText="property key" Text="{Binding SelectedPropKey}"/>
+        <TextBox PlaceholderText="value" Text="{Binding SelectedPropValue}" AcceptsReturn="True" Height="60"/>
+        <Button Content="Apply Property" Click="OnApplyProp"/>
+        <Separator/>
+        <TextBlock Text="BINDING" FontWeight="SemiBold"
+                   Foreground="{DynamicResource ElectricBlueBrush}"/>
+        <TextBox PlaceholderText="path e.g. player.health" Text="{Binding BindingPath}"/>
+        <TextBox PlaceholderText="property e.g. text" Text="{Binding BindingProperty}"/>
+        <Button Content="Apply Binding" Click="OnApplyBinding"/>
+        <Separator/>
+        <TextBlock Text="Drag canvas to move (offset); corner handle to resize."
+                   TextWrapping="Wrap" Opacity="0.7" FontSize="11"/>
+      </StackPanel>
+    </Border>
+  </Grid>
+</UserControl>

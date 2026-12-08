@@ -14,6 +14,8 @@
 namespace
 {
     std::unique_ptr<primal::ui::UiRuntime> g_ui;
+    std::uint32_t g_layout_w = 1280;
+    std::uint32_t g_layout_h = 720;
 
     primal::graphics::StandardRenderPipeline* GetPipeline()
     {
@@ -77,9 +79,11 @@ EDITOR_INTERFACE std::uint32_t UiHasDocument(void)
 EDITOR_INTERFACE void UiLayout(std::uint32_t width_px, std::uint32_t height_px, float content_scale)
 {
     if (!g_ui) return;
+    g_layout_w = width_px > 0 ? width_px : 1u;
+    g_layout_h = height_px > 0 ? height_px : 1u;
     primal::ui::UiLayoutViewport vp;
-    vp.widthPx = width_px > 0 ? static_cast<float>(width_px) : 1.f;
-    vp.heightPx = height_px > 0 ? static_cast<float>(height_px) : 1.f;
+    vp.widthPx = static_cast<float>(g_layout_w);
+    vp.heightPx = static_cast<float>(g_layout_h);
     vp.contentScale = content_scale > 0.f ? content_scale : 1.f;
     g_ui->LayoutAndBuild(vp);
     if (auto* pipe = GetPipeline())
@@ -317,4 +321,52 @@ EDITOR_INTERFACE std::uint32_t UiLoadComponentLibraryFile(const char* path)
 EDITOR_INTERFACE void UiClearComponentLibrary(void)
 {
     if (g_ui) g_ui->ClearComponentLibrary();
+}
+
+EDITOR_INTERFACE std::uint32_t UiCopyRasterRgba(std::uint8_t* dst, std::uint32_t capacity,
+                                                std::uint32_t* out_w, std::uint32_t* out_h)
+{
+    if (!g_ui || !dst || !out_w || !out_h) return 0;
+    const std::uint32_t w = g_layout_w > 0 ? g_layout_w : 1u;
+    const std::uint32_t h = g_layout_h > 0 ? g_layout_h : 1u;
+    const std::uint64_t need = static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) * 4ull;
+    if (need == 0 || need > capacity) return 0;
+    primal::ui::UiSoftwareImage img;
+    img.width = static_cast<int>(w);
+    img.height = static_cast<int>(h);
+    RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u);
+    if (img.rgba.size() < need) return 0;
+    std::memcpy(dst, img.rgba.data(), static_cast<std::size_t>(need));
+    *out_w = w;
+    *out_h = h;
+    return 1;
+}
+
+EDITOR_INTERFACE std::uint32_t UiGetNodeRect(const char* node_id,
+                                             float* out_x, float* out_y,
+                                             float* out_w, float* out_h)
+{
+    if (!g_ui || !node_id || !*node_id || !out_x || !out_y || !out_w || !out_h) return 0;
+    const auto& layout = g_ui->LastLayout();
+    const auto it = layout.rects.find(node_id);
+    if (it == layout.rects.end()) return 0;
+    *out_x = it->second.x;
+    *out_y = it->second.y;
+    *out_w = it->second.w;
+    *out_h = it->second.h;
+    return 1;
+}
+
+EDITOR_INTERFACE std::uint32_t UiHitTest(float x_px, float y_px, char* dst, std::uint32_t capacity)
+{
+    if (!g_ui || !dst || capacity == 0) return 0;
+    dst[0] = '\0';
+    const auto id = g_ui->Input().HitTest(g_ui->Document(), g_ui->LastLayout(),
+                                          { x_px, y_px });
+    if (id.empty()) return 0;
+    const std::uint32_t n = static_cast<std::uint32_t>(id.size());
+    const std::uint32_t copy = n < capacity - 1 ? n : capacity - 1;
+    std::memcpy(dst, id.data(), copy);
+    dst[copy] = '\0';
+    return copy;
 }

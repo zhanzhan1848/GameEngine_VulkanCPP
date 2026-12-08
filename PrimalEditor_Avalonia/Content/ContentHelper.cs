@@ -77,6 +77,7 @@ public static class ContentHelper
         if (Array.IndexOf(PfxEmitterExts, ext) >= 0) return AssetType.PfxEmitter;
         if (Array.IndexOf(PcgExts, ext) >= 0) return AssetType.Pcg;
         if (ext == ".pseq") return AssetType.Sequence;
+        if (fileName.EndsWith(".pui.json", StringComparison.Ordinal)) return AssetType.UiDocument;
         return AssetType.Unknown;
     }
 

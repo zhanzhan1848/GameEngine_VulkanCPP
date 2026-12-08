@@ -23,6 +23,7 @@ public enum AssetType
     PfxEmitter,
     Pcg,
     Sequence,
+    UiDocument,
 }
 
 public class ImportedAsset

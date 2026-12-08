@@ -444,6 +444,9 @@ sealed class Program
         Editors.AssetEditorRegistry.Register(
             Native.AssetType.PfxEmitter,
             info => ViewModels.PFX.PfxEmitterEditorViewModel.Current);
+        Editors.AssetEditorRegistry.Register(
+            Native.AssetType.UiDocument,
+            info => new Editors.Ui.UiDesignerViewModel());
     }
 
     private static int RunSerializationVerification()

@@ -13,6 +13,8 @@ on:
       - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'Testing/RuntimeUI/**'
       - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia/Editors/Ui/**'
+      - 'PrimalEditor_Avalonia/Native/UiRuntimeNative.cs'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
   pull_request:
     branches: [dev]
@@ -24,6 +26,8 @@ on:
       - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'Testing/RuntimeUI/**'
       - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia/Editors/Ui/**'
+      - 'PrimalEditor_Avalonia/Native/UiRuntimeNative.cs'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
   workflow_dispatch:
 
@@ -44,7 +48,7 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - name: C# UiDocument / Theme
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests"
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests"
       - name: Native deps
         run: |
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
@@ -144,4 +148,4 @@ jobs:
       - name: ctest
         run: ctest --test-dir Darwin/Debug -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestUiTheme|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
       - name: C# UiDocument / Theme
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests"
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests"

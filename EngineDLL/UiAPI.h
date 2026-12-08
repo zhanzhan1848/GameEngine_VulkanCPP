@@ -74,6 +74,18 @@ EDITOR_INTERFACE void UiClearTheme(void);
 EDITOR_INTERFACE std::uint32_t UiLoadComponentLibraryFile(const char* path);
 EDITOR_INTERFACE void UiClearComponentLibrary(void);
 
+// ---- S3 Designer 预览 -----------------------------------------------------------------
+// 软件栅格到调用方缓冲（RGBA8 row-major）。capacity 为字节数；过小返回 0。
+// 成功写入 *out_w/*out_h 并返回 1。需先 UiLayout。
+EDITOR_INTERFACE std::uint32_t UiCopyRasterRgba(std::uint8_t* dst, std::uint32_t capacity,
+                                                std::uint32_t* out_w, std::uint32_t* out_h);
+// 查询节点布局矩形（物理像素，左上原点）。返回 1=命中。
+EDITOR_INTERFACE std::uint32_t UiGetNodeRect(const char* node_id,
+                                             float* out_x, float* out_y,
+                                             float* out_w, float* out_h);
+// 命中测试：返回最上层节点 id 长度；未命中返回 0。
+EDITOR_INTERFACE std::uint32_t UiHitTest(float x_px, float y_px, char* dst, std::uint32_t capacity);
+
 #ifdef __cplusplus
 }
 #endif

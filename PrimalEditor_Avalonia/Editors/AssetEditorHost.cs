@@ -58,6 +58,7 @@ public class AssetEditorHost : Window
         ViewModels.PFX.PfxEmitterEditorViewModel => new Views.PFX.PfxEmitterEditorView { DataContext = vm },
         Prefab.PrefabInspectorViewModel => new Prefab.PrefabInspectorView { DataContext = vm },
         Pcg.PcgEditorViewModel => new Pcg.PcgEditorView { DataContext = vm },
+        Ui.UiDesignerViewModel => new Ui.UiDesignerView { DataContext = vm },
         _ => null,
     };
 
