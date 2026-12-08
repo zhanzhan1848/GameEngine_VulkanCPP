@@ -265,6 +265,7 @@ namespace primal::ui
         const UiWidgetState* st = input_.State(node.id);
         const bool hovered = st && st->hovered;
         const bool pressed = st && st->pressed;
+        const bool focused = st && st->focused;
         const bool disabled = st && st->disabled;
 
         if (node.type == UiNodeType::Button)
@@ -274,6 +275,12 @@ namespace primal::ui
             else if (pressed) { c.r *= 0.7f; c.g *= 0.7f; c.b *= 0.7f; }
             else if (hovered) { c.r = std::min(1.f, c.r * 1.15f); c.g = std::min(1.f, c.g * 1.15f); c.b = std::min(1.f, c.b * 1.15f); }
             draw_.AddRect(r, c, 4.f, node.id);
+        }
+        else if (node.type == UiNodeType::TextInput)
+        {
+            ColorRGBA field = bg.a > 0.f ? bg : ColorRGBA{ 0.12f, 0.13f, 0.16f, 0.95f };
+            if (disabled) field = { 0.25f, 0.25f, 0.25f, 0.9f };
+            draw_.AddRect(r, field, 3.f, node.id);
         }
         else if (node.type == UiNodeType::Panel || node.type == UiNodeType::Flex)
         {
@@ -328,7 +335,22 @@ namespace primal::ui
         if (node.type == UiNodeType::Text || node.type == UiNodeType::Button
             || node.type == UiNodeType::TextInput)
         {
-            DrawTextInRect(node, r, EffectiveProp(node, "text", ""));
+            std::string text = EffectiveProp(node, "text", "");
+            if (node.type == UiNodeType::TextInput && st && !st->text.empty())
+                text = st->text;
+            DrawTextInRect(node, r, text);
+        }
+
+        if (focused && (node.type == UiNodeType::Button || node.type == UiNodeType::Slider
+                        || node.type == UiNodeType::TextInput))
+        {
+            // 焦点环：四边线（S2 视觉可辨，无独立 stroke 原语）
+            const ColorRGBA ring{ 1.f, 0.85f, 0.2f, 1.f };
+            const float t = 2.f * std::max(1.f, last_vp_.contentScale);
+            draw_.AddLine({ r.x, r.y }, { r.x + r.w, r.y }, ring, t, node.id);
+            draw_.AddLine({ r.x + r.w, r.y }, { r.x + r.w, r.y + r.h }, ring, t, node.id);
+            draw_.AddLine({ r.x + r.w, r.y + r.h }, { r.x, r.y + r.h }, ring, t, node.id);
+            draw_.AddLine({ r.x, r.y + r.h }, { r.x, r.y }, ring, t, node.id);
         }
 
         if (node.type == UiNodeType::StatusBadge)
@@ -476,6 +498,7 @@ namespace primal::ui
 
     bool UiRuntime::ProcessPointer(const UiPointerEvent& ev)
     {
+        const UiNodeId focusBefore = input_.FocusedId();
         const UiInputResult r = input_.Process(doc_, layout_, ev);
         if (!r.clickedId.empty())
         {
@@ -485,9 +508,51 @@ namespace primal::ui
             e.type = "click";
             events_.push_back(std::move(e));
         }
+        if (input_.FocusedId() != focusBefore)
+            draw_dirty_ = true;
         for (const auto& d : r.diagnostics)
             diags_.push_back(d);
         return r.consumed;
+    }
+
+    bool UiRuntime::MoveFocus(UiFocusDir dir)
+    {
+        if (!input_.MoveFocus(doc_, layout_, dir)) return false;
+        draw_dirty_ = true;
+        return true;
+    }
+
+    void UiRuntime::SetFocus(const UiNodeId& id)
+    {
+        input_.SetFocus(doc_, id);
+        draw_dirty_ = true;
+    }
+
+    void UiRuntime::ClearFocus()
+    {
+        input_.ClearFocus();
+        draw_dirty_ = true;
+    }
+
+    bool UiRuntime::ProcessTextInput(char32_t codepoint)
+    {
+        if (!input_.ProcessTextInput(doc_, codepoint)) return false;
+        draw_dirty_ = true;
+        return true;
+    }
+
+    bool UiRuntime::ProcessBackspace()
+    {
+        if (!input_.ProcessBackspace(doc_)) return false;
+        draw_dirty_ = true;
+        return true;
+    }
+
+    bool UiRuntime::MoveFocusGamepad(float axisX, float axisY)
+    {
+        if (!input_.MoveFocusGamepad(doc_, layout_, axisX, axisY)) return false;
+        draw_dirty_ = true;
+        return true;
     }
 
     UiNodeId UiRuntime::ConsumeClicked()

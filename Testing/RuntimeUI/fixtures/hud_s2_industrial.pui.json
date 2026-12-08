@@ -55,6 +55,24 @@
               "background": "#2A8F4AFF"
             },
             "bindings": [{ "path": "device.alarm", "property": "text" }]
+          },
+          {
+            "id": "ackBtn",
+            "type": "Button",
+            "properties": {
+              "text": "确认告警",
+              "height": "36",
+              "focusOrder": "1"
+            }
+          },
+          {
+            "id": "noteInput",
+            "type": "TextInput",
+            "properties": {
+              "text": "备注…",
+              "height": "32",
+              "focusOrder": "2"
+            }
           }
         ]
       },

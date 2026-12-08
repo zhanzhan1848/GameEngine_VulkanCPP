@@ -1,6 +1,10 @@
 #include "UiInput.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
+#include <vector>
 
 namespace primal::ui
 {
@@ -9,6 +13,7 @@ namespace primal::ui
         states_.clear();
         pressed_id_.clear();
         hover_id_.clear();
+        focus_id_.clear();
     }
 
     void UiInputRouter::SyncDisabled(const UiDocument& doc)
@@ -24,7 +29,20 @@ namespace primal::ui
 
     bool UiInputRouter::IsInteractive(UiNodeType t)
     {
-        return t == UiNodeType::Button || t == UiNodeType::Slider;
+        return t == UiNodeType::Button || t == UiNodeType::Slider || t == UiNodeType::TextInput;
+    }
+
+    bool UiInputRouter::IsFocusable(UiNodeType t)
+    {
+        return t == UiNodeType::Button || t == UiNodeType::Slider || t == UiNodeType::TextInput;
+    }
+
+    int UiInputRouter::FocusOrderOf(const UiNode& n)
+    {
+        float f = 0.f;
+        if (!ParseUiFloat(n.Prop("focusOrder", ""), f))
+            return std::numeric_limits<int>::max() / 4; // 未声明排后
+        return static_cast<int>(f);
     }
 
     UiNodeId UiInputRouter::HitTest(const UiDocument& doc, const UiLayoutResult& layout, Vec2 pos) const
@@ -146,6 +164,7 @@ namespace primal::ui
                 {
                     result.clickedId = pressed_id_;
                     result.consumed = true;
+                    SetFocus(doc, pressed_id_);
                 }
                 else
                 {
@@ -185,5 +204,151 @@ namespace primal::ui
         }
 
         return result;
+    }
+
+    void UiInputRouter::ClearFocus()
+    {
+        if (!focus_id_.empty())
+        {
+            MutableState(focus_id_).focused = false;
+            focus_id_.clear();
+        }
+    }
+
+    void UiInputRouter::SetFocus(const UiDocument& doc, const UiNodeId& id)
+    {
+        (void)doc;
+        if (id == focus_id_) return;
+        ClearFocus();
+        if (id.empty()) return;
+        focus_id_ = id;
+        MutableState(id).focused = true;
+    }
+
+    bool UiInputRouter::MoveFocus(const UiDocument& doc, const UiLayoutResult& layout, UiFocusDir dir)
+    {
+        struct Entry { UiNodeId id; int order; Rect rect; };
+        std::vector<Entry> entries;
+        ForEachNode(doc.root, [&](const UiNode& n) {
+            if (!IsFocusable(n.type) || !n.layout.visible) return;
+            auto st = states_.find(n.id);
+            if (st != states_.end() && st->second.disabled) return;
+            auto rit = layout.rects.find(n.id);
+            if (rit == layout.rects.end()) return;
+            entries.push_back({ n.id, FocusOrderOf(n), rit->second });
+        });
+        if (entries.empty()) return false;
+
+        if (dir == UiFocusDir::Next || dir == UiFocusDir::Prev)
+        {
+            std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+                if (a.order != b.order) return a.order < b.order;
+                return a.id < b.id;
+            });
+            int idx = 0;
+            for (std::size_t i = 0; i < entries.size(); ++i)
+                if (entries[i].id == focus_id_) { idx = static_cast<int>(i); break; }
+            if (focus_id_.empty())
+                idx = dir == UiFocusDir::Next ? -1 : 0;
+            const int n = static_cast<int>(entries.size());
+            const int next = dir == UiFocusDir::Next ? (idx + 1) % n : (idx - 1 + n) % n;
+            SetFocus(doc, entries[static_cast<std::size_t>(next)].id);
+            return true;
+        }
+
+        // 方向：在焦点中心沿轴找最近同向控件
+        Rect cur{};
+        bool have = false;
+        for (const auto& e : entries)
+            if (e.id == focus_id_) { cur = e.rect; have = true; break; }
+        if (!have)
+        {
+            SetFocus(doc, entries.front().id);
+            return true;
+        }
+        const float cx = cur.x + cur.w * 0.5f;
+        const float cy = cur.y + cur.h * 0.5f;
+        float best = 1e30f;
+        UiNodeId bestId;
+        for (const auto& e : entries)
+        {
+            if (e.id == focus_id_) continue;
+            const float ex = e.rect.x + e.rect.w * 0.5f;
+            const float ey = e.rect.y + e.rect.h * 0.5f;
+            float dx = ex - cx, dy = ey - cy;
+            bool ok = false;
+            switch (dir)
+            {
+            case UiFocusDir::Left: ok = dx < -1.f && std::fabs(dy) <= std::fabs(dx); break;
+            case UiFocusDir::Right: ok = dx > 1.f && std::fabs(dy) <= std::fabs(dx); break;
+            case UiFocusDir::Up: ok = dy < -1.f && std::fabs(dx) <= std::fabs(dy); break;
+            case UiFocusDir::Down: ok = dy > 1.f && std::fabs(dx) <= std::fabs(dy); break;
+            default: break;
+            }
+            if (!ok) continue;
+            const float d = dx * dx + dy * dy;
+            if (d < best) { best = d; bestId = e.id; }
+        }
+        if (bestId.empty()) return false;
+        SetFocus(doc, bestId);
+        return true;
+    }
+
+    bool UiInputRouter::ProcessTextInput(const UiDocument& doc, char32_t codepoint)
+    {
+        if (focus_id_.empty() || codepoint == 0) return false;
+        const UiNode* node = nullptr;
+        ForEachNode(doc.root, [&](const UiNode& n) {
+            if (!node && n.id == focus_id_) node = &n;
+        });
+        if (!node || node->type != UiNodeType::TextInput) return false;
+        auto& st = MutableState(focus_id_);
+        if (st.text.empty()) st.text = node->Prop("text", "");
+        // UTF-8 encode
+        char buf[5]{};
+        if (codepoint < 0x80) { buf[0] = static_cast<char>(codepoint); }
+        else if (codepoint < 0x800)
+        {
+            buf[0] = static_cast<char>(0xC0 | (codepoint >> 6));
+            buf[1] = static_cast<char>(0x80 | (codepoint & 0x3F));
+        }
+        else if (codepoint < 0x10000)
+        {
+            buf[0] = static_cast<char>(0xE0 | (codepoint >> 12));
+            buf[1] = static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
+            buf[2] = static_cast<char>(0x80 | (codepoint & 0x3F));
+        }
+        else return true; // 消费但不写入四字节以上
+        st.text += buf;
+        return true;
+    }
+
+    bool UiInputRouter::ProcessBackspace(const UiDocument& doc)
+    {
+        if (focus_id_.empty()) return false;
+        const UiNode* node = nullptr;
+        ForEachNode(doc.root, [&](const UiNode& n) {
+            if (!node && n.id == focus_id_) node = &n;
+        });
+        if (!node || node->type != UiNodeType::TextInput) return false;
+        auto& st = MutableState(focus_id_);
+        if (st.text.empty()) st.text = node->Prop("text", "");
+        if (st.text.empty()) return true;
+        // 删一个 UTF-8 码点
+        std::size_t i = st.text.size();
+        do { --i; } while (i > 0 && (static_cast<unsigned char>(st.text[i]) & 0xC0) == 0x80);
+        st.text.erase(i);
+        return true;
+    }
+
+    bool UiInputRouter::MoveFocusGamepad(const UiDocument& doc, const UiLayoutResult& layout,
+                                         float axisX, float axisY)
+    {
+        // S2 预留：阈值死区映射到方向键语义。
+        constexpr float kDead = 0.5f;
+        if (std::fabs(axisX) < kDead && std::fabs(axisY) < kDead) return false;
+        if (std::fabs(axisX) >= std::fabs(axisY))
+            return MoveFocus(doc, layout, axisX > 0.f ? UiFocusDir::Right : UiFocusDir::Left);
+        return MoveFocus(doc, layout, axisY > 0.f ? UiFocusDir::Down : UiFocusDir::Up);
     }
 }

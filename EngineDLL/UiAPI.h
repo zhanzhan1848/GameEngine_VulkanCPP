@@ -55,6 +55,19 @@ EDITOR_INTERFACE void UiClearWorldAnchors(void);
 EDITOR_INTERFACE std::uint32_t UiSetChartSamples(const char* node_id, const float* samples,
                                                  std::uint32_t count);
 
+// ---- S2 焦点 / TextInput / 手柄预留 -----------------------------------------
+// dir: 0=Next 1=Prev 2=Left 3=Right 4=Up 5=Down。返回 1=已移动焦点。
+EDITOR_INTERFACE std::uint32_t UiMoveFocus(std::uint32_t dir);
+EDITOR_INTERFACE void UiSetFocus(const char* node_id);
+EDITOR_INTERFACE void UiClearFocus(void);
+// 写入当前焦点 id；返回长度（无焦点=0）。
+EDITOR_INTERFACE std::uint32_t UiFocusedId(char* dst, std::uint32_t capacity);
+// IME/键盘提交码点（BMP）；返回 1=已写入 TextInput。
+EDITOR_INTERFACE std::uint32_t UiProcessTextInput(std::uint32_t codepoint);
+EDITOR_INTERFACE std::uint32_t UiProcessBackspace(void);
+// 手柄轴死区→焦点方向；返回 1=已移动。
+EDITOR_INTERFACE std::uint32_t UiMoveFocusGamepad(float axis_x, float axis_y);
+
 #ifdef __cplusplus
 }
 #endif

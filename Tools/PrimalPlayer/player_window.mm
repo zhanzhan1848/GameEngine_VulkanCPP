@@ -47,6 +47,10 @@ float g_pointer_y = 0.f;
 int g_pointer_buttons = 0;
 int g_pointer_pressed = 0;
 int g_pointer_released = 0;
+int g_ui_tab_pressed = 0;
+int g_ui_shift_tab_pressed = 0;
+int g_ui_backspace_pressed = 0;
+unsigned g_ui_text_codepoint = 0;
 
 void UpdateActivity(PlayerActivity::Reason reason, bool blocked) {
     if (!g_activity.Set(reason, blocked)) return;
@@ -55,6 +59,8 @@ void UpdateActivity(PlayerActivity::Reason reason, bool blocked) {
     g_look_dx = g_look_dy = g_scroll_dy = 0;
     g_dragging = false;
     g_pointer_buttons = g_pointer_pressed = g_pointer_released = 0;
+    g_ui_tab_pressed = g_ui_shift_tab_pressed = g_ui_backspace_pressed = 0;
+    g_ui_text_codepoint = 0;
     PlayerAudioSetSuspended(PlayerActivity::Suspended(g_activity.Snapshot()));
 }
 
@@ -85,6 +91,7 @@ unsigned KeyCodeBit(NSEvent* event)
         case 125: return kPlayerKeyDownArrow;
         case 123: return kPlayerKeyLeftArrow;
         case 124: return kPlayerKeyRightArrow;
+        case 48: return kPlayerKeyTab;
         default: return 0;
     }
 }
@@ -195,9 +202,27 @@ void PlayerWorldMenuStatus(const char* text) {
         SetShouldClose();
         return;
     }
+    if (event.keyCode == 48) { // Tab
+        const bool shift = (event.modifierFlags & NSEventModifierFlagShift) != 0;
+        if (shift) g_ui_shift_tab_pressed = 1;
+        else g_ui_tab_pressed = 1;
+        SetKeys(event, g_keys | kPlayerKeyTab);
+        return;
+    }
+    if (event.keyCode == 51) { // Backspace
+        g_ui_backspace_pressed = 1;
+        return;
+    }
     const unsigned bit = KeyCodeBit(event);
     if (bit != 0) {
         SetKeys(event, g_keys | bit);
+        return;
+    }
+    // 文本 / IME 提交：取 characters 首码点（控制字符跳过）
+    NSString* chars = event.characters;
+    if (chars.length > 0) {
+        const unichar c = [chars characterAtIndex:0];
+        if (c >= 32) g_ui_text_codepoint = c;
         return;
     }
     [super keyDown:event];
@@ -339,11 +364,17 @@ void PlayerWindowPollInput(PlayerInputState* out)
     out->pointer_buttons = g_pointer_buttons;
     out->pointer_pressed = g_pointer_pressed;
     out->pointer_released = g_pointer_released;
+    out->ui_tab_pressed = g_ui_tab_pressed;
+    out->ui_shift_tab_pressed = g_ui_shift_tab_pressed;
+    out->ui_backspace_pressed = g_ui_backspace_pressed;
+    out->ui_text_codepoint = g_ui_text_codepoint;
     g_look_dx = 0.f;
     g_look_dy = 0.f;
     g_scroll_dy = 0.f;
     g_pointer_pressed = 0;
     g_pointer_released = 0;
+    g_ui_tab_pressed = g_ui_shift_tab_pressed = g_ui_backspace_pressed = 0;
+    g_ui_text_codepoint = 0;
 }
 
 unsigned PlayerWindowKeysAtTime(int64_t boundary_ns)

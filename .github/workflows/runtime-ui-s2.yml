@@ -60,9 +60,9 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
       - name: Build UI unit tests
-        run: cmake --build build --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestPlayerWindowHost --parallel 4
+        run: cmake --build build --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestPlayerWindowHost --parallel 4
       - name: ctest Headless
-        run: ctest --test-dir build -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+        run: ctest --test-dir build -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
 
   windows:
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
@@ -125,10 +125,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build tests
         shell: powershell
-        run: cmake --build build-rui --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestPlayerWindowHost --config Release
+        run: cmake --build build-rui --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestPlayerWindowHost --config Release
       - name: ctest Headless
         shell: powershell
-        run: ctest --test-dir build-rui -C Release -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+        run: ctest --test-dir build-rui -C Release -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
 
   play:
     runs-on: macos-15
@@ -147,9 +147,9 @@ jobs:
       - name: Build tests + Player
         run: |
           if ! xcrun -sdk macosx metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
-          cmake --build Darwin/Debug --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestPlayerWindowHost PrimalPlayer --parallel 3
+          cmake --build Darwin/Debug --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestPlayerWindowHost PrimalPlayer --parallel 3
       - name: ctest
-        run: ctest --test-dir Darwin/Debug -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+        run: ctest --test-dir Darwin/Debug -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
       - name: Player capabilities
         run: |
           out=$(Darwin/Debug/PrimalPlayer --capabilities)

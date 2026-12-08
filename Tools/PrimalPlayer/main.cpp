@@ -267,6 +267,9 @@ std::uint32_t UiSetBindingValue(const char* path, const char* utf8_value);
 void          UiClearBindings(void);
 std::uint32_t UiConsumeEvent(char* type_dst, std::uint32_t type_cap,
                              char* id_dst, std::uint32_t id_cap);
+std::uint32_t UiMoveFocus(std::uint32_t dir);
+std::uint32_t UiProcessTextInput(std::uint32_t codepoint);
+std::uint32_t UiProcessBackspace(void);
 
 // character-animation S1：--animation-trace 缓冲（文件级：InjectScene 与主循环
 // 共用；trace 目标 = 注入时解析出的首个动画实体）。
@@ -3035,6 +3038,24 @@ extern "C" int player_main(int argc, char** argv)
             consumed |= UiProcessPointer(input.pointer_x, input.pointer_y, 0u, 0u);
             if (input.pointer_released)
                 consumed |= UiProcessPointer(input.pointer_x, input.pointer_y, 2u, 0u);
+            // S2 焦点：Tab / Shift+Tab / 方向键上升沿；TextInput 码点与退格。
+            static unsigned s_ui_prev_keys = 0;
+            const unsigned arrowMask = kPlayerKeyLeftArrow | kPlayerKeyRightArrow
+                | kPlayerKeyUpArrow | kPlayerKeyDownArrow;
+            const unsigned arrowEdge = (input.keys & ~s_ui_prev_keys) & arrowMask;
+            s_ui_prev_keys = input.keys;
+            if (input.ui_tab_pressed)
+                consumed |= UiMoveFocus(0u);
+            if (input.ui_shift_tab_pressed)
+                consumed |= UiMoveFocus(1u);
+            if (arrowEdge & kPlayerKeyLeftArrow) consumed |= UiMoveFocus(2u);
+            if (arrowEdge & kPlayerKeyRightArrow) consumed |= UiMoveFocus(3u);
+            if (arrowEdge & kPlayerKeyUpArrow) consumed |= UiMoveFocus(4u);
+            if (arrowEdge & kPlayerKeyDownArrow) consumed |= UiMoveFocus(5u);
+            if (input.ui_backspace_pressed)
+                consumed |= UiProcessBackspace();
+            if (input.ui_text_codepoint)
+                consumed |= UiProcessTextInput(input.ui_text_codepoint);
             if (consumed || (input.pointer_buttons & 1)) {
                 char clicked[128]{};
                 if (UiConsumeClicked(clicked, sizeof clicked) && clicked[0])

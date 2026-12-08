@@ -26,12 +26,19 @@ namespace
     int g_pointer_buttons = 0;
     int g_pointer_pressed = 0;
     int g_pointer_released = 0;
+    int g_ui_tab_pressed = 0;
+    int g_ui_shift_tab_pressed = 0;
+    int g_ui_backspace_pressed = 0;
+    unsigned g_ui_text_codepoint = 0;
     bool g_created = false;
 
     unsigned ToPlayerKeys(unsigned hostBits)
     {
-        // 位定义已对齐 kPlayerKey* / kPwhKey*（低 11 位）。
-        return hostBits & ((1u << 11) - 1u);
+        using namespace primal::platform;
+        unsigned out = hostBits & ((1u << 11) - 1u); // WASD…arrows
+        if (hostBits & kPwhKeyTab) out |= kPlayerKeyTab;
+        if (hostBits & kPwhKeyShift) out |= kPlayerKeyShift;
+        return out;
     }
 }
 
@@ -58,6 +65,8 @@ void* PlayerWindowCreate(int width, int height, const char* title, int resizable
     g_dragging = 0;
     g_pointer_x = g_pointer_y = 0.f;
     g_pointer_buttons = g_pointer_pressed = g_pointer_released = 0;
+    g_ui_tab_pressed = g_ui_shift_tab_pressed = g_ui_backspace_pressed = 0;
+    g_ui_text_codepoint = 0;
     return g_host->GetNativeSurface().handle;
 }
 
@@ -115,6 +124,21 @@ int PlayerWindowPump(void)
         case ET::PointerWheel:
             g_scroll += e.wheelY;
             break;
+        case ET::KeyDown:
+            if (e.keyBits & primal::platform::kPwhKeyTab)
+            {
+                if (g_host && (g_host->KeysHeld() & primal::platform::kPwhKeyShift))
+                    g_ui_shift_tab_pressed = 1;
+                else
+                    g_ui_tab_pressed = 1;
+            }
+            break;
+        case ET::TextInput:
+            if (e.codepoint == 8 || e.codepoint == 127)
+                g_ui_backspace_pressed = 1;
+            else if (e.codepoint >= 32)
+                g_ui_text_codepoint = static_cast<unsigned>(e.codepoint);
+            break;
         default:
             break;
         }
@@ -137,8 +161,14 @@ void PlayerWindowPollInput(PlayerInputState* out)
     out->pointer_buttons = g_pointer_buttons;
     out->pointer_pressed = g_pointer_pressed;
     out->pointer_released = g_pointer_released;
+    out->ui_tab_pressed = g_ui_tab_pressed;
+    out->ui_shift_tab_pressed = g_ui_shift_tab_pressed;
+    out->ui_backspace_pressed = g_ui_backspace_pressed;
+    out->ui_text_codepoint = g_ui_text_codepoint;
     g_look_dx = g_look_dy = g_scroll = 0.f;
     g_pointer_pressed = g_pointer_released = 0;
+    g_ui_tab_pressed = g_ui_shift_tab_pressed = g_ui_backspace_pressed = 0;
+    g_ui_text_codepoint = 0;
 }
 
 unsigned PlayerWindowKeysAtTime(int64_t boundary_ns)

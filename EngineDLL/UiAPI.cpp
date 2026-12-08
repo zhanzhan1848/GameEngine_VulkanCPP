@@ -222,3 +222,65 @@ EDITOR_INTERFACE std::uint32_t UiSetChartSamples(const char* node_id, const floa
     g_ui->SetChartSamples(node_id, samples, count);
     return 1;
 }
+
+EDITOR_INTERFACE std::uint32_t UiMoveFocus(std::uint32_t dir)
+{
+    if (!g_ui) return 0;
+    using primal::ui::UiFocusDir;
+    UiFocusDir d = UiFocusDir::Next;
+    switch (dir)
+    {
+    case 1: d = UiFocusDir::Prev; break;
+    case 2: d = UiFocusDir::Left; break;
+    case 3: d = UiFocusDir::Right; break;
+    case 4: d = UiFocusDir::Up; break;
+    case 5: d = UiFocusDir::Down; break;
+    default: d = UiFocusDir::Next; break;
+    }
+    return g_ui->MoveFocus(d) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE void UiSetFocus(const char* node_id)
+{
+    if (!g_ui) return;
+    g_ui->SetFocus(node_id ? node_id : "");
+}
+
+EDITOR_INTERFACE void UiClearFocus(void)
+{
+    if (g_ui) g_ui->ClearFocus();
+}
+
+EDITOR_INTERFACE std::uint32_t UiFocusedId(char* dst, std::uint32_t capacity)
+{
+    if (!g_ui || !dst || capacity == 0) return 0;
+    const auto id = g_ui->FocusedId();
+    if (id.empty())
+    {
+        dst[0] = '\0';
+        return 0;
+    }
+    const std::uint32_t n = static_cast<std::uint32_t>(id.size());
+    const std::uint32_t copy = n < capacity - 1 ? n : capacity - 1;
+    std::memcpy(dst, id.data(), copy);
+    dst[copy] = '\0';
+    return copy;
+}
+
+EDITOR_INTERFACE std::uint32_t UiProcessTextInput(std::uint32_t codepoint)
+{
+    if (!g_ui || codepoint == 0) return 0;
+    return g_ui->ProcessTextInput(static_cast<char32_t>(codepoint)) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t UiProcessBackspace(void)
+{
+    if (!g_ui) return 0;
+    return g_ui->ProcessBackspace() ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t UiMoveFocusGamepad(float axis_x, float axis_y)
+{
+    if (!g_ui) return 0;
+    return g_ui->MoveFocusGamepad(axis_x, axis_y) ? 1u : 0u;
+}

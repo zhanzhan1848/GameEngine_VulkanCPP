@@ -5050,6 +5050,19 @@ add_test(NAME UnitTestUiWorldAnchor COMMAND UnitTestUiWorldAnchor)
 set_target_properties(UnitTestUiWorldAnchor PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
 
+# ---- runtime-ui S2: 焦点 / TextInput / 手柄预留 ----
+add_executable(UnitTestUiFocus
+    UI/TestUiFocus.cpp
+    ${UI_RUNTIME_SOURCES}
+)
+target_include_directories(UnitTestUiFocus PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/Engine
+    ${CMAKE_SOURCE_DIR}/third_party/stb)
+add_test(NAME UnitTestUiFocus COMMAND UnitTestUiFocus)
+set_target_properties(UnitTestUiFocus PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
 # ---- runtime-ui S1: PlayerWindowHost 契约（Headless；可选 --native）----
 set(PWH_TEST_SOURCES
     Platform/TestPlayerWindowHost.cpp

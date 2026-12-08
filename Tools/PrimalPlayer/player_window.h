@@ -25,6 +25,11 @@ typedef struct PlayerInputState {
     int pointer_buttons;   // bit0=left
     int pointer_pressed;   // 本帧按下边沿
     int pointer_released;  // 本帧抬起边沿
+    // runtime-ui S2：焦点/文本（边沿与码点本帧消费后清零）
+    int ui_tab_pressed;        // Tab
+    int ui_shift_tab_pressed;  // Shift+Tab
+    int ui_backspace_pressed;
+    unsigned ui_text_codepoint; // BMP；0=无
 } PlayerInputState;
 
 enum PlayerInputKey {
@@ -39,6 +44,7 @@ enum PlayerInputKey {
     kPlayerKeyDownArrow = 1u << 8,
     kPlayerKeyLeftArrow = 1u << 9,
     kPlayerKeyRightArrow = 1u << 10,
+    kPlayerKeyTab = 1u << 11,
 };
 
 // Creates the application, a titled window and its content view.

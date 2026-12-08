@@ -53,6 +53,19 @@ namespace primal::ui
         /// 处理指针；返回是否消费（拦截 3D）。
         bool ProcessPointer(const UiPointerEvent& ev);
 
+        /// 焦点导航（Tab/方向）；返回是否消费。
+        bool MoveFocus(UiFocusDir dir);
+        void SetFocus(const UiNodeId& id);
+        void ClearFocus();
+        UiNodeId FocusedId() const { return input_.FocusedId(); }
+
+        /// TextInput / IME 提交码点与退格；返回是否消费。
+        bool ProcessTextInput(char32_t codepoint);
+        bool ProcessBackspace();
+
+        /// 手柄焦点预留（死区→方向）。
+        bool MoveFocusGamepad(float axisX, float axisY);
+
         /// 最近一次点击的按钮 id（消费后清空）。
         UiNodeId ConsumeClicked();
 

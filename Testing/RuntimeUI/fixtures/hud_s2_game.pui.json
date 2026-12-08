@@ -67,6 +67,19 @@
         }
       },
       {
+        "id": "chatInput",
+        "type": "TextInput",
+        "properties": {
+          "layoutMode": "anchor",
+          "anchor": "left|bottom",
+          "offset": "16,-16",
+          "width": "280",
+          "height": "36",
+          "text": "聊天…",
+          "focusOrder": "3"
+        }
+      },
+      {
         "id": "headLabel",
         "type": "WorldAnchor",
         "properties": {
