@@ -1,16 +1,25 @@
 #pragma once
 #include "UiDocument.h"
 #include "UiDrawList.h"
+#include "UiEvaluator.h"
 #include "UiFontAtlas.h"
 #include "UiInput.h"
 #include "UiLayoutEngine.h"
 
+#include <cstdint>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace primal::ui
 {
+    struct UiRuntimeEvent
+    {
+        UiNodeId nodeId;
+        std::string type; // "click"
+    };
+
     class UiRuntime
     {
     public:
@@ -24,7 +33,18 @@ namespace primal::ui
         const std::vector<UiDiagnostic>& Diagnostics() const { return diags_; }
         UiInputRouter& Input() { return input_; }
 
+        /// 替换绑定上下文；触发绑定重算与脏标。
+        void SetBindingContext(UiBindingContext ctx);
+        void ClearBindingContext();
+        /// 便捷：写叶值 path（点分），创建中间表。
+        void SetBindingLeaf(std::string_view path, std::string value);
+        const UiBindingContext* BindingContext() const
+        {
+            return has_context_ ? &context_ : nullptr;
+        }
+
         /// 布局 + 生成绘制指令。viewport 为物理像素。
+        /// 仅内容脏时跳过 LayoutUiDocument（A01/C01）。
         void LayoutAndBuild(const UiLayoutViewport& vp);
 
         /// 处理指针；返回是否消费（拦截 3D）。
@@ -33,8 +53,21 @@ namespace primal::ui
         /// 最近一次点击的按钮 id（消费后清空）。
         UiNodeId ConsumeClicked();
 
+        /// 消费一个 UI 事件（FIFO）；无事件返回 false。
+        bool ConsumeEvent(UiRuntimeEvent& out);
+
+        /// 测试/遥测：累计全量布局次数（跳过脏标路径不增加）。
+        std::uint64_t LayoutPassCount() const { return layout_pass_count_; }
+        std::uint64_t DrawPassCount() const { return draw_pass_count_; }
+
+        /// 有效属性（绑定覆盖优先）。
+        const std::string& EffectiveProp(const UiNode& node, const std::string& key,
+                                         const std::string& def) const;
+
     private:
+        void RebuildBindings();
         void BuildDrawForNode(const UiNode& node);
+        void RebuildDrawOnly();
 
         UiDocument doc_{};
         UiFontAtlas fonts_;
@@ -44,5 +77,15 @@ namespace primal::ui
         std::vector<UiDiagnostic> diags_;
         UiNodeId pending_click_;
         UiLayoutViewport last_vp_{};
+        bool has_last_vp_ = false;
+
+        UiBindingContext context_{};
+        bool has_context_ = false;
+        UiPropOverrides overrides_;
+        bool layout_dirty_ = true;
+        bool draw_dirty_ = true;
+        std::uint64_t layout_pass_count_ = 0;
+        std::uint64_t draw_pass_count_ = 0;
+        std::deque<UiRuntimeEvent> events_;
     };
 }

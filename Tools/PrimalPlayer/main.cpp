@@ -263,6 +263,10 @@ std::uint32_t UiProcessPointer(float x_px, float y_px, std::uint32_t phase, std:
 std::uint32_t UiConsumeClicked(char* dst, std::uint32_t capacity);
 std::uint32_t UiPushOverlay(void);
 std::uint32_t UiDumpSoftwareRaster(const char* tga_path);
+std::uint32_t UiSetBindingValue(const char* path, const char* utf8_value);
+void          UiClearBindings(void);
+std::uint32_t UiConsumeEvent(char* type_dst, std::uint32_t type_cap,
+                             char* id_dst, std::uint32_t id_cap);
 
 // character-animation S1：--animation-trace 缓冲（文件级：InjectScene 与主循环
 // 共用；trace 目标 = 注入时解析出的首个动画实体）。
@@ -3035,11 +3039,21 @@ extern "C" int player_main(int argc, char** argv)
                 char clicked[128]{};
                 if (UiConsumeClicked(clicked, sizeof clicked) && clicked[0])
                     std::fprintf(stderr, "[player] ui click id=%s\n", clicked);
+                char evType[32]{}, evId[128]{};
+                while (UiConsumeEvent(evType, sizeof evType, evId, sizeof evId))
+                    std::fprintf(stderr, "[player] ui event type=%s id=%s\n", evType, evId);
                 if (consumed) {
                     input.look_dx = 0.f;
                     input.look_dy = 0.f;
                     input.dragging = 0;
                 }
+            }
+            // S2：每帧可注入宿主 context；默认把逻辑步写入 engine.step 供绑定演示。
+            {
+                char stepBuf[32];
+                std::snprintf(stepBuf, sizeof stepBuf, "%llu",
+                              static_cast<unsigned long long>(committed_steps));
+                UiSetBindingValue("engine.step", stepBuf);
             }
             UiLayout(width, height, 1.f);
             UiPushOverlay();

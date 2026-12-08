@@ -15,6 +15,7 @@ set(SOURCE_FILES
     "EntityAPI.cpp"
     "AnimationAPI.cpp"
     "UiAPI.cpp"
+    "ScriptStateAPI.cpp"
     "AssetAPI.cpp"
     "RenderPipelineAPI.cpp"
     "LightmapAPI.cpp"

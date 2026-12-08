@@ -152,3 +152,44 @@ EDITOR_INTERFACE std::uint32_t UiDumpSoftwareRaster(const char* tga_path)
     RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u);
     return WriteTga(tga_path, img) ? 1u : 0u;
 }
+
+EDITOR_INTERFACE std::uint32_t UiSetBindingValue(const char* path, const char* utf8_value)
+{
+    if (!g_ui || !path || !*path) return 0;
+    g_ui->SetBindingLeaf(path, utf8_value ? utf8_value : "");
+    return 1;
+}
+
+EDITOR_INTERFACE void UiClearBindings(void)
+{
+    if (g_ui) g_ui->ClearBindingContext();
+}
+
+EDITOR_INTERFACE std::uint32_t UiConsumeEvent(char* type_dst, std::uint32_t type_cap,
+                                              char* id_dst, std::uint32_t id_cap)
+{
+    if (!g_ui || !type_dst || type_cap == 0 || !id_dst || id_cap == 0) return 0;
+    type_dst[0] = '\0';
+    id_dst[0] = '\0';
+    primal::ui::UiRuntimeEvent ev;
+    if (!g_ui->ConsumeEvent(ev)) return 0;
+    const auto copyStr = [](char* dst, std::uint32_t cap, const std::string& s) {
+        const std::uint32_t n = static_cast<std::uint32_t>(s.size());
+        const std::uint32_t copy = n < cap - 1 ? n : cap - 1;
+        std::memcpy(dst, s.data(), copy);
+        dst[copy] = '\0';
+    };
+    copyStr(type_dst, type_cap, ev.type);
+    copyStr(id_dst, id_cap, ev.nodeId);
+    return 1;
+}
+
+EDITOR_INTERFACE std::uint64_t UiLayoutPassCount(void)
+{
+    return g_ui ? g_ui->LayoutPassCount() : 0ull;
+}
+
+EDITOR_INTERFACE std::uint64_t UiDrawPassCount(void)
+{
+    return g_ui ? g_ui->DrawPassCount() : 0ull;
+}

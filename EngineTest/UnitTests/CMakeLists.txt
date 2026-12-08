@@ -5001,8 +5001,7 @@ if(WIN32 AND ENABLE_D3D12)
 endif()
 
 # ---- runtime-ui S1: Engine/UI Headless（布局/命中/文档/诊断）----
-add_executable(UnitTestUiRuntime
-    UI/TestUiRuntime.cpp
+set(UI_RUNTIME_SOURCES
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiDocument.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiLayoutEngine.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiFontAtlas.cpp
@@ -5010,6 +5009,11 @@ add_executable(UnitTestUiRuntime
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiInput.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiRuntime.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiSoftwareRaster.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiEvaluator.cpp
+)
+add_executable(UnitTestUiRuntime
+    UI/TestUiRuntime.cpp
+    ${UI_RUNTIME_SOURCES}
 )
 target_include_directories(UnitTestUiRuntime PRIVATE
     ${CMAKE_SOURCE_DIR}
@@ -5018,6 +5022,19 @@ target_include_directories(UnitTestUiRuntime PRIVATE
 add_test(NAME UnitTestUiRuntime COMMAND UnitTestUiRuntime
     "${CMAKE_SOURCE_DIR}/Testing/RuntimeUI/fixtures/hud_s1.pui.json")
 set_target_properties(UnitTestUiRuntime PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
+# ---- runtime-ui S2: 绑定求值 / 脏标 / 事件 ----
+add_executable(UnitTestUiEvaluator
+    UI/TestUiEvaluator.cpp
+    ${UI_RUNTIME_SOURCES}
+)
+target_include_directories(UnitTestUiEvaluator PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/Engine
+    ${CMAKE_SOURCE_DIR}/third_party/stb)
+add_test(NAME UnitTestUiEvaluator COMMAND UnitTestUiEvaluator)
+set_target_properties(UnitTestUiEvaluator PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
 
 # ---- runtime-ui S1: PlayerWindowHost 契约（Headless；可选 --native）----
@@ -5070,3 +5087,10 @@ if(APPLE AND NOT IOS)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
     add_test(NAME UnitTestMetalAnimationSkinning COMMAND UnitTestMetalAnimationSkinning)
 endif()
+
+# ---- character-animation S2: IK 求解器 + 刚体层级写回（含 RigProfile 解析）----
+add_executable(UnitTestIK
+    Animation/TestIK.cpp
+)
+target_link_libraries(UnitTestIK PRIVATE Engine)
+add_test(NAME UnitTestIK COMMAND UnitTestIK)

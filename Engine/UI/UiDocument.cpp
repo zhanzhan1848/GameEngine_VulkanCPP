@@ -876,4 +876,9 @@ namespace primal::ui
         out += "\n}\n";
         return out;
     }
+
+    bool ApplyUiLayoutProperty(UiLayout& layout, const std::string& key, const std::string& value)
+    {
+        return ApplyLayoutKey(layout, key, value) == KeyResult::Ok;
+    }
 }

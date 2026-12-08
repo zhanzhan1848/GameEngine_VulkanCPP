@@ -4,6 +4,33 @@
 
 namespace primal::ui
 {
+    namespace
+    {
+        void SetPathLeaf(UiBindingContext& root, std::string_view path, std::string value)
+        {
+            if (path.empty()) return;
+            std::vector<std::string> segs;
+            std::size_t start = 0;
+            while (start < path.size())
+            {
+                const std::size_t dot = path.find('.', start);
+                if (dot == std::string_view::npos)
+                {
+                    segs.emplace_back(path.substr(start));
+                    break;
+                }
+                segs.emplace_back(path.substr(start, dot - start));
+                start = dot + 1;
+            }
+            if (segs.empty()) return;
+            UiBindingContext* cur = &root;
+            for (std::size_t i = 0; i + 1 < segs.size(); ++i)
+                cur = &cur->Child(segs[i]);
+            auto& leaf = cur->Child(segs.back());
+            leaf = UiBindingContext::MakeString(std::move(value));
+        }
+    }
+
     bool UiRuntime::LoadDocumentJson(std::string_view json, std::string& error)
     {
         UiDocument parsed;
@@ -24,7 +51,77 @@ namespace primal::ui
         input_.Reset();
         diags_.clear();
         pending_click_.clear();
+        overrides_.clear();
+        events_.clear();
+        layout_dirty_ = true;
+        draw_dirty_ = true;
+        has_last_vp_ = false;
+        RebuildBindings();
         return true;
+    }
+
+    void UiRuntime::RebuildBindings()
+    {
+        // 保留非绑定诊断之外：绑定诊断每次重算。
+        std::vector<UiDiagnostic> kept;
+        for (const auto& d : diags_)
+            if (d.code != "binding.missing" && d.code != "binding.ok")
+                kept.push_back(d);
+        diags_.swap(kept);
+
+        const auto applied = ApplyUiBindings(doc_, has_context_ ? &context_ : nullptr);
+        overrides_ = std::move(applied.overrides);
+        for (const auto& d : applied.diagnostics)
+        {
+            if (d.code == "binding.missing")
+                diags_.push_back(d);
+        }
+        if (applied.layoutDirty) layout_dirty_ = true;
+        if (applied.drawDirty || applied.appliedMissing > 0) draw_dirty_ = true;
+        // 无绑定时仍允许纯静态绘制。
+        if (overrides_.empty() && !has_context_)
+            draw_dirty_ = true;
+    }
+
+    void UiRuntime::SetBindingContext(UiBindingContext ctx)
+    {
+        context_ = std::move(ctx);
+        has_context_ = true;
+        RebuildBindings();
+    }
+
+    void UiRuntime::ClearBindingContext()
+    {
+        context_ = {};
+        has_context_ = false;
+        overrides_.clear();
+        layout_dirty_ = true;
+        draw_dirty_ = true;
+        RebuildBindings();
+    }
+
+    void UiRuntime::SetBindingLeaf(std::string_view path, std::string value)
+    {
+        if (!has_context_)
+        {
+            context_ = UiBindingContext::MakeTable();
+            has_context_ = true;
+        }
+        SetPathLeaf(context_, path, std::move(value));
+        RebuildBindings();
+    }
+
+    const std::string& UiRuntime::EffectiveProp(const UiNode& node, const std::string& key,
+                                                const std::string& def) const
+    {
+        auto oit = overrides_.find(node.id);
+        if (oit != overrides_.end())
+        {
+            auto pit = oit->second.find(key);
+            if (pit != oit->second.end())
+                return pit->second;
+        }
+        return node.Prop(key, def);
     }
 
     void UiRuntime::BuildDrawForNode(const UiNode& node)
@@ -35,8 +132,8 @@ namespace primal::ui
         const Rect& r = it->second;
 
         ColorRGBA bg{ 0, 0, 0, 0 };
-        if (node.HasProp("background"))
-            ParseUiColor(node.Prop("background", ""), bg);
+        if (node.HasProp("background") || (overrides_.count(node.id) && overrides_.at(node.id).count("background")))
+            ParseUiColor(EffectiveProp(node, "background", ""), bg);
 
         const UiWidgetState* st = input_.State(node.id);
         const bool hovered = st && st->hovered;
@@ -61,9 +158,9 @@ namespace primal::ui
             ColorRGBA track = bg.a > 0.f ? bg : ColorRGBA{ 0.15f, 0.15f, 0.15f, 1.f };
             draw_.AddRect(r, track, 2.f, node.id);
             float minV = 0.f, maxV = 1.f, value = 0.f;
-            ParseUiFloat(node.Prop("min", "0"), minV);
-            ParseUiFloat(node.Prop("max", "1"), maxV);
-            ParseUiFloat(node.Prop("value", "0"), value);
+            ParseUiFloat(EffectiveProp(node, "min", "0"), minV);
+            ParseUiFloat(EffectiveProp(node, "max", "1"), maxV);
+            ParseUiFloat(EffectiveProp(node, "value", "0"), value);
             if (st && (st->pressed || st->value != 0.f))
                 value = st->value;
             float t = (maxV > minV) ? (value - minV) / (maxV - minV) : 0.f;
@@ -72,15 +169,16 @@ namespace primal::ui
             Rect fill = r;
             fill.w = r.w * t;
             ColorRGBA fillC{ 0.2f, 0.8f, 0.35f, 1.f };
-            if (node.HasProp("fill")) ParseUiColor(node.Prop("fill", ""), fillC);
+            if (node.HasProp("fill") || (overrides_.count(node.id) && overrides_.at(node.id).count("fill")))
+                ParseUiColor(EffectiveProp(node, "fill", ""), fillC);
             draw_.AddRect(fill, fillC, 2.f, node.id);
         }
         else if (node.type == UiNodeType::Image)
         {
-            const std::string& path = node.Prop("image", "");
+            const std::string& path = EffectiveProp(node, "image", "");
             if (path.empty())
             {
-                draw_.AddRect(r, ColorRGBA{ 1.f, 0.f, 1.f, 0.35f }, 0.f, node.id); // 缺图占位洋红
+                draw_.AddRect(r, ColorRGBA{ 1.f, 0.f, 1.f, 0.35f }, 0.f, node.id);
                 UiDiagnostic d;
                 d.severity = UiDiagnostic::Severity::Warning;
                 d.code = "image.missing";
@@ -90,7 +188,6 @@ namespace primal::ui
             }
             else
             {
-                // S1：无纹理加载器时仍画占位并诊断（路径非空但资源未接）
                 draw_.AddRect(r, ColorRGBA{ 0.4f, 0.4f, 0.45f, 1.f }, 0.f, node.id);
                 UiDiagnostic d;
                 d.severity = UiDiagnostic::Severity::Info;
@@ -103,14 +200,15 @@ namespace primal::ui
 
         if (node.type == UiNodeType::Text || node.type == UiNodeType::Button)
         {
-            const std::string& text = node.Prop("text", "");
+            const std::string& text = EffectiveProp(node, "text", "");
             float fs = 16.f;
-            ParseUiFloat(node.Prop("fontSize", "16"), fs);
+            ParseUiFloat(EffectiveProp(node, "fontSize", "16"), fs);
             fs *= last_vp_.contentScale;
             ColorRGBA tc{ 1, 1, 1, 1 };
-            if (node.HasProp("color")) ParseUiColor(node.Prop("color", ""), tc);
+            if (node.HasProp("color") || (overrides_.count(node.id) && overrides_.at(node.id).count("color")))
+                ParseUiColor(EffectiveProp(node, "color", ""), tc);
             float penX = r.x + 4.f * last_vp_.contentScale;
-            float penY = r.y + fs; // baseline 近似
+            float penY = r.y + fs;
             size_t i = 0;
             while (i < text.size())
             {
@@ -139,20 +237,69 @@ namespace primal::ui
             BuildDrawForNode(c);
     }
 
-    void UiRuntime::LayoutAndBuild(const UiLayoutViewport& vp)
+    void UiRuntime::RebuildDrawOnly()
     {
-        last_vp_ = vp;
-        diags_.clear();
-        layout_ = LayoutUiDocument(doc_, vp);
+        // 去掉上一帧绘制类诊断（保留 binding.missing）。
+        std::vector<UiDiagnostic> kept;
+        for (const auto& d : diags_)
+            if (d.code == "binding.missing" || d.code == "binding.ok")
+                kept.push_back(d);
+        diags_.swap(kept);
         draw_.Clear();
         BuildDrawForNode(doc_.root);
+        ++draw_pass_count_;
+        draw_dirty_ = false;
+    }
+
+    void UiRuntime::LayoutAndBuild(const UiLayoutViewport& vp)
+    {
+        const bool vpChanged = !has_last_vp_
+            || last_vp_.widthPx != vp.widthPx
+            || last_vp_.heightPx != vp.heightPx
+            || last_vp_.contentScale != vp.contentScale;
+        last_vp_ = vp;
+        has_last_vp_ = true;
+
+        if (vpChanged || layout_dirty_ || layout_.rects.empty())
+        {
+            // 布局属性绑定：写回 UiLayout 后再排版（不改持久 properties 字符串表）。
+            if (!overrides_.empty())
+            {
+                auto applyLayoutOverrides = [&](auto&& self, UiNode& n) -> void {
+                    auto oit = overrides_.find(n.id);
+                    if (oit != overrides_.end())
+                    {
+                        for (const auto& [k, v] : oit->second)
+                        {
+                            if (IsUiLayoutProperty(k))
+                                ApplyUiLayoutProperty(n.layout, k, v);
+                        }
+                    }
+                    for (auto& c : n.children) self(self, c);
+                };
+                applyLayoutOverrides(applyLayoutOverrides, doc_.root);
+            }
+            layout_ = LayoutUiDocument(doc_, vp);
+            ++layout_pass_count_;
+            layout_dirty_ = false;
+            draw_dirty_ = true;
+        }
+
+        if (draw_dirty_ || vpChanged)
+            RebuildDrawOnly();
     }
 
     bool UiRuntime::ProcessPointer(const UiPointerEvent& ev)
     {
         const UiInputResult r = input_.Process(doc_, layout_, ev);
         if (!r.clickedId.empty())
+        {
             pending_click_ = r.clickedId;
+            UiRuntimeEvent e;
+            e.nodeId = r.clickedId;
+            e.type = "click";
+            events_.push_back(std::move(e));
+        }
         for (const auto& d : r.diagnostics)
             diags_.push_back(d);
         return r.consumed;
@@ -163,5 +310,13 @@ namespace primal::ui
         UiNodeId id = pending_click_;
         pending_click_.clear();
         return id;
+    }
+
+    bool UiRuntime::ConsumeEvent(UiRuntimeEvent& out)
+    {
+        if (events_.empty()) return false;
+        out = std::move(events_.front());
+        events_.pop_front();
+        return true;
     }
 }

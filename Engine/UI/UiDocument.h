@@ -92,4 +92,7 @@ namespace primal::ui
     /// 1/2/4 值，规则见文件头。
     bool ParseUiInsets(std::string_view s, Insets& out);
     bool ParseUiAnchor(std::string_view s, std::uint8_t& out);
+
+    /// 将单个布局属性键写回 UiLayout（绑定脏标触发布局时用）。未知键返回 false。
+    bool ApplyUiLayoutProperty(UiLayout& layout, const std::string& key, const std::string& value);
 }

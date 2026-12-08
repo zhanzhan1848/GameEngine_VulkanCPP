@@ -1,5 +1,5 @@
 #pragma once
-// runtime-ui S1：Engine/UI 运行时 C ABI（Player / 编辑器预览共用）。
+// runtime-ui S1/S2：Engine/UI 运行时 C ABI（Player / 编辑器预览共用）。
 // 纪律：只增不改；失败原因走 stderr。
 
 #include "Common.h"
@@ -31,6 +31,19 @@ EDITOR_INTERFACE std::uint32_t UiPushOverlay(void);
 
 // Headless / CI：软件栅格化当前 DrawList 并写 TGA；返回 1=成功。
 EDITOR_INTERFACE std::uint32_t UiDumpSoftwareRaster(const char* tga_path);
+
+// ---- S2 绑定 / 事件 -----------------------------------------------------------------
+// 写入点分路径叶值（创建中间表）；触发绑定脏标。返回 1=已写入。
+EDITOR_INTERFACE std::uint32_t UiSetBindingValue(const char* path, const char* utf8_value);
+EDITOR_INTERFACE void UiClearBindings(void);
+
+// 消费一个 UI 事件：写入 type（如 "click"）与 node id；返回 1=有事件。
+EDITOR_INTERFACE std::uint32_t UiConsumeEvent(char* type_dst, std::uint32_t type_cap,
+                                              char* id_dst, std::uint32_t id_cap);
+
+// 遥测：全量布局次数 / 绘制次数（脏标跳过布局时 layout 不增）。
+EDITOR_INTERFACE std::uint64_t UiLayoutPassCount(void);
+EDITOR_INTERFACE std::uint64_t UiDrawPassCount(void);
 
 #ifdef __cplusplus
 }
