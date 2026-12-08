@@ -56,6 +56,19 @@ jobs:
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 60
     steps:
+      # 前置清扫：推送风暴的取消残留（孤儿进程占句柄 + 旧 temp 目录）会让
+      # checkout 在删除自己的 temp 时 EBUSY。只删 30 分钟前的陈旧目录，
+      # 活跃目录不碰；静默忽略权限/锁残留。
+      - name: Clean stale runner temp
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_WORKSPACE ".." | Resolve-Path -ErrorAction SilentlyContinue
+          $temp = Join-Path $root "_temp"
+          if (Test-Path $temp) {
+            Get-ChildItem $temp -Directory -ErrorAction SilentlyContinue |
+              Where-Object { $_.LastWriteTime -lt (Get-Date).AddMinutes(-30) } |
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          }
       # clean:false：该自托管机与 windows-parity 等工作流并发共享 _work/_temp，
       # 默认清理曾因 EBUSY（他人进程锁）直接打挂 checkout。
       - uses: actions/checkout@v4
