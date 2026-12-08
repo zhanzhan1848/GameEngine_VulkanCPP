@@ -48,10 +48,15 @@ namespace primal::ui
                 ParseUiFloat(n.Prop("fontSize", "16"), fs);
                 return std::max(8.f, static_cast<float>(t.size()) * fs * 0.6f * scale);
             }
-            if (n.type == UiNodeType::Slider || n.type == UiNodeType::ProgressBar)
+            if (n.type == UiNodeType::Slider || n.type == UiNodeType::ProgressBar
+                || n.type == UiNodeType::LineChart || n.type == UiNodeType::Gauge)
                 return 160.f * scale;
             if (n.type == UiNodeType::Image)
                 return 64.f * scale;
+            if (n.type == UiNodeType::StatusBadge || n.type == UiNodeType::TextInput)
+                return 96.f * scale;
+            if (n.type == UiNodeType::WorldAnchor)
+                return 120.f * scale;
             return 0.f;
         }
 
@@ -62,8 +67,10 @@ namespace primal::ui
             ParseUiFloat(n.Prop("fontSize", "16"), fs);
             if (n.type == UiNodeType::Text || n.type == UiNodeType::Button)
                 return std::max(8.f, fs * 1.4f * scale);
-            if (n.type == UiNodeType::Slider) return 24.f * scale;
-            if (n.type == UiNodeType::ProgressBar) return 12.f * scale;
+            if (n.type == UiNodeType::Slider || n.type == UiNodeType::TextInput) return 24.f * scale;
+            if (n.type == UiNodeType::ProgressBar || n.type == UiNodeType::StatusBadge) return 20.f * scale;
+            if (n.type == UiNodeType::LineChart || n.type == UiNodeType::Gauge) return 80.f * scale;
+            if (n.type == UiNodeType::WorldAnchor) return 32.f * scale;
             if (n.type == UiNodeType::Image) return 64.f * scale;
             return 0.f;
         }

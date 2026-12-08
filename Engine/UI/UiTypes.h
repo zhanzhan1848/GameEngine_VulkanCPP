@@ -82,6 +82,11 @@ namespace primal::ui
         Button,
         Slider,
         ProgressBar,
+        WorldAnchor,   ///< S2：3D 投影标注（屏幕位姿由 runtime 注入）
+        LineChart,     ///< S2：轻量折线
+        Gauge,         ///< S2：仪表（弧/条）
+        StatusBadge,   ///< S2：告警/状态徽章
+        TextInput,     ///< S2/T2.3：文本输入
     };
 
     // ---- 布局枚举 -------------------------------------------------------------------------

@@ -5010,6 +5010,7 @@ set(UI_RUNTIME_SOURCES
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiRuntime.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiSoftwareRaster.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiEvaluator.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiWorldAnchor.cpp
 )
 add_executable(UnitTestUiRuntime
     UI/TestUiRuntime.cpp
@@ -5035,6 +5036,18 @@ target_include_directories(UnitTestUiEvaluator PRIVATE
     ${CMAKE_SOURCE_DIR}/third_party/stb)
 add_test(NAME UnitTestUiEvaluator COMMAND UnitTestUiEvaluator)
 set_target_properties(UnitTestUiEvaluator PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
+add_executable(UnitTestUiWorldAnchor
+    UI/TestUiWorldAnchor.cpp
+    ${UI_RUNTIME_SOURCES}
+)
+target_include_directories(UnitTestUiWorldAnchor PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/Engine
+    ${CMAKE_SOURCE_DIR}/third_party/stb)
+add_test(NAME UnitTestUiWorldAnchor COMMAND UnitTestUiWorldAnchor)
+set_target_properties(UnitTestUiWorldAnchor PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
 
 # ---- runtime-ui S1: PlayerWindowHost 契约（Headless；可选 --native）----

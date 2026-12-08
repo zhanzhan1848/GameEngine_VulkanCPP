@@ -488,6 +488,11 @@ namespace primal::ui
             else if (s == "Button") out = UiNodeType::Button;
             else if (s == "Slider") out = UiNodeType::Slider;
             else if (s == "ProgressBar") out = UiNodeType::ProgressBar;
+            else if (s == "WorldAnchor") out = UiNodeType::WorldAnchor;
+            else if (s == "LineChart") out = UiNodeType::LineChart;
+            else if (s == "Gauge") out = UiNodeType::Gauge;
+            else if (s == "StatusBadge") out = UiNodeType::StatusBadge;
+            else if (s == "TextInput") out = UiNodeType::TextInput;
             else if (s == "StackPanel") { out = UiNodeType::Flex; isStackPanel = true; } // v1 别名
             else return false;
             return true;
@@ -701,6 +706,11 @@ namespace primal::ui
         case UiNodeType::Button: return "Button";
         case UiNodeType::Slider: return "Slider";
         case UiNodeType::ProgressBar: return "ProgressBar";
+        case UiNodeType::WorldAnchor: return "WorldAnchor";
+        case UiNodeType::LineChart: return "LineChart";
+        case UiNodeType::Gauge: return "Gauge";
+        case UiNodeType::StatusBadge: return "StatusBadge";
+        case UiNodeType::TextInput: return "TextInput";
         }
         return "Panel";
     }

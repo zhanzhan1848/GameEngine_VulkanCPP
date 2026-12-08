@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 2,
+  "name": "hud_s2_game",
+  "root": {
+    "id": "root",
+    "type": "Panel",
+    "properties": { "background": "#00000000" },
+    "children": [
+      {
+        "id": "statusBar",
+        "type": "Flex",
+        "properties": {
+          "layoutMode": "anchor",
+          "anchor": "left|top|right",
+          "height": "48",
+          "padding": "8",
+          "gap": "12",
+          "flexDirection": "row",
+          "alignItems": "center",
+          "background": "#1A1E24CC"
+        },
+        "children": [
+          {
+            "id": "hpText",
+            "type": "Text",
+            "properties": { "text": "HP --", "width": "120", "height": "28", "fontSize": "18" },
+            "bindings": [{ "path": "player.health", "property": "text" }]
+          },
+          {
+            "id": "hpBar",
+            "type": "ProgressBar",
+            "properties": { "value": "0.5", "width": "160", "height": "12" },
+            "bindings": [{ "path": "player.hp01", "property": "value" }]
+          },
+          {
+            "id": "quest",
+            "type": "Text",
+            "properties": { "text": "任务：—", "width": "240", "height": "28", "fontSize": "16" },
+            "bindings": [{ "path": "quest.title", "property": "text" }]
+          }
+        ]
+      },
+      {
+        "id": "menuAttack",
+        "type": "Button",
+        "properties": {
+          "layoutMode": "anchor",
+          "anchor": "hcenter|bottom",
+          "offset": "0,-96",
+          "width": "160",
+          "height": "40",
+          "text": "攻击",
+          "focusOrder": "1"
+        }
+      },
+      {
+        "id": "menuDefend",
+        "type": "Button",
+        "properties": {
+          "layoutMode": "anchor",
+          "anchor": "hcenter|bottom",
+          "offset": "0,-48",
+          "width": "160",
+          "height": "40",
+          "text": "防御",
+          "focusOrder": "2"
+        }
+      },
+      {
+        "id": "headLabel",
+        "type": "WorldAnchor",
+        "properties": {
+          "text": "守卫",
+          "width": "96",
+          "height": "28",
+          "worldX": "0",
+          "worldY": "2",
+          "worldZ": "0",
+          "avoidGroup": "1"
+        }
+      }
+    ]
+  }
+}

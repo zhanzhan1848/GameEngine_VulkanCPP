@@ -5,11 +5,14 @@
 #include "UiFontAtlas.h"
 #include "UiInput.h"
 #include "UiLayoutEngine.h"
+#include "UiWorldAnchor.h"
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace primal::ui
@@ -64,10 +67,19 @@ namespace primal::ui
         const std::string& EffectiveProp(const UiNode& node, const std::string& key,
                                          const std::string& def) const;
 
+        /// S2：相机 viewProj（列主序）+ WorldAnchor 世界位姿；折线采样。
+        void SetViewProjection(const float viewProjColMajor[16]);
+        void SetWorldAnchorPose(const UiNodeId& id, float wx, float wy, float wz, float distance = 10.f);
+        void ClearWorldAnchorPoses();
+        void SetChartSamples(const UiNodeId& id, const float* samples, std::uint32_t count);
+        const std::vector<UiWorldAnchorScreen>& LastWorldAnchors() const { return world_screens_; }
+
     private:
         void RebuildBindings();
         void BuildDrawForNode(const UiNode& node);
         void RebuildDrawOnly();
+        void ResolveAndPlaceWorldAnchors();
+        void DrawTextInRect(const UiNode& node, const Rect& r, const std::string& text);
 
         UiDocument doc_{};
         UiFontAtlas fonts_;
@@ -87,5 +99,11 @@ namespace primal::ui
         std::uint64_t layout_pass_count_ = 0;
         std::uint64_t draw_pass_count_ = 0;
         std::deque<UiRuntimeEvent> events_;
+
+        std::array<float, 16> view_proj_{};
+        bool has_view_proj_ = false;
+        std::unordered_map<UiNodeId, UiWorldAnchorPose> world_poses_;
+        std::vector<UiWorldAnchorScreen> world_screens_;
+        std::unordered_map<UiNodeId, std::vector<float>> chart_samples_;
     };
 }

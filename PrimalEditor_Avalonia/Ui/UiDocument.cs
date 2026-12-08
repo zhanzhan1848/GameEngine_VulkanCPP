@@ -13,6 +13,8 @@ public static class UiTypes
     {
         "Panel", "Flex", "StackPanel", // StackPanel = v1 别名 → Flex column
         "Text", "Button", "Slider", "Image", "ProgressBar",
+        // S2
+        "WorldAnchor", "LineChart", "Gauge", "StatusBadge", "TextInput",
     };
 }
 

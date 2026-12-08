@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 2,
+  "name": "hud_s2_industrial",
+  "root": {
+    "id": "root",
+    "type": "Panel",
+    "properties": { "background": "#00000000" },
+    "children": [
+      {
+        "id": "sidePanel",
+        "type": "Flex",
+        "properties": {
+          "layoutMode": "anchor",
+          "anchor": "right|top|bottom",
+          "width": "280",
+          "padding": "12",
+          "gap": "10",
+          "flexDirection": "column",
+          "background": "#0E1218EE"
+        },
+        "children": [
+          {
+            "id": "title",
+            "type": "Text",
+            "properties": { "text": "设备巡检", "height": "28", "fontSize": "18" }
+          },
+          {
+            "id": "tempGauge",
+            "type": "Gauge",
+            "properties": {
+              "text": "温度",
+              "value": "0.4",
+              "min": "0",
+              "max": "1",
+              "height": "36",
+              "fill": "#E8A020FF"
+            },
+            "bindings": [{ "path": "device.temp01", "property": "value" }]
+          },
+          {
+            "id": "trend",
+            "type": "LineChart",
+            "properties": {
+              "height": "100",
+              "samples": "0.2,0.3,0.25,0.4,0.55",
+              "color": "#3CC8FFFF"
+            }
+          },
+          {
+            "id": "alarm",
+            "type": "StatusBadge",
+            "properties": {
+              "text": "正常",
+              "height": "28",
+              "background": "#2A8F4AFF"
+            },
+            "bindings": [{ "path": "device.alarm", "property": "text" }]
+          }
+        ]
+      },
+      {
+        "id": "pumpTag",
+        "type": "WorldAnchor",
+        "properties": {
+          "text": "P-101",
+          "width": "88",
+          "height": "28",
+          "worldX": "1",
+          "worldY": "1.5",
+          "worldZ": "0",
+          "avoidGroup": "1"
+        }
+      },
+      {
+        "id": "valveTag",
+        "type": "WorldAnchor",
+        "properties": {
+          "text": "V-12",
+          "width": "72",
+          "height": "28",
+          "worldX": "1.05",
+          "worldY": "1.55",
+          "worldZ": "0.02",
+          "avoidGroup": "1"
+        }
+      }
+    ]
+  }
+}

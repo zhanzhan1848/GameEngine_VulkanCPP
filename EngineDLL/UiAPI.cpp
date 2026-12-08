@@ -193,3 +193,32 @@ EDITOR_INTERFACE std::uint64_t UiDrawPassCount(void)
 {
     return g_ui ? g_ui->DrawPassCount() : 0ull;
 }
+
+EDITOR_INTERFACE std::uint32_t UiSetViewProjection(const float* view_proj_16)
+{
+    if (!g_ui || !view_proj_16) return 0;
+    g_ui->SetViewProjection(view_proj_16);
+    return 1;
+}
+
+EDITOR_INTERFACE std::uint32_t UiSetWorldAnchorPose(const char* node_id,
+                                                    float world_x, float world_y, float world_z,
+                                                    float distance)
+{
+    if (!g_ui || !node_id || !*node_id) return 0;
+    g_ui->SetWorldAnchorPose(node_id, world_x, world_y, world_z, distance);
+    return 1;
+}
+
+EDITOR_INTERFACE void UiClearWorldAnchors(void)
+{
+    if (g_ui) g_ui->ClearWorldAnchorPoses();
+}
+
+EDITOR_INTERFACE std::uint32_t UiSetChartSamples(const char* node_id, const float* samples,
+                                                 std::uint32_t count)
+{
+    if (!g_ui || !node_id || !*node_id) return 0;
+    g_ui->SetChartSamples(node_id, samples, count);
+    return 1;
+}

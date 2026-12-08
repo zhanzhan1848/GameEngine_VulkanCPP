@@ -45,6 +45,16 @@ EDITOR_INTERFACE std::uint32_t UiConsumeEvent(char* type_dst, std::uint32_t type
 EDITOR_INTERFACE std::uint64_t UiLayoutPassCount(void);
 EDITOR_INTERFACE std::uint64_t UiDrawPassCount(void);
 
+// ---- S2 WorldAnchor / Chart -------------------------------------------------
+// viewProj：列主序 16 float。返回 1=已设置。
+EDITOR_INTERFACE std::uint32_t UiSetViewProjection(const float* view_proj_16);
+EDITOR_INTERFACE std::uint32_t UiSetWorldAnchorPose(const char* node_id,
+                                                    float world_x, float world_y, float world_z,
+                                                    float distance);
+EDITOR_INTERFACE void UiClearWorldAnchors(void);
+EDITOR_INTERFACE std::uint32_t UiSetChartSamples(const char* node_id, const float* samples,
+                                                 std::uint32_t count);
+
 #ifdef __cplusplus
 }
 #endif
