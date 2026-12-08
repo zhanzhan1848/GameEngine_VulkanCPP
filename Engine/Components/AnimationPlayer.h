@@ -69,6 +69,14 @@ namespace primal::animation_player
 	// IK 链名 → RigProfile ikChains 序（未挂 rig / 未命中 → invalid_joint）。
 	u32 resolve_chain_index(component c, const char* name);
 
+	// ---- 最近一次求值（S2-T2.3 Snap/Bake/视口告警的引擎事实源）----
+	// IK 链状态（(u32)ik_state：0=reached 1=clamped 2=unreachable 3=invalid）。
+	// 链未求解/无组件返回 invalid_joint。
+	u32 last_ik_state(component c, u32 chain_index);
+	// 关节局部姿态（欧拉度 + 米；来自最近一次 evaluate 的 locals 缓存）。
+	bool last_joint_local_pose(component c, u32 joint_index,
+		f32* out_euler_deg, f32* out_translation);
+
 	// 求值（FK → IK 叠算）并把蒙皮矩阵缓存；返回 joint_count。
 	u32 evaluate_with_ik(component c, f32 time);
 

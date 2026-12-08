@@ -707,6 +707,54 @@ int main()
 			std::cout << "  diag: rot+trans mid err=" << pos_err << "\n";
 		}
 
+		// ①c Snap 事实源（S2-T2.3）：最近一次求值的局部姿态与 IK 状态。
+		// evaluate_sequence_pose 后 j0 局部 = Rz(90°)（rot-only pose）→
+		// quat_to_euler_deg 回读 (0,0,90)；j1 局部平移保持 bind (1,0,0)。
+		{
+			f32 e[3], tp[3];
+			CHECK(animation_player::last_joint_local_pose(ec, 0, e, tp), "j0 local pose readable");
+			CHECK(std::fabs(e[2] - 90.f) <= 1e-3f && std::fabs(e[0]) <= 1e-3f && std::fabs(e[1]) <= 1e-3f,
+				"j0 euler = (0,0,90)");
+			CHECK(dist3(tp, kOrigin) <= 1e-5f, "j0 translation = bind origin");
+			CHECK(animation_player::last_joint_local_pose(ec, 1, e, tp), "j1 local pose readable");
+			// ①b 已把 j1 槽置 rot+trans (2,0,0)——locals 反映当前槽位
+			const f32 t200_or[3]{ 2.f, 0.f, 0.f };
+			CHECK(dist3(tp, t200_or) <= 1e-5f, "j1 translation = pose slot (2,0,0)");
+			// 欧拉往返封闭性：from→to 与原角一致（±180 折返面除外）
+			f32 q_rt[4];
+			animation::quat_from_euler_deg(e, q_rt);
+			f32 e_rt[3];
+			animation::quat_to_euler_deg(q_rt, e_rt);
+			CHECK(std::fabs(e_rt[2] - e[2]) <= 1e-3f, "euler roundtrip z stable");
+
+			// IK 状态：未求解链 → invalid；求解可达目标 → reached(0)。
+			// 先清 pose 槽——链起点须从纯 bind 出发（①的槽位会转走链根）
+			animation_player::clear_sequence_poses(ec);
+			CHECK(animation_player::last_ik_state(ec, 0) == invalid_joint, "unresolved chain state invalid");
+			const char* kSeqRig2{
+				"{\"schemaVersion\":1,\"ikChains\":[{\"name\":\"arm\",\"joints\":[\"joint_root\",\"joint_tip\"],\"solver\":\"fabrik\"}]}" };
+			const skeleton_data* blob_sk{ get_skeleton(skel_id) };
+			rig_parse_error rerr3{};
+			const id::id_type rig2{ register_rig_profile_resource(kSeqRig2, strlen(kSeqRig2), *blob_sk, rerr3) };
+			CHECK(rig2 != 0 && animation_player::set_rig_profile(ec, rig2), "rig2 attached");
+			// 恰在可达圆上的目标对 f32 太敏感（0.6²+0.8² 的浮点和略 >1 即
+			// 判 unreachable）——用 bind 位 (1,0,0)（|t|=L 精确）作 reached 面
+			const f32 target_bind[3]{ 1.f, 0.f, 0.f };
+			const f32 pole_up[3]{ 0.f, 1.f, 0.f };
+			CHECK(animation_player::set_ik_target(ec, 0, target_bind, pole_up, 1.f, 1), "ik target set");
+			animation_player::evaluate_sequence_pose(ec, 0);
+			const u32 st_reach{ animation_player::last_ik_state(ec, 0) };
+			std::cout << "  diag: ik state(reach)=" << st_reach << "\n";
+			CHECK(st_reach == 0, "on-circle target -> reached(0)");
+			// 不可达目标 → unreachable(2)
+			const f32 target_far[3]{ 9.f, 0.f, 0.f };
+			CHECK(animation_player::set_ik_target(ec, 0, target_far, pole_up, 1.f, 1), "far target set");
+			animation_player::evaluate_sequence_pose(ec, 0);
+			CHECK(animation_player::last_ik_state(ec, 0) == 2, "far target -> unreachable(2)");
+			animation_player::set_rig_profile(ec, 0);
+			destroy_rig_profile_resource(rig2);
+		}
+
 		// ②清空回 bind：tip 全局 = T(1,0,0)
 		animation_player::clear_sequence_poses(ec);
 		CHECK(animation_player::sequence_pose_count(ec) == 0, "poses cleared");

@@ -442,6 +442,22 @@ namespace primal::animation
 		out_xyzw[3] = cz*cy*cx + sz*sy*sx;
 	}
 
+	void quat_to_euler_deg(const f32 xyzw[4], f32 out_euler_deg[3])
+	{
+		// roll-pitch-yaw 提取（同 EntityAPI quat_to_euler；弧度→度）
+		constexpr f32 kRad2Deg{ 180.f / 3.14159265358979323846f };
+		const f32 x{ xyzw[0] }, y{ xyzw[1] }, z{ xyzw[2] }, w{ xyzw[3] };
+		const f32 sinr_cosp{ 2.f * (w * x + y * z) };
+		const f32 cosr_cosp{ 1.f - 2.f * (x * x + y * y) };
+		out_euler_deg[0] = std::atan2(sinr_cosp, cosr_cosp) * kRad2Deg;
+		f32 sinp{ 2.f * (w * y - z * x) };
+		sinp = (std::max)(-1.f, (std::min)(1.f, sinp));
+		out_euler_deg[1] = std::asin(sinp) * kRad2Deg;
+		const f32 siny_cosp{ 2.f * (w * z + x * y) };
+		const f32 cosy_cosp{ 1.f - 2.f * (y * y + z * z) };
+		out_euler_deg[2] = std::atan2(siny_cosp, cosy_cosp) * kRad2Deg;
+	}
+
 	f32 wrap_time(const clip_data& clip, f32 time)
 	{
 		if (time < 0.f || clip.duration <= 0.f) return 0.f;

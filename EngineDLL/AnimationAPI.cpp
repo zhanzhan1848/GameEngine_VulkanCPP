@@ -264,8 +264,7 @@ EDITOR_INTERFACE std::uint32_t GetEntityRigChainIndex(std::uint64_t entity_id, c
 }
 
 EDITOR_INTERFACE std::uint64_t CreateRigProfileFromFile(const char* path,
-	std::uint64_t skeleton_id)
-{
+	std::uint64_t skeleton_id){
 	if (!path) return 0;
 	FILE* f{ std::fopen(path, "rb") };
 	if (!f)
@@ -298,6 +297,21 @@ EDITOR_INTERFACE std::uint64_t CreateRigProfileFromFile(const char* path,
 		std::fprintf(stderr, "[animation] rig profile parse failed: %s (code %u %s)\n",
 			path, err.code, err.message);
 	return id;
+}
+
+EDITOR_INTERFACE std::uint32_t GetEntityLastIkState(std::uint64_t entity_id,
+	std::uint32_t chain_index)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::last_ik_state(c, chain_index);
+}
+
+EDITOR_INTERFACE std::uint32_t GetEntityJointLocalPose(std::uint64_t entity_id,
+	std::uint32_t joint_index, float* out_euler_deg, float* out_translation)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::last_joint_local_pose(c, joint_index,
+		out_euler_deg, out_translation) ? 1u : 0u;
 }
 
 } // extern "C"

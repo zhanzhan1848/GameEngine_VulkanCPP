@@ -3293,6 +3293,30 @@ public static class NativeEngineBridge
         }
     }
 
+        [DllImport("PrimalEngine", EntryPoint = "GetEntityLastIkState", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint _GetEntityLastIkState(ulong entityId, uint chainIndex);
+        /// <summary>最近一次求值的 IK 链状态（0=reached 1=clamped 2=unreachable 3=invalid）；未求解返回 null。</summary>
+        public static uint? GetEntityLastIkState(ulong entityId, uint chainIndex)
+        {
+            if (!_isLoaded) return null;
+            try
+            {
+                uint state = _GetEntityLastIkState(entityId, chainIndex);
+                return state == 0xFFFFFFFFu ? null : state;
+            }
+            catch (Exception ex) { Logger.Error("GetEntityLastIkState failed", ex); return null; }
+        }
+
+        [DllImport("PrimalEngine", EntryPoint = "GetEntityJointLocalPose", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint _GetEntityJointLocalPose(ulong entityId, uint jointIndex, float[] outEulerDeg, float[] outTranslation);
+        /// <summary>最近一次求值的关节局部姿态（欧拉度/米）；失败返回 false。</summary>
+        public static bool GetEntityJointLocalPose(ulong entityId, uint jointIndex, float[] outEulerDeg, float[] outTranslation)
+        {
+            if (!_isLoaded || outEulerDeg == null || outTranslation == null) return false;
+            try { return _GetEntityJointLocalPose(entityId, jointIndex, outEulerDeg, outTranslation) != 0; }
+            catch (Exception ex) { Logger.Error("GetEntityJointLocalPose failed", ex); return false; }
+        }
+
         // ------------------------------------------------------------------
         // character-animation S2：刚体写回 + IK 叠算 + Sequence 姿态直通
         //（EngineDLL/AnimationAPI.h 同名导出；语义见该头注释）

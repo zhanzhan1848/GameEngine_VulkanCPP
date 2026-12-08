@@ -42,6 +42,9 @@ namespace primal::animation_player
 			std::vector<f32>	seq_rot;	// joints*3（欧拉度）
 			std::vector<f32>	seq_trans;	// joints*3（米）
 			std::vector<u8>		seq_mask;	// joints（0=bind 1=rot 2=rot+trans）
+			// 最近一次求值（S2-T2.3 Snap/Bake/视口告警的引擎事实源）
+			std::vector<f32>	last_locals;	// joints*10（局部姿态）
+			std::vector<std::pair<u32, animation::ik_state>> last_ik_states;	// 链→状态
 		};
 
 		std::mutex& state_mutex()
@@ -324,6 +327,34 @@ namespace primal::animation_player
 		return animation::invalid_joint;
 	}
 
+	// 最近一次求值的 IK 链状态（S2-T2.3 视口告警/Snap 的事实源）。
+	// 返回 (u32)ik_state；链未求解/无组件返回 invalid_joint。
+	u32 last_ik_state(component c, u32 chain_index)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		state* s{ find(static_cast<u64>(static_cast<id::id_type>(c.get_id()))) };
+		if (!s) return animation::invalid_joint;
+		for (const auto& [ci, st] : s->last_ik_states)
+			if (ci == chain_index) return static_cast<u32>(st);
+		return animation::invalid_joint;
+	}
+
+	// 最近一次求值的关节局部姿态（欧拉度 + 米）。Snap/Bake 把求解结果
+	// 回写 F-Curve 键的引擎事实源。
+	bool last_joint_local_pose(component c, u32 joint_index,
+		f32* out_euler_deg, f32* out_translation)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		state* s{ find(static_cast<u64>(static_cast<id::id_type>(c.get_id()))) };
+		if (!s) return false;
+		const size_t joint_count{ s->last_locals.size() / 10 };
+		if (joint_index >= joint_count) return false;
+		animation::quat_to_euler_deg(&s->last_locals[(size_t)joint_index * 10 + 3], out_euler_deg);
+		for (u32 k{ 0 }; k < 3; ++k)
+			out_translation[k] = s->last_locals[(size_t)joint_index * 10 + k];
+		return true;
+	}
+
 	bool set_ik_target(component c, u32 chain_index, const f32 target[3],
 		const f32 pole[3], f32 weight, u32 active)
 	{
@@ -376,6 +407,7 @@ namespace primal::animation_player
 		f32 phase{ s->loop ? animation::wrap_time(*clip, time) : time };
 		animation::evaluate_fk_locals(*skeleton, *clip, phase, locals.data());
 
+		s->last_ik_states.clear();
 		for (const auto& goal : s->ik_goals)
 		{
 			if (!goal.active || goal.weight <= 0.f) continue;
@@ -389,16 +421,19 @@ namespace primal::animation_player
 			memcpy(in.target, goal.target, sizeof(in.target));
 			memcpy(in.pole, goal.pole, sizeof(in.pole));
 			in.weight = goal.weight;
+			animation::ik_state st{ animation::ik_state::reached };
 			switch (chain.solver)
 			{
-			case 0: animation::solve_two_bone_ik(in); break;
-			case 1: animation::solve_fabrik_ik(in); break;
-			case 2: animation::solve_ccd_ik(in); break;
+			case 0: st = animation::solve_two_bone_ik(in); break;
+			case 1: st = animation::solve_fabrik_ik(in); break;
+			case 2: st = animation::solve_ccd_ik(in); break;
 			}
+			s->last_ik_states.emplace_back(goal.chain_index, st);
 		}
 
 		animation::compute_skinning_from_locals(*skeleton, locals.data(), s->matrices.data());
 		s->joint_count = joint_count;
+		s->last_locals = locals;
 		return joint_count;
 	}
 
@@ -484,6 +519,7 @@ namespace primal::animation_player
 		const animation::rig_profile* rig{ s->rig_id ? animation::get_rig_profile((id::id_type)s->rig_id) : nullptr };
 		if (rig)
 		{
+			s->last_ik_states.clear();
 			for (const auto& goal : s->ik_goals)
 			{
 				if (!goal.active || goal.weight <= 0.f) continue;
@@ -497,17 +533,20 @@ namespace primal::animation_player
 				memcpy(in.target, goal.target, sizeof(in.target));
 				memcpy(in.pole, goal.pole, sizeof(in.pole));
 				in.weight = goal.weight;
+				animation::ik_state st{ animation::ik_state::reached };
 				switch (chain.solver)
 				{
-				case 0: animation::solve_two_bone_ik(in); break;
-				case 1: animation::solve_fabrik_ik(in); break;
-				case 2: animation::solve_ccd_ik(in); break;
+				case 0: st = animation::solve_two_bone_ik(in); break;
+				case 1: st = animation::solve_fabrik_ik(in); break;
+				case 2: st = animation::solve_ccd_ik(in); break;
 				}
+				s->last_ik_states.emplace_back(goal.chain_index, st);
 			}
 		}
 
 		animation::compute_skinning_from_locals(*skeleton, locals.data(), s->matrices.data());
 		s->joint_count = joint_count;
+		s->last_locals = locals;
 
 		if (!writeback) return joint_count;
 		std::vector<f32> globals((size_t)joint_count * 16);

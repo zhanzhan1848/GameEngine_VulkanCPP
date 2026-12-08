@@ -90,5 +90,13 @@ EDITOR_INTERFACE std::uint32_t GetEntityRigChainIndex(std::uint64_t entity_id, c
 // 返回 rig 资源 id（0 = 失败，原因走 stderr 日志）。
 EDITOR_INTERFACE std::uint64_t CreateRigProfileFromFile(const char* path,
 	std::uint64_t skeleton_id);
+// 最近一次求值的 IK 链状态（0=reached 1=clamped 2=unreachable 3=invalid；
+// 链未求解返回 0xFFFFFFFF）——视口告警与 Snap 的事实源。
+EDITOR_INTERFACE std::uint32_t GetEntityLastIkState(std::uint64_t entity_id,
+	std::uint32_t chain_index);
+// 最近一次求值的关节局部姿态（欧拉度 + 米；Snap/Bake 回写 F-Curve 键用）。
+// 返回 1 = 成功。
+EDITOR_INTERFACE std::uint32_t GetEntityJointLocalPose(std::uint64_t entity_id,
+	std::uint32_t joint_index, float* out_euler_deg, float* out_translation);
 
 } // extern "C"

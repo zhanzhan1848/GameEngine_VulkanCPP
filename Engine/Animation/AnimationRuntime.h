@@ -43,6 +43,9 @@ namespace primal::animation
 	// 欧拉角（度，XYZ 序，外旋）→ 四元数（x,y,z,w）。Sequence FK 轨（编辑器
 	// 欧拉契约）与引擎局部四元数之间的单一转换事实源——IK 内部与调用方共用。
 	void quat_from_euler_deg(const f32 euler_deg[3], f32 out_xyzw[4]);
+	// 四元数 → 欧拉角（度；quat_from_euler_deg 的逆，EntityAPI quat_to_euler
+	// 同式提取）。Snap/Bake 把求解后的局部姿态回写 F-Curve 键用。
+	void quat_to_euler_deg(const f32 xyzw[4], f32 out_euler_deg[3]);
 
 
 	// CPU 蒙皮参考（与 Compute Skinning 逐字节对账的基准实现）。
