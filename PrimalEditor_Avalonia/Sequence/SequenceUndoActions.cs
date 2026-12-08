@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using PrimalEditor_Avalonia.Common;
 
 namespace PrimalEditor_Avalonia.Sequence;
@@ -249,6 +250,49 @@ public static class SequenceUndoActions
                 _track.Keys.Insert(Math.Min(_index, _track.Keys.Count), _key);
         }
         public void Redo() => _track.Keys.Remove(_key);
+    }
+
+    /// <summary>IK 目标拖拽移动（S2-T2.3e）：同帧键内容替换型——Undo 恢复
+    /// 拖前目标，Redo 恢复拖后目标（AddIkKeyAction 的同帧替换对"移动"是
+    /// no-op undo，专用动作持有拖前/拖后两份值）。</summary>
+    public sealed class MoveIkKeyAction : IUndoRedoAction
+    {
+        private readonly IkTrack _track;
+        private readonly int _frame;
+        private readonly IkKey _original;
+        private readonly IkKey _moved;
+
+        public string Name => "Sequence Move IK Goal";
+        public MoveIkKeyAction(IkTrack track, int frame, IkKey original, IkKey moved)
+        {
+            _track = track;
+            _frame = frame;
+            _original = original;
+            _moved = moved;
+        }
+
+        public void Undo() => Apply(_original);
+        public void Redo() => Apply(_moved);
+
+        private void Apply(IkKey source)
+        {
+            var key = _track.Keys.FirstOrDefault(k => k.Frame == _frame);
+            if (key == null)
+            {
+                key = new IkKey();
+                // 同帧插入保序（与 AddIkKeyAction 一致）
+                int at = _track.Keys.FindIndex(k => k.Frame > _frame);
+                if (at < 0) _track.Keys.Add(key); else _track.Keys.Insert(at, key);
+            }
+            key.Frame = source.Frame;
+            key.TargetPosition = (float[])source.TargetPosition.Clone();
+            key.TargetRotationEuler = (float[])source.TargetRotationEuler.Clone();
+            key.PolePosition = (float[])source.PolePosition.Clone();
+            key.Weight = source.Weight;
+            key.Interpolation = source.Interpolation;
+            key.InHandle = source.InHandle;
+            key.OutHandle = source.OutHandle;
+        }
     }
 
     public sealed class AddShotAction : IUndoRedoAction

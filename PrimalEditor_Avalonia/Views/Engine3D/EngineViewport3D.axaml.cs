@@ -6,8 +6,10 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Markup.Xaml;
 using Avalonia.Threading;
+using System.Linq;
 using PrimalEditor_Avalonia.Common;
 using PrimalEditor_Avalonia.Components;
+using PrimalEditor_Avalonia.Cli;
 using PrimalEditor_Avalonia.Content;
 using PrimalEditor_Avalonia.GameProject;
 using PrimalEditor_Avalonia.Native;
@@ -938,9 +940,124 @@ public partial class EngineViewport3D : UserControl
                 _cameraTarget[0], _cameraTarget[1], _cameraTarget[2],
                 (float)Bounds.Width, (float)Bounds.Height);
         }
+        if (this.FindControl<IkGoalOverlay>("IkGoal") is IkGoalOverlay ikGoal)
+        {
+            ikGoal.UpdateCamera(
+                _cameraYaw, _cameraPitch, _cameraDistance,
+                _cameraTarget[0], _cameraTarget[1], _cameraTarget[2],
+                (float)Bounds.Width, (float)Bounds.Height);
+            // 拖拽中由控件本地累积（防 doc 回喂打架）；松手/静止时从序列读
+            if (!ikGoal.IsDragging) UpdateSequenceIkGoal(ikGoal);
+        }
         _sceneIconRenderer.UpdateCamera(
             _cameraYaw, _cameraPitch, _cameraDistance,
             _cameraTarget[0], _cameraTarget[1], _cameraTarget[2]);
+    }
+
+    // ---- character-animation S2-T2.3e：IK 目标 marker 数据流 -------------
+
+    private IkTrack? _ikDragTrack;
+    private IkKey? _ikDragOriginal;
+    private int _ikDragFrame;
+
+    /// <summary>当前序列第一条有值的目标轨 → marker（含 B03 状态色）。</summary>
+    private void UpdateSequenceIkGoal(IkGoalOverlay overlay)
+    {
+        var doc = SequenceEditorState.Current;
+        if (doc == null)
+        {
+            overlay.IsVisibleInViewport = false;
+            return;
+        }
+        var world = EditorServices.WorldEditor;
+        var frame = SequenceEditorState.CurrentFrame;
+        foreach (var track in doc.Tracks.OfType<IkTrack>())
+        {
+            var goal = SequenceEvaluator.EvaluateIk(track, frame);
+            if (goal == null) continue;
+            var entity = SequenceDriver.FindEntity(world?.ActiveScene?.Entities, track.EntityGuid);
+            var nativeId = entity != null ? world.GetNativeEntityId(entity) : 0;
+            uint? state = null;
+            if (nativeId != 0)
+            {
+                var chainIndex = NativeEngineBridge.GetEntityRigChainIndex(nativeId, track.Chain);
+                if (chainIndex != null)
+                    state = NativeEngineBridge.GetEntityLastIkState(nativeId, chainIndex.Value);
+            }
+            overlay.SetGoal(goal.Value.TargetX, goal.Value.TargetY, goal.Value.TargetZ, state);
+            overlay.IsVisibleInViewport = true;
+            return;
+        }
+        overlay.IsVisibleInViewport = false;
+    }
+
+    private void BeginIkGoalDrag(IkGoalOverlay overlay)
+    {
+        var doc = SequenceEditorState.Current;
+        var world = EditorServices.WorldEditor;
+        if (doc == null || world == null) { overlay.EndDrag(); return; }
+        var frame = SequenceEditorState.CurrentFrame;
+        foreach (var track in doc.Tracks.OfType<IkTrack>())
+        {
+            var key = track.Keys.FirstOrDefault(k => k.Frame == frame);
+            if (key == null) continue;
+            _ikDragTrack = track;
+            _ikDragOriginal = new IkKey
+            {
+                Frame = key.Frame,
+                TargetPosition = (float[])key.TargetPosition.Clone(),
+                TargetRotationEuler = (float[])key.TargetRotationEuler.Clone(),
+                PolePosition = (float[])key.PolePosition.Clone(),
+                Weight = key.Weight,
+                Interpolation = key.Interpolation,
+            };
+            _ikDragFrame = frame;
+            return;
+        }
+        overlay.EndDrag();
+    }
+
+    private void OnIkGoalDragDelta(object? sender, (float dx, float dy, float dz) delta)
+    {
+        var key = _ikDragTrack?.Keys.FirstOrDefault(k => k.Frame == _ikDragFrame);
+        if (key == null) return;
+        key.TargetPosition[0] += delta.dx;
+        key.TargetPosition[1] += delta.dy;
+        key.TargetPosition[2] += delta.dz;
+        // 播放态即时反馈：当前帧重应用 FK/IK + 求值（B03 状态色随拖拽刷新）
+        if (EditorServices.WorldEditor is { } world && SequenceEditorState.Current is { } doc)
+        {
+            var snapshot = SequenceEvaluator.Evaluate(doc, _ikDragFrame);
+            SequenceDriver.ApplySequencePoses(snapshot, world.ActiveScene?.Entities, world);
+        }
+    }
+
+    private void CommitIkGoalDrag()
+    {
+        var track = _ikDragTrack;
+        var original = _ikDragOriginal;
+        var world = EditorServices.WorldEditor;
+        if (track == null || original == null || world == null)
+        {
+            ResetIkGoalDrag();
+            return;
+        }
+        var key = track.Keys.FirstOrDefault(k => k.Frame == _ikDragFrame);
+        if (key != null)
+        {
+            using (world.UndoRedo.BeginTransaction("Sequence Move IK Goal"))
+            {
+                world.UndoRedo.Add(new SequenceUndoActions.MoveIkKeyAction(
+                    track, _ikDragFrame, original, key));
+            }
+        }
+        ResetIkGoalDrag();
+    }
+
+    private void ResetIkGoalDrag()
+    {
+        _ikDragTrack = null;
+        _ikDragOriginal = null;
     }
 
     /// <summary>Move the gizmo anchor to <paramref name="worldX/Y/Z"/>.</summary>
@@ -1061,6 +1178,21 @@ public partial class EngineViewport3D : UserControl
             }
         }
 
+        // IK 目标 marker：gizmo 未命中时左键可抓（序列 IK 轨的当前帧目标）
+        if (_activeButton == Avalonia.Input.MouseButton.Left
+            && this.FindControl<IkGoalOverlay>("IkGoal") is IkGoalOverlay ikGoal
+            && ikGoal.IsVisibleInViewport
+            && ikGoal.TryBeginDrag(point.Position))
+        {
+            _activeButton = Avalonia.Input.MouseButton.None;
+            BeginIkGoalDrag(ikGoal);
+            ikGoal.OnGoalDelta += OnIkGoalDragDelta;
+            e.Pointer.Capture(_inputCapture is not null ? _inputCapture : this);
+            Focus();
+            e.Handled = true;
+            return;
+        }
+
         // Left click: ray-pick an entity. If a hit is found, raise
         // EntityPicked for the click event but still allow orbit-on-drag
         // — the previous behaviour cleared _activeButton immediately,
@@ -1135,6 +1267,12 @@ public partial class EngineViewport3D : UserControl
 
     private void OnPointerMoved(object? sender, Avalonia.Input.PointerEventArgs e)
     {
+        if (this.FindControl<IkGoalOverlay>("IkGoal") is IkGoalOverlay ikGoal && ikGoal.IsDragging)
+        {
+            ikGoal.DragDelta(e.GetCurrentPoint(this).Position);
+            e.Handled = true;
+            return;
+        }
         if (this.FindControl<GizmoOverlay>("Gizmo") is GizmoOverlay gizmo && gizmo.IsDragging)
         {
             gizmo.DragDelta(e.GetCurrentPoint(this).Position);
@@ -1263,6 +1401,16 @@ public partial class EngineViewport3D : UserControl
 
     private void OnPointerReleased(object? sender, Avalonia.Input.PointerReleasedEventArgs e)
     {
+        if (this.FindControl<IkGoalOverlay>("IkGoal") is IkGoalOverlay ikGoal && ikGoal.IsDragging)
+        {
+            ikGoal.OnGoalDelta -= OnIkGoalDragDelta;
+            ikGoal.EndDrag();
+            CommitIkGoalDrag();
+            _activeButton = Avalonia.Input.MouseButton.None;
+            e.Pointer.Capture(null);
+            e.Handled = true;
+            return;
+        }
         if (this.FindControl<GizmoOverlay>("Gizmo") is GizmoOverlay gizmo && gizmo.IsDragging)
         {
             gizmo.EndDrag();
