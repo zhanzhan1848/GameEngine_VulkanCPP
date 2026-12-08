@@ -86,5 +86,9 @@ EDITOR_INTERFACE std::uint32_t EntityEvaluateSequencePose(std::uint64_t entity_i
 EDITOR_INTERFACE std::uint32_t GetEntityJointIndex(std::uint64_t entity_id, const char* name);
 // IK 链名 → RigProfile ikChains 序；未命中返回 0xFFFFFFFF。
 EDITOR_INTERFACE std::uint32_t GetEntityRigChainIndex(std::uint64_t entity_id, const char* name);
+// 从磁盘读取 .prig.json 并注册（skeleton_id 提供骨名→关节序映射）。
+// 返回 rig 资源 id（0 = 失败，原因走 stderr 日志）。
+EDITOR_INTERFACE std::uint64_t CreateRigProfileFromFile(const char* path,
+	std::uint64_t skeleton_id);
 
 } // extern "C"

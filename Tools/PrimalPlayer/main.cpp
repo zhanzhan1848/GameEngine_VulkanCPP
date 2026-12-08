@@ -253,6 +253,21 @@ std::uint32_t GetEntityAnimationState(std::uint64_t entity_id, float* out_time, 
 std::uint32_t EvaluateEntityAnimation(std::uint64_t entity_id, float time, float* out_matrices,
                                       std::uint32_t capacity_f32);
 std::uint32_t GetSkeletonJointCount(std::uint64_t skeleton_id);
+// character-animation S2 T2.2（EngineDLL/AnimationAPI 同名导出）
+std::uint32_t BindEntityJointEntity(std::uint64_t entity_id, std::uint32_t joint_index,
+                                    std::uint64_t bound_entity_id);
+std::uint32_t SetEntityRigProfile(std::uint64_t entity_id, std::uint64_t rig_id);
+std::uint32_t SetEntityIkTarget(std::uint64_t entity_id, std::uint32_t chain_index,
+                                const float* target, const float* pole, float weight,
+                                std::uint32_t active);
+std::uint32_t SetEntitySequenceJointPose(std::uint64_t entity_id, std::uint32_t joint_index,
+                                         const float* rotation_euler_deg,
+                                         const float* translation, std::uint32_t update_translation);
+void          ClearEntitySequencePoses(std::uint64_t entity_id);
+std::uint32_t EntityEvaluateSequencePose(std::uint64_t entity_id, std::uint32_t writeback);
+std::uint32_t GetEntityJointIndex(std::uint64_t entity_id, const char* name);
+std::uint32_t GetEntityRigChainIndex(std::uint64_t entity_id, const char* name);
+std::uint64_t CreateRigProfileFromFile(const char* path, std::uint64_t skeleton_id);
 
 // runtime-ui S1（EngineDLL/UiAPI）
 std::uint32_t UiLoadDocumentFile(const char* path);
@@ -532,13 +547,45 @@ struct AudioMixRow { std::string group; float gain = 1.f; };
 // sequence S2：事件轨（frame, name）
 struct RuntimeSeqEvent { int frame = 0; std::string name; };
 
+// character-animation T2.2：FK 关节轨 / IK 目标轨（行格式契约见编辑器
+// SequenceRows.cs——两端逐字段一致）。求值语义与 SequenceEvaluator 逐位
+// 一致：区间外 clamp；Bezier = 固定 32 次二分（同一浮点运算序）。
+struct RuntimeSeqFkKey {
+    int frame = 0;
+    float r[3]{}, t[3]{};
+    int interp = 0, anim_trans = 0;
+    float out_df = 0, out_dv = 0, in_df = 0, in_dv = 0;   // Bezier 句柄（interp=2）
+};
+struct RuntimeSeqFkTrack { std::string entity_name, joint; std::vector<RuntimeSeqFkKey> keys; };
+struct RuntimeSeqIkKey {
+    int frame = 0;
+    float target[3]{}, rot[3]{}, pole[3]{0, 1, 0};
+    float weight = 1.f;
+    int interp = 0;
+    float out_df = 0, out_dv = 0, in_df = 0, in_dv = 0;
+};
+struct RuntimeSeqIkTrack { std::string entity_name, chain; std::vector<RuntimeSeqIkKey> keys; };
+
+// animbind：关节 → 实体（刚体层级写回绑定；joint 用别名或骨名，由引擎解析）
+struct RuntimeSeqBindRow { std::string rig_entity, joint, bound_entity; };
+// animrig：RigProfile 挂载（"<entity>" "<prig.json 相对路径>"）
+struct RuntimeSeqRigRow { std::string entity, profile_path; };
+
 struct RuntimeSequence {
     int fps = 60;
     int duration = 0;
     std::vector<RuntimeSeqPropTrack> props;
     std::vector<RuntimeSeqPosTrack> positions;
     std::vector<RuntimeSeqEvent> events;   // Frame order, then package declaration order.
-    bool empty() const { return props.empty() && positions.empty() && events.empty(); }
+    std::vector<RuntimeSeqFkTrack> fk;     // character-animation T2.2
+    std::vector<RuntimeSeqIkTrack> ik;
+    std::vector<RuntimeSeqBindRow> binds;
+    std::vector<RuntimeSeqRigRow> rigs;
+    bool empty() const
+    {
+        return props.empty() && positions.empty() && events.empty()
+            && fk.empty() && ik.empty() && binds.empty() && rigs.empty();
+    }
 };
 
 struct RuntimeScene {
@@ -586,6 +633,23 @@ std::string ParseQuoted(const std::string& rest)
     auto b = rest.find('"', a + 1);
     if (b == std::string::npos) return rest.substr(a + 1);
     return rest.substr(a + 1, b - a - 1);
+}
+
+// 行内全部引号段（多字段引号行的单一解析事实源——连用 ParseQuoted 会
+// 因 substr(+1) 吃掉闭引号而串位，T2.2 e2e 实证）
+std::vector<std::string> ParseAllQuoted(const std::string& rest)
+{
+    std::vector<std::string> out;
+    size_t p = 0;
+    while (true) {
+        const auto a = rest.find('"', p);
+        if (a == std::string::npos) break;
+        const auto b = rest.find('"', a + 1);
+        if (b == std::string::npos) break;
+        out.emplace_back(rest.substr(a + 1, b - a - 1));
+        p = b + 1;
+    }
+    return out;
 }
 
 // --- gameplay S1 谓词行解析 ---
@@ -849,6 +913,107 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
                     out.sequence.positions.back().keys.push_back(k);
                 }
             }
+            continue;
+        }
+        // ---- character-animation T2.2：FK/IK 轨 + 绑定/RigProfile 行 ----
+        if (key == "seqfk") {
+            // "seqfk \"<entity>\" \"<joint>\" <keyCount>"
+            const auto q = ParseAllQuoted(rest);
+            RuntimeSeqFkTrack t;
+            if (q.size() >= 2) {
+                t.entity_name = q[0];
+                t.joint = q[1];
+            }
+            out.sequence.fk.push_back(std::move(t));
+            continue;
+        }
+        if (key == "seqfkkey") {
+            // "seqfkkey <frame> <rx ry rz> <tx ty tz> <interp> <animTrans> [handles 4]"
+            if (!out.sequence.fk.empty()) {
+                float v[9];
+                if (ParseFloats(rest, v, 9)) {
+                    RuntimeSeqFkKey k;
+                    k.frame = static_cast<int>(v[0]);
+                    for (int i = 0; i < 3; ++i) k.r[i] = v[1 + i];
+                    for (int i = 0; i < 3; ++i) k.t[i] = v[4 + i];
+                    k.interp = static_cast<int>(v[7]);
+                    k.anim_trans = static_cast<int>(v[8]);
+                    if (k.interp == 2) {
+                        float h[4];
+                        if (ParseFloats(rest, h, 4)) {
+                            k.out_df = h[0]; k.out_dv = h[1];
+                            k.in_df = h[2]; k.in_dv = h[3];
+                        }
+                    }
+                    out.sequence.fk.back().keys.push_back(k);
+                }
+            }
+            continue;
+        }
+        if (key == "seqik") {
+            // "seqik \"<entity>\" \"<chain>\" <keyCount>"
+            const auto q = ParseAllQuoted(rest);
+            RuntimeSeqIkTrack t;
+            if (q.size() >= 2) {
+                t.entity_name = q[0];
+                t.chain = q[1];
+            }
+            out.sequence.ik.push_back(std::move(t));
+            continue;
+        }
+        if (key == "seqikkey") {
+            // "seqikkey <frame> <tx ty tz> <rx ry rz> <px py pz> <weight> <interp> [handles 4]"
+            if (!out.sequence.ik.empty()) {
+                float v[12];
+                if (ParseFloats(rest, v, 12)) {
+                    RuntimeSeqIkKey k;
+                    k.frame = static_cast<int>(v[0]);
+                    for (int i = 0; i < 3; ++i) k.target[i] = v[1 + i];
+                    for (int i = 0; i < 3; ++i) k.rot[i] = v[4 + i];
+                    for (int i = 0; i < 3; ++i) k.pole[i] = v[7 + i];
+                    k.weight = v[10];
+                    k.interp = static_cast<int>(v[11]);
+                    if (k.interp == 2) {
+                        float h[4];
+                        if (ParseFloats(rest, h, 4)) {
+                            k.out_df = h[0]; k.out_dv = h[1];
+                            k.in_df = h[2]; k.in_dv = h[3];
+                        }
+                    }
+                    out.sequence.ik.back().keys.push_back(k);
+                }
+            }
+            continue;
+        }
+        if (key == "animbind") {
+            // "animbind \"<rigEntity>\" \"<joint|alias>\" \"<boundEntity>\""
+            const auto q = ParseAllQuoted(rest);
+            RuntimeSeqBindRow r;
+            if (q.size() >= 3) {
+                r.rig_entity = q[0];
+                r.joint = q[1];
+                r.bound_entity = q[2];
+            }
+            if (r.rig_entity.empty() || r.joint.empty() || r.bound_entity.empty()) {
+                std::fprintf(stderr, "[player] animbind row missing quoted fields\n");
+                continue;
+            }
+            out.sequence.binds.push_back(std::move(r));
+            continue;
+        }
+        if (key == "animrig") {
+            // "animrig \"<entity>\" \"<prig.json 相对路径>\""
+            const auto q = ParseAllQuoted(rest);
+            RuntimeSeqRigRow r;
+            if (q.size() >= 2) {
+                r.entity = q[0];
+                r.profile_path = q[1];
+            }
+            if (r.entity.empty() || r.profile_path.empty()) {
+                std::fprintf(stderr, "[player] animrig row missing quoted fields\n");
+                continue;
+            }
+            out.sequence.rigs.push_back(std::move(r));
             continue;
         }
 
@@ -1261,6 +1426,22 @@ static std::uint32_t PlayerHostAudioPlay(const char* raw_path, float gain, float
 }
 static std::vector<std::uint32_t> g_seq_pos_entity;
 
+// character-animation T2.2：FK/IK 轨目标（rig 实体 + 解析后的关节/链索引）
+static std::vector<std::uint32_t> g_seq_fk_entity;
+static std::vector<std::uint32_t> g_seq_fk_joint;
+static std::vector<std::uint32_t> g_seq_ik_entity;
+static std::vector<std::uint32_t> g_seq_ik_chain;
+// 首个 animbind 目标实体（E2E 断言打印用）
+static std::uint32_t g_fk_trace_entity = 0xFFFFFFFFu;
+
+// 实体名（或 @identity）→ RuntimeEntity（与既有 seq 轨解析同语义）
+static const RuntimeEntity* FindPlayerEntity(const RuntimeScene& scene, const std::string& name)
+{
+    for (const auto& e : scene.entities)
+        if (e.name == name || (!e.identity.empty() && name == "@" + e.identity)) return &e;
+    return nullptr;
+}
+
 // The first committed step samples frame zero. Authored frame rate and
 // duration determine later samples even when a presentation covers several steps.
 void ApplySequenceStep(const RuntimeScene& scene, std::uint64_t logic_index, int& previous_frame)
@@ -1321,6 +1502,131 @@ void ApplySequenceStep(const RuntimeScene& scene, std::uint64_t logic_index, int
         eval_pos9(i, seq_f, out9);
         SetEntityLocalTransform(g_seq_pos_entity[i], &out9[0], &out9[3], &out9[6]);
     }
+
+    // ---- character-animation T2.2：FK/IK 姿态直通（逐帧绝对态：清槽 →
+    // 下发 → 求值写回；与编辑器 SequenceDriver.ApplyFrame 同序）。Bezier
+    // 与 SequenceEvaluator 同一浮点运算序（固定 32 次二分）。 ----
+    const auto bezier_t = [](int f0, int f1, float out_df, float in_df, int f) -> float {
+        const float span = static_cast<float>(f1 - f0);
+        if (span <= 0.f) return 0.f;
+        float c1x = static_cast<float>(f0) + out_df;
+        float c2x = static_cast<float>(f1) + in_df;
+        c1x = (std::min)((std::max)(c1x, static_cast<float>(f0)), static_cast<float>(f1));
+        c2x = (std::min)((std::max)(c2x, static_cast<float>(f0)), static_cast<float>(f1));
+        const float target = static_cast<float>(f);
+        float lo = 0.f, hi = 1.f, t = 0.5f;
+        for (int i = 0; i < 32; ++i) {
+            t = (lo + hi) * 0.5f;
+            const float u = 1.f - t;
+            const float x = u * u * u * static_cast<float>(f0)
+                          + 3.f * u * u * t * c1x
+                          + 3.f * u * t * t * c2x
+                          + t * t * t * static_cast<float>(f1);
+            if (x < target) lo = t; else hi = t;
+        }
+        return t;
+    };
+    const auto bezier_v = [](float v0, float v1, float c1v, float c2v, float t) -> float {
+        const float u = 1.f - t;
+        return u * u * u * v0 + 3.f * u * u * t * c1v + 3.f * u * t * t * c2v + t * t * t * v1;
+    };
+    const auto sample_comp = [&](const RuntimeSeqFkKey& left, const RuntimeSeqFkKey& right,
+                                 const float* lv, const float* rv, int idx,
+                                 float (&out)[3], int (&at)[3]) {
+        // interp: 0=linear 1=constant 2=bezier；每分量共享同一段参数
+        if (left.interp == 1) {
+            for (int k = 0; k < 3; ++k) { out[k] = lv[k]; at[k] = left.anim_trans; }
+            return;
+        }
+        if (left.interp == 2) {
+            const float t = bezier_t(left.frame, right.frame, left.out_df, right.in_df, seq_f);
+            for (int k = 0; k < 3; ++k) {
+                const float c1v = lv[k] + left.out_dv;
+                const float c2v = rv[k] + right.in_dv;
+                out[k] = bezier_v(lv[k], rv[k], c1v, c2v, t);
+                at[k] = left.anim_trans;
+            }
+            return;
+        }
+        if (right.frame == left.frame) {
+            for (int k = 0; k < 3; ++k) { out[k] = lv[k]; at[k] = left.anim_trans; }
+            return;
+        }
+        const float tt = static_cast<float>(seq_f - left.frame)
+                       / static_cast<float>(right.frame - left.frame);
+        for (int k = 0; k < 3; ++k) {
+            out[k] = lv[k] + (rv[k] - lv[k]) * tt;
+            at[k] = left.anim_trans;
+        }
+    };
+    const std::size_t fk_count = scene.sequence.fk.size();
+    if (fk_count > 0) {
+        // 清槽（去重实体；姿态是逐帧绝对态，残留槽污染下一帧）
+        for (std::size_t i = 0; i < fk_count; ++i) {
+            if (i >= g_seq_fk_entity.size() || g_seq_fk_entity[i] == 0xFFFFFFFFu) continue;
+            bool seen = false;
+            for (std::size_t j = 0; j < i; ++j)
+                if (g_seq_fk_entity[j] == g_seq_fk_entity[i]) { seen = true; break; }
+            if (!seen) ClearEntitySequencePoses(g_seq_fk_entity[i]);
+        }
+        for (std::size_t i = 0; i < fk_count; ++i) {
+            const auto& t = scene.sequence.fk[i];
+            if (i >= g_seq_fk_entity.size() || g_seq_fk_entity[i] == 0xFFFFFFFFu
+                || t.keys.empty() || i >= g_seq_fk_joint.size()
+                || g_seq_fk_joint[i] == 0xFFFFFFFFu) continue;
+            std::size_t lo = 0;
+            while (lo + 1 < t.keys.size() && t.keys[lo + 1].frame <= seq_f) ++lo;
+            const RuntimeSeqFkKey& left = t.keys[lo];
+            const RuntimeSeqFkKey* right = lo + 1 < t.keys.size() ? &t.keys[lo + 1] : &t.keys[lo];
+            float r[3], tr[3];
+            int at_r[3] = {0, 0, 0}, at_t[3] = {0, 0, 0};
+            sample_comp(left, *right, left.r, right->r, 0, r, at_r);
+            sample_comp(left, *right, left.t, right->t, 0, tr, at_t);
+            // 旋转/平移分别按各自键的 anim_trans 下发（update_translation
+            // = 两槽任一动画平移即覆盖——单槽接口按或语义）
+            const std::uint32_t ut = (at_r[0] || at_t[0]) ? 1u : 0u;
+            SetEntitySequenceJointPose(g_seq_fk_entity[i], g_seq_fk_joint[i], r, tr, ut);
+        }
+        std::vector<std::uint32_t> evaluated;
+        for (std::size_t i = 0; i < fk_count; ++i) {
+            if (i >= g_seq_fk_entity.size() || g_seq_fk_entity[i] == 0xFFFFFFFFu) continue;
+            if (std::find(evaluated.begin(), evaluated.end(), g_seq_fk_entity[i]) != evaluated.end()) continue;
+            evaluated.push_back(g_seq_fk_entity[i]);
+            EntityEvaluateSequencePose(g_seq_fk_entity[i], 1);
+        }
+    }
+    const std::size_t ik_count = scene.sequence.ik.size();
+    if (ik_count > 0) {
+        for (std::size_t i = 0; i < ik_count; ++i) {
+            const auto& t = scene.sequence.ik[i];
+            if (i >= g_seq_ik_entity.size() || g_seq_ik_entity[i] == 0xFFFFFFFFu
+                || t.keys.empty() || i >= g_seq_ik_chain.size()
+                || g_seq_ik_chain[i] == 0xFFFFFFFFu) continue;
+            std::size_t lo = 0;
+            while (lo + 1 < t.keys.size() && t.keys[lo + 1].frame <= seq_f) ++lo;
+            const RuntimeSeqIkKey& left = t.keys[lo];
+            const RuntimeSeqIkKey* right = lo + 1 < t.keys.size() ? &t.keys[lo + 1] : &t.keys[lo];
+            float target[3], pole[3], weight;
+            const bool blend = left.interp == 0 && right->frame > left.frame
+                             && seq_f >= t.keys[0].frame;
+            if (blend) {
+                const float tt = static_cast<float>(seq_f - left.frame)
+                               / static_cast<float>(right->frame - left.frame);
+                for (int k = 0; k < 3; ++k) {
+                    target[k] = left.target[k] + (right->target[k] - left.target[k]) * tt;
+                    pole[k] = left.pole[k] + (right->pole[k] - left.pole[k]) * tt;
+                }
+                weight = left.weight + (right->weight - left.weight) * tt;
+            } else {
+                for (int k = 0; k < 3; ++k) { target[k] = left.target[k]; pole[k] = left.pole[k]; }
+                weight = left.weight;
+            }
+            weight = (std::min)(1.f, (std::max)(0.f, weight));
+            SetEntityIkTarget(g_seq_ik_entity[i], g_seq_ik_chain[i], target, pole, weight,
+                              weight > 0.f ? 1u : 0u);
+            EntityEvaluateSequencePose(g_seq_ik_entity[i], 1);
+        }
+    }
     if (seq_f != previous_frame && seq_f % 15 == 0) {
         std::string sample;
         for (std::size_t i = 0; i < scene.sequence.props.size(); ++i) {
@@ -1340,6 +1646,13 @@ void ApplySequenceStep(const RuntimeScene& scene, std::uint64_t logic_index, int
             sample += " pos.y=" + std::to_string(out9[1]);
         }
         std::printf("seq f=%d%s\n", seq_f, sample.c_str());
+        // character-animation T2.2：首个 animbind 目标实体的世界位置
+        //（FK/IK 求值写回结果——E2E 断言与解析 oracle 对账用）
+        if (g_fk_trace_entity != 0xFFFFFFFFu) {
+            float p[3], rr[3], sc[3];
+            GetEntityTransform(g_fk_trace_entity, p, rr, sc);
+            std::printf("seq fk pos=%f,%f,%f\n", p[0], p[1], p[2]);
+        }
     }
     previous_frame = seq_f;
 }
@@ -1983,6 +2296,75 @@ std::uint32_t InjectScene(RuntimeScene& scene,
             continue;
         }
         g_seq_pos_entity.push_back(found->engine_entity);
+    }
+
+    // character-animation T2.2：animrig 装载挂载 → animbind 关节-实体绑定
+    //（joint 由引擎解析：语义别名优先、骨名回退）→ seqfk/seqik 轨解析。
+    // 关节/链索引解析要求动画组件已挂载（实体阶段完成）——解析失败该轨跳过。
+    for (const auto& r : scene.sequence.rigs) {
+        const RuntimeEntity* rig = FindPlayerEntity(scene, r.entity);
+        if (!rig || rig->engine_entity == 0xFFFFFFFFu || rig->anim_skeleton_resource == 0) {
+            std::fprintf(stderr, "[player] animrig target '%s' lacks animation component — skipped\n",
+                         r.entity.c_str());
+            continue;
+        }
+        const auto rig_path = ResolveAssetPath(r.profile_path, package_path);
+        const auto rig_id = CreateRigProfileFromFile(rig_path.c_str(), rig->anim_skeleton_resource);
+        if (rig_id == 0 || SetEntityRigProfile(rig->engine_entity, rig_id) == 0)
+            std::fprintf(stderr, "[player] animrig attach failed (entity '%s')\n", r.entity.c_str());
+    }
+    for (const auto& b : scene.sequence.binds) {
+        const RuntimeEntity* rig = FindPlayerEntity(scene, b.rig_entity);
+        const RuntimeEntity* bound = FindPlayerEntity(scene, b.bound_entity);
+        if (!rig || !bound || rig->engine_entity == 0xFFFFFFFFu || bound->engine_entity == 0xFFFFFFFFu) {
+            std::fprintf(stderr, "[player] animbind target missing (rig='%s' bound='%s')\n",
+                         b.rig_entity.c_str(), b.bound_entity.c_str());
+            continue;
+        }
+        const auto joint = GetEntityJointIndex(rig->engine_entity, b.joint.c_str());
+        if (joint == 0xFFFFFFFFu) {
+            std::fprintf(stderr, "[player] animbind joint '%s' unresolved — skipped\n",
+                         b.joint.c_str());
+            continue;
+        }
+        if (BindEntityJointEntity(rig->engine_entity, joint, bound->engine_entity) == 0) {
+            std::fprintf(stderr, "[player] animbind failed (rig='%s' joint='%s')\n",
+                         b.rig_entity.c_str(), b.joint.c_str());
+            continue;
+        }
+        if (g_fk_trace_entity == 0xFFFFFFFFu) g_fk_trace_entity = bound->engine_entity;
+    }
+    g_seq_fk_entity.clear();
+    g_seq_fk_joint.clear();
+    g_seq_fk_entity.reserve(scene.sequence.fk.size());
+    for (const auto& t : scene.sequence.fk) {
+        const RuntimeEntity* found = FindPlayerEntity(scene, t.entity_name);
+        if (!found || found->engine_entity == 0xFFFFFFFFu) {
+            std::fprintf(stderr, "[player] seq fk track target '%s' not found — skipped\n",
+                         t.entity_name.c_str());
+            if (strict) return 0;
+            g_seq_fk_entity.push_back(0xFFFFFFFFu);
+            g_seq_fk_joint.push_back(0xFFFFFFFFu);
+            continue;
+        }
+        g_seq_fk_entity.push_back(found->engine_entity);
+        g_seq_fk_joint.push_back(GetEntityJointIndex(found->engine_entity, t.joint.c_str()));
+    }
+    g_seq_ik_entity.clear();
+    g_seq_ik_chain.clear();
+    g_seq_ik_entity.reserve(scene.sequence.ik.size());
+    for (const auto& t : scene.sequence.ik) {
+        const RuntimeEntity* found = FindPlayerEntity(scene, t.entity_name);
+        if (!found || found->engine_entity == 0xFFFFFFFFu) {
+            std::fprintf(stderr, "[player] seq ik track target '%s' not found — skipped\n",
+                         t.entity_name.c_str());
+            if (strict) return 0;
+            g_seq_ik_entity.push_back(0xFFFFFFFFu);
+            g_seq_ik_chain.push_back(0xFFFFFFFFu);
+            continue;
+        }
+        g_seq_ik_entity.push_back(found->engine_entity);
+        g_seq_ik_chain.push_back(GetEntityRigChainIndex(found->engine_entity, t.chain.c_str()));
     }
 
     out_camera = chosen;

@@ -3,6 +3,7 @@
 #include "CommonHeaders.h"
 #include "Content/ContentToEngine.h"
 #include "Animation/AnimationRuntime.h"
+#include "Animation/RigProfile.h"
 #include "EngineAPI/GameEntity.h"
 #include "EngineAPI/GameEntity_impl.h"
 #include "Components/AnimationPlayer.h"
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace
@@ -259,6 +261,43 @@ EDITOR_INTERFACE std::uint32_t GetEntityRigChainIndex(std::uint64_t entity_id, c
 {
 	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
 	return primal::animation_player::resolve_chain_index(c, name);
+}
+
+EDITOR_INTERFACE std::uint64_t CreateRigProfileFromFile(const char* path,
+	std::uint64_t skeleton_id)
+{
+	if (!path) return 0;
+	FILE* f{ std::fopen(path, "rb") };
+	if (!f)
+	{
+		std::fprintf(stderr, "[animation] rig profile open failed: %s\n", path);
+		return 0;
+	}
+	std::fseek(f, 0, SEEK_END);
+	const long size{ std::ftell(f) };
+	std::fseek(f, 0, SEEK_SET);
+	std::string text(static_cast<size_t>(size), '\0');
+	const size_t read{ std::fread(text.data(), 1, text.size(), f) };
+	std::fclose(f);
+	if (read == 0)
+	{
+		std::fprintf(stderr, "[animation] rig profile empty: %s\n", path);
+		return 0;
+	}
+	const primal::animation::skeleton_data* skeleton{ primal::animation::get_skeleton((primal::id::id_type)skeleton_id) };
+	if (!skeleton)
+	{
+		std::fprintf(stderr, "[animation] rig profile skeleton missing (id=%llu)\n",
+			(unsigned long long)skeleton_id);
+		return 0;
+	}
+	primal::animation::rig_parse_error err{};
+	const primal::id::id_type id{ primal::animation::register_rig_profile_resource(
+		text.data(), (u64)read, *skeleton, err) };
+	if (id == 0 || err.code != 0)
+		std::fprintf(stderr, "[animation] rig profile parse failed: %s (code %u %s)\n",
+			path, err.code, err.message);
+	return id;
 }
 
 } // extern "C"
