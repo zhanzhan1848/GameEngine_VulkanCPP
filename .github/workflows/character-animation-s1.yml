@@ -1,8 +1,9 @@
 # character-animation S1（双格式角色导入、蒙皮与基础播放）
 #
-# 布局（2026-12-08 修订：移除 hosted macos job——额度有限；E2E 并入 contracts
-#   的 Linux 无窗口 Player，预 cook 夹具模式不需要 ContentTools/FBX）：
-#   contracts        ubuntu：C# 门禁 + Linux 引擎/Player 构建 + 动画运行时单测 + headless E2E
+# 布局（2026-12-08 修订：移除 hosted macos job——额度有限。headless E2E 的
+#   Linux 化不可行——PrimalPlayer 拉进 EngineDLL，EDITOR_INTERFACE 无 g++ 定义；
+#   E2E 保持本地 Mac 取证 + 提交的预 cook 夹具脚本）：
+#   contracts        ubuntu：C# 门禁 + Linux 引擎构建 + 动画运行时单测
 #   windows-skeletal 自托管 Windows：ContentTools+FBX 全量双格式骨骼导入测试
 #                    （FBX SDK 经 runner 级 env PRIMAL_CI_SDK_MODULES 提供，同 windows-parity）
 #
@@ -45,19 +46,12 @@ jobs:
       # 改编自包含的新 RHI/Platforms/Vulkan 后端（libvulkan-dev + glslang-tools）。
       - name: Configure（Linux 无 FBX，ContentTools 不参与）
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=ON
-      - name: Build engine + animation runtime test + Linux Player（无窗口宿主）
-        run: cmake --build build --target UnitTestAnimationRuntime PrimalPlayer --parallel 4
+      - name: Build engine + animation runtime test
+        run: cmake --build build --target UnitTestAnimationRuntime --parallel 4
       - name: Animation runtime ctest
         run: ctest --test-dir build -R "^UnitTestAnimationRuntime$" --output-on-failure --no-tests=error
-      - name: Headless E2E（预 cook 夹具；oracle ≤1e-5 m + 双跑逐位）
-        run: python3 -I Testing/CharacterAnimation/e2e_headless.py --player build/PrimalPlayer --fixtures Testing/CharacterAnimation/fixtures
-      - name: Upload traces on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: animation-traces-linux
-          path: /tmp/anim_e2e_*/trace_run*.csv
-          if-no-files-found: ignore
+      # headless E2E 在本地 Mac 取证（S1 验收 evidence/）；Linux Player 拉进
+      # EngineDLL（EDITOR_INTERFACE 无 g++ 定义），Linux 全链不在 CI 范围。
 
   windows-skeletal:
     # 与 windows-parity 同一台自托管 runner（同标签=同 runner 进程：串行执行
