@@ -1,0 +1,147 @@
+# runtime-ui S3：主题 / 可复用组件（T3.1）Headless 门禁
+#
+# 布局对齐 runtime-ui-s2：contracts(ubuntu) / windows(自托管) / play(macos)。
+name: Runtime UI S3
+on:
+  push:
+    branches: [dev, 'codex/runtime-ui-s3-*']
+    paths:
+      - '.github/workflows/runtime-ui-s3.yml'
+      - 'Engine/UI/**'
+      - 'EngineDLL/UiAPI.*'
+      - 'EngineTest/UnitTests/UI/**'
+      - 'EngineTest/UnitTests/CMakeLists.txt'
+      - 'Testing/RuntimeUI/**'
+      - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia.Tests/Ui/**'
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/runtime-ui-s3.yml'
+      - 'Engine/UI/**'
+      - 'EngineDLL/UiAPI.*'
+      - 'EngineTest/UnitTests/UI/**'
+      - 'EngineTest/UnitTests/CMakeLists.txt'
+      - 'Testing/RuntimeUI/**'
+      - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia.Tests/Ui/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-ui-s3-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: C# UiDocument / Theme
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests"
+      - name: Native deps
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
+          bash scripts/ci_meshopt_fallback.sh
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
+      - name: Build UI unit tests
+        run: cmake --build build --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestUiTheme UnitTestPlayerWindowHost --parallel 4
+      - name: ctest Headless
+        run: ctest --test-dir build -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestUiTheme|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+
+  windows:
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    timeout-minutes: 45
+    steps:
+      - name: 检出仓库（git 重试 ×5）
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ws  = $env:GITHUB_WORKSPACE
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $ref = $env:GITHUB_SHA
+          $max = 5
+          git config --global --add safe.directory "$ws" 2>$null | Out-Null
+          $done = $false
+          for ($i = 1; $i -le $max -and -not $done; $i++) {
+            Write-Host "::group::checkout attempt $i/$max"
+            $rc = 0
+            if (Test-Path "$ws/.git") {
+              git -C $ws fetch --depth 1 origin $ref
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+            } else {
+              Get-ChildItem $ws -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+              git clone --depth 1 --no-checkout $url $ws
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws fetch --depth 1 origin $ref; $rc = $LASTEXITCODE
+                if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+              }
+            }
+            if ($rc -eq 0) { $done = $true } else {
+              Write-Host "::warning::checkout attempt $i failed (rc=$rc); backing off"
+              Start-Sleep -Seconds (20 * $i)
+            }
+          }
+          if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
+          $submodules = @(
+            'third_party/stb',
+            'third_party/moodycamel-ConcurrentQueue',
+            'third_party/lua',
+            'third_party/astc-encoder',
+            'third_party/JoltPhysics'
+          )
+          foreach ($sm in $submodules) {
+            git submodule update --init --recursive --depth 1 -- $sm
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (Test-Path ./scripts/ci_meshopt_fallback.ps1) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git rev-parse HEAD
+
+      - name: Configure
+        shell: powershell
+        run: |
+          if (Test-Path build-rui) { Remove-Item -Recurse -Force build-rui -ErrorAction SilentlyContinue }
+          cmake -S . -B build-rui -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build tests
+        shell: powershell
+        run: cmake --build build-rui --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestUiTheme UnitTestPlayerWindowHost --config Release
+      - name: ctest Headless
+        shell: powershell
+        run: ctest --test-dir build-rui -C Release -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestUiTheme|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+
+  play:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Native deps
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
+          bash scripts/ci_meshopt_fallback.sh
+      - name: Configure
+        run: cmake -S . -B Darwin/Debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
+      - name: Build tests + Player
+        run: |
+          if ! xcrun -sdk macosx metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
+          cmake --build Darwin/Debug --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestUiTheme UnitTestPlayerWindowHost PrimalPlayer --parallel 3
+      - name: ctest
+        run: ctest --test-dir Darwin/Debug -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestUiTheme|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+      - name: C# UiDocument / Theme
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests"

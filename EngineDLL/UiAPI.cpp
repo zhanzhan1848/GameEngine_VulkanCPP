@@ -284,3 +284,37 @@ EDITOR_INTERFACE std::uint32_t UiMoveFocusGamepad(float axis_x, float axis_y)
     if (!g_ui) return 0;
     return g_ui->MoveFocusGamepad(axis_x, axis_y) ? 1u : 0u;
 }
+
+EDITOR_INTERFACE std::uint32_t UiLoadThemeFile(const char* path)
+{
+    if (!g_ui || !path || !*path) return 0;
+    std::string err;
+    if (!g_ui->LoadThemeFile(path, err))
+    {
+        std::fprintf(stderr, "[UiAPI] LoadThemeFile failed: %s\n", err.c_str());
+        return 0;
+    }
+    return 1;
+}
+
+EDITOR_INTERFACE void UiClearTheme(void)
+{
+    if (g_ui) g_ui->ClearTheme();
+}
+
+EDITOR_INTERFACE std::uint32_t UiLoadComponentLibraryFile(const char* path)
+{
+    if (!g_ui || !path || !*path) return 0;
+    std::string err;
+    if (!g_ui->LoadComponentLibraryFile(path, err))
+    {
+        std::fprintf(stderr, "[UiAPI] LoadComponentLibraryFile failed: %s\n", err.c_str());
+        return 0;
+    }
+    return 1;
+}
+
+EDITOR_INTERFACE void UiClearComponentLibrary(void)
+{
+    if (g_ui) g_ui->ClearComponentLibrary();
+}

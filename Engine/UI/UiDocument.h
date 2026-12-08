@@ -60,6 +60,9 @@ namespace primal::ui
         int schemaVersion = kUiSchemaVersion;
         std::string name = "hud";
         UiNode root;
+        /// S3：可选主题名（资源查找由宿主完成）；内嵌组件表。
+        std::string theme;
+        std::map<std::string, UiNode> components;
     };
 
     /// 解析 `.pui.json`。失败（语法错误 / schemaVersion 高于 kUiSchemaVersion / 未知类型 /

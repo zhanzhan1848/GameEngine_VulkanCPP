@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "name": "game_dark_hud",
+  "tokens": {
+    "color.bg.panel": "#1A1E24CC",
+    "color.fg.text": "#F5F7FAFF",
+    "color.accent": "#3D7CF0FF",
+    "color.danger": "#E04545FF",
+    "font.size.body": "16",
+    "font.size.title": "18"
+  },
+  "roles": {
+    "Panel": { "background": "$color.bg.panel" },
+    "Flex": { "background": "$color.bg.panel" },
+    "Text": { "color": "$color.fg.text", "fontSize": "$font.size.body" },
+    "Button": { "background": "$color.accent", "color": "$color.fg.text" },
+    "StatusBadge": { "background": "$color.danger", "color": "$color.fg.text" },
+    "TextInput": { "background": "#12151AFF", "color": "$color.fg.text" },
+    "ProgressBar": { "background": "#2A3038FF", "fill": "$color.accent" },
+    "Gauge": { "background": "#2A3038FF", "fill": "$color.accent" },
+    "LineChart": { "background": "#12151AFF", "color": "$color.accent" }
+  }
+}

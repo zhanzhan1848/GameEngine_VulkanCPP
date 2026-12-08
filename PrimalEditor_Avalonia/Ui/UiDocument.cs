@@ -15,6 +15,8 @@ public static class UiTypes
         "Text", "Button", "Slider", "Image", "ProgressBar",
         // S2
         "WorldAnchor", "LineChart", "Gauge", "StatusBadge", "TextInput",
+        // S3
+        "ComponentInstance",
     };
 }
 

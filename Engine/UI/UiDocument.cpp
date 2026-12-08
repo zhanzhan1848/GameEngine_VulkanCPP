@@ -1,9 +1,13 @@
 #include "UiDocument.h"
+#include "UiComponent.h"
+#include "UiTheme.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <set>
+#include <sstream>
 
 namespace primal::ui
 {
@@ -493,6 +497,7 @@ namespace primal::ui
             else if (s == "Gauge") out = UiNodeType::Gauge;
             else if (s == "StatusBadge") out = UiNodeType::StatusBadge;
             else if (s == "TextInput") out = UiNodeType::TextInput;
+            else if (s == "ComponentInstance") out = UiNodeType::ComponentInstance;
             else if (s == "StackPanel") { out = UiNodeType::Flex; isStackPanel = true; } // v1 别名
             else return false;
             return true;
@@ -711,7 +716,8 @@ namespace primal::ui
         case UiNodeType::Gauge: return "Gauge";
         case UiNodeType::StatusBadge: return "StatusBadge";
         case UiNodeType::TextInput: return "TextInput";
-        }
+        case UiNodeType::ComponentInstance: return "ComponentInstance";
+    }
         return "Panel";
     }
 
@@ -863,6 +869,25 @@ namespace primal::ui
             if (n->kind != Json::Kind::Str) { error = "'name' must be a string"; return false; }
             doc.name = n->str;
         }
+        if (const Json* th = root.Find("theme"))
+        {
+            if (th->kind != Json::Kind::Str) { error = "'theme' must be a string"; return false; }
+            doc.theme = th->str;
+        }
+        if (const Json* comps = root.Find("components"))
+        {
+            if (comps->kind != Json::Kind::Obj) { error = "'components' must be an object"; return false; }
+            for (const auto& kv : comps->obj)
+            {
+                UiNode tmpl;
+                if (!ParseNode(kv.second, tmpl, 0, error))
+                {
+                    error = "components." + kv.first + ": " + error;
+                    return false;
+                }
+                doc.components[kv.first] = std::move(tmpl);
+            }
+        }
         const Json* r = root.Find("root");
         if (!r) { error = "missing 'root'"; return false; }
         if (!ParseNode(*r, doc.root, 0, error)) return false;
@@ -890,5 +915,122 @@ namespace primal::ui
     bool ApplyUiLayoutProperty(UiLayout& layout, const std::string& key, const std::string& value)
     {
         return ApplyLayoutKey(layout, key, value) == KeyResult::Ok;
+    }
+
+    namespace
+    {
+        bool JsonScalarToString(const Json& v, std::string& out)
+        {
+            switch (v.kind)
+            {
+            case Json::Kind::Null: out.clear(); return true;
+            case Json::Kind::Bool: out = v.b ? "true" : "false"; return true;
+            case Json::Kind::Num: out = FormatDouble(v.num); return true;
+            case Json::Kind::Str: out = v.str; return true;
+            default: return false;
+            }
+        }
+
+        bool ParseStringMap(const Json& obj, std::map<std::string, std::string>& out, std::string& error)
+        {
+            if (obj.kind != Json::Kind::Obj) { error = "expected object"; return false; }
+            for (const auto& kv : obj.obj)
+            {
+                std::string val;
+                if (!JsonScalarToString(kv.second, val))
+                {
+                    error = "value for '" + kv.first + "' must be a scalar";
+                    return false;
+                }
+                out[kv.first] = std::move(val);
+            }
+            return true;
+        }
+    }
+
+    bool ParseUiTheme(std::string_view json, UiTheme& out, std::string& error)
+    {
+        Json root;
+        std::string perr;
+        if (!JsonParser(json).Parse(root, perr)) { error = perr; return false; }
+        if (root.kind != Json::Kind::Obj) { error = "theme root must be a JSON object"; return false; }
+
+        UiTheme theme;
+        theme.schemaVersion = 1;
+        if (const Json* v = root.Find("schemaVersion"))
+        {
+            if (v->kind != Json::Kind::Num) { error = "schemaVersion must be a number"; return false; }
+            theme.schemaVersion = static_cast<int>(v->num);
+        }
+        if (theme.schemaVersion < 1 || theme.schemaVersion > kUiThemeSchemaVersion)
+        {
+            error = "unsupported theme schemaVersion " + std::to_string(theme.schemaVersion);
+            return false;
+        }
+        if (const Json* n = root.Find("name"))
+        {
+            if (n->kind != Json::Kind::Str) { error = "'name' must be a string"; return false; }
+            theme.name = n->str;
+        }
+        if (const Json* tok = root.Find("tokens"))
+        {
+            if (!ParseStringMap(*tok, theme.tokens, error))
+            {
+                error = "tokens: " + error;
+                return false;
+            }
+        }
+        if (const Json* roles = root.Find("roles"))
+        {
+            if (roles->kind != Json::Kind::Obj) { error = "'roles' must be an object"; return false; }
+            for (const auto& kv : roles->obj)
+            {
+                std::map<std::string, std::string> props;
+                if (!ParseStringMap(kv.second, props, error))
+                {
+                    error = "roles." + kv.first + ": " + error;
+                    return false;
+                }
+                theme.roles[kv.first] = std::move(props);
+            }
+        }
+        out = std::move(theme);
+        return true;
+    }
+
+    bool ParseUiComponentLibrary(std::string_view json, UiComponentLibrary& out, std::string& error)
+    {
+        Json root;
+        std::string perr;
+        if (!JsonParser(json).Parse(root, perr)) { error = perr; return false; }
+        if (root.kind != Json::Kind::Obj) { error = "component library root must be a JSON object"; return false; }
+
+        UiComponentLibrary lib;
+        lib.schemaVersion = 1;
+        if (const Json* v = root.Find("schemaVersion"))
+        {
+            if (v->kind != Json::Kind::Num) { error = "schemaVersion must be a number"; return false; }
+            lib.schemaVersion = static_cast<int>(v->num);
+        }
+        if (lib.schemaVersion < 1 || lib.schemaVersion > kUiComponentLibSchemaVersion)
+        {
+            error = "unsupported component library schemaVersion " + std::to_string(lib.schemaVersion);
+            return false;
+        }
+        const Json* comps = root.Find("components");
+        if (!comps) { error = "missing 'components'"; return false; }
+        if (comps->kind != Json::Kind::Obj) { error = "'components' must be an object"; return false; }
+        for (const auto& kv : comps->obj)
+        {
+            UiNode tmpl;
+            if (!ParseNode(kv.second, tmpl, 0, error))
+            {
+                error = "components." + kv.first + ": " + error;
+                return false;
+            }
+            lib.components[kv.first] = std::move(tmpl);
+        }
+        out = std::move(lib);
+        return true;
     }
 }

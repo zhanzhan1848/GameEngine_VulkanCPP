@@ -5011,6 +5011,8 @@ set(UI_RUNTIME_SOURCES
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiSoftwareRaster.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiEvaluator.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiWorldAnchor.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiTheme.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiComponent.cpp
 )
 add_executable(UnitTestUiRuntime
     UI/TestUiRuntime.cpp
@@ -5061,6 +5063,19 @@ target_include_directories(UnitTestUiFocus PRIVATE
     ${CMAKE_SOURCE_DIR}/third_party/stb)
 add_test(NAME UnitTestUiFocus COMMAND UnitTestUiFocus)
 set_target_properties(UnitTestUiFocus PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
+# ---- runtime-ui S3: 主题 / 可复用组件 ----
+add_executable(UnitTestUiTheme
+    UI/TestUiTheme.cpp
+    ${UI_RUNTIME_SOURCES}
+)
+target_include_directories(UnitTestUiTheme PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/Engine
+    ${CMAKE_SOURCE_DIR}/third_party/stb)
+add_test(NAME UnitTestUiTheme COMMAND UnitTestUiTheme)
+set_target_properties(UnitTestUiTheme PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
 
 # ---- runtime-ui S1: PlayerWindowHost 契约（Headless；可选 --native）----

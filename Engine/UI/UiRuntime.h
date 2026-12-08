@@ -1,10 +1,12 @@
 #pragma once
+#include "UiComponent.h"
 #include "UiDocument.h"
 #include "UiDrawList.h"
 #include "UiEvaluator.h"
 #include "UiFontAtlas.h"
 #include "UiInput.h"
 #include "UiLayoutEngine.h"
+#include "UiTheme.h"
 #include "UiWorldAnchor.h"
 
 #include <array>
@@ -87,12 +89,22 @@ namespace primal::ui
         void SetChartSamples(const UiNodeId& id, const float* samples, std::uint32_t count);
         const std::vector<UiWorldAnchorScreen>& LastWorldAnchors() const { return world_screens_; }
 
+        /// S3：主题与组件库。
+        void SetTheme(UiTheme theme);
+        void ClearTheme();
+        bool LoadThemeFile(const char* path, std::string& error);
+        const UiTheme* Theme() const { return has_theme_ ? &theme_ : nullptr; }
+        void SetComponentLibrary(UiComponentLibrary lib);
+        void ClearComponentLibrary();
+        bool LoadComponentLibraryFile(const char* path, std::string& error);
+
     private:
         void RebuildBindings();
         void BuildDrawForNode(const UiNode& node);
         void RebuildDrawOnly();
         void ResolveAndPlaceWorldAnchors();
         void DrawTextInRect(const UiNode& node, const Rect& r, const std::string& text);
+        bool ExpandComponentsInPlace(std::string& error);
 
         UiDocument doc_{};
         UiFontAtlas fonts_;
@@ -118,5 +130,9 @@ namespace primal::ui
         std::unordered_map<UiNodeId, UiWorldAnchorPose> world_poses_;
         std::vector<UiWorldAnchorScreen> world_screens_;
         std::unordered_map<UiNodeId, std::vector<float>> chart_samples_;
+
+        UiTheme theme_{};
+        bool has_theme_ = false;
+        UiComponentLibrary component_lib_{};
     };
 }

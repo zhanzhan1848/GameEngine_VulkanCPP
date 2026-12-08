@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using PrimalEditor_Avalonia.Ui;
 using Xunit;
@@ -126,6 +127,78 @@ public sealed class UiDocumentTests
         var errors = bad.Validate();
         Assert.Contains(errors, e => e.Contains("重复节点 Id: health"));
         Assert.Contains(errors, e => e.Contains("Hologram"));
+    }
+
+    [Fact]
+    public void Theme_Resolve_AndEffectiveProp_Precedence()
+    {
+        var json = """
+            {"schemaVersion":1,"name":"t",
+             "tokens":{"color.fg.text":"#AABBCCFF"},
+             "roles":{"Text":{"color":"$color.fg.text","fontSize":"16"}}}
+            """;
+        var (theme, err) = UiTheme.Load(json);
+        Assert.Null(err);
+        var resolved = theme!.Resolve(out var missing);
+        Assert.Empty(missing);
+        Assert.Equal("#AABBCCFF", resolved["Text"]["color"]);
+
+        var node = new Dictionary<string, string> { ["color"] = "#FF00FFFF" };
+        Assert.Equal("#FF00FFFF",
+            UiTheme.EffectiveProp(null, node, resolved, "Text", "color", "#000"));
+        Assert.Equal("#AABBCCFF",
+            UiTheme.EffectiveProp(null, new Dictionary<string, string>(), resolved, "Text", "color", "#000"));
+        Assert.Equal("#112233FF",
+            UiTheme.EffectiveProp(new Dictionary<string, string> { ["color"] = "#112233FF" },
+                node, resolved, "Text", "color", "#000"));
+    }
+
+    [Fact]
+    public void Theme_MissingToken_IsFlagged()
+    {
+        var (theme, err) = UiTheme.Load(
+            """{"schemaVersion":1,"name":"bad","tokens":{},"roles":{"Text":{"color":"$nope"}}}""");
+        Assert.Null(err);
+        theme!.Resolve(out var missing);
+        Assert.Contains(missing, m => m.Contains("$nope"));
+    }
+
+    [Fact]
+    public void ComponentLibrary_LoadsStatusCard()
+    {
+        static string? FindRepoFile(string relative)
+        {
+            var dir = new System.IO.DirectoryInfo(System.IO.Directory.GetCurrentDirectory());
+            for (var i = 0; i < 10 && dir != null; ++i, dir = dir.Parent)
+            {
+                var cand = System.IO.Path.Combine(dir.FullName, relative);
+                if (System.IO.File.Exists(cand)) return cand;
+            }
+            dir = new System.IO.DirectoryInfo(AppContext.BaseDirectory);
+            for (var i = 0; i < 10 && dir != null; ++i, dir = dir.Parent)
+            {
+                var cand = System.IO.Path.Combine(dir.FullName, relative);
+                if (System.IO.File.Exists(cand)) return cand;
+            }
+            return null;
+        }
+
+        var path = FindRepoFile(System.IO.Path.Combine("Testing", "RuntimeUI", "components", "status_card.pui.comp.json"));
+        Assert.NotNull(path);
+        var (lib, err) = UiComponentLibrary.Load(System.IO.File.ReadAllText(path!));
+        Assert.Null(err);
+        Assert.True(lib!.Components.ContainsKey("StatusCard"));
+        Assert.Equal("Flex", lib.Components["StatusCard"].Type);
+    }
+
+    [Fact]
+    public void ComponentInstance_IsSupportedType()
+    {
+        var doc = new UiDocument
+        {
+            Root = new UiNode { Id = "root", Type = "ComponentInstance", Properties = { ["component"] = "StatusCard" } },
+        };
+        Assert.Empty(doc.Validate());
     }
 }
 

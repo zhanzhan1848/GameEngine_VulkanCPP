@@ -68,6 +68,12 @@ EDITOR_INTERFACE std::uint32_t UiProcessBackspace(void);
 // 手柄轴死区→焦点方向；返回 1=已移动。
 EDITOR_INTERFACE std::uint32_t UiMoveFocusGamepad(float axis_x, float axis_y);
 
+// ---- S3 主题 / 组件库 -----------------------------------------------------------------
+EDITOR_INTERFACE std::uint32_t UiLoadThemeFile(const char* path);
+EDITOR_INTERFACE void UiClearTheme(void);
+EDITOR_INTERFACE std::uint32_t UiLoadComponentLibraryFile(const char* path);
+EDITOR_INTERFACE void UiClearComponentLibrary(void);
+
 #ifdef __cplusplus
 }
 #endif

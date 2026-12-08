@@ -41,6 +41,26 @@ namespace primal::ui
         return LoadDocument(std::move(parsed), error);
     }
 
+    bool UiRuntime::ExpandComponentsInPlace(std::string& error)
+    {
+        const auto exp = ExpandUiComponents(doc_, component_lib_);
+        for (const auto& d : exp.diagnostics)
+            diags_.push_back(d);
+        if (!exp.ok)
+        {
+            error = exp.diagnostics.empty() ? "component expand failed" : exp.diagnostics.front().message;
+            return false;
+        }
+        // 展开后重新校验 ID
+        std::vector<std::string> errs;
+        if (!ValidateUiDocument(doc_, errs))
+        {
+            error = errs.empty() ? "validate after expand failed" : errs.front();
+            return false;
+        }
+        return true;
+    }
+
     bool UiRuntime::LoadDocument(UiDocument doc, std::string& error)
     {
         std::vector<std::string> errs;
@@ -58,6 +78,8 @@ namespace primal::ui
         layout_dirty_ = true;
         draw_dirty_ = true;
         has_last_vp_ = false;
+        if (!ExpandComponentsInPlace(error))
+            return false;
         RebuildBindings();
         return true;
     }
@@ -116,6 +138,7 @@ namespace primal::ui
     const std::string& UiRuntime::EffectiveProp(const UiNode& node, const std::string& key,
                                                 const std::string& def) const
     {
+        // 1) 绑定覆盖 2) 节点自身（含实例局部覆盖）3) 主题 role 4) def
         auto oit = overrides_.find(node.id);
         if (oit != overrides_.end())
         {
@@ -123,7 +146,59 @@ namespace primal::ui
             if (pit != oit->second.end())
                 return pit->second;
         }
+        if (node.HasProp(key))
+            return node.Prop(key, def);
+        if (has_theme_)
+        {
+            if (const std::string* themed = TryThemeRoleProp(theme_, node.type, key))
+                return *themed;
+        }
         return node.Prop(key, def);
+    }
+
+    void UiRuntime::SetTheme(UiTheme theme)
+    {
+        theme_ = std::move(theme);
+        std::vector<UiDiagnostic> td;
+        ResolveUiTheme(theme_, td);
+        for (const auto& d : td) diags_.push_back(d);
+        has_theme_ = true;
+        draw_dirty_ = true;
+        layout_dirty_ = true;
+    }
+
+    void UiRuntime::ClearTheme()
+    {
+        theme_ = {};
+        has_theme_ = false;
+        draw_dirty_ = true;
+        layout_dirty_ = true;
+    }
+
+    bool UiRuntime::LoadThemeFile(const char* path, std::string& error)
+    {
+        UiTheme t;
+        if (!LoadUiThemeFile(path, t, error)) return false;
+        SetTheme(std::move(t));
+        return true;
+    }
+
+    void UiRuntime::SetComponentLibrary(UiComponentLibrary lib)
+    {
+        component_lib_ = std::move(lib);
+    }
+
+    void UiRuntime::ClearComponentLibrary()
+    {
+        component_lib_ = {};
+    }
+
+    bool UiRuntime::LoadComponentLibraryFile(const char* path, std::string& error)
+    {
+        UiComponentLibrary lib;
+        if (!LoadUiComponentLibraryFile(path, lib, error)) return false;
+        MergeUiComponentLibrary(component_lib_, lib);
+        return true;
     }
 
     void UiRuntime::SetViewProjection(const float viewProjColMajor[16])

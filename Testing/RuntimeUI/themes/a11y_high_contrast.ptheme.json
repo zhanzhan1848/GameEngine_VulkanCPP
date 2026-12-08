@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "name": "a11y_high_contrast",
+  "tokens": {
+    "color.bg.panel": "#000000FF",
+    "color.fg.text": "#FFFFFFFF",
+    "color.accent": "#FFFF00FF",
+    "color.danger": "#FF0000FF",
+    "font.size.body": "20",
+    "font.size.title": "24"
+  },
+  "roles": {
+    "Panel": { "background": "$color.bg.panel" },
+    "Flex": { "background": "$color.bg.panel" },
+    "Text": { "color": "$color.fg.text", "fontSize": "$font.size.body" },
+    "Button": { "background": "$color.accent", "color": "#000000FF" },
+    "StatusBadge": { "background": "$color.danger", "color": "$color.fg.text" },
+    "TextInput": { "background": "#000000FF", "color": "$color.fg.text" },
+    "ProgressBar": { "background": "#333333FF", "fill": "$color.accent" },
+    "Gauge": { "background": "#333333FF", "fill": "$color.accent" },
+    "LineChart": { "background": "#000000FF", "color": "$color.accent" }
+  }
+}
