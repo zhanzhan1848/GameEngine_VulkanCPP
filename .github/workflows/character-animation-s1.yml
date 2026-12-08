@@ -94,9 +94,20 @@ jobs:
             }
           }
           if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
-          # submodule（meshoptimizer 走 ci_meshopt_fallback.ps1；VHACD 无 .gitmodules
-          # 映射须排除——骨骼导入只编 ContentTools 本体 + FBX）
-          git submodule update --init --recursive --depth 1 -- '(exclude)third_party/meshoptimizer' '(exclude)third_party/VHACD'
+          # submodule：ContentTools 硬依赖 pmp-library（add_subdirectory）；
+          # dawn/PhysX/WebGPU 等多 GB 项与本 job 无关不拉
+          $submodules = @(
+            'third_party/stb',
+            'third_party/moodycamel-ConcurrentQueue',
+            'third_party/lua',
+            'third_party/astc-encoder',
+            'third_party/JoltPhysics',
+            'third_party/pmp-library'
+          )
+          foreach ($sm in $submodules) {
+            git submodule update --init --recursive --depth 1 -- $sm
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git rev-parse HEAD
