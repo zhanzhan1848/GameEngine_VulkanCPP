@@ -1,8 +1,8 @@
 # runtime-ui S1：跨平台窗口宿主 + Engine/UI Headless 门禁
 #
-# 布局（对齐 character-animation-s1 / runtime-clock-s0）：
+# 布局（对齐 character-animation-s1 的自托管 Windows 加固）：
 #   contracts  ubuntu：C# UiDocument schema + Linux Headless 单测（UI + PlayerWindowHost）
-#   windows    自托管 Windows：Headless 单测 +（可选）native 窗口烟雾
+#   windows    自托管 Windows（与 windows-parity 同 runner）：git 重试检出 + Headless 单测
 #   play       hosted macos：同上 + AppKit 宿主可链接；Player capabilities 含 window
 #
 # 门禁 B（3 名非实现者）标待验，不阻塞本工作流。
@@ -57,10 +57,10 @@ jobs:
         run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests"
       - name: Native deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libx11-dev
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
           bash scripts/ci_meshopt_fallback.sh
+          # 对齐 character-animation-s1 / ci.yml linux：Platform 头要 X11，Engine 头链可能触碰 volk。
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
       - name: Build UI + window host unit tests
@@ -69,32 +69,74 @@ jobs:
         run: ctest --test-dir build -R "UnitTestUiRuntime|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
 
   windows:
-    # 与 windows-parity / character-animation-s1 同一自托管机；checkout 偶发 EBUSY
-    # 时用独立 worktree 目录规避默认 workspace 锁。
-    runs-on: [self-hosted, Windows, X64]
+    # 与 windows-parity / character-animation-s1 同一 runner（串行消除 checkout EBUSY）。
+    # 不用 actions/checkout@v4——自托管 _work/_temp 与取消残留互相锁（骨骼 CI 同因）。
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 45
-    defaults:
-      run:
-        shell: powershell
-        working-directory: ${{ github.workspace }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          clean: false
-          path: runtime-ui-s1
+      - name: 检出仓库（git 重试 ×5）
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ws  = $env:GITHUB_WORKSPACE
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $ref = $env:GITHUB_SHA
+          $max = 5
+          git config --global --add safe.directory "$ws" 2>$null | Out-Null
+          $done = $false
+          for ($i = 1; $i -le $max -and -not $done; $i++) {
+            Write-Host "::group::checkout attempt $i/$max"
+            $rc = 0
+            if (Test-Path "$ws/.git") {
+              git -C $ws fetch --depth 1 origin $ref
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+            } else {
+              Get-ChildItem $ws -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+              git clone --depth 1 --no-checkout $url $ws
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws fetch --depth 1 origin $ref; $rc = $LASTEXITCODE
+                if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+              }
+            }
+            if ($rc -eq 0) { $done = $true } else {
+              Write-Host "::warning::checkout attempt $i failed (rc=$rc); backing off"
+              Start-Sleep -Seconds (20 * $i)
+            }
+          }
+          if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
+          $submodules = @(
+            'third_party/stb',
+            'third_party/moodycamel-ConcurrentQueue',
+            'third_party/lua',
+            'third_party/astc-encoder',
+            'third_party/JoltPhysics'
+          )
+          foreach ($sm in $submodules) {
+            git submodule update --init --recursive --depth 1 -- $sm
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (Test-Path ./scripts/ci_meshopt_fallback.ps1) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git rev-parse HEAD
+
       - name: Configure
-        working-directory: ${{ github.workspace }}/runtime-ui-s1
+        shell: powershell
         run: |
           if (Test-Path build-rui) { Remove-Item -Recurse -Force build-rui -ErrorAction SilentlyContinue }
           cmake -S . -B build-rui -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build tests
-        working-directory: ${{ github.workspace }}/runtime-ui-s1
+        shell: powershell
         run: cmake --build build-rui --target UnitTestUiRuntime UnitTestPlayerWindowHost --config Release
       - name: ctest Headless
-        working-directory: ${{ github.workspace }}/runtime-ui-s1
+        shell: powershell
         run: ctest --test-dir build-rui -C Release -R "UnitTestUiRuntime|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
       - name: Native window smoke（有桌面会话时）
-        working-directory: ${{ github.workspace }}/runtime-ui-s1
+        shell: powershell
         continue-on-error: true
         run: |
           $exe = Get-ChildItem -Recurse build-rui -Filter UnitTestPlayerWindowHost.exe | Select-Object -First 1
