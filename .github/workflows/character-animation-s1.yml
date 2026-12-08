@@ -60,8 +60,10 @@ jobs:
           if-no-files-found: ignore
 
   windows-skeletal:
-    # 与 windows-parity 同一台自托管机（FBX SDK / DirectXTex 经机器 env 提供）。
-    runs-on: [self-hosted, Windows, X64]
+    # 与 windows-parity 同一台自托管 runner（同标签=同 runner 进程：串行执行
+    # 消除 checkout EBUSY；FBX/DirectXTex 的 PRIMAL_CI_SDK_MODULES 等注册级
+    # env 也在该 runner 上，x64-only 的另一个 runner 没有这些 env）。
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 60
     steps:
       # 检出仓库：git 重试 ×5（照搬 ci.yml windows 的加固模式——自托管机
