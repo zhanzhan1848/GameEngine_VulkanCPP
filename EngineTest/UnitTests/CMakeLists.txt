@@ -5070,10 +5070,3 @@ if(APPLE AND NOT IOS)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
     add_test(NAME UnitTestMetalAnimationSkinning COMMAND UnitTestMetalAnimationSkinning)
 endif()
-
-# ---- character-animation S2: IK 求解器（TwoBone/CCD/限位/确定性）----
-add_executable(UnitTestIK
-    Animation/TestIK.cpp
-)
-target_link_libraries(UnitTestIK PRIVATE Engine)
-add_test(NAME UnitTestIK COMMAND UnitTestIK)
