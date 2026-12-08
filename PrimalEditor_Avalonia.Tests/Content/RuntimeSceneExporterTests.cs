@@ -101,6 +101,21 @@ public sealed class RuntimeSceneExporterTests
     }
 
     [Fact]
+    public void PortableExportPackagesUiDocPuiJson()
+    {
+        using var fixture = new Fixture();
+        var scene = new Scene { Name = "Courtyard" };
+        Assert.DoesNotContain("ui_doc ", fixture.ExportScene(scene));
+        const string pui = """{"schemaVersion":2,"name":"hud","root":{"id":"root","type":"Panel","properties":{},"children":[]}}""";
+        fixture.WriteAsset("Content/UI/Courtyard.pui.json", pui);
+        var output = RuntimeSceneExporter.Export(scene, fixture.ProjectDir, portable: true)!;
+        var row = File.ReadLines(output).Single(line => line.StartsWith("ui_doc "));
+        var relative = row.Split('"')[1];
+        Assert.StartsWith("_assets/", relative);
+        Assert.Equal(pui, File.ReadAllText(Path.Combine(Path.GetDirectoryName(output)!, relative)));
+    }
+
+    [Fact]
     public void PortableExportRefusesUncopiedReferencedAssetAndCanRetry()
     {
         using var fixture = new Fixture();

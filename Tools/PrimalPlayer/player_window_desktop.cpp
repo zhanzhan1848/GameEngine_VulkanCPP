@@ -21,6 +21,11 @@ namespace
     float g_look_dy = 0.f;
     float g_scroll = 0.f;
     int g_dragging = 0;
+    float g_pointer_x = 0.f;
+    float g_pointer_y = 0.f;
+    int g_pointer_buttons = 0;
+    int g_pointer_pressed = 0;
+    int g_pointer_released = 0;
     bool g_created = false;
 
     unsigned ToPlayerKeys(unsigned hostBits)
@@ -51,6 +56,8 @@ void* PlayerWindowCreate(int width, int height, const char* title, int resizable
     g_input = {};
     g_look_dx = g_look_dy = g_scroll = 0.f;
     g_dragging = 0;
+    g_pointer_x = g_pointer_y = 0.f;
+    g_pointer_buttons = g_pointer_pressed = g_pointer_released = 0;
     return g_host->GetNativeSurface().handle;
 }
 
@@ -77,21 +84,33 @@ int PlayerWindowPump(void)
             g_activity.Set(PlayerActivity::Focus, false);
             break;
         case ET::PointerMove:
+            g_pointer_x = e.x;
+            g_pointer_y = e.y;
             if (g_dragging)
             {
                 g_look_dx += e.dx != 0.f ? e.dx : 0.f;
                 g_look_dy += e.dy != 0.f ? e.dy : 0.f;
-                // 无 dx 时用绝对坐标差分——简化：累计 wheel 外的移动由宿主填 dx。
-                // Win/X11 当前发绝对坐标；用上一帧差。
             }
             break;
         case ET::PointerDown:
+            g_pointer_x = e.x;
+            g_pointer_y = e.y;
             if (e.button == primal::platform::PlayerPointerButton::Left)
+            {
                 g_dragging = 1;
+                g_pointer_buttons |= 1;
+                g_pointer_pressed = 1;
+            }
             break;
         case ET::PointerUp:
+            g_pointer_x = e.x;
+            g_pointer_y = e.y;
             if (e.button == primal::platform::PlayerPointerButton::Left)
+            {
                 g_dragging = 0;
+                g_pointer_buttons &= ~1;
+                g_pointer_released = 1;
+            }
             break;
         case ET::PointerWheel:
             g_scroll += e.wheelY;
@@ -113,7 +132,13 @@ void PlayerWindowPollInput(PlayerInputState* out)
     out->look_dy = g_look_dy;
     out->scroll_dy = g_scroll;
     out->dragging = g_dragging;
+    out->pointer_x = g_pointer_x;
+    out->pointer_y = g_pointer_y;
+    out->pointer_buttons = g_pointer_buttons;
+    out->pointer_pressed = g_pointer_pressed;
+    out->pointer_released = g_pointer_released;
     g_look_dx = g_look_dy = g_scroll = 0.f;
+    g_pointer_pressed = g_pointer_released = 0;
 }
 
 unsigned PlayerWindowKeysAtTime(int64_t boundary_ns)

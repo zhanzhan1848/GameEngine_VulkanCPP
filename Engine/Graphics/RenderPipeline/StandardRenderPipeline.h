@@ -46,6 +46,7 @@
 #include "Graphics/RenderPipeline/Modules/NeuralFrameGenModule.h"
 #include "Graphics/RenderPipeline/Modules/NeuralNRModule.h"
 #include "Graphics/RenderPipeline/Modules/DebugProbeSphereModule.h"
+#include "Graphics/RenderPipeline/Modules/UiOverlayModule.h"
 #include "Graphics/RenderPipeline/Modules/GIGatherModule.h"
 #include "Graphics/RenderPipeline/Modules/FusionCompositeModule.h"
 #include "Graphics/RenderPipeline/Modules/LightmapModule.h"
@@ -251,6 +252,8 @@ public:
         return neural_framegen_module_.get();
     }
     NeuralNRModule* GetNeuralNRModule() const { return neural_nr_module_.get(); }
+
+    UiOverlayModule* GetUiOverlayModule() const { return ui_overlay_module_.get(); }
 
     // Debug/testing: fusion composite module access.
     FusionCompositeModule* GetFusionCompositeModule() const {
@@ -884,6 +887,7 @@ private:
     // NR transformer 推理：PRIMAL_NEURAL_NR=1 时激活（间隔门控；默认关）。
     std::unique_ptr<NeuralNRModule> neural_nr_module_;
     std::unique_ptr<DebugProbeSphereModule> probe_sphere_module_;
+    std::unique_ptr<UiOverlayModule> ui_overlay_module_;
     // Pass Debug View：整屏中间资源查看（自加载着色器，加载失败软降级）。
     std::unique_ptr<PassDebugViewModule> pass_debug_view_module_;
 

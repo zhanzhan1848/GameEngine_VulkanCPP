@@ -1,0 +1,154 @@
+#include "UiAPI.h"
+
+#include "Graphics/RenderPipeline/StandardRenderPipeline.h"
+#include "UI/UiRuntime.h"
+#include "UI/UiSoftwareRaster.h"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+
+namespace
+{
+    std::unique_ptr<primal::ui::UiRuntime> g_ui;
+
+    primal::graphics::StandardRenderPipeline* GetPipeline()
+    {
+        auto* p = primal::graphics::RenderPipeline::Get();
+        return p ? static_cast<primal::graphics::StandardRenderPipeline*>(p) : nullptr;
+    }
+
+    std::string ReadAll(const char* path)
+    {
+        if (!path) return {};
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return {};
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    }
+}
+
+EDITOR_INTERFACE std::uint32_t UiLoadDocumentJson(const char* utf8_json)
+{
+    if (!utf8_json) return 0;
+    if (!g_ui) g_ui = std::make_unique<primal::ui::UiRuntime>();
+    std::string err;
+    if (!g_ui->LoadDocumentJson(utf8_json, err))
+    {
+        std::fprintf(stderr, "[UiAPI] LoadDocumentJson failed: %s\n", err.c_str());
+        return 0;
+    }
+    return 1;
+}
+
+EDITOR_INTERFACE std::uint32_t UiLoadDocumentFile(const char* path)
+{
+    const std::string json = ReadAll(path);
+    if (json.empty())
+    {
+        std::fprintf(stderr, "[UiAPI] LoadDocumentFile missing/empty: %s\n", path ? path : "(null)");
+        return 0;
+    }
+    return UiLoadDocumentJson(json.c_str());
+}
+
+EDITOR_INTERFACE void UiUnloadDocument(void)
+{
+    if (auto* pipe = GetPipeline())
+    {
+        if (auto* overlay = pipe->GetUiOverlayModule())
+        {
+            overlay->SetDrawList(nullptr);
+            overlay->SetFontAtlas(nullptr);
+        }
+    }
+    g_ui.reset();
+}
+
+EDITOR_INTERFACE std::uint32_t UiHasDocument(void)
+{
+    return g_ui ? 1u : 0u;
+}
+
+EDITOR_INTERFACE void UiLayout(std::uint32_t width_px, std::uint32_t height_px, float content_scale)
+{
+    if (!g_ui) return;
+    primal::ui::UiLayoutViewport vp;
+    vp.widthPx = width_px > 0 ? static_cast<float>(width_px) : 1.f;
+    vp.heightPx = height_px > 0 ? static_cast<float>(height_px) : 1.f;
+    vp.contentScale = content_scale > 0.f ? content_scale : 1.f;
+    g_ui->LayoutAndBuild(vp);
+    if (auto* pipe = GetPipeline())
+    {
+        if (auto* overlay = pipe->GetUiOverlayModule())
+            overlay->SetViewport(width_px, height_px);
+    }
+}
+
+EDITOR_INTERFACE std::uint32_t UiProcessPointer(float x_px, float y_px, std::uint32_t phase, std::uint32_t button)
+{
+    if (!g_ui) return 0;
+    primal::ui::UiPointerEvent ev;
+    ev.pos = { x_px, y_px };
+    ev.button = static_cast<int>(button);
+    switch (phase)
+    {
+    case 1: ev.phase = primal::ui::UiPointerPhase::Down; break;
+    case 2: ev.phase = primal::ui::UiPointerPhase::Up; break;
+    default: ev.phase = primal::ui::UiPointerPhase::Move; break;
+    }
+    return g_ui->ProcessPointer(ev) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t UiConsumeClicked(char* dst, std::uint32_t capacity)
+{
+    if (!g_ui || !dst || capacity == 0) return 0;
+    const auto id = g_ui->ConsumeClicked();
+    if (id.empty())
+    {
+        dst[0] = '\0';
+        return 0;
+    }
+    const std::uint32_t n = static_cast<std::uint32_t>(id.size());
+    const std::uint32_t copy = n < capacity - 1 ? n : capacity - 1;
+    std::memcpy(dst, id.data(), copy);
+    dst[copy] = '\0';
+    return copy;
+}
+
+EDITOR_INTERFACE std::uint32_t UiPushOverlay(void)
+{
+    if (!g_ui) return 0;
+    auto* pipe = GetPipeline();
+    if (!pipe) return 0;
+    auto* overlay = pipe->GetUiOverlayModule();
+    if (!overlay) return 0;
+    overlay->SetDrawList(&g_ui->DrawList());
+    overlay->SetFontAtlas(&g_ui->Fonts());
+    overlay->PrepareCpuRaster();
+    return overlay->HasContent() ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t UiDumpSoftwareRaster(const char* tga_path)
+{
+    if (!g_ui || !tga_path) return 0;
+    primal::ui::UiSoftwareImage img;
+    // 优先用 overlay 视口；否则按布局结果估算。
+    std::uint32_t w = 1280, h = 720;
+    if (auto* pipe = GetPipeline())
+    {
+        if (auto* overlay = pipe->GetUiOverlayModule())
+        {
+            w = overlay->Width();
+            h = overlay->Height();
+        }
+    }
+    img.width = static_cast<int>(w);
+    img.height = static_cast<int>(h);
+    RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u);
+    return WriteTga(tga_path, img) ? 1u : 0u;
+}

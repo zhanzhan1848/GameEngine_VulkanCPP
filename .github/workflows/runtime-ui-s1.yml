@@ -16,12 +16,16 @@ on:
       - 'Engine/UI/**'
       - 'Engine/Platform/PlayerWindowHost*'
       - 'Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
+      - 'EngineDLL/UiAPI.*'
       - 'EngineTest/UnitTests/UI/**'
       - 'EngineTest/UnitTests/Platform/TestPlayerWindowHost.cpp'
       - 'Testing/RuntimeUI/**'
       - 'Tools/PrimalPlayer/player_window*'
+      - 'Tools/PrimalPlayer/main.cpp'
       - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia/Content/RuntimeSceneExporter.cs'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
+      - 'PrimalEditor_Avalonia.Tests/Content/RuntimeSceneExporterTests.cs'
   pull_request:
     branches: [dev]
     paths:
@@ -29,12 +33,16 @@ on:
       - 'Engine/UI/**'
       - 'Engine/Platform/PlayerWindowHost*'
       - 'Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
+      - 'EngineDLL/UiAPI.*'
       - 'EngineTest/UnitTests/UI/**'
       - 'EngineTest/UnitTests/Platform/TestPlayerWindowHost.cpp'
       - 'Testing/RuntimeUI/**'
       - 'Tools/PrimalPlayer/player_window*'
+      - 'Tools/PrimalPlayer/main.cpp'
       - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia/Content/RuntimeSceneExporter.cs'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
+      - 'PrimalEditor_Avalonia.Tests/Content/RuntimeSceneExporterTests.cs'
   workflow_dispatch:
 
 permissions:
@@ -53,8 +61,10 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - name: C# UiDocument schema / evaluator
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests"
+      - name: C# UiDocument schema / exporter
+        run: |
+          dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests"
+          dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~PortableExportPackagesUiDocPuiJson"
       - name: Native deps
         run: |
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder

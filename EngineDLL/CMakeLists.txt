@@ -14,6 +14,7 @@ set(SOURCE_FILES
     "CrashHandler.cpp"
     "EntityAPI.cpp"
     "AnimationAPI.cpp"
+    "UiAPI.cpp"
     "AssetAPI.cpp"
     "RenderPipelineAPI.cpp"
     "LightmapAPI.cpp"

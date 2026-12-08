@@ -19,6 +19,12 @@ typedef struct PlayerInputState {
     float look_dy;
     float scroll_dy; // 滚轮增量（速度调节）
     int dragging;    // 当前是否按住拖拽
+    // runtime-ui S1：指针（物理/内容像素，左上原点；边缘标志仅本帧有效）
+    float pointer_x;
+    float pointer_y;
+    int pointer_buttons;   // bit0=left
+    int pointer_pressed;   // 本帧按下边沿
+    int pointer_released;  // 本帧抬起边沿
 } PlayerInputState;
 
 enum PlayerInputKey {

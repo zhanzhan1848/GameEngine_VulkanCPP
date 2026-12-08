@@ -254,6 +254,16 @@ std::uint32_t EvaluateEntityAnimation(std::uint64_t entity_id, float time, float
                                       std::uint32_t capacity_f32);
 std::uint32_t GetSkeletonJointCount(std::uint64_t skeleton_id);
 
+// runtime-ui S1（EngineDLL/UiAPI）
+std::uint32_t UiLoadDocumentFile(const char* path);
+void          UiUnloadDocument(void);
+std::uint32_t UiHasDocument(void);
+void          UiLayout(std::uint32_t width_px, std::uint32_t height_px, float content_scale);
+std::uint32_t UiProcessPointer(float x_px, float y_px, std::uint32_t phase, std::uint32_t button);
+std::uint32_t UiConsumeClicked(char* dst, std::uint32_t capacity);
+std::uint32_t UiPushOverlay(void);
+std::uint32_t UiDumpSoftwareRaster(const char* tga_path);
+
 // character-animation S1：--animation-trace 缓冲（文件级：InjectScene 与主循环
 // 共用；trace 目标 = 注入时解析出的首个动画实体）。
 namespace {
@@ -531,6 +541,7 @@ struct RuntimeScene {
     std::deque<std::size_t> pending_materials;
     RuntimeSequence sequence;   // sequence S1：顶层序列行
     std::string ui_catalog;
+    std::string ui_doc;                   // runtime-ui S1：.pui.json 相对包路径
     std::vector<AudioMixRow> audio_mix;   // audio S2：顶层混音分组行
     std::vector<RuntimeJointRow> joints;  // physics S2：顶层关节行
     std::string scene_name = "Scene";
@@ -714,6 +725,7 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
         }
         if (key == "scene") { out.scene_name = ParseQuoted(rest); continue; }
         if (key == "player_ui") { out.ui_catalog = ParseQuoted(rest); if (out.ui_catalog.empty()) return false; continue; }
+        if (key == "ui_doc") { out.ui_doc = ParseQuoted(rest); if (out.ui_doc.empty()) return false; continue; }
         if (key == "env_display" || key == "env_diffuse") {
             auto& path = key == "env_display" ? out.display_sky : out.diffuse_sky;
             if (in_entity || !path.empty() || (path = ParseQuoted(rest)).empty()) {
@@ -2173,6 +2185,8 @@ extern "C" int player_main(int argc, char** argv)
 #endif
     std::uint32_t editor_mode = 0; // 0=真 runtime 路径；1=编辑器路径（--editor-mode 诊断旗标）
     std::string input_bindings_path; // --input-bindings：显式映射文件（默认包旁 input.bindings）
+    std::string ui_doc_cli;          // runtime-ui S1：--ui-doc <path.pui.json>
+    std::string ui_dump_tga;         // --ui-dump-tga <path>：首帧布局后写软件栅格
     // gameplay S2：dry-run 固定步长模式（--dryrun N --trace-out <csv>）。
     long dryrun_frames = 0;
     std::string trace_out_path;
@@ -2219,6 +2233,8 @@ extern "C" int player_main(int argc, char** argv)
         }
         else if (std::strcmp(argv[i], "--editor-mode") == 0 && next()) editor_mode = static_cast<std::uint32_t>(std::atoi(argv[i]));
         else if (std::strcmp(argv[i], "--input-bindings") == 0 && next()) input_bindings_path = argv[i];
+        else if (std::strcmp(argv[i], "--ui-doc") == 0 && next()) ui_doc_cli = argv[i];
+        else if (std::strcmp(argv[i], "--ui-dump-tga") == 0 && next()) ui_dump_tga = argv[i];
         else if (std::strcmp(argv[i], "--fluid-case") == 0 && next()) fluid_case_path = argv[i];
         else if (std::strcmp(argv[i], "--fluid-view-degrees") == 0 ||
                  std::strcmp(argv[i], "--fluid-elevation-degrees") == 0) {
@@ -2901,6 +2917,35 @@ extern "C" int player_main(int argc, char** argv)
         run_failed = true;
     }
 #endif
+    // runtime-ui S1：Engine/UI 文档（CLI 优先于场景包 ui_doc 行）。
+    bool has_runtime_ui = false;
+    {
+        std::string ui_path = ui_doc_cli;
+        if (ui_path.empty() && !scene.ui_doc.empty())
+            ui_path = ResolveAssetPath(scene.ui_doc, scene_path);
+        if (!ui_path.empty())
+        {
+            if (!UiLoadDocumentFile(ui_path.c_str()))
+            {
+                std::fprintf(stderr, "[player] invalid or missing ui_doc: %s\n", ui_path.c_str());
+                run_failed = true;
+            }
+            else
+            {
+                has_runtime_ui = true;
+                UiLayout(width, height, 1.f);
+                UiPushOverlay();
+                if (!ui_dump_tga.empty())
+                {
+                    if (!UiDumpSoftwareRaster(ui_dump_tga.c_str()))
+                        std::fprintf(stderr, "[player] UiDumpSoftwareRaster failed: %s\n", ui_dump_tga.c_str());
+                    else
+                        std::fprintf(stderr, "[player] ui dump written: %s\n", ui_dump_tga.c_str());
+                }
+                std::fprintf(stderr, "[player] runtime ui loaded: %s\n", ui_path.c_str());
+            }
+        }
+    }
     auto last_frame_time = Clock::now();
     auto next_presentation = last_frame_time;
     auto next_rates_poll = last_frame_time;
@@ -2978,7 +3023,36 @@ extern "C" int player_main(int argc, char** argv)
         }
         PlayerInputState input{};
         if (windowed) PlayerWindowPollInput(&input);
+        if (has_runtime_ui && windowed) {
+            // 指针 → UiAPI；命中控件时清零 look/拖拽，避免穿透到飞行相机。
+            std::uint32_t consumed = 0;
+            if (input.pointer_pressed)
+                consumed |= UiProcessPointer(input.pointer_x, input.pointer_y, 1u, 0u);
+            consumed |= UiProcessPointer(input.pointer_x, input.pointer_y, 0u, 0u);
+            if (input.pointer_released)
+                consumed |= UiProcessPointer(input.pointer_x, input.pointer_y, 2u, 0u);
+            if (consumed || (input.pointer_buttons & 1)) {
+                char clicked[128]{};
+                if (UiConsumeClicked(clicked, sizeof clicked) && clicked[0])
+                    std::fprintf(stderr, "[player] ui click id=%s\n", clicked);
+                if (consumed) {
+                    input.look_dx = 0.f;
+                    input.look_dy = 0.f;
+                    input.dragging = 0;
+                }
+            }
+            UiLayout(width, height, 1.f);
+            UiPushOverlay();
+        }
 #endif
+        if (has_runtime_ui
+#if defined(PRIMAL_PLAYER_WINDOW)
+            && !windowed
+#endif
+            ) {
+            UiLayout(width, height, 1.f);
+            UiPushOverlay();
+        }
 
         const auto frame_now = Clock::now();
         const auto elapsed = std::chrono::duration_cast<Nanoseconds>(frame_now - last_frame_time);
@@ -3401,6 +3475,7 @@ extern "C" int player_main(int argc, char** argv)
 #if defined(PRIMAL_PLAYER_WINDOW)
     if (has_content_ui) PlayerContentUIClose();
 #endif
+    if (has_runtime_ui) UiUnloadDocument();
     if (logic_limit && committed_steps != logic_limit) {
         std::fprintf(stderr, "[player] stopped before requested logic step\n");
         run_failed = true;

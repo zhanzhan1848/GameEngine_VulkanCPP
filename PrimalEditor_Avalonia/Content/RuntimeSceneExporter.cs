@@ -135,6 +135,21 @@ public static class RuntimeSceneExporter
         var catalog = Path.Combine(projectDir, "Content", "Localization", "player-ui.json");
         if (!isTemplate && File.Exists(catalog))
             sb.AppendLine($"player_ui \"{ToPackagePath(ctx, Path.GetFullPath(catalog), scene.Name)}\"");
+        // runtime-ui S1：场景级 .pui.json（Content/UI/<scene>.pui.json 或 Content/UI/hud.pui.json）
+        if (!isTemplate)
+        {
+            var uiCandidates = new[]
+            {
+                Path.Combine(projectDir, "Content", "UI", $"{scene.Name}.pui.json"),
+                Path.Combine(projectDir, "Content", "UI", "hud.pui.json"),
+            };
+            foreach (var uiPath in uiCandidates)
+            {
+                if (!File.Exists(uiPath)) continue;
+                sb.AppendLine($"ui_doc \"{ToPackagePath(ctx, Path.GetFullPath(uiPath), scene.Name)}\"");
+                break;
+            }
+        }
         AppendEnvironment(sb, scene);
         if (!isTemplate) {
             foreach (var (field, value) in new[] { ("env_display", scene.Environment.EnvMapPath),

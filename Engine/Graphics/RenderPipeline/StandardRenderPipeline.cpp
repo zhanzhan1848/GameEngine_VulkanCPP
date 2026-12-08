@@ -2430,6 +2430,14 @@ void StandardRenderPipeline::InitializeSubsystems() {
     final_blit_module_ = std::make_unique<FinalBlitModule>();
     final_blit_module_->Initialize(device_, blit_vs_, blit_ps_);
 
+    // runtime-ui S1：FinalBlit 之后的 UI 叠绘（CPU 栅格 + Metal GPU alpha blit）。
+    ui_overlay_module_ = std::make_unique<UiOverlayModule>();
+    if (!ui_overlay_module_->Initialize(device_, blit_vs_)) {
+        PRIMAL_LOG_STREAM(Error, "Render")
+            << "[StandardPipeline] UiOverlay module init failed — UI overlay disabled" << std::endl;
+        ui_overlay_module_.reset();
+    }
+
     // Pass Debug View：着色器自加载（编辑器路径无 SetShaderHandles 引导），
     // 加载失败软降级——debug 视图整体禁用，正常出图不受影响。
     // iOS：直接跳过——其 Metal 字节码仍走桌面 dev 绝对路径（PassDebugViewModule
@@ -2638,6 +2646,7 @@ void StandardRenderPipeline::ShutdownSubsystems() {
     if (fusion_module_) { fusion_module_->Shutdown(); fusion_module_.reset(); }
     if (gi_gather_module_) { gi_gather_module_->Shutdown(); gi_gather_module_.reset(); }
     if (final_blit_module_) { final_blit_module_->Shutdown(); final_blit_module_.reset(); }
+    if (ui_overlay_module_) { ui_overlay_module_->Shutdown(); ui_overlay_module_.reset(); }
     if (pass_debug_view_module_) { pass_debug_view_module_->Shutdown(); pass_debug_view_module_.reset(); }
     if (sdf_viz_module_) { sdf_viz_module_->Shutdown(); sdf_viz_module_.reset(); }
     if (neural_debug_module_) { neural_debug_module_->Shutdown(); neural_debug_module_.reset(); }
@@ -6532,6 +6541,18 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             probe_sphere_module_->AddPass(graph, wpIn);
         }
     }
+
+    // runtime-ui S1：UI 叠在最终 LDR（及可选探针球）之上。
+    if (ui_overlay_module_ && ui_overlay_module_->IsInitialized() && ui_overlay_module_->HasContent()) {
+        UiOverlayInputs uiIn;
+        uiIn.backbuffer_rg = graph.ImportResource("BackBuffer_UiOverlay", backBuffer);
+        uiIn.blit_output_rg = finalOutputNode;
+        uiIn.current_buffer_index = cbIdx;
+        uiIn.render_width = target_width_ > 0 ? target_width_ : render_width_;
+        uiIn.render_height = target_height_ > 0 ? target_height_ : render_height_;
+        ui_overlay_module_->SetViewport(uiIn.render_width, uiIn.render_height);
+        ui_overlay_module_->AddPass(graph, uiIn);
+    }
 }
 
 // ============================================================================
@@ -9573,6 +9594,17 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
                 wpIn.depth_height = render_height_;
                 probe_sphere_module_->AddPass(graph, wpIn);
             }
+        }
+
+        if (ui_overlay_module_ && ui_overlay_module_->IsInitialized() && ui_overlay_module_->HasContent()) {
+            UiOverlayInputs uiIn;
+            uiIn.backbuffer_rg = graph.ImportResource("BackBuffer_UiOverlay", target);
+            uiIn.blit_output_rg = blitBackbufferRG;
+            uiIn.current_buffer_index = cbIdx;
+            uiIn.render_width = target_width_ > 0 ? target_width_ : render_width_;
+            uiIn.render_height = target_height_ > 0 ? target_height_ : render_height_;
+            ui_overlay_module_->SetViewport(uiIn.render_width, uiIn.render_height);
+            ui_overlay_module_->AddPass(graph, uiIn);
         }
 
         // DDGI dispatch（trace/finalize/update，裸 compute）→ render graph

@@ -5009,6 +5009,7 @@ add_executable(UnitTestUiRuntime
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiDrawList.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiInput.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiRuntime.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiSoftwareRaster.cpp
 )
 target_include_directories(UnitTestUiRuntime PRIVATE
     ${CMAKE_SOURCE_DIR}
@@ -5069,3 +5070,10 @@ if(APPLE AND NOT IOS)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
     add_test(NAME UnitTestMetalAnimationSkinning COMMAND UnitTestMetalAnimationSkinning)
 endif()
+
+# ---- character-animation S2: IK 求解器（TwoBone/CCD/限位/确定性）----
+add_executable(UnitTestIK
+    Animation/TestIK.cpp
+)
+target_link_libraries(UnitTestIK PRIVATE Engine)
+add_test(NAME UnitTestIK COMMAND UnitTestIK)

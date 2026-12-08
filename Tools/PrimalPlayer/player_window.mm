@@ -42,6 +42,11 @@ float g_look_dx = 0.f;
 float g_look_dy = 0.f;
 float g_scroll_dy = 0.f;
 bool g_dragging = false;
+float g_pointer_x = 0.f;
+float g_pointer_y = 0.f;
+int g_pointer_buttons = 0;
+int g_pointer_pressed = 0;
+int g_pointer_released = 0;
 
 void UpdateActivity(PlayerActivity::Reason reason, bool blocked) {
     if (!g_activity.Set(reason, blocked)) return;
@@ -49,7 +54,18 @@ void UpdateActivity(PlayerActivity::Reason reason, bool blocked) {
     g_key_transitions.clear();
     g_look_dx = g_look_dy = g_scroll_dy = 0;
     g_dragging = false;
+    g_pointer_buttons = g_pointer_pressed = g_pointer_released = 0;
     PlayerAudioSetSuspended(PlayerActivity::Suspended(g_activity.Snapshot()));
+}
+
+static void UpdatePointerFromEvent(NSEvent* event, NSView* view)
+{
+    if (!event || !view) return;
+    const NSPoint p = [view convertPoint:event.locationInWindow fromView:nil];
+    const CGFloat h = view.bounds.size.height;
+    // AppKit 原点在左下；UI 约定左上。
+    g_pointer_x = static_cast<float>(p.x);
+    g_pointer_y = static_cast<float>(h - p.y);
 }
 
 void SetShouldClose() { g_shouldClose = true; }
@@ -199,17 +215,31 @@ void PlayerWorldMenuStatus(const char* text) {
     SetKeys(event, shift ? g_keys | kPlayerKeyShift : g_keys & ~kPlayerKeyShift);
 }
 
-- (void)mouseDown:(NSEvent*)event { (void)event; g_dragging = true; }
-- (void)mouseUp:(NSEvent*)event { (void)event; g_dragging = false; }
+- (void)mouseDown:(NSEvent*)event
+{
+    UpdatePointerFromEvent(event, self);
+    g_dragging = true;
+    g_pointer_buttons |= 1;
+    g_pointer_pressed = 1;
+}
+- (void)mouseUp:(NSEvent*)event
+{
+    UpdatePointerFromEvent(event, self);
+    g_dragging = false;
+    g_pointer_buttons &= ~1;
+    g_pointer_released = 1;
+}
 - (void)rightMouseDown:(NSEvent*)event { (void)event; g_dragging = true; }
 - (void)rightMouseUp:(NSEvent*)event { (void)event; g_dragging = false; }
 
 - (void)mouseDragged:(NSEvent*)event
 {
+    UpdatePointerFromEvent(event, self);
     // deltaX/deltaY 单位是点（points），主循环按灵敏度换算成度。
     g_look_dx += static_cast<float>(event.deltaX);
     g_look_dy += static_cast<float>(event.deltaY);
 }
+- (void)mouseMoved:(NSEvent*)event { UpdatePointerFromEvent(event, self); }
 - (void)rightMouseDragged:(NSEvent*)event { [self mouseDragged:event]; }
 - (void)otherMouseDragged:(NSEvent*)event { [self mouseDragged:event]; }
 
@@ -304,9 +334,16 @@ void PlayerWindowPollInput(PlayerInputState* out)
     out->look_dy = g_look_dy;
     out->scroll_dy = g_scroll_dy;
     out->dragging = g_dragging ? 1 : 0;
+    out->pointer_x = g_pointer_x;
+    out->pointer_y = g_pointer_y;
+    out->pointer_buttons = g_pointer_buttons;
+    out->pointer_pressed = g_pointer_pressed;
+    out->pointer_released = g_pointer_released;
     g_look_dx = 0.f;
     g_look_dy = 0.f;
     g_scroll_dy = 0.f;
+    g_pointer_pressed = 0;
+    g_pointer_released = 0;
 }
 
 unsigned PlayerWindowKeysAtTime(int64_t boundary_ns)

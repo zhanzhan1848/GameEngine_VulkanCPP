@@ -2,10 +2,12 @@
 #include "Engine/UI/UiRuntime.h"
 #include "Engine/UI/UiDocument.h"
 #include "Engine/UI/UiLayoutEngine.h"
+#include "Engine/UI/UiSoftwareRaster.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -212,6 +214,28 @@ int main(int argc, char** argv)
             e.pos = { it->second.x + it->second.w * 0.5f, it->second.y + it->second.h * 0.5f };
             CHECK(rt.ProcessPointer(e), "fixture button hit");
         }
+    }
+
+    // ---- 软件栅格（T1.3 D01 代理）----
+    {
+        UiRuntime rt;
+        std::string err;
+        CHECK(rt.LoadDocumentJson(kInlineHud, err), err);
+        UiLayoutViewport vp{ 320, 180, 1.f, {} };
+        rt.LayoutAndBuild(vp);
+        UiSoftwareImage img;
+        img.width = 320;
+        img.height = 180;
+        RasterizeUiDrawList(rt.DrawList(), img, 0x00000000u);
+        CHECK(img.rgba.size() == 320u * 180u * 4u, "rgba buffer size");
+        std::uint64_t opaque = 0;
+        for (std::size_t i = 3; i < img.rgba.size(); i += 4)
+            if (img.rgba[i] > 0) ++opaque;
+        CHECK(opaque > 0, "raster produced visible pixels");
+        const auto tmp = (std::filesystem::temp_directory_path() / "primal_ui_runtime_test.tga").string();
+        CHECK(WriteTga(tmp.c_str(), img), "WriteTga");
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
     }
 
     // ---- 100 控件预算烟雾（A01/C01 代理）----

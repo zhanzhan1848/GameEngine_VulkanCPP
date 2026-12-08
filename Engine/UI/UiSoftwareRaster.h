@@ -1,0 +1,23 @@
+#pragma once
+// Headless / CI 用：把 UiDrawList 的 Rect/Line 命令栅格化到 RGBA8（无 GPU）。
+// 用于 S1-D01 代理取证与布局可视化；字形/图片可后续扩展采样图集。
+#include "UiDrawList.h"
+#include <cstdint>
+#include <vector>
+
+namespace primal::ui
+{
+    struct UiSoftwareImage
+    {
+        int width = 0;
+        int height = 0;
+        std::vector<std::uint8_t> rgba; // row-major RGBA8
+    };
+
+    /// 将 draw list 中的实心矩形/线栅格化到 image（先 Clear 为 clearRgba）。
+    void RasterizeUiDrawList(const UiDrawList& list, UiSoftwareImage& image,
+                             std::uint32_t clearRgba = 0x00000000u);
+
+    /// 写出未压缩 TGA（BGRA 翻转），失败返回 false。
+    bool WriteTga(const char* path, const UiSoftwareImage& image);
+}
