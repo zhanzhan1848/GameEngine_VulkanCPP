@@ -23,24 +23,41 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = os.path.join(HERE, "fixtures")
 
 
-def build_scene(work: str) -> str:
+def build_scene(work: str, ik: bool) -> str:
     scene = os.path.join(work, "seq.primalrun")
-    with open(scene, "w") as f:
-        f.write(
-            '# primal-runtime-scene v2\nscene "SeqArm"\n'
-            f'entity\nname "arm_root"\npos 0 0 0\n'
-            f'animation "{os.path.join(FIXTURES, "bar.skel")}" '
-            f'"{os.path.join(FIXTURES, "bar.anims")}" 0 1 0\nend\n'
-            f'entity\nname "arm_mid"\npos 0 0 0\nend\n'
-            'animbind "arm_root" "joint_tip" "arm_mid"\n'
-            'seqmeta 60 61\n'
+    prig = os.path.join(FIXTURES, "bar.prig.json")
+    rows = (
+        '# primal-runtime-scene v2\nscene "SeqArm"\n'
+        f'entity\nname "arm_root"\npos 0 0 0\n'
+        f'animation "{os.path.join(FIXTURES, "bar.skel")}" '
+        f'"{os.path.join(FIXTURES, "bar.anims")}" 0 1 0\nend\n'
+        f'entity\nname "arm_mid"\npos 0 0 0\nend\n'
+        'animbind "arm_root" "joint_tip" "arm_mid"\n'
+        'seqmeta 60 61\n'
+    )
+    if ik:
+        # IK 场景：animrig 挂 RigProfile，seqik 驱动 arm 链（fabrik 2 关节=
+        # 单段）。单段链 base 钉死、骨长恒 1——目标取恰在可达圆上的
+        # (0.6,0.8,0)（内部目标物理不可达，属引擎 3 关节单测覆盖面）。
+        rows += (
+            f'animrig "arm_root" "{prig}"\n'
+            'seqik "arm_root" "arm" 2\n'
+            'seqikkey 0 0.6 0.8 0 0 0 0 0 1 0 1 1\n'
+            'seqikkey 60 0.6 0.8 0 0 0 0 0 1 0 1 1\n')
+    else:
+        # FK 场景：joint_root rot-only 0→90°，j1 全局 = Rz(a)·T(1,0,0)
+        rows += (
             'seqfk "arm_root" "joint_root" 2\n'
             'seqfkkey 0 0 0 0 0 0 0 0 0\n'
             'seqfkkey 60 0 0 90 0 0 0 0 0\n')
+    with open(scene, "w") as f:
+        f.write(rows)
     return scene
 
 
-def oracle(frame: int):
+def oracle(frame: int, ik: bool):
+    if ik:
+        return (0.6, 0.8, 0.0)   # 可达圆上目标：tip 全局 ≈ 目标（契约 ≤1e-4）
     a = math.radians(90.0 * frame / 60.0)
     return (math.cos(a), math.sin(a), 0.0)
 
@@ -66,6 +83,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--player", required=True)
     ap.add_argument("--steps", type=int, default=61)
+    ap.add_argument("--ik", action="store_true", help="IK 轨场景（默认 FK 轨）")
     args = ap.parse_args()
 
     if not os.path.exists(args.player):
@@ -73,7 +91,7 @@ def main() -> int:
         return 1
 
     work = tempfile.mkdtemp(prefix="seq_e2e_")
-    scene = build_scene(work)
+    scene = build_scene(work, args.ik)
     print(f"scene: {scene}")
 
     results = []
@@ -101,7 +119,7 @@ def main() -> int:
 
     max_err = 0.0
     for frame, pos in sorted(results[0].items()):
-        ex, ey, ez = oracle(frame)
+        ex, ey, ez = oracle(frame, args.ik)
         err = max(abs(pos[0] - ex), abs(pos[1] - ey), abs(pos[2] - ez))
         max_err = max(max_err, err)
         print(f"  f={frame:3d} pos=({pos[0]:+.6f},{pos[1]:+.6f},{pos[2]:+.6f}) "
