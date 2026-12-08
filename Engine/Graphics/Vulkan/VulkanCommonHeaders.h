@@ -21,9 +21,10 @@
 #include <X11/Xlib.h>
 #endif // _WIN32
 
-// NOTE: volk comes with Vulkan SDK. volk (或 vulkan.h) 必须先于平台扩展头
-// （vulkan_xlib.h / vulkan_win32.h）——扩展头依赖核心类型（VkFlags/
-// VkStructureType），顺序颠倒在 Linux 上编译失败（CI contracts 实证）。
+// NOTE: volk comes with Vulkan SDK. 顺序（CI contracts 实证）：vulkan.h
+// （核心类型；某些发行版的 volk.h 不自带）→ volk.h → 平台扩展头
+// （vulkan_xlib.h / vulkan_win32.h 依赖核心类型）。
+#include <vulkan/vulkan.h>
 #include <volk/volk.h>
 
 #ifdef _WIN32
