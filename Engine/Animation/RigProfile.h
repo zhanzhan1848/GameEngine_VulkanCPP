@@ -59,6 +59,10 @@ namespace primal::animation
 	bool parse_rig_profile(const char* json_text, u64 size, const skeleton_data& skeleton,
 		rig_profile& out, rig_parse_error& error);
 
+	// 骨名 → 关节序（精确匹配）；未命中返回 invalid_joint。
+	// 公开给 AnimationPlayer 的关节名解析回退路径（Sequence FK 轨）。
+	u32 find_joint_by_name(const skeleton_data& skeleton, const char* name);
+
 	// profile 第 chain_index 条链 → 求解器输入链（索引校验过）。
 	bool build_chain(const rig_profile& profile, u32 chain_index, ik_chain& out);
 

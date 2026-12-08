@@ -3293,6 +3293,100 @@ public static class NativeEngineBridge
         }
     }
 
+        // ------------------------------------------------------------------
+        // character-animation S2：刚体写回 + IK 叠算 + Sequence 姿态直通
+        //（EngineDLL/AnimationAPI.h 同名导出；语义见该头注释）
+        // ------------------------------------------------------------------
+
+        [DllImport("PrimalEngine", EntryPoint = "BindEntityJointEntity", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint _BindEntityJointEntity(ulong entityId, uint jointIndex, ulong boundEntityId);
+        public static bool BindEntityJointEntity(ulong entityId, uint jointIndex, ulong boundEntityId)
+        {
+            if (!_isLoaded) return false;
+            try { return _BindEntityJointEntity(entityId, jointIndex, boundEntityId) != 0; }
+            catch (Exception ex) { Logger.Error("BindEntityJointEntity failed", ex); return false; }
+        }
+
+        [DllImport("PrimalEngine", EntryPoint = "SetEntityRigProfile", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint _SetEntityRigProfile(ulong entityId, ulong rigId);
+        public static bool SetEntityRigProfile(ulong entityId, ulong rigId)
+        {
+            if (!_isLoaded) return false;
+            try { return _SetEntityRigProfile(entityId, rigId) != 0; }
+            catch (Exception ex) { Logger.Error("SetEntityRigProfile failed", ex); return false; }
+        }
+
+        [DllImport("PrimalEngine", EntryPoint = "SetEntityIkTarget", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint _SetEntityIkTarget(ulong entityId, uint chainIndex, float[] target, float[] pole, float weight, uint active);
+        public static bool SetEntityIkTarget(ulong entityId, uint chainIndex, float[] target, float[] pole, float weight, bool active)
+        {
+            if (!_isLoaded || target == null || pole == null) return false;
+            try { return _SetEntityIkTarget(entityId, chainIndex, target, pole, weight, active ? 1u : 0u) != 0; }
+            catch (Exception ex) { Logger.Error("SetEntityIkTarget failed", ex); return false; }
+        }
+
+        [DllImport("PrimalEngine", EntryPoint = "EntityEvaluateAndWriteback", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint _EntityEvaluateAndWriteback(ulong entityId, float time);
+        public static uint EntityEvaluateAndWriteback(ulong entityId, float time)
+        {
+            if (!_isLoaded) return 0;
+            try { return _EntityEvaluateAndWriteback(entityId, time); }
+            catch (Exception ex) { Logger.Error("EntityEvaluateAndWriteback failed", ex); return 0; }
+        }
+
+        [DllImport("PrimalEngine", EntryPoint = "SetEntitySequenceJointPose", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint _SetEntitySequenceJointPose(ulong entityId, uint jointIndex, float[] rotationEulerDeg, float[] translation, uint updateTranslation);
+        public static bool SetEntitySequenceJointPose(ulong entityId, uint jointIndex, float[] rotationEulerDeg, float[] translation, bool updateTranslation)
+        {
+            if (!_isLoaded || rotationEulerDeg == null || translation == null) return false;
+            try { return _SetEntitySequenceJointPose(entityId, jointIndex, rotationEulerDeg, translation, updateTranslation ? 1u : 0u) != 0; }
+            catch (Exception ex) { Logger.Error("SetEntitySequenceJointPose failed", ex); return false; }
+        }
+
+        [DllImport("PrimalEngine", EntryPoint = "ClearEntitySequencePoses", CallingConvention = CallingConvention.Cdecl)]
+        private static extern void _ClearEntitySequencePoses(ulong entityId);
+        public static void ClearEntitySequencePoses(ulong entityId)
+        {
+            if (!_isLoaded) return;
+            try { _ClearEntitySequencePoses(entityId); } catch (Exception ex) { Logger.Error("ClearEntitySequencePoses failed", ex); }
+        }
+
+        [DllImport("PrimalEngine", EntryPoint = "EntityEvaluateSequencePose", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint _EntityEvaluateSequencePose(ulong entityId, uint writeback);
+        public static uint EntityEvaluateSequencePose(ulong entityId, bool writeback)
+        {
+            if (!_isLoaded) return 0;
+            try { return _EntityEvaluateSequencePose(entityId, writeback ? 1u : 0u); }
+            catch (Exception ex) { Logger.Error("EntityEvaluateSequencePose failed", ex); return 0; }
+        }
+
+        [DllImport("PrimalEngine", EntryPoint = "GetEntityJointIndex", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint _GetEntityJointIndex(ulong entityId, [MarshalAs(UnmanagedType.LPStr)] string name);
+        /// <summary>关节名解析（语义别名→骨名回退）；未命中返回 null。</summary>
+        public static uint? GetEntityJointIndex(ulong entityId, string name)
+        {
+            if (!_isLoaded || string.IsNullOrEmpty(name)) return null;
+            try
+            {
+                uint index = _GetEntityJointIndex(entityId, name);
+                return index == 0xFFFFFFFFu ? null : index;
+            }
+            catch (Exception ex) { Logger.Error("GetEntityJointIndex failed", ex); return null; }
+        }
+
+        [DllImport("PrimalEngine", EntryPoint = "GetEntityRigChainIndex", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint _GetEntityRigChainIndex(ulong entityId, [MarshalAs(UnmanagedType.LPStr)] string name);
+        /// <summary>IK 链名解析；未命中返回 null。</summary>
+        public static uint? GetEntityRigChainIndex(ulong entityId, string name)
+        {
+            if (!_isLoaded || string.IsNullOrEmpty(name)) return null;
+            try
+            {
+                uint index = _GetEntityRigChainIndex(entityId, name);
+                return index == 0xFFFFFFFFu ? null : index;
+            }
+            catch (Exception ex) { Logger.Error("GetEntityRigChainIndex failed", ex); return null; }
+        }
     // =======================================================================
     // A6 PCG 图编辑器绑定（EngineDLL/PCGAPI.cpp，单全局图实例）。
     // =======================================================================
@@ -3613,5 +3707,6 @@ public static class NativeEngineBridge
         private static extern uint _PcgGetErrorCount();
         [DllImport("PrimalEngine", EntryPoint = "PCGGetErrorMessage", CallingConvention = CallingConvention.Cdecl)]
         private static extern IntPtr _PcgGetErrorMessage(uint index);
+
     }
 }

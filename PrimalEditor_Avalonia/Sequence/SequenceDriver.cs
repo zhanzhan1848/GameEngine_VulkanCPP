@@ -15,6 +15,9 @@ public sealed class SequencePoseSnapshot
 
     /// <summary>属性轨覆盖的原值（entity, component.property, value)——sequence S1。</summary>
     public List<(GameEntity Entity, string Component, string Property, float Value)> PropertyEntries { get; } = new();
+
+    /// <summary>FK/IK 轨目标实体（character-animation T2.2；结束后清 pose 槽回 bind）。</summary>
+    public List<GameEntity> SequenceEntities { get; } = new();
 }
 
 /// <summary>
@@ -62,6 +65,52 @@ public static class SequenceDriver
             }
         }
 
+        // FK/IK 姿态直通（character-animation T2.2）：姿态是逐帧绝对态——
+        // 同一实体的旧槽先清（残留槽会污染下一帧），再逐关节/链下发，最后
+        // 统一求值写回。关节引用（语义别名/骨名）与链名由引擎解析；未命中
+        // 跳过（合同 A02：目标缺失优雅回退）。
+        var sequenceIds = new HashSet<uint>();
+        foreach (var pose in snapshot.JointPoses)
+        {
+            var fkEntity = FindEntity(scene?.Entities, pose.EntityGuid);
+            var fkNative = fkEntity != null ? worldEditor.GetNativeEntityId(fkEntity) : 0;
+            if (fkNative != 0) sequenceIds.Add(fkNative);
+        }
+        foreach (var goal in snapshot.IkGoals)
+        {
+            var ikEntity = FindEntity(scene?.Entities, goal.EntityGuid);
+            var ikNative = ikEntity != null ? worldEditor.GetNativeEntityId(ikEntity) : 0;
+            if (ikNative != 0) sequenceIds.Add(ikNative);
+        }
+        foreach (var nativeId in sequenceIds)
+            PrimalEditor_Avalonia.Native.NativeEngineBridge.ClearEntitySequencePoses(nativeId);
+        foreach (var pose in snapshot.JointPoses)
+        {
+            var entity = FindEntity(scene?.Entities, pose.EntityGuid);
+            var nativeId = entity != null ? worldEditor.GetNativeEntityId(entity) : 0;
+            if (nativeId == 0) continue;
+            var jointIndex = PrimalEditor_Avalonia.Native.NativeEngineBridge.GetEntityJointIndex(nativeId, pose.Joint);
+            if (jointIndex == null) continue;
+            PrimalEditor_Avalonia.Native.NativeEngineBridge.SetEntitySequenceJointPose(nativeId, jointIndex.Value,
+                new[] { pose.RotationX, pose.RotationY, pose.RotationZ },
+                new[] { pose.TranslationX, pose.TranslationY, pose.TranslationZ },
+                pose.AnimateTranslation);
+        }
+        foreach (var goal in snapshot.IkGoals)
+        {
+            var entity = FindEntity(scene?.Entities, goal.EntityGuid);
+            var nativeId = entity != null ? worldEditor.GetNativeEntityId(entity) : 0;
+            if (nativeId == 0) continue;
+            var chainIndex = PrimalEditor_Avalonia.Native.NativeEngineBridge.GetEntityRigChainIndex(nativeId, goal.Chain);
+            if (chainIndex == null) continue;   // 未配 RigProfile 的实体：IK 轨不可消费
+            PrimalEditor_Avalonia.Native.NativeEngineBridge.SetEntityIkTarget(nativeId, chainIndex.Value,
+                new[] { goal.TargetX, goal.TargetY, goal.TargetZ },
+                new[] { goal.PoleX, goal.PoleY, goal.PoleZ },
+                goal.Weight, active: goal.Weight > 0f);
+        }
+        foreach (var nativeId in sequenceIds)
+            PrimalEditor_Avalonia.Native.NativeEngineBridge.EntityEvaluateSequencePose(nativeId, writeback: true);
+
         uint cameraNativeId = 0;
         if (snapshot.CameraEntityGuid.HasValue)
         {
@@ -96,12 +145,35 @@ public static class SequenceDriver
                     snap.PropertyEntries.Add((entity, pt.Component, pt.Property, light.Intensity));
             }
         }
+        // FK/IK 轨目标实体（character-animation T2.2）：有活动姿态通道的实体
+        // 进恢复名单（结束后清 pose 槽回 bind）
+        foreach (var ft in doc.Tracks.OfType<FkTrack>().Where(t => t.Keys.Count > 0))
+        {
+            var entity = FindEntity(scene?.Entities, ft.EntityGuid);
+            if (entity != null && worldEditor.GetNativeEntityId(entity) != 0)
+                snap.SequenceEntities.Add(entity);
+        }
+        foreach (var it in doc.Tracks.OfType<IkTrack>().Where(t => t.Keys.Count > 0))
+        {
+            var entity = FindEntity(scene?.Entities, it.EntityGuid);
+            if (entity != null && worldEditor.GetNativeEntityId(entity) != 0
+                && !snap.SequenceEntities.Contains(entity))
+                snap.SequenceEntities.Add(entity);
+        }
         return snap;
     }
 
     /// <summary>恢复快照 pose 并推送引擎（录制结束时场景不留录制残留）。</summary>
     public static void RestorePoses(SequencePoseSnapshot snapshot, WorldEditorViewModel worldEditor)
     {
+        // FK/IK 姿态直通（T2.2）：清 pose 槽并回求值一次（bind/clip 姿态）
+        foreach (var entity in snapshot.SequenceEntities)
+        {
+            var nativeId = worldEditor.GetNativeEntityId(entity);
+            if (nativeId == 0 || !PrimalEditor_Avalonia.Native.NativeEngineBridge.IsLoaded) continue;
+            PrimalEditor_Avalonia.Native.NativeEngineBridge.ClearEntitySequencePoses(nativeId);
+            PrimalEditor_Avalonia.Native.NativeEngineBridge.EntityEvaluateSequencePose(nativeId, writeback: true);
+        }
         if (snapshot.Entries.Count == 0) return;
         foreach (var (entity, data) in snapshot.Entries)
             if (entity.GetTransform() is { } t)

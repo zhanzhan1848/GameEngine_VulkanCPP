@@ -78,16 +78,6 @@ namespace primal::animation
 			return true;
 		}
 
-		// 骨名 → 关节序（精确匹配）；未命中返回 invalid_joint。
-		u32 find_joint_by_name(const skeleton_data& skeleton, const char* name)
-		{
-			for (u32 j{ 0 }; j < skeleton.joints.size(); ++j)
-			{
-				if (strcmp(skeleton.joints[j].name, name) == 0) return j;
-			}
-			return invalid_joint;
-		}
-
 		void copy_name(char* dst, size_t capacity, const std::string& src)
 		{
 			const u64 len{ src.size() < capacity - 1 ? src.size() : capacity - 1 };
@@ -96,6 +86,17 @@ namespace primal::animation
 		}
 #endif // DISABLE_PARTICLE_FX
 	} // anonymous namespace
+
+	// 骨名 → 关节序（精确匹配）；未命中返回 invalid_joint。
+	// 公开给 AnimationPlayer 的关节名解析回退路径（Sequence FK 轨）。
+	u32 find_joint_by_name(const skeleton_data& skeleton, const char* name)
+	{
+		for (u32 j{ 0 }; j < skeleton.joints.size(); ++j)
+		{
+			if (strcmp(skeleton.joints[j].name, name) == 0) return j;
+		}
+		return invalid_joint;
+	}
 
 	bool parse_rig_profile(const char* json_text, u64 size, const skeleton_data& skeleton,
 		rig_profile& out, rig_parse_error& error)

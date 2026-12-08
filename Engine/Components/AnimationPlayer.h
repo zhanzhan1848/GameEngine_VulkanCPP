@@ -63,6 +63,12 @@ namespace primal::animation_player
 		const f32 pole[3], f32 weight, u32 active);
 	u32 ik_target_count(component c);
 
+	// ---- 名字解析（S2-T2.2 Sequence 轨道引用通道；未命中返回 invalid_joint）----
+	// 关节名：RigProfile 语义别名优先（挂了 rig 时），回退骨架骨名精确匹配。
+	u32 resolve_joint_index(component c, const char* name);
+	// IK 链名 → RigProfile ikChains 序（未挂 rig / 未命中 → invalid_joint）。
+	u32 resolve_chain_index(component c, const char* name);
+
 	// 求值（FK → IK 叠算）并把蒙皮矩阵缓存；返回 joint_count。
 	u32 evaluate_with_ik(component c, f32 time);
 

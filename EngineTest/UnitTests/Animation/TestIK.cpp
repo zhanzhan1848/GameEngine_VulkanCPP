@@ -645,6 +645,30 @@ int main()
 		CHECK(animation_player::bind_joint_entity(ec, 0, static_cast<u64>(static_cast<id::id_type>(root_entity.get_id()))), "seq bind j0");
 		CHECK(animation_player::bind_joint_entity(ec, 1, static_cast<u64>(static_cast<id::id_type>(mid_entity.get_id()))), "seq bind j1");
 
+		// 名字解析（T2.2c）：别名优先 → 骨名回退；链名→RigProfile 序
+		{
+			const char* kSeqRig{
+				"{\"schemaVersion\":1,"
+				"\"semanticJoints\":{\"pelvis\":\"joint_root\",\"right_hand\":\"joint_tip\"},"
+				"\"ikChains\":[{\"name\":\"arm\",\"joints\":[\"joint_root\",\"joint_tip\"],\"solver\":\"fabrik\"}]}" };
+			const skeleton_data* blob_sk{ get_skeleton(skel_id) };
+			CHECK(blob_sk != nullptr, "seq skeleton retrievable");
+			rig_parse_error reg_err{};
+			const id::id_type rig_id{ register_rig_profile_resource(kSeqRig, strlen(kSeqRig), *blob_sk, reg_err) };
+			CHECK(rig_id != 0, "sequence rig registered");
+			CHECK(animation_player::set_rig_profile(ec, rig_id), "rig attached");
+			CHECK(animation_player::resolve_joint_index(ec, "right_hand") == 1, "alias resolves to joint index");
+			CHECK(animation_player::resolve_joint_index(ec, "joint_root") == 0, "raw bone name fallback");
+			CHECK(animation_player::resolve_joint_index(ec, "nope") == invalid_joint, "joint miss returns invalid");
+			CHECK(animation_player::resolve_chain_index(ec, "arm") == 0, "chain name resolves");
+			CHECK(animation_player::resolve_chain_index(ec, "nope") == invalid_joint, "chain miss returns invalid");
+			// 卸下 rig：别名失效、骨名仍可解析（未配 RigProfile 的实体 FK 轨道契约）
+			CHECK(animation_player::set_rig_profile(ec, 0), "rig detached");
+			CHECK(animation_player::resolve_joint_index(ec, "right_hand") == invalid_joint, "alias without rig fails");
+			CHECK(animation_player::resolve_joint_index(ec, "joint_tip") == 1, "bone name without rig resolves");
+			destroy_rig_profile_resource(rig_id);
+		}
+
 		// ①pose 直写（rot-only：平移保持 bind）：j0 局部 Rz(90°) → 子级 tip
 		// 全局 = Rz(90)·T(1,0,0) = (0,1,0)。注意转动的是【父关节】——关节
 		// 自身的局部旋转只影响子级/内容，不动自己的原点（首版 oracle 曾错）。

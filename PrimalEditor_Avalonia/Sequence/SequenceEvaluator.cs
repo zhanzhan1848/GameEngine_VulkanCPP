@@ -26,11 +26,14 @@ public sealed class SequenceFrame
     public IReadOnlyList<IkGoalSample> IkGoals { get; init; } = new List<IkGoalSample>();
 }
 
-/// <summary>FK 关节轨单帧采样结果（欧拉度 / 平移米，与 FkKey 同契约）。</summary>
+/// <summary>FK 关节轨单帧采样结果（欧拉度 / 平移米，与 FkKey 同契约）。
+/// AnimateTranslation = 段左键的旗标（false = 平移保持 bind，引擎
+/// set_sequence_joint_pose 的 update_translation=0 语义）。</summary>
 public readonly record struct JointPoseSample(
     Guid EntityGuid, string Joint,
     float RotationX, float RotationY, float RotationZ,
-    float TranslationX, float TranslationY, float TranslationZ);
+    float TranslationX, float TranslationY, float TranslationZ,
+    bool AnimateTranslation);
 
 /// <summary>IK 目标轨单帧采样结果（米 / 度 / 权重 0..1）。</summary>
 public readonly record struct IkGoalSample(
@@ -255,12 +258,14 @@ public static class SequenceEvaluator
             tz = ta[2] + (tb[2] - ta[2]) * t;
         }
 
-        return new JointPoseSample(track.EntityGuid, track.Joint, rx, ry, rz, tx, ty, tz);
+        return new JointPoseSample(track.EntityGuid, track.Joint, rx, ry, rz, tx, ty, tz,
+            left.AnimateTranslation);
 
         static JointPoseSample ToSample(FkTrack tr, FkKey k) => new(
             tr.EntityGuid, tr.Joint,
             k.RotationEuler[0], k.RotationEuler[1], k.RotationEuler[2],
-            k.Translation[0], k.Translation[1], k.Translation[2]);
+            k.Translation[0], k.Translation[1], k.Translation[2],
+            k.AnimateTranslation);
     }
 
     /// <summary>

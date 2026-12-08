@@ -81,5 +81,10 @@ EDITOR_INTERFACE void ClearEntitySequencePoses(std::uint64_t entity_id);
 // 返回 joint_count。
 EDITOR_INTERFACE std::uint32_t EntityEvaluateSequencePose(std::uint64_t entity_id,
 	std::uint32_t writeback);
+// 关节名解析（Sequence FK 轨引用通道）：语义别名优先，回退骨名。
+// 返回关节序；未命中返回 0xFFFFFFFF。
+EDITOR_INTERFACE std::uint32_t GetEntityJointIndex(std::uint64_t entity_id, const char* name);
+// IK 链名 → RigProfile ikChains 序；未命中返回 0xFFFFFFFF。
+EDITOR_INTERFACE std::uint32_t GetEntityRigChainIndex(std::uint64_t entity_id, const char* name);
 
 } // extern "C"

@@ -288,6 +288,42 @@ namespace primal::animation_player
 		return true;
 	}
 
+	u32 resolve_joint_index(component c, const char* name)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		state* s{ find(static_cast<u64>(static_cast<id::id_type>(c.get_id()))) };
+		if (!s || !name) return animation::invalid_joint;
+		const animation::skeleton_data* skeleton{ animation::get_skeleton((id::id_type)s->skeleton_id) };
+		if (!skeleton) return animation::invalid_joint;
+		// 语义别名优先（契约：别名是 Sequence/LLM 的唯一引用通道）
+		if (s->rig_id)
+		{
+			const animation::rig_profile* rig{ animation::get_rig_profile((id::id_type)s->rig_id) };
+			if (rig)
+			{
+				for (const auto& [alias, idx] : rig->semantic_joints)
+					if (alias == name) return idx;
+			}
+		}
+		// 未挂 rig / 别名未命中：骨架骨名精确匹配（未配 RigProfile 的实体
+		// 只能用原始骨名的 FK 轨道——契约 §4）
+		return animation::find_joint_by_name(*skeleton, name);
+	}
+
+	u32 resolve_chain_index(component c, const char* name)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		state* s{ find(static_cast<u64>(static_cast<id::id_type>(c.get_id()))) };
+		if (!s || !name || !s->rig_id) return animation::invalid_joint;
+		const animation::rig_profile* rig{ animation::get_rig_profile((id::id_type)s->rig_id) };
+		if (!rig) return animation::invalid_joint;
+		for (u32 i{ 0 }; i < rig->ik_chains.size(); ++i)
+		{
+			if (strcmp(rig->ik_chains[i].name, name) == 0) return i;
+		}
+		return animation::invalid_joint;
+	}
+
 	bool set_ik_target(component c, u32 chain_index, const f32 target[3],
 		const f32 pole[3], f32 weight, u32 active)
 	{

@@ -249,4 +249,16 @@ EDITOR_INTERFACE std::uint32_t EntityEvaluateSequencePose(std::uint64_t entity_i
 	return primal::animation_player::evaluate_sequence_pose(c, writeback);
 }
 
+EDITOR_INTERFACE std::uint32_t GetEntityJointIndex(std::uint64_t entity_id, const char* name)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::resolve_joint_index(c, name);
+}
+
+EDITOR_INTERFACE std::uint32_t GetEntityRigChainIndex(std::uint64_t entity_id, const char* name)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	return primal::animation_player::resolve_chain_index(c, name);
+}
+
 } // extern "C"
