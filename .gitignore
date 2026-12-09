@@ -658,3 +658,7 @@ scripts/gi_ownership_baseline.sh
 /Samples/LiveScanRelighting/tests/scan_lights_test.cpp
 /Samples/LiveScanRelighting/tests/scan_near_surface_test.cpp
 /Samples/LiveScanRelighting/tests/scan_refinement_test.cpp
+
+# AI 服务密钥（MESHY_API_KEY 等）——带真实 key 的文件绝不入库
+.env
+.env.local

@@ -70,7 +70,8 @@ public static class AssetImporter
         ".py", ".lua", ".cs"
     };
 
-    private const int MeshPollTimeoutMs = 60_000;
+    private const int MeshPollTimeoutMs = 300_000;   // 2026-12-09：AI 生成大模型（数十万面/
+                                                   // 400MB 级 .mesh）运行时加载超 60s，超时即触发昂贵的静态重 cook 兜底——放宽到 5 分钟
     private const int MeshPollIntervalMs = 50;
 
     public static AssetType DetectType(string filePath)
