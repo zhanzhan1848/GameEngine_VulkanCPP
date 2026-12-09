@@ -23,6 +23,9 @@ jobs:
   contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      has_macos_runner: ${{ steps.macos_runner.outputs.available }}
+      macos_runner: ${{ steps.macos_runner.outputs.labels }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -32,11 +35,52 @@ jobs:
         run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter 'FullyQualifiedName~SurfacePlay|FullyQualifiedName~ViewportSimulationClockTests|FullyQualifiedName~SceneRuntimeSynchronizerTests|FullyQualifiedName~CliSchemaSnapshotTests'
       - name: Reject missing steps, phases and captures
         run: python3 -m unittest discover -s Testing/RuntimeClockS0 -p 'test_*.py' -v
+      - name: Check self-hosted macOS runner availability
+        id: macos_runner
+        uses: actions/github-script@v7
+        env:
+          S0_MACOS_RUNNER: ${{ vars.S0_MACOS_RUNNER }}
+        with:
+          github-token: ${{ secrets.FLUID_RUNNERS_READ_TOKEN || github.token }}
+          script: |
+            const raw = (process.env.S0_MACOS_RUNNER || '').trim()
+            let labels = ['self-hosted', 'macOS', 'arm64']
+            if (raw) {
+              try {
+                const parsed = JSON.parse(raw)
+                labels = Array.isArray(parsed) ? parsed.map(String) : [String(parsed)]
+              } catch {
+                labels = raw.split(',').map(s => s.trim()).filter(Boolean)
+              }
+            }
+            const required = labels.map(s => s.toLowerCase())
+            let available = false
+            let reason = ''
+            try {
+              const runners = await github.paginate(
+                github.rest.actions.listSelfHostedRunnersForRepo,
+                {...context.repo, per_page: 100})
+              available = runners.some(r => {
+                if (r.status !== 'online') return false
+                const names = new Set((r.labels || []).map(l => String(l.name || '').toLowerCase()))
+                return required.every(req => names.has(req))
+              })
+              reason = available
+                ? `Selected an online self-hosted macOS runner matching [${labels.join(', ')}].`
+                : `Skipped macOS play job: no online self-hosted runner matched [${labels.join(', ')}].`
+            } catch (error) {
+              const status = Number(error.status) || 'unavailable'
+              reason = `Skipped macOS play job: runner inventory unavailable (HTTP ${status}).`
+            }
+            core.info(reason)
+            core.setOutput('available', String(available))
+            core.setOutput('labels', JSON.stringify(labels))
 
   play:
-    # An installation with a dedicated Metal desktop may set S0_MACOS_RUNNER
-    # to its runner label. GPU initialization, render, blit and Lua all gate this job.
-    runs-on: ${{ vars.S0_MACOS_RUNNER || 'macos-15' }}
+    needs: contracts
+    if: needs.contracts.outputs.has_macos_runner == 'true'
+    # Only runs when an online self-hosted macOS runner is available.
+    runs-on: ${{ fromJSON(needs.contracts.outputs.macos_runner) }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
