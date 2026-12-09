@@ -1,7 +1,41 @@
 {
-  "$version": "d027ce8fe52d9000",
+  "$version": "c1a51c2e2fa96029",
   "protocol": "primal.cli.v1",
   "commands": [
+    {
+      "verb": "aiasset.cook-texture",
+      "channel": "editor",
+      "description": "把源贴图（png/jpg）cook 成引擎原生 .texture（TEXR）落盘并注册——AI 资产PBR 贴图（normal/ORM 等）进材质链的手动入口。三种预设：srgb=true = albedo 预设（sRGB BC7）；normal=true = 法线预设（linear，BC5 自动探测）；两者都 false = 数据贴图预设（linear BC7，ORM/粗糙度/金属度用）。path=源贴图，out=输出 .texture 路径（项目根相对或绝对）。前置：引擎已加载。失败语义：文件不存在 NOT_FOUND；引擎未加载 NOT_READY；cook 失败 ENGINE_ERROR（status/nativeError 给出）。",
+      "example": "{\"path\":\"/tmp/pbr/robot_v1_orm.png\",\"out\":\"Content/AiAssets/robot_v1/robot_v1_textures/robot_v1_orm.texture\",\"srgb\":false}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "out",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "srgb",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "normal",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "prefer_bc7",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
     {
       "verb": "aiasset.fetch",
       "channel": "editor",
