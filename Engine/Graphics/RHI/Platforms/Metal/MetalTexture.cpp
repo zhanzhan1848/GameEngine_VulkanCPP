@@ -274,15 +274,7 @@ bool MetalTexture::Initialize() {
     if (HasUsage(desc_.usage, ResourceUsage::UnorderedAccess)) usage |= MTL::TextureUsageShaderWrite; // Or ShaderReadWrite
     if (HasUsage(desc_.usage, ResourceUsage::DepthStencil)) usage |= MTL::TextureUsageRenderTarget; // Metal uses RenderTarget for depth too
     descriptor->setUsage(usage);
-    if (usage == MTL::TextureUsageShaderRead && textureDesc_.size.x >= 512 && textureDesc_.size.y >= 512) {
-        static int srOnlyDbg = 0;
-        if (srOnlyDbg < 20) { ++srOnlyDbg;
-            PRIMAL_LOG_STREAM(Error, "RHI") << "[SR_ONLY] name=" << (desc_.name ? desc_.name : "?")
-                      << " " << textureDesc_.size.x << "x" << textureDesc_.size.y
-                      << " desc.usage=" << (int)textureDesc_.usage << std::endl;
-        }
-    }
-    
+
     // Storage Mode
     MTL::StorageMode storageMode = MTL::StorageModePrivate;
     if (desc_.memoryUsage == GPUMemoryUsage::Staging || desc_.memoryUsage == GPUMemoryUsage::Readback) {

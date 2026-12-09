@@ -13,6 +13,8 @@ using Primal.CliFramework;
 using PrimalEditor_Avalonia.Common;
 using PrimalEditor_Avalonia.Content;
 using PrimalEditor_Avalonia.Editors.Geometry;
+using PrimalEditor_Avalonia.Editors.Texture;
+using PrimalEditor_Avalonia.Import;
 using PrimalEditor_Avalonia.GameProject;
 using PrimalEditor_Avalonia.Native;
 using PrimalEditor_Avalonia.Native.Importers;
@@ -26,11 +28,12 @@ namespace PrimalEditor_Avalonia.Cli;
 /// MeshImporterPlugin 全链（cook → 纹理 TEXR → 默认材质 → AssetRegistry），
 /// 全程复用编辑器导入路径，不造第二事实源。
 ///
-/// 四个 verb：
-///  - aiasset.import   本地 GLB/FBX/OBJ 直导（Scaniverse 采集件 / rigged GLB 入口）
-///  - aiasset.generate 提交 Meshy 生成任务（文生 / 单图 / 多视图 1-4 图 → 3D）
-///  - aiasset.rig      对生成任务或本地 GLB 追加 auto-rig（人形骨架 + 蒙皮 + 基础动画）
-///  - aiasset.fetch    附着已在网页端生成的远端任务，拉回本地导入
+/// 五个 verb：
+///  - aiasset.import        本地 GLB/FBX/OBJ 直导（Scaniverse 采集件 / rigged GLB 入口）
+///  - aiasset.generate      提交 Meshy 生成任务（文生 / 单图 / 多视图 1-4 图 → 3D）
+///  - aiasset.rig           对生成任务或本地 GLB 追加 auto-rig（人形骨架 + 蒙皮 + 基础动画）
+///  - aiasset.fetch         附着已在网页端生成的远端任务，拉回本地导入
+///  - aiasset.cook-texture  源贴图 → 引擎 .texture（PBR 贴图进材质链的手动入口）
 ///
 /// 长任务模式与 scene.bake_lightmaps 相同：命令立即返回 taskId，HTTP
 /// 轮询/下载/导入在后台线程跑（避开 CLI 客户端 30s 读超时），进度经
@@ -341,6 +344,57 @@ public class AiAssetCommands
             remote_task,
             fetchKind = kind,
             note = "后台轮询+下载+导入中；task.status 查进度",
+        };
+    }
+
+    [CliCommand("aiasset.cook-texture",
+        Description = "把源贴图（png/jpg）cook 成引擎原生 .texture（TEXR）落盘并注册——AI 资产" +
+                      "PBR 贴图（normal/ORM 等）进材质链的手动入口。三种预设：srgb=true = albedo " +
+                      "预设（sRGB BC7）；normal=true = 法线预设（linear，BC5 自动探测）；两者都 " +
+                      "false = 数据贴图预设（linear BC7，ORM/粗糙度/金属度用）。path=源贴图，" +
+                      "out=输出 .texture 路径（项目根相对或绝对）。前置：引擎已加载。失败语义：" +
+                      "文件不存在 NOT_FOUND；引擎未加载 NOT_READY；cook 失败 ENGINE_ERROR" +
+                      "（status/nativeError 给出）。",
+        Example = """{"path":"/tmp/pbr/robot_v1_orm.png","out":"Content/AiAssets/robot_v1/robot_v1_textures/robot_v1_orm.texture","srgb":false}""")]
+    public object CookTextureFile(string path, string @out, bool srgb = false,
+        bool normal = false, bool prefer_bc7 = true)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            throw CliError.NotFound($"源贴图不存在: {path}", "检查 path（png/jpg）");
+        if (string.IsNullOrWhiteSpace(@out))
+            throw CliError.InvalidParams("out 不能为空", "输出 .texture 路径（建议与网格同级 <stem>_textures/ 下）");
+        RequireProject();
+        if (!NativeEngineBridge.IsLoaded)
+            throw CliError.NotReady("引擎未加载", "本命令需要引擎在线（编辑器正常启动即满足）");
+
+        // 预设与 MeshImporterPlugin 的三套 TextureImportSettings 一致：
+        // albedo=sRGB BC7 / normal=BC5 自动 / 数据贴图=linear BC7。
+        var settings = normal
+            ? new TextureImportSettings { IsSRGB = false, IsNormalMap = true, PreferBC7 = false }
+            : new TextureImportSettings
+            {
+                OutputFormat = prefer_bc7 ? TextureFormat.BC7_UNORM : TextureFormat.R8G8B8A8_UNORM,
+                IsSRGB = srgb,
+                IsNormalMap = false,
+                PreferBC7 = prefer_bc7,
+            };
+        var (payload, status, nativeError) = NativeEngineBridge.CookTexture(path, settings);
+        if (payload == null)
+            throw new CliError(CliErrorCodes.EngineError,
+                $"CookTexture 失败 (status={status}, nativeError={nativeError})",
+                "确认源文件是有效图片、输出目录可写；参数组合见 description");
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(@out))!);
+        TextureTexrWriter.Write(@out, payload);
+        AssetRegistry.Register(@out);
+        return new
+        {
+            path,
+            @out,
+            bytes = payload.Slices.Length,
+            size = $"{payload.Width}x{payload.Height}",
+            preset = normal ? "normal(BC5)" : srgb ? "albedo(sRGB BC7)" : "data(linear BC7)",
+            note = "已落盘并注册；材质图 asset_path 指向本路径即可绑定",
         };
     }
 
