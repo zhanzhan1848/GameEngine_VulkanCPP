@@ -188,7 +188,7 @@ void MetalStagingAllocator::FlushBlocking() {
     }
 
     FramePool& pool = pools_[currentFrame_];
-    if (pool.pending.empty()) return;
+    if (pool.pending.empty() && pool.offset == 0) return;
 
     MTL::CommandBuffer* cmd = transferQueue_->commandBuffer();
     if (!cmd) {
@@ -196,9 +196,12 @@ void MetalStagingAllocator::FlushBlocking() {
         return;
     }
 
-    EncodePendingBlits(cmd);
+    if (!pool.pending.empty()) {
+        EncodePendingBlits(cmd);
+    }
     cmd->commit();
     cmd->waitUntilCompleted();
+    pool.offset = 0;
 }
 
 } // namespace primal::graphics::rhi

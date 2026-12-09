@@ -6550,6 +6550,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         uiIn.current_buffer_index = cbIdx;
         uiIn.render_width = target_width_ > 0 ? target_width_ : render_width_;
         uiIn.render_height = target_height_ > 0 ? target_height_ : render_height_;
+        uiIn.output_format = current_output_format_;
         ui_overlay_module_->SetViewport(uiIn.render_width, uiIn.render_height);
         ui_overlay_module_->AddPass(graph, uiIn);
     }
@@ -9603,6 +9604,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             uiIn.current_buffer_index = cbIdx;
             uiIn.render_width = target_width_ > 0 ? target_width_ : render_width_;
             uiIn.render_height = target_height_ > 0 ? target_height_ : render_height_;
+            uiIn.output_format = targetDesc.format;
             ui_overlay_module_->SetViewport(uiIn.render_width, uiIn.render_height);
             ui_overlay_module_->AddPass(graph, uiIn);
         }

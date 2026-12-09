@@ -28,7 +28,7 @@ vertex VSOut ui_overlay_vs(uint vid [[vertex_id]]) {
 }
 fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
                               texture2d<float> src [[texture(0)]],
-                              sampler smp [[sampler(0)]]) {
+                              sampler smp [[sampler(1)]]) {
     return src.sample(smp, in.uv);
 }
 )MSL";
@@ -171,7 +171,7 @@ fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
             cpu_dirty_ = false;
             return;
         }
-        ui::RasterizeUiDrawList(*draw_list_, cpu_image_, 0x00000000u);
+        ui::RasterizeUiDrawList(*draw_list_, cpu_image_, 0x00000000u, atlas_);
         cpu_dirty_ = true;
     }
 
