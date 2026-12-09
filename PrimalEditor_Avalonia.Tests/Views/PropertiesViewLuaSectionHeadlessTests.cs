@@ -17,6 +17,7 @@ namespace PrimalEditor_Avalonia.Tests.Views;
 /// 选中带 LuaScriptComponent 的实体时真正物化（应用按钮/参数行/添加行），
 /// 无组件时不渲染。绑定语义（行集↔组件）由 VM 测试覆盖，这里只验视图层。
 /// </summary>
+[Collection("ThemeHeadlessSerial")]
 public sealed class PropertiesViewLuaSectionHeadlessTests
 {
     [Fact]

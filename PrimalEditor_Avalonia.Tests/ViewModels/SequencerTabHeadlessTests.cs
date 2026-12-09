@@ -56,6 +56,7 @@ internal sealed class DockHeadlessTestApp : Application
 /// DockControl 的内容区必须真正物化出 SequencerPanel（曾因 VisibleDockables
 /// 用普通 List + 绕过 Owner 语义导致标签/内容都不出现）。
 /// </summary>
+[Collection("ThemeHeadlessSerial")]
 public sealed class SequencerTabHeadlessTests
 {
     [Fact]
