@@ -852,6 +852,11 @@ EDITOR_INTERFACE u32 CookCharacter(const char* input, const char* output_prefix)
 			u32 name_table_size{ 0 };
 			memcpy(&name_table_size, skel + pos, 4); pos += 4;
 			pos += name_table_size;
+			// 跳过关节记录段（每条：name_off|parent|trans3|rot4|scale3|ibm16
+			// = 4+4+12+16+12+64 = 112B）——此前漏跳，skinVertices 从关节记录
+			// 中间读出恒为垃圾/0（2026-12-09 修复；bar 夹具未暴露因 e2e 断言
+			// 不走报告该字段）。
+			pos += joint_count * 112u;
 			if (result.skeleton_blob_size > pos + 8)
 			{
 				pos += 4;	// skin_count（=1）

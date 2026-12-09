@@ -34,13 +34,16 @@ public sealed class ModelSubmeshEntry
 /// <summary>
 /// Material record extracted from the cooked .mesh's material header.
 /// Texture fields are references as recorded at import time (bare
-/// filenames or source-relative paths), not project paths.
+/// filenames or source-relative paths), not project paths. Orm maps the
+/// glTF metallicRoughnessTexture (G=roughness, B=metallic) into the
+/// engine's ORM slot; empty for legacy / orm-less materials.
 /// </summary>
 public sealed class ModelMaterialEntry
 {
     public string Name { get; set; } = string.Empty;
     public string Diffuse { get; set; } = string.Empty;
     public string Normal { get; set; } = string.Empty;
+    public string Orm { get; set; } = string.Empty;
 }
 
 /// <summary>

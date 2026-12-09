@@ -52,6 +52,7 @@ public static class CliHost
             Registry.Register(new UiCommands());
             Registry.Register(new PrimalScanCommands());
             Registry.Register(new PrintCommands());
+            Registry.Register(new AiAssetCommands());
 
             var server = new CliServer(Registry, MarshalToUiThread, log: message => Logger.Debug(message));
             server.Start(CliServer.DefaultSocketPath());

@@ -210,7 +210,9 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
     // the engine's native .texture (TEXR) format under "<stem>_textures/".
     // Returns a map from the raw reference string to the cooked file path
     // (first role wins when a file is referenced by multiple slots).
-    private static IReadOnlyDictionary<string, string> CookReferencedTextures(
+    // internal：AiAssetCommands 的骨骼导入路径（AssetImporter.ImportAsync 的
+    // CookCharacter 分支）复用它补齐纹理 cook + 默认材质，不复制实现。
+    internal static IReadOnlyDictionary<string, string> CookReferencedTextures(
         string sourcePath, string destinationDir, string sourceStem, string sidecarPath)
     {
         var cookedByRef = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -235,7 +237,9 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
         AstcencLocator.EnsureExported();
 
         // Albedo keeps the sRGB BC7 defaults; normals are linear BC5 like
-        // the texture importer's normal-map preset.
+        // the texture importer's normal-map preset; ORM (occlusion-free
+        // metallicRoughness, G=roughness/B=metallic) is linear BC7 — an
+        // explicit OutputFormat skips the native normal-map BC5 autodetect.
         var albedoSettings = new TextureImportSettings();
         var normalSettings = new TextureImportSettings
         {
@@ -244,12 +248,20 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
             IsNormalMap = true,
             PreferBC7 = false,
         };
+        var ormSettings = new TextureImportSettings
+        {
+            OutputFormat = TextureFormat.BC7_UNORM,
+            IsSRGB = false,
+            IsNormalMap = false,
+            PreferBC7 = true,
+        };
 
-        var pending = new List<(string Reference, bool IsNormal)>();
+        var pending = new List<(string Reference, TextureImportSettings Settings)>();
         foreach (var mat in sidecar.Materials)
         {
-            if (TextureRefUsable(mat.Diffuse)) pending.Add((NormalizeRef(mat.Diffuse), false));
-            if (TextureRefUsable(mat.Normal)) pending.Add((NormalizeRef(mat.Normal), true));
+            if (TextureRefUsable(mat.Diffuse)) pending.Add((NormalizeRef(mat.Diffuse), albedoSettings));
+            if (TextureRefUsable(mat.Normal)) pending.Add((NormalizeRef(mat.Normal), normalSettings));
+            if (TextureRefUsable(mat.Orm)) pending.Add((NormalizeRef(mat.Orm), ormSettings));
         }
         if (pending.Count == 0)
         {
@@ -259,7 +271,7 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
 
         var textureRoot = Path.Combine(destinationDir, TextureSubdir(sourceStem));
         int cooked = 0, missing = 0, failed = 0;
-        foreach (var (reference, isNormal) in pending)
+        foreach (var (reference, settings) in pending)
         {
             if (cookedByRef.ContainsKey(reference)) continue; // dedupe; first role wins
 
@@ -274,7 +286,6 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
             var destPath = CookedTexturePath(textureRoot, reference);
             if (!File.Exists(destPath))
             {
-                var settings = isNormal ? normalSettings : albedoSettings;
                 var (payload, status, nativeError) = NativeEngineBridge.CookTexture(sourceFile, settings);
                 if (payload == null)
                 {
@@ -327,9 +338,10 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
             return;
         }
 
-        string? albedo = null, normal = null;
+        string? albedo = null, normal = null, orm = null;
         if (!string.IsNullOrWhiteSpace(primary.Diffuse)) cookedTextures.TryGetValue(NormalizeRef(primary.Diffuse), out albedo);
         if (!string.IsNullOrWhiteSpace(primary.Normal)) cookedTextures.TryGetValue(NormalizeRef(primary.Normal), out normal);
+        if (!string.IsNullOrWhiteSpace(primary.Orm)) cookedTextures.TryGetValue(NormalizeRef(primary.Orm), out orm);
         if (albedo == null)
         {
             Logger.Warning($"Mesh import: diffuse texture '{primary.Diffuse}' was not cooked for '{sourceStem}'; skipping default material.");
@@ -352,6 +364,9 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
             session.SetNodePosition(output, 360f, 0f);
             ConnectTextureNode(session, output, outputPin: 4, albedo, y: -96f);
             if (normal != null) ConnectTextureNode(session, output, outputPin: 5, normal, y: 96f);
+            // pin6 = ORM (MaterialWorldTextureResolver slot 2 → world renderer
+            // texture[2] → shader .r/.g/.b roughness/metallic response).
+            if (orm != null) ConnectTextureNode(session, output, outputPin: 6, orm, y: 288f);
             session.Execute();
             var json = output != 0 ? session.SerializeJson() : null;
             if (json == null)
@@ -362,7 +377,8 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
             var graphPath = Path.ChangeExtension(materialPath, ".material.graph.json");
             File.WriteAllText(graphPath, json);
             AssetRegistry.Register(graphPath);
-            Logger.Info($"Mesh import: default material '{Path.GetFileName(materialPath)}' created with textured graph (albedo{(normal != null ? " + normal" : "")}).");
+            var slotSummary = "albedo" + (normal != null ? " + normal" : "") + (orm != null ? " + orm" : "");
+            Logger.Info($"Mesh import: default material '{Path.GetFileName(materialPath)}' created with textured graph ({slotSummary}).");
         }
         catch (Exception ex)
         {
@@ -384,6 +400,7 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
             var slots = MaterialWorldTextureResolver.Resolve(materialPath);
             var albedo = slots.Length > 0 && !string.IsNullOrWhiteSpace(slots[0]) ? slots[0] : null;
             var normal = slots.Length > 1 && !string.IsNullOrWhiteSpace(slots[1]) ? slots[1] : null;
+            var orm = slots.Length > 2 && !string.IsNullOrWhiteSpace(slots[2]) ? slots[2] : null;
             if (albedo == null)
             {
                 Logger.Debug($"Mesh import: existing material '{Path.GetFileName(materialPath)}' has no textures — graph not recovered.");
@@ -394,6 +411,7 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
             session.SetNodePosition(output, 360f, 0f);
             ConnectTextureNode(session, output, outputPin: 4, albedo, y: -96f);
             if (normal != null) ConnectTextureNode(session, output, outputPin: 5, normal, y: 96f);
+            if (orm != null) ConnectTextureNode(session, output, outputPin: 6, orm, y: 288f);
             session.Execute();
             var json = session.SerializeJson();
             if (json == null)

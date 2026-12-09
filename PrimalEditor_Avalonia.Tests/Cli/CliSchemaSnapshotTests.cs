@@ -34,6 +34,7 @@ public sealed class CliSchemaSnapshotTests
         registry.Register(new UiCommands());
         registry.Register(new PrimalScanCommands());
         registry.Register(new PrintCommands());
+        registry.Register(new AiAssetCommands());
         registry.Register(new LightmapCommands());
         registry.Register(new GameplayCommands());
         registry.Register(new GameplayEvolutionCommands());

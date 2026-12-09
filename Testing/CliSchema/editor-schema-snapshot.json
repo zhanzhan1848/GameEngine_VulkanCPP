@@ -1,7 +1,168 @@
 {
-  "$version": "a1a433387f476c7f",
+  "$version": "cfeecc649153df5d",
   "protocol": "primal.cli.v1",
   "commands": [
+    {
+      "verb": "aiasset.fetch",
+      "channel": "editor",
+      "description": "附着已在 Meshy 网页端生成的远端任务：轮询至完成后下载 GLB 并走 aiasset.import 的导入链。kind=text|image|multi|rig 指明任务族（默认 text；multi/rig 分别对应多视图生成与 rigging 任务，其轮询端点与结果字段不同）。timeout_seconds 总超时（默认 900s；注意 Meshy 的 model_urls 约 1 小时过期，尽快拉回）。后台长任务，返回 taskId。前置：MESHY_API_KEY + 已打开项目。失败语义同 aiasset.generate。",
+      "example": "{\"provider\":\"meshy\",\"remote_task\":\"cb1f1c22-...\",\"kind\":\"multi\"}",
+      "params": [
+        {
+          "name": "remote_task",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "provider",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "kind",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "timeout_seconds",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "aiasset.generate",
+      "channel": "editor",
+      "description": "提交 Meshy 3D 生成任务（三选一：prompt=文生；image=单图 URL；image_paths=本地多视图 1-4 张 jpg/png/webp，每张 ≤20MB，第一张为正视图，经 base64 data URI 上传）。多视图/图生对 Meshy v2 端点（multi-image-to-3d/image-to-3d），pbr=true → texture_model=meshy-7 + enable_pbr（金属/粗糙度/法线贴图，引擎 ORM 链消费），pbr=false → meshy-n1（仅 base color）。ai_model 缺省 latest（=meshy-7.5）；geometry_resolution 仅多视图端点收（standard/2k/4k，默认 2k，4k 需 meshy-7.5/latest）；texture_resolution 2k/4k/8k（默认 2k）。art_style 仅文生模式透传（缺省不发）。完成后下载 GLB 并自动走 aiasset.import 的导入链（骨骼化 GLB 自动产 .skel/.anims）。timeout_seconds 总超时（默认 900s，生成通常 1-5 分钟，多视图/PBR 偏上限）。后台长任务，返回 taskId + remoteTask（Meshy 任务 id，可先用网页端看预览）。前置：MESHY_API_KEY 环境变量 + 已打开项目。失败语义：任务 failed（key 缺失为命令级 NOT_READY；远端 FAILED/超时/下载失败/导入失败在 task.status 的 error 中给出）。",
+      "example": "{\"provider\":\"meshy\",\"image_paths\":[\"/tmp/views/front.png\",\"/tmp/views/side.png\",\"/tmp/views/back.png\"],\"pbr\":true}",
+      "params": [
+        {
+          "name": "provider",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "prompt",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "image",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "image_paths",
+          "type": "array<string>",
+          "required": false
+        },
+        {
+          "name": "ai_model",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "art_style",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "geometry_resolution",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "texture_resolution",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "pbr",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "timeout_seconds",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "aiasset.import",
+      "channel": "editor",
+      "description": "把本地模型文件（.glb/.gltf/.fbx/.obj——Scaniverse/Polycam 采集重建件、Meshy 等生成式工具导出件）按 AI 资产预设导入当前项目。导入策略：先 CookCharacter 骨骼化（glb/gltf/fbx；成功产出 .mesh/.skel/.anims/.skel.report.json 五件套 + 纹理 TEXR + 默认材质图 pin4/5/6），失败回退静态 cook 全链。产物落 Content/AiAssets/&lt;name&gt;/。后台长任务，返回 taskId，task.status 查进度，task.list 的 artifacts 看产物清单。前置：已打开项目、引擎已加载。失败语义：任务 failed，task.status 的 error 给出原因（文件不存在/引擎未加载/cook 失败/60s 导入超时）。",
+      "example": "{\"path\":\"/tmp/robot_rigged.glb\",\"name\":\"robot_v1\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "aiasset.rig",
+      "channel": "editor",
+      "description": "对 Meshy 生成任务或本地 GLB 追加 auto-rig（人形/四足骨架 + 蒙皮权重 + 基础 walk/run 动画）。二选一：remote_task=aiasset.generate 返回的 remoteTask（input_task_id 直引用，免下载上传）；path=本地 GLB（≤100MB，base64 data URI 上传，角色须朝 +Z）。animation_type biped|quadruped（默认 biped）；skeleton_template 默认 meshyrig，可选 mixamo/ue5_mannequin/unity_humanoid/blender_rigify_basic_human 等（biped 限定）；height_meters 目标身高（米，默认 1.8）；include_fingers 默认 false（测试模型无需手指骨）。完成后下载 rigged GLB 走 aiasset.import 导入链（产出 .skel/.anims）；animations=true 时同时下载 Meshy 附赠的 walk/run 动画 GLB 落 task artifacts（anim-walk/anim-run，仅存档不导入——供 S2/S3 序列重定向取用）。上限 38 万三角面（超出先 remesh）。timeout_seconds 总超时（默认 1200s，rig+动画通常 1-3 分钟）。前置：MESHY_API_KEY + 已打开项目。失败语义同 aiasset.generate。",
+      "example": "{\"provider\":\"meshy\",\"remote_task\":\"cb1f1c22-...\",\"skeleton_template\":\"meshyrig\",\"height_meters\":1.8}",
+      "params": [
+        {
+          "name": "provider",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "remote_task",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "animation_type",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "skeleton_template",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "height_meters",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "include_fingers",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "animations",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "timeout_seconds",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
     {
       "verb": "devicedata.latest",
       "channel": "editor",
