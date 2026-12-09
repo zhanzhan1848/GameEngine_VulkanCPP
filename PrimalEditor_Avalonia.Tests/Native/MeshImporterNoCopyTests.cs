@@ -64,4 +64,28 @@ public sealed class MeshImporterNoCopyTests
         Assert.False(File.Exists(Path.Combine(assetDir, "monster.mesh")));
         Assert.False(File.Exists(Path.Combine(assetDir, "monster.model.json")));
     }
+
+    [Fact]
+    public void CookedTexturePath_NormalizesRelativeAndAbsoluteReferences()
+    {
+        var textureRoot = Path.Combine("/proj", "Content", "robot_textures");
+        var sourceDir = Path.Combine("/proj", "Content", "robot");
+
+        // Relative reference: preserves subfolder flattening.
+        Assert.Equal(
+            Path.Combine(textureRoot, "Textures_colormap.texture"),
+            MeshImporterPlugin.CookedTexturePath(textureRoot, sourceDir, "Textures/colormap.png"));
+
+        // Absolute reference inside sourceDir: relativized instead of flattening full filesystem path.
+        var insideAbs = Path.Combine(sourceDir, "robot_extracted", "embedded_0.png");
+        Assert.Equal(
+            Path.Combine(textureRoot, "robot_extracted_embedded_0.texture"),
+            MeshImporterPlugin.CookedTexturePath(textureRoot, sourceDir, insideAbs));
+
+        // Absolute reference outside sourceDir (e.g. temp-dir extraction): reduced to bare filename.
+        var outsideAbs = Path.Combine("/tmp", "primal_gltf_extract", "embedded_0.png");
+        Assert.Equal(
+            Path.Combine(textureRoot, "embedded_0.texture"),
+            MeshImporterPlugin.CookedTexturePath(textureRoot, sourceDir, outsideAbs));
+    }
 }

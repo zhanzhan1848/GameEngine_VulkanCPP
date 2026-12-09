@@ -285,8 +285,8 @@ int main()
 		const std::string sidecar_text{ read_text(sidecar) };
 		CHECK(sidecar_text.find("\"name\": \"GenMaterial\"") != std::string::npos,
 			"sidecar carries the glTF material name");
-		CHECK(sidecar_text.find("test_glb_extracted/embedded_0.png") != std::string::npos,
-			"sidecar diffuse references the extracted embedded image");
+		CHECK(sidecar_text.find("\"diffuse\": \"test_glb_extracted/embedded_0.png\"") != std::string::npos,
+			"sidecar diffuse references the extracted embedded image via relative path");
 
 		const fs::path extracted{ root / "test_glb_extracted" / "embedded_0.png" };
 		CHECK(fs::exists(extracted), "embedded image extracted beside the source");

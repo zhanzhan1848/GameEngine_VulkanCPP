@@ -353,6 +353,7 @@ namespace primal::tools
 
 		std::string extract_dir;                // where embedded images land
 		bool extract_dir_ready{ false };
+		bool extract_dir_is_fallback{ false };
 		std::map<u32, std::string> image_refs;  // image index → sidecar reference
 
 		// --- JSON helpers -------------------------------------------------------
@@ -721,6 +722,7 @@ namespace primal::tools
 				if ((dir_exists(preferred) || make_dir(preferred)) && write_probe(preferred))
 				{
 					extract_dir = preferred;
+					extract_dir_is_fallback = false;
 				}
 				else
 				{
@@ -729,6 +731,7 @@ namespace primal::tools
 					if (extract_dir.back() != '/') extract_dir.push_back('/');
 					extract_dir.append("primal_gltf_extract");
 					make_dir(extract_dir);
+					extract_dir_is_fallback = true;
 				}
 				extract_dir_ready = true;
 			}
@@ -741,7 +744,7 @@ namespace primal::tools
 			std::string ref;
 			if (write_file_bytes(full, data, size))
 			{
-				if (looks_absolute(extract_dir))
+				if (extract_dir_is_fallback)
 				{
 					ref = full;
 				}
@@ -840,11 +843,16 @@ namespace primal::tools
 				}
 
 				// diffuse ← pbrMetallicRoughness.baseColorTexture
+				// orm     ← pbrMetallicRoughness.metallicRoughnessTexture (G=roughness, B=metallic)
 				if (const pfx::json::value* pbr{ obj_at(*gm, "pbrMetallicRoughness") })
 				{
 					if (const pfx::json::value* bct{ obj_at(*pbr, "baseColorTexture") })
 					{
 						m.diffuse_texture = resolve_texture(get_u32(*bct, "index", u32_invalid_id));
+					}
+					if (const pfx::json::value* mrt{ obj_at(*pbr, "metallicRoughnessTexture") })
+					{
+						m.surface.orm_texture = resolve_texture(get_u32(*mrt, "index", u32_invalid_id));
 					}
 				}
 				// normal ← material.normalTexture (top level, not under pbr)

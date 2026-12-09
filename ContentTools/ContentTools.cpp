@@ -157,6 +157,10 @@ u32 write_model_sidecar(const u8* buffer, u32 buffer_size, const char* sidecar_p
         for (const char* p = mat_norm; *p; ++p) json.emplace_back(*p);
         append_json_escaped(json, mat.normal_texture);
 
+        const char* mat_orm = ", \"orm\": ";
+        for (const char* p = mat_orm; *p; ++p) json.emplace_back(*p);
+        append_json_escaped(json, mat.surface.orm_texture);
+
         json.emplace_back('}');
         if (i + 1 < materials.size())
         {

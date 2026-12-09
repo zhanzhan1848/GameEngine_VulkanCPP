@@ -284,7 +284,7 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
                 continue;
             }
 
-            var destPath = CookedTexturePath(textureRoot, reference);
+            var destPath = CookedTexturePath(textureRoot, sourceDir, reference);
             if (!File.Exists(destPath))
             {
                 var (payload, status, nativeError) = NativeEngineBridge.CookTexture(sourceFile, settings);
@@ -444,10 +444,29 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
     }
 
     // "<stem>_textures/Textures/colormap.png"-style reference → flattened
-    // cooked asset name ("Textures_colormap.texture").
-    private static string CookedTexturePath(string textureRoot, string reference)
+    // cooked asset name ("Textures_colormap.texture"). Absolute references
+    // (e.g. legacy sidecars or temp-dir fallback extraction) are relativized
+    // against sourceDir when inside it, or reduced to the bare filename when
+    // outside, so cooked names never flatten an entire filesystem path.
+    internal static string CookedTexturePath(string textureRoot, string sourceDir, string reference)
     {
-        var flattened = reference.Replace('\\', '/').Replace('/', '_');
+        var normalized = reference.Replace('\\', '/');
+        string rel;
+        if (Path.IsPathRooted(normalized))
+        {
+            var fullRef = Path.GetFullPath(normalized);
+            var fullSource = Path.GetFullPath(sourceDir);
+            var relative = Path.GetRelativePath(fullSource, fullRef);
+            rel = relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative)
+                ? Path.GetFileName(fullRef)
+                : relative;
+        }
+        else
+        {
+            rel = normalized;
+        }
+
+        var flattened = rel.Replace('\\', '/').TrimStart('/').Replace('/', '_');
         return Path.Combine(textureRoot,
             Path.GetFileNameWithoutExtension(flattened) + TextureImporterPlugin.EngineAssetExtension);
     }

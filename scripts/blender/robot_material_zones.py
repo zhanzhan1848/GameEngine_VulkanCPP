@@ -58,16 +58,44 @@ if not mesh_objs:
     print("[robot_material_zones] GLB 内没有网格对象")
     sys.exit(3)
 
-# 取源基色：优先贴图采样（Meshy 烘焙件），否则顶点色（占位夹具）。
-def find_basecolor_image(obj):
+# 取源 PBR 贴图：沿 Principled BSDF 输入回溯 Base Color / Normal / MR。
+def _trace_image(socket, visited=None):
+    if socket is None or not socket.is_linked:
+        return None
+    if visited is None:
+        visited = set()
+    for link in socket.links:
+        node = link.from_node
+        if node in visited:
+            continue
+        visited.add(node)
+        if node.type == "TEX_IMAGE" and node.image:
+            return node.image
+        for inp in node.inputs:
+            img = _trace_image(inp, visited)
+            if img is not None:
+                return img
+    return None
+
+
+def find_pbr_images(obj):
+    base_img = normal_img = mr_img = None
     for slot in obj.material_slots:
         mat = slot.material
         if not mat or not mat.use_nodes:
             continue
-        for node in mat.node_tree.nodes:
-            if node.type == "TEX_IMAGE" and node.image:
-                return node.image
-    return None
+        bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf is None:
+            continue
+        base_img = base_img or _trace_image(bsdf.inputs.get("Base Color"))
+        normal_img = normal_img or _trace_image(bsdf.inputs.get("Normal"))
+        mr_img = mr_img or _trace_image(bsdf.inputs.get("Roughness")) or _trace_image(bsdf.inputs.get("Metallic"))
+    return base_img, normal_img, mr_img
+
+
+def find_basecolor_image(obj):
+    base_img, _, _ = find_pbr_images(obj)
+    return base_img
 
 
 # 大贴图（4K=67M 分量）逐点访问 image.pixels 是 O(N) RNA 调用，几十万面
@@ -168,28 +196,47 @@ else:
 
 # ---------------- 材质槽与 PBR 参数 ----------------
 
-def make_material(name, base_rgb=None, base_image=None):
+def make_material(name, base_rgb=None, base_image=None, normal_image=None, mr_image=None):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
-    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    nt = mat.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
     if base_image is not None:
-        tex = mat.node_tree.nodes.new("ShaderNodeTexImage")
+        tex = nt.nodes.new("ShaderNodeTexImage")
         tex.image = base_image
-        mat.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
     elif base_rgb is not None:
         bsdf.inputs["Base Color"].default_value = (*base_rgb, 1.0)
+    if normal_image is not None:
+        ntex = nt.nodes.new("ShaderNodeTexImage")
+        ntex.image = normal_image
+        ntex.image.colorspace_settings.name = "Non-Color"
+        nmap = nt.nodes.new("ShaderNodeNormalMap")
+        nt.links.new(ntex.outputs["Color"], nmap.inputs["Color"])
+        nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+    if mr_image is not None:
+        mrtex = nt.nodes.new("ShaderNodeTexImage")
+        mrtex.image = mr_image
+        mrtex.image.colorspace_settings.name = "Non-Color"
+        sep = nt.nodes.new("ShaderNodeSeparateColor")
+        nt.links.new(mrtex.outputs["Color"], sep.inputs["Color"])
+        nt.links.new(sep.outputs["Green"], bsdf.inputs["Roughness"])
+        nt.links.new(sep.outputs["Blue"], bsdf.inputs["Metallic"])
     return mat, bsdf
 
 
 # 显式建四个槽（顺序与 material_index 映射一致）。
-source_image = None
+source_image = source_normal = source_mr = None
 for obj in mesh_objs:
-    source_image = find_basecolor_image(obj) or source_image
+    b, n, m = find_pbr_images(obj)
+    source_image = source_image or b
+    source_normal = source_normal or n
+    source_mr = source_mr or m
 
-mat_armor, bsdf_armor = make_material("robot_armor", (0.75, 0.77, 0.80), source_image)
-mat_mirror, bsdf_mirror = make_material("robot_mirror", (0.85, 0.86, 0.88), source_image)
+mat_armor, bsdf_armor = make_material("robot_armor", (0.75, 0.77, 0.80), source_image, source_normal, source_mr)
+mat_mirror, bsdf_mirror = make_material("robot_mirror", (0.85, 0.86, 0.88), source_image, source_normal, source_mr)
 mat_emissive, bsdf_emissive = make_material("robot_emissive", tuple(emissive_avg))
-mat_trim, bsdf_trim = make_material("robot_trim", (0.10, 0.11, 0.13))
+mat_trim, bsdf_trim = make_material("robot_trim", (0.10, 0.11, 0.13), None, source_normal, source_mr)
 
 bsdf_armor.inputs["Metallic"].default_value = cfg["armor_metallic"]
 bsdf_armor.inputs["Roughness"].default_value = cfg["armor_roughness"]
