@@ -70,18 +70,35 @@ def find_basecolor_image(obj):
     return None
 
 
+# 大贴图（4K=67M 分量）逐点访问 image.pixels 是 O(N) RNA 调用，几十万面
+# 逐面采样会慢到不可用——foreach_get 一次性进 numpy 后再索引。
+import numpy as _np
+
+_px_cache = {}
+
+
+def _image_buffer(image):
+    if image.name in _px_cache:
+        return _px_cache[image.name]
+    w, h = image.size
+    buf = _np.empty(w * h * image.channels, dtype=_np.float32)
+    image.pixels.foreach_get(buf)
+    _px_cache[image.name] = (w, h, image.channels, buf)
+    return _px_cache[image.name]
+
+
 def sample_image_rgb(image, u, v):
     """最近邻采样（UV 环绕），返回线性近似 RGB (0-1)。"""
-    w, h = image.size
+    w, h, ch, buf = _image_buffer(image)
     if w == 0 or h == 0:
         return None
     x = int((u % 1.0) * (w - 1))
     y = int((v % 1.0) * (h - 1))
     # glTF 上传时 Y 翻转；Blender image.pixels 按行主序自下而上。
-    idx = (y * w + x) * image.channels
-    rgba = image.pixels[idx: idx + 3]
+    idx = (y * w + x) * ch
+    rgb = buf[idx: idx + 3]
     # sRGB → 近似线性（贴图多为 sRGB 色彩空间）。
-    return tuple(((c / 1.0) ** 2.2) if c > 0.003 else 0.0 for c in rgba)
+    return tuple(((float(c)) ** 2.2) if c > 0.003 else 0.0 for c in rgb)
 
 
 def sample_vertex_rgb(obj, poly):
