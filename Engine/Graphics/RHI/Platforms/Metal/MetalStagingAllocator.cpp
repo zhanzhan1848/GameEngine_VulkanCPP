@@ -40,6 +40,11 @@ void MetalStagingAllocator::Initialize(MTL::Device* device,
 
     currentFrame_ = 0;
     initialized_ = true;
+    // 运行时可见性：池容量直接进日志（2026-12-09 排查 16MB→64MB 默认实参
+    // 未生效时加入——启动日志即可核验实际生效容量）。
+    PRIMAL_LOG_STREAM(Info, "RHI") << "[MetalStagingAllocator] initialized: "
+                                   << FRAME_COUNT << " pools x " << poolSize
+                                   << " bytes/frame" << std::endl;
 }
 
 void MetalStagingAllocator::Shutdown() {

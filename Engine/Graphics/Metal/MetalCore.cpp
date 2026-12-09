@@ -550,6 +550,13 @@ namespace primal::graphics::metal::core
 
     u32 blit_surface_and_present(surface_id id, u64 src_handle)
     {
+        // 每帧 present 路径的逐行 fprintf 刷屏（4 行/帧 × 60fps）默认静默；
+        // 排查呈现链时设 PRIMAL_PRESENT_DIAG=1 打开（2026-12-09）。
+        static const bool presentDiag =
+            [] {
+                const char* v = std::getenv("PRIMAL_PRESENT_DIAG");
+                return v && *v && v[0] != '0';
+            }();
         if (!id::is_valid(id)) return 0;
 
         MTK::View* view = static_cast<MTK::View*>(_surfaces[id].view());
@@ -621,14 +628,14 @@ namespace primal::graphics::metal::core
         if (!drawableTex) return 0;
         const NS::UInteger texWidth = drawableTex->width();
         const NS::UInteger texHeight = drawableTex->height();
-        std::fprintf(stderr, "[blit_surface_and_present] drawableTex=%p size=%zux%zu\n",
+        if (presentDiag) std::fprintf(stderr, "[blit_surface_and_present] drawableTex=%p size=%zux%zu\n",
             (void*)drawableTex, (size_t)texWidth, (size_t)texHeight);
         std::fflush(stderr);
         if (texWidth == 0 || texHeight == 0) return 0;
 
         MTL::CommandBuffer* cmd = blit_queue->commandBuffer();
         if (!cmd) return 0;
-        std::fprintf(stderr, "[blit_surface_and_present] cmd=%p srcTex=%p drawableTex=%p\n",
+        if (presentDiag) std::fprintf(stderr, "[blit_surface_and_present] cmd=%p srcTex=%p drawableTex=%p\n",
             (void*)cmd, (void*)srcTexture, (void*)drawableTex);
         std::fflush(stderr);
 
@@ -672,7 +679,7 @@ namespace primal::graphics::metal::core
         });
 
         cmd->commit();
-        std::fprintf(stderr, "[blit_surface_and_present] presentDrawable + commit done\n");
+        if (presentDiag) std::fprintf(stderr, "[blit_surface_and_present] presentDrawable + commit done\n");
         std::fflush(stderr);
 
         // MTKView in manual mode (paused=true, enableSetNeedsDisplay=true,
@@ -681,7 +688,7 @@ namespace primal::graphics::metal::core
         // subsequent BlitRenderTargetToSurface would re-blit into the same
         // (already-presented) drawable.
         view->draw();
-        std::fprintf(stderr, "[blit_surface_and_present] view->draw() done\n");
+        if (presentDiag) std::fprintf(stderr, "[blit_surface_and_present] view->draw() done\n");
         std::fflush(stderr);
 
         return 1;

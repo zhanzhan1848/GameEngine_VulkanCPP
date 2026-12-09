@@ -86,8 +86,11 @@ bool MetalDevice::initializeImpl() {
     initializeMemoryPool();
 
     // Initialize per-frame staging allocator (eliminates waitUntilCompleted from
-    // Private-storage upload slow paths)
-    stagingAllocator_.Initialize(mtlDevice_, transferQueue_);
+    // Private-storage upload slow paths). 池容量显式写死（2026-12-09：默认实参
+    // 版 16→64MB 后运行时仍见 16MB——默认实参链路存疑，改为调用点显式值 +
+    // Initialize 内打印实际容量以便核验）。
+    stagingAllocator_.Initialize(mtlDevice_, transferQueue_,
+                                 64ULL * 1024ULL * 1024ULL);
 
     // Detect MTL4 / neural-rendering availability (placeholder — no resources allocated)
     neuralWrapper_.Initialize(mtlDevice_);

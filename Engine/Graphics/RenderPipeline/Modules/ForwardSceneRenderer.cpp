@@ -3504,9 +3504,17 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
             // at -lightDir*200). Pad 1m both sides.
             c0Near = std::max(0.5f, 200.0f + bmin.z - 1.0f);
             c0Far  = 200.0f + bmax.z + 1.0f;
-            PRIMAL_LOG_STREAM(Info, "Render") << "[ShadowFit] extent=" << c0Extent
-                      << " near=" << c0Near << " far=" << c0Far
-                      << " (proxies=" << validProxies << ")" << std::endl;
+            // 每帧 ShadowFit 刷屏默认静默；排查阴影拟合时设
+            // PRIMAL_SHADOWFIT_LOG=1 打开（2026-12-09）。
+            static const bool shadowFitLog =
+                [] {
+                    const char* v = std::getenv("PRIMAL_SHADOWFIT_LOG");
+                    return v && *v && v[0] != '0';
+                }();
+            if (shadowFitLog)
+                PRIMAL_LOG_STREAM(Info, "Render") << "[ShadowFit] extent=" << c0Extent
+                          << " near=" << c0Near << " far=" << c0Far
+                          << " (proxies=" << validProxies << ")" << std::endl;
         }
     }
 #if defined(__APPLE__)

@@ -35,7 +35,10 @@ namespace primal::graphics::rhi {
 class MetalStagingAllocator {
 public:
     static constexpr u32 FRAME_COUNT = MAX_FRAMES_IN_FLIGHT + 1; // 4
-    static constexpr u64 DEFAULT_POOL_SIZE = 16ULL * 1024ULL * 1024ULL; // 16MB per frame
+    // 64MB per frame——AI 生成大模型（20 万面蒙皮件）单块顶点上传可达 19.2MB+，
+    // 16MB 池直接爆（RegisterMeshResource: CreateFromAsset failed → 实体无几何）。
+    // 2026-12-09 16→64MB；代价 ~192MB 常驻共享内存（4 frame pool）。
+    static constexpr u64 DEFAULT_POOL_SIZE = 64ULL * 1024ULL * 1024ULL;
 
     struct Allocation {
         void*        cpuPtr        = nullptr;  // CPU-writable mapped pointer

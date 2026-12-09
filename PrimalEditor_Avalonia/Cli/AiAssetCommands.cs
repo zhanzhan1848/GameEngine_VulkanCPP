@@ -435,15 +435,19 @@ public class AiAssetCommands
 
             if (File.Exists(sidecarPath))
             {
+                // 材质/纹理的 stem 必须与 .mesh/.skel 同名（=被 cook 的源文件名
+                // 而非导入名）——放置路径按网格 stem 找同级 <stem>.material.json
+                // 自动挂材质，错位即白模（2026-12-09 修复）。
+                var cookedStem = Path.GetFileNameWithoutExtension(copiedSource);
                 TaskRegistry.ReportProgress(task, 0.97, "import: textures + default material");
                 var settings = new GeometryImportSettings { EnableRepair = true };
                 var cooked = MeshImporterPlugin.CookReferencedTextures(
-                    copiedSource, destDir, stem, sidecarPath);
-                MeshImporterPlugin.CreateDefaultMaterial(destDir, stem, sidecarPath, cooked);
+                    copiedSource, destDir, cookedStem, sidecarPath);
+                MeshImporterPlugin.CreateDefaultMaterial(destDir, cookedStem, sidecarPath, cooked);
                 AssetImportSettingsStore.Save<GeometryImportSettings>(sidecarPath, settings);
                 AssetRegistry.Register(sidecarPath);
                 TaskRegistry.AddArtifact(task, sidecarPath, "sidecar");
-                var materialPath = MeshImporterPlugin.DefaultMaterialPath(destDir, stem);
+                var materialPath = MeshImporterPlugin.DefaultMaterialPath(destDir, cookedStem);
                 if (File.Exists(materialPath)) TaskRegistry.AddArtifact(task, materialPath, "material");
             }
 

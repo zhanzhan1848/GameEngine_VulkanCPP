@@ -752,7 +752,16 @@ public sealed class SceneRuntimeSynchronizer
             if (string.IsNullOrWhiteSpace(path)) continue;
             if (!_worldTextureIds.TryGetValue(path, out var id))
             {
-                id = _bridge.ImportCookedTexture(path);
+                // 材质图 asset_path 为项目根相对路径；引擎侧
+                // PipelineImportCookedTexture 用 ifstream 按进程 cwd 解析——
+                // .app 启动的编辑器 cwd 钉在 .app/Contents/MacOS/ 内，相对路径
+                // 必打不开（2026-12-09 机器人白模根因）→ 先按项目根解析为
+                // 绝对路径再导入。
+                var importPath = path;
+                if (!System.IO.Path.IsPathRooted(importPath))
+                    importPath = AssetRegistry.ResolveAssetPath(
+                        new ProjectRelativePath(importPath)) ?? importPath;
+                id = _bridge.ImportCookedTexture(importPath);
                 if (id != NativeEngineBridge.InvalidContentId)
                 {
                     _worldTextureIds[path] = id;
