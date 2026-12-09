@@ -50,25 +50,33 @@ verify() {
 generate() {
   [ -n "${MESHY_API_KEY:-}" ] || { echo "需要 MESHY_API_KEY（Meshy API 需 Pro 计划）"; exit 2; }
   [ $# -ge 1 ] || { echo "用法: generate <正面图> [侧图] [背图]（jpg/png/webp，A-pose）"; exit 2; }
-  ./scripts/primal.sh aiasset.generate --provider meshy --image_paths "$@" --pbr true
+  # CLI 参数为 JSON 形态（primal.sh <verb> '{"key":value}'）；python 构造避免
+  # 路径转义/空格问题。
+  local payload
+  payload=$(python3 -c 'import json,sys; print(json.dumps({"provider":"meshy","image_paths":sys.argv[1:],"pbr":True}))' "$@")
+  ./scripts/primal.sh aiasset.generate "$payload"
   echo "生成任务已提交（后台）；task.status 查进度。完成后 rig <remoteTask>。"
 }
 
 rig() {
   [ -n "${MESHY_API_KEY:-}" ] || { echo "需要 MESHY_API_KEY"; exit 2; }
   local target="${1:?用法: rig <remoteTask-id | 本地.glb>}"
+  local payload
   if [[ "$target" == *.glb ]]; then
-    ./scripts/primal.sh aiasset.rig --provider meshy --path "$target" --animation_type biped --animations true
+    payload=$(python3 -c 'import json,sys; print(json.dumps({"provider":"meshy","path":sys.argv[1],"animation_type":"biped","animations":True}))' "$target")
   else
-    ./scripts/primal.sh aiasset.rig --provider meshy --remote_task "$target" --animation_type biped --animations true
+    payload=$(python3 -c 'import json,sys; print(json.dumps({"provider":"meshy","remote_task":sys.argv[1],"animation_type":"biped","animations":True}))' "$target")
   fi
+  ./scripts/primal.sh aiasset.rig "$payload"
   echo "rig 任务已提交（后台）；task.status 查进度，artifacts 看 .skel/.anims 与 walk/run GLB。"
 }
 
 import() {
   local in="${1:?用法: import <in.glb> [name]}"
   local name="${2:-$(basename "${in%.*}")}"
-  ./scripts/primal.sh aiasset.import --path "$in" --name "$name"
+  local payload
+  payload=$(python3 -c 'import json,sys; print(json.dumps({"path":sys.argv[1],"name":sys.argv[2]}))' "$in" "$name")
+  ./scripts/primal.sh aiasset.import "$payload"
   echo "导入任务已提交（后台）；task.status 查进度，asset.list 查注册结果。"
 }
 
@@ -96,10 +104,10 @@ case "${1:-all}" in
       echo "  scripts/robot_asset_pipeline.sh verify <zoned.glb>"
       echo "  scripts/robot_asset_pipeline.sh import <zoned.glb> robot_v1"
     fi
-    echo "编辑器闭环（GUI 会话内，编辑器已开项目时）："
-    echo "  PRIMAL_OPEN_PROJECT=\$PWD/projects_test/TestProject_01/TestProject_01.primal \\"
+    echo "编辑器闭环（GUI 会话内；项目路径按实际存在的项目调整）："
+    echo "  PRIMAL_OPEN_PROJECT=\$PWD/projects_test/TestProject_01_moved/TestProject_01.primal \\"
     echo "    Darwin/PrimalEditor_Avalonia/DebugEditor/PrimalEditor_Avalonia &"
-    echo "  ./scripts/primal.sh aiasset.import --path $OUT/robot_placeholder_zoned.glb --name robot_v1"
+    echo "  ./scripts/primal.sh aiasset.import '{\"path\":\"$OUT/robot_placeholder_zoned.glb\",\"name\":\"robot_v1\"}'"
     ;;
   *) echo "未知 stage: $1"; exit 2 ;;
 esac
