@@ -1,4 +1,5 @@
 #include "UiSoftwareRaster.h"
+#include "UiFontAtlas.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -60,9 +61,60 @@ namespace primal::ui
                 for (int x = x0; x < x1; ++x)
                     PutPixel(image, x, y, rgba);
         }
+        void FillGlyphQuad(UiSoftwareImage& image,
+                           float x0, float y0, float x1, float y1,
+                           float u0, float v0, float u1, float v1,
+                           std::uint32_t rgba, const Rect* clip,
+                           const std::uint8_t* pagePixels, int pageSize)
+        {
+            if (!pagePixels || pageSize <= 0) return;
+            const float qw = x1 - x0;
+            const float qh = y1 - y0;
+            if (qw <= 0.f || qh <= 0.f) return;
+
+            int ix0 = static_cast<int>(x0);
+            int iy0 = static_cast<int>(y0);
+            int ix1 = static_cast<int>(x1 + 0.5f);
+            int iy1 = static_cast<int>(y1 + 0.5f);
+            if (clip)
+            {
+                ix0 = std::max(ix0, static_cast<int>(clip->x));
+                iy0 = std::max(iy0, static_cast<int>(clip->y));
+                ix1 = std::min(ix1, static_cast<int>(clip->Right()));
+                iy1 = std::min(iy1, static_cast<int>(clip->Bottom()));
+            }
+            ix0 = std::max(0, ix0);
+            iy0 = std::max(0, iy0);
+            ix1 = std::min(image.width, ix1);
+            iy1 = std::min(image.height, iy1);
+
+            const std::uint32_t rgb = rgba & 0x00FFFFFFu;
+            const std::uint32_t baseA = (rgba >> 24) & 0xFFu;
+            if (baseA == 0) return;
+
+            for (int y = iy0; y < iy1; ++y)
+            {
+                const float ty = (static_cast<float>(y) + 0.5f - y0) / qh;
+                const float v = v0 + (v1 - v0) * std::clamp(ty, 0.f, 1.f);
+                const int py = std::clamp(static_cast<int>(v * static_cast<float>(pageSize)), 0, pageSize - 1);
+                const std::uint8_t* row = pagePixels + static_cast<std::size_t>(py) * static_cast<std::size_t>(pageSize);
+                for (int x = ix0; x < ix1; ++x)
+                {
+                    const float tx = (static_cast<float>(x) + 0.5f - x0) / qw;
+                    const float u = u0 + (u1 - u0) * std::clamp(tx, 0.f, 1.f);
+                    const int px = std::clamp(static_cast<int>(u * static_cast<float>(pageSize)), 0, pageSize - 1);
+                    const std::uint32_t glyphA = row[px];
+                    if (glyphA == 0) continue;
+                    const std::uint32_t outA = (baseA * glyphA + 127u) / 255u;
+                    if (outA == 0) continue;
+                    PutPixel(image, x, y, rgb | (outA << 24));
+                }
+            }
+        }
     }
 
-    void RasterizeUiDrawList(const UiDrawList& list, UiSoftwareImage& image, std::uint32_t clearRgba)
+    void RasterizeUiDrawList(const UiDrawList& list, UiSoftwareImage& image,
+                             std::uint32_t clearRgba, const UiFontAtlas* fonts)
     {
         if (image.width <= 0 || image.height <= 0) return;
         const std::size_t n = static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height) * 4u;
@@ -97,10 +149,21 @@ namespace primal::ui
             const float x1 = std::max(vtx[i0].x, vtx[i2].x);
             const float y1 = std::max(vtx[i0].y, vtx[i2].y);
             const Rect* clip = (cmd.clip.w > 0.f && cmd.clip.h > 0.f) ? &cmd.clip : nullptr;
-            // 字形/贴图无图集采样时用半透明占位，保证布局可见。
             std::uint32_t rgba = cmd.rgba;
-            if (cmd.type == UiDrawCmdType::TextGlyph && ((rgba >> 24) & 0xFFu) == 0)
-                rgba = 0xFFFFFFFFu;
+            if (cmd.type == UiDrawCmdType::TextGlyph)
+            {
+                if (((rgba >> 24) & 0xFFu) == 0) rgba = 0xFFFFFFFFu;
+                if (fonts)
+                {
+                    if (const std::uint8_t* pagePixels = fonts->PagePixels(cmd.texturePage))
+                    {
+                        FillGlyphQuad(image, x0, y0, x1, y1,
+                                      vtx[i0].u, vtx[i0].v, vtx[i2].u, vtx[i2].v,
+                                      rgba, clip, pagePixels, UiFontAtlas::kPageSize);
+                        continue;
+                    }
+                }
+            }
             FillRect(image,
                      static_cast<int>(x0), static_cast<int>(y0),
                      static_cast<int>(x1 + 0.5f), static_cast<int>(y1 + 0.5f),

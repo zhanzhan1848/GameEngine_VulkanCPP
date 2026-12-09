@@ -10,6 +10,8 @@ cd "$ROOT"
 WIDTH="${WIDTH:-1280}"
 HEIGHT="${HEIGHT:-720}"
 THRESH="${THRESH:-1}"
+# 跨平台 CI 像素对账默认关闭系统字体（三端统一走内置确定性图集）；本地视觉验证可传 PRIMAL_UI_NO_SYSTEM_FONT=0
+export PRIMAL_UI_NO_SYSTEM_FONT="${PRIMAL_UI_NO_SYSTEM_FONT:-1}"
 OUT_DIR="${OUT_DIR:-$ROOT/Testing/RuntimeUI/out}"
 BASE_DIR="$ROOT/Testing/RuntimeUI/baselines"
 SCENE="${SCENE:-$ROOT/EngineTest/GameplayTests/fixtures/player_smoke/scene.primalrun}"

@@ -7,6 +7,8 @@
 
 namespace primal::ui
 {
+    class UiFontAtlas;
+
     struct UiSoftwareImage
     {
         int width = 0;
@@ -14,9 +16,11 @@ namespace primal::ui
         std::vector<std::uint8_t> rgba; // row-major RGBA8
     };
 
-    /// 将 draw list 中的实心矩形/线栅格化到 image（先 Clear 为 clearRgba）。
+    /// 将 draw list 中的实心矩形/线/字形栅格化到 image（先 Clear 为 clearRgba）。
+    /// 若提供 fonts，TextGlyph 命令会采样字形图集 alpha；否则退化为纯色占位矩形。
     void RasterizeUiDrawList(const UiDrawList& list, UiSoftwareImage& image,
-                             std::uint32_t clearRgba = 0x00000000u);
+                             std::uint32_t clearRgba = 0x00000000u,
+                             const UiFontAtlas* fonts = nullptr);
 
     /// 写出未压缩 TGA（BGRA 翻转），失败返回 false。
     bool WriteTga(const char* path, const UiSoftwareImage& image);

@@ -31,6 +31,8 @@ namespace primal::ui
         /// 从内存加载 TTF/OTF。失败返回 false（仍可用内置回退）。
         bool LoadFromMemory(const std::uint8_t* data, int size, std::string& error);
         bool LoadFromFile(const char* path, std::string& error);
+        /// 尝试加载当前平台的系统默认中英文字体（已加载 TrueType 时直接返回 true）。
+        bool LoadSystemDefaultFont();
 
         bool HasTrueType() const { return stb_fontinfo_ != nullptr; }
 

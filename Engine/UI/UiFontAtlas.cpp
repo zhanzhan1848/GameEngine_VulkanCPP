@@ -111,6 +111,36 @@ namespace primal::ui
         return LoadFromMemory(buf.data(), static_cast<int>(buf.size()), error);
     }
 
+    bool UiFontAtlas::LoadSystemDefaultFont()
+    {
+        if (HasTrueType()) return true;
+        static const char* kCandidates[] = {
+#if defined(__APPLE__)
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Helvetica.ttc",
+#elif defined(_WIN32)
+            "C:/Windows/Fonts/msyh.ttc",
+            "C:/Windows/Fonts/simhei.ttf",
+            "C:/Windows/Fonts/segoeui.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+#else
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+#endif
+        };
+        std::string err;
+        for (const char* p : kCandidates)
+        {
+            if (LoadFromFile(p, err)) return true;
+        }
+        return false;
+    }
+
     bool UiFontAtlas::DecodeUtf8(std::string_view utf8, size_t& i, char32_t& cp)
     {
         if (i >= utf8.size()) return false;

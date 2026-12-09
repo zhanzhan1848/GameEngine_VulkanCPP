@@ -5,6 +5,7 @@
 #include "UI/UiSoftwareRaster.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -37,7 +38,20 @@ namespace
 EDITOR_INTERFACE std::uint32_t UiLoadDocumentJson(const char* utf8_json)
 {
     if (!utf8_json) return 0;
-    if (!g_ui) g_ui = std::make_unique<primal::ui::UiRuntime>();
+    if (!g_ui)
+    {
+        g_ui = std::make_unique<primal::ui::UiRuntime>();
+        if (const char* envFont = std::getenv("PRIMAL_UI_FONT"); envFont && *envFont)
+        {
+            std::string fontErr;
+            g_ui->Fonts().LoadFromFile(envFont, fontErr);
+        }
+        else if (const char* noSys = std::getenv("PRIMAL_UI_NO_SYSTEM_FONT");
+                 !(noSys && std::strcmp(noSys, "1") == 0))
+        {
+            g_ui->Fonts().LoadSystemDefaultFont();
+        }
+    }
     std::string err;
     if (!g_ui->LoadDocumentJson(utf8_json, err))
     {
@@ -156,7 +170,7 @@ namespace
         }
         img.width = static_cast<int>(w);
         img.height = static_cast<int>(h);
-        RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u);
+        RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u, &g_ui->Fonts());
     }
 }
 
@@ -353,7 +367,7 @@ EDITOR_INTERFACE std::uint32_t UiCopyRasterRgba(std::uint8_t* dst, std::uint32_t
     primal::ui::UiSoftwareImage img;
     img.width = static_cast<int>(w);
     img.height = static_cast<int>(h);
-    RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u);
+    RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u, &g_ui->Fonts());
     if (img.rgba.size() < need) return 0;
     std::memcpy(dst, img.rgba.data(), static_cast<std::size_t>(need));
     *out_w = w;
