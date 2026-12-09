@@ -77,7 +77,19 @@ public class AiAssetCommands
         }
         var key = Environment.GetEnvironmentVariable("MESHY_API_KEY");
         if (string.IsNullOrWhiteSpace(key))
-            throw CliError.NotReady("缺少 Meshy API key", "设置环境变量 MESHY_API_KEY 后重启编辑器");
+        {
+            // 项目根 .env 兜底：编辑器进程 env 来自启动它的 shell，换终端/IDE
+            // 启动会丢；key 随项目走（MESHY_API_KEY=... 一行，projects_test/
+            // 整目录已 gitignore）。进程环境变量优先（标准覆盖语义）。
+            var projectRoot = EditorServices.WorldEditor?.Project?.Path;
+            if (!string.IsNullOrEmpty(projectRoot) &&
+                ProjectEnvFile.TryRead(projectRoot, "MESHY_API_KEY", out var fromFile) &&
+                !string.IsNullOrWhiteSpace(fromFile))
+                key = fromFile;
+        }
+        if (string.IsNullOrWhiteSpace(key))
+            throw CliError.NotReady("缺少 Meshy API key",
+                "设置 MESHY_API_KEY（环境变量，或项目根 .env 一行 MESHY_API_KEY=你的key）后重开项目");
         return key;
     }
 
@@ -134,7 +146,8 @@ public class AiAssetCommands
                       "完成后下载 GLB 并自动走 aiasset.import 的导入链（骨骼化 GLB 自动产 " +
                       ".skel/.anims）。timeout_seconds 总超时（默认 900s，生成通常 1-5 分钟，" +
                       "多视图/PBR 偏上限）。后台长任务，返回 taskId + remoteTask（Meshy 任务 id，" +
-                      "可先用网页端看预览）。前置：MESHY_API_KEY 环境变量 + 已打开项目。" +
+                      "可先用网页端看预览）。前置：MESHY_API_KEY（环境变量，或项目根 .env " +
+                      "一行 MESHY_API_KEY=你的key——环境变量优先）+ 已打开项目。" +
                       "失败语义：任务 failed（key 缺失为命令级 NOT_READY；远端 FAILED/超时/" +
                       "下载失败/导入失败在 task.status 的 error 中给出）。",
         Example = """{"provider":"meshy","image_paths":["/tmp/views/front.png","/tmp/views/side.png","/tmp/views/back.png"],"pbr":true}""")]
@@ -213,7 +226,8 @@ public class AiAssetCommands
                       "animations=true 时同时下载 Meshy 附赠的 walk/run 动画 GLB 落 task " +
                       "artifacts（anim-walk/anim-run，仅存档不导入——供 S2/S3 序列重定向取用）。" +
                       "上限 38 万三角面（超出先 remesh）。timeout_seconds 总超时（默认 1200s，" +
-                      "rig+动画通常 1-3 分钟）。前置：MESHY_API_KEY + 已打开项目。失败语义同 " +
+                      "rig+动画通常 1-3 分钟）。前置：MESHY_API_KEY（环境变量或项目根 .env，" +
+                      "环境变量优先）+ 已打开项目。失败语义同 " +
                       "aiasset.generate。",
         Example = """{"provider":"meshy","remote_task":"cb1f1c22-...","skeleton_template":"meshyrig","height_meters":1.8}""")]
     public object Rig(string provider = "meshy", string? remote_task = null, string? path = null,
@@ -289,7 +303,8 @@ public class AiAssetCommands
                       "（默认 text；multi/rig 分别对应多视图生成与 rigging 任务，其轮询端点与" +
                       "结果字段不同）。timeout_seconds 总超时（默认 900s；注意 Meshy 的 " +
                       "model_urls 约 1 小时过期，尽快拉回）。后台长任务，返回 taskId。" +
-                      "前置：MESHY_API_KEY + 已打开项目。失败语义同 aiasset.generate。",
+                      "前置：MESHY_API_KEY（环境变量或项目根 .env，环境变量优先）+ 已打开项目。" +
+                      "失败语义同 aiasset.generate。",
         Example = """{"provider":"meshy","remote_task":"cb1f1c22-...","kind":"multi"}""")]
     public object Fetch(string remote_task, string provider = "meshy", string kind = "text",
         uint timeout_seconds = 900)
