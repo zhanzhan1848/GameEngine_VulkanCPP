@@ -111,20 +111,34 @@ if [[ "$NATIVE_LIB_DIR" == "$WT_NATIVE_DIR" && -d "$WT_DEBUG_DIR" ]]; then
   fi
 fi
 
-# Same staleness guard for libEngineDLL.dylib itself: PfxGetEmitterSchema is
-# the most recent engine-ABI anchor (ParticleFX schema reflection). Without
-# this, the .app silently loads a pre-PFX engine and every PfxGetEmitterSchema
-# call throws EntryPointNotFound (symptom: empty PFX module palette).
-if [[ "$NATIVE_LIB_DIR" == "$WT_NATIVE_DIR" && -d "$WT_DEBUG_DIR" ]]; then
-  cfg_pfx=$(nm -gU "$WT_NATIVE_DIR/libEngineDLL.dylib" 2>/dev/null | grep -c PfxGetEmitterSchema || true)
-  dbg_pfx=$(nm -gU "$WT_DEBUG_DIR/libEngineDLL.dylib" 2>/dev/null | grep -c PfxGetEmitterSchema || true)
-  if [[ "$cfg_pfx" -eq 0 && "$dbg_pfx" -gt 0 ]]; then
-    echo "[build_app] WARNING: $WT_NATIVE_DIR/libEngineDLL.dylib is stale (missing PfxGetEmitterSchema); using $WT_DEBUG_DIR" >&2
-    echo "[build_app]   rebuild inside the worktree to refresh $WT_NATIVE_DIR:" >&2
-    echo "[build_app]     $PROJ_DIR/build/build_engine.sh $CONFIG" >&2
-    NATIVE_LIB_DIR="$WT_DEBUG_DIR"
-    LIB_SRC_LABEL="worktree (Debug fallback — engine dylib was stale)"
-  fi
+# Same staleness guard for libEngineDLL.dylib itself. Each anchor is an
+# engine-ABI symbol added by a recent change; a config dylib that lacks one is
+# stale. Without this the .app silently loads an older engine:
+#   PfxGetEmitterSchema — ParticleFX schema reflection (symptom: empty PFX palette)
+#   UiLoadDocumentJson  — runtime UI C ABI (symptom: editor ui.* CLI and Designer
+#                         preview fail with ENGINE_ERROR / NOT_READY)
+# When Darwin/Debug/ exports the anchor, fall back to it; when nothing does, warn.
+ENGINE_ABI_ANCHORS=(PfxGetEmitterSchema UiLoadDocumentJson)
+if [[ -d "$WT_DEBUG_DIR" ]]; then
+  for anchor in "${ENGINE_ABI_ANCHORS[@]}"; do
+    cfg_n=$(nm -gU "$WT_NATIVE_DIR/libEngineDLL.dylib" 2>/dev/null | grep -c "$anchor" || true)
+    dbg_n=$(nm -gU "$WT_DEBUG_DIR/libEngineDLL.dylib" 2>/dev/null | grep -c "$anchor" || true)
+    if [[ "$cfg_n" -gt 0 ]]; then
+      continue
+    fi
+    if [[ "$dbg_n" -gt 0 ]]; then
+      if [[ "$NATIVE_LIB_DIR" == "$WT_NATIVE_DIR" ]]; then
+        echo "[build_app] WARNING: $WT_NATIVE_DIR/libEngineDLL.dylib is stale (missing $anchor); using $WT_DEBUG_DIR" >&2
+        echo "[build_app]   rebuild inside the worktree to refresh $WT_NATIVE_DIR:" >&2
+        echo "[build_app]     $PROJ_DIR/build/build_engine.sh $CONFIG" >&2
+        NATIVE_LIB_DIR="$WT_DEBUG_DIR"
+        LIB_SRC_LABEL="worktree (Debug fallback — engine dylib was stale)"
+      fi
+    else
+      echo "[build_app] WARNING: no engine dylib exports $anchor (checked $WT_NATIVE_DIR and $WT_DEBUG_DIR)" >&2
+      echo "[build_app]   rebuild the engine: $PROJ_DIR/build/build_engine.sh $CONFIG" >&2
+    fi
+  done
 fi
 
 # Last-resort fallbacks for setups that don't have Darwin/Debug/ (older
