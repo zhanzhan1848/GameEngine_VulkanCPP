@@ -3972,6 +3972,12 @@ extern "C" int player_main(int argc, char** argv)
 #ifdef PRIMAL_PLAYER_MAC_VULKAN
     if (windowed && platform == kPlatformVulkan) PlayerVulkanSurfaceClose();
 #endif
+    if (!headless) {
+        // Destroy pipeline (WaitIdle + release borrowing descriptors/framebuffers)
+        // BEFORE destroying the render target / surface it rendered into.
+        FluidSessionStop();
+        DestroyStandardRenderPipeline();
+    }
     if (surface_id != kInvalidSurfaceId)
         RemoveRenderSurface(surface_id);
     if (target) DestroyRenderTarget(target);

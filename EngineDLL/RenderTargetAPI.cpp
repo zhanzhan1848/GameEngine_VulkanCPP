@@ -102,6 +102,7 @@ EDITOR_INTERFACE void DestroyRenderTarget(u64 handle)
 
     auto* device = graphics::get_rhi_device();
     if (device) {
+        device->WaitIdle();
         entry.texture->Destroy(device);
     }
     delete entry.texture;
