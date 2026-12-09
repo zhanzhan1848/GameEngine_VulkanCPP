@@ -10,11 +10,11 @@
     <StackPanel Grid.Row="0" Grid.ColumnSpan="3" Orientation="Horizontal" Spacing="8" Margin="0,0,0,6">
       <TextBlock Text="UI DESIGNER" FontWeight="SemiBold" VerticalAlignment="Center"
                  Foreground="{DynamicResource ElectricBlueBrush}"/>
-      <ComboBox Width="120" ItemsSource="{Binding PresetSizes}"
+      <ComboBox Width="120" ItemsSource="{Binding PresetSizes}" SelectedIndex="0"
                 SelectionChanged="OnPresetSizeChanged"/>
       <TextBlock Text="Scale" VerticalAlignment="Center"/>
-      <ComboBox Width="80" SelectionChanged="OnScaleChanged">
-        <ComboBoxItem Content="100%" Tag="1" IsSelected="True"/>
+      <ComboBox Width="80" SelectedIndex="0" SelectionChanged="OnScaleChanged">
+        <ComboBoxItem Content="100%" Tag="1"/>
         <ComboBoxItem Content="150%" Tag="1.5"/>
         <ComboBoxItem Content="200%" Tag="2"/>
       </ComboBox>
