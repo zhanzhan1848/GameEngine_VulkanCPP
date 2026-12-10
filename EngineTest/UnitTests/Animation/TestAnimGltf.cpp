@@ -548,6 +548,116 @@ int main()
 			"B4.1 crossfade bad target clip → input error");
 	}
 
+	// ---- B4.2：Crossfade 50% 混合对账 + 事件精确步一次（A01）----
+	{
+		const skeleton_data sk{ MakeArmSkeleton() };
+		// elbow 绕 Z 的单轴旋转轨（线性键）。同轴 slerp 的中点 = 角度平均，可由参考独立构造。
+		auto make_elbow_clip = [](const char* name, float duration, float a0, float a1) {
+			clip_data c{};
+			std::strncpy(c.name, name, sizeof(c.name) - 1);
+			c.duration = duration;
+			anim_track t{};
+			t.joint = 1; t.target = 1; t.interpolation = 1;
+			t.times = { 0.f, duration };
+			t.values = { 0.f, 0.f, std::sin(a0 * 0.5f), std::cos(a0 * 0.5f),
+				         0.f, 0.f, std::sin(a1 * 0.5f), std::cos(a1 * 0.5f) };
+			c.tracks.push_back(t);
+			return c;
+		};
+		// base 角 θb(t)=0.2+0.4t（t∈[0,1]）；to 角 θo(s)=-0.6+0.2s（s∈[0,2]，覆盖 to_time+t 不越界）
+		std::vector<clip_data> clips{ make_elbow_clip("base", 1.f, 0.2f, 0.6f), make_elbow_clip("to", 2.f, -0.6f, -0.2f) };
+		const float to_time{ 0.25f };
+		const float alpha{ 0.5f };
+
+		anim_layer_doc layers{};
+		layers.crossfade.enabled = true;
+		layers.crossfade.to_clip_index = 1;
+		layers.crossfade.to_time = to_time;
+		layers.crossfade.alpha = alpha;
+
+		// (a) 50% 混合 vs 独立参考（参考 = 手工角度 0.5·(θb(t)+θo(to_time+t)) 的 FK，不走 blend 路径）
+		baked_clip baked{};
+		gltf_error err{};
+		CHECK(bake_layered_clip(sk, clips, 0, &layers, nullptr, 10.f, baked, err) && err.code == gltf_ok,
+			"B4.2 crossfade 50% bake ok");
+		if (err.code == gltf_ok)
+		{
+			float worst{ 0.f };
+			for (u32 f{ 0 }; f < baked.frame_count(); ++f)
+			{
+				const float t{ baked.times[f] };
+				const float theta_base{ 0.2f + 0.4f * t };
+				const float theta_to{ -0.6f + 0.2f * (to_time + t) };
+				const float theta_ref{ (1.f - alpha) * theta_base + alpha * theta_to };
+
+				std::vector<f32> ref(3u * 10u, 0.f);
+				for (u32 j{ 0 }; j < 3; ++j)
+				{
+					const auto& jt{ sk.joints[j] };
+					std::memcpy(&ref[j * 10], jt.bind_translation, sizeof(jt.bind_translation));
+					std::memcpy(&ref[j * 10 + 3], jt.bind_rotation, sizeof(jt.bind_rotation));
+					std::memcpy(&ref[j * 10 + 7], jt.bind_scale, sizeof(jt.bind_scale));
+				}
+				ref[1 * 10 + 5] = std::sin(theta_ref * 0.5f);
+				ref[1 * 10 + 6] = std::cos(theta_ref * 0.5f);
+
+				std::vector<f32> gb(3u * 16u, 0.f), gr(3u * 16u, 0.f);
+				compute_globals_from_locals(sk, &baked.locals[f * 3u * 10u], gb.data());
+				compute_globals_from_locals(sk, ref.data(), gr.data());
+				for (u32 j{ 1 }; j < 3; ++j)	// elbow 与 hand 的世界位置
+				{
+					const float dx{ gb[j * 16 + 12] - gr[j * 16 + 12] };
+					const float dy{ gb[j * 16 + 13] - gr[j * 16 + 13] };
+					const float dz{ gb[j * 16 + 14] - gr[j * 16 + 14] };
+					worst = std::max(worst, std::sqrt(dx * dx + dy * dy + dz * dz));
+				}
+			}
+			CHECK(worst <= 1e-4f, "B4.2 crossfade 50% pose matches reference <= 1e-4 m (max=" + std::to_string(worst) + ")");
+		}
+
+		// (b) 事件：烘焙保持事件时间逐位不变；以固定逻辑步 [k/hz,(k+1)/hz) 驱动，
+		//     每个事件在每个周期的 floor(t·hz) 步恰好触发一次（不漏、不重复）。
+		layers.events.clear();
+		const float event_times[4]{ 0.f, 0.25f, 0.5f, 0.75f };	// 二进制精确值：边界判定无舍入歧义
+		const char* event_names[4]{ "start", "foot_l", "hand_apex", "foot_r" };
+		for (u32 i{ 0 }; i < 4; ++i)
+		{
+			anim_event ev{};
+			ev.time = event_times[i];
+			std::strncpy(ev.name, event_names[i], sizeof(ev.name) - 1);
+			layers.events.push_back(ev);
+		}
+		for (const u32 hz : { 30u, 60u, 120u })
+		{
+			baked_clip eb{};
+			gltf_error ee{};
+			CHECK(bake_layered_clip(sk, clips, 0, &layers, nullptr, static_cast<f32>(hz), eb, ee) && ee.code == gltf_ok,
+				"B4.2 event bake ok @" + std::to_string(hz));
+			if (ee.code != gltf_ok) continue;
+			bool times_kept{ eb.events.size() == 4u };
+			for (u32 i{ 0 }; times_kept && i < 4u; ++i)
+				times_kept = eb.events[i].time == event_times[i] && std::strcmp(eb.events[i].name, event_names[i]) == 0;
+			CHECK(times_kept, "B4.2 baked events keep exact time/name @" + std::to_string(hz));
+
+			std::vector<std::vector<u32>> steps_by_event(4);
+			std::vector<u32> hits;
+			for (u32 k{ 0 }; k < 2u * hz; ++k)	// 两个周期（duration=1）：验证回绕不重复、不漏
+			{
+				const f32 prev{ static_cast<f32>(k % hz) / static_cast<f32>(hz) };
+				const f32 curr{ static_cast<f32>((k + 1) % hz) / static_cast<f32>(hz) };
+				collect_triggered_events(eb.events, prev, curr, 1.f, true, hits);
+				for (const u32 idx : hits) steps_by_event[idx].push_back(k);
+			}
+			for (u32 i{ 0 }; i < 4u; ++i)
+			{
+				const u32 base_step{ static_cast<u32>(std::floor(event_times[i] * static_cast<float>(hz))) };
+				const std::vector<u32> expected{ base_step, hz + base_step };
+				CHECK(steps_by_event[i] == expected,
+					std::string("B4.2 event fires exactly once per cycle at exact step: ") + event_names[i] + " @" + std::to_string(hz));
+			}
+		}
+	}
+
 	// ---- B4.1：IK 层烘焙（TwoBone：末端到达目标 ≤ 1e-4；确定性；round-trip 可对账）----
 	{
 		const skeleton_data sk = MakeArmSkeleton();
