@@ -235,11 +235,99 @@ namespace primal::animation
 		}
 	} // namespace
 
+	namespace
+	{
+		f32 clamp01(f32 v)
+		{
+			return v < 0.f ? 0.f : (v > 1.f ? 1.f : v);
+		}
+
+		// IK 目标关键帧采样（线性插值，首末帧钳制；关键帧时间严格递增由解析保证）。
+		void sample_ik_target(const anim_layer_entry& layer, f32 t, f32 out_target[3], f32& out_weight)
+		{
+			const std::vector<anim_ik_key>& keys{ layer.ik_keys };
+			if (t <= keys.front().time)
+			{
+				std::memcpy(out_target, keys.front().target, 3u * sizeof(f32));
+				out_weight = keys.front().weight;
+				return;
+			}
+			if (t >= keys.back().time)
+			{
+				std::memcpy(out_target, keys.back().target, 3u * sizeof(f32));
+				out_weight = keys.back().weight;
+				return;
+			}
+			const auto hi{ std::upper_bound(keys.begin(), keys.end(), t,
+				[](f32 v, const anim_ik_key& k) { return v < k.time; }) };
+			const anim_ik_key& b{ *hi };
+			const anim_ik_key& a{ *(hi - 1) };
+			const f32 s{ (t - a.time) / (b.time - a.time) };
+			for (u32 c = 0; c < 3; ++c) out_target[c] = a.target[c] + (b.target[c] - a.target[c]) * s;
+			out_weight = a.weight + (b.weight - a.weight) * s;
+		}
+
+		ik_state run_ik_solver(const ik_solve_input& in, u32 solver)
+		{
+			switch (solver)
+			{
+			case 1:  return solve_fabrik_ik(in);
+			case 2:  return solve_ccd_ik(in);
+			default: return solve_two_bone_ik(in);
+			}
+		}
+
+		enum class ik_pose_check : u32 { in_reach_solved = 0, beyond_reach = 1, in_reach_unsolved = 2 };
+
+		// IK 位姿自检（仅全权重调用）：目标超出链臂长 → 伸直到极限（合法，计数）；
+		// 目标在臂长内 → 末端必须到达（容差 = 10 × ik_position_tolerance），否则为未收敛，拒绝静默烘焙。
+		ik_pose_check check_ik_pose(const skeleton_data& sk, const ik_chain& chain, const f32* locals,
+			const f32* target, std::vector<f32>& globals)
+		{
+			compute_globals_from_locals(sk, locals, globals.data());
+			auto joint_pos = [&globals](u32 j, f32* p) {
+				p[0] = globals[j * 16 + 12]; p[1] = globals[j * 16 + 13]; p[2] = globals[j * 16 + 14];
+			};
+			f32 reach{ 0.f };
+			for (size_t k = 0; k + 1 < chain.joints.size(); ++k)
+			{
+				f32 a[3], b[3], d[3];
+				joint_pos(chain.joints[k], a);
+				joint_pos(chain.joints[k + 1], b);
+				for (u32 c = 0; c < 3; ++c) d[c] = b[c] - a[c];
+				reach += std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+			}
+			f32 root[3], tip[3];
+			joint_pos(chain.joints.front(), root);
+			joint_pos(chain.joints.back(), tip);
+			f32 rt[3], et[3];
+			for (u32 c = 0; c < 3; ++c)
+			{
+				rt[c] = target[c] - root[c];
+				et[c] = target[c] - tip[c];
+			}
+			const f32 root_to_target{ std::sqrt(rt[0] * rt[0] + rt[1] * rt[1] + rt[2] * rt[2]) };
+			if (root_to_target > reach) return ik_pose_check::beyond_reach;
+			const f32 tip_err{ std::sqrt(et[0] * et[0] + et[1] * et[1] + et[2] * et[2]) };
+			return tip_err <= ik_position_tolerance * 10.f ? ik_pose_check::in_reach_solved : ik_pose_check::in_reach_unsolved;
+		}
+
+		// 按 layer.chain 名在 rig 中查找 ikChains 序号；未命中返回 invalid_joint（复用“无效索引”语义）。
+		u32 find_rig_chain(const rig_profile& rig, const char* name)
+		{
+			for (u32 i = 0; i < static_cast<u32>(rig.ik_chains.size()); ++i)
+			{
+				if (std::strncmp(rig.ik_chains[i].name, name, sizeof(rig.ik_chains[i].name)) == 0) return i;
+			}
+			return invalid_joint;
+		}
+	} // namespace
+
 	// ---------------------------------------------------------------------
 	// 烘焙
 	// ---------------------------------------------------------------------
 	bool bake_layered_clip(const skeleton_data& skeleton, const std::vector<clip_data>& clips,
-		u32 base_clip_index, const anim_layer_doc* layers, f32 fps,
+		u32 base_clip_index, const anim_layer_doc* layers, const rig_profile* rig, f32 fps,
 		baked_clip& out, gltf_error& error)
 	{
 		out = baked_clip{};
@@ -248,10 +336,29 @@ namespace primal::animation
 		if (base_clip_index >= clips.size()) return fail(error, gltf_err_input, "base clip index out of range");
 
 		const size_t J{ skeleton.joints.size() };
+		std::vector<ik_chain> ik_chains;	// 与 layers->layers 同序；仅 kind=ik 有效
 		if (layers)
 		{
-			for (const anim_layer_entry& layer : layers->layers)
+			if (layers->crossfade.enabled && layers->crossfade.to_clip_index >= clips.size())
 			{
+				return fail(error, gltf_err_input, "crossfade target clip index out of range");
+			}
+			ik_chains.resize(layers->layers.size());
+			for (size_t li = 0; li < layers->layers.size(); ++li)
+			{
+				const anim_layer_entry& layer{ layers->layers[li] };
+				if (layer.kind == anim_layer_kind::ik)
+				{
+					if (!rig) return fail(error, gltf_err_input, "ik layer requires a RigProfile");
+					if (layer.ik_keys.empty()) return fail(error, gltf_err_input, "ik layer has no target keys");
+					const u32 ci{ find_rig_chain(*rig, layer.chain) };
+					if (ci == invalid_joint) return fail(error, gltf_err_input, "ik chain not found in RigProfile");
+					if (!build_chain(*rig, ci, ik_chains[li]) || !validate_chain(skeleton, ik_chains[li]))
+					{
+						return fail(error, gltf_err_input, "ik chain invalid for skeleton");
+					}
+					continue;
+				}
 				if (layer.clip_index >= clips.size()) return fail(error, gltf_err_input, "layer clip index out of range");
 				if (!layer.joint_mask.empty() && layer.joint_mask.size() != J) return fail(error, gltf_err_input, "layer joint mask size does not match skeleton");
 			}
@@ -275,13 +382,57 @@ namespace primal::animation
 		const size_t stride{ J * kStride };
 		std::vector<f32> locals(times.size() * stride, 0.f);
 		std::vector<f32> layer_buf(stride, 0.f);
+		std::vector<f32> ik_globals(J * 16, 0.f);
+		const anim_crossfade* xf{ (layers && layers->crossfade.enabled) ? &layers->crossfade : nullptr };
 		for (size_t f = 0; f < times.size(); ++f)
 		{
 			f32* cur{ &locals[f * stride] };
-			evaluate_fk_locals(skeleton, base, times[f], cur);
-			if (!layers) continue;
-			for (const anim_layer_entry& layer : layers->layers)
+			// 基底：crossfade 启用时为 base@t 与 to@(to_time+t) 的常量 alpha 混合，否则为 base FK。
+			if (xf)
 			{
+				evaluate_crossfade_locals(skeleton, base, times[f], clips[xf->to_clip_index], xf->to_time + times[f], xf->alpha, cur);
+			}
+			else
+			{
+				evaluate_fk_locals(skeleton, base, times[f], cur);
+			}
+			if (!layers) continue;
+			for (size_t li = 0; li < layers->layers.size(); ++li)
+			{
+				const anim_layer_entry& layer{ layers->layers[li] };
+				if (layer.kind == anim_layer_kind::ik)
+				{
+					// IK 层：目标按时间采样，权重 = 层权重 × 关键帧权重；求解器内部按 weight 与当前姿态混合。
+					f32 target[3]{};
+					f32 key_weight{ 1.f };
+					sample_ik_target(layer, times[f], target, key_weight);
+					const f32 w{ clamp01(layer.weight * clamp01(key_weight)) };
+					if (w <= 0.f) continue;
+					ik_solve_input in{};
+					in.skeleton = &skeleton;
+					in.locals = cur;
+					in.chain = &ik_chains[li];
+					std::memcpy(in.target, target, 3u * sizeof(f32));
+					std::memcpy(in.pole, layer.pole, 3u * sizeof(f32));
+					in.weight = w;
+					const ik_state st{ run_ik_solver(in, ik_chains[li].solver) };
+					if (st == ik_state::invalid) return fail(error, gltf_err_input, "ik solve invalid (degenerate chain or target)");
+					// 自检仅在全权重下有意义：部分权重按设计与 FK 混合，末端不必到达目标。
+					if (w >= 1.f)
+					{
+						switch (check_ik_pose(skeleton, ik_chains[li], cur, target, ik_globals))
+						{
+						case ik_pose_check::beyond_reach:
+							++out.ik_clamped_frames;
+							break;
+						case ik_pose_check::in_reach_unsolved:
+							return fail(error, gltf_err_ik_unsolved, "ik target within reach but not reached (solver did not converge)");
+						default:
+							break;
+						}
+					}
+					continue;
+				}
 				evaluate_fk_locals(skeleton, clips[layer.clip_index], times[f], layer_buf.data());
 				const f32* mask{ layer.joint_mask.empty() ? nullptr : layer.joint_mask.data() };
 				if (layer.mode == anim_layer_mode::additive_mode)
@@ -802,6 +953,7 @@ namespace primal::animation
 		s += ",\"nodeCount\":" + fmt_uint(r.node_count);
 		s += ",\"eventCount\":" + fmt_uint(r.event_count);
 		s += ",\"skippedChannels\":" + fmt_uint(r.skipped_channels);
+		s += ",\"ikClampedFrames\":" + fmt_uint(r.ik_clamped_frames);
 		s += ",\"missingJoints\":" + str_array(r.missing_joints);
 		s += ",\"extraNodes\":" + str_array(r.extra_nodes);
 		s += ",\"layerRepairs\":" + str_array(r.layer_repairs);

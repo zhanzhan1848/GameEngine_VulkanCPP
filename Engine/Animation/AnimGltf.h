@@ -3,6 +3,7 @@
 #include "CommonHeaders.h"
 #include "AnimationAssets.h"
 #include "AnimLayer.h"
+#include "RigProfile.h"
 
 #include <string>
 #include <vector>
@@ -16,7 +17,7 @@
 //
 // 边界（显式声明，不静默）：
 //   * 不写网格蒙皮顶点（网格由 DCC / cooked mesh 承担，skin 仅携带关节与 IBM）。
-//   * IK 叠算不烘进文件（运行时叠加，需 RigProfile）。
+//   * IK 在烘焙时求解并写入逐帧 locals（需 RigProfile）；文件不保留 IK 元数据，重导入不再求解。
 //   * 失配（缺失节点 / 多余节点 / 图层遮罩关节缺失）→ 结构化修复表；图层保持原样，不清零。
 
 namespace primal::animation
@@ -27,6 +28,7 @@ namespace primal::animation
 	constexpr u32 gltf_err_unsupported{ 3 };	// 外部缓冲 / 非 float 分量 / CUBICSPLINE 等
 	constexpr u32 gltf_err_accessor{ 4 };		// accessor / bufferView 越界或计数不一致
 	constexpr u32 gltf_err_io{ 5 };				// 文件读写失败（由 ABI 层填写）
+	constexpr u32 gltf_err_ik_unsolved{ 6 };	// IK 目标在臂长内且全权重，但末端未到达（求解未收敛，不静默烘焙）
 
 	struct gltf_error
 	{
@@ -44,14 +46,17 @@ namespace primal::animation
 		std::vector<f32>		times;			// frame_count；严格递增，末帧 == duration
 		std::vector<f32>		locals;			// frame_count * joint_count * 10
 		std::vector<anim_event>	events;
+		u32						ik_clamped_frames{ 0 };	// IK 目标超出臂长（伸直到极限，设计行为）的帧数
 
 		u32 frame_count() const { return static_cast<u32>(times.size()); }
 	};
 
-	// 基础 clip 按帧 FK 采样 → 按 layers 顺序做 Override/Additive 分层 → 烘焙。
+	// 基础 clip 按帧 FK 采样（layers.crossfade 启用时为 base↔to 常量 alpha 混合）
+	// → 按 layers 顺序做 Override/Additive/IK 分层 → 烘焙。
 	// layers 可为 nullptr（纯 base clip）。fps ∈ (0, 240]。
+	// rig 仅在存在 kind=ik 层时必需（按 layer.chain 名解析求解链）；否则可为 nullptr。
 	bool bake_layered_clip(const skeleton_data& skeleton, const std::vector<clip_data>& clips,
-		u32 base_clip_index, const anim_layer_doc* layers, f32 fps,
+		u32 base_clip_index, const anim_layer_doc* layers, const rig_profile* rig, f32 fps,
 		baked_clip& out, gltf_error& error);
 
 	// 写出 glTF 2.0 JSON（单文件；缓冲为 base64 data URI）。
@@ -83,6 +88,7 @@ namespace primal::animation
 		u32							frame_count{ 0 };
 		u32							event_count{ 0 };
 		u32							skipped_channels{ 0 };
+		u32							ik_clamped_frames{ 0 };	// 烘焙时 IK 超臂长帧数（信息性，不影响 ok）
 		u32							node_count{ 0 };
 		std::vector<std::string>	missing_joints;
 		std::vector<std::string>	extra_nodes;

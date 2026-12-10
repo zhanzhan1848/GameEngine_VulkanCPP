@@ -208,6 +208,42 @@ namespace primal::animation
 		}
 	} // anonymous namespace
 
+	namespace
+	{
+		// 统一的 IK 权重语义（所有求解器共用）：先在暂存缓冲上以满权重求解，再对链上
+		// 每个关节的 T/S 线性、R 球面插值，与 FK 采样混合。w=0 逐位回 FK，w=1 等价于
+		// 满权重求解。求解失败（invalid）时不写回，保持 FK。
+		// 原因：各求解器此前对权重的处理不一致（FABRIK 只混根关节、CCD 完全忽略权重），
+		// 导致中间权重下的姿态既不是 FK 也不是 IK 的混合。
+		ik_state solve_weighted(const ik_solve_input& in, ik_state (*solve_full)(const ik_solve_input&))
+		{
+			if (!in.skeleton || !in.chain || !in.locals) return ik_state::invalid;
+			f32 w{ in.weight };
+			if (!(w >= 0.f)) w = 0.f;
+			if (w > 1.f) w = 1.f;
+
+			const size_t n{ in.skeleton->joints.size() };
+			std::vector<f32> solved(in.locals, in.locals + n * 10);
+			ik_solve_input full{ in };
+			full.locals = solved.data();
+			full.weight = 1.f;	// 递归守卫：求解器入口只在 weight<1 时分流
+			const ik_state st{ solve_full(full) };
+			if (st == ik_state::invalid) return st;
+
+			for (const u32 j : in.chain->joints)
+			{
+				f32* fk{ &in.locals[j * 10] };
+				const f32* ik{ &solved[j * 10] };
+				for (u32 k{ 0 }; k < 3; ++k) fk[k] += (ik[k] - fk[k]) * w;			// T
+				f32 q[4];
+				q_slerp(fk + 3, ik + 3, w, q);										// R
+				for (u32 k{ 0 }; k < 4; ++k) fk[3 + k] = q[k];
+				for (u32 k{ 7 }; k < 10; ++k) fk[k] += (ik[k] - fk[k]) * w;		// S
+			}
+			return st;
+		}
+	}
+
 	void clamp_local_rotation_hinge(const ik_limit& limit, f32 q[4])
 	{
 		if (limit.kind != ik_limit::hinge1dof) return;
@@ -251,6 +287,7 @@ namespace primal::animation
 
 	ik_state solve_two_bone_ik(const ik_solve_input& in)
 	{
+		if (!(in.weight >= 1.f)) return solve_weighted(in, &solve_two_bone_ik);
 		const skeleton_data& sk{ *in.skeleton };
 		if (!validate_chain(sk, *in.chain) || in.chain->joints.size() != 3) return ik_state::invalid;
 		const u32 n{ (u32)sk.joints.size() };
@@ -261,10 +298,6 @@ namespace primal::animation
 		const u32 root{ in.chain->joints[0] };
 		const u32 mid{ in.chain->joints[1] };
 		const u32 tip{ in.chain->joints[2] };
-
-		f32 weight{ in.weight };
-		if (!(weight >= 0.f)) weight = 0.f;
-		if (weight > 1.f) weight = 1.f;
 
 		// 当前几何
 		f32 r[3]{ globals[root*16+12], globals[root*16+13], globals[root*16+14] };
@@ -310,7 +343,6 @@ namespace primal::animation
 			f32 dq[4]; q_between(b1, b1_new, dq);
 			f32 g[4]; global_to_quat(&globals[root*16], g);
 			f32 g_new[4]; q_mul(dq, g, g_new);
-			if (weight < 1.f) q_slerp(g, g_new, weight, g_new);
 			set_global_rotation(sk, locals, globals.data(), root, g_new, 1.f);
 		}
 		//   mid：重算全局后，骨 2 方向 (t-m) → (target - m_new)。注意 t 必须取
@@ -323,20 +355,14 @@ namespace primal::animation
 			const f32 l2c{ len3(b2_cur) };
 			if (l2c < kEps) return ik_state::invalid;
 			norm3(b2_cur);
+			// 只需方向：拉伸/钳制不影响 mid→tip 的朝向（tip 长度恒为 L2），故无需长度钳。
+			// 目标与 mid 重合时方向无定义，按契约报 invalid（与 root 处的奇异分支一致）。
 			f32 b2_new[3]{ in.target[0]-m2[0], in.target[1]-m2[1], in.target[2]-m2[2] };
-			// 拉伸钳制：长度钳到 L2
-			const f32 l{ len3(b2_new) };
-			if (l > kEps && l > L2)
-			{
-				b2_new[0] = m2[0] + b2_new[0]/l*L2;
-				b2_new[1] = m2[1] + b2_new[1]/l*L2;
-				b2_new[2] = m2[2] + b2_new[2]/l*L2;
-			}
+			if (len3(b2_new) < kEps) return ik_state::invalid;
 			norm3(b2_new);
 			f32 dq[4]; q_between(b2_cur, b2_new, dq);
 			f32 g[4]; global_to_quat(&globals[mid*16], g);
 			f32 g_new[4]; q_mul(dq, g, g_new);
-			if (weight < 1.f) q_slerp(g, g_new, weight, g_new);
 			set_global_rotation(sk, locals, globals.data(), mid, g_new, 1.f);
 		}
 
@@ -353,6 +379,7 @@ namespace primal::animation
 
 	ik_state solve_ccd_ik(const ik_solve_input& in)
 	{
+		if (!(in.weight >= 1.f)) return solve_weighted(in, &solve_ccd_ik);
 		const skeleton_data& sk{ *in.skeleton };
 		if (!validate_chain(sk, *in.chain)) return ik_state::invalid;
 		const u32 n{ (u32)sk.joints.size() };
@@ -361,7 +388,6 @@ namespace primal::animation
 		const u32 count{ (u32)in.chain->joints.size() };
 		const u32 tip{ in.chain->joints[count - 1] };
 		ik_state state{ ik_state::invalid };
-		f32 weight{ in.weight < 0.f ? 0.f : (in.weight > 1.f ? 1.f : in.weight) };
 
 		for (u32 iter{ 0 }; iter < ik_max_iterations; ++iter)
 		{
@@ -418,6 +444,7 @@ namespace primal::animation
 
 	ik_state solve_fabrik_ik(const ik_solve_input& in)
 	{
+		if (!(in.weight >= 1.f)) return solve_weighted(in, &solve_fabrik_ik);
 		const skeleton_data& sk{ *in.skeleton };
 		if (!validate_chain(sk, *in.chain)) return ik_state::invalid;
 		const u32 count{ (u32)in.chain->joints.size() };
@@ -440,6 +467,42 @@ namespace primal::animation
 		}
 		const u32 root{ in.chain->joints[0] };
 		f32 root_pos[3]{ globals[root*16+12], globals[root*16+13], globals[root*16+14] };
+
+		// 退化破对称：中间关节与 root→target 共线时，FABRIK 的前后向迭代落在不动点上，
+		// 永远不会弯折（直臂沿轴指向目标即是此情形）。此时以极向量在轴的正交面上的方向
+		// 为弯曲侧，对共线中间关节做一次确定性偏移（与 twoBone 的 pole 选支语义一致）。
+		// 非共线时不干预，保持既有收敛路径。
+		{
+			f32 axis[3]; sub3(in.target, root_pos, axis);
+			if (len3(axis) > kEps)
+			{
+				norm3(axis);
+				f32 side[3]{ in.pole[0], in.pole[1], in.pole[2] };
+				const f32 pd{ dot3(side, axis) };
+				for (u32 k{ 0 }; k < 3; ++k) side[k] -= axis[k] * pd;
+				if (len3(side) < kEps)
+				{
+					// pole 缺失或与轴平行：取与轴不平行的确定性基向量
+					const bool x_parallel{ std::fabs(axis[0]) > 0.9f };
+					const f32 alt[3]{ x_parallel ? 0.f : 1.f, 0.f, x_parallel ? 1.f : 0.f };
+					const f32 ad{ dot3(alt, axis) };
+					for (u32 k{ 0 }; k < 3; ++k) side[k] = alt[k] - axis[k] * ad;
+				}
+				if (len3(side) >= kEps)
+				{
+					norm3(side);
+					for (u32 i{ 1 }; i + 1 < count; ++i)
+					{
+						f32 rel[3]; sub3(&pts[i*3], root_pos, rel);
+						const f32 along{ dot3(rel, axis) };
+						f32 perp[3]{ rel[0] - axis[0]*along, rel[1] - axis[1]*along, rel[2] - axis[2]*along };
+						if (len3(perp) > kEps * 10.f) continue;	// 已非共线
+						const f32 bend{ 0.5f * std::min(lens[i - 1], lens[i]) };
+						for (u32 k{ 0 }; k < 3; ++k) pts[i*3 + k] = root_pos[k] + axis[k] * along + side[k] * bend;
+					}
+				}
+			}
+		}
 
 		ik_state state{ ik_state::reached };
 		for (u32 iter{ 0 }; iter < ik_max_iterations; ++iter)
@@ -477,16 +540,20 @@ namespace primal::animation
 		for (u32 i{ 0 }; i + 1 < count; ++i)
 		{
 			const u32 j{ in.chain->joints[i] };
+			const u32 c{ in.chain->joints[i + 1] };
 			compute_globals(sk, in.locals, globals.data());
 			f32 g[4]; global_to_quat(&globals[j*16], g);
-			f32 cur[3]{ 1.f, 0.f, 0.f }; q_rotate(g, cur); norm3(cur);
+			// 当前段方向 = 链内子关节与本关节的实际全局位置差。与骨骼 bind 轴向无关；
+			// 早先用 g·(1,0,0) 近似，仅对沿 X 轴的骨骼正确，Y/Z 向骨骼会整体偏转。
+			f32 cur[3]; sub3(&globals[c*16+12], &globals[j*16+12], cur);
+			if (len3(cur) < kEps) continue;
+			norm3(cur);
 			f32 seg[3]; sub3(&pts[(i+1)*3], &pts[i*3], seg);
 			if (len3(seg) < kEps) continue;
 			norm3(seg);
 			f32 dq[4]; q_between(cur, seg, dq);
 			f32 g_new[4]; q_mul(dq, g, g_new);
-			const f32 w{ i == 0 ? in.weight : 1.f };	// 权重在根关节统一混合
-			set_global_rotation(sk, in.locals, globals.data(), j, g_new, w);
+			set_global_rotation(sk, in.locals, globals.data(), j, g_new, 1.f);	// 满权重；混合由 solve_weighted 负责
 		}
 		return state;
 	}

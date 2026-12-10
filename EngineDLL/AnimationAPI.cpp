@@ -363,11 +363,12 @@ EDITOR_INTERFACE std::uint32_t EvaluateAnimationCrossfade(std::uint64_t skeleton
 	return joints;
 }
 
-// 烘焙导出：base clip（clip_index）+ 可选 .panim.json 分层 → 逐帧 FK 烘焙 → glTF 2.0。
+// 烘焙导出 v2（S4-B4.1）：base clip（clip_index）+ 可选 .panim.json 分层（含 schemaVersion=2 的 IK 层 / crossfade）
+// + 可选 .prig.json（rig_path，IK 层必需）→ 逐帧烘焙 → glTF 2.0。
 // 先在内存中重导入对账（A01），通过才落盘；失败不产生半成品文件。
 // 返回 1 = 导出成功且自检通过；report_json 总是写入结构化报告。
-EDITOR_INTERFACE std::uint32_t AnimExportBakedGltf(const char* skeleton_path, const char* anims_path,
-	std::uint32_t clip_index, const char* layers_path, float fps, const char* out_gltf_path,
+EDITOR_INTERFACE std::uint32_t AnimExportBakedGltfEx(const char* skeleton_path, const char* anims_path,
+	std::uint32_t clip_index, const char* layers_path, const char* rig_path, float fps, const char* out_gltf_path,
 	char* report_json, std::uint32_t report_capacity)
 {
 	using namespace primal::animation;
@@ -424,9 +425,28 @@ EDITOR_INTERFACE std::uint32_t AnimExportBakedGltf(const char* skeleton_path, co
 	}
 	const anim_layer_doc* layers_ptr = has_layers ? &layers : nullptr;
 
+	const bool has_rig = rig_path && rig_path[0] != '\0';
+	rig_profile rig{};
+	if (has_rig)
+	{
+		std::vector<u8> rig_bytes;
+		if (!read_file_bytes(rig_path, rig_bytes))
+		{
+			set_report_error(report, gltf_err_io, "cannot read rig profile file");
+			return finish_report(report, false, report_json, report_capacity);
+		}
+		rig_parse_error rerr{};
+		if (!parse_rig_profile(reinterpret_cast<const char*>(rig_bytes.data()), rig_bytes.size(), sk, rig, rerr))
+		{
+			set_report_error(report, gltf_err_parse, rerr.message);
+			return finish_report(report, false, report_json, report_capacity);
+		}
+	}
+	const rig_profile* rig_ptr = has_rig ? &rig : nullptr;
+
 	baked_clip baked{};
 	gltf_error err{};
-	if (!bake_layered_clip(sk, clips, clip_index, layers_ptr, fps, baked, err))
+	if (!bake_layered_clip(sk, clips, clip_index, layers_ptr, rig_ptr, fps, baked, err))
 	{
 		report.error = err;
 		return finish_report(report, false, report_json, report_capacity);
@@ -437,7 +457,9 @@ EDITOR_INTERFACE std::uint32_t AnimExportBakedGltf(const char* skeleton_path, co
 		report.error = err;
 		return finish_report(report, false, report_json, report_capacity);
 	}
-	if (!check_gltf_roundtrip(sk, json.data(), json.size(), layers_ptr, &baked, report))
+	const bool roundtrip_ok{ check_gltf_roundtrip(sk, json.data(), json.size(), layers_ptr, &baked, report) };
+	report.ik_clamped_frames = baked.ik_clamped_frames;
+	if (!roundtrip_ok)
 	{
 		return finish_report(report, false, report_json, report_capacity);
 	}
@@ -459,6 +481,15 @@ EDITOR_INTERFACE std::uint32_t AnimExportBakedGltf(const char* skeleton_path, co
 		return finish_report(report, false, report_json, report_capacity);
 	}
 	return finish_report(report, true, report_json, report_capacity);
+}
+
+// v1 导出（ABI 只增不改）：等价于 rig_path = nullptr 的 AnimExportBakedGltfEx。
+EDITOR_INTERFACE std::uint32_t AnimExportBakedGltf(const char* skeleton_path, const char* anims_path,
+	std::uint32_t clip_index, const char* layers_path, float fps, const char* out_gltf_path,
+	char* report_json, std::uint32_t report_capacity)
+{
+	return AnimExportBakedGltfEx(skeleton_path, anims_path, clip_index, layers_path, nullptr, fps,
+		out_gltf_path, report_json, report_capacity);
 }
 
 // 重导入对账（只读）：解析外部/编辑后的 glTF，输出失配清单与图层修复表（A02）。

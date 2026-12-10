@@ -98,6 +98,139 @@ namespace primal::animation
 			}
 			return invalid_joint;
 		}
+#ifndef DISABLE_PARTICLE_FX
+		// schemaVersion=2 的 ik 层：chain / space / pole / target 关键帧。
+		// ik 层仅支持 override；作用域由 chain 决定，故不接受 mask。
+		bool parse_ik_layer_fields(const pfx::json::value& lv, anim_layer_entry& entry,
+			anim_layer_parse_error& error)
+		{
+			if (const auto* md = lv.find("mode"); md)
+			{
+				if (!md->is_string())
+				{
+					set_err(error, panim_error_schema, "mode must be a string");
+					return false;
+				}
+				if (md->as_string() != "override")
+				{
+					set_err(error, panim_error_ik_invalid, "ik layer supports only mode=override");
+					return false;
+				}
+			}
+			if (const auto* mask = lv.find("mask"); mask)
+			{
+				if (!mask->is_array())
+				{
+					set_err(error, panim_error_schema, "layer mask must be an array of joint names");
+					return false;
+				}
+				if (mask->array_size() > 0)
+				{
+					set_err(error, panim_error_ik_invalid, "mask does not apply to ik layers (scope is the chain)");
+					return false;
+				}
+			}
+			if (const auto* wt = lv.find("weight"); wt && wt->is_number())
+			{
+				entry.weight = clamp01(static_cast<f32>(wt->as_number()));
+			}
+
+			const auto* ch = lv.find("chain");
+			if (!ch || !ch->is_string() || ch->as_string().empty() || ch->as_string().size() > 63)
+			{
+				set_err(error, panim_error_ik_invalid, "ik layer requires chain (RigProfile ikChains name, 1..63 chars)");
+				return false;
+			}
+			std::strncpy(entry.chain, ch->as_string().c_str(), sizeof(entry.chain) - 1);
+			entry.chain[sizeof(entry.chain) - 1] = '\0';
+
+			if (const auto* sp = lv.find("space"); sp)
+			{
+				if (!sp->is_string())
+				{
+					set_err(error, panim_error_schema, "space must be a string");
+					return false;
+				}
+				if (sp->as_string() != "root")
+				{
+					set_err(error, panim_error_space_unsupported, "offline bake supports space=root only");
+					return false;
+				}
+			}
+
+			if (const auto* pl = lv.find("pole"); pl)
+			{
+				if (!pl->is_array() || pl->array_size() != 3)
+				{
+					set_err(error, panim_error_schema, "pole must be [x, y, z]");
+					return false;
+				}
+				for (std::size_t c = 0; c < 3; ++c)
+				{
+					const auto* pv = pl->array_at(c);
+					if (!pv || !pv->is_number() || !std::isfinite(pv->as_number()))
+					{
+						set_err(error, panim_error_schema, "pole components must be finite numbers");
+						return false;
+					}
+					entry.pole[c] = static_cast<f32>(pv->as_number());
+				}
+			}
+
+			const auto* tg = lv.find("target");
+			if (!tg || !tg->is_array() || tg->array_size() == 0)
+			{
+				set_err(error, panim_error_ik_invalid, "ik layer requires a non-empty target key array");
+				return false;
+			}
+			entry.ik_keys.clear();
+			for (std::size_t i = 0; i < tg->array_size(); ++i)
+			{
+				const auto* kv = tg->array_at(i);
+				if (!kv || !kv->is_object())
+				{
+					set_err(error, panim_error_schema, "target key must be an object {time,x,y,z,weight?}");
+					return false;
+				}
+				anim_ik_key key{};
+				const auto* tm = kv->find("time");
+				if (!tm || !tm->is_number() || !std::isfinite(tm->as_number()) || tm->as_number() < 0.0)
+				{
+					set_err(error, panim_error_ik_invalid, "target key time must be a finite number >= 0");
+					return false;
+				}
+				key.time = static_cast<f32>(tm->as_number());
+				const char* axes[3]{ "x", "y", "z" };
+				for (std::size_t c = 0; c < 3; ++c)
+				{
+					const auto* av = kv->find(axes[c]);
+					if (!av || !av->is_number() || !std::isfinite(av->as_number()))
+					{
+						set_err(error, panim_error_ik_invalid, "target key x/y/z must be finite numbers");
+						return false;
+					}
+					key.target[c] = static_cast<f32>(av->as_number());
+				}
+				key.weight = 1.f;
+				if (const auto* wv = kv->find("weight"); wv)
+				{
+					if (!wv->is_number() || !std::isfinite(wv->as_number()) || wv->as_number() < 0.0 || wv->as_number() > 1.0)
+					{
+						set_err(error, panim_error_ik_invalid, "target key weight must be in [0, 1]");
+						return false;
+					}
+					key.weight = static_cast<f32>(wv->as_number());
+				}
+				if (!entry.ik_keys.empty() && !(key.time > entry.ik_keys.back().time))
+				{
+					set_err(error, panim_error_ik_invalid, "target key times must be strictly increasing");
+					return false;
+				}
+				entry.ik_keys.push_back(key);
+			}
+			return true;
+		}
+#endif
 	} // namespace
 
 	bool parse_anim_layer_doc(const char* json_text, u64 size,
@@ -126,19 +259,62 @@ namespace primal::animation
 		const pfx::json::value& root = *parsed.root;
 
 		const auto* sv = root.find("schemaVersion");
-		if (!sv || !sv->is_number() || static_cast<u32>(sv->as_number()) != 1u)
+		const u32 version{ (sv && sv->is_number()) ? static_cast<u32>(sv->as_number()) : 0u };
+		if (version != 1u && version != 2u)
 		{
-			set_err(error, panim_error_schema, "unsupported or missing schemaVersion (expected 1)");
+			set_err(error, panim_error_schema, "unsupported or missing schemaVersion (expected 1 or 2)");
 			return false;
 		}
+		const bool v2{ version == 2u };
 
 		anim_layer_doc doc{};
-		doc.schema_version = 1u;
+		doc.schema_version = version;
 
 		if (const auto* bc = root.find("baseClipIndex"); bc && bc->is_number())
 		{
 			const double v = bc->as_number();
 			doc.base_clip_index = v >= 0.0 ? static_cast<u32>(v) : 0u;
+		}
+
+		if (const auto* cf = root.find("crossfade"); cf)
+		{
+			if (!v2)
+			{
+				set_err(error, panim_error_schema, "crossfade requires schemaVersion 2");
+				return false;
+			}
+			if (!cf->is_object())
+			{
+				set_err(error, panim_error_schema, "crossfade must be an object");
+				return false;
+			}
+			anim_crossfade xf{};
+			xf.enabled = true;
+			const auto* to = cf->find("to");
+			const auto* tt = cf->find("toTime");
+			const auto* al = cf->find("alpha");
+			if (!to || !to->is_number() || to->as_number() < 0.0)
+			{
+				set_err(error, panim_error_schema, "crossfade.to must be a clip index >= 0");
+				return false;
+			}
+			xf.to_clip_index = static_cast<u32>(to->as_number());
+			if (tt)
+			{
+				if (!tt->is_number() || !std::isfinite(tt->as_number()) || tt->as_number() < 0.0)
+				{
+					set_err(error, panim_error_schema, "crossfade.toTime must be a finite number >= 0");
+					return false;
+				}
+				xf.to_time = static_cast<f32>(tt->as_number());
+			}
+			if (!al || !al->is_number() || !std::isfinite(al->as_number()) || al->as_number() < 0.0 || al->as_number() > 1.0)
+			{
+				set_err(error, panim_error_schema, "crossfade.alpha must be in [0, 1]");
+				return false;
+			}
+			xf.alpha = static_cast<f32>(al->as_number());
+			doc.crossfade = xf;
 		}
 
 		if (const auto* layers = root.find("layers"); layers)
@@ -162,6 +338,39 @@ namespace primal::animation
 				{
 					std::strncpy(entry.name, nm->as_string().c_str(), sizeof(entry.name) - 1);
 					entry.name[sizeof(entry.name) - 1] = '\0';
+				}
+				// ---- kind（schemaVersion=2）：fk 默认；ik 为 IK 目标层 ----
+				if (const auto* kd = lv->find("kind"); kd)
+				{
+					if (!kd->is_string())
+					{
+						set_err(error, panim_error_schema, "kind must be a string (fk|ik)");
+						return false;
+					}
+					const std::string& ks = kd->as_string();
+					if (ks == "ik") entry.kind = anim_layer_kind::ik;
+					else if (ks == "fk") entry.kind = anim_layer_kind::fk;
+					else
+					{
+						set_err(error, panim_error_kind_unknown, "unknown layer kind (expected fk|ik)");
+						return false;
+					}
+					if (!v2)
+					{
+						set_err(error, panim_error_schema, "kind requires schemaVersion 2");
+						return false;
+					}
+				}
+				if (entry.kind == anim_layer_kind::ik)
+				{
+					if (!parse_ik_layer_fields(*lv, entry, error)) return false;
+					doc.layers.push_back(std::move(entry));
+					continue;
+				}
+				if (lv->find("chain") || lv->find("target") || lv->find("pole") || lv->find("space"))
+				{
+					set_err(error, panim_error_schema, "chain/target/pole/space apply only to kind=ik (schemaVersion 2)");
+					return false;
 				}
 				if (const auto* ci = lv->find("clipIndex"); ci && ci->is_number())
 				{

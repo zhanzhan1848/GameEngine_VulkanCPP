@@ -4,6 +4,7 @@
 #include "Animation/AnimGltf.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -91,6 +92,89 @@ namespace
 		return c;
 	}
 
+	// 仅含一个 pelvis 平移轨（常量 x）的 clip：用作 crossfade 目标。
+	primal::animation::clip_data MakeConstPelvisClip(float x)
+	{
+		using namespace primal::animation;
+		clip_data c{};
+		std::strncpy(c.name, "to", sizeof(c.name) - 1);
+		c.duration = 1.f;
+		anim_track t{};
+		t.joint = 0; t.target = 0; t.interpolation = 1;
+		t.times = { 0.f, 1.f };
+		t.values = { x, 0.f, 0.f, x, 0.f, 0.f };
+		c.tracks.push_back(t);
+		return c;
+	}
+
+	// 无轨道 clip：姿态 = bind（IK 测试的基底）。
+	primal::animation::clip_data MakeRestClip(float duration)
+	{
+		using namespace primal::animation;
+		clip_data c{};
+		std::strncpy(c.name, "rest", sizeof(c.name) - 1);
+		c.duration = duration;
+		return c;
+	}
+
+	// 三关节臂：shoulder(root) ─ elbow(bind ty=1) ─ hand(bind ty=1)；bind 末端 (0,2,0)。
+	primal::animation::skeleton_data MakeArmSkeleton()
+	{
+		using namespace primal::animation;
+		skeleton_data sk{};
+		sk.joints.resize(3);
+		auto init_joint = [](skeleton_joint& j, const char* name, u32 parent, float ty) {
+			std::memset(&j, 0, sizeof(j));
+			std::strncpy(j.name, name, sizeof(j.name) - 1);
+			j.parent = parent;
+			j.bind_translation[1] = ty;
+			j.bind_rotation[3] = 1.f;
+			j.bind_scale[0] = j.bind_scale[1] = j.bind_scale[2] = 1.f;
+			j.inverse_bind[0] = j.inverse_bind[5] = j.inverse_bind[10] = j.inverse_bind[15] = 1.f;
+		};
+		init_joint(sk.joints[0], "shoulder", invalid_joint, 0.f);
+		init_joint(sk.joints[1], "elbow", 0u, 1.f);
+		init_joint(sk.joints[2], "hand", 1u, 1.f);
+		return sk;
+	}
+
+	// RigProfile：单条 IK 链 {0,1,2}（twoBone=0 / fabrik=1 / ccd=2）。
+	primal::animation::rig_profile MakeArmRig(const char* chain_name, u32 solver)
+	{
+		using namespace primal::animation;
+		rig_profile rig{};
+		rig_ik_chain c{};
+		std::strncpy(c.name, chain_name, sizeof(c.name) - 1);
+		c.joints = { 0u, 1u, 2u };
+		c.effector = 2u;
+		c.solver = solver;
+		rig.ik_chains.push_back(c);
+		return rig;
+	}
+
+	struct IkKeyDef { float time, x, y, z, weight; };
+
+	primal::animation::anim_layer_entry MakeIkLayer(const char* name, const char* chain, const std::vector<IkKeyDef>& keys)
+	{
+		using namespace primal::animation;
+		anim_layer_entry e{};
+		e.kind = anim_layer_kind::ik;
+		std::strncpy(e.name, name, sizeof(e.name) - 1);
+		std::strncpy(e.chain, chain, sizeof(e.chain) - 1);
+		e.weight = 1.f;
+		for (const IkKeyDef& k : keys)
+		{
+			anim_ik_key key{};
+			key.time = k.time;
+			key.target[0] = k.x;
+			key.target[1] = k.y;
+			key.target[2] = k.z;
+			key.weight = k.weight;
+			e.ik_keys.push_back(key);
+		}
+		return e;
+	}
+
 	std::string ReplaceAll(std::string s, const std::string& from, const std::string& to)
 	{
 		size_t pos = 0;
@@ -115,7 +199,7 @@ namespace
 	{
 		using namespace primal::animation;
 		gltf_error err{};
-		CHECK(bake_layered_clip(sk, clips, base_index, layers, fps, baked, err), "bake ok");
+		CHECK(bake_layered_clip(sk, clips, base_index, layers, nullptr, fps, baked, err), "bake ok");
 		if (err.code != gltf_ok) std::cerr << "  bake error: " << err.message << "\n";
 		gltf_error werr{};
 		CHECK(write_baked_gltf(sk, baked, json, werr), "write glTF ok");
@@ -187,7 +271,7 @@ int main()
 
 		baked_clip baked{};
 		gltf_error err{};
-		CHECK(bake_layered_clip(sk, clips, 0, &layers, 10.f, baked, err), "layered bake ok");
+		CHECK(bake_layered_clip(sk, clips, 0, &layers, nullptr, 10.f, baked, err), "layered bake ok");
 		CHECK(baked.locals.size() == baked.frame_count() * 2u * 10u, "layered bake locals sized frames*joints*10");
 		if (baked.locals.size() >= 20u)
 		{
@@ -261,6 +345,137 @@ int main()
 		}
 	}
 
+	// B4.1：IK 求解器直接回归（回归点：中间插值目标 TwoBone 曾静默错误；权重语义统一）
+	{
+		const skeleton_data sk{ MakeArmSkeleton() };
+		auto make_bind_locals = [&sk]() {
+			std::vector<f32> l(3u * 10u, 0.f);
+			for (u32 j{ 0 }; j < 3; ++j)
+			{
+				const auto& jt{ sk.joints[j] };
+				std::memcpy(&l[j * 10], jt.bind_translation, sizeof(jt.bind_translation));
+				std::memcpy(&l[j * 10 + 3], jt.bind_rotation, sizeof(jt.bind_rotation));
+				std::memcpy(&l[j * 10 + 7], jt.bind_scale, sizeof(jt.bind_scale));
+			}
+			return l;
+		};
+		auto solve_with = [&sk](u32 solver, std::vector<f32>& l, const float target[3], float weight) {
+			ik_chain chain{};
+			chain.joints = { 0u, 1u, 2u };
+			chain.solver = solver;
+			ik_solve_input in{};
+			in.skeleton = &sk;
+			in.locals = l.data();
+			in.chain = &chain;
+			in.target[0] = target[0]; in.target[1] = target[1]; in.target[2] = target[2];
+			in.pole[0] = 0.f; in.pole[1] = 1.f; in.pole[2] = 0.f;
+			in.weight = weight;
+			return solver == 0u ? solve_two_bone_ik(in) : (solver == 1u ? solve_fabrik_ik(in) : solve_ccd_ik(in));
+		};
+		const char* solver_names[]{ "twoBone", "fabrik" };
+
+		// (a) 沿 (1,1,0)→(0,1.5,0) 的 11 个插值目标：全部须 reached 且末端 ≤ 1e-4
+		for (u32 solver{ 0 }; solver < 2; ++solver)
+		{
+			for (int s{ 0 }; s <= 10; ++s)
+			{
+				const float a{ s / 10.f };
+				const float t[3]{ 1.f + (0.f - 1.f) * a, 1.f + (1.5f - 1.f) * a, 0.f };
+				std::vector<f32> l{ make_bind_locals() };
+				const ik_state st{ solve_with(solver, l, t, 1.f) };
+				std::vector<f32> g(3u * 16u, 0.f);
+				compute_globals_from_locals(sk, l.data(), g.data());
+				const float ex{ g[2 * 16 + 12] - t[0] }, ey{ g[2 * 16 + 13] - t[1] }, ez{ g[2 * 16 + 14] - t[2] };
+				const float err{ std::sqrt(ex * ex + ey * ey + ez * ez) };
+				CHECK(st == ik_state::reached && err <= 1e-4f,
+					std::string("B4.1 sweep reaches interpolated target: ") + solver_names[solver] +
+					" a=" + std::to_string(a) + " err=" + std::to_string(err));
+			}
+		}
+
+		// (b) 权重语义（三种求解器一致）：w=0 逐位回 FK；w=0.5 的关节 T 为 FK 与满权重的线性中点
+		const float target[3]{ 0.5f, 1.25f, 0.f };
+		for (u32 solver{ 0 }; solver < 3; ++solver)
+		{
+			const char* name{ solver == 0u ? "twoBone" : (solver == 1u ? "fabrik" : "ccd") };
+			const std::vector<f32> fk{ make_bind_locals() };
+			std::vector<f32> zero{ make_bind_locals() };
+			std::vector<f32> half{ make_bind_locals() };
+			std::vector<f32> full{ make_bind_locals() };
+			solve_with(solver, zero, target, 0.f);
+			solve_with(solver, half, target, 0.5f);
+			solve_with(solver, full, target, 1.f);
+
+			bool zero_is_fk{ true };
+			for (size_t k{ 0 }; k < fk.size(); ++k)
+				if (std::fabs(zero[k] - fk[k]) > 1e-6f) zero_is_fk = false;
+			CHECK(zero_is_fk, std::string("B4.1 weight 0 returns FK: ") + name);
+
+			bool half_is_midpoint{ true };
+			for (u32 j{ 0 }; j < 3; ++j)
+				for (u32 k{ 0 }; k < 3; ++k)
+					if (std::fabs(half[j * 10 + k] - 0.5f * (fk[j * 10 + k] + full[j * 10 + k])) > 1e-5f)
+						half_is_midpoint = false;
+			CHECK(half_is_midpoint, std::string("B4.1 weight 0.5 translation is FK/IK midpoint: ") + name);
+		}
+	}
+
+	// ---- B4.1：真实 .prig.json 解析 → IK 烘焙（非手工构造 rig；覆盖 twoBone 与 fabrik 分派）----
+	{
+		const skeleton_data sk = MakeArmSkeleton();
+		const std::vector<clip_data> clips{ MakeRestClip(1.f) };
+		const char* rig_json_fmt = R"JSON({ "schemaVersion": 1, "skeletonPath": "", "semanticJoints": { "hand": "hand" },
+			"ikChains": [ { "name": "arm_r", "joints": ["shoulder", "elbow", "hand"], "solver": "%s" } ], "lookAts": [] })JSON";
+		// 目标 A：一般位置；目标 B：与直臂（bind 姿态）共线——FABRIK 退化破对称回归（原先停在直臂不动）。
+		const float targets[][3]{ { 1.f, 1.f, 0.f }, { 0.f, 1.5f, 0.f } };
+		for (const char* solver : { "twoBone", "fabrik" })
+		{
+			for (const auto& t : targets)
+			{
+				char rig_json[512]{};
+				std::snprintf(rig_json, sizeof(rig_json), rig_json_fmt, solver);
+				rig_profile rig{};
+				rig_parse_error rerr{};
+				CHECK(parse_rig_profile(rig_json, std::strlen(rig_json), sk, rig, rerr) && rerr.code == rig_error_ok,
+					"B4.1 rig json parses");
+				if (rerr.code != rig_error_ok) continue;
+
+				anim_layer_doc layers{};
+				layers.layers.push_back(MakeIkLayer("hand_ik", "arm_r", { { 0.f, t[0], t[1], t[2], 1.f } }));
+				baked_clip baked{};
+				gltf_error err{};
+				const std::string tag{ std::string(solver) + " target(" + std::to_string(t[0]) + "," +
+					std::to_string(t[1]) + "," + std::to_string(t[2]) + ")" };
+				CHECK(bake_layered_clip(sk, clips, 0, &layers, &rig, 10.f, baked, err) && err.code == gltf_ok,
+					"B4.1 IK bake from parsed rig ok: " + tag);
+				if (err.code != gltf_ok) continue;
+
+				std::vector<float> globals(3u * 16u, 0.f);
+				compute_globals_from_locals(sk, &baked.locals[0], globals.data());
+				const float ex = globals[2 * 16 + 12] - t[0], ey = globals[2 * 16 + 13] - t[1], ez = globals[2 * 16 + 14] - t[2];
+				const float dist = std::sqrt(ex * ex + ey * ey + ez * ez);
+				CHECK(dist <= 1e-4f, "B4.1 parsed-rig tip reaches target: " + tag);
+				CHECK(baked.ik_clamped_frames == 0u, "B4.1 in-reach target not counted as clamped: " + tag);
+			}
+		}
+
+		// 超出臂长（臂长 2）：伸直到极限，合法；每帧计数，不报错。
+		{
+			char rig_json[512]{};
+			std::snprintf(rig_json, sizeof(rig_json), rig_json_fmt, "twoBone");
+			rig_profile rig{};
+			rig_parse_error rerr{};
+			CHECK(parse_rig_profile(rig_json, std::strlen(rig_json), sk, rig, rerr), "B4.1 rig parses (beyond reach)");
+			anim_layer_doc layers{};
+			layers.layers.push_back(MakeIkLayer("hand_ik", "arm_r", { { 0.f, 3.f, 0.f, 0.f, 1.f } }));
+			baked_clip baked{};
+			gltf_error err{};
+			CHECK(bake_layered_clip(sk, clips, 0, &layers, &rig, 10.f, baked, err) && err.code == gltf_ok,
+				"B4.1 beyond-reach target bakes (stretch to limit)");
+			CHECK(baked.ik_clamped_frames == baked.frame_count(), "B4.1 beyond-reach frames counted as clamped");
+		}
+	}
+
 	// ---- 错误路径：结构化错误码 ----
 	{
 		const skeleton_data sk = MakeSkeleton();
@@ -289,9 +504,118 @@ int main()
 
 		baked_clip b2{};
 		gltf_error berr{};
-		CHECK(!bake_layered_clip(sk, clips, 0, nullptr, 0.f, b2, berr) && berr.code == gltf_err_input, "fps=0 → input error");
-		CHECK(!bake_layered_clip(sk, clips, 0, nullptr, 300.f, b2, berr) && berr.code == gltf_err_input, "fps>240 → input error");
-		CHECK(!bake_layered_clip(sk, clips, 5, nullptr, 10.f, b2, berr) && berr.code == gltf_err_input, "bad base clip index → input error");
+		CHECK(!bake_layered_clip(sk, clips, 0, nullptr, nullptr, 0.f, b2, berr) && berr.code == gltf_err_input, "fps=0 → input error");
+		CHECK(!bake_layered_clip(sk, clips, 0, nullptr, nullptr, 300.f, b2, berr) && berr.code == gltf_err_input, "fps>240 → input error");
+		CHECK(!bake_layered_clip(sk, clips, 5, nullptr, nullptr, 10.f, b2, berr) && berr.code == gltf_err_input, "bad base clip index → input error");
+	}
+
+	// ---- B4.1：crossfade 基底（alpha 常量，base@t ↔ to@(to_time+t)）----
+	{
+		const skeleton_data sk = MakeSkeleton();
+		std::vector<clip_data> clips{ MakeBaseClip(1.f), MakeConstPelvisClip(2.f) };
+		anim_layer_doc layers{};
+		layers.crossfade.enabled = true;
+		layers.crossfade.to_clip_index = 1;
+		layers.crossfade.to_time = 0.f;
+		layers.crossfade.alpha = 0.5f;
+
+		baked_clip baked{};
+		std::string json;
+		if (BakeAndWrite(sk, clips, 0, &layers, 10.f, baked, json))
+		{
+			// base pelvis x(0)=0，to pelvis x=2 → 50% 混合 = 1.0
+			CHECK(Near(baked.locals[0], 1.f), "B4.1 crossfade 50% pelvis x = 1.0 at t=0");
+			gltf_check_report rep{};
+			CHECK(check_gltf_roundtrip(sk, json.data(), json.size(), &layers, &baked, rep) && rep.ok, "crossfade bake round-trip ok");
+		}
+
+		layers.crossfade.alpha = 1.f;
+		baked_clip full{};
+		gltf_error ferr{};
+		CHECK(bake_layered_clip(sk, clips, 0, &layers, nullptr, 10.f, full, ferr) && Near(full.locals[0], 2.f),
+			"B4.1 crossfade alpha=1 → to clip pose");
+
+		layers.crossfade.alpha = 0.f;
+		baked_clip zero{};
+		gltf_error zerr{};
+		CHECK(bake_layered_clip(sk, clips, 0, &layers, nullptr, 10.f, zero, zerr) && Near(zero.locals[0], 0.f),
+			"B4.1 crossfade alpha=0 → base clip pose");
+
+		layers.crossfade.to_clip_index = 9;
+		baked_clip bad{};
+		gltf_error berr{};
+		CHECK(!bake_layered_clip(sk, clips, 0, &layers, nullptr, 10.f, bad, berr) && berr.code == gltf_err_input,
+			"B4.1 crossfade bad target clip → input error");
+	}
+
+	// ---- B4.1：IK 层烘焙（TwoBone：末端到达目标 ≤ 1e-4；确定性；round-trip 可对账）----
+	{
+		const skeleton_data sk = MakeArmSkeleton();
+		const std::vector<clip_data> clips{ MakeRestClip(1.f) };
+		const rig_profile rig = MakeArmRig("arm", 0);
+
+		anim_layer_doc layers{};
+		layers.layers.push_back(MakeIkLayer("hand_ik", "arm", { { 0.f, 1.f, 1.f, 0.f, 1.f }, { 1.f, 0.f, 1.5f, 0.f, 1.f } }));
+
+		baked_clip baked{};
+		gltf_error err{};
+		CHECK(bake_layered_clip(sk, clips, 0, &layers, &rig, 10.f, baked, err), "B4.1 IK bake ok");
+		if (err.code == gltf_ok && baked.frame_count() >= 2u)
+		{
+			const u32 F = baked.frame_count();
+			for (u32 f : { 0u, F - 1u })
+			{
+				// 目标在关键帧上（时间钳制）：f=0 → (1,1,0)，末帧 → (0,1.5,0)
+				const float tgt[3]{ f == 0u ? 1.f : 0.f, f == 0u ? 1.f : 1.5f, 0.f };
+				std::vector<float> globals(3u * 16u, 0.f);
+				compute_globals_from_locals(sk, &baked.locals[static_cast<size_t>(f) * 3u * 10u], globals.data());
+				const float tip[3]{ globals[2 * 16 + 12], globals[2 * 16 + 13], globals[2 * 16 + 14] };
+				CHECK(Near(tip[0], tgt[0]) && Near(tip[1], tgt[1]) && Near(tip[2], tgt[2]),
+					"B4.1 TwoBone tip reaches target within 1e-4");
+			}
+		}
+
+		// 确定性：同输入两次烘焙逐位一致
+		baked_clip again{};
+		gltf_error aerr{};
+		CHECK(bake_layered_clip(sk, clips, 0, &layers, &rig, 10.f, again, aerr) && again.locals == baked.locals,
+			"B4.1 IK bake deterministic (bitwise)");
+
+		// round-trip：IK 结果写入 glTF 的逐帧 TRS，重导入对账 ≤ 1e-4
+		std::string json;
+		gltf_error werr{};
+		CHECK(write_baked_gltf(sk, baked, json, werr), "B4.1 IK glTF written");
+		gltf_check_report rep{};
+		CHECK(check_gltf_roundtrip(sk, json.data(), json.size(), &layers, &baked, rep) && rep.ok && rep.max_error <= 1e-4f,
+			"B4.1 IK-baked round-trip ok");
+
+		// weight=0 → 与 FK 一致（末端保持 bind 位置 (0,2,0)）
+		anim_layer_doc off{};
+		off.layers.push_back(MakeIkLayer("hand_ik", "arm", { { 0.f, 1.f, 1.f, 0.f, 0.f } }));
+		baked_clip fk{};
+		gltf_error ferr{};
+		CHECK(bake_layered_clip(sk, clips, 0, &off, &rig, 10.f, fk, ferr), "B4.1 IK weight=0 bake ok");
+		if (ferr.code == gltf_ok)
+		{
+			std::vector<float> globals(3u * 16u, 0.f);
+			compute_globals_from_locals(sk, &fk.locals[0], globals.data());
+			CHECK(Near(globals[2 * 16 + 12], 0.f) && Near(globals[2 * 16 + 13], 2.f) && Near(globals[2 * 16 + 14], 0.f),
+				"B4.1 IK weight=0 keeps FK tip at bind position");
+		}
+
+		// 错误路径：ik 层无 rig / 链名不存在 / 链非法
+		baked_clip eb{};
+		gltf_error ee{};
+		CHECK(!bake_layered_clip(sk, clips, 0, &layers, nullptr, 10.f, eb, ee) && ee.code == gltf_err_input,
+			"B4.1 ik layer without rig → input error");
+		anim_layer_doc missing{};
+		missing.layers.push_back(MakeIkLayer("hand_ik", "no_such_chain", { { 0.f, 1.f, 1.f, 0.f, 1.f } }));
+		CHECK(!bake_layered_clip(sk, clips, 0, &missing, &rig, 10.f, eb, ee) && ee.code == gltf_err_input,
+			"B4.1 unknown chain name → input error");
+		rig_profile bad_rig = MakeArmRig("arm", 0);
+		bad_rig.ik_chains[0].joints = { 0u, 1u };	// twoBone 须 3 关节
+		CHECK(!bake_layered_clip(sk, clips, 0, &layers, &bad_rig, 10.f, eb, ee) && ee.code == gltf_err_input,
+			"B4.1 invalid chain for skeleton → input error");
 	}
 
 	if (g_failures)

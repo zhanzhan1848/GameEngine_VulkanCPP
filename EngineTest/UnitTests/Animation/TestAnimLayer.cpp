@@ -158,6 +158,61 @@ int main()
 			&& err.code == panim_error_mode_unknown, "reject unknown mode");
 	}
 
+	// ---- 6) schemaVersion=2：IK 层 + 顶层 crossfade（S4-B4.1）与版本纪律 ----
+	{
+		const char* v2 = R"JSON({
+			"schemaVersion": 2,
+			"baseClipIndex": 0,
+			"crossfade": { "to": 1, "toTime": 0.25, "alpha": 0.5 },
+			"layers": [
+				{ "name": "hand_ik", "kind": "ik", "chain": "arm", "weight": 0.8, "space": "root",
+				  "pole": [0, 0, 1],
+				  "target": [ { "time": 0, "x": 1, "y": 1, "z": 0 },
+				              { "time": 1, "x": 0.5, "y": 1.2, "z": 0, "weight": 0.5 } ] }
+			]
+		})JSON";
+		anim_layer_doc doc{};
+		anim_layer_parse_error err{};
+		CHECK(parse_anim_layer_doc(v2, std::strlen(v2), sk, doc, err), "parse valid v2 panim");
+		CHECK(doc.schema_version == 2u, "schema_version 2 preserved");
+		CHECK(doc.crossfade.enabled && doc.crossfade.to_clip_index == 1u, "crossfade target parsed");
+		CHECK(Near(doc.crossfade.to_time, 0.25f) && Near(doc.crossfade.alpha, 0.5f), "crossfade toTime/alpha parsed");
+		CHECK(doc.layers.size() == 1u && doc.layers[0].kind == anim_layer_kind::ik, "ik layer kind parsed");
+		CHECK(std::strcmp(doc.layers[0].chain, "arm") == 0 && Near(doc.layers[0].weight, 0.8f), "ik chain + weight parsed");
+		CHECK(Near(doc.layers[0].pole[2], 1.f), "pole parsed");
+		CHECK(doc.layers[0].ik_keys.size() == 2u && Near(doc.layers[0].ik_keys[1].weight, 0.5f), "ik keys parsed");
+		CHECK(doc.layers[0].joint_mask.empty(), "ik layer carries no mask");
+
+		auto expect_err = [&](const char* json, u32 code, const char* msg) {
+			anim_layer_doc d{};
+			anim_layer_parse_error e{};
+			const bool ok = parse_anim_layer_doc(json, std::strlen(json), sk, d, e);
+			CHECK(!ok && e.code == code, msg);
+		};
+		// v1 文档不得携带 v2 字段（版本纪律：不静默忽略）
+		expect_err(R"JSON({"schemaVersion":1,"layers":[{"name":"x","kind":"ik","chain":"arm","target":[{"time":0,"x":0,"y":0,"z":0}]}]})JSON",
+			panim_error_schema, "v1 rejects kind");
+		expect_err(R"JSON({"schemaVersion":1,"crossfade":{"to":0,"alpha":0.5}})JSON",
+			panim_error_schema, "v1 rejects crossfade");
+		expect_err(R"JSON({"schemaVersion":3})JSON", panim_error_schema, "unknown schemaVersion rejected");
+		expect_err(R"JSON({"schemaVersion":2,"layers":[{"name":"x","kind":"spline"}]})JSON",
+			panim_error_kind_unknown, "unknown kind rejected");
+		expect_err(R"JSON({"schemaVersion":2,"layers":[{"name":"x","kind":"fk","chain":"arm"}]})JSON",
+			panim_error_schema, "fk layer rejects ik-only fields");
+		expect_err(R"JSON({"schemaVersion":2,"layers":[{"name":"x","kind":"ik","target":[{"time":0,"x":0,"y":0,"z":0}]}]})JSON",
+			panim_error_ik_invalid, "ik layer requires chain");
+		expect_err(R"JSON({"schemaVersion":2,"layers":[{"name":"x","kind":"ik","chain":"arm","space":"world","target":[{"time":0,"x":0,"y":0,"z":0}]}]})JSON",
+			panim_error_space_unsupported, "space=world rejected by offline bake");
+		expect_err(R"JSON({"schemaVersion":2,"layers":[{"name":"x","kind":"ik","chain":"arm","mask":["upper_arm"],"target":[{"time":0,"x":0,"y":0,"z":0}]}]})JSON",
+			panim_error_ik_invalid, "ik layer rejects mask");
+		expect_err(R"JSON({"schemaVersion":2,"layers":[{"name":"x","kind":"ik","chain":"arm","target":[{"time":1,"x":0,"y":0,"z":0},{"time":1,"x":1,"y":0,"z":0}]}]})JSON",
+			panim_error_ik_invalid, "ik target times must be strictly increasing");
+		expect_err(R"JSON({"schemaVersion":2,"layers":[{"name":"x","kind":"ik","chain":"arm","target":[]}]})JSON",
+			panim_error_ik_invalid, "ik layer requires target keys");
+		expect_err(R"JSON({"schemaVersion":2,"crossfade":{"to":1,"alpha":1.5}})JSON",
+			panim_error_schema, "crossfade alpha out of [0,1] rejected");
+	}
+
 	if (g_failures)
 	{
 		std::cerr << g_failures << " failure(s)\n";

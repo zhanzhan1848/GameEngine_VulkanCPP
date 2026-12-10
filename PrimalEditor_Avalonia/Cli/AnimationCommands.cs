@@ -33,6 +33,57 @@ public sealed class AnimationCommands
         return Path.GetFullPath(Path.Combine(root, path));
     }
 
+    private static AnimLayerDocument LoadOrNewDocument(string full)
+    {
+        if (!File.Exists(full))
+        {
+            var dir = Path.GetDirectoryName(full);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            return new AnimLayerDocument();
+        }
+        var (loaded, err) = AnimLayerDocument.Load(File.ReadAllText(full));
+        return loaded ?? throw CliError.InvalidParams($".panim.json 加载失败: {err}");
+    }
+
+    private static AnimLayerDocument RequireDocument(string full, string path)
+    {
+        if (!File.Exists(full))
+            throw CliError.NotFound($"AnimLayerDoc '{path}'", "确认 .panim.json 路径存在，或先用 anim.layer.add 创建");
+        var (loaded, err) = AnimLayerDocument.Load(File.ReadAllText(full));
+        return loaded ?? throw CliError.InvalidParams($".panim.json 加载失败: {err}");
+    }
+
+    private static (HashSet<string> Joints, HashSet<string> Chains) LoadRigIndex(Project project, string rigPath)
+    {
+        var fullRig = ResolvePath(project, rigPath);
+        if (!File.Exists(fullRig))
+            throw CliError.NotFound($"RigProfile '{rigPath}'", "确认 .prig.json 路径存在");
+
+        JsonObject? rigNode;
+        try { rigNode = JsonNode.Parse(File.ReadAllText(fullRig)) as JsonObject; }
+        catch (JsonException ex) { throw CliError.InvalidParams($".prig.json 解析失败: {ex.Message}"); }
+
+        var joints = new HashSet<string>(StringComparer.Ordinal);
+        if (rigNode?["semanticJoints"] is JsonObject sj)
+        {
+            foreach (var kv in sj)
+            {
+                joints.Add(kv.Key);
+                if (kv.Value != null) joints.Add(kv.Value.ToString());
+            }
+        }
+
+        var chains = new HashSet<string>(StringComparer.Ordinal);
+        if (rigNode?["ikChains"] is JsonArray ic)
+        {
+            foreach (var item in ic)
+            {
+                if (item is JsonObject co && co["name"] != null) chains.Add(co["name"]!.ToString());
+            }
+        }
+        return (joints, chains);
+    }
+
     [CliCommand("rig.inspect",
         Description = "检查 .prig.json（RigProfile）内容：返回 skeletonPath、语义别名映射、IK 链与 LookAt 列表。" +
                       "path 可为相对项目根或绝对路径；文件不存在或 JSON 非法时返回错误。",
@@ -174,6 +225,9 @@ public sealed class AnimationCommands
 
         var trimmedName = name.Trim();
         var existing = doc.Layers.FirstOrDefault(l => l.Name == trimmedName);
+        if (existing != null && existing.IsIk)
+            throw CliError.InvalidParams($"层 '{trimmedName}' 为 ik 层，不能用 anim.layer.add 改写",
+                "使用 anim.ik.add / anim.ik.key.add 修改 ik 层");
         if (existing != null)
         {
             existing.ClipIndex = clipIndex;
@@ -237,9 +291,192 @@ public sealed class AnimationCommands
         };
     }
 
+    [CliCommand("anim.ik.add",
+        Description = "向 .panim.json 新增或更新一个 IK 目标层（kind=ik）。首次写入会把文档升级为 schemaVersion=2。" +
+                      "chain 为 .prig.json 的 ikChains 名（anim.validate 传 rigPath 时校验）；pole 为 \"x,y,z\" 极向量（缺省 0,1,0）。" +
+                      "IK 层仅支持 override，不支持骨骼遮罩（作用域由 chain 决定）。目标关键帧用 anim.ik.key.add 添加。" +
+                      "同名层若为 fk 层则拒绝（INVALID_PARAMS），不静默改写。weight 单位 [0,1]。",
+        Example = """{"path":"Content/Anim/hero.panim.json","name":"hand_ik","chain":"arm_r","weight":1,"pole":"0,1,0"}""")]
+    public object AnimIkAdd(string path, string name, string chain, float weight = 1f, string? pole = null)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(chain))
+            throw CliError.InvalidParams("path、name、chain 均不能为空");
+        if (float.IsNaN(weight) || float.IsInfinity(weight) || weight < 0f || weight > 1f)
+            throw CliError.InvalidParams($"weight 必须在 [0,1] 范围内（收到 {weight}）");
+
+        float[]? poleValues = null;
+        if (!string.IsNullOrWhiteSpace(pole))
+        {
+            var parts = pole.Split(',', StringSplitOptions.TrimEntries);
+            if (parts.Length != 3
+                || !float.TryParse(parts[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var px)
+                || !float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var py)
+                || !float.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var pz)
+                || !float.IsFinite(px) || !float.IsFinite(py) || !float.IsFinite(pz))
+            {
+                throw CliError.InvalidParams($"pole 必须为 \"x,y,z\" 三个有限数（收到 '{pole}'）");
+            }
+            poleValues = new[] { px, py, pz };
+        }
+
+        var project = RequireProject();
+        var full = ResolvePath(project, path);
+        var doc = LoadOrNewDocument(full);
+        var trimmedName = name.Trim();
+        var trimmedChain = chain.Trim();
+
+        var existing = doc.Layers.FirstOrDefault(l => l.Name == trimmedName);
+        if (existing != null && !existing.IsIk)
+            throw CliError.InvalidParams($"层 '{trimmedName}' 已存在且为 fk 层，不能用 anim.ik.add 改写",
+                "换一个层名，或先删除该 fk 层");
+
+        var upgraded = doc.SchemaVersion != AnimLayerDocument.IkSchemaVersion;
+        doc.SchemaVersion = AnimLayerDocument.IkSchemaVersion;
+
+        if (existing != null)
+        {
+            existing.Chain = trimmedChain;
+            existing.Weight = weight;
+            existing.Pole = poleValues;
+            existing.Mode = "override";
+            existing.Mask = new List<string>();
+        }
+        else
+        {
+            doc.Layers.Add(new AnimLayerEntry
+            {
+                Name = trimmedName,
+                ClipIndex = 0,
+                Mode = "override",
+                Weight = weight,
+                Mask = new List<string>(),
+                Kind = "ik",
+                Chain = trimmedChain,
+                Pole = poleValues,
+                Target = new List<AnimIkTargetKeyEntry>(),
+            });
+        }
+
+        File.WriteAllText(full, doc.Serialize());
+        var layer = doc.Layers.First(l => l.Name == trimmedName);
+        return new
+        {
+            path = full,
+            layer = trimmedName,
+            schemaVersion = doc.SchemaVersion,
+            schemaUpgraded = upgraded,
+            keyCount = layer.Target?.Count ?? 0,
+            layerCount = doc.Layers.Count,
+        };
+    }
+
+    [CliCommand("anim.ik.key.add",
+        Description = "向已存在的 ik 层追加或更新一个目标关键帧。time 单位秒（≥0），x/y/z 单位米（骨架根空间），weight ∈ [0,1]。" +
+                      "同一 time 的关键帧会被更新；保存时按 time 升序排列。层不存在返回 NOT_FOUND，层为 fk 层返回 INVALID_PARAMS。",
+        Example = """{"path":"Content/Anim/hero.panim.json","layer":"hand_ik","time":0.5,"x":0.4,"y":1.2,"z":0.1,"weight":1}""")]
+    public object AnimIkKeyAdd(string path, string layer, float time, float x, float y, float z, float weight = 1f)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(layer))
+            throw CliError.InvalidParams("path 和 layer 不能为空");
+        if (!float.IsFinite(time) || time < 0f)
+            throw CliError.InvalidParams($"time 须为有限非负数（收到 {time}）");
+        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
+            throw CliError.InvalidParams("x、y、z 须为有限数");
+        if (!float.IsFinite(weight) || weight < 0f || weight > 1f)
+            throw CliError.InvalidParams($"weight 必须在 [0,1] 范围内（收到 {weight}）");
+
+        var project = RequireProject();
+        var full = ResolvePath(project, path);
+        var doc = RequireDocument(full, path);
+        var trimmedLayer = layer.Trim();
+        var target = doc.Layers.FirstOrDefault(l => l.Name == trimmedLayer)
+            ?? throw CliError.NotFound($"层 '{trimmedLayer}'", "先用 anim.ik.add 创建 ik 层");
+        if (!target.IsIk)
+            throw CliError.InvalidParams($"层 '{trimmedLayer}' 不是 ik 层，不能添加目标关键帧", "目标关键帧只属于 kind=ik 层");
+
+        target.Target ??= new List<AnimIkTargetKeyEntry>();
+        var key = target.Target.FirstOrDefault(k => k.Time == time);
+        if (key != null)
+        {
+            key.X = x;
+            key.Y = y;
+            key.Z = z;
+            key.Weight = weight;
+        }
+        else
+        {
+            target.Target.Add(new AnimIkTargetKeyEntry { Time = time, X = x, Y = y, Z = z, Weight = weight });
+        }
+        target.Target.Sort((a, b) => a.Time.CompareTo(b.Time));
+
+        File.WriteAllText(full, doc.Serialize());
+        return new
+        {
+            path = full,
+            layer = trimmedLayer,
+            keyCount = target.Target.Count,
+        };
+    }
+
+    [CliCommand("anim.crossfade.set",
+        Description = "设置 .panim.json 顶层 crossfade（首次写入升级为 schemaVersion=2）。基础姿态 = 混合(base@t, clips[to]@(toTime+t), alpha)；" +
+                      "to 为 clip 序号（≥0），toTime 单位秒（≥0，缺省 0），alpha 为常量 ∈ [0,1]（0=全 base，1=全 to）。烘焙导出时生效。",
+        Example = """{"path":"Content/Anim/hero.panim.json","to":1,"toTime":0,"alpha":0.5}""")]
+    public object AnimCrossfadeSet(string path, int to, float alpha, float toTime = 0f)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw CliError.InvalidParams("path 不能为空");
+        if (to < 0)
+            throw CliError.InvalidParams($"to 不能为负数（收到 {to}）");
+        if (!float.IsFinite(toTime) || toTime < 0f)
+            throw CliError.InvalidParams($"toTime 须为有限非负数（收到 {toTime}）");
+        if (!float.IsFinite(alpha) || alpha < 0f || alpha > 1f)
+            throw CliError.InvalidParams($"alpha 必须在 [0,1] 范围内（收到 {alpha}）");
+
+        var project = RequireProject();
+        var full = ResolvePath(project, path);
+        var doc = LoadOrNewDocument(full);
+        var upgraded = doc.SchemaVersion != AnimLayerDocument.IkSchemaVersion;
+        doc.SchemaVersion = AnimLayerDocument.IkSchemaVersion;
+        doc.Crossfade = new AnimCrossfadeEntry { To = to, ToTime = toTime, Alpha = alpha };
+
+        File.WriteAllText(full, doc.Serialize());
+        return new
+        {
+            path = full,
+            schemaVersion = doc.SchemaVersion,
+            schemaUpgraded = upgraded,
+            to,
+            toTime,
+            alpha,
+        };
+    }
+
+    [CliCommand("anim.crossfade.clear",
+        Description = "移除 .panim.json 顶层 crossfade，基础姿态恢复为纯 base clip（幂等：本就没有时也返回 ok）。",
+        Example = """{"path":"Content/Anim/hero.panim.json"}""")]
+    public object AnimCrossfadeClear(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw CliError.InvalidParams("path 不能为空");
+        var project = RequireProject();
+        var full = ResolvePath(project, path);
+        var doc = RequireDocument(full, path);
+        var hadCrossfade = doc.Crossfade != null;
+        doc.Crossfade = null;
+
+        File.WriteAllText(full, doc.Serialize());
+        return new
+        {
+            path = full,
+            cleared = hadCrossfade,
+        };
+    }
+
     [CliCommand("anim.validate",
-        Description = "对 .panim.json 执行确定性约束自检（schema/layer mode/weight/重复名/事件时间；" +
-                      "传入 rigPath 时额外校验 mask 关节是否在 RigProfile 已知关节/别名集中）。返回 ok 与结构化 issues。",
+        Description = "对 .panim.json 执行确定性约束自检：schema（1|2）、layer mode/weight/重复名/事件时间、" +
+                      "ik 层结构（chain/pole/space/target 时间严格递增与权重范围）、fk 层不得携带 ik 字段、crossfade 范围。" +
+                      "传入 rigPath 时额外校验 fk mask 关节是否在 RigProfile 已知关节/别名集中，以及 ik chain 名是否存在。返回 ok 与结构化 issues。",
         Example = """{"path":"Content/Anim/hero.panim.json","rigPath":"Content/Rigs/hero.prig.json"}""")]
     public object AnimValidate(string path, string? rigPath = null)
     {
@@ -258,46 +495,45 @@ public sealed class AnimationCommands
                 ok = false,
                 path = full,
                 issueCount = 1,
-                issues = new[] { new AnimValidationIssue("anim.parse", "error", "root", err ?? "parse failed") },
+                issues = new[] { ToCliIssue(new AnimValidationIssue("anim.parse", "error", "root", err ?? "parse failed")) },
             };
         }
 
         HashSet<string>? knownJoints = null;
+        HashSet<string>? knownChains = null;
         if (!string.IsNullOrWhiteSpace(rigPath))
         {
-            var fullRig = ResolvePath(project, rigPath!);
-            if (!File.Exists(fullRig))
-                throw CliError.NotFound($"RigProfile '{rigPath}'", "确认 .prig.json 路径存在");
-            var rigNode = JsonNode.Parse(File.ReadAllText(fullRig)) as JsonObject;
-            knownJoints = new HashSet<string>(StringComparer.Ordinal);
-            if (rigNode?["semanticJoints"] is JsonObject sj)
-            {
-                foreach (var kv in sj)
-                {
-                    knownJoints.Add(kv.Key);
-                    if (kv.Value != null) knownJoints.Add(kv.Value.ToString());
-                }
-            }
+            (knownJoints, knownChains) = LoadRigIndex(project, rigPath!);
         }
 
-        var issues = AnimValidator.Validate(doc, knownJoints);
+        var issues = AnimValidator.Validate(doc, knownJoints, knownChains);
         return new
         {
             ok = issues.Count == 0,
             path = full,
             issueCount = issues.Count,
-            issues,
+            issues = issues.Select(ToCliIssue).ToArray(),
         };
     }
 
+    // CLI 协议字段统一 camelCase（框架对 record 不做命名转换，此处显式投影）。
+    private static object ToCliIssue(AnimValidationIssue i) => new
+    {
+        code = i.Code,
+        severity = i.Severity,
+        target = i.Target,
+        message = i.Message,
+    };
+
     [CliCommand("anim.export_gltf",
-        Description = "把 cooked 骨架（.skel）与动画容器（.anims）中第 clipIndex 个 clip 烘焙为标准 glTF 2.0（单文件，缓冲内嵌），" +
-                      "供动画师精修。逐帧 FK 烘焙（FK 优先，IK 不烘入）；layersPath 可选，先经本地 error 级校验并由引擎按同一时间轴烘入分层。" +
-                      "导出前内存自检：重导入姿态误差需 ≤ 1e-4，失败则不写盘。fps 单位 Hz，范围 (0,240]。" +
-                      "原生引擎未加载时返回 NOT_READY。",
-        Example = """{"skeletonPath":"Content/Cooked/hero.skel","animsPath":"Content/Cooked/hero.anims","clipIndex":0,"layersPath":"Content/Anim/hero.panim.json","fps":30,"outPath":"Export/hero_baked.gltf"}""")]
+        Description = "把 cooked 骨架（.skel）与动画容器（.anims）中第 clipIndex 个 clip 烘焙为标准 glTF 2.0（单文件，缓冲内嵌），供动画师精修。" +
+                      "逐帧烘焙：base clip（layersPath 中 schemaVersion=2 的顶层 crossfade 生效）→ 分层（fk 层 override/additive，" +
+                      "ik 层按 rigPath 的 ikChains 求解后写入）→ 逐帧 TRS。含 ik 层时必须提供 rigPath。" +
+                      "layersPath 先经本地 error 级校验（传 rigPath 时同时校验 ik chain 名）。导出前内存自检：重导入姿态误差需 ≤ 1e-4，失败则不写盘。" +
+                      "fps 单位 Hz，范围 (0,240]。原生引擎未加载时返回 NOT_READY。",
+        Example = """{"skeletonPath":"Content/Cooked/hero.skel","animsPath":"Content/Cooked/hero.anims","clipIndex":0,"layersPath":"Content/Anim/hero.panim.json","rigPath":"Content/Rigs/hero.prig.json","fps":30,"outPath":"Export/hero_baked.gltf"}""")]
     public object AnimExportGltf(string skeletonPath, string animsPath, string outPath,
-        int clipIndex = 0, string? layersPath = null, float fps = 30f)
+        int clipIndex = 0, string? layersPath = null, string? rigPath = null, float fps = 30f)
     {
         if (string.IsNullOrWhiteSpace(skeletonPath) || string.IsNullOrWhiteSpace(animsPath) || string.IsNullOrWhiteSpace(outPath))
             throw CliError.InvalidParams("skeletonPath、animsPath、outPath 均不能为空");
@@ -315,6 +551,14 @@ public sealed class AnimationCommands
         if (!File.Exists(fullAnims))
             throw CliError.NotFound($"动画容器 '{animsPath}'", "先通过 ContentTools 导入生成 cooked .anims（PNS1）");
 
+        HashSet<string>? rigChains = null;
+        string? fullRig = null;
+        if (!string.IsNullOrWhiteSpace(rigPath))
+        {
+            fullRig = ResolvePath(project, rigPath!);
+            rigChains = LoadRigIndex(project, rigPath!).Chains;
+        }
+
         string? fullLayers = null;
         if (!string.IsNullOrWhiteSpace(layersPath))
         {
@@ -323,10 +567,13 @@ public sealed class AnimationCommands
                 throw CliError.NotFound($"AnimLayerDoc '{layersPath}'", "确认 .panim.json 路径存在");
             var (doc, err) = AnimLayerDocument.Load(File.ReadAllText(fullLayers));
             if (doc == null) throw CliError.InvalidParams($".panim.json 加载失败: {err}");
-            var blocking = AnimValidator.Validate(doc).FirstOrDefault(i => i.Severity == "error");
+            var blocking = AnimValidator.Validate(doc, null, rigChains).FirstOrDefault(i => i.Severity == "error");
             if (blocking != null)
                 throw CliError.InvalidParams($"分层文件未通过校验: {blocking.Message}（{blocking.Code}）",
                     "先运行 anim.validate 修复全部 error 级问题后再导出");
+            if (doc.Layers.Any(l => l.IsIk) && fullRig == null)
+                throw CliError.InvalidParams("分层文件含 ik 层，必须提供 rigPath（RigProfile）",
+                    "传入 rigPath 指向 .prig.json，其 ikChains 须包含各 ik 层的 chain");
         }
 
         if (!AnimGltfNative.Available)
@@ -336,7 +583,7 @@ public sealed class AnimationCommands
         var dir = Path.GetDirectoryName(fullOut);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-        var ok = AnimGltfNative.ExportBakedGltf(fullSkeleton, fullAnims, (uint)clipIndex, fullLayers, fps, fullOut,
+        var ok = AnimGltfNative.ExportBakedGltf(fullSkeleton, fullAnims, (uint)clipIndex, fullLayers, fullRig, fps, fullOut,
             out var reportJson);
         var report = ParseReport(reportJson);
         if (!ok)

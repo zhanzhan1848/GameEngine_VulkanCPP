@@ -1,5 +1,5 @@
 {
-  "$version": "7b5da6d9f900ee75",
+  "$version": "ccdb3d9e512c4bed",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -198,6 +198,49 @@
       "returns": "object"
     },
     {
+      "verb": "anim.crossfade.clear",
+      "channel": "editor",
+      "description": "移除 .panim.json 顶层 crossfade，基础姿态恢复为纯 base clip（幂等：本就没有时也返回 ok）。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.crossfade.set",
+      "channel": "editor",
+      "description": "设置 .panim.json 顶层 crossfade（首次写入升级为 schemaVersion=2）。基础姿态 = 混合(base@t, clips[to]@(toTime+t), alpha)；to 为 clip 序号（≥0），toTime 单位秒（≥0，缺省 0），alpha 为常量 ∈ [0,1]（0=全 base，1=全 to）。烘焙导出时生效。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"to\":1,\"toTime\":0,\"alpha\":0.5}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "to",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "alpha",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "toTime",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
       "verb": "anim.event.add",
       "channel": "editor",
       "description": "向 .panim.json 新增一个确定性动画事件（time 单位秒，须 >= 0）。文件不存在时自动创建。",
@@ -224,8 +267,8 @@
     {
       "verb": "anim.export_gltf",
       "channel": "editor",
-      "description": "把 cooked 骨架（.skel）与动画容器（.anims）中第 clipIndex 个 clip 烘焙为标准 glTF 2.0（单文件，缓冲内嵌），供动画师精修。逐帧 FK 烘焙（FK 优先，IK 不烘入）；layersPath 可选，先经本地 error 级校验并由引擎按同一时间轴烘入分层。导出前内存自检：重导入姿态误差需 ≤ 1e-4，失败则不写盘。fps 单位 Hz，范围 (0,240]。原生引擎未加载时返回 NOT_READY。",
-      "example": "{\"skeletonPath\":\"Content/Cooked/hero.skel\",\"animsPath\":\"Content/Cooked/hero.anims\",\"clipIndex\":0,\"layersPath\":\"Content/Anim/hero.panim.json\",\"fps\":30,\"outPath\":\"Export/hero_baked.gltf\"}",
+      "description": "把 cooked 骨架（.skel）与动画容器（.anims）中第 clipIndex 个 clip 烘焙为标准 glTF 2.0（单文件，缓冲内嵌），供动画师精修。逐帧烘焙：base clip（layersPath 中 schemaVersion=2 的顶层 crossfade 生效）→ 分层（fk 层 override/additive，ik 层按 rigPath 的 ikChains 求解后写入）→ 逐帧 TRS。含 ik 层时必须提供 rigPath。layersPath 先经本地 error 级校验（传 rigPath 时同时校验 ik chain 名）。导出前内存自检：重导入姿态误差需 ≤ 1e-4，失败则不写盘。fps 单位 Hz，范围 (0,240]。原生引擎未加载时返回 NOT_READY。",
+      "example": "{\"skeletonPath\":\"Content/Cooked/hero.skel\",\"animsPath\":\"Content/Cooked/hero.anims\",\"clipIndex\":0,\"layersPath\":\"Content/Anim/hero.panim.json\",\"rigPath\":\"Content/Rigs/hero.prig.json\",\"fps\":30,\"outPath\":\"Export/hero_baked.gltf\"}",
       "params": [
         {
           "name": "skeletonPath",
@@ -253,7 +296,90 @@
           "required": false
         },
         {
+          "name": "rigPath",
+          "type": "string",
+          "required": false
+        },
+        {
           "name": "fps",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.ik.add",
+      "channel": "editor",
+      "description": "向 .panim.json 新增或更新一个 IK 目标层（kind=ik）。首次写入会把文档升级为 schemaVersion=2。chain 为 .prig.json 的 ikChains 名（anim.validate 传 rigPath 时校验）；pole 为 \"x,y,z\" 极向量（缺省 0,1,0）。IK 层仅支持 override，不支持骨骼遮罩（作用域由 chain 决定）。目标关键帧用 anim.ik.key.add 添加。同名层若为 fk 层则拒绝（INVALID_PARAMS），不静默改写。weight 单位 [0,1]。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"name\":\"hand_ik\",\"chain\":\"arm_r\",\"weight\":1,\"pole\":\"0,1,0\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "weight",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "pole",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.ik.key.add",
+      "channel": "editor",
+      "description": "向已存在的 ik 层追加或更新一个目标关键帧。time 单位秒（≥0），x/y/z 单位米（骨架根空间），weight ∈ [0,1]。同一 time 的关键帧会被更新；保存时按 time 升序排列。层不存在返回 NOT_FOUND，层为 fk 层返回 INVALID_PARAMS。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"layer\":\"hand_ik\",\"time\":0.5,\"x\":0.4,\"y\":1.2,\"z\":0.1,\"weight\":1}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "layer",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "time",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "x",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "z",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "weight",
           "type": "number",
           "required": false
         }
@@ -326,7 +452,7 @@
     {
       "verb": "anim.validate",
       "channel": "editor",
-      "description": "对 .panim.json 执行确定性约束自检（schema/layer mode/weight/重复名/事件时间；传入 rigPath 时额外校验 mask 关节是否在 RigProfile 已知关节/别名集中）。返回 ok 与结构化 issues。",
+      "description": "对 .panim.json 执行确定性约束自检：schema（1|2）、layer mode/weight/重复名/事件时间、ik 层结构（chain/pole/space/target 时间严格递增与权重范围）、fk 层不得携带 ik 字段、crossfade 范围。传入 rigPath 时额外校验 fk mask 关节是否在 RigProfile 已知关节/别名集中，以及 ik chain 名是否存在。返回 ok 与结构化 issues。",
       "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"rigPath\":\"Content/Rigs/hero.prig.json\"}",
       "params": [
         {

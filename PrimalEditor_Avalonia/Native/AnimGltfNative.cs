@@ -6,7 +6,7 @@ using PrimalEditor_Avalonia.Common;
 namespace PrimalEditor_Avalonia.Native;
 
 /// <summary>
-/// character-animation S3-T3.3：EngineDLL/AnimationAPI 烘焙 glTF 导出与重导入对账 P/Invoke。
+/// character-animation S3-T3.3 / S4-B4.1：EngineDLL/AnimationAPI 烘焙 glTF 导出与重导入对账 P/Invoke。
 /// 调用方须先检查 <see cref="Available"/>；报告为 JSON（字段契约见 Engine/Animation/AnimGltf.h）。
 /// </summary>
 public static class AnimGltfNative
@@ -15,12 +15,13 @@ public static class AnimGltfNative
 
     public static bool Available => NativeEngineBridge.IsLoaded;
 
-    [DllImport("PrimalEngine", EntryPoint = "AnimExportBakedGltf", CallingConvention = CallingConvention.Cdecl)]
-    private static extern uint AnimExportBakedGltfNative(
+    [DllImport("PrimalEngine", EntryPoint = "AnimExportBakedGltfEx", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint AnimExportBakedGltfExNative(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string skeletonPath,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string animsPath,
         uint clipIndex,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? layersPath,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? rigPath,
         float fps,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string outGltfPath,
         byte[] reportJson,
@@ -34,12 +35,15 @@ public static class AnimGltfNative
         byte[] reportJson,
         uint reportCapacity);
 
-    /// <summary>烘焙导出（含内存自检）。返回 true = 成功且自检通过（此时才会落盘）。</summary>
+    /// <summary>
+    /// 烘焙导出（含内存自检）。rigPath 为空 = 无 IK 求解器（含 kind=ik 层的文档将被引擎拒绝）。
+    /// 返回 true = 成功且自检通过（此时才会落盘）。
+    /// </summary>
     public static bool ExportBakedGltf(string skeletonPath, string animsPath, uint clipIndex,
-        string? layersPath, float fps, string outGltfPath, out string reportJson)
+        string? layersPath, string? rigPath, float fps, string outGltfPath, out string reportJson)
     {
         var buffer = new byte[ReportCapacity];
-        var ok = AnimExportBakedGltfNative(skeletonPath, animsPath, clipIndex, layersPath, fps,
+        var ok = AnimExportBakedGltfExNative(skeletonPath, animsPath, clipIndex, layersPath, rigPath, fps,
             outGltfPath, buffer, (uint)buffer.Length) == 1u;
         reportJson = ReadReport(buffer);
         return ok;

@@ -45,7 +45,7 @@ namespace primal::animation
 		const ik_chain*			chain{ nullptr };
 		f32						target[3]{};
 		f32						pole[3]{ 0.f, 1.f, 0.f };
-		f32						weight{ 1.f };		// [0,1]，0 = 回 FK
+		f32						weight{ 1.f };		// [0,1]，0 = 回 FK；所有求解器统一：满权重求解后对链上关节 T/S 线性、R slerp 与 FK 混合
 	};
 
 	bool validate_chain(const skeleton_data& skeleton, const ik_chain& chain);

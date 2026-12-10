@@ -117,6 +117,15 @@ EDITOR_INTERFACE std::uint32_t EvaluateAnimationCrossfade(std::uint64_t skeleton
 EDITOR_INTERFACE std::uint32_t AnimExportBakedGltf(const char* skeleton_path, const char* anims_path,
 	std::uint32_t clip_index, const char* layers_path, float fps, const char* out_gltf_path,
 	char* report_json, std::uint32_t report_capacity);
+
+// ---- S4-B4.1：烘焙导出 v2（只增不改）----
+// 同 AnimExportBakedGltf，额外接受 rig_path（.prig.json，RigProfile；nullptr/空串 = 无 IK 求解器）。
+// .panim.json 可为 schemaVersion=2：kind=ik 层（chain 名引用 rig 的 ikChains）与顶层 crossfade。
+// IK 层缺 rig → 返回 0 并在报告 code=gltf_err_input。
+EDITOR_INTERFACE std::uint32_t AnimExportBakedGltfEx(const char* skeleton_path, const char* anims_path,
+	std::uint32_t clip_index, const char* layers_path, const char* rig_path, float fps, const char* out_gltf_path,
+	char* report_json, std::uint32_t report_capacity);
+
 // 重导入对账（只读）：解析 glTF，输出缺失/多余节点与图层修复表（A02）。
 // 返回 1 = 无缺失节点、无图层修复项且结构可解析。report_json 同上。
 EDITOR_INTERFACE std::uint32_t AnimReimportCheck(const char* skeleton_path, const char* layers_path,
