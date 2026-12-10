@@ -43,7 +43,7 @@ def build_expected_matrix(
     macos_route_status: str = "skipped_no_runner",
     windows_gpu_available: bool = True,
 ) -> Dict[str, Any]:
-    """Build expected-matrix.json describing required/optional jobs and adapter expectations."""
+    """Build expected-matrix.json describing required/optional jobs, required real-scene evidence, and qualification."""
     return {
         "schema_version": SCHEMA_VERSION,
         "phase": "P0",
@@ -56,6 +56,9 @@ def build_expected_matrix(
                 "route_status": "routed",
                 "expected_os": "linux",
                 "expected_adapter_kind": "none",
+                "required_evidence": ["manifest_baseline_count"],
+                "qualification_status": "qualified",
+                "aa_status": "not_applicable",
                 "reason": "Fixed SHA, schema/parser validation, P1-P7 manifest check, and expected matrix generation",
             },
             {
@@ -65,6 +68,9 @@ def build_expected_matrix(
                 "route_status": "routed" if windows_gpu_available else "skipped_no_runner",
                 "expected_os": "windows",
                 "expected_adapter_kind": "hardware",
+                "required_evidence": ["d3d12_gpu_ms"],
+                "qualification_status": "pending_aa" if windows_gpu_available else "pending_runner",
+                "aa_status": "pending_aa",
                 "reason": "Self-hosted Windows X64 GPU running Vulkan and D3D12 serially with D3D12 timestamp verification",
             },
             {
@@ -74,6 +80,9 @@ def build_expected_matrix(
                 "route_status": "routed",
                 "expected_os": "linux",
                 "expected_adapter_kind": "software",
+                "required_evidence": ["cpp_unit_tests_passed", "lavapipe_offscreen_pixels_verified"],
+                "qualification_status": "software_only",
+                "aa_status": "not_applicable_software",
                 "reason": "Hosted Ubuntu lavapipe offscreen correctness and data-path validation",
             },
             {
@@ -83,6 +92,9 @@ def build_expected_matrix(
                 "route_status": "routed",
                 "expected_os": "linux",
                 "expected_adapter_kind": "any",
+                "required_evidence": ["mode12_tiers_verified", "mode11_sponza_verified"],
+                "qualification_status": "software_or_browser",
+                "aa_status": "pending_aa",
                 "reason": "Real Chrome WebGPU mode 12 (high/balanced/constrained) and mode 11 Sponza verification",
             },
             {
@@ -92,6 +104,9 @@ def build_expected_matrix(
                 "route_status": macos_route_status,
                 "expected_os": "macos",
                 "expected_adapter_kind": "hardware",
+                "required_evidence": ["metal_encoder_unit_tests_passed"],
+                "qualification_status": "pending_aa" if macos_route_status == "routed" else "pending_runner",
+                "aa_status": "pending_aa",
                 "reason": "Conditional self-hosted macOS runner for Metal, MoltenVK, and Dawn Native",
             },
         ],

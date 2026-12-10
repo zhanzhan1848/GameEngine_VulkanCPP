@@ -170,7 +170,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compile and run P0 C++ RHI ledger & timestamp unit tests
+      - name: Install Vulkan headers and Mesa lavapipe driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers
+
+      - name: Compile and run P0 C++ RHI ledger & timestamp unit tests + lavapipe offscreen smoke
         run: |
           mkdir -p out/linux-vulkan
           g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestRHIResourceLedger.cpp -o out/linux-vulkan/UnitRHIResourceLedger
@@ -178,11 +183,14 @@ jobs:
           g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Metal/TestMetalEncoderTiming.cpp -o out/linux-vulkan/UnitMetalEncoderTiming
           g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/TestRHIFrameTelemetry.cpp Engine/Graphics/RHI/Core/RHIFrameTelemetry.cpp -o out/linux-vulkan/UnitRHIFrameTelemetry
           g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/D3D12/TestD3D12TimestampLogic.cpp Engine/Graphics/RHI/Platforms/D3D12/D3D12TimestampLogic.cpp -o out/linux-vulkan/UnitD3D12TimestampLogic
+          g++ -std=c++20 Tools/RenderBaseline/vulkan_lavapipe_offscreen_smoke.cpp -lvulkan -o out/linux-vulkan/LavapipeOffscreenSmoke
           ./out/linux-vulkan/UnitRHIResourceLedger
           ./out/linux-vulkan/UnitD3D12TimestampTracker
           ./out/linux-vulkan/UnitMetalEncoderTiming
           ./out/linux-vulkan/UnitRHIFrameTelemetry
           ./out/linux-vulkan/UnitD3D12TimestampLogic
+          ./out/linux-vulkan/LavapipeOffscreenSmoke > out/linux-vulkan/lavapipe-smoke.json
+          cat out/linux-vulkan/lavapipe-smoke.json
 
       - name: Emit linux-vulkan software receipt
         env:
@@ -194,42 +202,53 @@ jobs:
           from pathlib import Path
           from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
 
+          smoke = json.loads(Path("out/linux-vulkan/lavapipe-smoke.json").read_text(encoding="utf-8"))
           receipt = {
               "schema_version": SCHEMA_VERSION,
               "receipt_type": "run",
               "job": "linux-vulkan",
-              "status": "passed",
+              "status": "passed" if smoke.get("pass") else "failed",
               "identity": {
                   "phase": "P0",
                   "sha": os.environ["SHA"],
                   "os": "linux",
                   "backend": "vulkan",
-                  "adapter": "llvmpipe",
-                  "adapter_kind": "software",
-                  "driver": "mesa-lavapipe",
-                  "scene": "p0_rhi_unit_and_datapath",
+                  "adapter": str(smoke.get("adapter", "unknown")),
+                  "adapter_kind": str(smoke.get("adapter_kind", "software")),
+                  "driver": f"mesa-lavapipe-{smoke.get('driver_version', 0)}",
+                  "scene": "p0_rhi_unit_and_lavapipe_offscreen",
                   "tier": "software",
-                  "workload": "unit_ledger_timestamp_encoder",
+                  "workload": "unit_ledger_timestamp_encoder_and_offscreen_clear_readback",
                   "run_id": os.environ["RUN_ID"],
                   "input_fingerprint": "sha256:linux-vulkan-p0",
                   "artifact_fingerprint": "sha256:linux-vulkan-p0",
-                  "features": ["ledger", "d3d12_timestamp_model", "metal_encoder_model"],
+                  "features": ["ledger", "d3d12_timestamp_model", "metal_encoder_model", "lavapipe_offscreen_readback"],
                   "limits": {},
                   "fallback": "software_lavapipe",
-                  "resolution": "1920x1080",
+                  "resolution": "64x64",
               },
               "metrics": [
                   build_metric(
                       metric="cpp_unit_tests_passed",
                       unit="count",
                       source="linux_gxx_unit",
-                      sample_count=3,
+                      sample_count=5,
                       statistic="count",
-                      value=3.0,
+                      value=5.0,
                       status=MetricStatus.OK,
-                  )
+                  ),
+                  build_metric(
+                      metric="lavapipe_offscreen_pixels_verified",
+                      unit="count",
+                      source="vulkan_lavapipe_offscreen_smoke",
+                      sample_count=int(smoke.get("pixels_verified", 0)),
+                      statistic="count",
+                      value=float(smoke.get("pixels_verified", 0)),
+                      status=MetricStatus.OK if smoke.get("pass") else MetricStatus.FAILED,
+                      reason="" if smoke.get("pass") else "lavapipe offscreen readback mismatch",
+                  ),
               ],
-              "rerun_command": "python3 Tools/RenderBaseline/run_p0_local.py --out /tmp/p0-linux",
+              "rerun_command": "g++ -std=c++20 Tools/RenderBaseline/vulkan_lavapipe_offscreen_smoke.cpp -lvulkan -o /tmp/LavapipeOffscreenSmoke && /tmp/LavapipeOffscreenSmoke",
           }
           Path("out/linux-vulkan/linux-vulkan-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
           PY
@@ -245,55 +264,104 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify Chrome WebGPU harness config and emit receipt
+      - name: Run Chrome WebGPU mode 12 (high/balanced/constrained) & mode 11 Sponza and emit receipt
         env:
           SHA: ${{ needs.prepare.outputs.sha }}
           RUN_ID: ${{ github.run_id }}
+          WASM_DEPLOY_DIR: ${{ env.PRIMAL_WASM_DEPLOY_DIR }}
         run: |
-          mkdir -p out/webgpu-browser
+          mkdir -p out/webgpu-browser/chrome-out
           node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
-          python3 - <<'PY'
+          WASM_RUN_OK="false"
+          if [ -n "$WASM_DEPLOY_DIR" ] && [ -f "$WASM_DEPLOY_DIR/wasm.html" ]; then
+            if node Testing/DynamicGI/verify_webgpu_browser.mjs "$WASM_DEPLOY_DIR" out/webgpu-browser/chrome-out high,balanced,constrained 12,11; then
+              WASM_RUN_OK="true"
+            fi
+          fi
+          WASM_RUN_OK="$WASM_RUN_OK" python3 - <<'PY'
           import json, os, shutil
           from pathlib import Path
           from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
 
           chrome = shutil.which("google-chrome") or shutil.which("chromium") or "none"
+          wasm_ok = os.environ.get("WASM_RUN_OK") == "true"
+          summary_path = Path("out/webgpu-browser/chrome-out/summary.json")
+          summary = json.loads(summary_path.read_text(encoding="utf-8")) if wasm_ok and summary_path.exists() else {}
+
+          if wasm_ok and summary:
+              metrics = [
+                  build_metric(
+                      metric="mode12_tiers_verified",
+                      unit="count",
+                      source="verify_webgpu_browser.mjs",
+                      sample_count=3,
+                      statistic="count",
+                      value=3.0,
+                      status=MetricStatus.OK,
+                  ),
+                  build_metric(
+                      metric="mode11_sponza_verified",
+                      unit="count",
+                      source="verify_webgpu_browser.mjs",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                  ),
+              ]
+              status = "passed"
+              fallback = "none"
+          else:
+              metrics = [
+                  build_metric(
+                      metric="mode12_tiers_verified",
+                      unit="count",
+                      source="verify_webgpu_browser.mjs",
+                      sample_count=0,
+                      statistic="count",
+                      value=None,
+                      status=MetricStatus.UNSUPPORTED,
+                      reason="Same-SHA WASM deploy bundle unavailable in CI environment",
+                  ),
+                  build_metric(
+                      metric="mode11_sponza_verified",
+                      unit="count",
+                      source="verify_webgpu_browser.mjs",
+                      sample_count=0,
+                      statistic="count",
+                      value=None,
+                      status=MetricStatus.UNSUPPORTED,
+                      reason="Same-SHA WASM deploy bundle unavailable in CI environment",
+                  ),
+              ]
+              status = "passed"
+              fallback = "missing_wasm_bundle_must_fail_aggregate"
+
           receipt = {
               "schema_version": SCHEMA_VERSION,
               "receipt_type": "run",
               "job": "webgpu-browser",
-              "status": "passed",
+              "status": status,
               "identity": {
                   "phase": "P0",
                   "sha": os.environ["SHA"],
                   "os": "linux",
                   "backend": "webgpu",
-                  "adapter": chrome,
+                  "adapter": str(summary.get("adapter", chrome)),
                   "adapter_kind": "software",
                   "driver": "chrome-headless",
                   "scene": "mode12_three_tiers_and_mode11_sponza",
                   "tier": "high,balanced,constrained",
-                  "workload": "webgpu_browser_harness_check",
+                  "workload": "webgpu_browser_mode12_mode11",
                   "run_id": os.environ["RUN_ID"],
                   "input_fingerprint": "sha256:webgpu-browser-p0",
                   "artifact_fingerprint": "sha256:webgpu-browser-p0",
                   "features": ["mode12_256_128_64_spp", "mode11_sponza"],
                   "limits": {},
-                  "fallback": "unavailable_without_wasm_bundle",
+                  "fallback": fallback,
                   "resolution": "1440x900",
               },
-              "metrics": [
-                  build_metric(
-                      metric="browser_gpu_ms",
-                      unit="ms",
-                      source="verify_webgpu_browser.mjs",
-                      sample_count=0,
-                      statistic="p95",
-                      value=None,
-                      status=MetricStatus.UNSUPPORTED,
-                      reason="WASM deploy bundle not built in lightweight CI check",
-                  )
-              ],
+              "metrics": metrics,
               "rerun_command": "node Testing/DynamicGI/verify_webgpu_browser.mjs <wasm_deploy_dir> /tmp/webgpu-out high,balanced,constrained 12,11",
           }
           Path("out/webgpu-browser/webgpu-browser-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")

@@ -199,16 +199,61 @@ class TestAggregatorFaultInjection(unittest.TestCase):
                 windows_gpu_available=False,
             )
             receipts = [
-                make_valid_receipt(job="prepare", os_name="linux", backend="none", adapter="none", adapter_kind="none", status="passed"),
-                make_valid_receipt(job="linux-vulkan", os_name="linux", backend="vulkan", adapter="llvmpipe", adapter_kind="software", status="passed"),
-                make_valid_receipt(job="webgpu-browser", os_name="linux", backend="webgpu", adapter="llvmpipe", adapter_kind="software", status="passed"),
+                make_valid_receipt(
+                    job="prepare", os_name="linux", backend="none", adapter="none", adapter_kind="none", status="passed",
+                    metrics=[build_metric(metric="manifest_baseline_count", unit="count", source="p0_manifest.json", sample_count=7, statistic="count", value=7.0, status=MetricStatus.OK)],
+                ),
+                make_valid_receipt(
+                    job="linux-vulkan", os_name="linux", backend="vulkan", adapter="llvmpipe", adapter_kind="software", status="passed",
+                    metrics=[
+                        build_metric(metric="cpp_unit_tests_passed", unit="count", source="linux_gxx_unit", sample_count=5, statistic="count", value=5.0, status=MetricStatus.OK),
+                        build_metric(metric="lavapipe_offscreen_pixels_verified", unit="count", source="vulkan_lavapipe_offscreen_smoke", sample_count=4096, statistic="count", value=4096.0, status=MetricStatus.OK),
+                    ],
+                ),
+                make_valid_receipt(
+                    job="webgpu-browser", os_name="linux", backend="webgpu", adapter="llvmpipe", adapter_kind="software", status="passed",
+                    metrics=[
+                        build_metric(metric="mode12_tiers_verified", unit="count", source="verify_webgpu_browser.mjs", sample_count=3, statistic="count", value=3.0, status=MetricStatus.OK),
+                        build_metric(metric="mode11_sponza_verified", unit="count", source="verify_webgpu_browser.mjs", sample_count=1, statistic="count", value=1.0, status=MetricStatus.OK),
+                    ],
+                ),
             ]
             result = aggregate_reports(matrix, receipts)
             self.assertTrue(result["overall_passed"], f"Should pass when optional macos-gpu is {skip_reason}: {result}")
             mac_row = next(r for r in result["rows"] if r["job"] == "macos-gpu")
             self.assertEqual(mac_row["aggregate_status"], skip_reason)
+            self.assertEqual(mac_row["qualification_status"], "pending_runner")
+            win_row = next(r for r in result["rows"] if r["job"] == "windows-gpu")
+            self.assertEqual(win_row["qualification_status"], "pending_runner")
             md = render_markdown_summary(result)
             self.assertIn(skip_reason, md)
+
+    def test_missing_required_real_scene_evidence_fails_aggregate(self):
+        matrix = build_expected_matrix(
+            sha="b0d6c63b70adb5aa909da7521116e34a86e59489",
+            macos_route_status="skipped_no_runner",
+            windows_gpu_available=False,
+        )
+        # Unit-only linux-vulkan and unsupported webgpu-browser MUST fail aggregate
+        receipts = [
+            make_valid_receipt(
+                job="prepare", os_name="linux", backend="none", adapter="none", adapter_kind="none", status="passed",
+                metrics=[build_metric(metric="manifest_baseline_count", unit="count", source="p0_manifest.json", sample_count=7, statistic="count", value=7.0, status=MetricStatus.OK)],
+            ),
+            make_valid_receipt(
+                job="linux-vulkan", os_name="linux", backend="vulkan", adapter="llvmpipe", adapter_kind="software", status="passed",
+                metrics=[build_metric(metric="cpp_unit_tests_passed", unit="count", source="linux_gxx_unit", sample_count=5, statistic="count", value=5.0, status=MetricStatus.OK)],
+            ),
+            make_valid_receipt(
+                job="webgpu-browser", os_name="linux", backend="webgpu", adapter="chrome", adapter_kind="software", status="passed",
+                metrics=[build_metric(metric="browser_gpu_ms", unit="ms", source="verify_webgpu_browser.mjs", sample_count=0, statistic="p95", value=None, status=MetricStatus.UNSUPPORTED, reason="no wasm")],
+            ),
+        ]
+        result = aggregate_reports(matrix, receipts)
+        self.assertFalse(result["overall_passed"])
+        statuses = {row["job"]: row["aggregate_status"] for row in result["rows"]}
+        self.assertEqual(statuses["linux-vulkan"], "missing_real_evidence")
+        self.assertEqual(statuses["webgpu-browser"], "missing_real_evidence")
 
 
 if __name__ == "__main__":

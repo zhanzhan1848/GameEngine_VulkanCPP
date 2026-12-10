@@ -3,6 +3,7 @@
 #include "CommonHeaders.h"
 #include "../RHI/Core/RHIDevice.h"
 #include "../RHI/Core/RHITypes.h"
+#include "../RHI/Core/RHIResourceLedger.h"
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -17,12 +18,16 @@ struct NaniteStreamingConfig {
     u32 max_requests_per_frame{ 100 };
     f32 eviction_threshold{ 0.8f };
     bool enable_prefetching{ true };
+    bool on_demand_page_pool{ false };
 };
 
 struct ClusterPageInfo {
     u32 page_index{ UINT32_MAX };
     u64 last_access_frame{ 0 };
     u32 priority{ 0 };
+    u32 pool_generation{ 0 };
+    u64 payload_checksum{ 0 };
+    u64 upload_ticket{ 0 };
     bool is_resident{ false };
 };
 
@@ -69,6 +74,11 @@ public:
     const NaniteStreamingConfig& GetConfig() const { return config_; }
     
     void SetNaniteResourceManager(NaniteResourceManager* manager) { resource_manager_ = manager; }
+    void SetResourceLedger(rhi::RHIResourceLedger* ledger) { ledger_ = ledger; }
+    void BeginSceneUnload(u64 current_frame, u32 frame_slot, u64 retire_ticket);
+    void OnFenceCompleted(u64 completed_ticket, u64 current_frame);
+    bool VerifyPagePayloadForDraw(id::id_type geometry_id, u32 cluster_index, u64 completed_ticket) const;
+    bool IsPagePoolAllocated() const { return page_pool_buffer_ != rhi::handles::INVALID_RESOURCE; }
     
 private:
     bool AllocatePagePool();
@@ -83,6 +93,12 @@ private:
     
     rhi::RHIDeviceBase* device_{ nullptr };
     NaniteResourceManager* resource_manager_{ nullptr };
+    rhi::RHIResourceLedger* ledger_{ nullptr };
+    u64 page_pool_ledger_handle_{ 0 };
+    u32 page_pool_generation_{ 0 };
+    u64 last_submit_ticket_{ 0 };
+    rhi::ResourceHandle retiring_page_pool_buffer_{ rhi::handles::INVALID_RESOURCE };
+    u64 retiring_page_pool_ticket_{ 0 };
     
     NaniteStreamingConfig config_;
     

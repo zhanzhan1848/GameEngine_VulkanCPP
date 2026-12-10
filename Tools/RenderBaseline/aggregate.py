@@ -35,6 +35,9 @@ def aggregate_reports(
         routed = bool(spec.get("routed", False))
         route_status = spec.get("route_status", "routed")
         expected_adapter_kind = spec.get("expected_adapter_kind", "any")
+        required_evidence = list(spec.get("required_evidence", []))
+        qualification_status = spec.get("qualification_status", "pending")
+        aa_status = spec.get("aa_status", "pending_aa")
 
         job_receipts = by_job.get(job, [])
         if not routed:
@@ -44,6 +47,8 @@ def aggregate_reports(
                     "required": required,
                     "routed": False,
                     "aggregate_status": route_status,
+                    "qualification_status": qualification_status,
+                    "aa_status": aa_status,
                     "reason": spec.get("reason", ""),
                     "receipts": [],
                 }
@@ -60,6 +65,8 @@ def aggregate_reports(
                     "required": required,
                     "routed": True,
                     "aggregate_status": agg_status,
+                    "qualification_status": qualification_status,
+                    "aa_status": aa_status,
                     "reason": "Routed job produced no receipt artifact",
                     "receipts": [],
                 }
@@ -68,6 +75,7 @@ def aggregate_reports(
 
         row_status = "passed"
         row_reasons: List[str] = []
+        observed_ok_metrics: set[str] = set()
         for rec in job_receipts:
             parsed = parse_and_validate_receipt(rec)
             if not parsed["valid"]:
@@ -89,6 +97,22 @@ def aggregate_reports(
                 row_status = "failed"
                 row_reasons.append("hardware job reported unavailable")
 
+            for m in rec.get("metrics", []):
+                if (
+                    isinstance(m, dict)
+                    and m.get("status") == "ok"
+                    and m.get("value") is not None
+                    and float(m.get("value", 0.0)) > 0.0
+                    and int(m.get("sample_count", 0)) > 0
+                ):
+                    observed_ok_metrics.add(str(m.get("metric", "")))
+
+        if row_status == "passed" and required_evidence:
+            missing_ev = [ev for ev in required_evidence if ev not in observed_ok_metrics]
+            if missing_ev:
+                row_status = "missing_real_evidence"
+                row_reasons.append(f"missing required real-scene evidence: {', '.join(missing_ev)}")
+
         if required and row_status != "passed":
             overall_passed = False
 
@@ -98,6 +122,8 @@ def aggregate_reports(
                 "required": required,
                 "routed": True,
                 "aggregate_status": row_status,
+                "qualification_status": qualification_status,
+                "aa_status": aa_status,
                 "reason": "; ".join(row_reasons) if row_reasons else spec.get("reason", ""),
                 "receipts": job_receipts,
             }
@@ -119,12 +145,12 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
         f"- **Overall Status**: {'PASSED' if report.get('overall_passed') else 'FAILED'}",
         f"- **Schema Version**: `{report.get('schema_version')}`",
         "",
-        "| Job | Required | Routed | Status | Reason |",
-        "|---|---|---|---|---|",
+        "| Job | Required | Routed | Status | Qualification | A/A | Reason |",
+        "|---|---|---|---|---|---|---|",
     ]
     for row in report.get("rows", []):
         lines.append(
-            f"| `{row['job']}` | {row['required']} | {row['routed']} | `{row['aggregate_status']}` | {row['reason']} |"
+            f"| `{row['job']}` | {row['required']} | {row['routed']} | `{row['aggregate_status']}` | `{row.get('qualification_status', 'unknown')}` | `{row.get('aa_status', 'unknown')}` | {row['reason']} |"
         )
     lines.append("")
     return "\n".join(lines)

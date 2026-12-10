@@ -860,6 +860,10 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
 }
 
 void SurfaceCachePass::Shutdown() {
+    if (p1_lifecycle_) {
+        p1_lifecycle_->Shutdown(0, 0, 1);
+        p1_lifecycle_->OnFenceCompleted(1, 0);
+    }
     boundary_samples_.Detach();
     boundary_radiance_cache_.Clear();
     boundary_atlas_groups_.clear();boundary_atlas_epoch_=UINT32_MAX;
@@ -1025,11 +1029,18 @@ void SurfaceCachePass::CreateAtlasTextures() {
 
     // [E0-B 2026-09-21] nodirect 副本 ×3（LightEval 同帧另存 result −
     // direct·ρ/π；SC/SPGI 查询侧用它收敛 indirect-only 查询）。
-    for (int i = 0; i < 3; ++i) {
-        CreateAtlas(
-            ("SurfaceCache_Lighting_NoDirect_" + std::to_string(i)).c_str(),
-            DataFormat::RGBA16_Float,
-            lighting_nodirect_atlas_[i]);
+    if (!on_demand_atlases_enabled_) {
+        for (int i = 0; i < 3; ++i) {
+            CreateAtlas(
+                ("SurfaceCache_Lighting_NoDirect_" + std::to_string(i)).c_str(),
+                DataFormat::RGBA16_Float,
+                lighting_nodirect_atlas_[i]);
+        }
+    }
+    if (p1_lifecycle_) {
+        rhi::P1LifecycleConfig p1Cfg{};
+        p1Cfg.onDemandSurfaceCache = on_demand_atlases_enabled_;
+        p1_lifecycle_->Initialize(p1Cfg, 0, 0);
     }
 
     // Runtime buffers
@@ -1093,7 +1104,9 @@ void SurfaceCachePass::CreateAtlasTextures() {
             outDesc.format = DataFormat::RGBA16_Float;
             outDesc.type = TextureType::Texture2D;
             outDesc.usage = TextureUsage::ShaderResource | TextureUsage::UnorderedAccess;
-            indirect_out_tex_[i] = device_->CreateTexture(outDesc);
+            if (!on_demand_atlases_enabled_) {
+                indirect_out_tex_[i] = device_->CreateTexture(outDesc);
+            }
 
             // A (plan §三.A): per-tile incident radiance + validity (rgb, a)
             // triple-buffered for the tile-domain EMA, plus a single-buffered

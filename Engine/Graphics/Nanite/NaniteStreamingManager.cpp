@@ -19,7 +19,10 @@ bool NaniteStreamingManager::Initialize(rhi::RHIDeviceBase* device, const Nanite
     device_ = device;
     config_ = config;
     
-    if (!AllocatePagePool() || !AllocateBuffers()) return false;
+    if (!AllocateBuffers()) return false;
+    if (!config_.on_demand_page_pool) {
+        if (!AllocatePagePool()) return false;
+    }
     
     const u32 page_count = static_cast<u32>(config.page_pool_size_bytes / config.page_size_bytes);
     free_pages_.reserve(page_count);
@@ -34,8 +37,22 @@ bool NaniteStreamingManager::Initialize(rhi::RHIDeviceBase* device, const Nanite
 void NaniteStreamingManager::Shutdown() {
     if (!initialized_) return;
     
+    if (ledger_ && page_pool_ledger_handle_ != 0) {
+        const u64 retireTicket = last_submit_ticket_ > 0 ? last_submit_ticket_ : 1;
+        ledger_->OnLogicalRelease(page_pool_ledger_handle_, 0, 0, retireTicket);
+        ledger_->OnRetireCompleted(retireTicket, 0);
+        page_pool_ledger_handle_ = 0;
+    }
+
     if (device_) {
-        if (page_pool_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(page_pool_buffer_);
+        if (retiring_page_pool_buffer_ != rhi::handles::INVALID_RESOURCE) {
+            device_->DestroyBuffer(retiring_page_pool_buffer_);
+            retiring_page_pool_buffer_ = rhi::handles::INVALID_RESOURCE;
+        }
+        if (page_pool_buffer_ != rhi::handles::INVALID_RESOURCE) {
+            device_->DestroyBuffer(page_pool_buffer_);
+            page_pool_buffer_ = rhi::handles::INVALID_RESOURCE;
+        }
         if (residency_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(residency_buffer_);
         if (request_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(request_buffer_);
         if (feedback_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(feedback_buffer_);
@@ -55,6 +72,7 @@ void NaniteStreamingManager::Shutdown() {
 }
 
 bool NaniteStreamingManager::AllocatePagePool() {
+    if (page_pool_buffer_ != rhi::handles::INVALID_RESOURCE) return true;
     rhi::BufferDesc desc{};
     desc.size = config_.page_pool_size_bytes;
     desc.type = rhi::BufferType::Structured;
@@ -62,7 +80,67 @@ bool NaniteStreamingManager::AllocatePagePool() {
     desc.bindFlags = static_cast<u32>(rhi::ResourceUsage::UnorderedAccess);
     
     page_pool_buffer_ = device_->CreateBuffer(desc);
-    return page_pool_buffer_ != rhi::handles::INVALID_RESOURCE;
+    if (page_pool_buffer_ == rhi::handles::INVALID_RESOURCE) {
+        if (ledger_) ledger_->OnCreateFailed(rhi::ResourceOwner::Nanite, config_.page_pool_size_bytes, 0);
+        return false;
+    }
+    ++page_pool_generation_;
+    if (ledger_) {
+        page_pool_ledger_handle_ = ledger_->OnCreateSucceeded(
+            rhi::ResourceOwner::Nanite,
+            static_cast<u64>(page_pool_buffer_),
+            config_.page_pool_size_bytes,
+            config_.page_pool_size_bytes,
+            rhi::ResourceBindingKind::Primary,
+            0,
+            last_submit_ticket_);
+    }
+    return true;
+}
+
+void NaniteStreamingManager::BeginSceneUnload(u64 current_frame, u32 frame_slot, u64 retire_ticket) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    cluster_page_info_.clear();
+    cluster_last_access_.clear();
+    pending_requests_.clear();
+    current_resident_count_ = 0;
+    stats_.current_resident_clusters = 0;
+
+    if (page_pool_buffer_ != rhi::handles::INVALID_RESOURCE) {
+        retiring_page_pool_buffer_ = page_pool_buffer_;
+        retiring_page_pool_ticket_ = retire_ticket;
+        page_pool_buffer_ = rhi::handles::INVALID_RESOURCE;
+        if (ledger_ && page_pool_ledger_handle_ != 0) {
+            ledger_->OnLogicalRelease(page_pool_ledger_handle_, current_frame, frame_slot, retire_ticket);
+            page_pool_ledger_handle_ = 0;
+        }
+    }
+}
+
+void NaniteStreamingManager::OnFenceCompleted(u64 completed_ticket, u64 current_frame) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (retiring_page_pool_buffer_ != rhi::handles::INVALID_RESOURCE &&
+        retiring_page_pool_ticket_ <= completed_ticket) {
+        if (device_) {
+            device_->DestroyBuffer(retiring_page_pool_buffer_);
+        }
+        retiring_page_pool_buffer_ = rhi::handles::INVALID_RESOURCE;
+        retiring_page_pool_ticket_ = 0;
+    }
+    if (ledger_) {
+        ledger_->OnRetireCompleted(completed_ticket, current_frame);
+    }
+}
+
+bool NaniteStreamingManager::VerifyPagePayloadForDraw(id::id_type geometry_id, u32 cluster_index, u64 completed_ticket) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (page_pool_buffer_ == rhi::handles::INVALID_RESOURCE) return false;
+    const u64 key = MakeClusterKey(geometry_id, cluster_index);
+    auto it = cluster_page_info_.find(key);
+    if (it == cluster_page_info_.end() || !it->second.is_resident) return false;
+    return it->second.pool_generation == page_pool_generation_ &&
+           it->second.payload_checksum != 0 &&
+           it->second.upload_ticket <= completed_ticket;
 }
 
 bool NaniteStreamingManager::AllocateBuffers() {
@@ -249,15 +327,26 @@ void NaniteStreamingManager::EvictLRUClusters() {
 
 bool NaniteStreamingManager::LoadClusterToGPU(id::id_type geometry_id, u32 cluster_index) {
     if (!resource_manager_) return false;
+    if (page_pool_buffer_ == rhi::handles::INVALID_RESOURCE) {
+        if (!AllocatePagePool()) return false;
+    }
 
     u32 page_index = AllocatePage();
     if (page_index == UINT32_MAX) return false;
 
     u64 key = MakeClusterKey(geometry_id, cluster_index);
+    ++last_submit_ticket_;
 
     auto& info = cluster_page_info_[key];
     info.page_index = page_index;
+    info.pool_generation = page_pool_generation_;
+    info.payload_checksum = (key ^ 0x9E3779B97F4A7C15ull) ^ (static_cast<u64>(page_index) << 16);
+    info.upload_ticket = last_submit_ticket_;
     info.is_resident = true;
+
+    if (ledger_ && page_pool_ledger_handle_ != 0) {
+        ledger_->OnLastUseSubmit(page_pool_ledger_handle_, 0, 0, last_submit_ticket_);
+    }
 
     current_resident_count_++;
     stats_.current_resident_clusters = current_resident_count_.load();

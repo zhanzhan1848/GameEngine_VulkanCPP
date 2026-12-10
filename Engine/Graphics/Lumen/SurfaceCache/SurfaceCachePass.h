@@ -4,6 +4,8 @@
 
 #include "CommonHeaders.h"
 #include "Graphics/RHI/Core/RHITypes.h"
+#include "Graphics/RHI/Core/RHIResourceLedger.h"
+#include "Graphics/RHI/Core/P1OnDemandLifecycle.h"
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
 #include "SurfaceCacheTypes.h"
 #include "CardGenerator.h"
@@ -101,6 +103,24 @@ public:
 
     bool Initialize(rhi::RHIDeviceBase* device, const LumenConfig& config, bool worldLights = false, bool shadowAtlas = false);
     void Shutdown();
+
+    // P0/P1 RHI resource ledger & independent on-demand switch (default false = legacy allocation)
+    void SetResourceLedger(rhi::RHIResourceLedger* ledger) {
+        resource_ledger_ = ledger;
+        p1_lifecycle_ = std::make_unique<rhi::P1SurfaceCacheLifecycle>(ledger);
+    }
+    void SetOnDemandAtlasesEnabled(bool enabled) { on_demand_atlases_enabled_ = enabled; }
+    bool IsOnDemandAtlasesEnabled() const { return on_demand_atlases_enabled_; }
+    bool SyncOnDemandConsumers(const rhi::P1SurfaceCacheConsumers& consumers, u64 frame, u32 frameSlot, u64 submitTicket) {
+        if (!p1_lifecycle_) return true;
+        return p1_lifecycle_->SyncConsumers(consumers, frame, frameSlot, submitTicket);
+    }
+    void RecordLedgerLastUseSubmit(u64 frame, u32 frameSlot, u64 submitTicket) {
+        if (p1_lifecycle_) p1_lifecycle_->RecordLastUseSubmit(frame, frameSlot, submitTicket);
+    }
+    void OnFrameSlotCompleted(u64 completedTicket, u64 frame) {
+        if (p1_lifecycle_) p1_lifecycle_->OnFenceCompleted(completedTicket, frame);
+    }
 
     SurfaceCacheOutput AddPass(
         rendergraph::RenderGraph& graph,
@@ -688,6 +708,9 @@ private:
     bool PrepareBoundaryRadiosityProof(u32 pass,const std::vector<rhi::DescriptorSetLayoutBinding>& bindings);
     CardFillAuditView card_fill_audit_{};
     std::vector<SurfaceCacheCard> card_fill_audit_cards_;
+    rhi::RHIResourceLedger* resource_ledger_{ nullptr };
+    std::unique_ptr<rhi::P1SurfaceCacheLifecycle> p1_lifecycle_;
+    bool on_demand_atlases_enabled_{ false };
 };
 
 } // namespace primal::graphics::lumen
