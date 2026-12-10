@@ -5163,3 +5163,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Animation/TestAnimGltf.cpp")
     target_link_libraries(UnitTestAnimGltf PRIVATE Engine)
     add_test(NAME UnitTestAnimGltf COMMAND UnitTestAnimGltf)
 endif()
+
+# ---- character-animation S4-B4.3: 烘焙姿态运动学自检（穿地 / 限位 / 抽搐；跨平台纯函数）----
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Animation/TestAnimKinematics.cpp")
+    add_executable(UnitTestAnimKinematics Animation/TestAnimKinematics.cpp)
+    target_link_libraries(UnitTestAnimKinematics PRIVATE Engine)
+    add_test(NAME UnitTestAnimKinematics COMMAND UnitTestAnimKinematics)
+endif()

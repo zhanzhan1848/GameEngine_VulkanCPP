@@ -6,7 +6,7 @@ using PrimalEditor_Avalonia.Common;
 namespace PrimalEditor_Avalonia.Native;
 
 /// <summary>
-/// character-animation S3-T3.3 / S4-B4.1：EngineDLL/AnimationAPI 烘焙 glTF 导出与重导入对账 P/Invoke。
+/// character-animation S3-T3.3 / S4-B4.1 / S4-B4.3：EngineDLL/AnimationAPI 烘焙 glTF 导出、重导入对账与运动学自检 P/Invoke。
 /// 调用方须先检查 <see cref="Available"/>；报告为 JSON（字段契约见 Engine/Animation/AnimGltf.h）。
 /// </summary>
 public static class AnimGltfNative
@@ -24,6 +24,20 @@ public static class AnimGltfNative
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? rigPath,
         float fps,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string outGltfPath,
+        byte[] reportJson,
+        uint reportCapacity);
+
+    [DllImport("PrimalEngine", EntryPoint = "AnimValidateBakedKinematics", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint AnimValidateBakedKinematicsNative(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string skeletonPath,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string animsPath,
+        uint clipIndex,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? layersPath,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? rigPath,
+        float fps,
+        float groundY,
+        float limitToleranceDeg,
+        float maxAngularSpeedDegPerSec,
         byte[] reportJson,
         uint reportCapacity);
 
@@ -45,6 +59,21 @@ public static class AnimGltfNative
         var buffer = new byte[ReportCapacity];
         var ok = AnimExportBakedGltfExNative(skeletonPath, animsPath, clipIndex, layersPath, rigPath, fps,
             outGltfPath, buffer, (uint)buffer.Length) == 1u;
+        reportJson = ReadReport(buffer);
+        return ok;
+    }
+
+    /// <summary>
+    /// 运动学自检（S4-B4.3）：与烘焙导出同输入烘焙后检测穿地 / 限位超限 / 抽搐。阈值显式传入。
+    /// 返回 true = 输入有效且无违例；报告为 JSON（字段契约见 Engine/Animation/AnimKinematics.h）。
+    /// </summary>
+    public static bool ValidateBakedKinematics(string skeletonPath, string animsPath, uint clipIndex,
+        string? layersPath, string? rigPath, float fps, float groundY, float limitToleranceDeg,
+        float maxAngularSpeedDegPerSec, out string reportJson)
+    {
+        var buffer = new byte[ReportCapacity];
+        var ok = AnimValidateBakedKinematicsNative(skeletonPath, animsPath, clipIndex, layersPath, rigPath, fps,
+            groundY, limitToleranceDeg, maxAngularSpeedDegPerSec, buffer, (uint)buffer.Length) == 1u;
         reportJson = ReadReport(buffer);
         return ok;
     }

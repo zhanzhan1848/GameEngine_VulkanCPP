@@ -62,4 +62,8 @@ namespace primal::animation
 
 	// hinge1dof：把局部旋转约束到绕 axis 的标量角 ∈ [min,max]（度）。
 	void clamp_local_rotation_hinge(const ik_limit& limit, f32 q[4]);
+
+	// hinge1dof 的当前角（度，归一到 (-180,180]）：与 clamp_local_rotation_hinge 同一 swing-twist 分解。
+	// 供运动学自检（AnimKinematics）读取限位违例量；非 hinge 限位返回 0。
+	f32 hinge_angle_deg(const ik_limit& limit, const f32 q[4]);
 }

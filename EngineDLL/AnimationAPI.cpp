@@ -3,6 +3,7 @@
 #include "CommonHeaders.h"
 #include "Content/ContentToEngine.h"
 #include "Animation/AnimGltf.h"
+#include "Animation/AnimKinematics.h"
 #include "Animation/AnimLayer.h"
 #include "Animation/AnimationRuntime.h"
 #include "Animation/RigProfile.h"
@@ -11,6 +12,7 @@
 #include "Components/AnimationPlayer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -57,6 +59,93 @@ namespace
 		report.error.code = code;
 		std::strncpy(report.error.message, msg ? msg : "", sizeof(report.error.message) - 1);
 		report.error.message[sizeof(report.error.message) - 1] = '\0';
+	}
+	// ---- S4-B4.3 共享加载 + 烘焙（导出与运动学自检共用，避免两份加载路径分叉）----
+	struct bake_bundle
+	{
+		primal::animation::skeleton_data sk{};
+		primal::animation::anim_layer_doc layers{};
+		primal::animation::rig_profile rig{};
+		primal::animation::baked_clip baked{};
+		bool has_layers{ false };
+		bool has_rig{ false };
+	};
+
+	void set_gltf_error(primal::animation::gltf_error& err, std::uint32_t code, const char* msg)
+	{
+		err.code = code;
+		std::strncpy(err.message, msg ? msg : "", sizeof(err.message) - 1);
+		err.message[sizeof(err.message) - 1] = '\0';
+	}
+
+	// 读取骨架 / 动画 / 可选分层 / 可选 rig 并烘焙。失败时 err 写入错误码与消息。
+	bool load_and_bake(const char* skeleton_path, const char* anims_path, std::uint32_t clip_index,
+		const char* layers_path, const char* rig_path, float fps, bake_bundle& b,
+		primal::animation::gltf_error& err)
+	{
+		using namespace primal::animation;
+		std::vector<u8> skel_bytes;
+		if (!read_file_bytes(skeleton_path, skel_bytes))
+		{
+			set_gltf_error(err, gltf_err_io, "cannot read skeleton file");
+			return false;
+		}
+		parse_error perr{};
+		if (!parse_skeleton(skel_bytes.data(), skel_bytes.size(), b.sk, perr))
+		{
+			set_gltf_error(err, gltf_err_parse, perr.message);
+			return false;
+		}
+
+		std::vector<u8> anim_bytes;
+		if (!read_file_bytes(anims_path, anim_bytes))
+		{
+			set_gltf_error(err, gltf_err_io, "cannot read animation file");
+			return false;
+		}
+		std::vector<clip_data> clips;
+		if (!parse_animations(anim_bytes.data(), anim_bytes.size(), clips, perr))
+		{
+			set_gltf_error(err, gltf_err_parse, perr.message);
+			return false;
+		}
+
+		b.has_layers = layers_path && layers_path[0] != '\0';
+		if (b.has_layers)
+		{
+			std::vector<u8> layer_bytes;
+			if (!read_file_bytes(layers_path, layer_bytes))
+			{
+				set_gltf_error(err, gltf_err_io, "cannot read layers file");
+				return false;
+			}
+			anim_layer_parse_error lerr{};
+			if (!parse_anim_layer_doc(reinterpret_cast<const char*>(layer_bytes.data()), layer_bytes.size(), b.sk, b.layers, lerr))
+			{
+				set_gltf_error(err, gltf_err_parse, lerr.message);
+				return false;
+			}
+		}
+
+		b.has_rig = rig_path && rig_path[0] != '\0';
+		if (b.has_rig)
+		{
+			std::vector<u8> rig_bytes;
+			if (!read_file_bytes(rig_path, rig_bytes))
+			{
+				set_gltf_error(err, gltf_err_io, "cannot read rig profile file");
+				return false;
+			}
+			rig_parse_error rerr{};
+			if (!parse_rig_profile(reinterpret_cast<const char*>(rig_bytes.data()), rig_bytes.size(), b.sk, b.rig, rerr))
+			{
+				set_gltf_error(err, gltf_err_parse, rerr.message);
+				return false;
+			}
+		}
+
+		return bake_layered_clip(b.sk, clips, clip_index, b.has_layers ? &b.layers : nullptr,
+			b.has_rig ? &b.rig : nullptr, fps, b.baked, err);
 	}
 } // anonymous namespace
 
@@ -379,86 +468,22 @@ EDITOR_INTERFACE std::uint32_t AnimExportBakedGltfEx(const char* skeleton_path, 
 		return finish_report(report, false, report_json, report_capacity);
 	}
 
-	std::vector<u8> skel_bytes;
-	if (!read_file_bytes(skeleton_path, skel_bytes))
-	{
-		set_report_error(report, gltf_err_io, "cannot read skeleton file");
-		return finish_report(report, false, report_json, report_capacity);
-	}
-	skeleton_data sk{};
-	parse_error perr{};
-	if (!parse_skeleton(skel_bytes.data(), skel_bytes.size(), sk, perr))
-	{
-		set_report_error(report, gltf_err_parse, perr.message);
-		return finish_report(report, false, report_json, report_capacity);
-	}
-
-	std::vector<u8> anim_bytes;
-	if (!read_file_bytes(anims_path, anim_bytes))
-	{
-		set_report_error(report, gltf_err_io, "cannot read animation file");
-		return finish_report(report, false, report_json, report_capacity);
-	}
-	std::vector<clip_data> clips;
-	if (!parse_animations(anim_bytes.data(), anim_bytes.size(), clips, perr))
-	{
-		set_report_error(report, gltf_err_parse, perr.message);
-		return finish_report(report, false, report_json, report_capacity);
-	}
-
-	const bool has_layers = layers_path && layers_path[0] != '\0';
-	anim_layer_doc layers{};
-	if (has_layers)
-	{
-		std::vector<u8> layer_bytes;
-		if (!read_file_bytes(layers_path, layer_bytes))
-		{
-			set_report_error(report, gltf_err_io, "cannot read layers file");
-			return finish_report(report, false, report_json, report_capacity);
-		}
-		anim_layer_parse_error lerr{};
-		if (!parse_anim_layer_doc(reinterpret_cast<const char*>(layer_bytes.data()), layer_bytes.size(), sk, layers, lerr))
-		{
-			set_report_error(report, gltf_err_parse, lerr.message);
-			return finish_report(report, false, report_json, report_capacity);
-		}
-	}
-	const anim_layer_doc* layers_ptr = has_layers ? &layers : nullptr;
-
-	const bool has_rig = rig_path && rig_path[0] != '\0';
-	rig_profile rig{};
-	if (has_rig)
-	{
-		std::vector<u8> rig_bytes;
-		if (!read_file_bytes(rig_path, rig_bytes))
-		{
-			set_report_error(report, gltf_err_io, "cannot read rig profile file");
-			return finish_report(report, false, report_json, report_capacity);
-		}
-		rig_parse_error rerr{};
-		if (!parse_rig_profile(reinterpret_cast<const char*>(rig_bytes.data()), rig_bytes.size(), sk, rig, rerr))
-		{
-			set_report_error(report, gltf_err_parse, rerr.message);
-			return finish_report(report, false, report_json, report_capacity);
-		}
-	}
-	const rig_profile* rig_ptr = has_rig ? &rig : nullptr;
-
-	baked_clip baked{};
+	bake_bundle b{};
 	gltf_error err{};
-	if (!bake_layered_clip(sk, clips, clip_index, layers_ptr, rig_ptr, fps, baked, err))
+	if (!load_and_bake(skeleton_path, anims_path, clip_index, layers_path, rig_path, fps, b, err))
 	{
 		report.error = err;
 		return finish_report(report, false, report_json, report_capacity);
 	}
+	const anim_layer_doc* layers_ptr = b.has_layers ? &b.layers : nullptr;
 	std::string json;
-	if (!write_baked_gltf(sk, baked, json, err))
+	if (!write_baked_gltf(b.sk, b.baked, json, err))
 	{
 		report.error = err;
 		return finish_report(report, false, report_json, report_capacity);
 	}
-	const bool roundtrip_ok{ check_gltf_roundtrip(sk, json.data(), json.size(), layers_ptr, &baked, report) };
-	report.ik_clamped_frames = baked.ik_clamped_frames;
+	const bool roundtrip_ok{ check_gltf_roundtrip(b.sk, json.data(), json.size(), layers_ptr, &b.baked, report) };
+	report.ik_clamped_frames = b.baked.ik_clamped_frames;
 	if (!roundtrip_ok)
 	{
 		return finish_report(report, false, report_json, report_capacity);
@@ -494,6 +519,47 @@ EDITOR_INTERFACE std::uint32_t AnimExportBakedGltf(const char* skeleton_path, co
 
 // 重导入对账（只读）：解析外部/编辑后的 glTF，输出失配清单与图层修复表（A02）。
 // 返回 1 = 无缺失节点、无图层修复项且结构可解析；report_json 总是写入。
+// 运动学自检（S4-B4.3，A02）：对与 AnimExportBakedGltfEx 相同的输入烘焙后，检测穿地 / 限位超限 / 抽搐。
+// 阈值为显式参数（ABI 只增不改）；预设值由调用方（CLI）提供：groundY=-0.005，limitToleranceDeg=0.01，
+// maxAngularSpeedDegPerSec=720。返回 1 = 输入有效且无违例；0 = 有违例或输入错误。report_json 总是写入。
+EDITOR_INTERFACE std::uint32_t AnimValidateBakedKinematics(const char* skeleton_path, const char* anims_path,
+	std::uint32_t clip_index, const char* layers_path, const char* rig_path, float fps,
+	float ground_y, float limit_tolerance_deg, float max_angular_speed_deg_s,
+	char* report_json, std::uint32_t report_capacity)
+{
+	using namespace primal::animation;
+	kinematic_thresholds th{};
+	th.ground_y = ground_y;
+	th.limit_tolerance_deg = limit_tolerance_deg;
+	th.max_angular_speed_deg_s = max_angular_speed_deg_s;
+	bake_bundle b{};
+	kinematic_report rep{};
+	gltf_error err{};
+	auto finish = [&](bool valid) -> std::uint32_t {
+		write_report_json(kinematic_report_to_json(b.sk, th, rep, err, valid, 256u), report_json, report_capacity);
+		return (valid && err.code == gltf_ok && rep.total() == 0u) ? 1u : 0u;
+	};
+	if (!skeleton_path || !anims_path)
+	{
+		set_gltf_error(err, gltf_err_input, "skeleton and anims paths are required");
+		return finish(false);
+	}
+	if (!std::isfinite(ground_y) || !std::isfinite(limit_tolerance_deg) || limit_tolerance_deg < 0.f
+		|| !std::isfinite(max_angular_speed_deg_s) || !(max_angular_speed_deg_s > 0.f))
+	{
+		set_gltf_error(err, gltf_err_input, "invalid thresholds: groundY finite, limitToleranceDeg >= 0, maxAngularSpeedDegPerSec > 0");
+		return finish(false);
+	}
+	if (!load_and_bake(skeleton_path, anims_path, clip_index, layers_path, rig_path, fps, b, err))
+		return finish(false);
+	if (!validate_baked_kinematics(b.sk, b.baked, b.has_rig ? &b.rig : nullptr, th, rep))
+	{
+		set_gltf_error(err, gltf_err_input, "skeleton and baked clip joint count mismatch");
+		return finish(false);
+	}
+	return finish(true);
+}
+
 EDITOR_INTERFACE std::uint32_t AnimReimportCheck(const char* skeleton_path, const char* layers_path,
 	const char* gltf_path, char* report_json, std::uint32_t report_capacity)
 {

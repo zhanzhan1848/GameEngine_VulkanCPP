@@ -476,9 +476,17 @@ public sealed class AnimationCommands
     [CliCommand("anim.validate",
         Description = "对 .panim.json 执行确定性约束自检：schema（1|2）、layer mode/weight/重复名/事件时间、" +
                       "ik 层结构（chain/pole/space/target 时间严格递增与权重范围）、fk 层不得携带 ik 字段、crossfade 范围。" +
-                      "传入 rigPath 时额外校验 fk mask 关节是否在 RigProfile 已知关节/别名集中，以及 ik chain 名是否存在。返回 ok 与结构化 issues。",
-        Example = """{"path":"Content/Anim/hero.panim.json","rigPath":"Content/Rigs/hero.prig.json"}""")]
-    public object AnimValidate(string path, string? rigPath = null)
+                      "传入 rigPath 时额外校验 fk mask 关节是否在 RigProfile 已知关节/别名集中，以及 ik chain 名是否存在。返回 ok 与结构化 issues。" +
+                      "另传 skeletonPath + animsPath 时执行运动学自检（与 anim.export_gltf 同输入烘焙后逐帧检查）：" +
+                      "穿地（关节世界 y < groundY，单位 m，预设 -0.005）；hinge 限位超限（需 rigPath，单位度，容差 limitToleranceDeg 预设 0.01）；" +
+                      "角速度超限（相邻帧角速度 > maxAngularSpeedDegPerSec，单位 度/秒，预设 720，抽搐判据）。" +
+                      "fps 单位 Hz，范围 (0,240]；clipIndex 为 .anims 中的 clip 下标。含 ik 层时运动学自检必须提供 rigPath。" +
+                      "返回 kinematic.counts 与 kinematic.violations（kind/frame/time/joint/jointName/value/limit），kinematic.thresholds 回显实际阈值；ok = 结构校验通过 且 运动学无违例。" +
+                      "阈值为预设，按项目用参数覆盖。只传 skeletonPath 或 animsPath 之一 → INVALID_PARAMS。原生引擎未加载时运动学部分返回 NOT_READY。",
+        Example = """{"path":"Content/Anim/hero.panim.json","rigPath":"Content/Rigs/hero.prig.json","skeletonPath":"Content/Cooked/hero.skel","animsPath":"Content/Cooked/hero.anims","clipIndex":0,"fps":30,"groundY":-0.005,"limitToleranceDeg":0.01,"maxAngularSpeedDegPerSec":720}""")]
+    public object AnimValidate(string path, string? rigPath = null, string? skeletonPath = null, string? animsPath = null,
+        int clipIndex = 0, float fps = 30f, float groundY = -0.005f, float limitToleranceDeg = 0.01f,
+        float maxAngularSpeedDegPerSec = 720f)
     {
         if (string.IsNullOrWhiteSpace(path))
             throw CliError.InvalidParams("path 不能为空");
@@ -507,13 +515,87 @@ public sealed class AnimationCommands
         }
 
         var issues = AnimValidator.Validate(doc, knownJoints, knownChains);
+        var issueList = issues.Select(ToCliIssue).ToArray();
+
+        // 未请求运动学：保持原有返回形状不变。
+        if (string.IsNullOrWhiteSpace(skeletonPath) && string.IsNullOrWhiteSpace(animsPath))
+        {
+            return new
+            {
+                ok = issues.Count == 0,
+                path = full,
+                issueCount = issues.Count,
+                issues = issueList,
+            };
+        }
+
+        var (kinematicOk, kinematic) = RunKinematicValidation(project, doc, full, skeletonPath, animsPath, rigPath,
+            clipIndex, fps, groundY, limitToleranceDeg, maxAngularSpeedDegPerSec);
         return new
         {
-            ok = issues.Count == 0,
+            ok = issues.Count == 0 && kinematicOk,
             path = full,
             issueCount = issues.Count,
-            issues = issues.Select(ToCliIssue).ToArray(),
+            issues = issueList,
+            kinematic,
         };
+    }
+
+    private static (bool Ok, JsonNode? Report) RunKinematicValidation(Project project, AnimLayerDocument doc, string fullLayers,
+        string? skeletonPath, string? animsPath, string? rigPath, int clipIndex, float fps, float groundY,
+        float limitToleranceDeg, float maxAngularSpeedDegPerSec)
+    {
+        if (string.IsNullOrWhiteSpace(skeletonPath) || string.IsNullOrWhiteSpace(animsPath))
+            throw CliError.InvalidParams("运动学自检需同时提供 skeletonPath 与 animsPath");
+        if (clipIndex < 0)
+            throw CliError.InvalidParams("clipIndex 不能为负数");
+        if (float.IsNaN(fps) || float.IsInfinity(fps) || fps <= 0f || fps > 240f)
+            throw CliError.InvalidParams($"fps 必须在 (0, 240] 内（收到 {fps}）");
+        if (float.IsNaN(groundY) || float.IsInfinity(groundY))
+            throw CliError.InvalidParams($"groundY 必须为有限值（收到 {groundY}）");
+        if (float.IsNaN(limitToleranceDeg) || float.IsInfinity(limitToleranceDeg) || limitToleranceDeg < 0f)
+            throw CliError.InvalidParams($"limitToleranceDeg 必须为 ≥ 0 的有限值（收到 {limitToleranceDeg}）");
+        if (float.IsNaN(maxAngularSpeedDegPerSec) || float.IsInfinity(maxAngularSpeedDegPerSec) || maxAngularSpeedDegPerSec <= 0f)
+            throw CliError.InvalidParams($"maxAngularSpeedDegPerSec 必须为 > 0 的有限值（收到 {maxAngularSpeedDegPerSec}）");
+
+        var fullSkeleton = ResolvePath(project, skeletonPath!);
+        var fullAnims = ResolvePath(project, animsPath!);
+        if (!File.Exists(fullSkeleton))
+            throw CliError.NotFound($"骨架文件 '{skeletonPath}'", "先通过 ContentTools 导入生成 cooked .skel（PRIMALSKEL1）");
+        if (!File.Exists(fullAnims))
+            throw CliError.NotFound($"动画容器 '{animsPath}'", "先通过 ContentTools 导入生成 cooked .anims（PNS1）");
+
+        string? fullRig = null;
+        if (!string.IsNullOrWhiteSpace(rigPath))
+        {
+            fullRig = ResolvePath(project, rigPath!);
+            if (!File.Exists(fullRig))
+                throw CliError.NotFound($"RigProfile '{rigPath}'", "确认 .prig.json 路径存在");
+        }
+        if (doc.Layers.Any(l => l.IsIk) && fullRig == null)
+            throw CliError.InvalidParams("分层文件含 ik 层，运动学自检必须提供 rigPath（RigProfile）",
+                "传入 rigPath 指向 .prig.json，其 ikChains 须包含各 ik 层的 chain");
+
+        if (!AnimGltfNative.Available)
+            throw CliError.NotReady("原生引擎未加载（EngineDLL 不可用），无法执行运动学自检",
+                "在编辑器运行中调用；结构校验仍可通过不传 skeletonPath/animsPath 单独执行");
+
+        var ok = AnimGltfNative.ValidateBakedKinematics(fullSkeleton, fullAnims, (uint)clipIndex, fullLayers, fullRig,
+            fps, groundY, limitToleranceDeg, maxAngularSpeedDegPerSec, out var reportJson);
+        var report = ParseReport(reportJson);
+        if (report == null)
+            throw new CliError(CliErrorCodes.EngineError, "运动学自检报告无法解析", "原生返回了非 JSON 报告，请检查 EngineDLL 版本");
+        // report.error.code = 0 表示无引擎错误；ok=false 且 code=0 仅代表存在违例（正常返回）。
+        var errorCode = report["error"]?["code"]?.GetValue<uint>() ?? 0u;
+        if (errorCode != 0u)
+        {
+            var message = report["error"]?["message"]?.ToString() ?? "未知错误";
+            // 1 = 输入非法、2 = JSON/结构解析失败：调用方问题；其余（如 bake 失败）属引擎侧错误。
+            if (errorCode == 1u || errorCode == 2u)
+                throw CliError.InvalidParams($"运动学自检输入无效: {message}", "检查骨架、动画容器、rigPath 与阈值是否与烘焙输入一致");
+            throw new CliError(CliErrorCodes.EngineError, $"运动学自检失败: {message}", "查看原生报告 error 字段");
+        }
+        return (ok, report);
     }
 
     // CLI 协议字段统一 camelCase（框架对 record 不做命名转换，此处显式投影）。

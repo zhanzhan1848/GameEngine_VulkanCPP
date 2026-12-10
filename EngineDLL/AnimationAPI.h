@@ -128,6 +128,14 @@ EDITOR_INTERFACE std::uint32_t AnimExportBakedGltfEx(const char* skeleton_path, 
 
 // 重导入对账（只读）：解析 glTF，输出缺失/多余节点与图层修复表（A02）。
 // 返回 1 = 无缺失节点、无图层修复项且结构可解析。report_json 同上。
+// 运动学自检（S4-B4.3，A02）：与 AnimExportBakedGltfEx 同输入烘焙后检测穿地 / 限位超限 / 抽搐。
+// 阈值显式传入（ABI 只增不改）。返回 1 = 输入有效且无违例；0 = 有违例或输入错误。
+// report_json 为结构化 JSON（字段契约见 Engine/Animation/AnimKinematics.h），总是写入。
+EDITOR_INTERFACE std::uint32_t AnimValidateBakedKinematics(const char* skeleton_path, const char* anims_path,
+	std::uint32_t clip_index, const char* layers_path, const char* rig_path, float fps,
+	float ground_y, float limit_tolerance_deg, float max_angular_speed_deg_s,
+	char* report_json, std::uint32_t report_capacity);
+
 EDITOR_INTERFACE std::uint32_t AnimReimportCheck(const char* skeleton_path, const char* layers_path,
 	const char* gltf_path, char* report_json, std::uint32_t report_capacity);
 

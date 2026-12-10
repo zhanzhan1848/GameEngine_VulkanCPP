@@ -244,6 +244,18 @@ namespace primal::animation
 		}
 	}
 
+	f32 hinge_angle_deg(const ik_limit& limit, const f32 q[4])
+	{
+		if (limit.kind != ik_limit::hinge1dof) return 0.f;
+		f32 axis[3]{ limit.axis[0], limit.axis[1], limit.axis[2] };
+		norm3(axis);
+		const f32 d{ axis[0]*q[0] + axis[1]*q[1] + axis[2]*q[2] };
+		f32 angle{ 2.f * std::atan2(d, q[3]) * 180.f / 3.14159265358979323846f };
+		while (angle > 180.f) angle -= 360.f;
+		while (angle <= -180.f) angle += 360.f;
+		return angle;
+	}
+
 	void clamp_local_rotation_hinge(const ik_limit& limit, f32 q[4])
 	{
 		if (limit.kind != ik_limit::hinge1dof) return;

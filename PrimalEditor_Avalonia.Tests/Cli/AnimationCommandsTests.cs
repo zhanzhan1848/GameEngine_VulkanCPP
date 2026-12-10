@@ -397,4 +397,88 @@ public sealed class AnimationCommandsTests : IDisposable
         });
         Assert.Equal(CliErrorCodes.NotFound, err.Code);
     }
+
+    private const string KinematicLayersV1 = """{ "schemaVersion": 1, "baseClipIndex": 0, "layers": [], "events": [] }""";
+
+    [Fact]
+    public void AnimValidate_WithoutKinematicInputs_KeepsLegacyShape()
+    {
+        var layers = WriteAbs("Content/Anim/legacy.panim.json", KinematicLayersV1);
+        var data = Data(Invoke("anim.validate", new { path = layers }));
+        Assert.True(data.GetProperty("ok").GetBoolean());
+        Assert.False(data.TryGetProperty("kinematic", out _), "kinematic must be absent unless requested");
+    }
+
+    [Fact]
+    public void AnimValidate_Kinematic_RequiresBothSkeletonAndAnims()
+    {
+        var layers = WriteAbs("Content/Anim/pair.panim.json", KinematicLayersV1);
+        var skel = WriteAbs("Content/Cooked/pair.skel", "placeholder");
+        Assert.Equal(CliErrorCodes.InvalidParams,
+            ExpectError("anim.validate", new { path = layers, skeletonPath = skel }).Code);
+        Assert.Equal(CliErrorCodes.InvalidParams,
+            ExpectError("anim.validate", new { path = layers, animsPath = skel }).Code);
+    }
+
+    [Fact]
+    public void AnimValidate_Kinematic_InvalidParams_AreRejectedBeforeEngine()
+    {
+        var layers = WriteAbs("Content/Anim/bad_k.panim.json", KinematicLayersV1);
+        var skel = WriteAbs("Content/Cooked/bad_k.skel", "placeholder");
+        var anims = WriteAbs("Content/Cooked/bad_k.anims", "placeholder");
+        var cases = new (string Name, object Params)[]
+        {
+            ("fps=0", new { path = layers, skeletonPath = skel, animsPath = anims, fps = 0f }),
+            ("fps=300", new { path = layers, skeletonPath = skel, animsPath = anims, fps = 300f }),
+            ("clipIndex=-1", new { path = layers, skeletonPath = skel, animsPath = anims, clipIndex = -1 }),
+            ("speed=0", new { path = layers, skeletonPath = skel, animsPath = anims, maxAngularSpeedDegPerSec = 0f }),
+            ("speed<0", new { path = layers, skeletonPath = skel, animsPath = anims, maxAngularSpeedDegPerSec = -5f }),
+            ("tolerance<0", new { path = layers, skeletonPath = skel, animsPath = anims, limitToleranceDeg = -0.1f }),
+        };
+        foreach (var (name, p) in cases)
+        {
+            var err = ExpectError("anim.validate", p);
+            Assert.True(err.Code == CliErrorCodes.InvalidParams, $"{name}: got {err.Code}");
+        }
+    }
+
+    [Fact]
+    public void AnimValidate_Kinematic_MissingCookedInputs_ReturnNotFound()
+    {
+        var layers = WriteAbs("Content/Anim/missing_k.panim.json", KinematicLayersV1);
+        var err = ExpectError("anim.validate", new
+        {
+            path = layers,
+            skeletonPath = Path.Combine(_root, "Content", "Cooked", "none.skel"),
+            animsPath = Path.Combine(_root, "Content", "Cooked", "none.anims"),
+        });
+        Assert.Equal(CliErrorCodes.NotFound, err.Code);
+    }
+
+    [Fact]
+    public void AnimValidate_Kinematic_IkLayerRequiresRig()
+    {
+        var layers = WriteAbs("Content/Anim/ik_k.panim.json", """
+        { "schemaVersion": 2, "baseClipIndex": 0,
+          "layers": [ { "name": "hand_ik", "kind": "ik", "chain": "arm", "weight": 1.0,
+                        "target": [ { "time": 0, "x": 0, "y": 1, "z": 0 } ] } ],
+          "events": [] }
+        """);
+        var skel = WriteAbs("Content/Cooked/ik_k.skel", "placeholder");
+        var anims = WriteAbs("Content/Cooked/ik_k.anims", "placeholder");
+        var err = ExpectError("anim.validate", new { path = layers, skeletonPath = skel, animsPath = anims });
+        Assert.Equal(CliErrorCodes.InvalidParams, err.Code);
+    }
+
+    [Fact]
+    public void AnimValidate_Kinematic_NativeGate_IsDeterministic()
+    {
+        // 占位字节不是合法 PRIMALSKEL1/PNS1：原生不可用 → NOT_READY；原生可用 → 引擎按输入解析失败拒绝（INVALID_PARAMS）。
+        var layers = WriteAbs("Content/Anim/gate_k.panim.json", KinematicLayersV1);
+        var skel = WriteAbs("Content/Cooked/gate_k.skel", "placeholder");
+        var anims = WriteAbs("Content/Cooked/gate_k.anims", "placeholder");
+        var err = ExpectError("anim.validate", new { path = layers, skeletonPath = skel, animsPath = anims });
+        var expected = AnimGltfNative.Available ? CliErrorCodes.InvalidParams : CliErrorCodes.NotReady;
+        Assert.Equal(expected, err.Code);
+    }
 }

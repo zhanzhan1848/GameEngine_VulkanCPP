@@ -1,5 +1,5 @@
 {
-  "$version": "ccdb3d9e512c4bed",
+  "$version": "7d3007128f865fbd",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -452,8 +452,8 @@
     {
       "verb": "anim.validate",
       "channel": "editor",
-      "description": "对 .panim.json 执行确定性约束自检：schema（1|2）、layer mode/weight/重复名/事件时间、ik 层结构（chain/pole/space/target 时间严格递增与权重范围）、fk 层不得携带 ik 字段、crossfade 范围。传入 rigPath 时额外校验 fk mask 关节是否在 RigProfile 已知关节/别名集中，以及 ik chain 名是否存在。返回 ok 与结构化 issues。",
-      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"rigPath\":\"Content/Rigs/hero.prig.json\"}",
+      "description": "对 .panim.json 执行确定性约束自检：schema（1|2）、layer mode/weight/重复名/事件时间、ik 层结构（chain/pole/space/target 时间严格递增与权重范围）、fk 层不得携带 ik 字段、crossfade 范围。传入 rigPath 时额外校验 fk mask 关节是否在 RigProfile 已知关节/别名集中，以及 ik chain 名是否存在。返回 ok 与结构化 issues。另传 skeletonPath + animsPath 时执行运动学自检（与 anim.export_gltf 同输入烘焙后逐帧检查）：穿地（关节世界 y < groundY，单位 m，预设 -0.005）；hinge 限位超限（需 rigPath，单位度，容差 limitToleranceDeg 预设 0.01）；角速度超限（相邻帧角速度 > maxAngularSpeedDegPerSec，单位 度/秒，预设 720，抽搐判据）。fps 单位 Hz，范围 (0,240]；clipIndex 为 .anims 中的 clip 下标。含 ik 层时运动学自检必须提供 rigPath。返回 kinematic.counts 与 kinematic.violations（kind/frame/time/joint/jointName/value/limit），kinematic.thresholds 回显实际阈值；ok = 结构校验通过 且 运动学无违例。阈值为预设，按项目用参数覆盖。只传 skeletonPath 或 animsPath 之一 → INVALID_PARAMS。原生引擎未加载时运动学部分返回 NOT_READY。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"rigPath\":\"Content/Rigs/hero.prig.json\",\"skeletonPath\":\"Content/Cooked/hero.skel\",\"animsPath\":\"Content/Cooked/hero.anims\",\"clipIndex\":0,\"fps\":30,\"groundY\":-0.005,\"limitToleranceDeg\":0.01,\"maxAngularSpeedDegPerSec\":720}",
       "params": [
         {
           "name": "path",
@@ -463,6 +463,41 @@
         {
           "name": "rigPath",
           "type": "string",
+          "required": false
+        },
+        {
+          "name": "skeletonPath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "animsPath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "clipIndex",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "fps",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "groundY",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "limitToleranceDeg",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "maxAngularSpeedDegPerSec",
+          "type": "number",
           "required": false
         }
       ],
