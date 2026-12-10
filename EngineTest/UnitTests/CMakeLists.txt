@@ -5149,3 +5149,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Animation/TestIK.cpp")
     target_link_libraries(UnitTestIK PRIVATE Engine)
     add_test(NAME UnitTestIK COMMAND UnitTestIK)
 endif()
+
+# ---- character-animation S3-T3.1: .panim.json 分层 / Crossfade / 事件 ----
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Animation/TestAnimLayer.cpp")
+    add_executable(UnitTestAnimLayer Animation/TestAnimLayer.cpp)
+    target_link_libraries(UnitTestAnimLayer PRIVATE Engine)
+    add_test(NAME UnitTestAnimLayer COMMAND UnitTestAnimLayer)
+endif()

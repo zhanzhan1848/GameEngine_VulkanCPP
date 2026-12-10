@@ -2,6 +2,7 @@
 
 #include "CommonHeaders.h"
 #include "Content/ContentToEngine.h"
+#include "Animation/AnimLayer.h"
 #include "Animation/AnimationRuntime.h"
 #include "Animation/RigProfile.h"
 #include "EngineAPI/GameEntity.h"
@@ -312,6 +313,25 @@ EDITOR_INTERFACE std::uint32_t GetEntityJointLocalPose(std::uint64_t entity_id,
 	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
 	return primal::animation_player::last_joint_local_pose(c, joint_index,
 		out_euler_deg, out_translation) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t EvaluateAnimationCrossfade(std::uint64_t skeleton_id,
+	std::uint64_t from_clip_id, std::uint32_t from_clip_index, float from_time,
+	std::uint64_t to_clip_id, std::uint32_t to_clip_index, float to_time,
+	float alpha, float* out_matrices, std::uint32_t capacity_f32)
+{
+	if (!out_matrices) return 0;
+	const auto* skeleton = primal::animation::get_skeleton((primal::id::id_type)skeleton_id);
+	const auto* from_clip = primal::animation::get_clip((primal::id::id_type)from_clip_id, from_clip_index);
+	const auto* to_clip = primal::animation::get_clip((primal::id::id_type)to_clip_id, to_clip_index);
+	if (!skeleton || !from_clip || !to_clip) return 0;
+	const std::uint32_t joints = (std::uint32_t)skeleton->joints.size();
+	if (joints == 0 || capacity_f32 < joints * 16u) return 0;
+	std::vector<float> locals(joints * 10u);
+	primal::animation::evaluate_crossfade_locals(*skeleton, *from_clip, from_time,
+		*to_clip, to_time, alpha, locals.data());
+	primal::animation::compute_skinning_from_locals(*skeleton, locals.data(), out_matrices);
+	return joints;
 }
 
 } // extern "C"

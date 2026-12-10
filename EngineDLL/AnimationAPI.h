@@ -99,4 +99,12 @@ EDITOR_INTERFACE std::uint32_t GetEntityLastIkState(std::uint64_t entity_id,
 EDITOR_INTERFACE std::uint32_t GetEntityJointLocalPose(std::uint64_t entity_id,
 	std::uint32_t joint_index, float* out_euler_deg, float* out_translation);
 
+// ---- S3-T3.1：Crossfade 混合求值（只增不改）----
+// 采样 from_clip(from_time) 与 to_clip(to_time) 按 alpha ∈ [0,1] 混合并输出蒙皮矩阵。
+// 返回 joint_count（0 = 失败）。
+EDITOR_INTERFACE std::uint32_t EvaluateAnimationCrossfade(std::uint64_t skeleton_id,
+	std::uint64_t from_clip_id, std::uint32_t from_clip_index, float from_time,
+	std::uint64_t to_clip_id, std::uint32_t to_clip_index, float to_time,
+	float alpha, float* out_matrices, std::uint32_t capacity_f32);
+
 } // extern "C"
