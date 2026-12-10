@@ -181,7 +181,7 @@ bool DawnDevice::initializeImpl() {
         if (limitsNegotiation_.capabilityUnsupported) {
             const std::string msg = limitsNegotiation_.FormatCapabilityUnsupportedLog(adapterDisplayName);
             primal::diag::Emit(primal::diag::kLevelWarn, "RHI", msg.c_str());
-            PRIMAL_LOG_STREAM(Warning, "RHI") << msg << std::endl;
+            PRIMAL_LOG_STREAM(Warn, "RHI") << msg << std::endl;
         }
     }
 
