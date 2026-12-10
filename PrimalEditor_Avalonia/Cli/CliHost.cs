@@ -50,6 +50,7 @@ public static class CliHost
             Registry.Register(new PrefabCommands());
             Registry.Register(new DeviceDataCommands());
             Registry.Register(new UiCommands());
+            Registry.Register(new AnimationCommands());
             Registry.Register(new PrimalScanCommands());
             Registry.Register(new PrintCommands());
             Registry.Register(new AiAssetCommands());
