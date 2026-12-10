@@ -213,6 +213,39 @@ int main()
 			panim_error_schema, "crossfade alpha out of [0,1] rejected");
 	}
 
+	// S4-B4.4：jointRenames（骨架关节 → glTF 节点名）解析与校验
+	{
+		auto expect_rename_err = [&](const char* json, u32 code, const char* msg) {
+			anim_layer_doc d{};
+			anim_layer_parse_error e{};
+			const bool ok = parse_anim_layer_doc(json, std::strlen(json), sk, d, e);
+			CHECK(!ok && e.code == code, msg);
+		};
+		const char* renames_ok = R"JSON({"schemaVersion":1,"layers":[],"jointRenames":{"upper_arm":"UpperArm_R"}})JSON";
+		anim_layer_doc doc{};
+		anim_layer_parse_error err{};
+		CHECK(parse_anim_layer_doc(renames_ok, std::strlen(renames_ok), sk, doc, err) && err.code == panim_error_ok,
+			"parse jointRenames (v1)");
+		CHECK(doc.joint_renames.size() == 1u && doc.joint_renames[0].first == "upper_arm"
+			&& doc.joint_renames[0].second == "UpperArm_R", "jointRenames content kept");
+		const char* renames_v2 = R"JSON({"schemaVersion":2,"layers":[],"jointRenames":{"upper_arm":"UpperArm_R"}})JSON";
+		anim_layer_doc doc_v2{};
+		CHECK(parse_anim_layer_doc(renames_v2, std::strlen(renames_v2), sk, doc_v2, err) && doc_v2.joint_renames.size() == 1u,
+			"parse jointRenames (v2)");
+		expect_rename_err(R"JSON({"schemaVersion":1,"jointRenames":{"no_such_bone":"X"}})JSON", panim_error_joint_unknown,
+			"reject jointRenames key outside skeleton");
+		expect_rename_err(R"JSON({"schemaVersion":1,"jointRenames":{"upper_arm":""}})JSON", panim_error_schema,
+			"reject empty glTF node name");
+		expect_rename_err(R"JSON({"schemaVersion":1,"jointRenames":{"upper_arm":7}})JSON", panim_error_schema,
+			"reject non-string glTF node name");
+		expect_rename_err(R"JSON({"schemaVersion":1,"jointRenames":{"upper_arm":"pelvis"}})JSON", panim_error_schema,
+			"reject node name that is itself a skeleton joint (ambiguous)");
+		expect_rename_err(R"JSON({"schemaVersion":1,"jointRenames":{"upper_arm":"Dup","pelvis":"Dup"}})JSON", panim_error_schema,
+			"reject two joints mapped to one node");
+		expect_rename_err(R"JSON({"schemaVersion":1,"jointRenames":["upper_arm"]})JSON", panim_error_schema,
+			"reject non-object jointRenames");
+	}
+
 	if (g_failures)
 	{
 		std::cerr << g_failures << " failure(s)\n";

@@ -97,6 +97,41 @@ namespace primal::animation
 			return invalid_joint;
 		}
 
+		using joint_renames_t = std::vector<std::pair<std::string, std::string>>;
+
+		bool has_node(const std::vector<std::string>& node_names, const std::string& name)
+		{
+			return std::find(node_names.begin(), node_names.end(), name) != node_names.end();
+		}
+
+		// 节点名 → 关节序：同名优先；否则经改名映射反查。骨骼自身已有同名节点时映射不生效（节点视为多余）。
+		u32 resolve_node_joint(const skeleton_data& sk, const std::string& node,
+			const std::vector<std::string>& node_names, const joint_renames_t* renames)
+		{
+			const u32 direct{ find_joint(sk, node) };
+			if (direct != invalid_joint || !renames) return direct;
+			for (const auto& [joint_name, node_name] : *renames)
+			{
+				if (node_name != node) continue;
+				if (has_node(node_names, joint_name)) return invalid_joint;
+				return find_joint(sk, joint_name);
+			}
+			return invalid_joint;
+		}
+
+		// 骨骼是否在重导入节点中出现：同名，或映射节点存在。
+		bool joint_has_node(const std::string& joint_name, const std::vector<std::string>& node_names,
+			const joint_renames_t* renames)
+		{
+			if (has_node(node_names, joint_name)) return true;
+			if (!renames) return false;
+			for (const auto& [jn, nn] : *renames)
+			{
+				if (jn == joint_name && has_node(node_names, nn)) return true;
+			}
+			return false;
+		}
+
 		// ---- 小端 f32 与 base64（不依赖主机字节序）----
 		void append_f32_le(std::vector<u8>& out, f32 v)
 		{
@@ -595,7 +630,8 @@ namespace primal::animation
 	// ---------------------------------------------------------------------
 	// glTF 解析（重导入）
 	// ---------------------------------------------------------------------
-	bool import_baked_gltf(const char* json_text, u64 size, const skeleton_data& sk, gltf_import& out, gltf_error& error)
+	bool import_baked_gltf(const char* json_text, u64 size, const skeleton_data& sk, gltf_import& out, gltf_error& error,
+		const std::vector<std::pair<std::string, std::string>>* joint_renames)
 	{
 		out = gltf_import{};
 #ifdef DISABLE_PARTICLE_FX
@@ -732,12 +768,12 @@ namespace primal::animation
 		}
 		for (const std::string& name : out.node_names)
 		{
-			if (find_joint(sk, name) == invalid_joint) out.extra_nodes.push_back(name);
+			if (resolve_node_joint(sk, name, out.node_names, joint_renames) == invalid_joint) out.extra_nodes.push_back(name);
 		}
 		for (const skeleton_joint& j : sk.joints)
 		{
 			const std::string jn{ fixed_str(j.name, sizeof(j.name)) };
-			if (std::find(out.node_names.begin(), out.node_names.end(), jn) == out.node_names.end()) out.missing_joints.push_back(jn);
+			if (!joint_has_node(jn, out.node_names, joint_renames)) out.missing_joints.push_back(jn);
 		}
 
 		// 5. 首个 animation → clip（按骨架关节序映射）
@@ -804,7 +840,7 @@ namespace primal::animation
 					else if (p == "scale") { target_kind = 2; expect_comps = 3; }
 					else { ++out.skipped_channels; continue; }
 
-					const u32 joint{ find_joint(sk, raw_names[node_idx]) };
+					const u32 joint{ resolve_node_joint(sk, raw_names[node_idx], out.node_names, joint_renames) };
 					if (joint == invalid_joint) continue;	// 多余节点：已在 extra_nodes 报告
 
 					const sampler_info& si{ samplers[sampler_idx] };
@@ -875,8 +911,9 @@ namespace primal::animation
 		report = gltf_check_report{};
 		report.tolerance = tolerance;
 
+		const joint_renames_t* renames{ layers ? &layers->joint_renames : nullptr };
 		gltf_import imp;
-		if (!import_baked_gltf(json_text, size, sk, imp, report.error))
+		if (!import_baked_gltf(json_text, size, sk, imp, report.error, renames))
 		{
 			report.ok = false;
 			return false;
@@ -897,7 +934,7 @@ namespace primal::animation
 				{
 					if (layer.joint_mask[j] <= 0.f) continue;
 					const std::string jn{ fixed_str(sk.joints[j].name, sizeof(sk.joints[j].name)) };
-					if (std::find(imp.node_names.begin(), imp.node_names.end(), jn) == imp.node_names.end())
+					if (!joint_has_node(jn, imp.node_names, renames))
 					{
 						report.layer_repairs.push_back("layer '" + fixed_str(layer.name, sizeof(layer.name)) + "' 的遮罩关节 '" +
 							jn + "' 在重导入文件中不存在（图层保留，需人工映射）");

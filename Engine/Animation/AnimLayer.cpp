@@ -453,6 +453,47 @@ namespace primal::animation
 			}
 		}
 
+		// ---- jointRenames（可选）：骨架关节名 → glTF 节点名（重导入匹配用）----
+		if (const auto* rn = root.find("jointRenames"); rn)
+		{
+			if (!rn->is_object())
+			{
+				set_err(error, panim_error_schema, "jointRenames must be an object (skeleton joint -> glTF node name)");
+				return false;
+			}
+			const std::size_t count = rn->object_size();
+			for (std::size_t i = 0; i < count; ++i)
+			{
+				const std::string& joint = rn->key_at(i);
+				const auto* nv = rn->value_at(i);
+				if (find_joint_by_name(skeleton, joint) == invalid_joint)
+				{
+					set_err(error, panim_error_joint_unknown, "jointRenames key references unknown skeleton joint");
+					return false;
+				}
+				if (!nv || !nv->is_string() || nv->as_string().empty())
+				{
+					set_err(error, panim_error_schema, "jointRenames value must be a non-empty glTF node name string");
+					return false;
+				}
+				const std::string& node = nv->as_string();
+				if (find_joint_by_name(skeleton, node) != invalid_joint)
+				{
+					set_err(error, panim_error_schema, "jointRenames value must not name a skeleton joint (ambiguous)");
+					return false;
+				}
+				for (const auto& existing : doc.joint_renames)
+				{
+					if (existing.second == node)
+					{
+						set_err(error, panim_error_schema, "jointRenames maps two joints to the same glTF node");
+						return false;
+					}
+				}
+				doc.joint_renames.emplace_back(joint, node);
+			}
+		}
+
 		out = std::move(doc);
 		return true;
 #endif

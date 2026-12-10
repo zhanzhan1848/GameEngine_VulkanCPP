@@ -481,4 +481,51 @@ public sealed class AnimationCommandsTests : IDisposable
         var expected = AnimGltfNative.Available ? CliErrorCodes.InvalidParams : CliErrorCodes.NotReady;
         Assert.Equal(expected, err.Code);
     }
+
+    [Fact]
+    public void AnimReimportRepair_InvalidRenames_ReturnInvalidParams()
+    {
+        var layers = WriteAbs("Content/Anim/rep.panim.json", KinematicLayersV1);
+        var skel = WriteAbs("Content/Cooked/rep.skel", "placeholder");
+        var gltf = WriteAbs("Export/rep.gltf", "{}");
+        foreach (var renamesJson in new[] { "nope", "{}", "[1]", "{\"upper_arm\":3}", "{\"upper_arm\":\"\"}" })
+        {
+            var err = ExpectError("anim.reimport.repair", new { skeletonPath = skel, gltfPath = gltf, layersPath = layers, renamesJson });
+            Assert.Equal(CliErrorCodes.InvalidParams, err.Code);
+        }
+        // 失败不写盘：分层文件保持原样
+        Assert.Equal(KinematicLayersV1, File.ReadAllText(layers));
+    }
+
+    [Fact]
+    public void AnimReimportRepair_MissingFiles_ReturnNotFound()
+    {
+        var err = ExpectError("anim.reimport.repair", new
+        {
+            skeletonPath = Path.Combine(_root, "Content", "Cooked", "none.skel"),
+            gltfPath = Path.Combine(_root, "Export", "none.gltf"),
+            layersPath = Path.Combine(_root, "Content", "Anim", "none.panim.json"),
+            renamesJson = "{\"upper_arm\":\"UpperArm_R\"}",
+        });
+        Assert.Equal(CliErrorCodes.NotFound, err.Code);
+    }
+
+    [Fact]
+    public void AnimReimportRepair_NativeGate_IsDeterministic()
+    {
+        // 占位字节不是合法 PRIMALSKEL1：原生不可用 → NOT_READY；原生可用 → 对账输入解析失败（INVALID_PARAMS），且不写盘。
+        var layers = WriteAbs("Content/Anim/rep_gate.panim.json", KinematicLayersV1);
+        var skel = WriteAbs("Content/Cooked/rep_gate.skel", "placeholder");
+        var gltf = WriteAbs("Export/rep_gate.gltf", "{}");
+        var err = ExpectError("anim.reimport.repair", new
+        {
+            skeletonPath = skel,
+            gltfPath = gltf,
+            layersPath = layers,
+            renamesJson = "{\"upper_arm\":\"UpperArm_R\"}",
+        });
+        var expected = AnimGltfNative.Available ? CliErrorCodes.InvalidParams : CliErrorCodes.NotReady;
+        Assert.Equal(expected, err.Code);
+        Assert.Equal(KinematicLayersV1, File.ReadAllText(layers));
+    }
 }

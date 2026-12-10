@@ -728,6 +728,98 @@ public sealed class AnimationCommands
         };
     }
 
+    [CliCommand("anim.reimport.repair",
+        Description = "重导入失配修复（写入改名映射，图层保持不变）：把 anim.reimport.check 的 missingJoints（骨架有、文件无的骨骼）映射到 extraNodes 中的 glTF 节点，" +
+                      "结果写入 .panim.json 的 jointRenames 字段。renamesJson 为 JSON 对象字符串 { \"骨骼名\": \"glTF 节点名\" }，名称区分大小写；" +
+                      "骨骼必须在 missingJoints 中、节点必须在 extraNodes 中且同一节点只能被一个骨骼占用，否则 INVALID_PARAMS 且不写盘。" +
+                      "写盘后再次对账，返回 before / after 两份报告与 ok（ok = 修复后整体通过重导入对账）。图层、遮罩、事件、crossfade 不被改写。" +
+                      "原生引擎未加载时返回 NOT_READY。",
+        Example = """{"skeletonPath":"Content/Cooked/hero.skel","gltfPath":"Export/hero_edited.gltf","layersPath":"Content/Anim/hero.panim.json","renamesJson":"{\"upper_arm\":\"UpperArm_R\"}"}""")]
+    public object AnimReimportRepair(string skeletonPath, string gltfPath, string layersPath, string renamesJson)
+    {
+        if (string.IsNullOrWhiteSpace(skeletonPath) || string.IsNullOrWhiteSpace(gltfPath) || string.IsNullOrWhiteSpace(layersPath))
+            throw CliError.InvalidParams("skeletonPath、gltfPath、layersPath 不能为空");
+        var requested = ParseRenames(renamesJson);
+
+        var project = RequireProject();
+        var fullSkeleton = ResolvePath(project, skeletonPath);
+        var fullGltf = ResolvePath(project, gltfPath);
+        var fullLayers = ResolvePath(project, layersPath);
+        if (!File.Exists(fullSkeleton))
+            throw CliError.NotFound($"骨架文件 '{skeletonPath}'", "先通过 ContentTools 导入生成 cooked .skel（PRIMALSKEL1）");
+        if (!File.Exists(fullGltf))
+            throw CliError.NotFound($"glTF 文件 '{gltfPath}'", "确认 .gltf 路径存在");
+        if (!File.Exists(fullLayers))
+            throw CliError.NotFound($"AnimLayerDoc '{layersPath}'", "确认 .panim.json 路径存在");
+
+        if (!AnimGltfNative.Available)
+            throw CliError.NotReady("原生引擎未加载（EngineDLL 不可用），无法执行重导入修复",
+                "在编辑器运行中调用；修复前对账可先用 anim.reimport.check");
+
+        var (_, beforeReport) = RunReimportCheck(fullSkeleton, fullLayers, fullGltf);
+        var (doc, loadErr) = AnimLayerDocument.Load(File.ReadAllText(fullLayers));
+        if (doc == null)
+            throw CliError.InvalidParams($".panim.json 加载失败: {loadErr}", "先修复分层文件的结构错误再修复重导入");
+        var planError = AnimReimportRepairPlanner.ValidateRequest(beforeReport, requested, doc.JointRenames);
+        if (planError != null)
+            throw CliError.InvalidParams($"重导入修复请求无效: {planError}",
+                "先运行 anim.reimport.check，从 missingJoints / extraNodes 中选择匹配项");
+        AnimReimportRepairPlanner.Apply(doc, requested);
+
+        // 先写临时文件再原子替换，避免中途失败留下半写入的分层文件。
+        var tmp = fullLayers + ".repair.tmp";
+        File.WriteAllText(tmp, doc.Serialize());
+        File.Move(tmp, fullLayers, overwrite: true);
+
+        var (afterOk, afterReport) = RunReimportCheck(fullSkeleton, fullLayers, fullGltf);
+        return new
+        {
+            path = fullLayers,
+            ok = afterOk,
+            applied = requested.Select(kv => new { joint = kv.Key, node = kv.Value }).ToArray(),
+            before = beforeReport,
+            after = afterReport,
+        };
+    }
+
+    private static Dictionary<string, string> ParseRenames(string renamesJson)
+    {
+        JsonNode? root;
+        try { root = JsonNode.Parse(renamesJson); }
+        catch (JsonException) { throw CliError.InvalidParams("renamesJson 不是合法 JSON"); }
+        if (root is not JsonObject obj)
+            throw CliError.InvalidParams("renamesJson 必须是 JSON 对象 { \"骨骼名\": \"glTF 节点名\" }");
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var kv in obj)
+        {
+            if (string.IsNullOrWhiteSpace(kv.Key))
+                throw CliError.InvalidParams("renamesJson 的骨骼名不能为空");
+            var node = kv.Value is JsonValue v && v.TryGetValue<string>(out var str) ? str : null;
+            if (string.IsNullOrWhiteSpace(node))
+                throw CliError.InvalidParams($"renamesJson['{kv.Key}'] 必须是非空的 glTF 节点名字符串");
+            map[kv.Key] = node;
+        }
+        if (map.Count == 0)
+            throw CliError.InvalidParams("renamesJson 不能为空对象");
+        return map;
+    }
+
+    private static (bool Ok, JsonNode? Report) RunReimportCheck(string skeletonPath, string layersPath, string gltfPath)
+    {
+        var ok = AnimGltfNative.ReimportCheck(skeletonPath, layersPath, gltfPath, out var reportJson);
+        var report = ParseReport(reportJson);
+        if (report == null)
+            throw new CliError(CliErrorCodes.EngineError, "重导入对账报告无法解析", "原生返回了非 JSON 报告，请检查 EngineDLL 版本");
+        // 报告顶层 code：0 = 无引擎错误；1 输入非法 / 2 解析失败 属调用方输入问题。
+        var errorCode = report["code"]?.GetValue<uint>() ?? 0u;
+        if (errorCode == 1u || errorCode == 2u)
+            throw CliError.InvalidParams($"重导入对账输入无效: {report["message"]?.ToString()}",
+                "检查 skeletonPath / gltfPath / layersPath 指向的文件是否为有效的 cooked 骨架、glTF 与 .panim.json");
+        if (errorCode != 0u)
+            throw new CliError(CliErrorCodes.EngineError, $"重导入对账失败: {report["message"]?.ToString()}", "查看原生报告 code 字段");
+        return (ok, report);
+    }
+
     private static JsonNode? ParseReport(string reportJson)
     {
         try { return JsonNode.Parse(reportJson); }

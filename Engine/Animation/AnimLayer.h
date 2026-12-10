@@ -4,6 +4,7 @@
 #include "AnimationRuntime.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 // character-animation S3-T3.1：.panim.json 非破坏性分层（Base + Override / Additive
@@ -73,6 +74,9 @@ namespace primal::animation
 		anim_crossfade					crossfade;			// schemaVersion=2 才可启用
 		std::vector<anim_layer_entry>	layers;
 		std::vector<anim_event>			events;
+		// 重导入改名映射（骨架关节名 → glTF 节点名），可选。只影响重导入时的节点匹配；
+		// 图层遮罩仍以骨架关节名为准，不随映射改写（图层保留）。
+		std::vector<std::pair<std::string, std::string>> joint_renames;
 	};
 
 	struct anim_layer_parse_error

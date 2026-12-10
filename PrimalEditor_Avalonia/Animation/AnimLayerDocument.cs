@@ -32,6 +32,14 @@ public sealed class AnimLayerDocument
     [JsonPropertyName("events")]
     public List<AnimEventEntry> Events { get; set; } = new();
 
+    /// <summary>
+    /// 重导入改名映射（骨架关节名 → glTF 节点名，S4-B4.4）。仅影响重导入时的节点匹配；
+    /// 图层遮罩仍按骨架关节名保存。为 null 时不写出字段，保证无映射文件字节级不变。
+    /// </summary>
+    [JsonPropertyName("jointRenames")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, string>? JointRenames { get; set; }
+
     private static readonly JsonSerializerOptions s_jsonOptions = new()
     {
         WriteIndented = true,
@@ -284,6 +292,30 @@ public static class AnimValidator
             {
                 issues.Add(new AnimValidationIssue("anim.event_time", "error", target,
                     $"event time {ev.Time} must be finite and >= 0"));
+            }
+        }
+
+        if (doc.JointRenames != null)
+        {
+            const string target = "jointRenames";
+            var seenNodes = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (joint, node) in doc.JointRenames)
+            {
+                if (string.IsNullOrWhiteSpace(joint))
+                {
+                    issues.Add(new AnimValidationIssue("anim.rename_key", "error", target,
+                        "jointRenames key (skeleton joint name) is empty"));
+                }
+                if (string.IsNullOrWhiteSpace(node))
+                {
+                    issues.Add(new AnimValidationIssue("anim.rename_value", "error", target,
+                        $"jointRenames['{joint}'] must name a glTF node (empty)"));
+                }
+                else if (!seenNodes.Add(node))
+                {
+                    issues.Add(new AnimValidationIssue("anim.rename_duplicate", "error", target,
+                        $"glTF node '{node}' is mapped by more than one joint"));
+                }
             }
         }
 

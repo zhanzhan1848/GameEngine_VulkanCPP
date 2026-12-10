@@ -345,6 +345,63 @@ int main()
 		}
 	}
 
+	// ---- S4-B4.4：改名映射（jointRenames）→ 失配消解、图层保留、姿态恢复 ----
+	{
+		const skeleton_data sk = MakeSkeleton();
+		std::vector<clip_data> clips{ MakeBaseClip(1.f), MakeArmTranslateClip(2.f, 0.f, 0.f) };
+		anim_layer_doc layers{};
+		anim_layer_entry e{};
+		std::strncpy(e.name, "arm_override", sizeof(e.name) - 1);
+		e.clip_index = 1;
+		e.weight = 1.f;
+		e.joint_mask = { 0.f, 1.f };
+		layers.layers.push_back(e);
+
+		baked_clip baked{};
+		std::string json;
+		if (BakeAndWrite(sk, clips, 0, &layers, 10.f, baked, json))
+		{
+			const std::string renamed = ReplaceAll(json, "\"upper_arm\"", "\"upper_arm_renamed\"");
+			CHECK(renamed != json, "B4.4 rename applied to exported glTF");
+
+			// (a) 无映射：对照组，失配仍在
+			gltf_check_report rep_none{};
+			CHECK(check_gltf_roundtrip(sk, renamed.data(), renamed.size(), &layers, &baked, rep_none), "B4.4 control parses");
+			CHECK(!rep_none.ok && Contains(rep_none.missing_joints, "upper_arm"), "B4.4 control: unmapped rename stays missing");
+
+			// (b) 映射：失配消解、图层保留、姿态恢复
+			layers.joint_renames.emplace_back("upper_arm", "upper_arm_renamed");
+			gltf_check_report rep{};
+			CHECK(check_gltf_roundtrip(sk, renamed.data(), renamed.size(), &layers, &baked, rep), "B4.4 mapped glTF parses");
+			CHECK(rep.missing_joints.empty(), "B4.4 mapping resolves missing joint");
+			CHECK(rep.extra_nodes.empty(), "B4.4 mapped node is not reported as extra");
+			CHECK(rep.layer_repairs.empty(), "B4.4 layer repair table cleared");
+			CHECK(rep.compared && rep.max_error <= 1e-4f, "B4.4 pose recovered through mapping (<= 1e-4)");
+			CHECK(rep.ok, "B4.4 reimport ok after mapping");
+			CHECK(layers.layers.size() == 1u && std::string(layers.layers[0].name) == "arm_override"
+				&& layers.layers[0].joint_mask.size() == 2u && layers.layers[0].joint_mask[1] == 1.f,
+				"B4.4 layer retained (mask still keyed by skeleton name)");
+
+			// (c) 映射目标节点不存在：映射不生效，修复表保留
+			anim_layer_doc ghost = layers;
+			ghost.joint_renames = { { "upper_arm", "no_such_node" } };
+			gltf_check_report rep_ghost{};
+			CHECK(check_gltf_roundtrip(sk, renamed.data(), renamed.size(), &ghost, &baked, rep_ghost) && !rep_ghost.ok,
+				"B4.4 mapping to an absent node does not pass");
+			CHECK(Contains(rep_ghost.missing_joints, "upper_arm") && !rep_ghost.layer_repairs.empty(),
+				"B4.4 absent target keeps missing joint and repair table");
+
+			// (d) 守卫：骨骼自身已有同名节点（pelvis）时，别名不得把另一节点映射过来
+			anim_layer_doc guard = layers;
+			guard.joint_renames = { { "pelvis", "upper_arm_renamed" } };
+			gltf_check_report rep_guard{};
+			CHECK(check_gltf_roundtrip(sk, renamed.data(), renamed.size(), &guard, &baked, rep_guard), "B4.4 guard parses");
+			CHECK(Contains(rep_guard.extra_nodes, "upper_arm_renamed"),
+				"B4.4 alias to a joint that already has its own node is ignored (node stays extra)");
+			CHECK(Contains(rep_guard.missing_joints, "upper_arm"), "B4.4 misdirected alias does not resolve upper_arm");
+		}
+	}
+
 	// B4.1：IK 求解器直接回归（回归点：中间插值目标 TwoBone 曾静默错误；权重语义统一）
 	{
 		const skeleton_data sk{ MakeArmSkeleton() };

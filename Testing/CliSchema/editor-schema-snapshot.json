@@ -1,5 +1,5 @@
 {
-  "$version": "7d3007128f865fbd",
+  "$version": "ed7da3c1390994d3",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -445,6 +445,35 @@
           "name": "layersPath",
           "type": "string",
           "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.reimport.repair",
+      "channel": "editor",
+      "description": "重导入失配修复（写入改名映射，图层保持不变）：把 anim.reimport.check 的 missingJoints（骨架有、文件无的骨骼）映射到 extraNodes 中的 glTF 节点，结果写入 .panim.json 的 jointRenames 字段。renamesJson 为 JSON 对象字符串 { \"骨骼名\": \"glTF 节点名\" }，名称区分大小写；骨骼必须在 missingJoints 中、节点必须在 extraNodes 中且同一节点只能被一个骨骼占用，否则 INVALID_PARAMS 且不写盘。写盘后再次对账，返回 before / after 两份报告与 ok（ok = 修复后整体通过重导入对账）。图层、遮罩、事件、crossfade 不被改写。原生引擎未加载时返回 NOT_READY。",
+      "example": "{\"skeletonPath\":\"Content/Cooked/hero.skel\",\"gltfPath\":\"Export/hero_edited.gltf\",\"layersPath\":\"Content/Anim/hero.panim.json\",\"renamesJson\":\"{\\\"upper_arm\\\":\\\"UpperArm_R\\\"}\"}",
+      "params": [
+        {
+          "name": "skeletonPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "gltfPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "layersPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "renamesJson",
+          "type": "string",
+          "required": true
         }
       ],
       "returns": "object"

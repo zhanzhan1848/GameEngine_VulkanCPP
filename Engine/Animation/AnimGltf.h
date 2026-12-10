@@ -6,6 +6,7 @@
 #include "RigProfile.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 // character-animation S3-T3.3：烘焙导出标准 glTF 2.0 + 重导入对账（跨平台纯函数，
@@ -76,8 +77,11 @@ namespace primal::animation
 
 	// 解析 glTF 2.0 动画（首个 animation；仅 data URI 缓冲；仅 float 分量；
 	// step/linear 插值；CUBICSPLINE 返回 unsupported）。
+	// joint_renames 可选：骨架关节名 → glTF 节点名。同名节点优先；仅当骨骼没有同名节点时，
+	// 才由映射找到节点（映射目标节点存在时才生效）。
 	bool import_baked_gltf(const char* json_text, u64 size, const skeleton_data& skeleton,
-		gltf_import& out, gltf_error& error);
+		gltf_import& out, gltf_error& error,
+		const std::vector<std::pair<std::string, std::string>>* joint_renames = nullptr);
 
 	struct gltf_check_report
 	{
