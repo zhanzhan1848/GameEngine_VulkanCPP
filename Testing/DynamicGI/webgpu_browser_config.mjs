@@ -11,6 +11,29 @@ export const EXPECTED_MODE12_SPP = {
     constrained: 64,
 };
 
+export const MODE_RUN_STATUS = Object.freeze({
+    HARDWARE_VERIFIED: 'hardware_verified',
+    SOFTWARE_ONLY: 'software_only',
+    UNAVAILABLE: 'unavailable',
+    FAILED: 'failed',
+});
+
+export function getModeTimeouts({
+    adapterClass = null,
+    env = process.env,
+} = {}) {
+    const isSoftware = adapterClass?.adapterKind === 'software';
+    const parseMs = (val, fallback) => {
+        const n = Number(val);
+        return Number.isFinite(n) && n >= 1000 ? Math.floor(n) : fallback;
+    };
+    return {
+        probeTimeoutMs: parseMs(env.PRIMAL_WEBGPU_PROBE_TIMEOUT_MS, 15000),
+        reportTimeoutMs: parseMs(env.PRIMAL_WEBGPU_REPORT_TIMEOUT_MS, isSoftware ? 65000 : 90000),
+        liveTimeoutMs: parseMs(env.PRIMAL_WEBGPU_LIVE_TIMEOUT_MS, isSoftware ? 20000 : 30000),
+    };
+}
+
 export function resolveChromeExecutable({
     platform = process.platform,
     env = process.env,
@@ -307,13 +330,22 @@ export function formatDiagnosticsTail({
     return sections.length > 0 ? sections.join('\n') : '(no browser console/pageerror logs captured)';
 }
 
-const FATAL_WEBGPU_LOG_RE = /Failed to create device|Device creation failed|Device lost|A valid external Instance reference no longer exists|Aborted\(|WaitForCompletion timed out|\[DawnDevice\] Failed to get device|Failed to initialize Mode 12|Failed to initialize Mode 11/i;
+const FATAL_WEBGPU_LOG_RE = /Failed to create device|Device creation failed|Device lost|A valid external Instance reference no longer exists|Aborted\(|WaitForCompletion timed out|\[DawnDevice\] Failed to get device|Failed to initialize Mode 12|Failed to initialize Mode 11|Failed to create WebGPU Context Provider|requestAdapter\(\) returned null|requestAdapter returned null|Adapter request failed/i;
 
 export function detectFatalWebGPULog(text) {
     if (typeof text !== 'string' || !text) {
         return null;
     }
     return FATAL_WEBGPU_LOG_RE.test(text) ? text : null;
+}
+
+const UNAVAILABLE_ADAPTER_RE = /navigator\.gpu is unavailable|requestAdapter\(\) returned null|requestAdapter returned null|Failed to create WebGPU Context Provider|WebGPU not available on this browser|Adapter request failed/i;
+
+export function isUnavailableAdapterError(reason) {
+    if (typeof reason !== 'string' || !reason) {
+        return false;
+    }
+    return UNAVAILABLE_ADAPTER_RE.test(reason);
 }
 
 const SOFTWARE_TIER_ORDER = {
@@ -354,6 +386,158 @@ export function hasDeviceInitializationEvidence(consoleLogs = []) {
         typeof line === 'string' &&
         /\[DawnDevice\] capability unsupported on adapter|tier=(High|Balanced|Constrained)|\[WEBGPU_WORLD_GI_REPORT\]|=== Dawn WebGPU WASM ===/i.test(line),
     );
+}
+
+export function classifyModeRunOutcome({
+    runSpec,
+    adapterClass,
+    sessionState = null,
+    report = null,
+    live = null,
+    screenshot = null,
+    validation = null,
+    errorReason = '',
+    consoleLogs = [],
+    pageErrors = [],
+    validationErrors = [],
+    allowSoftwareCompatBoundary = false,
+} = {}) {
+    const isSoftware = adapterClass?.adapterKind === 'software';
+    const isHardware = adapterClass?.adapterKind === 'hardware';
+    const base = {
+        mode: runSpec.mode,
+        scene: runSpec.scene,
+        tier: runSpec.tier,
+        expectedSpp: runSpec.expectedSpp ?? null,
+        actualSpp: validation?.actualSpp ?? null,
+        validationErrors: [...validationErrors],
+    };
+
+    if (!errorReason && validation?.valid === true) {
+        if (isHardware) {
+            return {
+                ...base,
+                status: MODE_RUN_STATUS.HARDWARE_VERIFIED,
+                sessionState,
+                timings: {
+                    rafMs: live?.rafMs ?? null,
+                    cpuMs: live?.cpuMs ?? null,
+                    gpuMs: live?.gpuMs ?? null,
+                },
+                report,
+                live,
+                validationPassed: true,
+                validationFailures: [],
+                screenshot,
+            };
+        }
+        if (isSoftware) {
+            return {
+                ...base,
+                status: MODE_RUN_STATUS.SOFTWARE_ONLY,
+                sessionState,
+                timings: {
+                    rafMs: live?.rafMs ?? null,
+                    cpuMs: live?.cpuMs ?? null,
+                    gpuMs: live?.gpuMs ?? null,
+                },
+                report,
+                live,
+                validationPassed: true,
+                validationFailures: [],
+                softwareBoundaryExceeded: false,
+                syncBoundary: {exceeded: false, reason: ''},
+                screenshot,
+            };
+        }
+    }
+
+    const combinedUnavailableLog = consoleLogs.find(line => isUnavailableAdapterError(line));
+    const reasonText = errorReason || (validation?.errors?.join('; ') || 'WebGPU mode verification failed');
+
+    if (
+        validationErrors.length === 0 &&
+        (isUnavailableAdapterError(reasonText) || Boolean(combinedUnavailableLog))
+    ) {
+        const unavailReason = isUnavailableAdapterError(reasonText)
+            ? reasonText
+            : `${reasonText} (${combinedUnavailableLog})`;
+        return {
+            ...base,
+            status: MODE_RUN_STATUS.UNAVAILABLE,
+            validationPassed: false,
+            reason: unavailReason,
+            failureReason: unavailReason,
+        };
+    }
+
+    const deviceInitialized = hasDeviceInitializationEvidence(consoleLogs);
+    if (
+        allowSoftwareCompatBoundary &&
+        isSoftware &&
+        validationErrors.length === 0 &&
+        isSoftwareSyncBoundaryError(reasonText) &&
+        deviceInitialized
+    ) {
+        return {
+            ...base,
+            status: MODE_RUN_STATUS.SOFTWARE_ONLY,
+            validationPassed: false,
+            softwareBoundaryExceeded: true,
+            syncBoundary: {exceeded: true, reason: reasonText},
+            failureReason: reasonText,
+        };
+    }
+
+    return {
+        ...base,
+        status: MODE_RUN_STATUS.FAILED,
+        sessionState,
+        report,
+        live,
+        validationPassed: false,
+        validationFailures: validation?.errors ? [...validation.errors] : [],
+        failureReason: reasonText,
+        logs: {
+            consoleTail: consoleLogs.slice(-30),
+            pageErrors: pageErrors.slice(-20),
+            validationErrors: [...validationErrors],
+        },
+    };
+}
+
+export async function runIsolatedModeSessions({
+    modeRuns = [],
+    runSingleMode,
+    onModeComplete = null,
+} = {}) {
+    const results = {};
+    for (const runSpec of modeRuns) {
+        const runKey = `mode${runSpec.mode}_${runSpec.tier}`;
+        let record;
+        try {
+            record = await runSingleMode(runSpec, runKey);
+        } catch (err) {
+            const msg = err && err.message ? String(err.message) : String(err);
+            record = {
+                mode: runSpec.mode,
+                scene: runSpec.scene,
+                tier: runSpec.tier,
+                expectedSpp: runSpec.expectedSpp ?? null,
+                actualSpp: null,
+                status: MODE_RUN_STATUS.FAILED,
+                validationErrors: [],
+                validationPassed: false,
+                failureReason: msg,
+                logs: {consoleTail: [], pageErrors: [msg], validationErrors: []},
+            };
+        }
+        results[runKey] = record;
+        if (typeof onModeComplete === 'function') {
+            await onModeComplete(runKey, record, results);
+        }
+    }
+    return results;
 }
 
 export function buildSoftwareCompatSummary({
@@ -415,7 +599,50 @@ export function finalizeAdapterVerificationSummary({
     consoleLogs = [],
     pageErrors = [],
     validationErrors = [],
+    assetIssues = [],
 } = {}) {
+    const runEntries = Object.entries(runs || {});
+    const modeStatuses = {};
+    const failedRuns = [];
+    const unavailableRuns = [];
+    const derivedBoundaryRuns = [...softwareBoundaryRuns];
+    const boundaryRunKeys = new Set(derivedBoundaryRuns.map(r => r.runKey));
+
+    for (const [runKey, r] of runEntries) {
+        if (!r || typeof r !== 'object') continue;
+        let st = r.status;
+        if (!st) {
+            if (r.validationPassed) {
+                st = adapterClass.adapterKind === 'hardware'
+                    ? MODE_RUN_STATUS.HARDWARE_VERIFIED
+                    : MODE_RUN_STATUS.SOFTWARE_ONLY;
+            } else if (r.softwareBoundaryExceeded) {
+                st = MODE_RUN_STATUS.SOFTWARE_ONLY;
+            } else {
+                st = MODE_RUN_STATUS.FAILED;
+            }
+        }
+        modeStatuses[runKey] = st;
+        if (st === MODE_RUN_STATUS.FAILED) {
+            failedRuns.push({runKey, reason: r.failureReason || r.reason || 'mode failed'});
+        } else if (st === MODE_RUN_STATUS.UNAVAILABLE) {
+            unavailableRuns.push({runKey, reason: r.reason || r.failureReason || 'adapter unavailable'});
+        } else if (
+            st === MODE_RUN_STATUS.SOFTWARE_ONLY &&
+            (r.softwareBoundaryExceeded || r.syncBoundary?.exceeded) &&
+            !boundaryRunKeys.has(runKey)
+        ) {
+            boundaryRunKeys.add(runKey);
+            derivedBoundaryRuns.push({
+                runKey,
+                mode: r.mode,
+                tier: r.tier,
+                expectedSpp: r.expectedSpp ?? null,
+                reason: r.syncBoundary?.reason || r.failureReason || 'Software sync boundary exceeded',
+            });
+        }
+    }
+
     const mode12VerifiedTiers = new Set(
         Object.values(runs)
             .filter(r => r && r.mode === 12 && r.validationPassed)
@@ -424,25 +651,74 @@ export function finalizeAdapterVerificationSummary({
     const mode11VerifiedRuns = Object.values(runs)
         .filter(r => r && r.mode === 11 && r.validationPassed);
 
-    if (allowSoftwareCompatBoundary && softwareBoundaryRuns.length > 0) {
+    if (failedRuns.length > 0) {
+        const failReason = failedRuns.map(r => `${r.runKey}: ${r.reason}`).join('; ');
+        return {
+            ...buildFailureSummary({
+                platform,
+                userAgent,
+                adapterInfo,
+                reason: failReason,
+                failedRun: failedRuns[0].runKey,
+                consoleLogs,
+                pageErrors,
+                validationErrors,
+                runs,
+            }),
+            modeStatuses,
+            failedRuns,
+            unavailableRuns,
+            assetIssues,
+        };
+    }
+
+    if (unavailableRuns.length > 0) {
+        const unavailReason = unavailableRuns.map(r => `${r.runKey}: ${r.reason}`).join('; ');
+        return {
+            passed: false,
+            status: 'unavailable',
+            reason: unavailReason,
+            platform,
+            userAgent,
+            browserAdapter: adapterInfo,
+            adapterKind: adapterClass.adapterKind,
+            adapterName: adapterClass.adapterName,
+            qualificationStatus: unavailableRuns.length === runEntries.length ? 'unavailable' : adapterClass.qualificationStatus,
+            mode12TiersVerified: mode12VerifiedTiers.size,
+            mode11SponzaVerified: mode11VerifiedRuns.length,
+            modeStatuses,
+            unavailableRuns,
+            assetIssues,
+            consoleLogs,
+            pageErrors,
+            validationErrors,
+            runs,
+        };
+    }
+
+    if (allowSoftwareCompatBoundary && derivedBoundaryRuns.length > 0) {
         const deviceInitialized = hasDeviceInitializationEvidence(consoleLogs);
         if (validationErrors.length > 0 || (!deviceInitialized && mode12VerifiedTiers.size === 0 && mode11VerifiedRuns.length === 0)) {
             throw new Error(
                 `Software adapter ${adapterClass.adapterName} failed without device/tier evidence: ` +
-                softwareBoundaryRuns.map(r => `${r.runKey}(${r.reason})`).join('; '),
+                derivedBoundaryRuns.map(r => `${r.runKey}(${r.reason})`).join('; '),
             );
         }
-        return buildSoftwareCompatSummary({
-            platform,
-            userAgent,
-            adapterInfo,
-            runs,
-            softwareBoundaryRuns,
-            deviceInitialized,
-            consoleLogs,
-            pageErrors,
-            validationErrors,
-        });
+        return {
+            ...buildSoftwareCompatSummary({
+                platform,
+                userAgent,
+                adapterInfo,
+                runs,
+                softwareBoundaryRuns: derivedBoundaryRuns,
+                deviceInitialized,
+                consoleLogs,
+                pageErrors,
+                validationErrors,
+            }),
+            modeStatuses,
+            assetIssues,
+        };
     }
 
     return {
@@ -456,6 +732,8 @@ export function finalizeAdapterVerificationSummary({
         qualificationStatus: adapterClass.qualificationStatus,
         mode12TiersVerified: mode12VerifiedTiers.size,
         mode11SponzaVerified: mode11VerifiedRuns.length,
+        modeStatuses,
+        assetIssues,
         runs,
     };
 }
@@ -677,8 +955,14 @@ export function createWebGPUBrowserServer({
     const resolvedDeployDir = resolve(deployDir);
     const resolvedRoots = localAssetRoots.filter(Boolean).map(r => resolve(r));
     const urlOpts = {allowedHosts, allowHttpLoopback};
+    const assetIssues = [];
+    const recordAssetIssue = (issue) => {
+        if (assetIssues.length < 200) {
+            assetIssues.push(issue);
+        }
+    };
 
-    return http.createServer(async (req, res) => {
+    const server = http.createServer(async (req, res) => {
         try {
             if (req.method === 'OPTIONS') {
                 res.writeHead(204, WEB_BROWSER_CORS_HEADERS);
@@ -689,12 +973,18 @@ export function createWebGPUBrowserServer({
             const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
             const cleanPath = decodeURIComponent(reqUrl.pathname);
 
+            if (cleanPath === '/favicon.ico') {
+                res.writeHead(204, WEB_BROWSER_CORS_HEADERS);
+                res.end();
+                return;
+            }
+
             if (cleanPath === '/__probe.html') {
                 res.writeHead(200, {
                     ...WEB_BROWSER_CORS_HEADERS,
                     'Content-Type': 'text/html; charset=utf-8',
                 });
-                res.end('<!doctype html><html><head><meta charset="utf-8"><title>WebGPU Probe</title></head><body></body></html>');
+                res.end('<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>WebGPU Probe</title></head><body></body></html>');
                 return;
             }
 
@@ -721,6 +1011,14 @@ export function createWebGPUBrowserServer({
                         method: req.method === 'HEAD' ? 'HEAD' : 'GET',
                         headers: upstreamHeaders,
                     });
+                    if (upstreamRes.status >= 400) {
+                        recordAssetIssue({
+                            type: 'remote_asset_error',
+                            url: targetUrl,
+                            status: upstreamRes.status,
+                            message: `Upstream returned HTTP ${upstreamRes.status}`,
+                        });
+                    }
                     const responseHeaders = {...WEB_BROWSER_CORS_HEADERS};
                     for (const headerName of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'cache-control']) {
                         const value = upstreamRes.headers.get(headerName);
@@ -741,6 +1039,12 @@ export function createWebGPUBrowserServer({
                     nodeStream.pipe(res);
                 } catch (err) {
                     const msg = err && err.message ? err.message : String(err);
+                    recordAssetIssue({
+                        type: 'remote_asset_error',
+                        url: targetUrl,
+                        status: 502,
+                        message: msg,
+                    });
                     res.writeHead(502, {
                         ...WEB_BROWSER_CORS_HEADERS,
                         'Content-Type': 'text/plain; charset=utf-8',
@@ -754,6 +1058,12 @@ export function createWebGPUBrowserServer({
                 const assetFsPath = cleanPath.slice('/__local_asset'.length);
                 const localFile = resolveLocalAssetPath(assetFsPath, resolvedRoots);
                 if (!localFile) {
+                    recordAssetIssue({
+                        type: 'local_asset_404',
+                        url: cleanPath,
+                        status: 404,
+                        message: `Local asset not found: ${assetFsPath}`,
+                    });
                     res.writeHead(404, WEB_BROWSER_CORS_HEADERS);
                     res.end('Not found');
                     return;
@@ -782,6 +1092,12 @@ export function createWebGPUBrowserServer({
                     });
                     res.end(req.method === 'HEAD' ? undefined : rewritten);
                 } catch {
+                    recordAssetIssue({
+                        type: 'local_asset_404',
+                        url: cleanPath,
+                        status: 404,
+                        message: 'dawn_assets_manifest.js not found',
+                    });
                     res.writeHead(404, WEB_BROWSER_CORS_HEADERS);
                     res.end('Not found');
                 }
@@ -798,6 +1114,12 @@ export function createWebGPUBrowserServer({
             try {
                 await serveFileWithRange(req, res, filePath);
             } catch {
+                recordAssetIssue({
+                    type: 'local_asset_404',
+                    url: cleanPath,
+                    status: 404,
+                    message: `Static file not found: ${relTarget}`,
+                });
                 res.writeHead(404, WEB_BROWSER_CORS_HEADERS);
                 res.end('Not found');
             }
@@ -808,4 +1130,6 @@ export function createWebGPUBrowserServer({
             res.end(err && err.message ? err.message : 'Internal server error');
         }
     });
+    server.getAssetIssues = () => [...assetIssues];
+    return server;
 }

@@ -7,22 +7,27 @@ import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {
     EXPECTED_MODE12_SPP,
+    MODE_RUN_STATUS,
     buildAdapterProbeExpression,
     buildChromeArgs,
     buildFailureSummary,
     buildModeRuns,
     buildSoftwareCompatSummary,
     buildUnavailableSummary,
+    classifyModeRunOutcome,
     classifyWebGPUAdapter,
     createWebGPUBrowserServer,
     detectFatalWebGPULog,
     finalizeAdapterVerificationSummary,
     formatDiagnosticsTail,
+    getModeTimeouts,
     isAllowedRemoteAssetUrl,
     isSoftwareSyncBoundaryError,
+    isUnavailableAdapterError,
     planAdapterModeRuns,
     resolveChromeExecutable,
     rewriteDawnAssetsManifest,
+    runIsolatedModeSessions,
     safeRemoveDirSync,
     validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
@@ -710,4 +715,229 @@ test('verify_webgpu_browser.mjs does not reference undefined consoleLogs identif
     // Only property key `consoleLogs: consoleLines` is allowed; bare `consoleLogs` is undefined in this file.
     const matches = [...src.matchAll(/\bconsoleLogs\b(?!\s*:)/g)];
     assert.deepEqual(matches.map(m => m[0]), []);
+});
+
+test('getModeTimeouts bounds 6-mode software total budget within ~10 minutes and supports env overrides', () => {
+    const swClass = classifyWebGPUAdapter({
+        isFallbackAdapter: true,
+        info: {vendor: 'google', description: 'Google SwiftShader'},
+    });
+    const swTimeouts = getModeTimeouts({adapterClass: swClass, env: {}});
+    // 6 modes * (probe + report + live) should stay <= 600s (~10 minutes).
+    assert.ok(swTimeouts.probeTimeoutMs > 0 && swTimeouts.probeTimeoutMs <= 15000);
+    assert.ok(swTimeouts.reportTimeoutMs > 0 && swTimeouts.reportTimeoutMs <= 70000);
+    assert.ok(swTimeouts.liveTimeoutMs > 0 && swTimeouts.liveTimeoutMs <= 25000);
+    assert.ok(6 * (swTimeouts.probeTimeoutMs + swTimeouts.reportTimeoutMs + swTimeouts.liveTimeoutMs) <= 600000);
+
+    const custom = getModeTimeouts({
+        adapterClass: swClass,
+        env: {
+            PRIMAL_WEBGPU_PROBE_TIMEOUT_MS: '8000',
+            PRIMAL_WEBGPU_REPORT_TIMEOUT_MS: '45000',
+            PRIMAL_WEBGPU_LIVE_TIMEOUT_MS: '12000',
+        },
+    });
+    assert.equal(custom.probeTimeoutMs, 8000);
+    assert.equal(custom.reportTimeoutMs, 45000);
+    assert.equal(custom.liveTimeoutMs, 12000);
+});
+
+test('classifyModeRunOutcome strictly separates hardware_verified, software_only, unavailable, and failed', () => {
+    const hwClass = classifyWebGPUAdapter({
+        isFallbackAdapter: false,
+        info: {vendor: 'apple', description: 'Apple M4 Pro'},
+    });
+    const swClass = classifyWebGPUAdapter({
+        isFallbackAdapter: true,
+        info: {vendor: 'google', description: 'Google SwiftShader'},
+    });
+    const runSpec = {mode: 12, tier: 'constrained', scene: 'world_gi', expectedSpp: 64};
+    const validSession = {visibilityState: 'visible', canvasWidth: 1280, canvasHeight: 720};
+    const validReport = {passed: true, config: {bounceSamples: 64}};
+
+    // 1. Hardware pass -> hardware_verified
+    const hwOk = classifyModeRunOutcome({
+        runSpec,
+        adapterClass: hwClass,
+        sessionState: validSession,
+        report: validReport,
+        validation: validateSessionAndReport(runSpec, {sessionState: validSession, report: validReport}),
+        allowSoftwareCompatBoundary: false,
+    });
+    assert.equal(hwOk.status, MODE_RUN_STATUS.HARDWARE_VERIFIED);
+
+    // 2. Software pass -> software_only (never hardware_verified)
+    const swOk = classifyModeRunOutcome({
+        runSpec,
+        adapterClass: swClass,
+        sessionState: validSession,
+        report: validReport,
+        validation: validateSessionAndReport(runSpec, {sessionState: validSession, report: validReport}),
+        allowSoftwareCompatBoundary: true,
+    });
+    assert.equal(swOk.status, MODE_RUN_STATUS.SOFTWARE_ONLY);
+    assert.equal(swOk.syncBoundary.exceeded, false);
+
+    // 3. Software sync boundary with device init evidence -> software_only with syncBoundary
+    const swBoundary = classifyModeRunOutcome({
+        runSpec,
+        adapterClass: swClass,
+        errorReason: 'Fatal WebGPU init error: [DawnCommandBuffer] WaitForCompletion timed out after 30005ms',
+        consoleLogs: ['[log] === Dawn WebGPU WASM ===', '[log] [DawnDevice] tier=Constrained'],
+        validationErrors: [],
+        allowSoftwareCompatBoundary: true,
+    });
+    assert.equal(swBoundary.status, MODE_RUN_STATUS.SOFTWARE_ONLY);
+    assert.equal(swBoundary.softwareBoundaryExceeded, true);
+    assert.equal(swBoundary.syncBoundary.exceeded, true);
+    assert.match(swBoundary.syncBoundary.reason, /WaitForCompletion timed out/);
+
+    // 4. Adapter unavailable -> unavailable (never software_only or hardware_verified)
+    assert.equal(isUnavailableAdapterError('Failed to create WebGPU Context Provider'), true);
+    assert.equal(isUnavailableAdapterError('requestAdapter returned null'), true);
+    const unavail = classifyModeRunOutcome({
+        runSpec: {mode: 11, tier: 'high', scene: 'sponza', expectedSpp: null},
+        adapterClass: swClass,
+        errorReason: 'Fatal WebGPU init error: [WASM] Failed to initialize Mode 11',
+        consoleLogs: [
+            '[error] [WASM] [DawnDevice] Adapter request failed: WebGPU not available on this browser (requestAdapter returned null)',
+        ],
+        validationErrors: [],
+        allowSoftwareCompatBoundary: true,
+    });
+    assert.equal(unavail.status, MODE_RUN_STATUS.UNAVAILABLE);
+    assert.match(unavail.reason, /requestAdapter returned null/i);
+
+    // 5. Non-boundary error on software -> failed with logs (never disguised as software_only)
+    const swFailed = classifyModeRunOutcome({
+        runSpec,
+        adapterClass: swClass,
+        errorReason: 'Browser exception: ReferenceError: foo is not defined',
+        consoleLogs: ['[log] === Dawn WebGPU WASM ===', '[error] ReferenceError: foo is not defined'],
+        pageErrors: ['ReferenceError: foo is not defined'],
+        validationErrors: [],
+        allowSoftwareCompatBoundary: true,
+    });
+    assert.equal(swFailed.status, MODE_RUN_STATUS.FAILED);
+    assert.ok(swFailed.logs.pageErrors.length === 1);
+
+    // 6. Hardware timeout -> failed (never software_only)
+    const hwTimeout = classifyModeRunOutcome({
+        runSpec,
+        adapterClass: hwClass,
+        errorReason: 'Timed out waiting for WebGPU report (mode=12, tier=constrained)',
+        consoleLogs: ['[log] === Dawn WebGPU WASM ==='],
+        validationErrors: [],
+        allowSoftwareCompatBoundary: false,
+    });
+    assert.equal(hwTimeout.status, MODE_RUN_STATUS.FAILED);
+});
+
+test('runIsolatedModeSessions isolates each mode and continues after device lost or unavailable', async () => {
+    const modeRuns = buildModeRuns({modes: [12, 11], tiers: ['constrained', 'high']});
+    const visited = [];
+    const persisted = [];
+
+    const results = await runIsolatedModeSessions({
+        modeRuns,
+        runSingleMode: async (runSpec) => {
+            const runKey = `mode${runSpec.mode}_${runSpec.tier}`;
+            visited.push(runKey);
+            if (runKey === 'mode12_constrained') {
+                return {
+                    mode: 12,
+                    scene: 'world_gi',
+                    tier: 'constrained',
+                    status: MODE_RUN_STATUS.SOFTWARE_ONLY,
+                    validationPassed: false,
+                    softwareBoundaryExceeded: true,
+                    syncBoundary: {exceeded: true, reason: 'Device lost'},
+                    failureReason: 'Device lost',
+                };
+            }
+            if (runKey === 'mode12_high') {
+                return {
+                    mode: 12,
+                    scene: 'world_gi',
+                    tier: 'high',
+                    status: MODE_RUN_STATUS.SOFTWARE_ONLY,
+                    validationPassed: true,
+                    syncBoundary: {exceeded: false, reason: ''},
+                };
+            }
+            if (runKey === 'mode11_constrained') {
+                return {
+                    mode: 11,
+                    scene: 'sponza',
+                    tier: 'constrained',
+                    status: MODE_RUN_STATUS.UNAVAILABLE,
+                    validationPassed: false,
+                    reason: 'navigator.gpu.requestAdapter() returned null',
+                };
+            }
+            return {
+                mode: 11,
+                scene: 'sponza',
+                tier: 'high',
+                status: MODE_RUN_STATUS.SOFTWARE_ONLY,
+                validationPassed: true,
+                syncBoundary: {exceeded: false, reason: ''},
+            };
+        },
+        onModeComplete: async (runKey, record) => {
+            persisted.push({runKey, status: record.status});
+        },
+    });
+
+    assert.deepEqual(visited, ['mode12_constrained', 'mode12_high', 'mode11_constrained', 'mode11_high']);
+    assert.equal(persisted.length, 4);
+    assert.equal(results.mode12_constrained.status, MODE_RUN_STATUS.SOFTWARE_ONLY);
+    assert.equal(results.mode12_high.status, MODE_RUN_STATUS.SOFTWARE_ONLY);
+    assert.equal(results.mode11_constrained.status, MODE_RUN_STATUS.UNAVAILABLE);
+    assert.equal(results.mode11_high.status, MODE_RUN_STATUS.SOFTWARE_ONLY);
+});
+
+test('createWebGPUBrowserServer serves 204 for /favicon.ico and records remote asset failures', async () => {
+    const deployDir = await mkdtemp(join(tmpdir(), 'primal-webgpu-favicon-'));
+    const upstream = http.createServer((req, res) => {
+        res.writeHead(404);
+        res.end('Missing on R2');
+    });
+    await new Promise(r => upstream.listen(0, '127.0.0.1', r));
+    const upstreamPort = upstream.address().port;
+    let server;
+    try {
+        server = createWebGPUBrowserServer({
+            deployDir,
+            localAssetRoots: [deployDir],
+            allowHttpLoopback: true,
+        });
+        await new Promise(r => server.listen(0, '127.0.0.1', r));
+        const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+        const favRes = await fetch(`${baseUrl}/favicon.ico`);
+        assert.equal(favRes.status, 204);
+        assert.equal(server.getAssetIssues().length, 0);
+
+        const missingRemoteUrl = `http://127.0.0.1:${upstreamPort}/sha256/missing/tex.png`;
+        const remoteRes = await fetch(`${baseUrl}/__asset_proxy?url=${encodeURIComponent(missingRemoteUrl)}`);
+        assert.equal(remoteRes.status, 404);
+        const issues = server.getAssetIssues();
+        assert.equal(issues.length, 1);
+        assert.equal(issues[0].type, 'remote_asset_error');
+        assert.equal(issues[0].url, missingRemoteUrl);
+        assert.equal(issues[0].status, 404);
+    } finally {
+        if (server) await new Promise(r => server.close(r));
+        await new Promise(r => upstream.close(r));
+        await rm(deployDir, {recursive: true, force: true});
+    }
+});
+
+test('verify_webgpu_browser.mjs isolates Chrome sessions per mode and logs network URLs', async () => {
+    const scriptPath = join(dirname(fileURLToPath(import.meta.url)), 'verify_webgpu_browser.mjs');
+    const src = await readFile(scriptPath, 'utf8');
+    assert.match(src, /runIsolatedModeSessions/);
+    assert.match(src, /withIsolatedChromeSession/);
+    assert.match(src, /entry\.url/);
 });

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Unit and fault-injection tests for P0 RenderBaseline schema, parser, fixtures, and aggregator."""
 
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
-from Tools.RenderBaseline.aggregate import aggregate_reports, render_markdown_summary
+from Tools.RenderBaseline.aggregate import aggregate_reports, main as aggregate_main, render_markdown_summary
 from Tools.RenderBaseline.expected_matrix import build_expected_matrix, classify_macos_runner_inventory
 from Tools.RenderBaseline.parser import (
     compute_frame_stats,
@@ -21,7 +23,14 @@ from Tools.RenderBaseline.schema import (
     build_metric,
     validate_identity,
 )
-from Tools.RenderBaseline.webgpu_receipt import build_webgpu_browser_receipt
+from Tools.RenderBaseline.webgpu_receipt import (
+    MODE_STATUS_FAILED,
+    MODE_STATUS_HARDWARE_VERIFIED,
+    MODE_STATUS_SOFTWARE_ONLY,
+    MODE_STATUS_UNAVAILABLE,
+    REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES,
+    build_webgpu_browser_receipt,
+)
 
 
 def make_valid_receipt(
@@ -700,6 +709,176 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
         row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
         self.assertEqual(row["qualification_status"], "software_only")
         self.assertNotEqual(row["qualification_status"], "qualified")
+
+    def test_webgpu_mode_enum_policy_and_anti_spoofing(self):
+        self.assertTrue(REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES)
+
+        # 1) Partial unavailable mode MUST fail under conservative policy (not all required modes >= software_only)
+        partial_unavail_summary = {
+            "passed": False,
+            "status": "unavailable",
+            "reason": "mode11_high unavailable: requestAdapter returned null",
+            "platform": "linux",
+            "userAgent": "HeadlessChrome/130.0",
+            "browserAdapter": {
+                "info": {"vendor": "google", "description": "Google SwiftShader"},
+                "isFallbackAdapter": True,
+                "hasTimestampQuery": False,
+                "limits": {"maxStorageTexturesPerShaderStage": 4},
+            },
+            "adapterKind": "software",
+            "adapterName": "Google SwiftShader",
+            "qualificationStatus": "software_only",
+            "deviceInitialized": True,
+            "assetIssues": [
+                {"type": "remote_asset_error", "url": "https://example.r2.dev/missing.png", "status": 404}
+            ],
+            "runs": {
+                "mode12_constrained": {
+                    "mode": 12,
+                    "scene": "world_gi",
+                    "tier": "constrained",
+                    "status": MODE_STATUS_SOFTWARE_ONLY,
+                    "expectedSpp": 64,
+                    "actualSpp": None,
+                    "validationErrors": [],
+                    "validationPassed": False,
+                    "softwareBoundaryExceeded": True,
+                    "syncBoundary": {"exceeded": True, "reason": "WaitForCompletion timed out"},
+                },
+                "mode11_high": {
+                    "mode": 11,
+                    "scene": "sponza",
+                    "tier": "high",
+                    "status": MODE_STATUS_UNAVAILABLE,
+                    "validationErrors": [],
+                    "validationPassed": False,
+                    "reason": "requestAdapter returned null",
+                },
+            },
+            "validationErrors": [],
+        }
+        rec_partial = build_webgpu_browser_receipt(
+            summary=partial_unavail_summary,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-partial-unavail",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec_partial["status"], "failed")
+        self.assertEqual(rec_partial["mode_results"]["mode11_high"]["status"], MODE_STATUS_UNAVAILABLE)
+        self.assertEqual(rec_partial["mode_results"]["mode12_constrained"]["status"], MODE_STATUS_SOFTWARE_ONLY)
+        self.assertEqual(len(rec_partial["asset_issues"]), 1)
+
+        # 2) Software adapter claiming hardware_verified MUST fail (no false hardware_verified)
+        spoof_hw_mode = _make_browser_summary(status="passed", adapter_kind="software", adapter_name="Google SwiftShader")
+        spoof_hw_mode["runs"]["mode12_high"]["status"] = MODE_STATUS_HARDWARE_VERIFIED
+        rec_spoof_hw = build_webgpu_browser_receipt(
+            summary=spoof_hw_mode,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-spoof-hw-mode",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec_spoof_hw["status"], "failed")
+
+        # 3) Failed run disguised as software_only (no validationPassed and no syncBoundary) MUST fail
+        disguised_fail = {
+            "passed": True,
+            "status": "software_compat",
+            "platform": "linux",
+            "userAgent": "HeadlessChrome/130.0",
+            "browserAdapter": {
+                "info": {"vendor": "google", "description": "Google SwiftShader"},
+                "isFallbackAdapter": True,
+                "hasTimestampQuery": False,
+                "limits": {"maxStorageTexturesPerShaderStage": 4},
+            },
+            "adapterKind": "software",
+            "adapterName": "Google SwiftShader",
+            "qualificationStatus": "software_only",
+            "deviceInitialized": True,
+            "runs": {
+                "mode12_constrained": {
+                    "mode": 12,
+                    "scene": "world_gi",
+                    "tier": "constrained",
+                    "status": MODE_STATUS_SOFTWARE_ONLY,
+                    "validationErrors": ["WebGPU validation error: invalid shader"],
+                    "validationPassed": False,
+                    "softwareBoundaryExceeded": True,
+                    "syncBoundary": {"exceeded": True, "reason": "WaitForCompletion timed out"},
+                },
+            },
+            "validationErrors": [],
+        }
+        rec_disguised = build_webgpu_browser_receipt(
+            summary=disguised_fail,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-disguised-fail",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec_disguised["status"], "failed")
+
+        # 4) Explicit failed mode MUST fail
+        explicit_fail = _make_browser_summary(status="passed", adapter_kind="software", adapter_name="Google SwiftShader")
+        explicit_fail["runs"]["mode11_high"]["status"] = MODE_STATUS_FAILED
+        explicit_fail["runs"]["mode11_high"]["failureReason"] = "Uncaught ReferenceError"
+        rec_explicit_fail = build_webgpu_browser_receipt(
+            summary=explicit_fail,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-explicit-fail",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec_explicit_fail["status"], "failed")
+
+    def test_aggregate_cli_prints_failed_metrics_reason_and_summary_path_to_stdout(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+            matrix_path = tmp / "expected-matrix.json"
+            matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+
+            receipts_dir = tmp / "receipts"
+            receipts_dir.mkdir()
+            failed_webgpu = build_webgpu_browser_receipt(
+                summary={
+                    "passed": False,
+                    "status": "failed",
+                    "reason": "mode11_high failed: Uncaught ReferenceError",
+                    "platform": "linux",
+                    "userAgent": "HeadlessChrome/130.0",
+                    "adapterKind": "software",
+                    "adapterName": "Google SwiftShader",
+                    "runs": {},
+                },
+                wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+                sha=self.SHA,
+                run_id="run-agg-stdout",
+                chrome_exit_code=1,
+            )
+            for idx, rec in enumerate(self._base_receipts(failed_webgpu)):
+                (receipts_dir / f"receipt-{idx}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+            out_json = tmp / "out" / "aggregate-report.json"
+            out_md = tmp / "out" / "summary.md"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = aggregate_main([
+                    "--expected-matrix", str(matrix_path),
+                    "--receipts-dir", str(receipts_dir),
+                    "--out-json", str(out_json),
+                    "--out-md", str(out_md),
+                ])
+            stdout_text = buf.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertIn("webgpu-browser", stdout_text)
+            self.assertIn("mode12_tiers_verified", stdout_text)
+            self.assertIn("invalid_sample", stdout_text)
+            self.assertIn("mode11_high failed: Uncaught ReferenceError", stdout_text)
+            self.assertIn(str(out_md), stdout_text)
 
 
 class TestRunP0Local(unittest.TestCase):

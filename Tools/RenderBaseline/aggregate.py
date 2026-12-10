@@ -215,6 +215,40 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_aggregate_failure_report(
+    report: Dict[str, Any],
+    *,
+    out_json: str | Path | None = None,
+    out_md: str | Path | None = None,
+) -> str:
+    lines = ["[aggregate] FAILED"]
+    if out_md is not None:
+        lines.append(f"[aggregate] summary: {out_md}")
+    if out_json is not None:
+        lines.append(f"[aggregate] report: {out_json}")
+    for row in report.get("rows", []):
+        if row.get("required") and row.get("aggregate_status") != "passed":
+            lines.append(
+                f"  - job={row.get('job')} status={row.get('aggregate_status')} "
+                f"qualification={row.get('qualification_status')} reason={row.get('reason')}"
+            )
+            for rec in row.get("receipts", []):
+                for m in rec.get("metrics", []):
+                    if isinstance(m, dict) and m.get("status") != "ok":
+                        lines.append(
+                            f"      metric={m.get('metric')} status={m.get('status')} "
+                            f"value={m.get('value')} reason={m.get('reason')}"
+                        )
+                mode_results = rec.get("mode_results")
+                if isinstance(mode_results, dict):
+                    for run_key, mr in mode_results.items():
+                        if isinstance(mr, dict) and mr.get("status") != "hardware_verified":
+                            lines.append(
+                                f"      mode={run_key} status={mr.get('status')} reason={mr.get('reason', '')}"
+                            )
+    return "\n".join(lines)
+
+
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Aggregate P0 render baseline receipts.")
     parser.add_argument("--expected-matrix", required=True, help="Path to expected-matrix.json")
@@ -255,7 +289,10 @@ def main(argv: List[str] | None = None) -> int:
     Path(args.out_md).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out_md).write_text(md, encoding="utf-8")
 
-    return 0 if report["overall_passed"] else 1
+    if not report["overall_passed"]:
+        print(format_aggregate_failure_report(report, out_json=args.out_json, out_md=args.out_md))
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

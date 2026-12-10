@@ -22,6 +22,24 @@ EXPECTED_MODE12_SPP = {
     "constrained": 64,
 }
 
+MODE_STATUS_HARDWARE_VERIFIED = "hardware_verified"
+MODE_STATUS_SOFTWARE_ONLY = "software_only"
+MODE_STATUS_UNAVAILABLE = "unavailable"
+MODE_STATUS_FAILED = "failed"
+VALID_MODE_STATUSES = {
+    MODE_STATUS_HARDWARE_VERIFIED,
+    MODE_STATUS_SOFTWARE_ONLY,
+    MODE_STATUS_UNAVAILABLE,
+    MODE_STATUS_FAILED,
+}
+
+# Conservative default gate policy (owner-configurable):
+# Every required mode run must reach at least `software_only` (`software_only` or `hardware_verified`).
+# Any required mode in `unavailable` or `failed` fails the overall webgpu-browser gate.
+# Keep conservative until owner explicitly decides to relax this constant.
+REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES = True
+REQUIRED_MODE_MIN_STATUS = MODE_STATUS_SOFTWARE_ONLY
+
 _SOFTWARE_ADAPTER_RE = re.compile(
     r"swiftshader|llvmpipe|lavapipe|software|basic render|warp|cpu",
     re.IGNORECASE,
@@ -129,6 +147,180 @@ def _validate_run_evidence(runs: Dict[str, Any]) -> tuple[int, int, List[str]]:
     return len(verified_mode12_tiers), verified_mode11_count, errors
 
 
+def _evaluate_mode_runs(
+    runs: Dict[str, Any],
+    *,
+    is_software: bool,
+) -> Dict[str, Any]:
+    mode_results: Dict[str, Dict[str, Any]] = {}
+    errors: List[str] = []
+    unavailable_keys: List[str] = []
+    failed_keys: List[str] = []
+    verified_m12: set[str] = set()
+    verified_m11 = 0
+    passed_runs: Dict[str, Any] = {}
+    boundary_count = 0
+
+    for run_key, run in runs.items():
+        if not isinstance(run, dict):
+            errors.append(f"{run_key}: run record is not a dict")
+            failed_keys.append(run_key)
+            mode_results[run_key] = {"status": MODE_STATUS_FAILED, "reason": "run record is not a dict"}
+            continue
+
+        declared = run.get("status")
+        sync_boundary = run.get("syncBoundary") if isinstance(run.get("syncBoundary"), dict) else {}
+        is_boundary = bool(run.get("softwareBoundaryExceeded") is True or sync_boundary.get("exceeded") is True)
+        val_errors = run.get("validationErrors") or []
+        run_reason = str(run.get("reason") or run.get("failureReason") or sync_boundary.get("reason") or "")
+
+        if declared is not None and declared not in VALID_MODE_STATUSES:
+            errors.append(f"{run_key}: invalid mode status '{declared}'")
+            failed_keys.append(run_key)
+            mode_results[run_key] = {"status": MODE_STATUS_FAILED, "mode": run.get("mode"), "tier": run.get("tier"), "reason": f"invalid mode status '{declared}'"}
+            continue
+
+        if declared == MODE_STATUS_HARDWARE_VERIFIED:
+            if is_software:
+                err = f"{run_key}: software adapter cannot be marked '{MODE_STATUS_HARDWARE_VERIFIED}'"
+                errors.append(err)
+                failed_keys.append(run_key)
+                mode_results[run_key] = {"status": MODE_STATUS_FAILED, "mode": run.get("mode"), "tier": run.get("tier"), "reason": err}
+                continue
+            mode, tier, err = _validate_single_run(run_key, run)
+            if err is not None:
+                errors.append(err)
+                failed_keys.append(run_key)
+                mode_results[run_key] = {"status": MODE_STATUS_FAILED, "mode": run.get("mode"), "tier": run.get("tier"), "reason": err}
+                continue
+            passed_runs[run_key] = run
+            if mode == 12 and tier in EXPECTED_MODE12_SPP:
+                verified_m12.add(tier)
+            elif mode == 11:
+                verified_m11 += 1
+            mode_results[run_key] = {"status": MODE_STATUS_HARDWARE_VERIFIED, "mode": mode, "tier": tier, "reason": ""}
+            continue
+
+        if declared == MODE_STATUS_SOFTWARE_ONLY:
+            if not is_software:
+                err = f"{run_key}: hardware adapter cannot be marked '{MODE_STATUS_SOFTWARE_ONLY}'"
+                errors.append(err)
+                failed_keys.append(run_key)
+                mode_results[run_key] = {"status": MODE_STATUS_FAILED, "mode": run.get("mode"), "tier": run.get("tier"), "reason": err}
+                continue
+            if val_errors:
+                err = f"{run_key}: failed run with {len(val_errors)} WebGPU validation error(s) cannot be marked '{MODE_STATUS_SOFTWARE_ONLY}'"
+                errors.append(err)
+                failed_keys.append(run_key)
+                mode_results[run_key] = {"status": MODE_STATUS_FAILED, "mode": run.get("mode"), "tier": run.get("tier"), "reason": err}
+                continue
+            if is_boundary:
+                boundary_count += 1
+                mode_results[run_key] = {
+                    "status": MODE_STATUS_SOFTWARE_ONLY,
+                    "mode": run.get("mode"),
+                    "tier": run.get("tier"),
+                    "reason": run_reason,
+                    "sync_boundary": {"exceeded": True, "reason": str(sync_boundary.get("reason") or run_reason)},
+                }
+                continue
+            mode, tier, err = _validate_single_run(run_key, run)
+            if err is not None:
+                err_msg = f"{run_key}: unverified run cannot be disguised as '{MODE_STATUS_SOFTWARE_ONLY}': {err}"
+                errors.append(err_msg)
+                failed_keys.append(run_key)
+                mode_results[run_key] = {"status": MODE_STATUS_FAILED, "mode": run.get("mode"), "tier": run.get("tier"), "reason": err_msg}
+                continue
+            passed_runs[run_key] = run
+            if mode == 12 and tier in EXPECTED_MODE12_SPP:
+                verified_m12.add(tier)
+            elif mode == 11:
+                verified_m11 += 1
+            mode_results[run_key] = {
+                "status": MODE_STATUS_SOFTWARE_ONLY,
+                "mode": mode,
+                "tier": tier,
+                "reason": "",
+                "sync_boundary": {"exceeded": False, "reason": ""},
+            }
+            continue
+
+        if declared == MODE_STATUS_UNAVAILABLE:
+            unavailable_keys.append(run_key)
+            mode_results[run_key] = {
+                "status": MODE_STATUS_UNAVAILABLE,
+                "mode": run.get("mode"),
+                "tier": run.get("tier"),
+                "reason": run_reason or "WebGPU adapter unavailable",
+            }
+            continue
+
+        if declared == MODE_STATUS_FAILED:
+            err = f"{run_key}: {run_reason or 'mode verification failed'}"
+            errors.append(err)
+            failed_keys.append(run_key)
+            mode_results[run_key] = {
+                "status": MODE_STATUS_FAILED,
+                "mode": run.get("mode"),
+                "tier": run.get("tier"),
+                "reason": run_reason or "mode verification failed",
+            }
+            continue
+
+        # Backward-compatible inference for legacy summaries without per-run `status`.
+        if is_boundary:
+            if not is_software:
+                err = f"{run_key}: softwareBoundaryExceeded is forbidden on non-software adapter"
+                errors.append(err)
+                failed_keys.append(run_key)
+                mode_results[run_key] = {"status": MODE_STATUS_FAILED, "mode": run.get("mode"), "tier": run.get("tier"), "reason": err}
+            elif val_errors:
+                err = f"{run_key}: {len(val_errors)} WebGPU validation error(s)"
+                errors.append(err)
+                failed_keys.append(run_key)
+                mode_results[run_key] = {"status": MODE_STATUS_FAILED, "mode": run.get("mode"), "tier": run.get("tier"), "reason": err}
+            else:
+                boundary_count += 1
+                mode_results[run_key] = {
+                    "status": MODE_STATUS_SOFTWARE_ONLY,
+                    "mode": run.get("mode"),
+                    "tier": run.get("tier"),
+                    "reason": run_reason,
+                    "sync_boundary": {"exceeded": True, "reason": str(sync_boundary.get("reason") or run_reason)},
+                }
+            continue
+
+        mode, tier, err = _validate_single_run(run_key, run)
+        if err is not None:
+            errors.append(err)
+            failed_keys.append(run_key)
+            mode_results[run_key] = {"status": MODE_STATUS_FAILED, "mode": run.get("mode"), "tier": run.get("tier"), "reason": err}
+            continue
+        passed_runs[run_key] = run
+        if mode == 12 and tier in EXPECTED_MODE12_SPP:
+            verified_m12.add(tier)
+        elif mode == 11:
+            verified_m11 += 1
+        inferred_status = MODE_STATUS_SOFTWARE_ONLY if is_software else MODE_STATUS_HARDWARE_VERIFIED
+        mode_results[run_key] = {
+            "status": inferred_status,
+            "mode": mode,
+            "tier": tier,
+            "reason": "",
+        }
+
+    return {
+        "mode_results": mode_results,
+        "errors": errors,
+        "unavailable_keys": unavailable_keys,
+        "failed_keys": failed_keys,
+        "verified_m12": verified_m12,
+        "verified_m11": verified_m11,
+        "passed_runs": passed_runs,
+        "boundary_count": boundary_count,
+    }
+
+
 def build_webgpu_browser_receipt(
     *,
     summary: Optional[Dict[str, Any]],
@@ -167,6 +359,8 @@ def build_webgpu_browser_receipt(
     fallback = "none"
     status = "failed"
     resolution = "1440x900"
+    mode_results: Dict[str, Dict[str, Any]] = {}
+    asset_issues: List[Dict[str, Any]] = []
 
     if isinstance(summary, dict):
         browser_adapter = summary.get("browserAdapter") if isinstance(summary.get("browserAdapter"), dict) else {}
@@ -176,52 +370,90 @@ def build_webgpu_browser_receipt(
             adapter_kind = str(summary["adapterKind"])
         if summary.get("adapterName"):
             adapter_name = str(summary["adapterName"])
+        if isinstance(summary.get("assetIssues"), list):
+            asset_issues = [item for item in summary["assetIssues"] if isinstance(item, dict)]
         if chrome_exit_code != 0 and summary.get("reason"):
             failure_reasons.append(str(summary["reason"]))
 
     if not failure_reasons and summary is not None:
         summary_status = str(summary.get("status", "failed"))
+        runs = summary.get("runs") if isinstance(summary.get("runs"), dict) else {}
+        browser_adapter = summary.get("browserAdapter") if isinstance(summary.get("browserAdapter"), dict) else {}
+        raw_kind = str(summary.get("adapterKind") or "")
+        inferred_name = str(summary.get("adapterName") or browser_adapter.get("info", {}).get("description") or adapter_name)
+        is_software = _is_software_adapter(raw_kind, inferred_name, browser_adapter)
+
         if summary_status in ("unavailable", "unsupported"):
-            reason = str(summary.get("reason") or "navigator.gpu.requestAdapter() returned null")
-            status = "unavailable"
-            if summary_status == "unavailable" and adapter_kind == "none":
-                adapter_kind = "none"
-                adapter_name = "none"
-                fallback = "no_webgpu_adapter"
-            else:
-                fallback = "capability_unsupported"
-            metrics = [
-                build_metric(
-                    metric="mode12_tiers_verified",
-                    unit="count",
-                    source="verify_webgpu_browser.mjs",
-                    sample_count=0,
-                    statistic="count",
-                    value=None,
-                    status=MetricStatus.UNSUPPORTED,
-                    reason=reason,
-                ),
-                build_metric(
-                    metric="mode11_sponza_verified",
-                    unit="count",
-                    source="verify_webgpu_browser.mjs",
-                    sample_count=0,
-                    statistic="count",
-                    value=None,
-                    status=MetricStatus.UNSUPPORTED,
-                    reason=reason,
-                ),
-            ]
+            if runs:
+                eval_res = _evaluate_mode_runs(runs, is_software=is_software)
+                mode_results = eval_res["mode_results"]
+                if eval_res["errors"]:
+                    failure_reasons.extend(eval_res["errors"])
+                elif (
+                    REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES
+                    and eval_res["unavailable_keys"]
+                    and len(eval_res["unavailable_keys"]) < len(runs)
+                ):
+                    failure_reasons.append(
+                        f"Conservative policy (REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES=True): "
+                        f"required mode(s) unavailable: {', '.join(eval_res['unavailable_keys'])} "
+                        f"({summary.get('reason') or 'adapter unavailable'})"
+                    )
+            if not failure_reasons:
+                reason = str(summary.get("reason") or "navigator.gpu.requestAdapter() returned null")
+                status = "unavailable"
+                if summary_status == "unavailable" and adapter_kind == "none":
+                    adapter_kind = "none"
+                    adapter_name = "none"
+                    fallback = "no_webgpu_adapter"
+                else:
+                    fallback = "capability_unsupported"
+                metrics = [
+                    build_metric(
+                        metric="mode12_tiers_verified",
+                        unit="count",
+                        source="verify_webgpu_browser.mjs",
+                        sample_count=0,
+                        statistic="count",
+                        value=None,
+                        status=MetricStatus.UNSUPPORTED,
+                        reason=reason,
+                    ),
+                    build_metric(
+                        metric="mode11_sponza_verified",
+                        unit="count",
+                        source="verify_webgpu_browser.mjs",
+                        sample_count=0,
+                        statistic="count",
+                        value=None,
+                        status=MetricStatus.UNSUPPORTED,
+                        reason=reason,
+                    ),
+                ]
         elif summary_status == "passed" and summary.get("passed") is True:
-            runs = summary.get("runs") if isinstance(summary.get("runs"), dict) else {}
-            m12_count, m11_count, run_errors = _validate_run_evidence(runs)
-            browser_adapter = summary.get("browserAdapter") if isinstance(summary.get("browserAdapter"), dict) else {}
             limits = browser_adapter.get("limits") if isinstance(browser_adapter.get("limits"), dict) else {}
             if browser_adapter.get("hasTimestampQuery"):
                 features.append("timestamp-query")
             adapter_name = str(summary.get("adapterName") or browser_adapter.get("info", {}).get("description") or "unknown")
             raw_kind = str(summary.get("adapterKind") or "software")
-            adapter_kind = "software" if _is_software_adapter(raw_kind, adapter_name, browser_adapter) else raw_kind
+            is_software = _is_software_adapter(raw_kind, adapter_name, browser_adapter)
+            adapter_kind = "software" if is_software else raw_kind
+
+            eval_res = _evaluate_mode_runs(runs, is_software=is_software)
+            mode_results = eval_res["mode_results"]
+            run_errors = list(eval_res["errors"])
+            if REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES and eval_res["unavailable_keys"]:
+                run_errors.append(
+                    f"required mode(s) below software_only (unavailable): {', '.join(eval_res['unavailable_keys'])}"
+                )
+            m12_count = len(eval_res["verified_m12"])
+            m11_count = eval_res["verified_m11"]
+            if m12_count < len(EXPECTED_MODE12_SPP):
+                missing = sorted(set(EXPECTED_MODE12_SPP) - eval_res["verified_m12"])
+                run_errors.append(f"mode 12 missing verified tiers: {', '.join(missing)}")
+            if m11_count < 1:
+                run_errors.append("mode 11 Sponza has no verified runs")
+
             first_run = next(iter(runs.values()), {}) if runs else {}
             sess = first_run.get("sessionState") if isinstance(first_run, dict) else {}
             if isinstance(sess, dict) and sess.get("canvasWidth") and sess.get("canvasHeight"):
@@ -280,7 +512,6 @@ def build_webgpu_browser_receipt(
                     ),
                 ]
         elif summary_status == "software_compat" and summary.get("passed") is True:
-            browser_adapter = summary.get("browserAdapter") if isinstance(summary.get("browserAdapter"), dict) else {}
             limits = browser_adapter.get("limits") if isinstance(browser_adapter.get("limits"), dict) else {}
             adapter_name = str(summary.get("adapterName") or browser_adapter.get("info", {}).get("description") or "unknown")
             raw_kind = str(summary.get("adapterKind") or "")
@@ -292,26 +523,16 @@ def build_webgpu_browser_receipt(
                 adapter_kind = "software"
                 if summary.get("validationErrors"):
                     failure_reasons.append(f"software_compat reported {len(summary['validationErrors'])} WebGPU validation error(s)")
-                runs = summary.get("runs") if isinstance(summary.get("runs"), dict) else {}
-                verified_m12: set[str] = set()
-                verified_m11 = 0
-                passed_runs: Dict[str, Any] = {}
-                for run_key, run in runs.items():
-                    if not isinstance(run, dict):
-                        continue
-                    if run.get("softwareBoundaryExceeded") is True:
-                        if run.get("validationErrors"):
-                            failure_reasons.append(f"{run_key}: {len(run['validationErrors'])} WebGPU validation error(s)")
-                        continue
-                    mode, tier, err = _validate_single_run(run_key, run)
-                    if err is not None:
-                        failure_reasons.append(err)
-                        continue
-                    passed_runs[run_key] = run
-                    if mode == 12 and tier in EXPECTED_MODE12_SPP:
-                        verified_m12.add(tier)
-                    elif mode == 11:
-                        verified_m11 += 1
+                eval_res = _evaluate_mode_runs(runs, is_software=True)
+                mode_results = eval_res["mode_results"]
+                failure_reasons.extend(eval_res["errors"])
+                if REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES and eval_res["unavailable_keys"]:
+                    failure_reasons.append(
+                        f"required mode(s) below software_only (unavailable): {', '.join(eval_res['unavailable_keys'])}"
+                    )
+                verified_m12 = eval_res["verified_m12"]
+                verified_m11 = eval_res["verified_m11"]
+                passed_runs = eval_res["passed_runs"]
 
                 device_initialized = bool(summary.get("deviceInitialized"))
                 if not verified_m12 and verified_m11 == 0 and not device_initialized:
@@ -387,6 +608,9 @@ def build_webgpu_browser_receipt(
                         ),
                     ]
         else:
+            if runs:
+                eval_res = _evaluate_mode_runs(runs, is_software=is_software)
+                mode_results = eval_res["mode_results"]
             failure_reasons.append(f"verify_webgpu_browser.mjs reported status='{summary_status}'")
 
     if failure_reasons:
@@ -416,7 +640,7 @@ def build_webgpu_browser_receipt(
             ),
         ]
 
-    return {
+    receipt: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "receipt_type": "run",
         "job": "webgpu-browser",
@@ -443,6 +667,11 @@ def build_webgpu_browser_receipt(
         "metrics": metrics,
         "rerun_command": "node Testing/DynamicGI/verify_webgpu_browser.mjs <wasm_deploy_dir> /tmp/webgpu-out high,balanced,constrained 12,11",
     }
+    if mode_results:
+        receipt["mode_results"] = mode_results
+    if asset_issues:
+        receipt["asset_issues"] = asset_issues
+    return receipt
 
 
 def main(argv: Optional[List[str]] = None) -> int:

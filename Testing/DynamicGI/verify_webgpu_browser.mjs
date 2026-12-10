@@ -9,18 +9,21 @@ import {dirname, join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {
+    MODE_RUN_STATUS,
     buildAdapterProbeExpression,
     buildChromeArgs,
     buildFailureSummary,
     buildUnavailableSummary,
+    classifyModeRunOutcome,
     classifyWebGPUAdapter,
     createWebGPUBrowserServer,
     detectFatalWebGPULog,
     finalizeAdapterVerificationSummary,
     formatDiagnosticsTail,
-    isSoftwareSyncBoundaryError,
+    getModeTimeouts,
     planAdapterModeRuns,
     resolveChromeExecutable,
+    runIsolatedModeSessions,
     safeRemoveDirSync,
     validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
@@ -43,40 +46,29 @@ const server = createWebGPUBrowserServer({
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const httpPort = server.address().port;
 const baseUrl = `http://127.0.0.1:${httpPort}`;
-
-const profile = await mkdtemp(join(tmpdir(), 'primal-webgpu-chrome-'));
 const executable = resolveChromeExecutable();
-const chrome = spawn(executable, buildChromeArgs({profile}), {stdio: ['ignore', 'ignore', 'pipe']});
 
-let chromeStderr = '';
-chrome.stderr.on('data', d => { chromeStderr += d.toString(); });
-const exited = once(chrome, 'exit');
+async function withIsolatedChromeSession(sessionTag, fn) {
+    const profile = await mkdtemp(join(tmpdir(), `primal-webgpu-chrome-${sessionTag}-`));
+    const chrome = spawn(executable, buildChromeArgs({profile}), {stdio: ['ignore', 'ignore', 'pipe']});
+    let chromeStderr = '';
+    chrome.stderr.on('data', d => { chromeStderr += d.toString(); });
+    const exited = once(chrome, 'exit');
 
-async function until(check, description, timeout = 120000) {
-    const end = Date.now() + timeout;
-    while (Date.now() < end) {
-        if (chrome.exitCode !== null) throw new Error('Chrome exited prematurely: ' + chrome.exitCode + '\n' + chromeStderr.slice(-1000));
-        const val = await check();
-        if (val) return val;
-        await delay(150);
+    async function until(check, description, timeout = 30000) {
+        const end = Date.now() + timeout;
+        while (Date.now() < end) {
+            if (chrome.exitCode !== null) {
+                throw new Error(`Chrome exited prematurely (${sessionTag}): ${chrome.exitCode}\n${chromeStderr.slice(-1000)}`);
+            }
+            const val = await check();
+            if (val) return val;
+            await delay(150);
+        }
+        throw new Error('Timed out waiting for ' + description);
     }
-    throw new Error('Timed out waiting for ' + description);
-}
 
-let socket;
-const results = {};
-
-try {
-    const dbgPort = await until(async () => {
-        try { return (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]; }
-        catch (e) { if (e.code !== 'ENOENT') throw e; }
-    }, 'Chrome DevToolsActivePort');
-
-    const targets = await (await fetch(`http://127.0.0.1:${dbgPort}/json/list`)).json();
-    const pageTarget = targets.find(t => t.type === 'page');
-    socket = new WebSocket(pageTarget.webSocketDebuggerUrl);
-    await once(socket, 'open');
-
+    let socket;
     const pending = new Map();
     let seq = 0;
     const consoleLines = [];
@@ -84,190 +76,282 @@ try {
     const pageExceptions = [];
     const fatalErrors = [];
 
-    socket.addEventListener('message', event => {
-        const msg = JSON.parse(event.data);
-        if (msg.method === 'Runtime.consoleAPICalled') {
-            const text = (msg.params.args || []).map(a => a.value ?? a.description ?? '').join(' ');
-            consoleLines.push(`[${msg.params.type}] ${text}`);
-            if (/Device error \(Validation\)|WebGPU validation error|\[Invalid /i.test(text)) {
-                validationErrors.push(text);
-            }
-            const fatal = detectFatalWebGPULog(text);
-            if (fatal) {
-                fatalErrors.push(fatal);
-            }
-        } else if (msg.method === 'Runtime.exceptionThrown') {
-            const txt = msg.params.exceptionDetails?.exception?.description || msg.params.exceptionDetails?.text || 'exception';
-            pageExceptions.push(txt);
-        } else if (msg.method === 'Log.entryAdded') {
-            const entry = msg.params.entry || {};
-            const line = `[log:${entry.level || 'info'}:${entry.source || 'browser'}] ${entry.text || ''}`;
-            consoleLines.push(line);
-            if (entry.level === 'error') {
-                pageExceptions.push(line);
-            }
-            if (/Device error \(Validation\)|WebGPU validation error|\[Invalid /i.test(entry.text || '')) {
-                validationErrors.push(entry.text || line);
-            }
-            const fatal = detectFatalWebGPULog(entry.text || '');
-            if (fatal) {
-                fatalErrors.push(fatal);
-            }
+    try {
+        const dbgPort = await until(async () => {
+            try { return (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]; }
+            catch (e) { if (e.code !== 'ENOENT') throw e; }
+        }, `Chrome DevToolsActivePort (${sessionTag})`, 30000);
+
+        const targets = await (await fetch(`http://127.0.0.1:${dbgPort}/json/list`)).json();
+        const pageTarget = targets.find(t => t.type === 'page');
+        if (!pageTarget) {
+            throw new Error(`No DevTools page target available (${sessionTag})`);
         }
-        if (pending.has(msg.id)) {
-            const {resolve: res, reject: rej} = pending.get(msg.id);
-            pending.delete(msg.id);
-            if (msg.error) rej(new Error(msg.error.message)); else res(msg.result);
-        }
+        socket = new WebSocket(pageTarget.webSocketDebuggerUrl);
+        await once(socket, 'open');
+
+        socket.addEventListener('message', event => {
+            const msg = JSON.parse(event.data);
+            if (msg.method === 'Runtime.consoleAPICalled') {
+                const text = (msg.params.args || []).map(a => a.value ?? a.description ?? '').join(' ');
+                consoleLines.push(`[${msg.params.type}] ${text}`);
+                if (/Device error \(Validation\)|WebGPU validation error|\[Invalid /i.test(text)) {
+                    validationErrors.push(text);
+                }
+                const fatal = detectFatalWebGPULog(text);
+                if (fatal) {
+                    fatalErrors.push(fatal);
+                }
+            } else if (msg.method === 'Runtime.exceptionThrown') {
+                const txt = msg.params.exceptionDetails?.exception?.description || msg.params.exceptionDetails?.text || 'exception';
+                pageExceptions.push(txt);
+            } else if (msg.method === 'Log.entryAdded') {
+                const entry = msg.params.entry || {};
+                const urlSuffix = entry.url ? ` (${entry.url})` : '';
+                const line = `[log:${entry.level || 'info'}:${entry.source || 'browser'}] ${entry.text || ''}${urlSuffix}`;
+                consoleLines.push(line);
+                if (entry.level === 'error') {
+                    pageExceptions.push(line);
+                }
+                if (/Device error \(Validation\)|WebGPU validation error|\[Invalid /i.test(entry.text || '')) {
+                    validationErrors.push(entry.text || line);
+                }
+                const fatal = detectFatalWebGPULog(entry.text || '');
+                if (fatal) {
+                    fatalErrors.push(fatal);
+                }
+            }
+            if (pending.has(msg.id)) {
+                const {resolve: res, reject: rej} = pending.get(msg.id);
+                pending.delete(msg.id);
+                if (msg.error) rej(new Error(msg.error.message)); else res(msg.result);
+            }
+        });
+
+        const command = (method, params = {}) => new Promise((res, rej) => {
+            const id = ++seq;
+            pending.set(id, {resolve: res, reject: rej});
+            socket.send(JSON.stringify({id, method, params}));
+        });
+        const evaluate = async (expression) => {
+            const r = await command('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true});
+            if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+            return r.result.value;
+        };
+
+        await command('Runtime.enable');
+        await command('Page.enable');
+        await command('Log.enable');
+
+        return await fn({
+            command,
+            evaluate,
+            until,
+            consoleLines,
+            validationErrors,
+            pageExceptions,
+            fatalErrors,
+        });
+    } finally {
+        if (socket && socket.readyState === WebSocket.OPEN) socket.close();
+        chrome.kill('SIGTERM');
+        await Promise.race([exited, delay(3000)]);
+        if (chrome.exitCode === null) chrome.kill('SIGKILL');
+        safeRemoveDirSync(profile);
+    }
+}
+
+const allConsoleLines = [];
+const allPageExceptions = [];
+const allValidationErrors = [];
+
+try {
+    const initialTimeouts = getModeTimeouts();
+    const initialProbe = await withIsolatedChromeSession('probe', async ({
+        command,
+        evaluate,
+        until,
+        consoleLines,
+        validationErrors,
+        pageExceptions,
+    }) => {
+        const ua = await evaluate('navigator.userAgent');
+        await command('Page.navigate', {url: `${baseUrl}/__probe.html`});
+        await until(() => evaluate('document.readyState === "complete"'), 'probe page load', initialTimeouts.probeTimeoutMs);
+        const probe = await evaluate(buildAdapterProbeExpression(initialTimeouts.probeTimeoutMs));
+        return {ua, probe, consoleLines, validationErrors, pageExceptions};
     });
 
-    const command = (method, params = {}) => new Promise((res, rej) => {
-        const id = ++seq;
-        pending.set(id, {resolve: res, reject: rej});
-        socket.send(JSON.stringify({id, method, params}));
-    });
-    const evaluate = async (expression) => {
-        const r = await command('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true});
-        if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-        return r.result.value;
-    };
+    allConsoleLines.push(...initialProbe.consoleLines);
+    allPageExceptions.push(...initialProbe.pageExceptions);
+    allValidationErrors.push(...initialProbe.validationErrors);
 
-    await command('Runtime.enable');
-    await command('Page.enable');
-    await command('Log.enable');
+    const ua = initialProbe.ua;
+    const probe = initialProbe.probe;
 
-    const ua = await evaluate('navigator.userAgent');
-    let adapterInfo = null;
-    let currentRunKey = null;
-
-    // Probe navigator.gpu & requestAdapter() on a lightweight same-origin secure page
-    // before loading the heavy WASM bundle so GPU-less runners fail fast as 'unavailable'.
-    await command('Page.navigate', {url: `${baseUrl}/__probe.html`});
-    await until(() => evaluate('document.readyState === "complete"'), 'probe page load', 15000);
-
-    const probeTimeoutMs = Number(process.env.PRIMAL_WEBGPU_PROBE_TIMEOUT_MS || 15000);
-    const probe = await evaluate(buildAdapterProbeExpression(probeTimeoutMs));
     if (!probe || !probe.available || !probe.adapter) {
         const reason = probe?.reason || 'navigator.gpu.requestAdapter() returned null';
         if (strictAdapter) {
             assert.ok(false, `Chrome WebGPU adapter unavailable on 127.0.0.1: ${reason}`);
         }
-        const summary = buildUnavailableSummary({
-            platform: process.platform,
-            userAgent: ua,
-            reason,
-            consoleLogs: consoleLines,
-            pageErrors: pageExceptions,
-            validationErrors,
-            runs: results,
-        });
+        const summary = {
+            ...buildUnavailableSummary({
+                platform: process.platform,
+                userAgent: ua,
+                reason,
+                consoleLogs: allConsoleLines,
+                pageErrors: allPageExceptions,
+                validationErrors: allValidationErrors,
+                runs: {},
+            }),
+            assetIssues: server.getAssetIssues(),
+        };
         await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
         console.log(JSON.stringify(summary, null, 2));
     } else {
-        adapterInfo = probe.adapter;
+        const adapterInfo = probe.adapter;
         const adapterClass = classifyWebGPUAdapter(adapterInfo);
+        const timeouts = getModeTimeouts({adapterClass});
         const {runs: modeRuns, allowSoftwareCompatBoundary} = planAdapterModeRuns({
             adapterClass,
             modes,
             tiers,
         });
-        const softwareBoundaryRuns = [];
-        try {
-            for (const runSpec of modeRuns) {
-                const {mode, tier, scene, expectedSpp} = runSpec;
-                const runKey = `mode${mode}_${tier}`;
-                currentRunKey = runKey;
-                const errStart = validationErrors.length;
-                const excStart = pageExceptions.length;
-                const fatalStart = fatalErrors.length;
-                const url = `${baseUrl}/wasm.html?mode=${mode}&tier=${tier}`;
-                try {
-                    await command('Page.navigate', {url});
 
-                    const report = await until(async () => {
-                        if (fatalErrors.length > fatalStart) throw new Error('Fatal WebGPU init error: ' + fatalErrors.slice(fatalStart).join('; '));
-                        if (pageExceptions.length > excStart) throw new Error('Browser exception: ' + pageExceptions.slice(excStart).join('; '));
-                        return await evaluate('window.__PRIMAL_WEBGPU_GI_REPORT || window.__PRIMAL_WEBGPU_REPORT || null');
-                    }, `WebGPU report (mode=${mode}, tier=${tier})`, 120000);
+        const results = await runIsolatedModeSessions({
+            modeRuns,
+            runSingleMode: async (runSpec, runKey) => {
+                const {mode, tier} = runSpec;
+                return await withIsolatedChromeSession(runKey, async ({
+                    command,
+                    evaluate,
+                    until,
+                    consoleLines,
+                    validationErrors,
+                    pageExceptions,
+                    fatalErrors,
+                }) => {
+                    let record;
+                    try {
+                        // Verify adapter availability inside this fresh isolated Chrome process.
+                        await command('Page.navigate', {url: `${baseUrl}/__probe.html`});
+                        await until(() => evaluate('document.readyState === "complete"'), `probe page (${runKey})`, timeouts.probeTimeoutMs);
+                        const modeProbe = await evaluate(buildAdapterProbeExpression(timeouts.probeTimeoutMs));
+                        if (!modeProbe || !modeProbe.available || !modeProbe.adapter) {
+                            const reason = modeProbe?.reason || 'navigator.gpu.requestAdapter() returned null';
+                            record = classifyModeRunOutcome({
+                                runSpec,
+                                adapterClass,
+                                errorReason: reason,
+                                consoleLogs: consoleLines,
+                                pageErrors: pageExceptions,
+                                validationErrors,
+                                allowSoftwareCompatBoundary,
+                            });
+                        } else {
+                            const url = `${baseUrl}/wasm.html?mode=${mode}&tier=${tier}`;
+                            await command('Page.navigate', {url});
 
-                    const live = await until(async () => {
-                        if (fatalErrors.length > fatalStart) throw new Error('Fatal WebGPU init error: ' + fatalErrors.slice(fatalStart).join('; '));
-                        if (pageExceptions.length > excStart) throw new Error('Browser exception: ' + pageExceptions.slice(excStart).join('; '));
-                        return await evaluate('window.__PRIMAL_WEBGPU_LIVE || null');
-                    }, `WebGPU live frames (mode=${mode}, tier=${tier})`, 60000);
+                            const report = await until(async () => {
+                                if (fatalErrors.length > 0) throw new Error('Fatal WebGPU init error: ' + fatalErrors.join('; '));
+                                if (pageExceptions.length > 0) throw new Error('Browser exception: ' + pageExceptions.join('; '));
+                                return await evaluate('window.__PRIMAL_WEBGPU_GI_REPORT || window.__PRIMAL_WEBGPU_REPORT || null');
+                            }, `WebGPU report (mode=${mode}, tier=${tier})`, timeouts.reportTimeoutMs);
 
-                    const sessionState = await evaluate(`(() => {
-                        const c = document.querySelector('canvas');
-                        return {
-                            visibilityState: document.visibilityState,
-                            canvasWidth: c ? c.width : 0,
-                            canvasHeight: c ? c.height : 0,
-                        };
-                    })()`);
+                            const live = await until(async () => {
+                                if (fatalErrors.length > 0) throw new Error('Fatal WebGPU init error: ' + fatalErrors.join('; '));
+                                if (pageExceptions.length > 0) throw new Error('Browser exception: ' + pageExceptions.join('; '));
+                                return await evaluate('window.__PRIMAL_WEBGPU_LIVE || null');
+                            }, `WebGPU live frames (mode=${mode}, tier=${tier})`, timeouts.liveTimeoutMs);
 
-                    const shot = await command('Page.captureScreenshot', {format: 'png'});
-                    const shotPath = join(outDir, `browser-webgpu-mode${mode}-${tier}.png`);
-                    await writeFile(shotPath, Buffer.from(shot.data, 'base64'));
+                            const sessionState = await evaluate(`(() => {
+                                const c = document.querySelector('canvas');
+                                return {
+                                    visibilityState: document.visibilityState,
+                                    canvasWidth: c ? c.width : 0,
+                                    canvasHeight: c ? c.height : 0,
+                                };
+                            })()`);
 
-                    const tierValErrors = validationErrors.slice(errStart);
-                    const validation = validateSessionAndReport(runSpec, {
-                        sessionState,
-                        report,
-                        validationErrors: tierValErrors,
-                    });
-                    results[runKey] = {
-                        mode,
-                        scene,
-                        tier,
-                        expectedSpp,
-                        actualSpp: validation.actualSpp,
-                        sessionState,
-                        timings: {
-                            rafMs: live?.rafMs ?? null,
-                            cpuMs: live?.cpuMs ?? null,
-                            gpuMs: live?.gpuMs ?? null,
-                        },
-                        report,
-                        live,
-                        validationErrors: tierValErrors,
-                        validationPassed: validation.valid,
-                        validationFailures: validation.errors,
-                        screenshot: shotPath,
-                    };
-                    assert.equal(validation.valid, true, `WebGPU verification failed in ${runKey}: ${validation.errors.join('; ')}`);
-                } catch (runErr) {
-                    const runReason = runErr && runErr.message ? String(runErr.message) : String(runErr);
-                    const tierValErrors = validationErrors.slice(errStart);
-                    if (
-                        allowSoftwareCompatBoundary &&
-                        tierValErrors.length === 0 &&
-                        isSoftwareSyncBoundaryError(runReason)
-                    ) {
-                        console.warn(`[verify_webgpu_browser] Software adapter sync boundary in ${runKey}: ${runReason}`);
-                        softwareBoundaryRuns.push({
-                            runKey,
-                            mode,
-                            tier,
-                            expectedSpp,
-                            reason: runReason,
+                            const shot = await command('Page.captureScreenshot', {format: 'png'});
+                            const shotPath = join(outDir, `browser-webgpu-mode${mode}-${tier}.png`);
+                            await writeFile(shotPath, Buffer.from(shot.data, 'base64'));
+
+                            const validation = validateSessionAndReport(runSpec, {
+                                sessionState,
+                                report,
+                                validationErrors,
+                            });
+                            record = classifyModeRunOutcome({
+                                runSpec,
+                                adapterClass,
+                                sessionState,
+                                report,
+                                live,
+                                screenshot: shotPath,
+                                validation,
+                                consoleLogs: consoleLines,
+                                pageErrors: pageExceptions,
+                                validationErrors,
+                                allowSoftwareCompatBoundary,
+                            });
+                        }
+                    } catch (runErr) {
+                        const runReason = runErr && runErr.message ? String(runErr.message) : String(runErr);
+                        record = classifyModeRunOutcome({
+                            runSpec,
+                            adapterClass,
+                            errorReason: runReason,
+                            consoleLogs: consoleLines,
+                            pageErrors: pageExceptions,
+                            validationErrors,
+                            allowSoftwareCompatBoundary,
                         });
-                        results[runKey] = {
-                            mode,
-                            scene,
-                            tier,
-                            expectedSpp,
-                            actualSpp: null,
-                            validationErrors: tierValErrors,
-                            validationPassed: false,
-                            softwareBoundaryExceeded: true,
-                            failureReason: runReason,
-                        };
-                        continue;
                     }
-                    throw runErr;
-                }
-            }
 
+                    allConsoleLines.push(...consoleLines.map(line => `[${runKey}] ${line}`));
+                    allPageExceptions.push(...pageExceptions.map(line => `[${runKey}] ${line}`));
+                    allValidationErrors.push(...validationErrors.map(line => `[${runKey}] ${line}`));
+
+                    if (record.status === MODE_RUN_STATUS.SOFTWARE_ONLY && record.softwareBoundaryExceeded) {
+                        console.warn(`[verify_webgpu_browser] ${runKey} -> software_only (sync boundary): ${record.failureReason}`);
+                    } else if (record.status === MODE_RUN_STATUS.UNAVAILABLE) {
+                        console.warn(`[verify_webgpu_browser] ${runKey} -> unavailable: ${record.reason}`);
+                    } else if (record.status === MODE_RUN_STATUS.FAILED) {
+                        const diag = formatDiagnosticsTail({
+                            consoleLogs: consoleLines,
+                            pageErrors: pageExceptions,
+                            validationErrors,
+                        });
+                        console.error(`[verify_webgpu_browser] ${runKey} -> failed: ${record.failureReason}\n${diag}`);
+                    } else {
+                        console.log(`[verify_webgpu_browser] ${runKey} -> ${record.status}`);
+                    }
+
+                    return record;
+                });
+            },
+            onModeComplete: async (runKey, record, partialResults) => {
+                // Persist per-mode result immediately so timeouts/crashes never lose diagnostics.
+                await writeFile(
+                    join(outDir, `browser-webgpu-${runKey}.json`),
+                    JSON.stringify({runKey, ...record}, null, 2) + '\n',
+                );
+                await writeFile(
+                    join(outDir, 'browser-webgpu-summary.partial.json'),
+                    JSON.stringify({
+                        platform: process.platform,
+                        userAgent: ua,
+                        adapterKind: adapterClass.adapterKind,
+                        adapterName: adapterClass.adapterName,
+                        assetIssues: server.getAssetIssues(),
+                        runs: partialResults,
+                    }, null, 2) + '\n',
+                );
+            },
+        });
+
+        try {
             const summary = finalizeAdapterVerificationSummary({
                 platform: process.platform,
                 userAgent: ua,
@@ -275,42 +359,63 @@ try {
                 adapterClass,
                 runs: results,
                 allowSoftwareCompatBoundary,
-                softwareBoundaryRuns,
-                consoleLogs: consoleLines,
-                pageErrors: pageExceptions,
-                validationErrors,
+                consoleLogs: allConsoleLines,
+                pageErrors: allPageExceptions,
+                validationErrors: allValidationErrors,
+                assetIssues: server.getAssetIssues(),
             });
             await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
             console.log(JSON.stringify(summary, null, 2));
+            if (summary.status === 'failed') {
+                process.exitCode = 1;
+            }
         } catch (err) {
             const reason = err && err.message ? String(err.message) : String(err);
             const diag = formatDiagnosticsTail({
-                consoleLogs: consoleLines,
-                pageErrors: pageExceptions,
-                validationErrors,
+                consoleLogs: allConsoleLines,
+                pageErrors: allPageExceptions,
+                validationErrors: allValidationErrors,
             });
-            console.error(`[verify_webgpu_browser] FAILED in ${currentRunKey || 'startup'}: ${reason}\n${diag}`);
-            const summary = buildFailureSummary({
-                platform: process.platform,
-                userAgent: ua,
-                adapterInfo,
-                reason,
-                failedRun: currentRunKey,
-                consoleLogs: consoleLines,
-                pageErrors: pageExceptions,
-                validationErrors,
-                runs: results,
-            });
+            console.error(`[verify_webgpu_browser] FAILED during summary finalization: ${reason}\n${diag}`);
+            const summary = {
+                ...buildFailureSummary({
+                    platform: process.platform,
+                    userAgent: ua,
+                    adapterInfo,
+                    reason,
+                    failedRun: null,
+                    consoleLogs: allConsoleLines,
+                    pageErrors: allPageExceptions,
+                    validationErrors: allValidationErrors,
+                    runs: results,
+                }),
+                assetIssues: server.getAssetIssues(),
+            };
             await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
             console.log(JSON.stringify(summary, null, 2));
             process.exitCode = 1;
         }
     }
+} catch (fatalErr) {
+    const reason = fatalErr && fatalErr.message ? String(fatalErr.message) : String(fatalErr);
+    console.error(`[verify_webgpu_browser] FATAL: ${reason}`);
+    const summary = {
+        ...buildFailureSummary({
+            platform: process.platform,
+            userAgent: '',
+            adapterInfo: null,
+            reason,
+            failedRun: 'startup',
+            consoleLogs: allConsoleLines,
+            pageErrors: allPageExceptions,
+            validationErrors: allValidationErrors,
+            runs: {},
+        }),
+        assetIssues: server.getAssetIssues(),
+    };
+    await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
+    console.log(JSON.stringify(summary, null, 2));
+    process.exitCode = 1;
 } finally {
-    if (socket && socket.readyState === WebSocket.OPEN) socket.close();
-    chrome.kill('SIGTERM');
-    await Promise.race([exited, delay(3000)]);
-    if (chrome.exitCode === null) chrome.kill('SIGKILL');
     server.close();
-    safeRemoveDirSync(profile);
 }
