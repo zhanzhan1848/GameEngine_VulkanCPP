@@ -144,6 +144,17 @@ def build_webgpu_browser_receipt(
     status = "failed"
     resolution = "1440x900"
 
+    if isinstance(summary, dict):
+        browser_adapter = summary.get("browserAdapter") if isinstance(summary.get("browserAdapter"), dict) else {}
+        if isinstance(browser_adapter.get("limits"), dict):
+            limits = browser_adapter["limits"]
+        if summary.get("adapterKind"):
+            adapter_kind = str(summary["adapterKind"])
+        if summary.get("adapterName"):
+            adapter_name = str(summary["adapterName"])
+        if chrome_exit_code != 0 and summary.get("reason"):
+            failure_reasons.append(str(summary["reason"]))
+
     if not failure_reasons and summary is not None:
         summary_status = str(summary.get("status", "failed"))
         if summary_status == "unavailable":

@@ -456,6 +456,39 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
             row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
             self.assertEqual(row["aggregate_status"], "failed")
 
+    def test_webgpu_failed_summary_preserves_reason_and_adapter_kind(self):
+        failed_summary = {
+            "passed": False,
+            "status": "failed",
+            "reason": "Timed out waiting for WebGPU report (mode=12, tier=high)",
+            "platform": "linux",
+            "userAgent": "HeadlessChrome/130.0",
+            "browserAdapter": {
+                "info": {"vendor": "mesa", "description": "llvmpipe"},
+                "isFallbackAdapter": True,
+                "hasTimestampQuery": False,
+                "limits": {"maxTextureDimension2D": 8192},
+            },
+            "adapterKind": "software",
+            "adapterName": "llvmpipe",
+            "qualificationStatus": "software_only",
+            "mode12TiersVerified": 0,
+            "mode11SponzaVerified": 0,
+            "runs": {},
+        }
+        rec = build_webgpu_browser_receipt(
+            summary=failed_summary,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-timeout",
+            chrome_exit_code=1,
+        )
+        self.assertEqual(rec["status"], "failed")
+        self.assertEqual(rec["identity"]["adapter_kind"], "software")
+        self.assertEqual(rec["identity"]["adapter"], "llvmpipe")
+        self.assertTrue(parse_and_validate_receipt(rec)["valid"])
+        self.assertIn("Timed out waiting for WebGPU report", rec["metrics"][0]["reason"])
+
 
 class TestRunP0Local(unittest.TestCase):
     def test_run_p0_local_vertical_slice_passes_with_manifest_baseline_count(self):

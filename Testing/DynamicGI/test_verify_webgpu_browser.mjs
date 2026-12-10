@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
     EXPECTED_MODE12_SPP,
+    buildAdapterProbeExpression,
     buildChromeArgs,
+    buildFailureSummary,
     buildModeRuns,
+    buildUnavailableSummary,
     classifyWebGPUAdapter,
+    formatDiagnosticsTail,
     resolveChromeExecutable,
     validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
@@ -144,4 +148,67 @@ test('validateSessionAndReport checks visibility, canvas size, spp, report.passe
     );
     assert.equal(valErrRes.valid, false);
     assert.ok(valErrRes.errors.some(e => e.includes('validation')));
+});
+
+test('buildAdapterProbeExpression includes navigator.gpu check and timeout guard', () => {
+    const expr = buildAdapterProbeExpression(12345);
+    assert.match(expr, /navigator\.gpu/);
+    assert.match(expr, /requestAdapter/);
+    assert.match(expr, /12345/);
+    assert.match(expr, /forceFallbackAdapter/);
+});
+
+test('buildUnavailableSummary produces structured unavailable receipt payload', () => {
+    const summary = buildUnavailableSummary({
+        platform: 'linux',
+        userAgent: 'HeadlessChrome/130.0',
+        reason: 'navigator.gpu.requestAdapter() timed out after 15000ms',
+        consoleLogs: ['[warning] WebGPU disabled'],
+        pageErrors: [],
+        validationErrors: [],
+    });
+    assert.equal(summary.passed, false);
+    assert.equal(summary.status, 'unavailable');
+    assert.equal(summary.adapterKind, 'none');
+    assert.equal(summary.adapterName, 'none');
+    assert.equal(summary.qualificationStatus, 'unavailable');
+    assert.equal(summary.browserAdapter, null);
+    assert.match(summary.reason, /timed out/i);
+    assert.deepEqual(summary.consoleLogs, ['[warning] WebGPU disabled']);
+    assert.deepEqual(summary.runs, {});
+});
+
+test('buildFailureSummary preserves software adapter diagnostics on timeout or page error', () => {
+    const swAdapter = {
+        isFallbackAdapter: true,
+        info: {vendor: 'google', description: 'SwiftShader'},
+    };
+    const summary = buildFailureSummary({
+        platform: 'linux',
+        userAgent: 'HeadlessChrome/130.0',
+        adapterInfo: swAdapter,
+        reason: 'Timed out waiting for WebGPU report (mode=12, tier=high)',
+        failedRun: 'mode12_high',
+        consoleLogs: ['[log] init wasm', '[error] shader compile stalled'],
+        pageErrors: ['Uncaught RuntimeError: memory access out of bounds'],
+        validationErrors: ['WebGPU validation error: shader module invalid'],
+        runs: {},
+    });
+    assert.equal(summary.passed, false);
+    assert.equal(summary.status, 'failed');
+    assert.equal(summary.adapterKind, 'software');
+    assert.equal(summary.qualificationStatus, 'software_only');
+    assert.equal(summary.failedRun, 'mode12_high');
+    assert.match(summary.reason, /Timed out/);
+    assert.equal(summary.pageErrors.length, 1);
+    assert.equal(summary.consoleLogs.length, 2);
+
+    const diag = formatDiagnosticsTail({
+        consoleLogs: summary.consoleLogs,
+        pageErrors: summary.pageErrors,
+        validationErrors: summary.validationErrors,
+    });
+    assert.match(diag, /shader compile stalled/);
+    assert.match(diag, /memory access out of bounds/);
+    assert.match(diag, /shader module invalid/);
 });

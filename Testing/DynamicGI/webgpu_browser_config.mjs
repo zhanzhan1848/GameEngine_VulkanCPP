@@ -158,3 +158,145 @@ export function validateSessionAndReport(runSpec, {sessionState, report, validat
         errors,
     };
 }
+
+export function buildAdapterProbeExpression(timeoutMs = 15000) {
+    const ms = Math.max(1000, Number(timeoutMs) || 15000);
+    return `(async () => {
+        const timeoutMs = ${ms};
+        const withTimeout = (promise, label) => Promise.race([
+            promise,
+            new Promise((_, reject) => setTimeout(() => reject(new Error(label + ' timed out after ' + timeoutMs + 'ms')), timeoutMs)),
+        ]);
+        if (typeof navigator === 'undefined' || !navigator.gpu) {
+            return { available: false, reason: 'navigator.gpu is unavailable in this browser context', adapter: null };
+        }
+        try {
+            let usedFallback = false;
+            let a = await withTimeout(navigator.gpu.requestAdapter(), 'navigator.gpu.requestAdapter()');
+            if (!a) {
+                a = await withTimeout(
+                    navigator.gpu.requestAdapter({ forceFallbackAdapter: true }),
+                    'navigator.gpu.requestAdapter({forceFallbackAdapter: true})'
+                );
+                usedFallback = Boolean(a);
+            }
+            if (!a) {
+                return { available: false, reason: 'navigator.gpu.requestAdapter() returned null', adapter: null };
+            }
+            const info = a.info ? {
+                vendor: a.info.vendor,
+                architecture: a.info.architecture,
+                device: a.info.device,
+                description: a.info.description,
+            } : {};
+            return {
+                available: true,
+                reason: '',
+                adapter: {
+                    info,
+                    isFallbackAdapter: Boolean(a.isFallbackAdapter || usedFallback),
+                    hasTimestampQuery: a.features ? a.features.has('timestamp-query') : false,
+                    limits: {
+                        maxStorageBuffersPerShaderStage: a.limits.maxStorageBuffersPerShaderStage,
+                        maxStorageBufferBindingSize: a.limits.maxStorageBufferBindingSize,
+                        maxTextureDimension2D: a.limits.maxTextureDimension2D,
+                        maxComputeWorkgroupStorageSize: a.limits.maxComputeWorkgroupStorageSize,
+                    },
+                },
+            };
+        } catch (err) {
+            return {
+                available: false,
+                reason: err && err.message ? String(err.message) : String(err),
+                adapter: null,
+            };
+        }
+    })()`;
+}
+
+export function buildUnavailableSummary({
+    platform = process.platform,
+    userAgent = '',
+    reason = 'navigator.gpu.requestAdapter() returned null',
+    consoleLogs = [],
+    pageErrors = [],
+    validationErrors = [],
+    runs = {},
+} = {}) {
+    const adapterClass = classifyWebGPUAdapter(null);
+    return {
+        passed: false,
+        status: 'unavailable',
+        reason,
+        platform,
+        userAgent,
+        browserAdapter: null,
+        adapterKind: adapterClass.adapterKind,
+        adapterName: adapterClass.adapterName,
+        qualificationStatus: adapterClass.qualificationStatus,
+        mode12TiersVerified: 0,
+        mode11SponzaVerified: 0,
+        consoleLogs,
+        pageErrors,
+        validationErrors,
+        runs,
+    };
+}
+
+export function buildFailureSummary({
+    platform = process.platform,
+    userAgent = '',
+    adapterInfo = null,
+    reason = 'WebGPU browser verification failed',
+    failedRun = null,
+    consoleLogs = [],
+    pageErrors = [],
+    validationErrors = [],
+    runs = {},
+} = {}) {
+    const adapterClass = classifyWebGPUAdapter(adapterInfo);
+    const mode12VerifiedTiers = new Set(
+        Object.values(runs)
+            .filter(r => r && r.mode === 12 && r.validationPassed)
+            .map(r => r.tier),
+    );
+    const mode11VerifiedRuns = Object.values(runs)
+        .filter(r => r && r.mode === 11 && r.validationPassed);
+    return {
+        passed: false,
+        status: 'failed',
+        reason,
+        failedRun,
+        platform,
+        userAgent,
+        browserAdapter: adapterInfo,
+        adapterKind: adapterClass.adapterKind,
+        adapterName: adapterClass.adapterName,
+        qualificationStatus: adapterClass.qualificationStatus,
+        mode12TiersVerified: mode12VerifiedTiers.size,
+        mode11SponzaVerified: mode11VerifiedRuns.length,
+        consoleLogs,
+        pageErrors,
+        validationErrors,
+        runs,
+    };
+}
+
+export function formatDiagnosticsTail({
+    consoleLogs = [],
+    pageErrors = [],
+    validationErrors = [],
+    maxLines = 40,
+} = {}) {
+    const sections = [];
+    if (pageErrors.length > 0) {
+        sections.push(`Page/Runtime Errors (${pageErrors.length}):\n  ${pageErrors.slice(-maxLines).join('\n  ')}`);
+    }
+    if (validationErrors.length > 0) {
+        sections.push(`WebGPU Validation Errors (${validationErrors.length}):\n  ${validationErrors.slice(-maxLines).join('\n  ')}`);
+    }
+    if (consoleLogs.length > 0) {
+        sections.push(`Recent Console Logs (last ${Math.min(consoleLogs.length, maxLines)} of ${consoleLogs.length}):\n  ${consoleLogs.slice(-maxLines).join('\n  ')}`);
+    }
+    return sections.length > 0 ? sections.join('\n') : '(no browser console/pageerror logs captured)';
+}
