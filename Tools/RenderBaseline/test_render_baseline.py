@@ -489,6 +489,75 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
         self.assertTrue(parse_and_validate_receipt(rec)["valid"])
         self.assertIn("Timed out waiting for WebGPU report", rec["metrics"][0]["reason"])
 
+    def test_webgpu_swiftshader_low_storage_texture_fallback_is_software_only_never_hardware_qualified(self):
+        summary = _make_browser_summary(
+            status="passed",
+            adapter_kind="software",
+            adapter_name="Google SwiftShader",
+            qualification_status="software_only",
+        )
+        summary["browserAdapter"]["limits"]["maxStorageTexturesPerShaderStage"] = 4
+        for run in summary["runs"].values():
+            run["report"]["capabilityFallback"] = True
+            run["report"]["storageTextures8SlotSupported"] = False
+
+        rec = build_webgpu_browser_receipt(
+            summary=summary,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-swiftshader-fallback",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec["status"], "passed")
+        self.assertEqual(rec["identity"]["adapter_kind"], "software")
+        self.assertEqual(rec["identity"]["fallback"], "software_only_low_storage_textures")
+        self.assertTrue(parse_and_validate_receipt(rec)["valid"])
+
+        matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+        agg = aggregate_reports(matrix, self._base_receipts(rec))
+        row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
+        self.assertEqual(row["qualification_status"], "software_only")
+        self.assertNotEqual(row["qualification_status"], "qualified")
+
+    def test_webgpu_capability_unsupported_receipt_marks_unsupported_boundary(self):
+        summary = {
+            "passed": False,
+            "status": "unsupported",
+            "reason": "capability unsupported on Google SwiftShader: maxStorageTexturesPerShaderStage requested=8 supported=4",
+            "platform": "linux",
+            "userAgent": "HeadlessChrome/130.0",
+            "browserAdapter": {
+                "info": {"vendor": "google", "description": "Google SwiftShader"},
+                "isFallbackAdapter": True,
+                "hasTimestampQuery": False,
+                "limits": {"maxStorageTexturesPerShaderStage": 4},
+            },
+            "adapterKind": "software",
+            "adapterName": "Google SwiftShader",
+            "qualificationStatus": "software_only",
+            "mode12TiersVerified": 0,
+            "mode11SponzaVerified": 0,
+            "runs": {},
+        }
+        rec = build_webgpu_browser_receipt(
+            summary=summary,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-swiftshader-unsupported",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec["status"], "unavailable")
+        self.assertEqual(rec["identity"]["adapter_kind"], "software")
+        self.assertEqual(rec["identity"]["fallback"], "capability_unsupported")
+        self.assertTrue(parse_and_validate_receipt(rec)["valid"])
+
+        matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+        agg = aggregate_reports(matrix, self._base_receipts(rec))
+        self.assertFalse(agg["overall_passed"])
+        row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
+        self.assertEqual(row["aggregate_status"], "unavailable")
+        self.assertEqual(row["qualification_status"], "unsupported")
+
 
 class TestRunP0Local(unittest.TestCase):
     def test_run_p0_local_vertical_slice_passes_with_manifest_baseline_count(self):

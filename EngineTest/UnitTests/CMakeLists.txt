@@ -5212,6 +5212,13 @@ add_test(NAME UnitD3D12TimestampLogic COMMAND UnitD3D12TimestampLogic)
 set_target_properties(UnitD3D12TimestampLogic PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
 
+add_executable(UnitDawnDeviceLimits RHI/Dawn/TestDawnDeviceLimits.cpp)
+target_include_directories(UnitDawnDeviceLimits PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+add_test(NAME UnitDawnDeviceLimits COMMAND UnitDawnDeviceLimits)
+set_target_properties(UnitDawnDeviceLimits PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
 if(APPLE AND NOT IOS)
     add_executable(UnitMetalEncoderTimingGpu Graphics/Metal/TestMetalEncoderTiming.cpp)
     target_include_directories(UnitMetalEncoderTimingGpu PRIVATE

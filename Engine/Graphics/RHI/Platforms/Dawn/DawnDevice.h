@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DawnCommon.h"
+#include "DawnDeviceLimits.h"
 
 #if defined(ENABLE_WEBGPU) && ENABLE_WEBGPU
 
@@ -35,6 +36,9 @@ public:
     WGPUQueue GetQueue() const { return wgpuQueue_; }
     WGPUAdapter GetAdapter() const { return wgpuAdapter_; }
     WGPUInstance GetInstance() const { return wgpuInstance_; }
+
+    const DawnLimitsNegotiationResult& GetLimitsNegotiation() const { return limitsNegotiation_; }
+    bool Supports8StorageTexturesPerStage() const { return limitsNegotiation_.storageTextures8SlotSupported; }
 
     // Internal resource accessors
     DawnBuffer* GetBuffer(ResourceHandle handle);
@@ -145,6 +149,7 @@ private:
     WGPUAdapter wgpuAdapter_{nullptr};
     WGPUDevice wgpuDevice_{nullptr};
     WGPUQueue wgpuQueue_{nullptr};
+    DawnLimitsNegotiationResult limitsNegotiation_{};
 
     // Push constant emulation
     WGPUBuffer pushConstantBuffer_{nullptr};

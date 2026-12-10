@@ -108,7 +108,8 @@ def aggregate_reports(
                     row_reasons.append("hardware job reported unavailable")
                 else:
                     row_status = "unavailable"
-                    row_qualification = "unavailable"
+                    rec_fallback = str(rec.get("identity", {}).get("fallback", ""))
+                    row_qualification = "unsupported" if rec_fallback == "capability_unsupported" else "unavailable"
                     unavail_reasons = [
                         str(m.get("reason"))
                         for m in rec.get("metrics", [])
@@ -120,9 +121,12 @@ def aggregate_reports(
                         else "adapter unavailable in CI environment"
                     )
             elif expected_adapter_kind == "any" and rec_status == "passed":
+                rec_fallback = str(rec.get("identity", {}).get("fallback", ""))
                 if actual_adapter_kind == "software":
                     row_qualification = "software_only"
                     row_aa_status = "not_applicable_software"
+                elif rec_fallback.startswith("capability_unsupported"):
+                    row_qualification = "unsupported"
                 elif actual_adapter_kind == "hardware":
                     row_qualification = "qualified"
 

@@ -124,6 +124,29 @@ bool DawnDevice::initializeImpl() {
     wgpuAdapter_ = adapterData.adapter;
 
     // 3. Request Device (async with polling)
+    std::string adapterDisplayName = "unknown";
+    {
+        WGPUAdapterInfo info{};
+        info.nextInChain = nullptr;
+        if (wgpuAdapterGetInfo(wgpuAdapter_, &info) == WGPUStatus_Success) {
+            std::string name;
+            auto appendView = [&](WGPUStringView v) {
+                if (v.data && v.length != 0) {
+                    const size_t len = (v.length == WGPU_STRLEN) ? std::strlen(v.data) : v.length;
+                    if (len > 0) {
+                        if (!name.empty()) name += " ";
+                        name.append(v.data, len);
+                    }
+                }
+            };
+            appendView(info.vendor);
+            appendView(info.architecture);
+            appendView(info.description);
+            if (!name.empty()) adapterDisplayName = name;
+            wgpuAdapterInfoFreeMembers(info);
+        }
+    }
+
     WGPULimits requiredLimits{};
     requiredLimits.nextInChain = nullptr;
     requiredLimits.maxBufferSize = 256 * 1024 * 1024;               // 256 MB
@@ -133,23 +156,33 @@ bool DawnDevice::initializeImpl() {
     WGPULimits adapterLimits{};
     adapterLimits.nextInChain = nullptr;
     if (wgpuAdapterGetLimits(wgpuAdapter_, &adapterLimits) == WGPUStatus_Success) {
-        // Start from adapter-supported limits, then override our requirements
+        // Query adapter limits first and clamp any unsupported desired requirement
+        // to the adapter's actual ceiling so software adapters (e.g. SwiftShader with
+        // maxStorageTexturesPerShaderStage=4) never fail device creation while hardware
+        // adapters (>=8) retain their full 8-slot capability without downgrade.
+        DawnLimitValues adapterVals{};
+        adapterVals.maxBufferSize = adapterLimits.maxBufferSize;
+        adapterVals.maxStorageBufferBindingSize = adapterLimits.maxStorageBufferBindingSize;
+        adapterVals.maxUniformBufferBindingSize = adapterLimits.maxUniformBufferBindingSize;
+        adapterVals.maxStorageBuffersPerShaderStage = adapterLimits.maxStorageBuffersPerShaderStage;
+        adapterVals.maxStorageTexturesPerShaderStage = adapterLimits.maxStorageTexturesPerShaderStage;
+        adapterVals.maxTextureDimension3D = adapterLimits.maxTextureDimension3D;
+
+        limitsNegotiation_ = NegotiateDawnDeviceLimits(adapterVals, DefaultDesiredDawnLimits());
+
         requiredLimits = adapterLimits;
-        requiredLimits.maxBufferSize = (std::max)(requiredLimits.maxBufferSize, 256ull * 1024ull * 1024ull);
-        requiredLimits.maxStorageBufferBindingSize = (std::max)(requiredLimits.maxStorageBufferBindingSize, 128ull * 1024ull * 1024ull);
-        requiredLimits.maxUniformBufferBindingSize = (std::max)(requiredLimits.maxUniformBufferBindingSize, 64ull * 1024ull);
-        // Phase 4 — DDGI trace needs 7+ bindings in one stage. WebGPU spec floor is 8;
-        // raise to adapter-supported value so the engine doesn't silently fail on
-        // implementations that report only the floor.
-        requiredLimits.maxStorageBuffersPerShaderStage =
-            (std::max)(requiredLimits.maxStorageBuffersPerShaderStage,
-                       static_cast<decltype(requiredLimits.maxStorageBuffersPerShaderStage)>(8));
-        requiredLimits.maxStorageTexturesPerShaderStage =
-            (std::max)(requiredLimits.maxStorageTexturesPerShaderStage,
-                       static_cast<decltype(requiredLimits.maxStorageTexturesPerShaderStage)>(8));
-        // GlobalSDF cascades are 128³; leave headroom for future larger volumes.
-        requiredLimits.maxTextureDimension3D =
-            (std::max)(requiredLimits.maxTextureDimension3D, 256u);
+        requiredLimits.maxBufferSize = limitsNegotiation_.negotiated.maxBufferSize;
+        requiredLimits.maxStorageBufferBindingSize = limitsNegotiation_.negotiated.maxStorageBufferBindingSize;
+        requiredLimits.maxUniformBufferBindingSize = limitsNegotiation_.negotiated.maxUniformBufferBindingSize;
+        requiredLimits.maxStorageBuffersPerShaderStage = limitsNegotiation_.negotiated.maxStorageBuffersPerShaderStage;
+        requiredLimits.maxStorageTexturesPerShaderStage = limitsNegotiation_.negotiated.maxStorageTexturesPerShaderStage;
+        requiredLimits.maxTextureDimension3D = limitsNegotiation_.negotiated.maxTextureDimension3D;
+
+        if (limitsNegotiation_.capabilityUnsupported) {
+            const std::string msg = limitsNegotiation_.FormatCapabilityUnsupportedLog(adapterDisplayName);
+            primal::diag::Emit(primal::diag::kLevelWarn, "RHI", msg.c_str());
+            PRIMAL_LOG_STREAM(Warning, "RHI") << msg << std::endl;
+        }
     }
 
     WGPUDeviceDescriptor deviceDesc{};

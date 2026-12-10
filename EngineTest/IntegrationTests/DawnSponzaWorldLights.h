@@ -32,6 +32,7 @@ namespace rhimath = primal::graphics::rhi::math;
 struct DawnWorldGITier {
     const char* name = "High";
     u32 maxStorageBuffersPerStage = 8;
+    u32 maxStorageTexturesPerStage = 8;
     u64 maxStorageBufferBindingSize = 128ull * 1024ull * 1024ull;
     u32 maxTextureDimension2D = 8192;
     u32 shadowPageSide = 256;    // 4x4 atlas = 1024x1024 (High) or 512x512 (Balanced/Constrained)
@@ -40,6 +41,8 @@ struct DawnWorldGITier {
     u32 bounceSamples = 256;     // frozen V5 default 256 spp
     u32 bounceSpacing = 64;      // frozen V5 64px tile -> 8px fine-field
     bool fineField = true;
+    bool storageTextures8SlotSupported = true;
+    bool storageTextures8SlotFallback = false;
 };
 
 inline DawnWorldGITier SelectDawnWorldGITier(DawnDevice& device, bool interactiveBrowser = false) {
@@ -47,9 +50,13 @@ inline DawnWorldGITier SelectDawnWorldGITier(DawnDevice& device, bool interactiv
     WGPULimits limits = WGPU_LIMITS_INIT;
     if (wgpuDeviceGetLimits(device.GetNativeDevice(), &limits) == WGPUStatus_Success) {
         tier.maxStorageBuffersPerStage = limits.maxStorageBuffersPerShaderStage;
+        tier.maxStorageTexturesPerStage = limits.maxStorageTexturesPerShaderStage;
         tier.maxStorageBufferBindingSize = limits.maxStorageBufferBindingSize;
         tier.maxTextureDimension2D = limits.maxTextureDimension2D;
     }
+    tier.storageTextures8SlotSupported =
+        device.Supports8StorageTexturesPerStage() && tier.maxStorageTexturesPerStage >= 8;
+    tier.storageTextures8SlotFallback = !tier.storageTextures8SlotSupported;
     const char* forcedTier = std::getenv("PRIMAL_DAWN_GI_TIER");
     if (forcedTier && std::strcmp(forcedTier, "constrained") == 0) {
         tier.name = "Constrained";

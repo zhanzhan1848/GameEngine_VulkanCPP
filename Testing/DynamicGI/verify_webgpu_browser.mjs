@@ -5,7 +5,7 @@ import http from 'node:http';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createReadStream} from 'node:fs';
-import {mkdtemp, mkdir, readFile, rm, stat, writeFile} from 'node:fs/promises';
+import {mkdtemp, mkdir, readFile, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {extname, join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -16,8 +16,10 @@ import {
     buildModeRuns,
     buildUnavailableSummary,
     classifyWebGPUAdapter,
+    detectFatalWebGPULog,
     formatDiagnosticsTail,
     resolveChromeExecutable,
+    safeRemoveDirSync,
     validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
 
@@ -100,6 +102,7 @@ try {
     const consoleLines = [];
     const validationErrors = [];
     const pageExceptions = [];
+    const fatalErrors = [];
 
     socket.addEventListener('message', event => {
         const msg = JSON.parse(event.data);
@@ -108,6 +111,10 @@ try {
             consoleLines.push(`[${msg.params.type}] ${text}`);
             if (/Device error \(Validation\)|WebGPU validation error|\[Invalid /i.test(text)) {
                 validationErrors.push(text);
+            }
+            const fatal = detectFatalWebGPULog(text);
+            if (fatal) {
+                fatalErrors.push(fatal);
             }
         } else if (msg.method === 'Runtime.exceptionThrown') {
             const txt = msg.params.exceptionDetails?.exception?.description || msg.params.exceptionDetails?.text || 'exception';
@@ -121,6 +128,10 @@ try {
             }
             if (/Device error \(Validation\)|WebGPU validation error|\[Invalid /i.test(entry.text || '')) {
                 validationErrors.push(entry.text || line);
+            }
+            const fatal = detectFatalWebGPULog(entry.text || '');
+            if (fatal) {
+                fatalErrors.push(fatal);
             }
         }
         if (pending.has(msg.id)) {
@@ -182,15 +193,18 @@ try {
                 currentRunKey = runKey;
                 const errStart = validationErrors.length;
                 const excStart = pageExceptions.length;
+                const fatalStart = fatalErrors.length;
                 const url = `${baseUrl}/wasm.html?mode=${mode}&tier=${tier}`;
                 await command('Page.navigate', {url});
 
                 const report = await until(async () => {
+                    if (fatalErrors.length > fatalStart) throw new Error('Fatal WebGPU init error: ' + fatalErrors.slice(fatalStart).join('; '));
                     if (pageExceptions.length > excStart) throw new Error('Browser exception: ' + pageExceptions.slice(excStart).join('; '));
                     return await evaluate('window.__PRIMAL_WEBGPU_GI_REPORT || window.__PRIMAL_WEBGPU_REPORT || null');
                 }, `WebGPU report (mode=${mode}, tier=${tier})`, 120000);
 
                 const live = await until(async () => {
+                    if (fatalErrors.length > fatalStart) throw new Error('Fatal WebGPU init error: ' + fatalErrors.slice(fatalStart).join('; '));
                     if (pageExceptions.length > excStart) throw new Error('Browser exception: ' + pageExceptions.slice(excStart).join('; '));
                     return await evaluate('window.__PRIMAL_WEBGPU_LIVE || null');
                 }, `WebGPU live frames (mode=${mode}, tier=${tier})`, 60000);
@@ -289,5 +303,5 @@ try {
     await Promise.race([exited, delay(3000)]);
     if (chrome.exitCode === null) chrome.kill('SIGKILL');
     server.close();
-    await rm(profile, {recursive: true, force: true});
+    safeRemoveDirSync(profile);
 }

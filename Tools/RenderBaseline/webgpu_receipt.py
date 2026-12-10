@@ -157,12 +157,15 @@ def build_webgpu_browser_receipt(
 
     if not failure_reasons and summary is not None:
         summary_status = str(summary.get("status", "failed"))
-        if summary_status == "unavailable":
+        if summary_status in ("unavailable", "unsupported"):
             reason = str(summary.get("reason") or "navigator.gpu.requestAdapter() returned null")
             status = "unavailable"
-            adapter_kind = "none"
-            adapter_name = "none"
-            fallback = "no_webgpu_adapter"
+            if summary_status == "unavailable" and adapter_kind == "none":
+                adapter_kind = "none"
+                adapter_name = "none"
+                fallback = "no_webgpu_adapter"
+            else:
+                fallback = "capability_unsupported"
             metrics = [
                 build_metric(
                     metric="mode12_tiers_verified",
@@ -199,11 +202,30 @@ def build_webgpu_browser_receipt(
             if isinstance(sess, dict) and sess.get("canvasWidth") and sess.get("canvasHeight"):
                 resolution = f"{int(sess['canvasWidth'])}x{int(sess['canvasHeight'])}"
 
+            max_storage_textures = limits.get("maxStorageTexturesPerShaderStage")
+            low_storage_fallback = (
+                (isinstance(max_storage_textures, (int, float)) and int(max_storage_textures) < 8)
+                or any(
+                    isinstance(r, dict)
+                    and isinstance(r.get("report"), dict)
+                    and (
+                        r["report"].get("capabilityFallback") is True
+                        or r["report"].get("storageTextures8SlotSupported") is False
+                    )
+                    for r in runs.values()
+                )
+            )
+
             if run_errors:
                 failure_reasons.extend(run_errors)
             else:
                 status = "passed"
-                fallback = "software_only" if adapter_kind == "software" else "none"
+                if adapter_kind == "software":
+                    fallback = "software_only_low_storage_textures" if low_storage_fallback else "software_only"
+                elif low_storage_fallback:
+                    fallback = "capability_unsupported_low_storage_textures"
+                else:
+                    fallback = "none"
                 metrics = [
                     build_metric(
                         metric="mode12_tiers_verified",

@@ -8,8 +8,10 @@ import {
     buildModeRuns,
     buildUnavailableSummary,
     classifyWebGPUAdapter,
+    detectFatalWebGPULog,
     formatDiagnosticsTail,
     resolveChromeExecutable,
+    safeRemoveDirSync,
     validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
 
@@ -211,4 +213,31 @@ test('buildFailureSummary preserves software adapter diagnostics on timeout or p
     assert.match(diag, /shader compile stalled/);
     assert.match(diag, /memory access out of bounds/);
     assert.match(diag, /shader module invalid/);
+});
+
+test('detectFatalWebGPULog matches fatal device/init errors and ignores benign logs', () => {
+    assert.ok(detectFatalWebGPULog('Failed to create device: Required limit (8) is greater than the supported limit (4).'));
+    assert.ok(detectFatalWebGPULog('[DawnDevice] Device lost (FailedCreation): limit exceeded'));
+    assert.ok(detectFatalWebGPULog('[DawnDevice] Failed to get device'));
+    assert.ok(detectFatalWebGPULog('Failed to initialize Mode 12 (WebGPU World GI Suite)'));
+    assert.ok(detectFatalWebGPULog('Failed to initialize Mode 11'));
+    assert.equal(detectFatalWebGPULog('[DawnDevice] capability unsupported on adapter SwiftShader -> activating fallback'), null);
+    assert.equal(detectFatalWebGPULog('=== Dawn WebGPU WASM ==='), null);
+});
+
+test('safeRemoveDirSync uses recursive force rmSync and swallows ENOTEMPTY cleanup errors', () => {
+    let capturedArgs = null;
+    safeRemoveDirSync('/tmp/primal-webgpu-chrome-123', (p, opts) => {
+        capturedArgs = {p, opts};
+        const err = new Error('ENOTEMPTY: directory not empty, rmdir /tmp/primal-webgpu-chrome-123/Default');
+        err.code = 'ENOTEMPTY';
+        throw err;
+    });
+    assert.equal(capturedArgs.p, '/tmp/primal-webgpu-chrome-123');
+    assert.deepEqual(capturedArgs.opts, {recursive: true, force: true});
+});
+
+test('buildAdapterProbeExpression queries maxStorageTexturesPerShaderStage', () => {
+    const expr = buildAdapterProbeExpression(15000);
+    assert.match(expr, /maxStorageTexturesPerShaderStage/);
 });

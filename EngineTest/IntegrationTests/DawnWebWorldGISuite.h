@@ -575,9 +575,12 @@ private:
              << "\"tier\":\"" << tier_.name << "\","
              << "\"limits\":{"
                << "\"maxStorageBuffersPerShaderStage\":" << tier_.maxStorageBuffersPerStage << ","
+               << "\"maxStorageTexturesPerShaderStage\":" << tier_.maxStorageTexturesPerStage << ","
                << "\"maxStorageBufferBindingSize\":" << tier_.maxStorageBufferBindingSize << ","
                << "\"maxTextureDimension2D\":" << tier_.maxTextureDimension2D
              << "},"
+             << "\"capabilityFallback\":" << (tier_.storageTextures8SlotFallback ? "true" : "false") << ","
+             << "\"storageTextures8SlotSupported\":" << (tier_.storageTextures8SlotSupported ? "true" : "false") << ","
              << "\"config\":{"
                << "\"shadowPageSide\":" << tier_.shadowPageSide << ","
                << "\"rectSamples\":" << (tier_.rectSampleSide * tier_.rectSampleSide) << ","

@@ -198,6 +198,7 @@ export function buildAdapterProbeExpression(timeoutMs = 15000) {
                     hasTimestampQuery: a.features ? a.features.has('timestamp-query') : false,
                     limits: {
                         maxStorageBuffersPerShaderStage: a.limits.maxStorageBuffersPerShaderStage,
+                        maxStorageTexturesPerShaderStage: a.limits.maxStorageTexturesPerShaderStage,
                         maxStorageBufferBindingSize: a.limits.maxStorageBufferBindingSize,
                         maxTextureDimension2D: a.limits.maxTextureDimension2D,
                         maxComputeWorkgroupStorageSize: a.limits.maxComputeWorkgroupStorageSize,
@@ -299,4 +300,23 @@ export function formatDiagnosticsTail({
         sections.push(`Recent Console Logs (last ${Math.min(consoleLogs.length, maxLines)} of ${consoleLogs.length}):\n  ${consoleLogs.slice(-maxLines).join('\n  ')}`);
     }
     return sections.length > 0 ? sections.join('\n') : '(no browser console/pageerror logs captured)';
+}
+
+const FATAL_WEBGPU_LOG_RE = /Failed to create device|Device creation failed|Device lost \(FailedCreation\)|\[DawnDevice\] Failed to get device|Failed to initialize Mode 12|Failed to initialize Mode 11/i;
+
+export function detectFatalWebGPULog(text) {
+    if (typeof text !== 'string' || !text) {
+        return null;
+    }
+    return FATAL_WEBGPU_LOG_RE.test(text) ? text : null;
+}
+
+export function safeRemoveDirSync(dirPath, rmSyncFn = fs.rmSync) {
+    if (!dirPath) return;
+    try {
+        rmSyncFn(dirPath, {recursive: true, force: true});
+    } catch {
+        // Ignore transient browser profile cleanup errors (e.g. ENOTEMPTY on Default/)
+        // so structured summary emission and exit code are never clobbered.
+    }
 }
