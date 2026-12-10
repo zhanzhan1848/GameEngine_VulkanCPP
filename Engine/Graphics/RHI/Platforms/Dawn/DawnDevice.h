@@ -20,6 +20,7 @@
 #include "DawnDescriptorSet.h"
 #include "DawnRenderPass.h"
 #include <atomic>
+#include <memory>
 #include <mutex>
 
 namespace primal::graphics::rhi {
@@ -39,6 +40,8 @@ public:
 
     const DawnLimitsNegotiationResult& GetLimitsNegotiation() const { return limitsNegotiation_; }
     bool Supports8StorageTexturesPerStage() const { return limitsNegotiation_.storageTextures8SlotSupported; }
+    bool IsSoftwareAdapter() const { return isSoftwareAdapter_; }
+    bool IsDeviceLost() const { return deviceLost_ && deviceLost_->load(std::memory_order_acquire); }
 
     // Internal resource accessors
     DawnBuffer* GetBuffer(ResourceHandle handle);
@@ -150,6 +153,8 @@ private:
     WGPUDevice wgpuDevice_{nullptr};
     WGPUQueue wgpuQueue_{nullptr};
     DawnLimitsNegotiationResult limitsNegotiation_{};
+    bool isSoftwareAdapter_{false};
+    std::shared_ptr<std::atomic<bool>> deviceLost_{std::make_shared<std::atomic<bool>>(false)};
 
     // Push constant emulation
     WGPUBuffer pushConstantBuffer_{nullptr};

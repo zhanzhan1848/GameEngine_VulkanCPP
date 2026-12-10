@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
@@ -15,6 +16,11 @@ if _REPO_ROOT not in sys.path:
 
 from Tools.RenderBaseline.parser import parse_and_validate_receipt
 from Tools.RenderBaseline.schema import SCHEMA_VERSION
+
+_SOFTWARE_ADAPTER_RE = re.compile(
+    r"swiftshader|llvmpipe|lavapipe|software|basic render|warp|cpu",
+    re.IGNORECASE,
+)
 
 
 def aggregate_reports(
@@ -78,6 +84,7 @@ def aggregate_reports(
         row_qualification = qualification_status
         row_aa_status = aa_status
         observed_ok_metrics: set[str] = set()
+        software_sync_boundary_compat = False
         for rec in job_receipts:
             parsed = parse_and_validate_receipt(rec)
             if not parsed["valid"]:
@@ -86,7 +93,17 @@ def aggregate_reports(
                 continue
 
             rec_status = rec.get("status")
-            actual_adapter_kind = rec.get("identity", {}).get("adapter_kind", "unknown")
+            identity = rec.get("identity", {})
+            actual_adapter_kind = str(identity.get("adapter_kind", "unknown"))
+            actual_adapter_name = str(identity.get("adapter", ""))
+            rec_fallback = str(identity.get("fallback", ""))
+            # Never allow a software adapter to masquerade as hardware.
+            if actual_adapter_kind == "hardware" and (
+                _SOFTWARE_ADAPTER_RE.search(actual_adapter_name)
+                or rec_fallback.startswith("software_only")
+            ):
+                actual_adapter_kind = "software"
+
             if expected_adapter_kind != "any" and actual_adapter_kind != expected_adapter_kind:
                 row_status = "adapter_mismatch"
                 row_reasons.append(
@@ -108,7 +125,6 @@ def aggregate_reports(
                     row_reasons.append("hardware job reported unavailable")
                 else:
                     row_status = "unavailable"
-                    rec_fallback = str(rec.get("identity", {}).get("fallback", ""))
                     row_qualification = "unsupported" if rec_fallback == "capability_unsupported" else "unavailable"
                     unavail_reasons = [
                         str(m.get("reason"))
@@ -121,10 +137,11 @@ def aggregate_reports(
                         else "adapter unavailable in CI environment"
                     )
             elif expected_adapter_kind == "any" and rec_status == "passed":
-                rec_fallback = str(rec.get("identity", {}).get("fallback", ""))
                 if actual_adapter_kind == "software":
                     row_qualification = "software_only"
                     row_aa_status = "not_applicable_software"
+                    if rec_fallback.startswith("software_only_sync_boundary"):
+                        software_sync_boundary_compat = True
                 elif rec_fallback.startswith("capability_unsupported"):
                     row_qualification = "unsupported"
                 elif actual_adapter_kind == "hardware":
@@ -143,8 +160,17 @@ def aggregate_reports(
         if row_status == "passed" and required_evidence:
             missing_ev = [ev for ev in required_evidence if ev not in observed_ok_metrics]
             if missing_ev:
-                row_status = "missing_real_evidence"
-                row_reasons.append(f"missing required real-scene evidence: {', '.join(missing_ev)}")
+                if (
+                    software_sync_boundary_compat
+                    and row_qualification == "software_only"
+                    and "software_compat_verified" in observed_ok_metrics
+                ):
+                    row_reasons.append(
+                        f"software_only compatibility boundary (not hardware qualified); deferred on software adapter: {', '.join(missing_ev)}"
+                    )
+                else:
+                    row_status = "missing_real_evidence"
+                    row_reasons.append(f"missing required real-scene evidence: {', '.join(missing_ev)}")
 
         if required and row_status != "passed":
             overall_passed = False

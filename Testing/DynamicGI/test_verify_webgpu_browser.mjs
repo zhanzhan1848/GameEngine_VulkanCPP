@@ -6,10 +6,13 @@ import {
     buildChromeArgs,
     buildFailureSummary,
     buildModeRuns,
+    buildSoftwareCompatSummary,
     buildUnavailableSummary,
     classifyWebGPUAdapter,
     detectFatalWebGPULog,
     formatDiagnosticsTail,
+    isSoftwareSyncBoundaryError,
+    planAdapterModeRuns,
     resolveChromeExecutable,
     safeRemoveDirSync,
     validateSessionAndReport,
@@ -218,11 +221,124 @@ test('buildFailureSummary preserves software adapter diagnostics on timeout or p
 test('detectFatalWebGPULog matches fatal device/init errors and ignores benign logs', () => {
     assert.ok(detectFatalWebGPULog('Failed to create device: Required limit (8) is greater than the supported limit (4).'));
     assert.ok(detectFatalWebGPULog('[DawnDevice] Device lost (FailedCreation): limit exceeded'));
+    assert.ok(detectFatalWebGPULog('[DawnDevice] Device lost (Unknown): A valid external Instance reference no longer exists.'));
+    assert.ok(detectFatalWebGPULog('A valid external Instance reference no longer exists.'));
+    assert.ok(detectFatalWebGPULog('Aborted(Unexpected failure in GPUShaderModule.getCompilationInfo().)'));
+    assert.ok(detectFatalWebGPULog('[DawnCommandBuffer] WaitForCompletion timed out'));
     assert.ok(detectFatalWebGPULog('[DawnDevice] Failed to get device'));
     assert.ok(detectFatalWebGPULog('Failed to initialize Mode 12 (WebGPU World GI Suite)'));
     assert.ok(detectFatalWebGPULog('Failed to initialize Mode 11'));
     assert.equal(detectFatalWebGPULog('[DawnDevice] capability unsupported on adapter SwiftShader -> activating fallback'), null);
     assert.equal(detectFatalWebGPULog('=== Dawn WebGPU WASM ==='), null);
+});
+
+test('planAdapterModeRuns preserves full hardware order and prioritizes light tiers on software', () => {
+    const hwClass = classifyWebGPUAdapter({
+        isFallbackAdapter: false,
+        info: {vendor: 'apple', description: 'Apple M4 Pro'},
+    });
+    const hwPlan = planAdapterModeRuns({
+        adapterClass: hwClass,
+        modes: [12, 11],
+        tiers: ['high', 'balanced', 'constrained'],
+    });
+    assert.equal(hwPlan.allowSoftwareCompatBoundary, false);
+    assert.equal(hwPlan.runs.length, 6);
+    assert.deepEqual(
+        hwPlan.runs.map(r => `${r.mode}_${r.tier}`),
+        ['12_high', '12_balanced', '12_constrained', '11_high', '11_balanced', '11_constrained'],
+    );
+    assert.deepEqual(
+        hwPlan.runs.slice(0, 3).map(r => r.expectedSpp),
+        [256, 128, 64],
+    );
+
+    const swClass = classifyWebGPUAdapter({
+        isFallbackAdapter: true,
+        info: {vendor: 'google', description: 'Google SwiftShader'},
+    });
+    const swPlan = planAdapterModeRuns({
+        adapterClass: swClass,
+        modes: [12, 11],
+        tiers: ['high', 'balanced', 'constrained'],
+    });
+    assert.equal(swPlan.allowSoftwareCompatBoundary, true);
+    assert.equal(swPlan.runs.length, 6);
+    assert.deepEqual(
+        swPlan.runs.map(r => `${r.mode}_${r.tier}`),
+        ['12_constrained', '12_balanced', '12_high', '11_constrained', '11_balanced', '11_high'],
+    );
+});
+
+test('isSoftwareSyncBoundaryError matches timeout/device-lost/abort and rejects validation errors', () => {
+    assert.equal(isSoftwareSyncBoundaryError('Fatal WebGPU init error: [DawnCommandBuffer] WaitForCompletion timed out'), true);
+    assert.equal(isSoftwareSyncBoundaryError('Fatal WebGPU init error: [DawnDevice] Device lost (Unknown): A valid external Instance reference no longer exists.'), true);
+    assert.equal(isSoftwareSyncBoundaryError('Fatal WebGPU init error: Aborted(Unexpected failure in GPUShaderModule.getCompilationInfo().)'), true);
+    assert.equal(isSoftwareSyncBoundaryError('Timed out waiting for WebGPU report (mode=12, tier=high)'), true);
+    assert.equal(isSoftwareSyncBoundaryError('WebGPU validation errors: invalid bind group'), false);
+    assert.equal(isSoftwareSyncBoundaryError('Expected spp=256 for mode 12 tier=high, got 64'), false);
+});
+
+test('buildSoftwareCompatSummary records software_only compatibility boundary and verified runs', () => {
+    const swAdapter = {
+        isFallbackAdapter: true,
+        info: {vendor: 'google', description: 'Google SwiftShader'},
+        limits: {maxStorageTexturesPerShaderStage: 4},
+    };
+    const runs = {
+        mode12_constrained: {
+            mode: 12,
+            scene: 'world_gi',
+            tier: 'constrained',
+            expectedSpp: 64,
+            actualSpp: 64,
+            sessionState: {visibilityState: 'visible', canvasWidth: 1280, canvasHeight: 720},
+            timings: {rafMs: 32.0, cpuMs: 18.0, gpuMs: null},
+            report: {passed: true, config: {bounceSamples: 64}, capabilityFallback: true, storageTextures8SlotSupported: false},
+            validationErrors: [],
+            validationPassed: true,
+        },
+        mode12_high: {
+            mode: 12,
+            scene: 'world_gi',
+            tier: 'high',
+            expectedSpp: 256,
+            actualSpp: null,
+            validationErrors: [],
+            validationPassed: false,
+            softwareBoundaryExceeded: true,
+            failureReason: 'Fatal WebGPU init error: [DawnCommandBuffer] WaitForCompletion timed out',
+        },
+    };
+    const boundaryRuns = [
+        {
+            runKey: 'mode12_high',
+            mode: 12,
+            tier: 'high',
+            expectedSpp: 256,
+            reason: 'Fatal WebGPU init error: [DawnCommandBuffer] WaitForCompletion timed out',
+        },
+    ];
+    const summary = buildSoftwareCompatSummary({
+        platform: 'linux',
+        userAgent: 'HeadlessChrome/130.0',
+        adapterInfo: swAdapter,
+        runs,
+        softwareBoundaryRuns: boundaryRuns,
+        deviceInitialized: true,
+        consoleLogs: ['[DawnDevice] capability unsupported on adapter google swiftshader'],
+        pageErrors: [],
+        validationErrors: [],
+    });
+    assert.equal(summary.passed, true);
+    assert.equal(summary.status, 'software_compat');
+    assert.equal(summary.adapterKind, 'software');
+    assert.equal(summary.qualificationStatus, 'software_only');
+    assert.equal(summary.mode12TiersVerified, 1);
+    assert.equal(summary.deviceInitialized, true);
+    assert.equal(summary.softwareCompatibilityBoundary.exceeded, true);
+    assert.equal(summary.softwareCompatibilityBoundary.runs.length, 1);
+    assert.equal(summary.softwareCompatibilityBoundary.runs[0].runKey, 'mode12_high');
 });
 
 test('safeRemoveDirSync uses recursive force rmSync and swallows ENOTEMPTY cleanup errors', () => {

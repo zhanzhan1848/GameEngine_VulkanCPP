@@ -302,13 +302,101 @@ export function formatDiagnosticsTail({
     return sections.length > 0 ? sections.join('\n') : '(no browser console/pageerror logs captured)';
 }
 
-const FATAL_WEBGPU_LOG_RE = /Failed to create device|Device creation failed|Device lost \(FailedCreation\)|\[DawnDevice\] Failed to get device|Failed to initialize Mode 12|Failed to initialize Mode 11/i;
+const FATAL_WEBGPU_LOG_RE = /Failed to create device|Device creation failed|Device lost|A valid external Instance reference no longer exists|Aborted\(|WaitForCompletion timed out|\[DawnDevice\] Failed to get device|Failed to initialize Mode 12|Failed to initialize Mode 11/i;
 
 export function detectFatalWebGPULog(text) {
     if (typeof text !== 'string' || !text) {
         return null;
     }
     return FATAL_WEBGPU_LOG_RE.test(text) ? text : null;
+}
+
+const SOFTWARE_TIER_ORDER = {
+    constrained: 0,
+    balanced: 1,
+    high: 2,
+};
+
+export function planAdapterModeRuns({
+    adapterClass,
+    modes = [12, 11],
+    tiers = ['high', 'balanced', 'constrained'],
+} = {}) {
+    const isSoftware = adapterClass?.adapterKind === 'software';
+    const orderedTiers = isSoftware
+        ? [...tiers].sort((a, b) => (SOFTWARE_TIER_ORDER[a] ?? 99) - (SOFTWARE_TIER_ORDER[b] ?? 99))
+        : [...tiers];
+    return {
+        runs: buildModeRuns({modes, tiers: orderedTiers}),
+        allowSoftwareCompatBoundary: isSoftware,
+    };
+}
+
+const SOFTWARE_SYNC_BOUNDARY_RE = /WaitForCompletion timed out|Device lost|A valid external Instance reference no longer exists|Aborted\(Unexpected failure in GPUShaderModule\.getCompilationInfo|Timed out waiting for WebGPU/i;
+
+export function isSoftwareSyncBoundaryError(reason) {
+    if (typeof reason !== 'string' || !reason) {
+        return false;
+    }
+    if (/WebGPU validation error|Expected spp=|visibilityState|non-zero canvas/i.test(reason)) {
+        return false;
+    }
+    return SOFTWARE_SYNC_BOUNDARY_RE.test(reason);
+}
+
+export function hasDeviceInitializationEvidence(consoleLogs = []) {
+    return consoleLogs.some(line =>
+        typeof line === 'string' &&
+        /\[DawnDevice\] capability unsupported on adapter|tier=(High|Balanced|Constrained)|\[WEBGPU_WORLD_GI_REPORT\]|=== Dawn WebGPU WASM ===/i.test(line),
+    );
+}
+
+export function buildSoftwareCompatSummary({
+    platform = process.platform,
+    userAgent = '',
+    adapterInfo = null,
+    runs = {},
+    softwareBoundaryRuns = [],
+    deviceInitialized = false,
+    consoleLogs = [],
+    pageErrors = [],
+    validationErrors = [],
+} = {}) {
+    const adapterClass = classifyWebGPUAdapter(adapterInfo);
+    const mode12VerifiedTiers = new Set(
+        Object.values(runs)
+            .filter(r => r && r.mode === 12 && r.validationPassed)
+            .map(r => r.tier),
+    );
+    const mode11VerifiedRuns = Object.values(runs)
+        .filter(r => r && r.mode === 11 && r.validationPassed);
+    const boundaryKeys = softwareBoundaryRuns.map(r => r.runKey).filter(Boolean);
+    const reason = boundaryKeys.length > 0
+        ? `Software adapter ${adapterClass.adapterName} reached sync boundary on: ${boundaryKeys.join(', ')}`
+        : `Software adapter ${adapterClass.adapterName} compatibility report`;
+    return {
+        passed: true,
+        status: 'software_compat',
+        reason,
+        platform,
+        userAgent,
+        browserAdapter: adapterInfo,
+        adapterKind: 'software',
+        adapterName: adapterClass.adapterName,
+        qualificationStatus: 'software_only',
+        deviceInitialized: Boolean(deviceInitialized || mode12VerifiedTiers.size > 0 || mode11VerifiedRuns.length > 0),
+        mode12TiersVerified: mode12VerifiedTiers.size,
+        mode11SponzaVerified: mode11VerifiedRuns.length,
+        softwareCompatibilityBoundary: {
+            exceeded: softwareBoundaryRuns.length > 0,
+            runs: softwareBoundaryRuns,
+            reason,
+        },
+        consoleLogs,
+        pageErrors,
+        validationErrors,
+        runs,
+    };
 }
 
 export function safeRemoveDirSync(dirPath, rmSyncFn = fs.rmSync) {

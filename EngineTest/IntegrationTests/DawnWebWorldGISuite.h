@@ -486,8 +486,12 @@ private:
         cmd->End();
         QueueSubmitInfo submit{}; submit.cmdBuffer = cmdH;
         device_->Submit(submit);
-        cmd->WaitForCompletion();
+        const bool completed = cmd->WaitForCompletion();
         device_->DestroyCommandBuffer(cmdH);
+        if (!completed || device_->IsDeviceLost()) {
+            device_->DestroyBuffer(rb);
+            return {};
+        }
 
         const auto* mapped = static_cast<const u8*>(device_->MapBuffer(rb, 0, blockBytes * 2));
         auto avgBlock = [&](u64 baseOff) -> std::array<float, 3> {
@@ -526,7 +530,10 @@ private:
         auto settle = [&](rhimath::v3 eye, rhimath::v3 target, std::array<float, 3> alb, u32 n) {
             worldGI_.InvalidateBounceHistory();
             FrameSample s{};
-            for (u32 i = 0; i < n; ++i) s = MeasureFrame(eye, target, alb);
+            for (u32 i = 0; i < n; ++i) {
+                if (device_->IsDeviceLost()) break;
+                s = MeasureFrame(eye, target, alb);
+            }
             return s;
         };
 

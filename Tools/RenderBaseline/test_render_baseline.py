@@ -558,6 +558,149 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
         self.assertEqual(row["aggregate_status"], "unavailable")
         self.assertEqual(row["qualification_status"], "unsupported")
 
+    def test_webgpu_software_compat_boundary_emits_software_only_and_never_hardware_qualified(self):
+        summary = {
+            "passed": True,
+            "status": "software_compat",
+            "reason": "Software adapter Google SwiftShader reached sync boundary on: mode12_high",
+            "platform": "linux",
+            "userAgent": "HeadlessChrome/130.0",
+            "browserAdapter": {
+                "info": {"vendor": "google", "description": "Google SwiftShader"},
+                "isFallbackAdapter": True,
+                "hasTimestampQuery": False,
+                "limits": {"maxStorageTexturesPerShaderStage": 4},
+            },
+            "adapterKind": "software",
+            "adapterName": "Google SwiftShader",
+            "qualificationStatus": "software_only",
+            "deviceInitialized": True,
+            "mode12TiersVerified": 1,
+            "mode11SponzaVerified": 0,
+            "softwareCompatibilityBoundary": {
+                "exceeded": True,
+                "runs": [
+                    {
+                        "runKey": "mode12_high",
+                        "mode": 12,
+                        "tier": "high",
+                        "expectedSpp": 256,
+                        "reason": "Fatal WebGPU init error: [DawnCommandBuffer] WaitForCompletion timed out",
+                    }
+                ],
+                "reason": "Software adapter Google SwiftShader reached sync boundary on: mode12_high",
+            },
+            "runs": {
+                "mode12_constrained": {
+                    "mode": 12,
+                    "scene": "world_gi",
+                    "tier": "constrained",
+                    "expectedSpp": 64,
+                    "actualSpp": 64,
+                    "sessionState": {"visibilityState": "visible", "canvasWidth": 1280, "canvasHeight": 720},
+                    "timings": {"rafMs": 45.0, "cpuMs": 22.0, "gpuMs": None},
+                    "report": {
+                        "passed": True,
+                        "config": {"bounceSamples": 64},
+                        "capabilityFallback": True,
+                        "storageTextures8SlotSupported": False,
+                    },
+                    "validationErrors": [],
+                    "validationPassed": True,
+                },
+                "mode12_high": {
+                    "mode": 12,
+                    "scene": "world_gi",
+                    "tier": "high",
+                    "expectedSpp": 256,
+                    "actualSpp": None,
+                    "validationErrors": [],
+                    "validationPassed": False,
+                    "softwareBoundaryExceeded": True,
+                    "failureReason": "Fatal WebGPU init error: [DawnCommandBuffer] WaitForCompletion timed out",
+                },
+            },
+            "validationErrors": [],
+        }
+        rec = build_webgpu_browser_receipt(
+            summary=summary,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-sw-compat",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec["status"], "passed")
+        self.assertEqual(rec["identity"]["adapter_kind"], "software")
+        self.assertEqual(rec["identity"]["fallback"], "software_only_sync_boundary_low_storage_textures")
+        self.assertTrue(parse_and_validate_receipt(rec)["valid"])
+        metrics_by_name = {m["metric"]: m for m in rec["metrics"]}
+        self.assertEqual(metrics_by_name["software_compat_verified"]["status"], "ok")
+        self.assertEqual(metrics_by_name["mode12_tiers_verified"]["status"], "ok")
+        self.assertEqual(metrics_by_name["mode12_tiers_verified"]["value"], 1.0)
+        self.assertEqual(metrics_by_name["mode11_sponza_verified"]["status"], "unsupported")
+
+        matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+        agg = aggregate_reports(matrix, self._base_receipts(rec))
+        self.assertTrue(agg["overall_passed"])
+        row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
+        self.assertEqual(row["aggregate_status"], "passed")
+        self.assertEqual(row["qualification_status"], "software_only")
+        self.assertEqual(row["aa_status"], "not_applicable_software")
+        self.assertNotEqual(row["qualification_status"], "qualified")
+
+    def test_webgpu_hardware_cannot_use_software_compat_or_spoof_software_adapter(self):
+        # 1) Hardware adapter reporting software_compat MUST fail (never silently downgrade hardware)
+        hw_compat_summary = {
+            "passed": True,
+            "status": "software_compat",
+            "platform": "darwin",
+            "userAgent": "Chrome/130.0",
+            "browserAdapter": {
+                "info": {"vendor": "apple", "description": "Apple M4 Pro"},
+                "isFallbackAdapter": False,
+                "hasTimestampQuery": True,
+                "limits": {"maxStorageTexturesPerShaderStage": 8},
+            },
+            "adapterKind": "hardware",
+            "adapterName": "Apple M4 Pro",
+            "qualificationStatus": "hardware",
+            "deviceInitialized": True,
+            "runs": {},
+            "validationErrors": [],
+        }
+        rec_hw_compat = build_webgpu_browser_receipt(
+            summary=hw_compat_summary,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-hw-compat-illegal",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec_hw_compat["status"], "failed")
+
+        # 2) Software adapter spoofing adapterKind='hardware' MUST be reclassified as software_only
+        spoofed_summary = _make_browser_summary(
+            status="passed",
+            adapter_kind="hardware",
+            adapter_name="Google SwiftShader",
+            qualification_status="hardware",
+        )
+        spoofed_summary["browserAdapter"]["isFallbackAdapter"] = True
+        rec_spoofed = build_webgpu_browser_receipt(
+            summary=spoofed_summary,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-sw-spoof",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec_spoofed["identity"]["adapter_kind"], "software")
+        self.assertTrue(rec_spoofed["identity"]["fallback"].startswith("software_only"))
+
+        matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+        agg = aggregate_reports(matrix, self._base_receipts(rec_spoofed))
+        row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
+        self.assertEqual(row["qualification_status"], "software_only")
+        self.assertNotEqual(row["qualification_status"], "qualified")
+
 
 class TestRunP0Local(unittest.TestCase):
     def test_run_p0_local_vertical_slice_passes_with_manifest_baseline_count(self):

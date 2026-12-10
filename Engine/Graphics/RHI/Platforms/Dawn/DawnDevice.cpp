@@ -124,6 +124,12 @@ bool DawnDevice::initializeImpl() {
     wgpuAdapter_ = adapterData.adapter;
 
     // 3. Request Device (async with polling)
+    isSoftwareAdapter_ = false;
+    if (!deviceLost_) {
+        deviceLost_ = std::make_shared<std::atomic<bool>>(false);
+    } else {
+        deviceLost_->store(false, std::memory_order_release);
+    }
     std::string adapterDisplayName = "unknown";
     {
         WGPUAdapterInfo info{};
@@ -143,6 +149,9 @@ bool DawnDevice::initializeImpl() {
             appendView(info.architecture);
             appendView(info.description);
             if (!name.empty()) adapterDisplayName = name;
+            isSoftwareAdapter_ =
+                (info.adapterType == WGPUAdapterType_CPU) ||
+                IsDawnSoftwareAdapterName(adapterDisplayName);
             wgpuAdapterInfoFreeMembers(info);
         }
     }
@@ -208,8 +217,14 @@ bool DawnDevice::initializeImpl() {
         .mode = WGPUCallbackMode_AllowSpontaneous,
         .callback = [](WGPUDevice const* device, WGPUDeviceLostReason reason, WGPUStringView message, void* userdata1, void* userdata2) {
             (void)device;
-            (void)userdata1;
             (void)userdata2;
+            if (userdata1) {
+                std::unique_ptr<std::shared_ptr<std::atomic<bool>>> owner(
+                    static_cast<std::shared_ptr<std::atomic<bool>>*>(userdata1));
+                if (*owner) {
+                    (*owner)->store(true, std::memory_order_release);
+                }
+            }
             const char* reasonStr = "Unknown";
             switch (reason) {
                 case WGPUDeviceLostReason_Unknown:            reasonStr = "Unknown"; break;
@@ -224,7 +239,7 @@ bool DawnDevice::initializeImpl() {
             primal::diag::Emit(primal::diag::kLevelError, "RHI", msg.c_str());
             PRIMAL_LOG_STREAM(Info, "RHI") << msg << std::endl;
         },
-        .userdata1 = nullptr,
+        .userdata1 = new std::shared_ptr<std::atomic<bool>>(deviceLost_),
         .userdata2 = nullptr,
     };
     deviceDesc.uncapturedErrorCallbackInfo = WGPUUncapturedErrorCallbackInfo{

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <sstream>
 #include <string>
@@ -125,6 +127,81 @@ inline DawnLimitsNegotiationResult NegotiateDawnDeviceLimits(
     }
 
     return result;
+}
+
+inline bool IsDawnSoftwareAdapterName(const std::string& adapterName) {
+    if (adapterName.empty()) {
+        return false;
+    }
+    std::string lower;
+    lower.reserve(adapterName.size());
+    for (unsigned char ch : adapterName) {
+        lower.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    static constexpr const char* kSoftwareTokens[] = {
+        "swiftshader",
+        "llvmpipe",
+        "lavapipe",
+        "software",
+        "basic render",
+        "warp",
+        "cpu",
+    };
+    for (const char* token : kSoftwareTokens) {
+        if (lower.find(token) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct DawnQueueWaitPolicy {
+    uint32_t timeoutMs = 5000u;
+    uint32_t initialSleepMs = 1u;
+    uint32_t maxSleepMs = 1u;
+
+    uint32_t SleepMsForElapsed(uint32_t elapsedMs) const {
+        if (maxSleepMs <= initialSleepMs) {
+            return initialSleepMs;
+        }
+        if (elapsedMs < 50u) {
+            return initialSleepMs;
+        }
+        if (elapsedMs < 500u) {
+            return std::min(maxSleepMs, std::max(initialSleepMs, 4u));
+        }
+        if (elapsedMs < 2000u) {
+            return std::min(maxSleepMs, std::max(initialSleepMs, 8u));
+        }
+        return maxSleepMs;
+    }
+};
+
+// Select queue completion wait timeout & polling cadence.
+// - Native hardware keeps the existing 5s timeout and 1ms sleep unchanged.
+// - Emscripten hardware keeps 5s timeout but avoids tight emscripten_sleep(0)
+//   starving the browser event loop / GPU IPC.
+// - Software adapters (SwiftShader/llvmpipe) get an extended 30s timeout and
+//   gentle sleep backoff so CPU-emulated compute dispatches do not falsely
+//   time out or starve the Chromium GPU process watchdog.
+inline DawnQueueWaitPolicy SelectDawnQueueWaitPolicy(bool isEmscripten, bool isSoftwareAdapter) {
+    DawnQueueWaitPolicy policy{};
+    if (!isEmscripten) {
+        policy.timeoutMs = isSoftwareAdapter ? 30000u : 5000u;
+        policy.initialSleepMs = 1u;
+        policy.maxSleepMs = isSoftwareAdapter ? 4u : 1u;
+        return policy;
+    }
+    if (isSoftwareAdapter) {
+        policy.timeoutMs = 30000u;
+        policy.initialSleepMs = 2u;
+        policy.maxSleepMs = 16u;
+        return policy;
+    }
+    policy.timeoutMs = 5000u;
+    policy.initialSleepMs = 1u;
+    policy.maxSleepMs = 4u;
+    return policy;
 }
 
 } // namespace primal::graphics::rhi

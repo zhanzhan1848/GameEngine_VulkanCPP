@@ -75,10 +75,49 @@ static void TestMultipleLimitsClampedNeverExceedAdapter() {
     assert(res.lowStorageTextureFallbackActive == true);
 }
 
+static void TestSoftwareAdapterNameDetection() {
+    assert(IsDawnSoftwareAdapterName("google swiftshader") == true);
+    assert(IsDawnSoftwareAdapterName("Google SwiftShader") == true);
+    assert(IsDawnSoftwareAdapterName("Mesa llvmpipe (LLVM 17.0.6)") == true);
+    assert(IsDawnSoftwareAdapterName("Lavapipe CPU") == true);
+    assert(IsDawnSoftwareAdapterName("Microsoft Basic Render Driver") == true);
+    assert(IsDawnSoftwareAdapterName("Apple M4 Pro") == false);
+    assert(IsDawnSoftwareAdapterName("NVIDIA GeForce RTX 4090") == false);
+    assert(IsDawnSoftwareAdapterName("") == false);
+}
+
+static void TestQueueWaitPolicyPreservesHardwareAndProtectsEmscriptenSoftware() {
+    // Native hardware path must remain unchanged (5s timeout, 1ms poll)
+    const auto nativeHw = SelectDawnQueueWaitPolicy(/*isEmscripten=*/false, /*isSoftwareAdapter=*/false);
+    assert(nativeHw.timeoutMs == 5000u);
+    assert(nativeHw.initialSleepMs == 1u);
+    assert(nativeHw.maxSleepMs == 1u);
+    assert(nativeHw.SleepMsForElapsed(0u) == 1u);
+    assert(nativeHw.SleepMsForElapsed(2000u) == 1u);
+
+    // Emscripten hardware path keeps 5s timeout but avoids tight emscripten_sleep(0)
+    const auto wasmHw = SelectDawnQueueWaitPolicy(/*isEmscripten=*/true, /*isSoftwareAdapter=*/false);
+    assert(wasmHw.timeoutMs == 5000u);
+    assert(wasmHw.initialSleepMs >= 1u);
+    assert(wasmHw.SleepMsForElapsed(0u) >= 1u);
+    assert(wasmHw.SleepMsForElapsed(1000u) <= wasmHw.maxSleepMs);
+
+    // Emscripten software (SwiftShader) gets extended timeout and gentle backoff
+    const auto wasmSw = SelectDawnQueueWaitPolicy(/*isEmscripten=*/true, /*isSoftwareAdapter=*/true);
+    assert(wasmSw.timeoutMs >= 30000u);
+    assert(wasmSw.initialSleepMs >= 2u);
+    assert(wasmSw.maxSleepMs >= 10u);
+    assert(wasmSw.SleepMsForElapsed(0u) == wasmSw.initialSleepMs);
+    assert(wasmSw.SleepMsForElapsed(1000u) >= wasmSw.initialSleepMs);
+    assert(wasmSw.SleepMsForElapsed(5000u) == wasmSw.maxSleepMs);
+}
+
 int main() {
     TestSwiftShader4SlotClampsAndFlagsUnsupported();
     TestHardware8SlotPreservedWithoutDowngrade();
     TestMultipleLimitsClampedNeverExceedAdapter();
-    std::cout << "[PASS] TestDawnDeviceLimits (3/3)" << std::endl;
+    TestSoftwareAdapterNameDetection();
+    TestQueueWaitPolicyPreservesHardwareAndProtectsEmscriptenSoftware();
+    std::cout << "[PASS] TestDawnDeviceLimits (5/5)" << std::endl;
     return 0;
 }
