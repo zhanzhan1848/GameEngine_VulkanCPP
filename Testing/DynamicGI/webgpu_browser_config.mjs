@@ -1,4 +1,9 @@
 import fs from 'node:fs';
+import {createReadStream} from 'node:fs';
+import {readFile, stat} from 'node:fs/promises';
+import http from 'node:http';
+import {extname, resolve, sep} from 'node:path';
+import {Readable} from 'node:stream';
 
 export const EXPECTED_MODE12_SPP = {
     high: 256,
@@ -407,4 +412,344 @@ export function safeRemoveDirSync(dirPath, rmSyncFn = fs.rmSync) {
         // Ignore transient browser profile cleanup errors (e.g. ENOTEMPTY on Default/)
         // so structured summary emission and exit code are never clobbered.
     }
+}
+
+export const DEFAULT_ALLOWED_ASSET_HOSTS = ['.r2.dev'];
+
+export const WEB_BROWSER_CORS_HEADERS = Object.freeze({
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Range, Content-Type',
+    'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
+});
+
+const ASSET_MIME_TYPES = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.mjs': 'application/javascript; charset=utf-8',
+    '.wasm': 'application/wasm',
+    '.json': 'application/json; charset=utf-8',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.svg': 'image/svg+xml',
+    '.css': 'text/css; charset=utf-8',
+    '.hdr': 'application/octet-stream',
+    '.model': 'application/octet-stream',
+    '.cache': 'application/octet-stream',
+    '.gz': 'application/gzip',
+};
+
+export function isAllowedRemoteAssetUrl(rawUrl, {
+    allowedHosts = DEFAULT_ALLOWED_ASSET_HOSTS,
+    allowHttpLoopback = false,
+} = {}) {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+        return false;
+    }
+    let parsed;
+    try {
+        parsed = new URL(rawUrl);
+    } catch {
+        return false;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (parsed.protocol === 'http:') {
+        return Boolean(allowHttpLoopback && (hostname === '127.0.0.1' || hostname === 'localhost'));
+    }
+    if (parsed.protocol !== 'https:') {
+        return false;
+    }
+    return allowedHosts.some(pattern => {
+        const p = String(pattern || '').toLowerCase().trim();
+        if (!p) return false;
+        if (p.startsWith('.')) {
+            return hostname === p.slice(1) || hostname.endsWith(p);
+        }
+        return hostname === p;
+    });
+}
+
+function resolveSafePathWithinRoot(rootDir, relPath) {
+    const rootAbs = resolve(rootDir);
+    const cleaned = String(relPath || '').replace(/^\/+/, '');
+    if (!cleaned || cleaned.includes('\0')) {
+        return null;
+    }
+    const candidate = resolve(rootAbs, cleaned);
+    if (candidate !== rootAbs && !candidate.startsWith(rootAbs + sep)) {
+        return null;
+    }
+    return candidate;
+}
+
+function resolveLocalAssetPath(fsPath, localAssetRoots = [], expectedSize = null) {
+    if (typeof fsPath !== 'string' || !fsPath) {
+        return null;
+    }
+    for (const root of localAssetRoots) {
+        if (!root) continue;
+        const candidate = resolveSafePathWithinRoot(root, fsPath);
+        if (!candidate) continue;
+        try {
+            const st = fs.statSync(candidate);
+            if (st.isFile() && (expectedSize === null || expectedSize === undefined || st.size === expectedSize)) {
+                return candidate;
+            }
+        } catch {
+            // File not present under this root.
+        }
+    }
+    return null;
+}
+
+export function rewriteDawnAssetsManifest(sourceText, {
+    localAssetRoots = [],
+    allowedHosts = DEFAULT_ALLOWED_ASSET_HOSTS,
+    allowHttpLoopback = false,
+    proxyPath = '/__asset_proxy',
+    localPathPrefix = '/__local_asset',
+} = {}) {
+    if (typeof sourceText !== 'string' || !sourceText) {
+        return sourceText;
+    }
+    const urlOpts = {allowedHosts, allowHttpLoopback};
+    const toProxyUrl = (remoteUrl) => `${proxyPath}?url=${encodeURIComponent(remoteUrl)}`;
+
+    const rewriteItem = (item) => {
+        if (!item || typeof item !== 'object') {
+            return item;
+        }
+        const next = {...item};
+        if (typeof next.fsPath === 'string') {
+            const localFile = resolveLocalAssetPath(next.fsPath, localAssetRoots, next.size);
+            if (localFile) {
+                const normalizedFsPath = next.fsPath.startsWith('/') ? next.fsPath : `/${next.fsPath}`;
+                next.url = `${localPathPrefix}${normalizedFsPath}`;
+                delete next.gzip;
+                return next;
+            }
+        }
+        if (typeof next.url === 'string' && isAllowedRemoteAssetUrl(next.url, urlOpts)) {
+            next.url = toProxyUrl(next.url);
+        }
+        if (next.gzip && typeof next.gzip === 'object') {
+            next.gzip = {...next.gzip};
+            if (typeof next.gzip.url === 'string' && isAllowedRemoteAssetUrl(next.gzip.url, urlOpts)) {
+                next.gzip.url = toProxyUrl(next.gzip.url);
+            }
+        }
+        return next;
+    };
+
+    return sourceText.replace(
+        /(window\.(?:DAWN_ASSETS|DAWN_GI_INPUTS)\s*=\s*)(\[[\s\S]*?\])(\s*;)/g,
+        (fullMatch, prefix, jsonArray, suffix) => {
+            try {
+                const parsed = JSON.parse(jsonArray);
+                if (!Array.isArray(parsed)) {
+                    return fullMatch;
+                }
+                const rewritten = parsed.map(rewriteItem);
+                return `${prefix}${JSON.stringify(rewritten, null, 2)}${suffix}`;
+            } catch {
+                return fullMatch;
+            }
+        },
+    );
+}
+
+async function serveFileWithRange(req, res, filePath) {
+    const st = await stat(filePath);
+    if (!st.isFile()) {
+        res.writeHead(404, WEB_BROWSER_CORS_HEADERS);
+        res.end('Not found');
+        return;
+    }
+    const contentType = ASSET_MIME_TYPES[extname(filePath).toLowerCase()] || 'application/octet-stream';
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+        const match = /^bytes=(\d+)-(\d*)$/.exec(String(rangeHeader).trim());
+        if (match) {
+            const start = Number(match[1]);
+            const end = match[2] ? Math.min(Number(match[2]), st.size - 1) : st.size - 1;
+            if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < st.size) {
+                const chunkSize = end - start + 1;
+                res.writeHead(206, {
+                    ...WEB_BROWSER_CORS_HEADERS,
+                    'Content-Type': contentType,
+                    'Content-Length': String(chunkSize),
+                    'Content-Range': `bytes ${start}-${end}/${st.size}`,
+                    'Accept-Ranges': 'bytes',
+                });
+                if (req.method === 'HEAD') {
+                    res.end();
+                    return;
+                }
+                createReadStream(filePath, {start, end}).pipe(res);
+                return;
+            }
+            res.writeHead(416, {
+                ...WEB_BROWSER_CORS_HEADERS,
+                'Content-Range': `bytes */${st.size}`,
+            });
+            res.end();
+            return;
+        }
+    }
+    res.writeHead(200, {
+        ...WEB_BROWSER_CORS_HEADERS,
+        'Content-Type': contentType,
+        'Content-Length': String(st.size),
+        'Accept-Ranges': 'bytes',
+    });
+    if (req.method === 'HEAD') {
+        res.end();
+        return;
+    }
+    createReadStream(filePath).pipe(res);
+}
+
+export function createWebGPUBrowserServer({
+    deployDir,
+    localAssetRoots = [deployDir],
+    allowedHosts = DEFAULT_ALLOWED_ASSET_HOSTS,
+    allowHttpLoopback = false,
+    fetchImpl = globalThis.fetch,
+} = {}) {
+    const resolvedDeployDir = resolve(deployDir);
+    const resolvedRoots = localAssetRoots.filter(Boolean).map(r => resolve(r));
+    const urlOpts = {allowedHosts, allowHttpLoopback};
+
+    return http.createServer(async (req, res) => {
+        try {
+            if (req.method === 'OPTIONS') {
+                res.writeHead(204, WEB_BROWSER_CORS_HEADERS);
+                res.end();
+                return;
+            }
+
+            const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+            const cleanPath = decodeURIComponent(reqUrl.pathname);
+
+            if (cleanPath === '/__probe.html') {
+                res.writeHead(200, {
+                    ...WEB_BROWSER_CORS_HEADERS,
+                    'Content-Type': 'text/html; charset=utf-8',
+                });
+                res.end('<!doctype html><html><head><meta charset="utf-8"><title>WebGPU Probe</title></head><body></body></html>');
+                return;
+            }
+
+            if (cleanPath === '/__asset_proxy') {
+                const targetUrl = reqUrl.searchParams.get('url');
+                if (!targetUrl) {
+                    res.writeHead(400, WEB_BROWSER_CORS_HEADERS);
+                    res.end('Missing url parameter');
+                    return;
+                }
+                if (!isAllowedRemoteAssetUrl(targetUrl, urlOpts)) {
+                    res.writeHead(403, WEB_BROWSER_CORS_HEADERS);
+                    res.end('Forbidden asset origin');
+                    return;
+                }
+                const upstreamHeaders = {
+                    'Accept-Encoding': 'identity',
+                };
+                if (req.headers.range) {
+                    upstreamHeaders.Range = String(req.headers.range);
+                }
+                try {
+                    const upstreamRes = await fetchImpl(targetUrl, {
+                        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+                        headers: upstreamHeaders,
+                    });
+                    const responseHeaders = {...WEB_BROWSER_CORS_HEADERS};
+                    for (const headerName of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'cache-control']) {
+                        const value = upstreamRes.headers.get(headerName);
+                        if (value !== null) {
+                            responseHeaders[headerName] = value;
+                        }
+                    }
+                    res.writeHead(upstreamRes.status, responseHeaders);
+                    if (req.method === 'HEAD' || !upstreamRes.body) {
+                        res.end();
+                        return;
+                    }
+                    const nodeStream = Readable.fromWeb(upstreamRes.body);
+                    res.on('close', () => nodeStream.destroy());
+                    nodeStream.on('error', () => {
+                        if (!res.writableEnded) res.end();
+                    });
+                    nodeStream.pipe(res);
+                } catch (err) {
+                    const msg = err && err.message ? err.message : String(err);
+                    res.writeHead(502, {
+                        ...WEB_BROWSER_CORS_HEADERS,
+                        'Content-Type': 'text/plain; charset=utf-8',
+                    });
+                    res.end(`Asset proxy error: ${msg}`);
+                }
+                return;
+            }
+
+            if (cleanPath.startsWith('/__local_asset/')) {
+                const assetFsPath = cleanPath.slice('/__local_asset'.length);
+                const localFile = resolveLocalAssetPath(assetFsPath, resolvedRoots);
+                if (!localFile) {
+                    res.writeHead(404, WEB_BROWSER_CORS_HEADERS);
+                    res.end('Not found');
+                    return;
+                }
+                await serveFileWithRange(req, res, localFile);
+                return;
+            }
+
+            if (cleanPath === '/dawn_assets_manifest.js') {
+                const manifestPath = resolveSafePathWithinRoot(resolvedDeployDir, 'dawn_assets_manifest.js');
+                if (!manifestPath) {
+                    res.writeHead(404, WEB_BROWSER_CORS_HEADERS);
+                    res.end('Not found');
+                    return;
+                }
+                try {
+                    const rawManifest = await readFile(manifestPath, 'utf8');
+                    const rewritten = rewriteDawnAssetsManifest(rawManifest, {
+                        localAssetRoots: resolvedRoots,
+                        allowedHosts,
+                        allowHttpLoopback,
+                    });
+                    res.writeHead(200, {
+                        ...WEB_BROWSER_CORS_HEADERS,
+                        'Content-Type': 'application/javascript; charset=utf-8',
+                    });
+                    res.end(req.method === 'HEAD' ? undefined : rewritten);
+                } catch {
+                    res.writeHead(404, WEB_BROWSER_CORS_HEADERS);
+                    res.end('Not found');
+                }
+                return;
+            }
+
+            const relTarget = cleanPath === '/' ? 'wasm.html' : cleanPath;
+            const filePath = resolveSafePathWithinRoot(resolvedDeployDir, relTarget);
+            if (!filePath) {
+                res.writeHead(403, WEB_BROWSER_CORS_HEADERS);
+                res.end('Forbidden');
+                return;
+            }
+            try {
+                await serveFileWithRange(req, res, filePath);
+            } catch {
+                res.writeHead(404, WEB_BROWSER_CORS_HEADERS);
+                res.end('Not found');
+            }
+        } catch (err) {
+            if (!res.headersSent) {
+                res.writeHead(500, WEB_BROWSER_CORS_HEADERS);
+            }
+            res.end(err && err.message ? err.message : 'Internal server error');
+        }
+    });
 }

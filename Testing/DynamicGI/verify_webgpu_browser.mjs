@@ -1,14 +1,13 @@
 // Real Chrome WebGPU (§7.4) verification of World GI (offscreen bounce, door close/reopen,
 // rotating spotlight, 4-type multi-light workset, adapter limits & interactive frame time).
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {createReadStream} from 'node:fs';
-import {mkdtemp, mkdir, readFile, stat, writeFile} from 'node:fs/promises';
+import {mkdtemp, mkdir, readFile, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {extname, join, resolve} from 'node:path';
+import {dirname, join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+import {fileURLToPath} from 'node:url';
 import {
     buildAdapterProbeExpression,
     buildChromeArgs,
@@ -16,6 +15,7 @@ import {
     buildSoftwareCompatSummary,
     buildUnavailableSummary,
     classifyWebGPUAdapter,
+    createWebGPUBrowserServer,
     detectFatalWebGPULog,
     formatDiagnosticsTail,
     hasDeviceInitializationEvidence,
@@ -35,32 +35,10 @@ const strictAdapter = process.env.PRIMAL_WEBGPU_STRICT === '1';
 
 await mkdir(outDir, {recursive: true});
 
-const MIME = {
-    '.html': 'text/html; charset=utf-8',
-    '.js': 'application/javascript; charset=utf-8',
-    '.mjs': 'application/javascript; charset=utf-8',
-    '.wasm': 'application/wasm',
-    '.json': 'application/json; charset=utf-8',
-    '.png': 'image/png',
-    '.css': 'text/css; charset=utf-8',
-};
-
-const server = http.createServer(async (req, res) => {
-    const cleanPath = decodeURIComponent((req.url || '/').split('?')[0]);
-    if (cleanPath === '/__probe.html') {
-        res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
-        res.end('<!doctype html><html><head><meta charset="utf-8"><title>WebGPU Probe</title></head><body></body></html>');
-        return;
-    }
-    const filePath = join(deployDir, cleanPath === '/' ? 'wasm.html' : cleanPath);
-    try {
-        const st = await stat(filePath);
-        if (!st.isFile()) { res.writeHead(404); res.end('Not found'); return; }
-        res.writeHead(200, {'Content-Type': MIME[extname(filePath)] || 'application/octet-stream'});
-        createReadStream(filePath).pipe(res);
-    } catch {
-        res.writeHead(404); res.end('Not found');
-    }
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const server = createWebGPUBrowserServer({
+    deployDir,
+    localAssetRoots: [deployDir, join(repoRoot, 'EngineTest')],
 });
 
 await new Promise(r => server.listen(0, '127.0.0.1', r));

@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {dirname, join, resolve} from 'node:path';
 import test from 'node:test';
+import {fileURLToPath} from 'node:url';
 import {
     EXPECTED_MODE12_SPP,
     buildAdapterProbeExpression,
@@ -9,11 +14,14 @@ import {
     buildSoftwareCompatSummary,
     buildUnavailableSummary,
     classifyWebGPUAdapter,
+    createWebGPUBrowserServer,
     detectFatalWebGPULog,
     formatDiagnosticsTail,
+    isAllowedRemoteAssetUrl,
     isSoftwareSyncBoundaryError,
     planAdapterModeRuns,
     resolveChromeExecutable,
+    rewriteDawnAssetsManifest,
     safeRemoveDirSync,
     validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
@@ -356,4 +364,246 @@ test('safeRemoveDirSync uses recursive force rmSync and swallows ENOTEMPTY clean
 test('buildAdapterProbeExpression queries maxStorageTexturesPerShaderStage', () => {
     const expr = buildAdapterProbeExpression(15000);
     assert.match(expr, /maxStorageTexturesPerShaderStage/);
+});
+
+test('isAllowedRemoteAssetUrl allows r2.dev HTTPS hosts and blocks arbitrary origins', () => {
+    assert.equal(
+        isAllowedRemoteAssetUrl('https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev/sha256/abc/Sponza_Roof_normal.png'),
+        true,
+    );
+    assert.equal(isAllowedRemoteAssetUrl('https://evil.example.com/Sponza_Roof_normal.png'), false);
+    assert.equal(isAllowedRemoteAssetUrl('file:///etc/passwd'), false);
+    assert.equal(isAllowedRemoteAssetUrl('http://127.0.0.1:8080/asset.png'), false);
+    assert.equal(
+        isAllowedRemoteAssetUrl('http://127.0.0.1:8080/asset.png', {allowHttpLoopback: true}),
+        true,
+    );
+});
+
+test('rewriteDawnAssetsManifest prefers matching local assets and proxies remote R2 assets', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'primal-manifest-rewrite-'));
+    try {
+        const localDir = join(workDir, 'assets', 'models', 'Sponza');
+        await mkdir(localDir, {recursive: true});
+        const localPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        await writeFile(join(localDir, 'Sponza_Roof_normal.png'), localPng);
+        // Write a size-mismatched local file to verify fallback to proxy.
+        await writeFile(join(localDir, 'Sponza_Floor_normal.png'), Buffer.from([1, 2]));
+
+        const manifestSrc = `// Generated manifest
+window.DAWN_ASSETS = [
+  {
+    "url": "https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev/sha256/aaa/Sponza_Roof_normal.png",
+    "fsPath": "/assets/models/Sponza/Sponza_Roof_normal.png",
+    "sha256": "deadbeef",
+    "size": ${localPng.length},
+    "gzip": {
+      "url": "https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev/sha256/bbb/Sponza_Roof_normal.png.gz",
+      "size": 5
+    }
+  },
+  {
+    "url": "https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev/sha256/ccc/Sponza_Floor_normal.png",
+    "fsPath": "/assets/models/Sponza/Sponza_Floor_normal.png",
+    "sha256": "cafebabe",
+    "size": 1024
+  }
+];
+window.DAWN_GI_INPUTS = [
+  {
+    "url": "https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev/sha256/ddd/SponzaTangentFrames.model",
+    "fsPath": "/assets/SponzaTangentFrames.model",
+    "sha256": "01234567",
+    "size": 2048,
+    "gzip": {
+      "url": "https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev/sha256/eee/SponzaTangentFrames.model.gz",
+      "size": 512
+    }
+  }
+];
+`;
+
+        const rewritten = rewriteDawnAssetsManifest(manifestSrc, {
+            localAssetRoots: [workDir],
+        });
+        const sandboxWindow = {};
+        new Function('window', rewritten)(sandboxWindow);
+
+        assert.equal(sandboxWindow.DAWN_ASSETS.length, 2);
+        const roof = sandboxWindow.DAWN_ASSETS[0];
+        assert.equal(roof.url, '/__local_asset/assets/models/Sponza/Sponza_Roof_normal.png');
+        assert.equal(roof.gzip, undefined);
+        assert.equal(roof.sha256, 'deadbeef');
+        assert.equal(roof.size, localPng.length);
+
+        const floor = sandboxWindow.DAWN_ASSETS[1];
+        assert.equal(
+            floor.url,
+            '/__asset_proxy?url=' + encodeURIComponent('https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev/sha256/ccc/Sponza_Floor_normal.png'),
+        );
+        assert.equal(floor.sha256, 'cafebabe');
+
+        assert.equal(sandboxWindow.DAWN_GI_INPUTS.length, 1);
+        const tangent = sandboxWindow.DAWN_GI_INPUTS[0];
+        assert.equal(
+            tangent.url,
+            '/__asset_proxy?url=' + encodeURIComponent('https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev/sha256/ddd/SponzaTangentFrames.model'),
+        );
+        assert.equal(
+            tangent.gzip.url,
+            '/__asset_proxy?url=' + encodeURIComponent('https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev/sha256/eee/SponzaTangentFrames.model.gz'),
+        );
+        assert.equal(tangent.gzip.size, 512);
+    } finally {
+        await rm(workDir, {recursive: true, force: true});
+    }
+});
+
+test('createWebGPUBrowserServer serves local assets, rewrites manifest, and proxies remote assets with CORS and Range support', async () => {
+    const deployDir = await mkdtemp(join(tmpdir(), 'primal-webgpu-server-'));
+    const remoteBytes = Buffer.from('PNG-REMOTE-TEXTURE-PAYLOAD-0123456789');
+    const localBytes = Buffer.from('PNG-LOCAL-TEXTURE-PAYLOAD');
+
+    // Mock upstream server intentionally omitting Access-Control-Allow-Origin (simulating r2.dev).
+    const upstream = http.createServer((req, res) => {
+        if (req.url === '/sha256/abc/Sponza_Roof_normal.png') {
+            const range = req.headers.range;
+            if (range) {
+                const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+                if (m) {
+                    const start = Number(m[1]);
+                    const end = Math.min(Number(m[2]), remoteBytes.length - 1);
+                    const slice = remoteBytes.subarray(start, end + 1);
+                    res.writeHead(206, {
+                        'Content-Type': 'image/png',
+                        'Content-Length': String(slice.length),
+                        'Content-Range': `bytes ${start}-${end}/${remoteBytes.length}`,
+                        'Accept-Ranges': 'bytes',
+                    });
+                    res.end(slice);
+                    return;
+                }
+            }
+            res.writeHead(200, {
+                'Content-Type': 'image/png',
+                'Content-Length': String(remoteBytes.length),
+                'Accept-Ranges': 'bytes',
+            });
+            res.end(remoteBytes);
+            return;
+        }
+        res.writeHead(404);
+        res.end('Not found');
+    });
+
+    await new Promise(r => upstream.listen(0, '127.0.0.1', r));
+    const upstreamPort = upstream.address().port;
+    const remoteUrl = `http://127.0.0.1:${upstreamPort}/sha256/abc/Sponza_Roof_normal.png`;
+
+    let server;
+    try {
+        await mkdir(join(deployDir, 'assets', 'models', 'Sponza'), {recursive: true});
+        await writeFile(join(deployDir, 'assets', 'models', 'Sponza', 'Local_Albedo.png'), localBytes);
+        await writeFile(
+            join(deployDir, 'dawn_assets_manifest.js'),
+            `window.DAWN_ASSETS = [
+  {
+    "url": "${remoteUrl}",
+    "fsPath": "/assets/models/Sponza/Sponza_Roof_normal.png",
+    "sha256": "abc",
+    "size": ${remoteBytes.length}
+  },
+  {
+    "url": "http://127.0.0.1:${upstreamPort}/sha256/def/Local_Albedo.png",
+    "fsPath": "/assets/models/Sponza/Local_Albedo.png",
+    "sha256": "def",
+    "size": ${localBytes.length}
+  }
+];
+`,
+        );
+
+        server = createWebGPUBrowserServer({
+            deployDir,
+            localAssetRoots: [deployDir],
+            allowHttpLoopback: true,
+        });
+        await new Promise(r => server.listen(0, '127.0.0.1', r));
+        const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+        // 1. Manifest is rewritten to same-origin local/proxy URLs with CORS header.
+        const manifestRes = await fetch(`${baseUrl}/dawn_assets_manifest.js`);
+        assert.equal(manifestRes.status, 200);
+        assert.equal(manifestRes.headers.get('access-control-allow-origin'), '*');
+        const manifestText = await manifestRes.text();
+        const sandboxWindow = {};
+        new Function('window', manifestText)(sandboxWindow);
+        assert.equal(sandboxWindow.DAWN_ASSETS[0].url, `/__asset_proxy?url=${encodeURIComponent(remoteUrl)}`);
+        assert.equal(sandboxWindow.DAWN_ASSETS[1].url, '/__local_asset/assets/models/Sponza/Local_Albedo.png');
+
+        // 2. Local asset is served directly with exact bytes and CORS header.
+        const localRes = await fetch(`${baseUrl}${sandboxWindow.DAWN_ASSETS[1].url}`);
+        assert.equal(localRes.status, 200);
+        assert.equal(localRes.headers.get('access-control-allow-origin'), '*');
+        assert.deepEqual(Buffer.from(await localRes.arrayBuffer()), localBytes);
+
+        // 3. Proxied remote asset preserves exact bytes and injects CORS headers.
+        const proxyRes = await fetch(`${baseUrl}${sandboxWindow.DAWN_ASSETS[0].url}`);
+        assert.equal(proxyRes.status, 200);
+        assert.equal(proxyRes.headers.get('access-control-allow-origin'), '*');
+        assert.equal(proxyRes.headers.get('content-type'), 'image/png');
+        assert.deepEqual(Buffer.from(await proxyRes.arrayBuffer()), remoteBytes);
+
+        // 4. Proxied Range request forwards Range and returns 206 + Content-Range + CORS.
+        const rangeRes = await fetch(`${baseUrl}${sandboxWindow.DAWN_ASSETS[0].url}`, {
+            headers: {Range: 'bytes=0-9'},
+        });
+        assert.equal(rangeRes.status, 206);
+        assert.equal(rangeRes.headers.get('access-control-allow-origin'), '*');
+        assert.equal(rangeRes.headers.get('content-range'), `bytes 0-9/${remoteBytes.length}`);
+        assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), remoteBytes.subarray(0, 10));
+
+        // 5. Preflight OPTIONS succeeds with CORS headers.
+        const optRes = await fetch(`${baseUrl}/__asset_proxy`, {method: 'OPTIONS'});
+        assert.equal(optRes.status, 204);
+        assert.equal(optRes.headers.get('access-control-allow-origin'), '*');
+        assert.match(optRes.headers.get('access-control-allow-headers') || '', /Range/i);
+
+        // 6. Disallowed remote origin is rejected with 403.
+        const blockedRes = await fetch(`${baseUrl}/__asset_proxy?url=${encodeURIComponent('https://evil.example.com/a.png')}`);
+        assert.equal(blockedRes.status, 403);
+    } finally {
+        if (server) await new Promise(r => server.close(r));
+        await new Promise(r => upstream.close(r));
+        await rm(deployDir, {recursive: true, force: true});
+    }
+});
+
+test('rewriteDawnAssetsManifest rewrites every R2 entry in repo wasm/dawn_assets_manifest.js', async () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const manifestPath = join(repoRoot, 'wasm', 'dawn_assets_manifest.js');
+    const raw = await readFile(manifestPath, 'utf8');
+    const rewritten = rewriteDawnAssetsManifest(raw, {localAssetRoots: []});
+
+    const origWin = {};
+    const newWin = {};
+    new Function('window', raw)(origWin);
+    new Function('window', rewritten)(newWin);
+
+    assert.equal(newWin.DAWN_ASSETS.length, origWin.DAWN_ASSETS.length);
+    assert.equal(newWin.DAWN_GI_INPUTS.length, origWin.DAWN_GI_INPUTS.length);
+    for (const list of [newWin.DAWN_ASSETS, newWin.DAWN_GI_INPUTS]) {
+        for (const item of list) {
+            assert.ok(
+                item.url.startsWith('/__asset_proxy?url='),
+                `Expected proxied URL for ${item.fsPath}, got ${item.url}`,
+            );
+            if (item.gzip) {
+                assert.ok(
+                    item.gzip.url.startsWith('/__asset_proxy?url='),
+                    `Expected proxied gzip URL for ${item.fsPath}, got ${item.gzip.url}`,
+                );
+            }
+        }
+    }
 });
