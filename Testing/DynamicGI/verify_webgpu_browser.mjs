@@ -12,7 +12,9 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {
     buildChromeArgs,
     buildModeRuns,
+    classifyWebGPUAdapter,
     resolveChromeExecutable,
+    validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
 
 const args = process.argv.slice(2);
@@ -138,11 +140,17 @@ try {
         if (!adapterInfo) {
             adapterInfo = await evaluate(`(async () => {
                 if (!navigator.gpu) return null;
-                const a = await navigator.gpu.requestAdapter();
+                let usedFallback = false;
+                let a = await navigator.gpu.requestAdapter();
+                if (!a) {
+                    a = await navigator.gpu.requestAdapter({forceFallbackAdapter: true});
+                    usedFallback = Boolean(a);
+                }
                 if (!a) return null;
                 const info = a.info ? {vendor: a.info.vendor, architecture: a.info.architecture, device: a.info.device, description: a.info.description} : {};
                 return {
                     info,
+                    isFallbackAdapter: Boolean(a.isFallbackAdapter || usedFallback),
                     hasTimestampQuery: a.features ? a.features.has('timestamp-query') : false,
                     limits: {
                         maxStorageBuffersPerShaderStage: a.limits.maxStorageBuffersPerShaderStage,
@@ -156,6 +164,7 @@ try {
                 if (strictAdapter) {
                     assert.ok(adapterInfo, 'Chrome WebGPU navigator.gpu.requestAdapter() returned null on 127.0.0.1');
                 }
+                const adapterClass = classifyWebGPUAdapter(null);
                 const summary = {
                     passed: false,
                     status: 'unavailable',
@@ -163,6 +172,11 @@ try {
                     platform: process.platform,
                     userAgent: ua,
                     browserAdapter: null,
+                    adapterKind: adapterClass.adapterKind,
+                    adapterName: adapterClass.adapterName,
+                    qualificationStatus: adapterClass.qualificationStatus,
+                    mode12TiersVerified: 0,
+                    mode11SponzaVerified: 0,
                     runs: results,
                 };
                 await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
@@ -195,11 +209,17 @@ try {
         await writeFile(shotPath, Buffer.from(shot.data, 'base64'));
 
         const tierValErrors = validationErrors.slice(errStart);
+        const validation = validateSessionAndReport(runSpec, {
+            sessionState,
+            report,
+            validationErrors: tierValErrors,
+        });
         results[runKey] = {
             mode,
             scene,
             tier,
             expectedSpp,
+            actualSpp: validation.actualSpp,
             sessionState,
             timings: {
                 rafMs: live?.rafMs ?? null,
@@ -209,22 +229,33 @@ try {
             report,
             live,
             validationErrors: tierValErrors,
+            validationPassed: validation.valid,
+            validationFailures: validation.errors,
             screenshot: shotPath,
         };
-        assert.equal(tierValErrors.length, 0, `WebGPU validation errors in ${runKey}: ${tierValErrors.join(' | ')}`);
-        assert.equal(report.passed, true, `WebGPU verification failed in ${runKey}: ${JSON.stringify(report)}`);
-        if (expectedSpp !== null && typeof report.spp === 'number') {
-            assert.equal(report.spp, expectedSpp, `Expected ${expectedSpp} spp for mode 12 tier=${tier}, got ${report.spp}`);
-        }
+        assert.equal(validation.valid, true, `WebGPU verification failed in ${runKey}: ${validation.errors.join('; ')}`);
     }
 
     if (adapterInfo) {
+        const adapterClass = classifyWebGPUAdapter(adapterInfo);
+        const mode12VerifiedTiers = new Set(
+            Object.values(results)
+                .filter(r => r.mode === 12 && r.validationPassed)
+                .map(r => r.tier),
+        );
+        const mode11VerifiedRuns = Object.values(results)
+            .filter(r => r.mode === 11 && r.validationPassed);
         const summary = {
             passed: true,
             status: 'passed',
             platform: process.platform,
             userAgent: ua,
             browserAdapter: adapterInfo,
+            adapterKind: adapterClass.adapterKind,
+            adapterName: adapterClass.adapterName,
+            qualificationStatus: adapterClass.qualificationStatus,
+            mode12TiersVerified: mode12VerifiedTiers.size,
+            mode11SponzaVerified: mode11VerifiedRuns.length,
             runs: results,
         };
         await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');

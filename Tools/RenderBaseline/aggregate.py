@@ -75,6 +75,8 @@ def aggregate_reports(
 
         row_status = "passed"
         row_reasons: List[str] = []
+        row_qualification = qualification_status
+        row_aa_status = aa_status
         observed_ok_metrics: set[str] = set()
         for rec in job_receipts:
             parsed = parse_and_validate_receipt(rec)
@@ -92,10 +94,37 @@ def aggregate_reports(
                 )
             elif rec_status == "failed":
                 row_status = "failed"
-                row_reasons.append("receipt reported status=failed")
-            elif rec_status == "unavailable" and expected_adapter_kind == "hardware":
-                row_status = "failed"
-                row_reasons.append("hardware job reported unavailable")
+                fail_reasons = [
+                    str(m.get("reason"))
+                    for m in rec.get("metrics", [])
+                    if isinstance(m, dict) and m.get("reason")
+                ]
+                row_reasons.append(
+                    "; ".join(dict.fromkeys(fail_reasons)) if fail_reasons else "receipt reported status=failed"
+                )
+            elif rec_status == "unavailable":
+                if expected_adapter_kind == "hardware":
+                    row_status = "failed"
+                    row_reasons.append("hardware job reported unavailable")
+                else:
+                    row_status = "unavailable"
+                    row_qualification = "unavailable"
+                    unavail_reasons = [
+                        str(m.get("reason"))
+                        for m in rec.get("metrics", [])
+                        if isinstance(m, dict) and m.get("reason")
+                    ]
+                    row_reasons.append(
+                        "; ".join(dict.fromkeys(unavail_reasons))
+                        if unavail_reasons
+                        else "adapter unavailable in CI environment"
+                    )
+            elif expected_adapter_kind == "any" and rec_status == "passed":
+                if actual_adapter_kind == "software":
+                    row_qualification = "software_only"
+                    row_aa_status = "not_applicable_software"
+                elif actual_adapter_kind == "hardware":
+                    row_qualification = "qualified"
 
             for m in rec.get("metrics", []):
                 if (
@@ -122,8 +151,8 @@ def aggregate_reports(
                 "required": required,
                 "routed": True,
                 "aggregate_status": row_status,
-                "qualification_status": qualification_status,
-                "aa_status": aa_status,
+                "qualification_status": row_qualification,
+                "aa_status": row_aa_status,
                 "reason": "; ".join(row_reasons) if row_reasons else spec.get("reason", ""),
                 "receipts": job_receipts,
             }

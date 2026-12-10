@@ -14,12 +14,14 @@ from Tools.RenderBaseline.parser import (
     parse_and_validate_receipt,
     validate_manifest,
 )
+from Tools.RenderBaseline import run_p0_local
 from Tools.RenderBaseline.schema import (
     SCHEMA_VERSION,
     MetricStatus,
     build_metric,
     validate_identity,
 )
+from Tools.RenderBaseline.webgpu_receipt import build_webgpu_browser_receipt
 
 
 def make_valid_receipt(
@@ -254,6 +256,219 @@ class TestAggregatorFaultInjection(unittest.TestCase):
         statuses = {row["job"]: row["aggregate_status"] for row in result["rows"]}
         self.assertEqual(statuses["linux-vulkan"], "missing_real_evidence")
         self.assertEqual(statuses["webgpu-browser"], "missing_real_evidence")
+
+
+def _make_browser_summary(
+    *,
+    status: str = "passed",
+    adapter_kind: str = "software",
+    adapter_name: str = "llvmpipe (LLVM 17.0.6)",
+    qualification_status: str = "software_only",
+    visibility: str = "visible",
+    canvas_w: int = 1280,
+    canvas_h: int = 720,
+    mode12_spps=None,
+    include_mode11: bool = True,
+):
+    if status == "unavailable":
+        return {
+            "passed": False,
+            "status": "unavailable",
+            "reason": "navigator.gpu.requestAdapter() returned null",
+            "platform": "linux",
+            "userAgent": "HeadlessChrome/130.0",
+            "browserAdapter": None,
+            "adapterKind": "none",
+            "adapterName": "none",
+            "qualificationStatus": "unavailable",
+            "mode12TiersVerified": 0,
+            "mode11SponzaVerified": 0,
+            "runs": {},
+        }
+
+    spps = mode12_spps or {"high": 256, "balanced": 128, "constrained": 64}
+    runs = {}
+    for tier, spp in spps.items():
+        runs[f"mode12_{tier}"] = {
+            "mode": 12,
+            "scene": "world_gi",
+            "tier": tier,
+            "expectedSpp": {"high": 256, "balanced": 128, "constrained": 64}[tier],
+            "actualSpp": spp,
+            "sessionState": {"visibilityState": visibility, "canvasWidth": canvas_w, "canvasHeight": canvas_h},
+            "timings": {"rafMs": 16.5, "cpuMs": 3.2, "gpuMs": None},
+            "report": {"passed": True, "config": {"bounceSamples": spp}},
+            "validationErrors": [],
+            "validationPassed": True,
+        }
+    if include_mode11:
+        for tier in ("high", "balanced", "constrained"):
+            runs[f"mode11_{tier}"] = {
+                "mode": 11,
+                "scene": "sponza",
+                "tier": tier,
+                "expectedSpp": None,
+                "actualSpp": None,
+                "sessionState": {"visibilityState": visibility, "canvasWidth": canvas_w, "canvasHeight": canvas_h},
+                "timings": {"rafMs": 16.7, "cpuMs": 4.1, "gpuMs": None},
+                "report": {"passed": True},
+                "validationErrors": [],
+                "validationPassed": True,
+            }
+    return {
+        "passed": True,
+        "status": "passed",
+        "platform": "linux",
+        "userAgent": "HeadlessChrome/130.0",
+        "browserAdapter": {
+            "info": {"vendor": "mesa" if adapter_kind == "software" else "apple", "description": adapter_name},
+            "isFallbackAdapter": adapter_kind == "software",
+            "hasTimestampQuery": adapter_kind == "hardware",
+            "limits": {"maxTextureDimension2D": 8192},
+        },
+        "adapterKind": adapter_kind,
+        "adapterName": adapter_name,
+        "qualificationStatus": qualification_status,
+        "mode12TiersVerified": len(spps),
+        "mode11SponzaVerified": 3 if include_mode11 else 0,
+        "runs": runs,
+    }
+
+
+class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
+    SHA = "1ed9abfb6e53120f65446e513cfde20a56cf8ab8"
+
+    def _base_receipts(self, webgpu_receipt):
+        return [
+            make_valid_receipt(
+                job="prepare",
+                os_name="linux",
+                backend="none",
+                adapter="none",
+                adapter_kind="none",
+                status="passed",
+                metrics=[
+                    build_metric(
+                        metric="manifest_baseline_count",
+                        unit="count",
+                        source="p0_manifest.json",
+                        sample_count=7,
+                        statistic="count",
+                        value=7.0,
+                        status=MetricStatus.OK,
+                    )
+                ],
+            ),
+            make_valid_receipt(
+                job="linux-vulkan",
+                os_name="linux",
+                backend="vulkan",
+                adapter="llvmpipe",
+                adapter_kind="software",
+                status="passed",
+                metrics=[
+                    build_metric(metric="cpp_unit_tests_passed", unit="count", source="linux_gxx_unit", sample_count=5, statistic="count", value=5.0, status=MetricStatus.OK),
+                    build_metric(metric="lavapipe_offscreen_pixels_verified", unit="count", source="vulkan_lavapipe_offscreen_smoke", sample_count=4096, statistic="count", value=4096.0, status=MetricStatus.OK),
+                ],
+            ),
+            webgpu_receipt,
+        ]
+
+    def test_webgpu_software_adapter_produces_software_only_compatibility_pass(self):
+        summary = _make_browser_summary(status="passed", adapter_kind="software", adapter_name="llvmpipe", qualification_status="software_only")
+        wasm_manifest = {"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"}
+        rec = build_webgpu_browser_receipt(summary=summary, wasm_manifest=wasm_manifest, sha=self.SHA, run_id="run-sw", chrome_exit_code=0)
+        self.assertEqual(rec["status"], "passed")
+        self.assertEqual(rec["identity"]["adapter_kind"], "software")
+        self.assertEqual(rec["identity"]["fallback"], "software_only")
+        self.assertTrue(parse_and_validate_receipt(rec)["valid"])
+
+        matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+        agg = aggregate_reports(matrix, self._base_receipts(rec))
+        self.assertTrue(agg["overall_passed"])
+        row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
+        self.assertEqual(row["aggregate_status"], "passed")
+        self.assertEqual(row["qualification_status"], "software_only")
+        self.assertEqual(row["aa_status"], "not_applicable_software")
+
+    def test_webgpu_hardware_adapter_produces_qualified_pass(self):
+        summary = _make_browser_summary(status="passed", adapter_kind="hardware", adapter_name="Apple M4 Pro", qualification_status="hardware")
+        wasm_manifest = {"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"}
+        rec = build_webgpu_browser_receipt(summary=summary, wasm_manifest=wasm_manifest, sha=self.SHA, run_id="run-hw", chrome_exit_code=0)
+        self.assertEqual(rec["status"], "passed")
+        self.assertEqual(rec["identity"]["adapter_kind"], "hardware")
+        self.assertEqual(rec["identity"]["fallback"], "none")
+
+        matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+        agg = aggregate_reports(matrix, self._base_receipts(rec))
+        self.assertTrue(agg["overall_passed"])
+        row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
+        self.assertEqual(row["aggregate_status"], "passed")
+        self.assertEqual(row["qualification_status"], "qualified")
+
+    def test_webgpu_unavailable_adapter_marks_unavailable_and_never_false_passes(self):
+        summary = _make_browser_summary(status="unavailable")
+        wasm_manifest = {"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"}
+        rec = build_webgpu_browser_receipt(summary=summary, wasm_manifest=wasm_manifest, sha=self.SHA, run_id="run-unavail", chrome_exit_code=0)
+        self.assertEqual(rec["status"], "unavailable")
+        self.assertEqual(rec["identity"]["adapter_kind"], "none")
+        self.assertTrue(parse_and_validate_receipt(rec)["valid"])
+
+        matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+        agg = aggregate_reports(matrix, self._base_receipts(rec))
+        self.assertFalse(agg["overall_passed"])
+        row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
+        self.assertEqual(row["aggregate_status"], "unavailable")
+        self.assertEqual(row["qualification_status"], "unavailable")
+        self.assertIn("requestAdapter", row["reason"])
+
+    def test_webgpu_missing_wasm_or_invalid_session_fails_receipt_and_aggregate(self):
+        # Missing WASM bundle
+        rec_no_wasm = build_webgpu_browser_receipt(summary=None, wasm_manifest=None, sha=self.SHA, run_id="run-nowasm", chrome_exit_code=1)
+        self.assertEqual(rec_no_wasm["status"], "failed")
+
+        # SHA mismatch on WASM bundle
+        summary_ok = _make_browser_summary(status="passed", adapter_kind="software")
+        rec_bad_sha = build_webgpu_browser_receipt(
+            summary=summary_ok,
+            wasm_manifest={"sha": "0000000000000000000000000000000000000000", "artifact_fingerprint": "sha256:wrong"},
+            sha=self.SHA,
+            run_id="run-badsha",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec_bad_sha["status"], "failed")
+
+        # Hidden tab or wrong spp
+        bad_session = _make_browser_summary(status="passed", visibility="hidden", mode12_spps={"high": 128, "balanced": 128, "constrained": 64})
+        rec_bad_session = build_webgpu_browser_receipt(
+            summary=bad_session,
+            wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"},
+            sha=self.SHA,
+            run_id="run-badsess",
+            chrome_exit_code=0,
+        )
+        self.assertEqual(rec_bad_session["status"], "failed")
+
+        matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+        for bad_rec in (rec_no_wasm, rec_bad_sha, rec_bad_session):
+            agg = aggregate_reports(matrix, self._base_receipts(bad_rec))
+            self.assertFalse(agg["overall_passed"])
+            row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
+            self.assertEqual(row["aggregate_status"], "failed")
+
+
+class TestRunP0Local(unittest.TestCase):
+    def test_run_p0_local_vertical_slice_passes_with_manifest_baseline_count(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc = run_p0_local.main(["--out", tmpdir, "--suite", "ALL"])
+            self.assertEqual(rc, 0)
+            agg = json.loads((Path(tmpdir) / "aggregate-report.json").read_text(encoding="utf-8"))
+            self.assertTrue(agg["overall_passed"])
+            prep_rec = json.loads((Path(tmpdir) / "prepare-receipt.json").read_text(encoding="utf-8"))
+            metrics_by_name = {m["metric"]: m for m in prep_rec["metrics"]}
+            self.assertIn("manifest_baseline_count", metrics_by_name)
+            self.assertEqual(metrics_by_name["manifest_baseline_count"]["status"], "ok")
+            self.assertEqual(metrics_by_name["manifest_baseline_count"]["value"], 7.0)
 
 
 if __name__ == "__main__":

@@ -258,119 +258,214 @@ jobs:
           name: p0-linux-vulkan
           path: out/linux-vulkan/linux-vulkan-receipt.json
 
-  webgpu-browser:
+  build-wasm:
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Initialize required submodules for WASM build
+        run: |
+          git submodule update --init \
+            third_party/stb \
+            third_party/moodycamel-ConcurrentQueue \
+            third_party/lua \
+            third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+
+      - name: Setup Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+          actions-cache-folder: emsdk-cache
+
+      - name: Verify Emscripten
+        run: emcc --version
+
+      - name: Cache Emscripten ports
+        uses: actions/cache@v4
+        with:
+          path: ~/.emscripten_cache
+          key: emscripten-ports-${{ runner.os }}-${{ hashFiles('**/CMakeLists.txt') }}
+          restore-keys: |
+            emscripten-ports-${{ runner.os }}-
+
+      - name: Pre-fetch emdawnwebgpu port
+        run: embuilder build emdawnwebgpu --force 2>&1 || true
+
+      - name: Configure and build TestDawnWASM (Emscripten + WebGPU)
+        run: |
+          emcmake cmake -B build_wasm \
+            -DENABLE_WEBGPU=ON \
+            -DPRIMAL_DAWN_REMOTE_ASSETS=ON \
+            -DCMAKE_BUILD_TYPE=MinSizeRel
+          cmake --build build_wasm --target TestDawnWASM --parallel $(nproc)
+
+      - name: Patch generated JS for Chrome resizable ArrayBuffer rejection
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          POLY = '''// Resizable-ArrayBuffer polyfill (Chrome 125+ rejects resizable views in
+          // crypto.getRandomValues, GPUQueue.writeBuffer, GPUQueue.writeTexture).
+          (function() {
+            if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+              var origRand = crypto.getRandomValues.bind(crypto);
+              crypto.getRandomValues = function(view) {
+                if (view && view.buffer && view.buffer.resizable) {
+                  var copy = new view.constructor(view.byteLength / view.BYTES_PER_ELEMENT);
+                  var r = origRand(copy);
+                  view.set(r);
+                  return r;
+                }
+                return origRand(view);
+              };
+            }
+            if (typeof GPUQueue !== 'undefined' && GPUQueue.prototype) {
+              var origWB = GPUQueue.prototype.writeBuffer;
+              GPUQueue.prototype.writeBuffer = function(buffer, offset, data) {
+                if (data && data.buffer && data.buffer.resizable) {
+                  var copy = new Uint8Array(data.byteLength);
+                  copy.set(data);
+                  return origWB.call(this, buffer, offset, copy, arguments[3], arguments[4]);
+                }
+                return origWB.apply(this, arguments);
+              };
+              var origWT = GPUQueue.prototype.writeTexture;
+              GPUQueue.prototype.writeTexture = function(dest, data, layout, size) {
+                if (data && data.buffer && data.buffer.resizable) {
+                  var copy = new Uint8Array(data.byteLength);
+                  copy.set(data);
+                  return origWT.call(this, dest, copy, layout, size);
+                }
+                return origWT.apply(this, arguments);
+              };
+            }
+          })();
+          '''
+          targets = list(pathlib.Path('WASM').glob('TestDawnWASM*.js'))
+          targets += list(pathlib.Path('build_wasm').rglob('TestDawnWASM*.js'))
+          if not targets:
+              raise SystemExit('[patch] no TestDawnWASM.js found')
+          for p in targets:
+              src = p.read_text()
+              if 'Resizable-ArrayBuffer polyfill' in src:
+                  print(f'[patch] already present in {p}')
+                  continue
+              p.write_text(POLY + src)
+              print(f'[patch] inserted polyfill in {p}')
+          PY
+
+      - name: Assemble same-SHA WASM deploy bundle and manifest
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          mkdir -p out/wasm-deploy/assets/models/Sponza
+          cp WASM/TestDawnWASM.js WASM/TestDawnWASM.wasm out/wasm-deploy/ 2>/dev/null || true
+          find build_wasm -maxdepth 3 -name 'TestDawnWASM.*' -exec cp {} out/wasm-deploy/ \; 2>/dev/null || true
+          cp wasm/index.html out/wasm-deploy/wasm.html
+          cp wasm/dawn_asset_loader.js wasm/dawn_assets_manifest.js wasm/package_loader.js out/wasm-deploy/
+          if [ -f build_wasm/wasm_manifest.js ]; then
+            cp build_wasm/wasm_manifest.js out/wasm-deploy/
+          elif [ -f wasm/wasm_manifest.js ]; then
+            cp wasm/wasm_manifest.js out/wasm-deploy/
+          fi
+          cp EngineTest/assets/Sponza.model out/wasm-deploy/assets/ 2>/dev/null || true
+          cp EngineTest/assets/models/Sponza/*.png out/wasm-deploy/assets/models/Sponza/ 2>/dev/null || true
+          test -f out/wasm-deploy/wasm.html
+          test -f out/wasm-deploy/TestDawnWASM.js
+          test -f out/wasm-deploy/TestDawnWASM.wasm
+          EMCC_VER="$(emcc --version | head -n 1)" python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          deploy = Path("out/wasm-deploy")
+          h = hashlib.sha256()
+          files = {}
+          for name in ("wasm.html", "TestDawnWASM.js", "TestDawnWASM.wasm"):
+              p = deploy / name
+              data = p.read_bytes()
+              fh = hashlib.sha256(data).hexdigest()
+              files[name] = {"bytes": len(data), "sha256": fh}
+              h.update(data)
+          manifest = {
+              "sha": os.environ["SHA"],
+              "emcc_version": os.environ.get("EMCC_VER", "unknown"),
+              "artifact_fingerprint": "sha256:" + h.hexdigest()[:16],
+              "files": files,
+          }
+          (deploy / "wasm-bundle-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-deploy-bundle
+          path: out/wasm-deploy/
+          retention-days: 7
+
+  webgpu-browser:
+    needs: [prepare, build-wasm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Mesa Vulkan lavapipe for headless Chrome WebGPU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
+      - name: Download same-SHA WASM deploy bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-deploy-bundle
+          path: out/wasm-deploy
 
       - name: Run Chrome WebGPU mode 12 (high/balanced/constrained) & mode 11 Sponza and emit receipt
         env:
           SHA: ${{ needs.prepare.outputs.sha }}
           RUN_ID: ${{ github.run_id }}
-          WASM_DEPLOY_DIR: ${{ env.PRIMAL_WASM_DEPLOY_DIR }}
+          WASM_DEPLOY_DIR: out/wasm-deploy
         run: |
           mkdir -p out/webgpu-browser/chrome-out
           node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
-          WASM_RUN_OK="false"
-          if [ -n "$WASM_DEPLOY_DIR" ] && [ -f "$WASM_DEPLOY_DIR/wasm.html" ]; then
-            if node Testing/DynamicGI/verify_webgpu_browser.mjs "$WASM_DEPLOY_DIR" out/webgpu-browser/chrome-out high,balanced,constrained 12,11; then
-              WASM_RUN_OK="true"
-            fi
-          fi
-          WASM_RUN_OK="$WASM_RUN_OK" python3 - <<'PY'
-          import json, os, shutil
-          from pathlib import Path
-          from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
-
-          chrome = shutil.which("google-chrome") or shutil.which("chromium") or "none"
-          wasm_ok = os.environ.get("WASM_RUN_OK") == "true"
-          summary_path = Path("out/webgpu-browser/chrome-out/summary.json")
-          summary = json.loads(summary_path.read_text(encoding="utf-8")) if wasm_ok and summary_path.exists() else {}
-
-          if wasm_ok and summary:
-              metrics = [
-                  build_metric(
-                      metric="mode12_tiers_verified",
-                      unit="count",
-                      source="verify_webgpu_browser.mjs",
-                      sample_count=3,
-                      statistic="count",
-                      value=3.0,
-                      status=MetricStatus.OK,
-                  ),
-                  build_metric(
-                      metric="mode11_sponza_verified",
-                      unit="count",
-                      source="verify_webgpu_browser.mjs",
-                      sample_count=1,
-                      statistic="count",
-                      value=1.0,
-                      status=MetricStatus.OK,
-                  ),
-              ]
-              status = "passed"
-              fallback = "none"
-          else:
-              metrics = [
-                  build_metric(
-                      metric="mode12_tiers_verified",
-                      unit="count",
-                      source="verify_webgpu_browser.mjs",
-                      sample_count=0,
-                      statistic="count",
-                      value=None,
-                      status=MetricStatus.UNSUPPORTED,
-                      reason="Same-SHA WASM deploy bundle unavailable in CI environment",
-                  ),
-                  build_metric(
-                      metric="mode11_sponza_verified",
-                      unit="count",
-                      source="verify_webgpu_browser.mjs",
-                      sample_count=0,
-                      statistic="count",
-                      value=None,
-                      status=MetricStatus.UNSUPPORTED,
-                      reason="Same-SHA WASM deploy bundle unavailable in CI environment",
-                  ),
-              ]
-              status = "passed"
-              fallback = "missing_wasm_bundle_must_fail_aggregate"
-
-          receipt = {
-              "schema_version": SCHEMA_VERSION,
-              "receipt_type": "run",
-              "job": "webgpu-browser",
-              "status": status,
-              "identity": {
-                  "phase": "P0",
-                  "sha": os.environ["SHA"],
-                  "os": "linux",
-                  "backend": "webgpu",
-                  "adapter": str(summary.get("adapter", chrome)),
-                  "adapter_kind": "software",
-                  "driver": "chrome-headless",
-                  "scene": "mode12_three_tiers_and_mode11_sponza",
-                  "tier": "high,balanced,constrained",
-                  "workload": "webgpu_browser_mode12_mode11",
-                  "run_id": os.environ["RUN_ID"],
-                  "input_fingerprint": "sha256:webgpu-browser-p0",
-                  "artifact_fingerprint": "sha256:webgpu-browser-p0",
-                  "features": ["mode12_256_128_64_spp", "mode11_sponza"],
-                  "limits": {},
-                  "fallback": fallback,
-                  "resolution": "1440x900",
-              },
-              "metrics": metrics,
-              "rerun_command": "node Testing/DynamicGI/verify_webgpu_browser.mjs <wasm_deploy_dir> /tmp/webgpu-out high,balanced,constrained 12,11",
-          }
-          Path("out/webgpu-browser/webgpu-browser-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-          PY
+          set +e
+          node Testing/DynamicGI/verify_webgpu_browser.mjs \
+            "$WASM_DEPLOY_DIR" \
+            out/webgpu-browser/chrome-out \
+            high,balanced,constrained \
+            12,11
+          CHROME_RC=$?
+          set -e
+          python3 Tools/RenderBaseline/webgpu_receipt.py \
+            --summary out/webgpu-browser/chrome-out/browser-webgpu-summary.json \
+            --wasm-manifest "$WASM_DEPLOY_DIR/wasm-bundle-manifest.json" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID" \
+            --chrome-exit-code "$CHROME_RC" \
+            --os linux \
+            --out out/webgpu-browser/webgpu-browser-receipt.json
+          cat out/webgpu-browser/webgpu-browser-receipt.json
 
       - uses: actions/upload-artifact@v4
         with:
           name: p0-webgpu-browser
           path: out/webgpu-browser/webgpu-browser-receipt.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: webgpu-browser-evidence
+          path: out/webgpu-browser/chrome-out/
+          if-no-files-found: ignore
+          retention-days: 7
 
   windows-gpu:
     needs: prepare
@@ -465,7 +560,7 @@ jobs:
           path: out/macos-gpu/macos-gpu-receipt.json
 
   aggregate:
-    needs: [prepare, linux-vulkan, webgpu-browser, windows-gpu, macos-gpu]
+    needs: [prepare, build-wasm, linux-vulkan, webgpu-browser, windows-gpu, macos-gpu]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -473,6 +568,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: p0-*
           path: collected-artifacts
           merge-multiple: true
 

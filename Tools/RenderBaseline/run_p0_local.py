@@ -92,6 +92,15 @@ def main(argv: list[str] | None = None) -> int:
         },
         "metrics": [
             build_metric(
+                metric="manifest_baseline_count",
+                unit="count",
+                source="p0_manifest.json",
+                sample_count=len(manifest["baselines"]),
+                statistic="count",
+                value=float(len(manifest["baselines"])),
+                status=MetricStatus.OK,
+            ),
+            build_metric(
                 metric="frame_gpu_ms",
                 unit="ms",
                 source="synthetic_vertical_slice",
@@ -127,7 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     agg = aggregate_reports(matrix, [receipt])
     (out_dir / "aggregate-report.json").write_text(json.dumps(agg, indent=2) + "\n", encoding="utf-8")
     (out_dir / "summary.md").write_text(render_markdown_summary(agg), encoding="utf-8")
-    print(f"P0 local vertical slice passed -> {out_dir}")
+    verdict = "passed" if agg["overall_passed"] else "FAILED"
+    print(f"P0 local vertical slice {verdict} -> {out_dir}")
     return 0 if agg["overall_passed"] else 1
 
 

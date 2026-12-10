@@ -4,7 +4,9 @@ import {
     EXPECTED_MODE12_SPP,
     buildChromeArgs,
     buildModeRuns,
+    classifyWebGPUAdapter,
     resolveChromeExecutable,
+    validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
 
 test('resolveChromeExecutable respects CHROME_BIN override', () => {
@@ -64,4 +66,82 @@ test('buildModeRuns covers mode 12 three tiers (256/128/64 spp) and mode 11 Spon
     assert.equal(runs[0].expectedSpp, 256);
     assert.equal(runs[3].mode, 11);
     assert.equal(runs[3].scene, 'sponza');
+});
+
+test('classifyWebGPUAdapter distinguishes hardware, software_only, and unavailable', () => {
+    assert.deepEqual(classifyWebGPUAdapter(null), {
+        adapterKind: 'none',
+        adapterName: 'none',
+        qualificationStatus: 'unavailable',
+    });
+
+    const swFallback = classifyWebGPUAdapter({
+        isFallbackAdapter: true,
+        info: {vendor: 'google', architecture: '', device: '', description: 'SwiftShader'},
+    });
+    assert.equal(swFallback.adapterKind, 'software');
+    assert.equal(swFallback.qualificationStatus, 'software_only');
+    assert.match(swFallback.adapterName, /SwiftShader/i);
+
+    const lavapipe = classifyWebGPUAdapter({
+        isFallbackAdapter: false,
+        info: {vendor: 'mesa', architecture: '', device: 'llvmpipe', description: 'llvmpipe (LLVM 17.0.6, 256 bits)'},
+    });
+    assert.equal(lavapipe.adapterKind, 'software');
+    assert.equal(lavapipe.qualificationStatus, 'software_only');
+
+    const hw = classifyWebGPUAdapter({
+        isFallbackAdapter: false,
+        info: {vendor: 'apple', architecture: 'metal-3', device: 'apple-m4-pro', description: 'Apple M4 Pro'},
+    });
+    assert.equal(hw.adapterKind, 'hardware');
+    assert.equal(hw.qualificationStatus, 'hardware');
+    assert.equal(hw.adapterName, 'Apple M4 Pro');
+});
+
+test('validateSessionAndReport checks visibility, canvas size, spp, report.passed, and validation errors', () => {
+    const mode12High = {mode: 12, tier: 'high', scene: 'world_gi', expectedSpp: 256};
+    const okResult = validateSessionAndReport(mode12High, {
+        sessionState: {visibilityState: 'visible', canvasWidth: 1280, canvasHeight: 720},
+        report: {passed: true, config: {bounceSamples: 256}},
+        validationErrors: [],
+    });
+    assert.equal(okResult.valid, true);
+    assert.equal(okResult.actualSpp, 256);
+    assert.deepEqual(okResult.errors, []);
+
+    const hiddenRes = validateSessionAndReport(mode12High, {
+        sessionState: {visibilityState: 'hidden', canvasWidth: 1280, canvasHeight: 720},
+        report: {passed: true, spp: 256},
+        validationErrors: [],
+    });
+    assert.equal(hiddenRes.valid, false);
+    assert.ok(hiddenRes.errors.some(e => e.includes('visibilityState')));
+
+    const zeroCanvasRes = validateSessionAndReport(mode12High, {
+        sessionState: {visibilityState: 'visible', canvasWidth: 0, canvasHeight: 720},
+        report: {passed: true, spp: 256},
+        validationErrors: [],
+    });
+    assert.equal(zeroCanvasRes.valid, false);
+    assert.ok(zeroCanvasRes.errors.some(e => e.includes('canvas')));
+
+    const wrongSppRes = validateSessionAndReport(mode12High, {
+        sessionState: {visibilityState: 'visible', canvasWidth: 1280, canvasHeight: 720},
+        report: {passed: true, config: {bounceSamples: 64}},
+        validationErrors: [],
+    });
+    assert.equal(wrongSppRes.valid, false);
+    assert.ok(wrongSppRes.errors.some(e => e.includes('spp')));
+
+    const valErrRes = validateSessionAndReport(
+        {mode: 11, tier: 'high', scene: 'sponza', expectedSpp: null},
+        {
+            sessionState: {visibilityState: 'visible', canvasWidth: 1280, canvasHeight: 720},
+            report: {passed: true},
+            validationErrors: ['WebGPU validation error: invalid bind group'],
+        },
+    );
+    assert.equal(valErrRes.valid, false);
+    assert.ok(valErrRes.errors.some(e => e.includes('validation')));
 });

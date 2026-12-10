@@ -93,3 +93,68 @@ export function buildModeRuns({
     }
     return runs;
 }
+
+const SOFTWARE_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|software|basic render|warp|cpu/i;
+
+export function classifyWebGPUAdapter(adapterInfo) {
+    if (!adapterInfo) {
+        return {
+            adapterKind: 'none',
+            adapterName: 'none',
+            qualificationStatus: 'unavailable',
+        };
+    }
+
+    const info = adapterInfo.info || {};
+    const parts = [info.description, info.device, info.vendor, info.architecture]
+        .map(v => (typeof v === 'string' ? v.trim() : ''))
+        .filter(Boolean);
+    const adapterName = info.description?.trim() || info.device?.trim() || parts.join(' ') || 'unknown-webgpu-adapter';
+    const combined = parts.join(' ');
+    const isSoftware = Boolean(adapterInfo.isFallbackAdapter) || SOFTWARE_ADAPTER_RE.test(combined);
+
+    return {
+        adapterKind: isSoftware ? 'software' : 'hardware',
+        adapterName,
+        qualificationStatus: isSoftware ? 'software_only' : 'hardware',
+    };
+}
+
+export function validateSessionAndReport(runSpec, {sessionState, report, validationErrors = []} = {}) {
+    const errors = [];
+    if (!sessionState || sessionState.visibilityState !== 'visible') {
+        errors.push(`Expected visibilityState='visible', got '${sessionState?.visibilityState ?? 'missing'}'`);
+    }
+    const width = Number(sessionState?.canvasWidth ?? 0);
+    const height = Number(sessionState?.canvasHeight ?? 0);
+    if (!(width > 0 && height > 0)) {
+        errors.push(`Expected non-zero canvas dimensions, got ${width}x${height}`);
+    }
+    if (validationErrors.length > 0) {
+        errors.push(`WebGPU validation errors: ${validationErrors.join(' | ')}`);
+    }
+    if (!report || report.passed !== true) {
+        errors.push(`Report did not pass for mode=${runSpec.mode} tier=${runSpec.tier}`);
+    }
+
+    let actualSpp = null;
+    if (typeof report?.spp === 'number') {
+        actualSpp = report.spp;
+    } else if (typeof report?.config?.bounceSamples === 'number') {
+        actualSpp = report.config.bounceSamples;
+    }
+
+    if (runSpec.expectedSpp !== null && runSpec.expectedSpp !== undefined) {
+        if (actualSpp === null) {
+            errors.push(`Missing spp in report for mode ${runSpec.mode} tier=${runSpec.tier} (expected ${runSpec.expectedSpp})`);
+        } else if (actualSpp !== runSpec.expectedSpp) {
+            errors.push(`Expected spp=${runSpec.expectedSpp} for mode ${runSpec.mode} tier=${runSpec.tier}, got ${actualSpp}`);
+        }
+    }
+
+    return {
+        valid: errors.length === 0,
+        actualSpp,
+        errors,
+    };
+}
