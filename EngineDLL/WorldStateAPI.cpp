@@ -1,4 +1,5 @@
 #include "WorldStateAPI.h"
+#include "Components/AnimationPlayer.h"
 #include "Components/Script.h"
 #include "Components/ScriptFilesystem.h"
 #include "Components/ScriptEventBus.h"
@@ -26,7 +27,7 @@ struct Event {
     std::string name, bytes, type_owner;
     StateValue lua_value;
 };
-constexpr u32 kWorldVersion = 1;
+constexpr u32 kWorldVersion = 2;
 constexpr u32 kWorldMagic = 0x53575250; // PRWS in little endian
 constexpr size_t kMaxBytes = 64 * 1024 * 1024;
 constexpr u32 kMaxItems = 131072;
@@ -182,22 +183,48 @@ bool navigation_task(Archive& ar, NavigationState& n) {
            (!t.path.empty() && t.next_waypoint < t.path.size() && t.speed > 0);
 }
 
+bool animation_state(Archive& ar, animation_player::player_snapshot& a) {
+    if (!ar.integer(a.clip_index) || !ar.real(a.speed) || !ar.real(a.time) ||
+        !ar.integer(a.playing) || a.playing > 1 ||
+        !ar.integer(a.loop) || a.loop > 1 ||
+        !ar.integer(a.step_index))
+        return false;
+    return ar.list(a.ik_goals, [&](animation_player::ik_goal_snapshot& g) {
+        return ar.integer(g.chain_index) &&
+            ar.real(g.target[0]) && ar.real(g.target[1]) && ar.real(g.target[2]) &&
+            ar.real(g.pole[0]) && ar.real(g.pole[1]) && ar.real(g.pole[2]) &&
+            ar.real(g.weight) && g.weight >= 0.f && g.weight <= 1.f &&
+            ar.integer(g.active) && g.active <= 1;
+    });
+}
+
 struct EntityState {
     std::string stable, script_type_owner;
     gp::entity_progress gameplay;
     Fields properties, type_fields;
     std::optional<NavigationState> navigation;
+    std::optional<animation_player::player_snapshot> animation;
 };
 
-bool entity_state(Archive& ar, EntityState& e) {
+bool entity_state(Archive& ar, EntityState& e, u32 version) {
     bool has_nav = e.navigation.has_value();
     if (!ar.str(e.stable) || e.stable.empty() || !ar.str(e.script_type_owner) ||
         !rules(ar, e.gameplay.machines) || !rules(ar, e.gameplay.triggers) ||
         !rules(ar, e.gameplay.tasks) || !state_fields(ar, e.properties) ||
         !state_fields(ar, e.type_fields) || !ar.flag(has_nav)) return false;
-    if (!has_nav) return true;
-    if (ar.reading) e.navigation.emplace();
-    return navigation_task(ar, *e.navigation);
+    if (has_nav) {
+        if (ar.reading) e.navigation.emplace();
+        if (!navigation_task(ar, *e.navigation)) return false;
+    }
+    if (version >= 2) {
+        bool has_anim = e.animation.has_value();
+        if (!ar.flag(has_anim)) return false;
+        if (has_anim) {
+            if (ar.reading) e.animation.emplace();
+            if (!animation_state(ar, *e.animation)) return false;
+        }
+    }
+    return true;
 }
 
 struct SceneState {
@@ -210,11 +237,11 @@ struct SceneState {
 
 bool scene_state(Archive& ar, SceneState& s) {
     u32 magic = kWorldMagic, version = kWorldVersion;
-    if (!ar.integer(magic) || magic != kWorldMagic || !ar.integer(version) || version != kWorldVersion)
+    if (!ar.integer(magic) || magic != kWorldMagic || !ar.integer(version) || (version != 1 && version != kWorldVersion))
         return reject("unsupported native world state format/version");
     if (!ar.integer(s.gameplay_frame) || !ar.integer(s.clock.frame) || !ar.real(s.clock.elapsed) ||
         !ar.real(s.clock.dt) || s.clock.elapsed < 0 || s.clock.dt < 0 || !state_fields(ar, s.shared) ||
-        !ar.list(s.entities, [&](auto& e) { return entity_state(ar, e); }) ||
+        !ar.list(s.entities, [&](auto& e) { return entity_state(ar, e, version); }) ||
         !ar.list(s.events, [&](Event& e) {
             return ar.str(e.name) && !e.name.empty() && e.name.find('\0') == std::string::npos &&
                    ar.str(e.type_owner) && (e.type_owner.empty() ? ar.str(e.bytes) : state_value(ar, e.lua_value, 0));
@@ -268,6 +295,10 @@ EDITOR_INTERFACE int WorldCaptureState(const u32* handles, const char* const* id
                 return -1;
             }
             e.navigation = NavigationState{nav::asset_hash(), *task};
+        }
+        animation_player::player_snapshot anim_snap{};
+        if (animation_player::capture_snapshot(handle, anim_snap)) {
+            e.animation = std::move(anim_snap);
         }
     }
     auto& backend = lua_backend::LuaBackend::instance();
@@ -370,6 +401,8 @@ EDITOR_INTERFACE int WorldRestoreState(const u32* handles, const char* const* id
             return reject("gameplay rule schema mismatch: " + e.stable);
         if (e.navigation && (!nav::has_asset() || e.navigation->source != nav::asset_hash()))
             return reject("navigation asset mismatch: " + e.stable);
+        if (e.animation && !animation_player::exists(game_entity::entity_id{ handle }))
+            return reject("missing animation player component: " + e.stable);
     }
     auto& backend = lua_backend::LuaBackend::instance();
     for (const auto& e : scene.events) if (!e.type_owner.empty()) {
@@ -389,6 +422,7 @@ EDITOR_INTERFACE int WorldRestoreState(const u32* handles, const char* const* id
                                                std::move(e.type_fields));
         if (e.navigation) nav::restore_task(handle, std::move(e.navigation->task));
         else nav::remove_entity(handle);
+        if (e.animation) animation_player::restore_snapshot(handle, *e.animation);
     }
     auto& bus = script::script_event_bus::instance();
     bus.discard_pending_events();

@@ -45,6 +45,10 @@ namespace primal::animation_player
 			// 最近一次求值（S2-T2.3 Snap/Bake/视口告警的引擎事实源）
 			std::vector<f32>	last_locals;	// joints*10（局部姿态）
 			std::vector<std::pair<u32, animation::ik_state>> last_ik_states;	// 链→状态
+			// 整数步事件时钟（S3-B4.6 / A03）
+			u64					step_index{ 0 };
+			std::vector<animation::anim_event> events;
+			std::vector<animation::anim_event> last_triggered_events;
 		};
 
 		std::mutex& state_mutex()
@@ -561,9 +565,28 @@ namespace primal::animation_player
 		for (auto& kv : states())
 		{
 			state& s{ kv.second };
+			s.last_triggered_events.clear();
 			if (s.playing)
 			{
+				const f32 prev_time{ s.time };
 				s.time += step_seconds * s.speed;
+				++s.step_index;
+				if (!s.events.empty())
+				{
+					const animation::clip_data* clip{ animation::get_clip((id::id_type)s.clip_id, s.clip_index) };
+					if (clip && clip->duration > 0.f)
+					{
+						const f32 prev_phase{ s.loop ? animation::wrap_time(*clip, prev_time) : prev_time };
+						const f32 curr_phase{ s.loop ? animation::wrap_time(*clip, s.time) : s.time };
+						std::vector<u32> hit_indices;
+						animation::collect_triggered_events(s.events, prev_phase, curr_phase,
+							clip->duration, s.loop != 0, hit_indices);
+						for (u32 idx : hit_indices)
+						{
+							if (idx < s.events.size()) s.last_triggered_events.push_back(s.events[idx]);
+						}
+					}
+				}
 				++active;
 			}
 		}
@@ -702,5 +725,91 @@ namespace primal::animation_player
 	u32 component::evaluate_with_ik(f32 time)
 	{
 		return primal::animation_player::evaluate_with_ik(*this, time);
+	}
+
+	bool set_events(component c, const animation::anim_event* events, u32 count)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		state* s{ find(c.get_id()) };
+		if (!s) return false;
+		s->events.clear();
+		s->last_triggered_events.clear();
+		if (events && count > 0)
+		{
+			s->events.assign(events, events + count);
+		}
+		return true;
+	}
+
+	u32 read_triggered_events(component c, animation::anim_event* out_events, u32 capacity)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		const state* s{ find(c.get_id()) };
+		if (!s) return 0;
+		const u32 total{ static_cast<u32>(s->last_triggered_events.size()) };
+		if (out_events && capacity > 0)
+		{
+			const u32 n{ total < capacity ? total : capacity };
+			for (u32 i = 0; i < n; ++i) out_events[i] = s->last_triggered_events[i];
+		}
+		return total;
+	}
+
+	u64 step_index(component c)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		const state* s{ find(c.get_id()) };
+		return s ? s->step_index : 0;
+	}
+
+	bool capture_snapshot(u64 entity_id, player_snapshot& out)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		const state* s{ find(entity_id) };
+		if (!s) return false;
+		out = player_snapshot{};
+		out.clip_index = s->clip_index;
+		out.speed = s->speed;
+		out.time = s->time;
+		out.playing = s->playing;
+		out.loop = s->loop;
+		out.step_index = s->step_index;
+		out.ik_goals.reserve(s->ik_goals.size());
+		for (const auto& g : s->ik_goals)
+		{
+			ik_goal_snapshot gs{};
+			gs.chain_index = g.chain_index;
+			for (int k = 0; k < 3; ++k) { gs.target[k] = g.target[k]; gs.pole[k] = g.pole[k]; }
+			gs.weight = g.weight;
+			gs.active = g.active;
+			out.ik_goals.push_back(gs);
+		}
+		return true;
+	}
+
+	bool restore_snapshot(u64 entity_id, const player_snapshot& in)
+	{
+		const std::lock_guard lock{ state_mutex() };
+		state* s{ find(entity_id) };
+		if (!s) return false;
+		s->clip_index = in.clip_index;
+		s->speed = in.speed;
+		s->time = in.time;
+		s->playing = in.playing;
+		s->loop = in.loop;
+		s->step_index = in.step_index;
+		s->last_triggered_events.clear();
+		s->ik_goals.clear();
+		s->ik_goals.reserve(in.ik_goals.size());
+		for (const auto& gs : in.ik_goals)
+		{
+			state::ik_goal g{};
+			g.chain_index = gs.chain_index;
+			for (int k = 0; k < 3; ++k) { g.target[k] = gs.target[k]; g.pole[k] = gs.pole[k]; }
+			g.weight = gs.weight;
+			g.active = gs.active;
+			s->ik_goals.push_back(g);
+		}
+		return true;
 	}
 } // namespace primal::animation_player

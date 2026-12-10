@@ -139,4 +139,14 @@ EDITOR_INTERFACE std::uint32_t AnimValidateBakedKinematics(const char* skeleton_
 EDITOR_INTERFACE std::uint32_t AnimReimportCheck(const char* skeleton_path, const char* layers_path,
 	const char* gltf_path, char* report_json, std::uint32_t report_capacity);
 
+// ---- S4-B4.6：整数步事件时钟接线（只增不改）----
+// 绑定实体动画事件列表（time 单位秒，name UTF-8，最多 63 字节）。
+EDITOR_INTERFACE std::uint32_t SetEntityAnimationEvents(std::uint64_t entity_id,
+	const float* times, const char* const* names, std::uint32_t count);
+
+// 读取最近一次 PipelineTick/TickAnimationPlayers 触发的事件。
+// out_names_buf 写入以 '\n' 分隔的触发事件名（'\0' 结尾）；返回本步触发总数。
+EDITOR_INTERFACE std::uint32_t ReadEntityAnimationTriggeredEvents(std::uint64_t entity_id,
+	float* out_times, std::uint32_t max_events, char* out_names_buf, std::uint32_t names_buf_cap);
+
 } // extern "C"

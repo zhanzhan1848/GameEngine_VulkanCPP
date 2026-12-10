@@ -2,6 +2,8 @@
 
 #include "ComponentsCommon.h"
 #include "../EngineAPI/AnimationPlayerComponent.h"
+#include "../Animation/AnimLayer.h"
+#include <vector>
 
 // character-animation S1：实体动画播放组件（骨架 + clip 引用与播放状态）。
 // 求值共用 Engine/Animation 的确定性 FK（编辑器预览 / Player / --headless 同一
@@ -102,4 +104,32 @@ namespace primal::animation_player
 	// 蒙皮矩阵缓存（最近一次 tick/evaluate 的结果；GPU Compute Skinning 上传源）。
 	// 返回矩阵 f32 数量（joints*16），无组件返回 0。
 	u32 cached_matrices(component c, const f32** out_matrices);
+
+	// ---- 整数步事件时钟与 WorldSession 状态快照（S3-B4.6 / A03）----
+	struct ik_goal_snapshot
+	{
+		u32 chain_index{ 0 };
+		f32 target[3]{};
+		f32 pole[3]{ 0.f, 1.f, 0.f };
+		f32 weight{ 1.f };
+		u32 active{ 1 };
+	};
+
+	struct player_snapshot
+	{
+		u32 clip_index{ 0 };
+		f32 speed{ 1.f };
+		f32 time{ 0.f };
+		u32 playing{ 1 };
+		u32 loop{ 1 };
+		u64 step_index{ 0 };
+		std::vector<ik_goal_snapshot> ik_goals;
+	};
+
+	bool set_events(component c, const animation::anim_event* events, u32 count);
+	u32 read_triggered_events(component c, animation::anim_event* out_events, u32 capacity);
+	u64 step_index(component c);
+
+	bool capture_snapshot(u64 entity_id, player_snapshot& out);
+	bool restore_snapshot(u64 entity_id, const player_snapshot& in);
 } // namespace primal::animation_player

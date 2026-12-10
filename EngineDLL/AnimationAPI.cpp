@@ -614,4 +614,53 @@ EDITOR_INTERFACE std::uint32_t AnimReimportCheck(const char* skeleton_path, cons
 	return finish_report(report, parsed, report_json, report_capacity);
 }
 
+EDITOR_INTERFACE std::uint32_t SetEntityAnimationEvents(std::uint64_t entity_id,
+	const float* times, const char* const* names, std::uint32_t count)
+{
+	using namespace primal;
+	animation_player::component c{ animation_player::animation_player_component_id{ static_cast<id::id_type>(entity_id) } };
+	std::vector<animation::anim_event> evs;
+	evs.reserve(count);
+	for (std::uint32_t i = 0; i < count; ++i)
+	{
+		animation::anim_event e{};
+		e.time = times ? times[i] : 0.f;
+		if (names && names[i])
+		{
+			std::strncpy(e.name, names[i], sizeof(e.name) - 1);
+			e.name[sizeof(e.name) - 1] = '\0';
+		}
+		evs.push_back(e);
+	}
+	return animation_player::set_events(c, evs.empty() ? nullptr : evs.data(), static_cast<u32>(evs.size())) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t ReadEntityAnimationTriggeredEvents(std::uint64_t entity_id,
+	float* out_times, std::uint32_t max_events, char* out_names_buf, std::uint32_t names_buf_cap)
+{
+	using namespace primal;
+	animation_player::component c{ animation_player::animation_player_component_id{ static_cast<id::id_type>(entity_id) } };
+	std::vector<animation::anim_event> evs(max_events > 0 ? max_events : 16);
+	const u32 total = animation_player::read_triggered_events(c, evs.data(), static_cast<u32>(evs.size()));
+	const u32 n = total < max_events ? total : max_events;
+	if (out_times)
+	{
+		for (u32 i = 0; i < n; ++i) out_times[i] = evs[i].time;
+	}
+	if (out_names_buf && names_buf_cap > 0)
+	{
+		std::string joined;
+		for (u32 i = 0; i < total && i < evs.size(); ++i)
+		{
+			if (i > 0) joined.push_back('\n');
+			joined += evs[i].name;
+		}
+		const size_t copy_len = joined.size() < static_cast<size_t>(names_buf_cap - 1)
+			? joined.size() : static_cast<size_t>(names_buf_cap - 1);
+		if (copy_len > 0) std::memcpy(out_names_buf, joined.data(), copy_len);
+		out_names_buf[copy_len] = '\0';
+	}
+	return total;
+}
+
 } // extern "C"

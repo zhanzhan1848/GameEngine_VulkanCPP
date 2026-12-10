@@ -5169,4 +5169,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Animation/TestAnimKinematics.cpp")
     add_executable(UnitTestAnimKinematics Animation/TestAnimKinematics.cpp)
     target_link_libraries(UnitTestAnimKinematics PRIVATE Engine)
     add_test(NAME UnitTestAnimKinematics COMMAND UnitTestAnimKinematics)
+
+    add_executable(UnitTestAnimWorldResume Animation/TestAnimWorldResume.cpp)
+    target_link_libraries(UnitTestAnimWorldResume PRIVATE Engine)
+    add_test(NAME UnitTestAnimWorldResume COMMAND UnitTestAnimWorldResume)
 endif()
