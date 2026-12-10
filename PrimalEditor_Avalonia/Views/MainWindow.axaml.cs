@@ -41,6 +41,13 @@ public partial class MainWindow : Window
         new Editors.Fluid.FluidWorkbenchWindow().Show(this);
     }
 
+    private void OnAnimReimportReport(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        foreach (var window in OwnedWindows)
+            if (window is AnimReimportRepairWindow) { window.Activate(); return; }
+        new AnimReimportRepairWindow().Show(this);
+    }
+
     private void InitializeThemeMenu()
     {
         foreach (var theme in Themes.EditorThemeRegistry.All)

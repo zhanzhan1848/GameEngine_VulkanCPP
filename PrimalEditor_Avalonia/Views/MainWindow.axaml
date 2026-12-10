@@ -87,6 +87,7 @@
                         </MenuItem.Icon>
                     </MenuItem>
                     <MenuItem Header="Fluid Workbench…" Click="OnFluidWorkbench"/>
+                    <MenuItem Header="Animation Reimport Report…" Click="OnAnimReimportReport"/>
                     <MenuItem Header="Toggle _Logger" Click="OnToggleLogger" InputGesture="F6"/>
                     <Separator/>
                     <!-- Editor UI skin (frontend only). Items are populated
