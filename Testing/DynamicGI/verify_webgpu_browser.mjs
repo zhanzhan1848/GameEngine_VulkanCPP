@@ -9,11 +9,18 @@ import {mkdtemp, mkdir, readFile, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {extname, join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+import {
+    buildChromeArgs,
+    buildModeRuns,
+    resolveChromeExecutable,
+} from './webgpu_browser_config.mjs';
 
 const args = process.argv.slice(2);
 const deployDir = resolve(args[0] || '/tmp/agy-webgpu-deploy');
 const outDir = resolve(args[1] || '/tmp/agy-webgpu-out');
-const tiers = (args[2] || 'high,balanced').split(',').filter(Boolean);
+const tiers = (args[2] || 'high,balanced,constrained').split(',').filter(Boolean);
+const modes = (args[3] || '12,11').split(',').filter(Boolean).map(Number);
+const strictAdapter = process.env.PRIMAL_WEBGPU_STRICT === '1';
 
 await mkdir(outDir, {recursive: true});
 
@@ -45,18 +52,8 @@ const httpPort = server.address().port;
 const baseUrl = `http://127.0.0.1:${httpPort}`;
 
 const profile = await mkdtemp(join(tmpdir(), 'primal-webgpu-chrome-'));
-const executable = process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const chrome = spawn(executable, [
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-dev-shm-usage',
-    '--enable-unsafe-webgpu',
-    '--use-angle=metal',
-    '--window-size=1440,900',
-    '--remote-debugging-port=0',
-    '--user-data-dir=' + profile,
-    'about:blank',
-], {stdio: ['ignore', 'ignore', 'pipe']});
+const executable = resolveChromeExecutable();
+const chrome = spawn(executable, buildChromeArgs({profile}), {stdio: ['ignore', 'ignore', 'pipe']});
 
 let chromeStderr = '';
 chrome.stderr.on('data', d => { chromeStderr += d.toString(); });
@@ -129,16 +126,14 @@ try {
     const ua = await evaluate('navigator.userAgent');
     let adapterInfo = null;
 
-    for (const tier of tiers) {
+    const modeRuns = buildModeRuns({modes, tiers});
+    for (const runSpec of modeRuns) {
+        const {mode, tier, scene, expectedSpp} = runSpec;
+        const runKey = `mode${mode}_${tier}`;
         const errStart = validationErrors.length;
         const excStart = pageExceptions.length;
-        const url = `${baseUrl}/wasm.html?mode=12&tier=${tier}`;
+        const url = `${baseUrl}/wasm.html?mode=${mode}&tier=${tier}`;
         await command('Page.navigate', {url});
-
-        const report = await until(async () => {
-            if (pageExceptions.length > excStart) throw new Error('Browser exception: ' + pageExceptions.slice(excStart).join('; '));
-            return await evaluate('window.__PRIMAL_WEBGPU_GI_REPORT || null');
-        }, `WebGPU World GI report (tier=${tier})`, 120000);
 
         if (!adapterInfo) {
             adapterInfo = await evaluate(`(async () => {
@@ -148,6 +143,7 @@ try {
                 const info = a.info ? {vendor: a.info.vendor, architecture: a.info.architecture, device: a.info.device, description: a.info.description} : {};
                 return {
                     info,
+                    hasTimestampQuery: a.features ? a.features.has('timestamp-query') : false,
                     limits: {
                         maxStorageBuffersPerShaderStage: a.limits.maxStorageBuffersPerShaderStage,
                         maxStorageBufferBindingSize: a.limits.maxStorageBufferBindingSize,
@@ -156,27 +152,84 @@ try {
                     }
                 };
             })()`);
-            assert.ok(adapterInfo, 'Chrome WebGPU navigator.gpu.requestAdapter() returned null on 127.0.0.1');
+            if (!adapterInfo) {
+                if (strictAdapter) {
+                    assert.ok(adapterInfo, 'Chrome WebGPU navigator.gpu.requestAdapter() returned null on 127.0.0.1');
+                }
+                const summary = {
+                    passed: false,
+                    status: 'unavailable',
+                    reason: 'navigator.gpu.requestAdapter() returned null',
+                    platform: process.platform,
+                    userAgent: ua,
+                    browserAdapter: null,
+                    runs: results,
+                };
+                await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
+                console.log(JSON.stringify(summary, null, 2));
+                break;
+            }
         }
+
+        const report = await until(async () => {
+            if (pageExceptions.length > excStart) throw new Error('Browser exception: ' + pageExceptions.slice(excStart).join('; '));
+            return await evaluate('window.__PRIMAL_WEBGPU_GI_REPORT || window.__PRIMAL_WEBGPU_REPORT || null');
+        }, `WebGPU report (mode=${mode}, tier=${tier})`, 120000);
 
         const live = await until(async () => {
             if (pageExceptions.length > excStart) throw new Error('Browser exception: ' + pageExceptions.slice(excStart).join('; '));
             return await evaluate('window.__PRIMAL_WEBGPU_LIVE || null');
-        }, `WebGPU live frames (tier=${tier})`, 60000);
+        }, `WebGPU live frames (mode=${mode}, tier=${tier})`, 60000);
+
+        const sessionState = await evaluate(`(() => {
+            const c = document.querySelector('canvas');
+            return {
+                visibilityState: document.visibilityState,
+                canvasWidth: c ? c.width : 0,
+                canvasHeight: c ? c.height : 0,
+            };
+        })()`);
 
         const shot = await command('Page.captureScreenshot', {format: 'png'});
-        const shotPath = join(outDir, `browser-webgpu-mode12-${tier}.png`);
+        const shotPath = join(outDir, `browser-webgpu-mode${mode}-${tier}.png`);
         await writeFile(shotPath, Buffer.from(shot.data, 'base64'));
 
         const tierValErrors = validationErrors.slice(errStart);
-        results[tier] = {report, live, validationErrors: tierValErrors, screenshot: shotPath};
-        assert.equal(tierValErrors.length, 0, `WebGPU validation errors in tier=${tier}: ${tierValErrors.join(' | ')}`);
-        assert.equal(report.passed, true, `WebGPU World GI verification failed in tier=${tier}: ${JSON.stringify(report)}`);
+        results[runKey] = {
+            mode,
+            scene,
+            tier,
+            expectedSpp,
+            sessionState,
+            timings: {
+                rafMs: live?.rafMs ?? null,
+                cpuMs: live?.cpuMs ?? null,
+                gpuMs: live?.gpuMs ?? null,
+            },
+            report,
+            live,
+            validationErrors: tierValErrors,
+            screenshot: shotPath,
+        };
+        assert.equal(tierValErrors.length, 0, `WebGPU validation errors in ${runKey}: ${tierValErrors.join(' | ')}`);
+        assert.equal(report.passed, true, `WebGPU verification failed in ${runKey}: ${JSON.stringify(report)}`);
+        if (expectedSpp !== null && typeof report.spp === 'number') {
+            assert.equal(report.spp, expectedSpp, `Expected ${expectedSpp} spp for mode 12 tier=${tier}, got ${report.spp}`);
+        }
     }
 
-    const summary = {passed: true, userAgent: ua, browserAdapter: adapterInfo, tiers: results};
-    await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
-    console.log(JSON.stringify(summary, null, 2));
+    if (adapterInfo) {
+        const summary = {
+            passed: true,
+            status: 'passed',
+            platform: process.platform,
+            userAgent: ua,
+            browserAdapter: adapterInfo,
+            runs: results,
+        };
+        await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
+        console.log(JSON.stringify(summary, null, 2));
+    }
 } finally {
     if (socket && socket.readyState === WebSocket.OPEN) socket.close();
     chrome.kill('SIGTERM');

@@ -1,0 +1,315 @@
+#pragma once
+
+#include "Engine/Common/CommonHeaders.h"
+#include "Engine/Graphics/RHI/Core/FrameSlotCompletion.h"
+
+#include <array>
+#include <cstdint>
+
+namespace primal::graphics::rhi {
+
+enum class ResourceOwner : u32 {
+    SurfaceCache = 0,
+    Nanite = 1,
+    RenderGraph = 2,
+    Upload = 3,
+    History = 4,
+    Other = 5,
+    Count = 6
+};
+
+enum class ResourceBindingKind : u8 {
+    Primary = 0,
+    View = 1,
+    Import = 2,
+    Alias = 3
+};
+
+enum class ResourceLedgerEventKind : u8 {
+    CreateSucceeded = 0,
+    CreateFailed = 1,
+    Bind = 2,
+    LastUseSubmit = 3,
+    LogicalRelease = 4,
+    RetireCompleted = 5,
+    PhysicalBlockReturned = 6,
+    HeapSample = 7
+};
+
+struct ResourceLedgerEvent {
+    ResourceLedgerEventKind kind = ResourceLedgerEventKind::CreateSucceeded;
+    ResourceOwner owner = ResourceOwner::Other;
+    u64 handleId = 0;
+    u32 generation = 0;
+    u64 backingId = 0;
+    u64 frame = 0;
+    u32 frameSlot = 0;
+    u64 completionTicket = 0;
+    u64 bytes = 0;
+};
+
+struct OwnerLedgerStats {
+    u64 liveHandles = 0;
+    u64 liveBytes = 0;
+    u64 retiringHandles = 0;
+    u64 retiringBytes = 0;
+    u64 peakLiveBytes = 0;
+    u64 peakInFlightBytes = 0;
+    u64 createFailureCount = 0;
+};
+
+struct GlobalLedgerStats {
+    u64 liveHandles = 0;
+    u64 liveLogicalBytes = 0;
+    u64 retiringHandles = 0;
+    u64 retiringLogicalBytes = 0;
+    u64 physicalCommittedBytes = 0;
+    u64 physicalFreeBytes = 0;
+    u64 peakLiveLogicalBytes = 0;
+    u64 peakPhysicalCommittedBytes = 0;
+    u64 deduplicatedAliasCount = 0;
+    u64 duplicateReleaseCount = 0;
+    u64 createFailureCount = 0;
+};
+
+struct HeapSampleStats {
+    double lastIntervalMs = 0.0;
+    u64 lastDriverUsageBytes = 0;
+    u64 lastDriverBudgetBytes = 0;
+    u64 lastProcessRssBytes = 0;
+    u64 observedMaxDriverUsageBytes = 0;
+    u64 observedMaxProcessRssBytes = 0;
+    bool budgetAvailable = false;
+    u64 missingBudgetSampleCount = 0;
+};
+
+/// P0 RHI resource ledger tracking ownership, backing deduplication, deferred retirement,
+/// per-event high watermarks, and heap polling samples. Reuses primal::utl::vector.
+class RHIResourceLedger {
+public:
+    u64 OnCreateSucceeded(ResourceOwner owner,
+                          u64 backingId,
+                          u64 logicalBytes,
+                          u64 physicalBytes,
+                          ResourceBindingKind kind,
+                          u64 frame,
+                          u64 completionTicket) {
+        const u64 handleId = ++nextHandleId_;
+        const u32 generation = 1;
+
+        HandleEntry entry{};
+        entry.handleId = handleId;
+        entry.generation = generation;
+        entry.owner = owner;
+        entry.backingId = backingId;
+        entry.logicalBytes = logicalBytes;
+        entry.kind = kind;
+        entry.state = HandleState::Live;
+        handles_.push_back(entry);
+
+        bool backingFound = false;
+        for (u64 i = 0; i < backings_.size(); ++i) {
+            if (backings_[i].backingId == backingId) {
+                backings_[i].refCount++;
+                backingFound = true;
+                break;
+            }
+        }
+        if (!backingFound) {
+            BackingEntry b{};
+            b.backingId = backingId;
+            b.physicalBytes = physicalBytes;
+            b.refCount = 1;
+            b.committed = true;
+            backings_.push_back(b);
+            global_.physicalCommittedBytes += physicalBytes;
+            if (global_.physicalCommittedBytes > global_.peakPhysicalCommittedBytes) {
+                global_.peakPhysicalCommittedBytes = global_.physicalCommittedBytes;
+            }
+        } else if (kind != ResourceBindingKind::Primary) {
+            global_.deduplicatedAliasCount++;
+        }
+
+        global_.liveHandles++;
+        global_.liveLogicalBytes += logicalBytes;
+        if (global_.liveLogicalBytes > global_.peakLiveLogicalBytes) {
+            global_.peakLiveLogicalBytes = global_.liveLogicalBytes;
+        }
+
+        auto& os = ownerStats_[static_cast<u32>(owner)];
+        os.liveHandles++;
+        os.liveBytes += logicalBytes;
+        if (os.liveBytes > os.peakLiveBytes) {
+            os.peakLiveBytes = os.liveBytes;
+        }
+        const u64 inFlight = os.liveBytes + os.retiringBytes;
+        if (inFlight > os.peakInFlightBytes) {
+            os.peakInFlightBytes = inFlight;
+        }
+
+        RecordEvent({ResourceLedgerEventKind::CreateSucceeded, owner, handleId, generation,
+                     backingId, frame, 0, completionTicket, logicalBytes});
+        return handleId;
+    }
+
+    void OnCreateFailed(ResourceOwner owner, u64 requestedBytes, u64 frame) {
+        global_.createFailureCount++;
+        ownerStats_[static_cast<u32>(owner)].createFailureCount++;
+        RecordEvent({ResourceLedgerEventKind::CreateFailed, owner, 0, 0, 0, frame, 0, 0, requestedBytes});
+    }
+
+    void OnBind(u64 handleId, u64 frame) {
+        if (auto* h = FindHandle(handleId)) {
+            RecordEvent({ResourceLedgerEventKind::Bind, h->owner, h->handleId, h->generation,
+                         h->backingId, frame, 0, 0, h->logicalBytes});
+        }
+    }
+
+    void OnLastUseSubmit(u64 handleId, u64 frame, u32 frameSlot, u64 completionTicket) {
+        if (auto* h = FindHandle(handleId)) {
+            h->lastUseTicket = completionTicket;
+            RecordEvent({ResourceLedgerEventKind::LastUseSubmit, h->owner, h->handleId, h->generation,
+                         h->backingId, frame, frameSlot, completionTicket, h->logicalBytes});
+        }
+    }
+
+    bool OnLogicalRelease(u64 handleId, u64 frame, u32 frameSlot, u64 retireTicket) {
+        auto* h = FindHandle(handleId);
+        if (!h || h->state != HandleState::Live) {
+            global_.duplicateReleaseCount++;
+            return false;
+        }
+        h->state = HandleState::Retiring;
+        h->retireTicket = retireTicket;
+
+        global_.liveHandles--;
+        global_.liveLogicalBytes -= h->logicalBytes;
+        global_.retiringHandles++;
+        global_.retiringLogicalBytes += h->logicalBytes;
+
+        auto& os = ownerStats_[static_cast<u32>(h->owner)];
+        os.liveHandles--;
+        os.liveBytes -= h->logicalBytes;
+        os.retiringHandles++;
+        os.retiringBytes += h->logicalBytes;
+
+        RecordEvent({ResourceLedgerEventKind::LogicalRelease, h->owner, h->handleId, h->generation,
+                     h->backingId, frame, frameSlot, retireTicket, h->logicalBytes});
+        return true;
+    }
+
+    void OnRetireCompleted(u64 completedTicket, u64 frame) {
+        for (u64 i = 0; i < handles_.size(); ++i) {
+            auto& h = handles_[i];
+            if (h.state == HandleState::Retiring && h.retireTicket <= completedTicket) {
+                h.state = HandleState::Retired;
+                global_.retiringHandles--;
+                global_.retiringLogicalBytes -= h.logicalBytes;
+
+                auto& os = ownerStats_[static_cast<u32>(h.owner)];
+                os.retiringHandles--;
+                os.retiringBytes -= h.logicalBytes;
+
+                for (u64 b = 0; b < backings_.size(); ++b) {
+                    if (backings_[b].backingId == h.backingId && backings_[b].refCount > 0) {
+                        backings_[b].refCount--;
+                        break;
+                    }
+                }
+                RecordEvent({ResourceLedgerEventKind::RetireCompleted, h.owner, h.handleId, h.generation,
+                             h.backingId, frame, 0, completedTicket, h.logicalBytes});
+            }
+        }
+    }
+
+    void OnPhysicalBlockReturned(u64 backingId, u64 returnedBytes, u64 frame) {
+        for (u64 b = 0; b < backings_.size(); ++b) {
+            if (backings_[b].backingId == backingId && backings_[b].committed && backings_[b].refCount == 0) {
+                backings_[b].committed = false;
+                if (global_.physicalCommittedBytes >= returnedBytes) {
+                    global_.physicalCommittedBytes -= returnedBytes;
+                } else {
+                    global_.physicalCommittedBytes = 0;
+                }
+                global_.physicalFreeBytes += returnedBytes;
+                RecordEvent({ResourceLedgerEventKind::PhysicalBlockReturned, ResourceOwner::Other,
+                             0, 0, backingId, frame, 0, 0, returnedBytes});
+                break;
+            }
+        }
+    }
+
+    void OnHeapSample(double intervalMs,
+                      u64 driverUsageBytes,
+                      u64 driverBudgetBytes,
+                      bool budgetAvailable,
+                      u64 processRssBytes,
+                      u64 frame) {
+        heap_.lastIntervalMs = intervalMs;
+        heap_.lastDriverUsageBytes = driverUsageBytes;
+        heap_.lastDriverBudgetBytes = driverBudgetBytes;
+        heap_.lastProcessRssBytes = processRssBytes;
+        heap_.budgetAvailable = budgetAvailable;
+        if (!budgetAvailable) {
+            heap_.missingBudgetSampleCount++;
+        }
+        if (driverUsageBytes > heap_.observedMaxDriverUsageBytes) {
+            heap_.observedMaxDriverUsageBytes = driverUsageBytes;
+        }
+        if (processRssBytes > heap_.observedMaxProcessRssBytes) {
+            heap_.observedMaxProcessRssBytes = processRssBytes;
+        }
+        RecordEvent({ResourceLedgerEventKind::HeapSample, ResourceOwner::Other,
+                     0, 0, 0, frame, 0, 0, driverUsageBytes});
+    }
+
+    const GlobalLedgerStats& GetGlobalStats() const { return global_; }
+    const OwnerLedgerStats& GetOwnerStats(ResourceOwner owner) const {
+        return ownerStats_[static_cast<u32>(owner)];
+    }
+    const HeapSampleStats& GetHeapStats() const { return heap_; }
+    const primal::utl::vector<ResourceLedgerEvent>& GetEvents() const { return events_; }
+
+private:
+    enum class HandleState : u8 { Live = 0, Retiring = 1, Retired = 2 };
+
+    struct HandleEntry {
+        u64 handleId = 0;
+        u32 generation = 0;
+        ResourceOwner owner = ResourceOwner::Other;
+        u64 backingId = 0;
+        u64 logicalBytes = 0;
+        ResourceBindingKind kind = ResourceBindingKind::Primary;
+        HandleState state = HandleState::Live;
+        u64 lastUseTicket = 0;
+        u64 retireTicket = 0;
+    };
+
+    struct BackingEntry {
+        u64 backingId = 0;
+        u64 physicalBytes = 0;
+        u32 refCount = 0;
+        bool committed = false;
+    };
+
+    HandleEntry* FindHandle(u64 handleId) {
+        for (u64 i = 0; i < handles_.size(); ++i) {
+            if (handles_[i].handleId == handleId) return &handles_[i];
+        }
+        return nullptr;
+    }
+
+    void RecordEvent(const ResourceLedgerEvent& ev) {
+        events_.push_back(ev);
+    }
+
+    u64 nextHandleId_ = 0;
+    GlobalLedgerStats global_{};
+    std::array<OwnerLedgerStats, static_cast<size_t>(ResourceOwner::Count)> ownerStats_{};
+    HeapSampleStats heap_{};
+    primal::utl::vector<HandleEntry> handles_;
+    primal::utl::vector<BackingEntry> backings_;
+    primal::utl::vector<ResourceLedgerEvent> events_;
+};
+
+} // namespace primal::graphics::rhi

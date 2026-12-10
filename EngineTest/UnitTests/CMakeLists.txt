@@ -329,6 +329,25 @@ set_target_properties(UnitD3D12BindSlotMirror PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
 )
 
+# P0 跨后端基线：RHI 资源账本 / D3D12 时间戳状态机 / Metal encoder 计时单测
+foreach(_p0_test_spec
+        "UnitRHIResourceLedger;RHI/Core/TestRHIResourceLedger.cpp"
+        "UnitD3D12TimestampTracker;RHI/D3D12/TestD3D12TimestampTracker.cpp"
+        "UnitMetalEncoderTiming;RHI/Metal/TestMetalEncoderTiming.cpp")
+    list(GET _p0_test_spec 0 _p0_name)
+    list(GET _p0_test_spec 1 _p0_src)
+    add_executable(${_p0_name} ${_p0_src})
+    target_include_directories(${_p0_name} PRIVATE
+        ${CMAKE_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/Engine
+        ${CMAKE_SOURCE_DIR}/Engine/Common
+    )
+    add_test(NAME ${_p0_name} COMMAND ${_p0_name})
+    set_target_properties(${_p0_name} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
+    )
+endforeach()
+
 # R21-C：描述符帧槽线性分配 + 槽纪元策略（header-only 平台中立模型，
 # Windows 生产侧 D3D12DescriptorHeapManager 同源引用）——所有平台编译运行。
 add_executable(UnitD3D12DescriptorSlotPolicy RHI/D3D12/TestD3D12DescriptorSlotPolicy.cpp)

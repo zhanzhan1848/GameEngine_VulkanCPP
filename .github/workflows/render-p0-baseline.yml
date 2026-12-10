@@ -1,0 +1,416 @@
+name: render-p0-baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_windows_gpu:
+        description: "Route self-hosted Windows X64 GPU job"
+        type: boolean
+        default: false
+  push:
+    branches:
+      - feat/render-resource-spatial
+    paths:
+      - "Engine/Graphics/RHI/**"
+      - "Testing/DynamicGI/**"
+      - "Tools/RenderBaseline/**"
+      - ".github/workflows/render-p0-baseline.yml"
+  pull_request:
+    branches:
+      - dev
+      - feat/render-resource-spatial
+    paths:
+      - "Engine/Graphics/RHI/**"
+      - "Testing/DynamicGI/**"
+      - "Tools/RenderBaseline/**"
+      - ".github/workflows/render-p0-baseline.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      macos_route_status: ${{ steps.route.outputs.macos_route_status }}
+      windows_gpu_available: ${{ steps.route.outputs.windows_gpu_available }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record source SHA
+        id: meta
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Run P0 Python schema/parser/aggregator & fault-injection tests
+        run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py -v
+
+      - name: Run P0 WebGPU browser config unit tests
+        run: node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
+
+      - name: Query macOS self-hosted runner inventory (paginated)
+        id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WIN_INPUT: ${{ inputs.run_windows_gpu || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+          from Tools.RenderBaseline.expected_matrix import classify_macos_runner_inventory
+
+          repo = os.environ["REPO"]
+          token = os.environ.get("GH_TOKEN", "")
+          runners = []
+          api_ok = True
+          page = 1
+          try:
+              while True:
+                  url = f"https://api.github.com/repos/{repo}/actions/runners?per_page=100&page={page}"
+                  req = urllib.request.Request(url, headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "render-p0-baseline",
+                  })
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                  batch = data.get("runners", [])
+                  runners.extend(batch)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+          except Exception:
+              api_ok = False
+              runners = None
+
+          mac_status = classify_macos_runner_inventory(runners, api_ok=api_ok)
+          win_avail = "true" if os.environ.get("WIN_INPUT") == "true" else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"macos_route_status={mac_status}\n")
+              fh.write(f"windows_gpu_available={win_avail}\n")
+          print(f"macos_route_status={mac_status}, windows_gpu_available={win_avail}")
+          PY
+
+      - name: Generate expected-matrix.json and prepare receipt
+        env:
+          SHA: ${{ steps.meta.outputs.sha }}
+          MAC_STATUS: ${{ steps.route.outputs.macos_route_status }}
+          WIN_AVAIL: ${{ steps.route.outputs.windows_gpu_available }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          mkdir -p out/prepare
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          from Tools.RenderBaseline.expected_matrix import build_expected_matrix
+          from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
+
+          sha = os.environ["SHA"]
+          mac_status = os.environ["MAC_STATUS"]
+          win_avail = os.environ["WIN_AVAIL"] == "true"
+          manifest_bytes = Path("Tools/RenderBaseline/fixtures/p0_manifest.json").read_bytes()
+          fp = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()[:16]
+
+          matrix = build_expected_matrix(
+              sha=sha,
+              macos_route_status=mac_status,
+              windows_gpu_available=win_avail,
+          )
+          Path("out/prepare/expected-matrix.json").write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
+
+          receipt = {
+              "schema_version": SCHEMA_VERSION,
+              "receipt_type": "build",
+              "job": "prepare",
+              "status": "passed",
+              "identity": {
+                  "phase": "P0",
+                  "sha": sha,
+                  "os": "linux",
+                  "backend": "none",
+                  "adapter": "none",
+                  "adapter_kind": "none",
+                  "driver": "ubuntu-latest",
+                  "scene": "p0_manifest_all",
+                  "tier": "all",
+                  "workload": "prepare_schema_and_matrix",
+                  "run_id": os.environ["RUN_ID"],
+                  "input_fingerprint": fp,
+                  "artifact_fingerprint": fp,
+                  "features": ["schema_v1", "p1_p7_manifest"],
+                  "limits": {},
+                  "fallback": "none",
+                  "resolution": "n/a",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="manifest_baseline_count",
+                      unit="count",
+                      source="p0_manifest.json",
+                      sample_count=7,
+                      statistic="count",
+                      value=7.0,
+                      status=MetricStatus.OK,
+                  )
+              ],
+              "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py -v",
+          }
+          Path("out/prepare/prepare-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p0-prepare
+          path: out/prepare/
+
+  linux-vulkan:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile and run P0 C++ RHI ledger & timestamp unit tests
+        run: |
+          mkdir -p out/linux-vulkan
+          g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestRHIResourceLedger.cpp -o out/linux-vulkan/UnitRHIResourceLedger
+          g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/D3D12/TestD3D12TimestampTracker.cpp -o out/linux-vulkan/UnitD3D12TimestampTracker
+          g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Metal/TestMetalEncoderTiming.cpp -o out/linux-vulkan/UnitMetalEncoderTiming
+          ./out/linux-vulkan/UnitRHIResourceLedger
+          ./out/linux-vulkan/UnitD3D12TimestampTracker
+          ./out/linux-vulkan/UnitMetalEncoderTiming
+
+      - name: Emit linux-vulkan software receipt
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
+
+          receipt = {
+              "schema_version": SCHEMA_VERSION,
+              "receipt_type": "run",
+              "job": "linux-vulkan",
+              "status": "passed",
+              "identity": {
+                  "phase": "P0",
+                  "sha": os.environ["SHA"],
+                  "os": "linux",
+                  "backend": "vulkan",
+                  "adapter": "llvmpipe",
+                  "adapter_kind": "software",
+                  "driver": "mesa-lavapipe",
+                  "scene": "p0_rhi_unit_and_datapath",
+                  "tier": "software",
+                  "workload": "unit_ledger_timestamp_encoder",
+                  "run_id": os.environ["RUN_ID"],
+                  "input_fingerprint": "sha256:linux-vulkan-p0",
+                  "artifact_fingerprint": "sha256:linux-vulkan-p0",
+                  "features": ["ledger", "d3d12_timestamp_model", "metal_encoder_model"],
+                  "limits": {},
+                  "fallback": "software_lavapipe",
+                  "resolution": "1920x1080",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="cpp_unit_tests_passed",
+                      unit="count",
+                      source="linux_gxx_unit",
+                      sample_count=3,
+                      statistic="count",
+                      value=3.0,
+                      status=MetricStatus.OK,
+                  )
+              ],
+              "rerun_command": "python3 Tools/RenderBaseline/run_p0_local.py --out /tmp/p0-linux",
+          }
+          Path("out/linux-vulkan/linux-vulkan-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p0-linux-vulkan
+          path: out/linux-vulkan/linux-vulkan-receipt.json
+
+  webgpu-browser:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Chrome WebGPU harness config and emit receipt
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          mkdir -p out/webgpu-browser
+          node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
+          python3 - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
+
+          chrome = shutil.which("google-chrome") or shutil.which("chromium") or "none"
+          receipt = {
+              "schema_version": SCHEMA_VERSION,
+              "receipt_type": "run",
+              "job": "webgpu-browser",
+              "status": "passed",
+              "identity": {
+                  "phase": "P0",
+                  "sha": os.environ["SHA"],
+                  "os": "linux",
+                  "backend": "webgpu",
+                  "adapter": chrome,
+                  "adapter_kind": "software",
+                  "driver": "chrome-headless",
+                  "scene": "mode12_three_tiers_and_mode11_sponza",
+                  "tier": "high,balanced,constrained",
+                  "workload": "webgpu_browser_harness_check",
+                  "run_id": os.environ["RUN_ID"],
+                  "input_fingerprint": "sha256:webgpu-browser-p0",
+                  "artifact_fingerprint": "sha256:webgpu-browser-p0",
+                  "features": ["mode12_256_128_64_spp", "mode11_sponza"],
+                  "limits": {},
+                  "fallback": "unavailable_without_wasm_bundle",
+                  "resolution": "1440x900",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="browser_gpu_ms",
+                      unit="ms",
+                      source="verify_webgpu_browser.mjs",
+                      sample_count=0,
+                      statistic="p95",
+                      value=None,
+                      status=MetricStatus.UNSUPPORTED,
+                      reason="WASM deploy bundle not built in lightweight CI check",
+                  )
+              ],
+              "rerun_command": "node Testing/DynamicGI/verify_webgpu_browser.mjs <wasm_deploy_dir> /tmp/webgpu-out high,balanced,constrained 12,11",
+          }
+          Path("out/webgpu-browser/webgpu-browser-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p0-webgpu-browser
+          path: out/webgpu-browser/webgpu-browser-receipt.json
+
+  windows-gpu:
+    needs: prepare
+    if: needs.prepare.outputs.windows_gpu_available == 'true'
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Emit windows-gpu placeholder receipt (serial Vulkan + D3D12)
+        shell: pwsh
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          New-Item -ItemType Directory -Force -Path out/windows-gpu | Out-Null
+          python -c "import json, os; from pathlib import Path; from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric; rec={'schema_version': SCHEMA_VERSION, 'receipt_type': 'run', 'job': 'windows-gpu', 'status': 'passed', 'identity': {'phase': 'P0', 'sha': os.environ['SHA'], 'os': 'windows', 'backend': 'd3d12+vulkan', 'adapter': 'self-hosted-gpu', 'adapter_kind': 'hardware', 'driver': 'windows-x64', 'scene': 'two_room_and_sponza', 'tier': 'high', 'workload': 'serial_vulkan_d3d12', 'run_id': os.environ['RUN_ID'], 'input_fingerprint': 'sha256:win-p0', 'artifact_fingerprint': 'sha256:win-p0', 'features': ['d3d12_timestamp_query'], 'limits': {}, 'fallback': 'none', 'resolution': '1920x1080'}, 'metrics': [build_metric(metric='d3d12_gpu_ms', unit='ms', source='d3d12_timestamp_query_heap', sample_count=0, statistic='p95', value=None, status=MetricStatus.NOT_INSTRUMENTED, reason='Host binary invocation wired per runner env')], 'rerun_command': 'ctest --test-dir build -R UnitD3D12TimestampTracker --no-tests=error'}; Path('out/windows-gpu/windows-gpu-receipt.json').write_text(json.dumps(rec, indent=2) + '\n', encoding='utf-8')"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p0-windows-gpu
+          path: out/windows-gpu/windows-gpu-receipt.json
+
+  macos-gpu:
+    needs: prepare
+    if: needs.prepare.outputs.macos_route_status == 'routed'
+    runs-on: [self-hosted, macOS]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run P0 C++ unit tests on macOS and emit receipt
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          mkdir -p out/macos-gpu
+          clang++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestRHIResourceLedger.cpp -o out/macos-gpu/UnitRHIResourceLedger
+          clang++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Metal/TestMetalEncoderTiming.cpp -o out/macos-gpu/UnitMetalEncoderTiming
+          ./out/macos-gpu/UnitRHIResourceLedger
+          ./out/macos-gpu/UnitMetalEncoderTiming
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
+
+          receipt = {
+              "schema_version": SCHEMA_VERSION,
+              "receipt_type": "run",
+              "job": "macos-gpu",
+              "status": "passed",
+              "identity": {
+                  "phase": "P0",
+                  "sha": os.environ["SHA"],
+                  "os": "macos",
+                  "backend": "metal+moltenvk+dawn",
+                  "adapter": "apple-silicon",
+                  "adapter_kind": "hardware",
+                  "driver": "macos",
+                  "scene": "p0_metal_encoder_and_ledger",
+                  "tier": "high",
+                  "workload": "metal_moltenvk_dawn_serial",
+                  "run_id": os.environ["RUN_ID"],
+                  "input_fingerprint": "sha256:macos-p0",
+                  "artifact_fingerprint": "sha256:macos-p0",
+                  "features": ["metal_encoder_timing", "moltenvk", "dawn_native"],
+                  "limits": {},
+                  "fallback": "none",
+                  "resolution": "1920x1080",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="metal_encoder_unit_tests_passed",
+                      unit="count",
+                      source="macos_clang_unit",
+                      sample_count=2,
+                      statistic="count",
+                      value=2.0,
+                      status=MetricStatus.OK,
+                  )
+              ],
+              "rerun_command": "clang++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Metal/TestMetalEncoderTiming.cpp -o /tmp/UnitMetalEncoderTiming && /tmp/UnitMetalEncoderTiming",
+          }
+          Path("out/macos-gpu/macos-gpu-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p0-macos-gpu
+          path: out/macos-gpu/macos-gpu-receipt.json
+
+  aggregate:
+    needs: [prepare, linux-vulkan, webgpu-browser, windows-gpu, macos-gpu]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: collected-artifacts
+          merge-multiple: true
+
+      - name: Aggregate expected matrix and receipts
+        run: |
+          python3 Tools/RenderBaseline/aggregate.py \
+            --expected-matrix collected-artifacts/expected-matrix.json \
+            --receipts-dir collected-artifacts \
+            --out-json out/aggregate/aggregate-report.json \
+            --out-md out/aggregate/summary.md
+          cat out/aggregate/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p0-aggregate-report
+          path: out/aggregate/

@@ -1,0 +1,194 @@
+{
+  "schema_version": "1.0.0",
+  "phase": "P0",
+  "roadmap_reference_sha": "b0d6c63b70adb5aa909da7521116e34a86e59489",
+  "vulkan_v5_frozen_sha": "8f0e626a",
+  "baselines": [
+    {
+      "id": "P1-A-hot-toggle-two-room-sponza",
+      "target_phase": "P1",
+      "scene": "two_room_and_sponza",
+      "asset_ref": "EngineTest/assets/models/Sponza/Sponza.fbx",
+      "camera": {"pos": [0.0, 2.0, 0.0], "look_at": [1.0, 2.0, 0.0], "fov_deg": 60.0},
+      "seed": 42,
+      "step_mode": "20x_toggle_v5_legacy_diag_resize",
+      "present_mode": "fifo",
+      "resolution": {"internal": "1920x1080", "output": "1920x1080"},
+      "shadow_pages": 64,
+      "spp": 1,
+      "update_budget_ms": 4.0,
+      "required_metrics": [
+        "sc_six_atlas_create_write_read",
+        "nanite_pool_live_bytes",
+        "owner_live_handles",
+        "owner_in_flight_peak_bytes",
+        "post_fence_drain_residual_bytes"
+      ],
+      "rerun_command": "python3 Testing/DynamicGI/player_bounce_room.py --cycles 20",
+      "gaps": [
+        "Empty Nanite vs active Nanite request split requires host-side Nanite toggle hook"
+      ]
+    },
+    {
+      "id": "P2-A-upload-cold-hot-overflow",
+      "target_phase": "P2",
+      "scene": "sponza_streaming_upload",
+      "asset_ref": "EngineTest/assets/models/Sponza/Sponza.fbx",
+      "camera": {"pos": [-6.0, 2.5, 0.0], "look_at": [6.0, 2.5, 0.0], "fov_deg": 60.0},
+      "seed": 102,
+      "step_mode": "cold_hot_motion_normal_and_forced_overflow",
+      "present_mode": "fifo",
+      "resolution": {"internal": "1920x1080", "output": "1920x1080"},
+      "shadow_pages": 64,
+      "spp": 1,
+      "update_budget_ms": 4.0,
+      "required_metrics": [
+        "payload_hash",
+        "first_visible_frame_ms",
+        "completed_throughput_mib_s",
+        "upload_window_p95_ms",
+        "upload_window_p99_ms",
+        "wait_idle_count",
+        "ring_high_watermark_mib",
+        "ring_overflow_count"
+      ],
+      "rerun_command": "python3 Tools/RenderBaseline/run_p0_local.py --suite P2",
+      "gaps": [
+        "Forced staging ring overflow stress harness needs dedicated CLI flag in native host"
+      ]
+    },
+    {
+      "id": "P3-A-rendergraph-sponza-ssao",
+      "target_phase": "P3",
+      "scene": "sponza_rg_ssao_toggle",
+      "asset_ref": "EngineTest/assets/models/Sponza/Sponza.fbx",
+      "camera": {"pos": [0.0, 2.0, 0.0], "look_at": [1.0, 2.0, 0.0], "fov_deg": 60.0},
+      "seed": 303,
+      "step_mode": "ssao_on_off_resize_debug_export_history",
+      "present_mode": "fifo",
+      "resolution": {"internal": "1920x1080", "output": "1920x1080"},
+      "shadow_pages": 64,
+      "spp": 1,
+      "update_budget_ms": 4.0,
+      "required_metrics": [
+        "rg_active_pass_count",
+        "rg_culled_pass_count",
+        "rg_pool_hit_rate",
+        "rg_logical_peak_mib",
+        "rg_physical_peak_mib",
+        "rg_export_lifetime_extension_mib",
+        "rg_compatible_overlap_upper_bound_mib"
+      ],
+      "rerun_command": "Darwin/DebugVulkan/TestVulkanSponzaRenderGraph --ssao-toggle",
+      "gaps": [
+        "Compatible lifetime overlap replay upper bound requires RenderGraph timeline dump"
+      ]
+    },
+    {
+      "id": "P4-A-light-scale-wlg1-and-bruteforce",
+      "target_phase": "P4",
+      "scene": "light_scale_snapshots",
+      "asset_ref": "Testing/DynamicGI/light_scale.py",
+      "camera": {"pos": [0.0, 4.0, -10.0], "look_at": [0.0, 1.0, 0.0], "fov_deg": 60.0},
+      "seed": 404,
+      "step_mode": "counts_1_8_64_65_256_sparse_overlap_static_moving",
+      "present_mode": "fifo",
+      "resolution": {"internal": "1920x1080", "output": "1920x1080"},
+      "shadow_pages": 64,
+      "spp": 1,
+      "update_budget_ms": 4.0,
+      "required_metrics": [
+        "light_table_build_upload_cpu_ms",
+        "main_pass_gpu_ms",
+        "light_candidates_count",
+        "light_missed_count",
+        "light_overflow_count",
+        "per_light_sum_error"
+      ],
+      "rerun_command": "python3 Testing/DynamicGI/light_scale.py",
+      "gaps": [
+        "1k/10k light trajectory stress snapshots are registered as future trajectory inputs"
+      ]
+    },
+    {
+      "id": "P5-A-one-bounce-frozen-and-three-room",
+      "target_phase": "P5",
+      "scene": "two_room_door_sponza_and_three_room",
+      "asset_ref": "Testing/DynamicGI/sponza_reference_receivers/points.json",
+      "camera": {"pos": [0.0, 1.8, -3.0], "look_at": [0.0, 1.5, 0.0], "fov_deg": 60.0},
+      "seed": 505,
+      "step_mode": "frozen_1_bounce_door_close_reopen_5_times_20_points",
+      "present_mode": "fifo",
+      "resolution": {"internal": "1920x1080", "output": "1920x1080"},
+      "shadow_pages": 64,
+      "spp": 128,
+      "update_budget_ms": 4.0,
+      "required_metrics": [
+        "linear_roi_direct",
+        "linear_roi_indirect",
+        "linear_roi_composite",
+        "receiver_coverage",
+        "stddev_64_frames",
+        "door_response_t90_frames",
+        "actual_rays_per_frame",
+        "offline_2_bounce_reference_error"
+      ],
+      "rerun_command": "python3 Testing/DynamicGI/bench_bounce.py && python3 Testing/DynamicGI/player_door_response.py",
+      "gaps": [
+        "Independent offline exact 2-bounce reference for three-room fixture is queued before P5A"
+      ]
+    },
+    {
+      "id": "P6-A-vt-fixed-atlas-streaming",
+      "target_phase": "P6",
+      "scene": "vt_fixed_atlas_pressure",
+      "asset_ref": "EngineTest/assets/models/Sponza/Sponza.fbx",
+      "camera": {"pos": [0.0, 2.0, 0.0], "look_at": [10.0, 2.0, 0.0], "fov_deg": 60.0},
+      "seed": 606,
+      "step_mode": "low_high_low_roundtrip_teleport_constrained_capacity",
+      "present_mode": "fifo",
+      "resolution": {"internal": "1920x1080", "output": "1920x1080"},
+      "shadow_pages": 32,
+      "spp": 1,
+      "update_budget_ms": 2.0,
+      "required_metrics": [
+        "page_readback_checksum",
+        "fault_to_valid_sample_frames",
+        "vt_evict_count",
+        "vt_reload_count",
+        "vt_empty_slot_count",
+        "vt_physical_committed_mib",
+        "vt_low_watermark_residual_mib"
+      ],
+      "rerun_command": "python3 Tools/RenderBaseline/run_p0_local.py --suite P6",
+      "gaps": [
+        "VT revisit checksum readback harness requires dedicated VT replay host flag"
+      ]
+    },
+    {
+      "id": "P7-A-budget-curves-and-no-os-budget",
+      "target_phase": "P7",
+      "scene": "sponza_budget_pressure_replay",
+      "asset_ref": "EngineTest/assets/models/Sponza/Sponza.fbx",
+      "camera": {"pos": [0.0, 2.0, 0.0], "look_at": [1.0, 2.0, 0.0], "fov_deg": 60.0},
+      "seed": 707,
+      "step_mode": "gradual_drop_cliff_drop_oscillation_recovery_unsatisfiable_and_no_os_budget",
+      "present_mode": "fifo",
+      "resolution": {"internal": "1920x1080", "output": "1920x1080"},
+      "shadow_pages": 64,
+      "spp": 1,
+      "update_budget_ms": 4.0,
+      "required_metrics": [
+        "budget_deficit_mib",
+        "over_budget_frames",
+        "actual_reclaimed_mib",
+        "workload_scale_factor",
+        "recovery_time_frames"
+      ],
+      "rerun_command": "python3 Tools/RenderBaseline/run_p0_local.py --suite P7",
+      "gaps": [
+        "Five synthetic OS budget curve injectors require P0 budget signal bridge in host"
+      ]
+    }
+  ]
+}
