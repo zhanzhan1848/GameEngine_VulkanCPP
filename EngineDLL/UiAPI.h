@@ -76,6 +76,10 @@ EDITOR_INTERFACE void UiClearTheme(void);
 EDITOR_INTERFACE std::uint32_t UiLoadComponentLibraryFile(const char* path);
 EDITOR_INTERFACE void UiClearComponentLibrary(void);
 
+// ---- Image / NineSlice 搜索根（相对 image 路径）--------------------------------
+// 追加搜索根目录；空路径忽略。返回 1=已追加。
+EDITOR_INTERFACE std::uint32_t UiAddImageSearchRoot(const char* path);
+
 // ---- S3 Designer 预览 -----------------------------------------------------------------
 // 软件栅格到调用方缓冲（RGBA8 row-major）。capacity 为字节数；过小返回 0。
 // 成功写入 *out_w/*out_h 并返回 1。需先 UiLayout。

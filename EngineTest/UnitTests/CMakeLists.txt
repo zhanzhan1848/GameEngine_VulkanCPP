@@ -5009,6 +5009,7 @@ set(UI_RUNTIME_SOURCES
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiInput.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiRuntime.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiSoftwareRaster.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/UI/UiImageStore.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiEvaluator.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiWorldAnchor.cpp
     ${CMAKE_SOURCE_DIR}/Engine/UI/UiTheme.cpp
@@ -5076,6 +5077,19 @@ target_include_directories(UnitTestUiTheme PRIVATE
     ${CMAKE_SOURCE_DIR}/third_party/stb)
 add_test(NAME UnitTestUiTheme COMMAND UnitTestUiTheme)
 set_target_properties(UnitTestUiTheme PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
+# ---- runtime-ui: Image / NineSlice 切图采样 ----
+add_executable(UnitTestUiImageSampling
+    UI/TestUiImageSampling.cpp
+    ${UI_RUNTIME_SOURCES}
+)
+target_include_directories(UnitTestUiImageSampling PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/Engine
+    ${CMAKE_SOURCE_DIR}/third_party/stb)
+add_test(NAME UnitTestUiImageSampling COMMAND UnitTestUiImageSampling)
+set_target_properties(UnitTestUiImageSampling PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
 
 # ---- runtime-ui S1: PlayerWindowHost 契约（Headless；可选 --native）----

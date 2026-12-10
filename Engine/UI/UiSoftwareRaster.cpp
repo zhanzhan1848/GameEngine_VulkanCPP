@@ -1,5 +1,6 @@
 #include "UiSoftwareRaster.h"
 #include "UiFontAtlas.h"
+#include "UiImageStore.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -111,10 +112,72 @@ namespace primal::ui
                 }
             }
         }
+
+        void FillImageQuad(UiSoftwareImage& image,
+                           float x0, float y0, float x1, float y1,
+                           float u0, float v0, float u1, float v1,
+                           std::uint32_t tintRgba, const Rect* clip,
+                           const std::uint8_t* texPixels, int texW, int texH)
+        {
+            if (!texPixels || texW <= 0 || texH <= 0) return;
+            const float qw = x1 - x0;
+            const float qh = y1 - y0;
+            if (qw <= 0.f || qh <= 0.f) return;
+
+            int ix0 = static_cast<int>(x0);
+            int iy0 = static_cast<int>(y0);
+            int ix1 = static_cast<int>(x1 + 0.5f);
+            int iy1 = static_cast<int>(y1 + 0.5f);
+            if (clip)
+            {
+                ix0 = std::max(ix0, static_cast<int>(clip->x));
+                iy0 = std::max(iy0, static_cast<int>(clip->y));
+                ix1 = std::min(ix1, static_cast<int>(clip->Right()));
+                iy1 = std::min(iy1, static_cast<int>(clip->Bottom()));
+            }
+            ix0 = std::max(0, ix0);
+            iy0 = std::max(0, iy0);
+            ix1 = std::min(image.width, ix1);
+            iy1 = std::min(image.height, iy1);
+
+            const float tintR = static_cast<float>((tintRgba >> 0) & 0xFFu) / 255.f;
+            const float tintG = static_cast<float>((tintRgba >> 8) & 0xFFu) / 255.f;
+            const float tintB = static_cast<float>((tintRgba >> 16) & 0xFFu) / 255.f;
+            const float tintA = static_cast<float>((tintRgba >> 24) & 0xFFu) / 255.f;
+            if (tintA <= 0.f) return;
+
+            for (int y = iy0; y < iy1; ++y)
+            {
+                const float ty = (static_cast<float>(y) + 0.5f - y0) / qh;
+                const float v = v0 + (v1 - v0) * std::clamp(ty, 0.f, 1.f);
+                // 最近邻：跨平台像素确定性（CI 对账）；避免双线性浮点漂移。
+                const int py = std::clamp(static_cast<int>(v * static_cast<float>(texH)), 0, texH - 1);
+                const std::uint8_t* row = texPixels
+                    + static_cast<std::size_t>(py) * static_cast<std::size_t>(texW) * 4u;
+                for (int x = ix0; x < ix1; ++x)
+                {
+                    const float tx = (static_cast<float>(x) + 0.5f - x0) / qw;
+                    const float u = u0 + (u1 - u0) * std::clamp(tx, 0.f, 1.f);
+                    const int px = std::clamp(static_cast<int>(u * static_cast<float>(texW)), 0, texW - 1);
+                    const std::uint8_t* p = row + static_cast<std::size_t>(px) * 4u;
+                    const float sr = (static_cast<float>(p[0]) / 255.f) * tintR;
+                    const float sg = (static_cast<float>(p[1]) / 255.f) * tintG;
+                    const float sb = (static_cast<float>(p[2]) / 255.f) * tintB;
+                    const float sa = (static_cast<float>(p[3]) / 255.f) * tintA;
+                    if (sa <= 0.f) continue;
+                    const auto q8 = [](float c) -> std::uint32_t {
+                        return static_cast<std::uint32_t>(std::clamp(c, 0.f, 1.f) * 255.f + 0.5f);
+                    };
+                    PutPixel(image, x, y,
+                             q8(sr) | (q8(sg) << 8) | (q8(sb) << 16) | (q8(sa) << 24));
+                }
+            }
+        }
     }
 
     void RasterizeUiDrawList(const UiDrawList& list, UiSoftwareImage& image,
-                             std::uint32_t clearRgba, const UiFontAtlas* fonts)
+                             std::uint32_t clearRgba, const UiFontAtlas* fonts,
+                             const UiImageStore* images)
     {
         if (image.width <= 0 || image.height <= 0) return;
         const std::size_t n = static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height) * 4u;
@@ -162,6 +225,18 @@ namespace primal::ui
                                       rgba, clip, pagePixels, UiFontAtlas::kPageSize);
                         continue;
                     }
+                }
+            }
+            else if ((cmd.type == UiDrawCmdType::Image || cmd.type == UiDrawCmdType::NineSlice)
+                     && images && cmd.texturePage >= 0)
+            {
+                if (const std::uint8_t* tex = images->Pixels(cmd.texturePage))
+                {
+                    FillImageQuad(image, x0, y0, x1, y1,
+                                  vtx[i0].u, vtx[i0].v, vtx[i2].u, vtx[i2].v,
+                                  rgba, clip, tex,
+                                  images->Width(cmd.texturePage), images->Height(cmd.texturePage));
+                    continue;
                 }
             }
             FillRect(image,

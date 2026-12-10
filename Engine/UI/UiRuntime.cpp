@@ -385,6 +385,12 @@ namespace primal::ui
         else if (node.type == UiNodeType::Image)
         {
             const std::string& path = EffectiveProp(node, "image", "");
+            ColorRGBA tint{ 1.f, 1.f, 1.f, 1.f };
+            if (node.HasProp("tint") || (overrides_.count(node.id) && overrides_.at(node.id).count("tint")))
+                ParseUiColor(EffectiveProp(node, "tint", "#FFFFFFFF"), tint);
+            else if (node.HasProp("color") || (overrides_.count(node.id) && overrides_.at(node.id).count("color")))
+                ParseUiColor(EffectiveProp(node, "color", "#FFFFFFFF"), tint);
+
             if (path.empty())
             {
                 draw_.AddRect(r, ColorRGBA{ 1.f, 0.f, 1.f, 0.35f }, 0.f, node.id);
@@ -397,13 +403,37 @@ namespace primal::ui
             }
             else
             {
-                draw_.AddRect(r, ColorRGBA{ 0.4f, 0.4f, 0.45f, 1.f }, 0.f, node.id);
-                UiDiagnostic d;
-                d.severity = UiDiagnostic::Severity::Info;
-                d.code = "image.unresolved";
-                d.nodeId = node.id;
-                d.message = "image '" + path + "' pending texture upload";
-                diags_.push_back(d);
+                const int slot = images_.LoadOrGet(path.c_str());
+                if (slot < 0)
+                {
+                    draw_.AddRect(r, ColorRGBA{ 0.4f, 0.4f, 0.45f, 1.f }, 0.f, node.id);
+                    UiDiagnostic d;
+                    d.severity = UiDiagnostic::Severity::Warning;
+                    d.code = "image.load_failed";
+                    d.nodeId = node.id;
+                    d.message = "image '" + path + "' not found or decode failed";
+                    diags_.push_back(d);
+                }
+                else
+                {
+                    const int srcW = images_.Width(slot);
+                    const int srcH = images_.Height(slot);
+                    const std::string& nine = EffectiveProp(node, "nineSlice", "");
+                    Insets borders{};
+                    if (!nine.empty() && ParseUiInsets(nine, borders)
+                        && (borders.left > 0.f || borders.top > 0.f
+                            || borders.right > 0.f || borders.bottom > 0.f))
+                    {
+                        const float scale = has_last_vp_ ? std::max(1.f, last_vp_.contentScale) : 1.f;
+                        draw_.AddNineSlice(r, slot, srcW, srcH,
+                                           borders.left, borders.top, borders.right, borders.bottom,
+                                           scale, tint, node.id);
+                    }
+                    else
+                    {
+                        draw_.AddImage(r, slot, 0.f, 0.f, 1.f, 1.f, tint, node.id);
+                    }
+                }
             }
         }
 

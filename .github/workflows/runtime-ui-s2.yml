@@ -1,6 +1,6 @@
 # runtime-ui S2：绑定求值 / WorldAnchor / 焦点 Headless 门禁
 #
-# 布局对齐 runtime-ui-s1：contracts(ubuntu) / windows(自托管) / play(macos)。
+# 布局对齐 runtime-ui-s1：contracts(ubuntu) / windows(自托管) / play(仅 online self-hosted macOS)。
 # 门禁 B 待验不阻塞；DeviceData 仍宿主侧喂 context。
 name: Runtime UI S2
 on:
@@ -45,6 +45,9 @@ jobs:
   contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      has_macos_runner: ${{ steps.macos_runner.outputs.available }}
+      macos_runner: ${{ steps.macos_runner.outputs.labels }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -60,9 +63,51 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
       - name: Build UI unit tests
-        run: cmake --build build --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestPlayerWindowHost --parallel 4
+        run: cmake --build build --target UnitTestUiRuntime UnitTestUiImageSampling UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestPlayerWindowHost --parallel 4
       - name: ctest Headless
-        run: ctest --test-dir build -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+        run: ctest --test-dir build -R "UnitTestUiRuntime|UnitTestUiImageSampling|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+
+
+      - name: Check self-hosted macOS runner availability
+        id: macos_runner
+        uses: actions/github-script@v7
+        env:
+          RUNTIME_UI_MACOS_RUNNER: ${{ vars.RUNTIME_UI_MACOS_RUNNER }}
+        with:
+          github-token: ${{ secrets.FLUID_RUNNERS_READ_TOKEN || github.token }}
+          script: |
+            const raw = (process.env.RUNTIME_UI_MACOS_RUNNER || '').trim()
+            let labels = ['self-hosted', 'macOS', 'arm64']
+            if (raw) {
+              try {
+                const parsed = JSON.parse(raw)
+                labels = Array.isArray(parsed) ? parsed.map(String) : [String(parsed)]
+              } catch {
+                labels = raw.split(',').map(s => s.trim()).filter(Boolean)
+              }
+            }
+            const required = labels.map(s => s.toLowerCase())
+            let available = false
+            let reason = ''
+            try {
+              const runners = await github.paginate(
+                github.rest.actions.listSelfHostedRunnersForRepo,
+                {...context.repo, per_page: 100})
+              available = runners.some(r => {
+                if (r.status !== 'online') return false
+                const names = new Set((r.labels || []).map(l => String(l.name || '').toLowerCase()))
+                return required.every(req => names.has(req))
+              })
+              reason = available
+                ? `Selected an online self-hosted macOS runner matching [${labels.join(', ')}].`
+                : `Skipped macOS play job: no online self-hosted runner matched [${labels.join(', ')}].`
+            } catch (error) {
+              const status = Number(error.status) || 'unavailable'
+              reason = `Skipped macOS play job: runner inventory unavailable (HTTP ${status}).`
+            }
+            core.info(reason)
+            core.setOutput('available', String(available))
+            core.setOutput('labels', JSON.stringify(labels))
 
   windows:
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
@@ -125,13 +170,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build tests
         shell: powershell
-        run: cmake --build build-rui --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestPlayerWindowHost --config Release
+        run: cmake --build build-rui --target UnitTestUiRuntime UnitTestUiImageSampling UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestPlayerWindowHost --config Release
       - name: ctest Headless
         shell: powershell
-        run: ctest --test-dir build-rui -C Release -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+        run: ctest --test-dir build-rui -C Release -R "UnitTestUiRuntime|UnitTestUiImageSampling|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
 
   play:
-    runs-on: macos-15
+    needs: contracts
+    if: needs.contracts.outputs.has_macos_runner == 'true'
+    runs-on: ${{ fromJSON(needs.contracts.outputs.macos_runner) }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -147,9 +194,9 @@ jobs:
       - name: Build tests + Player
         run: |
           if ! xcrun -sdk macosx metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
-          cmake --build Darwin/Debug --target UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestPlayerWindowHost PrimalPlayer --parallel 3
+          cmake --build Darwin/Debug --target UnitTestUiRuntime UnitTestUiImageSampling UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestPlayerWindowHost PrimalPlayer --parallel 3
       - name: ctest
-        run: ctest --test-dir Darwin/Debug -R "UnitTestUiRuntime|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
+        run: ctest --test-dir Darwin/Debug -R "UnitTestUiRuntime|UnitTestUiImageSampling|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
       - name: Player capabilities
         run: |
           out=$(Darwin/Debug/PrimalPlayer --capabilities)

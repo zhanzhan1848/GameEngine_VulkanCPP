@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -69,7 +70,17 @@ EDITOR_INTERFACE std::uint32_t UiLoadDocumentFile(const char* path)
         std::fprintf(stderr, "[UiAPI] LoadDocumentFile missing/empty: %s\n", path ? path : "(null)");
         return 0;
     }
-    return UiLoadDocumentJson(json.c_str());
+    const std::uint32_t ok = UiLoadDocumentJson(json.c_str());
+    if (ok && g_ui && path)
+    {
+        // 相对 image 路径以 .pui.json 同目录为搜索根（error_code，兼容 -fno-exceptions）。
+        std::error_code ec;
+        const auto parent = std::filesystem::path(path).parent_path();
+        if (!parent.empty())
+            g_ui->AddImageSearchRoot(parent.string());
+        (void)ec;
+    }
+    return ok;
 }
 
 EDITOR_INTERFACE void UiUnloadDocument(void)
@@ -80,6 +91,7 @@ EDITOR_INTERFACE void UiUnloadDocument(void)
         {
             overlay->SetDrawList(nullptr);
             overlay->SetFontAtlas(nullptr);
+            overlay->SetImageStore(nullptr);
         }
     }
     g_ui.reset();
@@ -147,6 +159,7 @@ EDITOR_INTERFACE std::uint32_t UiPushOverlay(void)
     if (!overlay) return 0;
     overlay->SetDrawList(&g_ui->DrawList());
     overlay->SetFontAtlas(&g_ui->Fonts());
+    overlay->SetImageStore(&g_ui->Images());
     overlay->PrepareCpuRaster();
     return overlay->HasContent() ? 1u : 0u;
 }
@@ -170,7 +183,7 @@ namespace
         }
         img.width = static_cast<int>(w);
         img.height = static_cast<int>(h);
-        RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u, &g_ui->Fonts());
+        RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u, &g_ui->Fonts(), &g_ui->Images());
     }
 }
 
@@ -367,11 +380,20 @@ EDITOR_INTERFACE std::uint32_t UiCopyRasterRgba(std::uint8_t* dst, std::uint32_t
     primal::ui::UiSoftwareImage img;
     img.width = static_cast<int>(w);
     img.height = static_cast<int>(h);
-    RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u, &g_ui->Fonts());
+    RasterizeUiDrawList(g_ui->DrawList(), img, 0x00000000u, &g_ui->Fonts(), &g_ui->Images());
     if (img.rgba.size() < need) return 0;
     std::memcpy(dst, img.rgba.data(), static_cast<std::size_t>(need));
     *out_w = w;
     *out_h = h;
+    return 1;
+}
+
+EDITOR_INTERFACE std::uint32_t UiAddImageSearchRoot(const char* path)
+{
+    if (!path || !*path) return 0;
+    if (!g_ui)
+        g_ui = std::make_unique<primal::ui::UiRuntime>();
+    g_ui->AddImageSearchRoot(path);
     return 1;
 }
 

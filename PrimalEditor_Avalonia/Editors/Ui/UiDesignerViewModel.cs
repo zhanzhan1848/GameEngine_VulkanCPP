@@ -478,6 +478,12 @@ public sealed class UiDesignerViewModel : AssetEditorViewModel
             Status = "Native load failed (see stderr)";
             return;
         }
+        // 相对 image 路径以 .pui.json 所在目录为搜索根
+        if (Asset != null && !string.IsNullOrEmpty(Asset.FullPath))
+        {
+            var dir = Path.GetDirectoryName(Asset.FullPath);
+            if (!string.IsNullOrEmpty(dir)) UiRuntimeNative.AddImageSearchRoot(dir);
+        }
         // 组件库（可选）
         var repoComp = FindRepoThemes()?.Replace("themes", "components");
         if (repoComp != null)

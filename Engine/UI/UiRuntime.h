@@ -4,6 +4,7 @@
 #include "UiDrawList.h"
 #include "UiEvaluator.h"
 #include "UiFontAtlas.h"
+#include "UiImageStore.h"
 #include "UiInput.h"
 #include "UiLayoutEngine.h"
 #include "UiTheme.h"
@@ -32,6 +33,10 @@ namespace primal::ui
         bool LoadDocument(UiDocument doc, std::string& error);
 
         UiFontAtlas& Fonts() { return fonts_; }
+        UiImageStore& Images() { return images_; }
+        const UiImageStore& Images() const { return images_; }
+        /// 追加相对切图搜索根（通常为 .pui.json 所在目录）。
+        void AddImageSearchRoot(const std::string& root) { images_.AddSearchRoot(root); }
         const UiDocument& Document() const { return doc_; }
         const UiLayoutResult& LastLayout() const { return layout_; }
         const UiDrawList& DrawList() const { return draw_; }
@@ -108,6 +113,7 @@ namespace primal::ui
 
         UiDocument doc_{};
         UiFontAtlas fonts_;
+        UiImageStore images_;
         UiLayoutResult layout_;
         UiDrawList draw_;
         UiInputRouter input_;

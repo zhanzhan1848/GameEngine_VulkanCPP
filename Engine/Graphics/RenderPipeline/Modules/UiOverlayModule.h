@@ -6,6 +6,7 @@
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
 #include "UI/UiDrawList.h"
 #include "UI/UiFontAtlas.h"
+#include "UI/UiImageStore.h"
 #include "UI/UiSoftwareRaster.h"
 
 #include <cstdint>
@@ -35,8 +36,10 @@ namespace primal::graphics
 
         void SetDrawList(const ui::UiDrawList* list) { draw_list_ = list; }
         void SetFontAtlas(const ui::UiFontAtlas* atlas) { atlas_ = atlas; }
+        void SetImageStore(const ui::UiImageStore* images) { images_ = images; }
         const ui::UiDrawList* DrawList() const { return draw_list_; }
         const ui::UiFontAtlas* FontAtlas() const { return atlas_; }
+        const ui::UiImageStore* ImageStore() const { return images_; }
 
         void SetViewport(std::uint32_t width, std::uint32_t height)
         {
@@ -81,6 +84,7 @@ namespace primal::graphics
 
         const ui::UiDrawList* draw_list_ = nullptr;
         const ui::UiFontAtlas* atlas_ = nullptr;
+        const ui::UiImageStore* images_ = nullptr;
         std::uint32_t width_ = 1;
         std::uint32_t height_ = 1;
         ui::UiSoftwareImage cpu_image_{};

@@ -38,6 +38,9 @@ public static class UiRuntimeNative
     [DllImport("PrimalEngine", EntryPoint = "UiLoadComponentLibraryFile", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint UiLoadComponentLibraryFileNative([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
 
+    [DllImport("PrimalEngine", EntryPoint = "UiAddImageSearchRoot", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint UiAddImageSearchRootNative([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+
     public static bool LoadDocumentJson(string json)
     {
         if (!Available || string.IsNullOrEmpty(json)) return false;
@@ -117,5 +120,13 @@ public static class UiRuntimeNative
         if (!Available || string.IsNullOrEmpty(path)) return false;
         try { return UiLoadComponentLibraryFileNative(path) != 0; }
         catch (Exception ex) { Logger.Warning($"UiLoadComponentLibraryFile: {ex.Message}"); return false; }
+    }
+
+    /// <summary>相对 image 路径搜索根（通常为 .pui.json 所在目录）。</summary>
+    public static bool AddImageSearchRoot(string path)
+    {
+        if (!Available || string.IsNullOrEmpty(path)) return false;
+        try { return UiAddImageSearchRootNative(path) != 0; }
+        catch (Exception ex) { Logger.Warning($"UiAddImageSearchRoot: {ex.Message}"); return false; }
     }
 }
