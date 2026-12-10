@@ -12,13 +12,12 @@ import {
     buildAdapterProbeExpression,
     buildChromeArgs,
     buildFailureSummary,
-    buildSoftwareCompatSummary,
     buildUnavailableSummary,
     classifyWebGPUAdapter,
     createWebGPUBrowserServer,
     detectFatalWebGPULog,
+    finalizeAdapterVerificationSummary,
     formatDiagnosticsTail,
-    hasDeviceInitializationEvidence,
     isSoftwareSyncBoundaryError,
     planAdapterModeRuns,
     resolveChromeExecutable,
@@ -269,52 +268,20 @@ try {
                 }
             }
 
-            const mode12VerifiedTiers = new Set(
-                Object.values(results)
-                    .filter(r => r.mode === 12 && r.validationPassed)
-                    .map(r => r.tier),
-            );
-            const mode11VerifiedRuns = Object.values(results)
-                .filter(r => r.mode === 11 && r.validationPassed);
-
-            if (allowSoftwareCompatBoundary && softwareBoundaryRuns.length > 0) {
-                const deviceInitialized = hasDeviceInitializationEvidence(consoleLogs);
-                if (validationErrors.length > 0 || (!deviceInitialized && mode12VerifiedTiers.size === 0 && mode11VerifiedRuns.length === 0)) {
-                    throw new Error(
-                        `Software adapter ${adapterClass.adapterName} failed without device/tier evidence: ` +
-                        softwareBoundaryRuns.map(r => `${r.runKey}(${r.reason})`).join('; '),
-                    );
-                }
-                const summary = buildSoftwareCompatSummary({
-                    platform: process.platform,
-                    userAgent: ua,
-                    adapterInfo,
-                    runs: results,
-                    softwareBoundaryRuns,
-                    deviceInitialized,
-                    consoleLogs,
-                    pageErrors: pageExceptions,
-                    validationErrors,
-                });
-                await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
-                console.log(JSON.stringify(summary, null, 2));
-            } else {
-                const summary = {
-                    passed: true,
-                    status: 'passed',
-                    platform: process.platform,
-                    userAgent: ua,
-                    browserAdapter: adapterInfo,
-                    adapterKind: adapterClass.adapterKind,
-                    adapterName: adapterClass.adapterName,
-                    qualificationStatus: adapterClass.qualificationStatus,
-                    mode12TiersVerified: mode12VerifiedTiers.size,
-                    mode11SponzaVerified: mode11VerifiedRuns.length,
-                    runs: results,
-                };
-                await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
-                console.log(JSON.stringify(summary, null, 2));
-            }
+            const summary = finalizeAdapterVerificationSummary({
+                platform: process.platform,
+                userAgent: ua,
+                adapterInfo,
+                adapterClass,
+                runs: results,
+                allowSoftwareCompatBoundary,
+                softwareBoundaryRuns,
+                consoleLogs: consoleLines,
+                pageErrors: pageExceptions,
+                validationErrors,
+            });
+            await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
+            console.log(JSON.stringify(summary, null, 2));
         } catch (err) {
             const reason = err && err.message ? String(err.message) : String(err);
             const diag = formatDiagnosticsTail({

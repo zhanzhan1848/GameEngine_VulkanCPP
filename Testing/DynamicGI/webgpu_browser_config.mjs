@@ -404,6 +404,62 @@ export function buildSoftwareCompatSummary({
     };
 }
 
+export function finalizeAdapterVerificationSummary({
+    platform = process.platform,
+    userAgent = '',
+    adapterInfo = null,
+    adapterClass = classifyWebGPUAdapter(adapterInfo),
+    runs = {},
+    allowSoftwareCompatBoundary = false,
+    softwareBoundaryRuns = [],
+    consoleLogs = [],
+    pageErrors = [],
+    validationErrors = [],
+} = {}) {
+    const mode12VerifiedTiers = new Set(
+        Object.values(runs)
+            .filter(r => r && r.mode === 12 && r.validationPassed)
+            .map(r => r.tier),
+    );
+    const mode11VerifiedRuns = Object.values(runs)
+        .filter(r => r && r.mode === 11 && r.validationPassed);
+
+    if (allowSoftwareCompatBoundary && softwareBoundaryRuns.length > 0) {
+        const deviceInitialized = hasDeviceInitializationEvidence(consoleLogs);
+        if (validationErrors.length > 0 || (!deviceInitialized && mode12VerifiedTiers.size === 0 && mode11VerifiedRuns.length === 0)) {
+            throw new Error(
+                `Software adapter ${adapterClass.adapterName} failed without device/tier evidence: ` +
+                softwareBoundaryRuns.map(r => `${r.runKey}(${r.reason})`).join('; '),
+            );
+        }
+        return buildSoftwareCompatSummary({
+            platform,
+            userAgent,
+            adapterInfo,
+            runs,
+            softwareBoundaryRuns,
+            deviceInitialized,
+            consoleLogs,
+            pageErrors,
+            validationErrors,
+        });
+    }
+
+    return {
+        passed: true,
+        status: 'passed',
+        platform,
+        userAgent,
+        browserAdapter: adapterInfo,
+        adapterKind: adapterClass.adapterKind,
+        adapterName: adapterClass.adapterName,
+        qualificationStatus: adapterClass.qualificationStatus,
+        mode12TiersVerified: mode12VerifiedTiers.size,
+        mode11SponzaVerified: mode11VerifiedRuns.length,
+        runs,
+    };
+}
+
 export function safeRemoveDirSync(dirPath, rmSyncFn = fs.rmSync) {
     if (!dirPath) return;
     try {

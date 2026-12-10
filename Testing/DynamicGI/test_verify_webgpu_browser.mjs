@@ -16,6 +16,7 @@ import {
     classifyWebGPUAdapter,
     createWebGPUBrowserServer,
     detectFatalWebGPULog,
+    finalizeAdapterVerificationSummary,
     formatDiagnosticsTail,
     isAllowedRemoteAssetUrl,
     isSoftwareSyncBoundaryError,
@@ -606,4 +607,107 @@ test('rewriteDawnAssetsManifest rewrites every R2 entry in repo wasm/dawn_assets
             }
         }
     }
+});
+
+test('finalizeAdapterVerificationSummary handles softwareBoundaryExceeded summary and failure guards', () => {
+    const swAdapter = {
+        isFallbackAdapter: true,
+        info: {vendor: 'google', description: 'SwiftShader'},
+    };
+    const boundaryRuns = [
+        {
+            runKey: 'mode12_constrained',
+            mode: 12,
+            tier: 'constrained',
+            expectedSpp: 64,
+            reason: 'Timed out waiting for WebGPU report (mode=12, tier=constrained)',
+        },
+    ];
+    const boundaryResults = {
+        mode12_constrained: {
+            mode: 12,
+            scene: 'world_gi',
+            tier: 'constrained',
+            expectedSpp: 64,
+            actualSpp: null,
+            validationErrors: [],
+            validationPassed: false,
+            softwareBoundaryExceeded: true,
+            failureReason: boundaryRuns[0].reason,
+        },
+    };
+    const consoleLines = ['[log] === Dawn WebGPU WASM ===', '[log] [DawnDevice] tier=Constrained'];
+
+    const compatSummary = finalizeAdapterVerificationSummary({
+        platform: 'linux',
+        userAgent: 'HeadlessChrome/130.0',
+        adapterInfo: swAdapter,
+        runs: boundaryResults,
+        allowSoftwareCompatBoundary: true,
+        softwareBoundaryRuns: boundaryRuns,
+        consoleLogs: consoleLines,
+        pageErrors: [],
+        validationErrors: [],
+    });
+    assert.equal(compatSummary.passed, true);
+    assert.equal(compatSummary.status, 'software_compat');
+    assert.equal(compatSummary.deviceInitialized, true);
+    assert.equal(compatSummary.softwareCompatibilityBoundary.exceeded, true);
+    assert.deepEqual(compatSummary.consoleLogs, consoleLines);
+    assert.equal(compatSummary.runs.mode12_constrained.softwareBoundaryExceeded, true);
+
+    assert.throws(
+        () => finalizeAdapterVerificationSummary({
+            platform: 'linux',
+            userAgent: 'HeadlessChrome/130.0',
+            adapterInfo: swAdapter,
+            runs: boundaryResults,
+            allowSoftwareCompatBoundary: true,
+            softwareBoundaryRuns: boundaryRuns,
+            consoleLogs: ['[log] unrelated boot log'],
+            pageErrors: [],
+            validationErrors: [],
+        }),
+        /failed without device\/tier evidence/,
+    );
+
+    assert.throws(
+        () => finalizeAdapterVerificationSummary({
+            platform: 'linux',
+            userAgent: 'HeadlessChrome/130.0',
+            adapterInfo: swAdapter,
+            runs: boundaryResults,
+            allowSoftwareCompatBoundary: true,
+            softwareBoundaryRuns: boundaryRuns,
+            consoleLogs: consoleLines,
+            pageErrors: [],
+            validationErrors: ['WebGPU validation error: invalid bind group'],
+        }),
+        /failed without device\/tier evidence/,
+    );
+
+    const passedSummary = finalizeAdapterVerificationSummary({
+        platform: 'darwin',
+        userAgent: 'Chrome/130.0',
+        adapterInfo: {isFallbackAdapter: false, info: {vendor: 'apple', description: 'Apple M4 Pro'}},
+        runs: {
+            mode12_high: {mode: 12, tier: 'high', validationPassed: true},
+            mode11_high: {mode: 11, tier: 'high', validationPassed: true},
+        },
+        allowSoftwareCompatBoundary: false,
+        softwareBoundaryRuns: [],
+        consoleLogs: consoleLines,
+    });
+    assert.equal(passedSummary.passed, true);
+    assert.equal(passedSummary.status, 'passed');
+    assert.equal(passedSummary.mode12TiersVerified, 1);
+    assert.equal(passedSummary.mode11SponzaVerified, 1);
+});
+
+test('verify_webgpu_browser.mjs does not reference undefined consoleLogs identifier', async () => {
+    const scriptPath = join(dirname(fileURLToPath(import.meta.url)), 'verify_webgpu_browser.mjs');
+    const src = await readFile(scriptPath, 'utf8');
+    // Only property key `consoleLogs: consoleLines` is allowed; bare `consoleLogs` is undefined in this file.
+    const matches = [...src.matchAll(/\bconsoleLogs\b(?!\s*:)/g)];
+    assert.deepEqual(matches.map(m => m[0]), []);
 });
