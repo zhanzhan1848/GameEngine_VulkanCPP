@@ -618,7 +618,10 @@ int main()
 		// (b) 事件：烘焙保持事件时间逐位不变；以固定逻辑步 [k/hz,(k+1)/hz) 驱动，
 		//     每个事件在每个周期的 floor(t·hz) 步恰好触发一次（不漏、不重复）。
 		layers.events.clear();
-		const float event_times[4]{ 0.f, 0.25f, 0.5f, 0.75f };	// 二进制精确值：边界判定无舍入歧义
+		// 事件远离步边界（对 30/60/120Hz 均距边界 ≥0.1 步）：根工程为 -ffast-math / /fp:fast，
+		// 步时间 k/hz 可能被编译器改写为 k·(1/hz)，恰在边界上的事件会因舍入落到前一步，
+		// 属于编译器相关行为而非求值错误。t=0 是唯一边界点，0 在任何算术下精确。
+		const float event_times[4]{ 0.f, 0.27f, 0.52f, 0.77f };
 		const char* event_names[4]{ "start", "foot_l", "hand_apex", "foot_r" };
 		for (u32 i{ 0 }; i < 4; ++i)
 		{
