@@ -167,6 +167,8 @@ public:
                        u32 offset, u32 size, const void* pValues) override;
     void SetComputeBytes(u32 index, const void* data, u32 size) override;
     void WriteTimestamp(QueryPoolHandle queryPool, u32 queryIndex) override;
+    void ResetQueryPool(QueryPoolHandle queryPool, u32 firstQuery, u32 queryCount) override;
+    void OnSubmitted(u64 frameId, u64 fenceTarget);
     void Draw(u32 vertexCount, u32 startVertex = 0,
               u32 instanceCount = 1, u32 startInstance = 0) override;
     void DrawIndexed(u32 indexCount, u32 startIndex = 0, u32 baseVertex = 0,
@@ -263,6 +265,7 @@ private:
     bool isRecording_ = false;                       // 设备 IsFrameRecording 镜像
     D3D12_CPU_DESCRIPTOR_HANDLE currentDsv_{};
     bool hasCurrentDsv_ = false;
+    primal::utl::vector<QueryPoolHandle> touchedTimestampPools_;
 };
 
 } // namespace primal::graphics::rhi::d3d12

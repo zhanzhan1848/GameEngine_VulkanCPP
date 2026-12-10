@@ -451,7 +451,19 @@ bool D3D12Device::createDeviceAndQueue() {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] DIRECT queue creation failed" << std::endl;
         return false;
     }
-    PRIMAL_LOG_STREAM(Info, "RHI.D3D12") << "[D3D12:init] stage 3.3 DIRECT queue created" << std::endl;
+    u64 freqHz = 0;
+    if (SUCCEEDED(graphicsQueue_->GetTimestampFrequency(&freqHz)) && freqHz > 0) {
+        timestampFrequencyHz_ = freqHz;
+        timestampPeriodNs_ = 1e9 / static_cast<double>(freqHz);
+    } else {
+        timestampFrequencyHz_ = 0;
+        timestampPeriodNs_ = 0.0;
+        PRIMAL_LOG_STREAM(Warn, "RHI.D3D12")
+            << "[D3D12Device] GetTimestampFrequency unavailable or zero — GPU timestamps marked invalid" << std::endl;
+    }
+    PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
+        << "[D3D12:init] stage 3.3 DIRECT queue created (timestampFreqHz="
+        << timestampFrequencyHz_ << ", periodNs=" << timestampPeriodNs_ << ")" << std::endl;
     return true;
 }
 
@@ -712,6 +724,7 @@ void D3D12Device::shutdownImpl() {
     descriptorSetAllocator_.Shutdown();
     commandBufferAllocator_.Shutdown();
     syncAllocator_.Shutdown();
+    queryPoolAllocator_.Shutdown();
     renderPasses_.clear();
     stateTracker_ = d3d12::D3D12StateTracker{};
     gc_.Flush();
@@ -1380,6 +1393,7 @@ bool D3D12Device::submitImpl(const QueueSubmitInfo& info) {
     // 帧槽设施的护栏登记（该提交消费本槽描述符/staging 分配）。
     descriptorHeaps_.OnSubmit(target);
     uploadRing_.OnSubmitConsumed(target);
+    cmd->OnSubmitted(frameTraceBeginFrameSeq_, target);
 
     // R21-C 逐提交埋点 + 宿主帧生命周期探测器：连续多次提交而无
     // BeginFrame（submitSeq 持续领先 beginFrameSeq）说明宿主不驱动设备帧
@@ -1466,17 +1480,34 @@ void D3D12Device::destroySyncImpl(SyncHandle handle) {
 }
 
 // ============================================================================
-// Query pool（M1 清单外——显式不支持，M3+ timestamp 接管）
+// Query pool（P0：D3D12 GPU 时间戳 query heap + readback + fence 后读回）
 // ============================================================================
 
-QueryPoolHandle D3D12Device::createQueryPoolImpl(const QueryPoolDesc&) {
-    PRIMAL_LOG_STREAM(Warn, "RHI")
-        << "[D3D12Device] query pool NOT-IMPLEMENTED in M1 (timestamp audit stub active)" << std::endl;
-    return handles::INVALID_QUERY_POOL;
+QueryPoolHandle D3D12Device::createQueryPoolImpl(const QueryPoolDesc& desc) {
+    if (!device_ || desc.queryCount == 0) return handles::INVALID_QUERY_POOL;
+    const u32 id = queryPoolAllocator_.Allocate();
+    d3d12::D3D12QueryPool* pool = queryPoolAllocator_.Get(id);
+    if (!pool || !pool->Initialize(device_.Get(), desc.type, desc.queryCount, timestampFrequencyHz_)) {
+        queryPoolAllocator_.Free(id);
+        return handles::INVALID_QUERY_POOL;
+    }
+    return QueryPoolHandle(id);
 }
-void D3D12Device::destroyQueryPoolImpl(QueryPoolHandle) {}
-bool D3D12Device::getQueryPoolResultsImpl(QueryPoolHandle, u32, u32, void*, size_t) {
-    return false;
+
+void D3D12Device::destroyQueryPoolImpl(QueryPoolHandle handle) {
+    if (handle == handles::INVALID_QUERY_POOL) return;
+    d3d12::D3D12QueryPool* pool = GetQueryPool(handle);
+    if (!pool) return;
+    pool->Shutdown();
+    queryPoolAllocator_.Free(static_cast<u32>(handle));
+}
+
+bool D3D12Device::getQueryPoolResultsImpl(QueryPoolHandle handle, u32 firstQuery,
+                                          u32 queryCount, void* data, size_t stride) {
+    d3d12::D3D12QueryPool* pool = GetQueryPool(handle);
+    if (!pool) return false;
+    const u64 completed = fencePool_.GetCompletedValue();
+    return pool->GetResults(firstQuery, queryCount, data, stride, completed);
 }
 
 // ============================================================================

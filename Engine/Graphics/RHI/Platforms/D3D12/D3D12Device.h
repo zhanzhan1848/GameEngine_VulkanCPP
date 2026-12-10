@@ -55,6 +55,7 @@
 #include "D3D12Fence.h"
 #include "D3D12MipGen.h"
 #include "D3D12Pipeline.h"
+#include "D3D12Query.h"
 #include "D3D12Shader.h"
 #include "D3D12StateTracker.h"
 #include "D3D12SwapChain.h"
@@ -79,6 +80,12 @@ public:
     /// R13/T2：GenerateMipmaps 渲染资产（根签名/按格式 PSO 缓存）。
     d3d12::D3D12MipGenerator& GetMipGenerator() { return mipGenerator_; }
     ID3D12CommandQueue* GetGraphicsQueue() const { return graphicsQueue_.Get(); }
+    u64 GetTimestampFrequencyHz() const { return timestampFrequencyHz_; }
+    u64 CurrentFrameNumber() const { return frameTraceBeginFrameSeq_; }
+    d3d12::D3D12QueryPool* GetQueryPool(QueryPoolHandle handle) {
+        if (handle == handles::INVALID_QUERY_POOL) return nullptr;
+        return queryPoolAllocator_.Get(static_cast<u32>(handle));
+    }
     IDXGIAdapter4* GetNativeAdapter() const { return adapter_.Get(); }
     bool IsWarp() const { return warp_; }
     bool GetDxgiFactory(IDXGIFactory2** outFactory) const {
@@ -310,6 +317,7 @@ private:
     RHIAllocator<d3d12::D3D12DescriptorSet> descriptorSetAllocator_;
     RHIAllocator<d3d12::D3D12CommandBufferImpl> commandBufferAllocator_;
     RHIAllocator<d3d12::D3D12SyncObject> syncAllocator_;
+    RHIAllocator<d3d12::D3D12QueryPool> queryPoolAllocator_;
     /// RenderPass 对象（Vulkan 式 renderpass 在 D3D12 无原生对应——存 desc
     /// 供 BeginRenderPass(handle) 重放；创建销毁全量登记）。
     utl::vector<std::pair<RenderPassHandle, RenderPassDesc>> renderPasses_;
@@ -318,7 +326,8 @@ private:
     std::atomic<u32> recordingCount_{0};
     bool warp_ = false;
     u32 currentFrameIndex_ = 0;
-    double timestampPeriodNs_ = 1.0;  // D3D12 timestamp unit 恒 1 tick
+    u64 timestampFrequencyHz_ = 0;
+    double timestampPeriodNs_ = 0.0;  // 1e9 / graphicsQueue_->GetTimestampFrequency()
 
     // --- R21-C FRAME_TRACE 计数器（PRIMAL_D3D12_FRAME_TRACE 埋点用；
     // 计数恒更新、输出 env 门控。宿主不驱动 BeginFrame 时 submitSeq 与

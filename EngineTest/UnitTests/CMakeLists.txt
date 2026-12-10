@@ -5193,3 +5193,31 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Animation/TestAnimKinematics.cpp")
     target_link_libraries(UnitTestAnimWorldResume PRIVATE Engine)
     add_test(NAME UnitTestAnimWorldResume COMMAND UnitTestAnimWorldResume)
 endif()
+
+# ---- P0 跨后端基线：帧时采集故障注入、D3D12 时间戳中立核、Metal 真机 encoder 计时 ----
+add_executable(UnitRHIFrameTelemetry RHI/TestRHIFrameTelemetry.cpp)
+target_include_directories(UnitRHIFrameTelemetry PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(UnitRHIFrameTelemetry PRIVATE Engine)
+add_test(NAME UnitRHIFrameTelemetry COMMAND UnitRHIFrameTelemetry)
+set_target_properties(UnitRHIFrameTelemetry PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
+add_executable(UnitD3D12TimestampLogic RHI/D3D12/TestD3D12TimestampLogic.cpp)
+target_include_directories(UnitD3D12TimestampLogic PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(UnitD3D12TimestampLogic PRIVATE Engine)
+add_test(NAME UnitD3D12TimestampLogic COMMAND UnitD3D12TimestampLogic)
+set_target_properties(UnitD3D12TimestampLogic PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
+if(APPLE AND NOT IOS)
+    add_executable(UnitMetalEncoderTimingGpu Graphics/Metal/TestMetalEncoderTiming.cpp)
+    target_include_directories(UnitMetalEncoderTimingGpu PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(UnitMetalEncoderTimingGpu PRIVATE
+        Engine "-framework Metal" "-framework MetalKit" "-framework Foundation")
+    add_test(NAME UnitMetalEncoderTimingGpu COMMAND UnitMetalEncoderTimingGpu)
+    set_target_properties(UnitMetalEncoderTimingGpu PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+endif()

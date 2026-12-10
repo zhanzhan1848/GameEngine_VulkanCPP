@@ -176,9 +176,13 @@ jobs:
           g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestRHIResourceLedger.cpp -o out/linux-vulkan/UnitRHIResourceLedger
           g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/D3D12/TestD3D12TimestampTracker.cpp -o out/linux-vulkan/UnitD3D12TimestampTracker
           g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Metal/TestMetalEncoderTiming.cpp -o out/linux-vulkan/UnitMetalEncoderTiming
+          g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/TestRHIFrameTelemetry.cpp Engine/Graphics/RHI/Core/RHIFrameTelemetry.cpp -o out/linux-vulkan/UnitRHIFrameTelemetry
+          g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/D3D12/TestD3D12TimestampLogic.cpp Engine/Graphics/RHI/Platforms/D3D12/D3D12TimestampLogic.cpp -o out/linux-vulkan/UnitD3D12TimestampLogic
           ./out/linux-vulkan/UnitRHIResourceLedger
           ./out/linux-vulkan/UnitD3D12TimestampTracker
           ./out/linux-vulkan/UnitMetalEncoderTiming
+          ./out/linux-vulkan/UnitRHIFrameTelemetry
+          ./out/linux-vulkan/UnitD3D12TimestampLogic
 
       - name: Emit linux-vulkan software receipt
         env:
@@ -336,8 +340,12 @@ jobs:
           mkdir -p out/macos-gpu
           clang++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestRHIResourceLedger.cpp -o out/macos-gpu/UnitRHIResourceLedger
           clang++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Metal/TestMetalEncoderTiming.cpp -o out/macos-gpu/UnitMetalEncoderTiming
+          clang++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/TestRHIFrameTelemetry.cpp Engine/Graphics/RHI/Core/RHIFrameTelemetry.cpp -o out/macos-gpu/UnitRHIFrameTelemetry
+          clang++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/D3D12/TestD3D12TimestampLogic.cpp Engine/Graphics/RHI/Platforms/D3D12/D3D12TimestampLogic.cpp -o out/macos-gpu/UnitD3D12TimestampLogic
           ./out/macos-gpu/UnitRHIResourceLedger
           ./out/macos-gpu/UnitMetalEncoderTiming
+          ./out/macos-gpu/UnitRHIFrameTelemetry
+          ./out/macos-gpu/UnitD3D12TimestampLogic
           python3 - <<'PY'
           import json, os
           from pathlib import Path

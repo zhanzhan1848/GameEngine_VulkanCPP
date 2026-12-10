@@ -153,6 +153,7 @@ void D3D12CommandBufferImpl::ClearBindingMirrors() {
     computeRootSigSet_.Invalidate();
     hasCurrentDsv_ = false;
     descriptorHeapsBound_ = false;
+    touchedTimestampPools_.clear();
 }
 
 bool D3D12CommandBufferImpl::resetImpl() {
@@ -227,11 +228,19 @@ bool D3D12CommandBufferImpl::beginImpl() {
 }
 
 bool D3D12CommandBufferImpl::endImpl() {
+    D3D12Device& dev = static_cast<D3D12Device&>(device_);
+    // P0: 在 Close() 之前将本命令缓冲内写入的所有 timestamp query 区间 Resolve 到 readback 缓冲；
+    // fenceTarget 先置 UINT64_MAX，直至 Submit() 拿到真实 fence target 后由 OnSubmitted() 绑定。
+    for (u64 i = 0; i < touchedTimestampPools_.size(); ++i) {
+        if (D3D12QueryPool* pool = dev.GetQueryPool(touchedTimestampPools_[i])) {
+            pool->ResolvePending(commandList_.Get(), dev.CurrentFrameNumber(), UINT64_MAX);
+        }
+    }
+
     // R22：Close 失败留 hr + 设备移除原因——区分"列表被录制期 ERROR 毒化"
     //（E_FAIL 族，本轮根修目标）与"设备已移除"（0x887A0005 族，另有根因）。
     const HRESULT closeHr = commandList_->Close();
     if (FAILED(closeHr)) {
-        D3D12Device& dev = static_cast<D3D12Device&>(device_);
         const HRESULT removed = dev.GetNativeDevice()
             ? dev.GetNativeDevice()->GetDeviceRemovedReason() : S_OK;
         PRIMAL_LOG_STREAM(Error, "RHI")
@@ -245,7 +254,6 @@ bool D3D12CommandBufferImpl::endImpl() {
             << std::endl;
         return false;
     }
-    D3D12Device& dev = static_cast<D3D12Device&>(device_);
     if (isRecording_) {
         isRecording_ = false;
         dev.DecrementRecording();
@@ -281,6 +289,7 @@ bool D3D12CommandBufferImpl::submitImpl(u32 /*waitFlags*/) {
     if (target == 0) return false;
     allocatorLastUseTarget_[currentAllocator_] = target;
     lastExecuteTarget_ = target;
+    OnSubmitted(dev.CurrentFrameNumber(), target);
     return true;
 }
 
@@ -1266,11 +1275,35 @@ void D3D12CommandBufferImpl::SetComputeBytes(u32 /*index*/, const void* /*data*/
     }
 }
 
-void D3D12CommandBufferImpl::WriteTimestamp(QueryPoolHandle, u32) {
-    // M1：query pool 未接通（F1 清单无 query 项；timestamp 观测走
-    // RHIPassTimestampAudit 桩——D3D12BackendLinks）。M3+ 接管。
-    PRIMAL_LOG_STREAM(Warn, "RHI")
-        << "[D3D12CommandBuffer] WriteTimestamp NOT-IMPLEMENTED in M1" << std::endl;
+void D3D12CommandBufferImpl::ResetQueryPool(QueryPoolHandle queryPool, u32 firstQuery, u32 queryCount) {
+    D3D12Device& dev = static_cast<D3D12Device&>(device_);
+    if (D3D12QueryPool* pool = dev.GetQueryPool(queryPool)) {
+        pool->ResetRange(firstQuery, queryCount);
+    }
+}
+
+void D3D12CommandBufferImpl::WriteTimestamp(QueryPoolHandle queryPool, u32 queryIndex) {
+    if (!commandList_ || queryPool == handles::INVALID_QUERY_POOL) return;
+    D3D12Device& dev = static_cast<D3D12Device&>(device_);
+    D3D12QueryPool* pool = dev.GetQueryPool(queryPool);
+    if (!pool) return;
+    if (pool->RecordTimestamp(commandList_.Get(), queryIndex)) {
+        bool already = false;
+        for (u64 i = 0; i < touchedTimestampPools_.size(); ++i) {
+            if (touchedTimestampPools_[i] == queryPool) { already = true; break; }
+        }
+        if (!already) touchedTimestampPools_.push_back(queryPool);
+    }
+}
+
+void D3D12CommandBufferImpl::OnSubmitted(u64 frameId, u64 fenceTarget) {
+    D3D12Device& dev = static_cast<D3D12Device&>(device_);
+    for (u64 i = 0; i < touchedTimestampPools_.size(); ++i) {
+        if (D3D12QueryPool* pool = dev.GetQueryPool(touchedTimestampPools_[i])) {
+            pool->UpdateResolvedSubmission(frameId, fenceTarget);
+        }
+    }
+    touchedTimestampPools_.clear();
 }
 
 // ============================================================================
