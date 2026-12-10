@@ -33,7 +33,9 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - name: CLI / serializer gates（含 schema 快照）
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~Cli|FullyQualifiedName~Serializer|FullyQualifiedName~Animation"
+        run: |
+          dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~Cli|FullyQualifiedName~Serializer|FullyQualifiedName~Animation"
+          python3 Testing/CharacterAnimation/e2e_cli_roundtrip.py --self-check
       - name: Native deps
         run: |
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
@@ -47,9 +49,9 @@ jobs:
       - name: Configure（Linux 无 FBX，ContentTools 不参与）
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=ON
       - name: Build engine + animation runtime test
-        run: cmake --build build --target UnitTestAnimationRuntime UnitTestIK UnitTestAnimLayer UnitTestAnimGltf --parallel 4
+        run: cmake --build build --target UnitTestAnimationRuntime UnitTestIK UnitTestAnimLayer UnitTestAnimGltf UnitTestAnimKinematics --parallel 4
       - name: Animation runtime ctest
-        run: ctest --test-dir build -R "^(UnitTestAnimationRuntime|UnitTestIK|UnitTestAnimLayer|UnitTestAnimGltf)$" --output-on-failure --no-tests=error
+        run: ctest --test-dir build -R "^(UnitTestAnimationRuntime|UnitTestIK|UnitTestAnimLayer|UnitTestAnimGltf|UnitTestAnimKinematics)$" --output-on-failure --no-tests=error
       # headless E2E 在本地 Mac 取证（S1 验收 evidence/）；Linux Player 拉进
       # EngineDLL（EDITOR_INTERFACE 无 g++ 定义），Linux 全链不在 CI 范围。
 
