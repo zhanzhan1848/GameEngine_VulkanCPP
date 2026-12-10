@@ -107,4 +107,19 @@ EDITOR_INTERFACE std::uint32_t EvaluateAnimationCrossfade(std::uint64_t skeleton
 	std::uint64_t to_clip_id, std::uint32_t to_clip_index, float to_time,
 	float alpha, float* out_matrices, std::uint32_t capacity_f32);
 
+// ---- S3-T3.3：烘焙 glTF 导出 + 重导入对账（只增不改；路径均为磁盘文件）----
+// 烘焙导出：cooked .skel + cooked .anims（取 clip_index）+ 可选 .panim.json 分层
+// → 逐帧 FK 烘焙 → 标准 glTF 2.0（单文件，data URI 缓冲）→ out_gltf_path。
+// 导出前内存自检（重导入姿态误差 ≤ 1e-4）；自检不过不落盘。
+// layers_path 为空串或 nullptr = 不分层。fps ∈ (0, 240]。
+// 返回 1 = 成功且自检通过。report_json（容量 report_capacity，截断安全）写入 JSON
+// 结构化报告（字段见 Engine/Animation/AnimGltf.h gltf_check_report_to_json）。
+EDITOR_INTERFACE std::uint32_t AnimExportBakedGltf(const char* skeleton_path, const char* anims_path,
+	std::uint32_t clip_index, const char* layers_path, float fps, const char* out_gltf_path,
+	char* report_json, std::uint32_t report_capacity);
+// 重导入对账（只读）：解析 glTF，输出缺失/多余节点与图层修复表（A02）。
+// 返回 1 = 无缺失节点、无图层修复项且结构可解析。report_json 同上。
+EDITOR_INTERFACE std::uint32_t AnimReimportCheck(const char* skeleton_path, const char* layers_path,
+	const char* gltf_path, char* report_json, std::uint32_t report_capacity);
+
 } // extern "C"

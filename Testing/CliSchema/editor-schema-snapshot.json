@@ -1,5 +1,5 @@
 {
-  "$version": "c1a51c2e2fa96029",
+  "$version": "7b5da6d9f900ee75",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -192,6 +192,151 @@
         {
           "name": "timeout_seconds",
           "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.event.add",
+      "channel": "editor",
+      "description": "向 .panim.json 新增一个确定性动画事件（time 单位秒，须 >= 0）。文件不存在时自动创建。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"time\":0.5,\"name\":\"foot_step\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "time",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.export_gltf",
+      "channel": "editor",
+      "description": "把 cooked 骨架（.skel）与动画容器（.anims）中第 clipIndex 个 clip 烘焙为标准 glTF 2.0（单文件，缓冲内嵌），供动画师精修。逐帧 FK 烘焙（FK 优先，IK 不烘入）；layersPath 可选，先经本地 error 级校验并由引擎按同一时间轴烘入分层。导出前内存自检：重导入姿态误差需 ≤ 1e-4，失败则不写盘。fps 单位 Hz，范围 (0,240]。原生引擎未加载时返回 NOT_READY。",
+      "example": "{\"skeletonPath\":\"Content/Cooked/hero.skel\",\"animsPath\":\"Content/Cooked/hero.anims\",\"clipIndex\":0,\"layersPath\":\"Content/Anim/hero.panim.json\",\"fps\":30,\"outPath\":\"Export/hero_baked.gltf\"}",
+      "params": [
+        {
+          "name": "skeletonPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "animsPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "outPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "clipIndex",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "layersPath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "fps",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.layer.add",
+      "channel": "editor",
+      "description": "向 .panim.json 新增或更新一个动画分层（Override/Additive + 骨骼遮罩）。文件不存在时自动创建 schemaVersion=1 文档。weight 单位 [0,1]，mode 为 override|additive，mask 为逗号分隔的关节名（可空表示全身）。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"name\":\"wave_upper\",\"clipIndex\":1,\"mode\":\"override\",\"weight\":0.75,\"mask\":\"upper_arm,forearm\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "clipIndex",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "mode",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "weight",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "mask",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.reimport.check",
+      "channel": "editor",
+      "description": "重导入对账（只读，不修改任何文件）：解析外部或编辑后的 glTF，对照骨架输出 missingJoints（骨架有而文件无）、extraNodes（文件有而骨架无）与 layerRepairs（图层遮罩关节在文件中缺失的修复表，图层本身保持不变）。ok=false 表示存在需人工处理的失配。原生引擎未加载时返回 NOT_READY。",
+      "example": "{\"skeletonPath\":\"Content/Cooked/hero.skel\",\"gltfPath\":\"Export/hero_edited.gltf\",\"layersPath\":\"Content/Anim/hero.panim.json\"}",
+      "params": [
+        {
+          "name": "skeletonPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "gltfPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "layersPath",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.validate",
+      "channel": "editor",
+      "description": "对 .panim.json 执行确定性约束自检（schema/layer mode/weight/重复名/事件时间；传入 rigPath 时额外校验 mask 关节是否在 RigProfile 已知关节/别名集中）。返回 ok 与结构化 issues。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"rigPath\":\"Content/Rigs/hero.prig.json\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "rigPath",
+          "type": "string",
           "required": false
         }
       ],
@@ -1266,6 +1411,44 @@
           "name": "unit",
           "type": "string",
           "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "rig.inspect",
+      "channel": "editor",
+      "description": "检查 .prig.json（RigProfile）内容：返回 skeletonPath、语义别名映射、IK 链与 LookAt 列表。path 可为相对项目根或绝对路径；文件不存在或 JSON 非法时返回错误。",
+      "example": "{\"path\":\"Content/Rigs/hero.prig.json\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "rig.profile.set",
+      "channel": "editor",
+      "description": "在 .prig.json 中新增或更新语义别名映射（alias → joint 骨名）。文件不存在时自动创建 schemaVersion=1 的最小 RigProfile。写盘后返回最新映射数。",
+      "example": "{\"path\":\"Content/Rigs/hero.prig.json\",\"alias\":\"right_hand\",\"joint\":\"mixamorig:RightHand\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "alias",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "joint",
+          "type": "string",
+          "required": true
         }
       ],
       "returns": "object"

@@ -7,6 +7,7 @@ using System.Text.Json.Nodes;
 using Primal.CliFramework;
 using PrimalEditor_Avalonia.Animation;
 using PrimalEditor_Avalonia.GameProject;
+using PrimalEditor_Avalonia.Native;
 using PrimalEditor_Avalonia.ViewModels;
 
 namespace PrimalEditor_Avalonia.Cli;
@@ -287,5 +288,120 @@ public sealed class AnimationCommands
             issueCount = issues.Count,
             issues,
         };
+    }
+
+    [CliCommand("anim.export_gltf",
+        Description = "把 cooked 骨架（.skel）与动画容器（.anims）中第 clipIndex 个 clip 烘焙为标准 glTF 2.0（单文件，缓冲内嵌），" +
+                      "供动画师精修。逐帧 FK 烘焙（FK 优先，IK 不烘入）；layersPath 可选，先经本地 error 级校验并由引擎按同一时间轴烘入分层。" +
+                      "导出前内存自检：重导入姿态误差需 ≤ 1e-4，失败则不写盘。fps 单位 Hz，范围 (0,240]。" +
+                      "原生引擎未加载时返回 NOT_READY。",
+        Example = """{"skeletonPath":"Content/Cooked/hero.skel","animsPath":"Content/Cooked/hero.anims","clipIndex":0,"layersPath":"Content/Anim/hero.panim.json","fps":30,"outPath":"Export/hero_baked.gltf"}""")]
+    public object AnimExportGltf(string skeletonPath, string animsPath, string outPath,
+        int clipIndex = 0, string? layersPath = null, float fps = 30f)
+    {
+        if (string.IsNullOrWhiteSpace(skeletonPath) || string.IsNullOrWhiteSpace(animsPath) || string.IsNullOrWhiteSpace(outPath))
+            throw CliError.InvalidParams("skeletonPath、animsPath、outPath 均不能为空");
+        if (clipIndex < 0)
+            throw CliError.InvalidParams("clipIndex 不能为负数");
+        if (float.IsNaN(fps) || float.IsInfinity(fps) || fps <= 0f || fps > 240f)
+            throw CliError.InvalidParams($"fps 必须在 (0, 240] 内（收到 {fps}）");
+
+        var project = RequireProject();
+        var fullSkeleton = ResolvePath(project, skeletonPath);
+        var fullAnims = ResolvePath(project, animsPath);
+        var fullOut = ResolvePath(project, outPath);
+        if (!File.Exists(fullSkeleton))
+            throw CliError.NotFound($"骨架文件 '{skeletonPath}'", "先通过 ContentTools 导入生成 cooked .skel（PRIMALSKEL1）");
+        if (!File.Exists(fullAnims))
+            throw CliError.NotFound($"动画容器 '{animsPath}'", "先通过 ContentTools 导入生成 cooked .anims（PNS1）");
+
+        string? fullLayers = null;
+        if (!string.IsNullOrWhiteSpace(layersPath))
+        {
+            fullLayers = ResolvePath(project, layersPath!);
+            if (!File.Exists(fullLayers))
+                throw CliError.NotFound($"AnimLayerDoc '{layersPath}'", "确认 .panim.json 路径存在");
+            var (doc, err) = AnimLayerDocument.Load(File.ReadAllText(fullLayers));
+            if (doc == null) throw CliError.InvalidParams($".panim.json 加载失败: {err}");
+            var blocking = AnimValidator.Validate(doc).FirstOrDefault(i => i.Severity == "error");
+            if (blocking != null)
+                throw CliError.InvalidParams($"分层文件未通过校验: {blocking.Message}（{blocking.Code}）",
+                    "先运行 anim.validate 修复全部 error 级问题后再导出");
+        }
+
+        if (!AnimGltfNative.Available)
+            throw CliError.NotReady("原生引擎未加载（EngineDLL 不可用），无法烘焙导出",
+                "在编辑器运行中调用；离线场景可使用 primal-engine 通道");
+
+        var dir = Path.GetDirectoryName(fullOut);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        var ok = AnimGltfNative.ExportBakedGltf(fullSkeleton, fullAnims, (uint)clipIndex, fullLayers, fps, fullOut,
+            out var reportJson);
+        var report = ParseReport(reportJson);
+        if (!ok)
+        {
+            var message = report?["message"]?.ToString();
+            if (string.IsNullOrEmpty(message))
+            {
+                var missing = report?["missingJoints"]?.AsArray().Count ?? 0;
+                var repairs = report?["layerRepairs"]?.AsArray().Count ?? 0;
+                message = $"重导入自检未通过（maxError={report?["maxError"]}, missingJoints={missing}, layerRepairs={repairs}）";
+            }
+            throw new CliError(CliErrorCodes.EngineError, $"烘焙导出失败: {message}",
+                "查看失败原因；未写入任何文件");
+        }
+
+        return new
+        {
+            path = fullOut,
+            ok = true,
+            report,
+        };
+    }
+
+    [CliCommand("anim.reimport.check",
+        Description = "重导入对账（只读，不修改任何文件）：解析外部或编辑后的 glTF，对照骨架输出 missingJoints（骨架有而文件无）、" +
+                      "extraNodes（文件有而骨架无）与 layerRepairs（图层遮罩关节在文件中缺失的修复表，图层本身保持不变）。" +
+                      "ok=false 表示存在需人工处理的失配。原生引擎未加载时返回 NOT_READY。",
+        Example = """{"skeletonPath":"Content/Cooked/hero.skel","gltfPath":"Export/hero_edited.gltf","layersPath":"Content/Anim/hero.panim.json"}""")]
+    public object AnimReimportCheck(string skeletonPath, string gltfPath, string? layersPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(skeletonPath) || string.IsNullOrWhiteSpace(gltfPath))
+            throw CliError.InvalidParams("skeletonPath 与 gltfPath 不能为空");
+
+        var project = RequireProject();
+        var fullSkeleton = ResolvePath(project, skeletonPath);
+        var fullGltf = ResolvePath(project, gltfPath);
+        if (!File.Exists(fullSkeleton))
+            throw CliError.NotFound($"骨架文件 '{skeletonPath}'", "先通过 ContentTools 导入生成 cooked .skel（PRIMALSKEL1）");
+        if (!File.Exists(fullGltf))
+            throw CliError.NotFound($"glTF 文件 '{gltfPath}'", "确认 .gltf 路径存在");
+
+        string? fullLayers = null;
+        if (!string.IsNullOrWhiteSpace(layersPath))
+        {
+            fullLayers = ResolvePath(project, layersPath!);
+            if (!File.Exists(fullLayers))
+                throw CliError.NotFound($"AnimLayerDoc '{layersPath}'", "确认 .panim.json 路径存在");
+        }
+
+        if (!AnimGltfNative.Available)
+            throw CliError.NotReady("原生引擎未加载（EngineDLL 不可用），无法执行重导入对账",
+                "在编辑器运行中调用；离线场景可使用 primal-engine 通道");
+
+        var ok = AnimGltfNative.ReimportCheck(fullSkeleton, fullLayers, fullGltf, out var reportJson);
+        return new
+        {
+            path = fullGltf,
+            ok,
+            report = ParseReport(reportJson),
+        };
+    }
+
+    private static JsonNode? ParseReport(string reportJson)
+    {
+        try { return JsonNode.Parse(reportJson); }
+        catch (JsonException) { return null; }
     }
 }

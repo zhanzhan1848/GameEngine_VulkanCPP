@@ -32,6 +32,7 @@ public sealed class CliSchemaSnapshotTests
         registry.Register(new PrefabCommands());
         registry.Register(new DeviceDataCommands());
         registry.Register(new UiCommands());
+        registry.Register(new AnimationCommands());
         registry.Register(new PrimalScanCommands());
         registry.Register(new PrintCommands());
         registry.Register(new AiAssetCommands());

@@ -2,6 +2,7 @@
 
 #include "CommonHeaders.h"
 #include "Content/ContentToEngine.h"
+#include "Animation/AnimGltf.h"
 #include "Animation/AnimLayer.h"
 #include "Animation/AnimationRuntime.h"
 #include "Animation/RigProfile.h"
@@ -9,7 +10,9 @@
 #include "EngineAPI/GameEntity_impl.h"
 #include "Components/AnimationPlayer.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -28,6 +31,32 @@ namespace
 		out.resize((size_t)size);
 		f.read(reinterpret_cast<char*>(out.data()), size);
 		return (size_t)f.gcount() == (size_t)size;
+	}
+
+	// ---- S3-T3.3 报告辅助（C++ 链接，置于 extern "C" 之外）----
+	// 报告 JSON 写入调用方缓冲（截断安全；总以 NUL 结尾）。
+	void write_report_json(const std::string& json, char* out, std::uint32_t capacity)
+	{
+		if (!out || capacity == 0) return;
+		const std::size_t n = std::min<std::size_t>(json.size(), capacity - 1u);
+		std::memcpy(out, json.data(), n);
+		out[n] = '\0';
+	}
+
+	std::uint32_t finish_report(primal::animation::gltf_check_report& report, bool ok,
+		char* report_json, std::uint32_t report_capacity)
+	{
+		// AND：对账阶段已写入的 ok（缺失节点 / 图层修复 / 误差）不得被调用方覆盖。
+		report.ok = report.ok && ok && report.error.code == primal::animation::gltf_ok;
+		write_report_json(primal::animation::gltf_check_report_to_json(report), report_json, report_capacity);
+		return report.ok ? 1u : 0u;
+	}
+
+	void set_report_error(primal::animation::gltf_check_report& report, std::uint32_t code, const char* msg)
+	{
+		report.error.code = code;
+		std::strncpy(report.error.message, msg ? msg : "", sizeof(report.error.message) - 1);
+		report.error.message[sizeof(report.error.message) - 1] = '\0';
 	}
 } // anonymous namespace
 
@@ -332,6 +361,160 @@ EDITOR_INTERFACE std::uint32_t EvaluateAnimationCrossfade(std::uint64_t skeleton
 		*to_clip, to_time, alpha, locals.data());
 	primal::animation::compute_skinning_from_locals(*skeleton, locals.data(), out_matrices);
 	return joints;
+}
+
+// 烘焙导出：base clip（clip_index）+ 可选 .panim.json 分层 → 逐帧 FK 烘焙 → glTF 2.0。
+// 先在内存中重导入对账（A01），通过才落盘；失败不产生半成品文件。
+// 返回 1 = 导出成功且自检通过；report_json 总是写入结构化报告。
+EDITOR_INTERFACE std::uint32_t AnimExportBakedGltf(const char* skeleton_path, const char* anims_path,
+	std::uint32_t clip_index, const char* layers_path, float fps, const char* out_gltf_path,
+	char* report_json, std::uint32_t report_capacity)
+{
+	using namespace primal::animation;
+	gltf_check_report report{};
+	if (!skeleton_path || !anims_path || !out_gltf_path)
+	{
+		set_report_error(report, gltf_err_input, "skeleton, anims and output paths are required");
+		return finish_report(report, false, report_json, report_capacity);
+	}
+
+	std::vector<u8> skel_bytes;
+	if (!read_file_bytes(skeleton_path, skel_bytes))
+	{
+		set_report_error(report, gltf_err_io, "cannot read skeleton file");
+		return finish_report(report, false, report_json, report_capacity);
+	}
+	skeleton_data sk{};
+	parse_error perr{};
+	if (!parse_skeleton(skel_bytes.data(), skel_bytes.size(), sk, perr))
+	{
+		set_report_error(report, gltf_err_parse, perr.message);
+		return finish_report(report, false, report_json, report_capacity);
+	}
+
+	std::vector<u8> anim_bytes;
+	if (!read_file_bytes(anims_path, anim_bytes))
+	{
+		set_report_error(report, gltf_err_io, "cannot read animation file");
+		return finish_report(report, false, report_json, report_capacity);
+	}
+	std::vector<clip_data> clips;
+	if (!parse_animations(anim_bytes.data(), anim_bytes.size(), clips, perr))
+	{
+		set_report_error(report, gltf_err_parse, perr.message);
+		return finish_report(report, false, report_json, report_capacity);
+	}
+
+	const bool has_layers = layers_path && layers_path[0] != '\0';
+	anim_layer_doc layers{};
+	if (has_layers)
+	{
+		std::vector<u8> layer_bytes;
+		if (!read_file_bytes(layers_path, layer_bytes))
+		{
+			set_report_error(report, gltf_err_io, "cannot read layers file");
+			return finish_report(report, false, report_json, report_capacity);
+		}
+		anim_layer_parse_error lerr{};
+		if (!parse_anim_layer_doc(reinterpret_cast<const char*>(layer_bytes.data()), layer_bytes.size(), sk, layers, lerr))
+		{
+			set_report_error(report, gltf_err_parse, lerr.message);
+			return finish_report(report, false, report_json, report_capacity);
+		}
+	}
+	const anim_layer_doc* layers_ptr = has_layers ? &layers : nullptr;
+
+	baked_clip baked{};
+	gltf_error err{};
+	if (!bake_layered_clip(sk, clips, clip_index, layers_ptr, fps, baked, err))
+	{
+		report.error = err;
+		return finish_report(report, false, report_json, report_capacity);
+	}
+	std::string json;
+	if (!write_baked_gltf(sk, baked, json, err))
+	{
+		report.error = err;
+		return finish_report(report, false, report_json, report_capacity);
+	}
+	if (!check_gltf_roundtrip(sk, json.data(), json.size(), layers_ptr, &baked, report))
+	{
+		return finish_report(report, false, report_json, report_capacity);
+	}
+	if (!report.ok)
+	{
+		return finish_report(report, false, report_json, report_capacity);
+	}
+
+	std::ofstream out{ out_gltf_path, std::ios::binary | std::ios::trunc };
+	if (!out.is_open())
+	{
+		set_report_error(report, gltf_err_io, "cannot open output file for writing");
+		return finish_report(report, false, report_json, report_capacity);
+	}
+	out.write(json.data(), static_cast<std::streamsize>(json.size()));
+	if (!out)
+	{
+		set_report_error(report, gltf_err_io, "failed to write output file");
+		return finish_report(report, false, report_json, report_capacity);
+	}
+	return finish_report(report, true, report_json, report_capacity);
+}
+
+// 重导入对账（只读）：解析外部/编辑后的 glTF，输出失配清单与图层修复表（A02）。
+// 返回 1 = 无缺失节点、无图层修复项且结构可解析；report_json 总是写入。
+EDITOR_INTERFACE std::uint32_t AnimReimportCheck(const char* skeleton_path, const char* layers_path,
+	const char* gltf_path, char* report_json, std::uint32_t report_capacity)
+{
+	using namespace primal::animation;
+	gltf_check_report report{};
+	if (!skeleton_path || !gltf_path)
+	{
+		set_report_error(report, gltf_err_input, "skeleton and glTF paths are required");
+		return finish_report(report, false, report_json, report_capacity);
+	}
+
+	std::vector<u8> skel_bytes;
+	if (!read_file_bytes(skeleton_path, skel_bytes))
+	{
+		set_report_error(report, gltf_err_io, "cannot read skeleton file");
+		return finish_report(report, false, report_json, report_capacity);
+	}
+	skeleton_data sk{};
+	parse_error perr{};
+	if (!parse_skeleton(skel_bytes.data(), skel_bytes.size(), sk, perr))
+	{
+		set_report_error(report, gltf_err_parse, perr.message);
+		return finish_report(report, false, report_json, report_capacity);
+	}
+
+	const bool has_layers = layers_path && layers_path[0] != '\0';
+	anim_layer_doc layers{};
+	if (has_layers)
+	{
+		std::vector<u8> layer_bytes;
+		if (!read_file_bytes(layers_path, layer_bytes))
+		{
+			set_report_error(report, gltf_err_io, "cannot read layers file");
+			return finish_report(report, false, report_json, report_capacity);
+		}
+		anim_layer_parse_error lerr{};
+		if (!parse_anim_layer_doc(reinterpret_cast<const char*>(layer_bytes.data()), layer_bytes.size(), sk, layers, lerr))
+		{
+			set_report_error(report, gltf_err_parse, lerr.message);
+			return finish_report(report, false, report_json, report_capacity);
+		}
+	}
+
+	std::vector<u8> gltf_bytes;
+	if (!read_file_bytes(gltf_path, gltf_bytes))
+	{
+		set_report_error(report, gltf_err_io, "cannot read glTF file");
+		return finish_report(report, false, report_json, report_capacity);
+	}
+	const bool parsed = check_gltf_roundtrip(sk, reinterpret_cast<const char*>(gltf_bytes.data()), gltf_bytes.size(),
+		has_layers ? &layers : nullptr, nullptr, report);
+	return finish_report(report, parsed, report_json, report_capacity);
 }
 
 } // extern "C"

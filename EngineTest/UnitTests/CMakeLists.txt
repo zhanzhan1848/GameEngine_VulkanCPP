@@ -5156,3 +5156,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Animation/TestAnimLayer.cpp")
     target_link_libraries(UnitTestAnimLayer PRIVATE Engine)
     add_test(NAME UnitTestAnimLayer COMMAND UnitTestAnimLayer)
 endif()
+
+# ---- character-animation S3-T3.3: 烘焙 glTF 导出 + 重导入对账（跨平台纯函数）----
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Animation/TestAnimGltf.cpp")
+    add_executable(UnitTestAnimGltf Animation/TestAnimGltf.cpp)
+    target_link_libraries(UnitTestAnimGltf PRIVATE Engine)
+    add_test(NAME UnitTestAnimGltf COMMAND UnitTestAnimGltf)
+endif()
