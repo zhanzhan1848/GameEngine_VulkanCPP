@@ -1,9 +1,11 @@
+import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import {createReadStream} from 'node:fs';
 import {readFile, stat} from 'node:fs/promises';
 import http from 'node:http';
 import {extname, resolve, sep} from 'node:path';
 import {Readable} from 'node:stream';
+import {setTimeout as delay} from 'node:timers/promises';
 
 export const EXPECTED_MODE12_SPP = {
     high: 256,
@@ -1010,6 +1012,131 @@ export function safeRemoveDirSync(dirPath, rmSyncFn = fs.rmSync) {
         // Ignore transient browser profile cleanup errors (e.g. ENOTEMPTY on Default/)
         // so structured summary emission and exit code are never clobbered.
     }
+}
+
+export const DEVTOOLS_PORT_RETRYABLE_CODES = Object.freeze(['ENOENT', 'EBUSY', 'EACCES', 'EPERM']);
+
+export async function readDevToolsActivePort(portFilePath, {
+    readFileFn = readFile,
+    delayFn = delay,
+    nowFn = Date.now,
+    maxAttempts = 200,
+    retryDelayMs = 150,
+    timeoutMs = 30000,
+    onBeforeAttempt = null,
+} = {}) {
+    const attemptsLimit = Math.max(1, Math.floor(Number(maxAttempts) || 1));
+    const baseDelayMs = Math.max(0, Math.floor(Number(retryDelayMs) || 0));
+    const deadlineMs = nowFn() + Math.max(0, Number(timeoutMs) || 0);
+    let lastError = null;
+    let attempts = 0;
+
+    while (attempts < attemptsLimit) {
+        if (typeof onBeforeAttempt === 'function') {
+            onBeforeAttempt();
+        }
+        attempts++;
+        try {
+            const raw = await readFileFn(portFilePath, 'utf8');
+            const port = String(raw || '').split(/\r?\n/)[0].trim();
+            if (/^\d+$/.test(port)) {
+                return port;
+            }
+            lastError = new Error(`DevToolsActivePort is empty or incomplete (${JSON.stringify(port)})`);
+        } catch (err) {
+            if (!err || !DEVTOOLS_PORT_RETRYABLE_CODES.includes(err.code)) {
+                throw err;
+            }
+            lastError = err;
+        }
+
+        const remainingMs = deadlineMs - nowFn();
+        if (attempts >= attemptsLimit || remainingMs <= 0) {
+            break;
+        }
+        const sleepMs = Math.min(baseDelayMs, remainingMs);
+        if (sleepMs > 0) {
+            await delayFn(sleepMs);
+        }
+    }
+
+    const detail = lastError
+        ? `${lastError.code ? `${lastError.code}: ` : ''}${lastError.message || String(lastError)}`
+        : 'timed out';
+    const finalErr = new Error(
+        `Timed out reading DevToolsActivePort (${portFilePath}) after ${attempts} attempt(s): ${detail}`,
+        lastError ? {cause: lastError} : undefined,
+    );
+    if (lastError && lastError.code) {
+        finalErr.code = lastError.code;
+    }
+    throw finalErr;
+}
+
+export function cleanupStaleChromeProfiles({
+    platform = process.platform,
+    profilePrefix = 'primal-webgpu-chrome-',
+    execFileSyncFn = execFileSync,
+    killFn = process.kill,
+    currentPid = process.pid,
+    timeoutMs = 5000,
+} = {}) {
+    const result = {attempted: true, killedPids: [], error: null};
+    if (!profilePrefix || typeof profilePrefix !== 'string') {
+        return result;
+    }
+    try {
+        if (platform === 'win32') {
+            const safePrefix = profilePrefix.replace(/'/g, "''");
+            const psScript = [
+                `$procs = Get-CimInstance Win32_Process | Where-Object {`,
+                `  ($_.Name -match '^(chrome|msedge)(\\.exe)?$') -and`,
+                `  $_.CommandLine -and`,
+                `  ($_.CommandLine -like '*--user-data-dir=*') -and`,
+                `  ($_.CommandLine -like '*${safePrefix}*')`,
+                `};`,
+                `foreach ($p in $procs) {`,
+                `  Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue;`,
+                `  Write-Output $p.ProcessId`,
+                `}`,
+            ].join(' ');
+            const out = execFileSyncFn(
+                'powershell.exe',
+                ['-NoProfile', '-NonInteractive', '-Command', psScript],
+                {encoding: 'utf8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore']},
+            );
+            for (const line of String(out || '').split(/\r?\n/)) {
+                const pid = Number(line.trim());
+                if (Number.isInteger(pid) && pid > 0 && pid !== currentPid) {
+                    result.killedPids.push(pid);
+                }
+            }
+            return result;
+        }
+
+        const out = execFileSyncFn(
+            'ps',
+            ['-eo', 'pid=,args='],
+            {encoding: 'utf8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore']},
+        );
+        for (const line of String(out || '').split(/\r?\n/)) {
+            const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+            if (!match) continue;
+            const pid = Number(match[1]);
+            const cmd = match[2] || '';
+            if (!Number.isInteger(pid) || pid <= 0 || pid === currentPid) continue;
+            if (!cmd.includes('--user-data-dir=') || !cmd.includes(profilePrefix)) continue;
+            try {
+                killFn(pid, 'SIGKILL');
+                result.killedPids.push(pid);
+            } catch {
+                // Process may have already exited; never block startup.
+            }
+        }
+    } catch (err) {
+        result.error = err && err.message ? String(err.message) : String(err);
+    }
+    return result;
 }
 
 export async function shutdownVerifierResources({

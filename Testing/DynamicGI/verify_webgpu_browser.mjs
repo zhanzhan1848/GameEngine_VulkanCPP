@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {existsSync} from 'node:fs';
-import {mkdtemp, mkdir, readFile, writeFile} from 'node:fs/promises';
+import {mkdtemp, mkdir, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -18,6 +18,7 @@ import {
     buildUnavailableSummary,
     classifyModeRunOutcome,
     classifyWebGPUAdapter,
+    cleanupStaleChromeProfiles,
     computeWebGPUBrowserBudget,
     createWebGPUBrowserServer,
     detectFatalWebGPULog,
@@ -27,6 +28,7 @@ import {
     getModeTimeouts,
     parseVerifyBrowserArgs,
     planAdapterModeRuns,
+    readDevToolsActivePort,
     resolveChromeExecutable,
     runIsolatedModeSessions,
     safeRemoveDirSync,
@@ -146,10 +148,16 @@ async function withIsolatedChromeSession(sessionTag, fn) {
     const fatalErrors = [];
 
     try {
-        const dbgPort = await until(async () => {
-            try { return (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]; }
-            catch (e) { if (e.code !== 'ENOENT') throw e; }
-        }, `Chrome DevToolsActivePort (${sessionTag})`, 30000);
+        const dbgPort = await readDevToolsActivePort(join(profile, 'DevToolsActivePort'), {
+            timeoutMs: 30000,
+            maxAttempts: 200,
+            retryDelayMs: 150,
+            onBeforeAttempt: () => {
+                if (chrome.exitCode !== null) {
+                    throw new Error(`Chrome exited prematurely (${sessionTag}): ${chrome.exitCode}\n${chromeStderr.slice(-1000)}`);
+                }
+            },
+        });
 
         const targets = await (await fetch(`http://127.0.0.1:${dbgPort}/json/list`)).json();
         const pageTarget = targets.find(t => t.type === 'page');
@@ -264,6 +272,7 @@ const allValidationErrors = [];
 let shutdownTimeoutMs = computeWebGPUBrowserBudget().shutdownTimeoutMs;
 
 try {
+    cleanupStaleChromeProfiles();
     const initialTimeouts = getModeTimeouts();
     const initialProbe = await withIsolatedChromeSession('probe', async ({
         command,

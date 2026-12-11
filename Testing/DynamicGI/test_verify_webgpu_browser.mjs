@@ -6,6 +6,7 @@ import {dirname, join, resolve} from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {
+    DEVTOOLS_PORT_RETRYABLE_CODES,
     DIAGNOSTIC_RESOLUTION,
     EXPECTED_MODE12_SPP,
     MODE_RUN_STATUS,
@@ -19,6 +20,7 @@ import {
     buildUnavailableSummary,
     classifyModeRunOutcome,
     classifyWebGPUAdapter,
+    cleanupStaleChromeProfiles,
     computeWebGPUBrowserBudget,
     createWebGPUBrowserServer,
     detectFatalWebGPULog,
@@ -33,6 +35,7 @@ import {
     parseResolution,
     parseVerifyBrowserArgs,
     planAdapterModeRuns,
+    readDevToolsActivePort,
     resolveChromeExecutable,
     rewriteDawnAssetsManifest,
     runIsolatedModeSessions,
@@ -1239,4 +1242,123 @@ test('Windows Chrome args never force SwiftShader and hardware probe disables fa
     assert.match(winGpuSection, /group:\s*d3d12-runner/);
     assert.match(winGpuSection, /cancel-in-progress:\s*false/);
     assert.match(aggSection, /if:\s*always\(\)/);
+});
+
+test('readDevToolsActivePort retries transient EBUSY/EACCES/EPERM/ENOENT and succeeds', async () => {
+    assert.deepEqual([...DEVTOOLS_PORT_RETRYABLE_CODES], ['ENOENT', 'EBUSY', 'EACCES', 'EPERM']);
+    const sequence = [
+        Object.assign(new Error('ENOENT: no such file'), {code: 'ENOENT'}),
+        Object.assign(new Error('EBUSY: resource busy or locked'), {code: 'EBUSY'}),
+        Object.assign(new Error('EACCES: permission denied'), {code: 'EACCES'}),
+        Object.assign(new Error('EPERM: operation not permitted'), {code: 'EPERM'}),
+        '',
+        '9222\n/devtools/browser/abc\n',
+    ];
+    let idx = 0;
+    const delays = [];
+    const port = await readDevToolsActivePort('C:\\Temp\\primal-webgpu-chrome-probe\\DevToolsActivePort', {
+        readFileFn: async () => {
+            const next = sequence[idx++];
+            if (next instanceof Error) throw next;
+            return next;
+        },
+        delayFn: async (ms) => { delays.push(ms); },
+        maxAttempts: 10,
+        retryDelayMs: 50,
+        timeoutMs: 5000,
+    });
+    assert.equal(port, '9222');
+    assert.equal(idx, 6);
+    assert.equal(delays.length, 5);
+});
+
+test('readDevToolsActivePort rejects with EBUSY after exhausting maxAttempts', async () => {
+    let attempts = 0;
+    await assert.rejects(
+        () => readDevToolsActivePort('C:\\Temp\\primal-webgpu-chrome-probe\\DevToolsActivePort', {
+            readFileFn: async () => {
+                attempts++;
+                throw Object.assign(new Error('EBUSY: resource busy or locked'), {code: 'EBUSY'});
+            },
+            delayFn: async () => {},
+            maxAttempts: 4,
+            retryDelayMs: 25,
+            timeoutMs: 5000,
+        }),
+        (err) => {
+            assert.equal(err.code, 'EBUSY');
+            assert.match(err.message, /after 4 attempt\(s\)/);
+            assert.match(err.message, /EBUSY/);
+            return true;
+        },
+    );
+    assert.equal(attempts, 4);
+});
+
+test('readDevToolsActivePort does not retry non-transient filesystem errors', async () => {
+    let attempts = 0;
+    await assert.rejects(
+        () => readDevToolsActivePort('/tmp/primal-webgpu-chrome-probe/DevToolsActivePort', {
+            readFileFn: async () => {
+                attempts++;
+                throw Object.assign(new Error('EISDIR: illegal operation on a directory'), {code: 'EISDIR'});
+            },
+            delayFn: async () => {},
+            maxAttempts: 5,
+            retryDelayMs: 25,
+            timeoutMs: 5000,
+        }),
+        (err) => err.code === 'EISDIR',
+    );
+    assert.equal(attempts, 1);
+});
+
+test('cleanupStaleChromeProfiles targets only primal-webgpu-chrome-* profiles and never blocks on failure', async () => {
+    const killed = [];
+    const posixResult = cleanupStaleChromeProfiles({
+        platform: 'linux',
+        currentPid: 100,
+        execFileSyncFn: () => [
+            '100 /usr/bin/node verify_webgpu_browser.mjs --user-data-dir=/tmp/primal-webgpu-chrome-probe-1',
+            '201 /usr/bin/google-chrome --user-data-dir=/home/user/.config/google-chrome',
+            '202 /usr/bin/google-chrome --headless=new --user-data-dir=/tmp/primal-webgpu-chrome-probe-abc about:blank',
+            '203 /usr/bin/google-chrome --headless=new --user-data-dir=/tmp/primal-webgpu-chrome-mode12_high-xyz about:blank',
+        ].join('\n'),
+        killFn: (pid, sig) => { killed.push({pid, sig}); },
+    });
+    assert.equal(posixResult.error, null);
+    assert.deepEqual(posixResult.killedPids, [202, 203]);
+    assert.deepEqual(killed, [
+        {pid: 202, sig: 'SIGKILL'},
+        {pid: 203, sig: 'SIGKILL'},
+    ]);
+
+    let capturedPsCommand = '';
+    const winResult = cleanupStaleChromeProfiles({
+        platform: 'win32',
+        currentPid: 100,
+        execFileSyncFn: (file, args) => {
+            assert.equal(file, 'powershell.exe');
+            capturedPsCommand = args.join(' ');
+            return '4120\r\n4128\r\n';
+        },
+    });
+    assert.equal(winResult.error, null);
+    assert.deepEqual(winResult.killedPids, [4120, 4128]);
+    assert.match(capturedPsCommand, /primal-webgpu-chrome-/);
+    assert.match(capturedPsCommand, /--user-data-dir=/);
+    assert.match(capturedPsCommand, /chrome\|msedge/);
+
+    const failResult = cleanupStaleChromeProfiles({
+        platform: 'win32',
+        execFileSyncFn: () => { throw new Error('powershell unavailable'); },
+    });
+    assert.equal(failResult.attempted, true);
+    assert.deepEqual(failResult.killedPids, []);
+    assert.match(failResult.error, /powershell unavailable/);
+
+    const scriptPath = join(dirname(fileURLToPath(import.meta.url)), 'verify_webgpu_browser.mjs');
+    const src = await readFile(scriptPath, 'utf8');
+    assert.match(src, /readDevToolsActivePort/);
+    assert.match(src, /cleanupStaleChromeProfiles/);
 });
