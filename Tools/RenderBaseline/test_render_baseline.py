@@ -551,11 +551,164 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
         ]
         agg = aggregate_reports(matrix, receipts)
         self.assertTrue(agg["overall_passed"], f"Skipped webgpu-browser should not fail aggregate: {agg}")
+        self.assertFalse(agg["p0_signed_off"])
+        self.assertTrue(any(b.startswith("windows-gpu:") for b in agg["p0_signoff_blockers"]))
+        self.assertTrue(any(b.startswith("webgpu-browser:") for b in agg["p0_signoff_blockers"]))
+        md = render_markdown_summary(agg)
+        self.assertIn("路由子集通过，P0 未签收", md)
         row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
         self.assertFalse(row["routed"])
         self.assertFalse(row["required"])
         self.assertEqual(row["aggregate_status"], "skipped_not_requested")
         self.assertEqual(row["qualification_status"], "pending_runner")
+
+    def test_p0_signed_off_true_only_when_both_hardware_gates_verified(self):
+        matrix = build_expected_matrix(
+            sha=self.SHA,
+            macos_route_status="skipped_no_runner",
+            windows_gpu_available=True,
+            webgpu_browser_available=True,
+        )
+        base_prepare = make_valid_receipt(
+            job="prepare",
+            os_name="linux",
+            backend="none",
+            adapter="none",
+            adapter_kind="none",
+            status="passed",
+            metrics=[
+                build_metric(
+                    metric="manifest_baseline_count",
+                    unit="count",
+                    source="p0_manifest.json",
+                    sample_count=7,
+                    statistic="count",
+                    value=7.0,
+                    status=MetricStatus.OK,
+                )
+            ],
+        )
+        base_linux = make_valid_receipt(
+            job="linux-vulkan",
+            os_name="linux",
+            backend="vulkan",
+            adapter="llvmpipe",
+            adapter_kind="software",
+            status="passed",
+            metrics=[
+                build_metric(
+                    metric="cpp_unit_tests_passed",
+                    unit="count",
+                    source="linux_gxx_unit",
+                    sample_count=5,
+                    statistic="count",
+                    value=5.0,
+                    status=MetricStatus.OK,
+                ),
+                build_metric(
+                    metric="lavapipe_offscreen_pixels_verified",
+                    unit="count",
+                    source="vulkan_lavapipe_offscreen_smoke",
+                    sample_count=4096,
+                    statistic="count",
+                    value=4096.0,
+                    status=MetricStatus.OK,
+                ),
+            ],
+        )
+        win_hw = make_valid_receipt(
+            job="windows-gpu",
+            os_name="windows",
+            backend="d3d12+vulkan",
+            adapter="NVIDIA GeForce RTX 4090",
+            adapter_kind="hardware",
+            status="passed",
+            metrics=[
+                build_metric(
+                    metric="d3d12_gpu_ms",
+                    unit="ms",
+                    source="UnitD3D12TimestampGpu",
+                    sample_count=10,
+                    statistic="p95",
+                    value=1.25,
+                    status=MetricStatus.OK,
+                )
+            ],
+        )
+        webgpu_hw = make_valid_receipt(
+            job="webgpu-browser",
+            os_name="windows",
+            backend="webgpu",
+            adapter="NVIDIA GeForce RTX 4090",
+            adapter_kind="hardware",
+            status="passed",
+            metrics=[
+                build_metric(
+                    metric="mode12_tiers_verified",
+                    unit="count",
+                    source="verify_webgpu_browser.mjs",
+                    sample_count=1,
+                    statistic="count",
+                    value=1.0,
+                    status=MetricStatus.OK,
+                )
+            ],
+        )
+
+        # 1) Both hardware gates verified -> p0_signed_off=True, blockers=[]
+        agg_ok = aggregate_reports(matrix, [base_prepare, base_linux, win_hw, webgpu_hw])
+        self.assertTrue(agg_ok["overall_passed"])
+        self.assertTrue(agg_ok["p0_signed_off"])
+        self.assertEqual(agg_ok["p0_signoff_blockers"], [])
+        self.assertIn("SIGNED OFF", render_markdown_summary(agg_ok))
+
+        # 2) Software adapter on webgpu-browser -> p0_signed_off=False with blocker
+        webgpu_sw = make_valid_receipt(
+            job="webgpu-browser",
+            os_name="linux",
+            backend="webgpu",
+            adapter="Google SwiftShader",
+            adapter_kind="software",
+            status="passed",
+            metrics=[
+                build_metric(
+                    metric="mode12_tiers_verified",
+                    unit="count",
+                    source="verify_webgpu_browser.mjs",
+                    sample_count=1,
+                    statistic="count",
+                    value=1.0,
+                    status=MetricStatus.OK,
+                )
+            ],
+        )
+        agg_sw = aggregate_reports(matrix, [base_prepare, base_linux, win_hw, webgpu_sw])
+        self.assertFalse(agg_sw["p0_signed_off"])
+        self.assertTrue(any(b.startswith("webgpu-browser:") for b in agg_sw["p0_signoff_blockers"]))
+
+        # 3) deviceInitialized only (0 verified mode 12 tiers) -> p0_signed_off=False with blocker
+        webgpu_dev_only = make_valid_receipt(
+            job="webgpu-browser",
+            os_name="windows",
+            backend="webgpu",
+            adapter="NVIDIA GeForce RTX 4090",
+            adapter_kind="hardware",
+            status="passed",
+            metrics=[
+                build_metric(
+                    metric="mode12_tiers_verified",
+                    unit="count",
+                    source="verify_webgpu_browser.mjs",
+                    sample_count=0,
+                    statistic="count",
+                    value=0.0,
+                    status=MetricStatus.OK,
+                )
+            ],
+        )
+        agg_dev_only = aggregate_reports(matrix, [base_prepare, base_linux, win_hw, webgpu_dev_only])
+        self.assertFalse(agg_dev_only["p0_signed_off"])
+        self.assertTrue(any(b.startswith("webgpu-browser:") for b in agg_dev_only["p0_signoff_blockers"]))
 
     def test_webgpu_unavailable_adapter_marks_unavailable_and_never_false_passes(self):
         summary = _make_browser_summary(status="unavailable")

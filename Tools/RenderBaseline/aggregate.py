@@ -204,25 +204,82 @@ def aggregate_reports(
             }
         )
 
+    rows_by_job = {row["job"]: row for row in rows}
+    p0_signoff_blockers: List[str] = []
+
+    def _has_verified_hardware_receipt(row: Dict[str, Any], required_metric: str, min_value: float = 0.0) -> tuple[bool, str]:
+        if not row:
+            return False, "missing from expected matrix"
+        if not row.get("routed"):
+            return False, f"{row.get('aggregate_status', 'skipped')} ({row.get('qualification_status', 'pending_runner')})"
+        if row.get("aggregate_status") != "passed":
+            return False, f"{row.get('aggregate_status', 'failed')}: {row.get('reason', '')}".rstrip(": ")
+        for rec in row.get("receipts", []):
+            if not isinstance(rec, dict) or rec.get("status") != "passed":
+                continue
+            identity = rec.get("identity") if isinstance(rec.get("identity"), dict) else {}
+            adapter_kind = str(identity.get("adapter_kind", "unknown"))
+            adapter_name = str(identity.get("adapter", ""))
+            fallback = str(identity.get("fallback", ""))
+            if adapter_kind != "hardware" or _SOFTWARE_ADAPTER_RE.search(adapter_name) or fallback.startswith("software_only"):
+                continue
+            for m in rec.get("metrics", []):
+                if (
+                    isinstance(m, dict)
+                    and str(m.get("metric", "")) == required_metric
+                    and m.get("status") == "ok"
+                    and m.get("value") is not None
+                    and float(m.get("value", 0.0)) > min_value
+                    and int(m.get("sample_count", 0)) > 0
+                ):
+                    return True, ""
+        return False, f"no verified hardware receipt with metric '{required_metric}'"
+
+    win_ok, win_reason = _has_verified_hardware_receipt(rows_by_job.get("windows-gpu", {}), "d3d12_gpu_ms", min_value=0.0)
+    if not win_ok:
+        p0_signoff_blockers.append(f"windows-gpu: {win_reason}")
+
+    webgpu_ok, webgpu_reason = _has_verified_hardware_receipt(rows_by_job.get("webgpu-browser", {}), "mode12_tiers_verified", min_value=0.0)
+    if not webgpu_ok:
+        p0_signoff_blockers.append(f"webgpu-browser: {webgpu_reason}")
+
+    p0_signed_off = bool(overall_passed and not p0_signoff_blockers)
+
     return {
         "schema_version": SCHEMA_VERSION,
         "phase": expected_matrix.get("phase", "P0"),
         "sha": expected_matrix.get("sha", ""),
         "overall_passed": overall_passed,
+        "p0_signed_off": p0_signed_off,
+        "p0_signoff_blockers": p0_signoff_blockers,
         "rows": rows,
     }
 
 
 def render_markdown_summary(report: Dict[str, Any]) -> str:
+    overall_passed = bool(report.get("overall_passed"))
+    p0_signed_off = bool(report.get("p0_signed_off"))
+    blockers = list(report.get("p0_signoff_blockers") or [])
+    if p0_signed_off:
+        signoff_line = "- **P0 Sign-Off**: SIGNED OFF"
+    elif overall_passed:
+        signoff_line = "- **P0 Sign-Off**: NOT SIGNED OFF (路由子集通过，P0 未签收)"
+    else:
+        signoff_line = "- **P0 Sign-Off**: NOT SIGNED OFF"
     lines = [
         f"# P0 Cross-Backend Baseline Summary (`{report.get('sha', '')[:8]}`)",
         "",
-        f"- **Overall Status**: {'PASSED' if report.get('overall_passed') else 'FAILED'}",
+        f"- **Overall Status**: {'PASSED' if overall_passed else 'FAILED'}",
+        signoff_line,
+    ]
+    if blockers:
+        lines.append(f"- **P0 Sign-Off Blockers**: {'; '.join(blockers)}")
+    lines.extend([
         f"- **Schema Version**: `{report.get('schema_version')}`",
         "",
         "| Job | Required | Routed | Status | Qualification | A/A | Reason |",
         "|---|---|---|---|---|---|---|",
-    ]
+    ])
     for row in report.get("rows", []):
         lines.append(
             f"| `{row['job']}` | {row['required']} | {row['routed']} | `{row['aggregate_status']}` | `{row.get('qualification_status', 'unknown')}` | `{row.get('aa_status', 'unknown')}` | {row['reason']} |"
