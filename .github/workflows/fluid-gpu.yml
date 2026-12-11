@@ -112,7 +112,6 @@ jobs:
           TEST_SHA: ${{ steps.resolve.outputs.sha }}
         run: |
           git submodule update --init --depth 1 -- third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
-          bash scripts/ci_meshopt_fallback.sh
           python3 Testing/Fluid/windows_ci_source.py prepare --sha "$TEST_SHA" --output "$RUNNER_TEMP/windows-source.pyz"
 
       - uses: actions/upload-artifact@v4
@@ -205,7 +204,6 @@ jobs:
         shell: bash
         run: |
           git submodule update --init --depth 1 -- third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
-          bash scripts/ci_meshopt_fallback.sh
 
       - name: Install Linux software Vulkan and build tools
         if: matrix.policy == 'software'

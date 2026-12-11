@@ -39,7 +39,6 @@ jobs:
       - name: Native deps
         run: |
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
-          bash scripts/ci_meshopt_fallback.sh
           # libx11-dev（Engine Platform 头）+ libvulkan-dev/glslang-tools（Vulkan
           # RHI 后端）——对齐 ci.yml linux job 的安装集。
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev
@@ -110,8 +109,6 @@ jobs:
             git submodule update --init --recursive --depth 1 -- $sm
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git rev-parse HEAD
 
       - name: Configure（ContentTools + FBX）

@@ -84,11 +84,7 @@ jobs:
           fetch-depth: 1
 
       - name: 初始化轻量 submodule（configure 冒烟所需）
-        # 根 CMakeLists 在缺失 meshoptimizer 头文件时 FATAL_ERROR（守卫见下）。
-        # meshoptimizer 的 pin 是仅存于本机的补丁提交（未推送任何远端），无法
-        # 在 CI fetch——用 scripts/ci_meshopt_fallback.sh 回退到最近上游祖先
-        # （Engine/单测不编 meshopt，仅满足存在性守卫）。
-        # 跳过 dawn/PhysX/WebGPU/astc-encoder（数 GB）。
+        # 跳过 dawn/PhysX/WebGPU（数 GB）；meshoptimizer 已 vendored 在 third_party/meshoptimizer。
         run: |
           # astc-encoder（BUILD_VTBAKE 默认 ON 时根 CMake 硬依赖）与
           # JoltPhysics（Engine 物理内核，无条件 add_subdirectory）均为
@@ -99,7 +95,6 @@ jobs:
             third_party/lua \
             third_party/astc-encoder \
             third_party/JoltPhysics
-          bash scripts/ci_meshopt_fallback.sh
 
       - name: 校验 workflow YAML 有效性
         run: |
@@ -243,10 +238,8 @@ jobs:
               }
             }
             if ($rc -eq 0) {
-              # meshopt pin 只在本机（见下方回退），submodule update 排除之
-              # meshopt（本机 pin）与 VHACD（无 .gitmodules 映射，Windows git 视为 fatal）
-              # 都排除：VHACD 仅供 ContentTools（CI 离线）与 macos-engine-smoke（工作区持久保留）
-              git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/meshoptimizer' ':(exclude)third_party/VHACD'
+              # VHACD 仅供 ContentTools（CI 离线）与 macos-engine-smoke（工作区持久保留），排除之
+              git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/VHACD'
               $rc = $LASTEXITCODE
             }
             Write-Host "::endgroup::"
@@ -256,9 +249,6 @@ jobs:
             }
           }
           if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
-          # meshopt pin 只在本机：回退物化见 scripts/ci_meshopt_fallback.ps1
-          & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $ws rev-parse HEAD
 
       - name: 清理上一轮的陈旧构建日志
@@ -282,9 +272,6 @@ jobs:
             'third_party/JoltPhysics'
           )
           git submodule update --init @submodules
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # meshoptimizer pin 只在本机（未推送），由脚本回退物化（仅满足根 CMake 守卫）
-          & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: 打印环境信息
@@ -491,11 +478,8 @@ jobs:
               }
             }
             if ($rc -eq 0) {
-              # 751b467d 原版不含 submodules，但根 CMake 的 meshoptimizer.h 守卫
-              # 需要 meshopt 在场——统一初始化（排除 meshopt，见下方回退）
-              # meshopt（本机 pin）与 VHACD（无 .gitmodules 映射，Windows git 视为 fatal）
-              # 都排除：VHACD 仅供 ContentTools（CI 离线）与 macos-engine-smoke（工作区持久保留）
-              git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/meshoptimizer' ':(exclude)third_party/VHACD'
+              # VHACD 仅供 ContentTools（CI 离线）与 macos-engine-smoke（工作区持久保留），排除之
+              git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/VHACD'
               $rc = $LASTEXITCODE
             }
             Write-Host "::endgroup::"
@@ -505,9 +489,6 @@ jobs:
             }
           }
           if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
-          # meshopt pin 只在本机：回退物化见 scripts/ci_meshopt_fallback.ps1
-          & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $ws rev-parse HEAD
 
       - name: Set up the Player WGSL compiler
@@ -619,7 +600,6 @@ jobs:
           fetch-depth: 1
 
       - name: 初始化必需的 submodule
-        # meshoptimizer pin 只在本机（未推送），脚本回退物化（仅满足根 CMake 守卫）
         run: |
           # astc-encoder（BUILD_VTBAKE 默认 ON 时根 CMake 硬依赖）与
           # JoltPhysics（Engine 物理内核，无条件 add_subdirectory）均为
@@ -630,7 +610,6 @@ jobs:
             third_party/lua \
             third_party/astc-encoder \
             third_party/JoltPhysics
-          bash scripts/ci_meshopt_fallback.sh
 
       - name: 安装构建依赖
         run: |
@@ -724,9 +703,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
-        # 全量 recursive 会在 meshoptimizer 的本机 pin（4d218f33，未推送）上失败，
-        # 改为下方显式初始化（EMSCRIPTEN 下 astc 分支被跳过；JoltPhysics 无条件
-        # add_subdirectory，必须在场；meshopt 由脚本回退物化，仅满足根 CMake 守卫）。
+        # 显式初始化所需 submodule（EMSCRIPTEN 下 astc 分支被跳过；JoltPhysics 无条件
+        # add_subdirectory，必须在场；meshoptimizer 已 vendored 在 third_party/meshoptimizer）。
 
       - name: 初始化必需的 submodule
         run: |
@@ -735,7 +713,6 @@ jobs:
             third_party/moodycamel-ConcurrentQueue \
             third_party/lua \
             third_party/JoltPhysics
-          bash scripts/ci_meshopt_fallback.sh
 
       - name: Setup Emscripten SDK
         uses: mymindstorm/setup-emsdk@v14
@@ -1136,13 +1113,11 @@ jobs:
           clean: false          # 自托管 runner 复用工作区，保留构建缓存
 
       - name: 初始化 submodule
-        # meshoptimizer pin 只在本机（脚本回退物化）；VHACD 无 .gitmodules 映射
-        # 且内容已在本 runner 工作区持久保留（clean:false），不再对 pin 断言。
+        # VHACD 内容已在本 runner 工作区持久保留（clean:false）；meshoptimizer 已 vendored 在仓库内。
         run: |
           git submodule update --init third_party/stb \
             third_party/moodycamel-ConcurrentQueue third_party/lua \
             third_party/astc-encoder third_party/JoltPhysics
-          bash scripts/ci_meshopt_fallback.sh
 
       - name: C++ 构建（Engine + EngineDLL + PrimalEngineCli + vtbake）
         run: |

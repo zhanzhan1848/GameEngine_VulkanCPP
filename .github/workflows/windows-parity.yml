@@ -153,10 +153,8 @@ jobs:
             }
             if ($rc -eq 0) {
               # idempotent/resumable: partial prior progress is reused
-              # meshopt pin 只在本机（见下方回退），submodule update 排除之
-              # meshopt（本机 pin）与 VHACD（无 .gitmodules 映射，Windows git 视为 fatal）
-              # 都排除：VHACD 仅供 ContentTools（CI 离线）与 macos-engine-smoke（工作区持久保留）
-              git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/meshoptimizer' ':(exclude)third_party/VHACD'
+              # VHACD 仅供 ContentTools（CI 离线）与 macos-engine-smoke（工作区持久保留），排除之
+              git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/VHACD'
               $rc = $LASTEXITCODE
             }
             Write-Host "::endgroup::"
@@ -167,9 +165,6 @@ jobs:
             }
           }
           if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
-          # meshopt pin 只在本机：回退物化见 scripts/ci_meshopt_fallback.ps1
-          & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $ws rev-parse HEAD
 
       - name: Summary header

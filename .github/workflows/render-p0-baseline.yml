@@ -274,7 +274,6 @@ jobs:
             third_party/moodycamel-ConcurrentQueue \
             third_party/lua \
             third_party/JoltPhysics
-          bash scripts/ci_meshopt_fallback.sh
 
       - name: Setup Emscripten SDK
         uses: mymindstorm/setup-emsdk@v14
@@ -590,11 +589,11 @@ jobs:
             }
             if ($rc -eq 0) {
               # Sync and initialize submodules (same exclusion set as windows-parity/bvh-perf:
-              # meshoptimizer uses scripts/ci_meshopt_fallback.ps1; VHACD is ContentTools-only).
+              # VHACD is ContentTools-only; meshoptimizer is vendored in-tree).
               git -C $ws submodule sync --recursive
               $rc = $LASTEXITCODE
               if ($rc -eq 0) {
-                git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/meshoptimizer' ':(exclude)third_party/VHACD'
+                git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/VHACD'
                 $rc = $LASTEXITCODE
               }
             }
@@ -616,10 +615,6 @@ jobs:
               "time=$((Get-Date).ToString('o'))"
             ) | Set-Content -Path $statusPath -Encoding utf8
             exit 1
-          }
-          if (Test-Path ./scripts/ci_meshopt_fallback.ps1) {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $head = git -C $ws rev-parse HEAD
           Write-Output "checked out $head"

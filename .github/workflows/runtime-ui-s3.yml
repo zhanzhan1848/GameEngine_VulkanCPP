@@ -73,7 +73,6 @@ jobs:
       - name: Native deps
         run: |
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
-          bash scripts/ci_meshopt_fallback.sh
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
@@ -182,10 +181,6 @@ jobs:
             git submodule update --init --recursive --depth 1 -- $sm
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          if (Test-Path ./scripts/ci_meshopt_fallback.ps1) {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
           git rev-parse HEAD
 
       - name: Configure
@@ -214,7 +209,6 @@ jobs:
       - name: Native deps
         run: |
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
-          bash scripts/ci_meshopt_fallback.sh
       - name: Configure
         run: cmake -S . -B Darwin/Debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
       - name: Build tests + Player
