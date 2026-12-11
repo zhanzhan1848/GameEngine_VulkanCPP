@@ -130,6 +130,11 @@ bool DawnDevice::initializeImpl() {
     } else {
         deviceLost_->store(false, std::memory_order_release);
     }
+    if (!validationErrorCount_) {
+        validationErrorCount_ = std::make_shared<std::atomic<u32>>(0u);
+    } else {
+        validationErrorCount_->store(0u, std::memory_order_release);
+    }
     std::string adapterDisplayName = "unknown";
     {
         WGPUAdapterInfo info{};
@@ -246,8 +251,10 @@ bool DawnDevice::initializeImpl() {
         .nextInChain = nullptr,
         .callback = [](WGPUDevice const* device, WGPUErrorType type, WGPUStringView message, void* userdata1, void* userdata2) {
             (void)device;
-            (void)userdata1;
             (void)userdata2;
+            if (type != WGPUErrorType_NoError && userdata1) {
+                static_cast<std::atomic<u32>*>(userdata1)->fetch_add(1u, std::memory_order_relaxed);
+            }
             const char* typeStr = "Unknown";
             switch (type) {
                 case WGPUErrorType_NoError:     typeStr = "NoError"; break;
@@ -262,7 +269,7 @@ bool DawnDevice::initializeImpl() {
             primal::diag::Emit(primal::diag::kLevelError, "RHI", msg.c_str());
             PRIMAL_LOG_STREAM(Info, "RHI") << msg << std::endl;
         },
-        .userdata1 = nullptr,
+        .userdata1 = validationErrorCount_.get(),
         .userdata2 = nullptr,
     };
 

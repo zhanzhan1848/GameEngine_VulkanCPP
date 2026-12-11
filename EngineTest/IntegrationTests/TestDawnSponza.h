@@ -89,7 +89,12 @@ private:
     bool shuttingDown_{false};
     primal::math::v3 sunDirection_{.5f, -.7f, .3f};
 #ifdef __EMSCRIPTEN__
+    void PublishWebGPUReport(double avgFrameMs);
     bool rotateSun_{false}, lastLightKey_{false};
+    u32 webgpuLiveFrame_{0};
+    double webgpuLiveMsSum_{0.0};
+    u32 webgpuLiveMsCount_{0};
+    bool webgpuReportPublished_{false};
 #endif
 
     // Shaders & Pipeline

@@ -718,6 +718,79 @@ void DawnSponzaRenderer::SetSunDirection(float yaw, float pitch) {
     }
     rotateSun_ = false;
 }
+
+void DawnSponzaRenderer::PublishWebGPUReport(double avgFrameMs) {
+    const u32 validationErrors = device_ ? device_->GetValidationErrorCount() : 1u;
+    const bool deviceLost = !device_ || device_->IsDeviceLost();
+    const bool passed = !deviceLost && validationErrors == 0u;
+
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    u32 maxStorageBuffersPerStage = 8u;
+    u32 maxStorageTexturesPerStage = 8u;
+    u64 maxStorageBufferBindingSize = 128ull * 1024ull * 1024ull;
+    u32 maxTextureDimension2D = 8192u;
+    if (device_ && device_->GetNativeDevice() &&
+        wgpuDeviceGetLimits(device_->GetNativeDevice(), &limits) == WGPUStatus_Success) {
+        maxStorageBuffersPerStage = limits.maxStorageBuffersPerShaderStage;
+        maxStorageTexturesPerStage = limits.maxStorageTexturesPerShaderStage;
+        maxStorageBufferBindingSize = limits.maxStorageBufferBindingSize;
+        maxTextureDimension2D = limits.maxTextureDimension2D;
+    }
+    const bool storageTextures8SlotSupported =
+        device_ && device_->Supports8StorageTexturesPerStage() && maxStorageTexturesPerStage >= 8u;
+    const bool capabilityFallback = !storageTextures8SlotSupported;
+
+    const int tierCode = EM_ASM_INT({
+        const t = (new URLSearchParams(location.search).get("tier") || "").toLowerCase();
+        return t === "high" ? 1 : (t === "constrained" ? 2 : (t === "balanced" ? 3 : 0));
+    });
+    const char* tierName =
+        tierCode == 1 ? "High" :
+        tierCode == 2 ? "Constrained" :
+        tierCode == 3 ? "Balanced" :
+        (worldGIEnabled_ ? worldLightsPipeline_.Tier().name : "Balanced");
+
+    const double fps = (avgFrameMs > 0.0) ? (1000.0 / avgFrameMs) : 0.0;
+    std::ostringstream json;
+    json << "{"
+         << "\"passed\":" << (passed ? "true" : "false") << ","
+         << "\"mode\":11,"
+         << "\"scene\":\"sponza\","
+         << "\"tier\":\"" << tierName << "\","
+         << "\"framesRendered\":" << webgpuLiveFrame_ << ","
+         << "\"width\":" << outputWidth_ << ","
+         << "\"height\":" << outputHeight_ << ","
+         << "\"internalWidth\":" << width_ << ","
+         << "\"internalHeight\":" << height_ << ","
+         << "\"avgFrameMs\":" << avgFrameMs << ","
+         << "\"fps\":" << fps << ","
+         << "\"validationErrorCount\":" << validationErrors << ","
+         << "\"deviceLost\":" << (deviceLost ? "true" : "false") << ","
+         << "\"limits\":{"
+           << "\"maxStorageBuffersPerShaderStage\":" << maxStorageBuffersPerStage << ","
+           << "\"maxStorageTexturesPerShaderStage\":" << maxStorageTexturesPerStage << ","
+           << "\"maxStorageBufferBindingSize\":" << maxStorageBufferBindingSize << ","
+           << "\"maxTextureDimension2D\":" << maxTextureDimension2D
+         << "},"
+         << "\"capabilityFallback\":" << (capabilityFallback ? "true" : "false") << ","
+         << "\"storageTextures8SlotSupported\":" << (storageTextures8SlotSupported ? "true" : "false");
+    if (worldGIEnabled_) {
+        const auto& t = worldLightsPipeline_.Tier();
+        json << ",\"config\":{"
+             << "\"shadowPageSide\":" << t.shadowPageSide << ","
+             << "\"rectSamples\":" << (t.rectSampleSide * t.rectSampleSide) << ","
+             << "\"bounceSamples\":" << t.bounceSamples << ","
+             << "\"bounceSpacing\":" << t.bounceSpacing
+             << "}";
+    }
+    json << "}";
+    const std::string payload = json.str();
+    std::printf("[WEBGPU_SPONZA_REPORT] tier=%s %s\n", tierName, payload.c_str());
+    EM_ASM({
+        window.__PRIMAL_WEBGPU_REPORT = JSON.parse(UTF8ToString($0));
+    }, payload.c_str());
+    webgpuReportPublished_ = true;
+}
 #endif
 
 void DawnSponzaRenderer::UpdateCamera(float dt) {
@@ -1042,6 +1115,9 @@ bool DawnSponzaRenderer::initialize() {
 void DawnSponzaRenderer::run() {
     if (!device_ || !swapchain_ || shuttingDown_) return;
 
+#ifdef __EMSCRIPTEN__
+    const auto webgpuFrameStart = std::chrono::steady_clock::now();
+#endif
     timer_.begin();
 
     float dt = 1.0f / 60.0f;
@@ -1496,6 +1572,33 @@ void DawnSponzaRenderer::run() {
     device_->EndFrame();
 
     timer_.end();
+
+#ifdef __EMSCRIPTEN__
+    {
+        const auto webgpuFrameEnd = std::chrono::steady_clock::now();
+        const double frameMs = std::chrono::duration<double, std::milli>(webgpuFrameEnd - webgpuFrameStart).count();
+        webgpuLiveFrame_++;
+        if (webgpuLiveFrame_ > primal::tests::dawn_sponza::kWebGPULiveWarmupFrames) {
+            webgpuLiveMsSum_ += frameMs;
+            webgpuLiveMsCount_++;
+        }
+        const double avgMs = webgpuLiveMsCount_ ? (webgpuLiveMsSum_ / double(webgpuLiveMsCount_)) : frameMs;
+        if (!webgpuReportPublished_ &&
+            webgpuLiveFrame_ >= primal::tests::dawn_sponza::kWebGPUReportSteadyFrames) {
+            PublishWebGPUReport(avgMs);
+        }
+        if (webgpuLiveFrame_ >= primal::tests::dawn_sponza::kWebGPULivePublishIntervalFrames &&
+            (webgpuLiveFrame_ % primal::tests::dawn_sponza::kWebGPULivePublishIntervalFrames) == 0u) {
+            EM_ASM({
+                var o = {};
+                o.frames = $0;
+                o.avgFrameMs = $1;
+                o.fps = ($1 > 0) ? (1000.0 / $1) : 0;
+                window.__PRIMAL_WEBGPU_LIVE = o;
+            }, webgpuLiveFrame_, avgMs);
+        }
+    }
+#endif
 
     // Log FPS every 60 frames
     static u32 fpsCounter = 0;

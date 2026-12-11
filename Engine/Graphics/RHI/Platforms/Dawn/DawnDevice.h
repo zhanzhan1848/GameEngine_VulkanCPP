@@ -42,6 +42,9 @@ public:
     bool Supports8StorageTexturesPerStage() const { return limitsNegotiation_.storageTextures8SlotSupported; }
     bool IsSoftwareAdapter() const { return isSoftwareAdapter_; }
     bool IsDeviceLost() const { return deviceLost_ && deviceLost_->load(std::memory_order_acquire); }
+    u32 GetValidationErrorCount() const {
+        return validationErrorCount_ ? validationErrorCount_->load(std::memory_order_acquire) : 0u;
+    }
 
     // Internal resource accessors
     DawnBuffer* GetBuffer(ResourceHandle handle);
@@ -155,6 +158,7 @@ private:
     DawnLimitsNegotiationResult limitsNegotiation_{};
     bool isSoftwareAdapter_{false};
     std::shared_ptr<std::atomic<bool>> deviceLost_{std::make_shared<std::atomic<bool>>(false)};
+    std::shared_ptr<std::atomic<u32>> validationErrorCount_{std::make_shared<std::atomic<u32>>(0)};
 
     // Push constant emulation
     WGPUBuffer pushConstantBuffer_{nullptr};
