@@ -1011,6 +1011,15 @@ public static class NativeEngineBridge
         catch (Exception ex) { Logger.Error("PipelineIsEditorMode failed", ex); return false; }
     }
 
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint PipelineSetPlayCameraCollision(uint[] meshIds, uint count);
+
+    internal static bool SetPlayCameraCollision(uint[] meshIds) =>
+        PipelineSetPlayCameraCollision(meshIds, (uint)meshIds.Length) != 0;
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern float PipelineTracePlayCameraCollision(float[] origin, float[] direction, float maxDistance);
+
     // GI probe freeze (plan §2 A10): freeze DDGI probe updates so a static
     // scene skips the per-frame trace/update chain after convergence.
     [DllImport("PrimalEngine", EntryPoint = "GISetProbeFreeze", CallingConvention = CallingConvention.Cdecl)]

@@ -5,6 +5,7 @@ using System.Linq;
 using PrimalEditor_Avalonia.Common;
 using PrimalEditor_Avalonia.Components;
 using PrimalEditor_Avalonia.Content;
+using PrimalEditor_Avalonia.Entities;
 using PrimalEditor_Avalonia.GameProject;
 using PrimalEditor_Avalonia.GameProject.Identifiers;
 using PrimalEditor_Avalonia.Native;
@@ -42,6 +43,12 @@ public sealed class SceneRuntimeSynchronizer
     // scripting S1：实体 GUID → 引擎脚本 handle（Teardown/参数热改时销毁重建）。
     private readonly Dictionary<Guid, ulong> _scriptHandles = new();
     internal bool IsPlaying { get; private set; }
+    internal uint PlayPlayer { get; private set; } = NativeEngineBridge.InvalidEntityId;
+    internal uint PlayCamera { get; private set; } = NativeEngineBridge.InvalidEntityId;
+    internal uint PlayMesh => _bridge.TryGetRenderMeshEntityId(PlayPlayer) ?? NativeEngineBridge.InvalidEntityId;
+    private (string AssetRoot, ulong Mesh, ulong[] Textures)? _defaultRobot;
+    private readonly List<GameEntity> _hiddenPlayHelpers = new();
+    internal const float PlayCameraFov = 48f * MathF.PI / 180f;
 
     private enum EditorHelperKind
     {
@@ -499,7 +506,7 @@ public sealed class SceneRuntimeSynchronizer
 
     // Play owns the Lua instances. begin_play runs synchronously inside creation, so
     // editing, scene activation and viewport re-sync must never attach a script.
-    internal void BeginPlay()
+    internal void BeginPlay(Scene scene, string projectRoot, float aspectRatio)
     {
         if (IsPlaying) throw new InvalidOperationException("The scene is already playing");
         IsPlaying = true;
@@ -507,9 +514,77 @@ public sealed class SceneRuntimeSynchronizer
         {
             GameplayNative.GameplayClear();
             PushTransforms(_live);
+            var spawn = scene.Entities.FirstOrDefault(e => e.IsEnabled &&
+                e.GetComponent<EntityMetadata>()?.Tags.Contains(SceneDefaults.PlayerInitTag) == true);
+            var pose = spawn?.GetTransform() ?? IdentityTransform;
+            var assetRoot = Path.Combine(projectRoot, "Content", "DefaultPlay");
+            if (!Directory.Exists(assetRoot))
+                assetRoot = Environment.GetEnvironmentVariable("PRIMAL_DEFAULT_PLAY_CONTENT") ??
+                    Path.Combine(AppContext.BaseDirectory, "Content", "DefaultPlay");
+            var skeleton = Path.Combine(assetRoot, "robot_v1_play.skel");
+            var clips = Path.Combine(assetRoot, "robot_v1_play.anims");
+            if (_defaultRobot?.AssetRoot != assetRoot)
+            {
+                var meshPath = Path.Combine(assetRoot, "robot_v1_play.mesh");
+                if (!File.Exists(meshPath)) throw new FileNotFoundException("Missing default Play robot", meshPath);
+                var textures = new ulong[3];
+                var textureNames = new[] { "albedo.texture", "normal.texture", "orm.texture" };
+                for (int i = 0; i < textures.Length; ++i)
+                {
+                    var texturePath = Path.Combine(assetRoot, textureNames[i]);
+                    if (!_worldTextureIds.TryGetValue(texturePath, out textures[i]))
+                    {
+                        textures[i] = _bridge.ImportCookedTexture(texturePath);
+                        if (textures[i] == NativeEngineBridge.InvalidContentId)
+                            throw new IOException($"Cannot import Play robot texture '{texturePath}'");
+                        _worldTextureIds.Add(texturePath, textures[i]);
+                    }
+                }
+                var mesh = _bridge.ImportMesh(meshPath);
+                if (mesh == NativeEngineBridge.InvalidContentId)
+                    throw new IOException($"Cannot import Play robot mesh '{meshPath}'");
+                _defaultRobot = (assetRoot, mesh, textures);
+            }
+            var robot = _defaultRobot.Value;
+            PlayPlayer = _bridge.CreateEntity(pose.PositionX, pose.PositionY, pose.PositionZ);
+            if (PlayPlayer == NativeEngineBridge.InvalidEntityId)
+                throw new InvalidOperationException("Cannot create the Play player");
+            _bridge.SetEntityMeshTextures(PlayPlayer, robot.Mesh, robot.Textures);
+            if (_bridge.TryGetRenderMeshEntityId(PlayPlayer) == null)
+                throw new InvalidOperationException("Cannot register the Play robot mesh");
+            _bridge.SetRenderProxyInheritance(PlayPlayer, true);
+            _bridge.SetLocalTransform(PlayPlayer, [pose.PositionX, pose.PositionY, pose.PositionZ],
+                [0, pose.RotationY, 0], [1, 1, 1]);
+            if (!_bridge.AddEntityAnimation(PlayPlayer, new AnimationPlayerComponent { ClipIndex = 1 }, skeleton, clips))
+                throw new IOException($"Cannot play the robot idle clip from '{clips}' with '{skeleton}'");
+
+            PlayCamera = _bridge.CreateEntity(0, 0, 0);
+            if (PlayCamera == NativeEngineBridge.InvalidEntityId ||
+                _bridge.AddEntityCamera(PlayCamera, 0, PlayCameraFov, aspectRatio, 0.05f, 500f, [0, 1, 0]) == 0)
+                throw new InvalidOperationException("Cannot create the Play follow camera");
+
+            var cameraObstacles = _live.Where(e => e.GetComponent<MeshRendererComponent>() != null &&
+                    e.GetComponent<AnimationPlayerComponent>() == null &&
+                    (e.GetComponent<RigidBodyComponent>()?.Mode ?? RigidBodyMode.Static) == RigidBodyMode.Static)
+                .Select(e => _entities.GetEntityId(e.EntityGuid) is { } id ? _bridge.TryGetRenderMeshEntityId(id) : null)
+                .OfType<uint>().ToArray();
+            if (!NativeEngineBridge.SetPlayCameraCollision(cameraObstacles))
+                throw new InvalidOperationException("Cannot prepare static geometry for the Play follow camera");
+
+            foreach (var entity in _live)
+            {
+                if (entity.GetComponent<MeshRendererComponent>() != null ||
+                    _entities.GetEntityId(entity.EntityGuid) is not { } id || _bridge.TryGetRenderMeshEntityId(id) == null)
+                    continue;
+                _bridge.UnbindEntityMesh(id);
+                _hiddenPlayHelpers.Add(entity);
+            }
+            PushEntityIdentities();
+
             foreach (var entity in _live)
                 if (_entities.GetEntityId(entity.EntityGuid) is { } id)
                     GameplayNative.RegisterName(id, entity.Name);
+            GameplayNative.RegisterName(PlayPlayer, "Default Play Player");
             foreach (var entity in _live)
                 if (_entities.GetEntityId(entity.EntityGuid) is { } id)
                     AttachPlayScript(entity, id);
@@ -533,7 +608,15 @@ public sealed class SceneRuntimeSynchronizer
         _scriptHandles.Clear();
         GameplayNative.GameplayClear();
         GameplayNative.ScriptEndPlaySession();
+        NativeEngineBridge.SetPlayCameraCollision([]);
+        if (PlayCamera != NativeEngineBridge.InvalidEntityId) _bridge.DestroyEntity(PlayCamera);
+        if (PlayPlayer != NativeEngineBridge.InvalidEntityId) _bridge.DestroyEntity(PlayPlayer);
+        PlayCamera = PlayPlayer = NativeEngineBridge.InvalidEntityId;
+        foreach (var entity in _hiddenPlayHelpers)
+            if (_entities.GetEntityId(entity.EntityGuid) is { } id) BindEditorHelperMesh(entity, id);
+        _hiddenPlayHelpers.Clear();
         PushTransforms(_live);
+        PushEntityIdentities();
         foreach (var entity in _live)
             if (entity.GetComponent<LightComponent>() is { } light && _entities.GetEntityId(entity.EntityGuid) is { } id)
                 NativeEngineBridge.SetEntityLightIntensity(id, light.Intensity);

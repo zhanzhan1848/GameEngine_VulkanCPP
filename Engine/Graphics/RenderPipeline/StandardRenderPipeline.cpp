@@ -7,6 +7,7 @@
 #include "Graphics/Scene/WorldSurfaceGeometry.h"
 #include "Graphics/Scene/WorldLightGrid.h"
 #include "StandardRenderPipeline.h"
+#include "Graphics/Utilities/GeometryFirstHit.h"
 #include "Graphics/Fluid/OceanMesh.h"
 #include "Graphics/Lumen/DDGIFitGrid.h"
 #include "Graphics/RenderPipeline/RenderPasses/ForwardPass.h"
@@ -534,6 +535,17 @@ void StandardRenderPipeline::UploadWorldLightCandidates(u32 index, WorldLightBin
     frame.candidates=slot.candidates; frame.candidate_bytes=bytes;
 }
 
+static SceneLightingParams ResolveViewportLighting(const RenderScene& scene, SceneLightingParams lighting) {
+    for (const auto& light : scene.GetLights()) {
+        if (light.type != LightType::Directional || !id::is_valid(light.entityId)) continue;
+        lighting.light_direction = light.direction;
+        lighting.light_color = {light.color.x * light.intensity, light.color.y * light.intensity,
+                                light.color.z * light.intensity, 1.0f};
+        break;
+    }
+    return lighting;
+}
+
 static void FillSCLightList(lumen::SurfaceCacheFrameData& fd, const RenderScene* scene) {
     fd.sc_light_count = 0;
     if (!scene) return;
@@ -605,7 +617,7 @@ struct SunContractSizes {
     u32 froxel_grid[3] = {};
 };
 
-static void LogSunContractOnce(const RenderPipelineSettings& settings,
+static void LogSunContractOnce(const SceneLightingParams& l,
                                const math::m4x4& view, const math::m4x4& proj,
                                const SunContractSizes& s, u32 frame) {
     // 第 1 帧导出一次（保证最短采集也有 provenance）；第 30 帧再导出一次
@@ -622,7 +634,6 @@ static void LogSunContractOnce(const RenderPipelineSettings& settings,
     } else {
         return;
     }
-    const auto& l = settings.lighting;
     const math::v3 D = rhi::math::Normalize(l.light_direction);
     // 0 = 显式关档（旧固定 lightSizeUV），如实上报 0 而非夹紧后的下限。
     const f32 diameter = l.sun_angular_diameter_deg > 0.0f
@@ -2041,6 +2052,8 @@ void StandardRenderPipeline::SelfLoadPipelineShaders() {
              ShaderStage::Pixel, deferred_ps_);
         load("Forward/Blit", "DeferredLighting.metal", "", "fragmentBlitLDR",
              ShaderStage::Pixel, blit_ps_);
+        load("ShadowFilter.comp", "ShadowFilter.metal", "", "shadow_filter_compute",
+             ShaderStage::Compute, shadow_filter_shader_);
         load("Lumen/DDGIGIGather.comp", "DDGIGIGather.metal", "Lumen/", "ddgi_gi_gather",
              ShaderStage::Compute, gi_gather_shader_);
         load("Lumen/FusionIndirect", "DeferredLighting.metal", "", "fragmentFusionIndirect",
@@ -2058,6 +2071,8 @@ void StandardRenderPipeline::SelfLoadPipelineShaders() {
         load("Forward/DeferredLighting", nullptr, nullptr, "deferred_ps", ShaderStage::Pixel, deferred_ps_);
         load("Forward/Blit", nullptr, nullptr, "blit_vs", ShaderStage::Vertex, blit_vs_);
         load("Forward/Blit", nullptr, nullptr, "blit_ps", ShaderStage::Pixel, blit_ps_);
+        load(platform == rhi::RHIPlatform::D3D12 ? "ShadowFilter" : "ShadowFilter.comp",
+             nullptr, nullptr, "shadow_filter", ShaderStage::Compute, shadow_filter_shader_);
         load("Lumen/DDGIGIGather.comp", nullptr, nullptr, "gi_gather", ShaderStage::Compute, gi_gather_shader_,
              "ddgi_gi_gather");
         load("Lumen/FusionIndirect", nullptr, nullptr, "fusion_indirect", ShaderStage::Pixel, fusion_indirect_ps_,
@@ -2346,6 +2361,7 @@ void StandardRenderPipeline::InitializeSubsystems() {
     // --- Initialize pipeline modules ---
     shadow_module_ = std::make_unique<ShadowMapModule>();
     shadow_module_->Initialize(device_, &gpuDraw, render_width_, render_height_, 1000, 10000);
+    shadow_module_->SetVSMEnabled(std::getenv("PRIMAL_VSM_SHADOWS") && !std::getenv("PRIMAL_SHADOW_PCSS"));
     if (shadow_filter_shader_ != handles::INVALID_SHADER) {
         shadow_module_->InitializeShadowFilter(shadow_filter_shader_);
     }
@@ -3555,8 +3571,9 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
 
     // Publish registered ECS transforms before extracting this frame's draw
     // and shadow geometry. The legacy forward pass has its own later sync.
-    if (world_lights_enabled_ && !product_world_gi_ && !editor_mode_ && forward_renderer_ &&
+    if (!product_world_gi_ && !editor_mode_ && forward_renderer_ &&
         (!static_entity_ids_.empty() || !pcg_entity_ids_.empty())) {
+        cpu_stall_audit::Scope phase("render.sync_entities");
         SyncEntitiesToRenderScene(scene);
         forward_renderer_->SetRenderScene(&scene);
     }
@@ -4169,7 +4186,6 @@ id::id_type StandardRenderPipeline::RegisterMeshEntity(id::id_type geometry_cont
                                                          const id::id_type* texture_content_ids,
                                                          u32 texture_count) {
     if (!forward_renderer_ || geometry_content_id == id::invalid_id) return id::invalid_id;
-    if (!product_world_gi_) return RegisterMeshPart(geometry_content_id, texture_content_ids, texture_count);
     const auto parts = content::get_base_mesh_parts(geometry_content_id);
     if (parts.empty()) return id::invalid_id;
     const auto owner = RegisterMeshPart(parts.front(), texture_content_ids, texture_count);
@@ -4255,9 +4271,7 @@ id::id_type StandardRenderPipeline::RegisterMeshPart(id::id_type geometry_conten
             gpu_material_id = draw.RegisterContentMaterial({albedo_id, normal_id, orm_id},
                                                           content::get_mesh_surface(geometry_content_id));
         } else if (texture_count) {
-            rhi::ResourceHandle ah, nh, oh;
-            forward_renderer_->GetMeshTextureHandles(slot, ah, nh, oh);
-            gpu_material_id = draw.RegisterEditorMaterial(ah, nh, oh);
+            gpu_material_id = draw.RegisterContentMaterial({albedo_id, normal_id, orm_id}, nullptr);
         }
         if (auto* mi = forward_renderer_->GetMeshInfoMutable(slot)) {
             mi->gpuMaterialId = gpu_material_id;
@@ -4285,6 +4299,38 @@ bool StandardRenderPipeline::UpdateMeshEntityTextures(id::id_type eid, const id:
     return true;
 }
 
+bool StandardRenderPipeline::SetPlayCameraCollision(const id::id_type* meshes, u32 count) {
+    play_camera_collision_.reset();
+    if (!count) return true;
+
+    SyncEntitiesToRenderScene(*GetCurrentScene());
+    std::vector<ray_geometry::InstanceInput> colliders;
+    for (const auto& proxy : GetCurrentScene()->GetProxies()) {
+        const bool included = std::any_of(meshes, meshes + count, [&](auto owner) {
+            if (owner == proxy.entityId) return true;
+            const auto parts = mesh_parts_by_owner_.find(owner);
+            return parts != mesh_parts_by_owner_.end() &&
+                std::find(parts->second.begin(), parts->second.end(), proxy.entityId) != parts->second.end();
+        });
+        if (!included) continue;
+        const auto geometry = content::get_rhi_mesh_id(proxy.contentMeshId);
+        colliders.push_back({content::get_rhi_mesh_blas(geometry), proxy.transform, proxy.entityId});
+    }
+    if (colliders.empty()) return false;
+    auto collision = std::make_shared<ray_geometry::SceneBVH>();
+    if (!collision->Build(colliders)) return false;
+    play_camera_collision_ = std::move(collision);
+    return true;
+}
+
+float StandardRenderPipeline::TracePlayCameraCollision(const float* origin, const float* direction, float distance) const {
+    ray_geometry::Hit hit;
+    if (play_camera_collision_ &&
+        ray_geometry::Trace(*play_camera_collision_, origin, direction, 0.01f, distance, hit) == 1)
+        return hit.t;
+    return distance;
+}
+
 bool StandardRenderPipeline::UpdateMeshPartTextures(id::id_type eid, const id::id_type textureIds[3]) {
     game_entity::entity entity{game_entity::entity_id{eid}};
     if (!forward_renderer_ || !game_entity::entity_exists(entity.get_id()) ||
@@ -4301,9 +4347,7 @@ bool StandardRenderPipeline::UpdateMeshPartTextures(id::id_type eid, const id::i
         info->gpuMaterialId = draw.RegisterContentMaterial({textureIds[0], textureIds[1], textureIds[2]},
                                                          content::get_mesh_surface(info->meshEntityId));
     } else {
-        rhi::ResourceHandle albedo, normal, orm;
-        forward_renderer_->GetMeshTextureHandles(slot, albedo, normal, orm);
-        info->gpuMaterialId = draw.RegisterEditorMaterial(albedo, normal, orm);
+        info->gpuMaterialId = draw.RegisterContentMaterial({textureIds[0], textureIds[1], textureIds[2]}, nullptr);
     }
     // The proxy count stays constant when refining an existing material.
     if (scene_snapshot_) scene_snapshot_->MarkFullRebuild();
@@ -4919,10 +4963,13 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // ========================================================================
 
     ShadowMapOutputs shadowOut;
-    math::v3 lightDir = Normalize(settings_.lighting.light_direction);
+    const auto viewportLighting = world_lights_enabled_ ? settings_.lighting :
+        ResolveViewportLighting(*current_scene_, settings_.lighting);
+    math::v3 lightDir = Normalize(viewportLighting.light_direction);
     ShadowMapInputs shadowIn;
-    const u32 worldSun = SelectWorldSun(lightDir, shadowIn, cbIdx);
-    {
+    const bool shadows = settings_.quality.IsPassEnabled(RenderPassID::Shadow);
+    const u32 worldSun = shadows ? SelectWorldSun(lightDir, shadowIn, cbIdx) : u32_invalid_id;
+    if (shadows && shadow_module_) {
         shadowIn.gpu_draw_pipeline = &gpuDraw;
         shadowIn.scene_snapshot = scene_snapshot_.get();
         shadowIn.camera_position = camera_position_;
@@ -4940,7 +4987,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     }
     const auto worldLights = UploadWorldLights(graph, cbIdx, true, worldSun, shadowOut);
     // P0: shadow 段之后输出——ShadowMapOutputs 的尺寸 provenance 已填充。
-    LogSunContractOnce(settings_, view_matrix_, proj_matrix_,
+    LogSunContractOnce(viewportLighting, view_matrix_, proj_matrix_,
                        GatherSunContractSizes(settings_, render_width_, render_height_,
                                               &shadowOut, surface_cache_pass_.get(),
                                               static_cast<u32>(frameCount_),
@@ -4989,7 +5036,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         deferredIn.proj_matrix = proj_matrix_;
         deferredIn.camera_position = camera_position_;
         deferredIn.light_pos = math::v4{-lightDir.x, -lightDir.y, -lightDir.z, 0.0f};
-        deferredIn.light_color = settings_.lighting.light_color;
+        deferredIn.light_color = viewportLighting.light_color;
         deferredIn.cascade_splits = settings_.lighting.cascade_splits;
         deferredIn.shadow_matrix0 = shadowOut.shadow_matrix[0];
         deferredIn.shadow_matrix1 = shadowOut.shadow_matrix[1];
@@ -7800,15 +7847,6 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     {cpu_stall_audit::Scope phase("render.update_per_frame");UpdatePerFrame(scene, view);}
     if (world_lights_enabled_) RefreshLightingHistory();
 
-    // RG 路径（Nanite 快照）的实例来源：RegisterMeshEntity 注册的 static
-    // entities → RenderScene proxies。编辑器前向分支在下方自行同步；非前向
-    // 分支（deferred/pass view/截屏）必须在此同步，否则快照 0 实例、
-    // GBuffer 系 pass 视图全空（2026-09-20 pass view 排查）。
-    if (!editor_mode_ && !world_lights_enabled_ && !product_world_gi_ && (!static_entity_ids_.empty() || !pcg_entity_ids_.empty())) {
-        {cpu_stall_audit::Scope phase("render.sync_scene");SyncEntitiesToRenderScene(scene);}
-        forward_renderer_->SetRenderScene(&scene);
-    }
-
     // --- Editor mode: lightweight forward rendering ---
     if (editor_mode_ && forward_renderer_) {
         // Sync entities to RenderScene
@@ -7821,7 +7859,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             forward_renderer_->SetGeometryEntities(geometry_entity_ids_);
         }
         forward_renderer_->Render(cmd, view_matrix_, proj_matrix_, camera_position_,
-                                   target, cbIdx % 3, targetDesc.format);
+                                  target, cbIdx % 3, targetDesc.format, {target_width_, target_height_});
 
         // PCG SDF: dispatch voxelization via data_provider_ when set (Strategy
         // pattern). This mirrors the path in Render() at line ~1644 but for
@@ -7839,6 +7877,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     }
 
     auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
+    if (gpuDraw.IsInitialized() && scene_snapshot_) gpuDraw.UpdateMergedSkinning(*scene_snapshot_);
 
     // Culling
     if (culling_pipeline_ && scene_snapshot_ && gpuDraw.IsInitialized()) {
@@ -8004,14 +8043,16 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         auto gbufferDepthDL = graph.ImportResource("GBufferDepth_DL", gpuDraw.GetGBufferDepthSampleable());
 
 
-        // Unified light direction (shines in this direction)
-        math::v3 lightDir = Normalize(settings_.lighting.light_direction);
+        const auto viewportLighting = world_lights_enabled_ ? settings_.lighting :
+            ResolveViewportLighting(scene, settings_.lighting);
+        math::v3 lightDir = Normalize(viewportLighting.light_direction);
         ShadowMapInputs shadowIn;
-        const u32 worldSun = SelectWorldSun(lightDir, shadowIn, cbIdx);
+        const bool shadows = settings_.quality.IsPassEnabled(RenderPassID::Shadow);
+        const u32 worldSun = shadows ? SelectWorldSun(lightDir, shadowIn, cbIdx) : u32_invalid_id;
 
         // Shadow Map
         ShadowMapOutputs shadowOut;
-        if (shadow_module_) {
+        if (shadows && shadow_module_) {
             shadowIn.gpu_draw_pipeline = &gpuDraw;
             shadowIn.scene_snapshot = scene_snapshot_.get();
             shadowIn.camera_position = camera_position_;
@@ -8029,7 +8070,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         }
         const auto worldLights = UploadWorldLights(graph, cbIdx, false, worldSun, shadowOut);
         // P0: shadow 段之后输出——ShadowMapOutputs 的尺寸 provenance 已填充。
-        LogSunContractOnce(settings_, view_matrix_, proj_matrix_,
+        LogSunContractOnce(viewportLighting, view_matrix_, proj_matrix_,
                            GatherSunContractSizes(settings_, render_width_, render_height_,
                                                   &shadowOut, surface_cache_pass_.get(),
                                                   static_cast<u32>(frameCount_),
@@ -8045,7 +8086,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         deferredIn.proj_matrix = proj_matrix_;
         deferredIn.camera_position = camera_position_;
         deferredIn.light_pos = math::v4{-lightDir.x, -lightDir.y, -lightDir.z, 0.0f};
-        deferredIn.light_color = settings_.lighting.light_color;
+        deferredIn.light_color = viewportLighting.light_color;
         deferredIn.cascade_splits = settings_.lighting.cascade_splits;
         deferredIn.shadow_matrix0 = shadowOut.shadow_matrix[0];
         deferredIn.shadow_matrix1 = shadowOut.shadow_matrix[1];
@@ -9822,7 +9863,7 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
         }
 
         forward_renderer_->Render(cmd, view_matrix_, proj_matrix_, camera_position_,
-                                   target, cbIdx % 3, targetDesc.format);
+                                  target, cbIdx % 3, targetDesc.format, {target_width_, target_height_});
 
         // PCG SDF: dispatch voxelization + issue readback after scene render
         auto& gsdf = nanite::GlobalSDF::Get();
@@ -9859,6 +9900,9 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
         return;
     }
 
+    auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
+    if (gpuDraw.IsInitialized() && scene_snapshot_) gpuDraw.UpdateMergedSkinning(*scene_snapshot_);
+
     renderGraph_->Clear();
     current_output_format_ = targetDesc.format;  // PassDebugView 管线变体选择用
     BuildRenderGraph(target, cbIdx);
@@ -9878,7 +9922,6 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
                            AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
     renderGraph_->Execute(cmd);
 
-    auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
     if (depth_history_ && gpuDraw.IsInitialized()) {
         if (depth_history_->StoreCurrentFrameDepth(gpuDraw.GetGBufferDepthSampleable(), cmd, static_cast<u32>(frameCount_))) {
             // Depth copy for frame N landed — cache frame N's view-projection so

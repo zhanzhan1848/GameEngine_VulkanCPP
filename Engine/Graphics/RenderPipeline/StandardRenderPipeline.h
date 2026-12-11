@@ -595,6 +595,8 @@ public:
                                    const id::id_type* texture_content_ids,
                                    u32 texture_count);
     void UnregisterMeshEntity(id::id_type entity_id);
+    bool SetPlayCameraCollision(const id::id_type* meshes, u32 count);
+    float TracePlayCameraCollision(const float* origin, const float* direction, float distance) const;
 
     // --- Light entity registration (Path B C ABI support) ---
     // Creates an ECS entity with Transform + Light components.
@@ -980,6 +982,7 @@ private:
     id::id_type RegisterMeshPart(id::id_type geometry, const id::id_type* textures, u32 texture_count);
     bool UpdateMeshPartTextures(id::id_type entity, const id::id_type textures[3]);
     std::unordered_map<id::id_type, std::vector<id::id_type>> mesh_parts_by_owner_;
+    std::shared_ptr<const ray_geometry::SceneBVH> play_camera_collision_;
     std::vector<id::id_type> static_entity_ids_;
     std::vector<u32> static_mesh_slot_indices_;
 

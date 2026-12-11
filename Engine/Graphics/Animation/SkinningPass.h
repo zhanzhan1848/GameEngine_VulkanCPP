@@ -47,6 +47,9 @@ namespace primal::graphics::animation
 		// In packed mode positions and out_positions use the renderer's 32-byte
 		// vertex layout. out_normals is bound but unused.
 		bool packed_vertices{ false };
+		// Write the packed input into the GPU-driven renderer's split geometry
+		// buffers. The offset is measured in vertices, including static geometry.
+		u32 first_merged_vertex{ u32_invalid_id };
 	};
 
 	// 线程组大小（X 维）。Dispatch 组数 = ceil(vertex_count / 此值)。

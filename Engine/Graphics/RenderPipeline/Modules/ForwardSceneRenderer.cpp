@@ -3340,7 +3340,8 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
                                     const math::v3& camera_position,
                                     ResourceHandle backbuffer,
                                     u32 frame_index,
-                                    DataFormat backbuffer_format) {
+                                    DataFormat backbuffer_format,
+                                    math::u32v2 output_size) {
     if (!initialized_) return;
     if (!scene_loaded_) {
         bool hasStream = false;
@@ -4130,6 +4131,50 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
     if (device_->GetPlatform() != RHIPlatform::Dawn) RenderParticlePass(cmd, idx, view_matrix, proj_matrix);
 #endif
 
+    // Geometry lines share the internal depth attachment. Draw them before
+    // resampling when the presentation has a different size.
+    if (output_size.x == 0 || output_size.y == 0) output_size = {render_width_, render_height_};
+    const bool resampling = output_size.x != render_width_ || output_size.y != render_height_;
+    auto drawLines = [&](ResourceHandle line_target, DataFormat line_format) {
+        frame_local_debug_lines_.clear();
+        debug_draw::drain_into(frame_local_debug_lines_);
+
+        const bool has_debug_lines = !frame_local_debug_lines_.empty();
+        if (!geometry_entity_ids_.empty() || has_debug_lines) {
+            line_renderer_.BeginFrame();
+            for (auto eid : geometry_entity_ids_) {
+                auto geom = geometry::component::get(game_entity::entity_id{eid});
+                if (!geom.is_valid()) continue;
+                const auto& pts = geom.tessellate();
+                if (pts.size() < 2) continue;
+                line_renderer_.AddLines(pts.data(), static_cast<u32>(pts.size()), 0x33FF66u);
+            }
+            if (has_debug_lines) {
+                for (const auto& l : frame_local_debug_lines_) {
+                    line_renderer_.AddLine(l.a, l.b, l.rgb);
+                }
+            }
+
+            RenderPassDesc rpDesc{};
+            rpDesc.colorAttachments.resize(1);
+            rpDesc.colorAttachments[0].texture = line_target;
+            rpDesc.colorAttachments[0].loadOp = LoadAction::Load;
+            rpDesc.colorAttachments[0].storeOp = StoreAction::Store;
+            rpDesc.depthAttachment.texture = gbuffer_depth_[idx];
+            rpDesc.depthAttachment.loadOp = LoadAction::Load;
+            rpDesc.depthAttachment.storeOp = StoreAction::DontCare;
+            cmd->BeginRenderPass(rpDesc);
+
+            cmd->SetViewport({{0, 0}, {(float)render_width_, (float)render_height_}, 0, 1});
+            cmd->SetScissor({{0, 0}, {render_width_, render_height_}});
+
+            math::m4x4 viewProj = proj_matrix * view_matrix;
+            line_renderer_.Render(cmd, viewProj, line_format);
+
+            cmd->EndRenderPass();
+        }    };
+    if (resampling) drawLines(lighting_output_[idx], DataFormat::RGBA16_Float);
+
     // Pass 5: Blit to backbuffer
     {
         if (device_->GetPlatform() == RHIPlatform::Vulkan || device_->GetPlatform() == RHIPlatform::D3D12)
@@ -4155,55 +4200,15 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
 
         cmd->BindGraphicsPipeline(active_preset_ == BuiltinScenePipeline::Forward
             ? blit_pipeline_ : presets_[static_cast<unsigned>(active_preset_)].pipeline);
-        cmd->SetViewport({{0, 0}, {(float)render_width_, (float)render_height_}, 0, 1});
-        cmd->SetScissor({{0, 0}, {render_width_, render_height_}});
+        cmd->SetViewport({{0, 0}, {float(output_size.x), float(output_size.y)}, 0, 1});
+        cmd->SetScissor({{0, 0}, output_size});
         const DescriptorSetHandle sets[] = {blit_ds_[idx]};
         cmd->BindDescriptorSets(PipelineBindPoint::Graphics, blit_layout_, 0, 1, sets, 0, nullptr);
         cmd->Draw(3, 0, 1, 0);
         cmd->EndRenderPass();
     }
 
-    // Pass 6: Geometry line overlay + EngineDLL debug draw lines
-    // EngineDLL 的 DebugDrawAPI 把 line 写入 debug_draw::queue()，
-    // 这里每帧 drain 到 frame_local_debug_lines_，转成 position-only
-    // 数组喂给 LineBatchRenderer。color 当前丢弃（shader 单色）。
-    frame_local_debug_lines_.clear();
-    debug_draw::drain_into(frame_local_debug_lines_);
-
-    const bool has_debug_lines = !frame_local_debug_lines_.empty();
-    if (!geometry_entity_ids_.empty() || has_debug_lines) {
-        line_renderer_.BeginFrame();
-        for (auto eid : geometry_entity_ids_) {
-            auto geom = geometry::component::get(game_entity::entity_id{eid});
-            if (!geom.is_valid()) continue;
-            const auto& pts = geom.tessellate();
-            if (pts.size() < 2) continue;
-            line_renderer_.AddLines(pts.data(), static_cast<u32>(pts.size()), 0x33FF66u);
-        }
-        if (has_debug_lines) {
-            for (const auto& l : frame_local_debug_lines_) {
-                line_renderer_.AddLine(l.a, l.b, l.rgb);
-            }
-        }
-
-        RenderPassDesc rpDesc{};
-        rpDesc.colorAttachments.resize(1);
-        rpDesc.colorAttachments[0].texture = backbuffer;
-        rpDesc.colorAttachments[0].loadOp = LoadAction::Load;
-        rpDesc.colorAttachments[0].storeOp = StoreAction::Store;
-        rpDesc.depthAttachment.texture = gbuffer_depth_[idx];
-        rpDesc.depthAttachment.loadOp = LoadAction::Load;
-        rpDesc.depthAttachment.storeOp = StoreAction::DontCare;
-        cmd->BeginRenderPass(rpDesc);
-
-        cmd->SetViewport({{0, 0}, {(float)render_width_, (float)render_height_}, 0, 1});
-        cmd->SetScissor({{0, 0}, {render_width_, render_height_}});
-
-        math::m4x4 viewProj = proj_matrix * view_matrix;
-        line_renderer_.Render(cmd, viewProj, backbuffer_format);
-
-        cmd->EndRenderPass();
-    }
+    if (!resampling) drawLines(backbuffer, backbuffer_format);
 }
 
 // T4.6.5 part 38: ParticlePass runtime wiring. Blends additive particles over

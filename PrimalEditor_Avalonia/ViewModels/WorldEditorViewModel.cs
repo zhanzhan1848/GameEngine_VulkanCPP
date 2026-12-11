@@ -912,6 +912,7 @@ public class WorldEditorViewModel : Document, ISceneEntityContext, IDeferredCont
         // Default sun light so new scenes are lit without manual setup;
         // ActiveScene = scene below pushes it to the engine via Sync().
         scene.Entities.Add(SceneDefaults.CreateSunLight());
+        scene.Entities.Add(SceneDefaults.CreatePlayerInitPoint());
         _project.Scenes.Add(scene);
         Scenes.Add(scene);
         ActiveScene = scene;

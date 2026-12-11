@@ -13,6 +13,7 @@
 #include "../RHI/Core/RHIGpuMesh.h"
 #include "../Scene/RenderSceneSnapshot.h"
 #include "../RenderScene.h"
+#include "../RenderMesh.h"
 #include "../RenderPipeline/StreamingMesh.h"
 #include "../../Content/ContentToEngine.h" // Needed for get_rhi_mesh_asset
 #include "../Dawn/ShaderLoader.h"
@@ -360,13 +361,7 @@ void GPUDrivenDrawPipeline::Shutdown() {
         if (indirect_draw_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(indirect_draw_buffer_);
         
         // Destroy global geometry buffers
-        if (global_meshlet_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_meshlet_buffer_);
-        if (global_meshlet_vertices_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_meshlet_vertices_buffer_);
-        if (global_meshlet_triangles_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_meshlet_triangles_buffer_);
-        if (global_vertex_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_vertex_buffer_);
-        if (global_element_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_element_buffer_); // 🔥 NEW
-        if (cluster_map_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(cluster_map_buffer_);
-        if (global_instance_data_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_instance_data_buffer_);
+        DestroyGlobalGeometryBuffers();
         if (editor_material_buffer_ != rhi::handles::INVALID_RESOURCE) {
             device_->DestroyBuffer(editor_material_buffer_);
         }
@@ -854,7 +849,7 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
         return AppendEditorMaterial(u32_invalid_id, u32_invalid_id, u32_invalid_id, std::move(surface));
     }
     constexpr u32 kCanvas = 1024;
-    constexpr u32 kLayers = 16;
+    constexpr u32 kLayers = 32;
     if (editor_array_layers_ == 0) {
         rhi::TextureDesc arr{};
         arr.size = { kCanvas, kCanvas, 1 };
@@ -890,7 +885,7 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
         // Transition all layers of the newly-created editor arrays out of UNDEFINED
         // once BEFORE per-layer blits run. Otherwise layer views inherit UNDEFINED
         // and Execute()'s first-frame placeholder barrier emits UNDEFINED -> SRO
-        // across all 16 layers, discarding copied layers on discrete Vulkan GPUs.
+        // across all layers, discarding copied layers on discrete Vulkan GPUs.
         if (rhi::CommandBufferHandle initCbh = device_->CreateCommandBuffer(rhi::CommandQueueType::Graphics);
             initCbh != rhi::handles::INVALID_COMMAND_BUFFER) {
             rhi::RHICommandBuffer* initCmd = rhi::GetCommandBuffer(initCbh);
@@ -2047,6 +2042,7 @@ void GPUDrivenDrawPipeline::DestroyGlobalGeometryBuffers() {
     cluster_map_buffer_ = rhi::handles::INVALID_RESOURCE;
     total_meshlet_count_ = 0;
     cluster_map_entry_count_ = 0;
+    skinned_vertex_ranges_.clear();
     cpu_cluster_meshlets_.clear();
     cpu_cluster_meshlets_valid_ = false;
     results_ = {};
@@ -2080,6 +2076,21 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
     UpdateGeometryData(scene_snapshot, false);
 }
 
+void GPUDrivenDrawPipeline::UpdateMergedSkinning(const RenderSceneSnapshot& snapshot) {
+    const auto& instances = snapshot.GetInstanceData();
+    if (instances.empty()) return;
+    if (skinned_vertex_ranges_.empty() && std::none_of(instances.begin(), instances.end(), [](const auto& instance) {
+            const auto* mesh = RenderMesh::GetByEntityId(instance.entity_id);
+            return mesh && mesh->HasSkinning();
+        })) return;
+
+    UpdateGeometryData(snapshot);
+    for (const auto& [entity, firstVertex] : skinned_vertex_ranges_) {
+        if (auto* mesh = RenderMesh::GetByEntityId(entity))
+            mesh->UpdateSkinning(device_, 0, firstVertex, global_vertex_buffer_, global_element_buffer_);
+    }
+}
+
 void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_snapshot, bool refreshInstances) {
     // [PassDebugView 排查] 快照实例数变化时打一条——观察编辑器 RG 路径下
     // 场景几何是否到达 Nanite。
@@ -2093,40 +2104,42 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
                 << " builtMeshlets=" << total_meshlet_count_ << std::endl;
         }
     }
+    const auto& instanceData = scene_snapshot.GetInstanceData();
+    const auto geometryKey = [](const InstanceData& instance) -> u64 {
+        const auto* mesh = RenderMesh::GetByEntityId(instance.entity_id);
+        const u64 skinnedOwner = mesh && mesh->HasSkinning() ? u64(instance.entity_id) + 1 : 0;
+        return (skinnedOwner << 32) | instance.geometry_id;
+    };
+    std::vector<u64> geometryKeys;
+    geometryKeys.reserve(instanceData.size());
+    u64 signature = 1469598103934665603ull;
+    bool hasSkinning = false;
+    for (const auto& instance : instanceData) {
+        const u64 key = geometryKey(instance);
+        geometryKeys.push_back(key);
+        hasSkinning |= key >> 32 != 0;
+        signature = (signature ^ (key * 0x9E3779B97F4A7C15ull + instance.cluster_count)) * 1099511628211ull;
+        signature = (signature ^ instance.material_id) * 1099511628211ull;
+    }
     if (total_meshlet_count_ > 0) {
         // [PassDebugView 排查] 原实现恒早退：编辑器运行中注册的实体（用户
         // 启动后拖入/后注册的 sphere 等）没有全局 meshlet/cluster map/
         // instance 数据 → 所有 Nanite 视图缺 mesh。改为几何集签名变化
         // 即全量重建（编辑器增删频率低，重建成本可接受）。
-        const auto& inst0 = scene_snapshot.GetInstanceData();
-        u64 sig = 1469598103934665603ull;
-        for (const auto& inst : inst0) {
-            sig = (sig ^ (u64(inst.geometry_id) * 0x9E3779B97F4A7C15ull + u64(inst.cluster_count))) * 1099511628211ull;
-            sig = (sig ^ inst.material_id) * 1099511628211ull;
-        }
-        if (inst0.empty()) return;
-        if (sig == geometry_signature_) {
+        if (instanceData.empty()) return;
+        if (signature == geometry_signature_) {
             if (refreshInstances || global_instance_data_buffer_ == rhi::handles::INVALID_RESOURCE)
                 ReplaceMergedInstances(scene_snapshot);
             return;
         }
         PRIMAL_LOG_STREAM(Info, "Render")
             << "[NaniteGeo] geometry set changed — rebuilding global buffers (instances="
-            << inst0.size() << ")" << std::endl;
+            << instanceData.size() << ")" << std::endl;
         DestroyGlobalGeometryBuffers();
-        geometry_signature_ = sig;
-    } else {
-        const auto& inst0 = scene_snapshot.GetInstanceData();
-        u64 sig = 1469598103934665603ull;
-        for (const auto& inst : inst0) {
-            sig = (sig ^ (u64(inst.geometry_id) * 0x9E3779B97F4A7C15ull + u64(inst.cluster_count))) * 1099511628211ull;
-            sig = (sig ^ inst.material_id) * 1099511628211ull;
-        }
-        geometry_signature_ = sig;
     }
+    geometry_signature_ = signature;
 
-    const auto& instanceData = scene_snapshot.GetInstanceData();
-    std::set<id::id_type> processedGeometries;
+    std::set<u64> processedGeometries;
 
     // std::cout << "[GPUDrivenDrawPipeline] Building Global Geometry Buffers..." << std::endl;
 
@@ -2146,8 +2159,10 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
     // generate meshlets on the fly from the index buffer.
     std::unordered_map<id::id_type, SynthesizedMeshlets> synthesized;
 
-    for (const auto& instance : instanceData) {
-        if (processedGeometries.count(instance.geometry_id)) continue;
+    for (u32 i = 0; i < instanceData.size(); ++i) {
+        const auto& instance = instanceData[i];
+        const u64 key = geometryKeys[i];
+        if (processedGeometries.count(key)) continue;
 
         graphics::rhi::RHIMeshAsset meshAsset;
         // [PassDebugView 排查] 必须与下方填充循环一致地走 get_rhi_mesh_id
@@ -2160,7 +2175,7 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
             const bool needsSynthesis = meshAsset.meshlets.empty();
             if (needsSynthesis) {
                 SynthesizedMeshlets& synth = synthesized[instance.geometry_id];
-                SynthesizeMeshlets(meshAsset, synth);
+                if (synth.meshlets.empty()) SynthesizeMeshlets(meshAsset, synth);
                 totalMeshlets += (u32)synth.meshlets.size();
                 totalVertices += (u32)synth.meshlet_vertices.size();
                 totalTriangles += (u32)synth.meshlet_triangles.size();
@@ -2178,7 +2193,7 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
             // Element buffer size should match position buffer size (one element per vertex)
             totalElements += (u32)(meshAsset.position_buffer.size() / sizeof(PackedV3));
 
-            processedGeometries.insert(instance.geometry_id);
+            processedGeometries.insert(key);
         } else {
             // Asset resolution failed for this instance — skip silently,
             // the geometry simply won't appear in the merged buffers.
@@ -2229,10 +2244,12 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
 
     // Global Positions
     // Use packed float3 (12 bytes) to match Metal's packed_float3
+    // Keep Metal's shared storage for large scene uploads between Play sessions.
+    const bool deviceLocalGeometry = hasSkinning && device_->GetPlatform() != rhi::RHIPlatform::Metal;
     rhi::BufferDesc positionDesc{};
     positionDesc.size = totalPositions * sizeof(PackedV3);
     positionDesc.bindFlags = (u32)(rhi::BufferUsageFlags::Storage) | (u32)(rhi::ResourceUsage::UnorderedAccess); // Vertex pulling
-    positionDesc.usage = rhi::GPUMemoryUsage::Dynamic; // Changed to Dynamic
+    positionDesc.usage = deviceLocalGeometry ? rhi::GPUMemoryUsage::Static : rhi::GPUMemoryUsage::Dynamic;
     global_vertex_buffer_ = device_->CreateBuffer(positionDesc);
 
     // 🔥 NEW: Global Elements (Normal, Tangent, UV)
@@ -2241,7 +2258,7 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
     rhi::BufferDesc elementDesc{};
     elementDesc.size = totalElements * 24; // 24 bytes per vertex element
     elementDesc.bindFlags = (u32)(rhi::BufferUsageFlags::Storage) | (u32)(rhi::ResourceUsage::UnorderedAccess);
-    elementDesc.usage = rhi::GPUMemoryUsage::Dynamic;
+    elementDesc.usage = positionDesc.usage;
     global_element_buffer_ = device_->CreateBuffer(elementDesc);
 
     // 3. Fill Data
@@ -2356,16 +2373,19 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
     // 2. `ClusterMap` (Per Instance Cluster)
     
     // Let's build `GlobalMeshlets` (Unique) first.
-    std::unordered_map<id::id_type, u32> geometryToGlobalMeshletBase;
+    std::unordered_map<u64, u32> geometryToGlobalMeshletBase;
     
-    for (const auto& instance : instanceData) {
-        if (processedGeometries.count(instance.geometry_id)) continue;
+    for (u32 i = 0; i < instanceData.size(); ++i) {
+        const auto& instance = instanceData[i];
+        const u64 key = geometryKeys[i];
+        if (processedGeometries.count(key)) continue;
         
         graphics::rhi::RHIMeshAsset meshAsset;
         if (primal::content::get_rhi_mesh_asset(
                 primal::content::get_rhi_mesh_id(instance.geometry_id), meshAsset)) {
             
-            geometryToGlobalMeshletBase[instance.geometry_id] = currentMeshletOffset;
+            geometryToGlobalMeshletBase[key] = currentMeshletOffset;
+            if (key >> 32) skinned_vertex_ranges_.emplace_back(instance.entity_id, currentPositionOffset);
             
             // Copy Positions
             // Assume input is packed float3 (12 bytes)
@@ -2483,19 +2503,19 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
             }
             currentPositionOffset += posCount;
 
-            processedGeometries.insert(instance.geometry_id);
+            processedGeometries.insert(key);
         }
     }
     
     // Upload Unique Geometry Data
-    auto UploadBuffer = [&](rhi::ResourceHandle buffer, const void* data, u64 size) {
+    auto UploadBuffer = [&](rhi::ResourceHandle buffer, const void* data, u64 size, bool deviceLocal = false) {
         // Simple map/unmap or staging
         // R19：D3D12 端全局 buffer 已因显式 UA 位改道 DEFAULT+ALLOW_UNORDERED_
         // ACCESS，持久 Map 随之失效——Map 失败即回落 UpdateBufferData（staging
         // 环拷贝；帧内排队到下一命令缓冲 Begin 编码，构造帧首帧可能读到零
         // 初始化数据，次帧起为真实几何）。其余后端（Metal/Vulkan/Dawn）Dynamic
         // 仍为宿主可见堆，Map 命中，与既有逐字节路径相同（Mac 输出零变化）。
-        void* ptr = device_->MapBuffer(buffer);
+        void* ptr = deviceLocal ? nullptr : device_->MapBuffer(buffer);
         if (ptr) {
             memcpy(ptr, data, size);
             device_->UnmapBuffer(buffer);
@@ -2507,8 +2527,8 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
     UploadBuffer(global_meshlet_buffer_, mergedMeshlets.data(), mergedMeshlets.size() * sizeof(rhi::RHIMeshlet));
     UploadBuffer(global_meshlet_vertices_buffer_, mergedVertices.data(), mergedVertices.size() * sizeof(u32));
     UploadBuffer(global_meshlet_triangles_buffer_, mergedTriangles.data(), mergedTriangles.size() * sizeof(u8));
-    UploadBuffer(global_vertex_buffer_, mergedPositions.data(), mergedPositions.size() * sizeof(PackedV3));
-    UploadBuffer(global_element_buffer_, mergedElements.data(), mergedElements.size() * sizeof(VertexElement));
+    UploadBuffer(global_vertex_buffer_, mergedPositions.data(), mergedPositions.size() * sizeof(PackedV3), deviceLocalGeometry);
+    UploadBuffer(global_element_buffer_, mergedElements.data(), mergedElements.size() * sizeof(VertexElement), deviceLocalGeometry);
 
     // Dawn Storage buffers are GPU-only; MapBuffer returns zeroed staging and
     // Unmap uploads those zeros back, clobbering the data. Cache the CPU-side
@@ -2549,8 +2569,9 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
         // Even if geometry_id is not found, we need to maintain index consistency
 
         u32 baseMeshletIndex = 0; // Default fallback
-        if (geometryToGlobalMeshletBase.find(instance.geometry_id) != geometryToGlobalMeshletBase.end()) {
-            baseMeshletIndex = geometryToGlobalMeshletBase[instance.geometry_id];
+        if (const auto found = geometryToGlobalMeshletBase.find(geometryKeys[i]);
+            found != geometryToGlobalMeshletBase.end()) {
+            baseMeshletIndex = found->second;
         } else {
             // Fallback: use sequential indexing to prevent crashes
             // This may render incorrectly but won't cause flickering from OOB access

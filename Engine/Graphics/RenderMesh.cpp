@@ -255,16 +255,27 @@ void RenderMesh::SetEntityId(primal::id::id_type id) {
     Register();
 }
 
-void RenderMesh::UpdateSkinning(rhi::RHIDeviceBase* device, u32 frameSlot) {
-    skinnedReady_[frameSlot] = false;
+bool RenderMesh::HasSkinning() const {
     const auto source = animationSource_ == id::invalid_id ? entityId_ : animationSource_;
-    if (vertexStride_ != 32 || !animation_player::exists(game_entity::entity_id{ source })) return;
+    if (vertexStride_ != 32 || !animation_player::exists(game_entity::entity_id{source})) return false;
+    animation_player::component player{animation_player::animation_player_component_id{source}};
+    u64 skeletonId{};
+    player.read_references(&skeletonId, nullptr, nullptr);
+    const auto* skeleton = primal::animation::get_skeleton(static_cast<id::id_type>(skeletonId));
+    return skeleton && primal::animation::skin_matches_mesh(*skeleton, vertexCount_);
+}
+
+void RenderMesh::UpdateSkinning(rhi::RHIDeviceBase* device, u32 frameSlot, u32 firstMergedVertex,
+                               rhi::ResourceHandle mergedPositions, rhi::ResourceHandle mergedElements) {
+    const bool merged = firstMergedVertex != u32_invalid_id;
+    if (!merged) skinnedReady_[frameSlot] = false;
+    if (!HasSkinning()) return;
+    const auto source = animationSource_ == id::invalid_id ? entityId_ : animationSource_;
     using namespace rhi;
     animation_player::component player{ animation_player::animation_player_component_id{ source } };
     u64 skeletonId{};
     player.read_references(&skeletonId, nullptr, nullptr);
     const auto* skeleton = primal::animation::get_skeleton(static_cast<id::id_type>(skeletonId));
-    if (!skeleton || !primal::animation::skin_matches_mesh(*skeleton, vertexCount_)) return;
 
     f32 time{};
     player.read_state(&time, nullptr, nullptr, nullptr);
@@ -305,6 +316,15 @@ void RenderMesh::UpdateSkinning(rhi::RHIDeviceBase* device, u32 frameSlot) {
         skinSkeleton_ = static_cast<id::id_type>(skeletonId);
     }
     if (!device->UpdateBufferData(skinMatrices_, matrices, matrixBytes)) return;
+
+    if (merged) {
+        if (!animation::dispatch_skinning(device,
+            {vertexBuffer_, skinWeights_, skinMatrices_, mergedPositions, mergedElements, vertexCount_,
+             jointCount, true, firstMergedVertex})) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "Merged skinning failed for mesh entity " << entityId_ << std::endl;
+        }
+        return;
+    }
 
     const u32 uav = static_cast<u32>(ResourceUsage::UnorderedAccess);
     auto& output = skinnedVertices_[frameSlot];

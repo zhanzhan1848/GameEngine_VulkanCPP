@@ -32,17 +32,15 @@ namespace PrimalEditor_Avalonia.Views;
             InitializeComponent();
             DataContextChanged += OnDataContextChanged;
             KeyDown += OnWorldEditorKeyDown;
-            // Polling timer that mirrors BuildService.IsRunning into the
-            // view's IsBuilding property. The static BuildService class
-            // has no events for the running→stopped transition, so a
-            // 100ms UI-thread poll is the cheapest reliable signal.
+            // BuildService has no running-state event. Keep Stop available
+            // while the embedded viewport owns the current run as well.
             _buildPollTimer = new Avalonia.Threading.DispatcherTimer
             {
                 Interval = TimeSpan.FromMilliseconds(100),
             };
             _buildPollTimer.Tick += (_, _) =>
             {
-                IsBuilding = BuildService.IsRunning;
+                IsBuilding = _viewport is { IsRuntimePreview: true } || BuildService.IsRunning;
                 UpdateSimInactiveHint();
             };
             _buildPollTimer.Start();
@@ -1037,14 +1035,12 @@ private EngineViewport3D? _viewport;
         var config = vm.Project?.BuildConfigName ?? "Debug";
         var mode = RuntimeLauncher.ResolveMode(vm.RunModeIndex);
 
-        // Run 模式三选一（§Run）：Render Surface 不开外部进程 —— 内嵌视口切
-        // runtime 渲染路径（PipelineSetEditorMode(false)）+ 场景相机取景；
-        // Stop 同一按钮退出并恢复编辑器状态。
+        // Render Surface starts the player and follow camera in this viewport.
         if (mode == RuntimeLauncher.RunMode.RenderSurface)
         {
             if (_viewport == null || !_viewport.BeginRuntimePreview(vm))
             {
-                AppendBuildLog("[run] render-surface runtime preview failed — check log (no scene camera?)");
+                AppendBuildLog($"[run] {_viewport?.PlayStartError ?? "视口尚未就绪"}");
                 return;
             }
             AppendBuildLog($"[run] runtime preview in render surface (scene='{vm.ActiveScene?.Name}', api=editor viewport)");
@@ -1090,9 +1086,7 @@ private EngineViewport3D? _viewport;
     }
 
     // ========= runtime 预览（Render Surface）期间的工具栏状态 =========
-    // VIEW/Bounds/Ortho 是编辑器视口的开关：预览中叠层被刻意隐藏、画面与
-    // player 同口径（runtime 路径尚未接入编辑器实体），这些开关不再作用于
-    // 画面——禁用并在 tooltip 注明原因，避免"切了没反应"的假故障观感。
+    // VIEW/Bounds/Ortho 只作用于编辑器视口。试玩时隐藏叠层并禁用这些开关。
     // Rec 例外：预览中保持可用并实时生效（勾选立即开始捕获，取消即停）。
 
     private void SetPreviewUiState(bool previewing)
@@ -1120,7 +1114,11 @@ private EngineViewport3D? _viewport;
             ToolTip.SetTip(control, tip.Replace(suffix, string.Empty, StringComparison.Ordinal));
     }
 
-    private void OnRuntimePreviewEnded(object? sender, EventArgs e) => SetPreviewUiState(false);
+    private void OnRuntimePreviewEnded(object? sender, EventArgs e)
+    {
+        IsBuilding = BuildService.IsRunning;
+        SetPreviewUiState(false);
+    }
 
     // BuildLogView (the inner control at the bottom of WorldEditorView's
     // tab strip) subscribes to BuildService itself. Toolbar buttons call

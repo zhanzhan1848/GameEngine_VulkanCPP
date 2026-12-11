@@ -1,0 +1,118 @@
+name: Sponza viewport phase 1
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/sponza-viewport-p1.yml'
+      - 'Engine/Graphics/**'
+      - 'EngineDLL/RenderPipelineAPI.cpp'
+      - 'EngineTest/shaders/GPUCullingPipeline.metal'
+      - 'EngineTest/UnitTests/Animation/**'
+      - 'PrimalEditor_Avalonia/**'
+      - 'PrimalEditor_Avalonia.Tests/**'
+      - 'Testing/CharacterAnimation/**'
+      - 'Testing/CliSchema/**'
+      - 'Tools/PrimalPlayer/**'
+      - 'asset-manifests/**'
+      - 'scripts/prepare_default_play.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PRIMAL_PLAY_ASSETS: https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev
+
+jobs:
+  linux-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Editor scene, animation, and command contracts
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter 'FullyQualifiedName~Cli|FullyQualifiedName~Animation|FullyQualifiedName~SceneDefaultsTests|FullyQualifiedName~SceneRuntimeSynchronizerTests|FullyQualifiedName~ViewportSimulationClockTests'
+      - name: Native Linux dependencies
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
+          bash scripts/ci_meshopt_fallback.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev mesa-vulkan-drivers vulkan-validationlayers
+      - name: Vulkan split geometry readback, animation, and geometry queries
+        run: |
+          cmake -S . -B build-sponza-p1 -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=ON
+          cmake --build build-sponza-p1 --target UnitTestAnimationRuntime UnitTestMetalAnimationSkinning TestNaniteResourceManager TestClusterComponent --parallel 4
+          ctest --test-dir build-sponza-p1 -R '^(UnitTestAnimationRuntime|UnitTestVulkanAnimationSkinning|TestNaniteResourceManager|TestClusterComponent)$' --output-on-failure --no-tests=error
+
+  windows-viewport-rendering:
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    timeout-minutes: 85
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - name: Check out the pushed commit
+        shell: powershell
+        run: |
+          if (!(Test-Path .git)) {
+            git init
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git fetch --depth 1 origin $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git checkout --detach --force FETCH_HEAD
+          exit $LASTEXITCODE
+      - name: Set up compilers and verified reference assets
+        shell: powershell
+        run: |
+          ./scripts/win-ci/setup_naga.ps1
+          ./scripts/win-ci/build_vulkan_shaders.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install Pillow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $assets = Join-Path $env:RUNNER_TEMP "sponza-p1-assets"
+          python scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$assets" fetch sponza-play-p0 --source "$env:PRIMAL_PLAY_ASSETS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/fetch_assets.py --manifest asset-manifests/sponza.json --root "$assets" fetch sponza-play-p1 --source "$env:PRIMAL_PLAY_ASSETS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PRIMAL_P1_SOURCE_ROOT=$assets" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build renderer, native cooker, and GPU readback tests
+        shell: powershell
+        run: |
+          git submodule update --init --recursive --depth 1 third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder third_party/pmp-library
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdk = @()
+          if ($env:PRIMAL_CI_SDK_MODULES) { $sdk += "-DCMAKE_MODULE_PATH=$($env:PRIMAL_CI_SDK_MODULES -replace '\\','/')" }
+          cmake -S . -B build-sponza-p1 -G "Visual Studio 17 2022" -A x64 -DENABLE_VULKAN=ON -DENABLE_D3D12=ON -DBUILD_CONTENT_TOOLS=ON "-DPRIMAL_NAGA=$env:PRIMAL_CI_NAGA" @sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-sponza-p1 --target PrimalPlayer PrimalEngineCli UnitTestMetalAnimationSkinning --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-sponza-p1 -C Release -R '^UnitTest(Vulkan|D3D12)AnimationSkinning$' --output-on-failure --no-tests=error
+      - name: Build the sample and verify real Sponza and the robot in all four presets
+        shell: powershell
+        run: |
+          $env:PRIMAL_SHADER_ROOT = $env:GITHUB_WORKSPACE
+          $tools = Join-Path $env:GITHUB_WORKSPACE build-sponza-p1/bin/Release
+          $bin = Join-Path $env:GITHUB_WORKSPACE Windows/Release
+          $source = Join-Path $env:PRIMAL_P1_SOURCE_ROOT EngineTest/assets
+          $work = Join-Path $env:RUNNER_TEMP "sponza-p1-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          Copy-Item "$tools/ContentTools.dll" $bin -ErrorAction Stop
+          python scripts/prepare_default_play.py --robot "$source/robots/robot_v1_zoned.glb" --run "$source/robots/meshy_run.glb" --engine "$bin/primal-engine.exe" --contenttools "$tools/ContentTools.dll" --output "$work/project/Content/DefaultPlay" --sponza "$source/SponzaTangentFrames.model"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PRIMAL_SHADER_ROOT = $bin
+          foreach ($backend in @('vulkan', 'd3d12')) {
+            python Testing/CharacterAnimation/e2e_sponza_play.py --player "$bin/PrimalPlayer.exe" --backend "$backend" --project "$work/project" --output "$work/captures/$backend"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-sponza-play-captures
+          path: ${{ runner.temp }}/sponza-p1-${{ github.run_id }}-${{ github.run_attempt }}/captures
+          retention-days: 3

@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Cook the default Play content and optionally assemble the reference Sponza project."""
+
+import argparse
+from array import array
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from uuid import NAMESPACE_URL, uuid5
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def pack_string(value):
+    text = value.encode("utf-8")
+    return struct.pack("<I", len(text)) + text
+
+
+def read_sponza(path):
+    # Split the existing reference at material boundaries while preserving every
+    # packed vertex, triangle, meshlet, card and SDF segment.
+    data = path.read_bytes()
+    expected = next(asset["sha256"] for asset in json.loads((ROOT / "asset-manifests/sponza.json").read_text())["assets"]
+                    if Path(asset["path"]).name == path.name)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Reference Sponza does not match its manifest: {path}")
+    offset = 0
+
+    def read(fmt="I"):
+        nonlocal offset
+        result = struct.unpack_from("<" + fmt, data, offset)
+        offset += struct.calcsize("<" + fmt)
+        return result[0] if len(result) == 1 else result
+
+    def read_string():
+        nonlocal offset
+        size = read()
+        result = data[offset:offset + size].decode("utf-8")
+        offset += size
+        return result
+
+    def read_section(magic, header_size, strides):
+        nonlocal offset
+        if data[offset:offset + 4] != magic:
+            raise ValueError(f"Invalid Sponza section at byte {offset}: expected {magic}")
+        offset += 4 + header_size
+        for stride in strides:
+            count = read()
+            offset += count * stride
+
+    read_string()
+    materials = [tuple(read_string() for _ in range(3)) for _ in range(read())]
+    groups = [[] for _ in materials]
+    floor = []
+    for _ in range(read()):
+        read_string()
+        for _ in range(read()):
+            begin = offset
+            mesh_name = read_string()
+            lod, material, stride, flags, vertices, index_size, indices, _ = read("7If")
+            if lod != 0 or material >= len(groups):
+                raise ValueError("Unexpected material or LOD in the reference model")
+            if materials[material][0] == "sponza:floor1":
+                points = array("f", data[offset:offset + vertices * 12])
+                index_offset = offset + vertices * (12 + stride)
+                triangles = array("H" if index_size == 2 else "I", data[index_offset:index_offset + indices * index_size])
+                for k in range(0, len(triangles), 3):
+                    a, b, c = (points[3 * i:3 * i + 3] for i in triangles[k:k + 3])
+                    bx, bz = b[0] - a[0], b[2] - a[2]
+                    cx, cz = c[0] - a[0], c[2] - a[2]
+                    determinant = bx * cz - bz * cx
+                    if determinant == 0:
+                        continue
+                    u = (a[2] * cx - a[0] * cz) / determinant
+                    v = (a[0] * bz - a[2] * bx) / determinant
+                    if min(u, v) >= 0 and u + v <= 1:
+                        floor.append(a[1] + u * (b[1] - a[1]) + v * (c[1] - a[1]))
+            offset += vertices * (12 + stride) + indices * index_size
+            read_section(b"MSHL", 0, (60, 4, 1))
+            read_section(b"SDF ", 36, (2, 1, 2))
+            if flags & 0x10:
+                read_section(b"UVLM", 0, (8,))
+            if flags & 0x20:
+                if data[offset:offset + 4] == b"CDB2":
+                    read_section(b"CDB2", 4, (32, 32))
+                else:
+                    read_section(b"CDBK", 0, (32, 32))
+            metadata = {"name": mesh_name, "lod_id": 0, "lod_index": 0, "mesh_index": len(groups[material]),
+                        "material_index": material, "vertex_count": vertices, "index_count": indices}
+            groups[material].append((memoryview(data)[begin:offset], metadata))
+    if offset != len(data) or not floor:
+        raise ValueError("Reference geometry or floor is incomplete")
+    return list(zip(materials, groups)), max(floor), expected
+
+
+def cook_texture(engine, source, output):
+    subprocess.run([engine, "import-texture", "--in", str(source), "--out", str(output),
+                    "--format", "rgba8", "--compress", "0", "--mips", "1"], check=True)
+
+
+def make_project(reference, engine, project, scratch):
+    from PIL import Image
+
+    groups, floor_y, source_hash = read_sponza(reference)
+    content = project / "Content" / "Sponza"
+    scenes = project / "Scenes"
+    content.mkdir(parents=True, exist_ok=True)
+    scenes.mkdir(parents=True, exist_ok=True)
+    textures = reference.parent / "models" / "Sponza"
+    ids = {path.name.lower(): path for path in textures.glob("*.png")}
+
+    def guid(key):
+        return str(uuid5(NAMESPACE_URL, f"primal-sponza-play/{key}"))
+
+    def save(asset, data):
+        asset.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    def component(kind, **values):
+        return {"$type": kind, "Data": values}
+
+    def entity(key, name, *components):
+        return {"EntityGuid": guid(key), "Name": name, "IsEnabled": True, "Components": components}
+
+    entities = []
+    for number, ((name, diffuse, normal), bodies) in enumerate(groups):
+        if not bodies:
+            continue
+        stem = f"sponza-{number:02}"
+        mesh = content / f"{stem}.mesh"
+        # Engine normalized single-LOD container. Keep the original bodies verbatim.
+        with mesh.open("wb") as out:
+            out.write(struct.pack("<IfII", 1, -1.0, len(bodies), sum(len(body) for body, _ in bodies)))
+            for body, _ in bodies:
+                out.write(body)
+        model = mesh.with_suffix(".model.json")
+        save(model, {"version": 1, "source": reference.name, "mesh": mesh.name,
+                    "materials": [{"name": name, "diffuse": diffuse, "normal": normal}],
+                    "submeshes": [metadata for _, metadata in bodies]})
+        save(model.with_suffix(".json.meta"), {"MetaVersion": 1, "Guid": guid(stem), "Importer": "UnknownImporter",
+                                             "Settings": {}, "IsValid": True})
+
+        material_guids = []
+        if diffuse:
+            albedo = ids[diffuse.lower()]
+            image_stem = albedo.stem.rsplit("_", 1)[0].lower()
+            slots = [albedo, ids.get(normal.lower() or image_stem + "_normal.png"), None]
+            rough = ids.get(image_stem + "_roughness.png")
+            metal = ids.get(image_stem + "_metallic.png")
+            if rough or metal:
+                with Image.open(rough or metal) as image:
+                    size = image.size
+                roughness = Image.open(rough).convert("RGB").getchannel(0) if rough else Image.new("L", size, 128)
+                metallic = Image.open(metal).convert("RGB").getchannel(0) if metal else Image.new("L", size)
+                slots[2] = scratch / f"{stem}-orm.png"
+                Image.merge("RGB", (Image.new("L", size, 255), roughness.resize(size), metallic.resize(size))).save(slots[2])
+
+            graph = {"nodes": [{"type": "MaterialOutput"}], "connections": []}
+            for pin, source in enumerate(slots, 4):
+                if source is None:
+                    continue
+                texture = content / f"{stem}-{pin}.texture"
+                cook_texture(engine, source, texture)
+                graph["connections"].append({"from_node": len(graph["nodes"]), "from_pin": 0, "to_node": 0, "to_pin": pin})
+                graph["nodes"].append({"type": "ConstantTexture", "params": {"asset_path": texture.relative_to(project).as_posix()}})
+            material = content / f"{stem}.material.json"
+            mat_guid = guid(stem + "/material")
+            save(material, {"SchemaVersion": 2, "Name": name, "ShaderGuid": "00000000-0000-0000-0000-000000000000",
+                            "RenderState": {"Surface": "Opaque", "CullMode": "Back", "DepthWrite": True, "DepthTest": True},
+                            "Parameters": {}, "Textures": {}})
+            save(material.with_suffix(".json.meta"), {"MetaVersion": 1, "Guid": mat_guid, "Importer": "MaterialImporter",
+                                                    "Settings": {}, "IsValid": True})
+            save(material.with_suffix(".material.graph.json"), graph)
+            material_guids = [mat_guid]
+        entities.append(entity(stem, name, component("transform"), component("meshRenderer",
+                               MeshGuid=guid(stem), MaterialGuids=material_guids, CastShadow=True, ReceiveShadow=True)))
+
+    entities.extend([
+        entity("spawn", "Player Init Point", component("transform", PositionY=floor_y),
+               component("metadata", Tags=["primal.player-init"])),
+        entity("sun", "Sun", component("transform", RotationX=1.4486233),
+               component("light", LightType=0, Intensity=2, ColorR=1, ColorG=1, ColorB=1, CastShadow=True)),
+        entity("courtyard-light", "Courtyard Light", component("transform", PositionX=-2, PositionY=3, PositionZ=-2),
+               component("light", LightType=1, Intensity=45, Range=10, ColorR=1, ColorG=1, ColorB=1,
+                         CastShadow=True, Photometric=False)),
+    ])
+    scene = guid("scene")
+    save(scenes / f"{scene}.scene", {"SchemaVersion": 2, "$id": scene, "Name": "Sponza", "IsActive": True, "Entities": entities})
+    save(project / "Sponza.primal", {"SchemaVersion": 2, "ProjectGuid": guid("project"), "Name": "Sponza",
+                                     "BuildConfig": "Debug", "DefaultScene": scene, "Scenes": [scene]})
+    print(f"Sponza reference SHA-256 {source_hash}, identity transform, floor Y={floor_y:.6f}, "
+          f"{sum(len(bodies) for _, bodies in groups)} original mesh parts")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--robot", type=Path, required=True, help="Verified robot_v1_zoned.glb")
+    parser.add_argument("--run", type=Path, required=True, help="Verified meshy_run.glb")
+    parser.add_argument("--engine", type=Path, required=True, help="Built primal-engine texture cooker")
+    parser.add_argument("--contenttools", type=Path, required=True, help="Built ContentTools native library")
+    parser.add_argument("--output", type=Path, required=True, help="Content/DefaultPlay output directory")
+    parser.add_argument("--sponza", type=Path, help="Verified SponzaTangentFrames.model, with its textures beside it")
+    args = parser.parse_args()
+    args.output = args.output.resolve()
+    args.output.mkdir(parents=True, exist_ok=True)
+    engine = str(args.engine.resolve())
+    with tempfile.TemporaryDirectory(prefix="primal-default-play-") as temporary:
+        scratch = Path(temporary)
+        posed = scratch / "robot_v1_play.glb"
+        run_source = scratch / "meshy_run.glb"
+        shutil.copyfile(args.run, run_source)
+        subprocess.run([sys.executable, ROOT / "scripts/robot_play_poses.py", args.robot.resolve(), posed], check=True)
+        for source, destination, clips in ((posed, args.output, 4), (run_source, scratch, 1)):
+            subprocess.run([sys.executable, ROOT / "scripts/robot_asset_verify.py", "--glb", source,
+                            "--contenttools", args.contenttools.resolve(), "--min-clips", str(clips),
+                            "--require-textures", "--workdir", destination], check=True)
+        shutil.copyfile(scratch / "meshy_run.anims", args.output / "meshy_run.anims")
+        model = args.output / "robot_v1_play.model.json"
+        material = json.loads(model.read_text(encoding="utf-8"))["materials"][0]
+        for slot, output in (("diffuse", "albedo"), ("normal", "normal"), ("orm", "orm")):
+            cook_texture(engine, scratch / material[slot], args.output / f"{output}.texture")
+        # The runtime package uses fixed relative names and carries no machine paths.
+        model.unlink()
+        (args.output / "robot_v1_play.skel.report.json").unlink()
+        if args.sponza:
+            make_project(args.sponza.resolve(), engine, args.output.parent.parent, scratch)
+
+
+if __name__ == "__main__":
+    main()

@@ -366,6 +366,8 @@ std::uint32_t PipelineRenderFrame(std::uint64_t target_handle, std::uint32_t cam
                                   std::uint32_t surface_id);
 std::uint32_t PipelineRenderFrameRWCB(std::uint64_t target_handle, std::uint32_t camera_id,
                                       std::uint32_t surface_id);
+std::uint32_t PipelineRenderFrameForSceneCamera(std::uint64_t target_handle, std::uint32_t camera_id,
+                                               std::uint32_t surface_id, std::uint32_t scene_camera_entity_id);
 std::uint32_t BlitRenderTargetToSurface(std::uint64_t target_handle, std::uint32_t surface_id);
 std::uint32_t CreateRenderSurface(void* host, std::int32_t width, std::int32_t height);
 void          RemoveRenderSurface(std::uint32_t id);
@@ -3047,6 +3049,13 @@ extern "C" int player_main(int argc, char** argv)
         std::fprintf(stderr, "[player] CreateCamera failed\n");
         return 3;
     }
+    const char* graphEntry = std::getenv("PRIMAL_TEST_PLAYER_GRAPH_ENTRY");
+    const bool useSceneCamera = !headless && graphEntry && std::strcmp(graphEntry, "scene-camera") == 0;
+    if (useSceneCamera && !AddEntityCamera(camera.entity_id, 0, camera.fov_deg * 3.14159265f / 180.f,
+                                          float(width) / height, camera.near_z, camera.far_z, nullptr)) {
+        std::fprintf(stderr, "[player] failed to attach the scene camera component\n");
+        return 3;
+    }
 
     // audio S2：场景混音行注册（master/分组——未列出的分组 play 时会被拒，
     // 配置拼错要暴露；S2 场景级就是事实源）
@@ -3255,7 +3264,6 @@ extern "C" int player_main(int argc, char** argv)
     // 渲染帧落盘，文件名按捕获序号）。录满 max_frames 即退出进程——编辑器侧
     // 依赖"进程退出 = 录制完成"的契约做后续编码/通知。
     // Replay a package through the editor's caller-command-buffer entry for GPU capture.
-    const char* graphEntry = std::getenv("PRIMAL_TEST_PLAYER_GRAPH_ENTRY");
     const auto render = graphEntry && std::strcmp(graphEntry, "external") == 0
         ? PipelineRenderFrameRWCB : PipelineRenderFrame;
     long rendered_frames = 0;
@@ -3772,7 +3780,9 @@ extern "C" int player_main(int argc, char** argv)
             if (run_failed) break;
         }
         const auto renderStart = budgetStamp();
-        const bool rendered = render(target, camera_id, surface_id) != 0;
+        const bool rendered = (useSceneCamera
+            ? PipelineRenderFrameForSceneCamera(target, camera_id, surface_id, camera.entity_id)
+            : render(target, camera_id, surface_id)) != 0;
         int blit_ok = -1;
         if (rendered && windowed) {
 #ifdef PRIMAL_PLAYER_MAC_VULKAN

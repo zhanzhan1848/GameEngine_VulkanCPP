@@ -474,6 +474,18 @@ EDITOR_INTERFACE u32 PipelineIsEditorMode() {
     return p->IsEditorMode() ? 1u : 0u;
 }
 
+// Clear with count=0. Mesh IDs are registered render proxies for authored static geometry.
+EDITOR_INTERFACE u32 PipelineSetPlayCameraCollision(const u32* meshes, u32 count) {
+    auto* p = GetStdPipeline();
+    return p && (meshes || !count) && p->SetPlayCameraCollision(meshes, count);
+}
+
+// Origin and unit direction are world-space float3. Return the first hit in metres or maxDistance.
+EDITOR_INTERFACE f32 PipelineTracePlayCameraCollision(const f32* origin, const f32* direction, f32 maxDistance) {
+    auto* p = GetStdPipeline();
+    return p && origin && direction ? p->TracePlayCameraCollision(origin, direction, maxDistance) : maxDistance;
+}
+
 // ============================================================================
 // Lumen GI Quality Preset
 // ============================================================================
@@ -1540,8 +1552,10 @@ EDITOR_INTERFACE u32 PipelineRenderFrameForEditorCamera(u64 target_handle, u32 c
 EDITOR_INTERFACE u32 PipelineRenderFrameForSceneCamera(u64 target_handle, u32 camera_id_in,
                                                        u32 surface_id, u32 scene_camera_entity_id) {
     if (!id::is_valid(scene_camera_entity_id)) return 0;
-    return PipelineRenderFrameInternal(target_handle, camera_id_in, surface_id, false,
-                                       scene_camera_entity_id);
+    primal::engine_dll::diag::AdvanceFrameCounter();
+    PlayerGraphCapture capture(GetStdPipeline());
+    return capture.Finish(PipelineRenderFrameInternal(target_handle, camera_id_in, surface_id, false,
+                                                      scene_camera_entity_id) != 0);
 }
 
 // Out-of-line definition below. The helper is file-static (no namespace)

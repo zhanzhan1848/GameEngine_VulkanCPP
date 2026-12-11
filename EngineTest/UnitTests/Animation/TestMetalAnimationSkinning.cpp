@@ -22,6 +22,7 @@
 #include "Animation/AnimationRuntime.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -366,6 +367,33 @@ namespace
 			check(((deformed.signs & (2u << 24)) != 0) == (cpuNormals[i * 3 + 2] > 0), "packed normal sign");
 			check((deformed.signs & ~(6u << 24)) == (vertices[i].signs & ~(6u << 24)), "color and handedness preserved");
 			check(deformed.uv[0] == vertices[i].uv[0] && deformed.uv[1] == vertices[i].uv[1], "UV preserved");
+		}
+
+		constexpr u32 first = 3, total = kVertexCount + first + 2;
+		const std::vector<f32> staticPositions(total * 3, 11.0f);
+		const std::vector<f32> staticElements(total * 6, 12.0f);
+		const auto positionsOut = gpu.buffer(total * 12, GPUMemoryUsage::Dynamic, staticPositions.data(), true);
+		const auto elementsOut = gpu.buffer(total * 24, GPUMemoryUsage::Dynamic, staticElements.data(), true);
+		check(primal::graphics::animation::dispatch_skinning(gpu.base,
+			{input, weights, pose, positionsOut, elementsOut, kVertexCount, kJointCount, true, first}),
+			"dispatch into merged draw buffers");
+		const auto mergedPositions = gpu.readback(positionsOut, total * 3);
+		const auto mergedElements = gpu.readback(elementsOut, total * 6);
+		for (u32 i = 0; i < total; ++i) {
+			const auto* p = mergedPositions.data() + i * 3;
+			const auto* e = mergedElements.data() + i * 6;
+			if (i < first || i >= first + kVertexCount) {
+				check(std::equal(p, p + 3, staticPositions.data() + i * 3), "other instance positions unchanged");
+				check(std::equal(e, e + 6, staticElements.data() + i * 6), "other instance elements unchanged");
+				continue;
+			}
+			Vertex deformed{};
+			std::memcpy(&deformed, packed.data() + (i - first) * 8, sizeof(Vertex));
+			check(std::equal(p, p + 3, deformed.position), "merged position matches packed output");
+			check(std::bit_cast<u32>(e[0]) == deformed.signs, "merged color and signs match packed output");
+			check(std::bit_cast<u32>(e[1]) == ((deformed.normal << 16) | (deformed.normal >> 16)), "merged normal order");
+			check(std::bit_cast<u32>(e[2]) == ((deformed.tangent << 16) | (deformed.tangent >> 16)), "merged tangent order");
+			check(std::equal(e + 3, e + 6, staticElements.data() + i * 6 + 3), "merged UV and padding unchanged");
 		}
 		return TestResult::Passed;
 	}

@@ -223,6 +223,12 @@ public sealed class LightIconRenderer
             {
                 if (entity.GetComponent<LightComponent>() != null) DrawLight(transform);
                 if (entity.GetComponent<CameraComponent>() != null) DrawCamera(transform);
+                if (entity.GetComponent<EntityMetadata>()?.Tags.Contains(Entities.SceneDefaults.PlayerInitTag) == true)
+                {
+                    Segment(transform, (0, 0.04f, 0), (0, 0.04f, 0.8f), 92, 240, 142);
+                    Segment(transform, (-0.2f, 0.04f, 0.58f), (0, 0.04f, 0.8f), 92, 240, 142);
+                    Segment(transform, (0.2f, 0.04f, 0.58f), (0, 0.04f, 0.8f), 92, 240, 142);
+                }
             }
             foreach (var child in entity.Children) Visit(child);
         }

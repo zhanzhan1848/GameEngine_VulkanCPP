@@ -91,6 +91,7 @@ public static class NewProject
             };
             // Default sun light, persisted with the scene on SaveScene below.
             scene.Entities.Add(PrimalEditor_Avalonia.Entities.SceneDefaults.CreateSunLight());
+            scene.Entities.Add(PrimalEditor_Avalonia.Entities.SceneDefaults.CreatePlayerInitPoint());
             project.Scenes.Add(scene);
             project.ActiveScene = scene;
 

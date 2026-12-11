@@ -1,5 +1,5 @@
 {
-  "$version": "ed7da3c1390994d3",
+  "$version": "cd6edf1405220c70",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -1660,7 +1660,7 @@
     {
       "verb": "run.launch",
       "channel": "editor",
-      "description": "按 mode 启动运行：window=导出运行时场景包并启动外部 PrimalPlayer（与工具栏 Run 按钮原路线相同）；world=导出整个项目，启动 Player，并以当前场景作为可切换、可存档的世界入口；fixed=同样外部 PrimalPlayer，但按 width/height 固定窗口分辨率且不可缩放（width/height 像素，16..8192，默认 1280x720）；surface=不开外部进程，编辑器内嵌渲染表面直接跑 runtime 渲染路径（deferred/RenderGraph，受 RENDER 组合框 pass 开关控制），透过场景 Camera 实体取景，surface Play 执行场景 Lua 和玩法规则，每个逻辑步后求值已打开的序列。场景无 Camera 实体或玩法规则装配失败返回 ENGINE_ERROR；再次 run.launch 幂等。record=true 时录制逐帧 PNG（frame_%04d.png）：window/fixed 由 player 进程内捕获（渲染帧与捕获帧 1:1，录满 recordFrames 自动退出，0=跟随窗口关闭）；surface 由编辑器侧逐帧捕获（PNG 编码含 GPU WaitIdle，捕获率低于帧率，立即返回）。recordMetrics=true 同时写逐帧亮度 CSV。产物目录 <project>/Captures/<scene>-<时间戳>/。无项目/无激活场景返回 NOT_READY；player 二进制缺失返回 ENGINE_ERROR。window/fixed 模式本命令立即返回启动结果，不等待 player 退出（用 pgrep 或 Captures 目录判断录制完成）；surface 模式用 run.stop 结束。",
+      "description": "按 mode 启动运行：window=导出运行时场景包并启动外部 PrimalPlayer（与工具栏 Run 按钮原路线相同）；world=导出整个项目，启动 Player，并以当前场景作为可切换、可存档的世界入口；fixed=同样外部 PrimalPlayer，但按 width/height 固定窗口分辨率且不可缩放（width/height 像素，16..8192，默认 1280x720）；surface=在编辑器视口创建默认玩家及独立跟随相机，并使用 RENDER 预设。renderPreset 可为 0..3（前向、延迟、延迟+阴影+AO、再加 GI），省略时沿用工具栏选择。surface Play 执行场景 Lua 和玩法规则，每个逻辑步后求值已打开的序列。返回试玩玩家和摄像机的运行时实体 ID，以及各自的世界位置（米）。默认资产或玩法规则装配失败返回 ENGINE_ERROR；再次 run.launch 复用试玩实体。record=true 时录制逐帧 PNG（frame_%04d.png）：window/fixed 由 player 进程内捕获（渲染帧与捕获帧 1:1，录满 recordFrames 自动退出，0=跟随窗口关闭）；surface 由编辑器侧逐帧捕获（PNG 编码含 GPU WaitIdle，捕获率低于帧率，立即返回）。recordMetrics=true 同时写逐帧亮度 CSV。产物目录 <project>/Captures/<scene>-<时间戳>/。无项目/无激活场景返回 NOT_READY；player 二进制缺失返回 ENGINE_ERROR。window/fixed 模式本命令立即返回启动结果，不等待 player 退出（用 pgrep 或 Captures 目录判断录制完成）；surface 模式用 run.stop 结束。",
       "example": "{\"mode\":\"surface\",\"record\":true,\"recordFrames\":60,\"recordMetrics\":true}",
       "params": [
         {
@@ -1692,6 +1692,11 @@
           "name": "recordMetrics",
           "type": "boolean",
           "required": false
+        },
+        {
+          "name": "renderPreset",
+          "type": "integer",
+          "required": false
         }
       ],
       "returns": "object"
@@ -1699,7 +1704,7 @@
     {
       "verb": "run.stop",
       "channel": "editor",
-      "description": "结束运行：surface 模式的 runtime 预览先于外部进程——预览激活时退出预览并恢复编辑器渲染路径（PipelineSetEditorMode(true) + 编辑器相机 + 叠层）；否则停止 window/fixed 模式启动的 PrimalPlayer 进程（若有）。幂等：两者都不活跃时返回 stopped=false 而非错误。",
+      "description": "结束运行：surface 模式的 runtime 预览先于外部进程——预览激活时退出预览并恢复启动前的编辑器渲染路径、相机和叠层；否则停止 window/fixed 模式启动的 PrimalPlayer 进程（若有）。幂等：两者都不活跃时返回 stopped=false 而非错误。",
       "example": "{}",
       "params": [],
       "returns": "object"

@@ -110,6 +110,17 @@ TestResult TestReferenceCountBasic() {
     auto* resourceAfterRelease = manager.GetOrCreateResource(test_geometry_id);
     TEST_ASSERT_EQ(resourceAfterRelease, nullptr, 
         "Resource should return nullptr after final release");
+
+    // Two components can bind the same cooked geometry before either is drawn.
+    manager.AddGeometryRef(test_geometry_id);
+    manager.AddGeometryRef(test_geometry_id);
+    auto* reopened = manager.GetOrCreateResource(test_geometry_id);
+    TEST_ASSERT_NOT_NULL(reopened, "Reopening Play should restore the still-loaded asset");
+    TEST_ASSERT_EQ(2u, reopened->ref_count.load(), "Both references exist before the first draw");
+    manager.ReleaseGeometryRef(test_geometry_id);
+    TEST_ASSERT_EQ(reopened, manager.GetOrCreateResource(test_geometry_id), "The remaining instance retains its geometry");
+    manager.ReleaseGeometryRef(test_geometry_id);
+    TEST_ASSERT_EQ(nullptr, manager.GetOrCreateResource(test_geometry_id), "Second Stop should evict the instance cache");
     
     manager.Shutdown();
     

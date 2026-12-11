@@ -55,9 +55,9 @@ public sealed class SceneDefaultsTests
         vm.AddScene("New Scene");
 
         var scene = project.Scenes.Single();
-        var sun = Assert.IsType<GameEntity>(Assert.Single(scene.Entities));
+        var sun = Assert.Single(scene.Entities, e => e.GetComponent<LightComponent>() != null);
         Assert.Equal("Sun", sun.Name);
-        Assert.NotNull(sun.GetComponent<LightComponent>());
+        AssertPlayerInitPoint(scene);
     }
 
     [Fact]
@@ -70,9 +70,10 @@ public sealed class SceneDefaultsTests
             var project = NewProject.Create("SunProject", root, new ProjectTemplate());
 
             var scene = Assert.Single(project.Scenes);
-            var sun = Assert.Single(scene.Entities);
+            var sun = Assert.Single(scene.Entities, e => e.GetComponent<LightComponent>() != null);
             Assert.Equal("Sun", sun.Name);
             Assert.Equal(LightType.Directional, sun.GetComponent<LightComponent>()!.LightType);
+            AssertPlayerInitPoint(scene);
         }
         finally
         {
@@ -81,5 +82,15 @@ public sealed class SceneDefaultsTests
                 Directory.Delete(root, recursive: true);
             }
         }
+    }
+
+    private static void AssertPlayerInitPoint(Scene scene)
+    {
+        var spawn = Assert.Single(scene.Entities, e =>
+            e.GetComponent<EntityMetadata>()?.Tags.Contains(SceneDefaults.PlayerInitTag) == true);
+        Assert.Equal("Player Init Point", spawn.Name);
+        var transform = Assert.IsType<Transform>(spawn.GetTransform());
+        Assert.Equal((0f, 0f, 0f), (transform.PositionX, transform.PositionY, transform.PositionZ));
+        Assert.Equal((0f, 0f, 0f), (transform.RotationX, transform.RotationY, transform.RotationZ));
     }
 }

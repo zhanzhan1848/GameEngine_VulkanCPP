@@ -143,7 +143,7 @@ bool ShadowMapModule::InitializeShadowFilter(ShaderHandle shadow_filter_shader) 
         {6, DescriptorType::Sampler,       1, ShaderStage::Compute, nullptr},  // linearSampler
         {9, DescriptorType::StorageImage,  1, ShaderStage::Compute, nullptr},  // P4.1: translucentOut
     };
-    if (device_->GetPlatform() != RHIPlatform::Vulkan) {
+    if (device_->GetPlatform() == RHIPlatform::Metal) {
         bindings.push_back(
             {0, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});  // depthTex (Metal texture(0))
     }
@@ -408,7 +408,7 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
             worldSource.sampledDepth != handles::INVALID_RESOURCE;
         const bool cache_hit = inputs.refresh_world_depth
             ? canPublish && resident.Matches(worldSource, completions.CanReuse(cbIdx, resident.completionSerial))
-            : shadow_cache_globally_valid_ && shadow_cache_valid_[cbIdx][cascade] &&
+            : !draw.HasMergedSkinning() && shadow_cache_globally_valid_ && shadow_cache_valid_[cbIdx][cascade] &&
               vp_equal(lightVP, cached_shadow_vp_[cbIdx][cascade]);
 
         outputs.shadow_matrix[cascade] = lightVP;
@@ -558,8 +558,8 @@ ShadowMapOutputs ShadowMapModule::AddPasses(rendergraph::RenderGraph& graph, con
     }
 
     // Shadow Filter (half-res compute, PCSS path)
-    outputs.shadow_visibility_tex = shadow_visibility_tex_;
     if (shadow_filter_pipeline_ != handles::INVALID_PIPELINE && shadow_visibility_tex_ != handles::INVALID_RESOURCE) {
+        outputs.shadow_visibility_tex = shadow_visibility_tex_;
         outputs.shadow_visibility_rg = graph.ImportResource("ShadowVisibility", shadow_visibility_tex_);
         outputs.shadow_translucent_tex = shadow_translucent_tex_;
         outputs.shadow_translucent_rg = graph.ImportResource("ShadowTranslucent", shadow_translucent_tex_);

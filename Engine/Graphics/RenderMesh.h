@@ -90,7 +90,11 @@ public:
               u32 skinningSlot = u32_invalid_id);
 
     // Computes the current animation pose into the vertex buffer for this frame slot.
-    void UpdateSkinning(rhi::RHIDeviceBase* device, u32 frameSlot);
+    void UpdateSkinning(rhi::RHIDeviceBase* device, u32 frameSlot,
+                        u32 firstMergedVertex = u32_invalid_id,
+                        rhi::ResourceHandle mergedPositions = rhi::handles::INVALID_RESOURCE,
+                        rhi::ResourceHandle mergedElements = rhi::handles::INVALID_RESOURCE);
+    bool HasSkinning() const;
     void SetAnimationSource(id::id_type id) { animationSource_ = id; }
 
     /**

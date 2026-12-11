@@ -154,9 +154,8 @@ struct CullingDebugData {
 // ============================================================================
 // Constants
 // ============================================================================
-constant uint MAX_CLUSTERS_PER_INSTANCE = 256;
 constant uint MAX_INSTANCES = 100000;
-constant uint MAX_CLUSTERS = MAX_INSTANCES * MAX_CLUSTERS_PER_INSTANCE;
+constant uint MAX_CLUSTERS = 100000;
 constant uint MAX_DEBUG_ENTRIES = 1000;
 constant uint STAGE1_DEBUG_OFFSET = 0;           // Stage 1 uses indices 0-499
 constant uint STAGE4_DEBUG_OFFSET = 500;         // Stage 4 uses indices 500-999
@@ -736,13 +735,11 @@ kernel void stage4_cluster_expansion(
             // Sequential processing for deterministic results
             for (uint instance_id = 0; instance_id < uniforms.instance_count && instance_id < MAX_INSTANCES; instance_id++) {
                 InstanceData instance = instances[instance_id];
-                uint cluster_count = instance.cluster_count;
                 uint cluster_start = instance.cluster_start; // Use cluster_start for stable indexing
-
-                // Safety check to prevent GPU hang if cluster_count is corrupt
-                if (cluster_count > MAX_CLUSTERS_PER_INSTANCE) {
+                if (cluster_start >= uniforms.cluster_count) {
                     continue;
                 }
+                uint cluster_count = min(instance.cluster_count, uniforms.cluster_count - cluster_start);
 
                 for (uint cluster_idx = 0; cluster_idx < cluster_count; cluster_idx++) {
                     uint cluster_map_idx = cluster_start + cluster_idx;
@@ -788,16 +785,11 @@ kernel void stage4_cluster_expansion(
         device const InstanceData& instance = instances[instance_id];
         uint lod_level = instance_visibility[instance_id].lod_level;
 
-        // Expand instance to clusters
-        uint cluster_count = instance.cluster_count;
-
-        // Safety check to prevent GPU hang if cluster_count is corrupt
-        if (cluster_count > MAX_CLUSTERS_PER_INSTANCE) {
+        uint global_cluster_base = instance.cluster_map_base;
+        if (global_cluster_base >= uniforms.cluster_count) {
             continue;
         }
-
-        // Use cluster_map_base from CPU-side calculation
-        uint global_cluster_base = instance.cluster_map_base;
+        uint cluster_count = min(instance.cluster_count, uniforms.cluster_count - global_cluster_base);
 
         for (uint i = 0; i < cluster_count; i++) {
             // 🔥 Stage 4 全量通过: Accept all clusters without per-cluster culling

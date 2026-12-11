@@ -12,7 +12,8 @@
       "groups": [
         "vulkan-reference",
         "windows-f350",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ],
       "gzip": {
         "size": 18460236,
@@ -90,7 +91,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -104,7 +106,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -118,7 +121,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -132,7 +136,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -146,7 +151,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -160,7 +166,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -174,7 +181,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -202,7 +210,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -216,7 +225,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -230,7 +240,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -258,7 +269,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -272,7 +284,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -286,7 +299,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -300,7 +314,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -314,7 +329,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -328,7 +344,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -342,7 +359,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -356,7 +374,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -370,7 +389,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -384,7 +404,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -398,7 +419,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -412,7 +434,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -426,7 +449,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -440,7 +464,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -454,7 +479,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -468,7 +494,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -482,7 +509,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -496,7 +524,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -510,7 +539,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -524,7 +554,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -538,7 +569,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -552,7 +584,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -566,7 +599,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -580,7 +614,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -622,7 +657,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -636,7 +672,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -650,7 +687,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -664,7 +702,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -678,7 +717,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -692,7 +732,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -706,7 +747,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -720,7 +762,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -734,7 +777,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -748,7 +792,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -790,7 +835,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -804,7 +850,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -818,7 +865,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -832,7 +880,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -846,7 +895,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -860,7 +910,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -874,7 +925,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -888,7 +940,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -902,7 +955,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -916,7 +970,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -930,7 +985,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -944,7 +1000,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -958,7 +1015,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -972,7 +1030,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -986,7 +1045,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -1000,7 +1060,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -1014,7 +1075,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -1028,7 +1090,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -1042,7 +1105,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -1056,7 +1120,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -1070,7 +1135,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -1084,7 +1150,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -1098,7 +1165,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {
@@ -1112,7 +1180,8 @@
         "vulkan-default",
         "windows-f350",
         "dawn-web",
-        "dawn-mode11"
+        "dawn-mode11",
+        "sponza-play-p1"
       ]
     },
     {

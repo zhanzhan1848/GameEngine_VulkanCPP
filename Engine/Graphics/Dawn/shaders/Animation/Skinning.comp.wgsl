@@ -2,14 +2,14 @@ struct Counts {
     vertexCount: u32,
     jointCount: u32,
     packedVertices: u32,
-    padding: u32,
+    firstMergedVertex: u32,
 }
 
 @group(0) @binding(0) var<storage, read> positions: array<u32>;
 @group(0) @binding(1) var<storage, read> skin: array<u32>;
 @group(0) @binding(2) var<storage, read> matrices: array<mat4x4f>;
 @group(0) @binding(3) var<storage, read_write> outPositions: array<u32>;
-@group(0) @binding(4) var<storage, read_write> outNormals: array<f32>;
+@group(0) @binding(4) var<storage, read_write> outNormals: array<u32>;
 @group(0) @binding(5) var<uniform> counts: Counts;
 
 fn unpackDirection(xy: u32, zPositive: bool) -> vec3f {
@@ -37,7 +37,7 @@ fn skinVerticesKernel(@builtin(global_invocation_id) id: vec3u) {
         normal = unpackDirection(positions[offset + 4u], (signs & (2u << 24u)) != 0u);
         tangent = unpackDirection(positions[offset + 5u], (signs & (4u << 24u)) != 0u);
     } else {
-        normal = vec3f(outNormals[offset], outNormals[offset + 1u], outNormals[offset + 2u]);
+        normal = bitcast<vec3f>(vec3u(outNormals[offset], outNormals[offset + 1u], outNormals[offset + 2u]));
     }
     var deformedPosition = vec3f(0.0);
     var deformedNormal = vec3f(0.0);
@@ -54,19 +54,31 @@ fn skinVerticesKernel(@builtin(global_invocation_id) id: vec3u) {
     }
     let normalLength = length(deformedNormal);
     if (normalLength > 1e-12) { deformedNormal /= normalLength; }
-    for (var i = 0u; i < 3u; i++) { outPositions[offset + i] = bitcast<u32>(deformedPosition[i]); }
+    let merged = counts.firstMergedVertex != 0xffffffffu;
+    let mergedVertex = counts.firstMergedVertex + vertex;
+    let positionOffset = select(offset, mergedVertex * 3u, merged);
+    for (var i = 0u; i < 3u; i++) { outPositions[positionOffset + i] = bitcast<u32>(deformedPosition[i]); }
     if (packed) {
         let tangentLength = length(deformedTangent);
         if (tangentLength > 1e-12) { deformedTangent /= tangentLength; }
         signs = (signs & ~(6u << 24u)) |
             (select(0u, 2u, deformedNormal.z > 0.0) << 24u) |
             (select(0u, 4u, deformedTangent.z > 0.0) << 24u);
-        outPositions[offset + 3u] = signs;
-        outPositions[offset + 4u] = packDirection(deformedNormal);
-        outPositions[offset + 5u] = packDirection(deformedTangent);
-        outPositions[offset + 6u] = positions[offset + 6u];
-        outPositions[offset + 7u] = positions[offset + 7u];
+        let normalWord = packDirection(deformedNormal);
+        let tangentWord = packDirection(deformedTangent);
+        if (merged) {
+            let elements = mergedVertex * 6u;
+            outNormals[elements] = signs;
+            outNormals[elements + 1u] = (normalWord << 16u) | (normalWord >> 16u);
+            outNormals[elements + 2u] = (tangentWord << 16u) | (tangentWord >> 16u);
+        } else {
+            outPositions[offset + 3u] = signs;
+            outPositions[offset + 4u] = normalWord;
+            outPositions[offset + 5u] = tangentWord;
+            outPositions[offset + 6u] = positions[offset + 6u];
+            outPositions[offset + 7u] = positions[offset + 7u];
+        }
     } else {
-        for (var i = 0u; i < 3u; i++) { outNormals[offset + i] = deformedNormal[i]; }
+        for (var i = 0u; i < 3u; i++) { outNormals[offset + i] = bitcast<u32>(deformedNormal[i]); }
     }
 }

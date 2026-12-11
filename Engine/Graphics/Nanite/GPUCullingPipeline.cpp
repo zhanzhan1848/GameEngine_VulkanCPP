@@ -1990,8 +1990,8 @@ bool GPUCullingPipeline::UpdateCullingDescriptorSet(const RenderSceneSnapshot& s
     constants.small_object_threshold = config_.small_object_threshold;
     constants.lod_bias = config_.lod_bias;
     constants.max_lod_levels = config_.max_lod_levels;
-    constants.instance_count = snapshot.GetInstanceCount();
-    constants.cluster_count = snapshot.GetClusterRefCount();
+    constants.instance_count = std::min(snapshot.GetInstanceCount(), config_.max_instances_per_dispatch);
+    constants.cluster_count = std::min(snapshot.GetClusterRefCount(), config_.max_clusters_per_dispatch);
     constants.force_pass_all = force_pass_all_debug_ ? 1u : 0u;
     constants.enable_debug_output = 1;
     // T4.6.5 part 35.2: per-cluster bounds OOB guard. 0 on first frame
@@ -2001,16 +2001,6 @@ bool GPUCullingPipeline::UpdateCullingDescriptorSet(const RenderSceneSnapshot& s
     // 勿在此处清零覆盖。
     constants._pad_cm1 = 0;
     constants._pad_cm2 = 0;
-
-    // Additional validation to prevent corrupted data
-    if (constants.instance_count > 100000) {
-        PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCulling] WARNING: Instance count suspiciously high: " << constants.instance_count << std::endl;
-        constants.instance_count = std::min(constants.instance_count, 10000u);
-    }
-    if (constants.cluster_count > 1000000) {
-        PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCulling] WARNING: Cluster count suspiciously high: " << constants.cluster_count << std::endl;
-        constants.cluster_count = std::min(constants.cluster_count, 100000u);
-    }
 
     // DEBUG: Print struct data after assignment
     // std::cout << "[GPUCulling] DEBUG - CullingConstants data:" << std::endl;

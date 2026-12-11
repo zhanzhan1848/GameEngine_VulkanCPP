@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Avalonia.Threading;
 using Primal.CliFramework;
 using PrimalEditor_Avalonia.Common;
+using PrimalEditor_Avalonia.Native;
 using PrimalEditor_Avalonia.ViewModels;
 using PrimalEditor_Avalonia.Views.Engine3D;
 
@@ -26,10 +27,11 @@ public sealed class RunCommands
                       "world=导出整个项目，启动 Player，并以当前场景作为可切换、可存档的世界入口；" +
                       "fixed=同样外部 PrimalPlayer，但按 width/height 固定窗口分辨率且不可缩放" +
                       "（width/height 像素，16..8192，默认 1280x720）；" +
-                      "surface=不开外部进程，编辑器内嵌渲染表面直接跑 runtime 渲染路径" +
-                      "（deferred/RenderGraph，受 RENDER 组合框 pass 开关控制），透过场景 Camera 实体取景，" +
+                      "surface=在编辑器视口创建默认玩家及独立跟随相机，并使用 RENDER 预设。" +
+                      "renderPreset 可为 0..3（前向、延迟、延迟+阴影+AO、再加 GI），省略时沿用工具栏选择。" +
                       "surface Play 执行场景 Lua 和玩法规则，每个逻辑步后求值已打开的序列。" +
-                      "场景无 Camera 实体或玩法规则装配失败返回 ENGINE_ERROR；再次 run.launch 幂等。" +
+                      "返回试玩玩家和摄像机的运行时实体 ID，以及各自的世界位置（米）。" +
+                      "默认资产或玩法规则装配失败返回 ENGINE_ERROR；再次 run.launch 复用试玩实体。" +
                       "record=true 时录制逐帧 PNG（frame_%04d.png）：window/fixed 由 player 进程内捕获" +
                       "（渲染帧与捕获帧 1:1，录满 recordFrames 自动退出，0=跟随窗口关闭）；" +
                       "surface 由编辑器侧逐帧捕获（PNG 编码含 GPU WaitIdle，捕获率低于帧率，立即返回）。" +
@@ -39,7 +41,7 @@ public sealed class RunCommands
                       "（用 pgrep 或 Captures 目录判断录制完成）；surface 模式用 run.stop 结束。",
         Example = """{"mode":"surface","record":true,"recordFrames":60,"recordMetrics":true}""")]
     public object Launch(string mode = "window", int width = 1280, int height = 720,
-        bool record = false, int recordFrames = 300, bool recordMetrics = true)
+        bool record = false, int recordFrames = 300, bool recordMetrics = true, int? renderPreset = null)
     {
         var worldEditor = EditorServices.WorldEditor
             ?? throw CliError.NotReady("编辑器视图中没有世界编辑器实例", "先在编辑器中打开项目");
@@ -47,7 +49,17 @@ public sealed class RunCommands
             throw CliError.NotReady("当前没有激活场景", "先 scene.load 或 scene.new");
 
         if (string.Equals(mode, "surface", StringComparison.OrdinalIgnoreCase))
+        {
+            if (renderPreset is { } preset)
+            {
+                if (preset < 0 || preset >= worldEditor.RenderModeOptions.Count)
+                    throw CliError.InvalidParams("renderPreset 必须为 0..3");
+                worldEditor.EditorRenderModeIndex = preset;
+            }
             return LaunchInSurface(worldEditor, record, recordFrames, recordMetrics);
+        }
+        if (renderPreset != null)
+            throw CliError.InvalidParams("renderPreset 用于 surface 模式");
         if (!string.Equals(mode, "window", StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(mode, "world", StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(mode, "fixed", StringComparison.OrdinalIgnoreCase))
@@ -116,8 +128,8 @@ public sealed class RunCommands
             try
             {
                 if (!viewport.BeginRuntimePreview(worldEditor, trace == null ? null : SurfacePlayTrace.StepSeconds))
-                    throw new CliError(CliErrorCodes.EngineError, "render-surface runtime 预览启动失败",
-                        "检查场景相机、Lua 和玩法规则的引擎日志");
+                    throw new CliError(CliErrorCodes.EngineError, "render-surface 试玩启动失败",
+                        viewport.PlayStartError ?? "检查引擎日志");
             }
             catch { trace?.Dispose(); throw; }
         }
@@ -129,17 +141,24 @@ public sealed class RunCommands
             recordDir = RuntimeLauncher.ResolveRecordDirectory(worldEditor.Project.Path, worldEditor.ActiveScene!.Name);
             viewport.StartPreviewFrameCapture(recordDir, frames);
         }
+        var playerId = worldEditor.SceneSynchronizer.PlayPlayer;
+        var cameraId = worldEditor.SceneSynchronizer.PlayCamera;
+        var player = NativeEngineBridge.GetEntityPosition(playerId);
+        var camera = NativeEngineBridge.GetEntityPosition(cameraId);
         return new
         {
             launched = true,
             mode = "surface",
             api = "editor viewport（与编辑器同进程同管线）",
             scene = worldEditor.ActiveScene!.Name,
-            camera = "场景 Camera 实体（PipelineSetEditorMode(false) runtime 路径）",
+            playerEntityId = playerId,
+            cameraEntityId = cameraId,
+            playerPosition = new[] { player.x, player.y, player.z },
+            cameraPosition = new[] { camera.x, camera.y, camera.z },
+            renderPreset = worldEditor.EditorRenderModeIndex,
             record,
             recordDir,
             recordFrames = record ? frames : 0,
-            knownLimitation = "编辑器同步链尚未接入 runtime 实体注册（RenderSceneSnapshot），surface 预览画面暂不含场景实体（引擎侧集成项）",
             hint = "editor.screenshot / editor.record 在预览中即捕获 runtime 画面；run.stop 结束预览",
         };
     }
@@ -207,7 +226,7 @@ public sealed class RunCommands
 
     [CliCommand("run.stop",
         Description = "结束运行：surface 模式的 runtime 预览先于外部进程——预览激活时退出预览并恢复" +
-                      "编辑器渲染路径（PipelineSetEditorMode(true) + 编辑器相机 + 叠层）；" +
+                      "启动前的编辑器渲染路径、相机和叠层；" +
                       "否则停止 window/fixed 模式启动的 PrimalPlayer 进程（若有）。幂等：两者都不活跃时" +
                       "返回 stopped=false 而非错误。",
         Example = "{}")]

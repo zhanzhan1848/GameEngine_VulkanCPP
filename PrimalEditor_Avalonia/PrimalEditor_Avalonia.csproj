@@ -47,6 +47,12 @@
     <InternalsVisibleTo Include="PrimalEditor_Avalonia.Tests" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(PrimalDefaultPlayContent)' != ''">
+    <Content Include="$(PrimalDefaultPlayContent)/*"
+             Link="Content/DefaultPlay/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <ItemGroup>
     <!-- CLI / Agent 接口：命令注册表 + socket 协议层（Docs/CLI_Agent_Interface_Plan.md Phase 0） -->
     <ProjectReference Include="..\Primal.CliFramework\Primal.CliFramework.csproj" />

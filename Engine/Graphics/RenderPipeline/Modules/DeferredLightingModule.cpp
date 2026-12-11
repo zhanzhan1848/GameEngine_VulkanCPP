@@ -267,12 +267,8 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
         sampler_ = device->CreateSampler(desc);
     }
 
-    // T4.6.5 part 24.4 (B2 fix): 1x1 white fallback texture.
-    // T4.6.5 part 24.9 (B7 fix): on Vulkan, initialize the texture with a
-    // 4-byte staging copy + barrier to ShaderResource. Without this, the
-    // texture stays in UNDEFINED layout and descriptor writes (which hardcode
-    // SHADER_READ_ONLY_OPTIMAL) trigger VUID-vkCmdDraw-None-09600 when the
-    // bound descriptor is read at the deferred lighting draw.
+    // A missing shadow pass means visibility is one. Upload the white texel
+    // on every native deferred backend before the shader can sample it.
     TextureDesc fallbackDesc{};
     fallbackDesc.size = {1, 1, 1};
     fallbackDesc.format = DataFormat::RGBA8_UNorm;
@@ -281,7 +277,7 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
     fallback_tex_ = device->CreateTexture(fallbackDesc);
 
     if (fallback_tex_ != handles::INVALID_RESOURCE &&
-        (device->GetPlatform() == RHIPlatform::Vulkan ||
+        (device->GetPlatform() == RHIPlatform::Metal || device->GetPlatform() == RHIPlatform::Vulkan ||
          device->GetPlatform() == RHIPlatform::D3D12)) {
         u8 white_pixel[4] = { 255, 255, 255, 255 };
         BufferDesc staging{};

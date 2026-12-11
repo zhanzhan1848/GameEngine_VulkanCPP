@@ -12,6 +12,16 @@ namespace PrimalEditor_Avalonia.Entities;
 /// </summary>
 public static class SceneDefaults
 {
+    public const string PlayerInitTag = "primal.player-init";
+
+    public static GameEntity CreatePlayerInitPoint()
+    {
+        var entity = new GameEntity("Player Init Point");
+        entity.Components.Add(new Transform());
+        entity.Components.Add(new EntityMetadata { Tags = { PlayerInitTag } });
+        return entity;
+    }
+
     // Direction the default sun shines: from (100, 150, 50) toward the
     // origin, matching the renderer's legacy fallback light exactly.
     private const float SunPositionX = 100f;

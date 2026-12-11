@@ -41,7 +41,7 @@ struct SkinningCounts {
     uint vertexCount;
     uint jointCount;
     uint packedVertices;
-    uint _pad;
+    uint firstMergedVertex;
 };
 
 float3 unpackDirection(uint xy, bool zPositive) {
@@ -60,7 +60,7 @@ kernel void skinVerticesKernel(
     device const SkinVertex* skin          [[buffer(1)]],
     device const float*      matrices      [[buffer(2)]],
     device uint*             outPositions  [[buffer(3)]],
-    device float*            outNormals    [[buffer(4)]],
+    device uint*             outNormals    [[buffer(4)]],
     constant SkinningCounts& counts        [[buffer(5)]])
 {
     if (gid >= counts.vertexCount) return;
@@ -77,7 +77,7 @@ kernel void skinVerticesKernel(
         n = unpackDirection(positions[offset + 4], (sign & (2u << 24)) != 0);
         t = unpackDirection(positions[offset + 5], (sign & (4u << 24)) != 0);
     } else {
-        n = float3(outNormals[offset], outNormals[offset + 1], outNormals[offset + 2]);
+        n = as_type<float3>(uint3(outNormals[offset], outNormals[offset + 1], outNormals[offset + 2]));
     }
 
     float3 deformedPosition = float3(0.0f);
@@ -100,20 +100,32 @@ kernel void skinVerticesKernel(
 
     const float normalLength = length(deformedNormal);
     if (normalLength > 1e-12f) deformedNormal /= normalLength;
-    for (uint i = 0; i < 3; ++i) outPositions[offset + i] = as_type<uint>(deformedPosition[i]);
+    const bool merged = counts.firstMergedVertex != 0xFFFFFFFFu;
+    const uint mergedVertex = counts.firstMergedVertex + gid;
+    const uint positionOffset = merged ? mergedVertex * 3 : offset;
+    for (uint i = 0; i < 3; ++i) outPositions[positionOffset + i] = as_type<uint>(deformedPosition[i]);
     if (packed) {
         const float tangentLength = length(deformedTangent);
         if (tangentLength > 1e-12f) deformedTangent /= tangentLength;
         sign = (sign & ~(6u << 24)) |
             ((deformedNormal.z > 0 ? 2u : 0u) << 24) |
             ((deformedTangent.z > 0 ? 4u : 0u) << 24);
-        outPositions[offset + 3] = sign;
-        outPositions[offset + 4] = packDirection(deformedNormal);
-        outPositions[offset + 5] = packDirection(deformedTangent);
-        outPositions[offset + 6] = positions[offset + 6];
-        outPositions[offset + 7] = positions[offset + 7];
+        uint normal = packDirection(deformedNormal);
+        uint tangent = packDirection(deformedTangent);
+        if (merged) {
+            const uint elements = mergedVertex * 6;
+            outNormals[elements] = sign;
+            outNormals[elements + 1] = (normal << 16) | (normal >> 16);
+            outNormals[elements + 2] = (tangent << 16) | (tangent >> 16);
+        } else {
+            outPositions[offset + 3] = sign;
+            outPositions[offset + 4] = normal;
+            outPositions[offset + 5] = tangent;
+            outPositions[offset + 6] = positions[offset + 6];
+            outPositions[offset + 7] = positions[offset + 7];
+        }
     } else {
-        for (uint i = 0; i < 3; ++i) outNormals[offset + i] = deformedNormal[i];
+        for (uint i = 0; i < 3; ++i) outNormals[offset + i] = as_type<uint>(deformedNormal[i]);
     }
 }
 )METAL";
@@ -287,10 +299,11 @@ kernel void skinVerticesKernel(
 			u32 vertexCount;
 			u32 jointCount;
 			u32 packedVertices;
-			u32 pad;
+			u32 firstMergedVertex;
 		};
 		static_assert(sizeof(CountsGPU) == 16);
-		const CountsGPU counts{ inputs.vertex_count, inputs.joint_count, inputs.packed_vertices ? 1u : 0u, 0u };
+		const CountsGPU counts{ inputs.vertex_count, inputs.joint_count, inputs.packed_vertices ? 1u : 0u,
+			inputs.first_merged_vertex };
 		if (!device->UpdateBufferData(cache->countsCB, &counts, sizeof(counts), 0))
 		{
 			PRIMAL_LOG_STREAM(Error, "Engine") << "[SkinningPass] UpdateBufferData(counts) failed" << std::endl;
@@ -308,12 +321,14 @@ kernel void skinVerticesKernel(
 		}
 
 		const auto vertexBytes = min_buffer_range((u64)inputs.vertex_count * (inputs.packed_vertices ? 32 : 12));
+		const bool merged = inputs.first_merged_vertex != u32_invalid_id;
+		const auto mergedEnd = u64(inputs.first_merged_vertex) + inputs.vertex_count;
 		const DescriptorBufferInfo bufferInfos[6] = {
 			{ inputs.positions,     0, vertexBytes },
 			{ inputs.skin,          0, min_buffer_range((u64)inputs.vertex_count * sizeof(primal::animation::skin_vertex)) },
 			{ inputs.matrices,      0, min_buffer_range((u64)inputs.joint_count * 16 * sizeof(f32)) },
-			{ inputs.out_positions, 0, vertexBytes },
-			{ inputs.out_normals,   0, inputs.packed_vertices ? 16 : vertexBytes },
+			{ inputs.out_positions, 0, merged ? min_buffer_range(mergedEnd * 12) : vertexBytes },
+			{ inputs.out_normals,   0, merged ? min_buffer_range(mergedEnd * 24) : (inputs.packed_vertices ? 16 : vertexBytes) },
 			{ cache->countsCB,      0, 16 },
 		};
 		WriteDescriptorSet writes[6];
@@ -349,7 +364,7 @@ kernel void skinVerticesKernel(
 			const u32 groupsX{ (inputs.vertex_count + skinning_thread_group_size - 1) / skinning_thread_group_size };
 			c->Dispatch(groupsX, 1, 1);
 			c->MemoryBarrier(PipelineStage::ComputeShader,
-				PipelineStage::VertexInput | PipelineStage::VertexShader | PipelineStage::Transfer,
+				PipelineStage::VertexInput | PipelineStage::VertexShader | PipelineStage::ComputeShader | PipelineStage::Transfer,
 				AccessFlag::ShaderWrite, AccessFlag::VertexAttributeRead | AccessFlag::ShaderRead | AccessFlag::TransferRead);
 			for (auto& output : outputs) {
 				output.beforeState = ResourceState::UnorderedAccess;

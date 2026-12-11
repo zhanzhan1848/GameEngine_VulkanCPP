@@ -159,9 +159,9 @@ NaniteRuntimeResource* NaniteResourceManager::GetOrCreateResource(id::id_type ge
     }
 
     auto* ptr = resource.get();
-    resource->ref_count.store(1, std::memory_order_relaxed);
+    const auto refs = ref_counts_.try_emplace(geometry_id, 1).first;
+    resource->ref_count.store(refs->second, std::memory_order_relaxed);
     resources_[geometry_id] = std::move(resource);
-    ref_counts_[geometry_id] = 1;
 
     // std::cout << "[NaniteResourceManager]   Resource created successfully with "
     //           << ptr->cluster_data.cluster_count << " clusters" << std::endl;
@@ -203,14 +203,10 @@ void NaniteResourceManager::AddGeometryRef(id::id_type geometry_id) {
     }
     
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    auto it = resources_.find(geometry_id);
-    if (it == resources_.end()) {
-        return;
-    }
-    
-    it->second->AddRef();
+    // A new component may bind the same still-loaded asset after Play/Stop.
+    destroyed_resources_.erase(geometry_id);
     ref_counts_[geometry_id]++;
+    if (const auto it = resources_.find(geometry_id); it != resources_.end()) it->second->AddRef();
 }
 
 
@@ -221,22 +217,19 @@ void NaniteResourceManager::ReleaseGeometryRef(id::id_type geometry_id) {
     
     std::lock_guard<std::mutex> lock(mutex_);
     
-    auto it = resources_.find(geometry_id);
-    if (it == resources_.end()) {
-        return;
-    }
-    
-    if (ref_counts_[geometry_id] > 0) {
-        ref_counts_[geometry_id]--;
-        
+    const auto refs = ref_counts_.find(geometry_id);
+    if (refs == ref_counts_.end()) return;
+    const auto remaining = --refs->second;
+    if (const auto it = resources_.find(geometry_id); it != resources_.end()) {
         it->second->ref_count.fetch_sub(1, std::memory_order_relaxed);
-        
-        if (ref_counts_[geometry_id] == 0) {
+        if (!remaining) {
             DestroyResource(it->second.get());
             resources_.erase(it);
-            ref_counts_.erase(geometry_id);
-            destroyed_resources_.insert(geometry_id);
         }
+    }
+    if (!remaining) {
+        ref_counts_.erase(refs);
+        destroyed_resources_.insert(geometry_id);
     }
 }
 

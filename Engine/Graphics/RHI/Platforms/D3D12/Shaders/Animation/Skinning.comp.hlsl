@@ -7,7 +7,7 @@ cbuffer Counts : register(b5) {
     uint vertexCount;
     uint jointCount;
     uint packedVertices;
-    uint padding;
+    uint firstMergedVertex;
 };
 
 float3 unpackDirection(uint xy, bool zPositive) {
@@ -56,15 +56,24 @@ void skinVerticesKernel(uint3 id : SV_DispatchThreadID) {
     }
     const float normalLength = length(deformedNormal);
     if (normalLength > 1e-12) deformedNormal /= normalLength;
-    outPositions.Store3(offset, asuint(deformedPosition));
+    const bool merged = firstMergedVertex != 0xffffffffu;
+    const uint mergedVertex = firstMergedVertex + vertex;
+    outPositions.Store3(merged ? mergedVertex * 12 : offset, asuint(deformedPosition));
     if (packed) {
         const float tangentLength = length(deformedTangent);
         if (tangentLength > 1e-12) deformedTangent /= tangentLength;
         signs = (signs & ~(6u << 24)) |
             ((deformedNormal.z > 0.0 ? 2u : 0u) << 24) |
             ((deformedTangent.z > 0.0 ? 4u : 0u) << 24);
-        outPositions.Store3(offset + 12, uint3(signs, packDirection(deformedNormal), packDirection(deformedTangent)));
-        outPositions.Store2(offset + 24, positions.Load2(offset + 24));
+        const uint normal = packDirection(deformedNormal);
+        const uint tangent = packDirection(deformedTangent);
+        if (merged) {
+            outNormals.Store3(mergedVertex * 24, uint3(signs,
+                (normal << 16) | (normal >> 16), (tangent << 16) | (tangent >> 16)));
+        } else {
+            outPositions.Store3(offset + 12, uint3(signs, normal, tangent));
+            outPositions.Store2(offset + 24, positions.Load2(offset + 24));
+        }
     } else {
         outNormals.Store3(offset, asuint(deformedNormal));
     }

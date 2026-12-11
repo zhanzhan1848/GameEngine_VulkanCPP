@@ -138,7 +138,6 @@ struct ClusterVisibility {
 @group(0) @binding(12) var<storage, read> cluster_map: array<ClusterMapEntry>;
 
 // Constants matching Metal.
-const MAX_CLUSTERS_PER_INSTANCE: u32 = 256u;
 const MAX_INSTANCES: u32 = 100000u;
 
 // ---- Helpers ----------------------------------------------------------------
@@ -397,17 +396,14 @@ fn stage4_cluster_expansion(@builtin(global_invocation_id) gid: vec3<u32>) {
             lod_level = load_instance_vis(instance_id).lod_level;
         }
 
-        let cluster_count = inst.meta0.w;
-        if (cluster_count > MAX_CLUSTERS_PER_INSTANCE) {
+        let global_cluster_base = inst.meta1.x;
+        if (global_cluster_base >= uniforms.cluster_count) {
             continue;
         }
-        let global_cluster_base = inst.meta1.x;
+        let cluster_count = min(inst.meta0.w, uniforms.cluster_count - global_cluster_base);
 
         for (var i: u32 = 0u; i < cluster_count; i = i + 1u) {
             let cluster_map_idx = global_cluster_base + i;
-            if (cluster_map_idx >= uniforms.cluster_count) {
-                continue;
-            }
 
             // T4.6.5 part 35.2: per-cluster bounds via cluster_map → meshlets.
             // Old mitigation (instance bounds for all clusters) made Stage5 HZB

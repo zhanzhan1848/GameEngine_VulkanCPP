@@ -140,6 +140,8 @@ public:
 
     void UpdateGeometryData(const RenderSceneSnapshot& scene_snapshot);
     void UpdateGeometryData(const RenderSceneSnapshot& scene_snapshot, bool refreshInstances);
+    void UpdateMergedSkinning(const RenderSceneSnapshot& scene_snapshot);
+    bool HasMergedSkinning() const { return !skinned_vertex_ranges_.empty(); }
     // [PassDebugView 排查] 几何集签名重建：销毁一次构建的全局几何缓冲
     void DestroyGlobalGeometryBuffers();
     bool CreateGeometryBuffers(u32 vertex_count, u32 index_count);
@@ -561,6 +563,7 @@ private:
     // [PassDebugView 排查] 几何集签名：实例集（geometry_id+cluster_count 序列）
     // 变化时触发全局几何缓冲重建，晚注册实体不再缺 mesh
     u64 geometry_signature_{ 0 };
+    std::vector<std::pair<id::id_type, u32>> skinned_vertex_ranges_;
     bool ReplaceMergedInstances(const RenderSceneSnapshot& scene_snapshot);
     // 编辑器材质数组（GPUMaterialRegistry 未接入前的轻量路径）
     rhi::ResourceHandle editor_albedo_array_{ rhi::handles::INVALID_RESOURCE };

@@ -54,7 +54,6 @@ RWByteAddressBuffer cluster_visibility_counter : register(u9);
 ByteAddressBuffer meshlets : register(t11);
 ByteAddressBuffer cluster_map : register(t12);
 
-static const uint MAX_CLUSTERS_PER_INSTANCE = 256u;
 static const uint MAX_INSTANCES = 100000u;
 
 // WGSL :180-188 load_instance_vis —— 只取需要字段。
@@ -114,22 +113,17 @@ void main(uint3 gid : SV_DispatchThreadID)
             lod_level = load_instance_vis_lod_level(instance_id);
         }
 
-        // WGSL :402-405 — cluster_count guard.
         const uint4 meta0 = instances.Load4(inst_base + 128u);
-        const uint cluster_count_i = meta0.w;
-        if (cluster_count_i > MAX_CLUSTERS_PER_INSTANCE) {
-            continue;
-        }
-        // WGSL :406 — global_cluster_base.
         const uint4 meta1 = instances.Load4(inst_base + 144u);
         const uint global_cluster_base = meta1.x;
+        if (global_cluster_base >= cluster_count) {
+            continue;
+        }
+        const uint cluster_count_i = min(meta0.w, cluster_count - global_cluster_base);
 
         // WGSL :408-465 — per-cluster expansion.
         for (uint i = 0u; i < cluster_count_i; i = i + 1u) {
             const uint cluster_map_idx = global_cluster_base + i;
-            if (cluster_map_idx >= cluster_count) {
-                continue;
-            }
 
             // WGSL :424-442 — per-cluster bounds via cluster_map → meshlets,
             // fallback to instance bounds (first-frame defense).
