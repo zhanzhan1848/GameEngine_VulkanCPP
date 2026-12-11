@@ -1152,7 +1152,8 @@ test('computeWebGPUBrowserBudget aligns with getModeTimeouts and workflow timeou
     assert.ok(swBudget.recommendedJobTimeoutMinutes >= Math.ceil(swBudget.totalModesBudgetMs / 60000));
 
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const wfText = await readFile(join(repoRoot, '.github', 'workflows', 'render-p0-baseline.yml'), 'utf8');
+    const wfText = (await readFile(join(repoRoot, '.github', 'workflows', 'render-p0-baseline.yml'), 'utf8'))
+        .replace(/\r\n/g, '\n');
     const webgpuSection = wfText.split('  webgpu-browser:')[1].split('  windows-gpu:')[0];
     const match = /timeout-minutes:\s*(\d+)/.exec(webgpuSection);
     assert.ok(match, 'webgpu-browser job must declare timeout-minutes');
@@ -1223,7 +1224,8 @@ test('Windows Chrome args never force SwiftShader and hardware probe disables fa
     assert.match(strictExpr, /allowFallback = false/);
 
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const wfText = await readFile(join(repoRoot, '.github', 'workflows', 'render-p0-baseline.yml'), 'utf8');
+    const wfText = (await readFile(join(repoRoot, '.github', 'workflows', 'render-p0-baseline.yml'), 'utf8'))
+        .replace(/\r\n/g, '\n');
     const webgpuSection = wfText.split('  webgpu-browser:')[1].split('  windows-gpu:')[0];
     const winGpuSection = wfText.split('  windows-gpu:')[1].split('  macos-gpu:')[0];
     const aggSection = wfText.split('  aggregate:')[1];
