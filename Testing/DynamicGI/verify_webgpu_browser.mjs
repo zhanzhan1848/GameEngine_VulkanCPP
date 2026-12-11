@@ -23,6 +23,7 @@ import {
     detectFatalWebGPULog,
     finalizeAdapterVerificationSummary,
     formatDiagnosticsTail,
+    getChromeExecutableCandidates,
     getModeTimeouts,
     parseVerifyBrowserArgs,
     planAdapterModeRuns,
@@ -69,7 +70,8 @@ const activeSockets = new Set();
 const TIMED_OUT_SENTINEL = Symbol('TIMED_OUT');
 
 if (!executable || !existsSync(executable)) {
-    const msg = `Chrome executable not found (resolved: '${executable || 'none'}', CHROME_BIN='${process.env.CHROME_BIN || ''}', platform='${process.platform}'). Install Chrome or set CHROME_BIN; refusing to silently fall back.`;
+    const searched = getChromeExecutableCandidates();
+    const msg = `Chrome executable not found (resolved: '${executable || 'none'}', CHROME_BIN='${process.env.CHROME_BIN || ''}', platform='${process.platform}', searched: [${searched.join(', ')}]). Install Chrome or set CHROME_BIN; refusing to silently fall back.`;
     console.error(`[verify_webgpu_browser] PREFLIGHT FAILED: ${msg}`);
     if (!preflightOnly) {
         const summary = {

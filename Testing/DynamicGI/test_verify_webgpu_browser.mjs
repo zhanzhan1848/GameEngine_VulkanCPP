@@ -24,6 +24,7 @@ import {
     detectFatalWebGPULog,
     finalizeAdapterVerificationSummary,
     formatDiagnosticsTail,
+    getChromeExecutableCandidates,
     getModeTimeouts,
     isAllowedRemoteAssetUrl,
     isDiagnosticResolution,
@@ -63,6 +64,33 @@ test('resolveChromeExecutable selects platform defaults for darwin/win32/linux',
         existsSync: p => p.endsWith('chrome.exe'),
     });
     assert.match(win, /chrome\.exe$/);
+
+    const winPathHit = resolveChromeExecutable({
+        platform: 'win32',
+        env: {
+            PROGRAMFILES: 'C:\\Program Files',
+            'PROGRAMFILES(X86)': 'C:\\Program Files (x86)',
+            LOCALAPPDATA: 'C:\\Users\\runner\\AppData\\Local',
+            PATH: 'C:\\Tools\\Chrome;C:\\Windows\\System32',
+        },
+        existsSync: p => p === 'C:\\Tools\\Chrome\\chrome.exe',
+    });
+    assert.equal(winPathHit, 'C:\\Tools\\Chrome\\chrome.exe');
+
+    const winCandidates = getChromeExecutableCandidates({
+        platform: 'win32',
+        env: {
+            PROGRAMFILES: 'C:\\Program Files',
+            'PROGRAMFILES(X86)': 'C:\\Program Files (x86)',
+            LOCALAPPDATA: 'C:\\Users\\runner\\AppData\\Local',
+            PATH: 'C:\\Custom\\Bin',
+        },
+    });
+    assert.equal(winCandidates[0], 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
+    assert.equal(winCandidates[1], 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe');
+    assert.equal(winCandidates[2], 'C:\\Users\\runner\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe');
+    assert.ok(winCandidates.includes('C:\\Custom\\Bin\\chrome.exe'));
+    assert.ok(winCandidates.includes('C:\\Custom\\Bin\\chrome'));
 
     const lin = resolveChromeExecutable({
         platform: 'linux',

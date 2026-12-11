@@ -86,6 +86,60 @@ export function computeWebGPUBrowserBudget({
     };
 }
 
+export function getChromeExecutableCandidates({
+    platform = process.platform,
+    env = process.env,
+} = {}) {
+    const candidates = [];
+    const seen = new Set();
+    const pushUnique = (p) => {
+        if (!p || typeof p !== 'string') return;
+        const trimmed = p.trim();
+        if (!trimmed || seen.has(trimmed)) return;
+        seen.add(trimmed);
+        candidates.push(trimmed);
+    };
+
+    if (env.CHROME_BIN && env.CHROME_BIN.trim()) {
+        pushUnique(env.CHROME_BIN);
+    }
+
+    if (platform === 'darwin') {
+        pushUnique('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+    } else if (platform === 'win32') {
+        const pf = env.PROGRAMFILES || env.ProgramFiles || 'C:\\Program Files';
+        const pf86 = env['PROGRAMFILES(X86)'] || env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+        const localApp = env.LOCALAPPDATA || '';
+        pushUnique(`${pf}\\Google\\Chrome\\Application\\chrome.exe`);
+        pushUnique(`${pf86}\\Google\\Chrome\\Application\\chrome.exe`);
+        if (localApp) {
+            pushUnique(`${localApp}\\Google\\Chrome\\Application\\chrome.exe`);
+        }
+        const pathVar = env.PATH || env.Path || '';
+        for (const rawDir of pathVar.split(';')) {
+            const dir = rawDir.trim().replace(/^"+|"+$/g, '').replace(/[\\\/]+$/, '');
+            if (!dir) continue;
+            pushUnique(`${dir}\\chrome.exe`);
+            pushUnique(`${dir}\\chrome`);
+        }
+        pushUnique(`${pf}\\Microsoft\\Edge\\Application\\msedge.exe`);
+    } else {
+        pushUnique('/usr/bin/google-chrome');
+        pushUnique('/usr/bin/google-chrome-stable');
+        pushUnique('/usr/bin/chromium');
+        pushUnique('/usr/bin/chromium-browser');
+        const pathVar = env.PATH || '';
+        for (const rawDir of pathVar.split(':')) {
+            const dir = rawDir.trim().replace(/\/+$/, '');
+            if (!dir) continue;
+            pushUnique(`${dir}/google-chrome`);
+            pushUnique(`${dir}/chrome`);
+        }
+    }
+
+    return candidates;
+}
+
 export function resolveChromeExecutable({
     platform = process.platform,
     env = process.env,
@@ -95,28 +149,7 @@ export function resolveChromeExecutable({
         return env.CHROME_BIN.trim();
     }
 
-    const candidates = [];
-    if (platform === 'darwin') {
-        candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
-    } else if (platform === 'win32') {
-        const pf = env.PROGRAMFILES || 'C:\\Program Files';
-        const pf86 = env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
-        const localApp = env.LOCALAPPDATA || '';
-        candidates.push(
-            `${pf}\\Google\\Chrome\\Application\\chrome.exe`,
-            `${pf86}\\Google\\Chrome\\Application\\chrome.exe`,
-            ...(localApp ? [`${localApp}\\Google\\Chrome\\Application\\chrome.exe`] : []),
-            `${pf}\\Microsoft\\Edge\\Application\\msedge.exe`,
-        );
-    } else {
-        candidates.push(
-            '/usr/bin/google-chrome',
-            '/usr/bin/google-chrome-stable',
-            '/usr/bin/chromium',
-            '/usr/bin/chromium-browser',
-        );
-    }
-
+    const candidates = getChromeExecutableCandidates({platform, env});
     for (const candidate of candidates) {
         if (existsSync(candidate)) {
             return candidate;
