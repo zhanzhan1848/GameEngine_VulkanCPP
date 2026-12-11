@@ -33,7 +33,6 @@ def main():
         for name, clip in (("walk", 0), ("idle", 1), ("airborne", 2), ("land", 3)):
             assets[name] = camera_light + mesh + f'{animation} "{prefix}.anims" {clip} 1 1\nend\n'
         assets["run"] = camera_light + mesh + f'{animation} "{run_anims}" 0 1 1\nend\n'
-        frames = {}
         for case, scene in assets.items():
             package = work / (case + ".primalrun")
             package.write_text(scene, encoding="utf-8")
@@ -44,17 +43,22 @@ def main():
                 "--width", "320", "--height", "240", "--dryrun", "21",
                 "--record", str(record), "--record-frames", "2", "--record-every", "20",
             ], cwd=work, env=dict(os.environ, PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0"),
-                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+                encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, timeout=120)
+            log = f"{args.backend}/{case}\n{result.stdout}"
             if result.returncode:
-                raise RuntimeError(f"{case}: Player returned {result.returncode}\n{result.stdout[-6000:]}")
-            frames[case] = tuple((record / f"frame_{i:04}.png").read_bytes() for i in range(2))
-        assert frames["bind"][0] == frames["bind"][1], "static robot changed with a fixed camera and light"
-        assert frames["empty"][1] != frames["bind"][1], "static robot is missing"
-        for name in ("walk", "run", "idle", "airborne", "land"):
-            first, later = frames[name]
-            assert all(pose != frames["empty"][1] for pose in (first, later)), f"{name}: animated robot is missing"
-            assert first != later, f"{name}: pose did not change over 20 steps"
-            assert later != frames["bind"][1], f"{name}: still showing the bind pose"
+                raise RuntimeError(f"Player returned {result.returncode}\n{log}")
+            first, later = ((record / f"frame_{i:04}.png").read_bytes() for i in range(2))
+            if case == "empty":
+                empty = later
+            elif case == "bind":
+                assert first == later, f"Static robot changed with a fixed camera and light\n{log}"
+                assert later != empty, f"Static robot is missing\n{log}"
+                bind = later
+            else:
+                assert first != empty and later != empty, f"Animated robot is missing\n{log}"
+                assert first != later, f"Pose did not change over 20 steps\n{log}"
+                assert later != bind, f"Still showing the bind pose\n{log}"
     print(f"{args.backend}: visible walk, run, idle, airborne, and land through the editor renderer")
 
 

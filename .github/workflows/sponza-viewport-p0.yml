@@ -125,6 +125,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build-sponza-p0 -C Release -R '^(TestGltf(Skeletal)?Importer|UnitTest(Vulkan|D3D12)AnimationSkinning)$' --output-on-failure --no-tests=error
       - name: Cook from a separate directory and compare source poses
+        env:
+          PYTHONUTF8: '1'
         shell: powershell
         run: |
           $repo = $env:GITHUB_WORKSPACE
