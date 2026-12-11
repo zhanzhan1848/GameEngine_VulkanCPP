@@ -131,6 +131,7 @@ jobs:
           $bin = Join-Path $repo build-sponza-p0/bin/Release
           $player = Join-Path $repo Windows/Release/PrimalPlayer.exe
           $env:PRIMAL_SHADER_ROOT = $repo
+          Copy-Item "$bin/ContentTools.dll" (Split-Path -Parent $player) -ErrorAction Stop
           Set-Location "$env:PRIMAL_ROBOT_TEST_ROOT"
           foreach ($robot in @('robot_v1_zoned', 'meshy_run')) {
             $glb = "EngineTest/assets/robots/$robot.glb"

@@ -527,11 +527,14 @@ add_test(NAME TestGltfSkeletalImporter COMMAND TestGltfSkeletalImporter)
 set_target_properties(TestGltfSkeletalImporter PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/ContentTools
 )
-if(APPLE AND FBX_LIB_DEBUG)
+if(WIN32)
+    set_tests_properties(TestGltfImporter TestGltfSkeletalImporter PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:ContentTools>")
+elseif(APPLE AND FBX_LIB_DEBUG)
     # ContentTools links the SDK with @executable_path; this test executable
     # lives outside the CLI's directory containing the SDK runtime copy.
     get_filename_component(SKEL_FBX_DIR "${FBX_LIB_DEBUG}" DIRECTORY)
-    set_tests_properties(TestGltfSkeletalImporter PROPERTIES
+    set_tests_properties(TestGltfImporter TestGltfSkeletalImporter PROPERTIES
         ENVIRONMENT "DYLD_LIBRARY_PATH=${SKEL_FBX_DIR}:$<TARGET_FILE_DIR:ContentTools>")
 endif()
 target_link_libraries(TestLegacyTangents PRIVATE contenttools_derive)
