@@ -31,6 +31,10 @@ from Tools.RenderBaseline.webgpu_receipt import (
     REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES,
     build_webgpu_browser_receipt,
 )
+from Tools.RenderBaseline.windows_gpu_receipt import (
+    build_windows_gpu_receipt,
+    main as windows_gpu_receipt_main,
+)
 
 
 def make_valid_receipt(
@@ -893,6 +897,184 @@ class TestRunP0Local(unittest.TestCase):
             self.assertIn("manifest_baseline_count", metrics_by_name)
             self.assertEqual(metrics_by_name["manifest_baseline_count"]["status"], "ok")
             self.assertEqual(metrics_by_name["manifest_baseline_count"]["value"], 7.0)
+
+
+class TestWindowsGpuReceipt(unittest.TestCase):
+    SHA = "3ff2770600000000000000000000000000000000"
+
+    def _hardware_d3d12_payload(self):
+        return {
+            "backend": "d3d12",
+            "adapter": "NVIDIA GeForce GTX 1060 6GB",
+            "adapter_kind": "hardware",
+            "driver": "31.0.15.5186",
+            "queue_frequency_hz": 1000000000,
+            "sample_count": 8,
+            "samples_ms": [0.35, 0.37, 0.38, 0.39, 0.40, 0.41, 0.42, 0.43],
+            "p95_ms": 0.42,
+            "pass": True,
+        }
+
+    def _hardware_vulkan_payload(self):
+        return {
+            "adapter": "NVIDIA GeForce GTX 1060 6GB",
+            "adapter_kind": "hardware",
+            "device_type": "discrete_gpu",
+            "driver_version": 2312142848,
+            "pixels_verified": 4096,
+            "non_black_pixels": 4096,
+            "pass": True,
+        }
+
+    def test_real_hardware_d3d12_and_vulkan_passes(self):
+        rec = build_windows_gpu_receipt(
+            d3d12_data=self._hardware_d3d12_payload(),
+            vulkan_data=self._hardware_vulkan_payload(),
+            sha=self.SHA,
+            run_id="run-win-001",
+            d3d12_exit_code=0,
+            vulkan_exit_code=0,
+            ctest_exit_code=0,
+            unit_tests_passed=5,
+        )
+        self.assertEqual(rec["job"], "windows-gpu")
+        self.assertEqual(rec["status"], "passed")
+        self.assertEqual(rec["identity"]["os"], "windows")
+        self.assertEqual(rec["identity"]["backend"], "d3d12+vulkan")
+        self.assertEqual(rec["identity"]["adapter"], "NVIDIA GeForce GTX 1060 6GB")
+        self.assertEqual(rec["identity"]["adapter_kind"], "hardware")
+        self.assertEqual(rec["identity"]["driver"], "31.0.15.5186")
+        self.assertNotIn("self-hosted-gpu", rec["identity"]["adapter"])
+
+        parsed = parse_and_validate_receipt(rec)
+        self.assertTrue(parsed["valid"], parsed["errors"])
+
+        by_metric = {m["metric"]: m for m in rec["metrics"]}
+        self.assertIn("d3d12_gpu_ms", by_metric)
+        self.assertEqual(by_metric["d3d12_gpu_ms"]["status"], "ok")
+        self.assertEqual(by_metric["d3d12_gpu_ms"]["unit"], "ms")
+        self.assertEqual(by_metric["d3d12_gpu_ms"]["sample_count"], 8)
+        self.assertAlmostEqual(by_metric["d3d12_gpu_ms"]["value"], 0.42)
+        self.assertIn("vulkan_offscreen_pixels_verified", by_metric)
+        self.assertEqual(by_metric["vulkan_offscreen_pixels_verified"]["status"], "ok")
+        self.assertIn("UnitD3D12TimestampGpu", rec["rerun_command"])
+
+        matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=True)
+        # Filter expected matrix to only windows-gpu for focused aggregate verification
+        win_matrix = {**matrix, "jobs": [j for j in matrix["jobs"] if j["job"] == "windows-gpu"]}
+        agg = aggregate_reports(win_matrix, [rec])
+        self.assertTrue(agg["overall_passed"], agg)
+
+    def test_missing_d3d12_gpu_ms_or_zero_samples_fails(self):
+        bad_d3d12 = self._hardware_d3d12_payload()
+        bad_d3d12["sample_count"] = 0
+        bad_d3d12["p95_ms"] = None
+        rec = build_windows_gpu_receipt(
+            d3d12_data=bad_d3d12,
+            vulkan_data=self._hardware_vulkan_payload(),
+            sha=self.SHA,
+            run_id="run-win-002",
+            d3d12_exit_code=0,
+            vulkan_exit_code=0,
+            ctest_exit_code=0,
+            unit_tests_passed=5,
+        )
+        self.assertEqual(rec["status"], "failed")
+        by_metric = {m["metric"]: m for m in rec["metrics"]}
+        self.assertEqual(by_metric["d3d12_gpu_ms"]["status"], MetricStatus.INVALID_SAMPLE.value)
+        self.assertIsNone(by_metric["d3d12_gpu_ms"]["value"])
+        self.assertTrue(by_metric["d3d12_gpu_ms"]["reason"])
+        self.assertTrue(parse_and_validate_receipt(rec)["valid"])
+
+        rec_missing = build_windows_gpu_receipt(
+            d3d12_data=None,
+            vulkan_data=self._hardware_vulkan_payload(),
+            sha=self.SHA,
+            run_id="run-win-003",
+            d3d12_exit_code=1,
+            vulkan_exit_code=0,
+            ctest_exit_code=0,
+            unit_tests_passed=5,
+        )
+        self.assertEqual(rec_missing["status"], "failed")
+        by_metric_missing = {m["metric"]: m for m in rec_missing["metrics"]}
+        self.assertEqual(by_metric_missing["d3d12_gpu_ms"]["status"], MetricStatus.INVALID_SAMPLE.value)
+        self.assertTrue(parse_and_validate_receipt(rec_missing)["valid"])
+
+    def test_software_adapter_warp_cannot_masquerade_as_hardware(self):
+        warp_d3d12 = self._hardware_d3d12_payload()
+        warp_d3d12["adapter"] = "Microsoft Basic Render Driver"
+        warp_d3d12["adapter_kind"] = "hardware"  # spoofed hardware
+        rec = build_windows_gpu_receipt(
+            d3d12_data=warp_d3d12,
+            vulkan_data=self._hardware_vulkan_payload(),
+            sha=self.SHA,
+            run_id="run-win-004",
+            d3d12_exit_code=0,
+            vulkan_exit_code=0,
+            ctest_exit_code=0,
+            unit_tests_passed=5,
+        )
+        self.assertEqual(rec["identity"]["adapter_kind"], "software")
+        self.assertEqual(rec["status"], "failed")
+        self.assertTrue(parse_and_validate_receipt(rec)["valid"])
+
+        warp_vulkan = self._hardware_vulkan_payload()
+        warp_vulkan["adapter"] = "llvmpipe (LLVM 17.0.6, 256 bits)"
+        warp_vulkan["adapter_kind"] = "software"
+        rec2 = build_windows_gpu_receipt(
+            d3d12_data=self._hardware_d3d12_payload(),
+            vulkan_data=warp_vulkan,
+            sha=self.SHA,
+            run_id="run-win-005",
+            d3d12_exit_code=0,
+            vulkan_exit_code=0,
+            ctest_exit_code=0,
+            unit_tests_passed=5,
+        )
+        self.assertEqual(rec2["identity"]["adapter_kind"], "software")
+        self.assertEqual(rec2["status"], "failed")
+
+    def test_cli_roundtrip_and_workflow_yaml_validity(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            d3d12_path = tmp / "d3d12.json"
+            vk_path = tmp / "vulkan.json"
+            out_path = tmp / "windows-gpu-receipt.json"
+            d3d12_path.write_text(json.dumps(self._hardware_d3d12_payload()), encoding="utf-8")
+            vk_path.write_text(json.dumps(self._hardware_vulkan_payload()), encoding="utf-8")
+            rc = windows_gpu_receipt_main([
+                "--d3d12-json", str(d3d12_path),
+                "--vulkan-json", str(vk_path),
+                "--sha", self.SHA,
+                "--run-id", "run-win-cli",
+                "--d3d12-exit-code", "0",
+                "--vulkan-exit-code", "0",
+                "--ctest-exit-code", "0",
+                "--unit-tests-passed", "5",
+                "--out", str(out_path),
+            ])
+            self.assertEqual(rc, 0)
+            rec = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(rec["status"], "passed")
+
+        wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "render-p0-baseline.yml"
+        wf_text = wf_path.read_text(encoding="utf-8")
+        try:
+            import yaml  # type: ignore
+            parsed_wf = yaml.safe_load(wf_text)
+            self.assertIsInstance(parsed_wf, dict)
+            self.assertIn("jobs", parsed_wf)
+            self.assertIn("windows-gpu", parsed_wf["jobs"])
+        except ImportError:
+            self.assertIn("windows-gpu:", wf_text)
+        # Ensure placeholder receipt strings are gone from windows-gpu
+        win_section = wf_text.split("  windows-gpu:")[1].split("  macos-gpu:")[0]
+        self.assertNotIn("self-hosted-gpu", win_section)
+        self.assertNotIn("NOT_INSTRUMENTED", win_section)
+        self.assertNotIn("Host binary invocation wired per runner env", win_section)
+        self.assertIn("windows_gpu_receipt.py", win_section)
+        self.assertIn("UnitD3D12TimestampGpu", win_section)
 
 
 if __name__ == "__main__":

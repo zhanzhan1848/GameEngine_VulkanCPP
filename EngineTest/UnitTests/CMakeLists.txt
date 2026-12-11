@@ -5229,3 +5229,25 @@ if(APPLE AND NOT IOS)
     set_target_properties(UnitMetalEncoderTimingGpu PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
 endif()
+
+if(WIN32 AND ENABLE_D3D12)
+    add_executable(UnitD3D12TimestampGpu RHI/D3D12/TestD3D12TimestampGpu.cpp)
+    target_include_directories(UnitD3D12TimestampGpu PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_compile_definitions(UnitD3D12TimestampGpu PRIVATE ENABLE_D3D12=1)
+    target_link_libraries(UnitD3D12TimestampGpu PRIVATE Engine d3d12 dxgi)
+    add_test(NAME UnitD3D12TimestampGpu COMMAND UnitD3D12TimestampGpu)
+    set_target_properties(UnitD3D12TimestampGpu PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+endif()
+
+if(ENABLE_VULKAN)
+    find_package(Vulkan QUIET)
+    if(Vulkan_FOUND)
+        add_executable(UnitVulkanOffscreenSmoke ${CMAKE_SOURCE_DIR}/Tools/RenderBaseline/vulkan_lavapipe_offscreen_smoke.cpp)
+        target_link_libraries(UnitVulkanOffscreenSmoke PRIVATE Vulkan::Vulkan)
+        add_test(NAME UnitVulkanOffscreenSmoke COMMAND UnitVulkanOffscreenSmoke --prefer-hardware)
+        set_target_properties(UnitVulkanOffscreenSmoke PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+    endif()
+endif()

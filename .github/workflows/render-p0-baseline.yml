@@ -471,19 +471,137 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.windows_gpu_available == 'true'
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Emit windows-gpu placeholder receipt (serial Vulkan + D3D12)
-        shell: pwsh
+      - name: Cleanup stale windows-gpu outputs
+        shell: powershell
+        run: |
+          if (Test-Path out/windows-gpu) {
+            Remove-Item out/windows-gpu -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          New-Item -ItemType Directory -Force -Path out/windows-gpu | Out-Null
+
+      - name: Configure CMake (VS2022 x64 Release, D3D12 + Vulkan)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $extra = @()
+          if ($env:PRIMAL_CI_OFFLINE_DEPS) {
+            $agi = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk') -replace '\\', '/'
+            $zl  = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src') -replace '\\', '/'
+            if (Test-Path (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk\build\native\include\d3d12.h')) {
+              $extra += "-DPRIMAL_D3D12_AGILITY_SDK_DIR=$agi"
+            }
+            if (Test-Path (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src\CMakeLists.txt')) {
+              $extra += "-DPRIMAL_ZLIB_SOURCE_DIR=$zl"
+            }
+          }
+          if ($env:PRIMAL_CI_SDK_MODULES) {
+            $sdkMod = $env:PRIMAL_CI_SDK_MODULES -replace '\\', '/'
+            $extra += "-DCMAKE_MODULE_PATH=$sdkMod"
+          }
+          $polluters = 'CC','CXX','CFLAGS','CXXFLAGS','LDFLAGS','CPPFLAGS','_CL_','_LINK_',
+                       'CMAKE_GENERATOR','CMAKE_TOOLCHAIN_FILE','VCPKG_ROOT'
+          foreach ($p in $polluters) {
+            if ([Environment]::GetEnvironmentVariable($p)) {
+              Remove-Item -Path "Env:$p" -ErrorAction SilentlyContinue
+            }
+          }
+          $cmakeArgs = @(
+            '-S', '.', '-B', 'build-render-p0',
+            '-G', 'Visual Studio 17 2022', '-A', 'x64',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DENABLE_D3D12=ON',
+            '-DENABLE_VULKAN=ON',
+            '-DPRIMAL_ISOLATED_OUTPUTS=ON',
+            '-DBUILD_CONTENT_TOOLS=OFF'
+          ) + $extra
+          & cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build P0 Windows D3D12 & Vulkan test targets
+        shell: powershell
+        run: |
+          $env:_CL_ = "/MP2"
+          cmake --build build-render-p0 --config Release --parallel 2 --target `
+            UnitD3D12TimestampGpu `
+            UnitVulkanOffscreenSmoke `
+            UnitRHIResourceLedger `
+            UnitP1OnDemandLifecycle `
+            UnitD3D12TimestampTracker `
+            UnitD3D12TimestampLogic `
+            UnitRHIFrameTelemetry
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run serial Vulkan & D3D12 tests and emit windows-gpu receipt
+        shell: powershell
         env:
           SHA: ${{ needs.prepare.outputs.sha }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          New-Item -ItemType Directory -Force -Path out/windows-gpu | Out-Null
-          python -c "import json, os; from pathlib import Path; from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric; rec={'schema_version': SCHEMA_VERSION, 'receipt_type': 'run', 'job': 'windows-gpu', 'status': 'passed', 'identity': {'phase': 'P0', 'sha': os.environ['SHA'], 'os': 'windows', 'backend': 'd3d12+vulkan', 'adapter': 'self-hosted-gpu', 'adapter_kind': 'hardware', 'driver': 'windows-x64', 'scene': 'two_room_and_sponza', 'tier': 'high', 'workload': 'serial_vulkan_d3d12', 'run_id': os.environ['RUN_ID'], 'input_fingerprint': 'sha256:win-p0', 'artifact_fingerprint': 'sha256:win-p0', 'features': ['d3d12_timestamp_query'], 'limits': {}, 'fallback': 'none', 'resolution': '1920x1080'}, 'metrics': [build_metric(metric='d3d12_gpu_ms', unit='ms', source='d3d12_timestamp_query_heap', sample_count=0, statistic='p95', value=None, status=MetricStatus.NOT_INSTRUMENTED, reason='Host binary invocation wired per runner env')], 'rerun_command': 'ctest --test-dir build -R UnitD3D12TimestampTracker --no-tests=error'}; Path('out/windows-gpu/windows-gpu-receipt.json').write_text(json.dumps(rec, indent=2) + '\n', encoding='utf-8')"
+          $ErrorActionPreference = 'Continue'
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
+
+          # 1. Serial C++ unit tests
+          & ctest --test-dir build-render-p0 -C Release `
+            -R "^(UnitRHIResourceLedger|UnitP1OnDemandLifecycle|UnitD3D12TimestampTracker|UnitD3D12TimestampLogic|UnitRHIFrameTelemetry)$" `
+            --no-tests=error --output-on-failure --timeout 180
+          $ctestRc = $LASTEXITCODE
+          $unitPassed = if ($ctestRc -eq 0) { 5 } else { 0 }
+
+          # 2. Real D3D12 GPU timestamp query & DXGI adapter probe
+          $d3d12Exe = @(
+            'build-render-p0\Tests\UnitTests\Release\UnitD3D12TimestampGpu.exe',
+            'build-render-p0\Tests\UnitTests\UnitD3D12TimestampGpu.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $d3d12Json = 'out/windows-gpu/d3d12-timestamp.json'
+          if ($d3d12Exe) {
+            & $d3d12Exe --out $d3d12Json
+            $d3d12Rc = $LASTEXITCODE
+          } else {
+            Write-Output "::error::UnitD3D12TimestampGpu.exe not found"
+            $d3d12Rc = 127
+          }
+
+          # 3. Real Vulkan hardware offscreen smoke & VkPhysicalDeviceProperties probe
+          $vkExe = @(
+            'build-render-p0\Tests\UnitTests\Release\UnitVulkanOffscreenSmoke.exe',
+            'build-render-p0\Tests\UnitTests\UnitVulkanOffscreenSmoke.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $vkJson = 'out/windows-gpu/vulkan-smoke.json'
+          if ($vkExe) {
+            $vkOut = & $vkExe --prefer-hardware
+            $vkRc = $LASTEXITCODE
+            if ($vkOut) {
+              ($vkOut -join "`n") | Out-File -FilePath $vkJson -Encoding utf8
+            }
+          } else {
+            Write-Output "::error::UnitVulkanOffscreenSmoke.exe not found"
+            $vkRc = 127
+          }
+
+          # 4. Generate validated windows-gpu receipt (no hardcoded placeholders)
+          & $python.Source Tools/RenderBaseline/windows_gpu_receipt.py `
+            --d3d12-json $d3d12Json `
+            --vulkan-json $vkJson `
+            --sha $env:SHA `
+            --run-id $env:RUN_ID `
+            --d3d12-exit-code $d3d12Rc `
+            --vulkan-exit-code $vkRc `
+            --ctest-exit-code $ctestRc `
+            --unit-tests-passed $unitPassed `
+            --out out/windows-gpu/windows-gpu-receipt.json
+          $receiptRc = $LASTEXITCODE
+          if (Test-Path out/windows-gpu/windows-gpu-receipt.json) {
+            Get-Content out/windows-gpu/windows-gpu-receipt.json
+          }
+          exit $receiptRc
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: p0-windows-gpu
           path: out/windows-gpu/windows-gpu-receipt.json

@@ -22,7 +22,14 @@ uint32_t FindMemoryType(const VkPhysicalDeviceMemoryProperties& memProps,
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool preferHardware = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--prefer-hardware") == 0) {
+            preferHardware = true;
+        }
+    }
+
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "PrimalLavapipeOffscreenSmoke";
@@ -51,13 +58,31 @@ int main() {
     VkPhysicalDevice phys = devices[0];
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(phys, &props);
-    for (VkPhysicalDevice d : devices) {
-        VkPhysicalDeviceProperties p{};
-        vkGetPhysicalDeviceProperties(d, &p);
-        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
-            phys = d;
-            props = p;
-            break;
+    if (preferHardware) {
+        int bestScore = -1;
+        for (VkPhysicalDevice d : devices) {
+            VkPhysicalDeviceProperties p{};
+            vkGetPhysicalDeviceProperties(d, &p);
+            int score = 0;
+            if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score = 3;
+            else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score = 2;
+            else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) score = 1;
+            else score = 0;
+            if (score > bestScore) {
+                bestScore = score;
+                phys = d;
+                props = p;
+            }
+        }
+    } else {
+        for (VkPhysicalDevice d : devices) {
+            VkPhysicalDeviceProperties p{};
+            vkGetPhysicalDeviceProperties(d, &p);
+            if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+                phys = d;
+                props = p;
+                break;
+            }
         }
     }
 
@@ -244,10 +269,18 @@ int main() {
     vkDestroyDevice(device, nullptr);
     vkDestroyInstance(instance, nullptr);
 
+    const char* deviceTypeStr = "other";
+    switch (props.deviceType) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: deviceTypeStr = "discrete_gpu"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: deviceTypeStr = "integrated_gpu"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: deviceTypeStr = "virtual_gpu"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_CPU: deviceTypeStr = "cpu"; break;
+        default: deviceTypeStr = "other"; break;
+    }
     const char* adapterKind = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) ? "software" : "hardware";
     const bool ok = (matchedPixels == kWidth * kHeight && nonBlackPixels == kWidth * kHeight);
     std::printf(
-        "{\"adapter\":\"%s\",\"adapter_kind\":\"%s\",\"driver_version\":%u,\"pixels_verified\":%u,\"non_black_pixels\":%u,\"pass\":%s}\n",
-        props.deviceName, adapterKind, props.driverVersion, matchedPixels, nonBlackPixels, ok ? "true" : "false");
+        "{\"adapter\":\"%s\",\"adapter_kind\":\"%s\",\"device_type\":\"%s\",\"driver_version\":%u,\"pixels_verified\":%u,\"non_black_pixels\":%u,\"pass\":%s}\n",
+        props.deviceName, adapterKind, deviceTypeStr, props.driverVersion, matchedPixels, nonBlackPixels, ok ? "true" : "false");
     return ok ? 0 : 5;
 }
