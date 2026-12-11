@@ -5233,7 +5233,10 @@ endif()
 if(WIN32 AND ENABLE_D3D12)
     add_executable(UnitD3D12TimestampGpu RHI/D3D12/TestD3D12TimestampGpu.cpp)
     target_include_directories(UnitD3D12TimestampGpu PRIVATE
-        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+        ${CMAKE_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/Engine
+        ${CMAKE_SOURCE_DIR}/Engine/Common
+        "${CMAKE_SOURCE_DIR}/third_party/D3D12MemAlloc/include")
     target_compile_definitions(UnitD3D12TimestampGpu PRIVATE ENABLE_D3D12=1)
     target_link_libraries(UnitD3D12TimestampGpu PRIVATE Engine d3d12 dxgi)
     add_test(NAME UnitD3D12TimestampGpu COMMAND UnitD3D12TimestampGpu)
