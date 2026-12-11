@@ -91,10 +91,12 @@ jobs:
         with:
           name: sponza-p1-reference-assets
           path: ${{ runner.temp }}/sponza-p1-${{ github.run_id }}-${{ github.run_attempt }}/EngineTest/assets
-      - name: Set up compilers and verify assets after transfer
+      - name: Set up the pinned Naga compiler
+        shell: powershell
+        run: ./scripts/win-ci/setup_naga.ps1
+      - name: Build Vulkan shaders and verify assets after transfer
         shell: powershell
         run: |
-          ./scripts/win-ci/setup_naga.ps1
           ./scripts/win-ci/build_vulkan_shaders.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install Pillow
