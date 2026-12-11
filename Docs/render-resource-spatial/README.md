@@ -1,6 +1,6 @@
 # GameEngine_VulkanCPP · 渲染资源与空间索引阶段交接表
 
-规划依据为仓库的 `Docs/2026-12-10-render-resource-spatial-roadmap.md`。本目录含八份实施与验收规格。**当前移交 P0**。P1–P7 为后续轮次的规划稿，每次开工前，用上一轮归档的输入、硬件范围、A 值和实际缺口更新对应规格。
+规划依据为仓库的 `Docs/2026-12-10-render-resource-spatial-roadmap.md`。本目录含八份实施与验收规格。**P0 已正式签收**。签收提交 `86bc31e6` 的 Windows Vulkan/D3D12 和六个 Chrome WebGPU 硬件模式均通过。设备 A/A 与 macOS 自托管实测仍待补。P1 按各目标设备采集 SC/Nanite 的活分配、待退役和堆持有量。[P0 正式签收记录](P0.md#8-p0-正式签收) · [P1 实施与验收规格](P1.md)
 
 ## 阶段、准入与交付
 
