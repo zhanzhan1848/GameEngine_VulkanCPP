@@ -24,6 +24,13 @@ public sealed class SceneRuntimeSynchronizerTests
 		public ulong MeshContentId { get; set; } = 0xABCDUL;
         public HashSet<uint> Alive { get; } = new();
         public List<string> Calls { get; } = new();
+        public List<(uint Entity, string Skeleton, string Clip, int Index)> Animations { get; } = new();
+
+        public bool AddEntityAnimation(uint entityId, AnimationPlayerComponent player, string skeletonPath, string clipPath)
+        {
+            Animations.Add((entityId, skeletonPath, clipPath, player.ClipIndex));
+            return true;
+        }
 
         public uint CreateEntity(float x, float y, float z)
         {
@@ -148,6 +155,43 @@ public sealed class SceneRuntimeSynchronizerTests
         var assets = new RuntimeAssetMap();
         var materials = new RuntimeMaterialMap();
         return (new SceneRuntimeSynchronizer(bridge, entities, assets, materials), entities, assets, materials, bridge);
+    }
+
+    [Fact]
+    public void SyncAnimation_ResolvesProjectPathsAndSkipsDisabledPlayers()
+    {
+        var root = Directory.CreateTempSubdirectory("primal-animation-sync-").FullName;
+        try
+        {
+            AssetRegistry.Initialize(Directory.CreateDirectory(Path.Combine(root, "Content")).FullName, root);
+            var (sync, entities, _, _, bridge) = Build();
+            var animated = new GameEntity("Animated");
+            animated.Components.Add(new AnimationPlayerComponent
+            {
+                SkeletonPath = "Content/robot.skel", ClipPath = "Content/robot.anims", ClipIndex = 2
+            });
+            var disabled = new GameEntity("Disabled");
+            disabled.Components.Add(new AnimationPlayerComponent
+            {
+                SkeletonPath = "Content/robot.skel", ClipPath = "Content/robot.anims", IsEnabled = false
+            });
+            var scene = new Scene("Animation");
+            scene.Entities.Add(animated);
+            scene.Entities.Add(disabled);
+            sync.Sync(scene);
+            var attachment = Assert.Single(bridge.Animations);
+            Assert.Equal(entities.GetEntityId(animated.EntityGuid), attachment.Entity);
+            Assert.Equal(Path.Combine(root, "Content", "robot.skel"), attachment.Skeleton);
+            Assert.Equal(Path.Combine(root, "Content", "robot.anims"), attachment.Clip);
+            Assert.Equal(2, attachment.Index);
+            sync.Teardown();
+            Assert.Empty(bridge.Alive);
+        }
+        finally
+        {
+            AssetRegistry.Reset();
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     [Fact]

@@ -1,4 +1,5 @@
 #include "Graphics/Utilities/CPUStallAudit.h"
+#include "Graphics/Animation/SkinningPass.h"
 #include "Graphics/Utilities/GeometryBVHStore.h"
 #include "Graphics/RenderPipeline/Modules/ExperimentalSAHWitness.h"
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
@@ -2664,6 +2665,7 @@ void StandardRenderPipeline::ShutdownSubsystems() {
 
     // Forward renderer (editor mode)
     if (forward_renderer_) { forward_renderer_->Shutdown(); forward_renderer_.reset(); }
+    animation::shutdown_skinning_pass(device_);
 
     if (scene_snapshot_) { scene_snapshot_->Shutdown(); scene_snapshot_.reset(); }
     if (color_history_) { color_history_->Shutdown(); color_history_.reset(); }

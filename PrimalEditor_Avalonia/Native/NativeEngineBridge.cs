@@ -869,6 +869,22 @@ public static class NativeEngineBridge
         catch (Exception ex) { Logger.Error("PipelineRegisterMeshEntity failed", ex); return 0; }
     }
 
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern ulong CreateSkeletonResourceFromFile([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern ulong CreateAnimationResourceFromFile([MarshalAs(UnmanagedType.LPUTF8Str)] string path, out uint clipCount);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint AddEntityAnimationPlayer(ulong entity, ulong skeleton, ulong animation, uint clipIndex,
+        float speed, float startTime, uint playing, uint loop);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void DestroyAnimationResource(ulong id, uint isSkeleton);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint SetRenderMeshAnimationSource(ulong meshEntity, ulong sourceEntity);
+
     [DllImport("PrimalEngine", EntryPoint = "PipelineUnregisterMeshEntity", CallingConvention = CallingConvention.Cdecl)]
     private static extern void _PipelineUnregisterMeshEntity(UInt64 entityId);
     public static void PipelineUnregisterMeshEntity(UInt64 entityId)

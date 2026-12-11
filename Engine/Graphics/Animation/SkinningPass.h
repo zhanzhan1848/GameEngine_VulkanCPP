@@ -44,6 +44,9 @@ namespace primal::graphics::animation
 		rhi::ResourceHandle out_normals{ rhi::handles::INVALID_RESOURCE };	// UAV(就地): vertex_count*3 f32
 		u32					 vertex_count{ 0 };
 		u32					 joint_count{ 0 };
+		// In packed mode positions and out_positions use the renderer's 32-byte
+		// vertex layout. out_normals is bound but unused.
+		bool packed_vertices{ false };
 	};
 
 	// 线程组大小（X 维）。Dispatch 组数 = ceil(vertex_count / 此值)。

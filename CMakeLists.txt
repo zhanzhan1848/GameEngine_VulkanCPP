@@ -810,6 +810,21 @@ if(NOT EMSCRIPTEN)
 endif()
 
 # ============================================================================
+# Vulkan and D3D12 compile the same skinning source.
+if(ENABLE_VULKAN AND TARGET Engine)
+    find_program(PRIMAL_SKINNING_GLSLANG NAMES glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)
+    set(skinning_source "${CMAKE_SOURCE_DIR}/Engine/Graphics/RHI/Platforms/D3D12/Shaders/Animation/Skinning.comp.hlsl")
+    set(skinning_shader_dir "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Animation")
+    add_custom_command(OUTPUT "${skinning_shader_dir}/Skinning.comp.spv"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${skinning_shader_dir}"
+        COMMAND "${PRIMAL_SKINNING_GLSLANG}" -D --hlsl-iomap -g0 -V -S comp -e skinVerticesKernel
+                "${skinning_source}" -o "${skinning_shader_dir}/Skinning.comp.spv"
+        DEPENDS "${skinning_source}"
+        VERBATIM)
+    add_custom_target(VulkanSkinningShader DEPENDS "${skinning_shader_dir}/Skinning.comp.spv")
+    add_dependencies(Engine VulkanSkinningShader)
+endif()
+
 # Native HLSL -> DXIL. Keep the output layout consumed by ShaderRegistry.
 if(ENABLE_D3D12)
     find_program(PRIMAL_D3D12_MIRROR_PYTHON NAMES python3 python)

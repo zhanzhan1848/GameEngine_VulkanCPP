@@ -15,7 +15,7 @@
 
 namespace primal::animation
 {
-	// 每关节蒙皮矩阵 = inverseBind · 全局（骨架根空间），f32[16] 列主序。
+	// 每关节蒙皮矩阵 = 全局 · inverseBind（模型空间），f32[16] 列主序。
 	// time 为已换算的相位（秒，不自动循环；见 wrap_time）。
 	// 求值顺序：拓扑序（父先于子，注册时计算 eval_order），同一输入逐位可复现。
 	void evaluate_skinning_matrices(const skeleton_data& skeleton, const clip_data& clip,

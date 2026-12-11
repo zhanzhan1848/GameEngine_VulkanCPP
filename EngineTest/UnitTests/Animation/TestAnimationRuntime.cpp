@@ -106,9 +106,9 @@ namespace
 			}
 			else
 			{
-				// tip: IBM=T(-1,0,0) · global = T(-1) · Rz(a) · T(1,0,0) · Rz(-a)
-				skinning = oracle_mul(oracle_translate(-1, 0, 0),
-					oracle_mul(oracle_rz(a), oracle_mul(oracle_translate(1, 0, 0), oracle_rz(-a))));
+				// Rotate around the tip's bind pivot, then carry it with the parent.
+				skinning = oracle_mul(oracle_rz(a), oracle_mul(oracle_translate(1, 0, 0),
+					oracle_mul(oracle_rz(-a), oracle_translate(-1, 0, 0))));
 			}
 			const double x{ src[0] }, y{ src[1] }, z{ src[2] };
 			acc[0] += w[j] * (skinning.m[0] * x + skinning.m[4] * y + skinning.m[8] * z + skinning.m[12]);
@@ -179,16 +179,18 @@ int main()
 	std::vector<f32> matrices((size_t)kJointCount * 16);
 	{
 		const std::vector<f32> once(matrices.size(), 0.f);
+		f32 locals[kJointCount * 10];
+		f32 composed[kJointCount * 16];
 		for (double t : { 0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0 })
 		{
 			evaluate_skinning_matrices(skeleton, clips[0], (f32)t, matrices.data());
-			// oracle: skinning_j = IBM_j · global_j(t)
+			evaluate_fk_locals(skeleton, clips[0], (f32)t, locals);
+			compute_skinning_from_locals(skeleton, locals, composed);
 			const double a{ oracle_angle(t) };
-			// root: IBM=I · Rz(a)
 			const oracle_mat o_root{ oracle_rz(a) };
-			// tip: T(-1) · Rz(a) · T(1) · Rz(-a)
-			const oracle_mat o_tip{ oracle_mul(oracle_translate(-1, 0, 0),
-				oracle_mul(oracle_rz(a), oracle_mul(oracle_translate(1, 0, 0), oracle_rz(-a)))) };
+			// The rotations cancel for the tip. Its only motion is the pivot orbit.
+			const oracle_mat o_tip{ oracle_translate(std::cos(a * kPi / 180.) - 1.,
+				std::sin(a * kPi / 180.), 0.) };
 			const oracle_mat* expect[2]{ &o_root, &o_tip };
 			for (u32 j{ 0 }; j < 2; ++j)
 			{
@@ -196,6 +198,8 @@ int main()
 				{
 					const double diff{ std::fabs((double)matrices[j * 16 + c] - expect[j]->m[c]) };
 					CHECK(diff <= 1e-5, "FK matrix within 1e-5 vs oracle");
+					CHECK(std::fabs((double)composed[j * 16 + c] - expect[j]->m[c]) <= 1e-5,
+						"skinning from local poses uses the same bind pivot");
 					if (diff > 1e-5)
 					{
 						std::cerr << "  diag: t=" << t << " joint=" << j << " c=" << c

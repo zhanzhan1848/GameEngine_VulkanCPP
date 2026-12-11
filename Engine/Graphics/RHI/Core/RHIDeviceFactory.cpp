@@ -20,6 +20,10 @@
 #include "../Platforms/Vulkan/VulkanDevice.h"
 #endif
 
+#if defined(ENABLE_WEBGPU) && ENABLE_WEBGPU
+#include "../Platforms/Dawn/DawnDevice.h"
+#endif
+
 // D3D12 后端（M0 F0-1/F0-8）：Windows 专属 COM 层只在 _WIN32 + ENABLE_D3D12
 // 编译；其余平台（含 macOS）该分支保持 return nullptr——平台中立核
 // （D3D12Abi/Format/StateMapping/StateTracker/RootSignatureBudget）不经过
@@ -71,9 +75,17 @@ RHIDeviceBase* CreateRHIDevice(const DeviceDesc& desc) {
             // 平台中立核存在于 RHI/Platforms/D3D12/，但无设备实现。
             return nullptr;
 #endif
-        case RHIPlatform::Dawn:
-            // 未实现：RHI/Platforms/Dawn/ 无设备实现
-            return nullptr;
+        case RHIPlatform::Dawn: {
+#if defined(ENABLE_WEBGPU) && ENABLE_WEBGPU
+            auto* dawnDevice = new DawnDevice(desc);
+            if (dawnDevice->Initialize()) {
+                device = dawnDevice;
+            } else {
+                delete dawnDevice;
+            }
+#endif
+            break;
+        }
         case RHIPlatform::Unknown:
         default:
             return nullptr;

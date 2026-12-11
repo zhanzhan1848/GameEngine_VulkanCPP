@@ -54,6 +54,7 @@ public interface INativeEngineBridgeLike
     uint PfxGetEmitterStats(uint emitterId, out uint active, out uint capacity) { active = 0; capacity = 0; return 0u; }
 
     uint AddEntityCamera(uint entityId, uint projectionType, float fieldOfView, float aspectRatio, float nearZ, float farZ, float[] upVector);
+    bool AddEntityAnimation(uint entityId, Components.AnimationPlayerComponent player, string skeletonPath, string clipPath) => false;
 
     // === 物理组件（M2-D） ===
     uint AddEntityCollider(uint entityId, uint shape, float[] halfExtents, float[] offset, bool isTrigger, uint layer);
@@ -182,6 +183,7 @@ public interface INativeEngineBridgeLike
 public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
 {
     private readonly Dictionary<uint, ulong> _pipelineMeshEntities = new();
+    private readonly Dictionary<uint, (ulong Skeleton, ulong Clips)> _animationAssets = new();
     private readonly HashSet<uint> _hierarchyMeshOwners = new();
     /// <summary>How long ImportMesh waits for an async cook to land before
     /// giving up and returning 0. Editor scenes tolerate a few seconds
@@ -201,6 +203,11 @@ public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
             NativeEngineBridge.PipelineUnregisterMeshEntity(meshEntityId);
         _hierarchyMeshOwners.Remove(entityId);
         NativeEngineBridge.RemoveGameEntity(entityId);
+        if (_animationAssets.Remove(entityId, out var animation))
+        {
+            NativeEngineBridge.DestroyAnimationResource(animation.Skeleton, 1);
+            NativeEngineBridge.DestroyAnimationResource(animation.Clips, 0);
+        }
     }
 
     public void SetEntityTransform(uint entityId, float[] position, float[] rotation, float[] scale)
@@ -264,6 +271,30 @@ public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
 
     public uint AddEntityCamera(uint entityId, uint projectionType, float fieldOfView, float aspectRatio, float nearZ, float farZ, float[] upVector) =>
         NativeEngineBridge.AddEntityCamera(entityId, projectionType, fieldOfView, aspectRatio, nearZ, farZ, upVector);
+
+    public bool AddEntityAnimation(uint entityId, Components.AnimationPlayerComponent player, string skeletonPath, string clipPath)
+    {
+        var skeleton = NativeEngineBridge.CreateSkeletonResourceFromFile(skeletonPath);
+        if (skeleton == 0) return false;
+        var clips = NativeEngineBridge.CreateAnimationResourceFromFile(clipPath, out var clipCount);
+        if (clips == 0 || (uint)player.ClipIndex >= clipCount ||
+            NativeEngineBridge.AddEntityAnimationPlayer(entityId, skeleton, clips, (uint)player.ClipIndex,
+                player.Speed, player.StartTime, player.Playing ? 1u : 0u, player.Loop ? 1u : 0u) == 0)
+        {
+            if (clips != 0) NativeEngineBridge.DestroyAnimationResource(clips, 0);
+            NativeEngineBridge.DestroyAnimationResource(skeleton, 1);
+            return false;
+        }
+        if (_animationAssets.Remove(entityId, out var previous))
+        {
+            NativeEngineBridge.DestroyAnimationResource(previous.Skeleton, 1);
+            NativeEngineBridge.DestroyAnimationResource(previous.Clips, 0);
+        }
+        _animationAssets.Add(entityId, (skeleton, clips));
+        if (_pipelineMeshEntities.TryGetValue(entityId, out var mesh))
+            NativeEngineBridge.SetRenderMeshAnimationSource(mesh, entityId);
+        return true;
+    }
 
     // === 物理组件（M2-D） ===
     public uint AddEntityCollider(uint entityId, uint shape, float[] halfExtents, float[] offset, bool isTrigger, uint layer) =>
@@ -358,6 +389,7 @@ public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
             return;
         }
         _pipelineMeshEntities[entityId] = meshEntityId;
+        if (_animationAssets.ContainsKey(entityId)) NativeEngineBridge.SetRenderMeshAnimationSource(meshEntityId, entityId);
         if (_hierarchyMeshOwners.Contains(entityId)) AttachRenderProxy(entityId,meshEntityId);
     }
 
@@ -375,6 +407,7 @@ public sealed class NativeEngineBridgeAdapter : INativeEngineBridgeLike
             textureContentIds.Length == 0 ? null : textureContentIds);
         if (meshEntityId == NativeEngineBridge.InvalidEntityId) return;
         _pipelineMeshEntities[entityId] = meshEntityId;
+        if (_animationAssets.ContainsKey(entityId)) NativeEngineBridge.SetRenderMeshAnimationSource(meshEntityId, entityId);
         if (_hierarchyMeshOwners.Contains(entityId)) AttachRenderProxy(entityId,meshEntityId);
     }
 

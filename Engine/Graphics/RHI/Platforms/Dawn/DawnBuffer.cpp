@@ -97,6 +97,14 @@ bool DawnBuffer::Initialize() {
             break;
     }
 
+    // Compute skinning reads the bind vertex stream and writes the draw stream.
+    if ((bufferDesc_.bindFlags & (u32)BufferUsageFlags::Storage) != 0) {
+        usage |= WGPUBufferUsage_Storage;
+    }
+    if ((bufferDesc_.bindFlags & (u32)ResourceUsage::VertexBuffer) != 0) {
+        usage |= WGPUBufferUsage_Vertex;
+    }
+
     // Honor explicit indirect-arg flag regardless of type — some callers
     // (GPUCullingPipeline indirect_args_buffer) declare type=Structured but
     // also pass ResourceUsage::IndirectArg in bindFlags so the buffer can

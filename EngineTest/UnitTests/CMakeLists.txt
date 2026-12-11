@@ -5130,17 +5130,27 @@ add_executable(UnitTestAnimationRuntime
 target_link_libraries(UnitTestAnimationRuntime PRIVATE Engine)
 add_test(NAME UnitTestAnimationRuntime COMMAND UnitTestAnimationRuntime)
 
-# character-animation S1: Compute Skinning Pass 的 GPU(Metal)/CPU 对账单测。
-# 模式同 TestMetalAnalyticLightVisibility（Metal 真机 compute + MapBuffer 读回），
-# 仅 APPLE 非 iOS 注册。
-if(APPLE AND NOT IOS)
+# One GPU parity fixture, with a separate CTest for every configured backend.
+if((APPLE AND NOT IOS) OR ENABLE_VULKAN OR ENABLE_D3D12 OR (ENABLE_WEBGPU AND TARGET webgpu_dawn))
     add_executable(UnitTestMetalAnimationSkinning Animation/TestMetalAnimationSkinning.cpp)
     target_include_directories(UnitTestMetalAnimationSkinning PRIVATE
         ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
     target_link_libraries(UnitTestMetalAnimationSkinning PRIVATE Engine)
     set_target_properties(UnitTestMetalAnimationSkinning PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
-    add_test(NAME UnitTestMetalAnimationSkinning COMMAND UnitTestMetalAnimationSkinning)
+    if(APPLE AND NOT IOS)
+        add_test(NAME UnitTestMetalAnimationSkinning COMMAND UnitTestMetalAnimationSkinning metal)
+    endif()
+    if(ENABLE_VULKAN)
+        add_test(NAME UnitTestVulkanAnimationSkinning COMMAND UnitTestMetalAnimationSkinning vulkan)
+    endif()
+    if(ENABLE_D3D12)
+        add_test(NAME UnitTestD3D12AnimationSkinning COMMAND UnitTestMetalAnimationSkinning d3d12)
+        primal_stage_d3d12_agility(UnitTestMetalAnimationSkinning)
+    endif()
+    if(ENABLE_WEBGPU AND TARGET webgpu_dawn AND NOT EMSCRIPTEN)
+        add_test(NAME UnitTestDawnAnimationSkinning COMMAND UnitTestMetalAnimationSkinning dawn)
+    endif()
 endif()
 
 # ---- character-animation S2: IK（源未入库时跳过，避免 runtime-ui CI configure 失败）----

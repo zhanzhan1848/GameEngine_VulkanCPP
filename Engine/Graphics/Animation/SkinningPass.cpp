@@ -2,10 +2,12 @@
 
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RHI/Core/RHICommand.h"
+#include "Graphics/Utils/ShaderRegistry.h"
 #include "Animation/AnimationAssets.h"
 #include "Engine/Common/CoreLogStream.h"
 
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <unordered_map>
 
@@ -38,31 +40,49 @@ struct SkinVertex {
 struct SkinningCounts {
     uint vertexCount;
     uint jointCount;
-    uint _pad[2];
+    uint packedVertices;
+    uint _pad;
 };
+
+float3 unpackDirection(uint xy, bool zPositive) {
+    const float2 f = float2(xy & 0xFFFF, xy >> 16) / 32767.5f - 1.0f;
+    return float3(f, (zPositive ? 1.0f : -1.0f) * sqrt(max(0.0f, 1.0f - dot(f, f))));
+}
+
+uint packDirection(float3 v) {
+    const uint2 xy = uint2(clamp(v.xy * 0.5f + 0.5f, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    return xy.x | (xy.y << 16);
+}
 
 kernel void skinVerticesKernel(
     uint                     gid           [[thread_position_in_grid]],
-    device const float*      positions     [[buffer(0)]],
+    device const uint*       positions     [[buffer(0)]],
     device const SkinVertex* skin          [[buffer(1)]],
     device const float*      matrices      [[buffer(2)]],
-    device float*            outPositions  [[buffer(3)]],
+    device uint*             outPositions  [[buffer(3)]],
     device float*            outNormals    [[buffer(4)]],
     constant SkinningCounts& counts        [[buffer(5)]])
 {
     if (gid >= counts.vertexCount) return;
 
     const device SkinVertex& sv = skin[gid];
-    const float x = positions[gid * 3 + 0];
-    const float y = positions[gid * 3 + 1];
-    const float z = positions[gid * 3 + 2];
-    // 法线就地变换：outNormals 先当输入读，再写回自身槽位（同 CPU 语义）
-    const float nx = outNormals[gid * 3 + 0];
-    const float ny = outNormals[gid * 3 + 1];
-    const float nz = outNormals[gid * 3 + 2];
+    const bool packed = counts.packedVertices != 0;
+    const uint offset = gid * (packed ? 8 : 3);
+    const float3 p = float3(as_type<float>(positions[offset]), as_type<float>(positions[offset + 1]),
+                            as_type<float>(positions[offset + 2]));
+    uint sign = 0;
+    float3 n, t = float3(0.0f);
+    if (packed) {
+        sign = positions[offset + 3];
+        n = unpackDirection(positions[offset + 4], (sign & (2u << 24)) != 0);
+        t = unpackDirection(positions[offset + 5], (sign & (4u << 24)) != 0);
+    } else {
+        n = float3(outNormals[offset], outNormals[offset + 1], outNormals[offset + 2]);
+    }
 
-    float accP0 = 0.0f, accP1 = 0.0f, accP2 = 0.0f;
-    float accN0 = 0.0f, accN1 = 0.0f, accN2 = 0.0f;
+    float3 deformedPosition = float3(0.0f);
+    float3 deformedNormal = float3(0.0f);
+    float3 deformedTangent = float3(0.0f);
     for (uint c = 0; c < 4; ++c)
     {
         const float w = sv.weights[c];
@@ -70,29 +90,31 @@ kernel void skinVerticesKernel(
         const ushort j = sv.joints[c];
         if (j >= counts.jointCount) continue;
         device const float* m = matrices + (size_t)j * 16;
-        accP0 += w * (m[0]  * x  + m[4] * y  + m[8]  * z  + m[12]);
-        accP1 += w * (m[1]  * x  + m[5] * y  + m[9]  * z  + m[13]);
-        accP2 += w * (m[2]  * x  + m[6] * y  + m[10] * z  + m[14]);
-        accN0 += w * (m[0]  * nx + m[4] * ny + m[8]  * nz);
-        accN1 += w * (m[1]  * nx + m[5] * ny + m[9]  * nz);
-        accN2 += w * (m[2]  * nx + m[6] * ny + m[10] * nz);
+        const float3x3 linear(float3(m[0], m[1], m[2]),
+                               float3(m[4], m[5], m[6]),
+                               float3(m[8], m[9], m[10]));
+        deformedPosition += w * (linear * p + float3(m[12], m[13], m[14]));
+        deformedNormal += w * (linear * n);
+        if (packed) deformedTangent += w * (linear * t);
     }
 
-    outPositions[gid * 3 + 0] = accP0;
-    outPositions[gid * 3 + 1] = accP1;
-    outPositions[gid * 3 + 2] = accP2;
-
-    const float len = sqrt(accN0 * accN0 + accN1 * accN1 + accN2 * accN2);
-    if (len > 1e-12f)
-    {
-        const float inv = 1.0f / len;
-        accN0 *= inv;
-        accN1 *= inv;
-        accN2 *= inv;
+    const float normalLength = length(deformedNormal);
+    if (normalLength > 1e-12f) deformedNormal /= normalLength;
+    for (uint i = 0; i < 3; ++i) outPositions[offset + i] = as_type<uint>(deformedPosition[i]);
+    if (packed) {
+        const float tangentLength = length(deformedTangent);
+        if (tangentLength > 1e-12f) deformedTangent /= tangentLength;
+        sign = (sign & ~(6u << 24)) |
+            ((deformedNormal.z > 0 ? 2u : 0u) << 24) |
+            ((deformedTangent.z > 0 ? 4u : 0u) << 24);
+        outPositions[offset + 3] = sign;
+        outPositions[offset + 4] = packDirection(deformedNormal);
+        outPositions[offset + 5] = packDirection(deformedTangent);
+        outPositions[offset + 6] = positions[offset + 6];
+        outPositions[offset + 7] = positions[offset + 7];
+    } else {
+        for (uint i = 0; i < 3; ++i) outNormals[offset + i] = deformedNormal[i];
     }
-    outNormals[gid * 3 + 0] = accN0;
-    outNormals[gid * 3 + 1] = accN1;
-    outNormals[gid * 3 + 2] = accN2;
 }
 )METAL";
 
@@ -149,8 +171,18 @@ kernel void skinVerticesKernel(
 
 			SkinPipelineCache cache;
 
-			cache.shader = device->CreateShader(kSkinningMSL, std::strlen(kSkinningMSL),
-				ShaderStage::Compute, kSkinningEntry);
+			if (device->GetPlatform() == RHIPlatform::Metal) {
+				cache.shader = device->CreateShader(kSkinningMSL, std::strlen(kSkinningMSL),
+					ShaderStage::Compute, kSkinningEntry);
+			} else {
+				using utils::ShaderRegistry;
+				const auto path = ShaderRegistry::ResolveShaderPath(
+					ShaderRegistry::GetShaderPath(device->GetPlatform(), "Animation/Skinning.comp"));
+				std::ifstream input{ path, std::ios::binary };
+				const std::string bytes{ std::istreambuf_iterator<char>{input}, {} };
+				if (!bytes.empty())
+					cache.shader = device->CreateShader(bytes.data(), bytes.size(), ShaderStage::Compute, kSkinningEntry);
+			}
 			if (cache.shader == handles::INVALID_SHADER)
 			{
 				PRIMAL_LOG_STREAM(Error, "Engine") << "[SkinningPass] CreateShader(skinVerticesKernel) failed" << std::endl;
@@ -160,7 +192,7 @@ kernel void skinVerticesKernel(
 			}
 
 			// 布局：0-2 SSRV（positions/skin/matrices）、3-4 UAV（输出）、5 计数 UBO
-			const DescriptorSetLayoutBinding bindings[6] = {
+			DescriptorSetLayoutBinding bindings[6] = {
 				{ 0, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr },
 				{ 1, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr },
 				{ 2, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr },
@@ -168,6 +200,7 @@ kernel void skinVerticesKernel(
 				{ 4, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr },
 				{ 5, DescriptorType::UniformBuffer,  1, ShaderStage::Compute, nullptr },
 			};
+			for (u32 i = 0; i < 3; ++i) bindings[i].readonly = true;
 			const DescriptorSetLayoutDesc layoutDesc{ 6, bindings };
 			cache.setLayout = device->CreateDescriptorSetLayout(layoutDesc);
 			if (cache.setLayout == handles::INVALID_DESCRIPTOR_SET_LAYOUT)
@@ -253,10 +286,11 @@ kernel void skinVerticesKernel(
 		{
 			u32 vertexCount;
 			u32 jointCount;
-			u32 pad[2];
+			u32 packedVertices;
+			u32 pad;
 		};
 		static_assert(sizeof(CountsGPU) == 16);
-		const CountsGPU counts{ inputs.vertex_count, inputs.joint_count, { 0u, 0u } };
+		const CountsGPU counts{ inputs.vertex_count, inputs.joint_count, inputs.packed_vertices ? 1u : 0u, 0u };
 		if (!device->UpdateBufferData(cache->countsCB, &counts, sizeof(counts), 0))
 		{
 			PRIMAL_LOG_STREAM(Error, "Engine") << "[SkinningPass] UpdateBufferData(counts) failed" << std::endl;
@@ -273,12 +307,13 @@ kernel void skinVerticesKernel(
 			return false;
 		}
 
+		const auto vertexBytes = min_buffer_range((u64)inputs.vertex_count * (inputs.packed_vertices ? 32 : 12));
 		const DescriptorBufferInfo bufferInfos[6] = {
-			{ inputs.positions,     0, min_buffer_range((u64)inputs.vertex_count * 3 * sizeof(f32)) },
+			{ inputs.positions,     0, vertexBytes },
 			{ inputs.skin,          0, min_buffer_range((u64)inputs.vertex_count * sizeof(primal::animation::skin_vertex)) },
 			{ inputs.matrices,      0, min_buffer_range((u64)inputs.joint_count * 16 * sizeof(f32)) },
-			{ inputs.out_positions, 0, min_buffer_range((u64)inputs.vertex_count * 3 * sizeof(f32)) },
-			{ inputs.out_normals,   0, min_buffer_range((u64)inputs.vertex_count * 3 * sizeof(f32)) },
+			{ inputs.out_positions, 0, vertexBytes },
+			{ inputs.out_normals,   0, inputs.packed_vertices ? 16 : vertexBytes },
 			{ cache->countsCB,      0, 16 },
 		};
 		WriteDescriptorSet writes[6];
@@ -291,7 +326,7 @@ kernel void skinVerticesKernel(
 		device->UpdateDescriptorSets(6, writes);
 
 		// 同步提交（S1 语义；命令缓冲获取方式同 Metal compute 测试模板）
-		const CommandBufferHandle cmd{ device->CreateCommandBuffer(CommandQueueType::Compute) };
+		const CommandBufferHandle cmd{ device->CreateCommandBuffer(CommandQueueType::Graphics) };
 		if (cmd == handles::INVALID_COMMAND_BUFFER)
 		{
 			PRIMAL_LOG_STREAM(Error, "Engine") << "[SkinningPass] CreateCommandBuffer failed" << std::endl;
@@ -304,13 +339,23 @@ kernel void skinVerticesKernel(
 		if (ok) ok = c->Reset() && c->Begin();
 		if (ok)
 		{
+			ResourceBarrier outputs[2]{};
+			outputs[0].resource = inputs.out_positions;
+			outputs[1].resource = inputs.out_normals;
+			for (auto& output : outputs) output.afterState = ResourceState::UnorderedAccess;
+			c->InsertBarrier(outputs, 2);
 			c->BindComputePipeline(cache->pipeline);
 			c->BindDescriptorSets(PipelineBindPoint::Compute, cache->pipelineLayout, 0, 1, &set, 0, nullptr);
 			const u32 groupsX{ (inputs.vertex_count + skinning_thread_group_size - 1) / skinning_thread_group_size };
 			c->Dispatch(groupsX, 1, 1);
-			// 蒙皮写入对后续 compute 消费者可见（rhi-barrier-semantics §1）
-			c->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
-				AccessFlag::ShaderWrite, AccessFlag::ShaderRead);
+			c->MemoryBarrier(PipelineStage::ComputeShader,
+				PipelineStage::VertexInput | PipelineStage::VertexShader | PipelineStage::Transfer,
+				AccessFlag::ShaderWrite, AccessFlag::VertexAttributeRead | AccessFlag::ShaderRead | AccessFlag::TransferRead);
+			for (auto& output : outputs) {
+				output.beforeState = ResourceState::UnorderedAccess;
+				output.afterState = ResourceState::General;
+			}
+			c->InsertBarrier(outputs, 2);
 			ok = c->End() && c->Submit(0) && c->WaitForCompletion();
 		}
 

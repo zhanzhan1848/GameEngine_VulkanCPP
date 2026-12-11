@@ -1152,7 +1152,7 @@ void ForwardSceneRenderer::CreateShaders() {
     streaming_ps_ = load("StreamingGBuffer", "streamingFragmentMain", ShaderStage::Pixel);
 
     // Companion VS for material-graph generated fragments. Pairs with any
-    // emitter-produced pixel shader (strict six-member VertexOut contract).
+    // emitter-produced pixel shader with the matching VertexOut contract.
     // Metal-only for now: MaterialGraphVertex.metal is the runtime-compile
     // source; no Vulkan .vert/.spv variant exists, and loading it there would
     // just log a failure every run (graph materials are an editor/Metal path).
@@ -2839,7 +2839,8 @@ void ForwardSceneRenderer::RenderDynamicInstances(RHICommandBuffer* cmd,
             const auto platform = device_->GetPlatform();
             const auto firstInstance = platform == RHIPlatform::Vulkan || platform == RHIPlatform::D3D12
                 ? range.offset : 0;
-            mesh_infos_[meshIdx].mesh->Draw(cmd, range.count, firstInstance, platform == RHIPlatform::Metal ? 20 : 0);
+            mesh_infos_[meshIdx].mesh->Draw(cmd, range.count, firstInstance,
+                platform == RHIPlatform::Metal ? 20 : 0, frame_index % 3);
         }
     }
 
@@ -2868,7 +2869,7 @@ void ForwardSceneRenderer::RenderDynamicInstances(RHICommandBuffer* cmd,
             for (auto& [meshIdx, range] : meshMap) {
                 u64 inst_offset = range.offset * sizeof(graphics::ForwardInstanceData);
                 cmd->BindVertexBuffers(3, 1, &instances.buffer, &inst_offset);
-                mesh_infos_[meshIdx].mesh->Draw(cmd, range.count, 0, 20);
+                mesh_infos_[meshIdx].mesh->Draw(cmd, range.count, 0, 20, frame_index % 3);
             }
         }
     }
@@ -3338,6 +3339,9 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
     }
 
     u32 idx = frame_index % 3;
+    for (const auto& mesh : mesh_infos_) {
+        if (mesh.mesh) mesh.mesh->UpdateSkinning(device_, idx);
+    }
 
     // TEMP DIAG (2026-11-27 iOS): one-shot shadow map dump. Set
     // PRIMAL_IOS_SHADOW_DUMP=1 in the launch env; at the 32nd Render call

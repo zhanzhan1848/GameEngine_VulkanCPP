@@ -11,6 +11,9 @@
 #include "RHI/Core/RHICommand.h"
 #include "RHI/Core/RHIMeshAsset.h"
 #include "Content/ContentToEngine.h"
+#include "Animation/AnimationRuntime.h"
+#include "Components/AnimationPlayer.h"
+#include "Graphics/Animation/SkinningPass.h"
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -225,6 +228,13 @@ bool RenderMesh::Create(rhi::RHIDeviceBase* device,
 
 void RenderMesh::Destroy(rhi::RHIDeviceBase* device) {
     if (device) {
+        for (auto* slot : {&skinWeights_, &skinMatrices_, &skinScratch_,
+                           &skinnedVertices_[0], &skinnedVertices_[1], &skinnedVertices_[2]}) {
+            if (*slot != rhi::handles::INVALID_RESOURCE) device->DestroyBuffer(*slot);
+            *slot = rhi::handles::INVALID_RESOURCE;
+        }
+        skinSkeleton_ = id::invalid_id;
+        for (auto& ready : skinnedReady_) ready = false;
         if (vertexBuffer_ != rhi::handles::INVALID_RESOURCE) {
             device->DestroyBuffer(vertexBuffer_);
             vertexBuffer_ = rhi::handles::INVALID_RESOURCE;
@@ -235,6 +245,7 @@ void RenderMesh::Destroy(rhi::RHIDeviceBase* device) {
         }
     }
     Unregister();
+    animationSource_ = id::invalid_id;
 }
 
 void RenderMesh::SetEntityId(primal::id::id_type id) {
@@ -244,7 +255,70 @@ void RenderMesh::SetEntityId(primal::id::id_type id) {
     Register();
 }
 
-void RenderMesh::Draw(rhi::RHICommandBuffer* cmdBuffer, u32 instanceCount, u32 startInstance, u32 bindingSlot) {
+void RenderMesh::UpdateSkinning(rhi::RHIDeviceBase* device, u32 frameSlot) {
+    skinnedReady_[frameSlot] = false;
+    const auto source = animationSource_ == id::invalid_id ? entityId_ : animationSource_;
+    if (vertexStride_ != 32 || !animation_player::exists(game_entity::entity_id{ source })) return;
+    using namespace rhi;
+    animation_player::component player{ animation_player::animation_player_component_id{ source } };
+    u64 skeletonId{};
+    player.read_references(&skeletonId, nullptr, nullptr);
+    const auto* skeleton = primal::animation::get_skeleton(static_cast<id::id_type>(skeletonId));
+    if (!skeleton || !primal::animation::skin_matches_mesh(*skeleton, vertexCount_)) return;
+
+    f32 time{};
+    player.read_state(&time, nullptr, nullptr, nullptr);
+    auto jointCount = animation_player::sequence_pose_count(player)
+        ? animation_player::evaluate_sequence_pose(player, 0)
+        : animation_player::evaluate_with_ik(player, time);
+    const f32* matrices{};
+    if (jointCount) {
+        animation_player::cached_matrices(player, &matrices);
+    } else {
+        skinPose_.resize(skeleton->joints.size() * 16);
+        jointCount = animation_player::evaluate(player, time, skinPose_.data(), static_cast<u32>(skinPose_.size()));
+        if (!jointCount) return;
+        matrices = skinPose_.data();
+    }
+    const auto matrixBytes = u64(jointCount) * 16 * sizeof(f32);
+
+    const auto makeBuffer = [&](u64 bytes, u32 extraFlags, const char* name) {
+        BufferDesc desc{};
+        desc.size = bytes;
+        desc.type = BufferType::Raw;
+        desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
+        desc.bindFlags = static_cast<u32>(BufferUsageFlags::Storage) | extraFlags;
+        desc.name = name;
+        return device->CreateBuffer(desc);
+    };
+    if (skinSkeleton_ != skeletonId) {
+        skinSkeleton_ = id::invalid_id;
+        for (auto* slot : {&skinWeights_, &skinMatrices_}) {
+            if (*slot != handles::INVALID_RESOURCE) device->DestroyBuffer(*slot);
+            *slot = handles::INVALID_RESOURCE;
+        }
+        const auto bytes = u64(skeleton->skin.size()) * sizeof(primal::animation::skin_vertex);
+        skinWeights_ = makeBuffer(bytes, 0, "SkinningWeights");
+        skinMatrices_ = makeBuffer(matrixBytes, 0, "SkinningMatrices");
+        if (skinWeights_ == handles::INVALID_RESOURCE || skinMatrices_ == handles::INVALID_RESOURCE ||
+            !device->UpdateBufferData(skinWeights_, skeleton->skin.data(), bytes)) return;
+        skinSkeleton_ = static_cast<id::id_type>(skeletonId);
+    }
+    if (!device->UpdateBufferData(skinMatrices_, matrices, matrixBytes)) return;
+
+    const u32 uav = static_cast<u32>(ResourceUsage::UnorderedAccess);
+    auto& output = skinnedVertices_[frameSlot];
+    if (output == handles::INVALID_RESOURCE) {
+        const auto bytes = u64(vertexCount_) * vertexStride_;
+        output = makeBuffer(bytes, uav | static_cast<u32>(ResourceUsage::VertexBuffer), "SkinnedVertices");
+    }
+    if (skinScratch_ == handles::INVALID_RESOURCE) skinScratch_ = makeBuffer(16, uav, "SkinningScratch");
+    skinnedReady_[frameSlot] = animation::dispatch_skinning(device,
+        {vertexBuffer_, skinWeights_, skinMatrices_, output, skinScratch_, vertexCount_, jointCount, true});
+}
+
+void RenderMesh::Draw(rhi::RHICommandBuffer* cmdBuffer, u32 instanceCount, u32 startInstance, u32 bindingSlot,
+                      u32 skinningSlot) {
     if (!cmdBuffer || !IsValid()) {
         if (!IsValid()) {
             PRIMAL_LOG_STREAM(Error, "Engine") << "RenderMesh::Draw Error: Mesh is invalid! VBuffer: " << vertexBuffer_ << ", Count: " << vertexCount_ << std::endl;
@@ -253,7 +327,9 @@ void RenderMesh::Draw(rhi::RHICommandBuffer* cmdBuffer, u32 instanceCount, u32 s
     }
 
     // 绑定顶点缓冲区
-    rhi::ResourceHandle buffers[] = { vertexBuffer_ };
+    rhi::ResourceHandle buffers[] = {
+        skinningSlot != u32_invalid_id && skinnedReady_[skinningSlot] ? skinnedVertices_[skinningSlot] : vertexBuffer_
+    };
     u64 offsets[] = { 0 };
     cmdBuffer->BindVertexBuffers(bindingSlot, 1, buffers, offsets);
 
@@ -274,13 +350,10 @@ void RenderMesh::Draw(rhi::RHICommandBuffer* cmdBuffer, u32 instanceCount, u32 s
 }
 
 rhi::ResourceHandle RenderMesh::CreateBuffer(rhi::RHIDeviceBase* device, const void* data, u64 size, rhi::BufferType type) {
-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-    // Player uploads geometry between renders, outside the frame staging ring.
-    // Shared storage on iOS lets each published revision own its uploaded bytes.
-    constexpr auto memory = rhi::GPUMemoryUsage::Dynamic;
-#else
-    constexpr auto memory = rhi::GPUMemoryUsage::Static;
-#endif
+    // On Metal, asset registration can run between frames. Shared buffers keep
+    // these uploads independent of the per-frame staging ring.
+    const auto memory = device->GetPlatform() == rhi::RHIPlatform::Metal
+        ? rhi::GPUMemoryUsage::Dynamic : rhi::GPUMemoryUsage::Static;
     rhi::BufferDesc desc{
         .size = size,
         .type = type,
@@ -290,7 +363,7 @@ rhi::ResourceHandle RenderMesh::CreateBuffer(rhi::RHIDeviceBase* device, const v
 
     // 设置绑定标志
     desc.bindFlags = (type == rhi::BufferType::Vertex)
-        ? static_cast<u32>(rhi::ResourceUsage::VertexBuffer)
+        ? static_cast<u32>(rhi::ResourceUsage::VertexBuffer) | static_cast<u32>(rhi::BufferUsageFlags::Storage)
         : static_cast<u32>(rhi::ResourceUsage::IndexBuffer);
 
     // 添加复制目标标志，以便上传数据

@@ -149,4 +149,7 @@ EDITOR_INTERFACE std::uint32_t SetEntityAnimationEvents(std::uint64_t entity_id,
 EDITOR_INTERFACE std::uint32_t ReadEntityAnimationTriggeredEvents(std::uint64_t entity_id,
 	float* out_times, std::uint32_t max_events, char* out_names_buf, std::uint32_t names_buf_cap);
 
+// Link an editor render proxy to the AnimationPlayer on its source entity.
+EDITOR_INTERFACE std::uint32_t SetRenderMeshAnimationSource(std::uint64_t mesh_entity, std::uint64_t source_entity);
+
 } // extern "C"

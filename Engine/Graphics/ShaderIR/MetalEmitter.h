@@ -28,8 +28,6 @@ public:
         u16 max_tex_slot = 0;
         bool has_output[8] = {};
         u16 output_src[8] = {};
-        bool wrote_albedo = false;
-        bool wrote_orm_component = false;
 
         for (auto& inst : instructions) {
             if (inst.opcode == ShaderIROpcode::NOP) continue;
@@ -75,6 +73,7 @@ public:
         ss << "    float2 uv;\n";
         ss << "    float4 shadowPos0;\n";
         ss << "    float4 shadowPos1;\n";
+        if (!preview_mode) ss << "    float4 worldTangent;\n";
         ss << "};\n\n";
 
         if (preview_mode) {
@@ -144,48 +143,26 @@ public:
                 ss << "    return float4(1.0f, 1.0f, 1.0f, 1.0f);\n";
             }
         } else {
-            for (u32 pin = 0; pin < 8; pin++) {
-                if (!has_output[pin]) continue;
-                std::string reg_ref = RegRef(output_src[pin], tex_param_names);
-                switch (pin) {
-                    case 0: // BaseColor
-                        ss << "    out.albedo = " << reg_ref << ";\n";
-                        wrote_albedo = true;
-                        break;
-                    case 1: // Roughness
-                        ss << "    out.orm.y = " << reg_ref << ";\n";
-                        wrote_orm_component = true;
-                        break;
-                    case 2: // Metallic
-                        ss << "    out.orm.z = " << reg_ref << ";\n";
-                        wrote_orm_component = true;
-                        break;
-                    case 3: // AlphaCutoff - future use
-                        break;
-                    case 4: case 5: case 6: // Texture pins - handled by SAMPLE
-                        break;
-                    case 7: // Technique - future use
-                        break;
-                }
+            const auto ref = [&](u8 pin) { return RegRef(output_src[pin], tex_param_names); };
+            ss << "    out.albedo = " << (has_output[0] ? ref(0) : "float4(1.0f, 1.0f, 1.0f, 1.0f)") << ";\n";
+            if (has_output[4]) ss << "    out.albedo *= " << ref(4) << ".sample(defaultSampler, in.uv);\n";
+
+            if (has_output[5]) {
+                ss << "    float3 N = normalize(in.worldNormal);\n";
+                ss << "    float3 T = normalize(in.worldTangent.xyz - N * dot(N, in.worldTangent.xyz));\n";
+                ss << "    float3 B = cross(N, T) * in.worldTangent.w;\n";
+                ss << "    float3 tangentNormal = " << ref(5) << ".sample(defaultSampler, in.uv).rgb * 2.0f - 1.0f;\n";
+                ss << "    out.normal = float4(normalize(float3x3(T, B, N) * tangentNormal) * 0.5f + 0.5f, 1.0f);\n";
+            } else {
+                ss << "    out.normal = float4(normalize(in.worldNormal) * 0.5f + 0.5f, 1.0f);\n";
             }
 
-            // Default values for unwritten outputs
-            if (!wrote_albedo) {
-                ss << "    out.albedo = float4(1.0f, 1.0f, 1.0f, 1.0f);\n";
-            }
-            // The deferred lighting pass reconstructs N·L from this RT;
-            // leaving it unwritten made graph materials render black.
-            ss << "    out.normal = float4(normalize(in.worldNormal) * 0.5f + 0.5f, 1.0f);\n";
-            if (!wrote_orm_component && !has_output[0]) {
-                // Only set default ORM if nothing was written at all
+            if (has_output[6])
+                ss << "    out.orm = float4(" << ref(6) << ".sample(defaultSampler, in.uv).rgb, 1.0f);\n";
+            else
                 ss << "    out.orm = float4(1.0f, 0.5f, 0.0f, 1.0f);\n";
-            } else if (!wrote_orm_component) {
-                ss << "    out.orm = float4(1.0f, 0.5f, 0.0f, 1.0f);\n";
-            } else {
-                // Fill in unset ORM components
-                if (!has_output[1]) ss << "    out.orm.x = 1.0f;\n"; // AO default
-                if (!has_output[2]) ss << "    out.orm.a = 1.0f;\n"; // Alpha
-            }
+            if (has_output[1]) ss << "    out.orm.y " << (has_output[6] ? "*= " : "= ") << ref(1) << ";\n";
+            if (has_output[2]) ss << "    out.orm.z " << (has_output[6] ? "*= " : "= ") << ref(2) << ";\n";
             ss << "    out.velocity = float2(0.0f);\n";
 
             ss << "    return out;\n";

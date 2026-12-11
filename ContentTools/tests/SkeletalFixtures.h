@@ -142,7 +142,7 @@ namespace skeletal_fixtures
 		{
 			if (v.weights[j] == 0.0) continue;
 			double p[3]{ v.p[0], v.p[1], v.p[2] };
-			const rmat skinning{ mul(inverse_bind(j), pose_global(j, t)) };
+			const rmat skinning{ mul(pose_global(j, t), inverse_bind(j)) };
 			apply(skinning, p);
 			acc[0] += v.weights[j] * p[0];
 			acc[1] += v.weights[j] * p[1];
@@ -193,7 +193,7 @@ namespace skeletal_fixtures
 	}
 
 	// 生成规范模型的 .glb 字节。variant 参数供错误注入测试改写 JSON。
-	inline std::vector<uint8_t> build_reference_glb()
+	inline std::vector<uint8_t> build_reference_glb(bool with_armature = false)
 	{
 		// ---- BIN chunk 内容 ----
 		std::vector<uint8_t> bin;
@@ -260,7 +260,7 @@ namespace skeletal_fixtures
 			"{"
 			"\"asset\": {\"version\": \"2.0\"},"
 			"\"scene\": 0,"
-			"\"scenes\": [{\"nodes\": [0, 1, 2]}],"
+			"\"scenes\": [{\"nodes\": [0, 2]}],"
 			"\"nodes\": ["
 			"{\"name\": \"joint_root\", \"children\": [1]},"
 			"{\"name\": \"joint_tip\", \"translation\": [1.0, 0.0, 0.0]},"
@@ -301,6 +301,19 @@ namespace skeletal_fixtures
 			"{\"bufferView\": 8, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC4\"}"
 			"]"
 			"}" };
+
+		if (with_armature)
+		{
+			json.replace(json.find("[0, 2]"), sizeof("[0, 2]") - 1, "[3]");
+			const std::string mesh_node{ "{\"name\": \"bar\", \"mesh\": 0, \"skin\": 0}" };
+			json.replace(json.find(mesh_node), mesh_node.size(),
+				"{\"name\": \"bar\", \"mesh\": 0, \"skin\": 0, \"translation\": [12, 0, 0]},"
+				"{\"name\": \"armature\", \"children\": [0, 2], \"scale\": [0.01, 0.01, 0.01]}");
+			// Activate an animation channel on the unweighted armature as well.
+			const std::string channel_end{ "]}],\"buffers\"" };
+			json.replace(json.find(channel_end), channel_end.size(),
+				",{\"sampler\": 0, \"target\": {\"node\": 3, \"path\": \"rotation\"}}]}],\"buffers\"");
+		}
 
 		std::vector<uint8_t> out;
 		append_u32(out, 0x46546C67);            // 'glTF'
@@ -344,7 +357,8 @@ namespace skeletal_fixtures
 			pos += 2;
 			return v;
 		}
-	};
+		};
+
 
 	// 解析 PRIMALSKEL1 → 关节数组 {name_offset,parent,t,q,s,ibm}
 	struct parsed_joint

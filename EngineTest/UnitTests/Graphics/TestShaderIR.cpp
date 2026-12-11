@@ -1135,16 +1135,22 @@ void test_compile_arithmetic() {
 }
 
 void test_compile_texture_sample() {
-    TEST("Compile: TextureHandle + Sample");
+    TEST("Compile: sampled color and direct PBR texture pins");
     ShaderIRFunction func;
     ShaderIRBuilder builder(func);
     auto uv = builder.LoadUV();
     auto tex = builder.TextureHandle(0);
     auto sampled = builder.Sample(tex, uv);
     builder.StoreOutput(sampled, 0);
+    builder.StoreOutput(tex, 4);
+    builder.StoreOutput(builder.TextureHandle(1), 5);
+    builder.StoreOutput(builder.TextureHandle(2), 6);
 
     MetalEmitter emitter;
     auto result = emitter.Emit(func);
+    assert(result.source.find("out.albedo *= tex0.sample") != std::string::npos);
+    assert(result.source.find("tex1.sample(defaultSampler, in.uv).rgb * 2.0f") != std::string::npos);
+    assert(result.source.find("out.orm = float4(tex2.sample") != std::string::npos);
 
     std::string err;
     bool compiled = metal_compile_verify(result.source, err);

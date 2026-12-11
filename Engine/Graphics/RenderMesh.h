@@ -17,6 +17,7 @@
 #include "RHI/Core/RHIGeometry.h"
 #include <unordered_map>
 #include <mutex>
+#include <vector>
 
 namespace primal::graphics {
 
@@ -85,7 +86,12 @@ public:
      * @param startInstance 起始实例（默认0）
      * @param bindingSlot 顶点缓冲区绑定槽位（默认0）
      */
-    void Draw(rhi::RHICommandBuffer* cmdBuffer, u32 instanceCount = 1, u32 startInstance = 0, u32 bindingSlot = 0);
+    void Draw(rhi::RHICommandBuffer* cmdBuffer, u32 instanceCount = 1, u32 startInstance = 0, u32 bindingSlot = 0,
+              u32 skinningSlot = u32_invalid_id);
+
+    // Computes the current animation pose into the vertex buffer for this frame slot.
+    void UpdateSkinning(rhi::RHIDeviceBase* device, u32 frameSlot);
+    void SetAnimationSource(id::id_type id) { animationSource_ = id; }
 
     /**
      * @brief 设置实体ID并更新注册表
@@ -169,6 +175,15 @@ private:
     u32 vertexStride_;                 ///< 顶点步长
     rhi::DataIndexType indexType_;          ///< 索引类型
     rhi::AABB localAABB_;                   ///< 局部坐标系下的包围盒
+    id::id_type skinSkeleton_{ id::invalid_id };
+    id::id_type animationSource_{ id::invalid_id };
+    rhi::ResourceHandle skinWeights_{ rhi::handles::INVALID_RESOURCE };
+    rhi::ResourceHandle skinMatrices_{ rhi::handles::INVALID_RESOURCE };
+    rhi::ResourceHandle skinScratch_{ rhi::handles::INVALID_RESOURCE };
+    rhi::ResourceHandle skinnedVertices_[3]{
+        rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE };
+    bool skinnedReady_[3]{};
+    std::vector<f32> skinPose_;
 
     // 静态注册表
     static std::unordered_map<primal::id::id_type, RenderMesh*> registry_;

@@ -1,5 +1,16 @@
 # Sponza asset inventory and fetch tool
 
+The default viewport robot has a separate content-addressed inventory in
+`robot.json`. Its two source GLBs were read back from the R2 development URL
+and verified by SHA-256 on 2026-12-11. The body contains the walk clip. The
+idle, airborne, and landing clips can be regenerated from the same body GLB.
+
+```sh
+python3 scripts/fetch_assets.py --manifest asset-manifests/robot.json fetch sponza-play-p0 --source https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev
+python3 scripts/robot_play_poses.py EngineTest/assets/robots/robot_v1_zoned.glb EngineTest/assets/robots/robot_v1_play.glb
+python3 scripts/robot_asset_verify.py --glb EngineTest/assets/robots/robot_v1_play.glb --min-clips 4 --require-textures
+```
+
 `sponza.json` records 80 original objects uploaded to the R2 bucket `gameengine-vulkancpp` and verified by full SHA-256 readback on 2026-11-20. The content-addressed keys and hashes pin the distributed bytes; they do not imply permission to redistribute publicly. Verify source and license before any public release. The PNG set conservatively includes the existing Sponza texture directory; actual material/normal/ORM paths depend on the model and runtime options, so this is not a claim that every file is consumed.
 
 - `dawn-web`: the model, textures and HDR for browser modes 0–10.

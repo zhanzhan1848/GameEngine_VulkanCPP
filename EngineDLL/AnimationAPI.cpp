@@ -10,6 +10,7 @@
 #include "EngineAPI/GameEntity.h"
 #include "EngineAPI/GameEntity_impl.h"
 #include "Components/AnimationPlayer.h"
+#include "Graphics/RenderMesh.h"
 
 #include <algorithm>
 #include <cmath>
@@ -661,6 +662,15 @@ EDITOR_INTERFACE std::uint32_t ReadEntityAnimationTriggeredEvents(std::uint64_t 
 		out_names_buf[copy_len] = '\0';
 	}
 	return total;
+}
+
+EDITOR_INTERFACE std::uint32_t SetRenderMeshAnimationSource(std::uint64_t mesh_entity, std::uint64_t source_entity)
+{
+	using namespace primal;
+	auto* mesh = graphics::RenderMesh::GetByEntityId(static_cast<id::id_type>(mesh_entity));
+	if (!mesh) return 0;
+	mesh->SetAnimationSource(static_cast<id::id_type>(source_entity));
+	return 1;
 }
 
 } // extern "C"

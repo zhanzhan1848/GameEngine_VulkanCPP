@@ -1291,6 +1291,10 @@ namespace primal::tools
 				const pfx::json::value* gm{ array_elem(*json.root, "meshes", mesh_idx->as_u32()) };
 				if (gm)
 				{
+					// Skinned positions stay in bind space. Joint transforms supply the pose.
+					const auto* skin{ obj_at(*node, "skin") };
+					const m4x4 mesh_transform{ import_skin && skin && skin->is_number()
+						? m4x4::identity() : world };
 					std::string mesh_name{ "mesh_" + std::to_string(node_index) };
 					if (const pfx::json::value* name{ obj_at(*gm, "name") };
 						name && name->is_string() && !name->as_string().empty())
@@ -1303,7 +1307,7 @@ namespace primal::tools
 						const pfx::json::value* prim{ array_elem(*gm, "primitives", p) };
 						if (!prim) continue;
 						mesh m{};
-						if (build_primitive_mesh(*prim, world, mesh_name, p, prim_total, m))
+						if (build_primitive_mesh(*prim, mesh_transform, mesh_name, p, prim_total, m))
 						{
 							out.emplace_back(std::move(m));
 							prog->callback(prog->value(), prog->max_value() + 1);

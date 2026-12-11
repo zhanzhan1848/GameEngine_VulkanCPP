@@ -330,10 +330,10 @@ namespace primal::animation
 		}
 		if (out_skinning)
 		{
-			// 蒙皮矩阵 = inverseBind · 全局
+			// 先用 inverse bind 进入关节绑定空间，再施加当前全局姿态。
 			for (u32 j{ 0 }; j < count; ++j)
 			{
-				mat_mul(skeleton.joints[j].inverse_bind, &globals[(size_t)j * 16],
+				mat_mul(&globals[(size_t)j * 16], skeleton.joints[j].inverse_bind,
 					&out_skinning[(size_t)j * 16]);
 			}
 		}
@@ -410,7 +410,7 @@ namespace primal::animation
 		compute_globals_from_locals_impl(skeleton, locals, globals.data());
 		for (u32 j{ 0 }; j < count; ++j)
 		{
-			mat_mul(skeleton.joints[j].inverse_bind, &globals[(size_t)j * 16],
+			mat_mul(&globals[(size_t)j * 16], skeleton.joints[j].inverse_bind,
 				&out_skinning[(size_t)j * 16]);
 		}
 	}

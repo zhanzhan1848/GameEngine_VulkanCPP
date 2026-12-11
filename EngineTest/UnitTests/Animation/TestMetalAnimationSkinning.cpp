@@ -1,5 +1,4 @@
-// TestMetalAnimationSkinning：character-animation S1 Compute Skinning Pass 的
-// GPU(Metal)/CPU 对账单测（验收用例 S1 GPU 蒙皮门禁）。
+// Compute Skinning Pass GPU/CPU parity on the backend selected by CTest.
 //
 //   * CPU 参考 = Engine/Animation/AnimationRuntime.cpp::skin_vertices_cpu
 //     （直接调用；骨架 2 关节 root identity / tip T(1,0,0)）。
@@ -17,6 +16,7 @@
 #include "Graphics/RHI/Core/RHIDeviceFactory.h"
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RHI/Core/RHICommand.h"
+#include "Graphics/RHI/Core/RHIResource.h"
 #include "Graphics/Animation/SkinningPass.h"
 #include "Animation/AnimationAssets.h"
 #include "Animation/AnimationRuntime.h"
@@ -46,6 +46,7 @@ namespace
 	constexpr f32 kPi{ 3.14159265358979323846f };
 	constexpr u32 kVertexCount{ 12 };
 	constexpr u32 kJointCount{ 2 };
+	RHIPlatform test_platform{ RHIPlatform::Metal };
 
 	// ---- 夹具（权重模式同 TestAnimationRuntime：src=v%6 行两遍）----
 	// 源 0-1 → root:1；2-3 → root:0.5/tip:0.5；4-5 → tip:1。
@@ -144,39 +145,40 @@ namespace
 	}
 
 	// ---- Metal GPU 守卫（同 TestMetalAnalyticLightVisibility 模式）----
-	struct MetalGPU
+	struct SkinningGPU
 	{
-		MetalGPU(const MetalGPU&) = delete;
-		MetalGPU& operator=(const MetalGPU&) = delete;
+		SkinningGPU(const SkinningGPU&) = delete;
+		SkinningGPU& operator=(const SkinningGPU&) = delete;
 		RHIDeviceBase* base = nullptr;
 		std::vector<ResourceHandle> buffers;
 
-		MetalGPU()
+		SkinningGPU()
 		{
 			DeviceDesc d{};
-			d.platform = RHIPlatform::Metal;
+			d.platform = test_platform;
 			d.enableValidation = true;
 			d.enableDebug = true;
 			base = CreateRHIDevice(d);
-			check(base != nullptr, "Metal device init");
+			check(base != nullptr, "skinning test device init");
 		}
-		~MetalGPU()
+		~SkinningGPU()
 		{
 			if (!base) return;
 			primal::graphics::animation::shutdown_skinning_pass(base);
 			for (auto b : buffers) base->DestroyBuffer(b);
-			base->Shutdown();
+			DestroyRHIDevice(base);
 		}
 
-		ResourceHandle buffer(size_t bytes, BufferType type, GPUMemoryUsage usage, const void* data = nullptr)
+		ResourceHandle buffer(size_t bytes, GPUMemoryUsage usage, const void* data = nullptr, bool writable = false)
 		{
 			BufferDesc b{};
 			b.size = std::max<size_t>(bytes, 16u);
-			b.type = type;
+			b.type = usage == GPUMemoryUsage::Readback ? BufferType::Unknown : BufferType::Raw;
 			b.memoryUsage = usage;
 			b.usage = usage;
-			b.bindFlags = static_cast<u32>(type == BufferType::Constant ? BufferUsageFlags::Uniform : BufferUsageFlags::Storage);
-			b.name = "MetalAnimationSkinningTest";
+			if (usage != GPUMemoryUsage::Readback) b.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
+			if (writable) b.bindFlags |= static_cast<u32>(ResourceUsage::UnorderedAccess);
+			b.name = "AnimationSkinningTest";
 			auto h = base->CreateBuffer(b);
 			check(h != handles::INVALID_RESOURCE, "CreateBuffer");
 			buffers.push_back(h);
@@ -187,8 +189,8 @@ namespace
 		std::vector<f32> readback(ResourceHandle src, size_t floatCount)
 		{
 			const size_t bytes{ floatCount * sizeof(f32) };
-			auto rb = buffer(bytes, BufferType::Raw, GPUMemoryUsage::Readback);
-			auto cmd = base->CreateCommandBuffer(CommandQueueType::Compute);
+			auto rb = buffer(bytes, GPUMemoryUsage::Readback);
+			auto cmd = base->CreateCommandBuffer(CommandQueueType::Graphics);
 			auto* c = GetCommandBuffer(cmd);
 			check(c != nullptr, "Get command buffer");
 			check(c->Reset() && c->Begin(), "Begin readback command buffer");
@@ -277,14 +279,14 @@ namespace
 		std::vector<f32> cpuPos, cpuNor;
 		run_cpu(skel, matrices, positions, normals, cpuPos, cpuNor);
 
-		MetalGPU gpu;
-		const auto posBuf = gpu.buffer(positions.size() * sizeof(f32), BufferType::Structured, GPUMemoryUsage::Static, positions.data());
-		const auto skinBuf = gpu.buffer(skin.size() * sizeof(animation::skin_vertex), BufferType::Structured, GPUMemoryUsage::Static, skin.data());
-		const auto matBuf = gpu.buffer(matrices.size() * sizeof(f32), BufferType::Structured, GPUMemoryUsage::Static, matrices.data());
+		SkinningGPU gpu;
+		const auto posBuf = gpu.buffer(positions.size() * sizeof(f32), GPUMemoryUsage::Static, positions.data());
+		const auto skinBuf = gpu.buffer(skin.size() * sizeof(animation::skin_vertex), GPUMemoryUsage::Static, skin.data());
+		const auto matBuf = gpu.buffer(matrices.size() * sizeof(f32), GPUMemoryUsage::Static, matrices.data());
 		// 输出缓冲灌毒值：未写入的槽位会在对账中显式爆掉
 		const std::vector<f32> poison(kVertexCount * 3, 1e30f);
-		const auto outPos = gpu.buffer(poison.size() * sizeof(f32), BufferType::Structured, GPUMemoryUsage::Dynamic, poison.data());
-		const auto outNor = gpu.buffer(normals.size() * sizeof(f32), BufferType::Structured, GPUMemoryUsage::Dynamic, normals.data());
+		const auto outPos = gpu.buffer(poison.size() * sizeof(f32), GPUMemoryUsage::Dynamic, poison.data(), true);
+		const auto outNor = gpu.buffer(normals.size() * sizeof(f32), GPUMemoryUsage::Dynamic, normals.data(), true);
 
 		primal::graphics::animation::SkinningDispatchInputs inputs{};
 		inputs.positions = posBuf;
@@ -318,13 +320,70 @@ namespace
 		return TestResult::Passed;
 	}
 
+	TestResult runPackedVertexParity()
+	{
+		struct Vertex {
+			f32 position[3];
+			u32 signs, normal, tangent;
+			f32 uv[2];
+		};
+		static_assert(sizeof(Vertex) == 32);
+		const auto skel = build_skeleton(build_skin(false));
+		const auto positions = build_positions();
+		std::vector<Vertex> vertices(kVertexCount);
+		std::vector<f32> normals(kVertexCount * 3);
+		const f32 xy{ 32768.f / 32767.5f - 1.f };
+		for (u32 i = 0; i < kVertexCount; ++i) {
+			const auto* p = positions.data() + i * 3;
+			vertices[i] = {{p[0], p[1], p[2]}, 0x03112233u, 0x80008000u, 0x8000FFFFu, {0.125f, 0.75f}};
+			normals[3 * i] = normals[3 * i + 1] = xy;
+			normals[3 * i + 2] = std::sqrt(1.f - 2.f * xy * xy);
+		}
+		std::vector<f32> matrices(kJointCount * 16);
+		mat_ry(112.f, .25f, -.5f, .75f, matrices.data());
+		mat_ry(-24.f, 1.1f, .3f, -.4f, matrices.data() + 16);
+		std::vector<f32> cpuPositions, cpuNormals;
+		run_cpu(skel, matrices, positions, normals, cpuPositions, cpuNormals);
+
+		SkinningGPU gpu;
+		const auto input = gpu.buffer(vertices.size() * sizeof(Vertex), GPUMemoryUsage::Static, vertices.data());
+		const auto weights = gpu.buffer(skel.skin.size() * sizeof(animation::skin_vertex), GPUMemoryUsage::Static, skel.skin.data());
+		const auto pose = gpu.buffer(matrices.size() * sizeof(f32), GPUMemoryUsage::Static, matrices.data());
+		const auto output = gpu.buffer(vertices.size() * sizeof(Vertex), GPUMemoryUsage::Dynamic, nullptr, true);
+		const auto scratch = gpu.buffer(16, GPUMemoryUsage::Dynamic, nullptr, true);
+		check(primal::graphics::animation::dispatch_skinning(gpu.base,
+			{input, weights, pose, output, scratch, kVertexCount, kJointCount, true}), "dispatch packed vertices");
+		const auto packed = gpu.readback(output, kVertexCount * 8);
+		for (u32 i = 0; i < kVertexCount; ++i) {
+			Vertex deformed{};
+			std::memcpy(&deformed, packed.data() + i * 8, sizeof(Vertex));
+			for (u32 axis = 0; axis < 3; ++axis)
+				check(std::fabs(deformed.position[axis] - cpuPositions[i * 3 + axis]) <= 1e-6f, "packed position");
+			const f32 nx = f32(deformed.normal & 0xFFFFu) / 32767.5f - 1.f;
+			const f32 ny = f32(deformed.normal >> 16) / 32767.5f - 1.f;
+			check(std::fabs(nx - cpuNormals[i * 3]) < 4e-5f && std::fabs(ny - cpuNormals[i * 3 + 1]) < 4e-5f,
+				"packed normal direction");
+			check(((deformed.signs & (2u << 24)) != 0) == (cpuNormals[i * 3 + 2] > 0), "packed normal sign");
+			check((deformed.signs & ~(6u << 24)) == (vertices[i].signs & ~(6u << 24)), "color and handedness preserved");
+			check(deformed.uv[0] == vertices[i].uv[0] && deformed.uv[1] == vertices[i].uv[1], "UV preserved");
+		}
+		return TestResult::Passed;
+	}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-	auto suite = std::make_shared<TestSuite>("MetalAnimationSkinning");
+	const std::string backend = argc == 2 ? argv[1] : "metal";
+	if (backend == "metal") test_platform = RHIPlatform::Metal;
+	else if (backend == "vulkan") test_platform = RHIPlatform::Vulkan;
+	else if (backend == "d3d12") test_platform = RHIPlatform::D3D12;
+	else if (backend == "dawn") test_platform = RHIPlatform::Dawn;
+	else return 2;
+	auto suite = std::make_shared<TestSuite>(backend + " animation skinning");
 	suite->AddTestCase(TestCase("cpu_identity_anchor", runIdentityAnchor));
 	suite->AddTestCase(TestCase("gpu_cpu_skinning_parity", runGpuCpuParity));
+	suite->AddTestCase(TestCase("packed_vertex_skinning_parity", runPackedVertexParity));
 	TestRunner::RegisterTestSuite(suite);
 	const auto results = TestRunner::RunAllSuites();
 	return results.totalTests > 0 && results.passedTests == results.totalTests ? 0 : 1;

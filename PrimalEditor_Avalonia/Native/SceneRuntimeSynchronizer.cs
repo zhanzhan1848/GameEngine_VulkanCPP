@@ -329,6 +329,7 @@ public sealed class SceneRuntimeSynchronizer
         foreach (var entity in _live)
         {
             if (_entities.GetEntityId(entity.EntityGuid) is not { } runtimeId) continue;
+            SyncAnimation(entity, runtimeId);
 
             foreach (var light in entity.Components.OfType<LightComponent>())
             {
@@ -1046,6 +1047,7 @@ public sealed class SceneRuntimeSynchronizer
         if (_entities.GetEntityId(entity.EntityGuid) is { } runtimeId)
         {
             RefreshEntityMaterials(entity);
+            SyncAnimation(entity, runtimeId);
 
             foreach (var light in entity.Components.OfType<LightComponent>())
             {
@@ -1092,6 +1094,23 @@ public sealed class SceneRuntimeSynchronizer
         // 新实体注册后全量重推（幂等；BindEditorHelperMesh 同样会产生管线
         // mesh，故在方法尾而非 RefreshEntityMaterials 一处收口）。
         PushEntityIdentities();
+    }
+
+    private void SyncAnimation(GameEntity entity, uint runtimeId)
+    {
+        if (entity.GetComponent<AnimationPlayerComponent>() is not { IsEnabled: true } player) return;
+        var skeletonPath = ResolvePath(player.SkeletonPath);
+        var clipPath = ResolvePath(player.ClipPath);
+        if (skeletonPath == null || clipPath == null ||
+            !_bridge.AddEntityAnimation(runtimeId, player, skeletonPath, clipPath))
+            Logger.Warning($"SceneRuntimeSynchronizer: animation unavailable on '{entity.Name}' ({player.SkeletonPath}, {player.ClipPath})");
+
+        static string? ResolvePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            if (Path.IsPathFullyQualified(path)) return path;
+            return AssetRegistry.ProjectRoot is { } root ? Path.GetFullPath(path, root) : null;
+        }
     }
 
     /// <summary>

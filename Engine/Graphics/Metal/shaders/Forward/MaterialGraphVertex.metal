@@ -2,7 +2,7 @@
 using namespace metal;
 
 // Companion vertex shader for material-graph generated fragments
-// (ShaderIR MetalEmitter world mode). The emitter hardcodes a six-member
+// (ShaderIR MetalEmitter world mode). The emitter declares the matching
 // VertexOut; Metal pairs [[stage_in]] structs strictly by field order, so the
 // declaration below must stay field-for-field identical to MetalEmitter.h's.
 // Geometry/uniform plumbing mirrors GBuffer.metal's vertexMain: same AoS
@@ -20,6 +20,7 @@ struct MGVertexOut {
     float2 uv;
     float4 shadowPos0;
     float4 shadowPos1;
+    float4 worldTangent;
 };
 
 struct MGSceneData {
@@ -93,15 +94,18 @@ vertex MGVertexOut vertexMainMaterialGraph(
         : pushConsts.model;
 
     float3 rawPos = vertices[vertexId].position;
-    float normalZSign = (((vertices[vertexId].element).ColorTSign >> 25u) & 1u) != 0u ? 1.0f : -1.0f;
-    float3 rawNormal = mgUnpackNormal(vertices[vertexId].element.Normal, normalZSign);
-    float2 rawUV = vertices[vertexId].element.UV;
+    MGVertexElement element = vertices[vertexId].element;
+    uint signs = element.ColorTSign >> 24u;
+    float3 rawNormal = mgUnpackNormal(element.Normal, (signs & 2u) != 0u ? 1.0f : -1.0f);
+    float3 rawTangent = mgUnpackNormal(element.Tangent, (signs & 4u) != 0u ? 1.0f : -1.0f);
+    float2 rawUV = element.UV;
 
     float4 worldPos = model * float4(rawPos, 1.0);
     out.worldPos = worldPos.xyz;
 
     float3x3 normalMatrix = float3x3(model[0].xyz, model[1].xyz, model[2].xyz);
     out.worldNormal = normalize(normalMatrix * rawNormal);
+    out.worldTangent = float4(normalize(normalMatrix * rawTangent), (signs & 1u) != 0u ? -1.0f : 1.0f);
 
     // Same flip as GBuffer.metal so graph sampling matches fixed-path UVs.
     out.uv = float2(rawUV.x, 1.0 - rawUV.y);

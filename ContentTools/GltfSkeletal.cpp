@@ -595,6 +595,19 @@ namespace primal::tools
 		std::vector<std::vector<u32>> skin_joint_map(skin_total);	// skin 局部关节序 → 骨架关节序
 		{
 			std::vector<u32> pending_parent_nodes;
+			const auto add_joint = [&](u32 node_idx)
+			{
+				const auto& node{ *p.array_elem(*p.json.root, "nodes", node_idx) };
+				import_joint joint{};
+				joint.name = p.get_string(node, "name");
+				if (joint.name.empty()) joint.name = "joint_" + std::to_string(node_idx);
+				p.node_trs(node, joint.bind_translation, joint.bind_rotation, joint.bind_scale);
+				const u32 index{ (u32)skeleton.joints.size() };
+				node_to_joint.emplace(node_idx, index);
+				skeleton.joints.emplace_back(std::move(joint));
+				pending_parent_nodes.emplace_back(node_idx);
+				return index;
+			};
 			for (u32 si{ 0 }; si < skin_total; ++si)
 			{
 				skin_joint_map[si].reserve(skin_joint_nodes[si].size());
@@ -609,34 +622,20 @@ namespace primal::tools
 						return;
 					}
 					auto it{ node_to_joint.find(node_idx) };
-					u32 joint_idx;
-					if (it == node_to_joint.end())
-					{
-						const pfx::json::value* node{ p.array_elem(*p.json.root, "nodes", node_idx) };
-						import_joint joint{};
-						joint.name = p.get_string(*node, "name");
-						if (joint.name.empty()) joint.name = "joint_" + std::to_string(node_idx);
-						p.node_trs(*node, joint.bind_translation, joint.bind_rotation, joint.bind_scale);
-						joint_idx = (u32)skeleton.joints.size();
-						node_to_joint.emplace(node_idx, joint_idx);
-						skeleton.joints.emplace_back(std::move(joint));
-						pending_parent_nodes.emplace_back(node_idx);
-					}
-					else
-					{
-						joint_idx = it->second;
-					}
+					const u32 joint_idx{ it == node_to_joint.end() ? add_joint(node_idx) : it->second };
 					skin_joint_map[si].emplace_back(joint_idx);
 				}
 			}
 
-			// 父关节解析：父节点也在关节集合内才是 parent，否则为根
-			for (u32 node_idx : pending_parent_nodes)
+			// Append unweighted ancestors after the skin joints, keeping all weight
+			// indices stable. These nodes participate in FK and can have animation.
+			for (u32 joint_idx{ 0 }; joint_idx < pending_parent_nodes.size(); ++joint_idx)
 			{
-				const s32 parent_node{ parent_of_node[node_idx] };
-				auto it{ parent_node >= 0 ? node_to_joint.find((u32)parent_node) : node_to_joint.end() };
-				const u32 joint_idx{ node_to_joint[node_idx] };
-				skeleton.joints[joint_idx].parent = (it != node_to_joint.end()) ? it->second : u32_invalid_id;
+				const s32 parent_node{ parent_of_node[pending_parent_nodes[joint_idx]] };
+				if (parent_node < 0) continue;
+				const auto it{ node_to_joint.find((u32)parent_node) };
+				const u32 parent_joint{ it == node_to_joint.end() ? add_joint((u32)parent_node) : it->second };
+				skeleton.joints[joint_idx].parent = parent_joint;
 			}
 			// 环检测（A02 边界：非法循环父链）
 			for (u32 j{ 0 }; j < skeleton.joints.size(); ++j)
@@ -672,7 +671,7 @@ namespace primal::tools
 				return;
 			}
 			accessor_reader ibm_a;
-			if (!p.build_accessor(ibm_acc, 16, false, ibm_a) || ibm_a.count < skeleton.joints.size())
+		if (!p.build_accessor(ibm_acc, 16, false, ibm_a) || ibm_a.count < skin_joint_nodes[0].size())
 			{
 				skeletal_import_result_set_error(*out, skeletal_error_code::inverse_bind_invalid, file,
 					"inverseBindMatrices accessor invalid or short");

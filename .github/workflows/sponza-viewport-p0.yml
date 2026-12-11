@@ -1,0 +1,124 @@
+name: Sponza viewport P0
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/sponza-viewport-p0.yml'
+      - 'asset-manifests/robot.json'
+      - 'CMakeLists.txt'
+      - 'ContentTools/**'
+      - 'Engine/Animation/**'
+      - 'Engine/Graphics/Animation/**'
+      - 'Engine/Graphics/RenderMesh.*'
+      - 'Engine/Graphics/RHI/Core/RHIDeviceFactory.cpp'
+      - 'Engine/Graphics/RHI/Platforms/Dawn/DawnBuffer.cpp'
+      - 'Engine/Graphics/RenderPipeline/Modules/ForwardSceneRenderer.*'
+      - 'Engine/Graphics/RenderPipeline/StandardRenderPipeline.cpp'
+      - 'Engine/Graphics/ShaderIR/**'
+      - 'Engine/Graphics/Metal/shaders/Forward/MaterialGraphVertex.metal'
+      - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/Animation/**'
+      - 'Engine/Graphics/Dawn/shaders/Animation/**'
+      - 'Engine/Components/AnimationPlayer.*'
+      - 'EngineDLL/AnimationAPI.*'
+      - 'PrimalEditor_Avalonia/Native/**'
+      - 'PrimalEditor_Avalonia.Tests/Native/SceneRuntimeSynchronizerTests.cs'
+      - 'EngineTest/UnitTests/Animation/**'
+      - 'Testing/CharacterAnimation/**'
+      - 'scripts/fetch_assets.py'
+      - 'scripts/robot_asset_verify.py'
+      - 'scripts/robot_play_poses.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Animation editing and CLI contracts
+        run: |
+          dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter 'FullyQualifiedName~Animation|FullyQualifiedName~Cli|FullyQualifiedName~SceneRuntimeSynchronizerTests'
+          python3 Testing/CharacterAnimation/e2e_cli_roundtrip.py --self-check
+      - name: Native dependencies
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
+          bash scripts/ci_meshopt_fallback.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev mesa-vulkan-drivers vulkan-validationlayers
+      - name: Skinning, layers, and playback state
+        run: |
+          cmake -S . -B build-sponza-p0 -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=ON
+          cmake --build build-sponza-p0 --target UnitTestAnimationRuntime UnitTestIK UnitTestAnimLayer UnitTestAnimGltf UnitTestAnimKinematics UnitTestAnimWorldResume UnitTestMetalAnimationSkinning --parallel 4
+          ctest --test-dir build-sponza-p0 -R '^(UnitTestAnimationRuntime|UnitTestIK|UnitTestAnimLayer|UnitTestAnimGltf|UnitTestAnimKinematics|UnitTestAnimWorldResume|UnitTestVulkanAnimationSkinning)$' --output-on-failure --no-tests=error
+
+  windows-robot:
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Set up the Player shader compiler
+        shell: powershell
+        run: ./scripts/win-ci/setup_naga.ps1
+      - name: Fetch hash-pinned robot sources
+        shell: powershell
+        run: |
+          $assets = Join-Path $env:RUNNER_TEMP "sponza-p0-$env:GITHUB_RUN_ID"
+          python scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$assets" fetch sponza-play-p0 --source https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PRIMAL_ROBOT_TEST_ROOT=$assets" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build importer, engine, and test fixtures
+        shell: powershell
+        run: |
+          git submodule update --init --recursive --depth 1 third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder third_party/pmp-library
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdk = @()
+          if ($env:PRIMAL_CI_SDK_MODULES) { $sdk += "-DCMAKE_MODULE_PATH=$($env:PRIMAL_CI_SDK_MODULES -replace '\\','/')" }
+          cmake -S . -B build-sponza-p0 -G "Visual Studio 17 2022" -A x64 -DENABLE_VULKAN=ON -DENABLE_D3D12=ON -DBUILD_CONTENT_TOOLS=ON "-DPRIMAL_NAGA=$env:PRIMAL_CI_NAGA" @sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-sponza-p0 --target PrimalPlayer UnitTestMetalAnimationSkinning TestGltfSkeletalImporter TestGltfImporter --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-sponza-p0 -C Release -R '^(TestGltf(Skeletal)?Importer|UnitTest(Vulkan|D3D12)AnimationSkinning)$' --output-on-failure --no-tests=error
+      - name: Cook from a separate directory and compare source poses
+        shell: powershell
+        run: |
+          $repo = $env:GITHUB_WORKSPACE
+          $bin = Join-Path $repo build-sponza-p0/bin/Release
+          $player = Join-Path $repo Windows/Release/PrimalPlayer.exe
+          $env:PRIMAL_SHADER_ROOT = $repo
+          Set-Location "$env:PRIMAL_ROBOT_TEST_ROOT"
+          foreach ($robot in @('robot_v1_zoned', 'meshy_run')) {
+            $glb = "EngineTest/assets/robots/$robot.glb"
+            python "$repo/scripts/robot_asset_verify.py" --glb "$glb" --contenttools "$bin/ContentTools.dll" --workdir Cooked --require-textures
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python "$repo/Testing/CharacterAnimation/verify_robot_pose.py" "$glb" --skeleton "Cooked/$robot.skel" --anims "Cooked/$robot.anims" --engine "$repo/Windows/Release/EngineDLL.dll"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python "$repo/Testing/CharacterAnimation/verify_robot_pose.py" EngineTest/assets/robots/meshy_run.glb --skeleton Cooked/robot_v1_zoned.skel --anims Cooked/meshy_run.anims --engine "$repo/Windows/Release/EngineDLL.dll"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $play = 'EngineTest/assets/robots/robot_v1_play.glb'
+          python "$repo/scripts/robot_play_poses.py" EngineTest/assets/robots/robot_v1_zoned.glb "$play"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python "$repo/scripts/robot_asset_verify.py" --glb "$play" --contenttools "$bin/ContentTools.dll" --workdir Cooked --require-textures --min-clips 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($clip in 0..3) {
+            python "$repo/Testing/CharacterAnimation/verify_robot_pose.py" "$play" --clip $clip --body-mesh Cooked/robot_v1_play.mesh --skeleton Cooked/robot_v1_play.skel --anims Cooked/robot_v1_play.anims --engine "$repo/Windows/Release/EngineDLL.dll"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          foreach ($backend in @('vulkan', 'd3d12')) {
+            python "$repo/Testing/CharacterAnimation/e2e_visible_skinning.py" --player "$player" --backend "$backend" --robot Cooked/robot_v1_play --run-anims Cooked/meshy_run.anims
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

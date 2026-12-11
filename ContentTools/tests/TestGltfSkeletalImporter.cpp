@@ -119,7 +119,7 @@ int main()
 	using namespace primal::tools;
 	using namespace skeletal_fixtures;
 
-	const fs::path root{ "/tmp/primal_test_gltf_skeletal" };
+	const fs::path root{ fs::temp_directory_path() / "primal_test_gltf_skeletal" };
 	fs::remove_all(root);
 	fs::create_directories(root);
 
@@ -297,6 +297,64 @@ int main()
 			skeletal_import_result_clear(again);
 		}
 
+		skeletal_import_result_clear(result);
+	}
+
+	// A scaled armature contributes to the joints. The mesh node's local
+	// translation and inherited scale must stay out of the bind vertices.
+	{
+		const fs::path glb{ root / "bar_armature.glb" };
+		const auto bytes{ build_reference_glb(true) };
+		write_file(glb, bytes.data(), bytes.size());
+
+		skeletal_import_result result{};
+		if (run_import(glb, result))
+		{
+			std::vector<parsed_joint> joints;
+			std::vector<std::string> names;
+			size_t vertex_count{};
+			CHECK(parse_skeleton_blob(result.skeleton_blob, result.skeleton_blob_size,
+				joints, names, vertex_count), "scaled-armature skeleton parses");
+			CHECK(names == std::vector<std::string>({"joint_root", "joint_tip", "armature"}),
+				"unweighted armature follows the source skin joints");
+			if (joints.size() == 3)
+			{
+				CHECK(joints[0].parent == 2 && joints[1].parent == 0
+					&& joints[2].parent == u32_invalid_id, "FK includes the armature");
+				CHECK(joints[2].s[0] == 0.01f && joints[2].s[1] == 0.01f
+					&& joints[2].s[2] == 0.01f, "armature retains its scale");
+			}
+
+			std::vector<parsed_anim_clip> clips;
+			CHECK(parse_animations_blob(result.animations_blob, result.animations_blob_size, clips),
+				"scaled-armature animation parses");
+			CHECK(clips.size() == 1 && clips[0].tracks.size() == 3
+				&& clips[0].tracks[2].joint == 2, "armature channel is retained");
+
+			scene_data blob{};
+			blob.buffer = result.mesh_blob;
+			blob.buffer_size = result.mesh_blob_size;
+			bool found{ false };
+			primal::utl::vector<ErrorReport> errors;
+			pipeline::WalkSceneBlob(blob, [&](u32, const pipeline::PackedMeshView& m)
+			{
+				if (m.lod_id != 0) return;
+				found = true;
+				CHECK(m.num_vertices == kIndexCount, "bind vertices keep their order and count");
+				const auto* pos{ reinterpret_cast<const f32*>(m.position_buffer) };
+				for (u32 i{ 0 }; i < m.num_vertices && i < kIndexCount; ++i)
+				{
+					const auto& source{ reference_vertices()[reference_indices()[i]] };
+					for (u32 axis{ 0 }; axis < 3; ++axis)
+						CHECK(pos[3 * i + axis] == (f32)source.p[axis], "bind position equals source");
+				}
+			}, errors);
+			CHECK(found, "scaled-armature base LOD found");
+		}
+		else
+		{
+			CHECK(false, result.error.message);
+		}
 		skeletal_import_result_clear(result);
 	}
 
