@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
+import {existsSync} from 'node:fs';
 import {mkdtemp, mkdir, readFile, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
@@ -32,7 +33,11 @@ import {
     validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
 
-const parsedArgs = parseVerifyBrowserArgs(process.argv.slice(2));
+const rawArgv = process.argv.slice(2);
+const preflightOnly = rawArgv.includes('--preflight') || process.env.PRIMAL_WEBGPU_PREFLIGHT === '1';
+const requireHardware = process.env.PRIMAL_WEBGPU_REQUIRE_HARDWARE === '1' || preflightOnly;
+const positionalArgv = rawArgv.filter(arg => arg !== '--preflight');
+const parsedArgs = parseVerifyBrowserArgs(positionalArgv);
 const deployDir = resolve(parsedArgs.deployDir);
 const outDir = resolve(parsedArgs.outDir);
 const tiers = parsedArgs.tiers;
@@ -40,9 +45,11 @@ const modes = parsedArgs.modes;
 const resolution = parsedArgs.resolution;
 const sppOverride = parsedArgs.sppOverride;
 const diagnosticConfig = parsedArgs.diagnosticConfig;
-const strictAdapter = process.env.PRIMAL_WEBGPU_STRICT === '1';
+const strictAdapter = process.env.PRIMAL_WEBGPU_STRICT === '1' || requireHardware;
 
-await mkdir(outDir, {recursive: true});
+if (!preflightOnly) {
+    await mkdir(outDir, {recursive: true});
+}
 if (diagnosticConfig) {
     console.log(`[verify_webgpu_browser] diagnostic config (not P0 spec): ${JSON.stringify(diagnosticConfig)}`);
 }
@@ -60,6 +67,36 @@ const executable = resolveChromeExecutable();
 const activeChromeProcesses = new Set();
 const activeSockets = new Set();
 const TIMED_OUT_SENTINEL = Symbol('TIMED_OUT');
+
+if (!executable || !existsSync(executable)) {
+    const msg = `Chrome executable not found (resolved: '${executable || 'none'}', CHROME_BIN='${process.env.CHROME_BIN || ''}', platform='${process.platform}'). Install Chrome or set CHROME_BIN; refusing to silently fall back.`;
+    console.error(`[verify_webgpu_browser] PREFLIGHT FAILED: ${msg}`);
+    if (!preflightOnly) {
+        const summary = {
+            ...buildFailureSummary({
+                platform: process.platform,
+                userAgent: '',
+                adapterInfo: null,
+                reason: msg,
+                failedRun: 'preflight',
+                consoleLogs: [],
+                pageErrors: [msg],
+                validationErrors: [],
+                runs: {},
+            }),
+            assetIssues: server.getAssetIssues(),
+        };
+        await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
+    }
+    await shutdownVerifierResources({
+        server,
+        sockets: activeSockets,
+        chromeProcesses: activeChromeProcesses,
+        exitCode: 1,
+        hardTimeoutMs: computeWebGPUBrowserBudget().shutdownTimeoutMs,
+    });
+    process.exit(1);
+}
 
 async function withIsolatedChromeSession(sessionTag, fn) {
     const profile = await mkdtemp(join(tmpdir(), `primal-webgpu-chrome-${sessionTag}-`));
@@ -237,7 +274,7 @@ try {
         const ua = await evaluate('navigator.userAgent');
         await command('Page.navigate', {url: `${baseUrl}/__probe.html`});
         await until(() => evaluate('document.readyState === "complete"'), 'probe page load', initialTimeouts.probeTimeoutMs);
-        const probe = await evaluate(buildAdapterProbeExpression(initialTimeouts.probeTimeoutMs));
+        const probe = await evaluate(buildAdapterProbeExpression(initialTimeouts.probeTimeoutMs, {allowFallback: !requireHardware}));
         return {ua, probe, consoleLines, validationErrors, pageExceptions};
     });
 
@@ -251,7 +288,7 @@ try {
     if (!probe || !probe.available || !probe.adapter) {
         const reason = probe?.reason || 'navigator.gpu.requestAdapter() returned null';
         if (strictAdapter) {
-            assert.ok(false, `Chrome WebGPU adapter unavailable on 127.0.0.1: ${reason}`);
+            throw new Error(`Chrome WebGPU adapter unavailable on 127.0.0.1: ${reason}`);
         }
         const summary = {
             ...buildUnavailableSummary({
@@ -270,6 +307,25 @@ try {
     } else {
         const adapterInfo = probe.adapter;
         const adapterClass = classifyWebGPUAdapter(adapterInfo);
+        if (requireHardware && adapterClass.adapterKind !== 'hardware') {
+            throw new Error(
+                `Hardware WebGPU adapter required, got ${adapterClass.adapterKind} adapter '${adapterClass.adapterName}' ` +
+                `(isFallbackAdapter=${Boolean(adapterInfo.isFallbackAdapter)}). Refusing to silently fall back to software.`
+            );
+        }
+        if (preflightOnly) {
+            const preflightReport = {
+                ok: true,
+                executable,
+                platform: process.platform,
+                userAgent: ua,
+                adapterKind: adapterClass.adapterKind,
+                adapterName: adapterClass.adapterName,
+                qualificationStatus: adapterClass.qualificationStatus,
+                browserAdapter: adapterInfo,
+            };
+            console.log(JSON.stringify(preflightReport, null, 2));
+        } else {
         const timeouts = getModeTimeouts({adapterClass});
         const {runs: modeRuns, allowSoftwareCompatBoundary} = planAdapterModeRuns({
             adapterClass,
@@ -303,7 +359,7 @@ try {
                         // Verify adapter availability inside this fresh isolated Chrome process.
                         await command('Page.navigate', {url: `${baseUrl}/__probe.html`});
                         await until(() => evaluate('document.readyState === "complete"'), `probe page (${runKey})`, timeouts.probeTimeoutMs);
-                        const modeProbe = await evaluate(buildAdapterProbeExpression(timeouts.probeTimeoutMs));
+                        const modeProbe = await evaluate(buildAdapterProbeExpression(timeouts.probeTimeoutMs, {allowFallback: !requireHardware}));
                         if (!modeProbe || !modeProbe.available || !modeProbe.adapter) {
                             const reason = modeProbe?.reason || 'navigator.gpu.requestAdapter() returned null';
                             record = classifyModeRunOutcome({
@@ -463,6 +519,7 @@ try {
             console.log(JSON.stringify(summary, null, 2));
             process.exitCode = 1;
         }
+        }
     }
 } catch (fatalErr) {
     const reason = fatalErr && fatalErr.message ? String(fatalErr.message) : String(fatalErr);
@@ -481,7 +538,9 @@ try {
         }),
         assetIssues: server.getAssetIssues(),
     };
-    await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
+    if (!preflightOnly) {
+        await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
+    }
     console.log(JSON.stringify(summary, null, 2));
     process.exitCode = 1;
 } finally {

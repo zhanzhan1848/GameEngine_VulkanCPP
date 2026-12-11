@@ -372,10 +372,12 @@ export function validateSessionAndReport(runSpec, {sessionState, report, validat
     };
 }
 
-export function buildAdapterProbeExpression(timeoutMs = 15000) {
+export function buildAdapterProbeExpression(timeoutMs = 15000, {allowFallback = true} = {}) {
     const ms = Math.max(1000, Number(timeoutMs) || 15000);
+    const fallbackFlag = allowFallback ? 'true' : 'false';
     return `(async () => {
         const timeoutMs = ${ms};
+        const allowFallback = ${fallbackFlag};
         const withTimeout = (promise, label) => Promise.race([
             promise,
             new Promise((_, reject) => setTimeout(() => reject(new Error(label + ' timed out after ' + timeoutMs + 'ms')), timeoutMs)),
@@ -386,7 +388,7 @@ export function buildAdapterProbeExpression(timeoutMs = 15000) {
         try {
             let usedFallback = false;
             let a = await withTimeout(navigator.gpu.requestAdapter(), 'navigator.gpu.requestAdapter()');
-            if (!a) {
+            if (!a && allowFallback) {
                 a = await withTimeout(
                     navigator.gpu.requestAdapter({ forceFallbackAdapter: true }),
                     'navigator.gpu.requestAdapter({forceFallbackAdapter: true})'
@@ -394,7 +396,13 @@ export function buildAdapterProbeExpression(timeoutMs = 15000) {
                 usedFallback = Boolean(a);
             }
             if (!a) {
-                return { available: false, reason: 'navigator.gpu.requestAdapter() returned null', adapter: null };
+                return {
+                    available: false,
+                    reason: allowFallback
+                        ? 'navigator.gpu.requestAdapter() returned null'
+                        : 'navigator.gpu.requestAdapter() returned null (hardware adapter required; software fallback disabled)',
+                    adapter: null,
+                };
             }
             const info = a.info ? {
                 vendor: a.info.vendor,

@@ -104,12 +104,7 @@ def aggregate_reports(
             ):
                 actual_adapter_kind = "software"
 
-            if expected_adapter_kind != "any" and actual_adapter_kind != expected_adapter_kind:
-                row_status = "adapter_mismatch"
-                row_reasons.append(
-                    f"expected adapter_kind='{expected_adapter_kind}', got '{actual_adapter_kind}'"
-                )
-            elif rec_status == "failed":
+            if rec_status == "failed":
                 row_status = "failed"
                 fail_reasons = [
                     str(m.get("reason"))
@@ -122,7 +117,17 @@ def aggregate_reports(
             elif rec_status == "unavailable":
                 if expected_adapter_kind == "hardware":
                     row_status = "failed"
-                    row_reasons.append("hardware job reported unavailable")
+                    unavail_reasons = [
+                        str(m.get("reason"))
+                        for m in rec.get("metrics", [])
+                        if isinstance(m, dict) and m.get("reason")
+                    ]
+                    reason_detail = (
+                        "; ".join(dict.fromkeys(unavail_reasons))
+                        if unavail_reasons
+                        else "hardware job reported unavailable"
+                    )
+                    row_reasons.append(f"hardware job reported unavailable: {reason_detail}")
                 else:
                     row_status = "unavailable"
                     row_qualification = "unsupported" if rec_fallback == "capability_unsupported" else "unavailable"
@@ -136,16 +141,27 @@ def aggregate_reports(
                         if unavail_reasons
                         else "adapter unavailable in CI environment"
                     )
-            elif expected_adapter_kind == "any" and rec_status == "passed":
+            elif expected_adapter_kind != "any" and actual_adapter_kind != expected_adapter_kind:
+                row_status = "adapter_mismatch"
                 if actual_adapter_kind == "software":
                     row_qualification = "software_only"
                     row_aa_status = "not_applicable_software"
-                    if rec_fallback.startswith("software_only_sync_boundary"):
-                        software_sync_boundary_compat = True
-                elif rec_fallback.startswith("capability_unsupported"):
-                    row_qualification = "unsupported"
-                elif actual_adapter_kind == "hardware":
+                row_reasons.append(
+                    f"expected adapter_kind='{expected_adapter_kind}', got '{actual_adapter_kind}'"
+                )
+            elif rec_status == "passed":
+                if expected_adapter_kind == "hardware" and actual_adapter_kind == "hardware":
                     row_qualification = "qualified"
+                elif expected_adapter_kind == "any":
+                    if actual_adapter_kind == "software":
+                        row_qualification = "software_only"
+                        row_aa_status = "not_applicable_software"
+                        if rec_fallback.startswith("software_only_sync_boundary"):
+                            software_sync_boundary_compat = True
+                    elif rec_fallback.startswith("capability_unsupported"):
+                        row_qualification = "unsupported"
+                    elif actual_adapter_kind == "hardware":
+                        row_qualification = "qualified"
 
             for m in rec.get("metrics", []):
                 if (

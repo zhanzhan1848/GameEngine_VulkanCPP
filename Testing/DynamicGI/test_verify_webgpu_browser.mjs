@@ -1174,3 +1174,23 @@ test('verify_webgpu_browser.mjs uses shutdownVerifierResources and total budget 
     assert.match(src, /activeChromeProcesses/);
     assert.match(src, /activeSockets/);
 });
+
+test('Windows Chrome args never force SwiftShader and hardware probe disables fallback', async () => {
+    const winArgs = buildChromeArgs({platform: 'win32', profile: 'C:\\Temp\\p'});
+    assert.ok(!winArgs.some(a => /swiftshader|disable-gpu|software/i.test(a)));
+
+    const strictExpr = buildAdapterProbeExpression(15000, {allowFallback: false});
+    assert.match(strictExpr, /allowFallback = false/);
+
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const wfText = await readFile(join(repoRoot, '.github', 'workflows', 'render-p0-baseline.yml'), 'utf8');
+    const webgpuSection = wfText.split('  webgpu-browser:')[1].split('  windows-gpu:')[0];
+    const winGpuSection = wfText.split('  windows-gpu:')[1].split('  macos-gpu:')[0];
+    assert.match(webgpuSection, /runs-on:\s*\[self-hosted,\s*Windows,\s*X64,\s*D3D12,\s*Vulkan\]/);
+    assert.match(webgpuSection, /group:\s*d3d12-runner/);
+    assert.match(webgpuSection, /cancel-in-progress:\s*false/);
+    assert.match(webgpuSection, /--preflight/);
+    assert.match(webgpuSection, /--require-hardware/);
+    assert.match(winGpuSection, /group:\s*d3d12-runner/);
+    assert.match(winGpuSection, /cancel-in-progress:\s*false/);
+});

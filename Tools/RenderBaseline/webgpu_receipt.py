@@ -383,6 +383,7 @@ def build_webgpu_browser_receipt(
     run_id: str,
     chrome_exit_code: int = 0,
     os_name: str = "linux",
+    require_hardware: bool = False,
 ) -> Dict[str, Any]:
     artifact_fp = "sha256:missing-wasm-bundle"
     manifest_sha_ok = False
@@ -456,6 +457,11 @@ def build_webgpu_browser_receipt(
                         f"required mode(s) unavailable: {', '.join(eval_res['unavailable_keys'])} "
                         f"({summary.get('reason') or 'adapter unavailable'})"
                     )
+            if require_hardware and not failure_reasons:
+                reason = str(summary.get("reason") or "navigator.gpu.requestAdapter() returned null")
+                failure_reasons.append(
+                    f"Hardware WebGPU real-scene gate requires hardware adapter; got status='{summary_status}' ({reason})"
+                )
             if not failure_reasons:
                 reason = str(summary.get("reason") or "navigator.gpu.requestAdapter() returned null")
                 status = "unavailable"
@@ -499,6 +505,11 @@ def build_webgpu_browser_receipt(
             eval_res = _evaluate_mode_runs(runs, is_software=is_software)
             mode_results = eval_res["mode_results"]
             run_errors = list(eval_res["errors"])
+            if require_hardware and adapter_kind != "hardware":
+                run_errors.append(
+                    f"Hardware WebGPU real-scene gate rejects non-hardware adapter '{adapter_name}' "
+                    f"(adapter_kind='{adapter_kind}'); software is diagnostic only and does not count for sign-off"
+                )
             if REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES and eval_res["unavailable_keys"]:
                 run_errors.append(
                     f"required mode(s) below software_only (unavailable): {', '.join(eval_res['unavailable_keys'])}"
@@ -506,8 +517,15 @@ def build_webgpu_browser_receipt(
             m12_count = len(eval_res["verified_m12"])
             m11_count = eval_res["verified_m11"]
             verified_mode_configs = _collect_verified_mode_configs(eval_res["passed_runs"])
-            # Full P0 matrix is required unless this is an explicit diagnostic (small-res / single-tier) run.
-            if not diagnostic_config:
+            # Full P0 matrix is required unless this is an explicit diagnostic (small-res / single-tier) run
+            # or hardware real-scene gate (requires at least one hardware-verified mode 12 tier).
+            if require_hardware and not diagnostic_config:
+                if m12_count < 1:
+                    run_errors.append(
+                        "Hardware WebGPU real-scene gate requires at least one mode 12 tier with a verified "
+                        "hardware report (deviceInitialized alone is not acceptance evidence)"
+                    )
+            elif not diagnostic_config:
                 if m12_count < len(EXPECTED_MODE12_SPP):
                     missing = sorted(set(EXPECTED_MODE12_SPP) - eval_res["verified_m12"])
                     run_errors.append(f"mode 12 missing verified tiers: {', '.join(missing)}")
@@ -584,7 +602,16 @@ def build_webgpu_browser_receipt(
             limits = browser_adapter.get("limits") if isinstance(browser_adapter.get("limits"), dict) else {}
             adapter_name = str(summary.get("adapterName") or browser_adapter.get("info", {}).get("description") or "unknown")
             raw_kind = str(summary.get("adapterKind") or "")
-            if not _is_software_adapter(raw_kind, adapter_name, browser_adapter):
+            if require_hardware:
+                adapter_kind = "software" if _is_software_adapter(raw_kind, adapter_name, browser_adapter) else (raw_kind or "software")
+                if runs:
+                    eval_res = _evaluate_mode_runs(runs, is_software=(adapter_kind == "software"))
+                    mode_results = eval_res["mode_results"]
+                failure_reasons.append(
+                    f"Hardware WebGPU real-scene gate rejects software_compat on '{adapter_name}'; "
+                    "software adapter is diagnostic only and does not count for sign-off"
+                )
+            elif not _is_software_adapter(raw_kind, adapter_name, browser_adapter):
                 failure_reasons.append(
                     f"software_compat status is forbidden for non-software adapter '{adapter_name}' (adapterKind='{raw_kind}')"
                 )
@@ -796,6 +823,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--run-id", required=True, help="CI run ID")
     parser.add_argument("--chrome-exit-code", type=int, default=0, help="Exit code of verify_webgpu_browser.mjs")
     parser.add_argument("--os", default="linux", help="Runner OS")
+    parser.add_argument(
+        "--require-hardware",
+        action="store_true",
+        help="Enforce hardware WebGPU real-scene gate (reject software adapters and require >=1 verified mode 12 tier)",
+    )
     parser.add_argument("--out", required=True, help="Output receipt JSON path")
     args = parser.parse_args(argv)
 
@@ -822,6 +854,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_id=args.run_id,
         chrome_exit_code=args.chrome_exit_code,
         os_name=args.os,
+        require_hardware=args.require_hardware,
     )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -407,27 +407,63 @@ jobs:
 
   webgpu-browser:
     needs: [prepare, build-wasm]
-    runs-on: ubuntu-latest
-    # Timeout budget formula (aligned with getModeTimeouts & computeWebGPUBrowserBudget in webgpu_browser_config.mjs):
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    concurrency:
+      group: d3d12-runner
+      cancel-in-progress: false
+    # Timeout budget formula for Windows D3D12_runner hardware Chrome
+    # (aligned with getModeTimeouts & computeWebGPUBrowserBudget in webgpu_browser_config.mjs):
+    #   preflight probe (Chrome binary + D3D12 WebGPU hardware adapter): 30s DevTools + 15s probePage + 15s adapterProbe + 10s teardown = 70s
     #   initial probe: 30s DevTools + 15s probePage + 30s adapterProbe(2*15s) + 10s teardown = 85s
-    #   per-mode (software): 30s DevTools + 15s probePage + 30s adapterProbe + 65s report + 20s live + 10s teardown + 60s asset/jitter headroom = 230s
-    #   per-mode (hardware): 30s DevTools + 15s probePage + 30s adapterProbe + 90s report + 30s live + 10s teardown + 60s asset/jitter headroom = 265s
-    #   6 modes total: software = 85s + 6*230s = 1465s (~25m); hardware = 85s + 6*265s = 1675s (~28m)
-    #   teardown + receipt + evidence upload: ~2m (hard shutdown timeout 5s)
-    #   CI setup/build buffer (checkout + setup-node + apt mesa-vulkan-drivers + download-artifact + node unit tests): ~15m
-    #   total: max(25m, 28m) + 2m + 15m = 45m
+    #   per-mode (Windows D3D12 hardware): 30s DevTools + 15s probePage + 30s adapterProbe + 90s report + 30s live + 10s teardown + 60s asset/jitter headroom = 265s
+    #   6 modes total (mode 12 high/balanced/constrained + mode 11 high/balanced/constrained): 85s + 6*265s = 1675s (~28m)
+    #   preflight + teardown + receipt + evidence upload: ~2m (hard shutdown timeout 5s)
+    #   CI setup buffer (persisted checkout + download-artifact + node unit tests): ~15m
+    #   total: 28m + 2m + 15m = 45m
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Install Mesa Vulkan lavapipe for headless Chrome WebGPU
+      # Reuse persisted clone on D3D12_runner (never git clean; avoids Filename too long / EBUSY).
+      - name: Checkout (persisted clone, no git clean)
+        shell: powershell
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+          $ErrorActionPreference = 'Continue'
+          $ws  = $env:GITHUB_WORKSPACE
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $ref = $env:GITHUB_SHA
+          $max = 5
+          git config --global --add safe.directory "$ws" 2>$null | Out-Null
+          git config --global core.longpaths true 2>$null | Out-Null
+          git config --global http.version HTTP/1.1 2>$null | Out-Null
+          $done = $false
+          $lastRc = 1
+          for ($i = 1; $i -le $max -and -not $done; $i++) {
+            Write-Host "::group::checkout attempt $i/$max"
+            $rc = 0
+            if (Test-Path "$ws/.git") {
+              git -C $ws fetch --depth 1 origin $ref
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+            } else {
+              git clone --depth 1 --no-checkout $url $ws
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws fetch --depth 1 origin $ref; $rc = $LASTEXITCODE
+                if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+              }
+            }
+            Write-Host "::endgroup::"
+            $lastRc = $rc
+            if ($rc -eq 0) { $done = $true } else {
+              Write-Host "::warning::checkout attempt $i failed (rc=$rc); backing off"
+              Start-Sleep -Seconds (20 * $i)
+            }
+          }
+          if (-not $done) {
+            Write-Host "::error::webgpu-browser checkout failed after $max attempts (last rc=$lastRc)"
+            exit 1
+          }
+          $head = git -C $ws rev-parse HEAD
+          Write-Output "checked out $head"
 
       - name: Download same-SHA WASM deploy bundle
         uses: actions/download-artifact@v4
@@ -435,36 +471,70 @@ jobs:
           name: wasm-deploy-bundle
           path: out/wasm-deploy
 
-      - name: Run Chrome WebGPU mode 12 (high/balanced/constrained) & mode 11 Sponza and emit receipt
+      - name: Preflight Chrome and hardware WebGPU (D3D12) availability
+        shell: powershell
+        env:
+          PRIMAL_WEBGPU_REQUIRE_HARDWARE: '1'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $node = Get-Command node -ErrorAction SilentlyContinue
+          if (-not $node) {
+            Write-Host '::error::Preflight failed: node is not available on D3D12_runner PATH.'
+            exit 1
+          }
+          Write-Output "Using node: $($node.Source) ($(& $node.Source --version))"
+          & $node.Source Testing/DynamicGI/verify_webgpu_browser.mjs --preflight
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            Write-Host "::error::Preflight failed (rc=$rc): Chrome executable missing or hardware WebGPU (D3D12) adapter unavailable on D3D12_runner. Refusing to silently fall back to software."
+            exit $rc
+          }
+
+      - name: Run Chrome WebGPU (D3D12 hardware) mode 12 (high/balanced/constrained) & mode 11 Sponza and emit receipt
+        shell: powershell
         env:
           SHA: ${{ needs.prepare.outputs.sha }}
           RUN_ID: ${{ github.run_id }}
-          WASM_DEPLOY_DIR: out/wasm-deploy
+          WASM_DEPLOY_DIR: out\wasm-deploy
+          PRIMAL_WEBGPU_REQUIRE_HARDWARE: '1'
         run: |
-          mkdir -p out/webgpu-browser/chrome-out
-          node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
-          set +e
-          node Testing/DynamicGI/verify_webgpu_browser.mjs \
-            "$WASM_DEPLOY_DIR" \
-            out/webgpu-browser/chrome-out \
-            high,balanced,constrained \
-            12,11
-          CHROME_RC=$?
-          set -e
-          python3 Tools/RenderBaseline/webgpu_receipt.py \
-            --summary out/webgpu-browser/chrome-out/browser-webgpu-summary.json \
-            --wasm-manifest "$WASM_DEPLOY_DIR/wasm-bundle-manifest.json" \
-            --sha "$SHA" \
-            --run-id "$RUN_ID" \
-            --chrome-exit-code "$CHROME_RC" \
-            --os linux \
-            --out out/webgpu-browser/webgpu-browser-receipt.json
-          cat out/webgpu-browser/webgpu-browser-receipt.json
+          $ErrorActionPreference = 'Continue'
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
+
+          New-Item -ItemType Directory -Force -Path 'out\webgpu-browser\chrome-out' | Out-Null
+          & node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & node Testing/DynamicGI/verify_webgpu_browser.mjs `
+            $env:WASM_DEPLOY_DIR `
+            'out\webgpu-browser\chrome-out' `
+            'high,balanced,constrained' `
+            '12,11'
+          $chromeRc = $LASTEXITCODE
+
+          & $python.Source Tools/RenderBaseline/webgpu_receipt.py `
+            --summary 'out\webgpu-browser\chrome-out\browser-webgpu-summary.json' `
+            --wasm-manifest (Join-Path $env:WASM_DEPLOY_DIR 'wasm-bundle-manifest.json') `
+            --sha $env:SHA `
+            --run-id $env:RUN_ID `
+            --chrome-exit-code $chromeRc `
+            --os windows `
+            --require-hardware `
+            --out 'out\webgpu-browser\webgpu-browser-receipt.json'
+          $receiptRc = $LASTEXITCODE
+          if (Test-Path 'out\webgpu-browser\webgpu-browser-receipt.json') {
+            Get-Content 'out\webgpu-browser\webgpu-browser-receipt.json'
+          }
+          if ($receiptRc -ne 0) { exit $receiptRc }
+          if ($chromeRc -ne 0) { exit $chromeRc }
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: p0-webgpu-browser
           path: out/webgpu-browser/webgpu-browser-receipt.json
+          if-no-files-found: warn
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -494,6 +564,9 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.windows_gpu_available == 'true'
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    concurrency:
+      group: d3d12-runner
+      cancel-in-progress: false
     timeout-minutes: 60
     steps:
       # Inline wipe must not depend on repo scripts (workspace may be mid-clean).

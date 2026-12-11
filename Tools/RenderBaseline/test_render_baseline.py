@@ -227,7 +227,7 @@ class TestAggregatorFaultInjection(unittest.TestCase):
                     ],
                 ),
                 make_valid_receipt(
-                    job="webgpu-browser", os_name="linux", backend="webgpu", adapter="llvmpipe", adapter_kind="software", status="passed",
+                    job="webgpu-browser", os_name="windows", backend="webgpu", adapter="NVIDIA GeForce RTX 4090", adapter_kind="hardware", status="passed",
                     metrics=[
                         build_metric(metric="mode12_tiers_verified", unit="count", source="verify_webgpu_browser.mjs", sample_count=3, statistic="count", value=3.0, status=MetricStatus.OK),
                         build_metric(metric="mode11_sponza_verified", unit="count", source="verify_webgpu_browser.mjs", sample_count=1, statistic="count", value=1.0, status=MetricStatus.OK),
@@ -261,7 +261,7 @@ class TestAggregatorFaultInjection(unittest.TestCase):
                 metrics=[build_metric(metric="cpp_unit_tests_passed", unit="count", source="linux_gxx_unit", sample_count=5, statistic="count", value=5.0, status=MetricStatus.OK)],
             ),
             make_valid_receipt(
-                job="webgpu-browser", os_name="linux", backend="webgpu", adapter="chrome", adapter_kind="software", status="passed",
+                job="webgpu-browser", os_name="windows", backend="webgpu", adapter="NVIDIA GeForce RTX 4090", adapter_kind="hardware", status="passed",
                 metrics=[build_metric(metric="browser_gpu_ms", unit="ms", source="verify_webgpu_browser.mjs", sample_count=0, statistic="p95", value=None, status=MetricStatus.UNSUPPORTED, reason="no wasm")],
             ),
         ]
@@ -388,7 +388,7 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
             webgpu_receipt,
         ]
 
-    def test_webgpu_software_adapter_produces_software_only_compatibility_pass(self):
+    def test_webgpu_software_adapter_rejected_by_hardware_gate(self):
         summary = _make_browser_summary(status="passed", adapter_kind="software", adapter_name="llvmpipe", qualification_status="software_only")
         wasm_manifest = {"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"}
         rec = build_webgpu_browser_receipt(summary=summary, wasm_manifest=wasm_manifest, sha=self.SHA, run_id="run-sw", chrome_exit_code=0)
@@ -399,11 +399,23 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
 
         matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
         agg = aggregate_reports(matrix, self._base_receipts(rec))
-        self.assertTrue(agg["overall_passed"])
+        self.assertFalse(agg["overall_passed"])
         row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
-        self.assertEqual(row["aggregate_status"], "passed")
+        self.assertEqual(row["aggregate_status"], "adapter_mismatch")
         self.assertEqual(row["qualification_status"], "software_only")
         self.assertEqual(row["aa_status"], "not_applicable_software")
+
+        # With --require-hardware, software adapter fails receipt directly.
+        rec_strict = build_webgpu_browser_receipt(
+            summary=summary,
+            wasm_manifest=wasm_manifest,
+            sha=self.SHA,
+            run_id="run-sw-strict",
+            chrome_exit_code=0,
+            os_name="windows",
+            require_hardware=True,
+        )
+        self.assertEqual(rec_strict["status"], "failed")
 
     def test_webgpu_hardware_adapter_produces_qualified_pass(self):
         summary = _make_browser_summary(status="passed", adapter_kind="hardware", adapter_name="Apple M4 Pro", qualification_status="hardware")
@@ -420,6 +432,67 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
         self.assertEqual(row["aggregate_status"], "passed")
         self.assertEqual(row["qualification_status"], "qualified")
 
+    def test_webgpu_require_hardware_accepts_single_verified_mode12_tier_and_rejects_software(self):
+        wasm_manifest = {"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"}
+        # 1) Hardware adapter with at least one verified mode 12 tier passes require_hardware gate
+        hw_one_tier = {
+            "passed": True,
+            "status": "passed",
+            "platform": "win32",
+            "userAgent": "HeadlessChrome/132.0",
+            "browserAdapter": {
+                "info": {"vendor": "nvidia", "description": "NVIDIA GeForce RTX 4090"},
+                "isFallbackAdapter": False,
+                "hasTimestampQuery": True,
+                "limits": {"maxStorageTexturesPerShaderStage": 8},
+            },
+            "adapterKind": "hardware",
+            "adapterName": "NVIDIA GeForce RTX 4090",
+            "qualificationStatus": "hardware",
+            "runs": {
+                "mode12_constrained": {
+                    "mode": 12,
+                    "scene": "world_gi",
+                    "tier": "constrained",
+                    "status": "hardware_verified",
+                    "expectedSpp": 64,
+                    "actualSpp": 64,
+                    "sessionState": {"visibilityState": "visible", "canvasWidth": 1440, "canvasHeight": 900},
+                    "timings": {"rafMs": 16.0, "cpuMs": 3.0, "gpuMs": 5.0},
+                    "report": {"passed": True, "config": {"bounceSamples": 64}},
+                    "validationErrors": [],
+                    "validationPassed": True,
+                }
+            },
+        }
+        rec_ok = build_webgpu_browser_receipt(
+            summary=hw_one_tier,
+            wasm_manifest=wasm_manifest,
+            sha=self.SHA,
+            run_id="run-win-hw-1tier",
+            chrome_exit_code=0,
+            os_name="windows",
+            require_hardware=True,
+        )
+        self.assertEqual(rec_ok["status"], "passed")
+        self.assertEqual(rec_ok["identity"]["adapter_kind"], "hardware")
+        matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+        agg = aggregate_reports(matrix, self._base_receipts(rec_ok))
+        self.assertTrue(agg["overall_passed"])
+
+        # 2) Hardware adapter with 0 verified mode 12 tiers (only deviceInitialized) fails
+        hw_zero_m12 = dict(hw_one_tier, runs={}, deviceInitialized=True)
+        rec_zero = build_webgpu_browser_receipt(
+            summary=hw_zero_m12,
+            wasm_manifest=wasm_manifest,
+            sha=self.SHA,
+            run_id="run-win-hw-0tier",
+            chrome_exit_code=0,
+            os_name="windows",
+            require_hardware=True,
+        )
+        self.assertEqual(rec_zero["status"], "failed")
+
     def test_webgpu_unavailable_adapter_marks_unavailable_and_never_false_passes(self):
         summary = _make_browser_summary(status="unavailable")
         wasm_manifest = {"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"}
@@ -432,8 +505,7 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
         agg = aggregate_reports(matrix, self._base_receipts(rec))
         self.assertFalse(agg["overall_passed"])
         row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
-        self.assertEqual(row["aggregate_status"], "unavailable")
-        self.assertEqual(row["qualification_status"], "unavailable")
+        self.assertEqual(row["aggregate_status"], "failed")
         self.assertIn("requestAdapter", row["reason"])
 
     def test_webgpu_missing_wasm_or_invalid_session_fails_receipt_and_aggregate(self):
@@ -569,8 +641,8 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
         agg = aggregate_reports(matrix, self._base_receipts(rec))
         self.assertFalse(agg["overall_passed"])
         row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
-        self.assertEqual(row["aggregate_status"], "unavailable")
-        self.assertEqual(row["qualification_status"], "unsupported")
+        self.assertEqual(row["aggregate_status"], "failed")
+        self.assertIn("unavailable", row["reason"])
 
     def test_webgpu_software_compat_boundary_emits_software_only_and_never_hardware_qualified(self):
         summary = {
@@ -661,9 +733,9 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
 
         matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
         agg = aggregate_reports(matrix, self._base_receipts(rec))
-        self.assertTrue(agg["overall_passed"])
+        self.assertFalse(agg["overall_passed"])
         row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
-        self.assertEqual(row["aggregate_status"], "passed")
+        self.assertEqual(row["aggregate_status"], "adapter_mismatch")
         self.assertEqual(row["qualification_status"], "software_only")
         self.assertEqual(row["aa_status"], "not_applicable_software")
         self.assertNotEqual(row["qualification_status"], "qualified")
