@@ -62,9 +62,20 @@ jobs:
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-        with:
-          clean: false
+      # Git avoids the temporary-home lock seen by actions/checkout on this runner.
+      - name: Check out the pushed commit
+        shell: powershell
+        run: |
+          if (!(Test-Path .git)) {
+            git init
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git fetch --depth 1 origin $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git checkout --detach --force FETCH_HEAD
+          exit $LASTEXITCODE
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
