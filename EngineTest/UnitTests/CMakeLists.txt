@@ -2048,33 +2048,6 @@ if(APPLE)
 
     #### Nanite 单元测试 ####
 
-    # 创建 Nanite Resource 测试
-    add_executable(TestNaniteResourceManager Nanite/TestNaniteResourceManager.cpp
-        ${CMAKE_SOURCE_DIR}/Engine/Graphics/Nanite/NaniteResourceManager.cpp
-    )
-    target_include_directories(TestNaniteResourceManager PRIVATE 
-        ${CMAKE_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/Engine
-        ${CMAKE_SOURCE_DIR}/Engine/Common
-        ${CMAKE_SOURCE_DIR}/OSAPI/MAC
-    )
-    target_link_libraries(TestNaniteResourceManager PRIVATE 
-        Engine
-        "-framework Foundation"
-        "-framework Metal"
-        "-framework MetalKit"
-        "-framework QuartzCore"
-    )
-    target_compile_definitions(TestNaniteResourceManager PRIVATE 
-        $<$<CONFIG:Debug>:DEBUG> 
-        $<$<CONFIG:Debug>:_DEBUG> 
-        PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
-    )
-    add_test(NAME TestNaniteResourceManager COMMAND TestNaniteResourceManager)
-    set_target_properties(TestNaniteResourceManager PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
-    )
-
     # 创建 Nanite Streaming Manager 测试
     add_executable(TestNaniteStreamingManager Graphics/TestNaniteStreamingManager.cpp
         ${CMAKE_SOURCE_DIR}/Engine/Graphics/Nanite/NaniteStreamingManager.cpp
@@ -5122,6 +5095,12 @@ endif()
 add_test(NAME UnitTestPlayerWindowHost COMMAND UnitTestPlayerWindowHost)
 set_target_properties(UnitTestPlayerWindowHost PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
+# The resource manager fixture uses a mock RHI device.
+add_executable(TestNaniteResourceManager Nanite/TestNaniteResourceManager.cpp)
+target_include_directories(TestNaniteResourceManager PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(TestNaniteResourceManager PRIVATE Engine)
+add_test(NAME TestNaniteResourceManager COMMAND TestNaniteResourceManager)
 
 # ---- character-animation S1: 动画运行时（FK/CPU 蒙皮/注册表/组件）----
 add_executable(UnitTestAnimationRuntime

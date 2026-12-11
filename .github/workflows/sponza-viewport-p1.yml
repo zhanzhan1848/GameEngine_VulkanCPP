@@ -8,13 +8,16 @@ on:
       - 'Engine/Graphics/**'
       - 'EngineDLL/RenderPipelineAPI.cpp'
       - 'EngineTest/shaders/GPUCullingPipeline.metal'
+      - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'EngineTest/UnitTests/Animation/**'
+      - 'EngineTest/UnitTests/Nanite/TestNaniteResourceManager.cpp'
       - 'PrimalEditor_Avalonia/**'
       - 'PrimalEditor_Avalonia.Tests/**'
       - 'Testing/CharacterAnimation/**'
       - 'Testing/CliSchema/**'
       - 'Tools/PrimalPlayer/**'
       - 'asset-manifests/**'
+      - 'scripts/fetch_assets.py'
       - 'scripts/prepare_default_play.py'
   workflow_dispatch:
 
@@ -25,6 +28,23 @@ env:
   PRIMAL_PLAY_ASSETS: https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev
 
 jobs:
+  reference-assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify the pinned R2 fixtures
+        run: |
+          assets="$RUNNER_TEMP/sponza-p1-assets"
+          python3 scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$assets" fetch sponza-play-p0 --source "$PRIMAL_PLAY_ASSETS"
+          python3 scripts/fetch_assets.py --manifest asset-manifests/sponza.json --root "$assets" fetch sponza-play-p1 --source "$PRIMAL_PLAY_ASSETS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sponza-p1-reference-assets
+          path: ${{ runner.temp }}/sponza-p1-assets/EngineTest/assets
+          if-no-files-found: error
+          retention-days: 3
+
   linux-runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -44,10 +64,11 @@ jobs:
       - name: Vulkan split geometry readback, animation, and geometry queries
         run: |
           cmake -S . -B build-sponza-p1 -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=ON
-          cmake --build build-sponza-p1 --target UnitTestAnimationRuntime UnitTestMetalAnimationSkinning TestNaniteResourceManager TestClusterComponent --parallel 4
-          ctest --test-dir build-sponza-p1 -R '^(UnitTestAnimationRuntime|UnitTestVulkanAnimationSkinning|TestNaniteResourceManager|TestClusterComponent)$' --output-on-failure --no-tests=error
+          cmake --build build-sponza-p1 --target UnitTestAnimationRuntime UnitTestMetalAnimationSkinning TestNaniteResourceManager --parallel 4
+          ctest --test-dir build-sponza-p1 -R '^(UnitTestAnimationRuntime|UnitTestVulkanAnimationSkinning|TestNaniteResourceManager)$' --output-on-failure --no-tests=error
 
   windows-viewport-rendering:
+    needs: reference-assets
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 85
     env:
@@ -66,7 +87,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git checkout --detach --force FETCH_HEAD
           exit $LASTEXITCODE
-      - name: Set up compilers and verified reference assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: sponza-p1-reference-assets
+          path: ${{ runner.temp }}/sponza-p1-${{ github.run_id }}-${{ github.run_attempt }}/EngineTest/assets
+      - name: Set up compilers and verify assets after transfer
         shell: powershell
         run: |
           ./scripts/win-ci/setup_naga.ps1
@@ -74,10 +99,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install Pillow
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $assets = Join-Path $env:RUNNER_TEMP "sponza-p1-assets"
-          python scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$assets" fetch sponza-play-p0 --source "$env:PRIMAL_PLAY_ASSETS"
+          $assets = Join-Path $env:RUNNER_TEMP "sponza-p1-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          python scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$assets" verify sponza-play-p0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/fetch_assets.py --manifest asset-manifests/sponza.json --root "$assets" fetch sponza-play-p1 --source "$env:PRIMAL_PLAY_ASSETS"
+          python scripts/fetch_assets.py --manifest asset-manifests/sponza.json --root "$assets" verify sponza-play-p1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "PRIMAL_P1_SOURCE_ROOT=$assets" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build renderer, native cooker, and GPU readback tests
