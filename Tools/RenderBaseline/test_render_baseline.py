@@ -493,6 +493,70 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
         )
         self.assertEqual(rec_zero["status"], "failed")
 
+    def test_webgpu_skipped_when_not_requested_does_not_fail_aggregate(self):
+        matrix = build_expected_matrix(
+            sha=self.SHA,
+            macos_route_status="skipped_no_runner",
+            windows_gpu_available=False,
+            webgpu_browser_available=False,
+        )
+        receipts = [
+            make_valid_receipt(
+                job="prepare",
+                os_name="linux",
+                backend="none",
+                adapter="none",
+                adapter_kind="none",
+                status="passed",
+                metrics=[
+                    build_metric(
+                        metric="manifest_baseline_count",
+                        unit="count",
+                        source="p0_manifest.json",
+                        sample_count=7,
+                        statistic="count",
+                        value=7.0,
+                        status=MetricStatus.OK,
+                    )
+                ],
+            ),
+            make_valid_receipt(
+                job="linux-vulkan",
+                os_name="linux",
+                backend="vulkan",
+                adapter="llvmpipe",
+                adapter_kind="software",
+                status="passed",
+                metrics=[
+                    build_metric(
+                        metric="cpp_unit_tests_passed",
+                        unit="count",
+                        source="linux_gxx_unit",
+                        sample_count=5,
+                        statistic="count",
+                        value=5.0,
+                        status=MetricStatus.OK,
+                    ),
+                    build_metric(
+                        metric="lavapipe_offscreen_pixels_verified",
+                        unit="count",
+                        source="vulkan_lavapipe_offscreen_smoke",
+                        sample_count=4096,
+                        statistic="count",
+                        value=4096.0,
+                        status=MetricStatus.OK,
+                    ),
+                ],
+            ),
+        ]
+        agg = aggregate_reports(matrix, receipts)
+        self.assertTrue(agg["overall_passed"], f"Skipped webgpu-browser should not fail aggregate: {agg}")
+        row = next(r for r in agg["rows"] if r["job"] == "webgpu-browser")
+        self.assertFalse(row["routed"])
+        self.assertFalse(row["required"])
+        self.assertEqual(row["aggregate_status"], "skipped_not_requested")
+        self.assertEqual(row["qualification_status"], "pending_runner")
+
     def test_webgpu_unavailable_adapter_marks_unavailable_and_never_false_passes(self):
         summary = _make_browser_summary(status="unavailable")
         wasm_manifest = {"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"}

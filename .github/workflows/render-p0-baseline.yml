@@ -7,6 +7,10 @@ on:
         description: "Route self-hosted Windows X64 GPU job"
         type: boolean
         default: false
+      run_webgpu_browser:
+        description: "Route self-hosted Windows X64 Chrome WebGPU hardware gate job"
+        type: boolean
+        default: false
   push:
     branches:
       - feat/render-resource-spatial
@@ -36,6 +40,7 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
       macos_route_status: ${{ steps.route.outputs.macos_route_status }}
       windows_gpu_available: ${{ steps.route.outputs.windows_gpu_available }}
+      webgpu_browser_available: ${{ steps.route.outputs.webgpu_browser_available }}
     steps:
       - uses: actions/checkout@v4
 
@@ -55,6 +60,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           WIN_INPUT: ${{ inputs.run_windows_gpu || 'false' }}
+          WEBGPU_INPUT: ${{ inputs.run_webgpu_browser || 'false' }}
         run: |
           python3 - <<'PY'
           import json, os, urllib.request, urllib.error
@@ -86,10 +92,12 @@ jobs:
 
           mac_status = classify_macos_runner_inventory(runners, api_ok=api_ok)
           win_avail = "true" if os.environ.get("WIN_INPUT") == "true" else "false"
+          webgpu_avail = "true" if os.environ.get("WEBGPU_INPUT") == "true" else "false"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"macos_route_status={mac_status}\n")
               fh.write(f"windows_gpu_available={win_avail}\n")
-          print(f"macos_route_status={mac_status}, windows_gpu_available={win_avail}")
+              fh.write(f"webgpu_browser_available={webgpu_avail}\n")
+          print(f"macos_route_status={mac_status}, windows_gpu_available={win_avail}, webgpu_browser_available={webgpu_avail}")
           PY
 
       - name: Generate expected-matrix.json and prepare receipt
@@ -97,6 +105,7 @@ jobs:
           SHA: ${{ steps.meta.outputs.sha }}
           MAC_STATUS: ${{ steps.route.outputs.macos_route_status }}
           WIN_AVAIL: ${{ steps.route.outputs.windows_gpu_available }}
+          WEBGPU_AVAIL: ${{ steps.route.outputs.webgpu_browser_available }}
           RUN_ID: ${{ github.run_id }}
         run: |
           mkdir -p out/prepare
@@ -109,6 +118,7 @@ jobs:
           sha = os.environ["SHA"]
           mac_status = os.environ["MAC_STATUS"]
           win_avail = os.environ["WIN_AVAIL"] == "true"
+          webgpu_avail = os.environ["WEBGPU_AVAIL"] == "true"
           manifest_bytes = Path("Tools/RenderBaseline/fixtures/p0_manifest.json").read_bytes()
           fp = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()[:16]
 
@@ -116,6 +126,7 @@ jobs:
               sha=sha,
               macos_route_status=mac_status,
               windows_gpu_available=win_avail,
+              webgpu_browser_available=webgpu_avail,
           )
           Path("out/prepare/expected-matrix.json").write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
 
@@ -407,6 +418,7 @@ jobs:
 
   webgpu-browser:
     needs: [prepare, build-wasm]
+    if: needs.prepare.outputs.webgpu_browser_available == 'true'
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     concurrency:
       group: d3d12-runner

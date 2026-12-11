@@ -1186,6 +1186,9 @@ test('Windows Chrome args never force SwiftShader and hardware probe disables fa
     const wfText = await readFile(join(repoRoot, '.github', 'workflows', 'render-p0-baseline.yml'), 'utf8');
     const webgpuSection = wfText.split('  webgpu-browser:')[1].split('  windows-gpu:')[0];
     const winGpuSection = wfText.split('  windows-gpu:')[1].split('  macos-gpu:')[0];
+    const aggSection = wfText.split('  aggregate:')[1];
+    assert.match(wfText, /run_webgpu_browser:\s*\n\s+description:.*\n\s+type:\s*boolean\s*\n\s+default:\s*false/);
+    assert.match(webgpuSection, /if:\s*needs\.prepare\.outputs\.webgpu_browser_available == 'true'/);
     assert.match(webgpuSection, /runs-on:\s*\[self-hosted,\s*Windows,\s*X64,\s*D3D12,\s*Vulkan\]/);
     assert.match(webgpuSection, /group:\s*d3d12-runner/);
     assert.match(webgpuSection, /cancel-in-progress:\s*false/);
@@ -1193,4 +1196,5 @@ test('Windows Chrome args never force SwiftShader and hardware probe disables fa
     assert.match(webgpuSection, /--require-hardware/);
     assert.match(winGpuSection, /group:\s*d3d12-runner/);
     assert.match(winGpuSection, /cancel-in-progress:\s*false/);
+    assert.match(aggSection, /if:\s*always\(\)/);
 });

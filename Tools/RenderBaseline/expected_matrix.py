@@ -42,6 +42,7 @@ def build_expected_matrix(
     sha: str,
     macos_route_status: str = "skipped_no_runner",
     windows_gpu_available: bool = True,
+    webgpu_browser_available: bool = True,
 ) -> Dict[str, Any]:
     """Build expected-matrix.json describing required/optional jobs, required real-scene evidence, and qualification."""
     return {
@@ -87,13 +88,13 @@ def build_expected_matrix(
             },
             {
                 "job": "webgpu-browser",
-                "required": True,
-                "routed": True,
-                "route_status": "routed",
+                "required": bool(webgpu_browser_available),
+                "routed": bool(webgpu_browser_available),
+                "route_status": "routed" if webgpu_browser_available else "skipped_not_requested",
                 "expected_os": "windows",
                 "expected_adapter_kind": "hardware",
                 "required_evidence": ["mode12_tiers_verified"],
-                "qualification_status": "pending_aa",
+                "qualification_status": "pending_aa" if webgpu_browser_available else "pending_runner",
                 "aa_status": "pending_aa",
                 "reason": "Self-hosted Windows D3D12 Chrome WebGPU mode 12 (high/balanced/constrained) and mode 11 Sponza hardware gate",
             },
