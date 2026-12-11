@@ -104,22 +104,155 @@ export function buildChromeArgs({
     return args;
 }
 
+export const P0_DEFAULT_RESOLUTION = '1440x900';
+export const DIAGNOSTIC_RESOLUTION = '256x144';
+
+export function parseResolution(raw, {fallback = null} = {}) {
+    if (raw === undefined || raw === null || raw === '') {
+        return fallback;
+    }
+    const text = String(raw).trim().toLowerCase();
+    const match = /^(\d+)\s*[x×]\s*(\d+)$/.exec(text);
+    if (!match) {
+        return null;
+    }
+    const width = Number(match[1]);
+    const height = Number(match[2]);
+    if (!(width > 0 && height > 0)) {
+        return null;
+    }
+    return {width, height, label: `${width}x${height}`};
+}
+
+export function isDiagnosticResolution(resolution) {
+    if (!resolution) return false;
+    const label = typeof resolution === 'string' ? resolution : resolution.label;
+    return String(label) === DIAGNOSTIC_RESOLUTION;
+}
+
 export function buildModeRuns({
     modes = [12, 11],
     tiers = ['high', 'balanced', 'constrained'],
+    sppOverride = null,
+    resolution = null,
 } = {}) {
     const runs = [];
+    const parsedRes = typeof resolution === 'string' ? parseResolution(resolution) : resolution;
     for (const mode of modes) {
         for (const tier of tiers) {
+            const defaultSpp = Number(mode) === 12 ? (EXPECTED_MODE12_SPP[tier] ?? null) : null;
+            const expectedSpp = Number(mode) === 12
+                ? (sppOverride !== null && sppOverride !== undefined ? Number(sppOverride) : defaultSpp)
+                : null;
             runs.push({
                 mode: Number(mode),
                 tier,
                 scene: Number(mode) === 11 ? 'sponza' : 'world_gi',
-                expectedSpp: Number(mode) === 12 ? (EXPECTED_MODE12_SPP[tier] ?? null) : null,
+                expectedSpp,
+                resolution: parsedRes ? parsedRes.label : null,
+                width: parsedRes ? parsedRes.width : null,
+                height: parsedRes ? parsedRes.height : null,
+                diagnostic: Boolean(parsedRes && isDiagnosticResolution(parsedRes)),
             });
         }
     }
     return runs;
+}
+
+export function buildDiagnosticConfig({
+    resolution = null,
+    spp = null,
+    tiers = [],
+    modes = [],
+    enabled = null,
+} = {}) {
+    const parsedRes = typeof resolution === 'string' ? parseResolution(resolution) : resolution;
+    const singleTier = Array.isArray(tiers) && tiers.length > 0 && tiers.length < 3;
+    const customSpp = spp !== null && spp !== undefined
+        && ![EXPECTED_MODE12_SPP.constrained, EXPECTED_MODE12_SPP.balanced, EXPECTED_MODE12_SPP.high]
+            .includes(Number(spp));
+    const shouldMark = enabled === true
+        || isDiagnosticResolution(parsedRes)
+        || singleTier
+        || customSpp;
+    if (!shouldMark) {
+        return null;
+    }
+    return {
+        enabled: true,
+        resolution: parsedRes ? parsedRes.label : null,
+        width: parsedRes ? parsedRes.width : null,
+        height: parsedRes ? parsedRes.height : null,
+        spp: spp === null || spp === undefined ? null : Number(spp),
+        tiers: [...tiers],
+        modes: modes.map(Number),
+        note: 'diagnostic config (not P0 spec)',
+    };
+}
+
+export function parseVerifyBrowserArgs(argv = [], {env = process.env} = {}) {
+    const deployDir = argv[0] || '/tmp/agy-webgpu-deploy';
+    const outDir = argv[1] || '/tmp/agy-webgpu-out';
+    const tiers = (argv[2] || 'high,balanced,constrained').split(',').filter(Boolean);
+    const modes = (argv[3] || '12,11').split(',').filter(Boolean).map(Number);
+
+    const envResolution = env.PRIMAL_WEBGPU_RESOLUTION || env.PRIMAL_WEBGPU_SIZE || '';
+    const argResolution = argv[4] || '';
+    const resolution = parseResolution(argResolution || envResolution);
+
+    let sppOverride = null;
+    const envSpp = env.PRIMAL_WEBGPU_SPP || env.PRIMAL_WORLD_BOUNCE_SAMPLES || '';
+    const argSpp = argv[5];
+    const sppRaw = argSpp !== undefined && argSpp !== '' ? argSpp : envSpp;
+    if (sppRaw !== undefined && sppRaw !== null && String(sppRaw).trim() !== '') {
+        const n = Number(sppRaw);
+        if (Number.isFinite(n) && n > 0) {
+            sppOverride = Math.floor(n);
+        }
+    }
+
+    const diagnosticConfig = buildDiagnosticConfig({
+        resolution,
+        spp: sppOverride,
+        tiers,
+        modes,
+        enabled: env.PRIMAL_WEBGPU_DIAGNOSTIC === '1' || undefined,
+    });
+
+    return {
+        deployDir,
+        outDir,
+        tiers,
+        modes,
+        resolution,
+        sppOverride,
+        diagnosticConfig,
+        windowSize: resolution ? `${resolution.width},${resolution.height}` : '1440,900',
+    };
+}
+
+export function buildModeRunUrl(baseUrl, runSpec, {
+    resolution = null,
+    sppOverride = null,
+} = {}) {
+    const url = new URL(`${baseUrl}/wasm.html`);
+    url.searchParams.set('mode', String(runSpec.mode));
+    url.searchParams.set('tier', String(runSpec.tier));
+    const res = runSpec.resolution
+        ? parseResolution(runSpec.resolution)
+        : (typeof resolution === 'string' ? parseResolution(resolution) : resolution);
+    if (res) {
+        url.searchParams.set('width', String(res.width));
+        url.searchParams.set('height', String(res.height));
+    }
+    const spp = runSpec.expectedSpp ?? sppOverride;
+    if (spp !== null && spp !== undefined) {
+        url.searchParams.set('spp', String(spp));
+    }
+    if (runSpec.diagnostic || (res && isDiagnosticResolution(res))) {
+        url.searchParams.set('diagnostic', '1');
+    }
+    return url.toString();
 }
 
 const SOFTWARE_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|software|basic render|warp|cpu/i;
@@ -358,13 +491,15 @@ export function planAdapterModeRuns({
     adapterClass,
     modes = [12, 11],
     tiers = ['high', 'balanced', 'constrained'],
+    sppOverride = null,
+    resolution = null,
 } = {}) {
     const isSoftware = adapterClass?.adapterKind === 'software';
     const orderedTiers = isSoftware
         ? [...tiers].sort((a, b) => (SOFTWARE_TIER_ORDER[a] ?? 99) - (SOFTWARE_TIER_ORDER[b] ?? 99))
         : [...tiers];
     return {
-        runs: buildModeRuns({modes, tiers: orderedTiers}),
+        runs: buildModeRuns({modes, tiers: orderedTiers, sppOverride, resolution}),
         allowSoftwareCompatBoundary: isSoftware,
     };
 }
@@ -550,6 +685,7 @@ export function buildSoftwareCompatSummary({
     consoleLogs = [],
     pageErrors = [],
     validationErrors = [],
+    diagnosticConfig = null,
 } = {}) {
     const adapterClass = classifyWebGPUAdapter(adapterInfo);
     const mode12VerifiedTiers = new Set(
@@ -563,7 +699,7 @@ export function buildSoftwareCompatSummary({
     const reason = boundaryKeys.length > 0
         ? `Software adapter ${adapterClass.adapterName} reached sync boundary on: ${boundaryKeys.join(', ')}`
         : `Software adapter ${adapterClass.adapterName} compatibility report`;
-    return {
+    const summary = {
         passed: true,
         status: 'software_compat',
         reason,
@@ -586,6 +722,10 @@ export function buildSoftwareCompatSummary({
         validationErrors,
         runs,
     };
+    if (diagnosticConfig) {
+        summary.diagnosticConfig = diagnosticConfig;
+    }
+    return summary;
 }
 
 export function finalizeAdapterVerificationSummary({
@@ -600,6 +740,7 @@ export function finalizeAdapterVerificationSummary({
     pageErrors = [],
     validationErrors = [],
     assetIssues = [],
+    diagnosticConfig = null,
 } = {}) {
     const runEntries = Object.entries(runs || {});
     const modeStatuses = {};
@@ -715,13 +856,14 @@ export function finalizeAdapterVerificationSummary({
                 consoleLogs,
                 pageErrors,
                 validationErrors,
+                diagnosticConfig,
             }),
             modeStatuses,
             assetIssues,
         };
     }
 
-    return {
+    const passed = {
         passed: true,
         status: 'passed',
         platform,
@@ -736,6 +878,10 @@ export function finalizeAdapterVerificationSummary({
         assetIssues,
         runs,
     };
+    if (diagnosticConfig) {
+        passed.diagnosticConfig = diagnosticConfig;
+    }
+    return passed;
 }
 
 export function safeRemoveDirSync(dirPath, rmSyncFn = fs.rmSync) {

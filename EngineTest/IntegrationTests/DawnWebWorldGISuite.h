@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numbers>
 #include <sstream>
@@ -179,6 +180,14 @@ public:
     bool Initialize() {
         width_ = 1280;
         height_ = 720;
+        if (const char* wEnv = std::getenv("PRIMAL_WEBGPU_WIDTH"); wEnv && *wEnv) {
+            const int v = std::atoi(wEnv);
+            if (v > 0) width_ = static_cast<u32>(v);
+        }
+        if (const char* hEnv = std::getenv("PRIMAL_WEBGPU_HEIGHT"); hEnv && *hEnv) {
+            const int v = std::atoi(hEnv);
+            if (v > 0) height_ = static_cast<u32>(v);
+        }
         platform::window_init_info wi{};
         wi.width = width_;
         wi.height = height_;

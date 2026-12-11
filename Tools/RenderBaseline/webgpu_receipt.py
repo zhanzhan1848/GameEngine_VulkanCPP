@@ -92,6 +92,61 @@ def _collect_timing_metric(runs: Dict[str, Any], key: str, metric_name: str, rea
     )
 
 
+def _extract_run_spp(run: Dict[str, Any]) -> Optional[int]:
+    report = run.get("report") if isinstance(run.get("report"), dict) else {}
+    actual_spp = run.get("actualSpp")
+    if actual_spp is None:
+        actual_spp = report.get("spp")
+    if actual_spp is None and isinstance(report.get("config"), dict):
+        actual_spp = report["config"].get("bounceSamples")
+    if isinstance(actual_spp, (int, float)):
+        return int(actual_spp)
+    return None
+
+
+def _extract_run_resolution(run: Dict[str, Any]) -> Optional[str]:
+    session = run.get("sessionState") if isinstance(run.get("sessionState"), dict) else {}
+    cw = int(session.get("canvasWidth") or 0)
+    ch = int(session.get("canvasHeight") or 0)
+    if cw > 0 and ch > 0:
+        return f"{cw}x{ch}"
+    return None
+
+
+def _collect_verified_mode_configs(passed_runs: Dict[str, Any]) -> List[Dict[str, Any]]:
+    configs: List[Dict[str, Any]] = []
+    for run_key, run in passed_runs.items():
+        if not isinstance(run, dict):
+            continue
+        mode = run.get("mode")
+        tier = run.get("tier")
+        configs.append(
+            {
+                "run_key": run_key,
+                "mode": int(mode) if isinstance(mode, (int, float)) else mode,
+                "tier": str(tier) if tier is not None else "",
+                "resolution": _extract_run_resolution(run) or "unknown",
+                "spp": _extract_run_spp(run),
+            }
+        )
+    return configs
+
+
+def _parse_diagnostic_config(summary: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    raw = summary.get("diagnosticConfig")
+    if isinstance(raw, dict) and (raw.get("enabled") is True or raw.get("resolution") or raw.get("spp") is not None):
+        note = str(raw.get("note") or "diagnostic config (not P0 spec)")
+        return {
+            "enabled": True,
+            "resolution": str(raw.get("resolution") or ""),
+            "spp": raw.get("spp"),
+            "tiers": list(raw.get("tiers") or []),
+            "modes": list(raw.get("modes") or []),
+            "note": note,
+        }
+    return None
+
+
 def _validate_single_run(run_key: str, run: Any) -> tuple[Optional[int], Optional[str], Optional[str]]:
     if not isinstance(run, dict):
         return None, None, f"{run_key}: run record is not a dict"
@@ -112,13 +167,12 @@ def _validate_single_run(run_key: str, run: Any) -> tuple[Optional[int], Optiona
     mode = int(run.get("mode", -1))
     tier = str(run.get("tier", ""))
     if mode == 12:
-        expected_spp = EXPECTED_MODE12_SPP.get(tier)
-        actual_spp = run.get("actualSpp")
-        if actual_spp is None:
-            actual_spp = report.get("spp")
-        if actual_spp is None and isinstance(report.get("config"), dict):
-            actual_spp = report["config"].get("bounceSamples")
-        if expected_spp is not None and actual_spp != expected_spp:
+        # Prefer per-run expectedSpp (supports diagnostic spp overrides); fall back to P0 tier table.
+        expected_spp = run.get("expectedSpp")
+        if expected_spp is None:
+            expected_spp = EXPECTED_MODE12_SPP.get(tier)
+        actual_spp = _extract_run_spp(run)
+        if expected_spp is not None and actual_spp != int(expected_spp):
             return None, None, f"{run_key}: expected spp={expected_spp}, got {actual_spp}"
     return mode, tier, None
 
@@ -361,6 +415,8 @@ def build_webgpu_browser_receipt(
     resolution = "1440x900"
     mode_results: Dict[str, Dict[str, Any]] = {}
     asset_issues: List[Dict[str, Any]] = []
+    verified_mode_configs: List[Dict[str, Any]] = []
+    diagnostic_config: Optional[Dict[str, Any]] = None
 
     if isinstance(summary, dict):
         browser_adapter = summary.get("browserAdapter") if isinstance(summary.get("browserAdapter"), dict) else {}
@@ -374,6 +430,7 @@ def build_webgpu_browser_receipt(
             asset_issues = [item for item in summary["assetIssues"] if isinstance(item, dict)]
         if chrome_exit_code != 0 and summary.get("reason"):
             failure_reasons.append(str(summary["reason"]))
+        diagnostic_config = _parse_diagnostic_config(summary)
 
     if not failure_reasons and summary is not None:
         summary_status = str(summary.get("status", "failed"))
@@ -448,16 +505,26 @@ def build_webgpu_browser_receipt(
                 )
             m12_count = len(eval_res["verified_m12"])
             m11_count = eval_res["verified_m11"]
-            if m12_count < len(EXPECTED_MODE12_SPP):
-                missing = sorted(set(EXPECTED_MODE12_SPP) - eval_res["verified_m12"])
-                run_errors.append(f"mode 12 missing verified tiers: {', '.join(missing)}")
-            if m11_count < 1:
-                run_errors.append("mode 11 Sponza has no verified runs")
+            verified_mode_configs = _collect_verified_mode_configs(eval_res["passed_runs"])
+            # Full P0 matrix is required unless this is an explicit diagnostic (small-res / single-tier) run.
+            if not diagnostic_config:
+                if m12_count < len(EXPECTED_MODE12_SPP):
+                    missing = sorted(set(EXPECTED_MODE12_SPP) - eval_res["verified_m12"])
+                    run_errors.append(f"mode 12 missing verified tiers: {', '.join(missing)}")
+                if m11_count < 1:
+                    run_errors.append("mode 11 Sponza has no verified runs")
+            elif m12_count + m11_count < 1:
+                run_errors.append(
+                    "diagnostic config requires at least one verified mode report "
+                    "(deviceInitialized alone is not acceptance evidence)"
+                )
 
-            first_run = next(iter(runs.values()), {}) if runs else {}
+            first_run = next(iter(eval_res["passed_runs"].values()), next(iter(runs.values()), {})) if runs else {}
             sess = first_run.get("sessionState") if isinstance(first_run, dict) else {}
             if isinstance(sess, dict) and sess.get("canvasWidth") and sess.get("canvasHeight"):
                 resolution = f"{int(sess['canvasWidth'])}x{int(sess['canvasHeight'])}"
+            elif diagnostic_config and diagnostic_config.get("resolution"):
+                resolution = str(diagnostic_config["resolution"])
 
             max_storage_textures = limits.get("maxStorageTexturesPerShaderStage")
             low_storage_fallback = (
@@ -483,6 +550,8 @@ def build_webgpu_browser_receipt(
                     fallback = "capability_unsupported_low_storage_textures"
                 else:
                     fallback = "none"
+                if diagnostic_config:
+                    features.append("diagnostic_not_p0_spec")
                 metrics = [
                     build_metric(
                         metric="mode12_tiers_verified",
@@ -533,16 +602,25 @@ def build_webgpu_browser_receipt(
                 verified_m12 = eval_res["verified_m12"]
                 verified_m11 = eval_res["verified_m11"]
                 passed_runs = eval_res["passed_runs"]
+                verified_mode_configs = _collect_verified_mode_configs(passed_runs)
+                verified_count = len(verified_m12) + int(verified_m11)
 
-                device_initialized = bool(summary.get("deviceInitialized"))
-                if not verified_m12 and verified_m11 == 0 and not device_initialized:
-                    failure_reasons.append("software_compat lacks verified runs and device initialization evidence")
+                # Owner gate (2026-12): software_compat with zero verified mode reports must fail.
+                # deviceInitialized alone is not acceptance evidence (run 48612589682 is not sign-off).
+                if verified_count == 0:
+                    failure_reasons.append(
+                        "software_compat verified report count is 0; "
+                        "at least one mode must produce a verified report "
+                        "(deviceInitialized alone is not acceptance evidence)"
+                    )
 
                 if not failure_reasons:
                     first_passed = next(iter(passed_runs.values()), {}) if passed_runs else {}
                     sess = first_passed.get("sessionState") if isinstance(first_passed, dict) else {}
                     if isinstance(sess, dict) and sess.get("canvasWidth") and sess.get("canvasHeight"):
                         resolution = f"{int(sess['canvasWidth'])}x{int(sess['canvasHeight'])}"
+                    elif diagnostic_config and diagnostic_config.get("resolution"):
+                        resolution = str(diagnostic_config["resolution"])
                     max_storage_textures = limits.get("maxStorageTexturesPerShaderStage")
                     low_storage_fallback = (
                         (isinstance(max_storage_textures, (int, float)) and int(max_storage_textures) < 8)
@@ -568,6 +646,8 @@ def build_webgpu_browser_receipt(
                         else "software_only_sync_boundary"
                     )
                     features.append("software_compat_boundary")
+                    if diagnostic_config:
+                        features.append("diagnostic_not_p0_spec")
                     metrics = [
                         build_metric(
                             metric="mode12_tiers_verified",
@@ -640,32 +720,66 @@ def build_webgpu_browser_receipt(
             ),
         ]
 
+    scene = "mode12_three_tiers_and_mode11_sponza"
+    tier_label = "high,balanced,constrained"
+    workload = "webgpu_browser_mode12_mode11"
+    rerun_command = (
+        "node Testing/DynamicGI/verify_webgpu_browser.mjs "
+        "<wasm_deploy_dir> /tmp/webgpu-out high,balanced,constrained 12,11"
+    )
+    if diagnostic_config:
+        diag_tiers = diagnostic_config.get("tiers") or []
+        diag_modes = diagnostic_config.get("modes") or []
+        if diag_tiers:
+            tier_label = ",".join(str(t) for t in diag_tiers)
+        if diag_modes:
+            scene = "diagnostic_" + "_".join(f"mode{m}" for m in diag_modes)
+        workload = "webgpu_browser_diagnostic"
+        diag_res = diagnostic_config.get("resolution") or resolution
+        diag_spp = diagnostic_config.get("spp")
+        spp_arg = "" if diag_spp is None else f" {diag_spp}"
+        rerun_command = (
+            "node Testing/DynamicGI/verify_webgpu_browser.mjs "
+            f"<wasm_deploy_dir> /tmp/webgpu-diag {tier_label} "
+            f"{','.join(str(m) for m in diag_modes) or '12'} {diag_res}{spp_arg}"
+            "  # diagnostic config (not P0 spec)"
+        )
+        if not resolution or resolution == "1440x900":
+            if diagnostic_config.get("resolution"):
+                resolution = str(diagnostic_config["resolution"])
+
+    identity: Dict[str, Any] = {
+        "phase": "P0",
+        "sha": sha,
+        "os": os_name,
+        "backend": "webgpu",
+        "adapter": adapter_name,
+        "adapter_kind": adapter_kind,
+        "driver": str((summary or {}).get("userAgent") or "chrome-headless"),
+        "scene": scene,
+        "tier": tier_label,
+        "workload": workload,
+        "run_id": run_id,
+        "input_fingerprint": artifact_fp,
+        "artifact_fingerprint": artifact_fp,
+        "features": features,
+        "limits": limits,
+        "fallback": fallback,
+        "resolution": resolution,
+        "verified_mode_configs": verified_mode_configs,
+        "diagnostic_config": bool(diagnostic_config),
+    }
+    if diagnostic_config:
+        identity["diagnostic"] = diagnostic_config
+
     receipt: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "receipt_type": "run",
         "job": "webgpu-browser",
         "status": status,
-        "identity": {
-            "phase": "P0",
-            "sha": sha,
-            "os": os_name,
-            "backend": "webgpu",
-            "adapter": adapter_name,
-            "adapter_kind": adapter_kind,
-            "driver": str((summary or {}).get("userAgent") or "chrome-headless"),
-            "scene": "mode12_three_tiers_and_mode11_sponza",
-            "tier": "high,balanced,constrained",
-            "workload": "webgpu_browser_mode12_mode11",
-            "run_id": run_id,
-            "input_fingerprint": artifact_fp,
-            "artifact_fingerprint": artifact_fp,
-            "features": features,
-            "limits": limits,
-            "fallback": fallback,
-            "resolution": resolution,
-        },
+        "identity": identity,
         "metrics": metrics,
-        "rerun_command": "node Testing/DynamicGI/verify_webgpu_browser.mjs <wasm_deploy_dir> /tmp/webgpu-out high,balanced,constrained 12,11",
+        "rerun_command": rerun_command,
     }
     if mode_results:
         receipt["mode_results"] = mode_results

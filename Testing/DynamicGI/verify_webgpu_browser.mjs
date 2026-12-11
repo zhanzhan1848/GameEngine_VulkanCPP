@@ -13,6 +13,7 @@ import {
     buildAdapterProbeExpression,
     buildChromeArgs,
     buildFailureSummary,
+    buildModeRunUrl,
     buildUnavailableSummary,
     classifyModeRunOutcome,
     classifyWebGPUAdapter,
@@ -21,6 +22,7 @@ import {
     finalizeAdapterVerificationSummary,
     formatDiagnosticsTail,
     getModeTimeouts,
+    parseVerifyBrowserArgs,
     planAdapterModeRuns,
     resolveChromeExecutable,
     runIsolatedModeSessions,
@@ -28,14 +30,20 @@ import {
     validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
 
-const args = process.argv.slice(2);
-const deployDir = resolve(args[0] || '/tmp/agy-webgpu-deploy');
-const outDir = resolve(args[1] || '/tmp/agy-webgpu-out');
-const tiers = (args[2] || 'high,balanced,constrained').split(',').filter(Boolean);
-const modes = (args[3] || '12,11').split(',').filter(Boolean).map(Number);
+const parsedArgs = parseVerifyBrowserArgs(process.argv.slice(2));
+const deployDir = resolve(parsedArgs.deployDir);
+const outDir = resolve(parsedArgs.outDir);
+const tiers = parsedArgs.tiers;
+const modes = parsedArgs.modes;
+const resolution = parsedArgs.resolution;
+const sppOverride = parsedArgs.sppOverride;
+const diagnosticConfig = parsedArgs.diagnosticConfig;
 const strictAdapter = process.env.PRIMAL_WEBGPU_STRICT === '1';
 
 await mkdir(outDir, {recursive: true});
+if (diagnosticConfig) {
+    console.log(`[verify_webgpu_browser] diagnostic config (not P0 spec): ${JSON.stringify(diagnosticConfig)}`);
+}
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const server = createWebGPUBrowserServer({
@@ -50,7 +58,10 @@ const executable = resolveChromeExecutable();
 
 async function withIsolatedChromeSession(sessionTag, fn) {
     const profile = await mkdtemp(join(tmpdir(), `primal-webgpu-chrome-${sessionTag}-`));
-    const chrome = spawn(executable, buildChromeArgs({profile}), {stdio: ['ignore', 'ignore', 'pipe']});
+    const chrome = spawn(executable, buildChromeArgs({
+        profile,
+        windowSize: parsedArgs.windowSize,
+    }), {stdio: ['ignore', 'ignore', 'pipe']});
     let chromeStderr = '';
     chrome.stderr.on('data', d => { chromeStderr += d.toString(); });
     const exited = once(chrome, 'exit');
@@ -216,6 +227,8 @@ try {
             adapterClass,
             modes,
             tiers,
+            sppOverride,
+            resolution,
         });
 
         const results = await runIsolatedModeSessions({
@@ -249,7 +262,7 @@ try {
                                 allowSoftwareCompatBoundary,
                             });
                         } else {
-                            const url = `${baseUrl}/wasm.html?mode=${mode}&tier=${tier}`;
+                            const url = buildModeRunUrl(baseUrl, runSpec, {resolution, sppOverride});
                             await command('Page.navigate', {url});
 
                             const report = await until(async () => {
@@ -363,6 +376,7 @@ try {
                 pageErrors: allPageExceptions,
                 validationErrors: allValidationErrors,
                 assetIssues: server.getAssetIssues(),
+                diagnosticConfig,
             });
             await writeFile(join(outDir, 'browser-webgpu-summary.json'), JSON.stringify(summary, null, 2) + '\n');
             console.log(JSON.stringify(summary, null, 2));

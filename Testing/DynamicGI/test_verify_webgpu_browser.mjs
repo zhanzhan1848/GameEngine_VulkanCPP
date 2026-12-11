@@ -6,11 +6,14 @@ import {dirname, join, resolve} from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {
+    DIAGNOSTIC_RESOLUTION,
     EXPECTED_MODE12_SPP,
     MODE_RUN_STATUS,
     buildAdapterProbeExpression,
     buildChromeArgs,
+    buildDiagnosticConfig,
     buildFailureSummary,
+    buildModeRunUrl,
     buildModeRuns,
     buildSoftwareCompatSummary,
     buildUnavailableSummary,
@@ -22,8 +25,11 @@ import {
     formatDiagnosticsTail,
     getModeTimeouts,
     isAllowedRemoteAssetUrl,
+    isDiagnosticResolution,
     isSoftwareSyncBoundaryError,
     isUnavailableAdapterError,
+    parseResolution,
+    parseVerifyBrowserArgs,
     planAdapterModeRuns,
     resolveChromeExecutable,
     rewriteDawnAssetsManifest,
@@ -89,6 +95,54 @@ test('buildModeRuns covers mode 12 three tiers (256/128/64 spp) and mode 11 Spon
     assert.equal(runs[0].expectedSpp, 256);
     assert.equal(runs[3].mode, 11);
     assert.equal(runs[3].scene, 'sponza');
+});
+
+test('parseVerifyBrowserArgs supports single-tier diagnostic 256x144 + low spp', () => {
+    assert.deepEqual(parseResolution('256x144'), {width: 256, height: 144, label: '256x144'});
+    assert.equal(isDiagnosticResolution(DIAGNOSTIC_RESOLUTION), true);
+
+    const parsed = parseVerifyBrowserArgs(
+        ['/tmp/deploy', '/tmp/out', 'constrained', '12', '256x144', '64'],
+        {env: {}},
+    );
+    assert.deepEqual(parsed.tiers, ['constrained']);
+    assert.deepEqual(parsed.modes, [12]);
+    assert.equal(parsed.resolution.label, '256x144');
+    assert.equal(parsed.sppOverride, 64);
+    assert.equal(parsed.windowSize, '256,144');
+    assert.ok(parsed.diagnosticConfig);
+    assert.equal(parsed.diagnosticConfig.enabled, true);
+    assert.equal(parsed.diagnosticConfig.note, 'diagnostic config (not P0 spec)');
+    assert.equal(parsed.diagnosticConfig.resolution, '256x144');
+
+    const diagRuns = buildModeRuns({
+        modes: [12],
+        tiers: ['constrained'],
+        sppOverride: 64,
+        resolution: '256x144',
+    });
+    assert.equal(diagRuns.length, 1);
+    assert.equal(diagRuns[0].expectedSpp, 64);
+    assert.equal(diagRuns[0].width, 256);
+    assert.equal(diagRuns[0].height, 144);
+    assert.equal(diagRuns[0].diagnostic, true);
+
+    const url = buildModeRunUrl('http://127.0.0.1:9', diagRuns[0], {
+        resolution: parsed.resolution,
+        sppOverride: 64,
+    });
+    assert.match(url, /mode=12/);
+    assert.match(url, /tier=constrained/);
+    assert.match(url, /width=256/);
+    assert.match(url, /height=144/);
+    assert.match(url, /spp=64/);
+    assert.match(url, /diagnostic=1/);
+
+    assert.equal(buildDiagnosticConfig({
+        resolution: '1440x900',
+        tiers: ['high', 'balanced', 'constrained'],
+        modes: [12, 11],
+    }), null);
 });
 
 test('classifyWebGPUAdapter distinguishes hardware, software_only, and unavailable', () => {

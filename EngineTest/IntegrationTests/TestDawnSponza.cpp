@@ -784,7 +784,21 @@ void DawnSponzaRenderer::UpdateCamera(float dt) {
 bool DawnSponzaRenderer::initialize() {
     // Fixed reference profile keeps the frozen 160x90 probe lattice at native
     // Vulkan internal image resolution. FinalBlit still outputs 1280x720.
-    if(const char* reference=std::getenv("PRIMAL_DAWN_REFERENCE_RESOLUTION");reference&&std::strcmp(reference,"1")==0){width_=2560;height_=1440;probeSpacing_=16;}
+    // Diagnostic URL overrides (?width=&height=) take precedence and skip reference upscale.
+    const char* diagW = std::getenv("PRIMAL_WEBGPU_WIDTH");
+    const char* diagH = std::getenv("PRIMAL_WEBGPU_HEIGHT");
+    const bool hasDiagRes = (diagW && *diagW && std::atoi(diagW) > 0) && (diagH && *diagH && std::atoi(diagH) > 0);
+    if (hasDiagRes) {
+        width_ = static_cast<u32>(std::atoi(diagW));
+        height_ = static_cast<u32>(std::atoi(diagH));
+        outputWidth_ = width_;
+        outputHeight_ = height_;
+    } else if (const char* reference = std::getenv("PRIMAL_DAWN_REFERENCE_RESOLUTION");
+               reference && std::strcmp(reference, "1") == 0) {
+        width_ = 2560;
+        height_ = 1440;
+        probeSpacing_ = 16;
+    }
     std::cout << "[DawnSponza] Initializing..." << std::endl;
 
     // 1. Create platform window

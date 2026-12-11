@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numbers>
@@ -83,7 +84,10 @@ inline DawnWorldGITier SelectDawnWorldGITier(DawnDevice& device, bool interactiv
     }
     if (const char* s = std::getenv("PRIMAL_WORLD_BOUNCE_SAMPLES"); s && *s) {
         const u32 v = static_cast<u32>(std::atoi(s));
-        if (v == 64 || v == 128 || v == 256 || v == 512) tier.bounceSamples = v;
+        // P0 tiers use 64/128/256/512; diagnostic runs may use lower spp (8/16/32).
+        if (v == 8 || v == 16 || v == 32 || v == 64 || v == 128 || v == 256 || v == 512) {
+            tier.bounceSamples = v;
+        }
     }
     if (const char* sp = std::getenv("PRIMAL_WORLD_BOUNCE_SPACING"); sp && *sp) {
         const u32 v = static_cast<u32>(std::atoi(sp));

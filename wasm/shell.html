@@ -186,6 +186,17 @@
 
     <!-- WebGPU canvas -->
     <canvas id="canvas" width="1280" height="720"></canvas>
+    <script>
+      (function () {
+        var params = new URLSearchParams(location.search);
+        var w = parseInt(params.get('width') || '0', 10);
+        var h = parseInt(params.get('height') || '0', 10);
+        if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+          var c = document.getElementById('canvas');
+          if (c) { c.width = w; c.height = h; }
+        }
+      })();
+    </script>
 
     <!-- Mode HUD overlay -->
     <div id="modeHud" style="position:absolute; top:12px; left:12px; background:rgba(0,0,0,0.75); color:#fff; font-size:13px; padding:10px 16px; border-radius:8px; line-height:1.6; pointer-events:none; z-index:50; font-family:monospace;">
