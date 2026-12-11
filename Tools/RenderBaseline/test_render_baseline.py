@@ -1232,6 +1232,15 @@ class TestWindowsGpuReceipt(unittest.TestCase):
         self.assertNotIn("Host binary invocation wired per runner env", win_section)
         self.assertIn("windows_gpu_receipt.py", win_section)
         self.assertIn("UnitD3D12TimestampGpu", win_section)
+        # Checkout must not rely on actions/checkout clean of deep MSVC trees
+        # (Filename too long / EBUSY on D3D12_runner). Require short -B + wipe.
+        self.assertNotIn("uses: actions/checkout@v4", win_section)
+        self.assertIn("robocopy", win_section)
+        self.assertIn("C:\\b\\p0", win_section)
+        self.assertIn("P0_BUILD_DIR", win_section)
+        self.assertIn("remove_long_path_tree.ps1", win_section)
+        self.assertIn("EBUSY", win_section)
+        self.assertIn("out/windows-gpu/", win_section)
 
 
 if __name__ == "__main__":

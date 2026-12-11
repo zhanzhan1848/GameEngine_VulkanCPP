@@ -467,26 +467,185 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # windows-gpu runs on the shared D3D12_runner (labels: self-hosted, Windows,
+  # X64, D3D12, Vulkan) alongside windows-parity / bvh-perf / character-animation.
+  # Do NOT dispatch two Windows jobs that touch the same _work tree concurrently.
+  #
+  # Checkout history (runs 48695586473 / 48695941937): actions/checkout@v4 default
+  # git clean hit residual build-d3d12 / build-winparity trees → "Filename too long"
+  # then EBUSY rmdir on _work/_temp. Fix: robocopy empty-mirror wipe BEFORE checkout,
+  # parity-style persisted clone (no git clean), CMake -B under a short path (C:\b\p0).
+  #
+  # If checkout still fails with EBUSY on D3D12_runner: stop other Windows workflows
+  # targeting this runner, close handles holding _work (Explorer / MSBuild / previous
+  # runner child processes), then manually wipe long-path residues, e.g.
+  #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/remove_long_path_tree.ps1 -Path build-d3d12
+  #   (repeat for build-winparity, build-skel, build-bvhperf, build-render-p0, C:\b\p0)
+  #   or from an empty dir: robocopy C:\empty <target> /MIR && rmdir /s /q <target>
+  # Then re-dispatch a SINGLE windows-gpu run (workflow_dispatch run_windows_gpu=true).
   windows-gpu:
     needs: prepare
     if: needs.prepare.outputs.windows_gpu_available == 'true'
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Cleanup stale windows-gpu outputs
-        shell: powershell
-        run: |
-          if (Test-Path out/windows-gpu) {
-            Remove-Item out/windows-gpu -Recurse -Force -ErrorAction SilentlyContinue
-          }
-          New-Item -ItemType Directory -Force -Path out/windows-gpu | Out-Null
-
-      - name: Configure CMake (VS2022 x64 Release, D3D12 + Vulkan)
+      # Inline wipe must not depend on repo scripts (workspace may be mid-clean).
+      - name: Pre-clean long-path build residues (before checkout)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
+          function Remove-LongPathTree([string]$Target) {
+            if (-not $Target -or -not (Test-Path -LiteralPath $Target)) {
+              Write-Output "[pre-clean] skip missing: $Target"
+              return
+            }
+            $full = [IO.Path]::GetFullPath($Target)
+            Write-Output "[pre-clean] wiping: $full"
+            $empty = Join-Path $env:TEMP ("empty-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Force -Path $empty | Out-Null
+            try {
+              $src = if ($full.StartsWith('\\?\')) { $full } else { '\\?\' + $full }
+              $dst = '\\?\' + $empty
+              & robocopy $dst $src /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+              cmd /c "rmdir /s /q `"$src`"" | Out-Null
+              if (Test-Path -LiteralPath $full) {
+                Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            } finally {
+              Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $full) {
+              Write-Output "::warning::pre-clean could not fully remove $full (EBUSY/lock?)"
+            } else {
+              Write-Output "[pre-clean] removed: $full"
+            }
+          }
+
+          $ws = $env:GITHUB_WORKSPACE
+          if (-not $ws) { $ws = (Get-Location).Path }
+          # Known deep MSVC trees left by other workflows on this shared runner.
+          foreach ($name in @(
+            'build-d3d12', 'build-winparity', 'build-render-p0', 'build-skel',
+            'build-bvhperf', 'build', 'out\windows-gpu'
+          )) {
+            Remove-LongPathTree (Join-Path $ws $name)
+          }
+          Remove-LongPathTree 'C:\b\p0'
+          if ($env:RUNNER_TEMP) {
+            Remove-LongPathTree (Join-Path $env:RUNNER_TEMP 'p0b')
+          }
+
+          $outDir = Join-Path $ws 'out\windows-gpu'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          @(
+            'stage=pre-clean'
+            "workspace=$ws"
+            "runner=$env:COMPUTERNAME"
+            "time=$((Get-Date).ToString('o'))"
+          ) | Set-Content -Path (Join-Path $outDir 'job-status.txt') -Encoding utf8
+
+      # Mirrors windows-parity / bvh-perf / character-animation: reuse persisted
+      # clone, retry fetch, NEVER git clean (avoids Filename too long / EBUSY).
+      - name: Checkout (persisted clone, no git clean; parity/bvh pattern)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ws  = $env:GITHUB_WORKSPACE
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $ref = $env:GITHUB_SHA
+          $max = 5
+          $outDir = Join-Path $ws 'out\windows-gpu'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $statusPath = Join-Path $outDir 'job-status.txt'
+          git config --global --add safe.directory "$ws" 2>$null | Out-Null
+          git config --global core.longpaths true 2>$null | Out-Null
+          git config --global http.version HTTP/1.1 2>$null | Out-Null
+          $done = $false
+          $lastRc = 1
+          for ($i = 1; $i -le $max -and -not $done; $i++) {
+            Write-Host "::group::checkout attempt $i/$max"
+            $rc = 0
+            if (Test-Path "$ws/.git") {
+              git -C $ws fetch --depth 1 origin $ref
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+            } else {
+              Get-ChildItem $ws -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -ne 'out' } |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+              git clone --depth 1 --no-checkout $url $ws
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws fetch --depth 1 origin $ref; $rc = $LASTEXITCODE
+                if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+              }
+            }
+            Write-Host "::endgroup::"
+            $lastRc = $rc
+            if ($rc -eq 0) { $done = $true } else {
+              Write-Host "::warning::checkout attempt $i failed (rc=$rc); backing off"
+              Start-Sleep -Seconds (20 * $i)
+            }
+          }
+          if (-not $done) {
+            $msg = "windows-gpu checkout failed after $max attempts (last rc=$lastRc). If EBUSY/Filename too long persists on D3D12_runner: stop concurrent Windows jobs, close processes locking _work, wipe build-d3d12/build-winparity via scripts/win-ci/remove_long_path_tree.ps1 or robocopy empty /MIR, then retry a single dispatch."
+            Write-Host "::error::$msg"
+            @(
+              'stage=checkout-failed'
+              "last_rc=$lastRc"
+              "attempts=$max"
+              "error=$msg"
+              "time=$((Get-Date).ToString('o'))"
+            ) | Set-Content -Path $statusPath -Encoding utf8
+            exit 1
+          }
+          if (Test-Path ./scripts/ci_meshopt_fallback.ps1) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $head = git -C $ws rev-parse HEAD
+          Write-Output "checked out $head"
+          @(
+            'stage=checkout-ok'
+            "sha=$head"
+            "time=$((Get-Date).ToString('o'))"
+          ) | Set-Content -Path $statusPath -Encoding utf8
+
+      - name: Prepare short build dir and windows-gpu outputs
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # Prefer C:\b\p0 (short); fall back to RUNNER_TEMP\p0b if C:\b is unusable.
+          $build = 'C:\b\p0'
+          New-Item -ItemType Directory -Force -Path 'C:\b' -ErrorAction SilentlyContinue | Out-Null
+          New-Item -ItemType Directory -Force -Path $build -ErrorAction SilentlyContinue | Out-Null
+          if (-not (Test-Path -LiteralPath $build)) {
+            $build = Join-Path $env:RUNNER_TEMP 'p0b'
+            New-Item -ItemType Directory -Force -Path $build | Out-Null
+            Write-Output "::warning::C:\b\p0 unavailable; using $build"
+          }
+          if (Test-Path ./scripts/win-ci/remove_long_path_tree.ps1) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/win-ci/remove_long_path_tree.ps1 -Path $build
+          } elseif (Test-Path $build) {
+            Remove-Item $build -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          New-Item -ItemType Directory -Force -Path $build | Out-Null
+          if (Test-Path out/windows-gpu) {
+            Get-ChildItem out/windows-gpu -Force -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -ne 'job-status.txt' } |
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          New-Item -ItemType Directory -Force -Path out/windows-gpu | Out-Null
+          "P0_BUILD_DIR=$build" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output "P0_BUILD_DIR=$build"
+          Add-Content -Path out/windows-gpu/job-status.txt -Value "build_dir=$build" -Encoding utf8
+
+      - name: Configure CMake (VS2022 x64 Release, D3D12 + Vulkan, short -B)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $build = $env:P0_BUILD_DIR
+          if (-not $build) { Write-Host '::error::P0_BUILD_DIR unset'; exit 1 }
           $extra = @()
           if ($env:PRIMAL_CI_OFFLINE_DEPS) {
             $agi = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk') -replace '\\', '/'
@@ -510,7 +669,7 @@ jobs:
             }
           }
           $cmakeArgs = @(
-            '-S', '.', '-B', 'build-render-p0',
+            '-S', '.', '-B', $build,
             '-G', 'Visual Studio 17 2022', '-A', 'x64',
             '-DCMAKE_BUILD_TYPE=Release',
             '-DENABLE_D3D12=ON',
@@ -518,22 +677,36 @@ jobs:
             '-DPRIMAL_ISOLATED_OUTPUTS=ON',
             '-DBUILD_CONTENT_TOOLS=OFF'
           ) + $extra
-          & cmake @cmakeArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $output = & cmake @cmakeArgs 2>&1
+          $code = $LASTEXITCODE
+          $output | Out-File 'out/windows-gpu/cmake-configure.log' -Encoding utf8
+          $output | Select-Object -Last 80 | ForEach-Object { Write-Output $_ }
+          if ($code -ne 0) {
+            Write-Host "::error::cmake configure failed (rc=$code); see out/windows-gpu/cmake-configure.log"
+            exit $code
+          }
 
       - name: Build P0 Windows D3D12 & Vulkan test targets
         shell: powershell
         run: |
-          $env:_CL_ = "/MP2"
-          cmake --build build-render-p0 --config Release --parallel 2 --target `
+          $ErrorActionPreference = 'Continue'
+          $build = $env:P0_BUILD_DIR
+          $env:_CL_ = '/MP2'
+          $output = & cmake --build $build --config Release --parallel 2 --target `
             UnitD3D12TimestampGpu `
             UnitVulkanOffscreenSmoke `
             UnitRHIResourceLedger `
             UnitP1OnDemandLifecycle `
             UnitD3D12TimestampTracker `
             UnitD3D12TimestampLogic `
-            UnitRHIFrameTelemetry
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            UnitRHIFrameTelemetry 2>&1
+          $code = $LASTEXITCODE
+          $output | Out-File 'out/windows-gpu/cmake-build.log' -Encoding utf8
+          $output | Select-Object -Last 80 | ForEach-Object { Write-Output $_ }
+          if ($code -ne 0) {
+            Write-Host "::error::cmake build failed (rc=$code); see out/windows-gpu/cmake-build.log"
+            exit $code
+          }
 
       - name: Run serial Vulkan & D3D12 tests and emit windows-gpu receipt
         shell: powershell
@@ -542,11 +715,12 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           $ErrorActionPreference = 'Continue'
+          $build = $env:P0_BUILD_DIR
           $python = Get-Command python -ErrorAction SilentlyContinue
           if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
 
           # 1. Serial C++ unit tests
-          & ctest --test-dir build-render-p0 -C Release `
+          & ctest --test-dir $build -C Release `
             -R "^(UnitRHIResourceLedger|UnitP1OnDemandLifecycle|UnitD3D12TimestampTracker|UnitD3D12TimestampLogic|UnitRHIFrameTelemetry)$" `
             --no-tests=error --output-on-failure --timeout 180
           $ctestRc = $LASTEXITCODE
@@ -554,22 +728,22 @@ jobs:
 
           # 2. Real D3D12 GPU timestamp query & DXGI adapter probe
           $d3d12Exe = @(
-            'build-render-p0\Tests\UnitTests\Release\UnitD3D12TimestampGpu.exe',
-            'build-render-p0\Tests\UnitTests\UnitD3D12TimestampGpu.exe'
+            (Join-Path $build 'Tests\UnitTests\Release\UnitD3D12TimestampGpu.exe'),
+            (Join-Path $build 'Tests\UnitTests\UnitD3D12TimestampGpu.exe')
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           $d3d12Json = 'out/windows-gpu/d3d12-timestamp.json'
           if ($d3d12Exe) {
             & $d3d12Exe --out $d3d12Json
             $d3d12Rc = $LASTEXITCODE
           } else {
-            Write-Output "::error::UnitD3D12TimestampGpu.exe not found"
+            Write-Output '::error::UnitD3D12TimestampGpu.exe not found'
             $d3d12Rc = 127
           }
 
           # 3. Real Vulkan hardware offscreen smoke & VkPhysicalDeviceProperties probe
           $vkExe = @(
-            'build-render-p0\Tests\UnitTests\Release\UnitVulkanOffscreenSmoke.exe',
-            'build-render-p0\Tests\UnitTests\UnitVulkanOffscreenSmoke.exe'
+            (Join-Path $build 'Tests\UnitTests\Release\UnitVulkanOffscreenSmoke.exe'),
+            (Join-Path $build 'Tests\UnitTests\UnitVulkanOffscreenSmoke.exe')
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           $vkJson = 'out/windows-gpu/vulkan-smoke.json'
           if ($vkExe) {
@@ -579,7 +753,7 @@ jobs:
               ($vkOut -join "`n") | Out-File -FilePath $vkJson -Encoding utf8
             }
           } else {
-            Write-Output "::error::UnitVulkanOffscreenSmoke.exe not found"
+            Write-Output '::error::UnitVulkanOffscreenSmoke.exe not found'
             $vkRc = 127
           }
 
@@ -598,13 +772,16 @@ jobs:
           if (Test-Path out/windows-gpu/windows-gpu-receipt.json) {
             Get-Content out/windows-gpu/windows-gpu-receipt.json
           }
+          Add-Content -Path out/windows-gpu/job-status.txt -Value "stage=receipt rc=$receiptRc" -Encoding utf8
           exit $receiptRc
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: p0-windows-gpu
-          path: out/windows-gpu/windows-gpu-receipt.json
+          path: |
+            out/windows-gpu/
+          if-no-files-found: warn
 
   macos-gpu:
     needs: prepare
