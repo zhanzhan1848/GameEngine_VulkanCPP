@@ -17,6 +17,7 @@ import {
     buildUnavailableSummary,
     classifyModeRunOutcome,
     classifyWebGPUAdapter,
+    computeWebGPUBrowserBudget,
     createWebGPUBrowserServer,
     detectFatalWebGPULog,
     finalizeAdapterVerificationSummary,
@@ -27,6 +28,7 @@ import {
     resolveChromeExecutable,
     runIsolatedModeSessions,
     safeRemoveDirSync,
+    shutdownVerifierResources,
     validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
 
@@ -55,6 +57,9 @@ await new Promise(r => server.listen(0, '127.0.0.1', r));
 const httpPort = server.address().port;
 const baseUrl = `http://127.0.0.1:${httpPort}`;
 const executable = resolveChromeExecutable();
+const activeChromeProcesses = new Set();
+const activeSockets = new Set();
+const TIMED_OUT_SENTINEL = Symbol('TIMED_OUT');
 
 async function withIsolatedChromeSession(sessionTag, fn) {
     const profile = await mkdtemp(join(tmpdir(), `primal-webgpu-chrome-${sessionTag}-`));
@@ -62,6 +67,7 @@ async function withIsolatedChromeSession(sessionTag, fn) {
         profile,
         windowSize: parsedArgs.windowSize,
     }), {stdio: ['ignore', 'ignore', 'pipe']});
+    activeChromeProcesses.add(chrome);
     let chromeStderr = '';
     chrome.stderr.on('data', d => { chromeStderr += d.toString(); });
     const exited = once(chrome, 'exit');
@@ -72,9 +78,22 @@ async function withIsolatedChromeSession(sessionTag, fn) {
             if (chrome.exitCode !== null) {
                 throw new Error(`Chrome exited prematurely (${sessionTag}): ${chrome.exitCode}\n${chromeStderr.slice(-1000)}`);
             }
-            const val = await check();
+            const remaining = end - Date.now();
+            if (remaining <= 0) break;
+            const ac = new AbortController();
+            let val;
+            try {
+                val = await Promise.race([
+                    Promise.resolve().then(() => check()),
+                    delay(remaining, TIMED_OUT_SENTINEL, {signal: ac.signal}),
+                ]);
+            } finally {
+                ac.abort();
+            }
+            if (val === TIMED_OUT_SENTINEL) break;
             if (val) return val;
-            await delay(150);
+            const sleepMs = Math.min(150, Math.max(0, end - Date.now()));
+            if (sleepMs > 0) await delay(sleepMs);
         }
         throw new Error('Timed out waiting for ' + description);
     }
@@ -99,7 +118,15 @@ async function withIsolatedChromeSession(sessionTag, fn) {
             throw new Error(`No DevTools page target available (${sessionTag})`);
         }
         socket = new WebSocket(pageTarget.webSocketDebuggerUrl);
+        activeSockets.add(socket);
         await once(socket, 'open');
+
+        socket.addEventListener('close', () => {
+            for (const {reject: rej} of pending.values()) {
+                rej(new Error(`DevTools WebSocket closed (${sessionTag})`));
+            }
+            pending.clear();
+        });
 
         socket.addEventListener('message', event => {
             const msg = JSON.parse(event.data);
@@ -164,10 +191,30 @@ async function withIsolatedChromeSession(sessionTag, fn) {
             fatalErrors,
         });
     } finally {
-        if (socket && socket.readyState === WebSocket.OPEN) socket.close();
-        chrome.kill('SIGTERM');
-        await Promise.race([exited, delay(3000)]);
-        if (chrome.exitCode === null) chrome.kill('SIGKILL');
+        if (socket) {
+            try {
+                if (socket.readyState < WebSocket.CLOSING) socket.close();
+            } catch {}
+            activeSockets.delete(socket);
+        }
+        try { chrome.stderr?.destroy(); } catch {}
+        if (chrome.exitCode === null) {
+            try { chrome.kill('SIGTERM'); } catch {}
+            const killAc = new AbortController();
+            try {
+                await Promise.race([
+                    exited,
+                    delay(3000, undefined, {signal: killAc.signal}).catch(() => {}),
+                ]);
+            } finally {
+                killAc.abort();
+            }
+            if (chrome.exitCode === null) {
+                try { chrome.kill('SIGKILL'); } catch {}
+            }
+        }
+        try { chrome.unref?.(); } catch {}
+        activeChromeProcesses.delete(chrome);
         safeRemoveDirSync(profile);
     }
 }
@@ -175,6 +222,7 @@ async function withIsolatedChromeSession(sessionTag, fn) {
 const allConsoleLines = [];
 const allPageExceptions = [];
 const allValidationErrors = [];
+let shutdownTimeoutMs = computeWebGPUBrowserBudget().shutdownTimeoutMs;
 
 try {
     const initialTimeouts = getModeTimeouts();
@@ -230,9 +278,15 @@ try {
             sppOverride,
             resolution,
         });
+        const runBudget = computeWebGPUBrowserBudget({
+            modeCount: modeRuns.length,
+            adapterClass,
+        });
+        shutdownTimeoutMs = runBudget.shutdownTimeoutMs;
 
         const results = await runIsolatedModeSessions({
             modeRuns,
+            totalBudgetMs: runBudget.totalModesBudgetMs,
             runSingleMode: async (runSpec, runKey) => {
                 const {mode, tier} = runSpec;
                 return await withIsolatedChromeSession(runKey, async ({
@@ -431,5 +485,11 @@ try {
     console.log(JSON.stringify(summary, null, 2));
     process.exitCode = 1;
 } finally {
-    server.close();
+    await shutdownVerifierResources({
+        server,
+        sockets: activeSockets,
+        chromeProcesses: activeChromeProcesses,
+        exitCode: process.exitCode ?? 0,
+        hardTimeoutMs: shutdownTimeoutMs,
+    });
 }

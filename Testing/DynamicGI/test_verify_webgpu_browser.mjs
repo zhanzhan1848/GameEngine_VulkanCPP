@@ -19,6 +19,7 @@ import {
     buildUnavailableSummary,
     classifyModeRunOutcome,
     classifyWebGPUAdapter,
+    computeWebGPUBrowserBudget,
     createWebGPUBrowserServer,
     detectFatalWebGPULog,
     finalizeAdapterVerificationSummary,
@@ -35,6 +36,7 @@ import {
     rewriteDawnAssetsManifest,
     runIsolatedModeSessions,
     safeRemoveDirSync,
+    shutdownVerifierResources,
     validateSessionAndReport,
 } from './webgpu_browser_config.mjs';
 
@@ -994,4 +996,181 @@ test('verify_webgpu_browser.mjs isolates Chrome sessions per mode and logs netwo
     assert.match(src, /runIsolatedModeSessions/);
     assert.match(src, /withIsolatedChromeSession/);
     assert.match(src, /entry\.url/);
+});
+
+test('shutdownVerifierResources closes sockets, kills lingering Chrome processes, closes server, and enforces unref hard-exit timeout', async () => {
+    const events = [];
+    const fakeSocket = {
+        readyState: 1, // OPEN
+        close() {
+            events.push('socket.close');
+            this.readyState = 3;
+        },
+    };
+    const fakeChrome = {
+        exitCode: null,
+        stderr: {destroy() { events.push('chrome.stderr.destroy'); }},
+        kill(sig) {
+            events.push(`chrome.kill:${sig}`);
+            if (sig === 'SIGKILL') {
+                this.exitCode = 137;
+            }
+        },
+        once() {},
+        unref() {
+            events.push('chrome.unref');
+        },
+    };
+    const fakeServer = {
+        closeIdleConnections() { events.push('server.closeIdleConnections'); },
+        closeAllConnections() { events.push('server.closeAllConnections'); },
+        close(cb) {
+            events.push('server.close');
+            if (cb) cb();
+        },
+    };
+
+    let unrefCalled = false;
+    let scheduledDelay = null;
+    let scheduledFn = null;
+    let exitCodeReceived = null;
+
+    const result = await shutdownVerifierResources({
+        server: fakeServer,
+        sockets: new Set([fakeSocket]),
+        chromeProcesses: new Set([fakeChrome]),
+        exitCode: 1,
+        hardTimeoutMs: 2500,
+        sigkillGraceMs: 20,
+        exitFn: code => { exitCodeReceived = code; },
+        setTimeoutFn: (fn, ms) => {
+            scheduledFn = fn;
+            scheduledDelay = ms;
+            return {
+                unref() { unrefCalled = true; },
+            };
+        },
+    });
+
+    assert.equal(unrefCalled, true);
+    assert.equal(scheduledDelay, 2500);
+    assert.ok(events.includes('socket.close'));
+    assert.ok(events.includes('chrome.stderr.destroy'));
+    assert.ok(events.includes('chrome.kill:SIGTERM'));
+    assert.ok(events.includes('chrome.kill:SIGKILL'));
+    assert.ok(events.includes('chrome.unref'));
+    assert.ok(events.includes('server.closeIdleConnections'));
+    assert.ok(events.includes('server.closeAllConnections'));
+    assert.ok(events.includes('server.close'));
+    assert.equal(result.closedSockets, 1);
+    assert.equal(result.killedProcesses, 1);
+    assert.equal(result.serverClosed, true);
+
+    // Triggering the unref'd hard timeout must force process exit with exitCode.
+    assert.equal(typeof scheduledFn, 'function');
+    scheduledFn();
+    assert.equal(exitCodeReceived, 1);
+});
+
+test('shutdownVerifierResources forces exit when server.close hangs past hardTimeoutMs', async () => {
+    const hangingServer = {
+        closeAllConnections() {},
+        close() {
+            // Intentionally never invoke callback to simulate hung handle.
+        },
+    };
+    let exitedWith = null;
+    await shutdownVerifierResources({
+        server: hangingServer,
+        sockets: [],
+        chromeProcesses: [],
+        exitCode: 0,
+        hardTimeoutMs: 50,
+        serverCloseTimeoutMs: 30,
+        exitFn: code => { exitedWith = code; },
+    });
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(exitedWith, 0);
+});
+
+test('computeWebGPUBrowserBudget aligns with getModeTimeouts and workflow timeout-minutes', async () => {
+    const swClass = classifyWebGPUAdapter({
+        isFallbackAdapter: true,
+        info: {vendor: 'google', description: 'Google SwiftShader'},
+    });
+    const hwClass = classifyWebGPUAdapter({
+        isFallbackAdapter: false,
+        info: {vendor: 'apple', description: 'Apple M4 Pro'},
+    });
+    const swBudget = computeWebGPUBrowserBudget({modeCount: 6, adapterClass: swClass, env: {}});
+    const hwBudget = computeWebGPUBrowserBudget({modeCount: 6, adapterClass: hwClass, env: {}});
+
+    assert.equal(swBudget.modeCount, 6);
+    assert.ok(swBudget.perModeBudgetMs > swBudget.timeouts.probeTimeoutMs + swBudget.timeouts.reportTimeoutMs + swBudget.timeouts.liveTimeoutMs);
+    assert.ok(swBudget.totalModesBudgetMs >= swBudget.initialProbeBudgetMs + 6 * swBudget.perModeBudgetMs);
+    assert.ok(hwBudget.totalModesBudgetMs >= swBudget.totalModesBudgetMs);
+    assert.ok(swBudget.recommendedJobTimeoutMinutes >= Math.ceil(swBudget.totalModesBudgetMs / 60000));
+
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const wfText = await readFile(join(repoRoot, '.github', 'workflows', 'render-p0-baseline.yml'), 'utf8');
+    const webgpuSection = wfText.split('  webgpu-browser:')[1].split('  windows-gpu:')[0];
+    const match = /timeout-minutes:\s*(\d+)/.exec(webgpuSection);
+    assert.ok(match, 'webgpu-browser job must declare timeout-minutes');
+    const configuredMinutes = Number(match[1]);
+    assert.ok(
+        configuredMinutes >= swBudget.recommendedJobTimeoutMinutes,
+        `webgpu-browser timeout-minutes (${configuredMinutes}) must be >= software recommended (${swBudget.recommendedJobTimeoutMinutes})`,
+    );
+    assert.ok(
+        configuredMinutes >= hwBudget.recommendedJobTimeoutMinutes,
+        `webgpu-browser timeout-minutes (${configuredMinutes}) must be >= hardware recommended (${hwBudget.recommendedJobTimeoutMinutes})`,
+    );
+});
+
+test('runIsolatedModeSessions persists completed modes and marks remaining modes on totalBudgetMs exhaustion', async () => {
+    const modeRuns = buildModeRuns({modes: [12, 11], tiers: ['constrained', 'high']});
+    let nowMs = 0;
+    const persisted = [];
+    const visited = [];
+
+    const results = await runIsolatedModeSessions({
+        modeRuns,
+        totalBudgetMs: 1000,
+        nowFn: () => nowMs,
+        runSingleMode: async (runSpec, runKey) => {
+            visited.push(runKey);
+            nowMs += 600;
+            return {
+                mode: runSpec.mode,
+                scene: runSpec.scene,
+                tier: runSpec.tier,
+                status: MODE_RUN_STATUS.SOFTWARE_ONLY,
+                validationPassed: true,
+                syncBoundary: {exceeded: false, reason: ''},
+            };
+        },
+        onModeComplete: async (runKey, record) => {
+            persisted.push({runKey, status: record.status, budgetExceeded: Boolean(record.budgetExceeded)});
+        },
+    });
+
+    // Mode 1 runs at t=0 (ends t=600), Mode 2 runs at t=600 (ends t=1200 >= 1000),
+    // Modes 3 and 4 must not run and must still be persisted with budgetExceeded=true.
+    assert.deepEqual(visited, ['mode12_constrained', 'mode12_high']);
+    assert.equal(persisted.length, 4);
+    assert.equal(results.mode12_constrained.status, MODE_RUN_STATUS.SOFTWARE_ONLY);
+    assert.equal(results.mode12_high.status, MODE_RUN_STATUS.SOFTWARE_ONLY);
+    assert.equal(results.mode11_constrained.status, MODE_RUN_STATUS.FAILED);
+    assert.equal(results.mode11_constrained.budgetExceeded, true);
+    assert.equal(results.mode11_high.status, MODE_RUN_STATUS.FAILED);
+    assert.equal(results.mode11_high.budgetExceeded, true);
+});
+
+test('verify_webgpu_browser.mjs uses shutdownVerifierResources and total budget guard', async () => {
+    const scriptPath = join(dirname(fileURLToPath(import.meta.url)), 'verify_webgpu_browser.mjs');
+    const src = await readFile(scriptPath, 'utf8');
+    assert.match(src, /shutdownVerifierResources/);
+    assert.match(src, /computeWebGPUBrowserBudget/);
+    assert.match(src, /activeChromeProcesses/);
+    assert.match(src, /activeSockets/);
 });

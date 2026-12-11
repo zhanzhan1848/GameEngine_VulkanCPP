@@ -34,6 +34,58 @@ export function getModeTimeouts({
     };
 }
 
+export function computeWebGPUBrowserBudget({
+    modeCount = 6,
+    adapterClass = null,
+    env = process.env,
+} = {}) {
+    const count = Math.max(1, Math.floor(Number(modeCount) || 6));
+    const timeouts = getModeTimeouts({adapterClass, env});
+    const devToolsStartupMs = 30000;
+    const adapterProbeMaxMs = 2 * timeouts.probeTimeoutMs;
+    const sessionTeardownMs = 10000;
+    const jitterHeadroomPerModeMs = 60000;
+
+    const initialProbeBudgetMs =
+        devToolsStartupMs + timeouts.probeTimeoutMs + adapterProbeMaxMs + sessionTeardownMs;
+    const perModeBudgetMs =
+        devToolsStartupMs +
+        timeouts.probeTimeoutMs +
+        adapterProbeMaxMs +
+        timeouts.reportTimeoutMs +
+        timeouts.liveTimeoutMs +
+        sessionTeardownMs;
+    const computedTotalMs =
+        initialProbeBudgetMs + count * (perModeBudgetMs + jitterHeadroomPerModeMs);
+
+    const parseOverrideMs = (val, minMs, fallback) => {
+        const n = Number(val);
+        return Number.isFinite(n) && n >= minMs ? Math.floor(n) : fallback;
+    };
+    const totalModesBudgetMs = parseOverrideMs(env.PRIMAL_WEBGPU_TOTAL_BUDGET_MS, 10000, computedTotalMs);
+    const shutdownTimeoutMs = parseOverrideMs(env.PRIMAL_WEBGPU_SHUTDOWN_TIMEOUT_MS, 100, 5000);
+    const teardownAndReceiptMinutes = 2;
+    const ciSetupAndArtifactBufferMinutes = 15;
+    const recommendedJobTimeoutMinutes =
+        Math.ceil(totalModesBudgetMs / 60000) + teardownAndReceiptMinutes + ciSetupAndArtifactBufferMinutes;
+
+    return {
+        modeCount: count,
+        timeouts,
+        devToolsStartupMs,
+        adapterProbeMaxMs,
+        sessionTeardownMs,
+        jitterHeadroomPerModeMs,
+        initialProbeBudgetMs,
+        perModeBudgetMs,
+        totalModesBudgetMs,
+        shutdownTimeoutMs,
+        teardownAndReceiptMinutes,
+        ciSetupAndArtifactBufferMinutes,
+        recommendedJobTimeoutMinutes,
+    };
+}
+
 export function resolveChromeExecutable({
     platform = process.platform,
     env = process.env,
@@ -645,15 +697,21 @@ export async function runIsolatedModeSessions({
     modeRuns = [],
     runSingleMode,
     onModeComplete = null,
+    totalBudgetMs = null,
+    nowFn = Date.now,
 } = {}) {
     const results = {};
+    const startMs = nowFn();
+    const budgetLimitMs = Number.isFinite(Number(totalBudgetMs)) && Number(totalBudgetMs) > 0
+        ? Number(totalBudgetMs)
+        : null;
+
     for (const runSpec of modeRuns) {
         const runKey = `mode${runSpec.mode}_${runSpec.tier}`;
+        const elapsedMs = nowFn() - startMs;
         let record;
-        try {
-            record = await runSingleMode(runSpec, runKey);
-        } catch (err) {
-            const msg = err && err.message ? String(err.message) : String(err);
+        if (budgetLimitMs !== null && elapsedMs >= budgetLimitMs) {
+            const msg = `Total browser verification budget exceeded (${Math.round(elapsedMs)}ms >= ${Math.round(budgetLimitMs)}ms) before ${runKey}`;
             record = {
                 mode: runSpec.mode,
                 scene: runSpec.scene,
@@ -663,9 +721,28 @@ export async function runIsolatedModeSessions({
                 status: MODE_RUN_STATUS.FAILED,
                 validationErrors: [],
                 validationPassed: false,
+                budgetExceeded: true,
                 failureReason: msg,
                 logs: {consoleTail: [], pageErrors: [msg], validationErrors: []},
             };
+        } else {
+            try {
+                record = await runSingleMode(runSpec, runKey);
+            } catch (err) {
+                const msg = err && err.message ? String(err.message) : String(err);
+                record = {
+                    mode: runSpec.mode,
+                    scene: runSpec.scene,
+                    tier: runSpec.tier,
+                    expectedSpp: runSpec.expectedSpp ?? null,
+                    actualSpp: null,
+                    status: MODE_RUN_STATUS.FAILED,
+                    validationErrors: [],
+                    validationPassed: false,
+                    failureReason: msg,
+                    logs: {consoleTail: [], pageErrors: [msg], validationErrors: []},
+                };
+            }
         }
         results[runKey] = record;
         if (typeof onModeComplete === 'function') {
@@ -892,6 +969,124 @@ export function safeRemoveDirSync(dirPath, rmSyncFn = fs.rmSync) {
         // Ignore transient browser profile cleanup errors (e.g. ENOTEMPTY on Default/)
         // so structured summary emission and exit code are never clobbered.
     }
+}
+
+export async function shutdownVerifierResources({
+    server = null,
+    sockets = [],
+    chromeProcesses = [],
+    exitCode = 0,
+    hardTimeoutMs = 5000,
+    sigkillGraceMs = 3000,
+    serverCloseTimeoutMs = 2000,
+    exitFn = (code) => process.exit(code),
+    setTimeoutFn = setTimeout,
+} = {}) {
+    const finalExitCode = Number.isInteger(exitCode) ? exitCode : (exitCode ? 1 : 0);
+    const boundedHardTimeoutMs = Math.max(0, Number(hardTimeoutMs) || 0);
+    const hardTimer = setTimeoutFn(() => {
+        exitFn(finalExitCode);
+    }, boundedHardTimeoutMs);
+    if (hardTimer && typeof hardTimer.unref === 'function') {
+        hardTimer.unref();
+    }
+
+    let closedSockets = 0;
+    const socketList = Array.from(sockets || []);
+    for (const sock of socketList) {
+        if (!sock) continue;
+        try {
+            if (typeof sock.readyState !== 'number' || sock.readyState < 3) {
+                if (typeof sock.close === 'function') {
+                    sock.close();
+                    closedSockets++;
+                } else if (typeof sock.terminate === 'function') {
+                    sock.terminate();
+                    closedSockets++;
+                }
+            }
+        } catch {
+            try {
+                if (typeof sock.terminate === 'function') {
+                    sock.terminate();
+                    closedSockets++;
+                }
+            } catch {
+                // Best-effort socket shutdown.
+            }
+        }
+    }
+    if (sockets && typeof sockets.clear === 'function') {
+        sockets.clear();
+    }
+
+    let killedProcesses = 0;
+    const procList = Array.from(chromeProcesses || []);
+    for (const proc of procList) {
+        if (!proc) continue;
+        try { proc.stdin?.destroy?.(); } catch {}
+        try { proc.stdout?.destroy?.(); } catch {}
+        try { proc.stderr?.destroy?.(); } catch {}
+
+        if (proc.exitCode === null || proc.exitCode === undefined) {
+            killedProcesses++;
+            const exitedPromise = typeof proc.once === 'function'
+                ? new Promise(res => proc.once('exit', res))
+                : Promise.resolve();
+            try { proc.kill?.('SIGTERM'); } catch {}
+
+            let graceTimer;
+            await Promise.race([
+                exitedPromise,
+                new Promise(res => {
+                    graceTimer = setTimeout(res, Math.max(0, Number(sigkillGraceMs) || 0));
+                    if (graceTimer && typeof graceTimer.unref === 'function') graceTimer.unref();
+                }),
+            ]);
+            if (graceTimer) clearTimeout(graceTimer);
+
+            if (proc.exitCode === null || proc.exitCode === undefined) {
+                try { proc.kill?.('SIGKILL'); } catch {}
+            }
+        }
+        try { proc.unref?.(); } catch {}
+    }
+    if (chromeProcesses && typeof chromeProcesses.clear === 'function') {
+        chromeProcesses.clear();
+    }
+
+    let serverClosed = false;
+    if (server) {
+        try { server.closeIdleConnections?.(); } catch {}
+        try { server.closeAllConnections?.(); } catch {}
+        if (typeof server.close === 'function') {
+            let closeTimer;
+            await Promise.race([
+                new Promise(res => {
+                    try {
+                        server.close(() => {
+                            serverClosed = true;
+                            res();
+                        });
+                    } catch {
+                        res();
+                    }
+                }),
+                new Promise(res => {
+                    closeTimer = setTimeout(res, Math.max(0, Number(serverCloseTimeoutMs) || 0));
+                    if (closeTimer && typeof closeTimer.unref === 'function') closeTimer.unref();
+                }),
+            ]);
+            if (closeTimer) clearTimeout(closeTimer);
+        }
+    }
+
+    return {
+        hardTimer,
+        closedSockets,
+        killedProcesses,
+        serverClosed,
+    };
 }
 
 export const DEFAULT_ALLOWED_ASSET_HOSTS = ['.r2.dev'];

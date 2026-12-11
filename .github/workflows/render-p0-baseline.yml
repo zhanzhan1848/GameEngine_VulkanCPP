@@ -409,7 +409,15 @@ jobs:
   webgpu-browser:
     needs: [prepare, build-wasm]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Timeout budget formula (aligned with getModeTimeouts & computeWebGPUBrowserBudget in webgpu_browser_config.mjs):
+    #   initial probe: 30s DevTools + 15s probePage + 30s adapterProbe(2*15s) + 10s teardown = 85s
+    #   per-mode (software): 30s DevTools + 15s probePage + 30s adapterProbe + 65s report + 20s live + 10s teardown + 60s asset/jitter headroom = 230s
+    #   per-mode (hardware): 30s DevTools + 15s probePage + 30s adapterProbe + 90s report + 30s live + 10s teardown + 60s asset/jitter headroom = 265s
+    #   6 modes total: software = 85s + 6*230s = 1465s (~25m); hardware = 85s + 6*265s = 1675s (~28m)
+    #   teardown + receipt + evidence upload: ~2m (hard shutdown timeout 5s)
+    #   CI setup/build buffer (checkout + setup-node + apt mesa-vulkan-drivers + download-artifact + node unit tests): ~15m
+    #   total: max(25m, 28m) + 2m + 15m = 45m
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 

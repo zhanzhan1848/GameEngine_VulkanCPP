@@ -30,6 +30,7 @@ from Tools.RenderBaseline.webgpu_receipt import (
     MODE_STATUS_UNAVAILABLE,
     REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES,
     build_webgpu_browser_receipt,
+    main as webgpu_receipt_main,
 )
 from Tools.RenderBaseline.windows_gpu_receipt import (
     build_windows_gpu_receipt,
@@ -1039,6 +1040,118 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
             self.assertIn("mode12_tiers_verified", stdout_text)
             self.assertIn("invalid_sample", stdout_text)
             self.assertIn("mode11_high failed: Uncaught ReferenceError", stdout_text)
+            self.assertIn(str(out_md), stdout_text)
+
+    def test_webgpu_software_compat_zero_verified_end_to_end_cli_fails_and_prints_failure_line(self):
+        """E2E regression: software_compat + deviceInitialized=true + verified=0 -> webgpu_receipt.py -> aggregate.py -> failed + stdout failure line."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            summary = {
+                "passed": True,
+                "status": "software_compat",
+                "reason": "Software adapter Google SwiftShader reached sync boundary on all modes",
+                "platform": "linux",
+                "userAgent": "HeadlessChrome/130.0",
+                "browserAdapter": {
+                    "info": {"vendor": "google", "description": "Google SwiftShader"},
+                    "isFallbackAdapter": True,
+                    "hasTimestampQuery": False,
+                    "limits": {"maxStorageTexturesPerShaderStage": 4},
+                },
+                "adapterKind": "software",
+                "adapterName": "Google SwiftShader",
+                "qualificationStatus": "software_only",
+                "deviceInitialized": True,
+                "mode12TiersVerified": 0,
+                "mode11SponzaVerified": 0,
+                "softwareCompatibilityBoundary": {
+                    "exceeded": True,
+                    "runs": [
+                        {
+                            "runKey": "mode12_constrained",
+                            "mode": 12,
+                            "tier": "constrained",
+                            "expectedSpp": 64,
+                            "reason": "Fatal WebGPU init error: [DawnCommandBuffer] WaitForCompletion timed out",
+                        }
+                    ],
+                    "reason": "Software adapter Google SwiftShader reached sync boundary on all modes",
+                },
+                "runs": {
+                    "mode12_constrained": {
+                        "mode": 12,
+                        "scene": "world_gi",
+                        "tier": "constrained",
+                        "status": MODE_STATUS_SOFTWARE_ONLY,
+                        "expectedSpp": 64,
+                        "actualSpp": None,
+                        "validationErrors": [],
+                        "validationPassed": False,
+                        "softwareBoundaryExceeded": True,
+                        "syncBoundary": {
+                            "exceeded": True,
+                            "reason": "Fatal WebGPU init error: [DawnCommandBuffer] WaitForCompletion timed out",
+                        },
+                        "failureReason": "Fatal WebGPU init error: [DawnCommandBuffer] WaitForCompletion timed out",
+                    }
+                },
+                "validationErrors": [],
+            }
+            summary_path = tmp / "browser-webgpu-summary.json"
+            summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+            manifest_path = tmp / "wasm-bundle-manifest.json"
+            manifest_path.write_text(
+                json.dumps({"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"}, indent=2),
+                encoding="utf-8",
+            )
+
+            receipts_dir = tmp / "receipts"
+            receipts_dir.mkdir()
+            webgpu_receipt_path = receipts_dir / "webgpu-browser-receipt.json"
+
+            rc_receipt = webgpu_receipt_main([
+                "--summary", str(summary_path),
+                "--wasm-manifest", str(manifest_path),
+                "--sha", self.SHA,
+                "--run-id", "run-e2e-sw-compat-zero",
+                "--chrome-exit-code", "0",
+                "--os", "linux",
+                "--out", str(webgpu_receipt_path),
+            ])
+            self.assertEqual(rc_receipt, 0)
+            emitted_receipt = json.loads(webgpu_receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(emitted_receipt["status"], "failed")
+
+            # Add required prepare and linux-vulkan receipts alongside webgpu-browser receipt
+            for idx, rec in enumerate(self._base_receipts(emitted_receipt)[:-1]):
+                (receipts_dir / f"base-{idx}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+            matrix = build_expected_matrix(sha=self.SHA, macos_route_status="skipped_no_runner", windows_gpu_available=False)
+            matrix_path = tmp / "expected-matrix.json"
+            matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+
+            out_json = tmp / "out" / "aggregate-report.json"
+            out_md = tmp / "out" / "summary.md"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_agg = aggregate_main([
+                    "--expected-matrix", str(matrix_path),
+                    "--receipts-dir", str(receipts_dir),
+                    "--out-json", str(out_json),
+                    "--out-md", str(out_md),
+                ])
+
+            stdout_text = buf.getvalue()
+            self.assertEqual(rc_agg, 1)
+            agg_report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertFalse(agg_report["overall_passed"])
+            row = next(r for r in agg_report["rows"] if r["job"] == "webgpu-browser")
+            self.assertEqual(row["aggregate_status"], "failed")
+            self.assertIn("webgpu-browser", stdout_text)
+            self.assertIn("failed", stdout_text)
+            self.assertIn("verified report count is 0", stdout_text)
+            self.assertIn("deviceInitialized alone is not acceptance evidence", stdout_text)
             self.assertIn(str(out_md), stdout_text)
 
 
