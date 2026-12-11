@@ -257,7 +257,7 @@ def _load_json_optional(path_str: Optional[str]) -> Optional[Dict[str, Any]]:
     if not p.exists():
         return None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else None
     except Exception:
         return None

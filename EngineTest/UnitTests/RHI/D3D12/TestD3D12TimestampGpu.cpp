@@ -70,6 +70,179 @@ std::string QueryDriverVersion(IDXGIAdapter1* adapter) {
     return std::string(buf);
 }
 
+std::string FormatHex32(uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned int>(v));
+    return std::string(buf);
+}
+
+std::string FormatHex16(uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%04x", static_cast<unsigned int>(v & 0xFFFFu));
+    return std::string(buf);
+}
+
+std::string ToLowerAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+struct AdapterDiag {
+    uint32_t index = 0;
+    std::string description;
+    uint32_t vendorId = 0;
+    uint32_t deviceId = 0;
+    uint32_t flags = 0;
+    bool isSoftware = false;
+    HRESULT createDeviceHr = E_FAIL;
+};
+
+struct D3D12Diagnostics {
+    DWORD processId = 0;
+    DWORD sessionId = 0;
+    bool sessionIdOk = false;
+    bool d3d12CoreLoaded = false;
+    bool agilitySdkD3D12CoreLoaded = false;
+    std::string d3d12CoreModulePath;
+    HRESULT dxgiFactoryHr = E_FAIL;
+    std::vector<AdapterDiag> adapters;
+    bool rhiDeviceCreated = false;
+    bool rhiQueueCreated = false;
+    bool hasTimestampFreqHr = false;
+    HRESULT timestampFreqHr = E_FAIL;
+    uint64_t timestampFreqHz = 0;
+};
+
+D3D12Diagnostics CollectDiagnostics(ID3D12Device* rhiDevice, ID3D12CommandQueue* rhiQueue) {
+    using Microsoft::WRL::ComPtr;
+    D3D12Diagnostics diag{};
+    diag.processId = GetCurrentProcessId();
+    DWORD sid = 0;
+    if (ProcessIdToSessionId(diag.processId, &sid) != FALSE) {
+        diag.sessionId = sid;
+        diag.sessionIdOk = true;
+    }
+
+    diag.rhiDeviceCreated = (rhiDevice != nullptr);
+    diag.rhiQueueCreated = (rhiQueue != nullptr);
+    if (rhiQueue) {
+        UINT64 freq = 0;
+        diag.hasTimestampFreqHr = true;
+        diag.timestampFreqHr = rhiQueue->GetTimestampFrequency(&freq);
+        if (SUCCEEDED(diag.timestampFreqHr)) {
+            diag.timestampFreqHz = static_cast<uint64_t>(freq);
+        }
+    }
+
+    ComPtr<IDXGIFactory1> factory;
+    diag.dxgiFactoryHr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(diag.dxgiFactoryHr) && factory) {
+        for (UINT idx = 0;; ++idx) {
+            ComPtr<IDXGIAdapter1> ad;
+            const HRESULT enumHr = factory->EnumAdapters1(idx, &ad);
+            if (enumHr == DXGI_ERROR_NOT_FOUND) break;
+            if (FAILED(enumHr) || !ad) break;
+
+            AdapterDiag item{};
+            item.index = static_cast<uint32_t>(idx);
+            DXGI_ADAPTER_DESC1 desc1{};
+            if (SUCCEEDED(ad->GetDesc1(&desc1))) {
+                item.description = WideToUtf8(desc1.Description);
+                item.vendorId = static_cast<uint32_t>(desc1.VendorId);
+                item.deviceId = static_cast<uint32_t>(desc1.DeviceId);
+                item.flags = static_cast<uint32_t>(desc1.Flags);
+                item.isSoftware = (desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            }
+            ComPtr<ID3D12Device> probeDevice;
+            item.createDeviceHr = D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&probeDevice));
+            diag.adapters.push_back(std::move(item));
+        }
+    }
+
+    HMODULE hCore = GetModuleHandleW(L"D3D12Core.dll");
+    if (hCore) {
+        diag.d3d12CoreLoaded = true;
+        wchar_t modPath[MAX_PATH] = {};
+        const DWORD len = GetModuleFileNameW(hCore, modPath, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            diag.d3d12CoreModulePath = WideToUtf8(modPath);
+            const std::string lower = ToLowerAscii(diag.d3d12CoreModulePath);
+            const bool isSystemDll =
+                (lower.find("\\windows\\system32\\") != std::string::npos) ||
+                (lower.find("\\windows\\syswow64\\") != std::string::npos);
+            diag.agilitySdkD3D12CoreLoaded = !isSystemDll;
+        }
+    }
+
+    return diag;
+}
+
+std::string SerializeDiagnosticsJson(const D3D12Diagnostics& d) {
+    std::string s = "{";
+    s += "\"process_id\":" + std::to_string(static_cast<unsigned long>(d.processId));
+    s += ",\"session_id\":" + (d.sessionIdOk ? std::to_string(static_cast<unsigned long>(d.sessionId)) : std::string("null"));
+    s += ",\"session_id_ok\":" + std::string(d.sessionIdOk ? "true" : "false");
+    s += ",\"d3d12core_loaded\":" + std::string(d.d3d12CoreLoaded ? "true" : "false");
+    s += ",\"agility_sdk_d3d12core_loaded\":" + std::string(d.agilitySdkD3D12CoreLoaded ? "true" : "false");
+    s += ",\"d3d12core_module_path\":\"" + EscapeJson(d.d3d12CoreModulePath) + "\"";
+    s += ",\"dxgi_factory_hresult\":\"" + FormatHex32(static_cast<uint32_t>(d.dxgiFactoryHr)) + "\"";
+    s += ",\"adapters\":[";
+    for (size_t i = 0; i < d.adapters.size(); ++i) {
+        const auto& a = d.adapters[i];
+        if (i > 0) s += ",";
+        s += "{\"index\":" + std::to_string(a.index);
+        s += ",\"description\":\"" + EscapeJson(a.description) + "\"";
+        s += ",\"vendor_id\":\"" + FormatHex16(a.vendorId) + "\"";
+        s += ",\"device_id\":\"" + FormatHex16(a.deviceId) + "\"";
+        s += ",\"flags\":" + std::to_string(a.flags);
+        s += ",\"is_software\":" + std::string(a.isSoftware ? "true" : "false");
+        s += ",\"d3d12_create_device_hresult\":\"" + FormatHex32(static_cast<uint32_t>(a.createDeviceHr)) + "\"";
+        s += "}";
+    }
+    s += "]";
+    s += ",\"rhi_device_created\":" + std::string(d.rhiDeviceCreated ? "true" : "false");
+    s += ",\"rhi_queue_created\":" + std::string(d.rhiQueueCreated ? "true" : "false");
+    if (d.hasTimestampFreqHr) {
+        s += ",\"get_timestamp_frequency_hresult\":\"" + FormatHex32(static_cast<uint32_t>(d.timestampFreqHr)) + "\"";
+    } else {
+        s += ",\"get_timestamp_frequency_hresult\":null";
+    }
+    s += ",\"get_timestamp_frequency_hz\":" + std::to_string(static_cast<unsigned long long>(d.timestampFreqHz));
+    s += "}";
+    return s;
+}
+
+std::string BuildResultJson(
+    const std::string& adapterName,
+    const std::string& adapterKind,
+    const std::string& driverVersion,
+    uint64_t freqHz,
+    size_t sampleCount,
+    const std::string& samplesJson,
+    const std::string& p95Json,
+    bool pass,
+    const std::string& reason,
+    const std::string& diagJson) {
+    std::string out = "{";
+    out += "\"backend\":\"d3d12\"";
+    out += ",\"adapter\":\"" + EscapeJson(adapterName) + "\"";
+    out += ",\"adapter_kind\":\"" + EscapeJson(adapterKind) + "\"";
+    out += ",\"driver\":\"" + EscapeJson(driverVersion) + "\"";
+    out += ",\"queue_frequency_hz\":" + std::to_string(static_cast<unsigned long long>(freqHz));
+    out += ",\"sample_count\":" + std::to_string(sampleCount);
+    out += ",\"samples_ms\":" + samplesJson;
+    out += ",\"p95_ms\":" + p95Json;
+    out += ",\"pass\":" + std::string(pass ? "true" : "false");
+    if (!reason.empty()) {
+        out += ",\"reason\":\"" + EscapeJson(reason) + "\"";
+    }
+    out += ",\"diagnostics\":" + diagJson;
+    out += "}";
+    return out;
+}
+
 void EmitJson(const std::string& outPath, const std::string& json) {
     std::printf("%s\n", json.c_str());
     if (!outPath.empty()) {
@@ -115,31 +288,26 @@ int main(int argc, char** argv) {
         driverVersion = QueryDriverVersion(adapter);
     }
 
+    const D3D12Diagnostics diag = CollectDiagnostics(device, queue);
+    const std::string diagJson = SerializeDiagnosticsJson(diag);
+
     if (!device || !queue || freqHz == 0) {
-        char buf[512];
-        std::snprintf(
-            buf, sizeof(buf),
-            "{\"backend\":\"d3d12\",\"adapter\":\"%s\",\"adapter_kind\":\"%s\",\"driver\":\"%s\","
-            "\"queue_frequency_hz\":%llu,\"sample_count\":0,\"samples_ms\":[],\"p95_ms\":null,"
-            "\"pass\":false,\"reason\":\"D3D12 device/queue/timestamp frequency unavailable\"}",
-            EscapeJson(adapterName).c_str(), adapterKind.c_str(), EscapeJson(driverVersion).c_str(),
-            static_cast<unsigned long long>(freqHz));
-        EmitJson(outPath, buf);
+        std::string reason;
+        if (!device) {
+            reason = "D3D12 device unavailable (D3D12Device::GetNativeDevice returned null)";
+        } else if (!queue) {
+            reason = "D3D12 graphics queue unavailable (D3D12Device::GetGraphicsQueue returned null)";
+        } else {
+            reason = "D3D12 timestamp frequency unavailable (GetTimestampFrequency returned 0 or failed)";
+        }
+        EmitJson(outPath, BuildResultJson(adapterName, adapterKind, driverVersion, freqHz, 0, "[]", "null", false, reason, diagJson));
         return 1;
     }
 
     constexpr uint32_t kIterations = 8;
     d3d12::D3D12QueryPool queryPool;
     if (!queryPool.Initialize(device, QueryType::Timestamp, kIterations * 2, freqHz)) {
-        char buf[512];
-        std::snprintf(
-            buf, sizeof(buf),
-            "{\"backend\":\"d3d12\",\"adapter\":\"%s\",\"adapter_kind\":\"%s\",\"driver\":\"%s\","
-            "\"queue_frequency_hz\":%llu,\"sample_count\":0,\"samples_ms\":[],\"p95_ms\":null,"
-            "\"pass\":false,\"reason\":\"D3D12QueryPool::Initialize failed\"}",
-            EscapeJson(adapterName).c_str(), adapterKind.c_str(), EscapeJson(driverVersion).c_str(),
-            static_cast<unsigned long long>(freqHz));
-        EmitJson(outPath, buf);
+        EmitJson(outPath, BuildResultJson(adapterName, adapterKind, driverVersion, freqHz, 0, "[]", "null", false, "D3D12QueryPool::Initialize failed", diagJson));
         return 2;
     }
 
@@ -152,7 +320,7 @@ int main(int argc, char** argv) {
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
         !fenceEvent) {
         if (fenceEvent) CloseHandle(fenceEvent);
-        EmitJson(outPath, "{\"backend\":\"d3d12\",\"pass\":false,\"sample_count\":0,\"p95_ms\":null,\"reason\":\"D3D12 command/fence creation failed\"}");
+        EmitJson(outPath, BuildResultJson(adapterName, adapterKind, driverVersion, freqHz, 0, "[]", "null", false, "D3D12 command/fence creation failed", diagJson));
         return 3;
     }
     cmdList->Close();
@@ -177,7 +345,7 @@ int main(int argc, char** argv) {
         FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&dstBuf)))) {
         CloseHandle(fenceEvent);
-        EmitJson(outPath, "{\"backend\":\"d3d12\",\"pass\":false,\"sample_count\":0,\"p95_ms\":null,\"reason\":\"D3D12 buffer creation failed\"}");
+        EmitJson(outPath, BuildResultJson(adapterName, adapterKind, driverVersion, freqHz, 0, "[]", "null", false, "D3D12 buffer creation failed", diagJson));
         return 4;
     }
 
@@ -253,20 +421,20 @@ int main(int argc, char** argv) {
         std::snprintf(p95Buf, sizeof(p95Buf), "null");
     }
 
-    char outBuf[2048];
-    std::snprintf(
-        outBuf, sizeof(outBuf),
-        "{\"backend\":\"d3d12\",\"adapter\":\"%s\",\"adapter_kind\":\"%s\",\"driver\":\"%s\","
-        "\"queue_frequency_hz\":%llu,\"sample_count\":%zu,\"samples_ms\":%s,\"p95_ms\":%s,\"pass\":%s}",
-        EscapeJson(adapterName).c_str(),
-        adapterKind.c_str(),
-        EscapeJson(driverVersion).c_str(),
-        static_cast<unsigned long long>(freqHz),
-        samplesMs.size(),
-        samplesJson.c_str(),
-        p95Buf,
-        ok ? "true" : "false");
-    EmitJson(outPath, outBuf);
+    const std::string failReason = ok ? "" : "D3D12 timestamp query produced 0 valid samples";
+    EmitJson(
+        outPath,
+        BuildResultJson(
+            adapterName,
+            adapterKind,
+            driverVersion,
+            freqHz,
+            samplesMs.size(),
+            samplesJson,
+            p95Buf,
+            ok,
+            failReason,
+            diagJson));
     return ok ? 0 : 5;
 }
 

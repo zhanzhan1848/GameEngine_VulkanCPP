@@ -848,7 +848,13 @@ jobs:
             $vkOut = & $vkExe --prefer-hardware
             $vkRc = $LASTEXITCODE
             if ($vkOut) {
-              ($vkOut -join "`n") | Out-File -FilePath $vkJson -Encoding utf8
+              $vkText = ($vkOut -join "`n") + "`n"
+              Write-Output $vkText
+              [System.IO.File]::WriteAllText(
+                (Join-Path (Get-Location).Path $vkJson),
+                $vkText,
+                (New-Object System.Text.UTF8Encoding($false))
+              )
             }
           } else {
             Write-Output '::error::UnitVulkanOffscreenSmoke.exe not found'
