@@ -696,8 +696,10 @@ bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u
         desc.layout = global_set_layout_;
         global_ds_[i] = device_->CreateDescriptorSet(desc);
 
-        desc.layout = lighting_set_layout_;
-        lighting_ds_[i] = device_->CreateDescriptorSet(desc);
+        if (device_->GetPlatform() != RHIPlatform::D3D12) {
+            desc.layout = lighting_set_layout_;
+            lighting_ds_[i] = device_->CreateDescriptorSet(desc);
+        }
 
         // T4.6.5 part 4 Path B: Vulkan-only compute descriptor sets.
         if (device_->GetPlatform() == RHIPlatform::Vulkan) {
@@ -731,6 +733,9 @@ bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u
     }
 
     initialized_ = true;
+    if (device_->GetPlatform() == RHIPlatform::D3D12 && !SetBuiltinPipeline(BuiltinScenePipeline::Forward)) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Failed to initialize D3D12 editor viewport lighting\n";
+    }
     PRIMAL_LOG_STREAM(Info, "Render") << "[ForwardSceneRenderer] Initialized (" << render_width << "x" << render_height << ")" << std::endl;
     return true;
 }
@@ -949,7 +954,7 @@ void ForwardSceneRenderer::CreateDescriptorLayouts() {
     // them as `texture_depth_2d` — WebGPU rejects binding a depth-format
     // texture to a regular Float-sampled slot. Irradiance/prefilter (8/9) are
     // cube maps: isCube=true so Dawn creates a CubeView dimension.
-    {
+    if (device_->GetPlatform() != RHIPlatform::D3D12) {
         const auto depthType = device_->GetPlatform() == RHIPlatform::Dawn
             ? DescriptorType::SampledDepthImage : DescriptorType::SampledImage;
         DescriptorSetLayoutBinding bindings[] = {
@@ -1095,7 +1100,7 @@ void ForwardSceneRenderer::CreateShaders() {
         // entry name "deferred_lighting_cs" is rewritten inside `load` for this
         // specific file/stage combination (see load lambda above).
         lighting_cs_ = load("DeferredLighting", "deferred_lighting_cs", ShaderStage::Compute);
-    } else {
+    } else if (platform != RHIPlatform::D3D12) {
         lighting_vs_ = load("DeferredLighting", "vertexMain", ShaderStage::Vertex);
         lighting_ps_ = load("DeferredLighting", "fragmentLighting_v3", ShaderStage::Pixel);
     }
@@ -1374,7 +1379,7 @@ void ForwardSceneRenderer::CreatePipelines() {
         desc.computeShader = lighting_cs_;
         desc.threadGroupSize = {8, 8, 1};
         lighting_pipeline_ = device_->CreateComputePipeline(desc);
-    } else {
+    } else if (device_->GetPlatform() != RHIPlatform::D3D12) {
         lighting_layout_ = device_->CreatePipelineLayout({1, &lighting_set_layout_});
 
         GraphicsPipelineDesc desc{};
@@ -3280,7 +3285,8 @@ ShaderHandle ForwardSceneRenderer::LoadBuiltinFragment(const char* sourceName, c
 bool ForwardSceneRenderer::SetBuiltinPipeline(BuiltinScenePipeline preset) {
     const auto id = static_cast<unsigned>(preset);
     if (!initialized_ || id >= std::size(presets_)) return false;
-    if (preset == BuiltinScenePipeline::Forward) {
+    const bool forward = preset == BuiltinScenePipeline::Forward;
+    if (forward && device_->GetPlatform() != RHIPlatform::D3D12) {
         active_preset_ = preset;
         return true;
     }
@@ -3303,6 +3309,12 @@ bool ForwardSceneRenderer::SetBuiltinPipeline(BuiltinScenePipeline preset) {
         const char* source = device_->GetPlatform() == RHIPlatform::Vulkan ? "DeferredMultiLightArray" : "DeferredMultiLight";
         if (!prepare(multi_light_, source, "DeferredMultiLight", "ForwardScene/DeferredMultiLight",
                      multi_light_layout_, DataFormat::RGBA16_Float)) return false;
+        // D3D12 uses the editor multi-light shader for Forward as well. Its
+        // descriptor layout matches the editor GBuffer and light inputs.
+        if (forward) {
+            active_preset_ = preset;
+            return true;
+        }
         const char* display = nullptr;
         switch (preset) {
             case BuiltinScenePipeline::DeferredShadowMultiLight: display = "DisplayHDR"; break;
@@ -3415,7 +3427,9 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
     }
 
     const bool screenSpaceGI = active_preset_ == BuiltinScenePipeline::DynamicGI;
-    const bool multiLight = active_preset_ != BuiltinScenePipeline::Forward && !screenSpaceGI;
+    const bool multiLight = !screenSpaceGI && (active_preset_ != BuiltinScenePipeline::Forward ||
+                                              device_->GetPlatform() == RHIPlatform::D3D12);
+    if (multiLight && multi_light_.pipeline == handles::INVALID_PIPELINE) return;
 
     // Debug: first frame only
     static bool first_frame = true;
