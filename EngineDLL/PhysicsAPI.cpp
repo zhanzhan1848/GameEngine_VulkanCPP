@@ -113,6 +113,7 @@ simulation::body_desc to_body_desc(const PhysicsBodyDescPod* p)
 // 键 = id::index(entity_id)（槽位索引，无代数位）——MaterializeAll（遍历索引）
 // 与 C# 查询（完整 id）两条路径必须一致
 std::unordered_map<id::id_type, u64> g_materialized_bodies;
+std::unordered_map<id::id_type, u64> g_entity_characters;
 
 game_entity::entity entity_from_raw(id::id_type id)
 {
@@ -191,6 +192,7 @@ EDITOR_INTERFACE void PhysicsShutdown(void)
 {
     pfx::interop::physics_bindings::get().clear();   // 刚体化粒子的绑定连带处置
     simulation::shutdown();
+    g_entity_characters.clear();
 }
 
 EDITOR_INTERFACE u32 PhysicsSetRunning(u32 running)
@@ -276,8 +278,6 @@ EDITOR_INTERFACE u64 PhysicsBodyCreate(const PhysicsBodyDescPod* in_desc)
 // body 路径）；实体→角色映射由本层持有（Lua 的 character 表按当前实体解析）。
 
 namespace {
-std::unordered_map<id::id_type, u64> g_entity_characters;
-
 simulation::character_desc to_character_desc(id::id_type entity_id, const f32* p)
 {
     simulation::character_desc d{};
@@ -311,6 +311,25 @@ EDITOR_INTERFACE u32 PhysicsCharacterMoveEntity(id::id_type entity_id, f32 dir_x
     const auto it = g_entity_characters.find(id::index(entity_id));
     if (it == g_entity_characters.end()) return 0;
     return simulation::character_move_intent(it->second, dir_x, dir_z) ? 1u : 0u;
+}
+
+// Same metre-based parameter array as PhysicsCharacterCreateEntity, with XYZ
+// interpreted as a spawn foot position. Returns unavailable/ready/no floor/blocked (0..3).
+EDITOR_INTERFACE u32 PhysicsCharacterSpawnEntity(id::id_type entity_id, const f32* characterParams)
+{
+    if (!characterParams || !primal::id::is_valid(entity_id) ||
+        !game_entity::entity{ game_entity::entity_id{ entity_id } }.is_valid() ||
+        g_entity_characters.count(id::index(entity_id))) return 0;
+    u64 cid{};
+    const auto result = simulation::character_create_on_floor(to_character_desc(entity_id, characterParams), cid);
+    if (cid) g_entity_characters[id::index(entity_id)] = cid;
+    return static_cast<u32>(result);
+}
+
+EDITOR_INTERFACE u32 PhysicsCharacterStepEntity(id::id_type entity_id, f32 seconds, f32 dir_x, f32 dir_z, u32 jump)
+{
+    const auto it = g_entity_characters.find(id::index(entity_id));
+    return it != g_entity_characters.end() && simulation::character_step(it->second, seconds, dir_x, dir_z, jump != 0);
 }
 
 // outState 8 浮数：[posX, posY, posZ, grounded(0/1), hSpeed, stuck(0/1), intentX, intentZ]
@@ -469,8 +488,14 @@ EDITOR_INTERFACE u64 PhysicsBodyCreateMesh(PhysicsBodyDescPod* desc, const f32* 
 {
     if (!desc || !vertices || !indices) return 0;
     simulation::body_desc d = to_body_desc(desc);
-    return simulation::body_create_mesh(d, reinterpret_cast<const math::v3*>(vertices), vertex_count,
-                                        indices, index_count);
+    // The ABI passes tightly packed XYZ triples. Native v3 can have SIMD padding.
+    std::vector<math::v3> positions;
+    positions.reserve(vertex_count);
+    for (u32 i = 0; i < vertex_count; ++i) {
+        const auto* xyz = vertices + 3ull * i;
+        positions.push_back(math::v3{xyz[0], xyz[1], xyz[2]});
+    }
+    return simulation::body_create_mesh(d, positions.data(), vertex_count, indices, index_count);
 }
 
 // --- 组件导出（M2-D）---------------------------------------------------------

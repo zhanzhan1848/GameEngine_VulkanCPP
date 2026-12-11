@@ -178,6 +178,10 @@ struct character_state
 };
 
 u64  character_create(const character_desc& d);
+// Play's swept capsule uses a foot anchor and advances with the viewport clock.
+enum class character_spawn_result : u32 { unavailable, ready, no_floor, obstructed };
+character_spawn_result character_create_on_floor(const character_desc& d, u64& id);
+bool character_step(u64 id, f32 dt, f32 dir_x, f32 dir_z, bool jump);
 bool character_remove(u64 id);
 /// <summary>设置移动意图（世界空间 XZ 方向；零向量=停止）。自动归一化。</summary>
 bool character_move_intent(u64 id, f32 dir_x, f32 dir_z);

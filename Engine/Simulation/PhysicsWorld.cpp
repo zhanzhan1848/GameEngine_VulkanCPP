@@ -21,6 +21,7 @@
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Body/BodyManager.h>
+#include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
@@ -29,7 +30,9 @@
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Core/TempAllocator.h>
 
 #include <cstdarg>
@@ -109,6 +112,9 @@ struct world_state
         math::v3   last_probe_pos{};    // 卡住检测采样点
         f32        probe_timer{ 0.f };  // 距上次采样秒数
         bool       stuck{ false };
+        JPH::Ref<JPH::CharacterVirtual> motor;
+        game_entity::entity owner{};
+        f32        horizontal_speed{};
     };
     std::unordered_map<u64, character_record>   characters;
     u64                                          next_character_id{ 1 };
@@ -397,6 +403,7 @@ void shutdown()
     if (!ws.initialized) return;
 
     // Jolt 顺序：先销毁 PhysicsSystem（其 body 池引用 factory 注册的类型），再拆 factory。
+    ws.characters.clear();
     ws.system.reset();
     ws.jobs_single.reset();
     ws.jobs_mt.reset();
@@ -1007,7 +1014,7 @@ bool character_remove(u64 id)
     world_state& ws = state();
     const auto it = ws.characters.find(id);
     if (it == ws.characters.end()) return false;
-    const bool ok = body_remove(it->second.body);
+    const bool ok = it->second.motor || body_remove(it->second.body);
     ws.characters.erase(it);
     return ok;
 }
@@ -1027,12 +1034,99 @@ bool character_move_intent(u64 id, f32 dir_x, f32 dir_z)
     return true;
 }
 
+struct play_solid_body_filter final : JPH::BodyFilter
+{
+    bool ShouldCollideLocked(const JPH::Body& body) const override
+    {
+        return body.IsStatic() && !body.IsSensor();
+    }
+};
+
+character_spawn_result character_create_on_floor(const character_desc& d, u64& id)
+{
+    auto& ws = state();
+    id = 0;
+    if (!ws.initialized || d.radius <= 0 || d.height <= 2 * d.radius || d.walk_speed <= 0)
+        return character_spawn_result::unavailable;
+
+    auto& system = *ws.system;
+    const auto broadphase = system.GetDefaultBroadPhaseLayerFilter(layers::kDynamic);
+    const auto layer_filter = system.GetDefaultLayerFilter(layers::kDynamic);
+    const play_solid_body_filter solid;
+    const JPH::RRayCast ray{ JPH::RVec3(d.position.x, d.position.y + 0.35f, d.position.z),
+                           JPH::Vec3(0, -1.1f, 0) };
+    JPH::RayCastResult hit;
+    if (!system.GetNarrowPhaseQuery().CastRay(ray, hit, broadphase, layer_filter, solid))
+        return character_spawn_result::no_floor;
+    const JPH::RVec3 feet = ray.GetPointOnRay(hit.mFraction);
+
+    JPH::CharacterVirtualSettings settings;
+    settings.mShape = new JPH::RotatedTranslatedShape(JPH::Vec3(0, d.height * 0.5f, 0), JPH::Quat::sIdentity(),
+        new JPH::CapsuleShape(d.height * 0.5f - d.radius, d.radius));
+    settings.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -d.radius);
+    JPH::Ref<JPH::CharacterVirtual> motor = new JPH::CharacterVirtual(&settings, feet, JPH::Quat::sIdentity(), &system);
+    motor->RefreshContacts(broadphase, layer_filter, solid, {}, *ws.temp);
+    for (const auto& contact : motor->GetActiveContacts())
+        if (contact.mDistance < -0.015f)
+            return character_spawn_result::obstructed;
+    if (motor->GetGroundState() != JPH::CharacterBase::EGroundState::OnGround)
+        return character_spawn_result::no_floor;
+
+    id = ws.next_character_id++;
+    auto& ch = ws.characters[id];
+    ch.motor = std::move(motor);
+    ch.owner = d.owner;
+    ch.speed = d.walk_speed;
+    if (d.owner.is_valid())
+        transform::set_position(d.owner.transform(), { f32(feet.GetX()), f32(feet.GetY()), f32(feet.GetZ()) });
+    return character_spawn_result::ready;
+}
+
+bool character_step(u64 id, f32 dt, f32 dir_x, f32 dir_z, bool jump)
+{
+    auto& ws = state();
+    const auto it = ws.characters.find(id);
+    if (it == ws.characters.end() || !it->second.motor || dt <= 0) return false;
+    character_move_intent(id, dir_x, dir_z);
+    auto& ch = it->second;
+    auto& motor = *ch.motor;
+    const auto before = motor.GetPosition();
+    const auto gravity = ws.system->GetGravity();
+    const auto motion = motor.GetLinearVelocity();
+    const bool grounded = motor.GetGroundState() == JPH::CharacterBase::EGroundState::OnGround && motion.GetY() <= 0;
+    const bool lift = grounded && jump;
+    const float vertical = grounded ? (lift ? 4.4f : 0.f) : motion.GetY();
+    motor.SetLinearVelocity(motor.CancelVelocityTowardsSteepSlopes(JPH::Vec3(
+        ch.intent.x * ch.speed, vertical + gravity.GetY() * dt, ch.intent.z * ch.speed)));
+    JPH::CharacterVirtual::ExtendedUpdateSettings walk;
+    walk.mWalkStairsStepUp = JPH::Vec3(0, 0.32f, 0);
+    walk.mStickToFloorStepDown = JPH::Vec3(0, -0.32f, 0);
+    motor.ExtendedUpdate(dt, gravity, walk, ws.system->GetDefaultBroadPhaseLayerFilter(layers::kDynamic),
+        ws.system->GetDefaultLayerFilter(layers::kDynamic), play_solid_body_filter{}, {}, *ws.temp);
+    const auto feet = motor.GetPosition();
+    const auto delta = JPH::Vec3(feet - before);
+    ch.horizontal_speed = std::hypot(delta.GetX(), delta.GetZ()) / dt;
+    if (ch.owner.is_valid())
+        transform::set_position(ch.owner.transform(), { f32(feet.GetX()), f32(feet.GetY()), f32(feet.GetZ()) });
+    return true;
+}
+
 bool character_get_state(u64 id, character_state& out)
 {
     world_state& ws = state();
     const auto it = ws.characters.find(id);
     if (it == ws.characters.end()) return false;
     const world_state::character_record& ch = it->second;
+    if (ch.motor) {
+        const auto feet = ch.motor->GetPosition();
+        out.position = { f32(feet.GetX()), f32(feet.GetY()), f32(feet.GetZ()) };
+        out.grounded = ch.motor->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround &&
+            ch.motor->GetLinearVelocity().GetY() <= 0;
+        out.horizontal_speed = ch.horizontal_speed;
+        out.stuck = (ch.intent.x != 0 || ch.intent.z != 0) && ch.horizontal_speed < 0.1f;
+        out.intent = ch.intent;
+        return true;
+    }
 
     JPH::BodyID jid{};
     game_entity::entity owner{};

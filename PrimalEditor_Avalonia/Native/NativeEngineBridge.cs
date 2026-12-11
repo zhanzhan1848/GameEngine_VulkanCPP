@@ -880,6 +880,9 @@ public static class NativeEngineBridge
         float speed, float startTime, uint playing, uint loop);
 
     [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint SetEntityAnimationClip(ulong entity, uint clipIndex, uint loop);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void DestroyAnimationResource(ulong id, uint isSkeleton);
 
     [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
@@ -1016,6 +1019,9 @@ public static class NativeEngineBridge
 
     internal static bool SetPlayCameraCollision(uint[] meshIds) =>
         PipelineSetPlayCameraCollision(meshIds, (uint)meshIds.Length) != 0;
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern ulong PipelineCreatePlayMeshBody(uint[] meshIds, uint count);
 
     [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
     internal static extern float PipelineTracePlayCameraCollision(float[] origin, float[] direction, float maxDistance);
@@ -1500,9 +1506,9 @@ public static class NativeEngineBridge
     }
 
     [DllImport("PrimalEngine", EntryPoint = "SetEntityTransform", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void _SetEntityTransform(uint entityId, float[] position, float[] rotation, float[] scale);
+    private static extern void _SetEntityTransform(uint entityId, float[]? position, float[]? rotation, float[]? scale);
 
-    public static void SetEntityTransform(uint entityId, float[] position, float[] rotation, float[] scale)
+    public static void SetEntityTransform(uint entityId, float[]? position, float[]? rotation, float[]? scale)
     {
         if (!_isLoaded) return;
         try
@@ -1974,6 +1980,23 @@ public static class NativeEngineBridge
         try { return _PhysicsMaterializeAll(); }
         catch (Exception ex) { Logger.Error("PhysicsMaterializeAll failed", ex); return 0; }
     }
+
+    internal enum PlayerSpawnResult : uint { Unavailable, Ready, NoFloor, Obstructed }
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern PlayerSpawnResult PhysicsCharacterSpawnEntity(uint entity, float[] parameters);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint PhysicsCharacterStepEntity(uint entity, float seconds, float worldX, float worldZ, uint jump);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint PhysicsCharacterGetEntityState(uint entity, [Out] float[] state);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void PhysicsCharacterRemoveEntity(uint entity);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint PhysicsBodyRemove(ulong body);
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsEntityBody", CallingConvention = CallingConvention.Cdecl)]
     private static extern ulong _PhysicsEntityBody(uint entityId);

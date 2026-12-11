@@ -1,0 +1,111 @@
+name: Sponza viewport phase 2
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/sponza-viewport-p2.yml'
+      - 'Engine/Graphics/RenderPipeline/StandardRenderPipeline.*'
+      - 'Engine/Simulation/**'
+      - 'EngineDLL/PhysicsAPI.cpp'
+      - 'EngineDLL/AnimationAPI.*'
+      - 'EngineDLL/RenderPipelineAPI.cpp'
+      - 'EngineTest/PhysicsTests/**'
+      - 'PrimalEditor_Avalonia/Native/**'
+      - 'PrimalEditor_Avalonia/Views/Engine3D/**'
+      - 'PrimalEditor_Avalonia/Views/WorldEditorView.axaml'
+      - 'PrimalEditor_Avalonia/Entities/SceneDefaults.cs'
+      - 'PrimalEditor_Avalonia/Cli/RunCommands.cs'
+      - 'Testing/CharacterAnimation/e2e_sponza_locomotion.py'
+      - 'Testing/CharacterAnimation/e2e_sponza_editor.py'
+      - 'scripts/prepare_default_play.py'
+      - 'asset-manifests/sponza.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-character:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Editor scene, CLI, and fixed-step contracts
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter 'FullyQualifiedName~Cli|FullyQualifiedName~SceneRuntimeSynchronizerTests|FullyQualifiedName~SceneDefaultsTests|FullyQualifiedName~ViewportSimulationClockTests'
+      - name: Build and test the native Jolt controllers
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
+          bash scripts/ci_meshopt_fallback.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev libvolk-dev glslang-tools
+          cmake -S . -B build-sponza-p2 -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=ON
+          cmake --build build-sponza-p2 --parallel 4 --target TestPhysicsCharacter TestPhysicsJoints TestPhysicsSimulation
+          ctest --test-dir build-sponza-p2 -R '^(UnitTestPhysicsCharacter|UnitTestPhysicsJoints|UnitPhysicsSimulation)$' --output-on-failure --no-tests=error
+
+  windows-sponza-collision:
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+      PRIMAL_PLAY_ASSETS: https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev
+    steps:
+      - name: Check out the pushed commit
+        shell: powershell
+        run: |
+          if (!(Test-Path .git)) {
+            git init
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git fetch --depth 1 origin $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git checkout --detach --force FETCH_HEAD
+          exit $LASTEXITCODE
+      - name: Build EngineDLL and native physics tests
+        shell: powershell
+        run: |
+          git submodule update --init --recursive --depth 1 third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder third_party/pmp-library
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdk = @()
+          if ($env:PRIMAL_CI_SDK_MODULES) { $sdk += "-DCMAKE_MODULE_PATH=$($env:PRIMAL_CI_SDK_MODULES -replace '\\','/')" }
+          cmake -S . -B build-sponza-p2 -G "Visual Studio 17 2022" -A x64 -DENABLE_VULKAN=ON -DENABLE_D3D12=ON -DBUILD_CONTENT_TOOLS=OFF -DPRIMAL_BUILD_PLAYER=OFF @sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-sponza-p2 --target EngineDLL TestPhysicsCharacter TestPhysicsJoints TestPhysicsSimulation --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-sponza-p2 -C Release -R '^(UnitTestPhysicsCharacter|UnitTestPhysicsJoints|UnitPhysicsSimulation)$' --output-on-failure --no-tests=error
+      - name: Check real Sponza movement, jumping, spawn clearance, and exit limits
+        shell: powershell
+        env:
+          PRIMAL_P2_WORK: ${{ runner.temp }}/sponza-p2-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          python -m pip install Pillow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/fetch_assets.py --manifest asset-manifests/sponza.json --root "$env:PRIMAL_P2_WORK" fetch sponza-play-p1 --source "$env:PRIMAL_PLAY_ASSETS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $source = Join-Path $env:PRIMAL_P2_WORK EngineTest/assets/SponzaTangentFrames.model
+          $project = Join-Path $env:PRIMAL_P2_WORK project
+          @'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import sys
+          sys.path.insert(0, 'scripts')
+          from prepare_default_play import make_project
+          with TemporaryDirectory() as scratch:
+              make_project(Path(sys.argv[1]), Path(sys.argv[2]), Path(scratch))
+          '@ | python - $source $project
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python Testing/CharacterAnimation/e2e_sponza_locomotion.py --engine Windows/Release/EngineDLL.dll --project $project --source $source --output "$env:PRIMAL_P2_WORK/locomotion.json"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sponza-locomotion-windows
+          path: ${{ runner.temp }}/sponza-p2-${{ github.run_id }}-${{ github.run_attempt }}/locomotion.json
+          if-no-files-found: error
+          retention-days: 3

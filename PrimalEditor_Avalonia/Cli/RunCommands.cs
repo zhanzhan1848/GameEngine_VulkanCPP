@@ -141,8 +141,9 @@ public sealed class RunCommands
             recordDir = RuntimeLauncher.ResolveRecordDirectory(worldEditor.Project.Path, worldEditor.ActiveScene!.Name);
             viewport.StartPreviewFrameCapture(recordDir, frames);
         }
-        var playerId = worldEditor.SceneSynchronizer.PlayPlayer;
-        var cameraId = worldEditor.SceneSynchronizer.PlayCamera;
+        var session = worldEditor.SceneSynchronizer;
+        var playerId = session.PlayPlayer;
+        var cameraId = session.PlayCamera;
         var player = NativeEngineBridge.GetEntityPosition(playerId);
         var camera = NativeEngineBridge.GetEntityPosition(cameraId);
         return new
@@ -155,6 +156,12 @@ public sealed class RunCommands
             cameraEntityId = cameraId,
             playerPosition = new[] { player.x, player.y, player.z },
             cameraPosition = new[] { camera.x, camera.y, camera.z },
+            hasCharacter = session.PlayHasCharacter,
+            grounded = session.PlayGrounded,
+            horizontalSpeed = session.PlayHorizontalSpeed,
+            animationClip = session.PlayAnimationClip,
+            spawnWarning = session.PlaySpawnWarning,
+            inputCaptured = viewport.IsPlayInputCaptured,
             renderPreset = worldEditor.EditorRenderModeIndex,
             record,
             recordDir,

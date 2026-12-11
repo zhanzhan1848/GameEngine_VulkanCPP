@@ -42,6 +42,7 @@
 // 头之后。其完整类型仅为下方 GIBakeStaticProbes 的 ProbeBakingScene/Params。
 #include "Graphics/Lumen/StaticProbe/StaticProbeBaker.h"
 #include "Content/ContentToEngine.h"
+#include "Graphics/Utilities/GeometryFirstHit.h"
 #include <cmath>
 #include <array>
 #include <cstdio>
@@ -478,6 +479,36 @@ EDITOR_INTERFACE u32 PipelineIsEditorMode() {
 EDITOR_INTERFACE u32 PipelineSetPlayCameraCollision(const u32* meshes, u32 count) {
     auto* p = GetStdPipeline();
     return p && (meshes || !count) && p->SetPlayCameraCollision(meshes, count);
+}
+
+// Turn the selected render proxies (including their mesh parts) into a single
+// Jolt static surface in world metres. The Play session owns the returned body.
+EDITOR_INTERFACE u64 PipelineCreatePlayMeshBody(const u32* meshes, u32 count) {
+    auto* pipeline = GetStdPipeline();
+    if (!pipeline || !meshes || !count) return 0;
+    const auto geometry = pipeline->CollectPlayGeometry({meshes, count});
+    std::vector<primal::math::v3> vertices;
+    std::vector<u32> indices;
+    for (const auto& instance : geometry) {
+        if (!instance.mesh) return 0;
+        for (const auto& triangle : instance.mesh->triangles) {
+            const primal::math::v4 corner{triangle.a[0], triangle.a[1], triangle.a[2], 1.f};
+            const auto a = instance.world * corner;
+            const auto b = instance.world * (corner + primal::math::v4{triangle.e1[0], triangle.e1[1], triangle.e1[2], 0.f});
+            const auto c = instance.world * (corner + primal::math::v4{triangle.e2[0], triangle.e2[1], triangle.e2[2], 0.f});
+            const auto base = static_cast<u32>(vertices.size());
+            vertices.push_back(primal::math::v3{a.x, a.y, a.z});
+            vertices.push_back(primal::math::v3{b.x, b.y, b.z});
+            vertices.push_back(primal::math::v3{c.x, c.y, c.z});
+            indices.insert(indices.end(), {base, base + 1, base + 2});
+        }
+    }
+    if (indices.empty()) return 0;
+    simulation::body_desc body{};
+    body.m = simulation::body_desc::mode::static_body;
+    body.layer = simulation::layers::kStatic;
+    return simulation::body_create_mesh(body, vertices.data(), static_cast<u32>(vertices.size()),
+        indices.data(), static_cast<u32>(indices.size()));
 }
 
 // Origin and unit direction are world-space float3. Return the first hit in metres or maxDistance.

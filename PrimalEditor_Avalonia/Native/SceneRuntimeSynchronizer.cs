@@ -46,6 +46,14 @@ public sealed class SceneRuntimeSynchronizer
     internal uint PlayPlayer { get; private set; } = NativeEngineBridge.InvalidEntityId;
     internal uint PlayCamera { get; private set; } = NativeEngineBridge.InvalidEntityId;
     internal uint PlayMesh => _bridge.TryGetRenderMeshEntityId(PlayPlayer) ?? NativeEngineBridge.InvalidEntityId;
+    internal bool PlayHasCharacter { get; private set; }
+    internal string? PlaySpawnWarning { get; private set; }
+    internal uint PlayAnimationClip { get; private set; }
+    internal bool PlayGrounded => PlayHasCharacter && _playCharacterState[3] != 0;
+    internal float PlayHorizontalSpeed => _playCharacterState[4];
+    private readonly float[] _playCharacterState = new float[8];
+    private ulong _playCollisionBody;
+    private float _playFacing, _playLandingTime;
     private (string AssetRoot, ulong Mesh, ulong[] Textures)? _defaultRobot;
     private readonly List<GameEntity> _hiddenPlayHelpers = new();
     internal const float PlayCameraFov = 48f * MathF.PI / 180f;
@@ -557,6 +565,45 @@ public sealed class SceneRuntimeSynchronizer
                 [0, pose.RotationY, 0], [1, 1, 1]);
             if (!_bridge.AddEntityAnimation(PlayPlayer, new AnimationPlayerComponent { ClipIndex = 1 }, skeleton, clips))
                 throw new IOException($"Cannot play the robot idle clip from '{clips}' with '{skeleton}'");
+            PlayAnimationClip = 1;
+            _playFacing = pose.RotationY;
+
+            if (!NativeEngineBridge.PhysicsIsInitialized())
+            {
+                if (!NativeEngineBridge.PhysicsInitialize())
+                    throw new InvalidOperationException("无法初始化试玩碰撞");
+                NativeEngineBridge.PhysicsMaterializeAll();
+            }
+
+            var collisionMeshes = _live.Where(e => e.GetComponent<EntityMetadata>()?.Tags
+                    .Contains(SceneDefaults.PlayMeshCollisionTag) == true)
+                .Select(e => _entities.GetEntityId(e.EntityGuid) is { } id ? _bridge.TryGetRenderMeshEntityId(id) : null)
+                .ToArray();
+            if (collisionMeshes.Length > 0)
+            {
+                if (collisionMeshes.Any(id => id == null) || (_playCollisionBody = NativeEngineBridge.PipelineCreatePlayMeshBody(
+                        collisionMeshes.OfType<uint>().ToArray(), (uint)collisionMeshes.Length)) == 0)
+                    throw new InvalidOperationException("无法从已标记的场景网格建立试玩碰撞");
+            }
+            var spawnResult = NativeEngineBridge.PhysicsCharacterSpawnEntity(PlayPlayer,
+                [pose.PositionX, pose.PositionY, pose.PositionZ, 0.29f, 1.8f, 2.4f, 80f, 0f]);
+            var anchor = $"{spawn?.Name ?? "Player Init Point"} ({pose.PositionX:F2}, {pose.PositionY:F2}, {pose.PositionZ:F2})";
+            switch (spawnResult)
+            {
+                case NativeEngineBridge.PlayerSpawnResult.Ready:
+                    PlayHasCharacter = true;
+                    NativeEngineBridge.PhysicsCharacterGetEntityState(PlayPlayer, _playCharacterState);
+                    break;
+                case NativeEngineBridge.PlayerSpawnResult.NoFloor when collisionMeshes.Length == 0:
+                    PlaySpawnWarning = $"{anchor} 附近缺少地面碰撞。当前可预览场景和镜头。";
+                    break;
+                case NativeEngineBridge.PlayerSpawnResult.NoFloor:
+                    throw new InvalidOperationException($"{anchor} 附近没有可站立的落脚面");
+                case NativeEngineBridge.PlayerSpawnResult.Obstructed:
+                    throw new InvalidOperationException($"{anchor} 的四周或头顶净空不足");
+                default:
+                    throw new InvalidOperationException($"无法在 {anchor} 创建试玩角色控制器");
+            }
 
             PlayCamera = _bridge.CreateEntity(0, 0, 0);
             if (PlayCamera == NativeEngineBridge.InvalidEntityId ||
@@ -599,6 +646,23 @@ public sealed class SceneRuntimeSynchronizer
         }
     }
 
+    internal void StepPlayCharacter(float seconds, float worldX, float worldZ, bool jump)
+    {
+        if (!PlayHasCharacter) return;
+        var wasGrounded = PlayGrounded;
+        NativeEngineBridge.PhysicsCharacterStepEntity(PlayPlayer, seconds, worldX, worldZ, jump ? 1u : 0u);
+        NativeEngineBridge.PhysicsCharacterGetEntityState(PlayPlayer, _playCharacterState);
+        _playLandingTime = !PlayGrounded ? 0f : wasGrounded ? MathF.Max(0f, _playLandingTime - seconds) : 0.32f;
+        var clip = !PlayGrounded ? 2u : _playLandingTime > 0f ? 3u : PlayHorizontalSpeed >= 0.15f ? 0u : 1u;
+        if (clip != PlayAnimationClip && NativeEngineBridge.SetEntityAnimationClip(PlayPlayer, clip, clip < 2 ? 1u : 0u) != 0)
+            PlayAnimationClip = clip;
+        if (PlayHorizontalSpeed < 0.15f || (worldX == 0f && worldZ == 0f)) return;
+        var facing = MathF.Atan2(worldX, worldZ);
+        if (facing == _playFacing) return;
+        _playFacing = facing;
+        NativeEngineBridge.SetEntityTransform(PlayPlayer, null, [0f, facing, 0f], null);
+    }
+
     internal void EndPlay()
     {
         if (!IsPlaying) return;
@@ -609,6 +673,13 @@ public sealed class SceneRuntimeSynchronizer
         GameplayNative.GameplayClear();
         GameplayNative.ScriptEndPlaySession();
         NativeEngineBridge.SetPlayCameraCollision([]);
+        if (PlayHasCharacter) NativeEngineBridge.PhysicsCharacterRemoveEntity(PlayPlayer);
+        if (_playCollisionBody != 0) NativeEngineBridge.PhysicsBodyRemove(_playCollisionBody);
+        _playCollisionBody = 0;
+        PlayHasCharacter = false;
+        PlaySpawnWarning = null;
+        Array.Clear(_playCharacterState);
+        _playLandingTime = 0;
         if (PlayCamera != NativeEngineBridge.InvalidEntityId) _bridge.DestroyEntity(PlayCamera);
         if (PlayPlayer != NativeEngineBridge.InvalidEntityId) _bridge.DestroyEntity(PlayPlayer);
         PlayCamera = PlayPlayer = NativeEngineBridge.InvalidEntityId;

@@ -342,12 +342,16 @@
                     DragDrop.AllowDrop="True"
                     DragDrop.Drop="OnAssetDrop"
                     DragDrop.DragOver="OnDragOver">
-                <Grid>
-                    <views3d:EngineViewport3D Name="WorldViewport" MinHeight="200" MinWidth="200"
+                <Grid RowDefinitions="Auto,*">
+                    <Border Padding="10,4" Background="#D92A2A2A" IsHitTestVisible="False"
+                            IsVisible="{Binding #WorldViewport.PlayHint, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                        <TextBlock Text="{Binding #WorldViewport.PlayHint}" Foreground="#FFF3F3F3" TextWrapping="Wrap" />
+                    </Border>
+                    <views3d:EngineViewport3D Name="WorldViewport" Grid.Row="1" MinHeight="200" MinWidth="200"
                                               HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
                                               Background="#FF000000"/>
                     <!-- SIM 未运行提示：粒子碰撞/刚体静默失效的可见化 -->
-                    <Border x:Name="SimInactiveHint" HorizontalAlignment="Center" VerticalAlignment="Top"
+                    <Border x:Name="SimInactiveHint" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Top"
                             Margin="0,8,0,0" Padding="10,4" CornerRadius="3"
                             Background="#CC302020" IsHitTestVisible="False" IsVisible="False">
                         <TextBlock Text="⚠ SIM 未运行 — 粒子碰撞/刚体停用，点击 ▶ Play 启动物理"

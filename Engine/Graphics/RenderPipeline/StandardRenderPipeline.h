@@ -1,5 +1,6 @@
 #pragma once
 #include <future>
+#include <span>
 
 #include "RenderPipeline.h"
 #include "Graphics/Scene/WorldLightSnapshot.h"
@@ -62,6 +63,8 @@ namespace primal::graphics::baking { struct CollectedBakeScene; }
 #include <memory>
 
 namespace primal::graphics {
+
+namespace ray_geometry { struct InstanceInput; }
 
 namespace nanite {
 class GPUCullingPipeline;
@@ -595,6 +598,7 @@ public:
                                    const id::id_type* texture_content_ids,
                                    u32 texture_count);
     void UnregisterMeshEntity(id::id_type entity_id);
+    std::vector<ray_geometry::InstanceInput> CollectPlayGeometry(std::span<const id::id_type> meshes);
     bool SetPlayCameraCollision(const id::id_type* meshes, u32 count);
     float TracePlayCameraCollision(const float* origin, const float* direction, float distance) const;
 

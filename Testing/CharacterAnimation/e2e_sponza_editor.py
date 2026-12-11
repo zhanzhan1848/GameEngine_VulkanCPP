@@ -119,6 +119,8 @@ def main():
                         assert ImageChops.difference(first.convert("RGB"), second.convert("RGB")).getbbox() is None
 
             spawn = next(entity for entity in authored if entity["name"] == "Player Init Point")
+            authored_origin = next(component["position"] for component in spawn["components"]
+                                   if component["type"] == "Transform")
             origin = summary["withoutAuthorCamera"]["playerPosition"]
             clear_eye = summary["withoutAuthorCamera"]["cameraPosition"]
             offset = (1.1, 0, 4.0)
@@ -130,13 +132,25 @@ def main():
             assert math.dist(blocked["cameraPosition"], unobstructed_eye) > 0.15, blocked
             screenshot("column-camera")
             assert require("run.stop")["stopped"]
-            require("entity.set-transform", entityGuid=spawn["entityGuid"], position=origin)
+            require("entity.set-transform", entityGuid=spawn["entityGuid"], position=authored_origin)
             restored = start(0)
             assert math.dist(restored["cameraPosition"], clear_eye) < 1e-4
             assert require("run.stop")["stopped"]
             assert require("scene.tree")["entities"] == authored
             summary["columnCamera"] = blocked
             summary["returnToCourtyard"] = restored
+            if restored.get("hasCharacter"):
+                assert restored["grounded"] and restored["animationClip"] == 1
+                for label, x, z, hint in (("insideColumn", 1.50, 2.06, "净空不足"),
+                                           ("offGround", 0, 15, "没有可站立的落脚面")):
+                    require("entity.set-transform", entityGuid=spawn["entityGuid"], position=[x, authored_origin[1], z])
+                    failed = call("run.launch", mode="surface", renderPreset=0)
+                    assert not failed["ok"] and hint in failed["error"]["hint"], failed
+                    assert not require("run.stop")["stopped"]
+                    summary[label] = failed["error"]
+                require("entity.set-transform", entityGuid=spawn["entityGuid"], position=authored_origin)
+                assert require("scene.tree")["entities"] == authored
+                assert start(0)["hasCharacter"] and require("run.stop")["stopped"]
             (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
             if args.interactive:
                 (output / "socket").write_text(str(socket))

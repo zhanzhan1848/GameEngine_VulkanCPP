@@ -127,6 +127,8 @@ public partial class EngineViewport3D : UserControl
             _inputCapture.PointerWheelChanged += OnPointerWheelChanged;
         }
         KeyDown += OnKeyDown;
+        KeyUp += (_, e) => { if (_runtimePreview) e.Handled = _playKeys.Remove(e.Key); };
+        LostFocus += (_, _) => { if (_runtimePreview) ReleasePlayInput(); };
         Focusable = true;
     }
 
@@ -469,6 +471,12 @@ public partial class EngineViewport3D : UserControl
     private void AdvanceSimulationStep(WorldEditorViewModel world, float stepSeconds)
     {
         NativeEngineBridge.PipelineTick(stepSeconds);
+        var forward = (_playKeys.Contains(Key.W) ? 1 : 0) - (_playKeys.Contains(Key.S) ? 1 : 0);
+        var side = (_playKeys.Contains(Key.D) ? 1 : 0) - (_playKeys.Contains(Key.A) ? 1 : 0);
+        var (sin, cos) = MathF.SinCos(_playViewYaw);
+        world.SceneSynchronizer.StepPlayCharacter(stepSeconds, sin * forward - cos * side,
+            cos * forward + sin * side, _playJumpPressed);
+        _playJumpPressed = false;
         ++_playStep;
         RuntimeStepCompleted?.Invoke(_playStep, stepSeconds, world);
         if (_playSequence is { } sequence)
@@ -1139,6 +1147,20 @@ public partial class EngineViewport3D : UserControl
     {
         if (!_viewportInitialized) return;
         var point = e.GetCurrentPoint(this);
+        if (_runtimePreview && _playWorld?.SceneSynchronizer.PlayHasCharacter == true)
+        {
+            if (point.Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonPressed && _playPointer == null)
+            {
+                Focus();
+                _playPointer = e.Pointer;
+                _lastPointer = point.Position;
+                e.Pointer.Capture(_inputCapture is not null ? _inputCapture : this);
+                if (_inputCapture != null) _inputCapture.Cursor = _hiddenPlayCursor;
+                ShowPlayHint("按 Esc 释放鼠标");
+            }
+            e.Handled = true;
+            return;
+        }
         _activeButton = ResolvePressedMouseButton(
             point.Properties.IsLeftButtonPressed,
             point.Properties.IsMiddleButtonPressed,
@@ -1268,6 +1290,19 @@ public partial class EngineViewport3D : UserControl
 
     private void OnPointerMoved(object? sender, Avalonia.Input.PointerEventArgs e)
     {
+        if (_playPointer == e.Pointer)
+        {
+            var point = e.GetCurrentPoint(this).Position;
+            var centre = new Point(Bounds.Width * 0.5, Bounds.Height * 0.5);
+            _playYaw -= (float)(point.X - _lastPointer.X) * kOrbitSpeed;
+            _playPitch = Math.Clamp(_playPitch - (float)(point.Y - _lastPointer.Y) * kOrbitSpeed, -0.12f, 0.9f);
+            _lastPointer = point;
+            if ((Math.Abs(point.X - centre.X) > Bounds.Width * 0.28 || Math.Abs(point.Y - centre.Y) > Bounds.Height * 0.28) &&
+                CenterPlayPointer(this.PointToScreen(centre)))
+                _lastPointer = centre;
+            e.Handled = true;
+            return;
+        }
         if (this.FindControl<IkGoalOverlay>("IkGoal") is IkGoalOverlay ikGoal && ikGoal.IsDragging)
         {
             ikGoal.DragDelta(e.GetCurrentPoint(this).Position);
@@ -1410,6 +1445,7 @@ public partial class EngineViewport3D : UserControl
 
     private void OnPointerReleased(object? sender, Avalonia.Input.PointerReleasedEventArgs e)
     {
+        if (_playPointer == e.Pointer) { e.Handled = true; return; }
         if (this.FindControl<IkGoalOverlay>("IkGoal") is IkGoalOverlay ikGoal && ikGoal.IsDragging)
         {
             ikGoal.OnGoalDelta -= OnIkGoalDragDelta;
@@ -1543,6 +1579,15 @@ public partial class EngineViewport3D : UserControl
 
     private void OnKeyDown(object? sender, Avalonia.Input.KeyEventArgs e)
     {
+        if (_runtimePreview)
+        {
+            if (e.Key == Key.Escape)
+                ReleasePlayInput();
+            else if (_playPointer != null && e.Key is Key.W or Key.A or Key.S or Key.D or Key.Space)
+                _playJumpPressed |= _playKeys.Add(e.Key) && e.Key == Key.Space;
+            e.Handled = true;
+            return;
+        }
 		if (e.Key == Avalonia.Input.Key.Delete || e.Key == Avalonia.Input.Key.Back)
 		{
 			if (ResolveWorldEditorViewModel()?.DeleteSelectedEntities() > 0)
@@ -1645,8 +1690,8 @@ public partial class EngineViewport3D : UserControl
         else
         {
             _lookThroughSceneEntityId = entityId;
-            if (Bounds.Width > 0 && Bounds.Height > 0)
-                NativeEngineBridge.SetEntityCameraAspectRatio(entityId, (float)Bounds.Width / (float)Bounds.Height);
+            if (_renderTargetWidth > 0 && _renderTargetHeight > 0)
+                NativeEngineBridge.SetEntityCameraAspectRatio(entityId, (float)_renderTargetWidth / _renderTargetHeight);
             Logger.Info($"Viewport camera mode: scene Camera entity {entityId}");
         }
     }
@@ -1658,7 +1703,7 @@ public partial class EngineViewport3D : UserControl
     private uint _previousPassDebugView;
     private bool _previousEditorMode;
     private bool _playForward;
-    private float _playYaw;
+    private float _playYaw, _playViewYaw;
     private float _playPitch;
     private float _playBodyHeight;
     private float _playBodyWidth;
@@ -1669,6 +1714,54 @@ public partial class EngineViewport3D : UserControl
     private SequenceEventScheduler? _playEvents;
     private int _playStep;
     private float? _playStepSeconds;
+    private IPointer? _playPointer;
+    internal bool IsPlayInputCaptured => _playPointer != null;
+    private Window? _playWindow;
+    private readonly Cursor _hiddenPlayCursor = new(StandardCursorType.None);
+    private readonly System.Collections.Generic.HashSet<Key> _playKeys = new();
+    private bool _playJumpPressed;
+
+    public static readonly StyledProperty<string?> PlayHintProperty =
+        AvaloniaProperty.Register<EngineViewport3D, string?>(nameof(PlayHint));
+    public string? PlayHint => GetValue(PlayHintProperty);
+
+    private void ShowPlayHint(string? text) => SetValue(PlayHintProperty, text);
+
+    private void ReleasePlayInput()
+    {
+        var pointer = _playPointer;
+        _playPointer = null;
+        pointer?.Capture(null);
+        _playKeys.Clear();
+        _playJumpPressed = false;
+        _activeButton = MouseButton.None;
+        if (_inputCapture != null) _inputCapture.Cursor = null;
+        if (_playWorld?.SceneSynchronizer.PlayHasCharacter == true)
+            ShowPlayHint("点击视口控制角色，按 Esc 释放鼠标");
+    }
+
+    private void OnPlayWindowDeactivated(object? sender, EventArgs e) => ReleasePlayInput();
+
+    private static bool CenterPlayPointer(PixelPoint screen)
+    {
+        if (OperatingSystem.IsWindows()) return SetCursorPos(screen.X, screen.Y);
+        if (OperatingSystem.IsMacOS()) return CGWarpMouseCursorPosition(new Point(screen.X, screen.Y)) == 0;
+        if (!OperatingSystem.IsLinux() || string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY"))) return false;
+        var display = XOpenDisplay(IntPtr.Zero);
+        if (display == IntPtr.Zero) return false;
+        _ = XWarpPointer(display, 0, XDefaultRootWindow(display), 0, 0, 0, 0, screen.X, screen.Y);
+        _ = XCloseDisplay(display);
+        return true;
+    }
+
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+    private static extern int CGWarpMouseCursorPosition(Point point);
+    [DllImport("libX11.so.6")] private static extern IntPtr XOpenDisplay(IntPtr name);
+    [DllImport("libX11.so.6")] private static extern nuint XDefaultRootWindow(IntPtr display);
+    [DllImport("libX11.so.6")] private static extern int XWarpPointer(IntPtr display, nuint from, nuint to,
+        int srcX, int srcY, uint width, uint height, int destX, int destY);
+    [DllImport("libX11.so.6")] private static extern int XCloseDisplay(IntPtr display);
     internal event Action<int, float, WorldEditorViewModel>? RuntimeStepCompleted;
     internal event Action<int, float, WorldEditorViewModel>? RuntimeFramePresented;
 
@@ -1679,6 +1772,7 @@ public partial class EngineViewport3D : UserControl
     {
         if (_runtimePreview) return true;
         PlayStartError = null;
+        ShowPlayHint(null);
         var scene = _scene ?? vm.ActiveScene;
         if (!NativeEngineBridge.IsLoaded || !_viewportInitialized || _renderTarget == 0 ||
             scene == null || vm.Project == null || EngineTick.Simulation.HasPlayViewport)
@@ -1743,6 +1837,7 @@ public partial class EngineViewport3D : UserControl
             NativeEngineBridge.PipelineSetPassDebugView(_previousPassDebugView);
             LookThroughCamera(_previousSceneCamera);
             PlayStartError = ex.Message;
+            ShowPlayHint(PlayStartError);
             Logger.Error($"[Run] Failed to start Play for '{scene.Name}'", ex);
             return false;
         }
@@ -1758,6 +1853,9 @@ public partial class EngineViewport3D : UserControl
         _playStep = 0;
         SetEditorOverlaysVisible(false);
         _runtimePreview = true;
+        _playWindow = TopLevel.GetTopLevel(this) as Window;
+        if (_playWindow != null) _playWindow.Deactivated += OnPlayWindowDeactivated;
+        ShowPlayHint(synchronizer.PlaySpawnWarning ?? "点击视口控制角色，按 Esc 释放鼠标");
         _lastTimestamp = Stopwatch.GetTimestamp();
         EngineTick.Simulation.BeginPlay(this);
         EngineTick.Simulation.Reset(_lastTimestamp);
@@ -1799,6 +1897,7 @@ public partial class EngineViewport3D : UserControl
             (bestYaw, bestPitch, bestDirection, bestDistance) = (yaw, pitch, direction, usable);
             if (hit >= distance + clearance) break;
         }
+        _playViewYaw = bestYaw;
         NativeEngineBridge.SetEntityLocalTransform(session.PlayCamera,
             [player.x + bestDirection[0] * bestDistance, targetY + bestDirection[1] * bestDistance,
              player.z + bestDirection[2] * bestDistance],
@@ -1809,6 +1908,10 @@ public partial class EngineViewport3D : UserControl
     public void EndRuntimePreview()
     {
         if (!_runtimePreview) return;
+        ReleasePlayInput();
+        ShowPlayHint(null);
+        if (_playWindow != null) _playWindow.Deactivated -= OnPlayWindowDeactivated;
+        _playWindow = null;
         _playWorld?.SceneSynchronizer.EndPlay();
         _playWorld = null;
         _playSequence = null;

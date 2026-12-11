@@ -4298,14 +4298,11 @@ bool StandardRenderPipeline::UpdateMeshEntityTextures(id::id_type eid, const id:
     return true;
 }
 
-bool StandardRenderPipeline::SetPlayCameraCollision(const id::id_type* meshes, u32 count) {
-    play_camera_collision_.reset();
-    if (!count) return true;
-
+std::vector<ray_geometry::InstanceInput> StandardRenderPipeline::CollectPlayGeometry(std::span<const id::id_type> meshes) {
     SyncEntitiesToRenderScene(*GetCurrentScene());
     std::vector<ray_geometry::InstanceInput> colliders;
     for (const auto& proxy : GetCurrentScene()->GetProxies()) {
-        const bool included = std::any_of(meshes, meshes + count, [&](auto owner) {
+        const bool included = std::any_of(meshes.begin(), meshes.end(), [&](auto owner) {
             if (owner == proxy.entityId) return true;
             const auto parts = mesh_parts_by_owner_.find(owner);
             return parts != mesh_parts_by_owner_.end() &&
@@ -4315,6 +4312,13 @@ bool StandardRenderPipeline::SetPlayCameraCollision(const id::id_type* meshes, u
         const auto geometry = content::get_rhi_mesh_id(proxy.contentMeshId);
         colliders.push_back({content::get_rhi_mesh_blas(geometry), proxy.transform, proxy.entityId});
     }
+    return colliders;
+}
+
+bool StandardRenderPipeline::SetPlayCameraCollision(const id::id_type* meshes, u32 count) {
+    play_camera_collision_.reset();
+    if (!count) return true;
+    auto colliders = CollectPlayGeometry({meshes, count});
     if (colliders.empty()) return false;
     auto collision = std::make_shared<ray_geometry::SceneBVH>();
     if (!collision->Build(colliders)) return false;

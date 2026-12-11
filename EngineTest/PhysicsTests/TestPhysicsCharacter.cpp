@@ -138,6 +138,71 @@ void test_airborne_and_invalid()
     sim::shutdown();
 }
 
+void test_viewport_capsule()
+{
+    using result = sim::character_spawn_result;
+    sim::initialize(sim::settings{});
+    constexpr f32 dt = 1.f / 60.f;
+    sim::character_desc options{};
+    options.position = math::v3{ 0, 0.15f, 0 };
+    options.radius = 0.29f;
+    options.walk_speed = 2.4f;
+    u64 character{};
+    check(sim::character_create_on_floor(options, character) == result::no_floor && !character,
+          "Play reports absent support");
+
+    auto ground = ground_desc();
+    ground.position = math::v3{ 0, 0, 0 };
+    const math::v3 floor[] = {{-10, 0, -10}, {-10, 0, 10}, {10, 0, 10}, {10, 0, -10}};
+    const u32 indices[] = {0, 1, 2, 0, 2, 3};
+    check(sim::body_create_mesh(ground, floor, 4, indices, 6) != 0, "static triangle floor created");
+    auto step = ground;
+    step.position = math::v3{ 0, 0.12f, 2.4f };
+    step.half_extents = math::v3{ 1.2f, 0.12f, 0.9f };
+    sim::body_create(step);
+    sim::body_create(wall_desc(4.f));
+    auto ceiling = step;
+    ceiling.position = math::v3{ 0, 1.45f, -3 };
+    sim::body_create(ceiling);
+
+    options.position = math::v3{ 0, 0.15f, -3 };
+    check(sim::character_create_on_floor(options, character) == result::obstructed && !character,
+          "Play rejects insufficient headroom");
+    options.position = math::v3{ 0, 0.15f, 0 };
+    check(sim::character_create_on_floor(options, character) == result::ready && character,
+          "Play capsule snaps to real triangle surface");
+    sim::character_state st{};
+    sim::character_get_state(character, st);
+    check(st.grounded && std::abs(st.position.y) < 0.03f, "Play publishes the foot anchor");
+
+    for (int i = 0; i < 63; ++i) sim::character_step(character, dt, 0, 1, false);
+    sim::character_get_state(character, st);
+    check(st.grounded && st.position.z > 2.1f && st.position.y > 0.19f && st.position.y < 0.28f,
+          "Play walks up the solid step with SIM paused");
+    for (int i = 0; i < 170; ++i) sim::character_step(character, dt, 1, 0, false);
+    sim::character_get_state(character, st);
+    check(st.grounded && st.stuck && st.position.x > 3.f && st.position.x < 3.25f && st.horizontal_speed < 0.1f,
+          "Play reports achieved speed at a wall");
+
+    f32 highest{};
+    int departures{};
+    bool grounded = st.grounded;
+    for (int i = 0; i < 100; ++i) {
+        sim::character_step(character, dt, 0, 0, i == 0 || i == 20);
+        sim::character_get_state(character, st);
+        if (grounded && !st.grounded) ++departures;
+        grounded = st.grounded;
+        highest = std::max(highest, st.position.y);
+    }
+    check(departures == 1 && grounded && highest > 0.8f && highest < 1.15f,
+          "Play jumps, rejects an air jump and lands once");
+    sim::character_step(character, dt, 0, 0, true);
+    sim::character_get_state(character, st);
+    check(!st.grounded && st.position.y > 0.04f, "Play can jump again after landing");
+    check(sim::character_remove(character), "Play releases the capsule");
+    sim::shutdown();
+}
+
 } // anonymous namespace
 
 int main()
@@ -146,6 +211,7 @@ int main()
     test_walk_stop_grounded();
     test_stuck_against_wall();
     test_airborne_and_invalid();
+    test_viewport_capsule();
     std::cout << "[TestPhysicsCharacter] === end, failures=" << failures << " ===" << std::endl;
     return failures ? 1 : 0;
 }

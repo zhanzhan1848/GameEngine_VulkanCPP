@@ -139,6 +139,9 @@ def make_project(reference, project, scratch):
         return {"EntityGuid": guid(key), "Name": name, "IsEnabled": True, "Components": components}
 
     entities = []
+    floor_material_guids = []
+    solid_materials = {"bricks1", "arch1", "ceiling1", "floor1", "column_a1", "column_b1", "column_c1",
+                       "details1", "Material__299", "Material__301", "vase1", "vase_round1"}
     for number, ((name, diffuse, normal), bodies) in enumerate(groups):
         if not bodies:
             continue
@@ -188,8 +191,13 @@ def make_project(reference, project, scratch):
                                                     "Settings": {}, "IsValid": True})
             save(material.with_suffix(".material.graph.json"), graph)
             material_guids = [mat_guid]
-        entities.append(entity(stem, name, component("transform"), component("meshRenderer",
-                               MeshGuid=guid(stem), MaterialGuids=material_guids, CastShadow=True, ReceiveShadow=True)))
+        if name == "sponza:floor1":
+            floor_material_guids = material_guids
+        components = [component("transform"), component("meshRenderer", MeshGuid=guid(stem),
+                      MaterialGuids=material_guids, CastShadow=True, ReceiveShadow=True)]
+        if name.removeprefix("sponza:") in solid_materials:
+            components.append(component("metadata", Tags=["primal.play-mesh-collision"]))
+        entities.append(entity(stem, name, *components))
 
     entities.extend([
         entity("spawn", "Player Init Point", component("transform", PositionY=floor_y),
@@ -199,7 +207,22 @@ def make_project(reference, project, scratch):
         entity("courtyard-light", "Courtyard Light", component("transform", PositionX=-2, PositionY=3, PositionZ=-2),
                component("light", LightType=1, Intensity=45, Range=10, ColorR=1, ColorG=1, ColorB=1,
                          CastShadow=True, Photometric=False)),
+        entity("gallery-step", "Gallery Stone Step",
+               component("transform", PositionX=2.8, PositionY=floor_y + 0.06, PositionZ=4.93,
+                         ScaleX=2.4, ScaleY=0.12, ScaleZ=1.38),
+               component("meshRenderer", BuiltinMesh=2, MaterialGuids=floor_material_guids),
+               component("collider", Shape=0, HalfX=1.2, HalfY=0.06, HalfZ=0.69, Layer=0)),
     ])
+    # The exposed gallery edge has one raised stone threshold at X=-1.70..0.41.
+    # Keep the doorway walkable up to the outer end of that threshold.
+    for key, label, x, z, half_x in (
+        ("west", "Gallery West Boundary", -8.0, 5.72, 6.35),
+        ("east", "Gallery East Boundary", 6.72, 5.72, 6.37),
+        ("door", "Gallery Door Boundary", -0.65, 6.2, 1.08),
+    ):
+        entities.append(entity(f"gallery-boundary-{key}", label,
+            component("transform", PositionX=x, PositionY=1.15, PositionZ=z),
+            component("collider", Shape=0, HalfX=half_x, HalfY=1.25, HalfZ=0.10, Layer=0)))
     scene = guid("scene")
     save(scenes / f"{scene}.scene", {"SchemaVersion": 2, "$id": scene, "Name": "Sponza", "IsActive": True, "Entities": entities})
     save(project / "Sponza.primal", {"SchemaVersion": 2, "ProjectGuid": guid("project"), "Name": "Sponza",

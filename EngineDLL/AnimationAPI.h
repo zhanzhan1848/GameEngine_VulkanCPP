@@ -42,6 +42,8 @@ EDITOR_INTERFACE void RemoveEntityAnimationPlayer(std::uint64_t entity_id);
 EDITOR_INTERFACE std::uint32_t HasEntityAnimationPlayer(std::uint64_t entity_id);
 EDITOR_INTERFACE std::uint32_t SetEntityAnimationState(std::uint64_t entity_id,
 	float time, float speed, std::uint32_t playing, std::uint32_t loop);
+EDITOR_INTERFACE std::uint32_t SetEntityAnimationClip(std::uint64_t entity_id,
+	std::uint32_t clip_index, std::uint32_t loop);
 // 读取播放状态（出参可空）；返回 1 = 存在。
 EDITOR_INTERFACE std::uint32_t GetEntityAnimationState(std::uint64_t entity_id,
 	float* out_time, float* out_speed, std::uint32_t* out_playing, std::uint32_t* out_loop);

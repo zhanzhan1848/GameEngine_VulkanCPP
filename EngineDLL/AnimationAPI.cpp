@@ -294,6 +294,16 @@ EDITOR_INTERFACE std::uint32_t SetEntityAnimationState(std::uint64_t entity_id,
 	return c.set_state(time, speed, playing, loop) ? 1u : 0u;
 }
 
+EDITOR_INTERFACE std::uint32_t SetEntityAnimationClip(std::uint64_t entity_id,
+	std::uint32_t clip_index, std::uint32_t loop)
+{
+	primal::animation_player::component c{ primal::animation_player::animation_player_component_id{(primal::id::id_type)entity_id} };
+	std::uint64_t skeleton{}, clips{};
+	if (!c.read_references(&skeleton, &clips, nullptr) ||
+	    !primal::animation::get_clip(static_cast<primal::id::id_type>(clips), clip_index)) return 0;
+	return c.set_references(skeleton, clips, clip_index) && c.set_state(0.f, 1.f, 1, loop);
+}
+
 EDITOR_INTERFACE std::uint32_t GetEntityAnimationState(std::uint64_t entity_id,
 	float* out_time, float* out_speed, std::uint32_t* out_playing, std::uint32_t* out_loop)
 {

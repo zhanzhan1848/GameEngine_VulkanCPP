@@ -13,6 +13,7 @@ namespace PrimalEditor_Avalonia.Entities;
 public static class SceneDefaults
 {
     public const string PlayerInitTag = "primal.player-init";
+    public const string PlayMeshCollisionTag = "primal.play-mesh-collision";
 
     public static GameEntity CreatePlayerInitPoint()
     {
