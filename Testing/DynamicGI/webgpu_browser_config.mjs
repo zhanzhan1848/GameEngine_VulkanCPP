@@ -1048,7 +1048,6 @@ export async function shutdownVerifierResources({
                 exitedPromise,
                 new Promise(res => {
                     graceTimer = setTimeout(res, Math.max(0, Number(sigkillGraceMs) || 0));
-                    if (graceTimer && typeof graceTimer.unref === 'function') graceTimer.unref();
                 }),
             ]);
             if (graceTimer) clearTimeout(graceTimer);
@@ -1082,7 +1081,6 @@ export async function shutdownVerifierResources({
                 }),
                 new Promise(res => {
                     closeTimer = setTimeout(res, Math.max(0, Number(serverCloseTimeoutMs) || 0));
-                    if (closeTimer && typeof closeTimer.unref === 'function') closeTimer.unref();
                 }),
             ]);
             if (closeTimer) clearTimeout(closeTimer);

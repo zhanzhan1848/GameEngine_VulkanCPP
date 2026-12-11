@@ -1079,17 +1079,29 @@ test('shutdownVerifierResources forces exit when server.close hangs past hardTim
             // Intentionally never invoke callback to simulate hung handle.
         },
     };
-    let exitedWith = null;
-    await shutdownVerifierResources({
+    let resolveExit;
+    const exitCalled = new Promise(res => { resolveExit = res; });
+    const result = await shutdownVerifierResources({
         server: hangingServer,
         sockets: [],
         chromeProcesses: [],
         exitCode: 0,
         hardTimeoutMs: 50,
         serverCloseTimeoutMs: 30,
-        exitFn: code => { exitedWith = code; },
+        exitFn: code => { resolveExit(code); },
     });
-    await new Promise(r => setTimeout(r, 90));
+    assert.equal(result.serverClosed, false);
+
+    // Keep the event loop alive explicitly with a ref'd guard timer while waiting
+    // for the unref'd hardTimeoutMs timer to fire exitFn.
+    let guardTimer;
+    const exitedWith = await Promise.race([
+        exitCalled,
+        new Promise((_, reject) => {
+            guardTimer = setTimeout(() => reject(new Error('hardTimeoutMs did not fire')), 500);
+        }),
+    ]);
+    clearTimeout(guardTimer);
     assert.equal(exitedWith, 0);
 });
 
