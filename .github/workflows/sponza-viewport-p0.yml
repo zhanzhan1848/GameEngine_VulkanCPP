@@ -19,6 +19,7 @@ on:
       - 'Engine/Graphics/ShaderIR/**'
       - 'Engine/Graphics/Metal/shaders/Forward/MaterialGraphVertex.metal'
       - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/Animation/**'
+      - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/Forward/DeferredMultiLight.frag.hlsl'
       - 'Engine/Graphics/Dawn/shaders/Animation/**'
       - 'Engine/Components/AnimationPlayer.*'
       - 'EngineDLL/AnimationAPI.*'

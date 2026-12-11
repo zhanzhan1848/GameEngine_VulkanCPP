@@ -71,6 +71,8 @@ static float4 _277;
 
 struct SPIRV_Cross_Input
 {
+    // Blit.vert places TEXCOORD0 in register 0 and SV_Position in register 1.
+    float2 unusedUV : TEXCOORD0;
     float4 gl_FragCoord : SV_Position;
 };
 

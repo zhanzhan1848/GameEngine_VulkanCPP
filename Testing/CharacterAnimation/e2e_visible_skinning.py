@@ -21,6 +21,9 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="primal-skinning-") as tmp:
         work = Path(tmp)
+        process_options = dict(cwd=work, env=dict(os.environ, PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0"),
+                               encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=120)
         camera_light = (
             '# primal-runtime-scene v2\nscene "Skinning"\n'
             'entity\nname "Camera"\npos 0 0.9 -3.4\ncamera 0 48 0.05 500 1\nend\n'
@@ -37,14 +40,13 @@ def main():
             package = work / (case + ".primalrun")
             package.write_text(scene, encoding="utf-8")
             record = work / case
-            result = subprocess.run([
+            command = [
                 str(player), "--backend", args.backend, "--scene", str(package),
                 "--mode", "0", "--editor-mode", "1", "--offscreen", "--fixed",
                 "--width", "320", "--height", "240", "--dryrun", "21",
                 "--record", str(record), "--record-frames", "2", "--record-every", "20",
-            ], cwd=work, env=dict(os.environ, PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0"),
-                encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, timeout=120)
+            ]
+            result = subprocess.run(command, **process_options)
             log = f"{args.backend}/{case}\n{result.stdout}"
             if result.returncode:
                 raise RuntimeError(f"Player returned {result.returncode}\n{log}")
@@ -53,6 +55,9 @@ def main():
                 empty = later
             elif case == "bind":
                 assert first == later, f"Static robot changed with a fixed camera and light\n{log}"
+                if later == empty and args.backend == "d3d12":
+                    diagnostic = subprocess.run([*command, "--debug"], **process_options)
+                    log += f"\nD3D12 debug layer (exit {diagnostic.returncode})\n{diagnostic.stdout}"
                 assert later != empty, f"Static robot is missing\n{log}"
                 bind = later
             else:
