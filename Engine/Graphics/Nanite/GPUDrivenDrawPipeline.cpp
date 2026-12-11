@@ -2244,8 +2244,11 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
 
     // Global Positions
     // Use packed float3 (12 bytes) to match Metal's packed_float3
-    // Keep Metal's shared storage for large scene uploads between Play sessions.
-    const bool deviceLocalGeometry = hasSkinning && device_->GetPlatform() != rhi::RHIPlatform::Metal;
+    // Vulkan vertex pulling reads these buffers repeatedly in every shadow cascade.
+    // Stage their uploads once so static and skinned geometry both use device memory.
+    const auto platform = device_->GetPlatform();
+    const bool deviceLocalGeometry = platform == rhi::RHIPlatform::Vulkan ||
+        (hasSkinning && platform != rhi::RHIPlatform::Metal);
     rhi::BufferDesc positionDesc{};
     positionDesc.size = totalPositions * sizeof(PackedV3);
     positionDesc.bindFlags = (u32)(rhi::BufferUsageFlags::Storage) | (u32)(rhi::ResourceUsage::UnorderedAccess); // Vertex pulling

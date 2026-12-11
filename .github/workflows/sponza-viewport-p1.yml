@@ -133,10 +133,12 @@ jobs:
           python scripts/prepare_default_play.py --robot "$source/robots/robot_v1_zoned.glb" --run "$source/robots/meshy_run.glb" --contenttools "$tools/ContentTools.dll" --output "$work/project/Content/DefaultPlay" --sponza "$source/SponzaTangentFrames.model"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PRIMAL_SHADER_ROOT = $bin
+          $failed = $false
           foreach ($backend in @('vulkan', 'd3d12')) {
             python Testing/CharacterAnimation/e2e_sponza_play.py --player "$bin/PrimalPlayer.exe" --backend "$backend" --project "$work/project" --output "$work/captures/$backend"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
           }
+          if ($failed) { exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

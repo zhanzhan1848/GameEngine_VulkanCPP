@@ -2071,8 +2071,7 @@ void StandardRenderPipeline::SelfLoadPipelineShaders() {
         load("Forward/DeferredLighting", nullptr, nullptr, "deferred_ps", ShaderStage::Pixel, deferred_ps_);
         load("Forward/Blit", nullptr, nullptr, "blit_vs", ShaderStage::Vertex, blit_vs_);
         load("Forward/Blit", nullptr, nullptr, "blit_ps", ShaderStage::Pixel, blit_ps_);
-        load(platform == rhi::RHIPlatform::D3D12 ? "ShadowFilter" : "ShadowFilter.comp",
-             nullptr, nullptr, "shadow_filter", ShaderStage::Compute, shadow_filter_shader_);
+        load("ShadowFilter", nullptr, nullptr, "shadow_filter", ShaderStage::Compute, shadow_filter_shader_);
         load("Lumen/DDGIGIGather.comp", nullptr, nullptr, "gi_gather", ShaderStage::Compute, gi_gather_shader_,
              "ddgi_gi_gather");
         load("Lumen/FusionIndirect", nullptr, nullptr, "fusion_indirect", ShaderStage::Pixel, fusion_indirect_ps_,

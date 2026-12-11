@@ -3840,6 +3840,7 @@ extern "C" int player_main(int argc, char** argv)
             if (!SaveRenderTargetAsPng(target, png_path.c_str())) {
                 std::fprintf(stderr, "[player] record: SaveRenderTargetAsPng failed at rendered frame %ld\n",
                              rendered_frames);
+                run_failed = true;
                 break;
             }
             if (metrics_file) {
