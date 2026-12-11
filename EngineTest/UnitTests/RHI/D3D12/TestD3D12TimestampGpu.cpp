@@ -97,6 +97,7 @@ struct AdapterDiag {
     uint32_t flags = 0;
     bool isSoftware = false;
     HRESULT createDeviceHr = E_FAIL;
+    HRESULT createDeviceFl12Hr = E_FAIL;
 };
 
 struct D3D12Diagnostics {
@@ -108,6 +109,9 @@ struct D3D12Diagnostics {
     std::string d3d12CoreModulePath;
     HRESULT dxgiFactoryHr = E_FAIL;
     std::vector<AdapterDiag> adapters;
+    bool rhiInitializeOk = false;
+    bool rhiDeviceValid = false;
+    bool rhiIsWarp = false;
     bool rhiDeviceCreated = false;
     bool rhiQueueCreated = false;
     bool hasTimestampFreqHr = false;
@@ -115,7 +119,12 @@ struct D3D12Diagnostics {
     uint64_t timestampFreqHz = 0;
 };
 
-D3D12Diagnostics CollectDiagnostics(ID3D12Device* rhiDevice, ID3D12CommandQueue* rhiQueue) {
+D3D12Diagnostics CollectDiagnostics(
+    bool rhiInitializeOk,
+    bool rhiDeviceValid,
+    bool rhiIsWarp,
+    ID3D12Device* rhiDevice,
+    ID3D12CommandQueue* rhiQueue) {
     using Microsoft::WRL::ComPtr;
     D3D12Diagnostics diag{};
     diag.processId = GetCurrentProcessId();
@@ -125,6 +134,9 @@ D3D12Diagnostics CollectDiagnostics(ID3D12Device* rhiDevice, ID3D12CommandQueue*
         diag.sessionIdOk = true;
     }
 
+    diag.rhiInitializeOk = rhiInitializeOk;
+    diag.rhiDeviceValid = rhiDeviceValid;
+    diag.rhiIsWarp = rhiIsWarp;
     diag.rhiDeviceCreated = (rhiDevice != nullptr);
     diag.rhiQueueCreated = (rhiQueue != nullptr);
     if (rhiQueue) {
@@ -157,6 +169,8 @@ D3D12Diagnostics CollectDiagnostics(ID3D12Device* rhiDevice, ID3D12CommandQueue*
             }
             ComPtr<ID3D12Device> probeDevice;
             item.createDeviceHr = D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&probeDevice));
+            ComPtr<ID3D12Device> probeDeviceFl12;
+            item.createDeviceFl12Hr = D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&probeDeviceFl12));
             diag.adapters.push_back(std::move(item));
         }
     }
@@ -199,9 +213,13 @@ std::string SerializeDiagnosticsJson(const D3D12Diagnostics& d) {
         s += ",\"flags\":" + std::to_string(a.flags);
         s += ",\"is_software\":" + std::string(a.isSoftware ? "true" : "false");
         s += ",\"d3d12_create_device_hresult\":\"" + FormatHex32(static_cast<uint32_t>(a.createDeviceHr)) + "\"";
+        s += ",\"d3d12_create_device_fl12_hresult\":\"" + FormatHex32(static_cast<uint32_t>(a.createDeviceFl12Hr)) + "\"";
         s += "}";
     }
     s += "]";
+    s += ",\"rhi_initialize_ok\":" + std::string(d.rhiInitializeOk ? "true" : "false");
+    s += ",\"rhi_device_valid\":" + std::string(d.rhiDeviceValid ? "true" : "false");
+    s += ",\"rhi_is_warp\":" + std::string(d.rhiIsWarp ? "true" : "false");
     s += ",\"rhi_device_created\":" + std::string(d.rhiDeviceCreated ? "true" : "false");
     s += ",\"rhi_queue_created\":" + std::string(d.rhiQueueCreated ? "true" : "false");
     if (d.hasTimestampFreqHr) {
@@ -267,8 +285,11 @@ int main(int argc, char** argv) {
     }
 
     DeviceDesc desc{};
+    desc.platform = RHIPlatform::D3D12;
+    desc.enableDebug = false;
     desc.enableValidation = false;
     D3D12Device rhiDevice(desc);
+    const bool rhiInitOk = rhiDevice.Initialize();
 
     ID3D12Device* device = rhiDevice.GetNativeDevice();
     ID3D12CommandQueue* queue = rhiDevice.GetGraphicsQueue();
@@ -288,12 +309,21 @@ int main(int argc, char** argv) {
         driverVersion = QueryDriverVersion(adapter);
     }
 
-    const D3D12Diagnostics diag = CollectDiagnostics(device, queue);
+    const D3D12Diagnostics diag = CollectDiagnostics(
+        rhiInitOk,
+        rhiDevice.IsValid(),
+        rhiDevice.IsWarp(),
+        device,
+        queue);
     const std::string diagJson = SerializeDiagnosticsJson(diag);
 
-    if (!device || !queue || freqHz == 0) {
+    if (!rhiInitOk || !device || !queue || freqHz == 0) {
         std::string reason;
-        if (!device) {
+        if (!rhiInitOk && !device) {
+            reason = "D3D12Device::Initialize() failed (D3D12Device::GetNativeDevice returned null)";
+        } else if (!rhiInitOk) {
+            reason = "D3D12Device::Initialize() failed (partial device initialization)";
+        } else if (!device) {
             reason = "D3D12 device unavailable (D3D12Device::GetNativeDevice returned null)";
         } else if (!queue) {
             reason = "D3D12 graphics queue unavailable (D3D12Device::GetGraphicsQueue returned null)";
