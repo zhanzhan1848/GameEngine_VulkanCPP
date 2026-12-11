@@ -11,8 +11,8 @@
 //     已完成（D3D12FencePool::GetCompletedValue >= pool.lastUseTarget）——
 //     无帧数算术。RenderSystem::BeginFrame 已等过帧槽 fence（正常路径
 //     立即通过）；未完成则 CPU 等待（防御旁路提交顺序）。
-//   - Allocate(size, align)：当前槽线性 bump；耗尽返回 overflow=true，
-//     调用方 fallback 到 FlushBlocking 后重试（Vulkan/Metal 同款约定）。
+//   - Allocate(size, align): use the current slot or a dedicated upload buffer
+//     for requests larger than a slot. A full slot still uses FlushBlocking.
 //   - QueueCopyBuffer / QueueCopyTexture：挂起拷贝列表，帧首
 //     EncodePendingCopies(cmdList) 统一编码（用户 pass 之前）。
 //   - 纹理上传：区域级 upload heap 布局由 ComputeRegionLayout 计算
@@ -68,6 +68,7 @@ public:
         ID3D12Resource* stagingResource = nullptr;
         u64 offset = 0;
         bool overflow = false;               ///< 容量耗尽：调用方 FlushBlocking + 重试
+        Microsoft::WRL::ComPtr<ID3D12Resource> dedicated;
     };
 
     D3D12UploadRing() = default;
@@ -145,8 +146,9 @@ public:
 
 private:
     struct PendingCopy {
-        ID3D12Resource* srcStaging = nullptr;  // ring buffer 本体（非拥有）
+        ID3D12Resource* srcStaging = nullptr;
         u64 srcOffset = 0;
+        Microsoft::WRL::ComPtr<ID3D12Resource> dedicated;
 
         bool isTexture = false;
         // buffer 目标
@@ -170,6 +172,7 @@ private:
         u64 offset = 0;                        // 当前 bump
         u64 capacity = 0;
         u64 lastUseTarget = 0;                 ///< 上次消费提交的 fence 目标值
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> oversizedStaging;
         std::vector<PendingCopy> pending;
     };
 

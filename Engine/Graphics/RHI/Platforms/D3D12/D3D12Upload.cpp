@@ -12,6 +12,7 @@
 #include "Engine/Common/CoreLogStream.h"
 
 #include <cstdlib>
+#include <utility>
 
 namespace primal::graphics::rhi::d3d12 {
 
@@ -143,6 +144,7 @@ void D3D12UploadRing::Shutdown() {
         pool.capacity = 0;
         pool.lastUseTarget = 0;
         pool.pending.clear();
+        pool.oversizedStaging.clear();
     }
     device_ = nullptr;
 }
@@ -186,6 +188,7 @@ void D3D12UploadRing::BeginFrame() {
         }
     }
     pool.offset = 0;
+    pool.oversizedStaging.clear();
 }
 
 D3D12UploadRing::Allocation D3D12UploadRing::Allocate(u64 size, u64 alignment) {
@@ -193,6 +196,24 @@ D3D12UploadRing::Allocation D3D12UploadRing::Allocate(u64 size, u64 alignment) {
     FramePool& pool = pools_[currentSlot_];
     if (!pool.buffer || size == 0) {
         out.overflow = true;
+        return out;
+    }
+    if (size > pool.capacity) {
+        // A large asset keeps its GPU-local destination. Only its staging
+        // allocation is dedicated, and it follows the current slot's fence.
+        auto desc = pool.buffer->GetDesc();
+        desc.Width = size;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+        const D3D12_RANGE noReads{0, 0};
+        if (FAILED(device_->GetNativeDevice()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+                &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&out.dedicated))) ||
+            FAILED(out.dedicated->Map(0, &noReads, &out.cpuPtr))) {
+            out.overflow = true;
+            return out;
+        }
+        out.stagingResource = out.dedicated.Get();
         return out;
     }
     const u64 align = alignment > 1 ? alignment : 1;
@@ -228,9 +249,11 @@ void D3D12UploadRing::QueueCopyBuffer(const Allocation& alloc, ID3D12Resource* d
                                       u64 dstOffset, u64 size) {
     if (alloc.overflow || !alloc.stagingResource || !dst || size == 0) return;
     FramePool& pool = pools_[currentSlot_];
+    if (alloc.dedicated) alloc.dedicated->Unmap(0, nullptr);
     PendingCopy copy{};
     copy.srcStaging = alloc.stagingResource;
     copy.srcOffset = alloc.offset;
+    copy.dedicated = alloc.dedicated;
     copy.isTexture = false;
     copy.dstBuffer = dst;
     copy.dstBufferOffset = dstOffset;
@@ -247,10 +270,12 @@ void D3D12UploadRing::QueueCopyTexture(const Allocation& alloc,
                                        ResourceState backState) {
     if (alloc.overflow || !alloc.stagingResource || !dstTexture) return;
     FramePool& pool = pools_[currentSlot_];
+    if (alloc.dedicated) alloc.dedicated->Unmap(0, nullptr);
 
     PendingCopy copy{};
     copy.srcStaging = alloc.stagingResource;
     copy.srcOffset = alloc.offset;
+    copy.dedicated = alloc.dedicated;
     copy.isTexture = true;
     copy.dstTexture = dstTexture;
     copy.textureId = textureId;
@@ -274,7 +299,8 @@ void D3D12UploadRing::QueueCopyTexture(const Allocation& alloc,
 void D3D12UploadRing::EncodePoolCopies(ID3D12GraphicsCommandList* cmd, FramePool& pool) {
     if (!device_ || !cmd || pool.pending.empty()) return;
 
-    for (const PendingCopy& copy : pool.pending) {
+    for (PendingCopy& copy : pool.pending) {
+        if (copy.dedicated) pool.oversizedStaging.push_back(std::move(copy.dedicated));
         if (copy.isTexture) {
             // 纹理目标：显式 transition → COPY_DEST（写类目标，promotion 不覆盖
             // 纹理）→ CopyTextureRegion（upload heap placed footprint 源）→
@@ -381,6 +407,7 @@ void D3D12UploadRing::FlushBlocking() {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Upload] FlushBlocking list failed" << std::endl;
         return;
     }
+    const auto previouslyEncoded = pool.oversizedStaging.size();
     EncodePoolCopies(list.Get(), pool);
     list->Close();
 
@@ -428,6 +455,7 @@ void D3D12UploadRing::FlushBlocking() {
             << " bumpOffset " << pool.offset << " -> 0" << std::endl;
     }
     pool.offset = 0;
+    pool.oversizedStaging.resize(previouslyEncoded);
     // R17-A：本函数自带一次独立 ExecuteCommandLists 提交——D3D12 的 buffer
     // 衰减发生在每个 ECL 完成边界，tracker 建模须在此同步推进（此前仅设备
     // submitImpl/endFrameImpl 两处调用，环的阻塞 flush 提交被漏掉：经环更新

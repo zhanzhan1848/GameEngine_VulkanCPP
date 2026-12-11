@@ -12,6 +12,7 @@ on:
       - 'Engine/Graphics/Animation/**'
       - 'Engine/Graphics/RenderMesh.*'
       - 'Engine/Graphics/RHI/Core/RHIDeviceFactory.cpp'
+      - 'Engine/Graphics/RHI/Platforms/D3D12/D3D12Upload.*'
       - 'Engine/Graphics/RHI/Platforms/Dawn/DawnBuffer.cpp'
       - 'Engine/Graphics/RenderPipeline/Modules/ForwardSceneRenderer.*'
       - 'Engine/Graphics/RenderPipeline/StandardRenderPipeline.cpp'
