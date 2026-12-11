@@ -103,7 +103,7 @@
 var Module = typeof Module !== 'undefined' ? Module : {};
 
 // Determine the runtime environment we are in. You can customize this by
-// setting the ENVIRONMENT setting at compile time (see settings.js).
+// setting the ENVIRONMENT setting at compile time.
 
 // Attempt to auto-detect the environment
 var ENVIRONMENT_IS_WEB = !!globalThis.window;
@@ -857,7 +857,7 @@ async function createWasm() {
   
       // Only cache full string reads (when maxBytesToRead is omitted).
       // We use `== null` here since its shorter than `=== undefined`
-      var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 18255941;
+      var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 18263733;
       if (useCache) {
         var rtn = UTF8ToString_cache[ptr];
         if (rtn != null) {
@@ -4611,7 +4611,11 @@ var stringToUTF8Array = (str, heap, outIdx, maxBytesToWrite) => {
       }
   
       if (mode == EM_TIMING_SETTIMEOUT) {
+        if (!MainLoop.scheduler) {
+          MainLoop.tickStartTime = _emscripten_get_now();
+        }
         MainLoop.scheduler = function MainLoop_scheduler_setTimeout() {
+          // Node.js warns if a negative timeout would be passed.
           var timeUntilNextTick = Math.max(0, MainLoop.tickStartTime + value - _emscripten_get_now())|0;
           setTimeout(MainLoop.runner, timeUntilNextTick); // doing this each time means that on exception, we stop
         };
@@ -4735,30 +4739,14 @@ var stringToUTF8Array = (str, heap, outIdx, maxBytesToWrite) => {
           MainLoop.fakeRequestAnimationFrame(func);
         }
       },
-  };
-  
-    /**
-   * @param {number=} arg
-   * @param {boolean=} noSetTiming
-   */
-  var setMainLoop = (iterFunc, fps, simulateInfiniteLoop, arg, noSetTiming) => {
-      assert(!MainLoop.func, 'emscripten_set_main_loop: there can only be one main loop function at once')
-      MainLoop.func = iterFunc;
-      MainLoop.arg = arg;
-  
-      var thisMainLoopId = MainLoop.currentlyRunningMainloop;
-      function checkIsRunning() {
-        if (thisMainLoopId < MainLoop.currentlyRunningMainloop) {
+  checkIsRunning(mainLoopId) {
+        if (mainLoopId < MainLoop.currentlyRunningMainloop) {
           maybeExit();
           return false;
         }
         return true;
-      }
-  
-      // We create the loop runner here but it is not actually running until
-      // _emscripten_set_main_loop_timing is called (which might happen at a
-      // later time).
-      MainLoop.runner = function MainLoop_runner() {
+      },
+  tick(mainLoopId) {
         if (ABORT) return;
         if (MainLoop.queue.length > 0) {
           var start = Date.now();
@@ -4766,7 +4754,7 @@ var stringToUTF8Array = (str, heap, outIdx, maxBytesToWrite) => {
           blocker.func(blocker.arg);
           if (MainLoop.remainingBlockers) {
             var remaining = MainLoop.remainingBlockers;
-            var next = remaining%1 == 0 ? remaining-1 : Math.floor(remaining);
+            var next = remaining % 1 == 0 ? remaining - 1 : Math.floor(remaining);
             if (blocker.counted) {
               MainLoop.remainingBlockers = next;
             } else {
@@ -4778,14 +4766,14 @@ var stringToUTF8Array = (str, heap, outIdx, maxBytesToWrite) => {
           MainLoop.updateStatus();
   
           // catches pause/resume main loop from blocker execution
-          if (!checkIsRunning()) return;
+          if (!MainLoop.checkIsRunning(mainLoopId)) return;
   
           setTimeout(MainLoop.runner, 0);
           return;
         }
   
         // catch pauses from non-main loop sources
-        if (!checkIsRunning()) return;
+        if (!MainLoop.checkIsRunning(mainLoopId)) return;
   
         // Implement very basic swap interval control
         MainLoop.currentFrameNumber = MainLoop.currentFrameNumber + 1 | 0;
@@ -4800,13 +4788,29 @@ var stringToUTF8Array = (str, heap, outIdx, maxBytesToWrite) => {
           }
         }
   
-        MainLoop.runIter(iterFunc);
+        MainLoop.runIter(MainLoop.func);
   
         // catch pauses from the main loop itself
-        if (!checkIsRunning()) return;
+        if (!MainLoop.checkIsRunning(mainLoopId)) return;
   
         MainLoop.scheduler();
-      }
+      },
+  };
+  
+    /**
+   * @param {number=} arg
+   * @param {boolean=} noSetTiming
+   */
+  var setMainLoop = (iterFunc, fps, simulateInfiniteLoop, arg, noSetTiming) => {
+      assert(!MainLoop.func, 'emscripten_set_main_loop: there can only be one main loop function at once')
+      MainLoop.func = iterFunc;
+      MainLoop.arg = arg;
+  
+      var thisMainLoopId = MainLoop.currentlyRunningMainloop;
+      // We create the loop runner here but it is not actually running until
+      // _emscripten_set_main_loop_timing is called (which might happen at a
+      // later time).
+      MainLoop.runner = () => { MainLoop.tick(thisMainLoopId); };
   
       if (!noSetTiming) {
         if (fps > 0) {
