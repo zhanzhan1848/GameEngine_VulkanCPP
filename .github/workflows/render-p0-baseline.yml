@@ -580,6 +580,16 @@ jobs:
                 if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
               }
             }
+            if ($rc -eq 0) {
+              # Sync and initialize submodules (same exclusion set as windows-parity/bvh-perf:
+              # meshoptimizer uses scripts/ci_meshopt_fallback.ps1; VHACD is ContentTools-only).
+              git -C $ws submodule sync --recursive
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/meshoptimizer' ':(exclude)third_party/VHACD'
+                $rc = $LASTEXITCODE
+              }
+            }
             Write-Host "::endgroup::"
             $lastRc = $rc
             if ($rc -eq 0) { $done = $true } else {
