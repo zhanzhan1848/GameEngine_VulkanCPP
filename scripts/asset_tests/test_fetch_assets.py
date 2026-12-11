@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 import hashlib
+import io
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parent.parent / 'fetch_assets.py'
 
@@ -48,6 +51,16 @@ class FetchAssetsTest(unittest.TestCase):
         self.assertNotEqual(self.run_cli('fetch','test','--source',str(self.source)).returncode, 0)
         self.assertFalse((self.root / self.asset['path']).exists())
         self.assertFalse(list(self.root.rglob('.asset-*')))
+
+    def test_https_fetch_identifies_the_asset_client(self):
+        copy_source = runpy.run_path(str(SCRIPT))['copy_source']
+        out = self.base / 'download'
+        with patch('urllib.request.urlopen', return_value=io.BytesIO(b'fixture bytes')) as open_url:
+            copy_source('https://example.test/objects', self.key, out)
+        request = open_url.call_args.args[0]
+        self.assertEqual(request.full_url, 'https://example.test/objects/' + self.key)
+        self.assertEqual(request.get_header('User-agent'), 'PrimalEngine asset fetcher/1')
+        self.assertEqual(out.read_bytes(), b'fixture bytes')
 
     def test_invalid_paths_and_groups_rejected(self):
         self.asset['path'] = 'EngineTest/assets/../../outside'

@@ -26,6 +26,7 @@ on:
       - 'EngineTest/UnitTests/Animation/**'
       - 'Testing/CharacterAnimation/**'
       - 'scripts/fetch_assets.py'
+      - 'scripts/asset_tests/test_fetch_assets.py'
       - 'scripts/robot_asset_verify.py'
       - 'scripts/robot_play_poses.py'
   workflow_dispatch:
@@ -41,6 +42,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Fetch and verify R2 robot sources
         run: |
+          python3 scripts/asset_tests/test_fetch_assets.py
           python3 scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$RUNNER_TEMP/sponza-p0" fetch sponza-play-p0 --source https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev
       - uses: actions/upload-artifact@v4
         with:
