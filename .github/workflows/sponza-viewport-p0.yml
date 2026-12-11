@@ -76,12 +76,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git checkout --detach --force FETCH_HEAD
           exit $LASTEXITCODE
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Set up the Player shader compiler
         shell: powershell
-        run: ./scripts/win-ci/setup_naga.ps1
+        run: |
+          python -c "import sys; print(sys.version); assert sys.version_info >= (3, 10)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/win-ci/setup_naga.ps1
       - name: Fetch hash-pinned robot sources
         shell: powershell
         run: |
