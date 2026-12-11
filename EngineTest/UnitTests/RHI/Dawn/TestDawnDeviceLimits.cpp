@@ -112,12 +112,35 @@ static void TestQueueWaitPolicyPreservesHardwareAndProtectsEmscriptenSoftware() 
     assert(wasmSw.SleepMsForElapsed(5000u) == wasmSw.maxSleepMs);
 }
 
+static void TestWarmupQueueWaitPolicyExtendsOnlyWarmupBudget() {
+    assert(kDawnWarmupQueueWaitTimeoutMs == 15000u);
+
+    // Steady-state hardware policies must remain strictly 5000ms.
+    assert(SelectDawnQueueWaitPolicy(/*isEmscripten=*/false, /*isSoftwareAdapter=*/false).timeoutMs == 5000u);
+    assert(SelectDawnQueueWaitPolicy(/*isEmscripten=*/true, /*isSoftwareAdapter=*/false).timeoutMs == 5000u);
+
+    // Warmup policies extend hardware cold-compile submissions to 15000ms.
+    const auto nativeWarmup = SelectDawnWarmupQueueWaitPolicy(/*isEmscripten=*/false, /*isSoftwareAdapter=*/false);
+    assert(nativeWarmup.timeoutMs == 15000u);
+    assert(nativeWarmup.initialSleepMs == 1u);
+
+    const auto wasmWarmup = SelectDawnWarmupQueueWaitPolicy(/*isEmscripten=*/true, /*isSoftwareAdapter=*/false);
+    assert(wasmWarmup.timeoutMs == 15000u);
+    assert(wasmWarmup.initialSleepMs == 1u);
+    assert(wasmWarmup.maxSleepMs == 4u);
+
+    // Software adapters keep their 30000ms budget without shrinking.
+    const auto wasmSwWarmup = SelectDawnWarmupQueueWaitPolicy(/*isEmscripten=*/true, /*isSoftwareAdapter=*/true);
+    assert(wasmSwWarmup.timeoutMs >= 30000u);
+}
+
 int main() {
     TestSwiftShader4SlotClampsAndFlagsUnsupported();
     TestHardware8SlotPreservedWithoutDowngrade();
     TestMultipleLimitsClampedNeverExceedAdapter();
     TestSoftwareAdapterNameDetection();
     TestQueueWaitPolicyPreservesHardwareAndProtectsEmscriptenSoftware();
-    std::cout << "[PASS] TestDawnDeviceLimits (5/5)" << std::endl;
+    TestWarmupQueueWaitPolicyExtendsOnlyWarmupBudget();
+    std::cout << "[PASS] TestDawnDeviceLimits (6/6)" << std::endl;
     return 0;
 }

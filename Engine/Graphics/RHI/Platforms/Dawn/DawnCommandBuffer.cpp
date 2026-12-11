@@ -109,6 +109,18 @@ bool DawnCommandBuffer::WaitForCompletion() {
     return result;
 }
 
+bool DawnCommandBuffer::WaitForCompletionWithTimeout(u32 timeoutMs) {
+    if (GetState() != CommandBufferState::Submitted) {
+        return false;
+    }
+
+    bool result = waitForCompletionWithTimeoutImpl(timeoutMs);
+    if (result) {
+        SetState(CommandBufferState::Executed);
+    }
+    return result;
+}
+
 // === Lifecycle (private impl) ===
 
 void DawnCommandBuffer::destroyImpl() {
@@ -207,6 +219,10 @@ bool DawnCommandBuffer::submitImpl(u32 waitFlags) {
 }
 
 bool DawnCommandBuffer::waitForCompletionImpl() {
+    return waitForCompletionWithTimeoutImpl(0u);
+}
+
+bool DawnCommandBuffer::waitForCompletionWithTimeoutImpl(u32 minTimeoutMs) {
     WGPUInstance wgpuInstance = device_.GetInstance();
     if (!wgpuInstance) return false;
     if (device_.IsDeviceLost()) {
@@ -234,7 +250,10 @@ bool DawnCommandBuffer::waitForCompletionImpl() {
 #else
     constexpr bool kIsEmscripten = false;
 #endif
-    const DawnQueueWaitPolicy policy = SelectDawnQueueWaitPolicy(kIsEmscripten, device_.IsSoftwareAdapter());
+    DawnQueueWaitPolicy policy = SelectDawnQueueWaitPolicy(kIsEmscripten, device_.IsSoftwareAdapter());
+    if (minTimeoutMs > 0u) {
+        policy.timeoutMs = std::max(policy.timeoutMs, minTimeoutMs);
+    }
     while (!completion->done) {
         if (device_.IsDeviceLost()) {
             PRIMAL_LOG_STREAM(Error, "RHI") << "[DawnCommandBuffer] WaitForCompletion aborted: device lost" << std::endl;

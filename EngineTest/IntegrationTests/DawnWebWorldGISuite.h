@@ -488,7 +488,7 @@ private:
             cmd->End();
             QueueSubmitInfo submit{}; submit.cmdBuffer = cmdH;
             device_->Submit(submit);
-            stage1Ok = cmd->WaitForCompletion();
+            stage1Ok = cmd->WaitForCompletionWithTimeout(kDawnWarmupQueueWaitTimeoutMs);
             device_->DestroyCommandBuffer(cmdH);
             frameCounter_++;
         }
@@ -508,7 +508,7 @@ private:
             cmd->End();
             QueueSubmitInfo submit{}; submit.cmdBuffer = cmdH;
             device_->Submit(submit);
-            bounceOk = cmd->WaitForCompletion();
+            bounceOk = cmd->WaitForCompletionWithTimeout(kDawnWarmupQueueWaitTimeoutMs);
             device_->DestroyCommandBuffer(cmdH);
             frameCounter_++;
         }

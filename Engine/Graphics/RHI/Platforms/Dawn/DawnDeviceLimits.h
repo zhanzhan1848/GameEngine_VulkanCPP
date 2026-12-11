@@ -177,6 +177,8 @@ struct DawnQueueWaitPolicy {
     }
 };
 
+inline constexpr uint32_t kDawnWarmupQueueWaitTimeoutMs = 15000u;
+
 // Select queue completion wait timeout & polling cadence.
 // - Native hardware keeps the existing 5s timeout and 1ms sleep unchanged.
 // - Emscripten hardware keeps 5s timeout but avoids tight emscripten_sleep(0)
@@ -201,6 +203,14 @@ inline DawnQueueWaitPolicy SelectDawnQueueWaitPolicy(bool isEmscripten, bool isS
     policy.timeoutMs = 5000u;
     policy.initialSleepMs = 1u;
     policy.maxSleepMs = 4u;
+    return policy;
+}
+
+// Cold-compile warmup submission policy: extends only warmup submissions to 15s
+// while keeping steady-state frame budgets strictly at 5000ms via SelectDawnQueueWaitPolicy.
+inline DawnQueueWaitPolicy SelectDawnWarmupQueueWaitPolicy(bool isEmscripten, bool isSoftwareAdapter) {
+    DawnQueueWaitPolicy policy = SelectDawnQueueWaitPolicy(isEmscripten, isSoftwareAdapter);
+    policy.timeoutMs = std::max(policy.timeoutMs, kDawnWarmupQueueWaitTimeoutMs);
     return policy;
 }
 
