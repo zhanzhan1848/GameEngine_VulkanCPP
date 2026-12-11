@@ -8,6 +8,7 @@ on:
       - 'Engine/Graphics/**'
       - 'EngineDLL/RenderPipelineAPI.cpp'
       - 'EngineTest/shaders/GPUCullingPipeline.metal'
+      - 'EngineTest/import_texture.py'
       - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'EngineTest/UnitTests/Animation/**'
       - 'EngineTest/UnitTests/Nanite/TestNaniteResourceManager.cpp'
@@ -118,7 +119,7 @@ jobs:
           if ($env:PRIMAL_CI_SDK_MODULES) { $sdk += "-DCMAKE_MODULE_PATH=$($env:PRIMAL_CI_SDK_MODULES -replace '\\','/')" }
           cmake -S . -B build-sponza-p1 -G "Visual Studio 17 2022" -A x64 -DENABLE_VULKAN=ON -DENABLE_D3D12=ON -DBUILD_CONTENT_TOOLS=ON "-DPRIMAL_NAGA=$env:PRIMAL_CI_NAGA" @sdk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-sponza-p1 --target PrimalPlayer PrimalEngineCli UnitTestMetalAnimationSkinning --config Release --parallel 2
+          cmake --build build-sponza-p1 --target PrimalPlayer ContentTools UnitTestMetalAnimationSkinning --config Release --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build-sponza-p1 -C Release -R '^UnitTest(Vulkan|D3D12)AnimationSkinning$' --output-on-failure --no-tests=error
       - name: Build the sample and verify real Sponza and the robot in all four presets
@@ -129,8 +130,7 @@ jobs:
           $bin = Join-Path $env:GITHUB_WORKSPACE Windows/Release
           $source = Join-Path $env:PRIMAL_P1_SOURCE_ROOT EngineTest/assets
           $work = Join-Path $env:RUNNER_TEMP "sponza-p1-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          Copy-Item "$tools/ContentTools.dll" $bin -ErrorAction Stop
-          python scripts/prepare_default_play.py --robot "$source/robots/robot_v1_zoned.glb" --run "$source/robots/meshy_run.glb" --engine "$bin/primal-engine.exe" --contenttools "$tools/ContentTools.dll" --output "$work/project/Content/DefaultPlay" --sponza "$source/SponzaTangentFrames.model"
+          python scripts/prepare_default_play.py --robot "$source/robots/robot_v1_zoned.glb" --run "$source/robots/meshy_run.glb" --contenttools "$tools/ContentTools.dll" --output "$work/project/Content/DefaultPlay" --sponza "$source/SponzaTangentFrames.model"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PRIMAL_SHADER_ROOT = $bin
           foreach ($backend in @('vulkan', 'd3d12')) {

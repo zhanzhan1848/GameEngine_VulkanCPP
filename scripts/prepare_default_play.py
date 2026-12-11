@@ -15,6 +15,8 @@ from uuid import NAMESPACE_URL, uuid5
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "EngineTest"))
+from import_texture import Texture
 
 
 def pack_string(value):
@@ -99,12 +101,21 @@ def read_sponza(path):
     return list(zip(materials, groups)), max(floor), expected
 
 
-def cook_texture(engine, source, output):
-    subprocess.run([engine, "import-texture", "--in", str(source), "--out", str(output),
-                    "--format", "rgba8", "--compress", "0", "--mips", "1"], check=True)
+def cook_texture(source, output):
+    texture = Texture()
+    texture.import_settings.mip_levels = 1
+    texture.import_settings.compress = False
+    texture.import_settings.prefer_bc7 = False
+    # RGBA8_UNORM in the engine's cooked texture readers on all desktop backends.
+    texture.format = texture.import_settings.output_format = 28
+    if not texture.import_texture(str(source)):
+        raise ValueError(f"Cannot import Play texture {source}")
+    texture.import_settings.sources = [source.name]
+    if not texture.save(output):
+        raise ValueError(f"Cannot write Play texture {output}")
 
 
-def make_project(reference, engine, project, scratch):
+def make_project(reference, project, scratch):
     from PIL import Image
 
     groups, floor_y, source_hash = read_sponza(reference)
@@ -165,7 +176,7 @@ def make_project(reference, engine, project, scratch):
                 if source is None:
                     continue
                 texture = content / f"{stem}-{pin}.texture"
-                cook_texture(engine, source, texture)
+                cook_texture(source, texture)
                 graph["connections"].append({"from_node": len(graph["nodes"]), "from_pin": 0, "to_node": 0, "to_pin": pin})
                 graph["nodes"].append({"type": "ConstantTexture", "params": {"asset_path": texture.relative_to(project).as_posix()}})
             material = content / f"{stem}.material.json"
@@ -201,14 +212,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robot", type=Path, required=True, help="Verified robot_v1_zoned.glb")
     parser.add_argument("--run", type=Path, required=True, help="Verified meshy_run.glb")
-    parser.add_argument("--engine", type=Path, required=True, help="Built primal-engine texture cooker")
     parser.add_argument("--contenttools", type=Path, required=True, help="Built ContentTools native library")
     parser.add_argument("--output", type=Path, required=True, help="Content/DefaultPlay output directory")
     parser.add_argument("--sponza", type=Path, help="Verified SponzaTangentFrames.model, with its textures beside it")
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
-    engine = str(args.engine.resolve())
     with tempfile.TemporaryDirectory(prefix="primal-default-play-") as temporary:
         scratch = Path(temporary)
         posed = scratch / "robot_v1_play.glb"
@@ -223,12 +232,12 @@ def main():
         model = args.output / "robot_v1_play.model.json"
         material = json.loads(model.read_text(encoding="utf-8"))["materials"][0]
         for slot, output in (("diffuse", "albedo"), ("normal", "normal"), ("orm", "orm")):
-            cook_texture(engine, scratch / material[slot], args.output / f"{output}.texture")
+            cook_texture(scratch / material[slot], args.output / f"{output}.texture")
         # The runtime package uses fixed relative names and carries no machine paths.
         model.unlink()
         (args.output / "robot_v1_play.skel.report.json").unlink()
         if args.sponza:
-            make_project(args.sponza.resolve(), engine, args.output.parent.parent, scratch)
+            make_project(args.sponza.resolve(), args.output.parent.parent, scratch)
 
 
 if __name__ == "__main__":
