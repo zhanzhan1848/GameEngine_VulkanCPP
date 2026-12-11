@@ -34,6 +34,20 @@ permissions:
   contents: read
 
 jobs:
+  robot-assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify R2 robot sources
+        run: |
+          python3 scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$RUNNER_TEMP/sponza-p0" fetch sponza-play-p0 --source https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sponza-p0-robot-sources
+          path: ${{ runner.temp }}/sponza-p0/EngineTest/assets/robots/*.glb
+          if-no-files-found: error
+          retention-days: 3
   linux-runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -59,6 +73,7 @@ jobs:
           ctest --test-dir build-sponza-p0 -R '^(UnitTestAnimationRuntime|UnitTestIK|UnitTestAnimLayer|UnitTestAnimGltf|UnitTestAnimKinematics|UnitTestAnimWorldResume|UnitTestVulkanAnimationSkinning)$' --output-on-failure --no-tests=error
 
   windows-robot:
+    needs: robot-assets
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 60
     steps:
@@ -82,11 +97,15 @@ jobs:
           python -c "import sys; print(sys.version); assert sys.version_info >= (3, 10)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/win-ci/setup_naga.ps1
-      - name: Fetch hash-pinned robot sources
+      - uses: actions/download-artifact@v4
+        with:
+          name: sponza-p0-robot-sources
+          path: ${{ runner.temp }}/sponza-p0-${{ github.run_id }}/EngineTest/assets/robots
+      - name: Verify SHA-256 after artifact transfer
         shell: powershell
         run: |
           $assets = Join-Path $env:RUNNER_TEMP "sponza-p0-$env:GITHUB_RUN_ID"
-          python scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$assets" fetch sponza-play-p0 --source https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev
+          python scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$assets" verify sponza-play-p0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "PRIMAL_ROBOT_TEST_ROOT=$assets" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build importer, engine, and test fixtures
