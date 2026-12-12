@@ -111,6 +111,7 @@ struct sample_pass {
         if (shader == handles::INVALID_SHADER) { std::cerr << "[pass] CreateShader failed" << std::endl; return false; }
 
         SamplerDesc sdesc{};
+        sdesc.comparisonFunc = ComparisonFunc::Never;
         sdesc.minFilter = FilterMode::Nearest;
         sdesc.magFilter = FilterMode::Nearest;
         sdesc.addressU = TextureAddressMode::Clamp;
@@ -657,6 +658,7 @@ TestResult TestVTSVT_GBufferVTFragment() {
 
     // 资源:采样器(NEAREST,精确验证)/ 参数 UBO / 占位 set0 / RT0 回读
     SamplerDesc sdesc{};
+    sdesc.comparisonFunc = ComparisonFunc::Never;
     sdesc.minFilter = FilterMode::Nearest;
     sdesc.magFilter = FilterMode::Nearest;
     sdesc.addressU = TextureAddressMode::Clamp;
@@ -972,6 +974,7 @@ TestResult TestVTSVT_LayerPacked() {
     TEST_ASSERT(shader != handles::INVALID_SHADER, "shader");
 
     SamplerDesc sdesc{};
+    sdesc.comparisonFunc = ComparisonFunc::Never;
     sdesc.minFilter = FilterMode::Nearest;
     sdesc.magFilter = FilterMode::Nearest;
     sdesc.addressU = TextureAddressMode::Clamp;
@@ -1232,6 +1235,7 @@ TestResult TestVTSVT_FilterQuality() {
 
     auto makeSampler = [&](FilterMode f) {
         SamplerDesc d{};
+        d.comparisonFunc = ComparisonFunc::Never;
         d.minFilter = f; d.magFilter = f;
         d.addressU = TextureAddressMode::Clamp;
         d.addressV = TextureAddressMode::Clamp;
@@ -1554,6 +1558,7 @@ TestResult TestVTSVT_RuntimeVolume() {
     ShaderHandle shader = fx.base->CreateShader(cs.data(), cs.size(), ShaderStage::Compute, "main");
     TEST_ASSERT(shader != handles::INVALID_SHADER, "shader");
     SamplerDesc sdesc{};
+    sdesc.comparisonFunc = ComparisonFunc::Never;
     sdesc.minFilter = FilterMode::Nearest;
     sdesc.magFilter = FilterMode::Nearest;
     sdesc.addressU = TextureAddressMode::Clamp;

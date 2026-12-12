@@ -108,6 +108,7 @@ bool runtime_vt_volume::build_pipelines(RHIDeviceBase* device) {
     }
 
     SamplerDesc sd{};
+    sd.comparisonFunc = ComparisonFunc::Never;
     sd.minFilter = FilterMode::Nearest;
     sd.magFilter = FilterMode::Nearest;
     sd.addressU = TextureAddressMode::Clamp;
@@ -273,7 +274,7 @@ bool runtime_vt_volume::produce_page(RHIDeviceBase* device, u32 vt_id, u32 page,
     compress[1].afterState = ResourceState::UnorderedAccess;
     cb->InsertBarrier(compress, 2);
     {
-        struct P { u32 o[2]; u32 t[2]; } p{{atlas_x, atlas_y}, {phys, phys}};
+        struct P { u32 tileSize[2]; u32 pad[2]; } p{{phys, phys}, {}};
         cb->BindComputePipeline(compress_pipeline_);
         cb->BindDescriptorSets(PipelineBindPoint::Compute, compress_layout_, 0, 1,
                                &compress_ds_, 0, nullptr);
