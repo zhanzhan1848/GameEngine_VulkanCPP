@@ -110,6 +110,12 @@ class TestP1Player(unittest.TestCase):
         path.write_text(log, encoding="utf-8")
         return player.read_player_log(path, backend, case, entry, suite)
 
+    def test_player_does_not_inherit_runner_vulkan_overrides(self):
+        with patch.dict(os.environ, {"VK_ICD_FILENAMES": "software.json", "vk_layer_path": "stale",
+                                     "VK_INSTANCE_LAYERS": "other", "PRIMAL_P1_SC": "1",
+                                     "VULKAN_SDK": "installed"}, clear=True):
+            self.assertEqual(player.clean_environment(), {"VULKAN_SDK": "installed"})
+
     def test_hardware_and_validation_are_required(self):
         data = log_text("d3d12")
         self.assertEqual(self.parse(data, "d3d12")["adapter"], "Example GPU")

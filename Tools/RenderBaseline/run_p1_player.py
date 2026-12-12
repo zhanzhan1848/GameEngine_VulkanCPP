@@ -406,7 +406,7 @@ def package_hashes(root: Path, suites) -> dict:
 
 def clean_environment() -> dict:
     return {k: v for k, v in os.environ.items()
-            if not k.startswith(("PRIMAL_", "LUMEN_COMPARE_", "RHI_TEST_", "DDGI_", "SPGI_", "GI_",
+            if not k.upper().startswith(("PRIMAL_", "VK_", "LUMEN_COMPARE_", "RHI_TEST_", "DDGI_", "SPGI_", "GI_",
                                  "SPONZA_", "SC_", "FROXEL", "SSR", "SDF_", "OFFLINE_SDF_"))}
 
 

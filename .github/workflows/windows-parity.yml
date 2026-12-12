@@ -717,8 +717,20 @@ jobs:
             $evidence = Join-Path $out $api
             $extra = @()
             if ($env:PRIMAL_PARITY_P1_SPONZA -eq '1') { $extra += @('--room-cycles', '20') }
-            & $python Tools/RenderBaseline/run_p1_player.py --binary $player --backend $api --shader-root $root --rooms $rooms --out $evidence @extra
-            $rc = $LASTEXITCODE
+            $started = [DateTime]::UtcNow
+            try {
+              & $python Tools/RenderBaseline/run_p1_player.py --binary $player --backend $api --shader-root $root --rooms $rooms --out $evidence @extra
+              $rc = $LASTEXITCODE
+            } finally {
+              $ended = [DateTime]::UtcNow
+              try {
+                $faults = & ./Tools/RenderBaseline/p1_player_faults.ps1 -Player $player -StartUtc $started -EndUtc $ended
+                $faultFile = Join-Path $out "$api-application-errors.json"
+                [IO.File]::WriteAllText($faultFile, ($faults | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+              } catch {
+                Write-Warning "P1 Player $api fault diagnostics unavailable"
+              }
+            }
             # Record the DXIL and binding evidence even on a failed image gate.
             if ($api -eq 'd3d12') {
               Copy-Item -LiteralPath EngineTest/shaders/d3d12/manifest.json -Destination (Join-Path $evidence 'dxil-manifest.json')
