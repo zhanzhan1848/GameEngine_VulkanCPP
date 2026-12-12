@@ -320,6 +320,7 @@ export function parseVerifyBrowserArgs(argv = [], {env = process.env} = {}) {
 
 export function buildModeRunUrl(baseUrl, runSpec, {
     sponzaWorldGI = false,
+    p1Lifecycle = false,
     resolution = null,
     sppOverride = null,
 } = {}) {
@@ -327,6 +328,10 @@ export function buildModeRunUrl(baseUrl, runSpec, {
     url.searchParams.set('mode', String(runSpec.mode));
     url.searchParams.set('tier', String(runSpec.tier));
     if (runSpec.mode === 11 && sponzaWorldGI) url.searchParams.set('world_gi', '1');
+    if (p1Lifecycle && runSpec.mode === 11 && runSpec.tier === 'balanced') {
+        if (!sponzaWorldGI) throw new Error('P1 lifecycle requires Sponza World GI');
+        url.searchParams.set('p1_lifecycle', '1');
+    }
     const res = runSpec.resolution
         ? parseResolution(runSpec.resolution)
         : (typeof resolution === 'string' ? parseResolution(resolution) : resolution);
@@ -386,7 +391,94 @@ export function checkModeAdapter(preflight, current, requireHardware) {
     return {...actual, isFallbackAdapter: Boolean(current.isFallbackAdapter), info: current.info || {}};
 }
 
-export function validateSessionAndReport(runSpec, {sessionState, report, validationErrors = []} = {}) {
+// Installed through CDP before the WASM page runs. Emdawnwebgpu requests a
+// GPUDevice from GPUAdapter. Observe only fulfilled requests and return the
+// original promise, leaving selection, limits and device creation untouched.
+function observeEngineDevices() {
+    const devices = [];
+    Object.defineProperty(window, '__PRIMAL_DEVICE_ADAPTERS', {value: devices});
+    const proto = globalThis.GPUAdapter?.prototype;
+    const request = proto?.requestDevice;
+    if (!request) return;
+    proto.requestDevice = function (...args) {
+        const pending = Reflect.apply(request, this, args);
+        pending.then(device => {
+            const info = device.adapterInfo ?? this.info;
+            devices.push({
+                source: device.adapterInfo ? 'GPUDevice.adapterInfo' : 'GPUAdapter.requestDevice',
+                info: info ? {vendor: info.vendor, architecture: info.architecture,
+                    device: info.device, description: info.description} : null,
+                isFallbackAdapter: info?.isFallbackAdapter ?? this.info?.isFallbackAdapter ??
+                    this.isFallbackAdapter ?? null,
+            });
+        }, () => {});
+        return pending;
+    };
+}
+
+export function buildEngineAdapterObserver() {
+    return '(' + observeEngineDevices.toString() + ')()';
+}
+
+export function checkEngineAdapter(probe, devices) {
+    if (!Array.isArray(devices) || devices.length !== 1) {
+        throw new Error('Expected one successful engine GPUDevice request');
+    }
+    const selected = devices[0];
+    const info = selected?.info;
+    if (!['GPUDevice.adapterInfo', 'GPUAdapter.requestDevice'].includes(selected?.source) ||
+        probe?.isFallbackAdapter !== false || selected?.isFallbackAdapter !== false ||
+        !(info?.description?.trim() || info?.device?.trim() || (info?.vendor?.trim() && info?.architecture?.trim()))) {
+        throw new Error('No comparable, non-fallback engine GPU adapter identity');
+    }
+    return {...checkModeAdapter(probe, selected, true), source: selected.source};
+}
+
+// All mode/tier pairs use independent Chrome processes. Only Balanced Sponza
+// changes its output surface and Fusion inputs within the same device.
+function validateP1Lifecycle(report) {
+    const proof = report?.p1Lifecycle;
+    if (proof?.scope !== 'mode11-output-and-fusion' || !Array.isArray(proof.frames) ||
+        proof.frames.length !== 15 || !Number.isInteger(report.framesRendered) || report.framesRendered < 108 ||
+        report.width !== 1280 || report.height !== 720 ||
+        report.internalWidth !== 2560 || report.internalHeight !== 1440) {
+        return 'Missing P1 Sponza output and Fusion lifecycle';
+    }
+    const handle = h => typeof h === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(h) &&
+        BigInt(h) < 0xffffffffffffffffn;
+    const world = proof.frames[0]?.world;
+    const slots = new Set();
+    const fusion = new Set([world]);
+    for (const [i, row] of proof.frames.entries()) {
+        const small = i >= 3 && i < 12;
+        if (row?.frame !== 90 + i || row.slot !== i % 3 || row.indirectActive !== true ||
+            row.width !== (small ? 960 : 1280) || row.height !== (small ? 540 : 720) ||
+            row.canvasWidth !== row.width || row.canvasHeight !== row.height) {
+            return 'P1 resize, recovery or active tile evidence missing at observation ' + i;
+        }
+        const fallback = i >= 6 && i < 9;
+        if (!handle(row.world) || row.world !== world || !handle(row.ddgi) || !handle(row.spgi) ||
+            (fallback ? new Set([world, row.ddgi, row.spgi]).size !== 3 :
+                (row.ddgi !== world || row.spgi !== world))) {
+            return 'P1 Fusion input switch or recovery missing at observation ' + i;
+        }
+        fusion.add(row.ddgi);
+        fusion.add(row.spgi);
+        for (const key of ['noDirect', 'indirect']) {
+            const atlas = row[key];
+            if (!handle(atlas?.handle) || atlas.format !== 'rgba16f' || atlas.width !== 2048 || atlas.height !== 2048 ||
+                atlas.logicalBytes !== atlas.width * atlas.height * 8 ||
+                atlas.handle !== proof.frames[row.slot][key].handle) {
+                return 'Invalid P1 ' + key + ' atlas at observation ' + i;
+            }
+            slots.add(atlas.handle);
+        }
+    }
+    if (slots.size !== 6 || [...slots].some(h => fusion.has(h))) return 'Aliased P1 Dawn textures';
+    return '';
+}
+
+export function validateSessionAndReport(runSpec, {sessionState, report, validationErrors = [], p1Lifecycle = false} = {}) {
     const errors = [];
     if (!sessionState || sessionState.visibilityState !== 'visible') {
         errors.push(`Expected visibilityState='visible', got '${sessionState?.visibilityState ?? 'missing'}'`);
@@ -410,6 +502,26 @@ export function validateSessionAndReport(runSpec, {sessionState, report, validat
         actualSpp = report.config.bounceSamples;
     }
 
+    if (p1Lifecycle) {
+        const tier = runSpec.tier;
+        if (report?.tier?.toLowerCase?.() !== tier ||
+            report?.config?.bounceSamples !== EXPECTED_MODE12_SPP[tier] ||
+            actualSpp !== EXPECTED_MODE12_SPP[tier]) {
+            errors.push('P1 effective tier or bounce samples differ from request');
+        }
+        if (runSpec.mode === 11) {
+            if (report?.mode !== 11 || report.scene !== 'sponza' || report.worldGIEnabled !== true ||
+                report.requestedTier?.toLowerCase?.() !== tier || report.validationErrorCount !== 0 ||
+                report.deviceLost !== false || width !== 1280 || height !== 720) {
+                errors.push('Missing clean P1 World GI Sponza session');
+            }
+            if (tier === 'balanced') {
+                const failure = validateP1Lifecycle(report);
+                if (failure) errors.push(failure);
+            }
+        }
+    }
+
     if (runSpec.expectedSpp !== null && runSpec.expectedSpp !== undefined) {
         if (actualSpp === null) {
             errors.push(`Missing spp in report for mode ${runSpec.mode} tier=${runSpec.tier} (expected ${runSpec.expectedSpp})`);
@@ -425,9 +537,12 @@ export function validateSessionAndReport(runSpec, {sessionState, report, validat
     };
 }
 
-export function buildAdapterProbeExpression(timeoutMs = 15000, {allowFallback = true} = {}) {
+export function buildAdapterProbeExpression(timeoutMs = 15000, {allowFallback = true, highPerformance = false} = {}) {
     const ms = Math.max(1000, Number(timeoutMs) || 15000);
     const fallbackFlag = allowFallback ? 'true' : 'false';
+    const observedFallback = highPerformance
+        ? 'usedFallback || (a.info?.isFallbackAdapter ?? a.isFallbackAdapter ?? null)'
+        : 'Boolean(a.isFallbackAdapter || usedFallback)';
     return `(async () => {
         const timeoutMs = ${ms};
         const allowFallback = ${fallbackFlag};
@@ -440,7 +555,8 @@ export function buildAdapterProbeExpression(timeoutMs = 15000, {allowFallback = 
         }
         try {
             let usedFallback = false;
-            let a = await withTimeout(navigator.gpu.requestAdapter(), 'navigator.gpu.requestAdapter()');
+            let a = await withTimeout(navigator.gpu.requestAdapter(${highPerformance ? "{powerPreference:'high-performance'}" : ""}),
+                'navigator.gpu.requestAdapter()');
             if (!a && allowFallback) {
                 a = await withTimeout(
                     navigator.gpu.requestAdapter({ forceFallbackAdapter: true }),
@@ -468,7 +584,7 @@ export function buildAdapterProbeExpression(timeoutMs = 15000, {allowFallback = 
                 reason: '',
                 adapter: {
                     info,
-                    isFallbackAdapter: Boolean(a.isFallbackAdapter || usedFallback),
+                    isFallbackAdapter: ${observedFallback},
                     hasTimestampQuery: a.features ? a.features.has('timestamp-query') : false,
                     limits: {
                         maxStorageBuffersPerShaderStage: a.limits.maxStorageBuffersPerShaderStage,

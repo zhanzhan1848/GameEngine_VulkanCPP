@@ -81,10 +81,14 @@ on:
           - fast
           - full
           - full_with_ablations
+      run_p1_player:
+        description: 'Run four World GI Player policies on both APIs (feat/render-resource-spatial only)'
+        type: boolean
+        default: false
 
 concurrency:
-  group: windows-parity-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'ci' }}
-  cancel-in-progress: true
+  group: windows-parity-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_player && 'p1-player' || github.event_name == 'schedule' && 'nightly' || 'ci' }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.run_p1_player) }}
 
 jobs:
   export-gi-rooms:
@@ -93,6 +97,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Verify P1 export revision
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_player }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/feat/render-resource-spatial
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
@@ -104,6 +113,18 @@ jobs:
           mkdir -p gi-room-package/door
           cp -R gi-room-inputs/{onscreen,offscreen,panel,sealed}-world gi-room-inputs/reference.json gi-room-package/
           cp -R gi-door-inputs/offscreen-world gi-door-inputs/reference.json gi-room-package/door/
+      - name: Record P1 source and portable package hashes
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_player }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path("gi-room-package")
+          files = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in sorted(root.rglob("*")) if p.is_file()}
+          (root / "p1-source.json").write_text(json.dumps(
+              dict(ref=os.environ["GITHUB_REF"], sha=os.environ["GITHUB_SHA"], packages=files)), encoding="utf-8")
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: dynamic-gi-room-inputs
@@ -117,7 +138,11 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 180
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_player && 'd3d12-runner' || format('windows-parity-job-{0}', github.run_id) }}
+      cancel-in-progress: false
     env:
+      PRIMAL_PARITY_P1_PLAYER: ${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_player && '1' || '0' }}
       PRIMAL_PARITY_HEAVY: ${{ (github.event_name == 'schedule' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.suite != 'fast')) && '1' || '0' }}
       PRIMAL_PARITY_ABLATIONS_INPUT: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite == 'full_with_ablations') && '1' || '0' }}
 
@@ -166,6 +191,12 @@ jobs:
           }
           if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
           git -C $ws rev-parse HEAD
+          if ($env:PRIMAL_PARITY_P1_PLAYER -eq '1' -and
+              ($env:GITHUB_REF -cne 'refs/heads/feat/render-resource-spatial' -or
+               (git -C $ws rev-parse HEAD) -cne $env:GITHUB_SHA)) {
+            Write-Output '::error::Incorrect P1 Player branch or checkout SHA'
+            exit 1
+          }
 
       - name: Summary header
         shell: powershell
@@ -303,6 +334,7 @@ jobs:
             $extra += "-DCMAKE_MODULE_PATH=$sdkMod"
           }
           $nagaPath = if ($env:PRIMAL_CI_NAGA) { $env:PRIMAL_CI_NAGA -replace '\\', '/' } else { '' }
+          if ($env:PRIMAL_PARITY_P1_PLAYER -eq '1') { $extra += '-DPRIMAL_BUILD_PLAYER=ON' }
           Write-Output "[configure] cmake extra args: $extra"
           $cmakeArgs = @('-S', '.', '-B', $build,
                          '-G', 'Visual Studio 17 2022', '-A', 'x64',
@@ -592,6 +624,67 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: P1 World GI Player (serial Vulkan then D3D12, same packages and binary)
+        id: p1_player
+        if: ${{ env.PRIMAL_PARITY_P1_PLAYER == '1' }}
+        continue-on-error: true
+        shell: powershell
+        env:
+          INPUT_STATUS: ${{ steps.gi_inputs.outcome }}
+          PYTHONUTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = (Get-Location).Path
+          $rooms = Join-Path $repo 'ci-out/dynamic-gi/rooms'
+          $out = Join-Path $repo "ci-out/p1-player/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $out | Out-Null
+          if ($env:INPUT_STATUS -ne 'success') { throw 'Missing same-run Dynamic GI package download' }
+          $manifest = Join-Path $rooms 'p1-source.json'
+          Copy-Item -LiteralPath $manifest -Destination $out
+          $source = Get-Content -Raw -Encoding UTF8 -LiteralPath $manifest | ConvertFrom-Json
+          if ($source.ref -cne $env:GITHUB_REF -or $source.sha -cne $env:GITHUB_SHA -or
+              (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'P1 Player source revision mismatch' }
+          $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $python) { $python = (Get-Command python3).Source }
+          $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
+          $binaryHash = (Get-FileHash -LiteralPath $player -Algorithm SHA256).Hash
+          $engineHash = (Get-FileHash -LiteralPath 'Windows/Release/EngineDLL.dll' -Algorithm SHA256).Hash
+          $bad = 0
+          foreach ($api in 'vulkan','d3d12') {
+            $root = if ($api -eq 'vulkan') { Split-Path -Parent $player } else { $repo }
+            $evidence = Join-Path $out $api
+            & $python Tools/RenderBaseline/run_p1_player.py --binary $player --backend $api --shader-root $root --rooms $rooms --out $evidence
+            $rc = $LASTEXITCODE
+            try {
+              if ($rc -ne 0) { throw "gate exited with code $rc" }
+              $report = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $evidence 'report.json') | ConvertFrom-Json
+              if ($report.sha -cne $source.sha -or $report.binary_sha256 -ne $binaryHash -or
+                  $report.engine_libraries.'EngineDLL.dll' -ne $engineHash -or
+                  $report.backend -ne $api -or $report.status -notin 'observed','fallback_observed' -or
+                  @($report.runs.PSObject.Properties).Count -ne 20) { throw 'incomplete or mismatched Player matrix' }
+              if (@($report.packages.PSObject.Properties).Count -ne @($source.packages.PSObject.Properties).Count) {
+                throw 'Player package file set differs from the exported inputs'
+              }
+              foreach ($file in $source.packages.PSObject.Properties) {
+                if ($report.packages.($file.Name) -cne $file.Value) { throw "changed input $($file.Name)" }
+              }
+              "- P1 Player $api $($report.status) (20 gates, SHA $($report.sha))" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            } catch {
+              Write-Output "::error::P1 Player $api $($_.Exception.Message)"
+              $bad = 1
+            }
+          }
+          exit $bad
+
+      - name: Upload P1 Player evidence
+        if: ${{ always() && env.PRIMAL_PARITY_P1_PLAYER == '1' && steps.p1_player.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: p1-player-${{ github.sha }}-${{ github.run_attempt }}
+          path: ci-out/p1-player/${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Native fluid compute, display and cache workflow
         if: ${{ env.PRIMAL_PARITY_HEAVY == '1' }}
         shell: powershell
@@ -699,6 +792,11 @@ jobs:
           $heavy = $env:PRIMAL_PARITY_HEAVY -eq '1'
           $mode = if ($heavy) { 'full' } else { 'fast' }
           $verdictParts = @("mode=$mode")
+          if ($env:PRIMAL_PARITY_P1_PLAYER -eq '1') {
+            $p1Status = '${{ steps.p1_player.outcome }}'
+            $verdictParts += "p1-player=$p1Status"
+            if ($p1Status -ne 'success') { $red = $true }
+          }
           foreach ($result in @('analytic=${{ steps.gi_analytic.outcome }}', 'player=${{ steps.gi_player.outcome }}', 'two-room=${{ steps.gi_room.outcome }}', 'd3d12=${{ steps.gi_d3d12.outcome }}')) {
             Write-Output "[verdict] Dynamic GI $result"
             $verdictParts += $result

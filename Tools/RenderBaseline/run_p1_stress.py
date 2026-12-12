@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Observe same-process P1 switch cycles or collect four independent V5 RGB8 readbacks."""
+"""Check P1 switch cycles, post-warmup indirect recovery or independent V5 RGB8 readbacks."""
 
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ else:
 
 WARMUP, STEPS = 8, 10
 IMAGE_WARMUP = 120
+RECOVERY_WARMUP, RECOVERY_ON, RECOVERY_GENERATIONS = 120, 10, 3
+RECOVERY_FRAMES = RECOVERY_WARMUP + RECOVERY_GENERATIONS * (RECOVERY_ON + 1)
+DISPATCH_COUNTS = ("trace", "resolve", "reconstruct", "cold_resolve", "warm_resolve")
 SC_INDIRECT = 21  # PassDebugView.h
 SC_BYTES = 6 * 2048 * 2048 * 8
 POOL_BYTES = 256 * 1024 * 1024
@@ -29,7 +32,7 @@ FAILURE = re.compile(
     r"rebuild deferred|policy change failed|Surface Cache init failed|shutdown failed", re.I)
 
 
-def checked_snapshots(path: Path):
+def checked_snapshots(path: Path, resources: list[dict] | None = None):
     """Replay the engine's ledger independently of the aggregate counters."""
     live, retiring, seen = {}, {}, set()
     retired_ticket = 0
@@ -64,6 +67,8 @@ def checked_snapshots(path: Path):
                     retired_ticket = max(retired_ticket, ticket)
                 else:
                     raise ValueError(f"{where}: invalid resource transition for {owner} handle {key}")
+                if resources is not None:
+                    resources.append(row)
                 continue
             if event not in (*native.EVENTS, "cycle_drained"):
                 raise ValueError(f"{where}: unexpected event {event}")
@@ -86,14 +91,15 @@ def checked_snapshots(path: Path):
         raise ValueError("live or retiring resources left after shutdown")
 
 
-def check_policy(row: dict, backend: str, sc: bool, nanite: bool, step: int | None = None) -> None:
+def check_policy(row: dict, backend: str, sc: bool, nanite: bool, step: int | None = None,
+                 *, indirect: bool = False) -> None:
     low = step == 6
     effective = sc and backend == "vulkan" and not low
     expected = dict(sc_requested=sc, nanite_requested=nanite, sc_effective=effective, nanite_effective=nanite)
     for key, value in expected.items():
         if row.get(key) is not value:
             raise ValueError(f"ticket {row['ticket']}: expected {key}={value}")
-    atlas = not low and (not effective or step in (0, 2))
+    atlas = not low and (not effective or step in (0, 2) or indirect)
     for owner, count, size in (("sc", 6 if atlas else 0, SC_BYTES if atlas else 0),
                                ("nanite", 0 if nanite else 1, 0 if nanite else POOL_BYTES)):
         stats = row[owner]
@@ -173,6 +179,101 @@ def read_stress_trace(path: Path, backend: str, cycles: int) -> dict:
             "sc_fallback": backend == "metal", "page_payload_readback": "unmeasured"}
 
 
+def check_recovery_resources(events: list[dict], generations: list[dict]) -> None:
+    """Require six fresh handles per generation, retained for every submitted draw."""
+    by_handle = {}
+    for event in events:
+        if event["owner"] != "sc" or event["bytes"] != SC_BYTES // 6 or not event["rhi_backing"]:
+            raise ValueError("unexpected resource in indirect recovery")
+        by_handle.setdefault(event["id"], []).append(event)
+    for handle, history in by_handle.items():
+        generation = history[0]["generation"]
+        if generation > len(generations):
+            raise ValueError("unexpected SC generation")
+        group = generations[generation - 1]
+        first, last = group["first_ticket"], group["last_ticket"]
+        expected = [(0, 0)] + [(3, ticket) for ticket in range(first, last + 1)] + [(4, last)]
+        # checked_snapshots already required the matching RetireCompleted to
+        # follow LogicalRelease and not run ahead of the completed timeline.
+        if ([(e["kind"], e["ticket"]) for e in history[:-1]] != expected or history[-1]["kind"] != 5
+                or history[0]["frame"] != first - 1 or history[-2]["frame"] != last):
+            raise ValueError(f"SC handle {handle}: incomplete generation or last-use history")
+        group["handles"].append(handle)
+    if any(len(group["handles"]) != 6 for group in generations):
+        raise ValueError("expected six fresh SC atlas handles per generation")
+
+
+def read_recovery_trace(path: Path) -> dict:
+    resources, generations = [], []
+    rows = list(checked_snapshots(path, resources))
+    if not rows or rows[0]["event"] != "initialized" or rows[-1]["event"] != "drained":
+        raise ValueError("missing recovery initialization or final drain")
+    submitted = completed = gi_frame = 0
+    counts = dict.fromkeys(DISPATCH_COUNTS, 0)
+    initial_scale = rows[0].get("render_scale")
+    if type(initial_scale) not in (int, float) or not (0 < initial_scale <= 4):
+        raise ValueError("missing initial render scale")
+    for index, row in enumerate(rows):
+        event = row["event"]
+        if event == "initialized":
+            if index or row["frame"]:
+                raise ValueError("unexpected recovery initialization")
+            check_policy(row, "vulkan", True, True)
+        elif event == "submitted":
+            generation, step = (0, 0) if submitted < RECOVERY_WARMUP else (
+                1 + (submitted - RECOVERY_WARMUP) // (RECOVERY_ON + 1),
+                (submitted - RECOVERY_WARMUP) % (RECOVERY_ON + 1))
+            submitted += 1
+            where = f"recovery ticket {submitted}"
+            active = generation > 0 and step < RECOVERY_ON
+            native._check_counts(row, ("cycle", "step", "debug_view", "gi_frame", "gi_warmup"), where)
+            if (row["frame"] != submitted or row["cycle"] != generation or row["step"] != step or
+                    row["debug_view"] != (SC_INDIRECT if active else 0) or row.get("render_scale") != initial_scale):
+                raise ValueError(f"{where}: unexpected generation, step, view or scale")
+            check_policy(row, "vulkan", True, True, indirect=active)
+            if (row["pool_generation"] or row["gi_warmup"] != 90 or row["gi_frame"] > submitted - 1 or
+                    ((gi_frame or row["gi_frame"]) and row["gi_frame"] != gi_frame + 1) or
+                    (generation and row["gi_frame"] < row["gi_warmup"])):
+                raise ValueError(f"{where}: changed pool, GI clock or production warmup")
+            gi_frame = row["gi_frame"]
+            current = row.get("indirect_dispatches")
+            if not isinstance(current, dict):
+                raise ValueError(f"{where}: missing indirect dispatch counts")
+            native._check_counts(current, DISPATCH_COUNTS, where)
+            delta = {key: current[key] - counts[key] for key in DISPATCH_COUNTS}
+            # The lighting query reads N-2. The first resolve then starts a new
+            # N-1 history with zero temporal weight, followed by warm resolves.
+            dispatch = int(active and step >= 2)
+            expected = (dispatch, dispatch, dispatch, int(active and step == 2), int(active and step > 2))
+            if tuple(delta.values()) != expected:
+                raise ValueError(f"{where}: unexpected indirect dispatch increment {delta}, expected {expected}")
+            counts = current
+            if active and not step:
+                generations.append({"generation": generation, "first_ticket": submitted, "first_gi_frame": gi_frame,
+                                    "last_ticket": submitted + RECOVERY_ON - 1, "handles": [],
+                                    "retiring_at_open": row["sc"]["retiring_handles"],
+                                    "dispatches": dict.fromkeys(DISPATCH_COUNTS, 0)})
+            if active:
+                for key in DISPATCH_COUNTS:
+                    generations[-1]["dispatches"][key] += delta[key]
+        elif event == "completed":
+            if not completed < row["completed_ticket"] <= submitted:
+                raise ValueError("recovery completion did not advance or exceeded submitted work")
+            completed = row["completed_ticket"]
+        elif (event != "drained" or index != len(rows) - 1 or row["frame"] != submitted or
+              any(row[o][k] for o in native.OWNERS for k in native.COUNTERS[:4])):
+            raise ValueError("unexpected recovery event, drain or residual resources")
+        if row["ticket"] != submitted or row["completed_ticket"] != completed:
+            raise ValueError(f"inconsistent recovery submission or completion ticket at {event}")
+    if submitted != RECOVERY_FRAMES or completed != submitted or len(generations) != RECOVERY_GENERATIONS:
+        raise ValueError("incomplete indirect recovery")
+    check_recovery_resources(resources, generations)
+    return {"generations": generations, "last_ticket": submitted, "completed_ticket": completed,
+            "sc_fallback": False, "gi_warmup": 90, "dispatches": counts,
+            "evidence": "nonzero dispatch commands recorded and submitted, graphics fences completed",
+            "indirect_payload_readback": "unmeasured"}
+
+
 def read_ppm(path: Path, extent: str) -> bytes:
     width, height = map(int, extent.split("x"))
     header = f"P6\n{width} {height}\n255\n".encode("ascii")
@@ -219,20 +320,22 @@ def settings_for(args: argparse.Namespace, name: str, folder: Path) -> dict:
         # Vulkan checks frameCount_ before increment, Metal checks it after increment.
         settings.update(SPONZA_CAPTURE=str(folder / "frame.ppm"),
                         SPONZA_CAPTURE_FRAME=str(args.frames - int(args.backend == "vulkan")))
+    elif args.indirect_recovery:
+        settings["PRIMAL_P1_INDIRECT_RECOVERY"] = "1"
     else:
         settings["PRIMAL_P1_CYCLES"] = str(args.cycles)
     return settings
 
 
-def collect(args: argparse.Namespace, name: str) -> dict:
-    folder = args.out / name
+def collect(args: argparse.Namespace, name: str, sample: str) -> dict:
+    folder = args.out / sample
     folder.mkdir()
     trace, log, image = folder / "p1.jsonl", folder / "render.log", folder / "frame.ppm"
     settings = settings_for(args, name, folder)
     env = {key: val for key, val in os.environ.items()
            if not key.startswith(("LUMEN_COMPARE_", "PRIMAL_", "DDGI_", "SPGI_", "SPONZA_", "GI_", "SC_",
                                   "RHI_TEST_", "FROXEL", "SSR", "MODULAR_CAPTURE_", "SDF_", "OFFLINE_SDF_"))}
-    run = {"case": name, "command": [str(args.binary)], "cwd": str(args.shader_root), "environment": settings,
+    run = {"case": name, "sample": sample, "command": [str(args.binary)], "cwd": str(args.shader_root), "environment": settings,
            "log": str(log), "trace": str(trace), "returncode": None, "status": "failed"}
     try:
         with log.open("w", encoding="utf-8") as stream:
@@ -267,6 +370,8 @@ def collect(args: argparse.Namespace, name: str) -> dict:
             read_ppm(image, extent)
             run["image"] = {"path": str(image), "extent": extent, "sha256": native.digest(image),
                             "submitted_frame": args.frames, "format": "P6 RGB8"}
+        elif args.indirect_recovery:
+            run.update(read_recovery_trace(trace))
         else:
             run.update(read_stress_trace(trace, args.backend, args.cycles))
         if run["sc_fallback"]:
@@ -284,17 +389,29 @@ def collect(args: argparse.Namespace, name: str) -> dict:
     return run
 
 
-def compare_images(runs: dict) -> dict:
+def samples(args: argparse.Namespace):
+    if not args.images:
+        yield "both", "both"
+        return
+    for i in range(1, args.image_repeats + 1):
+        yield "A", "A" if i == 1 else f"A-{i}"
+    for case in native.CASES:
+        if case != "A":
+            yield case, case
+
+
+def compare_images(runs: dict) -> tuple[dict, dict]:
     baseline = runs["A"]
     extent = baseline["image"]["extent"]
     reference = read_ppm(Path(baseline["image"]["path"]), extent)
-    errors = {}
+    controls, candidates = {}, {}
     for name, run in runs.items():
         if run["scene"] != baseline["scene"]:
             raise ValueError(f"scene or adapter mismatch between A and {name}")
         if name != "A":
+            errors = controls if run["case"] == "A" else candidates
             errors[name] = rgb_error(reference, read_ppm(Path(run["image"]["path"]), extent))
-    return errors
+    return controls, candidates
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -307,11 +424,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=600, help="Per-host timeout in seconds")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cycles", type=int, default=20, help="1–20 same-process round trips (default 20)")
-    mode.add_argument("--images", action="store_true", help="Four new processes with a readback after 120 warmup frames")
+    mode.add_argument("--images", action="store_true", help="Read back each policy after 120 warmup frames")
+    mode.add_argument("--indirect-recovery", action="store_true",
+                      help="Vulkan V5, reopen SC indirect lighting twice after 120 warmup frames")
+    parser.add_argument("--image-repeats", type=int, metavar="N",
+                        help="Run N independent A processes with --images (default 1), then one per candidate")
     args = parser.parse_args(argv)
+    if args.indirect_recovery and args.backend != "vulkan":
+        parser.error("--indirect-recovery needs Vulkan on-demand atlases, Metal retains legacy atlases")
+    if args.image_repeats is not None and (not args.images or args.image_repeats < 1):
+        parser.error("--image-repeats requires --images and a positive count")
+    if args.images and args.image_repeats is None:
+        args.image_repeats = 1
     if not 1 <= args.cycles <= 20 or args.timeout <= 0:
         parser.error("--cycles must be 1–20 and --timeout must be positive")
-    args.frames = IMAGE_WARMUP + 1 if args.images else WARMUP + STEPS * args.cycles
+    if args.indirect_recovery:
+        args.frames, warmup, scope = RECOVERY_FRAMES, RECOVERY_WARMUP, "native_sponza_indirect_recovery"
+        rerun = ["--indirect-recovery"]
+    elif args.images:
+        args.frames, warmup, scope = IMAGE_WARMUP + 1, IMAGE_WARMUP, "native_sponza_rgb8"
+        rerun = ["--images", "--image-repeats", str(args.image_repeats)]
+    else:
+        args.frames, warmup, scope = WARMUP + STEPS * args.cycles, WARMUP, "native_sponza_switch_stress"
+        rerun = ["--cycles", str(args.cycles)]
     for key in ("out", "binary", "asset_dir", "shader_root"):
         setattr(args, key, getattr(args, key).resolve())
     if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
@@ -319,14 +454,13 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     report = {
         "phase": "P1", "profile": f"v5_static_{args.backend}", "backend": args.backend,
-        "scope": "native_sponza_rgb8" if args.images else "native_sponza_switch_stress",
-        "frames": args.frames, "warmup": IMAGE_WARMUP if args.images else WARMUP,
-        "cycles": None if args.images else args.cycles, "p1_signed_off": False, "performance": "unmeasured",
+        "scope": scope, "frames": args.frames, "warmup": warmup,
+        "cycles": None if args.images or args.indirect_recovery else args.cycles, "image_repeats": args.image_repeats,
+        "p1_signed_off": False, "performance": "unmeasured",
         "quality": "final_rgb8_only" if args.images else "unmeasured", "physical_release": "unmeasured",
         "rerun_command": shlex.join([sys.executable, str(Path(__file__).resolve()), "--binary", str(args.binary),
             "--backend", args.backend, "--asset-dir", str(args.asset_dir), "--shader-root", str(args.shader_root),
-            "--timeout", str(args.timeout), "--out", str(args.out) + "-rerun"] +
-            (["--images"] if args.images else ["--cycles", str(args.cycles)])),
+            "--timeout", str(args.timeout), "--out", str(args.out) + "-rerun"] + rerun),
         "runs": {}, "status": "failed",
     }
     cache = args.out / "v5-sdf.cache"
@@ -342,17 +476,20 @@ def main(argv: list[str] | None = None) -> int:
         shader_file = args.out / "shader-inputs.json"
         native.write_json(shader_file, shaders)
         report["shader_inputs_sha256"] = native.digest(shader_file)
-        for name in (native.CASES if args.images else ["both"]):
-            run = report["runs"][name] = collect(args, name)
-            print(f"{name} {run['status']} {run.get('reason', '')}".rstrip(), flush=True)
+        for name, sample in samples(args):
+            run = report["runs"][sample] = collect(args, name, sample)
+            print(f"{sample} {run['status']} {run.get('reason', '')}".rstrip(), flush=True)
             native.write_json(args.out / "report.json", report)
             if native.digest(cache) != report["sdf_sha256"]:
                 raise ValueError("host modified the V5 SDF cache")
         states = {run["status"] for run in report["runs"].values()}
         if states <= {"observed", "fallback_observed"}:
             if args.images:
-                errors = report["candidate_vs_A_rgb8"] = compare_images(report["runs"])
-                if any(e["different_pixels"] for e in errors.values()):
+                controls, candidates = compare_images(report["runs"])
+                report["A_vs_A_rgb8"] = controls
+                report["candidate_vs_A_rgb8"] = candidates
+                # Repeated A captures measure variation. They never relax the exact check.
+                if any(error["different_pixels"] for group in (controls, candidates) for error in group.values()):
                     report["status"] = "differences_observed"
                     raise ValueError("final RGB8 differs from A, no numerical tolerance assumed")
             report["status"] = "fallback_observed" if "fallback_observed" in states else "observed"

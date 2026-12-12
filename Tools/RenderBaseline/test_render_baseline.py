@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit and fault-injection tests for P0 RenderBaseline schema, parser, fixtures, and aggregator."""
 
+import hashlib
 import io
 import json
 import os
@@ -1664,6 +1665,13 @@ class TestWindowsGpuReceipt(unittest.TestCase):
         self.assertIn("p1-linux-vulkan:", wf_text)
         self.assertIn("p1-windows-gpu:", wf_text)
         self.assertIn("p1-webgpu-browser:", wf_text)
+        # A preflight env override alone does not reach the recording process.
+        chrome_step = next(step for step in wf_text.split("\n      - ")
+                           if "p1_receipt.py webgpu-browser" in step)
+        self.assertIn("Testing/DynamicGI/verify_webgpu_browser.mjs", chrome_step)
+        for flag in ("PRIMAL_WEBGPU_REQUIRE_HARDWARE", "PRIMAL_WEBGPU_SPONZA_WORLD_GI",
+                     "PRIMAL_WEBGPU_P1_LIFECYCLE"):
+            self.assertIn(f"{flag}: '1'", chrome_step)
         self.assertIn("p1-macos-gpu:", wf_text)
         self.assertIn("p1-aggregate-report", wf_text)
         self.assertIn("name: p1-prepare", wf_text)
@@ -1848,7 +1856,7 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
             sha=self.SHA, run_id="run-001", ctest_rc=0, d3d12_rc=0, vulkan_rc=0,
             nanite_log=self._nanite_log(),
             ctest_passed=["UnitP1OnDemandLifecycle", "UnitRHIResourceLedger",
-                          "UnitSurfaceCacheOptionalAtlases", "TestNaniteStreamingManager"],
+                          "UnitLumenPassLifetime", "UnitSurfaceCacheOptionalAtlases", "TestNaniteStreamingManager"],
             d3d12_data={"pass": True, "adapter": "NVIDIA GeForce GTX 1060 6GB",
                         "driver": "610", "adapter_kind": "hardware", "queue_frequency_hz": 1000,
                         "samples_ms": [0.13, 0.15], "sample_count": 2, "p95_ms": 0.15},
@@ -1862,22 +1870,48 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
     def _browser_source(self):
         summary = _make_browser_summary(adapter_kind="hardware", adapter_name="NVIDIA GeForce GTX 1060 6GB",
                                         qualification_status="hardware")
+        summary["browserAdapter"]["info"]["vendor"] = "nvidia"
         for run in summary["runs"].values():
             tier = run["tier"]
             samples = {"high": 256, "balanced": 128, "constrained": 64}[tier]
             run["report"].update(tier=tier.capitalize(), config={"bounceSamples": samples})
             run["modeAdapter"] = {"adapterKind": "hardware", "isFallbackAdapter": False,
-                                  "adapterName": summary["adapterName"]}
+                                  "adapterName": summary["adapterName"], "info": dict(summary["browserAdapter"]["info"])}
+            run["engineAdapter"] = dict(run["modeAdapter"], source="GPUAdapter.requestDevice",
+                                        info=dict(summary["browserAdapter"]["info"]))
             if run["mode"] == 11:
                 run["report"].update(mode=11, scene="sponza", framesRendered=30, validationErrorCount=0,
-                                     deviceLost=False)
+                                     deviceLost=False, worldGIEnabled=True, requestedTier=tier.capitalize())
+                if tier == "balanced":
+                    def atlas(index):
+                        return dict(handle=str(index), format="rgba16f", width=2048, height=2048, logicalBytes=33554432)
+
+                    frames = []
+                    for i in range(15):
+                        slot = i % 3
+                        w, h = (960, 540) if 3 <= i < 12 else (1280, 720)
+                        ddgi, spgi = ("31", "32") if 6 <= i < 9 else ("30", "30")
+                        frames.append(dict(frame=90 + i, slot=slot, width=w, height=h,
+                                           canvasWidth=w, canvasHeight=h, world="30", ddgi=ddgi, spgi=spgi,
+                                           indirectActive=True, noDirect=atlas(10 + slot), indirect=atlas(20 + slot)))
+                    run["report"].update(width=1280, height=720, internalWidth=2560, internalHeight=1440,
+                                         framesRendered=108, p1Lifecycle=dict(scope="mode11-output-and-fusion",
+                                                                              frames=frames))
             else:
                 run["report"].update(cpuRefRed=0.046228, onscreenR=0.046, offscreenR=0.046,
                                      sealedR=0, multiShadowPages=7)
-        return build_webgpu_browser_receipt(
-            summary=summary, wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:" + "a" * 16},
-            sha=self.SHA, run_id="run-001", os_name="windows", require_hardware=True,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            files, digest = {}, hashlib.sha256()
+            for name in ("wasm.html", "TestDawnWASM.js", "TestDawnWASM.wasm"):
+                payload = name.encode()
+                (Path(tmp) / name).write_bytes(payload)
+                digest.update(payload)
+                files[name] = dict(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+            return build_webgpu_browser_receipt(
+                summary=summary, wasm_manifest=dict(sha=self.SHA, files=files,
+                                                    artifact_fingerprint="sha256:" + digest.hexdigest()[:16]),
+                sha=self.SHA, run_id="run-001", os_name="windows", require_hardware=True, p1_deploy_dir=Path(tmp),
+            )
 
     def _aggregate(self, *receipts):
         matrix = build_expected_matrix(sha=self.SHA, baseline_phase="P1", run_id="run-001")
@@ -1885,6 +1919,8 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
 
     def test_p1_hardware_smoke_is_not_native_candidate_signoff(self):
         web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
+        self.assertIn("PRIMAL_WEBGPU_P1_LIFECYCLE='1'", web["rerun_command"])
+        self.assertIn("PRIMAL_WEBGPU_SPONZA_WORLD_GI='1'", web["rerun_command"])
         agg = self._aggregate(self._windows(), web)
         self.assertFalse(agg["overall_passed"])  # P0 excluded
         self.assertTrue(agg["p1_overall_passed"], agg["rows"])
@@ -1904,6 +1940,13 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
             self.assertEqual(rec["identity"][key], wrong)
         for modify in (
             lambda rec: rec["mode_results"].pop("mode11_high"),
+            lambda rec: rec["identity"].pop("verified_wasm_files"),
+            lambda rec: rec["identity"]["verified_wasm_files"].pop("TestDawnWASM.wasm"),
+            lambda rec: rec["identity"]["verified_wasm_files"]["wasm.html"].update(sha256="1" * 64),
+            lambda rec: rec["identity"].pop("preflight_adapter"),
+            lambda rec: rec["identity"]["verified_mode_configs"][0].pop("engine_adapter"),
+            lambda rec: rec["identity"]["verified_mode_configs"][1]["engine_adapter"].update(isFallbackAdapter=True),
+            lambda rec: rec["identity"]["verified_mode_configs"][-1]["engine_adapter"]["info"].update(device="other"),
             lambda rec: rec["mode_results"]["mode11_high"].update(status="unavailable"),
             lambda rec: rec["identity"]["verified_mode_configs"][-1].update(reported_tier="high"),
             lambda rec: rec["identity"]["verified_mode_configs"][-1].update(reported_spp=None),
@@ -1923,8 +1966,38 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
             rec = retarget_webgpu_receipt_as_p1(source, sha=self.SHA, run_id="run-001")
             self.assertEqual(rec["status"], "failed")
         web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
+        web["identity"]["verified_mode_configs"][1].pop("engine_adapter")
+        self.assertFalse(self._aggregate(self._windows(), web)["p1_overall_passed"])
+        web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
         del web["mode_results"]
         self.assertFalse(self._aggregate(self._windows(), web)["p1_overall_passed"])
+
+    def test_p1_browser_rechecks_dawn_session_without_trusting_chrome_pass_flag(self):
+        for change in (
+            lambda obs, rows: obs.pop("p1Lifecycle"),
+            lambda obs, rows: obs.update(requestedTier="High"),
+            lambda obs, rows: obs.update(worldGIEnabled=False),
+            lambda obs, rows: obs.update(framesRendered=30),
+            lambda obs, rows: obs.update(internalWidth=1280),
+            lambda obs, rows: rows.pop(),
+            lambda obs, rows: rows[3].update(frame=92),
+            lambda obs, rows: rows[4].update(width=1280),
+            lambda obs, rows: rows[12].update(canvasWidth=960),
+            lambda obs, rows: rows[6].update(ddgi="30"),
+            lambda obs, rows: rows[9].update(spgi="32"),
+            lambda obs, rows: rows[7].update(slot=0),
+            lambda obs, rows: rows[8].update(indirectActive=False),
+            lambda obs, rows: rows[10]["indirect"].update(handle="0"),
+            lambda obs, rows: rows[11]["noDirect"].update(logicalBytes=1),
+            lambda obs, rows: rows[8]["indirect"].update(format="bgra8"),
+            lambda obs, rows: [r["indirect"].update(handle=r["noDirect"]["handle"]) for r in rows],
+        ):
+            source = self._browser_source()
+            obs = next(c["observation"] for c in source["identity"]["verified_mode_configs"]
+                       if c["run_key"] == "mode11_balanced")
+            change(obs, obs["p1Lifecycle"]["frames"])
+            rec = retarget_webgpu_receipt_as_p1(source, sha=self.SHA, run_id="run-001")
+            self.assertEqual(rec["status"], "failed", change)
 
     def test_p1_windows_smoke_requires_both_probes_and_complete_execution(self):
         probes = self._windows()["probes"]
@@ -1981,6 +2054,7 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
                 (path / "ctest.xml").write_text(
                     '<testsuite><testcase name="UnitRHIResourceLedger" status="run"/>'
                     '<testcase name="UnitSurfaceCacheOptionalAtlases" status="run"/>'
+                    '<testcase name="UnitLumenPassLifetime" status="run"/>'
                     '<testcase name="TestNaniteStreamingManager" status="run"/>'
                     f'<testcase name="UnitP1OnDemandLifecycle" status="{status}"/></testsuite>',
                     encoding="utf-8",

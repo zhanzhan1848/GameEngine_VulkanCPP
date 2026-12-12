@@ -1,0 +1,274 @@
+"""CPU-only checks for the P1 Player command matrix, logs and gate failures."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from Tools.RenderBaseline import run_p1_player as player
+
+
+def log_text(backend="metal", case="both", entry="internal", suite="room"):
+    sc, nanite = player.native.CASES[case]
+    deferred = sc and backend != "metal"
+    frames = {"room": 40, "door": 115, "lights": 6}[suite]
+    lines = [f"[player] active RHI backend={backend}",
+             f"[player] world GI ready: {player.API[backend]} deferred, surface cache, software BVH and bounce GI",
+             "[player] record summary: frames=2 rendered=40 avgCaptureMs=1" if suite == "room"
+             else f"[player] dryrun complete: {frames} frames",
+             "[WorldBounceReference] grid=30x17 cosine_samples=256 ok"]
+    if backend == "vulkan":
+        lines.append("Initialized with validation layers enabled.")
+    if sc and not deferred:
+        lines.append("[P1] sc_on_demand requested=1 effective=0 atlas_ledger_live=6 owner_live_handles=6")
+    for event, frame in (("initialized", 0), ("first_completed", 1), ("before_shutdown", frames), ("drained", frames)):
+        row = dict(event=event, entry=entry if frame else "none", frame=frame, submitted=frame, completed=frame,
+                   failed=0, sc_requested=int(sc), sc_effective=int(deferred), nanite_requested=int(nanite),
+                   nanite_effective=int(nanite))
+        for owner, live, size in (("sc", 6, 201326592), ("nanite", 1, 268435456)):
+            if (owner == "sc" and deferred) or (owner == "nanite" and nanite):
+                live, size = 0, 0
+            stats = dict(live=live, bytes=size, retiring=0, retiring_bytes=0, peak_bytes=size, failures=0)
+            if event == "drained":
+                stats.update(live=0, bytes=0)
+            row.update({owner + "_" + k: v for k, v in stats.items()})
+        lines.append("[P1Player] " + " ".join(f"{k}={v}" for k, v in row.items()))
+    return "\n".join(lines) + "\n"
+
+
+def write_json(path, payload):
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def packages(root, door):
+    for pose in (("offscreen",) if door else player.POSES):
+        world = root / (pose + "-world")
+        world.mkdir(parents=True)
+        (world / "project.primalworld").write_bytes((pose + str(door)).encode())
+    write_json(root / "reference.json", {"corner": [1, 0, 0], "sealed": [0, 0, 0]})
+
+
+class TestP1Player(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.player = self.root / "PrimalPlayer"
+        self.player.write_bytes(b"test player")
+        self.inputs = self.root / "rooms"
+        packages(self.inputs, False)
+        packages(self.inputs / "door", True)
+        self.calls = []
+        self.problem = ""
+
+    def parse(self, log, backend="metal", case="both", entry="internal", suite="room"):
+        path = self.root / "player.log"
+        path.write_text(log, encoding="utf-8")
+        return player.read_player_log(path, backend, case, entry, suite)
+
+    def test_policy_evidence(self):
+        for backend in player.API:
+            for case in player.native.CASES:
+                for entry in player.ENTRIES:
+                    receipt = self.parse(log_text(backend, case, entry), backend, case, entry)
+                    self.assertEqual(receipt["sc_fallback"], backend == "metal" and case in ("SC", "both"))
+                    self.assertEqual(receipt["snapshots"]["drained"]["completed"], 40)
+
+    def test_failure_and_missing_workload(self):
+        log = log_text()
+        for old, new in (
+            ("[P1] sc_on_demand", "[missing]"),
+            ("[P1Player] event=initialized", "lost"),
+            ("entry=internal", "entry=external"),
+            ("submitted=40", "submitted=39"),
+            ("completed=1", "completed=0"),
+            ("failed=0", "failed=1"),
+            ("sc_effective=0", "sc_effective=1"),
+            ("nanite_requested=1", "nanite_requested=0"),
+            ("nanite_effective=1", "nanite_effective=0"),
+            ("nanite_peak_bytes=0", "nanite_peak_bytes=1"),
+            ("sc_bytes=201326592", "sc_bytes=0"),
+            ("sc_live=6", "sc_live=5"),
+            ("sc_live=0", "sc_live=6"),
+            ("sc_retiring_bytes=0", "sc_retiring_bytes=8"),
+            ("nanite_retiring=0", ""),
+            ("sc_failures=0", "sc_failures=1"),
+            ("cosine_samples=256", "cosine_samples=32"),
+            ("active RHI backend=metal", "active RHI backend=d3d12"),
+            ("frames=2 rendered=40", "frames=1 rendered=1"),
+        ):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                self.parse(log.replace(old, new, 1))
+        for failure in ("VUID-vkCmdDraw-0001", "ERROR", "VK_ERROR_DEVICE_LOST", "Device removed",
+                        "[WorldLights] in-flight slot", "MTLCommandBufferErrorDomain", log):
+            with self.subTest(failure=failure[:20]), self.assertRaises(ValueError):
+                self.parse(log + failure)
+        with self.assertRaises(ValueError):
+            self.parse(log_text("vulkan").replace("validation layers enabled", "disabled"), "vulkan")
+
+    def test_vulkan_warning_visible_and_errors_still_fail(self):
+        warning = "[PRIMAL:WARN][RHI] [Vulkan validation] WARN: unused shader output"
+        result = self.parse(log_text("vulkan") + warning, "vulkan")
+        self.assertEqual(result["diagnostics"]["other_diagnostics"], {"WARN: unused shader output": 1})
+        for fault in ("[PRIMAL:ERROR][RG] [RG_TEX] unknown",
+                      "[PRIMAL:ERROR][RHI] [Vulkan validation] ERROR: resource state",
+                      warning + " VUID-vkCmdDraw-0001"):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                self.parse(log_text("vulkan") + fault, "vulkan")
+
+    def test_metal_error_channel_is_scoped_and_diagnostics_are_visible(self):
+        retry = "[PRIMAL:ERROR][RHI] [MetalShader] Failed to create library from binary: Invalid library file\n"
+        source = "[PRIMAL:INFO][RHI] [MetalShader] Compiling from source... (size: 1024 bytes)\n"
+        trace = ("[PRIMAL:ERROR][Engine] Library is being loaded.\n"
+                 "[PRIMAL:ERROR][RHI] [MetalBuffer] Tracked buf opts=0x200 size=256 mem=3\n"
+                 "[PRIMAL:ERROR][Render] [SSR] Execute abort: trace pipeline INVALID\n")
+        result = self.parse(trace + retry + source + log_text())
+        self.assertEqual(result["diagnostics"]["trace_counts"]["MSL source retry"], 1)
+        self.assertEqual(result["diagnostics"]["other_diagnostics"],
+                         {"[SSR] Execute abort: trace pipeline INVALID": 1})
+        for line in (retry, "[PRIMAL:ERROR][RHI] [MetalShader] Library creation failed.",
+                     "[PRIMAL:ERROR][Render] [SurfaceCache] lighting failed",
+                     "[PRIMAL:ERROR][RHI] [MetalBuffer] Tracked buf opts=0x0 VK_ERROR_DEVICE_LOST",
+                     "[PRIMAL:ERROR][RHI] [MetalDescSet] UPDATE SKIP: write binding=1 type=8",
+                     "[PRIMAL:ERROR][Engine] unknown issue", "[PRIMAL:ERROR][RHI] MetalFenceTimeout"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                self.parse(log_text() + line)
+        path = self.root / "faults.log"
+        path.write_text("VUID-test-1\nDevice removed\n" + log_text().replace("completed=40", "completed=9"),
+                        encoding="utf-8")
+        errors = player.audit_player_log(path, "metal", "both", "internal", "room")["unmet"]
+        self.assertEqual(len(errors), 4)
+        self.assertIn("drained: expected completed=40", errors)
+
+    def fake_command(self, command, *, cwd, env, stdout, stderr, **kwargs):
+        self.calls.append(command)
+        script = Path(command[1]).name
+        if "--exporter" in command:
+            packages(Path(command[2]), "door" in script)
+            return subprocess.CompletedProcess(command, 0)
+        self.assertNotIn("PRIMAL_WORLD_BOUNCE_SAMPLES", env)
+        self.assertNotIn("PRIMAL_P1_PAGE_DRAW", env)
+        self.assertEqual(env["PRIMAL_P1_PLAYER"], "1")
+        self.assertEqual(env["PYTHONUTF8"], "1")
+        backend = command[command.index("--backend") + 1]
+        flags = tuple(env["PRIMAL_P1_" + k] == "1" for k in ("SC", "NANITE"))
+        case = next(name for name, values in player.native.CASES.items() if values == flags)
+        suite = next(name for name, path in player.SCRIPTS.items() if path == script)
+        if self.problem == "host_failure":
+            return subprocess.CompletedProcess(command, 1)
+
+        def write_log(folder, route):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "player.log").write_text(log_text(backend, case, route, suite), encoding="utf-8")
+
+        if suite == "lights":
+            self.assertNotIn("PRIMAL_TEST_PLAYER_GRAPH_ENTRY", env)
+            target = Path(command[command.index("--evidence") + 1])
+            data = {}
+            for package in ("mixed", "empty"):
+                write_log(target / package / "render", "internal")
+                write_log(target / package / "external", "external")
+                scene = target / (package + ".primalrun")
+                scene.write_bytes(package.encode())
+                different = self.problem == "table_changed" and case == "SC"
+                data[package] = dict(compared_entries=2, frames=[2, 6], package_sha256=player.native.digest(scene),
+                                     snapshot_sha256=("b" if different else "a") * 64)
+        else:
+            route = env["PRIMAL_TEST_PLAYER_GRAPH_ENTRY"]
+            self.assertEqual(env["PRIMAL_GI_VIS_DIVISOR"], "4")
+            self.assertEqual(env["PRIMAL_SC_RADIOSITY_STRIDE"], "4")
+            target = Path(command[2])
+            run = command[command.index("--run-name") + 1]
+            if self.problem == "asset_changed":
+                (target / "offscreen-world/project.primalworld").write_text("changed")
+            if suite == "room":
+                self.assertEqual(command[command.index("--bounce-samples") + 1], "256")
+                self.assertEqual(command[command.index("--spacing") + 1], "64")
+                data = {}
+                for pose in player.POSES:
+                    write_log(target / (pose + "-" + run), route)
+                    data[pose] = {"direct": [1, 0, 0], "indirect": [1, 0, 0]}
+                if self.problem == "missing_pose":
+                    del data["sealed"]
+                write_json(target / (run + "-measurements.json"),
+                           dict(measured=data, reference=json.loads((target / "reference.json").read_text())))
+            else:
+                write_log(target / run, route)
+                data = {"close": {"settled_frames": 1}, "reopen": {"settled_frames": 1}}
+                checks = dict(open_before_close=True, direct_zero_every_frame=True, close_settled_within_32=True,
+                              reopen_settled_within_32=self.problem != "door_failed")
+                frames = range(1, 115 if self.problem == "missing_frame" else 116)
+                write_json(target / run / "door-response.json",
+                           dict(transitions=data, checks=checks, frames=[dict(frame=f) for f in frames]))
+        stdout.write(json.dumps(data).encode())
+        return subprocess.CompletedProcess(command, 0)
+
+    def run_fixture(self, name, *extra):
+        out = self.root / name
+        args = ["--binary", str(self.player), "--backend", "metal", "--shader-root", str(self.root),
+                "--out", str(out), *extra]
+        with patch.object(player.native, "git", side_effect=["a" * 40, ""]), \
+             patch.object(player.native, "shader_inputs", return_value={"source": "a" * 64}), \
+             patch.dict(os.environ, PRIMAL_P1_PAGE_DRAW="1", PRIMAL_TEST_PLAYER_GRAPH_ENTRY="stale",
+                        PRIMAL_WORLD_BOUNCE_SAMPLES="1"), \
+             patch.object(player.subprocess, "run", side_effect=self.fake_command), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = player.main(args)
+        report = json.loads((out / "report.json").read_text())
+        self.assertFalse(report["p1_signed_off"])
+        return code, report
+
+    def test_full_matrix_one_export_shared_packages(self):
+        exporter = self.root / "PrimalBuild"
+        exporter.write_bytes(b"exporter")
+        code, result = self.run_fixture("full", "--exporter", str(exporter))
+        self.assertEqual((code, result["status"]), (0, "fallback_observed"))
+        self.assertEqual(sum("--exporter" in cmd for cmd in self.calls), 2)
+        self.assertEqual(len(result["runs"]), 20)
+        self.assertEqual(sum(len(run["players"]) for run in result["runs"].values()), 56)
+        self.assertEqual(len(result["packages"]), 7)
+        self.assertIn("--rooms", result["rerun_argv"])
+        self.assertEqual(result["runs"]["both-door-external"]["players"]["door"]["entry"], "external")
+
+    def test_isolated_debug_case_and_immutable_inputs(self):
+        code, result = self.run_fixture("debug", "--rooms", str(self.inputs), "--suite", "door",
+                                        "--case", "Nanite", "--entry", "external")
+        self.assertEqual((code, result["status"]), (0, "observed"))
+        self.assertEqual(list(result["runs"]), ["Nanite-door-external"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(result["packages"]), 2)
+        self.assertFalse((self.inputs / "door/Nanite-door-external").exists())
+        self.problem = "asset_changed"
+        code, result = self.run_fixture("mutate", "--rooms", str(self.inputs), "--suite", "door",
+                                        "--case", "both", "--entry", "internal")
+        self.assertEqual(code, 1)
+        self.assertIn("changed the shared room inputs", result["reason"])
+        self.assertNotEqual((self.inputs / "door/offscreen-world/project.primalworld").read_bytes(), b"changed")
+
+    def test_original_gates_are_mandatory(self):
+        for suite, problem in (("lights", "host_failure"), ("lights", "table_changed"), ("room", "missing_pose"),
+                               ("door", "door_failed"), ("door", "missing_frame")):
+            self.problem = problem
+            with self.subTest(problem=problem):
+                args = [] if suite == "lights" else ["--rooms", str(self.inputs), "--case", "both"]
+                code, result = self.run_fixture(problem, "--suite", suite, "--entry", "internal", *args)
+                self.assertEqual((code, result["status"]), (1, "failed"))
+                if problem == "host_failure":
+                    self.assertEqual(len(result["runs"]["A-lights-paired"]["unmet"]), 5)
+
+    def test_requires_inputs_and_new_output(self):
+        base = ["--binary", str(self.player), "--backend", "vulkan", "--out", str(self.root)]
+        for extra in ([], ["--suite", "lights"], ["--exporter", "one", "--rooms", "two"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                player.main(base + extra)
+
+
+if __name__ == "__main__":
+    unittest.main()

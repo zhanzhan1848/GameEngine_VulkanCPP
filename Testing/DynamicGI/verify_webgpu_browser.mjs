@@ -12,11 +12,13 @@ import {fileURLToPath} from 'node:url';
 import {
     MODE_RUN_STATUS,
     buildAdapterProbeExpression,
+    buildEngineAdapterObserver,
     buildChromeArgs,
     buildFailureSummary,
     buildModeRunUrl,
     buildUnavailableSummary,
     checkModeAdapter,
+    checkEngineAdapter,
     classifyModeRunOutcome,
     classifyWebGPUAdapter,
     cleanupStaleChromeProfiles,
@@ -40,6 +42,8 @@ import {
 const rawArgv = process.argv.slice(2);
 const preflightOnly = rawArgv.includes('--preflight') || process.env.PRIMAL_WEBGPU_PREFLIGHT === '1';
 const requireHardware = process.env.PRIMAL_WEBGPU_REQUIRE_HARDWARE === '1' || preflightOnly;
+const p1Lifecycle = process.env.PRIMAL_WEBGPU_P1_LIFECYCLE === '1';
+const probeOptions = {allowFallback: !requireHardware && !p1Lifecycle, highPerformance: p1Lifecycle};
 const positionalArgv = rawArgv.filter(arg => arg !== '--preflight');
 const parsedArgs = parseVerifyBrowserArgs(positionalArgv);
 const deployDir = resolve(parsedArgs.deployDir);
@@ -286,7 +290,7 @@ try {
         const ua = await evaluate('navigator.userAgent');
         await command('Page.navigate', {url: `${baseUrl}/__probe.html`});
         await until(() => evaluate('document.readyState === "complete"'), 'probe page load', initialTimeouts.probeTimeoutMs);
-        const probe = await evaluate(buildAdapterProbeExpression(initialTimeouts.probeTimeoutMs, {allowFallback: !requireHardware}));
+        const probe = await evaluate(buildAdapterProbeExpression(initialTimeouts.probeTimeoutMs, probeOptions));
         return {ua, probe, consoleLines, validationErrors, pageExceptions};
     });
 
@@ -366,12 +370,12 @@ try {
                     pageExceptions,
                     fatalErrors,
                 }) => {
-                    let record, modeAdapter;
+                    let record, modeAdapter, engineAdapter, deviceRequests;
                     try {
                         // Verify adapter availability inside this fresh isolated Chrome process.
                         await command('Page.navigate', {url: `${baseUrl}/__probe.html`});
                         await until(() => evaluate('document.readyState === "complete"'), `probe page (${runKey})`, timeouts.probeTimeoutMs);
-                        const modeProbe = await evaluate(buildAdapterProbeExpression(timeouts.probeTimeoutMs, {allowFallback: !requireHardware}));
+                        const modeProbe = await evaluate(buildAdapterProbeExpression(timeouts.probeTimeoutMs, probeOptions));
                         if (!modeProbe || !modeProbe.available || !modeProbe.adapter) {
                             const reason = modeProbe?.reason || 'navigator.gpu.requestAdapter() returned null';
                             record = classifyModeRunOutcome({
@@ -386,9 +390,12 @@ try {
                         } else {
                             modeAdapter = checkModeAdapter(adapterInfo, modeProbe.adapter, requireHardware);
                             const url = buildModeRunUrl(baseUrl, runSpec, {
-                                resolution, sppOverride,
+                                resolution, sppOverride, p1Lifecycle,
                                 sponzaWorldGI: process.env.PRIMAL_WEBGPU_SPONZA_WORLD_GI === '1',
                             });
+                            if (p1Lifecycle) {
+                                await command('Page.addScriptToEvaluateOnNewDocument', {source: buildEngineAdapterObserver()});
+                            }
                             await command('Page.navigate', {url});
 
                             const report = await until(async () => {
@@ -403,6 +410,10 @@ try {
                                 return await evaluate('window.__PRIMAL_WEBGPU_LIVE || null');
                             }, `WebGPU live frames (mode=${mode}, tier=${tier})`, timeouts.liveTimeoutMs);
 
+                            if (p1Lifecycle) {
+                                deviceRequests = await evaluate('window.__PRIMAL_DEVICE_ADAPTERS || []');
+                                engineAdapter = checkEngineAdapter(modeProbe.adapter, deviceRequests);
+                            }
                             const sessionState = await evaluate(`(() => {
                                 const c = document.querySelector('canvas');
                                 return {
@@ -420,6 +431,7 @@ try {
                                 sessionState,
                                 report,
                                 validationErrors,
+                                p1Lifecycle,
                             });
                             record = classifyModeRunOutcome({
                                 runSpec,
@@ -449,6 +461,8 @@ try {
                     }
 
                     if (modeAdapter) record.modeAdapter = modeAdapter;
+                    if (engineAdapter) record.engineAdapter = engineAdapter;
+                    else if (deviceRequests) record.deviceRequests = deviceRequests;
                     allConsoleLines.push(...consoleLines.map(line => `[${runKey}] ${line}`));
                     allPageExceptions.push(...pageExceptions.map(line => `[${runKey}] ${line}`));
                     allValidationErrors.push(...validationErrors.map(line => `[${runKey}] ${line}`));

@@ -15,14 +15,15 @@ from unittest.mock import patch
 from Tools.RenderBaseline import run_p1_stress as stress
 
 
-def trace(backend="vulkan", cycles=1, case="both"):
+def trace(backend="vulkan", cycles=1, case="both", *, recovery=False):
     """Generate host-shaped ledger transitions separately from the collector."""
     rows, handles = [], {"sc": [], "nanite": []}
     serial = generation = completed = 0
     frame = cycle = step = 0
     sc, nanite = stress.native.CASES[case]
     atlas = backend == "metal" or not sc
-    rounds = 8 + 10 * cycles if cycles else stress.IMAGE_WARMUP + 1
+    rounds = 153 if recovery else 8 + 10 * cycles if cycles else stress.IMAGE_WARMUP + 1
+    dispatched = cold = 0
 
     def resize(owner, count, size):
         nonlocal serial, generation
@@ -30,14 +31,14 @@ def trace(backend="vulkan", cycles=1, case="both"):
             return
         for identity in handles[owner]:
             for kind in (4, 5):
-                rows.append(dict(identity, kind=kind, ticket=completed, frame=frame))
+                rows.append(dict(identity, kind=kind, ticket=completed, frame=frame - int(recovery)))
         handles[owner].clear()
         if owner == "nanite" and count:
             generation += 1
         for _ in range(count):
             serial += 1
-            identity = dict(phase="P1", event="resource", owner=owner, id=serial, frame=frame, slot=0,
-                            rhi_backing=serial + 100, generation=serial, bytes=size, queue="graphics")
+            identity = dict(phase="P1", event="resource", owner=owner, id=serial, frame=frame - int(recovery), slot=0,
+                            rhi_backing=serial + 100, generation=cycle if recovery else serial, bytes=size, queue="graphics")
             handles[owner].append(identity)
             rows.append(dict(identity, kind=0, ticket=0))
 
@@ -47,18 +48,34 @@ def trace(backend="vulkan", cycles=1, case="both"):
             size = sum(item["bytes"] for item in objects)
             stats[owner] = dict(live_handles=len(objects), live_bytes=size, retiring_handles=0,
                                 retiring_bytes=0, peak_in_flight_bytes=268435456, create_failures=0)
+        low = not recovery and step == 6
+        indirect = atlas if recovery else cycle and step in (0, 2)
         rows.append(dict(phase="P1", event=event, frame=frame, ticket=frame, completed_ticket=completed,
-                         cycle=cycle, step=step, debug_view=21 if cycle and step in (0, 2) else 0,
-                         render_scale=0.75 if step == 6 else 1,
-                         sc_requested=sc, sc_effective=sc and step != 6 and backend == "vulkan",
+                         cycle=cycle, step=step, debug_view=21 if indirect else 0,
+                         render_scale=0.75 if low else 1,
+                         sc_requested=sc, sc_effective=sc and not low and backend == "vulkan",
                          nanite_requested=nanite, nanite_effective=nanite, pool_generation=generation,
                          page_requests=0, page_allocations=0, page_draws=0, page_fallbacks=0, **stats))
+        if recovery and event == "submitted":
+            rows[-1].update(gi_frame=max(0, frame - 4), gi_warmup=90,
+                            indirect_dispatches=dict(trace=dispatched, resolve=dispatched, reconstruct=dispatched,
+                                                     cold_resolve=cold, warm_resolve=dispatched - cold))
 
     resize("sc", 6 if atlas else 0, 33554432)
     resize("nanite", 0 if nanite else 1, 268435456)
     snapshot("initialized")
     for frame in range(1, rounds + 1):
-        if cycles and frame > 8:
+        if recovery:
+            if frame > 120:
+                cycle, step = 1 + (frame - 121) // 11, (frame - 121) % 11
+                atlas = step < 10
+                resize("sc", 6 if atlas else 0, 33554432)
+                for item in handles["sc"]:
+                    rows.append(dict(item, kind=3, ticket=frame, frame=frame))
+                if 2 <= step < 10:
+                    dispatched += 1
+                    cold += int(step == 2)
+        elif cycles and frame > 8:
             cycle, step = 1 + (frame - 9) // 10, (frame - 9) % 10
             sc = nanite = step != 4
             atlas = step != 6 and (backend == "metal" or step in (0, 2, 4))
@@ -67,7 +84,7 @@ def trace(backend="vulkan", cycles=1, case="both"):
         snapshot("submitted")
         completed = frame
         snapshot("completed")
-        if cycle and step == 9:
+        if not recovery and cycle and step == 9:
             snapshot("cycle_drained")
     resize("sc", 0, 0)
     resize("nanite", 0, 0)
@@ -130,6 +147,50 @@ class TestP1Stress(unittest.TestCase):
             with self.subTest(missing=event), self.assertRaises(ValueError):
                 self.parse([r for r in trace() if r["event"] != event])
 
+    def test_recovery_rejects_missing_dispatches_or_stale_history(self):
+        path = self.root / "recovery.jsonl"
+        for ticket, field in ((120, "trace"), (121, "trace"), (122, "resolve"), (123, "cold_resolve"),
+                              (127, "warm_resolve"), (130, "reconstruct"), (131, "trace"),
+                              (134, "cold_resolve"), (145, "warm_resolve"), (152, "resolve")):
+            rows = trace(recovery=True)
+            counts = next(r for r in rows if r["event"] == "submitted" and r["ticket"] == ticket)["indirect_dispatches"]
+            counts[field] += 1
+            write_trace(path, rows)
+            with self.subTest(ticket=ticket, field=field), self.assertRaisesRegex(ValueError, "dispatch increment"):
+                stress.read_recovery_trace(path)
+        for ticket, changes in ((127, {"indirect_dispatches": {}}), (120, {"gi_warmup": 0}),
+                                (134, {"gi_frame": 2}), (131, {"debug_view": 21}), (140, {"sc_effective": False}),
+                                (143, {"cycle": 1}), (150, {"pool_generation": 1}), (153, {"completed_ticket": 0})):
+            rows = trace(recovery=True)
+            next(r for r in rows if r["event"] == "submitted" and r["ticket"] == ticket).update(changes)
+            write_trace(path, rows)
+            with self.subTest(ticket=ticket, changes=changes), self.assertRaises(ValueError):
+                stress.read_recovery_trace(path)
+
+    def test_recovery_requires_fresh_submitted_and_retired_generations(self):
+        path = self.root / "recovery.jsonl"
+        for mutation in ("stale", "no_use", "early_release", "partial", "no_drain", "short_warmup"):
+            rows = trace(recovery=True)
+            if mutation == "stale":
+                for row in rows:
+                    if row.get("generation") == 2:
+                        row["generation"] = 1
+            elif mutation == "no_use":
+                rows.remove(next(r for r in rows if r.get("kind") == 3 and r["ticket"] == 146))
+            elif mutation == "early_release":
+                next(r for r in rows if r.get("kind") == 4)["ticket"] -= 1
+            elif mutation == "partial":
+                rows.remove(next(r for r in rows if r.get("kind") == 5 and r["generation"] == 2))
+            elif mutation == "no_drain":
+                rows.pop()
+            else:
+                for row in rows:
+                    if row["event"] == "submitted":
+                        row["gi_frame"] = max(0, row["ticket"] - 40)
+            write_trace(path, rows)
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                stress.read_recovery_trace(path)
+
     def parse(self, rows):
         path = self.root / "stress.jsonl"
         write_trace(path, rows)
@@ -166,7 +227,11 @@ class TestP1Stress(unittest.TestCase):
 
     def test_cli_guards(self):
         args = ["--binary", "test", "--backend", "metal", "--out", str(self.root)]
-        for extra in (["--cycles", "0"], ["--cycles", "21"], ["--cycles", "1", "--images"], ["--timeout", "-1"]):
+        for extra in (["--cycles", "0"], ["--cycles", "21"], ["--cycles", "1", "--images"], ["--timeout", "-1"],
+                      ["--image-repeats", "3"], ["--cycles", "1", "--image-repeats", "1"],
+                      ["--images", "--image-repeats", "0"], ["--images", "--image-repeats", "-2"],
+                      ["--indirect-recovery"], ["--backend", "vulkan", "--indirect-recovery", "--images"],
+                      ["--backend", "vulkan", "--indirect-recovery", "--cycles", "1"]):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 stress.main(args + extra)
         (self.root / "existing").write_text("preserve")
@@ -174,7 +239,7 @@ class TestP1Stress(unittest.TestCase):
             stress.main(args)
         self.assertEqual((self.root / "existing").read_text(), "preserve")
 
-    def run_fixture(self, backend, out, images=False, problem=""):
+    def run_fixture(self, backend, out, images=False, problem="", repeats=None, *, recovery=False):
         target = self.root / out
         binary = self.root / "host"
         binary.write_bytes(b"fixture")
@@ -189,10 +254,14 @@ class TestP1Stress(unittest.TestCase):
             return real_digest(path)
 
         def fake_host(command, *, env, cwd, stdout, stderr, timeout):
-            self.assertEqual(env["SPONZA_MAX_FRAMES"], "121" if images else "18")
+            self.assertEqual(env["SPONZA_MAX_FRAMES"], "153" if recovery else "121" if images else "18")
             self.assertNotIn("PRIMAL_P1_PAGE_DRAW", env)
+            self.assertEqual(env.get("PRIMAL_P1_INDIRECT_RECOVERY"), "1" if recovery else None)
             trace_file = Path(env["PRIMAL_P1_TRACE"])
-            name = trace_file.parent.name
+            sample = trace_file.parent.name
+            name = "A" if sample.startswith("A-") else sample
+            switches = (env["PRIMAL_P1_SC"], env["PRIMAL_P1_NANITE"])
+            self.assertEqual(switches, tuple(str(int(v)) for v in stress.native.CASES[name]))
             lights = env["PRIMAL_TEST_LIGHT_FILE"]
             if backend == "vulkan":
                 width, height = 1920, 1080
@@ -213,31 +282,43 @@ class TestP1Stress(unittest.TestCase):
                 self.assertNotIn("SPONZA_TIMING_ONLY", env)
                 self.assertEqual(env["SPONZA_CAPTURE_FRAME"], "120" if backend == "vulkan" else "121")
                 path = Path(env["SPONZA_CAPTURE"])
-                payload = b"\x02" if problem == "difference" and name == "both" else b"\x01"
-                if problem != "missing":
+                changed = ((problem == "difference" and name == "both") or
+                           (problem == "control_drift" and sample == "A-2") or
+                           (problem == "equal_drift" and sample in ("A-3", "SC")))
+                payload = b"\x02" if changed else b"\x01"
+                if problem != "missing" and not (problem == "missing_control" and sample == "A-3"):
                     path.write_bytes(f"P6\n{width} {height}\n255\n".encode() +
                                      b"\0" * (3 * width * height - 1) + payload)
                 print((f"[DEBUG] Frame 120 captured to {path} ({width}x{height})" if backend == "vulkan"
                        else f"[SponzaCapture] saved {path}"), file=stdout)
+            elif recovery:
+                for key in ("PRIMAL_P1_CYCLES", "SPONZA_CAPTURE", "SPONZA_CAPTURE_FRAME",
+                            "PRIMAL_SC_WARMUP_FRAMES", "SC_INDIRECT"):
+                    self.assertNotIn(key, env)
+                self.assertEqual(env["PRIMAL_SC_RADIOSITY_STRIDE"], "4")
             else:
                 self.assertEqual(env["PRIMAL_P1_CYCLES"], "1")
                 self.assertNotIn("SPONZA_CAPTURE", env)
                 self.assertNotIn("SPONZA_CAPTURE_FRAME", env)
             print(problem, file=stdout)
-            write_trace(trace_file, trace(backend, 0 if images else 1, name))
+            write_trace(trace_file, trace(backend, 0 if images else 1, name, recovery=recovery))
             return subprocess.CompletedProcess(command, 0)
 
+        mode = ["--indirect-recovery"] if recovery else ["--images"] if images else ["--cycles", "1"]
         argv = ["--binary", str(binary), "--backend", backend, "--asset-dir", str(self.root),
-                "--shader-root", str(self.root), "--out", str(target)] + (["--images"] if images else ["--cycles", "1"])
+                "--shader-root", str(self.root), "--out", str(target)] + mode
+        if repeats is not None:
+            argv += ["--image-repeats", str(repeats)]
         with patch.object(stress.native, "git", side_effect=["a" * 40, ""]), \
              patch.object(stress.native, "shader_inputs", return_value={"shader": "1" * 64}), \
              patch.object(stress.native, "digest", side_effect=digest), \
              patch.dict(os.environ, PRIMAL_P1_PAGE_DRAW="1", PRIMAL_P1_CYCLES="9", SPONZA_TIMING_ONLY="1",
+                        PRIMAL_P1_INDIRECT_RECOVERY="1", PRIMAL_SC_WARMUP_FRAMES="0", SC_INDIRECT="0",
                         SPONZA_CAPTURE="stale", SPONZA_CAPTURE_FRAME="4"), \
              patch.object(stress.subprocess, "run", side_effect=fake_host) as host, \
              redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
             code = stress.main(argv)
-        self.assertEqual(host.call_count, 4 if images else 1)
+        self.assertEqual(host.call_count, (repeats or 1) + 3 if images else 1)
         self.assertFalse((target / "v5-sdf.cache").exists())
         report = json.loads((target / "report.json").read_text())
         self.assertFalse(report["p1_signed_off"])
@@ -250,6 +331,8 @@ class TestP1Stress(unittest.TestCase):
             self.assertEqual(report["status"], "observed" if backend == "vulkan" else "fallback_observed")
             code, report = self.run_fixture(backend, backend + "-images", True)
             self.assertEqual(code, 0)
+            self.assertEqual(report["image_repeats"], 1)
+            self.assertEqual(report["A_vs_A_rgb8"], {})
             self.assertEqual(len(report["candidate_vs_A_rgb8"]), 3)
             self.assertEqual(len({r["image"]["sha256"] for r in report["runs"].values()}), 1)
         for index, error in enumerate(("VUID-vkCmdDraw-1234", "ERROR validation", "VK_ERROR_DEVICE_LOST",
@@ -264,6 +347,50 @@ class TestP1Stress(unittest.TestCase):
         code, report = self.run_fixture("metal", "different", True, "difference")
         self.assertEqual((code, report["status"]), (1, "differences_observed"))
         self.assertEqual(report["candidate_vs_A_rgb8"]["both"]["different_pixels"], 1)
+
+    def test_recovery_reopens_twice_with_cold_then_warm_resolves(self):
+        code, report = self.run_fixture("vulkan", "recovery", recovery=True)
+        self.assertEqual((code, report["status"]), (0, "observed"))
+        self.assertEqual((report["frames"], report["warmup"], report["cycles"]), (153, 120, None))
+        self.assertIn("--indirect-recovery", report["rerun_command"])
+        run = report["runs"]["both"]
+        self.assertEqual((run["last_ticket"], run["completed_ticket"]), (153, 153))
+        self.assertEqual(run["dispatches"], dict(trace=24, resolve=24, reconstruct=24, cold_resolve=3, warm_resolve=21))
+        self.assertEqual([g["first_ticket"] for g in run["generations"]], [121, 132, 143])
+        self.assertEqual(len({h for g in run["generations"] for h in g["handles"]}), 18)
+        self.assertEqual(run["indirect_payload_readback"], "unmeasured")
+        code, report = self.run_fixture("vulkan", "recovery-bad", problem="VUID-vkCmdDispatch-123", recovery=True)
+        self.assertEqual((code, report["status"]), (1, "failed"))
+
+    def test_three_independent_baselines_keep_the_same_workload(self):
+        code, report = self.run_fixture("vulkan", "triplicate", True, repeats=3)
+        self.assertEqual((code, report["image_repeats"]), (0, 3))
+        self.assertIn("--images --image-repeats 3", report["rerun_command"])
+        self.assertEqual(list(report["runs"]), ["A", "A-2", "A-3", "SC", "Nanite", "both"])
+        self.assertEqual(list(report["A_vs_A_rgb8"]), ["A-2", "A-3"])
+        self.assertEqual(set(report["candidate_vs_A_rgb8"]), {"SC", "Nanite", "both"})
+        self.assertTrue(all(e["different_pixels"] == 0 for e in report["A_vs_A_rgb8"].values()))
+        controls = [r for r in report["runs"].values() if r["case"] == "A"]
+        for key in ("PRIMAL_P1_TRACE", "SPONZA_CAPTURE"):
+            self.assertEqual(len({r["environment"][key] for r in controls}), 3)
+        envs = [{k: v for k, v in r["environment"].items() if k not in ("PRIMAL_P1_TRACE", "SPONZA_CAPTURE")}
+                for r in controls]
+        self.assertEqual(envs, [envs[0]] * 3)
+
+    def test_control_drift_does_not_allow_a_candidate_difference(self):
+        code, report = self.run_fixture("metal", "control", True, "control_drift", 3)
+        self.assertEqual((code, report["status"]), (1, "differences_observed"))
+        self.assertEqual(report["A_vs_A_rgb8"]["A-2"]["different_pixels"], 1)
+        self.assertEqual(report["A_vs_A_rgb8"]["A-3"]["different_pixels"], 0)
+        self.assertTrue(all(e["different_pixels"] == 0 for e in report["candidate_vs_A_rgb8"].values()))
+        code, report = self.run_fixture("metal", "both-drift", True, "equal_drift", 3)
+        self.assertEqual((code, report["status"]), (1, "differences_observed"))
+        self.assertEqual(report["A_vs_A_rgb8"]["A-3"], report["candidate_vs_A_rgb8"]["SC"])
+        self.assertEqual(report["candidate_vs_A_rgb8"]["SC"]["max_abs"], 1)
+        code, report = self.run_fixture("metal", "incomplete", True, "missing_control", 3)
+        self.assertEqual((code, report["status"]), (1, "failed"))
+        self.assertEqual(report["runs"]["A-3"]["status"], "failed")
+        self.assertNotIn("candidate_vs_A_rgb8", report)
 
 
 if __name__ == "__main__":

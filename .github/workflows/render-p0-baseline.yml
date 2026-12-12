@@ -86,7 +86,7 @@ jobs:
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Run P0/P1 Python schema/parser/aggregator & fault-injection tests
-        run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Testing/DynamicGI/test_bench_bounce.py -v
+        run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/test_bench_bounce.py -v
 
       - name: Run P0 WebGPU browser config unit tests
         run: node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
@@ -229,7 +229,7 @@ jobs:
                           status=MetricStatus.OK,
                       )
                   ],
-                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Testing/DynamicGI/test_bench_bounce.py -v",
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/test_bench_bounce.py -v",
               }
               Path("out/prepare/prepare-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
@@ -269,7 +269,7 @@ jobs:
                           status=MetricStatus.OK,
                       )
                   ],
-                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Testing/DynamicGI/test_bench_bounce.py -v",
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/test_bench_bounce.py -v",
               }
               Path("out/p1-prepare/p1-prepare-receipt.json").write_text(
                   json.dumps(p1_receipt, indent=2) + "\n", encoding="utf-8"
@@ -1255,17 +1255,19 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $head -ne $ref) { exit 1 }
           Write-Output "checked out $head"
 
-      - name: Download same-SHA WASM deploy bundle
+      - name: Download isolated same-SHA P1 WASM bundle
         uses: actions/download-artifact@v4
         with:
           name: wasm-deploy-bundle
-          path: out/wasm-deploy
+          path: out/p1-wasm/${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Preflight Chrome and hardware WebGPU (D3D12) availability
         shell: powershell
         env:
           PRIMAL_WEBGPU_REQUIRE_HARDWARE: '1'
           PRIMAL_WEBGPU_SPONZA_WORLD_GI: '1'
+          PRIMAL_WEBGPU_P1_LIFECYCLE: '1'
+          PRIMAL_WEBGPU_REPORT_TIMEOUT_MS: '180000'
         run: |
           $ErrorActionPreference = 'Continue'
           $node = Get-Command node -ErrorAction SilentlyContinue
@@ -1281,9 +1283,11 @@ jobs:
         env:
           SHA: ${{ needs.prepare.outputs.sha }}
           RUN_ID: ${{ github.run_id }}
-          WASM_DEPLOY_DIR: out\wasm-deploy
+          WASM_DEPLOY_DIR: out/p1-wasm/${{ github.run_id }}-${{ github.run_attempt }}
           PRIMAL_WEBGPU_REQUIRE_HARDWARE: '1'
           PRIMAL_WEBGPU_SPONZA_WORLD_GI: '1'
+          PRIMAL_WEBGPU_P1_LIFECYCLE: '1'
+          PRIMAL_WEBGPU_REPORT_TIMEOUT_MS: '180000'
         run: |
           $ErrorActionPreference = 'Continue'
           $python = Get-Command python -ErrorAction SilentlyContinue
@@ -1291,6 +1295,9 @@ jobs:
 
           $results = "out\p1-webgpu-browser\$env:RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           New-Item -ItemType Directory -Force -Path "$results\chrome-out" | Out-Null
+          $manifest = Join-Path $env:WASM_DEPLOY_DIR 'wasm-bundle-manifest.json'
+          & $python.Source Tools/RenderBaseline/webgpu_receipt.py --verify-bundle-only --wasm-manifest $manifest --sha $env:SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & node Testing/DynamicGI/verify_webgpu_browser.mjs `
             $env:WASM_DEPLOY_DIR `
             "$results\chrome-out" `
@@ -1300,7 +1307,7 @@ jobs:
 
           & $python.Source Tools/RenderBaseline/webgpu_receipt.py `
             --summary "$results\chrome-out\browser-webgpu-summary.json" `
-            --wasm-manifest (Join-Path $env:WASM_DEPLOY_DIR 'wasm-bundle-manifest.json') `
+            --wasm-manifest $manifest --p1 `
             --sha $env:SHA `
             --run-id $env:RUN_ID `
             --chrome-exit-code $chromeRc `
@@ -1339,33 +1346,6 @@ jobs:
     env:
       P1_BUILD_DIR: C:\b\p1
     steps:
-      - name: Pre-clean long-path build residues (before checkout)
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Continue'
-          function Remove-LongPathTree([string]$Target) {
-            if (-not $Target -or -not (Test-Path -LiteralPath $Target)) {
-              Write-Output "[pre-clean] skip missing: $Target"
-              return
-            }
-            $full = [IO.Path]::GetFullPath($Target)
-            Write-Output "[pre-clean] wiping: $full"
-            $empty = Join-Path $env:TEMP ("empty-" + [guid]::NewGuid().ToString('N'))
-            New-Item -ItemType Directory -Force -Path $empty | Out-Null
-            try {
-              $src = if ($full.StartsWith('\\?\')) { $full } else { '\\?\' + $full }
-              $dst = if ($empty.StartsWith('\\?\')) { $empty } else { '\\?\' + $empty }
-              & robocopy $dst $src /MIR /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
-              cmd /c "rmdir /s /q `"$full`""
-            } finally {
-              Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-          @(
-            $env:P1_BUILD_DIR,
-            (Join-Path $env:GITHUB_WORKSPACE 'build-render-p1')
-          ) | ForEach-Object { Remove-LongPathTree $_ }
-
       - name: Checkout (persisted clone, no git clean)
         shell: powershell
         run: |
@@ -1405,6 +1385,19 @@ jobs:
           $results = "out/p1-windows-gpu/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           New-Item -ItemType Directory -Force -Path $results | Out-Null
           "P1_RESULTS=$results" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # C:\b\p1 is outside the persisted checkout. Reuse the repository's
+      # bounded long-path helper only after checking out this run's SHA.
+      - name: Clean the dedicated P1 build directory
+        timeout-minutes: 4
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:P1_BUILD_DIR -ne 'C:\b\p1') { throw 'Unexpected P1 build directory' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/remove_long_path_tree.ps1 -Path $env:P1_BUILD_DIR
+          if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $env:P1_BUILD_DIR)) {
+            throw "Cannot clean $env:P1_BUILD_DIR"
+          }
 
       - name: Set up the pinned WGSL compiler
         shell: powershell
@@ -1464,6 +1457,7 @@ jobs:
           $build = $env:P1_BUILD_DIR
           $env:_CL_ = '/MP2'
           & cmake --build $build --config Release --parallel 2 --target `
+            UnitLumenPassLifetime `
             UnitSurfaceCacheOptionalAtlases `
             TestNaniteStreamingManager `
             TestVulkanNaniteSmoke `
@@ -1486,7 +1480,7 @@ jobs:
 
           $junit = Join-Path (Get-Location).Path "$env:P1_RESULTS/lifecycle.xml"
           & ctest --output-junit $junit --test-dir $build -C Release `
-            -R "^(UnitP1OnDemandLifecycle|UnitRHIResourceLedger|UnitSurfaceCacheOptionalAtlases|TestNaniteStreamingManager)$" `
+            -R "^(UnitP1OnDemandLifecycle|UnitRHIResourceLedger|UnitLumenPassLifetime|UnitSurfaceCacheOptionalAtlases|TestNaniteStreamingManager)$" `
             --no-tests=error --output-on-failure --timeout 180
           $ctestRc = $LASTEXITCODE
           $naniteLog = "$env:P1_RESULTS/nanite-gpu.log"

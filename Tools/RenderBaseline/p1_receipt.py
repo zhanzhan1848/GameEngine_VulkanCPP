@@ -18,11 +18,11 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from Tools.RenderBaseline.schema import MetricStatus, build_metric
-from Tools.RenderBaseline.webgpu_receipt import EXPECTED_MODE12_SPP, MODE_STATUS_HARDWARE_VERIFIED
+from Tools.RenderBaseline.webgpu_receipt import EXPECTED_MODE12_SPP, MODE_STATUS_HARDWARE_VERIFIED, _engine_adapter_error
 from Tools.RenderBaseline.windows_gpu_receipt import build_windows_gpu_receipt
 
 _MODEL_TESTS = {"UnitP1OnDemandLifecycle", "UnitRHIResourceLedger",
-                "UnitSurfaceCacheOptionalAtlases", "TestNaniteStreamingManager"}
+                "UnitLumenPassLifetime", "UnitSurfaceCacheOptionalAtlases", "TestNaniteStreamingManager"}
 _BROWSER_CASES = {(mode, tier) for mode in (11, 12) for tier in EXPECTED_MODE12_SPP}
 _NANITE_FIELDS = set("lazy empty_bytes step generation page offset bytes source_digest "
                      "readback_digest upload draw visible albedo_equal allocations".split())
@@ -161,17 +161,69 @@ def _windows_error(receipt: dict, metrics: dict) -> str:
     return ""
 
 
+def _dawn_lifecycle_error(observation: dict) -> str:
+    """Recheck one continuous mode-11 run independently of the browser verdict."""
+    proof = observation.get("p1Lifecycle")
+    if (not isinstance(proof, dict) or proof.get("scope") != "mode11-output-and-fusion"
+            or not isinstance(proof.get("frames"), list) or len(proof["frames"]) != 15
+            or observation["framesRendered"] < 108
+            or [observation.get(k) for k in ("width", "height", "internalWidth", "internalHeight")]
+            != [1280, 720, 2560, 1440]):
+        return "Missing P1 Sponza output and Fusion lifecycle"
+
+    def handle(value):
+        return (isinstance(value, str) and re.fullmatch(r"(0|[1-9][0-9]{0,19})", value)
+                and int(value) < (1 << 64) - 1)
+
+    slots, fusion = {}, set()
+    world = None
+    for i, row in enumerate(proof["frames"]):
+        width, height = (960, 540) if 3 <= i < 12 else (1280, 720)
+        if (not isinstance(row, dict) or type(row.get("frame")) is not int or row["frame"] != 90 + i
+                or type(row.get("slot")) is not int or row["slot"] != i % 3
+                or row.get("indirectActive") is not True
+                or (row.get("width"), row.get("height")) != (width, height)
+                or (row.get("canvasWidth"), row.get("canvasHeight")) != (width, height)):
+            return f"Invalid P1 output resize, recovery or tile evidence at observation {i}"
+        if i == 0:
+            world = row.get("world")
+        routes = (row.get("world"), row.get("ddgi"), row.get("spgi"))
+        if (not all(handle(v) for v in routes) or routes[0] != world
+                or len(set(routes)) != (3 if 6 <= i < 9 else 1)):
+            return f"Missing P1 Fusion input switch or recovery at observation {i}"
+        fusion.update(routes)
+        for key in ("noDirect", "indirect"):
+            atlas = row.get(key)
+            if (not isinstance(atlas, dict) or not handle(atlas.get("handle"))
+                    or atlas.get("format") != "rgba16f" or atlas.get("width") != 2048 or atlas.get("height") != 2048
+                    or atlas.get("logicalBytes") != atlas["width"] * atlas["height"] * 8
+                    or slots.setdefault((row["slot"], key), atlas["handle"]) != atlas["handle"]):
+                return f"Invalid P1 {key} atlas at observation {i}"
+    if len(set(slots.values())) != 6 or fusion.intersection(slots.values()):
+        return "Aliased P1 Dawn textures"
+    return ""
+
+
 def _browser_error(receipt: dict, metrics: dict) -> str:
     identity = receipt["identity"]
     if (identity.get("diagnostic_config") or identity.get("fallback") != "none"
             or identity.get("adapter_kind") != "hardware"):
         return "P1 browser requires hardware without fallback or diagnostic overrides"
+    files = identity.get("verified_wasm_files")
+    artifact = identity.get("artifact_fingerprint")
+    if (not isinstance(files, dict) or set(files) != {"wasm.html", "TestDawnWASM.js", "TestDawnWASM.wasm"}
+            or any(not isinstance(item, dict) or type(item.get("bytes")) is not int or item["bytes"] <= 0
+                   or not re.fullmatch("[0-9a-f]{64}", str(item.get("sha256"))) for item in files.values())
+            or not re.fullmatch("sha256:[0-9a-f]{16}", str(artifact))
+            or identity.get("input_fingerprint") != _fingerprint([identity.get("sha"), artifact, files])):
+        return "Missing or mismatched P1 deployed WASM file evidence"
     configs = identity.get("verified_mode_configs")
     results = receipt.get("mode_results")
     if (not isinstance(configs, list) or not isinstance(results, dict)
             or len(configs) != len(_BROWSER_CASES) or len(results) != len(_BROWSER_CASES)):
         return "Expected three verified tiers in each of mode 12 and mode 11"
     remaining = _BROWSER_CASES.copy()
+    devices = {}
     for config in configs:
         if not isinstance(config, dict):
             return "Invalid browser config"
@@ -180,6 +232,9 @@ def _browser_error(receipt: dict, metrics: dict) -> str:
             return "Duplicate or invalid browser mode/tier"
         remaining.remove((mode, tier))
         key = config.get("run_key")
+        if key != f"mode{mode}_{tier}":
+            return "Mismatched P1 mode and run key"
+        devices[key] = dict(modeAdapter=config.get("mode_adapter"), engineAdapter=config.get("engine_adapter"))
         result = results.get(key) if isinstance(key, str) else None
         if (not isinstance(result, dict) or result.get("status") != MODE_STATUS_HARDWARE_VERIFIED
                 or result.get("mode") != mode or result.get("tier") != tier
@@ -198,9 +253,16 @@ def _browser_error(receipt: dict, metrics: dict) -> str:
             return f"Missing engine observation for {key}"
         if mode == 11:
             if (observed.get("mode") != 11 or observed.get("scene") != "sponza"
+                    or observed.get("worldGIEnabled") is not True
+                    or str(observed.get("requestedTier")).lower() != tier
+                    or config.get("resolution") != "1280x720"
                     or type(observed.get("framesRendered")) is not int or observed["framesRendered"] < 30
                     or observed.get("validationErrorCount") != 0 or observed.get("deviceLost") is not False):
                 return f"Missing clean 30-frame Sponza report for {key}"
+            if tier == "balanced":
+                error = _dawn_lifecycle_error(observed)
+                if error:
+                    return error
         else:
             if (observed.get("mode", 12) != 12 or observed.get("multiShadowPages") != 7
                     or any(type(observed.get(field)) not in (int, float) or not math.isfinite(observed[field])
@@ -208,6 +270,9 @@ def _browser_error(receipt: dict, metrics: dict) -> str:
                     or min(observed["cpuRefRed"], observed["onscreenR"], observed["offscreenR"]) <= 0
                     or observed["sealedR"] >= 1e-4):
                 return f"Missing two-room radiance and shadow-page evidence for {key}"
+    if error := _engine_adapter_error(dict(browserAdapter=identity.get("preflight_adapter"),
+                                           adapterName=identity.get("adapter"), runs=devices)):
+        return error
     for name, count in (("mode12_tiers_verified", 3), ("mode11_sponza_verified", 3),
                         ("p1_shared_regression_verified", len(_BROWSER_CASES))):
         if not _valid_count(metrics.get(name, {}), count):
@@ -276,7 +341,12 @@ def retarget_webgpu_receipt_as_p1(webgpu_receipt: dict, *, sha: str, run_id: str
         _reject(data, "WebGPU source job, SHA, run ID or platform mismatch")
         return data
     identity.update(phase="P1", scene="p1_shared_webgpu_regression",
-                    workload="mode12_tiers_and_mode11_sponza_shared_regression")
+                    workload="isolated_mode12_and_mode11_tiers_with_mode11_output_and_fusion_switch")
+    data["rerun_command"] = (
+        "$env:PRIMAL_WEBGPU_REQUIRE_HARDWARE='1'; $env:PRIMAL_WEBGPU_SPONZA_WORLD_GI='1'; "
+        "$env:PRIMAL_WEBGPU_P1_LIFECYCLE='1'; node Testing/DynamicGI/verify_webgpu_browser.mjs "
+        "out/wasm-deploy out/p1-webgpu-replay 'high,balanced,constrained' '12,11'"
+    )
     if data.get("status") != "passed":
         _reject(data, "Source browser receipt did not pass")
         return data

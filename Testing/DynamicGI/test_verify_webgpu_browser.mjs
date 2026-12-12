@@ -4,6 +4,7 @@ import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import test from 'node:test';
+import {runInNewContext} from 'node:vm';
 import {fileURLToPath} from 'node:url';
 import {
     DEVTOOLS_PORT_RETRYABLE_CODES,
@@ -11,6 +12,7 @@ import {
     EXPECTED_MODE12_SPP,
     MODE_RUN_STATUS,
     buildAdapterProbeExpression,
+    buildEngineAdapterObserver,
     buildChromeArgs,
     buildDiagnosticConfig,
     buildFailureSummary,
@@ -19,6 +21,7 @@ import {
     buildSoftwareCompatSummary,
     buildUnavailableSummary,
     checkModeAdapter,
+    checkEngineAdapter,
     classifyModeRunOutcome,
     classifyWebGPUAdapter,
     cleanupStaleChromeProfiles,
@@ -135,6 +138,94 @@ test('buildModeRuns covers mode 12 three tiers (256/128/64 spp) and mode 11 Spon
         const p1 = new URL(buildModeRunUrl(base, run, {sponzaWorldGI: true}));
         assert.equal(p1.searchParams.get('world_gi'), run.mode === 11 ? '1' : null);
         assert.equal(p1.searchParams.get('tier'), run.tier);
+        assert.equal(p1.searchParams.has('p1_lifecycle'), false);
+        const lifecycle = new URL(buildModeRunUrl(base, run, {sponzaWorldGI: true, p1Lifecycle: true}));
+        assert.equal(lifecycle.searchParams.get('p1_lifecycle'),
+            run.mode === 11 && run.tier === 'balanced' ? '1' : null);
+    }
+    assert.throws(() => buildModeRunUrl('http://127.0.0.1:9', runs[4], {p1Lifecycle: true}), /World GI/);
+});
+
+test('P1 observes the fulfilled engine device request and compares it with the high-performance probe', async () => {
+    const info = {vendor: 'nvidia', architecture: 'turing', device: '', description: '', isFallbackAdapter: false};
+    const window = {};
+    const pending = Promise.resolve({adapterInfo: info});
+    class GPUAdapter {
+        info = info;
+        requestDevice(desc) {
+            assert.equal(this.info, info);
+            return desc.reject ? Promise.reject(new Error('unsupported limits')) : pending;
+        }
+    }
+    runInNewContext(buildEngineAdapterObserver(), {window, GPUAdapter});
+    const adapter = new GPUAdapter();
+    await assert.rejects(adapter.requestDevice({reject: true}), /unsupported limits/);
+    assert.equal(window.__PRIMAL_DEVICE_ADAPTERS.length, 0);
+    assert.equal(adapter.requestDevice({}), pending);
+    await pending;
+    const devices = window.__PRIMAL_DEVICE_ADAPTERS;
+    assert.equal(devices.length, 1);
+    const probe = {info, isFallbackAdapter: false};
+    assert.equal(checkEngineAdapter(probe, devices).source, 'GPUDevice.adapterInfo');
+    assert.equal(checkEngineAdapter(probe, devices).adapterName, 'nvidia turing');
+    for (const candidate of [
+        [], [...devices, ...devices], [{...devices[0], info: {}}],
+        [{...devices[0], info: {...info, architecture: 'pascal'}}],
+        [{...devices[0], isFallbackAdapter: true}], [{...devices[0], isFallbackAdapter: null}],
+        [{...devices[0], source: 'preflight'}],
+    ]) assert.throws(() => checkEngineAdapter(probe, candidate));
+    const source = buildAdapterProbeExpression(1000, {highPerformance: true, allowFallback: false});
+    const result = await runInNewContext(source, {
+        setTimeout() {},
+        navigator: {gpu: {requestAdapter(opts) {
+            assert.equal(opts.powerPreference, 'high-performance');
+            return Promise.resolve({info, limits: {}});
+        }}},
+    });
+    assert.equal(result.available, true);
+    assert.equal(result.adapter.isFallbackAdapter, false);
+    assert.equal(checkEngineAdapter(result.adapter, devices).adapterKind, 'hardware');
+});
+
+test('P1 requires active triple-buffered Dawn atlases, output resize and Fusion fallback in one run', () => {
+    const run = {mode: 11, scene: 'sponza', tier: 'balanced', expectedSpp: null};
+    const sessionState = {visibilityState: 'visible', canvasWidth: 1280, canvasHeight: 720};
+    const atlas = n => ({handle: String(n), format: 'rgba16f', width: 2048, height: 2048, logicalBytes: 33554432});
+    const frames = Array.from({length: 15}, (_, i) => {
+        const slot = i % 3, small = i >= 3 && i < 12, fallback = i >= 6 && i < 9;
+        const width = small ? 960 : 1280, height = small ? 540 : 720;
+        return {frame: 90 + i, slot, width, height, canvasWidth: width, canvasHeight: height,
+            indirectActive: true, noDirect: atlas(10 + slot), indirect: atlas(20 + slot),
+            world: '9007199254740993', ddgi: fallback ? '31' : '9007199254740993',
+            spgi: fallback ? '32' : '9007199254740993'};
+    });
+    const report = {mode: 11, scene: 'sponza', passed: true, tier: 'Balanced', requestedTier: 'Balanced',
+        worldGIEnabled: true, validationErrorCount: 0, deviceLost: false, config: {bounceSamples: 128},
+        width: 1280, height: 720, internalWidth: 2560, internalHeight: 1440, framesRendered: 108,
+        p1Lifecycle: {scope: 'mode11-output-and-fusion', frames}};
+    const validate = r => validateSessionAndReport(run, {report: r, sessionState, p1Lifecycle: true});
+    assert.deepEqual(validate(report).errors, []);
+    for (const change of [
+        r => { delete r.p1Lifecycle; },
+        r => { r.worldGIEnabled = false; },
+        r => { r.tier = 'High'; },
+        r => { r.config.bounceSamples = 64; },
+        r => { r.framesRendered = 30; },
+        r => { r.p1Lifecycle.frames.pop(); },
+        r => { r.p1Lifecycle.frames[3].width = 1280; },
+        r => { r.p1Lifecycle.frames[12].canvasWidth = 960; },
+        r => { r.p1Lifecycle.frames[6].ddgi = frames[0].world; },
+        r => { r.p1Lifecycle.frames[9].spgi = '32'; },
+        r => { r.p1Lifecycle.frames[4].indirectActive = false; },
+        r => { r.p1Lifecycle.frames[5].noDirect.logicalBytes = 0; },
+        r => { r.p1Lifecycle.frames[1].indirect.format = 'bgra8'; },
+        r => { r.p1Lifecycle.frames[13].indirect.handle = '18446744073709551615'; },
+        r => { for (const f of r.p1Lifecycle.frames) f.indirect.handle = f.noDirect.handle; },
+        r => { for (const f of r.p1Lifecycle.frames) f.noDirect.handle = '31'; },
+    ]) {
+        const bad = structuredClone(report);
+        change(bad);
+        assert.equal(validate(bad).valid, false, String(change));
     }
 });
 
@@ -1267,6 +1358,12 @@ test('Windows Chrome args never force SwiftShader and hardware probe disables fa
     assert.match(wfText, /p1-windows-gpu:\n    needs: \[prepare, webgpu-browser\]/);
     assert.match(wfText, /p1-webgpu-browser:\n    needs: \[prepare, build-wasm, p1-windows-gpu\]/);
     assert.match(wfText, /PRIMAL_WEBGPU_SPONZA_WORLD_GI: '1'/);
+    const p1 = wfText.split('  p1-webgpu-browser:')[1].split('  p1-windows-gpu:')[0];
+    assert.ok(p1.includes('out/p1-wasm/${{ github.run_id }}-${{ github.run_attempt }}'));
+    assert.ok(p1.indexOf('--verify-bundle-only') > 0 &&
+        p1.indexOf('--verify-bundle-only') < p1.indexOf('& node Testing/DynamicGI/verify_webgpu_browser.mjs'));
+    assert.ok(p1.includes('--wasm-manifest $manifest --p1'));
+    assert.ok(!webgpuSection.includes('--verify-bundle-only'));
     assert.match(winGpuSection, /group:\s*d3d12-runner/);
     assert.match(winGpuSection, /cancel-in-progress:\s*false/);
     assert.match(aggSection, /if:\s*always\(\)/);

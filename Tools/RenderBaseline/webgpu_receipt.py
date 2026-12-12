@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -60,6 +61,64 @@ def _is_software_adapter(adapter_kind: str, adapter_name: str, browser_adapter: 
         str(info.get("architecture") or ""),
     ]
     return bool(_SOFTWARE_ADAPTER_RE.search(" ".join(p for p in parts if p)))
+
+
+def verify_wasm_bundle(root: Path, manifest: dict, sha: str) -> dict:
+    """Recompute the exact three-file digest used by build-wasm, in build order."""
+    if not isinstance(manifest, dict) or manifest.get("sha") != sha or not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("missing or wrong-revision WASM manifest")
+    files = manifest.get("files")
+    combined = hashlib.sha256()
+    verified = {}
+    for name in ("wasm.html", "TestDawnWASM.js", "TestDawnWASM.wasm"):
+        entry = files.get(name) if isinstance(files, dict) else None
+        path = root / name
+        if not isinstance(entry, dict) or path.is_symlink() or not path.is_file():
+            raise ValueError(f"missing deployed file or digest for {name}")
+        digest, size = hashlib.sha256(), 0
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                size += len(block)
+                digest.update(block)
+                combined.update(block)
+        if (size == 0 or type(entry.get("bytes")) is not int or entry["bytes"] != size
+                or digest.hexdigest() != entry.get("sha256")):
+            raise ValueError(f"WASM file size or SHA-256 mismatch for {name}")
+        verified[name] = {"bytes": size, "sha256": digest.hexdigest()}
+    if manifest.get("artifact_fingerprint") != "sha256:" + combined.hexdigest()[:16]:
+        raise ValueError("deployed WASM bundle fingerprint mismatch")
+    return verified
+
+
+def _engine_adapter_error(summary: dict) -> str:
+    """Compare identity data observable in Chrome, without guessing a card model."""
+    def identity(adapter):
+        if not isinstance(adapter, dict) or adapter.get("isFallbackAdapter") is not False:
+            return None
+        info = adapter.get("info")
+        if not isinstance(info, dict) or _is_software_adapter("", "", adapter):
+            return None
+        fields = tuple(info.get(key, "") for key in ("vendor", "architecture", "device", "description"))
+        if any(not isinstance(value, str) for value in fields):
+            return None
+        vendor, arch, device, description = (value.strip() for value in fields)
+        return fields if description or device or (vendor and arch) else None
+
+    expected = identity(summary.get("browserAdapter"))
+    runs = summary.get("runs")
+    if not expected or not isinstance(runs, dict) or not runs:
+        return "Missing P1 preflight GPU adapter identity or runs"
+    for key, run in runs.items():
+        if not isinstance(run, dict):
+            return f"Invalid P1 browser run {key}"
+        for field in ("modeAdapter", "engineAdapter"):
+            adapter = run.get(field)
+            if (identity(adapter) != expected or adapter.get("adapterKind") != "hardware"
+                    or adapter.get("adapterName") != summary.get("adapterName")):
+                return f"{key} {field} differs from preflight or is not verified hardware"
+        if run["engineAdapter"].get("source") not in ("GPUDevice.adapterInfo", "GPUAdapter.requestDevice"):
+            return f"{key} does not identify the adapter used for device creation"
+    return ""
 
 
 def _collect_timing_metric(runs: Dict[str, Any], key: str, metric_name: str, reason_if_missing: str) -> Dict[str, Any]:
@@ -133,8 +192,11 @@ def _collect_verified_mode_configs(passed_runs: Dict[str, Any]) -> List[Dict[str
                 "reported_tier": report.get("tier"),
                 "reported_spp": config.get("bounceSamples"),
                 "mode_adapter": run.get("modeAdapter"),
+                **({"engine_adapter": run["engineAdapter"]} if "engineAdapter" in run else {}),
                 "observation": {key: report[key] for key in (
                     "mode", "scene", "framesRendered", "validationErrorCount", "deviceLost",
+                    "requestedTier", "worldGIEnabled", "width", "height", "internalWidth", "internalHeight",
+                    "p1Lifecycle",
                     "cpuRefRed", "onscreenR", "offscreenR", "sealedR", "multiShadowPages",
                 ) if key in report},
             }
@@ -394,6 +456,7 @@ def build_webgpu_browser_receipt(
     chrome_exit_code: int = 0,
     os_name: str = "linux",
     require_hardware: bool = False,
+    p1_deploy_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     artifact_fp = "sha256:missing-wasm-bundle"
     manifest_sha_ok = False
@@ -402,6 +465,13 @@ def build_webgpu_browser_receipt(
         manifest_sha_ok = str(wasm_manifest.get("sha") or "") == sha
 
     failure_reasons: List[str] = []
+    verified_wasm_files = {}
+    if p1_deploy_dir is not None:
+        require_hardware = True
+        try:
+            verified_wasm_files = verify_wasm_bundle(p1_deploy_dir, wasm_manifest, sha)
+        except (ValueError, OSError) as exc:
+            failure_reasons.append(str(exc))
     if not isinstance(wasm_manifest, dict):
         failure_reasons.append("Same-SHA WASM deploy bundle manifest unavailable")
     elif not manifest_sha_ok:
@@ -730,6 +800,9 @@ def build_webgpu_browser_receipt(
                 mode_results = eval_res["mode_results"]
             failure_reasons.append(f"verify_webgpu_browser.mjs reported status='{summary_status}'")
 
+    if p1_deploy_dir is not None and not failure_reasons:
+        if error := _engine_adapter_error(summary):
+            failure_reasons.append(error)
     if failure_reasons:
         status = "failed"
         reason_str = "; ".join(failure_reasons)
@@ -808,6 +881,11 @@ def build_webgpu_browser_receipt(
     }
     if diagnostic_config:
         identity["diagnostic"] = diagnostic_config
+    if verified_wasm_files:
+        identity["verified_wasm_files"] = verified_wasm_files
+        identity["preflight_adapter"] = (summary or {}).get("browserAdapter") if isinstance(summary, dict) else None
+        payload = json.dumps([sha, artifact_fp, verified_wasm_files], sort_keys=True, separators=(",", ":"))
+        identity["input_fingerprint"] = "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
 
     receipt: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -827,10 +905,12 @@ def build_webgpu_browser_receipt(
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Emit P0 webgpu-browser receipt from verify_webgpu_browser.mjs summary.")
-    parser.add_argument("--summary", required=True, help="Path to browser-webgpu-summary.json")
+    parser.add_argument("--summary", help="Path to browser-webgpu-summary.json")
+    parser.add_argument("--verify-bundle-only", action="store_true", help="Verify deployment before running Chrome")
+    parser.add_argument("--p1", action="store_true", help="Verify deployed files and the actual engine adapters")
     parser.add_argument("--wasm-manifest", required=True, help="Path to wasm-bundle-manifest.json")
     parser.add_argument("--sha", required=True, help="Expected git SHA")
-    parser.add_argument("--run-id", required=True, help="CI run ID")
+    parser.add_argument("--run-id", help="CI run ID")
     parser.add_argument("--chrome-exit-code", type=int, default=0, help="Exit code of verify_webgpu_browser.mjs")
     parser.add_argument("--os", default="linux", help="Runner OS")
     parser.add_argument(
@@ -838,9 +918,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Enforce hardware WebGPU real-scene gate (reject software adapters and require >=1 verified mode 12 tier)",
     )
-    parser.add_argument("--out", required=True, help="Output receipt JSON path")
+    parser.add_argument("--out", help="Output receipt JSON path")
     args = parser.parse_args(argv)
 
+    manifest_path = Path(args.wasm_manifest)
+    try:
+        wasm_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        wasm_manifest = None
+    if args.verify_bundle_only:
+        try:
+            files = verify_wasm_bundle(manifest_path.parent, wasm_manifest, args.sha)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(files, sort_keys=True))
+        return 0
+    if not (args.summary and args.run_id and args.out):
+        parser.error("emitting a receipt requires --summary, --run-id and --out")
     summary_path = Path(args.summary)
     summary = None
     if summary_path.exists():
@@ -848,14 +943,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
         except Exception:
             summary = None
-
-    manifest_path = Path(args.wasm_manifest)
-    wasm_manifest = None
-    if manifest_path.exists():
-        try:
-            wasm_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception:
-            wasm_manifest = None
 
     receipt = build_webgpu_browser_receipt(
         summary=summary,
@@ -865,11 +952,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         chrome_exit_code=args.chrome_exit_code,
         os_name=args.os,
         require_hardware=args.require_hardware,
+        p1_deploy_dir=manifest_path.parent if args.p1 else None,
     )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    return 0
+    return 1 if args.p1 and receipt["status"] != "passed" else 0
 
 
 if __name__ == "__main__":
