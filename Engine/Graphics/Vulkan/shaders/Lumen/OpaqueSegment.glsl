@@ -40,6 +40,24 @@ int environmentAnyHit(vec3 origin,vec3 direction,float nearT,float farT) {
         }
         if(node.links.w!=1u||node.links.z>=geometryInstances.data.length())return -1;
         GeometryInstance instance=geometryInstances.data[node.links.z];
+#ifdef GI_SURFACE_TABLE_BINDING
+        // A point endpoint stores the light index. Repeated casts can share
+        // one centre. Only tagged shells at that exact centre may be skipped.
+        if (worldEmitterEndpoint.y == 0xfffffffeu) {
+            uint owner = worldDisplayMeshOwner(instance.identity.y);
+            WorldLightRecord point = worldLights.records[worldEmitterEndpoint.x];
+            if (point.coneBias.w == float(owner + 1u)) continue;
+            if (all(greaterThanEqual(point.positionRange.xyz,node.lo.xyz)) && all(lessThanEqual(point.positionRange.xyz,node.hi.xyz))) {
+                bool sibling = false;
+                for (uint j = 0u; j < worldAnalyticCount(); ++j) {
+                    WorldLightRecord other = worldLights.records[j];
+                    if (other.identity.y == 1u && other.coneBias.w == float(owner + 1u) &&
+                        other.positionRange.xyz == point.positionRange.xyz) { sibling = true; break; }
+                }
+                if (sibling) continue;
+            }
+        }
+#endif
         if(any(isnan(instance.inverse0))||any(isinf(instance.inverse0))||
            any(isnan(instance.inverse1))||any(isinf(instance.inverse1))||
            any(isnan(instance.inverse2))||any(isinf(instance.inverse2)))return -1;

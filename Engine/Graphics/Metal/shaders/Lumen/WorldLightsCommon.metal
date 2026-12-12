@@ -163,6 +163,11 @@ static inline bool wlEmitterExplicit(thread const WorldLightContext& ctx, uint o
         (ctx.hitGeometry[4u + 4u * owner + 3u] & 1u) != 0u;
 }
 
+static inline uint wlAnalyticCount(thread const WorldLightContext& ctx) {
+    return (ctx.worldLights->header.x & 0xffffu) == 2u
+        ? min(ctx.worldLights->header.y, ctx.meta.analyticRecords) : 0u;
+}
+
 static inline uint wlDisplayMeshOwner(thread const WorldLightContext& ctx, uint owner) {
     if (!wlSurfaceSnapshot(ctx) || owner >= ctx.hitGeometry[1]) return owner;
     uint parent = ctx.hitGeometry[4u + 4u * owner + 3u] >> 1u;
@@ -253,6 +258,22 @@ static inline int wlEnvironmentAnyHit(thread const WorldLightContext& ctx,
         }
         if (node.links.w != 1u || node.links.z >= instN) return -1;
         GeometryInstance instance = ctx.geometryInstances[node.links.z];
+        // A point endpoint stores the light index. Repeated casts can share
+        // one centre. Only tagged shells at that exact centre may be skipped.
+        if (ctx.emitterEndpoint.y == 0xfffffffeu) {
+            uint owner = wlDisplayMeshOwner(ctx, instance.identity.y);
+            WorldLightRecord point = ctx.worldLights->records[ctx.emitterEndpoint.x];
+            if (point.coneBias.w == float(owner + 1u)) continue;
+            if (all(point.positionRange.xyz >= node.lo.xyz) && all(point.positionRange.xyz <= node.hi.xyz)) {
+                bool sibling = false;
+                for (uint j = 0u; j < wlAnalyticCount(ctx); ++j) {
+                    WorldLightRecord other = ctx.worldLights->records[j];
+                    if (other.identity.y == 1u && other.coneBias.w == float(owner + 1u) &&
+                        all(other.positionRange.xyz == point.positionRange.xyz)) { sibling = true; break; }
+                }
+                if (sibling) continue;
+            }
+        }
         if (!all(isfinite(instance.inverse0)) || !all(isfinite(instance.inverse1)) || !all(isfinite(instance.inverse2)))
             return -1;
         float inverseDet = dot(instance.inverse0.xyz, cross(instance.inverse1.xyz, instance.inverse2.xyz));
@@ -620,17 +641,12 @@ static inline int wlSunVisibility(thread const WorldLightContext& ctx,
 }
 
 // --- WorldLights + WorldLightGrid + WorldSky ---
-static inline uint wlAnalyticCount(thread const WorldLightContext& ctx) {
-    return (ctx.worldLights->header.x & 0xffffu) == 2u
-        ? min(ctx.worldLights->header.y, ctx.meta.analyticRecords) : 0u;
-}
-
 static inline bool wlLightOwnsEmitter(thread const WorldLightContext& ctx, uint owner) {
     owner = wlDisplayMeshOwner(ctx, owner);
     uint n = wlAnalyticCount(ctx);
     for (uint i = 0u; i < n; ++i) {
         WorldLightRecord light = ctx.worldLights->records[i];
-        if (light.identity.y == 3u && light.coneBias.z != 0.0f && light.coneBias.w == float(owner + 1u))
+        if (light.coneBias.z != 0.0f && light.coneBias.w == float(owner + 1u))
             return true;
     }
     return false;
@@ -783,8 +799,8 @@ static inline bool wlSampleCore(thread WorldLightContext& ctx,
             visibility = wlSunBoundVisibility(ctx, world + normalize(normal) * light.coneBias.y, L);
         }
         if (visibility < 0) {
-            if (type == 3u && light.coneBias.w > 0.0f)
-                ctx.emitterEndpoint = uint2(uint(light.coneBias.w) - 1u, 0xffffffffu);
+            if (light.coneBias.w > 0.0f)
+                ctx.emitterEndpoint = type == 1u ? uint2(index, 0xfffffffeu) : uint2(uint(light.coneBias.w) - 1u, 0xffffffffu);
             visibility = (type == 0u)
                 ? wlAnalyticDirectionalVisibility(ctx, world, normal, L, light.coneBias.y, ready)
                 : wlAnalyticLocalVisibility(ctx, world, normal, source, light.coneBias.y, ready);

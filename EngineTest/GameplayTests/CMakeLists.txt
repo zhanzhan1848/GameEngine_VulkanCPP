@@ -15,6 +15,12 @@ foreach(gp_test
     set_tests_properties(Unit${gp_test} PROPERTIES TIMEOUT 60)
 endforeach()
 
+add_executable(TestSponzaPlayHud ${CMAKE_SOURCE_DIR}/Testing/CharacterAnimation/TestSponzaPlayHud.cpp)
+target_link_libraries(TestSponzaPlayHud PRIVATE Engine)
+add_test(NAME UnitTestSponzaPlayHud COMMAND TestSponzaPlayHud
+    "${CMAKE_SOURCE_DIR}/PrimalEditor_Avalonia/Assets/DefaultPlay/DefaultPlay.lua"
+    "${CMAKE_SOURCE_DIR}/PrimalEditor_Avalonia/Assets/DefaultPlay/DefaultPlay.pui.json")
+
 # E2E：靠近按钮 → 触发器事件 → Lua 受控转移 → Lua 挪门 → 远离自动关门；
 # 双轮跑比对 trace（同输入同帧序同事件流）。只链 EngineDLL——纯 C ABI 消费者；
 # 再链静态 Engine 会双副本单例（transform/gameplay 运行态读到空副本，实测断言）。

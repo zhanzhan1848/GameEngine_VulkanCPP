@@ -29,7 +29,8 @@ public:
     ~ForwardSceneRenderer();
 
     bool Initialize(rhi::RHIDeviceBase* device, u32 render_width, u32 render_height,
-                    rhi::DataFormat backbuffer_format = rhi::DataFormat::BGRA8_UNorm);
+                    rhi::DataFormat backbuffer_format = rhi::DataFormat::BGRA8_UNorm,
+                    bool world_lights = false);
     void Shutdown();
 
     // Scene loading — uses SceneDataAdapter internally
@@ -253,6 +254,7 @@ private:
     u32 render_width_ = 0;
     u32 render_height_ = 0;
     bool initialized_ = false;
+    bool forward_multilight_ = false;
 
     // Scene data (loaded via SceneDataAdapter)
     SceneDataAdapter scene_adapter_;

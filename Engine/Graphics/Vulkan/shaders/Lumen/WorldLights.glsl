@@ -1,7 +1,5 @@
 // Explicit scene lights in world metres. The same std430 record and incident
 // illumination are consumed by deferred PBR and Surface Cache Lambert shading.
-#include "../Lumen/AnalyticLightVisibility.glsl"
-
 struct WorldLightRecord {
     vec4 positionRange;
     vec4 colorIntensity;
@@ -23,6 +21,13 @@ layout(set=0, binding=WORLD_TABLE_BINDING, std430) readonly buffer WorldLights {
     WorldLightRecord records[];
 } worldLights;
 
+uint worldAnalyticCount() {
+    return (worldLights.header.x & 0xffffu) == 2u
+        ? min(worldLights.header.y, uint(worldLights.records.length())) : 0u;
+}
+
+#include "../Lumen/AnalyticLightVisibility.glsl"
+
 #ifdef PRIMAL_WORLD_SHADOW_ATLAS
 #include "../Lumen/WorldShadowAtlas.glsl"
 #elif defined(WORLD_CSM_BINDING)
@@ -34,18 +39,13 @@ layout(set=0,binding=WORLD_SC_SUN_CACHE,std430) buffer WorldSunCardCache { uvec4
 uint scSunIndex=0xffffffffu;
 #endif
 
-uint worldAnalyticCount() {
-    return (worldLights.header.x & 0xffffu) == 2u
-        ? min(worldLights.header.y, uint(worldLights.records.length())) : 0u;
-}
-
 bool worldLightOwnsEmitter(uint owner) {
 #ifdef GI_SURFACE_TABLE_BINDING
     owner=worldDisplayMeshOwner(owner);
 #endif
     for (uint i=0u; i<worldAnalyticCount(); ++i) {
         WorldLightRecord light=worldLights.records[i];
-        if (light.identity.y==3u && light.coneBias.z!=0.0 && light.coneBias.w==float(owner+1u)) return true;
+        if (light.coneBias.z!=0.0 && light.coneBias.w==float(owner+1u)) return true;
     }
     return false;
 }
@@ -209,8 +209,8 @@ bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out
 #endif
         if (visibility < 0) {
 #ifdef GI_SURFACE_TABLE_BINDING
-            if (type==3u && light.coneBias.w>0.0)
-                worldEmitterEndpoint=uvec2(uint(light.coneBias.w)-1u,0xffffffffu);
+            if (light.coneBias.w>0.0)
+                worldEmitterEndpoint=type==1u ? uvec2(index,0xfffffffeu) : uvec2(uint(light.coneBias.w)-1u,0xffffffffu);
 #endif
             visibility = type == 0u
                 ? analyticDirectionalVisibility(world, normal, L, light.coneBias.y, ready)

@@ -23,7 +23,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <AvaloniaResource Include="Assets\**" />
+    <AvaloniaResource Include="Assets\**" Exclude="Assets\DefaultPlay\**" />
+    <Content Include="Assets/DefaultPlay/*" Link="Content/DefaultPlay/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <!-- .axaml files are included once by Avalonia's default AvaloniaXaml glob. -->
   </ItemGroup>
 
@@ -49,6 +51,7 @@
 
   <ItemGroup Condition="'$(PrimalDefaultPlayContent)' != ''">
     <Content Include="$(PrimalDefaultPlayContent)/*"
+             Exclude="$(PrimalDefaultPlayContent)/DefaultPlay.lua;$(PrimalDefaultPlayContent)/DefaultPlay.pui.json;$(PrimalDefaultPlayContent)/LightOrb.prefab"
              Link="Content/DefaultPlay/%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

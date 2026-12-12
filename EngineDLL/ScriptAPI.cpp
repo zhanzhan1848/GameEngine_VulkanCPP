@@ -383,6 +383,13 @@ EDITOR_INTERFACE void ScriptSetInputState(const char* action, u32 down)
     primal::scripting::InputState::instance().set(action, down != 0u);
 }
 
+// Deliver a committed host action through the same serializable event queue as gameplay rules.
+EDITOR_INTERFACE void ScriptEmitEntityEvent(const char* event_name, u32 entity)
+{
+    if (event_name && *event_name && primal::script::is_initialized())
+        primal::script::script_event_bus::instance().emit_portable_bytes(event_name, std::to_string(entity));
+}
+
 // S1 实现 = 同实体销毁重建（begin_play 会以新 params 重放）。返回新 handle；
 // 旧 handle 作废。引擎每实体仅一个脚本组件（entity_to_script 单射），故必须
 // 先拆旧再建新；create_instance 在类型已注册后不再解析 Lua 源，失败只剩分配

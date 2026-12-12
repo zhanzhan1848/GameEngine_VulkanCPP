@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using PrimalEditor_Avalonia.Common;
 using PrimalEditor_Avalonia.Components;
 using PrimalEditor_Avalonia.Content;
+using PrimalEditor_Avalonia.Content.Prefabs;
 using PrimalEditor_Avalonia.Entities;
 using PrimalEditor_Avalonia.GameProject;
 using PrimalEditor_Avalonia.GameProject.Identifiers;
@@ -51,6 +53,23 @@ public sealed class SceneRuntimeSynchronizer
     internal uint PlayAnimationClip { get; private set; }
     internal bool PlayGrounded => PlayHasCharacter && _playCharacterState[3] != 0;
     internal float PlayHorizontalSpeed => _playCharacterState[4];
+    internal int PlayMana => PlayHasCharacter ? GameplayNative.PlayerInteger(PlayPlayer, "mana") : 0;
+    internal string? PlayLightMessage { get; private set; }
+    internal IReadOnlyList<PlayLightOrb> PlayLights => _playLights;
+    private readonly List<PlayLightOrb> _playLights = new();
+    private bool _playLightQueued;
+    private const int PlayLightSteps = 480;
+    private const float PlayLightSpeed = 12f;
+    private GameEntity? _playOrbPrefab;
+
+    internal sealed class PlayLightOrb(uint entity, Vector3 position, Vector3 target)
+    {
+        internal uint Entity { get; } = entity;
+        internal Vector3 Position { get; set; } = position;
+        internal Vector3 Target { get; } = target;
+        internal int StepsRemaining { get; set; } = PlayLightSteps;
+        internal bool Landed => Position == Target;
+    }
     private readonly float[] _playCharacterState = new float[8];
     private ulong _playCollisionBody;
     private float _playFacing, _playLandingTime;
@@ -258,87 +277,8 @@ public sealed class SceneRuntimeSynchronizer
         {
             var meshRenderer = entity.GetComponent<MeshRendererComponent>();
             if (meshRenderer is null) continue;
-            if (meshRenderer.MeshGuid.Value != Guid.Empty &&
-                _assets.GetContentId(meshRenderer.MeshGuid) is null)
-            {
-                // Mesh GUID → AssetInfo (AssetRegistry) → ProjectRelativePath
-                // → absolute cooked artifact path → ImportMesh. The .meta
-                // file is the authority for the GUID; ProjectRelativePath
-                // is the authority for the on-disk location; the cooked
-                // artifact is what the engine actually loads.
-                //
-                // Fallback: if AssetRegistry isn't initialised yet (the
-                // // legacy tests + early integration phases still call
-                // // Sync before Initialize), pass the GUID string the
-                // // engine used to expect. New code should always have
-                // // the AssetRegistry up before Sync is called.
-                var info = AssetRegistry.GetByGuid(meshRenderer.MeshGuid.Value);
-                string? cookedPath = null;
-                if (info != null)
-                {
-                    cookedPath = ResolveCookedArtifactPath(info);
-                    if (string.IsNullOrEmpty(cookedPath))
-                    {
-                        Logger.Warning($"SceneRuntimeSynchronizer: cooked artifact missing for {info.FullPath}");
-                        continue;
-                    }
-                }
-                else if (UseSourceAsFallback)
-                {
-                    // Lazy registration: register on-demand so the test
-                    // path that ships a guid-without-asset-registration
-                    // still walks the bridge.
-                    cookedPath = meshRenderer.MeshGuid.Value.ToString("D");
-                }
-                else
-                {
-                    Logger.Warning($"SceneRuntimeSynchronizer: mesh asset not registered (guid={meshRenderer.MeshGuid})");
-                    continue;
-                }
-                var contentId = _bridge.ImportMesh(cookedPath!);
-				if (contentId != NativeEngineBridge.InvalidContentId)
-					_assets.Register(meshRenderer.MeshGuid, contentId);
-            }
-
-            if (_entities.GetEntityId(entity.EntityGuid) is not { } runtimeId) continue;
-            var meshContentId = _assets.GetContentId(meshRenderer.MeshGuid);
-            ulong? finalMeshContentId = null;
-            if (meshContentId.HasValue && meshContentId.Value != NativeEngineBridge.InvalidContentId)
-            {
-                finalMeshContentId = meshContentId.Value;
-            }
-            else if (meshRenderer.MeshGuid.Value == Guid.Empty &&
-                     meshRenderer.BuiltinMesh != BuiltinMeshKind.None)
-            {
-                // Built-in toolbar entities intentionally have no asset
-                // GUID; resolve their persisted procedural mesh kind.
-                finalMeshContentId = EnsureBuiltinGeometry(meshRenderer.BuiltinMesh);
-            }
-            if (!finalMeshContentId.HasValue ||
-                finalMeshContentId.Value == NativeEngineBridge.InvalidContentId) continue;
-
-            // Keep the editor-side material runtime map populated for
-            // material lifecycle/state tracking. Forward rendering binds the
-            // resolved texture content IDs below; these runtime IDs must not
-            // be passed as texture IDs.
-            foreach (var materialGuid in meshRenderer.MaterialGuids)
-                EnsureMaterial(materialGuid);
-
-            var textureIds = ResolveWorldTextureIds(meshRenderer);
-            _bridge.SetEntityMeshTextures(runtimeId, finalMeshContentId.Value, textureIds);
-
-            // Apply per-material node graphs (Unreal-style material editor).
-            // We push graphs by material-GUID → sidecar resolution so the
-            // engine re-evaluates each graph with its own topology.
-            if (meshRenderer.MaterialGuids.Count > 0)
-            {
-                for (int i = 0; i < meshRenderer.MaterialGuids.Count; i++)
-                {
-                    var graphId = EnsureMaterialGraph(meshRenderer.MaterialGuids[i]);
-                    if (graphId != 0)
-                        _bridge.ApplyMaterialGraph(runtimeId, graphId);
-                }
-            }
+            if (_entities.GetEntityId(entity.EntityGuid) is { } runtimeId)
+                BindSceneMesh(runtimeId, meshRenderer);
         }
 
         foreach (var entity in _live)
@@ -512,6 +452,92 @@ public sealed class SceneRuntimeSynchronizer
         }
     }
 
+    private void BindSceneMesh(uint runtimeId, MeshRendererComponent meshRenderer)
+    {
+        if (meshRenderer.MeshGuid.Value != Guid.Empty &&
+            _assets.GetContentId(meshRenderer.MeshGuid) is null)
+        {
+            // Mesh GUID → AssetInfo (AssetRegistry) → ProjectRelativePath
+            // → absolute cooked artifact path → ImportMesh. The .meta
+            // file is the authority for the GUID; ProjectRelativePath
+            // is the authority for the on-disk location; the cooked
+            // artifact is what the engine actually loads.
+            //
+            // Legacy Sync callers can run before the asset registry is initialized.
+            var info = AssetRegistry.GetByGuid(meshRenderer.MeshGuid.Value);
+            string? cookedPath = null;
+            if (info != null)
+            {
+                cookedPath = ResolveCookedArtifactPath(info);
+                if (string.IsNullOrEmpty(cookedPath))
+                {
+                    Logger.Warning($"SceneRuntimeSynchronizer: cooked artifact missing for {info.FullPath}");
+                    return;
+                }
+            }
+            else if (UseSourceAsFallback)
+            {
+                // Lazy registration: register on-demand so the test
+                // path that ships a guid-without-asset-registration
+                // still walks the bridge.
+                cookedPath = meshRenderer.MeshGuid.Value.ToString("D");
+            }
+            else
+            {
+                Logger.Warning($"SceneRuntimeSynchronizer: mesh asset not registered (guid={meshRenderer.MeshGuid})");
+                return;
+            }
+            var contentId = _bridge.ImportMesh(cookedPath!);
+            if (contentId != NativeEngineBridge.InvalidContentId)
+                _assets.Register(meshRenderer.MeshGuid, contentId);
+        }
+
+        var meshContentId = _assets.GetContentId(meshRenderer.MeshGuid);
+        ulong? finalMeshContentId = null;
+        if (meshContentId.HasValue && meshContentId.Value != NativeEngineBridge.InvalidContentId)
+        {
+            finalMeshContentId = meshContentId.Value;
+        }
+        else if (meshRenderer.MeshGuid.Value == Guid.Empty &&
+                 meshRenderer.BuiltinMesh != BuiltinMeshKind.None)
+        {
+            // Built-in toolbar entities intentionally have no asset
+            // GUID; resolve their persisted procedural mesh kind.
+            finalMeshContentId = EnsureBuiltinGeometry(meshRenderer.BuiltinMesh);
+        }
+        if (!finalMeshContentId.HasValue ||
+            finalMeshContentId.Value == NativeEngineBridge.InvalidContentId) return;
+
+        // Keep the editor-side material runtime map populated for
+        // material lifecycle/state tracking. Forward rendering binds the
+        // resolved texture content IDs below; these runtime IDs must not
+        // be passed as texture IDs.
+        foreach (var materialGuid in meshRenderer.MaterialGuids)
+            EnsureMaterial(materialGuid);
+
+        var textureIds = ResolveWorldTextureIds(meshRenderer);
+        _bridge.SetEntityMeshTextures(runtimeId, finalMeshContentId.Value, textureIds);
+
+        // Apply per-material node graphs (Unreal-style material editor).
+        // We push graphs by material-GUID → sidecar resolution so the
+        // engine re-evaluates each graph with its own topology.
+        foreach (var materialGuid in meshRenderer.MaterialGuids)
+        {
+            var graphId = EnsureMaterialGraph(materialGuid);
+            if (graphId != 0)
+                _bridge.ApplyMaterialGraph(runtimeId, graphId);
+        }
+    }
+
+    internal static string PlayAssetPath(string projectRoot, string name)
+    {
+        var project = Path.Combine(projectRoot, "Content", "DefaultPlay", name);
+        if (File.Exists(project)) return project;
+        var shared = Environment.GetEnvironmentVariable("PRIMAL_DEFAULT_PLAY_CONTENT");
+        if (shared != null && File.Exists(Path.Combine(shared, name))) return Path.Combine(shared, name);
+        return Path.Combine(AppContext.BaseDirectory, "Content", "DefaultPlay", name);
+    }
+
     // Play owns the Lua instances. begin_play runs synchronously inside creation, so
     // editing, scene activation and viewport re-sync must never attach a script.
     internal void BeginPlay(Scene scene, string projectRoot, float aspectRatio)
@@ -525,15 +551,12 @@ public sealed class SceneRuntimeSynchronizer
             var spawn = scene.Entities.FirstOrDefault(e => e.IsEnabled &&
                 e.GetComponent<EntityMetadata>()?.Tags.Contains(SceneDefaults.PlayerInitTag) == true);
             var pose = spawn?.GetTransform() ?? IdentityTransform;
-            var assetRoot = Path.Combine(projectRoot, "Content", "DefaultPlay");
-            if (!Directory.Exists(assetRoot))
-                assetRoot = Environment.GetEnvironmentVariable("PRIMAL_DEFAULT_PLAY_CONTENT") ??
-                    Path.Combine(AppContext.BaseDirectory, "Content", "DefaultPlay");
+            var meshPath = PlayAssetPath(projectRoot, "robot_v1_play.mesh");
+            var assetRoot = Path.GetDirectoryName(meshPath)!;
             var skeleton = Path.Combine(assetRoot, "robot_v1_play.skel");
             var clips = Path.Combine(assetRoot, "robot_v1_play.anims");
             if (_defaultRobot?.AssetRoot != assetRoot)
             {
-                var meshPath = Path.Combine(assetRoot, "robot_v1_play.mesh");
                 if (!File.Exists(meshPath)) throw new FileNotFoundException("Missing default Play robot", meshPath);
                 var textures = new ulong[3];
                 var textureNames = new[] { "albedo.texture", "normal.texture", "orm.texture" };
@@ -632,6 +655,21 @@ public sealed class SceneRuntimeSynchronizer
                 if (_entities.GetEntityId(entity.EntityGuid) is { } id)
                     GameplayNative.RegisterName(id, entity.Name);
             GameplayNative.RegisterName(PlayPlayer, "Default Play Player");
+            if (PlayHasCharacter)
+            {
+                var prefabPath = PlayAssetPath(projectRoot, "LightOrb.prefab");
+                var prefab = PrefabSerializer.Read(prefabPath) ?? throw new IOException($"无法读取光球 Prefab {prefabPath}");
+                _playOrbPrefab = Serializer.InstantiateEntityDocuments(prefab.Entities, reassignGuids: true).Single();
+                if (_playOrbPrefab.Children.Count != 0 || _playOrbPrefab.GetTransform() == null ||
+                    _playOrbPrefab.GetComponent<LightComponent>()?.LightType != LightType.Point ||
+                    _playOrbPrefab.GetComponent<MeshRendererComponent>() == null)
+                    throw new InvalidDataException($"光球 Prefab 需要单个带变换、网格和点光源的实体 {prefabPath}");
+                var rules = PlayAssetPath(projectRoot, "DefaultPlay.lua");
+                if (_bridge.ScriptCreateForEntity(PlayPlayer, rules, null, null) == NativeEngineBridge.InvalidContentId)
+                    throw new IOException($"无法载入试玩 Lua 规则 {rules}");
+                _ = PlayMana;
+                _ = GameplayNative.PlayerInteger(PlayPlayer, "castCost");
+            }
             foreach (var entity in _live)
                 if (_entities.GetEntityId(entity.EntityGuid) is { } id)
                     AttachPlayScript(entity, id);
@@ -663,6 +701,80 @@ public sealed class SceneRuntimeSynchronizer
         NativeEngineBridge.SetEntityTransform(PlayPlayer, null, [0f, facing, 0f], null);
     }
 
+    internal bool QueuePlayLight()
+    {
+        if (!PlayHasCharacter || _playLightQueued) return false;
+        _playLightQueued = true;
+        return true;
+    }
+
+    internal void StepPlayLights(float seconds)
+    {
+        for (int i = _playLights.Count - 1; i >= 0; --i)
+        {
+            var orb = _playLights[i];
+            if (orb.Landed)
+            {
+                if (--orb.StepsRemaining > 0) continue;
+                _bridge.DestroyEntity(orb.Entity);
+                _playLights.RemoveAt(i);
+                continue;
+            }
+            var travel = orb.Target - orb.Position;
+            var distance = travel.Length();
+            var step = seconds * PlayLightSpeed;
+            orb.Position = distance <= step ? orb.Target : orb.Position + travel * (step / distance);
+            NativeEngineBridge.SetEntityTransform(orb.Entity, [orb.Position.X, orb.Position.Y, orb.Position.Z], null, null);
+        }
+        if (!_playLightQueued) return;
+        _playLightQueued = false;
+        PlayLightMessage = PlayMana < GameplayNative.PlayerInteger(PlayPlayer, "castCost") ? "蓝量不足" : CastPlayLight();
+        if (PlayLightMessage == null) GameplayNative.ScriptEmitEntityEvent("play.lightCreated", PlayPlayer);
+    }
+
+    private string? CastPlayLight()
+    {
+        var eye = NativeEngineBridge.GetEntityPosition(PlayCamera);
+        var back = NativeEngineBridge.GetEntityOrientation(PlayCamera);
+        var aim = new Vector3(-back.x, -back.y, -back.z);
+        var hit = new float[6];
+        if (NativeEngineBridge.PhysicsRaycast([eye.x, eye.y, eye.z], [aim.X, aim.Y, aim.Z], 24f, hit) == 0)
+            return "请瞄准可碰撞的建筑表面";
+
+        var player = NativeEngineBridge.GetEntityPosition(PlayPlayer);
+        var chest = new Vector3(player.x, player.y + 1.12f, player.z);
+        var surface = new Vector3(hit[0], hit[1], hit[2]);
+        var flight = surface - chest;
+        if (flight.LengthSquared() < 0.25f) return "投放距离过近";
+        flight = Vector3.Normalize(flight);
+        var start = chest + flight * 0.48f;
+        if (NativeEngineBridge.PhysicsRaycast([chest.X, chest.Y, chest.Z], [flight.X, flight.Y, flight.Z],
+                Vector3.Distance(chest, surface) + 0.02f, hit) != 0)
+            surface = new Vector3(hit[0], hit[1], hit[2]);
+        if (Vector3.Dot(surface - start, flight) <= 0.15f) return "投放空间不足";
+        var normal = new Vector3(hit[3], hit[4], hit[5]);
+        if (Vector3.Dot(normal, flight) > 0f) normal = -normal;
+
+        uint entity = _bridge.CreateEntity(start.X, start.Y, start.Z);
+        if (entity == NativeEngineBridge.InvalidEntityId) return "无法创建光球";
+        var prefab = _playOrbPrefab!;
+        BindSceneMesh(entity, prefab.GetComponent<MeshRendererComponent>()!);
+        // The native renderer resolves an emitter by the mesh's full ECS identity.
+        // Its proxy inherits the orb transform throughout flight.
+        if (_bridge.TryGetRenderMeshEntityId(entity) is not { } mesh ||
+            _bridge.AddEntityLight(mesh, prefab.GetComponent<LightComponent>()!) == 0)
+        {
+            _bridge.DestroyEntity(entity);
+            return "无法创建光球或点光源";
+        }
+        _bridge.SetRenderProxyInheritance(entity, true);
+        var pose = prefab.GetTransform()!;
+        _bridge.SetLocalTransform(entity, [start.X, start.Y, start.Z], [pose.RotationX, pose.RotationY, pose.RotationZ],
+            [pose.ScaleX, pose.ScaleY, pose.ScaleZ]);
+        _playLights.Add(new PlayLightOrb(entity, start, surface + normal * 0.28f));
+        return null;
+    }
+
     internal void EndPlay()
     {
         if (!IsPlaying) return;
@@ -672,6 +784,11 @@ public sealed class SceneRuntimeSynchronizer
         _scriptHandles.Clear();
         GameplayNative.GameplayClear();
         GameplayNative.ScriptEndPlaySession();
+        foreach (var orb in _playLights) _bridge.DestroyEntity(orb.Entity);
+        _playLights.Clear();
+        _playLightQueued = false;
+        _playOrbPrefab = null;
+        PlayLightMessage = null;
         NativeEngineBridge.SetPlayCameraCollision([]);
         if (PlayHasCharacter) NativeEngineBridge.PhysicsCharacterRemoveEntity(PlayPlayer);
         if (_playCollisionBody != 0) NativeEngineBridge.PhysicsBodyRemove(_playCollisionBody);

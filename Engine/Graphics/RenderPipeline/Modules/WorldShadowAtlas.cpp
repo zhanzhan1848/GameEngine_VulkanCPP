@@ -31,6 +31,9 @@ std::vector<Page> AllocateViews(std::span<const WorldLightRecord> lights, const 
     std::vector<u32> indices;
     for (u32 i = 0; i < lights.size(); ++i) {
         const auto& l = lights[i];
+        // Depth pages cannot distinguish the lamp's own shell from a separate
+        // blocker. Let the per-instance visibility query handle these emitters.
+        if (l.cone_bias.z != 0.f) continue;
         if (l.identity[2] && l.color_intensity.w > 0 && (l.position_range.w <= 0.f || l.position_range.w > .1f) &&
             (l.identity[1] == 1 || (l.identity[1] == 2 && l.direction_outer.w > .001f &&
                                      l.direction_outer.w < .99999f)))

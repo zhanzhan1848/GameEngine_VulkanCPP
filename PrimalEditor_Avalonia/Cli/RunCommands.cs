@@ -161,6 +161,16 @@ public sealed class RunCommands
             horizontalSpeed = session.PlayHorizontalSpeed,
             animationClip = session.PlayAnimationClip,
             spawnWarning = session.PlaySpawnWarning,
+            hudActive = viewport.IsPlayHudActive,
+            mana = session.PlayMana,
+            lightMessage = session.PlayLightMessage,
+            lights = session.PlayLights.Select(orb => new
+            {
+                entityId = orb.Entity,
+                position = new[] { orb.Position.X, orb.Position.Y, orb.Position.Z },
+                landed = orb.Landed,
+                stepsRemaining = orb.StepsRemaining,
+            }).ToArray(),
             inputCaptured = viewport.IsPlayInputCaptured,
             renderPreset = worldEditor.EditorRenderModeIndex,
             record,
@@ -168,6 +178,19 @@ public sealed class RunCommands
             recordFrames = record ? frames : 0,
             hint = "editor.screenshot / editor.record 在预览中即捕获 runtime 画面；run.stop 结束预览",
         };
+    }
+
+    [CliCommand("run.cast-light",
+        Description = "向 Render Surface 试玩角色提交一次与 Q 和 HUD 按钮相同的光球动作，按逻辑步合并重复请求。" +
+                      "需要已开始试玩且角色拥有碰撞体，否则返回 NOT_READY。瞄准采用当前相机中心的世界射线，距离单位为米。" +
+                      "queued 只表示已入队，下一逻辑步处理蓝量和投放失败，用 run.launch surface 查看结果。",
+        Example = "{}")]
+    public object CastLight()
+    {
+        if (EditorServices.WorldEditor?.SceneSynchronizer is not { PlayHasCharacter: true } session ||
+            EditorServices.FindViewport() is not { IsRuntimePreview: true })
+            throw CliError.NotReady("需要正在试玩且已建立碰撞控制器的角色", "先 run.launch surface");
+        return new { queued = session.QueuePlayLight() };
     }
 
     [CliCommand("run.export",

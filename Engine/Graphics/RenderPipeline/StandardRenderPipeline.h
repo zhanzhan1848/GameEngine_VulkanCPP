@@ -74,7 +74,7 @@ class NaniteStreamingManager;
 class StandardRenderPipeline : public RenderPipeline {
 public:
     StandardRenderPipeline() = default;
-    explicit StandardRenderPipeline(bool vulkan_world_gi);
+    explicit StandardRenderPipeline(bool product_world_gi, bool editor_world_lights = false);
     bool WorldGIReady() const;
     ~StandardRenderPipeline() override;
 
@@ -657,6 +657,7 @@ private:
     WorldShadowAtlas world_shadow_atlas_;
     u32 world_shadow_pages_ = 0;
     bool product_world_gi_ = false;
+    bool editor_world_lights_ = false;
     bool world_lights_enabled_ = false;
     bool world_bounce_requested_ = false;
     int sky_display_mode_{-1};

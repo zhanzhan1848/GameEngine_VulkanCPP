@@ -103,6 +103,7 @@ void SyncLightsFromECS(RenderScene& scene) {
         rl.outerCone   = std::cos(lc.penumbra());
         rl.castShadow  = lc.casts_shadow();
         rl.photometric = lc.is_photometric();
+        rl.useEntityMeshAsEmitter = lc.rectangle().use_entity_mesh;
 
         if (rl.type == LightType::Area) {
             const auto rectangle = lc.rectangle();
@@ -115,7 +116,6 @@ void SyncLightsFromECS(RenderScene& scene) {
             rl.heightMeters = rectangle.height_m;
             rl.twoSided = rectangle.two_sided;
             rl.luminanceNits = rectangle.luminance_nits;
-            rl.useEntityMeshAsEmitter = rectangle.use_entity_mesh;
             rl.photometric = true;
         }
         next.push_back(rl);

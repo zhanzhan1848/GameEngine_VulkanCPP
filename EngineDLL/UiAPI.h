@@ -92,6 +92,16 @@ EDITOR_INTERFACE std::uint32_t UiGetNodeRect(const char* node_id,
 // 命中测试：返回最上层节点 id 长度；未命中返回 0。
 EDITOR_INTERFACE std::uint32_t UiHitTest(float x_px, float y_px, char* dst, std::uint32_t capacity);
 
+// The viewport Play document is separate from the Designer/standalone document.
+EDITOR_INTERFACE std::uint32_t UiPlayLoadDocumentJson(const char* utf8_json);
+EDITOR_INTERFACE void UiPlayUnloadDocument(void);
+EDITOR_INTERFACE void UiPlaySetBinding(const char* path, const char* utf8_value);
+EDITOR_INTERFACE void UiPlayLayout(std::uint32_t width_px, std::uint32_t height_px, float content_scale);
+EDITOR_INTERFACE std::uint32_t UiPlayPushOverlay(void);
+// Physical viewport pixels. Phase 0=move, 1=left down, 2=left up. Returns whether the HUD consumed the input.
+EDITOR_INTERFACE std::uint32_t UiPlayProcessPointer(float x, float y, std::uint32_t phase,
+                                                    char* clicked, std::uint32_t capacity);
+
 #ifdef __cplusplus
 }
 #endif

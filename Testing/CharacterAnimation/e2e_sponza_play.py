@@ -11,6 +11,15 @@ import subprocess
 from PIL import Image, ImageChops
 
 
+def sponza_geometry(project):
+    rows = []
+    for path in sorted((project / "Content/Sponza").glob("*.mesh")):
+        slots = ''.join(f'tex {pin - 4} "{p.as_posix()}"\n' for pin in range(4, 7)
+                        if (p := path.with_name(f"{path.stem}-{pin}.texture")).is_file())
+        rows.append(f'entity\nname "{path.stem}"\nmesh "{path.as_posix()}"\n{slots}end\n')
+    return ''.join(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--player", type=Path, required=True)
@@ -33,10 +42,7 @@ def main():
              f'pos 0 {ground + 1.31} -2.34\nrot -0.16 3.14159265 0\ncamera 0 48 0.05 500 1\nend\n'
              f'entity\nname "Sun"\nrot {sun_pitch} 0 0\nlight 0 {sun_intensity} 1 1 1 60 0 0 1 v2_rad_half 0 1\nend\n'
              'entity\nname "Courtyard Light"\npos -2 3 -2\nlight 1 45 1 1 1 10 0 0 1 v2_rad_half 0 1\nend\n')
-    for path in sorted((project / "Content/Sponza").glob("*.mesh")):
-        slots = ''.join(f'tex {pin - 4} "{p.as_posix()}"\n' for pin in range(4, 7)
-                        if (p := path.with_name(f"{path.stem}-{pin}.texture")).is_file())
-        fixed += f'entity\nname "{path.stem}"\nmesh "{path.as_posix()}"\n{slots}end\n'
+    fixed += sponza_geometry(project)
     robot = (project / "Content/DefaultPlay/robot_v1_play").as_posix()
     mesh = f'entity\nname "Player"\npos 0 {ground} 0\nmesh "{robot}.mesh"\n'
     for pin, name in enumerate(("albedo", "normal", "orm")):

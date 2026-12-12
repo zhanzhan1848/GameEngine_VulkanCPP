@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using PrimalEditor_Avalonia.Components;
@@ -13,6 +14,19 @@ internal static class GameplayNative
 
     [DllImport(Library, CallingConvention = Cdecl)] internal static extern void GameplayClear();
     [DllImport(Library, CallingConvention = Cdecl)] internal static extern void ScriptEndPlaySession();
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern void ScriptEmitEntityEvent([MarshalAs(UnmanagedType.LPUTF8Str)] string name, uint entity);
+    [DllImport(Library, CallingConvention = Cdecl)] private static extern uint ScriptStateTryGetPath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, [Out] byte[] output, uint capacity);
+
+    internal static int PlayerInteger(uint entity, string key)
+    {
+        var path = $"entities.{entity}.{key}";
+        var value = new byte[32];
+        if (ScriptStateTryGetPath(path, value, (uint)value.Length) != 0 &&
+            int.TryParse(Encoding.UTF8.GetString(value, 0, Array.IndexOf(value, (byte)0)),
+                NumberStyles.Integer, CultureInfo.InvariantCulture, out int number))
+            return number;
+        throw new InvalidOperationException($"试玩 Lua 规则缺少整数属性 {path}");
+    }
     [DllImport(Library, CallingConvention = Cdecl)] private static extern IntPtr GameplayLastError();
     [DllImport(Library, CallingConvention = Cdecl)] private static extern uint GameplayRegisterNamedEntity(ulong entity, [MarshalAs(UnmanagedType.LPUTF8Str)] string name);
     [DllImport(Library, CallingConvention = Cdecl)] private static extern uint GameplayMachineBegin(ulong entity, [MarshalAs(UnmanagedType.LPUTF8Str)] string initial);

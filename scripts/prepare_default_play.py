@@ -259,6 +259,9 @@ def main():
         # The runtime package uses fixed relative names and carries no machine paths.
         model.unlink()
         (args.output / "robot_v1_play.skel.report.json").unlink()
+        for default_asset in (ROOT / "PrimalEditor_Avalonia/Assets/DefaultPlay").iterdir():
+            if default_asset.is_file():
+                shutil.copyfile(default_asset, args.output / default_asset.name)
         if args.sponza:
             make_project(args.sponza.resolve(), args.output.parent.parent, scratch)
 

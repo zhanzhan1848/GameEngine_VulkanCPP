@@ -157,6 +157,115 @@ public sealed class SceneRuntimeSynchronizerTests
         return (new SceneRuntimeSynchronizer(bridge, entities, assets, materials), entities, assets, materials, bridge);
     }
 
+    private sealed class SponzaFactAttribute : FactAttribute
+    {
+        public SponzaFactAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("PRIMAL_PLAY_TEST_PROJECT") == null)
+                Skip = "Requires a cooked Sponza project and an isolated native test process per backend.";
+        }
+    }
+
+    [SponzaFact]
+    public void NativeSponzaCastLifecycle()
+    {
+        var project = Environment.GetEnvironmentVariable("PRIMAL_PLAY_TEST_PROJECT")!;
+        var engine = Environment.GetEnvironmentVariable("PRIMAL_PLAY_TEST_ENGINE");
+        Assert.True(File.Exists(engine), $"Missing PRIMAL_PLAY_TEST_ENGINE library: {engine}");
+        var backend = Environment.GetEnvironmentVariable("PRIMAL_PLAY_TEST_BACKEND") switch
+        {
+            "metal" => NativeEngineBridge.RHIPlatformMetal,
+            "vulkan" => NativeEngineBridge.RHIPlatformVulkan,
+            "d3d12" => NativeEngineBridge.RHIPlatformD3D12,
+            _ => throw new ArgumentException("Set PRIMAL_PLAY_TEST_BACKEND to metal, vulkan or d3d12.")
+        };
+        var bridge = new NativeEngineBridgeAdapter();
+        var sync = new SceneRuntimeSynchronizer(bridge, new(), new(), new());
+        void Step()
+        {
+            const float dt = EditorSimulationClock.StepSeconds;
+            sync.StepPlayLights(dt);
+            NativeEngineBridge.PipelineTick(dt);
+            sync.StepPlayCharacter(dt, 0, 0, false);
+        }
+
+        Assert.True(NativeEngineBridge.LoadEngine(engine), NativeEngineBridge.LoadError);
+        try
+        {
+            Assert.True(NativeEngineBridge.InitializeAssetSystem());
+            Assert.True(NativeEngineBridge.InitializeEngine(backend));
+            NativeEngineBridge.SetPipelineViewportSize(320, 240);
+            Assert.NotEqual(0u, NativeEngineBridge.CreateEditorRenderPipeline(NativeEngineBridge.GetEngineDeviceHandle()));
+            AssetRegistry.Initialize(Path.Combine(project, "Content"), project);
+            var scene = Serializer.LoadScene(Directory.GetFiles(Path.Combine(project, "Scenes"), "*.scene").Single());
+            Assert.NotNull(scene);
+            var spawn = scene.Entities.Single(e => e.Name == "Player Init Point").GetTransform()!;
+            spawn.PositionX = 8;
+            spawn.PositionZ = 0;
+            spawn.RotationY = MathF.PI / 2;
+            sync.Sync(scene);
+            Assert.False(sync.QueuePlayLight());
+            sync.BeginPlay(scene, project, 4f / 3f);
+            Assert.True(sync.PlayHasCharacter);
+            Assert.Equal(100, sync.PlayMana);
+            // Same fixed gallery camera as the viewport and Player wall readbacks.
+            NativeEngineBridge.SetEntityLocalTransform(sync.PlayCamera,
+                [5.661204f, 1.288371f, 0], [-.16f, 1.5f * MathF.PI, 0], [1, 1, 1]);
+            Assert.True(sync.QueuePlayLight());
+            Assert.False(sync.QueuePlayLight());
+            Step();
+            Assert.Null(sync.PlayLightMessage);
+            Assert.Equal(80, sync.PlayMana);
+            var orb = Assert.Single(sync.PlayLights);
+            Assert.False(orb.Landed);
+            Assert.NotNull(bridge.TryGetRenderMeshEntityId(orb.Entity));
+            for (int i = 0; i < 60 && !orb.Landed; ++i) Step();
+            Assert.True(orb.Landed);
+            Assert.InRange(orb.Position.X, 12.5f, 13f);
+            Assert.InRange(orb.Position.Y, 0f, .25f);
+            Assert.InRange(orb.Position.Z, -.01f, .01f);
+            Assert.Equal(480, orb.StepsRemaining);
+            for (int i = 0; i < 479; ++i) Step();
+            Assert.Same(orb, Assert.Single(sync.PlayLights));
+            Assert.Equal(1, orb.StepsRemaining);
+            Step();
+            Assert.Empty(sync.PlayLights);
+            Assert.Null(bridge.TryGetRenderMeshEntityId(orb.Entity));
+            Assert.Equal(80, sync.PlayMana);
+
+            for (int i = 1; i <= 4; ++i)
+            {
+                Assert.True(sync.QueuePlayLight());
+                Step();
+                Assert.Equal(80 - i * 20, sync.PlayMana);
+                Assert.Equal(i, sync.PlayLights.Count);
+            }
+            var live = sync.PlayLights.Select(light => light.Entity).ToArray();
+            Assert.Equal(4, live.Distinct().Count());
+            Assert.True(sync.QueuePlayLight());
+            Step();
+            Assert.Equal("蓝量不足", sync.PlayLightMessage);
+            Assert.Equal(0, sync.PlayMana);
+            Assert.Equal(live, sync.PlayLights.Select(light => light.Entity));
+            sync.EndPlay();
+            Assert.False(sync.QueuePlayLight());
+            Assert.All(live, id => Assert.Null(bridge.TryGetRenderMeshEntityId(id)));
+            sync.BeginPlay(scene, project, 4f / 3f);
+            Assert.Equal(100, sync.PlayMana);
+            Assert.Empty(sync.PlayLights);
+            Assert.Null(sync.PlayLightMessage);
+        }
+        finally
+        {
+            sync.Teardown();
+            NativeEngineBridge.FlushGPU();
+            NativeEngineBridge.DestroyStandardRenderPipeline();
+            NativeEngineBridge.ShutdownAssetSystem();
+            NativeEngineBridge.ShutdownEngine();
+            AssetRegistry.Reset();
+        }
+    }
+
     [Fact]
     public void SyncAnimation_ResolvesProjectPathsAndSkipsDisabledPlayers()
     {

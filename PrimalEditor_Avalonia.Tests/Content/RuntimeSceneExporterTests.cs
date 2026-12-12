@@ -151,6 +151,20 @@ public sealed class RuntimeSceneExporterTests
     }
 
     [Fact]
+    public void PointDisplayMeshIsOptIn()
+    {
+        using var fx = new Fixture();
+        var scene = new Scene("Gallery");
+        var entity = new GameEntity("Orb");
+        var light = new LightComponent { LightType = LightType.Point, CastShadow = true, Photometric = true };
+        entity.Components.Add(light);
+        scene.Entities.Add(entity);
+        Assert.Contains("v2_rad_half 1 1", fx.ExportScene(scene));
+        light.UseEntityMeshAsEmitter = true;
+        Assert.Contains("v5_point_mesh 1 1", fx.ExportScene(scene));
+    }
+
+    [Fact]
     public void RectangleExportsPhysicalShapeAndUnits()
     {
         using var fx = new Fixture();

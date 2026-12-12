@@ -78,7 +78,7 @@ inline std::vector<WorldLightRecord> PackWorldLights(std::span<const RenderLight
             {light.position.x, light.position.y, light.position.z, light.range},
             {light.color.x, light.color.y, light.color.z, intensity},
             {light.direction.x, light.direction.y, light.direction.z, outer},
-            {inner, std::max(0.f, light.shadowBias), type == 3 && light.useEntityMeshAsEmitter ? 1.f : 0.f, 0.f},
+            {inner, std::max(0.f, light.shadowBias), (type == 1 || type == 3) && light.useEntityMeshAsEmitter ? 1.f : 0.f, 0.f},
             {light.entityId, type, light.castShadow ? 1u : 0u, (light.photometric || type == 3) ? 1u : 0u},
             half_right, half_up
         });

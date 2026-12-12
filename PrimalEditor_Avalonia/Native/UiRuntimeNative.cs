@@ -10,6 +10,25 @@ public static class UiRuntimeNative
 {
     public static bool Available => NativeEngineBridge.IsLoaded;
 
+    [DllImport("PrimalEngine", EntryPoint = "UiPlayLoadDocumentJson", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint PlayLoadDocument([MarshalAs(UnmanagedType.LPUTF8Str)] string json);
+
+    [DllImport("PrimalEngine", EntryPoint = "UiPlayUnloadDocument", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void PlayUnloadDocument();
+
+    [DllImport("PrimalEngine", EntryPoint = "UiPlaySetBinding", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void PlaySetBinding([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string value);
+
+    [DllImport("PrimalEngine", EntryPoint = "UiPlayLayout", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void PlayLayout(uint width, uint height, float scale);
+
+    [DllImport("PrimalEngine", EntryPoint = "UiPlayPushOverlay", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint PlayPushOverlay();
+
+    [DllImport("PrimalEngine", EntryPoint = "UiPlayProcessPointer", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint PlayProcessPointer(float x, float y, uint phase, [Out] byte[] clicked, uint capacity);
+
     [DllImport("PrimalEngine", EntryPoint = "UiLoadDocumentJson", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint UiLoadDocumentJsonNative([MarshalAs(UnmanagedType.LPUTF8Str)] string utf8Json);
 

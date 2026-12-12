@@ -11,12 +11,18 @@
 #include "Engine/Common/CoreDiag.h"
 #include <iostream>
 #include <cstring>
+#include <utility>
 #include "Engine/Common/CoreLogStream.h"
 
 namespace primal::graphics::rhi {
 
 MetalShader::MetalShader(MetalDevice& device, const void* data, size_t size, ShaderStage stage, const char* entryPoint)
     : device_(device), data_(data), size_(size), stage_(stage), entryPoint_(entryPoint) {}
+
+MetalShader::MetalShader(MetalShader&& other) noexcept
+    : device_(other.device_), handle_(other.handle_), data_(other.data_), size_(other.size_),
+      stage_(other.stage_), entryPoint_(std::move(other.entryPoint_)),
+      library_(std::exchange(other.library_, nullptr)), function_(std::exchange(other.function_, nullptr)) {}
 
 MetalShader::~MetalShader() {
     Destroy();

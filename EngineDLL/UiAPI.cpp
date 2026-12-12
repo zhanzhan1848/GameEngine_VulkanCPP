@@ -3,7 +3,9 @@
 #include "Graphics/RenderPipeline/StandardRenderPipeline.h"
 #include "UI/UiRuntime.h"
 #include "UI/UiSoftwareRaster.h"
+#include "Engine/Common/CoreLogStream.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,8 +18,12 @@
 namespace
 {
     std::unique_ptr<primal::ui::UiRuntime> g_ui;
+    std::unique_ptr<primal::ui::UiRuntime> g_play_hud;
     std::uint32_t g_layout_w = 1280;
     std::uint32_t g_layout_h = 720;
+    std::uint32_t g_play_w = 1;
+    std::uint32_t g_play_h = 1;
+    std::uint64_t g_play_presented_pass = 0;
 
     primal::graphics::StandardRenderPipeline* GetPipeline()
     {
@@ -34,25 +40,36 @@ namespace
         ss << f.rdbuf();
         return ss.str();
     }
+
+    std::unique_ptr<primal::ui::UiRuntime> CreateUiRuntime()
+    {
+        auto ui = std::make_unique<primal::ui::UiRuntime>();
+        if (const char* envFont = std::getenv("PRIMAL_UI_FONT"); envFont && *envFont)
+        {
+            std::string fontErr;
+            ui->Fonts().LoadFromFile(envFont, fontErr);
+        }
+        else if (const char* noSys = std::getenv("PRIMAL_UI_NO_SYSTEM_FONT");
+                 !(noSys && std::strcmp(noSys, "1") == 0))
+        {
+            ui->Fonts().LoadSystemDefaultFont();
+        }
+        return ui;
+    }
+
+    void SetOverlay(primal::graphics::UiOverlayModule& overlay, primal::ui::UiRuntime* ui)
+    {
+        overlay.SetDrawList(ui ? &ui->DrawList() : nullptr);
+        overlay.SetFontAtlas(ui ? &ui->Fonts() : nullptr);
+        overlay.SetImageStore(ui ? &ui->Images() : nullptr);
+        overlay.PrepareCpuRaster();
+    }
 }
 
 EDITOR_INTERFACE std::uint32_t UiLoadDocumentJson(const char* utf8_json)
 {
     if (!utf8_json) return 0;
-    if (!g_ui)
-    {
-        g_ui = std::make_unique<primal::ui::UiRuntime>();
-        if (const char* envFont = std::getenv("PRIMAL_UI_FONT"); envFont && *envFont)
-        {
-            std::string fontErr;
-            g_ui->Fonts().LoadFromFile(envFont, fontErr);
-        }
-        else if (const char* noSys = std::getenv("PRIMAL_UI_NO_SYSTEM_FONT");
-                 !(noSys && std::strcmp(noSys, "1") == 0))
-        {
-            g_ui->Fonts().LoadSystemDefaultFont();
-        }
-    }
+    if (!g_ui) g_ui = CreateUiRuntime();
     std::string err;
     if (!g_ui->LoadDocumentJson(utf8_json, err))
     {
@@ -60,6 +77,76 @@ EDITOR_INTERFACE std::uint32_t UiLoadDocumentJson(const char* utf8_json)
         return 0;
     }
     return 1;
+}
+
+EDITOR_INTERFACE std::uint32_t UiPlayLoadDocumentJson(const char* utf8_json)
+{
+    if (!utf8_json || g_play_hud) return 0;
+    auto hud = CreateUiRuntime();
+    std::string error;
+    if (!hud->LoadDocumentJson(utf8_json, error))
+    {
+        PRIMAL_LOG_STREAM(Error, "UI") << "Cannot load viewport Play HUD: " << error << std::endl;
+        return 0;
+    }
+    g_play_hud = std::move(hud);
+    return 1;
+}
+
+EDITOR_INTERFACE void UiPlayUnloadDocument(void)
+{
+    if (!g_play_hud) return;
+    if (auto* pipe = GetPipeline())
+        if (auto* overlay = pipe->GetUiOverlayModule(); overlay && overlay->DrawList() == &g_play_hud->DrawList())
+            SetOverlay(*overlay, nullptr);
+    g_play_hud.reset();
+    g_play_presented_pass = 0;
+}
+
+EDITOR_INTERFACE void UiPlaySetBinding(const char* path, const char* utf8_value)
+{
+    if (g_play_hud && path && *path) g_play_hud->SetBindingLeaf(path, utf8_value ? utf8_value : "");
+}
+
+EDITOR_INTERFACE void UiPlayLayout(std::uint32_t width, std::uint32_t height, float content_scale)
+{
+    if (!g_play_hud) return;
+    g_play_w = width;
+    g_play_h = height;
+    g_play_hud->LayoutAndBuild({static_cast<float>(width), static_cast<float>(height), content_scale});
+}
+
+EDITOR_INTERFACE std::uint32_t UiPlayPushOverlay(void)
+{
+    auto* pipe = GetPipeline();
+    auto* overlay = pipe ? pipe->GetUiOverlayModule() : nullptr;
+    if (!g_play_hud || !overlay) return 0;
+    const auto pass = g_play_hud->DrawPassCount();
+    if (g_play_presented_pass != pass || overlay->DrawList() != &g_play_hud->DrawList())
+    {
+        overlay->SetViewport(g_play_w, g_play_h);
+        SetOverlay(*overlay, g_play_hud.get());
+        g_play_presented_pass = pass;
+    }
+    return overlay->HasContent() ? 1u : 0u;
+}
+
+EDITOR_INTERFACE std::uint32_t UiPlayProcessPointer(float x, float y, std::uint32_t phase,
+                                                    char* clicked, std::uint32_t capacity)
+{
+    if (!g_play_hud || !clicked || !capacity) return 0;
+    clicked[0] = '\0';
+    using primal::ui::UiPointerPhase;
+    const auto input = phase == 1 ? UiPointerPhase::Down : phase == 2 ? UiPointerPhase::Up : UiPointerPhase::Move;
+    const bool consumed = g_play_hud->ProcessPointer({.phase = input, .pos = {x, y}});
+    primal::ui::UiRuntimeEvent event;
+    if (g_play_hud->ConsumeEvent(event))
+    {
+        const auto size = std::min<std::size_t>(event.nodeId.size(), capacity - 1);
+        std::memcpy(clicked, event.nodeId.data(), size);
+        clicked[size] = '\0';
+    }
+    return consumed ? 1u : 0u;
 }
 
 EDITOR_INTERFACE std::uint32_t UiLoadDocumentFile(const char* path)
@@ -85,15 +172,10 @@ EDITOR_INTERFACE std::uint32_t UiLoadDocumentFile(const char* path)
 
 EDITOR_INTERFACE void UiUnloadDocument(void)
 {
+    if (!g_ui) return;
     if (auto* pipe = GetPipeline())
-    {
-        if (auto* overlay = pipe->GetUiOverlayModule())
-        {
-            overlay->SetDrawList(nullptr);
-            overlay->SetFontAtlas(nullptr);
-            overlay->SetImageStore(nullptr);
-        }
-    }
+        if (auto* overlay = pipe->GetUiOverlayModule(); overlay && overlay->DrawList() == &g_ui->DrawList())
+            SetOverlay(*overlay, nullptr);
     g_ui.reset();
 }
 
@@ -112,7 +194,7 @@ EDITOR_INTERFACE void UiLayout(std::uint32_t width_px, std::uint32_t height_px, 
     vp.heightPx = static_cast<float>(g_layout_h);
     vp.contentScale = content_scale > 0.f ? content_scale : 1.f;
     g_ui->LayoutAndBuild(vp);
-    if (auto* pipe = GetPipeline())
+    if (auto* pipe = GetPipeline(); pipe && !g_play_hud)
     {
         if (auto* overlay = pipe->GetUiOverlayModule())
             overlay->SetViewport(width_px, height_px);
@@ -152,15 +234,12 @@ EDITOR_INTERFACE std::uint32_t UiConsumeClicked(char* dst, std::uint32_t capacit
 
 EDITOR_INTERFACE std::uint32_t UiPushOverlay(void)
 {
-    if (!g_ui) return 0;
+    if (!g_ui || g_play_hud) return 0;
     auto* pipe = GetPipeline();
     if (!pipe) return 0;
     auto* overlay = pipe->GetUiOverlayModule();
     if (!overlay) return 0;
-    overlay->SetDrawList(&g_ui->DrawList());
-    overlay->SetFontAtlas(&g_ui->Fonts());
-    overlay->SetImageStore(&g_ui->Images());
-    overlay->PrepareCpuRaster();
+    SetOverlay(*overlay, g_ui.get());
     return overlay->HasContent() ? 1u : 0u;
 }
 

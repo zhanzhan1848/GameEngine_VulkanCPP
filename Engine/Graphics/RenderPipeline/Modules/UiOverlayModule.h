@@ -1,7 +1,7 @@
 #pragma once
 // runtime-ui S1：ACES ToneMapping / FinalBlit 之后的极薄 UI 叠绘模块。
 // CPU：UiDrawList → 软件栅格；GPU：上传 RGBA8 纹理并以 alpha 混合叠到 backbuffer。
-// Metal 首通；其它后端无 shader 时仍保留 CPU 栅格供 Headless/CI 取证。
+// Metal 使用内嵌着色器；Vulkan 和 D3D12 复用最终拷贝顶点着色器。
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
 #include "UI/UiDrawList.h"
@@ -29,7 +29,8 @@ namespace primal::graphics
     class UiOverlayModule
     {
     public:
-        bool Initialize(rhi::RHIDeviceBase* device, rhi::ShaderHandle fullscreen_vs);
+        bool Initialize(rhi::RHIDeviceBase* device, rhi::ShaderHandle fullscreen_vs,
+                        const std::vector<u8>& pixel_shader);
         void Shutdown();
         bool IsInitialized() const { return device_ != nullptr; }
         bool GpuReady() const { return pipeline_ != rhi::handles::INVALID_PIPELINE; }
@@ -59,8 +60,12 @@ namespace primal::graphics
         const ui::UiSoftwareImage& CpuImage() const { return cpu_image_; }
 
         void AddPass(rendergraph::RenderGraph& graph, const UiOverlayInputs& inputs);
+        void Render(rhi::RHICommandBuffer* cmd, rhi::ResourceHandle target, u32 frame_index,
+                    u32 width, u32 height, rhi::DataFormat format);
 
     private:
+        bool PrepareTarget(rhi::DataFormat format);
+        void Draw(rhi::RHICommandBuffer* cmd, u32 frame_index, u32 width, u32 height);
         bool EnsureGpuResources(u32 w, u32 h, rhi::DataFormat format);
         bool UploadCpuImage();
 

@@ -101,6 +101,8 @@ if(ENABLE_VULKAN AND NOT CMAKE_CROSSCOMPILING)
                 "${world_shader_dir}" --naga "${PRIMAL_NAGA}" --glslang "${PRIMAL_GLSLANG}"
         COMMAND "${CMAKE_COMMAND}" -E touch "${world_shader_dir}/built.stamp"
         DEPENDS "${CMAKE_SOURCE_DIR}/scripts/build_player_world_shaders.py"
+                "${CMAKE_SOURCE_DIR}/scripts/build_builtin_scene_shaders.py"
+                "${CMAKE_SOURCE_DIR}/Engine/Graphics/Dawn/shaders/ForwardScene/DeferredMultiLight.wgsl"
                 "${CMAKE_SOURCE_DIR}/Engine/Graphics/Dawn/shaders/IBL_EquirectangularToCube.wgsl"
                 "${CMAKE_SOURCE_DIR}/Engine/Graphics/Dawn/shaders/Nanite/GPUCullingPipeline.wgsl"
                 "${vk_shader_dir}/Nanite/GPUDrivenDraw.wgsl" "${vk_shader_dir}/Nanite/EditorTextureCopy.wgsl"

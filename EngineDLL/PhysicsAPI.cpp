@@ -108,8 +108,7 @@ simulation::body_desc to_body_desc(const PhysicsBodyDescPod* p)
 
 // --- 组件物化（Collider/RigidBody → 物理 body）--------------------------------
 // owner 绑定后由 simulation::step 自动回写 ECS transform。实体 id → body id 映射
-// 由本层持有；实体销毁时须先调 RemoveEntityCollider/RemoveEntityRigidBody 反注册
-//（M3 的场景同步器负责，M2 由调用方保证）。
+// 由本层持有，RemoveGameEntity 在释放实体槽位前先注销物理组件。
 // 键 = id::index(entity_id)（槽位索引，无代数位）——MaterializeAll（遍历索引）
 // 与 C# 查询（完整 id）两条路径必须一致
 std::unordered_map<id::id_type, u64> g_materialized_bodies;
@@ -193,6 +192,7 @@ EDITOR_INTERFACE void PhysicsShutdown(void)
     pfx::interop::physics_bindings::get().clear();   // 刚体化粒子的绑定连带处置
     simulation::shutdown();
     g_entity_characters.clear();
+    g_materialized_bodies.clear();
 }
 
 EDITOR_INTERFACE u32 PhysicsSetRunning(u32 running)
@@ -396,6 +396,18 @@ EDITOR_INTERFACE u32 PhysicsJointGetState(u64 joint_id, f32* out2)
 EDITOR_INTERFACE u32 PhysicsBodyRemove(u64 body_id)
 {
     return simulation::body_remove(body_id) ? 1u : 0u;
+}
+
+// World-space origin and unit direction. The result is XYZ position in metres, then XYZ normal.
+EDITOR_INTERFACE u32 PhysicsRaycast(const f32* origin, const f32* direction, f32 distance, f32* hit)
+{
+    if (!origin || !direction || !hit) return 0;
+    math::v3 point{}, normal{};
+    if (!simulation::raycast({ origin[0], origin[1], origin[2] },
+                             { direction[0], direction[1], direction[2] }, distance, point, normal)) return 0;
+    hit[0] = point.x;  hit[1] = point.y;  hit[2] = point.z;
+    hit[3] = normal.x; hit[4] = normal.y; hit[5] = normal.z;
+    return 1;
 }
 
 EDITOR_INTERFACE u32 PhysicsBodySetTransform(u64 body_id, const f32* position, const f32* euler)

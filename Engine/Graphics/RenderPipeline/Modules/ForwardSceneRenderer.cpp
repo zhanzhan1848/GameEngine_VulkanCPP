@@ -629,7 +629,7 @@ ForwardSceneRenderer::ForwardSceneRenderer() = default;
 ForwardSceneRenderer::~ForwardSceneRenderer() { Shutdown(); }
 
 bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u32 render_height,
-                                       DataFormat backbuffer_format) {
+                                       DataFormat backbuffer_format, bool world_lights) {
     if (initialized_) return true;
 
     // T4.6.5 complete: all 11 ForwardSceneRenderer shaders ported to SPIR-V
@@ -646,6 +646,8 @@ bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u
     render_width_ = render_width;
     render_height_ = render_height;
     blit_target_format_ = backbuffer_format;
+    forward_multilight_ = device_->GetPlatform() == RHIPlatform::D3D12 ||
+                          (world_lights && device_->GetPlatform() == RHIPlatform::Vulkan);
 
     CreateSamplers();
     CreateDescriptorLayouts();
@@ -733,8 +735,8 @@ bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u
     }
 
     initialized_ = true;
-    if (device_->GetPlatform() == RHIPlatform::D3D12 && !SetBuiltinPipeline(BuiltinScenePipeline::Forward)) {
-        PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Failed to initialize D3D12 editor viewport lighting\n";
+    if (forward_multilight_ && !SetBuiltinPipeline(BuiltinScenePipeline::Forward)) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Failed to initialize forward viewport lighting\n";
     }
     PRIMAL_LOG_STREAM(Info, "Render") << "[ForwardSceneRenderer] Initialized (" << render_width << "x" << render_height << ")" << std::endl;
     return true;
@@ -3286,7 +3288,7 @@ bool ForwardSceneRenderer::SetBuiltinPipeline(BuiltinScenePipeline preset) {
     const auto id = static_cast<unsigned>(preset);
     if (!initialized_ || id >= std::size(presets_)) return false;
     const bool forward = preset == BuiltinScenePipeline::Forward;
-    if (forward && device_->GetPlatform() != RHIPlatform::D3D12) {
+    if (forward && !forward_multilight_) {
         active_preset_ = preset;
         return true;
     }
@@ -3309,8 +3311,7 @@ bool ForwardSceneRenderer::SetBuiltinPipeline(BuiltinScenePipeline preset) {
         const char* source = device_->GetPlatform() == RHIPlatform::Vulkan ? "DeferredMultiLightArray" : "DeferredMultiLight";
         if (!prepare(multi_light_, source, "DeferredMultiLight", "ForwardScene/DeferredMultiLight",
                      multi_light_layout_, DataFormat::RGBA16_Float)) return false;
-        // D3D12 uses the editor multi-light shader for Forward as well. Its
-        // descriptor layout matches the editor GBuffer and light inputs.
+        // Forward keeps its own display pipeline after lighting the editor GBuffer.
         if (forward) {
             active_preset_ = preset;
             return true;
@@ -3348,7 +3349,20 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         if (render_scene_) render_scene_->ForEachStreamingMesh([&](const StreamingMeshRecord& sm) {
             if (!sm.tombstoned && sm.visible) hasStream = true;
         });
-        if (!hasStream && !HasOceanMesh() && !HasLiquidMesh()) return;
+        if (!hasStream && !HasOceanMesh() && !HasLiquidMesh()) {
+            // The HUD blends with this target even when no 3D draw writes a pixel.
+            RenderPassDesc pass{};
+            pass.colorAttachments.resize(1);
+            auto& color = pass.colorAttachments[0];
+            color.texture = backbuffer;
+            color.format = backbuffer_format;
+            color.loadOp = LoadAction::Clear;
+            color.storeOp = StoreAction::Store;
+            color.clearValue.color = {0.f, 0.f, 0.f, 1.f};
+            cmd->BeginRenderPass(pass);
+            cmd->EndRenderPass();
+            return;
+        }
     }
 
     u32 idx = frame_index % 3;
@@ -3428,8 +3442,7 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
     }
 
     const bool screenSpaceGI = active_preset_ == BuiltinScenePipeline::DynamicGI;
-    const bool multiLight = !screenSpaceGI && (active_preset_ != BuiltinScenePipeline::Forward ||
-                                              device_->GetPlatform() == RHIPlatform::D3D12);
+    const bool multiLight = !screenSpaceGI && (active_preset_ != BuiltinScenePipeline::Forward || forward_multilight_);
     if (multiLight && multi_light_.pipeline == handles::INVALID_PIPELINE) return;
 
     // Debug: first frame only

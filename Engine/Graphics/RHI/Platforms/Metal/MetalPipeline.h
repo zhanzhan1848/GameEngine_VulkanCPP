@@ -20,6 +20,7 @@ class MetalShader;
 class MetalPipeline {
 public:
     explicit MetalPipeline(MetalDevice& device);
+    MetalPipeline(MetalPipeline&& other) noexcept;
     ~MetalPipeline();
 
     // Initialize graphics pipeline
@@ -69,7 +70,7 @@ private:
     ComputePipelineDesc computeDesc_;
     
     // Cached thread group size for compute dispatch
-    MTL::Size threadGroupSize_;
+    MTL::Size threadGroupSize_{};
 
     MTL::RenderPipelineState* renderPipelineState_ = nullptr;
     MTL::ComputePipelineState* computePipelineState_ = nullptr;

@@ -179,6 +179,20 @@ fn wlEnvironmentAnyHit(origin: vec3<f32>, direction: vec3<f32>, nearT: f32, farT
         }
         if (node.links.w != 1u || node.links.z >= instN) { return -1; }
         let inst = geometryInstances[node.links.z];
+        // The high bit marks a point-light index, not a planar mesh owner.
+        if (skipOwner != 0xffffffffu && (skipOwner & 0x80000000u) != 0u) {
+            let point = worldLights.records[skipOwner & 0x7fffffffu];
+            if (point.coneBias.w == f32(inst.identity.y + 1u)) { continue; }
+            if (all(point.positionRange.xyz >= node.lo.xyz) && all(point.positionRange.xyz <= node.hi.xyz)) {
+                var sibling = false;
+                for (var j = 0u; j < wlAnalyticCount(); j++) {
+                    let other = worldLights.records[j];
+                    if (other.identity.y == 1u && other.coneBias.w == f32(inst.identity.y + 1u) &&
+                        all(other.positionRange.xyz == point.positionRange.xyz)) { sibling = true; break; }
+                }
+                if (sibling) { continue; }
+            }
+        }
         if (!wlFinite4(inst.inverse0) || !wlFinite4(inst.inverse1) || !wlFinite4(inst.inverse2)) { return -1; }
         let invDet = dot(inst.inverse0.xyz, cross(inst.inverse1.xyz, inst.inverse2.xyz));
         if (!wlFinite1(invDet) || invDet == 0.0) { return -1; }
@@ -514,8 +528,9 @@ fn wlSampleLightBVH(index: u32, sampleIndex: u32, world: vec3<f32>, normal: vec3
     if (light.identity.z != 0u) {
         let ready = worldLights.header.z == 1u;
         var skipOwner = 0xffffffffu;
-        if (ltype == 3u && light.coneBias.w > 0.0) {
+        if (light.coneBias.w > 0.0) {
             skipOwner = u32(light.coneBias.w) - 1u;
+            if (ltype == 1u) { skipOwner = index | 0x80000000u; }
         }
         var vis: i32;
         if (ltype == 0u) {

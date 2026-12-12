@@ -319,7 +319,7 @@ bool wlLightOwnsEmitter(uint owner) {
     uint n = wlAnalyticCount();
     for (uint i = 0u; i < n; ++i) {
         WorldLightRecord l = wlLoadLight(i);
-        if (l.identity.y == 3u && l.coneBias.z != 0.0f && l.coneBias.w == float(owner + 1u)) return true;
+        if (l.coneBias.z != 0.0f && l.coneBias.w == float(owner + 1u)) return true;
     }
     return false;
 }
@@ -374,6 +374,25 @@ int wlEnvironmentAnyHit(float3 origin, float3 direction, float nearT, float farT
         }
         if (node.links.w != 1u || node.links.z >= instN) return -1;
         WLInstance inst = wlLoadInstance(node.links.z);
+        // A point endpoint stores the light index. Repeated casts can share
+        // one centre. Only tagged shells at that exact centre may be skipped.
+        if (g_wlEmitterEndpoint.y == 0xfffffffeu) {
+            uint owner = inst.identity.y;
+#ifdef WORLD_SURFACE_TABLE_REG
+            owner = wlDisplayMeshOwner(owner);
+#endif
+            WorldLightRecord emitter = wlLoadLight(g_wlEmitterEndpoint.x);
+            if (emitter.coneBias.w == float(owner + 1u)) continue;
+            if (all(emitter.positionRange.xyz >= node.lo.xyz) && all(emitter.positionRange.xyz <= node.hi.xyz)) {
+                bool sibling = false;
+                for (uint j = 0u; j < wlAnalyticCount(); ++j) {
+                    WorldLightRecord other = wlLoadLight(j);
+                    if (other.identity.y == 1u && other.coneBias.w == float(owner + 1u) &&
+                        all(other.positionRange.xyz == emitter.positionRange.xyz)) { sibling = true; break; }
+                }
+                if (sibling) continue;
+            }
+        }
         if (!wlInstanceValid(inst)) return -1;
         float inverseDet = dot(inst.inverse0.xyz, cross(inst.inverse1.xyz, inst.inverse2.xyz));
         if (!wlFinite1(inverseDet) || inverseDet == 0.0f) return -1;
@@ -923,8 +942,8 @@ bool wlSampleLight(uint index, uint sampleIndex, float3 world, float3 normal,
         }
 #endif
         if (visible < 0) {
-            if (type == 3u && light.coneBias.w > 0.0f) {
-                g_wlEmitterEndpoint = uint2(uint(light.coneBias.w) - 1u, WL_GEOMETRY_INVALID);
+            if (light.coneBias.w > 0.0f) {
+                g_wlEmitterEndpoint = type == 1u ? uint2(index, 0xfffffffeu) : uint2(uint(light.coneBias.w) - 1u, WL_GEOMETRY_INVALID);
             }
             visible = (type == 0u)
                 ? wlAnalyticDirectionalVisibility(world, normal, L, light.coneBias.y, ready)

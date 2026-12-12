@@ -1122,7 +1122,7 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
 // GetEngineDeviceHandle. Triggers InitializeSubsystems via SetLumenConfig(Low)
 // so forward_renderer_ exists for PipelineRegisterMeshEntity. Returns 1 on
 // success (including the "already created" case), 0 on failure.
-static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi) {
+static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi, bool editor_world_lights = false) {
     if (g_owned_pipeline) return !world_gi || g_owned_pipeline->WorldGIReady();
     if (device_handle == 0) return 0;
     auto* device = reinterpret_cast<rhi::RHIDeviceBase*>(device_handle);
@@ -1131,7 +1131,7 @@ static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi) {
     if (world_gi && device->GetPlatform() != rhi::RHIPlatform::Vulkan &&
         device->GetPlatform() != rhi::RHIPlatform::Metal &&
         device->GetPlatform() != rhi::RHIPlatform::D3D12) return 0;
-    auto* pipeline = new StandardRenderPipeline(world_gi);
+    auto* pipeline = new StandardRenderPipeline(world_gi, editor_world_lights);
     if (!pipeline->Initialize(device)) {
         PRIMAL_LOG_STREAM(Error, "Engine") << "[CreateStandardRenderPipeline] Initialize failed" << std::endl;
         delete pipeline;
@@ -1164,6 +1164,10 @@ static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi) {
 
 EDITOR_INTERFACE u32 CreateStandardRenderPipeline(u64 device_handle) {
     return CreateOwnedPipeline(device_handle, false);
+}
+
+EDITOR_INTERFACE u32 CreateEditorRenderPipeline(u64 device_handle) {
+    return CreateOwnedPipeline(device_handle, false, true);
 }
 
 EDITOR_INTERFACE u32 CreateVulkanWorldGIPipeline(u64 device_handle) {

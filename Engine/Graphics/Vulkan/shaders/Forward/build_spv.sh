@@ -28,6 +28,7 @@ declare -a SHADERS=(
     "DepthOnly            vert"
     "Skybox               vert frag"
     "Blit                 vert frag"   # Final LDR copy; ToneMappingPass owns HDR -> LDR conversion
+    "UiOverlay            frag"        # HUD preserves source alpha; reuses Blit.vert
     "GBuffer              vert frag"
     "GBufferAlphaClip     vert frag"
     "GBufferUnlit         vert frag"
@@ -96,6 +97,9 @@ for entry in "${SHADERS[@]}"; do
         fi
     done
 done
+
+"${PRIMAL_SHADER_PYTHON:-python3}" "$SCRIPT_DIR/../../../../../scripts/build_builtin_scene_shaders.py" \
+    --vulkan-multilight "$SCRIPT_DIR/DeferredMultiLightArray.frag.spv"
 
 echo
 echo "Done. Generated .spv files:"

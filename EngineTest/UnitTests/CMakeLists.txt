@@ -5049,6 +5049,7 @@ target_include_directories(UnitTestUiTheme PRIVATE
     ${CMAKE_SOURCE_DIR}/Engine
     ${CMAKE_SOURCE_DIR}/third_party/stb)
 add_test(NAME UnitTestUiTheme COMMAND UnitTestUiTheme)
+set_tests_properties(UnitTestUiTheme PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_target_properties(UnitTestUiTheme PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
 

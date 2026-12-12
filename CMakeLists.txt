@@ -810,7 +810,7 @@ if(NOT EMSCRIPTEN)
 endif()
 
 # ============================================================================
-# Vulkan and D3D12 compile the same skinning source.
+# Vulkan runtime shaders needed by the editor, including the shared skinning source.
 if(ENABLE_VULKAN AND TARGET Engine)
     find_program(PRIMAL_SKINNING_GLSLANG NAMES glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)
     set(skinning_source "${CMAKE_SOURCE_DIR}/Engine/Graphics/RHI/Platforms/D3D12/Shaders/Animation/Skinning.comp.hlsl")
@@ -822,7 +822,16 @@ if(ENABLE_VULKAN AND TARGET Engine)
         DEPENDS "${skinning_source}"
         VERBATIM)
     add_custom_target(VulkanSkinningShader DEPENDS "${skinning_shader_dir}/Skinning.comp.spv")
-    add_dependencies(Engine VulkanSkinningShader)
+    set(overlay_shader "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Forward/UiOverlay.frag")
+    add_custom_command(OUTPUT "${overlay_shader}.spv"
+        COMMAND "${PRIMAL_SKINNING_GLSLANG}" -V100 -S frag "${overlay_shader}" -o "${overlay_shader}.spv"
+        DEPENDS "${overlay_shader}"
+        VERBATIM)
+    add_custom_target(VulkanUiOverlayShader DEPENDS "${overlay_shader}.spv")
+    add_dependencies(Engine VulkanSkinningShader VulkanUiOverlayShader)
+    if(TARGET PrimalPlayerWorldShaders)
+        add_dependencies(PrimalPlayerWorldShaders VulkanSkinningShader VulkanUiOverlayShader)
+    endif()
 endif()
 
 # Native HLSL -> DXIL. Keep the output layout consumed by ShaderRegistry.

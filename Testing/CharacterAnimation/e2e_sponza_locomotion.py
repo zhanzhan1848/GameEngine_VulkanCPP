@@ -60,6 +60,8 @@ def main():
         "PhysicsIsRunning": (U,), "PhysicsBodyCreateMesh": (H, c.POINTER(Body), c.POINTER(F), U, c.POINTER(U), U),
         "PhysicsBodyCreate": (H, c.POINTER(Body)), "PhysicsBodyRemove": (U, H),
         "CreateEntity": (U, F, F, F), "RemoveGameEntity": (None, U),
+        "AddEntityCollider": (U, U, U, c.POINTER(F), c.POINTER(F), U, U), "PhysicsEntityBody": (H, U),
+        "PhysicsRaycast": (U, c.POINTER(F), c.POINTER(F), F, c.POINTER(F)),
         "PhysicsCharacterSpawnEntity": (U, U, c.POINTER(F)), "PhysicsCharacterRemoveEntity": (None, U),
         "PhysicsCharacterGetEntityState": (U, U, c.POINTER(F)),
         "PhysicsCharacterStepEntity": (U, U, F, F, F, U),
@@ -94,6 +96,14 @@ def main():
         return frames_out
 
     try:
+        # An unloaded scene's exit box must no longer intercept the next scene's cast.
+        boundary = engine.CreateEntity(2.8, 1, 5.72)
+        assert engine.AddEntityCollider(boundary, 0, (F * 3)(1, 1, .1), (F * 3)(), 0, 0)
+        ray = ((F * 3)(2.8, .92, 4.93), (F * 3)(0, 0, 1), 24, (F * 6)())
+        assert engine.PhysicsEntityBody(boundary) and engine.PhysicsRaycast(*ray)
+        assert abs(ray[3][2] - 5.62) < .001
+        engine.RemoveGameEntity(boundary)
+        assert not engine.PhysicsEntityBody(boundary) and not engine.PhysicsRaycast(*ray)
         spawn(0, 0, 2)
         bodies.append(engine.PhysicsBodyCreateMesh(c.byref(Body(mode=0, friction=0.2)),
             (F * len(vertices)).from_buffer(vertices), len(vertices) // 3,

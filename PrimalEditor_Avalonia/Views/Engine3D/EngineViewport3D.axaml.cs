@@ -1,6 +1,9 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -215,7 +218,7 @@ public partial class EngineViewport3D : UserControl
             NativeEngineBridge.SetPipelineViewportSize(width, height);
 
             UInt64 deviceHandle = NativeEngineBridge.GetEngineDeviceHandle();
-            if (deviceHandle != 0 && NativeEngineBridge.CreateStandardRenderPipeline(deviceHandle))
+            if (deviceHandle != 0 && NativeEngineBridge.CreateEditorRenderPipeline(deviceHandle) != 0)
             {
                 // CreateStandardRenderPipeline initializes the forward
                 // renderer.  Set editor mode only after that succeeds;
@@ -470,6 +473,7 @@ public partial class EngineViewport3D : UserControl
 
     private void AdvanceSimulationStep(WorldEditorViewModel world, float stepSeconds)
     {
+        world.SceneSynchronizer.StepPlayLights(stepSeconds);
         NativeEngineBridge.PipelineTick(stepSeconds);
         var forward = (_playKeys.Contains(Key.W) ? 1 : 0) - (_playKeys.Contains(Key.S) ? 1 : 0);
         var side = (_playKeys.Contains(Key.D) ? 1 : 0) - (_playKeys.Contains(Key.A) ? 1 : 0);
@@ -530,6 +534,7 @@ public partial class EngineViewport3D : UserControl
             {
                 NativeEngineBridge.ClearDebugLines();
                 UpdatePlayCamera();
+                UpdatePlayHud(world!.SceneSynchronizer);
             }
             else
             {
@@ -1151,6 +1156,13 @@ public partial class EngineViewport3D : UserControl
         {
             if (point.Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonPressed && _playPointer == null)
             {
+                if (ProcessPlayHudPointer(point.Position, 1))
+                {
+                    _playHudPointer = e.Pointer;
+                    e.Pointer.Capture(_inputCapture is not null ? _inputCapture : this);
+                    e.Handled = true;
+                    return;
+                }
                 Focus();
                 _playPointer = e.Pointer;
                 _lastPointer = point.Position;
@@ -1303,6 +1315,11 @@ public partial class EngineViewport3D : UserControl
             e.Handled = true;
             return;
         }
+        if (_playHud && ProcessPlayHudPointer(e.GetCurrentPoint(this).Position, 0))
+        {
+            e.Handled = true;
+            return;
+        }
         if (this.FindControl<IkGoalOverlay>("IkGoal") is IkGoalOverlay ikGoal && ikGoal.IsDragging)
         {
             ikGoal.DragDelta(e.GetCurrentPoint(this).Position);
@@ -1446,6 +1463,14 @@ public partial class EngineViewport3D : UserControl
     private void OnPointerReleased(object? sender, Avalonia.Input.PointerReleasedEventArgs e)
     {
         if (_playPointer == e.Pointer) { e.Handled = true; return; }
+        if (_playHudPointer == e.Pointer)
+        {
+            _playHudPointer = null;
+            ProcessPlayHudPointer(e.GetCurrentPoint(this).Position, 2);
+            e.Pointer.Capture(null);
+            e.Handled = true;
+            return;
+        }
         if (this.FindControl<IkGoalOverlay>("IkGoal") is IkGoalOverlay ikGoal && ikGoal.IsDragging)
         {
             ikGoal.OnGoalDelta -= OnIkGoalDragDelta;
@@ -1583,8 +1608,12 @@ public partial class EngineViewport3D : UserControl
         {
             if (e.Key == Key.Escape)
                 ReleasePlayInput();
-            else if (_playPointer != null && e.Key is Key.W or Key.A or Key.S or Key.D or Key.Space)
-                _playJumpPressed |= _playKeys.Add(e.Key) && e.Key == Key.Space;
+            else if (_playPointer != null && e.Key is (Key.W or Key.A or Key.S or Key.D or Key.Space or Key.Q) &&
+                     _playKeys.Add(e.Key))
+            {
+                if (e.Key == Key.Space) _playJumpPressed = true;
+                if (e.Key == Key.Q) _playWorld!.SceneSynchronizer.QueuePlayLight();
+            }
             e.Handled = true;
             return;
         }
@@ -1715,11 +1744,17 @@ public partial class EngineViewport3D : UserControl
     private int _playStep;
     private float? _playStepSeconds;
     private IPointer? _playPointer;
+    private IPointer? _playHudPointer;
     internal bool IsPlayInputCaptured => _playPointer != null;
+    internal bool IsPlayHudActive => _playHud;
     private Window? _playWindow;
     private readonly Cursor _hiddenPlayCursor = new(StandardCursorType.None);
     private readonly System.Collections.Generic.HashSet<Key> _playKeys = new();
     private bool _playJumpPressed;
+    private bool _playHud;
+    private int _playHudMana = -1;
+    private string? _playHudMessage;
+    private readonly byte[] _playHudClicked = new byte[32];
 
     public static readonly StyledProperty<string?> PlayHintProperty =
         AvaloniaProperty.Register<EngineViewport3D, string?>(nameof(PlayHint));
@@ -1727,11 +1762,57 @@ public partial class EngineViewport3D : UserControl
 
     private void ShowPlayHint(string? text) => SetValue(PlayHintProperty, text);
 
+    private bool ProcessPlayHudPointer(Point point, uint phase)
+    {
+        if (!_playHud) return false;
+        var consumed = UiRuntimeNative.PlayProcessPointer((float)(point.X * _renderTargetWidth / Bounds.Width),
+            (float)(point.Y * _renderTargetHeight / Bounds.Height), phase, _playHudClicked, (uint)_playHudClicked.Length);
+        if (_playHudClicked[0] != 0 && Encoding.UTF8.GetString(_playHudClicked, 0, Array.IndexOf(_playHudClicked, (byte)0)) == "castLight")
+            _playWorld!.SceneSynchronizer.QueuePlayLight();
+        return consumed != 0;
+    }
+
+    private void UpdatePlayHud(SceneRuntimeSynchronizer session)
+    {
+        if (!_playHud) return;
+        int playerMana = session.PlayMana;
+        if (_playHudMana != playerMana)
+        {
+            _playHudMana = playerMana;
+            var mana = _playHudMana.ToString(CultureInfo.InvariantCulture);
+            UiRuntimeNative.PlaySetBinding("player.mana", mana);
+            UiRuntimeNative.PlaySetBinding("player.manaText", $"蓝量 {mana}");
+        }
+        if (_playHudMessage != session.PlayLightMessage)
+        {
+            _playHudMessage = session.PlayLightMessage;
+            UiRuntimeNative.PlaySetBinding("player.lightMessage", _playHudMessage ?? "");
+        }
+        UiRuntimeNative.PlayLayout((uint)_renderTargetWidth, (uint)_renderTargetHeight,
+            (float)(TopLevel.GetTopLevel(this)?.RenderScaling ?? 1));
+        UiRuntimeNative.PlayPushOverlay();
+    }
+
+    private void ClosePlayHud()
+    {
+        if (!_playHud) return;
+        UiRuntimeNative.PlayUnloadDocument();
+        _playHud = false;
+        _playHudMana = -1;
+        _playHudMessage = null;
+    }
+
     private void ReleasePlayInput()
     {
         var pointer = _playPointer;
         _playPointer = null;
         pointer?.Capture(null);
+        if (_playHudPointer is { } hudPointer)
+        {
+            _playHudPointer = null;
+            ProcessPlayHudPointer(new Point(-1, -1), 2);
+            hudPointer.Capture(null);
+        }
         _playKeys.Clear();
         _playJumpPressed = false;
         _activeButton = MouseButton.None;
@@ -1796,6 +1877,14 @@ public partial class EngineViewport3D : UserControl
             var aspect = (float)_renderTargetWidth / _renderTargetHeight;
             synchronizer.BeginPlay(scene, vm.Project.Path, aspect);
             _playWorld = vm;
+            if (synchronizer.PlayHasCharacter)
+            {
+                var hudPath = SceneRuntimeSynchronizer.PlayAssetPath(vm.Project.Path, "DefaultPlay.pui.json");
+                if (UiRuntimeNative.PlayLoadDocument(File.ReadAllText(hudPath)) == 0)
+                    throw new InvalidOperationException("无法加载试玩 HUD");
+                _playHud = true;
+                UpdatePlayHud(synchronizer);
+            }
             var forward = NativeEngineBridge.GetEntityOrientation(synchronizer.PlayPlayer);
             _playYaw = MathF.Atan2(forward.x, forward.z);
             _playPitch = 0.16f;
@@ -1831,6 +1920,7 @@ public partial class EngineViewport3D : UserControl
         }
         catch (Exception ex)
         {
+            ClosePlayHud();
             synchronizer.EndPlay();
             _playWorld = null;
             NativeEngineBridge.PipelineSetEditorMode(_previousEditorMode);
@@ -1912,6 +2002,7 @@ public partial class EngineViewport3D : UserControl
         ShowPlayHint(null);
         if (_playWindow != null) _playWindow.Deactivated -= OnPlayWindowDeactivated;
         _playWindow = null;
+        ClosePlayHud();
         _playWorld?.SceneSynchronizer.EndPlay();
         _playWorld = null;
         _playSequence = null;

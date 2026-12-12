@@ -18,6 +18,7 @@ class MetalDevice;
 class MetalShader {
 public:
     MetalShader(MetalDevice& device, const void* data, size_t size, ShaderStage stage, const char* entryPoint);
+    MetalShader(MetalShader&& other) noexcept;
     ~MetalShader();
 
     bool Initialize();

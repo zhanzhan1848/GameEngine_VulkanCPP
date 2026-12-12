@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 2,
+  "name": "Default Play HUD",
+  "root": {
+    "id": "root",
+    "type": "Panel",
+    "properties": { "background": "#00000000" },
+    "children": [
+      {
+        "id": "manaLabel",
+        "type": "Text",
+        "properties": {
+          "layoutMode": "anchor", "anchor": "left|top", "offset": "12,6",
+          "width": "126", "height": "26", "fontSize": "15", "color": "#EFF9FFFF", "text": "蓝量 100"
+        },
+        "bindings": [{ "path": "player.manaText", "property": "text" }]
+      },
+      {
+        "id": "manaBar",
+        "type": "ProgressBar",
+        "properties": {
+          "layoutMode": "anchor", "anchor": "left|top", "offset": "12,33",
+          "width": "90", "height": "7", "min": "0", "max": "100", "value": "100",
+          "background": "#122334E6", "fill": "#4BB9F4FF"
+        },
+        "bindings": [{ "path": "player.mana", "property": "value" }]
+      },
+      {
+        "id": "castLight",
+        "type": "Button",
+        "properties": {
+          "layoutMode": "anchor", "anchor": "right|top", "offset": "-12,8",
+          "width": "82", "height": "32", "text": "投放 [Q]", "fontSize": "14",
+          "background": "#18364CED", "color": "#EFF9FFFF"
+        }
+      },
+      {
+        "id": "aimHorizontal",
+        "type": "Panel",
+        "properties": {
+          "layoutMode": "anchor", "anchor": "hcenter|vcenter", "width": "13", "height": "2",
+          "background": "#EFF9FFDD"
+        }
+      },
+      {
+        "id": "aimVertical",
+        "type": "Panel",
+        "properties": {
+          "layoutMode": "anchor", "anchor": "hcenter|vcenter", "width": "2", "height": "13",
+          "background": "#EFF9FFDD"
+        }
+      },
+      {
+        "id": "lightMessage",
+        "type": "Text",
+        "properties": {
+          "layoutMode": "anchor", "anchor": "left|right|bottom", "offset": "12,-10",
+          "height": "24", "fontSize": "15", "color": "#FFE098FF", "text": ""
+        },
+        "bindings": [{ "path": "player.lightMessage", "property": "text" }]
+      }
+    ]
+  }
+}

@@ -1191,7 +1191,9 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
                 current.light_nits = nits != 0;
                 photometric = 1;
             } else if (valid && row >> version) {
-                valid = version == "v2_rad_half" && bool(row >> cast_shadow >> photometric)
+                current.light_uses_entity_mesh = version == "v5_point_mesh" &&
+                    current.light_type == static_cast<std::uint32_t>(LightKind::Point);
+                valid = (version == "v2_rad_half" || current.light_uses_entity_mesh) && bool(row >> cast_shadow >> photometric)
                     && (photometric == 0 || photometric == 1);
             }
             std::string extra;

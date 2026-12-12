@@ -15,6 +15,16 @@ def compile_spirv(source, entry, target):
     run(["spirv-val", "--target-env", "vulkan1.1", target], check=True)
 
 
+def build_vulkan_multilight(target, naga="naga"):
+    # The Vulkan shadow target holds the cascades in a D32 array.
+    shader = (WGSL / "DeferredMultiLight.wgsl").read_text(encoding="utf-8")
+    with TemporaryDirectory() as directory:
+        variant = Path(directory) / "DeferredMultiLightArray.wgsl"
+        variant.write_text(shader.replace("shadowMap: texture_depth_2d;", "shadowMap: texture_depth_2d_array;")
+                           .replace("textureLoad(shadowMap, tap, 0)", "textureLoad(shadowMap, tap, 0, 0)"), encoding="utf-8")
+        run([naga, "--compact", "--entry-point", "DeferredMultiLight", variant, target], check=True)
+
+
 def generate(folder, check):
     for entry, module in ENTRIES.items():
         source = WGSL / (module + ".wgsl")
@@ -29,13 +39,9 @@ def generate(folder, check):
         artifacts = [(msl, "Metal/shaders/Forward"), (spirv, "Vulkan/shaders/Forward"),
                      (hlsl, "RHI/Platforms/D3D12/Shaders/Forward")]
         if entry == "DeferredMultiLight":
-            # Vulkan stores both cascades as layers of a D32 2D array.
-            variant = folder / "array.wgsl"
-            variant.write_text(source.read_text().replace("shadowMap: texture_depth_2d;",
-                                "shadowMap: texture_depth_2d_array;").replace(
-                                "textureLoad(shadowMap, tap, 0)", "textureLoad(shadowMap, tap, 0, 0)"))
             array_spirv = folder / "DeferredMultiLightArray.frag.spv"
-            compile_spirv(variant, entry, array_spirv)
+            build_vulkan_multilight(array_spirv)
+            run(["spirv-val", "--target-env", "vulkan1.1", array_spirv], check=True)
             artifacts.append((array_spirv, "Vulkan/shaders/Forward"))
         for artifact, directory in artifacts:
             target = ROOT / directory / artifact.name
@@ -50,6 +56,10 @@ def generate(folder, check):
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--vulkan-multilight", type=Path, metavar="SPV")
     args = parser.parse_args()
-    with TemporaryDirectory() as directory:
-        generate(Path(directory), args.check)
+    if args.vulkan_multilight:
+        build_vulkan_multilight(args.vulkan_multilight)
+    else:
+        with TemporaryDirectory() as directory:
+            generate(Path(directory), args.check)

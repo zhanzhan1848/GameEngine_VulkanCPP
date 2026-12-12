@@ -142,9 +142,15 @@ EDITOR_INTERFACE id::id_type CreateGameEntity(game_entity_descriptor* e)
 	return game_entity::create(info).get_id();
 }
 
+EDITOR_INTERFACE u32 RemoveEntityRigidBody(id::id_type entity_id);
+EDITOR_INTERFACE u32 RemoveEntityCollider(id::id_type entity_id);
+
 EDITOR_INTERFACE void RemoveGameEntity(id::id_type id)
 {
 	assert(id::is_valid(id));
+	// Release the Jolt body while the entity still owns its component slots.
+	RemoveEntityRigidBody(id);
+	RemoveEntityCollider(id);
 	game_entity::remove(game_entity::entity_id{ id });
 }
 
@@ -368,7 +374,7 @@ EDITOR_INTERFACE u32 CreateEntity(f32 pos_x, f32 pos_y, f32 pos_z)
 EDITOR_INTERFACE void DestroyEntity(u32 entity_id)
 {
 	if (entity_id == id::invalid_id) return;
-	game_entity::remove(game_entity::entity_id{ entity_id });
+	RemoveGameEntity(entity_id);
 }
 
 // gameplay S1：实体当前位置只读（宿主/测试断言用——如 PrimalPlayer 的行为

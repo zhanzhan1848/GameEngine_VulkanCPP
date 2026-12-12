@@ -972,7 +972,8 @@ static void ApplyGIaxes(const lumen::GIFiveAxisConfig& axes,
 // Lifecycle
 // ============================================================================
 
-StandardRenderPipeline::StandardRenderPipeline(bool vulkan_world_gi) : product_world_gi_(vulkan_world_gi) {}
+StandardRenderPipeline::StandardRenderPipeline(bool product_world_gi, bool editor_world_lights)
+    : product_world_gi_(product_world_gi), editor_world_lights_(editor_world_lights) {}
 
 StandardRenderPipeline::~StandardRenderPipeline() {
     Shutdown();
@@ -2153,7 +2154,7 @@ void StandardRenderPipeline::InitializeSubsystems() {
     // 编辑器路径（无 SetShaderHandles 引导）先自加载 RG 必需着色器，
     // 否则 blit/deferred/gi_gather/fusion 系模块全部 INVALID、RG 输出链空转。
     const auto wlPlatform = device_->GetPlatform();
-    world_lights_enabled_ = (product_world_gi_ &&
+    world_lights_enabled_ = ((product_world_gi_ || editor_world_lights_) &&
                              (wlPlatform == RHIPlatform::Vulkan || wlPlatform == RHIPlatform::Metal ||
                               wlPlatform == RHIPlatform::D3D12)) ||
                             WantsWorldLights(wlPlatform);
@@ -2448,7 +2449,11 @@ void StandardRenderPipeline::InitializeSubsystems() {
 
     // runtime-ui S1：FinalBlit 之后的 UI 叠绘（CPU 栅格 + Metal GPU alpha blit）。
     ui_overlay_module_ = std::make_unique<UiOverlayModule>();
-    if (!ui_overlay_module_->Initialize(device_, blit_vs_)) {
+    const auto uiPlatform = device_->GetPlatform();
+    std::vector<u8> uiPixelShader;
+    if (uiPlatform == rhi::RHIPlatform::Vulkan || uiPlatform == rhi::RHIPlatform::D3D12)
+        uiPixelShader = SelfLoadShaderSource("Forward/UiOverlay", uiPlatform, ShaderStage::Pixel, nullptr);
+    if (!ui_overlay_module_->Initialize(device_, blit_vs_, uiPixelShader)) {
         PRIMAL_LOG_STREAM(Error, "Render")
             << "[StandardPipeline] UiOverlay module init failed — UI overlay disabled" << std::endl;
         ui_overlay_module_.reset();
@@ -2622,7 +2627,7 @@ void StandardRenderPipeline::InitializeSubsystems() {
     // 部署 Engine/Graphics/Metal/shaders 树，ResolveShaderPath 按 exe 目录
     // 命中）；桌面不变。
     forward_renderer_ = std::make_unique<ForwardSceneRenderer>();
-    forward_renderer_->Initialize(device_, render_width_, render_height_);
+    forward_renderer_->Initialize(device_, render_width_, render_height_, DataFormat::BGRA8_UNorm, world_lights_enabled_);
 }
 
 void StandardRenderPipeline::ShutdownSubsystems() {
@@ -7863,12 +7868,15 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         }
         forward_renderer_->Render(cmd, view_matrix_, proj_matrix_, camera_position_,
                                   target, cbIdx % 3, targetDesc.format, {target_width_, target_height_});
+        if (ui_overlay_module_ && ui_overlay_module_->HasContent())
+            ui_overlay_module_->Render(cmd, target, cbIdx, target_width_, target_height_, targetDesc.format);
 
         // PCG SDF: dispatch voxelization via data_provider_ when set (Strategy
         // pattern). This mirrors the path in Render() at line ~1644 but for
         // the RenderWithCommandBuffer entrypoint used by TestPCGScatter.
         auto& gsdf = nanite::GlobalSDF::Get();
-        if (pcg_sdf_readback_initialized_ && gsdf.IsInitialized() && gsdf.IsVoxelizationReady()) {
+        if (auto* provider = gsdf.GetDataProvider();
+            pcg_sdf_readback_initialized_ && gsdf.IsInitialized() && provider && provider->IsReady()) {
             gsdf.DispatchVoxelization(cmd, 0, cbIdx);
         }
 
@@ -9867,6 +9875,8 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
 
         forward_renderer_->Render(cmd, view_matrix_, proj_matrix_, camera_position_,
                                   target, cbIdx % 3, targetDesc.format, {target_width_, target_height_});
+        if (ui_overlay_module_ && ui_overlay_module_->HasContent())
+            ui_overlay_module_->Render(cmd, target, cbIdx, target_width_, target_height_, targetDesc.format);
 
         // PCG SDF: dispatch voxelization + issue readback after scene render
         auto& gsdf = nanite::GlobalSDF::Get();
@@ -9880,7 +9890,10 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
                       << std::endl;
             ++s_guard_checks;
         }
-        if (pcg_sdf_readback_initialized_ && gsdf.IsInitialized() && gsdf.IsVoxelizationReady()) {
+        // Forward has no Nanite upload. A previous deferred frame's bindings
+        // can already have been released when Stop removes the Play meshes.
+        if (auto* provider = gsdf.GetDataProvider();
+            pcg_sdf_readback_initialized_ && gsdf.IsInitialized() && provider && provider->IsReady()) {
             gsdf.DispatchVoxelization(cmd, 0, cbIdx);
             pcg_sdf_readback_.IssueReadback(cmd, gsdf.GetCascade(0).sdf_texture);
         }

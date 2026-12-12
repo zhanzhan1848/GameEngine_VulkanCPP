@@ -1,0 +1,200 @@
+name: Sponza viewport phase 3
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/sponza-viewport-p3.yml'
+      - 'CMakeLists.txt'
+      - 'Engine/UI/**'
+      - 'Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
+      - 'Engine/Graphics/RenderPipeline/Modules/ForwardSceneRenderer.*'
+      - 'Engine/Graphics/RenderPipeline/Modules/WorldShadowAtlas.cpp'
+      - 'Engine/Graphics/Scene/LightSyncSystem.cpp'
+      - 'Engine/Graphics/Scene/WorldLightSnapshot.h'
+      - 'Engine/Graphics/**/WorldLightsCommon.*'
+      - 'Engine/Graphics/Vulkan/shaders/Lumen/WorldLights.glsl'
+      - 'Engine/Graphics/Vulkan/shaders/Lumen/OpaqueSegment.glsl'
+      - 'Engine/Graphics/RenderPipeline/StandardRenderPipeline.*'
+      - 'Engine/Graphics/**/UiOverlay.frag*'
+      - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/shaders.json'
+      - 'Engine/Graphics/RHI/Platforms/Metal/MetalShader.*'
+      - 'Engine/Graphics/RHI/Platforms/Metal/MetalPipeline.*'
+      - 'Engine/Graphics/Dawn/shaders/ForwardScene/DeferredMultiLight.wgsl'
+      - 'Engine/Graphics/Vulkan/shaders/Forward/build_spv.sh'
+      - 'scripts/build_builtin_scene_shaders.py'
+      - 'scripts/build_player_world_shaders.py'
+      - 'Tools/PrimalPlayer/CMakeLists.txt'
+      - 'Tools/PrimalPlayer/main.cpp'
+      - 'EngineDLL/UiAPI.*'
+      - 'EngineDLL/PhysicsAPI.cpp'
+      - 'EngineDLL/EntityAPI.cpp'
+      - 'Testing/CharacterAnimation/e2e_sponza_locomotion.py'
+      - 'EngineDLL/ScriptAPI.cpp'
+      - 'PrimalEditor_Avalonia/Native/GameplayNative.cs'
+      - 'PrimalEditor_Avalonia/PrimalEditor_Avalonia.csproj'
+      - 'scripts/prepare_default_play.py'
+      - 'EngineDLL/RenderPipelineAPI.cpp'
+      - 'PrimalEditor_Avalonia/Assets/DefaultPlay/**'
+      - 'PrimalEditor_Avalonia/Content/RuntimeSceneExporter.cs'
+      - 'PrimalEditor_Avalonia.Tests/Content/RuntimeSceneExporterTests.cs'
+      - 'PrimalEditor_Avalonia/Cli/RunCommands.cs'
+      - 'PrimalEditor_Avalonia/Native/SceneRuntimeSynchronizer.cs'
+      - 'PrimalEditor_Avalonia/Native/NativeEngineBridge.cs'
+      - 'PrimalEditor_Avalonia/Native/UiRuntimeNative.cs'
+      - 'PrimalEditor_Avalonia/Views/Engine3D/**'
+      - 'PrimalEditor_Avalonia.Tests/Cli/**'
+      - 'PrimalEditor_Avalonia.Tests/Native/SceneRuntimeSynchronizerTests.cs'
+      - 'PrimalEditor_Avalonia.Tests/**/*Prefab*'
+      - 'PrimalEditor_Avalonia.Tests/**/*UiDesigner*'
+      - 'PrimalEditor_Avalonia.Tests/**/*ViewportSimulationClock*'
+      - 'Testing/CharacterAnimation/e2e_sponza*'
+      - 'Testing/CharacterAnimation/sponza_window_input.swift'
+      - 'Testing/CharacterAnimation/TestSponzaPlayHud.cpp'
+      - 'EngineTest/GameplayTests/CMakeLists.txt'
+      - 'EngineTest/UnitTests/CMakeLists.txt'
+      - 'EngineTest/UnitTests/Components/TestLightSyncSystem.cpp'
+      - 'Testing/RuntimeUI/check_play_hud.py'
+      - 'Testing/CliSchema/**'
+      - 'asset-manifests/sponza.json'
+      - 'asset-manifests/robot.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-hud:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: CLI schema, Designer, prefab, and fixed-step editor contracts
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter 'FullyQualifiedName~Cli|FullyQualifiedName~UiDesigner|FullyQualifiedName~Prefab|FullyQualifiedName~SceneRuntimeSynchronizerTests|FullyQualifiedName~ViewportSimulationClockTests|FullyQualifiedName~RuntimeSceneExporterTests'
+      - name: Test native HUD input, Lua mana, layout, and physics on Linux
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
+          bash scripts/ci_meshopt_fallback.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev libvolk-dev glslang-tools
+          cmake -S . -B build-sponza-p3 -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DPRIMAL_BUILD_PLAYER=OFF -DENABLE_VULKAN=ON
+          cmake --build build-sponza-p3 --target TestSponzaPlayHud UnitTestUiRuntime UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestUiTheme UnitTestUiImageSampling TestPhysicsCharacter --parallel 4
+          ctest --test-dir build-sponza-p3 -R '^(UnitTestUi(Runtime|Evaluator|WorldAnchor|Focus|Theme|ImageSampling)|UnitTestPhysicsCharacter|UnitTestSponzaPlayHud)$' --output-on-failure --no-tests=error
+
+  reference-assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and check Sponza and the robot from R2
+        env:
+          PRIMAL_PLAY_ASSETS: https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev
+        run: |
+          python3 scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$RUNNER_TEMP/sponza-p3-assets" fetch sponza-play-p0 --source "$PRIMAL_PLAY_ASSETS"
+          python3 scripts/fetch_assets.py --manifest asset-manifests/sponza.json --root "$RUNNER_TEMP/sponza-p3-assets" fetch sponza-play-p1 --source "$PRIMAL_PLAY_ASSETS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sponza-p3-reference-assets
+          path: ${{ runner.temp }}/sponza-p3-assets/EngineTest/assets
+          if-no-files-found: error
+          retention-days: 3
+
+  windows-light-and-hud:
+    needs: reference-assets
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - name: Check out the pushed commit
+        shell: powershell
+        run: |
+          "PRIMAL_P3_WORK=$env:RUNNER_TEMP/sponza-p3-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (!(Test-Path .git)) {
+            git init
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git fetch --depth 1 origin $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git checkout --detach --force FETCH_HEAD
+          exit $LASTEXITCODE
+      - uses: actions/download-artifact@v4
+        with:
+          name: sponza-p3-reference-assets
+          path: ${{ runner.temp }}/sponza-p3-${{ github.run_id }}-${{ github.run_attempt }}/EngineTest/assets
+      - name: Set up the Vulkan shader compiler
+        shell: powershell
+        run: ./scripts/win-ci/setup_naga.ps1
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/sponza-p3-dotnet
+      - name: Verify assets and build both renderer backends
+        shell: powershell
+        run: |
+          python scripts/fetch_assets.py --manifest asset-manifests/sponza.json --root "$env:PRIMAL_P3_WORK" verify sponza-play-p1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$env:PRIMAL_P3_WORK" verify sponza-play-p0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/win-ci/build_vulkan_shaders.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git submodule update --init --recursive --depth 1 third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder third_party/pmp-library
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdk = @()
+          if ($env:PRIMAL_CI_SDK_MODULES) { $sdk += "-DCMAKE_MODULE_PATH=$($env:PRIMAL_CI_SDK_MODULES -replace '\\','/')" }
+          cmake -S . -B build-sponza-p3 -G "Visual Studio 17 2022" -A x64 -DENABLE_VULKAN=ON -DENABLE_D3D12=ON -DBUILD_CONTENT_TOOLS=ON "-DPRIMAL_NAGA=$env:PRIMAL_CI_NAGA" @sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-sponza-p3 --target EngineDLL PrimalPlayer ContentTools TestLightSyncSystem --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-sponza-p3 -C Release -R '^TestLightSyncSystem$' --output-on-failure --no-tests=error
+          exit $LASTEXITCODE
+      - name: Check native HUD input and real light changes in all four presets
+        shell: powershell
+        env:
+          PRIMAL_UI_NO_SYSTEM_FONT: '1'
+        run: |
+          python -m pip install Pillow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $source = Join-Path $env:PRIMAL_P3_WORK EngineTest/assets
+          $project = Join-Path $env:PRIMAL_P3_WORK project
+          $tools = Join-Path $env:GITHUB_WORKSPACE build-sponza-p3/bin/Release
+          python scripts/prepare_default_play.py --robot "$source/robots/robot_v1_zoned.glb" --run "$source/robots/meshy_run.glb" --contenttools "$tools/ContentTools.dll" --output "$project/Content/DefaultPlay" --sponza "$source/SponzaTangentFrames.model"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python Testing/CharacterAnimation/e2e_sponza_locomotion.py --engine Windows/Release/EngineDLL.dll --project $project --source "$source/SponzaTangentFrames.model" --output "$env:PRIMAL_P3_WORK/captures/locomotion.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PRIMAL_SHADER_ROOT = Join-Path $env:GITHUB_WORKSPACE Windows/Release
+          $env:PRIMAL_PLAY_TEST_PROJECT = $project
+          $env:PRIMAL_PLAY_TEST_ENGINE = Join-Path $env:PRIMAL_P3_WORK PrimalEngine.dll
+          Copy-Item Windows/Release/EngineDLL.dll $env:PRIMAL_PLAY_TEST_ENGINE
+          $env:PATH = "$env:PRIMAL_P3_WORK;$env:PRIMAL_SHADER_ROOT;$tools;$env:PATH"
+          dotnet build PrimalEditor_Avalonia.Tests -c DebugEditor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $failed = $false
+          foreach ($backend in @('vulkan', 'd3d12')) {
+            $env:PRIMAL_PLAY_TEST_BACKEND = $backend
+            dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --no-build --filter FullyQualifiedName~NativeSponzaCastLifecycle --logger "trx;LogFileName=cast-$backend.trx" --results-directory "$env:PRIMAL_P3_WORK/captures"
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+            else {
+              [xml]$cast = Get-Content -Raw "$env:PRIMAL_P3_WORK/captures/cast-$backend.trx"
+              if ($cast.TestRun.ResultSummary.Counters.passed -ne '1') { throw "Native cast test did not run on $backend" }
+            }
+            python Testing/RuntimeUI/check_play_hud.py --engine Windows/Release/EngineDLL.dll --backend $backend --output "$env:PRIMAL_P3_WORK/captures/hud-$backend"
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+            python Testing/CharacterAnimation/e2e_sponza_light_render.py --player Windows/Release/PrimalPlayer.exe --project $project --backend $backend --output "$env:PRIMAL_P3_WORK/captures/$backend"
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          if ($failed) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-sponza-light-and-hud
+          path: ${{ runner.temp }}/sponza-p3-${{ github.run_id }}-${{ github.run_attempt }}/captures
+          retention-days: 3

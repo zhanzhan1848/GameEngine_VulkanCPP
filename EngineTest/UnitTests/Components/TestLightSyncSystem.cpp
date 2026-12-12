@@ -223,6 +223,7 @@ static TestResult TestPackedLightList()
         lights[i].photometric = true;
     }
     auto& marker = lights[64];
+    lights[1].useEntityMeshAsEmitter = true;
     marker.type = LightType::Spot;
     marker.innerCone = std::cos(20.f * pi / 180.f);
     marker.outerCone = std::cos(30.f * pi / 180.f);
@@ -234,6 +235,8 @@ static TestResult TestPackedLightList()
         unsigned found = 0;
         for (const auto& record : packed) {
             TEST_ASSERT(std::abs(record.color_intensity.w - 100.f) < 0.001f, "Point and spot flux -> cd");
+            TEST_ASSERT(record.cone_bias.z == (record.identity[0] == 1001 ? 1.f : 0.f),
+                        "Only the opted-in point light owns its display mesh");
             if (record.identity[0] == 1064) {
                 TEST_ASSERT(record.identity[1] == 2 && record.identity[2] && record.identity[3],
                             "65th light keeps full identity and authored flags");

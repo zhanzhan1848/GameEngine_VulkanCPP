@@ -7,6 +7,7 @@
  */
 
 #include "MetalPipeline.h"
+#include <utility>
 #include "MetalDevice.h"
 #include "MetalShader.h"
 #include <iostream>
@@ -217,6 +218,13 @@ namespace {
 }
 
 MetalPipeline::MetalPipeline(MetalDevice& device) : device_(device) {}
+
+MetalPipeline::MetalPipeline(MetalPipeline&& other) noexcept
+    : device_(other.device_), handle_(other.handle_), isCompute_(other.isCompute_),
+      graphicsDesc_(other.graphicsDesc_), computeDesc_(other.computeDesc_), threadGroupSize_(other.threadGroupSize_),
+      renderPipelineState_(std::exchange(other.renderPipelineState_, nullptr)),
+      computePipelineState_(std::exchange(other.computePipelineState_, nullptr)),
+      depthStencilState_(std::exchange(other.depthStencilState_, nullptr)) {}
 
 MetalPipeline::~MetalPipeline() {
     Destroy();

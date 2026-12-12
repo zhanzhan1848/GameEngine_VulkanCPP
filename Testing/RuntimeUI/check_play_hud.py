@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Verify native Play HUD pointer routing and isolation from the Designer document."""
+
+import argparse
+import ctypes as c
+import json
+import os
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def check_gpu_overlay(lib, backend, output, hud, rules):
+    from PIL import Image
+
+    width, height = 320, 240
+    platform = {"d3d12": 1, "vulkan": 2, "metal": 3}[backend]
+    output.mkdir(parents=True, exist_ok=True)
+    assert lib.InitializeEngine(platform, 0) and lib.GetEngineRHIPlatform() == platform
+    lib.SetPipelineViewportSize(width, height)
+    assert lib.CreateEditorRenderPipeline(lib.GetEngineDeviceHandle())
+    camera = lib.CreateEntity(0, 1, -3)
+    slot = lib.CreateCamera(camera, 48 / 180, width / height, .05, 100)
+    assert slot != 0xffffffff and lib.AddEntityCamera(camera, 0, .837758, width / height, .05, 100, None)
+    target = lib.CreateRenderTarget(width, height, 1)  # RGBA16F, as in EngineViewport3D.
+    assert target
+    player = lib.CreateEntity(0, 0, 0)
+    assert lib.ScriptCreateForEntity(player, rules, None, None, 0) != 0xffffffff
+    row = {}
+    try:
+        for stage, casts in (("baseline", 0), ("full", 0), ("spent", 2), ("empty", 3), ("stopped", 0)):
+            if stage == "full":
+                assert lib.UiPlayLoadDocumentJson(hud)
+            active = stage in ("full", "spent", "empty")
+            if stage == "stopped":
+                lib.UiPlayUnloadDocument()
+            if active:
+                lib.UiPlayLayout(width, height, 1)
+                clicked = c.create_string_buffer(32)
+                for _ in range(casts):
+                    assert lib.UiPlayProcessPointer(267, 24, 1, clicked, len(clicked)) and not clicked.value
+                    assert lib.UiPlayProcessPointer(267, 24, 2, clicked, len(clicked)) and clicked.value == b"castLight"
+                    lib.ScriptEmitEntityEvent(b"play.lightCreated", player)
+                    lib.PipelineTick(1 / 60)
+                value = c.create_string_buffer(32)
+                assert lib.ScriptStateTryGetPath(f"entities.{player}.mana".encode(), value, len(value))
+                assert int(value.value) == {"full": 100, "spent": 60, "empty": 0}[stage]
+                lib.UiPlaySetBinding(b"player.mana", value.value)
+                lib.UiPlaySetBinding(b"player.manaText", "蓝量 ".encode() + value.value)
+                lib.UiPlayLayout(width, height, 1)
+
+            for preset in range(4):
+                lib.PipelineApplyModePreset(preset)
+                lib.PipelineSetEditorMode(int(preset == 0))
+                if active:
+                    assert lib.UiPlayPushOverlay()
+                for _ in range(2):
+                    assert lib.PipelineRenderFrameForSceneCamera(target, slot, 0xffffffff, camera)
+                lib.FlushGPU()
+                path = output / f"preset-{preset}-{stage}.png"
+                assert lib.SaveRenderTargetAsPng(target, str(path).encode())
+                with Image.open(path) as frame:
+                    pixels = frame.convert("RGB")
+                    filled = sum(max(abs(a-b) for a, b in zip(pixels.getpixel((x, 36)), (75, 185, 244))) <= 2
+                                 for x in range(12, 102))
+                    # Sample the same frame just beyond the 13 px reticle. Deferred
+                    # autoexposure can change the backdrop between Play and Stop.
+                    crosshair = pixels.getpixel((width // 2, height // 2))
+                    background = pixels.getpixel((width // 2 + 9, height // 2))
+                    contrast = max(abs(a - b) for a, b in zip(crosshair, background))
+                    row.setdefault(str(preset), {})[stage] = {
+                        "barPixels": filled, "crosshairRGB": crosshair, "backgroundRGB": background,
+                    }
+                    if active:
+                        assert min(crosshair) > 200 and contrast > 100, (backend, preset, stage, crosshair, background)
+                    else:
+                        assert contrast <= 4, (backend, preset, stage, crosshair, background)
+                    if stage == "full":
+                        assert filled >= 86, (backend, preset, stage, filled)
+                    elif stage == "spent":
+                        assert 51 <= filled <= 56, (backend, preset, stage, filled)
+                    else:
+                        assert filled == 0, (backend, preset, stage, filled)
+        (output / "summary.json").write_text(json.dumps(row, indent=2) + "\n", encoding="utf-8")
+    finally:
+        lib.UiPlayUnloadDocument()
+        lib.ScriptEndPlaySession()
+        lib.DestroyStandardRenderPipeline()
+        lib.DestroyRenderTarget(target)
+        lib.RemoveCamera(slot)
+        lib.DestroyEntity(camera)
+        lib.DestroyEntity(player)
+        lib.ShutdownEngine()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", type=Path, required=True)
+    parser.add_argument("--backend", choices=("metal", "vulkan", "d3d12"))
+    parser.add_argument("--output", type=Path, help="Directory for native GPU HUD readbacks")
+    args = parser.parse_args()
+    if bool(args.backend) != bool(args.output):
+        parser.error("--backend and --output must be supplied together")
+    engine_path = args.engine.resolve()
+    lib = c.CDLL(str(engine_path))
+    U, F = c.c_uint32, c.c_float
+    signatures = {
+        "UiLoadDocumentJson": (U, c.c_char_p), "UiUnloadDocument": (None,),
+        "UiLayout": (None, U, U, F), "UiLayoutPassCount": (c.c_uint64,),
+        "UiGetNodeRect": (U, c.c_char_p, *[c.POINTER(F)] * 4),
+        "UiPlayLoadDocumentJson": (U, c.c_char_p), "UiPlayUnloadDocument": (None,),
+        "UiPlayLayout": (None, U, U, F), "UiPlaySetBinding": (None, c.c_char_p, c.c_char_p),
+        "UiPlayProcessPointer": (U, F, F, U, c.c_void_p, U),
+        "CreateEntity": (U, F, F, F), "DestroyEntity": (None, U),
+        "ScriptCreateForEntity": (c.c_uint64, U, c.c_char_p, c.c_void_p, c.c_void_p, U),
+        "ScriptEmitEntityEvent": (None, c.c_char_p, U),
+        "ScriptStateTryGetPath": (U, c.c_char_p, c.c_void_p, U),
+        "ScriptEndPlaySession": (None,), "PipelineTick": (None, F),
+    }
+    if args.backend:
+        H = c.c_uint64
+        signatures.update({
+            "InitializeEngine": (U, U, U), "GetEngineRHIPlatform": (U,), "GetEngineDeviceHandle": (H,),
+            "ShutdownEngine": (None,), "SetPipelineViewportSize": (None, U, U),
+            "CreateEditorRenderPipeline": (U, H), "DestroyStandardRenderPipeline": (None,),
+            "CreateCamera": (U, U, F, F, F, F), "RemoveCamera": (None, U),
+            "AddEntityCamera": (U, U, U, F, F, F, F, c.POINTER(F)),
+            "CreateRenderTarget": (H, U, U, U), "DestroyRenderTarget": (None, H),
+            "PipelineApplyModePreset": (None, U), "PipelineSetEditorMode": (None, U),
+            "UiPlayPushOverlay": (U,), "PipelineRenderFrameForSceneCamera": (U, H, U, U, U),
+            "FlushGPU": (None,), "SaveRenderTargetAsPng": (c.c_int, H, c.c_char_p),
+        })
+    for symbol, (result, *inputs) in signatures.items():
+        method = getattr(lib, symbol)
+        method.restype, method.argtypes = result, inputs
+
+    rules = str(ROOT / "PrimalEditor_Avalonia/Assets/DefaultPlay/DefaultPlay.lua").encode()
+    players = [lib.CreateEntity(0, 0, 0) for _ in range(2)]
+    def mana(player):
+        result = c.create_string_buffer(32)
+        assert lib.ScriptStateTryGetPath(f"entities.{player}.mana".encode(), result, len(result))
+        return int(result.value)
+    try:
+        for player in players:
+            assert lib.ScriptCreateForEntity(player, rules, None, None, 0) != 0xffffffff
+        for count in range(6):
+            assert [mana(player) for player in players] == [100 - 20 * count, 100]
+            if count < 5:
+                lib.ScriptEmitEntityEvent(b"play.lightCreated", players[0])
+                lib.PipelineTick(1 / 60)
+    finally:
+        lib.ScriptEndPlaySession()
+        for player in players:
+            lib.DestroyEntity(player)
+
+    designer = (ROOT / "Testing/RuntimeUI/fixtures/hud_s1.pui.json").read_bytes()
+    hud = (ROOT / "PrimalEditor_Avalonia/Assets/DefaultPlay/DefaultPlay.pui.json").read_bytes()
+    assert lib.UiLoadDocumentJson(designer)
+    lib.UiLayout(800, 600, 1)
+    designer_passes = lib.UiLayoutPassCount()
+    rect = [F() for _ in range(4)]
+    assert lib.UiGetNodeRect(b"actionBtn", *map(c.byref, rect))
+    opened_rect = [v.value for v in rect]
+
+    buffer = c.create_string_buffer(32)
+
+    def pointer(x, y, phase):
+        consumed = lib.UiPlayProcessPointer(x, y, phase, buffer, len(buffer))
+        return bool(consumed), buffer.value
+
+    try:
+        assert lib.UiPlayLoadDocumentJson(hud)
+        for width, height, scale in ((640, 480, 1), (960, 720, 1.5)):
+            lib.UiPlaySetBinding(b"player.mana", b"60")
+            lib.UiPlaySetBinding(b"player.manaText", "蓝量 60".encode())
+            lib.UiPlayLayout(width, height, scale)
+            x, y = width - 53 * scale, 24 * scale
+            assert pointer(width / 2, height / 2, 1) == (False, b"")
+            assert pointer(width / 2, height / 2, 2) == (False, b"")
+            assert pointer(x, y, 1) == (True, b"")
+            assert pointer(x, y, 2) == (True, b"castLight")
+            assert pointer(x, y, 2) == (True, b"")
+        assert lib.UiLayoutPassCount() == designer_passes
+        assert lib.UiGetNodeRect(b"actionBtn", *map(c.byref, rect))
+        assert [v.value for v in rect] == opened_rect
+        lib.UiPlayUnloadDocument()
+        assert pointer(587, 24, 1)[0] is False
+        assert lib.UiGetNodeRect(b"actionBtn", *map(c.byref, rect))
+        print("Play HUD input at 100% and 150% DPI, single activation, and Designer isolation passed")
+    finally:
+        lib.UiPlayUnloadDocument()
+        lib.UiUnloadDocument()
+    if args.backend:
+        output = args.output.resolve()
+        # Binary shaders ship beside EngineDLL. Metal also loads Lumen sources
+        # relative to the repository, as in the editor integration tests.
+        os.environ.setdefault("PRIMAL_SHADER_ROOT", str(engine_path.parent))
+        os.chdir(ROOT)
+        check_gpu_overlay(lib, args.backend, output, hud, rules)
+
+
+if __name__ == "__main__":
+    main()

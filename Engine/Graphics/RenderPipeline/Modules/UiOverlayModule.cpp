@@ -69,12 +69,12 @@ fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
         }
     }
 
-    bool UiOverlayModule::Initialize(RHIDeviceBase* device, ShaderHandle fullscreen_vs)
+    bool UiOverlayModule::Initialize(RHIDeviceBase* device, ShaderHandle fullscreen_vs,
+                                     const std::vector<u8>& pixel_shader)
     {
         Shutdown();
         if (!device) return false;
         device_ = device;
-        (void)fullscreen_vs; // S1 Metal 用成对内嵌 VS/FS，避免与 blit_vs 接口不匹配。
 
         DescriptorSetLayoutBinding bindings[] = {
             { 0, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr },
@@ -94,7 +94,8 @@ fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
         samplerDesc.addressW = TextureAddressMode::Clamp;
         sampler_ = device->CreateSampler(samplerDesc);
 
-        // S1：仅 Metal 内嵌成对 VS/FS；其它后端保留 CPU 栅格，GPU 叠绘标视觉待验。
+        // The Metal shader pair uses its own UV convention. Vulkan and D3D12
+        // share the fullscreen blit vertex shader and sample unmodified alpha.
         if (device->GetPlatform() == RHIPlatform::Metal)
         {
             const std::string src(kUiOverlayMetal);
@@ -106,10 +107,10 @@ fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
             else
                 PRIMAL_LOG_STREAM(Error, "Render") << "[UiOverlay] Metal shader create failed" << std::endl;
         }
-        else
+        else if (!pixel_shader.empty())
         {
-            PRIMAL_LOG_STREAM(Info, "Render")
-                << "[UiOverlay] GPU composite deferred on this backend — CPU raster active" << std::endl;
+            vs_ = fullscreen_vs;
+            ps_ = device->CreateShader(pixel_shader.data(), pixel_shader.size(), ShaderStage::Pixel, "main");
         }
         return true;
     }
@@ -248,17 +249,52 @@ fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
         return ok;
     }
 
+    bool UiOverlayModule::PrepareTarget(DataFormat format)
+    {
+        if (!HasContent() || !device_) return false;
+        if (cpu_image_.rgba.empty() || cpu_image_.width != static_cast<int>(width_) ||
+            cpu_image_.height != static_cast<int>(height_)) PrepareCpuRaster();
+        return EnsureGpuResources(width_, height_, format) && UploadCpuImage();
+    }
+
+    void UiOverlayModule::Draw(RHICommandBuffer* cmd, u32 frame_index, u32 width, u32 height)
+    {
+        const auto set = descriptor_sets_[frame_index % 3];
+        DescData params[] = {
+            {0, DescriptorType::SampledImage, texture_, handles::INVALID_SAMPLER},
+            {1, DescriptorType::Sampler, handles::INVALID_RESOURCE, sampler_},
+        };
+        UpdateDesc(device_, set, params, 2);
+        cmd->SetViewport({{0, 0}, {static_cast<float>(width), static_cast<float>(height)}, 0, 1});
+        cmd->SetScissor({{0, 0}, {width, height}});
+        cmd->BindGraphicsPipeline(pipeline_);
+        cmd->BindDescriptorSets(PipelineBindPoint::Graphics, layout_, 0, 1, &set, 0, nullptr);
+        cmd->Draw(3, 0, 1, 0);
+    }
+
+    void UiOverlayModule::Render(RHICommandBuffer* cmd, ResourceHandle target, u32 frame_index,
+                                 u32 width, u32 height, DataFormat format)
+    {
+        SetViewport(width, height);
+        if (!PrepareTarget(format)) return;
+        RenderPassDesc pass{};
+        pass.colorAttachments.resize(1);
+        auto& color = pass.colorAttachments[0];
+        color.texture = target;
+        color.format = format;
+        color.loadOp = LoadAction::Load;
+        color.storeOp = StoreAction::Store;
+        cmd->BeginRenderPass(pass);
+        Draw(cmd, frame_index, width, height);
+        cmd->EndRenderPass();
+    }
+
     void UiOverlayModule::AddPass(RenderGraph& graph, const UiOverlayInputs& inputs)
     {
-        if (!HasContent() || !device_) return;
-        if (cpu_image_.rgba.empty()) PrepareCpuRaster();
-        if (!EnsureGpuResources(width_, height_, inputs.output_format)) return;
-        if (!UploadCpuImage()) return;
+        if (!PrepareTarget(inputs.output_format)) return;
 
         struct PassData { RGResourceHandle output; };
-        const ResourceHandle tex = texture_;
-        const PipelineHandle pipe = pipeline_;
-        const u32 cbIdx = inputs.current_buffer_index % 3;
+        const u32 cbIdx = inputs.current_buffer_index;
         const u32 rw = inputs.render_width > 0 ? inputs.render_width : width_;
         const u32 rh = inputs.render_height > 0 ? inputs.render_height : height_;
 
@@ -279,19 +315,8 @@ fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
                 });
                 builder.DeclareRenderPass(rp);
             },
-            [this, tex, pipe, cbIdx, rw, rh](const PassData&, RenderGraphContext& ctx) {
-                auto cmd = ctx.cmdBuffer;
-                DescData params[] = {
-                    { 0, DescriptorType::SampledImage, tex, handles::INVALID_SAMPLER },
-                    { 1, DescriptorType::Sampler, handles::INVALID_RESOURCE, sampler_ },
-                };
-                UpdateDesc(device_, descriptor_sets_[cbIdx], params, 2);
-                cmd->SetViewport({{ 0, 0 }, { static_cast<float>(rw), static_cast<float>(rh) }, 0, 1 });
-                cmd->SetScissor({{ 0, 0 }, { rw, rh }});
-                cmd->BindGraphicsPipeline(pipe);
-                const DescriptorSetHandle sets[] = { descriptor_sets_[cbIdx] };
-                cmd->BindDescriptorSets(PipelineBindPoint::Graphics, layout_, 0, 1, sets, 0, nullptr);
-                cmd->Draw(3, 0, 1, 0);
+            [this, cbIdx, rw, rh](const PassData&, RenderGraphContext& ctx) {
+                Draw(ctx.cmdBuffer, cbIdx, rw, rh);
             });
     }
 }

@@ -9,6 +9,7 @@ VK = ROOT / 'Engine/Graphics/Vulkan/shaders'
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(VK / 'Nanite'))
 from build_world_surface import surface_fragment, masked_shadow
+from build_builtin_scene_shaders import build_vulkan_multilight
 
 
 def player_fragment():
@@ -43,6 +44,7 @@ def main():
     out = args.destination
     for folder in ('Nanite', 'Forward', 'Lumen'):
         (out / folder).mkdir(parents=True, exist_ok=True)
+    build_vulkan_multilight(out / 'Forward/DeferredMultiLightArray.frag.spv', args.naga)
     equirect = ROOT / 'Engine/Graphics/Dawn/shaders/IBL_EquirectangularToCube.wgsl'
     subprocess.run([args.naga, equirect, out / 'IBL_EquirectangularToCube.spv'], check=True)
     wgsl = out / 'Nanite/GPUDrivenDrawWorld.frag.wgsl'

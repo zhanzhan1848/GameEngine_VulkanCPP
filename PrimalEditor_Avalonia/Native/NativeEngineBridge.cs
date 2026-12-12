@@ -1815,9 +1815,12 @@ public static class NativeEngineBridge
                     light.HeightMeters, light.TwoSided ? 1u : 0u, light.LuminanceNits ? 1u : 0u);
                 return added != 0 && (!light.UseEntityMeshAsEmitter || _SetEntityRectangleMeshEmitter(entityId, 1) != 0) ? added : 0;
             }
-            return _AddEntityLightV2(entityId, (uint)light.LightType, light.Intensity,
+            var result = _AddEntityLightV2(entityId, (uint)light.LightType, light.Intensity,
                 new[] { light.ColorR, light.ColorG, light.ColorB }, light.Range, light.UmbraAngle, light.PenumbraAngle,
                 light.IsEnabled ? 1u : 0u, light.CastShadow ? 1u : 0u, light.Photometric ? 1u : 0u);
+            if (result != 0 && light.LightType == Components.LightType.Point && light.UseEntityMeshAsEmitter)
+                return _SetEntityRectangleMeshEmitter(entityId, 1);
+            return result;
         }
         catch (Exception ex) { Logger.Error("AddEntityLightV2 failed", ex); return 0; }
     }
@@ -1832,9 +1835,10 @@ public static class NativeEngineBridge
             light.Range, light.UmbraAngle, light.PenumbraAngle, light.IsEnabled);
         try {
             _SetEntityLightOptionsV2(entityId, light.CastShadow ? 1u : 0u, light.Photometric ? 1u : 0u);
+            if (light.LightType is Components.LightType.Rectangle or Components.LightType.Point)
+                _SetEntityRectangleMeshEmitter(entityId, light.UseEntityMeshAsEmitter ? 1u : 0u);
             if (light.LightType == Components.LightType.Rectangle)
             {
-                _SetEntityRectangleMeshEmitter(entityId, light.UseEntityMeshAsEmitter ? 1u : 0u);
                 _SetEntityLightRectangle(entityId, light.WidthMeters, light.HeightMeters, light.TwoSided ? 1u : 0u, light.LuminanceNits ? 1u : 0u);
             }
         }
@@ -1997,6 +2001,9 @@ public static class NativeEngineBridge
 
     [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
     internal static extern uint PhysicsBodyRemove(ulong body);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint PhysicsRaycast(float[] origin, float[] direction, float distance, [Out] float[] hit);
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsEntityBody", CallingConvention = CallingConvention.Cdecl)]
     private static extern ulong _PhysicsEntityBody(uint entityId);
@@ -2418,6 +2425,9 @@ public static class NativeEngineBridge
 
     [DllImport("PrimalEngine", EntryPoint = "DestroyStandardRenderPipeline", CallingConvention = CallingConvention.Cdecl)]
     private static extern void _DestroyStandardRenderPipeline();
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint CreateEditorRenderPipeline(ulong deviceHandle);
 
     public static bool CreateStandardRenderPipeline(UInt64 deviceHandle)
     {
