@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -154,12 +155,19 @@ def _engine_adapter_error(summary: dict) -> str:
     return ""
 
 
-def _collect_timing_metric(runs: Dict[str, Any], key: str, metric_name: str, reason_if_missing: str) -> Dict[str, Any]:
+def _collect_timing_metric(runs: Dict[str, Any], key: str, metric_name: str, reason_if_missing: str,
+                           missing_status: MetricStatus = MetricStatus.NOT_INSTRUMENTED) -> Dict[str, Any]:
     vals = []
     for run in runs.values():
         timings = run.get("timings") if isinstance(run, dict) else None
-        if isinstance(timings, dict) and isinstance(timings.get(key), (int, float)):
-            vals.append(float(timings[key]))
+        value = timings.get(key) if isinstance(timings, dict) else None
+        if value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            return build_metric(metric=metric_name, unit="ms", source="verify_webgpu_browser.mjs",
+                                sample_count=0, statistic="p95", value=None, status=MetricStatus.INVALID_SAMPLE,
+                                reason=f"Invalid browser timing for {key}")
+        vals.append(float(value))
     if vals:
         vals.sort()
         p95 = vals[int(round(0.95 * (len(vals) - 1)))]
@@ -179,8 +187,18 @@ def _collect_timing_metric(runs: Dict[str, Any], key: str, metric_name: str, rea
         sample_count=0,
         statistic="p95",
         value=None,
-        status=MetricStatus.UNSUPPORTED,
+        status=missing_status,
         reason=reason_if_missing,
+    )
+
+
+def _browser_gpu_metric(runs: Dict[str, Any], adapter: Dict[str, Any]) -> Dict[str, Any]:
+    # An adapter feature does not prove the device requested it or read a query.
+    unsupported = adapter.get("hasTimestampQuery") is False
+    return _collect_timing_metric(
+        runs, "gpuMs", "browser_gpu_ms",
+        "Adapter lacks timestamp-query" if unsupported else "No GPU timing reported by the browser run",
+        MetricStatus.UNSUPPORTED if unsupported else MetricStatus.NOT_INSTRUMENTED,
     )
 
 
@@ -704,12 +722,7 @@ def build_webgpu_browser_receipt(
                     ),
                     _collect_timing_metric(runs, "rafMs", "browser_raf_ms", "rAF timing not reported"),
                     _collect_timing_metric(runs, "cpuMs", "browser_cpu_ms", "CPU timing not reported"),
-                    _collect_timing_metric(
-                        runs,
-                        "gpuMs",
-                        "browser_gpu_ms",
-                        "WebGPU timestamp-query unavailable on adapter",
-                    ),
+                    _browser_gpu_metric(runs, browser_adapter),
                 ]
         elif summary_status == "software_compat" and summary.get("passed") is True:
             limits = browser_adapter.get("limits") if isinstance(browser_adapter.get("limits"), dict) else {}
@@ -820,12 +833,7 @@ def build_webgpu_browser_receipt(
                         ),
                         _collect_timing_metric(passed_runs, "rafMs", "browser_raf_ms", boundary_reason),
                         _collect_timing_metric(passed_runs, "cpuMs", "browser_cpu_ms", boundary_reason),
-                        _collect_timing_metric(
-                            passed_runs,
-                            "gpuMs",
-                            "browser_gpu_ms",
-                            "WebGPU timestamp-query unavailable on software adapter",
-                        ),
+                        _browser_gpu_metric(passed_runs, browser_adapter),
                     ]
         else:
             if runs:

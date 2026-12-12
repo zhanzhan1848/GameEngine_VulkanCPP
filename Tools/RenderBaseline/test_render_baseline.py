@@ -429,6 +429,18 @@ class TestWebGPUBrowserReceiptAndAggregate(unittest.TestCase):
         )
         self.assertEqual(rec_strict["status"], "failed")
 
+    def test_adapter_capability_does_not_supply_a_gpu_timing(self):
+        from Tools.RenderBaseline.webgpu_receipt import _browser_gpu_metric
+        for supported, expected in ((True, "not_instrumented"), (False, "unsupported"), (None, "not_instrumented")):
+            adapter = {} if supported is None else {"hasTimestampQuery": supported}
+            metric = _browser_gpu_metric({"high": {"timings": {"gpuMs": None}}}, adapter)
+            self.assertEqual((metric["status"], metric["sample_count"], metric["value"]), (expected, 0, None))
+        for value in (True, -1, "5.0", float("inf"), float("nan")):
+            self.assertEqual(_browser_gpu_metric({"high": {"timings": {"gpuMs": value}}}, {})["status"],
+                             "invalid_sample")
+        measured = _browser_gpu_metric({"high": {"timings": {"gpuMs": 5.0}}}, {"hasTimestampQuery": True})
+        self.assertEqual((measured["status"], measured["sample_count"], measured["value"]), ("ok", 1, 5.0))
+
     def test_webgpu_hardware_adapter_produces_qualified_pass(self):
         summary = _make_browser_summary(status="passed", adapter_kind="hardware", adapter_name="Apple M4 Pro", qualification_status="hardware")
         wasm_manifest = {"sha": self.SHA, "artifact_fingerprint": "sha256:wasm123"}
@@ -1919,6 +1931,8 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
             "72: [VulkanDevice] Initialized with validation layers enabled.",
             "72: [SC recovery] failAt=2 rollback=1 cleared=6 valid=128 rejected=128 completed=1 retiring=0",
             "72: [SC recovery] failAt=3 rollback=2 cleared=6 valid=128 rejected=128 completed=2 retiring=0",
+            "72: [SC history] resolve=tile cold_mask=1 warm_mask=3 carry=1 invalid=2",
+            "72: [SC history] resolve=direct cold_mask=1 warm_mask=3 carry=1 invalid=2",
             "1/1 Test #72: TestVulkanSurfaceCacheOptionalAtlases ...   Passed    0.17 sec",
         ))
 
@@ -2163,6 +2177,17 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
             self.assertEqual(self._windows(sc_recovery_log=invalid)["status"], "failed", invalid)
         for code in (1, None, False):
             self.assertEqual(self._windows(sc_recovery_exit_code=code)["status"], "failed")
+
+    def test_p1_windows_requires_both_resolve_histories_before_success(self):
+        log = self._sc_log()
+        *head, tile, direct, passed = log.splitlines()
+        for tail in ([passed], [direct, tile, passed], [tile, passed, direct], [tile, tile, direct, passed],
+                     [tile.replace("72:", "73:"), direct, passed]):
+            with self.subTest(tail=tail):
+                self.assertEqual(self._windows(sc_recovery_log="\n".join(head + tail))["status"], "failed")
+        for field in ("cold_mask=1", "warm_mask=3", "carry=1", "invalid=2"):
+            with self.subTest(field=field):
+                self.assertEqual(self._windows(sc_recovery_log=log.replace(field, field[:-1] + "0"))["status"], "failed")
 
     def test_p1_windows_replays_sc_raw_evidence_at_aggregation(self):
         web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
