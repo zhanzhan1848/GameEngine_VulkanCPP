@@ -83,11 +83,15 @@ end
         with Image.open(out / "frame_0000.png") as frame:
             return frame.convert("RGB")
 
+    failures = []
     for mode in args.preset or range(4):
         delta = ImageChops.subtract(render(mode, tagged), render(mode, control))
         counts, outside = lamp_pixels(delta)
         print(args.backend, mode, "eyes and chest", counts, "outside", outside)
-        assert min(counts[:2]) >= 30 and counts[2] >= 100 and outside < 20
+        if min(counts[:2]) < 30 or counts[2] < 100 or outside >= 20:
+            failures.append(f"preset {mode}: eyes and chest {counts}, outside {outside}")
+    if failures:
+        raise AssertionError(f"{args.backend} robot lamp placement failed: " + "; ".join(failures))
 
 
 if __name__ == "__main__":

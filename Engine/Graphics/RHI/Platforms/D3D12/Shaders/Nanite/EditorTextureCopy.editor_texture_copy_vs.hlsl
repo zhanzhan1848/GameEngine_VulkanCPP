@@ -14,6 +14,7 @@ StageOutput main(StageInput input) {
     float2 p = float2(float((input.vertexIndex << 1u) & 2u), float(input.vertexIndex & 2u));
     StageOutput output;
     output.position = float4(2.0f * p - 1.0f, 0.0f, 1.0f);
-    output.uv = float2(p.x, 1.0f - p.y);
+    // The negative-height D3D12 viewport places p.y = 0 at the top of the layer.
+    output.uv = p;
     return output;
 }

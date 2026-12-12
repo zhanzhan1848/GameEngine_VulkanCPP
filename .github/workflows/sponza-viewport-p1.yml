@@ -137,6 +137,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-sponza-p1 --target PrimalPlayer ContentTools UnitTestMetalAnimationSkinning --config Release --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/build_d3d12_shaders.py --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build-sponza-p1 -C Release -R '^UnitTest(Vulkan|D3D12)AnimationSkinning$' --output-on-failure --no-tests=error
       - name: Build the sample and verify real Sponza and the robot in all four presets
         shell: powershell
