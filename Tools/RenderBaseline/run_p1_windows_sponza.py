@@ -81,9 +81,10 @@ def verify_dxil(log: str, inputs: dict) -> dict:
     return {name: inputs[name]["sha256"] for name in sorted(matched)}
 
 
-def dxgi_observations(rows: list) -> dict:
+def dxgi_observations(rows: list, info_queue: dict | None = None) -> dict:
     if not rows:
         raise ValueError("no DXGI snapshots")
+    initial_denied = info_queue["initial_denied"] if info_queue is not None else 0
     usage, headroom, adapter = [], [], None
     allocated, blocks = [], []
     for row in rows:
@@ -97,7 +98,7 @@ def dxgi_observations(rows: list) -> dict:
         if allocated[-1] > blocks[-1]:
             raise ValueError("D3D12MA allocations exceed local blocks")
         current = (memory["vendor"], memory["device"], memory["dedicated_bytes"])
-        if (memory["denied"] or memory["discarded"] or current[0] != 0x10de or not current[1]
+        if (memory["denied"] != initial_denied or memory["discarded"] or current[0] != 0x10de or not current[1]
                 or not 6000 * MIB <= current[2] <= 6144 * MIB or (adapter is not None and current != adapter)):
             raise ValueError("lost InfoQueue messages or unexpected D3D12 adapter")
         adapter = current
@@ -195,7 +196,7 @@ def recording_log(log: str, mode: str) -> str:
     return cleaned
 
 
-def recording_trace(path: Path) -> dict:
+def recording_trace(path: Path, info_queue: dict | None = None) -> dict:
     # The intentional exit keeps the active generation alive. A quality
     # rebuild can release and recreate resources before the first submit.
     rows, live, retiring, seen = [], {}, {}, set()
@@ -248,7 +249,7 @@ def recording_trace(path: Path) -> dict:
     if len(rows) != 2 or rows[-1].get("can_record") is not False:
         raise ValueError("missing failed-submit snapshot or reuse still allowed")
     last = rows[-1]
-    return dict(dxgi=dxgi_observations(rows), can_record=last["can_record"], ticket=last["ticket"],
+    return dict(dxgi=dxgi_observations(rows, info_queue), can_record=last["can_record"], ticket=last["ticket"],
                 completed_ticket=last["completed_ticket"])
 
 
@@ -268,9 +269,9 @@ def scene(log: str, settings: dict, adapter: str, *, recording_failure: str | No
         raise ValueError("unexpected GPU")
     if backend == "d3d12":
         if (log.count("[Part30.4] D3D12 device:") != 1 or
-                not native.d3d12_validation_complete(log) or
                 re.search(r"\[D3D12\w+\][^\r\n]*\b(?:skipped|failed|invalid|rejected)\b", log, re.I)):
             raise ValueError("D3D12 hardware or validation failure")
+        result["info_queue"] = native.d3d12_validation(log)
     elif (log.count("[VulkanDevice] Picked physical device:") != 1 or
             "[VulkanDevice] Initialized with validation layers enabled." not in log):
         raise ValueError("missing GTX 1060 hardware or validation")
@@ -300,7 +301,7 @@ def scene(log: str, settings: dict, adapter: str, *, recording_failure: str | No
 
 
 def inspect_trace(path: Path, case: str, heap: int | None, *, cycles: int = 0,
-                  backend: str = "vulkan") -> dict:
+                  backend: str = "vulkan", info_queue: dict | None = None) -> dict:
     events = []
     rows = list(stress.checked_snapshots(path, events))
     if cycles:
@@ -337,7 +338,7 @@ def inspect_trace(path: Path, case: str, heap: int | None, *, cycles: int = 0,
     if len(pending) != 2 * cycles:
         raise ValueError("incomplete in-flight observations")
     if backend == "d3d12":
-        result["dxgi"] = dxgi_observations(rows)
+        result["dxgi"] = dxgi_observations(rows, info_queue)
         result["dxgi"]["confirmed_in_flight_switches"] = len(pending)
         return result
 
@@ -448,7 +449,7 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
     if args.backend == "d3d12":
         settings.update(RHI_TEST_PLATFORM="d3d12", PRIMAL_P1_D3D12_SCENE="1", PRIMAL_D3D12_VALIDATION="1",
                         PRIMAL_D3D12_ERROR_LOG="1", PRIMAL_P1_D3D12_EXACT_NANITE="1",
-                        PRIMAL_P1_D3D12_TWIN_AUDIT="1", PRIMAL_D3D12_MEASURED_GEOMETRY="1",
+                        PRIMAL_P1_D3D12_STABLE_TABLES="1", PRIMAL_P1_D3D12_EXACT_GI="1", PRIMAL_P1_D3D12_TWIN_AUDIT="1", PRIMAL_D3D12_MEASURED_GEOMETRY="1",
                         PRIMAL_WORLD_LIGHTS="1", PRIMAL_LIGHT_SHADOW_PAGES="16",
                         PRIMAL_WORLD_BOUNCE_SPACING="64", PRIMAL_WORLD_BOUNCE_REUSE="1",
                         PRIMAL_WORLD_BOUNCE_SAMPLES="256")
@@ -456,6 +457,8 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
                      "PRIMAL_VK_PASS_TIMESTAMP_AUDIT", "PRIMAL_VK_BOUNCE_TIMESTAMPS", "PRIMAL_VK_PRESENT_TIMING",
                      "PRIMAL_VK_WORLD_BOUNCE_SPACING", "PRIMAL_VK_WORLD_BOUNCE_REUSE", "PRIMAL_VK_WORLD_BOUNCE_SAMPLES"):
             settings.pop(name, None)
+    else:
+        settings.update(PRIMAL_P1_VULKAN_COMPLETED_SC_RELEASE="1", PRIMAL_P1_VMA_EVENTS="1")
     if cycles:
         settings["PRIMAL_P1_CYCLES"] = str(cycles)
     run = {"case": case, "status": "failed", "frames": frames, "command": [str(args.binary)],
@@ -478,9 +481,10 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
             shaders = json.loads((args.out / "shader-inputs.json").read_text(encoding="utf-8"))
             run["pso_matching_dxil_sha256"] = verify_dxil(text, shaders)
         if fault:
-            run.update(recording_trace(trace), submitted_to_device=fault == "lost-receipt")
+            run.update(recording_trace(trace, run["scene"]["info_queue"]), submitted_to_device=fault == "lost-receipt")
         else:
-            run.update(inspect_trace(trace, case, heap, cycles=cycles, backend=args.backend))
+            run.update(inspect_trace(trace, case, heap, cycles=cycles, backend=args.backend,
+                                     info_queue=run["scene"].get("info_queue")))
         if sample != "both":
             first = report["runs"]["both"]
             adapter, reference = run["adapter_samples"][0], first["adapter_samples"][0]

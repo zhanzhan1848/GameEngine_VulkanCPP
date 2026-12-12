@@ -14,6 +14,8 @@ For each local API, <api>-aa contains cal/freeze.json and blind/report.json.
 Supply <api>-aa-sha256 from the original pre-candidate freeze receipt.
 Use trusted local captures. This checks consistency, not GitHub authenticity,
 binary provenance, linear/reference quality, Windows timing or release readiness.
+Both D3D12 captures need dxil-manifest.json and twin-audit.json. Replay checks
+the recorded DXC tables against submitted reads without rerunning DXC.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ from contextlib import contextmanager
 import gzip
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import sys
@@ -33,7 +35,7 @@ if not __package__:
 from Testing.DynamicGI import verify_p1_timing as timing
 from Tools.RenderBaseline import (aggregate, check_p1_switch_time, check_page_draw, expected_matrix,
                                   p1_fault_recovery as faults, p1_history_replay as history, p1_image_aa,
-                                  p1_sc_readback,
+                                  d3d12_twin_audit as twin, p1_sc_readback,
                                   run_p1_native as native, run_p1_player as player,
                                   run_p1_recreate as recreate, run_p1_stress as stress, run_p1_windows_sponza as win)
 from Tools.RenderBaseline.webgpu_receipt import load_p1_browser_json
@@ -126,7 +128,71 @@ def image(folder, api, case, run, log):
     return result, stress.read_ppm(verify_file(folder / "frame.ppm", photo["sha256"]), extent)
 
 
-def player_job(root, api, label, case, suite, entry, run, windows):
+def record_twin_log(logs, root, path, original, env, psos=None):
+    # Derive each expected path from the case matrix, never from the twin report.
+    modes = ("EXACT_GI", "EXACT_NANITE", "TWIN_AUDIT", "STABLE_TABLES")
+    require(all(env.get("PRIMAL_P1_D3D12_" + mode) == "1" for mode in modes) and
+            env.get("PRIMAL_P1_D3D12_PAGE_AUDIT") != "1", "incorrect D3D12 exact audit mode")
+    remote = PureWindowsPath(original)
+    suffix = ("d3d12", *path.relative_to(root).parts)
+    require(remote.is_absolute() and ".." not in remote.parts and remote.parts[-len(suffix):] == suffix and
+            remote not in logs, "invalid or duplicate D3D12 evidence path")
+    logs[remote] = path, psos
+
+
+def replay_twin(root, logs, shaders):
+    """Replay trusted serialized reflection. No independent DXC or GPU validation."""
+    receipt = root / "twin-audit.json"
+    report = load(receipt)
+    require(report["status"] == "observed" and report["scope"] == "diagnostic_only", "failed D3D12 twin audit")
+    manifest = load(verify_file(root / "dxil-manifest.json", report["manifest_sha256"]))
+    require(manifest["manifest_version"] == 2 and report["dxc"] and report["dxc"] == manifest["tools"]["dxc"],
+            "DXC version differs from manifest")
+    recipes = {r["cso"]: r for r in manifest["shaders"]}
+    require(recipes and len(recipes) == len(manifest["shaders"]) and recipes.keys() == shaders.keys(),
+            "incomplete or duplicate DXIL manifest")
+    index = {}
+    for name, recipe in recipes.items():
+        item = shaders[name]
+        stage, size, fingerprint, sha = (item[k] for k in ("stage", "bytes", "fnv64", "sha256"))
+        require(re.fullmatch(r"(vs|ps|cs|hs|ds|gs)_\d+_\d+", recipe["profile"]) and
+                recipe["profile"].split("_")[0].upper() == stage and recipe["cso_sha256"] == sha and
+                re.fullmatch("[a-f0-9]{64}", sha) and type(size) is int and size > 0 and
+                type(fingerprint) is int and 0 <= fingerprint < 2**64, f"DXIL inventory mismatch for {name}")
+        index.setdefault((stage, size, fingerprint), []).append((name, sha))
+    recorded = {PureWindowsPath(name): row for name, row in report["logs"].items()}
+    actual = {p for p in root.rglob("*.log") if p.name in ("player.log", "render.log")}
+    require(logs and len(recorded) == len(report["logs"]) == len(actual) == len(logs) and
+            logs.keys() == recorded.keys() and actual == {path for path, _ in logs.values()},
+            "incomplete or extra D3D12 audit logs")
+    products, used = report["products"], set()
+    rows = uses = 0
+    for remote, (path, psos) in logs.items():
+        def resolve(stage, size, fingerprint):
+            name, sha = twin.match_product(index, stage, size, fingerprint)
+            require(psos is None or psos.get(name) == sha, f"no matching Sponza PSO for {name}")
+            product = products[name]
+            if name not in used:
+                match({k: product[k] for k in ("stage", "bytes", "fnv64", "sha256")}, shaders[name], name)
+                require(re.fullmatch("[a-f0-9]{64}", product["dump_sha256"]), "invalid DXC dump SHA-256")
+                twin.validate_bindings(product["bindings"])
+                used.add(name)
+            return name, product["bindings"]
+
+        raw = path.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        require(sha == recorded[remote]["sha256"], f"{path} twin log SHA-256 mismatch")
+        replay = twin.inspect(raw.decode(errors="replace"), resolve, require_exact=True)
+        require(replay["status"] == "observed", f"{path} failed exact read replay: {replay['issues']}")
+        match(recorded[remote], dict(replay, sha256=sha), f"{path} twin replay")
+        rows += replay["counts"]["exact_rows"]
+        uses += replay["counts"]["exact_uses"]
+    require(used == set(products), "unreferenced DXIL reflection")
+    return dict(report_sha256=native.digest(receipt), manifest_sha256=report["manifest_sha256"],
+                logs=len(logs), products=len(used), exact_rows=rows, exact_uses=uses, reflection_recomputed=False)
+
+
+def player_job(root, api, label, case, suite, entry, run, windows, twin_logs):
     folder, inputs = root / label, root / "inputs"
     data = load(verify_file(folder / "result.json", run["result_sha256"]))
     require(not run["unmet"] and (run["suite"], run["entry"]) == (suite, entry), "incomplete Player job")
@@ -154,6 +220,7 @@ def player_job(root, api, label, case, suite, entry, run, windows):
         path = path / "player.log"
         result = player.audit_player_log(path, api, case, route, suite, 20 if case == "both" and suite == "room" else 0)
         if api == "d3d12":
+            record_twin_log(twin_logs, root, path, run["players"][key]["log"], run["environment"])
             log = path.read_text(encoding="utf-8", errors="replace")
             require("adapter=hw)" in log and "adapter=WARP" not in log and "debug layer enabled" in log,
                     "Player hardware or debug layer unavailable")
@@ -241,6 +308,8 @@ class Audit:
             require(win.GPU.fullmatch(r["adapter"]) if api == "d3d12" else r["adapter"] == MAC, "page adapter")
             require(r.get("status") == "observed", "collector rejected page draw")
             check_page_draw.verify(log, r["exit_code"], api, r["adapter"])
+            if api == "d3d12":
+                match(native.d3d12_validation(log), r["info_queue"], "page InfoQueue")
             return
         require(r["phase"] == "P1", "unexpected phase")
         scopes = dict(images="native_sponza_rgb8", cycles="native_sponza_switch_stress",
@@ -282,6 +351,13 @@ class Audit:
             self.inputs[where]["shader_cross_check"] = player.verify_player_shaders(
                 root, scene, self.sha, api, windows=bool(sub),
                 world_shaders=(self.base / other).resolve() if other else None)
+            if api == "d3d12":
+                # verify_player_shaders ties the deployed inventory and the DXC
+                # build receipt to both audit manifests. Require a non-legacy build.
+                require(self.inputs[where]["shader_cross_check"]["build"] == "dxil",
+                        "missing Player DXC build receipt")
+                shared = load(scene / "report.json")
+                shaders = load(verify_file(scene / "shader-inputs.json", shared["shader_inputs_sha256"]))
             self.bind("Player packages", r["packages"], where)
             match(player.package_hashes(root / "inputs", player.SCRIPTS), r["packages"], "portable packages")
             if sub:
@@ -357,7 +433,7 @@ class Audit:
             match(scene, control["scene"], "D3D12 control scene")
             match(scene, run["scene"], "D3D12 fault scene")
             match(win.verify_dxil(log, shaders), run["pso_matching_dxil_sha256"], "DXIL")
-            for field, value in win.recording_trace(verify_file(folder / "p1.jsonl", run["p1.jsonl_sha256"])).items():
+            for field, value in win.recording_trace(verify_file(folder / "p1.jsonl", run["p1.jsonl_sha256"]), scene["info_queue"]).items():
                 match(value, run[field], mode + " " + field)
 
     def replay_runs(self, r, root, api, role, where, shaders, windows):
@@ -375,6 +451,7 @@ class Audit:
                 if api == "d3d12":
                     self.replay_recording_failures(r, root, shaders, where)
         require(set(jobs) == set(r["runs"]), "incomplete case matrix")
+        twin_logs = {}
         for label, (case, *args) in jobs.items():
             folder, run = root / label, r["runs"][label]
             match(load(folder / "run.json"), run, label + " report")
@@ -385,7 +462,7 @@ class Audit:
                     [env["PRIMAL_P1_SC"], env["PRIMAL_P1_NANITE"]] == [str(int(v)) for v in native.CASES[case]],
                     label + " unexpected fallback, policy or exit")
             if role == "player":
-                player_job(root, api, label, case, *args, run, windows)
+                player_job(root, api, label, case, *args, run, windows, twin_logs)
                 continue
             log = verify_file(folder / "render.log", run["render.log_sha256"]).read_text(encoding="utf-8", errors="replace")
             trace = verify_file(folder / "p1.jsonl", run["p1.jsonl_sha256"])
@@ -394,9 +471,13 @@ class Audit:
                 require(env["RHI_TEST_PLATFORM"] == api and (folder / "exit-code.txt").read_text().strip() == "0",
                         "Windows API mismatch or process failure")
                 scene, heap = win.scene(log, env, self.adapter(run, where))
-                result = win.inspect_trace(trace, case, heap, cycles=20 if label == "stress" else 0, backend=api)
+                result = win.inspect_trace(trace, case, heap, cycles=20 if label == "stress" else 0, backend=api,
+                                           info_queue=scene.get("info_queue"))
                 if api == "d3d12":
-                    match(win.verify_dxil(log, shaders), run["pso_matching_dxil_sha256"], "DXIL")
+                    psos = win.verify_dxil(log, shaders)
+                    match(psos, run["pso_matching_dxil_sha256"], "DXIL")
+                    original = PureWindowsPath(env["PRIMAL_P1_TRACE"]).with_name("render.log")
+                    record_twin_log(twin_logs, root, folder / "render.log", original, env, psos)
             else:
                 if api == "vulkan":
                     require(log.count("[VulkanDevice] Picked physical device:") == 1 and
@@ -434,6 +515,10 @@ class Audit:
                     result.pop("indirect_payload_readback")
             match(scene, run["scene"], "scene")
             match(result, {k: run[k] for k in result}, label + " ledger")
+        if api == "d3d12":
+            proof = replay_twin(root, twin_logs, shaders)
+            self.inputs[where]["exact_reads"] = proof
+            self.bind("DXC manifest", proof["manifest_sha256"], where)
 
     def run(self):
         with self.checking("ci"):
@@ -467,7 +552,8 @@ class Audit:
                 require(status == "within_limits", f"{status}: {gates}")
         return dict(scope="pc_cross_check_only", sha=self.sha, p1_signed_off=False, inputs=self.inputs, gaps=self.gaps,
                     outside_scope=["independent executable provenance", "Metal SC candidate (fallback only)",
-                                   "reference and linear image approval", "DXIL twin audit", "Windows performance",
+                                   "reference and linear image approval", "independent DXIL bytecode and reflection verification",
+                                   "Windows performance",
                                    "physical device identity for Metal and D3D12 Player", "release sign-off"])
 
 

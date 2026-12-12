@@ -26,9 +26,8 @@ def verify(log: str, exit_code: int, backend: str, adapter: str) -> None:
     devices = re.findall(r"\[P1PageDevice\] backend=(\w+) hardware=1 adapter=([^\r\n]+)", log)
     if not adapter or devices != ([] if backend == "vulkan" else [(backend, adapter)]):
         raise ValueError("page draw adapter did not match")
-    if backend == "d3d12" and ("[D3D12:init] stage 1.2 debug layer enabled" not in log or
-            len(re.findall(r"\[P1InfoQueue\] before_filters denied=0 discarded=0 stored=\d+", log)) != 1):
-        raise ValueError("missing D3D12 validation or incomplete InfoQueue")
+    if backend == "d3d12":
+        native.d3d12_validation(log)
     if re.search(r"severity=(?:ERROR|CORRUPTION)|validation error|device (?:lost|removed|hung)|"
                  r"GPU (?:page )?fault|storage filter denied|message count limit dropped|"
                  r"\[Metal(?:CB|EncoderError)\]|MTLCommandBufferErrorDomain|"
@@ -95,6 +94,8 @@ def main(argv=None) -> int:
                 raise ValueError("source checkout contains tracked changes or untracked sources")
             check_command(log, args.binary, args.backend)
             result["binary_sha256"] = native.digest(args.binary)
+        if args.backend == "d3d12":
+            result["info_queue"] = native.d3d12_validation(log)
         verify(log, args.exit_code, args.backend, args.adapter)
         result.update(status="observed", verified_page_draws=15, verified_detached_draws=1)
     except (OSError, ValueError, subprocess.SubprocessError) as error:

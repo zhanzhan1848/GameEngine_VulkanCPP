@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from Tools.RenderBaseline.test_p1_info_queue import queue_log
 from unittest.mock import patch
 
 from Tools.RenderBaseline import run_p1_player as player
@@ -27,7 +28,7 @@ def log_text(backend="metal", case="both", entry="internal", suite="room"):
     lines.append("[P1PlayerDevice] hardware=1 adapter=Example GPU")
     if backend == "d3d12":
         lines += ["[D3D12:init] stage 1.2 debug layer enabled", "[D3D12:init] FL=c200 adapter=hw)",
-                  "[D3D12:init] FL=c100 adapter=hw)", "[P1InfoQueue] before_filters denied=0 discarded=0 stored=8"]
+                  "[D3D12:init] FL=c100 adapter=hw)", queue_log()]
     if backend == "vulkan":
         lines.append("Initialized with validation layers enabled.")
     if sc and not deferred:

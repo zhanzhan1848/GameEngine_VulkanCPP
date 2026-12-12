@@ -1,5 +1,6 @@
 """Fault injection for the desktop evidence join. Fixtures never stand in for a native run."""
 from contextlib import redirect_stderr
+from copy import deepcopy
 import gzip
 import hashlib
 import io
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from Tools.RenderBaseline import check_p1_pc as pc
+from Tools.RenderBaseline import check_p1_pc as pc, test_d3d12_twin_audit as reads
 from Tools.RenderBaseline import test_check_page_draw as pages, test_p1_stress as stress, test_render_baseline as baseline
 
 
@@ -94,6 +95,7 @@ class PCProof(unittest.TestCase):
         path = self.root / "page-draw.log"
         path.write_text(pages.fixture().replace("adapter=GPU", "adapter=" + adapter), encoding="utf-8")
         r = dict(sha=self.sha, backend="d3d12", adapter=adapter, exit_code=0, status="observed",
+                 info_queue=pc.native.d3d12_validation(path.read_text()),
                  log_sha256=pc.native.digest(path), binary_sha256="a" * 64,
                  tracked_changes=[], untracked_sources=[], worktree_status=["?? out/", "?? ci-out/"], worktree_dirty=True)
         self.put("report.json", r)
@@ -181,6 +183,124 @@ class PCProof(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, message), pc.captures(self.root, "linear"):
                 self.fail("accepted bad archived payload")
         self.assertFalse((self.root / name).exists())
+
+    def twin_fixture(self, player=False):
+        env = {"PRIMAL_P1_D3D12_" + key: "1" for key in ("EXACT_GI", "EXACT_NANITE", "TWIN_AUDIT", "STABLE_TABLES")}
+        sha = "6" * 64
+        recipe = dict(cso=reads.ATLAS, profile="cs_6_0", cso_sha256=sha)
+        manifest = dict(manifest_version=2, tools=dict(dxc="DXC"), shaders=[recipe])
+        digest = pc.native.digest(self.put("dxil-manifest.json", manifest))
+        item = dict(stage="CS", bytes=64, fnv64=1, sha256=sha)
+        product = dict(item, dump_sha256="a" * 64, bindings=reads.reflect()("CS", 64, 1)[1])
+        report = dict(status="observed", scope="diagnostic_only", dxc="DXC", manifest_sha256=digest,
+                      logs={}, products={reads.ATLAS: product})
+        expected = {}
+        for case in ("A", "both"):
+            relative = f"inputs/onscreen-{case}-room-internal/player.log" if player else f"{case}/render.log"
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            original = "C:/ci/capture/d3d12/" + relative
+            pc.record_twin_log(expected, self.root, path, original, env, None if player else {reads.ATLAS: sha})
+            text = case + "\n" + reads.exact_log()
+            path.write_bytes(text.encode())
+            report["logs"][original] = dict(pc.twin.inspect(text, reads.reflect()), sha256=pc.native.digest(path))
+        self.put("twin-audit.json", report)
+        return expected, {reads.ATLAS: item}, report, env
+
+    def test_exact_audit_replays_expected_logs_and_ignores_fault_hosts(self):
+        expected, shaders, report, _ = self.twin_fixture()
+        (self.root / "discard").mkdir()
+        (self.root / "discard/fault.log").write_bytes(b"injected failure")
+        result = pc.replay_twin(self.root, expected, shaders)
+        self.assertEqual((result["logs"], result["products"], result["exact_rows"], result["exact_uses"]), (2, 1, 2, 6))
+        self.assertFalse(result["reflection_recomputed"])
+        path, psos = next(iter(expected.values()))
+        psos.clear()
+        with self.assertRaisesRegex(ValueError, "Sponza PSO"):
+            pc.replay_twin(self.root, expected, shaders)
+        psos[reads.ATLAS] = shaders[reads.ATLAS]["sha256"]
+        path.write_bytes(path.read_bytes() + b"modified")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            pc.replay_twin(self.root, expected, shaders)
+
+    def test_exact_audit_checks_environment_and_full_relocated_paths(self):
+        expected, shaders, report, env = self.twin_fixture(player=True)
+        self.assertEqual(pc.replay_twin(self.root, expected, shaders)["logs"], 2)
+        original, (path, _) = next(iter(expected.items()))
+        for key in env:
+            with self.subTest(mode=key), self.assertRaisesRegex(ValueError, "mode"):
+                pc.record_twin_log({}, self.root, path, original, dict(env, **{key: "0"}))
+        with self.assertRaisesRegex(ValueError, "path"):
+            pc.record_twin_log({}, self.root, path, "C:/ci/d3d12/other/player.log", env)
+        for key in (None, "C:/ci/d3d12/other/player.log", str(original)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "audit logs"):
+                modified = deepcopy(report)
+                entry = modified["logs"].pop(next(iter(modified["logs"])))
+                if key:
+                    modified["logs"][key] = entry
+                    if key == str(original):
+                        modified["logs"][key.lower()] = entry
+                self.put("twin-audit.json", modified)
+                pc.replay_twin(self.root, expected, shaders)
+        self.put("twin-audit.json", report)
+        (self.root / "player.log").write_bytes(b"unreported run")
+        with self.assertRaisesRegex(ValueError, "audit logs"):
+            pc.replay_twin(self.root, expected, shaders)
+
+    def test_exact_audit_never_trusts_success_or_unverified_products(self):
+        expected, shaders, report, _ = self.twin_fixture()
+        for change in ("status", "scope", "manifest_sha256", "dxc", "sha256", "bytes", "fnv64", "stage",
+                       "dump_sha256", "binding", "overlap", "unused", "detail", "summary", "raw"):
+            modified = deepcopy(report)
+            product = modified["products"][reads.ATLAS]
+            entry = next(iter(modified["logs"].values()))
+            if change in modified:
+                modified[change] = "incorrect"
+            elif change in product:
+                product[change] = "invalid"
+            elif change == "binding":
+                product["bindings"][1]["first"] = 5
+            elif change == "overlap":
+                product["bindings"].append(product["bindings"][0])
+            elif change == "unused":
+                modified["products"]["Another.cso"] = product
+            elif change == "detail":
+                entry["exact"][0]["offset"] += 1
+            elif change == "summary":
+                entry["counts"]["submitted"] += 1
+            elif change == "raw":
+                path, _ = next(iter(expected.values()))
+                path.write_bytes(reads.exact_log().replace("invalid=0", "invalid=1").encode())
+                entry["sha256"] = pc.native.digest(path)
+            self.put("twin-audit.json", modified)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                pc.replay_twin(self.root, expected, shaders)
+
+    def test_exact_audit_rechecks_stable_heap_after_log_rehash(self):
+        expected, shaders, report, _ = self.twin_fixture()
+        path, _ = next(iter(expected.values()))
+        entry = next(iter(report["logs"].values()))
+        for heap in ("", reads.HEAP * 2, reads.HEAP.replace("stableTables=1", "stableTables=0")):
+            path.write_bytes(reads.exact_log().replace(reads.HEAP, heap).encode())
+            entry["sha256"] = pc.native.digest(path)
+            self.put("twin-audit.json", report)
+            with self.subTest(heap=heap), self.assertRaisesRegex(ValueError, "stableTables=1"):
+                pc.replay_twin(self.root, expected, shaders)
+
+    def test_exact_audit_checks_manifest_against_real_inventory(self):
+        expected, shaders, report, _ = self.twin_fixture()
+        with self.assertRaisesRegex(ValueError, "inventory mismatch"):
+            pc.replay_twin(self.root, expected, {reads.ATLAS: dict(shaders[reads.ATLAS], sha256="f"*64)})
+        manifest = pc.load(self.root / "dxil-manifest.json")
+        other = dict(manifest["shaders"][0], cso="Another.cso", cso_sha256="b"*64)
+        manifest["shaders"].append(other)
+        report["manifest_sha256"] = pc.native.digest(self.put("dxil-manifest.json", manifest))
+        self.put("twin-audit.json", report)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            pc.replay_twin(self.root, expected, shaders)
+        shaders["Another.cso"] = dict(shaders[reads.ATLAS], sha256=other["cso_sha256"])
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            pc.replay_twin(self.root, expected, shaders)
 
     def test_dispatch_replays_original_receipts_and_detects_tamper(self):
         # Exercise the repository's own P1 Windows and browser fault fixtures.

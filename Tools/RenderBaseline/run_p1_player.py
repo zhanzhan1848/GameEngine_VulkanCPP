@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from collections import Counter
 import json
 import os
@@ -12,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 if __package__:
     from . import run_p1_native as native
@@ -94,8 +96,11 @@ def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str
     adapter = adapters[0].strip() if len(adapters) == 1 else ""
     if not adapter or log.count("[P1PlayerDevice]") != 1:
         unmet.append("missing or ambiguous Player hardware identity")
-    if backend == "d3d12" and not native.d3d12_validation_complete(log):
-        unmet.append("missing D3D12 hardware validation or incomplete InfoQueue")
+    if backend == "d3d12":
+        try:
+            diagnostics["info_queue"] = native.d3d12_validation(log)
+        except ValueError as error:
+            unmet.append(f"incomplete InfoQueue: {error}")
     if cycles and (case != "both" or suite != "room" or cycles != 20):
         raise ValueError("cycling requires 20 combined-policy room rounds")
     frames = FRAMES[suite] + (WARMUP + STEPS * cycles if cycles else 0)
@@ -461,7 +466,7 @@ def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dic
                     PRIMAL_SHADER_ROOT=str(args.shader_root), PYTHONUTF8="1")
     if args.backend == "d3d12":
         settings.update(PRIMAL_D3D12_VALIDATION="1", PRIMAL_D3D12_ERROR_LOG="1", PRIMAL_P1_D3D12_EXACT_NANITE="1",
-                        PRIMAL_P1_D3D12_TWIN_AUDIT="1")
+                        PRIMAL_P1_D3D12_STABLE_TABLES="1", PRIMAL_P1_D3D12_EXACT_GI="1", PRIMAL_P1_D3D12_TWIN_AUDIT="1")
         if name == "A" and suite == "room":
             settings.update(PRIMAL_D3D12_UPLOAD_TRACE="1", PRIMAL_D3D12_FRAME_TRACE="1")
     if suite == "lights":
@@ -489,9 +494,22 @@ def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dic
     output, errors = directory / "result.json", directory / "stderr.log"
     try:
         # The source scripts own their per-Player timeouts and quality gates.
-        with output.open("wb") as stdout, errors.open("wb") as stderr:
-            p = subprocess.run(command, cwd=native.ROOT, env={**clean_environment(), **settings},
-                               stdout=stdout, stderr=stderr)
+        env = {**clean_environment(), **settings}
+        # Only export crash snapshots from this isolated subprocess tree.
+        scratch = tempfile.TemporaryDirectory(prefix="p1-player-") if os.name == "nt" else nullcontext()
+        with scratch as tmp, output.open("wb") as stdout, errors.open("wb") as stderr:
+            if tmp:
+                env["TEMP"] = env["TMP"] = tmp
+            try:
+                p = subprocess.run(command, cwd=native.ROOT, env=env,
+                                   stdout=stdout, stderr=stderr)
+            finally:
+                if tmp:
+                    for snapshot in Path(tmp).glob("primal-crash-*"):
+                        if (re.fullmatch(r"primal-crash-[0-9]+", snapshot.name)
+                                and not snapshot.is_symlink() and snapshot.is_file()):
+                            (directory / "crash").mkdir(exist_ok=True)
+                            shutil.copyfile(snapshot, directory / "crash" / snapshot.name)
         result["returncode"] = p.returncode
         if p.returncode:
             raise ValueError(f"{SCRIPTS[suite]} returned {p.returncode}, see {errors}")

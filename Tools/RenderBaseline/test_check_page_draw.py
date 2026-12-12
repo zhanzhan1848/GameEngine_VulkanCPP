@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from Tools.RenderBaseline.test_p1_info_queue import queue_log
 from unittest.mock import patch
 
 from Tools.RenderBaseline import check_page_draw as pages
@@ -18,7 +19,7 @@ def fixture(backend="d3d12"):
         lines[:1] = ["[VulkanDevice] Picked physical device: GPU",
                      "[VulkanDevice] Initialized with validation layers enabled."]
     if backend == "d3d12":
-        lines += ["[D3D12:init] stage 1.2 debug layer enabled", "[P1InfoQueue] before_filters denied=0 discarded=0 stored=8"]
+        lines += ["[D3D12:init] stage 1.2 debug layer enabled", "[D3D12:init] FL=c100 adapter=hw)", queue_log()]
     for variant in range(3):
         span = variant == 2
         prefix = "[P1NaniteSpan] pages=3 page_size=64" if span else "[P1Nanite]"

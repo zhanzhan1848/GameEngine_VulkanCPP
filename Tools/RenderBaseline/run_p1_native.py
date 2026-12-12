@@ -57,14 +57,40 @@ def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
-def d3d12_validation_complete(log: str) -> bool:
-    """Feature-level fallback may try several hardware levels before one succeeds."""
-    return ("[D3D12:init] stage 1.2 debug layer enabled" in log and "adapter=hw)" in log and
-            log.count("[P1InfoQueue]") == 1 and bool(re.search(
-                r"\[P1InfoQueue\] before_filters denied=0 discarded=0 stored=\d+\b", log)) and
-            not re.search(r"DXGI_ERROR_|ID3D12InfoQueue unavailable|severity=(?:CORRUPTION|ERROR)|"
-                          r"storage filter denied|message count limit dropped|adapter=WARP|"
-                          r"InfoQueue validation failed|hr=0x8[0-9a-f]{7}", log, re.I))
+def d3d12_validation(log: str) -> dict:
+    """Check error/warning coverage independently of all-severity capture."""
+    if ("[D3D12:init] stage 1.2 debug layer enabled" not in log or "adapter=hw)" not in log or
+            re.search(r"DXGI_ERROR_|ID3D12InfoQueue unavailable|severity=(?:CORRUPTION|ERROR)|"
+                      r"storage filter denied|message count limit dropped|adapter=WARP|"
+                      r"InfoQueue validation failed|hr=0x8[0-9a-f]{7}", log, re.I)):
+        raise ValueError("missing hardware validation or D3D12 error")
+    # The SDK storage filter is captured before any application filter push.
+    # Severity 3 is D3D12_MESSAGE_SEVERITY_INFO. No IDs, categories, other
+    # severities, additional filter layers or later losses may be hidden.
+    tags = ("[P1StorageFilter]", "[P1InfoQueue]", "[P1ValidationEnd]")
+    found = [(line, tag) for line in log.splitlines() for tag in tags if tag in line]
+    if [tag for _, tag in found] != [tags[0], tags[1], tags[0], tags[2]]:
+        raise ValueError("missing, duplicate or unordered InfoQueue evidence")
+    common = r" allow categories=- severities=- ids=- deny categories=- severities="
+    counts = r" denied=(\d+) discarded=0 stored=(\d+)"
+    patterns = (r"initial depth=1" + common + r"(3|-) ids=-" + counts,
+                "before_filters" + counts, r"installed depth=2" + common + "- ids=-" + counts,
+                r"checks=([1-9]\d*) denied=(\d+) discarded=0 unreadable=0 warnings=(\d+) errors=0")
+    rows = []
+    for (line, tag), pattern in zip(found, patterns):
+        match = re.fullmatch(r"(?:\d+: )?(?:\[PRIMAL:INFO\]\[RHI\.D3D12\] )?" +
+                             re.escape(tag) + " " + pattern, line.strip())
+        if not match:
+            raise ValueError(f"invalid or incomplete {tag} record")
+        rows.append(match.groups())
+    severity, denied, stored = rows[0]
+    checks, final, warnings = rows[3]
+    if ((denied, stored) != rows[1] or rows[2] != rows[1] or final != denied or
+            (int(denied) and severity != "3") or int(checks) < 2):
+        raise ValueError("unexpected or unaccounted InfoQueue loss")
+    return dict(initial_denied=int(denied), initial_severity="INFO" if severity == "3" else None,
+                warnings=int(warnings), errors=0, checks=int(checks), error_coverage=True,
+                all_messages_retained=int(denied) == 0)
 
 
 # Only these persistent Windows workflow build roots can accompany the

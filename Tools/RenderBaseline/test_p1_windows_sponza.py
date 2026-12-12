@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from Tools.RenderBaseline.test_p1_info_queue import queue_log
 from unittest.mock import patch
 
 from Tools.RenderBaseline import run_p1_windows_sponza as win
@@ -42,7 +43,7 @@ def d3d_log():
     log = LOG.replace("[VulkanDevice] Picked physical device:", "[Part30.4] D3D12 device:").replace(
         "[VulkanDevice] Initialized with validation layers enabled.",
         "[D3D12:init] stage 1.2 debug layer enabled\n[D3D12:init] stage 3.1 D3D12CreateDevice (FL=0xc000, adapter=hw)\n"
-        "[P1InfoQueue] before_filters denied=0 discarded=0 stored=8")
+        + queue_log())
     log = "\n".join(line for line in log.splitlines() if "[VK-MEMBUDGET]" not in line)
     return log
 

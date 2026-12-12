@@ -721,7 +721,8 @@ jobs:
             $rc = $LASTEXITCODE
             # Record the DXIL and binding evidence even on a failed image gate.
             if ($api -eq 'd3d12') {
-              & $python -B Tools/RenderBaseline/d3d12_twin_audit.py --shader-dir EngineTest/shaders/d3d12 --log $evidence --out (Join-Path $evidence 'twin-audit.json')
+              Copy-Item -LiteralPath EngineTest/shaders/d3d12/manifest.json -Destination (Join-Path $evidence 'dxil-manifest.json')
+              & $python -B Tools/RenderBaseline/d3d12_twin_audit.py --require-exact --shader-dir EngineTest/shaders/d3d12 --log $evidence --out (Join-Path $evidence 'twin-audit.json')
               if ($LASTEXITCODE -ne 0) { $bad = 1 }
             }
             try {
@@ -824,7 +825,8 @@ jobs:
           # error or if the sampled DXGI margin cannot cover two SC generations.
           & $python -B Tools/RenderBaseline/run_p1_windows_sponza.py --binary $exe --backend d3d12 --d3d12-matrix --expected-sha $env:GITHUB_SHA --out $out
           $sceneRC = $LASTEXITCODE
-          & $python -B Tools/RenderBaseline/d3d12_twin_audit.py --shader-dir EngineTest/shaders/d3d12 --log $out --out (Join-Path $out 'twin-audit.json')
+          Copy-Item -LiteralPath EngineTest/shaders/d3d12/manifest.json -Destination (Join-Path $out 'dxil-manifest.json')
+          & $python -B Tools/RenderBaseline/d3d12_twin_audit.py --require-exact --shader-dir EngineTest/shaders/d3d12 --log $out --out (Join-Path $out 'twin-audit.json')
           if ($sceneRC -ne 0 -or $LASTEXITCODE -ne 0) { throw 'P1 D3D12 Sponza lifecycle or DXIL audit failed, see the per-run evidence' }
           $report = Get-Content -Raw -Encoding UTF8 -LiteralPath "$out/report.json" | ConvertFrom-Json
           if ($report.sha -cne $env:GITHUB_SHA -or $report.binary_sha256 -ne $hash -or
