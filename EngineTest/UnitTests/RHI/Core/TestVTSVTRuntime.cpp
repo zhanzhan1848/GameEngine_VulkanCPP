@@ -13,6 +13,7 @@
  */
 
 #include "../../TestFramework.h"
+#include "../../Graphics/VTStreamingTest.h"
 #include "VTBaker.h"
 #include "Graphics/VirtualTexture/VirtualTextureSystem.h"
 #include "Graphics/VirtualTexture/VTStreamingRGPass.h"
@@ -1200,9 +1201,12 @@ TestResult TestVTSVT_FilterQuality() {
         TEST_ASSERT(vt != ~0u, "register A");
         sys.prefetch_page(vt, 0, 0, 0);
         sys.prefetch_rect(vt, 0.5f, 0.5f, 0.75f);
-        for (u32 i = 0; i < 10 && sys.stats().resident_pages < 5; ++i) sys.update(i);
-        std::cout << "[VTSys] prefetch: resident=" << sys.stats().resident_pages << std::endl;
+        const auto prefetch = DrivePrefetch(sys, 0, 10, 5);
+        std::cout << "[VTSys] prefetch: resident=" << sys.stats().resident_pages
+                  << " pending=" << sys.stats().pending_requests << std::endl;
+        TEST_ASSERT(prefetch != PrefetchState::WorkerTimeout, "SVT worker did not finish prefetch");
         TEST_ASSERT_EQ(5u, sys.stats().resident_pages, "prefetch drives residency");
+        TEST_ASSERT(prefetch == PrefetchState::Complete, "prefetch upload queue drained");
         sys.prefetch_rect(vt, 0.5f, 0.5f, 1.0f);
         for (u32 i = 0; i < 3; ++i) sys.update(100 + i);
         TEST_ASSERT_EQ(0u, sys.stats().pending_requests, "prefetch idempotent");
@@ -1353,13 +1357,9 @@ TestResult TestVTSVT_FilterQuality() {
     };
 
     P5 p{};
-    // 收敛:prefetch 驱动(注意 frame 计数独立 — Part A 已推进共享 frame;
-    // 且 release 后 stats_ 残留旧值,先 update 一次刷新)
-    sys.update(frame);
-    for (u32 i = 0; i < 40 && sys.stats().resident_pages < 5; ++i) {
-        if (i == 0) sys.prefetch_rect(vtB, 0.5f, 0.5f, 1.0f);
-        sys.update(frame + 1 + i);
-    }
+    // Always drive at least one update. Release can leave the old count in stats.
+    sys.prefetch_rect(vtB, 0.5f, 0.5f, 1.0f);
+    TEST_ASSERT(DrivePrefetch(sys, 103, 40, 5) == PrefetchState::Complete, "checker prefetch completed");
     TEST_ASSERT_EQ(5u, sys.stats().resident_pages, "checker pages resident");
 
     // 1) filterMode=1(手动双线性):与 CPU 双线性参考比(含页边界)
@@ -1967,8 +1967,8 @@ TestResult TestVTSVT_MixedSizeStress() {
     const u32 mip0Pages = 4 + 16 + 64;      // 三尺寸 mip0 页
     const u32 rootPages = 3;                 // 三 VT 各一 root
     const u32 expectPrefetch = mip0Pages + rootPages;
-    for (u32 i = 0; i < 120 && sys.stats().resident_pages < expectPrefetch; ++i)
-        sys.update(i);
+    TEST_ASSERT(DrivePrefetch(sys, 0, 120, expectPrefetch) == PrefetchState::Complete,
+                "mixed-size prefetch completed");
     std::cout << "[VTSys] mixedStress: resident=" << sys.stats().resident_pages
               << "/" << expectPrefetch << "(mip0+root; mid-mip 按需) pool="
               << sys.stats().pool_pages_used
@@ -2031,7 +2031,9 @@ TestResult TestVTSVT_VelocityPrefetch() {
     float cx = 0.3f, cy = 0.3f, vx = 0.1f, vy = 0.05f;
     const float lookAhead = 1.0f;   // 1 帧外推
     sys.prefetch_rect(vt, cx + vx * lookAhead, cy + vy * lookAhead, 0.2f);
-    for (u32 i = 0; i < 10 && sys.stats().resident_pages < 5; ++i) sys.update(i);
+    // Inclusive rectangle covers mip0 x=0..2, y=0..2, plus the pinned root.
+    TEST_ASSERT(DrivePrefetch(sys, 0, 10, 10) == PrefetchState::Complete,
+                "velocity prefetch completed all nine tiles and root");
 
     std::cout << "[VTSys] velPrefetch: resident=" << sys.stats().resident_pages
               << " (前方区域预取驱动)" << std::endl;

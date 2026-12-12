@@ -96,20 +96,12 @@ bool virtual_texture_system::initialize(RHIDeviceBase* device, const vt_config& 
     worker_ = std::thread([this]() {
         std::unique_lock<std::mutex> lock(stream_mutex_);
         while (!shutdown_requested_) {
-            while (stream_queue_.empty() && !shutdown_requested_)
-                stream_cv_.wait(lock);
-            if (shutdown_requested_) break;
-            // producer VT 检查在 pop 之前 — 弹出即丢失(阶段 1.5 只扫队列)
-            {
-                auto peek = vts_.find(stream_queue_.front().first);
-                if (peek != vts_.end() && peek->second.producer != nullptr) {
-                    // 留给 update 阶段 1.5 GPU 生产;不删 in_flight。
-                    // 解锁让出,避免自旋占满
-                    lock.unlock();
-                    std::this_thread::sleep_for(std::chrono::microseconds(100));
-                    lock.lock();
-                    continue;
-                }
+            if (!has_worker_job_locked()) {
+                // The worker publishes or drops the entire page under this
+                // lock. Releasing the VT cannot recycle its ID mid-decode.
+                stream_cv_.notify_all();
+                stream_cv_.wait(lock, [this] { return shutdown_requested_ || has_worker_job_locked(); });
+                continue;
             }
             const auto [vt_id, page] = stream_queue_.front();
             stream_queue_.pop_front();
@@ -123,7 +115,6 @@ bool virtual_texture_system::initialize(RHIDeviceBase* device, const vt_config& 
                     continue;
                 }
                 const vt_entry& vt = it->second;
-                const bool useAstc = device_->GetDeviceInfo().supportsASTC;
                 for (u32 l = 0; l < vt.layer_count; ++l) {
                     ready_upload up{};
                     up.vt_id = vt_id;
@@ -132,7 +123,7 @@ bool virtual_texture_system::initialize(RHIDeviceBase* device, const vt_config& 
                     up.format = vt.layer_formats[l];
                     const content::vt::vtex_page_index* pi = vt.asset.page_layer(page, l);
                     u64 sz = 0;
-                    const u8* data = pi ? vt.asset.tile_data(*pi, useAstc, sz) : nullptr;
+                    const u8* data = pi ? vt.asset.tile_data(*pi, vt.use_astc, sz) : nullptr;
                     if (!data || sz == 0 || up.format == 0) continue;
                     up.data.resize(sz);
                     std::memcpy(up.data.data(), data, sz);
@@ -156,6 +147,10 @@ bool virtual_texture_system::initialize(RHIDeviceBase* device, const vt_config& 
             }
             if (producedLayers == 0) {
                 stream_in_flight_.erase((u64(vt_id) << 32) | page);
+            } else {
+                // The per-frame budget may split a layered request. Retain
+                // the deduplication key until its final upload is consumed.
+                upload_ready_.back().last_in_request = true;
             }
         }
     });
@@ -291,12 +286,11 @@ u32 virtual_texture_system::register_texture(const u8* vtex_data, u64 vtex_size)
     }
     e.pages_top = std::max<u32>(1, h.width / cfg_.tile_size);
     e.layer_count = std::max(1u, h.reserved[0] ? h.reserved[0] : 1u);
-    const bool useAstc = device_->GetDeviceInfo().supportsASTC;
+    e.use_astc = device_->GetDeviceInfo().supportsASTC;
     for (u32 l = 0; l < e.layer_count; ++l) {
         // 多层容器:BCn 段格式在 reserved[1+l];ASTC 平台全层统一 ASTC 池
-        e.layer_formats[l] = useAstc ? h.astc_format
-                                     : (l == 0 ? h.bcn_format
-                                               : h.reserved[1 + l]);
+        e.layer_formats[l] = e.use_astc ? h.astc_format
+                                        : (l == 0 ? h.bcn_format : h.reserved[1 + l]);
     }
     e.page_layer_bits.assign(total_page_count(e.pages_top), 0);
     e.page_layer_origins.assign(total_page_count(e.pages_top) * 4, 0);
@@ -318,27 +312,23 @@ u32 virtual_texture_system::register_texture(const u8* vtex_data, u64 vtex_size)
     e.id = newId;
     e.resident_page_to_slot.assign(total_page_count(e.pages_top), ~0u);
 
-    u32 id = e.id;
-    {
-        std::lock_guard<std::mutex> g(stream_mutex_);
-        vts_.emplace(id, std::move(e));
-    }
-    // 懒建页池:每层一个(ASTC 平台同格式 → 同池;BCn 平台按层格式分池)。
-    // M5:空数据段(RVT 合成容器,段格式 0)不建池 — 由
-    // register_runtime_texture 按生产格式建
-    if (vts_[id].asset.header().bcn_size > 0 || vts_[id].asset.header().astc_size > 0) {
-        for (u32 l = 0; l < vts_[id].layer_count; ++l) {
-            if (ensure_pool(vts_[id].layer_formats[l]) == ~0u) {
-                release_texture(id);
+    // Create pools on the render thread before publishing the entry. RVT
+    // installs its producer and queues the root in register_runtime_texture.
+    const bool fileBacked = h.bcn_size || h.astc_size;
+    if (fileBacked) {
+        for (u32 l = 0; l < e.layer_count; ++l) {
+            if (ensure_pool(e.layer_formats[l]) == ~0u) {
+                free_page_table_subrect(e.pages_top, e.pt_origin_x, e.pt_origin_y);
                 return ~0u;
             }
         }
     }
-    // root 页(coarsest mip,单页)立即入队 — 采样安全网
-    const u32 rootPage = total_page_count(vts_[id].pages_top) - 1;
-    submit_streaming(id, rootPage);
+    const u32 rootPage = total_page_count(e.pages_top) - 1;
+    std::lock_guard<std::mutex> g(stream_mutex_);
+    vts_.emplace(newId, std::move(e));
+    if (fileBacked) submit_streaming_locked(newId, rootPage);
     stats_.registered = u32(vts_.size());
-    return id;
+    return newId;
 }
 
 u32 virtual_texture_system::register_runtime_texture(u32 width, u32 height,
@@ -401,7 +391,7 @@ u32 virtual_texture_system::register_runtime_texture(u32 width, u32 height,
     {
         std::lock_guard<std::mutex> g(stream_mutex_);
         const u32 rootPage = total_page_count(vts_[id].pages_top) - 1;
-        submit_streaming(id, rootPage);
+        submit_streaming_locked(id, rootPage);
     }
     stats_.registered = u32(vts_.size());
     return id;
@@ -494,6 +484,8 @@ void virtual_texture_system::release_texture(u32 vt_id) {
     drop(upload_ready_);
     drop(upload_pending_);
     stats_.registered = u32(vts_.size());
+    // Removing a producer may expose a queued SVT to the sleeping worker.
+    stream_cv_.notify_all();
 }
 
 ResourceHandle virtual_texture_system::atlas_texture(u32 format_slot) const {
@@ -530,7 +522,7 @@ void virtual_texture_system::prefetch_page(u32 vt_id, u32 mip, u32 px, u32 py) {
         ++stats_.producer_cache_hits;   // M5:请求即命中(免生产)
         return;
     }
-    submit_streaming(vt_id, page);
+    submit_streaming_locked(vt_id, page);
 }
 
 void virtual_texture_system::prefetch_rect(u32 vt_id, float cx, float cy, float r) {
@@ -552,7 +544,7 @@ void virtual_texture_system::prefetch_rect(u32 vt_id, float cx, float cy, float 
                 ++stats_.producer_cache_hits;   // M5:请求即命中
                 continue;
             }
-            submit_streaming(vt_id, page);
+            submit_streaming_locked(vt_id, page);
         }
 }
 
@@ -600,6 +592,7 @@ void virtual_texture_system::update(u32 frame_index) {
                 }
             }
         }
+        if (!producerReqs.empty()) stream_cv_.notify_all();
         for (auto& [pvt, page] : producerReqs) {
             std::lock_guard<std::mutex> g(stream_mutex_);
             auto vit = vts_.find(pvt);
@@ -716,6 +709,7 @@ void virtual_texture_system::update(u32 frame_index) {
         if (up.gpu_direct) {
             // M5:GPU 三 pass 已直写 atlas — 仅做完成记账 + 页表条目
             // (bits 已在阶段 1.5 立即置位;此处只补页表条目)
+            std::lock_guard<std::mutex> g(stream_mutex_);
             auto it2 = vts_.find(up.vt_id);
             if (it2 != vts_.end() && up.page < it2->second.page_layer_bits.size()) {
                 it2->second.page_layer_bits[up.page] |= u8((1u << it2->second.layer_count) - 1u);
@@ -799,6 +793,9 @@ void virtual_texture_system::update(u32 frame_index) {
         device_->DestroyBuffer(staging);
         ++stats_.uploads_this_frame;
 
+        // Publish the residency bits and release the deduplication key
+        // together with respect to prefetch_page/rect. GPU waits are above.
+        std::lock_guard<std::mutex> g(stream_mutex_);
         auto it = vts_.find(up.vt_id);
         if (it != vts_.end() && up.page < it->second.page_layer_bits.size()) {
             // 2.7:层完成位;全层齐才写页表(RGBA 四通道一次写)并记驻留
@@ -823,7 +820,8 @@ void virtual_texture_system::update(u32 frame_index) {
                 ++it->second.resident_count;
             }
         }
-        stream_in_flight_.erase((u64(up.vt_id) << 32) | up.page);
+        if (up.last_in_request)
+            stream_in_flight_.erase((u64(up.vt_id) << 32) | up.page);
     }
 
     // 4. 页表 CS 更新
@@ -941,7 +939,10 @@ void virtual_texture_system::update(u32 frame_index) {
     }
 
     // 5. 统计
-    stats_.pending_requests = u32(stream_queue_.size() + stream_in_flight_.size() + upload_pending_.size());
+    {
+        std::lock_guard<std::mutex> g(stream_mutex_);
+        stats_.pending_requests = u32(stream_queue_.size() + stream_in_flight_.size() + upload_pending_.size());
+    }
     u32 used = 0, total = 0, resident = 0;
     for (const auto& pool : pools_) {
         for (const auto& p : pool.pages)
@@ -992,11 +993,24 @@ void virtual_texture_system::process_feedback(u32 slot) {
             }
             continue;
         }
-        submit_streaming(vt_id, page);
+        submit_streaming_locked(vt_id, page);
     }
 }
 
-void virtual_texture_system::submit_streaming(u32 vt_id, u32 page) {
+bool virtual_texture_system::has_worker_job_locked() const {
+    if (stream_queue_.empty()) return false;
+    const auto it = vts_.find(stream_queue_.front().first);
+    return it == vts_.end() || !it->second.producer;
+}
+
+bool virtual_texture_system::wait_for_streaming(u32 timeout_ms) {
+    if (!device_) return false;
+    std::unique_lock<std::mutex> lock(stream_mutex_);
+    return stream_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+        [this] { return shutdown_requested_ || !has_worker_job_locked(); }) && !shutdown_requested_;
+}
+
+void virtual_texture_system::submit_streaming_locked(u32 vt_id, u32 page) {
     const u64 key = (u64(vt_id) << 32) | page;
     if (stream_in_flight_.count(key)) return;
     stream_in_flight_.insert(key);

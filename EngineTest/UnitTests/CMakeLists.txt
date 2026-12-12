@@ -1377,6 +1377,16 @@ if(BUILD_VTBAKE)
     )
 endif()
 
+if(NOT EMSCRIPTEN)
+    # Real VT worker and queue on the CPU-backed RHI. No shader or baker dependency.
+    add_executable(UnitVTStreamingQueue Graphics/TestVTStreamingQueue.cpp)
+    target_include_directories(UnitVTStreamingQueue PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(UnitVTStreamingQueue PRIVATE Engine)
+    add_test(NAME UnitVTStreamingQueue COMMAND UnitVTStreamingQueue)
+    set_tests_properties(UnitVTStreamingQueue PROPERTIES TIMEOUT 30)
+endif()
+
 # VT M2: SVT 运行时闭环(feedback 驱动流送 + 淘汰;需 Vulkan + astc/zlib)
 if(BUILD_VTBAKE AND ENABLE_VULKAN)
     add_executable(TestVTSVTRuntime

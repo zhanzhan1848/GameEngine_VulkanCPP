@@ -171,6 +171,11 @@ public:
     /// 便利:预取 UV 矩形覆盖的全部 mip0 页(相机前方区域)
     void prefetch_rect(u32 vt_id, float uv_center_x, float uv_center_y, float uv_radius);
 
+    /// Render-thread tool/test wait. True means the CPU worker has yielded
+    /// to update() (queue empty or a producer at its head), not residency.
+    /// Never submits GPU work. False on timeout or shutdown.
+    bool wait_for_streaming(u32 timeout_ms);
+
     /// 帧末在渲染命令缓冲上记录 feedback 回读拷贝,并把 ring fence 挂到提交信息。
     /// 调用方随后 submit si;update() 会在若干帧后轮询到就绪并处理。
     void record_feedback_copy(RHICommandBuffer* cb, u32 frame_index, QueueSubmitInfo& si);
@@ -206,6 +211,7 @@ private:
         // 2.7 多层:层格式(平台选定段)与 per-page 层完成位(L 位全 1 = 驻留)
         u32 layer_count = 1;
         u32 layer_formats[4] = {0, 0, 0, 0};
+        bool use_astc = false;
         IVTProducer* producer = nullptr;   // M5:非空 = 页请求路由到 GPU 生产
         std::vector<u8> page_layer_bits;        // 每页一个位掩码
         std::vector<u32> page_layer_origins;    // 每页 4 槽:层 l 的 atlas origin(x|y<<16)
@@ -243,7 +249,10 @@ private:
 
     // --- feedback / 流送 ---
     void process_feedback(u32 slot);
-    void submit_streaming(u32 vt_id, u32 page);
+    // Both helpers require stream_mutex_. Only the render thread drives
+    // registration, release, update, production and device lifetime.
+    bool has_worker_job_locked() const;
+    void submit_streaming_locked(u32 vt_id, u32 page);
     void evict(u32 needed);
     u32 ensure_pool(u32 format_value);   // 懒建物理池,返回 pool index
 
@@ -282,6 +291,7 @@ private:
         u32 layer = 0;   // 2.7:多层 VT 的层号(页表通道/层池)
         u32 format;
         bool gpu_direct = false;   // M5:GPU 直写已完成,跳过 staging 上传
+        bool last_in_request = false;
         std::vector<u8> data;      // 解压后的 tile 数据(压缩或原始)
         u64 data_size;
         u32 atlas_x, atlas_y;      // 已分配的物理槽位 origin
