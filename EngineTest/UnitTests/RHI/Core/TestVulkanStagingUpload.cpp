@@ -24,6 +24,7 @@
 #include "Graphics/RHI/Platforms/Vulkan/VulkanCommandBuffer.h"
 #include "Graphics/RHI/Platforms/Vulkan/VulkanTexture.h"
 #include "Graphics/RHI/Platforms/Vulkan/VulkanStagingAllocator.h"
+#include "Graphics/RHI/Platforms/Vulkan/VulkanUploadAudit.h"
 #endif
 
 #include "Utils/ImageCompare.h"
@@ -364,11 +365,77 @@ TestResult TestFlushBlockingNoFrameContext() {
     return TestResult::Passed;
 }
 
+// The same two writes run twice. Reserve unused address space (no extra GPU
+// work) so only the second write overflows, with the first blit still pending.
+TestResult TestAuditUploadPair() {
+    DeviceFixture fx;
+    TEST_ASSERT(fx.Init(), "Vulkan device init");
+    constexpr u32 small = 64, large = 1024;
+    constexpr u64 bigBytes = u64(large) * large * 4;
+    auto& pool = fx.vk->GetStagingAllocator();
+    std::vector<u8> data(bigBytes);
+    for (size_t i = 0; i < data.size(); ++i)
+        data[i] = static_cast<u8>(i * 17u + (i >> 11) + (i >> 17));
+    for (unsigned force = 0; force != 2; ++force) {
+        fx.base->BeginFrame();
+        auto a = MakeTexture(fx, small, small, "AuditPrefix");
+        auto b = MakeTexture(fx, large, large, "AuditPayload");
+        TEST_ASSERT(a != handles::INVALID_RESOURCE && b != handles::INVALID_RESOURCE, "upload pair textures");
+        auto* prefix = fx.vk->GetTexture(a);
+        auto* payload = fx.vk->GetTexture(b);
+        auto cmd = fx.base->CreateCommandBuffer(CommandQueueType::Graphics);
+        auto* vcmd = fx.vk->GetCommandBuffer(cmd);
+        TEST_ASSERT(prefix && payload && vcmd && vcmd->Reset() && vcmd->Begin(), "upload recording context");
+        TEST_ASSERT(!pool.HasPendingBlits(), "clean ring");
+        upload_audit::Begin(force ? "ring_overflow" : "ring_normal");
+        auto* audit = upload_audit::active;
+        TEST_ASSERT(audit != nullptr, "upload audit requested");
+        audit->fixture = true;
+        if (force) {
+            audit->reserve = VulkanStagingAllocator::DEFAULT_POOL_SIZE - bigBytes;
+            TEST_ASSERT(pool.Allocate(audit->reserve).cpuPtr, "reserve only, no copy or blit");
+        }
+        const auto uploadStart = upload_audit::Now();
+        TEST_ASSERT(prefix->UpdateData(data.data(), small * small * 4, 0), "queued prefix");
+        TEST_ASSERT(pool.HasPendingBlits(), "prefix pending before second update");
+        TEST_ASSERT(payload->UpdateData(data.data(), bigBytes, 0), "second upload");
+        TEST_ASSERT(pool.HasPendingBlits() == !force && vcmd->End(), "pending normal or drained overflow");
+        if (!force) {
+            // Nothing was encoded in the first recording. The next Begin
+            // consumes both pending blits in one actual queue submission.
+            TEST_ASSERT(vcmd->Reset() && vcmd->Begin() && !pool.HasPendingBlits() && vcmd->End(), "encode pair");
+            audit->command = &audit->ring;
+            TEST_ASSERT(vcmd->Submit(0) && vcmd->WaitForCompletion(), "fenced upload");
+            audit->command = nullptr;
+        }
+        audit->uploadNs = upload_audit::Now() - uploadStart;
+        audit->fixture = false; // Keep readback work out of the upload counters.
+        const auto first = ReadbackTexture(fx, a, small, small);
+        const auto second = ReadbackTexture(fx, b, large, large);
+        TEST_ASSERT(first.size() == small * small * 4 && second.size() == bigBytes, "readback sizes");
+        TEST_ASSERT(!std::memcmp(first.data(), data.data(), first.size()) && second == data,
+                    "both payloads exact, including the flushed prefix");
+        audit->readbackBytes = first.size() + second.size();
+        audit->fingerprint = 14695981039346656037ULL;
+        for (const auto* bytes : {&first, &second})
+            for (const auto byte : *bytes)
+                audit->fingerprint = (audit->fingerprint ^ byte) * 1099511628211ULL;
+        upload_audit::End(*fx.vk);
+        fx.base->DestroyCommandBuffer(cmd);
+        fx.base->DestroyTexture(a);
+        fx.base->DestroyTexture(b);
+        fx.base->EndFrame();
+    }
+    return TestResult::Passed;
+}
+
 void RegisterVulkanStagingUploadTests() {
     auto suite = std::make_shared<TestSuite>("VulkanStagingUploadTests");
     suite->AddTestCase(TestCase("RollingGradient300Frames",   TestRollingGradient300Frames));
     suite->AddTestCase(TestCase("OverflowFallback",           TestOverflowFallback));
     suite->AddTestCase(TestCase("FlushBlockingNoFrameContext", TestFlushBlockingNoFrameContext));
+    if (upload_audit::Requested())
+        suite->AddTestCase(TestCase("AuditUploadPair", TestAuditUploadPair));
     TestRunner::RegisterTestSuite(suite);
 }
 

@@ -12,6 +12,7 @@
 #include "VulkanBuffer.h"
 #include "VulkanDevice.h"
 #include "VulkanHangDiag.h"
+#include "VulkanUploadAudit.h"
 #include "Engine/Common/CoreLogStream.h"
 
 #if defined(ENABLE_VULKAN) && ENABLE_VULKAN
@@ -134,6 +135,16 @@ VulkanBuffer::~VulkanBuffer() {
     destroyImpl();
 }
 
+static upload_audit::Group* UploadGroup(ResourceUsage usage) {
+    auto* s = upload_audit::active;
+    if (!s) return nullptr;
+    if (s->textureStaging) return &s->texture;
+    if (!s->geometry) return nullptr;
+    if (usage == ResourceUsage::VertexBuffer) return &s->vertex;
+    if (usage == ResourceUsage::IndexBuffer) return &s->index;
+    return nullptr;
+}
+
 bool VulkanBuffer::Initialize() {
     if (desc_.size == 0) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanBuffer] Initialize failed: size is 0" << std::endl;
@@ -192,7 +203,10 @@ bool VulkanBuffer::Initialize() {
     allocCI.priority = 0.5f;
 
     VmaAllocationInfo allocInfo{};
+    auto* audit = UploadGroup(desc_.usage);
+    const auto createStart = upload_audit::Start(audit);
     VkResult res = vmaCreateBuffer(allocator, &ci, &allocCI, &vkBuffer_, &allocation_, &allocInfo);
+    if (audit) upload_audit::Record(audit->create, createStart, res);
     if (res != VK_SUCCESS) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanBuffer] vmaCreateBuffer failed: " << res
                   << " size=" << desc_.size << " name='" << (desc_.name ? desc_.name : "") << "'" << std::endl;
@@ -205,8 +219,17 @@ bool VulkanBuffer::Initialize() {
         persistentMappedPtr_ = allocInfo.pMappedData;
         // 显式清零(避免 GPU 在 producer 写之前读到脏数据,与 MetalBuffer 行为一致)
         if (persistentMappedPtr_) {
+            const auto zeroStart = upload_audit::Start(audit);
             std::memset(persistentMappedPtr_, 0, desc_.size);
+            if (audit) upload_audit::Record(audit->zero, zeroStart);
         }
+    }
+
+    if (audit) {
+        // The host's TexStaging buffer feeds an image. Only the vertex and index
+        // buffers in this window are themselves the final geometry destinations.
+        auto& roles = upload_audit::active->textureStaging ? audit->staging : audit->destination;
+        roles[allocInfo.memoryType].Add(allocInfo.size, persistentMappedPtr_);
     }
 
     // Debug label
@@ -292,12 +315,24 @@ bool VulkanBuffer::updateDataImpl(const void* data, u64 size, u64 offset) {
     if (!data || size == 0) return false;
     if (offset > desc_.size || size > desc_.size-offset) return false;
 
+    auto* audit = UploadGroup(desc_.usage);
+    if (audit) {
+        audit->Request(size);
+        if (persistentMappedPtr_) ++audit->mappedWrites;
+        else ++audit->staged;
+    }
+
     // Fast path:persistent-mapped(Dynamic/Staging/Readback)
     if (persistentMappedPtr_) {
+        const auto copyStart = upload_audit::Start(audit);
         std::memcpy(static_cast<u8*>(persistentMappedPtr_) + offset, data, size);
+        if (audit) upload_audit::Record(audit->copy, copyStart);
         // VMA rounds to the non-coherent atom size and skips coherent heaps.
         const auto& vk = static_cast<VulkanDevice&>(device_);
-        return vmaFlushAllocation(vk.GetVmaAllocator(), allocation_, offset, size) == VK_SUCCESS;
+        const auto flushStart = upload_audit::Start(audit);
+        const auto result = vmaFlushAllocation(vk.GetVmaAllocator(), allocation_, offset, size);
+        if (audit) upload_audit::Record(audit->flush, flushStart, result);
+        return result == VK_SUCCESS;
     }
 
     // T4.6.5 part 30.11 (Bug H): slow path — Static/Immutable buffers are
@@ -325,14 +360,22 @@ bool VulkanBuffer::updateDataImpl(const void* data, u64 size, u64 offset) {
     VkBuffer stagingBuf = VK_NULL_HANDLE;
     VmaAllocation stagingAlloc = nullptr;
     VmaAllocationInfo stagingInfo{};
-    if (vmaCreateBuffer(allocator, &stagingCI, &stagingACI,
-                        &stagingBuf, &stagingAlloc, &stagingInfo) != VK_SUCCESS) {
+    const auto stagingStart = upload_audit::Start(audit);
+    const auto stagingResult = vmaCreateBuffer(allocator, &stagingCI, &stagingACI,
+                                                &stagingBuf, &stagingAlloc, &stagingInfo);
+    if (audit) upload_audit::Record(audit->stagingCreate, stagingStart, stagingResult);
+    if (stagingResult != VK_SUCCESS) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanBuffer] updateDataImpl: staging vmaCreateBuffer failed"
                   << " size=" << size << std::endl;
         return false;
     }
+    if (audit) audit->staging[stagingInfo.memoryType].Add(stagingInfo.size, stagingInfo.pMappedData);
+    const auto copyStart = upload_audit::Start(audit);
     std::memcpy(stagingInfo.pMappedData, data, size);
-    vmaFlushAllocation(allocator, stagingAlloc, 0, size);
+    if (audit) upload_audit::Record(audit->copy, copyStart);
+    const auto flushStart = upload_audit::Start(audit);
+    const auto flushResult = vmaFlushAllocation(allocator, stagingAlloc, 0, size);
+    if (audit) upload_audit::Record(audit->flush, flushStart, flushResult);
 
     // 2. One-time-use command buffer on the graphics queue.
     // T4.6.5 part 30.11: each VulkanCommandBuffer owns its own VkCommandPool;
@@ -367,7 +410,7 @@ bool VulkanBuffer::updateDataImpl(const void* data, u64 size, u64 offset) {
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &beginInfo);
+    const auto beginResult = vkBeginCommandBuffer(cmd, &beginInfo);
 
     VkBufferCopy region{};
     region.srcOffset = 0;
@@ -391,18 +434,23 @@ bool VulkanBuffer::updateDataImpl(const void* data, u64 size, u64 offset) {
             | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         0, 0, nullptr, 1, &barrier, 0, nullptr);
 
-    vkEndCommandBuffer(cmd);
+    const auto endResult = vkEndCommandBuffer(cmd);
+    if (audit && (beginResult != VK_SUCCESS || endResult != VK_SUCCESS)) ++upload_audit::active->errors;
 
     // 3. Submit + wait (synchronous — caller expects data ready on return).
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(vkDev.GetGraphicsQueue(), 1, &si, VK_NULL_HANDLE);
+    const auto submitStart = upload_audit::Start(audit);
+    const auto submitResult = vkQueueSubmit(vkDev.GetGraphicsQueue(), 1, &si, VK_NULL_HANDLE);
+    if (audit) upload_audit::Record(audit->submit, submitStart, submitResult);
     {
         // R10 taskC：queueWaitIdle 在队列楔死时无限阻塞；门控看门狗。
         hangdiag::ScopedHangWatch wait("queueWaitIdle", "VulkanBuffer.syncUpload");
-        vkQueueWaitIdle(vkDev.GetGraphicsQueue());
+        const auto waitStart = upload_audit::Start(audit);
+        const auto waitResult = vkQueueWaitIdle(vkDev.GetGraphicsQueue());
+        if (audit) upload_audit::Record(audit->idle, waitStart, waitResult);
     }
 
     vkFreeCommandBuffers(vkDevice, pool, 1, &cmd);

@@ -18,6 +18,7 @@
 #include <vk_mem_alloc.h>
 #include "VulkanAllocationTrace.h"
 #include "VulkanHangDiag.h"
+#include "VulkanUploadAudit.h"
 #endif
 
 #include <iostream>
@@ -406,6 +407,8 @@ bool VulkanTexture::Initialize() {
     }
     TraceAllocation(allocator, allocation_, texDesc_.name.c_str(), true);
     mappedPtr_ = info.pMappedData;
+    if (auto* s = upload_audit::active; s && s->textureDestination)
+        s->texture.destination[info.memoryType].Add(info.size, mappedPtr_);
 
     // === Default VkImageView ===
     // Choose viewType by TextureType:
@@ -594,11 +597,18 @@ bool VulkanTexture::updateDataImpl(const void* data, u64 size, u64 offset) {
     // === P4c-F4: 帧内模式 — staging 队列(下一 cmdbuf Begin 编码,零等待) ===
     // 契约:帧内更新的数据在下一个 command buffer 开始时可见;需要本 cmdbuf
     // 立即可见的调用方应使用无帧上下文的同步路径(资产加载期)。
+    auto* capture = upload_audit::active;
+    auto* audit = capture && capture->fixture ? &capture->fallback : nullptr;
     if (vkDev.IsFrameRecording()) {
         VulkanStagingAllocator& staging = vkDev.GetStagingAllocator();
         VulkanStagingAllocator::Allocation alloc = staging.Allocate(size, 256);
         if (!alloc.overflow) {
+            const auto copyStart = upload_audit::Start(audit);
             std::memcpy(alloc.cpuPtr, data, size);
+            if (audit) {
+                upload_audit::Record(capture->ring.copy, copyStart);
+                capture->ring.Request(size);
+            }
             staging.QueueBlit_Texture(alloc, vkImage_,
                                       /*mipLevel=*/0, /*slice=*/0,
                                       /*origin=*/0, y0, 0,
@@ -622,6 +632,10 @@ bool VulkanTexture::updateDataImpl(const void* data, u64 size, u64 offset) {
         staging.FlushBlocking();
     }
 
+    if (audit) {
+        audit->Request(size);
+        ++audit->staged;
+    }
     // === 立即模式:一次性 staging + one-shot cmdbuf(资产加载期语义) ===
     VkBufferCreateInfo stagingCI{};
     stagingCI.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -635,12 +649,18 @@ bool VulkanTexture::updateDataImpl(const void* data, u64 size, u64 offset) {
     VkBuffer stagingBuf = VK_NULL_HANDLE;
     VmaAllocation stagingAlloc = nullptr;
     VmaAllocationInfo stagingInfo{};
-    if (vmaCreateBuffer(allocator, &stagingCI, &stagingACI,
-                        &stagingBuf, &stagingAlloc, &stagingInfo) != VK_SUCCESS) {
+    const auto stagingStart = upload_audit::Start(audit);
+    const auto stagingResult = vmaCreateBuffer(allocator, &stagingCI, &stagingACI,
+                                                &stagingBuf, &stagingAlloc, &stagingInfo);
+    if (audit) upload_audit::Record(audit->stagingCreate, stagingStart, stagingResult);
+    if (stagingResult != VK_SUCCESS) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanTexture] updateData: staging vmaCreateBuffer failed" << std::endl;
         return false;
     }
+    if (audit) audit->staging[stagingInfo.memoryType].Add(stagingInfo.size, stagingInfo.pMappedData);
+    const auto copyStart = upload_audit::Start(audit);
     std::memcpy(stagingInfo.pMappedData, data, size);
+    if (audit) upload_audit::Record(audit->copy, copyStart);
 
     // 2. transient pool + one-shot cmdbuf(VulkanBuffer 慢路径同款)。
     VkCommandPoolCreateInfo pci{};
@@ -666,7 +686,7 @@ bool VulkanTexture::updateDataImpl(const void* data, u64 size, u64 offset) {
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
+    const auto beginResult = vkBeginCommandBuffer(cmd, &bi);
 
     auto imageBarrier = [&](VkImageLayout oldL, VkImageLayout newL,
                             VkAccessFlags srcAccess, VkPipelineStageFlags srcStage,
@@ -735,15 +755,20 @@ bool VulkanTexture::updateDataImpl(const void* data, u64 size, u64 offset) {
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
             break;
     }
-    vkEndCommandBuffer(cmd);
+    const auto endResult = vkEndCommandBuffer(cmd);
+    if (audit && (beginResult != VK_SUCCESS || endResult != VK_SUCCESS)) ++upload_audit::active->errors;
 
     // 3. submit + wait(同步语义:调用方期望返回后即可采样)。
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(vkDev.GetGraphicsQueue(), 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(vkDev.GetGraphicsQueue());
+    const auto submitStart = upload_audit::Start(audit);
+    const auto submitResult = vkQueueSubmit(vkDev.GetGraphicsQueue(), 1, &si, VK_NULL_HANDLE);
+    if (audit) upload_audit::Record(audit->submit, submitStart, submitResult);
+    const auto waitStart = upload_audit::Start(audit);
+    const auto waitResult = vkQueueWaitIdle(vkDev.GetGraphicsQueue());
+    if (audit) upload_audit::Record(audit->idle, waitStart, waitResult);
 
     vkFreeCommandBuffers(vkDevice, pool, 1, &cmd);
     vkDestroyCommandPool(vkDevice, pool, nullptr);

@@ -21,6 +21,7 @@
 // VMA_IMPLEMENTATION 由 VulkanDevice.cpp 单 TU 提供;此处仅用 vk_mem_alloc.h 声明
 #include <vk_mem_alloc.h>
 #include "VulkanHangDiag.h"
+#include "VulkanUploadAudit.h"
 #endif
 
 #include <iostream>
@@ -128,8 +129,14 @@ VulkanStagingAllocator::Allocation VulkanStagingAllocator::Allocate(u64 size, u6
         return ret;
     }
 
+    auto* s = upload_audit::active;
+    if (s && s->fixture && !s->capacity) {
+        s->capacity = pool.capacity;
+        s->ringAllocation = pool.allocation;
+    }
     u64 alignedOffset = (pool.offset + alignment - 1) & ~(alignment - 1);
     if (alignedOffset + size > pool.capacity) {
+        if (s && s->fixture) ++s->overflows;
         // P4c-F4 overflow 约定(同 Metal):pool 耗尽/单次超容量 → overflow=true,
         // 调用方负责 fallback:先 FlushBlocking() 排干已 queue 的数据,再用
         // 一次性 VMA staging 路径完成本次上传(见 VulkanTexture::updateDataImpl)。
@@ -139,6 +146,7 @@ VulkanStagingAllocator::Allocation VulkanStagingAllocator::Allocate(u64 size, u6
     }
 
     pool.offset = alignedOffset + size;
+    if (s && s->fixture && s->highWater < pool.offset) s->highWater = pool.offset;
     ret.cpuPtr = static_cast<u8*>(pool.mappedPtr) + alignedOffset;
     ret.stagingBuffer = pool.buffer;
     ret.offset = alignedOffset;
@@ -258,6 +266,9 @@ void VulkanStagingAllocator::EncodePendingBlits(VkCommandBuffer cmd) {
 void VulkanStagingAllocator::FlushBlocking() {
     if (!initialized_) return;
     if (pools_[currentFrame_].pending.empty()) return;
+    auto* s = upload_audit::active;
+    auto* audit = s && s->fixture ? &s->ring : nullptr;
+    if (audit) s->pending += pools_[currentFrame_].pending.size();
     if (queue_ == VK_NULL_HANDLE || device_ == VK_NULL_HANDLE) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanStagingAllocator] FlushBlocking: no queue available" << std::endl;
         pools_[currentFrame_].pending.clear();
@@ -287,9 +298,10 @@ void VulkanStagingAllocator::FlushBlocking() {
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
+    const auto beginResult = vkBeginCommandBuffer(cmd, &bi);
     EncodePendingBlits(cmd);
-    vkEndCommandBuffer(cmd);
+    const auto endResult = vkEndCommandBuffer(cmd);
+    if (audit && (beginResult != VK_SUCCESS || endResult != VK_SUCCESS)) ++s->errors;
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -313,8 +325,12 @@ void VulkanStagingAllocator::FlushBlocking() {
             vkQueueWaitIdle(queue_);
         }
     } else {
-        vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(queue_);
+        const auto submitStart = upload_audit::Start(audit);
+        const auto submitResult = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
+        if (audit) upload_audit::Record(audit->submit, submitStart, submitResult);
+        const auto waitStart = upload_audit::Start(audit);
+        const auto waitResult = vkQueueWaitIdle(queue_);
+        if (audit) upload_audit::Record(audit->idle, waitStart, waitResult);
     }
 
     vkFreeCommandBuffers(device_, pool, 1, &cmd);

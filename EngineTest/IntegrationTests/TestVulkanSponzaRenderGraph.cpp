@@ -30,6 +30,7 @@
 #include "Engine/Graphics/RHI/Core/RHITypes.h"
 #include "Engine/Graphics/RHI/Core/RHIMath.h"
 #include "Engine/Graphics/RHI/Platforms/Vulkan/VulkanDevice.h"
+#include "Engine/Graphics/RHI/Platforms/Vulkan/VulkanUploadAudit.h"
 #include "Engine/Graphics/RHI/Platforms/Vulkan/VulkanHangDiag.h"
 #include <vk_mem_alloc.h>
 // F0-11 (D3D12 M0): pass timestamp 审计走平台中立入口（Vulkan 特化经
@@ -122,7 +123,14 @@ ResourceHandle CreateTextureFromData(RHIDeviceBase* device, int w, int h,
     desc.mipLevels = mipLevels;
     desc.usage = TextureUsage::ShaderResource | TextureUsage::CopyDest | TextureUsage::CopySource;
 
+    auto* audit = upload_audit::active;
+    if (audit && !audit->materials) audit = nullptr;
+    if (audit) {
+        ++audit->textureCalls;
+        audit->textureDestination = true;
+    }
     ResourceHandle tex = device->CreateTexture(desc);
+    if (audit) audit->textureDestination = false;
     if (tex == handles::INVALID_RESOURCE) return handles::INVALID_RESOURCE;
 
     const u64 kBytes = (u64)w * h * 4;
@@ -131,12 +139,16 @@ ResourceHandle CreateTextureFromData(RHIDeviceBase* device, int w, int h,
     sdesc.type = BufferType::Raw;
     sdesc.memoryUsage = GPUMemoryUsage::Dynamic;
     sdesc.name = "TexStaging";
+    if (audit) audit->textureStaging = true;
     ResourceHandle staging = device->CreateBuffer(sdesc);
     if (staging == handles::INVALID_RESOURCE) {
+        if (audit) audit->textureStaging = false;
         device->DestroyTexture(tex);
         return handles::INVALID_RESOURCE;
     }
-    if (!device->UpdateBufferData(staging, data, kBytes, 0)) {
+    const bool updated = device->UpdateBufferData(staging, data, kBytes, 0);
+    if (audit) audit->textureStaging = false;
+    if (!updated) {
         device->DestroyBuffer(staging);
         device->DestroyTexture(tex);
         return handles::INVALID_RESOURCE;
@@ -147,8 +159,8 @@ ResourceHandle CreateTextureFromData(RHIDeviceBase* device, int w, int h,
     // （各后端 CreateCommandBuffer 均注册；VulkanDevice::GetCommandBuffer
     // 返回同一对象，后续调用全为基类虚函数，虚表分派不变）。
     RHICommandBuffer* vcmd = rhi::GetCommandBuffer(cmd);
-    vcmd->Reset();
-    vcmd->Begin();
+    const bool reset = vcmd->Reset();
+    const bool begun = vcmd->Begin();
     BufferTextureCopyRegion region{};
     region.bufferOffset = 0;
     region.bufferRowLength = 0;
@@ -158,9 +170,14 @@ ResourceHandle CreateTextureFromData(RHIDeviceBase* device, int w, int h,
     region.imageExtent = { (u32)w, (u32)h, 1 };
     vcmd->CopyBufferToTexture(staging, tex, &region, 1);
     if (mipLevels > 1) vcmd->GenerateMipmaps(tex);
-    vcmd->End();
-    vcmd->Submit(0);
-    vcmd->WaitForCompletion();
+    const bool ended = vcmd->End();
+    if (audit) audit->command = &audit->texture;
+    const bool submitted = vcmd->Submit(0);
+    const bool completed = vcmd->WaitForCompletion();
+    if (audit) {
+        audit->command = nullptr;
+        if (!(reset && begun && ended && submitted && completed)) ++audit->errors;
+    }
     device->DestroyCommandBuffer(cmd);
     device->DestroyBuffer(staging);
     return tex;
@@ -483,6 +500,7 @@ TestVulkanSponzaRenderGraph::~TestVulkanSponzaRenderGraph() {
 }
 
 bool TestVulkanSponzaRenderGraph::Initialize() {
+    const auto auditBegin = upload_audit::Requested() ? upload_audit::Now() : 0;
     std::cout << "[Part30.4] TestVulkanSponzaRenderGraph::Initialize" << std::endl;
 
     // r7 watchdog：最先 arm，覆盖初始化期卡死（LoadSponzaScene 的 cook、
@@ -510,9 +528,17 @@ bool TestVulkanSponzaRenderGraph::Initialize() {
         return false;
     }
     SponzaWatchdogTouch();  // r7: shader 编译/管线创建完成（慢里程碑喂狗）
+    if (auditBegin && device_->GetPlatform() == RHIPlatform::Vulkan)
+        upload_audit::Begin("sponza_init_to_first_end_frame");
+    auto* audit = upload_audit::active;
+    const auto loadStart = upload_audit::Start(audit);
     if (!LoadSponzaScene()) {
         std::cerr << "[Part30.4] LoadSponzaScene failed" << std::endl;
         return false;
+    }
+    if (audit) {
+        audit->begin = auditBegin;
+        audit->loadNs = upload_audit::Now() - loadStart;
     }
     SponzaWatchdogTouch();  // r7: 场景资产 cook/加载完成
     // T4.6.5 part 37: Tier 5 IBL (sunset.hdr environment). Failure is non-fatal —
@@ -558,6 +584,7 @@ bool TestVulkanSponzaRenderGraph::Initialize() {
     }
 #endif
 
+    if (audit) audit->initNs = upload_audit::Now() - auditBegin;
     std::cout << "[Part30.4] Initialization complete — window open, close it to exit."
               << std::endl;
     return true;
@@ -1144,8 +1171,15 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
     if (EnvEnabled("SC_GEOMETRY_SELFTEST") && !RunSCGeometryFirstHitTest(device_)) return false;
 
     SceneDataAdapter adapter;
+    auto* audit = upload_audit::active;
+    if (audit) audit->geometry = true;
+    const auto geometryStart = upload_audit::Start(audit);
     sceneMeshes_ = adapter.LoadRenderItemData(
         device_, modelBuffer.data(), (u32)modelBuffer.size(), std::getenv("PRIMAL_TEST_LIGHT_FILE") != nullptr);
+    if (audit) {
+        audit->geometryNs = upload_audit::Now() - geometryStart;
+        audit->geometry = false;
+    }
     if (sceneMeshes_.empty()) {
         std::cerr << "[Part30.4] LoadRenderItemData returned 0 meshes" << std::endl;
         return false;
@@ -1486,13 +1520,20 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
     };
 
     auto t0 = std::chrono::high_resolution_clock::now();
+    const auto decodeStart = upload_audit::Start(audit);
     auto decodeHandle = primal::jobsystem::JobSystem::ParallelForWithThread(meshCount, decodeJob);
     primal::jobsystem::JobSystem::Wait(decodeHandle);
+    if (audit) audit->decodeNs = upload_audit::Now() - decodeStart;
     auto t1 = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double, std::milli> decodeMs = t1 - t0;
     std::cout << "[Part30.4] Parallel texture decode: " << meshCount
               << " meshes in " << decodeMs.count() << " ms" << std::endl;
 
+    const auto materialsStart = upload_audit::Start(audit);
+    if (audit) {
+        audit->materials = true;
+        audit->sharedLinear = shareLinear;
+    }
     // Serial phase: CreateTextureFromData + material/entity setup.
     // RHI device + MaterialInstance are not thread-safe.
     u32 texLoaded = 0, texFailed = 0;
@@ -1728,6 +1769,11 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         proxy.base_color[1] = avgAlbedo[i][1];
         proxy.base_color[2] = avgAlbedo[i][2];
         scene_.AddProxy(proxy);
+    }
+    if (audit) {
+        audit->materialsNs = upload_audit::Now() - materialsStart;
+        audit->diffuseSources = diffuseByPath[0].size() + diffuseByPath[1].size();
+        audit->materials = false;
     }
     std::cout << "[Part30.4] Textures: diffuse " << texLoaded << " loaded / "
               << texFailed << " fallback; normal " << normalLoaded << " / "
@@ -2175,19 +2221,23 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
                 PRIMAL_LOG_STREAM(Info,"Render") << "[SDFGeometryDecode] authenticated geometry-span decode requested, cache=" << sdfCache << std::endl;
             }
         }
-        if (!offlineSDFMerger_->LoadFromCache(device_, sdfCache.c_str())) {
+        const auto sdfStart = upload_audit::Start(audit);
+        const bool cacheHit = offlineSDFMerger_->LoadFromCache(device_, sdfCache.c_str());
+        if (audit) audit->sdf = cacheHit ? "hit" : "miss";
+        if (!cacheHit) {
             u32 sdfCount = offlineSDFMerger_->LoadFromPipelineModel(pipeModelPath.c_str(), /*signed_encoding=*/true);
             if (sdfCount > 0) {
                 std::cerr << "[Part30.4] Offline SDF loaded: " << sdfCount
                           << " meshes, merging..." << std::endl;
                 if (!offlineSDFMerger_->BuildAndUpload(device_, sdfCache.c_str())) {
                     std::cerr << "[Part30.4] Offline SDF merge/upload failed" << std::endl;
-                }
+                } else if (audit) audit->sdf = "rebuilt";
             } else {
                 std::cerr << "[Part30.4] No offline SDF data found (pipeline model missing?)"
                           << std::endl;
             }
         }
+        if (audit) audit->sdfNs = upload_audit::Now() - sdfStart;
         if (const char* evidencePath=std::getenv("SDF_GPU_EVIDENCE")) {
             if (std::string(evidencePath)==sdfCache || std::getenv("SDF_NO_PROPAGATE") ||
                 std::getenv("OFFLINE_SDF_SEAL") || std::getenv("PRIMAL_OFFLINE_SDF_ZERO")) {
@@ -4063,6 +4113,11 @@ void TestVulkanSponzaRenderGraph::Run() {
         { primal::graphics::cpu_stall_audit::Scope phase("frame.end");renderSystem_.EndFrame(); }
     }
     const double presentMs = timingEnabled ? std::chrono::duration<double,std::milli>(FrameClock::now()-presentStart).count() : 0.0;
+    // The host finished EndFrame. This is not a physical display timestamp.
+    if (frameCount_ == 0 && upload_audit::active && device_->GetPlatform() == RHIPlatform::Vulkan) {
+        if (!submitted) ++upload_audit::active->errors;
+        upload_audit::End(*static_cast<VulkanDevice*>(device_));
+    }
     if (timingEnabled) {
         const auto& f=renderSystem_.GetFrameTiming();const auto& s=pipeline_->GetStats();
         const auto& t=s.passExecutionTimes;
