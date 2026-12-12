@@ -311,6 +311,90 @@ TestResult TestVulkanGlobalSDF_Smoke() {
     return TestResult::Passed;
 }
 
+// This readback runs only after a failed baseline. Never replay or alter the draw.
+template<u32 W, u32 H>
+static bool InspectEmptyD3D12Visibility(RHIDeviceBase& device, const GPUDrivenDrawPipeline& draw,
+                                         const CullingResults& results) {
+    constexpr u64 imageBytes = u64(W) * H * 4;
+    static_assert(W * 4 % 256 == 0 && imageBytes % 512 == 0);
+    struct Input { const char* label; ResourceHandle buffer; u32 words; bool floats{}; };
+    const Input inputs[]{
+        {"indirect", results.indirect_args_buffer, 4},
+        {"compact", results.visible_cluster_list_buffer, 3},
+        {"headers", draw.GetGlobalMeshletBuffer(), 3 * sizeof(RHIMeshlet) / 4},
+        {"cluster_map", draw.GetClusterMapBuffer(), 3 * 4},
+        {"world", draw.GetGlobalInstanceDataBuffer(), 16, true},
+        {"vertex_ids", draw.GetGlobalMeshletVerticesBuffer(), 8},
+        {"triangle_words", draw.GetGlobalMeshletTrianglesBuffer(), 4},
+        {"positions", draw.GetGlobalVertexBuffer(), 9, true},
+    };
+    if (draw.GetTotalMeshletCount() < 3 || draw.GetClusterMapEntryCount() < 3) return false;
+    BufferDesc desc{};
+    desc.size = 2 * imageBytes;
+    desc.type = BufferType::Raw;
+    desc.memoryUsage = GPUMemoryUsage::Readback;
+    desc.name = "P1EmptyVisibility";
+    for (const auto& input : inputs) {
+        u64 available{};
+        if (!device.GetBufferByteSize(input.buffer, available) || available < input.words * 4) return false;
+        desc.size += input.words * 4;
+    }
+    const auto rb = device.CreateBuffer(desc);
+    if (rb == handles::INVALID_RESOURCE) return false;
+    const auto handle = device.CreateCommandBuffer(CommandQueueType::Graphics);
+    auto* cmd = handle == handles::INVALID_COMMAND_BUFFER ? nullptr : rhi::GetCommandBuffer(handle);
+    const auto release = [&] {
+        if (handle != handles::INVALID_COMMAND_BUFFER) device.DestroyCommandBuffer(handle);
+        device.DestroyBuffer(rb);
+    };
+    if (!cmd || !cmd->Reset() || !cmd->Begin()) { release(); return false; }
+    BufferTextureCopyRegion pixels{};
+    pixels.imageSubresource = {0, 0, 1};
+    pixels.imageExtent = {W, H, 1};
+    cmd->CopyTextureToBuffer(draw.GetGBufferAlbedo(), rb, &pixels, 1);
+    pixels.bufferOffset = imageBytes;
+    cmd->CopyTextureToBuffer(draw.GetResolveOutputTexture(), rb, &pixels, 1);
+    u64 offset = 2 * imageBytes;
+    for (const auto& input : inputs) {
+        cmd->CopyBuffer(input.buffer, rb, 0, offset, input.words * 4);
+        offset += input.words * 4;
+    }
+    cmd->MemoryBarrier(PipelineStage::Transfer, PipelineStage::Host,
+                       AccessFlag::TransferWrite, AccessFlag::HostRead);
+    if (!cmd->End()) { release(); return false; }
+    if (!cmd->Submit(0) || !cmd->WaitForCompletion()) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[P1PageProbe] unconfirmed diagnostic submission" << std::endl;
+        std::_Exit(7);
+    }
+    const auto* words = static_cast<const u32*>(device.MapBuffer(rb, 0, desc.size));
+    if (!words) { release(); return false; }
+    // Little-endian BGRA8 clear and RGBA8 resolve background (0,51,102,255).
+    u32 albedo = 0, resolved = 0;
+    for (u32 i = 0; i < W * H; ++i) {
+        albedo += words[i] != 0xff000000u;
+        resolved += words[W * H + i] != 0xff663300u;
+    }
+    PRIMAL_LOG_STREAM(Info, "Render") << "[P1PageProbe] albedo_nonclear=" << albedo
+        << " resolve_nonbackground=" << resolved << std::endl;
+    words += 2 * W * H;
+    for (const auto& input : inputs) {
+        auto line = PRIMAL_LOG_STREAM(Info, "Render");
+        line << "[P1PageProbe] " << input.label << "=";
+        for (u32 i = 0; i < input.words; ++i) {
+            if (i) line << ',';
+            if (input.floats) {
+                float value{};
+                std::memcpy(&value, words + i, sizeof(value));
+                line << value;
+            } else line << words[i];
+        }
+        words += input.words;
+    }
+    device.UnmapBuffer(rb);
+    release();
+    return true;
+}
+
 // ============================================================================
 // Test 3: GPUCullingPipeline + GPUDrivenDrawPipeline end-to-end smoke
 // ============================================================================
@@ -593,6 +677,19 @@ static TestResult TestGPUCullingPageDraw(RHIPlatform platform) {
 
     TEST_ASSERT(instance_count >= 1, "indirect args non-zero instance_count");
 
+    const auto shutdownFixture = [&] {
+        fx.base->DestroyBuffer(readback);
+        gpuDraw.Shutdown();
+        cull.Shutdown();
+        hzb.Shutdown();
+        fx.base->DestroyTexture(depthTex);
+        snap.Shutdown();
+        cluster::remove(clusterComp);
+        game_entity::remove(entity.get_id());
+        resourceManager.Shutdown();
+        content::destroy_resource(geom_id, content::asset_type::mesh);
+    };
+
     utl::vector<u32> baselineVis(W * H);
     utl::vector<u32> baselineAlbedo(W * H);
 
@@ -636,8 +733,14 @@ static TestResult TestGPUCullingPageDraw(RHIPlatform platform) {
                       << nonZero << "/" << (kVisBytes / 4) << std::endl;
             fx.base->UnmapBuffer(visRb);
         }
-        TEST_ASSERT(nonZero > 0, "Stage2 wrote visibility_buffer_ (meshlet fragments)");
         fx.base->DestroyBuffer(visRb);
+        if (!nonZero && platform == RHIPlatform::D3D12) {
+            if (!InspectEmptyD3D12Visibility<W, H>(*fx.base, gpuDraw, results)) {
+                PRIMAL_LOG_STREAM(Error, "Render") << "[P1PageProbe] readback unavailable" << std::endl;
+            }
+            shutdownFixture();
+        }
+        TEST_ASSERT(nonZero > 0, "Stage2 wrote visibility_buffer_ (meshlet fragments)");
 
         // Also read back final_color_texture_ (Stage3 output) for comparison.
         ResourceHandle finalTex = gpuDraw.GetFinalOutputTexture();
@@ -953,21 +1056,11 @@ static TestResult TestGPUCullingPageDraw(RHIPlatform platform) {
     // was VK_NULL_HANDLE). All three fixed in T4.6.5 part 18.5. Test now runs
     // zero validation errors and produces valid indirect args (index_count=384
     // instance_count=3 matching ClusterRefCount).
-    fx.base->DestroyBuffer(readback);
     gpuDraw.SetJitterEnabled(true);
-    gpuDraw.Shutdown();
+    shutdownFixture();
     v2 staleJitter{};
     TEST_ASSERT(!gpuDraw.IsJitterEnabled() && !gpuDraw.GetLastRasterJitterNDC(5, staleJitter),
                 "shutdown must invalidate the raster generation and jitter gate");
-    cull.Shutdown();
-    hzb.Shutdown();
-    fx.base->DestroyTexture(depthTex);
-    snap.Shutdown();
-    cluster::remove(clusterComp);
-    game_entity::remove(entity.get_id());
-    resourceManager.Shutdown();
-    content::destroy_resource(geom_id, content::asset_type::mesh);
-
     TEST_ASSERT(fx.base->WaitIdleConfirmed() && fx.base->IsValid(), "confirmed page fixture drain");
     PRIMAL_LOG_STREAM(Info, "Render") << "[P1PageDrain] variants=3 draws=15 live=0 retiring=0 detach_draws=1" << std::endl;
     return TestResult::Passed;

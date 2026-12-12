@@ -996,6 +996,22 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         return false;
     }
 
+    // D3D12's global UAV barrier orders the dispatches, but does not tell
+    // the state tracker that the two draw inputs were first used as UAVs.
+    // Record those uses before the reset. Otherwise COMMON promotion may
+    // swallow the transitions at the compute -> graphics boundary.
+    const bool exactDrawInputs = ExactNaniteComputeViews(device_->GetPlatform());
+    rhi::ResourceBarrier drawInputs[2]{};
+    if (exactDrawInputs) {
+        drawInputs[0].resource = current_frame_res.visible_cluster_list_buffer;
+        drawInputs[1].resource = current_frame_res.indirect_args_buffer;
+        for (auto& input : drawInputs) {
+            if (input.resource == rhi::handles::INVALID_RESOURCE) return false;
+            input.afterState = rhi::ResourceState::UnorderedAccess;
+        }
+        cmdBuffer->InsertBarrier(drawInputs, 2);
+    }
+
     // === STAGE 0: Reset All Buffers (GPU-side cleanup) ===
     // CRITICAL FIX: Run EVERY frame to prevent stale data and counter sync issues
     // GPU-side reset avoids CPU-GPU synchronization conflicts
@@ -1147,6 +1163,12 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         accesses = accesses | rhi::AccessFlag::TransferRead;
     }
     cmdBuffer->MemoryBarrier(rhi::PipelineStage::ComputeShader, stages, rhi::AccessFlag::ShaderWrite, accesses);
+    if (exactDrawInputs) {
+        for (auto& input : drawInputs) input.beforeState = rhi::ResourceState::UnorderedAccess;
+        drawInputs[0].afterState = rhi::ResourceState::ShaderResource;
+        drawInputs[1].afterState = rhi::ResourceState::IndirectArgument;
+        cmdBuffer->InsertBarrier(drawInputs, 2);
+    }
 
     // === GPU TO CPU COPY FOR DEBUGGING ===
     // Copy instance visibility from GPU buffer to CPU readback buffer

@@ -292,6 +292,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12InfoQueue> infoQueue_;
     /// R21-D：上轮 drain 的 storage 拒绝计数（差分防重复告警）。
     u64 infoQueueLastDenied_ = 0;
+    u64 infoQueueLastDiscarded_ = 0;
     Microsoft::WRL::ComPtr<IDXGIFactory6> dxgiFactory_;
     Microsoft::WRL::ComPtr<IDXGIAdapter4> adapter_;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;

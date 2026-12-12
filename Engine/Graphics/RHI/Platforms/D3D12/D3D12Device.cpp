@@ -76,6 +76,45 @@ bool P1ChecksInfoQueue() {
     return enabled;
 }
 
+// The debug layer may already have processed messages while creating
+// the device. Capture the SDK's actual filter before installing ours. A
+// denied count alone says nothing about which severities could be lost.
+bool TraceP1StorageFilter(ID3D12InfoQueue& queue, bool installed) {
+    SIZE_T bytes = 0;
+    if (FAILED(queue.GetStorageFilter(nullptr, &bytes)) ||
+        bytes < sizeof(D3D12_INFO_QUEUE_FILTER) || bytes > 65536) return false;
+    utl::vector<u64> storage((bytes + sizeof(u64) - 1) / sizeof(u64));
+    auto* filter = reinterpret_cast<D3D12_INFO_QUEUE_FILTER*>(storage.data());
+    if (FAILED(queue.GetStorageFilter(filter, &bytes)) || bytes < sizeof(*filter)) return false;
+
+    std::string fields;
+    auto append = [&](const char* name, UINT count, const auto* items) {
+        fields += name;
+        if (!count) fields += "-";
+        for (UINT i = 0; i < count; ++i) {
+            if (i) fields += ',';
+            fields += std::to_string(static_cast<UINT>(items[i]));
+        }
+    };
+    auto describe = [&](const D3D12_INFO_QUEUE_FILTER_DESC& desc) {
+        append(" categories=", desc.NumCategories, desc.pCategoryList);
+        append(" severities=", desc.NumSeverities, desc.pSeverityList);
+        append(" ids=", desc.NumIDs, desc.pIDList);
+        return desc.NumCategories == 0 && desc.NumSeverities == 0 && desc.NumIDs == 0;
+    };
+    fields += "allow";
+    const bool emptyAllow = describe(filter->AllowList);
+    fields += " deny";
+    const bool emptyDeny = describe(filter->DenyList);
+    PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
+        << "[P1StorageFilter] " << (installed ? "installed" : "initial")
+        << " depth=" << queue.GetStorageFilterStackSize() << " " << fields
+        << " denied=" << queue.GetNumMessagesDeniedByStorageFilter()
+        << " discarded=" << queue.GetNumMessagesDiscardedByMessageCountLimit()
+        << " stored=" << queue.GetNumStoredMessages() << std::endl;
+    return !installed || (emptyAllow && emptyDeny);
+}
+
 /// R21-D：默认开启类 env 的显式关闭判定（"0"=关，未设/其他值=默认开）。
 bool EnvFlagDisabled(const char* name) {
     const char* v = std::getenv(name);
@@ -434,6 +473,10 @@ bool D3D12Device::createDeviceAndQueue() {
     if ((desc_.enableDebug || desc_.enableValidation)
         && !EnvFlagDisabled("PRIMAL_D3D12_VALIDATION")) {
         if (SUCCEEDED(device_.As(&infoQueue_))) {
+            if (P1ChecksInfoQueue() && !TraceP1StorageFilter(*infoQueue_.Get(), false)) {
+                PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] P1 InfoQueue filter unavailable";
+                return false;
+            }
             // 不动现有 OutputDebugString 输出（FALSE=默认值，显式声明意图）。
             infoQueue_->SetMuteDebugOutput(FALSE);
             // storage 允许层：空过滤（无 deny 项）= ERROR/WARNING/INFO 全入
@@ -448,7 +491,8 @@ bool D3D12Device::createDeviceAndQueue() {
                     << " stored=" << infoQueue_->GetNumStoredMessages();
                 if (FAILED(infoQueue_->PushEmptyStorageFilter()) ||
                     FAILED(infoQueue_->PushEmptyRetrievalFilter()) ||
-                    FAILED(infoQueue_->SetMessageCountLimit(kInfoQueueMessageLimit))) {
+                    FAILED(infoQueue_->SetMessageCountLimit(kInfoQueueMessageLimit)) ||
+                    !TraceP1StorageFilter(*infoQueue_.Get(), true)) {
                     PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] P1 InfoQueue setup failed";
                     return false;
                 }
@@ -593,27 +637,24 @@ void D3D12Device::DrainInfoQueueMessages(const char* context) {
     if (newlyDenied) {
         PRIMAL_LOG_STREAM(Warn, "RHI.D3D12")
             << "[D3D12:validation] " << (context ? context : "")
-            << " storage filter denied " << (denied - infoQueueLastDenied_)
+            << " storage filter denied " << (denied >= infoQueueLastDenied_ ? denied - infoQueueLastDenied_ : denied)
             << " messages since last drain (never stored)" << std::endl;
         infoQueueLastDenied_ = denied;
     }
-    // ② 的基线：进程级 static（实例级需头文件成员，本修复不动头文件；新
-    // InfoQueue 计数回落时静默重置基线，防无符号下溢误报）。
-    static u64 lastDiscardedByLimit = 0;
     const u64 discarded = infoQueue_->GetNumMessagesDiscardedByMessageCountLimit();
-    if (P1ChecksInfoQueue() && (unreadable || newlyDenied || discarded > lastDiscardedByLimit ||
+    if (P1ChecksInfoQueue() && (unreadable || newlyDenied || discarded != infoQueueLastDiscarded_ ||
                                 (verboseInit && (denied || discarded)))) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] P1 InfoQueue validation failed at " << context
             << " denied=" << denied << " discarded=" << discarded << " unreadable=" << unreadable;
     }
-    if (discarded > lastDiscardedByLimit) {
+    if (discarded > infoQueueLastDiscarded_) {
         PRIMAL_LOG_STREAM(Warn, "RHI.D3D12")
             << "[D3D12:validation] " << (context ? context : "")
-            << " message count limit dropped " << (discarded - lastDiscardedByLimit)
+            << " message count limit dropped " << (discarded - infoQueueLastDiscarded_)
             << " messages since last drain (queue limit " << kInfoQueueMessageLimit
             << " — oldest messages lost)" << std::endl;
     }
-    lastDiscardedByLimit = discarded;
+    infoQueueLastDiscarded_ = discarded;
     infoQueue_->ClearStoredMessages();
 }
 
