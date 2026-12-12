@@ -462,11 +462,17 @@ bool RenderSceneSnapshot::PartialUpdate(const RenderScene& scene,
         matchedDirty != sortedDirty.size())
         return fullRebind();
 
-    for (u32 i = 0; i < changedInstances.size(); ++i) {
-        if (!UploadInstanceData(&changedInstances[i], 1, changedIndices[i])) {
+    // Both arrays follow snapshot order. Map each contiguous run once, without
+    // overwriting clean gaps, and publish the CPU changes only after all maps succeed.
+    for (u32 first = 0; first < changedIndices.size();) {
+        u32 end = first + 1;
+        while (end < changedIndices.size() && changedIndices[end] == changedIndices[end - 1] + 1)
+            ++end;
+        if (!UploadInstanceData(changedInstances.data() + first, end - first, changedIndices[first])) {
             needs_full_rebuild_ = true;
             return false;
         }
+        first = end;
     }
     for (u32 i = 0; i < changedInstances.size(); ++i)
         instance_data_cpu_[changedIndices[i]] = changedInstances[i];

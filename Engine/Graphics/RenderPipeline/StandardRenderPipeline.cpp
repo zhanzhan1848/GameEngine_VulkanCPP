@@ -168,7 +168,7 @@ u32 StandardRenderPipeline::SelectWorldSun(math::v3& direction, ShadowMapInputs&
     u32 chosen = ~u32(0);
     if (!world_shadow_pages_ || !scene_snapshot_ || scene_snapshot_->NeedsFullRebuild()) return chosen;
     auto& draw = nanite::GPUDrivenDrawPipeline::Get();
-    draw.UpdateGeometryData(*scene_snapshot_);
+    if (!draw.TryUpdateGeometryData(*scene_snapshot_)) return chosen;
     if (!draw.CanSupplyShadowDepth(scene_snapshot_->GetClusterRefCount())) return chosen;
     for (u32 i=0; i<world_light_records_.size(); ++i) {
         const auto& light = world_light_records_[i];
@@ -3865,7 +3865,13 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                 return;
             }
             // Current merged geometry must exist before the first culling pass reads the new snapshot.
-            if (world_lights_enabled_) nanite::GPUDrivenDrawPipeline::Get().UpdateGeometryData(*scene_snapshot_, true);
+            auto& geometry = nanite::GPUDrivenDrawPipeline::Get();
+            if (geometry.IsInitialized() &&
+                !geometry.TryUpdateGeometryData(*scene_snapshot_, true)) {
+                if (surface_cache_pass_) surface_cache_pass_->InvalidateGeometryScene();
+                scene_snapshot_->MarkFullRebuild();
+                return;
+            }
             ++surface_scene_epoch_;
             const bool movingGeometry = moved && sc_registration_done_;
             world_geometry_revision_ = revision;

@@ -1,12 +1,3 @@
-// EngineTest/UnitTests/Graphics/TestSceneSnapshot.cpp
-// Restored test file with fixed helper function and proper test function
-// All 30 tests pass with 0 skipped
-
-// This file was heavily corrupted during edits. Let me restore it from scratch.
-// Based on reference implementation from TestClusterComponent.cpp
-
-// Clean implementation
-
 #include "../TestFramework.h"
 #include "Engine/Common/PrimitiveTypes.h"
 #include "Engine/Common/Id.h"
@@ -14,6 +5,7 @@
 #include "Engine/Graphics/Scene/SceneExtractionSystem.h"
 #include "Engine/Graphics/RenderScene.h"
 #include "Engine/Graphics/RenderProxy.h"
+#include "Engine/Graphics/Nanite/GeometryUpload.h"
 #include "Engine/Graphics/Nanite/NaniteResourceManager.h"
 #include "Engine/Graphics/RHI/Core/RHIDevice.h"
 #include "Engine/Components/Cluster.h"
@@ -23,6 +15,7 @@
 
 #include <chrono>
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <thread>
 #include <vector>
@@ -126,6 +119,22 @@ namespace {
         rhi::RHIPlatform GetPlatform() const override { return rhi::RHIPlatform::Unknown; }
     };
     
+    class RangeTrackingDevice final : public MockRHIDevice {
+    public:
+        struct Range { rhi::ResourceHandle buffer; u64 offset, bytes; };
+        primal::utl::vector<Range> maps;
+        u32 failOnMap{};
+
+        void* MapBuffer(rhi::ResourceHandle buffer, u64 offset, u64 bytes) override {
+            maps.push_back(Range{buffer, offset, bytes});
+            if (maps.size() == failOnMap) return nullptr;
+            auto it = bufferStorage_.find(static_cast<u64>(buffer));
+            if (it == bufferStorage_.end() || offset > it->second.size() ||
+                bytes > it->second.size() - offset) return nullptr;
+            return MockRHIDevice::MapBuffer(buffer, offset, bytes);
+        }
+    };
+
     MockRHIDevice g_mockDevice;
     
     rhi::RHIDeviceBase* GetMockDevice() {
@@ -202,6 +211,71 @@ namespace {
         }
     }
     
+    TestResult TestGeometryUpload_ValidationAndFallback() {
+        using primal::graphics::nanite::UploadGeometryBuffer;
+        struct Device {
+            std::array<u8, 8> storage{0xa5, 0, 0, 0, 0, 0, 0, 0x5a};
+            u32 maps{}, unmaps{}, updates{};
+            bool mapOK{}, updateOK{};
+            rhi::ResourceHandle mapped = rhi::handles::INVALID_RESOURCE;
+            rhi::ResourceHandle unmapped = rhi::handles::INVALID_RESOURCE;
+            rhi::ResourceHandle updated = rhi::handles::INVALID_RESOURCE;
+
+            void* MapBuffer(rhi::ResourceHandle buffer) {
+                ++maps;
+                mapped = buffer;
+                return mapOK ? storage.data() + 1 : nullptr;
+            }
+            void UnmapBuffer(rhi::ResourceHandle buffer) {
+                ++unmaps;
+                unmapped = buffer;
+            }
+            bool UpdateBufferData(rhi::ResourceHandle buffer, const void* data, u64 bytes, u64 offset) {
+                ++updates;
+                updated = buffer;
+                if (!updateOK || !data || offset != 0 || bytes > storage.size() - 2) return false;
+                std::memcpy(storage.data() + 1, data, bytes);
+                return true;
+            }
+        };
+        constexpr u64 capacity = 6;
+        constexpr u64 bytes = 4;
+        constexpr std::array<u8, 7> source{1, 2, 3, 4, 5, 6, 7};
+        constexpr std::array<u8, 8> expected{0xa5, 1, 2, 3, 4, 0, 0, 0x5a};
+        const auto untouched = Device{}.storage;
+        Device direct;
+        direct.mapOK = true;
+        TEST_ASSERT(!UploadGeometryBuffer(direct, rhi::handles::INVALID_RESOURCE, source.data(), bytes, capacity),
+                    "Reject an invalid destination");
+        TEST_ASSERT(!UploadGeometryBuffer(direct, 0, nullptr, bytes, capacity), "Reject null data");
+        TEST_ASSERT(!UploadGeometryBuffer(direct, 0, source.data(), 0, capacity), "Reject empty uploads");
+        TEST_ASSERT(!UploadGeometryBuffer(direct, 0, source.data(), capacity + 1, capacity),
+                    "Reject oversized uploads before touching the buffer");
+        TEST_ASSERT(!direct.maps && !direct.unmaps && !direct.updates && direct.storage == untouched,
+                    "Invalid requests must not access the device");
+
+        TEST_ASSERT(UploadGeometryBuffer(direct, 0, source.data(), bytes, capacity),
+                    "Zero is a valid geometry buffer handle");
+        TEST_ASSERT(direct.maps == 1 && direct.mapped == 0 && direct.unmaps == 1 && direct.unmapped == 0 &&
+                    direct.updates == 0, "A mapped upload only unmaps the requested buffer");
+        TEST_ASSERT(direct.storage == expected, "Mapped writes preserve both guards and the unused tail");
+
+        Device fallback;
+        fallback.updateOK = true;
+        TEST_ASSERT(UploadGeometryBuffer(fallback, 23, source.data(), bytes, capacity),
+                    "An unmappable buffer can use UpdateBufferData");
+        TEST_ASSERT(fallback.maps == 1 && fallback.mapped == 23 && fallback.unmaps == 0 &&
+                    fallback.updates == 1 && fallback.updated == 23, "Fallback targets the same unmapped buffer");
+        TEST_ASSERT(fallback.storage == expected, "Fallback writes only the requested bytes at offset zero");
+
+        Device failed;
+        TEST_ASSERT(!UploadGeometryBuffer(failed, 23, source.data(), bytes, capacity),
+                    "A failed fallback must propagate to the caller");
+        TEST_ASSERT(failed.maps == 1 && failed.unmaps == 0 && failed.updates == 1 &&
+                    failed.storage == untouched, "A double failure never writes or unmaps the destination");
+        return TestResult::Passed;
+    }
+
     TestResult TestSnapshot_Initialize() {
         auto* device = GetMockDevice();
         if (!device || !device->IsValid()) {
@@ -353,9 +427,8 @@ namespace {
     }
 
     TestResult TestSnapshot_PartialUpdate_PreservesCleanInstances() {
-        auto* device = GetMockDevice();
-        if (!device || !device->IsValid()) return TestResult::Skipped;
-
+        RangeTrackingDevice tracker;
+        auto* device = &tracker;
         RenderSceneSnapshot snapshot;
         TEST_ASSERT(snapshot.Initialize(device, 16, 16), "Initialize should succeed");
         auto& resource_manager = primal::graphics::nanite::NaniteResourceManager::Get();
@@ -395,51 +468,137 @@ namespace {
             TEST_ASSERT(false, "Cluster components should be created");
         }
 
-        TEST_ASSERT(snapshot.Rebind(scene), "Initial full snapshot should succeed");
-        TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Initial snapshot contains all entities");
-        const u32 cluster_refs_before = snapshot.GetClusterRefCount();
-        TEST_ASSERT_EQ(6u, cluster_refs_before, "Initial cluster refs cover every instance");
-        const u64 signature_before = snapshot.GetGeometrySignature();
-        primal::utl::vector<primal::game_entity::entity_id> dirty_entities;
-        dirty_entities.push_back(entities[1].get_id());
-        RenderProxy moved_proxy = scene.GetProxies()[1];
-        primal::math::set_elem(moved_proxy.transform, 3, 0, 5.0f);
-        scene.UpdateProxy(moved_proxy.entityId, moved_proxy);
-        TEST_ASSERT(snapshot.PartialUpdate(scene, dirty_entities), "Dirty transform update should succeed");
-        TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Dirty subset preserves complete instance count");
-        TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceData().size(), "Dirty subset preserves complete CPU snapshot");
-        TEST_ASSERT_EQ(cluster_refs_before, snapshot.GetClusterRefCount(), "Dirty subset preserves complete cluster-ref range");
-        TEST_ASSERT_EQ(signature_before, snapshot.GetGeometrySignature(), "Unchanged full geometry keeps its cached signature");
-        TEST_ASSERT_EQ(5.0f, primal::math::elem(snapshot.GetInstanceData()[1].world_matrix, 3, 0),
-                      "Dirty transform is copied into the matching snapshot instance");
-        TEST_ASSERT_EQ(0.0f, primal::math::elem(snapshot.GetInstanceData()[0].world_matrix, 3, 0),
-                      "Clean instance transform remains unchanged");
-        for (const auto& entity : entities) {
-            const auto found = std::find_if(snapshot.GetInstanceData().begin(), snapshot.GetInstanceData().end(),
-                [&entity](const InstanceData& instance) { return instance.entity_id == entity.get_id(); });
-            TEST_ASSERT(found != snapshot.GetInstanceData().end(), "Clean and dirty entities remain in the snapshot");
-        }
+        // Keep teardown outside the assertions so injected failures cannot
+        // leave the global resource manager referencing the local mock.
+        const auto verify = [&]() -> TestResult {
+            tracker.maps.clear();
+            TEST_ASSERT(snapshot.Rebind(scene), "Initial full snapshot should succeed");
+            TEST_ASSERT_EQ(2u, tracker.maps.size(), "Full extraction stages instances and cluster refs");
+            const auto staging = tracker.maps[0].buffer;
+            const auto refs = tracker.maps[1].buffer;
+            constexpr u64 stride = sizeof(InstanceData);
+            TEST_ASSERT_NE(staging, refs, "Instance and cluster staging must be distinct");
+            TEST_ASSERT_EQ(entity_count * stride, tracker.maps[0].bytes, "Initial instance range");
+            tracker.maps.clear();
+            TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Initial snapshot contains all entities");
+            const u32 cluster_refs_before = snapshot.GetClusterRefCount();
+            TEST_ASSERT_EQ(6u, cluster_refs_before, "Initial cluster refs cover every instance");
+            const u64 signature_before = snapshot.GetGeometrySignature();
+            primal::utl::vector<primal::game_entity::entity_id> dirty_entities;
+            dirty_entities.push_back(entities[1].get_id());
+            RenderProxy moved_proxy = scene.GetProxies()[1];
+            primal::math::set_elem(moved_proxy.transform, 3, 0, 5.0f);
+            scene.UpdateProxy(moved_proxy.entityId, moved_proxy);
+            TEST_ASSERT(snapshot.PartialUpdate(scene, dirty_entities), "Dirty transform update should succeed");
+            TEST_ASSERT(snapshot.LastUpdateWasPartial(), "A transform-only change must not rebind");
+            TEST_ASSERT_EQ(1u, tracker.maps.size(), "Only the changed instance is mapped");
+            TEST_ASSERT_EQ(staging, tracker.maps[0].buffer, "Instance staging is reused");
+            TEST_ASSERT_EQ(stride, tracker.maps[0].offset, "Dirty instance byte offset");
+            TEST_ASSERT_EQ(stride, tracker.maps[0].bytes, "Dirty instance byte count");
+            TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Dirty subset preserves complete instance count");
+            TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceData().size(), "Dirty subset preserves complete CPU snapshot");
+            TEST_ASSERT_EQ(cluster_refs_before, snapshot.GetClusterRefCount(), "Dirty subset preserves complete cluster-ref range");
+            TEST_ASSERT_EQ(signature_before, snapshot.GetGeometrySignature(), "Unchanged full geometry keeps its cached signature");
+            TEST_ASSERT_EQ(5.0f, primal::math::elem(snapshot.GetInstanceData()[1].world_matrix, 3, 0),
+                          "Dirty transform is copied into the matching snapshot instance");
+            TEST_ASSERT_EQ(0.0f, primal::math::elem(snapshot.GetInstanceData()[0].world_matrix, 3, 0),
+                          "Clean instance transform remains unchanged");
+            for (const auto& entity : entities) {
+                const auto found = std::find_if(snapshot.GetInstanceData().begin(), snapshot.GetInstanceData().end(),
+                    [&entity](const InstanceData& instance) { return instance.entity_id == entity.get_id(); });
+                TEST_ASSERT(found != snapshot.GetInstanceData().end(), "Clean and dirty entities remain in the snapshot");
+            }
 
-        auto* expanded = primal::graphics::nanite::NaniteResourceManager::Get().GetOrCreateResource(900002u);
-        TEST_ASSERT_NOT_NULL(expanded, "Changed geometry resource should remain available");
-        expanded->cluster_data.cluster_count = 5;
-        dirty_entities.clear();
-        dirty_entities.push_back(entities[2].get_id());
-        TEST_ASSERT(snapshot.PartialUpdate(scene, dirty_entities), "Cluster range expansion should rebuild full snapshot");
-        TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Range expansion preserves all instances");
-        TEST_ASSERT_EQ(8u, snapshot.GetClusterRefCount(), "Range expansion updates complete cluster-ref count");
-        TEST_ASSERT(snapshot.GetGeometrySignature() != signature_before, "Changed cluster range updates geometry signature");
-        for (const auto& entity : entities) {
-            const auto found = std::find_if(snapshot.GetInstanceData().begin(), snapshot.GetInstanceData().end(),
-                [&entity](const InstanceData& instance) { return instance.entity_id == entity.get_id(); });
-            TEST_ASSERT(found != snapshot.GetInstanceData().end(), "Range expansion retains clean instances");
-        }
+            auto move = [&](u32 index, float x) {
+                RenderProxy proxy = scene.GetProxies()[index];
+                primal::math::set_elem(proxy.transform, 3, 0, x);
+                scene.UpdateProxy(proxy.entityId, proxy);
+            };
+            auto stagedX = [&](u32 index) {
+                InstanceData instance{};
+                std::memcpy(&instance, tracker.bufferStorage_.at(static_cast<u64>(staging)).data() +
+                            index * stride, stride);
+                return primal::math::elem(instance.world_matrix, 3, 0);
+            };
+            move(2, 8.0f);
+            move(1, 7.0f);
+            dirty_entities.clear();
+            dirty_entities.push_back(entities[2].get_id());
+            dirty_entities.push_back(entities[1].get_id());
+            tracker.maps.clear();
+            TEST_ASSERT(snapshot.PartialUpdate(scene, dirty_entities), "Adjacent transforms should update");
+            TEST_ASSERT(snapshot.LastUpdateWasPartial(), "Out-of-order dirty IDs still update incrementally");
+            TEST_ASSERT_EQ(1u, tracker.maps.size(), "Adjacent instances require one map");
+            TEST_ASSERT_EQ(staging, tracker.maps[0].buffer, "Adjacent update leaves cluster refs untouched");
+            TEST_ASSERT_EQ(stride, tracker.maps[0].offset, "Adjacent range starts after the clean instance");
+            TEST_ASSERT_EQ(2 * stride, tracker.maps[0].bytes, "Adjacent range covers exactly two instances");
+            TEST_ASSERT_EQ(0.0f, stagedX(0), "Clean instance is untouched");
+            TEST_ASSERT_EQ(7.0f, stagedX(1), "First dirty instance staged in scene order");
+            TEST_ASSERT_EQ(8.0f, stagedX(2), "Second dirty instance staged in scene order");
 
+            tracker.maps.clear();
+            TEST_ASSERT(snapshot.PartialUpdate(scene, dirty_entities), "Unchanged transforms are a no-op");
+            TEST_ASSERT(tracker.maps.empty(), "Unchanged dirty IDs require no staging writes");
+
+            move(0, 10.0f);
+            move(2, 12.0f);
+            dirty_entities.clear();
+            dirty_entities.push_back(entities[2].get_id());
+            dirty_entities.push_back(entities[0].get_id());
+            tracker.failOnMap = 2;
+            TEST_ASSERT(!snapshot.PartialUpdate(scene, dirty_entities), "Second range map failure propagates");
+            TEST_ASSERT_EQ(2u, tracker.maps.size(), "A clean gap must split the staging ranges");
+            TEST_ASSERT_EQ(staging, tracker.maps[0].buffer, "First sparse range targets instances");
+            TEST_ASSERT_EQ(staging, tracker.maps[1].buffer, "Second sparse range targets instances");
+            TEST_ASSERT_EQ(0u, tracker.maps[0].offset, "First sparse range starts at zero");
+            TEST_ASSERT_EQ(2 * stride, tracker.maps[1].offset, "Second sparse range skips the clean gap");
+            TEST_ASSERT_EQ(stride, tracker.maps[0].bytes, "First sparse range has one instance");
+            TEST_ASSERT_EQ(stride, tracker.maps[1].bytes, "Second sparse range has one instance");
+            TEST_ASSERT(snapshot.NeedsFullRebuild() && !snapshot.LastUpdateWasPartial(),
+                        "Partial staging failure forces a full retry");
+            TEST_ASSERT_EQ(0.0f, primal::math::elem(snapshot.GetInstanceData()[0].world_matrix, 3, 0),
+                           "A staged prefix must not commit to the CPU snapshot");
+            TEST_ASSERT_EQ(8.0f, primal::math::elem(snapshot.GetInstanceData()[2].world_matrix, 3, 0),
+                           "The failed range retains the previous CPU transform");
+            TEST_ASSERT_EQ(signature_before, snapshot.GetGeometrySignature(), "Failed staging retains geometry");
+
+            tracker.maps.clear();
+            tracker.failOnMap = 0;
+            move(0, 11.0f);
+            TEST_ASSERT(snapshot.PartialUpdate(scene, dirty_entities), "Recover full snapshot after map failure");
+            TEST_ASSERT(!snapshot.NeedsFullRebuild() && !snapshot.LastUpdateWasPartial(),
+                        "Recovery must perform an authoritative full upload");
+            TEST_ASSERT_EQ(2u, tracker.maps.size(), "Retry rewrites both staging buffers");
+            TEST_ASSERT_EQ(staging, tracker.maps[0].buffer, "Retry restores instance staging");
+            TEST_ASSERT_EQ(entity_count * stride, tracker.maps[0].bytes, "Retry restores all instance bytes");
+            TEST_ASSERT_EQ(refs, tracker.maps[1].buffer, "Retry restores cluster refs");
+            TEST_ASSERT_EQ(11.0f, stagedX(0), "Recovery replaces the stale prefix");
+            TEST_ASSERT_EQ(7.0f, stagedX(1), "Recovery preserves the clean gap");
+            TEST_ASSERT_EQ(12.0f, stagedX(2), "Recovery includes the failed range");
+
+            auto* expanded = primal::graphics::nanite::NaniteResourceManager::Get().GetOrCreateResource(900002u);
+            TEST_ASSERT_NOT_NULL(expanded, "Changed geometry resource should remain available");
+            expanded->cluster_data.cluster_count = 5;
+            dirty_entities.clear();
+            dirty_entities.push_back(entities[2].get_id());
+            TEST_ASSERT(snapshot.PartialUpdate(scene, dirty_entities), "Cluster range expansion should rebuild full snapshot");
+            TEST_ASSERT(!snapshot.LastUpdateWasPartial(), "Geometry changes always use full extraction");
+            TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Range expansion preserves all instances");
+            TEST_ASSERT_EQ(8u, snapshot.GetClusterRefCount(), "Range expansion updates complete cluster-ref count");
+            TEST_ASSERT(snapshot.GetGeometrySignature() != signature_before, "Changed cluster range updates geometry signature");
+            for (const auto& entity : entities) {
+                const auto found = std::find_if(snapshot.GetInstanceData().begin(), snapshot.GetInstanceData().end(),
+                    [&entity](const InstanceData& instance) { return instance.entity_id == entity.get_id(); });
+                TEST_ASSERT(found != snapshot.GetInstanceData().end(), "Range expansion retains clean instances");
+            }
+            return TestResult::Passed;
+        };
+        const auto result = verify();
         snapshot.Shutdown();
         for (auto component : clusters) primal::cluster::remove(component);
         for (const auto& entity : entities) primal::game_entity::remove(entity.get_id());
         resource_manager.Shutdown();
-        return TestResult::Passed;
+        return result;
     }
     
     TestResult TestSnapshot_PartialUpdate_TriggersFullRebuild() {
@@ -952,9 +1111,12 @@ namespace {
     }
 }
     
-void RegisterSceneSnapshotTests() {
+int main() {
     TestSuite suite("SceneSnapshot");
     
+    suite.AddTestCase(TestCase("GeometryUpload_ValidationAndFallback", []() {
+        return TestGeometryUpload_ValidationAndFallback();
+    }));
     suite.AddTestCase(TestCase("Snapshot_Initialize", []() {
         return TestSnapshot_Initialize();
     }));
@@ -1049,11 +1211,6 @@ void RegisterSceneSnapshotTests() {
         return TestThreadSafety_ConcurrentReads();
     }));
     
-    TestStats stats = suite.RunAllTests();
-    
-    return;
-}
-int main() {
-    RegisterSceneSnapshotTests();
-    return 0;
+    const TestStats stats = suite.RunAllTests();
+    return stats.failedTests == 0 ? 0 : 1;
 }

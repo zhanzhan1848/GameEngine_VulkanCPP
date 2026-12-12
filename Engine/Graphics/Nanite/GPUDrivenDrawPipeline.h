@@ -142,6 +142,7 @@ public:
 
     void UpdateGeometryData(const RenderSceneSnapshot& scene_snapshot);
     void UpdateGeometryData(const RenderSceneSnapshot& scene_snapshot, bool refreshInstances);
+    bool TryUpdateGeometryData(const RenderSceneSnapshot& scene_snapshot, bool refreshInstances = false);
     // [PassDebugView 排查] 几何集签名重建：销毁一次构建的全局几何缓冲
     void DestroyGlobalGeometryBuffers();
     bool CreateGeometryBuffers(u32 vertex_count, u32 index_count);

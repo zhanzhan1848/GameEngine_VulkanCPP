@@ -1,5 +1,6 @@
 #include "Graphics/MaterialInstance.h"
 #include "GPUDrivenDrawPipeline.h"
+#include "GeometryUpload.h"
 #include "../Scene/WorldSurfaceMaterial.h"
 #include "QualifiedLegacyNormalSigns.h"
 #include "GPUCullingPipeline.h"
@@ -380,20 +381,7 @@ void GPUDrivenDrawPipeline::Shutdown() {
         if (visibility_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(visibility_buffer_);
         if (indirect_draw_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(indirect_draw_buffer_);
         
-        // Destroy global geometry buffers
-        if (global_meshlet_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_meshlet_buffer_);
-        if (global_meshlet_vertices_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_meshlet_vertices_buffer_);
-        if (global_meshlet_triangles_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_meshlet_triangles_buffer_);
-        if (global_vertex_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_vertex_buffer_);
-        if (global_element_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_element_buffer_); // 🔥 NEW
-        if (cluster_map_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(cluster_map_buffer_);
-        if (global_instance_data_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_instance_data_buffer_);
-        global_meshlet_buffer_ = rhi::handles::INVALID_RESOURCE;
-        cluster_map_buffer_ = rhi::handles::INVALID_RESOURCE;
-        total_meshlet_count_ = 0;
-        cluster_map_entry_count_ = 0;
-        cpu_cluster_meshlets_.clear();
-        cpu_cluster_meshlets_valid_ = false;
+        DestroyGlobalGeometryBuffers();
         if (editor_material_buffer_ != rhi::handles::INVALID_RESOURCE) {
             device_->DestroyBuffer(editor_material_buffer_);
         }
@@ -2068,6 +2056,8 @@ void GPUDrivenDrawPipeline::DestroyGlobalGeometryBuffers() {
     cluster_map_buffer_ = rhi::handles::INVALID_RESOURCE;
     total_meshlet_count_ = 0;
     cluster_map_entry_count_ = 0;
+    total_meshlet_vertex_count_ = total_meshlet_triangle_count_ = total_vertex_count_ = 0;
+    cpu_meshlet_cache_.clear();
     geometry_signature_ = 0;
     cpu_cluster_meshlets_.clear();
     cpu_cluster_meshlets_valid_ = false;
@@ -2082,20 +2072,15 @@ bool GPUDrivenDrawPipeline::ReplaceMergedInstances(const RenderSceneSnapshot& sn
     desc.bindFlags = u32(rhi::BufferUsageFlags::Storage) | u32(rhi::ResourceUsage::UnorderedAccess);
     desc.usage = rhi::GPUMemoryUsage::Dynamic;
     auto replacement = device_->CreateBuffer(desc);
-    if (replacement != rhi::handles::INVALID_RESOURCE) {
-        if (void* mapped = device_->MapBuffer(replacement)) {
-            std::memcpy(mapped, instances.data(), desc.size);
-            device_->UnmapBuffer(replacement);
-        } else if (!device_->UpdateBufferData(replacement, instances.data(), desc.size, 0)) {
-            device_->DestroyBuffer(replacement);
-            replacement = rhi::handles::INVALID_RESOURCE;
-        }
+    if (!UploadGeometryBuffer(*device_, replacement, instances.data(), desc.size, desc.size)) {
+        if (replacement != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(replacement);
+        return false;
     }
     // Earlier submissions retain their pose until their descriptors retire.
     if (global_instance_data_buffer_ != rhi::handles::INVALID_RESOURCE)
         device_->DestroyBuffer(global_instance_data_buffer_);
     global_instance_data_buffer_ = replacement;
-    return replacement != rhi::handles::INVALID_RESOURCE;
+    return true;
 }
 
 u32 GPUDrivenDrawPipeline::GetCullingMeshletCount(const RenderSceneSnapshot& snapshot) const {
@@ -2118,6 +2103,16 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
 }
 
 void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_snapshot, bool refreshInstances) {
+    (void)TryUpdateGeometryData(scene_snapshot, refreshInstances);
+}
+
+bool GPUDrivenDrawPipeline::TryUpdateGeometryData(const RenderSceneSnapshot& scene_snapshot, bool refreshInstances) {
+    if (!device_) return false;
+    const auto failUpload = [this]() {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDraw] Incomplete merged geometry upload";
+        DestroyGlobalGeometryBuffers();
+        return false;
+    };
     // [PassDebugView 排查] 快照实例数变化时打一条——观察编辑器 RG 路径下
     // 场景几何是否到达 Nanite。
     {
@@ -2137,11 +2132,11 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
         // instance 数据 → 所有 Nanite 视图缺 mesh。改为几何集签名变化
         // 即全量重建（编辑器增删频率低，重建成本可接受）。
         const auto& inst0 = scene_snapshot.GetInstanceData();
-        if (inst0.empty()) return;
+        if (inst0.empty()) { DestroyGlobalGeometryBuffers(); return true; }
         if (sig == geometry_signature_) {
-            if (refreshInstances || global_instance_data_buffer_ == rhi::handles::INVALID_RESOURCE)
-                ReplaceMergedInstances(scene_snapshot);
-            return;
+            if ((refreshInstances || global_instance_data_buffer_ == rhi::handles::INVALID_RESOURCE) &&
+                !ReplaceMergedInstances(scene_snapshot)) return failUpload();
+            return true;
         }
         PRIMAL_LOG_STREAM(Info, "Render")
             << "[NaniteGeo] geometry set changed — rebuilding global buffers (instances="
@@ -2212,9 +2207,7 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
         }
     }
 
-    if (totalMeshlets == 0) {
-        return;
-    }
+    if (totalMeshlets == 0) return scene_snapshot.GetClusterRefCount() == 0;
 
     PRIMAL_LOG_STREAM(Info, "Render") << "[GPUDrivenDrawPipeline] Building Global Buffers:" << std::endl;
     PRIMAL_LOG_STREAM(Info, "Render") << "  Meshlets: " << totalMeshlets << std::endl;
@@ -2514,35 +2507,22 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
         }
     }
     
-    // Upload Unique Geometry Data
-    auto UploadBuffer = [&](rhi::ResourceHandle buffer, const void* data, u64 size) {
-        // Simple map/unmap or staging
-        // R19：D3D12 端全局 buffer 已因显式 UA 位改道 DEFAULT+ALLOW_UNORDERED_
-        // ACCESS，持久 Map 随之失效——Map 失败即回落 UpdateBufferData（staging
-        // 环拷贝；录制时的缓冲更新在消费命令列表之前独立提交，首帧即可读）。
-        // 其余后端（Metal/Vulkan/Dawn）Dynamic
-        // 仍为宿主可见堆，Map 命中，与既有逐字节路径相同（Mac 输出零变化）。
-        void* ptr = device_->MapBuffer(buffer);
-        if (ptr) {
-            memcpy(ptr, data, size);
-            device_->UnmapBuffer(buffer);
-        } else if (!device_->UpdateBufferData(buffer, data, size, 0)) {
-             PRIMAL_LOG_STREAM(Error, "Render") << "Failed to map buffer for upload!" << std::endl;
-        }
+    // Publish a generation only once its raster and culling inputs are complete.
+    auto upload = [this](rhi::ResourceHandle handle, const auto& source, const rhi::BufferDesc& desc) {
+        return UploadGeometryBuffer(*device_, handle, source.data(),
+                                    u64(source.size()) * sizeof(*source.data()), desc.size);
     };
-    
-    UploadBuffer(global_meshlet_buffer_, mergedMeshlets.data(), mergedMeshlets.size() * sizeof(rhi::RHIMeshlet));
-    UploadBuffer(global_meshlet_vertices_buffer_, mergedVertices.data(), mergedVertices.size() * sizeof(u32));
-    UploadBuffer(global_meshlet_triangles_buffer_, mergedTriangles.data(), mergedTriangles.size() * sizeof(u8));
-    UploadBuffer(global_vertex_buffer_, mergedPositions.data(), mergedPositions.size() * sizeof(PackedV3));
-    UploadBuffer(global_element_buffer_, mergedElements.data(), mergedElements.size() * sizeof(VertexElement));
+    if (!upload(global_meshlet_buffer_, mergedMeshlets, meshletDesc) ||
+        !upload(global_meshlet_vertices_buffer_, mergedVertices, meshletVerticesDesc) ||
+        !upload(global_meshlet_triangles_buffer_, mergedTriangles, meshletTrianglesDesc) ||
+        !upload(global_vertex_buffer_, mergedPositions, positionDesc) ||
+        !upload(global_element_buffer_, mergedElements, elementDesc)) return failUpload();
 
     // Dawn Storage buffers are GPU-only; MapBuffer returns zeroed staging and
     // Unmap uploads those zeros back, clobbering the data. Cache the CPU-side
     // meshlets so ExecuteShadowCulling can do CPU frustum culling without
     // touching the GPU buffer.
     cpu_meshlet_cache_ = std::move(mergedMeshlets);
-    ++meshlet_revision_;
 
     // Meshlet data quality checks removed - not needed for debugging material mapping
 
@@ -2632,11 +2612,11 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
     mapDesc.usage = rhi::GPUMemoryUsage::Dynamic;
     
     cluster_map_buffer_ = device_->CreateBuffer(mapDesc);
+    if (clusterMapData.size() != scene_snapshot.GetClusterRefCount() ||
+        !upload(cluster_map_buffer_, clusterMapData, mapDesc) ||
+        !ReplaceMergedInstances(scene_snapshot)) return failUpload();
     cluster_map_entry_count_ = static_cast<u32>(clusterMapData.size());
-    UploadBuffer(cluster_map_buffer_, clusterMapData.data(), clusterMapData.size() * sizeof(ClusterMap));
-
-    // Publish the same current transforms and material IDs used by CPU culling.
-    ReplaceMergedInstances(scene_snapshot);
+    ++meshlet_revision_;
 
     PRIMAL_LOG_STREAM(Info, "Render") << "[GPUDraw] Global buffers built: totalMeshlets=" << totalMeshlets
               << " totalPositions=" << totalPositions
@@ -2697,6 +2677,7 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
 //    std::cout << "  Total positions: " << totalPositions << std::endl;
 //    std::cout << "  Total instances: " << instanceDataFull.size() << std::endl;
 //    std::cout << "  Total clusters: " << clusterMapData.size() << std::endl;
+    return true;
 }
 
 bool GPUDrivenDrawPipeline::CreateGeometryBuffers(u32 vertex_count, u32 index_count) {
@@ -2998,7 +2979,7 @@ bool GPUDrivenDrawPipeline::Execute(rhi::RHICommandBuffer* cmd_buffer,
     }
 
     // Update geometry data from scene snapshot
-    UpdateGeometryData(scene_snapshot);
+    if (!TryUpdateGeometryData(scene_snapshot)) return false;
 
     // Stage 1: Cluster Binning
     if (!Stage1_ClusterBinning(cmd_buffer, scene_snapshot, culling_results, frame_index)) {
@@ -4380,7 +4361,7 @@ bool GPUDrivenDrawPipeline::ExecuteShadowCulling(rhi::RHICommandBuffer* cmd_buff
     if (scene_snapshot.GetInstanceCount() == 0) return true;
 
     // Ensure global geometry buffers are built before shadow passes run
-    UpdateGeometryData(scene_snapshot);
+    if (!TryUpdateGeometryData(scene_snapshot)) return false;
 
     u32 bi = buffer_index % 3;
     auto& frame = shadow_frames_[bi];

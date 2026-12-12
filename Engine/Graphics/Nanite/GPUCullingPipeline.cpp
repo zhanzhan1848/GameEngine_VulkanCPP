@@ -1137,7 +1137,7 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
     }
 
     // === STAGE 5: Occlusion Culling (HZB) ===
-    const bool occlusionEnabled = !force_pass_all_debug_ && config_.enable_occlusion_culling &&
+    const bool occlusionEnabled = mapReady && !force_pass_all_debug_ && config_.enable_occlusion_culling &&
         hzb_system_ && hzb_system_->HasValidHistory();
     if (occlusionEnabled) {
         if (!Stage5_OcclusionCulling(cmdBuffer, snapshot, bufferIndex)) {
@@ -2003,7 +2003,9 @@ bool GPUCullingPipeline::UpdateCullingDescriptorSet(const RenderSceneSnapshot& s
                                     : -1.0f;
     }
     constants.frame_index = frame_index;
-    constants.enable_occlusion_culling = !force_pass_all_debug_ && config_.enable_occlusion_culling &&
+    constants.total_meshlet_count = gpuDrawPipeline_ ? gpuDrawPipeline_->GetCullingMeshletCount(snapshot) : 0u;
+    // The fallback instance bounds are not precise enough for HZB tests.
+    constants.enable_occlusion_culling = constants.total_meshlet_count && !force_pass_all_debug_ && config_.enable_occlusion_culling &&
         hzb_system_ && hzb_system_->HasValidHistory() ? 1 : 0;
     constants.enable_lod_selection = config_.enable_lod_selection ? 1 : 0;
     constants.enable_small_object_culling = config_.enable_small_object_culling ? 1 : 0;
@@ -2014,9 +2016,6 @@ bool GPUCullingPipeline::UpdateCullingDescriptorSet(const RenderSceneSnapshot& s
     constants.cluster_count = snapshot.GetClusterRefCount();
     constants.force_pass_all = force_pass_all_debug_ ? 1u : 0u;
     constants.enable_debug_output = 1;
-    // T4.6.5 part 35.2: per-cluster bounds OOB guard. 0 on first frame
-    // (gpuDraw hasn't run yet) — Stage4 falls back to instance bounds.
-    constants.total_meshlet_count = gpuDrawPipeline_ ? gpuDrawPipeline_->GetCullingMeshletCount(snapshot) : 0u;
     // view_forward_sign 已在本函数上方（near/far 赋值处）按投影矩阵算出；
     // 勿在此处清零覆盖。
     constants._pad_cm1 = 0;

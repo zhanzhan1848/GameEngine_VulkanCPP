@@ -172,6 +172,17 @@ class PCProof(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected fallback"):
             audit.replay_runs({"runs": {"both": run}}, self.root, "vulkan", "cycles", "vulkan-cycles", {}, False)
 
+    def test_diagnostic_runs_cannot_replace_the_production_matrix(self):
+        audit = pc.Audit(self.put("manifest.json", {}), self.sha)
+        for switch in ("PRIMAL_P1_STABLE_COMPACTION", "PRIMAL_DDGI_VARIANCE_FENCED",
+                       "PRIMAL_DDGI_VARIANCE_FENCE_STRICT_EXPERIMENT", "primal_ddgi_history_cpu_audit",
+                       "DDGI_VARIANCE_FENCE_AUDIT"):
+            run = dict(case="both", returncode=0, status="observed",
+                       environment={"PRIMAL_P1_SC": "1", "PRIMAL_P1_NANITE": "1", switch: "1"})
+            self.put("both/run.json", run)
+            with self.subTest(switch=switch), self.assertRaisesRegex(ValueError, "diagnostic override"):
+                audit.replay_runs({"runs": {"both": run}}, self.root, "vulkan", "cycles", "vulkan-cycles", {}, False)
+
     def test_corrupted_or_escaping_archived_payload_is_rejected(self):
         name = "linear/frame-1/test.raw"
         self.put("linear/frame-1/capture.json", {})
