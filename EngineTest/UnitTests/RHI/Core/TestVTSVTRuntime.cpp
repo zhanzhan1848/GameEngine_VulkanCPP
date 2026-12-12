@@ -54,7 +54,7 @@ std::vector<u8> ReadSPV(const char* path) {
     std::vector<u8> data;
     if (sz > 0) {
         data.resize(size_t(sz));
-        f.read(reinterpret_cast<char*>(data.data()), sz);
+        if (!f.read(reinterpret_cast<char*>(data.data()), sz)) return {};
     }
     return data;
 }
@@ -69,7 +69,13 @@ struct DeviceFixture {
         base = CreateRHIDevice(desc);
         return base != nullptr;
     }
-    ~DeviceFixture() { if (base) base->Shutdown(); }
+    ~DeviceFixture() {
+        if (!base) return;
+        // TEST_ASSERT can leave the singleton and its worker alive on an
+        // early return. Release them while their original device is valid.
+        virtual_texture_system::instance().shutdown();
+        base->Shutdown();
+    }
 };
 
 std::vector<u8> make_source(u32 side) {
@@ -103,7 +109,7 @@ struct sample_pass {
                ResourceHandle feedback) {
         auto cs = ReadSPV("Assets/Shaders/VTSys_TestSample.comp.spv");
         if (cs.empty()) {
-            std::cerr << "missing VTSys_TestSample.comp.spv (run build_spv.sh)" << std::endl;
+            std::cerr << "missing Assets/Shaders/VTSys_TestSample.comp.spv in the CTest working directory" << std::endl;
             return false;
         }
         shader = dev->CreateShader(cs.data(), cs.size(), ShaderStage::Compute, "main");
@@ -589,18 +595,8 @@ TestResult TestVTSVT_GBufferVTFragment() {
     }
 
     // shader:填充 vert(测试资产)+ 真实 GBufferVT.frag(引擎 shader 目录)
-    auto readSpvFile = [](const char* path) -> std::vector<u8> {
-        std::ifstream f(path, std::ios::binary | std::ios::ate);
-        if (!f) return {};
-        auto sz = f.tellg();
-        f.seekg(0);
-        std::vector<u8> d(size_t(sz), 0u);
-        f.read(reinterpret_cast<char*>(d.data()), sz);
-        return d;
-    };
-    auto vertSpv = readSpvFile("Assets/Shaders/VTTest_GBufferFill.vert.spv");
-    auto fragSpv = readSpvFile("../../../Engine/Graphics/Vulkan/shaders/Forward/GBufferVT.frag.spv");
-    if (fragSpv.empty()) fragSpv = readSpvFile("Assets/Shaders/GBufferVT.frag.spv");
+    auto vertSpv = ReadSPV("Assets/Shaders/VTTest_GBufferFill.vert.spv");
+    auto fragSpv = ReadSPV("Assets/Shaders/GBufferVT.frag.spv");
     TEST_ASSERT(!vertSpv.empty() && !fragSpv.empty(), "read GBufferVT spv");
     ShaderHandle vs = fx.base->CreateShader(vertSpv.data(), vertSpv.size(), ShaderStage::Vertex, "main");
     ShaderHandle ps = fx.base->CreateShader(fragSpv.data(), fragSpv.size(), ShaderStage::Pixel, "main");
@@ -979,16 +975,7 @@ TestResult TestVTSVT_LayerPacked() {
     TEST_ASSERT(vt != ~0u, "register layer-packed VT");
 
     // 读 spv + 建管线
-    auto readSpvFile = [](const char* path) -> std::vector<u8> {
-        std::ifstream f(path, std::ios::binary | std::ios::ate);
-        if (!f) return {};
-        auto sz = f.tellg();
-        f.seekg(0);
-        std::vector<u8> d(size_t(sz), 0u);
-        f.read(reinterpret_cast<char*>(d.data()), sz);
-        return d;
-    };
-    auto cs = readSpvFile("Assets/Shaders/VTSys_LayerSample.comp.spv");
+    auto cs = ReadSPV("Assets/Shaders/VTSys_LayerSample.comp.spv");
     TEST_ASSERT(!cs.empty(), "read layer sample spv");
     ShaderHandle shader = fx.base->CreateShader(cs.data(), cs.size(), ShaderStage::Compute, "main");
     TEST_ASSERT(shader != handles::INVALID_SHADER, "shader");
@@ -1240,16 +1227,7 @@ TestResult TestVTSVT_FilterQuality() {
         TEST_ASSERT(vtB != ~0u, "register checker");
     }
 
-    auto readSpvFile = [](const char* path) -> std::vector<u8> {
-        std::ifstream f(path, std::ios::binary | std::ios::ate);
-        if (!f) return {};
-        auto sz = f.tellg();
-        f.seekg(0);
-        std::vector<u8> d(size_t(sz), 0u);
-        f.read(reinterpret_cast<char*>(d.data()), sz);
-        return d;
-    };
-    auto cs = readSpvFile("Assets/Shaders/VTSys_LayerSample.comp.spv");
+    auto cs = ReadSPV("Assets/Shaders/VTSys_LayerSample.comp.spv");
     TEST_ASSERT(!cs.empty(), "read spv");
     ShaderHandle shader = fx.base->CreateShader(cs.data(), cs.size(), ShaderStage::Compute, "main");
     TEST_ASSERT(shader != handles::INVALID_SHADER, "shader");
@@ -1564,16 +1542,7 @@ TestResult TestVTSVT_RuntimeVolume() {
     // (此处 volume 在函数栈上,先于 sys.shutdown 析构 ✓)
 
     // 反馈循环采样(VTSys_LayerSample NEAREST;RVT RGBA8 atlas)
-    auto readSpvFile = [](const char* path) -> std::vector<u8> {
-        std::ifstream f(path, std::ios::binary | std::ios::ate);
-        if (!f) return {};
-        auto sz = f.tellg();
-        f.seekg(0);
-        std::vector<u8> d(size_t(sz), 0u);
-        f.read(reinterpret_cast<char*>(d.data()), sz);
-        return d;
-    };
-    auto cs = readSpvFile("Assets/Shaders/VTSys_LayerSample.comp.spv");
+    auto cs = ReadSPV("Assets/Shaders/VTSys_LayerSample.comp.spv");
     TEST_ASSERT(!cs.empty(), "read spv");
     ShaderHandle shader = fx.base->CreateShader(cs.data(), cs.size(), ShaderStage::Compute, "main");
     TEST_ASSERT(shader != handles::INVALID_SHADER, "shader");

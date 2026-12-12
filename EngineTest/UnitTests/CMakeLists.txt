@@ -396,6 +396,7 @@ if(ENABLE_VULKAN)
     # add_test 所在目录为 CWD，测试以相对路径 Engine/Graphics/*/shaders 读文件）。
     set(VULKAN_SHADERS_SRC ${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders)
     if(EXISTS "${VULKAN_SHADERS_SRC}")
+        file(GLOB_RECURSE VULKAN_TEST_MODULES CONFIGURE_DEPENDS "${VULKAN_SHADERS_SRC}/*.spv")
         set(VULKAN_SHADERS_STAMP ${CMAKE_BINARY_DIR}/Tests/UnitTests/vulkan_shaders_copy.stamp)
         add_custom_command(OUTPUT ${VULKAN_SHADERS_STAMP}
             COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -405,7 +406,7 @@ if(ENABLE_VULKAN)
                     ${VULKAN_SHADERS_SRC}
                     ${CMAKE_BINARY_DIR}/EngineTest/UnitTests/Engine/Graphics/Vulkan/shaders
             COMMAND ${CMAKE_COMMAND} -E touch ${VULKAN_SHADERS_STAMP}
-            DEPENDS ${VULKAN_SHADERS_SRC}
+            DEPENDS ${VULKAN_SHADERS_SRC} ${VULKAN_TEST_MODULES}
             COMMENT "Copying Vulkan shaders for TestVulkan* tests"
             VERBATIM
         )
@@ -488,6 +489,30 @@ if(ENABLE_VULKAN)
     )
     add_dependencies(TestVulkanVTPrimitives UnitTestAssetsCopy VTPrimitivesTestShaders)
 
+    # VirtualTextureSystem and RuntimeVTVolume open Assets/Shaders relative to
+    # the process working directory. Compile there, away from UnitTestAssetsCopy
+    # and any locally generated SPIR-V in the source tree.
+    set(vt_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/Assets/Shaders")
+    set(vt_test_modules)
+    foreach(vt_shader IN ITEMS
+            VTProto_UpdatePageTable.comp VTProto_Sample.comp
+            VTSys_UpdatePageTable.comp VTSys_TestSample.comp VTSys_LayerSample.comp
+            VTTest_GBufferFill.vert GBufferVT.frag
+            RVTCapture.vert RVTCapture.frag RVTCompress.comp RVTFinalize.comp)
+        if(vt_shader STREQUAL "GBufferVT.frag")
+            set(vt_source "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Forward/${vt_shader}")
+        else()
+            set(vt_source "${CMAKE_SOURCE_DIR}/EngineTest/assets/shaders/${vt_shader}")
+        endif()
+        set(vt_module "${vt_shader_dir}/${vt_shader}.spv")
+        add_custom_command(OUTPUT "${vt_module}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${vt_shader_dir}"
+            COMMAND "${UNITTEST_GLSLANG}" -V "${vt_source}" -o "${vt_module}"
+            DEPENDS "${vt_source}" "${UNITTEST_GLSLANG}" VERBATIM)
+        list(APPEND vt_test_modules "${vt_module}")
+    endforeach()
+    add_custom_target(VTTestShaders DEPENDS ${vt_test_modules})
+
     # VT M0 原型: 页表 + 物理 atlas + 两段式采样端到端
     add_executable(TestVulkanVTPrototype RHI/Core/TestVulkanVTPrototype.cpp)
     target_include_directories(TestVulkanVTPrototype PRIVATE
@@ -501,7 +526,7 @@ if(ENABLE_VULKAN)
     set_target_properties(TestVulkanVTPrototype PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
-    add_dependencies(TestVulkanVTPrototype UnitTestAssetsCopy)
+    add_dependencies(TestVulkanVTPrototype VTTestShaders)
 
     # Phase 2: Sync (VkFence + VkSemaphore) 句柄池 + timeout 行为
     add_executable(TestVulkanSync RHI/Core/TestVulkanSync.cpp)
@@ -1288,10 +1313,11 @@ if(BUILD_VTBAKE AND ENABLE_VULKAN)
     endif()
     target_compile_definitions(TestVTSVTRuntime PRIVATE ENABLE_VULKAN=1)
     add_test(NAME TestVTSVTRuntime COMMAND TestVTSVTRuntime)
+    set_tests_properties(TestVTSVTRuntime PROPERTIES FAIL_REGULAR_EXPRESSION "VUID-;Vulkan validation.*ERROR")
     set_target_properties(TestVTSVTRuntime PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
-    add_dependencies(TestVTSVTRuntime UnitTestAssetsCopy)
+    add_dependencies(TestVTSVTRuntime VTTestShaders)
 endif()
 
 add_executable(TestImageCompare
