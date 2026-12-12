@@ -1871,7 +1871,7 @@ void TestVulkanDLSSRenderGraph::Run() {
         cmd->InsertBarrier(&toPresent, 1);
     }
 
-    cmd->End();
+    const bool recorded = cmd->End();
 
     // T4.6.5 part 30.13 (X5 fix): pick render-done semaphore by acquired
     // image index. FIFO Present keeps the semaphore in flight until that
@@ -1885,7 +1885,11 @@ void TestVulkanDLSSRenderGraph::Run() {
     submitInfo.waitSemaphore = imageAvailable;
     submitInfo.signalSemaphore = renderDoneSem;
     submitInfo.signalFence = renderSystem_.GetFrameFence(frameIdx);
-    device_->Submit(submitInfo);
+    const bool submitted = recorded && device_->Submit(submitInfo);
+    if (!pipeline_->CommitResourceSubmission(frameIdx, submitInfo.signalFence, submitted)) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "Vulkan frame submission failed";
+        std::_Exit(7);
+    }
 
     renderSystem_.EndFrame(renderDoneSem);
 

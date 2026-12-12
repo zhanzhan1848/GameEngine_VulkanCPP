@@ -2987,7 +2987,7 @@ bool GPUDrivenDrawPipeline::Execute(rhi::RHICommandBuffer* cmd_buffer,
     if (streaming && streaming->GetConfig().enable_meshlet_page_draw && cpu_cluster_meshlets_valid_ &&
         !scene_snapshot.GetInstanceData().empty() && cpu_meshlet_cache_.size() == total_meshlet_count_) {
         const auto page = streaming->RecordMeshletPage(*cmd_buffer, scene_snapshot.GetInstanceData()[0].geometry_id,
-            meshlet_revision_, {cpu_meshlet_cache_.data(), cpu_meshlet_cache_.size()}, frame_index, buffer_index);
+            meshlet_revision_, {cpu_meshlet_cache_.data(), total_meshlet_count_}, frame_index, buffer_index);
         if (page.buffer != rhi::handles::INVALID_RESOURCE) {
             meshlets = page;
             pageOwner = streaming;

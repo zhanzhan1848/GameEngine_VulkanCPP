@@ -569,7 +569,7 @@ bool SCDDGIIntegrationModule::BuildCardProbeAssignment(lumen::LumenDDGIPass* ddg
 // ============================================================================
 
 void SCDDGIIntegrationModule::AddPass(rendergraph::RenderGraph& graph, const SCDDGIInputs& inputs) {
-    if (!inputs.ddgi_pass || !inputs.surface_cache_pass) return;
+    if (!inputs.sc_lighting_rg.IsValid() || !inputs.ddgi_pass || !inputs.surface_cache_pass) return;
     if (card_radiance_pipeline_ == handles::INVALID_PIPELINE ||
         probe_irradiance_pipeline_ == handles::INVALID_PIPELINE) return;
 

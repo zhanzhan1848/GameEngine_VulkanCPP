@@ -44,6 +44,8 @@
 #include "Content/ContentToEngine.h"
 #include <cmath>
 #include <array>
+#include <cstdlib>
+#include <exception>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -705,6 +707,73 @@ EDITOR_INTERFACE u32 EntityGetWorldAABB(id::id_type id, f32* out_min, f32* out_m
 namespace {
 StandardRenderPipeline* g_owned_pipeline = nullptr;
 
+// The offscreen World GI player is synchronous in both graph entries. Only
+// the opt-in smoke test borrows this fence, always after the previous ticket
+// completed. The editor, asynchronous fluid host and other pipelines keep
+// their existing submission contracts.
+struct PlayerResourceTracking {
+    rhi::SyncHandle fence{rhi::handles::INVALID_SYNC};
+    bool failed{};
+    const char* entry{"none"};
+
+    static bool Enabled(const char* key) {
+        const char* value = std::getenv(key);
+        return value && !std::strcmp(value, "1");
+    }
+
+    bool Active(const StandardRenderPipeline* pipeline) const {
+        return pipeline == g_owned_pipeline && fence != rhi::handles::INVALID_SYNC;
+    }
+
+    void Observe(const StandardRenderPipeline& pipeline, const char* event) const {
+        const auto& timeline = pipeline.ResourceSubmissions();
+        const auto& receipt = pipeline.GetP1SwitchReceipt();
+        const auto& ledger = pipeline.GetResourceLedger();
+        const auto& sc = ledger.GetOwnerStats(rhi::ResourceOwner::SurfaceCache);
+        const auto& pages = ledger.GetOwnerStats(rhi::ResourceOwner::Nanite);
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P1Player] event=" << event << " entry=" << entry
+            << " frame=" << pipeline.GetFrameCount() << " submitted=" << timeline.Submitted()
+            << " completed=" << timeline.Completed() << " failed=" << int(failed)
+            << " sc_requested=" << int(receipt.requestedOnDemandSurfaceCache)
+            << " sc_effective=" << int(receipt.effectiveOnDemandSurfaceCache)
+            << " sc_live=" << sc.liveHandles << " sc_bytes=" << sc.liveBytes
+            << " sc_retiring=" << sc.retiringHandles << " sc_retiring_bytes=" << sc.retiringBytes
+            << " sc_peak_bytes=" << sc.peakInFlightBytes << " sc_failures=" << sc.createFailureCount
+            << " nanite_requested=" << int(receipt.requestedOnDemandNanite)
+            << " nanite_effective=" << int(receipt.effectiveOnDemandNanite)
+            << " nanite_live=" << pages.liveHandles << " nanite_bytes=" << pages.liveBytes
+            << " nanite_retiring=" << pages.retiringHandles << " nanite_retiring_bytes=" << pages.retiringBytes
+            << " nanite_peak_bytes=" << pages.peakInFlightBytes << " nanite_failures=" << pages.createFailureCount
+            << std::endl;
+    }
+
+    bool Begin(const StandardRenderPipeline& pipeline, const char* graphEntry) {
+        entry = graphEntry;
+        const auto& timeline = pipeline.ResourceSubmissions();
+        if (failed || timeline.Pending() || timeline.Submitted() != pipeline.GetFrameCount() ||
+            pipeline.IsEditorMode()) {
+            failed = true;
+            Observe(pipeline, "record_refused");
+            return false;
+        }
+        return true;
+    }
+
+    bool Finish(StandardRenderPipeline& pipeline, u64 previous, bool ok = true) {
+        const auto& timeline = pipeline.ResourceSubmissions();
+        if (!ok || pipeline.GetFrameCount() != previous + 1 || timeline.Submitted() != previous + 1 ||
+            !pipeline.DrainResourceSubmissions() || timeline.Completed() != previous + 1) {
+            // A failed wait must never reset the shared fence on a later call.
+            failed = true;
+            Observe(pipeline, "submission_failed");
+            return false;
+        }
+        if (!previous) Observe(pipeline, "first_completed");
+        return true;
+    }
+};
+PlayerResourceTracking g_player_tracking;
+
 // This offscreen entry waits for each submitted command before releasing it. Keep
 // the proof slot-specific when switching between editor and runtime frames.
 // Fresh slots 0..2 have zero in-flight GPU work (matching RenderSystem's pre-signaled fences).
@@ -728,6 +797,7 @@ public:
     }
     bool Finish(bool rendered) const {
         if (!active_) return rendered;
+        if (!rendered) return false;
         const auto count = pipeline_->GetFrameCount();
         const bool drained = lumencompare::Drain(pipeline_->GetDevice(), count ? count - 1 : 0,
                                                 pipeline_->GetGIFrameIndex());
@@ -754,6 +824,7 @@ std::array<std::uint64_t, 3> g_fluid_volume_pending_generation{};
 std::array<bool, 3> g_fluid_volume_pending{};
 bool g_fluid_restore_froxel_config = false;
 volume::FroxelGridConfig g_previous_froxel_config{};
+size_t g_fluid_uncertain_slot = SIZE_MAX;
 std::array<rhi::CommandBufferHandle,3> g_fluid_commands{
     rhi::handles::INVALID_COMMAND_BUFFER,rhi::handles::INVALID_COMMAND_BUFFER,
     rhi::handles::INVALID_COMMAND_BUFFER};
@@ -809,6 +880,7 @@ bool publish_float_sphere_pose(StandardRenderPipeline* pipeline,
 
 void destroy_fluid_commands(rhi::RHIDeviceBase* device) {
     if (!device) return;
+    g_fluid_uncertain_slot = SIZE_MAX;
     for (size_t i=0;i<g_fluid_commands.size();++i) {
         if (g_fluid_commands[i] != rhi::handles::INVALID_COMMAND_BUFFER)
             device->DestroyCommandBuffer(g_fluid_commands[i]);
@@ -842,7 +914,10 @@ void stop_fluid_session() {
         }
     }
     if ((g_fluid_session || g_point_cache_playback) && pipeline && pipeline->GetDevice()) {
-        pipeline->GetDevice()->WaitIdle();
+        if (!pipeline->RecoverPendingSubmission() || !pipeline->GetDevice()->WaitIdleConfirmed()) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "Fluid shutdown blocked by unconfirmed graphics work";
+            return;
+        }
         destroy_fluid_commands(pipeline->GetDevice());
     }
     if (g_fluid_ocean_mesh) {
@@ -1089,6 +1164,12 @@ static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi) {
         device->GetPlatform() != rhi::RHIPlatform::Metal &&
         device->GetPlatform() != rhi::RHIPlatform::D3D12) return 0;
     auto* pipeline = new StandardRenderPipeline(world_gi);
+    const bool track = world_gi && PlayerResourceTracking::Enabled("PRIMAL_P1_PLAYER");
+    if (track) {
+        pipeline->EnableResourceSubmissions();
+        pipeline->SetP1CandidateConfig({PlayerResourceTracking::Enabled("PRIMAL_P1_SC"),
+                                        PlayerResourceTracking::Enabled("PRIMAL_P1_NANITE")});
+    }
     if (!pipeline->Initialize(device)) {
         PRIMAL_LOG_STREAM(Error, "Engine") << "[CreateStandardRenderPipeline] Initialize failed" << std::endl;
         delete pipeline;
@@ -1115,6 +1196,15 @@ static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi) {
         return 0;
     }
 
+    if (track) {
+        g_player_tracking.fence = device->CreateSync();
+        if (g_player_tracking.fence == rhi::handles::INVALID_SYNC) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[P1Player] Failed to create graphics fence";
+            delete pipeline;
+            return 0;
+        }
+        g_player_tracking.Observe(*pipeline, "initialized");
+    }
     g_owned_pipeline = pipeline;
     return 1;
 }
@@ -1131,8 +1221,23 @@ EDITOR_INTERFACE void DestroyStandardRenderPipeline() {
     stop_fluid_session();
     destroy_float_sphere_mesh_cache();
     if (g_owned_pipeline) {
+        if (g_player_tracking.Active(g_owned_pipeline)) {
+            auto* device = g_owned_pipeline->GetDevice();
+            g_player_tracking.Observe(*g_owned_pipeline, "before_shutdown");
+            // This void ABI is immediately followed by target/device teardown.
+            // Match the pipeline destructor's fail-stop on unconfirmed use.
+            if ((g_player_tracking.failed && !device->WaitIdleConfirmed()) ||
+                !g_owned_pipeline->TryShutdown()) {
+                PRIMAL_LOG_STREAM(Error, "Render") << "[P1Player] Shutdown blocked by unconfirmed graphics work";
+                std::terminate();
+            }
+            device->DestroySync(g_player_tracking.fence);
+            g_player_tracking.Observe(*g_owned_pipeline, "drained");
+            g_player_tracking = {};
+        } else {
+            g_owned_pipeline->Shutdown();
+        }
         g_editor_slot_completed = {true, true, true};
-        g_owned_pipeline->Shutdown();
         delete g_owned_pipeline;
         g_owned_pipeline = nullptr;
     }
@@ -1569,6 +1674,7 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
         std::fprintf(stderr, "[PipelineRenderFrame] no pipeline\n");
         return 0;
     }
+    if (!p->RecoverPendingSubmission()) return 0;
     // Spec §4.1 step 3: GetCurrentScene is non-null after Initialize
     // (StandardRenderPipeline owns default_scene_). Null here is a real
     // engine bug, not a "first frame" condition — return 0 per the error matrix.
@@ -1610,6 +1716,9 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
     view.SetIsEditorCamera(is_editor_camera);
     view.SetSceneCameraEntityId(scene_camera_entity_id);
 
+    const bool track = g_player_tracking.Active(p);
+    if (track && (g_fluid_session || g_point_cache_playback || !g_player_tracking.Begin(*p, "internal")))
+        return 0;
     publish_editor_completion(p->GetDevice(), static_cast<u32>(p->GetFrameCount() % 3));
 
     // Sync ECS lights to RenderScene (Path B lights source). Idempotent per-frame.
@@ -1621,10 +1730,11 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
         const u32 frameIndex = static_cast<u32>(p->GetFrameCount());
         const size_t slot = frameIndex % g_fluid_commands.size();
         if (g_fluid_fences[slot] != rhi::handles::INVALID_SYNC) {
-            if (!device->WaitForSync(g_fluid_fences[slot], 10000)) {
+            if (g_fluid_uncertain_slot != slot && !device->WaitForSync(g_fluid_fences[slot], 10000)) {
                 PRIMAL_LOG_STREAM(Error, "Engine") << "[FluidSession] previous frame did not complete" << std::endl;
                 return 0;
             }
+            if (g_fluid_uncertain_slot == slot) g_fluid_uncertain_slot = SIZE_MAX;
             device->DestroyCommandBuffer(g_fluid_commands[slot]);
             device->DestroySync(g_fluid_fences[slot]);
             g_fluid_commands[slot] = rhi::handles::INVALID_COMMAND_BUFFER;
@@ -1640,8 +1750,7 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
             if (vulkanFrame) {
                 // A failed recording has no new slot fence. Finish older work
                 // before the caller can retry and rotate this slot again.
-                device->WaitIdle();
-                device->EndFrame();
+                if (device->WaitIdleConfirmed()) device->EndFrame();
             }
             return 0;
         };
@@ -1663,7 +1772,10 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
         p->RenderWithCommandBuffer(*scene, view, entry->texture->GetHandle(), desc,
                                    command, frameIndex % 3u, commandHandle,
                                    rhi::handles::INVALID_SYNC);
-        if (!command->End()) { device->DestroyCommandBuffer(commandHandle); return abortFrame(); }
+        if (!command->End() || p->GetFrameCount() != u64(frameIndex) + 1) {
+            device->DestroyCommandBuffer(commandHandle);
+            return abortFrame();
+        }
         const auto fence = device->CreateSync();
         if (fence == rhi::handles::INVALID_SYNC) {
             device->DestroyCommandBuffer(commandHandle);
@@ -1672,7 +1784,17 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
         rhi::QueueSubmitInfo submit{};
         submit.cmdBuffer = commandHandle;
         submit.signalFence = fence;
-        if (!device->Submit(submit)) {
+        const bool submitted = device->Submit(submit);
+        if (!p->CommitResourceSubmission(static_cast<u32>(slot), fence, submitted)) {
+            if (!p->RecoverPendingSubmission()) {
+                // A failed D3D12 signal may have followed ExecuteCommandLists.
+                // Keep both objects for the confirmed idle path. This sync may
+                // never signal, so do not wait on it during a retry.
+                g_fluid_commands[slot] = commandHandle;
+                g_fluid_fences[slot] = fence;
+                g_fluid_uncertain_slot = slot;
+                return 0;
+            }
             device->DestroySync(fence);
             device->DestroyCommandBuffer(commandHandle);
             return abortFrame();
@@ -1693,8 +1815,12 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
         const u32 slot = static_cast<u32>(p->GetFrameCount() % 3);
         const bool d3d12Frame = device && device->GetPlatform() == rhi::RHIPlatform::D3D12;
         if (d3d12Frame) device->BeginFrame();
+        const auto before = p->GetFrameCount();
         p->Render(*scene, view, entry->texture->GetHandle(), desc,
-                  rhi::handles::INVALID_SYNC);
+                  track ? g_player_tracking.fence : rhi::handles::INVALID_SYNC);
+        // Render records its own submission. Never commit it a second time.
+        if (track && !g_player_tracking.Finish(*p, before)) return 0;
+        if (p->GetFrameCount() != before + 1) return 0;
         // StandardRenderPipeline::Render waits on cmd->WaitForCompletion() before returning.
         g_editor_slot_completed[slot] = true;
         if (d3d12Frame) {
@@ -1741,7 +1867,7 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     auto* entry = engine_dll::GetRenderTarget(target_handle);
     if (!entry || !entry->texture) return 0;
     auto* p = GetStdPipeline();
-    if (!p) return 0;
+    if (!p || !p->RecoverPendingSubmission()) return 0;
     RenderScene* scene = p->GetCurrentScene();
     if (!scene) return 0;
     const auto& desc = entry->texture->GetDesc();
@@ -1764,6 +1890,8 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
                                             device->GetPlatform() == rhi::RHIPlatform::D3D12);
     const bool d3d12Frame = device && device->GetPlatform() == rhi::RHIPlatform::D3D12;
     const u32 bufferIndex = static_cast<u32>(p->GetFrameCount() % 3);
+    const bool track = g_player_tracking.Active(p);
+    if (track && !g_player_tracking.Begin(*p, "external")) return 0;
     publish_editor_completion(device, bufferIndex);
     if (d3d12Frame) device->BeginFrame();
     const auto finishD3D12Frame = [&]() {
@@ -1782,23 +1910,22 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
         return 0;
     }
 
+    const auto before = p->GetFrameCount();
+    const auto fence = track ? g_player_tracking.fence : rhi::handles::INVALID_SYNC;
     p->RenderWithCommandBuffer(*scene, view, entry->texture->GetHandle(), desc,
-                               cmd, bufferIndex, cmdHandle, rhi::handles::INVALID_SYNC);
+                               cmd, bufferIndex, cmdHandle, fence);
 
     QueueSubmitInfo submitInfo{};
     submitInfo.cmdBuffer = cmdHandle;
-    if (!cmd->End() || !device->Submit(submitInfo)) {
-        device->DestroyCommandBuffer(cmdHandle);
-        finishD3D12Frame();
-        return 0;
-    }
-    // Check fence completion before publishing slot reuse and before this
-    // offscreen host advances its GC.
-    bool completed = !trackCompletion || cmd->WaitForCompletion();
-    if (trackCompletion) g_editor_slot_completed[bufferIndex] = completed;
+    submitInfo.signalFence = fence;
+    const bool submitted = cmd->End() && p->GetFrameCount() == before + 1 && device->Submit(submitInfo);
+    const bool completed = p->FinishOffscreenSubmission(bufferIndex, fence, cmdHandle, submitted);
+    const bool tracked = !track || g_player_tracking.Finish(*p, before, completed);
+    if (!completed) return 0; // retained or destroyed by FinishOffscreenSubmission
     device->DestroyCommandBuffer(cmdHandle);
+    if (!tracked) return 0;
+    if (trackCompletion) g_editor_slot_completed[bufferIndex] = true;
     finishD3D12Frame();
-    if (!completed) return 0;
 
     // GC drain（同 PipelineRenderFrameInternal，防 deferred-destroy 积压；
     // D3D12 已在上方 BeginFrame/EndFrame 中驱动设备级 GC，避免双时钟竞争）。

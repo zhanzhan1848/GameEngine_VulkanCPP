@@ -1,4 +1,5 @@
 #include "LumenWRCPass.h"
+#include "Graphics/Lumen/PassResourceRelease.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
 #include "Graphics/RHI/Core/RHICommand.h"
@@ -88,7 +89,7 @@ bool ZeroGpuBufferFromCpu(RHIDeviceBase* device, ResourceHandle buffer, u64 byte
 std::vector<u8> LoadWrcSpv(rhi::RHIPlatform platform, const char* shaderName) {
     const std::string rel = (platform == rhi::RHIPlatform::D3D12)
         ? std::string("EngineTest/shaders/d3d12/Lumen/") + shaderName + ".comp.cso"
-        : std::string("Engine/Graphics/Vulkan/Shaders/Lumen/") + shaderName + ".comp.spv";
+        : utils::ShaderRegistry::GetShaderBaseDir(rhi::RHIPlatform::Vulkan) + "Lumen/" + shaderName + ".comp.spv";
     const std::string resolved = utils::ShaderRegistry::ResolveShaderPath(rel);
     for (const std::string& path : { rel, resolved }) {
         if (path.empty()) continue;
@@ -117,17 +118,26 @@ struct WRCRGData {
 LumenWRCPass::~LumenWRCPass() { Shutdown(); }
 
 bool LumenWRCPass::Initialize(rhi::RHIDeviceBase* device, const WRCRuntimeParams& params) {
+    if (!device) return false;
+    if (initialized_) return device == device_;
+    if (InitializeResources(device, params)) return true;
+    Shutdown();
+    return false;
+}
+
+bool LumenWRCPass::InitializeResources(rhi::RHIDeviceBase* device, const WRCRuntimeParams& params) {
     // A 线 Vulkan 先行（设计 §1.1）；Metal 上 Initialize 失败，接线层跳过
     //（Metal parity 按 Docs/RHI/GraphicsAPI_Parity_Matrix.md 跟进）。
     // D3D12 与 Vulkan 同形接入（flat binding + .cso 镜像）。
     if (device->GetPlatform() != RHIPlatform::Vulkan &&
         device->GetPlatform() != RHIPlatform::D3D12) return false;
-    if (GetProbeCountTotal() == 0) return false;
+
 
     device_ = device;
     params_ = params;
 
     const u32 probeTotal = GetProbeCountTotal();
+    if (!probeTotal || !params_.update_budget_probes_per_frame) return false;
     const u32 K = kWRCDirsPerProbe;
 
     // 探针 radiance storage（单缓冲持久；stride 见 WRCTypes.h；内存预算
@@ -264,14 +274,15 @@ bool LumenWRCPass::Initialize(rhi::RHIDeviceBase* device, const WRCRuntimeParams
         dummyBuf.structured.elementCount = 4;
         dummyBuf.structured.elementStride = sizeof(u32);
         dummy_buffer_ = device->CreateBuffer(dummyBuf);
+        if (dummy_buffer_ == handles::INVALID_RESOURCE || dummy_2d_ == handles::INVALID_RESOURCE) return false;
     }
 
     // GIDebug wrc 通道读回环（PRIMAL_WRC_DUMP=1 时经它做 radiance dump）。
     if (WRCDumpEnabled()) {
         dump_ring_.initialize(device_, u64(probeTotal) * kWRCProbeStrideU32 * sizeof(u32), 3);
     }
-    // A5 消费计数读回环。
-    consume_ring_.initialize(device_, u64(probeTotal) * sizeof(u32), 3);
+    // A5 消费计数读回环也接收 Q2 的 64 字节统计，极小探针网格仍需容纳它。
+    consume_ring_.initialize(device_, std::max<u64>(64, u64(probeTotal) * sizeof(u32)), 3);
     consume_snapshot_.assign(probeTotal, 0u);
     // [Q2 排查] 射线去向构成读回环（PRIMAL_WRC_TRACE_STATS=1）。
     trace_stats_enabled_ = [] {
@@ -321,9 +332,11 @@ bool LumenWRCPass::Initialize(rhi::RHIDeviceBase* device, const WRCRuntimeParams
         cfDesc.structured.elementCount = 4096u;
         cfDesc.structured.elementStride = sizeof(u32);
         card_fail_buf_ = device->CreateBuffer(cfDesc);
-        ZeroGpuBufferFromCpu(device_, dbg_buf_, dbgDesc.size);
-        ZeroGpuBufferFromCpu(device_, bins_buf_, binsDesc.size);
-        ZeroGpuBufferFromCpu(device_, card_fail_buf_, cfDesc.size);
+        if (dbg_buf_ == handles::INVALID_RESOURCE || bins_buf_ == handles::INVALID_RESOURCE ||
+            card_fail_buf_ == handles::INVALID_RESOURCE ||
+            !ZeroGpuBufferFromCpu(device_, dbg_buf_, dbgDesc.size) ||
+            !ZeroGpuBufferFromCpu(device_, bins_buf_, binsDesc.size) ||
+            !ZeroGpuBufferFromCpu(device_, card_fail_buf_, cfDesc.size)) return false;
     }
     if (bounds_dump_enabled_) {
         bins_ring_.initialize(device_, u64(512) * 16u, 3);
@@ -348,6 +361,13 @@ bool LumenWRCPass::Initialize(rhi::RHIDeviceBase* device, const WRCRuntimeParams
         return false;
     }
 
+    for (u32 i = 0; i < 3; ++i) {
+        if (trace_ds_[i] == handles::INVALID_DESCRIPTOR_SET || finalize_ds_[i] == handles::INVALID_DESCRIPTOR_SET ||
+            update_ds_[i] == handles::INVALID_DESCRIPTOR_SET ||
+            (prefilter_pipeline_ != handles::INVALID_PIPELINE && prefilter_ds_[i] == handles::INVALID_DESCRIPTOR_SET) ||
+            (inject_pipeline_ != handles::INVALID_PIPELINE && inject_ds_[i] == handles::INVALID_DESCRIPTOR_SET))
+            return false;
+    }
     initialized_ = true;
     PRIMAL_LOG_STREAM(Info, "Render")
         << "[WRC] initialized: probes " << params_.probe_count_x << "x"
@@ -360,22 +380,55 @@ bool LumenWRCPass::Initialize(rhi::RHIDeviceBase* device, const WRCRuntimeParams
 }
 
 void LumenWRCPass::Shutdown() {
-    if (!initialized_) return;
+    // Also unwind partial initialization, before initialized_ was set.
+    if (!device_) return;
+    initialized_ = false;
     dump_ring_.shutdown(device_);
     consume_ring_.shutdown(device_);
     prefilter_ring_.shutdown(device_);
     rays_ring_.shutdown(device_);
     bins_ring_.shutdown(device_);
-    initialized_ = false;
+    card_fail_ring_.shutdown(device_);
+
+    ReleasePassHandles<&RHIDeviceBase::DestroyDescriptorSet, handles::INVALID_DESCRIPTOR_SET>(
+        *device_, trace_ds_, finalize_ds_, update_ds_, prefilter_ds_, inject_ds_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyPipeline, handles::INVALID_PIPELINE>(
+        *device_, trace_pipeline_, finalize_pipeline_, update_pipeline_, prefilter_pipeline_, inject_pipeline_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyPipelineLayout, handles::INVALID_PIPELINE_LAYOUT>(
+        *device_, trace_layout_, finalize_layout_, update_layout_, prefilter_layout_, inject_layout_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyDescriptorSetLayout, handles::INVALID_DESCRIPTOR_SET_LAYOUT>(
+        *device_, trace_set_layout_, finalize_set_layout_, update_set_layout_, prefilter_set_layout_, inject_set_layout_);
+    for (auto shader : owned_shaders_) device_->DestroyShader(shader);
+    owned_shaders_.clear();
+    ReleasePassHandles<&RHIDeviceBase::DestroyBuffer, handles::INVALID_RESOURCE>(
+        *device_, update_list_, volume_cb_, probe_data_, ray_data_, hit_distance_, consume_counter_,
+        prefilter_sh_, dummy_buffer_, dbg_buf_, bins_buf_, card_fail_buf_, card_list_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyTexture, handles::INVALID_RESOURCE>(*device_, dummy_2d_);
+    dummy_2d_transitioned_ = false;
+    // SC and offline SDF are borrowed from the active scene.
+    ClearSurfaceCacheResources();
+    sc_atlas_size_ = sc_lookup_count_ = 0;
+    offline_sdf_texture_ = handles::INVALID_RESOURCE;
+    has_offline_sdf_ = false;
+    probe_field_seeded_ = false;
+    update_offset_ = 0;
+    card_list_card_count_ = ~u32(0);
+    probe_card_list_cpu_.clear();
+    consume_snapshot_.clear();
+    dump_copies_ = consume_copies_ = prefilter_copies_ = rays_copies_ = 0;
+    bins_copies_ = card_fail_copies_ = last_consume_read_frame_ = 0;
+    dump_stats_ = {};
+    prefilter_check_ = {};
     device_ = nullptr;
-    // 句柄为 POD 类型，由 RHI device 的垃圾回收管理（同 LumenDDGIPass 约定）。
 }
 
 void LumenWRCPass::CreatePipelines() {
     auto Compile = [&](const char* name, const char* entry) -> ShaderHandle {
         auto code = LoadWrcSpv(device_->GetPlatform(), name);
         if (code.empty()) return handles::INVALID_SHADER;
-        return device_->CreateShader(code.data(), code.size(), ShaderStage::Compute, entry);
+        const auto shader = device_->CreateShader(code.data(), code.size(), ShaderStage::Compute, entry);
+        if (shader != handles::INVALID_SHADER) owned_shaders_.push_back(shader);
+        return shader;
     };
     auto traceShader     = Compile("WRCTraceSDF", "wrc_trace_sdf");
     auto finalizeShader  = Compile("WRCTraceFinalize", "wrc_trace_finalize");
@@ -395,6 +448,7 @@ void LumenWRCPass::CreatePipelines() {
         b[0].is3D = true; b[1].is3D = true; b[2].is3D = true;
         b[5].readonly = true;
         trace_set_layout_ = device_->CreateDescriptorSetLayout({6, b});
+        if (trace_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return;
         PipelineLayoutDesc pl{}; pl.setLayoutCount = 1; pl.setLayouts = &trace_set_layout_;
         trace_layout_ = device_->CreatePipelineLayout(pl);
     }
@@ -418,6 +472,7 @@ void LumenWRCPass::CreatePipelines() {
         b[5].readonly = true; b[6].readonly = true;
         b[7].readonly = true; b[8].readonly = true; b[9].readonly = true;
         finalize_set_layout_ = device_->CreateDescriptorSetLayout({13, b});
+        if (finalize_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return;
         PipelineLayoutDesc pl{}; pl.setLayoutCount = 1; pl.setLayouts = &finalize_set_layout_;
         finalize_layout_ = device_->CreatePipelineLayout(pl);
     }
@@ -435,6 +490,7 @@ void LumenWRCPass::CreatePipelines() {
         b[3].readonly = true;  // binding 5: update list
         b[4].readonly = true;  // binding 6: hit distance
         update_set_layout_ = device_->CreateDescriptorSetLayout({5, b});
+        if (update_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return;
         PipelineLayoutDesc pl{}; pl.setLayoutCount = 1; pl.setLayouts = &update_set_layout_;
         update_layout_ = device_->CreatePipelineLayout(pl);
     }
@@ -446,12 +502,14 @@ void LumenWRCPass::CreatePipelines() {
         };
         b[1].readonly = true;  // binding 4: probe_data
         prefilter_set_layout_ = device_->CreateDescriptorSetLayout({3, b});
+        if (prefilter_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return;
         PipelineLayoutDesc pl{}; pl.setLayoutCount = 1; pl.setLayouts = &prefilter_set_layout_;
         prefilter_layout_ = device_->CreatePipelineLayout(pl);
     }
 
     auto MakePipeline = [&](ShaderHandle sh, PipelineLayoutHandle layout, u32 x, u32 y) {
-        if (sh == handles::INVALID_SHADER) return handles::INVALID_PIPELINE;
+        if (sh == handles::INVALID_SHADER || layout == handles::INVALID_PIPELINE_LAYOUT)
+            return handles::INVALID_PIPELINE;
         ComputePipelineDesc d{};
         d.computeShader = sh;
         d.layout = layout;
@@ -482,6 +540,7 @@ void LumenWRCPass::CreatePipelines() {
         b[6].is3D = true;      // binding 8: SDF cascade 1
         b[7].is3D = true;      // binding 9: SDF cascade 2
         inject_set_layout_ = device_->CreateDescriptorSetLayout({8, b});
+        if (inject_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return;
         PipelineLayoutDesc pl{}; pl.setLayoutCount = 1; pl.setLayouts = &inject_set_layout_;
         inject_layout_ = device_->CreatePipelineLayout(pl);
         inject_pipeline_ = MakePipeline(Compile("WRCCardInject", "wrc_card_inject"),
@@ -847,13 +906,15 @@ void LumenWRCPass::AddPass(
                 //      保底进度）。
                 // 消费计数每 256 帧读回一次（ring copy + 2 帧 map，同 dump
                 // ring 语义）；计数累计制——排序用相对量，无需重置。
-                const u32 copySlot = consume_ring_.slot_for_frame(current_frame_index);
-                if (current_frame_index % 256u == 0u && consume_copies_ <= current_frame_index) {
+                // 读回环分配失败时沿用全零快照，按既有轮转策略更新探针。
+                if (consume_ring_.is_initialized() && current_frame_index % 256u == 0u &&
+                    consume_copies_ <= current_frame_index) {
+                    const u32 copySlot = consume_ring_.slot_for_frame(current_frame_index);
                     cmd->CopyBuffer(consume_counter_, consume_ring_.buffer(copySlot), 0, 0,
                                     u64(probeTotal) * sizeof(u32));
                     consume_copies_ = current_frame_index + 1u;
                 }
-                if (consume_copies_ > 2u && current_frame_index >= 2u &&
+                if (consume_ring_.is_initialized() && consume_copies_ > 2u && current_frame_index >= 2u &&
                     last_consume_read_frame_ + 256u <= current_frame_index) {
                     const u32 rb = consume_ring_.slot_for_frame(current_frame_index - 2u);
                     if (void* p = consume_ring_.map(device_, rb)) {

@@ -3646,10 +3646,15 @@ void TestVulkanSponzaRenderGraph::Run() {
     const auto renderStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
     const u64 varianceSubmissionTicket=pipeline_->BeginVarianceFenceFrame(frameIdx,cmdHandle,renderSystem_.GetFrameFence(frameIdx),frameCount_);
     primal::test::LifetimeCapture().BeforeRender(*pipeline_);
+    const u64 beforePipelineFrame = pipeline_->GetFrameCount();
     pipeline_->RenderWithCommandBuffer(
         activeScene, view_,
         captureTarget != handles::INVALID_RESOURCE ? captureTarget : backBuffer, targetDesc,
-        cmd, frameIdx, cmdHandle, imageAvailable);
+        cmd, frameIdx, cmdHandle, renderSystem_.GetFrameFence(frameIdx));
+    if (pipeline_->GetFrameCount() != beforePipelineFrame + 1) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "Vulkan Sponza pipeline did not record the frame";
+        std::_Exit(7);
+    }
     if(primal::graphics::cpu_stall_audit::state.active && pipeline_->GetSurfaceCachePass()) {
         const auto witness=pipeline_->GetSurfaceCachePass()->GetGeometryWitnessView(frameIdx);
         primal::graphics::cpu_stall_audit::SceneWitness(witness.scene_epoch,witness.source_digest);

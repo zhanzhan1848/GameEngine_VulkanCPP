@@ -57,6 +57,8 @@ class LumenWRCPass {
 public:
     LumenWRCPass() = default;
     ~LumenWRCPass();
+    LumenWRCPass(const LumenWRCPass&) = delete;
+    LumenWRCPass& operator=(const LumenWRCPass&) = delete;
 
     bool Initialize(rhi::RHIDeviceBase* device, const WRCRuntimeParams& params = {});
     void Shutdown();
@@ -164,6 +166,7 @@ public:
     const PrefilterCheckStats& GetLastPrefilterCheck() const { return prefilter_check_; }
 
 private:
+    bool InitializeResources(rhi::RHIDeviceBase* device, const WRCRuntimeParams& params);
     void CreatePipelines();
     void FillVolumeData(WRCVolumeData& vd, const WRCCameraData& cam, u32 frame);
 
@@ -172,6 +175,7 @@ private:
     WRCRuntimeParams params_{};
 
     // --- compute pipelines（trace/finalize/update + 调试 prefilter）---
+    utl::vector<rhi::ShaderHandle> owned_shaders_;
     rhi::PipelineHandle trace_pipeline_{ rhi::handles::INVALID_PIPELINE };
     rhi::PipelineHandle finalize_pipeline_{ rhi::handles::INVALID_PIPELINE };
     rhi::PipelineHandle update_pipeline_{ rhi::handles::INVALID_PIPELINE };

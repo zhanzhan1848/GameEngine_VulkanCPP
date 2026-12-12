@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace primal::graphics::rhi::d3d12 {
+namespace primal::graphics::rhi {
 
 // A timed-out registration can still wake the next wait on the same event.
 // Only the fence value proves completion. UINT64_MAX signals device removal.
@@ -16,4 +16,4 @@ bool WaitForFenceTarget(std::uint64_t target, ReadValue readValue, WaitEvent wai
     return after != UINT64_MAX && after >= target;
 }
 
-} // namespace primal::graphics::rhi::d3d12
+} // namespace primal::graphics::rhi

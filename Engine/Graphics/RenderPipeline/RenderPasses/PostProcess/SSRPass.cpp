@@ -275,7 +275,7 @@ static bool EnsurePipelines(RHIDeviceBase& device) {
     createSets(s_TemporalSets, s_TemporalDSL);
     createSets(s_UpsampleSets, s_UpsampleDSL);
 
-    PRIMAL_LOG_STREAM(Error, "Render") << "[SSR] Pipelines created — trace=" << static_cast<u64>(s_TracePipeline)
+    PRIMAL_LOG_STREAM(Info, "Render") << "[SSR] Pipelines created — trace=" << static_cast<u64>(s_TracePipeline)
               << " temporal=" << static_cast<u64>(s_TemporalPipeline)
               << " upsample=" << static_cast<u64>(s_UpsamplePipeline) << std::endl;
 
@@ -397,7 +397,7 @@ const SSRPassData& AddSSRPass(RenderGraph& graph,
             ResourceHandle outPhys = outRes ? outRes->GetPhysicalHandle() : handles::INVALID_RESOURCE;
 
             if (logThisFrame) {
-                PRIMAL_LOG_STREAM(Error, "Render") << "[SSR] Resolved — hdr=" << static_cast<u64>(hdrHandle)
+                PRIMAL_LOG_STREAM(Info, "Render") << "[SSR] Resolved — hdr=" << static_cast<u64>(hdrHandle)
                           << " depth=" << static_cast<u64>(depthHandle)
                           << " hzb=" << static_cast<u64>(hzbHandle)
                           << " vel=" << static_cast<u64>(velocityHandle)
@@ -656,7 +656,7 @@ const SSRPassData& AddSSRPass(RenderGraph& graph,
             }
 
             if (logThisFrame) {
-                PRIMAL_LOG_STREAM(Error, "Render") << "[SSR] Execute complete frame=" << frameIndex
+                PRIMAL_LOG_STREAM(Info, "Render") << "[SSR] Execute complete frame=" << frameIndex
                           << " dispatched trace+temporal+upsample+blit" << std::endl;
             }
         }

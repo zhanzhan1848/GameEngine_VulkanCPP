@@ -3,7 +3,7 @@
 // D3D12Fence.cpp — fence 目标值 / GPU 完成值查询实现（M0 F0-8；M1 补
 // PeekNextTarget 供分帧槽护拦登记）。
 #include "D3D12Fence.h"
-#include "D3D12FenceWait.h"
+#include "../../Core/FenceWait.h"
 
 #if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
 

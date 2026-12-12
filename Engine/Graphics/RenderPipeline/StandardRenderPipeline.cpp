@@ -1843,6 +1843,7 @@ void StandardRenderPipeline::PublishResourceCompletion() {
 }
 
 void StandardRenderPipeline::PollResourceSubmissions(u32 slot) {
+    if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
     recorded_surface_cache_ = false;
     if (track_resource_submissions_ && resource_submissions_.Poll(device_->FrameSlotCompletions(), slot))
         PublishResourceCompletion();
@@ -1857,10 +1858,16 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         if (!DrainResourceSubmissions()) return false;
     } else if (!submitted) {
         if (streaming_manager_) streaming_manager_->CancelDraw(slot);
+        if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
         recorded_surface_cache_ = false;
         return false;
     }
-    if (!submitted || !track_resource_submissions_) return submitted;
+    if (!submitted) return false;
+    if (!track_resource_submissions_) {
+        if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->OnRecordingSubmitted();
+        recorded_surface_cache_ = false;
+        return true;
+    }
     const u64 ticket = resource_submissions_.Commit(device_->FrameSlotCompletions(), slot);
     if (!ticket) return false;
     latest_graphics_fence_ = fence;
@@ -1871,16 +1878,47 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
     return !streaming_manager_ || streaming_manager_->OnDrawSubmitted(frameCount_, slot, ticket);
 }
 
+bool StandardRenderPipeline::FinishOffscreenSubmission(u32 slot, SyncHandle fence,
+                                                        CommandBufferHandle handle, bool submitted) {
+    const bool committed = CommitResourceSubmission(slot, fence, submitted);
+    auto* cmd = GetCommandBuffer(handle);
+    if (committed && cmd && cmd->WaitForCompletion()) {
+        if (track_resource_submissions_ && device_->GetPlatform() == RHIPlatform::Vulkan &&
+            resource_submissions_.CompleteLatest(resource_submissions_.Submitted(), true))
+            PublishResourceCompletion();
+        return true;
+    }
+
+    // A failed queue Signal can follow ExecuteCommandLists. A failed wait
+    // says nothing about completion. Keep this handle off the free list and
+    // block both graph entries until the device confirms all prior work.
+    if (submitted || uncertain_submission_) {
+        retained_command_ = handle;
+        uncertain_submission_ = true;
+        uncertain_slot_ = slot;
+        if (submitted) (void)DrainResourceSubmissions();
+    } else {
+        device_->DestroyCommandBuffer(handle);
+    }
+    PRIMAL_LOG_STREAM(Error, "Render") << "Offscreen graphics submission or wait failed";
+    return false;
+}
+
 bool StandardRenderPipeline::DrainResourceSubmissions() {
     if (uncertain_submission_) {
         if (!device_ || !device_->WaitIdleConfirmed()) return false;
+        if (retained_command_ != handles::INVALID_COMMAND_BUFFER) {
+            device_->DestroyCommandBuffer(retained_command_);
+            retained_command_ = handles::INVALID_COMMAND_BUFFER;
+        }
         if (streaming_manager_) streaming_manager_->CancelDraw(uncertain_slot_);
+        if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
         uncertain_submission_ = recorded_surface_cache_ = false;
         if (resource_submissions_.CompleteLatest(resource_submissions_.Submitted(), true))
             PublishResourceCompletion();
         return true;
     }
-    if (!track_resource_submissions_ && surface_cache_pass_ && frameCount_ != 0 &&
+    if (!track_resource_submissions_ && frameCount_ != 0 &&
         device_ && (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
                     device_->GetPlatform() == rhi::RHIPlatform::Metal ||
                     device_->GetPlatform() == rhi::RHIPlatform::D3D12))
@@ -2192,7 +2230,7 @@ bool StandardRenderPipeline::NeedsSurfaceLighting() const {
     const char* noDirect = std::getenv("PRIMAL_SPGI_SC_NODIRECT");
     return (noDirect && std::strcmp(noDirect, "1") == 0) ||
            std::getenv("DDGI_SC_COMPONENTS") || std::getenv("DDGI_SC_WRITER_SNAPSHOT") ||
-           std::getenv("SC_DUMP_CARDS") || std::getenv("SC_VIS_DUMP") ||
+           std::getenv("PRIMAL_F350_SC_ATLAS") || std::getenv("SC_DUMP_CARDS") || std::getenv("SC_VIS_DUMP") ||
            std::getenv("SC_DEPTH_STATS") || std::getenv("SC_RAY_ORACLE_PREFIX") ||
            (std::getenv("LUMEN_COMPARE_DIR") &&
             (lumencompare::Selected("SurfaceCache.Shadow") || lumencompare::Selected("SurfaceCache.IndirectTrace") ||
@@ -2234,6 +2272,8 @@ bool StandardRenderPipeline::NeedsGlossyProbeIrradiance() const {
            std::getenv("DDGI_DUMP") || std::getenv("DDGI_GATHER_AUDIT") || std::getenv("PRIMAL_F350_GI_BINDINGS") ||
            (std::getenv("LUMEN_COMPARE_DIR") &&
             (lumencompare::Selected("LumenDDGI") || lumencompare::Selected("SC_DDGI_Integration") ||
+             lumencompare::Selected("SCDDGI.CardAvgInputs") || lumencompare::Selected("SCDDGI.CardAvgOutput") ||
+             lumencompare::Selected("SCDDGI.InjectInputs") || lumencompare::Selected("SCDDGI.InjectOutput") ||
              lumencompare::Selected("SurfaceCache.LightEval") || lumencompare::Selected("SurfaceCache.DirectReference") ||
              lumencompare::Selected("SurfaceCache.Policy") || lumencompare::Selected("SurfaceCache.WorldLights") ||
              lumencompare::Selected("SurfaceCache.LightCandidates")));
@@ -5624,7 +5664,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // X3/A6 轴4: propagate_sc_to_ddgi=false 跳过喂食边（RG 不声明该 pass，
     // DDGI 回落自身 trace 链）；默认 true 保持 SC→DDGI AddPass 不变。
     if (!lmMutex && settings_.lumen.axes.propagate_sc_to_ddgi && NeedsGlossyProbeIrradiance() &&
-        sc_ddgi_module_ && surface_cache_pass_ && ddgi_pass_) {
+        scLightingRG.IsValid() && sc_ddgi_module_ && surface_cache_pass_ && ddgi_pass_) {
         SCDDGIInputs scDDGIIn;
         scDDGIIn.ddgi_pass = ddgi_pass_.get();
         scDDGIIn.surface_cache_pass = surface_cache_pass_.get();
@@ -8597,7 +8637,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         // --- SC-DDGI Integration ---
         // X3/A6 轴4: propagate_sc_to_ddgi=false 跳过喂食边（同 Step 7 路径）
         if (!lmMutex && settings_.lumen.axes.propagate_sc_to_ddgi && NeedsGlossyProbeIrradiance() &&
-            sc_ddgi_module_ && surface_cache_pass_ && ddgi_pass_) {
+            scLightingRG.IsValid() && sc_ddgi_module_ && surface_cache_pass_ && ddgi_pass_) {
             SCDDGIInputs scDDGIIn;
             scDDGIIn.ddgi_pass = ddgi_pass_.get();
             scDDGIIn.surface_cache_pass = surface_cache_pass_.get();
@@ -9928,6 +9968,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
                                      ResourceHandle target, const TextureDesc& targetDesc,
                                      SyncHandle signalFence) {
+    if (!RecoverPendingSubmission()) return;
     if(environment_visibility_module_)environment_visibility_module_->ResetPairReceipt();
     if (gi_gather_module_) { gi_gather_module_->ResetCrossRayPairReceipt(); gi_gather_module_->ResetInstancePayloadReceipt(); gi_gather_module_->ResetEqualBoxReceipt(); gi_gather_module_->ResetGeometryCompactTraversalUsed(); gi_gather_module_->ResetGeometryUpperBVHUsed(); gi_gather_module_->ResetGeometryQueryKernelUsed(); gi_gather_module_->ResetGeometryBoundsFirstUsed(); }
     if (product_world_gi_) SyncEntitiesToRenderScene(scene);
@@ -9944,7 +9985,6 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
         target_height_ = targetDesc.size.y;
     }
 
-    if (uncertain_submission_ && !DrainResourceSubmissions()) return;
     PollResourceSubmissions(cbIdx);
     if (settings_dirty_ && !ApplyConfigChanges()) return;
     UpdatePerFrame(scene, view);
@@ -9990,11 +10030,11 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
             pcg_sdf_readback_.IssueReadback(cmd, gsdf.GetCascade(0).sdf_texture);
         }
 
-        cmd->End();
         QueueSubmitInfo submitInfo{};
         submitInfo.cmdBuffer = cmdHandle;
         submitInfo.signalFence = signalFence;
-        device_->Submit(submitInfo);
+        if (!FinishOffscreenSubmission(cbIdx, signalFence, cmdHandle,
+                                       cmd->End() && device_->Submit(submitInfo))) return;
         device_->DestroyCommandBuffer(cmdHandle);
 
         frameCount_++;
@@ -10046,27 +10086,7 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
     submitInfo.cmdBuffer = cmdHandle;
     submitInfo.signalFence = signalFence;
     const bool submitted = cmd->End() && device_->Submit(submitInfo);
-    if (!CommitResourceSubmission(cbIdx, signalFence, submitted)) {
-        PRIMAL_LOG_STREAM(Error, "Render") << "Graphics submission or lifetime tracking failed";
-        if (!submitted && !uncertain_submission_) device_->DestroyCommandBuffer(cmdHandle);
-        return;
-    }
-
-    // T4.6.5 part 24.6 (B8 fix): wait for cmd buffer completion before
-    // destroying. Submit returns immediately while the GPU is still
-    // processing; destroying the cmd buffer (which owns the VkFence) before
-    // completion triggers VUID-vkFreeCommandBuffers-pCommandBuffers-00047 +
-    // cascades into GPU lost. WaitForCompletion is a no-op on Metal/Dawn
-    // (their cmd buffers don't expose per-buffer fences this way) but is
-    // required on Vulkan.
-    const bool waited = cmd->WaitForCompletion();
-    if (!waited && device_->GetPlatform() == RHIPlatform::Vulkan && !device_->WaitIdleConfirmed()) {
-        PRIMAL_LOG_STREAM(Error, "Render") << "Vulkan command completion unconfirmed, retaining command buffer";
-        return;
-    }
-    if (track_resource_submissions_ && device_->GetPlatform() == rhi::RHIPlatform::Vulkan &&
-        resource_submissions_.CompleteLatest(resource_submissions_.Submitted(), waited))
-        PublishResourceCompletion();
+    if (!FinishOffscreenSubmission(cbIdx, signalFence, cmdHandle, submitted)) return;
 
     const auto& cmdStats = cmd->GetStats();
     stats_.drawCallCount = cmdStats.drawCallCount;

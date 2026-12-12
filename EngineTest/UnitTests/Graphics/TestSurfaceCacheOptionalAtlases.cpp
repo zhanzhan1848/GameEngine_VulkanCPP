@@ -4,6 +4,7 @@
 #include <cstdlib>
 
 using primal::graphics::lumen::SurfaceCacheOptionalAtlases;
+using primal::graphics::lumen::SurfaceCachePageClear;
 using namespace primal::graphics::rhi;
 
 namespace {
@@ -118,6 +119,121 @@ void CheckRecovery() {
     }
 }
 
+// Two physical buffers let us catch a second mode or retry overwriting an
+// in-flight payload. Zero is a valid handle and failed maps must be released.
+struct ClearUploads {
+    std::array<std::array<u32, 9>, 2> words{};
+    std::array<bool, 2> live{};
+    u32 creates{}, maps{}, unmaps{}, destroys{};
+    bool failCreate{}, failMap{};
+    ResourceHandle CreateBuffer(const BufferDesc& desc) {
+        ++creates;
+        CHECK(desc.size == sizeof(words[0]) && desc.type == BufferType::Structured);
+        CHECK(desc.structured.elementCount == 9 && desc.structured.elementStride == sizeof(u32));
+        if (failCreate) return handles::INVALID_RESOURCE;
+        const auto slot = live[0] ? 1u : 0u;
+        CHECK(!live[slot]);
+        live[slot] = true;
+        return slot;
+    }
+    void* MapBuffer(ResourceHandle handle) {
+        CHECK(handle < live.size() && live[handle]);
+        ++maps;
+        return failMap ? nullptr : words[handle].data();
+    }
+    void UnmapBuffer(ResourceHandle handle) {
+        CHECK(handle < live.size() && live[handle]);
+        ++unmaps;
+    }
+    void DestroyBuffer(ResourceHandle handle) {
+        CHECK(handle < live.size() && live[handle]);
+        live[handle] = false;
+        ++destroys;
+    }
+};
+
+void CheckPageClearPreflight() {
+    for (bool mainOnly : {false, true}) {
+        SurfaceCachePageClear pages;
+        ClearUploads device;
+        device.failCreate = true;
+        CHECK(pages.Prepare(device, 512, mainOnly) == handles::INVALID_RESOURCE);
+        CHECK(device.maps == 0 && device.destroys == 0 && pages.NeedsClear(7));
+        device.failCreate = false;
+        device.failMap = true;
+        CHECK(pages.Prepare(device, 512, mainOnly) == handles::INVALID_RESOURCE);
+        CHECK(device.maps == 1 && device.unmaps == 0 && device.destroys == 1);
+        pages.OnRecordingSubmitted(); // unrelated work in this graph succeeded
+        CHECK(pages.NeedsClear(7));
+
+        device.failMap = false;
+        const auto first = pages.Prepare(device, 512, mainOnly);
+        CHECK(first == 0 && device.words[first] == SurfaceCacheOptionalAtlases::FullClearRects(512, mainOnly));
+        const auto original = device.words[first];
+        device.failMap = true;
+        CHECK(pages.Prepare(device, 512, !mainOnly) == handles::INVALID_RESOURCE);
+        CHECK(device.live[first] && device.words[first] == original && device.destroys == 2);
+        device.failMap = false;
+        const auto second = pages.Prepare(device, 512, !mainOnly);
+        CHECK(second == 1 && device.words[second] == SurfaceCacheOptionalAtlases::FullClearRects(512, !mainOnly));
+        device.failCreate = device.failMap = true;
+        for (u32 i = 0; i < 20; ++i) {
+            CHECK(pages.Prepare(device, 512, mainOnly) == first);
+            CHECK(pages.Prepare(device, 512, !mainOnly) == second);
+        }
+        CHECK(device.words[first] == original && device.creates == 5 && device.maps == 4 && device.unmaps == 2);
+        pages.Shutdown(device);
+        pages.Shutdown(device);
+        CHECK(device.destroys == 4 && !device.live[0] && !device.live[1]);
+    }
+}
+
+void CheckPageClearSubmission() {
+    SurfaceCachePageClear pages;
+    SurfaceCacheOptionalAtlases owner;
+    Textures device;
+    // Main-only is a real submission even with no optional generation.
+    CHECK(owner.Sync(device, device.size, false, 0));
+    pages.Recorded(7);
+    CHECK(pages.NeedsClear(7));
+    pages.CancelRecording();
+    CHECK(owner.Submitted(0, 0, 17));
+    pages.OnRecordingSubmitted(); // culled / discarded clear, followed by another submission
+    CHECK(pages.NeedsClear(7));
+    pages.Recorded(7);
+    CHECK(!owner.Submitted(1, 1, 0) && !owner.Submitted(1, 1, 17));
+    CHECK(pages.NeedsClear(7));
+    CHECK(owner.Submitted(1, 1, 18));
+    pages.OnRecordingSubmitted();
+    CHECK(!pages.NeedsClear(7) && pages.NeedsClear(8));
+
+    CHECK(owner.Sync(device, device.size, true, 2, 5));
+    pages.Recorded(8);
+    owner.ClearRecorded();
+    pages.CancelRecording();
+    owner.CancelRecording();
+    CHECK(!pages.NeedsClear(7) && pages.NeedsClear(8) && owner.NeedsClear());
+    // Untracked hosts also require an actual recording before acknowledgement.
+    pages.OnRecordingSubmitted();
+    owner.OnRecordingSubmitted();
+    CHECK(pages.NeedsClear(8) && owner.NeedsClear());
+    pages.Recorded(8);
+    owner.ClearRecorded();
+    pages.OnRecordingSubmitted();
+    owner.OnRecordingSubmitted();
+    CHECK(!pages.NeedsClear(8) && !owner.NeedsClear());
+    pages.Recorded(9);
+    pages.Invalidate();
+    pages.OnRecordingSubmitted();
+    CHECK(pages.NeedsClear(9) && pages.NeedsClear(UINT32_MAX));
+    pages.Recorded(UINT32_MAX);
+    pages.OnRecordingSubmitted();
+    CHECK(!pages.NeedsClear(UINT32_MAX));
+    pages.Shutdown(device);
+    CHECK(pages.NeedsClear(UINT32_MAX));
+    CHECK(owner.Shutdown(device, 3) && !device.buffers && !device.sets);
+}
+
 void CheckRetryWhilePending() {
     Textures device;
     RHIResourceLedger ledger;
@@ -213,6 +329,8 @@ void CheckRetirement(bool trace) {
 int main() {
     CheckFailures();
     CheckRecovery();
+    CheckPageClearPreflight();
+    CheckPageClearSubmission();
     CheckRetryWhilePending();
     CheckRetirement(true);
     CheckRetirement(false);

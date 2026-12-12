@@ -2,7 +2,7 @@
 //
 // D3D12Sync.cpp — SyncHandle 承载体实现（M1）。
 #include "D3D12Sync.h"
-#include "D3D12FenceWait.h"
+#include "../../Core/FenceWait.h"
 
 #if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
 

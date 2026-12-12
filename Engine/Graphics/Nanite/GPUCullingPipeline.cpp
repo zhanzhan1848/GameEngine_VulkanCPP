@@ -755,7 +755,7 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         if ((diagCounter++ % 30) == 0) {
             const u32 totalMeshlets = gpuDrawPipeline_ ? gpuDrawPipeline_->GetTotalMeshletCount() : 0u;
             const bool hzbReady = hzb_system_ ? hzb_system_->IsReady() : false;
-            PRIMAL_LOG_STREAM(Error, "Render") << "[CullDiag] frame=" << execute_call_count_
+            PRIMAL_LOG_STREAM(Info, "Render") << "[CullDiag] frame=" << execute_call_count_
                       << " inst=" << safeInstanceCount << "/" << instanceCount
                       << " cluster=" << safeClusterCount << "/" << clusterCount
                       << " occ=" << (config_.enable_occlusion_culling ? 1 : 0)
@@ -780,7 +780,7 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
                 // Layout: [vertex_count, instance_count, first_vertex, first_instance]
                 static u32 visibleCounter = 0;
                 if ((visibleCounter++ % 30) == 0) {
-                    PRIMAL_LOG_STREAM(Error, "Render") << "[CullDiag] gpu_post_cull visible=" << mapped[1]
+                    PRIMAL_LOG_STREAM(Info, "Render") << "[CullDiag] gpu_post_cull visible=" << mapped[1]
                               << "/" << safeClusterCount
                               << " vertex_count=" << mapped[0] << std::endl;
                 }

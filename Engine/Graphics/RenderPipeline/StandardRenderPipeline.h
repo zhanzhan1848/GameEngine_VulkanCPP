@@ -123,6 +123,11 @@ public:
     void SetP1CandidateConfig(const rhi::P1LifecycleConfig& requested);
     bool CommitResourceSubmission(u32 slot, rhi::SyncHandle fence, bool submitted);
     bool DrainResourceSubmissions();
+    // Synchronous hosts keep ownership on success. On failure this function
+    // destroys the command or holds it until a confirmed graphics drain.
+    bool FinishOffscreenSubmission(u32 slot, rhi::SyncHandle fence,
+                                   rhi::CommandBufferHandle handle, bool submitted);
+    bool RecoverPendingSubmission() { return !uncertain_submission_ || DrainResourceSubmissions(); }
     const rhi::GraphicsSubmissionTimeline& ResourceSubmissions() const { return resource_submissions_; }
     const nanite::NaniteStreamingManager* GetStreamingManager() const { return streaming_manager_; }
 
@@ -757,6 +762,7 @@ private:
     bool recorded_surface_cache_{false};
     bool uncertain_submission_{false};
     u32 uncertain_slot_{};
+    rhi::CommandBufferHandle retained_command_{rhi::handles::INVALID_COMMAND_BUFFER};
     rhi::P1LifecycleConfig p1_candidate_requested_{};
     rhi::P1LifecycleConfig p1_candidate_effective_{};
     rhi::P1CandidateSwitchReceipt p1_switch_receipt_{};

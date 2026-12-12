@@ -2,6 +2,7 @@
 
 #include "Graphics/RenderPipeline/StandardRenderPipeline.h"
 #include "Graphics/Nanite/NaniteStreamingManager.h"
+#include "Graphics/Lumen/GIWarmup.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -19,9 +20,13 @@ class ResourceLifetimeCapture {
     Sample sample_{};
     std::ofstream out_;
     u32 cycles_{}, cycle_{}, step_{};
-    bool timing_{}, tracking_{};
+    bool timing_{}, tracking_{}, indirectRecovery_{};
+    u32 recoveryGIFrame_{};
     graphics::RenderPipelineSettings previous_{};
     static constexpr u32 warmup = 8, steps = 10;
+    // The N-2 lighting source needs two fresh slots, then exercise two
+    // complete V5 stride-4 refresh periods before releasing this generation.
+    static constexpr u32 recoveryWarmup = 120, recoveryOn = 10, recoveryGenerations = 3;
 
     static void Record(void* context, const Event& event) {
         auto& self = *static_cast<ResourceLifetimeCapture*>(context);
@@ -58,6 +63,17 @@ class ResourceLifetimeCapture {
              << ",\"sc_effective\":" << switches.effectiveOnDemandSurfaceCache
              << ",\"nanite_requested\":" << switches.requestedOnDemandNanite
              << ",\"nanite_effective\":" << switches.effectiveOnDemandNanite;
+        if (indirectRecovery_ && std::strcmp(event, "submitted") == 0) {
+            const auto* pass = pipeline.GetSurfaceCachePass();
+            if (!pass) std::_Exit(7);
+            const auto& counts = pass->GetIndirectDispatchCounts();
+            out_ << ",\"gi_frame\":" << recoveryGIFrame_
+                 << ",\"gi_warmup\":" << graphics::lumen::GIWarmupFrames()
+                 << ",\"indirect_dispatches\":{\"trace\":" << counts.trace
+                 << ",\"resolve\":" << counts.resolve << ",\"reconstruct\":" << counts.reconstruct
+                 << ",\"cold_resolve\":" << counts.coldResolve
+                 << ",\"warm_resolve\":" << counts.warmResolve << "}";
+        }
         for (const auto owner : {ResourceOwner::SurfaceCache, ResourceOwner::Nanite}) {
             const auto& stats = pipeline.GetResourceLedger().GetOwnerStats(owner);
             out_ << (owner == ResourceOwner::SurfaceCache ? ",\"sc\":{" : ",\"nanite\":{")
@@ -109,6 +125,10 @@ public:
             if (result.ec != std::errc{} || result.ptr != end || cycles_ == 0 || cycles_ > 20 ||
                 !out_.is_open() || !Enabled("PRIMAL_P1_SC") || !Enabled("PRIMAL_P1_NANITE")) std::_Exit(7);
         }
+        indirectRecovery_ = Enabled("PRIMAL_P1_INDIRECT_RECOVERY");
+        if (indirectRecovery_ && (cycles_ || !out_.is_open() || !Enabled("PRIMAL_P1_SC") ||
+            !Enabled("PRIMAL_P1_NANITE") || Enabled("PRIMAL_P1_PAGE_DRAW") ||
+            device.GetPlatform() != graphics::rhi::RHIPlatform::Vulkan)) std::_Exit(7);
         tracking_ = out_.is_open() || timing_ || Enabled("PRIMAL_P1_PAGE_DRAW") ||
                     Enabled("PRIMAL_P1_SC") || Enabled("PRIMAL_P1_NANITE");
         if (!tracking_) return;
@@ -123,11 +143,24 @@ public:
             initialized_ = true;
         }
         const auto submitted = pipeline.ResourceSubmissions().Submitted();
+        using graphics::PassDebugView;
+        if (indirectRecovery_) {
+            recoveryGIFrame_ = pipeline.GetGIFrameIndex();
+            if (submitted < recoveryWarmup) return;
+            cycle_ = 1 + u32((submitted - recoveryWarmup) / (recoveryOn + 1));
+            step_ = u32((submitted - recoveryWarmup) % (recoveryOn + 1));
+            if (cycle_ > recoveryGenerations) std::_Exit(7);
+            if (!step_) pipeline.SetPassDebugView(u32(PassDebugView::SCIndirect));
+            if (step_ == recoveryOn) {
+                pipeline.SetPassDebugView(u32(PassDebugView::Off));
+                pipeline.SetEditorMode(false);
+            }
+            return;
+        }
         if (!cycles_ || submitted < warmup) return;
         cycle_ = 1 + u32((submitted - warmup) / steps);
         step_ = u32((submitted - warmup) % steps);
         if (cycle_ > cycles_) std::_Exit(7);
-        using graphics::PassDebugView;
         switch (step_) {
         case 0: case 2:
             pipeline.SetPassDebugView(u32(PassDebugView::SCIndirect));
@@ -155,7 +188,10 @@ public:
     }
 
     void AfterSubmit(graphics::StandardRenderPipeline& pipeline, u32 slot, graphics::rhi::SyncHandle fence, bool ok) {
-        if (!tracking_) return;
+        if (!tracking_) {
+            (void)pipeline.CommitResourceSubmission(slot, fence, ok);
+            return;
+        }
         if (out_.is_open()) ObserveCompletion(pipeline);
         if (!pipeline.CommitResourceSubmission(slot, fence, ok)) {
             if (out_.is_open()) {
@@ -173,7 +209,7 @@ public:
                 << " nanite_effective=" << int(switches.effectiveOnDemandNanite) << std::endl;
         }
         if (out_.is_open()) Snapshot(pipeline, "submitted");
-        if (cycle_ && step_ == steps - 1) {
+        if (cycles_ && cycle_ && step_ == steps - 1) {
             if (!pipeline.DrainResourceSubmissions()) std::_Exit(7);
             ObserveCompletion(pipeline);
             Snapshot(pipeline, "cycle_drained");
@@ -192,6 +228,8 @@ public:
             std::_Exit(7);
         }
         if (cycles_ && pipeline.ResourceSubmissions().Submitted() != warmup + cycles_ * steps) std::_Exit(7);
+        if (indirectRecovery_ && pipeline.ResourceSubmissions().Submitted() !=
+            recoveryWarmup + recoveryGenerations * (recoveryOn + 1)) std::_Exit(7);
         pipeline.GetResourceLedger().SetEventSink(nullptr, nullptr);
         Snapshot(pipeline, "drained");
         out_.close();

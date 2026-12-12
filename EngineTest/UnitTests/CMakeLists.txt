@@ -425,6 +425,41 @@ if(ENABLE_VULKAN)
         )
         add_custom_target(VulkanShadersCopy DEPENDS ${VULKAN_SHADERS_STAMP})
     endif()
+    # Failure-injection fixture uses the production shader loaders and mock
+    # RHI objects. Keep its modules private so it can run without a GPU or
+    # prebuilt engine shader tree, including on case-sensitive filesystems.
+    set(_lifetime_dir "${CMAKE_CURRENT_BINARY_DIR}/LumenLifetimeMock")
+    set(_lifetime_sources "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Lumen")
+    set(_lifetime_modules)
+    file(GLOB _lifetime_includes CONFIGURE_DEPENDS "${_lifetime_sources}/*.glsl"
+        "${_lifetime_sources}/ShaderLib/*.glsl")
+    foreach(_module IN ITEMS
+            "DDGITraceRays;ddgi_trace_rays" "DDGITraceSDF;ddgi_trace_sdf"
+            "DDGITraceFinalize;ddgi_trace_finalize" "DDGIUpdateIrradiance;ddgi_update_irradiance"
+            "DDGIUpdateDepth;ddgi_update_depth" "WRCTraceSDF;wrc_trace_sdf"
+            "WRCTraceFinalize;wrc_trace_finalize" "WRCUpdateRadiance;wrc_update_radiance"
+            "WRCPrefilterIrradiance;wrc_prefilter_irradiance" "WRCCardInject;wrc_card_inject")
+        list(GET _module 0 _shader)
+        list(GET _module 1 _entry)
+        set(_dest "${_lifetime_dir}/Engine/Graphics/Vulkan/shaders/Lumen")
+        set(_source "${_lifetime_sources}/${_shader}.comp")
+        set(_output "${_dest}/${_shader}.comp.spv")
+        add_custom_command(OUTPUT "${_output}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${_dest}"
+            COMMAND "${UNITTEST_GLSLANG}" -V --source-entrypoint main -e "${_entry}"
+                --preamble-text "#extension GL_GOOGLE_include_directive : require"
+                "${_source}" -o "${_output}"
+            DEPENDS "${_source}" ${_lifetime_includes} "${UNITTEST_GLSLANG}" VERBATIM)
+        list(APPEND _lifetime_modules "${_output}")
+    endforeach()
+    add_executable(UnitLumenPassLifetime Graphics/TestLumenPassLifetime.cpp ${_lifetime_modules})
+    target_include_directories(UnitLumenPassLifetime PRIVATE ${CMAKE_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(UnitLumenPassLifetime PRIVATE Engine)
+    add_test(NAME UnitLumenPassLifetime COMMAND UnitLumenPassLifetime)
+    set_tests_properties(UnitLumenPassLifetime PROPERTIES WORKING_DIRECTORY "${_lifetime_dir}")
+    set_target_properties(UnitLumenPassLifetime PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Tests/UnitTests")
+
     set(METAL_SHADERS_SRC ${CMAKE_SOURCE_DIR}/Engine/Graphics/Metal/shaders)
     if(EXISTS "${METAL_SHADERS_SRC}")
         # TestVulkanStandardPipelineSmoke 的 ForwardSceneRenderer 以 Metal 源码作

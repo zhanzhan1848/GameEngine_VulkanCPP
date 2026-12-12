@@ -1377,7 +1377,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     } else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
         std::string msg = std::string(tag) + " WARN:  " + (data->pMessage ? data->pMessage : "");
         primal::diag::Emit(primal::diag::kLevelWarn, "RHI", msg.c_str());
-        PRIMAL_LOG_STREAM(Error, "RHI") << msg << std::endl;
+        PRIMAL_LOG_STREAM(Warn, "RHI") << msg << std::endl;
     } else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT) {
         // Info is noisy; route to cout at verbose level only.
     }
@@ -1770,7 +1770,7 @@ bool VulkanDevice::createLogicalDevice() {
                 indexingFeaturesEXT.descriptorBindingPartiallyBound = VK_TRUE;
                 descriptorIndexingSupported_ = true;
             }
-            PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanDevice] descriptor indexing enabled ("
+            PRIMAL_LOG_STREAM(Info, "RHI") << "[VulkanDevice] descriptor indexing enabled ("
                       << (api12 ? "Vulkan 1.2+ core" : "VK_EXT_descriptor_indexing")
                       << ") — N-volume GI gather available" << std::endl;
         }

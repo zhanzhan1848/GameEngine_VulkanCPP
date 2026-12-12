@@ -289,12 +289,12 @@ bool HZBSystem::CreateHZBComputePipeline() {
             PRIMAL_LOG_STREAM(Error, "Render") << "[HZBSystem] Failed to load HZBMip shader" << std::endl;
             return false;
         }
-        PRIMAL_LOG_STREAM(Error, "Render") << "[HZB] Loaded shaders: HZBCopy=" << copySrc.size()
+        PRIMAL_LOG_STREAM(Info, "Render") << "[HZB] Loaded shaders: HZBCopy=" << copySrc.size()
                   << " HZBMip=" << mipSrc.size() << std::endl;
 
         rhi::ShaderHandle copyShader = device_->CreateShader(
             copySrc.data(), copySrc.size(), rhi::ShaderStage::Compute, "copy_depth_to_hzb_mip0");
-        PRIMAL_LOG_STREAM(Error, "Render") << "[HZB] copyShader handle: " << copyShader << std::endl;
+        PRIMAL_LOG_STREAM(Info, "Render") << "[HZB] copyShader handle: " << copyShader << std::endl;
         if (copyShader == rhi::handles::INVALID_SHADER) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[HZBSystem] Failed to compile HZB copy shader" << std::endl;
             return false;
@@ -302,7 +302,7 @@ bool HZBSystem::CreateHZBComputePipeline() {
 
         rhi::ShaderHandle mipShader = device_->CreateShader(
             mipSrc.data(), mipSrc.size(), rhi::ShaderStage::Compute, "generate_hzb_mip_level");
-        PRIMAL_LOG_STREAM(Error, "Render") << "[HZB] mipShader handle: " << mipShader << std::endl;
+        PRIMAL_LOG_STREAM(Info, "Render") << "[HZB] mipShader handle: " << mipShader << std::endl;
         if (mipShader == rhi::handles::INVALID_SHADER) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[HZBSystem] Failed to compile HZB mip shader" << std::endl;
             return false;
@@ -312,10 +312,10 @@ bool HZBSystem::CreateHZBComputePipeline() {
         copyPipeDesc.layout = hzb_copy_pipeline_layout_;
         copyPipeDesc.threadGroupSize = {16, 16, 1};
         copyPipeDesc.computeShader = copyShader;
-        PRIMAL_LOG_STREAM(Error, "Render") << "[HZB] Creating copy pipeline (shader=" << copyShader
+        PRIMAL_LOG_STREAM(Info, "Render") << "[HZB] Creating copy pipeline (shader=" << copyShader
                   << ", layout=" << hzb_copy_pipeline_layout_ << ")" << std::endl;
         hzb_copy_pipeline_ = device_->CreateComputePipeline(copyPipeDesc);
-        PRIMAL_LOG_STREAM(Error, "Render") << "[HZB] Copy pipeline result: " << hzb_copy_pipeline_ << std::endl;
+        PRIMAL_LOG_STREAM(Info, "Render") << "[HZB] Copy pipeline result: " << hzb_copy_pipeline_ << std::endl;
         if (hzb_copy_pipeline_ == rhi::handles::INVALID_PIPELINE) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[HZBSystem] Failed to create HZB copy pipeline" << std::endl;
             return false;

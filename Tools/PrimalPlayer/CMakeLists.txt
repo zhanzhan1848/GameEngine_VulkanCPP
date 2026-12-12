@@ -138,6 +138,19 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMENT "Deploying EngineDLL next to PrimalPlayer"
 )
 
+# The isolated player changes cwd to its executable directory. Deploy the
+# packed Metal library there, plus the source tree used by runtime passes.
+if(APPLE AND NOT PRIMAL_IOS AND NOT ENABLE_VULKAN AND PRIMAL_ISOLATED_OUTPUTS AND TARGET BuildEngineShaderBlob)
+    add_custom_target(PrimalPlayerMetalShaders
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_BINARY_DIR}/shaders/metal" "$<TARGET_FILE_DIR:PrimalPlayer>/shaders/metal"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_SOURCE_DIR}/Engine/Graphics/Metal/shaders" "$<TARGET_FILE_DIR:PrimalPlayer>/Engine/Graphics/Metal/shaders"
+        VERBATIM)
+    add_dependencies(PrimalPlayerMetalShaders BuildEngineShaderBlob)
+    add_dependencies(PrimalPlayer PrimalPlayerMetalShaders)
+endif()
+
 # R9: Agility runtime DLL staging (.\D3D12\ next to this exe; no-op outside
 # Windows+D3D12 trees).
 primal_stage_d3d12_agility(${PROJECT_NAME})

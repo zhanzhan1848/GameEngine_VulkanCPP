@@ -1242,7 +1242,7 @@ void TestModularPipeline::Run() {
         scene_, view_, captureTarget != handles::INVALID_RESOURCE ? captureTarget : backBuffer, outputDesc,
         cmd, bufferIndex, cmdHandle, signalFence);
 
-    if (!cmd->End()) {
+    if (u32(pipeline_->GetFrameCount()) != capturedPipelineFrame + 1 || !cmd->End()) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[MetalSponza] command recording failed" << std::endl;
         std::_Exit(7);
     }

@@ -1,3 +1,4 @@
+#include "Graphics/Lumen/PassResourceRelease.h"
 #include "LumenSSAOPass.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
@@ -242,8 +243,22 @@ bool LumenSSAOPass::Initialize(RHIDeviceBase* device, u32 render_width, u32 rend
 }
 
 void LumenSSAOPass::Shutdown() {
-    if (!initialized_) return;
+    if (!initialized_ || !device_) return;
     initialized_ = false;
+    ReleasePassHandles<&RHIDeviceBase::DestroyDescriptorSet, handles::INVALID_DESCRIPTOR_SET>(
+        *device_, trace_ds_, filter_ds_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyPipeline, handles::INVALID_PIPELINE>(
+        *device_, trace_pipeline_, filter_pipeline_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyPipelineLayout, handles::INVALID_PIPELINE_LAYOUT>(
+        *device_, trace_layout_, filter_layout_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyDescriptorSetLayout, handles::INVALID_DESCRIPTOR_SET_LAYOUT>(
+        *device_, trace_set_layout_, filter_set_layout_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyTexture, handles::INVALID_RESOURCE>(
+        *device_, trace_texture_, filter_texture_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyBuffer, handles::INVALID_RESOURCE>(
+        *device_, global_cb_, trace_params_cb_, filter_params_cb_);
+    for (auto shader : owned_shaders_) device_->DestroyShader(shader);
+    owned_shaders_.clear();
     device_ = nullptr;
 }
 
@@ -308,7 +323,9 @@ void LumenSSAOPass::CreatePipelines() {
     auto CompileShader = [&](const char* name, const char* entry) -> ShaderHandle {
         auto code = LoadShaderBytecode(device_, name);
         if (code.empty()) return handles::INVALID_SHADER;
-        return device_->CreateShader(code.data(), code.size(), ShaderStage::Compute, entry);
+        const auto shader = device_->CreateShader(code.data(), code.size(), ShaderStage::Compute, entry);
+        if (shader != handles::INVALID_SHADER) owned_shaders_.push_back(shader);
+        return shader;
     };
 
     auto traceShader = CompileShader("SSAOTrace", "ssao_trace");

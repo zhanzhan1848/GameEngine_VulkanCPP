@@ -9,7 +9,7 @@
 #include "Graphics/RenderView.h"
 #include "Graphics/RHI/Core/RHIGeometry.h"
 #include "Graphics/RHI/Core/RHISwapChain.h"
-#include "Graphics/RHI/Platforms/D3D12/D3D12FenceWait.h"
+#include "Graphics/RHI/Core/FenceWait.h"
 #include "Graphics/RenderMesh.h"
 #include "Common/Id.h"
 // stale-test port: the render loop resolves proxies through the ECS transform
@@ -257,7 +257,7 @@ using TestResult = Engine::Test::TestResult;
 TestResult TestFenceTargetConfirmation() {
     u32 waits = 0;
     auto check = [&](u64 before, u64 after, bool eventSignaled, u64 target = 5) {
-        return d3d12::WaitForFenceTarget(target, [&] { return before; }, [&] {
+        return WaitForFenceTarget(target, [&] { return before; }, [&] {
             ++waits;
             before = after;
             return eventSignaled;

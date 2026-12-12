@@ -521,7 +521,8 @@ void SurfaceCachePass::SetInstanceEmissive(uint32_t instance_id, const math::v3&
     if (m) {
         m[instance_id] = math::v4{rgb.x, rgb.y, rgb.z, 1.0f};
         instance_emissive_cpu_[instance_id] = m[instance_id];
-        surface_seed_epoch_ = static_composite_epoch_ = page_clear_epoch_ = 0xFFFFFFFFu;
+        surface_seed_epoch_ = static_composite_epoch_ = 0xFFFFFFFFu;
+        page_clear_.Invalidate();
         RequestTileValidityReset();
         device_->UnmapBuffer(instance_emissive_buffer_);
     }
@@ -593,11 +594,13 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     atlas_size_ = config.surface_cache_atlas_size;
     page_size_ = config.surface_cache_page_size;
     light_eval_rr_cursor_ = 0;
+    indirect_dispatch_counts_ = {};
     lighting_atlas_seed_mask_ = 0;
     world_indirect_seed_mask_ = 0;
     instance_emissive_cpu_.fill(math::v4{});
     atlas_seeded_ = false;
-    surface_seed_epoch_ = static_composite_epoch_ = page_clear_epoch_ = 0xFFFFFFFFu;
+    surface_seed_epoch_ = static_composite_epoch_ = 0xFFFFFFFFu;
+    page_clear_.Invalidate();
 
     // Initialize card generator (meshes registered later by the pipeline
     // when the scene snapshot rebuilds — real per-mesh AABBs, not test data).
@@ -892,10 +895,10 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
              indirect_resolve_set_[i] == handles::INVALID_DESCRIPTOR_SET) ||
             (indirect_reconstruct_pipeline_ != handles::INVALID_PIPELINE &&
              indirect_reconstruct_set_[i] == handles::INVALID_DESCRIPTOR_SET)) return false;
-        can_defer_atlases_ &= page_clear_slots_[i].set != handles::INVALID_DESCRIPTOR_SET;
+        can_defer_atlases_ &= page_clear_sets_[i] != handles::INVALID_DESCRIPTOR_SET;
     }
     if (!SyncOnDemandConsumers({}, 0, 0, 0)) return false;
-    cache_view_ready_ = true;
+    cache_view_ready_ = false;
     initialized_ = true;
 
     PRIMAL_LOG_STREAM(Info, "Render") << "[SurfaceCache] Initialized (atlas: "
@@ -964,6 +967,45 @@ void SurfaceCachePass::ClearNewOptionalAtlases(RHICommandBuffer* cmd, u64 frame)
     cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
                        AccessFlag::ShaderWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
     optional_atlases_.ClearRecorded();
+}
+
+// These descriptors remain per frame slot. Their rectangle payloads are
+// immutable and were uploaded before any consumer could import this view.
+void SurfaceCachePass::ClearReassignedPages(RHICommandBuffer* cmd, u32 frame, u32 slot,
+                                            ResourceHandle rects) {
+    const u32 epoch = card_generator_.GetAllocationEpoch();
+    if (rects == handles::INVALID_RESOURCE || !page_clear_.NeedsClear(epoch)) return;
+    const bool hasOptional = HasOptionalAtlases();
+    DescriptorData pcParams[7]{};
+    ResourceBarrier clearBarriers[6]{};
+    for (u32 i = 0; i < 3; ++i) {
+        pcParams[i] = {i, DescriptorType::StorageImage, lighting_atlas_[i]};
+        // All descriptors remain valid, including on older cached
+        // shaders that write an identical zero to the same texel.
+        pcParams[3 + i] = {3 + i, DescriptorType::StorageImage,
+            hasOptional ? lighting_nodirect_atlas_[i] : lighting_atlas_[i]};
+    }
+    pcParams[6] = {6, DescriptorType::StorageBuffer, rects};
+    const u32 barrierCount = hasOptional ? 6u : 3u;
+    for (u32 k = 0; k < barrierCount; ++k) {
+        clearBarriers[k].resource = pcParams[k].resource;
+        clearBarriers[k].beforeState = ResourceState::Unknown;
+        clearBarriers[k].afterState = ResourceState::UnorderedAccess;
+        clearBarriers[k].subresource = 0xFFFFFFFFu;
+    }
+    cmd->InsertBarrier(clearBarriers, barrierCount);
+    cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
+                       AccessFlag::HostWrite, AccessFlag::ShaderRead);
+    UpdateDescriptorSet(device_, page_clear_sets_[slot], pcParams, 7);
+    cmd->BindComputePipeline(page_clear_pipeline_);
+    cmd->BindDescriptorSets(PipelineBindPoint::Compute, page_clear_layout_,
+                            0, 1, &page_clear_sets_[slot], 0, nullptr);
+    if (hasOptional) for (u32 i = 0; i < 3; ++i)
+        optional_atlases_.BindNoDirect(i, frame);
+    cmd->Dispatch((atlas_size_ * atlas_size_ + 255) / 256, 1, 1);
+    cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
+                       AccessFlag::ShaderWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+    page_clear_.Recorded(epoch);
 }
 
 void SurfaceCachePass::OnFrameSlotCompleted(u64 completedTicket, u64 frame) {
@@ -1079,12 +1121,11 @@ void SurfaceCachePass::Shutdown() {
         if (layout != handles::INVALID_PIPELINE_LAYOUT) device_->DestroyPipelineLayout(layout);
     if (static_composite_set_ != handles::INVALID_DESCRIPTOR_SET)
         device_->DestroyDescriptorSet(static_composite_set_);
-    for (auto& slot : page_clear_slots_) {
-        if (slot.set != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(slot.set);
-        if (slot.rects != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.rects);
-        slot = {};
+    for (auto& set : page_clear_sets_) {
+        if (set != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(set);
+        set = handles::INVALID_DESCRIPTOR_SET;
     }
-    page_clear_epoch_ = 0xffffffffu;
+    page_clear_.Shutdown(*device_);
     for (auto layout : {static_composite_set_layout_, page_clear_set_layout_})
         if (layout != handles::INVALID_DESCRIPTOR_SET_LAYOUT) device_->DestroyDescriptorSetLayout(layout);
 
@@ -2613,7 +2654,7 @@ void SurfaceCachePass::CreatePipelines() {
         }
         if (page_clear_set_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
             DescriptorSetDesc dsDesc{page_clear_set_layout_};
-            page_clear_slots_[i].set = device_->CreateDescriptorSet(dsDesc);
+            page_clear_sets_[i] = device_->CreateDescriptorSet(dsDesc);
         }
         if (isVk && capture_gather_set_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
             DescriptorSetDesc dsDesc{capture_gather_set_layout_};
@@ -3115,7 +3156,9 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
     u32 current_frame_index)
 {
     SurfaceCacheOutput output{};
-    cache_view_ready_ = false;
+    // Unacknowledged work from a previous graph must be retried. Legacy
+    // hosts without a submission callback conservatively repeat the clear.
+    CancelRecording();
     if (!initialized_) return output;
 
     // Phase 1d: 槽位单一事实源 DDGISlotMap.h（outIdx = writeIndex）。
@@ -3145,6 +3188,21 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
     if (!SyncOnDemandConsumers({needsLighting, needsLighting}, current_frame_index, outIdx, 0)) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] optional atlas allocation failed";
         return output;
+    }
+    ResourceHandle clearRects = handles::INVALID_RESOURCE;
+    if (page_clear_pipeline_ != handles::INVALID_PIPELINE) {
+        // This is the last fallible step of the page clear. Never publish
+        // a view or an RG output whose backing history cannot be initialized.
+        if (page_clear_layout_ == handles::INVALID_PIPELINE_LAYOUT ||
+            page_clear_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return output;
+        if (page_clear_sets_[outIdx] == handles::INVALID_DESCRIPTOR_SET)
+            page_clear_sets_[outIdx] = device_->CreateDescriptorSet({page_clear_set_layout_});
+        if (page_clear_sets_[outIdx] == handles::INVALID_DESCRIPTOR_SET) return output;
+        clearRects = page_clear_.Prepare(*device_, atlas_size_, !HasOptionalAtlases());
+        if (clearRects == handles::INVALID_RESOURCE) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] page clear upload unavailable";
+            return output;
+        }
     }
     cache_view_ready_ = true;
 
@@ -3200,11 +3258,14 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
         // ====================================================================
         // Execute lambda: merged per-card texel lighting dispatch
         // ====================================================================
-        [this, frame_data, current_frame_index, outIdx](
+        [this, frame_data, current_frame_index, outIdx, clearRects](
             const SurfaceCacheRGData& data, RenderGraphContext& context) {
             auto cmd = context.cmdBuffer;
             if (!cmd) return;
             ClearNewOptionalAtlases(cmd, current_frame_index);
+            // Run before empty-card and late upload exits. Consumers already
+            // have this graph's atlas handles by the time recording starts.
+            ClearReassignedPages(cmd, current_frame_index, outIdx, clearRects);
 
             const u32 frameIdx = DDGISlotsForFrame(current_frame_index).writeIndex;
             if (((device_->GetPlatform() == RHIPlatform::Vulkan ||
@@ -3886,68 +3947,6 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     if(collectBoundaryAtlas && boundaryAtlasValid)boundary_atlas_epoch_=static_composite_epoch_;
             }
 
-            // ================================================================
-            // 3.56 [SC per-mesh 计划 P2] 页复用拒绝旧引用（Vulkan-only）：
-            //      页表模式 LRU 挤页释放的 atlas rect → 6 个 lighting atlas
-            //      清零。旧引用在物理页复用前被显式拒绝（§3.1）。
-            // ================================================================
-            // Reassigning atlas pages on consecutive frames requires separate
-            // descriptors and rectangle uploads until each submission completes.
-            auto& clearSlot = page_clear_slots_[frameIdx];
-            if (page_clear_pipeline_ != handles::INVALID_PIPELINE &&
-                clearSlot.set != handles::INVALID_DESCRIPTOR_SET &&
-                card_generator_.GetAllocationEpoch() != page_clear_epoch_) {
-                const bool hasOptional = HasOptionalAtlases();
-                const auto words = SurfaceCacheOptionalAtlases::FullClearRects(atlas_size_, !hasOptional);
-                // Keep the prior slot intact if the replacement upload fails.
-                BufferDesc rd{};
-                rd.size = sizeof(words);
-                rd.type = BufferType::Structured;
-                rd.usage = rd.memoryUsage = GPUMemoryUsage::Dynamic;
-                rd.structured.elementCount = u32(words.size());
-                rd.structured.elementStride = sizeof(u32);
-                const auto rects = device_->CreateBuffer(rd);
-                auto* mapped = rects != handles::INVALID_RESOURCE ? device_->MapBuffer(rects) : nullptr;
-                if (!mapped) {
-                    if (rects != handles::INVALID_RESOURCE) device_->DestroyBuffer(rects);
-                    PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] page clear upload unavailable";
-                    return;
-                }
-                std::memcpy(mapped, words.data(), sizeof(words));
-                device_->UnmapBuffer(rects);
-                if (clearSlot.rects != handles::INVALID_RESOURCE) device_->DestroyBuffer(clearSlot.rects);
-                clearSlot.rects = rects;
-                DescriptorData pcParams[7]{};
-                ResourceBarrier clearBarriers[6]{};
-                for (u32 i = 0; i < 3; ++i) {
-                    pcParams[i] = {i, DescriptorType::StorageImage, lighting_atlas_[i]};
-                    // All descriptors remain valid, including on older cached
-                    // shaders that write an identical zero to the same texel.
-                    pcParams[3 + i] = {3 + i, DescriptorType::StorageImage,
-                        hasOptional ? lighting_nodirect_atlas_[i] : lighting_atlas_[i]};
-                }
-                pcParams[6] = {6, DescriptorType::StorageBuffer, rects};
-                const u32 barrierCount = hasOptional ? 6u : 3u;
-                for (u32 k = 0; k < barrierCount; ++k) {
-                    clearBarriers[k].resource = pcParams[k].resource;
-                    clearBarriers[k].beforeState = ResourceState::Unknown;
-                    clearBarriers[k].afterState = ResourceState::UnorderedAccess;
-                    clearBarriers[k].subresource = 0xFFFFFFFFu;
-                }
-                cmd->InsertBarrier(clearBarriers, barrierCount);
-                cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
-                                   AccessFlag::HostWrite, AccessFlag::ShaderRead);
-                UpdateDescriptorSet(device_, clearSlot.set, pcParams, 7);
-                cmd->BindComputePipeline(page_clear_pipeline_);
-                cmd->BindDescriptorSets(PipelineBindPoint::Compute, page_clear_layout_,
-                                        0, 1, &clearSlot.set, 0, nullptr);
-                if (hasOptional) for (u32 i = 0; i < 3; ++i)
-                    optional_atlases_.BindNoDirect(i, current_frame_index);
-                cmd->Dispatch((atlas_size_ * atlas_size_ + 255) / 256, 1, 1);
-                cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
-                                   AccessFlag::ShaderWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
-                page_clear_epoch_ = card_generator_.GetAllocationEpoch();
-            }
 
             // ================================================================
             // 3.6 Capture dispatch (Vulkan-only, EVERY FRAME): GBuffer-gather —
@@ -5315,6 +5314,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         const DescriptorSetHandle isets[] = { indirect_trace_set_[frameIdx] };
                         cmd->BindDescriptorSets(PipelineBindPoint::Compute, indirect_trace_layout_, 0, 1, isets, 0, nullptr);
                         DispatchScNativeLabel(device_,cmd,"SC.main.trace",kTilesEff,kTilesEff,1);
+                        if (kTilesEff) ++indirect_dispatch_counts_.trace;
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.IndirectTrace", "ray-hits", ray_hits_buffer_, true);
                         if(boundaryProofNow && isVk && geometry_first_requested_){
                             auto& p=BoundaryProof();
@@ -5406,6 +5406,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     }
 
                     // ---- resolve params upload ----
+                    float resolveTemporalWeight = -1.0f; // failed upload is neither cold nor warm
                     if (auto* rp = static_cast<IndirectResolveParamsGPU*>(
                             device_->MapBuffer(indirect_resolve_params_cb_[frameIdx]))) {
                         *rp = IndirectResolveParamsGPU{};
@@ -5420,7 +5421,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         // belongs to a freshly reactivated generation.
                         const bool coldHistory = optional_atlases_.ClearSet() != handles::INVALID_DESCRIPTOR_SET &&
                             !(world_indirect_seed_mask_ & (1u << temporalPrevIdx));
-                        rp->temporal_weight = coldHistory ? 0.0f : 0.9f;
+                        resolveTemporalWeight = coldHistory ? 0.0f : 0.9f;
+                        rp->temporal_weight = resolveTemporalWeight;
                         rp->frame_index = current_frame_index;
                         rp->lookup_count = card_generator_.GetLookupCount();
                         // B: resolve must mirror the trace's refresh schedule —
@@ -5658,6 +5660,11 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         optional_atlases_.BindIndirect(outIdx, current_frame_index);
                         optional_atlases_.BindIndirect(temporalPrevIdx, current_frame_index);
                         DispatchScNativeLabel(device_,cmd,"SC.main.resolve.base",kTilesEff,kTilesEff,1);
+                        if (kTilesEff) {
+                            ++indirect_dispatch_counts_.resolve;
+                            if (resolveTemporalWeight == 0.0f) ++indirect_dispatch_counts_.coldResolve;
+                            if (resolveTemporalWeight > 0.0f) ++indirect_dispatch_counts_.warmResolve;
+                        }
                         if (world_lights_ && kTilesEff) world_indirect_seed_mask_ |= 1u << outIdx;
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.IndirectResolve", "tile-radiance", indirect_tile_tex_[outIdx], false);
                         }
@@ -5768,6 +5775,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             cmd->BindDescriptorSets(PipelineBindPoint::Compute, indirect_reconstruct_layout_, 0, 1, rcSets, 0, nullptr);
                             optional_atlases_.BindIndirect(outIdx, current_frame_index);
                             cmd->Dispatch(atlas_size_ / 8u, atlas_size_ / 8u, 1);
+                            if (kTilesEff && atlas_size_ >= 8u) ++indirect_dispatch_counts_.reconstruct;
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.IndirectReconstruct", "indirect-out", indirect_out_tex_[outIdx], false);
                             // tile textures back to UAV for next frame's resolve
                             // write; indirect_out stays UAV → LightEval read.

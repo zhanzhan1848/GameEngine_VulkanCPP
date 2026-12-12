@@ -113,8 +113,20 @@ public:
     bool IsOnDemandAtlasesEnabled() const { return on_demand_atlases_requested_ && can_defer_atlases_; }
     bool HasOptionalAtlases() const { return optional_atlases_.Present(); }
     bool SyncOnDemandConsumers(const rhi::P1SurfaceCacheConsumers& consumers, u64 frame, u32 frameSlot, u64 submitTicket);
+    // Hosts without ticket tracking must still acknowledge a successful
+    // graphics submission. A discarded recording never advances either clear.
+    void OnRecordingSubmitted() {
+        page_clear_.OnRecordingSubmitted();
+        optional_atlases_.OnRecordingSubmitted();
+    }
+    void CancelRecording() {
+        page_clear_.CancelRecording();
+        optional_atlases_.CancelRecording();
+        cache_view_ready_ = false;
+    }
     void RecordLedgerLastUseSubmit(u64 frame, u32 frameSlot, u64 submitTicket) {
-        optional_atlases_.Submitted(frame, frameSlot, submitTicket);
+        if (optional_atlases_.Submitted(frame, frameSlot, submitTicket))
+            page_clear_.OnRecordingSubmitted();
     }
     void OnFrameSlotCompleted(u64 completedTicket, u64 frame);
     u32 GetAtlasLedgerLiveCount() const { return optional_atlases_.LiveCount(); }
@@ -150,13 +162,13 @@ public:
                               u32 current_frame_index, u64 immutableSceneEpoch = 0);
 
     rhi::ResourceHandle GetLightingAtlas(u32 frame_index) const {
-        return lighting_atlas_[frame_index % 3];
+        return cache_view_ready_ ? lighting_atlas_[frame_index % 3] : rhi::handles::INVALID_RESOURCE;
     }
     // [E0-B 2026-09-21] 直射剥离副本（LightEval 另存：result − direct·ρ/π）。
     // 消费者（SPGI SC 查询 / SC tile 反弹查询源）用它把探针可见链路收敛到
     // indirect-only；未分配时 INVALID。
     rhi::ResourceHandle GetLightingNoDirectAtlas(u32 frame_index) const {
-        return lighting_nodirect_atlas_[frame_index % 3];
+        return cache_view_ready_ ? lighting_nodirect_atlas_[frame_index % 3] : rhi::handles::INVALID_RESOURCE;
     }
     rhi::ResourceHandle GetAlbedoAtlas() const { return albedo_atlas_; }
     rhi::ResourceHandle GetNormalAtlas() const { return normal_atlas_; }
@@ -164,11 +176,19 @@ public:
     rhi::ResourceHandle GetEmissiveAtlas() const { return emissive_atlas_; }
     // [F3 扩展 2026-09-20] 剩余存储的调试视图 accessor（"SC 所有纹理可视化"）。
     rhi::ResourceHandle GetShadowVisibilityBuffer() const { return shadow_visibility_buffer_; }
-    rhi::ResourceHandle GetIndirectOutTexture(u32 slot) const { return indirect_out_tex_[slot % 3]; }
+    rhi::ResourceHandle GetIndirectOutTexture(u32 slot) const {
+        return cache_view_ready_ ? indirect_out_tex_[slot % 3] : rhi::handles::INVALID_RESOURCE;
+    }
     rhi::ResourceHandle GetTileRadianceTexture(u32 slot) const { return indirect_tile_tex_[slot % 3]; }
     rhi::ResourceHandle GetTileAuxTexture() const { return indirect_tile_aux_; }
     // Diagnostic readback only; 32 ProbeRayHit records per tile, 32 B each.
     rhi::ResourceHandle GetIndirectRayHitsBuffer() const { return ray_hits_buffer_; }
+    // Host diagnostics, cumulative per pass instance. These are recorded,
+    // non-empty dispatches. Submission and completion are verified by the host.
+    struct IndirectDispatchCounts {
+        u64 trace{}, resolve{}, reconstruct{}, coldResolve{}, warmResolve{};
+    };
+    const IndirectDispatchCounts& GetIndirectDispatchCounts() const { return indirect_dispatch_counts_; }
     rhi::ResourceHandle GetLightInfoBuffer() const { return GetLightInfoBuffer(last_light_info_slot_); }
     rhi::ResourceHandle GetLightInfoBuffer(u32 slot) const { return light_info_buffer_[StorageSlot(slot)]; }
     // Read-only test-host source diagnostics; no additional production binding.
@@ -597,12 +617,12 @@ private:
     rhi::PipelineHandle page_clear_pipeline_{ rhi::handles::INVALID_PIPELINE };
     rhi::PipelineLayoutHandle page_clear_layout_{ rhi::handles::INVALID_PIPELINE_LAYOUT };
     rhi::DescriptorSetLayoutHandle page_clear_set_layout_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };
-    struct PageClearSlot {
-        rhi::DescriptorSetHandle set{rhi::handles::INVALID_DESCRIPTOR_SET};
-        rhi::ResourceHandle rects{rhi::handles::INVALID_RESOURCE};
-    };
-    PageClearSlot page_clear_slots_[3];
-    uint32_t page_clear_epoch_{ 0xFFFFFFFFu };
+    rhi::DescriptorSetHandle page_clear_sets_[3]{
+        rhi::handles::INVALID_DESCRIPTOR_SET, rhi::handles::INVALID_DESCRIPTOR_SET,
+        rhi::handles::INVALID_DESCRIPTOR_SET};
+    SurfaceCachePageClear page_clear_;
+    void ClearReassignedPages(rhi::RHICommandBuffer* cmd, u32 frame, u32 slot,
+                              rhi::ResourceHandle rects);
     rhi::ResourceHandle indirect_out_tex_[3]{
         rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE,
         rhi::handles::INVALID_RESOURCE };
@@ -711,6 +731,7 @@ private:
     CardFillAuditView card_fill_audit_{};
     std::vector<SurfaceCacheCard> card_fill_audit_cards_;
     SurfaceCacheOptionalAtlases optional_atlases_;
+    IndirectDispatchCounts indirect_dispatch_counts_{};
     void ClearNewOptionalAtlases(rhi::RHICommandBuffer* cmd, u64 frame);
     bool can_defer_atlases_{};
     bool cache_view_ready_{};

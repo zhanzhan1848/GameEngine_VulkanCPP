@@ -1,4 +1,5 @@
 #include "Graphics/Utilities/CPUStallAudit.h"
+#include "Graphics/Lumen/PassResourceRelease.h"
 #include "Graphics/Lumen/SurfaceCache/SurfaceCachePass.h"
 // R3（MSVC C1001 预防性拆分）：shader 装载/诊断读回辅助已搬至独立 TU
 // （LoadShaderBytecode / DumpRelocatedOriginStats，逐字搬移，行为零变化）。
@@ -173,7 +174,14 @@ LumenDDGIPass::~LumenDDGIPass() {
 }
 
 bool LumenDDGIPass::Initialize(RHIDeviceBase* device, const DDGIRuntimeParams& params) {
-    if (initialized_) return true;
+    if (!device) return false;
+    if (initialized_) return device == device_;
+    if (InitializeResources(device, params)) return true;
+    Shutdown();
+    return false;
+}
+
+bool LumenDDGIPass::InitializeResources(RHIDeviceBase* device, const DDGIRuntimeParams& params) {
 
     // Phase 2 Vulkan Lumen port: DDGI now active on Vulkan. The two original
     // blockers are resolved — (1) SPIR-V ports exist (DDGITraceRays.spv /
@@ -183,6 +191,8 @@ bool LumenDDGIPass::Initialize(RHIDeviceBase* device, const DDGIRuntimeParams& p
 
     device_ = device;
     params_ = params;
+    if (!params_.probe_count_x || !params_.probe_count_y ||
+        !params_.probe_count_z || !params_.rays_per_probe) return false;
     if (params_.deferred_field_reset && device_->GetPlatform()!=RHIPlatform::Vulkan) return false;
     if (params_.far_update_budget && (!params_.deferred_field_reset || params_.rays_per_probe!=128 ||
         (params_.far_update_budget!=512 && params_.far_update_budget!=2048))) return false;
@@ -468,7 +478,8 @@ bool LumenDDGIPass::Initialize(RHIDeviceBase* device, const DDGIRuntimeParams& p
         pdesc.memoryUsage = GPUMemoryUsage::Dynamic;
         pdesc.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
         probe_positions_ = device_->CreateBuffer(pdesc);
-        if (probe_positions_ != handles::INVALID_RESOURCE) {
+        if (probe_positions_ == handles::INVALID_RESOURCE) return false;
+        {
             if (auto* mapped =
                     static_cast<math::v4*>(device_->MapBuffer(probe_positions_))) {
                 for (u32 z = 0; z < params_.probe_count_z; ++z)
@@ -482,7 +493,7 @@ bool LumenDDGIPass::Initialize(RHIDeviceBase* device, const DDGIRuntimeParams& p
                                          0.0f};
                         }
                 device_->UnmapBuffer(probe_positions_);
-            }
+            } else return false;
             PRIMAL_LOG_STREAM(Error, "Render") << "[LumenDDGI] ProbePositionBuffer filled: " << total
                       << " probes @ spacing " << params_.probe_spacing << std::endl;
         }
@@ -498,6 +509,9 @@ bool LumenDDGIPass::Initialize(RHIDeviceBase* device, const DDGIRuntimeParams& p
 
     // Create descriptor set layouts
     CreateDescriptorSetLayouts();
+    if (trace_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT ||
+        irradiance_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT ||
+        depth_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return false;
 
     // Create compute pipelines + descriptor sets
     CreatePipelines();
@@ -511,24 +525,35 @@ bool LumenDDGIPass::Initialize(RHIDeviceBase* device, const DDGIRuntimeParams& p
         PRIMAL_LOG_STREAM(Error,"Render") << "[DDGI_DEPTH_PROVENANCE] shader/pipeline unavailable" << std::endl;
         return false;
     }
+    if (irradiance_pipeline_ == handles::INVALID_PIPELINE ||
+        depth_pipeline_ == handles::INVALID_PIPELINE ||
+        (trace_pipeline_ == handles::INVALID_PIPELINE &&
+         (sdf_trace_pipeline_ == handles::INVALID_PIPELINE || finalize_pipeline_ == handles::INVALID_PIPELINE)))
+        return false;
+    for (u32 slot = 0; slot < 3; ++slot) {
+        if (trace_ds_[slot] == handles::INVALID_DESCRIPTOR_SET ||
+            irradiance_ds_[slot] == handles::INVALID_DESCRIPTOR_SET ||
+            depth_ds_[slot] == handles::INVALID_DESCRIPTOR_SET ||
+            (sdf_trace_pipeline_ != handles::INVALID_PIPELINE && sdf_trace_ds_[slot] == handles::INVALID_DESCRIPTOR_SET) ||
+            (finalize_pipeline_ != handles::INVALID_PIPELINE && finalize_ds_[slot] == handles::INVALID_DESCRIPTOR_SET) ||
+            ((first_surface_sdf_trace_pipeline_ != handles::INVALID_PIPELINE ||
+              first_zero_cross_sdf_trace_pipeline_ != handles::INVALID_PIPELINE) &&
+             first_surface_sdf_trace_ds_[slot] == handles::INVALID_DESCRIPTOR_SET) ||
+            (first_native_normal_sdf_trace_pipeline_ != handles::INVALID_PIPELINE &&
+             first_native_normal_sdf_trace_ds_[slot] == handles::INVALID_DESCRIPTOR_SET) ||
+            (analytic_first_rho_finalize_pipeline_ != handles::INVALID_PIPELINE &&
+             analytic_first_rho_finalize_ds_[slot] == handles::INVALID_DESCRIPTOR_SET))
+            return false;
+    }
 
     // Create triple-buffered constant buffers
     CreateConstantBuffers();
-
-    // Create persistent probe textures
-    CreateProbeTextures();
-    if (depth_provenance_enabled_ && std::any_of(std::begin(depth_provenance_buffers_),
-        std::end(depth_provenance_buffers_),[](ResourceHandle h){return h==handles::INVALID_RESOURCE;})) {
-        PRIMAL_LOG_STREAM(Error,"Render") << "[DDGI_DEPTH_PROVENANCE] allocation/zero-init failed" << std::endl;
-        for (auto& buffer:depth_provenance_buffers_) {
-            if (buffer!=handles::INVALID_RESOURCE) device_->DestroyBuffer(buffer);
-            buffer=handles::INVALID_RESOURCE;
-        }
-        return false;
+    for (u32 slot = 0; slot < 3; ++slot) {
+        if (global_cb_[slot] == handles::INVALID_RESOURCE || volume_cb_[slot] == handles::INVALID_RESOURCE ||
+            detail_table_cb_[slot] == handles::INVALID_RESOURCE || finalize_vp_cb_[slot] == handles::INVALID_RESOURCE)
+            return false;
     }
-
-    // Initialize probes from static bake data (or sky estimate fallback)
-    InitializeProbesFromStatic();
+    if (!CreateProbeTextures()) return false;
 
     // Initialize probe state tracking for importance-based partial update
     u32 totalProbes = params_.probe_count_x * params_.probe_count_y * params_.probe_count_z;
@@ -555,11 +580,12 @@ bool LumenDDGIPass::Initialize(RHIDeviceBase* device, const DDGIRuntimeParams& p
         updateListDesc.name = "DDGI CPU probe update list";
         for (u32 i = 0; i < 3; ++i) {
             probe_update_list_buffers_[i] = device_->CreateBuffer(updateListDesc);
+            if (probe_update_list_buffers_[i] == handles::INVALID_RESOURCE) return false;
         }
     }
 
     // Initialize probes from static bake data (or sky estimate fallback)
-    InitializeProbesFromStatic();
+    if (!InitializeProbesFromStatic()) return false;
 
     if (params_.deferred_field_reset) {
         if (!CreateFieldResetTemplate()) return false;
@@ -1093,145 +1119,72 @@ bool LumenDDGIPass::HasCurrentMeasuredGeometry(u32 frame) const {
 }
 
 void LumenDDGIPass::Shutdown() {
-    // A rejected opt-in can leave the device/pipeline members alive while
-    // Initialize() is unwinding before initialized_ is set.  Keep the
-    // candidate cleanup reachable for that partial-lifecycle case too.
-    if (!initialized_ && !device_) return;
+    // The owner has completed the last graphics submission. A failed
+    // InitializeResources() can also leave a partial set of owned handles.
+    if (!device_) return;
     initialized_ = false;
+    sh_producer_audit_.reset();
+    depth_readback_ring_.shutdown(device_);
+
+    ReleasePassHandles<&RHIDeviceBase::DestroyDescriptorSet, handles::INVALID_DESCRIPTOR_SET>(
+        *device_, trace_ds_, irradiance_ds_, depth_ds_, sdf_trace_ds_, finalize_ds_,
+        first_surface_sdf_trace_ds_, first_native_normal_sdf_trace_ds_, analytic_first_rho_finalize_ds_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyPipeline, handles::INVALID_PIPELINE>(
+        *device_, trace_pipeline_, irradiance_pipeline_, depth_pipeline_, sdf_trace_pipeline_, finalize_pipeline_,
+        first_surface_sdf_trace_pipeline_, first_zero_cross_sdf_trace_pipeline_,
+        first_native_normal_sdf_trace_pipeline_, analytic_first_rho_finalize_pipeline_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyPipelineLayout, handles::INVALID_PIPELINE_LAYOUT>(
+        *device_, trace_layout_, irradiance_layout_, depth_layout_, sdf_trace_layout_, finalize_layout_,
+        first_surface_sdf_trace_layout_, first_native_normal_sdf_trace_layout_, analytic_first_rho_finalize_layout_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyDescriptorSetLayout, handles::INVALID_DESCRIPTOR_SET_LAYOUT>(
+        *device_, trace_set_layout_, irradiance_set_layout_, depth_set_layout_, sdf_trace_set_layout_,
+        finalize_set_layout_, first_surface_sdf_trace_set_layout_, first_native_normal_sdf_trace_set_layout_,
+        analytic_first_rho_finalize_set_layout_);
+    for (auto shader : owned_shaders_) device_->DestroyShader(shader);
+    owned_shaders_.clear();
+    ReleasePassHandles<&RHIDeviceBase::DestroyBuffer, handles::INVALID_RESOURCE>(
+        *device_, global_cb_, volume_cb_, finalize_vp_cb_, detail_table_cb_, irradiance_buffers_, depth_buffers_,
+        depth_provenance_buffers_, probe_update_list_buffers_, probe_positions_, probe_dispatch_count_buffer_,
+        field_reset_template_, ray_data_buffer_, hit_distance_buffer_, hit_normal_buffer_, relocated_origins_,
+        confidence_buffer_, opensky_buffer_, sc_params_buffer_,
+        sc_dummy_.card_lookup, sc_dummy_.card_data, sc_dummy_.grid_offsets, sc_dummy_.grid_cards,
+        first_surface_nodes_buffer_, first_surface_triangles_buffer_, first_surface_audit_buffer_,
+        first_native_normal_triangle_mapping_buffer_, first_native_normal_audit_buffer_,
+        analytic_first_rho_nodes_buffer_, analytic_first_rho_triangles_buffer_,
+        analytic_first_rho_mapping_buffer_, analytic_first_rho_audit_buffer_);
+    ReleasePassHandles<&RHIDeviceBase::DestroyTexture, handles::INVALID_RESOURCE>(
+        *device_, sc_dummy_.depth_atlas);
+    for (auto& frame : depth_ring_recorded_frame_) frame = ~u32(0);
+    for (auto& native : depth_ring_recorded_native_) native = ~u64(0);
+    sc_dummy_ = {};
+    ClearSurfaceCacheResources();
+
+    // Geometry, SDFs and SC views are borrowed. Forget them before re-entry.
     measured_source_ = nullptr;
     measured_frame_ = ~u32(0);
-    sh_producer_audit_.reset();
-    if(field_reset_template_!=handles::INVALID_RESOURCE) device_->DestroyBuffer(field_reset_template_);
-    field_reset_template_=handles::INVALID_RESOURCE;
-    field_reset_pending_=false;
-
-    variance_fence_ticket_.Reset();variance_cpu_confirmed_=false;variance_identity_valid_=false;variance_scene_epoch_=0;variance_source_digest_=0;variance_identity_.Reset();variance_scene_provider_=nullptr;
-    depth_readback_ring_.shutdown(device_);
-    for (auto& buffer:depth_provenance_buffers_) {
-        if (buffer!=handles::INVALID_RESOURCE) device_->DestroyBuffer(buffer);
-        buffer=handles::INVALID_RESOURCE;
-    }
-    depth_provenance_enabled_=false;
-    analytic_audit_enabled_=false;
-    ray_source_audit_enabled_=false;
-    query_source_audit_enabled_=false;
-
-    // First-surface resources are allocated after Initialize() by an explicit
-    // host call, so release them here rather than relying on the incumbent
-    // pass's deferred-handle convention.  No in-flight render may remain when
-    // Shutdown is entered by the owner.
-    if (device_) {
-        for (auto& set : first_surface_sdf_trace_ds_) {
-            if (set != handles::INVALID_DESCRIPTOR_SET) {
-                device_->DestroyDescriptorSet(set);
-                set = handles::INVALID_DESCRIPTOR_SET;
-            }
-        }
-        for (auto& set : first_native_normal_sdf_trace_ds_) {
-            if (set != handles::INVALID_DESCRIPTOR_SET) {
-                device_->DestroyDescriptorSet(set);
-                set = handles::INVALID_DESCRIPTOR_SET;
-            }
-        }
-        if (first_surface_sdf_trace_pipeline_ != handles::INVALID_PIPELINE) {
-            device_->DestroyPipeline(first_surface_sdf_trace_pipeline_);
-            first_surface_sdf_trace_pipeline_ = handles::INVALID_PIPELINE;
-        }
-        if (first_zero_cross_sdf_trace_pipeline_ != handles::INVALID_PIPELINE) {
-            device_->DestroyPipeline(first_zero_cross_sdf_trace_pipeline_);
-            first_zero_cross_sdf_trace_pipeline_ = handles::INVALID_PIPELINE;
-        }
-        if (first_native_normal_sdf_trace_pipeline_ != handles::INVALID_PIPELINE) {
-            device_->DestroyPipeline(first_native_normal_sdf_trace_pipeline_);
-            first_native_normal_sdf_trace_pipeline_ = handles::INVALID_PIPELINE;
-        }
-        if (first_surface_sdf_trace_shader_ != handles::INVALID_SHADER) {
-            device_->DestroyShader(first_surface_sdf_trace_shader_);
-            first_surface_sdf_trace_shader_ = handles::INVALID_SHADER;
-        }
-        if (first_zero_cross_sdf_trace_shader_ != handles::INVALID_SHADER) {
-            device_->DestroyShader(first_zero_cross_sdf_trace_shader_);
-            first_zero_cross_sdf_trace_shader_ = handles::INVALID_SHADER;
-        }
-        if (first_native_normal_sdf_trace_shader_ != handles::INVALID_SHADER) {
-            device_->DestroyShader(first_native_normal_sdf_trace_shader_);
-            first_native_normal_sdf_trace_shader_ = handles::INVALID_SHADER;
-        }
-        if (first_surface_sdf_trace_layout_ != handles::INVALID_PIPELINE_LAYOUT) {
-            device_->DestroyPipelineLayout(first_surface_sdf_trace_layout_);
-            first_surface_sdf_trace_layout_ = handles::INVALID_PIPELINE_LAYOUT;
-        }
-        if (first_native_normal_sdf_trace_layout_ != handles::INVALID_PIPELINE_LAYOUT) {
-            device_->DestroyPipelineLayout(first_native_normal_sdf_trace_layout_);
-            first_native_normal_sdf_trace_layout_ = handles::INVALID_PIPELINE_LAYOUT;
-        }
-        if (first_surface_sdf_trace_set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
-            device_->DestroyDescriptorSetLayout(first_surface_sdf_trace_set_layout_);
-            first_surface_sdf_trace_set_layout_ = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
-        }
-        if (first_native_normal_sdf_trace_set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
-            device_->DestroyDescriptorSetLayout(first_native_normal_sdf_trace_set_layout_);
-            first_native_normal_sdf_trace_set_layout_ = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
-        }
-        if (first_surface_nodes_buffer_ != handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(first_surface_nodes_buffer_);
-            first_surface_nodes_buffer_ = handles::INVALID_RESOURCE;
-        }
-        if (first_surface_triangles_buffer_ != handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(first_surface_triangles_buffer_);
-            first_surface_triangles_buffer_ = handles::INVALID_RESOURCE;
-        }
-        if (first_surface_audit_buffer_ != handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(first_surface_audit_buffer_);
-            first_surface_audit_buffer_ = handles::INVALID_RESOURCE;
-        }
-        if (first_native_normal_triangle_mapping_buffer_ != handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(first_native_normal_triangle_mapping_buffer_);
-            first_native_normal_triangle_mapping_buffer_ = handles::INVALID_RESOURCE;
-        }
-        if (first_native_normal_audit_buffer_ != handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(first_native_normal_audit_buffer_);
-            first_native_normal_audit_buffer_ = handles::INVALID_RESOURCE;
-        }
-        for (auto& set : analytic_first_rho_finalize_ds_) {
-            if (set != handles::INVALID_DESCRIPTOR_SET) {
-                device_->DestroyDescriptorSet(set);
-                set = handles::INVALID_DESCRIPTOR_SET;
-            }
-        }
-        if (analytic_first_rho_finalize_pipeline_ != handles::INVALID_PIPELINE) {
-            device_->DestroyPipeline(analytic_first_rho_finalize_pipeline_);
-            analytic_first_rho_finalize_pipeline_ = handles::INVALID_PIPELINE;
-        }
-        if (analytic_first_rho_finalize_shader_ != handles::INVALID_SHADER) {
-            device_->DestroyShader(analytic_first_rho_finalize_shader_);
-            analytic_first_rho_finalize_shader_ = handles::INVALID_SHADER;
-        }
-        if (analytic_first_rho_finalize_layout_ != handles::INVALID_PIPELINE_LAYOUT) {
-            device_->DestroyPipelineLayout(analytic_first_rho_finalize_layout_);
-            analytic_first_rho_finalize_layout_ = handles::INVALID_PIPELINE_LAYOUT;
-        }
-        if (analytic_first_rho_finalize_set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
-            device_->DestroyDescriptorSetLayout(analytic_first_rho_finalize_set_layout_);
-            analytic_first_rho_finalize_set_layout_ = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
-        }
-        if (analytic_first_rho_nodes_buffer_ != handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(analytic_first_rho_nodes_buffer_);
-            analytic_first_rho_nodes_buffer_ = handles::INVALID_RESOURCE;
-        }
-        if (analytic_first_rho_triangles_buffer_ != handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(analytic_first_rho_triangles_buffer_);
-            analytic_first_rho_triangles_buffer_ = handles::INVALID_RESOURCE;
-        }
-        if (analytic_first_rho_mapping_buffer_ != handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(analytic_first_rho_mapping_buffer_);
-            analytic_first_rho_mapping_buffer_ = handles::INVALID_RESOURCE;
-        }
-        if (analytic_first_rho_audit_buffer_ != handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(analytic_first_rho_audit_buffer_);
-            analytic_first_rho_audit_buffer_ = handles::INVALID_RESOURCE;
-        }
-    }
+    measured_geometry_epoch_ = measured_geometry_digest_ = 0;
+    measured_owner_directory_ready_ = measured_geometry_requested_ = false;
+    for (auto& buffer : measured_geometry_) buffer = handles::INVALID_RESOURCE;
+    offline_sdf_texture_ = handles::INVALID_RESOURCE;
+    has_offline_sdf_ = false;
+    for (auto& texture : detail_sdf_textures_) texture = handles::INVALID_RESOURCE;
+    detail_sdf_slot_count_ = 0;
+    static_volume_ = nullptr;
+    field_reset_pending_ = false;
+    depth_provenance_enabled_ = false;
+    analytic_audit_enabled_ = ray_source_audit_enabled_ = query_source_audit_enabled_ = false;
+    variance_fence_ticket_.Reset();
+    variance_cpu_confirmed_ = variance_identity_valid_ = variance_fence_fallback_ = false;
+    variance_scene_epoch_ = variance_source_digest_ = variance_fence_misses_ = 0;
+    variance_identity_.Reset();
+    variance_scene_provider_ = nullptr;
+    variance_audit_ = {};
+    depth_ring_copies_ = probe_update_offset_ = exec_frame_index_ = last_recorded_update_count_ = 0;
+    probe_states_.clear();
+    relocated_origins_cpu_.clear();
+    relocated_origins_cpu_done_ = false;
+    volume_data_ = {};
+    far_update_audit_ = {};
     first_surface_requested_ = false;
     first_surface_enabled_ = false;
     first_zero_cross_requested_ = false;
@@ -1260,9 +1213,6 @@ void LumenDDGIPass::Shutdown() {
     analytic_first_rho_albedo_sampler_ = handles::INVALID_SAMPLER;
     analytic_first_rho_audit_bytes_ = 0;
     device_ = nullptr;
-
-    // No explicit GPU resource destruction needed -- handles are POD types
-    // managed by the RHI device's garbage collector.
 }
 
 const math::v4* LumenDDGIPass::GetRelocatedOriginsCpu(u32& count, u32& version) {
@@ -1767,7 +1717,9 @@ void LumenDDGIPass::CreatePipelines() {
             const std::string define="#define DDGI_METAL_MEASURED_GEOMETRY 1\n";
             code.insert(code.begin(), define.begin(), define.end());
         }
-        return device_->CreateShader(code.data(), code.size(), ShaderStage::Compute, entry);
+        const auto shader = device_->CreateShader(code.data(), code.size(), ShaderStage::Compute, entry);
+        if (shader != handles::INVALID_SHADER) owned_shaders_.push_back(shader);
+        return shader;
     };
 
     // Compile shaders
@@ -1814,10 +1766,6 @@ void LumenDDGIPass::CreatePipelines() {
                 "DDGITraceSDF_firstnative", "ddgi_trace_sdf");
         }
     }
-    first_surface_sdf_trace_shader_ = firstSurfaceSdfTraceShader;
-    first_zero_cross_sdf_trace_shader_ = firstZeroCrossSdfTraceShader;
-    first_native_normal_sdf_trace_shader_ = firstNativeNormalSdfTraceShader;
-    analytic_first_rho_finalize_shader_ = analyticFirstRhoFinalizeShader;
 
     if (traceShader == handles::INVALID_SHADER ||
         irradianceShader == handles::INVALID_SHADER ||
@@ -1880,6 +1828,10 @@ void LumenDDGIPass::CreatePipelines() {
         plDesc.setLayouts = &analytic_first_rho_finalize_set_layout_;
         analytic_first_rho_finalize_layout_ = device_->CreatePipelineLayout(plDesc);
     }
+
+    if (trace_layout_ == handles::INVALID_PIPELINE_LAYOUT ||
+        irradiance_layout_ == handles::INVALID_PIPELINE_LAYOUT ||
+        depth_layout_ == handles::INVALID_PIPELINE_LAYOUT) return;
 
     // Create compute pipelines
     // Trace uses threadGroupSize (64,1,1) for ray-level parallelism
@@ -2128,7 +2080,7 @@ void LumenDDGIPass::GetVolumeAABB(math::v3& out_min, math::v3& out_max) const {
     out_max = probe_origin_ + extent + math::v3{ params_.probe_spacing, 0.0f, 0.0f };
 }
 
-void LumenDDGIPass::CreateProbeTextures() {
+bool LumenDDGIPass::CreateProbeTextures() {
     u32 nx = params_.probe_count_x;
     u32 ny = params_.probe_count_y;
     u32 nz = params_.probe_count_z;
@@ -2155,6 +2107,7 @@ void LumenDDGIPass::CreateProbeTextures() {
         desc.structured.elementCount = totalProbes * 9;
         desc.structured.elementStride = sizeof(math::v4);
         irradiance_buffers_[i] = device_->CreateBuffer(desc);
+        if (irradiance_buffers_[i] == handles::INVALID_RESOURCE) return false;
         // TEMP diagnosis: allocation audit — BIND7 caught a 20-byte buffer at
         // compute slot 7; verify what the DDGI pass actually got.
         PRIMAL_LOG_STREAM(Error, "Render") << "[DDGI_ALLOC] irradiance_buffers_[" << i << "] handle="
@@ -2187,6 +2140,7 @@ void LumenDDGIPass::CreateProbeTextures() {
         desc.structured.elementCount = totalProbes * DDGI_FLOATS_PER_PROBE;
         desc.structured.elementStride = sizeof(float);
         depth_buffers_[i] = device_->CreateBuffer(desc);
+        if (depth_buffers_[i] == handles::INVALID_RESOURCE) return false;
 
         // Initialize with sensible defaults（R20：经 FillProbeBufferBytes——
         // D3D12 端 buffer 已改道 DEFAULT，Map 可能失效）
@@ -2200,7 +2154,7 @@ void LumenDDGIPass::CreateProbeTextures() {
                 // Next 64 floats: depth variance — non-zero to avoid Chebyshev singularity
                 for (u32 j = DDGI_DEPTH_TEXELS; j < DDGI_FLOATS_PER_PROBE; ++j) probe[j] = depthVarInit;
             }
-            FillProbeBufferBytes(device_, depth_buffers_[i], depthInit.data(), depthInit.size() * sizeof(float));
+            if (!FillProbeBufferBytes(device_, depth_buffers_[i], depthInit.data(), depthInit.size() * sizeof(float))) return false;
         }
     }
 
@@ -2214,14 +2168,10 @@ void LumenDDGIPass::CreateProbeTextures() {
             desc.bindFlags=u32(BufferUsageFlags::Storage)|u32(ResourceUsage::UnorderedAccess);  // R20 UA 位
             desc.structured.elementCount=totalProbes*64u*2u;
             desc.structured.elementStride=sizeof(math::v4);
-            buffer=device_->CreateBuffer(desc);
-            if (buffer!=handles::INVALID_RESOURCE) {
-                // R20：清零走 FillProbeBufferBytes（Map 失效时 staging 回落）
-                const std::vector<u8> zeros(static_cast<size_t>(desc.size));
-                if (!FillProbeBufferBytes(device_, buffer, zeros.data(), desc.size)) {
-                    device_->DestroyBuffer(buffer);buffer=handles::INVALID_RESOURCE;
-                }
-            }
+            buffer = device_->CreateBuffer(desc);
+            if (buffer == handles::INVALID_RESOURCE) return false;
+            const std::vector<u8> zeros(static_cast<size_t>(desc.size));
+            if (!FillProbeBufferBytes(device_, buffer, zeros.data(), desc.size)) return false;
         }
     }
 
@@ -2244,6 +2194,7 @@ void LumenDDGIPass::CreateProbeTextures() {
 
         float initAge = (static_volume_ && static_volume_->IsLoaded() && ray_sample_mode_ != 7u) ? 0.5f : 0.0f;
         confidence_buffer_ = device_->CreateBuffer(desc);
+        if (confidence_buffer_ == handles::INVALID_RESOURCE) return false;
 
         // R20：经 FillProbeBufferBytes（D3D12 DEFAULT 改道后 Map 可能失效）
         {
@@ -2254,7 +2205,7 @@ void LumenDDGIPass::CreateProbeTextures() {
                 confInit[static_cast<size_t>(p) * 4 + 2] = 1.0f;     // visibilityConf (optimistic)
                 confInit[static_cast<size_t>(p) * 4 + 3] = initAge;  // convergenceAge
             }
-            FillProbeBufferBytes(device_, confidence_buffer_, confInit.data(), confInit.size() * sizeof(float));
+            if (!FillProbeBufferBytes(device_, confidence_buffer_, confInit.data(), confInit.size() * sizeof(float))) return false;
         }
     }
 
@@ -2275,10 +2226,11 @@ void LumenDDGIPass::CreateProbeTextures() {
         desc.structured.elementCount = totalProbes;
         desc.structured.elementStride = 2u * sizeof(float);
         opensky_buffer_ = device_->CreateBuffer(desc);
+        if (opensky_buffer_ == handles::INVALID_RESOURCE) return false;
         // R20：清零经 FillProbeBufferBytes（Map 失效时 staging 回落）
         {
             const std::vector<float> skyInit(static_cast<size_t>(totalProbes) * 2u, 0.0f);
-            FillProbeBufferBytes(device_, opensky_buffer_, skyInit.data(), skyInit.size() * sizeof(float));
+            if (!FillProbeBufferBytes(device_, opensky_buffer_, skyInit.data(), skyInit.size() * sizeof(float))) return false;
         }
     }
 
@@ -2297,6 +2249,7 @@ void LumenDDGIPass::CreateProbeTextures() {
         desc.structured.elementCount = totalProbes * params_.rays_per_probe;
         desc.structured.elementStride = sizeof(DDGIRayData);
         ray_data_buffer_ = device_->CreateBuffer(desc);
+        if (ray_data_buffer_ == handles::INVALID_RESOURCE) return false;
     }
 
     // Hit distance buffer (intermediate between split SDF trace and finalize dispatches)
@@ -2318,6 +2271,7 @@ void LumenDDGIPass::CreateProbeTextures() {
         desc.structured.elementCount = distanceCount;
         desc.structured.elementStride = sizeof(float);
         hit_distance_buffer_ = device_->CreateBuffer(desc);
+        if (hit_distance_buffer_ == handles::INVALID_RESOURCE) return false;
 
         // T4.3: parallel refined-normal buffer — xyz = world normal,
         // w = 1.0 valid / 0.0 fallback (finalize keeps -rayDir). Zero-filled
@@ -2365,6 +2319,7 @@ void LumenDDGIPass::CreateProbeTextures() {
         desc.structured.elementCount = totalRays * normalRecordMultiplier;
         desc.structured.elementStride = 4 * sizeof(float);
         hit_normal_buffer_ = device_->CreateBuffer(desc);
+        if (hit_normal_buffer_ == handles::INVALID_RESOURCE) return false;
         if (ray_source_audit_enabled_) {
             PRIMAL_LOG_STREAM(Info, "Render")
                 << "[DDGI_RAY_SOURCE_AUDIT] enabled (Vulkan split-pass); hit-normal records="
@@ -2391,10 +2346,11 @@ void LumenDDGIPass::CreateProbeTextures() {
             roDesc.structured.elementCount = totalProbes;
             roDesc.structured.elementStride = sizeof(math::v4);
             relocated_origins_ = device_->CreateBuffer(roDesc);
-            if (relocated_origins_ != handles::INVALID_RESOURCE) {
+            if (relocated_origins_ == handles::INVALID_RESOURCE) return false;
+            {
                 // R20：清零经 FillProbeBufferBytes（Map 失效时 staging 回落）
                 const std::vector<u8> roZeros(static_cast<size_t>(roDesc.size));
-                FillProbeBufferBytes(device_, relocated_origins_, roZeros.data(), roDesc.size);
+                if (!FillProbeBufferBytes(device_, relocated_origins_, roZeros.data(), roDesc.size)) return false;
             }
         }
     }
@@ -2408,8 +2364,10 @@ void LumenDDGIPass::CreateProbeTextures() {
         desc.type = BufferType::Structured;
         desc.usage = GPUMemoryUsage::Dynamic;
         desc.memoryUsage = GPUMemoryUsage::Dynamic;
-        sc_card_lookup_buffer_ = device_->CreateBuffer(desc);
-        sc_card_data_buffer_ = device_->CreateBuffer(desc);
+        sc_dummy_.card_lookup = device_->CreateBuffer(desc);
+        sc_dummy_.card_data = device_->CreateBuffer(desc);
+        if (sc_dummy_.card_lookup == handles::INVALID_RESOURCE ||
+            sc_dummy_.card_data == handles::INVALID_RESOURCE) return false;
     }
 
     // Dummy card-grid buffers (T1.3) — finalize statically reads the grid, so
@@ -2435,12 +2393,9 @@ void LumenDDGIPass::CreateProbeTextures() {
         goff.memoryUsage = GPUMemoryUsage::Dynamic;
         goff.structured.elementCount = 18;
         goff.structured.elementStride = sizeof(uint32_t);
-        sc_grid_offsets_buffer_ = device_->CreateBuffer(goff);
-        auto* mapped = static_cast<uint32_t*>(device_->MapBuffer(sc_grid_offsets_buffer_));
-        if (mapped) {
-            std::memcpy(mapped, dummy_words, sizeof(dummy_words));
-            device_->UnmapBuffer(sc_grid_offsets_buffer_);
-        }
+        sc_dummy_.grid_offsets = device_->CreateBuffer(goff);
+        if (sc_dummy_.grid_offsets == handles::INVALID_RESOURCE ||
+            !FillProbeBufferBytes(device_, sc_dummy_.grid_offsets, dummy_words, sizeof(dummy_words))) return false;
 
         BufferDesc gcards{};
         gcards.size = 16;
@@ -2449,7 +2404,8 @@ void LumenDDGIPass::CreateProbeTextures() {
         gcards.memoryUsage = GPUMemoryUsage::Dynamic;
         gcards.structured.elementCount = 4;
         gcards.structured.elementStride = sizeof(uint32_t);
-        sc_grid_cards_buffer_ = device_->CreateBuffer(gcards);
+        sc_dummy_.grid_cards = device_->CreateBuffer(gcards);
+        if (sc_dummy_.grid_cards == handles::INVALID_RESOURCE) return false;
     }
 
     // Dummy depth atlas (T3.4 D3 兜底) — finalize 的 binding13(R32_Float 深度
@@ -2462,8 +2418,9 @@ void LumenDDGIPass::CreateProbeTextures() {
         desc.format = DataFormat::R32_Float;
         desc.type = TextureType::Texture2D;
         desc.usage = TextureUsage::ShaderResource;
-        sc_depth_atlas_ = device_->CreateTexture(desc);
-        device_->PrimeTextureLayout(sc_depth_atlas_);  // P0-B 首帧 priming（1x1 深度占位）
+        sc_dummy_.depth_atlas = device_->CreateTexture(desc);
+        if (sc_dummy_.depth_atlas == handles::INVALID_RESOURCE) return false;
+        device_->PrimeTextureLayout(sc_dummy_.depth_atlas);
     }
     {
         BufferDesc desc{};
@@ -2473,13 +2430,12 @@ void LumenDDGIPass::CreateProbeTextures() {
         desc.memoryUsage = GPUMemoryUsage::Dynamic;
         sc_params_buffer_ = device_->CreateBuffer(desc);
 
-        // Upload zeroed params so lookup_count=0
-        auto* mapped = static_cast<SurfaceCacheParams*>(device_->MapBuffer(sc_params_buffer_));
-        if (mapped) {
-            memset(mapped, 0, sizeof(SurfaceCacheParams));
-            device_->UnmapBuffer(sc_params_buffer_);
-        }
+        const SurfaceCacheParams empty{};
+        if (sc_params_buffer_ == handles::INVALID_RESOURCE ||
+            !FillProbeBufferBytes(device_, sc_params_buffer_, &empty, sizeof(empty))) return false;
     }
+    ClearSurfaceCacheResources();
+    return true;
 }
 
 // ============================================================================
@@ -2729,7 +2685,7 @@ void LumenDDGIPass::ClearProbeField() {
         << std::endl;
 }
 
-void LumenDDGIPass::InitializeProbesFromStatic() {
+bool LumenDDGIPass::InitializeProbesFromStatic() {
     u32 probeCount = params_.probe_count_x * params_.probe_count_y * params_.probe_count_z;
 
     if (static_volume_ && static_volume_->IsLoaded() && ray_sample_mode_ != 7u) {
@@ -2790,15 +2746,15 @@ void LumenDDGIPass::InitializeProbesFromStatic() {
             }
         }
         for (int f = 0; f < 3; f++) {
-            FillProbeBufferBytes(device_, irradiance_buffers_[f], irrInit.data(),
-                                 irrInit.size() * sizeof(float));
-            FillProbeBufferBytes(device_, depth_buffers_[f], depthInit2.data(),
-                                 depthInit2.size() * sizeof(float));
+            if (!FillProbeBufferBytes(device_, irradiance_buffers_[f], irrInit.data(),
+                                      irrInit.size() * sizeof(float)) ||
+                !FillProbeBufferBytes(device_, depth_buffers_[f], depthInit2.data(),
+                                      depthInit2.size() * sizeof(float))) return false;
         }
 
         PRIMAL_LOG_STREAM(Info, "Render") << "[LumenDDGI] Initialized probes from static bake data ("
                   << probeCount << " probes)" << std::endl;
-        return;
+        return true;
     }
 
 sky_estimate:
@@ -2818,11 +2774,12 @@ sky_estimate:
         skyIrr[static_cast<size_t>(p) * 36 + 2] = skyL0.z;
     }
     for (int f = 0; f < 3; f++) {
-        FillProbeBufferBytes(device_, irradiance_buffers_[f], skyIrr.data(),
-                             skyIrr.size() * sizeof(float));
+        if (!FillProbeBufferBytes(device_, irradiance_buffers_[f], skyIrr.data(),
+                                  skyIrr.size() * sizeof(float))) return false;
     }
 
     PRIMAL_LOG_STREAM(Info, "Render") << "[LumenDDGI] Initialized probes with sky estimate fallback" << std::endl;
+    return true;
 }
 
 // ============================================================================
@@ -2846,15 +2803,15 @@ void LumenDDGIPass::SetSurfaceCacheResources(const SurfaceCacheView& view)
     // passes bind INVALID handles (Vulkan: VK_NULL_HANDLE descriptor writes,
     // Metal: nil buffer arguments).
     sc_card_lookup_buffer_ = view.card_lookup != handles::INVALID_RESOURCE
-        ? view.card_lookup : sc_card_lookup_buffer_;
+        ? view.card_lookup : sc_dummy_.card_lookup;
     sc_card_data_buffer_ = view.card_data != handles::INVALID_RESOURCE
-        ? view.card_data : sc_card_data_buffer_;
+        ? view.card_data : sc_dummy_.card_data;
     sc_grid_offsets_buffer_ = view.grid_offsets != handles::INVALID_RESOURCE
-        ? view.grid_offsets : sc_grid_offsets_buffer_;
+        ? view.grid_offsets : sc_dummy_.grid_offsets;
     sc_grid_cards_buffer_ = view.grid_cards != handles::INVALID_RESOURCE
-        ? view.grid_cards : sc_grid_cards_buffer_;
+        ? view.grid_cards : sc_dummy_.grid_cards;
     sc_depth_atlas_ = view.depth_atlas != handles::INVALID_RESOURCE
-        ? view.depth_atlas : sc_depth_atlas_;   // T3.4 (D3)
+        ? view.depth_atlas : sc_dummy_.depth_atlas;   // T3.4 (D3)
     // P0-B: view 侧真实 atlas 首次接管时 prime（tracked==UNDEF 才实际提交，
     // 之后 no-op）——binding 13 以 SampledImage 采样它，承诺 SRO。
     device_->PrimeTextureLayout(sc_depth_atlas_);
@@ -2890,9 +2847,14 @@ void LumenDDGIPass::SetTemporalStrategy(GITemporalStrategy strategy) {
 
 void LumenDDGIPass::ClearSurfaceCacheResources() {
     sc_enabled_ = false;
-    // Do NOT clear buffer/atlas handles — Metal validates all declared
-    // bindings must be valid, even when the shader skips the SC loop.
-    // Setting SCLookupCount=0 ensures the finalize pass never reads them.
+    // Keep valid bindings even when the shader skips SC. A previously
+    // borrowed view can be retired as soon as the owning pass is replaced.
+    sc_lighting_atlas_ = handles::INVALID_RESOURCE;
+    sc_card_lookup_buffer_ = sc_dummy_.card_lookup;
+    sc_card_data_buffer_ = sc_dummy_.card_data;
+    sc_grid_offsets_buffer_ = sc_dummy_.grid_offsets;
+    sc_grid_cards_buffer_ = sc_dummy_.grid_cards;
+    sc_depth_atlas_ = sc_dummy_.depth_atlas;
     sc_atlas_size_ = 0;
     sc_lookup_count_ = 0;
     volume_data_.SCLookupCount = 0;
@@ -3668,7 +3630,11 @@ LumenDDGIOutput LumenDDGIPass::AddPass(
             if(varianceFenced && VarianceFenceAuditEnabled() && !varianceScheduled)++variance_audit_.skip_counts[5];
             if (varianceScheduled) {
                 const bool exactAge = varianceFenced && GetVarianceReadbackMode() == VarianceReadbackMode::SourceFrame;
-                u32 rbSlot = varianceFenced ? variance_fence_ticket_.Slot() : depth_readback_ring_.slot_for_frame(camera_data.frame_index - 2u);
+                // The distance/age scheduler can run without a readback ring.
+                // slot_for_frame takes modulo ring_size, which is then zero.
+                u32 rbSlot = varianceFenced ? variance_fence_ticket_.Slot() :
+                    (depth_readback_ring_.is_initialized()
+                        ? depth_readback_ring_.slot_for_frame(camera_data.frame_index - 2u) : ~u32(0));
                 const VarianceFenceTicket::Entry* certified=nullptr;
                 bool sourceMismatch=false;
                 if(varianceFenced && ringReady && rbSlot<3) {

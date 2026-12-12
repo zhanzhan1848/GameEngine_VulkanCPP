@@ -39,6 +39,11 @@ public:
     u32 LiveCount() const { return ledger_ && Present() ? 6u : 0u; }
     bool NeedsClear() const { return active_.clearPending; }
     void ClearRecorded() { active_.clearRecorded = true; }
+    void CancelRecording() { active_.clearRecorded = false; }
+    void OnRecordingSubmitted() {
+        if (active_.clearRecorded) active_.clearPending = false;
+        active_.clearRecorded = false;
+    }
     rhi::DescriptorSetHandle ClearSet() const { return active_.clearSet; }
     rhi::ResourceHandle ClearRects() const { return active_.clearRects; }
 
@@ -50,13 +55,34 @@ public:
         return {1, 0, 0, size, size};
     }
 
+    template<class Device>
+    static rhi::ResourceHandle CreateFullClearRects(Device& device, u32 size, bool mainOnly) {
+        const auto words = FullClearRects(size, mainOnly);
+        rhi::BufferDesc desc{};
+        desc.size = sizeof(words);
+        desc.type = rhi::BufferType::Structured;
+        desc.memoryUsage = desc.usage = rhi::GPUMemoryUsage::Dynamic;
+        desc.structured.elementCount = u32(words.size());
+        desc.structured.elementStride = sizeof(u32);
+        const auto buffer = device.CreateBuffer(desc);
+        if (buffer == invalid) return invalid;
+        auto* mapped = device.MapBuffer(buffer);
+        if (!mapped) {
+            device.DestroyBuffer(buffer);
+            return invalid;
+        }
+        std::memcpy(mapped, words.data(), sizeof(words));
+        device.UnmapBuffer(buffer);
+        return buffer;
+    }
+
     // The same code runs against a real RHIDeviceBase and a fault-injecting
     // texture allocator in the CPU regression. No synthetic allocation IDs.
     template<class Device>
     bool Sync(Device& device, u32 size, bool needed, u64 frame,
               rhi::DescriptorSetLayoutHandle clearLayout = rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT,
               rhi::ResourceHandle* tileValidity = nullptr) {
-        active_.clearRecorded = false;
+        CancelRecording();
         if (needed == Present()) return true;
         if (!needed) {
             // The validity bits describe this generation's tile history. Do
@@ -109,20 +135,9 @@ public:
         // descriptor and read-only rectangle buffer are generation-local so
         // neither is overwritten while an earlier submission is in flight.
         if (clearLayout != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
-            const auto words = FullClearRects(size, false);
-            rhi::BufferDesc desc{};
-            desc.size = sizeof(words);
-            desc.type = rhi::BufferType::Structured;
-            desc.memoryUsage = desc.usage = rhi::GPUMemoryUsage::Dynamic;
-            desc.structured.elementCount = u32(words.size());
-            desc.structured.elementStride = sizeof(u32);
-            next.clearRects = device.CreateBuffer(desc);
-            auto* ptr = next.clearRects != invalid ? device.MapBuffer(next.clearRects) : nullptr;
-            if (ptr) {
-                std::memcpy(ptr, words.data(), sizeof(words));
-                device.UnmapBuffer(next.clearRects);
+            next.clearRects = CreateFullClearRects(device, size, false);
+            if (next.clearRects != invalid)
                 next.clearSet = device.CreateDescriptorSet({clearLayout});
-            }
             if (next.clearSet == rhi::handles::INVALID_DESCRIPTOR_SET) {
                 if (ledger_) ledger_->OnCreateFailed(rhi::ResourceOwner::SurfaceCache, 0, frame);
                 Release(next, frame);
@@ -138,15 +153,18 @@ public:
     void BindNoDirect(u32 slot, u64 frame) { Bind(slot, frame); }
     void BindIndirect(u32 slot, u64 frame) { Bind(3 + slot, frame); }
 
-    void Submitted(u64 frame, u32 slot, u64 ticket) {
-        if (!Present() || !ticket || ticket <= active_.lastUse) return;
+    bool Submitted(u64 frame, u32 slot, u64 ticket) {
+        if (!ticket || ticket <= lastSubmitted_) return false;
+        lastSubmitted_ = ticket;
+        if (!Present()) return true; // main-only page clear still needs the acknowledgement
         active_.lastUse = ticket;
         active_.slot = slot;
-        if (active_.clearRecorded) active_.clearPending = false;
+        OnRecordingSubmitted();
         // The whole generation is retained together. History may be read from
         // either of the two previous slots by resolve and the debug passes.
         if (ledger_) for (u64 id : active_.ids)
             ledger_->OnLastUseSubmit(id, frame, slot, ticket);
+        return true;
     }
 
     void Retire(u64 frame) {
@@ -162,7 +180,7 @@ public:
         if (active_.lastUse > completed_ || !retiring_.empty()) return false;
         Retire(frame);
         Collect(device, completed_, frame);
-        completed_ = 0;
+        lastSubmitted_ = completed_ = 0;
         return true;
     }
 
@@ -204,6 +222,49 @@ private:
     Generation active_{};
     utl::vector<Generation> retiring_;
     u64 completed_{};
+    u64 lastSubmitted_{};
+};
+
+// The three lighting images outlive optional atlas generations. A full-page
+// clear has only two possible read-only payloads for a fixed atlas size.
+// Never edit either payload while an earlier frame can still reference it.
+class SurfaceCachePageClear {
+public:
+    SurfaceCachePageClear() = default;
+    DISABLE_COPY_AND_MOVE(SurfaceCachePageClear)
+
+    template<class Device>
+    rhi::ResourceHandle Prepare(Device& device, u32 size, bool mainOnly) {
+        auto& rects = rects_[mainOnly ? 1 : 0];
+        if (rects == rhi::handles::INVALID_RESOURCE)
+            rects = SurfaceCacheOptionalAtlases::CreateFullClearRects(device, size, mainOnly);
+        return rects;
+    }
+
+    bool NeedsClear(u32 epoch) const { return !submitted_ || submittedEpoch_ != epoch; }
+    void Recorded(u32 epoch) { recordedEpoch_ = epoch; recorded_ = true; }
+    void OnRecordingSubmitted() {
+        if (!recorded_) return; // the graph may have culled this pass
+        submittedEpoch_ = recordedEpoch_;
+        submitted_ = true;
+        recorded_ = false;
+    }
+    void CancelRecording() { recorded_ = false; }
+    void Invalidate() { recorded_ = submitted_ = false; }
+
+    template<class Device>
+    void Shutdown(Device& device) {
+        for (auto& rects : rects_) {
+            if (rects != rhi::handles::INVALID_RESOURCE) device.DestroyBuffer(rects);
+            rects = rhi::handles::INVALID_RESOURCE;
+        }
+        Invalidate();
+    }
+
+private:
+    rhi::ResourceHandle rects_[2]{rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE};
+    u32 recordedEpoch_{}, submittedEpoch_{};
+    bool recorded_{}, submitted_{};
 };
 
 } // namespace primal::graphics::lumen
