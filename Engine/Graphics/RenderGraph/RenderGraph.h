@@ -88,6 +88,10 @@ public:
      */
     void Execute(rhi::RHICommandBuffer* cmdBuffer);
 
+    // Execute and report whether every active pass produced valid outputs.
+    // Existing callers retain the legacy void entry point above.
+    bool ExecuteChecked(rhi::RHICommandBuffer* cmdBuffer);
+
     // 内部接口供 Builder 使用
     rhi::RHIDeviceBase& GetDevice() { return device_; }
     RGResourceHandle CreateTexture(const std::string& name, const rhi::TextureDesc& desc);

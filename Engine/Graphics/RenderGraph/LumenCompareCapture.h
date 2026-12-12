@@ -252,6 +252,20 @@ inline void BufferSlice(RHIDeviceBase* base, RHICommandBuffer* cmd, const std::s
         AccessFlag::MemoryRead|AccessFlag::MemoryWrite|AccessFlag::HostRead);
     items.push_back(item);
 }
+// Call only after a failed, unsubmitted recording's command buffer has been
+// destroyed. AfterPass records copies that reference these staging allocations.
+inline bool DiscardPending(RHIDeviceBase* device) {
+    if (!device) return false;
+    for (auto& item : items) {
+        if (item.staging == handles::INVALID_RESOURCE) continue;
+        device->DestroyBuffer(item.staging);
+        item.staging = handles::INVALID_RESOURCE;
+    }
+    items.clear();
+    passIndex = 0;
+    enabled = false;
+    return true;
+}
 // If queue completion is unknown, fail before touching the command or staging
 // storage. The capture host must terminate without ordinary device teardown.
 enum class DrainMode { Normal, SimulateUnconfirmedForTest };

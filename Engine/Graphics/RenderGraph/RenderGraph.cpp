@@ -622,6 +622,10 @@ void RenderGraph::InsertBarriers() {
 }
 
 void RenderGraph::Execute(rhi::RHICommandBuffer* cmdBuffer) {
+    (void)ExecuteChecked(cmdBuffer);
+}
+
+bool RenderGraph::ExecuteChecked(rhi::RHICommandBuffer* cmdBuffer) {
     auto* record = p0rg::Match(this);
     if (record) {
         record->captureBase = lumencompare::items.size();
@@ -739,6 +743,19 @@ void RenderGraph::Execute(rhi::RHICommandBuffer* cmdBuffer) {
             cmdBuffer->EndRenderPass();
         }
 
+        if (context.HasFailed()) {
+            // End the pass audit even though its writes cannot be consumed.
+            // Never run capture readbacks, end timestamps, or downstream passes
+            // after a producer reports invalid output.
+            if (timestampAudit) timestampAudit->EndPass(cmdBuffer, timestampAuditIndex);
+            currentFrameData.ready = false;
+            if (record) {
+                record->encodeNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    p0rg::Clock::now() - record->encodeStart).count();
+            }
+            return false;
+        }
+
         lumencompare::AfterPass(device_, cmdBuffer, *pass);
         if (timestampAudit) timestampAudit->EndPass(cmdBuffer,timestampAuditIndex);
 
@@ -759,6 +776,7 @@ void RenderGraph::Execute(rhi::RHICommandBuffer* cmdBuffer) {
             p0rg::Clock::now() - record->encodeStart).count();
         p0rg::Publish(*record, device_, resourcePool_, currentFrame_);
     }
+    return true;
 }
 
 

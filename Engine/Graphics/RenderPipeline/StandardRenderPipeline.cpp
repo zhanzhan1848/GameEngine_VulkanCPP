@@ -1085,7 +1085,7 @@ bool StandardRenderPipeline::TryShutdown() {
         gpuOptimizer_.reset();
     }
     renderGraph_.reset();
-    discarded_surface_recording_ = false;
+    requires_recording_rebuild_ = false;
     device_ = nullptr;
     return true;
 }
@@ -1862,14 +1862,24 @@ void StandardRenderPipeline::InvalidateDiscardedSurfaceState() {
     // Both backends advance resource states during encoding. Queue idle
     // proves safety for destruction, but cannot replay missing transitions.
     // A known submission with a failed wait never enters this path.
-    discarded_surface_recording_ = true;
+    requires_recording_rebuild_ = true;
     PRIMAL_LOG_STREAM(Error, "Render") << "Discarded "
         << (platform == RHIPlatform::Vulkan ? "Vulkan" : "D3D12")
         << " Surface Cache recording requires pipeline recreation" << std::endl;
 }
 
+void StandardRenderPipeline::RejectNaniteRecording(u32 slot) {
+    // Recording may already have advanced a resource transition, page upload
+    // or previous-frame transform. No submission was attempted. Cancel the
+    // unsubmitted work and require recreation before reusing this pipeline.
+    DiscardResourceRecording(slot);
+    requires_recording_rebuild_ = true;
+    PRIMAL_LOG_STREAM(Error, "Render") << "Discarded Nanite recording requires pipeline recreation" << std::endl;
+}
+
 void StandardRenderPipeline::DiscardResourceRecording(u32 slot) {
     InvalidateDiscardedSurfaceState();
+    if (hzb_system_) hzb_system_->InvalidateHistory();
     if (streaming_manager_) streaming_manager_->CancelDraw(slot);
     if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
     recorded_surface_cache_ = false;
@@ -1903,7 +1913,7 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         // another recording, resource recycling or a successful shutdown.
         if (recorded_surface_cache_ && surface_cache_pass_)
             surface_cache_pass_->InvalidateAtlasCompletionProof();
-        discarded_surface_recording_ = true;
+        requires_recording_rebuild_ = true;
         uncertain_submission_ = true;
         uncertain_slot_ = slot;
         PRIMAL_LOG_STREAM(Error, "Render") << "Untracked graphics submission requires confirmed idle and recreation";
@@ -2456,12 +2466,15 @@ void StandardRenderPipeline::InitializeSubsystems() {
 
         // HZB
         hzb_system_ = std::make_unique<nanite::HZBSystem>();
-        nanite::HZBSystem::Config hzbCfg;
+        nanite::HZBSystem::Config hzbCfg{};
         hzbCfg.max_width = render_width_;
         hzbCfg.max_height = render_height_;
         hzbCfg.min_mip_size = 8;
         hzbCfg.generate_on_gpu = true;
-        hzb_system_->Initialize(device_, hzbCfg);
+        if (!hzb_system_->Initialize(device_, hzbCfg)) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[StandardPipeline] HZB unavailable" << std::endl;
+            hzb_system_.reset();
+        }
         gpuDraw.SetHZBSystem(hzb_system_.get());
         culling_pipeline_->SetHZBSystem(hzb_system_.get());
 
@@ -4980,10 +4993,10 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                 auto* cmd = ctx.cmdBuffer;
 
                 // GPU Culling
-                if (data.culling_pipeline && data.scene_snapshot) {
-                    data.culling_pipeline->Execute(
-                        cmd, *data.scene_snapshot, data.view_matrix, data.proj_matrix,
-                        data.streaming_manager, data.buffer_index);
+                if (!data.culling_pipeline || !data.scene_snapshot ||
+                    !data.culling_pipeline->Execute(cmd, *data.scene_snapshot, data.view_matrix,
+                                                    data.proj_matrix, data.streaming_manager, data.buffer_index)) {
+                    ctx.Fail();
                 }
             }
         );
@@ -5017,7 +5030,10 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             [this](const NanitePassData& data, RenderGraphContext& ctx) {
                 auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
                 auto* cmd = ctx.cmdBuffer;
-                if (!gpuDraw.IsInitialized() || !data.scene_snapshot) return;
+                if (!gpuDraw.IsInitialized() || !data.scene_snapshot) {
+                    ctx.Fail();
+                    return;
+                }
 
                 // A7: forward the editor view mode (0=shaded, 1=wireframe).
                 gpuDraw.SetViewMode(view_mode_);
@@ -5026,9 +5042,12 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                     ? data.culling_pipeline->GetResults()
                     : nanite::CullingResults{};
 
-                gpuDraw.Execute(cmd, *data.scene_snapshot, data.view_matrix, data.proj_matrix,
-                                cullingResults, static_cast<u32>(data.frame_count), data.buffer_index,
-                                meshlet_page_draw_ ? data.streaming_manager : nullptr);
+                if (!gpuDraw.Execute(cmd, *data.scene_snapshot, data.view_matrix, data.proj_matrix,
+                                     cullingResults, static_cast<u32>(data.frame_count), data.buffer_index,
+                                     meshlet_page_draw_ ? data.streaming_manager : nullptr)) {
+                    ctx.Fail();
+                    return;
+                }
 
                 // GPUDrivenDraw creates/rebuilds its borrowed geometry here;
                 // rebind every actual DDGI volume before any DDGI graph pass
@@ -5092,8 +5111,9 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                 },
                 [this, cbIdx](const NanitePassData& data, RenderGraphContext& ctx) {
                     auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
-                    if (!gpuDraw.IsInitialized()) return;
+                    if (!gpuDraw.IsInitialized()) { ctx.Fail(); return; }
                     hzb_system_->BuildHZB(gpuDraw.GetGBufferDepthSampleable(), ctx.cmdBuffer, cbIdx);
+                    if (!hzb_system_->HasValidHistory()) ctx.Fail();
                 }
             );
         }
@@ -8083,8 +8103,11 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     // Culling
     if (culling_pipeline_ && scene_snapshot_ && gpuDraw.IsInitialized()) {
         cpu_stall_audit::Scope phase("render.culling");
-        culling_pipeline_->Execute(cmd, *scene_snapshot_, view_matrix_, proj_matrix_,
-                                    streaming_manager_, cbIdx);
+        if (!culling_pipeline_->Execute(cmd, *scene_snapshot_, view_matrix_, proj_matrix_,
+                                        streaming_manager_, cbIdx)) {
+            RejectNaniteRecording(cbIdx);
+            return;
+        }
     }
 
     // GPU Draw (GBuffer)
@@ -8093,9 +8116,12 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             ? culling_pipeline_->GetResults()
             : nanite::CullingResults{};
         cpu_stall_audit::Scope phase("render.gpu_draw_record");
-        gpuDraw.Execute(cmd, *scene_snapshot_, view_matrix_, proj_matrix_,
-                        cullingResults, static_cast<u32>(frameCount_), cbIdx,
-                        meshlet_page_draw_ ? streaming_manager_ : nullptr);
+        if (!gpuDraw.Execute(cmd, *scene_snapshot_, view_matrix_, proj_matrix_,
+                             cullingResults, static_cast<u32>(frameCount_), cbIdx,
+                             meshlet_page_draw_ ? streaming_manager_ : nullptr)) {
+            RejectNaniteRecording(cbIdx);
+            return;
+        }
         // RenderWithCommandBuffer bypasses BuildRenderGraph's NaniteSceneRender
         // callback.  Refresh the opt-in child at the same point here, after
         // GPUDrivenDraw has created/rebuilt its real borrowed buffers and before
@@ -8146,6 +8172,10 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     // next frame's Stage5 has correct occluder depths.
     if (hzb_system_ && hzb_system_->IsReady() && gpuDraw.IsInitialized()) {
         hzb_system_->BuildHZB(gpuDraw.GetGBufferDepthSampleable(), cmd, cbIdx % 3);
+        if (!hzb_system_->HasValidHistory()) {
+            RejectNaniteRecording(cbIdx);
+            return;
+        }
     }
 
     // ========================================================================
@@ -10110,6 +10140,9 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
 
     renderGraph_->Clear();
     current_output_format_ = targetDesc.format;  // PassDebugView 管线变体选择用
+    // Reject oversized input before allocating a command buffer.
+    if (culling_pipeline_ && scene_snapshot_ && nanite::GPUDrivenDrawPipeline::Get().IsInitialized() &&
+        !culling_pipeline_->FitsDispatch(*scene_snapshot_)) return;
     BuildRenderGraph(target, cbIdx);
     renderGraph_->Compile();
 
@@ -10125,7 +10158,13 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
     if (world_lights_enabled_)
         cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader,
                            AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
-    renderGraph_->Execute(cmd);
+    if (!renderGraph_->ExecuteChecked(cmd)) {
+        cmd->End();
+        RejectNaniteRecording(cbIdx);
+        device_->DestroyCommandBuffer(cmdHandle);
+        lumencompare::DiscardPending(device_);
+        return;
+    }
 
     auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
     if (depth_history_ && gpuDraw.IsInitialized()) {

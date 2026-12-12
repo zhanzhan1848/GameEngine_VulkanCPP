@@ -131,7 +131,7 @@ public:
     // Only for a list known never to have reached the queue. A failed
     // fence signal or a timed-out wait must use the completion path.
     void DiscardResourceRecording(u32 slot);
-    bool CanRecordFrame() const { return !discarded_surface_recording_; }
+    bool CanRecordFrame() const { return !requires_recording_rebuild_; }
     bool CommitResourceSubmission(u32 slot, rhi::SyncHandle fence, bool submitted);
     bool DrainResourceSubmissions();
     // Synchronous hosts keep ownership on success. On failure this function
@@ -695,6 +695,7 @@ private:
     void PublishResourceCompletion();
     void PollResourceSubmissions(u32 slot);
     void InvalidateDiscardedSurfaceState();
+    void RejectNaniteRecording(u32 slot);
     void RefreshCandidateReceipt();
     bool NeedsFarProbeUpdates() const;
     bool NeedsGlossyProbeIrradiance() const;
@@ -788,7 +789,7 @@ private:
     bool recorded_surface_cache_{false};
     int p1_debug_slot_{-2};
     bool uncertain_submission_{false};
-    bool discarded_surface_recording_{false};
+    bool requires_recording_rebuild_{false};
     u32 uncertain_slot_{};
     rhi::CommandBufferHandle retained_command_{rhi::handles::INVALID_COMMAND_BUFFER};
     rhi::P1LifecycleConfig p1_candidate_requested_{};
