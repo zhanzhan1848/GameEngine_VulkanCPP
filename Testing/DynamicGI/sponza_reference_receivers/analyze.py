@@ -105,6 +105,7 @@ def analyze(run,reference_summary=None):
             'texture_producer':'WorldBounceReconstruct/WorldBounceReconstructed','frames':[]}
     if 'p1' in metadata:
         output['p1']=metadata['p1']
+        output['camera_override']=env.get('SPGI_CAM')
     allrows=[]
     for ordinal in metadata['frames']:
         folder=run/('frame-'+str(ordinal));meta=json.loads((folder/'capture.json').read_text())
@@ -121,6 +122,7 @@ def analyze(run,reference_summary=None):
         if 'p1' in output and 'p1' in baseline:
             check(all(baseline['p1'][k]==output['p1'][k] for k in ('sha','inputs_sha256','scene')) and
                   baseline['camera_script']==output['camera_script'] and
+                  baseline.get('camera_override')==output.get('camera_override') and
                   [f['ordinal'] for f in baseline['frames']]==metadata['frames'],'different P1 inputs or trajectory')
         check(baseline['manifest']['frozen_measurement_functions_sha256']==manifest['frozen_measurement_functions_sha256'] and
               baseline['manifest']['dispatch_shader_sha256']==manifest['dispatch_shader_sha256'] and

@@ -12,6 +12,10 @@ from pathlib import Path
 HERE=Path(__file__).resolve().parent
 REPO=HERE.parents[2]
 
+# Phase 0 in TestVulkanSponzaRenderGraph. The general art-direction preset
+# has a different yaw (12 degrees) and sees sky at the ceiling receivers.
+MOTION_START = '-12.5,1.7,-0.7,14,2'
+
 def p1_sources(args, root, manifest, native, build):
     """Pin the overlay and resources actually selected for this invocation."""
     assets = args.asset_dir.resolve()
@@ -49,6 +53,9 @@ def verify_p1_host(output, case, config, native, stress):
                 if 'SPONZA_CAM_SCRIPT' in config and f < count]
     if actual != expected:
         raise ValueError(f'camera phase mismatch: {actual} vs {expected}')
+    poses = re.findall(r'\[Cam\] override ([^\r\n]+)', log)
+    if poses != ([config['SPGI_CAM']] if 'SPGI_CAM' in config else []):
+        raise ValueError('missing or unexpected camera override')
     trace = output / 'p1.jsonl'
     receipt = native.read_trace(trace, case, count)
     if receipt['sc_fallback'] or receipt['last_ticket'] != count:
@@ -88,6 +95,8 @@ def run_p1(args, config, env, frames, manifest):
              '--binary', str(args.binary.resolve()), '--sdf-cache', str(args.sdf_cache.resolve()),
              '--asset-dir', str(args.asset_dir.resolve()), '--p1-case', args.p1_case, '--samples', '256',
              '--frames', args.frames, '--timeout', str(args.timeout)] + (['--static'] if args.static else [])
+    if args.hold_motion_start:
+        rerun.append('--hold-motion-start')
     job = {'instrumented_manifest': manifest, 'command': [str(args.binary.resolve())], 'cwd': str(REPO),
            'effective_engine_environment': config, 'rerun_command': shlex.join(rerun), 'case': args.p1_case,
            'status': 'failed', 'p1_signed_off': False}
@@ -122,12 +131,12 @@ def run_p1(args, config, env, frames, manifest):
                 for row in inventory['frames']):
             raise ValueError('missing or incomplete receiver frame')
         summary = analyze.analyze(output)
+        capture.write(output / 'summary.json', summary)
         for frame in summary['frames']:
             if (frame['engine_frame'] != frame['ordinal'] - 1 or
                     any(r['shader_ordinal'] != frame['ordinal'] for r in frame['pixels']) or
                     frame['summary']['valid_surface_points'] != len(analyze.POINTS)):
-                raise ValueError(f"missing V5 native surface measurements at ordinal {frame['ordinal']}")
-        capture.write(output / 'summary.json', summary)
+                raise ValueError(f"incomplete V5 surfaces at ordinal {frame['ordinal']}: {frame['summary']['states']}")
         job.update(status='observed', full_schedule=frames == analyze.SPEC['motion_ordinals'],
                    summary_sha256=native.digest(output / 'summary.json'), measurements=summary['all_surfaces'])
         print(json.dumps(job['measurements'], indent=2))
@@ -151,6 +160,8 @@ def main(argv=None):
     p.add_argument('--asset-dir',type=Path,default=REPO/'EngineTest/assets')
     p.add_argument('--samples',type=int,choices=(64,128,256,512,2048),default=256)
     p.add_argument('--static',action='store_true',help='use the reference camera throughout')
+    p.add_argument('--hold-motion-start',action='store_true',
+                   help='P1 only, hold script phase zero (yaw 2 degrees) at every receiver ordinal')
     p.add_argument('--frames',default='120,180,240,320,400',help='increasing subset of the five capture ordinals')
     p.add_argument('--timeout',default=1200,type=int)
     p.add_argument('--p1-case',choices=('A','SC','Nanite','both'),
@@ -181,7 +192,11 @@ def main(argv=None):
         'PRIMAL_VK_WORLD_BOUNCE_REUSE':'1','PRIMAL_SC_BUDGET':'8','PRIMAL_GI_VIS_DIVISOR':'4',
         'PRIMAL_SC_RADIOSITY_STRIDE':'4','SPONZA_MAX_FRAMES':str(frames[-1]+2),
     }
-    if not args.static:config['SPONZA_CAM_SCRIPT']='1'
+    if args.hold_motion_start:
+        if args.static or not args.p1_case:
+            p.error('--hold-motion-start requires --p1-case and cannot be combined with --static')
+        config['SPGI_CAM']=MOTION_START
+    elif not args.static:config['SPONZA_CAM_SCRIPT']='1'
     env={k:v for k,v in os.environ.items() if not k.startswith(('PRIMAL_','SC_','DDGI_','SPGI_','SPONZA_','LUMEN_COMPARE_','GI_'))}
     if args.p1_case:
         return run_p1(args,config,env,frames,manifest)

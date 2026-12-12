@@ -82,7 +82,7 @@ class TestP1Receivers(unittest.TestCase):
         (folder / 'receivers.raw').write_bytes(work)
         (folder / 'texture.raw').write_bytes(texture[:-1] if problem == 'short' else texture)
 
-    def collect(self, case, name, *, static=False, problem='', full=False):
+    def collect(self, case, name, *, static=False, hold=False, problem='', full=False):
         output = (self.root / name).resolve()
         real_digest = native.digest
 
@@ -101,7 +101,8 @@ class TestP1Receivers(unittest.TestCase):
                              tuple(str(int(v)) for v in native.CASES[case]))
             self.assertNotIn('PRIMAL_P1_CYCLES', env)
             self.assertNotIn('SPONZA_TIMING_ONLY', env)
-            self.assertEqual('SPONZA_CAM_SCRIPT' in env, not static)
+            self.assertEqual('SPONZA_CAM_SCRIPT' in env, not (static or hold))
+            self.assertEqual(env.get('SPGI_CAM'), '-12.5,1.7,-0.7,14,2' if hold else None)
             self.assertEqual(env['PRIMAL_VK_WORLD_BOUNCE_SAMPLES'], '256')
             self.assertEqual(env['PRIMAL_VK_WORLD_BOUNCE_SPACING'], '64')
             frames = [int(f) for f in env['LUMEN_COMPARE_FRAMES'].split(',')]
@@ -114,7 +115,9 @@ class TestP1Receivers(unittest.TestCase):
                    f"[OfflineSDFMerger] Loaded cache: {env['PRIMAL_SDF_CACHE_PATH']}\n"
                    "[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080\n[Pipeline] render=1920x1080\n"
                    f"[WorldBounceReference] grid=30x17 cosine_samples={samples} material=owner_card direct=world_snapshot\n")
-            if not static and problem != 'camera':
+            if hold and problem != 'pose':
+                log += f"[Cam] override {env['SPGI_CAM']}\n"
+            if not (static or hold) and problem != 'camera':
                 log += ''.join(f'[CamScript] frame={f} phase={i}\n' for i, f in enumerate((0, 120, 240, 300, 360))
                                if f < count)
             stdout.write((log + ('VUID-vkCmdDispatch-01234' if problem == 'validation' else '')).encode())
@@ -131,6 +134,8 @@ class TestP1Receivers(unittest.TestCase):
         args = self.argv(name) + ['--p1-case', case]
         if static:
             args.append('--static')
+        if hold:
+            args.append('--hold-motion-start')
         if not full:
             args += ['--frames', '120']
         with patch.dict(os.environ, PRIMAL_P1_CYCLES='9', SPONZA_TIMING_ONLY='1', SPONZA_CAM_SCRIPT='1'), \
@@ -162,6 +167,14 @@ class TestP1Receivers(unittest.TestCase):
         self.assertIn('--static', job['rerun_command'])
         with self.assertRaisesRegex(ValueError, 'trajectory'):
             analyze.analyze(output, self.root / 'A/summary.json')
+
+    def test_motion_start_is_a_separate_verified_pose(self):
+        ref, _ = self.collect('A', 'static', static=True)
+        held, job = self.collect('A', 'held', hold=True)
+        self.assertIn('--hold-motion-start', job['rerun_command'])
+        with self.assertRaisesRegex(ValueError, 'trajectory'):
+            analyze.analyze(held, ref / 'summary.json')
+        self.collect('both', 'wrong-pose', hold=True, problem='pose')
 
     def test_partial_schedule_and_failed_evidence(self):
         _, job = self.collect('SC', 'partial')
