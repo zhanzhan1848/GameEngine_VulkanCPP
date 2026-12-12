@@ -389,6 +389,7 @@ private:
     rhi::ResourceHandle sun_visibility_cache_{rhi::handles::INVALID_RESOURCE};
     bool shadow_atlas_ = false;
     bool geometry_first_requested_ = false;
+    bool p1_tile_ema_ = false;  // Opt-in Vulkan resolve instrumentation, fixed for this pipeline.
     ray_geometry::SceneBVH geometry_scene_;
     bool hybrid_certified_=false;u64 hybrid_owner_id_=environment_hybrid::NewProducerId(),hybrid_generation_=0;std::vector<u8> hybrid_field_;environment_hybrid::Binding hybrid_bindings_[3]{};
     u64 normal_owner_epoch_=~u64(0);

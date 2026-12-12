@@ -193,7 +193,7 @@ freshness_candidates_for_spv() {
         */DDGIUpdateDepth_provenance.comp.spv)
             printf '%s\n' "$DEST_DIR/Lumen/DDGIUpdateDepth.comp"
             ;;
-        Lumen/SurfaceCacheIndirectResolve_geometry.comp.spv|Lumen/SurfaceCacheIndirectResolve_consumer.comp.spv)
+        Lumen/SurfaceCacheIndirectResolve_geometry.comp.spv|Lumen/SurfaceCacheIndirectResolve_consumer.comp.spv|Lumen/SurfaceCacheIndirectResolve_p1.comp.spv)
             printf '%s\n' "$DEST_DIR/Lumen/SurfaceCacheIndirectResolve.comp"
             ;;
         Lumen/SurfaceCacheIndirectTrace_geometry.comp.spv)
@@ -792,16 +792,21 @@ fi
 rm -rf "$tmpdir"
 
 src="$DEST_DIR/Lumen/SurfaceCacheIndirectResolve.comp"
-out="$DEST_DIR/Lumen/SurfaceCacheIndirectResolve_geometry.comp.spv"
 tmpdir="$(mktemp -d)"; tmp="$tmpdir/SurfaceCacheIndirectResolve.comp"
 inline_includes "$src" > "$tmp"
-if glslangValidator --quiet -V --source-entrypoint main -e surface_cache_indirect_resolve \
-        -DSC_GEOMETRY_FIRST=1 "$tmp" -o "$out" 2>"$tmpdir/err" && spirv-val "$out" 2>>"$tmpdir/err"; then
-    printf "OK    Lumen/SurfaceCacheIndirectResolve_geometry.comp.spv\n"
-else
-    printf "FAIL  Lumen/SurfaceCacheIndirectResolve_geometry.comp.spv\n"
-    sed 's/^/    /' "$tmpdir/err"; SPV_FAILURES=$((SPV_FAILURES+1))
-fi
+# The P1 tile observer uses the ordinary resolve and its existing 18 bindings.
+for variant in geometry p1; do
+    define=SC_GEOMETRY_FIRST
+    [ "$variant" = p1 ] && define=PRIMAL_P1_TILE_EMA
+    out="$DEST_DIR/Lumen/SurfaceCacheIndirectResolve_${variant}.comp.spv"
+    if glslangValidator --quiet -V --source-entrypoint main -e surface_cache_indirect_resolve \
+            "-D${define}=1" "$tmp" -o "$out" 2>"$tmpdir/err" && spirv-val "$out" 2>>"$tmpdir/err"; then
+        printf "OK    Lumen/SurfaceCacheIndirectResolve_%s.comp.spv\n" "$variant"
+    else
+        printf "FAIL  Lumen/SurfaceCacheIndirectResolve_%s.comp.spv\n" "$variant"
+        sed 's/^/    /' "$tmpdir/err"; SPV_FAILURES=$((SPV_FAILURES+1))
+    fi
+done
 rm -rf "$tmpdir"
 
 src="$DEST_DIR/Lumen/SurfaceCacheShadow.comp"

@@ -591,6 +591,24 @@ uint32_t SurfaceCachePass::ResolveStaticSlot(uint64_t geometry_digest, uint64_t 
     return static_pages_->FindMesh(geometry_digest, layout_digest, material_digest);
 }
 
+// Binding 17 normally holds 15 ray counters. The P1 test variant has a
+// disjoint tail for four 8x8 windows, each record containing 16 u32s.
+static constexpr u32 kP1TileOffsetWords = 16u;
+static constexpr u32 kP1TileWords = 4u * 8u * 8u * 16u;
+
+static bool P1TileEMARequested(RHIDeviceBase* device) {
+    if (device->GetPlatform() != RHIPlatform::Vulkan) return false;
+    const char* ema = std::getenv("PRIMAL_P1_TILE_EMA");
+    if (!ema || std::strcmp(ema, "1")) return false;
+    // LumenCompare switches 'enabled' per frame, after pipeline creation.
+    const char* recovery = std::getenv("PRIMAL_P1_INDIRECT_RECOVERY");
+    const char* passes = std::getenv("LUMEN_COMPARE_PASSES");
+    const char* rois = std::getenv("LUMEN_COMPARE_TEXTURE_ROIS");
+    const char* output = std::getenv("LUMEN_COMPARE_DIR");
+    return recovery && !std::strcmp(recovery, "1") && passes && !std::strcmp(passes, "P1.SCRecovery") &&
+           rois && *rois && output && *output;
+}
+
 bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& config, bool worldLights, bool shadowAtlas) {
     world_lights_ = worldLights;
     shadow_atlas_ = shadowAtlas;
@@ -889,6 +907,17 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
         return false;
     }
 
+    p1_tile_ema_ = P1TileEMARequested(device_);
+    if (p1_tile_ema_) {
+        const char* oracle = std::getenv("SC_RAY_ORACLE_PREFIX");
+        const char* stats = std::getenv("PRIMAL_SC_RAY_LOOKUP_STATS");
+        if (!world_lights_ || geometry_first_requested_ || boundary_consumer_requested_ ||
+            (oracle && *oracle) || (stats && !std::strcmp(stats, "1"))) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[P1.SCRecovery] incompatible tile EMA probe configuration";
+            return false;
+        }
+    }
+
     // Create pipelines and triple-buffered descriptor sets
     CreatePipelines();
     if (fullReset) {
@@ -911,6 +940,10 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     // [SC per-mesh P4] 射线 lookup 分类统计缓冲。
     CreateRayLookupStats();
     if (ray_lookup_stats_buffer_ == handles::INVALID_RESOURCE) return false;
+    if (p1_tile_ema_ && indirect_resolve_pipeline_ != handles::INVALID_PIPELINE) {
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P1.SCRecovery] shader=SurfaceCacheIndirectResolve_p1 binding=17 offset="
+            << kP1TileOffsetWords * sizeof(u32) << " bytes=" << kP1TileWords * sizeof(u32);
+    }
 
     // The only verified consumer-free route is world lighting with the
     // lighting stage skipped. Metal and legacy radiosity retain their full
@@ -1735,7 +1768,7 @@ bool SurfaceCachePass::PrepareEqualBoxConsumer(u32 frame) {
 
 bool SurfaceCachePass::ReadbackRayLookupStats(uint32_t frame)
 {
-    if (ray_lookup_stats_buffer_ == handles::INVALID_RESOURCE) return false;
+    if (p1_tile_ema_ || ray_lookup_stats_buffer_ == handles::INVALID_RESOURCE) return false;
     rhi::BufferDesc rb{};
     const char* auditPrefix = std::getenv("SC_RAY_ORACLE_PREFIX");
     const bool audit = auditPrefix && auditPrefix[0] && device_->GetPlatform() == rhi::RHIPlatform::Vulkan;
@@ -1859,7 +1892,8 @@ void SurfaceCachePass::CreateRayLookupStats()
 {
     rhi::BufferDesc sbDesc{};
     const char* audit = std::getenv("SC_RAY_ORACLE_PREFIX");
-    const u32 words = audit && audit[0] && device_->GetPlatform() == rhi::RHIPlatform::Vulkan ? 16u + 16384u*16u : 15u;
+    const bool oracle = audit && *audit && device_->GetPlatform() == RHIPlatform::Vulkan;
+    const u32 words = p1_tile_ema_ ? kP1TileOffsetWords + kP1TileWords : (oracle ? 16u + 16384u * 16u : 15u);
     sbDesc.size = words * sizeof(uint32_t);
     sbDesc.type = rhi::BufferType::Structured;
     sbDesc.usage = rhi::GPUMemoryUsage::Dynamic;
@@ -2441,7 +2475,10 @@ void SurfaceCachePass::CreatePipelines() {
     auto lightEvalShader    = CompileComputeShader(lightEvalName, lightEvalEntry);
     auto indirectTraceShader  = CompileComputeShader(geometry_first_requested_ ? "SurfaceCacheIndirectTrace_geometry" : "SurfaceCacheIndirectTrace",
         isVk ? "surface_cache_indirect_trace" : "surfaceCacheIndirectTrace");
-    auto indirectResolveShader = CompileComputeShader(boundary_consumer_requested_ ? "SurfaceCacheIndirectResolve_consumer" : geometry_first_requested_ ? "SurfaceCacheIndirectResolve_geometry" : "SurfaceCacheIndirectResolve",
+    const char* resolveName = boundary_consumer_requested_ ? "SurfaceCacheIndirectResolve_consumer"
+                            : geometry_first_requested_ ? "SurfaceCacheIndirectResolve_geometry"
+                            : p1_tile_ema_ ? "SurfaceCacheIndirectResolve_p1" : "SurfaceCacheIndirectResolve";
+    auto indirectResolveShader = CompileComputeShader(resolveName,
         isVk ? "surface_cache_indirect_resolve" : "surfaceCacheIndirectResolve");
     // Atlas default-content init (stands in for Capture coverage gaps).
     // T8.13 sync: compiled on Metal too — heap atlases need the seed.
@@ -5496,8 +5533,16 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         }
                         // Vulkan InsertBarrier skips buffers. Publish actual first-hit
                         // writes before resolve reads them in the next compute dispatch.
-                        cmd->MemoryBarrier(PipelineStage::ComputeShader,PipelineStage::ComputeShader,
-                            AccessFlag::ShaderWrite,AccessFlag::ShaderRead);
+                        if (p1_tile_ema_) {
+                            // Binding 17 is shared across frames. Order its initial host seed
+                            // and previous resolve writes even when a frame has no readback.
+                            cmd->MemoryBarrier(PipelineStage::ComputeShader | PipelineStage::Host,
+                                PipelineStage::ComputeShader, AccessFlag::ShaderWrite | AccessFlag::HostWrite,
+                                AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+                        } else {
+                            cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
+                                AccessFlag::ShaderWrite, AccessFlag::ShaderRead);
+                        }
                         rhi::ResourceBarrier rb{};
                         rb.resource = ray_hits_buffer_;
                         rb.beforeState = rhi::ResourceState::UnorderedAccess;
@@ -5647,7 +5692,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             return (uint32_t)k;
                         }();
                         if (const char* audit = std::getenv("SC_RAY_ORACLE_PREFIX");
-                            audit && audit[0] && device_->GetPlatform() == rhi::RHIPlatform::Vulkan)
+                            audit && audit[0] && !p1_tile_ema_ && device_->GetPlatform() == rhi::RHIPlatform::Vulkan)
                             rp->ray_lookup |= 2u;
                         if (const char* dda = std::getenv("PRIMAL_SC_RAY_DDA");
                             dda && std::strcmp(dda,"1") == 0 && device_->GetPlatform() == rhi::RHIPlatform::Vulkan)
@@ -5972,6 +6017,9 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                                             rc[4].resource == rp2[15].resource) {
                                             PRIMAL_LOG_STREAM(Error, "Render") << "[P1.SCRecovery] tile history unavailable";
                                         } else {
+                                            if (p1_tile_ema_)
+                                                lumencompare::BufferSlice(device_, cmd, "P1.SCRecovery", "tile-ema",
+                                                    rp2[17].resource, kP1TileOffsetWords * sizeof(u32), kP1TileWords * sizeof(u32));
                                             CaptureP1Atlas(device_, cmd, "tile-output", rc[4].resource, ResourceState::ShaderResource);
                                             if (seeded)
                                                 CaptureP1Atlas(device_, cmd, "tile-previous", rp2[15].resource, ResourceState::ShaderResource);

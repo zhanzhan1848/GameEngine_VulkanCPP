@@ -418,6 +418,14 @@ def rgb_error(reference: bytes, candidate: bytes) -> dict:
             "rmse": math.sqrt(squared / len(reference))}
 
 
+def check_resolve_variant(log: str, ema: bool) -> None:
+    prefix = "[P1.SCRecovery] shader="
+    marker = prefix + "SurfaceCacheIndirectResolve_p1 binding=17 offset=64 bytes=16384"
+    records = [line.strip() for line in log.splitlines() if prefix in line]
+    if records != ([marker] if ema else []):
+        raise ValueError("wrong tile EMA shader variant or readback configuration")
+
+
 def settings_for(args: argparse.Namespace, name: str, folder: Path) -> dict:
     sc, nanite = native.CASES[name]
     settings = dict(native.V5_VULKAN if args.backend == "vulkan" else native.V5_METAL)
@@ -436,7 +444,8 @@ def settings_for(args: argparse.Namespace, name: str, folder: Path) -> dict:
     elif args.indirect_recovery:
         settings["PRIMAL_P1_INDIRECT_RECOVERY"] = "1"
         if getattr(args, "indirect_readback", False):
-            p1_sc_readback.configure(settings, folder, RECOVERY_WARMUP, RECOVERY_ON, RECOVERY_GENERATIONS)
+            p1_sc_readback.configure(settings, folder, RECOVERY_WARMUP, RECOVERY_ON, RECOVERY_GENERATIONS,
+                                     ema=getattr(args, "tile_ema", False))
     else:
         settings["PRIMAL_P1_CYCLES"] = str(args.cycles)
         if getattr(args, "switch_timestamps", False):
@@ -490,8 +499,9 @@ def collect(args: argparse.Namespace, name: str, sample: str) -> dict:
         elif args.indirect_recovery:
             run.update(read_recovery_trace(trace))
             if getattr(args, "indirect_readback", False):
+                check_resolve_variant(output, getattr(args, "tile_ema", False))
                 receipt = folder / "indirect-roi.json"
-                evidence = p1_sc_readback.check(folder, run["generations"])
+                evidence = p1_sc_readback.check(folder, run["generations"], ema=getattr(args, "tile_ema", False))
                 native.write_json(receipt, evidence)
                 run["indirect_payload_readback"] = {"scope": evidence["scope"], "receipt": str(receipt),
                                                     "sha256": native.digest(receipt)}
@@ -552,11 +562,15 @@ def main(argv: list[str] | None = None) -> int:
                       help="Vulkan V5, reopen SC indirect lighting twice after 120 warmup frames")
     mode.add_argument("--indirect-readback", action="store_true",
                       help="Run the Vulkan indirect recovery profile with bounded SC atlas readback")
+    parser.add_argument("--tile-ema", action="store_true",
+                        help="Use the instrumented Vulkan resolve for --indirect-readback only")
     parser.add_argument("--image-repeats", type=int, metavar="N",
                         help="Run N independent A processes with --images (default 1), then one per candidate")
     parser.add_argument("--switch-timestamps", action="store_true",
                         help="Vulkan only: audit GPU timestamps throughout all 20 functional switch cycles")
     args = parser.parse_args(argv)
+    if args.tile_ema and not args.indirect_readback:
+        parser.error("--tile-ema requires --indirect-readback")
     if args.switch_timestamps and (args.backend != "vulkan" or args.cycles != 20 or args.images or
                                    args.indirect_recovery or args.indirect_readback):
         parser.error("--switch-timestamps requires Vulkan and the 20-cycle switch script")
@@ -574,6 +588,9 @@ def main(argv: list[str] | None = None) -> int:
         rerun = ["--indirect-readback" if args.indirect_readback else "--indirect-recovery"]
         if args.indirect_readback:
             scope = "native_sponza_indirect_recovery_roi"
+            if args.tile_ema:
+                scope += "_ema"
+                rerun.append("--tile-ema")
     elif args.images:
         args.frames, warmup, scope = IMAGE_WARMUP + 1, IMAGE_WARMUP, "native_sponza_rgb8"
         rerun = ["--images", "--image-repeats", str(args.image_repeats)]

@@ -28,7 +28,7 @@ def _tile(ticket, first):
     return bytes(data)
 
 
-def _fixture(folder):
+def _fixture(folder, *, tile_at=_tile):
     rows = trace(recovery=True)
     for row in rows:
         if row["event"] == "resource":
@@ -62,7 +62,7 @@ def _fixture(folder):
                     os.link(cache[tile, value], file)
                 else:
                     cache[tile, value] = file
-                    file.write_bytes(_tile(value, ticket - row["step"] + 2) if tile else
+                    file.write_bytes(tile_at(value, ticket - row["step"] + 2) if tile else
                                      struct.pack("<4e", value, 0, 0, int(bool(value))) + bytes(roi.SIZE - 8))
                 items.append(dict(name=f"{role}.{j}", file=name, physical=handle, status="captured",
                                   source_x=x // scale, source_y=y // scale, source_offset=0,
