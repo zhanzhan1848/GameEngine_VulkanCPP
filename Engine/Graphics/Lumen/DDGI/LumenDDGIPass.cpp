@@ -2569,6 +2569,14 @@ static bool VarianceFenceAuditEnabled() {
     static const bool enabled=[] {const char* v=std::getenv("DDGI_VARIANCE_FENCE_AUDIT");return v && std::strcmp(v,"1")==0;}();
     return enabled;
 }
+static bool VarianceFenceStrictExperimentEnabled() {
+    static const bool enabled=[] {
+        const char* value=std::getenv("PRIMAL_DDGI_VARIANCE_FENCE_STRICT_EXPERIMENT");
+        return value && std::strcmp(value,"1")==0 &&
+               GetVarianceReadbackMode()==VarianceReadbackMode::SourceFrame;
+    }();
+    return enabled;
+}
 LumenDDGIPass::VarianceFenceAuditView LumenDDGIPass::GetVarianceFenceAudit() const {
     auto result=variance_audit_;result.enabled=VarianceFenceActive();result.current_generation=variance_generation_;
     result.current_epoch=variance_scene_epoch_;result.current_digest=variance_source_digest_;return result;
@@ -2583,6 +2591,8 @@ void LumenDDGIPass::SyncVarianceFenceScene(u64 sceneEpoch,u64 sourceDigest) {
     if(!VarianceFenceEnabled(device_))return;
     const bool previouslyConfirmed=variance_cpu_confirmed_;
     const auto action=ReconcileVarianceScene(variance_identity_,variance_fence_ticket_,variance_cpu_confirmed_,probe_states_,sceneEpoch,sourceDigest);
+    if(VarianceFenceStrictExperimentEnabled() && action!=VarianceIdentityAction::Ready)
+        variance_fence_misses_=0;
     if(action==VarianceIdentityAction::Invalidate || (!sceneEpoch && previouslyConfirmed))++variance_generation_;
     variance_scene_epoch_=sceneEpoch;
     variance_source_digest_=sourceDigest;
@@ -3675,8 +3685,13 @@ LumenDDGIOutput LumenDDGIPass::AddPass(
                 if (varianceFenced && ringReady) {
                     if (certified) {
                         variance_fence_misses_ = 0;
-                    } else if (!variance_fence_fallback_ &&
-                               ++variance_fence_misses_ >= kVarianceFenceMissLimit) {
+                    } else if (variance_fence_misses_ != u32(~0u)) {
+                        ++variance_fence_misses_;
+                    }
+                    if (ShouldFallbackVarianceFence(variance_fence_misses_,
+                                                    kVarianceFenceMissLimit,
+                                                    exactAge && VarianceFenceStrictExperimentEnabled()) &&
+                        !variance_fence_fallback_) {
                         variance_fence_fallback_ = true;
                         PRIMAL_LOG_STREAM(Error, "Render")
                             << "[LumenDDGI] fenced variance source never certified after "
@@ -3686,6 +3701,26 @@ LumenDDGIOutput LumenDDGIPass::AddPass(
                                                                                       : "this backend")
                             << " — falling back to the legacy N-2 ring map for volume '"
                             << rg_name_prefix_ << "'" << std::endl;
+                    }
+                    if (exactAge && VarianceFenceStrictExperimentEnabled() &&
+                        (certified || variance_fence_misses_ == kVarianceFenceMissLimit ||
+                         variance_fence_misses_ > kVarianceFenceMissLimit &&
+                             variance_fence_misses_ % kVarianceFenceMissLimit == 0)) {
+                        PRIMAL_LOG_STREAM(Info, "Render")
+                            << "[DDGIVarianceFenceExperiment] volume='" << rg_name_prefix_
+                            << "' frame=" << current_frame_index
+                            << " status=" << (certified ? "source-certified" : "source-miss")
+                            << " miss_streak=" << variance_fence_misses_
+                            << " source_frame=" << (certified ? certified->source_frame : u64(~0u))
+                            << " source_ticket=" << (certified ? certified->context.ticket : 0)
+                            << " source_native=" << (certified ? certified->context.frame : 0)
+                            << " source_slot=" << (certified ? certified->context.slot : u32(~0u))
+                            << " completion_serial=" << (certified ? device_->FrameSlotCompletions().Serial(certified->context.slot) : 0)
+                            << " scene_epoch=" << (certified ? certified->scene_epoch : variance_scene_epoch_)
+                            << " source_digest=" << (certified ? certified->source_digest : variance_source_digest_)
+                            << " generation=" << (certified ? certified->source_generation : variance_generation_)
+                            << " ring_ready=" << ringReady << " source_mismatch=" << sourceMismatch
+                            << std::endl;
                     }
                 }
                 if(cpuHistory) {cpuHistory->variance_skip=varianceFenced?(!ringReady?6:rbSlot>=3?1:sourceMismatch?3:certified?0:2):0;

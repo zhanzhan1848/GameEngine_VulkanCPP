@@ -4,7 +4,7 @@
 Manifest keys map to directories relative to the manifest or absolute paths:
 metal-images, vulkan-images, metal-cycles, vulkan-cycles, recovery, ema (instrumented recovery), recreate-A,
 recreate-both, legacy-history, discard, metal-shadow, vulkan-wait, player-metal, player-vulkan, win-player (p1-source.json + vulkan/
-and d3d12/), win-scene (Vulkan root + d3d12/), static, moving, sun, optional
+and d3d12/), win-scene (Vulkan root with sc-release.json + d3d12/), static, moving, sun, optional
 repeat-<case>, optional player-world-shaders (legacy CMake comparison), metal-page, vulkan-page, d3d12-page and ci. Each page folder
 needs page-draw.log and report.json with backend, adapter, exit_code, log_sha256,
 sha, worktree_dirty and binary_sha256 captured at test time. CI needs run.json
@@ -33,7 +33,7 @@ import tempfile
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from Testing.DynamicGI import verify_p1_timing as timing
-from Tools.RenderBaseline import (aggregate, check_p1_switch_time, check_page_draw, expected_matrix,
+from Tools.RenderBaseline import (aggregate, check_p1_sc_release, check_p1_switch_time, check_page_draw, expected_matrix,
                                   p1_fault_recovery as faults, p1_history_replay as history, p1_image_aa,
                                   d3d12_twin_audit as twin, p1_sc_readback,
                                   run_p1_native as native, run_p1_player as player,
@@ -340,6 +340,11 @@ class Audit:
                     r["assets"]["EngineTest/assets/Sponza_global_sdf.v3.cache"] == SDF, "Windows scene inputs")
             self.bind("Windows assets", r["assets"], where)
             self.bind("Windows Sponza binary", r["binary_sha256"], where)
+            if api == "vulkan":
+                release = check_p1_sc_release.analyze(root, self.sha)
+                require(release["status"] == "observed", "unverified SC release")
+                match(release, load(root / "sc-release.json"), "SC destruction replay")
+                self.inputs[where]["sc_release"] = release
         elif role == "player":
             require(r["scope"] == "native_player_world_gi" and r["room_cycles"] == 20, "Player coverage")
             scene_key = "win-scene" if sub else api + "-images"
@@ -471,6 +476,7 @@ class Audit:
                 require(env["RHI_TEST_PLATFORM"] == api and (folder / "exit-code.txt").read_text().strip() == "0",
                         "Windows API mismatch or process failure")
                 scene, heap = win.scene(log, env, self.adapter(run, where))
+                match(win.scene_identity(scene), win.scene_identity(r["runs"]["both"]["scene"]), "scene identity")
                 result = win.inspect_trace(trace, case, heap, cycles=20 if label == "stress" else 0, backend=api,
                                            info_queue=scene.get("info_queue"))
                 if api == "d3d12":
