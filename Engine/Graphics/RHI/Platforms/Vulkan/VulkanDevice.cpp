@@ -242,9 +242,14 @@ bool VulkanDevice::initializeImpl() {
 }
 
 void VulkanDevice::shutdownImpl() {
+    const auto* option = std::getenv("PRIMAL_P1_PLAYER");
+    const auto trace = [enabled = option && std::strcmp(option, "1") == 0](const char* step) {
+        if (enabled) PRIMAL_LOG_STREAM(Info, "RHI") << "[P1VulkanExit] completed=" << step << std::endl;
+    };
     lifecycleGeneration_=0;
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
+        trace("wait");
     }
 
     // P4c-F6: 隐式 compute UBO 基建(pool → set → layout → buffer)
@@ -272,13 +277,16 @@ void VulkanDevice::shutdownImpl() {
 
     // 1) GC 双趟:第一趟把所有延迟销毁的 lambda 执行;allocators 释放时可能再入队
     gc_.Shutdown();
+    trace("initial_gc");
 
     // 2) 释放 per-type allocators(VulkanBuffer 析构会再次 DeferredDestroy)
     bufferAllocator_.Shutdown();
+    trace("buffers");
     syncAllocator_.Shutdown();
     queryPoolAllocator_.Shutdown();
     if (commandBufferAllocator_) commandBufferAllocator_->Shutdown();
     if (textureAllocator_)       textureAllocator_->Shutdown();
+    trace("textures");
     // Phase 4
     if (renderPassAllocator_)          renderPassAllocator_->Shutdown();
     if (pipelineAllocator_)            pipelineAllocator_->Shutdown();
@@ -290,22 +298,27 @@ void VulkanDevice::shutdownImpl() {
 
     // 3) GC 第二趟:跑上面 allocators 释放时入队的 lambda
     gc_.Shutdown();
+    trace("final_gc");
 
     // 4) Staging allocator 持有 VkBuffer + VmaAllocation,必须在 VMA 销毁前释放
     stagingAllocator_.Shutdown();
+    trace("staging");
 
     // 5) VMA allocator
     destroyVmaAllocator();
+    trace("vma");
 
     // 6) Native device / instance
     if (device_ != VK_NULL_HANDLE) {
         destroyLogicalDevice();
+        trace("device");
     }
     if (debugMessenger_ != VK_NULL_HANDLE) {
         teardownDebugMessenger();
     }
     if (instance_ != VK_NULL_HANDLE) {
         destroyInstance();
+        trace("instance");
     }
 }
 

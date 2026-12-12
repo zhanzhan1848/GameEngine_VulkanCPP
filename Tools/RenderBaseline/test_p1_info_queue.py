@@ -27,6 +27,16 @@ class TestQueueCoverage(unittest.TestCase):
                 self.assertEqual(result["all_messages_retained"], n == 0)
                 self.assertEqual(result["warnings"], 2)
 
+    def test_warning_receipt(self):
+        example = "[D3D12:validation] pre-execute id=819 severity=WARNING: example\n"
+        row = "79: [P1WarningCount] id=819 count=2\n"
+        log = HEADER + queue_log(9).replace("[P1ValidationEnd]", example + row + "[P1ValidationEnd]")
+        self.assertEqual(native.d3d12_validation(log)["warning_ids"], {"819": 2})
+        for mutation in (log.replace(example, ""), log + "\n" + row, log.replace(row, row.replace("=2", "=1")),
+                         log.replace(row, row.replace("819", "818")), log.replace(row, row.rstrip() + " extra\n")):
+            with self.assertRaises(ValueError):
+                native.d3d12_validation(mutation)
+
     def test_unproven_loss(self):
         log = HEADER + queue_log(9)
         for old, new in (("depth=1", "depth=2"), ("depth=2", "depth=3"), ("categories=-", "categories=7"),

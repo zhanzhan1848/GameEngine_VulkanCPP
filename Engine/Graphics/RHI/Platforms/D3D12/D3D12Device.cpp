@@ -2,6 +2,7 @@
 //
 // D3D12Device.cpp — D3D12 设备实现（M0 F0-8 闭环 + M1 全资源层接线）。
 #include "D3D12Device.h"
+#include <algorithm>
 
 #if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
 
@@ -486,6 +487,7 @@ bool D3D12Device::createDeviceAndQueue() {
                 infoQueueInitialDenied_ = infoQueue_->GetNumMessagesDeniedByStorageFilter();
                 infoQueueWarnings_ = infoQueueErrors_ = infoQueueUnreadable_ = infoQueueChecks_ = 0;
                 infoQueueLastDiscarded_ = 0;
+                infoQueueWarningCounts_.clear();
             }
             if (P1ChecksInfoQueue() && !TraceP1StorageFilter(*infoQueue_.Get(), false, infoQueueInitialDenied_)) {
                 PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] P1 InfoQueue filter unavailable";
@@ -561,6 +563,10 @@ bool D3D12Device::createDeviceAndQueue() {
 void D3D12Device::FinishValidationObservation() {
     if (!infoQueue_ || !P1ChecksInfoQueue()) return;
     DrainInfoQueueMessages("shutdown");
+    for (const auto& [id, count] : infoQueueWarningCounts_) {
+        PRIMAL_LOG_STREAM(Info, "RHI.D3D12") << "[P1WarningCount] id=" << id
+            << " count=" << count << std::endl;
+    }
     PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
         << "[P1ValidationEnd] checks=" << infoQueueChecks_
         << " denied=" << infoQueue_->GetNumMessagesDeniedByStorageFilter()
@@ -606,11 +612,25 @@ void D3D12Device::DrainInfoQueueMessages(const char* context) {
             ++infoCount;
             continue;
         }
+        // Dedicated captures keep one example of every warning ID in addition
+        // to exact occurrence counts. Avoid per-frame repeats in long captures.
+        bool firstWarning = false;
         if (P1ChecksInfoQueue()) {
-            if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING) ++infoQueueWarnings_;
-            else ++infoQueueErrors_; // retain existing conservative classification
+            if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING) {
+                ++infoQueueWarnings_;
+                const u32 id = static_cast<u32>(msg->ID);
+                auto& counts = infoQueueWarningCounts_;
+                auto it = std::find_if(counts.begin(), counts.end(),
+                    [id](const auto& item) { return item.first == id; });
+                if (it == counts.end()) {
+                    counts.emplace_back(id, u64{1});
+                    firstWarning = true;
+                } else {
+                    ++it->second;
+                }
+            } else ++infoQueueErrors_; // retain existing conservative classification
         }
-        if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING && !verboseInit) {
+        if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING && !verboseInit && !firstWarning) {
             continue;
         }
         // 截断超长：按 NUL 实长（DescriptionByteLength 含结尾 NUL）取
@@ -1274,6 +1294,13 @@ void D3D12Device::destroyBufferImpl(ResourceHandle handle) {
             << "[D3D12Device] double-free buffer handle=" << handle << " — skipping" << std::endl;
         return;
     }
+    if (descriptorHeaps_.stableTables_ && P1ChecksInfoQueue() && sourceReleaseTraceCount_ < 128) {
+        ++sourceReleaseTraceCount_;
+        const auto& desc = GetBuffer(handle)->GetBufferDesc();
+        PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
+            << "[P1SourceRelease] type=Buffer handle=" << bufferAllocator_.MakeHandle(static_cast<u32>(handle))
+            << " size=" << desc.size << " name=" << desc.name << std::endl;
+    }
     stateTracker_.UnregisterResource(handle, false);  // M5+R16-A：与纹理对称，按类型注销
     bufferAllocator_.Free(static_cast<u32>(handle));
 }
@@ -1341,6 +1368,13 @@ void D3D12Device::destroyTextureImpl(ResourceHandle handle) {
         PRIMAL_LOG_STREAM(Error, "RHI")
             << "[D3D12Device] double-free texture handle=" << handle << " — skipping" << std::endl;
         return;
+    }
+    if (descriptorHeaps_.stableTables_ && P1ChecksInfoQueue() && sourceReleaseTraceCount_ < 128) {
+        ++sourceReleaseTraceCount_;
+        const auto& desc = GetTexture(handle)->GetTextureDesc();
+        PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
+            << "[P1SourceRelease] type=Texture handle=" << handle
+            << " size=" << desc.size.x << "x" << desc.size.y << " name=" << desc.name << std::endl;
     }
     stateTracker_.UnregisterResource(handle, true);  // R16-A：按 (id, texture) 注销
     textureAllocator_.Free(static_cast<u32>(handle));

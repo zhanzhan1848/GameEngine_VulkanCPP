@@ -300,6 +300,8 @@ private:
     u64 infoQueueInitialDenied_ = 0;
     u64 infoQueueWarnings_ = 0, infoQueueErrors_ = 0, infoQueueUnreadable_ = 0;
     u64 infoQueueChecks_ = 0;
+    u32 sourceReleaseTraceCount_ = 0;
+    utl::vector<std::pair<u32, u64>> infoQueueWarningCounts_;
     u64 infoQueueLastDenied_ = 0;
     u64 infoQueueLastDiscarded_ = 0;
     Microsoft::WRL::ComPtr<IDXGIFactory6> dxgiFactory_;

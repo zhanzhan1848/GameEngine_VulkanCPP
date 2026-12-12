@@ -268,7 +268,13 @@ private:
     BufferUploadOrder::Recording uploadRecording_{};
     // A list may outlive the set. Keep only the resource generations and
     // heap epoch that its immutable GPU ranges actually depend on.
-    utl::vector<DescriptorSource> tableResources_;
+    struct RecordedView {
+        DescriptorSource source;
+        PipelineHandle pipeline;
+        DescriptorSetHandle set;
+        u32 space, offset;
+    };
+    utl::vector<RecordedView> tableResources_;
     u32 tableOwner_{~u32(0)};
     u64 tableEpoch_{};
     void AbandonRecording();

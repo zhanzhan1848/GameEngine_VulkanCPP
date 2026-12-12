@@ -173,8 +173,18 @@ bool D3D12CommandBufferImpl::ValidateTables() {
     if (tableOwner_ != dev.GetCurrentFrameIndex() ||
         tableEpoch_ != dev.GetDescriptorHeaps().SlotEpoch(tableOwner_))
         return dev.RejectTable("frame region expired before submission");
-    for (const auto& resource : tableResources_)
-        if (!dev.ValidateSource(resource)) return dev.RejectTable("resource expired before submission");
+    u32 expired = 0;
+    for (const auto& view : tableResources_) {
+        if (dev.ValidateSource(view.source)) continue;
+        if (++expired <= 32) {
+            PRIMAL_LOG_STREAM(Error, "RHI.D3D12")
+                << "[P1Expired] pso=" << view.pipeline << " set=" << view.set
+                << " space=" << view.space << " offset=" << view.offset
+                << " kind=" << static_cast<u32>(view.source.kind)
+                << " handle=" << view.source.handle << " slot=" << view.source.slot << std::endl;
+        }
+    }
+    if (expired) return dev.RejectTable("resource expired before submission");
     return true;
 }
 
@@ -1199,10 +1209,16 @@ void D3D12CommandBufferImpl::BindDescriptorSets(PipelineBindPoint bindPoint,
             }
             tableOwner_ = set->OwnerSlot();
             tableEpoch_ = set->OwnerEpoch();
-            for (const auto& source : set->sources_.main)
-                if (source.kind != DescriptorSource::Kind::Empty) tableResources_.push_back(source);
-            for (const auto& source : set->sources_.samplers)
-                if (source.kind != DescriptorSource::Kind::Empty) tableResources_.push_back(source);
+            const auto pipeline = (compute ? boundComputePipeline_ : boundGraphicsPipeline_)->GetHandle();
+            const auto record = [&](const auto& entries) {
+                for (u32 index = 0; index < entries.size(); ++index) {
+                    const auto& source = entries[index];
+                    if (source.kind != DescriptorSource::Kind::Empty)
+                        tableResources_.push_back(RecordedView{source, pipeline, descriptorSets[i], setIndex, index});
+                }
+            };
+            record(set->sources_.main);
+            record(set->sources_.samplers);
         } else dev.EnsureSetRegionCurrent(set);
         // root 参数索引由绑定管线布局的映射表提供（契约 §3）。
         const D3D12RootSignatureLayout* rootLayout = &boundLayout->GetRootLayout();

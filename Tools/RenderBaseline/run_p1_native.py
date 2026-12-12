@@ -88,9 +88,26 @@ def d3d12_validation(log: str) -> dict:
     if ((denied, stored) != rows[1] or rows[2] != rows[1] or final != denied or
             (int(denied) and severity != "3") or int(checks) < 2):
         raise ValueError("unexpected or unaccounted InfoQueue loss")
-    return dict(initial_denied=int(denied), initial_severity="INFO" if severity == "3" else None,
-                warnings=int(warnings), errors=0, checks=int(checks), error_coverage=True,
-                all_messages_retained=int(denied) == 0)
+    result = dict(initial_denied=int(denied), initial_severity="INFO" if severity == "3" else None,
+                  warnings=int(warnings), errors=0, checks=int(checks), error_coverage=True,
+                  all_messages_retained=int(denied) == 0)
+    # Keep existing receipts replayable. A histogram, when present, must
+    # reconcile exactly and have an actual validation message for every ID.
+    if "[P1WarningCount]" in log:
+        by_id = {}
+        for line in log.splitlines():
+            if "[P1WarningCount]" not in line:
+                continue
+            hit = re.fullmatch(r"(?:\d+: )?(?:\[PRIMAL:INFO\]\[RHI\.D3D12\] )?"
+                               r"\[P1WarningCount\] id=(0|[1-9]\d*) count=([1-9]\d*)", line.strip())
+            if not hit or hit[1] in by_id:
+                raise ValueError("malformed or duplicate warning counter")
+            by_id[hit[1]] = int(hit[2])
+        examples = set(re.findall(r"\[D3D12:validation\][^\r\n]*? id=(\d+) severity=WARNING:", log))
+        if set(by_id) != examples or sum(by_id.values()) != result["warnings"]:
+            raise ValueError("warning counts do not match InfoQueue")
+        result["warning_ids"] = by_id
+    return result
 
 
 # Only these persistent Windows workflow build roots can accompany the
