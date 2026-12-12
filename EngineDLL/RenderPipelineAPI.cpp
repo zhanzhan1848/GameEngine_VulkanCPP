@@ -1704,7 +1704,7 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
         std::fprintf(stderr, "[PipelineRenderFrame] no pipeline\n");
         return 0;
     }
-    if (!p->RecoverPendingSubmission()) return 0;
+    if (!p->CanRecordFrame() || !p->RecoverPendingSubmission()) return 0;
     // Spec §4.1 step 3: GetCurrentScene is non-null after Initialize
     // (StandardRenderPipeline owns default_scene_). Null here is a real
     // engine bug, not a "first frame" condition — return 0 per the error matrix.
@@ -1802,11 +1802,13 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
                                    command, frameIndex % 3u, commandHandle,
                                    rhi::handles::INVALID_SYNC);
         if (!command->End() || p->GetFrameCount() != u64(frameIndex) + 1) {
+            p->DiscardResourceRecording(static_cast<u32>(slot));
             device->DestroyCommandBuffer(commandHandle);
             return abortFrame();
         }
         const auto fence = device->CreateSync();
         if (fence == rhi::handles::INVALID_SYNC) {
+            p->DiscardResourceRecording(static_cast<u32>(slot));
             device->DestroyCommandBuffer(commandHandle);
             return abortFrame();
         }
@@ -1896,7 +1898,7 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     auto* entry = engine_dll::GetRenderTarget(target_handle);
     if (!entry || !entry->texture) return 0;
     auto* p = GetStdPipeline();
-    if (!p || !p->RecoverPendingSubmission()) return 0;
+    if (!p || !p->CanRecordFrame() || !p->RecoverPendingSubmission()) return 0;
     RenderScene* scene = p->GetCurrentScene();
     if (!scene) return 0;
     const auto& desc = entry->texture->GetDesc();

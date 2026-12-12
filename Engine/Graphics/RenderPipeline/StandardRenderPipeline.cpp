@@ -1082,6 +1082,7 @@ bool StandardRenderPipeline::TryShutdown() {
         gpuOptimizer_.reset();
     }
     renderGraph_.reset();
+    discarded_surface_recording_ = false;
     device_ = nullptr;
     return true;
 }
@@ -1844,10 +1845,27 @@ void StandardRenderPipeline::PublishResourceCompletion() {
 }
 
 void StandardRenderPipeline::PollResourceSubmissions(u32 slot) {
+    p1_debug_slot_ = -2;
     if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
     recorded_surface_cache_ = false;
     if (track_resource_submissions_ && resource_submissions_.Poll(device_->FrameSlotCompletions(), slot))
         PublishResourceCompletion();
+}
+
+void StandardRenderPipeline::DiscardResourceRecording(u32 slot) {
+    if (streaming_manager_) streaming_manager_->CancelDraw(slot);
+    if (recorded_surface_cache_ && surface_cache_pass_) {
+        surface_cache_pass_->CancelRecording();
+        if (device_ && device_->GetPlatform() == RHIPlatform::Vulkan) {
+            // Vulkan layout and staging state advance while encoding. Even
+            // an idle queue cannot make those discarded transitions real.
+            // Keep drain and shutdown available, but reject another graph.
+            discarded_surface_recording_ = true;
+            PRIMAL_LOG_STREAM(Error, "Render")
+                << "Discarded Vulkan Surface Cache recording requires pipeline recreation";
+        }
+    }
+    recorded_surface_cache_ = false;
 }
 
 bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence, bool submitted) {
@@ -1859,9 +1877,7 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         uncertain_slot_ = slot;
         if (!DrainResourceSubmissions()) return false;
     } else if (!submitted) {
-        if (streaming_manager_) streaming_manager_->CancelDraw(slot);
-        if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
-        recorded_surface_cache_ = false;
+        DiscardResourceRecording(slot);
         return false;
     }
     if (!submitted) return false;
@@ -4800,6 +4816,7 @@ bool StandardRenderPipeline::ResolvePassDebugViewSource(
             break;
         }
         case PassDebugView::SCIndirect: {
+            p1_debug_slot_ = -1;
             if (!surface_cache_pass_ || !surface_cache_pass_->IsInitialized()) return false;
             // 槽位时钟必须与写入侧一致（DDGISlotMap frame%3）——cbIdx 是
             // swapchain 槽时钟，与 GI 三缓冲时钟无同步不变量（Phase 1d
@@ -4809,21 +4826,28 @@ bool StandardRenderPipeline::ResolvePassDebugViewSource(
             if (tex == handles::INVALID_RESOURCE) return false;
             recorded_surface_cache_ = true;
             out_source = graph.ImportResource("PassDebug_SCIndirect", tex);
+            if (out_source.IsValid()) p1_debug_slot_ = int(lumen::DDGISlotsForFrame(static_cast<u32>(frameCount_)).writeIndex);
             break;
         }
         case PassDebugView::SCTileRadiance: {
+            p1_debug_slot_ = -1;
             if (!surface_cache_pass_ || !surface_cache_pass_->IsInitialized()) return false;
             const ResourceHandle tex =
                 surface_cache_pass_->GetTileRadianceTexture(static_cast<u32>(frameCount_));
             if (tex == handles::INVALID_RESOURCE) return false;
+            recorded_surface_cache_ = true;
             out_source = graph.ImportResource("PassDebug_SCTileRadiance", tex);
+            if (out_source.IsValid()) p1_debug_slot_ = int(lumen::DDGISlotsForFrame(static_cast<u32>(frameCount_)).writeIndex);
             break;
         }
         case PassDebugView::SCTileAux: {
+            p1_debug_slot_ = -1;
             if (!surface_cache_pass_ || !surface_cache_pass_->IsInitialized()) return false;
             const ResourceHandle tex = surface_cache_pass_->GetTileAuxTexture();
             if (tex == handles::INVALID_RESOURCE) return false;
+            recorded_surface_cache_ = true;
             out_source = graph.ImportResource("PassDebug_SCTileAux", tex);
+            if (out_source.IsValid()) p1_debug_slot_ = 3;
             break;
         }
         default:
@@ -7240,7 +7264,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     SyncHandle signalFence)
 {
     cpu_stall_audit::Scope cpuRender("render.with_command_buffer");
-    if (uncertain_submission_ && !DrainResourceSubmissions()) return;
+    if (!CanRecordFrame() || !RecoverPendingSubmission()) return;
     PollResourceSubmissions(bufferIndex);
     p0rg::Scope observeGraph(renderGraph_.get(), "rwcb", frameCount_, bufferIndex,
                              render_width_, render_height_, targetDesc.size.x, targetDesc.size.y,
@@ -9977,7 +10001,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
                                      ResourceHandle target, const TextureDesc& targetDesc,
                                      SyncHandle signalFence) {
-    if (!RecoverPendingSubmission()) return;
+    if (!CanRecordFrame() || !RecoverPendingSubmission()) return;
     if(environment_visibility_module_)environment_visibility_module_->ResetPairReceipt();
     if (gi_gather_module_) { gi_gather_module_->ResetCrossRayPairReceipt(); gi_gather_module_->ResetInstancePayloadReceipt(); gi_gather_module_->ResetEqualBoxReceipt(); gi_gather_module_->ResetGeometryCompactTraversalUsed(); gi_gather_module_->ResetGeometryUpperBVHUsed(); gi_gather_module_->ResetGeometryQueryKernelUsed(); gi_gather_module_->ResetGeometryBoundsFirstUsed(); }
     if (product_world_gi_) SyncEntitiesToRenderScene(scene);

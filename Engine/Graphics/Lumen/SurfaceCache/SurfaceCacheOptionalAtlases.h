@@ -38,6 +38,7 @@ public:
     rhi::ResourceHandle Indirect(u32 slot) const { return active_.textures[3 + slot]; }
     u32 LiveCount() const { return ledger_ && Present() ? 6u : 0u; }
     bool NeedsClear() const { return active_.clearPending; }
+    bool HasRecordedClear() const { return active_.clearRecorded; }
     void ClearRecorded() { active_.clearRecorded = true; }
     void CancelRecording() { active_.clearRecorded = false; }
     void OnRecordingSubmitted() {
@@ -241,16 +242,28 @@ public:
         return rects;
     }
 
-    bool NeedsClear(u32 epoch) const { return !submitted_ || submittedEpoch_ != epoch; }
-    void Recorded(u32 epoch) { recordedEpoch_ = epoch; recorded_ = true; }
-    void OnRecordingSubmitted() {
-        if (!recorded_) return; // the graph may have culled this pass
-        submittedEpoch_ = recordedEpoch_;
-        submitted_ = true;
-        recorded_ = false;
+    // Near-field DDGI may still sample the main atlas after LightEval
+    // stops. Clear the ring once on that edge, including same-epoch exits.
+    bool NeedsClear(u32 epoch, bool neutral = false) const {
+        return !submitted_ || submittedEpoch_ != epoch || (neutral && hasLighting_);
     }
-    void CancelRecording() { recorded_ = false; }
-    void Invalidate() { recorded_ = submitted_ = false; }
+    bool HasRecordedClear() const { return recorded_; }
+    void Recorded(u32 epoch) { recordedEpoch_ = epoch; recorded_ = true; }
+    void RecordLighting() { recordedLighting_ = true; }
+    void OnRecordingSubmitted() {
+        if (recorded_) {
+            submittedEpoch_ = recordedEpoch_;
+            submitted_ = true;
+            hasLighting_ = false;
+        }
+        if (recordedLighting_) hasLighting_ = true;
+        CancelRecording();
+    }
+    void CancelRecording() { recorded_ = recordedLighting_ = false; }
+    void Invalidate() {
+        CancelRecording();
+        submitted_ = hasLighting_ = false;
+    }
 
     template<class Device>
     void Shutdown(Device& device) {
@@ -264,7 +277,7 @@ public:
 private:
     rhi::ResourceHandle rects_[2]{rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE};
     u32 recordedEpoch_{}, submittedEpoch_{};
-    bool recorded_{}, submitted_{};
+    bool recorded_{}, submitted_{}, recordedLighting_{}, hasLighting_{};
 };
 
 } // namespace primal::graphics::lumen

@@ -9,6 +9,7 @@
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
 #include "SurfaceCacheTypes.h"
 #include "SurfaceCacheOptionalAtlases.h"
+#include "SurfaceCacheHistory.h"
 #include "CardGenerator.h"
 #include "SurfaceStaticPages.h"
 #include "BoundaryStaticSamples.h"
@@ -118,15 +119,16 @@ public:
     void OnRecordingSubmitted() {
         page_clear_.OnRecordingSubmitted();
         optional_atlases_.OnRecordingSubmitted();
+        history_.Submitted();
+        pending_seeds_.Submitted();
     }
-    void CancelRecording() {
-        page_clear_.CancelRecording();
-        optional_atlases_.CancelRecording();
-        cache_view_ready_ = false;
-    }
+    void CancelRecording();
     void RecordLedgerLastUseSubmit(u64 frame, u32 frameSlot, u64 submitTicket) {
-        if (optional_atlases_.Submitted(frame, frameSlot, submitTicket))
+        if (optional_atlases_.Submitted(frame, frameSlot, submitTicket)) {
             page_clear_.OnRecordingSubmitted();
+            history_.Submitted();
+            pending_seeds_.Submitted();
+        }
     }
     void OnFrameSlotCompleted(u64 completedTicket, u64 frame);
     u32 GetAtlasLedgerLiveCount() const { return optional_atlases_.LiveCount(); }
@@ -177,16 +179,30 @@ public:
     // [F3 扩展 2026-09-20] 剩余存储的调试视图 accessor（"SC 所有纹理可视化"）。
     rhi::ResourceHandle GetShadowVisibilityBuffer() const { return shadow_visibility_buffer_; }
     rhi::ResourceHandle GetIndirectOutTexture(u32 slot) const {
-        return cache_view_ready_ ? indirect_out_tex_[slot % 3] : rhi::handles::INVALID_RESOURCE;
+        // A submitted generation clear covers indirect_out, never the
+        // separately allocated tile textures.
+        return cache_view_ready_ && history_.CanInspectIndirect(slot % 3) ?
+            indirect_out_tex_[slot % 3] : rhi::handles::INVALID_RESOURCE;
     }
-    rhi::ResourceHandle GetTileRadianceTexture(u32 slot) const { return indirect_tile_tex_[slot % 3]; }
-    rhi::ResourceHandle GetTileAuxTexture() const { return indirect_tile_aux_; }
+    rhi::ResourceHandle GetTileRadianceTexture(u32 slot) const {
+        return cache_view_ready_ && history_.Tiles(slot % 3) ?
+            indirect_tile_tex_[slot % 3] : rhi::handles::INVALID_RESOURCE;
+    }
+    rhi::ResourceHandle GetTileAuxTexture() const {
+        return cache_view_ready_ && history_.TileAux() ? indirect_tile_aux_ : rhi::handles::INVALID_RESOURCE;
+    }
+    bool HasRecordedAtlasClear() const {
+        return page_clear_.HasRecordedClear() || optional_atlases_.HasRecordedClear();
+    }
+    bool HasGenerationClearSet() const { return optional_atlases_.ClearSet() != rhi::handles::INVALID_DESCRIPTOR_SET; }
+    bool UsesWorldLights() const { return world_lights_; }
     // Diagnostic readback only; 32 ProbeRayHit records per tile, 32 B each.
     rhi::ResourceHandle GetIndirectRayHitsBuffer() const { return ray_hits_buffer_; }
     // Host diagnostics, cumulative per pass instance. These are recorded,
     // non-empty dispatches. Submission and completion are verified by the host.
     struct IndirectDispatchCounts {
         u64 trace{}, resolve{}, reconstruct{}, coldResolve{}, warmResolve{};
+        u64 lightHistoryReads{}, lightHistorySuppressed{};
     };
     const IndirectDispatchCounts& GetIndirectDispatchCounts() const { return indirect_dispatch_counts_; }
     rhi::ResourceHandle GetLightInfoBuffer() const { return GetLightInfoBuffer(last_light_info_slot_); }
@@ -212,11 +228,14 @@ public:
     // legacy full-update path; takes effect at the next AddPass.
     void SetPageBudget(u32 pages) { config_.surface_cache_capture_budget = pages; }
     // GI 能量所有权修复 Phase 5a: 灯光修改事件 → 下帧 tile validity 清零。
-    void RequestTileValidityReset() { tile_validity_reset_pending_ = true; boundary_radiance_cache_.Clear(); }
+    void RequestTileValidityReset() {
+        tile_validity_reset_pending_ = true;
+        history_.InvalidateIndirect();
+        boundary_radiance_cache_.Clear();
+    }
     void RequestWorldLightRefresh() {
         RequestTileValidityReset();
-        lighting_atlas_seed_mask_ = 0;
-        world_indirect_seed_mask_ = 0;
+        history_.Reset();
     }
     rhi::ResourceHandle GetCardDataBuffer() const {
         return card_generator_.GetCardDataBuffer();
@@ -622,7 +641,7 @@ private:
         rhi::handles::INVALID_DESCRIPTOR_SET};
     SurfaceCachePageClear page_clear_;
     void ClearReassignedPages(rhi::RHICommandBuffer* cmd, u32 frame, u32 slot,
-                              rhi::ResourceHandle rects);
+                              rhi::ResourceHandle rects, bool neutral);
     rhi::ResourceHandle indirect_out_tex_[3]{
         rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE,
         rhi::handles::INVALID_RESOURCE };
@@ -649,8 +668,8 @@ private:
     u32 atlas_size_ = 0;
     u32 page_size_ = 0;
     u32 light_eval_rr_cursor_ = 0;   // T1.4: round-robin card cursor for page-budget LightEval
-    u32 world_indirect_seed_mask_ = 0;
-    u32 lighting_atlas_seed_mask_ = 0; // one bit per triple-buffered lighting slot
+    SurfaceCacheHistory history_;
+    SurfaceCacheBufferSeeds pending_seeds_;
     GITemporalStrategy temporal_strategy_ = GITemporalStrategy::EMA;   // X2/A3 枚举存储（暂不改变行为）
 
     // [WRC 计划 Stream D1]（PRIMAL_SC_PRIORITY=1）：卡片重要性打分的新鲜度
@@ -734,6 +753,7 @@ private:
     IndirectDispatchCounts indirect_dispatch_counts_{};
     void ClearNewOptionalAtlases(rhi::RHICommandBuffer* cmd, u64 frame);
     bool can_defer_atlases_{};
+    bool can_reconstruct_tiles_{};
     bool cache_view_ready_{};
     bool on_demand_atlases_requested_{ false };
     u64 last_frame_{};

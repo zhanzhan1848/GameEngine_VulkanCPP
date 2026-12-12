@@ -128,6 +128,10 @@ public:
         meshlet_page_draw_ = meshletPageDraw;
     }
     void SetP1CandidateConfig(const rhi::P1LifecycleConfig& requested);
+    // Only for a list known never to have reached the queue. A failed
+    // fence signal or a timed-out wait must use the completion path.
+    void DiscardResourceRecording(u32 slot);
+    bool CanRecordFrame() const { return !discarded_surface_recording_; }
     bool CommitResourceSubmission(u32 slot, rhi::SyncHandle fence, bool submitted);
     bool DrainResourceSubmissions();
     // Synchronous hosts keep ownership on success. On failure this function
@@ -436,6 +440,8 @@ public:
     // 正常 FinalBlit。切换是 per-frame 值，无管线重建。
     void SetPassDebugView(u32 view);
     u32 GetPassDebugView() const { return debug_view_; }
+    // -2 no SC diagnostic, -1 FinalBlit fallback, 0..2 atlas slot, 3 shared auxiliary image.
+    int GetP1DebugSlot() const { return p1_debug_slot_; }
     // WRC 探针球 overlay（对齐 SetProbeSphereDebug 的 DDGI 先例）。
     // [P0 2026-09-21] env PRIMAL_WRC_PROBE_SPHERES=1 = 测试/离线入口（此前
     // 仅编辑器 C ABI 可达）；显式 setter 仍可覆盖。
@@ -768,7 +774,9 @@ private:
     bool track_resource_submissions_{false};
     bool meshlet_page_draw_{false};
     bool recorded_surface_cache_{false};
+    int p1_debug_slot_{-2};
     bool uncertain_submission_{false};
+    bool discarded_surface_recording_{false};
     u32 uncertain_slot_{};
     rhi::CommandBufferHandle retained_command_{rhi::handles::INVALID_COMMAND_BUFFER};
     rhi::P1LifecycleConfig p1_candidate_requested_{};

@@ -593,10 +593,13 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     // measured cross-run image difference did not establish a single cause.
     atlas_size_ = config.surface_cache_atlas_size;
     page_size_ = config.surface_cache_page_size;
+    if (atlas_size_ % std::min(SCRadiosityTileSize(), atlas_size_) != 0) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] incomplete radiosity tile at atlas edge";
+        return false;
+    }
     light_eval_rr_cursor_ = 0;
     indirect_dispatch_counts_ = {};
-    lighting_atlas_seed_mask_ = 0;
-    world_indirect_seed_mask_ = 0;
+    history_.Reset();
     instance_emissive_cpu_.fill(math::v4{});
     atlas_seeded_ = false;
     surface_seed_epoch_ = static_composite_epoch_ = 0xFFFFFFFFu;
@@ -859,6 +862,12 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
 
     // Create descriptor set layouts
     CreateDescriptorSetLayouts();
+    if (light_eval_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT ||
+        indirect_trace_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT ||
+        indirect_resolve_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] missing lighting or solver descriptor layout";
+        return false;
+    }
 
     // Create pipelines and triple-buffered descriptor sets
     CreatePipelines();
@@ -888,13 +897,21 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
         page_clear_set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT &&
         u64(atlas_size_) * atlas_size_ <= u64(65535) * 256;
     if (light_eval_pipeline_ == handles::INVALID_PIPELINE ||
-        light_eval_layout_ == handles::INVALID_PIPELINE_LAYOUT) return false;
+        indirect_trace_pipeline_ == handles::INVALID_PIPELINE ||
+        indirect_resolve_pipeline_ == handles::INVALID_PIPELINE) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] missing lighting or solver pipeline";
+        return false;
+    }
+    // Resolve supports direct expansion. Select one producer for the whole
+    // ring even if just one reconstruction descriptor allocation failed.
+    can_reconstruct_tiles_ = atlas_size_ % 8u == 0u &&
+        indirect_reconstruct_pipeline_ != handles::INVALID_PIPELINE &&
+        indirect_reconstruct_layout_ != handles::INVALID_PIPELINE_LAYOUT;
     for (u32 i = 0; i < 3; ++i) {
         if (light_eval_set_[i] == handles::INVALID_DESCRIPTOR_SET ||
-            (indirect_resolve_pipeline_ != handles::INVALID_PIPELINE &&
-             indirect_resolve_set_[i] == handles::INVALID_DESCRIPTOR_SET) ||
-            (indirect_reconstruct_pipeline_ != handles::INVALID_PIPELINE &&
-             indirect_reconstruct_set_[i] == handles::INVALID_DESCRIPTOR_SET)) return false;
+            indirect_trace_set_[i] == handles::INVALID_DESCRIPTOR_SET ||
+            indirect_resolve_set_[i] == handles::INVALID_DESCRIPTOR_SET) return false;
+        can_reconstruct_tiles_ &= indirect_reconstruct_set_[i] != handles::INVALID_DESCRIPTOR_SET;
         can_defer_atlases_ &= page_clear_sets_[i] != handles::INVALID_DESCRIPTOR_SET;
     }
     if (!SyncOnDemandConsumers({}, 0, 0, 0)) return false;
@@ -929,7 +946,7 @@ bool SurfaceCachePass::SyncOnDemandConsumers(const rhi::P1SurfaceCacheConsumers&
         lighting_nodirect_atlas_[i] = optional_atlases_.NoDirect(i);
         indirect_out_tex_[i] = optional_atlases_.Indirect(i);
     }
-    lighting_atlas_seed_mask_ = world_indirect_seed_mask_ = 0;
+    history_.Reset();
     if (optional_atlases_.NeedsClear()) {
         DescriptorData bindings[7]{};
         for (u32 i = 0; i < 3; ++i) {
@@ -969,7 +986,6 @@ static void CaptureP1Atlas(RHIDeviceBase* device, RHICommandBuffer* cmd, const s
 
 void SurfaceCachePass::ClearNewOptionalAtlases(RHICommandBuffer* cmd, u64 frame) {
     if (!optional_atlases_.NeedsClear()) return;
-    lighting_atlas_seed_mask_ = world_indirect_seed_mask_ = 0;
     ResourceBarrier barriers[6]{};
     for (u32 i = 0; i < 6; ++i) {
         auto& barrier = barriers[i];
@@ -997,14 +1013,15 @@ void SurfaceCachePass::ClearNewOptionalAtlases(RHICommandBuffer* cmd, u64 frame)
                            ResourceState::UnorderedAccess);
     }
     optional_atlases_.ClearRecorded();
+    history_.RecordClear();
 }
 
 // These descriptors remain per frame slot. Their rectangle payloads are
 // immutable and were uploaded before any consumer could import this view.
 void SurfaceCachePass::ClearReassignedPages(RHICommandBuffer* cmd, u32 frame, u32 slot,
-                                            ResourceHandle rects) {
+                                            ResourceHandle rects, bool neutral) {
     const u32 epoch = card_generator_.GetAllocationEpoch();
-    if (rects == handles::INVALID_RESOURCE || !page_clear_.NeedsClear(epoch)) return;
+    if (rects == handles::INVALID_RESOURCE || !page_clear_.NeedsClear(epoch, neutral)) return;
     const bool hasOptional = HasOptionalAtlases();
     DescriptorData pcParams[7]{};
     ResourceBarrier clearBarriers[6]{};
@@ -1074,7 +1091,25 @@ void SurfaceCachePass::ReleasePassBindings() {
     card_fill_sampler_ = handles::INVALID_SAMPLER;
 }
 
+void SurfaceCachePass::CancelRecording() {
+    page_clear_.CancelRecording();
+    optional_atlases_.CancelRecording();
+    if (history_.Recording()) {
+        // A discarded capture must not suppress the next material reset.
+        atlas_seeded_ = false;
+        card_view_seeded_ = false;
+        card_view_cursor_ = 0;
+        static_composite_epoch_ = 0xFFFFFFFFu;
+        material_card_captured_.clear();
+    }
+    if (device_) pending_seeds_.Discard(*device_, ray_hits_buffer_, ray_triangle_buffer_, indirect_tile_valid_buffer_);
+    history_.Cancel();
+    cache_view_ready_ = false;
+}
+
 void SurfaceCachePass::Shutdown() {
+    history_.Reset();
+    pending_seeds_ = {};
     if (!device_) return;
     if (!optional_atlases_.Shutdown(*device_, last_frame_)) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] shutdown awaiting graphics completion";
@@ -2434,6 +2469,12 @@ void SurfaceCachePass::CreatePipelines() {
         plDesc.setLayouts = &indirect_resolve_set_layout_;
         indirect_resolve_layout_ = device_->CreatePipelineLayout(plDesc);
     }
+    if (light_eval_layout_ == handles::INVALID_PIPELINE_LAYOUT ||
+        indirect_trace_layout_ == handles::INVALID_PIPELINE_LAYOUT ||
+        indirect_resolve_layout_ == handles::INVALID_PIPELINE_LAYOUT) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] missing lighting or solver pipeline layout";
+        return;
+    }
 
     // --- Create compute pipelines ---
     // Dilate: (8,8,1)
@@ -2523,10 +2564,10 @@ void SurfaceCachePass::CreatePipelines() {
         }
     }
     // IndirectReconstruct (A): (8,8,1) over the full atlas — tile-center
-    // continuous reconstruction. Built on both backends (Metal kernel twin).
-    {
+    // continuous reconstruction. Metal resolve writes indirect_out directly.
+    if (isVk && indirect_reconstruct_set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
         auto reconstructShader = CompileComputeShader("SurfaceCacheIndirectReconstruct",
-            isVk ? "surface_cache_indirect_reconstruct" : "surfaceCacheIndirectReconstruct");
+            "surface_cache_indirect_reconstruct");
         if (reconstructShader != handles::INVALID_SHADER) {
             {
                 PipelineLayoutDesc plDesc;
@@ -2534,11 +2575,13 @@ void SurfaceCachePass::CreatePipelines() {
                 plDesc.setLayouts = &indirect_reconstruct_set_layout_;
                 indirect_reconstruct_layout_ = device_->CreatePipelineLayout(plDesc);
             }
-            ComputePipelineDesc pipeDesc{};
-            pipeDesc.computeShader = reconstructShader;
-            pipeDesc.layout = indirect_reconstruct_layout_;
-            pipeDesc.threadGroupSize = {8, 8, 1};
-            indirect_reconstruct_pipeline_ = device_->CreateComputePipeline(pipeDesc);
+            if (indirect_reconstruct_layout_ != handles::INVALID_PIPELINE_LAYOUT) {
+                ComputePipelineDesc pipeDesc{};
+                pipeDesc.computeShader = reconstructShader;
+                pipeDesc.layout = indirect_reconstruct_layout_;
+                pipeDesc.threadGroupSize = {8, 8, 1};
+                indirect_reconstruct_pipeline_ = device_->CreateComputePipeline(pipeDesc);
+            }
         }
     }
     // Capture gather (Vulkan-only): (8,8,1) over render resolution
@@ -2725,7 +2768,7 @@ void SurfaceCachePass::CreatePipelines() {
             DescriptorSetDesc dsDesc{indirect_resolve_set_layout_};
             indirect_resolve_set_[i] = device_->CreateDescriptorSet(dsDesc);
         }
-        {
+        if (indirect_reconstruct_pipeline_ != handles::INVALID_PIPELINE) {
             DescriptorSetDesc dsDesc{indirect_reconstruct_set_layout_};
             indirect_reconstruct_set_[i] = device_->CreateDescriptorSet(dsDesc);
         }
@@ -3216,7 +3259,9 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
 
     // Both LightEval variants require the complete history group. The host
     // includes probes, reflection, WRC and diagnostic reads in this predicate.
-    const bool needsLighting = frame_data.lighting_needed || !world_lights_;
+    // Without a complete main-atlas clear path, retain the normal
+    // producer as well as its descriptors and backing textures.
+    const bool needsLighting = frame_data.lighting_needed || !can_defer_atlases_;
     if (!SyncOnDemandConsumers({needsLighting, needsLighting}, current_frame_index, outIdx, 0)) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] optional atlas allocation failed";
         return output;
@@ -3236,6 +3281,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             return output;
         }
     }
+    history_.Begin(current_frame_index, outIdx, card_generator_.GetAllocationEpoch());
     cache_view_ready_ = true;
 
     // Import persistent lighting atlas into render graph
@@ -3290,14 +3336,31 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
         // ====================================================================
         // Execute lambda: merged per-card texel lighting dispatch
         // ====================================================================
-        [this, frame_data, current_frame_index, outIdx, clearRects](
+        [this, frame_data, current_frame_index, outIdx, clearRects, needsLighting](
             const SurfaceCacheRGData& data, RenderGraphContext& context) {
             auto cmd = context.cmdBuffer;
             if (!cmd) return;
+            // Published views also have sampled consumers outside the graph.
+            // Close the UAV phase on every exit, including empty workloads
+            // and failed constant-buffer uploads.
+            const auto finishOutputs = [this, cmd, outIdx] {
+                ResourceBarrier srBarriers[5]{};
+                srBarriers[0].resource = lighting_atlas_[outIdx];
+                srBarriers[1].resource = albedo_atlas_;
+                srBarriers[2].resource = normal_atlas_;
+                srBarriers[3].resource = depth_atlas_;
+                srBarriers[4].resource = emissive_atlas_;
+                for (auto& b : srBarriers) {
+                    b.beforeState = ResourceState::UnorderedAccess;
+                    b.afterState  = ResourceState::ShaderResource;
+                    b.subresource = 0xFFFFFFFF;
+                }
+                cmd->InsertBarrier(srBarriers, 5);
+            };
             ClearNewOptionalAtlases(cmd, current_frame_index);
             // Run before empty-card and late upload exits. Consumers already
             // have this graph's atlas handles by the time recording starts.
-            ClearReassignedPages(cmd, current_frame_index, outIdx, clearRects);
+            ClearReassignedPages(cmd, current_frame_index, outIdx, clearRects, !needsLighting);
 
             const u32 frameIdx = DDGISlotsForFrame(current_frame_index).writeIndex;
             if (((device_->GetPlatform() == RHIPlatform::Vulkan ||
@@ -3306,7 +3369,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
 
             // Guard: pipeline must be valid
             if (light_eval_pipeline_ == handles::INVALID_PIPELINE ||
-                (world_lights_ && frame_data.world_lights.table == handles::INVALID_RESOURCE)) return;
+                (world_lights_ && frame_data.world_lights.table == handles::INVALID_RESOURCE)) return finishOutputs();
 
             // ================================================================
             // 1. Build CardDispatchInfo from active cards (prefix-sum)
@@ -3338,7 +3401,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             }
 
             // Skip dispatch when no card data
-            if (total_texels == 0) return;
+            if (total_texels == 0) return finishOutputs();
 
             // ================================================================
             // 1.5 (T1.4) Page-budget round-robin selection.
@@ -3390,9 +3453,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 // evaluation before page budgeting starts; otherwise each
                 // atlas contains only its first tiny card batch and consumers
                 // interpret all other, never-written regions as black GI.
-                const u32 atlas_seed_bit = 1u << outIdx;
-                const bool lighting_atlas_seeded =
-                    (lighting_atlas_seed_mask_ & atlas_seed_bit) != 0u;
+                const bool lighting_atlas_seeded = history_.Lighting(outIdx);
                 if (lighting_atlas_seeded && texel_budget > 0 &&
                     total_texels > texel_budget && card_count > 1) {
                     // Keep the full count for cursor advancement. card_count is
@@ -3484,7 +3545,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             // Upload dispatch info to GPU
             {
                 auto* mapped = static_cast<CardDispatchInfo*>(device_->MapBuffer(GetCardDispatchBuffer(frameIdx)));
-                if (!mapped) return;
+                if (!mapped) return finishOutputs();
                 memcpy(mapped, dispatch_info.data(), card_count * sizeof(CardDispatchInfo));
                 device_->UnmapBuffer(GetCardDispatchBuffer(frameIdx));
             }
@@ -3503,7 +3564,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 };
                 static_assert(sizeof(LightInfoGPU) == 48, "LightInfo must be 48 bytes");
                 auto* lights = static_cast<LightInfoGPU*>(device_->MapBuffer(GetLightInfoBuffer(frameIdx)));
-                if (!lights) return;
+                if (!lights) return finishOutputs();
                 if (lights) {
                     // A4: upload the real per-slot light list when the caller
                     // provided one (type/position/radius per slot) — keeps the
@@ -3541,6 +3602,12 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             // ================================================================
             // 3. Upload FlattenedLightingParams constant buffer
             // ================================================================
+            const bool radiosityActive = scIndirectEnabled(device_) && frame_data.gi_frame >= scWarmupFrames();
+            const bool readIndirect = radiosityActive && history_.Indirect(outIdx);
+            // LightEval and trace use the N-2 lighting atlas. The resolve
+            // separately reads N-1, and LightEval reads indirect at N-3.
+            const u32 lightingFeedback = DDGISlotsForFrame(current_frame_index + 1u).currentIndex;
+            const bool feedbackCurrent = history_.Lighting(lightingFeedback);
             {
                 auto* mapped = static_cast<FlattenedLightingParams*>(device_->MapBuffer(params_cb_[frameIdx]));
                 if (mapped) {
@@ -3554,7 +3621,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     params.sc_params.importance_weight = config_.surface_cache_importance_weight;
                     params.sc_params.max_lights_per_tile = 32;
                     params.sc_params.indirect_rays_per_probe = 64;
-                    params.sc_params.indirect_temporal_weight = 0.9f;
+                    params.sc_params.indirect_temporal_weight = feedbackCurrent ? 0.9f : 0.0f;
                     params.sc_params.indirect_near_distance = 0.1f;
                     params.sc_params.lookup_count = card_generator_.GetLookupCount();
                     params.total_texels = total_texels;
@@ -3593,23 +3660,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                          !kProbeFeedBootstrap &&
                          frame_data.gi_frame >= scWarmupFrames())
                             ? frame_data.ddgi_valid : 0u;
-                    // T3.3: gate the LightEval tile-radiosity read on whether
-                    // the indirect trace/resolve actually ran this session —
-                    // indirect_out holds uninitialized data otherwise.
-                    // Gate.x must follow the DISPATCH condition exactly —
-                    // during the warm-up window the solver does not run, and
-                    // reading the never-written indirect_out here fed
-                    // uninitialized heap memory into the atlas (the "warm
-                    // entry light that fades" report).
-                    // WRC 计划 Stream B2: bootstrap 模式下 solver 从第 0 帧运行
-                    //（dispatch 条件同步放开）；消费端从第 1 帧读——LightEval
-                    // 在同一 AddPass 里先于 trace/resolve 执行，第 0 帧读到的
-                    // 是未初始化堆内存（同一历史 bug 的边界）。
-                    // 暖启动窗口内 tile 求解器冻结（确定性相位 1——atlas 纯
-                    // 直射收敛，无任何回路运行）；窗口后统一启动。
-                    params.radiosity_gate[0] =
-                        scIndirectEnabled(device_) && frame_data.gi_frame >= scWarmupFrames() &&
-                        (!world_lights_ || (world_indirect_seed_mask_ & (1u << outIdx))) ? 1u : 0u;
+                    // This pass runs before the current slot is written.
+                    params.radiosity_gate[0] = readIndirect ? 1u : 0u;
                     // C3.5 slice 2: tile-radiosity tile size for the LightEval
                     // consumption read (0 = shader-side legacy 16).
                     params.radiosity_gate[2] = [] {
@@ -3666,6 +3718,9 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         card_generator_.IsPageTableEnabled() ? 1u : 0u;
                     *mapped = params;
                     device_->UnmapBuffer(params_cb_[frameIdx]);
+                } else {
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] lighting parameters unavailable";
+                    return finishOutputs();
                 }
             }
 
@@ -4241,7 +4296,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         sd.addressU = TextureAddressMode::Clamp;
                         sd.addressV = TextureAddressMode::Clamp;
                         card_fill_sampler_ = device_->CreateSampler(sd);
-                        if (card_fill_sampler_ == handles::INVALID_SAMPLER) return;
+                        if (card_fill_sampler_ == handles::INVALID_SAMPLER) return finishOutputs();
                     }
 
                     DescriptorData fillParams[] = {
@@ -4273,7 +4328,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             source_writer_audit_enabled_ = false;
                             PRIMAL_LOG_STREAM(Error, "Render")
                                 << "[SC_CAPTURE_SOURCE_AUDIT] writer frame CB map failed" << std::endl;
-                            return;
+                            return finishOutputs();
                         }
                         writerCB->frame = current_frame_index;
                         writerCB->pad0 = writerCB->pad1 = writerCB->pad2 = 0;
@@ -4436,7 +4491,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             // Skipped when GlobalSDF is unavailable — visibility stays 1.0.
             // ================================================================
             const bool boundaryProofNow=!world_lights_ && PrepareBoundaryLightingProof(current_frame_index,frameIdx);
-            if (!frame_data.lighting_needed && !boundaryProofNow) {
+            if (!needsLighting && !boundaryProofNow) {
                 const u32 feedbackIdx = DDGISlotsForFrame(current_frame_index).previousIndex;
                 ResourceBarrier lb[5]{};
                 lb[0].resource = lighting_atlas_[outIdx];
@@ -4454,21 +4509,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     b.subresource = 0xFFFFFFFF;
                 }
                 cmd->InsertBarrier(lb, barrierCount);
-                lighting_atlas_seed_mask_ |= 1u << outIdx;
 
-                ResourceBarrier srBarriers[5]{};
-                srBarriers[0].resource = lighting_atlas_[outIdx];
-                srBarriers[1].resource = albedo_atlas_;
-                srBarriers[2].resource = normal_atlas_;
-                srBarriers[3].resource = depth_atlas_;
-                srBarriers[4].resource = emissive_atlas_;
-                for (auto& b : srBarriers) {
-                    b.beforeState = ResourceState::UnorderedAccess;
-                    b.afterState  = ResourceState::ShaderResource;
-                    b.subresource = 0xFFFFFFFF;
-                }
-                cmd->InsertBarrier(srBarriers, 5);
-                return;
+                return finishOutputs();
             }
             {
                 auto& globalSDF = nanite::GlobalSDF::Get();
@@ -4659,7 +4701,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 // remains the multi-bounce feedback/query source. Phase 1d:
                 // (N+1)%3 与 DDGISlotMap 恒等（N-2 ≡ N+1 mod 3，+1 写法避免
                 // unsigned 下溢），槽位语义以 DDGISlotMap.h 为准。
-                const u32 feedbackIdx = DDGISlotsForFrame(current_frame_index + 1u).currentIndex;
+                const u32 feedbackIdx = lightingFeedback;
                 // temporalPrevIdx = the most recently completed frame (N-1).
                 // This is intentionally a separate history clock for the tile
                 // solver's indirect_out EMA and tile-grid EMA/carry. Reusing
@@ -4900,6 +4942,12 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     witness.render_slot = frameIdx;
                     witness.output_slot = outIdx;
                     witness.dispatch_cards = card_count;
+                    // A disabled shader branch cannot protect a separate
+                    // transfer command. Reject an incomplete writer witness.
+                    if (GetIndirectOutTexture(outIdx) == handles::INVALID_RESOURCE) {
+                        witness.failed = true;
+                        PRIMAL_LOG_STREAM(Error, "Render") << "[SC_LIGHT_WRITER_SNAPSHOT] no submitted indirect input";
+                    }
                     const ResourceHandle sources[] = {indirect_out_tex_[outIdx], albedo_atlas_, normal_atlas_,
                         depth_atlas_, emissive_atlas_, shadow_visibility_buffer_, params_cb_[frameIdx],
                         GetLightInfoBuffer(frameIdx), card_generator_.GetCardDataBuffer(), GetCardDispatchBuffer(frameIdx),
@@ -4948,6 +4996,14 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
 
                 u32 groups = (total_texels + 255) / 256;
                 cmd->Dispatch(groups, 1, 1);
+                if (groups) {
+                    history_.RecordLighting();
+                    page_clear_.RecordLighting();
+                    if (radiosityActive) {
+                        if (readIndirect) ++indirect_dispatch_counts_.lightHistoryReads;
+                        else ++indirect_dispatch_counts_.lightHistorySuppressed;
+                    }
+                }
                 if (lumencompare::enabled) {
                     if (world_lights_ && lumencompare::Selected("SurfaceCache.LightCandidates") &&
                         frame_data.world_lights.candidate_bytes>=80) {
@@ -5044,13 +5100,6 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     }
                     }else p.recorded=true;
                 }
-                // Mark this slot as holding one full evaluation (the budget
-                // block above only clips slots that already passed through
-                // here once). AtlasInit sets atlas_seeded_ on frame 0 for
-                // slot 0 only; slots 1/2 rotate in on frames 1/2 and must
-                // seed themselves the same way.
-                lighting_atlas_seed_mask_ |= 1u << outIdx;
-
                 // ================================================================
                 // T3.3 (D10): indirect trace + resolve dispatch wiring (the
                 // pipelines existed since M4.4 but were never dispatched).
@@ -5065,8 +5114,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                       << "[SC_P4] indirect block: on=" << scIndirectOn
                       << " gi_frame=" << frame_data.gi_frame
                       << " warmup=" << scWarmupFrames() << std::endl; } }
-                const bool feedbackCurrent = !world_lights_ || (lighting_atlas_seed_mask_ & (1u << feedbackIdx));
-                if (scIndirectOn && feedbackCurrent && frame_data.gi_frame >= scWarmupFrames())
+                if (radiosityActive && feedbackCurrent && groups)
                 // trace: per-tile cosine ray fan → SDF march → ray_hits.
                 // resolve: aggregate ray_hits and expand into full-atlas indirect_out.
                 // Consumers (LightEval tile probe) land in the next slice.
@@ -5091,8 +5139,9 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         const char* e = std::getenv("PRIMAL_SC_TILE_RECON");
                         return !e || std::atoi(e) != 0;
                     }();
-                    const bool reconActive = kTileRecon &&
-                        indirect_reconstruct_pipeline_ != handles::INVALID_PIPELINE;
+                    // The Metal resolve produces indirect_out directly. Only
+                    // Vulkan and D3D12 produce the tile and auxiliary images.
+                    const bool reconActive = kTileRecon && can_reconstruct_tiles_;
                     const u32 kRays = 32;
                     const u32 kTiles = atlas_size_ / kTile;
                     // G (plan §三.G): ray_hits capacity follows the runtime
@@ -5133,6 +5182,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         rayHitsDesc.memoryUsage = GPUMemoryUsage::Dynamic;
                         rayHitsDesc.name = "SurfaceCache.RayHits";
                         ray_hits_buffer_ = CreateSurfaceWriteBuffer(device_, rayHitsDesc, 0u, cmd);
+                        if (device_->GetPlatform() == RHIPlatform::D3D12) pending_seeds_.hits = ray_hits_buffer_;
                         ray_hits_capacity_ = kTotalHits;
                     }
 
@@ -5143,6 +5193,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         desc.structured.elementCount=u32(kTotalHits); desc.structured.elementStride=sizeof(u32);
                         desc.name = "SurfaceCache.RayTriangles";
                         ray_triangle_buffer_=CreateSurfaceWriteBuffer(device_,desc,~0u,cmd); ray_triangle_capacity_=kTotalHits;
+                        if (device_->GetPlatform() == RHIPlatform::D3D12) pending_seeds_.triangles = ray_triangle_buffer_;
                         if(ray_triangle_buffer_==handles::INVALID_RESOURCE) kTilesEff=0;
                     }
 
@@ -5162,6 +5213,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     tile_validity_reset_pending_ = false;
                     if (indirect_tile_valid_buffer_ == handles::INVALID_RESOURCE ||
                         indirect_tile_config_sig_ != tileSig || forceTileReset) {
+                        history_.InvalidateIndirect();
                         if (indirect_tile_valid_buffer_ != handles::INVALID_RESOURCE) {
                             device_->DestroyBuffer(indirect_tile_valid_buffer_);
                             indirect_tile_valid_buffer_ = handles::INVALID_RESOURCE;
@@ -5173,6 +5225,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         tvDesc.memoryUsage = GPUMemoryUsage::Dynamic;
                         tvDesc.name = "SurfaceCache.TileValidity";
                         indirect_tile_valid_buffer_ = CreateSurfaceWriteBuffer(device_, tvDesc, 0u, cmd);
+                        if (device_->GetPlatform() == RHIPlatform::D3D12) pending_seeds_.validity = indirect_tile_valid_buffer_;
                         indirect_tile_config_sig_ = tileSig;
                         if (indirect_tile_valid_buffer_ != handles::INVALID_RESOURCE) {
                             static u64 lastResetSig = 0;
@@ -5188,7 +5241,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
 
                     if (ray_hits_buffer_ == handles::INVALID_RESOURCE ||
                         indirect_tile_valid_buffer_ == handles::INVALID_RESOURCE ||
-                        (geometry_first_requested_ && ray_triangle_buffer_ == handles::INVALID_RESOURCE)) return;
+                        (geometry_first_requested_ && ray_triangle_buffer_ == handles::INVALID_RESOURCE)) return finishOutputs();
 
                     // Triple-buffered exact owner lookup. Rebuild on atlas allocation
                     // epoch, not merely card count: same-count relocation changes ownership.
@@ -5219,6 +5272,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         } else kTilesEff=0;
                     }
 
+                    if (!kTilesEff) return finishOutputs();
                     // C3.5 slice 4: offline propagated SDF for the tile march
                     // (thin-arch sky leaks in the coarse runtime GlobalSDF).
                     const bool useOfflineSdf = HasOfflineSDFSource();
@@ -5274,6 +5328,9 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         tp->sdf_cascade_count = math::u32v4{cc, geometryReady?1u:0u, 0,
                             isVk && geometryReady && nonzero && std::strcmp(nonzero,"1")==0?1u:0u};
                         device_->UnmapBuffer(indirect_trace_params_cb_[frameIdx]);
+                    } else {
+                        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] trace parameters unavailable";
+                        return finishOutputs();
                     }
 
                     // ---- trace descriptors + dispatch ----
@@ -5451,8 +5508,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         rp->rays_per_probe = kRays;
                         // Frame number alone cannot prove the N-1 tile grid
                         // belongs to a freshly reactivated generation.
-                        const bool coldHistory = optional_atlases_.ClearSet() != handles::INVALID_DESCRIPTOR_SET &&
-                            !(world_indirect_seed_mask_ & (1u << temporalPrevIdx));
+                        const bool coldHistory = reconActive ? !history_.Tiles(temporalPrevIdx)
+                                                             : !history_.Indirect(temporalPrevIdx);
                         resolveTemporalWeight = coldHistory ? 0.0f : 0.9f;
                         rp->temporal_weight = resolveTemporalWeight;
                         rp->frame_index = current_frame_index;
@@ -5553,6 +5610,9 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             if(card_generator_.HasOwnerCardDirectory())rp->ray_lookup|=4096u;
                         }
                         device_->UnmapBuffer(indirect_resolve_params_cb_[frameIdx]);
+                    } else {
+                        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] resolve parameters unavailable";
+                        return finishOutputs();
                     }
 
                     // ---- resolve descriptors + dispatch ----
@@ -5697,8 +5757,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             if (resolveTemporalWeight == 0.0f) ++indirect_dispatch_counts_.coldResolve;
                             if (resolveTemporalWeight > 0.0f) ++indirect_dispatch_counts_.warmResolve;
                         }
-                        if (world_lights_ && kTilesEff) world_indirect_seed_mask_ |= 1u << outIdx;
-                if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.IndirectResolve", "tile-radiance", indirect_tile_tex_[outIdx], false);
+                        if (reconActive && lumencompare::enabled)
+                            lumencompare::Output(device_, cmd, "SurfaceCache.IndirectResolve", "tile-radiance", indirect_tile_tex_[outIdx], false);
                         }
                         if(boundaryProofNow && BoundaryProof().radio_traced && isVk && geometry_first_requested_){
                             auto& p=BoundaryProof();std::vector<DescriptorData> descriptors(rp2,rp2+21);
@@ -5742,14 +5802,13 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             if(auto* params=static_cast<IndirectResolveParamsGPU*>(device_->MapBuffer(indirect_resolve_params_cb_[frameIdx]))){
                                 if(ready)params->ray_lookup|=1024u;else params->ray_lookup&=~1024u;
                                 device_->UnmapBuffer(indirect_resolve_params_cb_[frameIdx]);
-                            }else {p.failed=true;PRIMAL_LOG_STREAM(Error,"Render")<<"[SC_BOUNDARY_CONSUMER] params update failed"<<std::endl;}
+                            }else {p.failed=true;PRIMAL_LOG_STREAM(Error,"Render")<<"[SC_BOUNDARY_CONSUMER] params update failed"<<std::endl;return finishOutputs();}
                             UpdateDescriptorSet(device_,indirect_resolve_set_[frameIdx],consumer.data(),u32(consumer.size()));
                             cmd->MemoryBarrier(PipelineStage::ComputeShader|PipelineStage::Transfer|PipelineStage::Host,PipelineStage::ComputeShader,
                                 AccessFlag::ShaderWrite|AccessFlag::TransferRead|AccessFlag::HostWrite,AccessFlag::ShaderRead|AccessFlag::ShaderWrite);
                             cmd->BindComputePipeline(indirect_resolve_pipeline_);
                             cmd->BindDescriptorSets(PipelineBindPoint::Compute,indirect_resolve_layout_,0,1,&indirect_resolve_set_[frameIdx],0,nullptr);
                             if(ready)BoundaryTimestamp(cmd,10);DispatchScNativeLabel(device_,cmd,"SC.main.resolve.consumer",kTilesEff,kTilesEff,1);if(ready)BoundaryTimestamp(cmd,11);
-                            if (world_lights_ && kTilesEff) world_indirect_seed_mask_ |= 1u << outIdx;
                             p.consumer_recorded=ready;
                             if(ready)PRIMAL_LOG_STREAM(Info,"Render")<<"[SC_BOUNDARY_CONSUMER] main resolve frame="<<current_frame_index<<" slot="<<frameIdx
                                 <<" completion="<<p.completion_serial<<" readback="<<p.readback_requested<<" reused="<<p.reused
@@ -5807,7 +5866,10 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             cmd->BindDescriptorSets(PipelineBindPoint::Compute, indirect_reconstruct_layout_, 0, 1, rcSets, 0, nullptr);
                             optional_atlases_.BindIndirect(outIdx, current_frame_index);
                             cmd->Dispatch(atlas_size_ / 8u, atlas_size_ / 8u, 1);
-                            if (kTilesEff && atlas_size_ >= 8u) ++indirect_dispatch_counts_.reconstruct;
+                            if (atlas_size_ >= 8u && atlas_size_ % 8u == 0u) {
+                                ++indirect_dispatch_counts_.reconstruct;
+                                history_.RecordIndirect(true);
+                            }
                             if (P1RecoveryReadback(device_) && atlas_size_ >= 8u) {
                                 // Check the actual descriptor inputs. The N-1 atlas is bound
                                 // as an SRV even when the solver uses its separate tile EMA.
@@ -5817,7 +5879,32 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                                     PRIMAL_LOG_STREAM(Error, "Render") << "[P1.SCRecovery] indirect bindings disagree";
                                 } else {
                                     CaptureP1Atlas(device_, cmd, "output", rc[6].resource, ResourceState::UnorderedAccess);
-                                    CaptureP1Atlas(device_, cmd, "previous", rp2[9].resource, ResourceState::ShaderResource);
+                                    if (history_.CanInspectIndirect(temporalPrevIdx))
+                                        CaptureP1Atlas(device_, cmd, "previous", rp2[9].resource, ResourceState::ShaderResource);
+                                    if (P1RecoveryOnly(device_)) {
+                                        // The V5 solver carries binding 15, not the legacy atlas.
+                                        // Both tile views are SRVs here. A layout transition alone
+                                        // does not initialize history, and a failed params upload
+                                        // still increments resolve but neither cold nor warm.
+                                        const auto& counts = indirect_dispatch_counts_;
+                                        const bool seeded = history_.Tiles(temporalPrevIdx);
+                                        if (!world_lights_ || boundary_consumer_requested_ ||
+                                            atlas_size_ != 2048u || kTile != 8u || kStride != 4u ||
+                                            kTilesEff != 256u || current_frame_index + 1u != lumencompare::ordinal ||
+                                            counts.resolve != counts.reconstruct ||
+                                            counts.resolve != counts.coldResolve + counts.warmResolve ||
+                                            resolveTemporalWeight != (seeded ? 0.9f : 0.0f) ||
+                                            rp2[13].resource != rc[4].resource ||
+                                            rc[4].resource != indirect_tile_tex_[outIdx] ||
+                                            rp2[15].resource != indirect_tile_tex_[temporalPrevIdx] ||
+                                            rc[4].resource == rp2[15].resource) {
+                                            PRIMAL_LOG_STREAM(Error, "Render") << "[P1.SCRecovery] tile history unavailable";
+                                        } else {
+                                            CaptureP1Atlas(device_, cmd, "tile-output", rc[4].resource, ResourceState::ShaderResource);
+                                            if (seeded)
+                                                CaptureP1Atlas(device_, cmd, "tile-previous", rp2[15].resource, ResourceState::ShaderResource);
+                                        }
+                                    }
                                 }
                             }
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.IndirectReconstruct", "indirect-out", indirect_out_tex_[outIdx], false);
@@ -5835,6 +5922,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             auxRb2.subresource = 0xFFFFFFFF;
                             rhi::ResourceBarrier back[] = { tileRb2, auxRb2 };
                             cmd->InsertBarrier(back, 2);
+                        } else if (!reconActive) {
+                            history_.RecordIndirect(false);
                         }
                     }
                 }   // end SC_INDIRECT bring-up block
@@ -5917,39 +6006,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 }
             }
 
-            // ================================================================
-            // 4. Barrier: lighting_atlas_ UAV -> SRV
-            // ================================================================
-            {
-                ResourceBarrier barrier{};
-                barrier.resource = lighting_atlas_[outIdx];
-                barrier.beforeState = ResourceState::UnorderedAccess;
-                barrier.afterState = ResourceState::ShaderResource;
-                barrier.subresource = 0xFFFFFFFF;
-                cmd->InsertBarrier(&barrier, 1);
-            }
-
-            // ================================================================
-            // 4b. P0.1 (00344):material atlases UA -> SR for same-frame
-            //     sampled consumers (DDGI finalize samples depth_atlas;
-            //     SC↔probe 路径采样 albedo/normal)。SC 全程以 storage 写
-            //     (GENERAL),不转 SR 则采样描述符与实际布局冲突。下一帧
-            //     开头的 :1759 UA→UA 屏障按跟踪布局(SR→GENERAL)真实过渡,
-            //     读写闭环成立。
-            // ================================================================
-            {
-                ResourceBarrier atlasSrBarriers[4]{};
-                atlasSrBarriers[0].resource = albedo_atlas_;
-                atlasSrBarriers[1].resource = normal_atlas_;
-                atlasSrBarriers[2].resource = depth_atlas_;
-                atlasSrBarriers[3].resource = emissive_atlas_;
-                for (auto& b : atlasSrBarriers) {
-                    b.beforeState = ResourceState::UnorderedAccess;
-                    b.afterState  = ResourceState::ShaderResource;
-                    b.subresource = 0xFFFFFFFF;
-                }
-                cmd->InsertBarrier(atlasSrBarriers, 4);
-            }
+            finishOutputs();
         }
     );
 
