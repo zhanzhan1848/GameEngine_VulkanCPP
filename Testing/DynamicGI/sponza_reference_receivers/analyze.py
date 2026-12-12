@@ -103,6 +103,8 @@ def analyze(run,reference_summary=None):
     output={'spec':SPEC,'manifest':manifest,'binary_sha256':metadata['binary_sha256'],'model_sha256':metadata['model_sha256'],
             'camera_script':env.get('SPONZA_CAM_SCRIPT'),'product_samples':env.get('PRIMAL_VK_WORLD_BOUNCE_SAMPLES'),
             'texture_producer':'WorldBounceReconstruct/WorldBounceReconstructed','frames':[]}
+    if 'p1' in metadata:
+        output['p1']=metadata['p1']
     allrows=[]
     for ordinal in metadata['frames']:
         folder=run/('frame-'+str(ordinal));meta=json.loads((folder/'capture.json').read_text())
@@ -116,6 +118,10 @@ def analyze(run,reference_summary=None):
     output['all_by_roi']={name:summarize([r for r in allrows if r['roi']==name]) for name in SPEC['roi_centers']}
     if reference_summary:
         baseline=json.loads(reference_summary.read_text())
+        if 'p1' in output and 'p1' in baseline:
+            check(all(baseline['p1'][k]==output['p1'][k] for k in ('sha','inputs_sha256','scene')) and
+                  baseline['camera_script']==output['camera_script'] and
+                  [f['ordinal'] for f in baseline['frames']]==metadata['frames'],'different P1 inputs or trajectory')
         check(baseline['manifest']['frozen_measurement_functions_sha256']==manifest['frozen_measurement_functions_sha256'] and
               baseline['manifest']['dispatch_shader_sha256']==manifest['dispatch_shader_sha256'] and
               baseline['manifest']['spec_sha256']==manifest['spec_sha256'],'different oracle inputs')

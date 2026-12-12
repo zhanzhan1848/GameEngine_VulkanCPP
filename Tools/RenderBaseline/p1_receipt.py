@@ -22,7 +22,7 @@ from Tools.RenderBaseline.webgpu_receipt import EXPECTED_MODE12_SPP, MODE_STATUS
 from Tools.RenderBaseline.windows_gpu_receipt import build_windows_gpu_receipt
 
 _MODEL_TESTS = {"UnitP1OnDemandLifecycle", "UnitRHIResourceLedger",
-                "UnitLumenPassLifetime", "UnitSurfaceCacheOptionalAtlases", "TestNaniteStreamingManager"}
+                "UnitD3D12DescriptorSlotPolicy", "UnitLumenPassLifetime", "UnitSurfaceCacheOptionalAtlases", "TestNaniteStreamingManager"}
 _BROWSER_CASES = {(mode, tier) for mode in (11, 12) for tier in EXPECTED_MODE12_SPP}
 _NANITE_FIELDS = set("lazy empty_bytes step generation page offset bytes source_digest "
                      "readback_digest upload draw visible albedo_equal allocations".split())

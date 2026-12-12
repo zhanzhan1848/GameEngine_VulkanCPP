@@ -75,7 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     py_tests = run_cmd([sys.executable, "-m", "unittest", "Tools/RenderBaseline/test_render_baseline.py",
                         "Testing/DynamicGI/test_bench_bounce.py", "Tools/RenderBaseline/test_p1_stress.py",
                         "Tools/RenderBaseline/test_p1_player.py", "Tools/RenderBaseline/test_dawn_native_receipt.py",
-                        "Tools/RenderBaseline/test_webgpu_deployment.py", "-v"])
+                        "Tools/RenderBaseline/test_webgpu_deployment.py",
+                        "Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py", "-v"])
     node_tests = run_cmd(["node", "--test", "Testing/DynamicGI/test_verify_webgpu_browser.mjs"])
     coverage = model_coverage(lifecycle["runs"])
     passed = (

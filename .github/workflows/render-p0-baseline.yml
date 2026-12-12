@@ -86,7 +86,7 @@ jobs:
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Run P0/P1 Python schema/parser/aggregator & fault-injection tests
-        run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/test_bench_bounce.py -v
+        run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v
 
       - name: Run P0 WebGPU browser config unit tests
         run: node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
@@ -229,7 +229,7 @@ jobs:
                           status=MetricStatus.OK,
                       )
                   ],
-                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/test_bench_bounce.py -v",
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v",
               }
               Path("out/prepare/prepare-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
@@ -269,7 +269,7 @@ jobs:
                           status=MetricStatus.OK,
                       )
                   ],
-                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/test_bench_bounce.py -v",
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v",
               }
               Path("out/p1-prepare/p1-prepare-receipt.json").write_text(
                   json.dumps(p1_receipt, indent=2) + "\n", encoding="utf-8"
@@ -1457,6 +1457,7 @@ jobs:
           $build = $env:P1_BUILD_DIR
           $env:_CL_ = '/MP2'
           & cmake --build $build --config Release --parallel 2 --target `
+            UnitD3D12DescriptorSlotPolicy `
             UnitLumenPassLifetime `
             UnitSurfaceCacheOptionalAtlases `
             TestNaniteStreamingManager `
@@ -1480,7 +1481,7 @@ jobs:
 
           $junit = Join-Path (Get-Location).Path "$env:P1_RESULTS/lifecycle.xml"
           & ctest --output-junit $junit --test-dir $build -C Release `
-            -R "^(UnitP1OnDemandLifecycle|UnitRHIResourceLedger|UnitLumenPassLifetime|UnitSurfaceCacheOptionalAtlases|TestNaniteStreamingManager)$" `
+            -R "^(UnitP1OnDemandLifecycle|UnitRHIResourceLedger|UnitD3D12DescriptorSlotPolicy|UnitLumenPassLifetime|UnitSurfaceCacheOptionalAtlases|TestNaniteStreamingManager)$" `
             --no-tests=error --output-on-failure --timeout 180
           $ctestRc = $LASTEXITCODE
           $naniteLog = "$env:P1_RESULTS/nanite-gpu.log"

@@ -1856,7 +1856,7 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
             sha=self.SHA, run_id="run-001", ctest_rc=0, d3d12_rc=0, vulkan_rc=0,
             nanite_log=self._nanite_log(),
             ctest_passed=["UnitP1OnDemandLifecycle", "UnitRHIResourceLedger",
-                          "UnitLumenPassLifetime", "UnitSurfaceCacheOptionalAtlases", "TestNaniteStreamingManager"],
+                          "UnitD3D12DescriptorSlotPolicy", "UnitLumenPassLifetime", "UnitSurfaceCacheOptionalAtlases", "TestNaniteStreamingManager"],
             d3d12_data={"pass": True, "adapter": "NVIDIA GeForce GTX 1060 6GB",
                         "driver": "610", "adapter_kind": "hardware", "queue_frequency_hz": 1000,
                         "samples_ms": [0.13, 0.15], "sample_count": 2, "p95_ms": 0.15},
@@ -2054,6 +2054,7 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
                 (path / "ctest.xml").write_text(
                     '<testsuite><testcase name="UnitRHIResourceLedger" status="run"/>'
                     '<testcase name="UnitSurfaceCacheOptionalAtlases" status="run"/>'
+                    '<testcase name="UnitD3D12DescriptorSlotPolicy" status="run"/>'
                     '<testcase name="UnitLumenPassLifetime" status="run"/>'
                     '<testcase name="TestNaniteStreamingManager" status="run"/>'
                     f'<testcase name="UnitP1OnDemandLifecycle" status="{status}"/></testsuite>',
