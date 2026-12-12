@@ -416,7 +416,7 @@ static bool InspectEmptyD3D12Visibility(RHIDeviceBase& device, const GPUDrivenDr
 //   6. snapshot.UploadToGPUBuffers
 //   7. cull.Execute + gpuDraw.Execute
 
-static TestResult TestGPUCullingPageDraw(RHIPlatform platform) {
+static TestResult TestGPUCullingPageDraw(RHIPlatform platform, bool instanceStride = false) {
     DeviceFixture fx;
     TEST_ASSERT(fx.Init(platform) && fx.base->GetPlatform() == platform, "page fixture device init");
     if (platform != RHIPlatform::Vulkan) {
@@ -473,12 +473,26 @@ static TestResult TestGPUCullingPageDraw(RHIPlatform platform) {
 
     RenderProxy proxy = RenderProxy::Create(entity.get_id(), clusterComp,
                                             id::invalid_id);
-    proxy.transform = make_identity_m4x4();
-    // Manual AABB (RenderProxy::RecalculateWorldAABB falls back to a tiny
-    // default since cluster component isn't a RenderMesh). Sphere radius=1.
-    proxy.worldAABB = rhi::AABB(v3{-1.0f, -1.0f, -1.0f},
-                                 v3{ 1.0f,  1.0f,  1.0f});
-    scene.AddProxy(proxy);
+    // Two disjoint copies of the same mesh exercise record 1 in the vertex
+    // shader. The original page fixture keeps its single centered sphere.
+    game_entity::entity second;
+    cluster::component secondCluster = id::invalid_id;
+    auto addSphere = [&](RenderProxy& sphere, float x) {
+        sphere.transform = make_identity_m4x4();
+        set_elem(sphere.transform, 3, 0, x);
+        sphere.worldAABB = rhi::AABB(v3{x - 1.0f, -1.0f, -1.0f},
+                                     v3{x + 1.0f,  1.0f,  1.0f});
+        scene.AddProxy(sphere);
+    };
+    addSphere(proxy, instanceStride ? -1.25f : 0.0f);
+    if (instanceStride) {
+        second = game_entity::create(entInfo);
+        TEST_ASSERT(second.is_valid(), "second sphere entity");
+        secondCluster = cluster::create(clusterInfo, second);
+        TEST_ASSERT(secondCluster != id::invalid_id, "second sphere cluster");
+        auto other = RenderProxy::Create(second.get_id(), secondCluster, id::invalid_id);
+        addSphere(other, 1.25f);
+    }
 
     // 5. View + projection matrices (camera at z=+5 looking at origin).
     // Right-handed view space (matches Stage1 frustum shader at
@@ -684,6 +698,10 @@ static TestResult TestGPUCullingPageDraw(RHIPlatform platform) {
         hzb.Shutdown();
         fx.base->DestroyTexture(depthTex);
         snap.Shutdown();
+        if (second.is_valid()) {
+            cluster::remove(secondCluster);
+            game_entity::remove(second.get_id());
+        }
         cluster::remove(clusterComp);
         game_entity::remove(entity.get_id());
         resourceManager.Shutdown();
@@ -734,6 +752,26 @@ static TestResult TestGPUCullingPageDraw(RHIPlatform platform) {
             fx.base->UnmapBuffer(visRb);
         }
         fx.base->DestroyBuffer(visRb);
+        if (instanceStride) {
+            u32 left = 0, right = 0, gap = 0;
+            for (u32 y = 0; y < H; ++y) {
+                for (u32 x = 0; x < W; ++x) {
+                    if (!baselineVis[y * W + x]) continue;
+                    if (x < W / 2 - 2) ++left;
+                    else if (x >= W / 2 + 2) ++right;
+                    else ++gap;
+                }
+            }
+            PRIMAL_LOG_STREAM(Info, "Render") << "[P1Instances] count=" << snap.GetInstanceCount()
+                << " draw=" << instance_count << " left=" << left << " right=" << right
+                << " gap=" << gap << std::endl;
+            const bool bothVisible = snap.GetInstanceCount() == 2 && instance_count == 6 &&
+                left >= 300 && right >= 300 && !gap;
+            shutdownFixture();
+            TEST_ASSERT(fx.base->WaitIdleConfirmed() && fx.base->IsValid(), "instance stride drain");
+            TEST_ASSERT(bothVisible, "two non-overlapping transformed instances");
+            return TestResult::Passed;
+        }
         if (!nonZero && platform == RHIPlatform::D3D12) {
             if (!InspectEmptyD3D12Visibility<W, H>(*fx.base, gpuDraw, results)) {
                 PRIMAL_LOG_STREAM(Error, "Render") << "[P1PageProbe] readback unavailable" << std::endl;
@@ -1085,6 +1123,12 @@ void RegisterVulkanNaniteSmoke_Tests() {
 int main(int argc, char** argv) {
     if (argc == 1) {
         RegisterVulkanNaniteSmoke_Tests();
+    } else if (argc == 2 && (!std::strcmp(argv[1], "--vulkan-instances") ||
+                            !std::strcmp(argv[1], "--d3d12-instances"))) {
+        const auto platform = !std::strcmp(argv[1], "--vulkan-instances") ? RHIPlatform::Vulkan : RHIPlatform::D3D12;
+        auto suite = std::make_shared<TestSuite>("NativeVisibility");
+        suite->AddTestCase(TestCase("InstanceStride", [platform]() { return TestGPUCullingPageDraw(platform, true); }));
+        TestRunner::RegisterTestSuite(suite);
     } else if (argc == 2 && (!std::strcmp(argv[1], "--metal-pages") ||
                             !std::strcmp(argv[1], "--d3d12-pages"))) {
         const auto platform = !std::strcmp(argv[1], "--metal-pages") ? RHIPlatform::Metal : RHIPlatform::D3D12;

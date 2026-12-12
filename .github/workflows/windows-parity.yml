@@ -85,14 +85,18 @@ on:
         description: 'Run P1 Player plus Vulkan and D3D12 Sponza owner lifetimes on the 6 GB runner'
         type: boolean
         default: false
+      run_p1_page:
+        description: 'Exercise native Nanite visibility and D3D12 page draws without the extended P1 scene matrix'
+        type: boolean
+        default: false
       run_p1_player:
         description: 'Run four World GI Player policies on both APIs (feat/render-resource-spatial only)'
         type: boolean
         default: false
 
 concurrency:
-  group: windows-parity-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza) && 'p1-player' || github.event_name == 'schedule' && 'nightly' || 'ci' }}
-  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza)) }}
+  group: windows-parity-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_page || inputs.run_p1_player || inputs.run_p1_sponza) && 'p1-player' || github.event_name == 'schedule' && 'nightly' || 'ci' }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.run_p1_page || inputs.run_p1_player || inputs.run_p1_sponza)) }}
 
 jobs:
   export-gi-rooms:
@@ -102,7 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify P1 export revision
-        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza) }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_page || inputs.run_p1_player || inputs.run_p1_sponza) }}
         run: |
           test "$GITHUB_REF" = refs/heads/feat/render-resource-spatial
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -118,7 +122,7 @@ jobs:
           cp -R gi-room-inputs/{onscreen,offscreen,panel,sealed}-world gi-room-inputs/reference.json gi-room-package/
           cp -R gi-door-inputs/offscreen-world gi-door-inputs/reference.json gi-room-package/door/
       - name: Record P1 source and portable package hashes
-        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza) }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_page || inputs.run_p1_player || inputs.run_p1_sponza) }}
         run: |
           python3 - <<'PY'
           import hashlib, json, os
@@ -143,10 +147,11 @@ jobs:
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 180
     concurrency:
-      group: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza) && 'd3d12-runner' || format('windows-parity-job-{0}', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_page || inputs.run_p1_player || inputs.run_p1_sponza) && 'd3d12-runner' || format('windows-parity-job-{0}', github.run_id) }}
       cancel-in-progress: false
     env:
       PRIMAL_PARITY_P1_SPONZA: ${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_sponza && '1' || '0' }}
+      PRIMAL_PARITY_P1_PAGE: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_page || inputs.run_p1_player || inputs.run_p1_sponza) && '1' || '0' }}
       PRIMAL_PARITY_P1_PLAYER: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza) && '1' || '0' }}
       PRIMAL_PARITY_HEAVY: ${{ (github.event_name == 'schedule' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.suite != 'fast')) && '1' || '0' }}
       PRIMAL_PARITY_ABLATIONS_INPUT: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite == 'full_with_ablations') && '1' || '0' }}
@@ -196,7 +201,7 @@ jobs:
           }
           if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
           git -C $ws rev-parse HEAD
-          if ($env:PRIMAL_PARITY_P1_PLAYER -eq '1' -and
+          if ($env:PRIMAL_PARITY_P1_PAGE -eq '1' -and
               ($env:GITHUB_REF -cne 'refs/heads/feat/render-resource-spatial' -or
                (git -C $ws rev-parse HEAD) -cne $env:GITHUB_SHA)) {
             Write-Output '::error::Incorrect P1 Player branch or checkout SHA'
@@ -342,7 +347,7 @@ jobs:
             $extra += "-DCMAKE_MODULE_PATH=$sdkMod"
           }
           $nagaPath = if ($env:PRIMAL_CI_NAGA) { $env:PRIMAL_CI_NAGA -replace '\\', '/' } else { '' }
-          if ($env:PRIMAL_PARITY_P1_PLAYER -eq '1') { $extra += '-DPRIMAL_BUILD_PLAYER=ON' }
+          if ($env:PRIMAL_PARITY_P1_PAGE -eq '1') { $extra += '-DPRIMAL_BUILD_PLAYER=ON' }
           Write-Output "[configure] cmake extra args: $extra"
           $cmakeArgs = @('-S', '.', '-B', $build,
                          '-G', 'Visual Studio 17 2022', '-A', 'x64',
@@ -572,7 +577,7 @@ jobs:
             $anyFail = 1
           }
 
-          if ($env:PRIMAL_PARITY_P1_PLAYER -eq '1') {
+          if ($env:PRIMAL_PARITY_P1_PAGE -eq '1') {
             $pageDir = Join-Path $out "page"
             New-Item -ItemType Directory -Force $pageDir | Out-Null
             $pageLog = Join-Path $pageDir "page-draw.log"
@@ -581,6 +586,21 @@ jobs:
               $pageExe = Join-Path $build 'Tests/UnitTests/TestVulkanNaniteSmoke.exe'
             }
             $pageHash = (Get-FileHash -LiteralPath $pageExe -Algorithm SHA256 -ErrorAction Stop).Hash
+            # Separate processes preserve the exact single-sphere dispatch and
+            # descriptor trace used by the page audit, including on failure.
+            foreach ($api in @('Vulkan', 'D3D12')) {
+              $testName = "Test${api}NaniteInstances"
+              $instanceLog = Join-Path $pageDir "$api-instances.log"
+              & ctest --test-dir $build -C Release -R "^$testName$" --no-tests=error --timeout 180 --verbose --output-log $instanceLog
+              $instanceRC = $LASTEXITCODE
+              if ($instanceRC -ne 0 -or
+                  -not (Select-String -LiteralPath $instanceLog -Quiet -Pattern '\[P1Instances\] count=2 draw=6 left=\d+ right=\d+ gap=0') -or
+                  (Select-String -LiteralPath $instanceLog -Quiet -Pattern 'severity=(ERROR|CORRUPTION)|Validation Error|InfoQueue validation failed|DXGI_ERROR_|device (lost|removed)')) {
+                EmitDiag "$testName(rc=$instanceRC)" $instanceLog
+                $anyFail = 1
+              }
+            }
+
             & ctest --test-dir $build -C Release -R '^TestD3D12NanitePageDraw$' --no-tests=error --timeout 180 --verbose --output-log $pageLog
             $pageRC = $LASTEXITCODE
             & $python -B Tools/RenderBaseline/check_page_draw.py $pageLog --exit-code $pageRC --backend d3d12 --adapter 'NVIDIA GeForce GTX 1060 6GB' --binary $pageExe --expected-sha $env:GITHUB_SHA --out $pageDir

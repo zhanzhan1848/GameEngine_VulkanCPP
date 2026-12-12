@@ -1174,6 +1174,8 @@ if(ENABLE_VULKAN)
     target_link_libraries(TestVulkanNaniteSmoke PRIVATE Engine)
     target_compile_definitions(TestVulkanNaniteSmoke PRIVATE ENABLE_VULKAN=1)
     add_test(NAME TestVulkanNaniteSmoke COMMAND TestVulkanNaniteSmoke)
+    add_test(NAME TestVulkanNaniteInstances COMMAND TestVulkanNaniteSmoke --vulkan-instances)
+    set_tests_properties(TestVulkanNaniteInstances PROPERTIES ENVIRONMENT "PRIMAL_SHADER_ROOT=${CMAKE_SOURCE_DIR}")
     set_target_properties(TestVulkanNaniteSmoke PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
@@ -1183,6 +1185,9 @@ if(ENABLE_VULKAN)
         set_tests_properties(TestMetalNanitePageDraw PROPERTIES
             ENVIRONMENT "MTL_DEBUG_LAYER=1;PRIMAL_SHADER_ROOT=${CMAKE_SOURCE_DIR}")
     elseif(WIN32 AND ENABLE_D3D12)
+        add_test(NAME TestD3D12NaniteInstances COMMAND TestVulkanNaniteSmoke --d3d12-instances)
+        set_tests_properties(TestD3D12NaniteInstances PROPERTIES
+            ENVIRONMENT "PRIMAL_SHADER_ROOT=${CMAKE_SOURCE_DIR};PRIMAL_P1_D3D12_SCENE=1;PRIMAL_D3D12_VALIDATION=1;PRIMAL_D3D12_ERROR_LOG=1;PRIMAL_P1_D3D12_EXACT_NANITE=1")
         add_test(NAME TestD3D12NanitePageDraw COMMAND TestVulkanNaniteSmoke --d3d12-pages)
         set_tests_properties(TestD3D12NanitePageDraw PROPERTIES
             ENVIRONMENT "PRIMAL_SHADER_ROOT=${CMAKE_SOURCE_DIR};PRIMAL_P1_D3D12_SCENE=1;PRIMAL_D3D12_VALIDATION=1;PRIMAL_D3D12_ERROR_LOG=1;PRIMAL_P1_D3D12_EXACT_NANITE=1;PRIMAL_P1_D3D12_PAGE_AUDIT=1;PRIMAL_P1_D3D12_TWIN_AUDIT=1")
