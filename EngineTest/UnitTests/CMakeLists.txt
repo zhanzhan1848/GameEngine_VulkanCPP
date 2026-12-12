@@ -5397,3 +5397,52 @@ if(ENABLE_VULKAN)
             RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
     endif()
 endif()
+
+# GPU regression for the optional P1 stable compaction candidate. The test
+# compiles the candidate WGSL to a private SPIR-V module (or reads the candidate
+# Metal source) and invokes both production entrypoints through the platform
+# RHI. CTest labels let GPU runners select the backend explicitly.
+if(ENABLE_VULKAN OR (APPLE AND NOT IOS))
+    add_executable(TestStableClusterCompaction RHI/Core/TestStableClusterCompaction.cpp)
+    target_include_directories(TestStableClusterCompaction PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(TestStableClusterCompaction PRIVATE Engine)
+    set_target_properties(TestStableClusterCompaction PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
+    if(ENABLE_VULKAN)
+        set(STABLE_COMPACTION_TEST_SPV
+            "${CMAKE_CURRENT_BINARY_DIR}/StableClusterCompaction/GPUCullingPipeline.spv")
+        set(STABLE_COMPACTION_WGSL
+            "${CMAKE_SOURCE_DIR}/Engine/Graphics/Dawn/shaders/Nanite/GPUCullingPipeline.wgsl")
+        add_custom_command(OUTPUT "${STABLE_COMPACTION_TEST_SPV}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory
+                    "${CMAKE_CURRENT_BINARY_DIR}/StableClusterCompaction"
+            COMMAND "${Python3_EXECUTABLE}" "${compile_wgsl}" "${PRIMAL_NAGA}"
+                    "${STABLE_COMPACTION_WGSL}" "${STABLE_COMPACTION_TEST_SPV}"
+            DEPENDS "${compile_wgsl}" "${STABLE_COMPACTION_WGSL}"
+            VERBATIM)
+        add_custom_target(StableClusterCompactionShader DEPENDS "${STABLE_COMPACTION_TEST_SPV}")
+        add_dependencies(TestStableClusterCompaction StableClusterCompactionShader)
+        target_compile_definitions(TestStableClusterCompaction PRIVATE
+            ENABLE_VULKAN=1
+            STABLE_COMPACTION_VULKAN_SPV="${STABLE_COMPACTION_TEST_SPV}")
+        add_test(NAME TestStableClusterCompactionVulkan
+            COMMAND TestStableClusterCompaction vulkan)
+        set_tests_properties(TestStableClusterCompactionVulkan PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            LABELS "gpu;vulkan;stable-compaction")
+    endif()
+
+    if(APPLE AND NOT IOS)
+        target_link_libraries(TestStableClusterCompaction PRIVATE
+            "-framework Metal" "-framework Foundation")
+        target_compile_definitions(TestStableClusterCompaction PRIVATE
+            STABLE_COMPACTION_METAL_SOURCE="${CMAKE_SOURCE_DIR}/EngineTest/shaders/GPUCullingPipeline.metal")
+        add_test(NAME TestStableClusterCompactionMetal
+            COMMAND TestStableClusterCompaction metal)
+        set_tests_properties(TestStableClusterCompactionMetal PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            LABELS "gpu;metal;stable-compaction")
+    endif()
+endif()

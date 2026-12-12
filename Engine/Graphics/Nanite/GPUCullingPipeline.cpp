@@ -157,6 +157,9 @@ bool GPUCullingPipeline::Initialize(rhi::RHIDeviceBase* device, const CullingCon
 
     device_ = device;
     config_ = config;
+    const char* order = std::getenv("PRIMAL_P1_STABLE_COMPACTION");
+    stable_compaction_ = order && std::strcmp(order, "1") == 0 &&
+        (device_->GetPlatform() == rhi::RHIPlatform::Vulkan || device_->GetPlatform() == rhi::RHIPlatform::Metal);
     const char* cullDiagnostics=std::getenv("PRIMAL_VK_CULL_DIAGNOSTICS");
     vk_cull_diagnostics_enabled_=device_->GetPlatform()!=rhi::RHIPlatform::Vulkan ||
         !(cullDiagnostics && std::strcmp(cullDiagnostics,"0")==0);
@@ -179,7 +182,13 @@ bool GPUCullingPipeline::Initialize(rhi::RHIDeviceBase* device, const CullingCon
         return false;
     }
     
+    allocated_clusters_ = config_.max_clusters_per_dispatch;
+    allocated_instances_ = config_.max_instances_per_dispatch;
     initialized_ = true;
+    if (stable_compaction_) {
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P1Compaction] entry=stage6_compact_stable group=64 capacity="
+                                         << allocated_clusters_ << std::endl;
+    }
     if(device_->GetPlatform()==rhi::RHIPlatform::Vulkan)
         PRIMAL_LOG_STREAM(Info,"Render") << "[VK_CULL_DIAGNOSTICS] enabled=" << u32(vk_cull_diagnostics_enabled_)
             << " policy=initialization-time diagnostic_only=1" << std::endl;
@@ -351,10 +360,11 @@ bool GPUCullingPipeline::CreatePipelines() {
     lod_selection_pipeline_ = loadComputePipeline("GPUCullingPipeline", "stage3_lod_selection");
     cluster_expansion_pipeline_ = loadComputePipeline("GPUCullingPipeline", "stage4_cluster_expansion");
     occlusion_culling_pipeline_ = loadComputePipeline("GPUCullingPipeline", "stage5_occlusion_culling");
-    compaction_pipeline_ = loadComputePipeline("GPUCullingPipeline", "stage6_compact_visible_list");
+    compaction_pipeline_ = loadComputePipeline("GPUCullingPipeline", stable_compaction_
+        ? "stage6_compact_stable" : "stage6_compact_visible_list");
     indirect_command_pipeline_ = loadComputePipeline("GPUCullingPipeline", "stage7_build_indirect_commands");
 
-    if (exact) {
+    if (exact || stable_compaction_) {
         for (auto pso : {reset_buffers_pipeline_, frustum_culling_pipeline_, distance_culling_pipeline_,
                          lod_selection_pipeline_, cluster_expansion_pipeline_, occlusion_culling_pipeline_,
                          compaction_pipeline_, indirect_command_pipeline_}) {
@@ -666,6 +676,18 @@ void GPUCullingPipeline::Shutdown() {
 
 static u32 callCount = 0;  // T4.6.5 part 30.2: legacy file-scope static kept for debug-log only — production state is execute_call_count_ member.
 
+bool GPUCullingPipeline::FitsDispatch(const RenderSceneSnapshot& snapshot) const {
+    if (!config_.enable_gpu_culling || !snapshot.GetInstanceCount() || !snapshot.GetClusterRefCount())
+        return true;
+    const u32 clusters = std::min(allocated_clusters_, config_.max_clusters_per_dispatch);
+    const u32 instances = std::min(allocated_instances_, config_.max_instances_per_dispatch);
+    if (snapshot.GetClusterRefCount() <= clusters && snapshot.GetInstanceCount() <= instances) return true;
+    PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCulling] refusing out-of-range dispatch clusters="
+        << snapshot.GetClusterRefCount() << "/" << clusters
+        << " instances=" << snapshot.GetInstanceCount() << "/" << instances;
+    return false;
+}
+
 bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
                  const RenderSceneSnapshot& snapshot,
                  const math::m4x4& viewMatrix,
@@ -697,6 +719,7 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
 
     // CRITICAL FIX: Use the pre-calculated buffer index directly instead of recalculating
     // This ensures synchronization with BuildRenderGraph and other systems
+    if (bufferIndex >= frame_resources_.size() || !FitsDispatch(snapshot)) return false;
     current_frame_resource_ = bufferIndex;
 
     // 🔥 CRITICAL: Check if HZB system became ready and update bindings if needed
@@ -762,7 +785,7 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
     if (vk_cull_diagnostics_enabled_ && device_->GetPlatform() == rhi::RHIPlatform::Vulkan) {
         static u32 diagCounter = 0;
         if ((diagCounter++ % 30) == 0) {
-            const u32 totalMeshlets = gpuDrawPipeline_ ? gpuDrawPipeline_->GetTotalMeshletCount() : 0u;
+            const u32 totalMeshlets = gpuDrawPipeline_ ? gpuDrawPipeline_->GetCullingMeshletCount(snapshot) : 0u;
             const bool hzbReady = hzb_system_ ? hzb_system_->IsReady() : false;
             PRIMAL_LOG_STREAM(Info, "Render") << "[CullDiag] frame=" << execute_call_count_
                       << " inst=" << safeInstanceCount << "/" << instanceCount
@@ -1117,7 +1140,7 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
     }
 
     // === STAGE 5: Occlusion Culling (HZB) ===
-    const bool occlusionEnabled = config_.enable_occlusion_culling &&
+    const bool occlusionEnabled = !force_pass_all_debug_ && config_.enable_occlusion_culling &&
         hzb_system_ && hzb_system_->HasValidHistory();
     if (occlusionEnabled) {
         if (!Stage5_OcclusionCulling(cmdBuffer, snapshot, bufferIndex)) {
@@ -1899,6 +1922,7 @@ bool GPUCullingPipeline::UpdateCullingConstants(u32 frame_index, const CullingCo
             constexpr u32 kStructBytes = sizeof(CullingConstants);
             constexpr u32 kBufBytes = 288;
             static_assert(kStructBytes == 288, "CullingConstants layout changed");
+            static_assert(offsetof(CullingConstants, cluster_count) == 248);
             memcpy(mapped, &constants, kStructBytes);
             // Defensive: if struct ever shrinks, zero the trailing bytes.
             if (kBufBytes > kStructBytes) {
@@ -2014,7 +2038,7 @@ bool GPUCullingPipeline::UpdateCullingDescriptorSet(const RenderSceneSnapshot& s
                                     : -1.0f;
     }
     constants.frame_index = frame_index;
-    constants.enable_occlusion_culling = config_.enable_occlusion_culling &&
+    constants.enable_occlusion_culling = !force_pass_all_debug_ && config_.enable_occlusion_culling &&
         hzb_system_ && hzb_system_->HasValidHistory() ? 1 : 0;
     constants.enable_lod_selection = config_.enable_lod_selection ? 1 : 0;
     constants.enable_small_object_culling = config_.enable_small_object_culling ? 1 : 0;
@@ -2027,7 +2051,7 @@ bool GPUCullingPipeline::UpdateCullingDescriptorSet(const RenderSceneSnapshot& s
     constants.enable_debug_output = 1;
     // T4.6.5 part 35.2: per-cluster bounds OOB guard. 0 on first frame
     // (gpuDraw hasn't run yet) — Stage4 falls back to instance bounds.
-    constants.total_meshlet_count = gpuDrawPipeline_ ? gpuDrawPipeline_->GetTotalMeshletCount() : 0u;
+    constants.total_meshlet_count = gpuDrawPipeline_ ? gpuDrawPipeline_->GetCullingMeshletCount(snapshot) : 0u;
     // view_forward_sign 已在本函数上方（near/far 赋值处）按投影矩阵算出；
     // 勿在此处清零覆盖。
     constants._pad_cm1 = 0;
@@ -2234,7 +2258,7 @@ bool GPUCullingPipeline::Stage6_Compaction(rhi::RHICommandBuffer* cmdBuffer,
     // For cluster-level rendering, process cluster visibility
     // const u32 clusterCount = snapshot.GetClusterRefCount();
     const u32 safeClusterCount = std::min(clusterCount, config_.max_clusters_per_dispatch);
-    u32 threadGroups = (safeClusterCount + 63) / 64;
+    const u32 threadGroups = stable_compaction_ ? 1u : (safeClusterCount + 63) / 64;
 
     // std::cout << "[GPUCulling] Stage6 Compaction: processing " << safeClusterCount
     //           << " visibility entries (compact layout)" << std::endl;

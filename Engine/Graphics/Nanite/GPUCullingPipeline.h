@@ -112,6 +112,9 @@ public:
         const_cast<GPUCullingPipeline*>(this)->UpdateResults();
         return results_;
     }
+    // Limits are fixed by the physical buffers at initialization. Runtime
+    // config changes must never make those allocations appear larger.
+    bool FitsDispatch(const RenderSceneSnapshot& snapshot) const;
     const CullingConfig& GetConfig() const { return config_; }
     
     void SetConfig(const CullingConfig& config) { config_ = config; }
@@ -262,6 +265,9 @@ private:
     // Reflects CullingConstants.force_pass_all for the diagnostic toggle.
     // Default false so production behavior is unchanged.
     bool force_pass_all_debug_{false};
+    bool stable_compaction_{false};
+    u32 allocated_clusters_{};
+    u32 allocated_instances_{};
 
     // Culling constants structure matching Metal shader layout
     struct CullingConstants {

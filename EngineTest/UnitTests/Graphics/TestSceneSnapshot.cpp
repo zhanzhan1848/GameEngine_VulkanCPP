@@ -14,12 +14,15 @@
 #include "Engine/Graphics/Scene/SceneExtractionSystem.h"
 #include "Engine/Graphics/RenderScene.h"
 #include "Engine/Graphics/RenderProxy.h"
+#include "Engine/Graphics/Nanite/NaniteResourceManager.h"
 #include "Engine/Graphics/RHI/Core/RHIDevice.h"
+#include "Engine/Components/Cluster.h"
 #include "Engine/Components/Entity.h"
 #include "Engine/Components/Transform.h"
 #include "Engine/Components/Script.h"
 
 #include <chrono>
+#include <algorithm>
 #include <iostream>
 #include <thread>
 #include <vector>
@@ -343,9 +346,99 @@ namespace {
         auto end = std::chrono::high_resolution_clock::now();
         TEST_ASSERT(result, "PartialUpdate should succeed");
         auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
-        std::cout << "Partial update time for " << dirty_count << " dirty entities: " 
+        std::cout << "Full snapshot rebuild time after marking " << dirty_count << " entities dirty: "
                   << duration.count() << " microseconds" << std::endl;
         snapshot.Shutdown();
+        return TestResult::Passed;
+    }
+
+    TestResult TestSnapshot_PartialUpdate_PreservesCleanInstances() {
+        auto* device = GetMockDevice();
+        if (!device || !device->IsValid()) return TestResult::Skipped;
+
+        RenderSceneSnapshot snapshot;
+        TEST_ASSERT(snapshot.Initialize(device, 16, 16), "Initialize should succeed");
+        auto& resource_manager = primal::graphics::nanite::NaniteResourceManager::Get();
+        TEST_ASSERT(resource_manager.Initialize(device), "Nanite resource manager should initialize for the fixture");
+        RenderScene scene;
+        primal::utl::vector<primal::game_entity::entity> entities;
+        primal::utl::vector<primal::cluster::component> clusters;
+        constexpr u32 entity_count = 3;
+        entities.reserve(entity_count);
+        clusters.reserve(entity_count);
+        bool components_created = true;
+        for (u32 i = 0; i < entity_count; ++i) {
+            entities.push_back(create_one_game_entity());
+            primal::cluster::init_info info{};
+            info.geometry_content_id = static_cast<primal::id::id_type>(900000u + i);
+            clusters.push_back(primal::cluster::create(info, entities.back()));
+            if (clusters.back() == primal::id::invalid_id) {
+                components_created = false;
+                break;
+            }
+            auto* resource = primal::graphics::nanite::NaniteResourceManager::Get().GetOrCreateResource(info.geometry_content_id);
+            if (!resource) {
+                components_created = false;
+                break;
+            }
+            resource->cluster_data.cluster_count = i + 1;
+            scene.AddProxy(CreateTestProxy(static_cast<u32>(entities.back().get_id()),
+                                           static_cast<u32>(clusters.back()), i));
+        }
+
+        if (!components_created) {
+            for (auto component : clusters)
+                if (component != primal::id::invalid_id) primal::cluster::remove(component);
+            for (const auto& entity : entities) primal::game_entity::remove(entity.get_id());
+            snapshot.Shutdown();
+            resource_manager.Shutdown();
+            TEST_ASSERT(false, "Cluster components should be created");
+        }
+
+        TEST_ASSERT(snapshot.Rebind(scene), "Initial full snapshot should succeed");
+        TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Initial snapshot contains all entities");
+        const u32 cluster_refs_before = snapshot.GetClusterRefCount();
+        TEST_ASSERT_EQ(6u, cluster_refs_before, "Initial cluster refs cover every instance");
+        const u64 signature_before = snapshot.GetGeometrySignature();
+        primal::utl::vector<primal::game_entity::entity_id> dirty_entities;
+        dirty_entities.push_back(entities[1].get_id());
+        RenderProxy moved_proxy = scene.GetProxies()[1];
+        primal::math::set_elem(moved_proxy.transform, 3, 0, 5.0f);
+        scene.UpdateProxy(moved_proxy.entityId, moved_proxy);
+        TEST_ASSERT(snapshot.PartialUpdate(scene, dirty_entities), "Dirty transform update should succeed");
+        TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Dirty subset preserves complete instance count");
+        TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceData().size(), "Dirty subset preserves complete CPU snapshot");
+        TEST_ASSERT_EQ(cluster_refs_before, snapshot.GetClusterRefCount(), "Dirty subset preserves complete cluster-ref range");
+        TEST_ASSERT_EQ(signature_before, snapshot.GetGeometrySignature(), "Unchanged full geometry keeps its cached signature");
+        TEST_ASSERT_EQ(5.0f, primal::math::elem(snapshot.GetInstanceData()[1].world_matrix, 3, 0),
+                      "Dirty transform is copied into the matching snapshot instance");
+        TEST_ASSERT_EQ(0.0f, primal::math::elem(snapshot.GetInstanceData()[0].world_matrix, 3, 0),
+                      "Clean instance transform remains unchanged");
+        for (const auto& entity : entities) {
+            const auto found = std::find_if(snapshot.GetInstanceData().begin(), snapshot.GetInstanceData().end(),
+                [&entity](const InstanceData& instance) { return instance.entity_id == entity.get_id(); });
+            TEST_ASSERT(found != snapshot.GetInstanceData().end(), "Clean and dirty entities remain in the snapshot");
+        }
+
+        auto* expanded = primal::graphics::nanite::NaniteResourceManager::Get().GetOrCreateResource(900002u);
+        TEST_ASSERT_NOT_NULL(expanded, "Changed geometry resource should remain available");
+        expanded->cluster_data.cluster_count = 5;
+        dirty_entities.clear();
+        dirty_entities.push_back(entities[2].get_id());
+        TEST_ASSERT(snapshot.PartialUpdate(scene, dirty_entities), "Cluster range expansion should rebuild full snapshot");
+        TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Range expansion preserves all instances");
+        TEST_ASSERT_EQ(8u, snapshot.GetClusterRefCount(), "Range expansion updates complete cluster-ref count");
+        TEST_ASSERT(snapshot.GetGeometrySignature() != signature_before, "Changed cluster range updates geometry signature");
+        for (const auto& entity : entities) {
+            const auto found = std::find_if(snapshot.GetInstanceData().begin(), snapshot.GetInstanceData().end(),
+                [&entity](const InstanceData& instance) { return instance.entity_id == entity.get_id(); });
+            TEST_ASSERT(found != snapshot.GetInstanceData().end(), "Range expansion retains clean instances");
+        }
+
+        snapshot.Shutdown();
+        for (auto component : clusters) primal::cluster::remove(component);
+        for (const auto& entity : entities) primal::game_entity::remove(entity.get_id());
+        resource_manager.Shutdown();
         return TestResult::Passed;
     }
     
@@ -812,7 +905,7 @@ namespace {
             total_time_us += duration.count();
         }
         u64 avg_time_us = total_time_us / iterations;
-        std::cout << "Average partial update time for " << dirty_count << " dirty entities: " 
+        std::cout << "Average full snapshot rebuild time after marking " << dirty_count << " entities dirty: "
                   << avg_time_us << " microseconds" << std::endl;
         system.Shutdown();
         return TestResult::Passed;
@@ -885,6 +978,9 @@ void RegisterSceneSnapshotTests() {
     }));
     suite.AddTestCase(TestCase("Snapshot_PartialUpdate_WithDirtyEntities", []() {
         return TestSnapshot_PartialUpdate_WithDirtyEntities();
+    }));
+    suite.AddTestCase(TestCase("Snapshot_PartialUpdate_PreservesCleanInstances", []() {
+        return TestSnapshot_PartialUpdate_PreservesCleanInstances();
     }));
     suite.AddTestCase(TestCase("Snapshot_PartialUpdate_TriggersFullRebuild", []() {
         return TestSnapshot_PartialUpdate_TriggersFullRebuild();

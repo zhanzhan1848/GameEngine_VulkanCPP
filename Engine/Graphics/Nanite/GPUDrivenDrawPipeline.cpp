@@ -388,6 +388,12 @@ void GPUDrivenDrawPipeline::Shutdown() {
         if (global_element_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_element_buffer_); // 🔥 NEW
         if (cluster_map_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(cluster_map_buffer_);
         if (global_instance_data_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(global_instance_data_buffer_);
+        global_meshlet_buffer_ = rhi::handles::INVALID_RESOURCE;
+        cluster_map_buffer_ = rhi::handles::INVALID_RESOURCE;
+        total_meshlet_count_ = 0;
+        cluster_map_entry_count_ = 0;
+        cpu_cluster_meshlets_.clear();
+        cpu_cluster_meshlets_valid_ = false;
         if (editor_material_buffer_ != rhi::handles::INVALID_RESOURCE) {
             device_->DestroyBuffer(editor_material_buffer_);
         }
@@ -441,6 +447,7 @@ void GPUDrivenDrawPipeline::Shutdown() {
     // This singleton survives pipeline recreation. A fresh raster generation
     // must not consume the last view's velocity, jitter policy or raster ID.
     has_prev_frame_ = false;
+    geometry_signature_ = 0;
     prev_view_matrix_ = {};
     prev_proj_matrix_ = {};
     jitter_enabled_ = false;
@@ -2061,6 +2068,7 @@ void GPUDrivenDrawPipeline::DestroyGlobalGeometryBuffers() {
     cluster_map_buffer_ = rhi::handles::INVALID_RESOURCE;
     total_meshlet_count_ = 0;
     cluster_map_entry_count_ = 0;
+    geometry_signature_ = 0;
     cpu_cluster_meshlets_.clear();
     cpu_cluster_meshlets_valid_ = false;
     results_ = {};
@@ -2090,6 +2098,21 @@ bool GPUDrivenDrawPipeline::ReplaceMergedInstances(const RenderSceneSnapshot& sn
     return replacement != rhi::handles::INVALID_RESOURCE;
 }
 
+u32 GPUDrivenDrawPipeline::GetCullingMeshletCount(const RenderSceneSnapshot& snapshot) const {
+    const auto& instances = snapshot.GetInstanceData();
+    if (snapshot.GetGeometrySignature() != geometry_signature_ ||
+        snapshot.GetClusterRefCount() != cluster_map_entry_count_ ||
+        snapshot.GetInstanceCount() != instances.size() || instances.empty() ||
+        cluster_map_entry_count_ == 0 ||
+        cpu_cluster_meshlets_.empty() || cpu_cluster_meshlets_.size() != cluster_map_entry_count_ ||
+        !cpu_cluster_meshlets_valid_ || total_meshlet_count_ == 0 ||
+        global_meshlet_buffer_ == rhi::handles::INVALID_RESOURCE ||
+        cluster_map_buffer_ == rhi::handles::INVALID_RESOURCE) {
+        return 0;
+    }
+    return total_meshlet_count_;
+}
+
 void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_snapshot) {
     UpdateGeometryData(scene_snapshot, false);
 }
@@ -2107,17 +2130,13 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
                 << " builtMeshlets=" << total_meshlet_count_ << std::endl;
         }
     }
+    const u64 sig = scene_snapshot.GetGeometrySignature();
     if (total_meshlet_count_ > 0) {
         // [PassDebugView 排查] 原实现恒早退：编辑器运行中注册的实体（用户
         // 启动后拖入/后注册的 sphere 等）没有全局 meshlet/cluster map/
         // instance 数据 → 所有 Nanite 视图缺 mesh。改为几何集签名变化
         // 即全量重建（编辑器增删频率低，重建成本可接受）。
         const auto& inst0 = scene_snapshot.GetInstanceData();
-        u64 sig = 1469598103934665603ull;
-        for (const auto& inst : inst0) {
-            sig = (sig ^ (u64(inst.geometry_id) * 0x9E3779B97F4A7C15ull + u64(inst.cluster_count))) * 1099511628211ull;
-            sig = (sig ^ inst.material_id) * 1099511628211ull;
-        }
         if (inst0.empty()) return;
         if (sig == geometry_signature_) {
             if (refreshInstances || global_instance_data_buffer_ == rhi::handles::INVALID_RESOURCE)
@@ -2130,12 +2149,6 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
         DestroyGlobalGeometryBuffers();
         geometry_signature_ = sig;
     } else {
-        const auto& inst0 = scene_snapshot.GetInstanceData();
-        u64 sig = 1469598103934665603ull;
-        for (const auto& inst : inst0) {
-            sig = (sig ^ (u64(inst.geometry_id) * 0x9E3779B97F4A7C15ull + u64(inst.cluster_count))) * 1099511628211ull;
-            sig = (sig ^ inst.material_id) * 1099511628211ull;
-        }
         geometry_signature_ = sig;
     }
 
