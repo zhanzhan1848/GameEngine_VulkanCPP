@@ -19,6 +19,7 @@ on:
       - 'Testing/CharacterAnimation/e2e_sponza_locomotion.py'
       - 'Testing/CharacterAnimation/e2e_sponza_editor.py'
       - 'scripts/prepare_default_play.py'
+      - 'EngineTest/import_texture.py'
       - 'asset-manifests/sponza.json'
   workflow_dispatch:
 
@@ -80,7 +81,7 @@ jobs:
           cmake --build build-sponza-p2 --target EngineDLL TestPhysicsCharacter TestPhysicsJoints TestPhysicsSimulation --config Release --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build-sponza-p2 -C Release -R '^(UnitTestPhysicsCharacter|UnitTestPhysicsJoints|UnitPhysicsSimulation)$' --output-on-failure --no-tests=error
-      - name: Check real Sponza movement, jumping, spawn clearance, and exit limits
+      - name: Verify all Sponza meshes, cloth and leaf materials, movement, spawn clearance and exit limits
         shell: powershell
         env:
           PRIMAL_P2_WORK: ${{ runner.temp }}/sponza-p2-${{ github.run_id }}-${{ github.run_attempt }}

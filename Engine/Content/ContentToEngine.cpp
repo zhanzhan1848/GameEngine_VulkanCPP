@@ -122,6 +122,7 @@ namespace primal::content
         struct rhi_texture_resource {
             graphics::rhi::ResourceHandle handle{graphics::rhi::handles::INVALID_RESOURCE};
             graphics::rhi::RHIDeviceBase* device{nullptr};
+            u32 flags{};
         };
 
         std::unordered_map<id::id_type, rhi_texture_resource>& rhi_texture_map() {
@@ -1051,7 +1052,7 @@ namespace primal::content
 					id::id_type new_id = rhi_texture_id_counter++;
                     {
                         std::lock_guard lock(rhi_texture_mutex());
-                        rhi_texture_map()[new_id] = {handle, device};
+                        rhi_texture_map()[new_id] = {handle, device, flags};
                     }
                     return new_id;
 #endif
@@ -1117,7 +1118,7 @@ namespace primal::content
 					id::id_type new_id = rhi_texture_id_counter++;
 					{
 						std::lock_guard lock(rhi_texture_mutex());
-						rhi_texture_map()[new_id] = {handle, device};
+						rhi_texture_map()[new_id] = {handle, device, flags};
 					}
 					PRIMAL_LOG_STREAM(Error, "Asset") << "[CTE/Dawn] create_texture_resource done id=" << new_id << std::endl;
 					return new_id;
@@ -1249,7 +1250,7 @@ namespace primal::content
                     id::id_type new_id = rhi_texture_id_counter++;
 					{
 						std::lock_guard lock(rhi_texture_mutex());
-						rhi_texture_map()[new_id] = {handle, device};
+						rhi_texture_map()[new_id] = {handle, device, flags};
 					}
 					return new_id;
 #else
@@ -1337,7 +1338,7 @@ namespace primal::content
 					id::id_type new_id = rhi_texture_id_counter++;
 					{
 						std::lock_guard lock(rhi_texture_mutex());
-						rhi_texture_map()[new_id] = {handle, device};
+						rhi_texture_map()[new_id] = {handle, device, flags};
 					}
 					return new_id;
 #else
@@ -1433,6 +1434,14 @@ namespace primal::content
 		}
 		return create_resource(data, type, api, preferred_device);
 	}
+
+    u32 get_texture_flags(id::id_type texture_id)
+    {
+        std::lock_guard lock(rhi_texture_mutex());
+        const auto& map = rhi_texture_map();
+        const auto it = map.find(texture_id);
+        return it != map.end() ? it->second.flags : 0u;
+    }
 
     graphics::rhi::ResourceHandle get_rhi_texture_handle(id::id_type id)
     {

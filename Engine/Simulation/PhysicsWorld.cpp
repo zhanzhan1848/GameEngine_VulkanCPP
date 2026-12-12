@@ -36,6 +36,7 @@
 #include <Jolt/Core/TempAllocator.h>
 
 #include <cstdarg>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -1083,11 +1084,12 @@ character_spawn_result character_create_on_floor(const character_desc& d, u64& i
     return character_spawn_result::ready;
 }
 
-bool character_step(u64 id, f32 dt, f32 dir_x, f32 dir_z, bool jump)
+bool character_step(u64 id, f32 dt, f32 dir_x, f32 dir_z, bool jump, f32 speed_override)
 {
     auto& ws = state();
     const auto it = ws.characters.find(id);
-    if (it == ws.characters.end() || !it->second.motor || dt <= 0) return false;
+    if (it == ws.characters.end() || !it->second.motor || dt <= 0 ||
+        !std::isfinite(speed_override) || speed_override < 0) return false;
     character_move_intent(id, dir_x, dir_z);
     auto& ch = it->second;
     auto& motor = *ch.motor;
@@ -1097,8 +1099,9 @@ bool character_step(u64 id, f32 dt, f32 dir_x, f32 dir_z, bool jump)
     const bool grounded = motor.GetGroundState() == JPH::CharacterBase::EGroundState::OnGround && motion.GetY() <= 0;
     const bool lift = grounded && jump;
     const float vertical = grounded ? (lift ? 4.4f : 0.f) : motion.GetY();
+    const f32 speed = speed_override > 0.f ? speed_override : ch.speed;
     motor.SetLinearVelocity(motor.CancelVelocityTowardsSteepSlopes(JPH::Vec3(
-        ch.intent.x * ch.speed, vertical + gravity.GetY() * dt, ch.intent.z * ch.speed)));
+        ch.intent.x * speed, vertical + gravity.GetY() * dt, ch.intent.z * speed)));
     JPH::CharacterVirtual::ExtendedUpdateSettings walk;
     walk.mWalkStairsStepUp = JPH::Vec3(0, 0.32f, 0);
     walk.mStickToFloorStepDown = JPH::Vec3(0, -0.32f, 0);

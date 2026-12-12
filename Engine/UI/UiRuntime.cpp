@@ -450,7 +450,8 @@ namespace primal::ui
                         || node.type == UiNodeType::TextInput))
         {
             // 焦点环：四边线（S2 视觉可辨，无独立 stroke 原语）
-            const ColorRGBA ring{ 1.f, 0.85f, 0.2f, 1.f };
+            ColorRGBA ring{ 1.f, 0.85f, 0.2f, 1.f };
+            ParseUiColor(EffectiveProp(node, "focusColor", ""), ring);
             const float t = 2.f * std::max(1.f, last_vp_.contentScale);
             draw_.AddLine({ r.x, r.y }, { r.x + r.w, r.y }, ring, t, node.id);
             draw_.AddLine({ r.x + r.w, r.y }, { r.x + r.w, r.y + r.h }, ring, t, node.id);
@@ -587,6 +588,7 @@ namespace primal::ui
             }
             layout_ = LayoutUiDocument(doc_, vp);
             ResolveAndPlaceWorldAnchors();
+            input_.ClearHiddenInteractions(layout_);
             ++layout_pass_count_;
             layout_dirty_ = false;
             draw_dirty_ = true;
@@ -603,7 +605,6 @@ namespace primal::ui
 
     bool UiRuntime::ProcessPointer(const UiPointerEvent& ev)
     {
-        const UiNodeId focusBefore = input_.FocusedId();
         const UiInputResult r = input_.Process(doc_, layout_, ev);
         if (!r.clickedId.empty())
         {
@@ -613,7 +614,7 @@ namespace primal::ui
             e.type = "click";
             events_.push_back(std::move(e));
         }
-        if (input_.FocusedId() != focusBefore)
+        if (r.visualChanged)
             draw_dirty_ = true;
         for (const auto& d : r.diagnostics)
             diags_.push_back(d);

@@ -156,7 +156,8 @@ StageOutput main(StageInput input) {
             world_normal = normalize(mul(nSamp * 2.0f - 1.0f, tbn));
         }
     }
-    output.normal_1 = float4(world_normal * 0.5f + 0.5f, 1.0f);
+    if ((mat.flags & 4u) && albedo_sample.a < 0.5f) discard;
+    output.normal_1 = float4(world_normal * 0.5f + 0.5f, (mat.flags & 2u) ? albedo_sample.a : 1.0f);
 
     float occlusion = 1.0f;
     float roughness = max(mat.roughness_factor, 0.04f);

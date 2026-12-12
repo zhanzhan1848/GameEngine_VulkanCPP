@@ -223,9 +223,9 @@ static float3 SampleAlbedo(float2 uv, texture2d<float> tex) {
     constexpr sampler s(coord::normalized, filter::nearest, mip_filter::none, address::clamp_to_edge);
     return tex.sample(s, uv).rgb;
 }
-static float3 SampleNormal(float2 uv, texture2d<float> tex) {
+static float4 SampleNormal(float2 uv, texture2d<float> tex) {
     constexpr sampler s(coord::normalized, filter::nearest, mip_filter::none, address::clamp_to_edge);
-    return tex.sample(s, uv).rgb;
+    return tex.sample(s, uv);
 }
 static float3 SampleORM(float2 uv, texture2d<float> tex) {
     constexpr sampler s(coord::normalized, filter::nearest, mip_filter::none, address::clamp_to_edge);
@@ -283,7 +283,10 @@ fragment float4 fragmentLighting_v3(
 
     // Sample GBuffer
     float3 albedo = SampleAlbedo(uv, albedoTex);
-    float3 normalEnc = SampleNormal(uv, normalTex);
+    // Opaque materials with an emission mask store 1 - mask in normal.a.
+    // The mask scales base-color radiance independently of direct light and AO.
+    float4 normalSample = SampleNormal(uv, normalTex);
+    float3 normalEnc = normalSample.xyz;
     float3 N = normalize(normalEnc * 2.0 - 1.0);
     float3 orm = SampleORM(uv, ormTex);
     float ao = orm.r;
@@ -416,7 +419,7 @@ fragment float4 fragmentLighting_v3(
     float3 scene_ambient = kD_ibl * albedo * sceneData.ambientLight.rgb
                          * sceneData.ambientLight.a * ao;
     float3 ambient = (diffuse_ibl + specular_ibl) * ao + scene_ambient;
-    float3 color = Lo + ambient;
+    float3 color = Lo + ambient + albedo * (3.0f * saturate(1.0f - normalSample.a));
 
     return float4(color, 1.0);
 }
@@ -649,7 +652,8 @@ static float4 deferredDirectNative(
 
     // 1. Sample GBuffer
     float4 albedo = albedoTex.sample(linearSampler, uv);
-    float3 normal = normalTex.sample(linearSampler, uv).xyz;
+    float4 normalSample = normalTex.sample(linearSampler, uv);
+    float3 normal = normalSample.xyz;
     normal = normal * 2.0 - 1.0;
     float depth = depthTex.sample(depthSampler, uv);
 
@@ -730,7 +734,7 @@ static float4 deferredDirectNative(
 
     // Shadow darkens ambient too: in full shadow, ambient is reduced by ~70%
     float ambientShadow = mix(1.0, 0.3, 1.0 - shadow);
-    float3 color = Lo + ambient * ambientShadow;
+    float3 color = Lo + ambient * ambientShadow + albedo.rgb * (3.0f * saturate(1.0f - normalSample.a));
 
     // Output: RGB = direct lighting (HDR linear), A = shadow factor for indirect modulation
     return float4(color, shadow);

@@ -277,7 +277,8 @@ StageOutput main(StageInput input)
             world_normal = normalize(mul((_754 * 2.0f) - 1.0f.xxx, tbn));
         }
     }
-    _out.normal = float4((world_normal * 0.5f) + 0.5f.xxx, 1.0f);
+    if ((_703.flags & 4u) && albedo_sample.a < 0.5f) discard;
+    _out.normal = float4((world_normal * 0.5f) + 0.5f.xxx, (_703.flags & 2u) ? albedo_sample.a : 1.0f);
     roughness = max(_703.roughness_factor, 0.04f);
     metallic = _703.metallic_factor;
     if (_703.orm_texture_idx != 4294967295u)

@@ -222,6 +222,11 @@ fn fragmentMain(in: VSOut) -> FSOut {
         encodedNormal = normalize(in.worldNormal);
     }
     out.normal = vec4<f32>(encodedNormal * 0.5 + 0.5, 1.0);
+    // Opaque packed emission uses albedo alpha for 1 - mask, never opacity.
+    if (in.instanceBaseColor.a < 0.0) {
+        out.albedo.a = 1.0;
+        out.normal.a = albedoSample.a;
+    }
 
     // Velocity: remove TAA jitter so static objects have zero motion.
     let currentNDC = in.currentClip.xy / max(in.currentClip.w, 0.0001);

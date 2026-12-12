@@ -27,6 +27,22 @@ namespace primal::ui
         });
     }
 
+    void UiInputRouter::ClearHiddenInteractions(const UiLayoutResult& layout)
+    {
+        // Hiding a parent removes its entire subtree from the computed layout.
+        if (!focus_id_.empty() && !layout.rects.count(focus_id_)) ClearFocus();
+        if (!hover_id_.empty() && !layout.rects.count(hover_id_))
+        {
+            MutableState(hover_id_).hovered = false;
+            hover_id_.clear();
+        }
+        if (!pressed_id_.empty() && !layout.rects.count(pressed_id_))
+        {
+            MutableState(pressed_id_).pressed = false;
+            pressed_id_.clear();
+        }
+    }
+
     bool UiInputRouter::IsInteractive(UiNodeType t)
     {
         return t == UiNodeType::Button || t == UiNodeType::Slider || t == UiNodeType::TextInput;
@@ -86,18 +102,16 @@ namespace primal::ui
         UiInputResult result;
         SyncDisabled(doc);
 
-        // 清 hover
-        if (!hover_id_.empty())
-        {
-            MutableState(hover_id_).hovered = false;
-            hover_id_.clear();
-        }
-
         const UiNodeId hit = HitTest(doc, layout, ev.pos);
+        if (hover_id_ != hit)
+        {
+            if (!hover_id_.empty()) MutableState(hover_id_).hovered = false;
+            if (!hit.empty()) MutableState(hit).hovered = true;
+            hover_id_ = hit;
+            result.visualChanged = true;
+        }
         if (!hit.empty())
         {
-            MutableState(hit).hovered = true;
-            hover_id_ = hit;
             result.hitId = hit;
             result.consumed = true; // 命中交互控件即消费，禁止穿透
         }
@@ -108,6 +122,7 @@ namespace primal::ui
             {
                 pressed_id_ = hit;
                 MutableState(hit).pressed = true;
+                result.visualChanged = true;
                 result.consumed = true;
 
                 // Slider：按 x 比例写 value
@@ -160,6 +175,7 @@ namespace primal::ui
             if (!pressed_id_.empty())
             {
                 MutableState(pressed_id_).pressed = false;
+                result.visualChanged = true;
                 if (pressed_id_ == hit)
                 {
                     result.clickedId = pressed_id_;
@@ -195,7 +211,10 @@ namespace primal::ui
                         float minV = 0.f, maxV = 1.f;
                         ParseUiFloat(node->Prop("min", "0"), minV);
                         ParseUiFloat(node->Prop("max", "1"), maxV);
-                        MutableState(pressed_id_).value = minV + t * (maxV - minV);
+                        auto& value = MutableState(pressed_id_).value;
+                        const float next = minV + t * (maxV - minV);
+                        if (value != next) result.visualChanged = true;
+                        value = next;
                     }
                 }
             }

@@ -6,6 +6,7 @@
 #include "Scripting/LuaBackend.h"
 #include "UI/UiRuntime.h"
 
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -23,6 +24,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    hud.AddImageSearchRoot(std::filesystem::path(argv[2]).parent_path().string());
     script::initialize();
     auto& lua = lua_backend::LuaBackend::instance();
     lua.initialize();
@@ -42,6 +44,18 @@ int main(int argc, char** argv)
         click.phase = ui::UiPointerPhase::Up;
         ok &= hud.ProcessPointer(click) && hud.ConsumeClicked() == "castLight";
         ok &= hud.ConsumeClicked().empty();
+        click.pos = {width - 108.f * scale, 62.f * scale};
+        click.phase = ui::UiPointerPhase::Down;
+        ok &= !hud.ProcessPointer(click);
+        hud.SetBindingLeaf("player.menuVisible", "true");
+        hud.LayoutAndBuild({width, 480.f * scale, scale, {}});
+        ok &= hud.ProcessPointer(click);
+        click.phase = ui::UiPointerPhase::Up;
+        ok &= hud.ProcessPointer(click) && hud.ConsumeClicked() == "saveCheckpoint";
+        for (const auto& diag : hud.Diagnostics()) ok &= diag.code.find("image.") != 0;
+        hud.SetBindingLeaf("player.menuVisible", "false");
+        hud.LayoutAndBuild({width, 480.f * scale, scale, {}});
+        ok &= !hud.ProcessPointer(click);
         auto& bus = script::script_event_bus::instance();
         bus.emit_portable_bytes("play.lightCreated", std::to_string(id));
         script::frame_tick(1.f / 60.f);

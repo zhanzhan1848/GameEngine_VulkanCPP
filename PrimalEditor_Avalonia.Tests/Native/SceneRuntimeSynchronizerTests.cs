@@ -205,6 +205,47 @@ public sealed class SceneRuntimeSynchronizerTests
         }
     }
 
+    [Fact]
+    public void PlayRobotAnimation_OnlyLoopsLocomotionAndCancelsGesturesOnMotion()
+    {
+        var animation = new PlayRobotAnimation();
+        animation.Reset(8);
+        RobotClip Tick(float speed = 0, bool input = false) => animation.Step(1f / 60, true, true, speed, input);
+        foreach (var gesture in new[] { RobotClip.Wave, RobotClip.Scan, RobotClip.Cast })
+        {
+            animation.Request(gesture);
+            Assert.Equal(gesture, Tick());
+            Assert.True(animation.GestureStarted);
+            Assert.Equal(gesture, Tick());
+            Assert.False(animation.GestureStarted);
+            animation.Request(gesture);
+            Assert.Equal(gesture, Tick());
+            Assert.True(animation.GestureStarted);
+            Assert.False(PlayRobotAnimation.Loops(gesture));
+            Assert.Equal(RobotClip.Idle, animation.Step(2.5f, true, true, 0, false));
+        }
+        animation.Request(RobotClip.Scan);
+        Assert.Equal(RobotClip.Scan, Tick());
+        Assert.Equal(RobotClip.Run, Tick(4.6f, true));
+        Assert.True(PlayRobotAnimation.Loops(RobotClip.Run));
+        Assert.Equal(RobotClip.Walk, Tick(2.4f, true));
+        Assert.Equal(RobotClip.Idle, Tick(0, true)); // blocked at a wall
+        Assert.Equal(RobotClip.Idle, Tick());
+        animation.Request(RobotClip.Wave);
+        Assert.Equal(RobotClip.Airborne, animation.Step(.01f, true, false, 4.6f, true));
+        Assert.Equal(RobotClip.Land, animation.Step(.01f, false, true, 0, false));
+        animation.Reset(8, animation.LandingTime, RobotClip.Land);
+        Assert.Equal(RobotClip.Land, Tick());
+        Assert.Equal(RobotClip.Idle, animation.Step(.33f, true, true, 0, false));
+        animation.Request(RobotClip.Scan);
+        animation.CancelGesture();
+        Assert.Equal(RobotClip.Idle, Tick());
+        animation.Reset(4);
+        animation.Request(RobotClip.Wave);
+        Assert.Equal(RobotClip.Idle, Tick());
+        Assert.Equal(RobotClip.Walk, Tick(4.6f, true));
+    }
+
     [SponzaFact]
     public void NativeSponzaCastLifecycle() => RunSponza((sync, bridge, loaded) =>
     {
@@ -234,6 +275,8 @@ public sealed class SceneRuntimeSynchronizerTests
         Assert.False(sync.QueuePlayLight());
         Step();
         Assert.Null(sync.PlayLightMessage);
+        Assert.Equal((uint)RobotClip.Cast, sync.PlayAnimationClip);
+        Assert.True(sync.PlayAnimation.GestureStarted);
         Assert.Equal(80, sync.PlayMana);
         var orb = Assert.Single(sync.PlayLights);
         Assert.False(orb.Landed);
@@ -264,6 +307,7 @@ public sealed class SceneRuntimeSynchronizerTests
         Assert.True(sync.QueuePlayLight());
         Step();
         Assert.Equal("蓝量不足", sync.PlayLightMessage);
+        Assert.False(sync.PlayAnimation.GestureStarted);
         Assert.Equal(0, sync.PlayMana);
         Assert.Equal(live, sync.PlayLights.Select(light => light.Entity));
         sync.EndPlay();
@@ -273,6 +317,19 @@ public sealed class SceneRuntimeSynchronizerTests
         Assert.Equal(100, sync.PlayMana);
         Assert.Empty(sync.PlayLights);
         Assert.Null(sync.PlayLightMessage);
+        Assert.Equal((uint)RobotClip.Idle, sync.PlayAnimationClip);
+        sync.PlayAnimation.Request(RobotClip.Wave);
+        Step();
+        Assert.Equal((uint)RobotClip.Wave, sync.PlayAnimationClip);
+        sync.PlayAnimation.Request(RobotClip.Scan);
+        Step();
+        Assert.Equal((uint)RobotClip.Scan, sync.PlayAnimationClip);
+        sync.StepPlayCharacter(EditorSimulationClock.StepSeconds, 1, 0, false, run: true);
+        Assert.InRange(sync.PlayHorizontalSpeed, 4.59f, 4.61f);
+        Assert.Equal((uint)RobotClip.Run, sync.PlayAnimationClip);
+        sync.StepPlayCharacter(EditorSimulationClock.StepSeconds, 1, 0, false);
+        Assert.InRange(sync.PlayHorizontalSpeed, 2.39f, 2.41f);
+        Assert.Equal((uint)RobotClip.Walk, sync.PlayAnimationClip);
     });
 
     [SponzaFact]
@@ -314,8 +371,8 @@ public sealed class SceneRuntimeSynchronizerTests
             {
                 NativeEngineBridge.PipelineApplyModePreset(0);
                 NativeEngineBridge.PipelineSetEditorMode(true);
-                var hud = File.ReadAllText(SceneRuntimeSynchronizer.PlayAssetPath(project.Path, "DefaultPlay.pui.json"));
-                Assert.Equal(1u, UiRuntimeNative.PlayLoadDocument(hud));
+                var hud = SceneRuntimeSynchronizer.PlayAssetPath(project.Path, "DefaultPlay.pui.json");
+                Assert.Equal(1u, UiRuntimeNative.PlayLoadDocumentFile(hud));
                 UiRuntimeNative.PlaySetBinding("player.mana", sync.PlayMana.ToString());
                 UiRuntimeNative.PlaySetBinding("player.manaText", $"蓝量 {sync.PlayMana}");
                 UiRuntimeNative.PlayLayout(320, 240, 1);
@@ -325,9 +382,9 @@ public sealed class SceneRuntimeSynchronizerTests
                 var path = slot + "." + phase + ".png";
                 Assert.True(NativeEngineBridge.SaveRenderTargetAsPng(target, path));
                 using var image = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgb24>(path);
-                var width = Enumerable.Range(12, 90).Count(x =>
-                    image[x, 36] is { R: >= 73 and <= 77, G: >= 183 and <= 187, B: >= 242 and <= 246 });
-                Assert.InRange(width, 70, 74);
+                var width = Enumerable.Range(45, 73).Count(x =>
+                    image[x, 33] is { R: >= 83 and <= 87, G: >= 231 and <= 235, B: >= 247 and <= 251 });
+                Assert.Equal(52, width);
                 // The HUD stays upright even if the 3D camera is inverted.
                 var padPixels = 0;
                 for (var y = 185; y < 240; ++y)
@@ -397,7 +454,28 @@ public sealed class SceneRuntimeSynchronizerTests
             for (int i = 0; i < 8; ++i) Step(1);
             Assert.False(sync.PlayCheckpoint(false, aspect));
             Assert.Contains("静止", sync.PlayLightMessage);
+            Step();
+            sync.PlayAnimation.Request(RobotClip.Scan);
             for (int i = 0; i < 8; ++i) Step();
+            Assert.Equal((uint)RobotClip.Scan, sync.PlayAnimationClip);
+            var scanRemaining = sync.PlayAnimation.GestureRemaining;
+            Assert.Equal(1u, GameplayNative.GetEntityAnimationState(sync.PlayPlayer, out float scanTime, out _, out _, out uint scanLoop));
+            Assert.True(scanTime > 0);
+            Assert.Equal(0u, scanLoop);
+            Assert.True(sync.PlayCheckpoint(false, aspect), sync.PlayLightMessage);
+            Step();
+            Assert.True(sync.PlayCheckpoint(true, aspect), sync.PlayLightMessage);
+            Assert.Equal(scanRemaining, sync.PlayAnimation.GestureRemaining);
+            Assert.Equal(1u, GameplayNative.GetEntityAnimationState(sync.PlayPlayer, out float resumedTime, out _, out _, out scanLoop));
+            Assert.Equal(scanTime, resumedTime);
+            Assert.Equal(0u, scanLoop);
+            Step();
+            Assert.Equal((uint)RobotClip.Scan, sync.PlayAnimationClip);
+            Assert.False(sync.PlayAnimation.GestureStarted);
+            Assert.True(sync.PlayAnimation.GestureRemaining < scanRemaining);
+            sync.PlayAnimation.CancelGesture();
+            for (int i = 0; i < 8; ++i) Step();
+            Assert.Equal((uint)RobotClip.Idle, sync.PlayAnimationClip);
             Assert.Equal(1u, GameplayNative.GetEntityAnimationState(sync.PlayPlayer, out float idleTime, out _, out _, out _));
             Assert.True(idleTime > 0);
             Assert.True(sync.PlayCheckpoint(false, aspect), sync.PlayLightMessage);

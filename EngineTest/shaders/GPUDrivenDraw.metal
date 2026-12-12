@@ -138,7 +138,7 @@ struct VertexElement {
 
 struct VertexOut {
     float4 position [[position]];
-    float3 color;
+    float faceSign [[flat]];
 
     // 🔥 NEW: Material sampling fields
     float2 uv;
@@ -205,7 +205,7 @@ vertex VertexOut gpu_driven_vertex_shader(
     if (vertexID >= actualVertexCount) {
         // Emit degenerate geometry for padding vertices
         out.position = float4(0.0, 0.0, 0.0, 0.0);
-        out.color = float3(0.0, 0.0, 0.0);
+        out.faceSign = 1.0f;
         return out;
     }
 
@@ -232,9 +232,6 @@ vertex VertexOut gpu_driven_vertex_shader(
 
     // UV coordinates (flip Y axis for Metal texture coordinate system)
     float2 uv = float2(element.uv.x, 1.0 - element.uv.y);
-
-    // Normal rendering
-    out.color = float3(1.0, 1.0, 1.0); // Default white
 
     // 4. Transform using instance world matrix
     float4 worldPos = instance.world_matrix * float4(pos, 1.0);
@@ -282,7 +279,14 @@ vertex VertexOut gpu_driven_vertex_shader(
     out.tangent = worldTangent;
     out.bitangent = worldBitangent;
     out.worldPosition = worldPos.xyz;
-    out.color = float3(1.0, 1.0, 1.0);
+    // Metal's screen Y points down. The sign of cross(dPdy, dPdx) is
+    // fixed by the camera basis and projection, even across folded cloth.
+    const float3x3 viewBasis(uniforms.view_matrix[0].xyz, uniforms.view_matrix[1].xyz,
+                            uniforms.view_matrix[2].xyz);
+    const float forward = uniforms.proj_matrix[2].w != 0.0f ? uniforms.proj_matrix[2].w : viewPos.z;
+    const float orientation = determinant(viewBasis) * uniforms.proj_matrix[0].x *
+                              uniforms.proj_matrix[1].y * forward;
+    out.faceSign = orientation > 0.0f ? -1.0f : 1.0f;
 
     return out;
 }
@@ -342,19 +346,11 @@ fragment GBufferOutput gpu_driven_fragment_shader(
 
     out.albedo = float4(baseColor, 1.0);
 
-    // Orient the geometric normal towards the eye in either view convention
-    // (RH Sponza and LH PrimalPlayer). Orthographic rays are parallel to view Z;
-    // perspective rays pass through the eye.
     float3 sourceN = normalize(in.normal);
     float3 T = normalize(in.tangent);
     float handedness = dot(cross(sourceN, T), in.bitangent) < 0.0f ? -1.0f : 1.0f;
     float3 N = sourceN;
-    float3 geometricNormal = cross(dfdy(in.worldPosition), dfdx(in.worldPosition));
-    float3 viewPos = (uniforms.view_matrix * float4(in.worldPosition, 1.0f)).xyz;
-    float3 viewGeom = (uniforms.view_matrix * float4(geometricNormal, 0.0f)).xyz;
-    float3 toEye = (uniforms.proj_matrix[3].w != 0.0f) ? float3(0.0f, 0.0f, -viewPos.z) : -viewPos;
-    if (dot(viewGeom, toEye) < 0.0f) geometricNormal = -geometricNormal;
-    geometricNormal = normalize(geometricNormal);
+    float3 geometricNormal = cross(dfdy(in.worldPosition), dfdx(in.worldPosition)) * in.faceSign;
     if (dot(N, geometricNormal) < 0.0f) N = -N;
     float3 B = normalize(cross(N, T)) * handedness;
 
@@ -382,6 +378,10 @@ fragment GBufferOutput gpu_driven_fragment_shader(
         // No normal texture — use vertex normal
         out.normal = float4(N * 0.5 + 0.5, 1.0);
     }
+
+    // Keep opacity and thin-surface transmission independent of the emission mask.
+    if ((material_flags & 4u) && albedo_sample.a < 0.5f) discard_fragment();
+    if (material_flags & 2u) out.normal.a = albedo_sample.a;
 
     // ORM: Sample texture if available, otherwise use material scalar factors
     float occlusion = 1.0;
@@ -492,12 +492,7 @@ fragment GBufferSurfaceOutput gpu_driven_surface_fragment_shader(
     float3 T = normalize(in.tangent);
     float handedness = dot(cross(sourceN, T), in.bitangent) < 0.0f ? -1.0f : 1.0f;
     float3 N = sourceN;
-    float3 geometricNormal = cross(dfdy(in.worldPosition), dfdx(in.worldPosition));
-    float3 viewPos = (uniforms.view_matrix * float4(in.worldPosition, 1.0f)).xyz;
-    float3 viewGeom = (uniforms.view_matrix * float4(geometricNormal, 0.0f)).xyz;
-    float3 toEye = (uniforms.proj_matrix[3].w != 0.0f) ? float3(0.0f, 0.0f, -viewPos.z) : -viewPos;
-    if (dot(viewGeom, toEye) < 0.0f) geometricNormal = -geometricNormal;
-    geometricNormal = normalize(geometricNormal);
+    float3 geometricNormal = cross(dfdy(in.worldPosition), dfdx(in.worldPosition)) * in.faceSign;
     if (dot(N, geometricNormal) < 0.0f) N = -N;
     float3 B = normalize(cross(N, T)) * handedness;
 
@@ -528,6 +523,9 @@ fragment GBufferSurfaceOutput gpu_driven_surface_fragment_shader(
     } else {
         out.normal = float4(N * 0.5f + 0.5f, 1.0f);
     }
+
+    if ((material_flags & 4u) && albedo_sample.a < 0.5f) discard_fragment();
+    if (material_flags & 2u) out.normal.a = albedo_sample.a;
 
     float occlusion = 1.0f;
     float roughness = roughness_factor;

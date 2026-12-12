@@ -3,12 +3,38 @@
 The default viewport robot has a separate content-addressed inventory in
 `robot.json`. Its two source GLBs were read back from the R2 development URL
 and verified by SHA-256 on 2026-12-11. The body contains the walk clip. The
-idle, airborne, and landing clips can be regenerated from the same body GLB.
+Play cooker keeps walk, idle, airborne and land at indices 0–3 and adds
+wave (4), scan (5), cast (6) and the matching Meshy run (7). It packs the
+robot's top-origin glTF maps for the viewport's inverted V coordinate, with
+sRGB base color, linear normal and ORM, and a satin armor finish.
+The source GLB has no emission map. The cooker projects two cyan eye strips
+and a chest lamp from the bind pose into UV space. Only the tagged opaque
+albedo texture stores inverse emission in linear alpha. Rebuild the engine
+and recook the kit together to enable the lamps.
 
 ```sh
 python3 scripts/fetch_assets.py --manifest asset-manifests/robot.json fetch sponza-play-p0 --source https://pub-e0a46516544c4038bea407d5fe82f92a.r2.dev
-python3 scripts/robot_play_poses.py EngineTest/assets/robots/robot_v1_zoned.glb EngineTest/assets/robots/robot_v1_play.glb
-python3 scripts/robot_asset_verify.py --glb EngineTest/assets/robots/robot_v1_play.glb --min-clips 4 --require-textures
+python3 scripts/robot_play_poses.py EngineTest/assets/robots/robot_v1_zoned.glb EngineTest/assets/robots/robot_v1_play.glb --run EngineTest/assets/robots/meshy_run.glb
+python3 scripts/robot_asset_verify.py --glb EngineTest/assets/robots/robot_v1_play.glb --min-clips 8 --require-textures
+python3 scripts/prepare_default_play.py --robot EngineTest/assets/robots/robot_v1_zoned.glb --run EngineTest/assets/robots/meshy_run.glb --contenttools Darwin/DebugEditor/libContentTools.dylib --output Darwin/DefaultPlay
+dotnet build PrimalEditor_Avalonia -c DebugEditor -p:PrimalDefaultPlayContent="$PWD/Darwin/DefaultPlay"
+```
+
+The last two commands package the kit for macOS. A project's own
+`Content/DefaultPlay` takes precedence. To update a project with custom
+gameplay or UI, copy only the `.mesh`, `.skel`, `.anims` and `.texture`
+files from `Darwin/DefaultPlay` into that folder.
+With the Play viewport focused, hold Shift while moving to run, press F to
+wave or R to scan while stationary, and press Q to cast a light.
+
+For a separate playable sample, fetch the `sponza-play-p1` group from
+`sponza.json` and run the cooker with these options. Open
+`projects_test/SponzaRobot/Sponza.primal` and choose Run → Render Surface.
+Both `--sponza` and `--robot-showcase` build this same long-axis gallery view.
+Press Esc for checkpoint controls. Keep the HUD PNGs beside the PUI document.
+
+```sh
+python3 scripts/prepare_default_play.py --robot EngineTest/assets/robots/robot_v1_zoned.glb --run EngineTest/assets/robots/meshy_run.glb --contenttools Darwin/DebugEditor/libContentTools.dylib --output projects_test/SponzaRobot/Content/DefaultPlay --robot-showcase EngineTest/assets/SponzaTangentFrames.model
 ```
 
 `sponza.json` records 80 original objects uploaded to the R2 bucket `gameengine-vulkancpp` and verified by full SHA-256 readback on 2026-11-20. The content-addressed keys and hashes pin the distributed bytes; they do not imply permission to redistribute publicly. Verify source and license before any public release. The PNG set conservatively includes the existing Sponza texture directory; actual material/normal/ORM paths depend on the model and runtime options, so this is not a claim that every file is consumed.

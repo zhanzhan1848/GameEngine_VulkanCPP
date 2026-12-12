@@ -166,7 +166,8 @@ fn fragmentLighting_v3(in: VSOut) -> LightingOut {
 
     // Sample GBuffer.
     let albedo = textureSampleLevel(albedoTex, defaultSampler, uv, 0.0).rgb;
-    let normalEnc = textureSampleLevel(normalTex, defaultSampler, uv, 0.0).rgb;
+    let normalSample = textureSampleLevel(normalTex, defaultSampler, uv, 0.0);
+    let normalEnc = normalSample.rgb;
     let N = normalize(normalEnc * 2.0 - 1.0);
     let orm = textureSampleLevel(ormTex, defaultSampler, uv, 0.0).rgb;
     let ao = orm.r;
@@ -223,7 +224,7 @@ fn fragmentLighting_v3(in: VSOut) -> LightingOut {
     let specular_ibl = prefilteredColor * (F_ibl * brdf.x + brdf.y);
 
     let ambient = (diffuse_ibl + specular_ibl) * ao;
-    let color = Lo + ambient;
+    let color = Lo + ambient + albedo * (3.0 * saturate(1.0 - normalSample.a));
 
     out.color = vec4<f32>(color, 1.0);
     return out;

@@ -40,6 +40,9 @@ namespace primal::content
 			is_cube_map = 0x10,
 			is_volume_map = 0x20,
 			is_srgb = 0x40,
+			// Opaque base color. Alpha stores 1 - emission strength / 3.
+			inverse_emission_mask = 0x80,
+			alpha_clip = 0x100, // Base-color alpha below 0.5 cuts out the surface.
 		};
 	};
 
@@ -87,6 +90,7 @@ namespace primal::content
     void shutdown();
 
     // RHI Forwarding Helpers
+    u32 get_texture_flags(id::id_type texture_id);
     graphics::rhi::ResourceHandle get_rhi_texture_handle(id::id_type id);
     std::shared_ptr<const graphics::ray_geometry::MeshBLAS> get_rhi_mesh_blas(id::id_type id);
     bool get_rhi_mesh_asset(id::id_type id, graphics::rhi::RHIMeshAsset& asset);

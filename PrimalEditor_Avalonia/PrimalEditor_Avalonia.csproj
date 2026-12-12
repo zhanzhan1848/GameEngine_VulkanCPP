@@ -49,9 +49,14 @@
     <InternalsVisibleTo Include="PrimalEditor_Avalonia.Tests" />
   </ItemGroup>
 
+  <!-- Keep locally cooked Play assets in ordinary incremental builds, including
+       builds triggered by dotnet test. An explicit package still takes priority. -->
+  <PropertyGroup Condition="'$(PrimalDefaultPlayContent)' == '' And Exists('$(MSBuildThisFileDirectory)../Darwin/DefaultPlay/robot_v1_play.mesh')">
+    <PrimalDefaultPlayContent>$(MSBuildThisFileDirectory)../Darwin/DefaultPlay</PrimalDefaultPlayContent>
+  </PropertyGroup>
   <ItemGroup Condition="'$(PrimalDefaultPlayContent)' != ''">
     <Content Include="$(PrimalDefaultPlayContent)/*"
-             Exclude="$(PrimalDefaultPlayContent)/DefaultPlay.lua;$(PrimalDefaultPlayContent)/DefaultPlay.pui.json;$(PrimalDefaultPlayContent)/LightOrb.prefab"
+             Exclude="$(PrimalDefaultPlayContent)/DefaultPlay.lua;$(PrimalDefaultPlayContent)/DefaultPlay.pui.json;$(PrimalDefaultPlayContent)/LightOrb.prefab;$(PrimalDefaultPlayContent)/Hud*.png"
              Link="Content/DefaultPlay/%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

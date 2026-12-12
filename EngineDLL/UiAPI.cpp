@@ -31,11 +31,14 @@ namespace
         return p ? static_cast<primal::graphics::StandardRenderPipeline*>(p) : nullptr;
     }
 
-    std::string ReadAll(const char* path)
+    std::string ReadAll(const char* path, std::string& imageRoot)
     {
         if (!path) return {};
-        std::ifstream f(path, std::ios::binary);
+        const auto file = std::filesystem::u8path(path);
+        std::ifstream f(file, std::ios::binary);
         if (!f) return {};
+        const auto parent = file.parent_path().u8string();
+        imageRoot.assign(reinterpret_cast<const char*>(parent.data()), parent.size());
         std::ostringstream ss;
         ss << f.rdbuf();
         return ss.str();
@@ -100,6 +103,15 @@ EDITOR_INTERFACE std::uint32_t UiPlayLoadDocumentJson(const char* utf8_json)
     return 1;
 }
 
+EDITOR_INTERFACE std::uint32_t UiPlayLoadDocumentFile(const char* path)
+{
+    std::string imageRoot;
+    const auto json = ReadAll(path, imageRoot);
+    if (json.empty() || !UiPlayLoadDocumentJson(json.c_str())) return 0;
+    g_play_hud->AddImageSearchRoot(imageRoot);
+    return 1;
+}
+
 EDITOR_INTERFACE void UiPlayUnloadDocument(void)
 {
     if (!g_play_hud) return;
@@ -152,22 +164,15 @@ EDITOR_INTERFACE std::uint32_t UiPlayProcessPointer(float x, float y, std::uint3
 
 EDITOR_INTERFACE std::uint32_t UiLoadDocumentFile(const char* path)
 {
-    const std::string json = ReadAll(path);
+    std::string imageRoot;
+    const auto json = ReadAll(path, imageRoot);
     if (json.empty())
     {
         std::fprintf(stderr, "[UiAPI] LoadDocumentFile missing/empty: %s\n", path ? path : "(null)");
         return 0;
     }
     const std::uint32_t ok = UiLoadDocumentJson(json.c_str());
-    if (ok && g_ui && path)
-    {
-        // 相对 image 路径以 .pui.json 同目录为搜索根（error_code，兼容 -fno-exceptions）。
-        std::error_code ec;
-        const auto parent = std::filesystem::path(path).parent_path();
-        if (!parent.empty())
-            g_ui->AddImageSearchRoot(parent.string());
-        (void)ec;
-    }
+    if (ok) g_ui->AddImageSearchRoot(imageRoot);
     return ok;
 }
 

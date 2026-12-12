@@ -6,6 +6,9 @@
 
 // STATIC：与 Engine 其它 TU 的 stb_image 实现隔离，避免 ODR。
 #define STB_IMAGE_STATIC
+#ifdef _WIN32
+#define STBI_WINDOWS_UTF8
+#endif
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
@@ -17,9 +20,10 @@ namespace primal::ui
     {
         if (root.empty()) return;
         std::error_code ec;
-        fs::path p = fs::absolute(fs::path(root), ec);
-        if (ec) p = fs::path(root);
-        const std::string s = p.lexically_normal().string();
+        const auto input = fs::u8path(root);
+        const auto absolute = fs::absolute(input, ec);
+        const auto encoded = (ec ? input : absolute).lexically_normal().u8string();
+        const std::string s(reinterpret_cast<const char*>(encoded.data()), encoded.size());
         if (std::find(search_roots_.begin(), search_roots_.end(), s) == search_roots_.end())
             search_roots_.push_back(s);
     }
@@ -46,24 +50,25 @@ namespace primal::ui
     std::string UiImageStore::ResolvePath(const char* path) const
     {
         if (!path || !*path) return {};
-        const fs::path in(path);
+        const auto in = fs::u8path(path);
         std::error_code ec;
-        if (in.is_absolute())
-        {
-            if (fs::is_regular_file(in, ec))
-                return fs::absolute(in, ec).lexically_normal().string();
-            return {};
-        }
-        // 相对：先试 cwd，再试搜索根。
+        fs::path resolved;
+        // Relative images use the working directory first, then the document's roots.
         if (fs::is_regular_file(in, ec))
-            return fs::absolute(in, ec).lexically_normal().string();
-        for (const auto& root : search_roots_)
+            resolved = in;
+        else if (!in.is_absolute())
         {
-            const fs::path cand = fs::path(root) / in;
-            if (fs::is_regular_file(cand, ec))
-                return fs::absolute(cand, ec).lexically_normal().string();
+            for (const auto& root : search_roots_)
+            {
+                auto candidate = fs::u8path(root) / in;
+                if (!fs::is_regular_file(candidate, ec)) continue;
+                resolved = candidate;
+                break;
+            }
         }
-        return {};
+        if (resolved.empty()) return {};
+        const auto encoded = fs::absolute(resolved, ec).lexically_normal().u8string();
+        return {reinterpret_cast<const char*>(encoded.data()), encoded.size()};
     }
 
     int UiImageStore::RegisterRgba(const char* key, int width, int height, const std::uint8_t* rgba)

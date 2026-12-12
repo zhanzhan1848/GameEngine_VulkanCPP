@@ -525,19 +525,21 @@ bool D3D12Texture::createDescriptors() {    D3D12Device& dev = static_cast<D3D12
         if (uavSlot_ == D3D12DescriptorHeapManager::kInvalidSlot) return false;
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
         uavDesc.Format = static_cast<DXGI_FORMAT>(dxgiFull);
-        const bool viewArrayed = viewMode_ && viewDesc_.arraySize > 1;
+        // Like the RTV, a cube UAV addresses the native six-layer texture even
+        // when the caller described a single cube.
+        const auto nativeLayers = GetNativeDesc().DepthOrArraySize;
         if (texDesc_.type == TextureType::Texture3D) {
             uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
             uavDesc.Texture3D.MipSlice = viewMode_ ? viewDesc_.mostDetailedMip : 0;
             uavDesc.Texture3D.FirstWSlice = viewMode_ ? viewDesc_.firstArraySlice : 0;
             uavDesc.Texture3D.WSize = viewMode_ ? viewDesc_.arraySize
                                                  : texDesc_.size.z;
-        } else if (texDesc_.arraySize > 1 || viewArrayed) {
+        } else if (nativeLayers > 1) {
             uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
             uavDesc.Texture2DArray.MipSlice = viewMode_ ? viewDesc_.mostDetailedMip : 0;
             uavDesc.Texture2DArray.FirstArraySlice = viewMode_ ? viewDesc_.firstArraySlice : 0;
             uavDesc.Texture2DArray.ArraySize = viewMode_ ? viewDesc_.arraySize
-                                                          : texDesc_.arraySize;
+                                                          : nativeLayers;
             uavDesc.Texture2DArray.PlaneSlice = 0;
         } else {
             uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;

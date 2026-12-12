@@ -13,6 +13,9 @@ public static class UiRuntimeNative
     [DllImport("PrimalEngine", EntryPoint = "UiPlayLoadDocumentJson", CallingConvention = CallingConvention.Cdecl)]
     internal static extern uint PlayLoadDocument([MarshalAs(UnmanagedType.LPUTF8Str)] string json);
 
+    [DllImport("PrimalEngine", EntryPoint = "UiPlayLoadDocumentFile", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint PlayLoadDocumentFile([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+
     [DllImport("PrimalEngine", EntryPoint = "UiPlayUnloadDocument", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void PlayUnloadDocument();
 

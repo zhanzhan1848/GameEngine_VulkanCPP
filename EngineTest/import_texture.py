@@ -13,7 +13,7 @@ import array
 import os
 import sys
 import zlib
-from enum import IntEnum
+from enum import IntEnum, IntFlag
 from PIL import Image
 
 class MTLPixelFormat(IntEnum):
@@ -157,7 +157,7 @@ class MTLPixelFormat(IntEnum):
     MTLPixelFormatBGR10_XR = 554
     MTLPixelFormatBGR10_XR_sRGB = 555
 
-class TextureFlags(IntEnum):
+class TextureFlags(IntFlag):
     IsHDR = 0x01
     HasAlpha = 0x02
     IsPremultipliedAlpha = 0x04
@@ -165,6 +165,8 @@ class TextureFlags(IntEnum):
     IsCubeMap = 0x10
     IsVolumeMap = 0x20
     IsSRGB = 0x40
+    InverseEmissionMask = 0x80
+    AlphaClip = 0x100
 
 class TextureDimension(IntEnum):
     Texture2D = 0

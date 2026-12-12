@@ -67,7 +67,7 @@ struct LightParameters
 
     int lightType;        // 1: Point, 2: Spot
     int shadowIndex;      // -1: No shadow, >=0: Index
-    float padding;        // Padding to 16 bytes
+    float photometric;    // Physical inverse-square falloff. Same slot as the legacy pad.
     math::m4x4 viewProjection; // Spot Light Shadow Matrix
 };
 
@@ -86,7 +86,8 @@ struct DirectionalLightParameters
 struct ForwardLightBuffer {
     u32 directionalLightCount;
     u32 punctualLightCount;
-    u32 padding[2];
+    u32 enableIBL;
+    u32 padding;
     DirectionalLightParameters directionalLights[4]; // Max 4 directional lights
     LightParameters lights[128]; // Max 128 punctual lights
 };
@@ -99,6 +100,7 @@ static_assert(offsetof(LightParameters, position) == 0, "LightParameters.positio
 static_assert(offsetof(LightParameters, direction) == 32, "LightParameters.direction offset mismatch");
 static_assert(offsetof(LightParameters, color) == 64, "LightParameters.color offset mismatch");
 static_assert(offsetof(LightParameters, attenuation) == 96, "LightParameters.attenuation offset mismatch");
+static_assert(offsetof(LightParameters, photometric) == 124, "LightParameters.photometric offset mismatch");
 static_assert(offsetof(LightParameters, viewProjection) == 128, "LightParameters.viewProjection offset mismatch");
 
 } // namespace primal::graphics::rhi

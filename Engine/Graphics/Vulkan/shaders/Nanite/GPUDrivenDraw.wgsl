@@ -426,7 +426,11 @@ fn gpu_driven_fragment_shader(in: VSOutput, @builtin(front_facing) is_front: boo
             world_normal = normalize(tbn * tangent_normal);
         }
     }
-    out.normal = vec4<f32>(world_normal * 0.5 + 0.5, 1.0);
+    // Bit 2 enables cutout only on explicitly tagged albedos.
+    if ((mat.flags & 4u) != 0u && albedo_sample.a < 0.5) { discard; }
+    // Bit 1 tags opaque albedo alpha as 1 - emission weight.
+    let non_emissive = select(1.0, albedo_sample.a, (mat.flags & 2u) != 0u);
+    out.normal = vec4<f32>(world_normal * 0.5 + 0.5, non_emissive);
 
     // === ORM ===
     var occlusion = 1.0;

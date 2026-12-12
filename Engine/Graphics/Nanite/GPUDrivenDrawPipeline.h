@@ -158,7 +158,8 @@ public:
     u32 RegisterEditorMaterial(rhi::ResourceHandle albedo_tex,
                                rhi::ResourceHandle normal_tex,
                                rhi::ResourceHandle orm_tex,
-                               std::shared_ptr<const WorldSurfaceMaterial> surface = {});
+                               std::shared_ptr<const WorldSurfaceMaterial> surface = {},
+                               u32 flags = 0);
 
     u32 RegisterContentMaterial(const std::array<u32, 3>& textureIds,
                                 std::shared_ptr<const WorldSurfaceMaterial> surface);
@@ -575,7 +576,8 @@ private:
     std::vector<std::optional<std::array<u32, 3>>> content_material_textures_;
     u32 editor_material_revision_{};
 
-    u32 AppendEditorMaterial(u32 albedo, u32 normal, u32 orm, std::shared_ptr<const WorldSurfaceMaterial> surface);
+    u32 AppendEditorMaterial(u32 albedo, u32 normal, u32 orm, std::shared_ptr<const WorldSurfaceMaterial> surface,
+                             u32 flags);
     u32 editor_material_count_{ 1 };   // 记录 0 = 白模默认，注册材质从 1 开始
     std::vector<u32> editor_material_words_;
     std::vector<std::shared_ptr<const WorldSurfaceMaterial>> editor_surfaces_{1};

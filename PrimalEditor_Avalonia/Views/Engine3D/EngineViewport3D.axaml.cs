@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using Avalonia;
@@ -127,11 +126,21 @@ public partial class EngineViewport3D : UserControl
         {
             _inputCapture.PointerPressed += OnPointerPressed;
             _inputCapture.PointerMoved += OnPointerMoved;
+            _inputCapture.PointerExited += (_, _) =>
+            {
+                if (_playHud && _playPointer == null) ProcessPlayHudPointer(new Point(-1, -1), 0);
+            };
             _inputCapture.PointerReleased += OnPointerReleased;
             _inputCapture.PointerWheelChanged += OnPointerWheelChanged;
         }
         KeyDown += OnKeyDown;
-        KeyUp += (_, e) => { if (_runtimePreview) e.Handled = _playKeys.Remove(e.Key); };
+        KeyUp += (_, e) =>
+        {
+            if (!_runtimePreview) return;
+            e.Handled = _playKeys.Remove(e.Key);
+            if (e.Key is Key.LeftShift or Key.RightShift)
+                _playShiftHeld = _playKeys.Contains(Key.LeftShift) || _playKeys.Contains(Key.RightShift);
+        };
         LostFocus += (_, _) => { if (_runtimePreview) ReleasePlayInput(); };
         Focusable = true;
     }
@@ -481,7 +490,7 @@ public partial class EngineViewport3D : UserControl
         var side = (_playKeys.Contains(Key.D) ? 1 : 0) - (_playKeys.Contains(Key.A) ? 1 : 0);
         var (sin, cos) = MathF.SinCos(_playViewYaw);
         session.StepPlayCharacter(stepSeconds, sin * forward - cos * side,
-            cos * forward + sin * side, _playJumpPressed);
+            cos * forward + sin * side, _playJumpPressed, _playShiftHeld);
         _playJumpPressed = false;
         ++_playStep;
         RuntimeStepCompleted?.Invoke(_playStep, stepSeconds, world);
@@ -1165,6 +1174,7 @@ public partial class EngineViewport3D : UserControl
         {
             if (point.Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonPressed && _playPointer == null)
             {
+                Focus();
                 if (ProcessPlayHudPointer(point.Position, 1))
                 {
                     _playHudPointer = e.Pointer;
@@ -1172,12 +1182,11 @@ public partial class EngineViewport3D : UserControl
                     e.Handled = true;
                     return;
                 }
-                Focus();
+                SetPlayMenuVisible(false);
                 _playPointer = e.Pointer;
                 _lastPointer = point.Position;
                 e.Pointer.Capture(_inputCapture is not null ? _inputCapture : this);
                 if (_inputCapture != null) _inputCapture.Cursor = _hiddenPlayCursor;
-                ShowPlayHint("按 Esc 释放鼠标");
             }
             e.Handled = true;
             return;
@@ -1605,13 +1614,22 @@ public partial class EngineViewport3D : UserControl
     {
         if (_runtimePreview)
         {
-            if (e.Key == Key.Escape)
+            if (e.Key == Key.Escape && !_playKeys.Contains(Key.Escape))
+            {
                 ReleasePlayInput();
-            else if (_playPointer != null && e.Key is (Key.W or Key.A or Key.S or Key.D or Key.Space or Key.Q) &&
+                _playKeys.Add(Key.Escape); // Suppress repeats until key-up.
+                SetPlayMenuVisible(!_playMenuVisible);
+            }
+            else if (_playPointer != null && e.Key is (Key.W or Key.A or Key.S or Key.D or Key.Space or Key.Q
+                         or Key.F or Key.R or Key.LeftShift or Key.RightShift) &&
                      _playKeys.Add(e.Key))
             {
+                // Shift may have been pressed before the viewport captured input.
+                _playShiftHeld = e.Key is Key.LeftShift or Key.RightShift || e.KeyModifiers.HasFlag(KeyModifiers.Shift);
                 if (e.Key == Key.Space) _playJumpPressed = true;
                 if (e.Key == Key.Q) _playWorld!.SceneSynchronizer.QueuePlayLight();
+                if (e.Key == Key.F) _playWorld!.SceneSynchronizer.PlayAnimation.Request(RobotClip.Wave);
+                if (e.Key == Key.R) _playWorld!.SceneSynchronizer.PlayAnimation.Request(RobotClip.Scan);
             }
             e.Handled = true;
             return;
@@ -1751,8 +1769,10 @@ public partial class EngineViewport3D : UserControl
     private Window? _playWindow;
     private readonly Cursor _hiddenPlayCursor = new(StandardCursorType.None);
     private readonly System.Collections.Generic.HashSet<Key> _playKeys = new();
+    private bool _playShiftHeld;
     private bool _playJumpPressed;
     private bool _playHud;
+    private bool _playMenuVisible;
     private int _playHudMana = -1;
     private string? _playHudMessage;
     private readonly byte[] _playHudClicked = new byte[32];
@@ -1762,6 +1782,15 @@ public partial class EngineViewport3D : UserControl
     public string? PlayHint => GetValue(PlayHintProperty);
 
     private void ShowPlayHint(string? text) => SetValue(PlayHintProperty, text);
+
+    private void SetPlayMenuVisible(bool visible)
+    {
+        if (!_playHud || _playMenuVisible == visible) return;
+        _playMenuVisible = visible;
+        UiRuntimeNative.PlaySetBinding("player.menuVisible", visible ? "true" : "false");
+        // A click can follow Esc before the next render tick. Publish its hit boxes now.
+        UpdatePlayHud(_playWorld!.SceneSynchronizer);
+    }
 
     private bool ProcessPlayHudPointer(Point point, uint phase)
     {
@@ -1795,6 +1824,8 @@ public partial class EngineViewport3D : UserControl
     private void UpdatePlayHud(SceneRuntimeSynchronizer session)
     {
         if (!_playHud) return;
+        bool firstLayout = _playHudMana < 0;
+        if (firstLayout) UiRuntimeNative.PlaySetBinding("player.menuVisible", "false");
         int playerMana = session.PlayMana;
         if (_playHudMana != playerMana)
         {
@@ -1803,11 +1834,15 @@ public partial class EngineViewport3D : UserControl
             UiRuntimeNative.PlaySetBinding("player.mana", mana);
             UiRuntimeNative.PlaySetBinding("player.manaText", $"蓝量 {mana}");
         }
-        if (_playHudMessage != session.PlayLightMessage)
+        // Keep the last result available to the CLI even after the HUD toast expires.
+        var message = Environment.TickCount64 - session.PlayLightMessageTick < 2500 ? session.PlayLightMessage : null;
+        if (firstLayout || _playHudMessage != message)
         {
-            _playHudMessage = session.PlayLightMessage;
-            UiRuntimeNative.PlaySetBinding("player.lightMessage", _playHudMessage ?? "");
-            UiRuntimeNative.PlaySetBinding("player.messageBackground", string.IsNullOrEmpty(_playHudMessage) ? "#00000000" : "#122334DE");
+            _playHudMessage = message;
+            bool visible = !string.IsNullOrEmpty(message);
+            UiRuntimeNative.PlaySetBinding("player.lightMessage", message ?? "");
+            UiRuntimeNative.PlaySetBinding("player.messageVisible", visible ? "true" : "false");
+            UiRuntimeNative.PlaySetBinding("player.messageBackground", visible ? "#122334DE" : "#00000000");
         }
         UiRuntimeNative.PlayLayout((uint)_renderTargetWidth, (uint)_renderTargetHeight,
             (float)(TopLevel.GetTopLevel(this)?.RenderScaling ?? 1));
@@ -1819,6 +1854,7 @@ public partial class EngineViewport3D : UserControl
         if (!_playHud) return;
         UiRuntimeNative.PlayUnloadDocument();
         _playHud = false;
+        _playMenuVisible = false;
         _playHudMana = -1;
         _playHudMessage = null;
     }
@@ -1835,11 +1871,10 @@ public partial class EngineViewport3D : UserControl
             hudPointer.Capture(null);
         }
         _playKeys.Clear();
+        _playShiftHeld = false;
         _playJumpPressed = false;
         _activeButton = MouseButton.None;
         if (_inputCapture != null) _inputCapture.Cursor = null;
-        if (_playWorld?.SceneSynchronizer.PlayHasCharacter == true)
-            ShowPlayHint("点击视口控制角色，按 Esc 释放鼠标");
     }
 
     private void OnPlayWindowDeactivated(object? sender, EventArgs e) => ReleasePlayInput();
@@ -1906,7 +1941,7 @@ public partial class EngineViewport3D : UserControl
             if (synchronizer.PlayHasCharacter)
             {
                 var hudPath = SceneRuntimeSynchronizer.PlayAssetPath(vm.Project.Path, "DefaultPlay.pui.json");
-                if (UiRuntimeNative.PlayLoadDocument(File.ReadAllText(hudPath)) == 0)
+                if (UiRuntimeNative.PlayLoadDocumentFile(hudPath) == 0)
                     throw new InvalidOperationException("无法加载试玩 HUD");
                 _playHud = true;
             }
@@ -1966,7 +2001,8 @@ public partial class EngineViewport3D : UserControl
         _runtimePreview = true;
         _playWindow = TopLevel.GetTopLevel(this) as Window;
         if (_playWindow != null) _playWindow.Deactivated += OnPlayWindowDeactivated;
-        ShowPlayHint(synchronizer.PlaySpawnWarning ?? "点击视口控制角色，按 Esc 释放鼠标");
+        ShowPlayHint(synchronizer.PlaySpawnWarning);
+        if (_playHud) Focus();
         _lastTimestamp = Stopwatch.GetTimestamp();
         EngineTick.Simulation.BeginPlay(this);
         EngineTick.Simulation.Reset(_lastTimestamp);
@@ -1977,9 +2013,10 @@ public partial class EngineViewport3D : UserControl
     private void BindPlayView(SceneRuntimeSynchronizer session)
     {
         _playKeys.Clear();
+        _playShiftHeld = false;
         _playJumpPressed = false;
         _playYaw = session.PlayFacing;
-        _playPitch = 0.16f;
+        _playPitch = 0.065f;
         // The viewport owns the HUD document. Resolve its bindings and the
         // camera against the newly assembled player before the next draw.
         _lookThroughSceneEntityId = session.PlayCamera;
@@ -2003,10 +2040,11 @@ public partial class EngineViewport3D : UserControl
         var aspect = (float)_renderTargetWidth / _renderTargetHeight;
         var vertical = MathF.Tan(SceneRuntimeSynchronizer.PlayCameraFov * 0.5f);
         // The ECS projection uses clip.w = 1 + view depth.
-        var distance = MathF.Max(_playBodyHeight / (1.2f * vertical), _playBodyWidth / (1.6f * vertical * aspect)) - 1f;
+        // Keep the reticle above the shoulders and show the full stride.
+        var distance = MathF.Max(_playBodyHeight / (0.76f * vertical), _playBodyWidth / (1.6f * vertical * aspect)) - 1f;
         // The ECS camera looks down its local -Z. Its +Z points from the
         // target back to the eye, opposite the player's +Z at startup.
-        var targetY = player.y + _playBodyHeight * 0.52f;
+        var targetY = player.y + _playBodyHeight * 1.11f;
         float bestDistance = 0;
         float bestYaw = _playYaw, bestPitch = _playPitch;
         float[] bestDirection = [-MathF.Sin(bestYaw), 0, -MathF.Cos(bestYaw)];

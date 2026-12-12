@@ -52,6 +52,11 @@ on:
       - 'scripts/prepare_default_play.py'
       - 'asset-manifests/sponza.json'
       - 'asset-manifests/robot.json'
+      - 'Engine/UI/**'
+      - 'scripts/robot_play_poses.py'
+      - 'scripts/robot_play_emission.py'
+      - 'PrimalEditor_Avalonia/Native/PlayRobotAnimation.cs'
+      - 'PrimalEditor_Avalonia/Native/INativeEngineBridgeLike.cs'
   workflow_dispatch:
 
 permissions:

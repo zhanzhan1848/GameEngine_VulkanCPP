@@ -117,8 +117,9 @@ fi
 #   PfxGetEmitterSchema — ParticleFX schema reflection (symptom: empty PFX palette)
 #   UiLoadDocumentJson  — runtime UI C ABI (symptom: editor ui.* CLI and Designer
 #                         preview fail with ENGINE_ERROR / NOT_READY)
+#   PhysicsCharacterStepEntityAtSpeed — Play sprint while holding Shift
 # When Darwin/Debug/ exports the anchor, fall back to it; when nothing does, warn.
-ENGINE_ABI_ANCHORS=(PfxGetEmitterSchema UiLoadDocumentJson)
+ENGINE_ABI_ANCHORS=(PfxGetEmitterSchema UiLoadDocumentJson UiPlayLoadDocumentFile PhysicsCharacterStepEntityAtSpeed)
 if [[ -d "$WT_DEBUG_DIR" ]]; then
   for anchor in "${ENGINE_ABI_ANCHORS[@]}"; do
     cfg_n=$(nm -gU "$WT_NATIVE_DIR/libEngineDLL.dylib" 2>/dev/null | grep -c "$anchor" || true)

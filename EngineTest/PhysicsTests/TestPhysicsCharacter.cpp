@@ -175,6 +175,15 @@ void test_viewport_capsule()
     sim::character_get_state(character, st);
     check(st.grounded && std::abs(st.position.y) < 0.03f, "Play publishes the foot anchor");
 
+    check(!sim::character_step(character, dt, 1, 1, false, -1.f), "Play rejects a negative speed");
+    sim::character_step(character, dt, 1, 1, false, 4.6f);
+    sim::character_get_state(character, st);
+    check(st.grounded && std::abs(st.horizontal_speed - 4.6f) < 0.01f,
+          "Play sprint uses the requested speed even on diagonals");
+    sim::character_step(character, dt, -1, -1, false);
+    sim::character_get_state(character, st);
+    check(std::abs(st.horizontal_speed - options.walk_speed) < 0.01f, "Play resumes the spawn speed");
+
     for (int i = 0; i < 63; ++i) sim::character_step(character, dt, 0, 1, false);
     sim::character_get_state(character, st);
     check(st.grounded && st.position.z > 2.1f && st.position.y > 0.19f && st.position.y < 0.28f,

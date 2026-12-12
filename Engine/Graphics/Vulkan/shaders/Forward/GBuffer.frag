@@ -62,6 +62,12 @@ void main() {
         outNormal = vec4(normalize(inWorldNormal) * 0.5 + 0.5, 1.0);
     }
 
+    // Opaque packed emission uses albedo alpha for 1 - mask, never opacity.
+    if (inInstanceBaseColor.a < 0.0) {
+        outAlbedo.a = 1.0;
+        outNormal.a = albedoSample.a;
+    }
+
     vec2 currentNDC = inCurrentPos.xy / inCurrentPos.w;
     vec2 previousNDC = inPreviousPos.xy / inPreviousPos.w;
     outVelocity = (currentNDC - previousNDC) * 0.5;

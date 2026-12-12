@@ -59,6 +59,10 @@ on:
       - 'Testing/CliSchema/**'
       - 'asset-manifests/sponza.json'
       - 'asset-manifests/robot.json'
+      - 'scripts/robot_play_poses.py'
+      - 'scripts/robot_play_emission.py'
+      - 'PrimalEditor_Avalonia/Native/PlayRobotAnimation.cs'
+      - 'PrimalEditor_Avalonia/Native/INativeEngineBridgeLike.cs'
   workflow_dispatch:
 
 permissions:

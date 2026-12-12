@@ -530,7 +530,8 @@ static float4 deferredDirectNative(
 
     // 1. Sample GBuffer
     float4 albedo = albedoTex.sample(linearSampler, uv);
-    float3 normal = normalTex.sample(linearSampler, uv).xyz;
+    float4 normalSample = normalTex.sample(linearSampler, uv);
+    float3 normal = normalSample.xyz;
     normal = normal * 2.0 - 1.0;
     float depth = depthTex.sample(depthSampler, uv);
 
@@ -617,7 +618,7 @@ static float4 deferredDirectNative(
 
     // Shadow darkens ambient too: in full shadow, ambient is reduced by ~70%
     float ambientShadow = mix(1.0, 0.3, 1.0 - shadow);
-    float3 color = Lo + ambient * ambientShadow;
+    float3 color = Lo + ambient * ambientShadow + albedo.rgb * (3.0f * saturate(1.0f - normalSample.a));
 
     // Output: RGB = direct lighting (HDR linear), A = shadow factor for indirect modulation
     return float4(color, shadow);

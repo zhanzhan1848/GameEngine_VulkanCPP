@@ -128,10 +128,10 @@ seqkey 74 0 0
         base, on, off = map(mean_wall_blue, (before, lit, after))
         with Image.open(capture / "frame_0000.png") as image:
             rgb = image.convert("RGB")
-            mana = rgb.getpixel((48, 36))
+            mana = rgb.getpixel((49, 33))
             reticle = rgb.getpixel((160, 120))
         values = {"wallBlue": [base, on, off], "hudManaPixel": mana, "firstFrameReticle": reticle}
-        assert max(abs(v - e) for v, e in zip(mana, (75, 185, 244))) <= 2, (preset, values)
+        assert max(abs(v - e) for v, e in zip(mana, (85, 233, 249))) <= 2, (preset, values)
         assert min(reticle) > 200, (preset, values)
         assert on > base + 4 and abs(off - base) < (on - base) * .5, (preset, values)
         if preset == 1:

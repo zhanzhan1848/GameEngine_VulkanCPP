@@ -120,6 +120,7 @@ void main() {
     mat3 normalMatrix = mat3(model[0].xyz, model[1].xyz, model[2].xyz);
 
     vec3 rawNormal = UnpackNormal(in_normal);
+    rawNormal.z *= (in_colorTSign & (1u << 25u)) != 0u ? 1.0 : -1.0;
     outWorldNormal = normalize(normalMatrix * rawNormal);
 
     vec3 rawTangent = UnpackNormal(in_tangent);

@@ -1,5 +1,6 @@
 #include "Graphics/MaterialInstance.h"
 #include "GPUDrivenDrawPipeline.h"
+#include "GPUMaterialRegistry.h"
 #include "../Scene/WorldSurfaceMaterial.h"
 #include "QualifiedLegacyNormalSigns.h"
 #include "GPUCullingPipeline.h"
@@ -192,12 +193,13 @@ namespace {
             return bytecode;
         }
 
-        // Metal path (unchanged)
-        std::string shaderPath = std::string("/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/shaders/") + shaderName + ".metal";
-
+        // The active checkout or shader root owns the Metal material layout.
+        // A standalone installation can instead stage the sources next to the Player.
+        const std::string filename = std::string(shaderName) + ".metal";
+        auto shaderPath = utils::ShaderRegistry::ResolveShaderPath("EngineTest/shaders/" + filename);
         std::ifstream file(shaderPath, std::ios::binary | std::ios::ate);
         if (!file.is_open()) {
-            shaderPath = std::string("EngineTest/shaders/") + shaderName + ".metal";
+            shaderPath = utils::ShaderRegistry::ResolveShaderPath("shaders/" + filename);
             file.open(shaderPath, std::ios::binary | std::ios::ate);
         }
 
@@ -809,6 +811,12 @@ u32 GPUDrivenDrawPipeline::RegisterContentMaterial(const std::array<u32, 3>& tex
         textured |= handles[i] != rhi::handles::INVALID_RESOURCE;
     }
     if (!textured && !surface) return 0;
+    const u32 albedoFlags = content::get_texture_flags(textureIds[0]);
+    u32 flags = 0;
+    if (albedoFlags & content::texture_flags::inverse_emission_mask)
+        flags = GPUMaterialRegistry::kMaterialEmissionMaskFlag;
+    else if (albedoFlags & content::texture_flags::alpha_clip)
+        flags = GPUMaterialRegistry::kMaterialAlphaClipFlag;
 
     // Meshes can share baked textures while retaining independent emission and opacity.
     u32 existing = 0;
@@ -816,16 +824,17 @@ u32 GPUDrivenDrawPipeline::RegisterContentMaterial(const std::array<u32, 3>& tex
         for (u32 i = 1; i < content_material_textures_.size(); ++i) {
             if (content_material_textures_[i] != textureIds) continue;
             existing = i;
-            if (editor_surfaces_[existing] == surface) return existing;
+            if (editor_surfaces_[existing] == surface && editor_material_words_[12 * existing + 11] == flags)
+                return existing;
         }
     }
     u32 materialId;
     if (existing) {
         const size_t offset = size_t(existing) * 12;
         materialId = AppendEditorMaterial(editor_material_words_[offset], editor_material_words_[offset+1],
-                                          editor_material_words_[offset+2], std::move(surface));
+                                          editor_material_words_[offset+2], std::move(surface), flags);
     } else {
-        materialId = RegisterEditorMaterial(handles[0], handles[1], handles[2], std::move(surface));
+        materialId = RegisterEditorMaterial(handles[0], handles[1], handles[2], std::move(surface), flags);
     }
     if (resolved && materialId) {
         if (content_material_textures_.size() <= materialId) content_material_textures_.resize(size_t(materialId) + 1);
@@ -837,7 +846,7 @@ u32 GPUDrivenDrawPipeline::RegisterContentMaterial(const std::array<u32, 3>& tex
 u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex,
                                                   rhi::ResourceHandle normal_tex,
                                                   rhi::ResourceHandle orm_tex,
-                                                  std::shared_ptr<const WorldSurfaceMaterial> surface) {
+                                                  std::shared_ptr<const WorldSurfaceMaterial> surface, u32 flags) {
     if (!device_) return 0;
 
     if (surface && albedo_tex == rhi::handles::INVALID_RESOURCE &&
@@ -846,7 +855,7 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
             if (editor_surfaces_[i] == surface && editor_material_words_[12*i] == u32_invalid_id &&
                 editor_material_words_[12*i+1] == u32_invalid_id && editor_material_words_[12*i+2] == u32_invalid_id)
                 return i;
-        return AppendEditorMaterial(u32_invalid_id, u32_invalid_id, u32_invalid_id, std::move(surface));
+        return AppendEditorMaterial(u32_invalid_id, u32_invalid_id, u32_invalid_id, std::move(surface), 0);
     }
     constexpr u32 kCanvas = 1024;
     constexpr u32 kLayers = 32;
@@ -1008,19 +1017,19 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
 
     const u32 id = AppendEditorMaterial(albedo_tex == rhi::handles::INVALID_RESOURCE ? u32_invalid_id : layer,
                                   normal_tex == rhi::handles::INVALID_RESOURCE ? u32_invalid_id : layer,
-                                  orm_tex == rhi::handles::INVALID_RESOURCE ? u32_invalid_id : layer, std::move(surface));
+                                  orm_tex == rhi::handles::INVALID_RESOURCE ? u32_invalid_id : layer, std::move(surface), flags);
     if (id != 0) ++editor_next_texture_layer_;
     return id;
 }
 
 u32 GPUDrivenDrawPipeline::AppendEditorMaterial(u32 albedo, u32 normal, u32 orm,
-                                                std::shared_ptr<const WorldSurfaceMaterial> surface) {
+                                                std::shared_ptr<const WorldSurfaceMaterial> surface, u32 flags) {
     constexpr u32 oneBits = std::bit_cast<u32>(1.f);
     const u32 words[12] = {
         albedo, normal, orm,
         oneBits, oneBits, oneBits,          // albedo_tint = (1,1,1)
         0u, oneBits, oneBits,               // metallic=0, roughness=1, normal_scale=1
-        oneBits, oneBits, 0u,               // uv_scale=(1,1), flags=0
+        oneBits, oneBits, flags,            // uv_scale=(1,1)
     };
     auto packed = editor_material_words_;
     packed.insert(packed.end(), std::begin(words), std::end(words));

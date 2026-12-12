@@ -45,6 +45,9 @@ public:
 
     // M4:flags 编码 — VT 材质标志 + vtId(feedback 编码上限 15)
     static constexpr uint32_t kMaterialVTFlag = 0x1u;
+    // Opaque albedo alpha stores 1 - emission weight for tagged textures only.
+    static constexpr uint32_t kMaterialEmissionMaskFlag = 0x2u;
+    static constexpr uint32_t kMaterialAlphaClipFlag = 0x4u;
     static constexpr uint32_t kMaterialVTIdShift = 4;
     static constexpr uint32_t kMaterialVTIdMask = 0xFu;
 

@@ -432,6 +432,7 @@ EngineTest/shaders/d3d12/manifest.json
 # Testing/Temporary/ 是 CTest 运行时输出，不跟踪。
 !Testing/Baselines/*.png
 !Testing/RuntimeUI/baselines/*.png
+!PrimalEditor_Avalonia/Assets/DefaultPlay/Hud*.png
 Testing/RuntimeUI/out/
 Testing/Temporary/
 

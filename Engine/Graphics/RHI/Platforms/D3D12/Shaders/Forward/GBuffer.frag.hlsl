@@ -55,6 +55,12 @@ StageOutput main(StageInput input)
     {
         output.outNormal = float4((normalize(input.inWorldNormal) * 0.5f) + 0.5f.xxx, 1.0f);
     }
+    // Opaque packed emission uses albedo alpha for 1 - mask, never opacity.
+    if (input.inInstanceBaseColor.a < 0.0f)
+    {
+        output.outAlbedo.a = 1.0f;
+        output.outNormal.a = albedoSample.a;
+    }
     float2 currentNDC = input.inCurrentPos.xy / input.inCurrentPos.w.xx;
     float2 previousNDC = input.inPreviousPos.xy / input.inPreviousPos.w.xx;
     output.outVelocity = (currentNDC - previousNDC) * 0.5f;

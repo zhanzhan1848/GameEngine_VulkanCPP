@@ -332,6 +332,16 @@ EDITOR_INTERFACE u32 PhysicsCharacterStepEntity(id::id_type entity_id, f32 secon
     return it != g_entity_characters.end() && simulation::character_step(it->second, seconds, dir_x, dir_z, jump != 0);
 }
 
+// One swept step with a horizontal speed override (m/s). The spawn speed and
+// vertical integration are unchanged when the next step returns to walking.
+EDITOR_INTERFACE u32 PhysicsCharacterStepEntityAtSpeed(id::id_type entity_id, f32 seconds,
+    f32 dir_x, f32 dir_z, u32 jump, f32 speed)
+{
+    const auto it = g_entity_characters.find(id::index(entity_id));
+    return it != g_entity_characters.end() && speed > 0.f &&
+        simulation::character_step(it->second, seconds, dir_x, dir_z, jump != 0, speed);
+}
+
 // outState 8 浮数：[posX, posY, posZ, grounded(0/1), hSpeed, stuck(0/1), intentX, intentZ]
 EDITOR_INTERFACE u32 PhysicsCharacterGetEntityState(id::id_type entity_id, f32* outState)
 {

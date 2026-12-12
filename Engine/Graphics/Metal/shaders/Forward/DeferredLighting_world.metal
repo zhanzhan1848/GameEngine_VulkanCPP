@@ -143,7 +143,8 @@ static inline WorldDeferredMRT evaluateWorldDeferred(
     }
 
     float3 albedo = albedoTex.sample(defaultSampler, in.uv).rgb;
-    float3 normalEnc = normalTex.sample(defaultSampler, in.uv).xyz;
+    float4 normalSample = normalTex.sample(defaultSampler, in.uv);
+    float3 normalEnc = normalSample.xyz;
     float4 orm = ormTex.sample(defaultSampler, in.uv);
 
     // Match the jitter used to rasterize this GBuffer (mirrors DeferredLighting.frag:394-399).
@@ -205,7 +206,8 @@ static inline WorldDeferredMRT evaluateWorldDeferred(
         }
     }
 
-    float3 surfaceLe = surfaceEmissionTex.sample(defaultSampler, in.uv, level(0.0f)).rgb;
+    float3 surfaceLe = surfaceEmissionTex.sample(defaultSampler, in.uv, level(0.0f)).rgb
+                     + albedo * (3.0f * saturate(1.0f - normalSample.a));
     if (sceneData.shadowParams.z == 15.0f) {
         out.direct = float4(surfaceLe, 1.0f);
         return out;

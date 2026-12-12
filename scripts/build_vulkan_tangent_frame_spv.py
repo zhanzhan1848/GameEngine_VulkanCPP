@@ -33,7 +33,18 @@ def replace_once(source, old, new):
         raise RuntimeError(f'Expected exactly one occurrence: {old!r}')
     return source.replace(old, new)
 
+def pre_emission_source(source):
+    # The tangent and normal experiments have frozen, pre-emission GBuffer
+    # witnesses. Both verify the current baseline before deriving these inputs.
+    return replace_once(source, '''    // Bit 2 enables cutout only on explicitly tagged albedos.
+    if ((mat.flags & 4u) != 0u && albedo_sample.a < 0.5) { discard; }
+    // Bit 1 tags opaque albedo alpha as 1 - emission weight.
+    let non_emissive = select(1.0, albedo_sample.a, (mat.flags & 2u) != 0u);
+    out.normal = vec4<f32>(world_normal * 0.5 + 0.5, non_emissive);''',
+                        '    out.normal = vec4<f32>(world_normal * 0.5 + 0.5, 1.0);')
+
 def transform(source):
+    source = pre_emission_source(source)
     source = replace_once(source, 'let tangent = unpack_normal(element.tangent, element.color_t_sign);',
                           'let tangent = unpack_tangent(element.tangent, element.color_t_sign);')
     source = replace_once(source, '(element.color_t_sign & 0xFF000000u) != 0u);',

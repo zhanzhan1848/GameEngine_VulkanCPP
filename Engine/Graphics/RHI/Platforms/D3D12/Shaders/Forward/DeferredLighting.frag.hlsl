@@ -197,7 +197,8 @@ StageOutput main(StageInput input) {
 #endif
     float4 albedoV = albedoTex.Sample(defaultSampler, input.inUv);
     float3 albedo = albedoV.rgb;
-    float3 normalEnc = normalTex.Sample(defaultSampler, input.inUv).rgb;
+    float4 normalSample = normalTex.Sample(defaultSampler, input.inUv);
+    float3 normalEnc = normalSample.xyz;
     float3 orm = ormTex.Sample(defaultSampler, input.inUv).rgb;
     // P2-B: ORM.a 现在携带 per-instance 透光材质掩码（GBuffer 写入：
     // 石材/水体/unlit=0，布料实例>0）。旧 GBuffer 全家族写常数 1.0，
@@ -415,7 +416,7 @@ StageOutput main(StageInput input) {
     }
 
     float3 Lo = (diffuse + specular) * lightColor.rgb * NdotL * shadowVisibility
-            * DIRECT_INTENSITY;
+            * DIRECT_INTENSITY + albedo * (3.0f * saturate(1.0f - normalSample.a));
 
     // P4.1: 布帘透光——阴影区背光透射合成。ShadowFilter 输出的透光强度
     // 已含厚度衰减与背面因子；shadowParams.w = 全局透光系数

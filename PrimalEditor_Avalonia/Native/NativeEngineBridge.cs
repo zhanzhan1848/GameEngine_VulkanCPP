@@ -2003,6 +2003,10 @@ public static class NativeEngineBridge
     internal static extern uint PhysicsCharacterStepEntity(uint entity, float seconds, float worldX, float worldZ, uint jump);
 
     [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern uint PhysicsCharacterStepEntityAtSpeed(uint entity, float seconds, float worldX, float worldZ,
+        uint jump, float speed);
+
+    [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]
     internal static extern uint PhysicsCharacterGetEntityState(uint entity, [Out] float[] state);
 
     [DllImport("PrimalEngine", CallingConvention = CallingConvention.Cdecl)]

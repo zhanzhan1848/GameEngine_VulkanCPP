@@ -43,11 +43,13 @@ if(ENABLE_VULKAN)
             "${CMAKE_CURRENT_SOURCE_DIR}/RHI/Core/Shaders/SSRTrace.wgsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/RHI/Core/Shaders/SSRComposite.wgsl"
             "${dawn_shader_dir}/SSRPass.wgsl"
+            "${dawn_shader_dir}/IBL_BRDFIntegration.wgsl"
+            "${dawn_shader_dir}/IBL_EquirectangularToCube.wgsl"
             "${dawn_shader_dir}/IBL_IrradianceConvolution.wgsl")
         get_filename_component(name "${source}" NAME_WE)
         set(spv "${fixture_spv_dir}/${name}.spv")
         set(includes)
-        if(name STREQUAL "IBL_IrradianceConvolution")
+        if(name STREQUAL "IBL_IrradianceConvolution" OR name STREQUAL "IBL_BRDFIntegration")
             set(includes "${dawn_shader_dir}/IBL_Hammersley.wgsl")
         endif()
         add_custom_command(OUTPUT "${spv}"

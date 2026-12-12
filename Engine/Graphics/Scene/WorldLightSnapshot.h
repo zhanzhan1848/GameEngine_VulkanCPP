@@ -29,6 +29,14 @@ static_assert(offsetof(WorldLightRecord, identity) == 64);
 static_assert(offsetof(WorldLightRecord, half_right_area) == 80);
 static_assert(offsetof(WorldLightRecord, half_up_sides) == 96);
 
+// Convert lumen-authored punctual lights to candela for both raster paths.
+// The cosine-domain smoothstep integrates to half of the spot transition band.
+inline float PunctualCandela(const RenderLight& light, float inner, float outer) {
+    const float solidAngle = light.type == LightType::Point ? 4.f * 3.14159265f
+        : 3.14159265f * ((1.f - inner) + (1.f - outer));
+    return solidAngle > 0.f ? std::max(0.f, light.intensity) / solidAngle : 0.f;
+}
+
 inline std::vector<WorldLightRecord> PackWorldLights(std::span<const RenderLight> lights,
                                                       float legacyScale) {
     std::vector<WorldLightRecord> packed;
@@ -67,12 +75,7 @@ inline std::vector<WorldLightRecord> PackWorldLights(std::span<const RenderLight
             half_up = {up.x, up.y, up.z, light.twoSided ? 1.f : 0.f};
             if (!light.luminanceNits) intensity /= 3.14159265f * area * (light.twoSided ? 2.f : 1.f);
         } else if (!light.photometric) intensity *= legacyScale;
-        else if (type == 1) intensity /= 4.f * 3.14159265f;
-        else if (type == 2) {
-            // Cosine-domain smoothstep integrates to half the transition band.
-            const float solidAngle = 3.14159265f * ((1.f - inner) + (1.f - outer));
-            intensity = solidAngle > 0.f ? intensity / solidAngle : 0.f;
-        }
+        else if (type == 1 || type == 2) intensity = PunctualCandela(light, inner, outer);
         if (!std::isfinite(intensity)) continue;
         packed.push_back({
             {light.position.x, light.position.y, light.position.z, light.range},

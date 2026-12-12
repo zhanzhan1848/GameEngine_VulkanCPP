@@ -6,8 +6,11 @@ on:
     paths:
       - '.github/workflows/sponza-viewport-p1.yml'
       - 'Engine/Graphics/**'
+      - 'Engine/Content/ContentToEngine.*'
       - 'EngineDLL/RenderPipelineAPI.cpp'
       - 'EngineTest/shaders/GPUCullingPipeline.metal'
+      - 'EngineTest/shaders/GPUDrivenDraw.metal'
+      - 'EngineTest/shaders/DeferredLighting.metal'
       - 'EngineTest/import_texture.py'
       - 'EngineTest/UnitTests/CMakeLists.txt'
       - 'EngineTest/UnitTests/Animation/**'
@@ -16,10 +19,14 @@ on:
       - 'PrimalEditor_Avalonia.Tests/**'
       - 'Testing/CharacterAnimation/**'
       - 'Testing/CliSchema/**'
+      - 'Testing/DynamicGI/player_environment.py'
+      - 'Testing/DynamicGI/player_world_lights.py'
       - 'Tools/PrimalPlayer/**'
       - 'asset-manifests/**'
       - 'scripts/fetch_assets.py'
       - 'scripts/prepare_default_play.py'
+      - 'scripts/robot_play_poses.py'
+      - 'scripts/robot_play_emission.py'
   workflow_dispatch:
 
 permissions:
@@ -102,6 +109,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install Pillow
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python Testing/CharacterAnimation/test_robot_material.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python Testing/CharacterAnimation/test_robot_emission.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $assets = Join-Path $env:RUNNER_TEMP "sponza-p1-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           python scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$assets" verify sponza-play-p0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -135,7 +146,13 @@ jobs:
           $env:PRIMAL_SHADER_ROOT = $bin
           $failed = $false
           foreach ($backend in @('vulkan', 'd3d12')) {
+            python Testing/DynamicGI/player_world_lights.py "$bin/PrimalPlayer.exe" --forward-backend "$backend" --evidence "$work/captures/$backend/photometry"
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+            python Testing/DynamicGI/player_environment.py "$bin/PrimalPlayer.exe" --forward-backend "$backend" --evidence "$work/captures/$backend/environment"
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
             python Testing/CharacterAnimation/e2e_sponza_play.py --player "$bin/PrimalPlayer.exe" --backend "$backend" --project "$work/project" --output "$work/captures/$backend"
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+            python Testing/CharacterAnimation/e2e_robot_emission.py --player "$bin/PrimalPlayer.exe" --backend "$backend" --project "$work/project" --output "$work/captures/$backend/lamps"
             if ($LASTEXITCODE -ne 0) { $failed = $true }
           }
           if ($failed) { exit 1 }

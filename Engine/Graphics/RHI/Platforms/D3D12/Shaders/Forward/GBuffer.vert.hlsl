@@ -106,6 +106,7 @@ StageOutput main(StageInput input)
     output.outWorldPos = worldPos.xyz;
     float3x3 normalMatrix = float3x3(float3(model[0].xyz), float3(model[1].xyz), float3(model[2].xyz));
     float3 rawNormal = UnpackNormal(input.in_normal);
+    rawNormal.z *= (input.in_colorTSign & (1u << 25u)) != 0u ? 1.0f : -1.0f;
     output.outWorldNormal = normalize(mul(rawNormal, normalMatrix));
     float3 rawTangent = UnpackNormal(input.in_tangent);
     output.outWorldTangent = normalize(mul(rawTangent, normalMatrix));

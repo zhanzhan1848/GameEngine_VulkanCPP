@@ -31,6 +31,7 @@
 #include "Graphics/RHI/Utils/IBLPrecomputer.h"
 #include "Graphics/Utils/ShaderRegistry.h"
 #include "Graphics/Scene/LightSyncSystem.h"
+#include "Graphics/Scene/WorldLightSnapshot.h"
 #include "Graphics/DebugDraw/DebugDrawQueue.h"
 #include "Content/ContentToEngine.h"
 #include "Components/Entity.h"
@@ -58,15 +59,6 @@
 #include "stb_image.h"
 #include <zlib.h>
 #include "Engine/Common/CoreLogStream.h"
-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-// iOS：dev 绝对路径不可用——真机缺文件；模拟器读 ~/Desktop（TCC 保护目录）
-// 令 open() 无限阻塞（2026-11-27 实测）。指向必然不存在的相对路径使候选
-// 快速失败，模块按既定路径软降级；桌面指向不变。
-#include <TargetConditionals.h>
-#define PRIMAL_DEV_ROOT "primal_dev_root_unavailable/"
-#else
-#define PRIMAL_DEV_ROOT "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/"
-#endif
 
 namespace primal::graphics {
 
@@ -152,10 +144,6 @@ static void UpdateDesc(RHIDeviceBase* device, DescriptorSetHandle set,
     device->UpdateDescriptorSets(count, writes.data());
 }
 
-// T4.6.5 part 16.2: shader dir paths are now relative (worktree-portable).
-// Test cwd is `build/Tests/UnitTests/`; CMake POST_BUILD copies Engine/ tree
-// next to the binary. Absolute path used as fallback for dev-machine runs
-// where the POST_BUILD copy hasn't populated yet.
 static const std::string SHADER_DIR =
     "Engine/Graphics/Metal/shaders/Forward/";
 
@@ -167,25 +155,6 @@ static const std::string VULKAN_SHADER_DIR =
 
 static const std::string VULKAN_COMPUTE_SHADER_DIR =
     "Engine/Graphics/Vulkan/shaders/";
-
-static const char* SHADER_FALLBACK_ROOT =
-    PRIMAL_DEV_ROOT "";
-
-// T4.6.5 part 16.2: try `relPath` first (matches POST_BUILD copy layout);
-// fall back to `<dev-machine-root>/<relPath>` if the test binary is run from
-// a cwd where the copy hasn't been done (e.g. ad-hoc dev runs).
-static std::string ResolveShaderPath(const std::string& relPath) {
-    if (std::ifstream(relPath).is_open()) return relPath;
-    std::string fb = std::string(SHADER_FALLBACK_ROOT) + relPath;
-    if (std::ifstream(fb).is_open()) return fb;
-    return relPath;  // let the caller's open() produce the error
-}
-
-static const std::string SHADER_DIR_WT =
-    PRIMAL_DEV_ROOT ".worktrees/avalonia-migration/Engine/Graphics/Metal/shaders/Forward/";
-
-static const std::string RHI_SHADER_DIR_WT =
-    PRIMAL_DEV_ROOT ".worktrees/avalonia-migration/Engine/Graphics/RHI/Shaders/";
 
 static std::string ReadFileToString(const std::string& path) {
     std::ifstream file(path);
@@ -210,7 +179,7 @@ static std::vector<u8> ReadFileToBytes(const std::string& path) {
 static std::string ResolveInclude(const std::string& name) {
     // Search Forward/ then RHI/Shaders/
     for (const auto& dir : {SHADER_DIR, RHI_SHADER_DIR}) {
-        auto content = ReadFileToString(ResolveShaderPath(dir + name));
+        auto content = ReadFileToString(utils::ShaderRegistry::ResolveShaderPath(dir + name));
         if (!content.empty()) return content;
     }
     return {};
@@ -301,7 +270,7 @@ static std::vector<u8> LoadShaderSource(const char* filename, RHIPlatform platfo
         return bytes;
     }
 
-    std::string path = ResolveShaderPath(SHADER_DIR + filename + std::string(".metal"));
+    std::string path = utils::ShaderRegistry::ResolveShaderPath(SHADER_DIR + filename + std::string(".metal"));
     std::string source = ReadFileToString(path);
     if (source.empty()) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Failed to load shader: " << filename << std::endl;
@@ -643,7 +612,7 @@ bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u
     render_height_ = render_height;
     blit_target_format_ = backbuffer_format;
     forward_multilight_ = device_->GetPlatform() == RHIPlatform::D3D12 ||
-                          (world_lights && device_->GetPlatform() == RHIPlatform::Vulkan);
+                          (world_lights && (device_->GetPlatform() == RHIPlatform::Vulkan || device_->GetPlatform() == RHIPlatform::Metal));
 
     CreateSamplers();
     CreateDescriptorLayouts();
@@ -848,7 +817,7 @@ void ForwardSceneRenderer::Shutdown() {
     if (flat_normal_texture_ != handles::INVALID_RESOURCE) { device_->DestroyTexture(flat_normal_texture_); flat_normal_texture_ = handles::INVALID_RESOURCE; }
     if (black_cube_texture_ != handles::INVALID_RESOURCE) { device_->DestroyTexture(black_cube_texture_); black_cube_texture_ = handles::INVALID_RESOURCE; }
     // Destroy environment/IBL maps (owned when created via SetEnvironmentMap)
-    for (auto* t : {&diffuse_cube_, &env_cube_, &irradiance_map_, &prefiltered_map_, &brdf_lut_}) {
+    for (auto* t : {&diffuse_irradiance_, &diffuse_cube_, &env_cube_, &irradiance_map_, &prefiltered_map_, &brdf_lut_}) {
         if (*t != handles::INVALID_RESOURCE) { device_->DestroyTexture(*t); *t = handles::INVALID_RESOURCE; }
     }
     env_map_path_.clear();
@@ -1027,7 +996,7 @@ static std::string LoadSceneWGSL(const char* module) {
 #ifdef __EMSCRIPTEN__
     return dawn::LoadWGSL(module);
 #else
-    return ReadFileToString(ResolveShaderPath(std::string("Engine/Graphics/Dawn/shaders/") + module + ".wgsl"));
+    return ReadFileToString(utils::ShaderRegistry::ResolveShaderPath(std::string("Engine/Graphics/Dawn/shaders/") + module + ".wgsl"));
 #endif
 }
 
@@ -1120,7 +1089,10 @@ void ForwardSceneRenderer::CreateShaders() {
     skybox_ps_ = load("Skybox", "fragmentSkybox", ShaderStage::Pixel);
 
     // Technique-specific shaders
-    alphaclip_vs_ = load("GBufferAlphaClip", "vertexMain", ShaderStage::Vertex);
+    // AlphaClip changes only the pixel shader on the two SSBO backends.
+    // Share GBuffer's integer instance flag and D3D12 draw-base offset.
+    alphaclip_vs_ = platform == RHIPlatform::Metal
+        ? load("GBufferAlphaClip", "vertexMain", ShaderStage::Vertex) : gbuffer_vs_;
     alphaclip_ps_ = load("GBufferAlphaClip", "fragmentMain", ShaderStage::Pixel);
     unlit_vs_ = load("GBufferUnlit", "vertexMain", ShaderStage::Vertex);
     unlit_ps_ = load("GBufferUnlit", "fragmentMain", ShaderStage::Pixel);
@@ -1781,6 +1753,7 @@ bool ForwardSceneRenderer::LoadScene(const std::string& model_path) {
     const std::string textureSubdir = modelStem + "_textures/";
     std::unordered_map<std::string, ResourceHandle> textureCache;
 
+    albedo_flags_.assign(mesh_infos_.size(), 0);
     for (auto& meshInfo : mesh_infos_) {
         if (!meshInfo.mesh) continue;
         DescriptorSetDesc desc{};
@@ -1920,6 +1893,7 @@ void ForwardSceneRenderer::UnloadScene() {
     mesh_infos_.clear();
     free_registered_mesh_slots_.clear();
     material_textures_.clear();
+    albedo_flags_.clear();
     scene_loaded_ = false;
 }
 
@@ -1950,7 +1924,7 @@ void ForwardSceneRenderer::SetAmbientLight(math::v3 color, float intensity) {
 void ForwardSceneRenderer::ClearEnvironmentMap() {
     if (!device_ || (env_cube_ == handles::INVALID_RESOURCE && diffuse_cube_ == handles::INVALID_RESOURCE)) return;
     device_->WaitIdle();
-    for (auto* texture : {&diffuse_cube_, &env_cube_, &irradiance_map_, &prefiltered_map_, &brdf_lut_}) {
+    for (auto* texture : {&diffuse_irradiance_, &diffuse_cube_, &env_cube_, &irradiance_map_, &prefiltered_map_, &brdf_lut_}) {
         if (*texture != handles::INVALID_RESOURCE) {
             device_->DestroyTexture(*texture);
             *texture = handles::INVALID_RESOURCE;
@@ -2037,9 +2011,18 @@ bool ForwardSceneRenderer::SetEnvironmentMaps(const std::string& path, const std
     }
 
     auto cube = env_cube_, irr = irradiance_map_, pre = prefiltered_map_, lut = brdf_lut_, diffuse = diffuse_cube_;
+    auto diffuseIrradiance = diffuse_irradiance_;
     if (changedDiffuse) {
         diffuse = overridePath.empty() ? handles::INVALID_RESOURCE : LoadEnvironmentCube(overridePath);
-        if (!overridePath.empty() && diffuse == handles::INVALID_RESOURCE) return false;
+        diffuseIrradiance = handles::INVALID_RESOURCE;
+        if (!overridePath.empty()) {
+            if (diffuse == handles::INVALID_RESOURCE) return false;
+            diffuseIrradiance = ibl_precomputer_->ComputeIrradianceMap(diffuse,32);
+            if (diffuseIrradiance == handles::INVALID_RESOURCE) {
+                device_->DestroyTexture(diffuse);
+                return false;
+            }
+        }
     }
     if (changedMain) {
         cube = path.empty() ? handles::INVALID_RESOURCE : LoadEnvironmentCube(path);
@@ -2052,7 +2035,10 @@ bool ForwardSceneRenderer::SetEnvironmentMaps(const std::string& path, const std
         if (!path.empty() && (irr==handles::INVALID_RESOURCE || pre==handles::INVALID_RESOURCE || lut==handles::INVALID_RESOURCE)) {
             for (auto handle : {cube,irr,pre,lut})
                 if (handle != handles::INVALID_RESOURCE) device_->DestroyTexture(handle);
-            if (changedDiffuse && diffuse != handles::INVALID_RESOURCE) device_->DestroyTexture(diffuse);
+            if (changedDiffuse && diffuse != handles::INVALID_RESOURCE) {
+                device_->DestroyTexture(diffuseIrradiance);
+                device_->DestroyTexture(diffuse);
+            }
             return false;
         }
     }
@@ -2064,6 +2050,8 @@ bool ForwardSceneRenderer::SetEnvironmentMaps(const std::string& path, const std
     }
     if (changedDiffuse) {
         if (diffuse_cube_ != handles::INVALID_RESOURCE) device_->DestroyTexture(diffuse_cube_);
+        if (diffuse_irradiance_ != handles::INVALID_RESOURCE) device_->DestroyTexture(diffuse_irradiance_);
+        diffuse_irradiance_ = diffuseIrradiance;
         diffuse_cube_=diffuse; diffuse_map_path_=overridePath;
     }
     PRIMAL_LOG_STREAM(Info,"Render") << "[EnvironmentMaps] display=" << path << " diffuse=" <<
@@ -2350,6 +2338,7 @@ u32 ForwardSceneRenderer::ReplaceMeshTextures(id::id_type eid, const id::id_type
     const auto offset = slot * 3;
     WriteMaterialTextures(material_ds_[slot], ids[0], ids[1], ids[2],
                           material_textures_[offset], material_textures_[offset + 1], material_textures_[offset + 2]);
+    albedo_flags_[slot] = content::get_texture_flags(ids[0]);
     return slot;
 }
 
@@ -2391,6 +2380,7 @@ u32 ForwardSceneRenderer::RegisterMeshResource(id::id_type geometry_content_id,
         slot = static_cast<u32>(mesh_infos_.size());
         mesh_infos_.push_back(info);
         material_ds_.push_back(matSet);
+        albedo_flags_.push_back(0);
         material_textures_.push_back(albedo);
         material_textures_.push_back(normal);
         material_textures_.push_back(orm);
@@ -2403,6 +2393,7 @@ u32 ForwardSceneRenderer::RegisterMeshResource(id::id_type geometry_content_id,
         material_textures_[slot * 3 + 1] = normal;
         material_textures_[slot * 3 + 2] = orm;
     }
+    albedo_flags_[slot] = content::get_texture_flags(albedo_texture_id);
     mesh_id_to_index_[mesh_entity_id] = slot;
 
     scene_loaded_ = true;
@@ -2678,6 +2669,17 @@ void ForwardSceneRenderer::RenderDynamicInstances(RHICommandBuffer* cmd,
         inst.metallic     = proxy->metallic;
         inst.alpha_cutoff = proxy->alpha_cutoff;
         inst.transmission = proxy->transmission;
+        // Only an explicit base-color tag can reinterpret alpha. A normal
+        // RGBA texture stays opaque, and graph/blended materials keep their own policy.
+        if (!shadow_pass && !forward_pass && proxy->technique == ShaderTechnique::Opaque) {
+            const u32 flags = albedo_flags_[meshIdx];
+            if (flags & content::texture_flags::inverse_emission_mask)
+                inst.base_color[3] = -1.f;
+            else if ((flags & content::texture_flags::alpha_clip) && alphaclip_pipeline_ != handles::INVALID_PIPELINE)
+                t = static_cast<u32>(ShaderTechnique::AlphaClip);
+            else
+                inst.base_color[3] = std::max(0.f, inst.base_color[3]);
+        }
         technique_groups[t][meshIdx].push_back(inst);
     }
 
@@ -3255,9 +3257,14 @@ bool ForwardSceneRenderer::PrepareDeferredLayout() {
             {3, DescriptorType::SampledImage, 1, ShaderStage::Pixel},
             {4, DescriptorType::SampledImage, 1, ShaderStage::Pixel},
             {5, depth, 1, ShaderStage::Pixel}, {6, depth, 1, ShaderStage::Pixel},
+            {8, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr, DescriptorBindingFlags::None, DataFormat::RGBA16_Float, false, false, true},
+            {9, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr, DescriptorBindingFlags::None, DataFormat::RGBA16_Float, false, false, true},
+            {10, DescriptorType::SampledImage, 1, ShaderStage::Pixel},
+            {11, DescriptorType::Sampler, 1, ShaderStage::Pixel},
+            {12, DescriptorType::Sampler, 1, ShaderStage::Pixel},
             {13, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel},
         };
-        multi_light_set_layout_ = device_->CreateDescriptorSetLayout({8, bindings});
+        multi_light_set_layout_ = device_->CreateDescriptorSetLayout({std::size(bindings), bindings});
         if (multi_light_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return false;
     }
     if (multi_light_layout_ == handles::INVALID_PIPELINE_LAYOUT) {
@@ -3671,24 +3678,32 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         auto* lb = static_cast<rhi::ForwardLightBuffer*>(device_->MapBuffer(light_cb_[idx]));
         if (lb) {
             std::memset(lb, 0, sizeof(rhi::ForwardLightBuffer));
+            lb->enableIBL = ibl_ready_ || diffuse_irradiance_ != handles::INVALID_RESOURCE;
             if (render_scene_) {
+                // SceneBlit uses exposure 1.2. Match the world ACES calibration
+                // (0.10) only for explicit physical lights, keeping legacy values intact.
+                constexpr float physicalScale = 0.10f / 1.2f;
                 const auto& allLights = render_scene_->GetLights();
                 for (const auto& rl : allLights) {
+                    const bool physical = multiLight && rl.photometric;
                     if (rl.type == LightType::Directional) {
                         if (lb->directionalLightCount >= 4) continue;
                         auto& dl = lb->directionalLights[lb->directionalLightCount++];
-                        dl.directionAndIntensity = { rl.direction.x, rl.direction.y, rl.direction.z, rl.intensity };
+                        dl.directionAndIntensity = { rl.direction.x, rl.direction.y, rl.direction.z,
+                            physical ? rl.intensity * physicalScale : rl.intensity };
                         dl.colorAndShadow = { rl.color.x, rl.color.y, rl.color.z, 1.0f };
                     } else if (rl.type == LightType::Point || rl.type == LightType::Spot) {
                         if (lb->punctualLightCount >= 128) continue;
                         auto& pl = lb->lights[lb->punctualLightCount++];
                         pl.position = rl.position;
-                        pl.intensity = rl.intensity;
                         pl.direction = rl.direction;
                         pl.range = rl.range;
                         pl.color = rl.color;
-                        pl.cosUmbra = rl.outerCone;
-                        pl.cosPenumbra = rl.innerCone;
+                        pl.cosPenumbra = physical ? std::clamp(rl.innerCone, -1.f, 1.f) : rl.innerCone;
+                        pl.cosUmbra = physical ? std::clamp(rl.outerCone, -1.f, pl.cosPenumbra) : rl.outerCone;
+                        pl.photometric = physical ? 1.f : 0.f;
+                        pl.intensity = physical ? PunctualCandela(rl, pl.cosPenumbra, pl.cosUmbra) * physicalScale
+                                                : rl.intensity;
                         pl.attenuation = { 1.0f, 0.0f, 0.0f };
                         pl.lightType = (rl.type == LightType::Point) ? 1 : 2;
                         pl.shadowIndex = -1;
@@ -3892,7 +3907,10 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
             frameData->numPunctualLights = 0;
             frameData->deltaTime = 0.016f;
             frameData->frameCount = 0.0f;
-            frameData->renderMode = ibl_ready_ ? 2u : 0u;  // 2 = ShadowAndIBL
+            // The shared Vulkan compute shader normally expects position and
+            // view depth. This pass binds base color and inverse emission instead.
+            constexpr u32 forwardGBuffer = 1u << 31;
+            frameData->renderMode = forwardGBuffer | (ibl_ready_ ? 2u : 0u);
             frameData->enableIBL = ibl_ready_ ? 1u : 0u;
             frameData->enableDDGI = 0u;
             frameData->jitterOffset = math::v2{0.0f, 0.0f};
@@ -3966,6 +3984,12 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
             {3, DescriptorType::SampledImage, gbuffer_normal_[idx]},
             {4, DescriptorType::SampledImage, gbuffer_orm_[idx]},
             {5, depth, gbuffer_depth_[idx]}, {6, depth, shadow_map_[0]},
+            {8, DescriptorType::SampledImage, diffuse_irradiance_ != handles::INVALID_RESOURCE
+                ? diffuse_irradiance_ : (ibl_ready_ ? irradiance_map_ : black_cube_texture_)},
+            {9, DescriptorType::SampledImage, ibl_ready_ ? prefiltered_map_ : black_cube_texture_},
+            {10, DescriptorType::SampledImage, ibl_ready_ ? brdf_lut_ : white_texture_},
+            {11, DescriptorType::Sampler, static_cast<ResourceHandle>(default_sampler_)},
+            {12, DescriptorType::Sampler, static_cast<ResourceHandle>(brdf_sampler_)},
             {13, DescriptorType::UniformBuffer, light_cb_[idx]},
         };
         UpdateDesc(device_, multi_light_sets_[idx], inputs, std::size(inputs));

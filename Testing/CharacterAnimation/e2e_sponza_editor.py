@@ -53,7 +53,7 @@ def check_lights(require, call, screenshot, wait_for, authored, presets, window_
         lit = wait_for(lambda state: len(state["lights"]) == 1 and state["lights"][0]["landed"], 12)
         orb = lit["lights"][0]
         assert lit["mana"] == 80 and not lit["lightMessage"], lit
-        assert 12.5 < orb["position"][0] < 13 and 0 < orb["position"][1] < .25, orb
+        assert 12.5 < orb["position"][0] < 13 and 1.5 < orb["position"][1] < 1.8, orb
         assert math.dist(lit["cameraPosition"], before["cameraPosition"]) < .001
         illuminated = screenshot(f"light-{mode}-on")
         expired = wait_for(lambda state: not state["lights"], 30)
@@ -80,7 +80,7 @@ def check_lights(require, call, screenshot, wait_for, authored, presets, window_
                 if count == 3:
                     window_input("key", "53", ".05")  # Esc
                     released = wait_for(lambda status: not status["inputCaptured"], 5)
-                window_input("click", ".676", ".310")  # Default layout, top-right HUD button
+                window_input("click", ".676", ".274")  # Default layout, top-right HUD button
         else:
             assert require("run.cast-light")["queued"]
         state = wait_for(lambda state: state["mana"] == mana, 6)
@@ -91,7 +91,7 @@ def check_lights(require, call, screenshot, wait_for, authored, presets, window_
                 assert math.dist(state[position], released[position]) < .002, state
         spent.append(state)
     if window_input:
-        window_input("click", ".676", ".310")
+        window_input("click", ".676", ".274")
     else:
         assert require("run.cast-light")["queued"]
     rejected = wait_for(lambda state: state["lightMessage"] == "蓝量不足", 6)
@@ -128,10 +128,10 @@ def check_world(require, call, screenshot, wait_for, window_input, initial, phas
     def check_hud(name, mana):
         with Image.open(screenshot(name)) as shot:
             pixels = shot.convert("RGB").load()
-            # The 90-point mana fill is rendered at 1x or 2x on macOS.
-            widths = [sum(pixels[x, 35 * scale] == (75, 185, 244) for x in range(12 * scale, 102 * scale))
+            # The five 13-point energy cells is rendered at 1x or 2x on macOS.
+            widths = [sum(pixels[x, 33 * scale] == (85, 233, 249) for x in range(45 * scale, 118 * scale))
                       for scale in (1, 2)]
-            assert any(abs(width - .9 * mana * scale) <= 2 for scale, width in enumerate(widths, 1)), (name, widths)
+            assert any(abs(width - .65 * mana * scale) <= 2 for scale, width in enumerate(widths, 1)), (name, widths)
 
     if phase == "save":
         face_gallery(require, initial)
@@ -168,12 +168,13 @@ def check_world(require, call, screenshot, wait_for, window_input, initial, phas
         walk_to("Test Room")
         window_input("key", "53", ".05")  # Esc releases the pointer for HUD input.
         wait_for(lambda s: not s["inputCaptured"], 5)
-        window_input("click", ".617", ".393")  # Save
+        window_input("click", ".604", ".363")  # Save
         room = wait_for(lambda s: s["lightMessage"] == "检查点已保存", 10)
     else:
         check_hud("continue-ready", 100)
         window_input("focus")
-        window_input("click", ".701", ".393")  # Continue
+        window_input("key", "53", ".05")  # Esc opens the checkpoint controls.
+        window_input("click", ".700", ".363")  # Continue
         room = wait_for(lambda s: s["lightMessage"] == "已继续试玩", 45)
         for key in ("playerPosition", "cameraPosition"):
             assert math.dist(room[key], saved["room"][key]) < .01, room
@@ -318,7 +319,9 @@ def main():
         stock = ROOT / "PrimalEditor_Avalonia/Assets/DefaultPlay"
         rules = (stock / "DefaultPlay.lua").read_text().replace("mana = 100", "mana = 75").replace("castCost = 20", "castCost = 15")
         (kit / "DefaultPlay.lua").write_text(rules)
-        (kit / "DefaultPlay.pui.json").write_text((stock / "DefaultPlay.pui.json").read_text().replace("#4BB9F4FF", "#EE33BCFF"))
+        (kit / "DefaultPlay.pui.json").write_text((stock / "DefaultPlay.pui.json").read_text().replace("#55E9F9FF", "#EE33BCFF"))
+        for image in stock.glob("Hud*.png"):
+            shutil.copy2(image, kit)
         shutil.copy2(stock / "LightOrb.prefab", kit)
         shutil.copy2(project, fixture)
         project = fixture / project.name
@@ -400,8 +403,8 @@ def main():
             def start(preset):
                 play = require("run.launch", mode="surface", renderPreset=preset)
                 assert play["playerEntityId"] != play["cameraEntityId"]
-                assert play["cameraPosition"][2] < play["playerPosition"][2] - 0.5, play
-                assert abs(play["cameraPosition"][0] - play["playerPosition"][0]) < 0.01, play
+                assert play["cameraPosition"][0] < play["playerPosition"][0] - 0.5, play
+                assert abs(play["cameraPosition"][2] - play["playerPosition"][2]) < 0.01, play
                 assert math.dist(play["playerPosition"], play["cameraPosition"]) > 1.0, play
                 return play
 
@@ -503,7 +506,16 @@ def main():
                 play = start(preset)
                 repeat = require("run.launch", mode="surface")
                 assert (play["playerEntityId"], play["cameraEntityId"]) == (repeat["playerEntityId"], repeat["cameraEntityId"])
-                screenshot(f"preset-{preset}")
+                with Image.open(screenshot(f"preset-{preset}")) as frame:
+                    # Exclude HUD and borders. Catch both clipped highlights and lost shadow detail.
+                    w, h = frame.size
+                    view = frame.convert("L").crop((w // 20, h * 14 // 100, w * 19 // 20, h * 78 // 100))
+                    hist = view.histogram()
+                    median = ImageStat.Stat(view).median[0]
+                    black = sum(hist[:9]) / sum(hist)
+                    white = sum(hist[245:]) / sum(hist)
+                    play["galleryLuma"] = {"median": median, "black": black, "white": white}
+                    assert 40 <= median <= 180 and black < .3 and white < .1, (preset, play["galleryLuma"])
                 assert require("run.stop")["stopped"] and not require("run.stop")["stopped"]
                 assert require("scene.tree")["entities"] == authored
                 summary["presets"][preset] = play
@@ -517,7 +529,7 @@ def main():
                                    if component["type"] == "Transform")
             origin = summary["withoutAuthorCamera"]["playerPosition"]
             clear_eye = summary["withoutAuthorCamera"]["cameraPosition"]
-            offset = (1.1, 0, 4.0)
+            offset = (2.8, 0, 2.06)
             beside_column = [p + d for p, d in zip(origin, offset)]
             unobstructed_eye = [p + d for p, d in zip(clear_eye, offset)]
             require("entity.set-transform", entityGuid=spawn["entityGuid"], position=beside_column)

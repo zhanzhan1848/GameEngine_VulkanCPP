@@ -5,6 +5,7 @@ import argparse
 from array import array
 import hashlib
 import json
+import math
 from pathlib import Path
 import shutil
 import struct
@@ -16,7 +17,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "EngineTest"))
-from import_texture import Texture
+from import_texture import Texture, TextureFlags
 
 
 def pack_string(value):
@@ -101,7 +102,7 @@ def read_sponza(path):
     return list(zip(materials, groups)), max(floor), expected
 
 
-def cook_texture(source, output):
+def cook_texture(source, output, *, robot_slot=None, robot_mesh=None, alpha_clip=False):
     texture = Texture()
     texture.import_settings.mip_levels = 1
     texture.import_settings.compress = False
@@ -110,6 +111,55 @@ def cook_texture(source, output):
     texture.format = texture.import_settings.output_format = 28
     if not texture.import_texture(str(source)):
         raise ValueError(f"Cannot import Play texture {source}")
+    if alpha_clip:
+        texture.flags |= TextureFlags.AlphaClip
+    if robot_slot:
+        # glTF stores top-origin UVs. Play's vertex shaders sample 1-v, so
+        # reverse the TEXR rows once for all three maps, keeping the UVs
+        # used to generate the tangent frame and the source GLB intact.
+        base = texture.slices[0][0][0]
+        raw = base.raw_content
+        pitch = base.row_pitch
+        raw = bytearray().join(raw[i:i + pitch] for i in range(len(raw) - pitch, -1, -pitch))
+        emission = None
+        if robot_slot == "albedo":
+            # Base color is sRGB in glTF. Give the charcoal joints a cool
+            # graphite finish while keeping the highlights on the shell.
+            texture.format = texture.import_settings.output_format = 29
+            for channel, (black, white) in enumerate(((22, 159), (32, 180), (45, 194))):
+                ramp = bytes(min(255, round(black + (white - black) * v / 184)) for v in range(256))
+                raw[channel::4] = raw[channel::4].translate(ramp)
+            if robot_mesh is not None:
+                from PIL import Image
+                from robot_play_emission import robot_emission_mask
+                mask = robot_emission_mask(robot_mesh, base.width, base.height)
+                emission = Image.frombytes("L", (base.width, base.height), bytes(mask)).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+                # The luminous parts use their own base color. A narrow cyan
+                # rim surrounds a paler core, with the rest of the armor untouched.
+                for i, value in enumerate(emission.tobytes()):
+                    if value:
+                        blend = min(1.0, value / 48)
+                        color = (12 + 64 * (value / 255) ** 3, 208 + 37 * value / 255, 255)
+                        for channel, target in enumerate(color):
+                            j = i * 4 + channel
+                            raw[j] = round(raw[j] + (target - raw[j]) * blend)
+        elif robot_slot == "orm":
+            # The near-mirror raw silver has little diffuse response indoors.
+            # Retain Meshy's detail under a satin coating and leave AO intact.
+            raw[1::4] = raw[1::4].translate(bytes(85 + round(0.58 * v) for v in range(256)))
+            raw[2::4] = raw[2::4].translate(bytes(round(0.22 * v) for v in range(256)))
+        base.raw_content = raw
+        texture.import_settings.mip_levels = 5
+        chain = texture.generate_mip_chain(base)
+        if emission is not None:
+            # Filter coverage separately. RGBA resizing would premultiply
+            # away the light cores, which have zero in the inverse mask.
+            texture.flags |= TextureFlags.InverseEmissionMask
+            for mip in chain:
+                coverage = emission.resize((mip.width, mip.height), Image.Resampling.BOX)
+                mip.raw_content[3::4] = coverage.tobytes().translate(bytes(reversed(range(256))))
+        texture.mip_levels = len(chain)
+        texture.slices = [[[level] for level in chain]]
     texture.import_settings.sources = [source.name]
     if not texture.save(output):
         raise ValueError(f"Cannot write Play texture {output}")
@@ -164,8 +214,11 @@ def make_project(reference, project, scratch):
             albedo = ids[diffuse.lower()]
             image_stem = albedo.stem.rsplit("_", 1)[0].lower()
             slots = [albedo, ids.get(normal.lower() or image_stem + "_normal.png"), None]
-            rough = ids.get(image_stem + "_roughness.png")
-            metal = ids.get(image_stem + "_metallic.png")
+            alpha_clip = image_stem in ("sponza_thorn", "vaseplant")
+            # All three colors of each cloth share the same weave.
+            finish = image_stem.rsplit("_", 1)[0] if image_stem.startswith(("sponza_curtain_", "sponza_fabric_")) else image_stem
+            rough = ids.get(finish + "_roughness.png")
+            metal = ids.get(finish + "_metallic.png")
             if rough or metal:
                 with Image.open(rough or metal) as image:
                     size = image.size
@@ -179,13 +232,17 @@ def make_project(reference, project, scratch):
                 if source is None:
                     continue
                 texture = content / f"{stem}-{pin}.texture"
-                cook_texture(source, texture)
+                cook_texture(source, texture, alpha_clip=alpha_clip and pin == 4)
                 graph["connections"].append({"from_node": len(graph["nodes"]), "from_pin": 0, "to_node": 0, "to_pin": pin})
                 graph["nodes"].append({"type": "ConstantTexture", "params": {"asset_path": texture.relative_to(project).as_posix()}})
+            if alpha_clip:
+                # The editor evaluates pin 7 to choose the technique on the mesh owner.
+                graph["connections"].append({"from_node": len(graph["nodes"]), "from_pin": 0, "to_node": 0, "to_pin": 7})
+                graph["nodes"].append({"type": "ConstantFloat", "params": {"value": 1.0}})
             material = content / f"{stem}.material.json"
             mat_guid = guid(stem + "/material")
             save(material, {"SchemaVersion": 2, "Name": name, "ShaderGuid": "00000000-0000-0000-0000-000000000000",
-                            "RenderState": {"Surface": "Opaque", "CullMode": "Back", "DepthWrite": True, "DepthTest": True},
+                            "RenderState": {"Surface": "AlphaClip" if alpha_clip else "Opaque", "CullMode": "Back", "DepthWrite": True, "DepthTest": True},
                             "Parameters": {}, "Textures": {}})
             save(material.with_suffix(".json.meta"), {"MetaVersion": 1, "Guid": mat_guid, "Importer": "MaterialImporter",
                                                     "Settings": {}, "IsValid": True})
@@ -198,14 +255,21 @@ def make_project(reference, project, scratch):
             components.append(component("metadata", Tags=["primal.play-mesh-collision"]))
         entities.append(entity(stem, name, *components))
 
+    # Face the long axis. The high arcade occludes the sun on both sides.
+    spawn = component("transform", PositionY=floor_y, RotationY=math.pi / 2)
+    sun = component("light", LightType=0, Intensity=8, Photometric=True, ColorR=1, ColorG=.94, ColorB=.83, CastShadow=True)
+    fill = component("light", LightType=1, Intensity=1000, Range=9, ColorR=.83, ColorG=.91, ColorB=1,
+                     CastShadow=False, Photometric=True)
+    for x in (-9, 4, 10):
+        entities.append(entity(f"arcade-light-{x}", f"Arcade Light {x}",
+            component("transform", PositionX=x, PositionY=3.8),
+            component("light", LightType=1, Intensity=1900, Range=9, ColorR=1, ColorG=.93, ColorB=.85,
+                      CastShadow=False, Photometric=True)))
     entities.extend([
-        entity("spawn", "Player Init Point", component("transform", PositionY=floor_y),
+        entity("spawn", "Player Init Point", spawn,
                component("metadata", Tags=["primal.player-init"])),
-        entity("sun", "Sun", component("transform", RotationX=1.4486233),
-               component("light", LightType=0, Intensity=2, ColorR=1, ColorG=1, ColorB=1, CastShadow=True)),
-        entity("courtyard-light", "Courtyard Light", component("transform", PositionX=-2, PositionY=3, PositionZ=-2),
-               component("light", LightType=1, Intensity=45, Range=10, ColorR=1, ColorG=1, ColorB=1,
-                         CastShadow=True, Photometric=False)),
+        entity("sun", "Sun", component("transform", RotationX=1.4486233), sun),
+        entity("courtyard-light", "Courtyard Light", component("transform", PositionX=-2, PositionY=3, PositionZ=-2), fill),
         entity("gallery-step", "Gallery Stone Step",
                component("transform", PositionX=2.8, PositionY=floor_y + 0.06, PositionZ=4.93,
                          ScaleX=2.4, ScaleY=0.12, ScaleZ=1.38),
@@ -229,9 +293,9 @@ def make_project(reference, project, scratch):
         entity("room-spawn", "Player Init Point", component("transform", RotationY=1.57079633),
                component("metadata", Tags=["primal.player-init"])),
         entity("room-sun", "Sun", component("transform", RotationX=1.2),
-               component("light", LightType=0, Intensity=0.6, ColorR=1, ColorG=0.96, ColorB=0.87, CastShadow=True)),
+               component("light", LightType=0, Intensity=7.2, Photometric=True, ColorR=1, ColorG=0.96, ColorB=0.87, CastShadow=True)),
         entity("room-light", "Room Lantern", component("transform", PositionX=-1, PositionY=3, PositionZ=1.5),
-               component("light", LightType=1, Intensity=7, Range=8, ColorR=1, ColorG=0.76, ColorB=0.52,
+               component("light", LightType=1, Intensity=3600, Range=8, ColorR=1, ColorG=0.76, ColorB=0.52,
                          Photometric=True, CastShadow=True)),
     ]
     # Open skylight, with the interior wall faces at x=±4 and z=±3 metres.
@@ -281,7 +345,8 @@ def main():
     parser.add_argument("--run", type=Path, required=True, help="Verified meshy_run.glb")
     parser.add_argument("--contenttools", type=Path, required=True, help="Built ContentTools native library")
     parser.add_argument("--output", type=Path, required=True, help="Content/DefaultPlay output directory")
-    parser.add_argument("--sponza", type=Path, help="Verified SponzaTangentFrames.model, with its textures beside it")
+    parser.add_argument("--sponza", "--robot-showcase", type=Path,
+                        help="Verified SponzaTangentFrames.model, with its textures beside it")
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -290,8 +355,10 @@ def main():
         posed = scratch / "robot_v1_play.glb"
         run_source = scratch / "meshy_run.glb"
         shutil.copyfile(args.run, run_source)
-        subprocess.run([sys.executable, ROOT / "scripts/robot_play_poses.py", args.robot.resolve(), posed], check=True)
-        for source, destination, clips in ((posed, args.output, 4), (run_source, scratch, 1)):
+        subprocess.run([sys.executable, ROOT / "scripts/robot_play_poses.py", args.robot.resolve(), posed,
+                        "--run", run_source], check=True)
+        # Keep the standalone run resource for consumers of earlier kits.
+        for source, destination, clips in ((posed, args.output, 8), (run_source, scratch, 1)):
             subprocess.run([sys.executable, ROOT / "scripts/robot_asset_verify.py", "--glb", source,
                             "--contenttools", args.contenttools.resolve(), "--min-clips", str(clips),
                             "--require-textures", "--workdir", destination], check=True)
@@ -299,7 +366,8 @@ def main():
         model = args.output / "robot_v1_play.model.json"
         material = json.loads(model.read_text(encoding="utf-8"))["materials"][0]
         for slot, output in (("diffuse", "albedo"), ("normal", "normal"), ("orm", "orm")):
-            cook_texture(scratch / material[slot], args.output / f"{output}.texture")
+            cook_texture(scratch / material[slot], args.output / f"{output}.texture",
+                         robot_slot=output, robot_mesh=args.robot)
         # The runtime package uses fixed relative names and carries no machine paths.
         model.unlink()
         (args.output / "robot_v1_play.skel.report.json").unlink()

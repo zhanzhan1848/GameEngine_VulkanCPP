@@ -30,6 +30,7 @@ namespace primal::ui
     struct UiInputResult
     {
         bool consumed = false;          ///< true → 不得穿透到 3D 相机/玩法
+        bool visualChanged = false;
         UiNodeId hitId;
         UiNodeId clickedId;             ///< Down→Up 同一控件时置位
         std::vector<UiDiagnostic> diagnostics;
@@ -40,6 +41,7 @@ namespace primal::ui
     public:
         void Reset();
         void SyncDisabled(const UiDocument& doc);
+        void ClearHiddenInteractions(const UiLayoutResult& layout);
 
         /// 命中测试：从前序 order 末尾向前找最深可见交互节点。
         UiNodeId HitTest(const UiDocument& doc, const UiLayoutResult& layout, Vec2 pos) const;

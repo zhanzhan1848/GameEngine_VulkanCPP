@@ -9,11 +9,6 @@ struct StageInput
     uint3 dispatchThreadID : SV_DispatchThreadID;
 };
 
-uint naga_div(uint lhs, uint rhs)
-{
-    return lhs / ((rhs == 0u) ? 1u : rhs);
-}
-
 float2 sampleSphericalMap(float3 v)
 {
     float2 uv = 0.0f.xx;
@@ -25,33 +20,13 @@ float2 sampleSphericalMap(float3 v)
 [numthreads(16, 16, 1)]
 void main(StageInput input)
 {
-    bool _71 = false;
-    bool _74 = false;
     float3 dir = 0.0f.xxx;
 
     uint2 _80 = textureDimensions(equirectMap, 0u);
-    uint _82 = naga_div(_80.x, 4u);
-    if (!(input.dispatchThreadID.x >= _82))
-    {
-        _71 = input.dispatchThreadID.y >= _82;
-    }
-    else
-    {
-        _71 = true;
-    }
-    if (!_71)
-    {
-        _74 = input.dispatchThreadID.z >= 6u;
-    }
-    else
-    {
-        _74 = true;
-    }
-    if (_74)
-    {
-        return;
-    }
-    float2 _109 = (((float2(input.dispatchThreadID.xy) + 0.5f.xx) / float2(float(_82), float(_82))) * 2.0f) - 1.0f.xx;
+    uint width, height, layers;
+    outputCube.GetDimensions(width, height, layers);
+    if (any(input.dispatchThreadID >= uint3(width, height, layers))) return;
+    float2 _109 = (((float2(input.dispatchThreadID.xy) + 0.5f.xx) / float2(width, height)) * 2.0f) - 1.0f.xx;
     switch (input.dispatchThreadID.z)
     {
         case 0u:

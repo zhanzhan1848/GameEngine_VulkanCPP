@@ -33,9 +33,9 @@ def main():
         mesh = f'entity\nname "Robot"\nmesh "{prefix}.mesh"\n'
         animation = f'animation "{prefix}.skel"'
         assets = {"empty": camera_light, "bind": camera_light + mesh + "end\n"}
-        for name, clip in (("walk", 0), ("idle", 1), ("airborne", 2), ("land", 3)):
+        for clip, name in enumerate(("walk", "idle", "airborne", "land", "wave", "scan", "cast", "run")):
             assets[name] = camera_light + mesh + f'{animation} "{prefix}.anims" {clip} 1 1\nend\n'
-        assets["run"] = camera_light + mesh + f'{animation} "{run_anims}" 0 1 1\nend\n'
+        assets["standalone_run"] = camera_light + mesh + f'{animation} "{run_anims}" 0 1 1\nend\n'
         for case, scene in assets.items():
             package = work / (case + ".primalrun")
             package.write_text(scene, encoding="utf-8")
@@ -64,7 +64,9 @@ def main():
                 assert first != empty and later != empty, f"Animated robot is missing\n{log}"
                 assert first != later, f"Pose did not change over 20 steps\n{log}"
                 assert later != bind, f"Still showing the bind pose\n{log}"
-    print(f"{args.backend}: visible walk, run, idle, airborne, and land through the editor renderer")
+                if case == "standalone_run":
+                    assert later == (work / "run/frame_0001.png").read_bytes(), "Merged run differs from Meshy run"
+    print(f"{args.backend}: all eight robot clips visible, merged run matches standalone run")
 
 
 if __name__ == "__main__":

@@ -240,6 +240,12 @@ fragment FragmentOut fragmentMain(
         out.normal = float4(normalize(in.worldNormal) * 0.5 + 0.5, 1.0);
     }
 
+    // Opaque packed emission uses albedo alpha for 1 - mask, never opacity.
+    if (in.instanceBaseColor.a < 0.0) {
+        out.albedo.a = 1.0;
+        out.normal.a = albedoSample.a;
+    }
+
     // Calculate Velocity
     // Convert to NDC
     float2 currentNDC = in.currentPos.xy / in.currentPos.w;

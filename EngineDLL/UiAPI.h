@@ -94,6 +94,7 @@ EDITOR_INTERFACE std::uint32_t UiHitTest(float x_px, float y_px, char* dst, std:
 
 // The viewport Play document is separate from the Designer/standalone document.
 EDITOR_INTERFACE std::uint32_t UiPlayLoadDocumentJson(const char* utf8_json);
+EDITOR_INTERFACE std::uint32_t UiPlayLoadDocumentFile(const char* path);
 EDITOR_INTERFACE void UiPlayUnloadDocument(void);
 EDITOR_INTERFACE void UiPlaySetBinding(const char* path, const char* utf8_value);
 EDITOR_INTERFACE void UiPlayLayout(std::uint32_t width_px, std::uint32_t height_px, float content_scale);

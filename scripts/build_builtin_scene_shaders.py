@@ -39,6 +39,11 @@ def generate(folder, check):
         artifacts = [(msl, "Metal/shaders/Forward"), (spirv, "Vulkan/shaders/Forward"),
                      (hlsl, "RHI/Platforms/D3D12/Shaders/Forward")]
         if entry == "DeferredMultiLight":
+            # Blit.vert writes UV at r0 and SV_Position at r1. SPIRV-Cross
+            # drops the unused UV and DXC otherwise assigns position to r0.
+            position = "    float4 gl_FragCoord : SV_Position;"
+            source_text = hlsl.read_text(encoding="utf-8")
+            hlsl.write_text(source_text.replace(position, "    float2 unusedUV : TEXCOORD0;\n" + position), encoding="utf-8")
             array_spirv = folder / "DeferredMultiLightArray.frag.spv"
             build_vulkan_multilight(array_spirv)
             run(["spirv-val", "--target-env", "vulkan1.1", array_spirv], check=True)
@@ -46,6 +51,9 @@ def generate(folder, check):
         for artifact, directory in artifacts:
             target = ROOT / directory / artifact.name
             data = artifact.read_bytes()
+            if artifact.suffix == ".metal":
+                # SPIRV-Cross versions differ on the trailing empty line.
+                data = data.rstrip(b"\n") + b"\n"
             if target.is_file() and target.read_bytes() == data:
                 continue
             if check:

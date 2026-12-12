@@ -4,7 +4,7 @@
 The numeric-ID patch is deliberately pinned to the validated baseline revision.
 An unknown shader revision fails before any write. Tangent/handedness/FS stay literal.
 """
-import argparse,hashlib,struct,sys
+import argparse,hashlib,struct,sys,tempfile
 from pathlib import Path
 
 def digest(data):return hashlib.sha256(data).hexdigest()
@@ -28,14 +28,23 @@ def build(data):
  header=words[:5];header[3]=882;out=struct.pack('<%dI'%(5+sum(map(len,result))),*(header+sum(result,[])))
  return out
 
+def frozen_input(baseline, compiled):
+    from build_vulkan_tangent_frame_spv import compile_shader, pre_emission_source
+    with tempfile.TemporaryDirectory(prefix='primal-normal-sign-') as td:
+        source = baseline.with_suffix('.wgsl').read_text(encoding='utf-8')
+        if compile_shader(source, 'baseline', Path(td)) != compiled:
+            raise ValueError('Rebuild GPUDrivenDraw.spv from the current WGSL first')
+        return compile_shader(pre_emission_source(source), 'frozen', Path(td))
+
 def main():
- parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--source',type=Path,default=Path('Engine/Graphics/Vulkan/shaders/Nanite/GPUDrivenDraw.spv'));parser.add_argument('--output',type=Path,default=Path('Engine/Graphics/Vulkan/shaders/Nanite/GPUDrivenDrawQualifiedNormal.vert.spv'));parser.add_argument('--check',action='store_true');args=parser.parse_args()
- if args.source.resolve()==args.output.resolve():raise ValueError('baseline and output must differ')
- source=args.source.read_bytes();out=build(source)
+ parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--source',type=Path,help='Explicit frozen SPIR-V input, checked against the original SHA');parser.add_argument('--output',type=Path,default=Path('Engine/Graphics/Vulkan/shaders/Nanite/GPUDrivenDrawQualifiedNormal.vert.spv'));parser.add_argument('--check',action='store_true');args=parser.parse_args()
+ baseline=args.source or Path('Engine/Graphics/Vulkan/shaders/Nanite/GPUDrivenDraw.spv')
+ if baseline.resolve()==args.output.resolve():raise ValueError('baseline and output must differ')
+ source=baseline.read_bytes();out=build(source if args.source else frozen_input(baseline,source))
  if args.check:
   if args.output.read_bytes()!=out:raise ValueError('qualified module is not the validated normal-only derivation')
  else:
   args.output.parent.mkdir(parents=True,exist_ok=True);temp=args.output.with_name(args.output.name+'.new');temp.write_bytes(out);temp.replace(args.output)
- if args.source.read_bytes()!=source:raise ValueError('baseline changed concurrently')
+ if baseline.read_bytes()!=source:raise ValueError('baseline changed concurrently')
  print(('checked' if args.check else 'wrote')+' N-sign-only module '+digest(out),file=sys.stderr)
 if __name__=='__main__':main()

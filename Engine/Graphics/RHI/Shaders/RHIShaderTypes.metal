@@ -64,7 +64,7 @@ struct LightParameters
 
     int lightType;        // 1: Point, 2: Spot
     int shadowIndex;      // -1: No shadow, >=0: Index
-    float padding;
+    float photometric;
     
     float4x4 viewProjection;
 };
@@ -88,7 +88,8 @@ struct DirectionalLightParameters
 struct ForwardLightBuffer {
     uint directionalLightCount;
     uint punctualLightCount;
-    uint padding[2];
+    uint enableIBL;
+    uint padding;
     DirectionalLightParameters directionalLights[4];
     LightParameters lights[128];
 };

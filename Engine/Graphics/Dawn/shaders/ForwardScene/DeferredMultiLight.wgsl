@@ -11,7 +11,7 @@ struct Directional {
 struct Punctual {
     position: vec4f, energy: vec4f, direction: vec4f, range: vec4f,
     color: vec4f, outerCone: vec4f, attenuation: vec4f,
-    innerCone: f32, kind: i32, shadowIndex: i32, pad: f32, shadowVP: mat4x4f
+    innerCone: f32, kind: i32, shadowIndex: i32, photometric: f32, shadowVP: mat4x4f
 };
 struct Lights { counts: vec4u, suns: array<Directional, 4>, lamps: array<Punctual, 128> };
 
@@ -22,6 +22,11 @@ struct Lights { counts: vec4u, suns: array<Directional, 4>, lamps: array<Punctua
 @group(0) @binding(4) var orm: texture_2d<f32>;
 @group(0) @binding(5) var depth: texture_depth_2d;
 @group(0) @binding(6) var shadowMap: texture_depth_2d;
+@group(0) @binding(8) var irradianceMap: texture_cube<f32>;
+@group(0) @binding(9) var prefilterMap: texture_cube<f32>;
+@group(0) @binding(10) var brdfLUT: texture_2d<f32>;
+@group(0) @binding(11) var defaultSampler: sampler;
+@group(0) @binding(12) var brdfSampler: sampler;
 @group(0) @binding(13) var<uniform> lights: Lights;
 
 fn visibility(world: vec3f) -> f32 {
@@ -65,11 +70,23 @@ fn direct(n: vec3f, v: vec3f, l: vec3f, base: vec3f, rough: f32, metal: f32) -> 
     let h = view.inverseVP * vec4f(xy,z,1.0);
     let world = h.xyz / h.w;
     let v = normalize(scene.camera.xyz - world);
-    let n = normalize(textureLoad(normal,p,0).xyz * 2.0 - 1.0);
+    let normalSample = textureLoad(normal,p,0);
+    let n = normalize(normalSample.xyz * 2.0 - 1.0);
     let base = textureLoad(albedo,p,0).rgb;
     let material = textureLoad(orm,p,0).rgb;
     let rough = max(material.g,0.045);
     var color = base * scene.ambient.rgb * scene.ambient.a * material.r;
+    if (lights.counts.z != 0u) {
+        let nv = saturate(dot(n,v));
+        let f0 = mix(vec3f(0.04), base, material.b);
+        let f = f0 + (max(vec3f(1.0-rough), f0) - f0) * pow(1.0-nv, 5.0);
+        let kd = (1.0-f) * (1.0-material.b);
+        let diffuse = textureSampleLevel(irradianceMap, defaultSampler, n, 0.0).rgb;
+        let mip = rough * f32(textureNumLevels(prefilterMap) - 1u);
+        let reflected = textureSampleLevel(prefilterMap, defaultSampler, reflect(-v,n), mip).rgb;
+        let brdf = textureSampleLevel(brdfLUT, brdfSampler, vec2f(nv,rough), 0.0).rg;
+        color += (kd * base * diffuse + reflected * (f * brdf.x + brdf.y)) * material.r;
+    }
     for (var i = 0u; i < min(4u,lights.counts.x); i++) {
         let sun = lights.suns[i];
         var vis = 1.0;
@@ -82,14 +99,31 @@ fn direct(n: vec3f, v: vec3f, l: vec3f, base: vec3f, rough: f32, metal: f32) -> 
         let delta = lamp.position.xyz-world;
         let distance = length(delta);
         let l = delta / max(distance,0.0001);
-        var att = saturate(1.0 - distance / max(lamp.range.x,0.0001));
-        att *= att;
-        if (lamp.kind == 2) {
-            att *= saturate((dot(lamp.direction.xyz,-l)-lamp.outerCone.x) / max(lamp.innerCone-lamp.outerCone.x,0.00001));
+        let cosine = dot(lamp.direction.xyz,-l);
+        var att: f32;
+        if (lamp.photometric > 0.5) {
+            if (distance <= 1e-6 || (lamp.range.x > 0.0 && distance >= lamp.range.x)) { continue; }
+            att = 1.0 / max(distance * distance, 0.0001);
+            if (lamp.range.x > 0.0) {
+                att *= 1.0 - smoothstep(0.8, 1.0, distance / lamp.range.x);
+            }
+            if (lamp.kind == 2) {
+                if (lamp.innerCone == lamp.outerCone.x) {
+                    att *= step(lamp.innerCone, cosine);
+                } else {
+                    att *= smoothstep(lamp.outerCone.x, lamp.innerCone, cosine);
+                }
+            }
+        } else {
+            att = saturate(1.0 - distance / max(lamp.range.x,0.0001));
+            att *= att;
+            if (lamp.kind == 2) {
+                att *= saturate((cosine-lamp.outerCone.x) / max(lamp.innerCone-lamp.outerCone.x,0.00001));
+            }
         }
         if (att > 0.0) {
             color += direct(n,v,l,base,rough,material.b) * lamp.color.rgb * lamp.energy.x * att;
         }
     }
-    return vec4f(color,1.0);
+    return vec4f(color + base * (3.0 * saturate(1.0 - normalSample.a)),1.0);
 }

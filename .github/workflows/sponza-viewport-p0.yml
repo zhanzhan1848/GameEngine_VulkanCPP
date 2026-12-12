@@ -147,11 +147,11 @@ jobs:
           python "$repo/Testing/CharacterAnimation/verify_robot_pose.py" EngineTest/assets/robots/meshy_run.glb --skeleton Cooked/robot_v1_zoned.skel --anims Cooked/meshy_run.anims --engine "$repo/Windows/Release/EngineDLL.dll"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $play = 'EngineTest/assets/robots/robot_v1_play.glb'
-          python "$repo/scripts/robot_play_poses.py" EngineTest/assets/robots/robot_v1_zoned.glb "$play"
+          python "$repo/scripts/robot_play_poses.py" EngineTest/assets/robots/robot_v1_zoned.glb "$play" --run EngineTest/assets/robots/meshy_run.glb
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python "$repo/scripts/robot_asset_verify.py" --glb "$play" --contenttools "$bin/ContentTools.dll" --workdir Cooked --require-textures --min-clips 4
+          python "$repo/scripts/robot_asset_verify.py" --glb "$play" --contenttools "$bin/ContentTools.dll" --workdir Cooked --require-textures --min-clips 8
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($clip in 0..3) {
+          foreach ($clip in 0..7) {
             python "$repo/Testing/CharacterAnimation/verify_robot_pose.py" "$play" --clip $clip --body-mesh Cooked/robot_v1_play.mesh --skeleton Cooked/robot_v1_play.skel --anims Cooked/robot_v1_play.anims --engine "$repo/Windows/Release/EngineDLL.dll"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

@@ -264,6 +264,7 @@ private:
     utl::vector<SceneDataMeshInfo> mesh_infos_;
     std::vector<u32> free_registered_mesh_slots_;
     utl::vector<rhi::ResourceHandle> material_textures_; // albedo, normal, ORM per mesh
+    std::vector<u32> albedo_flags_; // indexed by mesh slot, like material_ds_
     void WriteMaterialTextures(rhi::DescriptorSetHandle set, id::id_type albedoId, id::id_type normalId,
                                id::id_type ormId, rhi::ResourceHandle& albedo,
                                rhi::ResourceHandle& normal, rhi::ResourceHandle& orm);
@@ -283,6 +284,7 @@ private:
     rhi::ResourceHandle env_cube_{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle LoadEnvironmentCube(const std::string& path);
     rhi::ResourceHandle diffuse_cube_{rhi::handles::INVALID_RESOURCE};
+    rhi::ResourceHandle diffuse_irradiance_{rhi::handles::INVALID_RESOURCE};
     std::string env_map_path_, diffuse_map_path_;
     bool skybox_enabled_ = false;
     std::unique_ptr<rhi::IBLPrecomputer> ibl_precomputer_;

@@ -136,7 +136,8 @@ StageOutput main(StageInput input) {
     }
 
     float3 albedo = albedoTex.Sample(defaultSampler, input.inUv).rgb;
-    float3 normalEnc = normalTex.Sample(defaultSampler, input.inUv).xyz;
+    float4 normalSample = normalTex.Sample(defaultSampler, input.inUv);
+    float3 normalEnc = normalSample.xyz;
     float4 orm = ormTex.Sample(defaultSampler, input.inUv);
 
     float2 ndcXY = float2(input.inUv.x * 2.0f - 1.0f, 1.0f - input.inUv.y * 2.0f) - jitter;
@@ -191,7 +192,8 @@ StageOutput main(StageInput input) {
         }
     }
 
-    float3 surfaceLe = surfaceEmissionTex.SampleLevel(defaultSampler, input.inUv, 0.0f).rgb;
+    float3 surfaceLe = surfaceEmissionTex.SampleLevel(defaultSampler, input.inUv, 0.0f).rgb
+                     + albedo * (3.0f * saturate(1.0f - normalSample.a));
     if (shadowParams.z == 15.0f) {
         output.outColor = float4(surfaceLe, 1.0f);
         return output;

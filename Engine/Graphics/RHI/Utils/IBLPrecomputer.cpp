@@ -12,35 +12,20 @@
 #include "Utilities/Vector.h"
 #include <set>
 #include "Engine/Common/CoreLogStream.h"
-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-// iOS：dev 绝对路径不可用——真机缺文件；模拟器读 ~/Desktop（TCC 保护目录）
-// 令 open() 无限阻塞（2026-11-27 实测）。指向必然不存在的相对路径使候选
-// 快速失败，模块按既定路径软降级；桌面指向不变。
-#include <TargetConditionals.h>
-#define PRIMAL_DEV_ROOT "primal_dev_root_unavailable/"
-#else
-#define PRIMAL_DEV_ROOT "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/"
-#endif
+#include "Graphics/Utils/ShaderRegistry.h"
 
 namespace primal::graphics::rhi {
 
-// T4.6.5 part 37 (IBLPrecomputer fix): structs must mirror WGSL layout.
-// WGSL IrradianceParams { faceSize, _pad0, _pad1, _pad2 } — single dispatch
-// with z=6 uses gid.z as face index (no per-face loop on Vulkan).
-// Metal IrradianceParams { faceIndex, padding[3] } reuses offset 0 as face
-// index for its per-face dispatch path — same u32 slot, different semantic.
+// The shader parameters are shared across backends. Dispatch Z selects the face.
 struct IrradianceParams {
-    u32 faceSize;     // WGSL: bounds check; Metal: faceIndex (same u32 slot)
+    u32 faceSize;
     u32 _pad0;
     u32 _pad1;
     u32 _pad2;
 };
 
-// WGSL PrefilterParams { faceSize, _pad0, roughness, srcResolution }.
-// Metal PrefilterParams { faceIndex, roughness, padding[2] } has roughness
-// at offset 4 — different layout. The Vulkan path uses the WGSL layout.
 struct PrefilterParams {
-    u32 faceSize;       // WGSL: bounds check; Metal path unused at this slot
+    u32 faceSize;
     u32 _pad0;
     float roughness;
     float srcResolution;
@@ -68,29 +53,10 @@ namespace {
         }
         includedFiles.insert(filename);
 
-        utl::vector<std::string> searchPaths;
-        searchPaths.push_back("shaders/");
-        searchPaths.push_back("Engine/Graphics/RHI/Shaders/");
-        searchPaths.push_back("../Engine/Graphics/RHI/Shaders/");
-        searchPaths.push_back("../../Engine/Graphics/RHI/Shaders/");
-        searchPaths.push_back("../../../Engine/Graphics/RHI/Shaders/");
-        searchPaths.push_back(PRIMAL_DEV_ROOT "Engine/Graphics/RHI/Shaders/");
-
-        std::string path;
-        std::ifstream file;
-        bool found = false;
-
-        for (const auto& prefix : searchPaths) {
-            path = prefix + filename;
-            file.open(path);
-            if (file.is_open()) {
-                found = true;
-                break;
-            }
-            file.clear();
-        }
-
-        if (!found) {
+        // EngineTest's flat shader directory also contains legacy IBL variants.
+        std::ifstream file(utils::ShaderRegistry::ResolveShaderPath("Engine/Graphics/RHI/Shaders/" + filename));
+        if (!file) file.open(utils::ShaderRegistry::ResolveShaderPath("shaders/" + filename));
+        if (!file) {
             PRIMAL_LOG_STREAM(Error, "RHI") << "[IBLPrecomputer] Failed to open shader file: " << filename << std::endl;
             return "";
         }
@@ -133,35 +99,17 @@ ShaderHandle IBLPrecomputer::CreateComputeShader(const std::string& filename, co
     auto platform = device_->GetPlatform();
 
     if (platform == rhi::RHIPlatform::Vulkan || platform == rhi::RHIPlatform::D3D12) {
-        // SPIR-V path: load precompiled .spv bytes.
-        // D3D12: .cso 镜像（入口恒 "main"，后端忽略 entry 名）。
-        utl::vector<std::string> searchPaths;
-        if (platform == rhi::RHIPlatform::D3D12) {
-            searchPaths.push_back("EngineTest/shaders/d3d12/");
-            searchPaths.push_back("../EngineTest/shaders/d3d12/");
-            searchPaths.push_back("../../EngineTest/shaders/d3d12/");
-            searchPaths.push_back("../../../EngineTest/shaders/d3d12/");
-            searchPaths.push_back(PRIMAL_DEV_ROOT "EngineTest/shaders/d3d12/");
+        const auto path = utils::ShaderRegistry::ResolveShaderPath(platform, "Engine/Graphics/Vulkan/shaders/" + filename);
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        const auto size = file.tellg();
+        if (size <= 0) {
+            PRIMAL_LOG_STREAM(Error, "RHI") << "[IBLPrecomputer] Failed to open shader: " << path << std::endl;
+            return handles::INVALID_SHADER;
         }
-        searchPaths.push_back("Engine/Graphics/Vulkan/shaders/");
-        searchPaths.push_back("../Engine/Graphics/Vulkan/shaders/");
-        searchPaths.push_back("../../Engine/Graphics/Vulkan/shaders/");
-        searchPaths.push_back("../../../Engine/Graphics/Vulkan/shaders/");
-        searchPaths.push_back(PRIMAL_DEV_ROOT "Engine/Graphics/Vulkan/shaders/");
-
-        for (const auto& prefix : searchPaths) {
-            std::string path = prefix + filename;
-            std::ifstream file(path, std::ios::binary | std::ios::ate);
-            if (!file.is_open()) continue;
-            auto size = file.tellg();
-            if (size <= 0) continue;
-            utl::vector<char> bytes(static_cast<size_t>(size));
-            file.seekg(0);
-            file.read(bytes.data(), size);
-            return device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Compute, entryPoint);
-        }
-        PRIMAL_LOG_STREAM(Error, "RHI") << "[IBLPrecomputer] Failed to open SPIR-V shader file: " << filename << std::endl;
-        return handles::INVALID_SHADER;
+        utl::vector<char> bytes(static_cast<size_t>(size));
+        file.seekg(0);
+        file.read(bytes.data(), size);
+        return device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Compute, entryPoint);
     }
 
     // Text path: Metal .metal or Dawn .wgsl, loaded with #include resolution.
@@ -241,7 +189,9 @@ bool IBLPrecomputer::CreatePipelines() {
     eqBindings[2].stageFlags = ShaderStage::Compute;
 
     DescriptorSetLayoutDesc eqDesc;
-    eqDesc.bindingCount = device_->GetPlatform() == RHIPlatform::Vulkan ? 2u : 3u;
+    const auto platform = device_->GetPlatform();
+    const bool arrayView = platform == RHIPlatform::Vulkan || platform == RHIPlatform::D3D12;
+    eqDesc.bindingCount = arrayView ? 2u : 3u;
     eqDesc.bindings = eqBindings.data();
 
     equirectToCubeDescLayout_ = device_->CreateDescriptorSetLayout(eqDesc);
@@ -280,17 +230,12 @@ bool IBLPrecomputer::CreatePipelines() {
     equirectToCubePipelineLayout_ = device_->CreatePipelineLayout(eqPipeLayoutDesc);
 
     // 3. Create Shaders
-    auto platform = device_->GetPlatform();
-    const bool isVulkan = (platform == rhi::RHIPlatform::Vulkan ||
-                            platform == rhi::RHIPlatform::D3D12);
-    // D3D12 与 Vulkan 同形：naga 家族 cs_main 入口的 DXIL 镜像（.cso）。
-    const char* ext = (platform == rhi::RHIPlatform::D3D12) ? ".cso"
-                    : (isVulkan ? ".spv" : ".metal");
+    const char* ext = arrayView ? ".spv" : ".metal";
     // SPIR-V preserves the WGSL entry-point name (naga does not rewrite to
     // "main"). WGSL convention: cs_main for compute.
-    const char* irradianceEntry = isVulkan ? "cs_main" : "CS_IrradianceConvolution";
-    const char* prefilterEntry = isVulkan ? "cs_main" : "CS_SpecularPrefilter";
-    const char* brdfEntry = isVulkan ? "cs_main" : "CS_BRDFIntegration";
+    const char* irradianceEntry = arrayView ? "cs_main" : "CS_IrradianceConvolution";
+    const char* prefilterEntry = arrayView ? "cs_main" : "CS_SpecularPrefilter";
+    const char* brdfEntry = arrayView ? "cs_main" : "CS_BRDFIntegration";
 
     ShaderHandle irradianceShader = CreateComputeShader(std::string("IBL_IrradianceConvolution") + ext, irradianceEntry);
     ShaderHandle prefilterShader = CreateComputeShader(std::string("IBL_SpecularPrefilter") + ext, prefilterEntry);
@@ -299,7 +244,7 @@ bool IBLPrecomputer::CreatePipelines() {
     ShaderHandle equirectToCubeShader = handles::INVALID_SHADER;
     if (platform == RHIPlatform::Metal)
         equirectToCubeShader = CreateComputeShader("EquirectangularToCube.metal", "CS_EquirectangularToCube");
-    else if (platform == RHIPlatform::Vulkan)
+    else if (arrayView)
         equirectToCubeShader = CreateComputeShader("IBL_EquirectangularToCube.spv", "cs_main");
 
     if (irradianceShader == handles::INVALID_SHADER ||
@@ -311,7 +256,7 @@ bool IBLPrecomputer::CreatePipelines() {
 
     // 4. Create Pipelines
     ComputePipelineDesc pipeDesc;
-    pipeDesc.threadGroupSize = {8, 8, 1}; // Standard group size
+    pipeDesc.threadGroupSize = {16, 16, 1}; // Match the irradiance and prefilter dispatches.
 
     pipeDesc.computeShader = irradianceShader;
     pipeDesc.layout = irradiancePipelineLayout_;
@@ -321,12 +266,13 @@ bool IBLPrecomputer::CreatePipelines() {
     pipeDesc.layout = prefilterPipelineLayout_;
     prefilterPipeline_ = device_->CreateComputePipeline(pipeDesc);
 
+    pipeDesc.threadGroupSize = {8, 8, 1};
     pipeDesc.computeShader = brdfShader;
     pipeDesc.layout = brdfPipelineLayout_;
     brdfPipeline_ = device_->CreateComputePipeline(pipeDesc);
 
     if (equirectToCubeShader != handles::INVALID_SHADER) {
-        if (platform == RHIPlatform::Vulkan) pipeDesc.threadGroupSize = {16,16,1};
+        if (arrayView) pipeDesc.threadGroupSize = {16,16,1};
         pipeDesc.computeShader = equirectToCubeShader;
         pipeDesc.layout = equirectToCubePipelineLayout_;
         equirectToCubePipeline_ = device_->CreateComputePipeline(pipeDesc);
@@ -371,7 +317,8 @@ ResourceHandle IBLPrecomputer::ComputeEnvironmentCube(ResourceHandle equirectMap
 
     CommandBufferHandle cmdHandle = device_->CreateCommandBuffer(CommandQueueType::Graphics);
     RHICommandBuffer* cmd = GetCommandBuffer(cmdHandle);
-    const bool arrayView = device_->GetPlatform() == RHIPlatform::Vulkan;
+    const auto platform = device_->GetPlatform();
+    const bool arrayView = platform == RHIPlatform::Vulkan || platform == RHIPlatform::D3D12;
     ResourceHandle outputView = outputTexture;
     if (arrayView) {
         TextureViewDesc vd{};

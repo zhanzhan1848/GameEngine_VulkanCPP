@@ -56,7 +56,17 @@ public sealed class SceneRuntimeSynchronizer
     internal bool PlayGrounded => PlayHasCharacter && _playCharacterState[3] != 0;
     internal float PlayHorizontalSpeed => _playCharacterState[4];
     internal int PlayMana => PlayHasCharacter ? GameplayNative.PlayerInteger(PlayPlayer, "mana") : 0;
-    internal string? PlayLightMessage { get; private set; }
+    private string? _playLightMessage;
+    internal long PlayLightMessageTick { get; private set; }
+    internal string? PlayLightMessage
+    {
+        get => _playLightMessage;
+        private set
+        {
+            _playLightMessage = value;
+            PlayLightMessageTick = Environment.TickCount64;
+        }
+    }
     internal IReadOnlyList<PlayLightOrb> PlayLights => _playLights;
     private readonly List<PlayLightOrb> _playLights = new();
     private bool _playLightQueued;
@@ -76,7 +86,8 @@ public sealed class SceneRuntimeSynchronizer
     private GameEntity[] _portals = [];
     private GameEntity? _enteredPortal;
     private sealed record SavedOrb(Vector3 Position, Vector3 Target, Vector3 Color, int StepsRemaining);
-    private sealed record SavedPlayState(float Facing, float LandingTime, uint AnimationClip, SavedOrb[] Orbs);
+    private sealed record SavedPlayState(float Facing, float LandingTime, uint AnimationClip, SavedOrb[] Orbs,
+        float GestureRemaining = 0);
     private static readonly JsonSerializerOptions PlayStateJson = new() { IncludeFields = true };
 
     internal sealed class PlayLightOrb(uint entity, Vector3 position, Vector3 target, Vector3 color)
@@ -90,10 +101,11 @@ public sealed class SceneRuntimeSynchronizer
     }
     private readonly float[] _playCharacterState = new float[8];
     private ulong _playCollisionBody;
-    private float _playFacing, _playLandingTime;
+    private float _playFacing;
+    internal PlayRobotAnimation PlayAnimation { get; } = new();
     private (string AssetRoot, ulong Mesh, ulong[] Textures)? _defaultRobot;
     private readonly List<GameEntity> _hiddenPlayHelpers = new();
-    internal const float PlayCameraFov = 48f * MathF.PI / 180f;
+    internal const float PlayCameraFov = 60f * MathF.PI / 180f;
 
     private enum EditorHelperKind
     {
@@ -618,8 +630,9 @@ public sealed class SceneRuntimeSynchronizer
     {
         if (_live.Any(e => e.GetComponent<RigidBodyComponent>() is { Mode: not RigidBodyMode.Static }))
             throw new InvalidOperationException("场景含不可保存的动态刚体");
-        var state = new SavedPlayState(_playFacing, _playLandingTime, PlayAnimationClip,
-            _playLights.Select(o => new SavedOrb(o.Position, o.Target, o.Color, o.StepsRemaining)).ToArray());
+        var state = new SavedPlayState(_playFacing, PlayAnimation.LandingTime, PlayAnimationClip,
+            _playLights.Select(o => new SavedOrb(o.Position, o.Target, o.Color, o.StepsRemaining)).ToArray(),
+            PlayAnimation.GestureRemaining);
         var (handles, ids) = PlayIdentities();
         if (GameplayNative.WorldPlayCapture(_playSession, PlayScene!.Guid.Value.ToString("N"), handles, ids,
                 (uint)handles.Length, PlaySceneStep, JsonSerializer.Serialize(state, PlayStateJson), checkpoint ? 1 : 0) == 0)
@@ -660,7 +673,8 @@ public sealed class SceneRuntimeSynchronizer
             throw new InvalidDataException(GameplayNative.WorldError);
         if (saved != null)
         {
-            _playLandingTime = saved.LandingTime;
+            PlayAnimation.Reset(_bridge.AnimationClipCount(PlayPlayer), saved.LandingTime,
+                (RobotClip)saved.AnimationClip, saved.GestureRemaining);
             PlayAnimationClip = saved.AnimationClip;
             foreach (var orb in saved.Orbs)
             {
@@ -822,9 +836,10 @@ public sealed class SceneRuntimeSynchronizer
             _bridge.SetRenderProxyInheritance(PlayPlayer, true);
             _bridge.SetLocalTransform(PlayPlayer, [pose.PositionX, pose.PositionY, pose.PositionZ],
                 [0, pose.RotationY, 0], [1, 1, 1]);
-            if (!_bridge.AddEntityAnimation(PlayPlayer, new AnimationPlayerComponent { ClipIndex = 1 }, skeleton, clips))
+            if (!_bridge.AddEntityAnimation(PlayPlayer, new AnimationPlayerComponent { ClipIndex = (int)RobotClip.Idle }, skeleton, clips))
                 throw new IOException($"Cannot play the robot idle clip from '{clips}' with '{skeleton}'");
-            PlayAnimationClip = 1;
+            PlayAnimation.Reset(_bridge.AnimationClipCount(PlayPlayer));
+            PlayAnimationClip = (uint)RobotClip.Idle;
             _playFacing = pose.RotationY;
 
             if (!NativeEngineBridge.PhysicsIsInitialized())
@@ -845,7 +860,7 @@ public sealed class SceneRuntimeSynchronizer
                     throw new InvalidOperationException("无法从已标记的场景网格建立试玩碰撞");
             }
             var spawnResult = NativeEngineBridge.PhysicsCharacterSpawnEntity(PlayPlayer,
-                [pose.PositionX, pose.PositionY, pose.PositionZ, 0.29f, 1.8f, 2.4f, 80f, 0f]);
+                [pose.PositionX, pose.PositionY, pose.PositionZ, 0.29f, 1.8f, PlayRobotAnimation.WalkSpeed, 80f, 0f]);
             var anchor = $"{spawn?.Name ?? "Player Init Point"} ({pose.PositionX:F2}, {pose.PositionY:F2}, {pose.PositionZ:F2})";
             switch (spawnResult)
             {
@@ -920,17 +935,22 @@ public sealed class SceneRuntimeSynchronizer
         }
     }
 
-    internal void StepPlayCharacter(float seconds, float worldX, float worldZ, bool jump)
+    internal void StepPlayCharacter(float seconds, float worldX, float worldZ, bool jump, bool run = false)
     {
         if (!PlayHasCharacter) return;
         var wasGrounded = PlayGrounded;
-        NativeEngineBridge.PhysicsCharacterStepEntity(PlayPlayer, seconds, worldX, worldZ, jump ? 1u : 0u);
+        var moving = worldX != 0f || worldZ != 0f;
+        if (run && moving && PlayAnimation.HasActions)
+            NativeEngineBridge.PhysicsCharacterStepEntityAtSpeed(PlayPlayer, seconds, worldX, worldZ,
+                jump ? 1u : 0u, PlayRobotAnimation.RunSpeed);
+        else
+            NativeEngineBridge.PhysicsCharacterStepEntity(PlayPlayer, seconds, worldX, worldZ, jump ? 1u : 0u);
         NativeEngineBridge.PhysicsCharacterGetEntityState(PlayPlayer, _playCharacterState);
-        _playLandingTime = !PlayGrounded ? 0f : wasGrounded ? MathF.Max(0f, _playLandingTime - seconds) : 0.32f;
-        var clip = !PlayGrounded ? 2u : _playLandingTime > 0f ? 3u : PlayHorizontalSpeed >= 0.15f ? 0u : 1u;
-        if (clip != PlayAnimationClip && NativeEngineBridge.SetEntityAnimationClip(PlayPlayer, clip, clip < 2 ? 1u : 0u) != 0)
-            PlayAnimationClip = clip;
-        if (PlayHorizontalSpeed < 0.15f || (worldX == 0f && worldZ == 0f)) return;
+        var clip = PlayAnimation.Step(seconds, wasGrounded, PlayGrounded, PlayHorizontalSpeed, moving);
+        if (((uint)clip != PlayAnimationClip || PlayAnimation.GestureStarted) && NativeEngineBridge.SetEntityAnimationClip(
+                PlayPlayer, (uint)clip, PlayRobotAnimation.Loops(clip) ? 1u : 0u) != 0)
+            PlayAnimationClip = (uint)clip;
+        if (PlayHorizontalSpeed < PlayRobotAnimation.MovingThreshold || !moving) return;
         var facing = MathF.Atan2(worldX, worldZ);
         if (facing == _playFacing) return;
         _playFacing = facing;
@@ -965,7 +985,11 @@ public sealed class SceneRuntimeSynchronizer
         if (!_playLightQueued) return;
         _playLightQueued = false;
         PlayLightMessage = PlayMana < GameplayNative.PlayerInteger(PlayPlayer, "castCost") ? "蓝量不足" : CastPlayLight();
-        if (PlayLightMessage == null) GameplayNative.ScriptEmitEntityEvent("play.lightCreated", PlayPlayer);
+        if (PlayLightMessage == null)
+        {
+            PlayAnimation.Request(RobotClip.Cast);
+            GameplayNative.ScriptEmitEntityEvent("play.lightCreated", PlayPlayer);
+        }
     }
 
     private string? CastPlayLight()
@@ -1045,7 +1069,7 @@ public sealed class SceneRuntimeSynchronizer
         PlayHasCharacter = false;
         PlaySpawnWarning = null;
         Array.Clear(_playCharacterState);
-        _playLandingTime = 0;
+        PlayAnimation.Reset(0);
         if (PlayCamera != NativeEngineBridge.InvalidEntityId) _bridge.DestroyEntity(PlayCamera);
         if (PlayPlayer != NativeEngineBridge.InvalidEntityId) _bridge.DestroyEntity(PlayPlayer);
         PlayCamera = PlayPlayer = NativeEngineBridge.InvalidEntityId;

@@ -45,8 +45,12 @@ id::id_type next_mesh_id{1};
 // Texture side-table: id::id_type -> RHI texture handle. Mirrors the mesh
 // pattern. Without this, create_resource / get_rhi_texture_handle are no-ops
 // and every material falls back to white_texture_.
-std::unordered_map<id::id_type, graphics::rhi::ResourceHandle>& texture_table() {
-    static std::unordered_map<id::id_type, graphics::rhi::ResourceHandle> t;
+struct TextureResource {
+    graphics::rhi::ResourceHandle handle;
+    u32 flags;
+};
+std::unordered_map<id::id_type, TextureResource>& texture_table() {
+    static std::unordered_map<id::id_type, TextureResource> t;
     return t;
 }
 id::id_type next_texture_id{0x80000001};
@@ -120,7 +124,13 @@ graphics::rhi::ResourceHandle get_rhi_texture_handle(id::id_type id) {
     std::lock_guard<std::mutex> lock(asset_mutex());
     auto it = texture_table().find(id);
     if (it == texture_table().end()) return graphics::rhi::handles::INVALID_RESOURCE;
-    return it->second;
+    return it->second.handle;
+}
+
+u32 get_texture_flags(id::id_type id) {
+    std::lock_guard<std::mutex> lock(asset_mutex());
+    auto it = texture_table().find(id);
+    return it != texture_table().end() ? it->second.flags : 0u;
 }
 
 // The metal ContentToEngine encodes RHI id into a fake pointer; on WASM the side-table
@@ -240,7 +250,7 @@ id::id_type create_resource(const void* data, asset_type::type type, GraphicsAPI
     {
         std::lock_guard<std::mutex> lock(asset_mutex());
         new_id = next_texture_id++;
-        texture_table()[new_id] = handle;
+        texture_table()[new_id] = {handle, flags};
     }
     return new_id;
 }
@@ -255,7 +265,7 @@ void destroy_resource(id::id_type id, asset_type::type type, GraphicsAPI api) {
             std::lock_guard<std::mutex> lock(asset_mutex());
             auto it = texture_table().find(id);
             if (it == texture_table().end()) return;
-            handle = it->second;
+            handle = it->second.handle;
             texture_table().erase(it);
         }
         if (handle != graphics::rhi::handles::INVALID_RESOURCE) {

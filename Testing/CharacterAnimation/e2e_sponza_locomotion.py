@@ -8,10 +8,13 @@ import json
 from pathlib import Path
 import struct
 import sys
+import zlib
+
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from prepare_default_play import read_sponza
+from prepare_default_play import TextureFlags, read_sponza
 
 
 class PhysicsSettings(c.Structure):
@@ -25,9 +28,93 @@ class Body(c.Structure):
                 ("restitution", c.c_float), ("friction", c.c_float), ("layer", c.c_uint32), ("debug", c.c_uint32)]
 
 
+def check_cooked_sponza(project, reference, groups, entities):
+    content = project / "Content/Sponza"
+    sources = reference.parent / "models/Sponza"
+    enabled = {entity["Name"]: {c["$type"]: c["Data"] for c in entity["Components"]}
+               for entity in entities if entity["IsEnabled"]}
+    meshes = {f"sponza-{i:02}.mesh" for i, (_, bodies) in enumerate(groups) if bodies}
+    assert {p.name for p in content.glob("*.mesh")} == meshes, "Sponza mesh set differs from the source"
+    parts = triangles = plants = fabrics = 0
+    for i, ((name, diffuse, normal), bodies) in enumerate(groups):
+        if not bodies:
+            continue
+        stem = f"sponza-{i:02}"
+        transform = enabled[name]["transform"]
+        for key, default in (("Position", 0), ("Rotation", 0), ("Scale", 1)):
+            assert all(transform.get(key + axis, default) == default for axis in "XYZ"), (name, transform)
+        renderer = enabled[name]["meshRenderer"]
+        model = json.loads((content / f"{stem}.model.json").read_text())
+        meta = json.loads((content / f"{stem}.model.json.meta").read_text())
+        assert renderer["MeshGuid"] == meta["Guid"] and meta["IsValid"], name
+        assert model["materials"] == [{"name": name, "diffuse": diffuse, "normal": normal}], name
+        assert model["mesh"] == f"{stem}.mesh" and model["submeshes"] == [m for _, m in bodies], name
+        # The normalized LOD envelope changes, but every source body including
+        # index buffers, meshlets, cards and SDFs must be present and unmodified.
+        with (content / model["mesh"]).open("rb") as mesh:
+            assert struct.unpack("<IfII", mesh.read(16)) == (1, -1., len(bodies), sum(len(b) for b, _ in bodies)), name
+            for body, child in bodies:
+                assert mesh.read(len(body)) == body, (name, child["name"])
+                parts += 1
+                triangles += child["index_count"] // 3
+            assert not mesh.read(1), name
+
+        plant = diffuse in ("Sponza_Thorn_diffuse.png", "VasePlant_diffuse.png")
+        if not plant and not name.startswith("sponza:fabric_"):
+            continue
+        plants += int(plant)
+        fabrics += int(not plant)
+        material = json.loads((content / f"{stem}.material.json").read_text())
+        meta = json.loads((content / f"{stem}.material.json.meta").read_text())
+        assert renderer["MaterialGuids"] == [meta["Guid"]] and meta["IsValid"], name
+        assert material["Name"] == name and material["RenderState"]["Surface"] == ("AlphaClip" if plant else "Opaque"), name
+        graph = json.loads((content / f"{stem}.material.material.graph.json").read_text())
+        assert graph["nodes"][0]["type"] == "MaterialOutput", name
+        links = {link["to_pin"]: graph["nodes"][link["from_node"]] for link in graph["connections"]
+                 if link["to_node"] == 0 and link["from_pin"] == 0}
+        if plant:
+            assert links.pop(7) == {"type": "ConstantFloat", "params": {"value": 1.0}}, name
+        assert set(links) == {4, 5, 6}, (name, links)
+        for pin, node in links.items():
+            path = content / f"{stem}-{pin}.texture"
+            assert node["type"] == "ConstantTexture" and project / node["params"]["asset_path"] == path, path
+            data = path.read_bytes()
+            magic, version, size = struct.unpack_from("<4sII", data)
+            assert (magic, version) == (b"TEXR", 1), path
+            w, h, layers, flags, levels, fmt, length = struct.unpack_from("<7I", data, 40 + size)
+            assert (layers, levels, fmt, length) == (1, 1, 28, len(data) - 68 - size), path
+            assert bool(flags & TextureFlags.AlphaClip) == (plant and pin == 4), path
+            assert not flags & TextureFlags.InverseEmissionMask, path
+            raw = zlib.decompress(data[68 + size:])
+            assert struct.unpack_from("<4I", raw) == (w, h, w * 4, w * h * 4), path
+            pixels = raw[16:]
+            if pin in (4, 5):
+                source = diffuse if pin == 4 else diffuse.replace("_diffuse.png", "_normal.png")
+                with Image.open(sources / source) as original:
+                    assert original.size == (w, h) and original.convert("RGBA").tobytes() == pixels, path
+                if plant and pin == 4:
+                    assert min(pixels[3::4]) < 128 <= max(pixels[3::4]), path
+            else:
+                # Curtain and fabric variants share the weave maps across all three colors.
+                finish = diffuse.rsplit("_", 1 if plant else 2)[0]
+                with Image.open(sources / f"{finish}_roughness.png") as rough:
+                    assert pixels[1::4] == rough.convert("RGB").getchannel(0).tobytes(), path
+                if plant:
+                    assert not any(pixels[2::4]), path
+                else:
+                    with Image.open(sources / f"{finish}_metallic.png") as metal:
+                        assert pixels[2::4] == metal.convert("RGB").getchannel(0).tobytes(), path
+                assert pixels[::4] == pixels[3::4] == b"\xff" * (w * h), path
+    assert (len(meshes), parts, triangles, plants, fabrics) == (25, 393, 262267, 2, 6)
+    return {"meshes": len(meshes), "parts": parts, "triangles": triangles,
+            "plantMaterials": plants, "clothMaterials": fabrics, "verifiedTextures": 3 * (plants + fabrics)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--engine", type=Path)
+    mode.add_argument("--assets-only", action="store_true", help="Verify the cooked Sponza project without native physics")
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -41,6 +128,13 @@ def main():
                                for key in (scene_id, room_id))
     assert courtyard_doc["Name"] == "Sponza" and room_doc["Name"] == "Test Room"
     entities = courtyard_doc["Entities"]
+    cooked = check_cooked_sponza(args.project, args.source, groups, entities)
+    if args.assets_only:
+        result = json.dumps({"assetSha256": asset_sha, "cooked": cooked}, indent=2)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(result + "\n", encoding="utf-8")
+        print(result)
+        return
     for source, target, arrival in ((courtyard_doc, room_doc, "Player Init Point"),
                                     (room_doc, courtyard_doc, "Gallery Arrival")):
         pad, = (entity for entity in source["Entities"] for item in entity["Components"]
@@ -181,7 +275,8 @@ def main():
         spawn(0, 15, 2)
         assert not engine.PhysicsIsRunning()
 
-        summary = {"assetSha256": asset_sha, "triangleCount": len(indices) // 3, "origin": origin, "wall": wall,
+        summary = {"assetSha256": asset_sha, "cooked": cooked, "triangleCount": len(indices) // 3,
+                   "origin": origin, "wall": wall,
                    "column": blocked_column, "aroundColumn": round_column, "closedDoor": door,
                    "exitBoundary": boundary, "portal": portal, "stepHeight": raised - floor_y, "jumpPeakY": peak, "landStep": land + 1}
         args.output.parent.mkdir(parents=True, exist_ok=True)

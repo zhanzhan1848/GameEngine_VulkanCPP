@@ -331,7 +331,9 @@ void main() {
 #endif
     vec4 albedoV = texture(sampler2D(albedoTex, defaultSampler), inUv);
     vec3 albedo = albedoV.rgb;
-    vec3 normalEnc = texture(sampler2D(normalTex, defaultSampler), inUv).rgb;
+    vec4 normalSample = texture(sampler2D(normalTex, defaultSampler), inUv);
+    vec3 normalEnc = normalSample.rgb;
+    vec3 maskedEmission = albedo * (3.0 * clamp(1.0 - normalSample.a, 0.0, 1.0));
     vec3 orm = texture(sampler2D(ormTex, defaultSampler), inUv).rgb;
     // P2-B: ORM.a 现在携带 per-instance 透光材质掩码（GBuffer 写入：
     // 石材/水体/unlit=0，布料实例>0）。旧 GBuffer 全家族写常数 1.0，
@@ -604,7 +606,7 @@ void main() {
             Lo += (lambert + spec) * incoming * nl;
         }
     }
-    vec3 surfaceLe = textureLod(sampler2D(surfaceEmissionTex,defaultSampler),inUv,0.0).rgb;
+    vec3 surfaceLe = textureLod(sampler2D(surfaceEmissionTex,defaultSampler),inUv,0.0).rgb + maskedEmission;
     if (shadowParams.z == 15.0) { outColor=vec4(surfaceLe,1.0); return; }
     if (shadowParams.z != 14.0) Lo += surfaceLe;
     vec3 skyE = worldSkyIrradiance(irradianceMap, defaultSampler, worldPos, N);
@@ -619,7 +621,7 @@ void main() {
     }
 #else
     vec3 Lo = (diffuse + specular) * lightColor.rgb * NdotL * shadowVisibility
-            * DIRECT_INTENSITY;
+            * DIRECT_INTENSITY + maskedEmission;
 
     // P4.1: 布帘透光——阴影区背光透射合成。ShadowFilter 输出的透光强度
     // 已含厚度衰减与背面因子；shadowParams.w = 全局透光系数

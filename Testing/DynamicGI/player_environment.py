@@ -1,4 +1,4 @@
-"""Check two packaged HDR sources in the Vulkan Player with a photographed opaque receiver."""
+"""Check two packaged HDR sources in the Player with a photographed opaque receiver."""
 import argparse
 import json
 import math
@@ -26,7 +26,15 @@ def write_hdr(path, dome, cap=None, cap_rows=0, width=128, height=64):
                      b''.join(row(cap if y < cap_rows else dome) for y in range(height)))
 
 
-def check(exe, root):
+def check(exe, root, forward_backend=None):
+    mode = ['--world-gi']
+    settings = dict(os.environ, PRIMAL_TONE_ADAPT='0', PRIMAL_TONE_EV='0')
+    rotation = ''
+    if forward_backend:
+        mode = ['--backend', forward_backend, '--mode', '0', '--editor-mode', '1']
+        settings.update(PRIMAL_TEST_PLAYER_GRAPH_ENTRY='scene-camera', PRIMAL_WORLD_LIGHTS='1')
+        rotation = 'rot 0 3.14159265 0\n'
+
     colors = {'red': (2,.015625,.015625), 'blue': (.015625,.015625,2)}
     for name, rgb in colors.items():
         write_hdr(root/'assets'/f'{name}.hdr',rgb)
@@ -39,17 +47,18 @@ def check(exe, root):
         scene.write_text('# primal-runtime-scene v2\nenv '+' '.join(map(str,env))+'\n'+
                          f'env_display "assets/{display}.hdr"\n' +
                          (f'env_diffuse "assets/{diffuse}.hdr"\n' if display != diffuse else '')+
-                         'entity\nname "Camera"\npos 0 0 -5\ncamera 0 52 0.1 80 1\nend\n'+
+                         f'entity\nname "Camera"\npos 0 0 -5\n{rotation}camera 0 52 0.1 80 1\nend\n'+
                          'entity\nname "receiver"\nbuiltin box\nend\n')
         logfile = root/f'{name}.log'
         with logfile.open('w') as log:
-            subprocess.run([exe,'--world-gi','--offscreen','--debug','--scene',scene,'--width','128','--height','96',
+            subprocess.run([exe,*mode,'--offscreen','--debug','--scene',scene,'--width','128','--height','96',
                             '--fixed','--record',root/name,'--record-frames','2','--record-every','4'],
                            stdout=log,stderr=subprocess.STDOUT,check=True,timeout=120,
-                           env=dict(os.environ, PRIMAL_TONE_ADAPT='0',PRIMAL_TONE_EV='0'))
+                           env=settings)
         logs = logfile.read_text(errors='replace')
-        if '[EnvironmentMaps] display=' not in logs or '[Vulkan validation] ERROR:' in logs:
-            raise ValueError(f'{name}: failed real environment import or Vulkan validation; see {logfile}')
+        if ('[EnvironmentMaps] display=' not in logs or '[Vulkan validation] ERROR:' in logs
+                or 'severity=ERROR:' in logs or 'severity=CORRUPTION:' in logs):
+            raise ValueError(f'{name}: failed real environment import or GPU validation; see {logfile}')
         pixels = rgba(root/name/'frame_0001.png')
         def rgb(x,y):
             i = 4*(x+128*y)
@@ -70,10 +79,11 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('player',type=Path)
     p.add_argument('--evidence',type=Path)
+    p.add_argument('--forward-backend', choices=('metal', 'vulkan', 'd3d12'))
     args = p.parse_args()
     if args.evidence:
         args.evidence.mkdir(parents=True,exist_ok=True)
-        check(args.player.resolve(),args.evidence.resolve())
+        check(args.player.resolve(),args.evidence.resolve(),args.forward_backend)
     else:
         with tempfile.TemporaryDirectory() as d:
-            check(args.player.resolve(),Path(d))
+            check(args.player.resolve(),Path(d),args.forward_backend)

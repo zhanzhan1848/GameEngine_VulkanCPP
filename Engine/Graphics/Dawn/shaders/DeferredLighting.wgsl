@@ -174,7 +174,10 @@ fn deferred_lighting_cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // RT1.w stores curClip.w which for perspective = -viewPos.z (positive).
     // That matches ForwardPBR's viewZ computation (viewPos = View * worldPos;
     // viewZ = -viewPos.z), so we can use g1.w directly for cascade selection.
-    let viewZ = g1.w;
+    // ForwardSceneRenderer's Vulkan compute fallback binds the opaque
+    // GBuffer instead. Its normal alpha used to be constant 1 for shadows.
+    let forwardGBuffer = (globalData.renderMode & 0x80000000u) != 0u;
+    let viewZ = select(g1.w, 1.0, forwardGBuffer);
     let albedo = g2.rgb;
     let metallic = g2.w;
     let ao = g3.r;
@@ -270,6 +273,9 @@ fn deferred_lighting_cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         color = color + (kD_ibl * diffuseIBL + specularIBL) * ao * iblShadow * 0.6;
     }
 
+    if (forwardGBuffer) {
+        color += g0.rgb * (3.0 * saturate(1.0 - g1.a));
+    }
     // ForwardPBR applies a contrast pow + gamma before ToneMapping. We mirror
     // it so deferred parity holds — ToneMapping then double-tonemaps both
     // paths equally. Removing this is a Phase 4 cleanup.

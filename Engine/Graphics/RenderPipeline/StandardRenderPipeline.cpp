@@ -619,7 +619,7 @@ struct SunContractSizes {
 
 static void LogSunContractOnce(const SceneLightingParams& l,
                                const math::m4x4& view, const math::m4x4& proj,
-                               const SunContractSizes& s, u32 frame) {
+                               const SunContractSizes& s, u32 frame, bool worldLighting) {
     // 第 1 帧导出一次（保证最短采集也有 provenance）；第 30 帧再导出一次
     // 稳态值——首帧时 tone 的上游 HDR 标志与 DDGI volume 尺寸尚未初始化
     // （base 会误报 passthrough 0.26、probe counts 全 0）。脚本取最后一行。
@@ -639,7 +639,7 @@ static void LogSunContractOnce(const SceneLightingParams& l,
     const f32 diameter = l.sun_angular_diameter_deg > 0.0f
         ? std::min(std::max(l.sun_angular_diameter_deg, 0.05f), 10.0f)
         : 0.0f;
-    const auto tone = PostProcess::GetToneProvenance();
+    const auto tone = PostProcess::GetToneProvenance(worldLighting);
     std::fprintf(stderr,
                  "[SunContract] {\"light_direction\":[%.6f,%.6f,%.6f],"
                  "\"to_light\":[%.6f,%.6f,%.6f],"
@@ -5000,7 +5000,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                                               &shadowOut, surface_cache_pass_.get(),
                                               static_cast<u32>(frameCount_),
                                               ddgi_pass_.get()),
-                       static_cast<u32>(frameCount_));
+                       static_cast<u32>(frameCount_), world_lights_enabled_);
 
     // ========================================================================
     // Step 3: SSAO
@@ -6096,7 +6096,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                 giAlreadyComposited ? RGResourceHandle{} : ssaoOut.ssao_output,
                 giAlreadyComposited ? RGResourceHandle{} : ssgiOut.ssgi_output,
                 velTAA,                   // velocity
-                static_cast<u32>(frameCount_));  // sun-audit P3: 绝对帧号（fi 取模不变），[ToneAdapt] 采样用
+                static_cast<u32>(frameCount_), -1.0f, world_lights_enabled_);  // sun-audit P3: 绝对帧号（fi 取模不变），[ToneAdapt] 采样用
     }
 
     // ========================================================================
@@ -8085,7 +8085,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
                                                   &shadowOut, surface_cache_pass_.get(),
                                                   static_cast<u32>(frameCount_),
                                                   ddgi_pass_.get()),
-                           static_cast<u32>(frameCount_));
+                           static_cast<u32>(frameCount_), world_lights_enabled_);
 
         // Deferred Lighting — lightPos = direction TO light = -lightDir
         DeferredLightingInputs deferredIn;
@@ -9198,7 +9198,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
                     graph, hdrCleanRWCB, bloomRWCB.bloomOutput,
                     giAlreadyCompositedRWCB ? RGResourceHandle{} : ssaoOut.ssao_output,
                     giAlreadyCompositedRWCB ? RGResourceHandle{} : ssgiOut.ssgi_output,
-                    velRWCB, static_cast<u32>(frameCount_));  // sun-audit P3: 绝对帧号
+                    velRWCB, static_cast<u32>(frameCount_), -1.0f, world_lights_enabled_);  // sun-audit P3: 绝对帧号
             passcapture::Add(graph, toneOutRWCB.output, "tone", static_cast<u32>(frameCount_));
     // ========================================================================
     // Step 10.55 (sun-audit P1 第二层): SC atlas card-space 定点读回
