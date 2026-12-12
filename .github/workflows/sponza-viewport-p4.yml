@@ -79,8 +79,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev libvolk-dev glslang-tools
           cmake -S . -B build-sponza-p4 -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DPRIMAL_BUILD_PLAYER=OFF -DENABLE_VULKAN=ON
           cmake --build build-sponza-p4 --target TestWorldSlots TestPhysicsCharacter UnitTestAnimWorldResume TestSponzaPlayHud --parallel 4
-          ctest --test-dir build-sponza-p4 -R '^(UnitTestWorldSlots|UnitTestPhysicsCharacter|UnitTestAnimWorldResume|UnitTestSponzaPlayHud)$' --output-on-failure --no-tests=error --output-log p4-linux.log
-          grep -F '100% tests passed, 0 tests failed out of 4' p4-linux.log
+          ctest --test-dir build-sponza-p4 -R '^(UnitTestWorldSlots|UnitTestPhysicsCharacter|UnitTestAnimWorldResume|UnitTestSponzaPlayHud)$' --output-on-failure --no-tests=error --output-junit "$PWD/p4-linux.xml"
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          suite = ET.parse("p4-linux.xml").getroot()
+          assert len(suite.findall("testcase")) == 4 and suite.get("skipped") == suite.get("failures") == "0"
+          PY
 
   reference-assets:
     runs-on: ubuntu-latest
@@ -166,9 +170,11 @@ jobs:
         run: |
           $env:PATH = "$env:GITHUB_WORKSPACE/Windows/Release;$env:PATH"
           New-Item -ItemType Directory -Path "$env:PRIMAL_P4_WORK/captures" -Force | Out-Null
-          ctest --test-dir build-sponza-p4 -C Release -R '^(UnitTestWorldState|UnitTestWorldSlots|PlayerWorldSession|PlayerWorldPrefabs|PlayerPrefabLifecycle)$' --output-on-failure --no-tests=error --output-log "$env:PRIMAL_P4_WORK/captures/ctest.log"
+          ctest --test-dir build-sponza-p4 -C Release -R '^(UnitTestWorldState|UnitTestWorldSlots|PlayerWorldSession|PlayerWorldPrefabs|PlayerPrefabLifecycle)$' --output-on-failure --no-tests=error --output-log "$env:PRIMAL_P4_WORK/captures/ctest.log" --output-junit "$env:PRIMAL_P4_WORK/captures/ctest.xml"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Select-String -Quiet -SimpleMatch '100% tests passed, 0 tests failed out of 5' "$env:PRIMAL_P4_WORK/captures/ctest.log")) {
+          [xml]$report = Get-Content -Raw -Encoding UTF8 "$env:PRIMAL_P4_WORK/captures/ctest.xml"
+          $suite = $report.testsuite
+          if ($suite.testcase.Count -ne 5 -or $suite.skipped -ne '0' -or $suite.failures -ne '0') {
             throw "Expected all five world and Player regressions"
           }
       - name: Cook both scenes and walk to the gallery portal
