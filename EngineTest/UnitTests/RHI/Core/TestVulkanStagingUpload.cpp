@@ -371,16 +371,16 @@ TestResult TestFlushBlockingNoFrameContext() {
 TestResult TestAuditUploadPair() {
     DeviceFixture fx;
     TEST_ASSERT(fx.Init(), "Vulkan device init");
-    constexpr u32 small = 64, large = 1024;
-    constexpr u64 bigBytes = u64(large) * large * 4;
+    constexpr u32 patchSide = 64, payloadSide = 1024;
+    constexpr u64 bigBytes = u64(payloadSide) * payloadSide * 4;
     auto& pool = fx.vk->GetStagingAllocator();
     std::vector<u8> data(bigBytes);
     for (size_t i = 0; i < data.size(); ++i)
         data[i] = static_cast<u8>(i * 17u + (i >> 11) + (i >> 17));
     for (unsigned force = 0; force != 2; ++force) {
         fx.base->BeginFrame();
-        auto a = MakeTexture(fx, small, small, "AuditPrefix");
-        auto b = MakeTexture(fx, large, large, "AuditPayload");
+        auto a = MakeTexture(fx, patchSide, patchSide, "AuditPrefix");
+        auto b = MakeTexture(fx, payloadSide, payloadSide, "AuditPayload");
         TEST_ASSERT(a != handles::INVALID_RESOURCE && b != handles::INVALID_RESOURCE, "upload pair textures");
         auto* prefix = fx.vk->GetTexture(a);
         auto* payload = fx.vk->GetTexture(b);
@@ -397,7 +397,7 @@ TestResult TestAuditUploadPair() {
             TEST_ASSERT(pool.Allocate(audit->reserve).cpuPtr, "reserve only, no copy or blit");
         }
         const auto uploadStart = upload_audit::Now();
-        TEST_ASSERT(prefix->UpdateData(data.data(), small * small * 4, 0), "queued prefix");
+        TEST_ASSERT(prefix->UpdateData(data.data(), patchSide * patchSide * 4, 0), "queued prefix");
         TEST_ASSERT(pool.HasPendingBlits(), "prefix pending before second update");
         TEST_ASSERT(payload->UpdateData(data.data(), bigBytes, 0), "second upload");
         TEST_ASSERT(pool.HasPendingBlits() == !force && vcmd->End(), "pending normal or drained overflow");
@@ -411,9 +411,9 @@ TestResult TestAuditUploadPair() {
         }
         audit->uploadNs = upload_audit::Now() - uploadStart;
         audit->fixture = false; // Keep readback work out of the upload counters.
-        const auto first = ReadbackTexture(fx, a, small, small);
-        const auto second = ReadbackTexture(fx, b, large, large);
-        TEST_ASSERT(first.size() == small * small * 4 && second.size() == bigBytes, "readback sizes");
+        const auto first = ReadbackTexture(fx, a, patchSide, patchSide);
+        const auto second = ReadbackTexture(fx, b, payloadSide, payloadSide);
+        TEST_ASSERT(first.size() == patchSide * patchSide * 4 && second.size() == bigBytes, "readback sizes");
         TEST_ASSERT(!std::memcmp(first.data(), data.data(), first.size()) && second == data,
                     "both payloads exact, including the flushed prefix");
         audit->readbackBytes = first.size() + second.size();

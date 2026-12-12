@@ -5,8 +5,8 @@ using Bytes = primal::utl::vector<u8>;
 using Meshes = primal::utl::vector<SceneDataMeshInfo>;
 using card_surface_identity::Hash;
 constexpr u64 payload = 4u << 20, prefix = 64 * 64 * 4, guard = 64;
-constexpr u32 small = 64, large = 1024;
-constexpr u64 smallTotal = prefix + 2 * small * 4, largeTotal = payload + 2 * large * 4;
+constexpr u32 patchSide = 64, payloadSide = 1024;
+constexpr u64 smallTotal = prefix + 2 * patchSide * 4, largeTotal = payload + 2 * payloadSide * 4;
 
 void Require(bool ok, const char* why) {
     if (ok) return;
@@ -29,13 +29,13 @@ struct Replay {
     u32 primedFor{};
 
     void CapturePixels(u32 mesh, const u8* src, int w, int h) {
-        if (!rgba.empty() || !src || w < int(large) || h < int(large)) return;
+        if (!rgba.empty() || !src || w < int(payloadSide) || h < int(payloadSide)) return;
         sampleMesh = mesh;
         rgba.resize(payload);
         patch.resize(prefix);
-        for (u32 y = 0; y < large; ++y) {
-            std::memcpy(rgba.data() + y * large * 4, src + u64(y) * w * 4, large * 4);
-            if (y < small) std::memcpy(patch.data() + y * small * 4, src + u64(y) * w * 4, small * 4);
+        for (u32 y = 0; y < payloadSide; ++y) {
+            std::memcpy(rgba.data() + y * payloadSide * 4, src + u64(y) * w * 4, payloadSide * 4);
+            if (y < patchSide) std::memcpy(patch.data() + y * patchSide * 4, src + u64(y) * w * 4, patchSide * 4);
         }
     }
 
@@ -86,8 +86,8 @@ struct Replay {
         }
         Require(offset == payload && chunks.size() > 1, "short model");
         total = vertexEnd + smallTotal + largeTotal;
-        prefixImage = Texture(vk, small);
-        image = Texture(vk, large);
+        prefixImage = Texture(vk, patchSide);
+        image = Texture(vk, payloadSide);
         readback = Buffer(vk, total, GPUMemoryUsage::Readback);
         poison = Buffer(vk, largeTotal, GPUMemoryUsage::Staging);
         // VulkanBuffer::BufferDescToVkUsage enables TRANSFER_SRC on every native VB.
@@ -149,13 +149,13 @@ struct Replay {
             Require(static_cast<RHIDeviceBase&>(vk).UpdateBufferData(poison, bytes.data(), bytes.size(), 0), "poison fill");
             cmd.MemoryBarrier(PipelineStage::Host, PipelineStage::Transfer, AccessFlag::HostWrite, AccessFlag::TransferRead);
             for (const auto& c : chunks) cmd.CopyBuffer(poison, c.target, 0, 0, c.bytes + 2 * guard);
-            imageCopy(prefixImage, small, 0, true);
-            imageCopy(image, large, 0, true);
+            imageCopy(prefixImage, patchSide, 0, true);
+            imageCopy(image, payloadSide, 0, true);
         }
         cmd.MemoryBarrier(PipelineStage::Transfer, PipelineStage::Transfer, AccessFlag::TransferWrite, AccessFlag::TransferRead);
         for (const auto& c : chunks) cmd.CopyBuffer(c.target, readback, 0, c.verifyOffset, c.bytes + 2 * guard);
-        imageCopy(prefixImage, small, vertexEnd, false);
-        imageCopy(image, large, vertexEnd + smallTotal, false);
+        imageCopy(prefixImage, patchSide, vertexEnd, false);
+        imageCopy(image, payloadSide, vertexEnd + smallTotal, false);
         Complete(cmd, (chunks.size() + 2) * (prime ? 2 : 1));
         auto* raw = static_cast<u8*>(vk.MapBuffer(readback));
         Require(raw != nullptr, "readback map");
@@ -173,8 +173,8 @@ struct Replay {
             }
         };
         for (const auto& c : chunks) check(c.verifyOffset, guard, vertices.data() + c.sourceOffset, c.bytes);
-        check(vertexEnd, small * 4, patch.data(), prefix);
-        check(vertexEnd + smallTotal, large * 4, rgba.data(), payload);
+        check(vertexEnd, patchSide * 4, patch.data(), prefix);
+        check(vertexEnd + smallTotal, payloadSide * 4, rgba.data(), payload);
         if (prime) {
             std::memset(raw, sentinel ^ 255, total);
             auto allocation = vk.GetBufferAllocation(readback);
@@ -234,9 +234,9 @@ struct Replay {
             Require(reservation.cpuPtr && !reservation.offset, "ring not empty");
         }
         const auto textureStart = upload_audit::Now();
-        Require(a->UpdateData(patch.data(), prefix, small * 4) && pool.HasPendingBlits() &&
+        Require(a->UpdateData(patch.data(), prefix, patchSide * 4) && pool.HasPendingBlits() &&
                 audit->highWater == audit->reserve + prefix, "missing prefix or nonempty ring");
-        Require(b->UpdateData(rgba.data(), payload, large * 4) && pool.HasPendingBlits() == !force &&
+        Require(b->UpdateData(rgba.data(), payload, payloadSide * 4) && pool.HasPendingBlits() == !force &&
                 cmd.End(), "unexpected overflow state");
         if (!force) {
             Require(cmd.Reset() && cmd.Begin() && !pool.HasPendingBlits() && cmd.End(), "encode pending pair");
