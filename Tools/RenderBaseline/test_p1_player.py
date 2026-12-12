@@ -310,9 +310,9 @@ class TestP1Player(unittest.TestCase):
         stdout.write(json.dumps(data).encode())
         return subprocess.CompletedProcess(command, 0)
 
-    def run_fixture(self, name, *extra):
+    def run_fixture(self, name, *extra, backend="metal"):
         out = self.root / name
-        args = ["--binary", str(self.player), "--backend", "metal", "--shader-root", str(self.root),
+        args = ["--binary", str(self.player), "--backend", backend, "--shader-root", str(self.root),
                 "--out", str(out), *extra]
         with patch.object(player.native, "git", side_effect=["", "", "a" * 40, ""]), \
              patch.object(player.native, "shader_inputs", return_value={"source": "a" * 64}), \
@@ -373,6 +373,111 @@ class TestP1Player(unittest.TestCase):
                 self.assertEqual((code, result["status"]), (1, "failed"))
                 if problem == "host_failure":
                     self.assertEqual(len(result["runs"]["A-lights-paired"]["unmet"]), 5)
+
+    def shader_fixture(self, api, shaders, shared, build, *, windows=False):
+        with patch.object(player, "_shader_inputs", return_value=shaders), \
+             patch.object(player, "_build_inputs", return_value=build):
+            code, report = self.run_fixture("player", "--suite", "lights", backend=api)
+        self.assertEqual(code, 0)
+        scene = self.root / "scene"
+        scene.mkdir()
+        write_json(scene / "shader-inputs.json", shared)
+        scope = f"windows_{api}_sponza_owner_lifecycle" if windows else "native_sponza_rgb8"
+        write_json(scene / "report.json", dict(phase="P1", backend=api, scope=scope, sha=report["sha"],
+                   binary_sha256="b" * 64, shader_inputs_sha256=player.native.digest(scene / "shader-inputs.json")))
+        root = self.root / "player"
+
+        def check(**kwargs):
+            return player.verify_player_shaders(root, scene, report["sha"], api, windows=windows, **kwargs)
+
+        return root, scene, report, check
+
+    def test_metal_scene_inputs_and_launches_are_independent(self):
+        shaders = {player.METAL_ROOT + name + ".metal": "a" * 64 for name in ("Forward/DeferredLighting_world",
+                   "Lumen/WorldBounceReference", "Lumen/WorldBounceReconstruct", "Lumen/SurfaceCacheLightEval_world")}
+        root, scene, report, check = self.shader_fixture("metal", shaders, shaders,
+                                                       dict(kind="cmake_metal", metallib_sha256="b" * 64))
+        self.assertEqual(check()["shared_products"], 4)
+        self.assertFalse(check()["runtime_binding_verified"])
+        with self.assertRaisesRegex(ValueError, "distinct hosts"):
+            player.verify_player_shaders(root, root, report["sha"], "metal")
+        for field in ("command", "rerun_argv"):
+            changed = json.loads(json.dumps(report))
+            changed["runs"]["A-lights-paired"][field] = changed["runs"]["SC-lights-paired"][field]
+            write_json(root / "report.json", changed)
+            with self.subTest(field), self.assertRaisesRegex(ValueError, "command"):
+                check()
+        changed = json.loads(json.dumps(report))
+        changed["runs"]["A-lights-paired"]["environment"]["PRIMAL_SHADER_ROOT"] = "different"
+        write_json(root / "report.json", changed)
+        with self.assertRaisesRegex(ValueError, "shader root"):
+            check()
+        # Re-sign every Player reference after changing one digest. Only the
+        # separate Sponza evidence can reveal this consistent substitution.
+        write_json(root / "shader-inputs.json", {**shaders, next(iter(shaders)): "c" * 64})
+        report["shader_inputs_sha256"] = player.native.digest(root / "shader-inputs.json")
+        for label, run in report["runs"].items():
+            run["shader_inputs_sha256"] = report["shader_inputs_sha256"]
+            write_json(root / label / "run.json", run)
+        write_json(root / "report.json", report)
+        with self.assertRaisesRegex(ValueError, "inventory mismatch"):
+            check()
+        (scene / "shader-inputs.json").unlink()
+        with self.assertRaises(FileNotFoundError):
+            check()
+
+    def test_vulkan_world_products_require_independent_build(self):
+        from Tools.RenderBaseline.run_p1_windows_sponza import REQUIRED_SHADERS
+        shared = {player.VK_ROOT + k: "a" * 64 for k in REQUIRED_SHADERS}
+        world = self.root / "world_shaders"
+        for name in player.PLAYER_FRAGMENTS:
+            path = world / name.removeprefix(player.VK_ROOT)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        (world / "built.stamp").touch()
+        products = player._world_products(world)
+        root, _, report, check = self.shader_fixture("vulkan", shared | products, shared,
+                                                     dict(kind="cmake_vulkan", products=products), windows=True)
+        self.assertEqual(check()["build"], "cmake_vulkan")
+        (root / "shader-build.json").unlink()
+        with self.assertRaises(FileNotFoundError):
+            check(world_shaders=world)
+        del report["shader_build_sha256"]
+        write_json(root / "report.json", report)
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            check(world_shaders=world)
+        for label, run in report["runs"].items():
+            del run["shader_inputs_sha256"]
+            write_json(root / label / "run.json", run)
+        write_json(root / "report.json", report)
+        with self.assertRaisesRegex(ValueError, "independent"):
+            check()
+        self.assertEqual(check(world_shaders=world)["build"], "external_cmake_comparison")
+        path.write_bytes(b"stale CMake product")
+        with self.assertRaisesRegex(ValueError, "inventory mismatch"):
+            check(world_shaders=world)
+
+    def test_d3d12_recipe_and_twin_audits_match_registered_cso_only(self):
+        from Tools.RenderBaseline.run_p1_windows_sponza import REQUIRED_SHADERS
+        shared = {k.removesuffix(".spv") + ".cso": dict(sha256="a" * 64) for k in REQUIRED_SHADERS}
+        products = {player.DXIL_ROOT + k: v["sha256"] for k, v in shared.items()}
+        orphan = player.DXIL_ROOT + "unlisted.cso"
+        build = dict(kind="dxil", manifest_sha256="c" * 64, products=products)
+        root, scene, _, check = self.shader_fixture("d3d12", products | {orphan: "b" * 64}, shared, build, windows=True)
+        for folder in (root, scene):
+            write_json(folder / "twin-audit.json", dict(manifest_sha256="c" * 64))
+        result = check()
+        self.assertEqual(result["unlisted_cso"], [orphan])
+        self.assertEqual(result["shared_products"], len(products))
+        write_json(scene / "twin-audit.json", dict(manifest_sha256="d" * 64))
+        with self.assertRaisesRegex(ValueError, "twin audit"):
+            check()
+
+    def test_collector_rejects_shader_change_during_run(self):
+        with patch.object(player, "_shader_inputs", side_effect=[{"x": "a" * 64}, {"x": "b" * 64}]):
+            code, report = self.run_fixture("drift", "--case", "A", "--suite", "lights")
+        self.assertEqual(code, 1)
+        self.assertIn("changed the Player shader inputs", report["reason"])
 
     def test_requires_inputs_and_new_output(self):
         base = ["--binary", str(self.player), "--backend", "vulkan", "--out", str(self.root)]

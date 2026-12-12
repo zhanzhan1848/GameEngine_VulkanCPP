@@ -7,7 +7,7 @@ import argparse
 from collections import Counter
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -198,6 +198,189 @@ def read_player_log(path: Path, backend: str, case: str, entry: str, suite: str)
     return result
 
 
+VK_ROOT = "Engine/Graphics/Vulkan/shaders/"
+METAL_ROOT = "Engine/Graphics/Metal/shaders/"
+DXIL_ROOT = "EngineTest/shaders/d3d12/"
+# Tools/PrimalPlayer/CMakeLists.txt overlays generated world_shaders on the
+# shared Vulkan tree. These two fragments have no Sponza counterpart.
+PLAYER_FRAGMENTS = {VK_ROOT + "Nanite/GPUDrivenDrawWorld" + variant + ".frag.spv" for variant in ("", "Surface")}
+
+
+def _shader_inputs(root: Path, backend: str) -> dict:
+    if backend != "d3d12":
+        return native.shader_inputs(root, backend)
+    return {file.relative_to(root).as_posix(): native.digest(file)
+            for file in sorted((root / DXIL_ROOT).rglob("*.cso"))}
+
+
+def _world_products(folder: Path) -> dict:
+    if not (folder / "built.stamp").is_file():
+        raise ValueError("missing PrimalPlayerWorldShaders build stamp")
+    products = {VK_ROOT + path.relative_to(folder).as_posix(): native.digest(path)
+                for path in sorted(folder.rglob("*.spv"))}
+    if not PLAYER_FRAGMENTS.issubset(products):
+        raise ValueError("incomplete CMake World shader products")
+    return products
+
+
+def _build_inputs(args, shaders: dict) -> dict:
+    """Read build outputs separately from the deployed Player shader inventory."""
+    if args.backend == "d3d12":
+        # The shared Windows runner can retain unlisted CSOs between builds.
+        # Only products verified by the project's DXC recipes have build evidence.
+        if str(native.ROOT) not in sys.path:
+            sys.path.insert(0, str(native.ROOT))
+        from Tools.RenderBaseline.run_p1_windows_sponza import dxil_inputs
+        products = {DXIL_ROOT + name: item["sha256"] for name, item in dxil_inputs(args.shader_root).items()}
+        if any(shaders.get(k) != v for k, v in products.items()):
+            raise ValueError("Player DXIL differs from the verified DXC build")
+        return dict(kind="dxil", products=products, manifest_sha256=native.digest(args.shader_root / DXIL_ROOT / "manifest.json"))
+    # Local isolated outputs live under <build>/artifacts/<config>. Windows
+    # parity deploys to Windows/Release, outside its CMake build directory.
+    build = next((p for p in args.binary.parents if (p / "CMakeCache.txt").is_file()), None)
+    if os.name == "nt" and args.backend == "vulkan" and args.binary.parent == native.ROOT / "Windows/Release":
+        build = native.ROOT / (os.environ.get("PRIMAL_CI_BUILD_DIR") or "build-winparity")
+    if build is None:
+        return dict(kind="configured_root_only")
+    if args.backend == "vulkan":
+        products = _world_products(build / "Tools/PrimalPlayer/world_shaders")
+        deployed = native.shader_inputs(args.binary.parent, "vulkan")
+        if deployed != shaders | products or any(shaders[k] != products[k] for k in shaders.keys() & products.keys()):
+            raise ValueError("Player SPIR-V differs from the CMake deployment")
+        return dict(kind="cmake_vulkan", products=products)
+    packed = "shaders/metal/shaders.metallib"
+    sources = {k: v for k, v in shaders.items() if k.startswith(METAL_ROOT)}
+    library = native.digest(build / packed)
+    if (native.digest(args.binary.parent / packed) != library or
+            native.shader_inputs(args.binary.parent, "metal") != sources):
+        raise ValueError("Player Metal library or sources differ from the deployment")
+    return dict(kind="cmake_metal", metallib_sha256=library)
+
+
+def _arg(argv, option):
+    if not isinstance(argv, list) or argv.count(option) != 1 or argv[-1] == option:
+        raise ValueError(f"missing or duplicate Player {option}")
+    return argv[argv.index(option) + 1]
+
+
+def _verify_case_inputs(report, windows):
+    """Check the launch intent for every capture, independently of relocated log paths."""
+    path = PureWindowsPath if windows else PurePosixPath
+    argv, api = report["rerun_argv"], report["backend"]
+    binary, shader_root = _arg(argv, "--binary"), _arg(argv, "--shader-root")
+    if not binary or not shader_root or _arg(argv, "--backend") != api or not report["runs"]:
+        raise ValueError("incomplete Player launch identity")
+    for label, run in report["runs"].items():
+        case, suite, entry = run["case"], run["suite"], run["entry"]
+        command, env, rerun = run["command"], run["environment"], run["rerun_argv"]
+        lights = suite == "lights"
+        if (case not in native.CASES or suite not in SCRIPTS or entry not in (("paired",) if lights else ENTRIES) or
+                label != f"{case}-{suite}-{entry}" or path(command[1]).name != SCRIPTS[suite] or
+                _arg(command, "--backend") != api or (command[2] if lights else _arg(command, "--player")) != binary or
+                (lights and path(_arg(command, "--evidence")).parent.name != label) or
+                (not lights and (_arg(command, "--run-name") != label or env["PRIMAL_TEST_PLAYER_GRAPH_ENTRY"] != entry)) or
+                env["PRIMAL_SHADER_ROOT"] != shader_root or env["PRIMAL_P1_PLAYER"] != "1" or
+                any(_arg(rerun, k) != v for k, v in (("--binary", binary), ("--backend", api), ("--shader-root", shader_root),
+                    ("--case", case), ("--suite", suite), ("--entry", "all" if lights else entry)))):
+            raise ValueError(f"{label}: mismatched Player command or shader root")
+        if "shader_build_sha256" in report and run.get("shader_inputs_sha256") != report["shader_inputs_sha256"]:
+            raise ValueError(f"{label}: changed Player shader inventory")
+
+
+def verify_player_shaders(root: Path, scene_root: Path, sha: str, api: str, *,
+                          windows=False, world_shaders: Path | None = None) -> dict:
+    """Cross-check independent Player and Sponza inventories, not runtime shader selection.
+
+    A caller may provide a trusted same-revision CMake world_shaders directory
+    for old Windows receipts. That checks byte equality, not build provenance.
+    """
+    if str(native.ROOT) not in sys.path:
+        sys.path.insert(0, str(native.ROOT))
+    from Tools.RenderBaseline.webgpu_receipt import load_p1_browser_json
+    from Tools.RenderBaseline.run_p1_windows_sponza import REQUIRED_SHADERS
+
+    def read(path):
+        return load_p1_browser_json(path.read_text(encoding="utf-8"))
+
+    def checked(path, digest):
+        if native.digest(path) != digest:
+            raise ValueError(f"{path}: wrong SHA-256")
+        return read(path)
+
+    report, scene = read(root / "report.json"), read(scene_root / "report.json")
+    scope = f"windows_{api}_sponza_owner_lifecycle" if windows else "native_sponza_rgb8"
+    if (api not in API or not re.fullmatch("[0-9a-f]{40}", sha) or
+            not all(re.fullmatch("[0-9a-f]{64}", rec["binary_sha256"]) for rec in (report, scene)) or
+            report["phase"] != "P1" or scene["phase"] != "P1" or report["sha"] != sha or scene["sha"] != sha or
+            report["scope"] != "native_player_world_gi" or report["backend"] != api or scene["scope"] != scope or
+            (not windows and scene["backend"] != api) or report["binary_sha256"] == scene["binary_sha256"]):
+        raise ValueError("Player and scene need distinct hosts at the same revision and backend")
+    _verify_case_inputs(report, windows)
+    inputs = checked(root / "shader-inputs.json", report["shader_inputs_sha256"])
+    shared = checked(scene_root / "shader-inputs.json", scene["shader_inputs_sha256"])
+    build = (checked(root / "shader-build.json", report["shader_build_sha256"])
+             if "shader_build_sha256" in report else dict(kind="legacy_inventory"))
+    kind = build["kind"]
+    if "shader_build_sha256" not in report and ((root / "shader-build.json").exists() or
+            any("shader_inputs_sha256" in run for run in report["runs"].values())):
+        raise ValueError("missing Player build receipt fingerprint")
+    roots, suffixes = {"vulkan": ((VK_ROOT,), (".spv",)), "d3d12": ((DXIL_ROOT,), (".cso",)),
+                       "metal": ((METAL_ROOT, "EngineTest/shaders/"), (".metal", ".h", ".metalh"))}[api]
+    if any(not key.startswith(roots) or not key.endswith(suffixes) or "\\" in key or
+           ".." in PurePosixPath(key).parts or key != PurePosixPath(key).as_posix() for key in inputs):
+        raise ValueError("unexpected Player shader path")
+    unlisted = []
+    if api == "d3d12":
+        if not windows:
+            raise ValueError("D3D12 requires Windows scene evidence")
+        shared = {DXIL_ROOT + k: v["sha256"] for k, v in shared.items()}
+        required = {DXIL_ROOT + k.removesuffix(".spv") + ".cso" for k in REQUIRED_SHADERS}
+        if kind == "dxil":
+            if not re.fullmatch("[a-f0-9]{64}", build["manifest_sha256"]) or build["products"] != shared:
+                raise ValueError("Player and Sponza DXC build manifests differ")
+            for folder in (root, scene_root):
+                if read(folder / "twin-audit.json")["manifest_sha256"] != build["manifest_sha256"]:
+                    raise ValueError("DXC manifest differs from the PSO twin audit")
+        elif kind != "legacy_inventory":
+            raise ValueError("unexpected Player DXIL build")
+        # These are outside the verified DXC build. Keep them visible and
+        # never count them as matching products or evidence of PSO creation.
+        unlisted = sorted(inputs.keys() - shared.keys())
+        expected = shared
+    elif api == "vulkan":
+        required = {VK_ROOT + name for name in REQUIRED_SHADERS}
+        if kind == "cmake_vulkan":
+            products = build["products"]
+        elif kind == "legacy_inventory" and windows and world_shaders is not None:
+            products = _world_products(world_shaders)
+            kind = "external_cmake_comparison"
+        elif windows or kind not in ("configured_root_only", "legacy_inventory"):
+            raise ValueError("missing independent Player Vulkan build inventory")
+        else:
+            products = {}
+        if kind in ("cmake_vulkan", "external_cmake_comparison"):
+            if (not PLAYER_FRAGMENTS.issubset(products) or
+                    any(not re.fullmatch("[a-f0-9]{64}", v) or
+                        (k in shared and shared[k] != v) or (k not in shared and k not in PLAYER_FRAGMENTS)
+                        for k, v in products.items())):
+                raise ValueError("Player build disagrees with the shared Vulkan shaders")
+        expected = shared | products if windows else shared
+    else:
+        required = {METAL_ROOT + name + ".metal" for name in ("Forward/DeferredLighting_world",
+                    "Lumen/WorldBounceReference", "Lumen/WorldBounceReconstruct", "Lumen/SurfaceCacheLightEval_world")}
+        if kind not in ("legacy_inventory", "configured_root_only", "cmake_metal") or (
+                kind == "cmake_metal" and not re.fullmatch("[a-f0-9]{64}", build["metallib_sha256"])):
+            raise ValueError("invalid Player Metal build")
+        expected = shared
+    verified = {k: v for k, v in inputs.items() if k not in unlisted}
+    if (not required.issubset(shared) or expected != verified or
+            any(not re.fullmatch("[a-f0-9]{64}", value) for value in inputs.values())):
+        raise ValueError("Player and Sponza shader inventory mismatch")
+    return dict(scope="input_inventory_only", build=kind, scene_shader_inputs_sha256=scene["shader_inputs_sha256"],
+                player_shader_inputs_sha256=report["shader_inputs_sha256"], shared_products=len(shared),
+                unlisted_cso=unlisted, runtime_binding_verified=False)
+
+
 def package_hashes(root: Path, suites) -> dict:
     result = {}
     for suite in suites:
@@ -357,7 +540,6 @@ def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dic
         result["status"] = "fallback_observed" if True in states else "observed"
     if output.exists():
         result["result_sha256"] = native.digest(output)
-    native.write_json(directory / "run.json", result)
     return result
 
 
@@ -399,15 +581,14 @@ def main(argv: list[str] | None = None) -> int:
         report["engine_libraries"] = {p.name: native.digest(p) for p in args.binary.parent.iterdir()
                                       if p.name.lower() in ("enginedll.dll", "primalengine.dll", "libenginedll.dylib",
                                                             "libprimalengine.dylib", "libenginedll.so")}
-        if args.backend == "d3d12":
-            shaders = {file.relative_to(args.shader_root).as_posix(): native.digest(file) for file in
-                       sorted((args.shader_root / "EngineTest/shaders/d3d12").rglob("*.cso"))}
-        else:
-            shaders = native.shader_inputs(args.shader_root, args.backend)
+        shaders = _shader_inputs(args.shader_root, args.backend)
         if not shaders:
             raise ValueError(f"no {args.backend} shader inputs found under {args.shader_root}")
         native.write_json(args.out / "shader-inputs.json", shaders)
         report["shader_inputs_sha256"] = native.digest(args.out / "shader-inputs.json")
+        build = _build_inputs(args, shaders)
+        native.write_json(args.out / "shader-build.json", build)
+        report["shader_build_sha256"] = native.digest(args.out / "shader-build.json")
         report["gate_sha256"] = {script: native.digest(DYNAMIC_GI / script) for script in SCRIPTS.values()}
         if args.exporter and args.suite != "lights":
             report["exporter_sha256"] = native.digest(args.exporter)
@@ -416,14 +597,25 @@ def main(argv: list[str] | None = None) -> int:
         for name, suite, entry in jobs(args):
             key = f"{name}-{suite}-{entry}"
             run = report["runs"][key] = run_gate(args, name, suite, entry)
+            if _shader_inputs(args.shader_root, args.backend) == shaders:
+                run["shader_inputs_sha256"] = report["shader_inputs_sha256"]
+            else:
+                run["unmet"].append(f"{key} changed the Player shader inputs")
+                run.update(status="failed", reason=" | ".join(run["unmet"]))
+            native.write_json(args.out / key / "run.json", run)
             print(key, run["status"], run.get("reason", ""), flush=True)
             native.write_json(args.out / "report.json", report)
+            if "shader_inputs_sha256" not in run:
+                raise ValueError(run["reason"])
             if package_hashes(args.out / "inputs", suites) != report["packages"]:
                 raise ValueError(f"{key} changed the shared room inputs")
             if "light_tables" in run:
                 if expected_lights is not None and expected_lights != run["light_tables"]:
                     raise ValueError(f"{key} changed a light package or a GPU table compared with the first case")
                 expected_lights = run["light_tables"]
+        if (_build_inputs(args, shaders) != build or native.digest(args.binary) != report["binary_sha256"] or
+                any(native.digest(args.binary.parent / k) != v for k, v in report["engine_libraries"].items())):
+            raise ValueError("Player build changed during capture")
         adapters = {p["adapter"] for run in report["runs"].values() for p in run["players"].values()}
         if len(adapters) != 1 or not all(adapters):
             raise ValueError("inconsistent or absent Player adapters")
@@ -431,7 +623,7 @@ def main(argv: list[str] | None = None) -> int:
         states = {run["status"] for run in report["runs"].values()}
         if states and states <= {"observed", "fallback_observed"}:
             report["status"] = "fallback_observed" if "fallback_observed" in states else "observed"
-    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as exc:
         report["reason"] = str(exc)
         print(str(exc), file=sys.stderr)
     native.write_json(args.out / "report.json", report)
