@@ -44,6 +44,7 @@ struct Allocator {
     u32 failAt, attempts{}, destroyed{};
     std::array<ResourceHandle, 2> rolledBack{};
 
+    RHIPlatform GetPlatform() const { return device.GetPlatform(); }
     ResourceHandle CreateTexture(const TextureDesc& desc) {
         if (++attempts == failAt) return handles::INVALID_RESOURCE;
         const auto texture = device.CreateTexture(desc);

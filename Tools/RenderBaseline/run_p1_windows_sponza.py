@@ -253,6 +253,12 @@ def recording_trace(path: Path, info_queue: dict | None = None) -> dict:
                 completed_ticket=last["completed_ticket"])
 
 
+def scene_identity(observation: dict) -> dict:
+    # Validation is replayed from each log. Its check count and warning
+    # totals depend on the number of recorded frames and submissions.
+    return {k: v for k, v in observation.items() if k != "info_queue"}
+
+
 def scene(log: str, settings: dict, adapter: str, *, recording_failure: str | None = None) -> tuple[dict, int | None]:
     backend = settings.get("RHI_TEST_PLATFORM", "vulkan")
     if recording_failure is not None:
@@ -488,8 +494,8 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
         if sample != "both":
             first = report["runs"]["both"]
             adapter, reference = run["adapter_samples"][0], first["adapter_samples"][0]
-            if (run["scene"] != first["scene"] or adapter["uuid"] != reference["uuid"] or
-                    (fault and adapter["driver"] != reference["driver"])):
+            if (scene_identity(run["scene"]) != scene_identity(first["scene"]) or
+                    adapter["uuid"] != reference["uuid"] or adapter["driver"] != reference["driver"]):
                 raise ValueError("adapter or scene changed")
         elif args.backend == "vulkan" or args.d3d12_matrix:
             check_matrix_budget(run, args.backend)

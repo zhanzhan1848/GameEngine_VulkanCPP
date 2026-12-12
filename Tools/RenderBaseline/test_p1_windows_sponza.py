@@ -96,6 +96,14 @@ class WindowsSponzaTest(unittest.TestCase):
             write_trace(path, rows)
             return win.inspect_trace(path, "both", 0, cycles=1)
 
+    def test_scene_identity_is_independent_of_drain_count(self):
+        initial = dict(adapter=ADAPTER, proxies=393, info_queue=dict(checks=8, warnings=0))
+        stress = dict(initial, info_queue=dict(checks=980, warnings=2))
+        self.assertEqual(win.scene_identity(initial), win.scene_identity(stress))
+        for key in ("adapter", "proxies"):
+            self.assertNotEqual(win.scene_identity(initial), win.scene_identity(dict(stress, **{key: 0})))
+        self.assertIn("info_queue", initial)
+
     def test_adapter_and_memory(self):
         self.assertEqual(win.adapter_sample(SAMPLE)["total_mib"], 6144)
         for text in ("", SAMPLE + "\n" + SAMPLE, SAMPLE.replace("6144", "3072"),

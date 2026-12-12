@@ -17,6 +17,7 @@
 #include "Graphics/RHI/Core/RHICommand.h"
 #include "VulkanBackendLinks.h"
 #include "VulkanTexture.h"
+#include "VulkanAllocationTrace.h"
 #include "VulkanCommandBuffer.h"
 #include "VulkanHangDiag.h"
 // Phase 4
@@ -799,6 +800,10 @@ bool VulkanDevice::DestroyTextureAfterCompletion(rhi::ResourceHandle handle, u64
     // Free invalidates the generation immediately in this mode.
     texture->DestroyAfterCompletion();
     textureAllocator_->Free(static_cast<u32>(handle));
+    if (TraceAllocations()) {
+        PRIMAL_LOG_STREAM(Info, "RHI") << "[P1SCRelease] handle=" << handle
+            << " last_use=" << lastUseTicket << " completed=" << completedTicket << std::endl;
+    }
     return true;
 }
 

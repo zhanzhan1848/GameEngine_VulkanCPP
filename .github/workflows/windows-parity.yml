@@ -786,10 +786,12 @@ jobs:
           $out = "ci-out/p1-sponza/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           $python = (Get-Command python -ErrorAction SilentlyContinue).Source
           if (-not $python) { $python = (Get-Command python3).Source }
-          & $python -B -m unittest Tools.RenderBaseline.test_p1_windows_sponza Tools.RenderBaseline.test_d3d12_twin_audit
+          & $python -B -m unittest Tools.RenderBaseline.test_p1_windows_sponza Tools.RenderBaseline.test_p1_sc_release Tools.RenderBaseline.test_d3d12_twin_audit
           if ($LASTEXITCODE -ne 0) { throw 'P1 Sponza CPU receipt tests failed' }
           & $python -B Tools/RenderBaseline/run_p1_windows_sponza.py --binary $exe --expected-sha $env:GITHUB_SHA --out $out
-          if ($LASTEXITCODE -ne 0) { throw 'P1 Sponza lifecycle failed, see the per-run evidence' }
+          $sceneRC = $LASTEXITCODE
+          & $python -B Tools/RenderBaseline/check_p1_sc_release.py $out --expected-sha $env:GITHUB_SHA --out (Join-Path $out 'sc-release.json')
+          if ($sceneRC -ne 0 -or $LASTEXITCODE -ne 0) { throw 'P1 Sponza lifecycle or completed SC release failed, see the per-run evidence' }
           $report = Get-Content -Raw -Encoding UTF8 -LiteralPath "$out/report.json" | ConvertFrom-Json
           if ($report.sha -cne $env:GITHUB_SHA -or $report.binary_sha256 -ne $hash -or
               @($report.tracked_changes).Count -ne 0 -or @($report.untracked_sources).Count -ne 0 -or

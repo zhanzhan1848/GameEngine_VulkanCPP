@@ -430,7 +430,7 @@ class Audit:
             match(env, expected, mode + " environment")
             log = verify_file(folder / "fault.log", run["fault.log_sha256"]).read_text(encoding="utf-8", errors="replace")
             scene, _ = win.scene(log, env, self.adapter(run, where), recording_failure=mode)
-            match(scene, control["scene"], "D3D12 control scene")
+            match(win.scene_identity(scene), win.scene_identity(control["scene"]), "D3D12 control scene")
             match(scene, run["scene"], "D3D12 fault scene")
             match(win.verify_dxil(log, shaders), run["pso_matching_dxil_sha256"], "DXIL")
             for field, value in win.recording_trace(verify_file(folder / "p1.jsonl", run["p1.jsonl_sha256"]), scene["info_queue"]).items():
