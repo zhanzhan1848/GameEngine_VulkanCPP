@@ -350,6 +350,17 @@ foreach(_p0_test_spec
     )
 endforeach()
 
+# Exercise the existing world-light packer and WLG1 builder without a device.
+# Timings and exported trajectories are opt-in via Testing/DynamicGI/wlg1_cpu.py.
+add_executable(UnitWorldLightGrid Graphics/TestWorldLightGrid.cpp)
+target_include_directories(UnitWorldLightGrid PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+if(APPLE)
+    target_include_directories(UnitWorldLightGrid PRIVATE ${CMAKE_SOURCE_DIR}/OSAPI/MAC)
+endif()
+add_test(NAME UnitWorldLightGrid COMMAND UnitWorldLightGrid)
+set_target_properties(UnitWorldLightGrid PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
 # Use the production page manager with a CPU-allocated mock RHI on every platform.
 add_executable(TestNaniteStreamingManager
     Graphics/TestNaniteStreamingManager.cpp
