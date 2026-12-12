@@ -4,6 +4,7 @@
 #include "Engine/Graphics/Utils/ShaderRegistry.h"
 #include "SponzaReference.h"
 #include "Graphics/Lumen/GIDebugParams.h"
+#include "Graphics/Lumen/DDGISlotMap.h"
 #include "Engine/Common/CommonHeaders.h"
 #include "Engine/Common/CoreLogStream.h"
 #include "Engine/Graphics/RHI/Platforms/Metal/MetalDevice.h"
@@ -174,7 +175,7 @@ struct SurfaceCacheShadowProbe {
         }
         device.DestroyBuffer(staging);
         if ((frame == faultFrame - 1 && mask != 7) || (frame == faultFrame && mask) ||
-            (frame == faultFrame + 1 && (!mask || (mask & (mask - 1))))) Fail("unexpected warm/clear/recovery");
+            (frame == faultFrame + 1 && mask != (1u << DDGISlotsForFrame(frame).writeIndex))) Fail("unexpected warm/clear/recovery");
         PRIMAL_LOG_STREAM(Info, "Render") << "[P1MetalShadow] frame=" << frame
             << " ticket=" << p.ResourceSubmissions().Completed() << " slots=3 bytes=" << 3 * bytes
             << " positive_mask=" << mask << " copy_completed=1" << std::endl;

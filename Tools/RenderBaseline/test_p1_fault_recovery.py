@@ -30,10 +30,13 @@ METAL = """Metal API Validation Enabled
 class FaultReplay(unittest.TestCase):
     def test_resolve_instrumentation_is_explicit(self):
         marker = "[P1.SCRecovery] shader=SurfaceCacheIndirectResolve_p1 binding=17 offset=64 bytes=16384"
-        fault.stress.check_resolve_variant(marker, True)
-        fault.stress.check_resolve_variant("", False)
-        for log, required in ((marker, False), ("", True), (marker.replace("17 ", "15 "), True),
-                              (marker + "\n" + marker, True)):
+        init = "[SurfaceCache] Initialized (atlas: 2048x2048, page: 32, max_cards: 4096)"
+        pair = marker + "\n" + init
+        fault.stress.check_resolve_variant(pair, True)
+        fault.stress.check_resolve_variant(pair + "\n" + pair, True)
+        fault.stress.check_resolve_variant(init, False)
+        for log, required in ((pair, False), ("", True), (pair.replace("17 ", "15 "), True),
+                              (marker + "\n" + pair, True), (init + "\n" + pair, True)):
             with self.assertRaises(ValueError):
                 fault.stress.check_resolve_variant(log, required)
 
@@ -53,7 +56,8 @@ class FaultReplay(unittest.TestCase):
             rows = traces.trace("metal", 0, "A")
             traces.write_trace(path, rows)
             self.assertEqual(fault.observe("metal", METAL, "GPU", path)["positive_masks"], [7, 0, 2])
-            for key, value in (("mask=0", "mask=1"), ("mask=2", "mask=6"), ("mask=7", "mask=1"),
+            for key, value in (("mask=0", "mask=1"), ("mask=2", "mask=6"), ("mask=2", "mask=1"),
+                               ("mask=2", "mask=4"), ("mask=7", "mask=1"),
                                ("completed=1", "completed=0"), ("bytes=100663296", "bytes=33554432"),
                                ("ticket=121", "ticket=122"), ("shadow constants unavailable", "other failure"),
                                ("Metal API Validation Enabled", "unvalidated")):

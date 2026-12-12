@@ -62,7 +62,7 @@ def observe(api, text, adapter, trace):
     require(len(markers) == 5 and markers[1] == "[SurfaceCache] shadow constants unavailable"
             and markers[-1] == "[MetalSponza] clean exit at frame 122", "unexpected Metal failure sequence")
     masks = []
-    for frame, idx, allowed in ((119, 0, (7,)), (120, 2, (0,)), (121, 3, (1, 2, 4))):
+    for frame, idx, allowed in ((119, 0, (7,)), (120, 2, (0,)), (121, 3, (2,))):
         m = re.fullmatch(rf"\[P1MetalShadow\] frame={frame} ticket={frame+1} slots=3 bytes=100663296 "
                          r"positive_mask=(\d+) copy_completed=1", markers[idx])
         require(m and int(m[1]) in allowed, "shadow atlas content or stale ring slot")

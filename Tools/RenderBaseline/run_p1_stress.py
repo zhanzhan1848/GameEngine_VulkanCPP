@@ -421,8 +421,12 @@ def rgb_error(reference: bytes, candidate: bytes) -> dict:
 def check_resolve_variant(log: str, ema: bool) -> None:
     prefix = "[P1.SCRecovery] shader="
     marker = prefix + "SurfaceCacheIndirectResolve_p1 binding=17 offset=64 bytes=16384"
-    records = [line.strip() for line in log.splitlines() if prefix in line]
-    if records != ([marker] if ema else []):
+    # The host can create a fresh pass when it publishes the scene. Each
+    # successful initialization must select the requested resolve variant.
+    init = "[SurfaceCache] Initialized (atlas: 2048x2048, page: 32, max_cards: 4096)"
+    records = [line.strip() for line in log.splitlines()
+               if prefix in line or "[SurfaceCache] Initialized (atlas:" in line]
+    if not records or records != ([marker, init] if ema else [init]) * records.count(init):
         raise ValueError("wrong tile EMA shader variant or readback configuration")
 
 
