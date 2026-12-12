@@ -98,6 +98,7 @@ private:
     bool p1FramePending_{false};
     bool p1BounceWarmed_{false};
     u32 p1QueueCompletedFrame_{0};
+    u32 p1BounceWorkgroups_{}, p1BounceTileRows_{}, p1BounceBatches_{}, p1BounceFrames_{};
 #else
     u32 p1ObservedFrames_{0}, p1DisplayFallbackFrames_{0};
 #endif

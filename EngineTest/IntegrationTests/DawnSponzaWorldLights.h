@@ -23,6 +23,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <type_traits>
+#include <cstddef>
 
 namespace primal::tests::dawn_sponza {
 
@@ -307,7 +309,7 @@ public:
 
     struct alignas(16) BounceView {
         rhimath::m4x4 inverseVP;
-        float jitter[4]{};
+        float jitter[4]{}; // xy: raster jitter, z: first bounce tile row
         u32 counts[4]{}; // cards, owners, sampleCount, phaseFlags
         rhimath::m4x4 forward[16]{};
         float poses[16][4]{};
@@ -754,14 +756,19 @@ public:
     }
 
     // Record Deferred multi-light direct + WorldBounceReference + WorldBounceReconstruct
+    // Complete each band before overwriting the slot's bounce uniform.
+    // The ordinary renderer records a single dispatch and never waits here.
+    template<class CompleteRows = std::nullptr_t>
     bool RecordLightingAndBounce(DawnCommandBuffer& cmd, u32 frame,
                                  const rhimath::m4x4& viewProj, const rhimath::v3& cameraPos,
                                  bool skyEnabled, bool useCSMForSun0,
                                  const rhimath::v3& sunDir = {0.5f, -0.7f, 0.3f},
                                  const rhimath::v3& sunColor = {1.0f, 0.96f, 0.90f},
                                  bool runBounce = true,
-                                 std::array<float, 2> jitter = {0.0f, 0.0f}) {
-        if (!ready_ || !geometryReady_) return false;
+                                 std::array<float, 2> jitter = {0.0f, 0.0f},
+                                 u32 batchRows = 0, CompleteRows completeRows = nullptr) {
+        constexpr bool segmented = !std::is_same_v<CompleteRows, std::nullptr_t>;
+        if (!ready_ || !geometryReady_ || (segmented ? (!runBounce || !batchRows || !gridH_) : batchRows != 0u)) return false;
         auto& slot = slots_[frame % 3];
 
         // 1. Pack & upload WorldLightsBuffer (16B header + N*112B records, padded >= 128B)
@@ -845,7 +852,12 @@ public:
             cmd.BindComputePipeline(deferredPipeline_);
             DescriptorSetHandle sets[] = {slot.deferredSet0, slot.group1Set};
             cmd.BindDescriptorSets(PipelineBindPoint::Compute, deferredPipeLayout_, 0, 2, sets, 0, nullptr);
+            [[maybe_unused]] u32 beforeDispatch = 0;
+            if constexpr (segmented) beforeDispatch = cmd.GetStats().computeDispatchCount;
             cmd.Dispatch((width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
+            if constexpr (segmented) {
+                if (cmd.GetStats().computeDispatchCount != beforeDispatch + 1u) return false;
+            }
             cmd.MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::AllCommands,
                               AccessFlag::ShaderWrite, AccessFlag::MemoryRead);
         }
@@ -873,7 +885,6 @@ public:
                 bv.poses[h][2] = historyValid_[h] ? 1.0f : 0.0f;
                 bv.poses[h][3] = 0.0f;
             }
-            if (!device_->UpdateBufferData(slot.bounceUbo, &bv, sizeof(bv))) return false;
 
             DescriptorImageInfo refImgs[6] = {
                 {handles::INVALID_SAMPLER, gbuf_[0], ResourceState::ShaderResource},
@@ -901,13 +912,28 @@ public:
 
             cmd.MemoryBarrier(PipelineStage::AllCommands, PipelineStage::ComputeShader,
                               AccessFlag::MemoryWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
-            cmd.BindComputePipeline(bounceRefPipeline_);
             DescriptorSetHandle refSets[] = {slot.bounceRefSet0, slot.group1Set};
-            cmd.BindDescriptorSets(PipelineBindPoint::Compute, bounceRefPipeLayout_, 0, 2, refSets, 0, nullptr);
-            cmd.Dispatch(gridW_, gridH_, 1u);
-            cmd.MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
-                              AccessFlag::ShaderWrite, AccessFlag::ShaderRead);
-
+            for (u32 first = 0; first < gridH_;) {
+                const u32 rows = segmented ? std::min(batchRows, gridH_ - first) : gridH_;
+                bv.jitter[2] = static_cast<float>(first);
+                if (!device_->UpdateBufferData(slot.bounceUbo, &bv, sizeof(bv))) return false;
+                cmd.BindComputePipeline(bounceRefPipeline_);
+                cmd.BindDescriptorSets(PipelineBindPoint::Compute, bounceRefPipeLayout_, 0, 2, refSets, 0, nullptr);
+                [[maybe_unused]] u32 beforeDispatch = 0;
+                if constexpr (segmented) beforeDispatch = cmd.GetStats().computeDispatchCount;
+                cmd.Dispatch(gridW_, rows, 1u);
+                if constexpr (segmented) {
+                    if (cmd.GetStats().computeDispatchCount != beforeDispatch + 1u) return false;
+                }
+                cmd.MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
+                                  AccessFlag::ShaderWrite, AccessFlag::ShaderRead);
+                if constexpr (segmented) {
+                    if (!completeRows(gridW_, first, rows)) return false;
+                }
+                first += rows;
+            }
+            // Reconstruct once using the whole coarse grid. The decoder uses
+            // jitter.xy only. Its single phase update is independent of bands.
             DescriptorImageInfo recImgs[4] = {
                 {handles::INVALID_SAMPLER, gbuf_[0], ResourceState::ShaderResource},
                 {handles::INVALID_SAMPLER, gbuf_[1], ResourceState::ShaderResource},
@@ -929,7 +955,12 @@ public:
 
             cmd.BindComputePipeline(bounceRecPipeline_);
             cmd.BindDescriptorSets(PipelineBindPoint::Compute, bounceRecPipeLayout_, 0, 1, &slot.bounceRecSet0, 0, nullptr);
+            [[maybe_unused]] u32 beforeDispatch = 0;
+            if constexpr (segmented) beforeDispatch = cmd.GetStats().computeDispatchCount;
             cmd.Dispatch((recW_ + 7u) / 8u, (recH_ + 7u) / 8u, 1u);
+            if constexpr (segmented) {
+                if (cmd.GetStats().computeDispatchCount != beforeDispatch + 1u) return false;
+            }
             cmd.MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::AllCommands,
                               AccessFlag::ShaderWrite, AccessFlag::MemoryRead);
 

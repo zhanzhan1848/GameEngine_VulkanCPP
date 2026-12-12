@@ -18,7 +18,10 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from Tools.RenderBaseline.schema import MetricStatus, build_metric
-from Tools.RenderBaseline.webgpu_receipt import EXPECTED_MODE12_SPP, MODE_STATUS_HARDWARE_VERIFIED, _engine_adapter_error
+from Tools.RenderBaseline.webgpu_receipt import (
+    EXPECTED_MODE12_SPP, MODE_STATUS_HARDWARE_VERIFIED, _engine_adapter_error,
+    load_p1_browser_json, p1_mode11_queue_error,
+)
 from Tools.RenderBaseline.windows_gpu_receipt import build_windows_gpu_receipt
 
 _MODEL_TESTS = {"UnitP1OnDemandLifecycle", "UnitRHIResourceLedger",
@@ -310,10 +313,8 @@ def _browser_error(receipt: dict, metrics: dict) -> str:
             return f"Missing engine observation for {key}"
         if mode == 11:
             final_frame = 108 if tier == "balanced" else 30
-            queue = observed.get("p1Queue")
-            if (not isinstance(queue, dict) or type(queue.get("completedFrame")) is not int
-                    or queue["completedFrame"] != final_frame or queue.get("bounceWarmup") is not (tier == "high")):
-                return f"Missing final queue completion or unexpected bounce warmup for {key}"
+            if error := p1_mode11_queue_error(observed, tier):
+                return f"{error} for {key}"
             if (observed.get("mode") != 11 or observed.get("scene") != "sponza"
                     or observed.get("worldGIEnabled") is not True
                     or str(observed.get("requestedTier")).lower() != tier
@@ -467,8 +468,11 @@ def main(argv: list[str] | None = None) -> int:
             d3d12_rc=args.d3d12_exit_code, vulkan_rc=args.vulkan_exit_code,
         )
     else:
-        source = _read_json(args.from_receipt)
-        if not source:
+        try:
+            source = load_p1_browser_json(args.from_receipt.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            source = None
+        if not isinstance(source, dict) or not source:
             print(f"Missing or invalid source receipt: {args.from_receipt}", file=sys.stderr)
             return 1
         receipt = retarget_webgpu_receipt_as_p1(source, sha=args.sha, run_id=args.run_id)

@@ -7,7 +7,7 @@
 
 struct BounceView {
     inverseViewProjection: mat4x4<f32>,
-    jitter: vec4<f32>,
+    jitter: vec4<f32>, // xy: raster jitter, z: first coarse tile row (normally 0)
     counts: vec4<u32>, // x: cards, y: owners, z: sample count, w: phase flags
     forward: array<mat4x4<f32>, 16>,
     poses: array<vec4<f32>, 16>,
@@ -284,7 +284,9 @@ fn world_bounce_reference(
     @builtin(workgroup_id) groupId: vec3<u32>,
     @builtin(local_invocation_index) lane: u32
 ) {
-    let tile = vec2<i32>(groupId.xy);
+    // Keep coordinates, phase, history addresses and ray seeds absolute
+    // even when the caller issues several dispatches for one integration.
+    let tile = vec2<i32>(groupId.xy) + vec2<i32>(0, i32(frame.jitter.z));
     let full = vec2<i32>(textureDimensions(receiverDepth));
     let grid = textureDimensions(outputIrradiance);
     let tileIndex = u32(tile.y) * grid.x + u32(tile.x);

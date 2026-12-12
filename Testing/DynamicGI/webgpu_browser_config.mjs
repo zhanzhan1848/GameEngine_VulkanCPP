@@ -519,9 +519,22 @@ export function validateSessionAndReport(runSpec, {sessionState, report, validat
                 errors.push('Missing clean P1 World GI Sponza session');
             }
             const finalFrame = tier === 'balanced' ? 108 : 30;
-            if (report?.framesRendered !== finalFrame || report?.p1Queue?.completedFrame !== finalFrame ||
+            if (report?.config?.bounceSpacing !== 64 || report?.framesRendered !== finalFrame || report?.p1Queue?.completedFrame !== finalFrame ||
                 report?.p1Queue?.bounceWarmup !== (tier === 'high')) {
                 errors.push('Missing P1 mode 11 final queue completion or unexpected bounce warmup');
+            }
+            // Count only completed work. High covers 23 coarse tile rows in 12 submissions.
+            const warmFrames = tier === 'high' ? finalFrame : 0;
+            const queue = report?.p1Queue;
+            for (const [field, expected] of Object.entries({
+                bounceWorkgroupsCompleted: warmFrames * 40 * 23,
+                bounceTileRowsCompleted: warmFrames * 23,
+                bounceBatchesCompleted: warmFrames * Math.ceil(23 / 2),
+                bounceFramesCompleted: warmFrames,
+            })) {
+                if (!queue || !Object.hasOwn(queue, field) || !Object.is(queue[field], expected)) {
+                    errors.push(`P1 mode 11 ${tier} requires ${field}=${expected}`);
+                }
             }
             if (tier === 'balanced') {
                 const failure = validateP1Lifecycle(report);
@@ -880,12 +893,17 @@ export function classifyModeRunOutcome({
 
 export async function runIsolatedModeSessions({
     modeRuns = [],
+    p1Lifecycle = false,
     runSingleMode,
     onModeComplete = null,
     totalBudgetMs = null,
     nowFn = Date.now,
 } = {}) {
     const results = {};
+    if (p1Lifecycle) {
+        const keys = modeRuns.map(run => `mode${run.mode}_${run.tier}`);
+        if (new Set(keys).size !== keys.length) throw new Error('Duplicate P1 browser mode/tier');
+    }
     const startMs = nowFn();
     const budgetLimitMs = Number.isFinite(Number(totalBudgetMs)) && Number(totalBudgetMs) > 0
         ? Number(totalBudgetMs)

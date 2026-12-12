@@ -41,6 +41,7 @@ from Tools.RenderBaseline.webgpu_receipt import (
     MODE_STATUS_UNAVAILABLE,
     REQUIRE_AT_LEAST_SOFTWARE_ONLY_FOR_ALL_REQUIRED_MODES,
     build_webgpu_browser_receipt,
+    load_p1_browser_json,
     main as webgpu_receipt_main,
 )
 from Tools.RenderBaseline.windows_gpu_receipt import (
@@ -1693,6 +1694,47 @@ class TestWindowsGpuReceipt(unittest.TestCase):
         self.assertEqual(dispatch.count("default: false"), 2)
 
 
+def _make_p1_browser_summary(adapter_name="NVIDIA GeForce GTX 1060 6GB", vendor="nvidia"):
+    summary = _make_browser_summary(adapter_kind="hardware", adapter_name=adapter_name,
+                                    qualification_status="hardware")
+    summary["browserAdapter"]["info"]["vendor"] = vendor
+    for run in summary["runs"].values():
+        tier = run["tier"]
+        samples = {"high": 256, "balanced": 128, "constrained": 64}[tier]
+        run["report"].update(tier=tier.capitalize(), config={"bounceSamples": samples, "bounceSpacing": 64})
+        run["modeAdapter"] = {"adapterKind": "hardware", "isFallbackAdapter": False,
+                              "adapterName": summary["adapterName"], "info": dict(summary["browserAdapter"]["info"])}
+        run["engineAdapter"] = dict(run["modeAdapter"], source="GPUAdapter.requestDevice",
+                                    info=dict(summary["browserAdapter"]["info"]))
+        if run["mode"] == 11:
+            final_frame = 108 if tier == "balanced" else 30
+            run["report"].update(mode=11, scene="sponza", framesRendered=final_frame, validationErrorCount=0,
+                                 width=1280, height=720, internalWidth=2560, internalHeight=1440,
+                                 p1Queue=dict(completedFrame=final_frame, bounceWarmup=tier == "high",
+                                              bounceWorkgroupsCompleted=27600 if tier == "high" else 0,
+                                              bounceTileRowsCompleted=690 if tier == "high" else 0,
+                                              bounceBatchesCompleted=360 if tier == "high" else 0,
+                                              bounceFramesCompleted=30 if tier == "high" else 0),
+                                 deviceLost=False, worldGIEnabled=True, requestedTier=tier.capitalize())
+            if tier == "balanced":
+                def atlas(index):
+                    return dict(handle=str(index), format="rgba16f", width=2048, height=2048, logicalBytes=33554432)
+
+                frames = []
+                for i in range(15):
+                    slot = i % 3
+                    w, h = (960, 540) if 3 <= i < 12 else (1280, 720)
+                    ddgi, spgi = ("31", "32") if 6 <= i < 9 else ("30", "30")
+                    frames.append(dict(frame=90 + i, slot=slot, width=w, height=h,
+                                       canvasWidth=w, canvasHeight=h, world="30", ddgi=ddgi, spgi=spgi,
+                                       indirectActive=True, noDirect=atlas(10 + slot), indirect=atlas(20 + slot)))
+                run["report"].update(p1Lifecycle=dict(scope="mode11-output-and-fusion", frames=frames))
+        else:
+            run["report"].update(cpuRefRed=0.046228, onscreenR=0.046, offscreenR=0.046,
+                                 sealedR=0, multiShadowPages=7)
+    return summary
+
+
 class TestP1CiMatrixAndAggregate(unittest.TestCase):
     SHA = "b0d6c63b70adb5aa909da7521116e34a86e59489"
 
@@ -1890,40 +1932,10 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
         args.update(overrides)
         return build_p1_windows_gpu_receipt(**args)
 
-    def _browser_source(self):
-        summary = _make_browser_summary(adapter_kind="hardware", adapter_name="NVIDIA GeForce GTX 1060 6GB",
-                                        qualification_status="hardware")
-        summary["browserAdapter"]["info"]["vendor"] = "nvidia"
-        for run in summary["runs"].values():
-            tier = run["tier"]
-            samples = {"high": 256, "balanced": 128, "constrained": 64}[tier]
-            run["report"].update(tier=tier.capitalize(), config={"bounceSamples": samples})
-            run["modeAdapter"] = {"adapterKind": "hardware", "isFallbackAdapter": False,
-                                  "adapterName": summary["adapterName"], "info": dict(summary["browserAdapter"]["info"])}
-            run["engineAdapter"] = dict(run["modeAdapter"], source="GPUAdapter.requestDevice",
-                                        info=dict(summary["browserAdapter"]["info"]))
-            if run["mode"] == 11:
-                final_frame = 108 if tier == "balanced" else 30
-                run["report"].update(mode=11, scene="sponza", framesRendered=final_frame, validationErrorCount=0,
-                                     width=1280, height=720, internalWidth=2560, internalHeight=1440,
-                                     p1Queue=dict(completedFrame=final_frame, bounceWarmup=tier == "high"),
-                                     deviceLost=False, worldGIEnabled=True, requestedTier=tier.capitalize())
-                if tier == "balanced":
-                    def atlas(index):
-                        return dict(handle=str(index), format="rgba16f", width=2048, height=2048, logicalBytes=33554432)
-
-                    frames = []
-                    for i in range(15):
-                        slot = i % 3
-                        w, h = (960, 540) if 3 <= i < 12 else (1280, 720)
-                        ddgi, spgi = ("31", "32") if 6 <= i < 9 else ("30", "30")
-                        frames.append(dict(frame=90 + i, slot=slot, width=w, height=h,
-                                           canvasWidth=w, canvasHeight=h, world="30", ddgi=ddgi, spgi=spgi,
-                                           indirectActive=True, noDirect=atlas(10 + slot), indirect=atlas(20 + slot)))
-                    run["report"].update(p1Lifecycle=dict(scope="mode11-output-and-fusion", frames=frames))
-            else:
-                run["report"].update(cpuRefRed=0.046228, onscreenR=0.046, offscreenR=0.046,
-                                     sealedR=0, multiShadowPages=7)
+    def _browser_source(self, mutate=None):
+        summary = _make_p1_browser_summary()
+        if mutate:
+            mutate(summary["runs"])
         with tempfile.TemporaryDirectory() as tmp:
             files, digest = {}, hashlib.sha256()
             for name in ("wasm.html", "TestDawnWASM.js", "TestDawnWASM.wasm"):
@@ -1996,10 +2008,37 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
         del web["mode_results"]
         self.assertFalse(self._aggregate(self._windows(), web)["p1_overall_passed"])
 
+    def test_p1_browser_requires_exact_completed_stripes_and_bounces(self):
+        for tier in ("high", "balanced", "constrained"):
+            key = f"mode11_{tier}"
+            for field, high_count in (("bounceWorkgroupsCompleted", 27600), ("bounceTileRowsCompleted", 690), ("bounceBatchesCompleted", 360),
+                                      ("bounceFramesCompleted", 30)):
+                expected = high_count if tier == "high" else 0
+                self.assertEqual(self._browser_source(
+                    lambda runs: runs[key]["report"]["p1Queue"].pop(field))["status"], "failed")
+                for value in (None, True, False, -1, 2 * high_count, expected - 1, expected + 1,
+                              float(expected), str(expected), [expected, expected]):
+                    source = self._browser_source()
+                    queue = next(c["observation"]["p1Queue"] for c in source["identity"]["verified_mode_configs"]
+                                 if c["run_key"] == key)
+                    queue[field] = value
+                    receipt = retarget_webgpu_receipt_as_p1(source, sha=self.SHA, run_id="run-001")
+                    self.assertEqual(receipt["status"], "failed", (key, field, value))
+        web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
+        high = next(c for c in web["identity"]["verified_mode_configs"] if c["run_key"] == "mode11_high")
+        high["observation"]["p1Queue"]["bounceBatchesCompleted"] = 359
+        self.assertFalse(self._aggregate(self._windows(), web)["p1_hardware_smoke_passed"])
+
+    def test_p1_browser_rejects_duplicate_json_keys(self):
+        for key in ("mode11_high", "p1Queue", "bounceTileRowsCompleted", "bounceBatchesCompleted", "bounceFramesCompleted"):
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                load_p1_browser_json('{"report":{"%s":-1,"%s":0}}' % (key, key))
+
     def test_p1_browser_rechecks_mode11_final_queue(self):
         for tier in ("high", "balanced", "constrained"):
             for change in (
                 lambda obs: obs.pop("p1Queue"),
+                lambda obs: obs["config"].update(bounceSpacing=128),
                 lambda obs: obs["p1Queue"].update(completedFrame=obs["framesRendered"] - 1),
                 lambda obs: obs["p1Queue"].update(completedFrame=float(obs["framesRendered"])),
                 lambda obs: obs["p1Queue"].update(bounceWarmup=tier != "high"),

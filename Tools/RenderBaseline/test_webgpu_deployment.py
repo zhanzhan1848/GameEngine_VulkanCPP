@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from Tools.RenderBaseline.test_render_baseline import _make_browser_summary
+from Tools.RenderBaseline.test_render_baseline import _make_p1_browser_summary
 from Tools.RenderBaseline.webgpu_receipt import build_webgpu_browser_receipt, main, verify_wasm_bundle
 
 
@@ -28,12 +28,14 @@ class P1BrowserDeploymentTests(unittest.TestCase):
             combined.update(data)
             files[name] = dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
         self.manifest = dict(sha=self.SHA, files=files, artifact_fingerprint="sha256:" + combined.hexdigest()[:16])
-        self.summary = _make_browser_summary(adapter_kind="hardware", adapter_name="Apple M4 Pro",
-                                             qualification_status="hardware")
-        for run in self.summary["runs"].values():
-            run["modeAdapter"] = dict(adapterName=self.summary["adapterName"], adapterKind="hardware",
-                                      isFallbackAdapter=False, info=deepcopy(self.summary["browserAdapter"]["info"]))
-            run["engineAdapter"] = dict(deepcopy(run["modeAdapter"]), source="GPUAdapter.requestDevice")
+        self.summary = _make_p1_browser_summary("Apple M4 Pro", "apple")
+
+    def test_p1_requires_completed_bounce_batches(self):
+        del self.summary["runs"]["mode11_high"]["report"]["p1Queue"]["bounceBatchesCompleted"]
+        receipt = build_webgpu_browser_receipt(
+            summary=self.summary, wasm_manifest=self.manifest, sha=self.SHA,
+            run_id="123", p1_deploy_dir=self.root)
+        self.assertEqual(receipt["status"], "failed")
 
     def test_before_and_after_execution(self):
         manifest = self.root / "wasm-bundle-manifest.json"

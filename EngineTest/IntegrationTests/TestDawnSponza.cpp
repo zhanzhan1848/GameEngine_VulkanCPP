@@ -76,6 +76,8 @@ bool VerifyP1Mode11() {
     return enabled || MeasureP1Lifecycle();
 }
 
+#endif
+
 // Both calls can yield through Asyncify. The caller must not be holding a
 // live canvas image. Keep the extended budget exclusive to cold startup.
 void ConfirmP1Queue(DawnDevice& device, DawnCommandBuffer& command,
@@ -83,17 +85,20 @@ void ConfirmP1Queue(DawnDevice& device, DawnCommandBuffer& command,
     const auto start = std::chrono::steady_clock::now();
     const bool done = coldStart ? command.WaitForCompletionWithTimeout(kDawnWarmupQueueWaitTimeoutMs)
                                 : command.WaitForCompletion();
+#ifdef __EMSCRIPTEN__
     if (done) emscripten_sleep(0); // Deliver queued validation/device-loss callbacks.
+#endif
     const auto errors = device.GetValidationErrorCount();
     const bool lost = device.IsDeviceLost();
-    const double elapsed = std::chrono::duration<double, std::milli>(
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start).count();
-    PRIMAL_LOG_STREAM(Info, "P1Dawn") << "[P1Mode11] stage=" << stage << " frame=" << frame
+    if (frame == 1 || !done || errors || lost || !std::strcmp(stage, "final")) {
+        PRIMAL_LOG_STREAM(Info, "P1Dawn") << "[P1Mode11] stage=" << stage << " frame=" << frame
         << " queueCompleted=" << done << " validationErrorCount=" << errors
-        << " deviceLost=" << lost << " waitMs=" << elapsed << std::endl;
+        << " deviceLost=" << lost << " waitMs=" << u32(elapsed) << std::endl;
+    }
     CaptureRequire(done && !lost && errors == 0, "Dawn P1 queue validation failed");
 }
-#endif
 
 void ResizeP1Window(const platform::window& window, u32 width, u32 height) {
 #ifdef __APPLE__
@@ -976,6 +981,10 @@ void DawnSponzaRenderer::PublishWebGPUReport(double avgFrameMs) {
     }
     if (VerifyP1Mode11()) {
         json << ",\"p1Queue\":{\"completedFrame\":" << p1QueueCompletedFrame_
+             << ",\"bounceWorkgroupsCompleted\":" << p1BounceWorkgroups_
+             << ",\"bounceTileRowsCompleted\":" << p1BounceTileRows_
+             << ",\"bounceBatchesCompleted\":" << p1BounceBatches_
+             << ",\"bounceFramesCompleted\":" << p1BounceFrames_
              << ",\"bounceWarmup\":" << (p1BounceWarmed_ ? "true" : "false") << "}";
     }
     json << "}";
@@ -1341,17 +1350,25 @@ void DawnSponzaRenderer::run() {
     const auto webgpuFrameStart = std::chrono::steady_clock::now();
     const u32 lifecycleFrame = webgpuLiveFrame_;
     const u32 reportAt = p1Lifecycle ? kP1ReportAt : primal::tests::dawn_sponza::kWebGPUReportSteadyFrames;
-    const bool warmup = p1Web && !lifecycleFrame && worldGIEnabled_ &&
+    const bool banded = p1Web && worldGIEnabled_ &&
                         std::strcmp(worldLightsPipeline_.Tier().name, "High") == 0;
     if (p1Web) {
+        CaptureRequire(!p1Lifecycle || !std::strcmp(worldLightsPipeline_.Tier().name, "Balanced"),
+                       "Dawn P1 output resizing is only defined for Balanced");
         CaptureRequire(worldGIEnabled_ && frameIndex_ == lifecycleFrame &&
                        !device_->IsDeviceLost() && !device_->GetValidationErrorCount(),
                        "Dawn P1 requires uninterrupted World GI frames on a healthy device");
     }
 #else
-    constexpr bool p1Web = false, warmup = false;
+    constexpr bool p1Web = false;
     const u32 lifecycleFrame = frameIndex_;
+    const char* split = std::getenv("PRIMAL_DAWN_P1_BATCH_BOUNCE");
+    const bool banded = split && !std::strcmp(split, "1");
+    CaptureRequire(!banded || (!p1Lifecycle && worldGIEnabled_ &&
+                   !std::strcmp(worldLightsPipeline_.Tier().name, "High")),
+                   "Dawn native band comparison requires a separate High session");
 #endif
+    const bool warmup = banded && !lifecycleFrame;
     const bool p1Observe = p1Lifecycle && lifecycleFrame >= kP1First && lifecycleFrame < kP1End;
     const bool smaller = lifecycleFrame >= kP1First + kP1Slots && lifecycleFrame < kP1End - kP1Slots;
     P1Frame p1Frame{};
@@ -1436,14 +1453,14 @@ void DawnSponzaRenderer::run() {
         CaptureRequire(probeDepthHistory_.Consume(frameIndex_, depthHistory), "N-2 probe depth readback failed");
 
     u32 imageIndex = 0;
-    if (!warmup && !swapchain_->AcquireNextImage(&imageIndex)) {
+    if (!banded && !swapchain_->AcquireNextImage(&imageIndex)) {
         device_->EndFrame();
         CaptureRequire(!p1Lifecycle && !p1Web, "Dawn P1 lifecycle interrupted by surface acquisition failure");
         frameIndex_++;
         return;
     }
 
-    ResourceHandle backBuffer = warmup ? INVALID_RESOURCE : swapchain_->GetBackBuffer(imageIndex);
+    ResourceHandle backBuffer = banded ? INVALID_RESOURCE : swapchain_->GetBackBuffer(imageIndex);
     if (p1Observe) {
         const auto texture = P1Texture(*device_, backBuffer).GetNativeTexture();
         p1Frame.width = wgpuTextureGetWidth(texture);
@@ -1635,41 +1652,34 @@ void DawnSponzaRenderer::run() {
     prepass.viewport={{0,0},{float(width_),float(height_)},0,1};prepass.scissor={{0,0},{width_,height_}};
     dawnCmd->BeginRenderPass(prepass);dawnCmd->BindGraphicsPipeline(normalPipeline_);drawScene();dawnCmd->EndRenderPass();
     CaptureRequire(shadows_.RecordFilter(*dawnCmd,depthTexture_,normalTexture_,shadowParams,frameIndex_),"shadow filter encoding failed");
-#ifdef __EMSCRIPTEN__
-    if (warmup) {
-        // The normal first-frame prefix clears the complete card atlases and
-        // generates real receiver depth/normals. Submit it exactly once.
-        // No second BeginFrame, card rotation, probe schedule or history map.
+    // Any queue wait may yield to the browser. Acquire the canvas only
+    // after the last such wait and before the presentation pass is encoded.
+    auto submitPart = [&](const char* stage, bool depthCopy) {
+        CaptureRequire(dawnCmd->End(), "Dawn P1 command end failed");
+        QueueSubmitInfo prefix{};
+        prefix.cmdBuffer = cmd;
+        CaptureRequire(device_->Submit(prefix), "Dawn P1 partial submission failed");
+        if (depthCopy)
+            CaptureRequire(probeDepthHistory_.Submitted(frameIndex_), "P1 depth map failed");
+        ConfirmP1Queue(*device_, *dawnCmd, stage, frameIndex_ + 1, warmup);
+        CaptureRequire(dawnCmd->Begin(), "Dawn P1 continuation begin failed");
+    };
+    if (banded) {
         CaptureRequire(surfaceCacheEnabled_ && screenProbePlacementEnabled_ && probeUpdateEnabled_ &&
                        width_ == 2560 && height_ == 1440 && worldLightsPipeline_.Tier().bounceSpacing == 64 &&
                        worldLightsPipeline_.Tier().bounceSamples == 256,
-                       "Dawn P1 bounce warmup requires the reference High inputs");
-        auto submitPrefix = [&](const char* stage, bool depthCopy) {
-            CaptureRequire(dawnCmd->End(), "Dawn P1 cold command end failed");
-            QueueSubmitInfo prefix{};
-            prefix.cmdBuffer = cmd;
-            CaptureRequire(device_->Submit(prefix), "Dawn P1 cold submission failed");
-            if (depthCopy)
-                CaptureRequire(probeDepthHistory_.Submitted(frameIndex_), "P1 first depth map failed");
-            ConfirmP1Queue(*device_, *dawnCmd, stage, frameIndex_ + 1, true);
-            device_->DestroyCommandBuffer(cmd);
-            cmd = device_->CreateCommandBuffer(CommandQueueType::Graphics);
-            dawnCmd = cmd != INVALID_COMMAND_BUFFER ? device_->GetCommandBuffer(cmd) : nullptr;
-            CaptureRequire(dawnCmd && dawnCmd->Begin(), "Dawn P1 continuation begin failed");
-        };
-        submitPrefix("gbuffer", true);
-        // At the reference extent the first 8x8 reconstruct group only
-        // samples coarse texel (0,0). Warmup disables all history poses.
-        CaptureRequire(worldLightsPipeline_.RecordBounceWarmup(*dawnCmd, frameIndex_, viewProj),
-                       "Dawn P1 bounce warmup encoding failed");
-        submitPrefix("bounce", false);
-        worldLightsPipeline_.InvalidateBounceHistory();
-        p1BounceWarmed_ = true;
-        CaptureRequire(swapchain_->AcquireNextImage(&imageIndex), "Dawn P1 post-warmup acquire failed");
-        backBuffer = swapchain_->GetBackBuffer(imageIndex);
-        CaptureRequire(backBuffer != INVALID_RESOURCE, "Dawn P1 post-warmup backbuffer missing");
-    }
+                       "Dawn P1 segmented lighting requires the reference High inputs");
+        submitPart("gbuffer", true);
+        if (warmup) {
+            CaptureRequire(worldLightsPipeline_.RecordBounceWarmup(*dawnCmd, frameIndex_, viewProj),
+                           "Dawn P1 bounce warmup encoding failed");
+            submitPart("warmup", false);
+            worldLightsPipeline_.InvalidateBounceHistory();
+#ifdef __EMSCRIPTEN__
+            p1BounceWarmed_ = true;
 #endif
+        }
+    }
     // The frozen SPGI color input is CURRENT deferred lighting, before GI.
     // Current pre-GI direct color feeds every frame of the completed SH producer chain.
     const char* deferredPrefix=std::getenv("SPONZA_DEFERRED_CAPTURE_PREFIX");
@@ -1680,10 +1690,40 @@ void DawnSponzaRenderer::run() {
             for (const auto& l : worldLights_) {
                 if (l.type == primal::graphics::LightType::Directional) { sunCol = l.color; break; }
             }
-            CaptureRequire(worldLightsPipeline_.RecordLightingAndBounce(
-                *dawnCmd, frameIndex_, viewProj, cameraPos_, true, true, sunDirection_, sunCol, true,
-                {rasterJitter.x, rasterJitter.y}),
-                "world multi-light deferred/bounce encoding failed");
+            const std::array<float, 2> jitter{rasterJitter.x, rasterJitter.y};
+            if (banded) {
+                constexpr u32 tileRows = (1440u + 63u) / 64u;
+                constexpr u32 rowsPerBatch = 2u;
+                u32 completed = 0;
+                auto finishRows = [&](u32 columns, u32 first, u32 rows) {
+                    if (columns != 40u || completed != first || first >= tileRows ||
+                        rows != std::min(rowsPerBatch, tileRows - first)) return false;
+                    submitPart("bounce_tiles", false);
+                    completed += rows;
+#ifdef __EMSCRIPTEN__
+                    p1BounceWorkgroups_ += columns * rows;
+                    p1BounceTileRows_ += rows;
+                    ++p1BounceBatches_;
+#endif
+                    return true;
+                };
+                CaptureRequire(worldLightsPipeline_.RecordLightingAndBounce(
+                    *dawnCmd, frameIndex_, viewProj, cameraPos_, true, true, sunDirection_, sunCol, true,
+                    jitter, rowsPerBatch, finishRows) && completed == tileRows,
+                    "Dawn P1 bounce coverage incomplete");
+                // Finish the single reconstruction before acquiring the live canvas.
+                submitPart("reconstruct", false);
+#ifdef __EMSCRIPTEN__
+                ++p1BounceFrames_;
+#endif
+                CaptureRequire(swapchain_->AcquireNextImage(&imageIndex), "Dawn P1 late acquire failed");
+                if (!capture) backBuffer = swapchain_->GetBackBuffer(imageIndex);
+                CaptureRequire(backBuffer != INVALID_RESOURCE, "Dawn P1 backbuffer missing");
+            } else {
+                CaptureRequire(worldLightsPipeline_.RecordLightingAndBounce(
+                    *dawnCmd, frameIndex_, viewProj, cameraPos_, true, true, sunDirection_, sunCol, true, jitter),
+                    "world multi-light deferred/bounce encoding failed");
+            }
         } else {
             primal::tests::dawn_sponza::DeferredLighting::Params p{};p.camera[0]=cameraPos_.x;p.camera[1]=cameraPos_.y;p.camera[2]=cameraPos_.z;
             p.lightDirection[0]=sunDirection_.x;p.lightDirection[1]=sunDirection_.y;p.lightDirection[2]=sunDirection_.z;p.lightDirection[3]=3;
@@ -1843,7 +1883,7 @@ void DawnSponzaRenderer::run() {
     QueueSubmitInfo submit{};
     submit.cmdBuffer = cmd;
     CaptureRequire(device_->Submit(submit), "render submission failed");
-    if (probeUpdateEnabled_ && !warmup)
+    if (probeUpdateEnabled_ && !banded)
         CaptureRequire(probeDepthHistory_.Submitted(frameIndex_), "probe depth mapping request failed");
     bool waitForCapture = fusionCapture || deferredCapture || environmentCapture || taaCapture ||
         historyCapture || averageCapture || placementCapture || gatherCapture || tileCapture ||
@@ -1855,6 +1895,14 @@ void DawnSponzaRenderer::run() {
         ConfirmP1Queue(*device_, *dawnCmd, "final", lifecycleFrame + 1, false);
         p1QueueCompletedFrame_ = lifecycleFrame + 1;
         waitForCapture = false;
+    }
+#else
+    if (banded) {
+        const char* maximum = std::getenv("SPONZA_MAX_FRAMES");
+        if (maximum && std::atoi(maximum) > 0 && frameIndex_ + 1 == u32(std::atoi(maximum))) {
+            ConfirmP1Queue(*device_, *dawnCmd, "final", frameIndex_ + 1, false);
+            waitForCapture = false;
+        }
     }
 #endif
     if (waitForCapture) CaptureRequire(dawnCmd->WaitForCompletion(), "capture GPU completion failed");

@@ -90,6 +90,39 @@ def verify_wasm_bundle(root: Path, manifest: dict, sha: str) -> dict:
     return verified
 
 
+def load_p1_browser_json(text: str) -> dict:
+    """A repeated mode, queue or counter key must not replace an earlier result."""
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate key in P1 browser evidence")
+        return result
+
+    return json.loads(text, object_pairs_hook=unique)
+
+
+def p1_mode11_queue_error(report: dict, tier: str) -> str:
+    queue = report.get("p1Queue") if isinstance(report, dict) else None
+    final_frame = 108 if tier == "balanced" else 30
+    high = tier == "high"
+    config = report.get("config") if isinstance(report, dict) else None
+    if not isinstance(config, dict) or type(config.get("bounceSpacing")) is not int or config["bounceSpacing"] != 64:
+        return "Expected mode 11 bounce spacing 64"
+    if (type(report.get("framesRendered")) is not int or report["framesRendered"] != final_frame or
+            not isinstance(queue, dict) or type(queue.get("completedFrame")) is not int
+            or queue["completedFrame"] != final_frame or queue.get("bounceWarmup") is not high):
+        return "Missing final queue completion or unexpected bounce warmup"
+    # Each High frame covers 23 coarse tile rows in 12 batches, then reconstructs once.
+    warm_frames = final_frame if high else 0
+    for field, expected in (("bounceWorkgroupsCompleted", warm_frames * 40 * 23),
+                            ("bounceTileRowsCompleted", warm_frames * 23),
+                            ("bounceBatchesCompleted", warm_frames * ((23 + 1) // 2)),
+                            ("bounceFramesCompleted", warm_frames)):
+        if type(queue.get(field)) is not int or queue[field] != expected:
+            return f"Expected {field}={expected}"
+    return ""
+
+
 def _engine_adapter_error(summary: dict) -> str:
     """Compare identity data observable in Chrome, without guessing a card model."""
     def identity(adapter):
@@ -196,7 +229,7 @@ def _collect_verified_mode_configs(passed_runs: Dict[str, Any]) -> List[Dict[str
                 "observation": {key: report[key] for key in (
                     "mode", "scene", "framesRendered", "validationErrorCount", "deviceLost",
                     "requestedTier", "worldGIEnabled", "width", "height", "internalWidth", "internalHeight",
-                    "p1Lifecycle", "p1Queue",
+                    "p1Lifecycle", "p1Queue", "config",
                     "cpuRefRed", "onscreenR", "offscreenR", "sealedR", "multiShadowPages",
                 ) if key in report},
             }
@@ -803,6 +836,12 @@ def build_webgpu_browser_receipt(
     if p1_deploy_dir is not None and not failure_reasons:
         if error := _engine_adapter_error(summary):
             failure_reasons.append(error)
+        else:
+            for tier in EXPECTED_MODE12_SPP:
+                key = f"mode11_{tier}"
+                run = runs.get(key, {})
+                if error := p1_mode11_queue_error(run.get("report"), tier):
+                    failure_reasons.append(f"{key}: {error}")
     if failure_reasons:
         status = "failed"
         reason_str = "; ".join(failure_reasons)
@@ -940,7 +979,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary = None
     if summary_path.exists():
         try:
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            text = summary_path.read_text(encoding="utf-8")
+            summary = load_p1_browser_json(text) if args.p1 else json.loads(text)
         except Exception:
             summary = None
 

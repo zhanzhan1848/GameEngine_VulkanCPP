@@ -191,6 +191,27 @@ test('P1 observes the fulfilled engine device request and compares it with the h
     assert.equal(checkEngineAdapter(result.adapter, devices).adapterKind, 'hardware');
 });
 
+test('P1 rejects duplicate tier runs before an earlier result can be overwritten', async () => {
+    const run = {mode: 11, tier: 'high'};
+    await assert.rejects(runIsolatedModeSessions({modeRuns: [run, {...run}], p1Lifecycle: true,
+        runSingleMode: () => assert.fail('duplicate runs reached the browser')}), /Duplicate P1 browser mode/);
+});
+
+function checkP1QueueCounters(report, validate) {
+    assert.equal(validate({...report, config: {...report.config, bounceSpacing: 128}}).valid, false);
+    for (const field of ['bounceWorkgroupsCompleted', 'bounceTileRowsCompleted', 'bounceBatchesCompleted', 'bounceFramesCompleted']) {
+        const expected = report.p1Queue[field];
+        const queue = {...report.p1Queue};
+        delete queue[field];
+        assert.equal(validate({...report, p1Queue: queue}).valid, false, 'missing ' + field);
+        for (const value of [null, false, true, -1, expected - 1, expected + 1, expected + 0.5,
+            String(expected), [expected, expected], expected ? 2 * expected : 30]) {
+            assert.equal(validate({...report, p1Queue: {...queue, [field]: value}}).valid, false,
+                `${report.tier} ${field}=${JSON.stringify(value)}`);
+        }
+    }
+}
+
 test('P1 mode 11 requires the last queue callback and warms only High', () => {
     const sessionState = {visibilityState: 'visible', canvasWidth: 1280, canvasHeight: 720};
     for (const tier of ['high', 'constrained']) {
@@ -198,10 +219,15 @@ test('P1 mode 11 requires the last queue callback and warms only High', () => {
         const report = {mode: 11, scene: 'sponza', passed: true, tier, requestedTier: tier,
             worldGIEnabled: true, validationErrorCount: 0, deviceLost: false,
             width: 1280, height: 720, internalWidth: 2560, internalHeight: 1440,
-            config: {bounceSamples: EXPECTED_MODE12_SPP[tier]}, framesRendered: 30,
-            p1Queue: {completedFrame: 30, bounceWarmup: tier === 'high'}};
+            config: {bounceSamples: EXPECTED_MODE12_SPP[tier], bounceSpacing: 64}, framesRendered: 30,
+            p1Queue: {completedFrame: 30, bounceWarmup: tier === 'high',
+                bounceWorkgroupsCompleted: tier === 'high' ? 27600 : 0,
+                bounceTileRowsCompleted: tier === 'high' ? 690 : 0,
+                bounceBatchesCompleted: tier === 'high' ? 360 : 0,
+                bounceFramesCompleted: tier === 'high' ? 30 : 0}};
         const validate = r => validateSessionAndReport(run, {report: r, sessionState, p1Lifecycle: true});
         assert.deepEqual(validate(report).errors, []);
+        checkP1QueueCounters(report, validate);
         const old = {...report};
         delete old.p1Queue;
         assert.equal(validateSessionAndReport(run, {report: old, sessionState}).valid, true);
@@ -228,12 +254,14 @@ test('P1 requires active triple-buffered Dawn atlases, output resize and Fusion 
             spgi: fallback ? '32' : '9007199254740993'};
     });
     const report = {mode: 11, scene: 'sponza', passed: true, tier: 'Balanced', requestedTier: 'Balanced',
-        worldGIEnabled: true, validationErrorCount: 0, deviceLost: false, config: {bounceSamples: 128},
+        worldGIEnabled: true, validationErrorCount: 0, deviceLost: false, config: {bounceSamples: 128, bounceSpacing: 64},
         width: 1280, height: 720, internalWidth: 2560, internalHeight: 1440, framesRendered: 108,
-        p1Queue: {completedFrame: 108, bounceWarmup: false},
+        p1Queue: {completedFrame: 108, bounceWarmup: false,
+            bounceWorkgroupsCompleted: 0, bounceTileRowsCompleted: 0, bounceBatchesCompleted: 0, bounceFramesCompleted: 0},
         p1Lifecycle: {scope: 'mode11-output-and-fusion', frames}};
     const validate = r => validateSessionAndReport(run, {report: r, sessionState, p1Lifecycle: true});
     assert.deepEqual(validate(report).errors, []);
+    checkP1QueueCounters(report, validate);
     for (const change of [
         r => { delete r.p1Lifecycle; },
         r => { delete r.p1Queue; },

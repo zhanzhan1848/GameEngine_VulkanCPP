@@ -17,6 +17,7 @@ if _REPO_ROOT not in sys.path:
 
 from Tools.RenderBaseline.parser import parse_and_validate_receipt
 from Tools.RenderBaseline.p1_receipt import hardware_smoke_error
+from Tools.RenderBaseline.webgpu_receipt import load_p1_browser_json
 from Tools.RenderBaseline.schema import SCHEMA_VERSION
 
 _SOFTWARE_ADAPTER_RE = re.compile(
@@ -462,8 +463,11 @@ def main(argv: List[str] | None = None) -> int:
             if path.name in ("expected-matrix.json", "aggregate-report.json", "expected-matrix-p1.json"):
                 continue
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                text = path.read_text(encoding="utf-8")
+                data = json.loads(text)
                 if isinstance(data, dict) and "receipt_type" in data:
+                    if data.get("job") == "p1-webgpu-browser":
+                        data = load_p1_browser_json(text)
                     receipts.append(data)
             except Exception as exc:
                 receipts.append(

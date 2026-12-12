@@ -357,7 +357,7 @@ try {
         shutdownTimeoutMs = runBudget.shutdownTimeoutMs;
 
         const results = await runIsolatedModeSessions({
-            modeRuns,
+            modeRuns, p1Lifecycle,
             totalBudgetMs: runBudget.totalModesBudgetMs,
             runSingleMode: async (runSpec, runKey) => {
                 const {mode, tier} = runSpec;
