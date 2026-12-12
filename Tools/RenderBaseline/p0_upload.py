@@ -122,7 +122,7 @@ def check_roles(row, name, types):
             (name != "ring" or not src or sb >= number(row, "capacity_bytes")), f"{name} allocation too small")
 
 
-def validate(row, log, adapter):
+def validate(row, log, adapter, *, replay=False):
     require(number(row, "schema") == 3 and row.get("backend") == "vulkan" and
             number(row, "errors") == number(row, "hang_diag") == 0, "audit failure or hang diagnostics")
     ids = tuple(number(row, key) for key in IDENTITY)
@@ -152,8 +152,10 @@ def validate(row, log, adapter):
                 (count and 0 < number(g, "largest_bytes") <= size), f"{name} payload")
         size_bounds(g)
         check_roles(row, name, types)
-        startup_group = name in ("vertex", "index", "texture")
-        if startup_group != (row["window"] == "sponza_init_to_first_end_frame"):
+        allowed = ("vertex", "index", "texture") if row["window"] == "sponza_init_to_first_end_frame" else ("ring", "fallback")
+        if replay:
+            allowed = ("vertex", "ring", "fallback")
+        if name not in allowed:
             require(count == number(g, "mapped_writes") == number(g, "staged_writes") == 0 and
                     all(g[k]["calls"] == 0 for k in STEPS), f"out-of-window {name} operations")
         for key in STEPS:
@@ -252,7 +254,16 @@ def staging(rows, log):
     require(len(ssim) == 1 and 0.95 <= float(ssim[0]) <= 1 and
             all(log.count(x) == 1 and re.search(re.escape(x)+r" 0\s*$", log, re.M) for x in wanted),
             "missing or conflicting staging controls")
-    for forced, row in enumerate(rows):
+    ring_controls(enumerate(rows))
+    for row in rows:
+        # The deterministic two-texture pattern is also byte-compared by the host.
+        require(number(row, "readback_bytes") == 64 * 64 * 4 + 4 * MIB and
+                number(row, "readback_fnv1a64") == 3153422833977467685,
+                "unexpected readback hash or size")
+
+
+def ring_controls(controls):
+    for forced, row in controls:
         ring, fallback = row["ring"], row["fallback"]
         prefix, big = 64 * 64 * 4, 4 * MIB
         reserve = 12 * MIB * forced
@@ -276,13 +287,9 @@ def staging(rows, log):
         require(ring["mapped_allocations"] == ring["coherent_mappings"] == 1 and
                 fallback["mapped_allocations"] == fallback["coherent_mappings"] == forced,
                 "unflushed non-coherent staging requires separate investigation")
-        # The deterministic two-texture pattern is also byte-compared by the host.
-        require(number(row, "readback_bytes") == prefix + big and
-                number(row, "readback_fnv1a64") == 3153422833977467685,
-                "unexpected readback hash or size")
 
 
-def launch(args, report, name, binary, cwd, settings, expected_sdf=None):
+def launch(args, report, name, binary, cwd, settings, expected_sdf=None, *, replay=None):
     folder = args.out / name
     folder.mkdir()
     trace, log = folder / "upload.jsonl", folder / "render.log"
@@ -302,9 +309,9 @@ def launch(args, report, name, binary, cwd, settings, expected_sdf=None):
         require(not proc.returncode, f"{name} exited {proc.returncode}")
         output = log.read_text(encoding="utf-8", errors="replace")
         rows = [json.loads(line, object_pairs_hook=unique_fields) for line in trace.read_text().splitlines()]
-        require(len(rows) == (1 if expected_sdf else 2), f"{name} incomplete audit")
-        for row in rows:
-            device = validate(row, output, args.adapter)
+        require(len(rows) == (4 if replay else 1 if expected_sdf else 2), f"{name} incomplete audit")
+        for i, row in enumerate(rows):
+            device = validate(row, output, args.adapter, replay=bool(replay and i))
             require(device == report.setdefault("device", device), "device or driver changed")
         if expected_sdf:
             row = rows[0]
@@ -315,6 +322,8 @@ def launch(args, report, name, binary, cwd, settings, expected_sdf=None):
             require(signature == report.setdefault("workload", signature), "upload workload changed")
             require(run["binary_sha256"] == report.setdefault("host_sha256", run["binary_sha256"]),
                     "binary changed between runs")
+            if replay:
+                run["replay"] = replay(rows[1:], output, settings, report)
         else:
             staging(rows, output)
         run["status"] = "observed"
