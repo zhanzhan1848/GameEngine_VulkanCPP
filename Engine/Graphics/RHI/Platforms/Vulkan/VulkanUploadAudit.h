@@ -64,6 +64,10 @@ Count Now();
 bool Requested();
 void Begin(const char* label);
 void End(VulkanDevice& device);
+// Only for the isolated upload fixtures. A failed wait cannot authorize
+// destroying objects in use, publishing a layout or retrying the upload.
+[[noreturn]] void StopProbe(const char* reason, int result);
+void RequireCoherentStaging(VmaAllocator allocator, VmaAllocation allocation);
 inline Count Start(const void* enabled) { return enabled ? Now() : 0; }
 void Record(Metric& metric, Count start, int result = 0);
 } // namespace upload_audit

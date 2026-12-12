@@ -445,6 +445,7 @@ public:
     // These return the exact array and sampler bound by the native draw path;
     // production descriptor bindings are unchanged.
     rhi::ResourceHandle GetNormalTextureArray() const { return normal_texture_array_; }
+    rhi::ResourceHandle GetORMTextureArray() const { return orm_texture_array_; }
     rhi::SamplerHandle GetTextureSampler() const { return texture_sampler_; }
 
     // T4.6.5 part 35.2: total meshlet count for OOB validation in culling
@@ -457,6 +458,7 @@ private:
     GPUDrivenDrawPipeline() = default;
 
     bool CreatePipelines();
+    void DestroyPipelineResources();
     bool CreateResources();
     bool CreateRenderPasses();
     bool CreateDescriptorSets();
@@ -501,6 +503,14 @@ private:
     // pipeline each frame. Used by DrawStreamingMeshes to iterate streaming meshes.
     RenderScene* render_scene_{ nullptr };
 
+    // Locally created shader modules remain valid for PSO reloads. The draw
+    // pair is also used by the lazy WorldSurface PSO via surface_base_pipeline_.
+    rhi::ShaderHandle binning_shader_{ rhi::handles::INVALID_SHADER };
+    rhi::ShaderHandle visibility_vs_{ rhi::handles::INVALID_SHADER };
+    rhi::ShaderHandle visibility_fs_{ rhi::handles::INVALID_SHADER };
+    rhi::ShaderHandle surface_fs_{ rhi::handles::INVALID_SHADER };
+    rhi::ShaderHandle resolve_shader_{ rhi::handles::INVALID_SHADER };
+    rhi::DescriptorSetLayoutHandle binning_descriptor_layout_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };
     rhi::PipelineLayoutHandle binning_pipeline_layout_{ rhi::handles::INVALID_PIPELINE_LAYOUT };
     rhi::PipelineHandle binning_pipeline_{ rhi::handles::INVALID_PIPELINE };
 

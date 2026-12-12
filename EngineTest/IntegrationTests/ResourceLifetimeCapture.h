@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <charconv>
+#include <string>
 
 namespace primal::test {
 
@@ -110,13 +111,17 @@ public:
         return Enabled("PRIMAL_P1_TIMING") && Enabled("SPONZA_TIMING_ONLY") && !std::getenv("PRIMAL_P1_TRACE");
     }
 
-    void Configure(graphics::StandardRenderPipeline& pipeline, Device& device, Sample sample) {
+    void Configure(graphics::StandardRenderPipeline& pipeline, Device& device, Sample sample,
+                   u32 generationOrdinal = 0) {
         device_ = &device;
         sample_ = sample;
         timing_ = PerformanceRun();
         const auto* path = std::getenv("PRIMAL_P1_TRACE");
         if (path && *path) {
-            out_.open(path);
+            if (generationOrdinal)
+                out_.open(std::string(path) + "." + std::to_string(generationOrdinal - 1) + ".jsonl");
+            else
+                out_.open(path);
             if (!out_.is_open()) std::_Exit(7);
             pipeline.GetResourceLedger().SetEventSink(this, Record);
         }

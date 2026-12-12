@@ -75,6 +75,13 @@ public:
     StandardRenderPipeline() = default;
     explicit StandardRenderPipeline(bool vulkan_world_gi);
     bool WorldGIReady() const;
+    // Native parity fixture only. Keep world shadow, deferred, SC, DDGI and
+    // bounce selection on the same existing initialization policy.
+    bool ForceLegacyLightingForTest() {
+        if (device_ || product_world_gi_) return false;
+        force_legacy_lighting_for_test_ = true;
+        return true;
+    }
     ~StandardRenderPipeline() override;
 
     bool Initialize(rhi::RHIDeviceBase* device) override;
@@ -682,6 +689,7 @@ private:
     WorldShadowAtlas world_shadow_atlas_;
     u32 world_shadow_pages_ = 0;
     bool product_world_gi_ = false;
+    bool force_legacy_lighting_for_test_ = false;
     bool world_lights_enabled_ = false;
     bool world_bounce_requested_ = false;
     int sky_display_mode_{-1};

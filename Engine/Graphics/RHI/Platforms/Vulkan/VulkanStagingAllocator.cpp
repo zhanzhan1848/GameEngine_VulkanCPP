@@ -133,6 +133,7 @@ VulkanStagingAllocator::Allocation VulkanStagingAllocator::Allocate(u64 size, u6
     if (s && s->fixture && !s->capacity) {
         s->capacity = pool.capacity;
         s->ringAllocation = pool.allocation;
+        upload_audit::RequireCoherentStaging(allocator_, pool.allocation);
     }
     u64 alignedOffset = (pool.offset + alignment - 1) & ~(alignment - 1);
     if (alignedOffset + size > pool.capacity) {
@@ -271,6 +272,7 @@ void VulkanStagingAllocator::FlushBlocking() {
     if (audit) s->pending += pools_[currentFrame_].pending.size();
     if (queue_ == VK_NULL_HANDLE || device_ == VK_NULL_HANDLE) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanStagingAllocator] FlushBlocking: no queue available" << std::endl;
+        if (audit) upload_audit::StopProbe("missing flush queue", VK_ERROR_INITIALIZATION_FAILED);
         pools_[currentFrame_].pending.clear();
         return;
     }
@@ -281,7 +283,9 @@ void VulkanStagingAllocator::FlushBlocking() {
     pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     pci.queueFamilyIndex = queueFamily_;
     VkCommandPool pool = VK_NULL_HANDLE;
-    if (vkCreateCommandPool(device_, &pci, nullptr, &pool) != VK_SUCCESS) {
+    const auto poolResult = vkCreateCommandPool(device_, &pci, nullptr, &pool);
+    if (poolResult != VK_SUCCESS) {
+        if (audit) upload_audit::StopProbe("flush command pool", poolResult);
         PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanStagingAllocator] FlushBlocking: vkCreateCommandPool failed" << std::endl;
         return;
     }
@@ -291,7 +295,9 @@ void VulkanStagingAllocator::FlushBlocking() {
     ai.commandBufferCount = 1;
     ai.commandPool = pool;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device_, &ai, &cmd) != VK_SUCCESS) {
+    const auto allocateResult = vkAllocateCommandBuffers(device_, &ai, &cmd);
+    if (allocateResult != VK_SUCCESS) {
+        if (audit) upload_audit::StopProbe("flush command buffer", allocateResult);
         vkDestroyCommandPool(device_, pool, nullptr);
         return;
     }
@@ -299,9 +305,10 @@ void VulkanStagingAllocator::FlushBlocking() {
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     const auto beginResult = vkBeginCommandBuffer(cmd, &bi);
+    if (audit && beginResult != VK_SUCCESS) upload_audit::StopProbe("begin upload", beginResult);
     EncodePendingBlits(cmd);
     const auto endResult = vkEndCommandBuffer(cmd);
-    if (audit && (beginResult != VK_SUCCESS || endResult != VK_SUCCESS)) ++s->errors;
+    if (audit && endResult != VK_SUCCESS) upload_audit::StopProbe("end upload", endResult);
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;

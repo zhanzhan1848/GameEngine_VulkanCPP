@@ -826,6 +826,12 @@ if(ENABLE_VULKAN)
     target_link_libraries(TestVulkanStagingUpload PRIVATE Engine)
     target_compile_definitions(TestVulkanStagingUpload PRIVATE ENABLE_VULKAN=1)
     add_test(NAME TestVulkanStagingUpload COMMAND TestVulkanStagingUpload)
+    add_test(NAME TestVulkanUnconfirmedDrain COMMAND ${CMAKE_COMMAND}
+        -DBINARY=$<TARGET_FILE:TestVulkanStagingUpload>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/RHI/Core/CheckUnconfirmedDrain.cmake)
+    add_test(NAME UnitVulkanUploadProbeFailure COMMAND ${CMAKE_COMMAND}
+        -DBINARY=$<TARGET_FILE:TestVulkanStagingUpload>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/RHI/Core/CheckUploadProbeFailure.cmake)
     # CTest starts in EngineTest/UnitTests, while UnitTestAssetsCopy deploys
     # the tracked Metal P4c-F4 image under Tests/UnitTests/Assets.
     add_dependencies(TestVulkanStagingUpload UnitTestAssetsCopy)
@@ -1166,6 +1172,15 @@ if(ENABLE_VULKAN)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
     add_dependencies(TestVulkanNaniteSmoke VulkanShadersCopy)
+    if(APPLE)
+        add_test(NAME TestMetalNanitePageDraw COMMAND TestVulkanNaniteSmoke --metal-pages)
+        set_tests_properties(TestMetalNanitePageDraw PROPERTIES
+            ENVIRONMENT "MTL_DEBUG_LAYER=1;PRIMAL_SHADER_ROOT=${CMAKE_SOURCE_DIR}")
+    elseif(WIN32 AND ENABLE_D3D12)
+        add_test(NAME TestD3D12NanitePageDraw COMMAND TestVulkanNaniteSmoke --d3d12-pages)
+        set_tests_properties(TestD3D12NanitePageDraw PROPERTIES
+            ENVIRONMENT "PRIMAL_SHADER_ROOT=${CMAKE_SOURCE_DIR};PRIMAL_P1_D3D12_SCENE=1;PRIMAL_D3D12_VALIDATION=1;PRIMAL_D3D12_ERROR_LOG=1")
+    endif()
 
     # Tier 4.5.1: StandardRenderPipeline plumbing smoke on Vulkan.
     # Validates minimal Initialize() + no-op RenderWithCommandBuffer path.

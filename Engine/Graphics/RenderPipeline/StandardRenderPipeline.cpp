@@ -1,6 +1,7 @@
 #include "Graphics/Utilities/CPUStallAudit.h"
 #include "Graphics/Utilities/GeometryBVHStore.h"
 #include "Graphics/RenderPipeline/Modules/ExperimentalSAHWitness.h"
+#include "Graphics/RenderGraph/P0GraphAudit.h"
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Graphics/RenderPipeline/PassChainCapture.h"
 #include "Graphics/Scene/WorldSurfaceGeometry.h"
@@ -1850,6 +1851,7 @@ void StandardRenderPipeline::PollResourceSubmissions(u32 slot) {
 }
 
 bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence, bool submitted) {
+    p0rg::Submitted(renderGraph_.get(), slot, fence, submitted);
     if (!submitted && device_ && device_->GetPlatform() == RHIPlatform::D3D12) {
         // ExecuteCommandLists precedes Signal. A failed Signal cannot prove that
         // the GPU did not consume the recording. Never recycle it speculatively.
@@ -2301,7 +2303,7 @@ void StandardRenderPipeline::InitializeSubsystems() {
     world_lights_enabled_ = (product_world_gi_ &&
                              (wlPlatform == RHIPlatform::Vulkan || wlPlatform == RHIPlatform::Metal ||
                               wlPlatform == RHIPlatform::D3D12)) ||
-                            WantsWorldLights(wlPlatform);
+                            (!force_legacy_lighting_for_test_ && WantsWorldLights(wlPlatform));
     u32 bounceSamples = 0;
     const char* bounceSamplesOpt = std::getenv("PRIMAL_WORLD_BOUNCE_SAMPLES");
     if (!bounceSamplesOpt) bounceSamplesOpt = std::getenv("PRIMAL_VK_WORLD_BOUNCE_SAMPLES");
@@ -5149,6 +5151,8 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         camData.delta_time = settings_.advanced.delta_time_override;
         ssaoOut = ssao_pass_->AddPass(graph, gbufferNormalSSAO, gbufferDepthSSAO, camData, static_cast<u32>(frameCount_));
     }
+    if (p0rg::active) p0rg::Gate(&graph, ssao_pass_ && ssao_pass_->IsInitialized(),
+        ssaoOut.ssao_output.IsValid(), ssao_pass_ ? ssao_pass_->GetFilterTexture() : handles::INVALID_RESOURCE);
 
     // ========================================================================
     // Step 4: Deferred Lighting
@@ -7238,6 +7242,9 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     cpu_stall_audit::Scope cpuRender("render.with_command_buffer");
     if (uncertain_submission_ && !DrainResourceSubmissions()) return;
     PollResourceSubmissions(bufferIndex);
+    p0rg::Scope observeGraph(renderGraph_.get(), "rwcb", frameCount_, bufferIndex,
+                             render_width_, render_height_, targetDesc.size.x, targetDesc.size.y,
+                             viewport_size_changed_, settings_.quality.enable_ssao);
     CaptureWorldLights(scene);
     if(VarianceFenceRequested(device_)) {
         const auto varianceCommand=(cmd && cmd==rhi::GetCommandBuffer(cmdHandle) && cmd->GetType()==rhi::CommandQueueType::Graphics)
@@ -8426,6 +8433,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             camData.delta_time = settings_.advanced.delta_time_override;
             ssaoOut = ssao_pass_->AddPass(graph, gbufferNormalSSAO, gbufferDepthSSAO, camData, static_cast<u32>(frameCount_));
         }
+        if (p0rg::active) p0rg::Gate(&graph, ssao_pass_ && ssao_pass_->IsInitialized(),
+            ssaoOut.ssao_output.IsValid(), ssao_pass_ ? ssao_pass_->GetFilterTexture() : handles::INVALID_RESOURCE);
 
         // --- Surface Cache ---
         RGResourceHandle scLightingRG;
@@ -9986,6 +9995,9 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
     }
 
     PollResourceSubmissions(cbIdx);
+    p0rg::Scope observeGraph(renderGraph_.get(), "render", frameCount_, cbIdx,
+                             render_width_, render_height_, targetDesc.size.x, targetDesc.size.y,
+                             viewport_size_changed_, settings_.quality.enable_ssao);
     if (settings_dirty_ && !ApplyConfigChanges()) return;
     UpdatePerFrame(scene, view);
 

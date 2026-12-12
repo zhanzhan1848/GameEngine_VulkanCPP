@@ -302,6 +302,13 @@ bool MetalCommandBuffer::waitForCompletionImpl() {
     
     mtlCommandBuffer_->waitUntilCompleted();
     
+    // waitUntilCompleted also returns for a failed submission. Do not
+    // publish page contents or advance a completion ticket in that case.
+    if (mtlCommandBuffer_->status() != MTL::CommandBufferStatusCompleted) {
+        lastGpuDurationMs_ = 0.0;
+        return false;
+    }
+
     // Update execution time stats safely here
     CFTimeInterval start = mtlCommandBuffer_->GPUStartTime();
     CFTimeInterval end = mtlCommandBuffer_->GPUEndTime();

@@ -10,7 +10,7 @@ class ResourceLifetimeCycle {
     RenderPipelineSettings previous_{};
 
 public:
-    static constexpr u32 warmup = 8, steps = 10;
+    static constexpr u32 warmup = 8, steps = 16;
     void Apply(StandardRenderPipeline& pipeline, u32 step) {
         switch (step) {
         case 0: case 2:
@@ -38,6 +38,12 @@ public:
             pipeline.UpdateSettings(previous_);
             pipeline.ResetComparisonGIHistory();
             break;
+        // Keep the original 0..9 sequence. Flip exactly one policy at a time
+        // after restoration, then allow two stable frames before the drain.
+        case 10: pipeline.SetP1CandidateConfig({true, false}); break;
+        case 11: pipeline.SetP1CandidateConfig({false, false}); break;
+        case 12: pipeline.SetP1CandidateConfig({false, true}); break;
+        case 13: pipeline.SetP1CandidateConfig({true, true}); break;
         }
     }
 };

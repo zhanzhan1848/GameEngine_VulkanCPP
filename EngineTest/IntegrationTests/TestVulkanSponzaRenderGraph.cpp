@@ -104,6 +104,12 @@ namespace rhimath = primal::graphics::rhi::math;
 #endif
 
 namespace {
+#include "SponzaUploadBurst.inl"
+
+VulkanDevice& p0_burst_checked_device(RHIDeviceBase* device) {
+    p0_burst::Require(device && device->GetPlatform() == RHIPlatform::Vulkan, "expected Vulkan device");
+    return *static_cast<VulkanDevice*>(device);
+}
 
 // Texture helpers (RHIDeviceBase version — copied from
 // TestVulkanStandardPipelineSmoke.cpp:133-186). Vulkan has no UpdateTextureData
@@ -523,6 +529,20 @@ bool TestVulkanSponzaRenderGraph::Initialize() {
         std::cerr << "[Part30.4] InitializeWindowAndRenderSystem failed" << std::endl;
         return false;
     }
+    recreate_.enabled = EnvEnabled("PRIMAL_P1_RECREATE");
+    if (recreate_.enabled) {
+        const auto* frames = std::getenv("SPONZA_MAX_FRAMES");
+        const auto* trace = std::getenv("PRIMAL_P1_TRACE");
+        if (device_->GetPlatform() != RHIPlatform::Vulkan || !trace || !*trace ||
+            !frames || std::strcmp(frames, "369") || !std::getenv("PRIMAL_TEST_LIGHT_FILE") ||
+            !std::getenv("SPONZA_CAPTURE_FRAMES") || !std::getenv("LUMEN_COMPARE_DIR") ||
+            std::getenv("PRIMAL_P1_CYCLES") || std::getenv("PRIMAL_P1_INDIRECT_RECOVERY") ||
+            std::getenv("PRIMAL_P1_TIMING") || std::getenv("SPONZA_TIMING_ONLY") ||
+            std::getenv("PRIMAL_P1_PAGE_DRAW") || std::getenv("PRIMAL_TEST_PRODUCT_ENVIRONMENT")) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "Invalid P1 recreation configuration";
+            return false;
+        }
+    }
     if (!InitializePipeline()) {
         std::cerr << "[Part30.4] InitializePipeline failed" << std::endl;
         return false;
@@ -786,13 +806,24 @@ bool TestVulkanSponzaRenderGraph::InitializePipeline() {
             out << (i ? ",{" : "{") << "\"index\":" << i << ",\"usage_bytes\":" << budget.heapUsage[i]
                 << ",\"budget_bytes\":" << budget.heapBudget[i] << "}";
         out << "]";
-    });
-    pipeline_->SetViewportSize(window_.width(), window_.height());
+    }, recreate_.enabled ? recreate_.generation + 1 : 0);
+    if (recreate_.enabled) {
+        if (recreate_.generation == 1 && !pipeline_->ForceLegacyLightingForTest()) return false;
+        pipeline_->SetViewportSize(recreate_.Width(), recreate_.Height());
+    } else {
+        pipeline_->SetViewportSize(window_.width(), window_.height());
+    }
     if (!pipeline_->Initialize(device_)) {
         std::cerr << "[Part30.4] StandardRenderPipeline::Initialize failed" << std::endl;
         return false;
     }
 
+    if (recreate_.generation) pipeline_->SetShaderHandles(recreate_.shaders);
+    else if (!LoadPipelineShaders()) return false;
+    return ConfigurePipeline();
+}
+
+bool TestVulkanSponzaRenderGraph::LoadPipelineShaders() {
     // SPIR-V loader: try project-root path first (matches UnitTests cwd),
     // then walk up from the binary's cwd (Darwin/Debug) until found.
     // R3 (D3D12): 同一探测序作用在平台映射后的路径上——Vulkan 原样 .spv
@@ -944,7 +975,12 @@ bool TestVulkanSponzaRenderGraph::InitializePipeline() {
             probeSpherePs.data(), probeSpherePs.size(), ShaderStage::Pixel,
             TvsrgShaderEntry("main", shaderPlatform));
 
+    if (recreate_.enabled) recreate_.shaders = handles;
     pipeline_->SetShaderHandles(handles);
+    return true;
+}
+
+bool TestVulkanSponzaRenderGraph::ConfigurePipeline() {
 
     // High preset: SSAO + SC + DDGI + SPGI (screen probes) + Fusion. Fusion
     // outputs HDR; ToneMappingPass performs the single HDR -> LDR conversion
@@ -1094,7 +1130,98 @@ bool TestVulkanSponzaRenderGraph::InitializePipeline() {
     mirrorPlane.reflectivity = 0.85f;
     pipeline_->SetMirrorPlane(mirrorPlane);
 
+    if (recreate_.enabled) {
+        auto& draw = nanite::GPUDrivenDrawPipeline::Get();
+        if (!draw.IsInitialized()) return false;
+        // Shutdown owns these defaults. The scene registry and host own the
+        // arrays and sampler subsequently installed by LoadSponzaScene.
+        recreate_.albedo = draw.GetAlbedoTextureArray();
+        recreate_.normal = draw.GetNormalTextureArray();
+        recreate_.orm = draw.GetORMTextureArray();
+        recreate_.sampler = draw.GetTextureSampler();
+        if (recreate_.albedo == handles::INVALID_RESOURCE || recreate_.normal == handles::INVALID_RESOURCE ||
+            recreate_.orm == handles::INVALID_RESOURCE || recreate_.sampler == handles::INVALID_SAMPLER) return false;
+    }
     subsystemsInitialized_ = true;
+    return true;
+}
+
+bool TestVulkanSponzaRenderGraph::FinishRecreateStage() {
+    // Called only after EndFrame and readback. The window, RenderSystem, device,
+    // queue, scene, material registry, offline SDF, IBL and camera stay alive.
+    auto& state = recreate_;
+    auto& draw = nanite::GPUDrivenDrawPipeline::Get();
+    auto& capture = primal::test::LifetimeCapture();
+    auto& vk = static_cast<VulkanDevice&>(*device_);
+    const auto* sc = pipeline_->GetSurfaceCachePass();
+    const auto& timeline = pipeline_->ResourceSubmissions();
+    const bool world = state.generation != 1;
+    u32 width{}, height{};
+    if (state.generation >= 3 || frameCount_ != (state.generation + 1) * RecreateState::frames ||
+        !pipeline_->DrainResourceSubmissions() || !device_->WaitIdleConfirmed() || device_->IsDeviceRemoved() ||
+        renderSystem_.GetCurrentFrameIndex() != 0 || pipeline_->GetFrameCount() != RecreateState::frames ||
+        timeline.Submitted() != RecreateState::frames || timeline.Completed() != timeline.Submitted() ||
+        !sc || !sc->IsInitialized() || sc->HasWorldLightPipeline() != world || pipeline_->WorldGIReady() != world ||
+        !draw.IsInitialized() || !draw.GetTotalMeshletCount() || !materialRegistry_ ||
+        !offlineSDFMerger_ || !offlineSDFMerger_->IsValid() ||
+        !device_->GetTextureSize(draw.GetGBufferAlbedo(), width, height) ||
+        width != state.Width() || height != state.Height() ||
+        state.outputWidth != width || state.outputHeight != height ||
+        draw.GetMaterialDataBuffer() != materialRegistry_->GetMaterialDataBuffer() ||
+        draw.GetAlbedoTextureArray() != materialRegistry_->GetAlbedoTextureArray() ||
+        draw.GetNormalTextureArray() != materialRegistry_->GetNormalTextureArray() ||
+        draw.GetORMTextureArray() != materialRegistry_->GetORMTextureArray() ||
+        draw.GetTextureSampler() != texSampler_) return false;
+
+    const auto counts = sc->GetIndirectDispatchCounts();
+    const bool table = draw.HasWorldSurfaceMaterials(), masked = draw.HasWorldMaskedMaterials();
+    const auto bytes = draw.GetWorldSurfaceBytes();
+    PRIMAL_LOG_STREAM(Info, "Render") << "[P1Recreate] {\"generation\":" << state.generation
+        << ",\"device\":" << reinterpret_cast<std::uintptr_t>(vk.GetNativeDevice())
+        << ",\"queue\":" << reinterpret_cast<std::uintptr_t>(vk.GetGraphicsQueue())
+        << ",\"world\":" << int(sc->HasWorldLightPipeline())
+        << ",\"frames\":" << pipeline_->GetFrameCount() << ",\"completed\":" << timeline.Completed()
+        << ",\"gb_width\":" << width << ",\"gb_height\":" << height
+        << ",\"output_width\":" << state.outputWidth << ",\"output_height\":" << state.outputHeight
+        << ",\"meshes\":" << sceneMeshes_.size() << ",\"proxies\":" << scene_.GetProxies().size()
+        << ",\"meshlets\":" << draw.GetTotalMeshletCount() << ",\"materials\":" << materialRegistry_->GetMaterialCount()
+        << ",\"trace\":" << counts.trace << ",\"resolve\":" << counts.resolve
+        << ",\"reconstruct\":" << counts.reconstruct << "}" << std::endl;
+    if (!world && (!counts.trace || !counts.resolve || !counts.reconstruct)) return false;
+
+    // Restore the draw singleton's ownership before its Shutdown. Its lazy
+    // geometry cache must forget the previous generation's identical signature.
+    draw.SetTextureArrays(state.albedo, state.normal, state.orm, state.sampler);
+    draw.ShutdownCardCaptureResources();
+    draw.DestroyGlobalGeometryBuffers();
+    capture.Finish(*pipeline_); // checked TryShutdown and final ledger snapshot
+    pipeline_.reset();
+    device_->GetGarbageCollector().Flush();
+    if (draw.IsInitialized() || device_->IsDeviceRemoved()) return false;
+    if (state.generation == 2) return true;
+
+    capture = primal::test::ResourceLifetimeCapture{};
+    ++state.generation;
+    state.outputWidth = state.outputHeight = 0;
+    if (!InitializePipeline()) return false;
+    for (const auto& mesh : sceneMeshes_) {
+        if (mesh.materialInstance && mesh.gpuMaterialId != primal::id::invalid_id)
+            draw.SetSurfaceBakeMaterialSource(mesh.gpuMaterialId, mesh.materialInstance.get());
+    }
+    const auto buffer = materialRegistry_->GetMaterialDataBuffer();
+    if (table) draw.RegisterWorldSurfaceTable(buffer, masked, bytes);
+    draw.SetMaterialDataBuffer(buffer);
+    draw.SetTextureArrays(materialRegistry_->GetAlbedoTextureArray(), materialRegistry_->GetNormalTextureArray(),
+                          materialRegistry_->GetORMTextureArray(), texSampler_);
+    pipeline_->SetVSMShadows(false);
+    pipeline_->SetOfflineSDFSource(offlineSDFMerger_->GetTexture(), offlineSDFMerger_->GetOrigin(),
+                                   offlineSDFMerger_->GetExtent(), offlineSDFMerger_->GetResolution(),
+                                   offlineSDFMerger_->IsSignedEncoding());
+    pipeline_->SetDiffuseSkyCube(envCube_);
+    pipeline_->SetDisplayedSky(envCube_, true);
+    pipeline_->SetIBLResources(iblIrradiance_, iblPrefilter_, iblBrdfLUT_);
+    view_.SetViewport({{0, 0}, {float(state.Width()), float(state.Height())}, 0, 1});
+    PostProcess::ResetTAAHistory();
     return true;
 }
 
@@ -1602,7 +1729,11 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             } else {
                 diffuseTex = CreateTextureFromData(device_, decAlbedo[i].width, decAlbedo[i].height,
                     decAlbedo[i].data, DataFormat::RGBA8_sRGB);
-                if (diffuseTex != handles::INVALID_RESOURCE) cache.emplace(path, diffuseTex);
+                if (diffuseTex != handles::INVALID_RESOURCE) {
+                    cache.emplace(path, diffuseTex);
+                    if (auto* replay = p0_burst::Active())
+                        replay->CapturePixels(i, decAlbedo[i].data, decAlbedo[i].width, decAlbedo[i].height);
+                }
             }
         }
         if (diffuseTex == handles::INVALID_RESOURCE) { diffuseTex = fallbackDiffuse_; texFailed++; }
@@ -3498,6 +3629,8 @@ void TestVulkanSponzaRenderGraph::Run() {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
 
+    if (auto* replay = p0_burst::Active())
+        replay->Run(p0_burst_checked_device(device_), sceneMeshes_, frameCount_, renderSystem_.GetCurrentFrameIndex());
     auto cmd = renderSystem_.GetCurrentCommandBuffer();
     auto cmdHandle = renderSystem_.GetCurrentCommandBufferHandle();
     u32 frameIdx = renderSystem_.GetCurrentFrameIndex();
@@ -3557,7 +3690,11 @@ void TestVulkanSponzaRenderGraph::Run() {
     if (referenceCapture || diagnosticCapture || cutSampleFrame) {
         targetDesc.usage = TextureUsage::RenderTarget | TextureUsage::ShaderResource | TextureUsage::CopySource;
         targetDesc.memoryUsage = GPUMemoryUsage::Static;
+        if (recreate_.enabled) targetDesc.size = {recreate_.Width(), recreate_.Height(), 1};
         captureTarget = device_->CreateTexture(targetDesc);
+        if (recreate_.enabled && (!referenceCapture || (frameCount_ + 1) % RecreateState::frames ||
+            captureTarget == handles::INVALID_RESOURCE || !device_->GetTextureSize(
+                captureTarget, recreate_.outputWidth, recreate_.outputHeight))) std::_Exit(7);
     }
 
     // Same-process A/B/B/A experiment. This is explicitly opt-in and changes
@@ -3799,6 +3936,15 @@ void TestVulkanSponzaRenderGraph::Run() {
     if (pipeline_->GetFrameCount() != beforePipelineFrame + 1) {
         PRIMAL_LOG_STREAM(Error, "Render") << "Vulkan Sponza pipeline did not record the frame";
         std::_Exit(7);
+    }
+    // Observe legacy storage after its real graph dispatch. Selecting the
+    // SurfaceCache.Indirect* diagnostic passes globally would *force* the
+    // optional atlas group even on the two otherwise idle V5 generations.
+    if (recreate_.enabled && recreate_.generation == 1 && referenceCapture) {
+        const auto* sc = pipeline_->GetSurfaceCachePass();
+        if (!lumencompare::enabled || !sc) std::_Exit(7);
+        lumencompare::Output(device_, cmd, "P1SC", "indirect",
+            sc->GetIndirectOutTexture(static_cast<u32>(beforePipelineFrame)), false, ResourceState::UnorderedAccess);
     }
     if(primal::graphics::cpu_stall_audit::state.active && pipeline_->GetSurfaceCachePass()) {
         const auto witness=pipeline_->GetSurfaceCachePass()->GetGeometryWitnessView(frameIdx);
@@ -4090,6 +4236,10 @@ void TestVulkanSponzaRenderGraph::Run() {
     const auto submitStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
     bool submitted=false;
         { primal::graphics::cpu_stall_audit::Scope phase("frame.submit");submitted=varianceCommandEnded && device_->Submit(submitInfo); }
+    if (!submitted && (lumencompare::enabled || recreate_.enabled)) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[LUMEN_COMPARE] frame submission failed" << std::endl;
+        std::_Exit(7);
+    }
     cpuAudit.SubmitResult(submitted);
     primal::test::LifetimeCapture().AfterSubmit(*pipeline_, frameIdx, submitInfo.signalFence, submitted);
     if (auto* const passTimestampEntry=pass_timestamp::GetEntry())
@@ -4113,6 +4263,7 @@ void TestVulkanSponzaRenderGraph::Run() {
         { primal::graphics::cpu_stall_audit::Scope phase("frame.end");renderSystem_.EndFrame(); }
     }
     const double presentMs = timingEnabled ? std::chrono::duration<double,std::milli>(FrameClock::now()-presentStart).count() : 0.0;
+    if (auto* replay = p0_burst::Active()) replay->Submitted(p0_burst_checked_device(device_), cmd, frameCount_, submitted);
     // The host finished EndFrame. This is not a physical display timestamp.
     if (frameCount_ == 0 && upload_audit::active && device_->GetPlatform() == RHIPlatform::Vulkan) {
         if (!submitted) ++upload_audit::active->errors;
@@ -4181,7 +4332,7 @@ void TestVulkanSponzaRenderGraph::Run() {
     // submission followed by successful Drain on that same unchanged queue
     // proves queue completion; it does not claim a separate frame-fence wait.
     const bool bridgeReceiptSelected = lumencompare::enabled &&
-        lumencompare::Selected("GIGather.Inputs") &&
+        (recreate_.enabled || lumencompare::Selected("GIGather.Inputs")) &&
         device_->GetPlatform() == RHIPlatform::Vulkan;
     const u32 bridgeOrdinal = bridgeReceiptSelected ? lumencompare::ordinal : 0;
     const u64 bridgeNativeFrame = bridgeReceiptSelected ? pipeline_->GetFrameCount() - 1 : 0;
@@ -4194,7 +4345,7 @@ void TestVulkanSponzaRenderGraph::Run() {
     const bool bridgeDrainOk = lumencompare::Drain(device_, pipeline_->GetFrameCount() - 1, pipeline_->GetGIFrameIndex());
     if (!bridgeDrainOk) {
         PRIMAL_LOG_STREAM(Error,"Render") << "[LUMEN_COMPARE] readback failed" << std::endl;
-        Shutdown(); std::exit(2);
+        std::_Exit(7);
     }
     if (bridgeReceiptSelected) {
         const auto bridgeQueueAfter = reinterpret_cast<std::uintptr_t>(bridgeVk->GetGraphicsQueue());
@@ -7763,6 +7914,13 @@ void TestVulkanSponzaRenderGraph::Run() {
     }
     cpuAudit.ReachedFrameTail();
     frameCount_++;
+    if (recreate_.enabled && frameCount_ % RecreateState::frames == 0) {
+        SponzaWatchdogTouch();
+        if (!FinishRecreateStage()) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "P1 recreation failed at frame " << frameCount_ << std::endl;
+            std::_Exit(7);
+        }
+    }
 
     // r7 watchdog：本帧已完整走完 EndFrame(present)/截帧读回，即"帧进度"
     // 喂狗点（BeginFrame 失败早退的帧不算完成，不喂）。
@@ -7782,11 +7940,29 @@ void TestVulkanSponzaRenderGraph::Run() {
     // destructor teardown racing the still-alive swapchain.
     if (const char* mf = std::getenv("SPONZA_MAX_FRAMES")) {
         if (frameCount_ >= (u32)std::atoi(mf)) {
+            if (const char* path = std::getenv("PRIMAL_P0_RG_TRACE"); path && *path) {
+                // A graph submit receipt alone cannot account for the last in-flight slots.
+                if (!device_ || !device_->WaitIdleConfirmed() || device_->IsDeviceRemoved()) {
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[P0Graph] drain failed" << std::endl;
+                    std::_Exit(7);
+                }
+                PRIMAL_LOG_STREAM(Info, "Render") << "[P0GraphDrain] submitted_frames=" << frameCount_
+                    << " idle=1 platform=" << static_cast<u32>(device_->GetPlatform()) << std::endl;
+            }
             std::cout << "[SponzaRun] SPONZA_MAX_FRAMES=" << mf
                       << " reached — clean exit at frame " << frameCount_ << std::endl;
             cpuAudit.Finish();
             SponzaWatchdogStop();  // r7: 干净退出前停 watchdog（exit code 0 语义不变）
-            primal::test::LifetimeCapture().Finish(*pipeline_);
+            // AfterSubmit drained the final switch cycle and the timestamp entry
+            // has now committed this command. Never wait or invent a slot serial.
+            if (!recreate_.enabled && EnvEnabled("PRIMAL_P1_SWITCH_TIMESTAMPS") &&
+                std::getenv("PRIMAL_P1_CYCLES") && pipeline_) {
+                const auto& timeline = pipeline_->ResourceSubmissions();
+                if (timeline.Submitted() == frameCount_ && timeline.Completed() == frameCount_)
+                    if (auto read = pass_timestamp::RegisteredDrainReader())
+                        read(device_, timeline.Submitted(), timeline.Completed());
+            }
+            if (!recreate_.enabled) primal::test::LifetimeCapture().Finish(*pipeline_);
 #if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
             if (device_ && device_->GetPlatform() == RHIPlatform::D3D12)
                 primal::graphics::rhi::d3d12::twin_audit::Publish();

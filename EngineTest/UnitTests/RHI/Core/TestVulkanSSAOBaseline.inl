@@ -2,10 +2,6 @@
 // No production hooks. Each submission retires before reading or reusing it.
 #include "SSAOBaselineSignal.h"
 #include "Engine/Common/CoreLogStream.h"
-#include "Graphics/RHI/Platforms/Vulkan/PassTimestampTicket.h"
-#include "Graphics/RHI/Platforms/Vulkan/VulkanDescriptorSet.h"
-#include "Graphics/RHI/Platforms/Vulkan/VulkanQuery.h"
-#include "Graphics/RHI/Platforms/Vulkan/VulkanTexture.h"
 #include "third_party/VulkanMemoryAllocator/include/vk_mem_alloc.h"
 #include <chrono>
 #include <sstream>

@@ -20,6 +20,19 @@ Count Now() {
     return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+[[noreturn]] void StopProbe(const char* reason, int result) {
+    PRIMAL_LOG_STREAM(Error, "RHI") << "[P0Upload] " << (active ? active->label : "inactive")
+        << " aborted: " << reason << " result=" << result << std::endl;
+    std::_Exit(7); // Only test hosts open a Session. No destructor-based GPU cleanup.
+}
+
+void RequireCoherentStaging(VmaAllocator allocator, VmaAllocation allocation) {
+    VkMemoryPropertyFlags flags{};
+    vmaGetAllocationMemoryProperties(allocator, allocation, &flags);
+    if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+        StopProbe("unflushed texture staging is not host coherent", VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
 void Record(Metric& metric, Count start, int result) {
     const Count elapsed = Now() - start;
     ++metric.calls;
@@ -28,6 +41,7 @@ void Record(Metric& metric, Count start, int result) {
     if (result != VK_SUCCESS) {
         if (!metric.errors) metric.firstError = result;
         ++metric.errors;
+        if (active) StopProbe("audited Vulkan operation", result);
     }
 }
 
@@ -43,6 +57,7 @@ void Begin(const char* label) {
     if (!active) return;
     active->path = std::getenv("PRIMAL_VK_UPLOAD_AUDIT");
     active->label = label;
+    if (hangdiag::Enabled()) StopProbe("incompatible fence diagnostic", VK_ERROR_FEATURE_NOT_PRESENT);
     active->begin = Now();
 }
 

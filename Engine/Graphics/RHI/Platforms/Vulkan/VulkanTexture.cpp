@@ -657,7 +657,11 @@ bool VulkanTexture::updateDataImpl(const void* data, u64 size, u64 offset) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanTexture] updateData: staging vmaCreateBuffer failed" << std::endl;
         return false;
     }
-    if (audit) audit->staging[stagingInfo.memoryType].Add(stagingInfo.size, stagingInfo.pMappedData);
+    if (audit) {
+        if (!stagingInfo.pMappedData) upload_audit::StopProbe("missing mapped staging", VK_ERROR_MEMORY_MAP_FAILED);
+        upload_audit::RequireCoherentStaging(allocator, stagingAlloc);
+        audit->staging[stagingInfo.memoryType].Add(stagingInfo.size, stagingInfo.pMappedData);
+    }
     const auto copyStart = upload_audit::Start(audit);
     std::memcpy(stagingInfo.pMappedData, data, size);
     if (audit) upload_audit::Record(audit->copy, copyStart);
@@ -687,6 +691,7 @@ bool VulkanTexture::updateDataImpl(const void* data, u64 size, u64 offset) {
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     const auto beginResult = vkBeginCommandBuffer(cmd, &bi);
+    if (audit && beginResult != VK_SUCCESS) upload_audit::StopProbe("begin upload", beginResult);
 
     auto imageBarrier = [&](VkImageLayout oldL, VkImageLayout newL,
                             VkAccessFlags srcAccess, VkPipelineStageFlags srcStage,
@@ -756,7 +761,7 @@ bool VulkanTexture::updateDataImpl(const void* data, u64 size, u64 offset) {
             break;
     }
     const auto endResult = vkEndCommandBuffer(cmd);
-    if (audit && (beginResult != VK_SUCCESS || endResult != VK_SUCCESS)) ++upload_audit::active->errors;
+    if (audit && endResult != VK_SUCCESS) upload_audit::StopProbe("end upload", endResult);
 
     // 3. submit + wait(同步语义:调用方期望返回后即可采样)。
     VkSubmitInfo si{};

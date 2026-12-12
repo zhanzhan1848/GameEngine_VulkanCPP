@@ -369,7 +369,10 @@ bool VulkanBuffer::updateDataImpl(const void* data, u64 size, u64 offset) {
                   << " size=" << size << std::endl;
         return false;
     }
-    if (audit) audit->staging[stagingInfo.memoryType].Add(stagingInfo.size, stagingInfo.pMappedData);
+    if (audit) {
+        if (!stagingInfo.pMappedData) upload_audit::StopProbe("missing mapped staging", VK_ERROR_MEMORY_MAP_FAILED);
+        audit->staging[stagingInfo.memoryType].Add(stagingInfo.size, stagingInfo.pMappedData);
+    }
     const auto copyStart = upload_audit::Start(audit);
     std::memcpy(stagingInfo.pMappedData, data, size);
     if (audit) upload_audit::Record(audit->copy, copyStart);
@@ -411,6 +414,7 @@ bool VulkanBuffer::updateDataImpl(const void* data, u64 size, u64 offset) {
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     const auto beginResult = vkBeginCommandBuffer(cmd, &beginInfo);
+    if (audit && beginResult != VK_SUCCESS) upload_audit::StopProbe("begin upload", beginResult);
 
     VkBufferCopy region{};
     region.srcOffset = 0;
@@ -435,7 +439,7 @@ bool VulkanBuffer::updateDataImpl(const void* data, u64 size, u64 offset) {
         0, 0, nullptr, 1, &barrier, 0, nullptr);
 
     const auto endResult = vkEndCommandBuffer(cmd);
-    if (audit && (beginResult != VK_SUCCESS || endResult != VK_SUCCESS)) ++upload_audit::active->errors;
+    if (audit && endResult != VK_SUCCESS) upload_audit::StopProbe("end upload", endResult);
 
     // 3. Submit + wait (synchronous — caller expects data ready on return).
     VkSubmitInfo si{};

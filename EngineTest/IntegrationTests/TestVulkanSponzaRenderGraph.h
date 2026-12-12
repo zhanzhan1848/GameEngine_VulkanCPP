@@ -64,6 +64,19 @@ private:
     bool InitializeDevice();
     bool InitializeWindowAndRenderSystem();
     bool InitializePipeline();
+    bool LoadPipelineShaders();
+    bool ConfigurePipeline();
+    bool FinishRecreateStage();
+    struct RecreateState {
+        static constexpr u32 frames = 123; // past GI warmup, whole three-slot periods
+        bool enabled{};
+        u32 generation{}, outputWidth{}, outputHeight{};
+        u32 Width() const { return generation == 1 ? 1280 : 1920; }
+        u32 Height() const { return generation == 1 ? 720 : 1080; }
+        primal::graphics::StandardRenderPipeline::ShaderHandles shaders{};
+        primal::graphics::rhi::ResourceHandle albedo{}, normal{}, orm{};
+        primal::graphics::rhi::SamplerHandle sampler{};
+    } recreate_;
     bool LoadSponzaScene();
     // T2.1 (F7): Vulkan GI numerical band gate — frame-90 readback of probe
     // L0 + gather output, PASS/FAIL bands aligned with TestMetalGIFusion,

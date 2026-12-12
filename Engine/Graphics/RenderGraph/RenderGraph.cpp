@@ -1,4 +1,5 @@
 #include "RenderGraph.h"
+#include "P0GraphAudit.h"
 #include "Graphics/Utilities/CPUStallAudit.h"
 // F0-11 (D3D12 M0): pass timestamp 审计经平台中立入口分派（Vulkan 特化在
 // Platforms/Vulkan/VulkanPassTimestampEntry.cpp 静态注册；未注册后端 no-op，
@@ -16,6 +17,7 @@
 #include <stack>
 #include <unordered_set>
 #include "Engine/Common/CoreLogStream.h"
+#include "P0GraphAudit.inl"
 
 namespace primal::graphics::rendergraph {
 
@@ -93,6 +95,8 @@ void RenderGraph::CleanupPool() {
     size_t writeIdx = 0;
     for (size_t readIdx = 0; readIdx < resourcePool_.size(); ++readIdx) {
         if (currentFrame_ > resourcePool_[readIdx].lastUsedFrame + kKeepFrames) {
+            if (auto* record = p0rg::Match(this))
+                record->evictions.push_back({resourcePool_[readIdx].handle, resourcePool_[readIdx].isTexture});
             if (resourcePool_[readIdx].isTexture) {
                 device_.DestroyTexture(resourcePool_[readIdx].handle);
             } else {
@@ -253,6 +257,7 @@ void RenderGraph::MarkAsOutput(RGResourceHandle handle) {
 
 void RenderGraph::Compile() {
     cpu_stall_audit::BuildEnd();
+    p0rg::CompileTimer captureTime(this);
     cpu_stall_audit::Scope cpuCompile("graph.compile");
     // 1. 剔除未使用的 Pass
     CullPasses();
@@ -527,6 +532,8 @@ void RenderGraph::AllocateResources() {
                     buf->SetPhysicalHandle(handle);
                 }
             }
+            if (auto* record = p0rg::Match(this))
+                record->assignments.push_back({res->GetHandle().index, foundIdx != -1});
         }
 
         // B. Release resources ending at this pass (make available for reuse in SAME frame)
@@ -615,6 +622,11 @@ void RenderGraph::InsertBarriers() {
 }
 
 void RenderGraph::Execute(rhi::RHICommandBuffer* cmdBuffer) {
+    auto* record = p0rg::Match(this);
+    if (record) {
+        record->captureBase = lumencompare::items.size();
+        record->encodeStart = p0rg::Clock::now();
+    }
     cpu_stall_audit::Scope cpuExecute("graph.execute");
     // F0-11: 中立入口（未注册后端 = nullptr = no-op，同旧平台门）。
     rhi::pass_timestamp::Entry* const timestampAudit = rhi::pass_timestamp::GetEntry();
@@ -639,6 +651,7 @@ void RenderGraph::Execute(rhi::RHICommandBuffer* cmdBuffer) {
 
     for (size_t i = 0; i < activePasses_.size(); ++i) {
         auto* pass = activePasses_[i];
+        if (record) record->pass = static_cast<u32>(i + 1);
         
         // std::cout << "RenderGraph: Preparing Pass " << pass->GetName() << std::endl;
 
@@ -740,6 +753,11 @@ void RenderGraph::Execute(rhi::RHICommandBuffer* cmdBuffer) {
 
     if (enableTimestamp) {
         currentFrameData.ready = true;
+    }
+    if (record) {
+        record->encodeNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            p0rg::Clock::now() - record->encodeStart).count();
+        p0rg::Publish(*record, device_, resourcePool_, currentFrame_);
     }
 }
 

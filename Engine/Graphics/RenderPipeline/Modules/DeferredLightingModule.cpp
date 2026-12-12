@@ -1,4 +1,5 @@
 #include "DeferredLightingModule.h"
+#include "Graphics/RenderGraph/P0GraphAudit.h"
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Engine/Common/CoreLogStream.h"
 #include "Graphics/Nanite/GPUDrivenDrawPipeline.h"
@@ -1082,6 +1083,8 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
             const DescriptorSetHandle sets[] = { descriptor_sets_[cbIdx] };
             cmd->BindDescriptorSets(PipelineBindPoint::Graphics, layout_, 0, 1, sets, 0, nullptr);
             cmd->Draw(3, 0, 1, 0);
+            if (auto* r = p0rg::Match(context.graph))
+                r->bindings.push_back({"deferred", r->pass, cbIdx, params[7].binding, sets[0], params[7].resource});
             // R53 撤销注记：pass 内 RT→CS barrier+CopyTextureToBuffer 曾使
             // GPU hang（fence 永不 signal，WATCHDOG exit 7——R53 run 实测，
             // OM 绑定中的 RT0 transition+copy 组合）。同 cmd GPU 侧可见性

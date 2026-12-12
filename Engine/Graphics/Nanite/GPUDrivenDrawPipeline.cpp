@@ -192,15 +192,10 @@ namespace {
             return bytecode;
         }
 
-        // Metal path (unchanged)
-        std::string shaderPath = std::string("/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/shaders/") + shaderName + ".metal";
-
+        // Metal path
+        const auto shaderPath = utils::ShaderRegistry::ResolveShaderPath(
+            std::string("EngineTest/shaders/") + shaderName + ".metal");
         std::ifstream file(shaderPath, std::ios::binary | std::ios::ate);
-        if (!file.is_open()) {
-            shaderPath = std::string("EngineTest/shaders/") + shaderName + ".metal";
-            file.open(shaderPath, std::ios::binary | std::ios::ate);
-        }
-
         if (!file.is_open()) {
             PRIMAL_LOG_STREAM(Error, "Render") << "Failed to load shader: " << shaderName << " (entry point: " << entryPoint << ")" << std::endl;
             return {};
@@ -260,6 +255,7 @@ bool GPUDrivenDrawPipeline::Initialize(rhi::RHIDeviceBase* device,
 
     if (!CreatePipelines()) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create pipelines" << std::endl;
+        DestroyPipelineResources();
         return false;
     }
 
@@ -268,6 +264,7 @@ bool GPUDrivenDrawPipeline::Initialize(rhi::RHIDeviceBase* device,
 
     if (!CreateDescriptorSets()) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create descriptor sets" << std::endl;
+        DestroyPipelineResources();
         return false;
     }
 
@@ -317,6 +314,48 @@ u64 GPUDrivenDrawPipeline::GetSurfaceBakeMaterialDigest(u32 id) const {
     return it == surface_bake_materials_.end() || it->second.lifetime.expired() ? 0 : it->second.instance->GetSurfaceBakeDigest();
 }
 
+// Called before the first submission on setup failure, or after the owner has
+// drained the last submission at shutdown. Layouts and sets use normal RHI GC.
+void GPUDrivenDrawPipeline::DestroyPipelineResources() {
+    using namespace rhi;
+    for (auto& frame : frame_resources_) {
+        for (auto set : {frame.global_draw_descriptor_set, frame.visibility_descriptor_set, frame.resolve_set})
+            if (set != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(set);
+        for (auto buffer : {frame.camera_constants_buffer, frame.visibility_cb, frame.resolve_constants})
+            if (buffer != handles::INVALID_RESOURCE) device_->DestroyBuffer(buffer);
+    }
+    frame_resources_.clear();
+
+    // The solid, wireframe and WorldSurface PSOs share a single draw layout.
+    // DestroyPipeline also unregisters shader dependencies on Vulkan and Metal.
+    for (auto* pipeline : {&surface_pipeline_, &draw_pipeline_wireframe_, &draw_pipeline_,
+                           &visibility_pipeline_, &binning_pipeline_, &resolve_pipeline_}) {
+        if (*pipeline != handles::INVALID_PIPELINE) device_->DestroyPipeline(*pipeline);
+        *pipeline = handles::INVALID_PIPELINE;
+    }
+    for (auto* layout : {&draw_pipeline_layout_, &visibility_pipeline_layout_,
+                         &binning_pipeline_layout_, &resolve_pipeline_layout_}) {
+        if (*layout != handles::INVALID_PIPELINE_LAYOUT) device_->DestroyPipelineLayout(*layout);
+        *layout = handles::INVALID_PIPELINE_LAYOUT;
+    }
+    for (auto* layout : {&draw_descriptor_layout_, &visibility_descriptor_set_layout_,
+                         &binning_descriptor_layout_, &resolve_descriptor_layout_, &global_descriptor_layout_}) {
+        if (*layout != handles::INVALID_DESCRIPTOR_SET_LAYOUT) device_->DestroyDescriptorSetLayout(*layout);
+        *layout = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
+    }
+    for (auto* shader : {&surface_base_pipeline_.vertexShader, &surface_base_pipeline_.pixelShader,
+                         &surface_fs_, &visibility_vs_, &visibility_fs_, &binning_shader_, &resolve_shader_}) {
+        if (*shader != handles::INVALID_SHADER) device_->DestroyShader(*shader);
+        *shader = handles::INVALID_SHADER;
+    }
+    surface_base_pipeline_ = {};
+    if (resolve_output_texture_ != handles::INVALID_RESOURCE) device_->DestroyTexture(resolve_output_texture_);
+    if (resolve_sampler_ != handles::INVALID_SAMPLER) device_->DestroySampler(resolve_sampler_);
+    resolve_output_texture_ = handles::INVALID_RESOURCE;
+    resolve_sampler_ = handles::INVALID_SAMPLER;
+    resolve_slot_ = 0;
+}
+
 void GPUDrivenDrawPipeline::Shutdown() {
     content_material_textures_.clear();
     editor_surfaces_.assign(1, nullptr);
@@ -331,28 +370,7 @@ void GPUDrivenDrawPipeline::Shutdown() {
 
     // Cleanup resources
     if (device_) {
-        // Destroy Triple Buffered Resources
-        for (auto& res : frame_resources_) {
-            if (res.camera_constants_buffer != rhi::handles::INVALID_RESOURCE) {
-                device_->DestroyBuffer(res.camera_constants_buffer);
-                res.camera_constants_buffer = rhi::handles::INVALID_RESOURCE;
-            }
-            if (res.global_draw_descriptor_set != rhi::handles::INVALID_DESCRIPTOR_SET) {
-                device_->DestroyDescriptorSet(res.global_draw_descriptor_set);
-                res.global_draw_descriptor_set = rhi::handles::INVALID_DESCRIPTOR_SET;
-            }
-        }
-        for (auto& fr : frame_resources_) {
-            if (fr.resolve_set != rhi::handles::INVALID_DESCRIPTOR_SET)
-                device_->DestroyDescriptorSet(fr.resolve_set);
-            if (fr.resolve_constants != rhi::handles::INVALID_RESOURCE)
-                device_->DestroyBuffer(fr.resolve_constants);
-            if (fr.visibility_descriptor_set != rhi::handles::INVALID_DESCRIPTOR_SET)
-                device_->DestroyDescriptorSet(fr.visibility_descriptor_set);
-            if (fr.visibility_cb != rhi::handles::INVALID_RESOURCE)
-                device_->DestroyBuffer(fr.visibility_cb);
-        }
-        frame_resources_.clear();
+        DestroyPipelineResources();
 
         // Destroy single buffers
         if (bin_data_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(bin_data_buffer_);
@@ -383,9 +401,8 @@ void GPUDrivenDrawPipeline::Shutdown() {
         // Destroy render passes and textures
         if (visibility_render_pass_ != rhi::handles::INVALID_RENDER_PASS) device_->DestroyRenderPass(visibility_render_pass_);
         if (surface_pass_ != rhi::handles::INVALID_RENDER_PASS) device_->DestroyRenderPass(surface_pass_);
-        if (surface_pipeline_ != rhi::handles::INVALID_PIPELINE) device_->DestroyPipeline(surface_pipeline_);
         if (surface_emission_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(surface_emission_);
-        surface_pass_=rhi::handles::INVALID_RENDER_PASS; surface_pipeline_=rhi::handles::INVALID_PIPELINE;
+        surface_pass_=rhi::handles::INVALID_RENDER_PASS;
         surface_emission_=world_surface_table_=rhi::handles::INVALID_RESOURCE;
         if (final_render_pass_ != rhi::handles::INVALID_RENDER_PASS) device_->DestroyRenderPass(final_render_pass_);
         if (final_color_texture_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(final_color_texture_);
@@ -415,26 +432,19 @@ void GPUDrivenDrawPipeline::Shutdown() {
         if (orm_texture_array_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(orm_texture_array_);
         if (texture_sampler_ != rhi::handles::INVALID_SAMPLER) device_->DestroySampler(texture_sampler_);
 
-        // T4.6.5 part 20: resolve pipeline resources
-        if (resolve_pipeline_ != rhi::handles::INVALID_PIPELINE) device_->DestroyPipeline(resolve_pipeline_);
-        if (resolve_pipeline_layout_ != rhi::handles::INVALID_PIPELINE_LAYOUT) device_->DestroyPipelineLayout(resolve_pipeline_layout_);
-        if (resolve_descriptor_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) device_->DestroyDescriptorSetLayout(resolve_descriptor_layout_);
-        if (resolve_output_texture_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(resolve_output_texture_);
-        if (resolve_sampler_ != rhi::handles::INVALID_SAMPLER) device_->DestroySampler(resolve_sampler_);
-        resolve_pipeline_ = rhi::handles::INVALID_PIPELINE;
-        resolve_pipeline_layout_ = rhi::handles::INVALID_PIPELINE_LAYOUT;
-        resolve_descriptor_layout_ = rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT;
-        resolve_output_texture_ = rhi::handles::INVALID_RESOURCE;
-        resolve_sampler_ = rhi::handles::INVALID_SAMPLER;
-
-        if (visibility_descriptor_set_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
-            device_->DestroyDescriptorSetLayout(visibility_descriptor_set_layout_);
-        }
-
         // Cleanup shadow resources
         ShutdownShadowResources();
     }
 
+    // This singleton survives pipeline recreation. A fresh raster generation
+    // must not consume the last view's velocity, jitter policy or raster ID.
+    has_prev_frame_ = false;
+    prev_view_matrix_ = {};
+    prev_proj_matrix_ = {};
+    jitter_enabled_ = false;
+    prev_jitter_ = {0.0f, 0.0f};
+    last_raster_jitter_ndc_ = {0.0f, 0.0f};
+    last_raster_jitter_frame_ = ~u32(0);
     initialized_ = false;
 }
 
@@ -1091,14 +1101,15 @@ bool GPUDrivenDrawPipeline::EnsureWorldSurfaceRaster() {
     pso.renderTargetCount=5;
     pso.renderTargetFormats[4]=DataFormat::RGBA16_Float;
     auto pipeline=device_->CreateGraphicsPipeline(pso);
-    device_->DestroyShader(shader);
-    if (pipeline==handles::INVALID_PIPELINE) return false;
+    if (pipeline==handles::INVALID_PIPELINE) {device_->DestroyShader(shader);return false;}
     TextureDesc desc{};
     desc.name="WorldSurfaceEmission"; desc.size={visibility_config_.width,visibility_config_.height,1};
     desc.format=DataFormat::RGBA16_Float;
     desc.usage=TextureUsage::RenderTarget|TextureUsage::ShaderResource|TextureUsage::CopySource;
     auto texture=device_->CreateTexture(desc);
-    if (texture==handles::INVALID_RESOURCE) {device_->DestroyPipeline(pipeline);return false;}
+    if (texture==handles::INVALID_RESOURCE) {
+        device_->DestroyPipeline(pipeline);device_->DestroyShader(shader);return false;
+    }
     auto pass=surface_base_pass_;
     auto attachment=pass.colorAttachments[0];
     attachment.texture=texture; attachment.format=desc.format;
@@ -1106,8 +1117,9 @@ bool GPUDrivenDrawPipeline::EnsureWorldSurfaceRaster() {
     pass.colorAttachments.push_back(attachment);
     auto handle=device_->CreateRenderPass(pass);
     if (handle==handles::INVALID_RENDER_PASS) {
-        device_->DestroyPipeline(pipeline);device_->DestroyTexture(texture);return false;
+        device_->DestroyPipeline(pipeline);device_->DestroyShader(shader);device_->DestroyTexture(texture);return false;
     }
+    surface_fs_=shader;
     surface_pipeline_=pipeline;
     surface_emission_=texture;
     surface_pass_=handle;
@@ -1382,20 +1394,19 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
     // Load Cluster Binning shader
     auto binningShaderCode = LoadShaderBytecode("ClusterBinning", "cluster_binning_kernel", device_);
     if (!binningShaderCode.empty()) {
-        rhi::ShaderHandle binningShader = device_->CreateShader(
+        binning_shader_ = device_->CreateShader(
             binningShaderCode.data(),
             binningShaderCode.size(),
             rhi::ShaderStage::Compute,
             "cluster_binning_kernel"
         );
 
-        if (binningShader != rhi::handles::INVALID_SHADER) {
+        if (binning_shader_ != rhi::handles::INVALID_SHADER) {
             // T4.6.5 part 17.2: Vulkan validation rejects pipelines whose SPIR-V
             // uses descriptors not declared in the layout. Metal is permissive —
             // empty PipelineLayoutDesc still allows buffer(N) binding at runtime.
             // Build a 4-binding DSL (clusters/config/bins/bin_counter) on Vulkan
             // to match ClusterBinning.comp.
-            rhi::PipelineLayoutHandle binningLayout = rhi::handles::INVALID_PIPELINE_LAYOUT;
             // D3D12 与 Vulkan 同形：root signature 同样要求显式声明 flat 绑定。
             const bool isVulkan = (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
                                    device_->GetPlatform() == rhi::RHIPlatform::D3D12);
@@ -1433,28 +1444,27 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
                 rhi::DescriptorSetLayoutDesc dslDesc{};
                 dslDesc.bindingCount = 4;
                 dslDesc.bindings = binningBindings;
-                rhi::DescriptorSetLayoutHandle dsl = device_->CreateDescriptorSetLayout(dslDesc);
-
-                rhi::PipelineLayoutDesc plDesc{};
-                plDesc.setLayoutCount = 1;
-                plDesc.setLayouts = &dsl;
-                binningLayout = device_->CreatePipelineLayout(plDesc);
-                // DSL lifecycle: short-lived; safe to release after layout built.
-                device_->DestroyDescriptorSetLayout(dsl);
+                binning_descriptor_layout_ = device_->CreateDescriptorSetLayout(dslDesc);
+                if (binning_descriptor_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
+                    rhi::PipelineLayoutDesc plDesc{};
+                    plDesc.setLayoutCount = 1;
+                    plDesc.setLayouts = &binning_descriptor_layout_;
+                    binning_pipeline_layout_ = device_->CreatePipelineLayout(plDesc);
+                }
             }
 
             rhi::ComputePipelineDesc binningPipelineDesc{};
-            binningPipelineDesc.computeShader = binningShader;
+            binningPipelineDesc.computeShader = binning_shader_;
             binningPipelineDesc.threadGroupSize = {64, 1, 1};
-            if (isVulkan) binningPipelineDesc.layout = binningLayout;
+            if (isVulkan) binningPipelineDesc.layout = binning_pipeline_layout_;
 
-            binning_pipeline_ = device_->CreateComputePipeline(binningPipelineDesc);
+            if (!isVulkan || binning_pipeline_layout_ != rhi::handles::INVALID_PIPELINE_LAYOUT)
+                binning_pipeline_ = device_->CreateComputePipeline(binningPipelineDesc);
             if (binning_pipeline_ != rhi::handles::INVALID_PIPELINE) {
                 // std::cout << "[GPUDrivenDrawPipeline] Cluster Binning pipeline created successfully" << std::endl;
             } else {
                 PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create Cluster Binning pipeline" << std::endl;
             }
-            if (isVulkan) device_->DestroyPipelineLayout(binningLayout);
         }
     } else {
         // std::cout << "[GPUDrivenDrawPipeline] Cluster Binning shader not found, using CPU fallback" << std::endl;
@@ -1465,21 +1475,21 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
     auto visibilityFragmentShaderCode = LoadShaderBytecode("VisibilityBuffer", "visibility_fragment_shader", device_);
 
     if (!visibilityVertexShaderCode.empty() && !visibilityFragmentShaderCode.empty()) {
-        rhi::ShaderHandle visibilityVS = device_->CreateShader(
+        visibility_vs_ = device_->CreateShader(
             visibilityVertexShaderCode.data(),
             visibilityVertexShaderCode.size(),
             rhi::ShaderStage::Vertex,
             "visibility_vertex_shader"
         );
 
-        rhi::ShaderHandle visibilityFS = device_->CreateShader(
+        visibility_fs_ = device_->CreateShader(
             visibilityFragmentShaderCode.data(),
             visibilityFragmentShaderCode.size(),
             rhi::ShaderStage::Pixel,
             "visibility_fragment_shader"
         );
 
-        if (visibilityVS != rhi::handles::INVALID_SHADER && visibilityFS != rhi::handles::INVALID_SHADER) {
+        if (visibility_vs_ != rhi::handles::INVALID_SHADER && visibility_fs_ != rhi::handles::INVALID_SHADER) {
             // T4.6.5 part 22.1: Vulkan validation rejects pipelines whose SPIR-V
             // uses descriptors not declared in the layout. Metal is permissive.
             // Build an 8-binding DSL matching the rewritten VisibilityBuffer.vert
@@ -1545,8 +1555,8 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
 
             if (visibility_pipeline_layout_ != rhi::handles::INVALID_PIPELINE_LAYOUT) {
                 rhi::GraphicsPipelineDesc visibilityPipelineDesc{};
-                visibilityPipelineDesc.vertexShader = visibilityVS;
-                visibilityPipelineDesc.pixelShader = visibilityFS;
+                visibilityPipelineDesc.vertexShader = visibility_vs_;
+                visibilityPipelineDesc.pixelShader = visibility_fs_;
                 visibilityPipelineDesc.layout = visibility_pipeline_layout_;
 
                 // Visibility buffer format: R32_UINT (packed cluster_id + primitive_id)
@@ -1657,22 +1667,22 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
         const char* vsEntry = "gpu_driven_vertex_shader";
         const char* fsEntry = "gpu_driven_fragment_shader";
 
-        rhi::ShaderHandle gpuDrawVS = device_->CreateShader(
+        auto& gpuDrawPipelineDesc = surface_base_pipeline_;
+        gpuDrawPipelineDesc.vertexShader = device_->CreateShader(
             gpuDrawVertexShaderCode.data(),
             gpuDrawVertexShaderCode.size(),
             rhi::ShaderStage::Vertex,
             vsEntry
         );
-        rhi::ShaderHandle gpuDrawFS = device_->CreateShader(
+        gpuDrawPipelineDesc.pixelShader = device_->CreateShader(
             gpuDrawFragmentShaderCode.data(),
             gpuDrawFragmentShaderCode.size(),
             rhi::ShaderStage::Pixel,
             fsEntry
         );
 
-        // std::cout << "[GPUDrivenDrawPipeline] VS handle: " << gpuDrawVS << ", FS handle: " << gpuDrawFS << std::endl;
-
-        if (gpuDrawVS != rhi::handles::INVALID_SHADER && gpuDrawFS != rhi::handles::INVALID_SHADER) {
+        if (gpuDrawPipelineDesc.vertexShader != rhi::handles::INVALID_SHADER &&
+            gpuDrawPipelineDesc.pixelShader != rhi::handles::INVALID_SHADER) {
             // Create GPU Draw descriptor layout
             rhi::DescriptorSetLayoutBinding gpuDrawBindings[14];  // Updated to 9 for element buffer
             gpuDrawBindings[0].binding = 0;
@@ -1777,9 +1787,6 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
             }
 
             // Create the main GPU Draw graphics pipeline with proper depth testing
-            rhi::GraphicsPipelineDesc gpuDrawPipelineDesc{};
-            gpuDrawPipelineDesc.vertexShader = gpuDrawVS;
-            gpuDrawPipelineDesc.pixelShader = gpuDrawFS;
             gpuDrawPipelineDesc.layout = draw_pipeline_layout_;
 
             // 🔥 NEW: GBuffer render targets (4 outputs)
@@ -1807,7 +1814,6 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
 
             gpuDrawPipelineDesc.cullMode = rhi::CullMode::None; // Keep disabled - meshlet winding may vary
 
-            surface_base_pipeline_ = gpuDrawPipelineDesc;
             draw_pipeline_ = device_->CreateGraphicsPipeline(gpuDrawPipelineDesc);
             if (draw_pipeline_ != rhi::handles::INVALID_PIPELINE) {
                 // std::cout << "[GPUDrivenDrawPipeline] GPU Driven Draw pipeline created successfully!" << std::endl;
@@ -1820,8 +1826,9 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
             // state, fill mode = lines). Failure is non-fatal — view mode 1
             // falls back to the solid pipeline.
             if (draw_pipeline_ != rhi::handles::INVALID_PIPELINE) {
-                gpuDrawPipelineDesc.fillMode = rhi::FillMode::Wireframe;
-                draw_pipeline_wireframe_ = device_->CreateGraphicsPipeline(gpuDrawPipelineDesc);
+                auto wireframe = gpuDrawPipelineDesc;
+                wireframe.fillMode = rhi::FillMode::Wireframe;
+                draw_pipeline_wireframe_ = device_->CreateGraphicsPipeline(wireframe);
                 if (draw_pipeline_wireframe_ == rhi::handles::INVALID_PIPELINE) {
                     PRIMAL_LOG_STREAM(Warn, "Render") << "[GPUDrivenDrawPipeline] Wireframe pipeline unavailable — view mode 1 falls back to shaded" << std::endl;
                 }
@@ -1895,23 +1902,22 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
         return true;
     }
     
-    rhi::ShaderHandle resolveShader = device_->CreateShader(
+    resolve_shader_ = device_->CreateShader(
         resolveShaderCode.data(),
         resolveShaderCode.size(),
         rhi::ShaderStage::Compute,
         "ComputeMain"
     );
-    if (resolveShader == rhi::handles::INVALID_SHADER) {
+    if (resolve_shader_ == rhi::handles::INVALID_SHADER) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create resolve shader" << std::endl;
         return true;
     }
     
     rhi::ComputePipelineDesc resolvePipelineDesc{};
     resolvePipelineDesc.layout = resolve_pipeline_layout_;
-    resolvePipelineDesc.computeShader = resolveShader;
+    resolvePipelineDesc.computeShader = resolve_shader_;
     resolvePipelineDesc.threadGroupSize = {8, 8, 1};
     resolve_pipeline_ = device_->CreateComputePipeline(resolvePipelineDesc);
-    device_->DestroyShader(resolveShader);
     if (resolve_pipeline_ == rhi::handles::INVALID_PIPELINE) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create resolve compute pipeline" << std::endl;
         return true;

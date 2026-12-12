@@ -1,5 +1,6 @@
 #include "Graphics/Lumen/PassResourceRelease.h"
 #include "LumenSSAOPass.h"
+#include "Graphics/RenderGraph/P0GraphAudit.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
 #include "Graphics/RenderGraph/RenderGraphPass.h"
@@ -517,6 +518,7 @@ LumenSSAOOutput LumenSSAOPass::AddPass(
                     mapped->DeltaTime = camera_data.delta_time;
                     mapped->FrameCount = (float)camera_data.frame_index;
                     device_->UnmapBuffer(global_cb_[frameIdx]);
+                    if (auto* r = p0rg::Match(context.graph)) r->mapMask |= 1u;
                 }
             }
 
@@ -548,6 +550,11 @@ LumenSSAOOutput LumenSSAOPass::AddPass(
                     traceParams->near_plane = 0.1f;
                     traceParams->far_plane = 1000.0f;
                     device_->UnmapBuffer(trace_params_cb_[frameIdx]);
+                    if (auto* r = p0rg::Match(context.graph)) {
+                        r->mapMask |= 2u;
+                        r->directions = params_.direction_count;
+                        r->samples = params_.sample_count;
+                    }
                 }
 
                 DescriptorData traceDesc[] = {
@@ -566,6 +573,10 @@ LumenSSAOOutput LumenSSAOPass::AddPass(
                 u32 gx = (half_w + TG - 1) / TG;
                 u32 gy = (half_h + TG - 1) / TG;
                 cmd->Dispatch(gx, gy, 1);
+                if (auto* r = p0rg::Match(context.graph))
+                    r->bindings.push_back({"trace", r->pass, frameIdx, traceDesc[2].binding, sets[0],
+                        traceDesc[2].resource, gx, gy, handles::INVALID_RESOURCE, traceDesc[0].resource,
+                        traceDesc[1].resource, traceDesc[3].resource, traceDesc[4].resource});
             }
 
             // Barrier: trace UAV -> SRV
@@ -576,6 +587,7 @@ LumenSSAOOutput LumenSSAOPass::AddPass(
                 barrier.afterState = ResourceState::ShaderResource;
                 barrier.subresource = 0xFFFFFFFF;
                 cmd->InsertBarrier(&barrier, 1);
+                if (auto* r = p0rg::Match(context.graph)) r->ssaoBarriers.push_back(barrier);
             }
 
             // ================================================================
@@ -602,6 +614,10 @@ LumenSSAOOutput LumenSSAOPass::AddPass(
                     filterParams->half_width = half_w;
                     filterParams->half_height = half_h;
                     device_->UnmapBuffer(filter_params_cb_[frameIdx]);
+                    if (auto* r = p0rg::Match(context.graph)) {
+                        r->mapMask |= 4u;
+                        r->kernel = params_.filter_kernel_radius;
+                    }
                 }
 
                 DescriptorData filterDesc[] = {
@@ -621,6 +637,10 @@ LumenSSAOOutput LumenSSAOPass::AddPass(
                 u32 gx = (render_width_ + TG - 1) / TG;
                 u32 gy = (render_height_ + TG - 1) / TG;
                 cmd->Dispatch(gx, gy, 1);
+                if (auto* r = p0rg::Match(context.graph))
+                    r->bindings.push_back({"filter", r->pass, frameIdx, filterDesc[3].binding, filterSets[0],
+                        filterDesc[3].resource, gx, gy, filterDesc[0].resource, filterDesc[1].resource,
+                        filterDesc[2].resource, filterDesc[4].resource, filterDesc[5].resource});
             }
 
             // D5 barrier: filter UAV -> SRV so downstream FusionComposite and
@@ -633,6 +653,7 @@ LumenSSAOOutput LumenSSAOPass::AddPass(
                 barrier.afterState = ResourceState::ShaderResource;
                 barrier.subresource = 0xFFFFFFFF;
                 cmd->InsertBarrier(&barrier, 1);
+                if (auto* r = p0rg::Match(context.graph)) r->ssaoBarriers.push_back(barrier);
             }
 
         }

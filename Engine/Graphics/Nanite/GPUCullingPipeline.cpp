@@ -131,15 +131,10 @@ namespace {
             return bytecode;
         }
 
-        // Metal path (unchanged)
-        std::string shaderPath = std::string("/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/shaders/") + shaderName + ".metal";
-
+        // Metal path
+        const auto shaderPath = utils::ShaderRegistry::ResolveShaderPath(
+            std::string("EngineTest/shaders/") + shaderName + ".metal");
         std::ifstream file(shaderPath, std::ios::binary | std::ios::ate);
-        if (!file.is_open()) {
-            shaderPath = std::string("EngineTest/shaders/") + shaderName + ".metal";
-            file.open(shaderPath, std::ios::binary | std::ios::ate);
-        }
-
         if (!file.is_open()) {
             PRIMAL_LOG_STREAM(Error, "Render") << "Failed to load shader: " << shaderName << std::endl;
             return {};
@@ -1126,21 +1121,18 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         return false;
     }
 
-    // CRITICAL: Insert a final global barrier to ensure all indirect commands and buffers are fully visible
-    // This is essential before any DrawIndirect calls
-    //
-    // dstAccessMask notes (T4.6.5 part 18.5): removed ShaderRead from the previous
-    // mask — DRAW_INDIRECT and VERTEX_INPUT stages don't support VK_ACCESS_SHADER_READ_BIT
-    // (VUID-vkCmdPipelineBarrier-dstAccessMask-02816). The indirect_args buffer is
-    // consumed by DRAW_INDIRECT (IndirectCommandRead) and the vertex/index buffers by
-    // VERTEX_INPUT (VertexAttributeRead); the vertex shader never reads these buffers
-    // directly via a SSBO binding, so ShaderRead isn't needed.
-    cmdBuffer->MemoryBarrier(
-        rhi::PipelineStage::ComputeShader,
-        rhi::PipelineStage::DrawIndirect | rhi::PipelineStage::VertexInput,
-        rhi::AccessFlag::ShaderWrite,
-        rhi::AccessFlag::IndirectCommandRead | rhi::AccessFlag::VertexAttributeRead
-    );
+    // Stage 6 writes the compact cluster IDs read by the vertex shader at
+    // binding 5. DrawIndirect alone only covers the Stage 7 argument fetch.
+    const bool copyArgs = vk_cull_diagnostics_enabled_ && device_->GetPlatform() == rhi::RHIPlatform::Vulkan &&
+        current_frame_res.indirect_args_buffer != rhi::handles::INVALID_RESOURCE &&
+        indirect_readback_staging_[indirect_readback_idx_] != rhi::handles::INVALID_RESOURCE;
+    auto stages = rhi::PipelineStage::DrawIndirect | rhi::PipelineStage::VertexInput | rhi::PipelineStage::VertexShader;
+    auto accesses = rhi::AccessFlag::IndirectCommandRead | rhi::AccessFlag::VertexAttributeRead | rhi::AccessFlag::ShaderRead;
+    if (copyArgs) {
+        stages = stages | rhi::PipelineStage::Transfer;
+        accesses = accesses | rhi::AccessFlag::TransferRead;
+    }
+    cmdBuffer->MemoryBarrier(rhi::PipelineStage::ComputeShader, stages, rhi::AccessFlag::ShaderWrite, accesses);
 
     // === GPU TO CPU COPY FOR DEBUGGING ===
     // Copy instance visibility from GPU buffer to CPU readback buffer
@@ -1156,9 +1148,7 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
     // visible_count into indirect_commands[1] on the GPU. indirect_args is
     // GPU-only on Vulkan, so we copy to a host-visible staging slot and read
     // the previous frame's slot at the top of the next Execute().
-    if (vk_cull_diagnostics_enabled_ && device_->GetPlatform() == rhi::RHIPlatform::Vulkan &&
-        current_frame_res.indirect_args_buffer != rhi::handles::INVALID_RESOURCE &&
-        indirect_readback_staging_[indirect_readback_idx_] != rhi::handles::INVALID_RESOURCE) {
+    if (copyArgs) {
         cmdBuffer->CopyBuffer(current_frame_res.indirect_args_buffer,
                               indirect_readback_staging_[indirect_readback_idx_],
                               0, 0, 16);
@@ -1176,6 +1166,16 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
     // These are maximum possible values - actual counts depend on GPU culling results
     results_.visible_instance_count = safeInstanceCount;
     results_.visible_cluster_count = safeClusterCount;
+
+    // Small diagnostic for comparing draw order without exporting geometry.
+    // Stage 0 clears the entire active prefix. Only the instanceCount entries
+    // written by Stage 6 are valid draw IDs.
+    if (lumencompare::enabled && lumencompare::Selected("Culling.Order") && safeClusterCount) {
+        lumencompare::BufferSlice(device_, cmdBuffer, "Culling.Order", "draw",
+            results_.indirect_args_buffer, 0, 4 * sizeof(u32));
+        lumencompare::BufferSlice(device_, cmdBuffer, "Culling.Order", "ids",
+            results_.visible_cluster_list_buffer, 0, u64(safeClusterCount) * sizeof(u32));
+    }
 
     if (lumencompare::enabled && lumencompare::Selected("Culling.Result")) {
         const auto Copy = [&](const char* name, rhi::ResourceHandle buffer) {

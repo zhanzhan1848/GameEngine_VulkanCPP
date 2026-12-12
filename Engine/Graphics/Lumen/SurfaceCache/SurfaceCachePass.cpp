@@ -942,6 +942,31 @@ bool SurfaceCachePass::SyncOnDemandConsumers(const rhi::P1SurfaceCacheConsumers&
     return true;
 }
 
+// This observer must not select the regular SurfaceCache.* producers:
+// those names are themselves lighting consumers, including during warmup.
+static bool P1RecoveryReadback(RHIDeviceBase* device) {
+    if (!lumencompare::enabled || device->GetPlatform() != RHIPlatform::Vulkan) return false;
+    const char* recovery = std::getenv("PRIMAL_P1_INDIRECT_RECOVERY");
+    const char* rois = std::getenv("LUMEN_COMPARE_TEXTURE_ROIS");
+    // No implicit whole-atlas copies when the caller omitted the ROI list.
+    return recovery && !std::strcmp(recovery, "1") && rois && *rois &&
+           lumencompare::Selected("P1.SCRecovery");
+}
+
+static bool P1RecoveryOnly(RHIDeviceBase* device) {
+    const char* passes = std::getenv("LUMEN_COMPARE_PASSES");
+    return passes && !std::strcmp(passes, "P1.SCRecovery") && P1RecoveryReadback(device);
+}
+
+static void CaptureP1Atlas(RHIDeviceBase* device, RHICommandBuffer* cmd, const std::string& name,
+                           ResourceHandle texture, ResourceState state) {
+    // Fixed V5 observation windows are supplied by p1_sc_readback.py. Output
+    // copies at this boundary and restores the actual producer/consumer state.
+    for (u32 region = 0; region < 4; ++region)
+        lumencompare::Output(device, cmd, "P1.SCRecovery", name + "." + std::to_string(region),
+                             texture, false, state);
+}
+
 void SurfaceCachePass::ClearNewOptionalAtlases(RHICommandBuffer* cmd, u64 frame) {
     if (!optional_atlases_.NeedsClear()) return;
     lighting_atlas_seed_mask_ = world_indirect_seed_mask_ = 0;
@@ -966,6 +991,11 @@ void SurfaceCachePass::ClearNewOptionalAtlases(RHICommandBuffer* cmd, u64 frame)
     cmd->Dispatch((atlas_size_ * atlas_size_ + 255) / 256, 1, 1);
     cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
                        AccessFlag::ShaderWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+    if (P1RecoveryReadback(device_)) {
+        for (u32 i = 0; i < 6; ++i)
+            CaptureP1Atlas(device_, cmd, "clear-" + std::to_string(i), barriers[i].resource,
+                           ResourceState::UnorderedAccess);
+    }
     optional_atlases_.ClearRecorded();
 }
 
@@ -2853,7 +2883,9 @@ void SurfaceCachePass::AddCardCapturePasses(
     }
 
     if (reuseMaterial && atlas_seeded_ && surface_seed_epoch_ == card_generator_.GetAllocationEpoch() &&
-        material_card_captured_.size() == total && !lumencompare::enabled) {
+        // The isolated P1 observer does not consume card rasterization.
+        // Keep normal comparison passes' existing request for a fresh capture.
+        material_card_captured_.size() == total && (!lumencompare::enabled || P1RecoveryOnly(device_))) {
         bool complete = true;
         for (u32 i=0; i<total; ++i) {
             if (cards[i].resolution && !(cards[i]._pad1[1] & 1u) && !material_card_captured_[i]) { complete=false; break; }
@@ -5776,6 +5808,18 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             optional_atlases_.BindIndirect(outIdx, current_frame_index);
                             cmd->Dispatch(atlas_size_ / 8u, atlas_size_ / 8u, 1);
                             if (kTilesEff && atlas_size_ >= 8u) ++indirect_dispatch_counts_.reconstruct;
+                            if (P1RecoveryReadback(device_) && atlas_size_ >= 8u) {
+                                // Check the actual descriptor inputs. The N-1 atlas is bound
+                                // as an SRV even when the solver uses its separate tile EMA.
+                                if (rp2[3].resource != rc[6].resource ||
+                                    rc[6].resource != optional_atlases_.Indirect(outIdx) ||
+                                    rp2[9].resource != optional_atlases_.Indirect(temporalPrevIdx)) {
+                                    PRIMAL_LOG_STREAM(Error, "Render") << "[P1.SCRecovery] indirect bindings disagree";
+                                } else {
+                                    CaptureP1Atlas(device_, cmd, "output", rc[6].resource, ResourceState::UnorderedAccess);
+                                    CaptureP1Atlas(device_, cmd, "previous", rp2[9].resource, ResourceState::ShaderResource);
+                                }
+                            }
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.IndirectReconstruct", "indirect-out", indirect_out_tex_[outIdx], false);
                             // tile textures back to UAV for next frame's resolve
                             // write; indirect_out stays UAV → LightEval read.

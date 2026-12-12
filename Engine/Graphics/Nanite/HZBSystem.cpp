@@ -10,16 +10,6 @@
 #include <iostream>
 #include <sstream>
 #include "Engine/Common/CoreLogStream.h"
-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-// iOS：dev 绝对路径不可用——真机缺文件；模拟器读 ~/Desktop（TCC 保护目录）
-// 令 open() 无限阻塞（2026-11-27 实测）。指向必然不存在的相对路径使候选
-// 快速失败，模块按既定路径软降级；桌面指向不变。
-#include <TargetConditionals.h>
-#define PRIMAL_DEV_ROOT "primal_dev_root_unavailable/"
-#else
-#define PRIMAL_DEV_ROOT "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/"
-#endif
-
 namespace primal::graphics::nanite {
 
 HZBSystem::~HZBSystem() {
@@ -368,7 +358,13 @@ bool HZBSystem::CreateHZBComputePipeline() {
     }
 
     // Load HZB generation Metal shader
-    std::string shaderPath = PRIMAL_DEV_ROOT "Engine/Graphics/Metal/shaders/HZBGeneration.metal";
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    // Preserve the iOS fallback without probing the developer checkout.
+    const std::string shaderPath = "primal_dev_root_unavailable/Engine/Graphics/Metal/shaders/HZBGeneration.metal";
+#else
+    const auto shaderPath = utils::ShaderRegistry::ResolveShaderPath(
+        "Engine/Graphics/Metal/shaders/HZBGeneration.metal");
+#endif
 //    std::cout << "[HZBSystem] Loading shader from: " << shaderPath << std::endl;
 
     std::ifstream shaderFile(shaderPath);

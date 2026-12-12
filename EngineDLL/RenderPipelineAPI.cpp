@@ -7,6 +7,7 @@
 #include "Graphics/RenderPipeline/RenderPipeline.h"
 #include "Graphics/RenderPipeline/StandardRenderPipeline.h"
 #include "Graphics/RenderPipeline/ResourceLifetimeCycle.h"
+#include "Graphics/Nanite/NaniteStreamingManager.h"
 #include "Graphics/RenderPipeline/StreamingMesh.h"
 #include "Graphics/Fluid/OceanMesh.h"
 #include "Graphics/Fluid/LiquidMesh.h"
@@ -736,6 +737,7 @@ struct PlayerResourceTracking {
         const auto& ledger = pipeline.GetResourceLedger();
         const auto& sc = ledger.GetOwnerStats(rhi::ResourceOwner::SurfaceCache);
         const auto& pages = ledger.GetOwnerStats(rhi::ResourceOwner::Nanite);
+        const auto* manager = cycles ? pipeline.GetStreamingManager() : nullptr;
         PRIMAL_LOG_STREAM(Info, "Render") << "[P1Player] event=" << event << " entry=" << entry
             << " frame=" << pipeline.GetFrameCount() << " submitted=" << timeline.Submitted()
             << " debug_view=" << pipeline.GetPassDebugView()
@@ -751,6 +753,7 @@ struct PlayerResourceTracking {
             << " nanite_live=" << pages.liveHandles << " nanite_bytes=" << pages.liveBytes
             << " nanite_retiring=" << pages.retiringHandles << " nanite_retiring_bytes=" << pages.retiringBytes
             << " nanite_peak_bytes=" << pages.peakInFlightBytes << " nanite_failures=" << pages.createFailureCount
+            << (manager ? " pool_generation=" + std::to_string(manager->GetPagePoolGeneration()) : std::string{})
             << std::endl;
     }
 
@@ -1184,6 +1187,10 @@ static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi) {
     auto* pipeline = new StandardRenderPipeline(world_gi);
     const bool track = world_gi && PlayerResourceTracking::Enabled("PRIMAL_P1_PLAYER");
     if (track) {
+        const auto& info = device->GetDeviceInfo();
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P1PlayerDevice] hardware="
+            << u32(info.adapterKind == rhi::AdapterKind::Hardware)
+            << " adapter=" << info.deviceName << std::endl;
         pipeline->EnableResourceSubmissions();
         pipeline->SetP1CandidateConfig({PlayerResourceTracking::Enabled("PRIMAL_P1_SC"),
                                         PlayerResourceTracking::Enabled("PRIMAL_P1_NANITE")});

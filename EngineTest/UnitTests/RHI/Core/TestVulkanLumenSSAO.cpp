@@ -44,6 +44,10 @@ using namespace Engine::Test;
 
 #if defined(ENABLE_VULKAN) && ENABLE_VULKAN
 #include "Graphics/RHI/Platforms/Vulkan/VulkanDevice.h"
+#include "Graphics/RHI/Platforms/Vulkan/PassTimestampTicket.h"
+#include "Graphics/RHI/Platforms/Vulkan/VulkanDescriptorSet.h"
+#include "Graphics/RHI/Platforms/Vulkan/VulkanQuery.h"
+#include "Graphics/RHI/Platforms/Vulkan/VulkanTexture.h"
 #include "Graphics/RHI/Platforms/Vulkan/VulkanCommandBuffer.h"
 #endif
 

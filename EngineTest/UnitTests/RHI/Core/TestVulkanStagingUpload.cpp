@@ -25,6 +25,7 @@
 #include "Graphics/RHI/Platforms/Vulkan/VulkanTexture.h"
 #include "Graphics/RHI/Platforms/Vulkan/VulkanStagingAllocator.h"
 #include "Graphics/RHI/Platforms/Vulkan/VulkanUploadAudit.h"
+#include "Graphics/RenderGraph/LumenCompareCapture.h"
 #endif
 
 #include "Utils/ImageCompare.h"
@@ -439,7 +440,35 @@ void RegisterVulkanStagingUploadTests() {
     TestRunner::RegisterTestSuite(suite);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    // CPU fault injection. A failed completion must stop this isolated
+    // measurement before simulated cleanup, with no GPU work or receipt.
+    if (argc == 2 && std::strcmp(argv[1], "--probe-failed-wait") == 0) {
+        if (!upload_audit::Requested()) return 2;
+        upload_audit::Begin("failed_wait_control");
+        if (!upload_audit::active) return 2;
+        upload_audit::Record(upload_audit::active->ring.idle, upload_audit::Now(), VK_TIMEOUT);
+        return 3;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--probe-unconfirmed-drain") == 0) {
+        namespace capture = primal::graphics::lumencompare;
+        DeviceFixture fx;
+        if (!fx.Init() || !std::getenv("LUMEN_COMPARE_DIR")) return 2;
+        BufferDesc d{};
+        d.type = BufferType::Raw;
+        d.size = 64;
+        d.memoryUsage = GPUMemoryUsage::Readback;
+        capture::Item item;
+        item.bytes = item.stagingBytes = d.size;
+        item.staging = fx.base->CreateBuffer(d);
+        if (item.staging == handles::INVALID_RESOURCE) return 2;
+        capture::items.push_back(item);
+        capture::enabled = true;
+        const bool ok = capture::Drain(fx.base, 0, 0, capture::DrainMode::SimulateUnconfirmedForTest);
+        if (ok || capture::items.size() != 1 || capture::items[0].status != "pending" ||
+            !fx.vk->GetBufferAllocation(item.staging)) std::_Exit(3);
+        std::_Exit(7);
+    }
     RegisterVulkanStagingUploadTests();
     const auto runStats = TestRunner::RunAllSuites();
     return runStats.failedTests == 0 ? 0 : 1;
