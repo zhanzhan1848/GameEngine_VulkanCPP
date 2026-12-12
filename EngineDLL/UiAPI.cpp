@@ -23,7 +23,7 @@ namespace
     std::uint32_t g_layout_h = 720;
     std::uint32_t g_play_w = 1;
     std::uint32_t g_play_h = 1;
-    std::uint64_t g_play_presented_pass = 0;
+    std::uint64_t g_presented_pass = 0;
 
     primal::graphics::StandardRenderPipeline* GetPipeline()
     {
@@ -59,10 +59,17 @@ namespace
 
     void SetOverlay(primal::graphics::UiOverlayModule& overlay, primal::ui::UiRuntime* ui)
     {
-        overlay.SetDrawList(ui ? &ui->DrawList() : nullptr);
-        overlay.SetFontAtlas(ui ? &ui->Fonts() : nullptr);
-        overlay.SetImageStore(ui ? &ui->Images() : nullptr);
-        overlay.PrepareCpuRaster();
+        if (!ui || overlay.DrawList() != &ui->DrawList() || g_presented_pass != ui->DrawPassCount())
+        {
+            g_presented_pass = ui ? ui->DrawPassCount() : 0;
+            overlay.SetDrawList(ui ? &ui->DrawList() : nullptr);
+            overlay.SetFontAtlas(ui ? &ui->Fonts() : nullptr);
+            overlay.SetImageStore(ui ? &ui->Images() : nullptr);
+            overlay.PrepareCpuRaster();
+        }
+        // Vulkan and D3D12 consume queued texture copies at command-buffer Begin.
+        // Publish the new raster before recording the first frame that samples it.
+        if (overlay.HasContent()) overlay.UploadCpuImage();
     }
 }
 
@@ -100,7 +107,6 @@ EDITOR_INTERFACE void UiPlayUnloadDocument(void)
         if (auto* overlay = pipe->GetUiOverlayModule(); overlay && overlay->DrawList() == &g_play_hud->DrawList())
             SetOverlay(*overlay, nullptr);
     g_play_hud.reset();
-    g_play_presented_pass = 0;
 }
 
 EDITOR_INTERFACE void UiPlaySetBinding(const char* path, const char* utf8_value)
@@ -121,13 +127,8 @@ EDITOR_INTERFACE std::uint32_t UiPlayPushOverlay(void)
     auto* pipe = GetPipeline();
     auto* overlay = pipe ? pipe->GetUiOverlayModule() : nullptr;
     if (!g_play_hud || !overlay) return 0;
-    const auto pass = g_play_hud->DrawPassCount();
-    if (g_play_presented_pass != pass || overlay->DrawList() != &g_play_hud->DrawList())
-    {
-        overlay->SetViewport(g_play_w, g_play_h);
-        SetOverlay(*overlay, g_play_hud.get());
-        g_play_presented_pass = pass;
-    }
+    overlay->SetViewport(g_play_w, g_play_h);
+    SetOverlay(*overlay, g_play_hud.get());
     return overlay->HasContent() ? 1u : 0u;
 }
 
@@ -239,6 +240,7 @@ EDITOR_INTERFACE std::uint32_t UiPushOverlay(void)
     if (!pipe) return 0;
     auto* overlay = pipe->GetUiOverlayModule();
     if (!overlay) return 0;
+    overlay->SetViewport(g_layout_w, g_layout_h);
     SetOverlay(*overlay, g_ui.get());
     return overlay->HasContent() ? 1u : 0u;
 }

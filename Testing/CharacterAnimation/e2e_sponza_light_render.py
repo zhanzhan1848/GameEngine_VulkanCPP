@@ -126,10 +126,13 @@ seqkey 74 0 0
         render(scene, capture, 313 if preset == 3 else 97)
         before, lit, after = (capture / f"frame_{frame:04d}.png" for frame in (1, 3, 4))
         base, on, off = map(mean_wall_blue, (before, lit, after))
-        with Image.open(before) as image:
-            mana = image.convert("RGB").getpixel((48, 36))
-        values = {"wallBlue": [base, on, off], "hudManaPixel": mana}
-        assert mana[2] > 100 and mana[2] > 1.5 * mana[0], (preset, values)
+        with Image.open(capture / "frame_0000.png") as image:
+            rgb = image.convert("RGB")
+            mana = rgb.getpixel((48, 36))
+            reticle = rgb.getpixel((160, 120))
+        values = {"wallBlue": [base, on, off], "hudManaPixel": mana, "firstFrameReticle": reticle}
+        assert max(abs(v - e) for v, e in zip(mana, (75, 185, 244))) <= 2, (preset, values)
+        assert min(reticle) > 200, (preset, values)
         assert on > base + 4 and abs(off - base) < (on - base) * .5, (preset, values)
         if preset == 1:
             opaque = work / "control-opaque"

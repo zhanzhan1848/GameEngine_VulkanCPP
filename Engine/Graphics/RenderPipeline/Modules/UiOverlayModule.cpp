@@ -176,10 +176,13 @@ fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
         cpu_dirty_ = true;
     }
 
-    bool UiOverlayModule::EnsureGpuResources(u32 w, u32 h, DataFormat format)
+    bool UiOverlayModule::UploadCpuImage()
     {
-        if (!device_ || ps_ == handles::INVALID_SHADER || vs_ == handles::INVALID_SHADER) return false;
-        if (w == 0 || h == 0) return false;
+        if (!cpu_dirty_) return texture_ != handles::INVALID_RESOURCE;
+        if (!device_ || ps_ == handles::INVALID_SHADER || vs_ == handles::INVALID_SHADER ||
+            cpu_image_.rgba.empty()) return false;
+        const u32 w = static_cast<u32>(cpu_image_.width);
+        const u32 h = static_cast<u32>(cpu_image_.height);
 
         if (texture_ == handles::INVALID_RESOURCE || tex_w_ != w || tex_h_ != h)
         {
@@ -203,6 +206,21 @@ fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
             if (texture_ == handles::INVALID_RESOURCE) return false;
         }
 
+        TextureRegionUpdate region{};
+        region.width = w;
+        region.height = h;
+        region.depth = 1;
+        if (!device_->UpdateTextureRegion(texture_, cpu_image_.rgba.data(), cpu_image_.rgba.size(), region))
+            return false;
+        cpu_dirty_ = false;
+        return true;
+    }
+
+    bool UiOverlayModule::PrepareTarget(DataFormat format)
+    {
+        // The layout owns the raster dimensions. Different camera targets scale
+        // that same texture in Draw, without replacing it during recording.
+        if (!HasContent() || cpu_dirty_ || texture_ == handles::INVALID_RESOURCE) return false;
         if (pipeline_ == handles::INVALID_PIPELINE || pipeline_format_ != format)
         {
             if (pipeline_ != handles::INVALID_PIPELINE)
@@ -235,28 +253,6 @@ fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
         return pipeline_ != handles::INVALID_PIPELINE && texture_ != handles::INVALID_RESOURCE;
     }
 
-    bool UiOverlayModule::UploadCpuImage()
-    {
-        if (!device_ || texture_ == handles::INVALID_RESOURCE || !cpu_dirty_) return texture_ != handles::INVALID_RESOURCE;
-        if (cpu_image_.rgba.empty() || cpu_image_.width <= 0 || cpu_image_.height <= 0) return false;
-        TextureRegionUpdate region{};
-        region.width = static_cast<u32>(cpu_image_.width);
-        region.height = static_cast<u32>(cpu_image_.height);
-        region.depth = 1;
-        const u64 size = static_cast<u64>(cpu_image_.rgba.size());
-        const bool ok = device_->UpdateTextureRegion(texture_, cpu_image_.rgba.data(), size, region);
-        if (ok) cpu_dirty_ = false;
-        return ok;
-    }
-
-    bool UiOverlayModule::PrepareTarget(DataFormat format)
-    {
-        if (!HasContent() || !device_) return false;
-        if (cpu_image_.rgba.empty() || cpu_image_.width != static_cast<int>(width_) ||
-            cpu_image_.height != static_cast<int>(height_)) PrepareCpuRaster();
-        return EnsureGpuResources(width_, height_, format) && UploadCpuImage();
-    }
-
     void UiOverlayModule::Draw(RHICommandBuffer* cmd, u32 frame_index, u32 width, u32 height)
     {
         const auto set = descriptor_sets_[frame_index % 3];
@@ -275,7 +271,6 @@ fragment float4 ui_overlay_fs(VSOut in [[stage_in]],
     void UiOverlayModule::Render(RHICommandBuffer* cmd, ResourceHandle target, u32 frame_index,
                                  u32 width, u32 height, DataFormat format)
     {
-        SetViewport(width, height);
         if (!PrepareTarget(format)) return;
         RenderPassDesc pass{};
         pass.colorAttachments.resize(1);

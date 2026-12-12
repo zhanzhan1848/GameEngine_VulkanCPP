@@ -48,14 +48,18 @@ def check_gpu_overlay(lib, backend, output, hud, rules):
                 assert int(value.value) == {"full": 100, "spent": 60, "empty": 0}[stage]
                 lib.UiPlaySetBinding(b"player.mana", value.value)
                 lib.UiPlaySetBinding(b"player.manaText", "蓝量 ".encode() + value.value)
-                lib.UiPlayLayout(width, height, 1)
+                # A higher-DPI layout must keep its own raster size when the
+                # camera renders into a smaller target on the first draw.
+                scale = 2 if stage == "spent" else 1
+                lib.UiPlayLayout(width * scale, height * scale, scale)
 
             for preset in range(4):
                 lib.PipelineApplyModePreset(preset)
                 lib.PipelineSetEditorMode(int(preset == 0))
                 if active:
                     assert lib.UiPlayPushOverlay()
-                for _ in range(2):
+                # Forward must consume a newly pushed HUD in the very first draw.
+                for _ in range(1 if preset == 0 else 2):
                     assert lib.PipelineRenderFrameForSceneCamera(target, slot, 0xffffffff, camera)
                 lib.FlushGPU()
                 path = output / f"preset-{preset}-{stage}.png"

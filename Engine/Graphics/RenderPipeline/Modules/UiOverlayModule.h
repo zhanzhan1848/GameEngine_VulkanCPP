@@ -57,6 +57,7 @@ namespace primal::graphics
 
         /// 将当前 DrawList 栅格化到 CPU 缓冲（供 GPU 上传与 TGA dump）。
         void PrepareCpuRaster();
+        bool UploadCpuImage();
         const ui::UiSoftwareImage& CpuImage() const { return cpu_image_; }
 
         void AddPass(rendergraph::RenderGraph& graph, const UiOverlayInputs& inputs);
@@ -66,8 +67,6 @@ namespace primal::graphics
     private:
         bool PrepareTarget(rhi::DataFormat format);
         void Draw(rhi::RHICommandBuffer* cmd, u32 frame_index, u32 width, u32 height);
-        bool EnsureGpuResources(u32 w, u32 h, rhi::DataFormat format);
-        bool UploadCpuImage();
 
         rhi::RHIDeviceBase* device_ = nullptr;
         rhi::ShaderHandle vs_{ rhi::handles::INVALID_SHADER };

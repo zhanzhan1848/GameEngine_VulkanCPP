@@ -822,12 +822,17 @@ if(ENABLE_VULKAN AND TARGET Engine)
         DEPENDS "${skinning_source}"
         VERBATIM)
     add_custom_target(VulkanSkinningShader DEPENDS "${skinning_shader_dir}/Skinning.comp.spv")
-    set(overlay_shader "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Forward/UiOverlay.frag")
-    add_custom_command(OUTPUT "${overlay_shader}.spv"
-        COMMAND "${PRIMAL_SKINNING_GLSLANG}" -V100 -S frag "${overlay_shader}" -o "${overlay_shader}.spv"
-        DEPENDS "${overlay_shader}"
-        VERBATIM)
-    add_custom_target(VulkanUiOverlayShader DEPENDS "${overlay_shader}.spv")
+    # The overlay shares the final blit's fullscreen vertex shader.
+    set(overlay_spirv)
+    foreach(shader IN ITEMS Blit.vert Blit.frag UiOverlay.frag)
+        set(overlay_shader "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Forward/${shader}")
+        add_custom_command(OUTPUT "${overlay_shader}.spv"
+            COMMAND "${PRIMAL_SKINNING_GLSLANG}" -V100 "${overlay_shader}" -o "${overlay_shader}.spv"
+            DEPENDS "${overlay_shader}"
+            VERBATIM)
+        list(APPEND overlay_spirv "${overlay_shader}.spv")
+    endforeach()
+    add_custom_target(VulkanUiOverlayShader DEPENDS ${overlay_spirv})
     add_dependencies(Engine VulkanSkinningShader VulkanUiOverlayShader)
     if(TARGET PrimalPlayerWorldShaders)
         add_dependencies(PrimalPlayerWorldShaders VulkanSkinningShader VulkanUiOverlayShader)

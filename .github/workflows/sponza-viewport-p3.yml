@@ -17,6 +17,7 @@ on:
       - 'Engine/Graphics/Vulkan/shaders/Lumen/OpaqueSegment.glsl'
       - 'Engine/Graphics/RenderPipeline/StandardRenderPipeline.*'
       - 'Engine/Graphics/**/UiOverlay.frag*'
+      - 'Engine/Graphics/Vulkan/shaders/Forward/Blit.*'
       - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/shaders.json'
       - 'Engine/Graphics/RHI/Platforms/Metal/MetalShader.*'
       - 'Engine/Graphics/RHI/Platforms/Metal/MetalPipeline.*'

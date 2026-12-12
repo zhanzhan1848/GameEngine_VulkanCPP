@@ -11,10 +11,11 @@ guard let app = NSRunningApplication(processIdentifier: pid),
 
 func isFront() -> Bool { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
 if args[3] == "focus" {
-    if !isFront() { _ = app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps]) }
+    if !isFront() { _ = app.activate(options: [.activateAllWindows]) }
     for _ in 0..<40 {
         if isFront() { exit(0) }
-        Thread.sleep(forTimeInterval: 0.05)
+        // NSWorkspace updates the active application on the main run loop.
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
     }
     exit(3)
 }
