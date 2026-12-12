@@ -39,6 +39,15 @@ FAILURE = re.compile(
     r"rebuild deferred|policy change failed|Surface Cache init failed|shutdown failed", re.I)
 
 
+def validation_evidence(output: str) -> list[str]:
+    if ("[VulkanDevice] Initialized with validation layers enabled." not in output or
+            "validation disabled" in output or "debug messenger setup failed" in output):
+        raise ValueError("missing active Vulkan validation")
+    # Keep warnings attached to the run for baseline comparison. The
+    # existing FAILURE check rejects validation errors and VUIDs.
+    return [line for line in output.splitlines() if "[Vulkan validation] WARN" in line]
+
+
 def checked_snapshots(path: Path, resources: list[dict] | None = None, *,
                       sc_reopens: dict[int, list[int]] | None = None):
     """Replay the engine's ledger independently of the aggregate counters."""

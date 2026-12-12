@@ -453,6 +453,7 @@ if(ENABLE_VULKAN)
             "WRCTraceFinalize;wrc_trace_finalize" "WRCUpdateRadiance;wrc_update_radiance"
             "WRCPrefilterIrradiance;wrc_prefilter_irradiance" "WRCCardInject;wrc_card_inject"
             "SurfaceCachePageClear;surface_cache_page_clear"
+            "SurfaceCacheIndirectResolve;surface_cache_indirect_resolve"
             "SurfaceCacheIndirectReconstruct;surface_cache_indirect_reconstruct")
         list(GET _module 0 _shader)
         list(GET _module 1 _entry)
@@ -502,6 +503,11 @@ if(ENABLE_VULKAN)
             math(EXPR ticket "${ordinal} - 1")
             if(NOT log MATCHES "failAt=${ordinal} rollback=${ticket} cleared=6 valid=128 rejected=128 completed=${ticket} retiring=0")
                 message(FATAL_ERROR "Missing SC recovery result for texture ${ordinal}")
+            endif()
+        endforeach()
+        foreach(mode IN ITEMS tile direct)
+            if(NOT log MATCHES "resolve=${mode} cold_mask=1 warm_mask=3 carry=1 invalid=2")
+                message(FATAL_ERROR "Missing SC history result for ${mode}")
             endif()
         endforeach()
     ]=])

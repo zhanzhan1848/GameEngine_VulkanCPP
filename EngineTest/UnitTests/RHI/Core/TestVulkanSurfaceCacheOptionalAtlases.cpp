@@ -1,5 +1,5 @@
 // P1 rollback on a real Vulkan device. The only injected result is one
-// CreateTexture failure. The two compute programs are the production kernels.
+// CreateTexture failure. All three compute programs are production kernels.
 #include "Common/CoreLogStream.h"
 #include "Graphics/Lumen/SurfaceCache/SurfaceCacheOptionalAtlases.h"
 #include "Graphics/Lumen/SurfaceCache/SurfaceCacheTypes.h"
@@ -65,18 +65,19 @@ struct Allocator {
     void DestroyDescriptorSet(DescriptorSetHandle h) { device.DestroyDescriptorSet(h); }
 };
 
-using Types = std::array<DescriptorType, 7>;
-using Resources = std::array<ResourceHandle, 7>;
+template<u32 N>
+struct BoundKernel {
+    using Types = std::array<DescriptorType, N>;
+    using Resources = std::array<ResourceHandle, N>;
 
-struct Kernel {
     Types types;
     DescriptorSetLayoutHandle setLayout;
     PipelineLayoutHandle layout;
     PipelineHandle pipeline;
     ShaderHandle shader;
 
-    Kernel(RHIDeviceBase& device, const char* name, const char* entry, Types bindings,
-           u32 groupX, u32 groupY) : types(bindings) {
+    BoundKernel(RHIDeviceBase& device, const char* name, const char* entry, Types bindings,
+                u32 groupX, u32 groupY) : types(bindings) {
         const auto path = utils::ShaderRegistry::GetLumenShaderPath(RHIPlatform::Vulkan, name);
         std::ifstream file(path, std::ios::binary | std::ios::ate);
         const std::streamsize bytes = file.tellg();
@@ -85,9 +86,9 @@ struct Kernel {
         SC_REQUIRE(file.seekg(0).read(reinterpret_cast<char*>(words.data()), bytes));
         shader = device.CreateShader(words.data(), static_cast<size_t>(bytes), ShaderStage::Compute, entry);
         SC_REQUIRE(shader != handles::INVALID_SHADER);
-        DescriptorSetLayoutBinding desc[7]{};
-        for (u32 i = 0; i < 7; ++i) desc[i] = {i, types[i], 1, ShaderStage::Compute, nullptr};
-        setLayout = device.CreateDescriptorSetLayout({7, desc});
+        DescriptorSetLayoutBinding desc[N]{};
+        for (u32 i = 0; i < N; ++i) desc[i] = {i, types[i], 1, ShaderStage::Compute, nullptr};
+        setLayout = device.CreateDescriptorSetLayout({N, desc});
         SC_REQUIRE(setLayout != handles::INVALID_DESCRIPTOR_SET_LAYOUT);
         PipelineLayoutDesc pl{};
         pl.setLayoutCount = 1;
@@ -104,10 +105,10 @@ struct Kernel {
 
     void Bind(RHIDeviceBase& device, RHICommandBuffer& cmd, DescriptorSetHandle set,
               const Resources& resources) const {
-        DescriptorImageInfo image[7]{};
-        DescriptorBufferInfo buffer[7]{};
-        WriteDescriptorSet writes[7]{};
-        for (u32 i = 0; i < 7; ++i) {
+        DescriptorImageInfo image[N]{};
+        DescriptorBufferInfo buffer[N]{};
+        WriteDescriptorSet writes[N]{};
+        for (u32 i = 0; i < N; ++i) {
             auto& w = writes[i];
             w.dstSet = set;
             w.dstBinding = i;
@@ -123,7 +124,7 @@ struct Kernel {
                 w.imageInfo = &image[i];
             }
         }
-        device.UpdateDescriptorSets(7, writes);
+        device.UpdateDescriptorSets(N, writes);
         cmd.BindComputePipeline(pipeline);
         cmd.BindDescriptorSets(PipelineBindPoint::Compute, layout, 0, 1, &set, 0, nullptr);
     }
@@ -135,6 +136,9 @@ struct Kernel {
         device.DestroyShader(shader);
     }
 };
+
+using Kernel = BoundKernel<7>;
+using ResolveKernel = BoundKernel<18>;
 
 struct Upload {
     Image sentinel;
@@ -162,6 +166,24 @@ void Transition(RHICommandBuffer& cmd, ResourceHandle texture, ResourceState bef
     barrier.beforeState = before;
     barrier.afterState = after;
     cmd.InsertBarrier(&barrier, 1);
+}
+
+ResourceHandle Input(RHIDeviceBase& device, RHICommandBuffer& cmd, ResourceHandle staging,
+                     DataFormat format, u32 width, u64 offset, ResourceState state) {
+    TextureDesc desc{};
+    desc.size = {width, width, 1};
+    desc.type = TextureType::Texture2D;
+    desc.format = format;
+    desc.usage = TextureUsage::CopyDest | TextureUsage::ShaderResource;
+    if (state == ResourceState::UnorderedAccess) desc.usage = desc.usage | TextureUsage::UnorderedAccess;
+    const auto texture = device.CreateTexture(desc);
+    SC_REQUIRE(texture != handles::INVALID_RESOURCE);
+    BufferTextureCopyRegion copy{};
+    copy.bufferOffset = offset;
+    copy.imageExtent = {width, width, 1};
+    cmd.CopyBufferToTexture(staging, texture, &copy, 1);
+    Transition(cmd, texture, ResourceState::CopyDest, state);
+    return texture;
 }
 
 // Exact binary16 comparisons. The first six images prove every atlas contained
@@ -258,20 +280,7 @@ void Run(RHIDeviceBase& device, const Kernel& clear, const Kernel& reconstruct, 
     cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
                        AccessFlag::HostWrite, AccessFlag::UniformRead | AccessFlag::ShaderRead);
     auto input = [&](DataFormat format, u32 width, u64 offset, ResourceState state) {
-        TextureDesc desc{};
-        desc.size = {width, width, 1};
-        desc.type = TextureType::Texture2D;
-        desc.format = format;
-        desc.usage = TextureUsage::CopyDest | TextureUsage::ShaderResource;
-        if (state == ResourceState::UnorderedAccess) desc.usage = desc.usage | TextureUsage::UnorderedAccess;
-        const auto texture = device.CreateTexture(desc);
-        SC_REQUIRE(texture != handles::INVALID_RESOURCE);
-        BufferTextureCopyRegion copy{};
-        copy.bufferOffset = offset;
-        copy.imageExtent = {width, width, 1};
-        cmd->CopyBufferToTexture(staging, texture, &copy, 1);
-        Transition(*cmd, texture, ResourceState::CopyDest, state);
-        return texture;
+        return Input(device, *cmd, staging, format, width, offset, state);
     };
     const auto srv = ResourceState::ShaderResource, uav = ResourceState::UnorderedAccess;
     const auto albedo = input(DataFormat::RGBA8_UNorm, size, offsetof(Upload, albedo), uav);
@@ -354,6 +363,141 @@ void Run(RHIDeviceBase& device, const Kernel& clear, const Kernel& reconstruct, 
     PRIMAL_LOG_STREAM(Info, "Test") << "[SC recovery] failAt=" << failAt << " rollback=" << failAt - 1
         << " cleared=6 valid=128 rejected=128 completed=" << ticket << " retiring=0";
 }
+// A late start must reject both poisoned histories even if a previous
+// generation left validity bits set. The second dispatch consumes the first
+// dispatch's real outputs, including a deliberately different inactive image.
+void RunResolve(RHIDeviceBase& device, const ResolveKernel& resolve, bool recon) {
+    constexpr u32 rays = 32, guard = 0xa5000000u;
+    constexpr Pixel tilePoison{quarter, quarter, quarter, one};
+    Upload data{};
+    data.sentinel.fill(poison);
+    data.incident.fill(tilePoison); // a stale growth clamp would attenuate the fresh red channel
+    data.aux.fill(poison);
+    data.albedo.fill({255, 0, 255, 255});
+    data.depth.fill(0.5f);
+    data.normal.fill({half, half});
+    struct Result {
+        Image atlas;
+        std::array<Pixel, grid * grid> tiles, aux;
+        u32 validity, pad;
+    };
+    static_assert(sizeof(Result) % sizeof(Pixel) == 0);
+    std::array<Result, 2> results;
+    std::memset(results.data(), 0xaa, sizeof(results));
+    const auto readback = MakeBuffer(device, BufferType::Raw, GPUMemoryUsage::Readback, &results, sizeof(results));
+    const auto staging = MakeBuffer(device, BufferType::Raw, GPUMemoryUsage::Staging, &data, sizeof(data));
+    auto upload = [&](const auto& value, BufferType type = BufferType::Raw) {
+        return MakeBuffer(device, type, GPUMemoryUsage::Dynamic, &value, sizeof(value));
+    };
+    // ProbeRayHit is vec4 position/distance followed by uvec4 identity/padding.
+    // Sky rays use the exact constant override. The bottom two probes each
+    // lack one published hit and must not produce even a valid black sample.
+    std::array<std::array<u32, 8>, grid * grid * rays> hits{};
+    for (u32 i = 0; i < hits.size(); ++i)
+        hits[i][4] = (i >= grid * rays && i % rays == 0) ? 4u : 2u;
+    SurfaceCacheCard card{};
+    card.resolution = size;
+    const auto cards = upload(card), lookups = upload(SurfaceCacheCardLookup{});
+    const auto global = upload(std::array<u32, 120>{}, BufferType::Constant);
+    const auto rayHits = upload(hits), validity = upload(guard | 0xfu);
+    const auto pages = upload(0u), stats = upload(std::array<u32, 16>{});
+    std::array<ResourceHandle, 2> uniforms{}, aux{};
+    std::array<DescriptorSetHandle, 2> sets{};
+    for (u32 i = 0; i < 2; ++i) {
+        IndirectResolveParamsGPU params{};
+        params.sc_params.atlas_size = params.sc_params.page_size = size;
+        params.sc_params.max_cards = params.card_count = 1;
+        params.tile_size = tile;
+        params.sc_params.indirect_rays_per_probe = params.rays_per_probe = rays;
+        params.frame_index = 90 + i;
+        params.refresh_stride = 2;
+        params.refresh_phase = i;
+        params.recon_enabled = recon ? 1u : 0u;
+        params.temporal_weight = i ? 0.5f : 0.0f;
+        params.tile_growth_cap = 0.5f;
+        params.tile_sky_color = {1.0f, 0.5f, 0.25f, 0.0f};
+        uniforms[i] = upload(params, BufferType::Constant);
+        sets[i] = device.CreateDescriptorSet({resolve.setLayout});
+        SC_REQUIRE(sets[i] != handles::INVALID_DESCRIPTOR_SET);
+    }
+    const auto fence = device.CreateSync();
+    SC_REQUIRE(fence != handles::INVALID_SYNC);
+    const auto command = device.CreateCommandBuffer(CommandQueueType::Graphics);
+    auto* cmd = GetCommandBuffer(command);
+    SC_REQUIRE(cmd && cmd->Reset() && cmd->Begin());
+    cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::Transfer | PipelineStage::ComputeShader,
+        AccessFlag::HostWrite, AccessFlag::TransferRead | AccessFlag::TransferWrite |
+        AccessFlag::UniformRead | AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+    const auto srv = ResourceState::ShaderResource, uav = ResourceState::UnorderedAccess;
+    const auto albedo = Input(device, *cmd, staging, DataFormat::RGBA8_UNorm, size, offsetof(Upload, albedo), uav);
+    const auto depth = Input(device, *cmd, staging, DataFormat::R32_Float, size, offsetof(Upload, depth), srv);
+    const auto normal = Input(device, *cmd, staging, DataFormat::RG16_Float, size, offsetof(Upload, normal), srv);
+    std::array<ResourceHandle, 3> atlas{}, tiles{};
+    for (u32 i = 0; i < 3; ++i) {
+        atlas[i] = Input(device, *cmd, staging, DataFormat::RGBA16_Float, size, offsetof(Upload, sentinel), i ? uav : srv);
+        tiles[i] = Input(device, *cmd, staging, DataFormat::RGBA16_Float, grid, offsetof(Upload, incident), i ? uav : srv);
+        if (i) aux[i - 1] = Input(device, *cmd, staging, DataFormat::RGBA16_Float, grid, offsetof(Upload, aux), uav);
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        cmd->MemoryBarrier(PipelineStage::Transfer | PipelineStage::ComputeShader, PipelineStage::ComputeShader,
+            AccessFlag::TransferWrite | AccessFlag::TransferRead | AccessFlag::ShaderWrite,
+            AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+        resolve.Bind(device, *cmd, sets[i], {atlas[0], albedo, atlas[0], atlas[i + 1], global, uniforms[i],
+            lookups, cards, rayHits, atlas[i], validity, depth, normal, tiles[i + 1], aux[i], tiles[i], pages, stats});
+        cmd->Dispatch(1, 1, 1); // one 8x8 workgroup, bounds checked against the 2x2 grid
+        cmd->MemoryBarrier(PipelineStage::Transfer | PipelineStage::ComputeShader, PipelineStage::Transfer,
+            AccessFlag::TransferWrite | AccessFlag::ShaderWrite, AccessFlag::TransferRead);
+        auto snapshot = [&](ResourceHandle tex, u32 width, u64 offset) {
+            BufferTextureCopyRegion copy{};
+            copy.bufferOffset = i * sizeof(Result) + offset;
+            copy.imageExtent = {width, width, 1};
+            cmd->CopyTextureToBuffer(tex, readback, &copy, 1); // restores SRV for the next dispatch
+        };
+        snapshot(atlas[i + 1], size, offsetof(Result, atlas));
+        snapshot(tiles[i + 1], grid, offsetof(Result, tiles));
+        snapshot(aux[i], grid, offsetof(Result, aux));
+        cmd->CopyBuffer(validity, readback, 0, i * sizeof(Result) + offsetof(Result, validity), sizeof(u32));
+    }
+    cmd->MemoryBarrier(PipelineStage::Transfer, PipelineStage::Host, AccessFlag::TransferWrite, AccessFlag::HostRead);
+    SC_REQUIRE(cmd->End() && cmd->GetStats().computeDispatchCount == 2);
+    QueueSubmitInfo submit{};
+    submit.cmdBuffer = command;
+    submit.signalFence = fence;
+    SC_REQUIRE(device.Submit(submit) && device.WaitForSync(fence, 10000));
+    const auto* mapped = device.MapBuffer(readback, 0, sizeof(results));
+    SC_REQUIRE(mapped);
+    std::memcpy(results.data(), mapped, sizeof(results));
+    device.UnmapBuffer(readback);
+
+    for (u32 i = 0; i < 2; ++i) {
+        const auto& result = results[i];
+        SC_REQUIRE(result.validity == (guard | (i ? 3u : 1u)));
+        const Pixel expectedAux = recon ? Pixel{half, half, half, 0} : poison;
+        for (u32 p = 0; p < grid * grid; ++p) {
+            Pixel expected{};
+            if (p == 0) expected = {one, half, quarter, one}; // cold measurement, then exact carry
+            if (i && p == 1) expected = {half, quarter, 0x3000, one}; // half weight against cleared history
+            SC_REQUIRE(result.tiles[p] == (recon ? expected : tilePoison));
+            SC_REQUIRE(result.aux[p] == expectedAux);
+            expected[1] = 0; // only direct expansion applies albedo
+            for (u32 y = 0; y < tile; ++y)
+                for (u32 x = 0; x < tile; ++x) {
+                    const u32 index = (p / grid * tile + y) * size + p % grid * tile + x;
+                    SC_REQUIRE(result.atlas[index] == (recon ? poison : expected));
+                }
+        }
+    }
+    device.DestroyCommandBuffer(command);
+    device.DestroySync(fence);
+    for (auto set : sets) device.DestroyDescriptorSet(set);
+    for (auto h : {staging, readback, cards, lookups, global, rayHits, validity, pages, stats, uniforms[0], uniforms[1]})
+        device.DestroyBuffer(h);
+    for (auto h : {albedo, depth, normal, aux[0], aux[1]}) device.DestroyTexture(h);
+    for (auto h : atlas) device.DestroyTexture(h);
+    for (auto h : tiles) device.DestroyTexture(h);
+    PRIMAL_LOG_STREAM(Info, "Test") << "[SC history] resolve=" << (recon ? "tile" : "direct")
+        << " cold_mask=1 warm_mask=3 carry=1 invalid=2";
+}
 } // namespace
 
 int main() {
@@ -373,5 +517,12 @@ int main() {
     Run(*device, clear, reconstruct, 3);
     reconstruct.Destroy(*device);
     clear.Destroy(*device);
+    const ResolveKernel resolve(*device, "SurfaceCacheIndirectResolve.comp", "surface_cache_indirect_resolve",
+        {D::SampledImage, D::StorageImage, D::SampledImage, D::StorageImage, D::UniformBuffer, D::UniformBuffer,
+         D::StorageBuffer, D::StorageBuffer, D::StorageBuffer, D::SampledImage, D::StorageBuffer, D::SampledImage,
+         D::SampledImage, D::StorageImage, D::StorageImage, D::SampledImage, D::StorageBuffer, D::StorageBuffer}, 8, 8);
+    RunResolve(*device, resolve, true);
+    RunResolve(*device, resolve, false);
+    resolve.Destroy(*device);
     return 0;
 }

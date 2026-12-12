@@ -1,4 +1,6 @@
 #include "Graphics/Lumen/SurfaceCache/SurfaceCacheOptionalAtlases.h"
+#include "Graphics/Lumen/SurfaceCache/SurfaceCacheHistory.h"
+#include "Graphics/Lumen/DDGISlotMap.h"
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +58,114 @@ struct Textures {
         ++destroyed;
     }
 };
+
+void CheckSubmittedHistory() {
+    using namespace primal::graphics::lumen;
+    SurfaceCacheHistory h;
+    auto begin = [&](u32 frame, u32 epoch = 7u) {
+        h.Begin(frame, DDGISlotsForFrame(frame).writeIndex, epoch);
+    };
+    // Delayed warm-up cannot create indirect history from a frame number.
+    for (u32 frame = 0; frame < 96; ++frame) {
+        begin(frame);
+        const auto slots = DDGISlotsForFrame(frame);
+        const auto feedback = DDGISlotsForFrame(frame + 1u).currentIndex;
+        CHECK(h.Lighting(feedback) == (frame >= 2));
+        CHECK(h.Indirect(slots.writeIndex) == (frame >= 93));
+        CHECK(h.Tiles(slots.previousIndex) == (frame >= 91));
+        CHECK(h.TileAux() == (frame >= 91));
+        h.RecordLighting();
+        if (frame >= 90) h.RecordIndirect(true);
+        CHECK(h.Tiles(slots.writeIndex) == (frame >= 93));
+        h.Submitted();
+        h.Cancel(); // start of the next graph must preserve acknowledged work
+    }
+    begin(96);
+    h.RecordLighting();
+    h.RecordIndirect(true);
+    h.Cancel();
+    h.Submitted(); // a late notification cannot resurrect a discarded recording
+    for (u32 i = 0; i < 3; ++i)
+        CHECK(!h.Lighting(i) && !h.Indirect(i) && !h.Tiles(i));
+    begin(96);
+    h.RecordLighting();
+    h.RecordIndirect(false); // direct expansion has no tile producer
+    h.Submitted();
+    CHECK(h.Indirect(0) && !h.TileAux());
+    begin(97);
+    h.RecordLighting();
+    h.Submitted(); // disabled solver or failed upload
+    CHECK(!h.Indirect(0) && h.Lighting(0) && h.Lighting(1));
+    begin(98);
+    h.Submitted(); // barriers alone cannot seed a lighting atlas
+    CHECK(!h.Lighting(0) && !h.Lighting(1) && !h.Lighting(2));
+    begin(99);
+    h.RecordLighting();
+    h.RecordIndirect(true);
+    h.Submitted();
+    begin(101); // skipped graph
+    CHECK(!h.Lighting(0) && !h.TileAux() && !h.Indirect(0));
+    h.RecordLighting();
+    h.RecordIndirect(true);
+    h.Submitted();
+    begin(102, 8); // same resources, reassigned pages
+    CHECK(!h.Lighting(2) && !h.TileAux() && !h.Indirect(2));
+    h.RecordLighting();
+    h.RecordIndirect(true);
+    h.InvalidateIndirect();
+    h.Submitted();
+    CHECK(h.Lighting(0) && !h.TileAux() && !h.Indirect(0));
+    begin(103, 8);
+    h.RecordLighting();
+    h.RecordIndirect(true);
+    begin(104, 8); // missing submission acknowledgment
+    CHECK(!h.Lighting(0) && !h.Lighting(1) && !h.TileAux());
+    h.RecordLighting();
+    h.RecordIndirect(true);
+    h.Reset(); // optional group retired before publication
+    h.Submitted();
+    CHECK(!h.Lighting(2) && !h.TileAux() && !h.Indirect(2));
+
+    begin(105);
+    h.RecordClear();
+    CHECK(!h.CanInspectIndirect(2));
+    h.Cancel();
+    CHECK(!h.CanInspectIndirect(2));
+    begin(105);
+    h.RecordClear();
+    h.Submitted();
+    CHECK(h.CanInspectIndirect(0) && h.CanInspectIndirect(1) && h.CanInspectIndirect(2));
+    CHECK(!h.Indirect(0) && !h.TileAux());
+    begin(106);
+    h.RecordLighting();
+    h.RecordIndirect(true);
+    h.Submitted();
+    CHECK(h.Indirect(1));
+    h.InvalidateIndirect();
+    CHECK(!h.CanInspectIndirect(1) && h.CanInspectIndirect(0) && h.CanInspectIndirect(2));
+
+    struct FakeDevice {
+        u32 released{};
+        void DestroyBuffer(ResourceHandle h) { CHECK(h < 3); released |= 1u << h; }
+    } device;
+    SurfaceCacheBufferSeeds seeds;
+    ResourceHandle hits = 0, triangles = 1, validity = 2;
+    seeds.hits = hits;
+    seeds.triangles = triangles;
+    seeds.validity = validity;
+    seeds.Submitted();
+    seeds.Discard(device, hits, triangles, validity);
+    CHECK(device.released == 0 && hits == 0 && triangles == 1 && validity == 2);
+    seeds.hits = hits;
+    seeds.validity = validity;
+    seeds.Discard(device, hits, triangles, validity);
+    CHECK(device.released == 5 && triangles == 1);
+    CHECK(hits == handles::INVALID_RESOURCE && validity == handles::INVALID_RESOURCE);
+    seeds.triangles = triangles;
+    triangles = 7; // ownership transferred, never release the replacement
+    seeds.Discard(device, hits, triangles, validity);
+    CHECK(device.released == 5 && triangles == 7);
+}
 
 void CheckFailures() {
     for (u32 ordinal = 1; ordinal <= 6; ++ordinal) {
@@ -210,8 +320,10 @@ void CheckPageClearSubmission() {
     CHECK(owner.Sync(device, device.size, true, 2, 5));
     pages.Recorded(8);
     owner.ClearRecorded();
+    CHECK(pages.HasRecordedClear() && owner.HasRecordedClear());
     pages.CancelRecording();
     owner.CancelRecording();
+    CHECK(!pages.HasRecordedClear() && !owner.HasRecordedClear());
     CHECK(!pages.NeedsClear(7) && pages.NeedsClear(8) && owner.NeedsClear());
     // Untracked hosts also require an actual recording before acknowledgement.
     pages.OnRecordingSubmitted();
@@ -222,6 +334,23 @@ void CheckPageClearSubmission() {
     pages.OnRecordingSubmitted();
     owner.OnRecordingSubmitted();
     CHECK(!pages.NeedsClear(8) && !owner.NeedsClear());
+    CHECK(!pages.NeedsClear(8, true));
+    pages.RecordLighting();
+    pages.CancelRecording();
+    CHECK(!pages.NeedsClear(8, true));
+    pages.RecordLighting();
+    pages.OnRecordingSubmitted();
+    CHECK(!pages.NeedsClear(8) && pages.NeedsClear(8, true));
+    pages.Recorded(8);
+    pages.CancelRecording();
+    CHECK(pages.NeedsClear(8, true)); // discarded transition is retried
+    pages.Recorded(8);
+    pages.OnRecordingSubmitted();
+    CHECK(!pages.NeedsClear(8, true)); // no repeated clear in steady state
+    pages.Recorded(8);
+    pages.RecordLighting();
+    pages.OnRecordingSubmitted();
+    CHECK(pages.NeedsClear(8, true)); // LightEval follows the clear
     pages.Recorded(9);
     pages.Invalidate();
     pages.OnRecordingSubmitted();
@@ -327,6 +456,7 @@ void CheckRetirement(bool trace) {
 } // namespace
 
 int main() {
+    CheckSubmittedHistory();
     CheckFailures();
     CheckRecovery();
     CheckPageClearPreflight();

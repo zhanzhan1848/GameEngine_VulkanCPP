@@ -4233,35 +4233,67 @@ void TestVulkanSponzaRenderGraph::Run() {
     submitInfo.waitSemaphore = imageAvailable;
     submitInfo.signalSemaphore = renderDoneSem;
     submitInfo.signalFence = renderSystem_.GetFrameFence(frameIdx);
+    // Test-only injection. Discard a completely encoded Vulkan command
+    // before Submit so no queue or fence can be credited with this work.
+    static const char* const discardMode = std::getenv("PRIMAL_P1_TEST_DISCARD");
+    const bool discardTest = discardMode && *discardMode && std::strcmp(discardMode, "0") != 0;
+    bool discard = false;
+    if (discardTest) {
+        const bool first = std::strcmp(discardMode, "first") == 0;
+        const bool activation = std::strcmp(discardMode, "activation") == 0;
+        if (device_->GetPlatform() != RHIPlatform::Vulkan || (!first && !activation) ||
+            (activation && !EnvEnabled("PRIMAL_P1_INDIRECT_RECOVERY"))) std::_Exit(2);
+        const auto* sc = pipeline_->GetSurfaceCachePass();
+        discard = first ? beforePipelineFrame == 0 :
+            (sc && sc->HasGenerationClearSet() && pipeline_->ResourceSubmissions().Submitted() != 0);
+        if (discard) {
+            if (!varianceCommandEnded || !sc || !sc->IsInitialized() || !sc->HasRecordedAtlasClear() ||
+                sc->GetLightingAtlas(static_cast<u32>(beforePipelineFrame)) == handles::INVALID_RESOURCE) {
+                PRIMAL_LOG_STREAM(Error, "Render") << "[P1Discard] missing recorded Surface Cache clear" << std::endl;
+                std::_Exit(2);
+            }
+            PRIMAL_LOG_STREAM(Info, "Render") << "[P1Discard] before_submit frame=" << beforePipelineFrame
+                << " ticket=" << pipeline_->ResourceSubmissions().Submitted()
+                << " generation_clear=" << int(sc->HasGenerationClearSet()) << std::endl;
+            std::fflush(stderr);
+        }
+    }
+
     const auto submitStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
-    bool submitted=false;
-        { primal::graphics::cpu_stall_audit::Scope phase("frame.submit");submitted=varianceCommandEnded && device_->Submit(submitInfo); }
-    if (!submitted && (lumencompare::enabled || recreate_.enabled)) {
-        PRIMAL_LOG_STREAM(Error, "Render") << "[LUMEN_COMPARE] frame submission failed" << std::endl;
-        std::_Exit(7);
+    bool submitted = false;
+    {
+        primal::graphics::cpu_stall_audit::Scope phase("frame.submit");
+        submitted = varianceCommandEnded && !discard && device_->Submit(submitInfo);
     }
     cpuAudit.SubmitResult(submitted);
+    if (!submitted && !discard) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SponzaRun] frame submission failed, frame=" << frameCount_
+            << " ended=" << int(varianceCommandEnded) << std::endl;
+    }
+    // Records the failed attempt (and may terminate a traced run). D3D12
+    // retains its existing uncertain-submit handling in the pipeline.
     primal::test::LifetimeCapture().AfterSubmit(*pipeline_, frameIdx, submitInfo.signalFence, submitted);
     if (auto* const passTimestampEntry=pass_timestamp::GetEntry())
         passTimestampEntry->Commit(frameIdx,cmdHandle,submitInfo.signalFence,frameCount_,passTimestampTicket,varianceCommandEnded,submitted);
     pipeline_->CommitVarianceFenceFrame(frameIdx,cmdHandle,submitInfo.signalFence,frameCount_,varianceSubmissionTicket,submitted && varianceCommandEnded);
+    if (!submitted) {
+        // The recorded image transitions never ran. Neither presenting the
+        // acquired image nor reusing the next frame slot is a recovery.
+        if (discard) {
+            PRIMAL_LOG_STREAM(Info, "Render") << "[P1Discard] rejected ticket="
+                << pipeline_->ResourceSubmissions().Submitted() << " can_record="
+                << int(pipeline_->CanRecordFrame()) << std::endl;
+        }
+        std::fflush(stderr);
+        std::_Exit(7);
+    }
     const double submitMs = timingEnabled ? std::chrono::duration<double,std::milli>(FrameClock::now()-submitStart).count() : 0.0;
     const auto presentStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
-    // R12-3.2：submit 失败 fail-closed。此前 submitted 只被记账、从不检查——
-    // submitImpl 失败（device lost / 驱动错误）时 renderDoneSem 永不被 signal，
-    // EndFrame(renderDoneSem) 仍带着它去 Present（等待一个永远不会 signal 的
-    // semaphore，驱动侧行为未定义，是显存耗尽场景下的候选崩溃/挂死路径）。
-    // 失败帧改走无信号量 Present（旧 X1 前路径）：跳过 GPU-GPU 同步但不制造
-    // 悬空 semaphore 等待；槽位推进与 GC 照常。设备真实失效时后续帧的
-    // acquire/submit 会继续报错并最终由 watchdog 收口。
-    if (submitted) {
-        if (device_->GetPlatform()==RHIPlatform::Vulkan) static_cast<VulkanDevice*>(device_)->SetDisplayAuditFrame(frameCount_);
-        { primal::graphics::cpu_stall_audit::Scope phase("frame.end");renderSystem_.EndFrame(renderDoneSem); }
-    } else {
-        std::cerr << "[SponzaRun] frame " << frameCount_
-                  << " submit FAILED — presenting without render-done semaphore (fail-closed; check stderr above for the vkQueueSubmit error)" << std::endl;
-        { primal::graphics::cpu_stall_audit::Scope phase("frame.end");renderSystem_.EndFrame(); }
+    if (discardTest) {
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P1Discard] present frame=" << beforePipelineFrame << std::endl;
     }
+    if (device_->GetPlatform()==RHIPlatform::Vulkan) static_cast<VulkanDevice*>(device_)->SetDisplayAuditFrame(frameCount_);
+    { primal::graphics::cpu_stall_audit::Scope phase("frame.end");renderSystem_.EndFrame(renderDoneSem); }
     const double presentMs = timingEnabled ? std::chrono::duration<double,std::milli>(FrameClock::now()-presentStart).count() : 0.0;
     if (auto* replay = p0_burst::Active()) replay->Submitted(p0_burst_checked_device(device_), cmd, frameCount_, submitted);
     // The host finished EndFrame. This is not a physical display timestamp.

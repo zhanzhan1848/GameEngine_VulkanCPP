@@ -767,9 +767,11 @@ TestResult TestVulkanStandardPipelineRender_NonEditor() {
     // the SDF empty, so GI collapses to the floor constant. Render a warmup
     // sequence and measure the settled state.
     for (int warm = 0; warm < 30; ++warm) {
+        const auto before = pipeline.GetFrameCount();
         pipeline.Render(scene, view, renderTarget, rtDesc);
+        TEST_ASSERT(pipeline.GetFrameCount() == before + 1, "Vulkan warmup frame was not completed");
     }
-    std::cout << "[Part26] Render() x31 returned (30 GI warmup frames)." << std::endl;
+    std::cout << "[Part26] Render() completed 30 GI warmup frames." << std::endl;
 
     // === Quantitative attribution dumps: deferred(direct) / gather(GI) / final ===
     {

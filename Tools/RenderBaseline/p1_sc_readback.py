@@ -15,6 +15,16 @@ SIDE = 64
 SIZE = SIDE * SIDE * 8
 CLEAR = tuple(f"clear-{i}" for i in range(6))
 RECONSTRUCT = ("output", "previous")
+TILES = ("tile-output", "tile-previous")
+TILE_SIZE, STRIDE = 8, 4  # Verified on the producer alongside the absolute frame clock.
+TILE_REGIONS = tuple((x // TILE_SIZE, y // TILE_SIZE) for x, y in REGIONS)
+TILE_SIDE = SIDE // TILE_SIZE
+
+
+def _windows(role):
+    regions, side = (TILE_REGIONS, TILE_SIDE) if role in TILES else (REGIONS, SIDE)
+    for i, (x, y) in enumerate(regions):
+        yield f"{role}.{i}", x, y, side
 
 
 def configure(settings: dict, folder: Path, warmup: int, active: int, generations: int) -> None:
@@ -23,14 +33,14 @@ def configure(settings: dict, folder: Path, warmup: int, active: int, generation
     settings.pop("SPONZA_TIMING_ONLY", None)
     frames = [warmup + 1 + g * (active + 1) + step for g in range(generations)
               for step in range(active) if step != 1]
-    windows = [f"{PASS}/{role}.{i}@{x},{y},{SIDE},{SIDE}" for role in CLEAR + RECONSTRUCT
-               for i, (x, y) in enumerate(REGIONS)]
+    windows = [f"{PASS}/{name}@{x},{y},{side},{side}" for role in CLEAR + RECONSTRUCT + TILES
+               for name, x, y, side in _windows(role)]
     settings.update(LUMEN_COMPARE_DIR=str(folder / "roi"), LUMEN_COMPARE_RAW_STARTUP="1",
                     LUMEN_COMPARE_PASSES=PASS, LUMEN_COMPARE_FRAMES=",".join(map(str, frames)),
                     LUMEN_COMPARE_TEXTURE_ROIS=";".join(windows))
 
 
-def _read_frame(root: Path, ticket: int, gi_frame: int, roles: dict[str, int]) -> tuple[dict, dict]:
+def _read_frame(root: Path, ticket: int, gi_frame: int, roles: dict[str, int | None]) -> tuple[dict, dict]:
     directory = root / f"frame-{ticket}"
     metadata = (directory / "capture.json").read_bytes()
     capture = json.loads(metadata)
@@ -41,16 +51,23 @@ def _read_frame(root: Path, ticket: int, gi_frame: int, roles: dict[str, int]) -
             not isinstance(capture.get("resources"), list)):
         raise ValueError(f"ticket {ticket}: wrong capture clock or incomplete queue readback")
     files, raw = set(), {}
-    pending = {f"{role}.{i}": (handle, x, y) for role, handle in roles.items()
-               for i, (x, y) in enumerate(REGIONS)}
+    pending = {name: (role, x, y, side) for role in roles for name, x, y, side in _windows(role)}
     for item in capture["resources"]:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str) or item["name"] not in pending:
             raise ValueError(f"ticket {ticket}: duplicate or unexpected observation")
         name, filename = item["name"], item.get("file")
-        handle, x, y = pending.pop(name)
+        role, x, y, side = pending.pop(name)
+        # Persistent tile textures are outside the optional atlas ledger.
+        # Learn a slot only from its first output, then pin it across generations.
+        if role == "tile-output" and roles[role] is None:
+            handle = item.get("physical")
+            if type(handle) is not int or not 0 <= handle < (1 << 64) - 1:
+                raise ValueError(f"ticket {ticket}: invalid tile identity")
+            roles[role] = handle
+        size = side * side * 8
         # DataFormat::RGBA16_Float, tight rows after Drain.
-        expected = dict(physical=handle, source_x=x, source_y=y, source_offset=0,
-                        width=SIDE, height=SIDE, depth=1, format=55, bpp=8, bytes=SIZE)
+        expected = dict(physical=roles[role], source_x=x, source_y=y, source_offset=0,
+                        width=side, height=side, depth=1, format=55, bpp=8, bytes=size)
         if (item.get("pass") != PASS or item.get("status") != "captured" or
                 any(type(item.get(key)) is not int or item[key] != value for key, value in expected.items()) or
                 not isinstance(filename, str) or not re.fullmatch(r"pass-\d+-resource-\d+-v\d+\.raw", filename)
@@ -58,7 +75,7 @@ def _read_frame(root: Path, ticket: int, gi_frame: int, roles: dict[str, int]) -
             raise ValueError(f"ticket {ticket}: invalid {name} binding, format, ROI or file")
         files.add(filename)
         path = directory / filename
-        if path.stat().st_size != SIZE:
+        if path.stat().st_size != size:
             raise ValueError(f"ticket {ticket}: incorrect {name} byte count")
         raw[name] = path.read_bytes()
     if pending:
@@ -82,6 +99,38 @@ def _radiance(payload: bytes, ticket: int) -> dict:
     return dict(valid_pixels=valid, lit_pixels=lit)
 
 
+def _tile_carry(ticket: int, output: bytes, previous: bytes | None, older: bytes | None,
+                old_slot: bytes | None) -> dict:
+    # Resolve.comp uses the linear probe index, independent of GI age.
+    phase = (ticket - 1) % STRIDE
+    carried = distinct = isolated = 0
+    for offset in range(0, len(output), 8):
+        region, index = divmod(offset // 8, TILE_SIDE ** 2)
+        x, y = TILE_REGIONS[region]
+        probe = (y + index // TILE_SIDE) * (2048 // TILE_SIZE) + x + index % TILE_SIDE
+        if probe % STRIDE == phase:
+            continue
+        pixel = slice(offset, offset + 8)
+        if previous is None:
+            if any(output[pixel]):
+                raise ValueError(f"ticket {ticket}: nonzero cold tile outside refresh phase")
+            isolated += int(old_slot is not None and any(old_slot[pixel]))
+            continue
+        if output[pixel] != previous[pixel]:
+            raise ValueError(f"ticket {ticket}: tile carry differs from N-1")
+        if max(struct.unpack_from("<3e", output, offset)) > 0:
+            carried += 1
+            # At the same coordinate, neither a two-frame lag nor leaving
+            # the rotating write slot untouched would produce these bytes.
+            if older is not None and old_slot is not None and output[pixel] not in (older[pixel], old_slot[pixel]):
+                distinct += 1
+    if previous is not None and not carried:
+        raise ValueError(f"ticket {ticket}: no lit tile carry")
+    if previous is None and old_slot is not None and not isolated:
+        raise ValueError(f"ticket {ticket}: no distinguishable cold tile reset")
+    return dict(phase=phase, lit_carry=carried, distinct_carry=distinct, reset_from_old_slot=isolated)
+
+
 def check(folder: Path, groups: list[dict]) -> dict:
     """Correlate physical texture handles with the already checked per-ticket histories."""
     root = folder / "roi"
@@ -89,6 +138,8 @@ def check(folder: Path, groups: list[dict]) -> dict:
     submitted = {row["ticket"]: row for row in events if row["event"] == "submitted"}
     created = {row["id"]: row for row in events if row["event"] == "resource" and row["kind"] == 0}
     frames, observed = set(), []
+    tile_handles, slot_bytes = {}, {}
+    atlas_handles = {row["rhi_backing"] ^ (1 << 63) for row in created.values()}
     for group in groups:
         generation, first, last = group["generation"], group["first_ticket"], group["last_ticket"]
         # Sync creates NoDirect[0..2] then Indirect[0..2]. The ledger uses
@@ -104,21 +155,39 @@ def check(folder: Path, groups: list[dict]) -> dict:
         frames.add(first)
         record = dict(generation=generation, handles=group["handles"], clear=receipt, reconstruct=[])
         previous = None
+        prior_tile = older_tile = None
         for ticket in range(first + 2, last + 1):
             # DDGISlotsForFrame uses the absolute zero-based render frame.
             slot = (ticket - 1) % 3
             roles = dict(output=physical[3 + slot], previous=physical[3 + (slot + 2) % 3])
-            data, receipt = _read_frame(root, ticket, submitted[ticket]["gi_frame"], roles)
             cold = previous is None
+            roles["tile-output"] = tile_handles.get(slot)
+            if not cold:
+                roles["tile-previous"] = tile_handles[(slot + 2) % 3]
+            data, receipt = _read_frame(root, ticket, submitted[ticket]["gi_frame"], roles)
             if data["previous"] != (clear[CLEAR[3 + (slot + 2) % 3]] if cold else previous):
                 raise ValueError(f"ticket {ticket}: stale or wrong N-1 atlas bytes")
             receipt.update(slot=slot, cold=cold, **_radiance(data["output"], ticket))
+            tile_handles[slot] = roles["tile-output"]
+            if len(set(tile_handles.values())) != len(tile_handles) or tile_handles[slot] in atlas_handles:
+                raise ValueError(f"ticket {ticket}: aliased tile slot")
+            if data.get("tile-previous") != prior_tile:
+                raise ValueError(f"ticket {ticket}: stale or wrong N-1 tile bytes")
+            tile = data["tile-output"]
+            receipt["tile"] = {**_radiance(tile, ticket),
+                               **_tile_carry(ticket, tile, prior_tile, older_tile, slot_bytes.get(slot))}
+            older_tile, prior_tile = prior_tile, tile
+            slot_bytes[slot] = tile
             previous = data["output"]
             frames.add(ticket)
             record["reconstruct"].append(receipt)
+        if not any(r["tile"]["distinct_carry"] for r in record["reconstruct"]):
+            raise ValueError(f"generation {generation}: no lit carry distinct from N-2 and old write slot")
         observed.append(record)
     if {path.name for path in root.glob("frame-*")} != {f"frame-{t}" for t in frames}:
         raise ValueError("unexpected capture outside the recovery schedule")
-    return dict(schema=1, scope="Vulkan SC RGBA16F ROI after clear and reconstruction, including bound N-1 atlas",
+    return dict(schema=2, scope="Vulkan SC RGBA16F ROI after clear and reconstruction, bound N-1 atlas and tile carry",
                 regions=[[x, y, SIDE, SIDE] for x, y in REGIONS], generations=observed,
+                tile_regions=[[x, y, TILE_SIDE, TILE_SIDE] for x, y in TILE_REGIONS], refresh_stride=STRIDE,
+                tile_carry_observed=True, refreshed_ema_verified=False,
                 full_atlas_verified=False, tile_history_consumption_verified=False, performance="unmeasured")

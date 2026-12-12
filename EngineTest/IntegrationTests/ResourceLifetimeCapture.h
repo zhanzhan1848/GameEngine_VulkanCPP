@@ -21,8 +21,8 @@ class ResourceLifetimeCapture {
     Sample sample_{};
     std::ofstream out_;
     u32 cycles_{}, cycle_{}, step_{};
-    bool timing_{}, tracking_{}, indirectRecovery_{};
-    u32 recoveryGIFrame_{};
+    bool timing_{}, tracking_{}, indirectRecovery_{}, legacyHistory_{};
+    u32 beforeGIFrame_{};
     using Cycle = graphics::diagnostics::ResourceLifetimeCycle;
     Cycle script_;
     static constexpr u32 warmup = Cycle::warmup, steps = Cycle::steps;
@@ -65,16 +65,27 @@ class ResourceLifetimeCapture {
              << ",\"sc_effective\":" << switches.effectiveOnDemandSurfaceCache
              << ",\"nanite_requested\":" << switches.requestedOnDemandNanite
              << ",\"nanite_effective\":" << switches.effectiveOnDemandNanite;
-        if (indirectRecovery_ && std::strcmp(event, "submitted") == 0) {
+        if (!std::strcmp(event, "submit_failed")) out_ << ",\"can_record\":" << pipeline.CanRecordFrame();
+        if ((indirectRecovery_ || legacyHistory_) && std::strcmp(event, "submitted") == 0) {
             const auto* pass = pipeline.GetSurfaceCachePass();
             if (!pass) std::_Exit(7);
             const auto& counts = pass->GetIndirectDispatchCounts();
-            out_ << ",\"gi_frame\":" << recoveryGIFrame_
+            if (legacyHistory_) {
+                out_ << ",\"world_lights\":" << pass->UsesWorldLights()
+                     << ",\"has_clear_set\":" << pass->HasGenerationClearSet()
+                     << ",\"debug_slot\":" << pipeline.GetP1DebugSlot();
+            }
+            out_ << ",\"gi_frame\":" << beforeGIFrame_
                  << ",\"gi_warmup\":" << graphics::lumen::GIWarmupFrames()
                  << ",\"indirect_dispatches\":{\"trace\":" << counts.trace
                  << ",\"resolve\":" << counts.resolve << ",\"reconstruct\":" << counts.reconstruct
                  << ",\"cold_resolve\":" << counts.coldResolve
-                 << ",\"warm_resolve\":" << counts.warmResolve << "}";
+                 << ",\"warm_resolve\":" << counts.warmResolve;
+            if (legacyHistory_) {
+                out_ << ",\"light_history_reads\":" << counts.lightHistoryReads
+                     << ",\"light_history_suppressed\":" << counts.lightHistorySuppressed;
+            }
+            out_ << "}";
         }
         for (const auto owner : {ResourceOwner::SurfaceCache, ResourceOwner::Nanite}) {
             const auto& stats = pipeline.GetResourceLedger().GetOwnerStats(owner);
@@ -132,6 +143,11 @@ public:
                 !out_.is_open() || !Enabled("PRIMAL_P1_SC") || !Enabled("PRIMAL_P1_NANITE")) std::_Exit(7);
         }
         indirectRecovery_ = Enabled("PRIMAL_P1_INDIRECT_RECOVERY");
+        legacyHistory_ = Enabled("PRIMAL_P1_LEGACY_HISTORY");
+        if (legacyHistory_ && (cycles_ || indirectRecovery_ || !out_.is_open() ||
+            Enabled("PRIMAL_P1_SC") || Enabled("PRIMAL_P1_NANITE") || Enabled("PRIMAL_P1_PAGE_DRAW") ||
+            Enabled("PRIMAL_P1_RECREATE") || device.GetPlatform() != graphics::rhi::RHIPlatform::Vulkan))
+            std::_Exit(7);
         if (indirectRecovery_ && (cycles_ || !out_.is_open() || !Enabled("PRIMAL_P1_SC") ||
             !Enabled("PRIMAL_P1_NANITE") || Enabled("PRIMAL_P1_PAGE_DRAW") ||
             device.GetPlatform() != graphics::rhi::RHIPlatform::Vulkan)) std::_Exit(7);
@@ -150,8 +166,8 @@ public:
         }
         const auto submitted = pipeline.ResourceSubmissions().Submitted();
         using graphics::PassDebugView;
+        if (legacyHistory_ || indirectRecovery_) beforeGIFrame_ = pipeline.GetGIFrameIndex();
         if (indirectRecovery_) {
-            recoveryGIFrame_ = pipeline.GetGIFrameIndex();
             if (submitted < recoveryWarmup) return;
             cycle_ = 1 + u32((submitted - recoveryWarmup) / (recoveryOn + 1));
             step_ = u32((submitted - recoveryWarmup) % (recoveryOn + 1));
