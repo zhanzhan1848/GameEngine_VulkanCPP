@@ -1867,7 +1867,8 @@ void StandardRenderPipeline::InvalidateDiscardedSurfaceState() {
     requires_recording_rebuild_ = true;
     PRIMAL_LOG_STREAM(Error, "Render") << "Discarded "
         << (platform == RHIPlatform::Vulkan ? "Vulkan" : "D3D12")
-        << " graphics recording requires pipeline recreation" << std::endl;
+        << (recorded_surface_cache_ ? " Surface Cache" : " HZB")
+        << " recording requires pipeline recreation" << std::endl;
 }
 
 void StandardRenderPipeline::RejectNaniteRecording(u32 slot) {

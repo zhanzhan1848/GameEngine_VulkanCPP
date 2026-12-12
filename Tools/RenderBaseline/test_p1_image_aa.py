@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from Tools.RenderBaseline import p1_image_aa as aa
-from Tools.RenderBaseline.test_p1_stress import trace, write_trace
+from Tools.RenderBaseline.test_p1_stress import stable_log, trace, write_trace
 
 
 def pixels(delta):
@@ -54,6 +54,8 @@ class AASplit(unittest.TestCase):
         self.calls.append(case)
         if case != "A":
             self.assertEqual(aa.native.digest(self.freeze), self.digest)
+        if env.get("PRIMAL_P1_STABLE_COMPACTION") == "1":
+            print(stable_log("metal"), file=stdout)
         print("[TestModularPipeline] Loaded 393 meshes\n[TestModularPipeline] Added 393 proxies\n"
               "[MetalSponza] device=Test\n[P1] sc_on_demand requested=1 effective=0 atlas_ledger_live=6 ok\n"
               f"[TestModularPipeline] Loaded 1 lights from {env['PRIMAL_TEST_LIGHT_FILE']}\n"
@@ -115,6 +117,39 @@ class AASplit(unittest.TestCase):
         aa.native.write_json(self.freeze, info)
         self.assertEqual(aa.main(self.verify[:-1] + [aa.native.digest(self.freeze)]), 2)
         self.assertEqual(self.calls, ["A"] * 6)
+
+    def test_stable_order_separate_calibration_and_replay(self):
+        self.assertEqual(aa.main(self.verify + ["--stable-order"]), 2)
+        self.assertEqual(self.calls, ["A"] * 6)
+        self.freeze = self.freeze.parent.parent / "stable-cal" / "freeze.json"
+        self.inputs["order_profile"] = aa.order_profile("metal")
+        binary = self.inputs["binary"]
+        self.assertEqual(aa.main(["calibrate", "--backend", "metal", "--binary", binary,
+                                  "--out", str(self.freeze.parent), "--stable-order"]), 0)
+        frozen = aa.read(self.freeze)
+        self.assertEqual((frozen["scope"], len(frozen["pairs"])), (aa.STABLE_SCOPE, 15))
+        self.digest = aa.native.digest(self.freeze)
+        common = ["--out", str(self.blind), "--calibration", str(self.freeze), "--sha256", self.digest]
+        verify = ["verify", "--binary", binary, *common]
+        self.assertEqual(aa.main(verify), 2)
+        self.assertEqual(aa.main(verify + ["--stable-order"]), 0)
+        self.assertEqual(aa.main(["replay", *common]), 2)
+        self.assertEqual(aa.main(["replay", *common, "--stable-order"]), 0)
+        self.assertEqual(self.calls, ["A"] * 12 + list(aa.BLIND))
+        report = aa.read(self.blind / "report.json")
+        self.assertFalse(report["p1_signed_off"])
+        self.assertEqual(report["scope"], aa.STABLE_SCOPE)
+        self.assertEqual(report["sc_fallback_samples"], ["SC", "both"])
+        self.assertEqual(report["scene"]["order_evidence"]["ddgi_history"], "unmeasured")
+        with self.assertRaises(ValueError):
+            aa.replay_blind(self.blind, self.freeze, self.digest)
+        with patch.object(aa, "order_profile", return_value={"script_sha256": {"p1_image_aa.py": "b"*64}}):
+            self.assertEqual(aa.main(["replay", *common, "--stable-order"]), 2)
+        run = self.blind / "SC/run.json"
+        changed = aa.read(run)
+        del changed["environment"]["PRIMAL_P1_STABLE_COMPACTION"]
+        aa.native.write_json(run, changed)
+        self.assertEqual(aa.main(["replay", *common, "--stable-order"]), 2)
 
     def test_reused_evidence_and_mixed_sets_rejected(self):
         cal = self.freeze.parent

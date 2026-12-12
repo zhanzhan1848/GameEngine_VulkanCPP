@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 import math
 import os
@@ -430,6 +431,113 @@ def check_resolve_variant(log: str, ema: bool) -> None:
         raise ValueError("wrong tile EMA shader variant or readback configuration")
 
 
+def stable_order_settings(backend: str) -> dict:
+    settings = {"PRIMAL_P1_STABLE_COMPACTION": "1"}
+    if backend == "vulkan":
+        settings.update(PRIMAL_DDGI_HISTORY_CPU_AUDIT="1", DDGI_VARIANCE_FENCE_AUDIT="1",
+                        PRIMAL_DDGI_VARIANCE_FENCED="source-frame",
+                        PRIMAL_DDGI_VARIANCE_FENCE_STRICT_EXPERIMENT="1")
+    elif backend != "metal":
+        raise ValueError("unsupported stable order backend")
+    return settings
+
+
+def stable_order_profile(backend: str) -> dict:
+    scripts = (Path(__file__), Path(native.__file__))
+    return dict(mode="stable_order_v1", environment=stable_order_settings(backend),
+                script_sha256={path.name: native.digest(path) for path in scripts})
+
+
+def stable_order_evidence(output: str, backend: str) -> dict:
+    """Check the selected entry and independently join source tickets to native frame slots."""
+    lines = output.splitlines()
+    entries = [line for line in lines if "[P1Compaction]" in line]
+    if entries != ["[P1Compaction] entry=stage6_compact_stable group=64 capacity=100000"]:
+        raise ValueError("missing or unexpected stable compaction entry")
+    result = dict(entry=entries[0], ddgi_history="unmeasured")
+    if backend == "metal":
+        return result
+    if backend != "vulkan":
+        raise ValueError("unsupported stable order backend")
+    validation_evidence(output)
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate DDGI audit field")
+        return fields
+
+    frames = IMAGE_WARMUP + 1
+    rows = [json.loads(line.removeprefix("[CPU_STALL_AUDIT] "), object_pairs_hook=unique_fields)
+            for line in lines if line.startswith("[CPU_STALL_AUDIT]")]
+    certs = [line for line in lines if "[DDGIVarianceFenceExperiment]" in line]
+    if (len(rows) != frames or len(certs) != frames - 5 or
+            "falling back to the legacy" in output or "status=source-miss" in output):
+        raise ValueError("incomplete strict DDGI audit or legacy fallback")
+    generation = None
+    history = hashlib.sha256()
+    for i, row in enumerate(rows):
+        where = f"DDGI frame {i}"
+        if not isinstance(row, dict):
+            raise ValueError(f"{where}: malformed frame")
+        checks = ("slot_completed", "begin_ok", "submit_called", "submit_ok", "frame_complete")
+        native._check_counts(row, checks + ("frame", "slot", "slot_serial", "source_digest", "scene_epoch"), where)
+        if (row["frame"] != i or row["slot"] != i % 3 or row["slot_serial"] != i // 3 + 1 or
+                not all(row[k] == 1 for k in checks) or row.get("overflow") is not False or
+                not row["source_digest"] or not row["scene_epoch"] or
+                row.get("hash_schema") != "fnv1a64-le-u32-v1"):
+            raise ValueError(f"{where}: wrong frame, slot, completion or scene")
+        volumes = row.get("history")
+        if (not isinstance(volumes, list) or len(volumes) != 1 or
+                not isinstance(volumes[0], dict) or volumes[0].get("volume") != "Near"):
+            raise ValueError(f"{where}: expected one Near history")
+        near = volumes[0]
+        native._check_counts(near, ("volume_frame", "gi_frame", "slot", "mode", "probe_count", "rays_per_probe",
+                                    "updates", "budget", "list_ok", "seed_valid", "volume_uploaded", "scores_valid",
+                                    "ready", "variance_fenced", "variance_accepted", "variance_confirmed",
+                                    "variance_skip", "map_ok", "ring_slot", "ring_recorded", "ring_recorded_native",
+                                    "variance_source_frame", "variance_source_native", "variance_source_ticket",
+                                    "variance_completed_serial", "max_hash", "score_hash", "list_hash", "age_hash",
+                                    "seed_hash"), where)
+        if (near["volume_frame"] != i or near["gi_frame"] != i or near["slot"] != row["slot"] or
+                not all(near[k] == 1 for k in ("list_ok", "seed_valid", "volume_uploaded", "variance_fenced")) or
+                (near["mode"], near["probe_count"], near["rays_per_probe"]) != (7, 882, 128) or
+                near["ready"] != int(i >= 5) or near["scores_valid"] != int(i >= 2) or
+                near["updates"] != (0 if i < 2 else 220) or (i >= 2 and near["budget"] != 220)):
+            raise ValueError(f"{where}: unexpected Near workload")
+        history.update(json.dumps([row["scene_epoch"], row["source_digest"], near],
+                                  sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+        if i < 5:
+            if (near["variance_accepted"] or near["variance_confirmed"] or near["map_ok"] or
+                    near["variance_skip"] != (5 if i < 2 else 6)):
+                raise ValueError(f"{where}: unexpected history during warmup")
+            continue
+        source = rows[i - 2]
+        if (near["variance_accepted"] != 1 or near["variance_confirmed"] != 1 or near["map_ok"] != 1 or
+                near.get("copy_completion") != "certified" or near["variance_skip"] != 0 or
+                any(near[k] != i - 2 for k in ("variance_source_frame", "variance_source_native",
+                                               "ring_recorded", "ring_recorded_native")) or
+                near["variance_source_ticket"] != i - 1 or near["variance_completed_serial"] != source["slot_serial"] or
+                near["ring_slot"] != source["slot"] or source["scene_epoch"] != row["scene_epoch"] or
+                source["source_digest"] != row["source_digest"]):
+            raise ValueError(f"{where}: invalid N-2 history")
+        certificate = certs[i - 5]
+        if generation is None:
+            match = re.search(r" generation=([1-9]\d*) ", certificate)
+            if not match:
+                raise ValueError(f"{where}: missing source generation")
+            generation = int(match[1])
+        expected = (f"[DDGIVarianceFenceExperiment] volume='' frame={i} status=source-certified miss_streak=0 "
+                    f"source_frame={i - 2} source_ticket={i - 1} source_native={i - 2} source_slot={source['slot']} "
+                    f"completion_serial={source['slot_serial']} scene_epoch={source['scene_epoch']} "
+                    f"source_digest={source['source_digest']} generation={generation} ring_ready=true source_mismatch=false")
+        if certificate != expected:
+            raise ValueError(f"{where}: source certificate mismatch")
+    result["ddgi_history"] = dict(frames=frames, certificates=len(certs), generation=generation,
+                                  near_sha256=history.hexdigest())
+    return result
+
+
 def settings_for(args: argparse.Namespace, name: str, folder: Path) -> dict:
     sc, nanite = native.CASES[name]
     settings = dict(native.V5_VULKAN if args.backend == "vulkan" else native.V5_METAL)
@@ -440,6 +548,10 @@ def settings_for(args: argparse.Namespace, name: str, folder: Path) -> dict:
                     SPONZA_MAX_FRAMES=str(args.frames), SPGI_CAM_LOCK="1", PRIMAL_FIXED_DT="0.016")
     if args.backend == "vulkan":
         settings["RHI_TEST_PLATFORM"] = "vulkan"
+    if getattr(args, "stable_order", False):
+        if not args.images:
+            raise ValueError("stable order requires an image capture")
+        settings.update(stable_order_settings(args.backend))
     if args.images:
         settings.pop("SPONZA_TIMING_ONLY", None)
         # Vulkan checks frameCount_ before increment, Metal checks it after increment.
@@ -483,6 +595,8 @@ def collect(args: argparse.Namespace, name: str, sample: str) -> dict:
             raise ValueError("missing adapter identity")
         scene["v5"] = native.v5_observation(output, args.backend, settings)
         if args.images:
+            if getattr(args, "stable_order", False):
+                run["order_evidence"] = stable_order_evidence(output, args.backend)
             run.update(native.read_trace(trace, name, args.frames))
             for row in checked_snapshots(trace):
                 if row["event"] == "cycle_drained":
@@ -545,6 +659,8 @@ def compare_images(runs: dict) -> tuple[dict, dict]:
     for name, run in runs.items():
         if run["scene"] != baseline["scene"]:
             raise ValueError(f"scene or adapter mismatch between A and {name}")
+        if run.get("order_evidence") != baseline.get("order_evidence"):
+            raise ValueError(f"stable compaction or DDGI history changed between A and {name}")
         if name != "A":
             errors = controls if run["case"] == "A" else candidates
             errors[name] = rgb_error(reference, read_ppm(Path(run["image"]["path"]), extent))
@@ -568,11 +684,15 @@ def main(argv: list[str] | None = None) -> int:
                       help="Run the Vulkan indirect recovery profile with bounded SC atlas readback")
     parser.add_argument("--tile-ema", action="store_true",
                         help="Use the instrumented Vulkan resolve for --indirect-readback only")
+    parser.add_argument("--stable-order", action="store_true",
+                        help="Supplemental images with stable compaction and Vulkan N-2 source certification")
     parser.add_argument("--image-repeats", type=int, metavar="N",
                         help="Run N independent A processes with --images (default 1), then one per candidate")
     parser.add_argument("--switch-timestamps", action="store_true",
                         help="Vulkan only: audit GPU timestamps throughout all 20 functional switch cycles")
     args = parser.parse_args(argv)
+    if args.stable_order and not args.images:
+        parser.error("--stable-order requires --images")
     if args.tile_ema and not args.indirect_readback:
         parser.error("--tile-ema requires --indirect-readback")
     if args.switch_timestamps and (args.backend != "vulkan" or args.cycles != 20 or args.images or
@@ -598,6 +718,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.images:
         args.frames, warmup, scope = IMAGE_WARMUP + 1, IMAGE_WARMUP, "native_sponza_rgb8"
         rerun = ["--images", "--image-repeats", str(args.image_repeats)]
+        if args.stable_order:
+            scope = "native_sponza_rgb8_stable_order_v1"
+            rerun.append("--stable-order")
     else:
         args.frames, warmup, scope = WARMUP + STEPS * args.cycles, WARMUP, "native_sponza_switch_stress"
         rerun = ["--cycles", str(args.cycles)]
@@ -621,6 +744,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     cache = args.out / "v5-sdf.cache"
     try:
+        if args.stable_order:
+            report["order_profile"] = stable_order_profile(args.backend)
         report["sha"] = native.git("rev-parse", "HEAD")
         report["worktree_dirty"] = bool(native.git("status", "--porcelain", "--untracked-files=normal"))
         report["binary_sha256"] = native.digest(args.binary)
@@ -638,6 +763,8 @@ def main(argv: list[str] | None = None) -> int:
             native.write_json(args.out / "report.json", report)
             if native.digest(cache) != report["sdf_sha256"]:
                 raise ValueError("host modified the V5 SDF cache")
+            if args.stable_order and report["order_profile"] != stable_order_profile(args.backend):
+                raise ValueError("stable order profile changed during capture")
         states = {run["status"] for run in report["runs"].values()}
         if states <= {"observed", "fallback_observed"}:
             if args.images:

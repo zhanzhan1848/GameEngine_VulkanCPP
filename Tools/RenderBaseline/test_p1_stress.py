@@ -116,6 +116,36 @@ def write_trace(path, rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
+def stable_log(backend):
+    lines = ["[P1Compaction] entry=stage6_compact_stable group=64 capacity=100000"]
+    if backend == "metal":
+        return lines[0]
+    lines.append("[VulkanDevice] Initialized with validation layers enabled.")
+    for i in range(121):
+        src = i - 2
+        accepted = int(i >= 5)
+        if accepted:
+            lines.append(f"[DDGIVarianceFenceExperiment] volume='' frame={i} status=source-certified miss_streak=0 "
+                         f"source_frame={src} source_ticket={src+1} source_native={src} source_slot={src%3} "
+                         f"completion_serial={src//3+1} scene_epoch=2 source_digest=911 generation=3 "
+                         "ring_ready=true source_mismatch=false")
+        near = dict(volume="Near", volume_frame=i, gi_frame=i, slot=i % 3, variance_fenced=1, probe_count=882, mode=7,
+                    list_ok=1, seed_valid=1, volume_uploaded=1, ready=accepted, scores_valid=int(i >= 2),
+                    rays_per_probe=128, updates=220 if i > 1 else 0, budget=220,
+                    variance_accepted=accepted, variance_confirmed=accepted, map_ok=accepted,
+                    variance_skip=0 if accepted else 5 if i < 2 else 6,
+                    copy_completion="certified" if accepted else "unknown",
+                    variance_source_frame=max(src, 0), variance_source_native=max(src, 0),
+                    variance_source_ticket=src+1 if accepted else 0, variance_completed_serial=src//3+1 if accepted else 0,
+                    ring_recorded=max(src, 0), ring_recorded_native=max(src, 0), ring_slot=src % 3,
+                    max_hash=1, score_hash=2, list_hash=i, age_hash=4, seed_hash=5)
+        row = dict(frame=i, slot=i % 3, slot_serial=i//3+1, slot_completed=1, begin_ok=1,
+                   submit_called=1, submit_ok=1, frame_complete=1, overflow=False, scene_epoch=2, source_digest=911,
+                   hash_schema="fnv1a64-le-u32-v1", history=[near])
+        lines.append("[CPU_STALL_AUDIT] " + json.dumps(row))
+    return "\n".join(lines)
+
+
 class TestP1Stress(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -362,7 +392,7 @@ class TestP1Stress(unittest.TestCase):
             stress.main(args)
         self.assertEqual((self.root / "existing").read_text(), "preserve")
 
-    def run_fixture(self, backend, out, images=False, problem="", repeats=None, *, recovery=False):
+    def run_fixture(self, backend, out, images=False, problem="", repeats=None, *, recovery=False, stable=False):
         target = self.root / out
         binary = self.root / "host"
         binary.write_bytes(b"fixture")
@@ -383,6 +413,22 @@ class TestP1Stress(unittest.TestCase):
             trace_file = Path(env["PRIMAL_P1_TRACE"])
             sample = trace_file.parent.name
             name = "A" if sample.startswith("A-") else sample
+            if stable:
+                self.assertEqual(env["PRIMAL_P1_STABLE_COMPACTION"], "1")
+                if backend == "vulkan":
+                    self.assertEqual(env["PRIMAL_DDGI_VARIANCE_FENCED"], "source-frame")
+                    for k in ("PRIMAL_DDGI_HISTORY_CPU_AUDIT", "DDGI_VARIANCE_FENCE_AUDIT",
+                              "PRIMAL_DDGI_VARIANCE_FENCE_STRICT_EXPERIMENT"):
+                        self.assertEqual(env[k], "1")
+                else:
+                    self.assertNotIn("PRIMAL_DDGI_VARIANCE_FENCED", env)
+                audit = stable_log(backend)
+                if problem == "history_drift" and name == "both":
+                    audit = audit.replace('"age_hash": 4', '"age_hash": 6', 1)
+                print(audit, file=stdout)
+            else:
+                self.assertNotIn("PRIMAL_P1_STABLE_COMPACTION", env)
+                self.assertNotIn("PRIMAL_DDGI_VARIANCE_FENCED", env)
             switches = (env["PRIMAL_P1_SC"], env["PRIMAL_P1_NANITE"])
             self.assertEqual(switches, tuple(str(int(v)) for v in stress.native.CASES[name]))
             lights = env["PRIMAL_TEST_LIGHT_FILE"]
@@ -430,12 +476,15 @@ class TestP1Stress(unittest.TestCase):
         mode = ["--indirect-recovery"] if recovery else ["--images"] if images else ["--cycles", "1"]
         argv = ["--binary", str(binary), "--backend", backend, "--asset-dir", str(self.root),
                 "--shader-root", str(self.root), "--out", str(target)] + mode
+        if stable:
+            argv.append("--stable-order")
         if repeats is not None:
             argv += ["--image-repeats", str(repeats)]
         with patch.object(stress.native, "git", side_effect=["a" * 40, ""]), \
              patch.object(stress.native, "shader_inputs", return_value={"shader": "1" * 64}), \
              patch.object(stress.native, "digest", side_effect=digest), \
              patch.dict(os.environ, PRIMAL_P1_PAGE_DRAW="1", PRIMAL_P1_CYCLES="9", SPONZA_TIMING_ONLY="1",
+                        PRIMAL_P1_STABLE_COMPACTION="1", PRIMAL_DDGI_VARIANCE_FENCED="stale",
                         PRIMAL_P1_INDIRECT_RECOVERY="1", PRIMAL_SC_WARMUP_FRAMES="0", SC_INDIRECT="0",
                         SPONZA_CAPTURE="stale", SPONZA_CAPTURE_FRAME="4"), \
              patch.object(stress.subprocess, "run", side_effect=fake_host) as host, \
@@ -446,6 +495,57 @@ class TestP1Stress(unittest.TestCase):
         report = json.loads((target / "report.json").read_text())
         self.assertFalse(report["p1_signed_off"])
         return code, report
+
+    def test_stable_order_is_explicit_supplemental_image_evidence(self):
+        for backend in ("vulkan", "metal"):
+            code, report = self.run_fixture(backend, backend, images=True, stable=True)
+            self.assertEqual(code, 0)
+            self.assertEqual(report["scope"], "native_sponza_rgb8_stable_order_v1")
+            self.assertIn("--stable-order", report["rerun_command"])
+            self.assertEqual(report["order_profile"], stress.stable_order_profile(backend))
+            history = report["runs"]["both"]["order_evidence"]["ddgi_history"]
+            if backend == "vulkan":
+                self.assertEqual((history["frames"], history["certificates"]), (121, 116))
+            else:
+                self.assertEqual(history, "unmeasured")
+                self.assertEqual(report["status"], "fallback_observed")
+        code, report = self.run_fixture("vulkan", "drift", True, "history_drift", stable=True)
+        self.assertEqual((code, report["status"]), (1, "failed"))
+        self.assertIn("DDGI history changed", report["reason"])
+        code, report = self.run_fixture("metal", "pixel", True, "difference", stable=True)
+        self.assertEqual((code, report["status"]), (1, "differences_observed"))
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            stress.main(["--backend", "metal", "--binary", "stub", "--out", str(self.root), "--stable-order"])
+
+    def test_stable_order_rejects_malformed_audit_and_wrong_source(self):
+        text = stable_log("vulkan")
+        for before, after in (
+            ("stage6_compact_stable", "stage6_compact_visible_list"),
+            ("group=64", "group=32"), ("[CPU_STALL_AUDIT] ", ""),
+            ('"submit_ok": 1', '"submit_ok": 0'), ('"overflow": false', '"overflow": true'),
+            ('"volume": "Near"', '"volume": "Far"'), ('"variance_skip": 5', '"variance_skip": 0'),
+            ('"updates": 220', '"updates": 219'), ('"variance_fenced": 1', '"variance_fenced": 0'),
+            ('"ready": 1', '"ready": 0'), ('"list_ok": 1', '"list_ok": 0'),
+            ('"gi_frame": 0', '"gi_frame": 1'), ('"age_hash": 4', '"age_hash": 0, "age_hash": 4'),
+            ('"variance_accepted": 1', '"variance_accepted": 0'),
+            ('"map_ok": 1', '"map_ok": 0'), ('"copy_completion": "certified"', '"copy_completion": "unknown"'),
+            ('"ring_recorded_native": 3', '"ring_recorded_native": 4'),
+            ('"variance_completed_serial": 2', '"variance_completed_serial": 1'),
+            ("source-certified", "source-miss"), ("source_frame=3 ", "source_frame=2 "),
+            ("source_ticket=4 ", "source_ticket=5 "), ("source_slot=0 ", "source_slot=1 "),
+            ("source_native=3 ", "source_native=2 "), ("scene_epoch=2 ", "scene_epoch=1 "),
+            ("completion_serial=2 ", "completion_serial=3 "), ("source_digest=911 ", "source_digest=912 "),
+            ("generation=3 ", "generation=1 "), ("ring_ready=true", "ring_ready=false"),
+            ("source_mismatch=false", "source_mismatch=true"),
+        ):
+            altered = text.replace(before, after, 1)
+            self.assertNotEqual(text, altered)
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                stress.stable_order_evidence(altered, "vulkan")
+        for extra in (text.splitlines()[0], next(x for x in text.splitlines() if "source-certified" in x),
+                      "falling back to the legacy N-2 ring map"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                stress.stable_order_evidence(text + "\n" + extra, "vulkan")
 
     def test_process_modes_and_log_failures(self):
         for backend in ("vulkan", "metal"):

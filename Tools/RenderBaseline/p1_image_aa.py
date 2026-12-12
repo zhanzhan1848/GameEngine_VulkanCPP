@@ -27,6 +27,7 @@ CONTROLS = {f"control-{i}": "A" for i in range(1, 7)}
 BLIND = {case: case for case in native.CASES}
 EXE = {"metal": "TestModularPipeline", "vulkan": "TestVulkanSponzaRenderGraph"}
 SCOPE = "P1_static_V5_RGB8_AA_v1"
+STABLE_SCOPE = "P1_static_V5_RGB8_AA_stable_order_v1"
 
 
 def require(condition, message):
@@ -48,9 +49,24 @@ def create(path, data):
         stream.write("\n")
 
 
-def config(backend, binary, out):
+def config(backend, binary, out, *, stable_order=False):
     return argparse.Namespace(backend=backend, binary=binary, out=out, images=True, timeout=600,
-                              frames=FRAMES, asset_dir=native.ROOT / "EngineTest/assets", shader_root=native.ROOT)
+                              frames=FRAMES, stable_order=stable_order,
+                              asset_dir=native.ROOT / "EngineTest/assets", shader_root=native.ROOT)
+
+
+def order_profile(backend):
+    profile = stress.stable_order_profile(backend)
+    profile["script_sha256"][Path(__file__).name] = native.digest(Path(__file__))
+    return profile
+
+
+def check_profile(args, frozen):
+    if args.stable_order:
+        require(frozen.get("order_profile") == order_profile(args.backend), "different stable order profile or scripts")
+        return STABLE_SCOPE
+    require("order_profile" not in frozen, "unexpected stable order calibration")
+    return SCOPE
 
 
 def inputs(args):
@@ -71,10 +87,13 @@ def inputs(args):
                                   "textures/hdr/sunset.hdr"} <= assets.keys(), "incomplete asset manifest")
     shaders = native.shader_inputs(args.shader_root, args.backend)
     require(shaders, "empty shader inventory")
-    return dict(backend=args.backend, binary=str(args.binary), binary_sha256=native.digest(args.binary),
-                sha=native.git("rev-parse", "HEAD"), host=platform.platform(), assets=assets,
-                manifest_sha256=native.digest(manifest), lights_sha256=native.digest(native.V5_SUN),
-                shaders=shaders, frames=FRAMES, warmup=stress.IMAGE_WARMUP)
+    fixed = dict(backend=args.backend, binary=str(args.binary), binary_sha256=native.digest(args.binary),
+                 sha=native.git("rev-parse", "HEAD"), host=platform.platform(), assets=assets,
+                 manifest_sha256=native.digest(manifest), lights_sha256=native.digest(native.V5_SUN),
+                 shaders=shaders, frames=FRAMES, warmup=stress.IMAGE_WARMUP)
+    if args.stable_order:
+        fixed["order_profile"] = order_profile(args.backend)
+    return fixed
 
 
 def observation(args, case, sample):
@@ -110,6 +129,12 @@ def observation(args, case, sample):
     scene["v5"] = native.v5_observation(text, args.backend, env)
     require(scene == run["scene"] and scene["adapter"] and scene["meshes"] == scene["proxies"] == 393
             and not re.search(r"llvmpipe|lavapipe|swiftshader|software", scene["adapter"], re.I), "wrong scene or GPU")
+    if args.stable_order:
+        evidence = stress.stable_order_evidence(text, args.backend)
+        require(run.get("order_evidence") == evidence, f"{sample}: stable order evidence changed")
+        # Compare the full history across the six controls, the four blind
+        # captures and the two groups, using the existing scene equality checks.
+        scene["order_evidence"] = evidence
     extent = scene["v5"]["render_extent"]
     markers = ["clean exit at frame 121", "[TAA] depth reprojection active", "GI content-ready at frame 0"]
     if args.backend == "vulkan":
@@ -133,11 +158,12 @@ def observation(args, case, sample):
 
 
 def capture(args, plan, frozen_inputs, calibration_sha=None):
+    scope = check_profile(args, frozen_inputs)
     args.out.mkdir(parents=True, exist_ok=False)
     cache = args.out / "v5-sdf.cache"
     model = frozen_inputs["assets"]["Sponza.model"]
     sdf = frozen_inputs["assets"]["Sponza_global_sdf.v3.cache"]
-    create(args.out / "plan.json", dict(scope=SCOPE, calibration_sha256=calibration_sha, plan=plan,
+    create(args.out / "plan.json", dict(scope=scope, calibration_sha256=calibration_sha, plan=plan,
                                         inputs=frozen_inputs, start_ns=time.time_ns()))
     native.prepare_v5_assets(args.asset_dir, cache, dict(model_sha256=model))
     try:
@@ -151,15 +177,16 @@ def capture(args, plan, frozen_inputs, calibration_sha=None):
             cache.unlink()
 
 
-def replay(out, plan, calibration_sha=None):
+def replay(out, plan, calibration_sha=None, *, stable_order=False):
     path = out / "plan.json"
     intent = read(path)
-    require(intent["scope"] == SCOPE and list(intent["plan"].items()) == list(plan.items())
+    frozen = intent["inputs"]
+    args = config(frozen["backend"], Path(frozen["binary"]), out, stable_order=stable_order)
+    scope = check_profile(args, frozen)
+    require(intent["scope"] == scope and list(intent["plan"].items()) == list(plan.items())
             and intent["calibration_sha256"] == calibration_sha, "capture plan changed")
     require({p.name for p in out.iterdir() if p.is_dir()} == plan.keys(), "mixed sample sets")
-    frozen = intent["inputs"]
-    args = config(frozen["backend"], Path(frozen["binary"]), out)
-    receipt = dict(scope=SCOPE, plan_sha256=native.digest(path), p1_signed_off=False,
+    receipt = dict(scope=scope, plan_sha256=native.digest(path), p1_signed_off=False,
                    backend=args.backend, sha=frozen["sha"], sc_fallback_samples=[],
                    linear_hdr="unmeasured", physical_quality="unmeasured", run_sha256={})
     images = {}
@@ -195,17 +222,17 @@ def measure(controls, blind, limits):
     return dict(status=status, fresh_A_vs_controls=drift, candidates_vs_fresh_A=candidates, limits=limits)
 
 
-def load_freeze(path, sha):
+def load_freeze(path, sha, *, stable_order=False):
     require(path.name == "freeze.json" and native.digest(path) == sha, "wrong calibration digest")
-    intent, receipt, images = replay(path.parent, CONTROLS)
+    intent, receipt, images = replay(path.parent, CONTROLS, stable_order=stable_order)
     frozen = read(path)
     require(intent["start_ns"] < frozen["frozen_ns"], "invalid calibration order")
     require(frozen == dict(receipt, **envelope(images), frozen_ns=frozen["frozen_ns"]), "calibration mismatch")
     return intent["inputs"], frozen, images
 
 
-def compare_blind(out, path, sha, fixed, frozen, controls, *, record=False):
-    intent, receipt, images = replay(out, BLIND, sha)
+def compare_blind(out, path, sha, fixed, frozen, controls, *, record=False, stable_order=False):
+    intent, receipt, images = replay(out, BLIND, sha, stable_order=stable_order)
     require(intent["inputs"] == fixed and receipt["scene"] == frozen["scene"], "different platform or workload")
     require(intent["start_ns"] > frozen["frozen_ns"] and native.digest(path) == sha,
             "blind captures must follow the frozen calibration")
@@ -217,32 +244,33 @@ def compare_blind(out, path, sha, fixed, frozen, controls, *, record=False):
     return report
 
 
-def replay_blind(out, path, sha):
+def replay_blind(out, path, sha, *, stable_order=False):
     """Re-derive all limits and observations without starting a host or writing reports."""
     path, out = path.resolve(), out.resolve()
     require(not (out == path.parent or path.parent in out.parents or out in path.parents), "overlapping directories")
-    fixed, frozen, controls = load_freeze(path, sha)
-    return fixed, compare_blind(out, path, sha, fixed, frozen, controls)
+    fixed, frozen, controls = load_freeze(path, sha, stable_order=stable_order)
+    return fixed, compare_blind(out, path, sha, fixed, frozen, controls, stable_order=stable_order)
 
 
 def execute(args):
     out = args.out.resolve()
     if args.mode == "calibrate":
-        cfg = config(args.backend, args.binary.resolve(), out)
+        cfg = config(args.backend, args.binary.resolve(), out, stable_order=args.stable_order)
         capture(cfg, CONTROLS, inputs(cfg))
-        _, receipt, images = replay(out, CONTROLS)
+        _, receipt, images = replay(out, CONTROLS, stable_order=args.stable_order)
         path = out / "freeze.json"
         create(path, dict(receipt, **envelope(images), frozen_ns=time.time_ns()))
         print("calibration", path, "sha256", native.digest(path), flush=True)
         return 0
     path = args.calibration.resolve()
-    fixed, frozen, controls = load_freeze(path, args.sha256)
+    fixed, frozen, controls = load_freeze(path, args.sha256, stable_order=args.stable_order)
     require(not (out == path.parent or path.parent in out.parents or out in path.parents), "overlapping directories")
     if args.mode == "verify":
-        cfg = config(fixed["backend"], args.binary.resolve(), out)
+        cfg = config(fixed["backend"], args.binary.resolve(), out, stable_order=args.stable_order)
         require(inputs(cfg) == fixed, "different binary, checkout, assets or shader inputs")
         capture(cfg, BLIND, fixed, args.sha256)
-    report = compare_blind(out, path, args.sha256, fixed, frozen, controls, record=args.mode == "verify")
+    report = compare_blind(out, path, args.sha256, fixed, frozen, controls,
+                           record=args.mode == "verify", stable_order=args.stable_order)
     print(report["status"], report["candidates_vs_fresh_A"])
     return int(report["status"] != "within_aa_only")
 
@@ -253,6 +281,8 @@ def main(argv=None):
     for mode in ("calibrate", "verify", "replay"):
         p = sub.add_parser(mode)
         p.add_argument("--out", required=True, type=Path)
+        p.add_argument("--stable-order", action="store_true",
+                       help="Use the independent stable compaction profile for all three stages")
         if mode != "replay":
             p.add_argument("--binary", required=True, type=Path)
         if mode == "calibrate":
