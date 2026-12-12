@@ -572,6 +572,27 @@ jobs:
             $anyFail = 1
           }
 
+          if ($env:PRIMAL_PARITY_P1_PLAYER -eq '1') {
+            $pageDir = Join-Path $out "page"
+            New-Item -ItemType Directory -Force $pageDir | Out-Null
+            $pageLog = Join-Path $pageDir "page-draw.log"
+            $pageExe = Join-Path $build 'Tests/UnitTests/Release/TestVulkanNaniteSmoke.exe'
+            if (-not (Test-Path -LiteralPath $pageExe)) {
+              $pageExe = Join-Path $build 'Tests/UnitTests/TestVulkanNaniteSmoke.exe'
+            }
+            $pageHash = (Get-FileHash -LiteralPath $pageExe -Algorithm SHA256 -ErrorAction Stop).Hash
+            & ctest --test-dir $build -C Release -R '^TestD3D12NanitePageDraw$' --no-tests=error --timeout 180 --verbose --output-log $pageLog
+            $pageRC = $LASTEXITCODE
+            & $python -B Tools/RenderBaseline/check_page_draw.py $pageLog --exit-code $pageRC --backend d3d12 --adapter 'NVIDIA GeForce GTX 1060 6GB' --binary $pageExe --expected-sha $env:GITHUB_SHA --out $pageDir
+            $checkRC = $LASTEXITCODE
+            & $python -B Tools/RenderBaseline/d3d12_page_audit.py --shader-dir EngineTest/shaders/d3d12 --log $pageLog --out (Join-Path $pageDir 'page-audit.json')
+            if ($LASTEXITCODE -ne 0 -or $checkRC -ne 0 -or
+                (Get-FileHash -LiteralPath $pageExe -Algorithm SHA256 -ErrorAction Stop).Hash -cne $pageHash) {
+              EmitDiag "TestD3D12NanitePageDraw(rc=$pageRC)" $pageLog
+              $anyFail = 1
+            }
+          }
+
           # 2. D3D12 packaged Player dual-entry light table (must match Vulkan SHA256)
           $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
           $pOut = "$out/player_stdout.log"
@@ -687,9 +708,25 @@ jobs:
               if ($rc -ne 0) { throw "gate exited with code $rc" }
               $report = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $evidence 'report.json') | ConvertFrom-Json
               if ($report.sha -cne $source.sha -or $report.binary_sha256 -ne $binaryHash -or
+                  @($report.tracked_changes).Count -ne 0 -or @($report.untracked_sources).Count -ne 0 -or
                   $report.engine_libraries.'EngineDLL.dll' -ne $engineHash -or
+                  $report.adapter -cne 'NVIDIA GeForce GTX 1060 6GB' -or
                   $report.backend -ne $api -or $report.status -notin 'observed','fallback_observed' -or
                   @($report.runs.PSObject.Properties).Count -ne 20) { throw 'incomplete or mismatched Player matrix' }
+              if ($env:PRIMAL_PARITY_P1_SPONZA -eq '1') {
+                if ($report.room_cycles -ne 20) { throw 'Missing Player rollback cycles' }
+                foreach ($entry in 'internal','external') {
+                  foreach ($pose in 'onscreen','offscreen','sealed','panel') {
+                    $snap = $report.runs.("both-room-" + $entry).players.$pose.snapshots
+                    if ($snap.completed_switches.Count -ne 320 -or $snap.drained.completed -ne 368 -or
+                        $snap.rollback.steps_per_cycle -ne 16 -or $snap.rollback.pool_generations -ne 40 -or
+                        $snap.rollback.requested.SC -ne 20 -or $snap.rollback.requested.A -ne 20 -or
+                        $snap.rollback.requested.Nanite -ne 20 -or $snap.rollback.requested.both -ne 20) {
+                      throw "Incomplete Player rollback evidence for $entry $pose"
+                    }
+                  }
+                }
+              }
               if (@($report.packages.PSObject.Properties).Count -ne @($source.packages.PSObject.Properties).Count) {
                 throw 'Player package file set differs from the exported inputs'
               }
@@ -734,8 +771,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'P1 Sponza lifecycle failed, see the per-run evidence' }
           $report = Get-Content -Raw -Encoding UTF8 -LiteralPath "$out/report.json" | ConvertFrom-Json
           if ($report.sha -cne $env:GITHUB_SHA -or $report.binary_sha256 -ne $hash -or
+              @($report.tracked_changes).Count -ne 0 -or @($report.untracked_sources).Count -ne 0 -or
               $report.status -ne 'observed' -or $report.runs.stress.cycles.Count -ne 20 -or
+              $report.runs.stress.completed_ticket -ne 328 -or $report.runs.stress.rollback.steps_per_cycle -ne 16 -or
+              $report.runs.stress.rollback.pool_generations -ne 40 -or $report.runs.stress.vma.creates.nanite -ne 40 -or
               $report.runs.stress.vma.confirmed_in_flight_switches -ne 40) { throw 'Invalid P1 Sponza receipt' }
+          foreach ($case in 'A','SC','Nanite','both') {
+            if ($report.runs.stress.rollback.requested.$case -ne 20) { throw "Incomplete Vulkan rollback $case" }
+          }
           foreach ($sample in 'A','SC','Nanite','both','stress') {
             if ($report.runs.$sample.status -ne 'observed') { throw "Missing P1 Sponza $sample" }
           }
@@ -765,9 +808,15 @@ jobs:
           if ($sceneRC -ne 0 -or $LASTEXITCODE -ne 0) { throw 'P1 D3D12 Sponza lifecycle or DXIL audit failed, see the per-run evidence' }
           $report = Get-Content -Raw -Encoding UTF8 -LiteralPath "$out/report.json" | ConvertFrom-Json
           if ($report.sha -cne $env:GITHUB_SHA -or $report.binary_sha256 -ne $hash -or
+              @($report.tracked_changes).Count -ne 0 -or @($report.untracked_sources).Count -ne 0 -or
               $report.scope -ne 'windows_d3d12_sponza_owner_lifecycle' -or
               $report.status -ne 'observed' -or $report.runs.stress.cycles.Count -ne 20 -or
+              $report.runs.stress.completed_ticket -ne 328 -or $report.runs.stress.rollback.steps_per_cycle -ne 16 -or
+              $report.runs.stress.rollback.pool_generations -ne 40 -or
               $report.runs.stress.dxgi.confirmed_in_flight_switches -ne 40) { throw 'Invalid P1 D3D12 Sponza receipt' }
+          foreach ($case in 'A','SC','Nanite','both') {
+            if ($report.runs.stress.rollback.requested.$case -ne 20) { throw "Incomplete D3D12 rollback $case" }
+          }
           foreach ($sample in 'A','SC','Nanite','both','stress') {
             $metrics = $report.runs.$sample
             if ($metrics.status -ne 'observed' -or $metrics.dxgi.observed_max_local_allocated_bytes -le 0 -or

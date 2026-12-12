@@ -662,3 +662,6 @@ scripts/gi_ownership_baseline.sh
 # AI 服务密钥（MESHY_API_KEY 等）——带真实 key 的文件绝不入库
 .env
 .env.local
+
+# Local and Actions render-test artifacts
+/ci-out/

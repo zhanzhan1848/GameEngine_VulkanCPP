@@ -26,19 +26,31 @@ on:
       - "Engine/Graphics/RHI/**"
       - "Engine/Graphics/RenderPipeline/**"
       - "Engine/Graphics/Lumen/SurfaceCache/**"
+      - "Engine/Graphics/Lumen/SSAO/**"
+      - "Engine/Graphics/RenderGraph/**"
+      - "Engine/Graphics/VirtualTexture/**"
+      - "EngineDLL/RenderPipelineAPI.cpp"
       - "Engine/Graphics/Nanite/**"
       - "EngineTest/UnitTests/RHI/**"
       - "EngineTest/UnitTests/CMakeLists.txt"
       - "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp"
       - "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp"
+      - "EngineTest/UnitTests/Graphics/TestGIAdaptiveGovernor.cpp"
+      - "EngineTest/UnitTests/Graphics/TestWorldLightGrid.cpp"
       - "EngineTest/IntegrationTests/TestDawnSponza.cpp"
       - "EngineTest/IntegrationTests/TestModularPipeline.cpp"
       - "EngineTest/IntegrationTests/ResourceLifetimeCapture.h"
       - "EngineTest/IntegrationTests/CMakeLists.txt"
       - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp"
+      - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.h"
+      - "EngineTest/IntegrationTests/SponzaUploadBurst.inl"
       - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCachePageClear.comp"
       - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCacheIndirectReconstruct.comp"
       - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCacheData.glsl"
+      - "Engine/Graphics/Vulkan/shaders/Lumen/SSAO*.comp"
+      - "Engine/Graphics/Dawn/shaders/Lumen/WorldBounceReference*.wgsl"
+      - "EngineTest/shaders/GPUDrivenDraw.metal"
+      - "EngineTest/shaders/GPUCullingPipeline.metal"
       - "Testing/DynamicGI/**"
       - "Tools/RenderBaseline/**"
       - ".github/workflows/render-p0-baseline.yml"
@@ -50,19 +62,31 @@ on:
       - "Engine/Graphics/RHI/**"
       - "Engine/Graphics/RenderPipeline/**"
       - "Engine/Graphics/Lumen/SurfaceCache/**"
+      - "Engine/Graphics/Lumen/SSAO/**"
+      - "Engine/Graphics/RenderGraph/**"
+      - "Engine/Graphics/VirtualTexture/**"
+      - "EngineDLL/RenderPipelineAPI.cpp"
       - "Engine/Graphics/Nanite/**"
       - "EngineTest/UnitTests/RHI/**"
       - "EngineTest/UnitTests/CMakeLists.txt"
       - "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp"
       - "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp"
+      - "EngineTest/UnitTests/Graphics/TestGIAdaptiveGovernor.cpp"
+      - "EngineTest/UnitTests/Graphics/TestWorldLightGrid.cpp"
       - "EngineTest/IntegrationTests/TestDawnSponza.cpp"
       - "EngineTest/IntegrationTests/TestModularPipeline.cpp"
       - "EngineTest/IntegrationTests/ResourceLifetimeCapture.h"
       - "EngineTest/IntegrationTests/CMakeLists.txt"
       - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp"
+      - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.h"
+      - "EngineTest/IntegrationTests/SponzaUploadBurst.inl"
       - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCachePageClear.comp"
       - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCacheIndirectReconstruct.comp"
       - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCacheData.glsl"
+      - "Engine/Graphics/Vulkan/shaders/Lumen/SSAO*.comp"
+      - "Engine/Graphics/Dawn/shaders/Lumen/WorldBounceReference*.wgsl"
+      - "EngineTest/shaders/GPUDrivenDraw.metal"
+      - "EngineTest/shaders/GPUCullingPipeline.metal"
       - "Testing/DynamicGI/**"
       - "Tools/RenderBaseline/**"
       - ".github/workflows/render-p0-baseline.yml"
@@ -90,7 +114,7 @@ jobs:
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Run P0/P1 Python schema/parser/aggregator & fault-injection tests
-        run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_p1_windows_sponza.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v
+        run: python3 -m unittest Tools/RenderBaseline/test_check_p0_graph.py Tools/RenderBaseline/test_check_page_draw.py Tools/RenderBaseline/test_check_ssao.py Tools/RenderBaseline/test_check_vt_replay.py Tools/RenderBaseline/test_d3d12_twin_audit.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_p0_burst.py Tools/RenderBaseline/test_p0_pressure.py Tools/RenderBaseline/test_p0_upload.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_p1_recreate.py Tools/RenderBaseline/test_p1_sc_readback.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_switch_time.py Tools/RenderBaseline/test_p1_windows_sponza.py Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py Testing/DynamicGI/test_three_room.py Testing/DynamicGI/test_capture_three_room.py Testing/DynamicGI/test_verify_p1_timing.py -v
 
       - name: Run P0 WebGPU browser config unit tests
         run: node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
@@ -233,7 +257,7 @@ jobs:
                           status=MetricStatus.OK,
                       )
                   ],
-                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_p1_windows_sponza.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v",
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_check_p0_graph.py Tools/RenderBaseline/test_check_page_draw.py Tools/RenderBaseline/test_check_ssao.py Tools/RenderBaseline/test_check_vt_replay.py Tools/RenderBaseline/test_d3d12_twin_audit.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_p0_burst.py Tools/RenderBaseline/test_p0_pressure.py Tools/RenderBaseline/test_p0_upload.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_p1_recreate.py Tools/RenderBaseline/test_p1_sc_readback.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_switch_time.py Tools/RenderBaseline/test_p1_windows_sponza.py Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py Testing/DynamicGI/test_three_room.py Testing/DynamicGI/test_capture_three_room.py Testing/DynamicGI/test_verify_p1_timing.py -v",
               }
               Path("out/prepare/prepare-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
@@ -273,7 +297,7 @@ jobs:
                           status=MetricStatus.OK,
                       )
                   ],
-                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_p1_windows_sponza.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v",
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_check_p0_graph.py Tools/RenderBaseline/test_check_page_draw.py Tools/RenderBaseline/test_check_ssao.py Tools/RenderBaseline/test_check_vt_replay.py Tools/RenderBaseline/test_d3d12_twin_audit.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_p0_burst.py Tools/RenderBaseline/test_p0_pressure.py Tools/RenderBaseline/test_p0_upload.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_p1_recreate.py Tools/RenderBaseline/test_p1_sc_readback.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_switch_time.py Tools/RenderBaseline/test_p1_windows_sponza.py Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py Testing/DynamicGI/test_three_room.py Testing/DynamicGI/test_capture_three_room.py Testing/DynamicGI/test_verify_p1_timing.py -v",
               }
               Path("out/p1-prepare/p1-prepare-receipt.json").write_text(
                   json.dumps(p1_receipt, indent=2) + "\n", encoding="utf-8"
@@ -1207,6 +1231,51 @@ jobs:
             out/p1-linux-vulkan/*.json
             out/p1-linux-vulkan/*.log
 
+      # Preserve the P1 receipt above. These CPU measurements are separate P0 observations.
+      - name: Run WLG1 CPU A/A on the same Linux host
+        id: wlg1_cpu
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=out/pc-wlg1
+          mkdir -p "$out"
+          exec > >(tee "$out/runner.log") 2>&1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          g++ --version
+          lscpu
+          g++ -std=c++20 -O2 -DNDEBUG -pthread -I. -IEngine -IEngine/Common \
+            EngineTest/UnitTests/Graphics/TestWorldLightGrid.cpp -o "$out/UnitWorldLightGrid"
+          "$out/UnitWorldLightGrid"
+          python3 Testing/DynamicGI/wlg1_cpu.py --binary "$out/UnitWorldLightGrid" \
+            --samples 5 --output "$out/A"
+          python3 Testing/DynamicGI/wlg1_cpu.py --binary "$out/UnitWorldLightGrid" \
+            --samples 5 --output "$out/AA" --replay "$out/A"
+          python3 - "$out" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          a, aa = [json.loads((Path(sys.argv[1]) / name / "report.json").read_text()) for name in ("A", "AA")]
+          for run in (a, aa):
+              if (run["sha"], run["status"], run["cases"], run["frames"]) != (os.environ["GITHUB_SHA"], "observed", 52, 416):
+                  raise SystemExit("Wrong WLG1 source or incomplete trajectory")
+          if a["binary_sha256"] != aa["binary_sha256"] or a["trajectory_sha256"] != aa["trajectory_sha256"]:
+              raise SystemExit("WLG1 binary or replay mismatch")
+          print("WLG1 same-host A/A verified", aa["trajectory_sha256"])
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: render-observation-linux-wlg1
+          path: |
+            out/pc-wlg1/
+            !out/pc-wlg1/UnitWorldLightGrid
+          if-no-files-found: warn
+
+      - name: Require complete WLG1 CPU replay
+        if: always() && steps.wlg1_cpu.outcome == 'failure'
+        run: exit 1
+
   p1-webgpu-browser:
     needs: [prepare, build-wasm, p1-windows-gpu]
     if: always() && !cancelled() && needs.build-wasm.result == 'success' && needs.prepare.outputs.include_p1 == 'true' && needs.prepare.outputs.webgpu_browser_available == 'true'
@@ -1490,6 +1559,11 @@ jobs:
             --no-tests=error --output-on-failure --timeout 180
           $ctestRc = $LASTEXITCODE
           $naniteLog = "$env:P1_RESULTS/nanite-gpu.log"
+          $pageExe = Join-Path $build 'Tests/UnitTests/Release/TestVulkanNaniteSmoke.exe'
+          if (-not (Test-Path -LiteralPath $pageExe)) {
+            $pageExe = Join-Path $build 'Tests/UnitTests/TestVulkanNaniteSmoke.exe'
+          }
+          $pageHash = (Get-FileHash -LiteralPath $pageExe -Algorithm SHA256 -ErrorAction Stop).Hash
           & ctest --test-dir $build -C Release -V -R '^TestVulkanNaniteSmoke$' `
             --no-tests=error --timeout 240 2>&1 | Tee-Object -Variable naniteOutput
           $naniteRc = $LASTEXITCODE
@@ -1535,6 +1609,18 @@ jobs:
             $vkRc = 127
           }
 
+          if ($vkRc -eq 0 -and (Test-Path -LiteralPath $vkJson)) {
+            $pageDir = Join-Path $env:P1_RESULTS 'page'
+            New-Item -ItemType Directory -Path $pageDir -ErrorAction Stop | Out-Null
+            $pageLog = Join-Path $pageDir 'page-draw.log'
+            Copy-Item -LiteralPath $naniteLog -Destination $pageLog -ErrorAction Stop
+            $adapter = (Get-Content -Raw -Encoding UTF8 -LiteralPath $vkJson | ConvertFrom-Json).adapter
+            & $python.Source -B Tools/RenderBaseline/check_page_draw.py $pageLog --exit-code $naniteRc --backend vulkan --adapter $adapter --binary $pageExe --expected-sha $env:SHA --out $pageDir
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $pageExe -Algorithm SHA256 -ErrorAction Stop).Hash -cne $pageHash) {
+              $ctestRc = 1
+            }
+          }
+
           & $python.Source Tools/RenderBaseline/p1_receipt.py windows-gpu `
             --sha $env:SHA `
             --run-id $env:RUN_ID `
@@ -1556,6 +1642,148 @@ jobs:
           name: p1-windows-gpu
           path: out/p1-windows-gpu/${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: warn
+
+      # P0 diagnostics share the clean VS build and hardware probe. Keep both out
+      # of the P1 receipt and the p0-*/p1-* receipt collection in aggregate.
+      - name: Verify Vulkan staging, readback guards, SSAO and fixed-atlas replay on the Windows GPU
+        id: pc_vulkan
+        continue-on-error: true
+        shell: python
+        env:
+          PYTHONUTF8: '1'
+          PC_RESULTS: out/pc-vulkan/${{ github.run_id }}-${{ github.run_attempt }}
+          _CL_: /MP2
+        run: |
+          import json, os, re, subprocess, sys, traceback
+          from pathlib import Path
+          root = Path.cwd()
+          sys.path.insert(0, str(root))
+          from Tools.RenderBaseline.run_p1_native import digest, git, write_json
+          from Tools.RenderBaseline.run_p1_windows_sponza import observe_adapter
+
+          out = Path(os.environ["PC_RESULTS"]).resolve()
+          out.mkdir(parents=True)
+          build = Path(os.environ["P1_BUILD_DIR"])
+          cwd = build / "Tests/UnitTests"
+          sha = git("rev-parse", "HEAD")
+          if sha != os.environ["GITHUB_SHA"]:
+              raise SystemExit("P0 diagnostics checkout changed")
+          probe = json.loads((Path(os.environ["P1_RESULTS"]) / "vulkan-smoke.json").read_text())
+          write_json(out / "vulkan-probe.json", probe)
+          if (probe["pass"] is not True or probe["adapter_kind"] != "hardware" or
+                  probe["device_type"] != "discrete_gpu" or probe["pixels_verified"] != 4096):
+              raise SystemExit("Expected the P1 Vulkan hardware readback")
+          adapter, driver = probe["adapter"], probe["driver_version"]
+          samples = []
+          failures = []
+
+          for name, target in (("staging", "TestVulkanStagingUpload"), ("ssao", "TestVulkanLumenSSAO"),
+                               ("vt", "TestVTSVTRuntime")):
+              folder = out / name
+              folder.mkdir()
+              exe = cwd / "Release" / (target + ".exe")
+              run = dict(phase="P0", sha=sha, status="failed", executable=str(exe), adapter=adapter, driver=driver)
+              try:
+                  with (folder / "build.log").open("wb") as stream:
+                      subprocess.run(["cmake", "--build", build, "--config", "Release", "--parallel", "2",
+                                      "--target", target], check=True, stdout=stream, stderr=subprocess.STDOUT)
+                  run["binary_sha256"] = digest(exe)
+                  # Check the single GTX 1060 6 GB and its UUID with the existing runner telemetry.
+                  if observe_adapter(samples, False)["name"] != adapter:
+                      raise ValueError("GPU differs from the P1 hardware probe")
+                  if name == "vt":
+                      # TestVTSVTRuntime must use the build's own GLSL outputs.
+                      # Its short P0-only route deliberately exposes the current
+                      # mip-zero/root collision. Do not sign off page correctness.
+                      vt_cwd = build / "EngineTest/UnitTests"
+                      run["cwd"] = str(vt_cwd)
+                      run["shaders"] = {}
+                      for module in ("VTSys_TestSample", "VTSys_UpdatePageTable"):
+                          shader = vt_cwd / "Assets/Shaders" / (module + ".comp.spv")
+                          subprocess.run(["spirv-val", shader], check=True)
+                          run["shaders"][module] = digest(shader)
+                      run["environment"] = dict(PRIMAL_P0_VT_REPLAY="1")
+                      run["command"] = [str(exe)]
+                      env = {k: v for k, v in os.environ.items() if not k.startswith("PRIMAL_")}
+                      log = folder / "combined.log"
+                      with log.open("wb") as stream:
+                          rc = subprocess.run(run["command"], cwd=vt_cwd, env=env | run["environment"],
+                                              timeout=120, stdout=stream, stderr=subprocess.STDOUT).returncode
+                      run["exit_code"] = rc
+                      run["check"] = [sys.executable, "Tools/RenderBaseline/check_vt_replay.py", str(log),
+                                      "--exit-code", str(rc), "--adapter", adapter]
+                      with (folder / "report.json").open("wb") as output, (folder / "check.log").open("wb") as err:
+                          subprocess.run(run["check"], check=True, stdout=output, stderr=err)
+                      report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+                      if (report["input"]["driver_version"] != driver or report["input"]["vendor_id"] != 4318 or
+                              report["status"] != "known_alias_observed" or report["full_correctness"] is not False):
+                          raise ValueError("VT hardware or fixed-atlas baseline mismatch")
+                  elif name == "staging":
+                      for test in ("UnitVulkanUploadProbeFailure", "TestVulkanUnconfirmedDrain"):
+                          with (folder / (test + ".log")).open("wb") as stream:
+                              subprocess.run(["ctest", "--test-dir", build, "-C", "Release", "--no-tests=error",
+                                              "-V", "-R", "^" + test + "$"], timeout=90, check=True,
+                                             stdout=stream, stderr=subprocess.STDOUT)
+                      # The collector verifies the deployed Metal reference against this checkout.
+                      run["command"] = [sys.executable, "Tools/RenderBaseline/p0_upload.py", "--staging", str(exe),
+                                        "--adapter", adapter, "--out", str(folder / "audit"), "--timeout", "240"]
+                      with (folder / "collector.log").open("wb") as stream:
+                          rc = subprocess.run(run["command"], stdout=stream, stderr=subprocess.STDOUT).returncode
+                      run["exit_code"] = rc
+                      report = json.loads((folder / "audit/report.json").read_text(encoding="utf-8"))
+                      if (rc or report["status"] != "observed" or report["sha"] != sha or
+                              report["device"][0] != 0x10de or report["device"][2:] != [driver, 2] or
+                              report["runs"]["staging"]["binary_sha256"] != run["binary_sha256"]):
+                          raise ValueError("Staging audit or NVIDIA driver mismatch")
+                  else:
+                      # VulkanShadersCopy deploys the hand-written GLSL modules one level above Release.
+                      run["shaders"] = {}
+                      for shader in ("SSAOTrace", "SSAOFilter"):
+                          rel = Path("Engine/Graphics/Vulkan/shaders/Lumen") / (shader + ".comp.spv")
+                          if digest(root / rel) != digest(cwd / rel):
+                              raise ValueError(f"Stale {rel}")
+                          subprocess.run(["spirv-val", cwd / rel], check=True)
+                          run["shaders"][str(rel)] = digest(cwd / rel)
+                      prefix = str(folder / "cavity")
+                      env = {k: v for k, v in os.environ.items() if not k.startswith(("PRIMAL_", "SSAO_"))}
+                      run["environment"] = dict(PRIMAL_P0_SSAO="1", PRIMAL_RG_TIMESTAMPS="0", PRIMAL_P0_SSAO_DUMP=prefix)
+                      log = folder / "combined.log"
+                      with log.open("wb") as stream:
+                          rc = subprocess.run([exe], cwd=cwd, env=env | run["environment"], timeout=240,
+                                              stdout=stream, stderr=subprocess.STDOUT).returncode
+                      run["exit_code"] = rc
+                      run["command"] = [sys.executable, "Tools/RenderBaseline/check_ssao.py", str(log),
+                                        "--exit-code", str(rc), "--adapter", adapter, "--dump-prefix", prefix]
+                      with (folder / "report.json").open("wb") as output, (folder / "check.log").open("wb") as err:
+                          subprocess.run(run["command"], check=True, stdout=output, stderr=err)
+                      report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+                      text = log.read_text(encoding="utf-8")
+                      if (text.count("[VulkanDevice] Debug messenger initialized.") != 1 or
+                              not re.search(rf"\bdriver_version={driver} vendor_id=4318\b", report["driver"]) or
+                              not report["functional_complete"] or len(report["dump_sha256"]) != 4):
+                          raise ValueError("SSAO validation, payloads or NVIDIA driver mismatch")
+                  run["status"] = "observed"
+              except Exception:
+                  failures.append(name)
+                  run["reason"] = traceback.format_exc()
+                  print(run["reason"], file=sys.stderr)
+              finally:
+                  write_json(folder / "run.json", run)
+                  write_json(out / "adapter-samples.json", samples)
+          if failures:
+              raise SystemExit("Incomplete Vulkan observations: " + ", ".join(failures))
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: render-observation-windows-vulkan
+          path: out/pc-vulkan/${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
+
+      - name: Require all PC Vulkan observations
+        if: always() && steps.pc_vulkan.outcome == 'failure'
+        shell: powershell
+        run: exit 1
 
   p1-macos-gpu:
     needs: prepare
