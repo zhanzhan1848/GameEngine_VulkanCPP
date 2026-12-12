@@ -46,6 +46,9 @@ struct StreamingStats {
     u32 pending_requests_count{ 0 };
     f32 avg_streaming_latency_ms{ 0.0f };
     u32 eviction_count{ 0 };
+    u32 page_request_count{ 0 };
+    u32 logical_page_alloc_count{ 0 };
+    u32 retiring_pool_count{ 0 };
 };
 
 class NaniteStreamingManager {
@@ -75,12 +78,26 @@ public:
     
     void SetNaniteResourceManager(NaniteResourceManager* manager) { resource_manager_ = manager; }
     void SetResourceLedger(rhi::RHIResourceLedger* ledger) { ledger_ = ledger; }
+    void SetOnDemandPagePoolRequested(bool requested) { on_demand_page_pool_requested_ = requested; }
+    bool WasOnDemandPagePoolRequested() const { return on_demand_page_pool_requested_; }
+    bool IsOnDemandPagePoolEnabled() const { return config_.on_demand_page_pool; }
     void BeginSceneUnload(u64 current_frame, u32 frame_slot, u64 retire_ticket);
     void OnFenceCompleted(u64 completed_ticket, u64 current_frame);
     bool VerifyPagePayloadForDraw(id::id_type geometry_id, u32 cluster_index, u64 completed_ticket) const;
     bool IsPagePoolAllocated() const { return page_pool_buffer_ != rhi::handles::INVALID_RESOURCE; }
+    u32 GetPagePoolGeneration() const { return page_pool_generation_; }
+    u64 GetPagePoolLedgerHandle() const { return page_pool_ledger_handle_; }
     
 private:
+    struct RetiringPagePool {
+        rhi::ResourceHandle buffer{ rhi::handles::INVALID_RESOURCE };
+        u64 ledger_handle{ 0 };
+        u64 backing_id{ 0 };
+        u64 bytes{ 0 };
+        u64 retire_ticket{ 0 };
+        u32 generation{ 0 };
+    };
+
     bool AllocatePagePool();
     bool AllocateBuffers();
     
@@ -97,8 +114,8 @@ private:
     u64 page_pool_ledger_handle_{ 0 };
     u32 page_pool_generation_{ 0 };
     u64 last_submit_ticket_{ 0 };
-    rhi::ResourceHandle retiring_page_pool_buffer_{ rhi::handles::INVALID_RESOURCE };
-    u64 retiring_page_pool_ticket_{ 0 };
+    bool on_demand_page_pool_requested_{ false };
+    utl::vector<RetiringPagePool> retiring_page_pools_;
     
     NaniteStreamingConfig config_;
     

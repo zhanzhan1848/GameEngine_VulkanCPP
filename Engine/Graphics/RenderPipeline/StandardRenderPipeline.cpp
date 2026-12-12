@@ -2263,10 +2263,21 @@ void StandardRenderPipeline::InitializeSubsystems() {
         gpuDraw.SetHZBSystem(hzb_system_.get());
         culling_pipeline_->SetHZBSystem(hzb_system_.get());
 
-        // Streaming manager
+        // Streaming manager — wire shared ledger before Initialize so legacy
+        // eager page-pool allocation is observable (P1 step ①, both candidates off).
         streaming_manager_ = new nanite::NaniteStreamingManager();
         nanite::NaniteStreamingConfig streamCfg{};
+        streamCfg.on_demand_page_pool = p1_candidate_effective_.onDemandNanite;
+        streaming_manager_->SetResourceLedger(&resource_ledger_);
+        streaming_manager_->SetOnDemandPagePoolRequested(p1_candidate_requested_.onDemandNanite);
         streaming_manager_->Initialize(device_, streamCfg);
+        p1_switch_receipt_ = rhi::MakeP1SwitchReceipt(p1_candidate_requested_, p1_candidate_effective_);
+        PRIMAL_LOG_STREAM(Info, "Render")
+            << "[P1] nanite_on_demand requested=" << (p1_candidate_requested_.onDemandNanite ? 1 : 0)
+            << " effective=" << (p1_candidate_effective_.onDemandNanite ? 1 : 0)
+            << " page_pool_allocated=" << (streaming_manager_->IsPagePoolAllocated() ? 1 : 0)
+            << " gen=" << streaming_manager_->GetPagePoolGeneration()
+            << std::endl;
     }
 
     // Resource manager (needed by RenderSceneSnapshot::ExtractSceneData)
@@ -3272,9 +3283,12 @@ void StandardRenderPipeline::InitializeLumenPasses() {
         }
     }
 
-    // Surface Cache
+    // Surface Cache — ledger + on-demand switch before Initialize so CreateAtlasTextures
+    // records real RHI allocations (P1 step ① legacy path when switch is off).
     if (settings_.quality.enable_surface_cache) {
         surface_cache_pass_ = std::make_unique<lumen::SurfaceCachePass>();
+        surface_cache_pass_->SetResourceLedger(&resource_ledger_);
+        surface_cache_pass_->SetOnDemandAtlasesEnabled(p1_candidate_effective_.onDemandSurfaceCache);
         if (!surface_cache_pass_->Initialize(device_, config, world_lights_enabled_, world_shadow_pages_ != 0)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[Lumen] Surface Cache init failed" << std::endl;
             surface_cache_pass_.reset();
@@ -3284,6 +3298,17 @@ void StandardRenderPipeline::InitializeLumenPasses() {
             // failure-only branch silently fell back to coarse GlobalSDF.
             surface_cache_pass_->SetOfflineSDFSource(offline_sdf_texture_,
                 offline_sdf_origin_, offline_sdf_extent_, offline_sdf_resolution_, offline_sdf_signed_);
+        }
+        p1_switch_receipt_ = rhi::MakeP1SwitchReceipt(p1_candidate_requested_, p1_candidate_effective_);
+        if (surface_cache_pass_) {
+            const auto& scStats = resource_ledger_.GetOwnerStats(rhi::ResourceOwner::SurfaceCache);
+            PRIMAL_LOG_STREAM(Info, "Render")
+                << "[P1] sc_on_demand requested=" << (p1_candidate_requested_.onDemandSurfaceCache ? 1 : 0)
+                << " effective=" << (p1_candidate_effective_.onDemandSurfaceCache ? 1 : 0)
+                << " atlas_ledger_live=" << surface_cache_pass_->GetAtlasLedgerLiveCount()
+                << " owner_live_handles=" << scStats.liveHandles
+                << " owner_live_bytes=" << scStats.liveBytes
+                << std::endl;
         }
     }
 

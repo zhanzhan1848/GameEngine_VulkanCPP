@@ -109,17 +109,36 @@ public:
         resource_ledger_ = ledger;
         p1_lifecycle_ = std::make_unique<rhi::P1SurfaceCacheLifecycle>(ledger);
     }
-    void SetOnDemandAtlasesEnabled(bool enabled) { on_demand_atlases_enabled_ = enabled; }
+    void SetOnDemandAtlasesEnabled(bool enabled) {
+        on_demand_atlases_requested_ = enabled;
+        // Step ① keeps effective=false unless a later step opts in; receipt records both.
+        on_demand_atlases_enabled_ = enabled;
+    }
     bool IsOnDemandAtlasesEnabled() const { return on_demand_atlases_enabled_; }
+    bool WasOnDemandAtlasesRequested() const { return on_demand_atlases_requested_; }
     bool SyncOnDemandConsumers(const rhi::P1SurfaceCacheConsumers& consumers, u64 frame, u32 frameSlot, u64 submitTicket) {
         if (!p1_lifecycle_) return true;
         return p1_lifecycle_->SyncConsumers(consumers, frame, frameSlot, submitTicket);
     }
     void RecordLedgerLastUseSubmit(u64 frame, u32 frameSlot, u64 submitTicket) {
+        if (resource_ledger_) {
+            for (u64 h : atlas_ledger_handles_) {
+                if (h != 0) resource_ledger_->OnLastUseSubmit(h, frame, frameSlot, submitTicket);
+            }
+        }
         if (p1_lifecycle_) p1_lifecycle_->RecordLastUseSubmit(frame, frameSlot, submitTicket);
     }
     void OnFrameSlotCompleted(u64 completedTicket, u64 frame) {
+        if (resource_ledger_) {
+            resource_ledger_->OnRetireCompleted(completedTicket, frame);
+            ReclaimAtlasLedgerBackings(frame);
+        }
         if (p1_lifecycle_) p1_lifecycle_->OnFenceCompleted(completedTicket, frame);
+    }
+    u32 GetAtlasLedgerLiveCount() const {
+        u32 n = 0;
+        for (u64 h : atlas_ledger_handles_) if (h != 0) ++n;
+        return n;
     }
 
     SurfaceCacheOutput AddPass(
@@ -710,7 +729,14 @@ private:
     std::vector<SurfaceCacheCard> card_fill_audit_cards_;
     rhi::RHIResourceLedger* resource_ledger_{ nullptr };
     std::unique_ptr<rhi::P1SurfaceCacheLifecycle> p1_lifecycle_;
+    bool on_demand_atlases_requested_{ false };
     bool on_demand_atlases_enabled_{ false };
+    // Real RHI ledger handles for the 6 optional atlases (3 nodirect + 3 indirect_out).
+    std::array<u64, 6> atlas_ledger_handles_{};
+    primal::utl::vector<u64> atlas_pending_reclaim_backings_;
+    void RegisterOptionalAtlasInLedger(rhi::ResourceHandle texture, u64 logicalKey, u32 slotIndex);
+    void ReleaseOptionalAtlasesFromLedger(u64 frame, u32 frameSlot, u64 retireTicket);
+    void ReclaimAtlasLedgerBackings(u64 frame);
 };
 
 } // namespace primal::graphics::lumen

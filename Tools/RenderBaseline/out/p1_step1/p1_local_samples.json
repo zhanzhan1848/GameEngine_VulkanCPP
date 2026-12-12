@@ -1,0 +1,89 @@
+{
+  "phase": "P1",
+  "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "release": "27.2.0",
+    "device_label": "Darwin-arm64"
+  },
+  "rerun_command": "python3 Tools/RenderBaseline/run_p1_local.py --out /tmp/p1-step1-out",
+  "configurations": {
+    "A_legacy_both_off": {
+      "onDemandSurfaceCache": false,
+      "onDemandNanite": false,
+      "requested_equals_effective": true,
+      "sc_live_bytes_idle": 201326592,
+      "nanite_live_bytes_empty": 268435456,
+      "post_drain_residual_handles": 0,
+      "physical_committed_after_drain": 0,
+      "same_logical_key_generation_distinct": true
+    },
+    "B1_sc_only": {
+      "onDemandSurfaceCache": true,
+      "onDemandNanite": false,
+      "sc_live_bytes_idle": 0,
+      "sc_logical_bytes_saved": 201326592,
+      "fault_injection_rollback_and_retry": "passed",
+      "in_flight_fence_protection": "passed",
+      "post_drain_residual_handles": 0
+    },
+    "B2_nanite_only": {
+      "onDemandSurfaceCache": false,
+      "onDemandNanite": true,
+      "nanite_live_bytes_empty": 0,
+      "nanite_logical_bytes_saved_empty": 268435456,
+      "first_request_payload_checksum_and_draw_verify": "passed",
+      "duplicate_request_no_extra_alloc": "passed",
+      "two_consecutive_old_pools_waiting": "passed",
+      "scene_switch_fence_protection": "passed",
+      "post_drain_residual_handles": 0
+    },
+    "B3_combined_and_fallback": {
+      "onDemandSurfaceCache": true,
+      "onDemandNanite": true,
+      "round_trips": 20,
+      "independent_fallback_sc_then_nanite": "passed",
+      "post_drain_residual_handles": 0
+    }
+  },
+  "aa_independent_runs": [
+    {
+      "cmd": "/tmp/p1-step1-out/UnitP1OnDemandLifecycle",
+      "returncode": 0,
+      "elapsed_ms": 351.25,
+      "stdout": "[PASS] TestBaselineLegacyPolicyLedgerObservability\n[PASS] TestNoConsumerStillAllocatesUnderLegacyPolicy\n[PASS] TestSameLogicalResourceRebuildDistinguishesGenerations\n[PASS] TestSCOnlyOnDemandFaultInjectionAndInFlightSwitch\n[PASS] TestNaniteOnlyOnDemandPayloadAndSceneSwitch\n[PASS] TestNaniteTwoConsecutiveOldPoolsWaiting\n[PASS] TestCombined20RoundTripsAndIndependentFallback\nAll P1 on-demand lifecycle tests passed.",
+      "stderr": ""
+    },
+    {
+      "cmd": "/tmp/p1-step1-out/UnitP1OnDemandLifecycle",
+      "returncode": 0,
+      "elapsed_ms": 9.2,
+      "stdout": "[PASS] TestBaselineLegacyPolicyLedgerObservability\n[PASS] TestNoConsumerStillAllocatesUnderLegacyPolicy\n[PASS] TestSameLogicalResourceRebuildDistinguishesGenerations\n[PASS] TestSCOnlyOnDemandFaultInjectionAndInFlightSwitch\n[PASS] TestNaniteOnlyOnDemandPayloadAndSceneSwitch\n[PASS] TestNaniteTwoConsecutiveOldPoolsWaiting\n[PASS] TestCombined20RoundTripsAndIndependentFallback\nAll P1 on-demand lifecycle tests passed.",
+      "stderr": ""
+    }
+  ],
+  "ledger_unit": {
+    "cmd": "/tmp/p1-step1-out/UnitRHIResourceLedger",
+    "returncode": 0,
+    "elapsed_ms": 49.41,
+    "stdout": "[UnitRHIResourceLedger] ALL PASSED",
+    "stderr": ""
+  },
+  "python_ci_gate_tests": {
+    "cmd": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py -v",
+    "returncode": 0,
+    "elapsed_ms": 110.66,
+    "stdout": "P0 local vertical slice passed -> /var/folders/_5/vdhjfct112b54h8sd3fx0mnr0000gn/T/tmpnscfg3xs",
+    "stderr": "test_adapter_mismatch_detected (Tools.RenderBaseline.test_render_baseline.TestAggregatorFaultInjection.test_adapter_mismatch_detected) ... ok\ntest_macos_runner_inventory_classification (Tools.RenderBaseline.test_render_baseline.TestAggregatorFaultInjection.test_macos_runner_inventory_classification) ... ok\ntest_missing_artifact_and_failed_required_job_fail_aggregate (Tools.RenderBaseline.test_render_baseline.TestAggregatorFaultInjection.test_missing_artifact_and_failed_required_job_fail_aggregate) ... ok\ntest_missing_required_real_scene_evidence_fails_aggregate (Tools.RenderBaseline.test_render_baseline.TestAggregatorFaultInjection.test_missing_required_real_scene_evidence_fails_aggregate) ... ok\ntest_three_macos_skip_reasons_do_not_fail_optional_job (Tools.RenderBaseline.test_render_baseline.TestAggregatorFaultInjection.test_three_macos_skip_reasons_do_not_fail_optional_job) ... ok\ntest_p1_to_p7_baselines_present_and_valid (Tools.RenderBaseline.test_render_baseline.TestP0ManifestFixtures.test_p1_to_p7_baselines_present_and_valid) ... ok\ntest_run_p0_local_vertical_slice_passes_with_manifest_baseline_count (Tools.RenderBaseline.test_render_baseline.TestRunP0Local.test_run_p0_local_vertical_slice_passes_with_manifest_baseline_count) ... ok\ntest_bad_sample_detection_out_of_order_drop_freq_unresolved (Tools.RenderBaseline.test_render_baseline.TestSchemaAndParser.test_bad_sample_detection_out_of_order_drop_freq_unresolved) ... ok\ntest_missing_metric_status_requires_reason_and_null_value (Tools.RenderBaseline.test_render_baseline.TestSchemaAndParser.test_missing_metric_status_requires_reason_and_null_value) ... ok\ntest_valid_identity_and_receipt (Tools.RenderBaseline.test_render_baseline.TestSchemaAndParser.test_valid_identity_and_receipt) ... ok\ntest_aggregate_cli_prints_failed_metrics_reason_and_summary_path_to_stdout (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_aggregate_cli_prints_failed_metrics_reason_and_summary_path_to_stdout) ... ok\ntest_p0_signed_off_true_only_when_both_hardware_gates_verified (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_p0_signed_off_true_only_when_both_hardware_gates_verified) ... ok\ntest_webgpu_capability_unsupported_receipt_marks_unsupported_boundary (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_capability_unsupported_receipt_marks_unsupported_boundary) ... ok\ntest_webgpu_diagnostic_config_fields_enter_receipt_with_resolution_and_spp (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_diagnostic_config_fields_enter_receipt_with_resolution_and_spp) ... ok\ntest_webgpu_failed_summary_preserves_reason_and_adapter_kind (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_failed_summary_preserves_reason_and_adapter_kind) ... ok\ntest_webgpu_hardware_adapter_produces_qualified_pass (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_hardware_adapter_produces_qualified_pass) ... ok\ntest_webgpu_hardware_cannot_use_software_compat_or_spoof_software_adapter (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_hardware_cannot_use_software_compat_or_spoof_software_adapter) ... ok\ntest_webgpu_missing_wasm_or_invalid_session_fails_receipt_and_aggregate (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_missing_wasm_or_invalid_session_fails_receipt_and_aggregate) ... ok\ntest_webgpu_mode_enum_policy_and_anti_spoofing (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_mode_enum_policy_and_anti_spoofing) ... ok\ntest_webgpu_require_hardware_accepts_single_verified_mode12_tier_and_rejects_software (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_require_hardware_accepts_single_verified_mode12_tier_and_rejects_software) ... ok\ntest_webgpu_skipped_when_not_requested_does_not_fail_aggregate (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_skipped_when_not_requested_does_not_fail_aggregate) ... ok\ntest_webgpu_software_adapter_rejected_by_hardware_gate (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_software_adapter_rejected_by_hardware_gate) ... ok\ntest_webgpu_software_compat_boundary_emits_software_only_and_never_hardware_qualified (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_software_compat_boundary_emits_software_only_and_never_hardware_qualified) ... ok\ntest_webgpu_software_compat_with_zero_verified_fails_even_if_device_initialized (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_software_compat_with_zero_verified_fails_even_if_device_initialized)\nOwner gate: software_compat + verified=0 must fail; deviceInitialized alone is not acceptance. ... ok\ntest_webgpu_software_compat_zero_verified_end_to_end_cli_fails_and_prints_failure_line (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_software_compat_zero_verified_end_to_end_cli_fails_and_prints_failure_line)\nE2E regression: software_compat + deviceInitialized=true + verified=0 -> webgpu_receipt.py -> aggregate.py -> failed + stdout failure line. ... ok\ntest_webgpu_swiftshader_low_storage_texture_fallback_is_software_only_never_hardware_qualified (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_swiftshader_low_storage_texture_fallback_is_software_only_never_hardware_qualified) ... ok\ntest_webgpu_unavailable_adapter_marks_unavailable_and_never_false_passes (Tools.RenderBaseline.test_render_baseline.TestWebGPUBrowserReceiptAndAggregate.test_webgpu_unavailable_adapter_marks_unavailable_and_never_false_passes) ... ok\ntest_cli_roundtrip_and_workflow_yaml_validity (Tools.RenderBaseline.test_render_baseline.TestWindowsGpuReceipt.test_cli_roundtrip_and_workflow_yaml_validity) ... ok\ntest_missing_d3d12_gpu_ms_or_zero_samples_fails (Tools.RenderBaseline.test_render_baseline.TestWindowsGpuReceipt.test_missing_d3d12_gpu_ms_or_zero_samples_fails) ... ok\ntest_real_hardware_d3d12_and_vulkan_passes (Tools.RenderBaseline.test_render_baseline.TestWindowsGpuReceipt.test_real_hardware_d3d12_and_vulkan_passes) ... ok\ntest_software_adapter_warp_cannot_masquerade_as_hardware (Tools.RenderBaseline.test_render_baseline.TestWindowsGpuReceipt.test_software_adapter_warp_cannot_masquerade_as_hardware) ... ok\n\n----------------------------------------------------------------------\nRan 31 tests in 0.016s\n\nOK"
+  },
+  "node_webgpu_config_tests": {
+    "cmd": "node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs",
+    "returncode": 0,
+    "elapsed_ms": 327.55,
+    "stdout": "\u2714 resolveChromeExecutable respects CHROME_BIN override (0.818291ms)\n\u2714 resolveChromeExecutable selects platform defaults for darwin/win32/linux (0.295791ms)\n\u2714 buildChromeArgs preserves macOS Metal and adapts Windows/Linux backends (0.075792ms)\n\u2714 buildModeRuns covers mode 12 three tiers (256/128/64 spp) and mode 11 Sponza (0.299083ms)\n\u2714 parseVerifyBrowserArgs supports single-tier diagnostic 256x144 + low spp (0.31025ms)\n\u2714 classifyWebGPUAdapter distinguishes hardware, software_only, and unavailable (0.142584ms)\n\u2714 validateSessionAndReport checks visibility, canvas size, spp, report.passed, and validation errors (0.128292ms)\n\u2714 buildAdapterProbeExpression includes navigator.gpu check and timeout guard (0.071958ms)\n\u2714 buildUnavailableSummary produces structured unavailable receipt payload (0.089ms)\n\u2714 buildFailureSummary preserves software adapter diagnostics on timeout or page error (0.148208ms)\n\u2714 detectFatalWebGPULog matches fatal device/init errors and ignores benign logs (0.166416ms)\n\u2714 planAdapterModeRuns preserves full hardware order and prioritizes light tiers on software (0.13825ms)\n\u2714 isSoftwareSyncBoundaryError matches timeout/device-lost/abort and rejects validation errors (0.1295ms)\n\u2714 buildSoftwareCompatSummary records software_only compatibility boundary and verified runs (0.133083ms)\n\u2714 safeRemoveDirSync uses recursive force rmSync and swallows ENOTEMPTY cleanup errors (0.056292ms)\n\u2714 buildAdapterProbeExpression queries maxStorageTexturesPerShaderStage (0.02325ms)\n\u2714 isAllowedRemoteAssetUrl allows r2.dev HTTPS hosts and blocks arbitrary origins (0.059667ms)\n\u2714 rewriteDawnAssetsManifest prefers matching local assets and proxies remote R2 assets (5.058375ms)\n\u2714 createWebGPUBrowserServer serves local assets, rewrites manifest, and proxies remote assets with CORS and Range support (20.508333ms)\n\u2714 rewriteDawnAssetsManifest rewrites every R2 entry in repo wasm/dawn_assets_manifest.js (1.078583ms)\n\u2714 finalizeAdapterVerificationSummary handles softwareBoundaryExceeded summary and failure guards (0.5055ms)\n\u2714 verify_webgpu_browser.mjs does not reference undefined consoleLogs identifier (0.337417ms)\n\u2714 getModeTimeouts bounds 6-mode software total budget within ~10 minutes and supports env overrides (0.08ms)\n\u2714 classifyModeRunOutcome strictly separates hardware_verified, software_only, unavailable, and failed (0.25175ms)\n\u2714 runIsolatedModeSessions isolates each mode and continues after device lost or unavailable (0.142542ms)\n\u2714 createWebGPUBrowserServer serves 204 for /favicon.ico and records remote asset failures (3.004125ms)\n\u2714 verify_webgpu_browser.mjs isolates Chrome sessions per mode and logs network URLs (0.189125ms)\n\u2714 shutdownVerifierResources closes sockets, kills lingering Chrome processes, closes server, and enforces unref hard-exit timeout (21.252667ms)\n\u2714 shutdownVerifierResources forces exit when server.close hangs past hardTimeoutMs (51.399208ms)\n\u2714 computeWebGPUBrowserBudget aligns with getModeTimeouts and workflow timeout-minutes (0.571083ms)\n\u2714 runIsolatedModeSessions persists completed modes and marks remaining modes on totalBudgetMs exhaustion (0.173709ms)\n\u2714 verify_webgpu_browser.mjs uses shutdownVerifierResources and total budget guard (0.216041ms)\n\u2714 Windows Chrome args never force SwiftShader and hardware probe disables fallback (0.985125ms)\n\u2714 readDevToolsActivePort retries transient EBUSY/EACCES/EPERM/ENOENT and succeeds (0.261ms)\n\u2714 readDevToolsActivePort rejects with EBUSY after exhausting maxAttempts (0.15225ms)\n\u2714 readDevToolsActivePort does not retry non-transient filesystem errors (0.061417ms)\n\u2714 cleanupStaleChromeProfiles targets only primal-webgpu-chrome-* profiles and never blocks on failure (0.535125ms)\n\u2139 tests 37\n\u2139 suites 0\n\u2139 pass 37\n\u2139 fail 0\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 221.320834",
+    "stderr": ""
+  },
+  "all_passed": true,
+  "coverage_table": "/tmp/p1-step1-out/p1_legacy_baseline_coverage.json"
+}

@@ -8,6 +8,8 @@
 #include "Graphics/RenderPipeline/Modules/WorldBounceReference.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RHI/Core/RHIGPUOptimizer.h"
+#include "Graphics/RHI/Core/RHIResourceLedger.h"
+#include "Graphics/RHI/Core/P1OnDemandLifecycle.h"
 #include "Graphics/RenderPipeline/RenderPasses/Debug/GeometryDebugPass.h"
 #include "Graphics/RenderPipeline/RenderPasses/PostProcess/ToonPass.h"
 #include "Graphics/Lumen/SurfaceCache/SurfaceCachePass.h"
@@ -103,6 +105,18 @@ public:
     bool SetFluidPreviewStudio(bool enabled);
 
     const PipelineStatistics& GetStats() const { return stats_; }
+
+    /// P1 shared resource ledger (A-group observability). Both on-demand candidates default OFF.
+    rhi::RHIResourceLedger& GetResourceLedger() { return resource_ledger_; }
+    const rhi::RHIResourceLedger& GetResourceLedger() const { return resource_ledger_; }
+    const rhi::P1LifecycleConfig& GetP1CandidateConfigRequested() const { return p1_candidate_requested_; }
+    const rhi::P1CandidateSwitchReceipt& GetP1SwitchReceipt() const { return p1_switch_receipt_; }
+    void SetP1CandidateConfig(const rhi::P1LifecycleConfig& requested) {
+        p1_candidate_requested_ = requested;
+        // Step ①: effective follows requested; later steps may force effective=false for rollback.
+        p1_candidate_effective_ = requested;
+        p1_switch_receipt_ = rhi::MakeP1SwitchReceipt(p1_candidate_requested_, p1_candidate_effective_);
+    }
 
     /// Override specific quality flags. Call AFTER SetLumenConfig — triggers re-init of Lumen passes.
     void SetQualityOverride(bool enable_screen_probes, bool enable_surface_cache = false);
@@ -722,6 +736,11 @@ private:
     rhi::RHIDeviceBase* device_{nullptr};
     std::unique_ptr<rendergraph::RenderGraph> renderGraph_;
     std::unique_ptr<rhi::RHIGPUOptimizer> gpuOptimizer_;
+    // P1 step ①: shared ledger + dual candidate switches (default both off = legacy alloc).
+    rhi::RHIResourceLedger resource_ledger_{};
+    rhi::P1LifecycleConfig p1_candidate_requested_{};
+    rhi::P1LifecycleConfig p1_candidate_effective_{};
+    rhi::P1CandidateSwitchReceipt p1_switch_receipt_{};
 
     rhi::ResourceHandle outputResource_{rhi::handles::INVALID_RESOURCE};
     rhi::TextureDesc outputDesc_;

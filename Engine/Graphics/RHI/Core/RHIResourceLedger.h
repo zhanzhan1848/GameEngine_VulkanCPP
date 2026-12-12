@@ -87,19 +87,39 @@ struct HeapSampleStats {
 /// per-event high watermarks, and heap polling samples. Reuses primal::utl::vector.
 class RHIResourceLedger {
 public:
+    /// logicalKey != 0: same logical resource rebuild bumps generation so old/new gens are distinct.
     u64 OnCreateSucceeded(ResourceOwner owner,
                           u64 backingId,
                           u64 logicalBytes,
                           u64 physicalBytes,
                           ResourceBindingKind kind,
                           u64 frame,
-                          u64 completionTicket) {
+                          u64 completionTicket,
+                          u64 logicalKey = 0) {
         const u64 handleId = ++nextHandleId_;
-        const u32 generation = 1;
+        u32 generation = 1;
+        if (logicalKey != 0) {
+            bool found = false;
+            for (u64 i = 0; i < logicalKeys_.size(); ++i) {
+                if (logicalKeys_[i].key == logicalKey) {
+                    generation = ++logicalKeys_[i].nextGeneration;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                LogicalKeyEntry lk{};
+                lk.key = logicalKey;
+                lk.nextGeneration = 1;
+                logicalKeys_.push_back(lk);
+                generation = 1;
+            }
+        }
 
         HandleEntry entry{};
         entry.handleId = handleId;
         entry.generation = generation;
+        entry.logicalKey = logicalKey;
         entry.owner = owner;
         entry.backingId = backingId;
         entry.logicalBytes = logicalBytes;
@@ -270,12 +290,48 @@ public:
     const HeapSampleStats& GetHeapStats() const { return heap_; }
     const primal::utl::vector<ResourceLedgerEvent>& GetEvents() const { return events_; }
 
+    u32 GetHandleGeneration(u64 handleId) const {
+        for (u64 i = 0; i < handles_.size(); ++i) {
+            if (handles_[i].handleId == handleId) return handles_[i].generation;
+        }
+        return 0;
+    }
+
+    u64 GetHandleLogicalKey(u64 handleId) const {
+        for (u64 i = 0; i < handles_.size(); ++i) {
+            if (handles_[i].handleId == handleId) return handles_[i].logicalKey;
+        }
+        return 0;
+    }
+
+    u64 GetHandleBackingId(u64 handleId) const {
+        for (u64 i = 0; i < handles_.size(); ++i) {
+            if (handles_[i].handleId == handleId) return handles_[i].backingId;
+        }
+        return 0;
+    }
+
+    u64 GetBackingPhysicalBytes(u64 backingId) const {
+        for (u64 i = 0; i < backings_.size(); ++i) {
+            if (backings_[i].backingId == backingId) return backings_[i].physicalBytes;
+        }
+        return 0;
+    }
+
+    u32 GetBackingRefCount(u64 backingId) const {
+        for (u64 i = 0; i < backings_.size(); ++i) {
+            if (backings_[i].backingId == backingId) return backings_[i].refCount;
+        }
+        return 0;
+    }
+
 private:
     enum class HandleState : u8 { Live = 0, Retiring = 1, Retired = 2 };
 
     struct HandleEntry {
         u64 handleId = 0;
         u32 generation = 0;
+        u64 logicalKey = 0;
         ResourceOwner owner = ResourceOwner::Other;
         u64 backingId = 0;
         u64 logicalBytes = 0;
@@ -290,6 +346,11 @@ private:
         u64 physicalBytes = 0;
         u32 refCount = 0;
         bool committed = false;
+    };
+
+    struct LogicalKeyEntry {
+        u64 key = 0;
+        u32 nextGeneration = 0;
     };
 
     HandleEntry* FindHandle(u64 handleId) {
@@ -309,6 +370,7 @@ private:
     HeapSampleStats heap_{};
     primal::utl::vector<HandleEntry> handles_;
     primal::utl::vector<BackingEntry> backings_;
+    primal::utl::vector<LogicalKeyEntry> logicalKeys_;
     primal::utl::vector<ResourceLedgerEvent> events_;
 };
 

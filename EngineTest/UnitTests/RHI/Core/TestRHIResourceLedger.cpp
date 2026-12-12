@@ -89,9 +89,24 @@ static void TestCreateFailureBudgetAndHeapPolling() {
     assert(ledger.GetHeapStats().observedMaxProcessRssBytes == (600ull << 20));
 }
 
+static void TestLogicalKeyGenerationBump() {
+    RHIResourceLedger ledger;
+    constexpr u64 kKey = 0xABCDull;
+    constexpr u64 kBytes = 1024ull;
+    const u64 h1 = ledger.OnCreateSucceeded(ResourceOwner::SurfaceCache, 1, kBytes, kBytes,
+                                            ResourceBindingKind::Primary, 1, 10, kKey);
+    const u64 h2 = ledger.OnCreateSucceeded(ResourceOwner::SurfaceCache, 2, kBytes, kBytes,
+                                            ResourceBindingKind::Primary, 2, 20, kKey);
+    assert(ledger.GetHandleGeneration(h1) == 1);
+    assert(ledger.GetHandleGeneration(h2) == 2);
+    assert(ledger.GetHandleLogicalKey(h1) == kKey);
+    assert(ledger.GetHandleLogicalKey(h2) == kKey);
+}
+
 int main() {
     TestBackingDedupAndOwnerAccounting();
     TestCreateFailureBudgetAndHeapPolling();
+    TestLogicalKeyGenerationBump();
     std::printf("[UnitRHIResourceLedger] ALL PASSED\n");
     return 0;
 }

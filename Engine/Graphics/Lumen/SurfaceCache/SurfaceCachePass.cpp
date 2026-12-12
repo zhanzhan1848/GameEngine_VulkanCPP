@@ -859,7 +859,46 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     return true;
 }
 
+void SurfaceCachePass::RegisterOptionalAtlasInLedger(ResourceHandle texture, u64 logicalKey, u32 slotIndex) {
+    if (!resource_ledger_ || texture == handles::INVALID_RESOURCE || slotIndex >= atlas_ledger_handles_.size()) return;
+    constexpr u64 kBytes = rhi::P1SurfaceCacheLifecycle::kAtlasBytes;
+    const u64 backingId = static_cast<u64>(texture);
+    atlas_ledger_handles_[slotIndex] = resource_ledger_->OnCreateSucceeded(
+        rhi::ResourceOwner::SurfaceCache, backingId, kBytes, kBytes,
+        rhi::ResourceBindingKind::Primary, /*frame=*/0, /*ticket=*/0, logicalKey);
+}
+
+void SurfaceCachePass::ReleaseOptionalAtlasesFromLedger(u64 frame, u32 frameSlot, u64 retireTicket) {
+    if (!resource_ledger_) return;
+    for (u64& h : atlas_ledger_handles_) {
+        if (h == 0) continue;
+        const u64 backing = resource_ledger_->GetHandleBackingId(h);
+        if (backing != 0) atlas_pending_reclaim_backings_.push_back(backing);
+        resource_ledger_->OnLogicalRelease(h, frame, frameSlot, retireTicket);
+        h = 0;
+    }
+}
+
+void SurfaceCachePass::ReclaimAtlasLedgerBackings(u64 frame) {
+    if (!resource_ledger_) return;
+    for (u64 i = 0; i < atlas_pending_reclaim_backings_.size();) {
+        const u64 backing = atlas_pending_reclaim_backings_[i];
+        if (backing != 0 && resource_ledger_->GetBackingRefCount(backing) == 0) {
+            const u64 bytes = resource_ledger_->GetBackingPhysicalBytes(backing);
+            if (bytes != 0) resource_ledger_->OnPhysicalBlockReturned(backing, bytes, frame);
+            atlas_pending_reclaim_backings_.erase_unordered(i);
+        } else {
+            ++i;
+        }
+    }
+}
+
 void SurfaceCachePass::Shutdown() {
+    ReleaseOptionalAtlasesFromLedger(0, 0, 1);
+    if (resource_ledger_) {
+        resource_ledger_->OnRetireCompleted(1, 0);
+        ReclaimAtlasLedgerBackings(0);
+    }
     if (p1_lifecycle_) {
         p1_lifecycle_->Shutdown(0, 0, 1);
         p1_lifecycle_->OnFenceCompleted(1, 0);
@@ -1029,18 +1068,20 @@ void SurfaceCachePass::CreateAtlasTextures() {
 
     // [E0-B 2026-09-21] nodirect 副本 ×3（LightEval 同帧另存 result −
     // direct·ρ/π；SC/SPGI 查询侧用它收敛 indirect-only 查询）。
+    // Step ①: both candidates default OFF → legacy allocates all optional atlases.
+    // Real RHI creates are recorded into the shared ledger (no simulated double-count).
+    static constexpr u64 kNoDirectKeys[3] = {
+        rhi::kP1LogicalKeySCNoDirect0, rhi::kP1LogicalKeySCNoDirect1, rhi::kP1LogicalKeySCNoDirect2};
+    static constexpr u64 kIndirectKeys[3] = {
+        rhi::kP1LogicalKeySCIndirect0, rhi::kP1LogicalKeySCIndirect1, rhi::kP1LogicalKeySCIndirect2};
     if (!on_demand_atlases_enabled_) {
         for (int i = 0; i < 3; ++i) {
             CreateAtlas(
                 ("SurfaceCache_Lighting_NoDirect_" + std::to_string(i)).c_str(),
                 DataFormat::RGBA16_Float,
                 lighting_nodirect_atlas_[i]);
+            RegisterOptionalAtlasInLedger(lighting_nodirect_atlas_[i], kNoDirectKeys[i], static_cast<u32>(i));
         }
-    }
-    if (p1_lifecycle_) {
-        rhi::P1LifecycleConfig p1Cfg{};
-        p1Cfg.onDemandSurfaceCache = on_demand_atlases_enabled_;
-        p1_lifecycle_->Initialize(p1Cfg, 0, 0);
     }
 
     // Runtime buffers
@@ -1105,7 +1146,11 @@ void SurfaceCachePass::CreateAtlasTextures() {
             outDesc.type = TextureType::Texture2D;
             outDesc.usage = TextureUsage::ShaderResource | TextureUsage::UnorderedAccess;
             if (!on_demand_atlases_enabled_) {
+                char outName[64];
+                std::snprintf(outName, sizeof(outName), "SurfaceCache_IndirectOut_%d", i);
+                outDesc.name = outName;
                 indirect_out_tex_[i] = device_->CreateTexture(outDesc);
+                RegisterOptionalAtlasInLedger(indirect_out_tex_[i], kIndirectKeys[i], static_cast<u32>(3 + i));
             }
 
             // A (plan §三.A): per-tile incident radiance + validity (rgb, a)

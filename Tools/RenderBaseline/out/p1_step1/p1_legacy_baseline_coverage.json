@@ -1,0 +1,156 @@
+{
+  "phase": "P1_step1_legacy_both_off",
+  "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "release": "27.2.0",
+    "device_label": "Darwin-arm64"
+  },
+  "rerun_command": "python3 Tools/RenderBaseline/run_p1_local.py --out /tmp/p1-step1-out",
+  "rows": [
+    {
+      "row": "legacy_model_sc_nanite_both_off",
+      "device": "Darwin-arm64",
+      "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+      "switches": {
+        "requested": {
+          "onDemandSurfaceCache": false,
+          "onDemandNanite": false
+        },
+        "effective": {
+          "onDemandSurfaceCache": false,
+          "onDemandNanite": false
+        }
+      },
+      "scene": {
+        "name": "lifecycle_model_idle",
+        "fingerprint": "e5543ef0e266c6a6",
+        "inputs": {
+          "scene": "lifecycle_model_idle",
+          "sc_live_bytes": 201326592,
+          "nanite_live_bytes": 268435456
+        }
+      },
+      "raw_log": "/tmp/p1-step1-out/unit_p1_lifecycle.log",
+      "status": "covered_model",
+      "aa_status": "model_aa_ok",
+      "notes": "UnitP1OnDemandLifecycle legacy path; physical reclaim + generation distinct"
+    },
+    {
+      "row": "nanite_empty_working_set_legacy",
+      "device": "Darwin-arm64",
+      "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+      "switches": {
+        "requested": {
+          "onDemandSurfaceCache": false,
+          "onDemandNanite": false
+        },
+        "effective": {
+          "onDemandSurfaceCache": false,
+          "onDemandNanite": false
+        }
+      },
+      "scene": {
+        "name": "nanite_empty_ws",
+        "fingerprint": "3f7556061c7c5f5b",
+        "inputs": {
+          "scene": "nanite_empty_ws",
+          "expect_pool_alloc_bytes": 268435456,
+          "expect_request_count": 0
+        }
+      },
+      "raw_log": "/tmp/p1-step1-out/unit_p1_lifecycle.log",
+      "status": "covered_model",
+      "aa_status": "pending_device_aa",
+      "notes": "Legacy eagerly allocates 256 MiB; real Player empty-WS pending CI/hardware"
+    },
+    {
+      "row": "nanite_real_request_legacy_prep",
+      "device": "Darwin-arm64",
+      "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+      "switches": {
+        "requested": {
+          "onDemandSurfaceCache": false,
+          "onDemandNanite": false
+        },
+        "effective": {
+          "onDemandSurfaceCache": false,
+          "onDemandNanite": false
+        }
+      },
+      "scene": {
+        "name": "nanite_request_model",
+        "fingerprint": "10609c634e4ae670",
+        "inputs": {
+          "scene": "nanite_request_model",
+          "observables": [
+            "requestCount",
+            "logicalAlloc",
+            "live",
+            "retiring",
+            "committed"
+          ]
+        }
+      },
+      "raw_log": "/tmp/p1-step1-out/unit_p1_lifecycle.log",
+      "status": "covered_model",
+      "aa_status": "pending_device_aa",
+      "notes": "Model covers request/dup/two-gen retire; GPU payload draw verify pending real host"
+    },
+    {
+      "row": "dual_room_legacy_aa",
+      "device": "Darwin-arm64",
+      "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+      "switches": {
+        "requested": {
+          "onDemandSurfaceCache": false,
+          "onDemandNanite": false
+        },
+        "effective": {
+          "onDemandSurfaceCache": false,
+          "onDemandNanite": false
+        }
+      },
+      "scene": {
+        "name": "dual_room_bounce",
+        "fingerprint": "d6eab88c1229cd0c",
+        "inputs": {
+          "scene": "dual_room_bounce",
+          "fixture": "player_bounce_room.py"
+        }
+      },
+      "raw_log": null,
+      "status": "pending_real_scene",
+      "aa_status": "pending_aa",
+      "notes": "Windows/Chrome real-scene A/A deferred to CI; macOS inventory historically unavailable"
+    },
+    {
+      "row": "sponza_legacy_aa",
+      "device": "Darwin-arm64",
+      "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+      "switches": {
+        "requested": {
+          "onDemandSurfaceCache": false,
+          "onDemandNanite": false
+        },
+        "effective": {
+          "onDemandSurfaceCache": false,
+          "onDemandNanite": false
+        }
+      },
+      "scene": {
+        "name": "sponza_static_motion",
+        "fingerprint": "334ba03b723746b8",
+        "inputs": {
+          "scene": "sponza_static_motion",
+          "frozen_points": 20
+        }
+      },
+      "raw_log": null,
+      "status": "pending_real_scene",
+      "aa_status": "pending_aa",
+      "notes": "Pending Windows GPU / browser hardware A/A"
+    }
+  ]
+}
