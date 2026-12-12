@@ -29,7 +29,9 @@
 #include "Graphics/RHI/Platforms/Vulkan/VulkanDevice.h"
 #endif
 
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -96,7 +98,6 @@ struct sample_pass {
     ResourceHandle outBuf = 0;
     ResourceHandle outReadback = 0;
     ResourceHandle paramsBuf = 0;
-    bool firstBarrier_ = true;
     static constexpr u32 kOutW = 256;
 
     bool build(RHIDeviceBase* dev, ResourceHandle pageTable, ResourceHandle atlas,
@@ -236,21 +237,6 @@ struct sample_pass {
         if (!cb) return false;
         cb->Reset();
         cb->Begin();
-        if (firstBarrier_) {   // 首帧:页表/atlas 新建(UNDEFINED)→ 采样布局
-            firstBarrier_ = false;
-            ResourceBarrier initB[2]{};
-            initB[0].resource = sys.page_table_texture();
-            initB[0].beforeState = ResourceState::Unknown;
-            initB[0].afterState = ResourceState::ShaderResource;
-            initB[0].subresource = 0xFFFFFFFF;
-            initB[0].queueFamily = 0xFFFFFFFF;
-            initB[1].resource = sys.atlas_texture(0);
-            initB[1].beforeState = ResourceState::Unknown;
-            initB[1].afterState = ResourceState::ShaderResource;
-            initB[1].subresource = 0xFFFFFFFF;
-            initB[1].queueFamily = 0xFFFFFFFF;
-            cb->InsertBarrier(initB, 2);
-        }
         cb->BindComputePipeline(pipeline);
         cb->BindDescriptorSets(PipelineBindPoint::Compute, layout, 0, 1, &ds, 0, nullptr);
         cb->Dispatch(kOutW / 8, kOutW / 8, 1);
@@ -265,7 +251,7 @@ struct sample_pass {
         return true;
     }
 
-    double read_psnr(RHIDeviceBase* dev, const std::vector<u8>& ref, u32 side) {
+    double read_psnr(RHIDeviceBase* dev, const std::vector<u8>& ref, u32 side, int channels = 3) {
         CommandBufferHandle drain = dev->CreateCommandBuffer(CommandQueueType::Graphics);
         RHICommandBuffer* waitCmd = GetCommandBuffer(drain);
         waitCmd->Reset(); waitCmd->Begin(); waitCmd->End();
@@ -283,13 +269,13 @@ struct sample_pass {
                 rx = std::min(rx, side - 1); ry = std::min(ry, side - 1);
                 const u8* e = &ref[(size_t(ry) * side + rx) * 4];
                 u32 exp_ = u32(e[0]) | (u32(e[1]) << 8) | (u32(e[2]) << 16) | 0xFF000000u;
-                for (int c = 0; c < 3; ++c) {
+                for (int c = 0; c < channels; ++c) {
                     double d = double((got >> (8 * c)) & 0xFF) - double((exp_ >> (8 * c)) & 0xFF);
                     sse += d * d;
                 }
             }
         dev->UnmapBuffer(outReadback);
-        double mse = sse / (double(kOutW) * kOutW * 3);
+        double mse = sse / (double(kOutW) * kOutW * channels);
         return mse <= 0 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / mse);
     }
 
@@ -506,11 +492,13 @@ TestResult TestVTSVT_MaterialStack() {
                 sys.vt_pt_origin_y(vt[0]) != sys.vt_pt_origin_y(vt[1]),
                 "distinct page table subrects");
 
-    // 逐层跑闭环(每层独立采样 pass + feedback;同一系统实例)
+    // This fixture registers color, normal and scalar in order. ASTC shares a
+    // pool, while BC1, BC5 and BC4 have separate pools and store RGB, RG and R.
+    const bool astc = fx.base->GetDeviceInfo().supportsASTC;
     for (int i = 0; i < 3; ++i) {
         sample_pass pass;
         TEST_ASSERT(pass.build(fx.base, sys.page_table_texture(),
-                               sys.atlas_texture(0), sys.feedback_buffer(0)),
+                               sys.atlas_texture(astc ? 0 : i), sys.feedback_buffer(0)),
                     "build stack pass");
         for (u32 frame = 0; frame < 8; ++frame) {
             TEST_ASSERT(pass.dispatch_frame(fx.base, sys, vt[i], frame, 1.0f, 0, 0, 2048),
@@ -528,8 +516,7 @@ TestResult TestVTSVT_MaterialStack() {
         TEST_ASSERT(pass.dispatch_frame(fx.base, sys, vt[i], 5000, 1.0f, 0, 0, 2048),
                     "final dispatch");
         sys.update(5000);
-        // 每层 PSNR:scalar 层取 .r 通道语义(源即三通道同图,阈值一致)
-        double psnr = pass.read_psnr(fx.base, src[i], 256);
+        double psnr = pass.read_psnr(fx.base, src[i], 256, astc ? 3 : 3 - i);
         std::cout << "[VTSys] stack layer " << i << " PSNR=" << psnr << " dB" << std::endl;
         TEST_ASSERT(psnr >= 26.0, "stack layer PSNR");
         pass.destroy(fx.base);
@@ -599,8 +586,7 @@ TestResult TestVTSVT_GBufferVTFragment() {
         return d;
     };
     auto vertSpv = readSpvFile("Assets/Shaders/VTTest_GBufferFill.vert.spv");
-    auto fragSpv = readSpvFile("../../../Engine/Graphics/Vulkan/shaders/Forward/GBufferVT.frag.spv");
-    if (fragSpv.empty()) fragSpv = readSpvFile("Assets/Shaders/GBufferVT.frag.spv");
+    auto fragSpv = readSpvFile("Assets/Shaders/GBufferVT.frag.spv");
     TEST_ASSERT(!vertSpv.empty() && !fragSpv.empty(), "read GBufferVT spv");
     ShaderHandle vs = fx.base->CreateShader(vertSpv.data(), vertSpv.size(), ShaderStage::Vertex, "main");
     ShaderHandle ps = fx.base->CreateShader(fragSpv.data(), fragSpv.size(), ShaderStage::Pixel, "main");
@@ -711,7 +697,8 @@ TestResult TestVTSVT_GBufferVTFragment() {
     ResourceHandle readback = fx.base->CreateBuffer(rbDesc);
     TEST_ASSERT(readback != handles::INVALID_RESOURCE, "readback buffer");
 
-    auto atlasOf = [&](int layer) { return sys.atlas_texture(0); };  // ASTC 平台共池
+    const bool astc = fx.base->GetDeviceInfo().supportsASTC;
+    auto atlasOf = [&](int layer) { return sys.atlas_texture(astc ? 0 : layer); };
 
     // 帧循环:渲染 → feedback 拷贝 → 提交 → update
     u32 lastFrame = 0;
@@ -781,18 +768,6 @@ TestResult TestVTSVT_GBufferVTFragment() {
         CommandBufferHandle cmd = fx.base->CreateCommandBuffer(CommandQueueType::Graphics);
         RHICommandBuffer* cb = GetCommandBuffer(cmd);
         TEST_ASSERT(cb && cb->Reset() && cb->Begin(), "begin cmd");
-        if (frame == 0) {   // 页表/atlas 初始布局
-            ResourceBarrier initB[2]{};
-            initB[0].resource = sys.page_table_texture();
-            initB[0].beforeState = ResourceState::Unknown;
-            initB[0].afterState = ResourceState::ShaderResource;
-            initB[0].subresource = 0xFFFFFFFF; initB[0].queueFamily = 0xFFFFFFFF;
-            initB[1].resource = atlasOf(0);
-            initB[1].beforeState = ResourceState::Unknown;
-            initB[1].afterState = ResourceState::ShaderResource;
-            initB[1].subresource = 0xFFFFFFFF; initB[1].queueFamily = 0xFFFFFFFF;
-            cb->InsertBarrier(initB, 2);
-        }
         cb->BeginRenderPass(rpd);
         cb->BindGraphicsPipeline(pipe);
         DescriptorSetHandle setsToBind[2] = {dummySet, matSet};
@@ -865,7 +840,9 @@ TestResult TestVTSVT_GBufferVTFragment() {
         ptInfo.imageView = sys.page_table_texture();
         ptInfo.imageLayout = ResourceState::ShaderResource;
         a0 = a1 = a2 = ptInfo;
-        a0.imageView = a1.imageView = a2.imageView = atlasOf(0);
+        a0.imageView = atlasOf(0);
+        a1.imageView = atlasOf(1);
+        a2.imageView = atlasOf(2);
         DescriptorImageInfo sampInfo{};
         sampInfo.sampler = sampler;
         DescriptorBufferInfo pInfo{paramsBuf, 0, 80};
@@ -953,6 +930,7 @@ TestResult TestVTSVT_LayerPacked() {
     cfg.max_uploads_per_frame = 16;   // 三层页一次 3 上传
     TEST_ASSERT(sys.initialize(fx.base, cfg), "system initialize");
 
+    const bool astc = fx.base->GetDeviceInfo().supportsASTC;
     // 三层源(渐变,相位错开;color/normal/scalar 三 kind → BC1/BC5/BC4)
     std::vector<u8> src[3];
     for (int i = 0; i < 3; ++i) {
@@ -1076,7 +1054,9 @@ TestResult TestVTSVT_LayerPacked() {
         ptInfo.imageView = sys.page_table_texture();
         ptInfo.imageLayout = ResourceState::ShaderResource;
         a0 = a1 = a2 = ptInfo;
-        a0.imageView = a1.imageView = a2.imageView = sys.atlas_texture(0);
+        a0.imageView = sys.atlas_texture(0);
+        a1.imageView = sys.atlas_texture(astc ? 0 : 1);
+        a2.imageView = sys.atlas_texture(astc ? 0 : 2);
         DescriptorImageInfo sampInfo{};
         sampInfo.sampler = sampler;
         DescriptorBufferInfo pInfo{paramsBuf, 0, sizeof(P4)};
@@ -1100,16 +1080,6 @@ TestResult TestVTSVT_LayerPacked() {
         CommandBufferHandle cmd = fx.base->CreateCommandBuffer(CommandQueueType::Graphics);
         RHICommandBuffer* cb = GetCommandBuffer(cmd);
         TEST_ASSERT(cb && cb->Reset() && cb->Begin(), "begin");
-        if (frame == 0) {
-            ResourceBarrier ib[2]{};
-            ib[0].resource = sys.page_table_texture();
-            ib[0].beforeState = ResourceState::Unknown;
-            ib[0].afterState = ResourceState::ShaderResource;
-            ib[0].subresource = 0xFFFFFFFF; ib[0].queueFamily = 0xFFFFFFFF;
-            ib[1] = ib[0];
-            ib[1].resource = sys.atlas_texture(0);
-            cb->InsertBarrier(ib, 2);
-        }
         cb->BindComputePipeline(pipe);
         cb->BindDescriptorSets(PipelineBindPoint::Compute, layout, 0, 1, &ds, 0, nullptr);
         cb->Dispatch(kW / 8, kW / 8, 1);
@@ -1154,18 +1124,19 @@ TestResult TestVTSVT_LayerPacked() {
     TEST_ASSERT(m != nullptr, "map");
     double psnr[3] = {-1, -1, -1};
     for (int l = 0; l < 3; ++l) {
+        const int channels = astc ? 3 : 3 - l;
         double sse = 0;
         for (u32 y = 0; y < kW; ++y)
             for (u32 x = 0; x < kW; ++x) {
                 u32 got = m[(size_t(y) * kW + x) * 3 + l];
                 const u8* e = &src[l][(size_t(y) * 256 + x) * 4];
                 u32 ev = u32(e[0]) | (u32(e[1]) << 8) | (u32(e[2]) << 16) | 0xFF000000u;
-                for (int c = 0; c < 3; ++c) {
+                for (int c = 0; c < channels; ++c) {
                     double d = double((got >> (8 * c)) & 0xFF) - double((ev >> (8 * c)) & 0xFF);
                     sse += d * d;
                 }
             }
-        double mse = sse / (double(kW) * kW * 3);
+        double mse = sse / (double(kW) * kW * channels);
         psnr[l] = mse <= 0 ? 99 : 10.0 * std::log10(255.0 * 255.0 / mse);
         std::cout << "[VTSys] layerPacked L" << l << " PSNR=" << psnr[l] << " dB" << std::endl;
         TEST_ASSERT(psnr[l] >= 28.0, "layer PSNR");
@@ -1213,7 +1184,12 @@ TestResult TestVTSVT_FilterQuality() {
         TEST_ASSERT(vt != ~0u, "register A");
         sys.prefetch_page(vt, 0, 0, 0);
         sys.prefetch_rect(vt, 0.5f, 0.5f, 0.75f);
-        for (u32 i = 0; i < 10 && sys.stats().resident_pages < 5; ++i) sys.update(i);
+        // No GPU submission in this prefetch loop. Allow the decompression worker
+        // to run between simulated frames, keeping the ten-update limit.
+        for (u32 i = 0; i < 10 && sys.stats().resident_pages < 5; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            sys.update(i);
+        }
         std::cout << "[VTSys] prefetch: resident=" << sys.stats().resident_pages << std::endl;
         TEST_ASSERT_EQ(5u, sys.stats().resident_pages, "prefetch drives residency");
         sys.prefetch_rect(vt, 0.5f, 0.5f, 1.0f);
@@ -1998,8 +1974,10 @@ TestResult TestVTSVT_MixedSizeStress() {
     const u32 mip0Pages = 4 + 16 + 64;      // 三尺寸 mip0 页
     const u32 rootPages = 3;                 // 三 VT 各一 root
     const u32 expectPrefetch = mip0Pages + rootPages;
-    for (u32 i = 0; i < 120 && sys.stats().resident_pages < expectPrefetch; ++i)
+    for (u32 i = 0; i < 120 && sys.stats().resident_pages < expectPrefetch; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
         sys.update(i);
+    }
     std::cout << "[VTSys] mixedStress: resident=" << sys.stats().resident_pages
               << "/" << expectPrefetch << "(mip0+root; mid-mip 按需) pool="
               << sys.stats().pool_pages_used
@@ -2062,7 +2040,10 @@ TestResult TestVTSVT_VelocityPrefetch() {
     float cx = 0.3f, cy = 0.3f, vx = 0.1f, vy = 0.05f;
     const float lookAhead = 1.0f;   // 1 帧外推
     sys.prefetch_rect(vt, cx + vx * lookAhead, cy + vy * lookAhead, 0.2f);
-    for (u32 i = 0; i < 10 && sys.stats().resident_pages < 5; ++i) sys.update(i);
+    for (u32 i = 0; i < 10 && sys.stats().resident_pages < 5; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        sys.update(i);
+    }
 
     std::cout << "[VTSys] velPrefetch: resident=" << sys.stats().resident_pages
               << " (前方区域预取驱动)" << std::endl;

@@ -1270,10 +1270,27 @@ if(BUILD_VTBAKE AND ENABLE_VULKAN)
     endif()
     target_compile_definitions(TestVTSVTRuntime PRIVATE ENABLE_VULKAN=1)
     add_test(NAME TestVTSVTRuntime COMMAND TestVTSVTRuntime)
+    set_tests_properties(TestVTSVTRuntime PROPERTIES FAIL_REGULAR_EXPRESSION "Vulkan validation\\] ERROR")
     set_target_properties(TestVTSVTRuntime PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
-    add_dependencies(TestVTSVTRuntime UnitTestAssetsCopy)
+    # The VT runtime and its tests load Assets/Shaders relative to CTest's working directory.
+    set(vt_test_spv)
+    foreach(shader IN ITEMS VTSys_TestSample.comp VTSys_UpdatePageTable.comp VTSys_LayerSample.comp
+            VTTest_GBufferFill.vert RVTCapture.vert RVTCapture.frag RVTCompress.comp RVTFinalize.comp GBufferVT.frag)
+        set(source "${CMAKE_SOURCE_DIR}/EngineTest/assets/shaders/${shader}")
+        if(shader STREQUAL "GBufferVT.frag")
+            set(source "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Forward/${shader}")
+        endif()
+        set(spv "${CMAKE_CURRENT_BINARY_DIR}/Assets/Shaders/${shader}.spv")
+        add_custom_command(OUTPUT "${spv}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/Assets/Shaders"
+            COMMAND "${UNITTEST_GLSLANG}" -V "${source}" -o "${spv}"
+            DEPENDS "${source}" VERBATIM)
+        list(APPEND vt_test_spv "${spv}")
+    endforeach()
+    add_custom_target(VTSVTTestShaders DEPENDS ${vt_test_spv})
+    add_dependencies(TestVTSVTRuntime VTSVTTestShaders)
 endif()
 
 add_executable(TestImageCompare

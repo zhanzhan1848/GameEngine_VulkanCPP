@@ -193,15 +193,28 @@ def check_gallery(player, backend, work, entities, geometry, robot, mesh):
         command = [str(player), "--backend", backend, "--scene", str(path), "--mode", str(mode),
                    "--editor-mode", str(int(mode == 0)), "--offscreen", "--fixed", "--dryrun", "2",
                    "--width", "640", "--height", "400", "--record", str(output),
-                   "--record-frames", "1", "--record-every", "2"]
+                   "--record-frames", "2", "--record-every", "1"]
         with output.with_suffix(".log").open("wb") as log:
             subprocess.run(command, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=180, check=True)
-        with Image.open(output / "frame_0000.png") as image:
-            stats = {"backend": backend, "mode": mode, "lights": lights, **gallery_metrics(image)}
+        metrics = []
+        for index in range(2):
+            with Image.open(output / f"frame_{index:04d}.png") as image:
+                metrics.append(gallery_metrics(image))
+            if metrics[index]["failed"]:
+                failures[mode, index] = metrics[index]["failed"]
+        stats = {"backend": backend, "mode": mode, "lights": lights, **metrics[0], "nextFrame": metrics[1]}
         output.with_suffix(".json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
         print(f"{backend} gallery: {stats}", flush=True)
-        if stats["failed"]:
-            failures[mode] = stats["failed"]
+        if backend == "d3d12" and mode == 1 and any(m["failed"] for m in metrics):
+            # Keep the cold run intact. Pass capture inserts extra copies and barriers.
+            probe = work / "gallery-1-probe"
+            command[command.index("--record") + 1] = str(probe)
+            trace = dict(env, LUMEN_COMPARE_DIR=str(probe / "passes"), LUMEN_COMPARE_FRAMES="1,2",
+                         LUMEN_COMPARE_PASSES="Culling.Result,DeferredLighting,FusionComposite",
+                         PRIMAL_D3D12_FRAME_TRACE="1", PRIMAL_D3D12_UPLOAD_TRACE="1")
+            with probe.with_suffix(".log").open("wb") as log:
+                subprocess.run([*command, "--debug"], cwd=work, env=trace, stdout=log,
+                               stderr=subprocess.STDOUT, timeout=180, check=True)
     assert not failures, f"{backend} gallery missing: {failures}"
 
 

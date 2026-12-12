@@ -944,7 +944,9 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         return false;
     }
 
-    // Add barrier to ensure Instance Data copy is visible to Compute Shader
+    // A D3D12 UAV barrier alone cannot publish COPY_DEST buffers as SRVs.
+    cmdBuffer->RequireBufferState(snapshot.GetInstanceBuffer(), rhi::ResourceState::ShaderResource);
+    cmdBuffer->RequireBufferState(snapshot.GetClusterRefBuffer(), rhi::ResourceState::ShaderResource);
     cmdBuffer->MemoryBarrier(
         rhi::PipelineStage::Transfer,
         rhi::PipelineStage::ComputeShader,
@@ -986,6 +988,10 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         PRIMAL_LOG_STREAM(Error, "Render") << "GPUCullingPipeline: Failed to update culling constants" << std::endl;
         return false;
     }
+
+    // These two outputs change roles between compute and the indirect draw.
+    cmdBuffer->RequireBufferState(current_frame_res.visible_cluster_list_buffer, rhi::ResourceState::UnorderedAccess);
+    cmdBuffer->RequireBufferState(current_frame_res.indirect_args_buffer, rhi::ResourceState::UnorderedAccess);
 
     // === STAGE 0: Reset All Buffers (GPU-side cleanup) ===
     // CRITICAL FIX: Run EVERY frame to prevent stale data and counter sync issues
@@ -1126,20 +1132,14 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         return false;
     }
 
-    // CRITICAL: Insert a final global barrier to ensure all indirect commands and buffers are fully visible
-    // This is essential before any DrawIndirect calls
-    //
-    // dstAccessMask notes (T4.6.5 part 18.5): removed ShaderRead from the previous
-    // mask — DRAW_INDIRECT and VERTEX_INPUT stages don't support VK_ACCESS_SHADER_READ_BIT
-    // (VUID-vkCmdPipelineBarrier-dstAccessMask-02816). The indirect_args buffer is
-    // consumed by DRAW_INDIRECT (IndirectCommandRead) and the vertex/index buffers by
-    // VERTEX_INPUT (VertexAttributeRead); the vertex shader never reads these buffers
-    // directly via a SSBO binding, so ShaderRead isn't needed.
+    // The vertex shader indexes the compacted list while DrawIndirect reads the args.
+    cmdBuffer->RequireBufferState(current_frame_res.visible_cluster_list_buffer, rhi::ResourceState::ShaderResource);
+    cmdBuffer->RequireBufferState(current_frame_res.indirect_args_buffer, rhi::ResourceState::IndirectArgument);
     cmdBuffer->MemoryBarrier(
         rhi::PipelineStage::ComputeShader,
-        rhi::PipelineStage::DrawIndirect | rhi::PipelineStage::VertexInput,
+        rhi::PipelineStage::DrawIndirect | rhi::PipelineStage::VertexShader,
         rhi::AccessFlag::ShaderWrite,
-        rhi::AccessFlag::IndirectCommandRead | rhi::AccessFlag::VertexAttributeRead
+        rhi::AccessFlag::IndirectCommandRead | rhi::AccessFlag::ShaderRead
     );
 
     // === GPU TO CPU COPY FOR DEBUGGING ===

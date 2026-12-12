@@ -13,6 +13,8 @@ on:
       - 'EngineTest/shaders/DeferredLighting.metal'
       - 'EngineTest/import_texture.py'
       - 'EngineTest/UnitTests/CMakeLists.txt'
+      - 'EngineTest/UnitTests/RHI/Core/TestVTSVTRuntime.cpp'
+      - 'EngineTest/assets/shaders/VTTest_GBufferFill.vert'
       - 'EngineTest/UnitTests/Animation/**'
       - 'EngineTest/UnitTests/Nanite/TestNaniteResourceManager.cpp'
       - 'PrimalEditor_Avalonia/**'
@@ -75,8 +77,8 @@ jobs:
       - name: Vulkan split geometry readback, animation, and geometry queries
         run: |
           cmake -S . -B build-sponza-p1 -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=ON
-          cmake --build build-sponza-p1 --target UnitTestAnimationRuntime UnitTestMetalAnimationSkinning TestNaniteResourceManager --parallel 4
-          ctest --test-dir build-sponza-p1 -R '^(UnitTestAnimationRuntime|UnitTestVulkanAnimationSkinning|TestNaniteResourceManager)$' --output-on-failure --no-tests=error
+          cmake --build build-sponza-p1 --target UnitTestAnimationRuntime UnitTestMetalAnimationSkinning TestNaniteResourceManager TestVTSVTRuntime --parallel 4
+          ctest --test-dir build-sponza-p1 -R '^(UnitTestAnimationRuntime|UnitTestVulkanAnimationSkinning|TestNaniteResourceManager|TestVTSVTRuntime)$' --output-on-failure --no-tests=error
 
   windows-viewport-rendering:
     needs: reference-assets

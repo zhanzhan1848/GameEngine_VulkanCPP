@@ -82,6 +82,7 @@ bool virtual_texture_system::initialize(RHIDeviceBase* device, const vt_config& 
         d.size = u64(cfg_.feedback_slots) * sizeof(u32);
         d.type = BufferType::Raw;
         d.memoryUsage = GPUMemoryUsage::Static;
+        d.bindFlags = static_cast<u32>(BufferUsageFlags::Storage | BufferUsageFlags::TransferSrc);
         d.name = "VTSys_Feedback";
         feedback_[i].buffer = device_->CreateBuffer(d);
         if (feedback_[i].buffer == handles::INVALID_RESOURCE) { shutdown(); return false; }

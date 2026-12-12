@@ -265,13 +265,13 @@ bool runtime_vt_volume::produce_page(RHIDeviceBase* device, u32 vt_id, u32 page,
         w[2].descriptorType = DescriptorType::StorageImage; w[2].imageInfo = &pkInfo;
         device->UpdateDescriptorSets(3, w);
     }
-    ResourceBarrier b1{};
-    b1.resource = capture_rt_;
-    b1.beforeState = ResourceState::RenderTarget;
-    b1.afterState = ResourceState::ShaderResource;
-    b1.subresource = 0xFFFFFFFF;
-    b1.queueFamily = 0xFFFFFFFF;
-    cb->InsertBarrier(&b1, 1);
+    ResourceBarrier compress[2]{};
+    compress[0].resource = capture_rt_;
+    compress[0].beforeState = ResourceState::RenderTarget;
+    compress[0].afterState = ResourceState::ShaderResource;
+    compress[1].resource = packed_tex_;
+    compress[1].afterState = ResourceState::UnorderedAccess;
+    cb->InsertBarrier(compress, 2);
     {
         struct P { u32 o[2]; u32 t[2]; } p{{atlas_x, atlas_y}, {phys, phys}};
         cb->BindComputePipeline(compress_pipeline_);
@@ -299,6 +299,11 @@ bool runtime_vt_volume::produce_page(RHIDeviceBase* device, u32 vt_id, u32 page,
         w[1].imageInfo = &atInfo;
         device->UpdateDescriptorSets(2, w);
     }
+    ResourceBarrier atlasBarrier{};
+    atlasBarrier.resource = atlas;
+    atlasBarrier.beforeState = ResourceState::ShaderResource;
+    atlasBarrier.afterState = ResourceState::UnorderedAccess;
+    cb->InsertBarrier(&atlasBarrier, 1);
     cb->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
                       AccessFlag::ShaderWrite, AccessFlag::ShaderRead);
     {
@@ -309,6 +314,9 @@ bool runtime_vt_volume::produce_page(RHIDeviceBase* device, u32 vt_id, u32 page,
         cb->PushConstants(finalize_layout_, ShaderStage::Compute, 0, sizeof(P), &p);
         cb->Dispatch((phys + 7) / 8, (phys + 7) / 8, 1);
     }
+    atlasBarrier.beforeState = ResourceState::UnorderedAccess;
+    atlasBarrier.afterState = ResourceState::ShaderResource;
+    cb->InsertBarrier(&atlasBarrier, 1);
     cb->End();
     cb->Submit(0);
     cb->WaitForCompletion();   // M5 v1:同步;M6 批化

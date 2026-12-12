@@ -912,7 +912,7 @@ void ForwardSceneRenderer::CreateDescriptorLayouts() {
             {3, DescriptorType::SampledImage,  1, ShaderStage::Pixel},
             {4, DescriptorType::Sampler,       1, ShaderStage::Pixel},
             {5, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel},
-            {6, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel},
+            {6, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr, DescriptorBindingFlags::WritableStorage},
         };
         material_set_vt_layout_ = device_->CreateDescriptorSetLayout({7, bindings});
     }
