@@ -33,7 +33,8 @@ class PCProof(unittest.TestCase):
 
     def test_missing_and_ambiguous_sources(self):
         groups = {g["where"] for g in self.gaps()}
-        for key in ("ci", "recovery", "static", "moving", "sun", "recreate-both", "win-scene/d3d12",
+        for key in ("metal-aa", "vulkan-aa", "ema", "legacy-history", "discard", "metal-shadow", "vulkan-wait",
+                    "ci", "recovery", "static", "moving", "sun", "recreate-both", "win-scene/d3d12",
                     "metal-images", "vulkan-page", "vulkan-cycles", "win-player/vulkan"):
             self.assertIn(key, groups)
         with self.assertRaises(ValueError):

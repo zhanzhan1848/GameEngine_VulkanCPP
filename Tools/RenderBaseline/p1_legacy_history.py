@@ -73,6 +73,18 @@ def read_trace(path: Path, view: str) -> dict:
     return dict(report, sc_generation=generations.pop(), history_window=window, dispatches=counts)
 
 
+def settings_for(args, view, cache):
+    trace = args.out / view / "p1.jsonl"
+    return dict(PRIMAL_P1_TRACE=str(trace), PRIMAL_P1_LEGACY_HISTORY="1",
+                PRIMAL_P1_SC="0", PRIMAL_P1_NANITE="0", PRIMAL_PASS_DEBUG=view,
+                PRIMAL_WORLD_LIGHTS="0", PRIMAL_VK_WORLD_LIGHTS="0", RHI_TEST_PLATFORM="vulkan",
+                PRIMAL_TEST_MODEL="Sponza.model", PRIMAL_TEST_ASSET_DIR=str(args.asset_dir),
+                PRIMAL_SHADER_ROOT=str(args.shader_root), PRIMAL_TEST_LIGHT_FILE=str(native.V5_SUN),
+                PRIMAL_SDF_CACHE_PATH=str(cache), SPONZA_MAX_FRAMES=str(FRAMES), SPONZA_TIMING_ONLY="1",
+                SPONZA_REFERENCE="1", SPGI_CAM_LOCK="1", PRIMAL_FIXED_DT="0.016",
+                PRIMAL_SC_RADIOSITY_STRIDE="4", PRIMAL_SC_RADIOSITY_TILE="8", PRIMAL_SC_TILE_RECON="1")
+
+
 def collect(args, view, cache):
     folder = args.out / view
     folder.mkdir()
@@ -80,14 +92,7 @@ def collect(args, view, cache):
     env = {k: v for k, v in os.environ.items() if not k.startswith((
         "LUMEN_COMPARE_", "PRIMAL_", "DDGI_", "SPGI_", "SPONZA_", "GI_", "SC_", "RHI_TEST_",
         "FROXEL", "SSR", "MODULAR_CAPTURE_", "SDF_", "OFFLINE_SDF_"))}
-    settings = dict(PRIMAL_P1_TRACE=str(trace), PRIMAL_P1_LEGACY_HISTORY="1",
-                    PRIMAL_P1_SC="0", PRIMAL_P1_NANITE="0", PRIMAL_PASS_DEBUG=view,
-                    PRIMAL_WORLD_LIGHTS="0", PRIMAL_VK_WORLD_LIGHTS="0", RHI_TEST_PLATFORM="vulkan",
-                    PRIMAL_TEST_MODEL="Sponza.model", PRIMAL_TEST_ASSET_DIR=str(args.asset_dir),
-                    PRIMAL_SHADER_ROOT=str(args.shader_root), PRIMAL_TEST_LIGHT_FILE=str(native.V5_SUN),
-                    PRIMAL_SDF_CACHE_PATH=str(cache), SPONZA_MAX_FRAMES=str(FRAMES), SPONZA_TIMING_ONLY="1",
-                    SPONZA_REFERENCE="1", SPGI_CAM_LOCK="1", PRIMAL_FIXED_DT="0.016",
-                    PRIMAL_SC_RADIOSITY_STRIDE="4", PRIMAL_SC_RADIOSITY_TILE="8", PRIMAL_SC_TILE_RECON="1")
+    settings = settings_for(args, view, cache)
     run = dict(view=view, environment=settings, command=[str(args.binary)], cwd=str(args.shader_root),
                trace=str(trace), log=str(log), status="failed")
     try:

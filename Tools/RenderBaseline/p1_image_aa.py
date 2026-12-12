@@ -204,6 +204,27 @@ def load_freeze(path, sha):
     return intent["inputs"], frozen, images
 
 
+def compare_blind(out, path, sha, fixed, frozen, controls, *, record=False):
+    intent, receipt, images = replay(out, BLIND, sha)
+    require(intent["inputs"] == fixed and receipt["scene"] == frozen["scene"], "different platform or workload")
+    require(intent["start_ns"] > frozen["frozen_ns"] and native.digest(path) == sha,
+            "blind captures must follow the frozen calibration")
+    report = dict(receipt, calibration_sha256=sha, **measure(controls, images, frozen["limits"]))
+    if record:
+        create(out / "report.json", report)
+    else:
+        require(read(out / "report.json") == report, "blind report mismatch")
+    return report
+
+
+def replay_blind(out, path, sha):
+    """Re-derive all limits and observations without starting a host or writing reports."""
+    path, out = path.resolve(), out.resolve()
+    require(not (out == path.parent or path.parent in out.parents or out in path.parents), "overlapping directories")
+    fixed, frozen, controls = load_freeze(path, sha)
+    return fixed, compare_blind(out, path, sha, fixed, frozen, controls)
+
+
 def execute(args):
     out = args.out.resolve()
     if args.mode == "calibrate":
@@ -221,15 +242,7 @@ def execute(args):
         cfg = config(fixed["backend"], args.binary.resolve(), out)
         require(inputs(cfg) == fixed, "different binary, checkout, assets or shader inputs")
         capture(cfg, BLIND, fixed, args.sha256)
-    intent, receipt, images = replay(out, BLIND, args.sha256)
-    require(intent["inputs"] == fixed and receipt["scene"] == frozen["scene"], "different platform or workload")
-    require(intent["start_ns"] > frozen["frozen_ns"] and native.digest(path) == args.sha256,
-            "blind captures must follow the frozen calibration")
-    report = dict(receipt, calibration_sha256=args.sha256, **measure(controls, images, frozen["limits"]))
-    if args.mode == "verify":
-        create(out / "report.json", report)
-    else:
-        require(read(out / "report.json") == report, "blind report mismatch")
+    report = compare_blind(out, path, args.sha256, fixed, frozen, controls, record=args.mode == "verify")
     print(report["status"], report["candidates_vs_fresh_A"])
     return int(report["status"] != "within_aa_only")
 

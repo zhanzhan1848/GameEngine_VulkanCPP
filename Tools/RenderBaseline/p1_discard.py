@@ -35,8 +35,9 @@ def verify_trace(trace: Path) -> dict:
             raise ValueError(f"{where}: wrong phase")
         event = row.get("event")
         if event == "resource":
-            native._check_counts(row, ("kind", "id", "rhi_backing", "bytes", "generation"), where)
+            native._check_counts(row, ("kind", "id", "rhi_backing", "bytes", "generation", "slot"), where)
             if (submitted != WARMUP or row["frame"] != WARMUP or row.get("owner") != "sc" or
+                    row.get("queue") != "graphics" or row["slot"] >= 3 or
                     row["kind"] != 0 or row["ticket"] or row["generation"] != 1 or
                     row["bytes"] != stress.SC_BYTES // 6 or not row["id"] or row["id"] in handles or
                     not 0 < row["rhi_backing"] < (1 << 64) - 1 or row["rhi_backing"] in backings):
@@ -46,6 +47,10 @@ def verify_trace(trace: Path) -> dict:
             continue
         native._check_counts(row, ("completed_ticket", "debug_view", "cycle", "step"), where)
         if event == "submitted" and submitted < WARMUP:
+            counts = row["indirect_dispatches"]
+            native._check_counts(counts, stress.DISPATCH_COUNTS, where)
+            if any(counts[key] for key in stress.DISPATCH_COUNTS):
+                raise ValueError(f"{where}: unexpected dispatch before activation")
             submitted += 1
         elif event == "completed" and completed < row["completed_ticket"] <= submitted:
             completed = row["completed_ticket"]
@@ -60,6 +65,12 @@ def verify_trace(trace: Path) -> dict:
                 (row["cycle"], row["step"], row["debug_view"]) !=
                 (int(activation), 0, stress.SC_INDIRECT if activation else 0)):
             raise ValueError(f"{where}: unexpected ticket, completion or diagnostic view")
+        for owner in native.OWNERS:
+            stats = row[owner]
+            native._check_counts(stats, native.COUNTERS, where)
+            if (stats["retiring_handles"] or stats["retiring_bytes"] or stats["create_failures"] or
+                    stats["peak_in_flight_bytes"] < stats["live_bytes"]):
+                raise ValueError(f"{where}: inconsistent {owner} before discard")
         stress.check_policy(row, "vulkan", True, True, indirect=activation)
     return dict(submitted=submitted, completed=completed, unsubmitted_atlas_handles=len(handles))
 
@@ -69,27 +80,37 @@ def verify_log(output: str, mode: str, code: int) -> dict:
     failure = stress.FAILURE.search(output)
     if code != 7 or failure:
         raise ValueError(f"exit {code}, unexpected failure {failure[0] if failure else 'none'}")
-    markers = re.findall(r"\[P1Discard\] ([^\r\n]+)", output)
-    expected = [f"present frame={i}" for i in range(before)]
-    expected.append(f"before_submit frame={before} ticket={before} generation_clear={int(mode == 'activation')}")
+    # Keep the total order of Present, timing, discard and rejection. Two
+    # separate lists would accept a timing record emitted after the discard.
+    rejection = "Discarded Vulkan Surface Cache recording requires pipeline recreation"
+    markers = re.findall(r"\[P1Discard\] [^\r\n]+|\[FRAME_TIMING\] frame=\d+\b|" + re.escape(rejection), output)
+    expected = []
+    for frame in range(before):
+        expected.extend((f"[P1Discard] present frame={frame}", f"[FRAME_TIMING] frame={frame}"))
+    expected.extend((f"[P1Discard] before_submit frame={before} ticket={before} generation_clear={int(mode == 'activation')}",
+                     rejection))
     if mode == "first":
-        expected.append("rejected ticket=0 can_record=0")
-    completed_frames = [int(i) for i in re.findall(r"\[FRAME_TIMING\] frame=(\d+)\b", output)]
-    if (markers != expected or completed_frames != list(range(before)) or
-            output.count("Discarded Vulkan Surface Cache recording requires pipeline recreation") != 1):
+        expected.append("[P1Discard] rejected ticket=0 can_record=0")
+    if (markers != expected or output.count("[FRAME_TIMING]") != before or
+            output.count("[P1Discard]") != before + 1 + int(mode == "first")):
         raise ValueError("missing discard, attempted additional Present, or incorrect recording state")
     return dict(discard_frame=before, prior_presents=before, can_record=False,
                 validation_warnings=stress.validation_evidence(output))
+
+
+def settings_for(args, mode: str) -> dict:
+    settings = stress.settings_for(args, "A" if mode == "first" else "both", args.out / mode)
+    settings["PRIMAL_P1_TEST_DISCARD"] = mode
+    if mode == "first":
+        del settings["PRIMAL_P1_TRACE"], settings["PRIMAL_P1_INDIRECT_RECOVERY"]
+    return settings
 
 
 def collect(args, mode: str) -> dict:
     folder = args.out / mode
     folder.mkdir()
     log, trace = folder / "render.log", folder / "p1.jsonl"
-    settings = stress.settings_for(args, "A" if mode == "first" else "both", folder)
-    settings["PRIMAL_P1_TEST_DISCARD"] = mode
-    if mode == "first":
-        del settings["PRIMAL_P1_TRACE"], settings["PRIMAL_P1_INDIRECT_RECOVERY"]
+    settings = settings_for(args, mode)
     env = {k: v for k, v in os.environ.items() if not k.startswith((
         "LUMEN_COMPARE_", "PRIMAL_", "DDGI_", "SPGI_", "SPONZA_", "GI_", "SC_", "RHI_TEST_",
         "FROXEL", "SSR", "MODULAR_CAPTURE_", "SDF_", "OFFLINE_SDF_"))}

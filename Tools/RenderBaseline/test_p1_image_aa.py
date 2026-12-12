@@ -94,6 +94,11 @@ class AASplit(unittest.TestCase):
     def test_replay_cannot_collect_or_sign_off(self):
         self.assertEqual(aa.main(self.verify), 0)
         self.assertEqual(aa.main(self.replay), 0)
+        fixed, report = aa.replay_blind(self.blind, self.freeze, self.digest)
+        self.assertEqual(fixed, self.inputs)
+        self.assertEqual(report["status"], "within_aa_only")
+        with self.assertRaises(ValueError):
+            aa.replay_blind(self.blind, self.freeze, "f" * 64)
         self.assertFalse(aa.read(self.blind / "report.json")["p1_signed_off"])
         self.assertEqual(aa.main(self.verify), 2)
         self.assertEqual(self.calls, ["A"] * 6 + list(aa.BLIND))

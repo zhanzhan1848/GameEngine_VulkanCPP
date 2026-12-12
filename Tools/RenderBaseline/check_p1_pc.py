@@ -2,14 +2,16 @@
 """Offline P1 desktop evidence cross-check. Never grants sign-off or changes gates.
 
 Manifest keys map to directories relative to the manifest or absolute paths:
-metal-images, vulkan-images, metal-cycles, vulkan-cycles, recovery, recreate-A,
-recreate-both, player-metal, player-vulkan, win-player (p1-source.json + vulkan/
+metal-images, vulkan-images, metal-cycles, vulkan-cycles, recovery, ema (instrumented recovery), recreate-A,
+recreate-both, legacy-history, discard, metal-shadow, vulkan-wait, player-metal, player-vulkan, win-player (p1-source.json + vulkan/
 and d3d12/), win-scene (Vulkan root + d3d12/), static, moving, sun, optional
-repeat-<case>, metal-page, vulkan-page, d3d12-page and ci. Each page folder
+repeat-<case>, optional player-world-shaders (legacy CMake comparison), metal-page, vulkan-page, d3d12-page and ci. Each page folder
 needs page-draw.log and report.json with backend, adapter, exit_code, log_sha256,
 sha, worktree_dirty and binary_sha256 captured at test time. CI needs run.json
 (gh run view --json event,headBranch,headSha,databaseId,conclusion), the P1
 expected-matrix.json, aggregate-report.json and original receipts under receipts/.
+For each local API, <api>-aa contains cal/freeze.json and blind/report.json.
+Supply <api>-aa-sha256 from the original pre-candidate freeze receipt.
 Use trusted local captures. This checks consistency, not GitHub authenticity,
 binary provenance, linear/reference quality, Windows timing or release readiness.
 """
@@ -30,14 +32,15 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from Testing.DynamicGI import verify_p1_timing as timing
 from Tools.RenderBaseline import (aggregate, check_p1_switch_time, check_page_draw, expected_matrix,
-                                  p1_sc_readback, run_p1_native as native, run_p1_player as player,
+                                  p1_fault_recovery as faults, p1_history_replay as history, p1_image_aa,
+                                  p1_sc_readback,
+                                  run_p1_native as native, run_p1_player as player,
                                   run_p1_recreate as recreate, run_p1_stress as stress, run_p1_windows_sponza as win)
 from Tools.RenderBaseline.webgpu_receipt import load_p1_browser_json
 
 MAC = "Apple M4 Pro"
 BRANCH = "feat/render-resource-spatial"
-MODEL = "b0c1f2d5e583508aab922c6e4c2c38cf2a564f952709f45827ac10d4c4757390"
-SDF = "0f00339ae8fc472a0f5b003bc060ab1f7a1b64e2c7d5b5e3d6b93146214ec581"
+MODEL, SDF = history.MODEL, history.SDF
 
 
 def require(ok, reason):
@@ -221,7 +224,8 @@ class Audit:
                                        ("worktree_status", "worktree_dirty", "tracked_changes", "untracked_sources")})
         if not clean_source(r, windows):
             self.gap(where, "dirty or missing clean-tree evidence")
-        if role not in ("timing", "page") and r.get("status") != ("fallback_observed" if api == "metal" else "observed"):
+        fallback = api == "metal" and role != "fault"
+        if role not in ("timing", "page") and r.get("status") != ("fallback_observed" if fallback else "observed"):
             self.gap(where, f"collector status {r.get('status')}")
         require(role in ("windows", "timing") or r["backend"] == api, "wrong backend")
         require(re.fullmatch("[0-9a-f]{64}", r["binary_sha256"]), "invalid binary hash")
@@ -233,9 +237,16 @@ class Audit:
             return
         require(r["phase"] == "P1", "unexpected phase")
         scopes = dict(images="native_sponza_rgb8", cycles="native_sponza_switch_stress",
-                      recovery="native_sponza_indirect_recovery_roi", recreate="drained_device_preserving_pipeline_recreation")
+                      recovery="native_sponza_indirect_recovery_roi", ema="native_sponza_indirect_recovery_roi_ema",
+                      recreate="drained_device_preserving_pipeline_recreation")
         require(role not in scopes or r["scope"] == scopes[role], "unexpected scope")
-        if role not in ("windows", "player"):
+        if role == "fault":
+            match(faults.verify(root, r, api, MAC), r["observation"], "native fault replay")
+            # The Vulkan offscreen smoke uses the signed-v3 model and a separate
+            # executable. Both use the regular shader tree of their backend.
+            if api == "metal":
+                self.bind("metal Sponza binary", r["binary_sha256"], where)
+        elif role not in ("windows", "player"):
             match([r[k + "_sha256"] for k in ("model", "lights", "sdf")], [MODEL, win.SUN_SHA, SDF], "V5 inputs")
             # Debug functional runs and Release timing runs use different executables.
             # Each group must be stable, with the same scene and shader inputs across both.
@@ -255,6 +266,15 @@ class Audit:
             self.bind("Windows Sponza binary", r["binary_sha256"], where)
         elif role == "player":
             require(r["scope"] == "native_player_world_gi" and r["room_cycles"] == 20, "Player coverage")
+            scene_key = "win-scene" if sub else api + "-images"
+            require(self.paths.get(scene_key), f"missing {scene_key} for Player shader comparison")
+            scene = (self.base / self.paths[scene_key]).resolve()
+            if api == "d3d12":
+                scene = scene / "d3d12"
+            other = self.paths.get("player-world-shaders") if sub and api == "vulkan" else None
+            self.inputs[where]["shader_cross_check"] = player.verify_player_shaders(
+                root, scene, self.sha, api, windows=bool(sub),
+                world_shaders=(self.base / other).resolve() if other else None)
             self.bind("Player packages", r["packages"], where)
             match(player.package_hashes(root / "inputs", player.SCRIPTS), r["packages"], "portable packages")
             if sub:
@@ -267,6 +287,12 @@ class Audit:
             self.bind(api + " Sponza shaders", r["shader_inputs_sha256"], where)
             if api == "vulkan":
                 self.bind("Vulkan SPIR-V", vulkan_manifest(shaders), where)
+        if role == "fault":
+            return
+        if role in ("history", "discard"):
+            verify = history.verify_history if role == "history" else history.verify_discard
+            self.inputs[where] = verify(root, self.sha, MAC)
+            return
         if role == "recreate":
             verify_file(root / "render.log", r["log_sha256"])
             require(r["case"] == key.split("-")[1] and r["returncode"] == 0, "wrong recreate case or failed process")
@@ -277,6 +303,23 @@ class Audit:
             require(replay["status"] == "observed", "restored RGB8 or linear differences")
             return
         self.replay_runs(r, root, api, role, where, shaders, bool(sub))
+
+    def image_controls(self, api):
+        key = api + "-aa"
+        require(self.paths.get(key) and self.paths.get(key + "-sha256"), "missing frozen calibration or SHA-256")
+        root = (self.base / self.paths[key]).resolve()
+        digest = self.paths[key + "-sha256"]
+        frozen, result = p1_image_aa.replay_blind(root / "blind", root / "cal/freeze.json", digest)
+        require(frozen["sha"] == self.sha and frozen["backend"] == api and result["scene"]["adapter"] == MAC and
+                frozen["assets"]["Sponza.model"] == MODEL and frozen["assets"]["Sponza_global_sdf.v3.cache"] == SDF
+                and frozen["lights_sha256"] == win.SUN_SHA, "wrong A/A source, GPU or workload")
+        self.bind(api + " Sponza binary", frozen["binary_sha256"], key)
+        images = self.base / self.paths[api + "-images"]
+        match(frozen["shaders"], load(images / "shader-inputs.json"), "A/A shader inputs")
+        self.inputs[key] = dict(path=str(root), calibration_sha256=digest, status=result["status"],
+                                report_sha256=native.digest(root / "blind/report.json"), limits=result["limits"],
+                                candidates=result["candidates_vs_fresh_A"], p1_signed_off=False)
+        require(result["status"] == "within_aa_only", result["status"])
 
     def adapter(self, run, where):
         samples = run["adapter_samples"]
@@ -371,9 +414,14 @@ class Audit:
                         require(measured["coverage"] == "complete" and measured["switch_timestamps"] and
                                 measured["sc_overlap"]["status"] == "observed", "switch timing or SC overlap incomplete")
                 else:
+                    require(env.get("PRIMAL_P1_INDIRECT_RECOVERY") == "1" and
+                            env.get("LUMEN_COMPARE_PASSES") == p1_sc_readback.PASS and
+                            env.get("PRIMAL_P1_TILE_EMA") == ("1" if role == "ema" else None),
+                            "incorrect SC readback mode")
+                    stress.check_resolve_variant(log, role == "ema")
                     result = stress.read_recovery_trace(trace)
                     with captures(root, "both/roi") as overlay:
-                        roi = p1_sc_readback.check(overlay / "both", result["generations"])
+                        roi = p1_sc_readback.check(overlay / "both", result["generations"], ema=role == "ema")
                     receipt = run["indirect_payload_readback"]
                     match(roi, load(verify_file(folder / "indirect-roi.json", receipt["sha256"])), "SC GPU ROI")
                     result.pop("indirect_payload_readback")
@@ -391,15 +439,21 @@ class Audit:
                 for key, role in ((api + "-images", "images"), (api + "-cycles", "cycles"), ("player-" + api, "player")):
                     with self.checking(key):
                         self.group(key, api, role)
+                with self.checking(api + "-aa"):
+                    self.image_controls(api)
             if api != "metal":
                 for key, role in (("win-player", "player"), ("win-scene", "windows")):
                     with self.checking(key + "/" + api):
                         self.group(key, api, role, api if key == "win-player" or api == "d3d12" else "")
-        for key in ("recovery", "recreate-A", "recreate-both", "static", "moving", "sun",
+        for key, api, role in (("legacy-history", "vulkan", "history"), ("discard", "vulkan", "discard"),
+                               ("metal-shadow", "metal", "fault"), ("vulkan-wait", "vulkan", "fault")):
+            with self.checking(key):
+                self.group(key, api, role)
+        for key in ("recovery", "ema", "recreate-A", "recreate-both", "static", "moving", "sun",
                     *("repeat-" + c for c in native.CASES if "repeat-" + c in self.paths)):
             with self.checking(key):
                 role = key.split("-")[0]
-                self.group(key, "vulkan", role if role in ("recovery", "recreate") else "timing")
+                self.group(key, "vulkan", role if role in ("recovery", "ema", "recreate") else "timing")
         if {"static", "moving", "sun"} <= self.series.keys():
             with self.checking("timing"):
                 status, gates = timing.decision(self.series)
