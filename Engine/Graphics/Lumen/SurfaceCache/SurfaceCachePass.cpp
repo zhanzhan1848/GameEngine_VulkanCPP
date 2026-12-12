@@ -38,6 +38,9 @@
 #include <algorithm>
 #include <bit>
 #include <limits>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include "Engine/Common/CoreLogStream.h"
 #if defined(ENABLE_VULKAN) && ENABLE_VULKAN
 #include "Graphics/RHI/Platforms/Vulkan/VulkanDevice.h"
@@ -119,6 +122,22 @@ static bool MetalQualifiedSurface(RHIPlatform platform, bool worldLights = false
         return value && std::strcmp(value, "1") == 0;
     }();
     return platform == RHIPlatform::Metal && (enabled || worldLights);
+}
+
+// Desktop Metal keeps its three complete sets of textures. Their initialization
+// must work without frame uploads, even with the legacy material policy.
+static bool DesktopMetal(RHIPlatform platform) {
+#if defined(__APPLE__) && TARGET_OS_OSX && !defined(PRIMAL_IOS)
+    return platform == RHIPlatform::Metal;
+#else
+    (void)platform;
+    return false;
+#endif
+}
+
+static bool FullSurfaceReset(RHIPlatform platform, bool worldLights) {
+    return DesktopMetal(platform) || MetalQualifiedSurface(platform, worldLights) ||
+        ((platform == RHIPlatform::Vulkan || platform == RHIPlatform::D3D12) && !LegacySurfacePolicy());
 }
 
 bool SurfaceCachePass::HasOfflineSDFSource() const {
@@ -353,8 +372,9 @@ struct SurfaceCacheRGData {
 } // anonymous namespace
 
 void SurfaceCachePass::ResetSurfaceAtlas(RHICommandBuffer* cmd, u32 slot) {
+    const bool texturesOnly = DesktopMetal(device_->GetPlatform());
     if (!cmd || atlas_init_pipeline_ == handles::INVALID_PIPELINE ||
-        atlas_reset_cb_ == handles::INVALID_RESOURCE) return;
+        (!texturesOnly && atlas_reset_cb_ == handles::INVALID_RESOURCE)) return;
     if (atlas_seeded_ && surface_seed_epoch_ == card_generator_.GetAllocationEpoch()) return;
     ResourceBarrier barriers[4]{};
     const ResourceHandle images[] = {albedo_atlas_, normal_atlas_, depth_atlas_, emissive_atlas_};
@@ -375,7 +395,7 @@ void SurfaceCachePass::ResetSurfaceAtlas(RHICommandBuffer* cmd, u32 slot) {
         {metal ? 2u : 5u, DescriptorType::StorageBuffer, GetCardDispatchBuffer(slot)},
         {6, DescriptorType::StorageBuffer, triangle_atlas_buffer_},
     };
-    UpdateDescriptorSet(device_, atlas_init_set_[slot], params, metal ? 6u : 7u);
+    UpdateDescriptorSet(device_, atlas_init_set_[slot], params, texturesOnly ? 4u : metal ? 6u : 7u);
     cmd->BindComputePipeline(atlas_init_pipeline_);
     cmd->BindDescriptorSets(PipelineBindPoint::Compute, atlas_init_layout_, 0, 1,
                            &atlas_init_set_[slot], 0, nullptr);
@@ -523,7 +543,7 @@ void SurfaceCachePass::SetInstanceEmissive(uint32_t instance_id, const math::v3&
         instance_emissive_cpu_[instance_id] = m[instance_id];
         surface_seed_epoch_ = static_composite_epoch_ = 0xFFFFFFFFu;
         page_clear_.Invalidate();
-        RequestTileValidityReset();
+        RequestWorldLightRefresh();
         device_->UnmapBuffer(instance_emissive_buffer_);
     }
 }
@@ -853,9 +873,9 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
         return false;
     for (const auto* slots : {&global_cb_, &params_cb_, &capture_cb_, &capture_emissive_cb_, &card_fill_cb_, &shadow_cb_})
         for (auto buffer : *slots) if (buffer == handles::INVALID_RESOURCE) return false;
-    if (((device_->GetPlatform() == RHIPlatform::Vulkan ||
-         device_->GetPlatform() == RHIPlatform::D3D12) &&
-        !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform(), world_lights_)) && atlas_reset_cb_ == handles::INVALID_RESOURCE) {
+    const bool desktopMetal = DesktopMetal(device_->GetPlatform());
+    const bool fullReset = FullSurfaceReset(device_->GetPlatform(), world_lights_);
+    if (fullReset && !desktopMetal && atlas_reset_cb_ == handles::INVALID_RESOURCE) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] surface reset CB unavailable" << std::endl;
         return false;
     }
@@ -871,11 +891,16 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
 
     // Create pipelines and triple-buffered descriptor sets
     CreatePipelines();
-    if (((device_->GetPlatform() == RHIPlatform::Vulkan ||
-         device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform(), world_lights_))) {
+    if (fullReset) {
         bool resetReady = atlas_init_pipeline_ != handles::INVALID_PIPELINE &&
             atlas_init_layout_ != handles::INVALID_PIPELINE_LAYOUT;
         for (const auto set : atlas_init_set_) resetReady &= set != handles::INVALID_DESCRIPTOR_SET;
+        if (desktopMetal) {
+            resetReady &= page_clear_layout_ != handles::INVALID_PIPELINE_LAYOUT &&
+                page_clear_pipeline_ != handles::INVALID_PIPELINE &&
+                page_clear_set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT;
+            for (const auto set : page_clear_sets_) resetReady &= set != handles::INVALID_DESCRIPTOR_SET;
+        }
         if (!resetReady) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] qualified surface reset pipeline unavailable" << std::endl;
             return false;
@@ -915,6 +940,18 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
         can_defer_atlases_ &= page_clear_sets_[i] != handles::INVALID_DESCRIPTOR_SET;
     }
     if (!SyncOnDemandConsumers({}, 0, 0, 0)) return false;
+    if (desktopMetal) {
+        // Immutable for the pass lifetime. This backend never defers its optional group.
+        if (!HasOptionalAtlases()) return false;
+        for (u32 i = 0; i < 3; ++i) {
+            const DescriptorData images[] = {
+                {0, DescriptorType::StorageImage, lighting_atlas_[i]},
+                {1, DescriptorType::StorageImage, lighting_nodirect_atlas_[i]},
+                {2, DescriptorType::StorageImage, indirect_out_tex_[i]},
+            };
+            UpdateDescriptorSet(device_, page_clear_sets_[i], images, 3);
+        }
+    }
     cache_view_ready_ = false;
     initialized_ = true;
 
@@ -1021,7 +1058,27 @@ void SurfaceCachePass::ClearNewOptionalAtlases(RHICommandBuffer* cmd, u64 frame)
 void SurfaceCachePass::ClearReassignedPages(RHICommandBuffer* cmd, u32 frame, u32 slot,
                                             ResourceHandle rects, bool neutral) {
     const u32 epoch = card_generator_.GetAllocationEpoch();
-    if (rects == handles::INVALID_RESOURCE || !page_clear_.NeedsClear(epoch, neutral)) return;
+    if (!page_clear_.NeedsClear(epoch, neutral) || page_clear_.HasRecordedClear()) return;
+    if (DesktopMetal(device_->GetPlatform())) {
+        // Tracked UAVs are directly bound on the same graphics queue. Metal
+        // orders earlier command buffers. These barriers cover the current encoder.
+        cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
+                           AccessFlag::ShaderRead | AccessFlag::ShaderWrite, AccessFlag::ShaderWrite);
+        cmd->BindComputePipeline(page_clear_pipeline_);
+        for (u32 i = 0; i < 3; ++i) {
+            cmd->BindDescriptorSets(PipelineBindPoint::Compute, page_clear_layout_,
+                                    0, 1, &page_clear_sets_[i], 0, nullptr);
+            optional_atlases_.BindNoDirect(i, frame);
+            optional_atlases_.BindIndirect(i, frame);
+            cmd->Dispatch((atlas_size_ * atlas_size_ + 255u) / 256u, 1, 1);
+        }
+        cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
+                           AccessFlag::ShaderWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+        page_clear_.Recorded(epoch);
+        history_.RecordClear();
+        return;
+    }
+    if (rects == handles::INVALID_RESOURCE) return;
     const bool hasOptional = HasOptionalAtlases();
     DescriptorData pcParams[7]{};
     ResourceBarrier clearBarriers[6]{};
@@ -1424,7 +1481,8 @@ void SurfaceCachePass::CreateConstantBuffers() {
     CreateCBs(global_cb_, 512);    // GlobalShaderData (padded)
     CreateCBs(params_cb_, 512);    // SurfaceCacheParams (padded)
     if (device_->GetPlatform() == RHIPlatform::Vulkan ||
-        device_->GetPlatform() == RHIPlatform::D3D12 || MetalQualifiedSurface(device_->GetPlatform(), world_lights_)) {
+        device_->GetPlatform() == RHIPlatform::D3D12 ||
+        (!DesktopMetal(device_->GetPlatform()) && MetalQualifiedSurface(device_->GetPlatform(), world_lights_))) {
         BufferDesc reset{};
         reset.size = 512;
         reset.type = BufferType::Constant;
@@ -2150,7 +2208,9 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         };
         DescriptorSetLayoutBinding* b = bindings;
         b[5].readonly = true;
-        atlas_init_set_layout_ = device_->CreateDescriptorSetLayout({6, bindings});
+        const bool desktopMetal = DesktopMetal(device_->GetPlatform());
+        atlas_init_set_layout_ = device_->CreateDescriptorSetLayout({desktopMetal ? 4u : 6u, bindings});
+        if (desktopMetal) page_clear_set_layout_ = device_->CreateDescriptorSetLayout({3, bindings});
     }
 
     // --- [SC per-mesh P2] StaticComposite: 3 write images + 2 readonly SSBOs
@@ -2389,7 +2449,7 @@ void SurfaceCachePass::CreatePipelines() {
     {
         atlasInitShader = CompileComputeShader("SurfaceCacheAtlasInit",
             isVk ? "surface_cache_atlas_init" :
-                MetalQualifiedSurface(device_->GetPlatform(), world_lights_) ? "surfaceCacheAtlasReset" : "surfaceCacheAtlasInit");
+                FullSurfaceReset(device_->GetPlatform(), world_lights_) ? "surfaceCacheAtlasReset" : "surfaceCacheAtlasInit");
     }
     // Vulkan-only: GBuffer-gather capture (real rendered surfaces → card atlas)
     ShaderHandle captureGatherShader = handles::INVALID_SHADER;
@@ -2547,9 +2607,11 @@ void SurfaceCachePass::CreatePipelines() {
                 sPipeDesc.layout = static_composite_layout_;
                 static_composite_pipeline_ = device_->CreateComputePipeline(sPipeDesc);
             }
-            // [SC per-mesh P2] 挤页 rect 清零管线。
-            auto pageClearShader = CompileComputeShader("SurfaceCachePageClear",
-                                                        "surface_cache_page_clear");
+        }
+        if (isVk || DesktopMetal(device_->GetPlatform())) {
+            const auto pageClearShader = isVk ?
+                CompileComputeShader("SurfaceCachePageClear", "surface_cache_page_clear") :
+                CompileComputeShader("SurfaceCacheAtlasInit", "surfaceCacheLightingReset");
             if (pageClearShader != handles::INVALID_SHADER &&
                 page_clear_set_layout_ != rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
                 ComputePipelineDesc pcPipeDesc{};
@@ -2559,7 +2621,9 @@ void SurfaceCachePass::CreatePipelines() {
                 pcPlDesc.setLayouts = &page_clear_set_layout_;
                 page_clear_layout_ = device_->CreatePipelineLayout(pcPlDesc);
                 pcPipeDesc.layout = page_clear_layout_;
-                page_clear_pipeline_ = device_->CreateComputePipeline(pcPipeDesc);
+                if (!isVk) pcPipeDesc.threadGroupSize = {256, 1, 1};
+                if (page_clear_layout_ != handles::INVALID_PIPELINE_LAYOUT)
+                    page_clear_pipeline_ = device_->CreateComputePipeline(pcPipeDesc);
             }
         }
     }
@@ -2911,7 +2975,7 @@ void SurfaceCachePass::AddCardCapturePasses(
         material_reuse_epoch_ = immutableSceneEpoch;
     }
     RGResourceHandle materialDependency{};
-    if (qualified) {
+    if (FullSurfaceReset(device_->GetPlatform(), world_lights_)) {
         materialDependency = graph.ImportResource("SC_SurfaceValidity", albedo_atlas_);
         struct PrepareData {};
         graph.AddPass<PrepareData>("SurfaceCachePrepare", RGPassType::Compute,
@@ -3140,7 +3204,7 @@ void SurfaceCachePass::AddCardCapturePasses(
                 b.subresource = 0xFFFFFFFF;
                 cmd->InsertBarrier(&b, 1);
             }
-            if (source_writer_audit_enabled_ || geometry_audit_enabled_ || qualified) {
+            if (source_writer_audit_enabled_ || geometry_audit_enabled_ || qualified || DesktopMetal(device_->GetPlatform())) {
                 // These images may be consumed by CardFill or a later transfer
                 // read. State transitions alone do not carry the writer's
                 // color-attachment visibility on every RHI.
@@ -3267,7 +3331,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
         return output;
     }
     ResourceHandle clearRects = handles::INVALID_RESOURCE;
-    if (page_clear_pipeline_ != handles::INVALID_PIPELINE) {
+    if (page_clear_pipeline_ != handles::INVALID_PIPELINE && !DesktopMetal(device_->GetPlatform())) {
         // This is the last fallible step of the page clear. Never publish
         // a view or an RG output whose backing history cannot be initialized.
         if (page_clear_layout_ == handles::INVALID_PIPELINE_LAYOUT ||
@@ -3297,9 +3361,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
 
     output.lighting_atlas = lightingHandle;
     output.lighting_nodirect_atlas = nodirectHandle;
-    const bool qualifiedSurface = ((device_->GetPlatform() == RHIPlatform::Vulkan ||
-                                   device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform(), world_lights_));
-    const auto materialDependency = qualifiedSurface
+    const auto materialDependency = FullSurfaceReset(device_->GetPlatform(), world_lights_)
         ? graph.ImportResource("SC_SurfaceValidity", albedo_atlas_) : RGResourceHandle{};
 
     graph.AddPass<SurfaceCacheRGData>("LumenSurfaceCache",
@@ -3343,7 +3405,12 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             // Published views also have sampled consumers outside the graph.
             // Close the UAV phase on every exit, including empty workloads
             // and failed constant-buffer uploads.
-            const auto finishOutputs = [this, cmd, outIdx] {
+            bool wroteLighting = false;
+            const auto finishOutputs = [this, cmd, outIdx, current_frame_index, &wroteLighting] {
+                // Map failures, empty inputs and disabled lighting all arrive here.
+                // Clear once on losing a producer, never after a successful write.
+                if (!wroteLighting && DesktopMetal(device_->GetPlatform()))
+                    ClearReassignedPages(cmd, current_frame_index, outIdx, handles::INVALID_RESOURCE, true);
                 ResourceBarrier srBarriers[5]{};
                 srBarriers[0].resource = lighting_atlas_[outIdx];
                 srBarriers[1].resource = albedo_atlas_;
@@ -3363,8 +3430,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             ClearReassignedPages(cmd, current_frame_index, outIdx, clearRects, !needsLighting);
 
             const u32 frameIdx = DDGISlotsForFrame(current_frame_index).writeIndex;
-            if (((device_->GetPlatform() == RHIPlatform::Vulkan ||
-                 device_->GetPlatform() == RHIPlatform::D3D12) && !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform(), world_lights_)))
+            if (FullSurfaceReset(device_->GetPlatform(), world_lights_))
                 ResetSurfaceAtlas(cmd, frameIdx);
 
             // Guard: pipeline must be valid
@@ -3779,10 +3845,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             //     alpha=1 albedo to process even before Capture covers texels.
             // ================================================================
             if (atlas_init_pipeline_ != handles::INVALID_PIPELINE &&
-                !MetalQualifiedSurface(device_->GetPlatform(), world_lights_) &&
-                ((device_->GetPlatform() != RHIPlatform::Vulkan &&
-                  device_->GetPlatform() != RHIPlatform::D3D12) ||
-                 LegacySurfacePolicy()) &&
+                !FullSurfaceReset(device_->GetPlatform(), world_lights_) &&
                 (!atlas_seeded_ || surface_seed_epoch_ != card_generator_.GetAllocationEpoch() ||
                  (StaticPagesEnabled() && static_composite_epoch_ != card_generator_.GetAllocationEpoch()))) {
                 static bool s_ai_once = false;
@@ -4087,7 +4150,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         mapped->render_height = frame_data.render_height;
                         mapped->atlas_size = atlas_size_;
                         device_->UnmapBuffer(capture_cb_[frameIdx]);
-                    }
+                    } else return finishOutputs();
                 }
 
                 // T4.4 v1: capture emissive 源（PRIMAL_SC_EMISSIVE="r,g,b"，默认 0）。
@@ -4106,7 +4169,9 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         return math::v4{r, g, b, 1.0f};
                     }();
                     auto* em = static_cast<math::v4*>(device_->MapBuffer(capture_emissive_cb_[frameIdx]));
-                    if (em) { *em = s_sceneEmissive; device_->UnmapBuffer(capture_emissive_cb_[frameIdx]); }
+                    if (!em) return finishOutputs();
+                    *em = s_sceneEmissive;
+                    device_->UnmapBuffer(capture_emissive_cb_[frameIdx]);
                 }
 
                 DescriptorData captureParams[] = {
@@ -4279,7 +4344,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                                 if (LegacySurfacePolicy()) cfm->_pad0 |= 0x80000000u;
                             }
                             device_->UnmapBuffer(card_fill_cb_[frameIdx]);
-                        }
+                        } else return finishOutputs();
                     }
 
                     // Get instance + material + texture buffers for per-mesh color
@@ -4577,8 +4642,14 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             math::v4 shadow_meta;     // x=cascade_count, y=normal_offset_scale
                         };
                         static_assert(sizeof(ShadowParamsGPU)==432,"boundary proof shadow parameter mirror");
-                        auto* sp = static_cast<ShadowParamsGPU*>(device_->MapBuffer(shadow_cb_[frameIdx]));
-                        if (sp) {
+                        const ResourceHandle shadowConstants = shadow_cb_[frameIdx];
+                        auto* sp = shadowConstants == handles::INVALID_RESOURCE ? nullptr :
+                            static_cast<ShadowParamsGPU*>(device_->MapBuffer(shadowConstants));
+                        if (!sp) {
+                            PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] shadow constants unavailable";
+                            return finishOutputs();
+                        }
+                        {
                             memset(sp, 0, sizeof(ShadowParamsGPU));
                             float resArr[3] = {0.0f, 0.0f, 0.0f};
                             if (cascadeCount == 1 &&
@@ -4997,6 +5068,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 u32 groups = (total_texels + 255) / 256;
                 cmd->Dispatch(groups, 1, 1);
                 if (groups) {
+                    wroteLighting = true;
                     history_.RecordLighting();
                     page_clear_.RecordLighting();
                     if (radiosityActive) {

@@ -254,15 +254,18 @@ kernel void surfaceCacheLightEval(
 #if defined(PRIMAL_METAL_SC_QUALIFIED)
     const float surfaceDepth = depth_atlas.read(atlas_uv).r;
     const uint validity = uint(round(clamp(albedo.a, 0.0f, 1.0f) * 255.0f));
-    if ((validity & 128u) == 0u || !isfinite(surfaceDepth) || surfaceDepth < 0.0f ||
-        !all(isfinite(albedo))) {
+    const bool invalid = (validity & 128u) == 0u || !isfinite(surfaceDepth) || surfaceDepth < 0.0f ||
+                         !all(isfinite(albedo));
+#else
+    const bool invalid = albedo.a < 0.01f;
+#endif
+    if (invalid) {
+        // Card radiance reduction tests RGB without consulting the material atlas.
+        // Overwrite both destinations even on a cold or recycled legacy page.
         lighting_out.write(float4(0), atlas_uv);
         nodirect_out.write(float4(0), atlas_uv);
         return;
     }
-#else
-    if (albedo.a < 0.01) return;
-#endif
 
     // CardCapture packs bit7 validity, transmission UNorm4 in bits3..6 and
     // thickness UNorm3 in bits0..2 of the RGBA8 alpha byte.

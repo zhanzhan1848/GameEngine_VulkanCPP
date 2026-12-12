@@ -373,6 +373,7 @@ public:
     }
 
 private:
+    friend struct SurfaceCacheShadowProbe;
     u32 StorageSlot(u32 slot) const { return experimental_light_dispatch_slots_ ? slot % 3 : 0; }
     rhi::ResourceHandle GetCardDispatchBuffer(u32 slot) const { return card_dispatch_buffer_[StorageSlot(slot)]; }
     void CreateAtlasTextures();
@@ -632,7 +633,8 @@ private:
     // [SC per-mesh P4] 射线 lookup 分类统计（15×u32，host-visible，常驻绑定）。
     rhi::ResourceHandle ray_lookup_stats_buffer_{ rhi::handles::INVALID_RESOURCE };
     uint32_t ray_lookup_stats_dumped_{ 0 };
-    // [SC per-mesh P2] 页复用拒绝旧引用：挤页 rect 清零（Vulkan-only）。
+    // Vulkan/D3D12 use rectangle clears. Desktop Metal binds three immutable
+    // sets, each covering one lighting, no-direct and indirect slot.
     rhi::PipelineHandle page_clear_pipeline_{ rhi::handles::INVALID_PIPELINE };
     rhi::PipelineLayoutHandle page_clear_layout_{ rhi::handles::INVALID_PIPELINE_LAYOUT };
     rhi::DescriptorSetLayoutHandle page_clear_set_layout_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };

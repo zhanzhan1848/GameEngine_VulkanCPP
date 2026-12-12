@@ -53,6 +53,136 @@ Engine_Test::Engine_Test()
 {}
 #endif
 
+// Host-only injection. The pass owns all buffers throughout. Withhold the CB
+// handles during a single recording, then restore them before End/Submit.
+namespace primal::graphics::lumen {
+struct SurfaceCacheShadowProbe {
+    static constexpr u32 faultFrame = 120;
+    static constexpr u32 side = 2048;
+    static constexpr u64 bytes = u64(side) * side * 8;
+    StandardRenderPipeline& pipeline;
+    SurfaceCachePass* pass;
+    ResourceHandle saved[3]{};
+    DISABLE_COPY_AND_MOVE(SurfaceCacheShadowProbe)
+
+    [[noreturn]] static void Fail(const char* reason) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[P1MetalShadow] failed: " << reason << std::endl;
+        std::_Exit(7);
+    }
+
+    static bool Enabled() {
+        static const bool enabled = [] {
+            const char* mode = std::getenv("PRIMAL_P1_TEST_METAL_SHADOW_UPLOAD");
+            if (!mode || std::strcmp(mode, "1")) return false;
+            const char* trace = std::getenv("PRIMAL_P1_TRACE");
+            const char* maximum = std::getenv("SPONZA_MAX_FRAMES");
+            const char* qualified = std::getenv("PRIMAL_METAL_SC_QUALIFIED");
+            if (!trace || !*trace || !maximum || std::strcmp(maximum, "122") ||
+                (qualified && !std::strcmp(qualified, "1")))
+                Fail("expected legacy Metal, PRIMAL_P1_TRACE and SPONZA_MAX_FRAMES=122");
+            return true;
+        }();
+        return enabled;
+    }
+
+    explicit SurfaceCacheShadowProbe(StandardRenderPipeline& p) : pipeline(p), pass(p.GetSurfaceCachePass()) {
+        if (!pass || !pass->IsInitialized() || pass->UsesWorldLights() ||
+            pipeline.ResourceSubmissions().Completed() != faultFrame)
+            Fail("missing warm legacy pass");
+        for (u32 i = 0; i < 3; ++i) {
+            saved[i] = pass->shadow_cb_[i];
+            if (saved[i] == handles::INVALID_RESOURCE) Fail("missing original shadow constants");
+        }
+        for (auto& handle : pass->shadow_cb_) handle = handles::INVALID_RESOURCE;
+    }
+
+    ~SurfaceCacheShadowProbe() {
+        if (pipeline.GetSurfaceCachePass() != pass) Fail("SC pass replaced during injection");
+        for (auto handle : pass->shadow_cb_)
+            if (handle != handles::INVALID_RESOURCE) Fail("SC buffers replaced during injection");
+        for (u32 i = 0; i < 3; ++i) pass->shadow_cb_[i] = saved[i];
+    }
+
+    // Reuse a single 32 MiB readback buffer. A skipped copy must leave
+    // non-finite poison, never a false zero or the previous slot's result.
+    static bool ReadSlot(MetalDevice& device, ResourceHandle texture, ResourceHandle staging, bool written) {
+        auto* image = device.GetTexture(texture);
+        auto* native = image ? image->GetNativeTexture() : nullptr;
+        if (!native || native->pixelFormat() != MTL::PixelFormatRGBA16Float ||
+            native->width() != side || native->height() != side) Fail("wrong texture");
+        auto* data = device.MapBuffer(staging, 0, bytes);
+        if (!data) Fail("poison map");
+        std::memset(data, 0xff, bytes);
+        device.UnmapBuffer(staging);
+        auto handle = device.CreateCommandBuffer(CommandQueueType::Graphics);
+        auto* cmd = handle == handles::INVALID_COMMAND_BUFFER ? nullptr : rhi::GetCommandBuffer(handle);
+        if (!cmd || !cmd->Begin()) Fail("copy begin");
+        BufferTextureCopyRegion region{};
+        region.imageSubresource = {0, 0, 1};
+        region.imageExtent = {side, side, 1};
+        cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::Transfer,
+                           AccessFlag::ShaderWrite, AccessFlag::TransferRead);
+        cmd->CopyTextureToBuffer(texture, staging, &region, 1);
+        cmd->MemoryBarrier(PipelineStage::Transfer, PipelineStage::Host,
+                           AccessFlag::TransferWrite, AccessFlag::HostRead);
+        QueueSubmitInfo submit{};
+        submit.cmdBuffer = handle;
+        if (!cmd->End() || !device.Submit(submit) || !cmd->WaitForCompletion()) Fail("copy completion");
+        device.DestroyCommandBuffer(handle);
+
+        const auto* rgba = static_cast<const u16*>(device.MapBuffer(staging, 0, bytes));
+        if (!rgba) Fail("readback map");
+        bool positive = false;
+        for (u32 i = 0; i < side * side * 4; i += 4) {
+            const auto* p = rgba + i;
+            if (!(p[0] | p[1] | p[2] | p[3])) continue;
+            if (!written) Fail("nonzero bytes in cleared slot");
+            // LightEval stores alpha 1 and clamps nonnegative RGB to 64.
+            // Reject negative zero, NaNs, infinities and nonzero invalid texels.
+            if (p[3] != 0x3c00 || p[0] > 0x5400 || p[1] > 0x5400 || p[2] > 0x5400)
+                Fail("invalid RGBA16F texel");
+            positive |= bool(p[0] | p[1] | p[2]);
+        }
+        device.UnmapBuffer(staging);
+        return positive;
+    }
+
+    static void Check(StandardRenderPipeline& p, u32 frame) {
+        auto* sc = p.GetSurfaceCachePass();
+        if (!sc || !sc->IsInitialized() || sc->UsesWorldLights() || sc->GetAtlasSize() != side ||
+            p.GetDevice()->GetPlatform() != RHIPlatform::Metal || !p.DrainResourceSubmissions() ||
+            p.ResourceSubmissions().Submitted() != frame + 1 || p.ResourceSubmissions().Completed() != frame + 1)
+            Fail("scene or completion");
+        auto& device = static_cast<MetalDevice&>(*p.GetDevice());
+        BufferDesc desc{};
+        desc.size = bytes;
+        desc.type = BufferType::Raw;
+        desc.memoryUsage = GPUMemoryUsage::Readback;
+        desc.bindFlags = u32(BufferUsageFlags::TransferDst);
+        const auto staging = device.CreateBuffer(desc);
+        if (staging == handles::INVALID_RESOURCE) Fail("staging");
+        static ResourceHandle initial[3]{};
+        u32 mask = 0;
+        for (u32 slot = 0; slot < 3; ++slot) {
+            const auto texture = sc->GetLightingNoDirectAtlas(slot);
+            if (frame == faultFrame - 1) initial[slot] = texture;
+            if (texture == handles::INVALID_RESOURCE || initial[slot] != texture ||
+                (slot && texture == initial[0]) || (slot == 2 && texture == initial[1]))
+                Fail("missing, replaced or aliased atlas");
+            if (ReadSlot(device, texture, staging, sc->history_.Lighting(slot))) mask |= 1u << slot;
+            if (sc->history_.Lighting(slot) != bool(mask & (1u << slot))) Fail("history versus RGB");
+        }
+        device.DestroyBuffer(staging);
+        if ((frame == faultFrame - 1 && mask != 7) || (frame == faultFrame && mask) ||
+            (frame == faultFrame + 1 && (!mask || (mask & (mask - 1))))) Fail("unexpected warm/clear/recovery");
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P1MetalShadow] frame=" << frame
+            << " ticket=" << p.ResourceSubmissions().Completed() << " slots=3 bytes=" << 3 * bytes
+            << " positive_mask=" << mask << " copy_completed=1" << std::endl;
+    }
+};
+} // namespace primal::graphics::lumen
+
+
 // ============================================================================
 // Texture loading helpers (from TestNaniteStreamingPipeline)
 // ============================================================================
@@ -1238,9 +1368,19 @@ void TestModularPipeline::Run() {
     }
     const u32 capturedPipelineFrame = static_cast<u32>(pipeline_->GetFrameCount());
     primal::test::LifetimeCapture().BeforeRender(*pipeline_);
-    pipeline_->RenderWithCommandBuffer(
-        scene_, view_, captureTarget != handles::INVALID_RESOURCE ? captureTarget : backBuffer, outputDesc,
-        cmd, bufferIndex, cmdHandle, signalFence);
+    using ShadowProbe = lumen::SurfaceCacheShadowProbe;
+    const bool probe = ShadowProbe::Enabled();
+    const auto record = [&] {
+        pipeline_->RenderWithCommandBuffer(
+            scene_, view_, captureTarget != handles::INVALID_RESOURCE ? captureTarget : backBuffer, outputDesc,
+            cmd, bufferIndex, cmdHandle, signalFence);
+    };
+    if (probe && capturedPipelineFrame == ShadowProbe::faultFrame) {
+        ShadowProbe missingConstants(*pipeline_);
+        record();
+    } else {
+        record();
+    }
 
     if (u32(pipeline_->GetFrameCount()) != capturedPipelineFrame + 1 || !cmd->End()) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[MetalSponza] command recording failed" << std::endl;
@@ -1257,6 +1397,9 @@ void TestModularPipeline::Run() {
 
     primal::test::LifetimeCapture().AfterSubmit(*pipeline_, bufferIndex, signalFence, true);
     renderSystem_.EndFrame();
+    if (probe && capturedPipelineFrame >= ShadowProbe::faultFrame - 1 &&
+        capturedPipelineFrame <= ShadowProbe::faultFrame + 1)
+        ShadowProbe::Check(*pipeline_, capturedPipelineFrame);
 
     frameCount_++;
     // Opt-in, deterministic native-resolution capture for reference matching.
