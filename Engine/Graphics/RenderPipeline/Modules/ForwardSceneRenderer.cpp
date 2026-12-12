@@ -629,7 +629,7 @@ ForwardSceneRenderer::ForwardSceneRenderer() = default;
 ForwardSceneRenderer::~ForwardSceneRenderer() { Shutdown(); }
 
 bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u32 render_height,
-                                       DataFormat backbuffer_format) {
+                                       DataFormat backbuffer_format, Startup startup) {
     if (initialized_) return true;
 
     // T4.6.5 complete: all 11 ForwardSceneRenderer shaders ported to SPIR-V
@@ -650,7 +650,7 @@ bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u
     CreateSamplers();
     CreateDescriptorLayouts();
     CreateShaders();
-    CreatePipelines();
+    CreatePipelines(startup);
     CreatePersistentResources();
 
     // Create triple-buffered CBs
@@ -1176,13 +1176,12 @@ static void ConfigureGeometryVertexLayout(GraphicsPipelineDesc& desc) {
     desc.vertexBindings.push_back({20, 32, true});
 }
 
-void ForwardSceneRenderer::CreatePipelines() {
+static void PopulateDawnVertexInput(RHIPlatform platform, GraphicsPipelineDesc& desc) {
     // Helper: WebGPU cannot expose bound vertex buffers as storage, so we use
     // standard @location(N) attributes (5 vertex inputs at slot 0, stride 32B)
     // and instance-rate attributes for ForwardInstanceData at slot 1 (96B stride).
     // Metal keeps the legacy slot-20/3 vertex-pulling pattern.
-    auto populateDawnVertexInput = [this](GraphicsPipelineDesc& desc) {
-        if (device_->GetPlatform() != RHIPlatform::Dawn) return;
+    if (platform == RHIPlatform::Dawn) {
         // Vertex attributes (slot 0, 32B stride):
         //   position(0-11) | color_t_sign(12-15) | packed_normal(16-19)
         //   | packed_tangent(20-23) | uv(24-31)
@@ -1205,7 +1204,78 @@ void ForwardSceneRenderer::CreatePipelines() {
         binds[0] = {0, 32, true};   // perVertex
         binds[1] = {1, 96, false};  // perInstance
         desc.vertexBindings = binds;
-    };
+    }
+}
+
+bool ForwardSceneRenderer::PrepareVTPipeline() {
+    if (gbuffer_vt_pipeline_ != handles::INVALID_PIPELINE) return true;
+    if (gbuffer_vs_ == handles::INVALID_SHADER || gbuffer_vt_ps_ == handles::INVALID_SHADER ||
+        global_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT ||
+        material_set_vt_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return false;
+    if (gbuffer_vt_layout_ == handles::INVALID_PIPELINE_LAYOUT) {
+        PushConstantRange modelPush{ShaderStage::Vertex, 0, sizeof(PCGPushConsts)};
+        DescriptorSetLayoutHandle sets[] = {global_set_layout_, material_set_vt_layout_};
+        gbuffer_vt_layout_ = device_->CreatePipelineLayout({2, sets, 1, &modelPush});
+        if (gbuffer_vt_layout_ == handles::INVALID_PIPELINE_LAYOUT) return false;
+    }
+    GraphicsPipelineDesc desc{};
+    desc.layout = gbuffer_vt_layout_;
+    desc.vertexShader = gbuffer_vs_;
+    desc.pixelShader = gbuffer_vt_ps_;
+    desc.renderTargetFormats[0] = DataFormat::BGRA8_UNorm;
+    desc.renderTargetFormats[1] = DataFormat::RGBA16_Float;
+    desc.renderTargetFormats[2] = DataFormat::BGRA8_UNorm;
+    desc.renderTargetFormats[3] = DataFormat::RG16_Float;
+    desc.renderTargetCount = 4;
+    desc.depthStencilFormat = DataFormat::D32_Float;
+    desc.enableDepthTest = true;
+    desc.enableDepthWrite = true;
+    desc.depthFunc = ComparisonFunc::Less;
+    desc.cullMode = CullMode::None;
+    PopulateDawnVertexInput(device_->GetPlatform(), desc);
+    if (device_->GetPlatform() == RHIPlatform::Vulkan ||
+        device_->GetPlatform() == RHIPlatform::D3D12) {
+        utl::vector<VertexInputAttribute> attrs(5);
+        attrs[0] = {0, 0, DataFormat::RGB32_Float, 0};   // position
+        attrs[1] = {1, 0, DataFormat::R32_UInt,     12};  // colorTSign
+        attrs[2] = {2, 0, DataFormat::RG16_UInt,    16};  // normal
+        attrs[3] = {3, 0, DataFormat::RG16_UInt,    20};  // tangent
+        attrs[4] = {4, 0, DataFormat::RG32_Float,   24};  // uv
+        desc.vertexAttributes = attrs;
+        utl::vector<VertexInputBinding> binds(1);
+        binds[0] = {0, 32, true};
+        desc.vertexBindings = binds;
+    }
+    gbuffer_vt_pipeline_ = device_->CreateGraphicsPipeline(desc);
+    return gbuffer_vt_pipeline_ != handles::INVALID_PIPELINE;
+}
+
+bool ForwardSceneRenderer::PrepareLightingPipeline() {
+    if (lighting_pipeline_ != handles::INVALID_PIPELINE) return true;
+    if (lighting_vs_ == handles::INVALID_SHADER || lighting_ps_ == handles::INVALID_SHADER ||
+        lighting_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return false;
+    if (lighting_layout_ == handles::INVALID_PIPELINE_LAYOUT) {
+        lighting_layout_ = device_->CreatePipelineLayout({1, &lighting_set_layout_});
+        if (lighting_layout_ == handles::INVALID_PIPELINE_LAYOUT) return false;
+    }
+    GraphicsPipelineDesc desc{};
+    desc.layout = lighting_layout_;
+    desc.vertexShader = lighting_vs_;
+    desc.pixelShader = lighting_ps_;
+    desc.renderTargetFormats[0] = DataFormat::RGBA16_Float;
+    desc.renderTargetCount = 1;
+    desc.depthStencilFormat = DataFormat::Unknown;
+    desc.enableDepthTest = false;
+    desc.enableDepthWrite = false;
+    desc.cullMode = CullMode::None;
+    desc.vertexAttributes.clear();
+    desc.vertexBindings.clear();
+    lighting_pipeline_ = device_->CreateGraphicsPipeline(desc);
+    return lighting_pipeline_ != handles::INVALID_PIPELINE;
+}
+
+void ForwardSceneRenderer::CreatePipelines(Startup startup) {
+    if (device_->GetPlatform() != RHIPlatform::D3D12) startup = Startup::Full;
 
     // Offset 0 is 4-byte aligned as Vulkan requires (VUID-VkPushConstantRange-
     // offset-00295); Metal ignores the offset parameter (reserved buffer index).
@@ -1253,7 +1323,7 @@ void ForwardSceneRenderer::CreatePipelines() {
         desc.enableDepthWrite = true;
         desc.depthFunc = ComparisonFunc::Less;
         desc.cullMode = CullMode::None;
-        populateDawnVertexInput(desc);
+        PopulateDawnVertexInput(device_->GetPlatform(), desc);
 
         // T4.6.5 part 12: Vulkan needs explicit vertex input declaration.
         // Mirror ForwardRenderer bypassProd pattern (cpp:347-356): single
@@ -1276,43 +1346,7 @@ void ForwardSceneRenderer::CreatePipelines() {
         }
         gbuffer_pipeline_ = device_->CreateGraphicsPipeline(desc);
     }
-    // VT M2.14: GBuffer 的 VT 采样管线(vertex 复用 gbuffer_vs_,pixel 用 VT 变体)
-    if (gbuffer_vt_ps_ != handles::INVALID_SHADER &&
-        material_set_vt_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
-        DescriptorSetLayoutHandle sets[] = {global_set_layout_, material_set_vt_layout_};
-        gbuffer_vt_layout_ = device_->CreatePipelineLayout({2, sets, 1, &modelPush});
-
-        GraphicsPipelineDesc desc{};
-        desc.layout = gbuffer_vt_layout_;
-        desc.vertexShader = gbuffer_vs_;
-        desc.pixelShader = gbuffer_vt_ps_;
-        desc.renderTargetFormats[0] = DataFormat::BGRA8_UNorm;
-        desc.renderTargetFormats[1] = DataFormat::RGBA16_Float;
-        desc.renderTargetFormats[2] = DataFormat::BGRA8_UNorm;
-        desc.renderTargetFormats[3] = DataFormat::RG16_Float;
-        desc.renderTargetCount = 4;
-        desc.depthStencilFormat = DataFormat::D32_Float;
-        desc.enableDepthTest = true;
-        desc.enableDepthWrite = true;
-        desc.depthFunc = ComparisonFunc::Less;
-        desc.cullMode = CullMode::None;
-        populateDawnVertexInput(desc);
-        if (device_->GetPlatform() == RHIPlatform::Vulkan ||
-            device_->GetPlatform() == RHIPlatform::D3D12) {
-            utl::vector<VertexInputAttribute> attrs(5);
-            attrs[0] = {0, 0, DataFormat::RGB32_Float, 0};   // position
-            attrs[1] = {1, 0, DataFormat::R32_UInt,     12};  // colorTSign
-            attrs[2] = {2, 0, DataFormat::RG16_UInt,    16};  // normal
-            attrs[3] = {3, 0, DataFormat::RG16_UInt,    20};  // tangent
-            attrs[4] = {4, 0, DataFormat::RG32_Float,   24};  // uv
-            desc.vertexAttributes = attrs;
-            utl::vector<VertexInputBinding> binds(1);
-            binds[0] = {0, 32, true};
-            desc.vertexBindings = binds;
-        }
-        gbuffer_vt_pipeline_ = device_->CreateGraphicsPipeline(desc);
-    }
-
+    if (startup == Startup::Full) PrepareVTPipeline();
 
     // Material-graph variants: same GBuffer render state, but the material
     // set carries kMaxGraphTextures images (bindings 0..7) + sampler at 8 —
@@ -1348,7 +1382,7 @@ void ForwardSceneRenderer::CreatePipelines() {
         desc.enableDepthWrite = true;
         desc.depthFunc = ComparisonFunc::Less;
         desc.cullMode = CullMode::None;
-        populateDawnVertexInput(desc);
+        PopulateDawnVertexInput(device_->GetPlatform(), desc);
         // T4.6.5 part 13: DepthOnly.vert reads only `in_position` at location 0.
         // Same 32-byte stride as GBuffer, but only the position attribute is
         // declared (shader doesn't read normal/uv/etc).
@@ -1374,22 +1408,8 @@ void ForwardSceneRenderer::CreatePipelines() {
         desc.computeShader = lighting_cs_;
         desc.threadGroupSize = {8, 8, 1};
         lighting_pipeline_ = device_->CreateComputePipeline(desc);
-    } else {
-        lighting_layout_ = device_->CreatePipelineLayout({1, &lighting_set_layout_});
-
-        GraphicsPipelineDesc desc{};
-        desc.layout = lighting_layout_;
-        desc.vertexShader = lighting_vs_;
-        desc.pixelShader = lighting_ps_;
-        desc.renderTargetFormats[0] = DataFormat::RGBA16_Float;
-        desc.renderTargetCount = 1;
-        desc.depthStencilFormat = DataFormat::Unknown;
-        desc.enableDepthTest = false;
-        desc.enableDepthWrite = false;
-        desc.cullMode = CullMode::None;
-        desc.vertexAttributes.clear();
-        desc.vertexBindings.clear();
-        lighting_pipeline_ = device_->CreateGraphicsPipeline(desc);
+    } else if (startup == Startup::Full) {
+        PrepareLightingPipeline();
     }
     // Skybox
     {
@@ -1435,7 +1455,7 @@ void ForwardSceneRenderer::CreatePipelines() {
         desc.dstAlphaBlendFactor = BlendFactor::InvSrcAlpha;
         desc.alphaBlendOp = BlendOp::Add;
         if (device_->GetPlatform() == RHIPlatform::Dawn) {
-            populateDawnVertexInput(desc);
+            PopulateDawnVertexInput(device_->GetPlatform(), desc);
             desc.vertexAttributes.resize(5);
             desc.vertexBindings.resize(1);
         } else {
@@ -1748,7 +1768,9 @@ bool ForwardSceneRenderer::LoadScene(const std::string& model_path) {
         return false;
     }
 
-    if (vt_mode_) {
+    if (vt_mode_ && device_->GetPlatform() == RHIPlatform::D3D12 && !PrepareVTPipeline()) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] VT pipeline unavailable, using regular materials";
+    } else if (vt_mode_) {
         BufferDesc params{};
         params.size = u64(mesh_infos_.size()) * rhi::constants::MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT;
         params.type = BufferType::Constant;
@@ -3412,6 +3434,10 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
 
     const bool screenSpaceGI = active_preset_ == BuiltinScenePipeline::DynamicGI;
     const bool multiLight = active_preset_ != BuiltinScenePipeline::Forward && !screenSpaceGI;
+    if (!multiLight && device_->GetPlatform() == RHIPlatform::D3D12 && !PrepareLightingPipeline()) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Cannot render without the lighting pipeline";
+        return;
+    }
 
     // Debug: first frame only
     static bool first_frame = true;

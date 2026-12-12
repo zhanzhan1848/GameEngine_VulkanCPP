@@ -28,8 +28,10 @@ public:
     ForwardSceneRenderer();
     ~ForwardSceneRenderer();
 
+    enum class Startup { Full, SceneRegistration };
     bool Initialize(rhi::RHIDeviceBase* device, u32 render_width, u32 render_height,
-                    rhi::DataFormat backbuffer_format = rhi::DataFormat::BGRA8_UNorm);
+                    rhi::DataFormat backbuffer_format = rhi::DataFormat::BGRA8_UNorm,
+                    Startup startup = Startup::Full);
     void Shutdown();
 
     // Scene loading — uses SceneDataAdapter internally
@@ -204,7 +206,9 @@ private:
     bool PrepareDeferredLayout();
     rhi::ShaderHandle LoadBuiltinFragment(const char* sourceName, const char* entry, const char* wgslModule);
     void CreateShaders();
-    void CreatePipelines();
+    void CreatePipelines(Startup startup);
+    bool PrepareVTPipeline();
+    bool PrepareLightingPipeline();
     void CreateDescriptorLayouts();
     void CreatePersistentResources();
     void CreateSamplers();

@@ -1664,6 +1664,14 @@ class TestWindowsGpuReceipt(unittest.TestCase):
         self.assertIn("EngineTest/UnitTests/RHI/**", wf_text)
         self.assertIn("p1-linux-vulkan:", wf_text)
         self.assertIn("p1-windows-gpu:", wf_text)
+        p1_windows = wf_text.split("\n  p1-windows-gpu:")[1].split("\n  p1-macos-gpu:")[0]
+        self.assertIn("TestVulkanSurfaceCacheOptionalAtlases", p1_windows.split("- name: Run P1 Windows")[0])
+        self.assertIn("-R '^TestVulkanSurfaceCacheOptionalAtlases$'", p1_windows)
+        self.assertIn("sc-recovery-gpu.log", p1_windows)
+        self.assertIn("--output-log $scLog", p1_windows)
+        self.assertIn("--sc-recovery-log $scLog", p1_windows)
+        self.assertIn("--sc-recovery-exit-code $scRc", p1_windows)
+        self.assertNotIn("TestVulkanSurfaceCacheOptionalAtlases", win_section)
         self.assertIn("p1-webgpu-browser:", wf_text)
         # A preflight env override alone does not reach the recording process.
         chrome_step = next(step for step in wf_text.split("\n      - ")
@@ -1760,8 +1768,10 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
         self.assertFalse(data["dispatch_inputs"]["run_webgpu_browser"]["default"])
         self.assertIn("request_without_draw", data["negative_cases"])
         self.assertIn("incomplete_nanite_page_draw_or_corrupt_page_control", data["negative_cases"])
+        self.assertIn("missing_sc_rollback_reconstruction_or_completion", data["negative_cases"])
         windows = next(j for j in data["jobs"] if j["job"] == "p1-windows-gpu")
         self.assertIn("p1_nanite_steps_verified", windows["required_evidence"])
+        self.assertIn("p1_sc_recoveries_verified", windows["required_evidence"])
         self.assertEqual(data["signoff"]["field"], "p1_signed_off")
         self.assertIn("p0_signed_off", data["signoff"]["must_not_affect"])
         matrix = build_expected_matrix(sha=self.SHA, baseline_phase="P1", run_id="run-001")
@@ -1851,10 +1861,23 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
         lines.append("1/1 Test #71: TestVulkanNaniteSmoke ............   Passed    1.18 sec")
         return "\n".join(lines)
 
+    @staticmethod
+    def _sc_log():
+        return "\n".join((
+            "72: [VulkanDevice] Debug messenger initialized.",
+            "72: [VulkanDevice] Picked physical device: NVIDIA GeForce GTX 1060 6GB",
+            "72: [VulkanDevice] Driver: driver_id=4 api_version=4220000 driver_version=123 vendor_id=4318 device_id=1",
+            "72: [VulkanDevice] Initialized with validation layers enabled.",
+            "72: [SC recovery] failAt=2 rollback=1 cleared=6 valid=128 rejected=128 completed=1 retiring=0",
+            "72: [SC recovery] failAt=3 rollback=2 cleared=6 valid=128 rejected=128 completed=2 retiring=0",
+            "1/1 Test #72: TestVulkanSurfaceCacheOptionalAtlases ...   Passed    0.17 sec",
+        ))
+
     def _windows(self, **overrides):
         args = dict(
             sha=self.SHA, run_id="run-001", ctest_rc=0, d3d12_rc=0, vulkan_rc=0,
             nanite_log=self._nanite_log(),
+            sc_recovery_log=self._sc_log(), sc_recovery_exit_code=0,
             ctest_passed=["UnitP1OnDemandLifecycle", "UnitRHIResourceLedger",
                           "UnitD3D12DescriptorSlotPolicy", "UnitLumenPassLifetime", "UnitSurfaceCacheOptionalAtlases", "TestNaniteStreamingManager"],
             d3d12_data={"pass": True, "adapter": "NVIDIA GeForce GTX 1060 6GB",
@@ -2063,15 +2086,70 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
         web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
         self.assertFalse(self._aggregate(win, web)["p1_hardware_smoke_passed"])
 
+    def test_p1_windows_requires_two_sc_faults_and_complete_reconstruction(self):
+        log = self._sc_log()
+        win = self._windows()
+        self.assertEqual(win["status"], "passed")
+        self.assertEqual(win["probes"]["sc_recovery_log"], log)
+        self.assertIn("TestVulkanSurfaceCacheOptionalAtlases", win["rerun_command"])
+        metric = next(m for m in win["metrics"] if m["metric"] == "p1_sc_recoveries_verified")
+        self.assertEqual((metric["value"], metric["sample_count"]), (2, 2))
+        for old, new in (
+            ("Passed", "Skipped"), ("#72:", "#73:"), ("72: [SC recovery]", "73: [SC recovery]"),
+            ("validation layers enabled", "validation disabled"), ("driver_version=123", "driver_version=124"),
+            ("NVIDIA GeForce GTX 1060 6GB", "other hardware"), ("failAt=2", "failAt=1"),
+            ("failAt=3", "failAt=2"), ("rollback=2", "rollback=1"), ("cleared=6", "cleared=5"),
+            ("valid=128", "valid=0"), ("rejected=128", "rejected=127"), ("completed=1", "completed=0"),
+            ("completed=2", "completed=1"), ("retiring=0", "retiring=1"), ("valid=128", "valid=128 valid=128"),
+        ):
+            with self.subTest(change=old):
+                self.assertIn(old, log)
+                self.assertEqual(self._windows(sc_recovery_log=log.replace(old, new, 1))["status"], "failed")
+        lines = log.splitlines()
+        for invalid in ("", self._nanite_log(), log + "\n" + log,
+                        "\n".join(lines[:4] + lines[4:6][::-1] + lines[6:]),
+                        *("\n".join(lines[:i] + lines[i+1:]) for i in range(len(lines))),
+                        *(log + "\n" + s for s in ("[Vulkan validation] WARN: issue", "[Vulkan validation] ERROR: issue",
+                                                   "debug messenger setup failed", "GPU fault", "VK_ERROR_DEVICE_LOST",
+                                                   "VUID-1234", "Double-free", lines[0], lines[4]))):
+            self.assertEqual(self._windows(sc_recovery_log=invalid)["status"], "failed", invalid)
+        for code in (1, None, False):
+            self.assertEqual(self._windows(sc_recovery_exit_code=code)["status"], "failed")
+
+    def test_p1_windows_replays_sc_raw_evidence_at_aggregation(self):
+        web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
+        for mutation in ("missing", "source", "count", "fingerprint", "recomputed"):
+            win = self._windows()
+            metric = next(m for m in win["metrics"] if m["metric"] == "p1_sc_recoveries_verified")
+            if mutation == "missing":
+                win["metrics"].remove(metric)
+            elif mutation == "source":
+                metric["source"] = "UnitSurfaceCacheOptionalAtlases"
+            elif mutation == "count":
+                metric["value"] = 1
+            elif mutation == "fingerprint":
+                win["probes"]["sc_recovery_log"] += "\n"
+            else:
+                win["probes"]["sc_recovery_log"] = self._sc_log().replace("completed=2", "completed=1")
+                raw = json.dumps(win["probes"], sort_keys=True, separators=(",", ":")).encode()
+                win["identity"]["artifact_fingerprint"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+            self.assertFalse(self._aggregate(win, web)["p1_hardware_smoke_passed"], mutation)
+
     def test_p1_windows_cli_reports_skipped_ctest_and_accepts_utf8_bom(self):
         probes = self._windows()["probes"]
         with tempfile.TemporaryDirectory() as td:
             path = Path(td)
             for name in ("d3d12", "vulkan"):
                 (path / name).write_text(json.dumps(probes[name]), encoding="utf-8-sig")
-            for status, log, rc in (("run", self._nanite_log(), 0), ("notrun", self._nanite_log(), 1),
-                                    ("run", "", 1)):
+            for status, log, sc, code, rc in (
+                ("run", self._nanite_log(), self._sc_log(), 0, 0),
+                ("notrun", self._nanite_log(), self._sc_log(), 0, 1),
+                ("run", "", self._sc_log(), 0, 1),
+                ("run", self._nanite_log(), "", 0, 1),
+                ("run", self._nanite_log(), self._sc_log(), 1, 1),
+            ):
                 (path / "nanite.log").write_text(log, encoding="utf-8-sig")
+                (path / "sc.log").write_text(sc, encoding="utf-8-sig")
                 (path / "ctest.xml").write_text(
                     '<testsuite><testcase name="UnitRHIResourceLedger" status="run"/>'
                     '<testcase name="UnitSurfaceCacheOptionalAtlases" status="run"/>'
@@ -2085,6 +2163,7 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
                     "windows-gpu", "--sha", self.SHA, "--run-id", "run-001",
                     "--ctest-junit", str(path / "ctest.xml"), "--ctest-exit-code", "0",
                     "--nanite-log", str(path / "nanite.log"),
+                    "--sc-recovery-log", str(path / "sc.log"), "--sc-recovery-exit-code", str(code),
                     "--d3d12-json", str(path / "d3d12"), "--d3d12-exit-code", "0",
                     "--vulkan-json", str(path / "vulkan"), "--vulkan-exit-code", "0",
                     "--out", str(path / "output.json"),

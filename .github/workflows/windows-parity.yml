@@ -81,14 +81,18 @@ on:
           - fast
           - full
           - full_with_ablations
+      run_p1_sponza:
+        description: 'Also run P1 Player and Vulkan Sponza shared-material lifecycle on the 6 GB runner'
+        type: boolean
+        default: false
       run_p1_player:
         description: 'Run four World GI Player policies on both APIs (feat/render-resource-spatial only)'
         type: boolean
         default: false
 
 concurrency:
-  group: windows-parity-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_player && 'p1-player' || github.event_name == 'schedule' && 'nightly' || 'ci' }}
-  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.run_p1_player) }}
+  group: windows-parity-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza) && 'p1-player' || github.event_name == 'schedule' && 'nightly' || 'ci' }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza)) }}
 
 jobs:
   export-gi-rooms:
@@ -98,7 +102,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify P1 export revision
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_player }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza) }}
         run: |
           test "$GITHUB_REF" = refs/heads/feat/render-resource-spatial
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -114,7 +118,7 @@ jobs:
           cp -R gi-room-inputs/{onscreen,offscreen,panel,sealed}-world gi-room-inputs/reference.json gi-room-package/
           cp -R gi-door-inputs/offscreen-world gi-door-inputs/reference.json gi-room-package/door/
       - name: Record P1 source and portable package hashes
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_player }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza) }}
         run: |
           python3 - <<'PY'
           import hashlib, json, os
@@ -139,10 +143,11 @@ jobs:
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     timeout-minutes: 180
     concurrency:
-      group: ${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_player && 'd3d12-runner' || format('windows-parity-job-{0}', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza) && 'd3d12-runner' || format('windows-parity-job-{0}', github.run_id) }}
       cancel-in-progress: false
     env:
-      PRIMAL_PARITY_P1_PLAYER: ${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_player && '1' || '0' }}
+      PRIMAL_PARITY_P1_SPONZA: ${{ github.event_name == 'workflow_dispatch' && inputs.run_p1_sponza && '1' || '0' }}
+      PRIMAL_PARITY_P1_PLAYER: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_p1_player || inputs.run_p1_sponza) && '1' || '0' }}
       PRIMAL_PARITY_HEAVY: ${{ (github.event_name == 'schedule' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.suite != 'fast')) && '1' || '0' }}
       PRIMAL_PARITY_ABLATIONS_INPUT: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite == 'full_with_ablations') && '1' || '0' }}
 
@@ -241,6 +246,9 @@ jobs:
             Write-Output "[preflight] WARN PRIMAL_CI_HARNESS_BASELINE not set - the harness step will fail with seed instructions"
           } else {
             Write-Output "[preflight] OK   PRIMAL_CI_HARNESS_BASELINE = $env:PRIMAL_CI_HARNESS_BASELINE"
+          }
+          if ($env:PRIMAL_PARITY_P1_SPONZA -eq '1') {
+            Check ([bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)) 'nvidia-smi for GPU and free-memory checks'
           }
           if (-not $env:PRIMAL_CI_OFFLINE_DEPS) {
             Write-Output "[preflight] WARN PRIMAL_CI_OFFLINE_DEPS not set - configure falls back to network download for agility-sdk/zlib"
@@ -636,7 +644,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $repo = (Get-Location).Path
           $rooms = Join-Path $repo 'ci-out/dynamic-gi/rooms'
-          $out = Join-Path $repo "ci-out/p1-player/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          # The content-addressed room scene adds a 64-digit directory and a GUID.
+          # Start below runner.temp to stay under MAX_PATH even for the door package.
+          $out = Join-Path $env:RUNNER_TEMP "p1p-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           New-Item -ItemType Directory -Path $out | Out-Null
           if ($env:INPUT_STATUS -ne 'success') { throw 'Missing same-run Dynamic GI package download' }
           $manifest = Join-Path $rooms 'p1-source.json'
@@ -653,7 +663,9 @@ jobs:
           foreach ($api in 'vulkan','d3d12') {
             $root = if ($api -eq 'vulkan') { Split-Path -Parent $player } else { $repo }
             $evidence = Join-Path $out $api
-            & $python Tools/RenderBaseline/run_p1_player.py --binary $player --backend $api --shader-root $root --rooms $rooms --out $evidence
+            $extra = @()
+            if ($env:PRIMAL_PARITY_P1_SPONZA -eq '1') { $extra += @('--room-cycles', '20') }
+            & $python Tools/RenderBaseline/run_p1_player.py --binary $player --backend $api --shader-root $root --rooms $rooms --out $evidence @extra
             $rc = $LASTEXITCODE
             try {
               if ($rc -ne 0) { throw "gate exited with code $rc" }
@@ -681,7 +693,45 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: p1-player-${{ github.sha }}-${{ github.run_attempt }}
-          path: ci-out/p1-player/${{ github.run_id }}-${{ github.run_attempt }}/
+          path: ${{ runner.temp }}/p1p-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: P1 Vulkan Sponza shared-material lifecycle (serial, GTX 1060)
+        id: p1_sponza
+        if: ${{ env.PRIMAL_PARITY_P1_SPONZA == '1' }}
+        continue-on-error: true
+        shell: powershell
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          $exe = (Resolve-Path -LiteralPath (Join-Path $build 'bin\Release\TestVulkanSponzaRenderGraph.exe')).Path
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          $out = "ci-out/p1-sponza/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $python) { $python = (Get-Command python3).Source }
+          & $python -B -m unittest Tools.RenderBaseline.test_p1_windows_sponza
+          if ($LASTEXITCODE -ne 0) { throw 'P1 Sponza CPU receipt tests failed' }
+          & $python -B Tools/RenderBaseline/run_p1_windows_sponza.py --binary $exe --expected-sha $env:GITHUB_SHA --out $out
+          if ($LASTEXITCODE -ne 0) { throw 'P1 Sponza lifecycle failed, see the per-run evidence' }
+          $report = Get-Content -Raw -Encoding UTF8 -LiteralPath "$out/report.json" | ConvertFrom-Json
+          if ($report.sha -cne $env:GITHUB_SHA -or $report.binary_sha256 -ne $hash -or
+              $report.status -ne 'observed' -or $report.runs.stress.cycles.Count -ne 20 -or
+              $report.runs.stress.vma.confirmed_in_flight_switches -ne 40) { throw 'Invalid P1 Sponza receipt' }
+          foreach ($sample in 'A','SC','Nanite','both','stress') {
+            if ($report.runs.$sample.status -ne 'observed') { throw "Missing P1 Sponza $sample" }
+          }
+          '- Vulkan Sponza shared linear maps, four policies and 20 cycles. No frozen V5 or performance sign-off.' |
+            Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload P1 Sponza evidence
+        if: ${{ always() && env.PRIMAL_PARITY_P1_SPONZA == '1' && steps.p1_sponza.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: p1-sponza-${{ github.sha }}-${{ github.run_attempt }}
+          path: ci-out/p1-sponza/${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: error
           retention-days: 14
 
@@ -796,6 +846,11 @@ jobs:
             $p1Status = '${{ steps.p1_player.outcome }}'
             $verdictParts += "p1-player=$p1Status"
             if ($p1Status -ne 'success') { $red = $true }
+          }
+          if ($env:PRIMAL_PARITY_P1_SPONZA -eq '1') {
+            $nativeStatus = '${{ steps.p1_sponza.outcome }}'
+            $verdictParts += "p1-sponza=$nativeStatus"
+            if ($nativeStatus -ne 'success') { $red = $true }
           }
           foreach ($result in @('analytic=${{ steps.gi_analytic.outcome }}', 'player=${{ steps.gi_player.outcome }}', 'two-room=${{ steps.gi_room.outcome }}', 'd3d12=${{ steps.gi_d3d12.outcome }}')) {
             Write-Output "[verdict] Dynamic GI $result"

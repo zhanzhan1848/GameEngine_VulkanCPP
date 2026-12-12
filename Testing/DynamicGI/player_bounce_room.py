@@ -125,7 +125,7 @@ def capture_environment(output, samples_per_receiver, receiver_spacing, frames, 
     return env
 
 
-def capture(player, directory, pose, run_name, samples_per_receiver=128, receiver_spacing=16, backend='vulkan'):
+def capture(player, directory, pose, run_name, samples_per_receiver=128, receiver_spacing=16, backend='vulkan', cycle_frames=0):
     world = directory/(pose+'-world')/'project.primalworld'
     output = directory / (pose + '-' + run_name)
     output.mkdir(parents=True)
@@ -135,14 +135,21 @@ def capture(player, directory, pose, run_name, samples_per_receiver=128, receive
     rois=['DeferredLighting/DeferredOutput@956,536,8,8','FusionIndirect/FusionIndirect@956,536,8,8',
           f'WorldBounceReference/WorldBounceIrradiance@{(columns-1)//2},{(rows-1)//2},2,2','GI.GBuffer/albedo@956,536,8,8',
           'GI.GBuffer/depth@956,536,8,8','GI.GBuffer/normal@956,536,8,8']
-    env = capture_environment(output, samples_per_receiver, receiver_spacing, '32,40', passes, rois)
+    env = capture_environment(output, samples_per_receiver, receiver_spacing,
+                              f'{cycle_frames + 32},{cycle_frames + 40}', passes, rois)
+    if cycle_frames:
+        env['PRIMAL_P1_PLAYER_ROOM_CYCLES'] = "20"
+    else:
+        env.pop('PRIMAL_P1_PLAYER_ROOM_CYCLES', None)
     log_path = output/'player.log'
     try:
         with log_path.open('w') as log:
             subprocess.run([player,'--backend',backend,'--world-gi','--debug','--offscreen','--fixed',
                             '--world',world,'--width','1920','--height','1080','--record',output/'final',
-                            '--record-frames','2','--record-every','39'],env=env,stdout=log,stderr=subprocess.STDOUT,
-                           timeout=180,check=True)
+                            '--record-frames','2','--record-every',str(cycle_frames + 39),
+                            *(['--dryrun',str(cycle_frames + 40)] if cycle_frames else [])],
+                           env=env,stdout=log,stderr=subprocess.STDOUT,
+                           timeout=480 if cycle_frames else 180,check=True)
         log=log_path.read_text(errors='replace')
         if backend == 'vulkan' and ('validation layers enabled' not in log or '[Vulkan validation] ERROR:' in log):
             raise ValueError(f'Expected clean Vulkan validation at {log_path}')
@@ -160,12 +167,12 @@ def capture(player, directory, pose, run_name, samples_per_receiver=128, receive
     return output
 
 
-def read_pixels(directory):
+def read_pixels(directory, cycle_frames=0):
     result = {}
     for label, resource in [('direct', 'DeferredLighting/DeferredOutput'),
                             ('indirect', 'FusionIndirect/FusionIndirect')]:
         rows = samples(directory, resource)
-        if sorted(rows) != [32, 40]:
+        if sorted(rows) != [cycle_frames + 32, cycle_frames + 40]:
             raise ValueError(f'Missing settled frames in {directory}')
         result[label] = [statistics.mean(channel) for channel in zip(*(rgb for rgb, _ in rows.values()))]
     pixels = rgba(directory / 'final/frame_0001.png', (1920, 1080))
@@ -209,15 +216,21 @@ if __name__ == '__main__':
     parser.add_argument('--backend', choices=('vulkan', 'metal', 'd3d12'), default='vulkan')
     parser.add_argument('--bounce-samples', type=int, choices=(64,128,256,512), default=128)
     parser.add_argument('--spacing', type=int, choices=(16,32,48,64), default=16)
+    parser.add_argument('--p1-room-cycles', type=int, choices=(20,), default=0,
+                        help='Run 20 ownership/quality cycles before the unchanged two-room quality gate')
     args = parser.parse_args()
+    if args.p1_room_cycles and (not args.player or any(os.getenv(k) != "1" for k in
+            ("PRIMAL_P1_PLAYER", "PRIMAL_P1_SC", "PRIMAL_P1_NANITE"))):
+        parser.error("room stress requires Player tracking and both candidates")
+    cycle_frames = 8 + 10 * args.p1_room_cycles if args.p1_room_cycles else 0
     root = args.directory.resolve()
     if args.exporter:
         prepare(args.exporter.resolve(), root)
     if args.player:
         results = {}
         for pose in CAMERAS:
-            output = capture(args.player.resolve(), root, pose, args.run_name, args.bounce_samples, args.spacing, args.backend)
-            results[pose] = read_pixels(output)
+            output = capture(args.player.resolve(), root, pose, args.run_name, args.bounce_samples, args.spacing, args.backend, cycle_frames)
+            results[pose] = read_pixels(output, cycle_frames)
             save(output / 'measurements.json', results[pose])
         reference_values = json.loads((root / 'reference.json').read_text())
         save(root / (args.run_name + '-measurements.json'), dict(measured=results, reference=reference_values))

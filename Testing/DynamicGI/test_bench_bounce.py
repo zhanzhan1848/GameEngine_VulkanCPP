@@ -133,6 +133,35 @@ class TestP1Timing(unittest.TestCase):
             code = bench.main(args)
         return code, calls
 
+    def test_retry_preserves_whole_missing_display_window_only(self):
+        options = ["--p1-case", "SC", "--p1-single", "--p1-window-attempts", "2"]
+        with tempfile.TemporaryDirectory() as tmp:
+            first = [True, False]
+            def broken_clock(text):
+                return text.replace("Displayed] id=130 ", "Dropped] id=130 ") if first.pop(0) else text
+            root = Path(tmp)
+            code, calls = self.drive(root, options, broken_clock)
+            self.assertEqual((code, len(calls)), (0, 2))
+            report = json.loads((root / "out/report.json").read_text())
+            self.assertTrue(report["within_budget"])
+            row = report["windows"][0]
+            self.assertEqual(row["discarded"][0]["capture"], "single-SC")
+            self.assertEqual(row["capture"], "single-SC-try2")
+            self.assertTrue((root / "out/single-SC/metrics.json").exists())
+            self.assertEqual(row["sample_counts"]["present"], 600)
+            self.assertEqual(row["p99_ms"]["gpu"], 11.5)
+        for bad, code in (("timing", 0), ("validation", 1)):
+            with tempfile.TemporaryDirectory() as tmp:
+                def change(text):
+                    if bad == "timing":
+                        return text.replace("elapsed_ns=11500000", "elapsed_ns=34000000")
+                    return text + "\\n[Vulkan validation] ERROR: rejected"
+                result, calls = self.drive(Path(tmp), options, change)
+                self.assertEqual((result, len(calls)), (code, 1))
+                if bad == "timing":
+                    report = json.loads((Path(tmp) / "out/report.json").read_text())
+                    self.assertFalse(report["within_budget"])
+
     def test_sun_freeze_rollup_and_noise_boundary(self):
         # 54c3e32f/bench-sun-legacy-abba-rollup.json. The first two entries
         # here are additional A/A controls and never enter either ABBA mean.

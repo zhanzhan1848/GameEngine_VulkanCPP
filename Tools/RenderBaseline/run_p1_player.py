@@ -15,10 +15,10 @@ import sys
 
 if __package__:
     from . import run_p1_native as native
-    from .run_p1_stress import FAILURE, SC_BYTES, POOL_BYTES
+    from .run_p1_stress import FAILURE, SC_BYTES, POOL_BYTES, SC_INDIRECT, WARMUP, STEPS
 else:
     import run_p1_native as native
-    from run_p1_stress import FAILURE, SC_BYTES, POOL_BYTES
+    from run_p1_stress import FAILURE, SC_BYTES, POOL_BYTES, SC_INDIRECT, WARMUP, STEPS
 
 DYNAMIC_GI = native.ROOT / "Testing/DynamicGI"
 SCRIPTS = {"lights": "player_graph_lights.py", "room": "player_bounce_room.py", "door": "player_door_response.py"}
@@ -87,12 +87,14 @@ def inspect_diagnostics(log: str, backend: str) -> tuple[dict, list[str]]:
             [f"{count}x {message}" for message, count in failures.items()])
 
 
-def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str) -> dict:
+def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str, cycles: int = 0) -> dict:
     log = path.read_text(encoding="utf-8", errors="replace")
     diagnostics, unmet = inspect_diagnostics(log, backend)
-    frames = FRAMES[suite]
+    if cycles and (case != "both" or suite != "room" or cycles != 20):
+        raise ValueError("cycling requires 20 combined-policy room rounds")
+    frames = FRAMES[suite] + (WARMUP + STEPS * cycles if cycles else 0)
     markers = [f"[player] active RHI backend={backend}", f"[player] world GI ready: {API[backend]} deferred,",
-               "[player] record summary: frames=2 rendered=40 " if suite == "room" else
+               f"[player] record summary: frames=2 rendered={frames} " if suite == "room" else
                f"[player] dryrun complete: {frames} frames"]
     if backend == "vulkan":
         markers.append("Initialized with validation layers enabled")
@@ -100,13 +102,19 @@ def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str
         markers.append("[WorldBounceReference] grid=30x17 cosine_samples=256 ")
     unmet.extend("missing " + marker for marker in markers if marker not in log)
     lines = re.findall(r"\[P1Player\] ([^\r\n]+)", log)
-    if len(lines) != len(EVENTS):
+    expected_events = [(EVENTS[0], 0), (EVENTS[1], 1)]
+    expected_events.extend(("switch_completed", WARMUP + index + 1) for index in range(STEPS * cycles))
+    expected_events.extend((event, frames) for event in EVENTS[2:])
+    if len(lines) != len(expected_events):
         unmet.append("incomplete or duplicated P1 Player evidence")
     sc, nanite = native.CASES[case]
     observations = {}
     fallback = None
     peaks = {"sc": 0, "nanite": 0}
-    for text, event, frame in zip(lines, EVENTS, (0, 1, frames, frames)):
+    switches = []
+    for text, (event, frame) in zip(lines, expected_events):
+        step = (frame - WARMUP - 1) % STEPS if event == "switch_completed" else None
+        sc, nanite = native.CASES["A" if step == 4 else case]
         fields = re.findall(r"(\w+)=([^\s]+)", text)
         row = dict(fields)
         if len(fields) != len(row) or row.get("event") != event or row.get("entry") != ("none" if not frame else entry):
@@ -123,7 +131,13 @@ def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str
                 unmet.append("Metal incorrectly claimed SC deferral")
             if fallback and "[P1] sc_on_demand requested=1 effective=0 atlas_ledger_live=6 " not in log:
                 unmet.append("no explicit legacy SC fallback")
-        if row.get("sc_effective") != int(sc and not fallback):
+        if cycles:
+            base = observations.get("initialized", row).get("scale_ppm")
+            if type(base) is not int or not base or row.get("scale_ppm") != (round(.75 * base) if step == 6 else base):
+                unmet.append(f"{event} frame {frame}: wrong render scale")
+            if row.get("debug_view") != (SC_INDIRECT if step in (0, 2) else 0):
+                unmet.append(f"{event} frame {frame}: wrong diagnostic")
+        if row.get("sc_effective") != int(sc and not fallback and step != 6):
             unmet.append(f"{event}: SC policy changed mid-run")
         for owner, size, count in (("sc", SC_BYTES, 6), ("nanite", POOL_BYTES, 1)):
             keys = tuple(owner + "_" + key for key in
@@ -139,15 +153,24 @@ def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str
             peaks[owner] = peak
             # A WorldLights diagnostic can require the whole atlas group even
             # with SC deferral enabled. A fallback must retain all six.
-            if event == "drained" or (owner == "nanite" and nanite):
+            if event == "drained" or (owner == "nanite" and nanite) or (owner == "sc" and step == 6):
                 allowed = (0,)
             elif owner == "sc" and row.get("sc_effective"):
-                allowed = (0,) if event == "initialized" else (0, count)
+                allowed = (0,) if event == "initialized" else (count,) if step in (0, 2) else (0, count)
             else:
                 allowed = (count,)
-            if live not in allowed or used != (size if live else 0) or (owner == "nanite" and nanite and peak):
+            if live not in allowed or used != (size if live else 0) or (owner == "nanite" and nanite and peak and (not cycles or frame < WARMUP + 5)):
                 unmet.append(f"unexpected {owner} allocation at {event}")
-        observations[event] = row
+        if step is not None:
+            switches.append(row)
+        else:
+            observations[event] = row
+    if cycles:
+        # Offscreen Player waits on every submission. Only the Sponza host
+        # can establish cross-frame in-flight overlap.
+        observations["completed_switches"] = switches
+        if peaks["nanite"] != POOL_BYTES or peaks["sc"] != SC_BYTES:
+            unmet.append("synchronous owner peak is not exactly one generation")
     return {"entry": entry, "sc_fallback": fallback, "snapshots": observations, "diagnostics": diagnostics,
             "log": str(path), "log_sha256": native.digest(path), "unmet": unmet}
 
@@ -220,12 +243,15 @@ def rerun(args: argparse.Namespace, name: str, suite: str, entry: str) -> list[s
                "--backend", args.backend, "--shader-root", str(args.shader_root), "--case", name,
                "--suite", suite, "--entry", "all" if entry == "paired" else entry,
                "--out", str(args.out) + f"-rerun-{name}-{suite}-{entry}"]
+    if args.room_cycles and name in ("all", "both") and suite in ("all", "room"):
+        command += ["--room-cycles", str(args.room_cycles)]
     if suite != "lights":
         command += ["--rooms", str(args.out / "inputs")]
     return command
 
 
 def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dict:
+    cycles = args.room_cycles if suite == "room" and name == "both" else 0
     label = f"{name}-{suite}-{entry}"
     directory = args.out / label
     directory.mkdir()
@@ -242,6 +268,8 @@ def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dic
         command += [str(base), "--player", str(args.binary), "--run-name", label]
         if suite == "room":
             command += ["--bounce-samples", "256", "--spacing", "64"]
+            if cycles:
+                command += ["--p1-room-cycles", str(cycles)]
     command += ["--backend", args.backend]
     result = {"case": name, "suite": suite, "entry": entry, "command": command,
               "environment": settings, "rerun_argv": rerun(args, name, suite, entry),
@@ -294,7 +322,7 @@ def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dic
     # failure and list unexecuted routes instead of hiding them behind it.
     for key, (path, route) in paths.items():
         try:
-            player = audit_player_log(path / "player.log", args.backend, name, route, suite)
+            player = audit_player_log(path / "player.log", args.backend, name, route, suite, cycles)
             result["players"][key] = player
             result["unmet"].extend(f"{key}: {issue}" for issue in player["unmet"])
         except (OSError, ValueError) as exc:
@@ -325,7 +353,11 @@ def main(argv: list[str] | None = None) -> int:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--rooms", type=Path, help="Existing dynamic-gi-room-inputs directory including door/")
     source.add_argument("--exporter", type=Path, help="PrimalBuild executable for one shared export")
+    parser.add_argument("--room-cycles", type=int, choices=(20,), default=0,
+                        help="Exercise both switches for 20 rounds before measuring the combined room cases")
     args = parser.parse_args(argv)
+    if args.room_cycles and (args.case not in ("both", "all") or args.suite not in ("room", "all")):
+        parser.error("--room-cycles requires the combined room cases")
     if args.suite != "lights" and not (args.rooms or args.exporter):
         parser.error("supply --rooms or --exporter for the static and dynamic room gates")
     if args.shader_root is None:
@@ -337,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--out must be new or empty")
     args.out.mkdir(parents=True, exist_ok=True)
     suites = list(SCRIPTS) if args.suite == "all" else [args.suite]
-    report = {"phase": "P1", "scope": "native_player_world_gi", "backend": args.backend,
+    report = {"phase": "P1", "scope": "native_player_world_gi", "backend": args.backend, "room_cycles": args.room_cycles,
               "p1_signed_off": False, "performance": "unmeasured", "physical_release": "unmeasured",
               "rerun_argv": rerun(args, args.case, args.suite, args.entry), "runs": {}, "status": "failed"}
     try:

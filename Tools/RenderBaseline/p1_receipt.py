@@ -26,6 +26,8 @@ _MODEL_TESTS = {"UnitP1OnDemandLifecycle", "UnitRHIResourceLedger",
 _BROWSER_CASES = {(mode, tier) for mode in (11, 12) for tier in EXPECTED_MODE12_SPP}
 _NANITE_FIELDS = set("lazy empty_bytes step generation page offset bytes source_digest "
                      "readback_digest upload draw visible albedo_equal allocations".split())
+_SC_TEST = "TestVulkanSurfaceCacheOptionalAtlases"
+_SC_ORDINALS = (2, 3)
 
 
 def _fingerprint(value: Any) -> str:
@@ -50,6 +52,13 @@ def _read_json(path: Path) -> dict | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _read_log(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return ""
 
 
 def _reject(receipt: dict, reason: str) -> None:
@@ -123,6 +132,49 @@ def _nanite_error(log: str, vk: dict) -> str:
     return ""
 
 
+def _sc_recovery_error(log: str, exit_code: int, vk: dict) -> str:
+    """Replay the isolated CTest -V process, including its validation and readback evidence."""
+    if type(exit_code) is not int or exit_code != 0 or not isinstance(log, str):
+        return f"Missing or unsuccessful {_SC_TEST} process"
+    results = re.findall(rf"^1/1 Test #(\d+): {_SC_TEST} \.+\s+Passed\b", log, re.MULTILINE)
+    if len(results) != 1 or re.search(r"\*\*\*Failed|Not Run|Skipped|[1-9]\d* tests failed", log, re.I):
+        return f"Expected exactly one successful {_SC_TEST}"
+    if re.search(r"validation disabled|validation requested but|debug messenger setup failed"
+                 r"|\[Vulkan validation\]\s+(?:WARN|ERROR)|validation error|VUID-|VK_ERROR_|GPU fault"
+                 r"|device (?:lost|removed|hung)|page fault|Double-free", log, re.I):
+        return "Vulkan validation or GPU failure during SC recovery"
+    # Bind each line to the test number. Reject partial output, extra cases
+    # and data spliced into a successful CTest log from another process.
+    prefix = results[0] + ": "
+    lines = [line.strip() for line in log.splitlines()]
+    devices = [line for line in lines if "[VulkanDevice] Picked physical device:" in line]
+    layers = [line for line in lines if "[VulkanDevice] Initialized" in line]
+    messengers = [line for line in lines if "[VulkanDevice] Debug messenger" in line]
+    drivers = [line for line in lines if "[VulkanDevice] Driver:" in line]
+    if devices != [prefix + f"[VulkanDevice] Picked physical device: {vk.get('adapter')}"]:
+        return "SC device differs from the Vulkan hardware probe"
+    if layers != [prefix + "[VulkanDevice] Initialized with validation layers enabled."]:
+        return "Missing or ambiguous SC validation enablement"
+    if messengers != [prefix + "[VulkanDevice] Debug messenger initialized."]:
+        return "Missing or ambiguous SC debug messenger initialization"
+    driver = vk.get("driver_version")
+    if (type(driver) is not int or not 0 <= driver < 2**32 or len(drivers) != 1
+            or not drivers[0].startswith(prefix + "[VulkanDevice] Driver: ")
+            or re.findall(r"\bdriver_version=(\S+)", drivers[0]) != [str(driver)]):
+        return "SC driver differs from the Vulkan hardware probe"
+    # The fixture reports a case only after a real fence wait, all 14 RGBA16F
+    # snapshots compare bit-for-bit, and every retired handle is reclaimed.
+    rows = [line for line in lines if "[SC recovery]" in line]
+    expected = [
+        prefix + f"[SC recovery] failAt={ordinal} rollback={ticket} cleared=6 "
+        f"valid=128 rejected=128 completed={ticket} retiring=0"
+        for ticket, ordinal in enumerate(_SC_ORDINALS, 1)
+    ]
+    if rows != expected:
+        return "Missing or invalid SC rollback, reconstruction readback or completion ticket"
+    return ""
+
+
 def _windows_error(receipt: dict, metrics: dict) -> str:
     raw = receipt.get("probes")
     if not isinstance(raw, dict) or receipt["identity"].get("artifact_fingerprint") != _fingerprint(raw):
@@ -146,6 +198,11 @@ def _windows_error(receipt: dict, metrics: dict) -> str:
         return error
     if not _valid_count(metrics.get("p1_nanite_steps_verified", {}), 10):
         return "Nanite verified count disagrees with eager and on-demand draws"
+    if error := _sc_recovery_error(raw.get("sc_recovery_log"), raw.get("sc_recovery_exit_code"), vk):
+        return error
+    recoveries = metrics.get("p1_sc_recoveries_verified", {})
+    if (not _valid_count(recoveries, len(_SC_ORDINALS)) or recoveries.get("source") != _SC_TEST):
+        return "SC verified count or source disagrees with Vulkan recovery evidence"
     samples = d3d.get("samples_ms")
     freq = d3d.get("queue_frequency_hz")
     if (type(freq) is not int or freq <= 0 or not isinstance(samples, list) or not samples
@@ -301,7 +358,7 @@ def hardware_smoke_error(receipt: dict) -> str:
 def build_p1_windows_gpu_receipt(
     *, sha: str, run_id: str, ctest_passed: list[str], ctest_rc: int,
     d3d12_data: dict | None, vulkan_data: dict | None, d3d12_rc: int, vulkan_rc: int,
-    nanite_log: str,
+    nanite_log: str, sc_recovery_log: str, sc_recovery_exit_code: int,
 ) -> dict:
     receipt = build_windows_gpu_receipt(
         sha=sha, run_id=run_id, d3d12_data=d3d12_data, vulkan_data=vulkan_data,
@@ -311,13 +368,16 @@ def build_p1_windows_gpu_receipt(
             'ctest --test-dir C:/b/p1 -C Release -R "^(' + "|".join(sorted(_MODEL_TESTS)) + ')$" '
             '--no-tests=error --output-junit C:/b/p1/lifecycle.xml && '
             'ctest --test-dir C:/b/p1 -C Release -V -R "^TestVulkanNaniteSmoke$" --no-tests=error && '
+            f'ctest --test-dir C:/b/p1 -C Release -V -R "^{_SC_TEST}$" --no-tests=error '
+            '--output-log sc-recovery-gpu.log && '
             'C:/b/p1/Tests/UnitTests/Release/UnitD3D12TimestampGpu.exe --out d3d12-timestamp.json && '
             'C:/b/p1/Tests/UnitTests/Release/UnitVulkanOffscreenSmoke.exe --prefer-hardware'
         ),
     )
     receipt["job"] = "p1-windows-gpu"
     receipt["probes"] = {"ctest_passed": ctest_passed, "d3d12": d3d12_data,
-                         "vulkan": vulkan_data, "nanite_log": nanite_log}
+                         "vulkan": vulkan_data, "nanite_log": nanite_log,
+                         "sc_recovery_log": sc_recovery_log, "sc_recovery_exit_code": sc_recovery_exit_code}
     receipt["identity"].update(
         phase="P1", scene="p1_models_and_hardware_probes",
         input_fingerprint=_fingerprint([sha, receipt["rerun_command"]]),
@@ -331,6 +391,12 @@ def build_p1_windows_gpu_receipt(
         receipt["metrics"].append(build_metric(
             metric="p1_nanite_steps_verified", unit="count", source="TestVulkanNaniteSmoke",
             sample_count=steps, statistic="count", value=steps,
+        ))
+    if not _sc_recovery_error(sc_recovery_log, sc_recovery_exit_code, vulkan_data or {}):
+        count = sc_recovery_log.count("[SC recovery]")
+        receipt["metrics"].append(build_metric(
+            metric="p1_sc_recoveries_verified", unit="count", source=_SC_TEST,
+            sample_count=count, statistic="count", value=count,
         ))
     error = hardware_smoke_error(receipt)
     if error:
@@ -377,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
     win.add_argument("--ctest-junit", required=True, type=Path)
     win.add_argument("--ctest-exit-code", type=int, required=True)
     win.add_argument("--nanite-log", required=True, type=Path)
+    win.add_argument("--sc-recovery-log", required=True, type=Path)
+    win.add_argument("--sc-recovery-exit-code", required=True, type=int)
     win.add_argument("--d3d12-json", required=True, type=Path)
     win.add_argument("--vulkan-json", required=True, type=Path)
     win.add_argument("--d3d12-exit-code", type=int, required=True)
@@ -390,13 +458,10 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "windows-gpu":
-        try:
-            nanite_log = args.nanite_log.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeError):
-            nanite_log = ""
         receipt = build_p1_windows_gpu_receipt(
             sha=args.sha, run_id=args.run_id,
-            nanite_log=nanite_log,
+            nanite_log=_read_log(args.nanite_log), sc_recovery_log=_read_log(args.sc_recovery_log),
+            sc_recovery_exit_code=args.sc_recovery_exit_code,
             ctest_passed=_read_ctest(args.ctest_junit), ctest_rc=args.ctest_exit_code,
             d3d12_data=_read_json(args.d3d12_json), vulkan_data=_read_json(args.vulkan_json),
             d3d12_rc=args.d3d12_exit_code, vulkan_rc=args.vulkan_exit_code,

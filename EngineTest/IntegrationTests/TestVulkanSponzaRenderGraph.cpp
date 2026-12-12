@@ -1318,10 +1318,15 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
     // touch RHI state and may not be thread-safe, so they stay on main
     // thread after the parallel decode phase completes.
     const u32 meshCount = (u32)sceneMeshes_.size();
+    // Like TestModularPipeline, share identical source textures inside this scene.
+    // This changes material array layer indices, so isolate the P1 comparison.
+    const bool shareLinear = EnvEnabled("PRIMAL_P1_SHARE_LINEAR_MAPS") &&
+        std::getenv("PRIMAL_P1_TRACE") && device_->GetPlatform() == RHIPlatform::Vulkan;
     struct DecodedTex {
         int width{0}, height{0};
         unsigned char* data{nullptr};
         bool valid{false};
+        std::string source;
     };
     std::vector<DecodedTex> decAlbedo(meshCount), decNormal(meshCount), decORM(meshCount);
     // §13/§14：per-mesh 平均色（方案 A 回退值）——stbi 释放前计算（此前
@@ -1330,10 +1335,15 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
 
     auto decodeJob = [&](u32 i, u32) {
         auto& meshInfo = sceneMeshes_[i];
-        auto decode = [](const std::string& path, DecodedTex& out) {
+        auto decode = [shareLinear](const std::string& path, DecodedTex& out) {
             if (path.empty()) return;
             out.data = stbi_load(path.c_str(), &out.width, &out.height, nullptr, 4);
             out.valid = (out.data != nullptr);
+            if (shareLinear && out.valid) {
+                std::error_code error;
+                const auto canonical = std::filesystem::canonical(path, error);
+                if (!error) out.source = canonical.generic_string();
+            }
         };
         decode(ResolveTexturePath(baseDir, meshInfo.diffuseTexturePath), decAlbedo[i]);
         // P1-C（sponza-gap-audit §4.4）: 法线完整性。Sponza.model 的
@@ -1389,6 +1399,13 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             DecodedTex rough, metal;
             decode(deriveSibling(kRoughSuf, 2), rough);
             decode(deriveSibling(kMetalSuf, 2), metal);
+            if (shareLinear && rough.valid && metal.valid &&
+                (rough.width != metal.width || rough.height != metal.height)) {
+                stbi_image_free(rough.data);
+                stbi_image_free(metal.data);
+                PRIMAL_LOG_STREAM(Error, "Render") << "[Sponza] mismatched roughness and metallic extents";
+                return;
+            }
             if (rough.valid || metal.valid) {
                 const int w = rough.valid ? rough.width : metal.width;
                 const int h = rough.valid ? rough.height : metal.height;
@@ -1401,7 +1418,11 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
                         out[px * 4 + 2] = metal.valid ? metal.data[px * 4 + 0] : 0;
                         out[px * 4 + 3] = 255;
                     }
-                    decORM[i] = {w, h, out, true};
+                    decORM[i] = {w, h, out, true, {}};
+                    // No valid filename contains NUL. Preserve order, including absent channels.
+                    if (shareLinear && (!rough.valid || !rough.source.empty()) &&
+                        (!metal.valid || !metal.source.empty()))
+                        decORM[i].source = rough.source + '\0' + metal.source;
                 }
             }
             if (rough.data) stbi_image_free(rough.data);
@@ -1437,6 +1458,24 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
     // The same diffuse image is referenced by many meshes. Share its GPU mip
     // chain and array layer, keeping the reference-only floor transform in the key.
     std::unordered_map<std::string, ResourceHandle> diffuseByPath[2];
+    // One device, one materialSampler_, same linear RGBA8 and full mip chain.
+    // Keep sRGB + floor correction, normal and ORM in distinct namespaces.
+    std::unordered_map<std::string, ResourceHandle> normalMaps, ormMaps;
+    auto uploadLinear = [&](const DecodedTex& decoded, auto& cache) -> ResourceHandle {
+        if (shareLinear && decoded.source.empty()) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[P1Sponza] unresolved linear source identity";
+            return handles::INVALID_RESOURCE;
+        }
+        if (shareLinear) {
+            const auto found = cache.find(decoded.source);
+            if (found != cache.end()) return found->second;
+        }
+        const auto texture = CreateTextureFromData(device_, decoded.width, decoded.height,
+                                                   decoded.data, DataFormat::RGBA8_UNorm);
+        if (shareLinear && texture != handles::INVALID_RESOURCE)
+            cache.emplace(decoded.source, texture);
+        return texture;
+    };
     u32 scaledFloorMeshes = 0;
     for (u32 i = 0; i < meshCount; ++i) {
         auto& meshInfo = sceneMeshes_[i];
@@ -1475,8 +1514,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
 
         ResourceHandle normalTex = handles::INVALID_RESOURCE;
         if (decNormal[i].valid) {
-            normalTex = CreateTextureFromData(
-                device_, decNormal[i].width, decNormal[i].height, decNormal[i].data);
+            normalTex = uploadLinear(decNormal[i], normalMaps);
         }
         if (normalTex == handles::INVALID_RESOURCE) {
             normalTex = fallbackNormal_;
@@ -1489,8 +1527,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
 
         ResourceHandle ormTex = handles::INVALID_RESOURCE;
         if (decORM[i].valid) {
-            ormTex = CreateTextureFromData(
-                device_, decORM[i].width, decORM[i].height, decORM[i].data);
+            ormTex = uploadLinear(decORM[i], ormMaps);
         }
         if (ormTex == handles::INVALID_RESOURCE) {
             ormTex = fallbackORM_;
@@ -1641,6 +1678,9 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
               << texFailed << " fallback; normal " << normalLoaded << " / "
               << normalFallback << "; ORM " << ormLoaded << " / "
               << ormFallback << std::endl;
+    if (shareLinear)
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P1Sponza] normal_sources=" << normalMaps.size()
+            << " orm_sources=" << ormMaps.size() << " format=RGBA8_UNorm shared_sampler=1";
     if (floorAlbedoScale != 1.0f) {
         std::cout << "[Part30.4] Floor albedo scale=" << floorAlbedoScale
                   << " meshes=" << scaledFloorMeshes << std::endl;

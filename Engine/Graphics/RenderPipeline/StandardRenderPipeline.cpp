@@ -2773,7 +2773,13 @@ void StandardRenderPipeline::InitializeSubsystems() {
     // 部署 Engine/Graphics/Metal/shaders 树，ResolveShaderPath 按 exe 目录
     // 命中）；桌面不变。
     forward_renderer_ = std::make_unique<ForwardSceneRenderer>();
-    forward_renderer_->Initialize(device_, render_width_, render_height_);
+    // The D3D12 World GI path registers meshes through FSR but draws them in
+    // the world graph. An explicit editor or VT request can still use FSR later.
+    const bool sceneRegistration = product_world_gi_ && !editor_mode_ &&
+                                   device_->GetPlatform() == RHIPlatform::D3D12;
+    forward_renderer_->Initialize(device_, render_width_, render_height_, DataFormat::BGRA8_UNorm,
+        sceneRegistration ? ForwardSceneRenderer::Startup::SceneRegistration
+                          : ForwardSceneRenderer::Startup::Full);
 }
 
 void StandardRenderPipeline::ShutdownSubsystems() {

@@ -431,6 +431,8 @@ if(ENABLE_VULKAN)
     set(_lifetime_dir "${CMAKE_CURRENT_BINARY_DIR}/LumenLifetimeMock")
     set(_lifetime_sources "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Lumen")
     set(_lifetime_modules)
+    set(_sc_fault_dir "${CMAKE_CURRENT_BINARY_DIR}/SurfaceCacheFault")
+    set(_sc_fault_modules)
     file(GLOB _lifetime_includes CONFIGURE_DEPENDS "${_lifetime_sources}/*.glsl"
         "${_lifetime_sources}/ShaderLib/*.glsl")
     foreach(_module IN ITEMS
@@ -438,10 +440,17 @@ if(ENABLE_VULKAN)
             "DDGITraceFinalize;ddgi_trace_finalize" "DDGIUpdateIrradiance;ddgi_update_irradiance"
             "DDGIUpdateDepth;ddgi_update_depth" "WRCTraceSDF;wrc_trace_sdf"
             "WRCTraceFinalize;wrc_trace_finalize" "WRCUpdateRadiance;wrc_update_radiance"
-            "WRCPrefilterIrradiance;wrc_prefilter_irradiance" "WRCCardInject;wrc_card_inject")
+            "WRCPrefilterIrradiance;wrc_prefilter_irradiance" "WRCCardInject;wrc_card_inject"
+            "SurfaceCachePageClear;surface_cache_page_clear"
+            "SurfaceCacheIndirectReconstruct;surface_cache_indirect_reconstruct")
         list(GET _module 0 _shader)
         list(GET _module 1 _entry)
-        set(_dest "${_lifetime_dir}/Engine/Graphics/Vulkan/shaders/Lumen")
+        if(_shader MATCHES "^SurfaceCache")
+            set(_fixture _sc_fault)
+        else()
+            set(_fixture _lifetime)
+        endif()
+        set(_dest "${${_fixture}_dir}/Engine/Graphics/Vulkan/shaders/Lumen")
         set(_source "${_lifetime_sources}/${_shader}.comp")
         set(_output "${_dest}/${_shader}.comp.spv")
         add_custom_command(OUTPUT "${_output}"
@@ -450,7 +459,7 @@ if(ENABLE_VULKAN)
                 --preamble-text "#extension GL_GOOGLE_include_directive : require"
                 "${_source}" -o "${_output}"
             DEPENDS "${_source}" ${_lifetime_includes} "${UNITTEST_GLSLANG}" VERBATIM)
-        list(APPEND _lifetime_modules "${_output}")
+        list(APPEND ${_fixture}_modules "${_output}")
     endforeach()
     add_executable(UnitLumenPassLifetime Graphics/TestLumenPassLifetime.cpp ${_lifetime_modules})
     target_include_directories(UnitLumenPassLifetime PRIVATE ${CMAKE_SOURCE_DIR}
@@ -459,6 +468,36 @@ if(ENABLE_VULKAN)
     add_test(NAME UnitLumenPassLifetime COMMAND UnitLumenPassLifetime)
     set_tests_properties(UnitLumenPassLifetime PROPERTIES WORKING_DIRECTORY "${_lifetime_dir}")
     set_target_properties(UnitLumenPassLifetime PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Tests/UnitTests")
+
+    add_executable(TestVulkanSurfaceCacheOptionalAtlases
+        RHI/Core/TestVulkanSurfaceCacheOptionalAtlases.cpp ${_sc_fault_modules})
+    target_include_directories(TestVulkanSurfaceCacheOptionalAtlases PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    target_link_libraries(TestVulkanSurfaceCacheOptionalAtlases PRIVATE Engine)
+    target_compile_definitions(TestVulkanSurfaceCacheOptionalAtlases PRIVATE ENABLE_VULKAN=1)
+    # CTest PASS_REGULAR_EXPRESSION alone overrides a nonzero process exit.
+    # Require the runtime's positive layer receipt AND a successful exit.
+    file(GENERATE OUTPUT "${_sc_fault_dir}/check.cmake" CONTENT [=[
+        execute_process(COMMAND "${TEST_EXE}" RESULT_VARIABLE result
+            OUTPUT_VARIABLE log ERROR_VARIABLE log)
+        message("${log}")
+        if(NOT result STREQUAL "0" OR NOT log MATCHES "Initialized with validation layers enabled")
+            message(FATAL_ERROR "Vulkan SC recovery failed or validation missing (exit ${result})")
+        endif()
+        if(log MATCHES "Vulkan validation. (WARN|ERROR)|validation disabled|debug messenger setup failed|VUID-|VK_ERROR_|Double-free")
+            message(FATAL_ERROR "Vulkan SC recovery reported a driver or validation failure")
+        endif()
+        foreach(ordinal IN ITEMS 2 3)
+            math(EXPR ticket "${ordinal} - 1")
+            if(NOT log MATCHES "failAt=${ordinal} rollback=${ticket} cleared=6 valid=128 rejected=128 completed=${ticket} retiring=0")
+                message(FATAL_ERROR "Missing SC recovery result for texture ${ordinal}")
+            endif()
+        endforeach()
+    ]=])
+    add_test(NAME TestVulkanSurfaceCacheOptionalAtlases COMMAND "${CMAKE_COMMAND}"
+        "-DTEST_EXE=$<TARGET_FILE:TestVulkanSurfaceCacheOptionalAtlases>" -P "${_sc_fault_dir}/check.cmake")
+    set_tests_properties(TestVulkanSurfaceCacheOptionalAtlases PROPERTIES
+        WORKING_DIRECTORY "${_sc_fault_dir}" TIMEOUT 60)
 
     set(METAL_SHADERS_SRC ${CMAKE_SOURCE_DIR}/Engine/Graphics/Metal/shaders)
     if(EXISTS "${METAL_SHADERS_SRC}")

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Graphics/RenderPipeline/StandardRenderPipeline.h"
+#include "Graphics/RenderPipeline/ResourceLifetimeCycle.h"
 #include "Graphics/Nanite/NaniteStreamingManager.h"
 #include "Graphics/Lumen/GIWarmup.h"
 
@@ -22,8 +22,9 @@ class ResourceLifetimeCapture {
     u32 cycles_{}, cycle_{}, step_{};
     bool timing_{}, tracking_{}, indirectRecovery_{};
     u32 recoveryGIFrame_{};
-    graphics::RenderPipelineSettings previous_{};
-    static constexpr u32 warmup = 8, steps = 10;
+    using Cycle = graphics::diagnostics::ResourceLifetimeCycle;
+    Cycle script_;
+    static constexpr u32 warmup = Cycle::warmup, steps = Cycle::steps;
     // The N-2 lighting source needs two fresh slots, then exercise two
     // complete V5 stride-4 refresh periods before releasing this generation.
     static constexpr u32 recoveryWarmup = 120, recoveryOn = 10, recoveryGenerations = 3;
@@ -161,30 +162,7 @@ public:
         cycle_ = 1 + u32((submitted - warmup) / steps);
         step_ = u32((submitted - warmup) % steps);
         if (cycle_ > cycles_) std::_Exit(7);
-        switch (step_) {
-        case 0: case 2:
-            pipeline.SetPassDebugView(u32(PassDebugView::SCIndirect));
-            break;
-        case 1: case 3:
-            pipeline.SetPassDebugView(u32(PassDebugView::Off));
-            pipeline.SetEditorMode(false);
-            break;
-        case 4: pipeline.SetP1CandidateConfig({false, false}); break;
-        case 5: pipeline.SetP1CandidateConfig({true, true}); break;
-        case 6: {
-            previous_ = pipeline.GetSettings();
-            auto low = previous_;
-            low.quality.enable_ddgi = low.quality.enable_surface_cache = false;
-            low.quality.enable_screen_probes = low.quality.enable_ssgi = low.quality.enable_ssr = false;
-            low.quality.render_scale *= 0.75f;
-            pipeline.UpdateSettings(low);
-            break;
-        }
-        case 7:
-            pipeline.UpdateSettings(previous_);
-            pipeline.ResetComparisonGIHistory();
-            break;
-        }
+        script_.Apply(pipeline, step_);
     }
 
     void AfterSubmit(graphics::StandardRenderPipeline& pipeline, u32 slot, graphics::rhi::SyncHandle fence, bool ok) {

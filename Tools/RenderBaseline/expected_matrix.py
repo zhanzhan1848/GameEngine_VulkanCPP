@@ -176,10 +176,10 @@ def _p1_jobs(
             "expected_os": "windows",
             "expected_adapter_kind": "hardware",
             "required_evidence": ["p1_lifecycle_unit_passed", "d3d12_gpu_ms", "vulkan_offscreen_pixels_verified",
-                                  "p1_nanite_steps_verified"],
+                                  "p1_nanite_steps_verified", "p1_sc_recoveries_verified"],
             "qualification_status": "pending_aa" if windows_gpu_available else "pending_runner",
             "aa_status": "pending_aa",
-            "reason": "Windows lifecycle tests, D3D12 timestamps, Vulkan offscreen and Nanite page draw readbacks",
+            "reason": "Windows lifecycle tests, D3D12 timestamps, Vulkan offscreen, Nanite page draws and SC recovery readbacks",
         },
         {
             "job": "p1-webgpu-browser",

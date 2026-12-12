@@ -173,12 +173,14 @@ def main(argv=None):
     parser.add_argument("--p1-sun-legacy", action="store_true",
                         help="With --p1-case, run the frozen static legacy vs world-probes single-sun gate")
     parser.add_argument("--asset-dir", type=Path, help="P1 Sponza asset directory")
+    parser.add_argument("--p1-window-attempts", type=int, choices=range(1, 5), default=1,
+                        help="Wait for an idle engine and repeat only windows with overlap or invalid display data")
     parser.add_argument("--p1-timeout", type=int, default=600, help="Seconds per P1 process")
     parser.add_argument("--frames", type=int, default=723, help="120 warmup frames, then up to 600 measured and 3 for fence retirement")
     args = parser.parse_args(argv)
     if args.p1_case:
         allowed = {"output", "binary", "shader_root", "asset_dir", "moving_camera", "p1_case",
-                   "p1_single", "p1_timeout", "mode", "frames", "p1_sun_legacy"}
+                   "p1_single", "p1_timeout", "mode", "frames", "p1_sun_legacy", "p1_window_attempts"}
         changed = [name for name, value in vars(args).items()
                    if name not in allowed and value != parser.get_default(name)]
         if changed or args.frames != 723 or args.p1_timeout <= 0:
@@ -192,7 +194,7 @@ def main(argv=None):
         if args.p1_single and args.p1_case == "all":
             parser.error("--p1-single requires one case")
         return run_p1(args)
-    if not args.mode or args.p1_single or args.asset_dir or args.p1_sun_legacy:
+    if not args.mode or args.p1_single or args.asset_dir or args.p1_sun_legacy or args.p1_window_attempts != 1:
         parser.error("--mode is required outside P1. P1 options and --asset-dir require --p1-case")
     if not 124 <= args.frames <= 747:
         parser.error("need 124..747 frames")
@@ -487,6 +489,10 @@ def sun_observation(log, config, metrics, policy):
     return {"render_contract": contract, "screen_probes": metrics["screen_probes"]}
 
 
+class IneligibleTimingWindow(ValueError):
+    """Only an external overlap or invalid physical display record can be retried."""
+
+
 def p1_window(log, config, run, metrics, sun=None):
     """Require both pre-warmup and post-warmup policy observations from this process."""
     from Tools.RenderBaseline import run_p1_native as native
@@ -510,8 +516,6 @@ def p1_window(log, config, run, metrics, sun=None):
             re.search(r"llvmpipe|lavapipe|swiftshader|software", scene["adapter"], re.I)):
         raise ValueError("unidentified or software Vulkan adapter")
     scene["driver"] = driver[1]
-    if run["hardware_window"]["overlapping_engine_processes"]:
-        raise ValueError("overlapping rendering processes during P1 window")
     if not metrics["valid_frame_window"] or metrics["expected"] != 600:
         raise ValueError("incomplete or invalid 600-frame CPU/GPU window")
     display = metrics["physical_display"]
@@ -520,10 +524,12 @@ def p1_window(log, config, run, metrics, sun=None):
         samples["bounce"] = metrics["gpu_ms"]["WorldBounceReference"]
     if display["valid"] and display["interval_ms"]:
         samples["present"] = display["interval_ms"]
-    elif sun is None:
-        raise ValueError("physical display timing unavailable or incomplete")
     if any(d["samples"] != 600 or not math.isfinite(d["p95"]) or d["p95"] <= 0 for d in samples.values()):
         raise ValueError("missing or invalid P1 time samples")
+    if run["hardware_window"]["overlapping_engine_processes"]:
+        raise IneligibleTimingWindow("overlapping rendering processes during P1 window")
+    if sun is None and "present" not in samples:
+        raise IneligibleTimingWindow("physical display timing unavailable or incomplete")
     return scene, {k: d["p95"] for k, d in samples.items()}
 
 
@@ -586,7 +592,8 @@ def run_p1(args):
               "process_check": "sampled concurrent engine processes, not system-wide GPU utilization",
               "rerun_command": shlex.join([sys.executable, str(Path(__file__).resolve()), str(root) + "-rerun",
                   "--binary", str(binary), "--shader-root", str(workdir), "--asset-dir", str(scene),
-                  "--p1-case", args.p1_case, "--p1-timeout", str(args.p1_timeout)]
+                  "--p1-case", args.p1_case, "--p1-timeout", str(args.p1_timeout),
+                  "--p1-window-attempts", str(args.p1_window_attempts)]
                   + (["--moving-camera"] if args.moving_camera else []) + (["--p1-single"] if args.p1_single else [])
                   + (["--p1-sun-legacy"] if sun else []) + (["--mode", args.mode] if sun and args.p1_single else []))}
     if sun:
@@ -620,24 +627,53 @@ def run_p1(args):
             settings = dict(config, PRIMAL_P1_SC=str(int(sc)), PRIMAL_P1_NANITE=str(int(nanite)))
             if sun:
                 settings = sun_settings(settings, mode)
-            print(f"P1 {report['trajectory']} {folder}", flush=True)
-            run, metrics, log = capture_window(args, settings, scene, workdir, binary,
-                                               ["FrameCommandBuffer"] if sun else ["FrameCommandBuffer", "WorldBounceReference"])
-            for key in ("binary_sha256", "model_sha256", "lights_sha256", "vulkan_shader_manifest_sha256"):
-                if report.setdefault(key, run[key]) != run[key]:
-                    raise ValueError(f"{key} changed during P1 series")
-            if native.digest(cache) != report["sdf_sha256"]:
-                raise ValueError("host changed V5 cache")
-            if sun:
-                entry["policy"] = sun_policy(log, settings)
-                entry["display_status"] = "measured" if metrics["physical_display"]["valid"] else "unavailable"
-            observed, p95 = p1_window(log, settings, run, metrics, entry.get("policy"))
+            for attempt in range(1, args.p1_window_attempts + 1):
+                if args.p1_window_attempts > 1:
+                    idle_deadline = time.monotonic() + args.p1_timeout
+                    while other_engine_processes(-1):
+                        if time.monotonic() >= idle_deadline:
+                            raise ValueError("no idle engine window within the timeout")
+                        time.sleep(2)
+                # Preserve the entire ineligible capture. Never replace individual
+                # frames, a slow measurement or a failed workload/validation check.
+                args.output = root / (folder if attempt == 1 else f"{folder}-try{attempt}")
+                entry["capture"] = str(args.output.relative_to(root))
+                print(f"P1 {report['trajectory']} {folder}", flush=True)
+                run, metrics, log = capture_window(args, settings, scene, workdir, binary,
+                                                   ["FrameCommandBuffer"] if sun else ["FrameCommandBuffer", "WorldBounceReference"])
+                for key in ("binary_sha256", "model_sha256", "lights_sha256", "vulkan_shader_manifest_sha256"):
+                    if report.setdefault(key, run[key]) != run[key]:
+                        raise ValueError(f"{key} changed during P1 series")
+                if native.digest(cache) != report["sdf_sha256"]:
+                    raise ValueError("host changed V5 cache")
+                if sun:
+                    entry["policy"] = sun_policy(log, settings)
+                    entry["display_status"] = "measured" if metrics["physical_display"]["valid"] else "unavailable"
+                try:
+                    observed, p95 = p1_window(log, settings, run, metrics, entry.get("policy"))
+                    break
+                except IneligibleTimingWindow as error:
+                    entry.setdefault("discarded", []).append({"capture": entry["capture"], "reason": str(error)})
+                    native.write_json(root / "report.json", report)
+                    if attempt == args.p1_window_attempts:
+                        raise
+                    print(f"Retaining invalid window {entry['capture']}: {error}", flush=True)
             if report.setdefault("scene", observed) != observed:
                 raise ValueError("Vulkan device, driver or scene changed during P1 series")
-            entry.update(status="measured", p95_ms=p95, near_far_updates=metrics["near_far_updates"])
+            distributions = {"cpu": metrics["host_ms"]["render_cpu_ms"], "gpu": metrics["gpu_ms"]["FrameCommandBuffer"],
+                             "bounce": metrics["gpu_ms"].get("WorldBounceReference"),
+                             "present": metrics["physical_display"].get("interval_ms")}
+            entry.update(status="measured", p95_ms=p95, near_far_updates=metrics["near_far_updates"],
+                         p99_ms={k: distributions[k]["p99"] for k in p95},
+                         sample_counts={k: distributions[k]["samples"] for k in p95})
+            if not sun:
+                entry["over_33_33_ms"] = [k for k in ("cpu", "gpu", "present") if p95[k] > 33.33]
             native.write_json(root / "report.json", report)
             print(f"{folder} p95_ms={p95}", flush=True)
         report["status"] = "measured"
+        if not sun:
+            report["budget_ms"] = 33.33
+            report["within_budget"] = all(not row["over_33_33_ms"] for row in report["windows"])
         if sun and not args.p1_single:
             report["comparisons"] = sun_comparisons(report["windows"])
             gates = {r["gate"] for r in report["comparisons"].values()}

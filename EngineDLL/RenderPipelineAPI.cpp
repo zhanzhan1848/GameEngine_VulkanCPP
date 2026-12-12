@@ -6,6 +6,7 @@
 #include "CommonHeaders.h"
 #include "Graphics/RenderPipeline/RenderPipeline.h"
 #include "Graphics/RenderPipeline/StandardRenderPipeline.h"
+#include "Graphics/RenderPipeline/ResourceLifetimeCycle.h"
 #include "Graphics/RenderPipeline/StreamingMesh.h"
 #include "Graphics/Fluid/OceanMesh.h"
 #include "Graphics/Fluid/LiquidMesh.h"
@@ -715,6 +716,10 @@ struct PlayerResourceTracking {
     rhi::SyncHandle fence{rhi::handles::INVALID_SYNC};
     bool failed{};
     const char* entry{"none"};
+    using Cycle = primal::graphics::diagnostics::ResourceLifetimeCycle;
+    Cycle script;
+    u32 cycles{};
+    static constexpr u32 maxCycles = 20;
 
     static bool Enabled(const char* key) {
         const char* value = std::getenv(key);
@@ -733,6 +738,8 @@ struct PlayerResourceTracking {
         const auto& pages = ledger.GetOwnerStats(rhi::ResourceOwner::Nanite);
         PRIMAL_LOG_STREAM(Info, "Render") << "[P1Player] event=" << event << " entry=" << entry
             << " frame=" << pipeline.GetFrameCount() << " submitted=" << timeline.Submitted()
+            << " debug_view=" << pipeline.GetPassDebugView()
+            << " scale_ppm=" << u32(pipeline.GetSettings().quality.render_scale * 1000000.f + 0.5f)
             << " completed=" << timeline.Completed() << " failed=" << int(failed)
             << " sc_requested=" << int(receipt.requestedOnDemandSurfaceCache)
             << " sc_effective=" << int(receipt.effectiveOnDemandSurfaceCache)
@@ -747,7 +754,7 @@ struct PlayerResourceTracking {
             << std::endl;
     }
 
-    bool Begin(const StandardRenderPipeline& pipeline, const char* graphEntry) {
+    bool Begin(StandardRenderPipeline& pipeline, const char* graphEntry) {
         entry = graphEntry;
         const auto& timeline = pipeline.ResourceSubmissions();
         if (failed || timeline.Pending() || timeline.Submitted() != pipeline.GetFrameCount() ||
@@ -755,6 +762,11 @@ struct PlayerResourceTracking {
             failed = true;
             Observe(pipeline, "record_refused");
             return false;
+        }
+        if (cycles && timeline.Submitted() >= Cycle::warmup) {
+            const u64 offset = timeline.Submitted() - Cycle::warmup;
+            if (offset < cycles * Cycle::steps)
+                script.Apply(pipeline, u32(offset % Cycle::steps));
         }
         return true;
     }
@@ -769,6 +781,8 @@ struct PlayerResourceTracking {
             return false;
         }
         if (!previous) Observe(pipeline, "first_completed");
+        if (cycles && previous >= Cycle::warmup && previous < Cycle::warmup + cycles * Cycle::steps)
+            Observe(pipeline, "switch_completed");
         return true;
     }
 };
@@ -1207,6 +1221,11 @@ static u32 CreateOwnedPipeline(u64 device_handle, bool world_gi) {
             delete pipeline;
             return 0;
         }
+        if (const char* rounds = std::getenv("PRIMAL_P1_PLAYER_ROOM_CYCLES");
+            rounds && !std::strcmp(rounds, "20") &&
+            pipeline->GetP1CandidateConfigRequested().onDemandSurfaceCache &&
+            pipeline->GetP1CandidateConfigRequested().onDemandNanite)
+            g_player_tracking.cycles = PlayerResourceTracking::maxCycles;
         g_player_tracking.Observe(*pipeline, "initialized");
     }
     g_owned_pipeline = pipeline;

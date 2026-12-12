@@ -37,6 +37,8 @@ on:
       - "EngineTest/IntegrationTests/CMakeLists.txt"
       - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp"
       - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCachePageClear.comp"
+      - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCacheIndirectReconstruct.comp"
+      - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCacheData.glsl"
       - "Testing/DynamicGI/**"
       - "Tools/RenderBaseline/**"
       - ".github/workflows/render-p0-baseline.yml"
@@ -59,6 +61,8 @@ on:
       - "EngineTest/IntegrationTests/CMakeLists.txt"
       - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp"
       - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCachePageClear.comp"
+      - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCacheIndirectReconstruct.comp"
+      - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCacheData.glsl"
       - "Testing/DynamicGI/**"
       - "Tools/RenderBaseline/**"
       - ".github/workflows/render-p0-baseline.yml"
@@ -86,7 +90,7 @@ jobs:
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Run P0/P1 Python schema/parser/aggregator & fault-injection tests
-        run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v
+        run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_p1_windows_sponza.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v
 
       - name: Run P0 WebGPU browser config unit tests
         run: node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
@@ -229,7 +233,7 @@ jobs:
                           status=MetricStatus.OK,
                       )
                   ],
-                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v",
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_p1_windows_sponza.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v",
               }
               Path("out/prepare/prepare-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
@@ -269,7 +273,7 @@ jobs:
                           status=MetricStatus.OK,
                       )
                   ],
-                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v",
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Tools/RenderBaseline/test_p1_player.py Tools/RenderBaseline/test_p1_windows_sponza.py Tools/RenderBaseline/test_dawn_native_receipt.py Tools/RenderBaseline/test_webgpu_deployment.py Testing/DynamicGI/sponza_reference_receivers/test_p1_receivers.py Testing/DynamicGI/test_bench_bounce.py -v",
               }
               Path("out/p1-prepare/p1-prepare-receipt.json").write_text(
                   json.dumps(p1_receipt, indent=2) + "\n", encoding="utf-8"
@@ -1462,6 +1466,7 @@ jobs:
             UnitSurfaceCacheOptionalAtlases `
             TestNaniteStreamingManager `
             TestVulkanNaniteSmoke `
+            TestVulkanSurfaceCacheOptionalAtlases `
             UnitP1OnDemandLifecycle `
             UnitRHIResourceLedger `
             UnitD3D12TimestampGpu `
@@ -1490,6 +1495,12 @@ jobs:
           $naniteRc = $LASTEXITCODE
           $naniteOutput | Out-File $naniteLog -Encoding utf8 -Width 4096
           if ($naniteRc -ne 0) { $ctestRc = $naniteRc }
+
+          # Keep CTest's unwrapped stdout/stderr for both SC recovery cases.
+          $scLog = Join-Path (Get-Location).Path "$env:P1_RESULTS/sc-recovery-gpu.log"
+          & ctest --test-dir $build -C Release -V -R '^TestVulkanSurfaceCacheOptionalAtlases$' `
+            --no-tests=error --timeout 90 --output-log $scLog
+          $scRc = $LASTEXITCODE
 
           $d3d12Exe = @(
             (Join-Path $build 'Tests\UnitTests\Release\UnitD3D12TimestampGpu.exe'),
@@ -1528,6 +1539,8 @@ jobs:
             --sha $env:SHA `
             --run-id $env:RUN_ID `
             --nanite-log $naniteLog `
+            --sc-recovery-log $scLog `
+            --sc-recovery-exit-code $scRc `
             --ctest-junit $junit `
             --ctest-exit-code $ctestRc `
             --d3d12-exit-code $d3d12Rc `

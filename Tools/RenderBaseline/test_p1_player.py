@@ -81,6 +81,44 @@ class TestP1Player(unittest.TestCase):
                     self.assertEqual(receipt["sc_fallback"], backend == "metal" and case in ("SC", "both"))
                     self.assertEqual(receipt["snapshots"]["drained"]["completed"], 40)
 
+    def test_room_cycle_requires_all_fences_switches_and_restoration(self):
+        log = log_text("vulkan")
+        lines = log.replace("rendered=40", "rendered=248").splitlines()
+        template = next(line for line in lines if "event=first_completed " in line)
+        samples = []
+        for frame in [0, 1, *range(9, 209), 248, 248]:
+            step = (frame - 9) % 10 if 9 <= frame <= 208 else None
+            event = {0: "initialized", 1: "first_completed", 248: "drained" if len(samples) == 203
+                     else "before_shutdown"}.get(frame, "switch_completed")
+            data = dict(item.split("=", 1) for item in template.split()[1:])
+            data.update(event=event, entry="none" if not frame else "internal",
+                        frame=frame, submitted=frame, completed=frame,
+                        debug_view=21 if step in (0, 2) else 0,
+                        scale_ppm=1500000 if step == 6 else 2000000,
+                        sc_requested=int(step != 4), nanite_requested=int(step != 4),
+                        nanite_effective=int(step != 4), sc_effective=int(step not in (4, 6)))
+            if step in (0, 2, 4):
+                data.update(sc_live=6, sc_bytes=player.SC_BYTES)
+            if step == 4:
+                data.update(nanite_live=1, nanite_bytes=player.POOL_BYTES)
+            data.update(sc_peak_bytes=player.SC_BYTES if frame >= 9 else 0,
+                        nanite_peak_bytes=player.POOL_BYTES if frame >= 13 else 0)
+            samples.append("[P1Player] " + " ".join(f"{k}={v}" for k, v in data.items()))
+        text = "\n".join([line for line in lines if "[P1Player]" not in line] + samples)
+        path = self.root / "log"
+        def parse(value):
+            path.write_text(value)
+            return player.audit_player_log(path, "vulkan", "both", "internal", "room", 20)
+        valid = parse(text)
+        self.assertEqual(valid["unmet"], [])
+        self.assertEqual(len(valid["snapshots"]["completed_switches"]), 200)
+        for old, new in (("completed=100 ", "completed=99 "), ("debug_view=21", "debug_view=0"),
+                         ("scale_ppm=1500000", "scale_ppm=2000000"), ("nanite_live=1", "nanite_live=0"),
+                         ("frame=248 ", "frame=40 "), (samples[88], ""), ("sc_live=6", "sc_live=0"),
+                         ("sc_retiring=0", "sc_retiring=1"), ("scale_ppm=2000000", "scale_ppm=nan")):
+            with self.subTest(old=old):
+                self.assertTrue(parse(text.replace(old, new, 1))["unmet"])
+
     def test_failure_and_missing_workload(self):
         log = log_text()
         for old, new in (

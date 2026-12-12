@@ -39,7 +39,7 @@
       "artifact": "p1-windows-gpu",
       "gate": "run_windows_gpu",
       "default_routed": false,
-      "required_evidence": ["p1_lifecycle_unit_passed", "d3d12_gpu_ms", "vulkan_offscreen_pixels_verified", "p1_nanite_steps_verified"]
+      "required_evidence": ["p1_lifecycle_unit_passed", "d3d12_gpu_ms", "vulkan_offscreen_pixels_verified", "p1_nanite_steps_verified", "p1_sc_recoveries_verified"]
     },
     {
       "job": "p1-webgpu-browser",
@@ -66,7 +66,8 @@
     "wrong_run_id",
     "incomplete_ctest_execution",
     "missing_d3d12_samples_or_partial_vulkan_readback",
-    "incomplete_nanite_page_draw_or_corrupt_page_control"
+    "incomplete_nanite_page_draw_or_corrupt_page_control",
+    "missing_sc_rollback_reconstruction_or_completion"
   ],
   "signoff": {
     "field": "p1_signed_off",
