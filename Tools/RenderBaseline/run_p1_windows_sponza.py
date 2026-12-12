@@ -358,7 +358,8 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
                     PRIMAL_SPONZA_WATCHDOG_SECS="300")
     if args.backend == "d3d12":
         settings.update(RHI_TEST_PLATFORM="d3d12", PRIMAL_P1_D3D12_SCENE="1", PRIMAL_D3D12_VALIDATION="1",
-                        PRIMAL_D3D12_ERROR_LOG="1", PRIMAL_P1_D3D12_TWIN_AUDIT="1", PRIMAL_D3D12_MEASURED_GEOMETRY="1",
+                        PRIMAL_D3D12_ERROR_LOG="1", PRIMAL_P1_D3D12_EXACT_NANITE="1",
+                        PRIMAL_P1_D3D12_TWIN_AUDIT="1", PRIMAL_D3D12_MEASURED_GEOMETRY="1",
                         PRIMAL_WORLD_LIGHTS="1", PRIMAL_LIGHT_SHADOW_PAGES="16",
                         PRIMAL_WORLD_BOUNCE_SPACING="64", PRIMAL_WORLD_BOUNCE_REUSE="1",
                         PRIMAL_WORLD_BOUNCE_SAMPLES="256")

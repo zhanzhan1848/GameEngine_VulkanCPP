@@ -734,6 +734,9 @@ void D3D12Device::reportDeviceRemoval(HRESULT reason) {
 
 void d3d12::twin_audit::Publish() {
     if (auto* trace = d3d12::twin_audit::Active()) {
+        trace->ReportPage([](const std::string& row) {
+            PRIMAL_LOG_STREAM(Info, "RHI.D3D12") << "[P1PageCS] " << row << std::endl;
+        });
         trace->Report([](const std::string& row) {
             PRIMAL_LOG_STREAM(Info, "RHI.D3D12") << "[P1Twin] " << row << std::endl;
         });
@@ -2080,9 +2083,10 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                 trace->Unknown();
                 return;
             }
-            trace->Write(write.dstSet, d3d12::twin_audit::Location(*set),
-                {request, write.dstBinding, element, row.count, row.mainOffset + element,
-                 row.mainType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV, row.twin, image, written});
+            d3d12::twin_audit::View view{request, write.dstBinding, element, row.count, row.mainOffset + element,
+                row.mainType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV, row.twin, image, written};
+            view.cbv = row.mainType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+            trace->Write(write.dstSet, d3d12::twin_audit::Location(*set), view);
         };
         auto writeMainRow =
             [&](const d3d12::D3D12DescriptorSetLayout::BindingClass& rowInfo) {
@@ -2132,6 +2136,7 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                                 << write.dstSet << " binding=" << write.dstBinding << " offset=" << bi.offset
                                 << " range=" << bi.range << " size=" << buffer->GetBufferDesc().size
                                 << " nativeWidth=" << nativeWidth << " address=" << address << std::endl;
+                            viewWritten = false;
                             native->CreateConstantBufferView(nullptr, dst);
                             break;
                         }

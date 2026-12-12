@@ -43,8 +43,19 @@
 // u32/u64（自包含；对齐 D3D12Abi.h 的 "Common/PrimitiveTypes.h" 引法，
 // Engine/ 与 Engine/Common/ 两个 include 根由构建系统注入）。
 #include "Common/PrimitiveTypes.h"
+#include "../../Core/RHITypes.h"
 
 namespace primal::graphics::rhi::d3d12 {
+
+// Scalar compute layouts only. A lone readonly flag cannot prove which
+// register a legacy cross-compiled shader consumes (e.g. DDGI u14).
+inline bool UsesExactComputeView(const DescriptorSetLayoutBinding& b) {
+    return b.flags == DescriptorBindingFlags::ExactAccess && b.descriptorCount == 1 &&
+           b.stageFlags == ShaderStage::Compute &&
+           (b.descriptorType == DescriptorType::StorageBuffer ||
+            b.descriptorType == DescriptorType::SampledImage ||
+            b.descriptorType == DescriptorType::SampledDepthImage);
+}
 
 // The RHI accepts 0 or UINT64_MAX for the remaining logical buffer. Resolve the
 // range before rounding, then check the native (padded) allocation bounds.

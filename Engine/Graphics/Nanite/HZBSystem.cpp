@@ -1,4 +1,5 @@
 #include "HZBSystem.h"
+#include "NaniteComputeAccess.h"
 #include "../RHI/Core/RHIDevice.h"
 #include "../RHI/Core/RHICommand.h"
 #include "../RHI/Core/RHIMath.h"
@@ -186,6 +187,8 @@ bool HZBSystem::CreateHZBComputePipeline() {
             { 1, rhi::DescriptorType::StorageImage, 1, rhi::ShaderStage::Compute, nullptr }
         };
         mipBindings[0].unfilterableFloat = true; // source is R32Float (UnfilterableFloat in WebGPU)
+        if (ExactNaniteComputeViews(platform))
+            mipBindings[0].flags = rhi::DescriptorBindingFlags::ExactAccess; // t0, output is u1
         mipBindings[1].format = rhi::DataFormat::R32_Float;  // HZBMip: texture_storage_2d<r32float, write>
         rhi::DescriptorSetLayoutDesc mipLayoutDesc{ 2, mipBindings };
         hzb_descriptor_layout_ = device_->CreateDescriptorSetLayout(mipLayoutDesc);
@@ -206,6 +209,8 @@ bool HZBSystem::CreateHZBComputePipeline() {
             { 0, rhi::DescriptorType::SampledDepthImage, 1, rhi::ShaderStage::Compute, nullptr },
             { 1, rhi::DescriptorType::StorageImage,      1, rhi::ShaderStage::Compute, nullptr }
         };
+        if (ExactNaniteComputeViews(platform))
+            copyBindings[0].flags = rhi::DescriptorBindingFlags::ExactAccess; // t0, output is u1
         copyBindings[1].format = rhi::DataFormat::R32_Float;  // HZBCopy: texture_storage_2d<r32float, write>
         rhi::DescriptorSetLayoutDesc copyLayoutDesc{ 2, copyBindings };
         hzb_copy_descriptor_layout_ = device_->CreateDescriptorSetLayout(copyLayoutDesc);

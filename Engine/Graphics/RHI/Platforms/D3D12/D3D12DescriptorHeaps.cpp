@@ -748,7 +748,9 @@ bool D3D12DescriptorSetLayout::Initialize() {
                     != multiDeclaredBindings.end()) continue;
             const bool computeVisible =
                 (static_cast<u32>(b.stageFlags) & computeBit) != 0;
-            if (!computeVisible) continue;
+            // The root ranges and paired writes both query this same slot table.
+            // The natural row above remains mandatory for an exact declaration.
+            if (!computeVisible || UsesExactComputeView(b)) continue;
             D3D12_DESCRIPTOR_RANGE_TYPE naturalType;
             bool hasMainRow, hasSamplerRow;
             ClassifyBinding(b, naturalType, hasMainRow, hasSamplerRow);

@@ -26,6 +26,7 @@ struct View {
     bool uav, twin, image, written;
     bool stale{}, seen{};
     Id peer{}, peerMatches{}, peerRevision{};
+    bool cbv{};
 };
 
 class Audit {
@@ -35,8 +36,10 @@ class Audit {
         std::set<Id> skipped;
         std::map<Id, View> views; // key = relative descriptor offset, not allocator address
     };
-    struct Bound { Id set, generation; Region region; bool layoutMatch; };
+    struct Bound { Id set, generation; Region region; bool layoutMatch; Id samplers{}; };
+    struct PageDispatch { Id set, generation, revision; Region region; std::string record; };
     struct List {
+        std::vector<PageDispatch> page;
         std::map<Id, Bound> sets[2]; // graphics and compute have separate root arguments
         std::map<Id, Id> reads;     // generation -> table revision until submission
     };
@@ -47,6 +50,8 @@ class Audit {
     // Program, space, binding, element, array length, offset, peer offset, uav, twin, image,
     // paired opposite write, old contents, compatible set layout. Never merge unlike proofs.
     using Key = std::tuple<Id,Id,Id,Id,Id,Id,Id,bool,bool,bool,bool,bool,bool>;
+    bool pageAudit_{};
+    std::vector<std::string> submittedPage_;
     std::mutex mutex_;
     std::map<Id, Table> tables_;
     std::map<Id, Id> revisions_;
@@ -75,6 +80,9 @@ class Audit {
     }
 
 public:
+    explicit Audit(bool pageAudit = false) : pageAudit_(pageAudit) {}
+    bool PageEnabled() const { return pageAudit_; }
+
     void Unknown() { std::lock_guard guard(mutex_); ++invalid_; }
     void ProgramCreated(const void* pso, std::initializer_list<Shader> stages) {
         std::lock_guard guard(mutex_);
@@ -110,7 +118,7 @@ public:
     void Reset(const void* list) {
         std::lock_guard guard(mutex_);
         const auto it = lists_.find(list);
-        if (it != lists_.end() && !it->second.reads.empty()) ++invalid_;
+        if (it != lists_.end() && (!it->second.reads.empty() || !it->second.page.empty())) ++invalid_;
         lists_.erase(list);
     }
     void Root(const void* list, bool compute) {
@@ -122,14 +130,47 @@ public:
         if (auto* table = Touch(set, r))
             lists_[list].sets[compute][space] = {set, table->generation, r, layoutMatch};
     }
+    void PageSamplers(const void* list, Id space, Id set, Id count) {
+        std::lock_guard guard(mutex_);
+        auto& sets = lists_[list].sets[1];
+        auto it = sets.find(space);
+        if (it == sets.end() || it->second.set != set || !count) { ++invalid_; return; }
+        it->second.samplers = count;
+    }
     void Consume(const void* list, bool compute, const void* pso) {
         std::lock_guard guard(mutex_);
         auto& state = lists_[list];
+        // The page fixture uses scalar compute views, one main table in space0.
+        // Serialize the full table in physical offset order. Uppercase = image.
+        const bool page = compute && pageAudit_;
+        if (page && state.sets[compute].size() != 1) ++invalid_;
         for (const auto& [space, b] : state.sets[compute]) {
             auto it = tables_.find(b.set);
             if (it == tables_.end() || it->second.generation != b.generation ||
                 it->second.region != b.region) { ++invalid_; continue; }
             auto& views = it->second.views;
+            if (page) {
+                const auto p = programs_.find(pso);
+                if (!b.layoutMatch || space || views.empty() || views.size() != b.region.count ||
+                    p == programs_.end() || p->second.stages.size() != 1 ||
+                    std::strcmp(p->second.stages[0].stage, "CS") != 0) {
+                    ++invalid_;
+                } else {
+                    const auto& cs = p->second.stages[0];
+                    std::ostringstream line;
+                    line << "cs pso=" << p->second.serial << " bytes=" << cs.bytes << " fnv64=" << cs.hash
+                         << " generation=" << b.generation << " samplers=" << b.samplers << " views=";
+                    Id cursor = 0;
+                    for (const auto& [offset, v] : views) {
+                        if (offset != cursor || v.count != 1 || v.element || v.twin || !v.written || v.stale)
+                            ++invalid_;
+                        if (cursor++) line << ',';
+                        const char kind = v.cbv ? 'b' : v.image ? (v.uav ? 'U' : 'T') : (v.uav ? 'u' : 't');
+                        line << kind << v.binding;
+                    }
+                    state.page.push_back({b.set, b.generation, revisions_[b.generation], b.region, line.str()});
+                }
+            }
             if (it->second.skipped.empty()) continue;
             const Id revision = revisions_[b.generation];
             for (Id offset : it->second.skipped) {
@@ -166,6 +207,16 @@ public:
     void Submitted(const void* list, Id fence) {
         std::lock_guard guard(mutex_);
         auto& state = lists_[list];
+        // Only publish dispatches that reached this list's real submit. A
+        // different table, epoch or write after recording invalidates the run.
+        for (const auto& d : state.page) {
+            auto it = tables_.find(d.set);
+            if (!fence || fence == ~Id(0) || it == tables_.end() ||
+                it->second.generation != d.generation || it->second.region != d.region ||
+                revisions_[d.generation] != d.revision) { ++invalid_; continue; }
+            submittedPage_.push_back(d.record + " fence=" + std::to_string(fence));
+        }
+        state.page.clear();
         if (state.reads.empty()) return;
         if (!fence || fence == ~Id(0)) ++invalid_;
         for (const auto& [generation, revision] : state.reads)
@@ -174,10 +225,17 @@ public:
         state.reads.clear();
     }
 
+    template<class Sink> void ReportPage(Sink emit) {
+        if (!pageAudit_) return;
+        std::lock_guard guard(mutex_);
+        for (const auto& row : submittedPage_) emit(row);
+        emit("end dispatches=" + std::to_string(submittedPage_.size()));
+    }
+
     template<class Sink> void Report(Sink emit) {
         std::lock_guard guard(mutex_);
         Id stages = 0;
-        for (const auto& [list, state] : lists_) if (!state.reads.empty()) ++invalid_;
+        for (const auto& [list, state] : lists_) if (!state.reads.empty() || !state.page.empty()) ++invalid_;
         for (const auto& [id, program] : used_) for (const auto& s : program) {
             std::ostringstream line;
             line << "shader pso=" << id << " stage=" << s.stage << " bytes=" << s.bytes << " fnv64=" << s.hash;
@@ -213,7 +271,10 @@ inline Audit* Active() {
                (flag("PRIMAL_P1_PLAYER") || flag("PRIMAL_P1_D3D12_SCENE"));
     }();
     if (!enabled) return nullptr;
-    static Audit state;
+    static Audit state([] {
+        const auto* value = std::getenv("PRIMAL_P1_D3D12_PAGE_AUDIT");
+        return value && std::strcmp(value, "1") == 0;
+    }());
     return &state;
 }
 

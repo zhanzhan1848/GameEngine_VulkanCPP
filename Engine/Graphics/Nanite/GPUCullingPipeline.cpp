@@ -2,6 +2,7 @@
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "GPUDrivenDrawPipeline.h"
 #include "HZBSystem.h"
+#include "NaniteComputeAccess.h"
 #include "../RHI/Core/RHIDevice.h"
 #include "../RHI/Core/RHIResource.h"
 #include "../RHI/Core/RHICommand.h"
@@ -232,18 +233,23 @@ bool GPUCullingPipeline::CreatePipelines() {
     cullingBindings[11].readonly = true; // meshlets
     cullingBindings[12].readonly = true; // cluster_map
 
-    // The Dawn WGSL never reads the diagnostic buffer at binding 10. Omitting
-    // that binding leaves all culling inputs intact while fitting adapters
-    // with ten storage buffers per shader stage.
-    rhi::DescriptorSetLayoutBinding dawnBindings[12];
-    u32 dawnCount = 0;
-    if (device_->GetPlatform() == rhi::RHIPlatform::Dawn) {
-        for (const auto& binding : cullingBindings)
-            if (binding.binding != 10) dawnBindings[dawnCount++] = binding;
+    // The eight CS entries share t0/3/8/11/12, b2 and u1/4/5/6/7/9.
+    // Neither their DXIL nor the Dawn WGSL consumes diagnostic binding 10.
+    const auto platform = device_->GetPlatform();
+    const bool exact = ExactNaniteComputeViews(platform);
+    rhi::DescriptorSetLayoutBinding compact[12];
+    u32 count = 0;
+    if (platform == rhi::RHIPlatform::Dawn || exact) {
+        for (auto binding : cullingBindings) {
+            if (binding.binding == 10) continue;
+            if (exact && binding.descriptorType != rhi::DescriptorType::UniformBuffer)
+                binding.flags = rhi::DescriptorBindingFlags::ExactAccess;
+            compact[count++] = binding;
+        }
     }
     rhi::DescriptorSetLayoutDesc cullingLayoutDesc{
-        .bindingCount = dawnCount ? dawnCount : 13u,
-        .bindings = dawnCount ? dawnBindings : cullingBindings
+        .bindingCount = count ? count : 13u,
+        .bindings = count ? compact : cullingBindings
     };
 
     culling_descriptor_layout_ = device_->CreateDescriptorSetLayout(cullingLayoutDesc);
@@ -347,6 +353,14 @@ bool GPUCullingPipeline::CreatePipelines() {
     occlusion_culling_pipeline_ = loadComputePipeline("GPUCullingPipeline", "stage5_occlusion_culling");
     compaction_pipeline_ = loadComputePipeline("GPUCullingPipeline", "stage6_compact_visible_list");
     indirect_command_pipeline_ = loadComputePipeline("GPUCullingPipeline", "stage7_build_indirect_commands");
+
+    if (exact) {
+        for (auto pso : {reset_buffers_pipeline_, frustum_culling_pipeline_, distance_culling_pipeline_,
+                         lod_selection_pipeline_, cluster_expansion_pipeline_, occlusion_culling_pipeline_,
+                         compaction_pipeline_, indirect_command_pipeline_}) {
+            if (pso == rhi::handles::INVALID_PIPELINE) return false;
+        }
+    }
 
     // Check if we have at least the basic GPU pipelines
     if (frustum_culling_pipeline_ == rhi::handles::INVALID_PIPELINE) {
@@ -1780,8 +1794,9 @@ bool GPUCullingPipeline::CreateDescriptorSets(const RenderSceneSnapshot& snapsho
         writes[writeCount].bufferInfo = &bufferInfos[writeCount];
         writeCount++;
 
-        // Binding 10 is not part of the Dawn layout: its WGSL does not use it.
-        if (device_->GetPlatform() != rhi::RHIPlatform::Dawn) {
+        // Keep the write list identical to the selected layout.
+        if (device_->GetPlatform() != rhi::RHIPlatform::Dawn &&
+            !ExactNaniteComputeViews(device_->GetPlatform())) {
         bufferInfos[writeCount].buffer = culling_debug_buffers_[i];
         bufferInfos[writeCount].offset = 0;
         bufferInfos[writeCount].range = sizeof(primal::graphics::nanite::CullingDebugData) * MAX_DEBUG_ENTRIES;

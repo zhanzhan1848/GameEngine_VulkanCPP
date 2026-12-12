@@ -1198,6 +1198,12 @@ void D3D12CommandBufferImpl::BindDescriptorSets(PipelineBindPoint bindPoint,
                 dev.GetDescriptorHeaps().SamplerGpuHandle(set->SamplerBaseSlot());
             if (compute) {
                 commandList_->SetComputeRootDescriptorTable(params.samplerTableParam, gpu);
+                if (auto* trace = twin_audit::Active(); trace && trace->PageEnabled()) {
+                    for (u32 slot = 0; slot < set->SamplerCount(); ++slot)
+                        if (set->SamplerSrcSlots()[slot] == SamplerTableSharingPolicy::kUnwritten)
+                            trace->Unknown();
+                    trace->PageSamplers(commandList_.Get(), setIndex, descriptorSets[i], set->SamplerCount());
+                }
             } else {
                 commandList_->SetGraphicsRootDescriptorTable(params.samplerTableParam, gpu);
             }

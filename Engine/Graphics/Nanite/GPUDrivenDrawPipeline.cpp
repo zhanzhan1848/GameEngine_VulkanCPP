@@ -6,6 +6,7 @@
 #include "NaniteResourceManager.h"
 #include "NaniteStreamingManager.h"
 #include "HZBSystem.h"
+#include "NaniteComputeAccess.h"
 #include "MeshletSynthesis.h"
 #include "VisibilityBufferSystem.h"
 #include "../RHI/Core/RHIDevice.h"
@@ -1883,6 +1884,11 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
     resolveBindings[4].descriptorType = rhi::DescriptorType::StorageBuffer;
     resolveBindings[4].descriptorCount = 1;
     resolveBindings[4].stageFlags = rhi::ShaderStage::Compute;
+    if (ExactNaniteComputeViews(device_->GetPlatform())) {
+        // VisibilityBufferResolve reads clusterData as ByteAddressBuffer t4.
+        resolveBindings[4].readonly = true;
+        resolveBindings[4].flags = rhi::DescriptorBindingFlags::ExactAccess;
+    }
     
     rhi::DescriptorSetLayoutDesc resolveLayoutDesc{};
     resolveLayoutDesc.bindingCount = 5;

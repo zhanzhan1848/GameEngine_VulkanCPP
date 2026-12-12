@@ -95,6 +95,37 @@ bool RegionsDisjoint(const std::vector<SetRegion>& regions) {
 
 } // namespace
 
+TestResult TestExactComputeView() {
+    using namespace primal::graphics::rhi;
+    DescriptorSetLayoutBinding b{3, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
+    b.readonly = true;
+    TEST_ASSERT(!UsesExactComputeView(b), "legacy readonly may still consume UAV");
+    b.flags = DescriptorBindingFlags::ExactAccess;
+    TEST_ASSERT(UsesExactComputeView(b) && b.descriptorCount == 1, "scalar t3");
+    b.readonly = false;
+    TEST_ASSERT(UsesExactComputeView(b), "scalar storage UAV");
+    for (auto type : {DescriptorType::SampledImage, DescriptorType::SampledDepthImage}) {
+        b.descriptorType = type;
+        TEST_ASSERT(UsesExactComputeView(b), "sampled t0 or t8");
+    }
+    for (auto type : {DescriptorType::StorageImage, DescriptorType::Sampler, DescriptorType::UniformBuffer}) {
+        b.descriptorType = type;
+        TEST_ASSERT(!UsesExactComputeView(b), "unverified access must remain untouched");
+    }
+    b.descriptorType = DescriptorType::StorageBuffer;
+    for (u32 count : {0u, 2u, 16u}) {
+        b.descriptorCount = count;
+        TEST_ASSERT(!UsesExactComputeView(b), "no implicit or array declarations");
+    }
+    b.descriptorCount = 1;
+    b.flags = b.flags | DescriptorBindingFlags::PartiallyBound;
+    TEST_ASSERT(!UsesExactComputeView(b), "no mixed flags");
+    b.flags = DescriptorBindingFlags::ExactAccess;
+    b.stageFlags = ShaderStage::Compute | ShaderStage::Vertex;
+    TEST_ASSERT(!UsesExactComputeView(b), "no mixed visibility");
+    return TestResult::Passed;
+}
+
 TestResult TestRecordedBufferOrder() {
     primal::graphics::rhi::d3d12::BufferUploadOrder order;
     auto abandoned = order.Begin();
@@ -682,6 +713,32 @@ void TwinPair(twin_audit::Audit& trace, twin_audit::Region region, bool sameRequ
 }
 } // namespace
 
+TestResult TestPageSubmissionAudit() {
+    constexpr twin_audit::Region region{100, 2, 1, 3};
+    const int list{}, pso{};
+    for (int fault = 0; fault <= 7; ++fault) {
+        twin_audit::Audit trace(true);
+        trace.ProgramCreated(&pso, {{"CS", 64, 401}});
+        trace.Create(11, region);
+        trace.Write(11, region, {trace.Request(), 0, 0, 1, 0, false, false, true, true});
+        if (fault != 1) trace.Write(11, region, {trace.Request(), 1, 0, 1, 1, true, fault == 2, true, true});
+        trace.Bind(&list, true, 0, 11, region, fault != 3);
+        trace.Consume(&list, true, &pso);
+        if (fault == 4) trace.Write(11, region, {trace.Request(), 0, 0, 1, 0, false, false, true, true});
+        if (fault == 5) trace.Free(11);
+        if (fault != 6) trace.Submitted(&list, fault == 7 ? 0 : 9);
+        std::string rows;
+        trace.ReportPage([&](const auto& row) { rows += row + "\n"; });
+        if (!fault) {
+            TEST_ASSERT(rows.find("samplers=0 views=T0,U1 fence=9") != std::string::npos, "submitted offsets");
+            TEST_ASSERT(TwinReport(trace).find("invalid=0") != std::string::npos, "complete table");
+        } else {
+            TEST_ASSERT(TwinReport(trace).find("invalid=0") == std::string::npos, "missing or invalid view");
+        }
+    }
+    return TestResult::Passed;
+}
+
 TestResult TestTwinAudit() {
     twin_audit::Audit trace;
     constexpr twin_audit::Region region{100, 4, 1, 3};
@@ -740,6 +797,8 @@ TestResult TestTwinAuditConflicts() {
 
 void RegisterD3D12DescriptorSlotPolicyTests() {
     auto suite = std::make_shared<TestSuite>("D3D12DescriptorSlotPolicyTests");
+    suite->AddTestCase(TestCase("ExactComputeView", TestExactComputeView));
+    suite->AddTestCase(TestCase("PageSubmissionAudit", TestPageSubmissionAudit));
     suite->AddTestCase(TestCase("TwinAudit", TestTwinAudit));
     suite->AddTestCase(TestCase("TwinAuditConflicts", TestTwinAuditConflicts));
     suite->AddTestCase(TestCase("ConstantBufferViewRange", TestConstantBufferViewRange));
