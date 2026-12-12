@@ -125,6 +125,8 @@ void D3D12UploadRing::Initialize(D3D12Device* device, u64 poolSize) {
 }
 
 void D3D12UploadRing::Shutdown() {
+    failedList_.Reset();
+    failedAllocator_.Reset();
     for (u32 i = 0; i < FRAME_SLOTS; ++i) {
         FramePool& pool = pools_[i];
         pool.copyList.Reset();
@@ -482,11 +484,15 @@ bool D3D12UploadRing::FlushBlocking() {
     queue->ExecuteCommandLists(1, lists);
     if (!fence.Signal(queue, target)) {
         failed_ = true;
+        failedAllocator_.Attach(allocator.Detach());
+        failedList_.Attach(list.Detach());
         PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Upload] FlushBlocking signal failed" << std::endl;
         return false;
     }
     if (!fence.Wait(target, 10000)) {
         failed_ = true;
+        failedAllocator_.Attach(allocator.Detach());
+        failedList_.Attach(list.Detach());
         // R20-B：超时不再静默——数据未确认落 GPU，调用方若继续读/采样
         // 即黑资源；bump 不归零（在飞数据不可覆写），复用判定仍拦在下一次
         // BeginFrame/FlushBlocking。

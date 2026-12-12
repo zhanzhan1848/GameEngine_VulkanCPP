@@ -185,7 +185,7 @@ bool D3D12CommandBufferImpl::resetImpl() {
 
 bool D3D12CommandBufferImpl::beginImpl() {
     D3D12Device& dev = static_cast<D3D12Device&>(device_);
-    if (!commandList_) return false;
+    if (!commandList_ || dev.GetUploadRing().Failed()) return false;
 
     // allocator 帧槽轮转：fence 完成值判定复用（契约见文件头）。
     const u32 nextAllocator = (currentAllocator_ + 1) % kAllocatorSlots;

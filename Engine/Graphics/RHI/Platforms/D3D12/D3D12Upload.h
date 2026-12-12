@@ -120,6 +120,7 @@ public:
 
     /// 无帧上下文的阻塞 flush（资产加载期）：一次性命令列表 + fence 等待。
     [[nodiscard]] bool FlushBlocking();
+    bool Failed() const { return failed_; }
 
     // Device-level writes are visible to the next DIRECT submission. They do
     // not provide ordering between draws within a single command list.
@@ -195,6 +196,10 @@ private:
     /// FlushBlocking 复用。
     void EncodePoolCopies(ID3D12GraphicsCommandList* cmd, FramePool& pool);
 
+    // One failure locks the ring. Keep the blocking list and allocator alive
+    // through device shutdown if completion could not be established.
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> failedAllocator_;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> failedList_;
     BufferUploadOrder order_;
     bool failed_ = false;
     D3D12Device* device_ = nullptr;   // 非拥有；访问 allocator/fence/tracker

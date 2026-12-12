@@ -1400,9 +1400,13 @@ void D3D12Device::destroyCommandBufferImpl(CommandBufferHandle handle) {
     if (handle == handles::INVALID_COMMAND_BUFFER) return;
     d3d12::D3D12CommandBufferImpl* cmd = GetCommandBuffer(handle);
     if (!cmd) return;
-    // Submitted 态兜底同步（Vulkan B8 同款：destroy 前补齐 fence 等待）。
-    if (cmd->GetState() == CommandBufferState::Submitted) {
-        cmd->WaitForCompletion();
+    // A failed shared Signal can leave an executed list without a fence.
+    // A failed wait does not prove that the allocator can be released.
+    const bool unconfirmed = uploadRing_.Failed() ||
+        (cmd->GetState() == CommandBufferState::Submitted && !cmd->WaitForCompletion());
+    if (unconfirmed && !IsDeviceRemoved() && !WaitIdleConfirmed()) {
+        PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] retaining list pending confirmed GPU completion";
+        return;
     }
     UnregisterCommandBuffer(handle);
     commandBufferAllocator_.Free(static_cast<u32>(handle));
