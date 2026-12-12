@@ -213,7 +213,11 @@ jobs:
               dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --no-build --filter FullyQualifiedName~NativeSponzaWorldSession --logger "trx;LogFileName=$name.trx" --results-directory $captures | Tee-Object -FilePath "$captures/$name.log"
               $status = $LASTEXITCODE
               if (Test-Path $slot) { Copy-Item $slot "$captures/$name.slot" }
-              if ($status -ne 0) { $failed = $true; break }
+              if ($status -ne 0) {
+                if (Test-Path "$slot.$phase.png") { Copy-Item "$slot.$phase.png" "$captures/$name-failed.png" }
+                $failed = $true
+                break
+              }
               [xml]$trx = Get-Content -Raw -Encoding UTF8 "$captures/$name.trx"
               $counts = $trx.TestRun.ResultSummary.Counters
               if ($counts.total -ne '1' -or $counts.passed -ne '1' -or $counts.notExecuted -ne '0') {

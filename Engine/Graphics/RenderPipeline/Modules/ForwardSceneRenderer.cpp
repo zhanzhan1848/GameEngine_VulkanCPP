@@ -2840,10 +2840,12 @@ void ForwardSceneRenderer::RenderDynamicInstances(RHICommandBuffer* cmd,
             PCGPushConsts pc{};
             pc.transform = MatrixIdentity();
             pc.use_instances = 1;
-            cmd->PushConstants(layout, ShaderStage::Vertex, 0, sizeof(PCGPushConsts), &pc);
             const auto platform = device_->GetPlatform();
-            const auto firstInstance = platform == RHIPlatform::Vulkan || platform == RHIPlatform::D3D12
-                ? range.offset : 0;
+            // SV_InstanceID is draw-local for a raw SRV. gl_InstanceIndex
+            // already includes firstInstance, and Metal binds a byte offset.
+            if (platform == RHIPlatform::D3D12) pc.instance_base = range.offset;
+            cmd->PushConstants(layout, ShaderStage::Vertex, 0, sizeof(PCGPushConsts), &pc);
+            const auto firstInstance = platform == RHIPlatform::Vulkan ? range.offset : 0;
             mesh_infos_[meshIdx].mesh->Draw(cmd, range.count, firstInstance,
                 platform == RHIPlatform::Metal ? 20 : 0, frame_index % 3);
         }
@@ -2945,7 +2947,7 @@ void ForwardSceneRenderer::DrawPublishedStreams(RHICommandBuffer* cmd, bool shad
                 cmd->BindDescriptorSets(PipelineBindPoint::Graphics, gbuffer_layout_, 1, 1, &set, 0, nullptr);
                 PCGPushConsts pc{};
                 pc.transform = MatrixIdentity();
-                pc._pad[0] = textured ? 2 : 1;
+                pc.surface_mode = textured ? 2 : 1;
                 cmd->PushConstants(gbuffer_layout_, ShaderStage::Vertex, 0, sizeof(pc), &pc);
             }
             cmd->Draw(section.index_count, section.first_index);
@@ -3106,7 +3108,7 @@ void ForwardSceneRenderer::DrawWaterSurfaceMesh(RHICommandBuffer* cmd,
     PCGPushConsts pc{};
     pc.transform = MatrixIdentity();
     pc.use_instances = 0;
-    pc._pad[0] = liquid_surface ? (fluid_preview_studio_ ? 3u : 1u) : 0u;
+    pc.surface_mode = liquid_surface ? (fluid_preview_studio_ ? 3u : 1u) : 0u;
     cmd->PushConstants(gbuffer_layout_, ShaderStage::Vertex, 0, sizeof(PCGPushConsts), &pc);
 
     const u64 offset = 0;

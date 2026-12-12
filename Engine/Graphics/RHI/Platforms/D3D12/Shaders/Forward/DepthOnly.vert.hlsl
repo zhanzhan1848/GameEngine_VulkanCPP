@@ -21,7 +21,7 @@ cbuffer ViewData : register(b0, space0)
 cbuffer PushConsts : register(b2, space0)
 {
     row_major float4x4 pc_transform : packoffset(c0);
-    uint4 pc_use_pad : packoffset(c4);
+    uint4 pc_instances : packoffset(c4); // use_instances, surface_mode, instance_base, padding
 };
 
 struct StageInput
@@ -39,9 +39,10 @@ StageOutput main(StageInput input)
 {
     StageOutput output = (StageOutput)0;
     float4x4 _24;
-    if (pc_use_pad.x != 0u)
+    if (pc_instances.x != 0u)
     {
-        float4x4 _38 = asfloat(uint4x4(instanceData.Load4(int(input.instanceID) * 96), instanceData.Load4(int(input.instanceID) * 96 + 16), instanceData.Load4(int(input.instanceID) * 96 + 32), instanceData.Load4(int(input.instanceID) * 96 + 48)));
+        uint byteOffset = (pc_instances.z + input.instanceID) * 96u;
+        float4x4 _38 = asfloat(uint4x4(instanceData.Load4(byteOffset), instanceData.Load4(byteOffset + 16), instanceData.Load4(byteOffset + 32), instanceData.Load4(byteOffset + 48)));
         _24 = _38;
     }
     else

@@ -190,8 +190,11 @@ public:
     struct PCGPushConsts {
         math::m4x4 transform;
         u32 use_instances{0};
-        u32 _pad[3]{0, 0, 0};
+        u32 surface_mode{0};
+        u32 instance_base{0};
+        u32 _pad{0};
     };
+    static_assert(sizeof(PCGPushConsts) == 80);
 
     rhi::DescriptorSetHandle CreateStreamingMaterial(rhi::ResourceHandle albedo);
 
