@@ -155,3 +155,28 @@ EngineTest/UnitTests/RHI/Core/TestVulkanVTPrototype.cpp|后端专属测试|后�
 EngineTest/UnitTests/RHI/D3D12/TestD3D12Format.cpp|后端专属测试|D3D12 平台中立核单测：显式 include 中立核头（无 Windows 头，macOS 合法编译单元，F0-6/F0-7 交付物）|2026-11-03
 EngineTest/UnitTests/RHI/D3D12/TestD3D12RootSigBudget.cpp|后端专属测试|D3D12 平台中立核单测：显式 include 中立核头（无 Windows 头，macOS 合法编译单元，F0-6/F0-7 交付物）|2026-11-03
 EngineTest/UnitTests/RHI/D3D12/TestD3D12StateTracker.cpp|后端专属测试|D3D12 平台中立核单测：显式 include 中立核头（无 Windows 头，macOS 合法编译单元，F0-6/F0-7 交付物）|2026-11-03
+EngineDLL/PlayerVulkanSurface.cpp|平台宿主|macOS Vulkan Player 窗口桥接，在平台构建守卫内访问原生交换链和命令缓冲|2026-12-12
+EngineTest/IntegrationTests/DawnSponzaAlbedoMips.h|后端专属测试|Dawn Sponza 测试宿主的 WebGPU 资源与通道，验证原生和浏览器渲染|2026-12-12
+EngineTest/IntegrationTests/DawnSponzaDepthHistory.h|后端专属测试|Dawn Sponza 测试宿主的 WebGPU 资源与通道，验证原生和浏览器渲染|2026-12-12
+EngineTest/IntegrationTests/DawnSponzaGeometry.h|后端专属测试|Dawn Sponza 测试宿主的 WebGPU 资源与通道，验证原生和浏览器渲染|2026-12-12
+EngineTest/IntegrationTests/DawnSponzaPostProcess.h|后端专属测试|Dawn Sponza 测试宿主的 WebGPU 资源与通道，验证原生和浏览器渲染|2026-12-12
+EngineTest/IntegrationTests/DawnSponzaRelocation.h|后端专属测试|Dawn Sponza 测试宿主的 WebGPU 资源与通道，验证原生和浏览器渲染|2026-12-12
+EngineTest/IntegrationTests/DawnSponzaScreenProbeFinalize.h|后端专属测试|Dawn Sponza 测试宿主的 WebGPU 资源与通道，验证原生和浏览器渲染|2026-12-12
+EngineTest/IntegrationTests/DawnSponzaShadows.h|后端专属测试|Dawn Sponza 测试宿主的 WebGPU 资源与通道，验证原生和浏览器渲染|2026-12-12
+EngineTest/IntegrationTests/DawnSponzaTAA.h|后端专属测试|Dawn Sponza 测试宿主的 WebGPU 资源与通道，验证原生和浏览器渲染|2026-12-12
+EngineTest/IntegrationTests/DawnSponzaTextures.h|后端专属测试|Dawn Sponza 测试宿主的 WebGPU 资源与通道，验证原生和浏览器渲染|2026-12-12
+EngineTest/IntegrationTests/DawnSponzaWorldLights.h|后端专属测试|Dawn Sponza 测试宿主的 WebGPU 资源与通道，验证原生和浏览器渲染|2026-12-12
+EngineTest/IntegrationTests/FluidTestDevices.h|后端专属测试|流体验证夹具按已编译后端枚举真实设备，Dawn 类型受 ENABLE_WEBGPU 守卫|2026-12-12
+EngineTest/IntegrationTests/TestDawnAnalyticLightVisibility.cpp|后端专属测试|Dawn 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/IntegrationTests/TestDawnReadback.cpp|后端专属测试|Dawn 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/IntegrationTests/TestDawnSponza.cpp|后端专属测试|Dawn 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/IntegrationTests/TestMetalDepthHistoryCopy.cpp|后端专属测试|Metal 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/IntegrationTests/TestMetalTAARaster.cpp|后端专属测试|Metal 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/UnitTests/Graphics/Metal/TestMetalEncoderTiming.cpp|后端专属测试|Metal 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/UnitTests/RHI/D3D12/TestD3D12BindSlotMirror.cpp|后端专属测试|D3D12 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/UnitTests/RHI/D3D12/TestD3D12DescriptorSlotPolicy.cpp|后端专属测试|D3D12 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/UnitTests/RHI/D3D12/TestD3D12TimestampGpu.cpp|后端专属测试|D3D12 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/UnitTests/RHI/D3D12/TestD3D12TimestampLogic.cpp|后端专属测试|D3D12 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/UnitTests/RHI/D3D12/TestD3D12TimestampTracker.cpp|后端专属测试|D3D12 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/UnitTests/RHI/Dawn/TestDawnDeviceLimits.cpp|后端专属测试|Dawn 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/UnitTests/RHI/Metal/TestMetalEncoderTiming.cpp|后端专属测试|Metal 专属测试直接核对该后端的设备或内部状态|2026-12-12

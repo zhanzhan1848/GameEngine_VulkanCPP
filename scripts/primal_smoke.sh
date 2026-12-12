@@ -7,6 +7,11 @@
 set -euo pipefail
 
 PRIMAL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/primal.sh"
+if [ -n "${PRIMAL_SMOKE_SOCKET:-}" ]; then
+    smoke_cli_path="$PRIMAL"
+    run_smoke_cli() { "$smoke_cli_path" --socket "$PRIMAL_SMOKE_SOCKET" "$@"; }
+    PRIMAL=run_smoke_cli
+fi
 OUT_DIR="${1:-/tmp/primal_smoke}"
 mkdir -p "$OUT_DIR"
 

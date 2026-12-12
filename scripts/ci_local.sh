@@ -13,6 +13,8 @@ cd "$ROOT"
 
 step() { printf '\n=== %s ===\n' "$1" >&2; }
 
+fail() { KEEP_TMP=1; echo "FAIL: $1" >&2; exit 1; }
+
 step "1/6 C++ 构建（Engine + EngineDLL + PrimalEngineCli, ${CONFIG}）"
 cmake -S "$ROOT" -B "$BUILD_DIR" >/dev/null   # CMAKE_SUPPRESS_REGENERATION ON：必须手动 configure
 cmake --build "$BUILD_DIR" --target Engine --parallel >/dev/null
@@ -37,9 +39,14 @@ step "5/8 离线引擎 CLI（engine info / render / cook-mesh）"
 ENGINE="$ROOT/Darwin/${CONFIG}/primal-engine"
 TMP="$(mktemp -d)"
 KEEP_TMP=0
-cleanup_tmp() { [ "$KEEP_TMP" = "1" ] || rm -rf "$TMP"; }
+EDITOR_PID=""
+cleanup_tmp() {
+    if [ -n "$EDITOR_PID" ]; then
+        kill -TERM "$EDITOR_PID" 2>/dev/null || true
+    fi
+    if [ "$KEEP_TMP" = 1 ]; then echo "Logs: $TMP" >&2; else rm -rf "$TMP"; fi
+}
 trap cleanup_tmp EXIT
-fail() { KEEP_TMP=1; echo "FAIL: $1" >&2; exit 1; }
 
 ( cd "$TMP" && "$ENGINE" engine info ) 2>/dev/null | grep -q '"ok":true' || fail "engine info"
 echo "engine info OK"
@@ -107,16 +114,38 @@ def chunk(t, d):
 png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
 open('$TMP/ci_src.png', 'wb').write(png)"
     "$ENGINE" bake-vt --in "$TMP/ci_src.png" --out "$TMP/ci_src.vtex" >/dev/null 2>&1 || fail "bake-vt 预检"
-    PRIMAL_OPEN_PROJECT="$ROOT/projects_test/TestProject_01/TestProject_01.primal" \
-        nohup "$ROOT/Darwin/PrimalEditor_Avalonia/${CONFIG}/PrimalEditor_Avalonia" > "$TMP/editor.log" 2>&1 &
-    EDITOR_PID=$!
+    project="$ROOT/projects_test/TestProject_01/TestProject_01.primal"
+    app="$ROOT/Darwin/PrimalEditor_Avalonia/$CONFIG/PrimalEditor.app"
+    if [ "$(uname)" = Darwin ] && [ -d "$app" ]; then
+        # Match build_and_run.py. A background apphost can fail to create
+        # Avalonia Native's CoreVideo render timer (-6661). Only bind the
+        # socket belonging to this new instance of the local test bundle.
+        exe="$app/Contents/MacOS/PrimalEditor_Avalonia"
+        existing="$(ps -axo pid=,comm= | awk -v exe="$exe" 'index($0,exe) {print $1}')"
+        open -n --env "PRIMAL_OPEN_PROJECT=$project" --stdout "$TMP/editor.log" \
+            --stderr "$TMP/editor.err" "$app" || fail "启动编辑器应用包"
+        for i in $(seq 1 60); do
+            candidate="$(ps -axo pid=,comm= | awk -v exe="$exe" 'index($0,exe) {print $1}' |
+                grep -Fvx -e "$existing" | head -n1 || true)"
+            if [ -n "$candidate" ]; then EDITOR_PID="$candidate"; break; fi
+            sleep 1
+        done
+        [ -n "$EDITOR_PID" ] || fail "未找到本次启动的编辑器"
+    else
+        PRIMAL_OPEN_PROJECT="$project" nohup "$ROOT/Darwin/PrimalEditor_Avalonia/$CONFIG/PrimalEditor_Avalonia" \
+            > "$TMP/editor.log" 2>&1 &
+        EDITOR_PID=$!
+    fi
+    export PRIMAL_SMOKE_SOCKET="$HOME/.primal/editor-$EDITOR_PID.sock"
     for i in $(seq 1 48); do
-        "$PRIMAL" editor.ping >/dev/null 2>&1 && break
+        kill -0 "$EDITOR_PID" 2>/dev/null || fail "编辑器启动失败"
+        "$PRIMAL" --socket "$PRIMAL_SMOKE_SOCKET" editor.ping >/dev/null 2>&1 && break
         sleep 5
     done
     "$ROOT/scripts/primal_smoke.sh" "$TMP/editor_smoke" || fail "编辑器闭环冒烟"
     test -s "$ROOT/projects_test/TestProject_01/.Primal/logs/engine.log" || fail "FileSink 未落盘"
-    kill -9 "$EDITOR_PID" 2>/dev/null || true
+    kill -TERM "$EDITOR_PID" 2>/dev/null || true
+    EDITOR_PID=""
     echo "editor smoke OK"
 fi
 
