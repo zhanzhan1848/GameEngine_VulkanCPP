@@ -3,12 +3,20 @@ name: render-p0-baseline
 on:
   workflow_dispatch:
     inputs:
+      baseline_phase:
+        description: "Baseline phase(s) to run: P0, P1, or both"
+        type: choice
+        options:
+          - P0
+          - P1
+          - both
+        default: both
       run_windows_gpu:
-        description: "Route self-hosted Windows X64 GPU job"
+        description: "Route self-hosted Windows X64 GPU job (P0 windows-gpu and/or P1 p1-windows-gpu)"
         type: boolean
         default: false
       run_webgpu_browser:
-        description: "Route self-hosted Windows X64 Chrome WebGPU hardware gate job"
+        description: "Route self-hosted Windows X64 Chrome WebGPU hardware gate (P0 and/or P1)"
         type: boolean
         default: false
   push:
@@ -16,6 +24,11 @@ on:
       - feat/render-resource-spatial
     paths:
       - "Engine/Graphics/RHI/**"
+      - "Engine/Graphics/RenderPipeline/**"
+      - "Engine/Graphics/Lumen/SurfaceCache/**"
+      - "Engine/Graphics/Nanite/**"
+      - "EngineTest/UnitTests/RHI/**"
+      - "EngineTest/UnitTests/CMakeLists.txt"
       - "Testing/DynamicGI/**"
       - "Tools/RenderBaseline/**"
       - ".github/workflows/render-p0-baseline.yml"
@@ -25,6 +38,11 @@ on:
       - feat/render-resource-spatial
     paths:
       - "Engine/Graphics/RHI/**"
+      - "Engine/Graphics/RenderPipeline/**"
+      - "Engine/Graphics/Lumen/SurfaceCache/**"
+      - "Engine/Graphics/Nanite/**"
+      - "EngineTest/UnitTests/RHI/**"
+      - "EngineTest/UnitTests/CMakeLists.txt"
       - "Testing/DynamicGI/**"
       - "Tools/RenderBaseline/**"
       - ".github/workflows/render-p0-baseline.yml"
@@ -38,6 +56,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.meta.outputs.sha }}
+      baseline_phase: ${{ steps.route.outputs.baseline_phase }}
+      include_p0: ${{ steps.route.outputs.include_p0 }}
+      include_p1: ${{ steps.route.outputs.include_p1 }}
       macos_route_status: ${{ steps.route.outputs.macos_route_status }}
       windows_gpu_available: ${{ steps.route.outputs.windows_gpu_available }}
       webgpu_browser_available: ${{ steps.route.outputs.webgpu_browser_available }}
@@ -48,7 +69,7 @@ jobs:
         id: meta
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Run P0 Python schema/parser/aggregator & fault-injection tests
+      - name: Run P0/P1 Python schema/parser/aggregator & fault-injection tests
         run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py -v
 
       - name: Run P0 WebGPU browser config unit tests
@@ -61,10 +82,16 @@ jobs:
           REPO: ${{ github.repository }}
           WIN_INPUT: ${{ inputs.run_windows_gpu || 'false' }}
           WEBGPU_INPUT: ${{ inputs.run_webgpu_browser || 'false' }}
+          PHASE_INPUT: ${{ inputs.baseline_phase || 'both' }}
         run: |
           python3 - <<'PY'
           import json, os, urllib.request, urllib.error
-          from Tools.RenderBaseline.expected_matrix import classify_macos_runner_inventory
+          from Tools.RenderBaseline.expected_matrix import (
+              classify_macos_runner_inventory,
+              normalize_baseline_phase,
+              phase_includes_p0,
+              phase_includes_p1,
+          )
 
           repo = os.environ["REPO"]
           token = os.environ.get("GH_TOKEN", "")
@@ -93,22 +120,35 @@ jobs:
           mac_status = classify_macos_runner_inventory(runners, api_ok=api_ok)
           win_avail = "true" if os.environ.get("WIN_INPUT") == "true" else "false"
           webgpu_avail = "true" if os.environ.get("WEBGPU_INPUT") == "true" else "false"
+          phase = normalize_baseline_phase(os.environ.get("PHASE_INPUT") or "both")
+          include_p0 = "true" if phase_includes_p0(phase) else "false"
+          include_p1 = "true" if phase_includes_p1(phase) else "false"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"macos_route_status={mac_status}\n")
               fh.write(f"windows_gpu_available={win_avail}\n")
               fh.write(f"webgpu_browser_available={webgpu_avail}\n")
-          print(f"macos_route_status={mac_status}, windows_gpu_available={win_avail}, webgpu_browser_available={webgpu_avail}")
+              fh.write(f"baseline_phase={phase}\n")
+              fh.write(f"include_p0={include_p0}\n")
+              fh.write(f"include_p1={include_p1}\n")
+          print(
+              f"baseline_phase={phase}, include_p0={include_p0}, include_p1={include_p1}, "
+              f"macos_route_status={mac_status}, windows_gpu_available={win_avail}, "
+              f"webgpu_browser_available={webgpu_avail}"
+          )
           PY
 
-      - name: Generate expected-matrix.json and prepare receipt
+      - name: Generate expected-matrix.json and prepare receipts
         env:
           SHA: ${{ steps.meta.outputs.sha }}
           MAC_STATUS: ${{ steps.route.outputs.macos_route_status }}
           WIN_AVAIL: ${{ steps.route.outputs.windows_gpu_available }}
           WEBGPU_AVAIL: ${{ steps.route.outputs.webgpu_browser_available }}
+          BASELINE_PHASE: ${{ steps.route.outputs.baseline_phase }}
+          INCLUDE_P0: ${{ steps.route.outputs.include_p0 }}
+          INCLUDE_P1: ${{ steps.route.outputs.include_p1 }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          mkdir -p out/prepare
+          mkdir -p out/prepare out/p1-prepare
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path
@@ -119,64 +159,124 @@ jobs:
           mac_status = os.environ["MAC_STATUS"]
           win_avail = os.environ["WIN_AVAIL"] == "true"
           webgpu_avail = os.environ["WEBGPU_AVAIL"] == "true"
+          phase = os.environ["BASELINE_PHASE"]
+          include_p0 = os.environ["INCLUDE_P0"] == "true"
+          include_p1 = os.environ["INCLUDE_P1"] == "true"
           manifest_bytes = Path("Tools/RenderBaseline/fixtures/p0_manifest.json").read_bytes()
           fp = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()[:16]
+          p1_ci_bytes = Path("Tools/RenderBaseline/fixtures/p1_ci_jobs.json").read_bytes()
+          p1_fp = "sha256:" + hashlib.sha256(p1_ci_bytes).hexdigest()[:16]
 
           matrix = build_expected_matrix(
               sha=sha,
               macos_route_status=mac_status,
               windows_gpu_available=win_avail,
               webgpu_browser_available=webgpu_avail,
+              baseline_phase=phase,
           )
           Path("out/prepare/expected-matrix.json").write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
 
-          receipt = {
-              "schema_version": SCHEMA_VERSION,
-              "receipt_type": "build",
-              "job": "prepare",
-              "status": "passed",
-              "identity": {
-                  "phase": "P0",
-                  "sha": sha,
-                  "os": "linux",
-                  "backend": "none",
-                  "adapter": "none",
-                  "adapter_kind": "none",
-                  "driver": "ubuntu-latest",
-                  "scene": "p0_manifest_all",
-                  "tier": "all",
-                  "workload": "prepare_schema_and_matrix",
-                  "run_id": os.environ["RUN_ID"],
-                  "input_fingerprint": fp,
-                  "artifact_fingerprint": fp,
-                  "features": ["schema_v1", "p1_p7_manifest"],
-                  "limits": {},
-                  "fallback": "none",
-                  "resolution": "n/a",
-              },
-              "metrics": [
-                  build_metric(
-                      metric="manifest_baseline_count",
-                      unit="count",
-                      source="p0_manifest.json",
-                      sample_count=7,
-                      statistic="count",
-                      value=7.0,
-                      status=MetricStatus.OK,
-                  )
-              ],
-              "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py -v",
-          }
-          Path("out/prepare/prepare-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          if include_p0:
+              receipt = {
+                  "schema_version": SCHEMA_VERSION,
+                  "receipt_type": "build",
+                  "job": "prepare",
+                  "status": "passed",
+                  "identity": {
+                      "phase": "P0",
+                      "sha": sha,
+                      "os": "linux",
+                      "backend": "none",
+                      "adapter": "none",
+                      "adapter_kind": "none",
+                      "driver": "ubuntu-latest",
+                      "scene": "p0_manifest_all",
+                      "tier": "all",
+                      "workload": "prepare_schema_and_matrix",
+                      "run_id": os.environ["RUN_ID"],
+                      "input_fingerprint": fp,
+                      "artifact_fingerprint": fp,
+                      "features": ["schema_v1", "p1_p7_manifest"],
+                      "limits": {},
+                      "fallback": "none",
+                      "resolution": "n/a",
+                  },
+                  "metrics": [
+                      build_metric(
+                          metric="manifest_baseline_count",
+                          unit="count",
+                          source="p0_manifest.json",
+                          sample_count=7,
+                          statistic="count",
+                          value=7.0,
+                          status=MetricStatus.OK,
+                      )
+                  ],
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py -v",
+              }
+              Path("out/prepare/prepare-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+          if include_p1:
+              p1_receipt = {
+                  "schema_version": SCHEMA_VERSION,
+                  "receipt_type": "build",
+                  "job": "p1-prepare",
+                  "status": "passed",
+                  "identity": {
+                      "phase": "P1",
+                      "sha": sha,
+                      "os": "linux",
+                      "backend": "none",
+                      "adapter": "none",
+                      "adapter_kind": "none",
+                      "driver": "ubuntu-latest",
+                      "scene": "p1_model_fault_and_ci_jobs",
+                      "tier": "all",
+                      "workload": "prepare_p1_matrix_and_fault_tests",
+                      "run_id": os.environ["RUN_ID"],
+                      "input_fingerprint": p1_fp,
+                      "artifact_fingerprint": p1_fp,
+                      "features": ["schema_v1", "p1_ci_jobs", "p1_fault_injection"],
+                      "limits": {},
+                      "fallback": "none",
+                      "resolution": "n/a",
+                  },
+                  "metrics": [
+                      build_metric(
+                          metric="p1_model_fault_tests_passed",
+                          unit="count",
+                          source="test_render_baseline.py",
+                          sample_count=1,
+                          statistic="count",
+                          value=1.0,
+                          status=MetricStatus.OK,
+                      )
+                  ],
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py -v",
+              }
+              Path("out/p1-prepare/p1-prepare-receipt.json").write_text(
+                  json.dumps(p1_receipt, indent=2) + "\n", encoding="utf-8"
+              )
+              Path("out/p1-prepare/expected-matrix.json").write_text(
+                  json.dumps(matrix, indent=2) + "\n", encoding="utf-8"
+              )
           PY
 
       - uses: actions/upload-artifact@v4
+        if: steps.route.outputs.include_p0 == 'true'
         with:
           name: p0-prepare
           path: out/prepare/
 
+      - uses: actions/upload-artifact@v4
+        if: steps.route.outputs.include_p1 == 'true'
+        with:
+          name: p1-prepare
+          path: out/p1-prepare/
+
   linux-vulkan:
     needs: prepare
+    if: needs.prepare.outputs.include_p0 == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -271,6 +371,7 @@ jobs:
 
   build-wasm:
     needs: prepare
+    if: needs.prepare.outputs.include_p0 == 'true' || (needs.prepare.outputs.include_p1 == 'true' && needs.prepare.outputs.webgpu_browser_available == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -418,7 +519,7 @@ jobs:
 
   webgpu-browser:
     needs: [prepare, build-wasm]
-    if: needs.prepare.outputs.webgpu_browser_available == 'true'
+    if: needs.prepare.outputs.include_p0 == 'true' && needs.prepare.outputs.webgpu_browser_available == 'true'
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     concurrency:
       group: d3d12-runner
@@ -574,7 +675,7 @@ jobs:
   # Then re-dispatch a SINGLE windows-gpu run (workflow_dispatch run_windows_gpu=true).
   windows-gpu:
     needs: prepare
-    if: needs.prepare.outputs.windows_gpu_available == 'true'
+    if: needs.prepare.outputs.include_p0 == 'true' && needs.prepare.outputs.windows_gpu_available == 'true'
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     concurrency:
       group: d3d12-runner
@@ -889,7 +990,7 @@ jobs:
 
   macos-gpu:
     needs: prepare
-    if: needs.prepare.outputs.macos_route_status == 'routed'
+    if: needs.prepare.outputs.include_p0 == 'true' && needs.prepare.outputs.macos_route_status == 'routed'
     runs-on: [self-hosted, macOS]
     steps:
       - uses: actions/checkout@v4
@@ -958,26 +1059,528 @@ jobs:
           name: p0-macos-gpu
           path: out/macos-gpu/macos-gpu-receipt.json
 
+  p1-linux-vulkan:
+    needs: prepare
+    if: needs.prepare.outputs.include_p1 == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan headers and Mesa lavapipe driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers
+
+      - name: Compile and run P1 lifecycle unit + lavapipe offscreen smoke
+        run: |
+          mkdir -p out/p1-linux-vulkan
+          g++ -std=c++20 -I. -IEngine -IEngine/Common \
+            EngineTest/UnitTests/RHI/Core/TestP1OnDemandLifecycle.cpp \
+            -o out/p1-linux-vulkan/UnitP1OnDemandLifecycle
+          g++ -std=c++20 -I. -IEngine -IEngine/Common \
+            EngineTest/UnitTests/RHI/Core/TestRHIResourceLedger.cpp \
+            -o out/p1-linux-vulkan/UnitRHIResourceLedger
+          g++ -std=c++20 Tools/RenderBaseline/vulkan_lavapipe_offscreen_smoke.cpp -lvulkan \
+            -o out/p1-linux-vulkan/LavapipeOffscreenSmoke
+          ./out/p1-linux-vulkan/UnitP1OnDemandLifecycle
+          ./out/p1-linux-vulkan/UnitRHIResourceLedger
+          ./out/p1-linux-vulkan/LavapipeOffscreenSmoke > out/p1-linux-vulkan/lavapipe-smoke.json
+          cat out/p1-linux-vulkan/lavapipe-smoke.json
+
+      - name: Emit p1-linux-vulkan software receipt
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
+
+          smoke = json.loads(Path("out/p1-linux-vulkan/lavapipe-smoke.json").read_text(encoding="utf-8"))
+          receipt = {
+              "schema_version": SCHEMA_VERSION,
+              "receipt_type": "run",
+              "job": "p1-linux-vulkan",
+              "status": "passed" if smoke.get("pass") else "failed",
+              "identity": {
+                  "phase": "P1",
+                  "sha": os.environ["SHA"],
+                  "os": "linux",
+                  "backend": "vulkan",
+                  "adapter": str(smoke.get("adapter", "unknown")),
+                  "adapter_kind": str(smoke.get("adapter_kind", "software")),
+                  "driver": f"mesa-lavapipe-{smoke.get('driver_version', 0)}",
+                  "scene": "p1_lifecycle_and_lavapipe_offscreen",
+                  "tier": "software",
+                  "workload": "unit_p1_lifecycle_ledger_and_offscreen_clear_readback",
+                  "run_id": os.environ["RUN_ID"],
+                  "input_fingerprint": "sha256:p1-linux-vulkan",
+                  "artifact_fingerprint": "sha256:p1-linux-vulkan",
+                  "features": ["p1_lifecycle", "ledger", "lavapipe_offscreen_readback"],
+                  "limits": {},
+                  "fallback": "software_lavapipe",
+                  "resolution": "64x64",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="p1_lifecycle_unit_passed",
+                      unit="count",
+                      source="UnitP1OnDemandLifecycle",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                  ),
+                  build_metric(
+                      metric="lavapipe_offscreen_pixels_verified",
+                      unit="count",
+                      source="vulkan_lavapipe_offscreen_smoke",
+                      sample_count=int(smoke.get("pixels_verified", 0)),
+                      statistic="count",
+                      value=float(smoke.get("pixels_verified", 0)),
+                      status=MetricStatus.OK if smoke.get("pass") else MetricStatus.INVALID_SAMPLE,
+                      reason="" if smoke.get("pass") else "lavapipe offscreen readback mismatch",
+                  ),
+              ],
+              "rerun_command": "g++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestP1OnDemandLifecycle.cpp -o /tmp/UnitP1OnDemandLifecycle && /tmp/UnitP1OnDemandLifecycle",
+          }
+          Path("out/p1-linux-vulkan/p1-linux-vulkan-receipt.json").write_text(
+              json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p1-linux-vulkan
+          path: out/p1-linux-vulkan/p1-linux-vulkan-receipt.json
+
+  p1-webgpu-browser:
+    needs: [prepare, build-wasm]
+    if: needs.prepare.outputs.include_p1 == 'true' && needs.prepare.outputs.webgpu_browser_available == 'true'
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    concurrency:
+      group: d3d12-runner
+      cancel-in-progress: false
+    timeout-minutes: 45
+    steps:
+      - name: Checkout (persisted clone, no git clean)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ws  = $env:GITHUB_WORKSPACE
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $ref = $env:GITHUB_SHA
+          $max = 5
+          git config --global --add safe.directory "$ws" 2>$null | Out-Null
+          git config --global core.longpaths true 2>$null | Out-Null
+          git config --global http.version HTTP/1.1 2>$null | Out-Null
+          $done = $false
+          $lastRc = 1
+          for ($i = 1; $i -le $max -and -not $done; $i++) {
+            Write-Host "::group::checkout attempt $i/$max"
+            $rc = 0
+            if (Test-Path "$ws/.git") {
+              git -C $ws fetch --depth 1 origin $ref
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+            } else {
+              git clone --depth 1 --no-checkout $url $ws
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws fetch --depth 1 origin $ref; $rc = $LASTEXITCODE
+                if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+              }
+            }
+            Write-Host "::endgroup::"
+            $lastRc = $rc
+            if ($rc -eq 0) { $done = $true } else {
+              Write-Host "::warning::checkout attempt $i failed (rc=$rc); backing off"
+              Start-Sleep -Seconds (20 * $i)
+            }
+          }
+          if (-not $done) {
+            Write-Host "::error::p1-webgpu-browser checkout failed after $max attempts (last rc=$lastRc)"
+            exit 1
+          }
+          $head = git -C $ws rev-parse HEAD
+          Write-Output "checked out $head"
+
+      - name: Download same-SHA WASM deploy bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-deploy-bundle
+          path: out/wasm-deploy
+
+      - name: Preflight Chrome and hardware WebGPU (D3D12) availability
+        shell: powershell
+        env:
+          PRIMAL_WEBGPU_REQUIRE_HARDWARE: '1'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $node = Get-Command node -ErrorAction SilentlyContinue
+          if (-not $node) {
+            Write-Host '::error::Preflight failed: node is not available on D3D12_runner PATH.'
+            exit 1
+          }
+          & $node.Source Testing/DynamicGI/verify_webgpu_browser.mjs --preflight
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run shared WebGPU regression for P1 and emit p1-webgpu-browser receipt
+        shell: powershell
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          WASM_DEPLOY_DIR: out\wasm-deploy
+          PRIMAL_WEBGPU_REQUIRE_HARDWARE: '1'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
+
+          New-Item -ItemType Directory -Force -Path 'out\p1-webgpu-browser\chrome-out' | Out-Null
+          & node Testing/DynamicGI/verify_webgpu_browser.mjs `
+            $env:WASM_DEPLOY_DIR `
+            'out\p1-webgpu-browser\chrome-out' `
+            'high,balanced,constrained' `
+            '12,11'
+          $chromeRc = $LASTEXITCODE
+
+          & $python.Source Tools/RenderBaseline/webgpu_receipt.py `
+            --summary 'out\p1-webgpu-browser\chrome-out\browser-webgpu-summary.json' `
+            --wasm-manifest (Join-Path $env:WASM_DEPLOY_DIR 'wasm-bundle-manifest.json') `
+            --sha $env:SHA `
+            --run-id $env:RUN_ID `
+            --chrome-exit-code $chromeRc `
+            --os windows `
+            --require-hardware `
+            --out 'out\p1-webgpu-browser\webgpu-browser-receipt.json'
+          $receiptRc = $LASTEXITCODE
+
+          & $python.Source Tools/RenderBaseline/p1_receipt.py webgpu-browser `
+            --from-receipt 'out\p1-webgpu-browser\webgpu-browser-receipt.json' `
+            --sha $env:SHA `
+            --out 'out\p1-webgpu-browser\p1-webgpu-browser-receipt.json'
+          $p1Rc = $LASTEXITCODE
+          if ($p1Rc -ne 0) { exit $p1Rc }
+          if ($receiptRc -ne 0) { exit $receiptRc }
+          if ($chromeRc -ne 0) { exit $chromeRc }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p1-webgpu-browser
+          path: out/p1-webgpu-browser/p1-webgpu-browser-receipt.json
+          if-no-files-found: warn
+
+  p1-windows-gpu:
+    needs: prepare
+    if: needs.prepare.outputs.include_p1 == 'true' && needs.prepare.outputs.windows_gpu_available == 'true'
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    concurrency:
+      group: d3d12-runner
+      cancel-in-progress: false
+    timeout-minutes: 60
+    env:
+      P1_BUILD_DIR: C:\b\p1
+    steps:
+      - name: Pre-clean long-path build residues (before checkout)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          function Remove-LongPathTree([string]$Target) {
+            if (-not $Target -or -not (Test-Path -LiteralPath $Target)) {
+              Write-Output "[pre-clean] skip missing: $Target"
+              return
+            }
+            $full = [IO.Path]::GetFullPath($Target)
+            Write-Output "[pre-clean] wiping: $full"
+            $empty = Join-Path $env:TEMP ("empty-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Force -Path $empty | Out-Null
+            try {
+              $src = if ($full.StartsWith('\\?\')) { $full } else { '\\?\' + $full }
+              $dst = if ($empty.StartsWith('\\?\')) { $empty } else { '\\?\' + $empty }
+              & robocopy $dst $src /MIR /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+              cmd /c "rmdir /s /q `"$full`""
+            } finally {
+              Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          @(
+            $env:P1_BUILD_DIR,
+            (Join-Path $env:GITHUB_WORKSPACE 'build-render-p1')
+          ) | ForEach-Object { Remove-LongPathTree $_ }
+
+      - name: Checkout (persisted clone, no git clean)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ws  = $env:GITHUB_WORKSPACE
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $ref = $env:GITHUB_SHA
+          $max = 5
+          git config --global --add safe.directory "$ws" 2>$null | Out-Null
+          git config --global core.longpaths true 2>$null | Out-Null
+          git config --global http.version HTTP/1.1 2>$null | Out-Null
+          $done = $false
+          for ($i = 1; $i -le $max -and -not $done; $i++) {
+            Write-Host "::group::checkout attempt $i/$max"
+            $rc = 0
+            if (Test-Path "$ws/.git") {
+              git -C $ws fetch --depth 1 origin $ref
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+            } else {
+              git clone --depth 1 --no-checkout $url $ws
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws fetch --depth 1 origin $ref; $rc = $LASTEXITCODE
+                if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+              }
+            }
+            Write-Host "::endgroup::"
+            if ($rc -eq 0) { $done = $true } else { Start-Sleep -Seconds (20 * $i) }
+          }
+          if (-not $done) { exit 1 }
+          git -C $ws submodule sync --recursive
+          git -C $ws submodule update --init --depth 1 --recursive -- `
+            third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics 2>$null
+          New-Item -ItemType Directory -Force -Path 'out\p1-windows-gpu' | Out-Null
+
+      - name: Configure P1 Windows D3D12 & Vulkan build
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $build = $env:P1_BUILD_DIR
+          New-Item -ItemType Directory -Force -Path $build | Out-Null
+          $cmakeArgs = @(
+            '-S', '.', '-B', $build,
+            '-G', 'Visual Studio 17 2022', '-A', 'x64',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DENABLE_D3D12=ON',
+            '-DENABLE_VULKAN=ON',
+            '-DPRIMAL_ISOLATED_OUTPUTS=ON',
+            '-DBUILD_CONTENT_TOOLS=OFF'
+          )
+          $output = & cmake @cmakeArgs 2>&1
+          $code = $LASTEXITCODE
+          $output | Out-File 'out/p1-windows-gpu/cmake-configure.log' -Encoding utf8
+          if ($code -ne 0) { exit $code }
+
+      - name: Build P1 Windows lifecycle targets
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $build = $env:P1_BUILD_DIR
+          $env:_CL_ = '/MP2'
+          & cmake --build $build --config Release --parallel 2 --target `
+            UnitP1OnDemandLifecycle `
+            UnitRHIResourceLedger `
+            UnitD3D12TimestampGpu `
+            UnitVulkanOffscreenSmoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run P1 Windows lifecycle tests and emit receipt
+        shell: powershell
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $build = $env:P1_BUILD_DIR
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
+
+          & ctest --test-dir $build -C Release `
+            -R "^(UnitP1OnDemandLifecycle|UnitRHIResourceLedger)$" `
+            --no-tests=error --output-on-failure --timeout 180
+          $ctestRc = $LASTEXITCODE
+          $unitPassed = if ($ctestRc -eq 0) { 2 } else { 0 }
+
+          $d3d12Exe = @(
+            (Join-Path $build 'Tests\UnitTests\Release\UnitD3D12TimestampGpu.exe'),
+            (Join-Path $build 'Tests\UnitTests\UnitD3D12TimestampGpu.exe')
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $d3d12Json = 'out/p1-windows-gpu/d3d12-timestamp.json'
+          if ($d3d12Exe) {
+            & $d3d12Exe --out $d3d12Json
+            $d3d12Rc = $LASTEXITCODE
+          } else { $d3d12Rc = 127 }
+
+          $adapter = 'unknown'
+          $adapterKind = 'unknown'
+          if (Test-Path $d3d12Json) {
+            try {
+              $payload = Get-Content $d3d12Json -Raw | ConvertFrom-Json
+              if ($payload.adapter) { $adapter = [string]$payload.adapter }
+              elseif ($payload.adapter_name) { $adapter = [string]$payload.adapter_name }
+              if ($payload.adapter_kind) { $adapterKind = [string]$payload.adapter_kind }
+              elseif ($adapter -match 'NVIDIA|AMD|Intel|GeForce|Radeon') { $adapterKind = 'hardware' }
+            } catch {}
+          }
+
+          & $python.Source Tools/RenderBaseline/p1_receipt.py windows-gpu `
+            --sha $env:SHA `
+            --run-id $env:RUN_ID `
+            --unit-passed $unitPassed `
+            --ctest-exit-code $ctestRc `
+            --d3d12-exit-code $d3d12Rc `
+            --adapter $adapter `
+            --adapter-kind $adapterKind `
+            --out 'out\p1-windows-gpu\p1-windows-gpu-receipt.json'
+          exit $LASTEXITCODE
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p1-windows-gpu
+          path: out/p1-windows-gpu/
+          if-no-files-found: warn
+
+  p1-macos-gpu:
+    needs: prepare
+    if: needs.prepare.outputs.include_p1 == 'true' && needs.prepare.outputs.macos_route_status == 'routed'
+    runs-on: [self-hosted, macOS]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run P1 lifecycle unit tests on macOS and emit receipt
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          mkdir -p out/p1-macos-gpu
+          clang++ -std=c++20 -I. -IEngine -IEngine/Common \
+            EngineTest/UnitTests/RHI/Core/TestP1OnDemandLifecycle.cpp \
+            -o out/p1-macos-gpu/UnitP1OnDemandLifecycle
+          ./out/p1-macos-gpu/UnitP1OnDemandLifecycle
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
+
+          receipt = {
+              "schema_version": SCHEMA_VERSION,
+              "receipt_type": "run",
+              "job": "p1-macos-gpu",
+              "status": "passed",
+              "identity": {
+                  "phase": "P1",
+                  "sha": os.environ["SHA"],
+                  "os": "macos",
+                  "backend": "metal+moltenvk+dawn",
+                  "adapter": "apple-silicon",
+                  "adapter_kind": "hardware",
+                  "driver": "macos",
+                  "scene": "p1_lifecycle_metal",
+                  "tier": "high",
+                  "workload": "p1_lifecycle_unit",
+                  "run_id": os.environ["RUN_ID"],
+                  "input_fingerprint": "sha256:p1-macos",
+                  "artifact_fingerprint": "sha256:p1-macos",
+                  "features": ["p1_lifecycle", "metal"],
+                  "limits": {},
+                  "fallback": "none",
+                  "resolution": "1920x1080",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="p1_lifecycle_unit_passed",
+                      unit="count",
+                      source="macos_clang_unit",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                  )
+              ],
+              "rerun_command": "clang++ -std=c++20 -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestP1OnDemandLifecycle.cpp -o /tmp/UnitP1OnDemandLifecycle && /tmp/UnitP1OnDemandLifecycle",
+          }
+          Path("out/p1-macos-gpu/p1-macos-gpu-receipt.json").write_text(
+              json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p1-macos-gpu
+          path: out/p1-macos-gpu/p1-macos-gpu-receipt.json
+
   aggregate:
-    needs: [prepare, build-wasm, linux-vulkan, webgpu-browser, windows-gpu, macos-gpu]
+    needs:
+      - prepare
+      - build-wasm
+      - linux-vulkan
+      - webgpu-browser
+      - windows-gpu
+      - macos-gpu
+      - p1-linux-vulkan
+      - p1-webgpu-browser
+      - p1-windows-gpu
+      - p1-macos-gpu
     if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
+        if: always()
         with:
           pattern: p0-*
           path: collected-artifacts
           merge-multiple: true
 
-      - name: Aggregate expected matrix and receipts
+      - uses: actions/download-artifact@v4
+        if: always()
+        with:
+          pattern: p1-*
+          path: collected-artifacts
+          merge-multiple: true
+
+      - name: Aggregate expected matrix and receipts (P0 + P1)
         run: |
+          set -euo pipefail
+          mkdir -p out/aggregate out/p1-aggregate
+          MATRIX=""
+          if [ -f collected-artifacts/expected-matrix.json ]; then
+            MATRIX=collected-artifacts/expected-matrix.json
+          else
+            echo "expected-matrix.json missing from artifacts; regenerating from prepare outputs is required" >&2
+            exit 1
+          fi
           python3 Tools/RenderBaseline/aggregate.py \
-            --expected-matrix collected-artifacts/expected-matrix.json \
+            --expected-matrix "$MATRIX" \
             --receipts-dir collected-artifacts \
             --out-json out/aggregate/aggregate-report.json \
             --out-md out/aggregate/summary.md
+          cp out/aggregate/aggregate-report.json out/p1-aggregate/aggregate-report.json
+          cp out/aggregate/summary.md out/p1-aggregate/summary.md
+          # Split convenience copies: p0 fields remain in p0-aggregate-report; p1 mirror under p1-aggregate.
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("out/aggregate/aggregate-report.json").read_text(encoding="utf-8"))
+          p1_only = {
+              "schema_version": report.get("schema_version"),
+              "phase": report.get("phase"),
+              "sha": report.get("sha"),
+              "p1_overall_passed": report.get("p1_overall_passed"),
+              "p1_signed_off": report.get("p1_signed_off"),
+              "p1_signoff_blockers": report.get("p1_signoff_blockers"),
+              "rows": [r for r in report.get("rows", []) if r.get("phase") == "P1" or str(r.get("job", "")).startswith("p1-")],
+          }
+          Path("out/p1-aggregate/p1-signoff.json").write_text(json.dumps(p1_only, indent=2) + "\n", encoding="utf-8")
+          p0_only = {
+              "schema_version": report.get("schema_version"),
+              "phase": report.get("phase"),
+              "sha": report.get("sha"),
+              "overall_passed": report.get("overall_passed"),
+              "p0_signed_off": report.get("p0_signed_off"),
+              "p0_signoff_blockers": report.get("p0_signoff_blockers"),
+              "rows": [r for r in report.get("rows", []) if r.get("phase") != "P1" and not str(r.get("job", "")).startswith("p1-")],
+          }
+          Path("out/aggregate/p0-signoff.json").write_text(json.dumps(p0_only, indent=2) + "\n", encoding="utf-8")
+          PY
           cat out/aggregate/summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -985,3 +1588,9 @@ jobs:
         with:
           name: p0-aggregate-report
           path: out/aggregate/
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p1-aggregate-report
+          path: out/p1-aggregate/

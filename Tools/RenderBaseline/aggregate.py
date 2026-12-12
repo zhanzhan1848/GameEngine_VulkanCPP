@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform P0 receipt aggregator and Markdown summary generator."""
+"""Cross-platform P0/P1 receipt aggregator and Markdown summary generator."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -23,6 +23,14 @@ _SOFTWARE_ADAPTER_RE = re.compile(
 )
 
 
+def _job_phase(spec_or_row: Dict[str, Any], job_name: str = "") -> str:
+    phase = spec_or_row.get("phase")
+    if isinstance(phase, str) and phase.strip():
+        return phase.strip()
+    name = job_name or str(spec_or_row.get("job", ""))
+    return "P1" if name.startswith("p1-") else "P0"
+
+
 def aggregate_reports(
     expected_matrix: Dict[str, Any],
     receipts: List[Dict[str, Any]],
@@ -33,10 +41,12 @@ def aggregate_reports(
         by_job.setdefault(job, []).append(rec)
 
     rows: List[Dict[str, Any]] = []
-    overall_passed = True
+    job_phase_by_name: Dict[str, str] = {}
 
     for spec in expected_matrix.get("jobs", []):
         job = spec["job"]
+        job_phase = _job_phase(spec, job)
+        job_phase_by_name[job] = job_phase
         required = bool(spec.get("required", False))
         routed = bool(spec.get("routed", False))
         route_status = spec.get("route_status", "routed")
@@ -50,6 +60,7 @@ def aggregate_reports(
             rows.append(
                 {
                     "job": job,
+                    "phase": job_phase,
                     "required": required,
                     "routed": False,
                     "aggregate_status": route_status,
@@ -63,11 +74,10 @@ def aggregate_reports(
 
         if not job_receipts:
             agg_status = "missing_artifact"
-            if required:
-                overall_passed = False
             rows.append(
                 {
                     "job": job,
+                    "phase": job_phase,
                     "required": required,
                     "routed": True,
                     "aggregate_status": agg_status,
@@ -92,8 +102,17 @@ def aggregate_reports(
                 row_reasons.extend(parsed["errors"])
                 continue
 
+            identity = rec.get("identity", {}) if isinstance(rec.get("identity"), dict) else {}
+            # P1 negative case: receipt SHA must match the expected matrix (cross-SHA reuse).
+            if job_phase == "P1":
+                expected_sha = str(expected_matrix.get("sha", "") or "")
+                actual_sha = str(identity.get("sha", "") or "")
+                if expected_sha and actual_sha and actual_sha != expected_sha:
+                    row_status = "failed"
+                    row_reasons.append(f"sha mismatch: expected '{expected_sha}', got '{actual_sha}'")
+                    continue
+
             rec_status = rec.get("status")
-            identity = rec.get("identity", {})
             actual_adapter_kind = str(identity.get("adapter_kind", "unknown"))
             actual_adapter_name = str(identity.get("adapter", ""))
             rec_fallback = str(identity.get("fallback", ""))
@@ -173,6 +192,16 @@ def aggregate_reports(
                 ):
                     observed_ok_metrics.add(str(m.get("metric", "")))
 
+            # P1 negative case: request-only without draw evidence when declared.
+            if (
+                job_phase == "P1"
+                and bool(identity.get("request_without_draw"))
+                and "draw_verified" not in observed_ok_metrics
+                and "p1_draw_verified" not in observed_ok_metrics
+            ):
+                row_status = "failed"
+                row_reasons.append("request without draw: missing draw verification evidence")
+
         if row_status == "passed" and required_evidence:
             missing_ev = [ev for ev in required_evidence if ev not in observed_ok_metrics]
             if missing_ev:
@@ -188,12 +217,10 @@ def aggregate_reports(
                     row_status = "missing_real_evidence"
                     row_reasons.append(f"missing required real-scene evidence: {', '.join(missing_ev)}")
 
-        if required and row_status != "passed":
-            overall_passed = False
-
         rows.append(
             {
                 "job": job,
+                "phase": job_phase,
                 "required": required,
                 "routed": True,
                 "aggregate_status": row_status,
@@ -204,10 +231,26 @@ def aggregate_reports(
             }
         )
 
+    def _phase_passed(phase: str) -> bool:
+        ok = True
+        for row in rows:
+            if _job_phase(row, row.get("job", "")) != phase:
+                continue
+            if row.get("required") and row.get("aggregate_status") != "passed":
+                ok = False
+        return ok
+
+    has_p0_jobs = any(_job_phase(r, r.get("job", "")) == "P0" for r in rows)
+    has_p1_jobs = any(_job_phase(r, r.get("job", "")) == "P1" for r in rows)
+    # overall_passed remains the P0 rollup for backward compatibility with P0 consumers.
+    overall_passed = _phase_passed("P0") if has_p0_jobs else False
+    p1_overall_passed = _phase_passed("P1") if has_p1_jobs else False
+
     rows_by_job = {row["job"]: row for row in rows}
     p0_signoff_blockers: List[str] = []
+    p1_signoff_blockers: List[str] = []
 
-    def _has_verified_hardware_receipt(row: Dict[str, Any], required_metric: str, min_value: float = 0.0) -> tuple[bool, str]:
+    def _has_verified_hardware_receipt(row: Optional[Dict[str, Any]], required_metric: str, min_value: float = 0.0) -> Tuple[bool, str]:
         if not row:
             return False, "missing from expected matrix"
         if not row.get("routed"):
@@ -235,15 +278,34 @@ def aggregate_reports(
                     return True, ""
         return False, f"no verified hardware receipt with metric '{required_metric}'"
 
-    win_ok, win_reason = _has_verified_hardware_receipt(rows_by_job.get("windows-gpu", {}), "d3d12_gpu_ms", min_value=0.0)
-    if not win_ok:
-        p0_signoff_blockers.append(f"windows-gpu: {win_reason}")
+    if has_p0_jobs:
+        win_ok, win_reason = _has_verified_hardware_receipt(rows_by_job.get("windows-gpu"), "d3d12_gpu_ms", min_value=0.0)
+        if not win_ok:
+            p0_signoff_blockers.append(f"windows-gpu: {win_reason}")
 
-    webgpu_ok, webgpu_reason = _has_verified_hardware_receipt(rows_by_job.get("webgpu-browser", {}), "mode12_tiers_verified", min_value=0.0)
-    if not webgpu_ok:
-        p0_signoff_blockers.append(f"webgpu-browser: {webgpu_reason}")
+        webgpu_ok, webgpu_reason = _has_verified_hardware_receipt(rows_by_job.get("webgpu-browser"), "mode12_tiers_verified", min_value=0.0)
+        if not webgpu_ok:
+            p0_signoff_blockers.append(f"webgpu-browser: {webgpu_reason}")
+    else:
+        p0_signoff_blockers.append("baseline_phase excludes P0")
 
-    p0_signed_off = bool(overall_passed and not p0_signoff_blockers)
+    if has_p1_jobs:
+        p1_win_ok, p1_win_reason = _has_verified_hardware_receipt(
+            rows_by_job.get("p1-windows-gpu"), "p1_lifecycle_unit_passed", min_value=0.0
+        )
+        if not p1_win_ok:
+            p1_signoff_blockers.append(f"p1-windows-gpu: {p1_win_reason}")
+
+        p1_web_ok, p1_web_reason = _has_verified_hardware_receipt(
+            rows_by_job.get("p1-webgpu-browser"), "p1_shared_regression_verified", min_value=0.0
+        )
+        if not p1_web_ok:
+            p1_signoff_blockers.append(f"p1-webgpu-browser: {p1_web_reason}")
+    else:
+        p1_signoff_blockers.append("baseline_phase excludes P1")
+
+    p0_signed_off = bool(has_p0_jobs and overall_passed and not p0_signoff_blockers)
+    p1_signed_off = bool(has_p1_jobs and p1_overall_passed and not p1_signoff_blockers)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -252,6 +314,9 @@ def aggregate_reports(
         "overall_passed": overall_passed,
         "p0_signed_off": p0_signed_off,
         "p0_signoff_blockers": p0_signoff_blockers,
+        "p1_overall_passed": p1_overall_passed,
+        "p1_signed_off": p1_signed_off,
+        "p1_signoff_blockers": p1_signoff_blockers,
         "rows": rows,
     }
 
@@ -259,30 +324,48 @@ def aggregate_reports(
 def render_markdown_summary(report: Dict[str, Any]) -> str:
     overall_passed = bool(report.get("overall_passed"))
     p0_signed_off = bool(report.get("p0_signed_off"))
+    p1_signed_off = bool(report.get("p1_signed_off"))
+    p1_overall = bool(report.get("p1_overall_passed"))
     blockers = list(report.get("p0_signoff_blockers") or [])
+    p1_blockers = list(report.get("p1_signoff_blockers") or [])
     if p0_signed_off:
         signoff_line = "- **P0 Sign-Off**: SIGNED OFF"
     elif overall_passed:
         signoff_line = "- **P0 Sign-Off**: NOT SIGNED OFF (路由子集通过，P0 未签收)"
     else:
         signoff_line = "- **P0 Sign-Off**: NOT SIGNED OFF"
+
+    if p1_signed_off:
+        p1_signoff_line = "- **P1 Sign-Off**: SIGNED OFF"
+    elif p1_overall:
+        p1_signoff_line = "- **P1 Sign-Off**: NOT SIGNED OFF (路由子集通过，P1 未签收)"
+    elif "baseline_phase excludes P1" in p1_blockers:
+        p1_signoff_line = "- **P1 Sign-Off**: NOT REQUESTED"
+    else:
+        p1_signoff_line = "- **P1 Sign-Off**: NOT SIGNED OFF"
+
     lines = [
-        f"# P0 Cross-Backend Baseline Summary (`{report.get('sha', '')[:8]}`)",
+        f"# Cross-Backend Baseline Summary (`{report.get('sha', '')[:8]}`)",
         "",
-        f"- **Overall Status**: {'PASSED' if overall_passed else 'FAILED'}",
+        f"- **Phase**: `{report.get('phase', 'P0')}`",
+        f"- **P0 Overall Status**: {'PASSED' if overall_passed else 'FAILED'}",
         signoff_line,
     ]
     if blockers:
         lines.append(f"- **P0 Sign-Off Blockers**: {'; '.join(blockers)}")
+    lines.append(f"- **P1 Overall Status**: {'PASSED' if p1_overall else 'FAILED'}")
+    lines.append(p1_signoff_line)
+    if p1_blockers:
+        lines.append(f"- **P1 Sign-Off Blockers**: {'; '.join(p1_blockers)}")
     lines.extend([
         f"- **Schema Version**: `{report.get('schema_version')}`",
         "",
-        "| Job | Required | Routed | Status | Qualification | A/A | Reason |",
-        "|---|---|---|---|---|---|---|",
+        "| Job | Phase | Required | Routed | Status | Qualification | A/A | Reason |",
+        "|---|---|---|---|---|---|---|---|",
     ])
     for row in report.get("rows", []):
         lines.append(
-            f"| `{row['job']}` | {row['required']} | {row['routed']} | `{row['aggregate_status']}` | `{row.get('qualification_status', 'unknown')}` | `{row.get('aa_status', 'unknown')}` | {row['reason']} |"
+            f"| `{row['job']}` | `{row.get('phase', 'P0')}` | {row['required']} | {row['routed']} | `{row['aggregate_status']}` | `{row.get('qualification_status', 'unknown')}` | `{row.get('aa_status', 'unknown')}` | {row['reason']} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -323,7 +406,7 @@ def format_aggregate_failure_report(
 
 
 def main(argv: List[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Aggregate P0 render baseline receipts.")
+    parser = argparse.ArgumentParser(description="Aggregate P0/P1 render baseline receipts.")
     parser.add_argument("--expected-matrix", required=True, help="Path to expected-matrix.json")
     parser.add_argument("--receipts-dir", required=True, help="Directory containing receipt JSON files")
     parser.add_argument("--out-json", required=True, help="Output path for aggregate-report.json")
@@ -335,7 +418,7 @@ def main(argv: List[str] | None = None) -> int:
     receipts_dir = Path(args.receipts_dir)
     if receipts_dir.exists():
         for path in sorted(receipts_dir.rglob("*.json")):
-            if path.name in ("expected-matrix.json", "aggregate-report.json"):
+            if path.name in ("expected-matrix.json", "aggregate-report.json", "expected-matrix-p1.json"):
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -362,7 +445,11 @@ def main(argv: List[str] | None = None) -> int:
     Path(args.out_md).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out_md).write_text(md, encoding="utf-8")
 
-    if not report["overall_passed"]:
+    # Fail the step if any required routed job (P0 or P1) failed.
+    any_required_failed = any(
+        row.get("required") and row.get("aggregate_status") != "passed" for row in report.get("rows", [])
+    )
+    if any_required_failed:
         print(format_aggregate_failure_report(report, out_json=args.out_json, out_md=args.out_md))
         return 1
     return 0

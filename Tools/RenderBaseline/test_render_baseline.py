@@ -10,7 +10,14 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from Tools.RenderBaseline.aggregate import aggregate_reports, main as aggregate_main, render_markdown_summary
-from Tools.RenderBaseline.expected_matrix import build_expected_matrix, classify_macos_runner_inventory
+from Tools.RenderBaseline.expected_matrix import (
+    build_expected_matrix,
+    classify_macos_runner_inventory,
+    normalize_baseline_phase,
+    phase_includes_p0,
+    phase_includes_p1,
+)
+from Tools.RenderBaseline.p1_receipt import build_p1_windows_gpu_receipt, retarget_webgpu_receipt_as_p1
 from Tools.RenderBaseline.parser import (
     compute_frame_stats,
     parse_and_validate_receipt,
@@ -1643,6 +1650,321 @@ class TestWindowsGpuReceipt(unittest.TestCase):
         self.assertIn("remove_long_path_tree.ps1", win_section)
         self.assertIn("EBUSY", win_section)
         self.assertIn("out/windows-gpu/", win_section)
+
+        # P1 CI extension: phase input, path filters, p1 jobs, gated hardware, independent artifacts.
+        self.assertIn("baseline_phase:", wf_text)
+        self.assertIn("default: both", wf_text)
+        self.assertIn("Engine/Graphics/RenderPipeline/**", wf_text)
+        self.assertIn("Engine/Graphics/Lumen/SurfaceCache/**", wf_text)
+        self.assertIn("Engine/Graphics/Nanite/**", wf_text)
+        self.assertIn("EngineTest/UnitTests/RHI/**", wf_text)
+        self.assertIn("p1-linux-vulkan:", wf_text)
+        self.assertIn("p1-windows-gpu:", wf_text)
+        self.assertIn("p1-webgpu-browser:", wf_text)
+        self.assertIn("p1-macos-gpu:", wf_text)
+        self.assertIn("p1-aggregate-report", wf_text)
+        self.assertIn("name: p1-prepare", wf_text)
+        # P1 hardware remains dispatch-gated via the same inputs as P0.
+        self.assertIn("include_p1 == 'true' && needs.prepare.outputs.windows_gpu_available == 'true'", wf_text)
+        self.assertIn("include_p1 == 'true' && needs.prepare.outputs.webgpu_browser_available == 'true'", wf_text)
+        # Ordinary push must not auto-enable Windows GPU inputs.
+        dispatch = wf_text.split("workflow_dispatch:")[1].split("push:")[0]
+        self.assertIn("run_windows_gpu:", dispatch)
+        self.assertIn("run_webgpu_browser:", dispatch)
+        self.assertEqual(dispatch.count("default: false"), 2)
+
+
+class TestP1CiMatrixAndAggregate(unittest.TestCase):
+    SHA = "b0d6c63b70adb5aa909da7521116e34a86e59489"
+
+    def _p1_software_receipts(self):
+        return [
+            make_valid_receipt(
+                job="p1-prepare",
+                os_name="linux",
+                backend="none",
+                adapter="none",
+                adapter_kind="none",
+                status="passed",
+                metrics=[
+                    build_metric(
+                        metric="p1_model_fault_tests_passed",
+                        unit="count",
+                        source="test_render_baseline.py",
+                        sample_count=1,
+                        statistic="count",
+                        value=1.0,
+                        status=MetricStatus.OK,
+                    )
+                ],
+            ),
+            make_valid_receipt(
+                job="p1-linux-vulkan",
+                os_name="linux",
+                backend="vulkan",
+                adapter="llvmpipe",
+                adapter_kind="software",
+                status="passed",
+                metrics=[
+                    build_metric(
+                        metric="p1_lifecycle_unit_passed",
+                        unit="count",
+                        source="UnitP1OnDemandLifecycle",
+                        sample_count=1,
+                        statistic="count",
+                        value=1.0,
+                        status=MetricStatus.OK,
+                    ),
+                    build_metric(
+                        metric="lavapipe_offscreen_pixels_verified",
+                        unit="count",
+                        source="vulkan_lavapipe_offscreen_smoke",
+                        sample_count=4096,
+                        statistic="count",
+                        value=4096.0,
+                        status=MetricStatus.OK,
+                    ),
+                ],
+            ),
+        ]
+
+    def test_phase_helpers_and_default_matrix_stays_p0_only(self):
+        self.assertEqual(normalize_baseline_phase(None), "both")
+        self.assertEqual(normalize_baseline_phase(""), "both")
+        self.assertTrue(phase_includes_p0("both"))
+        self.assertTrue(phase_includes_p1("both"))
+        self.assertFalse(phase_includes_p1("P0"))
+        matrix = build_expected_matrix(sha=self.SHA, windows_gpu_available=False, webgpu_browser_available=False)
+        jobs = {j["job"] for j in matrix["jobs"]}
+        self.assertIn("prepare", jobs)
+        self.assertNotIn("p1-prepare", jobs)
+        self.assertEqual(matrix["phase"], "P0")
+
+    def test_p1_ci_jobs_fixture_lists_negative_cases(self):
+        path = Path("Tools/RenderBaseline/fixtures/p1_ci_jobs.json")
+        self.assertTrue(path.exists())
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["dispatch_inputs"]["baseline_phase"]["default"], "both")
+        self.assertFalse(data["dispatch_inputs"]["run_windows_gpu"]["default"])
+        self.assertFalse(data["dispatch_inputs"]["run_webgpu_browser"]["default"])
+        self.assertIn("request_without_draw", data["negative_cases"])
+        self.assertEqual(data["signoff"]["field"], "p1_signed_off")
+        self.assertIn("p0_signed_off", data["signoff"]["must_not_affect"])
+
+    def test_p1_software_pass_does_not_flip_p0_signed_off(self):
+        matrix = build_expected_matrix(
+            sha=self.SHA,
+            macos_route_status="skipped_no_runner",
+            windows_gpu_available=False,
+            webgpu_browser_available=False,
+            baseline_phase="both",
+        )
+        p0_receipts = [
+            make_valid_receipt(
+                job="prepare",
+                os_name="linux",
+                backend="none",
+                adapter="none",
+                adapter_kind="none",
+                status="passed",
+                metrics=[
+                    build_metric(
+                        metric="manifest_baseline_count",
+                        unit="count",
+                        source="p0_manifest.json",
+                        sample_count=7,
+                        statistic="count",
+                        value=7.0,
+                        status=MetricStatus.OK,
+                    )
+                ],
+            ),
+            make_valid_receipt(
+                job="linux-vulkan",
+                os_name="linux",
+                backend="vulkan",
+                adapter="llvmpipe",
+                adapter_kind="software",
+                status="passed",
+                metrics=[
+                    build_metric(
+                        metric="cpp_unit_tests_passed",
+                        unit="count",
+                        source="linux_gxx_unit",
+                        sample_count=5,
+                        statistic="count",
+                        value=5.0,
+                        status=MetricStatus.OK,
+                    ),
+                    build_metric(
+                        metric="lavapipe_offscreen_pixels_verified",
+                        unit="count",
+                        source="vulkan_lavapipe_offscreen_smoke",
+                        sample_count=4096,
+                        statistic="count",
+                        value=4096.0,
+                        status=MetricStatus.OK,
+                    ),
+                ],
+            ),
+        ]
+        agg = aggregate_reports(matrix, p0_receipts + self._p1_software_receipts())
+        self.assertTrue(agg["overall_passed"])
+        self.assertTrue(agg["p1_overall_passed"])
+        self.assertFalse(agg["p0_signed_off"])
+        self.assertFalse(agg["p1_signed_off"])
+        self.assertTrue(any(b.startswith("windows-gpu:") for b in agg["p0_signoff_blockers"]))
+        self.assertTrue(any(b.startswith("p1-windows-gpu:") for b in agg["p1_signoff_blockers"]))
+        md = render_markdown_summary(agg)
+        self.assertIn("P1 Sign-Off", md)
+
+    def test_p1_signed_off_requires_both_hardware_gates(self):
+        matrix = build_expected_matrix(
+            sha=self.SHA,
+            macos_route_status="skipped_no_runner",
+            windows_gpu_available=True,
+            webgpu_browser_available=True,
+            baseline_phase="P1",
+        )
+        win = build_p1_windows_gpu_receipt(
+            sha=self.SHA,
+            run_id="run-p1",
+            unit_passed=2,
+            ctest_rc=0,
+            d3d12_rc=0,
+            adapter="NVIDIA GeForce GTX 1060 6GB",
+            adapter_kind="hardware",
+        )
+        web_src = make_valid_receipt(
+            job="webgpu-browser",
+            os_name="windows",
+            backend="webgpu",
+            adapter="NVIDIA GeForce GTX 1060 6GB",
+            adapter_kind="hardware",
+            status="passed",
+            metrics=[
+                build_metric(
+                    metric="mode12_tiers_verified",
+                    unit="count",
+                    source="verify_webgpu_browser.mjs",
+                    sample_count=3,
+                    statistic="count",
+                    value=3.0,
+                    status=MetricStatus.OK,
+                )
+            ],
+        )
+        web = retarget_webgpu_receipt_as_p1(web_src, sha=self.SHA)
+        agg = aggregate_reports(matrix, self._p1_software_receipts() + [win, web])
+        self.assertFalse(agg["overall_passed"])  # P0 excluded
+        self.assertTrue(agg["p1_overall_passed"])
+        self.assertFalse(agg["p0_signed_off"])
+        self.assertTrue(agg["p1_signed_off"])
+        self.assertEqual(agg["p1_signoff_blockers"], [])
+
+    def test_p1_negative_sha_mismatch_and_request_without_draw(self):
+        matrix = build_expected_matrix(
+            sha=self.SHA,
+            macos_route_status="skipped_no_runner",
+            windows_gpu_available=False,
+            webgpu_browser_available=False,
+            baseline_phase="P1",
+        )
+        bad_sha = make_valid_receipt(
+            job="p1-linux-vulkan",
+            os_name="linux",
+            backend="vulkan",
+            adapter="llvmpipe",
+            adapter_kind="software",
+            status="passed",
+            metrics=[
+                build_metric(
+                    metric="p1_lifecycle_unit_passed",
+                    unit="count",
+                    source="UnitP1OnDemandLifecycle",
+                    sample_count=1,
+                    statistic="count",
+                    value=1.0,
+                    status=MetricStatus.OK,
+                ),
+                build_metric(
+                    metric="lavapipe_offscreen_pixels_verified",
+                    unit="count",
+                    source="vulkan_lavapipe_offscreen_smoke",
+                    sample_count=4096,
+                    statistic="count",
+                    value=4096.0,
+                    status=MetricStatus.OK,
+                ),
+            ],
+        )
+        bad_sha["identity"]["sha"] = "deadbeef" * 5
+        prepare = self._p1_software_receipts()[0]
+        agg = aggregate_reports(matrix, [prepare, bad_sha])
+        self.assertFalse(agg["p1_overall_passed"])
+        row = next(r for r in agg["rows"] if r["job"] == "p1-linux-vulkan")
+        self.assertEqual(row["aggregate_status"], "failed")
+        self.assertIn("sha mismatch", row["reason"])
+
+        req_only = make_valid_receipt(
+            job="p1-linux-vulkan",
+            os_name="linux",
+            backend="vulkan",
+            adapter="llvmpipe",
+            adapter_kind="software",
+            status="passed",
+            metrics=[
+                build_metric(
+                    metric="p1_lifecycle_unit_passed",
+                    unit="count",
+                    source="UnitP1OnDemandLifecycle",
+                    sample_count=1,
+                    statistic="count",
+                    value=1.0,
+                    status=MetricStatus.OK,
+                ),
+                build_metric(
+                    metric="lavapipe_offscreen_pixels_verified",
+                    unit="count",
+                    source="vulkan_lavapipe_offscreen_smoke",
+                    sample_count=4096,
+                    statistic="count",
+                    value=4096.0,
+                    status=MetricStatus.OK,
+                ),
+            ],
+        )
+        req_only["identity"]["request_without_draw"] = True
+        agg2 = aggregate_reports(matrix, [prepare, req_only])
+        row2 = next(r for r in agg2["rows"] if r["job"] == "p1-linux-vulkan")
+        self.assertEqual(row2["aggregate_status"], "failed")
+        self.assertIn("request without draw", row2["reason"])
+
+    def test_p1_hardware_software_fallback_blocks_signoff(self):
+        matrix = build_expected_matrix(
+            sha=self.SHA,
+            macos_route_status="skipped_no_runner",
+            windows_gpu_available=True,
+            webgpu_browser_available=False,
+            baseline_phase="P1",
+        )
+        soft = build_p1_windows_gpu_receipt(
+            sha=self.SHA,
+            run_id="run-p1",
+            unit_passed=2,
+            ctest_rc=0,
+            d3d12_rc=0,
+            adapter="Microsoft Basic Render Driver",
+            adapter_kind="hardware",  # spoofed; name forces software
+        )
+        # Force declared hardware with software name through receipt builder path that keeps kind.
+        soft["identity"]["adapter_kind"] = "hardware"
+        soft["identity"]["fallback"] = "none"
+        soft["status"] = "passed"
+        agg = aggregate_reports(matrix, self._p1_software_receipts() + [soft])
+        self.assertFalse(agg["p1_signed_off"])
+        win_row = next(r for r in agg["rows"] if r["job"] == "p1-windows-gpu")
+        self.assertEqual(win_row["aggregate_status"], "adapter_mismatch")
 
 
 if __name__ == "__main__":

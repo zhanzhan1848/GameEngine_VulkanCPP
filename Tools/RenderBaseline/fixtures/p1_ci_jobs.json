@@ -1,0 +1,75 @@
+{
+  "schema_version": "1.0.0",
+  "phase": "P1",
+  "description": "P1 CI job names, dispatch gates, and required evidence for render-p0-baseline.yml",
+  "workflow": ".github/workflows/render-p0-baseline.yml",
+  "dispatch_inputs": {
+    "baseline_phase": {
+      "type": "choice",
+      "options": ["P0", "P1", "both"],
+      "default": "both",
+      "notes": "Push/PR treat missing input as both. P0-only keeps legacy job set."
+    },
+    "run_windows_gpu": {
+      "type": "boolean",
+      "default": false,
+      "reused_by": ["windows-gpu", "p1-windows-gpu"]
+    },
+    "run_webgpu_browser": {
+      "type": "boolean",
+      "default": false,
+      "reused_by": ["webgpu-browser", "p1-webgpu-browser"]
+    }
+  },
+  "jobs": [
+    {
+      "job": "p1-prepare",
+      "artifact": "p1-prepare",
+      "required_on": ["push", "pull_request", "workflow_dispatch"],
+      "required_evidence": ["p1_model_fault_tests_passed"]
+    },
+    {
+      "job": "p1-linux-vulkan",
+      "artifact": "p1-linux-vulkan",
+      "required_on": ["push", "pull_request", "workflow_dispatch"],
+      "required_evidence": ["p1_lifecycle_unit_passed", "lavapipe_offscreen_pixels_verified"]
+    },
+    {
+      "job": "p1-windows-gpu",
+      "artifact": "p1-windows-gpu",
+      "gate": "run_windows_gpu",
+      "default_routed": false,
+      "required_evidence": ["p1_lifecycle_unit_passed"]
+    },
+    {
+      "job": "p1-webgpu-browser",
+      "artifact": "p1-webgpu-browser",
+      "gate": "run_webgpu_browser",
+      "default_routed": false,
+      "required_evidence": ["p1_shared_regression_verified"]
+    },
+    {
+      "job": "p1-macos-gpu",
+      "artifact": "p1-macos-gpu",
+      "gate": "macos_route_status==routed",
+      "default_routed": false,
+      "required_evidence": ["p1_lifecycle_unit_passed"]
+    }
+  ],
+  "negative_cases": [
+    "missing_required_artifact",
+    "sha_mismatch_across_jobs",
+    "hardware_falls_back_to_software",
+    "forged_fixed_metric_value_without_samples",
+    "request_without_draw"
+  ],
+  "signoff": {
+    "field": "p1_signed_off",
+    "blockers_field": "p1_signoff_blockers",
+    "requires_hardware_metrics": {
+      "p1-windows-gpu": "p1_lifecycle_unit_passed",
+      "p1-webgpu-browser": "p1_shared_regression_verified"
+    },
+    "must_not_affect": ["p0_signed_off", "p0_signoff_blockers"]
+  }
+}

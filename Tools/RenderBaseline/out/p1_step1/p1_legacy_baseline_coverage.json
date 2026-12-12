@@ -1,18 +1,18 @@
 {
   "phase": "P1_step1_legacy_both_off",
-  "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+  "sha": "7f6cddf50465eb851708802db9bd5fdbfdd481a0",
   "host": {
     "os": "darwin",
     "arch": "arm64",
     "release": "27.2.0",
     "device_label": "Darwin-arm64"
   },
-  "rerun_command": "python3 Tools/RenderBaseline/run_p1_local.py --out /tmp/p1-step1-out",
+  "rerun_command": "python3 Tools/RenderBaseline/run_p1_local.py --out /tmp/p1-final",
   "rows": [
     {
       "row": "legacy_model_sc_nanite_both_off",
       "device": "Darwin-arm64",
-      "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+      "sha": "7f6cddf50465eb851708802db9bd5fdbfdd481a0",
       "switches": {
         "requested": {
           "onDemandSurfaceCache": false,
@@ -32,7 +32,7 @@
           "nanite_live_bytes": 268435456
         }
       },
-      "raw_log": "/tmp/p1-step1-out/unit_p1_lifecycle.log",
+      "raw_log": "/tmp/p1-final/unit_p1_lifecycle.log",
       "status": "covered_model",
       "aa_status": "model_aa_ok",
       "notes": "UnitP1OnDemandLifecycle legacy path; physical reclaim + generation distinct"
@@ -40,7 +40,7 @@
     {
       "row": "nanite_empty_working_set_legacy",
       "device": "Darwin-arm64",
-      "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+      "sha": "7f6cddf50465eb851708802db9bd5fdbfdd481a0",
       "switches": {
         "requested": {
           "onDemandSurfaceCache": false,
@@ -60,7 +60,7 @@
           "expect_request_count": 0
         }
       },
-      "raw_log": "/tmp/p1-step1-out/unit_p1_lifecycle.log",
+      "raw_log": "/tmp/p1-final/unit_p1_lifecycle.log",
       "status": "covered_model",
       "aa_status": "pending_device_aa",
       "notes": "Legacy eagerly allocates 256 MiB; real Player empty-WS pending CI/hardware"
@@ -68,7 +68,7 @@
     {
       "row": "nanite_real_request_legacy_prep",
       "device": "Darwin-arm64",
-      "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+      "sha": "7f6cddf50465eb851708802db9bd5fdbfdd481a0",
       "switches": {
         "requested": {
           "onDemandSurfaceCache": false,
@@ -93,7 +93,7 @@
           ]
         }
       },
-      "raw_log": "/tmp/p1-step1-out/unit_p1_lifecycle.log",
+      "raw_log": "/tmp/p1-final/unit_p1_lifecycle.log",
       "status": "covered_model",
       "aa_status": "pending_device_aa",
       "notes": "Model covers request/dup/two-gen retire; GPU payload draw verify pending real host"
@@ -101,7 +101,7 @@
     {
       "row": "dual_room_legacy_aa",
       "device": "Darwin-arm64",
-      "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+      "sha": "7f6cddf50465eb851708802db9bd5fdbfdd481a0",
       "switches": {
         "requested": {
           "onDemandSurfaceCache": false,
@@ -128,7 +128,7 @@
     {
       "row": "sponza_legacy_aa",
       "device": "Darwin-arm64",
-      "sha": "a7ed1d392048b7d3acdc54ac3c6f6a9cfb3771e2",
+      "sha": "7f6cddf50465eb851708802db9bd5fdbfdd481a0",
       "switches": {
         "requested": {
           "onDemandSurfaceCache": false,

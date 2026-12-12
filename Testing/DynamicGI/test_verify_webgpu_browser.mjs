@@ -1233,7 +1233,11 @@ test('Windows Chrome args never force SwiftShader and hardware probe disables fa
     const winGpuSection = wfText.split('  windows-gpu:')[1].split('  macos-gpu:')[0];
     const aggSection = wfText.split('  aggregate:')[1];
     assert.match(wfText, /run_webgpu_browser:\s*\n\s+description:.*\n\s+type:\s*boolean\s*\n\s+default:\s*false/);
-    assert.match(webgpuSection, /if:\s*needs\.prepare\.outputs\.webgpu_browser_available == 'true'/);
+    // P0 webgpu remains dispatch-gated; include_p0 keeps P1-only runs from occupying this job.
+    assert.match(
+        webgpuSection,
+        /if:\s*needs\.prepare\.outputs\.include_p0 == 'true' && needs\.prepare\.outputs\.webgpu_browser_available == 'true'/,
+    );
     assert.match(webgpuSection, /runs-on:\s*\[self-hosted,\s*Windows,\s*X64,\s*D3D12,\s*Vulkan\]/);
     assert.match(webgpuSection, /group:\s*d3d12-runner/);
     assert.match(webgpuSection, /cancel-in-progress:\s*false/);
