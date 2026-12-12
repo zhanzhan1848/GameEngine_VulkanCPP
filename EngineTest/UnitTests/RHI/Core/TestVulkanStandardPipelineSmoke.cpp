@@ -751,6 +751,13 @@ TestResult TestVulkanStandardPipelineRender_NonEditor(bool waitRecovery) {
     texSamplerDesc.maxLod = 100.0f;
     texSamplerDesc.comparisonFunc = ComparisonFunc::Never;
     SamplerHandle texSampler = fx.base->CreateSampler(texSamplerDesc);
+    TEST_ASSERT(texSampler != handles::INVALID_SAMPLER, "Create material array sampler");
+    // The draw pipeline owns its defaults. This fixture only lends it the
+    // material registry's arrays and our sampler while recording the scene.
+    const auto defaultAlbedo = gpuDraw.GetAlbedoTextureArray();
+    const auto defaultNormal = gpuDraw.GetNormalTextureArray();
+    const auto defaultORM = gpuDraw.GetORMTextureArray();
+    const auto defaultSampler = gpuDraw.GetTextureSampler();
     gpuDraw.SetTextureArrays(
         registry->GetAlbedoTextureArray(),
         registry->GetNormalTextureArray(),
@@ -1472,8 +1479,16 @@ TestResult TestVulkanStandardPipelineRender_NonEditor(bool waitRecovery) {
     // Cleanup (order matters: pipeline + registry first to release any
     // references they hold to clusters/entities/textures).
     // -------------------------------------------------------------
-    pipeline.Shutdown();
+    gpuDraw.SetTextureArrays(defaultAlbedo, defaultNormal, defaultORM, defaultSampler);
+    TEST_ASSERT(pipeline.TryShutdown(), "Pipeline drain before releasing borrowed materials");
+    TEST_ASSERT(fx.vk->GetTexture(registry->GetAlbedoTextureArray()) &&
+                fx.vk->GetTexture(registry->GetNormalTextureArray()) &&
+                fx.vk->GetTexture(registry->GetORMTextureArray()) &&
+                fx.vk->GetSampler(texSampler), "Pipeline destroyed borrowed resources");
     registry->Shutdown(fx.base);
+    TEST_ASSERT(registry->GetAlbedoTextureArray() == handles::INVALID_RESOURCE &&
+                registry->GetNormalTextureArray() == handles::INVALID_RESOURCE &&
+                registry->GetORMTextureArray() == handles::INVALID_RESOURCE, "Registry arrays still bound");
     delete registry;
 
     // Remove cluster components + entities (reverse order).
@@ -1482,8 +1497,7 @@ TestResult TestVulkanStandardPipelineRender_NonEditor(bool waitRecovery) {
 
     fx.base->DestroyBuffer(readback);
     fx.base->DestroyTexture(renderTarget);
-    // texSampler ownership transferred to GPUDrivenDrawPipeline via SetTextureArrays;
-    // pipeline.Shutdown() destroys it. Don't double-destroy here.
+    fx.base->DestroySampler(texSampler);
     fx.base->DestroySampler(materialSampler);
     fx.base->DestroyTexture(fallbackDiffuse);
     fx.base->DestroyTexture(fallbackNormal);
