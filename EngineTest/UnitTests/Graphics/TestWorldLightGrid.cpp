@@ -272,22 +272,22 @@ void edgeCases() {
     damaged=table; damaged.pop_back();
     rejected([&]{validate(damaged,5,32);});
 
-    auto far=box;
-    far[0].bounds_center={121.221146f,0,0};
-    far[1].bounds_center={53549.36f,0,0};
+    auto distantBounds=box;
+    distantBounds[0].bounds_center={121.221146f,0,0};
+    distantBounds[1].bounds_center={53549.36f,0,0};
     auto one=lamps({1,false,false,false},0);
     one[0].position={46870.84765625f,.001f,0.f};
     one[0].range=.002f;
     auto distant=snapshot(one);
-    const auto big=BuildWorldLightGrid(far,distant,32);
+    const auto big=BuildWorldLightGrid(distantBounds,distant,32);
     validate(big,1,32);
     const Point receiver{46870.84765625f,0,0};
     require(compare(distant,big,receiver,lookup(big,1,receiver))==1,"rounded large coordinate missed");
-    far[0].bounds_radius=-1.f;
-    require(BuildWorldLightGrid(far,distant,32).empty(),"negative radius must reject grid");
-    far[0].bounds_radius=0.f;
-    far[0].bounds_center.x=std::bit_cast<float>(0x7fc00000u);
-    require(BuildWorldLightGrid(far,distant,32).empty() && BuildWorldLightGrid({},distant,32).empty(),
+    distantBounds[0].bounds_radius=-1.f;
+    require(BuildWorldLightGrid(distantBounds,distant,32).empty(),"negative radius must reject grid");
+    distantBounds[0].bounds_radius=0.f;
+    distantBounds[0].bounds_center.x=std::bit_cast<float>(0x7fc00000u);
+    require(BuildWorldLightGrid(distantBounds,distant,32).empty() && BuildWorldLightGrid({},distant,32).empty(),
             "invalid receiver geometry must reject grid");
 }
 
