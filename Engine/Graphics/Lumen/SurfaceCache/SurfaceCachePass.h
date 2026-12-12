@@ -123,14 +123,18 @@ public:
         pending_seeds_.Submitted();
     }
     void CancelRecording();
-    void RecordLedgerLastUseSubmit(u64 frame, u32 frameSlot, u64 submitTicket) {
-        if (optional_atlases_.Submitted(frame, frameSlot, submitTicket)) {
+    bool RecordLedgerLastUseSubmit(u64 frame, u32 frameSlot, u64 submitTicket) {
+        const bool accepted = optional_atlases_.Submitted(frame, frameSlot, submitTicket);
+        if (accepted) {
             page_clear_.OnRecordingSubmitted();
             history_.Submitted();
             pending_seeds_.Submitted();
         }
+        return accepted;
     }
     void OnFrameSlotCompleted(u64 completedTicket, u64 frame);
+    void InvalidateAtlasCompletionProof() { optional_atlases_.InvalidateCompletionProof(); }
+    void OnConfirmedDeviceIdle() { optional_atlases_.OnConfirmedDeviceIdle(); }
     u32 GetAtlasLedgerLiveCount() const { return optional_atlases_.LiveCount(); }
 
     SurfaceCacheOutput AddPass(

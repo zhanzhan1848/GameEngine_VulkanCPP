@@ -323,6 +323,12 @@ public:
         (void)shader; (void)data; (void)size;
         return false;
     }
+
+    // The caller must own this texture and all its views and prove that
+    // every GPU use has completed in the same submission domain. A false
+    // result transfers no ownership. The caller then uses normal destruction.
+    virtual bool DestroyTextureAfterCompletion(ResourceHandle, u64 /*lastUseTicket*/,
+                                               u64 /*completedTicket*/) { return false; }
 };
 
 /**

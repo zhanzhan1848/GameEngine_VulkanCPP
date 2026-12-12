@@ -1897,10 +1897,19 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         return true;
     }
     const u64 ticket = resource_submissions_.Commit(device_->FrameSlotCompletions(), slot);
-    if (!ticket) return false;
+    if (!ticket || (recorded_surface_cache_ && surface_cache_pass_ &&
+                    !surface_cache_pass_->RecordLedgerLastUseSubmit(frameCount_, slot, ticket))) {
+        // The command was submitted. A lost owner receipt cannot authorize
+        // another recording, resource recycling or a successful shutdown.
+        if (recorded_surface_cache_ && surface_cache_pass_)
+            surface_cache_pass_->InvalidateAtlasCompletionProof();
+        discarded_surface_recording_ = true;
+        uncertain_submission_ = true;
+        uncertain_slot_ = slot;
+        PRIMAL_LOG_STREAM(Error, "Render") << "Untracked graphics submission requires confirmed idle and recreation";
+        return false;
+    }
     latest_graphics_fence_ = fence;
-    if (recorded_surface_cache_ && surface_cache_pass_)
-        surface_cache_pass_->RecordLedgerLastUseSubmit(frameCount_, slot, ticket);
     recorded_surface_cache_ = false;
     RefreshCandidateReceipt();
     return !streaming_manager_ || streaming_manager_->OnDrawSubmitted(frameCount_, slot, ticket);
@@ -1939,6 +1948,7 @@ bool StandardRenderPipeline::ResolveOffscreenSubmission(u32 slot, CommandBufferH
 bool StandardRenderPipeline::DrainResourceSubmissions() {
     if (uncertain_submission_) {
         if (!device_ || !device_->WaitIdleConfirmed()) return false;
+        if (surface_cache_pass_) surface_cache_pass_->OnConfirmedDeviceIdle();
         if (retained_command_ != handles::INVALID_COMMAND_BUFFER) {
             device_->DestroyCommandBuffer(retained_command_);
             retained_command_ = handles::INVALID_COMMAND_BUFFER;

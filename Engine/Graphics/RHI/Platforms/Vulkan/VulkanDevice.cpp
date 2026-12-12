@@ -787,6 +787,21 @@ void VulkanDevice::destroyTextureImpl(ResourceHandle handle) {
     textureAllocator_->Free(static_cast<u32>(handle));
 }
 
+bool VulkanDevice::DestroyTextureAfterCompletion(rhi::ResourceHandle handle, u64 lastUseTicket,
+                                                  u64 completedTicket) {
+    // A deferred slot must keep its native object live until the allocator
+    // invalidates the handle. Preserve that configuration unchanged.
+    if (handle == handles::INVALID_RESOURCE || !lastUseTicket || completedTicket < lastUseTicket ||
+        deferred_frame_counter_ || std::getenv("PRIMAL_DEFERRED_FREE")) return false;
+    VulkanTexture* texture = GetTexture(handle);
+    if (!texture || !texture->OwnsImage() || !texture->GetNativeImage() || !texture->GetAllocation())
+        return false;
+    // Free invalidates the generation immediately in this mode.
+    texture->DestroyAfterCompletion();
+    textureAllocator_->Free(static_cast<u32>(handle));
+    return true;
+}
+
 void VulkanDevice::RetireTexture(rhi::ResourceHandle handle) {
     if (handle == handles::INVALID_RESOURCE) return;
     VulkanTexture* tex = GetTexture(handle);

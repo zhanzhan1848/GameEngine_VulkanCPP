@@ -4,6 +4,7 @@
 #include "Graphics/RHI/Core/RHITypes.h"
 #include <array>
 #include <cstring>
+#include <cstdlib>
 
 namespace primal::graphics::lumen {
 
@@ -23,6 +24,8 @@ class SurfaceCacheOptionalAtlases {
         rhi::DescriptorSetHandle clearSet{rhi::handles::INVALID_DESCRIPTOR_SET};
         bool clearPending{};
         bool clearRecorded{};
+        enum class Proof : u8 { Tracked, Unknown, DeviceIdle };
+        Proof proof = Proof::Tracked;
     };
 
 public:
@@ -120,7 +123,7 @@ public:
                 if (ledger_) ledger_->OnCreateFailed(rhi::ResourceOwner::SurfaceCache, bytes, frame);
                 // Unpublished textures have never been referenced by a command.
                 Release(next, frame);
-                Destroy(device, next, 0, frame);
+                Destroy(device, next, 0, frame, false);
                 return false;
             }
             next.textures[i] = texture;
@@ -142,7 +145,7 @@ public:
             if (next.clearSet == rhi::handles::INVALID_DESCRIPTOR_SET) {
                 if (ledger_) ledger_->OnCreateFailed(rhi::ResourceOwner::SurfaceCache, 0, frame);
                 Release(next, frame);
-                Destroy(device, next, 0, frame);
+                Destroy(device, next, 0, frame, false);
                 return false;
             }
             next.clearPending = true;
@@ -168,6 +171,20 @@ public:
         return true;
     }
 
+    void InvalidateCompletionProof() {
+        if (Present()) active_.proof = Generation::Proof::Unknown;
+    }
+
+    // A verified idle permits safe teardown after an untracked submission,
+    // but never retroactively supplies a missing ticket for fast release.
+    void OnConfirmedDeviceIdle() {
+        const auto recover = [](Generation& g) {
+            if (g.proof == Generation::Proof::Unknown) g.proof = Generation::Proof::DeviceIdle;
+        };
+        recover(active_);
+        for (auto& old : retiring_) recover(old);
+    }
+
     void Retire(u64 frame) {
         if (!Present()) return;
         Release(active_, frame);
@@ -178,7 +195,7 @@ public:
     // A failed host wait must leave the currently published generation intact.
     template<class Device>
     bool Shutdown(Device& device, u64 frame) {
-        if (active_.lastUse > completed_ || !retiring_.empty()) return false;
+        if ((Present() && (active_.proof == Generation::Proof::Unknown || active_.lastUse > completed_)) || !retiring_.empty()) return false;
         Retire(frame);
         Collect(device, completed_, frame);
         lastSubmitted_ = completed_ = 0;
@@ -188,15 +205,24 @@ public:
     template<class Device>
     void Collect(Device& device, u64 completed, u64 frame) {
         if (completed > completed_) completed_ = completed;
+        if (retiring_.empty()) return;
+        const bool completedRelease = CompletedReleaseEnabled(device);
         for (u64 i = retiring_.size(); i > 0; --i) {
             const auto& old = retiring_[i - 1];
-            if (old.lastUse > completed_) continue;
-            Destroy(device, old, completed_, frame);
+            if (old.proof == Generation::Proof::Unknown || (old.lastUse && old.lastUse > completed_)) continue;
+            Destroy(device, old, completed_, frame, completedRelease);
             retiring_.erase_unordered(i - 1);
         }
     }
 
 private:
+    template<class Device>
+    static bool CompletedReleaseEnabled(const Device& device) {
+        const char* value = std::getenv("PRIMAL_P1_VULKAN_COMPLETED_SC_RELEASE");
+        return value && std::strcmp(value, "1") == 0 &&
+               device.GetPlatform() == rhi::RHIPlatform::Vulkan;
+    }
+
     void Bind(u32 index, u64 frame) {
         if (ledger_ && active_.ids[index]) ledger_->OnBind(active_.ids[index], frame);
     }
@@ -207,14 +233,23 @@ private:
     }
 
     template<class Device>
-    void Destroy(Device& device, const Generation& generation, u64 completed, u64 frame) {
+    void Destroy(Device& device, const Generation& generation, u64 completed, u64 frame,
+                 bool completedRelease) {
         if (generation.clearSet != rhi::handles::INVALID_DESCRIPTOR_SET)
             device.DestroyDescriptorSet(generation.clearSet);
         if (generation.clearRects != invalid) device.DestroyBuffer(generation.clearRects);
         if (generation.retiredValidity != invalid) device.DestroyBuffer(generation.retiredValidity);
         for (u32 i = 0; i < generation.textures.size(); ++i) {
             if (generation.textures[i] == invalid) continue;
-            device.DestroyTexture(generation.textures[i]);
+            bool destroyedAfterCompletion = false;
+            if (completedRelease && generation.lastUse && generation.proof == Generation::Proof::Tracked) {
+                if constexpr (requires { device.DestroyTextureAfterCompletion(
+                                  generation.textures[i], generation.lastUse, completed); }) {
+                    destroyedAfterCompletion = device.DestroyTextureAfterCompletion(
+                        generation.textures[i], generation.lastUse, completed);
+                }
+            }
+            if (!destroyedAfterCompletion) device.DestroyTexture(generation.textures[i]);
             if (ledger_) ledger_->OnHandleRetireCompleted(generation.ids[i], completed, frame);
         }
     }

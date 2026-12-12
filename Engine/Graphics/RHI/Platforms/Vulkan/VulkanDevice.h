@@ -76,6 +76,8 @@ public:
     // RHIAllocator 的 retire 队列注释）。Vulkan 实现：双释放护栏 + 槽位入队；
     // 帧时钟由 beginFrameImpl 的 TickRetires 驱动。
     void RetireTexture(rhi::ResourceHandle texture) override;
+    bool DestroyTextureAfterCompletion(rhi::ResourceHandle texture, u64 lastUseTicket,
+                                       u64 completedTicket) override;
 
     VkInstance GetNativeInstance() const { return instance_; }
     VkPhysicalDevice GetNativePhysicalDevice() const { return physicalDevice_; }

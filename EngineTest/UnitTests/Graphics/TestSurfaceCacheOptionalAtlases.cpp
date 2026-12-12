@@ -20,8 +20,13 @@ struct Textures {
     u32 size = 512;
     u32 attempts = 0, created = 0, destroyed = 0, failAt = 0;
     std::array<bool, 256> alive{};
-    u32 clearFail{}, buffers{}, sets{};
+    u32 clearFail{}, buffers{}, sets{}, completedDestroyCalls{};
+    RHIPlatform platform = RHIPlatform::Vulkan;
+    bool decline{};
+    u32 attemptsAfterCompletion{};
     std::array<u32, 9> words{};
+
+    RHIPlatform GetPlatform() const { return platform; }
 
     ResourceHandle CreateBuffer(const BufferDesc& desc) {
         CHECK(desc.size == sizeof(words) && desc.structured.elementCount == words.size());
@@ -57,7 +62,104 @@ struct Textures {
         alive[texture] = false;
         ++destroyed;
     }
+
+    bool DestroyTextureAfterCompletion(ResourceHandle texture, u64 lastUse, u64 completed) {
+        ++attemptsAfterCompletion;
+        if (decline || !lastUse || completed < lastUse) return false;
+        DestroyTexture(texture);
+        ++completedDestroyCalls;
+        return true;
+    }
 };
+
+void SetCompletedSCRelease(bool enabled) {
+#if defined(_WIN32)
+    _putenv_s("PRIMAL_P1_VULKAN_COMPLETED_SC_RELEASE", enabled ? "1" : "");
+#else
+    if (enabled) setenv("PRIMAL_P1_VULKAN_COMPLETED_SC_RELEASE", "1", 1);
+    else unsetenv("PRIMAL_P1_VULKAN_COMPLETED_SC_RELEASE");
+#endif
+}
+
+void CheckCompletedTextureRelease() {
+    SetCompletedSCRelease(false);
+    {
+        SurfaceCacheOptionalAtlases owner;
+        Textures device;
+        CHECK(owner.Sync(device, device.size, true, 1));
+        owner.Submitted(1, 0, 10);
+        CHECK(owner.Sync(device, device.size, false, 2));
+        owner.Collect(device, 10, 3);
+        CHECK(device.destroyed == 6 && device.completedDestroyCalls == 0);
+    }
+    {
+        SurfaceCacheOptionalAtlases owner;
+        Textures device;
+        SetCompletedSCRelease(true);
+        CHECK(owner.Sync(device, device.size, true, 1));
+        CHECK(owner.Sync(device, device.size, false, 2)); // never submitted
+        CHECK(device.destroyed == 6 && device.completedDestroyCalls == 0);
+    }
+    {
+        SurfaceCacheOptionalAtlases owner;
+        Textures device;
+        CHECK(owner.Sync(device, device.size, true, 1));
+        owner.Submitted(1, 0, 20);
+        CHECK(owner.Sync(device, device.size, false, 2));
+        SetCompletedSCRelease(true);
+        owner.Collect(device, 19, 3);
+        CHECK(device.destroyed == 0 && device.completedDestroyCalls == 0);
+        owner.Collect(device, 20, 4);
+        CHECK(device.destroyed == 6 && device.completedDestroyCalls == 6);
+    }
+    for (auto api : {RHIPlatform::Metal, RHIPlatform::D3D12, RHIPlatform::Dawn}) {
+        SurfaceCacheOptionalAtlases owner;
+        Textures device;
+        device.platform = api;
+        CHECK(owner.Sync(device, device.size, true, 1));
+        owner.Submitted(1, 0, 30);
+        CHECK(owner.Sync(device, device.size, false, 2));
+        owner.Collect(device, 30, 3);
+        CHECK(device.destroyed == 6 && device.attemptsAfterCompletion == 0);
+    }
+    for (bool decline : {false, true}) {
+        SurfaceCacheOptionalAtlases owner;
+        Textures device;
+        device.decline = decline;
+        for (u32 i = 0; i < 3; ++i) {
+            CHECK(owner.Sync(device, device.size, true, 2 * i));
+            CHECK(owner.Submitted(2 * i, i, 30 + i));
+            CHECK(owner.Sync(device, device.size, false, 2 * i + 1));
+        }
+        CHECK(device.created == 18 && device.destroyed == 0);
+        for (u32 i = 0; i < 3; ++i) {
+            owner.Collect(device, 30 + i, 6 + i);
+            owner.Collect(device, 29 + i, 6 + i);
+            CHECK(device.destroyed == 6 * (i + 1));
+            CHECK(device.attemptsAfterCompletion == device.destroyed);
+            CHECK(device.completedDestroyCalls == (decline ? 0 : device.destroyed));
+            for (u32 j = 0; j < 18; ++j) CHECK(device.alive[j] == (j >= device.destroyed));
+        }
+        CHECK(owner.Shutdown(device, 10));
+    }
+    {
+        SurfaceCacheOptionalAtlases owner;
+        Textures device;
+        CHECK(owner.Sync(device, device.size, true, 1));
+        owner.Submitted(1, 0, 40);
+        CHECK(!owner.Submitted(2, 1, 39)); // stale notification is ignored
+        owner.InvalidateCompletionProof(); // successful submit lacked a trackable ticket
+        CHECK(owner.Sync(device, device.size, false, 3));
+        owner.Collect(device, 100, 4);
+        CHECK(device.destroyed == 0 && device.completedDestroyCalls == 0);
+        CHECK(!owner.Shutdown(device, 5));
+        owner.OnConfirmedDeviceIdle();
+        owner.Collect(device, 100, 6);
+        CHECK(owner.Shutdown(device, 7));
+        CHECK(device.destroyed == 6 && device.completedDestroyCalls == 0);
+    }
+    SetCompletedSCRelease(false);
+}
 
 void CheckSubmittedHistory() {
     using namespace primal::graphics::lumen;
@@ -456,6 +558,8 @@ void CheckRetirement(bool trace) {
 } // namespace
 
 int main() {
+    SetCompletedSCRelease(false);
+    CheckCompletedTextureRelease();
     CheckSubmittedHistory();
     CheckFailures();
     CheckRecovery();

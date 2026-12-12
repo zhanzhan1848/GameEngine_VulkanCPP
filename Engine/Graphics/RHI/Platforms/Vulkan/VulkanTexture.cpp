@@ -1062,6 +1062,14 @@ VkImageView VulkanTexture::GetArrayView() {
 }
 
 void VulkanTexture::destroyImpl() {
+    destroyImplWithCompletionProof(false);
+}
+
+void VulkanTexture::DestroyAfterCompletion() {
+    destroyImplWithCompletionProof(true);
+}
+
+void VulkanTexture::destroyImplWithCompletionProof(bool completed) {
     if (vkImage_ == VK_NULL_HANDLE && allocation_ == nullptr && vkView_ == VK_NULL_HANDLE) return;
 
     VkImage image = vkImage_;
@@ -1079,8 +1087,7 @@ void VulkanTexture::destroyImpl() {
     }
     if (arrayView_ != VK_NULL_HANDLE) layerViewsToDestroy.push_back(arrayView_);
 
-    device_.GetGarbageCollector().DeferredDestroy([dev, allocator, image, view, alloc, owned,
-                                                   layerViewsToDestroy]() {
+    auto destroyNative = [dev, allocator, image, view, alloc, owned, layerViewsToDestroy]() {
         if (dev != VK_NULL_HANDLE && view != VK_NULL_HANDLE) vkDestroyImageView(dev, view, nullptr);
         for (VkImageView lv : layerViewsToDestroy) {
             if (lv != VK_NULL_HANDLE) vkDestroyImageView(dev, lv, nullptr);
@@ -1098,7 +1105,9 @@ void VulkanTexture::destroyImpl() {
                              static_cast<unsigned long long>(n));
             }
         }
-    });
+    };
+    if (completed) destroyNative();
+    else device_.GetGarbageCollector().DeferredDestroy(std::move(destroyNative));
 
     vkImage_ = VK_NULL_HANDLE;
     vkView_ = VK_NULL_HANDLE;
