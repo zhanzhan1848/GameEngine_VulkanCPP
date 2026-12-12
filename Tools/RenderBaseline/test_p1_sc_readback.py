@@ -100,6 +100,8 @@ class TestReadback(unittest.TestCase):
             self.assertEqual(env["PRIMAL_SC_RADIOSITY_STRIDE"], "4")
             folder = Path(env["PRIMAL_P1_TRACE"]).parent
             self.assertEqual(Path(env["LUMEN_COMPARE_DIR"]), folder / "roi")
+            self.assertNotIn("PRIMAL_P1_TILE_EMA", env)
+            stdout.write("[SurfaceCache] Initialized (atlas: 2048x2048, page: 32, max_cards: 4096)\n")
             _fixture(folder)
             return subprocess.CompletedProcess(command, 0)
 
