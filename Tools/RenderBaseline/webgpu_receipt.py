@@ -196,7 +196,7 @@ def _collect_verified_mode_configs(passed_runs: Dict[str, Any]) -> List[Dict[str
                 "observation": {key: report[key] for key in (
                     "mode", "scene", "framesRendered", "validationErrorCount", "deviceLost",
                     "requestedTier", "worldGIEnabled", "width", "height", "internalWidth", "internalHeight",
-                    "p1Lifecycle",
+                    "p1Lifecycle", "p1Queue",
                     "cpuRefRed", "onscreenR", "offscreenR", "sealedR", "multiShadowPages",
                 ) if key in report},
             }

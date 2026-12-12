@@ -1342,8 +1342,9 @@ echo "==> Debug GLSL ===="
 mkdir -p "$DEST_DIR/Debug"
 
 DEBUG_GLSL_NAMES=( "Debug/SDFVisualization" "Debug/SDFVisualization" "Debug/OfflineSDFViz" "Debug/SDFVizBlit"
-                   "Debug/ProbeSphere" "Debug/ProbeSphere" "Debug/ProbeSphereIrradiance" )
-DEBUG_GLSL_STAGES=( "frag" "comp" "comp" "frag" "vert" "frag" "frag" )
+                   "Debug/ProbeSphere" "Debug/ProbeSphere" "Debug/ProbeSphereIrradiance"
+                   "Debug/PassDebugView" "Debug/PassDebugView" "Debug/PassDebugViewSimple" )
+DEBUG_GLSL_STAGES=( "frag" "comp" "comp" "frag" "vert" "frag" "frag" "vert" "frag" "frag" )
 
 for i in "${!DEBUG_GLSL_NAMES[@]}"; do
     pair="${DEBUG_GLSL_NAMES[$i]}"

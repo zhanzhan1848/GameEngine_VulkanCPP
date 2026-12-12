@@ -252,13 +252,21 @@ def _browser_error(receipt: dict, metrics: dict) -> str:
         if not isinstance(observed, dict):
             return f"Missing engine observation for {key}"
         if mode == 11:
+            final_frame = 108 if tier == "balanced" else 30
+            queue = observed.get("p1Queue")
+            if (not isinstance(queue, dict) or type(queue.get("completedFrame")) is not int
+                    or queue["completedFrame"] != final_frame or queue.get("bounceWarmup") is not (tier == "high")):
+                return f"Missing final queue completion or unexpected bounce warmup for {key}"
             if (observed.get("mode") != 11 or observed.get("scene") != "sponza"
                     or observed.get("worldGIEnabled") is not True
                     or str(observed.get("requestedTier")).lower() != tier
                     or config.get("resolution") != "1280x720"
-                    or type(observed.get("framesRendered")) is not int or observed["framesRendered"] < 30
-                    or observed.get("validationErrorCount") != 0 or observed.get("deviceLost") is not False):
-                return f"Missing clean 30-frame Sponza report for {key}"
+                    or [observed.get(k) for k in ("width", "height", "internalWidth", "internalHeight")]
+                    != [1280, 720, 2560, 1440]
+                    or type(observed.get("framesRendered")) is not int or observed["framesRendered"] != final_frame
+                    or type(observed.get("validationErrorCount")) is not int
+                    or observed["validationErrorCount"] != 0 or observed.get("deviceLost") is not False):
+                return f"Missing clean {final_frame}-frame Sponza report for {key}"
             if tier == "balanced":
                 error = _dawn_lifecycle_error(observed)
                 if error:

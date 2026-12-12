@@ -139,7 +139,11 @@ test('buildModeRuns covers mode 12 three tiers (256/128/64 spp) and mode 11 Spon
         assert.equal(p1.searchParams.get('world_gi'), run.mode === 11 ? '1' : null);
         assert.equal(p1.searchParams.get('tier'), run.tier);
         assert.equal(p1.searchParams.has('p1_lifecycle'), false);
+        assert.equal(p1.searchParams.has('p1_mode11'), false);
         const lifecycle = new URL(buildModeRunUrl(base, run, {sponzaWorldGI: true, p1Lifecycle: true}));
+        assert.equal(lifecycle.searchParams.get('p1_mode11'), run.mode === 11 ? '1' : null);
+        if (run.mode === 11)
+            assert.throws(() => buildModeRunUrl(base, run, {p1Lifecycle: true}), /World GI/);
         assert.equal(lifecycle.searchParams.get('p1_lifecycle'),
             run.mode === 11 && run.tier === 'balanced' ? '1' : null);
     }
@@ -187,6 +191,30 @@ test('P1 observes the fulfilled engine device request and compares it with the h
     assert.equal(checkEngineAdapter(result.adapter, devices).adapterKind, 'hardware');
 });
 
+test('P1 mode 11 requires the last queue callback and warms only High', () => {
+    const sessionState = {visibilityState: 'visible', canvasWidth: 1280, canvasHeight: 720};
+    for (const tier of ['high', 'constrained']) {
+        const run = {mode: 11, tier};
+        const report = {mode: 11, scene: 'sponza', passed: true, tier, requestedTier: tier,
+            worldGIEnabled: true, validationErrorCount: 0, deviceLost: false,
+            width: 1280, height: 720, internalWidth: 2560, internalHeight: 1440,
+            config: {bounceSamples: EXPECTED_MODE12_SPP[tier]}, framesRendered: 30,
+            p1Queue: {completedFrame: 30, bounceWarmup: tier === 'high'}};
+        const validate = r => validateSessionAndReport(run, {report: r, sessionState, p1Lifecycle: true});
+        assert.deepEqual(validate(report).errors, []);
+        const old = {...report};
+        delete old.p1Queue;
+        assert.equal(validateSessionAndReport(run, {report: old, sessionState}).valid, true);
+        assert.equal(validate(old).valid, false);
+        for (const patch of [{completedFrame: 29}, {completedFrame: '30'}, {bounceWarmup: tier !== 'high'},
+            {bounceWarmup: 1}, {bounceWarmup: undefined}]) {
+            assert.equal(validate({...report, p1Queue: {...report.p1Queue, ...patch}}).valid, false);
+        }
+        for (const patch of [{framesRendered: 31}, {deviceLost: true}, {validationErrorCount: 1},
+            {internalWidth: 1280}]) assert.equal(validate({...report, ...patch}).valid, false);
+    }
+});
+
 test('P1 requires active triple-buffered Dawn atlases, output resize and Fusion fallback in one run', () => {
     const run = {mode: 11, scene: 'sponza', tier: 'balanced', expectedSpp: null};
     const sessionState = {visibilityState: 'visible', canvasWidth: 1280, canvasHeight: 720};
@@ -202,11 +230,15 @@ test('P1 requires active triple-buffered Dawn atlases, output resize and Fusion 
     const report = {mode: 11, scene: 'sponza', passed: true, tier: 'Balanced', requestedTier: 'Balanced',
         worldGIEnabled: true, validationErrorCount: 0, deviceLost: false, config: {bounceSamples: 128},
         width: 1280, height: 720, internalWidth: 2560, internalHeight: 1440, framesRendered: 108,
+        p1Queue: {completedFrame: 108, bounceWarmup: false},
         p1Lifecycle: {scope: 'mode11-output-and-fusion', frames}};
     const validate = r => validateSessionAndReport(run, {report: r, sessionState, p1Lifecycle: true});
     assert.deepEqual(validate(report).errors, []);
     for (const change of [
         r => { delete r.p1Lifecycle; },
+        r => { delete r.p1Queue; },
+        r => { r.p1Queue.completedFrame = 107; },
+        r => { r.p1Queue.bounceWarmup = true; },
         r => { r.worldGIEnabled = false; },
         r => { r.tier = 'High'; },
         r => { r.config.bounceSamples = 64; },

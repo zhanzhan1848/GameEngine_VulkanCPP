@@ -1880,7 +1880,10 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
             run["engineAdapter"] = dict(run["modeAdapter"], source="GPUAdapter.requestDevice",
                                         info=dict(summary["browserAdapter"]["info"]))
             if run["mode"] == 11:
-                run["report"].update(mode=11, scene="sponza", framesRendered=30, validationErrorCount=0,
+                final_frame = 108 if tier == "balanced" else 30
+                run["report"].update(mode=11, scene="sponza", framesRendered=final_frame, validationErrorCount=0,
+                                     width=1280, height=720, internalWidth=2560, internalHeight=1440,
+                                     p1Queue=dict(completedFrame=final_frame, bounceWarmup=tier == "high"),
                                      deviceLost=False, worldGIEnabled=True, requestedTier=tier.capitalize())
                 if tier == "balanced":
                     def atlas(index):
@@ -1894,9 +1897,7 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
                         frames.append(dict(frame=90 + i, slot=slot, width=w, height=h,
                                            canvasWidth=w, canvasHeight=h, world="30", ddgi=ddgi, spgi=spgi,
                                            indirectActive=True, noDirect=atlas(10 + slot), indirect=atlas(20 + slot)))
-                    run["report"].update(width=1280, height=720, internalWidth=2560, internalHeight=1440,
-                                         framesRendered=108, p1Lifecycle=dict(scope="mode11-output-and-fusion",
-                                                                              frames=frames))
+                    run["report"].update(p1Lifecycle=dict(scope="mode11-output-and-fusion", frames=frames))
             else:
                 run["report"].update(cpuRefRed=0.046228, onscreenR=0.046, offscreenR=0.046,
                                      sealedR=0, multiShadowPages=7)
@@ -1971,6 +1972,26 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
         web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
         del web["mode_results"]
         self.assertFalse(self._aggregate(self._windows(), web)["p1_overall_passed"])
+
+    def test_p1_browser_rechecks_mode11_final_queue(self):
+        for tier in ("high", "balanced", "constrained"):
+            for change in (
+                lambda obs: obs.pop("p1Queue"),
+                lambda obs: obs["p1Queue"].update(completedFrame=obs["framesRendered"] - 1),
+                lambda obs: obs["p1Queue"].update(completedFrame=float(obs["framesRendered"])),
+                lambda obs: obs["p1Queue"].update(bounceWarmup=tier != "high"),
+                lambda obs: obs["p1Queue"].update(bounceWarmup=int(tier == "high")),
+                lambda obs: obs.update(framesRendered=obs["framesRendered"] + 1),
+                lambda obs: obs.update(validationErrorCount=1),
+                lambda obs: obs.update(deviceLost=True),
+                lambda obs: obs.update(internalHeight=720),
+            ):
+                source = self._browser_source()
+                obs = next(c["observation"] for c in source["identity"]["verified_mode_configs"]
+                           if c["run_key"] == f"mode11_{tier}")
+                change(obs)
+                rec = retarget_webgpu_receipt_as_p1(source, sha=self.SHA, run_id="run-001")
+                self.assertEqual(rec["status"], "failed", (tier, change))
 
     def test_p1_browser_rechecks_dawn_session_without_trusting_chrome_pass_flag(self):
         for change in (

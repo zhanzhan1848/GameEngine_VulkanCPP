@@ -170,23 +170,30 @@ def main(argv=None):
     parser.add_argument("--p1-case", choices=["A", "SC", "Nanite", "both", "all"],
                         help="Frozen Vulkan V5: run A/A then two ABBA rounds per selected candidate")
     parser.add_argument("--p1-single", action="store_true", help="Run one 600-frame P1 window without comparisons")
+    parser.add_argument("--p1-sun-legacy", action="store_true",
+                        help="With --p1-case, run the frozen static legacy vs world-probes single-sun gate")
     parser.add_argument("--asset-dir", type=Path, help="P1 Sponza asset directory")
     parser.add_argument("--p1-timeout", type=int, default=600, help="Seconds per P1 process")
     parser.add_argument("--frames", type=int, default=723, help="120 warmup frames, then up to 600 measured and 3 for fence retirement")
     args = parser.parse_args(argv)
     if args.p1_case:
         allowed = {"output", "binary", "shader_root", "asset_dir", "moving_camera", "p1_case",
-                   "p1_single", "p1_timeout", "mode", "frames"}
+                   "p1_single", "p1_timeout", "mode", "frames", "p1_sun_legacy"}
         changed = [name for name, value in vars(args).items()
                    if name not in allowed and value != parser.get_default(name)]
-        if changed or args.frames != 723 or args.mode not in (None, "256") or args.p1_timeout <= 0:
-            parser.error("P1 fixes V5 Sponza, 256 spp, 723 frames and requires a positive timeout; "
-                         "remove profile overrides: " + ", ".join(changed))
+        if changed or args.frames != 723 or args.p1_timeout <= 0:
+            parser.error("P1 fixes V5 Sponza, 723 frames and a positive timeout. Remove overrides " + ", ".join(changed))
+        if args.p1_sun_legacy:
+            modes = ("legacy", "probes") if args.p1_single else (None,)
+            if args.moving_camera or args.mode not in modes:
+                parser.error("P1 single sun is static. Specify --mode legacy or probes only with --p1-single")
+        elif args.mode not in (None, "256"):
+            parser.error("P1 production timing requires --mode 256")
         if args.p1_single and args.p1_case == "all":
             parser.error("--p1-single requires one case")
         return run_p1(args)
-    if not args.mode or args.p1_single or args.asset_dir:
-        parser.error("--mode is required outside P1; --p1-single and --asset-dir require --p1-case")
+    if not args.mode or args.p1_single or args.asset_dir or args.p1_sun_legacy:
+        parser.error("--mode is required outside P1. P1 options and --asset-dir require --p1-case")
     if not 124 <= args.frames <= 747:
         parser.error("need 124..747 frames")
     if (args.moving_camera and (args.camera or args.scene)) or (args.sc_pages is not None and args.sc_pages < 0):
@@ -277,6 +284,9 @@ def capture_window(args, config, scene, workdir, binary, required):
            if not k.startswith(("LUMEN_COMPARE_", "PRIMAL_", "DDGI_", "SPGI_", "SPONZA_", "GI_", "SC_"))}
     if args.p1_case:
         env = {k: v for k, v in env.items() if not k.startswith(("RHI_TEST_", "SDF_", "OFFLINE_SDF_", "FROXEL", "SSR"))}
+        if args.p1_sun_legacy:
+            env = {k: v for k, v in env.items() if not k.startswith(
+                ("SSGI_", "TONE_OFF", "VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LAYER_ENABLES"))}
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     model = scene / config.get("PRIMAL_TEST_MODEL","Sponza.model")
@@ -386,19 +396,115 @@ def p1_plan(case, single=False):
     return plan
 
 
-def p1_window(log, config, run, metrics):
+def sun_plan(case, single_mode=None):
+    """54c3e32f sun-legacy-abba. Each P1 policy stays fixed across both paths."""
+    if single_mode:
+        return [(f"{case}/single-{single_mode}", case, single_mode)]
+    result = []
+    for policy in (("A", "SC", "Nanite", "both") if case == "all" else (case,)):
+        result.extend((f"{policy}/aa-{n}-legacy", policy, "legacy") for n in (1, 2))
+        for repeat in (1, 2):
+            for i, mode in enumerate(("legacy", "probes", "probes", "legacy")):
+                arm = "A" if mode == "legacy" else "B"
+                result.append((f"{policy}/r{repeat}-{i}-{arm}-{mode}", policy, mode))
+    return result
+
+
+def sun_settings(config, mode):
+    # Derive the original frame-only, non-bounce profile from the shared
+    # V5 environment. Restore the default visibility, radiosity and SC budgets.
+    settings = dict(config, PRIMAL_VK_BOUNCE_TIMESTAMPS="1", PRIMAL_VK_WORLD_BOUNCE_SPACING="16",
+                    PRIMAL_VK_WORLD_LIGHTS="1" if mode == "probes" else "0")
+    for name in ("PRIMAL_VK_WORLD_BOUNCE_SAMPLES", "PRIMAL_VK_WORLD_BOUNCE_REUSE",
+                 "PRIMAL_GI_VIS_DIVISOR", "PRIMAL_SC_RADIOSITY_STRIDE", "PRIMAL_SC_BUDGET"):
+        settings.pop(name)
+    if mode == "legacy":
+        for name in ("RECEIVER_CACHE", "SCREEN_CACHE", "DEPTH_REUSE", "INTERVALS"):
+            settings.pop("PRIMAL_VK_SUN_" + name)
+    return settings
+
+
+def sun_policy(log, config):
+    observations = re.findall(r"\[P1\] sc_requested=([01]) sc_effective=([01]) "
+                              r"nanite_requested=([01]) nanite_effective=([01])\b", log)
+    if len(observations) != 2 or observations[0] != observations[1]:
+        raise ValueError("missing or inconsistent single-sun policies before/after warmup")
+    sc, actual_sc, nanite, actual_nanite = observations[0]
+    if (sc, nanite) != (config["PRIMAL_P1_SC"], config["PRIMAL_P1_NANITE"]):
+        raise ValueError("host did not request the selected P1 policy")
+    return {"sc_requested": sc == "1", "sc_effective": actual_sc == "1",
+            "nanite_requested": nanite == "1", "nanite_effective": actual_nanite == "1",
+            "fallback": [name for name, requested, effective in
+                         (("SC", sc, actual_sc), ("Nanite", nanite, actual_nanite))
+                         if requested == "1" and effective == "0"]}
+
+
+def sun_observation(log, config, metrics, policy):
+    legacy = metrics["mode"] == "legacy"
+    # Legacy Surface Cache always retains all six atlases. A probes fallback
+    # or an ineffective Nanite policy is not a measured candidate.
+    expected_sc = policy["sc_requested"] and not legacy
+    if policy["sc_effective"] != expected_sc or policy["nanite_effective"] != policy["nanite_requested"]:
+        raise ValueError(f"unexpected policy or fallback in {metrics['mode']}: {policy}")
+    initial = re.findall(r"\[P1\] sc_on_demand requested=(\d+) effective=(\d+) atlas_ledger_live=(\d+)"
+                         r" owner_live_handles=(\d+) owner_live_bytes=(\d+)", log)
+    count = 0 if expected_sc else 6
+    expected = (int(policy["sc_requested"]), int(expected_sc), count, count, count * 2048 * 2048 * 8)
+    if not initial or any(tuple(map(int, row)) != expected for row in initial):
+        raise ValueError("missing initial SC allocation or fallback evidence")
+    if (f"[WorldLightFixture] loaded lights=1 file={config['PRIMAL_TEST_LIGHT_FILE']}" not in log
+            or f"[OfflineSDFMerger] Loaded cache: {config['PRIMAL_SDF_CACHE_PATH']}" not in log
+            or "[Part37] IBL wired to pipeline" not in log or "[SC_P4] indirect block: on=true" not in log
+            or "[SurfaceCache] LightEval dispatch:" not in log):
+        raise ValueError("missing single sun, SDF, IBL or SC lighting evidence")
+    # Producer-specific receipts. The single-sun shadow branch only runs
+    # without world lights. A non-empty sun table requires the world snapshot.
+    startup = log.partition("[FRAME_TIMING] frame=120 ")[0]
+    bounds = re.search(r"\[WorldSunBounds\] digest=\d+ bytes=[1-9]\d* generation=\d+", startup)
+    if (("[SC_SHADOW] dispatching" in startup) != legacy or bool(bounds) == legacy or
+            (legacy and "[WorldSunBounds]" in log) or (not legacy and "[SC_SHADOW] dispatching" in log)):
+        raise ValueError("single-sun renderer does not match the selected path")
+    if (set(metrics["gpu_ms"]) != {"FrameCommandBuffer"} or
+            re.search(r"\[WorldBounceReference\]|\[CamScript\]|\[LUMEN_COMPARE\]|captured to |"
+                      r"\bVUID[-:]|VK_ERROR_|device[ _-]*(?:lost|removed|hung)", log, re.I)):
+        raise ValueError("unexpected bounce, diagnostics, camera script or Vulkan error")
+    frame_ids = [int(f) for f in re.findall(r"\[FRAME_TIMING\] frame=(\d+) [^\n]*?\btiming_only=1\b", log)
+                 if 120 <= int(f) < 720]
+    updates = [(int(f), int(n), int(v)) for f, n, v in re.findall(
+        r"\[DDGI_FAR_FRAME\] native_frame=(\d+) near_count=(\d+) far_count=(\d+)", log) if 120 <= int(f) < 720]
+    if frame_ids != list(range(120, 720)) or updates != [(f, 220, 2048) for f in range(120, 720)]:
+        raise ValueError("expected 600 timing-only frames with 220 near and 2048 far probe updates")
+    contract = metrics["render_contract"]
+    passes = contract["passes"]
+    if (not contract.get("camera") or contract["direct_light_color"] != [3.0, 2.64, 2.16] or
+            contract["ddgi_probe_light_color"] != [4.5, 3.96, 3.24] or contract["sc_direct_scale"] != 50 or
+            passes["render"] != [1920, 1080] or passes["shadow"]["map_resolution"] != 2048 or
+            passes["shadow"]["cascades"] != 4 or passes["sc_atlas"]["size"] != 2048 or
+            passes["sc_atlas"]["cards"] != 436 or passes["ddgi"]["probe_counts"] != [14, 7, 9] or
+            contract["exposure"]["ev"] != 0 or contract["exposure"]["adapt_enabled"] is not False or
+            "240x135 = 32400 probes, 16 rays/probe, downsample=8" not in metrics["screen_probes"]):
+        raise ValueError("single-sun lighting or probe contract changed")
+    return {"render_contract": contract, "screen_probes": metrics["screen_probes"]}
+
+
+def p1_window(log, config, run, metrics, sun=None):
     """Require both pre-warmup and post-warmup policy observations from this process."""
     from Tools.RenderBaseline import run_p1_native as native
     if ("[P1] validation=0 timing=1" not in log or "Initialized with validation layers enabled" in log
             or "PRIMAL_P1_TRACE" in config or "[P1Nanite]" in log):
         raise ValueError("missing clean P1 timing mode or validation/capture active")
-    strategy = re.findall(r"\[P1\] sc_requested=([01]) sc_effective=([01]) "
-                          r"nanite_requested=([01]) nanite_effective=([01])\b", log)
-    sc, nanite = config["PRIMAL_P1_SC"], config["PRIMAL_P1_NANITE"]
-    if strategy != [(sc, sc, nanite, nanite)] * 2:
-        raise ValueError(f"missing or mismatched P1 policy before/after warmup: {strategy}")
     scene = native.scene_observation(log, "vulkan")
-    scene.update(native.v5_observation(log, "vulkan", config))
+    if sun is not None:
+        if scene["meshes"] != 393 or scene["proxies"] != 393:
+            raise ValueError("incomplete single-sun Sponza geometry")
+        scene.update(sun_observation(log, config, metrics, sun))
+    else:
+        strategy = re.findall(r"\[P1\] sc_requested=([01]) sc_effective=([01]) "
+                              r"nanite_requested=([01]) nanite_effective=([01])\b", log)
+        sc, nanite = config["PRIMAL_P1_SC"], config["PRIMAL_P1_NANITE"]
+        if strategy != [(sc, sc, nanite, nanite)] * 2:
+            raise ValueError(f"missing or mismatched P1 policy before/after warmup: {strategy}")
+        scene.update(native.v5_observation(log, "vulkan", config))
     driver = re.search(r"\[VulkanDevice\] Driver: ([^\r\n]+)", log)
     if (not driver or not scene["adapter"] or
             re.search(r"llvmpipe|lavapipe|swiftshader|software", scene["adapter"], re.I)):
@@ -409,10 +515,13 @@ def p1_window(log, config, run, metrics):
     if not metrics["valid_frame_window"] or metrics["expected"] != 600:
         raise ValueError("incomplete or invalid 600-frame CPU/GPU window")
     display = metrics["physical_display"]
-    if not display["valid"] or not display["interval_ms"]:
+    samples = {"cpu": metrics["host_ms"]["render_cpu_ms"], "gpu": metrics["gpu_ms"]["FrameCommandBuffer"]}
+    if sun is None:
+        samples["bounce"] = metrics["gpu_ms"]["WorldBounceReference"]
+    if display["valid"] and display["interval_ms"]:
+        samples["present"] = display["interval_ms"]
+    elif sun is None:
         raise ValueError("physical display timing unavailable or incomplete")
-    samples = {"cpu": metrics["host_ms"]["render_cpu_ms"], "gpu": metrics["gpu_ms"]["FrameCommandBuffer"],
-               "bounce": metrics["gpu_ms"]["WorldBounceReference"], "present": display["interval_ms"]}
     if any(d["samples"] != 600 or not math.isfinite(d["p95"]) or d["p95"] <= 0 for d in samples.values()):
         raise ValueError("missing or invalid P1 time samples")
     return scene, {k: d["p95"] for k, d in samples.items()}
@@ -435,6 +544,31 @@ def p1_comparisons(windows):
     return result
 
 
+def sun_comparisons(windows):
+    """Reproduce bench-sun-legacy-abba-rollup.json per policy and per round."""
+    results = {}
+    for case in dict.fromkeys(w["case"] for w in windows):
+        series = [w for w in windows if w["case"] == case]
+        if ([(w["folder"], case, w["mode"]) for w in series] != sun_plan(case) or
+                any(w["status"] != "measured" for w in series)):
+            raise ValueError("incomplete or misordered single-sun A/A and A/B/B/A series")
+        gpu = [w["p95_ms"]["gpu"] for w in series]
+        noise = abs(gpu[0] - gpu[1])
+        rounds = []
+        for start in (2, 6):
+            a1, b1, b2, a2 = gpu[start:start+4]
+            a, b = (a1 + a2) / 2, (b1 + b2) / 2
+            margin = 1.05 * a - b
+            rounds.append({"legacy_ms": a, "probes_ms": b, "delta_pct": 100 * (b - a) / a,
+                           "within_5pct": margin >= 0, "aa_overlaps_limit": noise > 0 and abs(margin) <= noise})
+        results[case] = {"aa_gpu_spread_ms": noise, "rounds": rounds,
+                         "legacy_fallback": series[0]["policy"]["fallback"],
+                         "probes_fallback": series[3]["policy"]["fallback"],
+                         "gate": ("regression" if any(not r["within_5pct"] for r in rounds) else
+                                  "needs_retest" if any(r["aa_overlaps_limit"] for r in rounds) else "within_limit")}
+    return results
+
+
 def run_p1(args):
     # Keep the legacy executable entry independent of the RenderBaseline package.
     if str(ROOT) not in sys.path:
@@ -445,14 +579,20 @@ def run_p1(args):
     scene = (args.asset_dir or ROOT / "EngineTest/assets").resolve()
     root.mkdir(parents=True, exist_ok=False)
     cache = root / "v5-sdf.cache"
-    plan = p1_plan(args.p1_case, args.p1_single)
+    sun = args.p1_sun_legacy
+    plan = sun_plan(args.p1_case, args.mode) if sun else p1_plan(args.p1_case, args.p1_single)
     report = {"phase": "P1", "status": "failed", "p1_signed_off": False, "windows": [], "plan": plan,
               "trajectory": "moving" if args.moving_camera else "static", "binary": str(binary),
               "process_check": "sampled concurrent engine processes, not system-wide GPU utilization",
               "rerun_command": shlex.join([sys.executable, str(Path(__file__).resolve()), str(root) + "-rerun",
                   "--binary", str(binary), "--shader-root", str(workdir), "--asset-dir", str(scene),
                   "--p1-case", args.p1_case, "--p1-timeout", str(args.p1_timeout)]
-                  + (["--moving-camera"] if args.moving_camera else []) + (["--p1-single"] if args.p1_single else []))}
+                  + (["--moving-camera"] if args.moving_camera else []) + (["--p1-single"] if args.p1_single else [])
+                  + (["--p1-sun-legacy"] if sun else []) + (["--mode", args.mode] if sun and args.p1_single else []))}
+    if sun:
+        report.update(profile="54c3e32f/sun-legacy-abba", metric="FrameCommandBuffer GPU P95",
+                      control="legacy", candidate="probes", max_increase_pct=5,
+                      scope="fixed P1 requests, legacy SC fallback recorded separately, quality unmeasured")
     try:
         report.update(sha=native.git("rev-parse", "HEAD"), worktree_dirty=bool(native.git("status", "--porcelain")),
                       binary_sha256=native.digest(binary), model_sha256=native.digest(scene / "Sponza.model"))
@@ -463,37 +603,55 @@ def run_p1(args):
                       RHI_TEST_PLATFORM="vulkan", PRIMAL_P1_TIMING="1")
         if args.moving_camera:
             config["SPONZA_CAM_SCRIPT"] = "1"
-        args.mode, args.profile = "256", "passes"
+        args.profile = "frame" if sun else "passes"
         args.present_timing = args.memory_budget = args.workload_audit = True
         if not any((workdir / "Engine/Graphics/Vulkan/shaders").rglob("*.spv")):
             raise ValueError("missing Vulkan shader modules")
-        for folder, case in plan:
+        schedule = plan if sun else [(folder, case, "256") for folder, case in plan]
+        for folder, case, mode in schedule:
+            args.mode = mode
             args.output = root / folder
             entry = {"folder": folder, "case": case, "status": "failed"}
+            if sun:
+                entry["mode"] = mode
             report["windows"].append(entry)
             native.write_json(root / "report.json", report)
             sc, nanite = native.CASES[case]
             settings = dict(config, PRIMAL_P1_SC=str(int(sc)), PRIMAL_P1_NANITE=str(int(nanite)))
+            if sun:
+                settings = sun_settings(settings, mode)
             print(f"P1 {report['trajectory']} {folder}", flush=True)
             run, metrics, log = capture_window(args, settings, scene, workdir, binary,
-                                               ["FrameCommandBuffer", "WorldBounceReference"])
+                                               ["FrameCommandBuffer"] if sun else ["FrameCommandBuffer", "WorldBounceReference"])
             for key in ("binary_sha256", "model_sha256", "lights_sha256", "vulkan_shader_manifest_sha256"):
                 if report.setdefault(key, run[key]) != run[key]:
                     raise ValueError(f"{key} changed during P1 series")
             if native.digest(cache) != report["sdf_sha256"]:
                 raise ValueError("host changed V5 cache")
-            observed, p95 = p1_window(log, settings, run, metrics)
+            if sun:
+                entry["policy"] = sun_policy(log, settings)
+                entry["display_status"] = "measured" if metrics["physical_display"]["valid"] else "unavailable"
+            observed, p95 = p1_window(log, settings, run, metrics, entry.get("policy"))
             if report.setdefault("scene", observed) != observed:
                 raise ValueError("Vulkan device, driver or scene changed during P1 series")
             entry.update(status="measured", p95_ms=p95, near_far_updates=metrics["near_far_updates"])
             native.write_json(root / "report.json", report)
             print(f"{folder} p95_ms={p95}", flush=True)
-        if not args.p1_single:
+        report["status"] = "measured"
+        if sun and not args.p1_single:
+            report["comparisons"] = sun_comparisons(report["windows"])
+            gates = {r["gate"] for r in report["comparisons"].values()}
+            if "regression" in gates:
+                raise ValueError("single-sun GPU P95 increased by more than 5% in at least one round")
+            if "needs_retest" in gates:
+                report["status"] = "needs_retest"
+                report["reason"] = "A/A scatter overlaps the single-sun 5% limit"
+        elif not args.p1_single:
             first, second = report["windows"][:2]
             report["aa_spread_ms"] = {k: abs(v - second["p95_ms"][k]) for k, v in first["p95_ms"].items()}
             report["comparisons"] = p1_comparisons(report["windows"])
-        report["status"] = "measured"
     except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+        report["status"] = "failed"
         report["reason"] = str(error)
         print(f"P1 failed: {error}", file=sys.stderr)
     finally:

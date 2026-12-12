@@ -95,6 +95,9 @@ private:
     double webgpuLiveMsSum_{0.0};
     u32 webgpuLiveMsCount_{0};
     bool webgpuReportPublished_{false};
+    bool p1FramePending_{false};
+    bool p1BounceWarmed_{false};
+    u32 p1QueueCompletedFrame_{0};
 #else
     u32 p1ObservedFrames_{0}, p1DisplayFallbackFrames_{0};
 #endif

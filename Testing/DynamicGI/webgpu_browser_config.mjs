@@ -328,9 +328,10 @@ export function buildModeRunUrl(baseUrl, runSpec, {
     url.searchParams.set('mode', String(runSpec.mode));
     url.searchParams.set('tier', String(runSpec.tier));
     if (runSpec.mode === 11 && sponzaWorldGI) url.searchParams.set('world_gi', '1');
-    if (p1Lifecycle && runSpec.mode === 11 && runSpec.tier === 'balanced') {
+    if (p1Lifecycle && runSpec.mode === 11) {
         if (!sponzaWorldGI) throw new Error('P1 lifecycle requires Sponza World GI');
-        url.searchParams.set('p1_lifecycle', '1');
+        url.searchParams.set('p1_mode11', '1');
+        if (runSpec.tier === 'balanced') url.searchParams.set('p1_lifecycle', '1');
     }
     const res = runSpec.resolution
         ? parseResolution(runSpec.resolution)
@@ -512,8 +513,15 @@ export function validateSessionAndReport(runSpec, {sessionState, report, validat
         if (runSpec.mode === 11) {
             if (report?.mode !== 11 || report.scene !== 'sponza' || report.worldGIEnabled !== true ||
                 report.requestedTier?.toLowerCase?.() !== tier || report.validationErrorCount !== 0 ||
-                report.deviceLost !== false || width !== 1280 || height !== 720) {
+                report.deviceLost !== false || width !== 1280 || height !== 720 ||
+                report.width !== 1280 || report.height !== 720 ||
+                report.internalWidth !== 2560 || report.internalHeight !== 1440) {
                 errors.push('Missing clean P1 World GI Sponza session');
+            }
+            const finalFrame = tier === 'balanced' ? 108 : 30;
+            if (report?.framesRendered !== finalFrame || report?.p1Queue?.completedFrame !== finalFrame ||
+                report?.p1Queue?.bounceWarmup !== (tier === 'high')) {
+                errors.push('Missing P1 mode 11 final queue completion or unexpected bounce warmup');
             }
             if (tier === 'balanced') {
                 const failure = validateP1Lifecycle(report);
