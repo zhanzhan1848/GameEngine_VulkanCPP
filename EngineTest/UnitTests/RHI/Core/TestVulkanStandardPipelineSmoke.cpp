@@ -402,6 +402,56 @@ TestResult TestVulkanEditorRender_ForwardSceneRenderer() {
     return TestResult::Passed;
 }
 
+namespace primal::graphics {
+struct OffscreenWaitRecoveryProbe {
+    static TestResult Run(StandardRenderPipeline& pipeline, rhi::VulkanDevice& device,
+                          RenderScene& scene, RenderView& view, rhi::ResourceHandle target,
+                          const rhi::TextureDesc& desc) {
+        using namespace rhi;
+        const auto& timeline = pipeline.ResourceSubmissions();
+        for (u32 slot = 0; slot < 2; ++slot) {
+            const auto fence = device.CreateSync();
+            const auto handle = device.CreateCommandBuffer(CommandQueueType::Graphics);
+            auto* cmd = rhi::GetCommandBuffer(handle);
+            TEST_ASSERT(fence != handles::INVALID_SYNC && cmd && cmd->Reset() && cmd->Begin(), "Begin offscreen");
+            pipeline.RenderWithCommandBuffer(scene, view, target, desc, cmd, slot, handle, fence);
+            const auto draws = cmd->GetStats().drawCallCount;
+            TEST_ASSERT(pipeline.GetFrameCount() == slot + 1 && draws && pipeline.recorded_surface_cache_,
+                        "Expected a rendered frame with Surface Cache");
+            QueueSubmitInfo info{};
+            info.cmdBuffer = handle;
+            info.signalFence = fence;
+            TEST_ASSERT(cmd->End() && device.Submit(info), "Real graphics submit");
+            if (slot == 0) {
+                bool injected = false;
+                const bool accepted = pipeline.FinishOffscreenSubmissionWithWait(slot, fence, handle, true,
+                    [&](RHICommandBuffer& submitted) {
+                        injected = &submitted == cmd && submitted.GetState() == CommandBufferState::Submitted &&
+                                   timeline.Submitted() == 1 && timeline.Completed() == 0;
+                        return false; // Simulate a timeout once. Leave device waits and fence state intact.
+                    });
+                TEST_ASSERT(injected && !accepted && device.GetLastWaitIdleResult() == VK_SUCCESS &&
+                            !pipeline.uncertain_submission_ && pipeline.retained_command_ == handles::INVALID_COMMAND_BUFFER &&
+                            !rhi::GetCommandBuffer(handle), "Failed wait must drain and release its own command");
+            } else {
+                TEST_ASSERT(pipeline.FinishOffscreenSubmission(slot, fence, handle, true) &&
+                            rhi::GetCommandBuffer(handle) == cmd, "Next command must complete and remain caller-owned");
+                device.DestroyCommandBuffer(handle);
+            }
+            TEST_ASSERT(timeline.Submitted() == slot + 1 && timeline.Completed() == slot + 1 &&
+                        pipeline.CanRecordFrame() && pipeline.RecoverPendingSubmission() &&
+                        !rhi::GetCommandBuffer(handle) && device.WaitForSync(fence, 0),
+                        "Submission, release, or real fence not confirmed");
+            device.DestroySync(fence);
+            PRIMAL_LOG_STREAM(Info, "Render") << "[P1WaitRecovery] submitted=" << timeline.Submitted()
+                << " completed=" << timeline.Completed() << " wait_injected=" << int(slot == 0)
+                << " draws=" << draws << " can_record=1 released=1";
+        }
+        return TestResult::Passed;
+    }
+};
+} // namespace primal::graphics
+
 // T4.6.5 part 26 — Sponza end-to-end on Vulkan production Render() path.
 // Replaces Part 24's empty scene with the full Sponza scene: loads Sponza.model
 // via SceneDataAdapter, creates per-mesh MaterialInstance + game_entity +
@@ -411,7 +461,7 @@ TestResult TestVulkanEditorRender_ForwardSceneRenderer() {
 // Pattern lifted from TestDawnForwardRenderer.cpp:430-460 (Sponza load),
 // 640-753 (per-mesh setup), 2530-2615 (material registry wiring). Camera
 // defaults from TestDawnForwardRenderer.h:111-113.
-TestResult TestVulkanStandardPipelineRender_NonEditor() {
+TestResult TestVulkanStandardPipelineRender_NonEditor(bool waitRecovery) {
     DeviceFixture fx;
     TEST_ASSERT(fx.Init(), "Vulkan device init");
 
@@ -423,6 +473,7 @@ TestResult TestVulkanStandardPipelineRender_NonEditor() {
     }
 
     StandardRenderPipeline pipeline;
+    if (waitRecovery) pipeline.EnableResourceSubmissions();
     TEST_ASSERT(pipeline.Initialize(fx.base), "Initialize");
 
     // Register with global device manager so content::create_resource can
@@ -509,7 +560,9 @@ TestResult TestVulkanStandardPipelineRender_NonEditor() {
     // -------------------------------------------------------------
     // Step 1: Load Sponza.model via SceneDataAdapter.
     // -------------------------------------------------------------
-    const std::string baseDir = "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/";
+    const char* assets = waitRecovery ? std::getenv("PRIMAL_TEST_ASSET_DIR") : nullptr;
+    const std::string baseDir = assets && *assets ? std::string(assets) + "/"
+        : "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/";
     // Signed-v3 asset: the legacy Sponza.model encodes t_sign low bits as zero
     // for every vertex (normal/tangent Z signs lost) — surfaces decode facing
     // away from the light, direct lighting dies, and gamma-lifting the flat
@@ -760,21 +813,26 @@ TestResult TestVulkanStandardPipelineRender_NonEditor() {
         std::cout << "[CPUScreenRecon] center@0.955: world=(" << wp.x << "," << wp.y << "," << wp.z << ")" << std::endl;
     }
 
-    std::cout << "[Part26] Invoking StandardRenderPipeline::Render()..." << std::endl;
-    // GI warmup: DDGI probes EMA-accumulate and GlobalSDF voxelization retries
-    // once the streaming upload populates gpuDraw's global buffers (skipped on
-    // frame 0). A single frame leaves probes at the dim sky-estimate init and
-    // the SDF empty, so GI collapses to the floor constant. Render a warmup
-    // sequence and measure the settled state.
-    for (int warm = 0; warm < 30; ++warm) {
-        const auto before = pipeline.GetFrameCount();
-        pipeline.Render(scene, view, renderTarget, rtDesc);
-        TEST_ASSERT(pipeline.GetFrameCount() == before + 1, "Vulkan warmup frame was not completed");
+    if (waitRecovery) {
+        TEST_ASSERT(OffscreenWaitRecoveryProbe::Run(pipeline, *fx.vk, scene, view, renderTarget, rtDesc)
+                    == TestResult::Passed, "Offscreen wait recovery");
+    } else {
+        std::cout << "[Part26] Invoking StandardRenderPipeline::Render()..." << std::endl;
+        // GI warmup: DDGI probes EMA-accumulate and GlobalSDF voxelization retries
+        // once the streaming upload populates gpuDraw's global buffers (skipped on
+        // frame 0). A single frame leaves probes at the dim sky-estimate init and
+        // the SDF empty, so GI collapses to the floor constant. Render a warmup
+        // sequence and measure the settled state.
+        for (int warm = 0; warm < 30; ++warm) {
+            const auto before = pipeline.GetFrameCount();
+            pipeline.Render(scene, view, renderTarget, rtDesc);
+            TEST_ASSERT(pipeline.GetFrameCount() == before + 1, "Vulkan warmup frame was not completed");
+        }
+        std::cout << "[Part26] Render() completed 30 GI warmup frames." << std::endl;
     }
-    std::cout << "[Part26] Render() completed 30 GI warmup frames." << std::endl;
 
     // === Quantitative attribution dumps: deferred(direct) / gather(GI) / final ===
-    {
+    if (!waitRecovery) {
         auto dumpStats = [&](const char* tag, rhi::ResourceHandle tex, u32 tw, u32 th,
                              bool halfFloat, u32 strideBytes) {
             if (tex == rhi::handles::INVALID_RESOURCE) {
@@ -1021,7 +1079,7 @@ TestResult TestVulkanStandardPipelineRender_NonEditor() {
     // Reads back the card atlas LightEval produced (RGBA16F) and writes an
     // 8-bit BMP. Non-zero + spatially-varied content = Capture gathered real
     // Sponza material and LightEval lit it.
-    {
+    if (!waitRecovery) {
         auto* scPass = pipeline.GetSurfaceCachePass();
         if (scPass) {
             const u32 AW = 2048, AH = 2048;   // atlas_size default
@@ -1145,7 +1203,7 @@ TestResult TestVulkanStandardPipelineRender_NonEditor() {
     }
 
     // === DeferredLighting output dump (composition-chain diagnosis) ===
-    {
+    if (!waitRecovery) {
         auto* dlMod = pipeline.GetDeferredLightingModule();
         if (dlMod) {
             for (u32 slot = 0; slot < 3; ++slot) {
@@ -1192,7 +1250,7 @@ TestResult TestVulkanStandardPipelineRender_NonEditor() {
     }
 
     // === SSGI output dump (diagnosis: is SSGI producing black?) ===
-    {
+    if (!waitRecovery) {
         auto* ssgiPass = pipeline.GetSSGIPass();
         // Dump trace (half-res) and filter (full-res) to narrow down zero source
         if (ssgiPass && ssgiPass->IsInitialized()) {
@@ -1291,7 +1349,7 @@ TestResult TestVulkanStandardPipelineRender_NonEditor() {
     // === GBuffer diagnostic dump (Phase 2 debugging) ===
     // Dump Nanite GBuffer albedo + depth to BMP to isolate whether the all-black
     // output comes from GBuffer (Nanite raster) or DeferredLighting.
-    {
+    if (!waitRecovery) {
         auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
         rhi::ResourceHandle gbAlbedo = gpuDraw.GetGBufferAlbedo();
         rhi::ResourceHandle gbDepth = gpuDraw.GetGBufferDepthSampleable();
@@ -1382,7 +1440,13 @@ TestResult TestVulkanStandardPipelineRender_NonEditor() {
 
     u8* mapped = static_cast<u8*>(fx.base->MapBuffer(readback, 0, kBytes));
     TEST_ASSERT(mapped != nullptr, "MapBuffer readback");
-    if (mapped) {
+    if (waitRecovery) {
+        u64 lit = 0;
+        for (u64 i = 0; i < kBytes; i += 4) lit += (mapped[i] | mapped[i + 1] | mapped[i + 2]) != 0;
+        fx.base->UnmapBuffer(readback);
+        TEST_ASSERT(lit > 0, "Second-frame RGB readback is empty");
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P1WaitRecovery] frame=2 lit_rgb_pixels=" << lit;
+    } else if (mapped) {
         // Save PNG for visual verification.
         std::string pngPath = "sponza_vulkan.png";
         EngineTest::SavePNG(pngPath.c_str(), mapped, W, H);
@@ -1438,11 +1502,16 @@ void RegisterVulkanStandardPipelineSmoke_Tests() {
     suite->AddTestCase(TestCase("EditorRender_ForwardSceneRenderer",
                                 TestVulkanEditorRender_ForwardSceneRenderer));
     suite->AddTestCase(TestCase("Render_NonEditor",
-                                TestVulkanStandardPipelineRender_NonEditor));
+                                [] { return TestVulkanStandardPipelineRender_NonEditor(false); }));
     TestRunner::RegisterTestSuite(suite);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--p1-wait-recovery") == 0) {
+        const auto result = TestVulkanStandardPipelineRender_NonEditor(true);
+        primal::content::shutdown();
+        return result == TestResult::Passed ? 0 : 1;
+    }
     RegisterVulkanStandardPipelineSmoke_Tests();
     const auto runStats = TestRunner::RunAllSuites();
     // Test cases register procedural mesh assets in the Content-layer static

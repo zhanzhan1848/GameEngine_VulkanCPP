@@ -1,11 +1,13 @@
 """Fault injection for the desktop evidence join. Fixtures never stand in for a native run."""
 from contextlib import redirect_stderr
 import gzip
+import hashlib
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from Tools.RenderBaseline import check_p1_pc as pc
 from Tools.RenderBaseline import test_check_page_draw as pages, test_p1_stress as stress, test_render_baseline as baseline
@@ -85,6 +87,62 @@ class PCProof(unittest.TestCase):
         with self.assertRaises(ValueError) as exc:
             pc.image(self.root, "metal", "A", run, marker)
         self.assertNotIn("SHA-256", str(exc.exception))
+
+    def test_windows_status_keeps_both_source_checks_and_exact_output_paths(self):
+        adapter = "NVIDIA GeForce GTX 1060 6GB"
+        path = self.root / "page-draw.log"
+        path.write_text(pages.fixture().replace("adapter=GPU", "adapter=" + adapter), encoding="utf-8")
+        r = dict(sha=self.sha, backend="d3d12", adapter=adapter, exit_code=0, status="observed",
+                 log_sha256=pc.native.digest(path), binary_sha256="a" * 64,
+                 tracked_changes=[], untracked_sources=[], worktree_status=["?? out/", "?? ci-out/"], worktree_dirty=True)
+        self.put("report.json", r)
+        a = pc.Audit(self.put("manifest.json", {"d3d12-page": "."}), self.sha)
+        a.group("d3d12-page", "d3d12", "page")
+        self.assertEqual(a.gaps, [])
+        self.assertEqual(a.inputs["d3d12-page"]["worktree_status"], r["worktree_status"])
+        self.assertTrue(pc.clean_source(dict(r, worktree_dirty=False, worktree_status=[]), True))
+        self.assertFalse(pc.clean_source(r, False))
+        for key in ("worktree_dirty", "worktree_status", "tracked_changes", "untracked_sources"):
+            self.assertFalse(pc.clean_source({k: v for k, v in r.items() if k != key}, True))
+        for bad in (dict(worktree_dirty=False), dict(tracked_changes=["Engine/test.cpp"]),
+                    dict(untracked_sources=["Engine/untracked.h"]), dict(worktree_status=[]),
+                    *(dict(worktree_status=[line]) for line in
+                      (" M out/", "?? out", "?? out-old/", "?? out/../Engine/", "?? Engine/", "?? stale.log"))):
+            with self.subTest(change=bad):
+                self.assertFalse(pc.clean_source({**r, **bad}, True))
+
+    def test_vulkan_page_replay_requires_isolated_test(self):
+        path = self.root / "page-draw.log"
+        path.write_text(pages.fixture("vulkan").replace("device: GPU", "device: " + pc.MAC)
+                        .replace("1/1 Test", "2/3 Test"), encoding="utf-8")
+        self.put("report.json", dict(sha=self.sha, backend="vulkan", adapter=pc.MAC, exit_code=0, status="observed",
+                                     log_sha256=pc.native.digest(path), binary_sha256="a" * 64, worktree_dirty=False))
+        a = pc.Audit(self.put("manifest.json", {"vulkan-page": "."}), self.sha)
+        with self.assertRaisesRegex(ValueError, "one successful"):
+            a.group("vulkan-page", "vulkan", "page")
+
+    def test_timing_and_debug_binaries_are_separate_but_shaders_match(self):
+        paths = {k: k for k in ("vulkan-cycles", "static", "moving", "sun", "vulkan-images")}
+        a = pc.Audit(self.put("manifest.json", paths), self.sha)
+        shaders = {"Engine/Graphics/Vulkan/shaders/Debug/Foo.spv": "3" * 64}
+        digest = hashlib.sha256(json.dumps({"Debug/Foo.spv": "3" * 64}, sort_keys=True).encode()).hexdigest()
+        profile = dict(sha=self.sha, worktree_dirty=False, phase="P1", model_sha256=pc.MODEL,
+                       lights_sha256=pc.win.SUN_SHA, sdf_sha256=pc.SDF)
+        with patch.object(a, "replay_runs"), patch.object(pc.timing, "verify_series", return_value={}):
+            for role, scope, binary in (("cycles", "native_sponza_switch_stress", "1"),
+                                        ("images", "native_sponza_rgb8", "2")):
+                key = "vulkan-" + role
+                path = self.put(key + "/shader-inputs.json", shaders)
+                self.put(key + "/report.json", dict(profile, binary_sha256=binary * 64, scope=scope,
+                         status="observed", backend="vulkan", shader_inputs_sha256=pc.native.digest(path)))
+                a.group(key, "vulkan", role)
+            self.assertEqual(a.gaps.pop()["reason"], "inconsistent vulkan Sponza binary")
+            for key, binary, manifest in (("static", "a", digest), ("moving", "b", digest), ("sun", "a", "f" * 64)):
+                self.put(key + "/report.json", dict(profile, binary_sha256=binary * 64,
+                                                    vulkan_shader_manifest_sha256=manifest))
+                a.group(key, "vulkan", "timing")
+        self.assertEqual(a.gaps, [dict(where="moving", reason="inconsistent vulkan timing Sponza binary"),
+                                  dict(where="sun", reason="inconsistent Vulkan SPIR-V")])
 
     def test_vulkan_cannot_inherit_metal_fallback(self):
         audit = pc.Audit(self.put("manifest.json", {}), self.sha)

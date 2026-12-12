@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import gzip
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -29,7 +30,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from Testing.DynamicGI import verify_p1_timing as timing
 from Tools.RenderBaseline import (aggregate, check_p1_switch_time, check_page_draw, expected_matrix,
-                                  p1_receipt, p1_sc_readback, run_p1_native as native, run_p1_player as player,
+                                  p1_sc_readback, run_p1_native as native, run_p1_player as player,
                                   run_p1_recreate as recreate, run_p1_stress as stress, run_p1_windows_sponza as win)
 from Tools.RenderBaseline.webgpu_receipt import load_p1_browser_json
 
@@ -162,6 +163,27 @@ def player_job(root, api, label, case, suite, entry, run, windows):
         match(run["players"][key], result, f"Player {key}")
 
 
+def clean_source(report, windows):
+    # source_status() records git status --untracked-files=normal, which collapses
+    # each untracked tree. Only dedicated Actions output directories are exempt.
+    if not windows:
+        return (report.get("worktree_dirty") is False and
+                all(report.get(field, []) == [] for field in ("worktree_status", "tracked_changes", "untracked_sources")))
+    status = report.get("worktree_status")
+    return (report.get("tracked_changes") == [] and report.get("untracked_sources") == [] and
+            isinstance(status, list) and report.get("worktree_dirty") is bool(status) and
+            all(line in ("?? out/", "?? ci-out/") for line in status))
+
+
+def vulkan_manifest(shaders):
+    # bench_bounce.capture_window hashes paths relative to the Vulkan shader directory.
+    prefix = "Engine/Graphics/Vulkan/shaders/"
+    require(all(name.startswith(prefix) and name.endswith(".spv") and re.fullmatch("[a-f0-9]{64}", digest)
+                for name, digest in shaders.items()), "invalid Vulkan shader inventory")
+    relative = {name.removeprefix(prefix): digest for name, digest in shaders.items()}
+    return hashlib.sha256(json.dumps(relative, sort_keys=True).encode()).hexdigest()
+
+
 class Audit:
     def __init__(self, manifest, sha):
         require(re.fullmatch("[0-9a-f]{40}", sha), "expected a complete lowercase Git SHA")
@@ -193,8 +215,11 @@ class Audit:
                                   binary_sha256=r.get("binary_sha256"), status=r.get("status"))
         if r.get("sha") != self.sha:
             self.gap(where, "SHA mismatch")
-        clean = r.get("tracked_changes") == [] if role == "windows" else r.get("worktree_dirty") is False
-        if not clean or r.get("worktree_dirty", False) is not False:
+        windows = role == "windows" or (role == "player" and bool(sub)) or (role == "page" and api == "d3d12")
+        if windows:
+            self.inputs[where].update({key: r.get(key) for key in
+                                       ("worktree_status", "worktree_dirty", "tracked_changes", "untracked_sources")})
+        if not clean_source(r, windows):
             self.gap(where, "dirty or missing clean-tree evidence")
         if role not in ("timing", "page") and r.get("status") != ("fallback_observed" if api == "metal" else "observed"):
             self.gap(where, f"collector status {r.get('status')}")
@@ -203,12 +228,8 @@ class Audit:
         if role == "page":
             log = verify_file(root / "page-draw.log", r["log_sha256"]).read_text(encoding="utf-8", errors="replace")
             require(win.GPU.fullmatch(r["adapter"]) if api == "d3d12" else r["adapter"] == MAC, "page adapter")
-            require(r.get("status", "observed") == "observed", "collector rejected page draw")
-            if api == "vulkan":
-                error = p1_receipt._nanite_error(log, r)
-                require(not error and type(r["exit_code"]) is int and r["exit_code"] == 0, error or "failed page test")
-            else:
-                check_page_draw.verify(log, r["exit_code"], api, r["adapter"])
+            require(r.get("status") == "observed", "collector rejected page draw")
+            check_page_draw.verify(log, r["exit_code"], api, r["adapter"])
             return
         require(r["phase"] == "P1", "unexpected phase")
         scopes = dict(images="native_sponza_rgb8", cycles="native_sponza_switch_stress",
@@ -216,8 +237,11 @@ class Audit:
         require(role not in scopes or r["scope"] == scopes[role], "unexpected scope")
         if role not in ("windows", "player"):
             match([r[k + "_sha256"] for k in ("model", "lights", "sdf")], [MODEL, win.SUN_SHA, SDF], "V5 inputs")
-            self.bind(api + " Sponza binary", r["binary_sha256"], where)
+            # Debug functional runs and Release timing runs use different executables.
+            # Each group must be stable, with the same scene and shader inputs across both.
+            self.bind(api + (" timing" if role == "timing" else "") + " Sponza binary", r["binary_sha256"], where)
         if role == "timing":
+            self.bind("Vulkan SPIR-V", r["vulkan_shader_manifest_sha256"], where)
             name = key.removeprefix("repeat-")
             self.series[name] = timing.verify_series(root, self.sha, key) if name == key else timing.verify_series(root, self.sha, "sun", name)
             return
@@ -241,6 +265,8 @@ class Audit:
                 match(source["packages"], r["packages"], "Windows packages")
         else:
             self.bind(api + " Sponza shaders", r["shader_inputs_sha256"], where)
+            if api == "vulkan":
+                self.bind("Vulkan SPIR-V", vulkan_manifest(shaders), where)
         if role == "recreate":
             verify_file(root / "render.log", r["log_sha256"])
             require(r["case"] == key.split("-")[1] and r["returncode"] == 0, "wrong recreate case or failed process")
@@ -251,6 +277,38 @@ class Audit:
             require(replay["status"] == "observed", "restored RGB8 or linear differences")
             return
         self.replay_runs(r, root, api, role, where, shaders, bool(sub))
+
+    def adapter(self, run, where):
+        samples = run["adapter_samples"]
+        require(isinstance(samples, list) and samples, "missing adapter samples")
+        for i, sample in enumerate(samples):
+            require(sample["free_mib"] >= (win.RESERVE_MIB if i else win.START_FREE_MIB), "GPU headroom")
+            win.adapter_sample(",".join(str(sample[k]) for k in ("name", "uuid", "driver", "total_mib", "free_mib")))
+            self.bind("Windows GPU and driver", (sample["uuid"], sample["driver"]), where)
+        return samples[0]["name"]
+
+    def replay_recording_failures(self, r, root, shaders, where):
+        failures = r["recording_failures"]
+        require(set(failures) == set(win.RECORDING_FAILURES), "incomplete D3D12 rejection tests")
+        control = r["runs"]["A"]
+        for mode in win.RECORDING_FAILURES:
+            folder, run = root / mode, failures[mode]
+            match(load(folder / "run.json"), run, mode + " report")
+            require(run["status"] == "observed" and run["case"] == "A" and run["recording_failure"] == mode
+                    and run["submitted_to_device"] is (mode == "lost-receipt") and run["frames"] == 0
+                    and run["returncode"] == 7 and (folder / "exit-code.txt").read_text().strip() == "7",
+                    "unexpected D3D12 rejection or execution")
+            env = run["environment"]
+            expected = dict(control["environment"], PRIMAL_P1_TEST_D3D12_RECORDING=mode,
+                            PRIMAL_P1_TRACE=env["PRIMAL_P1_TRACE"])
+            match(env, expected, mode + " environment")
+            log = verify_file(folder / "fault.log", run["fault.log_sha256"]).read_text(encoding="utf-8", errors="replace")
+            scene, _ = win.scene(log, env, self.adapter(run, where), recording_failure=mode)
+            match(scene, control["scene"], "D3D12 control scene")
+            match(scene, run["scene"], "D3D12 fault scene")
+            match(win.verify_dxil(log, shaders), run["pso_matching_dxil_sha256"], "DXIL")
+            for field, value in win.recording_trace(verify_file(folder / "p1.jsonl", run["p1.jsonl_sha256"])).items():
+                match(value, run[field], mode + " " + field)
 
     def replay_runs(self, r, root, api, role, where, shaders, windows):
         jobs = {"both": ("both",)}
@@ -264,6 +322,8 @@ class Audit:
             else:
                 jobs["stress"] = ("both",)
                 win.check_matrix_budget(r["runs"]["both"], api)
+                if api == "d3d12":
+                    self.replay_recording_failures(r, root, shaders, where)
         require(set(jobs) == set(r["runs"]), "incomplete case matrix")
         for label, (case, *args) in jobs.items():
             folder, run = root / label, r["runs"][label]
@@ -283,12 +343,7 @@ class Audit:
             if role == "windows":
                 require(env["RHI_TEST_PLATFORM"] == api and (folder / "exit-code.txt").read_text().strip() == "0",
                         "Windows API mismatch or process failure")
-                samples = run["adapter_samples"]
-                for i, sample in enumerate(samples):
-                    require(sample["free_mib"] >= (win.RESERVE_MIB if i else win.START_FREE_MIB), "GPU headroom")
-                    win.adapter_sample(",".join(str(sample[k]) for k in ("name", "uuid", "driver", "total_mib", "free_mib")))
-                    self.bind("Windows GPU and driver", (sample["uuid"], sample["driver"]), where)
-                scene, heap = win.scene(log, env, samples[0]["name"])
+                scene, heap = win.scene(log, env, self.adapter(run, where))
                 result = win.inspect_trace(trace, case, heap, cycles=20 if label == "stress" else 0, backend=api)
                 if api == "d3d12":
                     match(win.verify_dxil(log, shaders), run["pso_matching_dxil_sha256"], "DXIL")

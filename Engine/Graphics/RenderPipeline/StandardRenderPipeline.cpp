@@ -1852,19 +1852,23 @@ void StandardRenderPipeline::PollResourceSubmissions(u32 slot) {
         PublishResourceCompletion();
 }
 
+void StandardRenderPipeline::InvalidateDiscardedSurfaceState() {
+    if (!recorded_surface_cache_ || !device_) return;
+    const auto platform = device_->GetPlatform();
+    if (platform != RHIPlatform::Vulkan && platform != RHIPlatform::D3D12) return;
+    // Both backends advance resource states during encoding. Queue idle
+    // proves safety for destruction, but cannot replay missing transitions.
+    // A known submission with a failed wait never enters this path.
+    discarded_surface_recording_ = true;
+    PRIMAL_LOG_STREAM(Error, "Render") << "Discarded "
+        << (platform == RHIPlatform::Vulkan ? "Vulkan" : "D3D12")
+        << " Surface Cache recording requires pipeline recreation" << std::endl;
+}
+
 void StandardRenderPipeline::DiscardResourceRecording(u32 slot) {
+    InvalidateDiscardedSurfaceState();
     if (streaming_manager_) streaming_manager_->CancelDraw(slot);
-    if (recorded_surface_cache_ && surface_cache_pass_) {
-        surface_cache_pass_->CancelRecording();
-        if (device_ && device_->GetPlatform() == RHIPlatform::Vulkan) {
-            // Vulkan layout and staging state advance while encoding. Even
-            // an idle queue cannot make those discarded transitions real.
-            // Keep drain and shutdown available, but reject another graph.
-            discarded_surface_recording_ = true;
-            PRIMAL_LOG_STREAM(Error, "Render")
-                << "Discarded Vulkan Surface Cache recording requires pipeline recreation";
-        }
-    }
+    if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
     recorded_surface_cache_ = false;
 }
 
@@ -1873,6 +1877,9 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
     if (!submitted && device_ && device_->GetPlatform() == RHIPlatform::D3D12) {
         // ExecuteCommandLists precedes Signal. A failed Signal cannot prove that
         // the GPU did not consume the recording. Never recycle it speculatively.
+        // The same return value covers a Close failure before execution.
+        // Block reuse now, but retain all ownership until the confirmed drain.
+        InvalidateDiscardedSurfaceState();
         uncertain_submission_ = true;
         uncertain_slot_ = slot;
         if (!DrainResourceSubmissions()) return false;
@@ -1898,9 +1905,13 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
 
 bool StandardRenderPipeline::FinishOffscreenSubmission(u32 slot, SyncHandle fence,
                                                         CommandBufferHandle handle, bool submitted) {
-    const bool committed = CommitResourceSubmission(slot, fence, submitted);
-    auto* cmd = GetCommandBuffer(handle);
-    if (committed && cmd && cmd->WaitForCompletion()) {
+    return FinishOffscreenSubmissionWithWait(slot, fence, handle, submitted,
+        [](RHICommandBuffer& cmd) { return cmd.WaitForCompletion(); });
+}
+
+bool StandardRenderPipeline::ResolveOffscreenSubmission(u32 slot, CommandBufferHandle handle,
+                                                         bool submitted, bool completed) {
+    if (completed) {
         if (track_resource_submissions_ && device_->GetPlatform() == RHIPlatform::Vulkan &&
             resource_submissions_.CompleteLatest(resource_submissions_.Submitted(), true))
             PublishResourceCompletion();

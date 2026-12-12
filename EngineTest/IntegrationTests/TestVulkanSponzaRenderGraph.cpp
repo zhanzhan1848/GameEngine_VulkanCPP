@@ -4233,6 +4233,32 @@ void TestVulkanSponzaRenderGraph::Run() {
     submitInfo.waitSemaphore = imageAvailable;
     submitInfo.signalSemaphore = renderDoneSem;
     submitInfo.signalFence = renderSystem_.GetFrameFence(frameIdx);
+    // Exercise both failure boundaries without forcing a device removal
+    // or disrupting a real fence. In lost-receipt mode the queue receives
+    // a normal signal, but the pipeline is deliberately told Submit failed.
+    static const char* const recordingFault = std::getenv("PRIMAL_P1_TEST_D3D12_RECORDING");
+    if (recordingFault && *recordingFault) {
+        const bool submit = std::strcmp(recordingFault, "lost-receipt") == 0;
+        const auto* sc = pipeline_->GetSurfaceCachePass();
+        if (device_->GetPlatform() != RHIPlatform::D3D12 || !EnvEnabled("PRIMAL_P1_D3D12_SCENE") ||
+            (!submit && std::strcmp(recordingFault, "discard") != 0) ||
+            beforePipelineFrame != 0 || !varianceCommandEnded || !sc || !sc->IsInitialized() ||
+            !sc->HasRecordedAtlasClear() || sc->GetLightingAtlas(0) == handles::INVALID_RESOURCE ||
+            !pipeline_->CanRecordFrame()) std::_Exit(2);
+        if (submit) {
+            if (!device_->Submit(submitInfo) ||
+                pipeline_->CommitResourceSubmission(frameIdx, submitInfo.signalFence, false)) std::_Exit(2);
+        } else {
+            pipeline_->DiscardResourceRecording(frameIdx);
+        }
+        if (!pipeline_->RecoverPendingSubmission() || !device_->WaitIdleConfirmed()) std::_Exit(2);
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P1Recording] mode=" << recordingFault
+            << " ended=1 submitted=" << int(submit) << " idle=1 ticket="
+            << pipeline_->ResourceSubmissions().Submitted()
+            << " can_record=" << int(pipeline_->CanRecordFrame()) << std::endl;
+        std::fflush(stderr);
+        primal::test::LifetimeCapture().FailedFirstRecording(*pipeline_);
+    }
     // Test-only injection. Discard a completely encoded Vulkan command
     // before Submit so no queue or fence can be credited with this work.
     static const char* const discardMode = std::getenv("PRIMAL_P1_TEST_DISCARD");

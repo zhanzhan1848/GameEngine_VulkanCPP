@@ -681,8 +681,20 @@ private:
     u64 world_geometry_revision_{};
     bool NeedsWorldRadianceCache() const;
     bool NeedsSurfaceLighting() const;
+    // Only the isolated smoke fixture substitutes a wait result. Production
+    // always calls the real command wait, without a switch or a device hook.
+    friend struct OffscreenWaitRecoveryProbe;
+    template<class Wait>
+    bool FinishOffscreenSubmissionWithWait(u32 slot, rhi::SyncHandle fence, rhi::CommandBufferHandle handle,
+                                           bool submitted, Wait wait) {
+        const bool committed = CommitResourceSubmission(slot, fence, submitted);
+        auto* cmd = rhi::GetCommandBuffer(handle);
+        return ResolveOffscreenSubmission(slot, handle, submitted, committed && cmd && wait(*cmd));
+    }
+    bool ResolveOffscreenSubmission(u32 slot, rhi::CommandBufferHandle handle, bool submitted, bool completed);
     void PublishResourceCompletion();
     void PollResourceSubmissions(u32 slot);
+    void InvalidateDiscardedSurfaceState();
     void RefreshCandidateReceipt();
     bool NeedsFarProbeUpdates() const;
     bool NeedsGlossyProbeIrradiance() const;

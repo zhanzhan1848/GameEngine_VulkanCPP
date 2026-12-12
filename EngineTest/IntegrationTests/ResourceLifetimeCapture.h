@@ -186,6 +186,16 @@ public:
         script_.Apply(pipeline, step_);
     }
 
+    // Test-only failure after a known discard or a deliberately withheld
+    // submission receipt. Sample DXGI and the unfiltered queue after idle.
+    [[noreturn]] void FailedFirstRecording(const graphics::StandardRenderPipeline& pipeline) {
+        if (!out_.is_open() || !initialized_ || pipeline.CanRecordFrame() ||
+            pipeline.ResourceSubmissions().Submitted() || pipeline.ResourceSubmissions().Completed())
+            std::_Exit(2);
+        Snapshot(pipeline, "submit_failed");
+        std::_Exit(7);
+    }
+
     void AfterSubmit(graphics::StandardRenderPipeline& pipeline, u32 slot, graphics::rhi::SyncHandle fence, bool ok) {
         if (!tracking_) {
             (void)pipeline.CommitResourceSubmission(slot, fence, ok);

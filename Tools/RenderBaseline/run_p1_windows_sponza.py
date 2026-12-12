@@ -19,9 +19,11 @@ import time
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from Tools.RenderBaseline import run_p1_native as native, run_p1_stress as stress
+from Tools.RenderBaseline.webgpu_receipt import load_p1_browser_json
 from scripts import build_d3d12_shaders as dxil, fetch_assets
 
 MIB = 1024 * 1024
+RECORDING_FAILURES = ("discard", "lost-receipt")
 STATIC_FRAMES, CYCLES = stress.IMAGE_WARMUP + 1, 20
 STRESS_FRAMES = stress.WARMUP + CYCLES * stress.STEPS
 GPU = re.compile(r"(?:NVIDIA )?GeForce GTX 1060(?: 6GB)?", re.I)
@@ -176,8 +178,88 @@ def observe_adapter(samples: list, first: bool) -> dict:
     return sample
 
 
-def scene(log: str, settings: dict, adapter: str) -> tuple[dict, int | None]:
+def recording_log(log: str, mode: str) -> str:
+    """Allow exactly the intended latch diagnostic. Leave other errors visible."""
+    discard = "Discarded D3D12 Surface Cache recording requires pipeline recreation"
+    expected = (f"[P1Recording] mode={mode} ended=1 submitted={int(mode == 'lost-receipt')} "
+                "idle=1 ticket=0 can_record=0")
+    if (mode not in RECORDING_FAILURES or log.count("[P1Recording]") != 1 or
+            not re.search(re.escape(expected) + r"\r?$", log, re.M) or
+            log.count(discard) != 1 or log.index(discard) > log.index(expected) or
+            "[FRAME_TIMING]" in log or "clean exit at frame" in log):
+        raise ValueError("missing first-frame rejection or unexpected progress after failure")
+    cleaned, count = re.subn(r"^(?:\[PRIMAL:ERROR\]\[Render\] )?" + re.escape(discard) + r"\r?$",
+                             "", log, flags=re.M)
+    if count != 1:
+        raise ValueError("unexpected discard diagnostic")
+    return cleaned
+
+
+def recording_trace(path: Path) -> dict:
+    # The intentional exit keeps the active generation alive. A quality
+    # rebuild can release and recreate resources before the first submit.
+    rows, live, retiring, seen = [], {}, {}, set()
+    with path.open(encoding="utf-8") as f:
+        for number, line in enumerate(f, 1):
+            where = f"recording trace line {number}"
+            row = load_p1_browser_json(line)
+            if not isinstance(row, dict) or row.get("phase") != "P1" or len(rows) == 2:
+                raise ValueError(f"{where}: invalid or trailing event")
+            native._check_counts(row, ("frame", "ticket"), where)
+            if row["ticket"] or row["frame"] > 1:
+                raise ValueError(f"{where}: unconfirmed frame credited")
+            if row.get("event") == "resource":
+                native._check_counts(row, ("id", "kind", "generation", "bytes", "rhi_backing", "slot"), where)
+                key, kind, owner = row["id"], row["kind"], row.get("owner")
+                backing, size = row["rhi_backing"], row["bytes"]
+                identity = owner, row["generation"], backing, size
+                if (not key or owner not in native.OWNERS or row.get("queue") != "graphics" or
+                        not row["generation"] or backing >= (1 << 64) - 1 or (owner == "sc" and not backing) or
+                        size != (stress.SC_BYTES // 6 if owner == "sc" else stress.POOL_BYTES)):
+                    raise ValueError(f"{where}: invalid resource identity")
+                if kind == 0 and key not in seen:
+                    if any(v[0] == owner and v[2] == backing for v in (*live.values(), *retiring.values())):
+                        raise ValueError(f"{where}: overlapping resource")
+                    live[key] = identity
+                    seen.add(key)
+                elif kind == 4 and live.get(key) == identity:
+                    retiring[key] = live.pop(key)
+                elif kind == 5 and retiring.get(key) == identity:
+                    del retiring[key]
+                else:
+                    raise ValueError(f"{where}: unexpected submission or invalid transition")
+                continue
+            native._check_counts(row, ("completed_ticket", "cycle", "step", "debug_view"), where)
+            if (row.get("event") != ("initialized", "submit_failed")[len(rows)] or row["frame"] != len(rows)
+                    or any(row[k] for k in ("completed_ticket", "cycle", "step", "debug_view")) or retiring):
+                raise ValueError(f"{where}: unexpected frame or completion")
+            for owner in native.OWNERS:
+                stats = row.get(owner)
+                if not isinstance(stats, dict):
+                    raise ValueError(f"{where}: missing ledger")
+                native._check_counts(stats, native.COUNTERS, where)
+                objects = [v for v in live.values() if v[0] == owner]
+                if (len(objects) != stats["live_handles"] or len({v[1] for v in objects}) != 1 or
+                        stats["create_failures"] or stats["retiring_handles"] or stats["retiring_bytes"] or
+                        stats["peak_in_flight_bytes"] < stats["live_bytes"]):
+                    raise ValueError(f"{where}: inconsistent {owner} ledger")
+            stress.check_policy(row, "d3d12", *native.CASES["A"])
+            rows.append(row)
+    if len(rows) != 2 or rows[-1].get("can_record") is not False:
+        raise ValueError("missing failed-submit snapshot or reuse still allowed")
+    last = rows[-1]
+    return dict(dxgi=dxgi_observations(rows), can_record=last["can_record"], ticket=last["ticket"],
+                completed_ticket=last["completed_ticket"])
+
+
+def scene(log: str, settings: dict, adapter: str, *, recording_failure: str | None = None) -> tuple[dict, int | None]:
     backend = settings.get("RHI_TEST_PLATFORM", "vulkan")
+    if recording_failure is not None:
+        if (backend != "d3d12" or settings.get("PRIMAL_P1_TEST_D3D12_RECORDING") != recording_failure or
+                "PRIMAL_P1_CYCLES" in settings or settings.get("PRIMAL_P1_SC") != "0" or
+                settings.get("PRIMAL_P1_NANITE") != "0" or not settings.get("PRIMAL_P1_TRACE")):
+            raise ValueError("incorrect recording test configuration")
+        log = recording_log(log, recording_failure)
     result = native.scene_observation(log, backend)
     failure = stress.FAILURE.search(log)
     if failure or "[P1] validation=0" in log or "out of memory" in log.lower():
@@ -206,7 +288,8 @@ def scene(log: str, settings: dict, adapter: str) -> tuple[dict, int | None]:
         if marker not in log:
             raise ValueError(f"missing scene marker: {marker}")
     if (result["meshes"] != 393 or result["proxies"] != 393 or
-            not re.search(rf"SPONZA_MAX_FRAMES={frames} reached[^\r\n]*clean exit at frame {frames}\b", log)):
+            (recording_failure is None and not re.search(
+                rf"SPONZA_MAX_FRAMES={frames} reached[^\r\n]*clean exit at frame {frames}\b", log))):
         raise ValueError("incomplete scene or early exit")
     if backend == "d3d12":
         return result, None
@@ -303,7 +386,8 @@ def inspect_trace(path: Path, case: str, heap: int | None, *, cycles: int = 0,
     return result
 
 
-def launch(binary: Path, directory: Path, settings: dict, samples: list) -> None:
+def launch(binary: Path, directory: Path, settings: dict, samples: list, *,
+           expected_exit: int = 0, log_name: str = "render.log") -> None:
     # Match run_p1_native's environment isolation. Never inherit a WARP override,
     # a diagnostic switch or an alternate Vulkan loader from the persistent worker.
     env = {k: v for k, v in os.environ.items()
@@ -311,7 +395,7 @@ def launch(binary: Path, directory: Path, settings: dict, samples: list) -> None
                                         "RHI_TEST_", "FROXEL", "SSR", "SDF_", "OFFLINE_SDF_", "WRC_", "TAA_"))}
     observe_adapter(samples, True)
     started = time.monotonic()
-    with (directory / "render.log").open("wb") as log:
+    with (directory / log_name).open("wb") as log:
         process = subprocess.Popen([str(binary)], env=env | settings, cwd=native.ROOT,
                                    stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -327,8 +411,8 @@ def launch(binary: Path, directory: Path, settings: dict, samples: list) -> None
                 process.kill()
                 process.wait(timeout=10)
             (directory / "exit-code.txt").write_text(str(process.returncode), encoding="ascii")
-        if process.returncode:
-            raise ValueError(f"native host exited {process.returncode}")
+        if process.returncode != expected_exit:
+            raise ValueError(f"native host exited {process.returncode}, expected {expected_exit}")
 
 
 def check_matrix_budget(run: dict, backend: str) -> None:
@@ -341,13 +425,18 @@ def check_matrix_budget(run: dict, backend: str) -> None:
 
 
 def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) -> dict:
+    fault = sample if sample in RECORDING_FAILURES else None
+    if fault and (args.backend != "d3d12" or not args.d3d12_matrix):
+        raise ValueError("recording rejection requires the D3D12 matrix")
     directory = args.out / sample
     directory.mkdir()
-    case = "both" if sample == "stress" else sample
+    case = "A" if fault else ("both" if sample == "stress" else sample)
     cycles = CYCLES if sample == "stress" else 0
     frames = STRESS_FRAMES if cycles else STATIC_FRAMES
     sc, nanite = native.CASES[case]
-    trace, log = directory / "p1.jsonl", directory / "render.log"
+    # Fault hosts exit before teardown and cannot supply a full PSO twin
+    # lifecycle. Keep them separate from the normal render.log audit.
+    trace, log = directory / "p1.jsonl", directory / ("fault.log" if fault else "render.log")
     cache = scratch / "Sponza_global_sdf.v3.cache"
     settings = dict(native.V5_VULKAN, PRIMAL_P1_TRACE=trace.as_posix(), PRIMAL_P1_SC=str(int(sc)),
                     PRIMAL_P1_NANITE=str(int(nanite)), PRIMAL_P1_SHARE_LINEAR_MAPS="1",
@@ -371,21 +460,32 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
         settings["PRIMAL_P1_CYCLES"] = str(cycles)
     run = {"case": case, "status": "failed", "frames": frames, "command": [str(args.binary)],
            "cwd": str(native.ROOT), "environment": settings, "adapter_samples": []}
-    report["runs"][sample] = run
+    if fault:
+        settings["PRIMAL_P1_TEST_D3D12_RECORDING"] = fault
+        run.update(recording_failure=fault, frames=0)
+        report.setdefault("recording_failures", {})[fault] = run
+    else:
+        report["runs"][sample] = run
     native.write_json(directory / "run.json", run)
     try:
-        launch(args.binary, directory, settings, run["adapter_samples"])
+        launch(args.binary, directory, settings, run["adapter_samples"],
+               expected_exit=7 if fault else 0, log_name=log.name)
         if native.digest(cache) != report["assets"]["EngineTest/assets/Sponza_global_sdf.v3.cache"]:
             raise ValueError("Sponza cache changed during launch")
         text = log.read_text(encoding="utf-8", errors="replace")
-        run["scene"], heap = scene(text, settings, run["adapter_samples"][0]["name"])
+        run["scene"], heap = scene(text, settings, run["adapter_samples"][0]["name"], recording_failure=fault)
         if args.backend == "d3d12":
             shaders = json.loads((args.out / "shader-inputs.json").read_text(encoding="utf-8"))
             run["pso_matching_dxil_sha256"] = verify_dxil(text, shaders)
-        run.update(inspect_trace(trace, case, heap, cycles=cycles, backend=args.backend))
+        if fault:
+            run.update(recording_trace(trace), submitted_to_device=fault == "lost-receipt")
+        else:
+            run.update(inspect_trace(trace, case, heap, cycles=cycles, backend=args.backend))
         if sample != "both":
             first = report["runs"]["both"]
-            if run["scene"] != first["scene"] or run["adapter_samples"][0]["uuid"] != first["adapter_samples"][0]["uuid"]:
+            adapter, reference = run["adapter_samples"][0], first["adapter_samples"][0]
+            if (run["scene"] != first["scene"] or adapter["uuid"] != reference["uuid"] or
+                    (fault and adapter["driver"] != reference["driver"])):
                 raise ValueError("adapter or scene changed")
         elif args.backend == "vulkan" or args.d3d12_matrix:
             check_matrix_budget(run, args.backend)
@@ -406,7 +506,8 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--expected-sha", required=True)
     parser.add_argument("--backend", choices=("vulkan", "d3d12"), default="vulkan")
-    parser.add_argument("--d3d12-matrix", action="store_true", help="After the low-pressure probe, run A/SC/Nanite/20 cycles")
+    parser.add_argument("--d3d12-matrix", action="store_true",
+                        help="After the probe, run A/SC/Nanite, 20 cycles and two first-frame submission faults")
     args = parser.parse_args()
     if args.d3d12_matrix and args.backend != "d3d12":
         parser.error("--d3d12-matrix requires --backend d3d12")
@@ -421,6 +522,8 @@ def main() -> int:
     if args.backend == "d3d12":
         report["sun_screen_cache"] = "unavailable_on_d3d12"
         report["dxil_scope"] = "bytecode accepted at PSO creation, dispatch counts unmeasured"
+        if args.d3d12_matrix:
+            report["recording_failure_scope"] = "first-frame injection only, no presentation or full twin teardown"
     try:
         report.update(native.source_status())
         if not re.fullmatch("[a-f0-9]{40}", args.expected_sha) or report["sha"] != args.expected_sha:
@@ -432,7 +535,10 @@ def main() -> int:
             scratch = Path(tmp)
             report.update(staged_inputs(native.ROOT, scratch, args.out, args.backend))
             # Start with the least allocation pressure. Stop at the first failed probe.
-            for sample in (("both",) if probe else ("both", "A", "SC", "Nanite", "stress")):
+            samples = ("both",) if probe else ("both", "A", "SC", "Nanite", "stress")
+            if args.d3d12_matrix:
+                samples += RECORDING_FAILURES
+            for sample in samples:
                 if native.digest(args.binary) != report["binary_sha256"]:
                     raise ValueError("native binary changed")
                 collect(args, scratch, report, sample)

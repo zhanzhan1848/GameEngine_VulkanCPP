@@ -810,6 +810,8 @@ jobs:
           if ($report.sha -cne $env:GITHUB_SHA -or $report.binary_sha256 -ne $hash -or
               @($report.tracked_changes).Count -ne 0 -or @($report.untracked_sources).Count -ne 0 -or
               $report.scope -ne 'windows_d3d12_sponza_owner_lifecycle' -or
+              $report.recording_failures.discard.status -ne 'observed' -or
+              $report.recording_failures.'lost-receipt'.status -ne 'observed' -or
               $report.status -ne 'observed' -or $report.runs.stress.cycles.Count -ne 20 -or
               $report.runs.stress.completed_ticket -ne 328 -or $report.runs.stress.rollback.steps_per_cycle -ne 16 -or
               $report.runs.stress.rollback.pool_generations -ne 40 -or
