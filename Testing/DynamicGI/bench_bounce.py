@@ -325,6 +325,15 @@ def capture_window(args, config, scene, workdir, binary, required):
     if run["returncode"]:
         raise subprocess.CalledProcessError(run["returncode"], [str(binary)])
     log = (out / "render.log").read_text(errors="replace")
+    metrics = window_metrics(args, log, required)
+    (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+    if args.p1_case:
+        return run, metrics, log
+    print(json.dumps({k: metrics[k] for k in ["mode","expected","valid_frame_window","rejected","gpu_ms","host_ms"]}))
+
+
+def window_metrics(args, log, required):
+    """Decode the same frame window on capture and offline receipt replay."""
     if ("[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080" not in log or " render=1920x1080" not in log or
         "[Vulkan validation] ERROR:" in log or f"clean exit at frame {args.frames}" not in log):
         raise ValueError("invalid resolution, render or session completion")
@@ -379,10 +388,7 @@ def capture_window(args, config, scene, workdir, binary, required):
         match = [line.split(marker)[1] for line in log.splitlines() if marker in line]
         if match:
             metrics[name] = json.loads(match[-1]) if name == "render_contract" else match[-1]
-    (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-    if args.p1_case:
-        return run, metrics, log
-    print(json.dumps({k: metrics[k] for k in ["mode","expected","valid_frame_window","rejected","gpu_ms","host_ms"]}))
+    return metrics
 
 
 def p1_plan(case, single=False):

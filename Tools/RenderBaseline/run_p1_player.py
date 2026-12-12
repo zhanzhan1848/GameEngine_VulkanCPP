@@ -15,10 +15,10 @@ import sys
 
 if __package__:
     from . import run_p1_native as native
-    from .run_p1_stress import FAILURE, SC_BYTES, POOL_BYTES, SC_INDIRECT, WARMUP, STEPS
+    from .run_p1_stress import FAILURE, SC_BYTES, POOL_BYTES, SC_INDIRECT, WARMUP, STEPS, cycle_case, rollback_summary
 else:
     import run_p1_native as native
-    from run_p1_stress import FAILURE, SC_BYTES, POOL_BYTES, SC_INDIRECT, WARMUP, STEPS
+    from run_p1_stress import FAILURE, SC_BYTES, POOL_BYTES, SC_INDIRECT, WARMUP, STEPS, cycle_case, rollback_summary
 
 DYNAMIC_GI = native.ROOT / "Testing/DynamicGI"
 SCRIPTS = {"lights": "player_graph_lights.py", "room": "player_bounce_room.py", "door": "player_door_response.py"}
@@ -90,6 +90,12 @@ def inspect_diagnostics(log: str, backend: str) -> tuple[dict, list[str]]:
 def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str, cycles: int = 0) -> dict:
     log = path.read_text(encoding="utf-8", errors="replace")
     diagnostics, unmet = inspect_diagnostics(log, backend)
+    adapters = re.findall(r"\[P1PlayerDevice\] hardware=1 adapter=([^\r\n]+)", log)
+    adapter = adapters[0].strip() if len(adapters) == 1 else ""
+    if not adapter or log.count("[P1PlayerDevice]") != 1:
+        unmet.append("missing or ambiguous Player hardware identity")
+    if backend == "d3d12" and not native.d3d12_validation_complete(log):
+        unmet.append("missing D3D12 hardware validation or incomplete InfoQueue")
     if cycles and (case != "both" or suite != "room" or cycles != 20):
         raise ValueError("cycling requires 20 combined-policy room rounds")
     frames = FRAMES[suite] + (WARMUP + STEPS * cycles if cycles else 0)
@@ -107,14 +113,14 @@ def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str
     expected_events.extend((event, frames) for event in EVENTS[2:])
     if len(lines) != len(expected_events):
         unmet.append("incomplete or duplicated P1 Player evidence")
-    sc, nanite = native.CASES[case]
+    generation = 0
     observations = {}
     fallback = None
     peaks = {"sc": 0, "nanite": 0}
     switches = []
     for text, (event, frame) in zip(lines, expected_events):
         step = (frame - WARMUP - 1) % STEPS if event == "switch_completed" else None
-        sc, nanite = native.CASES["A" if step == 4 else case]
+        sc, nanite = native.CASES[cycle_case(step) if cycles else case]
         fields = re.findall(r"(\w+)=([^\s]+)", text)
         row = dict(fields)
         if len(fields) != len(row) or row.get("event") != event or row.get("entry") != ("none" if not frame else entry):
@@ -132,6 +138,12 @@ def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str
             if fallback and "[P1] sc_on_demand requested=1 effective=0 atlas_ledger_live=6 " not in log:
                 unmet.append("no explicit legacy SC fallback")
         if cycles:
+            if step in (4, 10):
+                generation += 1
+            # The manager is destroyed by the final shutdown. Its last
+            # independent counter is sampled immediately before that call.
+            if event != "drained" and row.get("pool_generation") != generation:
+                unmet.append(f"{event} frame {frame}: wrong Nanite pool generation")
             base = observations.get("initialized", row).get("scale_ppm")
             if type(base) is not int or not base or row.get("scale_ppm") != (round(.75 * base) if step == 6 else base):
                 unmet.append(f"{event} frame {frame}: wrong render scale")
@@ -171,7 +183,11 @@ def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str
         observations["completed_switches"] = switches
         if peaks["nanite"] != POOL_BYTES or peaks["sc"] != SC_BYTES:
             unmet.append("synchronous owner peak is not exactly one generation")
-    return {"entry": entry, "sc_fallback": fallback, "snapshots": observations, "diagnostics": diagnostics,
+        if fallback and backend != "metal":
+            unmet.append("SC fallback cannot verify independent policy changes on this backend")
+        if not unmet:
+            observations["rollback"] = rollback_summary(switches)
+    return {"entry": entry, "adapter": adapter, "sc_fallback": fallback, "snapshots": observations, "diagnostics": diagnostics,
             "log": str(path), "log_sha256": native.digest(path), "unmet": unmet}
 
 
@@ -377,8 +393,7 @@ def main(argv: list[str] | None = None) -> int:
               "p1_signed_off": False, "performance": "unmeasured", "physical_release": "unmeasured",
               "rerun_argv": rerun(args, args.case, args.suite, args.entry), "runs": {}, "status": "failed"}
     try:
-        report["sha"] = native.git("rev-parse", "HEAD")
-        report["worktree_dirty"] = bool(native.git("status", "--porcelain", "--untracked-files=normal"))
+        report.update(native.source_status())
         report["binary_sha256"] = native.digest(args.binary)
         report["engine_libraries"] = {p.name: native.digest(p) for p in args.binary.parent.iterdir()
                                       if p.name.lower() in ("enginedll.dll", "primalengine.dll", "libenginedll.dylib",
@@ -408,6 +423,10 @@ def main(argv: list[str] | None = None) -> int:
                 if expected_lights is not None and expected_lights != run["light_tables"]:
                     raise ValueError(f"{key} changed a light package or a GPU table compared with the first case")
                 expected_lights = run["light_tables"]
+        adapters = {p["adapter"] for run in report["runs"].values() for p in run["players"].values()}
+        if len(adapters) != 1 or not all(adapters):
+            raise ValueError("inconsistent or absent Player adapters")
+        report["adapter"] = adapters.pop()
         states = {run["status"] for run in report["runs"].values()}
         if states and states <= {"observed", "fallback_observed"}:
             report["status"] = "fallback_observed" if "fallback_observed" in states else "observed"

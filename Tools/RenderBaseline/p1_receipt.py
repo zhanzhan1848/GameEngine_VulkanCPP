@@ -79,7 +79,7 @@ def _valid_count(metric: dict, expected: int) -> bool:
 
 
 def _nanite_error(log: str, vk: dict) -> str:
-    """Replay TestVulkanNaniteSmoke's two five-draw sequences from CTest -V."""
+    """Replay TestVulkanNaniteSmoke's three five-draw sequences from CTest -V."""
     if not isinstance(log, str) or not re.search(
             r"Test\s+#\d+:\s+TestVulkanNaniteSmoke\s+\.+\s+Passed\b", log):
         return "Missing or unsuccessful TestVulkanNaniteSmoke log"
@@ -91,17 +91,32 @@ def _nanite_error(log: str, vk: dict) -> str:
     devices = re.findall(r"\[VulkanDevice\] Picked physical device: ([^\r\n]+)", log)
     if not devices or any(d.strip() != vk.get("adapter") for d in devices):
         return "Nanite device differs from the Vulkan hardware probe"
+    return nanite_draw_error(log, require_span=True)
+
+
+def nanite_draw_error(log: str, *, require_span: bool = False) -> str:
+    """Check actual page contents, draw tickets, mutation and restored pixels."""
     baseline = re.findall(r"\[TestGPUCulling\] visibility_buffer_ non-zero u32s: (\d{1,4})/4096\b", log)
     if len(baseline) != 1 or not 0 < int(baseline[0]) <= 4096:
         return "Missing or invalid baseline visibility readback"
     lines = [line.partition("[P1Nanite]")[2] for line in log.splitlines() if "[P1Nanite]" in line]
     if len(lines) != 10:
-        return "Expected five eager and five on-demand Vulkan Nanite page draws"
+        return "Expected five eager and five on-demand Nanite page draws"
+    if require_span:
+        drain = "[P1PageDrain] variants=3 draws=15 live=0 retiring=0"
+        if (log.count(drain) != 1 or log.rfind("[P1Nanite]") >= log.find("[P1NaniteSpan]") or
+                log.rfind("[P1NaniteSpan]") >= log.find(drain)):
+            return "Missing confirmed drain or misordered Nanite variants"
+        spans = [line.partition("[P1NaniteSpan]")[2] for line in log.splitlines() if "[P1NaniteSpan]" in line]
+        if len(spans) != 5:
+            return "Incomplete multi-page draw sequence"
+        lines.extend(spans)
     rows = []
     # TestVulkanNaniteSmoke uses NaniteStreamingConfig's default page geometry.
     page_size, pool_size = 256 * 1024, 256 * 1024 * 1024
     for index, line in enumerate(lines):
-        lazy, step = divmod(index, 5)
+        variant, step = divmod(index, 5)
+        lazy = int(variant > 0)
         label = f"Nanite lazy={lazy} step={step}"
         row = {}
         for field in line.split():
@@ -109,15 +124,25 @@ def _nanite_error(log: str, vk: dict) -> str:
             if key in row or not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= 2**64:
                 return f"{label}: malformed or duplicate {key}"
             row[key] = int(value)
+        pages = 1
+        if variant == 2:
+            pages = row.pop("pages", 0)
+            page_size = row.pop("page_size", 0)
+            if (pages < 2 or not page_size or pages * page_size != rows[0]["bytes"]
+                    or (step and (pages, page_size) != span_geometry)):
+                return f"{label}: inconsistent span or page size"
+            span_geometry = pages, page_size
+            pool_size = ((rows[0]["bytes"] + 255) // 256 + 1) * 256
         if row.keys() != _NANITE_FIELDS or (row["lazy"], row["step"]) != (lazy, step):
             return f"{label}: missing fields or incorrect order"
         if (row["empty_bytes"] != (0 if lazy else pool_size)
-                or row["offset"] != row["page"] * page_size or not 0 < row["bytes"] <= page_size
+                or row["offset"] != row["page"] * page_size or not 0 < row["bytes"] <= pages * page_size
+                or not row["offset"] or row["offset"] % 256
                 or row["offset"] + row["bytes"] > pool_size):
             return f"{label}: invalid empty-pool size or payload range"
         if (row["draw"] != step + 1 or row["upload"] != (5 if step == 4 else 1)
                 or row["generation"] != (2 if step == 4 else 1)
-                or row["allocations"] != (2 if step == 4 else 1)):
+                or row["allocations"] != pages * (2 if step == 4 else 1)):
             return f"{label}: inconsistent draw, upload, generation or allocation count"
         if step in (1, 2, 3) and row["page"] != rows[-1]["page"]:
             return f"{label}: repeated draw changed page"
@@ -132,6 +157,25 @@ def _nanite_error(log: str, vk: dict) -> str:
               or row["visible"] != int(baseline[0]) or row["albedo_equal"] != 1):
             return f"{label}: page readback, visibility or albedo differs from baseline"
         rows.append(row)
+    if require_span:
+        # Separate lifetime draw. Keep the original 15-row payload matrix intact.
+        marker = "[P1PageDetach]"
+        if (log.count(marker) != 1 or not log.rfind("[P1NaniteSpan]") < log.find(marker) < log.find(drain)
+                or not re.search(re.escape(drain) + r" detach_draws=1\r?$", log, re.M)):
+            return "Missing detached page draw or invalid drain ordering"
+        last = rows[-1]
+        ticket = last["draw"] + 1
+        values = {}
+        for field in log.partition(marker)[2].splitlines()[0].split():
+            key, _, value = field.partition("=")
+            if key in values or not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= 2**64:
+                return "Malformed detached page evidence"
+            values[key] = int(value)
+        if values.pop("retained_bytes", 0) < pool_size or values != dict(
+                generation=last["generation"], upload=last["upload"], draw=ticket, release=ticket,
+                completed=ticket, pool_bytes=pool_size, remaining=0, readback_digest=last["source_digest"],
+                visible=last["visible"], albedo_equal=1):
+            return "Detached page identity, completion or readback mismatch"
     return ""
 
 
@@ -199,7 +243,7 @@ def _windows_error(receipt: dict, metrics: dict) -> str:
         return "Vulkan must verify the full 64x64 hardware readback"
     if error := _nanite_error(raw.get("nanite_log"), vk):
         return error
-    if not _valid_count(metrics.get("p1_nanite_steps_verified", {}), 10):
+    if not _valid_count(metrics.get("p1_nanite_steps_verified", {}), 15):
         return "Nanite verified count disagrees with eager and on-demand draws"
     if error := _sc_recovery_error(raw.get("sc_recovery_log"), raw.get("sc_recovery_exit_code"), vk):
         return error
@@ -388,7 +432,7 @@ def build_p1_windows_gpu_receipt(
         if metric["metric"] == "cpp_unit_tests_passed":
             metric["metric"] = "p1_lifecycle_unit_passed"
     if not _nanite_error(nanite_log, vulkan_data or {}):
-        steps = nanite_log.count("[P1Nanite]")
+        steps = nanite_log.count("[P1Nanite]") + nanite_log.count("[P1NaniteSpan]")
         receipt["metrics"].append(build_metric(
             metric="p1_nanite_steps_verified", unit="count", source="TestVulkanNaniteSmoke",
             sample_count=steps, statistic="count", value=steps,

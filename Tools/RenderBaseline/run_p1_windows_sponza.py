@@ -186,10 +186,8 @@ def scene(log: str, settings: dict, adapter: str) -> tuple[dict, int | None]:
         raise ValueError("unexpected GPU")
     if backend == "d3d12":
         if (log.count("[Part30.4] D3D12 device:") != 1 or
-                "[D3D12:init] stage 1.2 debug layer enabled" not in log or "adapter=hw)" not in log or
-                re.search(r"DXGI_ERROR_|ID3D12InfoQueue unavailable|severity=CORRUPTION|storage filter denied|"
-                          r"message count limit dropped|adapter=WARP|hr=0x8[0-9a-f]{7}|"
-                          r"\[D3D12\w+\][^\r\n]*\b(?:skipped|failed|invalid|rejected)\b", log, re.I)):
+                not native.d3d12_validation_complete(log) or
+                re.search(r"\[D3D12\w+\][^\r\n]*\b(?:skipped|failed|invalid|rejected)\b", log, re.I)):
             raise ValueError("D3D12 hardware or validation failure")
     elif (log.count("[VulkanDevice] Picked physical device:") != 1 or
             "[VulkanDevice] Initialized with validation layers enabled." not in log):
@@ -223,7 +221,12 @@ def inspect_trace(path: Path, case: str, heap: int | None, *, cycles: int = 0,
     events = []
     rows = list(stress.checked_snapshots(path, events))
     if cycles:
+        if case != "both":
+            raise ValueError("stress requires both policies before the first cycle")
         result = stress.read_stress_trace(path, backend, cycles)
+        if (result["rollback"]["requested"] != dict.fromkeys(native.CASES, cycles) or
+                result["rollback"]["pool_generations"] != 2 * cycles):
+            raise ValueError("incomplete four-policy rollback or Nanite generation evidence")
     else:
         result = native.read_trace(path, case, STATIC_FRAMES)
         for row in rows:
@@ -418,10 +421,9 @@ def main() -> int:
         report["sun_screen_cache"] = "unavailable_on_d3d12"
         report["dxil_scope"] = "bytecode accepted at PSO creation, dispatch counts unmeasured"
     try:
-        report["sha"] = native.git("rev-parse", "HEAD")
+        report.update(native.source_status())
         if not re.fullmatch("[a-f0-9]{40}", args.expected_sha) or report["sha"] != args.expected_sha:
             raise ValueError("source revision mismatch")
-        report["tracked_changes"] = native.git("diff", "--name-only", "HEAD").splitlines()
         if os.name != "nt" or args.binary.name.lower() != "testvulkansponzarendergraph.exe":
             raise ValueError("expected the Windows parity TestVulkanSponzaRenderGraph.exe")
         report["binary_sha256"] = native.digest(args.binary)

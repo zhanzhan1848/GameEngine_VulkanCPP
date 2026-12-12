@@ -24,6 +24,10 @@ def log_text(backend="metal", case="both", entry="internal", suite="room"):
              "[player] record summary: frames=2 rendered=40 avgCaptureMs=1" if suite == "room"
              else f"[player] dryrun complete: {frames} frames",
              "[WorldBounceReference] grid=30x17 cosine_samples=256 ok"]
+    lines.append("[P1PlayerDevice] hardware=1 adapter=Example GPU")
+    if backend == "d3d12":
+        lines += ["[D3D12:init] stage 1.2 debug layer enabled", "[D3D12:init] FL=c200 adapter=hw)",
+                  "[D3D12:init] FL=c100 adapter=hw)", "[P1InfoQueue] before_filters denied=0 discarded=0 stored=8"]
     if backend == "vulkan":
         lines.append("Initialized with validation layers enabled.")
     if sc and not deferred:
@@ -41,6 +45,38 @@ def log_text(backend="metal", case="both", entry="internal", suite="room"):
             row.update({owner + "_" + k: v for k, v in stats.items()})
         lines.append("[P1Player] " + " ".join(f"{k}={v}" for k, v in row.items()))
     return "\n".join(lines) + "\n"
+
+
+def cycle_log(backend, entry, steps=16):
+    last = 8 + 20 * steps
+    end = last + 40
+    lines = log_text(backend, entry=entry).replace("rendered=40", f"rendered={end}").splitlines()
+    template = next(line for line in lines if "event=first_completed " in line)
+    result = [line for line in lines if "[P1Player]" not in line]
+    generation = 0
+    events = [("initialized", 0), ("first_completed", 1)]
+    events.extend(("switch_completed", frame) for frame in range(9, last + 1))
+    events.extend([("before_shutdown", end), ("drained", end)])
+    for event, frame in events:
+        step = (frame - 9) % steps if 9 <= frame <= last else None
+        sc, nanite = step not in (4, 11, 12), step not in (4, 10, 11)
+        generation += int(step in (4, 10))
+        atlas = step != 6 and event != "drained" and (backend == "metal" or not sc or step in (0, 2))
+        data = dict(item.split("=", 1) for item in template.split()[1:])
+        data.update(event=event, entry="none" if not frame else entry,
+                    frame=frame, submitted=frame, completed=frame,
+                    debug_view=21 if step in (0, 2) else 0,
+                    scale_ppm=1500000 if step == 6 else 2000000,
+                    sc_requested=int(sc), nanite_requested=int(nanite), nanite_effective=int(nanite),
+                    sc_effective=int(sc and step != 6 and backend != "metal"),
+                    sc_live=6 if atlas else 0, sc_bytes=player.SC_BYTES if atlas else 0,
+                    nanite_live=int(not nanite), nanite_bytes=0 if nanite else player.POOL_BYTES,
+                    sc_peak_bytes=player.SC_BYTES if frame >= 9 or backend == "metal" else 0,
+                    nanite_peak_bytes=player.POOL_BYTES if generation else 0)
+        if event != "drained" and steps == 16:
+            data["pool_generation"] = generation
+        result.append("[P1Player] " + " ".join(f"{k}={v}" for k, v in data.items()))
+    return "\n".join(result) + "\n"
 
 
 def write_json(path, payload):
@@ -73,6 +109,28 @@ class TestP1Player(unittest.TestCase):
         path.write_text(log, encoding="utf-8")
         return player.read_player_log(path, backend, case, entry, suite)
 
+    def test_hardware_and_validation_are_required(self):
+        data = log_text("d3d12")
+        self.assertEqual(self.parse(data, "d3d12")["adapter"], "Example GPU")
+        for before, after in (("hardware=1", "hardware=0"), ("adapter=hw", "adapter=WARP"),
+                              ("debug layer enabled", "debug layer disabled"), ("denied=0", "denied=8"),
+                              ("discarded=0", "discarded=1"), ("[P1InfoQueue]", "missing")):
+            with self.subTest(before), self.assertRaises(ValueError):
+                self.parse(data.replace(before, after), "d3d12")
+        for extra in ("[P1PlayerDevice] hardware=1 adapter=Example GPU", "severity=CORRUPTION",
+                      "storage filter denied", "InfoQueue validation failed", "message count limit dropped"):
+            with self.subTest(extra), self.assertRaises(ValueError):
+                self.parse(data + "\n" + extra, "d3d12")
+
+    def test_persistent_checkout_reports_source_changes_separately(self):
+        with patch.object(player.native, "git", side_effect=[
+                "?? out/", "Engine/private.cpp\nEngine/trace.log\nEngine/header.h\ncmake/CMakeLists.txt",
+                "a" * 40, "Engine/another.cpp"]):
+            report = player.native.source_status()
+        self.assertTrue(report["worktree_dirty"])
+        self.assertEqual(report["tracked_changes"], ["Engine/another.cpp"])
+        self.assertEqual(report["untracked_sources"], ["Engine/private.cpp", "Engine/header.h", "cmake/CMakeLists.txt"])
+
     def test_policy_evidence(self):
         for backend in player.API:
             for case in player.native.CASES:
@@ -82,42 +140,41 @@ class TestP1Player(unittest.TestCase):
                     self.assertEqual(receipt["snapshots"]["drained"]["completed"], 40)
 
     def test_room_cycle_requires_all_fences_switches_and_restoration(self):
-        log = log_text("vulkan")
-        lines = log.replace("rendered=40", "rendered=248").splitlines()
-        template = next(line for line in lines if "event=first_completed " in line)
-        samples = []
-        for frame in [0, 1, *range(9, 209), 248, 248]:
-            step = (frame - 9) % 10 if 9 <= frame <= 208 else None
-            event = {0: "initialized", 1: "first_completed", 248: "drained" if len(samples) == 203
-                     else "before_shutdown"}.get(frame, "switch_completed")
-            data = dict(item.split("=", 1) for item in template.split()[1:])
-            data.update(event=event, entry="none" if not frame else "internal",
-                        frame=frame, submitted=frame, completed=frame,
-                        debug_view=21 if step in (0, 2) else 0,
-                        scale_ppm=1500000 if step == 6 else 2000000,
-                        sc_requested=int(step != 4), nanite_requested=int(step != 4),
-                        nanite_effective=int(step != 4), sc_effective=int(step not in (4, 6)))
-            if step in (0, 2, 4):
-                data.update(sc_live=6, sc_bytes=player.SC_BYTES)
-            if step == 4:
-                data.update(nanite_live=1, nanite_bytes=player.POOL_BYTES)
-            data.update(sc_peak_bytes=player.SC_BYTES if frame >= 9 else 0,
-                        nanite_peak_bytes=player.POOL_BYTES if frame >= 13 else 0)
-            samples.append("[P1Player] " + " ".join(f"{k}={v}" for k, v in data.items()))
-        text = "\n".join([line for line in lines if "[P1Player]" not in line] + samples)
+        path = self.root / "log"
+        for backend in player.API:
+            for entry in player.ENTRIES:
+                with self.subTest(backend=backend, entry=entry):
+                    path.write_text(cycle_log(backend, entry))
+                    valid = player.audit_player_log(path, backend, "both", entry, "room", 20)
+                    self.assertEqual(valid["unmet"], [])
+                    self.assertEqual(len(valid["snapshots"]["completed_switches"]), 320)
+                    self.assertEqual(valid["snapshots"]["drained"]["completed"], 368)
+                    self.assertEqual(valid["snapshots"]["rollback"],
+                                     dict(steps_per_cycle=16, pool_generations=40,
+                                          requested=dict(SC=20, A=20, Nanite=20, both=20)))
+
+    def test_room_cycle_rejects_old_receipts_and_independent_switch_failures(self):
         path = self.root / "log"
         def parse(value):
             path.write_text(value)
             return player.audit_player_log(path, "vulkan", "both", "internal", "room", 20)
-        valid = parse(text)
-        self.assertEqual(valid["unmet"], [])
-        self.assertEqual(len(valid["snapshots"]["completed_switches"]), 200)
-        for old, new in (("completed=100 ", "completed=99 "), ("debug_view=21", "debug_view=0"),
-                         ("scale_ppm=1500000", "scale_ppm=2000000"), ("nanite_live=1", "nanite_live=0"),
-                         ("frame=248 ", "frame=40 "), (samples[88], ""), ("sc_live=6", "sc_live=0"),
-                         ("sc_retiring=0", "sc_retiring=1"), ("scale_ppm=2000000", "scale_ppm=nan")):
-            with self.subTest(old=old):
-                self.assertTrue(parse(text.replace(old, new, 1))["unmet"])
+        self.assertTrue(parse(cycle_log("vulkan", "internal", steps=10))["unmet"])
+        text = cycle_log("vulkan", "internal")
+        for frame, old, new in [
+                (100, "completed=100 ", "completed=99 "), (9, "debug_view=21", "debug_view=0"),
+                (15, "scale_ppm=1500000", "scale_ppm=2000000"), (13, "nanite_live=1", "nanite_live=0"),
+                (368, "frame=368 ", "frame=40 "), (9, "sc_live=6", "sc_live=0"),
+                (11, "sc_retiring=0", "sc_retiring=1"), (16, "scale_ppm=2000000", "scale_ppm=nan"),
+                (19, "nanite_requested=0", "nanite_requested=1"), (19, "pool_generation=2", "pool_generation=1"),
+                (20, "pool_generation=2", "pool_generation=3"), (20, "sc_effective=0", "sc_effective=1"),
+                (21, "nanite_effective=1", "nanite_effective=0"), (22, "sc_requested=1", "sc_requested=0"),
+                (23, "sc_retiring=0", "sc_retiring=1"), (24, "pool_generation=2", ""),
+                (328, "pool_generation=40", "pool_generation=39")]:
+            with self.subTest(frame=frame, old=old):
+                line = next(s for s in text.splitlines() if f" frame={frame} " in s)
+                self.assertIn(old, line)
+                self.assertTrue(parse(text.replace(line, line.replace(old, new, 1), 1))["unmet"])
+        self.assertTrue(parse("\n".join(s for s in text.splitlines() if " frame=87 " not in s))["unmet"])
 
     def test_failure_and_missing_workload(self):
         log = log_text()
@@ -204,7 +261,12 @@ class TestP1Player(unittest.TestCase):
 
         def write_log(folder, route):
             folder.mkdir(parents=True, exist_ok=True)
-            (folder / "player.log").write_text(log_text(backend, case, route, suite), encoding="utf-8")
+            if "--p1-room-cycles" in command:
+                self.assertEqual((case, suite, command[command.index("--p1-room-cycles") + 1]), ("both", "room", "20"))
+                log = cycle_log(backend, route)
+            else:
+                log = log_text(backend, case, route, suite)
+            (folder / "player.log").write_text(log, encoding="utf-8")
 
         if suite == "lights":
             self.assertNotIn("PRIMAL_TEST_PLAYER_GRAPH_ENTRY", env)
@@ -252,7 +314,7 @@ class TestP1Player(unittest.TestCase):
         out = self.root / name
         args = ["--binary", str(self.player), "--backend", "metal", "--shader-root", str(self.root),
                 "--out", str(out), *extra]
-        with patch.object(player.native, "git", side_effect=["a" * 40, ""]), \
+        with patch.object(player.native, "git", side_effect=["", "", "a" * 40, ""]), \
              patch.object(player.native, "shader_inputs", return_value={"source": "a" * 64}), \
              patch.dict(os.environ, PRIMAL_P1_PAGE_DRAW="1", PRIMAL_TEST_PLAYER_GRAPH_ENTRY="stale",
                         PRIMAL_WORLD_BOUNCE_SAMPLES="1"), \
@@ -274,6 +336,17 @@ class TestP1Player(unittest.TestCase):
         self.assertEqual(len(result["packages"]), 7)
         self.assertIn("--rooms", result["rerun_argv"])
         self.assertEqual(result["runs"]["both-door-external"]["players"]["door"]["entry"], "external")
+
+    def test_opt_in_cycles_use_both_entries_and_only_the_combined_room(self):
+        code, report = self.run_fixture("cycles", "--rooms", str(self.inputs), "--room-cycles", "20")
+        self.assertEqual(code, 0)
+        self.assertEqual(sum("--p1-room-cycles" in c for c in self.calls), 2)
+        for entry in ("internal", "external"):
+            players = report["runs"]["both-room-" + entry]["players"]
+            self.assertEqual(set(players), set(player.POSES))
+            for item in players.values():
+                self.assertEqual(item["snapshots"]["rollback"]["pool_generations"], 40)
+                self.assertEqual(item["snapshots"]["drained"]["completed"], 368)
 
     def test_isolated_debug_case_and_immutable_inputs(self):
         code, result = self.run_fixture("debug", "--rooms", str(self.inputs), "--suite", "door",

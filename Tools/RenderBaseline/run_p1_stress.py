@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import math
 import os
@@ -14,11 +15,17 @@ import subprocess
 import sys
 
 if __package__:
+    from . import p1_sc_readback
+else:
+    import p1_sc_readback
+
+if __package__:
     from . import run_p1_native as native
 else:
     import run_p1_native as native
 
-WARMUP, STEPS = 8, 10
+WARMUP, STEPS = 8, 16
+ROLLBACK = {10: "SC", 11: "A", 12: "Nanite", 13: "both"}
 IMAGE_WARMUP = 120
 RECOVERY_WARMUP, RECOVERY_ON, RECOVERY_GENERATIONS = 120, 10, 3
 RECOVERY_FRAMES = RECOVERY_WARMUP + RECOVERY_GENERATIONS * (RECOVERY_ON + 1)
@@ -32,9 +39,12 @@ FAILURE = re.compile(
     r"rebuild deferred|policy change failed|Surface Cache init failed|shutdown failed", re.I)
 
 
-def checked_snapshots(path: Path, resources: list[dict] | None = None):
+def checked_snapshots(path: Path, resources: list[dict] | None = None, *,
+                      sc_reopens: dict[int, list[int]] | None = None):
     """Replay the engine's ledger independently of the aggregate counters."""
     live, retiring, seen = {}, {}, set()
+    sc_backings, sc_slots, sc_uses = set(), {}, {}
+    sc_created = Counter()
     retired_ticket = 0
     with path.open(encoding="utf-8") as source:
         for line, text in enumerate(source, 1):
@@ -54,15 +64,37 @@ def checked_snapshots(path: Path, resources: list[dict] | None = None):
                 identity = (owner, row["bytes"], row["generation"], row["rhi_backing"])
                 # ResourceLedgerEventKind: CreateSucceeded, LastUseSubmit, LogicalRelease, RetireCompleted.
                 if kind == 0 and key not in seen and ticket == 0:
+                    if owner == "sc":
+                        backing = row["rhi_backing"]
+                        if (row["bytes"] != SC_BYTES // 6 or not 0 < backing < (1 << 64) - 1 or
+                                backing in sc_backings):
+                            raise ValueError(f"{where}: invalid or overlapping SC atlas backing")
+                        sc_backings.add(backing)
+                        sc_created[row["generation"]] += 1
+                        if sc_created[row["generation"]] > 6:
+                            raise ValueError(f"{where}: reused SC generation")
                     seen.add(key)
                     live[key] = (identity, 0)
                 elif kind in (3, 4) and key in live and live[key][0] == identity and ticket >= live[key][1]:
                     if kind == 3:
+                        if owner == "sc":
+                            if key in sc_uses or ticket <= live[key][1] or row["slot"] >= 3:
+                                raise ValueError(f"{where}: duplicate or invalid SC last-use submission")
+                            sc_slots[key] = row["slot"]
+                            sc_uses[key] = (row["frame"], ticket, row["slot"])
                         live[key] = (identity, ticket)
                     else:
+                        # A never-submitted generation may be released at ticket zero.
+                        # The release frame itself need not be the last-use frame.
+                        if owner == "sc":
+                            slot = sc_slots.pop(key, None)
+                            if ticket != live[key][1] or (ticket and row["slot"] != slot):
+                                raise ValueError(f"{where}: SC release does not match last-use ticket and slot")
                         del live[key]
                         retiring[key] = (identity, ticket)
                 elif kind == 5 and key in retiring and retiring[key][0] == identity and ticket >= retiring[key][1]:
+                    if owner == "sc":
+                        sc_backings.remove(row["rhi_backing"])
                     del retiring[key]
                     retired_ticket = max(retired_ticket, ticket)
                 else:
@@ -75,6 +107,30 @@ def checked_snapshots(path: Path, resources: list[dict] | None = None):
             native._check_counts(row, ("completed_ticket",), where)
             if retired_ticket > row["completed_ticket"]:
                 raise ValueError(f"{where}: resources retired ahead of the completion timeline")
+            if event == "submitted":
+                # SurfaceCacheOptionalAtlases retains the whole generation with each
+                # submit. This proves lifetime, not that every atlas was sampled.
+                active = {key: identity[2] for key, (identity, _) in live.items() if identity[0] == "sc"}
+                if sc_uses.keys() != active.keys():
+                    raise ValueError(f"{where}: SC last-use records do not cover the live handles")
+                if active:
+                    generation = next(iter(active.values()))
+                    slots = {slot for _, _, slot in sc_uses.values()}
+                    if (len(active) != 6 or len(set(active.values())) != 1 or len(slots) != 1 or
+                            any((f, t) != (row["frame"], ticket) for f, t, _ in sc_uses.values())):
+                        raise ValueError(f"{where}: SC last-use records do not match the submitted generation")
+                sc_uses.clear()
+                if active and sc_reopens is not None:
+                    # Require a full older generation whose last-use has not yet
+                    # completed. A pending frame alone might have used no SC at all.
+                    pending = Counter((identity[2], last) for identity, last in retiring.values()
+                                      if identity[0] == "sc" and row["completed_ticket"] < last < ticket)
+                    previous = sorted(last for (gen, last), n in pending.items()
+                                      if n == 6 and gen != generation)
+                    if previous:
+                        sc_reopens[ticket] = previous
+            elif sc_uses:
+                raise ValueError(f"{where}: SC last-use records without a submission")
             for owner in native.OWNERS:
                 stats = row.get(owner)
                 if not isinstance(stats, dict):
@@ -87,8 +143,10 @@ def checked_snapshots(path: Path, resources: list[dict] | None = None):
                 if stats["create_failures"] or stats["peak_in_flight_bytes"] < stats["live_bytes"] + stats["retiring_bytes"]:
                     raise ValueError(f"{where}: {owner} allocation failure or inconsistent peak")
             yield row
-    if live or retiring:
-        raise ValueError("live or retiring resources left after shutdown")
+    if live or retiring or sc_uses:
+        raise ValueError("live or retiring resources or unpaired submissions left after shutdown")
+    if any(n != 6 for n in sc_created.values()):
+        raise ValueError("incomplete SC atlas generation")
 
 
 def check_policy(row: dict, backend: str, sc: bool, nanite: bool, step: int | None = None,
@@ -110,8 +168,41 @@ def check_policy(row: dict, backend: str, sc: bool, nanite: bool, step: int | No
         raise ValueError("unexpected page workload in empty-pool run")
 
 
+def cycle_case(step: int | None) -> str:
+    return "A" if step == 4 else ROLLBACK.get(step, "both")
+
+
+def rollback_summary(switches: list[dict]) -> dict:
+    """Count only the four adjacent, single-policy changes after restoration."""
+    counts = {case: 0 for case in ROLLBACK.values()}
+    for step, case in ROLLBACK.items():
+        for row in switches[step::STEPS]:
+            if (row["sc_requested"], row["nanite_requested"]) != native.CASES[case]:
+                raise ValueError(f"missing independent {case} rollback")
+            counts[case] += 1
+    return {"steps_per_cycle": STEPS, "requested": counts, "pool_generations": switches[-1]["pool_generation"]}
+
+
+def check_pool_events(resources: list[dict], cycles: int) -> None:
+    # Ledger transitions occur before the next frame is submitted. These empty
+    # pools have no last-use ticket. The policy change drains the previous frame
+    # before retirement. Switching only SC at step 11 must preserve the same pool.
+    actual = [(r["kind"], r["frame"], r["ticket"], r["generation"], r["bytes"])
+              for r in resources if r["owner"] == "nanite"]
+    expected = []
+    for cycle in range(cycles):
+        base = WARMUP + cycle * STEPS
+        for generation, (create, release) in enumerate(((4, 5), (10, 12)), 2 * cycle + 1):
+            expected.extend(((0, base + create, 0, generation, POOL_BYTES),
+                             (4, base + release, 0, generation, POOL_BYTES),
+                             (5, base + release, base + release, generation, POOL_BYTES)))
+    if actual != expected:
+        raise ValueError("unexpected Nanite pool creation, generation or retirement evidence")
+
+
 def read_stress_trace(path: Path, backend: str, cycles: int) -> dict:
-    rows = list(checked_snapshots(path))
+    resources, reopens = [], {}
+    rows = list(checked_snapshots(path, resources, sc_reopens=reopens))
     if not rows or rows[0]["event"] != "initialized" or rows[-1]["event"] != "drained":
         raise ValueError("missing initialization or final drain")
     submitted = completed = generation = 0
@@ -122,7 +213,7 @@ def read_stress_trace(path: Path, backend: str, cycles: int) -> dict:
     for index, row in enumerate(rows):
         event = row["event"]
         if event == "initialized":
-            if index or row["frame"]:
+            if index or row["frame"] or row.get("pool_generation") != 0:
                 raise ValueError("unexpected initialization")
             check_policy(row, backend, True, True)
         elif event == "submitted":
@@ -133,17 +224,19 @@ def read_stress_trace(path: Path, backend: str, cycles: int) -> dict:
             if (row["frame"] != submitted or row["cycle"] != cycle or row["step"] != (step or 0)
                     or cycle > cycles or (cycle and cycle != len(rounds) + 1)):
                 raise ValueError(f"missing or misordered cycle, step or frame at submission {submitted}")
-            check_policy(row, backend, step != 4, step != 4, step)
+            check_policy(row, backend, *native.CASES[cycle_case(step)], step)
             scale = row.get("render_scale")
             if (type(scale) not in (int, float) or
                     not math.isclose(scale, initial_scale * (0.75 if step == 6 else 1), rel_tol=1e-5)):
                 raise ValueError(f"unexpected render scale at submission {submitted}")
             if row["debug_view"] != (SC_INDIRECT if step in (0, 2) else 0):
                 raise ValueError(f"unexpected debug view at submission {submitted}")
-            if step == 4:
+            if step in (4, 10):
                 generation += 1
             if row["pool_generation"] != generation:
                 raise ValueError(f"unexpected pool generation at submission {submitted}")
+            if step in (4, 5, 10, 12) and row["completed_ticket"] != submitted - 1:
+                raise ValueError(f"Nanite switch before completion at submission {submitted}")
             if cycle:
                 samples.append(row)
         elif event == "completed":
@@ -154,7 +247,7 @@ def read_stress_trace(path: Path, backend: str, cycles: int) -> dict:
             cycle = len(rounds) + 1
             native._check_counts(row, ("cycle", "step"), "cycle drain")
             if (row["cycle"] != cycle or row["step"] != STEPS - 1 or len(samples) != STEPS or
-                    row["frame"] != submitted or completed != submitted):
+                    row["frame"] != submitted or completed != submitted or row.get("pool_generation") != generation):
                 raise ValueError(f"missing or incomplete cycle {cycle} drain")
             check_policy(row, backend, True, True)
             for owner in native.OWNERS:
@@ -165,17 +258,28 @@ def read_stress_trace(path: Path, backend: str, cycles: int) -> dict:
                 "drained": {owner: row[owner] for owner in native.OWNERS},
                 "observed_max": {owner: {field: max(s[owner][field] for s in samples)
                                          for field in native.COUNTERS} for owner in native.OWNERS},
-                "switches_with_pending_work": [s["step"] for s in samples[:8]
-                                               if s["ticket"] - 1 > s["completed_ticket"]],
+                "switches_with_pending_work": [s["step"] for s in samples
+                                               if (s["step"] < 8 or s["step"] in ROLLBACK)
+                                               and s["ticket"] - 1 > s["completed_ticket"]],
             })
             samples = []
-        elif index != len(rows) - 1 or any(row[o][k] for o in native.OWNERS for k in native.COUNTERS[:4]):
+        elif (index != len(rows) - 1 or row["frame"] != submitted or
+              any(row[o][k] for o in native.OWNERS for k in native.COUNTERS[:4])):
             raise ValueError("unexpected final drain or residual resources")
         if row["ticket"] != submitted or row["completed_ticket"] != completed:
             raise ValueError(f"inconsistent submission or completion ticket at {event}")
-    if len(rounds) != cycles or completed != submitted or submitted != WARMUP + cycles * STEPS:
+    if not 1 <= cycles <= 20 or len(rounds) != cycles or completed != submitted or submitted != WARMUP + cycles * STEPS:
         raise ValueError("incomplete stress sequence")
+    check_pool_events(resources, cycles)
+    switches = [r for r in rows if r["event"] == "submitted" and r["cycle"]]
+    witnesses = [dict(cycle=r["cycle"], step=r["step"], ticket=r["ticket"], completed=r["completed_ticket"],
+                      retiring_last_use=reopens[r["ticket"]]) for r in switches if r["ticket"] in reopens]
+    if backend == "vulkan" and cycles == 20 and not witnesses:
+        raise ValueError("insufficient SC in-flight reopen coverage: 0/20 cycles")
+    overlap = dict(status="fallback" if backend == "metal" else "observed" if witnesses else "insufficient",
+                   cycles_observed=len({w["cycle"] for w in witnesses}), witnesses=witnesses)
     return {"cycles": rounds, "last_ticket": submitted, "completed_ticket": completed,
+            "sc_overlap": overlap, "rollback": rollback_summary(switches),
             "sc_fallback": backend == "metal", "page_payload_readback": "unmeasured"}
 
 
@@ -322,8 +426,12 @@ def settings_for(args: argparse.Namespace, name: str, folder: Path) -> dict:
                         SPONZA_CAPTURE_FRAME=str(args.frames - int(args.backend == "vulkan")))
     elif args.indirect_recovery:
         settings["PRIMAL_P1_INDIRECT_RECOVERY"] = "1"
+        if getattr(args, "indirect_readback", False):
+            p1_sc_readback.configure(settings, folder, RECOVERY_WARMUP, RECOVERY_ON, RECOVERY_GENERATIONS)
     else:
         settings["PRIMAL_P1_CYCLES"] = str(args.cycles)
+        if getattr(args, "switch_timestamps", False):
+            settings.update(PRIMAL_P1_SWITCH_TIMESTAMPS="1", PRIMAL_VK_BOUNCE_TIMESTAMPS="1")
     return settings
 
 
@@ -372,6 +480,12 @@ def collect(args: argparse.Namespace, name: str, sample: str) -> dict:
                             "submitted_frame": args.frames, "format": "P6 RGB8"}
         elif args.indirect_recovery:
             run.update(read_recovery_trace(trace))
+            if getattr(args, "indirect_readback", False):
+                receipt = folder / "indirect-roi.json"
+                evidence = p1_sc_readback.check(folder, run["generations"])
+                native.write_json(receipt, evidence)
+                run["indirect_payload_readback"] = {"scope": evidence["scope"], "receipt": str(receipt),
+                                                    "sha256": native.digest(receipt)}
         else:
             run.update(read_stress_trace(trace, args.backend, args.cycles))
         if run["sc_fallback"]:
@@ -427,9 +541,17 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--images", action="store_true", help="Read back each policy after 120 warmup frames")
     mode.add_argument("--indirect-recovery", action="store_true",
                       help="Vulkan V5, reopen SC indirect lighting twice after 120 warmup frames")
+    mode.add_argument("--indirect-readback", action="store_true",
+                      help="Run the Vulkan indirect recovery profile with bounded SC atlas readback")
     parser.add_argument("--image-repeats", type=int, metavar="N",
                         help="Run N independent A processes with --images (default 1), then one per candidate")
+    parser.add_argument("--switch-timestamps", action="store_true",
+                        help="Vulkan only: audit GPU timestamps throughout all 20 functional switch cycles")
     args = parser.parse_args(argv)
+    if args.switch_timestamps and (args.backend != "vulkan" or args.cycles != 20 or args.images or
+                                   args.indirect_recovery or args.indirect_readback):
+        parser.error("--switch-timestamps requires Vulkan and the 20-cycle switch script")
+    args.indirect_recovery = args.indirect_recovery or args.indirect_readback
     if args.indirect_recovery and args.backend != "vulkan":
         parser.error("--indirect-recovery needs Vulkan on-demand atlases, Metal retains legacy atlases")
     if args.image_repeats is not None and (not args.images or args.image_repeats < 1):
@@ -440,13 +562,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--cycles must be 1–20 and --timeout must be positive")
     if args.indirect_recovery:
         args.frames, warmup, scope = RECOVERY_FRAMES, RECOVERY_WARMUP, "native_sponza_indirect_recovery"
-        rerun = ["--indirect-recovery"]
+        rerun = ["--indirect-readback" if args.indirect_readback else "--indirect-recovery"]
+        if args.indirect_readback:
+            scope = "native_sponza_indirect_recovery_roi"
     elif args.images:
         args.frames, warmup, scope = IMAGE_WARMUP + 1, IMAGE_WARMUP, "native_sponza_rgb8"
         rerun = ["--images", "--image-repeats", str(args.image_repeats)]
     else:
         args.frames, warmup, scope = WARMUP + STEPS * args.cycles, WARMUP, "native_sponza_switch_stress"
         rerun = ["--cycles", str(args.cycles)]
+        if args.switch_timestamps:
+            rerun.append("--switch-timestamps")
     for key in ("out", "binary", "asset_dir", "shader_root"):
         setattr(args, key, getattr(args, key).resolve())
     if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):

@@ -1,0 +1,139 @@
+"""Fault injection for the desktop evidence join. Fixtures never stand in for a native run."""
+from contextlib import redirect_stderr
+import gzip
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from Tools.RenderBaseline import check_p1_pc as pc
+from Tools.RenderBaseline import test_check_page_draw as pages, test_p1_stress as stress, test_render_baseline as baseline
+
+
+class PCProof(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.sha = baseline.TestP1CiMatrixAndAggregate.SHA
+
+    def put(self, name, payload):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def gaps(self, **paths):
+        result = pc.Audit(self.put("manifest.json", paths), self.sha).run()
+        self.assertIs(result["p1_signed_off"], False)
+        return result["gaps"]
+
+    def test_missing_and_ambiguous_sources(self):
+        groups = {g["where"] for g in self.gaps()}
+        for key in ("ci", "recovery", "static", "moving", "sun", "recreate-both", "win-scene/d3d12",
+                    "metal-images", "vulkan-page", "vulkan-cycles", "win-player/vulkan"):
+            self.assertIn(key, groups)
+        with self.assertRaises(ValueError):
+            pc.Audit(self.root / "manifest.json", self.sha[:12])
+        (self.root / "manifest.json").write_text('{"ci":"a","ci":"b"}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            pc.Audit(self.root / "manifest.json", self.sha)
+
+    def test_cli_fails_closed_and_never_replaces_receipt(self):
+        out = self.root / "audit.json"
+        args = ["--manifest", str(self.put("manifest.json", {})), "--sha", self.sha, "--out", str(out)]
+        self.assertEqual(pc.main(args), 1)
+        before = out.read_bytes()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            pc.main(args)
+        self.assertEqual(before, out.read_bytes())
+
+    def test_page_provenance_and_raw_replay_are_independent(self):
+        path = self.root / "page-draw.log"
+        path.write_text(pages.fixture("metal").replace("adapter=GPU", "adapter=Apple M4 Pro")
+                        .replace("visible=0", "visible=392"), encoding="utf-8")
+        page = dict(sha="a" * 40, backend="metal", adapter=pc.MAC, worktree_dirty=True,
+                    status="observed", binary_sha256="1" * 64, log_sha256=pc.native.digest(path), exit_code=0)
+
+        def issues():
+            self.put("report.json", page)
+            return [g["reason"] for g in self.gaps(**{"metal-page": "."}) if g["where"] == "metal-page"]
+
+        errors = issues()
+        self.assertIn("SHA mismatch", errors)
+        self.assertTrue(any("dirty" in s for s in errors))
+        self.assertTrue(any("ValueError" in s for s in errors))
+        page.update(sha=self.sha, worktree_dirty=False, adapter="WARP")
+        self.assertIn("page adapter", issues()[0])
+        path.write_bytes(b"stale")
+        self.assertIn("SHA-256 mismatch", issues()[0])
+
+    def test_image_replay_rejects_stale_readback_and_ledger(self):
+        trace, frame = self.root / "p1.jsonl", self.root / "frame.ppm"
+        rows = stress.trace("metal", 0, "A")
+        stress.write_trace(trace, rows)
+        frame.write_bytes(b"P6\n1280 720\n255\n" + bytes(1280 * 720 * 3))
+        run = {"image": dict(sha256=pc.native.digest(frame), path=str(frame), extent="1280x720", submitted_frame=121)}
+        marker = "saved " + str(frame)
+        with self.assertRaisesRegex(ValueError, "confirmation"):
+            pc.image(self.root, "metal", "A", run, "saved elsewhere")
+        frame.write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            pc.image(self.root, "metal", "A", run, marker)
+        stress.write_trace(trace, rows[:-1])
+        with self.assertRaises(ValueError) as exc:
+            pc.image(self.root, "metal", "A", run, marker)
+        self.assertNotIn("SHA-256", str(exc.exception))
+
+    def test_vulkan_cannot_inherit_metal_fallback(self):
+        audit = pc.Audit(self.put("manifest.json", {}), self.sha)
+        run = dict(case="both", returncode=0, status="fallback_observed",
+                   environment=dict(PRIMAL_P1_SC="1", PRIMAL_P1_NANITE="1"))
+        self.put("both/run.json", run)
+        with self.assertRaisesRegex(ValueError, "unexpected fallback"):
+            audit.replay_runs({"runs": {"both": run}}, self.root, "vulkan", "cycles", "vulkan-cycles", {}, False)
+
+    def test_corrupted_or_escaping_archived_payload_is_rejected(self):
+        name = "linear/frame-1/test.raw"
+        self.put("linear/frame-1/capture.json", {})
+        row = dict(path=name, bytes=4, sha256="a" * 64, object="objects/" + "a" * 64 + ".gz")
+        (self.root / "objects").mkdir()
+        (self.root / row["object"]).write_bytes(gzip.compress(b"fake"))
+        for path, message in ((name, "SHA-256"), ("linear/frame-1/../../escape.raw", "invalid raw")):
+            self.put("raw-manifest.json", dict(verified=True, files=[dict(row, path=path)]))
+            with self.assertRaisesRegex(ValueError, message), pc.captures(self.root, "linear"):
+                self.fail("accepted bad archived payload")
+        self.assertFalse((self.root / name).exists())
+
+    def test_dispatch_replays_original_receipts_and_detects_tamper(self):
+        # Exercise the repository's own P1 Windows and browser fault fixtures.
+        source = baseline.TestP1CiMatrixAndAggregate()
+        web = baseline.retarget_webgpu_receipt_as_p1(source._browser_source(), sha=self.sha, run_id="run-001")
+        rows = source._p1_software_receipts() + [source._windows(), web]
+        run = dict(event="workflow_dispatch", headSha=self.sha, headBranch=pc.BRANCH, conclusion="success", databaseId=1234)
+        self.put("run.json", run)
+        for r in rows:
+            r["identity"]["run_id"] = "1234"
+            self.put("receipts/" + r["job"] + ".json", r)
+        matrix = pc.expected_matrix.build_expected_matrix(sha=self.sha, baseline_phase="P1", run_id="1234")
+        self.put("expected-matrix.json", matrix)
+        report = pc.aggregate.aggregate_reports(matrix, rows)
+        self.put("aggregate-report.json", report)
+        self.assertFalse(report["p1_signed_off"])
+        self.assertFalse(any(g["where"] == "ci" for g in self.gaps(ci=".")))
+        self.put("run.json", dict(run, event="push"))
+        with self.assertRaisesRegex(ValueError, "manual CI"):
+            pc.manual(self.root, self.sha)
+        self.put("run.json", run)
+        rows[2]["probes"]["nanite_log"] = "Passed"
+        self.put("receipts/p1-windows-gpu.json", rows[2])
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            pc.manual(self.root, self.sha)
+        self.put("expected-matrix.json", dict(matrix, jobs=matrix["jobs"][:2]))
+        with self.assertRaisesRegex(ValueError, "matrix"):
+            pc.manual(self.root, self.sha)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -57,6 +57,31 @@ def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
+def d3d12_validation_complete(log: str) -> bool:
+    """Feature-level fallback may try several hardware levels before one succeeds."""
+    return ("[D3D12:init] stage 1.2 debug layer enabled" in log and "adapter=hw)" in log and
+            log.count("[P1InfoQueue]") == 1 and bool(re.search(
+                r"\[P1InfoQueue\] before_filters denied=0 discarded=0 stored=\d+\b", log)) and
+            not re.search(r"DXGI_ERROR_|ID3D12InfoQueue unavailable|severity=(?:CORRUPTION|ERROR)|"
+                          r"storage filter denied|message count limit dropped|adapter=WARP|"
+                          r"InfoQueue validation failed|hr=0x8[0-9a-f]{7}", log, re.I))
+
+
+def source_status() -> dict:
+    """Keep generated logs visible but reject untracked build inputs on persistent CI workers."""
+    status = git("status", "--porcelain", "--untracked-files=normal").splitlines()
+    sources = git("ls-files", "--others", "--exclude-standard", "--", "CMakeLists.txt",
+                  "Engine", "EngineDLL", "EngineTest", "PrimalPlayer", "Tools/RenderBaseline",
+                  "Testing/DynamicGI", "cmake", "scripts", ".github/workflows").splitlines()
+    suffixes = {".cpp", ".cc", ".c", ".cxx", ".h", ".hpp", ".inl", ".mm", ".m", ".cmake",
+                ".glsl", ".wgsl", ".hlsl", ".hlsli", ".metal", ".frag", ".vert", ".comp",
+                ".py", ".sh", ".ps1", ".yml", ".mjs"}
+    return dict(sha=git("rev-parse", "HEAD"), worktree_status=status, worktree_dirty=bool(status),
+                tracked_changes=git("diff", "--name-only", "HEAD").splitlines(),
+                untracked_sources=[s for s in sources if Path(s).suffix.lower() in suffixes or
+                                   Path(s).name == "CMakeLists.txt"])
+
+
 def shader_inputs(root: Path, backend: str) -> dict:
     # Inventory of available code, not proof of a particular pipeline binding.
     trees = ["Engine/Graphics/Vulkan/shaders"] if backend == "vulkan" else [

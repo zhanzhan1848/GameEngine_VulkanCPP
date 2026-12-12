@@ -1900,6 +1900,13 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
                 lines.append(f"71: [P1Nanite] lazy={lazy} empty_bytes={empty} step={step} generation={gen} "
                              f"page=1023 offset=268173312 bytes=192 source_digest=123 readback_digest={digest} "
                              f"upload={upload} draw={step + 1} visible={visible} albedo_equal={albedo} allocations={gen}")
+        for step, line in enumerate(lines[-5:]):
+            lines.append(line.replace("[P1Nanite]", "[P1NaniteSpan] pages=3 page_size=64")
+                         .replace("page=1023 offset=268173312", "page=4 offset=256")
+                         .replace(f"allocations={1 + (step == 4)}", f"allocations={6 if step == 4 else 3}"))
+        lines.append("71: [P1PageDetach] generation=2 upload=5 draw=6 release=6 completed=6 pool_bytes=512 "
+                     "retained_bytes=512 remaining=0 readback_digest=123 visible=392 albedo_equal=1")
+        lines.append("71: [P1PageDrain] variants=3 draws=15 live=0 retiring=0 detach_draws=1")
         lines.append("1/1 Test #71: TestVulkanNaniteSmoke ............   Passed    1.18 sec")
         return "\n".join(lines)
 
@@ -2099,11 +2106,13 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
         web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
         self.assertFalse(self._aggregate(win, web)["p1_overall_passed"])
 
-    def test_p1_windows_nanite_requires_both_complete_draw_and_readback_sequences(self):
+    def test_p1_windows_nanite_requires_all_complete_draw_and_readback_sequences(self):
         log = self._nanite_log()
         for change, replacement in (
             ("Passed", "Skipped"), ("validation layers enabled", "validation disabled"),
             ("NVIDIA GeForce GTX 1060 6GB", "llvmpipe"), ("392/4096", "3/4096"),
+            ("[P1NaniteSpan]", "[omitted]"), ("pages=3", "pages=1"), ("allocations=6", "allocations=5"),
+            ("draws=15", "draws=10"), ("live=0", "live=1"),
             ("[P1Nanite]", "[omitted]"), ("lazy=1", "lazy=0"), ("empty_bytes=0", "empty_bytes=1"),
             ("step=1", "step=0"), ("generation=2", "generation=1"), ("bytes=192", "bytes=0"),
             ("page=1023 offset=268173312", "page=1024 offset=268435456"),

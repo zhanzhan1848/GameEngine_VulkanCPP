@@ -15,30 +15,39 @@ from unittest.mock import patch
 from Tools.RenderBaseline import run_p1_stress as stress
 
 
-def trace(backend="vulkan", cycles=1, case="both", *, recovery=False):
+def trace(backend="vulkan", cycles=1, case="both", *, recovery=False, pending=True):
     """Generate host-shaped ledger transitions separately from the collector."""
     rows, handles = [], {"sc": [], "nanite": []}
-    serial = generation = completed = 0
+    serial = generation = sc_generation = completed = 0
+    retiring, last_use = [], {}
     frame = cycle = step = 0
     sc, nanite = stress.native.CASES[case]
     atlas = backend == "metal" or not sc
-    rounds = 153 if recovery else 8 + 10 * cycles if cycles else stress.IMAGE_WARMUP + 1
+    rounds = 153 if recovery else 8 + 16 * cycles if cycles else stress.IMAGE_WARMUP + 1
     dispatched = cold = 0
 
     def resize(owner, count, size):
-        nonlocal serial, generation
+        nonlocal serial, generation, sc_generation
         if len(handles[owner]) == count:
             return
+        event_frame = frame - int(recovery or owner == "nanite" and cycles and frame > 8)
         for identity in handles[owner]:
-            for kind in (4, 5):
-                rows.append(dict(identity, kind=kind, ticket=completed, frame=frame - int(recovery)))
+            last = last_use.get(identity["id"], 0)
+            rows.append(dict(identity, kind=4, ticket=last, frame=event_frame, slot=last % 3))
+            if last > completed:
+                retiring.append(identity)
+            else:
+                rows.append(dict(identity, kind=5, ticket=completed, frame=event_frame))
         handles[owner].clear()
         if owner == "nanite" and count:
             generation += 1
+        if owner == "sc" and count:
+            sc_generation += 1
         for _ in range(count):
             serial += 1
-            identity = dict(phase="P1", event="resource", owner=owner, id=serial, frame=frame - int(recovery), slot=0,
-                            rhi_backing=serial + 100, generation=cycle if recovery else serial, bytes=size, queue="graphics")
+            identity = dict(phase="P1", event="resource", owner=owner, id=serial, frame=event_frame, slot=0,
+                            rhi_backing=serial + 100, bytes=size, queue="graphics",
+                            generation=generation if owner == "nanite" else sc_generation)
             handles[owner].append(identity)
             rows.append(dict(identity, kind=0, ticket=0))
 
@@ -46,8 +55,10 @@ def trace(backend="vulkan", cycles=1, case="both", *, recovery=False):
         stats = {}
         for owner, objects in handles.items():
             size = sum(item["bytes"] for item in objects)
-            stats[owner] = dict(live_handles=len(objects), live_bytes=size, retiring_handles=0,
-                                retiring_bytes=0, peak_in_flight_bytes=268435456, create_failures=0)
+            old = [item for item in retiring if item["owner"] == owner]
+            held = sum(item["bytes"] for item in old)
+            stats[owner] = dict(live_handles=len(objects), live_bytes=size, retiring_handles=len(old),
+                                retiring_bytes=held, peak_in_flight_bytes=max(268435456, size + held), create_failures=0)
         low = not recovery and step == 6
         indirect = atlas if recovery else cycle and step in (0, 2)
         rows.append(dict(phase="P1", event=event, frame=frame, ticket=frame, completed_ticket=completed,
@@ -70,21 +81,30 @@ def trace(backend="vulkan", cycles=1, case="both", *, recovery=False):
                 cycle, step = 1 + (frame - 121) // 11, (frame - 121) % 11
                 atlas = step < 10
                 resize("sc", 6 if atlas else 0, 33554432)
-                for item in handles["sc"]:
-                    rows.append(dict(item, kind=3, ticket=frame, frame=frame))
                 if 2 <= step < 10:
                     dispatched += 1
                     cold += int(step == 2)
         elif cycles and frame > 8:
-            cycle, step = 1 + (frame - 9) // 10, (frame - 9) % 10
-            sc = nanite = step != 4
-            atlas = step != 6 and (backend == "metal" or step in (0, 2, 4))
+            cycle, step = 1 + (frame - 9) // 16, (frame - 9) % 16
+            sc, nanite = step not in (4, 11, 12), step not in (4, 10, 11)
+            atlas = step != 6 and (backend == "metal" or step in (0, 2, 4, 11, 12))
             resize("sc", 6 if atlas else 0, 33554432)
-            resize("nanite", 1 if step == 4 else 0, 268435456)
+            resize("nanite", 0 if nanite else 1, 268435456)
+        for item in handles["sc"]:
+            last_use[item["id"]] = frame
+            rows.append(dict(item, kind=3, ticket=frame, frame=frame, slot=frame % 3))
         snapshot("submitted")
-        completed = frame
+        # Allow the old generation to survive the next reopen. Other
+        # submissions can finish promptly, as on a lightly loaded adapter.
+        overlap = pending and backend == "vulkan" and cycle and not recovery
+        if overlap and step in (0, 1):
+            continue
+        completed = frame - int(bool(overlap and step == 2))
+        for item in retiring:
+            rows.append(dict(item, kind=5, ticket=completed, frame=frame))
+        retiring.clear()
         snapshot("completed")
-        if not recovery and cycle and step == 9:
+        if not recovery and cycle and step == 15:
             snapshot("cycle_drained")
     resize("sc", 0, 0)
     resize("nanite", 0, 0)
@@ -107,14 +127,88 @@ class TestP1Stress(unittest.TestCase):
             path = self.root / "stress.jsonl"
             write_trace(path, trace(backend, 20))
             result = stress.read_stress_trace(path, backend, 20)
-            self.assertEqual(result["last_ticket"], 208)
+            self.assertEqual(result["last_ticket"], 328)
+            self.assertEqual(result["rollback"], dict(steps_per_cycle=16, pool_generations=40,
+                                                       requested=dict(SC=20, A=20, Nanite=20, both=20)))
             self.assertEqual(result["sc_fallback"], backend == "metal")
             self.assertEqual(len(result["cycles"]), 20)
+            overlap = result["sc_overlap"]
+            self.assertEqual(overlap["status"], "fallback" if backend == "metal" else "observed")
+            self.assertEqual(overlap["cycles_observed"], 0 if backend == "metal" else 20)
             for i, cycle in enumerate(result["cycles"], 1):
-                self.assertEqual(cycle["completed_ticket"], 8 + i * 10)
-                self.assertEqual(cycle["pool_generation"], i)
+                self.assertEqual(cycle["completed_ticket"], 8 + i * 16)
+                self.assertEqual(cycle["pool_generation"], 2 * i)
                 self.assertEqual(cycle["drained"]["sc"]["live_handles"], count)
                 self.assertEqual(cycle["drained"]["nanite"]["live_handles"], 0)
+
+    def test_sc_requires_each_live_backing_once_per_submission(self):
+        for mutation in ("missing", "duplicate", "wrong_slot", "wrong_frame", "wrong_ticket", "old_id",
+                         "zero_backing", "reused_backing", "wrong_size", "late_release", "wrong_release_slot",
+                         "early_retire", "reused_generation", "orphan"):
+            rows = trace()
+            use = next(r for r in rows if r.get("kind") == 3 and r["frame"] == 11)
+            release = next(r for r in rows if r.get("kind") == 4)
+            if mutation == "missing":
+                rows.remove(use)
+            elif mutation == "duplicate":
+                rows.insert(rows.index(use), use.copy())
+            elif mutation == "wrong_slot":
+                use["slot"] = (use["slot"] + 1) % 3
+            elif mutation == "wrong_frame":
+                use["frame"] -= 1
+            elif mutation == "wrong_ticket":
+                use["ticket"] -= 1
+            elif mutation == "old_id":
+                use.update(id=release["id"], generation=release["generation"], rhi_backing=release["rhi_backing"])
+            elif mutation in ("zero_backing", "reused_backing", "wrong_size"):
+                for r in rows:
+                    if r.get("id") == use["id"]:
+                        if mutation == "wrong_size":
+                            r["bytes"] -= 1
+                        else:
+                            r["rhi_backing"] = release["rhi_backing"] if mutation == "reused_backing" else 0
+            elif mutation == "late_release":
+                release["ticket"] += 1
+            elif mutation == "wrong_release_slot":
+                release["slot"] = (release["slot"] + 1) % 3
+            elif mutation == "early_retire":
+                next(r for r in rows if r.get("kind") == 5)["ticket"] = release["ticket"] - 1
+            elif mutation == "reused_generation":
+                for r in rows:
+                    if r.get("owner") == "sc" and r["generation"] == 2:
+                        r["generation"] = 1
+            else:
+                rows.insert(rows.index(use) + 1, dict(rows[0], event="completed"))
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self.parse(rows)
+
+    def test_unused_generation_and_metal_release_frame(self):
+        rows = trace("metal")
+        first = rows[:6]
+        unused = [dict(r, id=r["id"]+100, rhi_backing=r["rhi_backing"]+100, generation=999) for r in first]
+        for row in rows:
+            if row.get("kind") == 4 and row["owner"] == "sc":
+                row["frame"] = row["ticket"] - 1
+        rows[0:0] = [dict(r, kind=k) for k in (0, 4, 5) for r in unused]
+        path = self.root / "metal.jsonl"
+        write_trace(path, rows)
+        self.assertTrue(stress.read_stress_trace(path, "metal", 1)["sc_fallback"])
+
+    def test_only_measured_reopens_count(self):
+        path = self.root / "stress.jsonl"
+        fast = trace(cycles=20, pending=False)
+        write_trace(path, fast)
+        with self.assertRaisesRegex(ValueError, "insufficient SC in-flight"):
+            stress.read_stress_trace(path, "vulkan", 20)
+        # One overlapping round among otherwise prompt completions suffices.
+        first = trace(cycles=20)
+        def end(rows):
+            return next(i+1 for i, r in enumerate(rows) if r["event"] == "cycle_drained")
+        write_trace(path, first[:end(first)] + fast[end(fast):])
+        overlap = stress.read_stress_trace(path, "vulkan", 20)["sc_overlap"]
+        self.assertEqual(overlap["cycles_observed"], 1)
+        self.assertEqual(overlap["witnesses"],
+                         [dict(cycle=1, step=2, ticket=11, completed=8, retiring_last_use=[9])])
 
     def test_rejects_bad_schedules_resource_events_or_completion(self):
         for event, selector, change in (
@@ -128,6 +222,15 @@ class TestP1Stress(unittest.TestCase):
             ("submitted", {"frame": 17}, {"ticket": 18}),
             ("submitted", {"frame": 18}, {"sc_effective": False}),
             ("submitted", {"frame": 18}, {"page_draws": 1}),
+            ("submitted", {"step": 10}, {"nanite_requested": True}),
+            ("submitted", {"step": 10}, {"nanite_effective": True}),
+            ("submitted", {"step": 10}, {"pool_generation": 1}),
+            ("submitted", {"step": 11}, {"pool_generation": 3}),
+            ("submitted", {"step": 11}, {"sc_requested": True}),
+            ("submitted", {"step": 12}, {"sc_effective": True}),
+            ("submitted", {"step": 13}, {"nanite_effective": False}),
+            ("submitted", {"step": 14}, {"debug_view": 21}),
+            ("submitted", {"step": 15}, {"render_scale": 0.75}),
             ("submitted", {"frame": 9}, {"sc": {}}),
             ("submitted", {"frame": 9}, {"phase": "P0"}),
             ("resource", {"kind": 0}, {"kind": 1}),
@@ -136,8 +239,10 @@ class TestP1Stress(unittest.TestCase):
             ("resource", {"kind": 0}, {"queue": "copy"}),
             ("completed", {"frame": 18}, {"completed_ticket": 17}),
             ("cycle_drained", {}, {"completed_ticket": 17}),
+            ("cycle_drained", {}, {"pool_generation": 1}),
             ("cycle_drained", {}, {"event": "drain_failed"}),
             ("drained", {}, {"event": "shutdown_failed"}),
+            ("drained", {}, {"frame": 18}),
         ):
             rows = trace()
             next(r for r in rows if r["event"] == event and selector.items() <= r.items()).update(change)
@@ -146,6 +251,24 @@ class TestP1Stress(unittest.TestCase):
         for event in ("initialized", "submitted", "resource", "completed", "cycle_drained", "drained"):
             with self.subTest(missing=event), self.assertRaises(ValueError):
                 self.parse([r for r in trace() if r["event"] != event])
+
+    def test_legacy_ten_steps_and_forged_pool_generations_are_rejected(self):
+        rows = [r for r in trace() if r["frame"] <= 18 and
+                not (r.get("owner") == "nanite" and r["generation"] == 2)]
+        rows.extend(dict(rows[-1], event=event) for event in ("cycle_drained", "drained"))
+        with self.assertRaises(ValueError):
+            self.parse(rows)
+        for field, value in (("generation", 1), ("frame", 19)):
+            rows = trace()
+            for row in rows:
+                if row.get("owner") == "nanite" and row["generation"] == 2:
+                    row[field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "Nanite pool"):
+                self.parse(rows)
+        rows = trace()
+        next(r for r in rows if r.get("owner") == "nanite" and r["kind"] == 5 and r["generation"] == 2)["ticket"] = 19
+        with self.assertRaisesRegex(ValueError, "Nanite pool"):
+            self.parse(rows)
 
     def test_recovery_rejects_missing_dispatches_or_stale_history(self):
         path = self.root / "recovery.jsonl"
@@ -254,7 +377,7 @@ class TestP1Stress(unittest.TestCase):
             return real_digest(path)
 
         def fake_host(command, *, env, cwd, stdout, stderr, timeout):
-            self.assertEqual(env["SPONZA_MAX_FRAMES"], "153" if recovery else "121" if images else "18")
+            self.assertEqual(env["SPONZA_MAX_FRAMES"], "153" if recovery else "121" if images else "24")
             self.assertNotIn("PRIMAL_P1_PAGE_DRAW", env)
             self.assertEqual(env.get("PRIMAL_P1_INDIRECT_RECOVERY"), "1" if recovery else None)
             trace_file = Path(env["PRIMAL_P1_TRACE"])

@@ -33,36 +33,19 @@ LOG = f"""[VulkanDevice] Picked physical device: {ADAPTER}
 """
 
 
-def sample_trace(pending=True):
-    """Delay completion of submissions 9 and 11 until their successor was submitted."""
-    output, retire = [], []
-    for row in trace():
-        frame = row["frame"]
+def sample_trace(pending=True, cycles=1):
+    """Add VMA observations to the shared submission and retirement timeline."""
+    rows = trace(cycles=cycles, pending=pending)
+    for row in rows:
         if row["event"] == "resource":
             if row["kind"] == 0:
                 row.update(vma_block_id=row["id"], vma_block_bytes=row["bytes"], vma_offset=0,
                            vma_allocation_bytes=row["bytes"], vma_dedicated=1)
-                if pending and frame in (9, 11):
-                    output.append(row)
-                    row = dict(row, kind=3, ticket=frame)
-            elif pending and row["kind"] == 5 and frame in (10, 12):
-                retire.append(row)
-                continue
         else:
             row.update(vma_total_block_bytes=4096 * win.MIB, vma_total_allocation_bytes=3584 * win.MIB,
                        vma_total_unused_bytes=512 * win.MIB,
                        driver_heaps=[dict(index=0, usage_bytes=4096 * win.MIB, budget_bytes=5600 * win.MIB)])
-            if pending and row["event"] == "completed" and frame in (9, 11):
-                continue
-            if pending and row["event"] == "submitted" and frame in (10, 12):
-                row["completed_ticket"] -= 1
-                row["sc"].update(retiring_handles=6, retiring_bytes=win.stress.SC_BYTES,
-                                 peak_in_flight_bytes=win.stress.SC_BYTES)
-                output.extend([row, *retire])
-                retire = []
-                continue
-        output.append(row)
-    return output
+    return rows
 
 
 class WindowsSponzaTest(unittest.TestCase):
@@ -97,8 +80,25 @@ class WindowsSponzaTest(unittest.TestCase):
         self.assertEqual(self.inspect(sample_trace())["vma"]["confirmed_in_flight_switches"], 2)
         with self.assertRaisesRegex(ValueError, "pending fence"):
             self.inspect(sample_trace(False))
-        with self.assertRaisesRegex(ValueError, "pending fence"):
+        with self.assertRaisesRegex(ValueError, "SC last-use"):
             self.inspect([r for r in sample_trace() if r.get("kind") != 3])
+
+    def test_independent_rollbacks_preserve_forty_in_flight_observations(self):
+        self.assertEqual(win.STRESS_FRAMES, 328)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "p1.jsonl"
+            rows = sample_trace(cycles=20)
+            write_trace(path, rows)
+            result = win.inspect_trace(path, "both", 0, cycles=20)
+            self.assertEqual(result["vma"]["confirmed_in_flight_switches"], 40)
+            self.assertEqual(result["vma"]["creates"]["nanite"], 40)
+            self.assertEqual(result["rollback"]["requested"], dict(SC=20, A=20, Nanite=20, both=20))
+            with self.assertRaisesRegex(ValueError, "both policies"):
+                win.inspect_trace(path, "A", 0, cycles=20)
+            next(r for r in rows if r["event"] == "submitted" and r["frame"] == 325)["sc_requested"] = True
+            write_trace(path, rows)
+            with self.assertRaisesRegex(ValueError, "sc_requested"):
+                win.inspect_trace(path, "both", 0, cycles=20)
 
     def test_allocator_totals_and_heap_budget(self):
         for key, bad in (("driver_heaps", None), ("vma_total_block_bytes", 1), ("vma_total_unused_bytes", None),
@@ -120,7 +120,8 @@ class WindowsSponzaTest(unittest.TestCase):
     def test_d3d12_requires_one_validated_hardware_host(self):
         log = LOG.replace("[VulkanDevice] Picked physical device:", "[Part30.4] D3D12 device:").replace(
             "[VulkanDevice] Initialized with validation layers enabled.",
-            "[D3D12:init] stage 1.2 debug layer enabled\n[D3D12:init] stage 3.1 D3D12CreateDevice (FL=0xc000, adapter=hw)")
+            "[D3D12:init] stage 1.2 debug layer enabled\n[D3D12:init] stage 3.1 D3D12CreateDevice (FL=0xc000, adapter=hw)\n"
+            "[P1InfoQueue] before_filters denied=0 discarded=0 stored=8")
         log = "\n".join(line for line in log.splitlines() if "[VK-MEMBUDGET]" not in line)
         settings = dict(SETTINGS, RHI_TEST_PLATFORM="d3d12")
         result, heap = win.scene(log, settings, ADAPTER)

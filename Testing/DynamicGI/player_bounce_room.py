@@ -61,16 +61,21 @@ def make_materials(directory):
 
 
 def prepare(exporter, directory, door_script=None):
+    boxes = [b for b in BOXES if b[0]!='door']
+    export_box_worlds(exporter, directory, boxes, CAMERAS, SOURCE, door_script)
+    save(directory/'reference.json',reference(boxes,96,True))
+
+
+def export_box_worlds(exporter, directory, boxes, cameras, source, door_script=None):
     project = directory/'input'
     materials = project/'Content/Materials'
     materials.mkdir(parents=True)
     (project/'Scenes').mkdir()
     make_materials(materials)
-    boxes = [b for b in BOXES if b[0]!='door']
     walls = [entity(name,transform(tuple((a+b)*.5 for a,b in zip(lo,hi)),tuple(b-a for a,b in zip(lo,hi))),
                     component('meshRenderer',BuiltinMesh=2, MaterialGuids=[guid(color)]))
              for name,lo,hi,color in boxes]
-    poses = CAMERAS.items()
+    poses = cameras.items()
     if door_script is not None:
         scripts = project/'Content/Scripts'
         scripts.mkdir()
@@ -82,8 +87,8 @@ def prepare(exporter, directory, door_script=None):
         walls.append(entity(name, transform(center, tuple(b-a for a,b in zip(lo,hi))),
                             component('meshRenderer', BuiltinMesh=2, MaterialGuids=[guid(color)]),
                             component('scriptLua', ScriptAssetGuid=guid('door.lua'), ScriptName='door.lua')))
-        poses = [('offscreen', CAMERAS['offscreen'])]
-    spot = entity('spot',transform(SOURCE),component('light',LightType=2,ColorR=1.,ColorG=1.,ColorB=1.,
+        poses = [('offscreen', cameras['offscreen'])]
+    spot = entity('spot',transform(source),component('light',LightType=2,ColorR=1.,ColorG=1.,ColorB=1.,
                   Intensity=FLUX,Range=0.,UmbraAngle=math.radians(20),PenumbraAngle=math.radians(30),
                   CastShadow=True,Photometric=True))
     scene_id = guid('scene')
@@ -111,7 +116,6 @@ def prepare(exporter, directory, door_script=None):
             if Path(script).is_absolute() or (scene.parent/script).read_text(encoding='utf-8') != door_script:
                 raise ValueError(f'Export failed to package the door script in {scene}')
     project.rename(directory/'disconnected-source')
-    save(directory/'reference.json',reference(boxes,96,True))
 
 
 def capture_environment(output, samples_per_receiver, receiver_spacing, frames, passes, rois):
@@ -222,7 +226,8 @@ if __name__ == '__main__':
     if args.p1_room_cycles and (not args.player or any(os.getenv(k) != "1" for k in
             ("PRIMAL_P1_PLAYER", "PRIMAL_P1_SC", "PRIMAL_P1_NANITE"))):
         parser.error("room stress requires Player tracking and both candidates")
-    cycle_frames = 8 + 10 * args.p1_room_cycles if args.p1_room_cycles else 0
+    # ResourceLifetimeCycle runs before the original 40-frame quality window.
+    cycle_frames = 8 + 16 * args.p1_room_cycles if args.p1_room_cycles else 0
     root = args.directory.resolve()
     if args.exporter:
         prepare(args.exporter.resolve(), root)

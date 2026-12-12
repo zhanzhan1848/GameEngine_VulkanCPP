@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Offline P1 desktop evidence cross-check. Never grants sign-off or changes gates.
+
+Manifest keys map to directories relative to the manifest or absolute paths:
+metal-images, vulkan-images, metal-cycles, vulkan-cycles, recovery, recreate-A,
+recreate-both, player-metal, player-vulkan, win-player (p1-source.json + vulkan/
+and d3d12/), win-scene (Vulkan root + d3d12/), static, moving, sun, optional
+repeat-<case>, metal-page, vulkan-page, d3d12-page and ci. Each page folder
+needs page-draw.log and report.json with backend, adapter, exit_code, log_sha256,
+sha, worktree_dirty and binary_sha256 captured at test time. CI needs run.json
+(gh run view --json event,headBranch,headSha,databaseId,conclusion), the P1
+expected-matrix.json, aggregate-report.json and original receipts under receipts/.
+Use trusted local captures. This checks consistency, not GitHub authenticity,
+binary provenance, linear/reference quality, Windows timing or release readiness.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import gzip
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from Testing.DynamicGI import verify_p1_timing as timing
+from Tools.RenderBaseline import (aggregate, check_p1_switch_time, check_page_draw, expected_matrix,
+                                  p1_receipt, p1_sc_readback, run_p1_native as native, run_p1_player as player,
+                                  run_p1_recreate as recreate, run_p1_stress as stress, run_p1_windows_sponza as win)
+from Tools.RenderBaseline.webgpu_receipt import load_p1_browser_json
+
+MAC = "Apple M4 Pro"
+BRANCH = "feat/render-resource-spatial"
+MODEL = "b0c1f2d5e583508aab922c6e4c2c38cf2a564f952709f45827ac10d4c4757390"
+SDF = "0f00339ae8fc472a0f5b003bc060ab1f7a1b64e2c7d5b5e3d6b93146214ec581"
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def load(path):
+    obj = load_p1_browser_json(path.read_text(encoding="utf-8"))
+    json.dumps(obj, allow_nan=False)
+    return obj
+
+
+def match(actual, expected, label):
+    require(json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True), label + " mismatch")
+
+
+def verify_file(path, sha):
+    require(native.digest(path) == sha, f"{path.name} SHA-256 mismatch")
+    return path
+
+
+@contextmanager
+def captures(root, prefix):
+    """Materialize only the archived raw files. Keep original log/PPM paths for observe()."""
+    manifest = root / "raw-manifest.json"
+    if not manifest.exists():
+        yield root
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        for file in (root / prefix).rglob("*.json"):
+            target = tmp / file.relative_to(root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(file, target)
+        if prefix == "both/roi":
+            shutil.copyfile(root / "both/p1.jsonl", tmp / "both/p1.jsonl")
+        for row in load(manifest)["files"]:
+            name, sha, size = row["path"], row["sha256"], row["bytes"]
+            require(re.fullmatch(prefix + r"/frame-\d+/[\w.-]+\.raw", name) and re.fullmatch("[a-f0-9]{64}", sha)
+                    and row["object"] == f"objects/{sha}.gz" and 0 < size <= 33554432, "invalid raw archive entry")
+            with gzip.open(root / row["object"]) as source, (tmp / name).open("xb") as out:
+                require(out.write(source.read(size + 1)) == size, "raw length mismatch")
+            verify_file(tmp / name, sha)
+
+        class Overlay:
+            def __truediv__(self, key):
+                return (tmp if key == prefix.split("/")[0] else root) / key
+        yield Overlay()
+
+
+def manual(root, sha):
+    run = load(root / "run.json")
+    require(run["event"] == "workflow_dispatch" and run["headBranch"] == BRANCH and run["headSha"] == sha
+            and run["conclusion"] == "success" and re.fullmatch("[1-9][0-9]*", str(run["databaseId"])), "manual CI identity")
+    matrix = load(root / "expected-matrix.json")
+    route = next((j["route_status"] for j in matrix["jobs"] if j["job"] == "p1-macos-gpu"), None)
+    require(route in ("routed", "skipped_no_runner", "skipped_busy", "inventory_unavailable"), "invalid macOS matrix")
+    match(matrix, expected_matrix.build_expected_matrix(sha=sha, baseline_phase="P1", run_id=str(run["databaseId"]),
+                                                        macos_route_status=route), "full P1 hardware matrix")
+    receipts = [load(p) for p in sorted((root / "receipts").rglob("*.json"))]
+    match(sorted(r["job"] for r in receipts), sorted(j["job"] for j in matrix["jobs"] if j["routed"]), "CI jobs")
+    replay = aggregate.aggregate_reports(matrix, receipts)
+    require(replay["p1_hardware_smoke_passed"] and not replay["p1_signed_off"], "incomplete P1 hardware smoke")
+    match(load(root / "aggregate-report.json"), replay, "manual aggregate replay")
+    raw = next(r["probes"] for r in receipts if r["job"] == "p1-windows-gpu")
+    require(all(win.GPU.fullmatch(raw[api]["adapter"]) for api in ("vulkan", "d3d12")), "wrong CI adapter")
+    return dict(path=str(root), run_id=matrix["run_id"], aggregate_sha256=native.digest(root / "aggregate-report.json"))
+
+
+def image(folder, api, case, run, log):
+    trace = folder / "p1.jsonl"
+    result = native.read_trace(trace, case, 121)
+    for row in stress.checked_snapshots(trace):
+        require(row["event"] != "cycle_drained", "unexpected switch")
+        if row["event"] == "submitted":
+            stress.check_policy(row, api, *native.CASES[case])
+            require(row["cycle"] == row["debug_view"] == 0, "unexpected cycle or debug view")
+    extent = "1920x1080" if api == "vulkan" else "1280x720"
+    photo = run["image"]
+    marker = f"[DEBUG] Frame 120 captured to {photo['path']} ({extent})" if api == "vulkan" else "saved " + photo["path"]
+    require(marker in log and photo["submitted_frame"] == 121 and photo["extent"] == extent, "missing frame confirmation")
+    return result, stress.read_ppm(verify_file(folder / "frame.ppm", photo["sha256"]), extent)
+
+
+def player_job(root, api, label, case, suite, entry, run, windows):
+    folder, inputs = root / label, root / "inputs"
+    data = load(verify_file(folder / "result.json", run["result_sha256"]))
+    require(not run["unmet"] and (run["suite"], run["entry"]) == (suite, entry), "incomplete Player job")
+    if suite == "lights":
+        paths = {f"{p}-{e}": (folder / "lights" / p / ("render" if e == "internal" else "external"), e)
+                 for p in ("mixed", "empty") for e in player.ENTRIES}
+        for key in ("mixed", "empty"):
+            verify_file(folder / "lights" / (key + ".primalrun"), data[key]["package_sha256"])
+            require(data[key]["compared_entries"] == 2 and data[key]["frames"] == [2, 6], "incomplete light comparison")
+    elif suite == "room":
+        paths = {pose: (inputs / (pose + "-" + label), entry) for pose in player.POSES}
+        witness = load(inputs / (label + "-measurements.json"))
+        match(witness["reference"], load(inputs / "reference.json"), "room reference")
+        match(witness["measured"], data, "room measurements")
+        require(set(data) == set(player.POSES), "missing room pose")
+    else:
+        paths = {"door": (inputs / "door" / label, entry)}
+        witness = load(inputs / "door" / label / "door-response.json")
+        match(witness["transitions"], data, "door measurements")
+        require(set(data) == {"close", "reopen"} and [r["frame"] for r in witness["frames"]] == list(range(1, 116))
+                and all(witness["checks"][k] is True for k in ("open_before_close", "direct_zero_every_frame",
+                        "close_settled_within_32", "reopen_settled_within_32")), "incomplete door quality gate")
+    require(set(run["players"]) == set(paths), "Player routes")
+    for key, (path, route) in paths.items():
+        path = path / "player.log"
+        result = player.audit_player_log(path, api, case, route, suite, 20 if case == "both" and suite == "room" else 0)
+        if api == "d3d12":
+            log = path.read_text(encoding="utf-8", errors="replace")
+            require("adapter=hw)" in log and "adapter=WARP" not in log and "debug layer enabled" in log,
+                    "Player hardware or debug layer unavailable")
+        if api == "vulkan":
+            devices = re.findall(r"Picked physical device: ([^\r\n]+)", path.read_text(encoding="utf-8", errors="replace"))
+            require(devices and all(win.GPU.fullmatch(d) if windows else d == MAC for d in devices), "Player adapter")
+        require(not result["unmet"] and result["sc_fallback"] == (api == "metal" and native.CASES[case][0]),
+                f"Player fallback or failed ledger {key}: {result['unmet']}")
+        result["log"] = run["players"][key]["log"]  # Artifact relocation changes absolute paths.
+        match(run["players"][key], result, f"Player {key}")
+
+
+class Audit:
+    def __init__(self, manifest, sha):
+        require(re.fullmatch("[0-9a-f]{40}", sha), "expected a complete lowercase Git SHA")
+        self.sha, self.base, self.paths = sha, manifest.parent, load(manifest)
+        require(isinstance(self.paths, dict), "expected path mapping")
+        self.gaps, self.inputs, self.identities, self.series = [], {}, {}, {}
+
+    def gap(self, where, reason):
+        self.gaps.append(dict(where=where, reason=str(reason)))
+
+    @contextmanager
+    def checking(self, where):
+        try:
+            yield
+        except (KeyError, TypeError, OSError, ValueError, IndexError, AttributeError, EOFError, ArithmeticError) as exc:
+            self.gap(where, f"{type(exc).__name__}: {exc}")
+
+    def bind(self, key, value, where):
+        if self.identities.setdefault(key, value) != value:
+            self.gap(where, f"inconsistent {key}")
+
+    def group(self, key, api, role, sub=""):
+        require(self.paths.get(key), f"missing {key} evidence")
+        root = (self.base / self.paths[key] / sub).resolve()
+        where = f"{key}/{api}" if key.startswith("win-") else key
+        report = root / "report.json"
+        r = load(report)
+        self.inputs[where] = dict(path=str(root), report_sha256=native.digest(report), sha=r.get("sha"),
+                                  binary_sha256=r.get("binary_sha256"), status=r.get("status"))
+        if r.get("sha") != self.sha:
+            self.gap(where, "SHA mismatch")
+        clean = r.get("tracked_changes") == [] if role == "windows" else r.get("worktree_dirty") is False
+        if not clean or r.get("worktree_dirty", False) is not False:
+            self.gap(where, "dirty or missing clean-tree evidence")
+        if role not in ("timing", "page") and r.get("status") != ("fallback_observed" if api == "metal" else "observed"):
+            self.gap(where, f"collector status {r.get('status')}")
+        require(role in ("windows", "timing") or r["backend"] == api, "wrong backend")
+        require(re.fullmatch("[0-9a-f]{64}", r["binary_sha256"]), "invalid binary hash")
+        if role == "page":
+            log = verify_file(root / "page-draw.log", r["log_sha256"]).read_text(encoding="utf-8", errors="replace")
+            require(win.GPU.fullmatch(r["adapter"]) if api == "d3d12" else r["adapter"] == MAC, "page adapter")
+            require(r.get("status", "observed") == "observed", "collector rejected page draw")
+            if api == "vulkan":
+                error = p1_receipt._nanite_error(log, r)
+                require(not error and type(r["exit_code"]) is int and r["exit_code"] == 0, error or "failed page test")
+            else:
+                check_page_draw.verify(log, r["exit_code"], api, r["adapter"])
+            return
+        require(r["phase"] == "P1", "unexpected phase")
+        scopes = dict(images="native_sponza_rgb8", cycles="native_sponza_switch_stress",
+                      recovery="native_sponza_indirect_recovery_roi", recreate="drained_device_preserving_pipeline_recreation")
+        require(role not in scopes or r["scope"] == scopes[role], "unexpected scope")
+        if role not in ("windows", "player"):
+            match([r[k + "_sha256"] for k in ("model", "lights", "sdf")], [MODEL, win.SUN_SHA, SDF], "V5 inputs")
+            self.bind(api + " Sponza binary", r["binary_sha256"], where)
+        if role == "timing":
+            name = key.removeprefix("repeat-")
+            self.series[name] = timing.verify_series(root, self.sha, key) if name == key else timing.verify_series(root, self.sha, "sun", name)
+            return
+        shaders = load(verify_file(root / "shader-inputs.json", r["shader_inputs_sha256"]))
+        require(isinstance(shaders, dict) and shaders, "missing shader inventory")
+        if role == "windows":
+            require(r["scope"] == f"windows_{api}_sponza_owner_lifecycle" and r["sun_sha256"] == win.SUN_SHA and
+                    r["assets"]["EngineTest/assets/Sponza.model"] == MODEL and
+                    r["assets"]["EngineTest/assets/Sponza_global_sdf.v3.cache"] == SDF, "Windows scene inputs")
+            self.bind("Windows assets", r["assets"], where)
+            self.bind("Windows Sponza binary", r["binary_sha256"], where)
+        elif role == "player":
+            require(r["scope"] == "native_player_world_gi" and r["room_cycles"] == 20, "Player coverage")
+            self.bind("Player packages", r["packages"], where)
+            match(player.package_hashes(root / "inputs", player.SCRIPTS), r["packages"], "portable packages")
+            if sub:
+                self.bind("Windows Player binary", r["binary_sha256"], where)
+                self.bind("Windows EngineDLL", r["engine_libraries"]["EngineDLL.dll"], where)
+                source = load(root.parent / "p1-source.json")
+                require(source["sha"] == r["sha"] and source["ref"] == "refs/heads/" + BRANCH, "Windows source")
+                match(source["packages"], r["packages"], "Windows packages")
+        else:
+            self.bind(api + " Sponza shaders", r["shader_inputs_sha256"], where)
+        if role == "recreate":
+            verify_file(root / "render.log", r["log_sha256"])
+            require(r["case"] == key.split("-")[1] and r["returncode"] == 0, "wrong recreate case or failed process")
+            replay = dict(r)
+            with captures(root, "linear") as overlay:
+                recreate.observe(replay, overlay, MAC)
+            match(replay, r, "recreation")
+            require(replay["status"] == "observed", "restored RGB8 or linear differences")
+            return
+        self.replay_runs(r, root, api, role, where, shaders, bool(sub))
+
+    def replay_runs(self, r, root, api, role, where, shaders, windows):
+        jobs = {"both": ("both",)}
+        if role == "player":
+            jobs = {"-".join(t): t for t in player.jobs(argparse.Namespace(case="all", suite="all", entry="all"))}
+        if role in ("images", "windows"):
+            jobs = {case: (case,) for case in native.CASES}
+            if role == "images":
+                require(2 <= r["image_repeats"] <= len(r["runs"]) and r["frames"] == 121, "missing A/A control")
+                jobs.update({f"A-{i}": ("A",) for i in range(2, r["image_repeats"] + 1)})
+            else:
+                jobs["stress"] = ("both",)
+                win.check_matrix_budget(r["runs"]["both"], api)
+        require(set(jobs) == set(r["runs"]), "incomplete case matrix")
+        for label, (case, *args) in jobs.items():
+            folder, run = root / label, r["runs"][label]
+            match(load(folder / "run.json"), run, label + " report")
+            fallback = api == "metal" and native.CASES[case][0]
+            status = "fallback_observed" if fallback else "observed"
+            env = run["environment"]
+            require(run["case"] == case and type(run["returncode"]) is int and run["returncode"] == 0 and run["status"] == status and
+                    [env["PRIMAL_P1_SC"], env["PRIMAL_P1_NANITE"]] == [str(int(v)) for v in native.CASES[case]],
+                    label + " unexpected fallback, policy or exit")
+            if role == "player":
+                player_job(root, api, label, case, *args, run, windows)
+                continue
+            log = verify_file(folder / "render.log", run["render.log_sha256"]).read_text(encoding="utf-8", errors="replace")
+            trace = verify_file(folder / "p1.jsonl", run["p1.jsonl_sha256"])
+            require(not stress.FAILURE.search(log) and run["sc_fallback"] is fallback, label + " fault or fallback")
+            if role == "windows":
+                require(env["RHI_TEST_PLATFORM"] == api and (folder / "exit-code.txt").read_text().strip() == "0",
+                        "Windows API mismatch or process failure")
+                samples = run["adapter_samples"]
+                for i, sample in enumerate(samples):
+                    require(sample["free_mib"] >= (win.RESERVE_MIB if i else win.START_FREE_MIB), "GPU headroom")
+                    win.adapter_sample(",".join(str(sample[k]) for k in ("name", "uuid", "driver", "total_mib", "free_mib")))
+                    self.bind("Windows GPU and driver", (sample["uuid"], sample["driver"]), where)
+                scene, heap = win.scene(log, env, samples[0]["name"])
+                result = win.inspect_trace(trace, case, heap, cycles=20 if label == "stress" else 0, backend=api)
+                if api == "d3d12":
+                    match(win.verify_dxil(log, shaders), run["pso_matching_dxil_sha256"], "DXIL")
+            else:
+                if api == "vulkan":
+                    require(log.count("[VulkanDevice] Picked physical device:") == 1 and
+                            "[VulkanDevice] Initialized with validation layers enabled." in log, "Vulkan validation or device")
+                scene = native.scene_observation(log, api)
+                scene["v5"] = native.v5_observation(log, api, env)
+                require(scene["adapter"] == MAC and scene["meshes"] == scene["proxies"] == 393, "device or scene mismatch")
+                if fallback:
+                    require("[P1] sc_on_demand requested=1 effective=0 atlas_ledger_live=6 " in log, "implicit SC fallback")
+                if role == "images":
+                    result, pixels = image(folder, api, case, run, log)
+                    if label == "A":
+                        reference = pixels
+                    elif pixels != reference:
+                        self.gap(where, label + " RGB8 differences vs A")
+                elif role == "cycles":
+                    result = stress.read_stress_trace(trace, api, 20)
+                    if "sc_overlap" not in run:  # Older 16-step reports omitted this summary.
+                        result.pop("sc_overlap")
+                    if api == "vulkan":
+                        measured = check_p1_switch_time.analyze(root)
+                        require(measured["coverage"] == "complete" and measured["switch_timestamps"] and
+                                measured["sc_overlap"]["status"] == "observed", "switch timing or SC overlap incomplete")
+                else:
+                    result = stress.read_recovery_trace(trace)
+                    with captures(root, "both/roi") as overlay:
+                        roi = p1_sc_readback.check(overlay / "both", result["generations"])
+                    receipt = run["indirect_payload_readback"]
+                    match(roi, load(verify_file(folder / "indirect-roi.json", receipt["sha256"])), "SC GPU ROI")
+                    result.pop("indirect_payload_readback")
+            match(scene, run["scene"], "scene")
+            match(result, {k: run[k] for k in result}, label + " ledger")
+
+    def run(self):
+        with self.checking("ci"):
+            require(self.paths.get("ci"), "missing manual CI evidence")
+            self.inputs["ci"] = manual(self.base / self.paths["ci"], self.sha)
+        for api in ("metal", "vulkan", "d3d12"):
+            with self.checking(api + "-page"):
+                self.group(api + "-page", api, "page")
+            if api != "d3d12":
+                for key, role in ((api + "-images", "images"), (api + "-cycles", "cycles"), ("player-" + api, "player")):
+                    with self.checking(key):
+                        self.group(key, api, role)
+            if api != "metal":
+                for key, role in (("win-player", "player"), ("win-scene", "windows")):
+                    with self.checking(key + "/" + api):
+                        self.group(key, api, role, api if key == "win-player" or api == "d3d12" else "")
+        for key in ("recovery", "recreate-A", "recreate-both", "static", "moving", "sun",
+                    *("repeat-" + c for c in native.CASES if "repeat-" + c in self.paths)):
+            with self.checking(key):
+                role = key.split("-")[0]
+                self.group(key, "vulkan", role if role in ("recovery", "recreate") else "timing")
+        if {"static", "moving", "sun"} <= self.series.keys():
+            with self.checking("timing"):
+                status, gates = timing.decision(self.series)
+                require(status == "within_limits", f"{status}: {gates}")
+        return dict(scope="pc_cross_check_only", sha=self.sha, p1_signed_off=False, inputs=self.inputs, gaps=self.gaps,
+                    outside_scope=["independent executable provenance", "Metal SC candidate (fallback only)",
+                                   "reference and linear image approval", "DXIL twin audit", "Windows performance",
+                                   "physical device identity for Metal and D3D12 Player", "release sign-off"])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--sha", required=True)
+    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        result = Audit(args.manifest, args.sha).run()
+        with args.out.open("x", encoding="utf-8") as f:
+            json.dump(result, f, indent=2)
+    except (OSError, ValueError, TypeError) as exc:
+        parser.error(str(exc))
+    return int(bool(result["gaps"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
