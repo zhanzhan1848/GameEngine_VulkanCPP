@@ -196,6 +196,8 @@ public:
 private:
     virtual_texture_system() = default;
     ~virtual_texture_system() { shutdown(); }
+    void destroy_page_table_pipeline();
+    bool create_page_table_pipeline();
     virtual_texture_system(const virtual_texture_system&) = delete;
     virtual_texture_system& operator=(const virtual_texture_system&) = delete;
 
@@ -226,7 +228,7 @@ private:
 
     struct physical_pool {
         u32 format = 0;                 // DataFormat 值
-        ResourceHandle atlas = 0;
+        ResourceHandle atlas = handles::INVALID_RESOURCE;
         std::vector<pool_page> pages;   // 槽位 → 占用
         std::vector<u32> free_pages;    // 空闲槽位栈
         u32 tiles_per_row = 0;          // atlas 内 tile 网格
@@ -263,7 +265,7 @@ private:
     std::unordered_map<u32, vt_entry> vts_;
     u32 next_vt_id_ = 1;             // 兼容保留;实际分配改为扫描空闲 id
 
-    ResourceHandle page_table_ = 0;
+    ResourceHandle page_table_ = handles::INVALID_RESOURCE;
     // 子矩形分配器:尺寸(2^n)→ 已分配原点集合 + 空闲方块(简单贪婪)
     std::unordered_map<u32, std::vector<std::pair<u32, u32>>> free_subrects_;
 
@@ -272,7 +274,7 @@ private:
 
     // feedback:每 latency 槽一个 SSBO + ring 回读
     struct feedback_slot {
-        ResourceHandle buffer = 0;
+        ResourceHandle buffer = handles::INVALID_RESOURCE;
         bool submitted = false;
         u64 request_count = 0;
     };
@@ -303,12 +305,12 @@ private:
 
     // 页表更新批(本帧收集,上传后一并 CS 写)
     std::vector<u32> pt_entries_;   // (ptX, ptY, value) 三元组平铺
-    ResourceHandle pt_entry_buffer_ = 0;
-    ResourceHandle pt_update_pipeline_ = 0;
-    PipelineLayoutHandle pt_update_layout_ = 0;
-    DescriptorSetLayoutHandle pt_update_ds_layout_ = 0;
-    DescriptorSetHandle pt_update_ds_ = 0;
-    ShaderHandle pt_update_shader_ = 0;
+    ResourceHandle pt_entry_buffer_ = handles::INVALID_RESOURCE;
+    PipelineHandle pt_update_pipeline_ = handles::INVALID_PIPELINE;
+    PipelineLayoutHandle pt_update_layout_ = handles::INVALID_PIPELINE_LAYOUT;
+    DescriptorSetLayoutHandle pt_update_ds_layout_ = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
+    DescriptorSetHandle pt_update_ds_ = handles::INVALID_DESCRIPTOR_SET;
+    ShaderHandle pt_update_shader_ = handles::INVALID_SHADER;
 
     u64 frame_counter_ = 0;
 };

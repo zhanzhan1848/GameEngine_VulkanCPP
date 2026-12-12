@@ -181,6 +181,79 @@ bool virtual_texture_system::initialize(RHIDeviceBase* device, const vt_config& 
     return true;
 }
 
+void virtual_texture_system::destroy_page_table_pipeline() {
+    // The first RHI object of each kind can have index zero.
+    if (pt_update_pipeline_ != handles::INVALID_PIPELINE) device_->DestroyPipeline(pt_update_pipeline_);
+    pt_update_pipeline_ = handles::INVALID_PIPELINE;
+    if (pt_update_ds_ != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(pt_update_ds_);
+    pt_update_ds_ = handles::INVALID_DESCRIPTOR_SET;
+    if (pt_update_layout_ != handles::INVALID_PIPELINE_LAYOUT) device_->DestroyPipelineLayout(pt_update_layout_);
+    pt_update_layout_ = handles::INVALID_PIPELINE_LAYOUT;
+    if (pt_update_ds_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) device_->DestroyDescriptorSetLayout(pt_update_ds_layout_);
+    pt_update_ds_layout_ = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
+    if (pt_update_shader_ != handles::INVALID_SHADER) device_->DestroyShader(pt_update_shader_);
+    pt_update_shader_ = handles::INVALID_SHADER;
+}
+
+bool virtual_texture_system::create_page_table_pipeline() {
+    // 依平台创建 shader
+    ShaderHandle shader = handles::INVALID_SHADER;
+    if (device_->GetPlatform() == RHIPlatform::Vulkan) {
+        std::ifstream f(kPTUpdateGLSLPath, std::ios::binary | std::ios::ate);
+        if (f) {
+            auto sz = f.tellg();
+            f.seekg(0);
+            std::vector<char> spv(size_t(sz), 0);
+            f.read(spv.data(), sz);
+            shader = device_->CreateShader(spv.data(), spv.size(),
+                                           ShaderStage::Compute, "main");
+        }
+    } else if (device_->GetPlatform() == RHIPlatform::Metal) {
+        shader = device_->CreateShader(kPTUpdateMSL, std::strlen(kPTUpdateMSL),
+                                       ShaderStage::Compute, "vtSysUpdatePageTable");
+    }
+    if (shader == handles::INVALID_SHADER) return false;
+    pt_update_shader_ = shader;
+    DescriptorSetLayoutBinding bind[2]{};
+    bind[0].binding = 0; bind[0].descriptorType = DescriptorType::StorageImage;
+    bind[0].descriptorCount = 1; bind[0].stageFlags = ShaderStage::Compute;
+    bind[1].binding = 1; bind[1].descriptorType = DescriptorType::StorageBuffer;
+    bind[1].descriptorCount = 1; bind[1].stageFlags = ShaderStage::Compute;
+    DescriptorSetLayoutDesc dsl{};
+    dsl.bindingCount = 2;
+    dsl.bindings = bind;
+    pt_update_ds_layout_ = device_->CreateDescriptorSetLayout(dsl);
+    if (pt_update_ds_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return false;
+    PipelineLayoutDesc pl{};
+    pl.setLayoutCount = 1;
+    pl.setLayouts = &pt_update_ds_layout_;
+    pl.pushConstantRangeCount = 0;
+    pt_update_layout_ = device_->CreatePipelineLayout(pl);
+    if (pt_update_layout_ == handles::INVALID_PIPELINE_LAYOUT) return false;
+    DescriptorSetDesc dsd{};
+    dsd.layout = pt_update_ds_layout_;
+    pt_update_ds_ = device_->CreateDescriptorSet(dsd);
+    if (pt_update_ds_ == handles::INVALID_DESCRIPTOR_SET) return false;
+    DescriptorImageInfo ptInfo{};
+    ptInfo.imageView = page_table_;
+    ptInfo.imageLayout = ResourceState::UnorderedAccess;
+    DescriptorBufferInfo eInfo{pt_entry_buffer_, 0, 0};
+    WriteDescriptorSet w[2]{};
+    w[0].dstSet = pt_update_ds_; w[0].dstBinding = 0; w[0].dstArrayElement = 0;
+    w[0].descriptorCount = 1; w[0].descriptorType = DescriptorType::StorageImage;
+    w[0].imageInfo = &ptInfo;
+    w[1].dstSet = pt_update_ds_; w[1].dstBinding = 1; w[1].dstArrayElement = 0;
+    w[1].descriptorCount = 1; w[1].descriptorType = DescriptorType::StorageBuffer;
+    w[1].bufferInfo = &eInfo;
+    device_->UpdateDescriptorSets(2, w);
+    ComputePipelineDesc cpd{};
+    cpd.computeShader = pt_update_shader_;
+    cpd.layout = pt_update_layout_;
+    cpd.threadGroupSize = {64, 1, 1};
+    pt_update_pipeline_ = device_->CreateComputePipeline(cpd);
+    return pt_update_pipeline_ != handles::INVALID_PIPELINE;
+}
+
 void virtual_texture_system::shutdown() {
     if (worker_.joinable()) {
         {
@@ -193,23 +266,18 @@ void virtual_texture_system::shutdown() {
     if (device_) {
         readback_ring_.shutdown(device_);
         for (auto& f : feedback_)
-            if (f.buffer) device_->DestroyBuffer(f.buffer);
+            if (f.buffer != handles::INVALID_RESOURCE) device_->DestroyBuffer(f.buffer);
         feedback_.clear();
         for (auto& pool : pools_)
-            if (pool.atlas) device_->DestroyTexture(pool.atlas);
+            if (pool.atlas != handles::INVALID_RESOURCE) device_->DestroyTexture(pool.atlas);
         pools_.clear();
         format_to_pool_.clear();
-        if (pt_update_pipeline_) device_->DestroyPipeline(pt_update_pipeline_);
-        if (pt_update_ds_) device_->DestroyDescriptorSet(pt_update_ds_);
-        if (pt_update_ds_layout_) device_->DestroyDescriptorSetLayout(pt_update_ds_layout_);
-        if (pt_update_layout_) device_->DestroyPipelineLayout(pt_update_layout_);
-        if (pt_update_shader_) device_->DestroyShader(pt_update_shader_);
-        if (pt_entry_buffer_) device_->DestroyBuffer(pt_entry_buffer_);
-        if (page_table_) device_->DestroyTexture(page_table_);
+        destroy_page_table_pipeline();
+        if (pt_entry_buffer_ != handles::INVALID_RESOURCE) device_->DestroyBuffer(pt_entry_buffer_);
+        if (page_table_ != handles::INVALID_RESOURCE) device_->DestroyTexture(page_table_);
     }
-    pt_update_pipeline_ = 0; pt_update_ds_ = 0; pt_update_ds_layout_ = 0;
-    pt_update_layout_ = 0; pt_update_shader_ = 0; pt_entry_buffer_ = 0;
-    page_table_ = 0;
+    pt_entry_buffer_ = handles::INVALID_RESOURCE;
+    page_table_ = handles::INVALID_RESOURCE;
     vts_.clear();
     free_subrects_.clear();
     stream_queue_.clear();
@@ -831,7 +899,7 @@ void virtual_texture_system::update(u32 frame_index) {
         upload.reserve(pt_entries_.size() + 1);
         upload.push_back(u32(pt_entries_.size() / 6));
         upload.insert(upload.end(), pt_entries_.begin(), pt_entries_.end());
-        if (pt_entry_buffer_ == 0) {
+        if (pt_entry_buffer_ == handles::INVALID_RESOURCE) {
             BufferDesc d{};
             d.size = 1u << 16;
             d.type = BufferType::Raw;
@@ -839,72 +907,13 @@ void virtual_texture_system::update(u32 frame_index) {
             d.name = "VTSys_PTEntries";
             pt_entry_buffer_ = device_->CreateBuffer(d);
         }
-        if (pt_entry_buffer_ != 0 &&
+        if (pt_entry_buffer_ != handles::INVALID_RESOURCE &&
             device_->UpdateBufferData(pt_entry_buffer_, upload.data(), upload.size() * 4, 0)) {
-            if (!pt_update_pipeline_) {
-                // 依平台创建 shader
-                ShaderHandle shader = 0;
-                if (device_->GetPlatform() == RHIPlatform::Vulkan) {
-                    std::ifstream f(kPTUpdateGLSLPath, std::ios::binary | std::ios::ate);
-                    if (f) {
-                        auto sz = f.tellg();
-                        f.seekg(0);
-                        std::vector<char> spv(size_t(sz), 0);
-                        f.read(spv.data(), sz);
-                        shader = device_->CreateShader(spv.data(), spv.size(),
-                                                       ShaderStage::Compute, "main");
-                    }
-                } else if (device_->GetPlatform() == RHIPlatform::Metal) {
-                    shader = device_->CreateShader(kPTUpdateMSL, std::strlen(kPTUpdateMSL),
-                                                   ShaderStage::Compute, "vtSysUpdatePageTable");
-                }
-                if (shader) {
-                    pt_update_shader_ = shader;
-                    DescriptorSetLayoutBinding bind[2]{};
-                    bind[0].binding = 0; bind[0].descriptorType = DescriptorType::StorageImage;
-                    bind[0].descriptorCount = 1; bind[0].stageFlags = ShaderStage::Compute;
-                    bind[1].binding = 1; bind[1].descriptorType = DescriptorType::StorageBuffer;
-                    bind[1].descriptorCount = 1; bind[1].stageFlags = ShaderStage::Compute;
-                    DescriptorSetLayoutDesc dsl{};
-                    dsl.bindingCount = 2;
-                    dsl.bindings = bind;
-                    pt_update_ds_layout_ = device_->CreateDescriptorSetLayout(dsl);
-                    PipelineLayoutDesc pl{};
-                    pl.setLayoutCount = 1;
-                    pl.setLayouts = &pt_update_ds_layout_;
-                    pl.pushConstantRangeCount = 0;
-                    pt_update_layout_ = device_->CreatePipelineLayout(pl);
-                    DescriptorSetDesc dsd{};
-                    dsd.layout = pt_update_ds_layout_;
-                    pt_update_ds_ = device_->CreateDescriptorSet(dsd);
-                    DescriptorImageInfo ptInfo{};
-                    ptInfo.imageView = page_table_;
-                    ptInfo.imageLayout = ResourceState::UnorderedAccess;
-                    DescriptorBufferInfo eInfo{pt_entry_buffer_, 0, 0};
-                    WriteDescriptorSet w[2]{};
-                    w[0].dstSet = pt_update_ds_; w[0].dstBinding = 0; w[0].dstArrayElement = 0;
-                    w[0].descriptorCount = 1; w[0].descriptorType = DescriptorType::StorageImage;
-                    w[0].imageInfo = &ptInfo;
-                    w[1].dstSet = pt_update_ds_; w[1].dstBinding = 1; w[1].dstArrayElement = 0;
-                    w[1].descriptorCount = 1; w[1].descriptorType = DescriptorType::StorageBuffer;
-                    w[1].bufferInfo = &eInfo;
-                    device_->UpdateDescriptorSets(2, w);
-                    ComputePipelineDesc cpd{};
-                    cpd.computeShader = pt_update_shader_;
-                    cpd.layout = pt_update_layout_;
-                    cpd.threadGroupSize = {64, 1, 1};
-                    pt_update_pipeline_ = device_->CreateComputePipeline(cpd);
-                    if (pt_update_pipeline_ == handles::INVALID_PIPELINE) {
-                        PRIMAL_LOG_STREAM(Error, "Engine") << "[VTSys] 页表更新管线创建失败(shader/格式不匹配?)"
-                                  << std::endl;
-                    }
-                }
-            }
-            if (pt_update_pipeline_ == handles::INVALID_PIPELINE) {
-                PRIMAL_LOG_STREAM(Error, "Engine") << "[VTSys] 页表更新被跳过(管线无效)— 条目数 "
-                          << pt_entries_.size() / 6 << std::endl;
-            }
-            if (pt_update_pipeline_) {
+            if (pt_update_pipeline_ == handles::INVALID_PIPELINE && !create_page_table_pipeline()) {
+                destroy_page_table_pipeline();
+                PRIMAL_LOG_STREAM(Error, "Engine") << "[VTSys] page table pipeline unavailable, entries="
+                    << pt_entries_.size() / 6 << std::endl;
+            } else {
                 CommandBufferHandle cmd = device_->CreateCommandBuffer(CommandQueueType::Graphics);
                 RHICommandBuffer* cb = rhi::GetCommandBuffer(cmd);
                 if (cb) {

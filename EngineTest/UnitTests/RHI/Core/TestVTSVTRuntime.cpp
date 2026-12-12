@@ -21,6 +21,7 @@
 #include "Graphics/VirtualTexture/RuntimeVTVolume.h"
 #include "Graphics/MaterialGraph/Nodes/TextureNodes.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
+#include "Engine/Common/CoreLogStream.h"
 #include "Graphics/RHI/Core/RHIDeviceFactory.h"
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RHI/Core/RHICommand.h"
@@ -28,6 +29,7 @@
 
 #if defined(ENABLE_VULKAN) && ENABLE_VULKAN
 #include "Graphics/RHI/Platforms/Vulkan/VulkanDevice.h"
+#include "Graphics/RHI/Platforms/Vulkan/VulkanTexture.h"
 #endif
 
 #include <cmath>
@@ -70,6 +72,7 @@ struct DeviceFixture {
         base = CreateRHIDevice(desc);
         return base != nullptr;
     }
+    VulkanDevice& Vulkan() const { return *static_cast<VulkanDevice*>(base); }
     ~DeviceFixture() {
         if (!base) return;
         // TEST_ASSERT can leave the singleton and its worker alive on an
@@ -210,7 +213,7 @@ struct sample_pass {
 
     bool dispatch_frame(RHIDeviceBase* dev, virtual_texture_system& sys,
                         u32 vt_id, u32 frame, float uvScale, float offX, float offY,
-                        u32 atlasSize) {
+                        u32 atlasSize, ResourceHandle audit = handles::INVALID_RESOURCE) {
         params3 p{};
         p.p0[0] = float(vt_id);
         p.p0[1] = float(sys.vt_pt_origin_x(vt_id));
@@ -240,9 +243,10 @@ struct sample_pass {
 
         CommandBufferHandle cmd = dev->CreateCommandBuffer(CommandQueueType::Graphics);
         RHICommandBuffer* cb = GetCommandBuffer(cmd);
-        if (!cb) return false;
-        cb->Reset();
-        cb->Begin();
+        if (!cb || !cb->Reset() || !cb->Begin()) {
+            if (cb) dev->DestroyCommandBuffer(cmd);
+            return false;
+        }
         if (firstBarrier_) {   // 首帧:页表/atlas 新建(UNDEFINED)→ 采样布局
             firstBarrier_ = false;
             ResourceBarrier initB[2]{};
@@ -265,7 +269,24 @@ struct sample_pass {
         si.cmdBuffer = cmd;
         sys.record_feedback_copy(cb, frame, si);
         cb->CopyBuffer(outBuf, outReadback, 0, 0, u64(kOutW) * kOutW * 4);
-        cb->End();
+        if (audit != handles::INVALID_RESOURCE) {
+            // Reuse the compute→transfer barrier in record_feedback_copy. Read
+            // the sampled table before update() can publish another generation.
+            const u64 bytes = u64(kOutW) * kOutW * sizeof(u32);
+            cb->CopyBuffer(sys.feedback_slot_buffer(frame % sys.feedback_slot_count()), audit, 0, 0, bytes);
+            BufferTextureCopyRegion r{};
+            r.bufferOffset = bytes;
+            r.imageSubresource.layerCount = 1;
+            r.imageOffset = {s32(sys.vt_pt_origin_x(vt_id)), s32(sys.vt_pt_origin_y(vt_id)), 0};
+            r.imageExtent = {4, 4, 1};
+            cb->CopyTextureToBuffer(sys.page_table_texture(), audit, &r, 1);
+            cb->MemoryBarrier(PipelineStage::Transfer, PipelineStage::Host,
+                              AccessFlag::TransferWrite, AccessFlag::HostRead);
+        }
+        if (!cb->End()) {
+            dev->DestroyCommandBuffer(cmd);
+            return false;
+        }
         if (!dev->Submit(si)) return false;
         if (!sys.wait_feedback(frame, 5000)) return false;   // fence 后再 free(M6 异步化)
         dev->DestroyCommandBuffer(cmd);
@@ -1430,7 +1451,7 @@ TestResult TestVTSVT_FilterQuality() {
 }
 
 // ============================================================================
-// M2.2: VTStreaming 的 RenderGraph 声明 — 页表经 RG 导入/写/读,
+// M2.2: VTStreaming 的 RenderGraph 声明 — 页表经 RG 导入和发布,
 // execute 阶段驱动系统 update
 // ============================================================================
 TestResult TestVTSVT_RenderGraphPass() {
@@ -1465,10 +1486,17 @@ TestResult TestVTSVT_RenderGraphPass() {
         graph.Compile();
         CommandBufferHandle cmd = fx.base->CreateCommandBuffer(CommandQueueType::Graphics);
         RHICommandBuffer* cb = GetCommandBuffer(cmd);
-        cb->Reset(); cb->Begin();
-        graph.Execute(cb);   // execute 内调用 sys.update(i)
-        cb->End(); cb->Submit(0); cb->WaitForCompletion();
+        TEST_ASSERT(cb && cb->Reset() && cb->Begin(), "VT graph command begin");
+        graph.Execute(cb);
+        TEST_ASSERT(cb->End(), "VT graph command end");
+        if (!cb->Submit(0) || !cb->WaitForCompletion()) {
+            PRIMAL_LOG_STREAM(Error, "VT") << "[VTSys] graph completion unknown" << std::endl;
+            std::_Exit(7);
+        }
         fx.base->DestroyCommandBuffer(cmd);
+        auto* table = fx.Vulkan().GetTexture(sys.page_table_texture());
+        TEST_ASSERT(table && table->GetCurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    "graph must leave the published page table sampleable");
         ++frames;
     }
     std::cout << "[VTSys] rgpass: frames=" << frames
@@ -2044,8 +2072,15 @@ TestResult TestVTSVT_VelocityPrefetch() {
     return TestResult::Passed;
 }
 
+#include "TestVTSVTReplay.inl"
+
 void RegisterVTSVTRuntimeTests() {
     auto suite = std::make_shared<TestSuite>("VTSVTRuntimeTests");
+    if (const auto* replay = std::getenv("PRIMAL_P0_VT_REPLAY"); replay && !std::strcmp(replay, "1")) {
+        suite->AddTestCase(TestCase("P0FixedAtlasReplay", vt_replay::Run));
+        TestRunner::RegisterTestSuite(suite);
+        return;
+    }
     suite->AddTestCase(TestCase("RuntimeLoop", TestVTSVT_RuntimeLoop));
     suite->AddTestCase(TestCase("RegisterReleaseStress", TestVTSVT_RegisterReleaseStress));
     suite->AddTestCase(TestCase("MaterialStack", TestVTSVT_MaterialStack));
