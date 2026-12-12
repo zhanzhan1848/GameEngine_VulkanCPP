@@ -46,6 +46,9 @@ jobs:
           assets="$RUNNER_TEMP/sponza-p1-assets"
           python3 scripts/fetch_assets.py --manifest asset-manifests/robot.json --root "$assets" fetch sponza-play-p0 --source "$PRIMAL_PLAY_ASSETS"
           python3 scripts/fetch_assets.py --manifest asset-manifests/sponza.json --root "$assets" fetch sponza-play-p1 --source "$PRIMAL_PLAY_ASSETS"
+          for map in Sponza_{Curtain,Fabric}_{roughness,metallic}.png; do
+            test -s "$assets/EngineTest/assets/models/Sponza/$map" || { echo "Missing shared cloth texture: $map"; exit 1; }
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: sponza-p1-reference-assets

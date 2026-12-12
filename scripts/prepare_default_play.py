@@ -216,9 +216,13 @@ def make_project(reference, project, scratch):
             slots = [albedo, ids.get(normal.lower() or image_stem + "_normal.png"), None]
             alpha_clip = image_stem in ("sponza_thorn", "vaseplant")
             # All three colors of each cloth share the same weave.
-            finish = image_stem.rsplit("_", 1)[0] if image_stem.startswith(("sponza_curtain_", "sponza_fabric_")) else image_stem
-            rough = ids.get(finish + "_roughness.png")
-            metal = ids.get(finish + "_metallic.png")
+            if image_stem.startswith(("sponza_curtain_", "sponza_fabric_")):
+                finish = image_stem.rsplit("_", 1)[0]
+                rough = ids[finish + "_roughness.png"]
+                metal = ids[finish + "_metallic.png"]
+            else:
+                rough = ids.get(image_stem + "_roughness.png")
+                metal = ids.get(image_stem + "_metallic.png")
             if rough or metal:
                 with Image.open(rough or metal) as image:
                     size = image.size
