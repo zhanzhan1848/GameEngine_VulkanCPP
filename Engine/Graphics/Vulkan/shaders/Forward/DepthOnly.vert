@@ -25,11 +25,10 @@ layout(set = SET_GLOBAL, binding = 0) uniform ViewData {
     mat4 previousViewProjection;
 } viewData;
 
-// T4.6.5 part 13: vec4 _use_pad trick — see GBuffer.vert part 11 comment.
-// Pack (use_instances + _pad[3]) into vec4 to match C++ PCGPushConsts 80B.
+// Match the 80-byte PCGPushConsts and GBuffer.vert, including the uint flag.
 layout(push_constant) uniform PushConsts {
     mat4 transform;
-    vec4 _use_pad;  // .x = use_instances, .yzw = _pad[0..2]
+    uvec4 _use_pad;  // .x = use_instances, .yzw = _pad[0..2]
 } pc;
 #define use_instances _use_pad.x
 

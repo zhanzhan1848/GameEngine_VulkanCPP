@@ -1497,10 +1497,19 @@ public static class NativeEngineBridge
     public static bool SetEntityTransformParent(uint child, uint parent) =>
         _isLoaded && _SetEntityTransformParent(child, parent, 0) != 0;
 
-    [DllImport("PrimalEngine", EntryPoint = "SetEntityLocalTransform", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void _SetEntityLocalTransform(uint id, float[] position, float[] rotation, float[] scale);
+    [DllImport("PrimalEngine", EntryPoint = "GetEntityLocalTransform", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint _GetEntityLocalTransform(uint id, [Out] float[] trs);
 
-    public static void SetEntityLocalTransform(uint id, float[] position, float[] rotation, float[] scale)
+    internal static float[]? GetEntityLocalTransform(uint id)
+    {
+        var trs = new float[9];
+        return _isLoaded && _GetEntityLocalTransform(id, trs) != 0 ? trs : null;
+    }
+
+    [DllImport("PrimalEngine", EntryPoint = "SetEntityLocalTransform", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void _SetEntityLocalTransform(uint id, float[] position, float[]? rotation, float[] scale);
+
+    public static void SetEntityLocalTransform(uint id, float[] position, float[]? rotation, float[] scale)
     {
         if (_isLoaded) _SetEntityLocalTransform(id, position, rotation, scale);
     }

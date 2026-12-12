@@ -34,6 +34,7 @@
   {"out": "Forward/Anime.frag", "profile": "ps_6_0", "vulkan": "Forward/Anime.frag.spv", "entry": "Anime"},
   {"out": "Forward/DeferredMultiLight.frag", "profile": "ps_6_0", "vulkan": "Forward/DeferredMultiLight.frag.spv", "entry": "DeferredMultiLight"},
   {"out": "Forward/Blit.frag", "profile": "ps_6_0", "vulkan": "Forward/Blit.frag", "entry": "main"},
+  {"out": "Forward/SceneBlit.frag", "profile": "ps_6_0", "vulkan": "Forward/Blit.frag", "entry": "main", "source": "Forward/Blit.frag.hlsl", "defines": ["PRIMAL_FORWARD_HDR=1"]},
   {"out": "Forward/UiOverlay.frag", "profile": "ps_6_0", "vulkan": "Forward/UiOverlay.frag", "entry": "main"},
   {"out": "ShadowFilter", "profile": "cs_6_0", "vulkan": "ShadowFilter.comp", "entry": "main"},
   {"out": "Lumen/FusionIndirect.frag", "profile": "ps_6_0", "vulkan": "Lumen/FusionIndirect.frag", "entry": "fusion_indirect", "source": "Lumen/FusionIndirect.frag.hlsl"},

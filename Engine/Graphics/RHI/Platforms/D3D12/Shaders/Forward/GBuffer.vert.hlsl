@@ -37,7 +37,7 @@ cbuffer SceneData : register(b1, space0)
 cbuffer PushConsts
 {
     row_major float4x4 pc_transform : packoffset(c0);
-    float4 pc_use_pad : packoffset(c4);
+    uint4 pc_use_pad : packoffset(c4);
 };
 
 struct StageInput
@@ -71,7 +71,7 @@ StageOutput main(StageInput input)
 {
     StageOutput output = (StageOutput)0;
     float4x4 model;
-    if (pc_use_pad.x != 0.0f)
+    if (pc_use_pad.x != 0u)
     {
         InstanceData _81;
         _81.transform = asfloat(uint4x4(instanceData.Load4(int(input.instanceID) * 96), instanceData.Load4(int(input.instanceID) * 96 + 16), instanceData.Load4(int(input.instanceID) * 96 + 32), instanceData.Load4(int(input.instanceID) * 96 + 48)));

@@ -17,10 +17,11 @@ cbuffer ViewData : register(b0, space0)
     row_major float4x4 viewData_previousViewProjection : packoffset(c8);
 };
 
-cbuffer PushConsts
+// The shared shadow layout reserves b1 for SceneData even though this shader omits it.
+cbuffer PushConsts : register(b2, space0)
 {
     row_major float4x4 pc_transform : packoffset(c0);
-    float4 pc_use_pad : packoffset(c4);
+    uint4 pc_use_pad : packoffset(c4);
 };
 
 struct StageInput
@@ -38,7 +39,7 @@ StageOutput main(StageInput input)
 {
     StageOutput output = (StageOutput)0;
     float4x4 _24;
-    if (pc_use_pad.x != 0.0f)
+    if (pc_use_pad.x != 0u)
     {
         float4x4 _38 = asfloat(uint4x4(instanceData.Load4(int(input.instanceID) * 96), instanceData.Load4(int(input.instanceID) * 96 + 16), instanceData.Load4(int(input.instanceID) * 96 + 32), instanceData.Load4(int(input.instanceID) * 96 + 48)));
         _24 = _38;

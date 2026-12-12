@@ -179,7 +179,7 @@ public:
         result.steps=localStep; result.sequenceFrame=sequence;
         result.instances=instances.serialize();
         for (const auto& e : scene.entities) {
-            if (e.has_character || (e.has_rigidbody && e.rb_mode!=0) || !scene.joints.empty()) {
+            if (!world::canCapturePhysics((e.has_rigidbody && e.rb_mode!=0) || !scene.joints.empty(), e.has_character)) {
                 error="persistent solver state is unsupported for "+e.name; return false;
             }
             auto& trs=result.poses[e.identity];

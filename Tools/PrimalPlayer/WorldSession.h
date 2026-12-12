@@ -66,6 +66,16 @@ struct Package {
     }
 };
 
+// Only a grounded, foot-anchored motor has a reconstruction contract. The
+// packaged Player's dynamic box still requires its unsaved solver state.
+inline bool canCapturePhysics(bool requiresSolver, bool hasCharacter, const float* motor = nullptr,
+                              bool checkpoint = false) {
+    if (requiresSolver) return false;
+    if (!hasCharacter) return true;
+    if (!motor || !motor[3]) return false; // PhysicsCharacterGetEntityState: grounded
+    return !checkpoint || (motor[4] < 0.01f && motor[6] == 0 && motor[7] == 0);
+}
+
 struct Snapshot {
     uint64_t steps{};
     int sequenceFrame{-1};

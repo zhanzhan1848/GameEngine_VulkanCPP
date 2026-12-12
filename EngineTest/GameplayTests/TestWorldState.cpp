@@ -36,6 +36,21 @@ int WorldRestoreState(const uint32_t*, const char* const*, uint32_t, const void*
 void WorldSetRestoringScripts(int);
 void WorldDiscardPendingState();
 const char* WorldStateLastError();
+void* WorldPlayOpen(const char*, const char* const*, uint32_t, const char*, int);
+void WorldPlayClose(void*);
+const char* WorldPlayActive(void*);
+int WorldPlayCapture(void*, const char*, const uint32_t*, const char* const*, uint32_t, uint64_t, const char*, int);
+int WorldPlaySave(void*);
+const char* WorldPlaySnapshot(void*, const char*, const char*, float*, uint64_t*);
+int WorldPlayRestore(void*, const char*, const uint32_t*, const char* const*, uint32_t, int);
+uint32_t ScriptStateTryGetPath(const char*, char*, uint32_t);
+uint32_t PhysicsInitialize(const void*);
+void PhysicsShutdown();
+uint32_t AddEntityCollider(uint32_t, uint32_t, const float*, const float*, uint32_t, uint32_t);
+uint32_t AddEntityRigidBody(uint32_t, uint32_t, float, float, float, const float*);
+uint32_t PhysicsCharacterSpawnEntity(uint32_t, const float*);
+uint32_t PhysicsCharacterStepEntity(uint32_t, float, float, float, uint32_t);
+void PhysicsCharacterRemoveEntity(uint32_t);
 }
 
 namespace {
@@ -98,6 +113,93 @@ Actor create(const std::filesystem::path& script, bool restoring) {
     require(GameplayTaskBegin(id, "edge") == 0 && GameplayTaskAddCondition(0,&pred) == 0 &&
             GameplayTaskEnd() == 0, "install counted event task");
     return {id,handle};
+}
+
+void position(const Actor& a, int x, int y, int z);
+
+void check_play_world(const std::filesystem::path& dir) {
+    struct PhysicsSettings {
+        float gravity[3];
+        uint32_t bodies, workers;
+        float step;
+        uint32_t substeps;
+    } settings{{0,-9.81f,0},4096,0,dt,5};
+    static_assert(sizeof(PhysicsSettings)==28);
+    require(PhysicsInitialize(&settings) && ScriptEnsureSystems(), "start Play world");
+    const float half[] = {10,.5f,10}, zero[] = {0,0,0};
+    const uint32_t floor = CreateEntity(0,-.5f,0);
+    require(AddEntityCollider(floor,0,half,zero,0,0), "create static floor");
+    const char* scenes[] = {"gallery","room"};
+    const auto slot = (dir / "checkpoint.slot").string();
+    auto* session = WorldPlayOpen("play",scenes,2,slot.c_str(),0);
+    require(session && !std::strcmp(WorldPlayActive(session),"gallery"), "new Play session");
+    const char* ids[] = {"player","prop"};
+    uint32_t handles[] = {CreateEntity(0,0,0), CreateEntity(4,5,6)};
+    const float spawn[] = {2,0,0,.29f,1.8f,2.4f,80,0};
+    auto mana = [&] {
+        char text[16]{};
+        const auto path = "entities." + std::to_string(handles[0]) + ".mana";
+        require(ScriptStateTryGetPath(path.c_str(),text,sizeof(text))==1, "read stable player's mana");
+        return std::atoi(text);
+    };
+    require(PhysicsCharacterSpawnEntity(handles[0],spawn)==1, "spawn Play capsule");
+    require(WorldPlayRestore(session,scenes[0],handles,ids,2,80) && mana()==80, "initial balance");
+    const auto dynamic = CreateEntity(8,2,0);
+    const float small[] = {.25f,.25f,.25f};
+    require(AddEntityCollider(dynamic,0,small,zero,0,1) &&
+            AddEntityRigidBody(dynamic,1,1,0,.5f,zero), "extra solver body");
+    require(!WorldPlayCapture(session,scenes[0],handles,ids,2,0,"{}",1), "dynamic body blocks capture");
+    require(!WorldPlayRestore(session,scenes[1],handles,ids,2,60) && mana()==80 &&
+            !std::strcmp(WorldPlayActive(session),"gallery"), "dynamic target cannot strand player");
+    DestroyEntity(dynamic);
+
+    require(PhysicsCharacterStepEntity(handles[0],dt,1,0,0), "walk into portal");
+    require(!WorldPlayCapture(session,scenes[0],handles,ids,2,1,"{}",1), "moving checkpoint rejected");
+    const char* orb = R"({"stepsRemaining":321})";
+    require(WorldPlayCapture(session,scenes[0],handles,ids,2,1,orb,0), "capture moving transfer");
+    require(!WorldPlaySave(session), "transfer cannot publish a slot");
+    require(WorldPlayRestore(session,scenes[1],handles,ids,2,80), "transfer into new room");
+    require(PhysicsCharacterStepEntity(handles[0],dt,0,0,0), "stop at checkpoint");
+    require(WorldPlayCapture(session,scenes[1],handles,ids,2,12,"{}",1) && WorldPlaySave(session),
+            "persist stationary room snapshot");
+    require(PhysicsCharacterStepEntity(handles[0],dt,0,0,1), "jump");
+    require(!WorldPlayCapture(session,scenes[1],handles,ids,2,13,"{}",1) && !WorldPlaySave(session),
+            "airborne save leaves previous slot intact");
+    WorldPlayClose(session);
+    PhysicsCharacterRemoveEntity(handles[0]);
+    DestroyEntity(handles[0]);
+    DestroyEntity(handles[1]);
+    WorldDiscardPendingState();
+    ScriptEndPlaySession();
+
+    require(!WorldPlayOpen("other",scenes,2,slot.c_str(),1), "foreign project rejected");
+    session = WorldPlayOpen("play",scenes,2,slot.c_str(),1);
+    require(session && !std::strcmp(WorldPlayActive(session),"room"), "load active room");
+    uint64_t steps{};
+    float trs[9]{};
+    require(WorldPlaySnapshot(session,scenes[1],ids[0],trs,&steps) && steps==12 && trs[0]>2,
+            "restore saved feet and room clock");
+    const auto old = handles[0];
+    handles[0] = CreateEntity(0,0,0);
+    handles[1] = CreateEntity(0,0,0);
+    float resumed[] = {trs[0],trs[1],trs[2],.29f,1.8f,2.4f,80,0};
+    require(handles[0]!=old && PhysicsCharacterSpawnEntity(handles[0],resumed)==1 && ScriptEnsureSystems(),
+            "recreate player at saved position with fresh handle");
+    require(WorldPlayRestore(session,scenes[1],handles,ids,2,-1) && mana()==80, "read active player's balance");
+    position({handles[1],0},4,5,6);
+    auto saved = WorldPlaySnapshot(session,scenes[0],ids[0],trs,&steps);
+    require(saved && !std::strcmp(saved,orb) && steps==1, "gallery clock and orb remained suspended");
+    require(WorldPlayRestore(session,scenes[0],handles,ids,2,60) && mana()==60,
+            "live balance takes precedence over older scene state");
+    WorldPlayClose(session);
+    PhysicsCharacterRemoveEntity(handles[0]);
+    DestroyEntity(handles[0]);
+    DestroyEntity(handles[1]);
+    DestroyEntity(floor);
+    WorldDiscardPendingState();
+    ScriptEndPlaySession();
+    PhysicsShutdown();
+    std::filesystem::remove_all(dir);
 }
 
 void check_navigation() {
@@ -273,6 +375,7 @@ return M
     position(reconnected,3,0,0);
     reconnected.stop();
     check_navigation();
+    check_play_world(file.string()+".world");
     std::filesystem::remove(file);
     std::puts("TestWorldState passed");
 }

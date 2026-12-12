@@ -7,18 +7,35 @@
 #include "Gameplay/GameplayRuntime.h"
 #include "Navigation/NavigationRuntime.h"
 #include "Scripting/LuaBackend.h"
+#include "Simulation/SimulationAPI.h"
+#include "../Tools/PrimalPlayer/WorldSession.h"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <vector>
 
+EDITOR_INTERFACE u32 PhysicsCharacterGetEntityState(u32 entity, float* state);
+EDITOR_INTERFACE u32 GetEntityLocalTransform(u32 entity, float* trs);
+EDITOR_INTERFACE void SetEntityLocalTransform(u32 entity, const float* position, const float* rotation, const float* scale);
+
 namespace {
 using namespace primal;
+namespace world = primal::player::world;
+
+struct PlayWorld {
+    world::Package package;
+    world::Session session;
+    world::SlotRevision revision;
+    std::filesystem::path slot;
+    bool checkpoint{};
+};
+
 namespace gp = gameplay::runtime;
 namespace nav = navigation::runtime;
 using script::StateValue;
@@ -442,4 +459,158 @@ EDITOR_INTERFACE void WorldDiscardPendingState() {
 
 EDITOR_INTERFACE void WorldSetRestoringScripts(int active) {
     lua_backend::LuaBackend::instance().restoring_world = active != 0;
+}
+
+EDITOR_INTERFACE void* WorldPlayOpen(const char* project, const char* const* scenes, u32 count,
+                                     const char* slot, int load)
+{
+    last_error.clear();
+    if (!project || !world::safeKey(project) || !count || !scenes || !slot || !*slot) {
+        reject("missing Play project, scenes or slot");
+        return nullptr;
+    }
+    auto play = std::make_unique<PlayWorld>();
+    for (u32 i = 0; i < count; ++i) {
+        if (!scenes[i] || !world::safeKey(scenes[i]) ||
+            !play->package.scenes.try_emplace(scenes[i]).second) {
+            reject("invalid or duplicate Play scene");
+            return nullptr;
+        }
+    }
+    play->slot = std::filesystem::u8path(slot);
+    play->package.project = project;
+    if (load) {
+        if (!world::readSlot(play->slot, play->package, play->session, last_error, false, &play->revision))
+            return nullptr;
+        for (const auto& [id, snapshot] : play->session.scenes) {
+            std::vector<const char*> ids;
+            for (const auto& pose : snapshot.poses) ids.push_back(pose.first.c_str());
+            if (!WorldValidateState(ids.data(), static_cast<u32>(ids.size()), snapshot.native.data(),
+                                    static_cast<u32>(snapshot.native.size()))) return nullptr;
+        }
+    } else {
+        play->session.project = project;
+        play->session.active = scenes[0];
+        // An unavailable save location must not prevent Play. writeSlot rechecks
+        // the observed revision under the file lock before it replaces anything.
+        std::string bytes, error;
+        world::slotBytes(play->slot, bytes, play->revision, error);
+    }
+    return play.release();
+}
+
+EDITOR_INTERFACE void WorldPlayClose(void* session)
+{
+    delete static_cast<PlayWorld*>(session);
+}
+
+EDITOR_INTERFACE const char* WorldPlayActive(void* session)
+{
+    return session ? static_cast<PlayWorld*>(session)->session.active.c_str() : nullptr;
+}
+
+EDITOR_INTERFACE int WorldPlayCapture(void* session, const char* scene, const u32* handles,
+                                      const char* const* ids, u32 count, uint64_t steps,
+                                      const char* instances, int checkpoint)
+{
+    last_error.clear();
+    auto* play = static_cast<PlayWorld*>(session);
+    if (!play) return reject("missing Play session");
+    play->checkpoint = false;
+    if (!scene || !play->package.scenes.contains(scene) || !count || !handles || !ids || !instances)
+        return reject("missing Play scene or player");
+
+    float motor[8]{};
+    const bool supported = simulation::can_rebuild_play_world(game_entity::entity_id{handles[0]}) &&
+                           PhysicsCharacterGetEntityState(handles[0], motor);
+    if (!world::canCapturePhysics(!supported, true, motor, checkpoint != 0)) {
+        if (!supported) return reject("persistent solver state is unsupported in this Play scene");
+        return reject(!motor[3] ? "player must be grounded" : "player must be stationary");
+    }
+
+    world::Snapshot snapshot;
+    snapshot.steps = steps;
+    snapshot.instances = instances;
+    const int n = WorldCaptureState(handles, ids, count, nullptr, 0);
+    if (n <= 0) return 0;
+    snapshot.native.resize(n);
+    if (WorldCaptureState(handles, ids, count, snapshot.native.data(), n) != n) return 0;
+    for (u32 i = 0; i < count; ++i) {
+        if (!GetEntityLocalTransform(handles[i], snapshot.poses[ids[i]].data()))
+            return reject(std::string("cannot capture local transform: ") + ids[i]);
+    }
+
+    auto& state = play->session;
+    state.active = scene;
+    state.scenes[state.active] = std::move(snapshot);
+    state.step = 0;
+    for (const auto& entry : state.scenes) state.step += entry.second.steps;
+    play->checkpoint = checkpoint != 0;
+    return 1;
+}
+
+EDITOR_INTERFACE int WorldPlaySave(void* session)
+{
+    auto* play = static_cast<PlayWorld*>(session);
+    if (!play || !play->checkpoint) return reject("capture a stationary checkpoint before saving");
+    last_error.clear();
+    const auto bytes = world::encode(play->session);
+    if (!world::writeSlot(play->slot, play->package, bytes, play->revision, last_error)) return 0;
+    play->revision = {true, world::checksum(bytes)};
+    play->checkpoint = false;
+    return 1;
+}
+
+EDITOR_INTERFACE const char* WorldPlaySnapshot(void* session, const char* scene, const char* playerStableId,
+                                              float* playerTrs9, uint64_t* steps)
+{
+    last_error.clear();
+    auto* play = static_cast<PlayWorld*>(session);
+    if (!play || !scene || !play->package.scenes.contains(scene) || !playerStableId || !playerTrs9 || !steps) {
+        reject("invalid Play snapshot request");
+        return nullptr;
+    }
+    const auto saved = play->session.scenes.find(scene);
+    if (saved == play->session.scenes.end()) return nullptr;
+    const auto& snapshot = saved->second;
+    const auto pose = snapshot.poses.find(playerStableId);
+    if (pose == snapshot.poses.end()) {
+        reject("unresolved saved player identity");
+        return nullptr;
+    }
+    std::copy_n(pose->second.data(), 9, playerTrs9);
+    *steps = snapshot.steps;
+    return snapshot.instances.c_str();
+}
+
+EDITOR_INTERFACE int WorldPlayRestore(void* session, const char* scene, const u32* handles,
+                                      const char* const* ids, u32 count, int mana)
+{
+    last_error.clear();
+    auto* play = static_cast<PlayWorld*>(session);
+    if (!play || !scene || !play->package.scenes.contains(scene) || !count || !handles || !ids)
+        return reject("missing Play scene or player");
+    if (!simulation::can_rebuild_play_world(game_entity::entity_id{handles[0]}))
+        return reject("persistent solver state is unsupported in this Play scene");
+    auto& state = play->session;
+    const auto saved = state.scenes.find(scene);
+    if (saved != state.scenes.end()) {
+        const auto& snapshot = saved->second;
+        if (!WorldRestoreState(handles, ids, count, snapshot.native.data(),
+                               static_cast<u32>(snapshot.native.size()))) return 0;
+        // The host already rebuilt the player at the entry point or stored feet.
+        for (u32 i = 1; i < count; ++i) {
+            const float* trs = snapshot.poses.at(ids[i]).data();
+            SetEntityLocalTransform(handles[i], trs, trs + 3, trs + 6);
+        }
+    } else if (mana < 0) {
+        return reject("missing saved Play scene");
+    }
+
+    if (mana >= 0)
+        script::state().set({"entities", std::to_string(handles[0]), "mana"},
+                            StateValue::make_number(mana), handles[0]);
+    state.active = scene;
+    play->checkpoint = false;
+    return 1;
 }

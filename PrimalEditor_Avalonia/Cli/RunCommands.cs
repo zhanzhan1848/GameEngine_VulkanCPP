@@ -30,7 +30,8 @@ public sealed class RunCommands
                       "surface=在编辑器视口创建默认玩家及独立跟随相机，并使用 RENDER 预设。" +
                       "renderPreset 可为 0..3（前向、延迟、延迟+阴影+AO、再加 GI），省略时沿用工具栏选择。" +
                       "surface Play 执行场景 Lua 和玩法规则，每个逻辑步后求值已打开的序列。" +
-                      "返回试玩玩家和摄像机的运行时实体 ID，以及各自的世界位置（米）。" +
+                      "返回当前试玩场景和逻辑步数、玩家稳定身份、玩家及相机的运行时实体 ID 和世界位置（米）。" +
+                      "facing 为从世界 +Z 朝 +X 的偏航角（弧度），光球含世界位置、目标（米）、线性 RGB 和剩余逻辑步数。" +
                       "默认资产或玩法规则装配失败返回 ENGINE_ERROR；再次 run.launch 复用试玩实体。" +
                       "record=true 时录制逐帧 PNG（frame_%04d.png）：window/fixed 由 player 进程内捕获" +
                       "（渲染帧与捕获帧 1:1，录满 recordFrames 自动退出，0=跟随窗口关闭）；" +
@@ -134,14 +135,15 @@ public sealed class RunCommands
             catch { trace?.Dispose(); throw; }
         }
 
+        var session = worldEditor.SceneSynchronizer;
+        var scene = session.PlayScene!;
         string? recordDir = null;
         var frames = Math.Clamp(recordFrames, 0, 100_000);
         if (record && worldEditor.Project != null && frames > 0)
         {
-            recordDir = RuntimeLauncher.ResolveRecordDirectory(worldEditor.Project.Path, worldEditor.ActiveScene!.Name);
+            recordDir = RuntimeLauncher.ResolveRecordDirectory(worldEditor.Project.Path, scene.Name);
             viewport.StartPreviewFrameCapture(recordDir, frames);
         }
-        var session = worldEditor.SceneSynchronizer;
         var playerId = session.PlayPlayer;
         var cameraId = session.PlayCamera;
         var player = NativeEngineBridge.GetEntityPosition(playerId);
@@ -151,7 +153,11 @@ public sealed class RunCommands
             launched = true,
             mode = "surface",
             api = "editor viewport（与编辑器同进程同管线）",
-            scene = worldEditor.ActiveScene!.Name,
+            scene = scene.Name,
+            sceneGuid = scene.Guid.Value,
+            sceneStep = session.PlaySceneStep,
+            playerIdentity = session.PlayPlayerIdentity,
+            facing = session.PlayFacing,
             playerEntityId = playerId,
             cameraEntityId = cameraId,
             playerPosition = new[] { player.x, player.y, player.z },
@@ -168,6 +174,8 @@ public sealed class RunCommands
             {
                 entityId = orb.Entity,
                 position = new[] { orb.Position.X, orb.Position.Y, orb.Position.Z },
+                target = new[] { orb.Target.X, orb.Target.Y, orb.Target.Z },
+                color = new[] { orb.Color.X, orb.Color.Y, orb.Color.Z },
                 landed = orb.Landed,
                 stepsRemaining = orb.StepsRemaining,
             }).ToArray(),
@@ -191,6 +199,32 @@ public sealed class RunCommands
             EditorServices.FindViewport() is not { IsRuntimePreview: true })
             throw CliError.NotReady("需要正在试玩且已建立碰撞控制器的角色", "先 run.launch surface");
         return new { queued = session.QueuePlayLight() };
+    }
+
+    [CliCommand("run.checkpoint",
+        Description = "通过 Render Surface 试玩 HUD 的同一路径操作项目检查点。action 为 save 或 continue。" +
+                      "save 要求角色静止且着地，continue 恢复槽中的场景、玩家世界位姿（米、弧度）、蓝量和光球。" +
+                      "返回当前场景、该场景已提交的逻辑步数、玩家稳定身份和蓝量。" +
+                      "未试玩或缺少角色控制器返回 NOT_READY，未知操作返回 INVALID_PARAMS。" +
+                      "保存或恢复失败返回 ENGINE_ERROR，HUD 显示原因，原场景仍可玩，原有效槽保留。",
+        Example = """{"action":"save"}""")]
+    public object Checkpoint(string action)
+    {
+        if (action is not ("save" or "continue"))
+            throw CliError.InvalidParams("action 必须为 save 或 continue");
+        if (EditorServices.WorldEditor?.SceneSynchronizer is not { PlayHasCharacter: true } session ||
+            EditorServices.FindViewport() is not { IsRuntimePreview: true } viewport)
+            throw CliError.NotReady("需要正在试玩且已建立碰撞控制器的角色", "先 run.launch surface");
+        if (!viewport.PlayCheckpoint(resume: action == "continue"))
+            throw new CliError(CliErrorCodes.EngineError, "试玩检查点操作失败", session.PlayLightMessage);
+        return new
+        {
+            action,
+            scene = session.PlayScene!.Name,
+            sceneStep = session.PlaySceneStep,
+            playerIdentity = session.PlayPlayerIdentity,
+            mana = session.PlayMana,
+        };
     }
 
     [CliCommand("run.export",

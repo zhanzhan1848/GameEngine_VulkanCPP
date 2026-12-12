@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text.Json;
 using PrimalEditor_Avalonia.Common;
 using PrimalEditor_Avalonia.Components;
 using PrimalEditor_Avalonia.Content;
@@ -62,11 +64,27 @@ public sealed class SceneRuntimeSynchronizer
     private const float PlayLightSpeed = 12f;
     private GameEntity? _playOrbPrefab;
 
-    internal sealed class PlayLightOrb(uint entity, Vector3 position, Vector3 target)
+    internal Scene? PlayScene { get; private set; }
+    internal ulong PlaySceneStep { get; private set; }
+    internal float PlayFacing => _playFacing;
+    // One persistent local player per project. Never persist the current ECS handle.
+    internal Guid PlayPlayerIdentity { get; } = new("cc2c7016-790c-449a-b6ec-bad035318d09");
+    private Project? _playProject;
+    private Scene? _authorScene;
+    private string _playRoot = "";
+    private IntPtr _playSession;
+    private GameEntity[] _portals = [];
+    private GameEntity? _enteredPortal;
+    private sealed record SavedOrb(Vector3 Position, Vector3 Target, Vector3 Color, int StepsRemaining);
+    private sealed record SavedPlayState(float Facing, float LandingTime, uint AnimationClip, SavedOrb[] Orbs);
+    private static readonly JsonSerializerOptions PlayStateJson = new() { IncludeFields = true };
+
+    internal sealed class PlayLightOrb(uint entity, Vector3 position, Vector3 target, Vector3 color)
     {
         internal uint Entity { get; } = entity;
         internal Vector3 Position { get; set; } = position;
         internal Vector3 Target { get; } = target;
+        internal Vector3 Color { get; } = color;
         internal int StepsRemaining { get; set; } = PlayLightSteps;
         internal bool Landed => Position == Target;
     }
@@ -176,7 +194,7 @@ public sealed class SceneRuntimeSynchronizer
             new[] {t.ScaleX,t.ScaleY,t.ScaleZ});
     }
 
-    public void Teardown()
+    public void Teardown(bool keepProjectAssets = false)
     {
         EndPlay();
 
@@ -187,17 +205,22 @@ public sealed class SceneRuntimeSynchronizer
             _entities.Unregister(entity.EntityGuid);
         }
         _live.Clear();
-        _assets.Clear();
-        _materials.Clear();
-        foreach (var graphId in _materialGraphIds.Values)
+        // Play swaps the live entities in a single project. Their imported
+        // resources remain valid until the editor releases the project.
+        if (!keepProjectAssets)
         {
-            if (graphId == 0) continue;
-            try { MaterialGraphNative.Destroy(graphId); }
-            catch { /* engine might be torn down already */ }
+            _assets.Clear();
+            _materials.Clear();
+            foreach (var graphId in _materialGraphIds.Values)
+            {
+                if (graphId == 0) continue;
+                try { MaterialGraphNative.Destroy(graphId); }
+                catch { /* engine might be torn down already */ }
+            }
+            _materialGraphIds.Clear();
+            _worldTextureIds.Clear();
+            _defaultMaterialId = 0;
         }
-        _materialGraphIds.Clear();
-        _worldTextureIds.Clear();
-        _defaultMaterialId = 0;
         foreach (var geometryId in _builtinGeometryIds.Values)
         {
             if (geometryId == NativeEngineBridge.InvalidContentId) continue;
@@ -244,10 +267,10 @@ public sealed class SceneRuntimeSynchronizer
 		PushEntityIdentities();
 	}
 
-    public void Sync(Scene scene)
+    public void Sync(Scene scene, bool keepProjectAssets = false)
     {
         ArgumentNullException.ThrowIfNull(scene);
-        Teardown();
+        Teardown(keepProjectAssets);
         if (!_bridge.IsLoaded) return;
 
         // Pre-create the editor's default white PBR material once per
@@ -256,7 +279,7 @@ public sealed class SceneRuntimeSynchronizer
         // default" props) bind this material; the procedural sphere
         // geometry below stands in for the missing mesh. Caching
         // avoids leaking a material id per toolbar click.
-        _defaultMaterialId = _bridge.CreateDefaultMaterial();
+        if (_defaultMaterialId == 0) _defaultMaterialId = _bridge.CreateDefaultMaterial();
 
         foreach (var entity in RuntimeSceneExporter.Enumerate(scene.Entities))
         {
@@ -538,9 +561,220 @@ public sealed class SceneRuntimeSynchronizer
         return Path.Combine(AppContext.BaseDirectory, "Content", "DefaultPlay", name);
     }
 
+    internal void BeginPlaySession(Scene scene, Project project, string projectRoot, float aspectRatio)
+    {
+        _playProject = project;
+        _authorScene = PlayScene = scene;
+        _playRoot = projectRoot;
+        PlaySceneStep = 0;
+        BeginPlay(scene, projectRoot, aspectRatio);
+        if (PlayHasCharacter) _playSession = OpenPlayWorld(false);
+    }
+
+    private IntPtr OpenPlayWorld(bool load)
+    {
+        var project = _playProject!;
+        var scenes = project.Scenes.Select(s => s.Guid.Value.ToString("N")).ToArray();
+        var slot = Path.Combine(_playRoot, ".Primal", "Saves", "play.slot");
+        var session = GameplayNative.WorldPlayOpen(project.Guid.Value.ToString("N"), scenes, (uint)scenes.Length,
+            slot, load ? 1 : 0);
+        if (session == IntPtr.Zero) throw new InvalidDataException(GameplayNative.WorldError);
+        return session;
+    }
+
+    internal void EndPlaySession(bool restoreAuthor = true)
+    {
+        EndPlay();
+        if (_playSession != IntPtr.Zero)
+        {
+            GameplayNative.WorldPlayClose(_playSession);
+            _playSession = IntPtr.Zero;
+            GameplayNative.WorldDiscardPendingState();
+        }
+        if (restoreAuthor && _authorScene != null && PlayScene != _authorScene)
+            Sync(_authorScene, keepProjectAssets: true);
+        _authorScene = PlayScene = null;
+        _playProject = null;
+        _portals = [];
+        _enteredPortal = null;
+    }
+
+    private (uint[] Handles, string[] Ids) PlayIdentities()
+    {
+        var handles = new uint[_live.Count + 1];
+        var ids = new string[handles.Length];
+        handles[0] = PlayPlayer;
+        ids[0] = PlayPlayerIdentity.ToString("N");
+        for (int i = 0; i < _live.Count; ++i)
+        {
+            var guid = _live[i].EntityGuid;
+            handles[i + 1] = _entities.GetEntityId(guid)!.Value;
+            ids[i + 1] = guid.Value.ToString("N");
+        }
+        return (handles, ids);
+    }
+
+    private void CapturePlayScene(bool checkpoint)
+    {
+        if (_live.Any(e => e.GetComponent<RigidBodyComponent>() is { Mode: not RigidBodyMode.Static }))
+            throw new InvalidOperationException("场景含不可保存的动态刚体");
+        var state = new SavedPlayState(_playFacing, _playLandingTime, PlayAnimationClip,
+            _playLights.Select(o => new SavedOrb(o.Position, o.Target, o.Color, o.StepsRemaining)).ToArray());
+        var (handles, ids) = PlayIdentities();
+        if (GameplayNative.WorldPlayCapture(_playSession, PlayScene!.Guid.Value.ToString("N"), handles, ids,
+                (uint)handles.Length, PlaySceneStep, JsonSerializer.Serialize(state, PlayStateJson), checkpoint ? 1 : 0) == 0)
+            throw new InvalidOperationException(GameplayNative.WorldError switch
+            {
+                "player must be grounded" => "角色着地后才能操作",
+                "player must be stationary" => "请先让角色静止",
+                var error => error
+            });
+    }
+
+    // Only the runtime binding changes. The authoring VM retains its document,
+    // selection, camera settings and undo stack throughout the session.
+    private void BindPlayScene(IntPtr session, Scene scene, Transform? arrival, int mana, float aspectRatio)
+    {
+        var key = scene.Guid.Value.ToString("N");
+        var trs = new float[9];
+        var data = GameplayNative.WorldPlaySnapshot(session, key, PlayPlayerIdentity.ToString("N"), trs, out ulong steps);
+        SavedPlayState? saved = null;
+        if (data != IntPtr.Zero)
+        {
+            saved = JsonSerializer.Deserialize<SavedPlayState>(Marshal.PtrToStringUTF8(data)!, PlayStateJson);
+            if (saved?.Orbs == null || saved.Orbs.Any(o => o.StepsRemaining is <= 0 or > PlayLightSteps))
+                throw new InvalidDataException("光球存档损坏");
+            arrival ??= new Transform { PositionX = trs[0], PositionY = trs[1], PositionZ = trs[2], RotationY = saved.Facing };
+        }
+        else if (GameplayNative.WorldError is { Length: > 0 } error) throw new InvalidDataException(error);
+        else if (arrival == null) throw new InvalidDataException("缺少玩家检查点");
+        NativeEngineBridge.FlushGPU();
+        Sync(scene, keepProjectAssets: true);
+        GameplayNative.WorldDiscardPendingState();
+        GameplayNative.WorldSetRestoringScripts(saved == null ? 0 : 1);
+        try { BeginPlay(scene, _playRoot, aspectRatio, arrival); }
+        finally { GameplayNative.WorldSetRestoringScripts(0); }
+        if (!PlayHasCharacter) throw new InvalidOperationException("目标场景没有可站立的地面");
+        var (handles, ids) = PlayIdentities();
+        if (GameplayNative.WorldPlayRestore(session, key, handles, ids, (uint)handles.Length, mana) == 0)
+            throw new InvalidDataException(GameplayNative.WorldError);
+        if (saved != null)
+        {
+            _playLandingTime = saved.LandingTime;
+            PlayAnimationClip = saved.AnimationClip;
+            foreach (var orb in saved.Orbs)
+            {
+                if (CreatePlayLight(orb.Position, orb.Target, orb.Color, orb.StepsRemaining) is { } error)
+                    throw new InvalidOperationException(error);
+            }
+        }
+        PlayScene = scene;
+        PlaySceneStep = saved == null ? 0 : steps;
+    }
+
+    private void ChangePlayScene(IntPtr session, Scene target, Transform? arrival, float aspectRatio)
+    {
+        if (RuntimeSceneExporter.Enumerate(target.Entities).Any(e =>
+                e.GetComponent<RigidBodyComponent>() is { Mode: not RigidBodyMode.Static }))
+            throw new InvalidOperationException("目标场景含不可保存的动态刚体");
+        var source = PlayScene!;
+        var camera = PlayCamera;
+        CapturePlayScene(false);
+        try
+        {
+            // The current player's balance follows the stable identity. Only
+            // Continue reads it from the checkpoint's active scene.
+            BindPlayScene(session, target, arrival, session == _playSession ? PlayMana : -1, aspectRatio);
+            _enteredPortal = null;
+        }
+        catch
+        {
+            if (!IsPlaying || PlayCamera != camera)
+                BindPlayScene(_playSession, source, null, -1, aspectRatio);
+            throw;
+        }
+    }
+
+    internal bool PlayCheckpoint(bool resume, float aspectRatio)
+    {
+        if (!PlayHasCharacter) return false;
+        var candidate = IntPtr.Zero;
+        try
+        {
+            if (resume)
+            {
+                candidate = OpenPlayWorld(true);
+                var active = Guid.Parse(Marshal.PtrToStringUTF8(GameplayNative.WorldPlayActive(candidate))!);
+                var scene = _playProject!.Scenes.FirstOrDefault(s => s.Guid.Value == active && !s.AwaitingPayload)
+                    ?? throw new InvalidDataException("找不到存档场景");
+                ChangePlayScene(candidate, scene, null, aspectRatio);
+                GameplayNative.WorldPlayClose(_playSession);
+                _playSession = candidate;
+                candidate = IntPtr.Zero;
+                PlayLightMessage = "已继续试玩";
+            }
+            else
+            {
+                CapturePlayScene(true);
+                if (GameplayNative.WorldPlaySave(_playSession) == 0)
+                    throw new IOException(GameplayNative.WorldError);
+                PlayLightMessage = "检查点已保存";
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            PlayLightMessage = resume ? $"继续失败：{ex.Message}" : $"保存失败：{ex.Message}";
+            return false;
+        }
+        finally
+        {
+            if (candidate != IntPtr.Zero) GameplayNative.WorldPlayClose(candidate);
+        }
+    }
+
+    internal bool StepPlaySession(float aspectRatio)
+    {
+        ++PlaySceneStep;
+        if (!PlayGrounded || _portals.Length == 0) return false;
+        GameEntity? entered = null;
+        foreach (var portal in _portals)
+        {
+            var region = portal.GetTransform()!;
+            if (MathF.Abs(_playCharacterState[0] - region.PositionX) <= region.ScaleX * .5f &&
+                MathF.Abs(_playCharacterState[2] - region.PositionZ) <= region.ScaleZ * .5f &&
+                MathF.Abs(_playCharacterState[1] - region.PositionY) < 1f)
+            {
+                entered = portal;
+                break;
+            }
+        }
+        if (_enteredPortal == entered) return false;
+        _enteredPortal = entered;
+        if (entered == null) return false;
+        var camera = PlayCamera;
+        var target = entered.GetComponent<CrossSceneReferenceComponent>()?.Target.Value;
+        try
+        {
+            var destination = _playProject!.Scenes.Where(s => s != PlayScene && !s.AwaitingPayload)
+                .SelectMany(s => RuntimeSceneExporter.Enumerate(s.Entities)
+                    .Where(e => e.IsEnabled && e.EntityGuid.Value == target).Select(e => (Scene: s, Anchor: e)))
+                .SingleOrDefault();
+            if (destination.Anchor?.GetTransform() is not { } anchor)
+                throw new InvalidOperationException("传送区缺少有效的目标落点");
+            ChangePlayScene(_playSession, destination.Scene, anchor, aspectRatio);
+            PlayLightMessage = $"已到达 {destination.Scene.Name}";
+        }
+        catch (Exception ex)
+        {
+            PlayLightMessage = $"传送失败：{ex.Message}";
+        }
+        return PlayCamera != camera;
+    }
+
     // Play owns the Lua instances. begin_play runs synchronously inside creation, so
     // editing, scene activation and viewport re-sync must never attach a script.
-    internal void BeginPlay(Scene scene, string projectRoot, float aspectRatio)
+    internal void BeginPlay(Scene scene, string projectRoot, float aspectRatio, Transform? arrival = null)
     {
         if (IsPlaying) throw new InvalidOperationException("The scene is already playing");
         IsPlaying = true;
@@ -550,7 +784,9 @@ public sealed class SceneRuntimeSynchronizer
             PushTransforms(_live);
             var spawn = scene.Entities.FirstOrDefault(e => e.IsEnabled &&
                 e.GetComponent<EntityMetadata>()?.Tags.Contains(SceneDefaults.PlayerInitTag) == true);
-            var pose = spawn?.GetTransform() ?? IdentityTransform;
+            var pose = arrival ?? spawn?.GetTransform() ?? IdentityTransform;
+            _portals = _live.Where(e => e.IsEnabled && e.GetComponent<EntityMetadata>()?.Tags
+                .Contains("primal.play-portal") == true && e.GetTransform() != null).ToArray();
             var meshPath = PlayAssetPath(projectRoot, "robot_v1_play.mesh");
             var assetRoot = Path.GetDirectoryName(meshPath)!;
             var skeleton = Path.Combine(assetRoot, "robot_v1_play.skel");
@@ -755,14 +991,27 @@ public sealed class SceneRuntimeSynchronizer
         var normal = new Vector3(hit[3], hit[4], hit[5]);
         if (Vector3.Dot(normal, flight) > 0f) normal = -normal;
 
+        var light = _playOrbPrefab!.GetComponent<LightComponent>()!;
+        return CreatePlayLight(start, surface + normal * 0.28f, new(light.ColorR, light.ColorG, light.ColorB), PlayLightSteps);
+    }
+
+    private string? CreatePlayLight(Vector3 start, Vector3 target, Vector3 color, int remaining)
+    {
         uint entity = _bridge.CreateEntity(start.X, start.Y, start.Z);
         if (entity == NativeEngineBridge.InvalidEntityId) return "无法创建光球";
         var prefab = _playOrbPrefab!;
         BindSceneMesh(entity, prefab.GetComponent<MeshRendererComponent>()!);
         // The native renderer resolves an emitter by the mesh's full ECS identity.
         // Its proxy inherits the orb transform throughout flight.
+        var light = prefab.GetComponent<LightComponent>()!;
+        var instance = new LightComponent
+        {
+            LightType = LightType.Point, ColorR = color.X, ColorG = color.Y, ColorB = color.Z,
+            Range = light.Range, Intensity = light.Intensity, CastShadow = light.CastShadow,
+            Photometric = light.Photometric, UseEntityMeshAsEmitter = light.UseEntityMeshAsEmitter
+        };
         if (_bridge.TryGetRenderMeshEntityId(entity) is not { } mesh ||
-            _bridge.AddEntityLight(mesh, prefab.GetComponent<LightComponent>()!) == 0)
+            _bridge.AddEntityLight(mesh, instance) == 0)
         {
             _bridge.DestroyEntity(entity);
             return "无法创建光球或点光源";
@@ -771,7 +1020,7 @@ public sealed class SceneRuntimeSynchronizer
         var pose = prefab.GetTransform()!;
         _bridge.SetLocalTransform(entity, [start.X, start.Y, start.Z], [pose.RotationX, pose.RotationY, pose.RotationZ],
             [pose.ScaleX, pose.ScaleY, pose.ScaleZ]);
-        _playLights.Add(new PlayLightOrb(entity, start, surface + normal * 0.28f));
+        _playLights.Add(new PlayLightOrb(entity, start, target, color) { StepsRemaining = remaining });
         return null;
     }
 

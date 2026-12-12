@@ -98,6 +98,8 @@ for entry in "${SHADERS[@]}"; do
     done
 done
 
+"$GLSLANG" -V100 -DPRIMAL_FORWARD_HDR=1 Blit.frag -o SceneBlit.frag.spv
+
 "${PRIMAL_SHADER_PYTHON:-python3}" "$SCRIPT_DIR/../../../../../scripts/build_builtin_scene_shaders.py" \
     --vulkan-multilight "$SCRIPT_DIR/DeferredMultiLightArray.frag.spv"
 

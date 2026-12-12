@@ -63,7 +63,10 @@ def main():
                        "--record-frames", "2", "--record-every", "20"]
             env = dict(os.environ, PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0",
                        PRIMAL_TEST_PLAYER_GRAPH_ENTRY="scene-camera")
-            if mode:
+            if mode == 0:
+                # Match the editor's multi-light forward renderer in the Player fixture.
+                env["PRIMAL_WORLD_LIGHTS"] = "1"
+            else:
                 env.update(LUMEN_COMPARE_DIR=str(output / "passes"), LUMEN_COMPARE_FRAMES="21",
                            LUMEN_COMPARE_PASSES="DeferredLighting,ShadowFilter,LumenSSAO,FusionIndirect")
             with (work / f"{name}.log").open("wb") as log:

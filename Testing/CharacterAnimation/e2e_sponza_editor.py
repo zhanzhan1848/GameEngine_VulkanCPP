@@ -2,6 +2,7 @@
 """Exercise Play and Stop through the real macOS editor viewport."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -10,9 +11,10 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageStat
 from e2e_sponza_light_render import mean_wall_blue
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,22 +22,17 @@ sys.path.insert(0, str(ROOT / "Testing/RuntimeClockS0"))
 from editor_fixture import private_editor
 
 
-def check_lights(require, call, screenshot, authored, presets, window_input=None):
+def face_gallery(require, authored):
     spawn = next(entity for entity in authored if entity["name"] == "Player Init Point")
     floor = next(component["position"][1] for component in spawn["components"] if component["type"] == "Transform")
     require("entity.set-transform", entityGuid=spawn["entityGuid"], position=[8, floor, 0],
             rotationEuler=[0, math.pi / 2, 0])
+
+
+def check_lights(require, call, screenshot, wait_for, authored, presets, window_input=None):
+    face_gallery(require, authored)
     authored = require("scene.tree")["entities"]
     assert not call("run.cast-light")["ok"]
-
-    def wait_for(predicate, seconds):
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            state = require("run.launch", mode="surface")
-            if predicate(state):
-                return state
-            time.sleep(.12)
-        raise AssertionError(state)
 
     fixtures = {}
     for mode in presets:
@@ -113,6 +110,142 @@ def check_lights(require, call, screenshot, authored, presets, window_input=None
     return {"presets": fixtures, "states": spent, "rejection": rejected, "nextPlay": fresh}
 
 
+def check_world(require, call, screenshot, wait_for, window_input, initial, phase, project, saved):
+    slot = project.parent / ".Primal/Saves/play.slot"
+
+    def capture_input():
+        window_input("focus")
+        if require("run.launch", mode="surface")["inputCaptured"]:
+            return
+        window_input("click", ".4705", ".4764")  # Default viewport centre
+        wait_for(lambda s: s["inputCaptured"], 5)
+
+    def walk_to(scene):
+        capture_input()
+        window_input("key", "0", "1.0")  # A moves toward -Z. Crossing clears held keys.
+        return wait_for(lambda s: s["scene"] == scene and s["grounded"] and s["horizontalSpeed"] < .01, 45)
+
+    def check_hud(name, mana):
+        with Image.open(screenshot(name)) as shot:
+            pixels = shot.convert("RGB").load()
+            # The 90-point mana fill is rendered at 1x or 2x on macOS.
+            widths = [sum(pixels[x, 35 * scale] == (75, 185, 244) for x in range(12 * scale, 102 * scale))
+                      for scale in (1, 2)]
+            assert any(abs(width - .9 * mana * scale) <= 2 for scale, width in enumerate(widths, 1)), (name, widths)
+
+    if phase == "save":
+        face_gallery(require, initial)
+    else:
+        assert hashlib.sha256(slot.read_bytes()).hexdigest() == saved["slotSha256"]
+    camera = next(e for e in initial if e["name"] == "Checkpoint Author Camera")
+    require("sequence.new", name="Checkpoint Camera", durationFrames=24)
+    require("sequence.add-camera-cut", startFrame=0, endFrame=24, cameraEntityGuid=camera["entityGuid"])
+    require("sequence.set-frame", frame=0)
+    authored = require("scene.tree")
+    assets = require("asset.list", limit=500)
+    window_input("focus")
+    original = screenshot("author-default")
+    window_input("focus")
+    window_input("wheel", ".4705", ".4764")
+    before = screenshot("author-before")
+    with Image.open(original) as default, Image.open(before) as moved:
+        delta = ImageChops.difference(default.convert("RGB"), moved.convert("RGB"))
+        wheel_change = max(ImageStat.Stat(delta).mean)
+        assert wheel_change > 1, ("Author camera did not move", wheel_change)
+    assert require("scene.tree") == authored
+    start = require("run.launch", mode="surface", renderPreset=0)
+    assert start["scene"] == "Sponza" and start["mana"] == 100 and not start["lights"], start
+    assert start["hudActive"] and start["hasCharacter"] and start["playerIdentity"], start
+    window_input("focus")
+    wait_for(lambda s: s["sceneStep"] > 0, 15)
+    report = {"phase": phase, "start": start}
+    if phase == "save":
+        assert require("run.cast-light")["queued"]
+        gallery = wait_for(lambda s: len(s["lights"]) == 1 and s["lights"][0]["landed"], 15)
+        assert gallery["mana"] == 80 and 12.5 < gallery["lights"][0]["position"][0] < 13, gallery
+        check_hud("gallery-80", 80)
+        report["gallery"] = gallery
+        walk_to("Test Room")
+        window_input("key", "53", ".05")  # Esc releases the pointer for HUD input.
+        wait_for(lambda s: not s["inputCaptured"], 5)
+        window_input("click", ".617", ".393")  # Save
+        room = wait_for(lambda s: s["lightMessage"] == "检查点已保存", 10)
+    else:
+        check_hud("continue-ready", 100)
+        window_input("focus")
+        window_input("click", ".701", ".393")  # Continue
+        room = wait_for(lambda s: s["lightMessage"] == "已继续试玩", 45)
+        for key in ("playerPosition", "cameraPosition"):
+            assert math.dist(room[key], saved["room"][key]) < .01, room
+        for key in ("sceneGuid", "playerIdentity", "facing", "animationClip"):
+            assert room[key] == saved["room"][key], room
+
+    assert room["scene"] == "Test Room" and room["sceneGuid"] != start["sceneGuid"], room
+    assert room["playerIdentity"] == start["playerIdentity"] and room["hasCharacter"] and room["grounded"], room
+    assert not room["inputCaptured"] and room["hudActive"] and room["mana"] == 80 and not room["lights"], room
+    assert math.dist(room["playerPosition"], [0, 0, 0]) < .01 and abs(room["facing"] - math.pi / 2) < .01, room
+    assert room["playerEntityId"] != room["cameraEntityId"], room
+    assert room["cameraPosition"][0] < -.5 and abs(room["cameraPosition"][2]) < .01, room
+    check_hud("room-80", 80)
+    checkpoint = slot.read_bytes()
+    assert checkpoint.startswith(b"PRIMALS1")
+    report.update(room=room, slotSha256=hashlib.sha256(checkpoint).hexdigest())
+    if phase == "save":
+        capture_input()
+        window_input("key", "49", ".05")  # Space
+        report["airborne"] = wait_for(lambda s: not s["grounded"], 5)
+        rejected = call("run.checkpoint", action="save")
+        assert not rejected["ok"] and "着地" in rejected["error"]["hint"], rejected
+        report["rejected"] = wait_for(lambda s: s["lightMessage"] == rejected["error"]["hint"], 5)
+        screenshot("airborne-rejected")
+    else:
+        assert require("run.cast-light")["queued"]
+        lit = wait_for(lambda s: len(s["lights"]) == 1 and s["lights"][0]["landed"], 15)
+        assert lit["mana"] == 60 and abs(lit["lights"][0]["position"][0] - 3.72) < .02, lit
+        check_hud("room-60", 60)
+        returned = walk_to("Sponza")
+        gallery = saved["gallery"]
+        assert returned["inputCaptured"] and returned["hudActive"] and returned["mana"] == 60, returned
+        assert returned["sceneGuid"] == gallery["sceneGuid"] and returned["playerIdentity"] == room["playerIdentity"]
+        assert math.dist(returned["playerPosition"], gallery["playerPosition"]) < .01, returned
+        original, = gallery["lights"]
+        orb, = returned["lights"]
+        assert orb["landed"] and orb["color"] == original["color"] and orb["position"] == original["position"], orb
+        # The room and both process restarts must cost the gallery light zero scene ticks.
+        expiry = gallery["sceneStep"] + original["stepsRemaining"]
+        assert 0 < orb["stepsRemaining"] < original["stepsRemaining"], orb
+        assert returned["sceneStep"] + orb["stepsRemaining"] == expiry, returned
+        check_hud("gallery-60", 60)
+        expired = wait_for(lambda s: not s["lights"], 60)
+        assert expired["sceneStep"] >= expiry and expired["mana"] == 60, expired
+        screenshot("gallery-expired")
+        capture_input()  # Refocus and recapture only if the window deactivated while waiting.
+        window_input("key", "13", ".35")  # W
+        moved = wait_for(lambda s: s["playerPosition"][0] > returned["playerPosition"][0] + .02, 5)
+        window_input("key", "49", ".05")
+        jumped = wait_for(lambda s: not s["grounded"], 5)
+        wait_for(lambda s: s["grounded"], 5)
+        window_input("key", "12", ".05")  # Q
+        recast = wait_for(lambda s: s["mana"] == 40 and len(s["lights"]) == 1, 10)
+        check_hud("gallery-40", 40)
+        report.update(lit=lit, returned=returned, expiry=expiry, expired=expired, moved=moved, jumped=jumped, recast=recast)
+    assert slot.read_bytes() == checkpoint and (phase == "save" or report["slotSha256"] == saved["slotSha256"])
+    assert require("run.stop")["stopped"]
+    assert require("scene.tree") == authored and require("asset.list", limit=500) == assets
+    restored = screenshot("author-after")
+    with Image.open(before) as expected, Image.open(restored) as actual:
+        delta = ImageChops.difference(expected.convert("RGB"), actual.convert("RGB"))
+        # Recreating the Sponza meshes can change a few silhouette pixels.
+        restore_error = max(ImageStat.Stat(delta).mean)
+        assert restore_error < .1, ("Author camera drifted", restore_error, wheel_change)
+        report.update(wheelChange=wheel_change, authorRestoreError=restore_error)
+    require("sequence.set-frame", frame=0)
+    with Image.open(restored) as actual, Image.open(screenshot("author-explicit")) as expected:
+        assert ImageChops.difference(actual.convert("RGB"), expected.convert("RGB")).getbbox() is None
+    report.update(authorScene=authored["sceneGuid"], authorEntities=authored["entityCount"], assets=assets["total"])
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, required=True)
@@ -126,11 +259,51 @@ def main():
                         help="Replay selected light presets without repeating the project fixtures")
     parser.add_argument("--physical-input", action="store_true",
                         help="Focus the isolated macOS editor and cast with two Q presses and three HUD clicks")
+    parser.add_argument("--world-session", action="store_true",
+                        help="Use real macOS input to save once and continue twice in three isolated editor processes")
+    phases = ("save", "resume-1", "resume-2")
+    parser.add_argument("--world-phase", choices=phases, help="Retry a single world phase using the same --output")
     parser.add_argument("--open-air", action="store_true", help="Unload Sponza and cast in a scene with only a footing")
     parser.add_argument("--project-overrides", action="store_true", help="Load the project's own Lua, HUD and orb prefab")
     args = parser.parse_args()
     output = args.output.resolve()
     project = args.project.resolve()
+    if args.world_session and not args.world_phase:
+        results = {}
+        for phase in phases:
+            subprocess.run([sys.executable, str(Path(__file__).resolve()), "--world-phase", phase,
+                            "--project", str(project), "--editor", str(args.editor.resolve()),
+                            "--engine", str(args.engine.resolve()), "--cli", str(args.cli.resolve()),
+                            "--output", str(output)], check=True)
+            results[phase] = json.loads((output / phase / "summary.json").read_text())
+        assert len({result["pid"] for result in results.values()}) == len(phases)
+        (output / "summary.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return
+    if args.world_phase:
+        args.physical_input = True
+        fixture = output / "project"
+        saved = None
+        if args.world_phase == "save":
+            shutil.copytree(project.parent / "Scenes", fixture / "Scenes", dirs_exist_ok=True)
+            shutil.copy2(project, fixture)
+            if not (fixture / "Content").exists():
+                # Asset discovery writes missing .meta files. Clone on APFS to keep the source untouched.
+                subprocess.run(["cp", "-cR", project.parent / "Content", fixture / "Content"], check=True)
+            # A stable author camera exercises GUID remapping after native scene reconstruction.
+            scene = fixture / "Scenes" / (json.loads(project.read_text())["DefaultScene"] + ".scene")
+            doc = json.loads(scene.read_text())
+            doc["Entities"].append({"EntityGuid": "8d8804a2-2d5b-45bf-8962-a0e553a58767",
+                                    "Name": "Checkpoint Author Camera", "IsEnabled": True,
+                                    "Components": [{"$type": "transform", "Data": {"PositionY": 2, "PositionZ": 1,
+                                                                                   "RotationX": -.12}},
+                                                   {"$type": "camera", "Data": {"NearPlane": 0.8}}]})
+            scene.write_text(json.dumps(doc))
+        else:
+            saved = json.loads((output / "save/summary.json").read_text())
+        project = fixture / project.name
+        phase_dir = output / args.world_phase
+        phase_dir.mkdir(parents=True, exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix="run-", dir=phase_dir))
     if args.lights and not args.light_preset:
         for case in ("open-air", "project-overrides"):
             subprocess.run([sys.executable, str(Path(__file__).resolve()), f"--{case}", "--project", str(project),
@@ -215,6 +388,15 @@ def main():
                 require("editor.screenshot", path=str(path))
                 return path
 
+            def wait_for(predicate, seconds):
+                deadline = time.monotonic() + seconds
+                while time.monotonic() < deadline:
+                    state = require("run.launch", mode="surface")
+                    if predicate(state):
+                        return state
+                    time.sleep(.12)
+                raise AssertionError(state)
+
             def start(preset):
                 play = require("run.launch", mode="surface", renderPreset=preset)
                 assert play["playerEntityId"] != play["cameraEntityId"]
@@ -236,10 +418,7 @@ def main():
 
             initial = require("scene.tree")["entities"]
             if args.project_overrides:
-                marker = next(entity for entity in initial if entity["name"] == "Player Init Point")
-                floor = next(c["position"][1] for c in marker["components"] if c["type"] == "Transform")
-                require("entity.set-transform", entityGuid=marker["entityGuid"], position=[8, floor, 0],
-                        rotationEuler=[0, math.pi / 2, 0])
+                face_gallery(require, initial)
                 launched = require("run.launch", mode="surface", renderPreset=0)
                 assert launched["hudActive"] and launched["mana"] == 75, launched
                 assert require("run.cast-light")["queued"]
@@ -290,11 +469,18 @@ def main():
                     return subprocess.check_output([str(output / "window-input"), str(proc.pid), str(editor), *args],
                                                    text=True, timeout=10).strip()
 
-                presets = args.light_preset or (range(4) if args.lights else ())
-                summary = check_lights(require, call, screenshot, initial, presets,
-                                       input_event if args.physical_input else None)
-                (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
-                                                     encoding="utf-8")
+                if args.world_phase:
+                    summary = check_world(require, call, screenshot, wait_for, input_event, initial,
+                                          args.world_phase, project, saved)
+                    summary.update(pid=proc.pid, evidence=str(output))
+                else:
+                    presets = args.light_preset or (range(4) if args.lights else ())
+                    summary = check_lights(require, call, screenshot, wait_for, initial, presets,
+                                           input_event if args.physical_input else None)
+                report = json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
+                (output / "summary.json").write_text(report, encoding="utf-8")
+                if args.world_phase:
+                    (phase_dir / "summary.json").write_text(report, encoding="utf-8")
                 return
             assert not any(component["type"] == "Camera" for entity in initial for component in entity["components"])
             summary = {"withoutAuthorCamera": start(0), "presets": {}}
@@ -367,8 +553,15 @@ def main():
                 while not (output / "finish").exists() and time.monotonic() < deadline and proc.poll() is None:
                     time.sleep(0.25)
         finally:
-            proc.terminate()
-            proc.wait(timeout=15)
+            if args.world_phase and proc.poll() is None and sys.exc_info()[0] is None:
+                # The fixture is a private clone. After checking unsaved edits, save the
+                # clone so that the confirmation dialog does not block normal shutdown.
+                require("scene.save")
+                subprocess.run([str(output / "window-input"), str(proc.pid), str(editor), "quit"], check=True)
+                assert proc.wait(timeout=30) == 0
+            else:
+                proc.terminate()
+                proc.wait(timeout=15)
 
 
 if __name__ == "__main__":

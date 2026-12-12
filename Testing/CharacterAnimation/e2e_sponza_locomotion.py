@@ -34,8 +34,25 @@ def main():
     args = parser.parse_args()
 
     groups, floor_y, asset_sha = read_sponza(args.source)
-    scene_id = json.loads((args.project / "Sponza.primal").read_text())["DefaultScene"]
-    entities = json.loads((args.project / "Scenes" / f"{scene_id}.scene").read_text())["Entities"]
+    project = json.loads((args.project / "Sponza.primal").read_text())
+    scene_id = project["DefaultScene"]
+    room_id, = (key for key in project["Scenes"] if key != scene_id)
+    courtyard_doc, room_doc = (json.loads((args.project / "Scenes" / f"{key}.scene").read_text())
+                               for key in (scene_id, room_id))
+    assert courtyard_doc["Name"] == "Sponza" and room_doc["Name"] == "Test Room"
+    entities = courtyard_doc["Entities"]
+    for source, target, arrival in ((courtyard_doc, room_doc, "Player Init Point"),
+                                    (room_doc, courtyard_doc, "Gallery Arrival")):
+        pad, = (entity for entity in source["Entities"] for item in entity["Components"]
+                if "primal.play-portal" in item["Data"].get("Tags", []))
+        parts = {c["$type"]: c["Data"] for c in pad["Components"]}
+        assert parts["meshRenderer"]["BuiltinMesh"] == 2 and "collider" not in parts
+        landing, = (e for e in target["Entities"] if e["EntityGuid"] == parts["crossSceneReference"]["Target"])
+        assert landing["Name"] == arrival
+        if source is courtyard_doc:
+            gallery_pad = parts["transform"]
+        else:
+            gallery_arrival = next(c["Data"] for c in landing["Components"] if c["$type"] == "transform")
     solids = {entity["Name"] for entity in entities for component in entity["Components"]
               if "primal.play-mesh-collision" in component["Data"].get("Tags", [])}
     vertices, indices = array("f"), array("I")
@@ -125,6 +142,15 @@ def main():
         wall = walk(courtyard, 1, 0, 420)[-1]
         assert 12.1 < wall["position"][0] < 13.1 and wall["grounded"] and wall["blocked"] and wall["speed"] < 0.1, wall
 
+        # From the return anchor, one short strafe reaches the dark gallery pad.
+        visitor = spawn(gallery_arrival["PositionX"], gallery_arrival.get("PositionZ", 0))
+        portal = walk(visitor, 0, -1, 28)[-1]
+        px, py, pz = portal["position"]
+        assert portal["grounded"] and not portal["blocked"], portal
+        assert abs(px - gallery_pad["PositionX"]) <= gallery_pad["ScaleX"] / 2
+        assert abs(pz - gallery_pad["PositionZ"]) <= gallery_pad["ScaleZ"] / 2
+        assert abs(py - gallery_pad["PositionY"]) < .02
+
         column_player = spawn(1.22, 0)
         blocked_column = walk(column_player, 0, 1, 80)[-1]
         assert 1.2 < blocked_column["position"][2] < 1.8 and blocked_column["speed"] < 0.1, blocked_column
@@ -157,7 +183,7 @@ def main():
 
         summary = {"assetSha256": asset_sha, "triangleCount": len(indices) // 3, "origin": origin, "wall": wall,
                    "column": blocked_column, "aroundColumn": round_column, "closedDoor": door,
-                   "exitBoundary": boundary, "stepHeight": raised - floor_y, "jumpPeakY": peak, "landStep": land + 1}
+                   "exitBoundary": boundary, "portal": portal, "stepHeight": raised - floor_y, "jumpPeakY": peak, "landStep": land + 1}
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(summary), flush=True)

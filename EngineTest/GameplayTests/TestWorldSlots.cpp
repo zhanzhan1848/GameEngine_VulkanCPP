@@ -14,6 +14,17 @@ void require(bool ok, const char* what) {
 }
 
 int main() {
+    float motor[] = {2,0,3, 1,0,0,0,0};
+    require(w::canCapturePhysics(false, false), "static world");
+    require(!w::canCapturePhysics(false, true), "ordinary box character is not reconstructible");
+    require(!w::canCapturePhysics(true, true, motor), "solver state still blocks capsule capture");
+    require(w::canCapturePhysics(false, true, motor, true), "stationary checkpoint");
+    motor[6] = 1;
+    require(!w::canCapturePhysics(false, true, motor, true), "pressing against a wall is not stationary");
+    require(w::canCapturePhysics(false, true, motor), "portal accepts walking");
+    motor[3] = 0;
+    require(!w::canCapturePhysics(false, true, motor), "airborne transfer cannot be reconstructed");
+
     const auto nonce=std::chrono::steady_clock::now().time_since_epoch().count();
     fs::path dir=fs::temp_directory_path()/("primal-world-slots-"+std::to_string(nonce));
     fs::create_directories(dir);

@@ -404,6 +404,7 @@ void shutdown()
 
     // Jolt 顺序：先销毁 PhysicsSystem（其 body 池引用 factory 注册的类型），再拆 factory。
     ws.characters.clear();
+    ws.joints.clear();
     ws.system.reset();
     ws.jobs_single.reset();
     ws.jobs_mt.reset();
@@ -1109,6 +1110,21 @@ bool character_step(u64 id, f32 dt, f32 dir_x, f32 dir_z, bool jump)
     if (ch.owner.is_valid())
         transform::set_position(ch.owner.transform(), { f32(feet.GetX()), f32(feet.GetY()), f32(feet.GetZ()) });
     return true;
+}
+
+bool can_rebuild_play_world(game_entity::entity_id player)
+{
+    auto& ws = state();
+    if (!ws.initialized || !ws.joints.empty() || ws.characters.size() != 1) return false;
+    const auto& avatar = ws.characters.begin()->second;
+    if (!avatar.motor || avatar.owner.get_id() != player) return false;
+
+    const auto& bodies = ws.system->GetBodyInterfaceNoLock();
+    bool static_only = true;
+    ws.bodies.for_each_ordered([&](u64, const body_entity_map::record& body) {
+        if (bodies.GetMotionType(body.jid) != JPH::EMotionType::Static) static_only = false;
+    });
+    return static_only;
 }
 
 bool character_get_state(u64 id, character_state& out)

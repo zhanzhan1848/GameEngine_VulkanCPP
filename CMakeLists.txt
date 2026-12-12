@@ -823,19 +823,25 @@ if(ENABLE_VULKAN AND TARGET Engine)
         VERBATIM)
     add_custom_target(VulkanSkinningShader DEPENDS "${skinning_shader_dir}/Skinning.comp.spv")
     # The overlay shares the final blit's fullscreen vertex shader.
-    set(overlay_spirv)
-    foreach(shader IN ITEMS Blit.vert Blit.frag UiOverlay.frag)
-        set(overlay_shader "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Forward/${shader}")
-        add_custom_command(OUTPUT "${overlay_shader}.spv"
-            COMMAND "${PRIMAL_SKINNING_GLSLANG}" -V100 "${overlay_shader}" -o "${overlay_shader}.spv"
-            DEPENDS "${overlay_shader}"
+    set(forward_spirv)
+    foreach(shader IN ITEMS DepthOnly.vert GBuffer.vert Blit.vert Blit.frag UiOverlay.frag)
+        set(forward_shader "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Forward/${shader}")
+        add_custom_command(OUTPUT "${forward_shader}.spv"
+            COMMAND "${PRIMAL_SKINNING_GLSLANG}" -V100 "${forward_shader}" -o "${forward_shader}.spv"
+            DEPENDS "${forward_shader}"
             VERBATIM)
-        list(APPEND overlay_spirv "${overlay_shader}.spv")
+        list(APPEND forward_spirv "${forward_shader}.spv")
     endforeach()
-    add_custom_target(VulkanUiOverlayShader DEPENDS ${overlay_spirv})
-    add_dependencies(Engine VulkanSkinningShader VulkanUiOverlayShader)
+    set(scene_blit "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Forward/SceneBlit.frag.spv")
+    add_custom_command(OUTPUT "${scene_blit}"
+        COMMAND "${PRIMAL_SKINNING_GLSLANG}" -V100 -DPRIMAL_FORWARD_HDR=1
+                "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Forward/Blit.frag" -o "${scene_blit}"
+        DEPENDS "${CMAKE_SOURCE_DIR}/Engine/Graphics/Vulkan/shaders/Forward/Blit.frag"
+        VERBATIM)
+    add_custom_target(VulkanForwardShaders DEPENDS ${forward_spirv} "${scene_blit}")
+    add_dependencies(Engine VulkanSkinningShader VulkanForwardShaders)
     if(TARGET PrimalPlayerWorldShaders)
-        add_dependencies(PrimalPlayerWorldShaders VulkanSkinningShader VulkanUiOverlayShader)
+        add_dependencies(PrimalPlayerWorldShaders VulkanSkinningShader VulkanForwardShaders)
     endif()
 endif()
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cook the default Play content and optionally assemble the reference Sponza project."""
+"""Cook the default Play content and optionally assemble Sponza with its connected test room."""
 
 import argparse
 from array import array
@@ -139,7 +139,7 @@ def make_project(reference, project, scratch):
         return {"EntityGuid": guid(key), "Name": name, "IsEnabled": True, "Components": components}
 
     entities = []
-    floor_material_guids = []
+    materials = {}
     solid_materials = {"bricks1", "arch1", "ceiling1", "floor1", "column_a1", "column_b1", "column_c1",
                        "details1", "Material__299", "Material__301", "vase1", "vase_round1"}
     for number, ((name, diffuse, normal), bodies) in enumerate(groups):
@@ -191,8 +191,7 @@ def make_project(reference, project, scratch):
                                                     "Settings": {}, "IsValid": True})
             save(material.with_suffix(".material.graph.json"), graph)
             material_guids = [mat_guid]
-        if name == "sponza:floor1":
-            floor_material_guids = material_guids
+        materials[name.removeprefix("sponza:")] = material_guids
         components = [component("transform"), component("meshRenderer", MeshGuid=guid(stem),
                       MaterialGuids=material_guids, CastShadow=True, ReceiveShadow=True)]
         if name.removeprefix("sponza:") in solid_materials:
@@ -210,7 +209,7 @@ def make_project(reference, project, scratch):
         entity("gallery-step", "Gallery Stone Step",
                component("transform", PositionX=2.8, PositionY=floor_y + 0.06, PositionZ=4.93,
                          ScaleX=2.4, ScaleY=0.12, ScaleZ=1.38),
-               component("meshRenderer", BuiltinMesh=2, MaterialGuids=floor_material_guids),
+               component("meshRenderer", BuiltinMesh=2, MaterialGuids=materials["floor1"]),
                component("collider", Shape=0, HalfX=1.2, HalfY=0.06, HalfZ=0.69, Layer=0)),
     ])
     # The exposed gallery edge has one raised stone threshold at X=-1.70..0.41.
@@ -223,10 +222,55 @@ def make_project(reference, project, scratch):
         entities.append(entity(f"gallery-boundary-{key}", label,
             component("transform", PositionX=x, PositionY=1.15, PositionZ=z),
             component("collider", Shape=0, HalfX=half_x, HalfY=1.25, HalfZ=0.10, Layer=0)))
-    scene = guid("scene")
+    # Arrivals face the casting wall and stand beside the pad, not inside it.
+    entities.append(entity("gallery-arrival", "Gallery Arrival",
+        component("transform", PositionX=8, PositionY=floor_y, RotationY=1.57079633)))
+    room = [
+        entity("room-spawn", "Player Init Point", component("transform", RotationY=1.57079633),
+               component("metadata", Tags=["primal.player-init"])),
+        entity("room-sun", "Sun", component("transform", RotationX=1.2),
+               component("light", LightType=0, Intensity=0.6, ColorR=1, ColorG=0.96, ColorB=0.87, CastShadow=True)),
+        entity("room-light", "Room Lantern", component("transform", PositionX=-1, PositionY=3, PositionZ=1.5),
+               component("light", LightType=1, Intensity=7, Range=8, ColorR=1, ColorG=0.76, ColorB=0.52,
+                         Photometric=True, CastShadow=True)),
+    ]
+    # Open skylight, with the interior wall faces at x=±4 and z=±3 metres.
+    for key, label, x, y, z, sx, sy, sz, material in (
+        ("floor", "Stone Floor", 0, -0.1, 0, 8.4, 0.2, 6.4, "floor1"),
+        ("east", "Casting Wall", 4.1, 2, 0, 0.2, 4, 6, "bricks1"),
+        ("west", "Entry Wall", -4.1, 2, 0, 0.2, 4, 6, "bricks1"),
+        ("north", "North Wall", 0, 2, 3.1, 8.4, 4, 0.2, "arch1"),
+        ("south", "South Wall", 0, 2, -3.1, 8.4, 4, 0.2, "arch1"),
+    ):
+        room.append(entity(f"room-{key}", label,
+            component("transform", PositionX=x, PositionY=y, PositionZ=z, ScaleX=sx, ScaleY=sy, ScaleZ=sz),
+            component("meshRenderer", BuiltinMesh=2, MaterialGuids=materials[material]),
+            component("collider", Shape=0, HalfX=sx / 2, HalfY=sy / 2, HalfZ=sz / 2, Layer=0)))
+    for side, z in (("Left", -1.85), ("Right", 1.85)):
+        room.append(entity(f"room-banner-{side}", f"{side} Crimson Banner",
+            component("transform", PositionX=3.985, PositionY=2.35, PositionZ=z, ScaleX=0.02, ScaleY=2.8, ScaleZ=0.82),
+            component("meshRenderer", BuiltinMesh=2, MaterialGuids=materials["fabric_a1"], CastShadow=False)))
+
+    # The visible pad defines the walk-in footprint. A collider would block the player.
+    for source, key, x, y, target, label in (
+        (entities, "gallery", 8, floor_y, "room-spawn", "Test Room"),
+        (room, "room", 0, 0, "gallery-arrival", "Sponza"),
+    ):
+        source.append(entity(f"{key}-portal", f"Portal to {label}",
+            component("transform", PositionX=x, PositionY=y + 0.006, PositionZ=-1.1, ScaleX=1, ScaleY=0.012, ScaleZ=0.7),
+            component("meshRenderer", BuiltinMesh=2, MaterialGuids=materials["fabric_d1"], CastShadow=False),
+            component("metadata", Tags=["primal.play-portal"]),
+            component("crossSceneReference", Target=guid(target), Label=label)))
+        source.append(entity(f"{key}-beacon", "Portal Beacon",
+            component("transform", PositionX=x, PositionY=y + 0.4, PositionZ=-1.1),
+            component("light", LightType=1, Intensity=36, Range=1.1, ColorR=0.1, ColorG=0.76, ColorB=1,
+                      Photometric=True, CastShadow=False)))
+
+    scene, room_id = guid("scene"), guid("test-room")
     save(scenes / f"{scene}.scene", {"SchemaVersion": 2, "$id": scene, "Name": "Sponza", "IsActive": True, "Entities": entities})
+    save(scenes / f"{room_id}.scene", {"SchemaVersion": 2, "$id": room_id, "Name": "Test Room", "IsActive": False, "Entities": room})
     save(project / "Sponza.primal", {"SchemaVersion": 2, "ProjectGuid": guid("project"), "Name": "Sponza",
-                                     "BuildConfig": "Debug", "DefaultScene": scene, "Scenes": [scene]})
+                                     "BuildConfig": "Debug", "DefaultScene": scene, "Scenes": [scene, room_id]})
     print(f"Sponza reference SHA-256 {source_hash}, identity transform, floor Y={floor_y:.6f}, "
           f"{sum(len(bodies) for _, bodies in groups)} original mesh parts")
 

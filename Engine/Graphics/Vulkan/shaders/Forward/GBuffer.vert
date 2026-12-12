@@ -46,11 +46,11 @@ layout(set = SET_GLOBAL, binding = 1) uniform SceneData {
 
 // T4.6.5 part 11: std140 layout trap. `uvec3 _pad` aligns to 16B boundary →
 // block becomes 92B (exceeds C++ PCGPushConsts 80B). `uint _pad[3]` is worse
-// (48B array). Trick: pack (use_instances + _pad[3]) into a single vec4,
-// giving exactly 64 + 16 = 80 bytes. Read .x as use_instances; .yzw unused.
+// (48B array). Pack the four uints as a uvec4 to match PCGPushConsts (80B).
+// Reading uint(1) as float produces a subnormal that may flush to zero.
 layout(push_constant) uniform PushConsts {
     mat4 transform;
-    vec4 _use_pad;  // .x = use_instances, .yzw = _pad[0..2]
+    uvec4 _use_pad;  // .x = use_instances, .yzw = _pad[0..2]
 } pc;
 #define use_instances _use_pad.x
 

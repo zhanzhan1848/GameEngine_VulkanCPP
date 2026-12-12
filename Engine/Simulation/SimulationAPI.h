@@ -186,6 +186,8 @@ bool character_remove(u64 id);
 /// <summary>设置移动意图（世界空间 XZ 方向；零向量=停止）。自动归一化。</summary>
 bool character_move_intent(u64 id, f32 dir_x, f32 dir_z);
 bool character_get_state(u64 id, character_state& out);
+// The viewport reconstructs a single swept capsule on static geometry.
+bool can_rebuild_play_world(game_entity::entity_id player);
 u64  body_create_mesh(const body_desc& d, const math::v3* vertices, u32 vcount,
                       const u32* indices, u32 icount);
 

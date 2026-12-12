@@ -7,6 +7,14 @@
     "properties": { "background": "#00000000" },
     "children": [
       {
+        "id": "manaPanel",
+        "type": "Panel",
+        "properties": {
+          "layoutMode": "anchor", "anchor": "left|top", "offset": "8,5",
+          "width": "98", "height": "39", "background": "#122334CC"
+        }
+      },
+      {
         "id": "manaLabel",
         "type": "Text",
         "properties": {
@@ -35,6 +43,24 @@
         }
       },
       {
+        "id": "saveCheckpoint",
+        "type": "Button",
+        "properties": {
+          "layoutMode": "anchor", "anchor": "right|top", "offset": "-72,48",
+          "width": "54", "height": "28", "text": "保存", "fontSize": "14",
+          "background": "#18364CED", "color": "#EFF9FFFF"
+        }
+      },
+      {
+        "id": "continueCheckpoint",
+        "type": "Button",
+        "properties": {
+          "layoutMode": "anchor", "anchor": "right|top", "offset": "-12,48",
+          "width": "54", "height": "28", "text": "继续", "fontSize": "14",
+          "background": "#18364CED", "color": "#EFF9FFFF"
+        }
+      },
+      {
         "id": "aimHorizontal",
         "type": "Panel",
         "properties": {
@@ -49,6 +75,15 @@
           "layoutMode": "anchor", "anchor": "hcenter|vcenter", "width": "2", "height": "13",
           "background": "#EFF9FFDD"
         }
+      },
+      {
+        "id": "messagePanel",
+        "type": "Panel",
+        "properties": {
+          "layoutMode": "anchor", "anchor": "left|right|bottom", "offset": "8,-10",
+          "height": "26", "background": "#00000000"
+        },
+        "bindings": [{ "path": "player.messageBackground", "property": "background" }]
       },
       {
         "id": "lightMessage",

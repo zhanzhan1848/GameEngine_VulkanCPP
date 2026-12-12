@@ -15,6 +15,7 @@ using PrimalEditor_Avalonia.Components;
 using PrimalEditor_Avalonia.Cli;
 using PrimalEditor_Avalonia.Content;
 using PrimalEditor_Avalonia.GameProject;
+using PrimalEditor_Avalonia.GameProject.Identifiers;
 using PrimalEditor_Avalonia.Native;
 using PrimalEditor_Avalonia.Sequence;
 using PrimalEditor_Avalonia.ViewModels;
@@ -471,24 +472,27 @@ public partial class EngineViewport3D : UserControl
         OnRenderFrameCore();
     }
 
-    private void AdvanceSimulationStep(WorldEditorViewModel world, float stepSeconds)
+    private bool AdvanceSimulationStep(WorldEditorViewModel world, float stepSeconds)
     {
-        world.SceneSynchronizer.StepPlayLights(stepSeconds);
+        var session = world.SceneSynchronizer;
+        session.StepPlayLights(stepSeconds);
         NativeEngineBridge.PipelineTick(stepSeconds);
         var forward = (_playKeys.Contains(Key.W) ? 1 : 0) - (_playKeys.Contains(Key.S) ? 1 : 0);
         var side = (_playKeys.Contains(Key.D) ? 1 : 0) - (_playKeys.Contains(Key.A) ? 1 : 0);
         var (sin, cos) = MathF.SinCos(_playViewYaw);
-        world.SceneSynchronizer.StepPlayCharacter(stepSeconds, sin * forward - cos * side,
+        session.StepPlayCharacter(stepSeconds, sin * forward - cos * side,
             cos * forward + sin * side, _playJumpPressed);
         _playJumpPressed = false;
         ++_playStep;
         RuntimeStepCompleted?.Invoke(_playStep, stepSeconds, world);
-        if (_playSequence is { } sequence)
+        if (_playSequence is { } sequence && ReferenceEquals(session.PlayScene, _playAuthorScene))
         {
-            int frame = EditorSimulationClock.SequenceFrame(_playStep, sequence.Fps, sequence.DurationFrames);
+            int sceneStep = (int)session.PlaySceneStep + 1;
+            int frame = EditorSimulationClock.SequenceFrame(sceneStep, sequence.Fps, sequence.DurationFrames);
             _playEvents?.Advance(frame);
-            world.SceneSynchronizer.ApplyPlaySequence(SequenceEvaluator.Evaluate(sequence, frame));
+            session.ApplyPlaySequence(SequenceEvaluator.Evaluate(sequence, frame));
         }
+        return session.StepPlaySession((float)_renderTargetWidth / _renderTargetHeight);
     }
 
     private void OnRenderFrameCore()
@@ -520,7 +524,12 @@ public partial class EngineViewport3D : UserControl
                 // The explicit step is the S0 trace's one-step/one-presentation mode.
                 int steps = _playStepSeconds.HasValue ? 1 : simulation.StepsDue(this, now);
                 for (int i = 0; i < steps; ++i)
-                    AdvanceSimulationStep(world, _playStepSeconds ?? EditorSimulationClock.StepSeconds);
+                {
+                    if (!AdvanceSimulationStep(world, _playStepSeconds ?? EditorSimulationClock.StepSeconds)) continue;
+                    // The remaining catch-up steps belong to the scene we just left.
+                    BindPlayView(world.SceneSynchronizer);
+                    break;
+                }
             }
             else if (canPresent && !simulation.HasPlayViewport && !NativeEngineBridge.PhysicsIsRunning())
                 NativeEngineBridge.PipelineTick(renderSeconds);
@@ -1448,13 +1457,7 @@ public partial class EngineViewport3D : UserControl
             pos.x += -dy * fx * dollySpeed;
             pos.y += -dy * fy * dollySpeed;
             pos.z += -dy * fz * dollySpeed;
-            // Roll over X axis is unused; the scene camera is rigid-body
-            // (rotation is encoded in its forward vector). Pass zeros.
-            NativeEngineBridge.SetEntityTransform(
-                _lookThroughSceneEntityId,
-                new[] { pos.x, pos.y, pos.z },
-                new[] { ori.x, ori.y, ori.z },
-                new[] { 1f, 1f, 1f });
+            NativeEngineBridge.SetEntityTransform(_lookThroughSceneEntityId, [pos.x, pos.y, pos.z], null, null);
         }
         // The editor camera underneath is left in place; orbit / pan on
         // the editor state continue so switching back is seamless.
@@ -1551,11 +1554,7 @@ public partial class EngineViewport3D : UserControl
             pos.x += fx * dollyAmount;
             pos.y += fy * dollyAmount;
             pos.z += fz * dollyAmount;
-            NativeEngineBridge.SetEntityTransform(
-                _lookThroughSceneEntityId,
-                new[] { pos.x, pos.y, pos.z },
-                new[] { ori.x, ori.y, ori.z },
-                new[] { 1f, 1f, 1f });
+            NativeEngineBridge.SetEntityTransform(_lookThroughSceneEntityId, [pos.x, pos.y, pos.z], null, null);
         }
         else
         {
@@ -1728,7 +1727,9 @@ public partial class EngineViewport3D : UserControl
     // Run → Render Surface uses the active viewport and a session-owned camera.
     private bool _runtimePreview;
     private WorldEditorViewModel? _playWorld;
-    private uint _previousSceneCamera;
+    private Scene? _playAuthorScene;
+    private EntityGuid _previousSceneCamera;
+    private float[]? _previousSceneCameraTrs;
     private uint _previousPassDebugView;
     private bool _previousEditorMode;
     private bool _playForward;
@@ -1767,9 +1768,28 @@ public partial class EngineViewport3D : UserControl
         if (!_playHud) return false;
         var consumed = UiRuntimeNative.PlayProcessPointer((float)(point.X * _renderTargetWidth / Bounds.Width),
             (float)(point.Y * _renderTargetHeight / Bounds.Height), phase, _playHudClicked, (uint)_playHudClicked.Length);
-        if (_playHudClicked[0] != 0 && Encoding.UTF8.GetString(_playHudClicked, 0, Array.IndexOf(_playHudClicked, (byte)0)) == "castLight")
-            _playWorld!.SceneSynchronizer.QueuePlayLight();
+        if (_playHudClicked[0] != 0)
+        {
+            switch (Encoding.UTF8.GetString(_playHudClicked, 0, Array.IndexOf(_playHudClicked, (byte)0)))
+            {
+                case "castLight": _playWorld!.SceneSynchronizer.QueuePlayLight(); break;
+                case "saveCheckpoint": PlayCheckpoint(resume: false); break;
+                case "continueCheckpoint": PlayCheckpoint(resume: true); break;
+            }
+        }
         return consumed != 0;
+    }
+
+    internal bool PlayCheckpoint(bool resume)
+    {
+        var session = _playWorld!.SceneSynchronizer;
+        var camera = session.PlayCamera;
+        bool success = session.PlayCheckpoint(resume, (float)_renderTargetWidth / _renderTargetHeight);
+        if ((success && resume) || session.PlayCamera != camera)
+            BindPlayView(session);
+        else
+            UpdatePlayHud(session);
+        return success;
     }
 
     private void UpdatePlayHud(SceneRuntimeSynchronizer session)
@@ -1787,6 +1807,7 @@ public partial class EngineViewport3D : UserControl
         {
             _playHudMessage = session.PlayLightMessage;
             UiRuntimeNative.PlaySetBinding("player.lightMessage", _playHudMessage ?? "");
+            UiRuntimeNative.PlaySetBinding("player.messageBackground", string.IsNullOrEmpty(_playHudMessage) ? "#00000000" : "#122334DE");
         }
         UiRuntimeNative.PlayLayout((uint)_renderTargetWidth, (uint)_renderTargetHeight,
             (float)(TopLevel.GetTopLevel(this)?.RenderScaling ?? 1));
@@ -1863,7 +1884,9 @@ public partial class EngineViewport3D : UserControl
         }
 
         Cli.SequenceCommands.Playback.Stop(rewind: false);
-        _previousSceneCamera = _lookThroughSceneEntityId;
+        var previousCamera = _lookThroughSceneEntityId;
+        _previousSceneCamera = previousCamera == 0 ? default :
+            vm.RuntimeEntityMap.Enumerate().FirstOrDefault(pair => pair.Value == previousCamera).Key;
         _previousEditorMode = NativeEngineBridge.PipelineIsEditorMode();
         _previousPassDebugView = NativeEngineBridge.PipelineGetPassDebugView();
         var synchronizer = vm.SceneSynchronizer;
@@ -1874,8 +1897,11 @@ public partial class EngineViewport3D : UserControl
         }
         try
         {
+            // Look-through navigation changes the native camera without editing the scene document.
+            _previousSceneCameraTrs = previousCamera == 0 ? null : NativeEngineBridge.GetEntityLocalTransform(previousCamera);
             var aspect = (float)_renderTargetWidth / _renderTargetHeight;
-            synchronizer.BeginPlay(scene, vm.Project.Path, aspect);
+            synchronizer.BeginPlaySession(scene, vm.Project, vm.Project.Path, aspect);
+            _playAuthorScene = scene;
             _playWorld = vm;
             if (synchronizer.PlayHasCharacter)
             {
@@ -1883,16 +1909,10 @@ public partial class EngineViewport3D : UserControl
                 if (UiRuntimeNative.PlayLoadDocument(File.ReadAllText(hudPath)) == 0)
                     throw new InvalidOperationException("无法加载试玩 HUD");
                 _playHud = true;
-                UpdatePlayHud(synchronizer);
             }
-            var forward = NativeEngineBridge.GetEntityOrientation(synchronizer.PlayPlayer);
-            _playYaw = MathF.Atan2(forward.x, forward.z);
-            _playPitch = 0.16f;
             _playBodyHeight = 1.8f;
             _playBodyWidth = 1.0f;
-            UpdatePlayCamera();
-
-            LookThroughCamera(synchronizer.PlayCamera);
+            BindPlayView(synchronizer);
             NativeEngineBridge.ClearDebugLines();
             NativeEngineBridge.PipelineSetPassDebugView(0);
             NativeEngineBridge.PipelineSetEditorMode(true);
@@ -1921,11 +1941,12 @@ public partial class EngineViewport3D : UserControl
         catch (Exception ex)
         {
             ClosePlayHud();
-            synchronizer.EndPlay();
+            synchronizer.EndPlaySession();
+            _playAuthorScene = null;
             _playWorld = null;
             NativeEngineBridge.PipelineSetEditorMode(_previousEditorMode);
             NativeEngineBridge.PipelineSetPassDebugView(_previousPassDebugView);
-            LookThroughCamera(_previousSceneCamera);
+            RestoreAuthorCamera(previousCamera);
             PlayStartError = ex.Message;
             ShowPlayHint(PlayStartError);
             Logger.Error($"[Run] Failed to start Play for '{scene.Name}'", ex);
@@ -1951,6 +1972,22 @@ public partial class EngineViewport3D : UserControl
         EngineTick.Simulation.Reset(_lastTimestamp);
         Logger.Info($"[Run] Play started, player={synchronizer.PlayPlayer}, camera={synchronizer.PlayCamera}, preset={vm.EditorRenderModeIndex}");
         return true;
+    }
+
+    private void BindPlayView(SceneRuntimeSynchronizer session)
+    {
+        _playKeys.Clear();
+        _playJumpPressed = false;
+        _playYaw = session.PlayFacing;
+        _playPitch = 0.16f;
+        // The viewport owns the HUD document. Resolve its bindings and the
+        // camera against the newly assembled player before the next draw.
+        _lookThroughSceneEntityId = session.PlayCamera;
+        NativeEngineBridge.SetEntityCameraAspectRatio(session.PlayCamera, (float)_renderTargetWidth / _renderTargetHeight);
+        UpdatePlayCamera();
+        UpdatePlayHud(session);
+        _lastTimestamp = Stopwatch.GetTimestamp();
+        EngineTick.Simulation.Reset(_lastTimestamp);
     }
 
     private void UpdatePlayCamera()
@@ -1994,6 +2031,19 @@ public partial class EngineViewport3D : UserControl
             [-bestPitch, bestYaw + MathF.PI, 0], [1, 1, 1]);
     }
 
+    private void RestoreAuthorCamera(uint entityId)
+    {
+        if (entityId != 0 && _previousSceneCameraTrs is { } saved &&
+            NativeEngineBridge.GetEntityLocalTransform(entityId) is { } current && !current.SequenceEqual(saved))
+        {
+            // Dolly changes position alone. Keep the native quaternion exact when the rotation matches.
+            var rotation = current.AsSpan(3, 3).SequenceEqual(saved.AsSpan(3, 3)) ? null : saved[3..6];
+            NativeEngineBridge.SetEntityLocalTransform(entityId, saved[..3], rotation, saved[6..]);
+        }
+        _previousSceneCameraTrs = null;
+        LookThroughCamera(entityId);
+    }
+
     /// <summary>退出 runtime 预览并恢复编辑器状态。未在预览中时为 no-op。</summary>
     public void EndRuntimePreview()
     {
@@ -2003,7 +2053,10 @@ public partial class EngineViewport3D : UserControl
         if (_playWindow != null) _playWindow.Deactivated -= OnPlayWindowDeactivated;
         _playWindow = null;
         ClosePlayHud();
-        _playWorld?.SceneSynchronizer.EndPlay();
+        var world = _playWorld!;
+        bool restoreAuthor = ReferenceEquals(world.ActiveScene, _playAuthorScene);
+        world.SceneSynchronizer.EndPlaySession(restoreAuthor);
+        _playAuthorScene = null;
         _playWorld = null;
         _playSequence = null;
         _playEvents = null;
@@ -2017,7 +2070,10 @@ public partial class EngineViewport3D : UserControl
             NativeEngineBridge.PipelineSetEditorMode(_previousEditorMode);
             NativeEngineBridge.PipelineSetPassDebugView(_previousPassDebugView);
         }
-        LookThroughCamera(_previousSceneCamera);
+        RestoreAuthorCamera(restoreAuthor ? world.RuntimeEntityMap.GetEntityId(_previousSceneCamera) ?? 0u : 0u);
+        SetPickerCandidates(world.GetPickerCandidates());
+        world.Properties.RefreshEntityContext(world.SelectedEntities.Length == 1
+            ? world.GetNativeEntityId(world.SelectedEntities[0]) : 0);
         SetEditorOverlaysVisible(true);
         Logger.Info("[Run] Play ended");
         RuntimePreviewEnded?.Invoke(this, EventArgs.Empty);

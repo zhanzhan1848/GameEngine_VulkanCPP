@@ -17,6 +17,29 @@ internal static class GameplayNative
     [DllImport(Library, CallingConvention = Cdecl)] internal static extern void ScriptEmitEntityEvent([MarshalAs(UnmanagedType.LPUTF8Str)] string name, uint entity);
     [DllImport(Library, CallingConvention = Cdecl)] private static extern uint ScriptStateTryGetPath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, [Out] byte[] output, uint capacity);
 
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern uint GetEntityAnimationState(
+        ulong entity, out float time, out float speed, out uint playing, out uint loop);
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern uint GetEntityAnimationCachedMatrices(
+        ulong entity, out IntPtr matrices);
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern IntPtr WorldPlayOpen(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string project,
+        [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string[] scenes, uint count,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string slot, int load);
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern void WorldPlayClose(IntPtr session);
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern IntPtr WorldPlayActive(IntPtr session);
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern int WorldPlayCapture(IntPtr session, string scene,
+        uint[] handles, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string[] ids, uint count,
+        ulong steps, [MarshalAs(UnmanagedType.LPUTF8Str)] string instances, int checkpoint);
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern int WorldPlaySave(IntPtr session);
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern IntPtr WorldPlaySnapshot(IntPtr session,
+        string scene, string player, [Out] float[] playerTransform, out ulong steps);
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern int WorldPlayRestore(IntPtr session, string scene,
+        uint[] handles, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string[] ids, uint count, int mana);
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern void WorldDiscardPendingState();
+    [DllImport(Library, CallingConvention = Cdecl)] internal static extern void WorldSetRestoringScripts(int active);
+    [DllImport(Library, CallingConvention = Cdecl)] private static extern IntPtr WorldStateLastError();
+    internal static string WorldError => Marshal.PtrToStringUTF8(WorldStateLastError()) ?? "无法恢复世界状态";
+
     internal static int PlayerInteger(uint entity, string key)
     {
         var path = $"entities.{entity}.{key}";

@@ -2,11 +2,8 @@
 
 // T4.6.5 part 3 — Vulkan port of Forward/DeferredLighting.metal fragmentBlit
 //
-// Copy the tone-mapped LDR output to the swapchain.
-//
-// ToneMappingPass is the sole HDR -> LDR conversion in StandardRenderPipeline.
-// Applying exposure, ACES, and gamma here as well double-tonemaps the image and
-// lifts most midtones close to white.
+// Blit copies the output of ToneMappingPass. SceneBlit receives linear
+// forward lighting and uses the same display transform as Metal fragmentBlit.
 // Entry point: main
 //
 // Descriptor layout (matches blit_set_layout_, cpp:562-565):
@@ -26,5 +23,9 @@ layout(location = 0) out vec4 outColor;
 
 void main() {
     vec3 color = texture(sampler2D(inputTex, inputSamp), inUv).rgb;
+#ifdef PRIMAL_FORWARD_HDR
+    vec3 x = max(color, vec3(0.0)) * 1.2;
+    color = pow(clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0), vec3(1.0 / 2.2));
+#endif
     outColor = vec4(color, 1.0);
 }

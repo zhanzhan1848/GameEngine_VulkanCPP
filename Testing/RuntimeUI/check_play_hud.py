@@ -185,6 +185,11 @@ def main():
             assert pointer(x, y, 1) == (True, b"")
             assert pointer(x, y, 2) == (True, b"castLight")
             assert pointer(x, y, 2) == (True, b"")
+            for offset, button in ((99, b"saveCheckpoint"), (39, b"continueCheckpoint")):
+                x, y = width - offset * scale, 62 * scale
+                assert pointer(x, y, 1) == (True, b"")
+                assert pointer(x, y, 2) == (True, button)
+                assert pointer(x, y, 2) == (True, b"")
         assert lib.UiLayoutPassCount() == designer_passes
         assert lib.UiGetNodeRect(b"actionBtn", *map(c.byref, rect))
         assert [v.value for v in rect] == opened_rect

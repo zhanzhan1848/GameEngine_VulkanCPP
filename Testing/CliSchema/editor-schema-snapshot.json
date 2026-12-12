@@ -1,5 +1,5 @@
 {
-  "$version": "1ef848347ab6f48a",
+  "$version": "64943f22cab0e546",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -1652,6 +1652,20 @@
       "returns": "object"
     },
     {
+      "verb": "run.checkpoint",
+      "channel": "editor",
+      "description": "通过 Render Surface 试玩 HUD 的同一路径操作项目检查点。action 为 save 或 continue。save 要求角色静止且着地，continue 恢复槽中的场景、玩家世界位姿（米、弧度）、蓝量和光球。返回当前场景、该场景已提交的逻辑步数、玩家稳定身份和蓝量。未试玩或缺少角色控制器返回 NOT_READY，未知操作返回 INVALID_PARAMS。保存或恢复失败返回 ENGINE_ERROR，HUD 显示原因，原场景仍可玩，原有效槽保留。",
+      "example": "{\"action\":\"save\"}",
+      "params": [
+        {
+          "name": "action",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
       "verb": "run.export",
       "channel": "editor",
       "description": "导出运行时场景包（与 Run 按钮同一生成器，不启动进程）。portable=true 时把引用的 cooked mesh/纹理/脚本复制进包目录 _assets/，行内路径改写为包相对（_assets/…）——整个 portable 目录可 zip 分发，Player 解析顺序=包内相对→项目根，换机解压即跑（release S1 可搬移资源包）。返回包路径与资产清单（files=包相对路径数组，bytes=复制总字节；非 portable 为空）。无项目/无激活场景返回 NOT_READY。",
@@ -1668,7 +1682,7 @@
     {
       "verb": "run.launch",
       "channel": "editor",
-      "description": "按 mode 启动运行：window=导出运行时场景包并启动外部 PrimalPlayer（与工具栏 Run 按钮原路线相同）；world=导出整个项目，启动 Player，并以当前场景作为可切换、可存档的世界入口；fixed=同样外部 PrimalPlayer，但按 width/height 固定窗口分辨率且不可缩放（width/height 像素，16..8192，默认 1280x720）；surface=在编辑器视口创建默认玩家及独立跟随相机，并使用 RENDER 预设。renderPreset 可为 0..3（前向、延迟、延迟+阴影+AO、再加 GI），省略时沿用工具栏选择。surface Play 执行场景 Lua 和玩法规则，每个逻辑步后求值已打开的序列。返回试玩玩家和摄像机的运行时实体 ID，以及各自的世界位置（米）。默认资产或玩法规则装配失败返回 ENGINE_ERROR；再次 run.launch 复用试玩实体。record=true 时录制逐帧 PNG（frame_%04d.png）：window/fixed 由 player 进程内捕获（渲染帧与捕获帧 1:1，录满 recordFrames 自动退出，0=跟随窗口关闭）；surface 由编辑器侧逐帧捕获（PNG 编码含 GPU WaitIdle，捕获率低于帧率，立即返回）。recordMetrics=true 同时写逐帧亮度 CSV。产物目录 <project>/Captures/<scene>-<时间戳>/。无项目/无激活场景返回 NOT_READY；player 二进制缺失返回 ENGINE_ERROR。window/fixed 模式本命令立即返回启动结果，不等待 player 退出（用 pgrep 或 Captures 目录判断录制完成）；surface 模式用 run.stop 结束。",
+      "description": "按 mode 启动运行：window=导出运行时场景包并启动外部 PrimalPlayer（与工具栏 Run 按钮原路线相同）；world=导出整个项目，启动 Player，并以当前场景作为可切换、可存档的世界入口；fixed=同样外部 PrimalPlayer，但按 width/height 固定窗口分辨率且不可缩放（width/height 像素，16..8192，默认 1280x720）；surface=在编辑器视口创建默认玩家及独立跟随相机，并使用 RENDER 预设。renderPreset 可为 0..3（前向、延迟、延迟+阴影+AO、再加 GI），省略时沿用工具栏选择。surface Play 执行场景 Lua 和玩法规则，每个逻辑步后求值已打开的序列。返回当前试玩场景和逻辑步数、玩家稳定身份、玩家及相机的运行时实体 ID 和世界位置（米）。facing 为从世界 +Z 朝 +X 的偏航角（弧度），光球含世界位置、目标（米）、线性 RGB 和剩余逻辑步数。默认资产或玩法规则装配失败返回 ENGINE_ERROR；再次 run.launch 复用试玩实体。record=true 时录制逐帧 PNG（frame_%04d.png）：window/fixed 由 player 进程内捕获（渲染帧与捕获帧 1:1，录满 recordFrames 自动退出，0=跟随窗口关闭）；surface 由编辑器侧逐帧捕获（PNG 编码含 GPU WaitIdle，捕获率低于帧率，立即返回）。recordMetrics=true 同时写逐帧亮度 CSV。产物目录 <project>/Captures/<scene>-<时间戳>/。无项目/无激活场景返回 NOT_READY；player 二进制缺失返回 ENGINE_ERROR。window/fixed 模式本命令立即返回启动结果，不等待 player 退出（用 pgrep 或 Captures 目录判断录制完成）；surface 模式用 run.stop 结束。",
       "example": "{\"mode\":\"surface\",\"record\":true,\"recordFrames\":60,\"recordMetrics\":true}",
       "params": [
         {

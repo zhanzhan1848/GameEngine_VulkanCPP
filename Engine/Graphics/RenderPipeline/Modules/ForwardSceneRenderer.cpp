@@ -282,9 +282,7 @@ static std::vector<u8> LoadShaderSource(const char* filename, RHIPlatform platfo
         // magic mismatch 的来源。
         if (stage == ShaderStage::Compute) {
             std::string relPath = VULKAN_COMPUTE_SHADER_DIR + filename + ".spv";
-            std::string path = (platform == RHIPlatform::D3D12)
-                ? utils::ShaderRegistry::ResolveShaderPath(platform, relPath)
-                : ResolveShaderPath(relPath);
+            std::string path = utils::ShaderRegistry::ResolveShaderPath(platform, relPath);
             auto bytes = ReadFileToBytes(path);
             if (bytes.empty()) {
                 PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Failed to load compute SPIR-V: " << path << std::endl;
@@ -294,9 +292,7 @@ static std::vector<u8> LoadShaderSource(const char* filename, RHIPlatform platfo
         }
         const char* stageSuffix = (stage == ShaderStage::Vertex) ? ".vert" : ".frag";
         std::string relPath = VULKAN_SHADER_DIR + filename + stageSuffix + ".spv";
-        std::string path = (platform == RHIPlatform::D3D12)
-            ? utils::ShaderRegistry::ResolveShaderPath(platform, relPath)
-            : ResolveShaderPath(relPath);
+        std::string path = utils::ShaderRegistry::ResolveShaderPath(platform, relPath);
         auto bytes = ReadFileToBytes(path);
         if (bytes.empty()) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[ForwardSceneRenderer] Failed to load SPIR-V: " << path << std::endl;
@@ -1112,7 +1108,9 @@ void ForwardSceneRenderer::CreateShaders() {
     // 单入口镜像里不存在）。
     if (platform == RHIPlatform::Vulkan || platform == RHIPlatform::D3D12) {
         blit_vs_ = load("Blit", "main", ShaderStage::Vertex);
-        blit_ps_ = load("Blit", "main", ShaderStage::Pixel);
+        // The editor's multi-light pass writes linear HDR. StandardRenderPipeline
+        // already tone maps its own output and uses the ordinary Blit variant.
+        blit_ps_ = load(forward_multilight_ ? "SceneBlit" : "Blit", "main", ShaderStage::Pixel);
     } else {
         blit_vs_ = load("DeferredLighting", "vertexMain", ShaderStage::Vertex);
         blit_ps_ = load("DeferredLighting", "fragmentBlit", ShaderStage::Pixel);
@@ -3337,7 +3335,7 @@ bool ForwardSceneRenderer::SetScreenSpaceGIEnabled(bool enabled) {
 
 void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
                                     const math::m4x4& view_matrix,
-                                    const math::m4x4& proj_matrix,
+                                    const math::m4x4& camera_projection,
                                     const math::v3& camera_position,
                                     ResourceHandle backbuffer,
                                     u32 frame_index,
@@ -3365,6 +3363,16 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         }
     }
 
+    // A positive Vulkan viewport and the RHI's negative D3D12 viewport both
+    // map +Y to later rows. Convert the camera once, before forming VP and
+    // its inverse. Shadow projections and the screen-space HUD stay native.
+    const bool rasterYDown = device_->GetPlatform() == RHIPlatform::Vulkan ||
+                             device_->GetPlatform() == RHIPlatform::D3D12;
+    math::m4x4 proj_matrix = camera_projection;
+    if (rasterYDown) {
+        for (u32 column = 0; column < 4; ++column)
+            math::set_elem(proj_matrix, column, 1, -math::elem(proj_matrix, column, 1));
+    }
     u32 idx = frame_index % 3;
     for (const auto& mesh : mesh_infos_) {
         if (mesh.mesh) mesh.mesh->UpdateSkinning(device_, idx);
@@ -3626,7 +3634,7 @@ void ForwardSceneRenderer::Render(RHICommandBuffer* cmd,
         sd.shadowMatrix1 = cached_shadow_vp_[1];
         sd.shadowParams = {0.0f, 50.0f, 0.0f, 0.0f};
         // NDC-to-image Y for world reconstruction and shadow projection in the dedicated pass.
-        if (multiLight) sd.shadowParams.w = device_->GetPlatform() == RHIPlatform::Vulkan ? 1.0f : -1.0f;
+        if (multiLight) sd.shadowParams.w = rasterYDown ? 1.0f : -1.0f;
         // TEMP DIAG: shadowParams.z = diag mode (PRIMAL_IOS_SHADOW_DIAG):
         // 1=binary shadow mask, 2=raw sampled map depth, 3=raw reprojection z.
         if (const char* diag = std::getenv("PRIMAL_IOS_SHADOW_DIAG"))
