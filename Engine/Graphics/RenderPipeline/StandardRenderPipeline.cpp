@@ -1856,7 +1856,9 @@ void StandardRenderPipeline::PollResourceSubmissions(u32 slot) {
 }
 
 void StandardRenderPipeline::InvalidateDiscardedSurfaceState() {
-    if (!recorded_surface_cache_ || !device_) return;
+    const bool recordedHZB = hzb_system_ && hzb_system_->HasValidHistory();
+    if (hzb_system_) hzb_system_->InvalidateHistory();
+    if ((!recorded_surface_cache_ && !recordedHZB) || !device_) return;
     const auto platform = device_->GetPlatform();
     if (platform != RHIPlatform::Vulkan && platform != RHIPlatform::D3D12) return;
     // Both backends advance resource states during encoding. Queue idle
@@ -1865,7 +1867,7 @@ void StandardRenderPipeline::InvalidateDiscardedSurfaceState() {
     requires_recording_rebuild_ = true;
     PRIMAL_LOG_STREAM(Error, "Render") << "Discarded "
         << (platform == RHIPlatform::Vulkan ? "Vulkan" : "D3D12")
-        << " Surface Cache recording requires pipeline recreation" << std::endl;
+        << " graphics recording requires pipeline recreation" << std::endl;
 }
 
 void StandardRenderPipeline::RejectNaniteRecording(u32 slot) {
@@ -1879,7 +1881,6 @@ void StandardRenderPipeline::RejectNaniteRecording(u32 slot) {
 
 void StandardRenderPipeline::DiscardResourceRecording(u32 slot) {
     InvalidateDiscardedSurfaceState();
-    if (hzb_system_) hzb_system_->InvalidateHistory();
     if (streaming_manager_) streaming_manager_->CancelDraw(slot);
     if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
     recorded_surface_cache_ = false;
@@ -1913,6 +1914,7 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         // another recording, resource recycling or a successful shutdown.
         if (recorded_surface_cache_ && surface_cache_pass_)
             surface_cache_pass_->InvalidateAtlasCompletionProof();
+        if (hzb_system_) hzb_system_->InvalidateHistory();
         requires_recording_rebuild_ = true;
         uncertain_submission_ = true;
         uncertain_slot_ = slot;

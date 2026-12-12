@@ -1851,10 +1851,15 @@ void TestVulkanDLSSRenderGraph::Run() {
         captureTarget = device_->CreateTexture(targetDesc);
     }
 
+    const auto beforePipelineFrame = pipeline_->GetFrameCount();
     pipeline_->RenderWithCommandBuffer(
         scene_, view_,
         captureTarget != handles::INVALID_RESOURCE ? captureTarget : backBuffer, targetDesc,
         cmd, frameIdx, cmdHandle, imageAvailable);
+    if (pipeline_->GetFrameCount() != beforePipelineFrame + 1 || !pipeline_->CanRecordFrame()) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "Vulkan pipeline did not record the frame";
+        std::_Exit(7);
+    }
 
     // T4.6.5 part 30.6 (X3 fix): StandardRenderPipeline's FinalBlit pass leaves
     // the backbuffer in COLOR_ATTACHMENT_OPTIMAL. Vulkan spec requires

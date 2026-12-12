@@ -451,7 +451,6 @@ public:
     // T4.6.5 part 35.2: total meshlet count for OOB validation in culling
     // shader's per-cluster bounds lookup. Returns 0 before first Execute().
     u32 GetTotalMeshletCount() const { return total_meshlet_count_; }
-    u32 GetCullingMeshletCount(const RenderSceneSnapshot& snapshot) const;
     // Returns the meshlet count only while the cluster map and global buffers
     // describe the supplied, complete scene snapshot.
     u32 GetCullingMeshletCount(const RenderSceneSnapshot& snapshot) const;
