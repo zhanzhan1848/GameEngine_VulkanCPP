@@ -22,6 +22,12 @@ using Triangle = std::array<Point, 3>;
 using Record = WorldSunBounds::value_type;
 
 constexpr size_t headerSize = 5;
+static_assert(CanPublishWorldSun(false, 0)); // Explicit cascade mode.
+static_assert(!CanPublishWorldSun(true, 0)); // Pending or rejected build.
+static_assert(!CanPublishWorldSun(true, headerSize));
+static_assert(!CanPublishWorldSun(true, kWorldSunGridRecords - 1));
+static_assert(CanPublishWorldSun(true, kWorldSunGridRecords)); // No optional triangle list.
+
 enum Result { BoundsClear, BoundsBlocked, TriangleClear, TriangleBlocked, Ambiguous, Dense, Outside };
 
 struct Coverage {
@@ -197,6 +203,7 @@ bool checkBoundsOnly(const std::vector<Triangle>& triangles, const math::m4x4& i
     grid[4][3] = 0;
     const auto width = static_cast<size_t>(grid[3][2]);
     grid.resize(headerSize + 2 * width * width);
+    if (!CanPublishWorldSun(true, grid.size()) || CanPublishWorldSun(true, grid.size() - 1)) return false;
     Coverage coverage{};
     std::mt19937 random(723923);
     std::uniform_real_distribution<float> uniform(-1.6f, 1.6f);

@@ -314,7 +314,7 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
                     [](auto handle){ return handle.IsValid(); })) {
         struct alignas(16) SunInfo { u32 owner[4]; math::m4x4 matrices[4]; };
         static_assert(sizeof(SunInfo) == 272);
-        SunInfo sun{{sun_index, world_light_records_[sun_index].identity[0], 4u, 0x43534d31u}, {}};
+        SunInfo sun{{sun_index, world_light_records_[sun_index].identity[0], 4u, 0u}, {}};
         std::copy_n(shadows.shadow_matrix, 4, sun.matrices);
         const char* gridOption = std::getenv("PRIMAL_VK_SUN_INTERVALS");
         bool useBounds = gridOption && std::strcmp(gridOption,"1")==0 && !surfaceDraw.HasWorldMaskedMaterials();
@@ -359,7 +359,10 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
                 }
             }
         }
-        const u64 boundBytes=useBounds ? world_sun_bounds_.size()*16 : 0;
+        const bool publishSun = CanPublishWorldSun(useBounds, world_sun_bounds_.size());
+        if (publishSun) sun.owner[3] = 0x43534d31u;
+        const u64 boundBytes = useBounds && publishSun
+            ? world_sun_bounds_.size() * sizeof(WorldSunBounds::value_type) : 0;
         const char* receiverOption=std::getenv("PRIMAL_VK_SUN_RECEIVER_CACHE");
         const char* screenOption=std::getenv("PRIMAL_VK_SUN_SCREEN_CACHE");
         const bool cacheRequested=(receiverOption && std::strcmp(receiverOption,"1")==0) ||
@@ -381,16 +384,16 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
                 slot.sun_info=buffer; slot.sun_capacity=sunAllocBytes; slot.sun_generation=0;
             }
         }
-        if (slot.sun_capacity>=sizeof(sun) && slot.sun_info != handles::INVALID_RESOURCE) {
-            if (device_->UpdateBufferData(slot.sun_info,&sun,sizeof(sun))) {
-                bool fits=bytes<=slot.sun_capacity;
-                if (fits && boundBytes && slot.sun_generation!=world_sun_bounds_generation_) {
-                    fits=device_->UpdateBufferData(slot.sun_info,world_sun_bounds_.data(),boundBytes,sizeof(sun));
-                    if (fits) slot.sun_generation=world_sun_bounds_generation_;
-                }
+        if (slot.sun_capacity >= bytes && slot.sun_info != handles::INVALID_RESOURCE) {
+            // Publish a generation only after its complete payload is in this
+            // frame slot. Failed uploads retain the no-owner binding above.
+            const bool upload = boundBytes && slot.sun_generation != world_sun_bounds_generation_;
+            if ((!upload || device_->UpdateBufferData(slot.sun_info, world_sun_bounds_.data(), boundBytes, sizeof(sun))) &&
+                device_->UpdateBufferData(slot.sun_info, &sun, sizeof(sun))) {
+                if (upload) slot.sun_generation = world_sun_bounds_generation_;
                 frame.sun_info = slot.sun_info;
-                frame.sun_info_bytes = fits ? bytes : sizeof(sun);
-                if (fits && boundBytes && (sun.owner[2]>>8)!=0u) {
+                frame.sun_info_bytes = bytes;
+                if (boundBytes && (sun.owner[2]>>8)!=0u) {
                     frame.sun_cache_generation=world_sun_bounds_generation_;
                     frame.sun_entity=world_light_records_[sun_index].identity[0];
                     frame.sun_bias=world_light_records_[sun_index].cone_bias.y;
