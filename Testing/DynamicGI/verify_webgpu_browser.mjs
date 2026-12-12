@@ -16,6 +16,7 @@ import {
     buildFailureSummary,
     buildModeRunUrl,
     buildUnavailableSummary,
+    checkModeAdapter,
     classifyModeRunOutcome,
     classifyWebGPUAdapter,
     cleanupStaleChromeProfiles,
@@ -365,7 +366,7 @@ try {
                     pageExceptions,
                     fatalErrors,
                 }) => {
-                    let record;
+                    let record, modeAdapter;
                     try {
                         // Verify adapter availability inside this fresh isolated Chrome process.
                         await command('Page.navigate', {url: `${baseUrl}/__probe.html`});
@@ -383,7 +384,11 @@ try {
                                 allowSoftwareCompatBoundary,
                             });
                         } else {
-                            const url = buildModeRunUrl(baseUrl, runSpec, {resolution, sppOverride});
+                            modeAdapter = checkModeAdapter(adapterInfo, modeProbe.adapter, requireHardware);
+                            const url = buildModeRunUrl(baseUrl, runSpec, {
+                                resolution, sppOverride,
+                                sponzaWorldGI: process.env.PRIMAL_WEBGPU_SPONZA_WORLD_GI === '1',
+                            });
                             await command('Page.navigate', {url});
 
                             const report = await until(async () => {
@@ -418,7 +423,7 @@ try {
                             });
                             record = classifyModeRunOutcome({
                                 runSpec,
-                                adapterClass,
+                                adapterClass: modeAdapter,
                                 sessionState,
                                 report,
                                 live,
@@ -443,6 +448,7 @@ try {
                         });
                     }
 
+                    if (modeAdapter) record.modeAdapter = modeAdapter;
                     allConsoleLines.push(...consoleLines.map(line => `[${runKey}] ${line}`));
                     allPageExceptions.push(...pageExceptions.map(line => `[${runKey}] ${line}`));
                     allValidationErrors.push(...validationErrors.map(line => `[${runKey}] ${line}`));

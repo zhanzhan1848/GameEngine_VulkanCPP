@@ -18,6 +18,7 @@ import {
     buildModeRuns,
     buildSoftwareCompatSummary,
     buildUnavailableSummary,
+    checkModeAdapter,
     classifyModeRunOutcome,
     classifyWebGPUAdapter,
     cleanupStaleChromeProfiles,
@@ -128,6 +129,13 @@ test('buildModeRuns covers mode 12 three tiers (256/128/64 spp) and mode 11 Spon
     assert.equal(runs[0].expectedSpp, 256);
     assert.equal(runs[3].mode, 11);
     assert.equal(runs[3].scene, 'sponza');
+    for (const run of runs) {
+        const base = 'http://127.0.0.1:9';
+        assert.equal(new URL(buildModeRunUrl(base, run)).searchParams.get('world_gi'), null);
+        const p1 = new URL(buildModeRunUrl(base, run, {sponzaWorldGI: true}));
+        assert.equal(p1.searchParams.get('world_gi'), run.mode === 11 ? '1' : null);
+        assert.equal(p1.searchParams.get('tier'), run.tier);
+    }
 });
 
 test('parseVerifyBrowserArgs supports single-tier diagnostic 256x144 + low spp', () => {
@@ -796,6 +804,18 @@ test('finalizeAdapterVerificationSummary handles softwareBoundaryExceeded summar
     assert.equal(passedSummary.mode11SponzaVerified, 1);
 });
 
+test('each isolated mode must use the preflight adapter and reject fallback on a hardware run', () => {
+    const hardware = {info: {description: 'NVIDIA GPU', device: '1'}, isFallbackAdapter: false};
+    const software = {info: {description: 'SwiftShader'}, isFallbackAdapter: true};
+    assert.equal(checkModeAdapter(hardware, {...hardware}, true).adapterKind, 'hardware');
+    assert.equal(checkModeAdapter(software, software, false).adapterKind, 'software');
+    assert.throws(() => checkModeAdapter(hardware, null, true), /requires hardware/);
+    assert.throws(() => checkModeAdapter(hardware, software, true), /requires hardware/);
+    assert.throws(() => checkModeAdapter(hardware, {...hardware, isFallbackAdapter: true}, true), /requires hardware/);
+    assert.throws(() => checkModeAdapter(hardware, software, false), /changed/);
+    assert.throws(() => checkModeAdapter(hardware, {info: {...hardware.info, device: '2'}}, true), /changed/);
+});
+
 test('verify_webgpu_browser.mjs does not reference undefined consoleLogs identifier', async () => {
     const scriptPath = join(dirname(fileURLToPath(import.meta.url)), 'verify_webgpu_browser.mjs');
     const src = await readFile(scriptPath, 'utf8');
@@ -1236,13 +1256,17 @@ test('Windows Chrome args never force SwiftShader and hardware probe disables fa
     // P0 webgpu remains dispatch-gated; include_p0 keeps P1-only runs from occupying this job.
     assert.match(
         webgpuSection,
-        /if:\s*needs\.prepare\.outputs\.include_p0 == 'true' && needs\.prepare\.outputs\.webgpu_browser_available == 'true'/,
+        /if:\s*always\(\) && !cancelled\(\) && needs\.build-wasm\.result == 'success' && needs\.prepare\.outputs\.include_p0 == 'true' && needs\.prepare\.outputs\.webgpu_browser_available == 'true'/,
     );
     assert.match(webgpuSection, /runs-on:\s*\[self-hosted,\s*Windows,\s*X64,\s*D3D12,\s*Vulkan\]/);
     assert.match(webgpuSection, /group:\s*d3d12-runner/);
     assert.match(webgpuSection, /cancel-in-progress:\s*false/);
     assert.match(webgpuSection, /--preflight/);
     assert.match(webgpuSection, /--require-hardware/);
+    assert.match(webgpuSection, /needs: \[prepare, build-wasm, windows-gpu\]/);
+    assert.match(wfText, /p1-windows-gpu:\n    needs: \[prepare, webgpu-browser\]/);
+    assert.match(wfText, /p1-webgpu-browser:\n    needs: \[prepare, build-wasm, p1-windows-gpu\]/);
+    assert.match(wfText, /PRIMAL_WEBGPU_SPONZA_WORLD_GI: '1'/);
     assert.match(winGpuSection, /group:\s*d3d12-runner/);
     assert.match(winGpuSection, /cancel-in-progress:\s*false/);
     assert.match(aggSection, /if:\s*always\(\)/);

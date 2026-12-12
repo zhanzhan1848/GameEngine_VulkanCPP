@@ -319,12 +319,14 @@ export function parseVerifyBrowserArgs(argv = [], {env = process.env} = {}) {
 }
 
 export function buildModeRunUrl(baseUrl, runSpec, {
+    sponzaWorldGI = false,
     resolution = null,
     sppOverride = null,
 } = {}) {
     const url = new URL(`${baseUrl}/wasm.html`);
     url.searchParams.set('mode', String(runSpec.mode));
     url.searchParams.set('tier', String(runSpec.tier));
+    if (runSpec.mode === 11 && sponzaWorldGI) url.searchParams.set('world_gi', '1');
     const res = runSpec.resolution
         ? parseResolution(runSpec.resolution)
         : (typeof resolution === 'string' ? parseResolution(resolution) : resolution);
@@ -366,6 +368,22 @@ export function classifyWebGPUAdapter(adapterInfo) {
         adapterName,
         qualificationStatus: isSoftware ? 'software_only' : 'hardware',
     };
+}
+
+// Each mode starts a new browser. A hardware preflight cannot certify a later process.
+export function checkModeAdapter(preflight, current, requireHardware) {
+    const expected = classifyWebGPUAdapter(preflight);
+    const actual = classifyWebGPUAdapter(current);
+    if (!current || (requireHardware && actual.adapterKind !== 'hardware')) {
+        throw new Error('WebGPU mode requires hardware, got ' + actual.adapterKind + ' ' + actual.adapterName);
+    }
+    const identity = ['vendor', 'architecture', 'device', 'description'];
+    if (actual.adapterKind !== expected.adapterKind || actual.adapterName !== expected.adapterName ||
+        identity.some(key => (current.info?.[key] || '') !== (preflight?.info?.[key] || ''))) {
+        throw new Error('WebGPU adapter changed between preflight and mode: ' +
+            expected.adapterName + ' -> ' + actual.adapterName);
+    }
+    return {...actual, isFallbackAdapter: Boolean(current.isFallbackAdapter), info: current.info || {}};
 }
 
 export function validateSessionAndReport(runSpec, {sessionState, report, validationErrors = []} = {}) {

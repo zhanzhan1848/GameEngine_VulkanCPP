@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -17,13 +18,15 @@ from Tools.RenderBaseline.expected_matrix import (
     phase_includes_p0,
     phase_includes_p1,
 )
-from Tools.RenderBaseline.p1_receipt import build_p1_windows_gpu_receipt, retarget_webgpu_receipt_as_p1
+from Tools.RenderBaseline.p1_receipt import (
+    build_p1_windows_gpu_receipt, retarget_webgpu_receipt_as_p1, main as p1_receipt_main,
+)
 from Tools.RenderBaseline.parser import (
     compute_frame_stats,
     parse_and_validate_receipt,
     validate_manifest,
 )
-from Tools.RenderBaseline import run_p0_local
+from Tools.RenderBaseline import run_p0_local, run_p1_local, run_p1_native
 from Tools.RenderBaseline.schema import (
     SCHEMA_VERSION,
     MetricStatus,
@@ -56,11 +59,11 @@ def make_valid_receipt(
 ):
     return {
         "schema_version": SCHEMA_VERSION,
-        "receipt_type": "run",
+        "receipt_type": "build" if job == "p1-prepare" else "run",
         "job": job,
         "status": status,
         "identity": {
-            "phase": "P0",
+            "phase": "P1" if job.startswith("p1-") else "P0",
             "sha": "b0d6c63b70adb5aa909da7521116e34a86e59489",
             "os": os_name,
             "backend": backend,
@@ -71,8 +74,8 @@ def make_valid_receipt(
             "tier": "high",
             "workload": "static_600f",
             "run_id": "run-001",
-            "input_fingerprint": "sha256:input123",
-            "artifact_fingerprint": "sha256:artifact123",
+            "input_fingerprint": "sha256:" + "a" * 64,
+            "artifact_fingerprint": "sha256:" + "b" * 64,
             "features": ["timestamp_query"],
             "limits": {"maxStorageBufferBindingSize": 134217728},
             "fallback": "none",
@@ -1748,12 +1751,19 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
         self.assertFalse(data["dispatch_inputs"]["run_windows_gpu"]["default"])
         self.assertFalse(data["dispatch_inputs"]["run_webgpu_browser"]["default"])
         self.assertIn("request_without_draw", data["negative_cases"])
+        self.assertIn("incomplete_nanite_page_draw_or_corrupt_page_control", data["negative_cases"])
+        windows = next(j for j in data["jobs"] if j["job"] == "p1-windows-gpu")
+        self.assertIn("p1_nanite_steps_verified", windows["required_evidence"])
         self.assertEqual(data["signoff"]["field"], "p1_signed_off")
         self.assertIn("p0_signed_off", data["signoff"]["must_not_affect"])
+        matrix = build_expected_matrix(sha=self.SHA, baseline_phase="P1", run_id="run-001")
+        self.assertEqual({j["job"]: j["required_evidence"] for j in data["jobs"]},
+                         {j["job"]: j["required_evidence"] for j in matrix["jobs"]})
 
     def test_p1_software_pass_does_not_flip_p0_signed_off(self):
         matrix = build_expected_matrix(
             sha=self.SHA,
+            run_id="run-001",
             macos_route_status="skipped_no_runner",
             windows_gpu_available=False,
             webgpu_browser_available=False,
@@ -1818,53 +1828,178 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
         md = render_markdown_summary(agg)
         self.assertIn("P1 Sign-Off", md)
 
-    def test_p1_signed_off_requires_both_hardware_gates(self):
-        matrix = build_expected_matrix(
-            sha=self.SHA,
-            macos_route_status="skipped_no_runner",
-            windows_gpu_available=True,
-            webgpu_browser_available=True,
-            baseline_phase="P1",
+    @staticmethod
+    def _nanite_log():
+        lines = ["71: [VulkanDevice] Picked physical device: NVIDIA GeForce GTX 1060 6GB",
+                 "71: [VulkanDevice] Initialized with validation layers enabled.",
+                 "71: [TestGPUCulling] visibility_buffer_ non-zero u32s: 392/4096"]
+        for lazy, empty in ((0, 268435456), (1, 0)):
+            for step, gen, digest, upload, visible, albedo in (
+                    (0, 1, 123, 1, 392, 1), (1, 1, 123, 1, 392, 1), (2, 1, 456, 1, 0, 0),
+                    (3, 1, 123, 1, 392, 1), (4, 2, 123, 5, 392, 1)):
+                lines.append(f"71: [P1Nanite] lazy={lazy} empty_bytes={empty} step={step} generation={gen} "
+                             f"page=1023 offset=268173312 bytes=192 source_digest=123 readback_digest={digest} "
+                             f"upload={upload} draw={step + 1} visible={visible} albedo_equal={albedo} allocations={gen}")
+        lines.append("1/1 Test #71: TestVulkanNaniteSmoke ............   Passed    1.18 sec")
+        return "\n".join(lines)
+
+    def _windows(self, **overrides):
+        args = dict(
+            sha=self.SHA, run_id="run-001", ctest_rc=0, d3d12_rc=0, vulkan_rc=0,
+            nanite_log=self._nanite_log(),
+            ctest_passed=["UnitP1OnDemandLifecycle", "UnitRHIResourceLedger",
+                          "UnitSurfaceCacheOptionalAtlases", "TestNaniteStreamingManager"],
+            d3d12_data={"pass": True, "adapter": "NVIDIA GeForce GTX 1060 6GB",
+                        "driver": "610", "adapter_kind": "hardware", "queue_frequency_hz": 1000,
+                        "samples_ms": [0.13, 0.15], "sample_count": 2, "p95_ms": 0.15},
+            vulkan_data={"pass": True, "adapter": "NVIDIA GeForce GTX 1060 6GB",
+                         "adapter_kind": "hardware", "device_type": "discrete_gpu",
+                         "driver_version": 123, "pixels_verified": 4096, "non_black_pixels": 4096},
         )
-        win = build_p1_windows_gpu_receipt(
-            sha=self.SHA,
-            run_id="run-p1",
-            unit_passed=2,
-            ctest_rc=0,
-            d3d12_rc=0,
-            adapter="NVIDIA GeForce GTX 1060 6GB",
-            adapter_kind="hardware",
+        args.update(overrides)
+        return build_p1_windows_gpu_receipt(**args)
+
+    def _browser_source(self):
+        summary = _make_browser_summary(adapter_kind="hardware", adapter_name="NVIDIA GeForce GTX 1060 6GB",
+                                        qualification_status="hardware")
+        for run in summary["runs"].values():
+            tier = run["tier"]
+            samples = {"high": 256, "balanced": 128, "constrained": 64}[tier]
+            run["report"].update(tier=tier.capitalize(), config={"bounceSamples": samples})
+            run["modeAdapter"] = {"adapterKind": "hardware", "isFallbackAdapter": False,
+                                  "adapterName": summary["adapterName"]}
+            if run["mode"] == 11:
+                run["report"].update(mode=11, scene="sponza", framesRendered=30, validationErrorCount=0,
+                                     deviceLost=False)
+            else:
+                run["report"].update(cpuRefRed=0.046228, onscreenR=0.046, offscreenR=0.046,
+                                     sealedR=0, multiShadowPages=7)
+        return build_webgpu_browser_receipt(
+            summary=summary, wasm_manifest={"sha": self.SHA, "artifact_fingerprint": "sha256:" + "a" * 16},
+            sha=self.SHA, run_id="run-001", os_name="windows", require_hardware=True,
         )
-        web_src = make_valid_receipt(
-            job="webgpu-browser",
-            os_name="windows",
-            backend="webgpu",
-            adapter="NVIDIA GeForce GTX 1060 6GB",
-            adapter_kind="hardware",
-            status="passed",
-            metrics=[
-                build_metric(
-                    metric="mode12_tiers_verified",
-                    unit="count",
-                    source="verify_webgpu_browser.mjs",
-                    sample_count=3,
-                    statistic="count",
-                    value=3.0,
-                    status=MetricStatus.OK,
-                )
-            ],
-        )
-        web = retarget_webgpu_receipt_as_p1(web_src, sha=self.SHA)
-        agg = aggregate_reports(matrix, self._p1_software_receipts() + [win, web])
+
+    def _aggregate(self, *receipts):
+        matrix = build_expected_matrix(sha=self.SHA, baseline_phase="P1", run_id="run-001")
+        return aggregate_reports(matrix, self._p1_software_receipts() + list(receipts))
+
+    def test_p1_hardware_smoke_is_not_native_candidate_signoff(self):
+        web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
+        agg = self._aggregate(self._windows(), web)
         self.assertFalse(agg["overall_passed"])  # P0 excluded
-        self.assertTrue(agg["p1_overall_passed"])
+        self.assertTrue(agg["p1_overall_passed"], agg["rows"])
+        self.assertTrue(agg["p1_hardware_smoke_passed"])
         self.assertFalse(agg["p0_signed_off"])
-        self.assertTrue(agg["p1_signed_off"])
-        self.assertEqual(agg["p1_signoff_blockers"], [])
+        self.assertFalse(agg["p1_signed_off"])
+        self.assertTrue(any("native" in reason for reason in agg["p1_signoff_blockers"]))
+        self.assertFalse(self._aggregate(web)["p1_hardware_smoke_passed"])
+
+    def test_p1_browser_requires_original_identity_and_six_distinct_runtime_reports(self):
+        for key, wrong in [("sha", "0" * 40), ("run_id", "other"), ("os", "linux"),
+                           ("diagnostic_config", True), ("adapter_kind", "software")]:
+            source = self._browser_source()
+            source["identity"][key] = wrong
+            rec = retarget_webgpu_receipt_as_p1(source, sha=self.SHA, run_id="run-001")
+            self.assertEqual(rec["status"], "failed", key)
+            self.assertEqual(rec["identity"][key], wrong)
+        for modify in (
+            lambda rec: rec["mode_results"].pop("mode11_high"),
+            lambda rec: rec["mode_results"]["mode11_high"].update(status="unavailable"),
+            lambda rec: rec["identity"]["verified_mode_configs"][-1].update(reported_tier="high"),
+            lambda rec: rec["identity"]["verified_mode_configs"][-1].update(reported_spp=None),
+            lambda rec: rec["identity"]["verified_mode_configs"][0].pop("mode_adapter"),
+            lambda rec: rec["identity"]["verified_mode_configs"][0]["mode_adapter"].update(isFallbackAdapter=True),
+            lambda rec: rec["identity"]["verified_mode_configs"][-1]["mode_adapter"].update(adapterName="other"),
+            lambda rec: rec["identity"]["verified_mode_configs"][-1]["observation"].update(framesRendered=1),
+            lambda rec: rec["identity"]["verified_mode_configs"][-1]["observation"].update(mode=12),
+            lambda rec: rec["identity"]["verified_mode_configs"][-1]["observation"].update(deviceLost=True),
+            lambda rec: rec["identity"]["verified_mode_configs"][0]["observation"].pop("onscreenR"),
+            lambda rec: rec["identity"]["verified_mode_configs"][0]["observation"].update(sealedR=1),
+            lambda rec: rec["identity"]["verified_mode_configs"][0].update(reported_spp=8),
+            lambda rec: rec["identity"]["verified_mode_configs"][0].update(tier="balanced"),
+        ):
+            source = self._browser_source()
+            modify(source)
+            rec = retarget_webgpu_receipt_as_p1(source, sha=self.SHA, run_id="run-001")
+            self.assertEqual(rec["status"], "failed")
+        web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
+        del web["mode_results"]
+        self.assertFalse(self._aggregate(self._windows(), web)["p1_overall_passed"])
+
+    def test_p1_windows_smoke_requires_both_probes_and_complete_execution(self):
+        probes = self._windows()["probes"]
+        for overrides in (
+            {"ctest_passed": ["UnitRHIResourceLedger"]}, {"ctest_rc": 1}, {"d3d12_rc": 1},
+            {"ctest_passed": ["UnitP1OnDemandLifecycle", "UnitRHIResourceLedger"]},
+            {"vulkan_rc": 1}, {"vulkan_data": None}, {"d3d12_data": None},
+            {"vulkan_data": dict(probes["vulkan"], pixels_verified=4095)},
+            {"vulkan_data": dict(probes["vulkan"], adapter_kind="unknown")},
+            {"d3d12_data": dict(probes["d3d12"], samples_ms=[])},
+            {"d3d12_data": dict(probes["d3d12"], p95_ms=1.0)},
+        ):
+            self.assertEqual(self._windows(**overrides)["status"], "failed", overrides)
+        win = self._windows()
+        win["probes"]["vulkan"]["pixels_verified"] = 1
+        web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
+        self.assertFalse(self._aggregate(win, web)["p1_overall_passed"])
+
+    def test_p1_windows_nanite_requires_both_complete_draw_and_readback_sequences(self):
+        log = self._nanite_log()
+        for change, replacement in (
+            ("Passed", "Skipped"), ("validation layers enabled", "validation disabled"),
+            ("NVIDIA GeForce GTX 1060 6GB", "llvmpipe"), ("392/4096", "3/4096"),
+            ("[P1Nanite]", "[omitted]"), ("lazy=1", "lazy=0"), ("empty_bytes=0", "empty_bytes=1"),
+            ("step=1", "step=0"), ("generation=2", "generation=1"), ("bytes=192", "bytes=0"),
+            ("page=1023 offset=268173312", "page=1024 offset=268435456"),
+            ("step=1 generation=1 page=1023 offset=268173312", "step=1 generation=1 page=0 offset=0"),
+            ("source_digest=123", "source_digest=0"), ("readback_digest=123", "readback_digest=456"),
+            ("readback_digest=456", "readback_digest=123"), ("visible=0", "visible=392"),
+            ("draw=4 visible=392", "draw=4 visible=0"), ("albedo_equal=1", "albedo_equal=0"),
+            ("upload=1 draw=2", "upload=2 draw=2"), ("upload=5", "upload=1"), ("draw=5", "draw=4"),
+            ("allocations=2", "allocations=1"), ("draw=1", "draw=1 draw=1"), ("upload=5", "upload=?"),
+        ):
+            with self.subTest(change=change):
+                self.assertIn(change, log)
+                self.assertEqual(self._windows(nanite_log=log.replace(change, replacement, 1))["status"], "failed")
+        for invalid in ("", log + "\n" + log, log + "\n[Vulkan validation] ERROR: failed",
+                        log + "\nGPU fault", log + "\nVK_ERROR_DEVICE_LOST"):
+            self.assertEqual(self._windows(nanite_log=invalid)["status"], "failed")
+        win = self._windows()
+        win["metrics"] = [m for m in win["metrics"] if m["metric"] != "p1_nanite_steps_verified"]
+        web = retarget_webgpu_receipt_as_p1(self._browser_source(), sha=self.SHA, run_id="run-001")
+        self.assertFalse(self._aggregate(win, web)["p1_hardware_smoke_passed"])
+
+    def test_p1_windows_cli_reports_skipped_ctest_and_accepts_utf8_bom(self):
+        probes = self._windows()["probes"]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)
+            for name in ("d3d12", "vulkan"):
+                (path / name).write_text(json.dumps(probes[name]), encoding="utf-8-sig")
+            for status, log, rc in (("run", self._nanite_log(), 0), ("notrun", self._nanite_log(), 1),
+                                    ("run", "", 1)):
+                (path / "nanite.log").write_text(log, encoding="utf-8-sig")
+                (path / "ctest.xml").write_text(
+                    '<testsuite><testcase name="UnitRHIResourceLedger" status="run"/>'
+                    '<testcase name="UnitSurfaceCacheOptionalAtlases" status="run"/>'
+                    '<testcase name="TestNaniteStreamingManager" status="run"/>'
+                    f'<testcase name="UnitP1OnDemandLifecycle" status="{status}"/></testsuite>',
+                    encoding="utf-8",
+                )
+                self.assertEqual(p1_receipt_main([
+                    "windows-gpu", "--sha", self.SHA, "--run-id", "run-001",
+                    "--ctest-junit", str(path / "ctest.xml"), "--ctest-exit-code", "0",
+                    "--nanite-log", str(path / "nanite.log"),
+                    "--d3d12-json", str(path / "d3d12"), "--d3d12-exit-code", "0",
+                    "--vulkan-json", str(path / "vulkan"), "--vulkan-exit-code", "0",
+                    "--out", str(path / "output.json"),
+                ]), rc)
+                self.assertEqual(json.loads((path / "output.json").read_text())["status"],
+                                 "passed" if rc == 0 else "failed")
 
     def test_p1_negative_sha_mismatch_and_request_without_draw(self):
         matrix = build_expected_matrix(
             sha=self.SHA,
+            run_id="run-001",
             macos_route_status="skipped_no_runner",
             windows_gpu_available=False,
             webgpu_browser_available=False,
@@ -1941,30 +2076,233 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
         self.assertIn("request without draw", row2["reason"])
 
     def test_p1_hardware_software_fallback_blocks_signoff(self):
-        matrix = build_expected_matrix(
-            sha=self.SHA,
-            macos_route_status="skipped_no_runner",
-            windows_gpu_available=True,
-            webgpu_browser_available=False,
-            baseline_phase="P1",
-        )
-        soft = build_p1_windows_gpu_receipt(
-            sha=self.SHA,
-            run_id="run-p1",
-            unit_passed=2,
-            ctest_rc=0,
-            d3d12_rc=0,
-            adapter="Microsoft Basic Render Driver",
-            adapter_kind="hardware",  # spoofed; name forces software
-        )
-        # Force declared hardware with software name through receipt builder path that keeps kind.
-        soft["identity"]["adapter_kind"] = "hardware"
-        soft["identity"]["fallback"] = "none"
-        soft["status"] = "passed"
-        agg = aggregate_reports(matrix, self._p1_software_receipts() + [soft])
+        win = self._windows()
+        win["identity"]["adapter"] = "Microsoft Basic Render Driver"
+        agg = self._aggregate(win)
         self.assertFalse(agg["p1_signed_off"])
         win_row = next(r for r in agg["rows"] if r["job"] == "p1-windows-gpu")
         self.assertEqual(win_row["aggregate_status"], "adapter_mismatch")
+
+    def test_p1_rejects_unqualified_model_receipts(self):
+        matrix = build_expected_matrix(sha=self.SHA, run_id="run-001", baseline_phase="P1",
+                                       windows_gpu_available=False, webgpu_browser_available=False)
+        for change in (
+            lambda r: r.update(status="skipped"),
+            lambda r: r["identity"].update(phase="P0"),
+            lambda r: r["identity"].update(run_id="other"),
+            lambda r: r["identity"].update(artifact_fingerprint="sha256:p1-linux-vulkan"),
+            lambda r: r["metrics"][0].update(sample_count=0),
+            lambda r: r["metrics"][0].update(value=True),
+            lambda r: r["metrics"][0].update(value=float("inf")),
+            lambda r: r["metrics"][0].update(value="1"),
+            lambda r: r["metrics"][1].update(value=1),
+            lambda r: r["metrics"].append(dict(r["metrics"][0], metric="p1_page_requests")),
+        ):
+            receipts = self._p1_software_receipts()
+            change(receipts[-1])
+            self.assertFalse(aggregate_reports(matrix, receipts)["p1_overall_passed"])
+        receipts = self._p1_software_receipts()
+        self.assertFalse(aggregate_reports(matrix, receipts + receipts)["p1_overall_passed"])
+
+    def test_p1_local_coverage_rejects_missing_model_case_or_failed_process(self):
+        good = {"returncode": 0, "stdout": "\n".join(
+            f"[PASS] {case}" for cases in run_p1_local._CASES.values() for case in cases)}
+        self.assertTrue(all(r["status"] == "covered_model"
+                            for r in run_p1_local.model_coverage([good, good]).values()))
+        for bad in (dict(good, returncode=1), dict(good, stdout="")):
+            self.assertTrue(all(r["status"] == "failed"
+                                for r in run_p1_local.model_coverage([good, bad]).values()))
+
+
+class TestP1NativeCollector(unittest.TestCase):
+    @staticmethod
+    def _snapshots(sc=False, nanite=False):
+        def snapshot(event, ticket, completed):
+            row = dict(phase="P1", frame=ticket, event=event, ticket=ticket, completed_ticket=completed,
+                       sc_requested=sc, sc_effective=sc, nanite_requested=nanite, nanite_effective=nanite)
+            for name, lazy, capacity in [("sc", sc, 1024), ("nanite", nanite, 4096)]:
+                live = not lazy and event != "drained"
+                row[name] = dict(live_handles=int(live), live_bytes=capacity if live else 0,
+                                 retiring_handles=0, retiring_bytes=0, create_failures=0,
+                                 peak_in_flight_bytes=0 if lazy else capacity)
+            return row
+        return [snapshot("initialized", 0, 0), snapshot("submitted", 1, 0),
+                snapshot("submitted", 2, 0), snapshot("completed", 2, 2), snapshot("drained", 2, 2)]
+
+    @staticmethod
+    def _write(path, rows):
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    def test_native_trace_rejects_malformed_switches_completion_or_drain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.jsonl"
+            for mutate in (
+                lambda rows: rows.pop(0),
+                lambda rows: rows.pop(-1),
+                lambda rows: rows.pop(-2),
+                lambda rows: rows[1].update(sc_effective=True),
+                lambda rows: rows[1].update(nanite_requested=0),
+                lambda rows: rows[1].update(phase="P0"),
+                lambda rows: rows[1].update(ticket=2),
+                lambda rows: rows[2].update(frame=3),
+                lambda rows: rows[2].update(completed_ticket=3),
+                lambda rows: rows[3].update(completed_ticket=0),
+                lambda rows: rows[3].update(completed_ticket=1),
+                lambda rows: rows[3].update(ticket=1),
+                lambda rows: rows[-1].update(completed_ticket=1),
+                lambda rows: rows[-1]["sc"].update(retiring_handles=1),
+                lambda rows: rows[-1]["nanite"].update(live_bytes=1),
+                lambda rows: rows[2]["sc"].update(create_failures=1),
+                lambda rows: rows[0]["sc"].update(live_bytes=-1),
+                lambda rows: rows[0]["nanite"].pop("live_bytes"),
+                lambda rows: rows[2]["sc"].update(peak_in_flight_bytes=1),
+            ):
+                rows = self._snapshots()
+                mutate(rows)
+                self._write(path, rows)
+                with self.assertRaises(ValueError):
+                    run_p1_native.read_trace(path, "A", 2)
+            rows = self._snapshots(True, True)
+            rows.insert(1, {"event": "extra"})
+            self._write(path, rows)
+            self.assertEqual(run_p1_native.read_trace(path, "both", 2)["last_ticket"], 2)
+            with self.assertRaises(ValueError):
+                run_p1_native.read_trace(path, "both", 3)
+
+    def test_native_page_requests_alone_are_not_submitted_page_draws(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.jsonl"
+            rows = self._snapshots()
+            rows[2].update(page_requests=2, page_allocations=1, page_draws=0, page_fallbacks=1, pool_generation=1)
+            self._write(path, rows)
+            with self.assertRaisesRegex(ValueError, "submitted draw"):
+                run_p1_native.read_trace(path, "A", 2, page_draw=True)
+            rows[2]["page_draws"] = 1
+            self._write(path, rows)
+            observed = run_p1_native.read_trace(path, "A", 2, page_draw=True)
+            self.assertEqual(observed["nanite_pages"]["page_draws"], 1)
+            self.assertEqual(observed["page_payload_readback"], "unmeasured")
+
+    def test_native_v5_preserves_frozen_inputs_and_separates_sc_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shader = root / "Engine/Graphics/Vulkan/shaders/test.spv"
+            shader.parent.mkdir(parents=True)
+            cache = root / "Sponza_global_sdf.v3.cache"
+            for path in (root / "host", root / "Sponza.model", shader, cache):
+                path.write_bytes(b"fixture")
+            original_digest = run_p1_native.digest
+
+            def fixture_digest(path):
+                if path.name == "Sponza.model":
+                    return "b0c1f2d5e583508aab922c6e4c2c38cf2a564f952709f45827ac10d4c4757390"
+                return original_digest(path)
+
+            def fake_host(command, *, env, stdout, **kwargs):
+                self.assertEqual(env["PRIMAL_VK_WORLD_BOUNCE_SAMPLES"], "256")
+                self.assertEqual(env["PRIMAL_VK_WORLD_BOUNCE_SPACING"], "64")
+                self.assertEqual(env["PRIMAL_GI_FIXED_SCALE"], "0.25")
+                self.assertEqual(env["PRIMAL_SC_BUDGET"], "8")
+                self.assertEqual(env["SPONZA_TIMING_ONLY"], "1")
+                self.assertNotIn("SDF_REBAKE_V6", env)
+                isolated = Path(env["PRIMAL_SDF_CACHE_PATH"])
+                self.assertFalse(isolated.samefile(cache))
+                self.assertEqual(isolated.read_bytes(), cache.read_bytes())
+                stdout.write("[Part30.4] Loaded 3 meshes from Sponza.model\n[Part30.4] Scene proxies: 3\n"
+                             "[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080\n[Pipeline] render=1920x1080\n"
+                             "[WorldBounceReference] grid=30x17 cosine_samples=256 material=owner_card\n"
+                             f"[WorldLightFixture] loaded lights=1 file={env['PRIMAL_TEST_LIGHT_FILE']}\n"
+                             f"[OfflineSDFMerger] Loaded cache: {isolated} (108 MB)\n")
+                requested = env["PRIMAL_P1_SC"] == "1"
+                rows = self._snapshots(False, env["PRIMAL_P1_NANITE"] == "1")
+                if requested:
+                    stdout.write("[P1] sc_on_demand requested=1 effective=0 atlas_ledger_live=6 owner_live_handles=6\n")
+                for row in rows:
+                    row["sc_requested"] = requested
+                    if row["event"] != "drained":
+                        row["sc"]["live_handles"] = 6
+                self._write(Path(env["PRIMAL_P1_TRACE"]), rows)
+                return run_p1_native.subprocess.CompletedProcess(command, 0)
+
+            args = ["--binary", str(root / "host"), "--backend", "vulkan", "--v5", "--frames", "2",
+                    "--out", str(root / "result"), "--asset-dir", str(root), "--shader-root", str(root)]
+            with patch.object(run_p1_native, "git", side_effect=["a" * 40, ""]), \
+                 patch.object(run_p1_native, "digest", side_effect=fixture_digest), \
+                 patch.dict(os.environ, {"SDF_REBAKE_V6": "1", "PRIMAL_SC_BUDGET": "999"}), \
+                 patch.object(run_p1_native.subprocess, "run", side_effect=fake_host), redirect_stdout(io.StringIO()):
+                self.assertEqual(run_p1_native.main(args), 0)
+            report = json.loads((root / "result/report.json").read_text())
+            self.assertEqual(report["status"], "fallback_observed")
+            self.assertEqual(report["runs"]["SC"]["status"], "fallback_observed")
+            self.assertEqual(report["runs"]["both"]["status"], "fallback_observed")
+            self.assertEqual(set(report["candidate_minus_A_observed_max"]), {"Nanite"})
+            self.assertIn("--v5", report["rerun_command"])
+            self.assertEqual(report["sdf_sha256"], original_digest(cache))
+            self.assertFalse((root / "result/v5-sdf.cache").exists())
+            self.assertFalse(report["p1_signed_off"])
+
+    def test_native_rejects_missing_scene_switches_or_wrong_v5_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.jsonl"
+            for rows in (self._snapshots(), self._snapshots(True), self._snapshots(True, True)):
+                for row in rows:
+                    row["sc_effective"] = False
+                self._write(path, rows)
+                with self.assertRaises(ValueError):
+                    run_p1_native.read_trace(path, "SC", 2)
+        settings = {"PRIMAL_TEST_LIGHT_FILE": "sun", "PRIMAL_SDF_CACHE_PATH": "cache"}
+        metal = ("[TestModularPipeline] Loaded 1 lights from sun\n[OfflineSDFMerger] Loaded cache: cache\n"
+                 "[WorldBounceReference] grid=20x12 cosine_samples=256 material=owner_card\n"
+                 "[Pipeline] render=1280x720\n")
+        self.assertEqual(run_p1_native.v5_observation(metal, "metal", settings)["bounce_grid"], "20x12")
+        for marker in ("1 lights", "Loaded cache:", "20x12", "256", "1280x720"):
+            with self.assertRaises(ValueError):
+                run_p1_native.v5_observation(metal.replace(marker, "missing"), "metal", settings)
+
+    def test_native_requires_nonempty_scene_backend_and_clean_log(self):
+        log = "[TestModularPipeline] Loaded 2 meshes\n[TestModularPipeline] Added 3 proxies\n"
+        self.assertEqual(run_p1_native.scene_observation(log, "metal")["proxies"], 3)
+        for text, backend in [(log, "vulkan"), ("", "metal"), (log + "GPU fault", "metal"),
+                              (log + "[Vulkan validation] ERROR: bad barrier", "metal"),
+                              (log.replace("3 proxies", "0 proxies"), "metal")]:
+            with self.assertRaises(ValueError):
+                run_p1_native.scene_observation(text, backend)
+
+    def test_native_all_uses_separate_processes_and_reports_logical_deltas_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shader = root / "Engine/Graphics/Vulkan/shaders/test.spv"
+            shader.parent.mkdir(parents=True)
+            for path in (root / "host", root / "Sponza.model", shader):
+                path.write_bytes(b"test fixture")
+            def fake_host(command, *, env, stdout, **kwargs):
+                self.assertEqual(env["SPONZA_MAX_FRAMES"], "2")
+                self.assertEqual(env["RHI_TEST_PLATFORM"], "vulkan")
+                self.assertNotIn("GI_ALL_OFF", env)
+                stdout.write("[Part30.4] Loaded 3 meshes from Sponza.model\n[Part30.4] Scene proxies: 3\n")
+                self._write(Path(env["PRIMAL_P1_TRACE"]), self._snapshots(
+                    env["PRIMAL_P1_SC"] == "1", env["PRIMAL_P1_NANITE"] == "1"))
+                return run_p1_native.subprocess.CompletedProcess(command, 0)
+            args = ["--binary", str(root / "host"), "--backend", "vulkan",
+                    "--out", str(root / "result"), "--frames", "2", "--case", "all",
+                    "--asset-dir", str(root), "--shader-root", str(root)]
+            with patch.object(run_p1_native, "git", side_effect=["a" * 40, " M file"]), \
+                 patch.dict(os.environ, {"GI_ALL_OFF": "1"}), \
+                 patch.object(run_p1_native.subprocess, "run", side_effect=fake_host) as run, \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(run_p1_native.main(args), 0)
+                self.assertEqual(run.call_count, 4)
+            report = json.loads((root / "result/report.json").read_text())
+            self.assertEqual(report["status"], "observed")
+            self.assertFalse(report["p1_signed_off"])
+            self.assertTrue(report["worktree_dirty"])
+            self.assertEqual(report["performance"], "unmeasured")
+            self.assertEqual(report["candidate_minus_A_observed_max"]["Nanite"]["nanite"]["live_bytes"], -4096)
+            self.assertEqual(report["candidate_minus_A_observed_max"]["SC"]["nanite"]["live_bytes"], 0)
+            self.assertEqual(len({r["trace"] for r in report["runs"].values()}), 4)
+            report["runs"]["both"]["scene"]["meshes"] = 2
+            with self.assertRaises(ValueError):
+                run_p1_native.compare_to_baseline(report["runs"])
 
 
 if __name__ == "__main__":

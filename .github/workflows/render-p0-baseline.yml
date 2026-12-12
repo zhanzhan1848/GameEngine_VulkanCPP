@@ -29,6 +29,14 @@ on:
       - "Engine/Graphics/Nanite/**"
       - "EngineTest/UnitTests/RHI/**"
       - "EngineTest/UnitTests/CMakeLists.txt"
+      - "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp"
+      - "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp"
+      - "EngineTest/IntegrationTests/TestDawnSponza.cpp"
+      - "EngineTest/IntegrationTests/TestModularPipeline.cpp"
+      - "EngineTest/IntegrationTests/ResourceLifetimeCapture.h"
+      - "EngineTest/IntegrationTests/CMakeLists.txt"
+      - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp"
+      - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCachePageClear.comp"
       - "Testing/DynamicGI/**"
       - "Tools/RenderBaseline/**"
       - ".github/workflows/render-p0-baseline.yml"
@@ -43,6 +51,14 @@ on:
       - "Engine/Graphics/Nanite/**"
       - "EngineTest/UnitTests/RHI/**"
       - "EngineTest/UnitTests/CMakeLists.txt"
+      - "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp"
+      - "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp"
+      - "EngineTest/IntegrationTests/TestDawnSponza.cpp"
+      - "EngineTest/IntegrationTests/TestModularPipeline.cpp"
+      - "EngineTest/IntegrationTests/ResourceLifetimeCapture.h"
+      - "EngineTest/IntegrationTests/CMakeLists.txt"
+      - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp"
+      - "Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCachePageClear.comp"
       - "Testing/DynamicGI/**"
       - "Tools/RenderBaseline/**"
       - ".github/workflows/render-p0-baseline.yml"
@@ -70,7 +86,7 @@ jobs:
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Run P0/P1 Python schema/parser/aggregator & fault-injection tests
-        run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py -v
+        run: python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Testing/DynamicGI/test_bench_bounce.py -v
 
       - name: Run P0 WebGPU browser config unit tests
         run: node --test Testing/DynamicGI/test_verify_webgpu_browser.mjs
@@ -173,6 +189,7 @@ jobs:
               windows_gpu_available=win_avail,
               webgpu_browser_available=webgpu_avail,
               baseline_phase=phase,
+              run_id=os.environ["RUN_ID"],
           )
           Path("out/prepare/expected-matrix.json").write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
 
@@ -212,7 +229,7 @@ jobs:
                           status=MetricStatus.OK,
                       )
                   ],
-                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py -v",
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Testing/DynamicGI/test_bench_bounce.py -v",
               }
               Path("out/prepare/prepare-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
@@ -252,7 +269,7 @@ jobs:
                           status=MetricStatus.OK,
                       )
                   ],
-                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py -v",
+                  "rerun_command": "python3 -m unittest Tools/RenderBaseline/test_render_baseline.py Tools/RenderBaseline/test_p1_stress.py Testing/DynamicGI/test_bench_bounce.py -v",
               }
               Path("out/p1-prepare/p1-prepare-receipt.json").write_text(
                   json.dumps(p1_receipt, indent=2) + "\n", encoding="utf-8"
@@ -517,9 +534,10 @@ jobs:
           path: out/wasm-deploy/
           retention-days: 7
 
+  # Keep at most one pending job on the shared GPU even when a phase is skipped.
   webgpu-browser:
-    needs: [prepare, build-wasm]
-    if: needs.prepare.outputs.include_p0 == 'true' && needs.prepare.outputs.webgpu_browser_available == 'true'
+    needs: [prepare, build-wasm, windows-gpu]
+    if: always() && !cancelled() && needs.build-wasm.result == 'success' && needs.prepare.outputs.include_p0 == 'true' && needs.prepare.outputs.webgpu_browser_available == 'true'
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     concurrency:
       group: d3d12-runner
@@ -1069,7 +1087,7 @@ jobs:
       - name: Install Vulkan headers and Mesa lavapipe driver
         run: |
           sudo apt-get update
-          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers libx11-dev
 
       - name: Compile and run P1 lifecycle unit + lavapipe offscreen smoke
         run: |
@@ -1082,8 +1100,19 @@ jobs:
             -o out/p1-linux-vulkan/UnitRHIResourceLedger
           g++ -std=c++20 Tools/RenderBaseline/vulkan_lavapipe_offscreen_smoke.cpp -lvulkan \
             -o out/p1-linux-vulkan/LavapipeOffscreenSmoke
-          ./out/p1-linux-vulkan/UnitP1OnDemandLifecycle
-          ./out/p1-linux-vulkan/UnitRHIResourceLedger
+          g++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common \
+            EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp \
+            -o out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases
+          g++ -std=c++20 -O2 -DNDEBUG -pthread -I. -IEngine -IEngine/Common \
+            EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp \
+            Engine/Graphics/Nanite/NaniteStreamingManager.cpp \
+            Engine/Graphics/RHI/Core/RHIGarbageCollector.cpp \
+            -o out/p1-linux-vulkan/TestNaniteStreamingManager
+          set -o pipefail
+          ./out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases | tee out/p1-linux-vulkan/atlases.log
+          ./out/p1-linux-vulkan/TestNaniteStreamingManager | tee out/p1-linux-vulkan/streaming.log
+          ./out/p1-linux-vulkan/UnitP1OnDemandLifecycle | tee out/p1-linux-vulkan/lifecycle.log
+          ./out/p1-linux-vulkan/UnitRHIResourceLedger | tee out/p1-linux-vulkan/ledger.log
           ./out/p1-linux-vulkan/LavapipeOffscreenSmoke > out/p1-linux-vulkan/lavapipe-smoke.json
           cat out/p1-linux-vulkan/lavapipe-smoke.json
 
@@ -1093,9 +1122,15 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           python3 - <<'PY'
-          import json, os
+          import hashlib, json, os
           from pathlib import Path
           from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
+
+          def fingerprint(*paths):
+              digest = hashlib.sha256()
+              for path in paths:
+                  digest.update(hashlib.sha256(Path(path).read_bytes()).digest())
+              return "sha256:" + digest.hexdigest()
 
           smoke = json.loads(Path("out/p1-linux-vulkan/lavapipe-smoke.json").read_text(encoding="utf-8"))
           receipt = {
@@ -1115,8 +1150,18 @@ jobs:
                   "tier": "software",
                   "workload": "unit_p1_lifecycle_ledger_and_offscreen_clear_readback",
                   "run_id": os.environ["RUN_ID"],
-                  "input_fingerprint": "sha256:p1-linux-vulkan",
-                  "artifact_fingerprint": "sha256:p1-linux-vulkan",
+                  "input_fingerprint": fingerprint(
+                      "EngineTest/UnitTests/RHI/Core/TestP1OnDemandLifecycle.cpp",
+                      "EngineTest/UnitTests/RHI/Core/TestRHIResourceLedger.cpp",
+                      "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp",
+                      "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp",
+                      "Tools/RenderBaseline/vulkan_lavapipe_offscreen_smoke.cpp"),
+                  "artifact_fingerprint": fingerprint(
+                      "out/p1-linux-vulkan/UnitP1OnDemandLifecycle",
+                      "out/p1-linux-vulkan/UnitRHIResourceLedger",
+                      "out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases",
+                      "out/p1-linux-vulkan/TestNaniteStreamingManager",
+                      "out/p1-linux-vulkan/LavapipeOffscreenSmoke"),
                   "features": ["p1_lifecycle", "ledger", "lavapipe_offscreen_readback"],
                   "limits": {},
                   "fallback": "software_lavapipe",
@@ -1151,13 +1196,16 @@ jobs:
           PY
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: p1-linux-vulkan
-          path: out/p1-linux-vulkan/p1-linux-vulkan-receipt.json
+          path: |
+            out/p1-linux-vulkan/*.json
+            out/p1-linux-vulkan/*.log
 
   p1-webgpu-browser:
-    needs: [prepare, build-wasm]
-    if: needs.prepare.outputs.include_p1 == 'true' && needs.prepare.outputs.webgpu_browser_available == 'true'
+    needs: [prepare, build-wasm, p1-windows-gpu]
+    if: always() && !cancelled() && needs.build-wasm.result == 'success' && needs.prepare.outputs.include_p1 == 'true' && needs.prepare.outputs.webgpu_browser_available == 'true'
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     concurrency:
       group: d3d12-runner
@@ -1204,6 +1252,7 @@ jobs:
             exit 1
           }
           $head = git -C $ws rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -ne $ref) { exit 1 }
           Write-Output "checked out $head"
 
       - name: Download same-SHA WASM deploy bundle
@@ -1216,6 +1265,7 @@ jobs:
         shell: powershell
         env:
           PRIMAL_WEBGPU_REQUIRE_HARDWARE: '1'
+          PRIMAL_WEBGPU_SPONZA_WORLD_GI: '1'
         run: |
           $ErrorActionPreference = 'Continue'
           $node = Get-Command node -ErrorAction SilentlyContinue
@@ -1233,34 +1283,37 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           WASM_DEPLOY_DIR: out\wasm-deploy
           PRIMAL_WEBGPU_REQUIRE_HARDWARE: '1'
+          PRIMAL_WEBGPU_SPONZA_WORLD_GI: '1'
         run: |
           $ErrorActionPreference = 'Continue'
           $python = Get-Command python -ErrorAction SilentlyContinue
           if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
 
-          New-Item -ItemType Directory -Force -Path 'out\p1-webgpu-browser\chrome-out' | Out-Null
+          $results = "out\p1-webgpu-browser\$env:RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Force -Path "$results\chrome-out" | Out-Null
           & node Testing/DynamicGI/verify_webgpu_browser.mjs `
             $env:WASM_DEPLOY_DIR `
-            'out\p1-webgpu-browser\chrome-out' `
+            "$results\chrome-out" `
             'high,balanced,constrained' `
             '12,11'
           $chromeRc = $LASTEXITCODE
 
           & $python.Source Tools/RenderBaseline/webgpu_receipt.py `
-            --summary 'out\p1-webgpu-browser\chrome-out\browser-webgpu-summary.json' `
+            --summary "$results\chrome-out\browser-webgpu-summary.json" `
             --wasm-manifest (Join-Path $env:WASM_DEPLOY_DIR 'wasm-bundle-manifest.json') `
             --sha $env:SHA `
             --run-id $env:RUN_ID `
             --chrome-exit-code $chromeRc `
             --os windows `
             --require-hardware `
-            --out 'out\p1-webgpu-browser\webgpu-browser-receipt.json'
+            --out "$results\source.json"
           $receiptRc = $LASTEXITCODE
 
           & $python.Source Tools/RenderBaseline/p1_receipt.py webgpu-browser `
-            --from-receipt 'out\p1-webgpu-browser\webgpu-browser-receipt.json' `
+            --from-receipt "$results\source.json" `
             --sha $env:SHA `
-            --out 'out\p1-webgpu-browser\p1-webgpu-browser-receipt.json'
+            --run-id $env:RUN_ID `
+            --out "$results\p1-webgpu-browser-receipt.json"
           $p1Rc = $LASTEXITCODE
           if ($p1Rc -ne 0) { exit $p1Rc }
           if ($receiptRc -ne 0) { exit $receiptRc }
@@ -1270,12 +1323,14 @@ jobs:
         if: always()
         with:
           name: p1-webgpu-browser
-          path: out/p1-webgpu-browser/p1-webgpu-browser-receipt.json
+          path: |
+            out/p1-webgpu-browser/${{ github.run_id }}-${{ github.run_attempt }}/p1-webgpu-browser-receipt.json
+            out/p1-webgpu-browser/${{ github.run_id }}-${{ github.run_attempt }}/chrome-out/
           if-no-files-found: warn
 
   p1-windows-gpu:
-    needs: prepare
-    if: needs.prepare.outputs.include_p1 == 'true' && needs.prepare.outputs.windows_gpu_available == 'true'
+    needs: [prepare, webgpu-browser]
+    if: always() && !cancelled() && needs.prepare.outputs.include_p1 == 'true' && needs.prepare.outputs.windows_gpu_available == 'true'
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
     concurrency:
       group: d3d12-runner
@@ -1342,10 +1397,22 @@ jobs:
             if ($rc -eq 0) { $done = $true } else { Start-Sleep -Seconds (20 * $i) }
           }
           if (-not $done) { exit 1 }
+          if ((git -C $ws rev-parse HEAD) -ne $ref) { exit 1 }
           git -C $ws submodule sync --recursive
-          git -C $ws submodule update --init --depth 1 --recursive -- `
-            third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics 2>$null
-          New-Item -ItemType Directory -Force -Path 'out\p1-windows-gpu' | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/VHACD'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $results = "out/p1-windows-gpu/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Force -Path $results | Out-Null
+          "P1_RESULTS=$results" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Set up the pinned WGSL compiler
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
+
+      - name: Compile Vulkan modules for the meshlet page draw
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/build_vulkan_shaders.ps1
 
       - name: Configure P1 Windows D3D12 & Vulkan build
         shell: powershell
@@ -1353,6 +1420,29 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $build = $env:P1_BUILD_DIR
           New-Item -ItemType Directory -Force -Path $build | Out-Null
+          $nagaPath = $env:PRIMAL_CI_NAGA -replace '\\', '/'
+          $extra = @("-DPRIMAL_NAGA=$nagaPath")
+          if ($env:PRIMAL_CI_OFFLINE_DEPS) {
+            $agi = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk') -replace '\\', '/'
+            $zl  = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src') -replace '\\', '/'
+            if (Test-Path (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk\build\native\include\d3d12.h')) {
+              $extra += "-DPRIMAL_D3D12_AGILITY_SDK_DIR=$agi"
+            }
+            if (Test-Path (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src\CMakeLists.txt')) {
+              $extra += "-DPRIMAL_ZLIB_SOURCE_DIR=$zl"
+            }
+          }
+          if ($env:PRIMAL_CI_SDK_MODULES) {
+            $sdkMod = $env:PRIMAL_CI_SDK_MODULES -replace '\\', '/'
+            $extra += "-DCMAKE_MODULE_PATH=$sdkMod"
+          }
+          $polluters = 'CC','CXX','CFLAGS','CXXFLAGS','LDFLAGS','CPPFLAGS','_CL_','_LINK_',
+                       'CMAKE_GENERATOR','CMAKE_TOOLCHAIN_FILE','VCPKG_ROOT'
+          foreach ($p in $polluters) {
+            if ([Environment]::GetEnvironmentVariable($p)) {
+              Remove-Item -Path "Env:$p" -ErrorAction SilentlyContinue
+            }
+          }
           $cmakeArgs = @(
             '-S', '.', '-B', $build,
             '-G', 'Visual Studio 17 2022', '-A', 'x64',
@@ -1361,10 +1451,10 @@ jobs:
             '-DENABLE_VULKAN=ON',
             '-DPRIMAL_ISOLATED_OUTPUTS=ON',
             '-DBUILD_CONTENT_TOOLS=OFF'
-          )
+          ) + $extra
           $output = & cmake @cmakeArgs 2>&1
           $code = $LASTEXITCODE
-          $output | Out-File 'out/p1-windows-gpu/cmake-configure.log' -Encoding utf8
+          $output | Out-File "$env:P1_RESULTS/cmake-configure.log" -Encoding utf8
           if ($code -ne 0) { exit $code }
 
       - name: Build P1 Windows lifecycle targets
@@ -1374,6 +1464,9 @@ jobs:
           $build = $env:P1_BUILD_DIR
           $env:_CL_ = '/MP2'
           & cmake --build $build --config Release --parallel 2 --target `
+            UnitSurfaceCacheOptionalAtlases `
+            TestNaniteStreamingManager `
+            TestVulkanNaniteSmoke `
             UnitP1OnDemandLifecycle `
             UnitRHIResourceLedger `
             UnitD3D12TimestampGpu `
@@ -1391,50 +1484,69 @@ jobs:
           $python = Get-Command python -ErrorAction SilentlyContinue
           if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
 
-          & ctest --test-dir $build -C Release `
-            -R "^(UnitP1OnDemandLifecycle|UnitRHIResourceLedger)$" `
+          $junit = Join-Path (Get-Location).Path "$env:P1_RESULTS/lifecycle.xml"
+          & ctest --output-junit $junit --test-dir $build -C Release `
+            -R "^(UnitP1OnDemandLifecycle|UnitRHIResourceLedger|UnitSurfaceCacheOptionalAtlases|TestNaniteStreamingManager)$" `
             --no-tests=error --output-on-failure --timeout 180
           $ctestRc = $LASTEXITCODE
-          $unitPassed = if ($ctestRc -eq 0) { 2 } else { 0 }
+          $naniteLog = "$env:P1_RESULTS/nanite-gpu.log"
+          & ctest --test-dir $build -C Release -V -R '^TestVulkanNaniteSmoke$' `
+            --no-tests=error --timeout 240 2>&1 | Tee-Object -Variable naniteOutput
+          $naniteRc = $LASTEXITCODE
+          $naniteOutput | Out-File $naniteLog -Encoding utf8 -Width 4096
+          if ($naniteRc -ne 0) { $ctestRc = $naniteRc }
 
           $d3d12Exe = @(
             (Join-Path $build 'Tests\UnitTests\Release\UnitD3D12TimestampGpu.exe'),
             (Join-Path $build 'Tests\UnitTests\UnitD3D12TimestampGpu.exe')
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          $d3d12Json = 'out/p1-windows-gpu/d3d12-timestamp.json'
+          $d3d12Json = "$env:P1_RESULTS/d3d12-timestamp.json"
           if ($d3d12Exe) {
             & $d3d12Exe --out $d3d12Json
             $d3d12Rc = $LASTEXITCODE
           } else { $d3d12Rc = 127 }
 
-          $adapter = 'unknown'
-          $adapterKind = 'unknown'
-          if (Test-Path $d3d12Json) {
-            try {
-              $payload = Get-Content $d3d12Json -Raw | ConvertFrom-Json
-              if ($payload.adapter) { $adapter = [string]$payload.adapter }
-              elseif ($payload.adapter_name) { $adapter = [string]$payload.adapter_name }
-              if ($payload.adapter_kind) { $adapterKind = [string]$payload.adapter_kind }
-              elseif ($adapter -match 'NVIDIA|AMD|Intel|GeForce|Radeon') { $adapterKind = 'hardware' }
-            } catch {}
+          # 3. Real Vulkan hardware offscreen smoke & VkPhysicalDeviceProperties probe
+          $vkExe = @(
+            (Join-Path $build 'Tests\UnitTests\Release\UnitVulkanOffscreenSmoke.exe'),
+            (Join-Path $build 'Tests\UnitTests\UnitVulkanOffscreenSmoke.exe')
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $vkJson = "$env:P1_RESULTS/vulkan-smoke.json"
+          if ($vkExe) {
+            $vkOut = & $vkExe --prefer-hardware
+            $vkRc = $LASTEXITCODE
+            if ($vkOut) {
+              $vkText = ($vkOut -join "`n") + "`n"
+              Write-Output $vkText
+              [System.IO.File]::WriteAllText(
+                (Join-Path (Get-Location).Path $vkJson),
+                $vkText,
+                (New-Object System.Text.UTF8Encoding($false))
+              )
+            }
+          } else {
+            Write-Output '::error::UnitVulkanOffscreenSmoke.exe not found'
+            $vkRc = 127
           }
 
           & $python.Source Tools/RenderBaseline/p1_receipt.py windows-gpu `
             --sha $env:SHA `
             --run-id $env:RUN_ID `
-            --unit-passed $unitPassed `
+            --nanite-log $naniteLog `
+            --ctest-junit $junit `
             --ctest-exit-code $ctestRc `
             --d3d12-exit-code $d3d12Rc `
-            --adapter $adapter `
-            --adapter-kind $adapterKind `
-            --out 'out\p1-windows-gpu\p1-windows-gpu-receipt.json'
+            --d3d12-json $d3d12Json `
+            --vulkan-json $vkJson `
+            --vulkan-exit-code $vkRc `
+            --out "$env:P1_RESULTS/p1-windows-gpu-receipt.json"
           exit $LASTEXITCODE
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: p1-windows-gpu
-          path: out/p1-windows-gpu/
+          path: out/p1-windows-gpu/${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: warn
 
   p1-macos-gpu:
@@ -1455,7 +1567,7 @@ jobs:
             -o out/p1-macos-gpu/UnitP1OnDemandLifecycle
           ./out/p1-macos-gpu/UnitP1OnDemandLifecycle
           python3 - <<'PY'
-          import json, os
+          import hashlib, json, os
           from pathlib import Path
           from Tools.RenderBaseline.schema import SCHEMA_VERSION, MetricStatus, build_metric
 
@@ -1468,20 +1580,20 @@ jobs:
                   "phase": "P1",
                   "sha": os.environ["SHA"],
                   "os": "macos",
-                  "backend": "metal+moltenvk+dawn",
-                  "adapter": "apple-silicon",
-                  "adapter_kind": "hardware",
+                  "backend": "none",
+                  "adapter": "none",
+                  "adapter_kind": "none",
                   "driver": "macos",
-                  "scene": "p1_lifecycle_metal",
-                  "tier": "high",
+                  "scene": "p1_lifecycle_cpu",
+                  "tier": "cpu",
                   "workload": "p1_lifecycle_unit",
                   "run_id": os.environ["RUN_ID"],
-                  "input_fingerprint": "sha256:p1-macos",
-                  "artifact_fingerprint": "sha256:p1-macos",
-                  "features": ["p1_lifecycle", "metal"],
+                  "input_fingerprint": "sha256:" + hashlib.sha256(Path("EngineTest/UnitTests/RHI/Core/TestP1OnDemandLifecycle.cpp").read_bytes()).hexdigest(),
+                  "artifact_fingerprint": "sha256:" + hashlib.sha256(Path("out/p1-macos-gpu/UnitP1OnDemandLifecycle").read_bytes()).hexdigest(),
+                  "features": ["p1_lifecycle"],
                   "limits": {},
                   "fallback": "none",
-                  "resolution": "1920x1080",
+                  "resolution": "n/a",
               },
               "metrics": [
                   build_metric(
@@ -1548,11 +1660,12 @@ jobs:
             echo "expected-matrix.json missing from artifacts; regenerating from prepare outputs is required" >&2
             exit 1
           fi
+          aggregate_rc=0
           python3 Tools/RenderBaseline/aggregate.py \
             --expected-matrix "$MATRIX" \
             --receipts-dir collected-artifacts \
             --out-json out/aggregate/aggregate-report.json \
-            --out-md out/aggregate/summary.md
+            --out-md out/aggregate/summary.md || aggregate_rc=$?
           cp out/aggregate/aggregate-report.json out/p1-aggregate/aggregate-report.json
           cp out/aggregate/summary.md out/p1-aggregate/summary.md
           # Split convenience copies: p0 fields remain in p0-aggregate-report; p1 mirror under p1-aggregate.
@@ -1565,6 +1678,7 @@ jobs:
               "phase": report.get("phase"),
               "sha": report.get("sha"),
               "p1_overall_passed": report.get("p1_overall_passed"),
+              "p1_hardware_smoke_passed": report.get("p1_hardware_smoke_passed"),
               "p1_signed_off": report.get("p1_signed_off"),
               "p1_signoff_blockers": report.get("p1_signoff_blockers"),
               "rows": [r for r in report.get("rows", []) if r.get("phase") == "P1" or str(r.get("job", "")).startswith("p1-")],
@@ -1582,6 +1696,7 @@ jobs:
           Path("out/aggregate/p0-signoff.json").write_text(json.dumps(p0_only, indent=2) + "\n", encoding="utf-8")
           PY
           cat out/aggregate/summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$aggregate_rc"
 
       - uses: actions/upload-artifact@v4
         if: always()

@@ -8,8 +8,10 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import statistics
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -68,13 +70,13 @@ def other_engine_processes(renderer_pid):
     for pid, command in processes:
         name = Path(command).name
         if int(pid) != renderer_pid and re.fullmatch(
-                r"(?:Test(?:Fluid|Vulkan|Metal|Modular)\w*|Primal(?:Player|Editor_Avalonia))(?:\.exe)?",
+                r"(?:Test(?:Fluid|Vulkan|Metal|Modular|Dawn|D3D12|RHI|Sponza)\w*|Primal(?:Player|Editor_Avalonia|-engine))(?:\.exe)?",
                 name, re.IGNORECASE):
             others.append(f"{pid} {command}")
     return others
 
 
-def read_measurements(lines, last, required, start=120, stop=720, all_passes=False):
+def read_measurements(lines, last, required, start=120, stop=720, all_passes=False, strict=False):
     gpu = collections.defaultdict(dict)
     cpu = collections.defaultdict(dict)
     rejected = collections.Counter()
@@ -82,6 +84,8 @@ def read_measurements(lines, last, required, start=120, stop=720, all_passes=Fal
     for line in lines:
         if "[VK_PASS_TIMESTAMP_AUDIT]" in line:
             item = dict(re.findall(r"(\w+)=([^ ]+)", line))
+            if strict and "source_frame" not in item:
+                rejected[item.get("status", "missing_frame")] += 1
             frame = int(item.get("source_frame", -1))
             if frame not in expected:
                 continue
@@ -105,7 +109,12 @@ def read_measurements(lines, last, required, start=120, stop=720, all_passes=Fal
                 rejected["frame_acquire_or_fence"] += 1
                 continue
             for key in ["render_cpu_ms","interval_ms","submit_ms","endframe_ms","fence_ms","acquire_ms"]:
-                cpu[key][frame] = float(item[key])
+                ms = float(item[key])
+                if strict and (not math.isfinite(ms) or ms < 0 or frame in cpu[key]
+                               or (ms == 0 and key in ("render_cpu_ms", "interval_ms"))):
+                    rejected[key + "/invalid_or_duplicate"] += 1
+                else:
+                    cpu[key][frame] = ms
     missing = {key: sorted(expected - gpu[key].keys()) for key in required if gpu[key].keys() != expected}
     # A missing optional graph pass costs zero on a certified completed graph.
     # This metric includes shadow-reuse frames with no raster submission.
@@ -122,7 +131,7 @@ def read_measurements(lines, last, required, start=120, stop=720, all_passes=Fal
             "valid_frame_window": not missing and not rejected and cpu["interval_ms"].keys() == expected}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--binary", type=Path, required=True)
@@ -157,9 +166,27 @@ def main():
     parser.add_argument("--sdf-cache", type=Path, help="isolated copy of the matching SDF cache for a Sponza light override")
     parser.add_argument("--lights", type=Path, help="world-lights-v1 file (two-room defaults to its authored spot)")
     parser.add_argument("--profile", choices=["frame","passes"], default="frame")
-    parser.add_argument("--mode", choices=["legacy","probes","64","128","256","512","2048"], required=True)
+    parser.add_argument("--mode", choices=["legacy","probes","64","128","256","512","2048"])
+    parser.add_argument("--p1-case", choices=["A", "SC", "Nanite", "both", "all"],
+                        help="Frozen Vulkan V5: run A/A then two ABBA rounds per selected candidate")
+    parser.add_argument("--p1-single", action="store_true", help="Run one 600-frame P1 window without comparisons")
+    parser.add_argument("--asset-dir", type=Path, help="P1 Sponza asset directory")
+    parser.add_argument("--p1-timeout", type=int, default=600, help="Seconds per P1 process")
     parser.add_argument("--frames", type=int, default=723, help="120 warmup frames, then up to 600 measured and 3 for fence retirement")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.p1_case:
+        allowed = {"output", "binary", "shader_root", "asset_dir", "moving_camera", "p1_case",
+                   "p1_single", "p1_timeout", "mode", "frames"}
+        changed = [name for name, value in vars(args).items()
+                   if name not in allowed and value != parser.get_default(name)]
+        if changed or args.frames != 723 or args.mode not in (None, "256") or args.p1_timeout <= 0:
+            parser.error("P1 fixes V5 Sponza, 256 spp, 723 frames and requires a positive timeout; "
+                         "remove profile overrides: " + ", ".join(changed))
+        if args.p1_single and args.p1_case == "all":
+            parser.error("--p1-single requires one case")
+        return run_p1(args)
+    if not args.mode or args.p1_single or args.asset_dir:
+        parser.error("--mode is required outside P1; --p1-single and --asset-dir require --p1-case")
     if not 124 <= args.frames <= 747:
         parser.error("need 124..747 frames")
     if (args.moving_camera and (args.camera or args.scene)) or (args.sc_pages is not None and args.sc_pages < 0):
@@ -196,7 +223,6 @@ def main():
     if args.camera:
         config["SPGI_CAM"] = args.camera
     workdir = args.shader_root.resolve() if args.shader_root else ROOT
-    shader_dir = workdir / "Engine/Graphics/Vulkan/shaders"
     config["PRIMAL_SHADER_ROOT"] = str(workdir)
     config["PRIMAL_VK_LIGHT_SHADOW_PAGES"] = str(args.shadow_pages)
     if args.workload_audit:
@@ -242,8 +268,15 @@ def main():
             config["PRIMAL_VK_WORLD_BOUNCE_REFERENCE"] = "1"
         else:
             config["PRIMAL_VK_WORLD_BOUNCE_SAMPLES"] = args.mode
+    capture_window(args, config, scene, workdir, binary, required)
+
+
+def capture_window(args, config, scene, workdir, binary, required):
+    shader_dir = workdir / "Engine/Graphics/Vulkan/shaders"
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("LUMEN_COMPARE_", "PRIMAL_", "DDGI_", "SPGI_", "SPONZA_", "GI_", "SC_"))}
+    if args.p1_case:
+        env = {k: v for k, v in env.items() if not k.startswith(("RHI_TEST_", "SDF_", "OFFLINE_SDF_", "FROXEL", "SSR"))}
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     model = scene / config.get("PRIMAL_TEST_MODEL","Sponza.model")
@@ -256,27 +289,35 @@ def main():
     (out / "run.json").write_text(json.dumps(run, indent=2) + "\n")
     with (out / "render.log").open("w") as log, (out / "gpu-processes.jsonl").open("w") as observations:
         started = time.time()
+        deadline = time.monotonic() + args.p1_timeout if args.p1_case else None
         with subprocess.Popen([str(binary)], cwd=workdir, env=env | config, stdout=log, stderr=subprocess.STDOUT) as process:
             overlapping = set()
             while process.poll() is None:
-                others = other_engine_processes(process.pid)
+                try:
+                    if deadline and time.monotonic() > deadline:
+                        raise subprocess.TimeoutExpired([str(binary)], args.p1_timeout)
+                    others = other_engine_processes(process.pid)
+                except BaseException:
+                    process.kill()
+                    raise
                 overlapping.update(others)
                 print(json.dumps([time.time(),others]),file=observations,flush=True)
                 try:
                     process.wait(timeout=.75)
                 except subprocess.TimeoutExpired:
                     pass
-            if process.returncode:
-                raise subprocess.CalledProcessError(process.returncode,[str(binary)])
+            run["returncode"] = process.returncode
     run["hardware_window"] = {"start_unix": started, "end_unix": time.time(),
                               "overlapping_engine_processes": sorted(overlapping)}
     (out / "run.json").write_text(json.dumps(run,indent=2)+"\n")
+    if run["returncode"]:
+        raise subprocess.CalledProcessError(run["returncode"], [str(binary)])
     log = (out / "render.log").read_text(errors="replace")
     if ("[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080" not in log or " render=1920x1080" not in log or
         "[Vulkan validation] ERROR:" in log or f"clean exit at frame {args.frames}" not in log):
         raise ValueError("invalid resolution, render or session completion")
     lines = log.splitlines()
-    metrics = read_measurements(lines,args.frames,required,all_passes=args.profile=="passes")
+    metrics = read_measurements(lines,args.frames,required,all_passes=args.profile=="passes",strict=bool(args.p1_case))
     if args.shadow_motion_lights is not None or args.shadow_motion_door is not None:
         motion = re.findall(r"\[WorldLightFixture\] step frame=(\d+) restore=(true|false) geometry_before=(\d+) geometry_after=(\d+)", log)
         observed = {int(frame): (restored == "true", before != after) for frame, restored, before, after in motion}
@@ -327,8 +368,140 @@ def main():
         if match:
             metrics[name] = json.loads(match[-1]) if name == "render_contract" else match[-1]
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+    if args.p1_case:
+        return run, metrics, log
     print(json.dumps({k: metrics[k] for k in ["mode","expected","valid_frame_window","rejected","gpu_ms","host_ms"]}))
 
 
+def p1_plan(case, single=False):
+    if single:
+        return [("single-" + case, case)]
+    plan = [("aa-1", "A"), ("aa-2", "A")]
+    for candidate in (("SC", "Nanite", "both") if case == "all" else (case,)):
+        if candidate == "A":
+            continue
+        for repeat in (1, 2):
+            for i, label in enumerate(("A", candidate, candidate, "A")):
+                plan.append((f"{candidate}-r{repeat}-{i}-{label}", label))
+    return plan
+
+
+def p1_window(log, config, run, metrics):
+    """Require both pre-warmup and post-warmup policy observations from this process."""
+    from Tools.RenderBaseline import run_p1_native as native
+    if ("[P1] validation=0 timing=1" not in log or "Initialized with validation layers enabled" in log
+            or "PRIMAL_P1_TRACE" in config or "[P1Nanite]" in log):
+        raise ValueError("missing clean P1 timing mode or validation/capture active")
+    strategy = re.findall(r"\[P1\] sc_requested=([01]) sc_effective=([01]) "
+                          r"nanite_requested=([01]) nanite_effective=([01])\b", log)
+    sc, nanite = config["PRIMAL_P1_SC"], config["PRIMAL_P1_NANITE"]
+    if strategy != [(sc, sc, nanite, nanite)] * 2:
+        raise ValueError(f"missing or mismatched P1 policy before/after warmup: {strategy}")
+    scene = native.scene_observation(log, "vulkan")
+    scene.update(native.v5_observation(log, "vulkan", config))
+    driver = re.search(r"\[VulkanDevice\] Driver: ([^\r\n]+)", log)
+    if (not driver or not scene["adapter"] or
+            re.search(r"llvmpipe|lavapipe|swiftshader|software", scene["adapter"], re.I)):
+        raise ValueError("unidentified or software Vulkan adapter")
+    scene["driver"] = driver[1]
+    if run["hardware_window"]["overlapping_engine_processes"]:
+        raise ValueError("overlapping rendering processes during P1 window")
+    if not metrics["valid_frame_window"] or metrics["expected"] != 600:
+        raise ValueError("incomplete or invalid 600-frame CPU/GPU window")
+    display = metrics["physical_display"]
+    if not display["valid"] or not display["interval_ms"]:
+        raise ValueError("physical display timing unavailable or incomplete")
+    samples = {"cpu": metrics["host_ms"]["render_cpu_ms"], "gpu": metrics["gpu_ms"]["FrameCommandBuffer"],
+               "bounce": metrics["gpu_ms"]["WorldBounceReference"], "present": display["interval_ms"]}
+    if any(d["samples"] != 600 or not math.isfinite(d["p95"]) or d["p95"] <= 0 for d in samples.values()):
+        raise ValueError("missing or invalid P1 time samples")
+    return scene, {k: d["p95"] for k, d in samples.items()}
+
+
+def p1_comparisons(windows):
+    """Compare within each round against same-binary A/A scatter in milliseconds."""
+    result = {}
+    for i in range(2, len(windows), 4):
+        block = windows[i:i + 4]
+        candidate = block[1]["case"]
+        comparison = {}
+        for key in windows[0]["p95_ms"]:
+            noise = abs(windows[0]["p95_ms"][key] - windows[1]["p95_ms"][key])
+            a1, b1, b2, a2 = [r["p95_ms"][key] for r in block]
+            a, b = (a1 + a2) / 2, (b1 + b2) / 2
+            comparison[key] = {"a_ms": a, "b_ms": b, "delta_ms": b - a, "delta_pct": (b / a - 1) * 100,
+                               "aa_spread_ms": noise, "outside_aa_spread": abs(b - a) > noise}
+        result.setdefault(candidate, []).append(comparison)
+    return result
+
+
+def run_p1(args):
+    # Keep the legacy executable entry independent of the RenderBaseline package.
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from Tools.RenderBaseline import run_p1_native as native
+    root, binary = args.output.resolve(), args.binary.resolve()
+    workdir = (args.shader_root or ROOT).resolve()
+    scene = (args.asset_dir or ROOT / "EngineTest/assets").resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    cache = root / "v5-sdf.cache"
+    plan = p1_plan(args.p1_case, args.p1_single)
+    report = {"phase": "P1", "status": "failed", "p1_signed_off": False, "windows": [], "plan": plan,
+              "trajectory": "moving" if args.moving_camera else "static", "binary": str(binary),
+              "process_check": "sampled concurrent engine processes, not system-wide GPU utilization",
+              "rerun_command": shlex.join([sys.executable, str(Path(__file__).resolve()), str(root) + "-rerun",
+                  "--binary", str(binary), "--shader-root", str(workdir), "--asset-dir", str(scene),
+                  "--p1-case", args.p1_case, "--p1-timeout", str(args.p1_timeout)]
+                  + (["--moving-camera"] if args.moving_camera else []) + (["--p1-single"] if args.p1_single else []))}
+    try:
+        report.update(sha=native.git("rev-parse", "HEAD"), worktree_dirty=bool(native.git("status", "--porcelain")),
+                      binary_sha256=native.digest(binary), model_sha256=native.digest(scene / "Sponza.model"))
+        native.prepare_v5_assets(scene, cache, report)
+        config = dict(native.V5_VULKAN, PRIMAL_FIXED_DT="0.016", SPGI_CAM_LOCK="1", SPONZA_MAX_FRAMES="723",
+                      PRIMAL_TEST_ASSET_DIR=str(scene), PRIMAL_TEST_MODEL="Sponza.model", PRIMAL_SHADER_ROOT=str(workdir),
+                      PRIMAL_TEST_LIGHT_FILE=str(native.V5_SUN), PRIMAL_SDF_CACHE_PATH=str(cache),
+                      RHI_TEST_PLATFORM="vulkan", PRIMAL_P1_TIMING="1")
+        if args.moving_camera:
+            config["SPONZA_CAM_SCRIPT"] = "1"
+        args.mode, args.profile = "256", "passes"
+        args.present_timing = args.memory_budget = args.workload_audit = True
+        if not any((workdir / "Engine/Graphics/Vulkan/shaders").rglob("*.spv")):
+            raise ValueError("missing Vulkan shader modules")
+        for folder, case in plan:
+            args.output = root / folder
+            entry = {"folder": folder, "case": case, "status": "failed"}
+            report["windows"].append(entry)
+            native.write_json(root / "report.json", report)
+            sc, nanite = native.CASES[case]
+            settings = dict(config, PRIMAL_P1_SC=str(int(sc)), PRIMAL_P1_NANITE=str(int(nanite)))
+            print(f"P1 {report['trajectory']} {folder}", flush=True)
+            run, metrics, log = capture_window(args, settings, scene, workdir, binary,
+                                               ["FrameCommandBuffer", "WorldBounceReference"])
+            for key in ("binary_sha256", "model_sha256", "lights_sha256", "vulkan_shader_manifest_sha256"):
+                if report.setdefault(key, run[key]) != run[key]:
+                    raise ValueError(f"{key} changed during P1 series")
+            if native.digest(cache) != report["sdf_sha256"]:
+                raise ValueError("host changed V5 cache")
+            observed, p95 = p1_window(log, settings, run, metrics)
+            if report.setdefault("scene", observed) != observed:
+                raise ValueError("Vulkan device, driver or scene changed during P1 series")
+            entry.update(status="measured", p95_ms=p95, near_far_updates=metrics["near_far_updates"])
+            native.write_json(root / "report.json", report)
+            print(f"{folder} p95_ms={p95}", flush=True)
+        if not args.p1_single:
+            first, second = report["windows"][:2]
+            report["aa_spread_ms"] = {k: abs(v - second["p95_ms"][k]) for k, v in first["p95_ms"].items()}
+            report["comparisons"] = p1_comparisons(report["windows"])
+        report["status"] = "measured"
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+        report["reason"] = str(error)
+        print(f"P1 failed: {error}", file=sys.stderr)
+    finally:
+        if cache.is_file() and native.digest(cache) == report.get("sdf_sha256"):
+            cache.unlink()
+        native.write_json(root / "report.json", report)
+    return 0 if report["status"] == "measured" else 1
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

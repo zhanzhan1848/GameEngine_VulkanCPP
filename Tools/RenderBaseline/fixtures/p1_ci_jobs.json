@@ -39,14 +39,14 @@
       "artifact": "p1-windows-gpu",
       "gate": "run_windows_gpu",
       "default_routed": false,
-      "required_evidence": ["p1_lifecycle_unit_passed"]
+      "required_evidence": ["p1_lifecycle_unit_passed", "d3d12_gpu_ms", "vulkan_offscreen_pixels_verified", "p1_nanite_steps_verified"]
     },
     {
       "job": "p1-webgpu-browser",
       "artifact": "p1-webgpu-browser",
       "gate": "run_webgpu_browser",
       "default_routed": false,
-      "required_evidence": ["p1_shared_regression_verified"]
+      "required_evidence": ["p1_shared_regression_verified", "mode12_tiers_verified", "mode11_sponza_verified"]
     },
     {
       "job": "p1-macos-gpu",
@@ -61,15 +61,18 @@
     "sha_mismatch_across_jobs",
     "hardware_falls_back_to_software",
     "forged_fixed_metric_value_without_samples",
-    "request_without_draw"
+    "request_without_draw",
+    "incomplete_webgpu_mode_or_effective_spp",
+    "wrong_run_id",
+    "incomplete_ctest_execution",
+    "missing_d3d12_samples_or_partial_vulkan_readback",
+    "incomplete_nanite_page_draw_or_corrupt_page_control"
   ],
   "signoff": {
     "field": "p1_signed_off",
     "blockers_field": "p1_signoff_blockers",
-    "requires_hardware_metrics": {
-      "p1-windows-gpu": "p1_lifecycle_unit_passed",
-      "p1-webgpu-browser": "p1_shared_regression_verified"
-    },
+    "hardware_smoke_field": "p1_hardware_smoke_passed",
+    "scope": "Model and hardware smoke only. P1 acceptance requires separate native lifecycle, quality and timing evidence.",
     "must_not_affect": ["p0_signed_off", "p0_signoff_blockers"]
   }
 }

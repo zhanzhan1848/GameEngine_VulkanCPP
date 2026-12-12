@@ -120,6 +120,8 @@ def _collect_verified_mode_configs(passed_runs: Dict[str, Any]) -> List[Dict[str
             continue
         mode = run.get("mode")
         tier = run.get("tier")
+        report = run.get("report") if isinstance(run.get("report"), dict) else {}
+        config = report.get("config") if isinstance(report.get("config"), dict) else {}
         configs.append(
             {
                 "run_key": run_key,
@@ -127,6 +129,14 @@ def _collect_verified_mode_configs(passed_runs: Dict[str, Any]) -> List[Dict[str
                 "tier": str(tier) if tier is not None else "",
                 "resolution": _extract_run_resolution(run) or "unknown",
                 "spp": _extract_run_spp(run),
+                # Preserve the engine response separately from URL/request labels.
+                "reported_tier": report.get("tier"),
+                "reported_spp": config.get("bounceSamples"),
+                "mode_adapter": run.get("modeAdapter"),
+                "observation": {key: report[key] for key in (
+                    "mode", "scene", "framesRendered", "validationErrorCount", "deviceLost",
+                    "cpuRefRed", "onscreenR", "offscreenR", "sealedR", "multiShadowPages",
+                ) if key in report},
             }
         )
     return configs

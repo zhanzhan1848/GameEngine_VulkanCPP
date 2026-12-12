@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -15,12 +16,52 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from Tools.RenderBaseline.parser import parse_and_validate_receipt
+from Tools.RenderBaseline.p1_receipt import hardware_smoke_error
 from Tools.RenderBaseline.schema import SCHEMA_VERSION
 
 _SOFTWARE_ADAPTER_RE = re.compile(
     r"swiftshader|llvmpipe|lavapipe|software|basic render|warp|cpu",
     re.IGNORECASE,
 )
+
+
+def _p1_errors(matrix: dict, spec: dict, receipt: dict) -> list[str]:
+    identity = receipt["identity"]
+    errors = []
+    for key, expected in (("phase", "P1"), ("sha", matrix.get("sha")),
+                          ("run_id", matrix.get("run_id")), ("os", spec.get("expected_os"))):
+        if not expected or identity.get(key) != expected:
+            errors.append(f"{key} mismatch: expected {expected!r}, got {identity.get(key)!r}")
+    expected_type = "build" if spec["job"] == "p1-prepare" else "run"
+    if receipt["receipt_type"] != expected_type:
+        errors.append(f"expected {expected_type} receipt")
+    if receipt["status"] == "skipped":
+        errors.append("routed P1 job was skipped")
+    if receipt["status"] != "passed":
+        return errors
+    for key in ("input_fingerprint", "artifact_fingerprint"):
+        if not re.fullmatch(r"sha256:(?:[a-f0-9]{16}|[a-f0-9]{64})", str(identity.get(key))):
+            errors.append(f"invalid {key}")
+    metrics = {}
+    for m in receipt["metrics"]:
+        name = m["metric"]
+        if name in metrics:
+            errors.append(f"duplicate metric {name}")
+        if m["status"] == "ok":
+            value = m.get("value")
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or type(m["sample_count"]) is not int or m["sample_count"] <= 0):
+                errors.append(f"invalid samples for {name}")
+            else:
+                metrics[name] = value
+    if spec["job"] == "p1-linux-vulkan" and metrics.get("lavapipe_offscreen_pixels_verified") != 4096:
+        errors.append("incomplete lavapipe pixel verification")
+    if (identity.get("request_without_draw") or metrics.get("p1_page_requests", 0) > 0):
+        if max(metrics.get("p1_draw_verified", 0), metrics.get("draw_verified", 0)) <= 0:
+            errors.append("request without draw: missing draw verification evidence")
+    if error := hardware_smoke_error(receipt):
+        errors.append(error)
+    return errors
 
 
 def _job_phase(spec_or_row: Dict[str, Any], job_name: str = "") -> str:
@@ -91,6 +132,9 @@ def aggregate_reports(
 
         row_status = "passed"
         row_reasons: List[str] = []
+        if job_phase == "P1" and len(job_receipts) != 1:
+            row_status = "failed"
+            row_reasons.append("expected one P1 receipt per job, cannot merge different runs")
         row_qualification = qualification_status
         row_aa_status = aa_status
         observed_ok_metrics: set[str] = set()
@@ -103,13 +147,11 @@ def aggregate_reports(
                 continue
 
             identity = rec.get("identity", {}) if isinstance(rec.get("identity"), dict) else {}
-            # P1 negative case: receipt SHA must match the expected matrix (cross-SHA reuse).
             if job_phase == "P1":
-                expected_sha = str(expected_matrix.get("sha", "") or "")
-                actual_sha = str(identity.get("sha", "") or "")
-                if expected_sha and actual_sha and actual_sha != expected_sha:
+                errors = _p1_errors(expected_matrix, spec, rec)
+                if errors:
                     row_status = "failed"
-                    row_reasons.append(f"sha mismatch: expected '{expected_sha}', got '{actual_sha}'")
+                    row_reasons.extend(errors)
                     continue
 
             rec_status = rec.get("status")
@@ -170,7 +212,7 @@ def aggregate_reports(
                 )
             elif rec_status == "passed":
                 if expected_adapter_kind == "hardware" and actual_adapter_kind == "hardware":
-                    row_qualification = "qualified"
+                    row_qualification = "hardware_smoke" if job_phase == "P1" else "qualified"
                 elif expected_adapter_kind == "any":
                     if actual_adapter_kind == "software":
                         row_qualification = "software_only"
@@ -191,16 +233,6 @@ def aggregate_reports(
                     and int(m.get("sample_count", 0)) > 0
                 ):
                     observed_ok_metrics.add(str(m.get("metric", "")))
-
-            # P1 negative case: request-only without draw evidence when declared.
-            if (
-                job_phase == "P1"
-                and bool(identity.get("request_without_draw"))
-                and "draw_verified" not in observed_ok_metrics
-                and "p1_draw_verified" not in observed_ok_metrics
-            ):
-                row_status = "failed"
-                row_reasons.append("request without draw: missing draw verification evidence")
 
         if row_status == "passed" and required_evidence:
             missing_ev = [ev for ev in required_evidence if ev not in observed_ok_metrics]
@@ -291,7 +323,7 @@ def aggregate_reports(
 
     if has_p1_jobs:
         p1_win_ok, p1_win_reason = _has_verified_hardware_receipt(
-            rows_by_job.get("p1-windows-gpu"), "p1_lifecycle_unit_passed", min_value=0.0
+            rows_by_job.get("p1-windows-gpu"), "d3d12_gpu_ms", min_value=0.0
         )
         if not p1_win_ok:
             p1_signoff_blockers.append(f"p1-windows-gpu: {p1_win_reason}")
@@ -305,7 +337,13 @@ def aggregate_reports(
         p1_signoff_blockers.append("baseline_phase excludes P1")
 
     p0_signed_off = bool(has_p0_jobs and overall_passed and not p0_signoff_blockers)
-    p1_signed_off = bool(has_p1_jobs and p1_overall_passed and not p1_signoff_blockers)
+    p1_hardware_smoke_passed = bool(has_p1_jobs and p1_overall_passed and not p1_signoff_blockers)
+    # All current P1 jobs are model or smoke jobs. None validates native A/B acceptance.
+    if has_p1_jobs:
+        p1_signoff_blockers.extend([
+            "Missing native SC/Nanite A/B and fallback runs with owner snapshots and post-drain checks",
+            "Missing page payload and draw verification, image comparisons and device timing windows",
+        ])
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -315,7 +353,8 @@ def aggregate_reports(
         "p0_signed_off": p0_signed_off,
         "p0_signoff_blockers": p0_signoff_blockers,
         "p1_overall_passed": p1_overall_passed,
-        "p1_signed_off": p1_signed_off,
+        "p1_hardware_smoke_passed": p1_hardware_smoke_passed,
+        "p1_signed_off": p1_hardware_smoke_passed and not p1_signoff_blockers,
         "p1_signoff_blockers": p1_signoff_blockers,
         "rows": rows,
     }
@@ -354,6 +393,8 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
     if blockers:
         lines.append(f"- **P0 Sign-Off Blockers**: {'; '.join(blockers)}")
     lines.append(f"- **P1 Overall Status**: {'PASSED' if p1_overall else 'FAILED'}")
+    if "baseline_phase excludes P1" not in p1_blockers:
+        lines.append(f"- **P1 Hardware Smoke**: {'PASSED' if report.get('p1_hardware_smoke_passed') else 'INCOMPLETE'}")
     lines.append(p1_signoff_line)
     if p1_blockers:
         lines.append(f"- **P1 Sign-Off Blockers**: {'; '.join(p1_blockers)}")

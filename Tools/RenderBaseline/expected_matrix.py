@@ -175,10 +175,11 @@ def _p1_jobs(
             "route_status": "routed" if windows_gpu_available else "skipped_not_requested",
             "expected_os": "windows",
             "expected_adapter_kind": "hardware",
-            "required_evidence": ["p1_lifecycle_unit_passed"],
+            "required_evidence": ["p1_lifecycle_unit_passed", "d3d12_gpu_ms", "vulkan_offscreen_pixels_verified",
+                                  "p1_nanite_steps_verified"],
             "qualification_status": "pending_aa" if windows_gpu_available else "pending_runner",
             "aa_status": "pending_aa",
-            "reason": "Self-hosted Windows X64 GPU serial P1 lifecycle / native Player scaffolding (reuses run_windows_gpu)",
+            "reason": "Windows lifecycle tests, D3D12 timestamps, Vulkan offscreen and Nanite page draw readbacks",
         },
         {
             "job": "p1-webgpu-browser",
@@ -188,7 +189,7 @@ def _p1_jobs(
             "route_status": "routed" if webgpu_browser_available else "skipped_not_requested",
             "expected_os": "windows",
             "expected_adapter_kind": "hardware",
-            "required_evidence": ["p1_shared_regression_verified"],
+            "required_evidence": ["p1_shared_regression_verified", "mode12_tiers_verified", "mode11_sponza_verified"],
             "qualification_status": "pending_aa" if webgpu_browser_available else "pending_runner",
             "aa_status": "pending_aa",
             "reason": "Self-hosted Windows Chrome WebGPU shared regression for P1 (reuses run_webgpu_browser)",
@@ -198,13 +199,13 @@ def _p1_jobs(
             "phase": "P1",
             "required": macos_route_status == "routed",
             "routed": macos_route_status == "routed",
-            "route_status": macos_route_status if macos_route_status == "routed" else macos_route_status,
+            "route_status": macos_route_status,
             "expected_os": "macos",
-            "expected_adapter_kind": "hardware",
+            "expected_adapter_kind": "none",
             "required_evidence": ["p1_lifecycle_unit_passed"],
-            "qualification_status": "pending_aa" if macos_route_status == "routed" else "pending_runner",
-            "aa_status": "pending_aa",
-            "reason": "Conditional self-hosted macOS Metal/MoltenVK/Dawn Native P1 lifecycle scaffolding",
+            "qualification_status": "model_only" if macos_route_status == "routed" else "pending_runner",
+            "aa_status": "not_applicable",
+            "reason": "Conditional self-hosted macOS CPU lifecycle model",
         },
     ]
 
@@ -216,6 +217,7 @@ def build_expected_matrix(
     windows_gpu_available: bool = True,
     webgpu_browser_available: bool = True,
     baseline_phase: str = "P0",
+    run_id: str = "",
 ) -> Dict[str, Any]:
     """Build expected-matrix.json describing required/optional jobs, required real-scene evidence, and qualification.
 
@@ -244,5 +246,6 @@ def build_expected_matrix(
         "schema_version": SCHEMA_VERSION,
         "phase": phase,
         "sha": sha,
+        **({"run_id": run_id} if run_id else {}),
         "jobs": jobs,
     }
