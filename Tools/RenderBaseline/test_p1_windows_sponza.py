@@ -117,5 +117,83 @@ class WindowsSponzaTest(unittest.TestCase):
                 self.inspect(rows)
 
 
+    def test_d3d12_requires_one_validated_hardware_host(self):
+        log = LOG.replace("[VulkanDevice] Picked physical device:", "[Part30.4] D3D12 device:").replace(
+            "[VulkanDevice] Initialized with validation layers enabled.",
+            "[D3D12:init] stage 1.2 debug layer enabled\n[D3D12:init] stage 3.1 D3D12CreateDevice (FL=0xc000, adapter=hw)")
+        log = "\n".join(line for line in log.splitlines() if "[VK-MEMBUDGET]" not in line)
+        settings = dict(SETTINGS, RHI_TEST_PLATFORM="d3d12")
+        result, heap = win.scene(log, settings, ADAPTER)
+        self.assertEqual(result["adapter"], ADAPTER)
+        self.assertIsNone(heap)
+        for marker in ("adapter=hw)", "stage 1.2 debug", "D3D12 device:", "normal_sources=24", "cosine_samples=256"):
+            with self.subTest(marker), self.assertRaises(ValueError):
+                win.scene(log.replace(marker, "missing"), settings, ADAPTER)
+        for error in ("id=690 severity=ERROR", "severity=CORRUPTION", "ID3D12InfoQueue unavailable",
+                      "message count limit dropped", "storage filter denied", "DXGI_ERROR_DEVICE_HUNG",
+                      "hr=0x80070057", "[D3D12Device] UAV write skipped", "[VulkanDevice] Picked physical device:", "[PRIMAL:ERROR][RHI] fault"):
+            with self.subTest(error), self.assertRaises(ValueError):
+                win.scene(log + "\n" + error, settings, ADAPTER)
+
+    def test_d3d12_dxgi_and_owner_proof_without_vma(self):
+        def fill(rows):
+            for row in rows:
+                for key in list(row):
+                    if key.startswith("vma_") or key == "driver_heaps":
+                        del row[key]
+                if row["event"] != "resource":
+                    row["dxgi"] = dict(vendor=0x10de, device=0x1c03, dedicated_bytes=6144 * win.MIB,
+                                       local_budget=5500 * win.MIB, local_usage=3648 * win.MIB,
+                                       local_allocated_bytes=3100 * win.MIB, local_block_bytes=3400 * win.MIB,
+                                       info_queue_checked=True, denied=0, discarded=0)
+            return rows
+
+        def inspect(rows, case="both", cycles=1):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "p1.jsonl"
+                write_trace(path, fill(rows))
+                return win.inspect_trace(path, case, None, cycles=cycles, backend="d3d12")
+
+        for name in win.native.CASES:
+            result = inspect(trace(cycles=0, case=name), name, 0)
+            self.assertNotIn("vma", result)
+            self.assertIsNone(result["dxgi"]["per_owner_committed_bytes"])
+            self.assertEqual(result["dxgi"]["observed_max_local_allocated_bytes"], 3100 * win.MIB)
+            self.assertEqual(result["dxgi"]["observed_max_local_block_bytes"], 3400 * win.MIB)
+        result = inspect(sample_trace())
+        self.assertEqual(result["dxgi"]["confirmed_in_flight_switches"], 2)
+        with self.assertRaisesRegex(ValueError, "pending fence"):
+            inspect(sample_trace(False))
+        for key, value in (("info_queue_checked", False), ("vendor", 0), ("device", 42),
+                           ("denied", 1), ("discarded", 1), ("local_usage", 0),
+                           ("local_allocated_bytes", True), ("local_block_bytes", 3099 * win.MIB),
+                           ("dedicated_bytes", 1), ("local_budget", 4096 * win.MIB)):
+            rows = fill([{"event": "initialized"}, {"event": "drained"}])
+            rows[-1]["dxgi"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                win.dxgi_observations(rows)
+
+    def test_d3d12_disk_inventory_is_not_a_pso_receipt(self):
+        entries, records = {}, []
+        for i, path in enumerate(win.REQUIRED_SHADERS):
+            stage = "PS" if ".frag." in path else "CS"
+            entries[path[:-4] + ".cso"] = dict(stage=stage, bytes=32, fnv64=i, sha256=str(i))
+            records.append(f"[P1DXIL] stage={stage} bytes=32 fnv64={i}")
+        text = "\n".join(records)
+        self.assertEqual(len(win.verify_dxil(text, entries)), len(entries))
+        for bad in ("", "\n".join(records[:-1]), text.replace("PS", "CS"), text.replace("32", "31"),
+                    text.replace("fnv64=2", "fnv64=0"), text + "\n[P1DXIL] corrupt"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                win.verify_dxil(bad, entries)
+
+
+    def test_d3d12_matrix_requires_reserve_and_two_generations(self):
+        limit = win.RESERVE_MIB * win.MIB + win.stress.POOL_BYTES + 2 * win.stress.SC_BYTES
+        with self.assertRaisesRegex(ValueError, "margin"):
+            win.check_matrix_budget({"dxgi": {"observed_min_driver_headroom_bytes": limit - 1}}, "d3d12")
+        win.check_matrix_budget({"dxgi": {"observed_min_driver_headroom_bytes": limit}}, "d3d12")
+        win.check_matrix_budget({"vma": {"observed_min_driver_headroom_bytes": limit - win.stress.SC_BYTES}}, "vulkan")
+
+
 if __name__ == "__main__":
     unittest.main()

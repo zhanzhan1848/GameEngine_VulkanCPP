@@ -11,8 +11,9 @@
 //     fence 目标值后，才允许轮转到下一槽并归零 bump。
 //   - Allocate(size, align)：当前槽线性 bump；耗尽返回 overflow=true，
 //     调用方 fallback 到 FlushBlocking 后重试（Vulkan/Metal 同款约定）。
-//   - QueueCopyBuffer / QueueCopyTexture：挂起拷贝列表，帧首
-//     EncodePendingCopies(cmdList) 统一编码（用户 pass 之前）。
+//   - 录制期间的 DEFAULT 缓冲写入独立 DIRECT 列表，紧挨消费提交前执行。
+//     两次 ExecuteCommandLists 之间缓冲衰减回 COMMON，不依赖下一次 Begin。
+//     纹理继续沿 StateTracker 的 EncodePendingCopies 路径。
 //   - 纹理上传：区域级 upload heap 布局由 ComputeRegionLayout 计算
 //     （RowPitch 对齐 D3D12_TEXTURE_DATA_PITCH_ALIGNMENT=256；源 footprint
 //     宽 = 区域宽，CopyTextureRegion 的 BOX 选区）；CopyTextureRegion 以
@@ -32,6 +33,7 @@
 
 #include "../../Core/RHITypes.h"
 #include "D3D12Abi.h"
+#include "D3D12BufferUploadOrder.h"
 
 // D3D12MemAlloc（v3.0.1，include 路径由 Engine/CMakeLists.txt 的
 // WIN32+ENABLE_D3D12 分支注入）。
@@ -117,9 +119,17 @@ public:
     }
 
     /// 无帧上下文的阻塞 flush（资产加载期）：一次性命令列表 + fence 等待。
-    void FlushBlocking();
+    [[nodiscard]] bool FlushBlocking();
 
-    bool HasPendingCopies() const { return !pools_[currentSlot_].pending.empty(); }
+    // Device-level writes are visible to the next DIRECT submission. They do
+    // not provide ordering between draws within a single command list.
+    [[nodiscard]] bool RecordBufferCopy(const Allocation& alloc, ID3D12Resource* dst,
+                                        u64 dstOffset, u64 size);
+    [[nodiscard]] bool SubmitRecordedBuffers();
+    const BufferUploadOrder& BufferOrder() const { return order_; }
+    void AbandonRecording(const BufferUploadOrder::Recording& recording);
+
+    bool HasPendingCopies() const { return TraceSlotPendingCount(currentSlot_) != 0; }
     bool IsInitialized() const { return device_ != nullptr; }
 
     // --- R21-C FRAME_TRACE 观察器（PRIMAL_D3D12_FRAME_TRACE 埋点读环状态；
@@ -135,7 +145,7 @@ public:
         return slot < FRAME_SLOTS ? pools_[slot].lastUseTarget : 0;
     }
     size_t TraceSlotPendingCount(u32 slot) const {
-        return slot < FRAME_SLOTS ? pools_[slot].pending.size() : 0;
+        return slot < FRAME_SLOTS ? pools_[slot].pending.size() + pools_[slot].recordedBuffers : 0;
     }
 
 private:
@@ -171,12 +181,22 @@ private:
         u64 capacity = 0;
         u64 lastUseTarget = 0;                 ///< 上次消费提交的 fence 目标值
         std::vector<PendingCopy> pending;
+        // At most one allocator/list per ring slot, created on first use.
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> copyAllocator;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> copyList;
+        u64 copyTarget = 0;
+        u64 recordedBuffers = 0;
+        // A graphics list may still refer to these texture staging bytes
+        // even after a later, independent blocking copy has completed.
+        u64 encodedEnd = 0;
     };
 
     /// 设备侧编码辅助（StateTracker 集成 + 提交）；供 EncodePendingCopies 与
     /// FlushBlocking 复用。
     void EncodePoolCopies(ID3D12GraphicsCommandList* cmd, FramePool& pool);
 
+    BufferUploadOrder order_;
+    bool failed_ = false;
     D3D12Device* device_ = nullptr;   // 非拥有；访问 allocator/fence/tracker
     FramePool pools_[FRAME_SLOTS];
     u32 currentSlot_ = 0;

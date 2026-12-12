@@ -5119,6 +5119,9 @@ if(WIN32 AND ENABLE_D3D12)
         primal_stage_d3d12_agility(TestD3D12AnalyticLightVisibility)
     endif()
     add_test(NAME TestD3D12AnalyticLightVisibility COMMAND TestD3D12AnalyticLightVisibility)
+    add_test(NAME TestD3D12RecordingUpload COMMAND TestD3D12AnalyticLightVisibility --upload-only)
+    set_tests_properties(TestD3D12RecordingUpload PROPERTIES
+        FAIL_REGULAR_EXPRESSION "D3D12:validation[^\n]*severity=(ERROR|CORRUPTION);DXGI_ERROR_DEVICE_")
 endif()
 
 # ---- runtime-ui S1: Engine/UI Headless（布局/命中/文档/诊断）----

@@ -69,6 +69,12 @@ bool EnvFlag(const char* name) {
     return v && std::strcmp(v, "1") == 0;
 }
 
+// P1 gates opt in at process startup. Product runs keep their existing filters.
+bool P1ChecksInfoQueue() {
+    static const bool enabled = EnvFlag("PRIMAL_P1_D3D12_SCENE") || EnvFlag("PRIMAL_P1_PLAYER");
+    return enabled;
+}
+
 /// R21-D：默认开启类 env 的显式关闭判定（"0"=关，未设/其他值=默认开）。
 bool EnvFlagDisabled(const char* name) {
     const char* v = std::getenv(name);
@@ -182,6 +188,10 @@ bool D3D12Device::initializeImpl() {
     const bool validationLaneOff = EnvFlagDisabled("PRIMAL_D3D12_VALIDATION");
     const bool debugLayerEnabled =
         (desc_.enableDebug || desc_.enableValidation) && !validationLaneOff;
+    if (P1ChecksInfoQueue() && (!debugLayerEnabled || EnvFlagDisabled("PRIMAL_D3D12_ERROR_LOG"))) {
+        PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] P1 requires debug layer and validation logging";
+        return false;
+    }
     PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
         << "[D3D12:init] stage 0 enter (agility_runtime=" << kAgilityRuntime
         << ", debug=" << (debugLayerEnabled ? 1 : 0)
@@ -428,15 +438,34 @@ bool D3D12Device::createDeviceAndQueue() {
             // storage 允许层：空过滤（无 deny 项）= ERROR/WARNING/INFO 全入
             // 存储；总量上限见 kInfoQueueMessageLimit（满后最旧被新消息挤出，
             // 抬至 65536 防真硬件 init 期刷量挤丢——d3d12-blackfix）。
-            D3D12_INFO_QUEUE_FILTER allowAll{};
-            (void)infoQueue_->PushStorageFilter(&allowAll);
-            (void)infoQueue_->SetMessageCountLimit(kInfoQueueMessageLimit);
+            if (P1ChecksInfoQueue()) {
+                // Record pre-existing losses before installing the filters. Never
+                // subtract them from the counters reported at drain or capture.
+                PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
+                    << "[P1InfoQueue] before_filters denied=" << infoQueue_->GetNumMessagesDeniedByStorageFilter()
+                    << " discarded=" << infoQueue_->GetNumMessagesDiscardedByMessageCountLimit()
+                    << " stored=" << infoQueue_->GetNumStoredMessages();
+                if (FAILED(infoQueue_->PushEmptyStorageFilter()) ||
+                    FAILED(infoQueue_->PushEmptyRetrievalFilter()) ||
+                    FAILED(infoQueue_->SetMessageCountLimit(kInfoQueueMessageLimit))) {
+                    PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] P1 InfoQueue setup failed";
+                    return false;
+                }
+            } else {
+                D3D12_INFO_QUEUE_FILTER allowAll{};
+                (void)infoQueue_->PushStorageFilter(&allowAll);
+                (void)infoQueue_->SetMessageCountLimit(kInfoQueueMessageLimit);
+            }
             // break 语义：CORRUPTION/ERROR 同门（默认关）；WARNING 恒不 break。
             const BOOL breakOnError = EnvFlag("PRIMAL_D3D12_BREAK_ON_ERROR") ? TRUE : FALSE;
             infoQueue_->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, breakOnError);
             infoQueue_->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, breakOnError);
             infoQueue_->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, FALSE);
         } else {
+            if (P1ChecksInfoQueue()) {
+                PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] ID3D12InfoQueue unavailable for P1";
+                return false;
+            }
             PRIMAL_LOG_STREAM(Warn, "RHI")
                 << "[D3D12Device] ID3D12InfoQueue unavailable — validation "
                    "errors will NOT be collected/logged" << std::endl;
@@ -483,14 +512,18 @@ void D3D12Device::DrainInfoQueueMessages(const char* context) {
     // （beginFrame/pre+post-execute）维持只打 ERROR/CORRUPTION 不变。用
     // context 判定而非加签名参数：本修复不动头文件。
     const bool verboseInit = context && std::strcmp(context, "init") == 0;
-    u64 infoCount = 0;
+    u64 infoCount = 0, unreadable = 0;
     const u64 count = infoQueue_->GetNumStoredMessages();
     for (u64 i = 0; i < count; ++i) {
         SIZE_T size = 0;
-        if (FAILED(infoQueue_->GetMessage(i, nullptr, &size)) || size == 0) continue;
+        if (FAILED(infoQueue_->GetMessage(i, nullptr, &size)) || size < sizeof(D3D12_MESSAGE)) {
+            ++unreadable;
+            continue;
+        }
         std::string buffer(size, '\0');
         if (FAILED(infoQueue_->GetMessage(
-                i, reinterpret_cast<D3D12_MESSAGE*>(buffer.data()), &size))) {
+                i, reinterpret_cast<D3D12_MESSAGE*>(buffer.data()), &size)) || size < sizeof(D3D12_MESSAGE)) {
+            ++unreadable;
             continue;
         }
         const auto* msg = reinterpret_cast<const D3D12_MESSAGE*>(buffer.data());
@@ -555,7 +588,8 @@ void D3D12Device::DrainInfoQueueMessages(const char* context) {
     // ② 消息总数上限挤出——进了队列但被新消息挤掉，内容永不可见
     //    （d3d12-blackfix：原文案把 ① 的 getter 误标成 "limit 512" 归因）。
     const u64 denied = infoQueue_->GetNumMessagesDeniedByStorageFilter();
-    if (denied != infoQueueLastDenied_) {
+    const bool newlyDenied = denied != infoQueueLastDenied_;
+    if (newlyDenied) {
         PRIMAL_LOG_STREAM(Warn, "RHI.D3D12")
             << "[D3D12:validation] " << (context ? context : "")
             << " storage filter denied " << (denied - infoQueueLastDenied_)
@@ -566,6 +600,11 @@ void D3D12Device::DrainInfoQueueMessages(const char* context) {
     // InfoQueue 计数回落时静默重置基线，防无符号下溢误报）。
     static u64 lastDiscardedByLimit = 0;
     const u64 discarded = infoQueue_->GetNumMessagesDiscardedByMessageCountLimit();
+    if (P1ChecksInfoQueue() && (unreadable || newlyDenied || discarded > lastDiscardedByLimit ||
+                                (verboseInit && (denied || discarded)))) {
+        PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] P1 InfoQueue validation failed at " << context
+            << " denied=" << denied << " discarded=" << discarded << " unreadable=" << unreadable;
+    }
     if (discarded > lastDiscardedByLimit) {
         PRIMAL_LOG_STREAM(Warn, "RHI.D3D12")
             << "[D3D12:validation] " << (context ? context : "")
@@ -739,6 +778,7 @@ void D3D12Device::shutdownImpl() {
     }
     // Debug 对象泄漏报告：release 本体前先摘除设备引用。
     if (device_ && infoQueue_) {
+        if (P1ChecksInfoQueue()) DrainInfoQueueMessages("shutdown");
         infoQueue_.Reset();
     }
     if (device_) {
@@ -1367,13 +1407,22 @@ u64 D3D12Device::ExecuteAndSignal(ID3D12GraphicsCommandList* list) {
     // 直连路径若缺 pre drain，层内在 ExecuteCommandLists 里 AV（二十测
     // D3D12SDKLayers+0xf2d3e 崩溃形态）时录制期消息全部随进程丢失。
     DrainInfoQueueMessages("pre-execute");
+    if (!uploadRing_.SubmitRecordedBuffers()) {
+        DrainInfoQueueMessages("copy-submit-failed");
+        return 0;
+    }
     ID3D12CommandList* lists[] = {list};
     graphicsQueue_->ExecuteCommandLists(1, lists);
     // R21-D：post-execute drain——debug 层对命令列表的提交期验证
     //（ExecuteCommandLists 内同步执行）在此已入存储。
     DrainInfoQueueMessages("post-execute");
     const u64 target = fencePool_.NextTarget();
-    if (!fencePool_.Signal(graphicsQueue_.Get(), target)) return 0;
+    if (!fencePool_.Signal(graphicsQueue_.Get(), target)) {
+        uploadRing_.failed_ = true;
+        return 0;
+    }
+    descriptorHeaps_.OnSubmit(target);
+    uploadRing_.OnSubmitConsumed(target);
     return target;
 }
 
@@ -1399,6 +1448,15 @@ bool D3D12Device::submitImpl(const QueueSubmitInfo& info) {
         return false;
     }
 
+    d3d12::D3D12SyncObject* sync = nullptr;
+    if (info.signalFence != handles::INVALID_SYNC) {
+        sync = GetSync(info.signalFence);
+        if (!sync || !sync->GetFence()) {
+            PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] invalid signalFence";
+            return false;
+        }
+    }
+
     // wait/signalSemaphore：D3D12 无 GPU-GPU semaphore——接受并忽略
     // （单 DIRECT 队列有序；一次提示在 D3D12SwapChain/D3D12Sync 层）。
     // 提交边界状态衰减（tracker）：GPU 在 ExecuteCommandLists 完成后对
@@ -1414,9 +1472,10 @@ bool D3D12Device::submitImpl(const QueueSubmitInfo& info) {
     }
 
     // 帧槽设施的护栏登记（该提交消费本槽描述符/staging 分配）。
-    descriptorHeaps_.OnSubmit(target);
-    uploadRing_.OnSubmitConsumed(target);
+    cmd->OnDeviceSubmit(target);
     cmd->OnSubmitted(frameTraceBeginFrameSeq_, target);
+    // The shared fence already covers the list even if a secondary signal fails.
+    cmd->SetState(CommandBufferState::Submitted);
 
     // R21-C 逐提交埋点 + 宿主帧生命周期探测器：连续多次提交而无
     // BeginFrame（submitSeq 持续领先 beginFrameSeq）说明宿主不驱动设备帧
@@ -1457,20 +1516,10 @@ bool D3D12Device::submitImpl(const QueueSubmitInfo& info) {
     frameTraceMigrations_ = 0;
     frameTraceSetCreates_ = 0;
 
-    // signalFence（RenderSystem frameFences_）：目标值 = 该 sync 对象上次 +1，
-    // 队列 Signal——WaitForSync 即 CPU 事件等待。无 signalFence 时同步等
-    // 待共享 fence，供命令缓冲 destroy 兜底。
-    if (info.signalFence != handles::INVALID_SYNC) {
-        if (d3d12::D3D12SyncObject* sync = GetSync(info.signalFence)) {
-            const u64 syncTarget = sync->NextSignalValue();
-            if (FAILED(graphicsQueue_->Signal(sync->GetFence(), syncTarget))) {
-                PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] signalFence Signal failed" << std::endl;
-                return false;
-            }
-        }
+    if (sync && FAILED(graphicsQueue_->Signal(sync->GetFence(), sync->NextSignalValue()))) {
+        PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] signalFence Signal failed" << std::endl;
+        return false;
     }
-    cmd->OnDeviceSubmit(target);
-    cmd->SetState(CommandBufferState::Submitted);  // Vulkan B8 同款状态推进
     return true;
 }
 
@@ -2030,14 +2079,17 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                     case D3D12_DESCRIPTOR_RANGE_TYPE_CBV: {
                         // CBV 尺寸须 256 倍数；BufferLocation 256 对齐（烘焙偏移）。
                         D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
-                        cbv.BufferLocation = buffer->GetGpuAddress() + bi.offset;
+                        const auto address = buffer->GetGpuAddress();
+                        const auto nativeWidth = buffer->GetNativeResource()->GetDesc().Width;
+                        cbv.BufferLocation = address + bi.offset;
                         cbv.SizeInBytes = d3d12::ConstantBufferViewSize(
-                            buffer->GetBufferDesc().size, buffer->GetNativeResource()->GetDesc().Width,
-                            bi.offset, bi.range);
-                        if (!cbv.SizeInBytes) {
+                            buffer->GetBufferDesc().size, nativeWidth, bi.offset, bi.range);
+                        if (!cbv.SizeInBytes || !address || cbv.BufferLocation < address ||
+                            cbv.BufferLocation % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT != 0) {
                             PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] invalid CBV offset/range set="
                                 << write.dstSet << " binding=" << write.dstBinding << " offset=" << bi.offset
-                                << " range=" << bi.range << " size=" << buffer->GetBufferDesc().size << std::endl;
+                                << " range=" << bi.range << " size=" << buffer->GetBufferDesc().size
+                                << " nativeWidth=" << nativeWidth << " address=" << address << std::endl;
                             native->CreateConstantBufferView(nullptr, dst);
                             break;
                         }
@@ -2049,12 +2101,13 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                         {
                             static std::atomic<u32> s_cbvAuditCount{0};
                             if (s_cbvAuditCount.fetch_add(1, std::memory_order_relaxed) < 8) {
-                                PRIMAL_LOG_STREAM(Error, "RHI")
+                                PRIMAL_LOG_STREAM(Info, "RHI")
                                     << "[D3D12_CBV] set=" << write.dstSet
                                     << " binding=" << write.dstBinding
                                     << " va=0x" << std::hex << cbv.BufferLocation
                                     << std::dec << " viewSize=" << cbv.SizeInBytes
                                     << " bufSize=" << buffer->GetBufferDesc().size
+                                    << " nativeWidth=" << nativeWidth << " offset=" << bi.offset
                                     << " heapDefault="
                                     << (buffer->GetHeapType() == D3D12_HEAP_TYPE_DEFAULT ? 1 : 0)
                                     << " name='" << buffer->GetBufferDesc().name << "'"
@@ -2250,11 +2303,18 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
 
 bool D3D12Device::UploadBufferDataViaRing(ID3D12Resource* dst, const void* data,
                                           u64 size, u64 dstOffset) {
-    if (!dst || !data || size == 0) return false;
+    const bool recording = IsFrameRecording();
+    // Several legacy mesh upload callers can only log errors. A partial
+    // upload must also stop their command list from reaching the queue.
+    const auto reject = [&]() {
+        if (recording) uploadRing_.failed_ = true;
+        return false;
+    };
+    if (!dst || !data || !size) return reject();
     d3d12::D3D12UploadRing::Allocation alloc = uploadRing_.Allocate(size);
     if (alloc.overflow) {
         // 容量耗尽：排干在飞后重试一次（Vulkan/Metal 同款约定）。
-        uploadRing_.FlushBlocking();
+        if (!uploadRing_.FlushBlocking()) return reject();
         alloc = uploadRing_.Allocate(size);
         if (alloc.overflow) {
             // R20-B：上传失败不再静默——调用方（如 RenderMesh::Create）可能
@@ -2263,21 +2323,25 @@ bool D3D12Device::UploadBufferDataViaRing(ID3D12Resource* dst, const void* data,
                 << "[D3D12Device] ring upload FAILED (buffer): size=" << size
                 << " dstOffset=" << dstOffset << " (single shot > slot capacity?)"
                 << std::endl;
-            return false;
+            return reject();
         }
     }
     std::memcpy(alloc.cpuPtr, data, size);
-    uploadRing_.QueueCopyBuffer(alloc, dst, dstOffset, size);
+    if (recording) {
+        if (!uploadRing_.RecordBufferCopy(alloc, dst, dstOffset, size)) {
+            PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Upload] failed to record DEFAULT buffer copy";
+            return reject();
+        }
+    } else {
+        uploadRing_.QueueCopyBuffer(alloc, dst, dstOffset, size);
+    }
     if (EnvFlag("PRIMAL_D3D12_UPLOAD_TRACE")) {
         PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
             << "[D3D12Device] ring upload (buffer): size=" << size
             << " dstOffset=" << dstOffset << " stagingOffset=" << alloc.offset
-            << (IsFrameRecording() ? " [frame-queued]" : " [blocking]") << std::endl;
+            << (recording ? " [frame-queued]" : " [blocking]") << std::endl;
     }
-    if (!IsFrameRecording()) {
-        uploadRing_.FlushBlocking();  // 资产加载期语义：立即落 GPU
-    }
-    return true;
+    return recording || uploadRing_.FlushBlocking();
 }
 
 bool D3D12Device::UploadTextureDataViaRing(ID3D12Resource* texture, ResourceHandle textureId,
@@ -2323,7 +2387,7 @@ bool D3D12Device::UploadTextureDataViaRing(ID3D12Resource* texture, ResourceHand
         uploadRing_.Allocate(layout.totalBytes,
                              d3d12::D3D12UploadRing::TEXTURE_STAGING_ALIGNMENT);
     if (alloc.overflow) {
-        uploadRing_.FlushBlocking();
+        if (!uploadRing_.FlushBlocking()) return false;
         alloc = uploadRing_.Allocate(
             layout.totalBytes,
             d3d12::D3D12UploadRing::TEXTURE_STAGING_ALIGNMENT);
@@ -2369,7 +2433,7 @@ bool D3D12Device::UploadTextureDataViaRing(ID3D12Resource* texture, ResourceHand
             << (IsFrameRecording() ? " [frame-queued]" : " [blocking]") << std::endl;
     }
     if (!IsFrameRecording()) {
-        uploadRing_.FlushBlocking();
+        if (!uploadRing_.FlushBlocking()) return false;
     }
     return true;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Vulkan Sponza owner lifetimes on the Windows 6 GB runner, with shared linear maps."""
+"""Vulkan and opt-in D3D12 Sponza owner lifetimes on the Windows 6 GB runner, with shared linear maps."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import time
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from Tools.RenderBaseline import run_p1_native as native, run_p1_stress as stress
-from scripts import fetch_assets
+from scripts import build_d3d12_shaders as dxil, fetch_assets
 
 MIB = 1024 * 1024
 STATIC_FRAMES, CYCLES = stress.IMAGE_WARMUP + 1, 20
@@ -36,7 +36,82 @@ REQUIRED_SHADERS = (
 )
 
 
-def staged_inputs(root: Path, scratch: Path, out: Path) -> dict:
+def dxil_inputs(root: Path) -> dict:
+    """Verify the project's DXC manifest, sources and compiled products without rebuilding."""
+    folder = root / "EngineTest/shaders/d3d12"
+    dxil.check(dxil.catalog(), folder, partial=False)
+    artifacts = dxil.load_manifest(folder / dxil.MANIFEST)
+    required = {name.removesuffix(".spv") + ".cso" for name in REQUIRED_SHADERS}
+    if not required.issubset(artifacts):
+        raise ValueError("missing D3D12 World GI or surface cache shader")
+    seen = {}
+    for name, recipe in artifacts.items():
+        data = (folder / name).read_bytes()
+        # Use the same FNV-1a/64 identifier as the successful D3D12 PSO creation log.
+        # SHA-256 remains the provenance record checked by the project's DXC gate.
+        if data[:4] != b"DXBC" or b"DXIL" not in data or hashlib.sha256(data).hexdigest() != recipe["cso_sha256"]:
+            raise ValueError(f"invalid DXIL: {name}")
+        fingerprint = 0xcbf29ce484222325
+        for value in data:
+            fingerprint = ((fingerprint ^ value) * 0x100000001b3) & 0xffffffffffffffff
+        seen[name] = dict(bytes=len(data), fnv64=fingerprint, sha256=recipe["cso_sha256"],
+                          stage=recipe["profile"].split("_")[0].upper())
+    return seen
+
+
+def verify_dxil(log: str, inputs: dict) -> dict:
+    expected = {name.removesuffix(".spv") + ".cso" for name in REQUIRED_SHADERS}
+    by_code = {}
+    for name, item in inputs.items():
+        key = item["stage"], item["bytes"], item["fnv64"]
+        by_code.setdefault(key, set()).add(name)
+    matched = set()
+    records = re.findall(r"\[P1DXIL\] stage=(VS|PS|CS) bytes=(\d+) fnv64=(\d+)\b", log)
+    if len(records) != log.count("[P1DXIL]"):
+        raise ValueError("malformed PSO shader evidence")
+    for stage, size, fingerprint in records:
+        names = by_code.get((stage, int(size), int(fingerprint)))
+        if not names or len({inputs[name]["sha256"] for name in names}) != 1:
+            raise ValueError("unrecognized or ambiguous PSO shader bytecode")
+        matched.update(names)
+    if not expected.issubset(matched):
+        raise ValueError(f"no successful PSO evidence for {sorted(expected - matched)}")
+    return {name: inputs[name]["sha256"] for name in sorted(matched)}
+
+
+def dxgi_observations(rows: list) -> dict:
+    if not rows:
+        raise ValueError("no DXGI snapshots")
+    usage, headroom, adapter = [], [], None
+    allocated, blocks = [], []
+    for row in rows:
+        memory = row.get("dxgi")
+        if not isinstance(memory, dict) or memory.get("info_queue_checked") is not True:
+            raise ValueError("missing D3D12 InfoQueue or DXGI sample")
+        native._check_counts(memory, ("vendor", "device", "dedicated_bytes", "local_budget", "local_usage",
+                                      "local_allocated_bytes", "local_block_bytes", "denied", "discarded"), "DXGI")
+        allocated.append(memory["local_allocated_bytes"])
+        blocks.append(memory["local_block_bytes"])
+        if allocated[-1] > blocks[-1]:
+            raise ValueError("D3D12MA allocations exceed local blocks")
+        current = (memory["vendor"], memory["device"], memory["dedicated_bytes"])
+        if (memory["denied"] or memory["discarded"] or current[0] != 0x10de or not current[1]
+                or not 6000 * MIB <= current[2] <= 6144 * MIB or (adapter is not None and current != adapter)):
+            raise ValueError("lost InfoQueue messages or unexpected D3D12 adapter")
+        adapter = current
+        usage.append(memory["local_usage"])
+        headroom.append(memory["local_budget"] - usage[-1])
+        if not usage[-1] or headroom[-1] < RESERVE_MIB * MIB:
+            raise ValueError("insufficient DXGI local budget headroom")
+    if not max(allocated):
+        raise ValueError("no D3D12MA allocations observed")
+    return dict(observed_max_local_allocated_bytes=max(allocated), observed_max_local_block_bytes=max(blocks),
+                vendor_id=adapter[0], device_id=adapter[1], dedicated_bytes=adapter[2],
+                info_queue_samples=len(rows), observed_max_driver_usage_bytes=max(usage),
+                observed_min_driver_headroom_bytes=min(headroom), per_owner_committed_bytes=None)
+
+
+def staged_inputs(root: Path, scratch: Path, out: Path, backend: str = "vulkan") -> dict:
     """Reuse the parity checkout, never resolve missing textures from a previous checkout."""
     manifest = root / "asset-manifests/sponza.json"
     files = [a for a in fetch_assets.load_manifest(manifest)["assets"] if "windows-f350" in a["groups"]]
@@ -60,14 +135,17 @@ def staged_inputs(root: Path, scratch: Path, out: Path) -> dict:
     if hashlib.sha256(sun).hexdigest() != SUN_SHA:
         raise ValueError("single-sun fixture differs from the frozen input")
     (scratch / "sun.txt").write_bytes(sun)
-    shaders = native.shader_inputs(root, "vulkan")
-    for name in REQUIRED_SHADERS:
-        relative = "Engine/Graphics/Vulkan/shaders/" + name
-        if relative not in shaders:
-            raise ValueError(f"missing SPIR-V: {relative}")
-        with (root / relative).open("rb") as f:
-            if f.read(4) != b"\x03\x02#\x07":
-                raise ValueError(f"invalid SPIR-V: {relative}")
+    if backend == "d3d12":
+        shaders = dxil_inputs(root)
+    else:
+        shaders = native.shader_inputs(root, "vulkan")
+        for name in REQUIRED_SHADERS:
+            relative = "Engine/Graphics/Vulkan/shaders/" + name
+            if relative not in shaders:
+                raise ValueError(f"missing SPIR-V: {relative}")
+            with (root / relative).open("rb") as f:
+                if f.read(4) != b"\x03\x02#\x07":
+                    raise ValueError(f"invalid SPIR-V: {relative}")
     native.write_json(out / "shader-inputs.json", shaders)
     return {"assets": hashes, "manifest_sha256": native.digest(manifest), "sun_sha256": SUN_SHA,
             "shader_inputs_sha256": native.digest(out / "shader-inputs.json")}
@@ -98,53 +176,86 @@ def observe_adapter(samples: list, first: bool) -> dict:
     return sample
 
 
-def scene(log: str, settings: dict, adapter: str) -> tuple[dict, int]:
-    result = native.scene_observation(log, "vulkan")
+def scene(log: str, settings: dict, adapter: str) -> tuple[dict, int | None]:
+    backend = settings.get("RHI_TEST_PLATFORM", "vulkan")
+    result = native.scene_observation(log, backend)
     failure = stress.FAILURE.search(log)
     if failure or "[P1] validation=0" in log or "out of memory" in log.lower():
         raise ValueError(f"fault, validation or allocation failure: {failure and failure[0]}")
-    if (result["adapter"] != adapter or not GPU.fullmatch(adapter) or
-            log.count("[VulkanDevice] Picked physical device:") != 1 or
+    if result["adapter"] != adapter or not GPU.fullmatch(adapter):
+        raise ValueError("unexpected GPU")
+    if backend == "d3d12":
+        if (log.count("[Part30.4] D3D12 device:") != 1 or
+                "[D3D12:init] stage 1.2 debug layer enabled" not in log or "adapter=hw)" not in log or
+                re.search(r"DXGI_ERROR_|ID3D12InfoQueue unavailable|severity=CORRUPTION|storage filter denied|"
+                          r"message count limit dropped|adapter=WARP|hr=0x8[0-9a-f]{7}|"
+                          r"\[D3D12\w+\][^\r\n]*\b(?:skipped|failed|invalid|rejected)\b", log, re.I)):
+            raise ValueError("D3D12 hardware or validation failure")
+    elif (log.count("[VulkanDevice] Picked physical device:") != 1 or
             "[VulkanDevice] Initialized with validation layers enabled." not in log):
         raise ValueError("missing GTX 1060 hardware or validation")
-    result["v5_inputs"] = native.v5_observation(log, "vulkan", settings)
+    result["v5_inputs"] = native.v5_observation(log, backend, settings)
     assets = settings["PRIMAL_TEST_ASSET_DIR"]
     frames = settings["SPONZA_MAX_FRAMES"]
     required = (f"[Part30.4] model path: {assets}/Sponza.model (model=Sponza.model, source=env)",
                 f"[Part37] Loading HDR: {assets}/textures/hdr/sunset.hdr (source=env)",
                 "[Part37] IBL wired to pipeline", "[Part30.4] Registered 393 materials",
                 "[Part30.4] Textures: diffuse 392 loaded / 1 fallback; normal 392 / 1; ORM 374 / 19",
-                "[P1Sponza] normal_sources=24 orm_sources=18 format=RGBA8_UNorm shared_sampler=1",
-                "[VK-MEMBUDGET] init membudget ext=VK_EXT_memory_budget")
+                "[P1Sponza] normal_sources=24 orm_sources=18 format=RGBA8_UNorm shared_sampler=1")
+    if backend == "vulkan":
+        required += ("[VK-MEMBUDGET] init membudget ext=VK_EXT_memory_budget",)
     for marker in required:
         if marker not in log:
             raise ValueError(f"missing scene marker: {marker}")
     if (result["meshes"] != 393 or result["proxies"] != 393 or
             not re.search(rf"SPONZA_MAX_FRAMES={frames} reached[^\r\n]*clean exit at frame {frames}\b", log)):
         raise ValueError("incomplete scene or early exit")
+    if backend == "d3d12":
+        return result, None
     heaps = re.findall(r"\[VK-MEMBUDGET\] init membudget heap=(\d+) used=[\d.]+MB budget=([\d.]+)MB \(device-local\)", log)
     if not heaps:
         raise ValueError("missing device-local memory budget")
     return result, int(max(heaps, key=lambda h: float(h[1]))[0])
 
 
-def inspect_trace(path: Path, case: str, heap: int, *, cycles: int = 0) -> dict:
+def inspect_trace(path: Path, case: str, heap: int | None, *, cycles: int = 0,
+                  backend: str = "vulkan") -> dict:
     events = []
     rows = list(stress.checked_snapshots(path, events))
     if cycles:
-        result = stress.read_stress_trace(path, "vulkan", cycles)
+        result = stress.read_stress_trace(path, backend, cycles)
     else:
         result = native.read_trace(path, case, STATIC_FRAMES)
         for row in rows:
             if row["event"] in ("initialized", "submitted"):
-                stress.check_policy(row, "vulkan", *native.CASES[case])
+                stress.check_policy(row, backend, *native.CASES[case])
                 if row.get("cycle") != 0 or row.get("debug_view") != 0:
                     raise ValueError("unexpected switching in a static case")
     if result["sc_fallback"]:
-        raise ValueError("SC candidate unavailable on the requested Vulkan profile")
+        raise ValueError("SC candidate unavailable on the requested profile")
+
+    pending = [row for row in rows if cycles and row["event"] == "submitted" and
+               row["cycle"] and row["step"] in (1, 3)]
+    last_use, releases = {}, {}
+    for e in events:
+        key, ticket, kind = e["id"], e["ticket"], e["kind"]
+        if kind == 3:
+            last_use[key] = ticket
+        elif kind == 4 and e["owner"] == "sc" and ticket and last_use.get(key) == ticket:
+            releases[ticket] = releases.get(ticket, 0) + 1
+    for row in pending:
+        ticket = row["ticket"] - 1
+        if (ticket <= row["completed_ticket"] or releases.get(ticket) != 6 or
+                row["sc"]["retiring_handles"] < 6 or row["sc"]["retiring_bytes"] < stress.SC_BYTES):
+            raise ValueError("SC switch lacks six last-used atlases pending fence completion")
+    if len(pending) != 2 * cycles:
+        raise ValueError("incomplete in-flight observations")
+    if backend == "d3d12":
+        result["dxgi"] = dxgi_observations(rows)
+        result["dxgi"]["confirmed_in_flight_switches"] = len(pending)
+        return result
 
     blocks, allocations, usage, free = [], [], [], []
-    pending = []
     for row in rows:
         native._check_counts(row, ("vma_total_block_bytes", "vma_total_allocation_bytes", "vma_total_unused_bytes"), "VMA")
         blocks.append(row["vma_total_block_bytes"])
@@ -163,13 +274,10 @@ def inspect_trace(path: Path, case: str, heap: int, *, cycles: int = 0) -> dict:
         free.append(local["budget_bytes"] - usage[-1])
         if not usage[-1] or free[-1] < RESERVE_MIB * MIB:
             raise ValueError("insufficient device-local budget headroom")
-        if cycles and row["event"] == "submitted" and row["cycle"] and row["step"] in (1, 3):
-            pending.append(row)
-
-    active, last_use, releases = {}, {}, {}
+    active = {}
     created = {owner: 0 for owner in native.OWNERS}
     for e in events:
-        key, ticket, kind = e["id"], e["ticket"], e["kind"]
+        key, kind = e["id"], e["kind"]
         if kind == 0:
             native._check_counts(e, ("vma_block_id", "vma_block_bytes", "vma_allocation_bytes",
                                      "vma_offset", "vma_dedicated"), "VMA binding")
@@ -182,19 +290,8 @@ def inspect_trace(path: Path, case: str, heap: int, *, cycles: int = 0) -> dict:
                     raise ValueError("overlapping live VMA allocations")
             active[key] = (block, start, start + size)
             created[e["owner"]] += 1
-        elif kind == 3:
-            last_use[key] = ticket
-        elif kind == 4 and e["owner"] == "sc" and ticket and last_use.get(key) == ticket:
-            releases[ticket] = releases.get(ticket, 0) + 1
         elif kind == 5:
             del active[key]
-    for row in pending:
-        ticket = row["ticket"] - 1
-        if (ticket <= row["completed_ticket"] or releases.get(ticket) != 6 or
-                row["sc"]["retiring_handles"] < 6 or row["sc"]["retiring_bytes"] < stress.SC_BYTES):
-            raise ValueError("SC switch lacks six last-used atlases pending fence completion")
-    if len(pending) != 2 * cycles:
-        raise ValueError("incomplete in-flight observations")
     result["vma"] = dict(creates=created, observed_max_all_heap_block_bytes=max(blocks),
                          observed_max_all_heap_allocation_bytes=max(allocations),
                          device_local_heap=heap, observed_max_driver_usage_bytes=max(usage),
@@ -231,6 +328,15 @@ def launch(binary: Path, directory: Path, settings: dict, samples: list) -> None
             raise ValueError(f"native host exited {process.returncode}")
 
 
+def check_matrix_budget(run: dict, backend: str) -> None:
+    # Allow two generations of SC during a D3D12 reactivation before the
+    # previous fence completes. Keep the existing Vulkan gate unchanged.
+    source, copies = ("dxgi", 2) if backend == "d3d12" else ("vma", 1)
+    required = RESERVE_MIB * MIB + copies * stress.SC_BYTES + stress.POOL_BYTES
+    if run[source]["observed_min_driver_headroom_bytes"] < required:
+        raise ValueError("insufficient measured margin for atlas generations and page pool")
+
+
 def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) -> dict:
     directory = args.out / sample
     directory.mkdir()
@@ -247,6 +353,16 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
                     PRIMAL_TEST_LIGHT_FILE=(scratch / "sun.txt").as_posix(), RHI_TEST_PLATFORM="vulkan",
                     SPONZA_MAX_FRAMES=str(frames), SPGI_CAM_LOCK="1", PRIMAL_FIXED_DT="0.016",
                     PRIMAL_SPONZA_WATCHDOG_SECS="300")
+    if args.backend == "d3d12":
+        settings.update(RHI_TEST_PLATFORM="d3d12", PRIMAL_P1_D3D12_SCENE="1", PRIMAL_D3D12_VALIDATION="1",
+                        PRIMAL_D3D12_ERROR_LOG="1", PRIMAL_D3D12_MEASURED_GEOMETRY="1",
+                        PRIMAL_WORLD_LIGHTS="1", PRIMAL_LIGHT_SHADOW_PAGES="16",
+                        PRIMAL_WORLD_BOUNCE_SPACING="64", PRIMAL_WORLD_BOUNCE_REUSE="1",
+                        PRIMAL_WORLD_BOUNCE_SAMPLES="256")
+        for name in ("PRIMAL_VK_WORLD_LIGHTS", "PRIMAL_VK_LIGHT_SHADOW_PAGES", "PRIMAL_VK_MEM_BUDGET_DIAG",
+                     "PRIMAL_VK_PASS_TIMESTAMP_AUDIT", "PRIMAL_VK_BOUNCE_TIMESTAMPS", "PRIMAL_VK_PRESENT_TIMING",
+                     "PRIMAL_VK_WORLD_BOUNCE_SPACING", "PRIMAL_VK_WORLD_BOUNCE_REUSE", "PRIMAL_VK_WORLD_BOUNCE_SAMPLES"):
+            settings.pop(name, None)
     if cycles:
         settings["PRIMAL_P1_CYCLES"] = str(cycles)
     run = {"case": case, "status": "failed", "frames": frames, "command": [str(args.binary)],
@@ -257,15 +373,18 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
         launch(args.binary, directory, settings, run["adapter_samples"])
         if native.digest(cache) != report["assets"]["EngineTest/assets/Sponza_global_sdf.v3.cache"]:
             raise ValueError("Sponza cache changed during launch")
-        run["scene"], heap = scene(log.read_text(encoding="utf-8", errors="replace"), settings,
-                                   run["adapter_samples"][0]["name"])
-        run.update(inspect_trace(trace, case, heap, cycles=cycles))
+        text = log.read_text(encoding="utf-8", errors="replace")
+        run["scene"], heap = scene(text, settings, run["adapter_samples"][0]["name"])
+        if args.backend == "d3d12":
+            shaders = json.loads((args.out / "shader-inputs.json").read_text(encoding="utf-8"))
+            run["pso_matching_dxil_sha256"] = verify_dxil(text, shaders)
+        run.update(inspect_trace(trace, case, heap, cycles=cycles, backend=args.backend))
         if sample != "both":
             first = report["runs"]["both"]
             if run["scene"] != first["scene"] or run["adapter_samples"][0]["uuid"] != first["adapter_samples"][0]["uuid"]:
                 raise ValueError("adapter or scene changed")
-        elif run["vma"]["observed_min_driver_headroom_bytes"] < RESERVE_MIB * MIB + stress.SC_BYTES + stress.POOL_BYTES:
-            raise ValueError("insufficient measured margin for the six atlases and page pool")
+        elif args.backend == "vulkan" or args.d3d12_matrix:
+            check_matrix_budget(run, args.backend)
         run["status"] = "observed"
     finally:
         for path in (log, trace):
@@ -282,13 +401,22 @@ def main() -> int:
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--expected-sha", required=True)
+    parser.add_argument("--backend", choices=("vulkan", "d3d12"), default="vulkan")
+    parser.add_argument("--d3d12-matrix", action="store_true", help="After the low-pressure probe, run A/SC/Nanite/20 cycles")
     args = parser.parse_args()
+    if args.d3d12_matrix and args.backend != "d3d12":
+        parser.error("--d3d12-matrix requires --backend d3d12")
     args.out, args.binary = args.out.resolve(), args.binary.resolve()
     args.out.mkdir(parents=True, exist_ok=False)
-    report = {"scope": "windows_vulkan_sponza_owner_lifecycle", "phase": "P1", "status": "failed",
+    probe = args.backend == "d3d12" and not args.d3d12_matrix
+    scope = f"windows_{args.backend}_sponza_owner_" + ("probe" if probe else "lifecycle")
+    report = {"scope": scope, "phase": "P1", "status": "failed",
               "profile": "sponza_shared_linear_maps_1080p", "baseline_comparable_to_frozen_v5": False,
               "p1_signed_off": False, "performance": "unmeasured", "quality": "unmeasured",
               "page_payload_readback": "unmeasured", "runs": {}}
+    if args.backend == "d3d12":
+        report["sun_screen_cache"] = "unavailable_on_d3d12"
+        report["dxil_scope"] = "bytecode accepted at PSO creation, dispatch counts unmeasured"
     try:
         report["sha"] = native.git("rev-parse", "HEAD")
         if not re.fullmatch("[a-f0-9]{40}", args.expected_sha) or report["sha"] != args.expected_sha:
@@ -299,16 +427,17 @@ def main() -> int:
         report["binary_sha256"] = native.digest(args.binary)
         with tempfile.TemporaryDirectory(prefix="p1-sponza-") as tmp:
             scratch = Path(tmp)
-            report.update(staged_inputs(native.ROOT, scratch, args.out))
+            report.update(staged_inputs(native.ROOT, scratch, args.out, args.backend))
             # Start with the least allocation pressure. Stop at the first failed probe.
-            for sample in ("both", "A", "SC", "Nanite", "stress"):
+            for sample in (("both",) if probe else ("both", "A", "SC", "Nanite", "stress")):
                 if native.digest(args.binary) != report["binary_sha256"]:
                     raise ValueError("native binary changed")
                 collect(args, scratch, report, sample)
                 native.write_json(args.out / "report.json", report)
                 print(f"P1 Sponza {sample}: observed", flush=True)
-        report["candidate_minus_A_observed_max"] = native.compare_to_baseline(
-            {name: report["runs"][name] for name in native.CASES})
+        if not probe:
+            report["candidate_minus_A_observed_max"] = native.compare_to_baseline(
+                {name: report["runs"][name] for name in native.CASES})
         report["status"] = "observed"
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         report["reason"] = str(exc)

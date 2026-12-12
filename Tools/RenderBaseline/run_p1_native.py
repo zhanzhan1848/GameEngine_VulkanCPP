@@ -76,9 +76,14 @@ def scene_observation(log: str, backend: str) -> dict:
     else:
         meshes = re.search(r"\[Part30\.4\] Loaded (\d+) meshes from Sponza\.model", log)
         proxies = re.search(r"\[Part30\.4\] Scene proxies: (\d+)", log)
-        device = re.search(r"\[VulkanDevice\] Picked physical device: ([^\r\n]+)", log)
-        if "[Part30.4] D3D12 device:" in log:
-            raise ValueError("requested Vulkan but the process selected D3D12")
+        if backend == "d3d12":
+            device = re.search(r"\[Part30\.4\] D3D12 device: ([^\r\n]+)", log)
+            if "[VulkanDevice] Picked physical device:" in log:
+                raise ValueError("requested D3D12 but the process selected Vulkan")
+        else:
+            device = re.search(r"\[VulkanDevice\] Picked physical device: ([^\r\n]+)", log)
+            if "[Part30.4] D3D12 device:" in log:
+                raise ValueError("requested Vulkan but the process selected D3D12")
     if not meshes or not proxies or not int(meshes[1]) or not int(proxies[1]):
         raise ValueError(f"missing {backend} Sponza mesh and proxy evidence")
     failure = re.search(r"VK_ERROR_DEVICE_LOST|Validation Error:|\[Vulkan validation\]\s+ERROR|GPU (?:page )?fault|"
@@ -107,13 +112,14 @@ def prepare_v5_assets(asset_dir: Path, cache: Path, report: dict) -> None:
 def v5_observation(log: str, backend: str, settings: dict) -> dict:
     lights = settings["PRIMAL_TEST_LIGHT_FILE"]
     cache = settings["PRIMAL_SDF_CACHE_PATH"]
-    marker = (f"[WorldLightFixture] loaded lights=1 file={lights}" if backend == "vulkan" else
+    sponza_host = backend in ("vulkan", "d3d12")
+    marker = (f"[WorldLightFixture] loaded lights=1 file={lights}" if sponza_host else
               f"[TestModularPipeline] Loaded 1 lights from {lights}")
     if marker not in log or f"[OfflineSDFMerger] Loaded cache: {cache}" not in log:
         raise ValueError("missing V5 shadowed sun or SDF cache load")
-    extent = "1920x1080" if backend == "vulkan" else "1280x720"
-    grid = "30x17" if backend == "vulkan" else "20x12"
-    if (f" render={extent}" not in log or (backend == "vulkan"
+    extent = "1920x1080" if sponza_host else "1280x720"
+    grid = "30x17" if sponza_host else "20x12"
+    if (f" render={extent}" not in log or (sponza_host
             and f"[WorldGI.NativeExtent] image={extent} desc={extent}" not in log)):
         raise ValueError(f"V5 requires {extent} render extent on {backend}")
     if (f"[WorldBounceReference] grid={grid} cosine_samples=256 " not in log

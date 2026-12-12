@@ -35,6 +35,7 @@
 
 #include "../../TestFramework.h"
 #include "Graphics/RHI/Core/FenceWait.h"
+#include "Graphics/RHI/Platforms/D3D12/D3D12BufferUploadOrder.h"
 #include "Graphics/RHI/Platforms/D3D12/D3D12DescriptorSlotPolicy.h"
 
 #include <vector>
@@ -92,6 +93,27 @@ bool RegionsDisjoint(const std::vector<SetRegion>& regions) {
 }
 
 } // namespace
+
+TestResult TestRecordedBufferOrder() {
+    primal::graphics::rhi::d3d12::BufferUploadOrder order;
+    auto abandoned = order.Begin();
+    order.Record();
+    auto unrelated = order.Begin();
+    order.End(unrelated);
+    order.Record();
+    order.End(abandoned);
+    TEST_ASSERT(order.HasUnsubmitted(abandoned), "canceled writes must prevent consumption");
+    TEST_ASSERT(!order.HasUnsubmitted(unrelated), "empty nested list cannot cancel uploads");
+    order.Submitted();
+    auto later = order.Begin();
+    order.Record();
+    order.End(later);
+    TEST_ASSERT(!order.HasUnsubmitted(abandoned), "retired recording cannot invalidate later uploads");
+    TEST_ASSERT(order.HasUnsubmitted(later), "second batch remains pending");
+    order.Submitted();
+    TEST_ASSERT(!order.HasUnsubmitted(later), "direct and device submissions settle the same sequence");
+    return TestResult::Passed;
+}
 
 TestResult TestGuardedFrameCommit() {
     using primal::graphics::rhi::TryBeginGuardedFrame;
@@ -648,6 +670,7 @@ TestResult TestConstantBufferViewRange() {
 void RegisterD3D12DescriptorSlotPolicyTests() {
     auto suite = std::make_shared<TestSuite>("D3D12DescriptorSlotPolicyTests");
     suite->AddTestCase(TestCase("ConstantBufferViewRange", TestConstantBufferViewRange));
+    suite->AddTestCase(TestCase("RecordedBufferOrder", TestRecordedBufferOrder));
     suite->AddTestCase(TestCase("GuardedFrameCommit", TestGuardedFrameCommit));
     suite->AddTestCase(TestCase("CapacityBoundsAndExplicitFailure", TestCapacityBoundsAndExplicitFailure));
     suite->AddTestCase(TestCase("PerFrameRecycleNotMonotonic", TestPerFrameRecycleNotMonotonic));

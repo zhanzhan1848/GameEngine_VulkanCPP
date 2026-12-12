@@ -82,7 +82,7 @@ on:
           - full
           - full_with_ablations
       run_p1_sponza:
-        description: 'Also run P1 Player and Vulkan Sponza shared-material lifecycle on the 6 GB runner'
+        description: 'Run P1 Player plus Vulkan and D3D12 Sponza owner lifetimes on the 6 GB runner'
         type: boolean
         default: false
       run_p1_player:
@@ -561,6 +561,15 @@ jobs:
             Write-Output '::notice::gi_d3d12 analytic PASS'
           }
 
+          # This test reads back the first consumer, before another Begin.
+          $uploadLog = "$out/recording-upload.log"
+          & ctest --test-dir $build -C Release -R '^TestD3D12RecordingUpload$' --no-tests=error --timeout 180 --verbose --output-log $uploadLog
+          $uploadRC = $LASTEXITCODE
+          if ($uploadRC -ne 0 -or -not (Select-String -LiteralPath $uploadLog -Quiet -Pattern '\[D3D12RecordingUpload\] hardware=.+ frames=6 device_submits=6 direct_submits=6 bytes_checked=110592 guards=ok')) {
+            EmitDiag "TestD3D12RecordingUpload(rc=$uploadRC)" $uploadLog
+            $anyFail = 1
+          }
+
           # 2. D3D12 packaged Player dual-entry light table (must match Vulkan SHA256)
           $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
           $pOut = "$out/player_stdout.log"
@@ -726,6 +735,40 @@ jobs:
           '- Vulkan Sponza shared linear maps, four policies and 20 cycles. No frozen V5 or performance sign-off.' |
             Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
+      - name: P1 D3D12 Sponza shared-material lifecycle (serial, GTX 1060)
+        id: p1_d3d12_scene
+        if: ${{ env.PRIMAL_PARITY_P1_SPONZA == '1' }}
+        continue-on-error: true
+        shell: powershell
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          $exe = (Resolve-Path -LiteralPath (Join-Path $build 'bin\Release\TestVulkanSponzaRenderGraph.exe')).Path
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          $out = "ci-out/p1-sponza/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/d3d12"
+          $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $python) { $python = (Get-Command python3).Source }
+          # The script stops after the lowest-pressure case on any validation
+          # error or if the sampled DXGI margin cannot cover two SC generations.
+          & $python -B Tools/RenderBaseline/run_p1_windows_sponza.py --binary $exe --backend d3d12 --d3d12-matrix --expected-sha $env:GITHUB_SHA --out $out
+          if ($LASTEXITCODE -ne 0) { throw 'P1 D3D12 Sponza lifecycle failed, see the per-run evidence' }
+          $report = Get-Content -Raw -Encoding UTF8 -LiteralPath "$out/report.json" | ConvertFrom-Json
+          if ($report.sha -cne $env:GITHUB_SHA -or $report.binary_sha256 -ne $hash -or
+              $report.scope -ne 'windows_d3d12_sponza_owner_lifecycle' -or
+              $report.status -ne 'observed' -or $report.runs.stress.cycles.Count -ne 20 -or
+              $report.runs.stress.dxgi.confirmed_in_flight_switches -ne 40) { throw 'Invalid P1 D3D12 Sponza receipt' }
+          foreach ($sample in 'A','SC','Nanite','both','stress') {
+            $metrics = $report.runs.$sample
+            if ($metrics.status -ne 'observed' -or $metrics.dxgi.observed_max_local_allocated_bytes -le 0 -or
+                $metrics.dxgi.observed_max_local_block_bytes -lt $metrics.dxgi.observed_max_local_allocated_bytes) {
+              throw "Missing D3D12 allocation evidence for $sample"
+            }
+          }
+          '- D3D12 Sponza owner and allocator observations. Sun screen cache unavailable. No performance or image sign-off.' |
+            Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
       - name: Upload P1 Sponza evidence
         if: ${{ always() && env.PRIMAL_PARITY_P1_SPONZA == '1' && steps.p1_sponza.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
@@ -851,6 +894,9 @@ jobs:
             $nativeStatus = '${{ steps.p1_sponza.outcome }}'
             $verdictParts += "p1-sponza=$nativeStatus"
             if ($nativeStatus -ne 'success') { $red = $true }
+            $d3dStatus = '${{ steps.p1_d3d12_scene.outcome }}'
+            $verdictParts += "p1-d3d12-sponza=$d3dStatus"
+            if ($d3dStatus -ne 'success') { $red = $true }
           }
           foreach ($result in @('analytic=${{ steps.gi_analytic.outcome }}', 'player=${{ steps.gi_player.outcome }}', 'two-room=${{ steps.gi_room.outcome }}', 'd3d12=${{ steps.gi_d3d12.outcome }}')) {
             Write-Output "[verdict] Dynamic GI $result"

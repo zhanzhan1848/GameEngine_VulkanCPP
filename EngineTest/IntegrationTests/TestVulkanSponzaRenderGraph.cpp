@@ -14,6 +14,10 @@
 
 #include "TestVulkanSponzaRenderGraph.h"
 #include "ResourceLifetimeCapture.h"
+#if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
+#include "Engine/Graphics/RHI/Platforms/D3D12/D3D12Device.h"
+#include <d3d12sdklayers.h>
+#endif
 #include "EnvironmentSAHInterleavedHistory.h"
 #include "SponzaReference.h"
 #include "Engine/Graphics/RenderPipeline/PassChainCapture.h"
@@ -658,6 +662,54 @@ bool TestVulkanSponzaRenderGraph::InitializePipeline() {
     pipeline_ = std::make_unique<StandardRenderPipeline>();
     primal::test::LifetimeCapture().Configure(*pipeline_, *device_, [](
         RHIDeviceBase& base, std::ostream& out, const ResourceLedgerEvent* event) {
+#if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
+        if (base.GetPlatform() == RHIPlatform::D3D12 && !event && EnvEnabled("PRIMAL_P1_D3D12_SCENE")) {
+            // This callback also runs after the final checked queue drain and shutdown.
+            // Read only. The backend retains its normal validation drain and filtering.
+            auto& d3d = static_cast<D3D12Device&>(base);
+            auto* adapter = d3d.GetNativeAdapter();
+            auto* device = d3d.GetNativeDevice();
+            Microsoft::WRL::ComPtr<ID3D12InfoQueue> queue;
+            DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+            DXGI_ADAPTER_DESC3 desc{};
+            auto* ma = d3d.GetD3D12MAAllocator();
+            if (!device || !adapter || !ma || d3d.IsWarp() || FAILED(device->GetDeviceRemovedReason()) ||
+                FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || FAILED(adapter->GetDesc3(&desc)) ||
+                (desc.Flags & (DXGI_ADAPTER_FLAG3_SOFTWARE | DXGI_ADAPTER_FLAG3_REMOTE)) ||
+                FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
+                PRIMAL_LOG_STREAM(Error, "Render") << "[P1Sponza] unable to verify D3D12 hardware, InfoQueue or DXGI budget";
+                std::_Exit(7);
+            }
+            // Include outstanding messages after the last regular backend drain.
+            const auto count = queue->GetNumStoredMessages();
+            for (UINT64 index = 0; index < count; ++index) {
+                SIZE_T size = 0;
+                if (FAILED(queue->GetMessage(index, nullptr, &size)) || size < sizeof(D3D12_MESSAGE))
+                    std::_Exit(7);
+                primal::utl::vector<u8> bytes(size);
+                auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+                if (FAILED(queue->GetMessage(index, message, &size))) std::_Exit(7);
+                if (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ||
+                    message->Severity == D3D12_MESSAGE_SEVERITY_ERROR) {
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[P1Sponza] pending InfoQueue id=" << message->ID
+                        << " " << (message->pDescription ? message->pDescription : "");
+                    std::_Exit(7);
+                }
+            }
+            // DXGI usage includes allocations outside the allocator. Keep both
+            // counters on the same adapter and sample at the same boundaries.
+            D3D12MA::Budget budget{};
+            ma->GetBudget(&budget, nullptr);
+            out << ",\"dxgi\":{\"vendor\":" << desc.VendorId << ",\"device\":" << desc.DeviceId
+                << ",\"dedicated_bytes\":" << desc.DedicatedVideoMemory
+                << ",\"local_allocated_bytes\":" << budget.Stats.AllocationBytes
+                << ",\"local_block_bytes\":" << budget.Stats.BlockBytes
+                << ",\"local_budget\":" << local.Budget << ",\"local_usage\":" << local.CurrentUsage
+                << ",\"info_queue_checked\":true,\"denied\":" << queue->GetNumMessagesDeniedByStorageFilter()
+                << ",\"discarded\":" << queue->GetNumMessagesDiscardedByMessageCountLimit() << "}";
+            return;
+        }
+#endif
         if (base.GetPlatform() != RHIPlatform::Vulkan) return;
         auto& vk = static_cast<VulkanDevice&>(base);
         auto allocator = vk.GetVmaAllocator();
@@ -1320,8 +1372,10 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
     const u32 meshCount = (u32)sceneMeshes_.size();
     // Like TestModularPipeline, share identical source textures inside this scene.
     // This changes material array layer indices, so isolate the P1 comparison.
-    const bool shareLinear = EnvEnabled("PRIMAL_P1_SHARE_LINEAR_MAPS") &&
-        std::getenv("PRIMAL_P1_TRACE") && device_->GetPlatform() == RHIPlatform::Vulkan;
+    const auto* tracePath = std::getenv("PRIMAL_P1_TRACE");
+    const bool shareLinear = EnvEnabled("PRIMAL_P1_SHARE_LINEAR_MAPS") && tracePath && *tracePath &&
+        (device_->GetPlatform() == RHIPlatform::Vulkan ||
+         (device_->GetPlatform() == RHIPlatform::D3D12 && EnvEnabled("PRIMAL_P1_D3D12_SCENE")));
     struct DecodedTex {
         int width{0}, height{0};
         unsigned char* data{nullptr};

@@ -61,7 +61,8 @@ D3D12CommandBufferImpl::D3D12CommandBufferImpl(D3D12CommandBufferImpl&& other) n
       descriptorHeapsBound_(other.descriptorHeapsBound_),
       listGeneration_(other.listGeneration_),
       lastExecuteTarget_(other.lastExecuteTarget_),
-      isRecording_(other.isRecording_) {
+      uploadRecording_(other.uploadRecording_), isRecording_(other.isRecording_) {
+    other.uploadRecording_ = {};
     for (u32 i = 0; i < kAllocatorSlots; ++i) {
         allocators_[i] = std::move(other.allocators_[i]);
         allocatorLastUseTarget_[i] = other.allocatorLastUseTarget_[i];
@@ -76,6 +77,7 @@ D3D12CommandBufferImpl::D3D12CommandBufferImpl(D3D12CommandBufferImpl&& other) n
 
 D3D12CommandBufferImpl& D3D12CommandBufferImpl::operator=(D3D12CommandBufferImpl&& other) noexcept {
     if (this != &other) {
+        AbandonRecording();
         RHICommandBuffer::operator=(std::move(other));
         for (u32 i = 0; i < kAllocatorSlots; ++i) {
             allocators_[i] = std::move(other.allocators_[i]);
@@ -93,6 +95,8 @@ D3D12CommandBufferImpl& D3D12CommandBufferImpl::operator=(D3D12CommandBufferImpl
         descriptorHeapsBound_ = other.descriptorHeapsBound_;
         listGeneration_ = other.listGeneration_;
         lastExecuteTarget_ = other.lastExecuteTarget_;
+        uploadRecording_ = other.uploadRecording_;
+        other.uploadRecording_ = {};
         isRecording_ = other.isRecording_;
         other.ClearBindingMirrors();
         other.lastExecuteTarget_ = 0;
@@ -129,7 +133,20 @@ bool D3D12CommandBufferImpl::Initialize() {
     return true;
 }
 
+void D3D12CommandBufferImpl::AbandonRecording() {
+    if (!isRecording_ && uploadRecording_.begin == uploadRecording_.end) return;
+    auto& dev = static_cast<D3D12Device&>(device_);
+    if (isRecording_) {
+        dev.GetUploadRing().BufferOrder().End(uploadRecording_);
+        dev.DecrementRecording();
+        isRecording_ = false;
+    }
+    dev.GetUploadRing().AbandonRecording(uploadRecording_);
+    uploadRecording_ = {};
+}
+
 void D3D12CommandBufferImpl::destroyImpl() {
+    AbandonRecording();
     commandList_.Reset();
     for (u32 i = 0; i < kAllocatorSlots; ++i) allocators_[i].Reset();
     // R21-B：清空收口到 ClearBindingMirrors（含世代递增）。
@@ -157,7 +174,9 @@ void D3D12CommandBufferImpl::ClearBindingMirrors() {
 }
 
 bool D3D12CommandBufferImpl::resetImpl() {
-    // GPU 侧复用判定在 beginImpl（allocator 轮转处）统一处理；这里只清绑定态。
+    const bool closed = !isRecording_ || (commandList_ && SUCCEEDED(commandList_->Close()));
+    AbandonRecording();
+    if (!closed) return false;
     ClearBindingMirrors();
     return true;
 }
@@ -167,18 +186,13 @@ bool D3D12CommandBufferImpl::beginImpl() {
     if (!commandList_) return false;
 
     // allocator 帧槽轮转：fence 完成值判定复用（契约见文件头）。
-    currentAllocator_ = (currentAllocator_ + 1) % kAllocatorSlots;
-    const u64 guard = allocatorLastUseTarget_[currentAllocator_];
-    if (guard != 0) {
-        D3D12FencePool& fence = dev.GetFencePool();
-        if (fence.GetCompletedValue() < guard) {
-            PRIMAL_LOG_STREAM(Warn, "RHI")
-                << "[D3D12CommandBuffer] allocator slot " << currentAllocator_
-                << " still in flight (fence target " << guard
-                << ") — CPU waiting before reset" << std::endl;
-            fence.Wait(guard, 10000);
-        }
+    const u32 nextAllocator = (currentAllocator_ + 1) % kAllocatorSlots;
+    // Wait also rejects the device-removal sentinel on an unused slot.
+    if (!dev.GetFencePool().Wait(allocatorLastUseTarget_[nextAllocator], 10000)) {
+        PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12CommandBuffer] allocator reuse wait failed";
+        return false;
     }
+    currentAllocator_ = nextAllocator;
     if (FAILED(allocators_[currentAllocator_]->Reset())) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12CommandBuffer] allocator Reset failed" << std::endl;
         return false;
@@ -219,6 +233,7 @@ bool D3D12CommandBufferImpl::beginImpl() {
     }
 
     isRecording_ = true;
+    uploadRecording_ = dev.GetUploadRing().BufferOrder().Begin();
     dev.IncrementRecording();
     EnsureDescriptorHeapsBound();
     // 帧首：上传环挂起拷贝编码（用户 pass 之前——对齐 Vulkan
@@ -239,8 +254,10 @@ bool D3D12CommandBufferImpl::endImpl() {
 
     // R22：Close 失败留 hr + 设备移除原因——区分"列表被录制期 ERROR 毒化"
     //（E_FAIL 族，本轮根修目标）与"设备已移除"（0x887A0005 族，另有根因）。
+    dev.GetUploadRing().BufferOrder().End(uploadRecording_);
     const HRESULT closeHr = commandList_->Close();
     if (FAILED(closeHr)) {
+        dev.GetUploadRing().AbandonRecording(uploadRecording_);
         const HRESULT removed = dev.GetNativeDevice()
             ? dev.GetNativeDevice()->GetDeviceRemovedReason() : S_OK;
         PRIMAL_LOG_STREAM(Error, "RHI")
@@ -287,8 +304,7 @@ bool D3D12CommandBufferImpl::submitImpl(u32 /*waitFlags*/) {
     (void)dev.GetStateTracker().OnSubmitBoundary();
     const u64 target = dev.ExecuteAndSignal(commandList_.Get());
     if (target == 0) return false;
-    allocatorLastUseTarget_[currentAllocator_] = target;
-    lastExecuteTarget_ = target;
+    OnDeviceSubmit(target);
     OnSubmitted(dev.CurrentFrameNumber(), target);
     return true;
 }
@@ -720,9 +736,17 @@ void D3D12CommandBufferImpl::BeginRenderPass(const RenderPassDesc& desc) {
                              + ":null";
                 }
             }
-            PRIMAL_LOG_STREAM(Error, "RHI")
-                << "[D3D12_RTPASS_SNAP] pass#" << n << " rtCount=" << rtCount
-                << " depth=" << (hasDepth ? 1 : 0) << snaps << std::endl;
+            const bool complete = rtCount == desc.colorAttachments.size() &&
+                (desc.depthAttachment.texture == handles::INVALID_RESOURCE || hasDepth);
+            if (complete) {
+                PRIMAL_LOG_STREAM(Info, "RHI")
+                    << "[D3D12_RTPASS_SNAP] pass#" << n << " rtCount=" << rtCount
+                    << " depth=" << (hasDepth ? 1 : 0) << snaps << std::endl;
+            } else {
+                PRIMAL_LOG_STREAM(Error, "RHI")
+                    << "[D3D12_RTPASS_SNAP] invalid attachments for pass#" << n << " rtCount=" << rtCount
+                    << " depth=" << (hasDepth ? 1 : 0) << snaps << std::endl;
+            }
         }
     }
 
@@ -1297,6 +1321,7 @@ void D3D12CommandBufferImpl::WriteTimestamp(QueryPoolHandle queryPool, u32 query
 }
 
 void D3D12CommandBufferImpl::OnSubmitted(u64 frameId, u64 fenceTarget) {
+    uploadRecording_ = {};
     D3D12Device& dev = static_cast<D3D12Device&>(device_);
     for (u64 i = 0; i < touchedTimestampPools_.size(); ++i) {
         if (D3D12QueryPool* pool = dev.GetQueryPool(touchedTimestampPools_[i])) {

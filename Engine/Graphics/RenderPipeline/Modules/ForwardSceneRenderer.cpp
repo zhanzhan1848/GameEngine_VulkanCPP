@@ -629,7 +629,7 @@ ForwardSceneRenderer::ForwardSceneRenderer() = default;
 ForwardSceneRenderer::~ForwardSceneRenderer() { Shutdown(); }
 
 bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u32 render_height,
-                                       DataFormat backbuffer_format, Startup startup) {
+                                       DataFormat backbuffer_format) {
     if (initialized_) return true;
 
     // T4.6.5 complete: all 11 ForwardSceneRenderer shaders ported to SPIR-V
@@ -650,7 +650,7 @@ bool ForwardSceneRenderer::Initialize(RHIDeviceBase* device, u32 render_width, u
     CreateSamplers();
     CreateDescriptorLayouts();
     CreateShaders();
-    CreatePipelines(startup);
+    CreatePipelines();
     CreatePersistentResources();
 
     // Create triple-buffered CBs
@@ -1274,8 +1274,10 @@ bool ForwardSceneRenderer::PrepareLightingPipeline() {
     return lighting_pipeline_ != handles::INVALID_PIPELINE;
 }
 
-void ForwardSceneRenderer::CreatePipelines(Startup startup) {
-    if (device_->GetPlatform() != RHIPlatform::D3D12) startup = Startup::Full;
+void ForwardSceneRenderer::CreatePipelines() {
+    // A deferred graph can use the scene registry without drawing through FSR.
+    // D3D12 creates these variants at the first VT LoadScene or Forward Render.
+    const bool prepareOptional = device_->GetPlatform() != RHIPlatform::D3D12;
 
     // Offset 0 is 4-byte aligned as Vulkan requires (VUID-VkPushConstantRange-
     // offset-00295); Metal ignores the offset parameter (reserved buffer index).
@@ -1346,7 +1348,7 @@ void ForwardSceneRenderer::CreatePipelines(Startup startup) {
         }
         gbuffer_pipeline_ = device_->CreateGraphicsPipeline(desc);
     }
-    if (startup == Startup::Full) PrepareVTPipeline();
+    if (prepareOptional) PrepareVTPipeline();
 
     // Material-graph variants: same GBuffer render state, but the material
     // set carries kMaxGraphTextures images (bindings 0..7) + sampler at 8 —
@@ -1408,7 +1410,7 @@ void ForwardSceneRenderer::CreatePipelines(Startup startup) {
         desc.computeShader = lighting_cs_;
         desc.threadGroupSize = {8, 8, 1};
         lighting_pipeline_ = device_->CreateComputePipeline(desc);
-    } else if (startup == Startup::Full) {
+    } else if (prepareOptional) {
         PrepareLightingPipeline();
     }
     // Skybox

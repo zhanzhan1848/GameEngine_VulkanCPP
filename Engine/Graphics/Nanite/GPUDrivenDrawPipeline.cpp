@@ -2493,8 +2493,8 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
         // Simple map/unmap or staging
         // R19：D3D12 端全局 buffer 已因显式 UA 位改道 DEFAULT+ALLOW_UNORDERED_
         // ACCESS，持久 Map 随之失效——Map 失败即回落 UpdateBufferData（staging
-        // 环拷贝；帧内排队到下一命令缓冲 Begin 编码，构造帧首帧可能读到零
-        // 初始化数据，次帧起为真实几何）。其余后端（Metal/Vulkan/Dawn）Dynamic
+        // 环拷贝；录制时的缓冲更新在消费命令列表之前独立提交，首帧即可读）。
+        // 其余后端（Metal/Vulkan/Dawn）Dynamic
         // 仍为宿主可见堆，Map 命中，与既有逐字节路径相同（Mac 输出零变化）。
         void* ptr = device_->MapBuffer(buffer);
         if (ptr) {

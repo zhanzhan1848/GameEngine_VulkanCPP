@@ -94,7 +94,7 @@ def checked_snapshots(path: Path, resources: list[dict] | None = None):
 def check_policy(row: dict, backend: str, sc: bool, nanite: bool, step: int | None = None,
                  *, indirect: bool = False) -> None:
     low = step == 6
-    effective = sc and backend == "vulkan" and not low
+    effective = sc and backend in ("vulkan", "d3d12") and not low
     expected = dict(sc_requested=sc, nanite_requested=nanite, sc_effective=effective, nanite_effective=nanite)
     for key, value in expected.items():
         if row.get(key) is not value:

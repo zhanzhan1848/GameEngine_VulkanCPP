@@ -62,6 +62,7 @@
 //     （本类缺陷的机械化防御，不再依赖各清空点手工不漏）。Ensure 失败
 //     路径全部显式 Error（原 null RS/PSO 静默 return false = 无日志黑帧）。
 #pragma once
+#include "D3D12BufferUploadOrder.h"
 #include <cstdint>
 
 namespace primal::graphics::rhi {
@@ -262,6 +263,8 @@ private:
     bool warnedEnsureNullRs_ = false;      // Ensure* 撞空根签名管线（一次性，R21-B）
     bool warnedEnsureNullPso_ = false;     // Ensure* 撞空 PSO 管线（一次性，R21-B）
     bool warnedPushRsDiverge_ = false;     // PushConstants 布局签名与槽位分歧（一次性，R21-B）
+    BufferUploadOrder::Recording uploadRecording_{};
+    void AbandonRecording();
     bool isRecording_ = false;                       // 设备 IsFrameRecording 镜像
     D3D12_CPU_DESCRIPTOR_HANDLE currentDsv_{};
     bool hasCurrentDsv_ = false;

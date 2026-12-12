@@ -1212,6 +1212,12 @@ if(WIN32 AND ENABLE_VULKAN)
     target_include_directories(TestVulkanSponzaRenderGraph PRIVATE ${CMAKE_SOURCE_DIR}/third_party/VulkanMemoryAllocator/include)
     target_compile_definitions(TestVulkanSponzaRenderGraph PRIVATE
         "TEST_VULKAN_SPONZA_RENDERGRAPH=1" "TEST_RENDERER=0" "ENABLE_VULKAN=1" ${TVSRG_WIN_SC_DEFS})
+    if(ENABLE_D3D12)
+        # The Windows P1 capture reads the active DXGI adapter and InfoQueue.
+        target_compile_definitions(TestVulkanSponzaRenderGraph PRIVATE ENABLE_D3D12=1)
+        target_include_directories(TestVulkanSponzaRenderGraph PRIVATE
+            "${CMAKE_SOURCE_DIR}/third_party/D3D12MemAlloc/include")
+    endif()
     if(TARGET SCBoundGeometryWitnessShaderWin)
         add_dependencies(TestVulkanSponzaRenderGraph SCBoundGeometryWitnessShaderWin)
     endif()
