@@ -71,7 +71,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          # net8.0 test host, Roslyn 5 for the Avalonia and Dock generators.
+          dotnet-version: |
+            8.0.x
+            10.0.x
       - name: CLI schema, Designer, prefab, and fixed-step editor contracts
         run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter 'FullyQualifiedName~Cli|FullyQualifiedName~UiDesigner|FullyQualifiedName~Prefab|FullyQualifiedName~SceneRuntimeSynchronizerTests|FullyQualifiedName~ViewportSimulationClockTests|FullyQualifiedName~RuntimeSceneExporterTests'
       - name: Test native HUD input, Lua mana, layout, and physics on Linux
@@ -132,7 +135,9 @@ jobs:
         run: ./scripts/win-ci/setup_naga.ps1
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: |
+            8.0.x
+            10.0.x
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/sponza-p3-dotnet
       - name: Verify assets and build both renderer backends
@@ -156,10 +161,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build-sponza-p3 -C Release -R '^TestLightSyncSystem$' --output-on-failure --no-tests=error
           exit $LASTEXITCODE
-      - name: Check native HUD input and real light changes in all four presets
+      - name: Cook the Play project and verify collision cleanup
+        id: cook
         shell: powershell
-        env:
-          PRIMAL_UI_NO_SYSTEM_FONT: '1'
         run: |
           python -m pip install Pillow
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -169,23 +173,40 @@ jobs:
           python scripts/prepare_default_play.py --robot "$source/robots/robot_v1_zoned.glb" --run "$source/robots/meshy_run.glb" --contenttools "$tools/ContentTools.dll" --output "$project/Content/DefaultPlay" --sponza "$source/SponzaTangentFrames.model"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python Testing/CharacterAnimation/e2e_sponza_locomotion.py --engine Windows/Release/EngineDLL.dll --project $project --source "$source/SponzaTangentFrames.model" --output "$env:PRIMAL_P3_WORK/captures/locomotion.json"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:PRIMAL_SHADER_ROOT = Join-Path $env:GITHUB_WORKSPACE Windows/Release
-          $env:PRIMAL_PLAY_TEST_PROJECT = $project
-          $env:PRIMAL_PLAY_TEST_ENGINE = Join-Path $env:PRIMAL_P3_WORK PrimalEngine.dll
-          Copy-Item Windows/Release/EngineDLL.dll $env:PRIMAL_PLAY_TEST_ENGINE
-          $env:PATH = "$env:PRIMAL_P3_WORK;$env:PRIMAL_SHADER_ROOT;$tools;$env:PATH"
+          exit $LASTEXITCODE
+      - name: Exercise editor casts through the native engine on both backends
+        shell: powershell
+        run: |
+          dotnet --version
           dotnet build PrimalEditor_Avalonia.Tests -c DebugEditor
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PRIMAL_SHADER_ROOT = Join-Path $env:GITHUB_WORKSPACE Windows/Release
+          $env:PRIMAL_PLAY_TEST_PROJECT = Join-Path $env:PRIMAL_P3_WORK project
+          $env:PRIMAL_PLAY_TEST_ENGINE = Join-Path $env:PRIMAL_P3_WORK PrimalEngine.dll
+          Copy-Item Windows/Release/EngineDLL.dll $env:PRIMAL_PLAY_TEST_ENGINE
+          $tools = Join-Path $env:GITHUB_WORKSPACE build-sponza-p3/bin/Release
+          $env:PATH = "$env:PRIMAL_P3_WORK;$env:PRIMAL_SHADER_ROOT;$tools;$env:PATH"
           $failed = $false
           foreach ($backend in @('vulkan', 'd3d12')) {
             $env:PRIMAL_PLAY_TEST_BACKEND = $backend
             dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --no-build --filter FullyQualifiedName~NativeSponzaCastLifecycle --logger "trx;LogFileName=cast-$backend.trx" --results-directory "$env:PRIMAL_P3_WORK/captures"
             if ($LASTEXITCODE -ne 0) { $failed = $true }
             else {
-              [xml]$cast = Get-Content -Raw "$env:PRIMAL_P3_WORK/captures/cast-$backend.trx"
+              [xml]$cast = Get-Content -Raw -Encoding UTF8 "$env:PRIMAL_P3_WORK/captures/cast-$backend.trx"
               if ($cast.TestRun.ResultSummary.Counters.passed -ne '1') { throw "Native cast test did not run on $backend" }
             }
+          }
+          if ($failed) { exit 1 }
+      - name: Check native HUD input and real light changes in all four presets
+        if: ${{ !cancelled() && steps.cook.outcome == 'success' }}
+        shell: powershell
+        env:
+          PRIMAL_UI_NO_SYSTEM_FONT: '1'
+        run: |
+          $project = Join-Path $env:PRIMAL_P3_WORK project
+          $env:PRIMAL_SHADER_ROOT = Join-Path $env:GITHUB_WORKSPACE Windows/Release
+          $failed = $false
+          foreach ($backend in @('vulkan', 'd3d12')) {
             python Testing/RuntimeUI/check_play_hud.py --engine Windows/Release/EngineDLL.dll --backend $backend --output "$env:PRIMAL_P3_WORK/captures/hud-$backend"
             if ($LASTEXITCODE -ne 0) { $failed = $true }
             python Testing/CharacterAnimation/e2e_sponza_light_render.py --player Windows/Release/PrimalPlayer.exe --project $project --backend $backend --output "$env:PRIMAL_P3_WORK/captures/$backend"
