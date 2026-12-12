@@ -776,6 +776,11 @@ if(ENABLE_VULKAN)
     target_link_libraries(TestVulkanStagingUpload PRIVATE Engine)
     target_compile_definitions(TestVulkanStagingUpload PRIVATE ENABLE_VULKAN=1)
     add_test(NAME TestVulkanStagingUpload COMMAND TestVulkanStagingUpload)
+    # CTest starts in EngineTest/UnitTests, while UnitTestAssetsCopy deploys
+    # the tracked Metal P4c-F4 image under Tests/UnitTests/Assets.
+    add_dependencies(TestVulkanStagingUpload UnitTestAssetsCopy)
+    set_tests_properties(TestVulkanStagingUpload PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/Tests/UnitTests")
     set_target_properties(TestVulkanStagingUpload PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )

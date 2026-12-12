@@ -7,10 +7,8 @@
 //   - 每帧槽一个 UPLOAD heap 线性 bump buffer（GENERIC_READ + 持久 Map；
 //     UPLOAD heap buffer 的 COMMON 提升规则使其无需任何 barrier 即可作
 //     CopyBufferRegion / CopyTextureRegion 的源）。
-//   - BeginFrame()：轮转到下一槽；复用判定 = 该槽上次被消费的 fence 目标值
-//     已完成（D3D12FencePool::GetCompletedValue >= pool.lastUseTarget）——
-//     无帧数算术。RenderSystem::BeginFrame 已等过帧槽 fence（正常路径
-//     立即通过）；未完成则 CPU 等待（防御旁路提交顺序）。
+//   - 设备 TryBeginFrame 在同一 DIRECT 队列上确认描述符与上传槽的
+//     fence 目标值后，才允许轮转到下一槽并归零 bump。
 //   - Allocate(size, align)：当前槽线性 bump；耗尽返回 overflow=true，
 //     调用方 fallback 到 FlushBlocking 后重试（Vulkan/Metal 同款约定）。
 //   - QueueCopyBuffer / QueueCopyTexture：挂起拷贝列表，帧首
@@ -92,9 +90,6 @@ public:
     void Initialize(D3D12Device* device, u64 poolSize = DEFAULT_POOL_SIZE);
     void Shutdown();
 
-    /// 帧槽推进（设备 beginFrameImpl 调用）：轮转 + 复用判定 + bump 归零。
-    void BeginFrame();
-
     /// 当前帧槽线性分配。
     Allocation Allocate(u64 size, u64 alignment = DEFAULT_ALIGNMENT);
 
@@ -144,6 +139,11 @@ public:
     }
 
 private:
+    friend class primal::graphics::rhi::D3D12Device;
+    u32 NextSlot() const { return (currentSlot_ + 1) % FRAME_SLOTS; }
+    u64 NextFrameGuard() const;
+    void AdvanceAfterWait();
+
     struct PendingCopy {
         ID3D12Resource* srcStaging = nullptr;  // ring buffer 本体（非拥有）
         u64 srcOffset = 0;

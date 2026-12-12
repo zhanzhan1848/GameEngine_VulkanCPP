@@ -14,6 +14,7 @@
 
 #include "D3D12Format.h"
 #include "D3D12DescriptorSlotPolicy.h"
+#include "../../Core/FenceWait.h"
 
 #include "Engine/Common/CoreLogStream.h"
 #include "Graphics/RenderGraph/RHICaptureBridge.h"
@@ -780,13 +781,30 @@ bool D3D12Device::WaitIdleConfirmed() const {
     return false;
 }
 
+bool D3D12Device::TryBeginFrame() {
+    if (!IsValid()) return false;
+    // Submit records both guards on the DIRECT queue's fence. Do not
+    // advance the GC, descriptor epochs or upload offset until both pass.
+    return TryBeginGuardedFrame(frameCount_, desc_.maxFramesInFlight,
+        [this](u32 slot) { return descriptorHeaps_.FrameGuard(slot); },
+        uploadRing_.NextFrameGuard(),
+        [this](u64 target) {
+            if (fencePool_.Wait(target, 10000)) return true;
+            PRIMAL_LOG_STREAM(Error, "RHI.D3D12")
+                << "[D3D12Device] frame reuse unconfirmed (target=" << target
+                << ", completed=" << fencePool_.GetCompletedValue() << ")" << std::endl;
+            return false;
+        },
+        [this] { RHIDevice<D3D12Device>::BeginFrame(); });
+}
+
 void D3D12Device::beginFrameImpl() {
     // R21-D：帧首 drain——上一帧提交后/完成期到达的验证消息先落盘。
     DrainInfoQueueMessages("beginFrame");
     currentFrameIndex_ = static_cast<u32>(frameCount_ % desc_.maxFramesInFlight);
     // 帧槽推进：staging 环 + 描述符槽轮转（复用判定 = fence 完成值）。
-    uploadRing_.BeginFrame();
-    descriptorHeaps_.BeginFrame(currentFrameIndex_, fencePool_);
+    uploadRing_.AdvanceAfterWait();
+    descriptorHeaps_.AdvanceAfterWait(currentFrameIndex_, fencePool_);
     // R22-S1：首个 BeginFrame = init 期结算点（宿主资源加载在帧循环之前
     // 完成——此处的唯一 sampler 内容数/高水位即 init 阶段总账）。无
     // BeginFrame 宿主（M 系列测试 harness 形态）不经过本行，init 证据

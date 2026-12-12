@@ -778,13 +778,17 @@ PlayerResourceTracking g_player_tracking;
 // the proof slot-specific when switching between editor and runtime frames.
 // Fresh slots 0..2 have zero in-flight GPU work (matching RenderSystem's pre-signaled fences).
 std::array<bool, 3> g_editor_slot_completed{true, true, true};
-void publish_editor_completion(rhi::RHIDeviceBase* device, u32 index) {
-    if (!device) return;
+bool begin_offscreen_frame(rhi::RHIDeviceBase* device, u32 index, bool advanceDevice) {
+    if (!device) return false;
     device->FrameSlotCompletions().Invalidate();
+    // Keep the previous submission's proof for a retry if any device pool
+    // is still in flight. No EndFrame is owed on a rejected attempt.
+    if (advanceDevice && !device->TryBeginFrame()) return false;
     if (g_editor_slot_completed[index]) {
         device->FrameSlotCompletions().Publish(index);
         g_editor_slot_completed[index] = false;
     }
+    return true;
 }
 
 class PlayerGraphCapture {
@@ -1719,7 +1723,6 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
     const bool track = g_player_tracking.Active(p);
     if (track && (g_fluid_session || g_point_cache_playback || !g_player_tracking.Begin(*p, "internal")))
         return 0;
-    publish_editor_completion(p->GetDevice(), static_cast<u32>(p->GetFrameCount() % 3));
 
     // Sync ECS lights to RenderScene (Path B lights source). Idempotent per-frame.
     scene_sync::SyncLightsFromECS(*scene);
@@ -1740,14 +1743,14 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
             g_fluid_commands[slot] = rhi::handles::INVALID_COMMAND_BUFFER;
             g_fluid_fences[slot] = rhi::handles::INVALID_SYNC;
         }
-        // Rotate the Vulkan upload arenas and tag transient framebuffer and
+        // Rotate the device upload arenas and tag transient framebuffer and
         // image-view destruction before recording. The slot fence above proves
         // completion of the submission that EndFrame is about to retire.
-        const bool vulkanFrame = device->GetPlatform() == rhi::RHIPlatform::Vulkan ||
+        const bool deviceFrame = device->GetPlatform() == rhi::RHIPlatform::Vulkan ||
                                  device->GetPlatform() == rhi::RHIPlatform::D3D12;
-        if (vulkanFrame) device->BeginFrame();
+        if (!begin_offscreen_frame(device, static_cast<u32>(slot), deviceFrame)) return 0;
         const auto abortFrame = [&]() -> u32 {
-            if (vulkanFrame) {
+            if (deviceFrame) {
                 // A failed recording has no new slot fence. Finish older work
                 // before the caller can retry and rotate this slot again.
                 if (device->WaitIdleConfirmed()) device->EndFrame();
@@ -1806,7 +1809,7 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
         }
         g_fluid_commands[slot] = commandHandle;
         g_fluid_fences[slot] = fence;
-        if (vulkanFrame) {
+        if (deviceFrame) {
             device->EndFrame();
             return 1;
         }
@@ -1814,7 +1817,7 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
         auto* device = p->GetDevice();
         const u32 slot = static_cast<u32>(p->GetFrameCount() % 3);
         const bool d3d12Frame = device && device->GetPlatform() == rhi::RHIPlatform::D3D12;
-        if (d3d12Frame) device->BeginFrame();
+        if (!begin_offscreen_frame(device, slot, d3d12Frame)) return 0;
         const auto before = p->GetFrameCount();
         p->Render(*scene, view, entry->texture->GetHandle(), desc,
                   track ? g_player_tracking.fence : rhi::handles::INVALID_SYNC);
@@ -1892,8 +1895,7 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     const u32 bufferIndex = static_cast<u32>(p->GetFrameCount() % 3);
     const bool track = g_player_tracking.Active(p);
     if (track && !g_player_tracking.Begin(*p, "external")) return 0;
-    publish_editor_completion(device, bufferIndex);
-    if (d3d12Frame) device->BeginFrame();
+    if (!begin_offscreen_frame(device, bufferIndex, d3d12Frame)) return 0;
     const auto finishD3D12Frame = [&]() {
         if (d3d12Frame) device->EndFrame();
     };

@@ -25,7 +25,7 @@
 //     桥被链接器裁剪）
 //
 // 帧循环契约（RenderSystem 公共流程，无 D3D12 适配代码）：
-//   BeginFrame → [调用方 Wait(slot fence)] → 录制 → Submit(signalFence=slot
+//   Wait(slot fence) → Acquire → TryBeginFrame → 录制 → Submit(signalFence=slot
 //   fence) → Present；D3D12 的 semaphore 参数全部"接受并忽略"（单 DIRECT
 //   队列有序性，见 D3D12SwapChain.h / D3D12Sync.h）。
 #pragma once
@@ -74,6 +74,8 @@ class D3D12Device final : public RHIDevice<D3D12Device> {
 public:
     explicit D3D12Device(const DeviceDesc& desc);
     ~D3D12Device() override;
+    bool TryBeginFrame() override;
+    void BeginFrame() override { (void)TryBeginFrame(); }
 
     // --- 原生访问（后端内部与诊断；共享代码禁 include——F0-12 门禁）---
     ID3D12Device* GetNativeDevice() const { return device_.Get(); }

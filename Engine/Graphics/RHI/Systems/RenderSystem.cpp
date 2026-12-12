@@ -289,13 +289,19 @@ bool RenderSystem::BeginFrame(rhi::ResourceHandle& outBackBuffer, rhi::SyncHandl
         frameTiming_.acquireSucceeded = acquired;
     }
     if (!acquired) {
+        completions.Invalidate();
         PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem: Failed to acquire next image." << std::endl;
         return false;
     }
 
     // Advance the device frame exactly once for an acquired frame. A failed
     // acquisition will retry this slot without consuming another ring page.
-    device_->BeginFrame();
+    if (!device_->TryBeginFrame()) {
+        // A second pool may still be in flight even though this frame fence
+        // completed. Do not publish the slot or any recording targets.
+        completions.Invalidate();
+        return false;
+    }
     outBackBuffer = swapChain_->GetBackBuffer(currentImageIndex_);
     outSignalFence = frameFences_[currentFrameIndex_];
     return true;

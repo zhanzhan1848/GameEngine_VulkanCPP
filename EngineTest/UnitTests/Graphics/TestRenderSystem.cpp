@@ -128,6 +128,9 @@ class MockRHIDevice : public RHIDevice<MockRHIDevice> {
 public:
     MockCommandBuffer* mockCmdBuffer{nullptr};
     u32 waitsToFail{}, waitCalls{}, beginCalls{};
+    bool poolsReady = true;
+    bool TryBeginFrame() override { return poolsReady && RHIDeviceBase::TryBeginFrame(); }
+    u64 FrameCount() const { return frameCount_; }
 
     MockRHIDevice() : RHIDevice(DeviceDesc()) {
         isValid_ = true; // Force valid for mock
@@ -294,12 +297,22 @@ TestResult TestFrameFenceTimeout() {
                 !slots.CanReuse(0, 0) && slots.Serial(0) == prior && !system.GetCurrentFrameIndex(),
                 "no ring rotation, image acquisition or stale completion after timeout");
     device.mockSwapChain->acquireSucceeds = false;
-    TEST_ASSERT(!system.BeginFrame(image, fence) && !device.beginCalls &&
+    TEST_ASSERT(!system.BeginFrame(image, fence) && !device.beginCalls && !slots.CanReuse(0, 0) &&
                 device.mockSwapChain->acquireCalls == 1, "failed acquisition cannot age the ring");
     device.mockSwapChain->acquireSucceeds = true;
+    device.poolsReady = false;
+    image = 1;
+    fence = 1;
+    TEST_ASSERT(!system.BeginFrame(image, fence) && image == handles::INVALID_RESOURCE &&
+                fence == handles::INVALID_SYNC, "unconfirmed pool reuse withholds recording targets");
+    TEST_ASSERT(!device.beginCalls && !device.FrameCount() && !system.GetCurrentFrameIndex() &&
+                device.mockSwapChain->acquireCalls == 2 && !device.mockSwapChain->presentCalled &&
+                !slots.CanReuse(0, 0), "pool rejection cannot advance frames or publish slot completion");
+    const auto rejectedSerial = slots.Serial(0);
+    device.poolsReady = true;
     device.waitsToFail = 1;
-    TEST_ASSERT(system.BeginFrame(image, fence) && device.beginCalls == 1 &&
-                device.mockSwapChain->acquireCalls == 2 && slots.CanReuse(0, prior + 1) &&
+    TEST_ASSERT(system.BeginFrame(image, fence) && device.beginCalls == 1 && device.FrameCount() == 1 &&
+                device.mockSwapChain->acquireCalls == 3 && slots.CanReuse(0, rejectedSerial) &&
                 fence == system.GetFrameFence(0) && image == 999, "retry uses the same slot after completion");
     system.EndFrame();
     TEST_ASSERT(system.GetCurrentFrameIndex() == 1, "advance only the acquired frame");

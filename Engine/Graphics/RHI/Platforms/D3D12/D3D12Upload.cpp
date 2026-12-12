@@ -151,41 +151,14 @@ void D3D12UploadRing::Shutdown() {
 // 帧槽轮转（fence 完成值复用判定）
 // ============================================================================
 
-void D3D12UploadRing::BeginFrame() {
-    if (!device_) return;
-    currentSlot_ = (currentSlot_ + 1) % FRAME_SLOTS;
-    FramePool& pool = pools_[currentSlot_];
-    if (!pool.buffer) return;
+u64 D3D12UploadRing::NextFrameGuard() const {
+    const auto& pool = pools_[NextSlot()];
+    return device_ && pool.buffer && pool.mappedPtr ? pool.lastUseTarget : UINT64_MAX;
+}
 
-    // 复用判定：该槽上次消费提交的 fence 目标值已完成才归零 bump。
-    // 正常路径 RenderSystem::BeginFrame 已等过帧槽 fence（立即通过）；
-    // 未完成则 CPU 等待——绝不覆写可能在飞的 staging 数据。
-    const u64 guard = pool.lastUseTarget;
-    if (guard != 0) {
-        D3D12FencePool& fence = device_->GetFencePool();
-        if (fence.GetCompletedValue() < guard) {
-            // 硬件深队列下此等待是真实路径（WARP 近同步几乎不触发）——
-            // R20-B 埋点：等待前后各一行（fence 差值=在飞深度）。
-            PRIMAL_LOG_STREAM(Warn, "RHI")
-                << "[D3D12Upload] slot " << currentSlot_
-                << " staging still in flight (fence target " << guard
-                << ", completed " << fence.GetCompletedValue()
-                << ") — CPU waiting before reuse" << std::endl;
-            if (!fence.Wait(guard, 10000)) {
-                PRIMAL_LOG_STREAM(Error, "RHI")
-                    << "[D3D12Upload] BeginFrame reuse wait TIMEOUT (slot="
-                    << currentSlot_ << ", target=" << guard << ")" << std::endl;
-                return;  // 在飞数据不可覆写——本槽本帧弃用（bump 不归零）
-            }
-            if (UploadTraceEnabled()) {
-                PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
-                    << "[D3D12Upload] slot " << currentSlot_
-                    << " reuse wait passed (target=" << guard
-                    << ", completed=" << fence.GetCompletedValue() << ")" << std::endl;
-            }
-        }
-    }
-    pool.offset = 0;
+void D3D12UploadRing::AdvanceAfterWait() {
+    currentSlot_ = NextSlot();
+    pools_[currentSlot_].offset = 0;
 }
 
 D3D12UploadRing::Allocation D3D12UploadRing::Allocate(u64 size, u64 alignment) {

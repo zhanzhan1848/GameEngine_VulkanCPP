@@ -262,8 +262,8 @@ bool FrameTraceEnabled() {
 }
 } // namespace
 
-void D3D12DescriptorHeapManager::BeginFrame(u32 frameSlot, D3D12FencePool& fence) {
-    currentSlot_ = frameSlot % frameSlotCount_;
+void D3D12DescriptorHeapManager::AdvanceAfterWait(u32 frameSlot, const D3D12FencePool& fence) {
+    currentSlot_ = mainLinear_.SlotIndexOf(frameSlot);
     // R34：堆水位周期遥测（每 60 BeginFrame 一行）——rotation 惰性（harness
     // 宿主形态）下线性 bump 单调涨，sharing stats 仅在新 sampler 内容时打、
     // 会漏掉撞顶时刻；SPGI/blit 死写与线性/持久容量临界的判别面。
@@ -284,17 +284,6 @@ void D3D12DescriptorHeapManager::BeginFrame(u32 frameSlot, D3D12FencePool& fence
     // 作废，RegionIsCurrent 按 (slot, epoch) 双键判定，见策略头注）。
     mainLinear_.BeginFrame(frameSlot);
     samplerLinear_.BeginFrame(frameSlot);
-    // 复用判定：该槽上一轮分配的护拦目标值是否已被 GPU 完成。
-    // RenderSystem::BeginFrame 已等过本槽 fence（正常路径立即通过）；
-    // 未完成（旁路提交顺序）则 CPU 等待——绝不覆写在飞描述符。
-    const u64 guard = perSlotGuardTarget_[currentSlot_];
-    if (guard != 0 && fence.GetCompletedValue() < guard) {
-        PRIMAL_LOG_STREAM(Warn, "RHI")
-            << "[D3D12DescriptorHeaps] slot " << currentSlot_
-            << " descriptor region still in flight (fence target " << guard
-            << ") — CPU waiting before reuse" << std::endl;
-        fence.Wait(guard, 10000);
-    }
     // R23 limbo 快照：把刚回收槽上一轮的线性区内容（shadow 副本）在任何新
     // 分配覆写之前整段拷入 limbo 堆。此后同槽旧纪元 set 的迁移（cbIdx 三缓
     // 冲 set 每第 3 帧回归）从 limbo 取源——既消除 debug-layer #653 的区间
@@ -351,7 +340,7 @@ void D3D12DescriptorHeapManager::BeginFrame(u32 frameSlot, D3D12FencePool& fence
             << " mainAllTimeHW=" << mainLinear_.HighWaterFor(currentSlot_)
             << " samplerLastCycle=" << samplerLinear_.LastCycleHighFor(currentSlot_)
             << "/" << samplerLinear_.SlotCapacity()
-            << " guard=" << guard
+            << " guard=" << perSlotGuardTarget_[currentSlot_]
             << " fenceCompleted=" << fence.GetCompletedValue() << std::endl;
     }
 }

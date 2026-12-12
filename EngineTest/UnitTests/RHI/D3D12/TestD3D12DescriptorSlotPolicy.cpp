@@ -34,6 +34,7 @@
  */
 
 #include "../../TestFramework.h"
+#include "Graphics/RHI/Core/FenceWait.h"
 #include "Graphics/RHI/Platforms/D3D12/D3D12DescriptorSlotPolicy.h"
 
 #include <vector>
@@ -91,6 +92,82 @@ bool RegionsDisjoint(const std::vector<SetRegion>& regions) {
 }
 
 } // namespace
+
+TestResult TestGuardedFrameCommit() {
+    using primal::graphics::rhi::TryBeginGuardedFrame;
+    using primal::graphics::rhi::WaitForFenceTarget;
+    auto mainHeap = MakeProductionLikePolicy();
+    auto samplers = MakeProductionLikePolicy();
+    constexpr u32 uploadSlots = kFrameSlots + 1;
+    u64 descriptors[kFrameSlots]{}, uploads[uploadSlots]{}, offsets[uploadSlots]{};
+    u64 frame = 0, target = 0;
+    u32 uploadSlot = 0, checks = 0, events = 0;
+    auto begin = [&](u64 before, u64 after, bool signaled, u32 slots = kFrameSlots) {
+        const u32 nextUpload = (uploadSlot + 1) % uploadSlots;
+        return TryBeginGuardedFrame(frame, slots,
+            [&](u32 slot) { return descriptors[mainHeap.SlotIndexOf(slot)]; },
+            uploads[nextUpload],
+            [&](u64 guard) {
+                ++checks;
+                target = guard;
+                return WaitForFenceTarget(guard, [&] { return before; }, [&] {
+                    ++events;
+                    before = after;
+                    return signaled;
+                });
+            },
+            [&] {
+                const auto slot = static_cast<u32>(++frame % slots);
+                mainHeap.BeginFrame(slot);
+                samplers.BeginFrame(slot);
+                uploadSlot = nextUpload;
+                offsets[uploadSlot] = 0;
+            });
+    };
+    TEST_ASSERT(!begin(UINT64_MAX, 0, false) && checks == 1 && !events && !frame,
+                "a removed device cannot reuse even a fresh pair of slots");
+    TEST_ASSERT(begin(0, 0, false) && !target && !events && frame == 1,
+                "fresh slots require a live fence but no prior submission or event");
+    u32 base = 0;
+    TEST_ASSERT(mainHeap.Alloc(7, base) && samplers.Alloc(3, base), "populate slot one");
+    TEST_ASSERT(begin(0, 0, false) && begin(0, 0, false) && frame == 3 &&
+                mainHeap.Alloc(11, base) && samplers.Alloc(5, base), "populate slot zero");
+    // Frame 4 recycles descriptor slot 1 and upload slot 0. Neither ring
+    // may move if the shared timeline has only reached the smaller guard.
+    descriptors[1] = 8;
+    uploads[0] = 13;
+    offsets[0] = 4096;
+    const auto priorChecks = checks;
+    TEST_ASSERT(!begin(8, 13, false) && !begin(8, 9, true) && !begin(8, UINT64_MAX, true) &&
+                target == 13 && checks == priorChecks + 3 && events == 3,
+                "timeout, stale event and removal each reject a single combined wait");
+    TEST_ASSERT(frame == 3 && uploadSlot == 3 && offsets[0] == 4096 &&
+                mainHeap.CurrentSlot() == 0 && mainHeap.Bump() == 11 && samplers.Bump() == 5 &&
+                mainHeap.SlotEpoch(1) == 1 && samplers.SlotEpoch(1) == 1,
+                "failed waits leave offsets, bumps and both descriptor epochs unchanged");
+    TEST_ASSERT(begin(8, 13, true) && frame == 4 && !uploadSlot && !offsets[0] &&
+                mainHeap.CurrentSlot() == 1 && !mainHeap.Bump() && !samplers.Bump() &&
+                mainHeap.LastCycleHighFor(1) == 7 && samplers.LastCycleHighFor(1) == 3 &&
+                mainHeap.SlotEpoch(1) == 2 && samplers.SlotEpoch(1) == 2,
+                "retry recycles the same slots once with intact previous high-water marks");
+    descriptors[2] = 21;
+    uploads[1] = 16;
+    TEST_ASSERT(!begin(16, 20, true) && target == 21 && frame == 4 && !uploadSlot &&
+                begin(21, 0, false) && frame == 5 && uploadSlot == 1,
+                "the descriptor guard can also be newer");
+    const auto validChecks = checks;
+    descriptors[0] = UINT64_MAX;
+    TEST_ASSERT(!begin(21, 21, true), "invalid descriptor guard");
+    descriptors[0] = 0;
+    uploads[2] = UINT64_MAX;
+    TEST_ASSERT(!begin(21, 21, true), "invalid or unavailable upload pool");
+    uploads[2] = 0;
+    TEST_ASSERT(!begin(21, 21, true, 0) && frame == 5, "no modulo by zero");
+    frame = UINT64_MAX;
+    TEST_ASSERT(!begin(21, 21, true) && frame == UINT64_MAX && checks == validChecks &&
+                uploadSlot == 1, "reject invalid geometry or overflow before waiting or rotating");
+    return TestResult::Passed;
+}
 
 TestResult TestCapacityBoundsAndExplicitFailure() {
     auto p = MakeProductionLikePolicy();
@@ -571,6 +648,7 @@ TestResult TestConstantBufferViewRange() {
 void RegisterD3D12DescriptorSlotPolicyTests() {
     auto suite = std::make_shared<TestSuite>("D3D12DescriptorSlotPolicyTests");
     suite->AddTestCase(TestCase("ConstantBufferViewRange", TestConstantBufferViewRange));
+    suite->AddTestCase(TestCase("GuardedFrameCommit", TestGuardedFrameCommit));
     suite->AddTestCase(TestCase("CapacityBoundsAndExplicitFailure", TestCapacityBoundsAndExplicitFailure));
     suite->AddTestCase(TestCase("PerFrameRecycleNotMonotonic", TestPerFrameRecycleNotMonotonic));
     suite->AddTestCase(TestCase("SlotGeometry", TestSlotGeometry));

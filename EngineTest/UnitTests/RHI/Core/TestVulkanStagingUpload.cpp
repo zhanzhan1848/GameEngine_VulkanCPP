@@ -242,19 +242,15 @@ TestResult TestRollingGradient300Frames() {
     TEST_ASSERT(mismatched == 0, "untouched guard rows byte-identical across frames 1→300");
 
     // P4c-F4 跨后端:与 Metal staged 路径参照帧(TestMetalP4cReferences 以
-    // updateData 上传同一 CPU 期望帧生成)SSIM ≥ 0.95;参照缺失时 skip。
+    // updateData 上传同一 CPU 期望帧生成)SSIM ≥ 0.95，缺少已入库的参照时失败。
     {
         std::vector<u8> ref;
         u32 rw = 0, rh = 0;
-        if (et::LoadPNG("Assets/ReferenceImages/P4c-F4/rolling_final_metal.png", ref, rw, rh)
-            && rw == kW && rh == kH) {
-            float ssim = et::ComputeSSIM(finalRB.data(), ref.data(), kW, kH);
-            std::cout << "[TestVulkanStagingUpload] SSIM vs Metal staged ref: " << ssim << std::endl;
-            TEST_ASSERT(ssim >= 0.95f, "rolling final vs Metal staged path SSIM >= 0.95");
-        } else {
-            std::cerr << "[TestVulkanStagingUpload] Metal reference missing — skipping SSIM"
-                      << std::endl;
-        }
+        const bool loaded = et::LoadPNG("Assets/ReferenceImages/P4c-F4/rolling_final_metal.png", ref, rw, rh);
+        TEST_ASSERT(loaded && rw == kW && rh == kH, "Metal staged reference missing or wrong extent");
+        const float ssim = et::ComputeSSIM(finalRB.data(), ref.data(), kW, kH);
+        std::cout << "[TestVulkanStagingUpload] SSIM vs Metal staged ref: " << ssim << std::endl;
+        TEST_ASSERT(ssim >= 0.95f, "rolling final vs Metal staged path SSIM >= 0.95");
     }
 
     fx.base->DestroyCommandBuffer(cmd);

@@ -199,6 +199,9 @@ public:
     // Non-pure (empty default) so mocks that inherit RHIDeviceBase directly
     // remain concrete without needing to stub these.
     virtual void BeginFrame() {}
+    // Fallible backends must confirm all frame-local pools before advancing
+    // the device clock. Existing backends keep their normal BeginFrame path.
+    virtual bool TryBeginFrame() { BeginFrame(); return true; }
     virtual void EndFrame() {}
     virtual bool Submit(const QueueSubmitInfo& info) = 0;
     virtual SyncHandle CreateSync() = 0;
