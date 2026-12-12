@@ -67,16 +67,41 @@ def d3d12_validation_complete(log: str) -> bool:
                           r"InfoQueue validation failed|hr=0x8[0-9a-f]{7}", log, re.I))
 
 
+# Only these persistent Windows workflow build roots can accompany the
+# clean tracked tree. A name alone does not establish a CMake output tree.
+WINDOWS_BUILD = re.compile(r"build-(?:winparity|d3d12|bvhperf|rui|skel|sponza-p[0-4])")
+
+
+def cmake_outputs(root: Path, status: list[str]) -> dict:
+    hashes = {}
+    for line in status:
+        name = line[3:-1]
+        if not (line == f"?? {name}/" and WINDOWS_BUILD.fullmatch(name)):
+            continue
+        directory = root / name
+        cache = directory / "CMakeCache.txt"
+        if (directory.resolve() != directory or not cache.is_file() or cache.resolve() != cache or
+                not (directory / "CMakeFiles").is_dir()):
+            continue
+        data = cache.read_bytes()
+        fields = dict(re.findall(rb"^CMAKE_(HOME_DIRECTORY|CACHEFILE_DIR):INTERNAL=([^\r\n]+)", data, re.M))
+        if (Path(os.fsdecode(fields.get(b"HOME_DIRECTORY", b""))) == root and
+                Path(os.fsdecode(fields.get(b"CACHEFILE_DIR", b""))) == directory):
+            hashes[name] = hashlib.sha256(data).hexdigest()
+    return hashes
+
+
 def source_status() -> dict:
     """Keep generated logs visible but reject untracked build inputs on persistent CI workers."""
     status = git("status", "--porcelain", "--untracked-files=normal").splitlines()
     sources = git("ls-files", "--others", "--exclude-standard", "--", "CMakeLists.txt",
-                  "Engine", "EngineDLL", "EngineTest", "PrimalPlayer", "Tools/RenderBaseline",
+                  "Engine", "EngineDLL", "EngineTest", "PrimalPlayer", "Tools/PrimalPlayer", "Tools/RenderBaseline",
                   "Testing/DynamicGI", "cmake", "scripts", ".github/workflows").splitlines()
     suffixes = {".cpp", ".cc", ".c", ".cxx", ".h", ".hpp", ".inl", ".mm", ".m", ".cmake",
                 ".glsl", ".wgsl", ".hlsl", ".hlsli", ".metal", ".frag", ".vert", ".comp",
                 ".py", ".sh", ".ps1", ".yml", ".mjs"}
     return dict(sha=git("rev-parse", "HEAD"), worktree_status=status, worktree_dirty=bool(status),
+                cmake_outputs=cmake_outputs(ROOT, status),
                 tracked_changes=git("diff", "--name-only", "HEAD").splitlines(),
                 untracked_sources=[s for s in sources if Path(s).suffix.lower() in suffixes or
                                    Path(s).name == "CMakeLists.txt"])

@@ -112,6 +112,23 @@ class PCProof(unittest.TestCase):
             with self.subTest(change=bad):
                 self.assertFalse(pc.clean_source({**r, **bad}, True))
 
+    def test_persistent_cmake_trees_require_a_matching_cache(self):
+        root = self.root.resolve()
+        output = root / "build-winparity"
+        (output / "CMakeFiles").mkdir(parents=True)
+        status = ["?? build-winparity/", "?? bvh-out/"]
+        report = dict(worktree_status=status, worktree_dirty=True, tracked_changes=[], untracked_sources=[])
+        self.assertFalse(pc.clean_source(report, True))
+        for source, target in ((root.parent, output), (root, output.parent), (root, output)):
+            (output / "CMakeCache.txt").write_text(
+                f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\nCMAKE_CACHEFILE_DIR:INTERNAL={target}\n", encoding="utf-8")
+            report["cmake_outputs"] = pc.native.cmake_outputs(root, status)
+            self.assertEqual(pc.clean_source(report, True), source == root and target == output)
+        self.assertFalse(pc.clean_source(report, False))
+        for bad in ({"build-other": "f" * 64}, {"build-winparity": "not-a-digest"}, {"Engine": "f" * 64}):
+            self.assertFalse(pc.clean_source(dict(report, cmake_outputs=bad), True))
+        self.assertFalse(pc.clean_source(dict(report, untracked_sources=["Tools/PrimalPlayer/local.cpp"]), True))
+
     def test_vulkan_page_replay_requires_isolated_test(self):
         path = self.root / "page-draw.log"
         path.write_text(pages.fixture("vulkan").replace("device: GPU", "device: " + pc.MAC)

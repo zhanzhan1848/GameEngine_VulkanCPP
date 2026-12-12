@@ -173,9 +173,16 @@ def clean_source(report, windows):
         return (report.get("worktree_dirty") is False and
                 all(report.get(field, []) == [] for field in ("worktree_status", "tracked_changes", "untracked_sources")))
     status = report.get("worktree_status")
+    caches = report.get("cmake_outputs", {})
+    if (not isinstance(caches, dict) or not isinstance(status, list) or
+            any(not native.WINDOWS_BUILD.fullmatch(name) or not isinstance(value, str) or
+                not re.fullmatch("[a-f0-9]{64}", value) or f"?? {name}/" not in status
+                for name, value in caches.items())):
+        return False
+    outputs = {"?? out/", "?? ci-out/", "?? bvh-out/", *(f"?? {name}/" for name in caches)}
     return (report.get("tracked_changes") == [] and report.get("untracked_sources") == [] and
-            isinstance(status, list) and report.get("worktree_dirty") is bool(status) and
-            all(line in ("?? out/", "?? ci-out/") for line in status))
+            report.get("worktree_dirty") is bool(status) and
+            all(isinstance(line, str) and line in outputs for line in status))
 
 
 def vulkan_manifest(shaders):
@@ -221,7 +228,7 @@ class Audit:
         windows = role == "windows" or (role == "player" and bool(sub)) or (role == "page" and api == "d3d12")
         if windows:
             self.inputs[where].update({key: r.get(key) for key in
-                                       ("worktree_status", "worktree_dirty", "tracked_changes", "untracked_sources")})
+                                       ("worktree_status", "worktree_dirty", "tracked_changes", "untracked_sources", "cmake_outputs")})
         if not clean_source(r, windows):
             self.gap(where, "dirty or missing clean-tree evidence")
         fallback = api == "metal" and role != "fault"
