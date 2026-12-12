@@ -315,6 +315,7 @@ void VulkanDevice::shutdownImpl() {
     }
     if (debugMessenger_ != VK_NULL_HANDLE) {
         teardownDebugMessenger();
+        trace("messenger");
     }
     if (instance_ != VK_NULL_HANDLE) {
         destroyInstance();

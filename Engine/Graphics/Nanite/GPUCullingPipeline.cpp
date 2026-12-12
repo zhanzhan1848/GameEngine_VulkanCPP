@@ -666,7 +666,7 @@ void GPUCullingPipeline::Shutdown() {
     execute_call_count_ = 0;
     basic_descriptor_sets_created_ = false;
     bound_geometry_ = {};
-    hzb_bindings_updated_ = false;
+    bound_hzb_.fill(rhi::handles::INVALID_RESOURCE);
     matrix_print_count_ = 0;
     warned_streaming_constants_invalid_ = false;
 
@@ -721,18 +721,6 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
     // This ensures synchronization with BuildRenderGraph and other systems
     if (bufferIndex >= frame_resources_.size() || !FitsDispatch(snapshot)) return false;
     current_frame_resource_ = bufferIndex;
-
-    // 🔥 CRITICAL: Check if HZB system became ready and update bindings if needed
-    // This fixes the issue where descriptor sets are created before HZB is ready
-    if (!hzb_bindings_updated_ && hzb_system_ && hzb_system_->IsReady()) {
-//        std::cout << "[GPUCulling] HZB system became ready at call #" << execute_call_count_ << ", updating bindings..." << std::endl;
-        if (UpdateHZBBindings()) {
-            hzb_bindings_updated_ = true;
-//            std::cout << "[GPUCulling] HZB bindings updated successfully!" << std::endl;
-        } else {
-            PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCulling] Failed to update HZB bindings" << std::endl;
-        }
-    }
 
     // Reduce spam: only print first 5 calls
     if (execute_call_count_ <= 5) {
@@ -794,7 +782,7 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
                       << " force_pass=" << (force_pass_all_debug_ ? 1 : 0)
                       << " totalMeshlet=" << totalMeshlets
                       << " hzbReady=" << (hzbReady ? 1 : 0)
-                      << " hzbBound=" << (hzb_bindings_updated_ ? 1 : 0)
+                      << " hzbBound=" << (hzb_system_ && bound_hzb_[bufferIndex] == hzb_system_->GetHZBTexture() ? 1 : 0)
                       << std::endl;
         }
     }
@@ -984,19 +972,28 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         rhi::AccessFlag::ShaderRead
     );
 
-    // The first snapshot supplies the initial storage bindings.
+    // An old pair may be retired by the draw pass later in this recording.
+    // Even when the shader skips its reads the descriptor sources must stay
+    // valid through submission. Select both handles from the same snapshot.
+    const bool mapReady = gpuDrawPipeline_ && gpuDrawPipeline_->GetCullingMeshletCount(snapshot);
+    if (!mapReady && placeholder_meshlet_buffer_ == rhi::handles::INVALID_RESOURCE) {
+        rhi::BufferDesc desc{};
+        desc.size = 64;
+        desc.type = rhi::BufferType::Structured;
+        desc.memoryUsage = rhi::GPUMemoryUsage::Static;
+        desc.bindFlags = static_cast<u32>(rhi::ResourceUsage::ShaderResource);
+        placeholder_meshlet_buffer_ = device_->CreateBuffer(desc);
+        if (placeholder_meshlet_buffer_ == rhi::handles::INVALID_RESOURCE) return false;
+    }
+    const auto meshlets = mapReady ? gpuDrawPipeline_->GetGlobalMeshletBuffer() : placeholder_meshlet_buffer_;
+    const auto clusterMap = mapReady ? gpuDrawPipeline_->GetClusterMapBuffer() : placeholder_meshlet_buffer_;
     if (!basic_descriptor_sets_created_) {
-        if (!CreateDescriptorSets(snapshot)) return false;
+        if (!CreateDescriptorSets(snapshot, meshlets, clusterMap)) return false;
         basic_descriptor_sets_created_ = true;
     }
-    // All three descriptors may refer to an older meshlet/cluster-map pair after an
-    // instance is inserted or removed. The submitted slots are updated on their own fences.
-    const auto meshlets = gpuDrawPipeline_ ? gpuDrawPipeline_->GetGlobalMeshletBuffer() : rhi::handles::INVALID_RESOURCE;
-    const auto clusterMap = gpuDrawPipeline_ ? gpuDrawPipeline_->GetClusterMapBuffer() : rhi::handles::INVALID_RESOURCE;
+    if (!UpdateHZBBinding(bufferIndex)) return false;
     const std::array<rhi::ResourceHandle, 4> geometry{
-        snapshot.GetInstanceBuffer(), snapshot.GetClusterRefBuffer(),
-        meshlets == rhi::handles::INVALID_RESOURCE ? placeholder_meshlet_buffer_ : meshlets,
-        clusterMap == rhi::handles::INVALID_RESOURCE ? placeholder_meshlet_buffer_ : clusterMap};
+        snapshot.GetInstanceBuffer(), snapshot.GetClusterRefBuffer(), meshlets, clusterMap};
     if (bound_geometry_[bufferIndex] != geometry) {
         constexpr u32 bindings[]{0, 3, 11, 12};
         rhi::DescriptorBufferInfo info[4]{};
@@ -1243,9 +1240,9 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         Copy("constants", current_frame_res.culling_constants_buffer);
         Copy("input-instances", snapshot.GetInstanceBuffer());
         Copy("input-cluster-refs", snapshot.GetClusterRefBuffer());
-        if (gpuDrawPipeline_) {
-            Copy("input-meshlets", gpuDrawPipeline_->GetGlobalMeshletBuffer());
-            Copy("input-cluster-map", gpuDrawPipeline_->GetClusterMapBuffer());
+        if (mapReady) {
+            Copy("input-meshlets", meshlets);
+            Copy("input-cluster-map", clusterMap);
         }
         const auto directory = std::filesystem::path(std::getenv("LUMEN_COMPARE_DIR")) /
             ("frame-" + std::to_string(lumencompare::ordinal));
@@ -1684,7 +1681,8 @@ math::v3 GPUCullingPipeline::extract_camera_position(const math::m4x4& view_matr
 }
 
 // Create 3 descriptor sets for triple buffering and set up all bindings
-bool GPUCullingPipeline::CreateDescriptorSets(const RenderSceneSnapshot& snapshot) {
+bool GPUCullingPipeline::CreateDescriptorSets(const RenderSceneSnapshot& snapshot,
+                                               rhi::ResourceHandle meshlets, rhi::ResourceHandle clusterMap) {
     rhi::DescriptorSetDesc desc{};
     desc.layout = culling_descriptor_layout_;
 
@@ -1847,25 +1845,8 @@ bool GPUCullingPipeline::CreateDescriptorSets(const RenderSceneSnapshot& snapsho
         writeCount++;
         }
 
-        // Binding 11: Global meshlet buffer (for Normal Cone backface culling) - CRITICAL: Always bind
-        auto global_meshlet_buffer = gpuDrawPipeline_ ? gpuDrawPipeline_->GetGlobalMeshletBuffer() : rhi::handles::INVALID_RESOURCE;
-        if (global_meshlet_buffer == rhi::handles::INVALID_RESOURCE) {
-            // Create a placeholder buffer if meshlet buffer is not available yet
-            // This prevents Metal validation errors while waiting for meshlet buffer to be ready
-            // T4.6.5 part 30.2: converted to placeholder_meshlet_buffer_ member for cross-test cleanup.
-            if (placeholder_meshlet_buffer_ == rhi::handles::INVALID_RESOURCE) {
-                rhi::BufferDesc placeholderDesc{};
-                placeholderDesc.size = sizeof(float) * 16; // Minimal valid buffer size
-                placeholderDesc.type = rhi::BufferType::Structured;
-                placeholderDesc.memoryUsage = rhi::GPUMemoryUsage::Static;
-                placeholderDesc.bindFlags = static_cast<u32>(rhi::ResourceUsage::ShaderResource);
-                placeholder_meshlet_buffer_ = device_->CreateBuffer(placeholderDesc);
-//                std::cout << "[GPUCulling] Created placeholder meshlet buffer for binding 11" << std::endl;
-            }
-            global_meshlet_buffer = placeholder_meshlet_buffer_;
-        }
-
-        bufferInfos[writeCount].buffer = global_meshlet_buffer;
+        // Bind a complete meshlet/map pair or a shared, live placeholder.
+        bufferInfos[writeCount].buffer = meshlets;
         bufferInfos[writeCount].offset = 0;
         bufferInfos[writeCount].range = ~0ull; // Use full range for both real and placeholder buffers
         writes[writeCount].dstSet = culling_descriptor_sets_[i];
@@ -1875,25 +1856,7 @@ bool GPUCullingPipeline::CreateDescriptorSets(const RenderSceneSnapshot& snapsho
         writes[writeCount].bufferInfo = &bufferInfos[writeCount];
         writeCount++;
 
-        // T4.6.5 part 35.2: Binding 12: cluster_map (flatClusterID → globalMeshletIndex).
-        // Critical for per-cluster bounds in Stage4. Falls back to placeholder
-        // (same as binding 11) when GPUDrivenDrawPipeline hasn't populated it
-        // yet — Stage4 shader detects OOB via total_meshlet_count uniform
-        // and falls back to instance bounds.
-        auto cluster_map_buffer = gpuDrawPipeline_ ? gpuDrawPipeline_->GetClusterMapBuffer() : rhi::handles::INVALID_RESOURCE;
-        if (cluster_map_buffer == rhi::handles::INVALID_RESOURCE) {
-            if (placeholder_meshlet_buffer_ == rhi::handles::INVALID_RESOURCE) {
-                rhi::BufferDesc placeholderDesc{};
-                placeholderDesc.size = sizeof(float) * 16;
-                placeholderDesc.type = rhi::BufferType::Structured;
-                placeholderDesc.memoryUsage = rhi::GPUMemoryUsage::Static;
-                placeholderDesc.bindFlags = static_cast<u32>(rhi::ResourceUsage::ShaderResource);
-                placeholder_meshlet_buffer_ = device_->CreateBuffer(placeholderDesc);
-            }
-            cluster_map_buffer = placeholder_meshlet_buffer_;
-        }
-
-        bufferInfos[writeCount].buffer = cluster_map_buffer;
+        bufferInfos[writeCount].buffer = clusterMap;
         bufferInfos[writeCount].offset = 0;
         bufferInfos[writeCount].range = ~0ull;
         writes[writeCount].dstSet = culling_descriptor_sets_[i];
@@ -1904,6 +1867,8 @@ bool GPUCullingPipeline::CreateDescriptorSets(const RenderSceneSnapshot& snapsho
         writeCount++;
 
         device_->UpdateDescriptorSets(writeCount, writes);
+        bound_hzb_[i] = hzbTexture;
+        bound_geometry_[i] = {snapshot.GetInstanceBuffer(), snapshot.GetClusterRefBuffer(), meshlets, clusterMap};
         // std::cout << "[GPUCulling] Created and configured descriptor set for frame " << i << std::endl;
     }
     return true;
@@ -2443,47 +2408,25 @@ bool GPUCullingPipeline::ReadDebugData(utl::vector<primal::graphics::nanite::Cul
     return true;
 }
 
-bool GPUCullingPipeline::UpdateHZBBindings() {
-    if (!hzb_system_ || !hzb_system_->IsReady()) {
-//        std::cout << "[GPUCulling] HZB system not ready, skipping HZB binding update" << std::endl;
-        return false;
-    }
+bool GPUCullingPipeline::UpdateHZBBinding(u32 slot) {
+    const auto texture = hzb_system_ && hzb_system_->IsReady()
+        ? hzb_system_->GetHZBTexture() : hiz_buffer_;
+    if (texture == rhi::handles::INVALID_RESOURCE ||
+        culling_descriptor_sets_[slot] == rhi::handles::INVALID_DESCRIPTOR_SET) return false;
+    if (bound_hzb_[slot] == texture) return true;
 
-    rhi::ResourceHandle hzbTexture = hzb_system_->GetHZBTexture();
-    if (hzbTexture == rhi::handles::INVALID_RESOURCE) {
-        PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCulling] HZB texture is invalid" << std::endl;
-        return false;
-    }
-
-//    std::cout << "[GPUCulling] ========== Updating HZB Bindings ==========" << std::endl;
-//    std::cout << "[GPUCulling] HZB Texture Handle: " << hzbTexture << std::endl;
-
-    // Update HZB binding for all three frame descriptor sets
-    for (u32 i = 0; i < 3; i++) {
-        if (culling_descriptor_sets_[i] == rhi::handles::INVALID_DESCRIPTOR_SET) {
-            continue;
-        }
-
-        rhi::DescriptorImageInfo imageInfo;
-        imageInfo.imageView = hzbTexture;
-        imageInfo.imageLayout = rhi::ResourceState::ShaderResource;
-        imageInfo.sampler = rhi::handles::INVALID_SAMPLER;
-
-        rhi::WriteDescriptorSet write;
-        write.dstSet = culling_descriptor_sets_[i];
-        write.dstBinding = 8;  // HZB texture binding - FIXED: Match shader [[texture(8)]]
-        write.descriptorCount = 1;
-        write.descriptorType = rhi::DescriptorType::SampledImage;
-        write.imageInfo = &imageInfo;
-
-        device_->UpdateDescriptorSets(1, &write);
-
-//        std::cout << "[GPUCulling] Frame " << i << ": Descriptor Set " << culling_descriptor_sets_[i]
-//                  << " Binding 8 -> Texture " << hzbTexture << std::endl;
-    }
-
-//    std::cout << "[GPUCulling] HZB bindings updated successfully" << std::endl;
+    rhi::DescriptorImageInfo image{};
+    image.imageView = texture;
+    image.imageLayout = rhi::ResourceState::ShaderResource;
+    rhi::WriteDescriptorSet write{};
+    write.dstSet = culling_descriptor_sets_[slot];
+    write.dstBinding = 8;
+    write.descriptorCount = 1;
+    write.descriptorType = rhi::DescriptorType::SampledImage;
+    write.imageInfo = &image;
+    device_->UpdateDescriptorSets(1, &write);
+    bound_hzb_[slot] = texture;
     return true;
 }
 
-}
+} // namespace primal::graphics::nanite

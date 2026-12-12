@@ -133,10 +133,7 @@ public:
     // Set HZB System for occlusion culling
     void SetHZBSystem(class HZBSystem* hzb_system) {
         hzb_system_ = hzb_system;
-        // Re-create descriptor sets to use the new HZB texture
-        if (initialized_) {
-            UpdateHZBBindings();
-        }
+        // Rebind each slot only after the host has waited for its fence.
     }
 
     // Set GPU Draw Pipeline for accessing global meshlet buffer (for backface culling)
@@ -252,7 +249,7 @@ private:
     // the new device → null descriptor set cascade.
     u32 execute_call_count_{ 0 };
     bool basic_descriptor_sets_created_{ false };
-    bool hzb_bindings_updated_{ false };
+    std::array<rhi::ResourceHandle, 3> bound_hzb_{};
     // Bind only the retired frame slot. Snapshot and merged geometry have independent lifetimes.
     std::array<std::array<rhi::ResourceHandle, 4>, 3> bound_geometry_{};
     u32 matrix_print_count_{ 0 };
@@ -302,8 +299,9 @@ private:
 
     bool CreatePipelines();
     bool CreateBuffers();
-    bool CreateDescriptorSets(const RenderSceneSnapshot& snapshot);
-    bool UpdateHZBBindings();  // Update HZB texture binding after HZB system is set
+    bool CreateDescriptorSets(const RenderSceneSnapshot& snapshot,
+                              rhi::ResourceHandle meshlets, rhi::ResourceHandle clusterMap);
+    bool UpdateHZBBinding(u32 slot);
     bool UpdateCullingConstants(u32 frame_index, const CullingConstants& constants);
 
     bool Stage0_ResetBuffers(rhi::RHICommandBuffer* cmd_buffer,

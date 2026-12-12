@@ -1,7 +1,6 @@
 #include "RenderSceneSnapshot.h"
 #include "../RenderScene.h"
 #include "../RenderProxy.h"
-#include "../RenderMesh.h"
 #include "../../Components/Cluster.h"
 #include "../../Graphics/Nanite/NaniteResourceManager.h"
 #include "../../Graphics/RHI/Core/RHIDevice.h"
@@ -151,14 +150,8 @@ LocalBounds ComputeLocalBounds(nanite::NaniteRuntimeResource* resource,
 } // anonymous namespace
 
 namespace {
-u64 GeometryKey(const InstanceData& instance) {
-    const auto* mesh = RenderMesh::GetByEntityId(instance.entity_id);
-    const u64 skinnedOwner = mesh && mesh->HasSkinning() ? u64(instance.entity_id) + 1 : 0;
-    return (skinnedOwner << 32) | instance.geometry_id;
-}
-
 void AppendGeometrySignature(u64& signature, const InstanceData& instance) {
-    signature = (signature ^ (GeometryKey(instance) * 0x9E3779B97F4A7C15ull +
+    signature = (signature ^ (u64(instance.geometry_id) * 0x9E3779B97F4A7C15ull +
                               u64(instance.cluster_count))) * 1099511628211ull;
     signature = (signature ^ instance.material_id) * 1099511628211ull;
 }
@@ -443,8 +436,6 @@ bool RenderSceneSnapshot::PartialUpdate(const RenderScene& scene,
         const InstanceData& current = instance_data_cpu_[snapshotIndex];
         nanite::NaniteRuntimeResource* resource = resourceManager.GetOrCreateResource(cache->geometry_content_id);
         const u32 clusterCount = resource ? resource->cluster_data.cluster_count : 0;
-        const auto* mesh = RenderMesh::GetByEntityId(proxy.entityId);
-        if (mesh && mesh->HasSkinning()) return fullRebind();
         const bool isDirty = std::binary_search(sortedDirty.begin(), sortedDirty.end(),
                                                 game_entity::entity_id{proxy.entityId});
         if (isDirty) ++matchedDirty;
