@@ -1001,15 +1001,11 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
     // Record those uses before the reset. Otherwise COMMON promotion may
     // swallow the transitions at the compute -> graphics boundary.
     const bool exactDrawInputs = ExactNaniteComputeViews(device_->GetPlatform());
-    rhi::ResourceBarrier drawInputs[2]{};
     if (exactDrawInputs) {
-        drawInputs[0].resource = current_frame_res.visible_cluster_list_buffer;
-        drawInputs[1].resource = current_frame_res.indirect_args_buffer;
-        for (auto& input : drawInputs) {
-            if (input.resource == rhi::handles::INVALID_RESOURCE) return false;
-            input.afterState = rhi::ResourceState::UnorderedAccess;
-        }
-        cmdBuffer->InsertBarrier(drawInputs, 2);
+        if (current_frame_res.visible_cluster_list_buffer == rhi::handles::INVALID_RESOURCE ||
+            current_frame_res.indirect_args_buffer == rhi::handles::INVALID_RESOURCE) return false;
+        cmdBuffer->RequireBufferState(current_frame_res.visible_cluster_list_buffer, rhi::ResourceState::UnorderedAccess);
+        cmdBuffer->RequireBufferState(current_frame_res.indirect_args_buffer, rhi::ResourceState::UnorderedAccess);
     }
 
     // === STAGE 0: Reset All Buffers (GPU-side cleanup) ===
@@ -1164,10 +1160,8 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
     }
     cmdBuffer->MemoryBarrier(rhi::PipelineStage::ComputeShader, stages, rhi::AccessFlag::ShaderWrite, accesses);
     if (exactDrawInputs) {
-        for (auto& input : drawInputs) input.beforeState = rhi::ResourceState::UnorderedAccess;
-        drawInputs[0].afterState = rhi::ResourceState::ShaderResource;
-        drawInputs[1].afterState = rhi::ResourceState::IndirectArgument;
-        cmdBuffer->InsertBarrier(drawInputs, 2);
+        cmdBuffer->RequireBufferState(current_frame_res.visible_cluster_list_buffer, rhi::ResourceState::ShaderResource);
+        cmdBuffer->RequireBufferState(current_frame_res.indirect_args_buffer, rhi::ResourceState::IndirectArgument);
     }
 
     // === GPU TO CPU COPY FOR DEBUGGING ===

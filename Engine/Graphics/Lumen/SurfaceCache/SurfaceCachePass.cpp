@@ -395,6 +395,7 @@ void SurfaceCachePass::ResetSurfaceAtlas(RHICommandBuffer* cmd, u32 slot) {
         {metal ? 2u : 5u, DescriptorType::StorageBuffer, GetCardDispatchBuffer(slot)},
         {6, DescriptorType::StorageBuffer, triangle_atlas_buffer_},
     };
+    cmd->RequireBufferState(triangle_atlas_buffer_, ResourceState::UnorderedAccess);
     UpdateDescriptorSet(device_, atlas_init_set_[slot], params, texturesOnly ? 4u : metal ? 6u : 7u);
     cmd->BindComputePipeline(atlas_init_pipeline_);
     cmd->BindDescriptorSets(PipelineBindPoint::Compute, atlas_init_layout_, 0, 1,
@@ -1375,6 +1376,11 @@ void SurfaceCachePass::CreateAtlasTextures() {
         BufferDesc desc{}; desc.size=u64(atlas_size_)*atlas_size_*sizeof(u32);
         desc.type=BufferType::Structured; desc.memoryUsage=desc.usage=GPUMemoryUsage::Static;
         desc.structured.elementCount=atlas_size_*atlas_size_; desc.structured.elementStride=sizeof(u32);
+        // AtlasInit and StaticComposite both write u6. AtlasInit seeds
+        // every active texel with the invalid primitive before any lookup.
+        desc.bindFlags = u32(BufferUsageFlags::Storage) | u32(ResourceUsage::UnorderedAccess) |
+                         u32(BufferUsageFlags::TransferSrc);
+        desc.name = "SurfaceCache_TriangleAtlas";
         triangle_atlas_buffer_=device_->CreateBuffer(desc);
         if(triangle_atlas_buffer_==handles::INVALID_RESOURCE) PRIMAL_LOG_STREAM(Error,"Render") << "[SC_TRIANGLE] atlas allocation failed";
     }
@@ -3908,6 +3914,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     {aiIsVk ? 5u : 2u, DescriptorType::StorageBuffer, GetCardDispatchBuffer(frameIdx)},
                     {6, DescriptorType::StorageBuffer, triangle_atlas_buffer_},
                 };
+                cmd->RequireBufferState(triangle_atlas_buffer_, ResourceState::UnorderedAccess);
                 UpdateDescriptorSet(device_, atlas_init_set_[frameIdx], initParams, aiIsVk?7u:6u);
 
                 cmd->BindComputePipeline(atlas_init_pipeline_);
@@ -4105,6 +4112,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             {6, DescriptorType::StorageBuffer, triangle_atlas_buffer_},
                         };
                         (void)ccIsVk;
+                        cmd->RequireBufferState(triangle_atlas_buffer_, ResourceState::UnorderedAccess);
                         UpdateDescriptorSet(device_, static_composite_set_, ccParams, 7);
                         cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
                                            AccessFlag::HostWrite, AccessFlag::ShaderRead);
@@ -5860,7 +5868,10 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         if(!boundary_consumer_requested_){
                         UpdateDescriptorSet(device_, indirect_resolve_set_[frameIdx], rp2, isVk?(geometry_first_requested_?21u:18u):16u);
                         cmd->RequireBufferState(ray_hits_buffer_, ResourceState::ShaderResource);
-                        if (geometry_first_requested_) cmd->RequireBufferState(ray_triangle_buffer_, ResourceState::ShaderResource);
+                        if (geometry_first_requested_) {
+                            cmd->RequireBufferState(ray_triangle_buffer_, ResourceState::ShaderResource);
+                            cmd->RequireBufferState(triangle_atlas_buffer_, ResourceState::ShaderResource);
+                        }
                         cmd->RequireBufferState(indirect_tile_valid_buffer_, ResourceState::UnorderedAccess);
                         cmd->RequireBufferState(ray_lookup_stats_buffer_, ResourceState::UnorderedAccess);
                         cmd->BindComputePipeline(indirect_resolve_pipeline_);
