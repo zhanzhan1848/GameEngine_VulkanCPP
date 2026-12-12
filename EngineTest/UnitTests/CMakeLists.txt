@@ -5121,7 +5121,8 @@ if(WIN32 AND ENABLE_D3D12)
     add_test(NAME TestD3D12AnalyticLightVisibility COMMAND TestD3D12AnalyticLightVisibility)
     add_test(NAME TestD3D12RecordingUpload COMMAND TestD3D12AnalyticLightVisibility --upload-only)
     set_tests_properties(TestD3D12RecordingUpload PROPERTIES
-        FAIL_REGULAR_EXPRESSION "D3D12:validation[^\n]*severity=(ERROR|CORRUPTION);DXGI_ERROR_DEVICE_")
+        ENVIRONMENT "PRIMAL_D3D12_VALIDATION=1;PRIMAL_D3D12_ERROR_LOG=1;PRIMAL_D3D12_WARP=0"
+        FAIL_REGULAR_EXPRESSION "D3D12:validation[^\n]*severity=(ERROR|CORRUPTION);DXGI_ERROR_DEVICE_;ID3D12InfoQueue unavailable")
 endif()
 
 # ---- runtime-ui S1: Engine/UI Headless（布局/命中/文档/诊断）----

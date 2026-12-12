@@ -565,7 +565,9 @@ jobs:
           $uploadLog = "$out/recording-upload.log"
           & ctest --test-dir $build -C Release -R '^TestD3D12RecordingUpload$' --no-tests=error --timeout 180 --verbose --output-log $uploadLog
           $uploadRC = $LASTEXITCODE
-          if ($uploadRC -ne 0 -or -not (Select-String -LiteralPath $uploadLog -Quiet -Pattern '\[D3D12RecordingUpload\] hardware=.+ frames=6 device_submits=6 direct_submits=6 bytes_checked=110592 guards=ok')) {
+          if ($uploadRC -ne 0 -or
+              -not (Select-String -LiteralPath $uploadLog -Quiet -Pattern '\[D3D12:init\] stage 1\.2 debug layer enabled') -or
+              -not (Select-String -LiteralPath $uploadLog -Quiet -Pattern '\[D3D12RecordingUpload\] hardware=.+ frames=6 device_submits=6 direct_submits=6 bytes_checked=110592 guards=ok')) {
             EmitDiag "TestD3D12RecordingUpload(rc=$uploadRC)" $uploadLog
             $anyFail = 1
           }
@@ -676,6 +678,11 @@ jobs:
             if ($env:PRIMAL_PARITY_P1_SPONZA -eq '1') { $extra += @('--room-cycles', '20') }
             & $python Tools/RenderBaseline/run_p1_player.py --binary $player --backend $api --shader-root $root --rooms $rooms --out $evidence @extra
             $rc = $LASTEXITCODE
+            # Record the DXIL and binding evidence even on a failed image gate.
+            if ($api -eq 'd3d12') {
+              & $python -B Tools/RenderBaseline/d3d12_twin_audit.py --shader-dir EngineTest/shaders/d3d12 --log $evidence --out (Join-Path $evidence 'twin-audit.json')
+              if ($LASTEXITCODE -ne 0) { $bad = 1 }
+            }
             try {
               if ($rc -ne 0) { throw "gate exited with code $rc" }
               $report = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $evidence 'report.json') | ConvertFrom-Json
@@ -721,7 +728,7 @@ jobs:
           $out = "ci-out/p1-sponza/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           $python = (Get-Command python -ErrorAction SilentlyContinue).Source
           if (-not $python) { $python = (Get-Command python3).Source }
-          & $python -B -m unittest Tools.RenderBaseline.test_p1_windows_sponza
+          & $python -B -m unittest Tools.RenderBaseline.test_p1_windows_sponza Tools.RenderBaseline.test_d3d12_twin_audit
           if ($LASTEXITCODE -ne 0) { throw 'P1 Sponza CPU receipt tests failed' }
           & $python -B Tools/RenderBaseline/run_p1_windows_sponza.py --binary $exe --expected-sha $env:GITHUB_SHA --out $out
           if ($LASTEXITCODE -ne 0) { throw 'P1 Sponza lifecycle failed, see the per-run evidence' }
@@ -753,7 +760,9 @@ jobs:
           # The script stops after the lowest-pressure case on any validation
           # error or if the sampled DXGI margin cannot cover two SC generations.
           & $python -B Tools/RenderBaseline/run_p1_windows_sponza.py --binary $exe --backend d3d12 --d3d12-matrix --expected-sha $env:GITHUB_SHA --out $out
-          if ($LASTEXITCODE -ne 0) { throw 'P1 D3D12 Sponza lifecycle failed, see the per-run evidence' }
+          $sceneRC = $LASTEXITCODE
+          & $python -B Tools/RenderBaseline/d3d12_twin_audit.py --shader-dir EngineTest/shaders/d3d12 --log $out --out (Join-Path $out 'twin-audit.json')
+          if ($sceneRC -ne 0 -or $LASTEXITCODE -ne 0) { throw 'P1 D3D12 Sponza lifecycle or DXIL audit failed, see the per-run evidence' }
           $report = Get-Content -Raw -Encoding UTF8 -LiteralPath "$out/report.json" | ConvertFrom-Json
           if ($report.sha -cne $env:GITHUB_SHA -or $report.binary_sha256 -ne $hash -or
               $report.scope -ne 'windows_d3d12_sponza_owner_lifecycle' -or

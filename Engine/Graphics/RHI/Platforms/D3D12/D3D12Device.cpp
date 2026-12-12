@@ -17,6 +17,7 @@
 #include "../../Core/FenceWait.h"
 
 #include "Engine/Common/CoreLogStream.h"
+#include "D3D12TwinAudit.h"
 #include "Graphics/RenderGraph/RHICaptureBridge.h"
 
 namespace primal::graphics::rhicapture {
@@ -731,6 +732,14 @@ void D3D12Device::reportDeviceRemoval(HRESULT reason) {
 // 生命周期 / 帧循环
 // ============================================================================
 
+void d3d12::twin_audit::Publish() {
+    if (auto* trace = d3d12::twin_audit::Active()) {
+        trace->Report([](const std::string& row) {
+            PRIMAL_LOG_STREAM(Info, "RHI.D3D12") << "[P1Twin] " << row << std::endl;
+        });
+    }
+}
+
 void D3D12Device::shutdownImpl() {
     // 等 GPU 全安静再释放（fence 目标值语义，无帧数算术）。
     if (device_ && graphicsQueue_ && fencePool_.GetCompletedValue() != UINT64_MAX) {
@@ -768,6 +777,7 @@ void D3D12Device::shutdownImpl() {
     renderPasses_.clear();
     stateTracker_ = d3d12::D3D12StateTracker{};
     gc_.Flush();
+    d3d12::twin_audit::Publish();
     descriptorHeaps_.Shutdown();
 
     // F0-4: D3D12MA allocator 释放（Release，与 createAllocator 严格成对）。
@@ -1441,6 +1451,9 @@ bool D3D12Device::submitImpl(const QueueSubmitInfo& info) {
         return false;
     }
 
+    // Match direct Submit. Reset closes a canceled list, it does not make it executable.
+    if (!cmd->CanSubmit()) return false;
+
     // 设备丢失 fail-fast 观测。
     const HRESULT reason = device_->GetDeviceRemovedReason();
     if (reason != S_OK) {
@@ -1671,6 +1684,8 @@ DescriptorSetHandle D3D12Device::createDescriptorSetImpl(const DescriptorSetDesc
         descriptorSetAllocator_.Free(id);
         return handles::INVALID_DESCRIPTOR_SET;
     }
+    if (auto* trace = d3d12::twin_audit::Active())
+        trace->Create(id, d3d12::twin_audit::Location(*set));
     ++frameTraceSetCreates_;  // R21-C：FRAME_TRACE 逐提交计数
     return DescriptorSetHandle(id);
 }
@@ -1685,6 +1700,7 @@ void D3D12Device::destroyDescriptorSetImpl(DescriptorSetHandle handle) {
             << " — skipping" << std::endl;
         return;
     }
+    if (auto* trace = d3d12::twin_audit::Active()) trace->Free(handle);
     descriptorSetAllocator_.Free(static_cast<u32>(handle));
 }
 
@@ -1762,7 +1778,11 @@ void D3D12Device::EnsureSetRegionCurrent(d3d12::D3D12DescriptorSet* set, u64 src
         const bool sameSlotStale = oldOwnerSlot == currentFrameIndex_;
         const bool fromLimbo = sameSlotStale
             && heaps.CbvSrvUavLimboMatches(oldOwnerSlot, oldOwnerEpoch);
+        // With a recycled source slot, the shadow copy no longer proves the old table.
+        if (auto* trace = d3d12::twin_audit::Active(); trace && !sameSlotStale &&
+            oldOwnerEpoch != heaps.SlotEpoch(oldOwnerSlot)) trace->Unknown();
         if (sameSlotStale && !fromLimbo) {
+            if (auto* trace = d3d12::twin_audit::Active()) trace->Unknown();
             // R41：全量打点（去 warned-once 已在 R39 落地）——22 条/轮
             // 已确认；本轮补帧号+序列号+base 归属（旧区段地址即 set 身份）。
             static std::atomic<u32> s_blSeq{0};
@@ -1969,13 +1989,14 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
         return true;
     };
 
+    auto* trace = d3d12::twin_audit::Active();
     for (u32 w = 0; w < writeCount; ++w) {
         const WriteDescriptorSet& write = writes[w];
         d3d12::D3D12DescriptorSet* set = GetDescriptorSet(write.dstSet);
-        if (!set) continue;
+        if (!set) { if (trace) trace->Unknown(); continue; }
         EnsureSetRegionCurrent(set);  // 长寿命 set 跨帧护栏（见声明注释）
         d3d12::D3D12DescriptorSetLayout* layout = GetDescriptorSetLayout(set->GetLayout());
-        if (!layout) continue;
+        if (!layout) { if (trace) trace->Unknown(); continue; }
 
         d3d12::D3D12DescriptorSetLayout::BindingClass info;
         // R12-B（2026-11-13，ShadowFilter 布局 b0 双声明根修的写入侧半边）：
@@ -2016,6 +2037,7 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
             if (!(havePrefer
                   && layout->QueryBindingTyped(write.dstBinding, prefer, info))
                 && !layout->QueryBinding(write.dstBinding, info)) {
+                if (trace) trace->Unknown();
                 continue;
             }
         }
@@ -2042,6 +2064,22 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
         // 视图（RAW SRV/UAV）恒可建。r12 双声明（两行均自然行）不进孪生
         // 配对——配对条件恰一侧 twin=true，语义与既有 per-write 声明类型
         // 选行（R12-B）正交。
+        // Both halves must come from the same write and array element. Record the actual
+        // shadow -> visible result, including skipped natural rows, before any log cap.
+        const u64 request = trace ? trace->Request() : 0;
+        auto note = [&](const auto& row, u32 e, bool image, bool written) {
+            if (!trace) return;
+            const u64 element = u64(write.dstArrayElement) + e;
+            if (set->OwnerSlot() != currentFrameIndex_ ||
+                set->OwnerEpoch() != descriptorHeaps_.SlotEpoch(currentFrameIndex_) ||
+                (!written && row.mainType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)) {
+                trace->Unknown();
+                return;
+            }
+            trace->Write(write.dstSet, d3d12::twin_audit::Location(*set),
+                {request, write.dstBinding, element, row.count, row.mainOffset + element,
+                 row.mainType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV, row.twin, image, written});
+        };
         auto writeMainRow =
             [&](const d3d12::D3D12DescriptorSetLayout::BindingClass& rowInfo) {
             for (u32 e = 0; e < write.descriptorCount; ++e) {
@@ -2049,7 +2087,7 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
             if (rowInfo.hasMain && write.bufferInfo) {
                 const DescriptorBufferInfo& bi = write.bufferInfo[e];
                 d3d12::D3D12Buffer* buffer = GetBuffer(bi.buffer);
-                if (!buffer) continue;
+                if (!buffer) { if (trace) trace->Unknown(); continue; }
                 const u32 slot = set->BaseSlot() + rowInfo.mainOffset + write.dstArrayElement + e;
                 // R19-4 断言布防：write 越出 set 区段/堆容量（dstArrayElement
                 // 或 descriptorCount 超 layout 声明）时崩在此行——堆写入槽位
@@ -2194,6 +2232,7 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                 // CBV/SRV/UAV 三值，default 分支不可达；三分支统一在此镜像）。
                 // fail-soft 跳过的 UAV 槽不镜像（死槽保留旧内容）。
                 if (viewWritten) descriptorHeaps_.CopyCbvSrvUavShadowToVisible(slot);
+                note(rowInfo, e, false, viewWritten);
             }
             // --- 图像/sampler 段（拷贝现成描述符——纹理创建时已建 SRV/UAV）---
             else if (write.imageInfo) {
@@ -2202,6 +2241,7 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                     d3d12::D3D12Texture* texture = GetTexture(ii.imageView);
                     const u32 kindBase = rowInfo.mainType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? 0u : 2u;
                     if (!texture) {
+                        if (trace) trace->Unknown();
                         // R29/R30：此处此前静默 continue——imageInfo 句柄解析失败
                         // 是"输出恒零"家族（TAA/shadow imageStore 链）的候选死因
                         // 之一；(set,binding,kind) 去重点名（init 期孪生行合法
@@ -2220,6 +2260,7 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                     const u32 srcSlot = rowInfo.mainType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                         ? texture->UavSlot() : texture->SrvSlot();
                     if (srcSlot == d3d12::D3D12Texture::kInvalidDescriptorSlot) {
+                        note(rowInfo, e, true, false);
                         // R29/R30：同上——纹理无持久 SRV/UAV 槽（desc 缺 usage
                         // 位）时此分支静默丢弃描述符写入，输出纹理恒零。
                         if (!skipSeenOrRecord(write.dstSet, write.dstBinding, kindBase + 1u)) {
@@ -2258,6 +2299,7 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                         descriptorHeaps_.CbvSrvUavShadowCpuHandle(srcSlot),
                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                     descriptorHeaps_.CopyCbvSrvUavShadowToVisible(dstSlot);
+                    note(rowInfo, e, true, true);
                 }
                 if (rowInfo.hasSampler) {
                     // R22-S1：无逐项动作——sampler 区间内容已由写入级解析

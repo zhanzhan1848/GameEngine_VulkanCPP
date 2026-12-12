@@ -246,6 +246,13 @@ TestResult runRecordingUpload() {
             s.serial = frame * 2 + lane + 1;
             s.viaDevice = ((frame + lane) % 2 == 0);
             auto* cmd = GetCommandBuffer(s.list);
+            QueueSubmitInfo submit{};
+            submit.cmdBuffer = s.list;
+            submit.signalFence = s.fence;
+            if (s.serial == 1) {
+                check(cmd && cmd->Reset() && cmd->Begin() && cmd->Reset(), "cancel empty list");
+                check(!cmd->Submit(0) && !dev.Submit(submit), "canceled list must be rejected");
+            }
             check(cmd && cmd->Reset() && cmd->Begin(), "begin consumer");
             const u32 stamp = 0xc0000000u | (s.serial << 16);
             Payload scratch{};
@@ -270,13 +277,11 @@ TestResult runRecordingUpload() {
             cmd->CopyBuffer(s.host, s.readback, 0, 2 * bytes, bytes);
             check(cmd->End(), "end consumer");
             if (s.viaDevice) {
-                QueueSubmitInfo submit{};
-                submit.cmdBuffer = s.list;
-                submit.signalFence = s.fence;
                 check(dev.Submit(submit), "device submit");
             } else {
                 check(cmd->Submit(0), "direct submit");
             }
+            check(!cmd->Submit(0) && !dev.Submit(submit), "duplicate submit must be rejected");
             // First four rotations verify before even a second Begin. The last
             // two enqueue both lists without waiting, using distinct readbacks.
             if (frame < 4) verify(s);

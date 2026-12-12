@@ -16,6 +16,7 @@
 #include "ResourceLifetimeCapture.h"
 #if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
 #include "Engine/Graphics/RHI/Platforms/D3D12/D3D12Device.h"
+#include "Engine/Graphics/RHI/Platforms/D3D12/D3D12TwinAudit.h"
 #include <d3d12sdklayers.h>
 #endif
 #include "EnvironmentSAHInterleavedHistory.h"
@@ -7731,6 +7732,10 @@ void TestVulkanSponzaRenderGraph::Run() {
             cpuAudit.Finish();
             SponzaWatchdogStop();  // r7: 干净退出前停 watchdog（exit code 0 语义不变）
             primal::test::LifetimeCapture().Finish(*pipeline_);
+#if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
+            if (device_ && device_->GetPlatform() == RHIPlatform::D3D12)
+                primal::graphics::rhi::d3d12::twin_audit::Publish();
+#endif
             std::_Exit(0);
         }
     }

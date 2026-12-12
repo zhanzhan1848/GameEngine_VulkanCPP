@@ -15,6 +15,7 @@
 #include "D3D12Upload.h"
 
 #include "Engine/Common/CoreLogStream.h"
+#include "D3D12TwinAudit.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -160,6 +161,7 @@ void D3D12CommandBufferImpl::destroyImpl() {
 // 未来出现遗漏调用本函数的 list Reset 路径，幂等跳过也会因世代不匹配而
 // 退化为真实重下发（防御 Windows 二十测黑帧类的"镜像说已绑/实际已清"）。
 void D3D12CommandBufferImpl::ClearBindingMirrors() {
+    if (auto* trace = twin_audit::Active()) trace->Reset(commandList_.Get());
     ++listGeneration_;
     boundGraphicsPipeline_ = nullptr;
     boundGraphicsLayout_ = handles::INVALID_PIPELINE_LAYOUT;
@@ -839,6 +841,7 @@ void D3D12CommandBufferImpl::ApplyPipelineBind(D3D12Pipeline* pipe) {
         if (ID3D12RootSignature* rs = pipe->GetRootSignature()) {
             if (!computeRootSigSet_.Matches(rs, listGeneration_)) {
                 commandList_->SetComputeRootSignature(rs);
+                if (auto* trace = twin_audit::Active()) trace->Root(commandList_.Get(), true);
                 computeRootSigSet_.Set(rs, listGeneration_);
                 if (BindTraceEnabled()) {
                     PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
@@ -859,6 +862,7 @@ void D3D12CommandBufferImpl::ApplyPipelineBind(D3D12Pipeline* pipe) {
         if (ID3D12RootSignature* rs = pipe->GetRootSignature()) {
             if (!graphicsRootSigSet_.Matches(rs, listGeneration_)) {
                 commandList_->SetGraphicsRootSignature(rs);
+                if (auto* trace = twin_audit::Active()) trace->Root(commandList_.Get(), false);
                 graphicsRootSigSet_.Set(rs, listGeneration_);
                 if (BindTraceEnabled()) {
                     PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
@@ -913,6 +917,7 @@ bool D3D12CommandBufferImpl::EnsureComputeState() {
     if (ID3D12RootSignature* rs = boundComputePipeline_->GetRootSignature()) {
         if (!computeRootSigSet_.Matches(rs, listGeneration_)) {
             commandList_->SetComputeRootSignature(rs);
+            if (auto* trace = twin_audit::Active()) trace->Root(commandList_.Get(), true);
             computeRootSigSet_.Set(rs, listGeneration_);
             if (BindTraceEnabled()) {
                 PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
@@ -970,6 +975,7 @@ bool D3D12CommandBufferImpl::EnsureGraphicsState() {
     if (ID3D12RootSignature* rs = boundGraphicsPipeline_->GetRootSignature()) {
         if (!graphicsRootSigSet_.Matches(rs, listGeneration_)) {
             commandList_->SetGraphicsRootSignature(rs);
+            if (auto* trace = twin_audit::Active()) trace->Root(commandList_.Get(), false);
             graphicsRootSigSet_.Set(rs, listGeneration_);
             if (BindTraceEnabled()) {
                 PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
@@ -1140,17 +1146,26 @@ void D3D12CommandBufferImpl::BindDescriptorSets(PipelineBindPoint bindPoint,
             << ") with no pipeline bound on that bind point in this session "
             << "— sets ignored" << std::endl;
     }
-    if (!boundLayout || !(compute ? EnsureComputeState() : EnsureGraphicsState())) return;
+    if (!boundLayout || !(compute ? EnsureComputeState() : EnsureGraphicsState())) {
+        if (auto* trace = twin_audit::Active()) trace->Unknown();
+        return;
+    }
 
     for (u32 i = 0; i < setCount; ++i) {
         const u32 setIndex = firstSet + i;
         D3D12DescriptorSet* set = dev.GetDescriptorSet(descriptorSets[i]);
-        if (!set) continue;
+        if (!set) {
+            if (auto* trace = twin_audit::Active()) trace->Unknown();
+            continue;
+        }
         // 长寿命 set 跨帧护栏：区段属旧帧槽 → 迁移到当前槽（见设备声明）。
         dev.EnsureSetRegionCurrent(set);
         // root 参数索引由绑定管线布局的映射表提供（契约 §3）。
         const D3D12RootSignatureLayout* rootLayout = &boundLayout->GetRootLayout();
-        if (setIndex >= rootLayout->sets.size()) continue;
+        if (setIndex >= rootLayout->sets.size()) {
+            if (auto* trace = twin_audit::Active()) trace->Unknown();
+            continue;
+        }
         const D3D12SetRootParams& params = rootLayout->sets[setIndex];
         if (params.tableParam != D3D12SetRootParams::kInvalidRootParam
             && set->BaseSlot() != D3D12DescriptorHeapManager::kInvalidSlot) {
@@ -1167,6 +1182,14 @@ void D3D12CommandBufferImpl::BindDescriptorSets(PipelineBindPoint bindPoint,
                     commandList_->SetGraphicsRootDescriptorTable(
                         params.tableParam + p, gpu);
                 }
+            }
+            if (auto* trace = twin_audit::Active()) {
+                const auto& layouts = boundLayout->GetSetLayouts();
+                const bool compatible = params.tableParamCount && setIndex < layouts.size() && layouts[setIndex] == set->GetLayout()
+                    && set->OwnerSlot() == dev.GetCurrentFrameIndex()
+                    && set->OwnerEpoch() == dev.GetDescriptorHeaps().SlotEpoch(set->OwnerSlot());
+                trace->Bind(commandList_.Get(), compute, setIndex, descriptorSets[i],
+                            twin_audit::Location(*set), compatible);
             }
         }
         if (params.samplerTableParam != D3D12SetRootParams::kInvalidRootParam
@@ -1268,8 +1291,10 @@ void D3D12CommandBufferImpl::PushConstants(PipelineLayoutHandle layout,
             }
             if (compute) {
                 commandList_->SetComputeRootSignature(layoutRs);
+                if (auto* trace = twin_audit::Active()) trace->Root(commandList_.Get(), true);
             } else {
                 commandList_->SetGraphicsRootSignature(layoutRs);
+                if (auto* trace = twin_audit::Active()) trace->Root(commandList_.Get(), false);
             }
             slotSet.Set(layoutRs, listGeneration_);
         }
@@ -1321,6 +1346,7 @@ void D3D12CommandBufferImpl::WriteTimestamp(QueryPoolHandle queryPool, u32 query
 }
 
 void D3D12CommandBufferImpl::OnSubmitted(u64 frameId, u64 fenceTarget) {
+    if (auto* trace = twin_audit::Active()) trace->Submitted(commandList_.Get(), fenceTarget);
     uploadRecording_ = {};
     D3D12Device& dev = static_cast<D3D12Device&>(device_);
     for (u64 i = 0; i < touchedTimestampPools_.size(); ++i) {
@@ -1339,6 +1365,8 @@ void D3D12CommandBufferImpl::Draw(u32 vertexCount, u32 startVertex,
                                   u32 instanceCount, u32 startInstance) {
     if (!commandList_) return;
     if (!EnsureGraphicsState()) return;   // R20-A：签名/PSO 自愈 + 守卫
+    if (auto* trace = twin_audit::Active())
+        trace->Consume(commandList_.Get(), false, boundGraphicsPipeline_->GetPso());
     UpdateStats(CommandType::Draw);
     commandList_->DrawInstanced(vertexCount, instanceCount, startVertex, startInstance);
 }
@@ -1348,6 +1376,8 @@ void D3D12CommandBufferImpl::DrawIndexed(u32 indexCount, u32 startIndex,
                                          u32 startInstance) {
     if (!commandList_) return;
     if (!EnsureGraphicsState()) return;   // R20-A：签名/PSO 自愈 + 守卫
+    if (auto* trace = twin_audit::Active())
+        trace->Consume(commandList_.Get(), false, boundGraphicsPipeline_->GetPso());
     UpdateStats(CommandType::DrawIndexed);
     commandList_->DrawIndexedInstanced(indexCount, instanceCount, startIndex,
                                        baseVertex, startInstance);
@@ -1389,6 +1419,8 @@ void D3D12CommandBufferImpl::DrawIndirect(ResourceHandle buffer, u64 offset, u32
         key.isTexture = false;
         TransitionResource(key, ResourceState::IndirectArgument, buf->GetNativeResource());
     }
+    if (auto* trace = twin_audit::Active())
+        trace->Consume(commandList_.Get(), false, boundGraphicsPipeline_->GetPso());
     UpdateStats(CommandType::DrawIndirect);
     commandList_->ExecuteIndirect(sig, drawCount, buf->GetNativeResource(), offset,
                                   nullptr, 0);
@@ -1416,6 +1448,8 @@ void D3D12CommandBufferImpl::DrawIndexedIndirect(ResourceHandle buffer, u64 offs
         key.isTexture = false;
         TransitionResource(key, ResourceState::IndirectArgument, buf->GetNativeResource());
     }
+    if (auto* trace = twin_audit::Active())
+        trace->Consume(commandList_.Get(), false, boundGraphicsPipeline_->GetPso());
     UpdateStats(CommandType::DrawIndirect);
     commandList_->ExecuteIndirect(sig, drawCount, buf->GetNativeResource(), offset,
                                   nullptr, 0);
@@ -1427,6 +1461,8 @@ void D3D12CommandBufferImpl::Dispatch(u32 groupCountX, u32 groupCountY, u32 grou
     // 未绑定 compute 管线则跳过录制（原实现直通 = debug layer #952
     // COMMAND_LIST_DISPATCH_ROOT_SIGNATURE_NOT_SET 的必错形态）。
     if (!EnsureComputeState()) return;
+    if (auto* trace = twin_audit::Active())
+        trace->Consume(commandList_.Get(), true, boundComputePipeline_->GetPso());
     UpdateStats(CommandType::Dispatch);
     commandList_->Dispatch(groupCountX, groupCountY, groupCountZ);
 }
@@ -1452,6 +1488,8 @@ void D3D12CommandBufferImpl::DispatchIndirect(ResourceHandle buffer, u64 offset)
         key.isTexture = false;
         TransitionResource(key, ResourceState::IndirectArgument, buf->GetNativeResource());
     }
+    if (auto* trace = twin_audit::Active())
+        trace->Consume(commandList_.Get(), true, boundComputePipeline_->GetPso());
     UpdateStats(CommandType::DispatchIndirect);
     commandList_->ExecuteIndirect(sig, 1, buf->GetNativeResource(), offset, nullptr, 0);
 }
@@ -2042,6 +2080,7 @@ void D3D12CommandBufferImpl::GenerateMipmaps(ResourceHandle texture) {
     // 与 Vulkan 版 SHADER_READ_ONLY 收敛一致。
     EnsureDescriptorHeapsBound();
     commandList_->SetGraphicsRootSignature(dev.GetMipGenerator().GetRootSignature());
+    if (auto* trace = twin_audit::Active()) trace->Root(commandList_.Get(), false);
     commandList_->SetPipelineState(pso);
     commandList_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     // R20-A：此处直改命令列表 graphics 槽（RS/PSO/拓扑）——镜像必须同步

@@ -35,6 +35,7 @@
 
 #include "../../TestFramework.h"
 #include "Graphics/RHI/Core/FenceWait.h"
+#include "Graphics/RHI/Platforms/D3D12/D3D12TwinAudit.h"
 #include "Graphics/RHI/Platforms/D3D12/D3D12BufferUploadOrder.h"
 #include "Graphics/RHI/Platforms/D3D12/D3D12DescriptorSlotPolicy.h"
 
@@ -667,8 +668,80 @@ TestResult TestConstantBufferViewRange() {
     return TestResult::Passed;
 }
 
+namespace {
+std::string TwinReport(twin_audit::Audit& trace) {
+    std::string report;
+    trace.Report([&](const std::string& s) { report += s + "\n"; });
+    return report;
+}
+
+void TwinPair(twin_audit::Audit& trace, twin_audit::Region region, bool sameRequest = true) {
+    const auto request = trace.Request();
+    trace.Write(11, region, {request, 7, 1, 2, 1, false, true, false, true});
+    trace.Write(11, region, {sameRequest ? request : trace.Request(), 7, 1, 2, 3, true, false, false, false});
+}
+} // namespace
+
+TestResult TestTwinAudit() {
+    twin_audit::Audit trace;
+    constexpr twin_audit::Region region{100, 4, 1, 3};
+    const int list{}, pso{};
+    trace.ProgramCreated(&pso, {{"CS", 64, 401}});
+    trace.Create(11, region);
+    TwinPair(trace, region);
+    trace.Bind(&list, true, 2, 11, region, true);
+    trace.Consume(&list, false, &pso); // compute arguments do not apply to graphics
+    trace.Consume(&list, true, &pso);
+    trace.Consume(&list, true, &pso);
+    trace.Root(&list, true);
+    trace.Consume(&list, true, &pso);
+    trace.Submitted(&list, 5);
+    trace.Reset(&list);
+    // Shadow migration retains request identity across a real table rebind.
+    trace.Bind(&list, true, 2, 11, {200, 4, 0, 4}, true);
+    trace.Consume(&list, true, &pso);
+    trace.Submitted(&list, 6);
+    const auto report = TwinReport(trace);
+    TEST_ASSERT(report.find("space=2 binding=7 element=1 count=2 offset=3 peer=1") != std::string::npos, "array mapping");
+    TEST_ASSERT(report.find("uav=1 twin=0 image=0 paired=1 stale=0 layout=1 uses=3 first=1") != std::string::npos,
+                "natural UAV skipped, twin SRV written once");
+    TEST_ASSERT(report.find("rows=1 missing=1 observed=1 accesses=3 submitted=2 invalid=0") != std::string::npos,
+                "aggregate reads only on actual submissions");
+    return TestResult::Passed;
+}
+
+TestResult TestTwinAuditConflicts() {
+    constexpr twin_audit::Region region{100, 4, 1, 3};
+    const int list{}, pso{};
+    twin_audit::Audit trace;
+    trace.ProgramCreated(&pso, {{"CS", 64, 401}});
+    trace.Create(11, region);
+    trace.Write(11, region, {trace.Request(), 7, 1, 2, 3, true, false, false, true});
+    trace.Free(11);
+    trace.Create(11, region); // handle and physical slot reused
+    TwinPair(trace, region, false);
+    trace.Bind(&list, true, 2, 11, region, false);
+    trace.Consume(&list, true, &pso);
+    TwinPair(trace, region); // rewrite after encoding
+    trace.Submitted(&list, 5);
+    trace.Consume(&list, true, &pso);
+    trace.Reset(&list); // discarded, never submitted
+    trace.Bind(&list, true, 2, 11, region, true);
+    trace.Free(11);
+    trace.Create(11, region);
+    trace.Consume(&list, true, &pso); // prior generation's table must not bind the replacement
+    const auto report = TwinReport(trace);
+    TEST_ASSERT(report.find("paired=0 stale=1 layout=0") != std::string::npos, "old slot and unrelated request");
+    TEST_ASSERT(report.find("paired=1 stale=1 layout=0") != std::string::npos, "rewrite preserves stale slot");
+    TEST_ASSERT(report.find("rows=2 missing=2 observed=2 accesses=2 submitted=1 invalid=3") != std::string::npos,
+                "detect rewrite, missing submission and stale lease");
+    return TestResult::Passed;
+}
+
 void RegisterD3D12DescriptorSlotPolicyTests() {
     auto suite = std::make_shared<TestSuite>("D3D12DescriptorSlotPolicyTests");
+    suite->AddTestCase(TestCase("TwinAudit", TestTwinAudit));
+    suite->AddTestCase(TestCase("TwinAuditConflicts", TestTwinAuditConflicts));
     suite->AddTestCase(TestCase("ConstantBufferViewRange", TestConstantBufferViewRange));
     suite->AddTestCase(TestCase("RecordedBufferOrder", TestRecordedBufferOrder));
     suite->AddTestCase(TestCase("GuardedFrameCommit", TestGuardedFrameCommit));

@@ -261,7 +261,7 @@ def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dic
     settings = dict(PRIMAL_P1_PLAYER="1", PRIMAL_P1_SC=str(int(sc)), PRIMAL_P1_NANITE=str(int(nanite)),
                     PRIMAL_SHADER_ROOT=str(args.shader_root), PYTHONUTF8="1")
     if args.backend == "d3d12":
-        settings.update(PRIMAL_D3D12_VALIDATION="1", PRIMAL_D3D12_ERROR_LOG="1")
+        settings.update(PRIMAL_D3D12_VALIDATION="1", PRIMAL_D3D12_ERROR_LOG="1", PRIMAL_P1_D3D12_TWIN_AUDIT="1")
         if name == "A" and suite == "room":
             settings.update(PRIMAL_D3D12_UPLOAD_TRACE="1", PRIMAL_D3D12_FRAME_TRACE="1")
     if suite == "lights":
