@@ -334,6 +334,7 @@ foreach(_p0_test_spec
         "UnitRHIResourceLedger;RHI/Core/TestRHIResourceLedger.cpp"
         "UnitP1OnDemandLifecycle;RHI/Core/TestP1OnDemandLifecycle.cpp"
         "UnitSurfaceCacheOptionalAtlases;Graphics/TestSurfaceCacheOptionalAtlases.cpp"
+        "UnitHZBMipViews;Graphics/TestHZBMipViews.cpp"
         "UnitD3D12TimestampTracker;RHI/D3D12/TestD3D12TimestampTracker.cpp"
         "UnitMetalEncoderTiming;RHI/Metal/TestMetalEncoderTiming.cpp")
     list(GET _p0_test_spec 0 _p0_name)

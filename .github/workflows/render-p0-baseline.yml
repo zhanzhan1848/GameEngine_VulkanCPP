@@ -34,6 +34,7 @@ on:
       - "EngineTest/UnitTests/RHI/**"
       - "EngineTest/UnitTests/CMakeLists.txt"
       - "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp"
+      - "EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp"
       - "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp"
       - "EngineTest/UnitTests/Graphics/TestGIAdaptiveGovernor.cpp"
       - "EngineTest/UnitTests/Graphics/TestWorldLightGrid.cpp"
@@ -70,6 +71,7 @@ on:
       - "EngineTest/UnitTests/RHI/**"
       - "EngineTest/UnitTests/CMakeLists.txt"
       - "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp"
+      - "EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp"
       - "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp"
       - "EngineTest/UnitTests/Graphics/TestGIAdaptiveGovernor.cpp"
       - "EngineTest/UnitTests/Graphics/TestWorldLightGrid.cpp"
@@ -1131,12 +1133,16 @@ jobs:
           g++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common \
             EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp \
             -o out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases
+          g++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common \
+            EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp \
+            -o out/p1-linux-vulkan/UnitHZBMipViews
           g++ -std=c++20 -O2 -DNDEBUG -pthread -I. -IEngine -IEngine/Common \
             EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp \
             Engine/Graphics/Nanite/NaniteStreamingManager.cpp \
             Engine/Graphics/RHI/Core/RHIGarbageCollector.cpp \
             -o out/p1-linux-vulkan/TestNaniteStreamingManager
           set -o pipefail
+          ./out/p1-linux-vulkan/UnitHZBMipViews | tee out/p1-linux-vulkan/hzb.log
           ./out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases | tee out/p1-linux-vulkan/atlases.log
           ./out/p1-linux-vulkan/TestNaniteStreamingManager | tee out/p1-linux-vulkan/streaming.log
           ./out/p1-linux-vulkan/UnitP1OnDemandLifecycle | tee out/p1-linux-vulkan/lifecycle.log
@@ -1182,12 +1188,14 @@ jobs:
                       "EngineTest/UnitTests/RHI/Core/TestP1OnDemandLifecycle.cpp",
                       "EngineTest/UnitTests/RHI/Core/TestRHIResourceLedger.cpp",
                       "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp",
+                      "EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp",
                       "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp",
                       "Tools/RenderBaseline/vulkan_lavapipe_offscreen_smoke.cpp"),
                   "artifact_fingerprint": fingerprint(
                       "out/p1-linux-vulkan/UnitP1OnDemandLifecycle",
                       "out/p1-linux-vulkan/UnitRHIResourceLedger",
                       "out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases",
+                      "out/p1-linux-vulkan/UnitHZBMipViews",
                       "out/p1-linux-vulkan/TestNaniteStreamingManager",
                       "out/p1-linux-vulkan/LavapipeOffscreenSmoke"),
                   "features": ["p1_lifecycle", "ledger", "lavapipe_offscreen_readback"],
@@ -1533,6 +1541,7 @@ jobs:
             UnitD3D12DescriptorSlotPolicy `
             UnitLumenPassLifetime `
             UnitSurfaceCacheOptionalAtlases `
+            UnitHZBMipViews `
             TestNaniteStreamingManager `
             TestVulkanNaniteSmoke `
             TestVulkanSurfaceCacheOptionalAtlases `
@@ -1553,6 +1562,8 @@ jobs:
           $python = Get-Command python -ErrorAction SilentlyContinue
           if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
 
+          & ctest --test-dir $build -C Release -R "^UnitHZBMipViews$" --no-tests=error --output-on-failure --timeout 60
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $junit = Join-Path (Get-Location).Path "$env:P1_RESULTS/lifecycle.xml"
           & ctest --output-junit $junit --test-dir $build -C Release `
             -R "^(UnitP1OnDemandLifecycle|UnitRHIResourceLedger|UnitD3D12DescriptorSlotPolicy|UnitLumenPassLifetime|UnitSurfaceCacheOptionalAtlases|TestNaniteStreamingManager)$" `
@@ -1802,6 +1813,8 @@ jobs:
             EngineTest/UnitTests/RHI/Core/TestP1OnDemandLifecycle.cpp \
             -o out/p1-macos-gpu/UnitP1OnDemandLifecycle
           ./out/p1-macos-gpu/UnitP1OnDemandLifecycle
+          clang++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp -o out/p1-macos-gpu/UnitHZBMipViews
+          ./out/p1-macos-gpu/UnitHZBMipViews
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path
