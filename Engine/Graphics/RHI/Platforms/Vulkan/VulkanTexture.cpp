@@ -16,6 +16,7 @@
 
 #if defined(ENABLE_VULKAN) && ENABLE_VULKAN
 #include <vk_mem_alloc.h>
+#include "VulkanAllocationTrace.h"
 #include "VulkanHangDiag.h"
 #endif
 
@@ -403,6 +404,7 @@ bool VulkanTexture::Initialize() {
                   << " fmt=" << static_cast<int>(vkFormat_) << std::endl;
         return false;
     }
+    TraceAllocation(allocator, allocation_, texDesc_.name.c_str(), true);
     mappedPtr_ = info.pMappedData;
 
     // === Default VkImageView ===
@@ -1055,6 +1057,7 @@ void VulkanTexture::destroyImpl() {
         }
         // wrap 模式不释放 VkImage(swapchain 拥有)
         if (owned && allocator && image != VK_NULL_HANDLE && alloc) {
+            TraceAllocation(allocator, alloc, nullptr, false);
             vmaDestroyImage(allocator, image, alloc);
             // R12-3.4 诊断（默认关）：确认原生 image 释放真实执行。
             static std::atomic<u64> s_destroyedImageCount{0};

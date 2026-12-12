@@ -17,6 +17,7 @@
 #if defined(ENABLE_VULKAN) && ENABLE_VULKAN
 // VMA_IMPLEMENTATION 定义在 VulkanDevice.cpp 单 TU 内,这里仅引用声明
 #include <vk_mem_alloc.h>
+#include "VulkanAllocationTrace.h"
 #endif
 
 namespace primal::graphics::rhi {
@@ -198,6 +199,7 @@ bool VulkanBuffer::Initialize() {
         return false;
     }
 
+    TraceAllocation(allocator, allocation_, desc_.name, true);
     // Persistent-mapped buffers:VMA 已经映射好了,缓存指针
     if (allocFlags & VMA_ALLOCATION_CREATE_MAPPED_BIT) {
         persistentMappedPtr_ = allocInfo.pMappedData;
@@ -232,6 +234,7 @@ void VulkanBuffer::destroyImpl() {
 
         device_.GetGarbageCollector().DeferredDestroy([allocator, buffer, alloc]() {
             if (allocator && buffer != VK_NULL_HANDLE && alloc) {
+                TraceAllocation(allocator, alloc, nullptr, false);
                 vmaDestroyBuffer(allocator, buffer, alloc);
             }
         });

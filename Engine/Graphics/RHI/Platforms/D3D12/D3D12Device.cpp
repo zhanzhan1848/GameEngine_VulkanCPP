@@ -754,14 +754,16 @@ void D3D12Device::shutdownImpl() {
     warp_ = false;
 }
 
-void D3D12Device::waitIdleImpl() const {
+void D3D12Device::waitIdleImpl() const { (void)WaitIdleConfirmed(); }
+
+bool D3D12Device::WaitIdleConfirmed() const {
     // const 语义下的等待：fence 目标值递增 + CPU 事件等待。
     auto* self = const_cast<D3D12Device*>(this);
-    if (!device_ || !graphicsQueue_) return;
+    if (!device_ || !graphicsQueue_) return false;
     const HRESULT reason = device_->GetDeviceRemovedReason();
     if (reason != S_OK) {
         self->reportDeviceRemoval(reason);
-        return;
+        return false;
     }
     const u64 target = self->fencePool_.NextTarget();
     if (self->fencePool_.Signal(graphicsQueue_.Get(), target)) {
@@ -771,8 +773,11 @@ void D3D12Device::waitIdleImpl() const {
             PRIMAL_LOG_STREAM(Warn, "RHI.D3D12")
                 << "[D3D12:init/wait] waitIdle fence wait TIMEOUT (10000ms, target="
                 << target << ")" << std::endl;
+            return false;
         }
+        return device_->GetDeviceRemovedReason() == S_OK;
     }
+    return false;
 }
 
 void D3D12Device::beginFrameImpl() {

@@ -1,3 +1,8 @@
+// Keep ledger operations and checks active in the Release CI executable.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "Engine/Graphics/RHI/Core/RHIResourceLedger.h"
 
 #include <cassert>
@@ -103,7 +108,60 @@ static void TestLogicalKeyGenerationBump() {
     assert(ledger.GetHandleLogicalKey(h2) == kKey);
 }
 
+static void TestIndependentTimelinesAndReuse() {
+    for (bool capture : {false, true}) {
+        RHIResourceLedger ledger(capture);
+        for (u32 generation = 1; generation <= 20; ++generation) {
+            const auto sc = ledger.OnCreateSucceeded(ResourceOwner::SurfaceCache, 9, 128, 128,
+                ResourceBindingKind::Primary, 1, 0, 1234);
+            const auto pool = ledger.OnCreateSucceeded(ResourceOwner::Nanite, 10, 256, 0,
+                ResourceBindingKind::Primary, 1, 0, 5678);
+            assert(ledger.GetHandleGeneration(sc) == generation);
+            assert(ledger.GetGlobalStats().physicalCommittedBytes == 128);
+            ledger.OnLastUseSubmit(sc, 2, 0, 9);
+            ledger.OnLastUseSubmit(sc, 2, 1, 3);
+            assert(ledger.OnLogicalRelease(sc, 3, 0, 2));
+            assert(ledger.OnLogicalRelease(pool, 3, 1, 1));
+            assert(!ledger.OnHandleRetireCompleted(sc, 8, 4));
+            assert(ledger.OnHandleRetireCompleted(sc, 9, 4));
+            assert(!ledger.OnHandleRetireCompleted(sc, 10, 4));
+            assert(ledger.GetOwnerStats(ResourceOwner::Nanite).retiringBytes == 256);
+            ledger.OnPhysicalBlockReturned(9, 256, 4);
+            assert(ledger.GetGlobalStats().physicalCommittedBytes == 128);
+            ledger.OnPhysicalBlockReturned(9, 128, 4);
+            assert(ledger.GetGlobalStats().physicalCommittedBytes == 0);
+            assert(ledger.OnHandleRetireCompleted(pool, 1, 4));
+            assert(ledger.GetGlobalStats().retiringHandles == 0);
+            if (!capture) assert(ledger.GetEvents().size() == 0);
+        }
+    }
+}
+
+static void TestSubmissionTimeline() {
+    FrameSlotCompletion fences;
+    GraphicsSubmissionTimeline queue;
+    assert(fences.Publish(0));
+    assert(queue.Commit(fences, 0) == 1);
+    assert(!queue.Poll(fences, 0));
+    assert(queue.Commit(fences, 2) == 2);
+    assert(queue.Commit(fences, 3) == 0);
+    fences.Invalidate(); // timeout or skipped frame
+    assert(!queue.Poll(fences, 2));
+    assert(!queue.CompleteLatest(2, false));
+    assert(!queue.CompleteLatest(1, true));
+    assert(queue.Completed() == 0);
+    assert(fences.Publish(2) && queue.Poll(fences, 2));
+    assert(queue.Completed() == 2 && !queue.Pending());
+    assert(fences.Publish(0) && !queue.Poll(fences, 0));
+    assert(queue.Commit(fences, 0) == 3);
+    assert(!queue.Poll(fences, 0));
+    assert(queue.CompleteLatest(3, true));
+    assert(!queue.CompleteLatest(3, true));
+}
+
 int main() {
+    TestSubmissionTimeline();
+    TestIndependentTimelinesAndReuse();
     TestBackingDedupAndOwnerAccounting();
     TestCreateFailureBudgetAndHeapPolling();
     TestLogicalKeyGenerationBump();

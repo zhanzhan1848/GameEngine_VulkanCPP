@@ -24,6 +24,7 @@ namespace primal::graphics {
 namespace primal::graphics::nanite {
 
 class HZBSystem;
+class NaniteStreamingManager;
 class VisibilityBufferSystem;
 
 struct BinningConfig {
@@ -98,7 +99,8 @@ public:
                  const math::m4x4& projection_matrix,
                  const CullingResults& culling_results,
                  u32 frame_index = 0,
-                 u32 buffer_index = 0);
+                 u32 buffer_index = 0,
+                 NaniteStreamingManager* streaming = nullptr);
 
     // Phase 9.3b: Issue one DrawIndirect per visible, non-tombstoned streaming
     // mesh. Must be called inside a render pass with a graphics pipeline bound.
@@ -470,14 +472,18 @@ private:
                                   const math::m4x4& projection_matrix,
                                   const CullingResults& culling_results,
                                   u32 frame_index,
-                                  u32 buffer_index);
+                                  u32 buffer_index,
+                                  const rhi::DescriptorBufferInfo& meshletInfo,
+                                  NaniteStreamingManager* pageOwner);
 
     bool Stage3_GPUDrawCalls(rhi::RHICommandBuffer* cmd_buffer,
                              const RenderSceneSnapshot& scene_snapshot,
                              const CullingResults& culling_results,
                              const GPUDrawResults& intermediate_results,
                              u32 frame_index,
-                             u32 buffer_index);
+                             u32 buffer_index,
+                             const rhi::DescriptorBufferInfo& meshletInfo,
+                             NaniteStreamingManager* pageOwner);
 
     void SetupVisibilityBufferPipeline(rhi::RHICommandBuffer* cmd_buffer);
     rhi::ResourceHandle GetPreviousFrameDepth();
@@ -561,6 +567,7 @@ private:
     // [PassDebugView 排查] 几何集签名：实例集（geometry_id+cluster_count 序列）
     // 变化时触发全局几何缓冲重建，晚注册实体不再缺 mesh
     u64 geometry_signature_{ 0 };
+    u64 meshlet_revision_{ 0 };
     bool ReplaceMergedInstances(const RenderSceneSnapshot& scene_snapshot);
     // 编辑器材质数组（GPUMaterialRegistry 未接入前的轻量路径）
     rhi::ResourceHandle editor_albedo_array_{ rhi::handles::INVALID_RESOURCE };

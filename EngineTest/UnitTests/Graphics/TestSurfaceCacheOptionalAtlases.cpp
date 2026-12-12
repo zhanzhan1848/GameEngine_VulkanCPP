@@ -1,0 +1,220 @@
+#include "Graphics/Lumen/SurfaceCache/SurfaceCacheOptionalAtlases.h"
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+
+using primal::graphics::lumen::SurfaceCacheOptionalAtlases;
+using namespace primal::graphics::rhi;
+
+namespace {
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "SC check failed at %d: %s\n", __LINE__, #expr); \
+    std::abort(); } } while (false)
+
+// The production owner calls this narrow allocator in place of the driver.
+// Distinct handles, including zero, catch stale references and double frees.
+struct Textures {
+    u32 size = 512;
+    u32 attempts = 0, created = 0, destroyed = 0, failAt = 0;
+    std::array<bool, 256> alive{};
+    u32 clearFail{}, buffers{}, sets{};
+    std::array<u32, 9> words{};
+
+    ResourceHandle CreateBuffer(const BufferDesc& desc) {
+        CHECK(desc.size == sizeof(words) && desc.structured.elementCount == words.size());
+        if (clearFail == 1) return handles::INVALID_RESOURCE;
+        return buffers++;
+    }
+    void* MapBuffer(ResourceHandle) { return clearFail == 2 ? nullptr : words.data(); }
+    void UnmapBuffer(ResourceHandle) {}
+    DescriptorSetHandle CreateDescriptorSet(const DescriptorSetDesc& desc) {
+        CHECK(desc.layout == 5);
+        if (clearFail == 3) return handles::INVALID_DESCRIPTOR_SET;
+        return sets++;
+    }
+    void DestroyDescriptorSet(DescriptorSetHandle) { CHECK(sets); --sets; }
+    void DestroyBuffer(ResourceHandle) { CHECK(buffers); --buffers; }
+
+    ResourceHandle CreateTexture(const TextureDesc& desc) {
+        CHECK(desc.format == DataFormat::RGBA16_Float && desc.type == TextureType::Texture2D);
+        CHECK(desc.size.x == size && desc.size.y == size && desc.size.z == 1);
+        CHECK(desc.mipLevels == 1 && desc.arraySize == 1 && !desc.name.empty());
+        CHECK((desc.usage & TextureUsage::UnorderedAccess) != TextureUsage::Unknown);
+        CHECK((desc.usage & TextureUsage::ShaderResource) != TextureUsage::Unknown);
+        CHECK(((desc.usage & TextureUsage::CopySource) != TextureUsage::Unknown) ==
+              (desc.name.find("NoDirect") != desc.name.npos));
+        if (++attempts == failAt) return handles::INVALID_RESOURCE;
+        CHECK(created < alive.size());
+        alive[created] = true;
+        return created++;
+    }
+
+    void DestroyTexture(ResourceHandle texture) {
+        CHECK(texture < created && alive[texture]);
+        alive[texture] = false;
+        ++destroyed;
+    }
+};
+
+void CheckFailures() {
+    for (u32 ordinal = 1; ordinal <= 6; ++ordinal) {
+        RHIResourceLedger ledger;
+        SurfaceCacheOptionalAtlases owner;
+        owner.SetLedger(&ledger);
+        Textures device;
+        device.failAt = ordinal;
+        CHECK(owner.Sync(device, device.size, false, 1));
+        CHECK(device.attempts == 0 && owner.Drained());
+        CHECK(!owner.Sync(device, device.size, true, 2));
+        CHECK(owner.Drained() && owner.LiveCount() == 0);
+        CHECK(owner.NoDirect(0) == handles::INVALID_RESOURCE && owner.Indirect(2) == handles::INVALID_RESOURCE);
+        CHECK(device.created == ordinal - 1 && device.created == device.destroyed);
+        const auto& stats = ledger.GetOwnerStats(ResourceOwner::SurfaceCache);
+        CHECK(stats.createFailureCount == 1 && stats.liveHandles == 0 && stats.retiringHandles == 0);
+        CHECK(owner.Sync(device, device.size, true, 3));
+        CHECK(owner.Present() && owner.LiveCount() == 6);
+        CHECK(stats.liveBytes == 6ull * 512 * 512 * 8);
+        CHECK(ledger.GetGlobalStats().physicalCommittedBytes == 0);
+        CHECK(owner.Sync(device, device.size, true, 4));
+        CHECK(device.created == ordinal - 1 + 6);
+        owner.Submitted(3, 1, 21);
+        owner.Collect(device, 20, 4);
+        CHECK(!owner.Shutdown(device, 4) && owner.Present() && stats.liveHandles == 6);
+        owner.Collect(device, 21, 5);
+        CHECK(owner.Shutdown(device, 5) && owner.Shutdown(device, 5));
+        CHECK(owner.Drained() && device.destroyed == device.created);
+    }
+}
+
+void CheckRecovery() {
+    const auto main = SurfaceCacheOptionalAtlases::FullClearRects(2048, true);
+    CHECK(main[0] == 2 && main[3] == 0 && main[4] == 0 && main[7] == 2048 && main[8] == 2048);
+    for (u32 reason = 1; reason <= 3; ++reason) {
+        RHIResourceLedger ledger;
+        SurfaceCacheOptionalAtlases owner;
+        owner.SetLedger(&ledger);
+        Textures device;
+        device.clearFail = reason;
+        CHECK(!owner.Sync(device, device.size, true, 4, 5));
+        CHECK(owner.Drained() && device.created == device.destroyed && !device.sets && !device.buffers);
+        CHECK(ledger.GetOwnerStats(ResourceOwner::SurfaceCache).createFailureCount == 1);
+        device.clearFail = 0;
+        CHECK(owner.Sync(device, device.size, true, 5, 5));
+        CHECK(owner.NeedsClear() && device.words[0] == 1 && device.words[3] == device.size);
+        owner.ClearRecorded(); // the host drops this command without submitting it
+        CHECK(owner.Sync(device, device.size, true, 6, 5));
+        owner.Submitted(6, 0, 40); // RG culled the pass
+        CHECK(owner.NeedsClear());
+        owner.ClearRecorded();
+        owner.Submitted(7, 1, 43);
+        CHECK(!owner.NeedsClear());
+        ResourceHandle validity = device.buffers++;
+        CHECK(owner.Sync(device, device.size, false, 8, 5, &validity));
+        CHECK(validity == handles::INVALID_RESOURCE);
+        owner.Collect(device, 42, 8);
+        CHECK(device.sets == 1 && device.buffers == 2);
+        owner.Collect(device, 43, 8);
+        CHECK(owner.Drained() && device.created == device.destroyed && !device.sets && !device.buffers);
+    }
+}
+
+void CheckRetryWhilePending() {
+    Textures device;
+    RHIResourceLedger ledger;
+    SurfaceCacheOptionalAtlases owner;
+    owner.SetLedger(&ledger);
+    CHECK(!owner.Sync(device, 0, true, 0) && !owner.Sync(device, UINT32_MAX, true, 0));
+    CHECK(!device.attempts);
+    CHECK(owner.Sync(device, device.size, true, 0));
+    const auto previous = owner.Indirect(1);
+    owner.Submitted(0, 0, 91);
+    CHECK(owner.Sync(device, device.size, false, 1));
+    device.failAt = device.attempts + 3;
+    CHECK(!owner.Sync(device, device.size, true, 2, 5));
+    const auto& stats = ledger.GetOwnerStats(ResourceOwner::SurfaceCache);
+    CHECK(device.alive[previous] && !owner.Present() && device.destroyed == 2);
+    CHECK(stats.liveHandles == 0 && stats.retiringHandles == 6);
+    CHECK(owner.Sync(device, device.size, true, 3, 5));
+    CHECK(owner.Indirect(1) != previous && owner.NeedsClear());
+    owner.ClearRecorded();
+    owner.Submitted(3, 1, 99);
+    owner.Collect(device, 90, 4);
+    CHECK(device.alive[previous] && !owner.Shutdown(device, 4));
+    owner.Collect(device, 91, 5);
+    CHECK(!device.alive[previous] && stats.liveHandles == 6 && stats.retiringHandles == 0);
+    owner.Collect(device, 99, 6);
+    CHECK(owner.Shutdown(device, 6) && device.created == device.destroyed);
+
+    // Hosts without a telemetry ledger use the same ownership and waits.
+    owner.SetLedger(nullptr);
+    CHECK(owner.Sync(device, device.size, true, 7) && owner.Present() && !owner.LiveCount());
+    owner.Submitted(7, 1, 1);
+    CHECK(!owner.Shutdown(device, 7));
+    owner.Collect(device, 1, 8);
+    CHECK(owner.Shutdown(device, 8) && device.created == device.destroyed);
+}
+
+void CheckRetirement(bool trace) {
+    RHIResourceLedger ledger(trace);
+    SurfaceCacheOptionalAtlases owner;
+    owner.SetLedger(&ledger);
+    Textures device;
+    const u64 other = ledger.OnCreateSucceeded(ResourceOwner::Nanite, 1, 1000, 0,
+        ResourceBindingKind::Primary, 0, 0);
+    ledger.OnLogicalRelease(other, 0, 0, 1);
+    const auto& stats = ledger.GetOwnerStats(ResourceOwner::SurfaceCache);
+    for (u64 cycle = 0; cycle < 20; ++cycle) {
+        const u64 frame = cycle * 6, first = cycle * 100 + 42;
+        device.size = cycle % 2 ? 2048 : 1024;
+        const u64 bytes = 6ull * device.size * device.size * 8u;
+        CHECK(owner.Sync(device, device.size, true, frame));
+        const auto prior = owner.NoDirect(2);
+        owner.BindNoDirect(2, frame);
+        owner.BindIndirect(0, frame);
+        owner.Submitted(frame, 0, first - 3);
+        owner.Submitted(frame + 1, 1, first);  // history read extends lifetime
+        owner.Submitted(frame + 1, 1, first - 1); // stale notification
+        CHECK(owner.Sync(device, device.size, false, frame + 2));
+        CHECK(!owner.Present() && stats.retiringBytes == bytes);
+        owner.Collect(device, first - 1, frame + 2);
+        CHECK(device.alive[prior] && !owner.Drained());
+
+        CHECK(owner.Sync(device, device.size, true, frame + 3));
+        const auto next = owner.Indirect(0);
+        CHECK(owner.NoDirect(2) != prior);
+        CHECK(stats.liveBytes == bytes && stats.retiringBytes == bytes);
+        owner.Submitted(frame + 3, 2, first + 7);
+        owner.Retire(frame + 4);
+        owner.Retire(frame + 4);
+        CHECK(stats.liveHandles == 0 && stats.retiringHandles == 12);
+        owner.Collect(device, first, frame + 5);
+        CHECK(!device.alive[prior] && device.alive[next] && stats.retiringHandles == 6);
+        owner.Collect(device, first + 7, frame + 5);
+        CHECK(owner.Drained() && stats.retiringHandles == 0 && !device.alive[next]);
+    }
+    CHECK(ledger.GetGlobalStats().duplicateReleaseCount == 0);
+    CHECK(ledger.GetOwnerStats(ResourceOwner::Nanite).retiringHandles == 1);
+    CHECK(ledger.OnHandleRetireCompleted(other, 1, 120));
+    CHECK(device.created == 240 && device.destroyed == device.created);
+    CHECK(stats.peakInFlightBytes == 2ull * 6 * 2048 * 2048 * 8);
+    u32 bindings = 0, generations = 0;
+    for (const auto& event : ledger.GetEvents()) {
+        CHECK(event.kind != ResourceLedgerEventKind::PhysicalBlockReturned);
+        if (event.kind == ResourceLedgerEventKind::Bind) ++bindings;
+        if (event.kind == ResourceLedgerEventKind::CreateSucceeded &&
+            ledger.GetHandleLogicalKey(event.handleId) == kP1LogicalKeySCNoDirect0) {
+            CHECK(event.generation == ++generations);
+        }
+    }
+    CHECK(bindings == (trace ? 40u : 0u) && generations == (trace ? 40u : 0u));
+}
+} // namespace
+
+int main() {
+    CheckFailures();
+    CheckRecovery();
+    CheckRetryWhilePending();
+    CheckRetirement(true);
+    CheckRetirement(false);
+    std::puts("Surface Cache optional atlas allocation and retirement passed");
+}

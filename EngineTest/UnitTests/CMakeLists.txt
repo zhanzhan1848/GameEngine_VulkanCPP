@@ -333,6 +333,7 @@ set_target_properties(UnitD3D12BindSlotMirror PROPERTIES
 foreach(_p0_test_spec
         "UnitRHIResourceLedger;RHI/Core/TestRHIResourceLedger.cpp"
         "UnitP1OnDemandLifecycle;RHI/Core/TestP1OnDemandLifecycle.cpp"
+        "UnitSurfaceCacheOptionalAtlases;Graphics/TestSurfaceCacheOptionalAtlases.cpp"
         "UnitD3D12TimestampTracker;RHI/D3D12/TestD3D12TimestampTracker.cpp"
         "UnitMetalEncoderTiming;RHI/Metal/TestMetalEncoderTiming.cpp")
     list(GET _p0_test_spec 0 _p0_name)
@@ -348,6 +349,18 @@ foreach(_p0_test_spec
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
 endforeach()
+
+# Use the production page manager with a CPU-allocated mock RHI on every platform.
+add_executable(TestNaniteStreamingManager
+    Graphics/TestNaniteStreamingManager.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/Graphics/Nanite/NaniteStreamingManager.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/Graphics/RHI/Core/RHIGarbageCollector.cpp)
+target_include_directories(TestNaniteStreamingManager PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+if(APPLE)
+    target_include_directories(TestNaniteStreamingManager PRIVATE ${CMAKE_SOURCE_DIR}/OSAPI/MAC)
+endif()
+add_test(NAME TestNaniteStreamingManager COMMAND TestNaniteStreamingManager)
 
 # R21-C：描述符帧槽线性分配 + 槽纪元策略（header-only 平台中立模型，
 # Windows 生产侧 D3D12DescriptorHeapManager 同源引用）——所有平台编译运行。
@@ -2118,33 +2131,6 @@ if(APPLE)
     )
     add_test(NAME TestNaniteResourceManager COMMAND TestNaniteResourceManager)
     set_target_properties(TestNaniteResourceManager PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
-    )
-
-    # 创建 Nanite Streaming Manager 测试
-    add_executable(TestNaniteStreamingManager Graphics/TestNaniteStreamingManager.cpp
-        ${CMAKE_SOURCE_DIR}/Engine/Graphics/Nanite/NaniteStreamingManager.cpp
-    )
-    target_include_directories(TestNaniteStreamingManager PRIVATE 
-        ${CMAKE_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/Engine
-        ${CMAKE_SOURCE_DIR}/Engine/Common
-        ${CMAKE_SOURCE_DIR}/OSAPI/MAC
-    )
-    target_link_libraries(TestNaniteStreamingManager PRIVATE 
-        Engine
-        "-framework Foundation"
-        "-framework Metal"
-        "-framework MetalKit"
-        "-framework QuartzCore"
-    )
-    target_compile_definitions(TestNaniteStreamingManager PRIVATE 
-        $<$<CONFIG:Debug>:DEBUG> 
-        $<$<CONFIG:Debug>:_DEBUG> 
-        PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
-    )
-    add_test(NAME TestNaniteStreamingManager COMMAND TestNaniteStreamingManager)
-    set_target_properties(TestNaniteStreamingManager PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
 

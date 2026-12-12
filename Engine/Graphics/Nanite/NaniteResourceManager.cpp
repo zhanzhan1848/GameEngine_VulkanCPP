@@ -1,4 +1,5 @@
 #include "NaniteResourceManager.h"
+#include "NaniteStreamingManager.h"
 #include "MeshletSynthesis.h"
 #include "../RHI/Core/RHIDevice.h"
 #include "../RHI/Core/RHIGpuMesh.h"
@@ -8,6 +9,25 @@
 #include "Engine/Common/CoreLogStream.h"
 
 namespace primal::graphics::nanite {
+
+void NaniteStreamingManager::SetNaniteResourceManager(NaniteResourceManager* manager) {
+    SetClusterSource([](void* context, id::id_type geometry, u32 index, rhi::RHIMeshlet& header) {
+        auto* resources = static_cast<NaniteResourceManager*>(context);
+        if (!resources || !resources->GetOrCreateResource(geometry)) return false;
+        rhi::RHIMeshAsset asset{};
+        if (!content::get_rhi_mesh_asset(content::get_rhi_mesh_id(geometry), asset)) return false;
+        if (!asset.meshlets.empty()) {
+            if (index >= asset.meshlets.size()) return false;
+            header = asset.meshlets[index];
+            return true;
+        }
+        SynthesizedMeshlets generated;
+        SynthesizeMeshlets(asset, generated);
+        if (index >= generated.meshlets.size()) return false;
+        header = generated.meshlets[index];
+        return true;
+    }, manager);
+}
 
 NaniteRuntimeResource::NaniteRuntimeResource(id::id_type geo_id)
     : geometry_id(geo_id)

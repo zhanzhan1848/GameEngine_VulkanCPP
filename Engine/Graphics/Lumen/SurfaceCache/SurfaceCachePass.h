@@ -8,6 +8,7 @@
 #include "Graphics/RHI/Core/P1OnDemandLifecycle.h"
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
 #include "SurfaceCacheTypes.h"
+#include "SurfaceCacheOptionalAtlases.h"
 #include "CardGenerator.h"
 #include "SurfaceStaticPages.h"
 #include "BoundaryStaticSamples.h"
@@ -104,42 +105,19 @@ public:
     bool Initialize(rhi::RHIDeviceBase* device, const LumenConfig& config, bool worldLights = false, bool shadowAtlas = false);
     void Shutdown();
 
-    // P0/P1 RHI resource ledger & independent on-demand switch (default false = legacy allocation)
-    void SetResourceLedger(rhi::RHIResourceLedger* ledger) {
-        resource_ledger_ = ledger;
-        p1_lifecycle_ = std::make_unique<rhi::P1SurfaceCacheLifecycle>(ledger);
-    }
-    void SetOnDemandAtlasesEnabled(bool enabled) {
-        on_demand_atlases_requested_ = enabled;
-        // Step ① keeps effective=false unless a later step opts in; receipt records both.
-        on_demand_atlases_enabled_ = enabled;
-    }
-    bool IsOnDemandAtlasesEnabled() const { return on_demand_atlases_enabled_; }
+    // Attach the shared ledger before initialization. Only an acknowledged
+    // graphics submission can extend the lifetime of a published generation.
+    void SetResourceLedger(rhi::RHIResourceLedger* ledger) { optional_atlases_.SetLedger(ledger); }
+    void SetOnDemandAtlasesEnabled(bool enabled) { on_demand_atlases_requested_ = enabled; }
     bool WasOnDemandAtlasesRequested() const { return on_demand_atlases_requested_; }
-    bool SyncOnDemandConsumers(const rhi::P1SurfaceCacheConsumers& consumers, u64 frame, u32 frameSlot, u64 submitTicket) {
-        if (!p1_lifecycle_) return true;
-        return p1_lifecycle_->SyncConsumers(consumers, frame, frameSlot, submitTicket);
-    }
+    bool IsOnDemandAtlasesEnabled() const { return on_demand_atlases_requested_ && can_defer_atlases_; }
+    bool HasOptionalAtlases() const { return optional_atlases_.Present(); }
+    bool SyncOnDemandConsumers(const rhi::P1SurfaceCacheConsumers& consumers, u64 frame, u32 frameSlot, u64 submitTicket);
     void RecordLedgerLastUseSubmit(u64 frame, u32 frameSlot, u64 submitTicket) {
-        if (resource_ledger_) {
-            for (u64 h : atlas_ledger_handles_) {
-                if (h != 0) resource_ledger_->OnLastUseSubmit(h, frame, frameSlot, submitTicket);
-            }
-        }
-        if (p1_lifecycle_) p1_lifecycle_->RecordLastUseSubmit(frame, frameSlot, submitTicket);
+        optional_atlases_.Submitted(frame, frameSlot, submitTicket);
     }
-    void OnFrameSlotCompleted(u64 completedTicket, u64 frame) {
-        if (resource_ledger_) {
-            resource_ledger_->OnRetireCompleted(completedTicket, frame);
-            ReclaimAtlasLedgerBackings(frame);
-        }
-        if (p1_lifecycle_) p1_lifecycle_->OnFenceCompleted(completedTicket, frame);
-    }
-    u32 GetAtlasLedgerLiveCount() const {
-        u32 n = 0;
-        for (u64 h : atlas_ledger_handles_) if (h != 0) ++n;
-        return n;
-    }
+    void OnFrameSlotCompleted(u64 completedTicket, u64 frame);
+    u32 GetAtlasLedgerLiveCount() const { return optional_atlases_.LiveCount(); }
 
     SurfaceCacheOutput AddPass(
         rendergraph::RenderGraph& graph,
@@ -238,6 +216,7 @@ public:
     // 现有 getter 的组合；lighting_rg 由管线侧按需回填。
     SurfaceCacheView GetCacheView(u32 atlas_idx) const {
         SurfaceCacheView view;
+        if (!initialized_ || !cache_view_ready_) return view;
         view.albedo_atlas = albedo_atlas_;
         view.lighting_atlas = GetLightingAtlas(atlas_idx);
         view.lighting_nodirect_atlas = GetLightingNoDirectAtlas(atlas_idx);  // E0-B
@@ -472,6 +451,10 @@ private:
     bool HasOfflineSDFSource() const;
 
     // Descriptor set layouts
+    utl::vector<rhi::ShaderHandle> owned_shaders_;
+    rhi::SamplerHandle card_fill_sampler_{rhi::handles::INVALID_SAMPLER};
+    rhi::ResourceHandle cone_staging_{rhi::handles::INVALID_RESOURCE};
+    void ReleasePassBindings();
     rhi::DescriptorSetLayoutHandle dilate_set_layout_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };
     rhi::DescriptorSetLayoutHandle light_cull_set_layout_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };
     rhi::DescriptorSetLayoutHandle light_eval_set_layout_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };
@@ -727,16 +710,12 @@ private:
     bool PrepareBoundaryRadiosityProof(u32 pass,const std::vector<rhi::DescriptorSetLayoutBinding>& bindings);
     CardFillAuditView card_fill_audit_{};
     std::vector<SurfaceCacheCard> card_fill_audit_cards_;
-    rhi::RHIResourceLedger* resource_ledger_{ nullptr };
-    std::unique_ptr<rhi::P1SurfaceCacheLifecycle> p1_lifecycle_;
+    SurfaceCacheOptionalAtlases optional_atlases_;
+    void ClearNewOptionalAtlases(rhi::RHICommandBuffer* cmd, u64 frame);
+    bool can_defer_atlases_{};
+    bool cache_view_ready_{};
     bool on_demand_atlases_requested_{ false };
-    bool on_demand_atlases_enabled_{ false };
-    // Real RHI ledger handles for the 6 optional atlases (3 nodirect + 3 indirect_out).
-    std::array<u64, 6> atlas_ledger_handles_{};
-    primal::utl::vector<u64> atlas_pending_reclaim_backings_;
-    void RegisterOptionalAtlasInLedger(rhi::ResourceHandle texture, u64 logicalKey, u32 slotIndex);
-    void ReleaseOptionalAtlasesFromLedger(u64 frame, u32 frameSlot, u64 retireTicket);
-    void ReclaimAtlasLedgerBackings(u64 frame);
+    u64 last_frame_{};
 };
 
 } // namespace primal::graphics::lumen

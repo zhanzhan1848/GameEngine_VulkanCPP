@@ -204,8 +204,7 @@ void RenderSystem::Wait(u32 frameIndex) {
         // Retry until signaled OR a 30s safety bound — a wedged Metal command
         // buffer must not wedge this process while it holds its full GPU
         // allocation pool (08-30/31 overnight system instability). High-preset
-        // Debug frames take 1-2s GPU, so 30s is generous; on timeout proceed
-        // with the stale-slot warning (degrade, don't wedge).
+        // Debug frames take 1-2s GPU. A timeout leaves the slot unavailable.
         u32 waitRetries = 0;
         bool completed=true;
         while (!device_->WaitForSync(fence, 1000)) {
@@ -215,11 +214,10 @@ void RenderSystem::Wait(u32 frameIndex) {
                           << waitRetries << "s (frame " << frameIndex
                           << ") — GPU-bound, still waiting" << std::endl;
             }
-            if (waitRetries >= 30) {
+            if (waitRetries >= 30 || device_->IsDeviceRemoved()) {
                 completed=false;
-                PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem: frame fence unsignaled after 30s "
-                          << "(frame " << frameIndex << ") — proceeding (stale "
-                          << "triple-buffered params possible this frame)" << std::endl;
+                PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem: skipping frame with unconfirmed fence for slot "
+                          << idx << std::endl;
                 break;
             }
         }
@@ -256,29 +254,27 @@ void RenderSystem::Resize(u32 width, u32 height) {
 }
 
 bool RenderSystem::BeginFrame(rhi::ResourceHandle& outBackBuffer, rhi::SyncHandle& outSignalFence) {
+    outBackBuffer = rhi::handles::INVALID_RESOURCE;
+    outSignalFence = rhi::handles::INVALID_SYNC;
     if (!device_ || !swapChain_) return false;
     static const bool timingEnabled = [] { const char* e=std::getenv("PRIMAL_FRAME_TIMING");return e && std::strcmp(e,"1")==0; }();
     frameTiming_ = {};
     frameTiming_.enabled = timingEnabled;
 
-    // T4.6.5 part 35.6: drive device-level frame lifecycle so the GC's
-    // currentFrame_ advances and DeferredDestroy items eventually get
-    // processed. Without this, per-frame descriptor set allocations
-    // (HZBSystem allocates ~11 sets per BuildHZB) accumulate in the GC
-    // queue forever and exhaust the per-layout descriptor pool after
-    // ~20 frames ("vkAllocateDescriptorSets failed").
-    device_->BeginFrame();
-
-    // Internal Frame Sync: failed waits must never authorize resource reuse.
-    device_->FrameSlotCompletions().Invalidate();
-    const u64 priorSerial = timingEnabled ? device_->FrameSlotCompletions().Serial(currentFrameIndex_) : 0;
+    // An unsuccessful wait must not rotate a staging pool, age the GC or
+    // acquire a swapchain image. Reuse requires this attempt's publication.
+    auto& completions = device_->FrameSlotCompletions();
+    completions.Invalidate();
+    const u64 priorSerial = completions.Serial(currentFrameIndex_);
     const auto waitStart = timingEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     Wait(currentFrameIndex_);
+    const bool completed = completions.CanReuse(currentFrameIndex_, priorSerial);
     if (timingEnabled) {
         frameTiming_.fenceWaitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-waitStart).count();
-        frameTiming_.fenceCompleted = device_->FrameSlotCompletions().CanReuse(currentFrameIndex_, priorSerial);
-        frameTiming_.completionSerial = device_->FrameSlotCompletions().Serial(currentFrameIndex_);
+        frameTiming_.fenceCompleted = completed;
+        frameTiming_.completionSerial = completions.Serial(currentFrameIndex_);
     }
+    if (!completed) return false;
 
     // Acquire Next Image — T4.6.5 part 30.5 (Bug A): pass GPU-GPU acquire
     // semaphore. Vulkan spec requires semaphore OR fence be non-NULL.
@@ -297,6 +293,9 @@ bool RenderSystem::BeginFrame(rhi::ResourceHandle& outBackBuffer, rhi::SyncHandl
         return false;
     }
 
+    // Advance the device frame exactly once for an acquired frame. A failed
+    // acquisition will retry this slot without consuming another ring page.
+    device_->BeginFrame();
     outBackBuffer = swapChain_->GetBackBuffer(currentImageIndex_);
     outSignalFence = frameFences_[currentFrameIndex_];
     return true;
@@ -351,7 +350,6 @@ void RenderSystem::Render(RenderScene& scene, RenderView& view) {
     // Ideally, we should deprecate the frameIndex argument or verify it matches.
     
     static u64 frameCount = 0;
-    frameCount++;
     auto renderStart = std::chrono::high_resolution_clock::now();
 
     rhi::ResourceHandle backBuffer;
@@ -359,6 +357,7 @@ void RenderSystem::Render(RenderScene& scene, RenderView& view) {
     if (!BeginFrame(backBuffer, signalFence)) {
         return;
     }
+    ++frameCount;
 
     if (cmdBuffers_.empty() || !cmdBuffers_[currentFrameIndex_]) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem: Invalid command buffer state." << std::endl;

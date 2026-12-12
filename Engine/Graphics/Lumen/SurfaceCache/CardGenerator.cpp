@@ -39,6 +39,15 @@ void CardGenerator::Initialize(rhi::RHIDeviceBase* device, uint32_t atlas_size, 
     card_lookup_buffer_ = device_->CreateBuffer(lookup_desc);
 }
 
+void CardGenerator::Shutdown() {
+    if (!device_) return;
+    for (const auto buffer : {card_data_buffer_, card_lookup_buffer_, grid_offsets_buffer_,
+                              grid_cards_buffer_, page_table_buffer_}) {
+        if (buffer != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(buffer);
+    }
+    *this = CardGenerator{};
+}
+
 void CardGenerator::RegisterMesh(const math::v3& aabb_min, const math::v3& aabb_max, uint32_t instance_id) {
     MeshInstanceInfo info;
     info.aabb_min = aabb_min;

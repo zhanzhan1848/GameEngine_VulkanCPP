@@ -9,6 +9,7 @@
 #include "Graphics/RenderView.h"
 #include "Graphics/RHI/Core/RHIGeometry.h"
 #include "Graphics/RHI/Core/RHISwapChain.h"
+#include "Graphics/RHI/Platforms/D3D12/D3D12FenceWait.h"
 #include "Graphics/RenderMesh.h"
 #include "Common/Id.h"
 // stale-test port: the render loop resolves proxies through the ECS transform
@@ -29,6 +30,8 @@ public:
     bool Initialize() override { return true; }
     void Destroy() override {}
     bool AcquireNextImage(uint32_t* imageIndex, SyncHandle, SyncHandle) override {
+        ++acquireCalls;
+        if (!acquireSucceeds) return false;
         *imageIndex = 0;
         return true;
     }
@@ -42,6 +45,8 @@ public:
     bool updateDataImpl(const void*, uint64_t, uint64_t) override { return true; }
     
     bool presentCalled = false;
+    bool acquireSucceeds = true;
+    u32 acquireCalls{};
 };
 
 using namespace primal::graphics::rhi;
@@ -122,6 +127,7 @@ public:
 class MockRHIDevice : public RHIDevice<MockRHIDevice> {
 public:
     MockCommandBuffer* mockCmdBuffer{nullptr};
+    u32 waitsToFail{}, waitCalls{}, beginCalls{};
 
     MockRHIDevice() : RHIDevice(DeviceDesc()) {
         isValid_ = true; // Force valid for mock
@@ -146,7 +152,7 @@ public:
     void shutdownImpl() {}
     double getTimestampPeriodImpl() const { return 1.0; }
     void waitIdleImpl() const {}
-    void beginFrameImpl() {}
+    void beginFrameImpl() { ++beginCalls; }
     void endFrameImpl() {}
     void presentImpl() {}
     void queryDeviceInfo(DeviceInfo&) {}
@@ -158,7 +164,12 @@ public:
         return false;
     }
     SyncHandle createSyncImpl() { return (SyncHandle)54321; }
-    bool waitForSyncImpl(SyncHandle, u32) { return true; }
+    bool waitForSyncImpl(SyncHandle, u32) {
+        ++waitCalls;
+        if (!waitsToFail) return true;
+        --waitsToFail;
+        return false;
+    }
     void destroySyncImpl(SyncHandle) {}
     
     QueryPoolHandle createQueryPoolImpl(const QueryPoolDesc&) { return handles::INVALID_QUERY_POOL; }
@@ -242,6 +253,59 @@ public:
 };
 
 using TestResult = Engine::Test::TestResult;
+
+TestResult TestFenceTargetConfirmation() {
+    u32 waits = 0;
+    auto check = [&](u64 before, u64 after, bool eventSignaled, u64 target = 5) {
+        return d3d12::WaitForFenceTarget(target, [&] { return before; }, [&] {
+            ++waits;
+            before = after;
+            return eventSignaled;
+        });
+    };
+    TEST_ASSERT(check(0, 0, false, 0) && check(6, 0, false), "initial and already completed fences");
+    TEST_ASSERT(!check(UINT64_MAX, 5, true) && !check(0, UINT64_MAX, true, UINT64_MAX) && !waits,
+                "removed device and invalid target must fail before waiting");
+    TEST_ASSERT(!check(2, 3, true), "late signal from an earlier target");
+    TEST_ASSERT(!check(2, 5, false), "timeout does not prove completion");
+    TEST_ASSERT(!check(2, UINT64_MAX, true), "device removal while waiting");
+    TEST_ASSERT(check(2, 5, true) && waits == 4, "one bounded wait and target recheck");
+    return TestResult::Passed;
+}
+
+TestResult TestFrameFenceTimeout() {
+    MockRHIDevice device;
+    RenderSystem system;
+    RenderSystemInitInfo info{};
+    info.device = &device;
+    info.window = (primal::platform::window_handle)1;
+    info.width = 800;
+    info.height = 600;
+    TEST_ASSERT(system.Initialize(info), "initialize mock frame loop");
+    auto& slots = device.FrameSlotCompletions();
+    TEST_ASSERT(slots.Publish(0), "previous completion");
+    const u64 prior = slots.Serial(0);
+    ResourceHandle image = 1;
+    SyncHandle fence = 1;
+    device.waitsToFail = 30;
+    TEST_ASSERT(!system.BeginFrame(image, fence) && image == handles::INVALID_RESOURCE &&
+                fence == handles::INVALID_SYNC, "timeout returns no recording or presentation targets");
+    TEST_ASSERT(device.waitCalls == 30 && !device.beginCalls && !device.mockSwapChain->acquireCalls &&
+                !slots.CanReuse(0, 0) && slots.Serial(0) == prior && !system.GetCurrentFrameIndex(),
+                "no ring rotation, image acquisition or stale completion after timeout");
+    device.mockSwapChain->acquireSucceeds = false;
+    TEST_ASSERT(!system.BeginFrame(image, fence) && !device.beginCalls &&
+                device.mockSwapChain->acquireCalls == 1, "failed acquisition cannot age the ring");
+    device.mockSwapChain->acquireSucceeds = true;
+    device.waitsToFail = 1;
+    TEST_ASSERT(system.BeginFrame(image, fence) && device.beginCalls == 1 &&
+                device.mockSwapChain->acquireCalls == 2 && slots.CanReuse(0, prior + 1) &&
+                fence == system.GetFrameFence(0) && image == 999, "retry uses the same slot after completion");
+    system.EndFrame();
+    TEST_ASSERT(system.GetCurrentFrameIndex() == 1, "advance only the acquired frame");
+    system.Shutdown();
+    return TestResult::Passed;
+}
 
 TestResult TestRenderSystemInit() {
     MockRHIDevice mockDevice;
@@ -362,6 +426,8 @@ int main() {
     // 源码根，行为零变化。
     primaltest::SetEnv("PRIMAL_SHADER_ROOT", PRIMAL_TEST_SHADER_ROOT);
     Engine::Test::TestSuite suite("RenderSystem Tests");
+    suite.AddTestCase(Engine::Test::TestCase("FenceTargetConfirmation", TestFenceTargetConfirmation));
+    suite.AddTestCase(Engine::Test::TestCase("FrameFenceTimeout", TestFrameFenceTimeout));
     
     suite.AddTestCase(Engine::Test::TestCase("TestRenderSystemInit", TestRenderSystemInit));
     suite.AddTestCase(Engine::Test::TestCase("TestRenderSystemRender", TestRenderSystemRender));

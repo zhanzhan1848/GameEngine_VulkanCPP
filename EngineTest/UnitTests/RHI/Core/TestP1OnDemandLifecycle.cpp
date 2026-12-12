@@ -1,3 +1,8 @@
+// These standalone model tests also exercise the operations inside assert in Release CI.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "Engine/Graphics/RHI/Core/RHIResourceLedger.h"
 #include "Engine/Graphics/RHI/Core/FrameSlotCompletion.h"
 #include "Engine/Graphics/RHI/Core/P1OnDemandLifecycle.h"

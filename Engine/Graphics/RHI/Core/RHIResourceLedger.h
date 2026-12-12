@@ -87,6 +87,15 @@ struct HeapSampleStats {
 /// per-event high watermarks, and heap polling samples. Reuses primal::utl::vector.
 class RHIResourceLedger {
 public:
+    // Full traces are for captures and tests. A production pipeline keeps only
+    // current handles and counters so a frame-by-frame bind cannot grow memory.
+    explicit RHIResourceLedger(bool captureEvents = true) : captureEvents_(captureEvents) {}
+
+    // Optional synchronous observer. The native capture can identify a VMA
+    // allocation while its RHI object is live, without storing a frame history.
+    using EventSink = void (*)(void*, const ResourceLedgerEvent&);
+    void SetEventSink(void* context, EventSink sink) { sinkContext_ = context; sink_ = sink; }
+
     /// logicalKey != 0: same logical resource rebuild bumps generation so old/new gens are distinct.
     u64 OnCreateSucceeded(ResourceOwner owner,
                           u64 backingId,
@@ -129,7 +138,7 @@ public:
 
         bool backingFound = false;
         for (u64 i = 0; i < backings_.size(); ++i) {
-            if (backings_[i].backingId == backingId) {
+            if (backings_[i].backingId == backingId && backings_[i].committed) {
                 backings_[i].refCount++;
                 backingFound = true;
                 break;
@@ -179,14 +188,15 @@ public:
     }
 
     void OnBind(u64 handleId, u64 frame) {
-        if (auto* h = FindHandle(handleId)) {
+        if (auto* h = FindHandle(handleId); h && h->state == HandleState::Live) {
             RecordEvent({ResourceLedgerEventKind::Bind, h->owner, h->handleId, h->generation,
                          h->backingId, frame, 0, 0, h->logicalBytes});
         }
     }
 
     void OnLastUseSubmit(u64 handleId, u64 frame, u32 frameSlot, u64 completionTicket) {
-        if (auto* h = FindHandle(handleId)) {
+        if (auto* h = FindHandle(handleId); h && h->state == HandleState::Live &&
+            completionTicket >= h->lastUseTicket) {
             h->lastUseTicket = completionTicket;
             RecordEvent({ResourceLedgerEventKind::LastUseSubmit, h->owner, h->handleId, h->generation,
                          h->backingId, frame, frameSlot, completionTicket, h->logicalBytes});
@@ -200,7 +210,7 @@ public:
             return false;
         }
         h->state = HandleState::Retiring;
-        h->retireTicket = retireTicket;
+        h->retireTicket = retireTicket < h->lastUseTicket ? h->lastUseTicket : retireTicket;
 
         global_.liveHandles--;
         global_.liveLogicalBytes -= h->logicalBytes;
@@ -214,37 +224,32 @@ public:
         os.retiringBytes += h->logicalBytes;
 
         RecordEvent({ResourceLedgerEventKind::LogicalRelease, h->owner, h->handleId, h->generation,
-                     h->backingId, frame, frameSlot, retireTicket, h->logicalBytes});
+                     h->backingId, frame, frameSlot, h->retireTicket, h->logicalBytes});
         return true;
     }
 
+    /// Only the owner can attest completion for an individual resource.
+    /// Tickets from unrelated queues or owners are not comparable.
+    bool OnHandleRetireCompleted(u64 handleId, u64 completedTicket, u64 frame) {
+        auto* h = FindHandle(handleId);
+        if (!h || h->state != HandleState::Retiring || h->retireTicket > completedTicket) return false;
+        Retire(*h, completedTicket, frame);
+        return true;
+    }
+
+    /// For callers sharing one completion timeline (including the P0 model).
     void OnRetireCompleted(u64 completedTicket, u64 frame) {
-        for (u64 i = 0; i < handles_.size(); ++i) {
-            auto& h = handles_[i];
-            if (h.state == HandleState::Retiring && h.retireTicket <= completedTicket) {
-                h.state = HandleState::Retired;
-                global_.retiringHandles--;
-                global_.retiringLogicalBytes -= h.logicalBytes;
-
-                auto& os = ownerStats_[static_cast<u32>(h.owner)];
-                os.retiringHandles--;
-                os.retiringBytes -= h.logicalBytes;
-
-                for (u64 b = 0; b < backings_.size(); ++b) {
-                    if (backings_[b].backingId == h.backingId && backings_[b].refCount > 0) {
-                        backings_[b].refCount--;
-                        break;
-                    }
-                }
-                RecordEvent({ResourceLedgerEventKind::RetireCompleted, h.owner, h.handleId, h.generation,
-                             h.backingId, frame, 0, completedTicket, h.logicalBytes});
-            }
+        for (u64 i = handles_.size(); i > 0; --i) {
+            auto& h = handles_[i - 1];
+            if (h.state == HandleState::Retiring && h.retireTicket <= completedTicket)
+                Retire(h, completedTicket, frame);
         }
     }
 
     void OnPhysicalBlockReturned(u64 backingId, u64 returnedBytes, u64 frame) {
         for (u64 b = 0; b < backings_.size(); ++b) {
             if (backings_[b].backingId == backingId && backings_[b].committed && backings_[b].refCount == 0) {
+                if (!returnedBytes || backings_[b].physicalBytes != returnedBytes) return;
                 backings_[b].committed = false;
                 if (global_.physicalCommittedBytes >= returnedBytes) {
                     global_.physicalCommittedBytes -= returnedBytes;
@@ -254,6 +259,7 @@ public:
                 global_.physicalFreeBytes += returnedBytes;
                 RecordEvent({ResourceLedgerEventKind::PhysicalBlockReturned, ResourceOwner::Other,
                              0, 0, backingId, frame, 0, 0, returnedBytes});
+                backings_.erase_unordered(b);
                 break;
             }
         }
@@ -360,8 +366,32 @@ private:
         return nullptr;
     }
 
+    void Retire(HandleEntry& h, u64 completedTicket, u64 frame) {
+        h.state = HandleState::Retired;
+        --global_.retiringHandles;
+        global_.retiringLogicalBytes -= h.logicalBytes;
+        auto& os = ownerStats_[static_cast<u32>(h.owner)];
+        --os.retiringHandles;
+        os.retiringBytes -= h.logicalBytes;
+        for (u64 b = 0; b < backings_.size(); ++b) {
+            auto& backing = backings_[b];
+            if (backing.backingId != h.backingId || !backing.refCount) continue;
+            // A logical-only allocation carries no claim about physical release.
+            if (--backing.refCount == 0 && !backing.physicalBytes)
+                backings_.erase_unordered(b);
+            break;
+        }
+        RecordEvent({ResourceLedgerEventKind::RetireCompleted, h.owner, h.handleId, h.generation,
+                     h.backingId, frame, 0, completedTicket, h.logicalBytes});
+        if (!captureEvents_) handles_.erase_unordered(&h);
+    }
+
+    EventSink sink_{};
+    void* sinkContext_{};
+    bool captureEvents_;
     void RecordEvent(const ResourceLedgerEvent& ev) {
-        events_.push_back(ev);
+        if (sink_) sink_(sinkContext_, ev);
+        if (captureEvents_) events_.push_back(ev);
     }
 
     u64 nextHandleId_ = 0;

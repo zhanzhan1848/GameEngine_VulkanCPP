@@ -79,6 +79,9 @@ public:
 
     bool Initialize(rhi::RHIDeviceBase* device) override;
     void Shutdown() override;
+    // A failed wait leaves ownership with the caller. Keep the pipeline and
+    // its device alive until retry, or terminate the failed graphics host.
+    bool TryShutdown();
     void Render(RenderScene& scene, RenderView& view, rhi::ResourceHandle target, const rhi::TextureDesc& targetDesc, rhi::SyncHandle signalFence = rhi::handles::INVALID_SYNC) override;
 
     /// Render using a pre-allocated command buffer (matches TestNaniteStreamingPipeline pattern).
@@ -111,12 +114,17 @@ public:
     const rhi::RHIResourceLedger& GetResourceLedger() const { return resource_ledger_; }
     const rhi::P1LifecycleConfig& GetP1CandidateConfigRequested() const { return p1_candidate_requested_; }
     const rhi::P1CandidateSwitchReceipt& GetP1SwitchReceipt() const { return p1_switch_receipt_; }
-    void SetP1CandidateConfig(const rhi::P1LifecycleConfig& requested) {
-        p1_candidate_requested_ = requested;
-        // Step ①: effective follows requested; later steps may force effective=false for rollback.
-        p1_candidate_effective_ = requested;
-        p1_switch_receipt_ = rhi::MakeP1SwitchReceipt(p1_candidate_requested_, p1_candidate_effective_);
+    // The borrowed-command host must opt in before initialization and pass
+    // its actual graphics fence to CommitResourceSubmission after each Submit.
+    void EnableResourceSubmissions(bool meshletPageDraw = false) {
+        track_resource_submissions_ = true;
+        meshlet_page_draw_ = meshletPageDraw;
     }
+    void SetP1CandidateConfig(const rhi::P1LifecycleConfig& requested);
+    bool CommitResourceSubmission(u32 slot, rhi::SyncHandle fence, bool submitted);
+    bool DrainResourceSubmissions();
+    const rhi::GraphicsSubmissionTimeline& ResourceSubmissions() const { return resource_submissions_; }
+    const nanite::NaniteStreamingManager* GetStreamingManager() const { return streaming_manager_; }
 
     /// Override specific quality flags. Call AFTER SetLumenConfig — triggers re-init of Lumen passes.
     void SetQualityOverride(bool enable_screen_probes, bool enable_surface_cache = false);
@@ -654,6 +662,10 @@ private:
     void RefreshLightingHistory();
     u64 world_geometry_revision_{};
     bool NeedsWorldRadianceCache() const;
+    bool NeedsSurfaceLighting() const;
+    void PublishResourceCompletion();
+    void PollResourceSubmissions(u32 slot);
+    void RefreshCandidateReceipt();
     bool NeedsFarProbeUpdates() const;
     bool NeedsGlossyProbeIrradiance() const;
     bool NeedsScreenSpaceAO() const;
@@ -737,7 +749,14 @@ private:
     std::unique_ptr<rendergraph::RenderGraph> renderGraph_;
     std::unique_ptr<rhi::RHIGPUOptimizer> gpuOptimizer_;
     // P1 step ①: shared ledger + dual candidate switches (default both off = legacy alloc).
-    rhi::RHIResourceLedger resource_ledger_{};
+    rhi::RHIResourceLedger resource_ledger_{false};
+    rhi::GraphicsSubmissionTimeline resource_submissions_{};
+    rhi::SyncHandle latest_graphics_fence_{rhi::handles::INVALID_SYNC};
+    bool track_resource_submissions_{false};
+    bool meshlet_page_draw_{false};
+    bool recorded_surface_cache_{false};
+    bool uncertain_submission_{false};
+    u32 uncertain_slot_{};
     rhi::P1LifecycleConfig p1_candidate_requested_{};
     rhi::P1LifecycleConfig p1_candidate_effective_{};
     rhi::P1CandidateSwitchReceipt p1_switch_receipt_{};

@@ -180,6 +180,9 @@ public:
     virtual const DeviceInfo& GetDeviceInfo() const = 0;
     virtual const DeviceDesc& GetDesc() const = 0;
     virtual void WaitIdle() const = 0;
+    // For owners without a frame fence. Never infer completion from a void
+    // wait. Backends without a synchronous witness leave this unsupported.
+    virtual bool WaitIdleConfirmed() const { return false; }
     virtual void Shutdown() = 0;
     // R12-E（D3D12 设备移除关机路径）：设备是否已被驱动移除（device lost/
     // removed）。默认 false——现役后端除 D3D12 外无逐设备查询语义，行为

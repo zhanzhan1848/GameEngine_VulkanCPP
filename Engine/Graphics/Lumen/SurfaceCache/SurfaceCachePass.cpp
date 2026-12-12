@@ -574,8 +574,14 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     world_lights_ = worldLights;
     shadow_atlas_ = shadowAtlas;
     if (initialized_) return true;
+    if (!device || !config.surface_cache_atlas_size || !config.surface_cache_page_size ||
+        !config.surface_cache_max_cards) return false;
 
     device_ = device;
+    struct InitRollback {
+        SurfaceCachePass& pass;
+        ~InitRollback() { if (!pass.IsInitialized()) pass.Shutdown(); }
+    } rollback{*this};
     config_ = config;
     const char* slots = std::getenv("PRIMAL_SC_LIGHT_DISPATCH_SLOTS");
     const char* nonblocking = std::getenv("PRIMAL_VK_QUERY_NONBLOCKING");
@@ -599,6 +605,8 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
                                worldLights && (device->GetPlatform() == RHIPlatform::Vulkan ||
                                                device->GetPlatform() == RHIPlatform::Metal ||
                                                device->GetPlatform() == RHIPlatform::D3D12) ? CardCaptureNear() : -1.f);
+    if (card_generator_.GetCardDataBuffer() == handles::INVALID_RESOURCE ||
+        card_generator_.GetCardLookupBuffer() == handles::INVALID_RESOURCE) return false;
     // [WRC 计划 Stream D2]（PRIMAL_SC_PAGE_TABLE=1）: 页表间接化分配——
     // 卡片分配记账页坐标 + LRU 挤页（D3）；默认 0 = 行为不变。
     if (const char* ptEnv = std::getenv("PRIMAL_SC_PAGE_TABLE"); ptEnv && ptEnv[0] == '1') {
@@ -610,6 +618,19 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
 
     // Create atlas textures
     CreateAtlasTextures();
+    if (albedo_atlas_ == handles::INVALID_RESOURCE || normal_atlas_ == handles::INVALID_RESOURCE ||
+        depth_atlas_ == handles::INVALID_RESOURCE || emissive_atlas_ == handles::INVALID_RESOURCE)
+        return false;
+    for (auto texture : lighting_atlas_) if (texture == handles::INVALID_RESOURCE) return false;
+    for (u32 i = 0; i < 3; ++i) {
+        if (GetLightInfoBuffer(i) == handles::INVALID_RESOURCE ||
+            GetCardDispatchBuffer(i) == handles::INVALID_RESOURCE ||
+            indirect_tile_tex_[i] == handles::INVALID_RESOURCE ||
+            indirect_trace_params_cb_[i] == handles::INVALID_RESOURCE ||
+            indirect_resolve_params_cb_[i] == handles::INVALID_RESOURCE) return false;
+    }
+    if (indirect_tile_aux_ == handles::INVALID_RESOURCE || indirect_dummy_cb_ == handles::INVALID_RESOURCE ||
+        indirect_dummy_tex_ == handles::INVALID_RESOURCE) return false;
     if((device_->GetPlatform()==rhi::RHIPlatform::Vulkan ||
         device_->GetPlatform()==rhi::RHIPlatform::D3D12) && triangle_atlas_buffer_==handles::INVALID_RESOURCE) return false;
 
@@ -814,6 +835,7 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
         dv.usage = TextureUsage::DepthStencil | TextureUsage::ShaderResource;
         dv.name = "SurfaceCache_CardViewDepth";
         card_view_depth_ = device_->CreateTexture(dv);
+        if (card_view_depth_ == handles::INVALID_RESOURCE) return false;
         PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] T8.12 card-view capture ENABLED (depth "
                   << (card_view_depth_ != rhi::handles::INVALID_RESOURCE ? "ok" : "FAILED")
                   << ")" << std::endl;
@@ -821,7 +843,10 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
 
     // Create triple-buffered constant buffers
     CreateConstantBuffers();
-    if (shadow_visibility_buffer_ == handles::INVALID_RESOURCE) return false;
+    if (shadow_visibility_buffer_ == handles::INVALID_RESOURCE || instance_emissive_buffer_ == handles::INVALID_RESOURCE)
+        return false;
+    for (const auto* slots : {&global_cb_, &params_cb_, &capture_cb_, &capture_emissive_cb_, &card_fill_cb_, &shadow_cb_})
+        for (auto buffer : *slots) if (buffer == handles::INVALID_RESOURCE) return false;
     if (((device_->GetPlatform() == RHIPlatform::Vulkan ||
          device_->GetPlatform() == RHIPlatform::D3D12) &&
         !LegacySurfacePolicy() || MetalQualifiedSurface(device_->GetPlatform(), world_lights_)) && atlas_reset_cb_ == handles::INVALID_RESOURCE) {
@@ -850,6 +875,27 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     CreateRayLookupStats();
     if (ray_lookup_stats_buffer_ == handles::INVALID_RESOURCE) return false;
 
+    // The only verified consumer-free route is world lighting with the
+    // lighting stage skipped. Metal and legacy radiosity retain their full
+    // allocation. Recovery also requires a valid full-atlas clear pipeline.
+    can_defer_atlases_ = world_lights_ && !LegacySurfacePolicy() &&
+        (device_->GetPlatform() == RHIPlatform::Vulkan || device_->GetPlatform() == RHIPlatform::D3D12) &&
+        page_clear_pipeline_ != handles::INVALID_PIPELINE &&
+        page_clear_layout_ != handles::INVALID_PIPELINE_LAYOUT &&
+        page_clear_set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT &&
+        u64(atlas_size_) * atlas_size_ <= u64(65535) * 256;
+    if (light_eval_pipeline_ == handles::INVALID_PIPELINE ||
+        light_eval_layout_ == handles::INVALID_PIPELINE_LAYOUT) return false;
+    for (u32 i = 0; i < 3; ++i) {
+        if (light_eval_set_[i] == handles::INVALID_DESCRIPTOR_SET ||
+            (indirect_resolve_pipeline_ != handles::INVALID_PIPELINE &&
+             indirect_resolve_set_[i] == handles::INVALID_DESCRIPTOR_SET) ||
+            (indirect_reconstruct_pipeline_ != handles::INVALID_PIPELINE &&
+             indirect_reconstruct_set_[i] == handles::INVALID_DESCRIPTOR_SET)) return false;
+        can_defer_atlases_ &= page_clear_slots_[i].set != handles::INVALID_DESCRIPTOR_SET;
+    }
+    if (!SyncOnDemandConsumers({}, 0, 0, 0)) return false;
+    cache_view_ready_ = true;
     initialized_ = true;
 
     PRIMAL_LOG_STREAM(Info, "Render") << "[SurfaceCache] Initialized (atlas: "
@@ -859,57 +905,120 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     return true;
 }
 
-void SurfaceCachePass::RegisterOptionalAtlasInLedger(ResourceHandle texture, u64 logicalKey, u32 slotIndex) {
-    if (!resource_ledger_ || texture == handles::INVALID_RESOURCE || slotIndex >= atlas_ledger_handles_.size()) return;
-    constexpr u64 kBytes = rhi::P1SurfaceCacheLifecycle::kAtlasBytes;
-    const u64 backingId = static_cast<u64>(texture);
-    atlas_ledger_handles_[slotIndex] = resource_ledger_->OnCreateSucceeded(
-        rhi::ResourceOwner::SurfaceCache, backingId, kBytes, kBytes,
-        rhi::ResourceBindingKind::Primary, /*frame=*/0, /*ticket=*/0, logicalKey);
-}
-
-void SurfaceCachePass::ReleaseOptionalAtlasesFromLedger(u64 frame, u32 frameSlot, u64 retireTicket) {
-    if (!resource_ledger_) return;
-    for (u64& h : atlas_ledger_handles_) {
-        if (h == 0) continue;
-        const u64 backing = resource_ledger_->GetHandleBackingId(h);
-        if (backing != 0) atlas_pending_reclaim_backings_.push_back(backing);
-        resource_ledger_->OnLogicalRelease(h, frame, frameSlot, retireTicket);
-        h = 0;
+bool SurfaceCachePass::SyncOnDemandConsumers(const rhi::P1SurfaceCacheConsumers& consumers,
+                                               u64 frame, u32, u64) {
+    if (!device_) return false;
+    last_frame_ = frame;
+    const bool needed = !IsOnDemandAtlasesEnabled() ||
+        consumers.needsLightingNoDirect || consumers.needsIndirectOut;
+    const bool wasPresent = HasOptionalAtlases();
+    // A switch back to legacy after a deferred frame is also an activation.
+    const auto clearLayout = initialized_ && !wasPresent ? page_clear_set_layout_
+                                                         : handles::INVALID_DESCRIPTOR_SET_LAYOUT;
+    if (!optional_atlases_.Sync(*device_, atlas_size_, needed, frame, clearLayout, &indirect_tile_valid_buffer_)) {
+        cache_view_ready_ = false;
+        return false;
     }
+    if (wasPresent == HasOptionalAtlases()) return true;
+    // These arrays are borrowed by the existing descriptor and barrier code.
+    // Never publish a partially allocated group.
+    for (u32 i = 0; i < 3; ++i) {
+        lighting_nodirect_atlas_[i] = optional_atlases_.NoDirect(i);
+        indirect_out_tex_[i] = optional_atlases_.Indirect(i);
+    }
+    lighting_atlas_seed_mask_ = world_indirect_seed_mask_ = 0;
+    if (optional_atlases_.NeedsClear()) {
+        DescriptorData bindings[7]{};
+        for (u32 i = 0; i < 3; ++i) {
+            bindings[i] = {i, DescriptorType::StorageImage, lighting_nodirect_atlas_[i]};
+            bindings[3 + i] = {3 + i, DescriptorType::StorageImage, indirect_out_tex_[i]};
+        }
+        bindings[6] = {6, DescriptorType::StorageBuffer, optional_atlases_.ClearRects()};
+        UpdateDescriptorSet(device_, optional_atlases_.ClearSet(), bindings, 7);
+    }
+    return true;
 }
 
-void SurfaceCachePass::ReclaimAtlasLedgerBackings(u64 frame) {
-    if (!resource_ledger_) return;
-    for (u64 i = 0; i < atlas_pending_reclaim_backings_.size();) {
-        const u64 backing = atlas_pending_reclaim_backings_[i];
-        if (backing != 0 && resource_ledger_->GetBackingRefCount(backing) == 0) {
-            const u64 bytes = resource_ledger_->GetBackingPhysicalBytes(backing);
-            if (bytes != 0) resource_ledger_->OnPhysicalBlockReturned(backing, bytes, frame);
-            atlas_pending_reclaim_backings_.erase_unordered(i);
-        } else {
-            ++i;
+void SurfaceCachePass::ClearNewOptionalAtlases(RHICommandBuffer* cmd, u64 frame) {
+    if (!optional_atlases_.NeedsClear()) return;
+    lighting_atlas_seed_mask_ = world_indirect_seed_mask_ = 0;
+    ResourceBarrier barriers[6]{};
+    for (u32 i = 0; i < 6; ++i) {
+        auto& barrier = barriers[i];
+        barrier.resource = i < 3 ? lighting_nodirect_atlas_[i] : indirect_out_tex_[i - 3];
+        barrier.beforeState = ResourceState::Unknown;
+        barrier.afterState = ResourceState::UnorderedAccess;
+        barrier.subresource = 0xFFFFFFFFu;
+    }
+    cmd->InsertBarrier(barriers, 6);
+    cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
+                       AccessFlag::HostWrite, AccessFlag::ShaderRead);
+    cmd->BindComputePipeline(page_clear_pipeline_);
+    const auto set = optional_atlases_.ClearSet();
+    cmd->BindDescriptorSets(PipelineBindPoint::Compute, page_clear_layout_, 0, 1, &set, 0, nullptr);
+    for (u32 i = 0; i < 3; ++i) {
+        optional_atlases_.BindNoDirect(i, frame);
+        optional_atlases_.BindIndirect(i, frame);
+    }
+    cmd->Dispatch((atlas_size_ * atlas_size_ + 255) / 256, 1, 1);
+    cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
+                       AccessFlag::ShaderWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+    optional_atlases_.ClearRecorded();
+}
+
+void SurfaceCachePass::OnFrameSlotCompleted(u64 completedTicket, u64 frame) {
+    if (device_) optional_atlases_.Collect(*device_, completedTicket, frame);
+}
+
+void SurfaceCachePass::ReleasePassBindings() {
+    for (auto* sets : {&capture_set_, &dilate_set_, &light_cull_set_, &light_eval_set_,
+                       &indirect_trace_set_, &indirect_resolve_set_, &indirect_reconstruct_set_,
+                       &atlas_init_set_, &capture_gather_set_, &card_fill_set_, &shadow_set_}) {
+        for (auto& set : *sets) {
+            if (set != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(set);
+            set = handles::INVALID_DESCRIPTOR_SET;
         }
     }
+    for (auto* pipeline : {&capture_pipeline_, &dilate_pipeline_, &light_cull_pipeline_, &light_eval_pipeline_,
+                           &indirect_trace_pipeline_, &indirect_resolve_pipeline_, &indirect_reconstruct_pipeline_,
+                           &atlas_init_pipeline_, &capture_gather_pipeline_, &capture_write_pipeline_,
+                           &capture_clear_pipeline_, &card_fill_pipeline_, &shadow_pipeline_}) {
+        if (*pipeline != handles::INVALID_PIPELINE) device_->DestroyPipeline(*pipeline);
+        *pipeline = handles::INVALID_PIPELINE;
+    }
+    for (auto* layout : {&capture_layout_, &dilate_layout_, &light_cull_layout_, &light_eval_layout_,
+                         &indirect_trace_layout_, &indirect_resolve_layout_, &indirect_reconstruct_layout_,
+                         &atlas_init_layout_, &capture_gather_layout_, &card_fill_layout_, &shadow_layout_}) {
+        if (*layout != handles::INVALID_PIPELINE_LAYOUT) device_->DestroyPipelineLayout(*layout);
+        *layout = handles::INVALID_PIPELINE_LAYOUT;
+    }
+    for (auto* layout : {&capture_set_layout_, &dilate_set_layout_, &light_cull_set_layout_, &light_eval_set_layout_,
+                         &indirect_trace_set_layout_, &indirect_resolve_set_layout_, &indirect_reconstruct_set_layout_,
+                         &atlas_init_set_layout_, &capture_gather_set_layout_, &card_fill_set_layout_, &shadow_set_layout_}) {
+        if (*layout != handles::INVALID_DESCRIPTOR_SET_LAYOUT) device_->DestroyDescriptorSetLayout(*layout);
+        *layout = handles::INVALID_DESCRIPTOR_SET_LAYOUT;
+    }
+    if (card_fill_sampler_ != handles::INVALID_SAMPLER) device_->DestroySampler(card_fill_sampler_);
+    card_fill_sampler_ = handles::INVALID_SAMPLER;
 }
 
 void SurfaceCachePass::Shutdown() {
-    ReleaseOptionalAtlasesFromLedger(0, 0, 1);
-    if (resource_ledger_) {
-        resource_ledger_->OnRetireCompleted(1, 0);
-        ReclaimAtlasLedgerBackings(0);
+    if (!device_) return;
+    if (!optional_atlases_.Shutdown(*device_, last_frame_)) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] shutdown awaiting graphics completion";
+        return;
     }
-    if (p1_lifecycle_) {
-        p1_lifecycle_->Shutdown(0, 0, 1);
-        p1_lifecycle_->OnFenceCompleted(1, 0);
-    }
+    for (u32 i = 0; i < 3; ++i)
+        lighting_nodirect_atlas_[i] = indirect_out_tex_[i] = handles::INVALID_RESOURCE;
     boundary_samples_.Detach();
     boundary_radiance_cache_.Clear();
     boundary_atlas_groups_.clear();boundary_atlas_epoch_=UINT32_MAX;
     for(u32 slot=0;slot<3;++slot){boundary_proof_slot_=slot;ReleaseBoundaryLightingProof();}
     boundary_proof_slot_=0;
-    if (!initialized_) return;
     initialized_ = false;
+    cache_view_ready_ = can_defer_atlases_ = false;
+    ReleasePassBindings();
+    card_generator_.Shutdown();
 
     for (auto& b : light_info_buffer_) {
         if (b != handles::INVALID_RESOURCE) device_->DestroyBuffer(b);
@@ -923,7 +1032,26 @@ void SurfaceCachePass::Shutdown() {
     last_light_info_slot_ = 0;
     experimental_light_dispatch_slots_ = false;
 
-    card_view_depth_ = rhi::handles::INVALID_RESOURCE;
+    auto releaseTexture = [this](ResourceHandle& texture) {
+        if (texture != handles::INVALID_RESOURCE) device_->DestroyTexture(texture);
+        texture = handles::INVALID_RESOURCE;
+    };
+    for (auto* texture : {&card_view_depth_, &albedo_atlas_, &normal_atlas_, &depth_atlas_,
+                          &emissive_atlas_, &indirect_tile_aux_, &indirect_dummy_tex_})
+        releaseTexture(*texture);
+    for (auto& texture : lighting_atlas_) releaseTexture(texture);
+    for (auto& texture : indirect_tile_tex_) releaseTexture(texture);
+    auto releaseBuffer = [this](ResourceHandle& buffer) {
+        if (buffer != handles::INVALID_RESOURCE) device_->DestroyBuffer(buffer);
+        buffer = handles::INVALID_RESOURCE;
+    };
+    for (auto* slots : {&global_cb_, &params_cb_, &capture_cb_, &capture_emissive_cb_, &card_fill_cb_,
+                        &shadow_cb_, &indirect_trace_params_cb_, &indirect_resolve_params_cb_})
+        for (auto& buffer : *slots) releaseBuffer(buffer);
+    for (auto* buffer : {&ray_hits_buffer_, &indirect_tile_valid_buffer_, &capture_min_depth_buffer_,
+                         &indirect_dummy_cb_, &shadow_visibility_buffer_, &instance_emissive_buffer_,
+                         &card_fill_audit_.staging, &card_fill_audit_.sdf_staging, &cone_staging_})
+        releaseBuffer(*buffer);
     for (auto* resource : {&sun_visibility_cache_, &static_composite_info_buffer_, &static_composite_pool_buffer_, &ray_lookup_stats_buffer_, &triangle_atlas_buffer_, &triangle_support_buffer_, &ray_triangle_buffer_}) {
         if (*resource != handles::INVALID_RESOURCE) device_->DestroyBuffer(*resource);
         *resource = handles::INVALID_RESOURCE;
@@ -1012,10 +1140,10 @@ void SurfaceCachePass::Shutdown() {
     for (auto& witness : geometry_witness_)
         witness = handles::INVALID_RESOURCE;
 
+    // Metal registers shader dependencies for pipeline hot-reload.
+    for (const auto shader : owned_shaders_) device_->DestroyShader(shader);
+    owned_shaders_.clear();
     device_ = nullptr;
-
-    // No explicit GPU resource destruction needed -- handles are POD types
-    // managed by the RHI device's garbage collector.
 }
 
 // ============================================================================
@@ -1066,23 +1194,6 @@ void SurfaceCachePass::CreateAtlasTextures() {
             lighting_atlas_[i]);
     }
 
-    // [E0-B 2026-09-21] nodirect 副本 ×3（LightEval 同帧另存 result −
-    // direct·ρ/π；SC/SPGI 查询侧用它收敛 indirect-only 查询）。
-    // Step ①: both candidates default OFF → legacy allocates all optional atlases.
-    // Real RHI creates are recorded into the shared ledger (no simulated double-count).
-    static constexpr u64 kNoDirectKeys[3] = {
-        rhi::kP1LogicalKeySCNoDirect0, rhi::kP1LogicalKeySCNoDirect1, rhi::kP1LogicalKeySCNoDirect2};
-    static constexpr u64 kIndirectKeys[3] = {
-        rhi::kP1LogicalKeySCIndirect0, rhi::kP1LogicalKeySCIndirect1, rhi::kP1LogicalKeySCIndirect2};
-    if (!on_demand_atlases_enabled_) {
-        for (int i = 0; i < 3; ++i) {
-            CreateAtlas(
-                ("SurfaceCache_Lighting_NoDirect_" + std::to_string(i)).c_str(),
-                DataFormat::RGBA16_Float,
-                lighting_nodirect_atlas_[i]);
-            RegisterOptionalAtlasInLedger(lighting_nodirect_atlas_[i], kNoDirectKeys[i], static_cast<u32>(i));
-        }
-    }
 
     // Runtime buffers
     {
@@ -1145,13 +1256,6 @@ void SurfaceCachePass::CreateAtlasTextures() {
             outDesc.format = DataFormat::RGBA16_Float;
             outDesc.type = TextureType::Texture2D;
             outDesc.usage = TextureUsage::ShaderResource | TextureUsage::UnorderedAccess;
-            if (!on_demand_atlases_enabled_) {
-                char outName[64];
-                std::snprintf(outName, sizeof(outName), "SurfaceCache_IndirectOut_%d", i);
-                outDesc.name = outName;
-                indirect_out_tex_[i] = device_->CreateTexture(outDesc);
-                RegisterOptionalAtlasInLedger(indirect_out_tex_[i], kIndirectKeys[i], static_cast<u32>(3 + i));
-            }
 
             // A (plan §三.A): per-tile incident radiance + validity (rgb, a)
             // triple-buffered for the tile-domain EMA, plus a single-buffered
@@ -1220,7 +1324,7 @@ void SurfaceCachePass::CreateConstantBuffers() {
         reset.type = BufferType::Constant;
         reset.usage = reset.memoryUsage = GPUMemoryUsage::Dynamic;
         atlas_reset_cb_ = device_->CreateBuffer(reset);
-        if (auto* data = device_->MapBuffer(atlas_reset_cb_)) {
+        if (auto* data = atlas_reset_cb_ != handles::INVALID_RESOURCE ? device_->MapBuffer(atlas_reset_cb_) : nullptr) {
             std::memset(data, 0, 512);
             device_->UnmapBuffer(atlas_reset_cb_);
         } else {
@@ -1242,6 +1346,7 @@ void SurfaceCachePass::CreateConstantBuffers() {
         ieDesc.structured.elementCount = kMaxEmissiveInstances;
         ieDesc.structured.elementStride = 16;
         instance_emissive_buffer_ = device_->CreateBuffer(ieDesc);
+        if (instance_emissive_buffer_ == handles::INVALID_RESOURCE) return;
         if (auto* m = static_cast<math::v4*>(device_->MapBuffer(instance_emissive_buffer_))) {
             memset(m, 0, (size_t)kMaxEmissiveInstances * 16);
             device_->UnmapBuffer(instance_emissive_buffer_);
@@ -2117,16 +2222,15 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
 
 void SurfaceCachePass::CreatePipelines() {
     // --- Shader compilation helper ---
-    auto CompileComputeShader = [&](const char* name, const char* entry) -> ShaderHandle {
+    auto CompileShader = [&](const char* name, const char* entry, ShaderStage stage) -> ShaderHandle {
         auto code = LoadShaderBytecode(device_, name);
         if (code.empty()) return handles::INVALID_SHADER;
-        return device_->CreateShader(code.data(), code.size(), ShaderStage::Compute, entry);
+        const auto shader = device_->CreateShader(code.data(), code.size(), stage, entry);
+        if (shader != handles::INVALID_SHADER) owned_shaders_.push_back(shader);
+        return shader;
     };
-
-    auto CompileGraphicsShader = [&](const char* name, const char* entry, ShaderStage stage) -> ShaderHandle {
-        auto code = LoadShaderBytecode(device_, name);
-        if (code.empty()) return handles::INVALID_SHADER;
-        return device_->CreateShader(code.data(), code.size(), stage, entry);
+    auto CompileComputeShader = [&](const char* name, const char* entry) -> ShaderHandle {
+        return CompileShader(name, entry, ShaderStage::Compute);
     };
 
     const bool isVk = device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
@@ -2207,8 +2311,8 @@ void SurfaceCachePass::CreatePipelines() {
     ShaderHandle captureVS = handles::INVALID_SHADER;
     ShaderHandle captureFS = handles::INVALID_SHADER;
     if (!isVk) {
-        captureVS = CompileGraphicsShader("SurfaceCacheCapture", "surfaceCacheCaptureVS", ShaderStage::Vertex);
-        captureFS = CompileGraphicsShader("SurfaceCacheCapture", "surfaceCacheCaptureFS", ShaderStage::Pixel);
+        captureVS = CompileShader("SurfaceCacheCapture", "surfaceCacheCaptureVS", ShaderStage::Vertex);
+        captureFS = CompileShader("SurfaceCacheCapture", "surfaceCacheCaptureFS", ShaderStage::Pixel);
     }
 
     if (dilateShader == handles::INVALID_SHADER ||
@@ -3011,6 +3115,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
     u32 current_frame_index)
 {
     SurfaceCacheOutput output{};
+    cache_view_ready_ = false;
+    if (!initialized_) return output;
 
     // Phase 1d: 槽位单一事实源 DDGISlotMap.h（outIdx = writeIndex）。
     const u32 outIdx = DDGISlotsForFrame(current_frame_index).writeIndex;
@@ -3033,15 +3139,25 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
         return output;
     }
 
+    // Both LightEval variants require the complete history group. The host
+    // includes probes, reflection, WRC and diagnostic reads in this predicate.
+    const bool needsLighting = frame_data.lighting_needed || !world_lights_;
+    if (!SyncOnDemandConsumers({needsLighting, needsLighting}, current_frame_index, outIdx, 0)) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] optional atlas allocation failed";
+        return output;
+    }
+    cache_view_ready_ = true;
+
     // Import persistent lighting atlas into render graph
     auto lightingHandle = graph.ImportResource(
         "SurfaceCache_Lighting_" + std::to_string(outIdx),
         lighting_atlas_[outIdx]);
     // [E0-B 2026-09-21] nodirect 副本同帧身份——Write(UA) 声明闭环布局轮转
     //（SC 写 UA → SPGI 读 SR），避免显式 barrier 与 RG 追踪错位。
-    auto nodirectHandle = graph.ImportResource(
-        "SurfaceCache_Lighting_NoDirect_" + std::to_string(outIdx),
-        lighting_nodirect_atlas_[outIdx]);
+    RGResourceHandle nodirectHandle{};
+    if (HasOptionalAtlases())
+        nodirectHandle = graph.ImportResource("SurfaceCache_Lighting_NoDirect_" + std::to_string(outIdx),
+                                              lighting_nodirect_atlas_[outIdx]);
 
     output.lighting_atlas = lightingHandle;
     output.lighting_nodirect_atlas = nodirectHandle;
@@ -3077,17 +3193,18 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             // side name so the "SurfaceCache_Lighting_N" identity isn't shared.
             builder.Write(lightingHandle, ResourceState::UnorderedAccess);
             // [E0-B] nodirect 副本同帧 Write(UA)——LightEval 的第二个存储写。
-            builder.Write(nodirectHandle, ResourceState::UnorderedAccess);
+            if (nodirectHandle.IsValid()) builder.Write(nodirectHandle, ResourceState::UnorderedAccess);
             if (materialDependency.IsValid()) builder.Write(materialDependency, ResourceState::UnorderedAccess);
         },
 
         // ====================================================================
         // Execute lambda: merged per-card texel lighting dispatch
         // ====================================================================
-        [this, frame_data, current_frame_index, outIdx, lightingHandle](
+        [this, frame_data, current_frame_index, outIdx](
             const SurfaceCacheRGData& data, RenderGraphContext& context) {
             auto cmd = context.cmdBuffer;
             if (!cmd) return;
+            ClearNewOptionalAtlases(cmd, current_frame_index);
 
             const u32 frameIdx = DDGISlotsForFrame(current_frame_index).writeIndex;
             if (((device_->GetPlatform() == RHIPlatform::Vulkan ||
@@ -3780,62 +3897,55 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             if (page_clear_pipeline_ != handles::INVALID_PIPELINE &&
                 clearSlot.set != handles::INVALID_DESCRIPTOR_SET &&
                 card_generator_.GetAllocationEpoch() != page_clear_epoch_) {
-                // Whole allocation was repacked: reject every previous identity, not only LRU slices.
-                const std::vector<CardGenerator::EvictedRect> evicted = {{0, 0, atlas_size_, atlas_size_}};
-                if (!evicted.empty()) {
-                    std::vector<u32> rectWords;
-                    rectWords.push_back((u32)evicted.size());
-                    u32 clearTexels = 0;
-                    for (const auto& r : evicted) {
-                        rectWords.push_back(r.x); rectWords.push_back(r.y);
-                        rectWords.push_back(r.w); rectWords.push_back(r.h);
-                        clearTexels += r.w * r.h;
-                    }
-                    if (clearSlot.rects != handles::INVALID_RESOURCE)
-                        device_->DestroyBuffer(clearSlot.rects);
-                    rhi::BufferDesc rd{};
-                    rd.size = u64(rectWords.size()) * sizeof(u32);
-                    rd.type = rhi::BufferType::Structured;
-                    rd.usage = rhi::GPUMemoryUsage::Dynamic;
-                    rd.memoryUsage = rhi::GPUMemoryUsage::Dynamic;
-                    rd.structured.elementCount = (u32)rectWords.size();
-                    rd.structured.elementStride = sizeof(u32);
-                    clearSlot.rects = device_->CreateBuffer(rd);
-                    if (clearSlot.rects != handles::INVALID_RESOURCE) {
-                        if (auto* mp = static_cast<u32*>(device_->MapBuffer(clearSlot.rects))) {
-                            memcpy(mp, rectWords.data(), rd.size);
-                            device_->UnmapBuffer(clearSlot.rects);
-                        }
-                        DescriptorData pcParams[] = {
-                            {0, DescriptorType::StorageImage,  lighting_atlas_[0]},
-                            {1, DescriptorType::StorageImage,  lighting_atlas_[1]},
-                            {2, DescriptorType::StorageImage,  lighting_atlas_[2]},
-                            {3, DescriptorType::StorageImage,  lighting_nodirect_atlas_[0]},
-                            {4, DescriptorType::StorageImage,  lighting_nodirect_atlas_[1]},
-                            {5, DescriptorType::StorageImage,  lighting_nodirect_atlas_[2]},
-                            {6, DescriptorType::StorageBuffer, clearSlot.rects},
-                        };
-                        rhi::ResourceBarrier clearBarriers[6]{};
-                        for (u32 k = 0; k < 6u; ++k) {
-                            clearBarriers[k].resource = pcParams[k].resource;
-                            clearBarriers[k].beforeState = rhi::ResourceState::Unknown;
-                            clearBarriers[k].afterState = rhi::ResourceState::UnorderedAccess;
-                            clearBarriers[k].subresource = 0xFFFFFFFFu;
-                        }
-                        cmd->InsertBarrier(clearBarriers, 6);
-                        cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
-                                           AccessFlag::HostWrite, AccessFlag::ShaderRead);
-                        UpdateDescriptorSet(device_, clearSlot.set, pcParams, 7);
-                        cmd->BindComputePipeline(page_clear_pipeline_);
-                        const DescriptorSetHandle pcSets[] = { clearSlot.set };
-                        cmd->BindDescriptorSets(PipelineBindPoint::Compute, page_clear_layout_,
-                                                0, 1, pcSets, 0, nullptr);
-                        const u32 pcGroups = (clearTexels + 255) / 256;
-                        if (pcGroups > 0) cmd->Dispatch(pcGroups, 1, 1);
-                        cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
-                                           AccessFlag::ShaderWrite, AccessFlag::ShaderRead);
-                    }
+                const bool hasOptional = HasOptionalAtlases();
+                const auto words = SurfaceCacheOptionalAtlases::FullClearRects(atlas_size_, !hasOptional);
+                // Keep the prior slot intact if the replacement upload fails.
+                BufferDesc rd{};
+                rd.size = sizeof(words);
+                rd.type = BufferType::Structured;
+                rd.usage = rd.memoryUsage = GPUMemoryUsage::Dynamic;
+                rd.structured.elementCount = u32(words.size());
+                rd.structured.elementStride = sizeof(u32);
+                const auto rects = device_->CreateBuffer(rd);
+                auto* mapped = rects != handles::INVALID_RESOURCE ? device_->MapBuffer(rects) : nullptr;
+                if (!mapped) {
+                    if (rects != handles::INVALID_RESOURCE) device_->DestroyBuffer(rects);
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] page clear upload unavailable";
+                    return;
                 }
+                std::memcpy(mapped, words.data(), sizeof(words));
+                device_->UnmapBuffer(rects);
+                if (clearSlot.rects != handles::INVALID_RESOURCE) device_->DestroyBuffer(clearSlot.rects);
+                clearSlot.rects = rects;
+                DescriptorData pcParams[7]{};
+                ResourceBarrier clearBarriers[6]{};
+                for (u32 i = 0; i < 3; ++i) {
+                    pcParams[i] = {i, DescriptorType::StorageImage, lighting_atlas_[i]};
+                    // All descriptors remain valid, including on older cached
+                    // shaders that write an identical zero to the same texel.
+                    pcParams[3 + i] = {3 + i, DescriptorType::StorageImage,
+                        hasOptional ? lighting_nodirect_atlas_[i] : lighting_atlas_[i]};
+                }
+                pcParams[6] = {6, DescriptorType::StorageBuffer, rects};
+                const u32 barrierCount = hasOptional ? 6u : 3u;
+                for (u32 k = 0; k < barrierCount; ++k) {
+                    clearBarriers[k].resource = pcParams[k].resource;
+                    clearBarriers[k].beforeState = ResourceState::Unknown;
+                    clearBarriers[k].afterState = ResourceState::UnorderedAccess;
+                    clearBarriers[k].subresource = 0xFFFFFFFFu;
+                }
+                cmd->InsertBarrier(clearBarriers, barrierCount);
+                cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
+                                   AccessFlag::HostWrite, AccessFlag::ShaderRead);
+                UpdateDescriptorSet(device_, clearSlot.set, pcParams, 7);
+                cmd->BindComputePipeline(page_clear_pipeline_);
+                cmd->BindDescriptorSets(PipelineBindPoint::Compute, page_clear_layout_,
+                                        0, 1, &clearSlot.set, 0, nullptr);
+                if (hasOptional) for (u32 i = 0; i < 3; ++i)
+                    optional_atlases_.BindNoDirect(i, current_frame_index);
+                cmd->Dispatch((atlas_size_ * atlas_size_ + 255) / 256, 1, 1);
+                cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
+                                   AccessFlag::ShaderWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
                 page_clear_epoch_ = card_generator_.GetAllocationEpoch();
             }
 
@@ -4092,15 +4202,15 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     ResourceHandle matBuf  = gpuDrawCF.GetMaterialDataBuffer();
                     ResourceHandle albedoTexArr = gpuDrawCF.GetAlbedoTextureArray();
                     // Use a simple linear sampler (create if not cached)
-                    static SamplerHandle s_cf_sampler = handles::INVALID_SAMPLER;
-                    if (s_cf_sampler == handles::INVALID_SAMPLER) {
+                    if (card_fill_sampler_ == handles::INVALID_SAMPLER) {
                         SamplerDesc sd{};
                         sd.comparisonFunc = ComparisonFunc::Never;
                         sd.minFilter = FilterMode::Linear;
                         sd.magFilter = FilterMode::Linear;
                         sd.addressU = TextureAddressMode::Clamp;
                         sd.addressV = TextureAddressMode::Clamp;
-                        s_cf_sampler = device_->CreateSampler(sd);
+                        card_fill_sampler_ = device_->CreateSampler(sd);
+                        if (card_fill_sampler_ == handles::INVALID_SAMPLER) return;
                     }
 
                     DescriptorData fillParams[] = {
@@ -4117,7 +4227,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         {10, DescriptorType::StorageBuffer, instBuf},
                         {11, DescriptorType::StorageBuffer, matBuf},
                         {12, DescriptorType::SampledImage,  albedoTexArr},
-                        {13, DescriptorType::Sampler,       static_cast<ResourceHandle>(s_cf_sampler)},
+                        {13, DescriptorType::Sampler,       static_cast<ResourceHandle>(card_fill_sampler_)},
                         {16, DescriptorType::StorageImage,  emissive_atlas_},
                     };
                     DescriptorData writerParams[17];
@@ -4300,15 +4410,19 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 ResourceBarrier lb[5]{};
                 lb[0].resource = lighting_atlas_[outIdx];
                 lb[1].resource = lighting_atlas_[feedbackIdx];
-                lb[2].resource = indirect_out_tex_[outIdx];
-                lb[3].resource = lighting_nodirect_atlas_[outIdx];
-                lb[4].resource = lighting_nodirect_atlas_[feedbackIdx];
-                for (auto& b : lb) {
+                const u32 barrierCount = HasOptionalAtlases() ? 5u : 2u;
+                if (HasOptionalAtlases()) {
+                    lb[2].resource = indirect_out_tex_[outIdx];
+                    lb[3].resource = lighting_nodirect_atlas_[outIdx];
+                    lb[4].resource = lighting_nodirect_atlas_[feedbackIdx];
+                }
+                for (u32 i = 0; i < barrierCount; ++i) {
+                    auto& b = lb[i];
                     b.beforeState = ResourceState::UnorderedAccess;
                     b.afterState  = ResourceState::UnorderedAccess;
                     b.subresource = 0xFFFFFFFF;
                 }
-                cmd->InsertBarrier(lb, 5);
+                cmd->InsertBarrier(lb, barrierCount);
                 lighting_atlas_seed_mask_ |= 1u << outIdx;
 
                 ResourceBarrier srBarriers[5]{};
@@ -4798,6 +4912,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 cmd->BindComputePipeline(light_eval_pipeline_);
                 const DescriptorSetHandle sets[] = { light_eval_set_[evalSlot] };
                 cmd->BindDescriptorSets(PipelineBindPoint::Compute, light_eval_layout_, 0, 1, sets, 0, nullptr);
+                optional_atlases_.BindNoDirect(outIdx, current_frame_index);
+                optional_atlases_.BindIndirect(outIdx, current_frame_index);
 
                 u32 groups = (total_texels + 255) / 256;
                 cmd->Dispatch(groups, 1, 1);
@@ -5242,7 +5358,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             ++coneStatsFrames;
                             const u64 totalHits = ray_hits_capacity_;
                             const u64 copyBytes = totalHits * 32ull;
-                            static rhi::ResourceHandle coneStaging = rhi::handles::INVALID_RESOURCE;
+                            auto& coneStaging = cone_staging_;
                             if (coneStaging == rhi::handles::INVALID_RESOURCE) {
                                 rhi::BufferDesc cs{};
                                 cs.size = copyBytes;
@@ -5300,7 +5416,11 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         rp->sc_params.indirect_rays_per_probe = kRays;
                         rp->tile_size = kTilesEff != 0u ? kTile : 0u;
                         rp->rays_per_probe = kRays;
-                        rp->temporal_weight = 0.9f;
+                        // Frame number alone cannot prove the N-1 tile grid
+                        // belongs to a freshly reactivated generation.
+                        const bool coldHistory = optional_atlases_.ClearSet() != handles::INVALID_DESCRIPTOR_SET &&
+                            !(world_indirect_seed_mask_ & (1u << temporalPrevIdx));
+                        rp->temporal_weight = coldHistory ? 0.0f : 0.9f;
                         rp->frame_index = current_frame_index;
                         rp->lookup_count = card_generator_.GetLookupCount();
                         // B: resolve must mirror the trace's refresh schedule —
@@ -5535,6 +5655,8 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         cmd->BindComputePipeline(indirect_resolve_pipeline_);
                         const DescriptorSetHandle rsets[] = { indirect_resolve_set_[frameIdx] };
                         cmd->BindDescriptorSets(PipelineBindPoint::Compute, indirect_resolve_layout_, 0, 1, rsets, 0, nullptr);
+                        optional_atlases_.BindIndirect(outIdx, current_frame_index);
+                        optional_atlases_.BindIndirect(temporalPrevIdx, current_frame_index);
                         DispatchScNativeLabel(device_,cmd,"SC.main.resolve.base",kTilesEff,kTilesEff,1);
                         if (world_lights_ && kTilesEff) world_indirect_seed_mask_ |= 1u << outIdx;
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.IndirectResolve", "tile-radiance", indirect_tile_tex_[outIdx], false);
@@ -5644,6 +5766,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             cmd->BindComputePipeline(indirect_reconstruct_pipeline_);
                             const DescriptorSetHandle rcSets[] = { indirect_reconstruct_set_[frameIdx] };
                             cmd->BindDescriptorSets(PipelineBindPoint::Compute, indirect_reconstruct_layout_, 0, 1, rcSets, 0, nullptr);
+                            optional_atlases_.BindIndirect(outIdx, current_frame_index);
                             cmd->Dispatch(atlas_size_ / 8u, atlas_size_ / 8u, 1);
                 if (lumencompare::enabled) lumencompare::Output(device_, cmd, "SurfaceCache.IndirectReconstruct", "indirect-out", indirect_out_tex_[outIdx], false);
                             // tile textures back to UAV for next frame's resolve

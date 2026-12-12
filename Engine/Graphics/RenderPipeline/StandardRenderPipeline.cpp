@@ -6,6 +6,7 @@
 #include "Graphics/Scene/WorldSurfaceGeometry.h"
 #include "Graphics/Scene/WorldLightGrid.h"
 #include "StandardRenderPipeline.h"
+#include <exception>
 #include "Graphics/Fluid/OceanMesh.h"
 #include "Graphics/Lumen/DDGIFitGrid.h"
 #include "Graphics/RenderPipeline/RenderPasses/ForwardPass.h"
@@ -780,6 +781,11 @@ void StandardRenderPipeline::OnSceneChanged(const RenderScene& scene, bool first
     // args tell us WHY we may act (first ever bind vs live switch) but the
     // pointer identity is the actual switch test.
     if (!first_bind && last_bound_scene_ == &scene) return;
+    if (!first_bind && streaming_manager_ && track_resource_submissions_) {
+        if (!streaming_manager_->BeginSceneUnload(frameCount_, 0, 0) ||
+            !streaming_manager_->SetOnDemandPagePoolEnabled(p1_candidate_effective_.onDemandNanite, frameCount_))
+            PRIMAL_LOG_STREAM(Error, "Render") << "Nanite page pool reset failed on scene change";
+    }
 
     // A12/T0.10: the three GI caches (snapshot / DDGI probes / static probe
     // cache) previously survived scene switches untouched — old probe fields
@@ -963,7 +969,12 @@ static void ApplyGIaxes(const lumen::GIFiveAxisConfig& axes,
 StandardRenderPipeline::StandardRenderPipeline(bool vulkan_world_gi) : product_world_gi_(vulkan_world_gi) {}
 
 StandardRenderPipeline::~StandardRenderPipeline() {
-    Shutdown();
+    if (!TryShutdown()) {
+        // Destructing member owners without a completion witness would recycle
+        // in-flight GPU resources. Recoverable hosts must use TryShutdown first.
+        PRIMAL_LOG_STREAM(Error, "Render") << "Pipeline destroyed with unconfirmed graphics use";
+        std::terminate();
+    }
 }
 
 bool StandardRenderPipeline::Initialize(RHIDeviceBase* device) {
@@ -1035,8 +1046,14 @@ bool StandardRenderPipeline::Initialize(RHIDeviceBase* device) {
     return true;
 }
 
-void StandardRenderPipeline::Shutdown() {
-    if (!device_) return;
+void StandardRenderPipeline::Shutdown() { (void)TryShutdown(); }
+
+bool StandardRenderPipeline::TryShutdown() {
+    if (!device_) return true;
+    if (!DrainResourceSubmissions() || (streaming_manager_ && !streaming_manager_->Shutdown())) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "Pipeline shutdown deferred while resource use is pending";
+        return false;
+    }
     if (s_instance == this) s_instance = nullptr;
     if (deferred_samples_ != handles::INVALID_RESOURCE) {
         device_->WaitIdle();
@@ -1065,6 +1082,7 @@ void StandardRenderPipeline::Shutdown() {
     }
     renderGraph_.reset();
     device_ = nullptr;
+    return true;
 }
 
 // ============================================================================
@@ -1796,13 +1814,103 @@ void StandardRenderPipeline::UpdateSettings(const RenderPipelineSettings& settin
     render_height_ = static_cast<u32>(logical_height_ * settings_.quality.render_scale * s_renderScaleEnv);
 }
 
+void StandardRenderPipeline::RefreshCandidateReceipt() {
+    p1_candidate_effective_.onDemandSurfaceCache =
+        surface_cache_pass_ && surface_cache_pass_->IsOnDemandAtlasesEnabled();
+    p1_candidate_effective_.onDemandNanite =
+        streaming_manager_ && streaming_manager_->IsOnDemandPagePoolEnabled();
+    p1_switch_receipt_ = rhi::MakeP1SwitchReceipt(p1_candidate_requested_, p1_candidate_effective_);
+}
+
+void StandardRenderPipeline::SetP1CandidateConfig(const rhi::P1LifecycleConfig& requested) {
+    p1_candidate_requested_ = requested;
+    if (track_resource_submissions_) {
+        if (surface_cache_pass_)
+            surface_cache_pass_->SetOnDemandAtlasesEnabled(requested.onDemandSurfaceCache);
+        if (streaming_manager_ && requested.onDemandNanite != streaming_manager_->IsOnDemandPagePoolEnabled() &&
+            (!DrainResourceSubmissions() ||
+             !streaming_manager_->SetOnDemandPagePoolEnabled(requested.onDemandNanite, frameCount_))) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "Page pool policy change failed, preserving previous policy";
+        }
+    }
+    RefreshCandidateReceipt();
+}
+
+void StandardRenderPipeline::PublishResourceCompletion() {
+    const u64 completed = resource_submissions_.Completed();
+    if (surface_cache_pass_) surface_cache_pass_->OnFrameSlotCompleted(completed, frameCount_);
+    if (streaming_manager_) streaming_manager_->OnFenceCompleted(completed, frameCount_);
+}
+
+void StandardRenderPipeline::PollResourceSubmissions(u32 slot) {
+    recorded_surface_cache_ = false;
+    if (track_resource_submissions_ && resource_submissions_.Poll(device_->FrameSlotCompletions(), slot))
+        PublishResourceCompletion();
+}
+
+bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence, bool submitted) {
+    if (!submitted && device_ && device_->GetPlatform() == RHIPlatform::D3D12) {
+        // ExecuteCommandLists precedes Signal. A failed Signal cannot prove that
+        // the GPU did not consume the recording. Never recycle it speculatively.
+        uncertain_submission_ = true;
+        uncertain_slot_ = slot;
+        if (!DrainResourceSubmissions()) return false;
+    } else if (!submitted) {
+        if (streaming_manager_) streaming_manager_->CancelDraw(slot);
+        recorded_surface_cache_ = false;
+        return false;
+    }
+    if (!submitted || !track_resource_submissions_) return submitted;
+    const u64 ticket = resource_submissions_.Commit(device_->FrameSlotCompletions(), slot);
+    if (!ticket) return false;
+    latest_graphics_fence_ = fence;
+    if (recorded_surface_cache_ && surface_cache_pass_)
+        surface_cache_pass_->RecordLedgerLastUseSubmit(frameCount_, slot, ticket);
+    recorded_surface_cache_ = false;
+    RefreshCandidateReceipt();
+    return !streaming_manager_ || streaming_manager_->OnDrawSubmitted(frameCount_, slot, ticket);
+}
+
+bool StandardRenderPipeline::DrainResourceSubmissions() {
+    if (uncertain_submission_) {
+        if (!device_ || !device_->WaitIdleConfirmed()) return false;
+        if (streaming_manager_) streaming_manager_->CancelDraw(uncertain_slot_);
+        uncertain_submission_ = recorded_surface_cache_ = false;
+        if (resource_submissions_.CompleteLatest(resource_submissions_.Submitted(), true))
+            PublishResourceCompletion();
+        return true;
+    }
+    if (!track_resource_submissions_ && surface_cache_pass_ && frameCount_ != 0 &&
+        device_ && (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
+                    device_->GetPlatform() == rhi::RHIPlatform::Metal ||
+                    device_->GetPlatform() == rhi::RHIPlatform::D3D12))
+        return device_->WaitIdleConfirmed();
+    if (!resource_submissions_.Pending()) return true;
+    if (!device_ || latest_graphics_fence_ == handles::INVALID_SYNC) return false;
+    const u64 ticket = resource_submissions_.Submitted();
+    if (!resource_submissions_.CompleteLatest(ticket, device_->WaitForSync(latest_graphics_fence_, 30000)))
+        return false;
+    PublishResourceCompletion();
+    return true;
+}
+
 bool StandardRenderPipeline::ApplyConfigChanges() {
     if (!settings_dirty_) return false;
+    // A quality rebuild tears down the dependent DDGI/WRC passes as well.
+    // Keep the complete previous generation on a timeout and retry next frame.
+    if (!DrainResourceSubmissions()) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "Lumen rebuild deferred while graphics work is pending";
+        return false;
+    }
     settings_dirty_ = false;
 
     if (subsystems_initialized_) {
         ShutdownLumenPasses();
+        sc_registration_done_ = false;
+        sc_registration_deferred_frames_ = 0;
+        if (scene_snapshot_) scene_snapshot_->MarkFullRebuild();
         InitializeLumenPasses();
+        RefreshCandidateReceipt();
     }
 
     // B2（plan §6.2）：froxel fog 运行时开关/生命周期。Initialize 只在创建时
@@ -2079,6 +2187,18 @@ void StandardRenderPipeline::SelfLoadPipelineShaders() {
         << "[Pipeline] self-loaded pipeline shaders: " << loaded << "/9" << std::endl;
 }
 
+bool StandardRenderPipeline::NeedsSurfaceLighting() const {
+    if (NeedsGlossyProbeIrradiance() || NeedsWorldRadianceCache()) return true;
+    const char* noDirect = std::getenv("PRIMAL_SPGI_SC_NODIRECT");
+    return (noDirect && std::strcmp(noDirect, "1") == 0) ||
+           std::getenv("DDGI_SC_COMPONENTS") || std::getenv("DDGI_SC_WRITER_SNAPSHOT") ||
+           std::getenv("SC_DUMP_CARDS") || std::getenv("SC_VIS_DUMP") ||
+           std::getenv("SC_DEPTH_STATS") || std::getenv("SC_RAY_ORACLE_PREFIX") ||
+           (std::getenv("LUMEN_COMPARE_DIR") &&
+            (lumencompare::Selected("SurfaceCache.Shadow") || lumencompare::Selected("SurfaceCache.IndirectTrace") ||
+             lumencompare::Selected("SurfaceCache.IndirectResolve") || lumencompare::Selected("SurfaceCache.IndirectReconstruct")));
+}
+
 bool StandardRenderPipeline::NeedsWorldRadianceCache() const {
     // Only the optional screen probes, offscreen specular, or probe diagnostics consume WRC.
     // The near/far DDGI gather remains active and supplies independent glossy irradiance.
@@ -2263,21 +2383,17 @@ void StandardRenderPipeline::InitializeSubsystems() {
         gpuDraw.SetHZBSystem(hzb_system_.get());
         culling_pipeline_->SetHZBSystem(hzb_system_.get());
 
-        // Streaming manager — wire shared ledger before Initialize so legacy
-        // eager page-pool allocation is observable (P1 step ①, both candidates off).
-        streaming_manager_ = new nanite::NaniteStreamingManager();
         nanite::NaniteStreamingConfig streamCfg{};
-        streamCfg.on_demand_page_pool = p1_candidate_effective_.onDemandNanite;
-        streaming_manager_->SetResourceLedger(&resource_ledger_);
-        streaming_manager_->SetOnDemandPagePoolRequested(p1_candidate_requested_.onDemandNanite);
-        streaming_manager_->Initialize(device_, streamCfg);
-        p1_switch_receipt_ = rhi::MakeP1SwitchReceipt(p1_candidate_requested_, p1_candidate_effective_);
-        PRIMAL_LOG_STREAM(Info, "Render")
-            << "[P1] nanite_on_demand requested=" << (p1_candidate_requested_.onDemandNanite ? 1 : 0)
-            << " effective=" << (p1_candidate_effective_.onDemandNanite ? 1 : 0)
-            << " page_pool_allocated=" << (streaming_manager_->IsPagePoolAllocated() ? 1 : 0)
-            << " gen=" << streaming_manager_->GetPagePoolGeneration()
-            << std::endl;
+        streamCfg.on_demand_page_pool = track_resource_submissions_ && p1_candidate_requested_.onDemandNanite;
+        streamCfg.enable_meshlet_page_draw = track_resource_submissions_ && meshlet_page_draw_;
+        auto manager = std::make_unique<nanite::NaniteStreamingManager>();
+        manager->SetResourceLedger(&resource_ledger_);
+        if (manager->Initialize(device_, streamCfg)) {
+            streaming_manager_ = manager.release();
+        } else {
+            PRIMAL_LOG_STREAM(Error, "Render") << "Nanite streaming initialization failed, using global meshlets";
+        }
+        RefreshCandidateReceipt();
     }
 
     // Resource manager (needed by RenderSceneSnapshot::ExtractSceneData)
@@ -2680,7 +2796,8 @@ void StandardRenderPipeline::ShutdownSubsystems() {
     if (color_history_) { color_history_->Shutdown(); color_history_.reset(); }
     if (depth_history_) { depth_history_->Shutdown(); depth_history_.reset(); }
     if (hzb_system_) { hzb_system_->Shutdown(); hzb_system_.reset(); }
-    if (streaming_manager_) { streaming_manager_->Shutdown(); delete streaming_manager_; streaming_manager_ = nullptr; }
+    delete streaming_manager_;
+    streaming_manager_ = nullptr;
 
     // Shutdown singletons (must happen before device shutdown)
     if (culling_pipeline_) { culling_pipeline_->Shutdown(); culling_pipeline_ = nullptr; }
@@ -3288,7 +3405,7 @@ void StandardRenderPipeline::InitializeLumenPasses() {
     if (settings_.quality.enable_surface_cache) {
         surface_cache_pass_ = std::make_unique<lumen::SurfaceCachePass>();
         surface_cache_pass_->SetResourceLedger(&resource_ledger_);
-        surface_cache_pass_->SetOnDemandAtlasesEnabled(p1_candidate_effective_.onDemandSurfaceCache);
+        surface_cache_pass_->SetOnDemandAtlasesEnabled(track_resource_submissions_ && p1_candidate_requested_.onDemandSurfaceCache);
         if (!surface_cache_pass_->Initialize(device_, config, world_lights_enabled_, world_shadow_pages_ != 0)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[Lumen] Surface Cache init failed" << std::endl;
             surface_cache_pass_.reset();
@@ -3299,7 +3416,7 @@ void StandardRenderPipeline::InitializeLumenPasses() {
             surface_cache_pass_->SetOfflineSDFSource(offline_sdf_texture_,
                 offline_sdf_origin_, offline_sdf_extent_, offline_sdf_resolution_, offline_sdf_signed_);
         }
-        p1_switch_receipt_ = rhi::MakeP1SwitchReceipt(p1_candidate_requested_, p1_candidate_effective_);
+        RefreshCandidateReceipt();
         if (surface_cache_pass_) {
             const auto& scStats = resource_ledger_.GetOwnerStats(rhi::ResourceOwner::SurfaceCache);
             PRIMAL_LOG_STREAM(Info, "Render")
@@ -4648,6 +4765,7 @@ bool StandardRenderPipeline::ResolvePassDebugViewSource(
             const ResourceHandle tex =
                 surface_cache_pass_->GetIndirectOutTexture(static_cast<u32>(frameCount_));
             if (tex == handles::INVALID_RESOURCE) return false;
+            recorded_surface_cache_ = true;
             out_source = graph.ImportResource("PassDebug_SCIndirect", tex);
             break;
         }
@@ -4819,7 +4937,8 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                     : nanite::CullingResults{};
 
                 gpuDraw.Execute(cmd, *data.scene_snapshot, data.view_matrix, data.proj_matrix,
-                                cullingResults, static_cast<u32>(data.frame_count), data.buffer_index);
+                                cullingResults, static_cast<u32>(data.frame_count), data.buffer_index,
+                                meshlet_page_draw_ ? data.streaming_manager : nullptr);
 
                 // GPUDrivenDraw creates/rebuilds its borrowed geometry here;
                 // rebind every actual DDGI volume before any DDGI graph pass
@@ -5327,7 +5446,8 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         {
             lumen::SurfaceCacheFrameData frameDataGi = frameData;
             frameDataGi.gi_frame = giFrame;
-            frameDataGi.lighting_needed = NeedsGlossyProbeIrradiance() || NeedsWorldRadianceCache();
+            frameDataGi.lighting_needed = NeedsSurfaceLighting();
+            recorded_surface_cache_ = true;
             const auto scOut = surface_cache_pass_->AddPass(graph, RGResourceHandle{}, nullLightBuf,
                                                             frameDataGi, static_cast<u32>(frameCount_));
             // T1.1 (C2): reuse the producer's own RG identity instead of
@@ -7076,6 +7196,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     SyncHandle signalFence)
 {
     cpu_stall_audit::Scope cpuRender("render.with_command_buffer");
+    if (uncertain_submission_ && !DrainResourceSubmissions()) return;
+    PollResourceSubmissions(bufferIndex);
     CaptureWorldLights(scene);
     if(VarianceFenceRequested(device_)) {
         const auto varianceCommand=(cmd && cmd==rhi::GetCommandBuffer(cmdHandle) && cmd->GetType()==rhi::CommandQueueType::Graphics)
@@ -7123,7 +7245,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     auto startTime = std::chrono::high_resolution_clock::now();
     if (!device_ || !cmd || !renderGraph_) return;
 
-    ApplyConfigChanges();
+    if (settings_dirty_ && !ApplyConfigChanges()) return;
 
     u32 cbIdx = bufferIndex;
     // Render-space coordinates. The last two cover bright regions of the frozen
@@ -7877,7 +7999,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             : nanite::CullingResults{};
         cpu_stall_audit::Scope phase("render.gpu_draw_record");
         gpuDraw.Execute(cmd, *scene_snapshot_, view_matrix_, proj_matrix_,
-                        cullingResults, static_cast<u32>(frameCount_), cbIdx);
+                        cullingResults, static_cast<u32>(frameCount_), cbIdx,
+                        meshlet_page_draw_ ? streaming_manager_ : nullptr);
         // RenderWithCommandBuffer bypasses BuildRenderGraph's NaniteSceneRender
         // callback.  Refresh the opt-in child at the same point here, after
         // GPUDrivenDraw has created/rebuilt its real borrowed buffers and before
@@ -8326,7 +8449,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             {
                 lumen::SurfaceCacheFrameData frameDataGi = frameData;
                 frameDataGi.gi_frame = giFrameT;
-                frameDataGi.lighting_needed = NeedsGlossyProbeIrradiance() || NeedsWorldRadianceCache();
+                frameDataGi.lighting_needed = NeedsSurfaceLighting();
+                recorded_surface_cache_ = true;
                 const auto scOut = surface_cache_pass_->AddPass(graph, RGResourceHandle{}, nullLightBuf, frameDataGi, static_cast<u32>(frameCount_));
                 // T1.1 (C2): producer's RG identity — see BuildRenderGraph twin.
                 scLightingRG = scOut.lighting_atlas;
@@ -9820,7 +9944,9 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
         target_height_ = targetDesc.size.y;
     }
 
-    ApplyConfigChanges();
+    if (uncertain_submission_ && !DrainResourceSubmissions()) return;
+    PollResourceSubmissions(cbIdx);
+    if (settings_dirty_ && !ApplyConfigChanges()) return;
     UpdatePerFrame(scene, view);
 
     // --- Editor mode: lightweight forward rendering ---
@@ -9916,12 +10042,15 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
             deferred_module_->GetOutputTexture(cbIdx), cmd, static_cast<u32>(frameCount_));
     }
 
-    cmd->End();
-
     QueueSubmitInfo submitInfo{};
     submitInfo.cmdBuffer = cmdHandle;
     submitInfo.signalFence = signalFence;
-    device_->Submit(submitInfo);
+    const bool submitted = cmd->End() && device_->Submit(submitInfo);
+    if (!CommitResourceSubmission(cbIdx, signalFence, submitted)) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "Graphics submission or lifetime tracking failed";
+        if (!submitted && !uncertain_submission_) device_->DestroyCommandBuffer(cmdHandle);
+        return;
+    }
 
     // T4.6.5 part 24.6 (B8 fix): wait for cmd buffer completion before
     // destroying. Submit returns immediately while the GPU is still
@@ -9930,7 +10059,14 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
     // cascades into GPU lost. WaitForCompletion is a no-op on Metal/Dawn
     // (their cmd buffers don't expose per-buffer fences this way) but is
     // required on Vulkan.
-    cmd->WaitForCompletion();
+    const bool waited = cmd->WaitForCompletion();
+    if (!waited && device_->GetPlatform() == RHIPlatform::Vulkan && !device_->WaitIdleConfirmed()) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "Vulkan command completion unconfirmed, retaining command buffer";
+        return;
+    }
+    if (track_resource_submissions_ && device_->GetPlatform() == rhi::RHIPlatform::Vulkan &&
+        resource_submissions_.CompleteLatest(resource_submissions_.Submitted(), waited))
+        PublishResourceCompletion();
 
     const auto& cmdStats = cmd->GetStats();
     stats_.drawCallCount = cmdStats.drawCallCount;

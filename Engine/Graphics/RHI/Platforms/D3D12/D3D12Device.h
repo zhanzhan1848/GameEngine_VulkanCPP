@@ -173,6 +173,7 @@ protected:
     bool initializeImpl();
     void shutdownImpl();
     void waitIdleImpl() const;
+    bool WaitIdleConfirmed() const override;
     void beginFrameImpl();
     void endFrameImpl();
     void presentImpl();

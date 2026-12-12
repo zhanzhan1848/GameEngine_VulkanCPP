@@ -4,6 +4,7 @@
 #include "QualifiedLegacyNormalSigns.h"
 #include "GPUCullingPipeline.h"
 #include "NaniteResourceManager.h"
+#include "NaniteStreamingManager.h"
 #include "HZBSystem.h"
 #include "MeshletSynthesis.h"
 #include "VisibilityBufferSystem.h"
@@ -2515,6 +2516,7 @@ void GPUDrivenDrawPipeline::UpdateGeometryData(const RenderSceneSnapshot& scene_
     // meshlets so ExecuteShadowCulling can do CPU frustum culling without
     // touching the GPU buffer.
     cpu_meshlet_cache_ = std::move(mergedMeshlets);
+    ++meshlet_revision_;
 
     // Meshlet data quality checks removed - not needed for debugging material mapping
 
@@ -2881,7 +2883,8 @@ bool GPUDrivenDrawPipeline::Execute(rhi::RHICommandBuffer* cmd_buffer,
                                    const math::m4x4& projection_matrix,
                                    const CullingResults& culling_results,
                                    u32 frame_index,
-                                   u32 buffer_index) {
+                                   u32 buffer_index,
+                                   NaniteStreamingManager* streaming) {
     if (!initialized_) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Not initialized" << std::endl;
         return false;
@@ -2977,9 +2980,23 @@ bool GPUDrivenDrawPipeline::Execute(rhi::RHICommandBuffer* cmd_buffer,
         return false;
     }
 
+    // Optional page workload: the same packed headers and exact descriptor
+    // range feed both raster stages. Unsupported requests keep the global SSBO.
+    rhi::DescriptorBufferInfo meshlets{global_meshlet_buffer_, 0, ~0ULL};
+    NaniteStreamingManager* pageOwner = nullptr;
+    if (streaming && streaming->GetConfig().enable_meshlet_page_draw && cpu_cluster_meshlets_valid_ &&
+        !scene_snapshot.GetInstanceData().empty() && cpu_meshlet_cache_.size() == total_meshlet_count_) {
+        const auto page = streaming->RecordMeshletPage(*cmd_buffer, scene_snapshot.GetInstanceData()[0].geometry_id,
+            meshlet_revision_, {cpu_meshlet_cache_.data(), cpu_meshlet_cache_.size()}, frame_index, buffer_index);
+        if (page.buffer != rhi::handles::INVALID_RESOURCE) {
+            meshlets = page;
+            pageOwner = streaming;
+        }
+    }
+
     // Stage 2: Visibility Buffer
     if (!Stage2_VisibilityBuffer(cmd_buffer, scene_snapshot, view_matrix, projection_matrix,
-                                  culling_results, frame_index, buffer_index)) {
+                                  culling_results, frame_index, buffer_index, meshlets, pageOwner)) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Visibility Buffer failed" << std::endl;
         return false;
     }
@@ -2992,7 +3009,8 @@ bool GPUDrivenDrawPipeline::Execute(rhi::RHICommandBuffer* cmd_buffer,
     // background blue).
     if (render_mode_ != GPURenderMode::VisibilityBufferOnly) {
         // Stage 3: GPU Draw Calls
-        if (!Stage3_GPUDrawCalls(cmd_buffer, scene_snapshot, culling_results, results_, frame_index, buffer_index)) {
+        if (!Stage3_GPUDrawCalls(cmd_buffer, scene_snapshot, culling_results, results_, frame_index, buffer_index,
+                                meshlets, pageOwner)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] GPU Draw Calls failed" << std::endl;
             return false;
         }
@@ -3125,7 +3143,9 @@ bool GPUDrivenDrawPipeline::Stage2_VisibilityBuffer(rhi::RHICommandBuffer* cmd_b
                                                     const math::m4x4& projection_matrix,
                                                     const CullingResults& culling_results,
                                                     u32 frame_index,
-                                                    u32 buffer_index) {
+                                                    u32 buffer_index,
+                                                    const rhi::DescriptorBufferInfo& meshletInfo,
+                                                    NaniteStreamingManager* pageOwner) {
     (void)view_matrix;
     (void)projection_matrix;
 
@@ -3234,7 +3254,6 @@ bool GPUDrivenDrawPipeline::Stage2_VisibilityBuffer(rhi::RHICommandBuffer* cmd_b
 
     // 3. Write descriptor set every frame (8 bindings) into the per-frame set.
     rhi::DescriptorBufferInfo cbInfo{ visFrame.visibility_cb, 0, ~0ULL };
-    rhi::DescriptorBufferInfo meshletInfo{ global_meshlet_buffer_, 0, ~0ULL };
     rhi::DescriptorBufferInfo meshletVertsInfo{ global_meshlet_vertices_buffer_, 0, ~0ULL };
     rhi::DescriptorBufferInfo meshletTrisInfo{ global_meshlet_triangles_buffer_, 0, ~0ULL };
     rhi::DescriptorBufferInfo positionsInfo{ global_vertex_buffer_, 0, ~0ULL };
@@ -3312,6 +3331,7 @@ bool GPUDrivenDrawPipeline::Stage2_VisibilityBuffer(rhi::RHICommandBuffer* cmd_b
                                     0, 1, dsHandles, 0, nullptr);
 
     cmd_buffer->DrawIndirect(indirectBuffer, 0, 1);
+    if (pageOwner) pageOwner->RecordPageDraw(buffer_index);
     cmd_buffer->EndRenderPass();
 
     return true;
@@ -3322,7 +3342,9 @@ bool GPUDrivenDrawPipeline::Stage3_GPUDrawCalls(rhi::RHICommandBuffer* cmd_buffe
                                                  const CullingResults& culling_results,
                                                  const GPUDrawResults& intermediate_results,
                                                  u32 frame_index,
-                                                 u32 buffer_index) {
+                                                 u32 buffer_index,
+                                                 const rhi::DescriptorBufferInfo& meshletBufferInfo,
+                                                 NaniteStreamingManager* pageOwner) {
     (void)intermediate_results;
 
 
@@ -3457,7 +3479,6 @@ bool GPUDrivenDrawPipeline::Stage3_GPUDrawCalls(rhi::RHICommandBuffer* cmd_buffe
 
     // Update Descriptor Set with Global Buffers
     rhi::DescriptorBufferInfo globalConstInfo{ cameraConstBuffer, 0, sizeof(DrawConstants) };
-    rhi::DescriptorBufferInfo meshletBufferInfo{ global_meshlet_buffer_, 0, ~0ULL };
     rhi::DescriptorBufferInfo meshletVerticesInfo{ global_meshlet_vertices_buffer_, 0, ~0ULL };
     rhi::DescriptorBufferInfo meshletTrianglesInfo{ global_meshlet_triangles_buffer_, 0, ~0ULL };
     rhi::DescriptorBufferInfo positionBufferInfo{ global_vertex_buffer_, 0, ~0ULL };
@@ -3612,6 +3633,7 @@ bool GPUDrivenDrawPipeline::Stage3_GPUDrawCalls(rhi::RHICommandBuffer* cmd_buffe
 
     if (indirectBuffer != rhi::handles::INVALID_RESOURCE) {
         cmd_buffer->DrawIndirect(indirectBuffer, 0, 1);
+        if (pageOwner) pageOwner->RecordPageDraw(buffer_index);
         results_.total_draw_calls = 1;
     } else {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDraw] ERROR: No valid indirect buffer available!" << std::endl;

@@ -2,8 +2,8 @@
 #include "Engine/Common/PrimitiveTypes.h"
 #include "Engine/Common/Id.h"
 #include "Engine/Graphics/Nanite/NaniteStreamingManager.h"
-#include "Engine/Graphics/Nanite/NaniteResourceManager.h"
 #include "Engine/Graphics/RHI/Core/RHIDevice.h"
+#include "Engine/Graphics/RHI/Core/RHICommand.h"
 #include <iostream>
 #include <vector>
 #include <cstring>
@@ -17,12 +17,12 @@ using Engine::Test::TestSuite;
 using Engine::Test::TestCase;
 
 namespace {
-    static int g_dummy_resource_manager = 0;
-    
     void SetupMockResourceManager(NaniteStreamingManager& manager) {
-        manager.SetNaniteResourceManager(
-            reinterpret_cast<NaniteResourceManager*>(&g_dummy_resource_manager)
-        );
+        manager.SetClusterSource([](void*, primal::id::id_type, u32 index, rhi::RHIMeshlet& header) {
+            header.triangle_count = index + 1;
+            header.vertex_count = 3;
+            return true;
+        }, nullptr);
     }
 }
 
@@ -32,6 +32,8 @@ public:
     uint64_t nextBufferHandle_ = 2000;
     rhi::DeviceInfo deviceInfo_;
     bool valid_ = true;
+    u32 failAt{}, createCalls{};
+    bool failUpload{}, doubleDestroy{};
     rhi::RHIGarbageCollector gc_;
 
     MockRHIDeviceForStreaming() {
@@ -65,6 +67,7 @@ public:
     rhi::RHISwapChain* CreateSwapChain(const rhi::SwapChainDesc&) override { return nullptr; }
     void DestroySwapChain(rhi::RHISwapChain*) override {}
     rhi::ResourceHandle CreateBuffer(const rhi::BufferDesc& desc) override {
+        if (++createCalls == failAt) return rhi::handles::INVALID_RESOURCE;
         rhi::ResourceHandle handle = (rhi::ResourceHandle)++nextBufferHandle_;
         bufferStorage_[(uint64_t)handle].resize(desc.size);
         return handle;
@@ -79,7 +82,7 @@ public:
     rhi::CommandBufferHandle CreateCommandBuffer(rhi::CommandQueueType) override { return rhi::handles::INVALID_COMMAND_BUFFER; }
     void DestroyCommandBuffer(rhi::CommandBufferHandle) override {}
     void DestroyBuffer(rhi::ResourceHandle handle) override {
-        bufferStorage_.erase((uint64_t)handle);
+        if (!bufferStorage_.erase((uint64_t)handle)) doubleDestroy = true;
     }
     void DestroyTexture(rhi::ResourceHandle) override {}
     void DestroyShader(rhi::ShaderHandle) override {}
@@ -92,12 +95,22 @@ public:
         return nullptr;
     }
     void UnmapBuffer(rhi::ResourceHandle) override {}
+    bool UpdateBufferData(rhi::ResourceHandle h, const void* data, u64 size, u64 offset) override {
+        auto* dst = MapBuffer(h, offset, size);
+        if (!dst || failUpload) return false;
+        std::memcpy(dst, data, size);
+        return true;
+    }
     double GetTimestampPeriod() const override { return 1.0; }
     rhi::RHIGarbageCollector& GetGarbageCollector() override { return gc_; }
     // stale-test port: pure virtuals added to RHIDeviceBase after the Dawn era
     void SetBufferDirtySize(rhi::ResourceHandle, u64) override {}
     rhi::RHIPlatform GetPlatform() const override { return rhi::RHIPlatform::Unknown; }
 };
+
+namespace {
+    bool ProcessAndComplete(NaniteStreamingManager& manager, MockRHIDeviceForStreaming& device, u64 frame);
+}
 
 bool test_streaming_manager_initialization() {
     MockRHIDeviceForStreaming device;
@@ -160,7 +173,7 @@ bool test_lru_eviction_correctness() {
     for (u32 i = 0; i < 10; ++i) {
         manager.RequestCluster(1, i, 100 - i, camera_pos);
     }
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     manager.UpdateLRU(1, camera_pos);
     manager.Shutdown();
     std::cout << "  PASSED: LRU eviction correctness test\n";
@@ -184,7 +197,7 @@ bool test_cluster_residency_bitmap() {
     }
     primal::math::v3 camera_pos{0.0f, 0.0f, 0.0f};
     manager.RequestCluster(1, 0, 100, camera_pos);
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     if (!manager.IsClusterResident(1, 0)) {
         std::cout << "  FAILED: Cluster should be resident after loading\n";
         manager.Shutdown();
@@ -210,7 +223,7 @@ bool test_max_requests_per_frame_limit() {
     for (u32 i = 0; i < 20; ++i) {
         manager.RequestCluster(1, i, i, camera_pos);
     }
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     const StreamingStats& stats = manager.GetStats();
     manager.Shutdown();
     std::cout << "  PASSED: Max requests per frame limit test\n";
@@ -347,7 +360,7 @@ bool test_eviction_at_threshold() {
     for (u32 i = 0; i < 3; ++i) {
         manager.RequestCluster(1, i, 100 - i, camera_pos);
     }
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     
     manager.UpdateLRU(1, camera_pos);
     
@@ -389,13 +402,13 @@ bool test_lru_ordering_correctness() {
     for (u32 i = 0; i < 4; ++i) {
         manager.RequestCluster(1, i, 100, camera_pos);
     }
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     
     manager.RequestCluster(1, 2, 200, camera_pos);
     manager.RequestCluster(1, 3, 200, camera_pos);
     
     manager.RequestCluster(1, 4, 100, camera_pos);
-    manager.ProcessRequests(4);
+    if (!ProcessAndComplete(manager, device, 4)) return false;
     manager.UpdateLRU(4, camera_pos);
     
     const StreamingStats& stats = manager.GetStats();
@@ -437,7 +450,7 @@ bool test_max_requests_limit_enforcement() {
         manager.RequestCluster(1, i, i, camera_pos);
     }
     
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     
     const StreamingStats& stats_after = manager.GetStats();
     
@@ -486,7 +499,7 @@ bool test_statistics_tracking() {
     manager.RequestCluster(1, 0, 100, camera_pos);
     manager.RequestCluster(1, 1, 90, camera_pos);
     manager.RequestCluster(1, 2, 80, camera_pos);
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     
     const StreamingStats& after_load = manager.GetStats();
     
@@ -532,7 +545,7 @@ bool test_pool_usage_tracking() {
     
     manager.RequestCluster(1, 0, 100, camera_pos);
     manager.RequestCluster(1, 1, 90, camera_pos);
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     
     manager.UpdateLRU(1, camera_pos);
     
@@ -632,7 +645,7 @@ bool test_empty_pool_handling() {
     primal::math::v3 camera_pos{0.0f, 0.0f, 0.0f};
     
     manager.RequestCluster(1, 0, 100, camera_pos);
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     
     if (!manager.IsClusterResident(1, 0)) {
         std::cout << "  FAILED: First cluster should be resident\n";
@@ -641,7 +654,7 @@ bool test_empty_pool_handling() {
     }
     
     manager.RequestCluster(1, 1, 90, camera_pos);
-    manager.ProcessRequests(2);
+    if (!ProcessAndComplete(manager, device, 2)) return false;
     
     const StreamingStats& stats = manager.GetStats();
     if (stats.eviction_count == 0) {
@@ -670,7 +683,7 @@ bool test_residency_bitmap_manipulation() {
     primal::math::v3 camera_pos{0.0f, 0.0f, 0.0f};
     
     manager.RequestCluster(1, 0, 100, camera_pos);
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     
     if (!manager.IsClusterResident(1, 0)) {
         std::cout << "  FAILED: Cluster should be resident after loading\n";
@@ -696,7 +709,7 @@ bool test_resource_manager_dependency() {
     
     primal::math::v3 camera_pos{0.0f, 0.0f, 0.0f};
     manager.RequestCluster(1, 0, 100, camera_pos);
-    manager.ProcessRequests(1);
+    if (!ProcessAndComplete(manager, device, 1)) return false;
     
     if (manager.IsClusterResident(1, 0)) {
         std::cout << "  FAILED: Cluster should not load without resource manager\n";
@@ -709,8 +722,429 @@ bool test_resource_manager_dependency() {
     return true;
 }
 
+namespace {
+using namespace primal::graphics::rhi;
+
+class StreamingCommands : public RHICommandBuffer {
+public:
+    MockRHIDeviceForStreaming& mock;
+    u32 copies{};
+    bool hostBarrier{}, vertexBarrier{};
+
+    explicit StreamingCommands(MockRHIDeviceForStreaming& device) : RHICommandBuffer(device, CommandQueueType::Graphics), mock(device) {}
+    void BeginRenderPass(const RenderPassDesc& desc) override {}
+    void BeginRenderPass(RenderPassHandle renderPass) override {}
+    void EndRenderPass() override {}
+    void SetViewport(const ViewportDesc& viewport) override {}
+    void SetScissor(const Rect& scissor) override {}
+    void BindGraphicsPipeline(PipelineHandle pipeline) override {}
+    void BindVertexBuffers(uint32_t firstSlot, uint32_t slotCount, const ResourceHandle* buffers, const uint64_t* offsets) override {}
+    void BindIndexBuffer(ResourceHandle buffer, DataFormat format, uint64_t offset) override {}
+    void BindDescriptorSets(PipelineBindPoint bindPoint, PipelineLayoutHandle pipelineLayout, uint32_t firstSet, uint32_t setCount, const DescriptorSetHandle* descriptorSets, uint32_t dynamicOffsetCount, const uint32_t* dynamicOffsets) override {}
+    void Draw(uint32_t vertexCount, uint32_t startVertex, uint32_t instanceCount, uint32_t startInstance) override {}
+    void DrawIndexed(uint32_t indexCount, uint32_t startIndex, uint32_t baseVertex, uint32_t instanceCount, uint32_t startInstance) override {}
+    void DrawIndirect(ResourceHandle buffer, uint64_t offset, uint32_t drawCount) override {}
+    void BindComputePipeline(PipelineHandle pipeline) override {}
+    void Dispatch(uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) override {}
+    void DispatchIndirect(ResourceHandle buffer, uint64_t offset) override {}
+    void CopyBuffer(ResourceHandle src, ResourceHandle dst, u64 srcOffset, u64 dstOffset, u64 size) override {
+        auto& from = mock.bufferStorage_.at(src);
+        auto& to = mock.bufferStorage_.at(dst);
+        if (hostBarrier && srcOffset + size <= from.size() && dstOffset + size <= to.size()) {
+            std::memcpy(to.data() + dstOffset, from.data() + srcOffset, size);
+            ++copies;
+        }
+    }
+    void CopyBufferToTexture(ResourceHandle srcBuffer, ResourceHandle dstTexture, const BufferTextureCopyRegion* regions, uint32_t regionCount) override {}
+    void CopyTextureToBuffer(ResourceHandle srcTexture, ResourceHandle dstBuffer, const BufferTextureCopyRegion* regions, uint32_t regionCount) override {}
+    void BlitTexture(ResourceHandle src, ResourceHandle dst, const TextureBlitRegion* regions, uint32_t regionCount, FilterMode filter) override {}
+    void GenerateMipmaps(ResourceHandle texture) override {}
+    void InsertBarrier(const ResourceBarrier* barriers, uint32_t barrierCount) override {}
+    void WriteTimestamp(QueryPoolHandle queryPool, uint32_t queryIndex) override {}
+    void ResetQueryPool(QueryPoolHandle,uint32_t,uint32_t) override {}
+    void PushConstants(PipelineLayoutHandle layout, ShaderStage stageFlags,
+                               uint32_t offset, uint32_t size, const void* pValues) override {}
+    void SetComputeBytes(uint32_t index, const void* data, uint32_t size) override {}
+    void MemoryBarrier(PipelineStage src, PipelineStage dst, AccessFlag write, AccessFlag read) override {
+        if (src == PipelineStage::Host && dst == PipelineStage::Transfer &&
+            write == AccessFlag::HostWrite && read == AccessFlag::TransferRead) hostBarrier = true;
+        if (copies && src == PipelineStage::Transfer && dst == PipelineStage::VertexShader &&
+            write == AccessFlag::TransferWrite && read == AccessFlag::ShaderRead) vertexBarrier = true;
+    }
+    bool Initialize() override { return true; }
+protected:
+    bool resetImpl() override { return true; }
+    bool beginImpl() override { return true; }
+    bool endImpl() override { return true; }
+    bool submitImpl(uint32_t waitFlags) override { return true; }
+    bool waitForCompletionImpl() override { return true; }
+};
+
+bool ProcessAndComplete(NaniteStreamingManager& manager, MockRHIDeviceForStreaming& device, u64 frame) {
+    StreamingCommands commands(device);
+    if (!commands.Begin()) return false;
+    if (!manager.ProcessRequests(frame, commands, 0)) return true;
+    if (!commands.End() || !commands.Submit() || !manager.OnDrawSubmitted(frame, 0, frame) ||
+        !commands.WaitForCompletion()) return false;
+    manager.OnFenceCompleted(frame, frame);
+    return true;
+}
+
+TestResult TestP1QueuedRequests() {
+    MockRHIDeviceForStreaming device;
+    NaniteStreamingManager manager;
+    NaniteStreamingConfig config{};
+    config.page_pool_size_bytes = 512;
+    config.page_size_bytes = 256;
+    config.max_requests_per_frame = 2;
+    config.on_demand_page_pool = true;
+    TEST_ASSERT(manager.Initialize(&device, config), "initialize on demand");
+    SetupMockResourceManager(manager);
+    StreamingCommands commands(device);
+    manager.RequestCluster(7, 1, 10, {});
+    manager.RequestCluster(7, 2, 20, {});
+    manager.RequestCluster(7, 3, 30, {});
+    manager.RequestCluster(7, 1, 40, {});
+    manager.ProcessRequests(1);
+    const auto& stats = manager.GetStats();
+    TEST_ASSERT(!manager.ProcessRequests(1, commands, 1) && stats.pending_requests_count == 3 &&
+                !manager.IsPagePoolAllocated(), "deduplicate and retain until recording");
+    TEST_ASSERT(commands.Begin() && manager.ProcessRequests(2, commands, 1) && commands.copies == 2 &&
+                !manager.IsClusterResident(7, 1) && !stats.current_resident_clusters &&
+                !manager.ProcessRequests(2, commands, 1), "record once without claiming residency");
+    manager.CancelDraw(1);
+    TEST_ASSERT(commands.Reset() && commands.Begin() && stats.pending_requests_count == 3 &&
+                device.bufferStorage_.size() == 6, "cancellation releases staging and preserves requests");
+    device.failUpload = true;
+    TEST_ASSERT(!manager.ProcessRequests(3, commands, 1) && stats.pending_requests_count == 3,
+                "failed staging retains requests");
+    device.failUpload = false;
+    TEST_ASSERT(manager.ProcessRequests(4, commands, 1) && commands.End() && commands.Submit() &&
+                manager.OnDrawSubmitted(4, 1, 8), "resubmit batch");
+    TEST_ASSERT(manager.IsClusterResident(7, 1) && manager.IsClusterResident(7, 3) &&
+                !manager.IsClusterResident(7, 2) && stats.pending_requests_count == 1 &&
+                !stats.submitted_page_draws && device.bufferStorage_.size() == 8, "priority, cap and staging lifetime");
+    manager.UpdateLRU(5, {});
+    TEST_ASSERT(!stats.total_clusters_evicted && !manager.Shutdown() && commands.WaitForCompletion(),
+                "unconfirmed pages cannot be reused");
+    manager.OnFenceCompleted(8, 5);
+    TEST_ASSERT(!manager.VerifyPagePayloadForDraw(7, 1, 8) && device.bufferStorage_.size() == 6 &&
+                ProcessAndComplete(manager, device, 9) && manager.IsClusterResident(7, 2) &&
+                !stats.pending_requests_count && stats.total_clusters_evicted == 1,
+                "upload alone is not a draw, reuse slots only after completion");
+    TEST_ASSERT(manager.Shutdown() && device.bufferStorage_.empty() && !device.doubleDestroy, "clean batch shutdown");
+    return TestResult::Passed;
+}
+
+TestResult TestP1FailureAndRetry() {
+    MockRHIDeviceForStreaming device;
+    NaniteStreamingManager manager;
+    NaniteStreamingConfig config{};
+    config.page_pool_size_bytes = 512;
+    config.page_size_bytes = 256;
+    config.enable_meshlet_page_draw = true;
+    for (u32 n = 1; n <= 6; ++n) {
+        device.failAt = device.createCalls + n;
+        TEST_ASSERT(!manager.Initialize(&device, config), "injected initialization failure");
+        TEST_ASSERT(device.bufferStorage_.empty() && !device.doubleDestroy, "partial rollback");
+    }
+    TEST_ASSERT(manager.Initialize(&device, config) && manager.IsPagePoolAllocated(), "retry eager");
+    TEST_ASSERT(manager.SetOnDemandPagePoolEnabled(true, 1) && !manager.IsPagePoolAllocated(), "switch idle to lazy");
+    device.failAt = device.createCalls + 1;
+    TEST_ASSERT(!manager.SetOnDemandPagePoolEnabled(false, 2) && manager.IsOnDemandPagePoolEnabled() &&
+                !manager.WasOnDemandPagePoolRequested(), "failed fallback preserves effective policy");
+    TEST_ASSERT(manager.SetOnDemandPagePoolEnabled(false, 3) && manager.IsPagePoolAllocated(), "retry old policy");
+    TEST_ASSERT(manager.BeginSceneUnload(4, 1, 0) && manager.SetOnDemandPagePoolEnabled(false, 5) &&
+                manager.IsPagePoolAllocated(), "reenable old policy at scene binding");
+    TEST_ASSERT(manager.Shutdown() && device.bufferStorage_.empty(), "eager shutdown");
+    config.on_demand_page_pool = true;
+    TEST_ASSERT(manager.Initialize(&device, config) && !manager.IsPagePoolAllocated(), "retry lazy");
+    StreamingCommands commands(device);
+    TEST_ASSERT(commands.Begin(), "begin graphics recording");
+    RHIMeshlet headers[9]{};
+    headers[0].triangle_count = 10;
+    TEST_ASSERT(manager.RecordMeshletPage(commands, 1, 1, headers, 0, 0).buffer == handles::INVALID_RESOURCE &&
+                !manager.IsPagePoolAllocated(), "oversized payload should not allocate");
+    std::span<const RHIMeshlet> source(headers, 1);
+    device.failAt = device.createCalls + 1;
+    TEST_ASSERT(manager.RecordMeshletPage(commands, 1, 1, source, 1, 0).buffer == handles::INVALID_RESOURCE &&
+                !manager.IsPagePoolAllocated(), "pool failure must not publish");
+    device.failUpload = true;
+    TEST_ASSERT(manager.RecordMeshletPage(commands, 1, 1, source, 2, 0).buffer == handles::INVALID_RESOURCE &&
+                !manager.IsClusterResident(1, 0), "staging failure must not publish");
+    device.failUpload = false;
+    auto page = manager.RecordMeshletPage(commands, 1, 1, source, 3, 0);
+    TEST_ASSERT(page.buffer != handles::INVALID_RESOURCE && !manager.IsClusterResident(1, 0),
+                "unsubmitted copy must not publish");
+    TEST_ASSERT(!manager.BeginSceneUnload(3, 0, 0) && !manager.Shutdown(), "retain unsubmitted recording");
+    manager.CancelDraw(0);
+    TEST_ASSERT(!manager.IsClusterResident(1, 0), "cancellation must roll back page");
+    page = manager.RecordMeshletPage(commands, 1, 1, source, 4, 0);
+    TEST_ASSERT(page.buffer != handles::INVALID_RESOURCE && manager.OnDrawSubmitted(4, 0, 9), "retry page upload");
+    manager.OnFenceCompleted(9, 5);
+    TEST_ASSERT(!manager.VerifyMeshletTableForDraw(1, 9), "copy alone cannot prove a draw");
+    TEST_ASSERT(manager.Shutdown() && device.bufferStorage_.empty() && !device.doubleDestroy, "drain retry");
+    return TestResult::Passed;
+}
+
+TestResult TestContiguousMeshletTables() {
+    MockRHIDeviceForStreaming device;
+    NaniteStreamingManager manager;
+    NaniteStreamingConfig config{};
+    config.page_size_bytes = 256;
+    config.page_pool_size_bytes = 5 * config.page_size_bytes;
+    config.on_demand_page_pool = config.enable_meshlet_page_draw = true;
+    TEST_ASSERT(manager.Initialize(&device, config), "initialize table test");
+    SetupMockResourceManager(manager);
+    manager.RequestCluster(9, 0, 10, {});
+    TEST_ASSERT(ProcessAndComplete(manager, device, 1), "upload independent local cluster zero");
+    ClusterPageInfo local{}, table{};
+    TEST_ASSERT(manager.GetPageInfo(9, 0, local) && local.page_count == 1 && local.source_revision == 0 &&
+                manager.IsClusterResident(9, 0) && !manager.GetMeshletTableInfo(9, table),
+                "cluster zero is not a merged table");
+    manager.RequestCluster(9, 1, 50, {});
+    StreamingCommands commands(device);
+    TEST_ASSERT(commands.Begin(), "begin merged table recording");
+    RHIMeshlet headers[5]{};
+    headers[4].triangle_count = 13;
+    const auto first = manager.RecordMeshletPage(commands, 9, 7, headers, 2, 0);
+    TEST_ASSERT(first.buffer != handles::INVALID_RESOURCE && first.offset == 512 && first.range == sizeof(headers) &&
+                manager.GetMeshletTableInfo(9, table) && table.page_count == 2 && table.source_revision == 7 &&
+                !manager.GetPageInfo(primal::id::invalid_id, 9, table) && commands.copies == 1 &&
+                manager.GetStats().logical_page_alloc_count == 3, "one copy spans two consecutive pages");
+    const auto& pool = device.bufferStorage_.at(first.buffer);
+    TEST_ASSERT(!std::memcmp(pool.data() + first.offset, headers, sizeof(headers)), "tail header crosses page boundary");
+    manager.RecordPageDraw(0);
+    TEST_ASSERT(manager.OnDrawSubmitted(2, 0, 11), "submit first table draw");
+    const auto repeat = manager.RecordMeshletPage(commands, 9, 7, headers, 3, 1);
+    TEST_ASSERT(repeat.offset == first.offset && repeat.buffer == first.buffer && commands.copies == 1,
+                "same packing reuses both pages");
+    manager.RecordPageDraw(1);
+    TEST_ASSERT(manager.OnDrawSubmitted(3, 1, 12), "repeat extends the span lifetime");
+    const auto oldDigest = table.payload_checksum;
+    headers[4].triangle_count = 15;
+    const auto next = manager.RecordMeshletPage(commands, 9, 8, headers, 4, 2);
+    TEST_ASSERT(next.buffer == first.buffer && next.offset == 0 && next.range == sizeof(headers) &&
+                manager.GetMeshletTableInfo(9, table) && table.payload_checksum != oldDigest &&
+                manager.GetStats().pending_requests_count == 1 && manager.IsClusterResident(9, 0) &&
+                manager.GetStats().logical_page_alloc_count == 5 && commands.copies == 2,
+                "a new packing retains in-flight pages and independent queue state");
+    TEST_ASSERT(!std::memcmp(pool.data() + next.offset, headers, sizeof(headers)) &&
+                std::memcmp(pool.data() + first.offset, headers, sizeof(headers)), "old span remains unchanged");
+    manager.RecordPageDraw(2);
+    TEST_ASSERT(manager.OnDrawSubmitted(4, 2, 13), "submit second table");
+    manager.OnFenceCompleted(11, 5);
+    TEST_ASSERT(!manager.VerifyMeshletTableForDraw(9, 11) && !manager.VerifyPagePayloadForDraw(9, 0, 11),
+                "neither a stale draw nor cluster zero proves the new table");
+    manager.OnFenceCompleted(12, 6);
+    TEST_ASSERT(ProcessAndComplete(manager, device, 14) && manager.IsClusterResident(9, 1) &&
+                manager.GetPageInfo(9, 0, table) && table.page_index == local.page_index &&
+                manager.VerifyMeshletTableForDraw(9, 14) && !manager.VerifyPagePayloadForDraw(9, 0, 14),
+                "cluster uploads can reuse a retired span without certifying an unrelated draw");
+    TEST_ASSERT(manager.Shutdown() && device.bufferStorage_.empty() && !device.doubleDestroy, "drain shared pool");
+    return TestResult::Passed;
+}
+
+TestResult TestMeshletSpanBoundaries() {
+    MockRHIDeviceForStreaming device;
+    NaniteStreamingManager manager;
+    NaniteStreamingConfig config{};
+    config.page_size_bytes = 256;
+    config.page_pool_size_bytes = 2 * config.page_size_bytes + 64;
+    config.on_demand_page_pool = config.enable_meshlet_page_draw = true;
+    TEST_ASSERT(manager.Initialize(&device, config), "initialize two full pages and an unusable tail");
+    StreamingCommands commands(device);
+    TEST_ASSERT(commands.Begin(), "begin boundary recording");
+    RHIMeshlet headers[9]{};
+    const auto record = [&](u32 count, u64 revision) {
+        return manager.RecordMeshletPage(commands, 5, revision, {headers, count}, 1, 0);
+    };
+    TEST_ASSERT(record(9, 1).buffer == handles::INVALID_RESOURCE && !manager.IsPagePoolAllocated(),
+                "partial trailing bytes do not form a page");
+    device.failUpload = true;
+    TEST_ASSERT(record(8, 1).buffer == handles::INVALID_RESOURCE && !commands.copies,
+                "failed upload releases every reserved page");
+    device.failUpload = false;
+    const auto exact = record(8, 1);
+    TEST_ASSERT(exact.buffer != handles::INVALID_RESOURCE && exact.offset == 0 && exact.range == 512,
+                "exact fit after failure");
+    manager.CancelDraw(0);
+    const auto retry = record(5, 1);
+    TEST_ASSERT(retry.buffer == exact.buffer && retry.range == 320 && commands.copies == 2,
+                "cancel releases the full span and binds only payload bytes on retry");
+    manager.RecordPageDraw(0);
+    TEST_ASSERT(manager.OnDrawSubmitted(1, 0, 5), "submit both pages");
+    TEST_ASSERT(record(5, 2).buffer == handles::INVALID_RESOURCE && commands.copies == 2,
+                "insufficient space falls back without overwriting an in-flight revision");
+    manager.OnFenceCompleted(4, 2);
+    TEST_ASSERT(record(5, 2).buffer == handles::INVALID_RESOURCE, "stale completion cannot free part of a span");
+    manager.OnFenceCompleted(5, 3);
+    TEST_ASSERT(record(5, 2).buffer == exact.buffer && commands.copies == 3,
+                "the matching ticket releases both pages");
+    manager.CancelDraw(0);
+    TEST_ASSERT(manager.Shutdown() && device.bufferStorage_.empty() && !device.doubleDestroy, "no leaked spans");
+
+    // Mirror the hardware smoke's small pages. Two free pages at offsets
+    // 192 and 448 cannot satisfy even one aligned merged-table binding.
+    config.page_size_bytes = sizeof(RHIMeshlet);
+    config.page_pool_size_bytes = 512;
+    TEST_ASSERT(manager.Initialize(&device, config), "initialize small pages");
+    const auto upper = record(3, 1);
+    TEST_ASSERT(upper.offset == 256 && upper.range == 192 && manager.OnDrawSubmitted(5, 0, 6),
+                "reserve a nonzero aligned start");
+    const auto lower = manager.RecordMeshletPage(commands, 6, 1, {headers, 3}, 6, 1);
+    TEST_ASSERT(lower.offset == 0 && lower.range == 192 && manager.OnDrawSubmitted(6, 1, 7),
+                "reserve a disjoint aligned run in a fragmented free list");
+    TEST_ASSERT(manager.RecordMeshletPage(commands, 7, 1, {headers, 1}, 7, 2).buffer == handles::INVALID_RESOURCE,
+                "never publish an unaligned storage descriptor");
+    manager.OnFenceCompleted(7, 8);
+    TEST_ASSERT(manager.Shutdown() && device.bufferStorage_.empty() && !device.doubleDestroy, "small page shutdown");
+    return TestResult::Passed;
+}
+
+TestResult TestLargeMeshletTableReuse() {
+    MockRHIDeviceForStreaming device;
+    NaniteStreamingManager manager;
+    NaniteStreamingConfig config{};
+    config.page_pool_size_bytes = 2 * config.page_size_bytes;
+    config.on_demand_page_pool = config.enable_meshlet_page_draw = true;
+    TEST_ASSERT(manager.Initialize(&device, config), "initialize at production page size");
+    StreamingCommands commands(device);
+    TEST_ASSERT(commands.Begin(), "begin large table recording");
+    primal::utl::vector<RHIMeshlet> headers;
+    headers.resize(config.page_size_bytes / sizeof(RHIMeshlet) + 1);
+    headers.back().triangle_count = 16;
+    const std::span<const RHIMeshlet> source(headers.data(), headers.size());
+    for (u64 frame = 1; frame <= 20; ++frame) {
+        manager.UpdateLRU(frame, {});
+        const auto table = manager.RecordMeshletPage(commands, 23, 1, source, frame, 0);
+        TEST_ASSERT(table.buffer != handles::INVALID_RESOURCE && table.range == config.page_size_bytes + sizeof(RHIMeshlet) &&
+                    !table.offset && commands.copies == 1 && manager.GetStats().logical_page_alloc_count == 2,
+                    "a hot table remains cached above the LRU water mark");
+        manager.RecordPageDraw(0);
+        TEST_ASSERT(manager.OnDrawSubmitted(frame, 0, frame), "submit reused table");
+        manager.OnFenceCompleted(frame, frame);
+    }
+    TEST_ASSERT(!manager.GetStats().page_fallback_count && manager.GetStats().submitted_page_draws == 20 &&
+                manager.Shutdown() && !device.doubleDestroy && device.bufferStorage_.empty(), "large table lifetime");
+    return TestResult::Passed;
+}
+
+TestResult TestInFlightSceneRebind() {
+    for (const bool lazy : {false, true}) {
+        MockRHIDeviceForStreaming device;
+        RHIResourceLedger ledger;
+        NaniteStreamingManager manager;
+        manager.SetResourceLedger(&ledger);
+        NaniteStreamingConfig config{};
+        config.page_pool_size_bytes = config.page_size_bytes = 256;
+        config.enable_meshlet_page_draw = true;
+        config.on_demand_page_pool = lazy;
+        TEST_ASSERT(manager.Initialize(&device, config), "initialize first scene");
+        StreamingCommands first(device), second(device);
+        RHIMeshlet headers[1]{};
+        headers[0].triangle_count = 3;
+        TEST_ASSERT(first.Begin(), "begin old scene");
+        const auto old = manager.RecordMeshletPage(first, 17, 1, headers, 1, 0);
+        TEST_ASSERT(old.buffer != handles::INVALID_RESOURCE && !manager.BeginSceneUnload(1, 0, 0),
+                    "unsubmitted recording still blocks scene change");
+        manager.RecordPageDraw(0);
+        TEST_ASSERT(first.End() && first.Submit() && manager.OnDrawSubmitted(1, 0, 41), "submit old scene");
+        const auto& owner = ledger.GetOwnerStats(ResourceOwner::Nanite);
+        TEST_ASSERT(manager.BeginSceneUnload(2, 0, 0) && owner.retiringHandles == 1 && !owner.liveHandles,
+                    "detach old pool while graphics work is pending");
+        TEST_ASSERT(!manager.SetOnDemandPagePoolEnabled(!lazy, 2) && manager.IsOnDemandPagePoolEnabled() == lazy,
+                    "an actual policy change still requires completion");
+        if (!lazy) {
+            device.failAt = device.createCalls + 1;
+            TEST_ASSERT(!manager.SetOnDemandPagePoolEnabled(false, 2) && !manager.IsPagePoolAllocated() &&
+                        owner.createFailureCount == 1 && device.bufferStorage_.count(old.buffer),
+                        "failed eager rebind leaves the old generation protected");
+        }
+        TEST_ASSERT(manager.SetOnDemandPagePoolEnabled(lazy, 2) && manager.IsPagePoolAllocated() == !lazy &&
+                    owner.liveHandles == (lazy ? 0u : 1u) && owner.retiringHandles == 1,
+                    "rebind same policy before the previous scene completes");
+        TEST_ASSERT(second.Begin(), "begin next scene");
+        headers[0].triangle_count = 7;
+        const auto next = manager.RecordMeshletPage(second, 17, 2, headers, 2, 1);
+        TEST_ASSERT(next.buffer != handles::INVALID_RESOURCE && next.buffer != old.buffer &&
+                    manager.GetPagePoolGeneration() == 2 && owner.peakInFlightBytes == 512,
+                    "new scene owns a distinct pool");
+        manager.RecordPageDraw(1);
+        TEST_ASSERT(second.End() && second.Submit() && manager.OnDrawSubmitted(2, 1, 43), "submit next scene");
+        manager.OnFenceCompleted(40, 3);
+        TEST_ASSERT(device.bufferStorage_.count(old.buffer) && device.bufferStorage_.count(next.buffer) &&
+                    first.WaitForCompletion(), "an earlier completion does not retire the old pool");
+        manager.OnFenceCompleted(41, 4);
+        TEST_ASSERT(!owner.retiringHandles && !device.bufferStorage_.count(old.buffer) &&
+                    device.bufferStorage_.count(next.buffer) && !manager.Shutdown() && second.WaitForCompletion(),
+                    "old ticket only retires the old generation");
+        manager.OnFenceCompleted(43, 5);
+        TEST_ASSERT(manager.Shutdown() && device.bufferStorage_.empty() && !device.doubleDestroy &&
+                    !owner.liveHandles && !owner.retiringHandles, "both generations drained");
+    }
+    return TestResult::Passed;
+}
+
+TestResult TestP1PageLifetime() {
+    MockRHIDeviceForStreaming device;
+    NaniteStreamingManager manager;
+    RHIResourceLedger ledger;
+    manager.SetResourceLedger(&ledger);
+    NaniteStreamingConfig config{};
+    config.page_pool_size_bytes = config.page_size_bytes = 256;
+    config.on_demand_page_pool = config.enable_meshlet_page_draw = true;
+    TEST_ASSERT(manager.Initialize(&device, config), "initialize");
+    StreamingCommands commands(device);
+    TEST_ASSERT(commands.Begin(), "begin graphics recording");
+    RHIMeshlet headers[2]{};
+    headers[1].triangle_count = 49;
+    const auto first = manager.RecordMeshletPage(commands, 19, 1, headers, 1, 1);
+    TEST_ASSERT(first.buffer != handles::INVALID_RESOURCE && first.range == sizeof(headers) &&
+                !std::memcmp(device.bufferStorage_.at(first.buffer).data() + first.offset, headers, sizeof(headers)) &&
+                commands.hostBarrier && commands.vertexBarrier, "copy and visibility barriers");
+    manager.RecordPageDraw(1);
+    TEST_ASSERT(!manager.OnDrawSubmitted(1, 0, 10) && manager.OnDrawSubmitted(1, 1, 10), "match submitting slot");
+    TEST_ASSERT(!manager.VerifyMeshletTableForDraw(19, 10), "unconfirmed completion");
+    TEST_ASSERT(!manager.SetOnDemandPagePoolEnabled(false, 1) && manager.IsOnDemandPagePoolEnabled(),
+                "cannot switch while submitted work is unconfirmed");
+    manager.UpdateLRU(2, {});
+    const auto same = manager.RecordMeshletPage(commands, 19, 1, headers, 2, 2);
+    TEST_ASSERT(first.buffer == same.buffer && same.offset == first.offset && commands.copies == 1, "reuse protected page");
+    manager.RecordPageDraw(2);
+    TEST_ASSERT(!manager.OnDrawSubmitted(2, 2, 10) && manager.OnDrawSubmitted(2, 2, 20), "monotonic submission");
+    TEST_ASSERT(manager.BeginSceneUnload(3, 0, 1), "first unload");
+    headers[1].triangle_count = 75;
+    const auto second = manager.RecordMeshletPage(commands, 19, 2, headers, 3, 0);
+    TEST_ASSERT(second.buffer != handles::INVALID_RESOURCE && first.buffer != second.buffer &&
+                manager.GetPagePoolGeneration() == 2 && commands.copies == 2, "new generation with all slots available");
+    manager.RecordPageDraw(0);
+    TEST_ASSERT(manager.OnDrawSubmitted(3, 0, 30) && manager.BeginSceneUnload(4, 1, 30), "second unload");
+    const auto& owner = ledger.GetOwnerStats(ResourceOwner::Nanite);
+    TEST_ASSERT(owner.retiringHandles == 2 && owner.liveHandles == 0 && owner.peakInFlightBytes == 512,
+                "both generations retained");
+    manager.OnFenceCompleted(10, 5);
+    TEST_ASSERT(!manager.Shutdown() && device.bufferStorage_.count(first.buffer), "last use protects first generation");
+    manager.OnFenceCompleted(20, 6);
+    TEST_ASSERT(!device.bufferStorage_.count(first.buffer) && device.bufferStorage_.count(second.buffer) &&
+                owner.retiringHandles == 1, "retire exactly one old generation");
+    manager.OnFenceCompleted(30, 7);
+    TEST_ASSERT(!owner.retiringHandles && !ledger.GetGlobalStats().physicalFreeBytes,
+                "drained handles are not proof of a heap release");
+    TEST_ASSERT(manager.Shutdown() && !device.doubleDestroy && device.bufferStorage_.empty(), "clean shutdown");
+    return TestResult::Passed;
+}
+} // namespace
+
 int main() {
     TestSuite suite("NaniteStreamingManager");
+    suite.AddTestCase(TestCase("P1QueuedRequests", TestP1QueuedRequests));
+    suite.AddTestCase(TestCase("P1FailureAndRetry", TestP1FailureAndRetry));
+    suite.AddTestCase(TestCase("P1InFlightSceneRebind", TestInFlightSceneRebind));
+    suite.AddTestCase(TestCase("P1ContiguousMeshletTables", TestContiguousMeshletTables));
+    suite.AddTestCase(TestCase("P1MeshletSpanBoundaries", TestMeshletSpanBoundaries));
+    suite.AddTestCase(TestCase("P1LargeMeshletTableReuse", TestLargeMeshletTableReuse));
+    suite.AddTestCase(TestCase("P1PageLifetime", TestP1PageLifetime));
     
     suite.AddTestCase(TestCase("Initialization", []() -> TestResult {
         return test_streaming_manager_initialization() ? TestResult::Passed : TestResult::Failed;

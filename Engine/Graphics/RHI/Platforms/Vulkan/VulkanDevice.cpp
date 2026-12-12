@@ -322,6 +322,11 @@ void VulkanDevice::waitIdleImpl() const {
         hangdiag::ReportDeviceLost("VulkanDevice::WaitIdle", lastWaitIdleResult_.load());
 }
 
+bool VulkanDevice::WaitIdleConfirmed() const {
+    waitIdleImpl();
+    return GetLastWaitIdleResult() == VK_SUCCESS;
+}
+
 void VulkanDevice::beginFrameImpl() {
     currentFrameIndex_.store((currentFrameIndex_.load() + 1) % desc_.maxFramesInFlight);
     // R10 taskC：诊断帧计数（仅 PRIMAL_VK_HANG_DIAG=1 时递增/打印）。

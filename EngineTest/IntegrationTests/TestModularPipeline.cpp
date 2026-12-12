@@ -1,5 +1,7 @@
 #include "TestModularPipeline.h"
+#include "ResourceLifetimeCapture.h"
 #include "Engine/Graphics/RenderPipeline/RenderPasses/PostProcess/TAAPass.h"
+#include "Engine/Graphics/Utils/ShaderRegistry.h"
 #include "SponzaReference.h"
 #include "Graphics/Lumen/GIDebugParams.h"
 #include "Engine/Common/CommonHeaders.h"
@@ -55,6 +57,14 @@ Engine_Test::Engine_Test()
 // Texture loading helpers (from TestNaniteStreamingPipeline)
 // ============================================================================
 namespace {
+    std::string SponzaAssetDirectory() {
+        const char* overrideDir = std::getenv("PRIMAL_TEST_ASSET_DIR");
+        const auto directory = overrideDir && *overrideDir
+            ? std::filesystem::path(overrideDir)
+            : std::filesystem::path(__FILE__).parent_path().parent_path() / "assets";
+        return (directory / "").string();
+    }
+
     uint16_t FloatToHalf(float value) {
         uint32_t bits;
         std::memcpy(&bits, &value, sizeof(bits));
@@ -266,6 +276,10 @@ bool TestModularPipeline::InitializeDevice() {
         return false;
     }
     device_.reset(metalDevice);
+    if (std::getenv("PRIMAL_P1_TRACE")) {
+        PRIMAL_LOG_STREAM(Info, "Render") << "[MetalSponza] device="
+            << device_->GetDeviceInfo().deviceName << std::endl;
+    }
 
     // Register device so content system can create textures via RHI
     u32 devId = rhi::g_deviceManager.RegisterDevice(device_.get());
@@ -287,14 +301,11 @@ bool TestModularPipeline::InitializeDevice() {
 }
 
 bool TestModularPipeline::CompileShaders() {
-    std::string testShaderPath;
-    auto cwd = std::filesystem::current_path();
-    auto candidate = cwd / "shaders";
-    if (std::filesystem::exists(candidate)) {
-        testShaderPath = candidate.string() + "/";
-    } else {
-        testShaderPath = "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/shaders/";
-    }
+    const auto candidate = std::filesystem::current_path() / "shaders";
+    const char* shaderRoot = std::getenv("PRIMAL_SHADER_ROOT");
+    const std::string testShaderPath = (!shaderRoot || !*shaderRoot) && std::filesystem::is_directory(candidate)
+        ? candidate.string() + "/"
+        : utils::ShaderRegistry::ResolveShaderPath("EngineTest/shaders/");
 
     auto CompileOne = [&](const shader_file_info& info) -> ShaderHandle {
         primal::utl::vector<std::wstring> extraArgs;
@@ -359,13 +370,12 @@ bool TestModularPipeline::CompileShaders() {
     auto bv = Get(kBlitVS);           check(bv, "blit_vs");
     auto bp = Get(kBlitPS);           check(bp, "blit_ps");
     auto sf = Get(kShadowFilter);     check(sf, "shadow_filter");
+    const auto engineLumenDir = utils::ShaderRegistry::ResolveShaderPath("Engine/Graphics/Metal/shaders/Lumen/");
 #ifdef TEST_METAL_GI_FUSION
     // Compile the gather from the ENGINE Metal Lumen tree — this test exists
     // to validate that shader's alignment with the Vulkan gather path.
     ShaderHandle gg = handles::INVALID_SHADER;
     {
-        const std::string engineLumenDir =
-            "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/Engine/Graphics/Metal/shaders/Lumen/";
         primal::utl::vector<std::wstring> noArgs;
         auto compiled = compile_shader(kGIGather, engineLumenDir.c_str(), noArgs);
         if (compiled) {
@@ -384,8 +394,6 @@ bool TestModularPipeline::CompileShaders() {
     // behaviour (EngineTest/shaders/DDGIGIGather.metal).
     ShaderHandle gg = handles::INVALID_SHADER;
     if (const char* gatherOverride = std::getenv("PRIMAL_GATHER")) {
-        const std::string engineLumenDir =
-            "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/Engine/Graphics/Metal/shaders/Lumen/";
         shader_file_info info = kGIGather;
         info.file_name = gatherOverride;
         primal::utl::vector<std::wstring> noArgs;
@@ -437,6 +445,13 @@ bool TestModularPipeline::InitializePipeline() {
         << std::getenv("PRIMAL_DDGI_GATHER_BASE") << " divisor="
         << std::getenv("PRIMAL_DDGI_GATHER_BASE_DIV") << std::endl;
     pipeline_ = std::make_unique<StandardRenderPipeline>();
+    primal::test::LifetimeCapture().Configure(*pipeline_, *device_, [](
+        RHIDeviceBase& base, std::ostream& out, const ResourceLedgerEvent* event) {
+        if (event || base.GetPlatform() != RHIPlatform::Metal) return;
+        if (auto* native = static_cast<MetalDevice&>(base).GetNativeDevice())
+            out << ",\"metal_current_allocated_bytes\":" << native->currentAllocatedSize()
+                << ",\"metal_recommended_working_set_bytes\":" << native->recommendedMaxWorkingSetSize();
+    });
     if (!pipeline_->Initialize(device_.get())) {
         std::cerr << "[TestModularPipeline] Failed to initialize StandardRenderPipeline" << std::endl;
         return false;
@@ -456,10 +471,10 @@ bool TestModularPipeline::InitializePipeline() {
     // parity poisoned hollow architecture). PGSDFC02 cache records the
     // encoding; v3 cache name tracks the v5 asset generation.
     {
-        const std::string sdfCache =
-            "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/Sponza_global_sdf.v3.cache";
-        const std::string pipeModelPath =
-            "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/Sponza_pipeline_signed_v5.model";
+        const char* cacheOverride = std::getenv("PRIMAL_SDF_CACHE_PATH");
+        const std::string sdfCache = cacheOverride && *cacheOverride
+            ? cacheOverride : SponzaAssetDirectory() + "Sponza_global_sdf.v3.cache";
+        const std::string pipeModelPath = SponzaAssetDirectory() + "Sponza_pipeline_signed_v5.model";
         offline_sdf_merger_ = new primal::graphics::nanite::OfflineSDFMerger();
         if (!offline_sdf_merger_->LoadFromCache(device_.get(), sdfCache.c_str())) {
             u32 sdfCount = offline_sdf_merger_->LoadFromPipelineModel(pipeModelPath.c_str(), /*signed_encoding=*/true);
@@ -677,8 +692,7 @@ void TestModularPipeline::SetupCamera() {
 }
 
 bool TestModularPipeline::InitializeIBL() {
-    const std::string hdrPath =
-        "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/textures/hdr/sunset.hdr";
+    const std::string hdrPath = SponzaAssetDirectory() + "textures/hdr/sunset.hdr";
     int hdrWidth = 0;
     int hdrHeight = 0;
     int hdrChannels = 0;
@@ -805,7 +819,7 @@ bool TestModularPipeline::InitializeIBL() {
 // ============================================================================
 
 bool TestModularPipeline::LoadMaterialTextures() {
-    std::string assetBaseDir = "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/";
+    const std::string assetBaseDir = SponzaAssetDirectory();
 
     // Texture arrays require equal dimensions. Match Vulkan's fallback
     // semantics while retaining this test's established 1024x1024 array size.
@@ -968,7 +982,7 @@ void TestModularPipeline::RegisterSceneCardsWithSurfaceCache() {
 }
 
 bool TestModularPipeline::LoadSponzaScene() {
-    std::string baseDir = "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/";
+    const std::string baseDir = SponzaAssetDirectory();
     // Render the exact same scene payload as TestVulkanSponzaRenderGraph. The
     // much larger pipeline model remains the offline-SDF source only.
     const char* requestedModel = std::getenv("PRIMAL_TEST_MODEL");
@@ -1223,6 +1237,7 @@ void TestModularPipeline::Run() {
         }
     }
     const u32 capturedPipelineFrame = static_cast<u32>(pipeline_->GetFrameCount());
+    primal::test::LifetimeCapture().BeforeRender(*pipeline_);
     pipeline_->RenderWithCommandBuffer(
         scene_, view_, captureTarget != handles::INVALID_RESOURCE ? captureTarget : backBuffer, outputDesc,
         cmd, bufferIndex, cmdHandle, signalFence);
@@ -1240,6 +1255,7 @@ void TestModularPipeline::Run() {
         std::_Exit(7);
     }
 
+    primal::test::LifetimeCapture().AfterSubmit(*pipeline_, bufferIndex, signalFence, true);
     renderSystem_.EndFrame();
 
     frameCount_++;
@@ -1350,6 +1366,7 @@ void TestModularPipeline::Run() {
         if (limit > 0 && frameCount_ >= static_cast<u32>(limit)) {
             PRIMAL_LOG_STREAM(Info, "Render") << "[MetalSponza] clean exit at frame "
                 << frameCount_ << std::endl;
+            primal::test::LifetimeCapture().Finish(*pipeline_);
             std::_Exit(0);
         }
     }
@@ -2224,6 +2241,7 @@ void TestModularPipeline::Shutdown() {
 
     std::cout << "[TestModularPipeline] Shutting down after " << frameCount_ << " frames..." << std::endl;
 
+    if (pipeline_ && !pipeline_->TryShutdown()) std::_Exit(7);
     if (gpuMaterialRegistry_ && device_) {
         gpuMaterialRegistry_->Shutdown(device_.get());
     }

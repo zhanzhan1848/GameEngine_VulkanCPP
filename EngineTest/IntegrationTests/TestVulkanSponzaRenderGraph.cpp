@@ -13,6 +13,7 @@
 // TestVulkanStandardPipelineRender_Windowed test produced via manual sync.
 
 #include "TestVulkanSponzaRenderGraph.h"
+#include "ResourceLifetimeCapture.h"
 #include "EnvironmentSAHInterleavedHistory.h"
 #include "SponzaReference.h"
 #include "Engine/Graphics/RenderPipeline/PassChainCapture.h"
@@ -24,6 +25,8 @@
 #include "Engine/Graphics/RHI/Core/RHITypes.h"
 #include "Engine/Graphics/RHI/Core/RHIMath.h"
 #include "Engine/Graphics/RHI/Platforms/Vulkan/VulkanDevice.h"
+#include "Engine/Graphics/RHI/Platforms/Vulkan/VulkanHangDiag.h"
+#include <vk_mem_alloc.h>
 // F0-11 (D3D12 M0): pass timestamp 审计走平台中立入口（Vulkan 特化经
 // VulkanPassTimestampEntry.cpp 静态注册；本文件不再 include Audit 头）。
 #include "Engine/Graphics/RHI/Core/RHIPassTimestampAudit.h"
@@ -558,8 +561,10 @@ bool TestVulkanSponzaRenderGraph::Initialize() {
 bool TestVulkanSponzaRenderGraph::InitializeDevice() {
     DeviceDesc desc;
     desc.platform = RHIPlatform::Vulkan;
-    desc.enableValidation = true;
-    desc.enableDebug = true;
+    const bool timing = primal::test::ResourceLifetimeCapture::PerformanceRun();
+    desc.enableValidation = !timing;
+    desc.enableDebug = !timing;
+    if (timing) PRIMAL_LOG_STREAM(Info, "Render") << "[P1] validation=0 timing=1" << std::endl;
 
     // R3 (D3D12 视觉对齐, agent T): RHI_TEST_PLATFORM 参数化（先例
     // TestRHISponzaShared.cpp）。缺省/显式 "vulkan" → 下面 VulkanDevice 现行
@@ -651,6 +656,57 @@ bool TestVulkanSponzaRenderGraph::InitializeWindowAndRenderSystem() {
 
 bool TestVulkanSponzaRenderGraph::InitializePipeline() {
     pipeline_ = std::make_unique<StandardRenderPipeline>();
+    primal::test::LifetimeCapture().Configure(*pipeline_, *device_, [](
+        RHIDeviceBase& base, std::ostream& out, const ResourceLedgerEvent* event) {
+        if (base.GetPlatform() != RHIPlatform::Vulkan) return;
+        auto& vk = static_cast<VulkanDevice&>(base);
+        auto allocator = vk.GetVmaAllocator();
+        if (!allocator) return;
+        if (event) {
+            VmaAllocation allocation{};
+            if (event->owner == ResourceOwner::SurfaceCache) {
+                if (auto* texture = vk.GetTexture(event->backingId ^ (u64{1} << 63))) allocation = texture->GetAllocation();
+            } else if (event->owner == ResourceOwner::Nanite) {
+                allocation = vk.GetBufferAllocation(event->backingId);
+            }
+            if (!allocation) return;
+            VmaAllocationInfo2 info{};
+            vmaGetAllocationInfo2(allocator, allocation, &info);
+            u64 block{};
+            static_assert(sizeof(info.allocationInfo.deviceMemory) <= sizeof(block));
+            std::memcpy(&block, &info.allocationInfo.deviceMemory, sizeof(info.allocationInfo.deviceMemory));
+            out << ",\"vma_block_id\":" << block << ",\"vma_block_bytes\":" << info.blockSize
+                << ",\"vma_offset\":" << info.allocationInfo.offset << ",\"vma_allocation_bytes\":"
+                << info.allocationInfo.size << ",\"vma_dedicated\":" << int(info.dedicatedMemory);
+            return;
+        }
+        VmaBudget heaps[VK_MAX_MEMORY_HEAPS]{};
+        vmaGetHeapBudgets(allocator, heaps);
+        u64 blocks{}, allocations{};
+        for (const auto& heap : heaps) {
+            blocks += heap.statistics.blockBytes;
+            allocations += heap.statistics.allocationBytes;
+        }
+        out << ",\"vma_total_block_bytes\":" << blocks << ",\"vma_total_allocation_bytes\":" << allocations
+            << ",\"vma_total_unused_bytes\":" << (blocks - allocations);
+        auto phys = vk.GetNativePhysicalDevice();
+        static const bool budgetAvailable = hangdiag::MemoryBudgetSupported(phys);
+        if (!budgetAvailable) {
+            out << ",\"driver_heaps\":null,\"heap_reason\":\"VK_EXT_memory_budget unavailable\"";
+            return;
+        }
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+        budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceMemoryProperties2 properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        properties.pNext = &budget;
+        vkGetPhysicalDeviceMemoryProperties2(phys, &properties);
+        out << ",\"driver_heaps\":[";
+        for (u32 i = 0; i < properties.memoryProperties.memoryHeapCount; ++i)
+            out << (i ? ",{" : "{") << "\"index\":" << i << ",\"usage_bytes\":" << budget.heapUsage[i]
+                << ",\"budget_bytes\":" << budget.heapBudget[i] << "}";
+        out << "]";
+    });
     pipeline_->SetViewportSize(window_.width(), window_.height());
     if (!pipeline_->Initialize(device_)) {
         std::cerr << "[Part30.4] StandardRenderPipeline::Initialize failed" << std::endl;
@@ -3589,6 +3645,7 @@ void TestVulkanSponzaRenderGraph::Run() {
     if (timingOnly) lumencompare::enabled = false;
     const auto renderStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
     const u64 varianceSubmissionTicket=pipeline_->BeginVarianceFenceFrame(frameIdx,cmdHandle,renderSystem_.GetFrameFence(frameIdx),frameCount_);
+    primal::test::LifetimeCapture().BeforeRender(*pipeline_);
     pipeline_->RenderWithCommandBuffer(
         activeScene, view_,
         captureTarget != handles::INVALID_RESOURCE ? captureTarget : backBuffer, targetDesc,
@@ -3882,8 +3939,9 @@ void TestVulkanSponzaRenderGraph::Run() {
     submitInfo.signalFence = renderSystem_.GetFrameFence(frameIdx);
     const auto submitStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
     bool submitted=false;
-        { primal::graphics::cpu_stall_audit::Scope phase("frame.submit");submitted=device_->Submit(submitInfo); }
+        { primal::graphics::cpu_stall_audit::Scope phase("frame.submit");submitted=varianceCommandEnded && device_->Submit(submitInfo); }
     cpuAudit.SubmitResult(submitted);
+    primal::test::LifetimeCapture().AfterSubmit(*pipeline_, frameIdx, submitInfo.signalFence, submitted);
     if (auto* const passTimestampEntry=pass_timestamp::GetEntry())
         passTimestampEntry->Commit(frameIdx,cmdHandle,submitInfo.signalFence,frameCount_,passTimestampTicket,varianceCommandEnded,submitted);
     pipeline_->CommitVarianceFenceFrame(frameIdx,cmdHandle,submitInfo.signalFence,frameCount_,varianceSubmissionTicket,submitted && varianceCommandEnded);
@@ -7573,6 +7631,7 @@ void TestVulkanSponzaRenderGraph::Run() {
                       << " reached — clean exit at frame " << frameCount_ << std::endl;
             cpuAudit.Finish();
             SponzaWatchdogStop();  // r7: 干净退出前停 watchdog（exit code 0 语义不变）
+            primal::test::LifetimeCapture().Finish(*pipeline_);
             std::_Exit(0);
         }
     }
@@ -8259,7 +8318,7 @@ void TestVulkanSponzaRenderGraph::Shutdown() {
                       << std::endl;
             (void)pipeline_.release();
         } else {
-            pipeline_->Shutdown();
+            if (!pipeline_->TryShutdown()) std::_Exit(7);
             pipeline_.reset();
         }
         std::cerr << "[Part35.7] pipeline_ done" << std::endl;

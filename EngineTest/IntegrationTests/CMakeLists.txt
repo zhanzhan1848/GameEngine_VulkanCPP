@@ -411,6 +411,7 @@ if(APPLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/../../Engine/Input/InputMac.mm"
     )
     setup_test_target(TestVulkanSponzaRenderGraph)
+    target_include_directories(TestVulkanSponzaRenderGraph PRIVATE ${CMAKE_SOURCE_DIR}/third_party/VulkanMemoryAllocator/include)
     # Diagnostic-only live-SC 2..256-ray witness. Never overwrites production modules.
     # R3 agent T (Windows 构建面): REQUIRED → 探测式——无 glslangValidator 的
     # 机器 configure 不再硬失败。工具缺失时跳过两个 custom_command/target/
@@ -1208,6 +1209,7 @@ if(WIN32 AND ENABLE_VULKAN)
         ${COMMON_HEADERS}
     )
     setup_test_target(TestVulkanSponzaRenderGraph)
+    target_include_directories(TestVulkanSponzaRenderGraph PRIVATE ${CMAKE_SOURCE_DIR}/third_party/VulkanMemoryAllocator/include)
     target_compile_definitions(TestVulkanSponzaRenderGraph PRIVATE
         "TEST_VULKAN_SPONZA_RENDERGRAPH=1" "TEST_RENDERER=0" "ENABLE_VULKAN=1" ${TVSRG_WIN_SC_DEFS})
     if(TARGET SCBoundGeometryWitnessShaderWin)

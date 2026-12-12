@@ -141,7 +141,12 @@ public:
     bool SupportsDepthAttachmentRectClear() const override { return true; }
     bool SupportsFragmentStorageWrites() const override { return fragmentStorageWrites_; }
     /// Phase 3: Per-type lookup(tests + 外部 caller 用)
-    /// Buffer/Sync/QueryPool 在 protected 区域,future 可能 hoist 出来
+    // Test-host diagnostics use the existing allocation to inspect VMA metadata.
+    // Returning the allocation avoids exposing protected buffer operations.
+    VmaAllocation GetBufferAllocation(ResourceHandle handle) {
+        const auto* buffer = GetBuffer(handle);
+        return buffer ? buffer->GetAllocation() : nullptr;
+    }
     VulkanTexture* GetTexture(ResourceHandle handle);
     bool GetTextureSize(ResourceHandle texture, u32& width, u32& height) override;
     DataFormat GetTextureFormat(ResourceHandle texture) override;
@@ -172,6 +177,7 @@ protected:
     bool initializeImpl();
     void shutdownImpl();
     void waitIdleImpl() const;
+    bool WaitIdleConfirmed() const override;
     void beginFrameImpl();
     void endFrameImpl();
     void presentImpl();
