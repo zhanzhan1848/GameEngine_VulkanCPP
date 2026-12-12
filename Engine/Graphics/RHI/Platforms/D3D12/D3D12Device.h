@@ -79,6 +79,8 @@ public:
 
     // --- 原生访问（后端内部与诊断；共享代码禁 include——F0-12 门禁）---
     ID3D12Device* GetNativeDevice() const { return device_.Get(); }
+    // For P1 test hosts that intentionally bypass normal device teardown.
+    void FinishValidationObservation();
     /// R13/T2：GenerateMipmaps 渲染资产（根签名/按格式 PSO 缓存）。
     d3d12::D3D12MipGenerator& GetMipGenerator() { return mipGenerator_; }
     ID3D12CommandQueue* GetGraphicsQueue() const { return graphicsQueue_.Get(); }
@@ -272,6 +274,10 @@ private:
     /// R22-S1：只迁移主堆区段与"私有"sampler 区段；共享 sampler 区段改由
     /// ResolveSharedSamplerRegion 按内容条目自身的 (slot, epoch) 解析。
     void EnsureSetRegionCurrent(d3d12::D3D12DescriptorSet* set, u64 srcHandle = 0);
+    bool PrepareStableTable(d3d12::D3D12DescriptorSet* set, bool writing);
+    bool ValidateSource(const d3d12::DescriptorSource& source);
+    bool RejectTable(const char* reason);
+    bool descriptorFailure_ = false;
 
     /// R22-S1：写入路径的 sampler 区段解析——prescan 本调用内该 set 的全部
     /// sampler 写入得到终态处方，命中共享区间直接复用；miss 则在当前槽按
@@ -291,6 +297,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Debug1> debugController_;
     Microsoft::WRL::ComPtr<ID3D12InfoQueue> infoQueue_;
     /// R21-D：上轮 drain 的 storage 拒绝计数（差分防重复告警）。
+    u64 infoQueueInitialDenied_ = 0;
+    u64 infoQueueWarnings_ = 0, infoQueueErrors_ = 0, infoQueueUnreadable_ = 0;
+    u64 infoQueueChecks_ = 0;
     u64 infoQueueLastDenied_ = 0;
     u64 infoQueueLastDiscarded_ = 0;
     Microsoft::WRL::ComPtr<IDXGIFactory6> dxgiFactory_;

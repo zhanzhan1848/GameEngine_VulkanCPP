@@ -18,6 +18,7 @@
 #include "../RenderPipeline/StreamingMesh.h"
 #include "../../Content/ContentToEngine.h" // Needed for get_rhi_mesh_asset
 #include "../Dawn/ShaderLoader.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #include "../Utils/ShaderRegistry.h"
 #include "../Utils/HaltonSequence.h"
 #include "CommonHeaders.h"
@@ -4073,6 +4074,7 @@ bool GPUDrivenDrawPipeline::InitializeShadowResources(u32 num_instances, u32 max
         blitBindings[2].stageFlags = rhi::ShaderStage::Compute;
 
         rhi::DescriptorSetLayoutDesc blitLayoutDesc{ 3, blitBindings };
+        utils::ExactComputeReads(device_->GetPlatform(), blitBindings, blitLayoutDesc.bindingCount, {0});
         shadow_blit_set_layout_ = device_->CreateDescriptorSetLayout(blitLayoutDesc);
         if (shadow_blit_set_layout_ == rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT) PRIMAL_SHADOW_INIT_FAIL();
 

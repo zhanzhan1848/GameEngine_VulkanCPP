@@ -32,6 +32,7 @@
 #include "Graphics/Field/FieldRegistry.h"
 #include "Graphics/Field/FieldView.h"
 #include "Graphics/Utils/ShaderRegistry.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -1366,6 +1367,7 @@ void LumenDDGIPass::CreateDescriptorSetLayouts() {
         irradianceBindings[5].readonly = true;  // probe_update_list: var<storage, read>
         // irradianceBindings[4] (irradiance_output) stays read_write.
         DescriptorSetLayoutDesc layoutDesc{8, irradianceBindings};
+        utils::ExactComputeReads(device_->GetPlatform(), irradianceBindings, layoutDesc.bindingCount, {5});
         irradiance_set_layout_ = device_->CreateDescriptorSetLayout(layoutDesc);
     }
 
@@ -1392,6 +1394,7 @@ void LumenDDGIPass::CreateDescriptorSetLayouts() {
         DescriptorSetLayoutDesc layoutDesc{(device_->GetPlatform() == RHIPlatform::Vulkan ||
                                             device_->GetPlatform() == RHIPlatform::D3D12) ?
             (depth_provenance_enabled_?9u:7u) : 6u, depthBindings};
+        utils::ExactComputeReads(device_->GetPlatform(), depthBindings, layoutDesc.bindingCount, {5});
         depth_set_layout_ = device_->CreateDescriptorSetLayout(layoutDesc);
     }
 
@@ -1438,6 +1441,9 @@ void LumenDDGIPass::CreateDescriptorSetLayouts() {
         }
         for (u32 bi=13; bi<17; ++bi) sdfTraceBindings[bi].readonly=true;
         DescriptorSetLayoutDesc layoutDesc{measured_geometry_requested_ ? 17u : 13u, sdfTraceBindings};
+        // The measured geometry variant appends read-only t13..t16 to the common SDF table.
+        utils::ExactComputeReads(device_->GetPlatform(), sdfTraceBindings, layoutDesc.bindingCount,
+                                 {0, 1, 2, 5, 7, 8, 9, 10, 13, 14, 15, 16});
         sdf_trace_set_layout_ = device_->CreateDescriptorSetLayout(layoutDesc);
 
         // DDGI_FIRST_SURFACE=1 and DDGI_FIRST_ZERO_CROSS=1 share this
@@ -1606,6 +1612,8 @@ void LumenDDGIPass::CreateDescriptorSetLayouts() {
         finalizeBindings[14].readonly = device_->GetPlatform() != RHIPlatform::D3D12;
         finalizeBindings[17].readonly = true;
         DescriptorSetLayoutDesc layoutDesc{18, finalizeBindings};
+        utils::ExactComputeReads(device_->GetPlatform(), finalizeBindings, layoutDesc.bindingCount,
+                                 {0, 3, 5, 6, 8, 9, 11, 12, 13, 15, 16});
         finalize_set_layout_ = device_->CreateDescriptorSetLayout(layoutDesc);
 
         // Analytic-first-rho Finalize variant.  Bindings 0..17 intentionally

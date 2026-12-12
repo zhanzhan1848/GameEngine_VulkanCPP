@@ -3,6 +3,7 @@
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RHI/Core/RHICommand.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #include "Graphics/Utils/ShaderRegistry.h"
 #include "Graphics/Dawn/ShaderLoader.h"
 #include <fstream>
@@ -204,6 +205,7 @@ static bool EnsurePipelines(RHIDeviceBase& device) {
         DescriptorSetLayoutDesc dslDesc;
         dslDesc.bindingCount = 6;
         dslDesc.bindings = bindings;
+        utils::ExactComputeReads(platform, bindings, dslDesc.bindingCount, {0, 2, 3});
         s_TraceDSL = device.CreateDescriptorSetLayout(dslDesc);
         auto [p, l] = createPipeline(traceCS, s_TraceDSL);
         s_TracePipeline = p; s_TraceLayout = l;
@@ -223,6 +225,7 @@ static bool EnsurePipelines(RHIDeviceBase& device) {
         DescriptorSetLayoutDesc dslDesc;
         dslDesc.bindingCount = 5;
         dslDesc.bindings = bindings;
+        utils::ExactComputeReads(platform, bindings, dslDesc.bindingCount, {2});
         s_TemporalDSL = device.CreateDescriptorSetLayout(dslDesc);
         auto [p, l] = createPipeline(temporalCS, s_TemporalDSL);
         s_TemporalPipeline = p; s_TemporalLayout = l;
@@ -241,6 +244,7 @@ static bool EnsurePipelines(RHIDeviceBase& device) {
         DescriptorSetLayoutDesc dslDesc;
         dslDesc.bindingCount = 4;
         dslDesc.bindings = bindings;
+        utils::ExactComputeReads(platform, bindings, dslDesc.bindingCount, {1});
         s_UpsampleDSL = device.CreateDescriptorSetLayout(dslDesc);
         auto [p, l] = createPipeline(upsampleCS, s_UpsampleDSL);
         s_UpsamplePipeline = p; s_UpsampleLayout = l;

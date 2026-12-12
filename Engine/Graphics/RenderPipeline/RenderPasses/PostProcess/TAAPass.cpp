@@ -3,6 +3,7 @@
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RHI/Core/RHICommand.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #include "Graphics/Utils/ShaderRegistry.h"
 #include "Graphics/Dawn/ShaderLoader.h"
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
@@ -198,6 +199,7 @@ static bool EnsurePipeline(RHIDeviceBase& device, u32 width, u32 height) {
     DescriptorSetLayoutDesc dslDesc;
     dslDesc.bindingCount = bindingCount;
     dslDesc.bindings = bindings;
+    utils::ExactComputeReads(platform, bindings, dslDesc.bindingCount, {0, 1, 2, 5, 6});
     s_DSL = device.CreateDescriptorSetLayout(dslDesc);
 
     PipelineLayoutDesc layoutDesc;

@@ -156,6 +156,7 @@ bool D3D12DescriptorHeapManager::Initialize(ID3D12Device* device, const Config& 
         PRIMAL_LOG_STREAM(Error, "RHI")
             << "[D3D12DescriptorHeaps] CBV/SRV/UAV limbo heap creation failed"
             << " (same-slot stale migration content will not be preserved)" << std::endl;
+        if (stableTables_) return false; // buffer view sources require this heap
     } else {
         cbvSrvUavLimboCpuStart_ = cbvSrvUavLimboHeap_->GetCPUDescriptorHandleForHeapStart();
     }
@@ -199,6 +200,10 @@ bool D3D12DescriptorHeapManager::Initialize(ID3D12Device* device, const Config& 
     // R22-S1：sampler 表内容级共享记账（策略见 D3D12DescriptorSlotPolicy.h）。
     samplerSharing_.Init(kSamplerSharingMaxEntries);
 
+    if (stableTables_) {
+        bufferViewSources_.Init(config.cbvSrvUavCapacity);
+        bufferViewSources_.SetName("setBufferViews");
+    }
     cbvSrvUavPersistentSlots_.Init(config.cbvSrvUavPersistentCapacity);
     rtvSlots_.Init(config.rtvCapacity);
     dsvSlots_.Init(config.dsvCapacity);
@@ -217,6 +222,7 @@ bool D3D12DescriptorHeapManager::Initialize(ID3D12Device* device, const Config& 
         << "[D3D12DescriptorHeaps] heaps ready: cbvSrvUav=" << config.cbvSrvUavCapacity
         << " (persistent " << config.cbvSrvUavPersistentCapacity
         << ", per-slot " << mainLinear_.SlotCapacity() << ")"
+        << ", stableTables=" << (stableTables_ ? 1 : 0)
         << ", sampler=" << config.samplerCapacity
         << " (persistent " << config.samplerPersistentCapacity
         << ", per-slot " << samplerLinear_.SlotCapacity() << ")"
@@ -300,7 +306,7 @@ void D3D12DescriptorHeapManager::AdvanceAfterWait(u32 frameSlot, const D3D12Fenc
     //    截断后高位 set 从 limbo 拷到旧纪元陈旧描述符 = FwdVelocity 错位
     //    机制闭环）。
     //  ② valid 标志取代 epoch==0 哨兵——prevEpoch=0 是合法首周期纪元。
-    if (device_) {
+    if (device_ && !stableTables_) {
         const u64 prevEpoch = mainLinear_.SlotEpoch(currentSlot_) - 1;
         const u32 n = mainLinear_.LastCycleHighFor(currentSlot_);
         if (n > 0 && cbvSrvUavLimboHeap_) {
@@ -626,6 +632,7 @@ bool D3D12DescriptorSetLayout::Initialize() {
     // 段排列：主段（CBV 类 binding 升序 → SRV 类 → UAV 类）→ sampler 段
     // （Sampler/Combined binding 升序）。偏移在段内累计。
     struct Item {
+        DescriptorType declared;
         u32 binding;
         u32 count;
         D3D12_DESCRIPTOR_RANGE_TYPE mainType;
@@ -638,7 +645,7 @@ bool D3D12DescriptorSetLayout::Initialize() {
         bool hasMain, hasSampler;
         ClassifyBinding(b, mainType, hasMain, hasSampler);
         if (!hasMain && !hasSampler) continue;  // Unknown 类跳过（防御）
-        items.push_back({b.binding, b.descriptorCount ? b.descriptorCount : 1,
+        items.push_back({b.descriptorType, b.binding, b.descriptorCount ? b.descriptorCount : 1,
                          mainType, hasMain, hasSampler});
     }
     // 主段排序：类优先级（CBV<SRV<UAV）→ binding 升序。
@@ -657,6 +664,7 @@ bool D3D12DescriptorSetLayout::Initialize() {
     slotTable_.clear();
     for (const Item& item : items) {
         BindingClass info;
+        info.declared = item.declared;
         info.count = item.count;
         if (item.hasMain) {
             info.hasMain = true;
@@ -723,7 +731,7 @@ bool D3D12DescriptorSetLayout::Initialize() {
     // BuildRootSignature 的重叠自检会整布局拒绝，宁缺毋滥）。
     {
         const u32 computeBit = static_cast<u32>(ShaderStage::Compute);
-        struct TwinRow { u32 binding; u32 count; D3D12_DESCRIPTOR_RANGE_TYPE type; };
+        struct TwinRow { u32 binding; u32 count; D3D12_DESCRIPTOR_RANGE_TYPE type; DescriptorType declared{}; };
         utl::vector<TwinRow> twinRows;
         // 已获孪生的 binding 集（防御性去重——单声明 binding 本不会重复入循环）
         utl::vector<u32> seenTwinBindings;
@@ -808,11 +816,13 @@ bool D3D12DescriptorSetLayout::Initialize() {
             }
             if (overlap) continue;
             seenTwinBindings.push_back(b.binding);
+            candidate.declared = b.descriptorType;
             twinRows.push_back(candidate);
         }
         // 孪生偏移接在自然行之后（自然行偏移不变——既有消费面零扰动）。
         for (const TwinRow& t : twinRows) {
             BindingClass info;
+            info.declared = t.declared;
             info.count = t.count;
             info.hasMain = true;
             info.mainType = t.type;

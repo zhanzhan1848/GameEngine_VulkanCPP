@@ -9,6 +9,7 @@
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RHI/Core/RHIMath.h"
 #include "Graphics/Utils/ShaderRegistry.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #include "Engine/Graphics/Dawn/ShaderLoader.h"  // for dawn::LoadWGSL
 // MetalDevice.h intentionally excluded — causes Rect naming conflict with MacTypes.h
 #include "Graphics/Nanite/GlobalSDF.h"
@@ -17,6 +18,7 @@
 #include "Graphics/Lumen/GIDebugParams.h"  // Phase 1.3: sky_color_intensity 单一事实源
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <cstring>
 #include <set>
@@ -408,6 +410,7 @@ void ScreenProbeGIPass::CreateDescriptorSetLayouts() {
             {5, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},  // P3: tileLightVar mask (dummy when off)
         };
         bindings[5].readonly = true;  // P3 mask
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings), {0, 1, 5});
         place_set_layout_ = device_->CreateDescriptorSetLayout({6, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
@@ -497,6 +500,7 @@ void ScreenProbeGIPass::CreateDescriptorSetLayouts() {
         bindings[2].readonly = true;
         bindings[5].readonly = true;  // importanceSH (F2)
         bindings[6].readonly = true;  // P2: compactList
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings), {6});
         hzb_trace_set_layout_ = device_->CreateDescriptorSetLayout({7, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
@@ -541,6 +545,7 @@ void ScreenProbeGIPass::CreateDescriptorSetLayouts() {
             bindings[bi].is3D = true;
             bindings[bi].unfilterableFloat = true;
         }
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings), {13});
         sdf_trace_set_layout_ = device_->CreateDescriptorSetLayout({14, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
@@ -621,6 +626,8 @@ void ScreenProbeGIPass::CreateDescriptorSetLayouts() {
         bindings[24].readonly = true;
         bindings[25].readonly = true;
         for(u32 i=26;i<32;++i) bindings[i].readonly=true;
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings),
+                                 {0, 7, 8, 9, 10, 21, 26, 27, 28, 29, 30, 31});
         finalize_set_layout_ = device_->CreateDescriptorSetLayout({32, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
@@ -668,6 +675,7 @@ void ScreenProbeGIPass::CreateDescriptorSetLayouts() {
         bindings[3].readonly = true;  // probePositions
         bindings[4].readonly = true;  // probeSH
         bindings[6].readonly = true;  // probeNormals
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings), {0, 1});
         gather_set_layout_ = device_->CreateDescriptorSetLayout({7, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
@@ -702,6 +710,7 @@ void ScreenProbeGIPass::CreateDescriptorSetLayouts() {
         bindings[3].readonly = true;  // probeNormals
         bindings[4].readonly = true;  // importanceSH (F2)
         bindings[5].readonly = true;  // P2: slotToCompact
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings), {5});
         avg_set_layout_ = device_->CreateDescriptorSetLayout({8, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
@@ -767,6 +776,7 @@ void ScreenProbeGIPass::CreateDescriptorSetLayouts() {
         bindings[0].readonly = true;
         bindings[2].readonly = true;
         for (u32 i=4;i<9;++i) bindings[i].readonly = true;
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings), {5, 6, 7, 8});
         spatial_set_layout_ = device_->CreateDescriptorSetLayout({9, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
@@ -788,6 +798,7 @@ void ScreenProbeGIPass::CreateDescriptorSetLayouts() {
             {3, DescriptorType::StorageImage,  1, ShaderStage::Compute, nullptr},  // giOutput (rgba16f)
             {4, DescriptorType::UniformBuffer, 1, ShaderStage::Compute, nullptr},  // DenoiseParams (32 bytes)
         };
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings), {1, 2});
         denoise_set_layout_ = device_->CreateDescriptorSetLayout({5, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {

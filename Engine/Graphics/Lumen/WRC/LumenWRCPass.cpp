@@ -5,12 +5,14 @@
 #include "Graphics/RHI/Core/RHICommand.h"
 #include "Graphics/RHI/Core/RHIReadbackRing.h"
 #include "Graphics/Utils/ShaderRegistry.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #include "Graphics/Nanite/GlobalSDF.h"
 #include "Graphics/Lumen/GIWarmup.h"
 #include "Graphics/Lumen/SurfaceCache/SurfaceCacheTypes.h"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <vector>
 #include "Engine/Common/CoreLogStream.h"
@@ -447,6 +449,7 @@ void LumenWRCPass::CreatePipelines() {
         };
         b[0].is3D = true; b[1].is3D = true; b[2].is3D = true;
         b[5].readonly = true;
+        utils::ExactComputeReads(device_->GetPlatform(), b, std::size(b), {5});
         trace_set_layout_ = device_->CreateDescriptorSetLayout({6, b});
         if (trace_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return;
         PipelineLayoutDesc pl{}; pl.setLayoutCount = 1; pl.setLayouts = &trace_set_layout_;
@@ -471,6 +474,7 @@ void LumenWRCPass::CreatePipelines() {
         b[1].readonly = true; b[3].readonly = true;
         b[5].readonly = true; b[6].readonly = true;
         b[7].readonly = true; b[8].readonly = true; b[9].readonly = true;
+        utils::ExactComputeReads(device_->GetPlatform(), b, std::size(b), {0, 1, 5, 6, 7, 8, 9});
         finalize_set_layout_ = device_->CreateDescriptorSetLayout({13, b});
         if (finalize_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return;
         PipelineLayoutDesc pl{}; pl.setLayoutCount = 1; pl.setLayouts = &finalize_set_layout_;
@@ -489,6 +493,7 @@ void LumenWRCPass::CreatePipelines() {
         b[1].readonly = true;  // binding 3: ray_data
         b[3].readonly = true;  // binding 5: update list
         b[4].readonly = true;  // binding 6: hit distance
+        utils::ExactComputeReads(device_->GetPlatform(), b, std::size(b), {5});
         update_set_layout_ = device_->CreateDescriptorSetLayout({5, b});
         if (update_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return;
         PipelineLayoutDesc pl{}; pl.setLayoutCount = 1; pl.setLayouts = &update_set_layout_;
@@ -539,6 +544,7 @@ void LumenWRCPass::CreatePipelines() {
         b[5].is3D = true;      // binding 7: SDF cascade 0
         b[6].is3D = true;      // binding 8: SDF cascade 1
         b[7].is3D = true;      // binding 9: SDF cascade 2
+        utils::ExactComputeReads(device_->GetPlatform(), b, std::size(b), {4, 6});
         inject_set_layout_ = device_->CreateDescriptorSetLayout({8, b});
         if (inject_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return;
         PipelineLayoutDesc pl{}; pl.setLayoutCount = 1; pl.setLayouts = &inject_set_layout_;

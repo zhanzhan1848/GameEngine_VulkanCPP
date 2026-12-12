@@ -105,6 +105,7 @@ struct D3D12BindSlotMirror {
 
 #include "../../Core/RHICommand.h"
 #include "D3D12StateTracker.h"
+#include "D3D12DescriptorSlotPolicy.h"
 
 namespace primal::graphics::rhi {
 
@@ -229,6 +230,7 @@ private:
     /// move/destroy 的单一落点（原三处手工清空列表的漂移面收口；任何未来
     /// 新增的 list Reset 路径必须经由本函数，世代递增保证旧镜像全部失效）。
     void ClearBindingMirrors();
+    bool ValidateTables();
 
     static constexpr u32 kAllocatorSlots = MAX_FRAMES_IN_FLIGHT + 1;  // 4 池轮转
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocators_[kAllocatorSlots];
@@ -264,6 +266,11 @@ private:
     bool warnedEnsureNullPso_ = false;     // Ensure* 撞空 PSO 管线（一次性，R21-B）
     bool warnedPushRsDiverge_ = false;     // PushConstants 布局签名与槽位分歧（一次性，R21-B）
     BufferUploadOrder::Recording uploadRecording_{};
+    // A list may outlive the set. Keep only the resource generations and
+    // heap epoch that its immutable GPU ranges actually depend on.
+    utl::vector<DescriptorSource> tableResources_;
+    u32 tableOwner_{~u32(0)};
+    u64 tableEpoch_{};
     void AbandonRecording();
     bool isRecording_ = false;                       // 设备 IsFrameRecording 镜像
     D3D12_CPU_DESCRIPTOR_HANDLE currentDsv_{};

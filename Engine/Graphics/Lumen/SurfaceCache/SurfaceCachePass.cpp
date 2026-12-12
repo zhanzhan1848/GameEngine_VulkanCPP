@@ -20,11 +20,13 @@
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RHI/Core/RHIMath.h"
 #include "Graphics/Utils/ShaderRegistry.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #include "Graphics/Nanite/GlobalSDF.h"
 #include "Graphics/Nanite/GPUDrivenDrawPipeline.h"
 #include "Graphics/Scene/RenderSceneSnapshot.h"
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <cstring>
 #include <cstdio>
@@ -2013,6 +2015,8 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
             for (u32 b=25; b<29; ++b)
                 layoutBindings.push_back({b, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});
         }
+        utils::ExactComputeReads(device_->GetPlatform(), layoutBindings.data(), layoutBindings.size(),
+                                 {5, 6, 7, 15, 17, 18, 19, 20, 21, 29, 31, 32, 33});
         light_eval_set_layout_ = device_->CreateDescriptorSetLayout({static_cast<u32>(layoutBindings.size()), layoutBindings.data()});
     } else {
         std::vector<DescriptorSetLayoutBinding> bindings = {
@@ -2118,7 +2122,9 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         bindings[9].is3D = true;
         bindings[10].is3D = true;
         bindings[11].is3D = true;
-        indirect_trace_set_layout_ = device_->CreateDescriptorSetLayout({geometry_first_requested_ ? 18u : 13u, bindings});
+        const u32 traceBindingCount = geometry_first_requested_ ? 18u : 13u;
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, traceBindingCount, {7, 12});
+        indirect_trace_set_layout_ = device_->CreateDescriptorSetLayout({traceBindingCount, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
             {0, DescriptorType::StorageImage, 1, ShaderStage::Compute, nullptr},   // depth_atlas  [[texture(0)]]
@@ -2170,6 +2176,8 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         boundary_consumer_requested_=boundary_continuous_requested_ || (geometry_first_requested_ && boundaryConsumer && std::strcmp(boundaryConsumer,"1")==0);
         std::vector<DescriptorSetLayoutBinding> resolveBindings(bindings,bindings+(geometry_first_requested_?21u:18u));
         if(boundary_consumer_requested_)for(u32 i=21;i<24;++i)resolveBindings.push_back({i,DescriptorType::StorageBuffer,1,ShaderStage::Compute,nullptr});
+        utils::ExactComputeReads(device_->GetPlatform(), resolveBindings.data(), resolveBindings.size(),
+                                 {2, 6, 7, 16});
         indirect_resolve_set_layout_=device_->CreateDescriptorSetLayout({u32(resolveBindings.size()),resolveBindings.data()});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
@@ -2236,6 +2244,7 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         };
         DescriptorSetLayoutBinding* b = bindings;
         b[5].readonly = true;
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings), {5});
         atlas_init_set_layout_ = device_->CreateDescriptorSetLayout({7, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
@@ -2282,6 +2291,7 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
             {6, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr},
         };
         bindings[6].readonly = true;
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings), {6});
         page_clear_set_layout_ = device_->CreateDescriptorSetLayout({7, bindings});
     }
 
@@ -2350,6 +2360,7 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
             (void)vtB;   // 布局已含 0-13;VT 资源经 card_fill matBuf(flags.vtId)
                           // + 全局页表/atlas 绑定接入(VT 系统初始化后)
         }
+        utils::ExactComputeReads(device_->GetPlatform(), bindings, std::size(bindings), {0, 1, 2, 8, 9, 11, 12});
         card_fill_set_layout_ = device_->CreateDescriptorSetLayout({15, bindings});
 
         if (source_writer_audit_requested_ && !source_writer_audit_failed_) {

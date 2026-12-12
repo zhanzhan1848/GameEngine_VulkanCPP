@@ -165,6 +165,7 @@ public:
     /// 主段（CBV/SRV/UAV 主堆）与 sampler 段可同时存在（CombinedImageSampler：
     /// 图像进 SRV 段 + 采样器进 sampler 段）。
     struct BindingClass {
+        DescriptorType declared = DescriptorType::Unknown;
         bool hasMain = false;                    ///< 进主表（CBV/SRV/UAV）
         u32 mainOffset = 0;                      ///< 主段内偏移
         D3D12_DESCRIPTOR_RANGE_TYPE mainType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -285,6 +286,7 @@ private:
     /// 持"自迭代器"的访问（MSVC Debug 迭代器调试代理的 _Mycont 回指在
     /// 位搬迁后失效；begin()/end()/range-for/erase 会经它解引用旧地址）。
     std::vector<u32> samplerSrcSlots_;
+    DescriptorSources sources_;
 };
 
 // ============================================================================
@@ -464,6 +466,7 @@ public:
     // 让 Windows Debug 下越界槽位崩在我们代码行而非 D3D12 运行时内部）
     // ------------------------------------------------------------------
     u32 CbvSrvUavCapacity() const { return cbvSrvUavCapacity_; }
+    bool StableTables() const { return stableTables_; }
     u32 SamplerCapacity() const { return samplerCapacity_; }
 
     // ------------------------------------------------------------------
@@ -572,6 +575,10 @@ private:
     std::vector<u8> mainLimboValid_;       ///< R42：limbo 快照有效标志（epoch 0 合法，0 哨兵废除）
     std::vector<u8> samplerLimboValid_;    ///< R42：同上（sampler 线性区）
 
+    // Candidate only. The existing CPU-only snapshot heap becomes a
+    // set-owned buffer-view store, disjoint from texture persistent slots.
+    bool stableTables_ = false;
+    SlotPool bufferViewSources_;
     SlotPool cbvSrvUavPersistentSlots_;
     SlotPool rtvSlots_;
     SlotPool dsvSlots_;

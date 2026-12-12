@@ -7,6 +7,7 @@
 #include "Graphics/RenderGraph/RenderGraphResource.h"
 #include "Graphics/RHI/Core/RHIDevice.h"
 #include "Graphics/RHI/Core/RHIMath.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #include "Graphics/Utils/ShaderRegistry.h"
 #include <fstream>
 #include <iostream>
@@ -284,6 +285,7 @@ void LumenSSAOPass::CreateDescriptorSetLayouts() {
             {3, DescriptorType::UniformBuffer,    1, ShaderStage::Compute, nullptr},   // GlobalShaderData
             {4, DescriptorType::UniformBuffer,    1, ShaderStage::Compute, nullptr},   // SSAOTraceParams
         };
+        utils::ExactComputeReads(device_->GetPlatform(), traceBindings, 5, {0, 1});
         trace_set_layout_ = device_->CreateDescriptorSetLayout({5, traceBindings});
     } else {
         DescriptorSetLayoutBinding traceBindings[] = {
@@ -306,6 +308,7 @@ void LumenSSAOPass::CreateDescriptorSetLayouts() {
             {4, DescriptorType::UniformBuffer,    1, ShaderStage::Compute, nullptr},   // GlobalShaderData
             {5, DescriptorType::UniformBuffer,    1, ShaderStage::Compute, nullptr},   // FilterParams
         };
+        utils::ExactComputeReads(device_->GetPlatform(), filterBindings, 6, {1, 2});
         filter_set_layout_ = device_->CreateDescriptorSetLayout({6, filterBindings});
     } else {
         DescriptorSetLayoutBinding filterBindings[] = {

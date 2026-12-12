@@ -34,11 +34,16 @@ class Audit {
         Id generation{};
         Region region{};
         std::set<Id> skipped;
+        std::map<Id, std::pair<Id, bool>> exact; // expected offset -> (t register, image)
         std::map<Id, View> views; // key = relative descriptor offset, not allocator address
     };
     struct Bound { Id set, generation; Region region; bool layoutMatch; Id samplers{}; };
     struct PageDispatch { Id set, generation, revision; Region region; std::string record; };
+    using ExactKey = std::tuple<Id, Id, Id, Id, bool>; // PSO, space, binding, offset, image
+    struct ExactSample { Id uses{}, firstFence{}, lastFence{}; };
+    struct ReadTable { Bound binding; Id pso; Id space; Id revision; };
     struct List {
+        std::vector<ReadTable> exact;
         std::vector<PageDispatch> page;
         std::map<Id, Bound> sets[2]; // graphics and compute have separate root arguments
         std::map<Id, Id> reads;     // generation -> table revision until submission
@@ -50,7 +55,9 @@ class Audit {
     // Program, space, binding, element, array length, offset, peer offset, uav, twin, image,
     // paired opposite write, old contents, compatible set layout. Never merge unlike proofs.
     using Key = std::tuple<Id,Id,Id,Id,Id,Id,Id,bool,bool,bool,bool,bool,bool>;
-    bool pageAudit_{};
+    bool pageAudit_{}, exactAudit_{};
+    std::map<ExactKey, ExactSample> exact_;
+    Id exactUses_{};
     std::vector<std::string> submittedPage_;
     std::mutex mutex_;
     std::map<Id, Table> tables_;
@@ -80,7 +87,15 @@ class Audit {
     }
 
 public:
-    explicit Audit(bool pageAudit = false) : pageAudit_(pageAudit) {}
+    explicit Audit(bool pageAudit = false, bool exactAudit = false)
+        : pageAudit_(pageAudit), exactAudit_(exactAudit && !pageAudit) {}
+    bool ExactEnabled() const { return exactAudit_; }
+    void ExpectRead(Id set, Id binding, Id offset, bool image) {
+        std::lock_guard guard(mutex_);
+        auto it = tables_.find(set);
+        if (it == tables_.end() || offset >= it->second.region.count ||
+            !it->second.exact.emplace(offset, std::make_pair(binding, image)).second) ++invalid_;
+    }
     bool PageEnabled() const { return pageAudit_; }
 
     void Unknown() { std::lock_guard guard(mutex_); ++invalid_; }
@@ -92,7 +107,7 @@ public:
     }
     void Create(Id set, Region region) {
         std::lock_guard guard(mutex_);
-        if (!tables_.emplace(set, Table{++nextSet_, region, {}, {}}).second) ++invalid_;
+        if (!tables_.emplace(set, Table{++nextSet_, region, {}, {}, {}}).second) ++invalid_;
     }
     void Free(Id set) {
         std::lock_guard guard(mutex_);
@@ -118,7 +133,7 @@ public:
     void Reset(const void* list) {
         std::lock_guard guard(mutex_);
         const auto it = lists_.find(list);
-        if (it != lists_.end() && (!it->second.reads.empty() || !it->second.page.empty())) ++invalid_;
+        if (it != lists_.end() && (!it->second.reads.empty() || !it->second.page.empty() || !it->second.exact.empty())) ++invalid_;
         lists_.erase(list);
     }
     void Root(const void* list, bool compute) {
@@ -171,6 +186,18 @@ public:
                     state.page.push_back({b.set, b.generation, revisions_[b.generation], b.region, line.str()});
                 }
             }
+            if (compute && exactAudit_ && !it->second.exact.empty()) {
+                const auto p = programs_.find(pso);
+                if (!b.layoutMatch || p == programs_.end() || p->second.stages.size() != 1 ||
+                    std::strcmp(p->second.stages[0].stage, "CS") != 0) {
+                    ++invalid_;
+                } else {
+                    used_.try_emplace(p->second.serial, p->second.stages);
+                    const Id revision = revisions_[b.generation];
+                    state.reads.try_emplace(b.generation, revision);
+                    state.exact.push_back({b, p->second.serial, space, revision});
+                }
+            }
             if (it->second.skipped.empty()) continue;
             const Id revision = revisions_[b.generation];
             for (Id offset : it->second.skipped) {
@@ -217,6 +244,33 @@ public:
             submittedPage_.push_back(d.record + " fence=" + std::to_string(fence));
         }
         state.page.clear();
+        // Only count read views whose actual write, table and revision still
+        // match the dispatch when the command list obtains a real queue fence.
+        for (const auto& read : state.exact) {
+            const auto& b = read.binding;
+            auto it = tables_.find(b.set);
+            if (!fence || fence == ~Id(0) || it == tables_.end() || it->second.region != b.region ||
+                it->second.generation != b.generation || revisions_[b.generation] != read.revision) {
+                ++invalid_;
+                continue;
+            }
+            for (const auto& [offset, expected] : it->second.exact) {
+                const auto row = it->second.views.find(offset);
+                if (row == it->second.views.end()) { ++invalid_; continue; }
+                const auto& v = row->second;
+                if (v.binding != expected.first || v.image != expected.second || !v.written ||
+                    v.cbv || v.uav || v.twin || v.stale || v.element || v.count != 1) {
+                    ++invalid_;
+                    continue;
+                }
+                auto& sample = exact_[{read.pso, read.space, v.binding, offset, v.image}];
+                if (sample.uses && fence < sample.lastFence) ++invalid_;
+                if (!sample.uses++) sample.firstFence = fence;
+                sample.lastFence = fence;
+                ++exactUses_;
+            }
+        }
+        state.exact.clear();
         if (state.reads.empty()) return;
         if (!fence || fence == ~Id(0)) ++invalid_;
         for (const auto& [generation, revision] : state.reads)
@@ -235,12 +289,20 @@ public:
     template<class Sink> void Report(Sink emit) {
         std::lock_guard guard(mutex_);
         Id stages = 0;
-        for (const auto& [list, state] : lists_) if (!state.reads.empty() || !state.page.empty()) ++invalid_;
+        for (const auto& [list, state] : lists_) if (!state.reads.empty() || !state.page.empty() || !state.exact.empty()) ++invalid_;
         for (const auto& [id, program] : used_) for (const auto& s : program) {
             std::ostringstream line;
             line << "shader pso=" << id << " stage=" << s.stage << " bytes=" << s.bytes << " fnv64=" << s.hash;
             emit(line.str());
             ++stages;
+        }
+        for (const auto& [key, sample] : exact_) {
+            const auto& [pso, space, binding, offset, image] = key;
+            std::ostringstream line;
+            line << "exact pso=" << pso << " space=" << space << " binding=" << binding
+                 << " offset=" << offset << " image=" << image << " uses=" << sample.uses
+                 << " first_fence=" << sample.firstFence << " last_fence=" << sample.lastFence;
+            emit(line.str());
         }
         for (const auto& [key, sample] : rows_) {
             const auto& [pso, space, binding, element, count, offset, peer, uav, twin, image, paired, stale, layout] = key;
@@ -254,9 +316,10 @@ public:
             emit(line.str());
         }
         std::ostringstream line;
-        line << "end version=1 stages=" << stages << " rows=" << rows_.size() << " missing=" << missing_
+        line << "end version=" << (exactAudit_ ? 2 : 1) << " stages=" << stages << " rows=" << rows_.size() << " missing=" << missing_
              << " observed=" << seen_ << " accesses=" << accesses_ << " submitted=" << submitted_
              << " invalid=" << invalid_;
+        if (exactAudit_) line << " exact_rows=" << exact_.size() << " exact_uses=" << exactUses_;
         emit(line.str());
     }
 };
@@ -273,6 +336,9 @@ inline Audit* Active() {
     if (!enabled) return nullptr;
     static Audit state([] {
         const auto* value = std::getenv("PRIMAL_P1_D3D12_PAGE_AUDIT");
+        return value && std::strcmp(value, "1") == 0;
+    }(), [] {
+        const auto* value = std::getenv("PRIMAL_P1_D3D12_EXACT_GI");
         return value && std::strcmp(value, "1") == 0;
     }());
     return &state;

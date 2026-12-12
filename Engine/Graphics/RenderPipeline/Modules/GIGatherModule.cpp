@@ -9,6 +9,7 @@
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Graphics/Utils/ShaderRegistry.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #include <fstream>
 #include <bit>
 
@@ -291,7 +292,9 @@ bool GIGatherModule::Initialize(RHIDeviceBase* device, ShaderHandle shader,
                 continue;
             vkBindings[i].readonly = true;
         }
-        set_layout_ = device->CreateDescriptorSetLayout({geometry_connections_enabled_?24u:19u, vkBindings});
+        const u32 gatherBindingCount = geometry_connections_enabled_ ? 24u : 19u;
+        utils::ExactComputeReads(device->GetPlatform(), vkBindings, gatherBindingCount, {0, 1, 3, 7, 8, 13});
+        set_layout_ = device->CreateDescriptorSetLayout({gatherBindingCount, vkBindings});
         const auto enabled=[](const char* name){const char* e=std::getenv(name);return e&&std::strcmp(e,"1")==0;};
         if(enabled("PRIMAL_DDGI_GEOMETRY_EQUAL_BOX") && queryEnabled && replaceVisibility && !referenceVisibility &&
            !traversal_audit_requested_ && !glossyAuditRequested && !enabled("PRIMAL_DDGI_GEOMETRY_COMPACT_STACKS") &&

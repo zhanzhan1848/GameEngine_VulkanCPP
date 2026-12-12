@@ -35,6 +35,7 @@
 
 #include "../../TestFramework.h"
 #include "Graphics/RHI/Core/FenceWait.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #include "Graphics/RHI/Platforms/D3D12/D3D12TwinAudit.h"
 #include "Graphics/RHI/Platforms/D3D12/D3D12BufferUploadOrder.h"
 #include "Graphics/RHI/Platforms/D3D12/D3D12DescriptorSlotPolicy.h"
@@ -123,6 +124,34 @@ TestResult TestExactComputeView() {
     b.flags = DescriptorBindingFlags::ExactAccess;
     b.stageFlags = ShaderStage::Compute | ShaderStage::Vertex;
     TEST_ASSERT(!UsesExactComputeView(b), "no mixed visibility");
+    return TestResult::Passed;
+}
+
+TestResult TestPassComputeReads() {
+    using namespace primal::graphics::rhi;
+    namespace views = primal::graphics::utils;
+    const auto cs = ShaderStage::Compute;
+    DescriptorSetLayoutBinding b[]{
+        {14, DescriptorType::StorageBuffer, 1, cs},
+        {5, DescriptorType::StorageBuffer, 1, cs},
+        {6, DescriptorType::StorageImage, 1, cs},
+        {7, DescriptorType::SampledImage, 1, cs},
+        {7, DescriptorType::Sampler, 1, cs},
+        {9, DescriptorType::SampledDepthImage, 1, cs},
+        {9, DescriptorType::StorageBuffer, 1, cs},
+        {15, DescriptorType::StorageBuffer, 2, cs},
+        {16, DescriptorType::StorageBuffer, 1, ShaderStage::Vertex},
+        {17, DescriptorType::StorageBuffer, 1, cs},
+    };
+    b[9].flags = DescriptorBindingFlags::PartiallyBound;
+    views::ExactComputeReads(RHIPlatform::Vulkan, b, 10, {5, 7});
+    TEST_ASSERT(!UsesExactComputeView(b[1]) && !b[1].readonly && !UsesExactComputeView(b[3]), "other APIs");
+    views::detail::MarkComputeReads(b, 10, {5, 6, 7, 9, 15, 16, 17, 30});
+    TEST_ASSERT(UsesExactComputeView(b[1]) && b[1].readonly, "t5 by register, not array index");
+    TEST_ASSERT(UsesExactComputeView(b[3]) && !b[3].readonly, "sampled t7 with separate sampler");
+    for (u32 i : {0u, 2u, 4u, 5u, 6u, 7u, 8u, 9u}) {
+        TEST_ASSERT(!UsesExactComputeView(b[i]) && !b[i].readonly, "no unproven layout changes");
+    }
     return TestResult::Passed;
 }
 
@@ -713,6 +742,106 @@ void TwinPair(twin_audit::Audit& trace, twin_audit::Region region, bool sameRequ
 }
 } // namespace
 
+TestResult TestStableDescriptorSources() {
+    using namespace primal::graphics::rhi;
+    using Kind = DescriptorSource::Kind;
+    DescriptorSources sources;
+    DescriptorBufferInfo buffer{};
+    DescriptorImageInfo image{};
+    WriteDescriptorSet write{};
+    write.bufferInfo = &buffer;
+    TEST_ASSERT(DescriptorSources::Accepts(DescriptorType::UniformBuffer, write), "untyped buffer source");
+    TEST_ASSERT(!DescriptorSources::Accepts(DescriptorType::Sampler, write), "sampler cannot take a buffer");
+    write.imageInfo = &image;
+    TEST_ASSERT(!DescriptorSources::Accepts(DescriptorType::UniformBuffer, write), "ambiguous pointer pair");
+    write.bufferInfo = nullptr;
+    write.descriptorType = DescriptorType::SampledImage;
+    TEST_ASSERT(!DescriptorSources::Accepts(DescriptorType::UniformBuffer, write), "image cannot populate CBV");
+    TEST_ASSERT(!DescriptorSources::Accepts(DescriptorType::StorageImage, write), "wrong image usage");
+    TEST_ASSERT(DescriptorSources::Accepts(DescriptorType::SampledDepthImage, write), "depth SRV");
+    TEST_ASSERT(!DescriptorSources::RawRange(1, 4) && !DescriptorSources::RawRange(0, 0) &&
+                !DescriptorSources::RawRange(0, 3) && !DescriptorSources::RawRange(4, u64(1) << 34) &&
+                DescriptorSources::RawRange(4, 8), "RAW offsets and element count");
+    sources.main.resize(4);
+    sources.samplers.resize(1);
+    TEST_ASSERT(DescriptorSources::Fits(2, 2, 4) && !DescriptorSources::Fits(3, 2, 4) &&
+                !DescriptorSources::Fits(0, 0, 1) && !DescriptorSources::Fits(~u32(0), 2, 4) &&
+                !DescriptorSources::Fits(2, ~u32(0), 4), "bounds before arithmetic");
+    TEST_ASSERT(!sources.NeedsRange(true, 0, 1, 0, 1), "batch updates share an unpublished range");
+    sources.published = true;
+    TEST_ASSERT(!sources.NeedsRange(false, 0, 1, 0, 1), "unchanged binding is reusable");
+    TEST_ASSERT(sources.NeedsRange(true, 0, 1, 0, 1), "post-bind write cannot overwrite the first table");
+    TEST_ASSERT(sources.NeedsRange(false, 0, 1, 0, 5), "same-slot gap survives multiple turnovers");
+    TEST_ASSERT(sources.NeedsRange(false, 0, 1, 1, 1), "cross-slot requires a new range");
+    u64 current = (u64(1) << 32) | 8;
+    u32 visited = 0;
+    auto valid = [&](const DescriptorSource& src) {
+        ++visited;
+        return src.handle == current && src.slot < 128;
+    };
+    sources.main[1].kind = Kind::Buffer; // exact t binding, required before publication
+    TEST_ASSERT(!sources.Valid(valid), "unwritten required view");
+    sources.main[1] = {current, 26, Kind::Buffer};
+    sources.main[2] = {current, 12, Kind::TextureSrv};
+    sources.main[3] = {current, 13, Kind::TextureUav};
+    sources.samplers[0] = {current, 0, Kind::Sampler};
+    TEST_ASSERT(sources.Valid(valid) && visited == 4, "only actual slots, including sampler zero");
+    sources.samplers.resize(2);
+    TEST_ASSERT(!sources.Valid(valid), "partial sampler table cannot be shared");
+    sources.samplers.resize(1);
+    current += u64(1) << 32;
+    TEST_ASSERT(!sources.Valid(valid), "same pool index, different generation");
+    for (u32 i = 1; i < 4; ++i) sources.main[i].handle = current;
+    TEST_ASSERT(!sources.Valid(valid), "stale sampler still fails after main overwrite");
+    sources.samplers[0].handle = current;
+    TEST_ASSERT(sources.Valid(valid), "full replacement restores a valid table");
+    sources.main[1].slot = ~u32(0);
+    TEST_ASSERT(!sources.Valid(valid), "CPU source allocation failed");
+    sources.main[1] = sources.samplers[0];
+    TEST_ASSERT(!sources.Valid(valid), "do not mix heap types");
+    return TestResult::Passed;
+}
+
+TestResult TestSubmittedComputeReads() {
+    constexpr twin_audit::Region region{100, 2, 1, 3};
+    const int list{}, pso{};
+    for (int fault = 0; fault <= 15; ++fault) {
+        twin_audit::Audit trace(false, true);
+        trace.ProgramCreated(&pso, {{fault == 11 ? "PS" : "CS", 64, 401}});
+        trace.Create(11, region);
+        trace.ExpectRead(11, 5, 0, false);
+        trace.ExpectRead(11, 8, 1, true);
+        twin_audit::View buffer{trace.Request(), 5, 0, 1, 0, fault == 2, fault == 3, fault == 4, fault != 5};
+        buffer.cbv = fault == 6;
+        if (fault != 1) trace.Write(11, region, buffer);
+        trace.Write(11, region, {trace.Request(), 8, 0, 1, 1, false, false, true, true});
+        trace.Bind(&list, true, 0, 11, region, fault != 7);
+        trace.Consume(&list, true, &pso);
+        if (fault == 8) trace.Write(11, region, buffer);
+        if (fault == 9) trace.Free(11);
+        if (fault == 10) trace.Reset(&list);
+        if (fault != 12) trace.Submitted(&list, fault == 13 ? 0 : fault == 14 ? ~u64(0) : 9);
+        if (!fault || fault == 15) {
+            trace.Reset(&list);
+            trace.Bind(&list, true, 0, 11, {200, 2, 2, 4}, true);
+            trace.Consume(&list, true, &pso);
+            trace.Submitted(&list, fault == 15 ? 8 : 10);
+        }
+        const auto rows = TwinReport(trace);
+        if (!fault) {
+            TEST_ASSERT(rows.find("binding=5 offset=0 image=0 uses=2 first_fence=9 last_fence=10") != std::string::npos,
+                        "submitted buffer proof");
+            TEST_ASSERT(rows.find("binding=8 offset=1 image=1 uses=2 first_fence=9 last_fence=10") != std::string::npos,
+                        "submitted image proof");
+            TEST_ASSERT(rows.find("submitted=2 invalid=0 exact_rows=2 exact_uses=4") != std::string::npos,
+                        "proof survives a verified migration");
+        } else {
+            TEST_ASSERT(rows.find("invalid=0") == std::string::npos, "reject incorrect or unsubmitted table");
+        }
+    }
+    return TestResult::Passed;
+}
+
 TestResult TestPageSubmissionAudit() {
     constexpr twin_audit::Region region{100, 2, 1, 3};
     const int list{}, pso{};
@@ -798,6 +927,9 @@ TestResult TestTwinAuditConflicts() {
 void RegisterD3D12DescriptorSlotPolicyTests() {
     auto suite = std::make_shared<TestSuite>("D3D12DescriptorSlotPolicyTests");
     suite->AddTestCase(TestCase("ExactComputeView", TestExactComputeView));
+    suite->AddTestCase(TestCase("PassComputeReads", TestPassComputeReads));
+    suite->AddTestCase(TestCase("StableDescriptorSources", TestStableDescriptorSources));
+    suite->AddTestCase(TestCase("SubmittedComputeReads", TestSubmittedComputeReads));
     suite->AddTestCase(TestCase("PageSubmissionAudit", TestPageSubmissionAudit));
     suite->AddTestCase(TestCase("TwinAudit", TestTwinAudit));
     suite->AddTestCase(TestCase("TwinAuditConflicts", TestTwinAuditConflicts));

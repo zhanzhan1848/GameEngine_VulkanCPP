@@ -63,6 +63,9 @@ D3D12CommandBufferImpl::D3D12CommandBufferImpl(D3D12CommandBufferImpl&& other) n
       listGeneration_(other.listGeneration_),
       lastExecuteTarget_(other.lastExecuteTarget_),
       uploadRecording_(other.uploadRecording_), isRecording_(other.isRecording_) {
+    tableResources_ = std::move(other.tableResources_);
+    tableOwner_ = other.tableOwner_;
+    tableEpoch_ = other.tableEpoch_;
     other.uploadRecording_ = {};
     for (u32 i = 0; i < kAllocatorSlots; ++i) {
         allocators_[i] = std::move(other.allocators_[i]);
@@ -97,6 +100,9 @@ D3D12CommandBufferImpl& D3D12CommandBufferImpl::operator=(D3D12CommandBufferImpl
         listGeneration_ = other.listGeneration_;
         lastExecuteTarget_ = other.lastExecuteTarget_;
         uploadRecording_ = other.uploadRecording_;
+        tableResources_ = std::move(other.tableResources_);
+        tableOwner_ = other.tableOwner_;
+        tableEpoch_ = other.tableEpoch_;
         other.uploadRecording_ = {};
         isRecording_ = other.isRecording_;
         other.ClearBindingMirrors();
@@ -160,7 +166,22 @@ void D3D12CommandBufferImpl::destroyImpl() {
 // 之同步；世代递增让一切按旧世代置入的槽位镜像在 Matches 中失效——即使
 // 未来出现遗漏调用本函数的 list Reset 路径，幂等跳过也会因世代不匹配而
 // 退化为真实重下发（防御 Windows 二十测黑帧类的"镜像说已绑/实际已清"）。
+bool D3D12CommandBufferImpl::ValidateTables() {
+    D3D12Device& dev = static_cast<D3D12Device&>(device_);
+    if (dev.descriptorFailure_) return false;
+    if (tableOwner_ == ~u32(0)) return true;
+    if (tableOwner_ != dev.GetCurrentFrameIndex() ||
+        tableEpoch_ != dev.GetDescriptorHeaps().SlotEpoch(tableOwner_))
+        return dev.RejectTable("frame region expired before submission");
+    for (const auto& resource : tableResources_)
+        if (!dev.ValidateSource(resource)) return dev.RejectTable("resource expired before submission");
+    return true;
+}
+
 void D3D12CommandBufferImpl::ClearBindingMirrors() {
+    tableResources_.clear();
+    tableOwner_ = ~u32(0);
+    tableEpoch_ = 0;
     if (auto* trace = twin_audit::Active()) trace->Reset(commandList_.Get());
     ++listGeneration_;
     boundGraphicsPipeline_ = nullptr;
@@ -185,7 +206,7 @@ bool D3D12CommandBufferImpl::resetImpl() {
 
 bool D3D12CommandBufferImpl::beginImpl() {
     D3D12Device& dev = static_cast<D3D12Device&>(device_);
-    if (!commandList_ || dev.GetUploadRing().Failed()) return false;
+    if (!commandList_ || dev.GetUploadRing().Failed() || dev.descriptorFailure_) return false;
 
     // allocator 帧槽轮转：fence 完成值判定复用（契约见文件头）。
     const u32 nextAllocator = (currentAllocator_ + 1) % kAllocatorSlots;
@@ -277,7 +298,7 @@ bool D3D12CommandBufferImpl::endImpl() {
         isRecording_ = false;
         dev.DecrementRecording();
     }
-    return true;
+    return !dev.descriptorFailure_;
 }
 
 bool D3D12CommandBufferImpl::submitImpl(u32 /*waitFlags*/) {
@@ -296,6 +317,7 @@ bool D3D12CommandBufferImpl::submitImpl(u32 /*waitFlags*/) {
             << std::endl;
         return false;
     }
+    if (!ValidateTables()) return false;
     // R21-A（M5 帧 2+ 新暴露面）：本直连路径此前不推进 tracker 提交边界
     // 衰减——只有设备层 submitImpl/EndFrame 与 upload flush 调
     // OnSubmitBoundary，而集成测试逐帧 cmd->Submit + WaitForCompletion 恰
@@ -1147,6 +1169,7 @@ void D3D12CommandBufferImpl::BindDescriptorSets(PipelineBindPoint bindPoint,
             << "— sets ignored" << std::endl;
     }
     if (!boundLayout || !(compute ? EnsureComputeState() : EnsureGraphicsState())) {
+        if (dev.GetDescriptorHeaps().StableTables()) dev.RejectTable("missing root layout");
         if (auto* trace = twin_audit::Active()) trace->Unknown();
         return;
     }
@@ -1154,15 +1177,37 @@ void D3D12CommandBufferImpl::BindDescriptorSets(PipelineBindPoint bindPoint,
     for (u32 i = 0; i < setCount; ++i) {
         const u32 setIndex = firstSet + i;
         D3D12DescriptorSet* set = dev.GetDescriptorSet(descriptorSets[i]);
+        const bool stable = dev.GetDescriptorHeaps().StableTables();
+        if (stable) {
+            const auto& expected = boundLayout->GetSetLayouts();
+            if (!set || setIndex < firstSet || setIndex >= expected.size() ||
+                expected[setIndex] != set->GetLayout()) {
+                dev.RejectTable("descriptor set does not match root layout");
+                return;
+            }
+            if (!dev.PrepareStableTable(set, false)) return;
+        }
         if (!set) {
             if (auto* trace = twin_audit::Active()) trace->Unknown();
             continue;
         }
         // 长寿命 set 跨帧护栏：区段属旧帧槽 → 迁移到当前槽（见设备声明）。
-        dev.EnsureSetRegionCurrent(set);
+        if (stable) {
+            if (tableOwner_ != ~u32(0) && (tableOwner_ != set->OwnerSlot() || tableEpoch_ != set->OwnerEpoch())) {
+                dev.RejectTable("mixed frame regions in one recording");
+                return;
+            }
+            tableOwner_ = set->OwnerSlot();
+            tableEpoch_ = set->OwnerEpoch();
+            for (const auto& source : set->sources_.main)
+                if (source.kind != DescriptorSource::Kind::Empty) tableResources_.push_back(source);
+            for (const auto& source : set->sources_.samplers)
+                if (source.kind != DescriptorSource::Kind::Empty) tableResources_.push_back(source);
+        } else dev.EnsureSetRegionCurrent(set);
         // root 参数索引由绑定管线布局的映射表提供（契约 §3）。
         const D3D12RootSignatureLayout* rootLayout = &boundLayout->GetRootLayout();
         if (setIndex >= rootLayout->sets.size()) {
+            if (stable) dev.RejectTable("set outside root layout");
             if (auto* trace = twin_audit::Active()) trace->Unknown();
             continue;
         }

@@ -79,7 +79,7 @@ bool P1ChecksInfoQueue() {
 // The debug layer may already have processed messages while creating
 // the device. Capture the SDK's actual filter before installing ours. A
 // denied count alone says nothing about which severities could be lost.
-bool TraceP1StorageFilter(ID3D12InfoQueue& queue, bool installed) {
+bool TraceP1StorageFilter(ID3D12InfoQueue& queue, bool installed, u64 initialDenied) {
     SIZE_T bytes = 0;
     if (FAILED(queue.GetStorageFilter(nullptr, &bytes)) ||
         bytes < sizeof(D3D12_INFO_QUEUE_FILTER) || bytes > 65536) return false;
@@ -112,7 +112,16 @@ bool TraceP1StorageFilter(ID3D12InfoQueue& queue, bool installed) {
         << " denied=" << queue.GetNumMessagesDeniedByStorageFilter()
         << " discarded=" << queue.GetNumMessagesDiscardedByMessageCountLimit()
         << " stored=" << queue.GetNumStoredMessages() << std::endl;
-    return !installed || (emptyAllow && emptyDeny);
+    // No blanket exemption for messages denied during initialization.
+    // Only an SDK filter denying INFO alone can explain nonzero initial
+    // counts without losing WARNING, ERROR or CORRUPTION messages.
+    if (!emptyAllow || queue.GetNumMessagesDiscardedByMessageCountLimit() ||
+        queue.GetNumMessagesDeniedByStorageFilter() != initialDenied) return false;
+    if (installed) return emptyDeny && queue.GetStorageFilterStackSize() == 2;
+    const auto& deny = filter->DenyList;
+    const bool infoOnly = !deny.NumCategories && !deny.NumIDs && deny.NumSeverities == 1 &&
+        deny.pSeverityList && deny.pSeverityList[0] == D3D12_MESSAGE_SEVERITY_INFO;
+    return queue.GetStorageFilterStackSize() == 1 && (infoOnly || (emptyDeny && !initialDenied));
 }
 
 /// R21-D：默认开启类 env 的显式关闭判定（"0"=关，未设/其他值=默认开）。
@@ -473,7 +482,12 @@ bool D3D12Device::createDeviceAndQueue() {
     if ((desc_.enableDebug || desc_.enableValidation)
         && !EnvFlagDisabled("PRIMAL_D3D12_VALIDATION")) {
         if (SUCCEEDED(device_.As(&infoQueue_))) {
-            if (P1ChecksInfoQueue() && !TraceP1StorageFilter(*infoQueue_.Get(), false)) {
+            if (P1ChecksInfoQueue()) {
+                infoQueueInitialDenied_ = infoQueue_->GetNumMessagesDeniedByStorageFilter();
+                infoQueueWarnings_ = infoQueueErrors_ = infoQueueUnreadable_ = infoQueueChecks_ = 0;
+                infoQueueLastDiscarded_ = 0;
+            }
+            if (P1ChecksInfoQueue() && !TraceP1StorageFilter(*infoQueue_.Get(), false, infoQueueInitialDenied_)) {
                 PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] P1 InfoQueue filter unavailable";
                 return false;
             }
@@ -492,10 +506,12 @@ bool D3D12Device::createDeviceAndQueue() {
                 if (FAILED(infoQueue_->PushEmptyStorageFilter()) ||
                     FAILED(infoQueue_->PushEmptyRetrievalFilter()) ||
                     FAILED(infoQueue_->SetMessageCountLimit(kInfoQueueMessageLimit)) ||
-                    !TraceP1StorageFilter(*infoQueue_.Get(), true)) {
+                    !TraceP1StorageFilter(*infoQueue_.Get(), true, infoQueueInitialDenied_)) {
                     PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] P1 InfoQueue setup failed";
                     return false;
                 }
+                // Keep the raw cumulative count for DXGI and every drain.
+                infoQueueLastDenied_ = infoQueueInitialDenied_;
             } else {
                 D3D12_INFO_QUEUE_FILTER allowAll{};
                 (void)infoQueue_->PushStorageFilter(&allowAll);
@@ -542,6 +558,17 @@ bool D3D12Device::createDeviceAndQueue() {
     return true;
 }
 
+void D3D12Device::FinishValidationObservation() {
+    if (!infoQueue_ || !P1ChecksInfoQueue()) return;
+    DrainInfoQueueMessages("shutdown");
+    PRIMAL_LOG_STREAM(Info, "RHI.D3D12")
+        << "[P1ValidationEnd] checks=" << infoQueueChecks_
+        << " denied=" << infoQueue_->GetNumMessagesDeniedByStorageFilter()
+        << " discarded=" << infoQueue_->GetNumMessagesDiscardedByMessageCountLimit()
+        << " unreadable=" << infoQueueUnreadable_ << " warnings=" << infoQueueWarnings_
+        << " errors=" << infoQueueErrors_ << std::endl;
+}
+
 void D3D12Device::DrainInfoQueueMessages(const char* context) {
     // R21-D 验证错误可见化通道：把 debug 层 InfoQueue 已存储的
     // ERROR/CORRUPTION 消息经 PRIMAL_LOG(Error) 落 stderr（含 message id
@@ -578,6 +605,10 @@ void D3D12Device::DrainInfoQueueMessages(const char* context) {
         if (msg->Severity == D3D12_MESSAGE_SEVERITY_INFO) {
             ++infoCount;
             continue;
+        }
+        if (P1ChecksInfoQueue()) {
+            if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING) ++infoQueueWarnings_;
+            else ++infoQueueErrors_; // retain existing conservative classification
         }
         if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING && !verboseInit) {
             continue;
@@ -642,8 +673,11 @@ void D3D12Device::DrainInfoQueueMessages(const char* context) {
         infoQueueLastDenied_ = denied;
     }
     const u64 discarded = infoQueue_->GetNumMessagesDiscardedByMessageCountLimit();
-    if (P1ChecksInfoQueue() && (unreadable || newlyDenied || discarded != infoQueueLastDiscarded_ ||
-                                (verboseInit && (denied || discarded)))) {
+    if (P1ChecksInfoQueue()) {
+        ++infoQueueChecks_;
+        infoQueueUnreadable_ += unreadable;
+    }
+    if (P1ChecksInfoQueue() && (unreadable || newlyDenied || discarded || denied != infoQueueInitialDenied_)) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] P1 InfoQueue validation failed at " << context
             << " denied=" << denied << " discarded=" << discarded << " unreadable=" << unreadable;
     }
@@ -707,6 +741,8 @@ bool D3D12Device::createResourceSubsystems() {
     pipelineAllocator_.Reserve(512);
     syncAllocator_.Reserve(128);
 
+    descriptorFailure_ = false;
+    descriptorHeaps_.stableTables_ = EnvFlag("PRIMAL_P1_D3D12_STABLE_TABLES");
     if (!descriptorHeaps_.Initialize(device_.Get(),
                                      d3d12::D3D12DescriptorHeapManager::Config{})) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] descriptor heaps init failed" << std::endl;
@@ -832,7 +868,7 @@ void D3D12Device::shutdownImpl() {
     }
     // Debug 对象泄漏报告：release 本体前先摘除设备引用。
     if (device_ && infoQueue_) {
-        if (P1ChecksInfoQueue()) DrainInfoQueueMessages("shutdown");
+        FinishValidationObservation();
         infoQueue_.Reset();
     }
     if (device_) {
@@ -1500,7 +1536,7 @@ bool D3D12Device::submitImpl(const QueueSubmitInfo& info) {
     }
 
     // Match direct Submit. Reset closes a canceled list, it does not make it executable.
-    if (!cmd->CanSubmit()) return false;
+    if (!cmd->CanSubmit() || !cmd->ValidateTables()) return false;
 
     // 设备丢失 fail-fast 观测。
     const HRESULT reason = device_->GetDeviceRemovedReason();
@@ -1732,8 +1768,35 @@ DescriptorSetHandle D3D12Device::createDescriptorSetImpl(const DescriptorSetDesc
         descriptorSetAllocator_.Free(id);
         return handles::INVALID_DESCRIPTOR_SET;
     }
-    if (auto* trace = d3d12::twin_audit::Active())
-        trace->Create(id, d3d12::twin_audit::Location(*set));
+    if (descriptorHeaps_.stableTables_) {
+        set->sources_.main.resize(set->MainCount());
+        set->sources_.samplers.resize(set->SamplerCount());
+    }
+    {
+        auto* trace = d3d12::twin_audit::Active();
+        if (trace) trace->Create(id, d3d12::twin_audit::Location(*set));
+        if ((trace && trace->ExactEnabled()) || descriptorHeaps_.stableTables_) {
+            const auto* layout = GetDescriptorSetLayout(set->GetLayout());
+            if (!layout) {
+                if (descriptorHeaps_.stableTables_) RejectTable("missing set layout");
+                else if (trace) trace->Unknown();
+            } else for (const auto& b : layout->GetBindings()) {
+                if (!d3d12::UsesExactComputeView(b)) continue;
+                const bool image = b.descriptorType != DescriptorType::StorageBuffer;
+                if (!image && !b.readonly) continue;
+                d3d12::D3D12DescriptorSetLayout::BindingClass row;
+                if (layout->QueryBindingTyped(b.binding, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, row) &&
+                    row.hasMain && !row.twin && row.count == 1 && row.mainOffset < set->MainCount()) {
+                    if (trace && trace->ExactEnabled()) trace->ExpectRead(id, b.binding, row.mainOffset, image);
+                    if (descriptorHeaps_.stableTables_) {
+                        using Kind = d3d12::DescriptorSource::Kind;
+                        set->sources_.main[row.mainOffset].kind = image ? Kind::TextureSrv : Kind::Buffer;
+                    }
+                } else if (descriptorHeaps_.stableTables_) RejectTable("unresolved exact read");
+                else if (trace) trace->Unknown();
+            }
+        }
+    }
     ++frameTraceSetCreates_;  // R21-C：FRAME_TRACE 逐提交计数
     return DescriptorSetHandle(id);
 }
@@ -1748,8 +1811,79 @@ void D3D12Device::destroyDescriptorSetImpl(DescriptorSetHandle handle) {
             << " — skipping" << std::endl;
         return;
     }
+    if (descriptorHeaps_.stableTables_) {
+        for (const auto& src : GetDescriptorSet(handle)->sources_.main)
+            if (src.kind == d3d12::DescriptorSource::Kind::Buffer)
+                descriptorHeaps_.bufferViewSources_.Free(src.slot);
+    }
     if (auto* trace = d3d12::twin_audit::Active()) trace->Free(handle);
     descriptorSetAllocator_.Free(static_cast<u32>(handle));
+}
+
+bool D3D12Device::RejectTable(const char* reason) {
+    // Barrier state is advanced while recording. Do not resume this device
+    // after dropping such a list, even if the queue later becomes idle.
+    if (!descriptorFailure_) {
+        PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] rejected descriptor table: " << reason;
+        if (auto* trace = d3d12::twin_audit::Active()) trace->Unknown();
+    }
+    descriptorFailure_ = true;
+    return false;
+}
+
+bool D3D12Device::ValidateSource(const d3d12::DescriptorSource& source) {
+    using Kind = d3d12::DescriptorSource::Kind;
+    switch (source.kind) {
+        case Kind::TextureSrv:
+        case Kind::TextureUav: {
+            auto* texture = textureAllocator_.GetChecked(source.handle);
+            return texture && source.slot == (source.kind == Kind::TextureSrv ?
+                texture->SrvSlot() : texture->UavSlot());
+        }
+        case Kind::Buffer:
+            return bufferAllocator_.IsValidHandle(source.handle);
+        case Kind::Sampler: {
+            auto* sampler = samplerAllocator_.GetChecked(source.handle);
+            return sampler && source.slot == sampler->Slot();
+        }
+        default: return false;
+    }
+}
+
+bool D3D12Device::PrepareStableTable(d3d12::D3D12DescriptorSet* set, bool writing) {
+    if (descriptorFailure_) return false;
+    if (!set) return RejectTable("unresolved set");
+    auto& sources = set->sources_;
+    auto& heaps = descriptorHeaps_;
+    const u64 epoch = heaps.SlotEpoch(currentFrameIndex_);
+    const bool fresh = sources.NeedsRange(writing, set->OwnerSlot(), set->OwnerEpoch(), currentFrameIndex_, epoch);
+    if (!writing && !sources.Valid([this](const auto& source) { return ValidateSource(source); }))
+        return RejectTable("unwritten required view or expired generation");
+    // Fully rewritten tables need no old resource at all. Wait until bind
+    // to validate the final contents and materialize a new immutable range.
+    if (!fresh && (writing || sources.published)) return true;
+    u32 base = set->BaseSlot();
+    if (fresh && set->MainCount() && !heaps.AllocShaderVisible(set->MainCount(), base))
+        return RejectTable("main range exhausted");
+    if (!writing) {
+        if (set->SamplerCount() && !ResolveSharedSamplerRegion(set))
+            return RejectTable("sampler range exhausted");
+        for (u32 i = 0; i < set->MainCount(); ++i) {
+            const auto& src = sources.main[i];
+            if (src.kind == d3d12::DescriptorSource::Kind::Empty) continue;
+            const auto cpu = src.kind == d3d12::DescriptorSource::Kind::Buffer
+                ? heaps.CbvSrvUavLimboCpuHandle(src.slot) : heaps.CbvSrvUavShadowCpuHandle(src.slot);
+            device_->CopyDescriptorsSimple(1, heaps.CbvSrvUavShadowCpuHandle(base + i), cpu,
+                                           D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            heaps.CopyCbvSrvUavShadowToVisible(base + i);
+        }
+    }
+    if (fresh) ++frameTraceMigrations_;
+    set->baseSlot_ = base;
+    set->ownerSlot_ = currentFrameIndex_;
+    set->ownerEpoch_ = epoch;
+    sources.published = !writing;
+    return true;
 }
 
 void D3D12Device::EnsureSetRegionCurrent(d3d12::D3D12DescriptorSet* set, u64 srcHandle) {
@@ -1901,6 +2035,16 @@ bool D3D12Device::ResolveSharedSamplerRegion(d3d12::D3D12DescriptorSet* set) {
         return true;
     }
     const u32 stale = sharing.FindByKey(key, set->SamplerSrcSlots(), count);
+    if (stale == SamplerTableSharingPolicy::kInvalidIndex && heaps.stableTables_) {
+        // A first bind or private fallback can be rebuilt from validated
+        // persistent sampler slots. Never resurrect an old physical range.
+        u32 base = 0;
+        if (!heaps.MaterializeSamplerRange(set->SamplerSrcSlots(), count, base)) return false;
+        set->samplerRegionShared_ = sharing.Register(key, base, slot, epoch, set->SamplerSrcSlots(), count)
+            != SamplerTableSharingPolicy::kInvalidIndex;
+        set->samplerBaseSlot_ = base;
+        return true;
+    }
     if (stale == SamplerTableSharingPolicy::kInvalidIndex) {
         // 条目缺失：仅可能是 sampler 持久槽 purge（SamplerHandle 销毁，见
         // FreeSampler）。不按处方重建——处方引用的持久槽可能已复用为不同
@@ -2041,10 +2185,16 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
     for (u32 w = 0; w < writeCount; ++w) {
         const WriteDescriptorSet& write = writes[w];
         d3d12::D3D12DescriptorSet* set = GetDescriptorSet(write.dstSet);
+        const bool stable = descriptorHeaps_.stableTables_;
+        if (stable && !PrepareStableTable(set, true)) return;
         if (!set) { if (trace) trace->Unknown(); continue; }
-        EnsureSetRegionCurrent(set);  // 长寿命 set 跨帧护栏（见声明注释）
+        if (!stable) EnsureSetRegionCurrent(set);  // 长寿命 set 跨帧护栏（见声明注释）
         d3d12::D3D12DescriptorSetLayout* layout = GetDescriptorSetLayout(set->GetLayout());
-        if (!layout) { if (trace) trace->Unknown(); continue; }
+        if (!layout) {
+            if (stable) RejectTable("unresolved write layout");
+            if (trace) trace->Unknown();
+            continue;
+        }
 
         d3d12::D3D12DescriptorSetLayout::BindingClass info;
         // R12-B（2026-11-13，ShadowFilter 布局 b0 双声明根修的写入侧半边）：
@@ -2082,9 +2232,16 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                 default:
                     break;  // sampler-only/未标型：维持首匹配原语义
             }
-            if (!(havePrefer
+            if (stable && (write.descriptorType == DescriptorType::Sampler ||
+                           write.descriptorType == DescriptorType::CombinedImageSampler)) {
+                if (!layout->QueryBindingWithSampler(write.dstBinding, info)) {
+                    RejectTable("unresolved sampler binding");
+                    return;
+                }
+            } else if (!(havePrefer
                   && layout->QueryBindingTyped(write.dstBinding, prefer, info))
                 && !layout->QueryBinding(write.dstBinding, info)) {
+                if (stable) RejectTable("unresolved write binding");
                 if (trace) trace->Unknown();
                 continue;
             }
@@ -2097,8 +2254,31 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
         // bufferInfo 的 write 不会落到 sampler 项）。解析失败（线性区耗尽，
         // 已留日志）= 本 write 的 sampler 项跳过。
         u32 samplerRangeBase = d3d12::D3D12DescriptorHeapManager::kInvalidSlot;
+        using Source = d3d12::DescriptorSource;
+        const auto fits = [&](const auto& row) {
+            return d3d12::DescriptorSources::Fits(write.dstArrayElement, write.descriptorCount, row.count)
+                && (!row.hasMain || d3d12::DescriptorSources::Fits(row.mainOffset, row.count, set->MainCount()))
+                && (!row.hasSampler || d3d12::DescriptorSources::Fits(row.samplerOffset, row.count, set->SamplerCount()));
+        };
+        if (stable && (!fits(info) || !d3d12::DescriptorSources::Accepts(info.declared, write))) {
+            PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] incompatible descriptor write set=" << write.dstSet
+                << " binding=" << write.dstBinding << " declared=" << unsigned(info.declared)
+                << " received=" << unsigned(write.descriptorType) << " count=" << write.descriptorCount;
+            RejectTable("write exceeds binding or has wrong source");
+            return;
+        }
         if (info.hasSampler && write.imageInfo && !(info.hasMain && write.bufferInfo)) {
-            samplerRangeBase = ResolveSamplerRegionForWrite(set, writes, writeCount, w);
+            if (stable) {
+                for (u32 e = 0; e < write.descriptorCount; ++e) {
+                    const auto handle = write.imageInfo[e].sampler;
+                    const auto* sampler = GetSampler(handle);
+                    if (!sampler || u64(handle) > ~u32(0)) { RejectTable("invalid sampler"); return; }
+                    const u32 index = info.samplerOffset + write.dstArrayElement + e;
+                    set->samplerSrcSlots_.data()[index] = sampler->Slot();
+                    set->sources_.samplers[index] = {
+                        samplerAllocator_.MakeHandle(static_cast<u32>(handle)), sampler->Slot(), Source::Kind::Sampler};
+                }
+            } else samplerRangeBase = ResolveSamplerRegionForWrite(set, writes, writeCount, w);
         }
 
         // R14（2026-11-16，compute 根签名 t/u 覆盖根修的写入侧半边）：把
@@ -2116,6 +2296,7 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
         // shadow -> visible result, including skipped natural rows, before any log cap.
         const u64 request = trace ? trace->Request() : 0;
         auto note = [&](const auto& row, u32 e, bool image, bool written) {
+            if (stable && !written) RejectTable("skipped main view");
             if (!trace) return;
             const u64 element = u64(write.dstArrayElement) + e;
             if (set->OwnerSlot() != currentFrameIndex_ ||
@@ -2131,19 +2312,40 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
         };
         auto writeMainRow =
             [&](const d3d12::D3D12DescriptorSetLayout::BindingClass& rowInfo) {
+            if (stable && !fits(rowInfo)) { RejectTable("paired view outside table"); return; }
             for (u32 e = 0; e < write.descriptorCount; ++e) {
                 // --- 主段（CBV/SRV/UAV）---
             if (rowInfo.hasMain && write.bufferInfo) {
                 const DescriptorBufferInfo& bi = write.bufferInfo[e];
                 d3d12::D3D12Buffer* buffer = GetBuffer(bi.buffer);
-                if (!buffer) { if (trace) trace->Unknown(); continue; }
+                if (!buffer) {
+                    if (stable) RejectTable("invalid buffer");
+                    if (trace) trace->Unknown();
+                    continue;
+                }
                 const u32 slot = set->BaseSlot() + rowInfo.mainOffset + write.dstArrayElement + e;
                 // R19-4 断言布防：write 越出 set 区段/堆容量（dstArrayElement
                 // 或 descriptorCount 超 layout 声明）时崩在此行——堆写入槽位
                 // 无上界检查是本函数既有缺口（写越堆尾=CPU AV 于 D3D12 内部）。
                 assert(slot < descriptorHeaps_.CbvSrvUavCapacity());
                 // R13/T1 双写第一步：Create*View 落 shadow 堆（dst = shadow 槽）。
-                const D3D12_CPU_DESCRIPTOR_HANDLE dst = descriptorHeaps_.CbvSrvUavShadowCpuHandle(slot);
+                auto dst = descriptorHeaps_.CbvSrvUavShadowCpuHandle(slot);
+                if (stable) {
+                    auto& src = set->sources_.main[slot - set->BaseSlot()];
+                    if (src.kind != Source::Kind::Empty && src.kind != Source::Kind::Buffer) {
+                        RejectTable("buffer assigned to image slot");
+                        return;
+                    }
+                    if (src.slot == d3d12::D3D12DescriptorHeapManager::kInvalidSlot)
+                        src.slot = descriptorHeaps_.bufferViewSources_.Alloc();
+                    if (src.slot == d3d12::D3D12DescriptorHeapManager::kInvalidSlot) {
+                        RejectTable("buffer view store exhausted");
+                        return;
+                    }
+                    src.kind = Source::Kind::Buffer;
+                    src.handle = bufferAllocator_.MakeHandle(static_cast<u32>(bi.buffer));
+                    dst = descriptorHeaps_.CbvSrvUavLimboCpuHandle(src.slot);
+                }
                 // R17（run 43876024964 根修）：RAW SRV/UAV 的 NumElements 必须
                 // 落在资源内。宿主 range=~0ull（VK_WHOLE_SIZE 约定）此前被
                 // UINT 截断成 0xFFFFFFFF——对 400000B 的 visible_cluster_list
@@ -2161,6 +2363,11 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                 // fail-soft 护栏：UAV 视图被跳过时不得镜像 shadow→visible
                 //（该槽保留旧内容=死槽，shader 不访问即合法——同 R14 纹理
                 // 孪生行"无 UAV 持久槽照旧 continue"口径）。
+                if (stable && rowInfo.mainType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV &&
+                    !d3d12::DescriptorSources::RawRange(bi.offset, viewBytes)) {
+                    RejectTable("invalid raw buffer range");
+                    return;
+                }
                 bool viewWritten = true;
                 switch (rowInfo.mainType) {
                     case D3D12_DESCRIPTOR_RANGE_TYPE_CBV: {
@@ -2281,7 +2488,7 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                 // 双写第二步：shadow → visible 同槽（ClassifyBinding 只产
                 // CBV/SRV/UAV 三值，default 分支不可达；三分支统一在此镜像）。
                 // fail-soft 跳过的 UAV 槽不镜像（死槽保留旧内容）。
-                if (viewWritten) descriptorHeaps_.CopyCbvSrvUavShadowToVisible(slot);
+                if (viewWritten && !stable) descriptorHeaps_.CopyCbvSrvUavShadowToVisible(slot);
                 note(rowInfo, e, false, viewWritten);
             }
             // --- 图像/sampler 段（拷贝现成描述符——纹理创建时已建 SRV/UAV）---
@@ -2291,6 +2498,7 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                     d3d12::D3D12Texture* texture = GetTexture(ii.imageView);
                     const u32 kindBase = rowInfo.mainType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? 0u : 2u;
                     if (!texture) {
+                        if (stable) RejectTable("invalid image");
                         if (trace) trace->Unknown();
                         // R29/R30：此处此前静默 continue——imageInfo 句柄解析失败
                         // 是"输出恒零"家族（TAA/shadow imageStore 链）的候选死因
@@ -2344,11 +2552,21 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
                     assert(dstSlot < descriptorHeaps_.CbvSrvUavCapacity());  // R19-4 断言布防（同上）
                     // R13/T1 双写：源读纹理持久槽的 shadow 副本（原实现读
                     // visible 堆 = #654），先落 shadow(dst) 再镜像 visible(dst)。
-                    native->CopyDescriptorsSimple(
-                        1, descriptorHeaps_.CbvSrvUavShadowCpuHandle(dstSlot),
-                        descriptorHeaps_.CbvSrvUavShadowCpuHandle(srcSlot),
-                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                    descriptorHeaps_.CopyCbvSrvUavShadowToVisible(dstSlot);
+                    if (stable) {
+                        auto& src = set->sources_.main[dstSlot - set->BaseSlot()];
+                        const auto kind = kindBase == 0 ? Source::Kind::TextureUav : Source::Kind::TextureSrv;
+                        if (src.kind != Source::Kind::Empty && src.kind != kind) {
+                            RejectTable("wrong image view type");
+                            return;
+                        }
+                        src = {ii.imageView, srcSlot, kind};
+                    } else {
+                        native->CopyDescriptorsSimple(
+                            1, descriptorHeaps_.CbvSrvUavShadowCpuHandle(dstSlot),
+                            descriptorHeaps_.CbvSrvUavShadowCpuHandle(srcSlot),
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        descriptorHeaps_.CopyCbvSrvUavShadowToVisible(dstSlot);
+                    }
                     note(rowInfo, e, true, true);
                 }
                 if (rowInfo.hasSampler) {
