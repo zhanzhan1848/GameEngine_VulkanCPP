@@ -3493,6 +3493,18 @@ void TestVulkanSponzaRenderGraph::Run() {
     cpuAudit.BeginResult(beginOk);
     if (!beginOk) {
         if(timingEnabled) std::cerr << "[FRAME_TIMING] begin_failed frame=" << frameCount_ << std::endl;
+#if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
+        // A lost device cannot signal a reusable frame slot. Preserve the
+        // removal HRESULT and debug queue before the watchdog spins on it.
+        if (device_ && device_->GetPlatform() == RHIPlatform::D3D12 &&
+            EnvEnabled("PRIMAL_P1_D3D12_SCENE") && device_->IsDeviceRemoved()) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[P1Sponza] device removed before frame=" << frameCount_ << std::endl;
+            (void)device_->WaitIdleConfirmed(); // already removed: reportDeviceRemoval, no new submission
+            primal::graphics::rhi::d3d12::twin_audit::Publish();
+            std::fflush(stderr);
+            std::_Exit(7);
+        }
+#endif
         return;
     }
     const double beginMs = timingEnabled ? std::chrono::duration<double,std::milli>(FrameClock::now()-beginStart).count() : 0.0;
@@ -4257,6 +4269,9 @@ void TestVulkanSponzaRenderGraph::Run() {
             << pipeline_->ResourceSubmissions().Submitted()
             << " can_record=" << int(pipeline_->CanRecordFrame()) << std::endl;
         std::fflush(stderr);
+#if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
+        static_cast<primal::graphics::rhi::D3D12Device*>(device_)->FinishValidationObservation();
+#endif
         primal::test::LifetimeCapture().FailedFirstRecording(*pipeline_);
     }
     // Test-only injection. Discard a completely encoded Vulkan command
@@ -8022,8 +8037,10 @@ void TestVulkanSponzaRenderGraph::Run() {
             }
             if (!recreate_.enabled) primal::test::LifetimeCapture().Finish(*pipeline_);
 #if defined(_WIN32) && defined(ENABLE_D3D12) && ENABLE_D3D12
-            if (device_ && device_->GetPlatform() == RHIPlatform::D3D12)
+            if (device_ && device_->GetPlatform() == RHIPlatform::D3D12) {
+                static_cast<primal::graphics::rhi::D3D12Device*>(device_)->FinishValidationObservation();
                 primal::graphics::rhi::d3d12::twin_audit::Publish();
+            }
 #endif
             std::_Exit(0);
         }

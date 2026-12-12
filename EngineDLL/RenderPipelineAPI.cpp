@@ -1251,7 +1251,8 @@ EDITOR_INTERFACE void DestroyStandardRenderPipeline() {
     stop_fluid_session();
     destroy_float_sphere_mesh_cache();
     if (g_owned_pipeline) {
-        if (g_player_tracking.Active(g_owned_pipeline)) {
+        const bool tracked = g_player_tracking.Active(g_owned_pipeline);
+        if (tracked) {
             auto* device = g_owned_pipeline->GetDevice();
             g_player_tracking.Observe(*g_owned_pipeline, "before_shutdown");
             // This void ABI is immediately followed by target/device teardown.
@@ -1263,13 +1264,20 @@ EDITOR_INTERFACE void DestroyStandardRenderPipeline() {
             }
             device->DestroySync(g_player_tracking.fence);
             g_player_tracking.Observe(*g_owned_pipeline, "drained");
+            std::fflush(stderr);
             g_player_tracking = {};
+            PRIMAL_LOG_STREAM(Info, "Render") << "[P1PlayerExit] completed=tracking_reset" << std::endl;
+            std::fflush(stderr);
         } else {
             g_owned_pipeline->Shutdown();
         }
         g_editor_slot_completed = {true, true, true};
         delete g_owned_pipeline;
         g_owned_pipeline = nullptr;
+        if (tracked) {
+            PRIMAL_LOG_STREAM(Info, "Render") << "[P1PlayerExit] completed=pipeline_delete" << std::endl;
+            std::fflush(stderr);
+        }
     }
 }
 

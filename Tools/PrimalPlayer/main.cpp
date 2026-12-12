@@ -2919,6 +2919,14 @@ extern "C" int player_main(int argc, char** argv)
     std::vector<std::uint64_t> mesh_entities;
     std::vector<std::uint64_t> script_handles;
     std::unordered_map<std::string, std::uint64_t> texture_cache;
+    // A drained GPU ledger does not prove that CPU teardown returned. Keep
+    // these markers separate from the resource snapshots and flush each one.
+    const char* exitProbe = world_gi && !headless ? std::getenv("PRIMAL_P1_PLAYER") : nullptr;
+    const auto traceExit = [enabled = exitProbe && std::strcmp(exitProbe, "1") == 0](const char* step) {
+        if (!enabled) return;
+        PRIMAL_LOG_STREAM(Info, "Player") << "[P1PlayerExit] completed=" << step << std::endl;
+        std::fflush(stderr);
+    };
     const auto shutdown_scene = [&]() {
         if (headless) {
             for (const auto handle : script_handles) ScriptDestroyForEntity(handle);
@@ -2937,8 +2945,11 @@ extern "C" int player_main(int argc, char** argv)
             return;
         }
         FluidSessionStop();
+        traceExit("scene_fluid_stop");
         DestroyStandardRenderPipeline();  // WaitIdle and release all borrowing descriptors first.
+        traceExit("scene_pipeline_stop");
         ReleaseSceneGeometry(scene);
+        traceExit("scene_geometry");
         std::size_t owned = 0, released = 0;
         for (const auto& entry : texture_cache) {
             if (static_cast<std::uint32_t>(entry.second) == kInvalidEntityId) continue;
@@ -2949,11 +2960,16 @@ extern "C" int player_main(int argc, char** argv)
             PRIMAL_LOG_STREAM(Info, "Player") << "[VisualBudget] owned_textures=" << owned
                 << " released_textures=" << released << std::endl;
         texture_cache.clear();
+        traceExit("scene_textures");
         for (const auto handle : script_handles) ScriptDestroyForEntity(handle);
+        traceExit("scene_scripts");
         ShutdownAssetSystem();
+        traceExit("asset_system");
         ShutdownEngine();
+        traceExit("engine");
 #if defined(PRIMAL_PLAYER_WINDOW)
         PlayerWindowDestroy();
+        traceExit("window");
 #endif
     };
     using WorldCallback = std::function<int(const char*,const char*,const float*,char*,unsigned)>;
@@ -3978,9 +3994,14 @@ extern "C" int player_main(int argc, char** argv)
         FluidSessionStop();
         DestroyStandardRenderPipeline();
     }
-    if (surface_id != kInvalidSurfaceId)
+    if (surface_id != kInvalidSurfaceId) {
         RemoveRenderSurface(surface_id);
-    if (target) DestroyRenderTarget(target);
+        traceExit("render_surface");
+    }
+    if (target) {
+        DestroyRenderTarget(target);
+        traceExit("render_target");
+    }
     if (headless) {
         const auto device = GetEngineDeviceHandle();
         std::fprintf(stderr, "[player] headless complete: logic_steps=%llu rendered_frames=%ld rhi_device=%llu\n",
