@@ -111,6 +111,7 @@ class TestP1Receivers(unittest.TestCase):
             samples = 128 if problem == 'samples' else 256
             log = ("[Part30.4] Loaded 393 meshes from Sponza.model\n[Part30.4] Scene proxies: 393\n"
                    "[VulkanDevice] Picked physical device: Test\n[Part37] IBL wired to pipeline\n"
+                   "[Part37] IBL wired to pipeline\n"
                    f"[WorldLightFixture] loaded lights=1 file={env['PRIMAL_TEST_LIGHT_FILE']}\n"
                    f"[OfflineSDFMerger] Loaded cache: {env['PRIMAL_SDF_CACHE_PATH']}\n"
                    "[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080\n[Pipeline] render=1920x1080\n"

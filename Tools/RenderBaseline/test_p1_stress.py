@@ -436,14 +436,14 @@ class TestP1Stress(unittest.TestCase):
                 width, height = 1920, 1080
                 print("[Part30.4] Loaded 2 meshes from Sponza.model\n[Part30.4] Scene proxies: 2\n"
                       "[VulkanDevice] Picked physical device: Test\n"
-                      f"[WorldLightFixture] loaded lights=1 file={lights}\n"
+                      "[Part37] IBL wired to pipeline\n" f"[WorldLightFixture] loaded lights=1 file={lights}\n"
                       "[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080\n[Pipeline] render=1920x1080\n"
                       "[WorldBounceReference] grid=30x17 cosine_samples=256 ok", file=stdout)
             else:
                 width, height = 1280, 720
                 print("[TestModularPipeline] Loaded 2 meshes\n[TestModularPipeline] Added 2 proxies\n"
                       "[MetalSponza] device=Test\n[P1] sc_on_demand requested=1 effective=0 atlas_ledger_live=6 ok\n"
-                      f"[TestModularPipeline] Loaded 1 lights from {lights}\n[Pipeline] render=1280x720\n"
+                      "[TestModularPipeline] Vulkan-reference sunset IBL wired\n" f"[TestModularPipeline] Loaded 1 lights from {lights}\n[Pipeline] render=1280x720\n"
                       "[WorldBounceReference] grid=20x12 cosine_samples=256 ok", file=stdout)
             print(f"[OfflineSDFMerger] Loaded cache: {env['PRIMAL_SDF_CACHE_PATH']}", file=stdout)
             if images:

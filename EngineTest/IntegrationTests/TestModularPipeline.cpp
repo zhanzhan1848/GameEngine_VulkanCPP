@@ -231,7 +231,7 @@ namespace {
             return false;
         }
 
-        std::vector<BufferTextureCopyRegion> regions(layerCount);
+        primal::utl::vector<BufferTextureCopyRegion> regions(layerCount);
         for (u32 layer = 0; layer < layerCount; ++layer) {
             auto& region = regions[layer];
             region.bufferOffset = bytesPerLayer * layer;
@@ -256,13 +256,14 @@ namespace {
             return false;
         }
 
-        const SyncHandle fence = device->CreateSync();
+        // A shared event may be unavailable. Wait for the exact command,
+        // including all staging blits encoded by the device submission path.
         QueueSubmitInfo submit{};
         submit.cmdBuffer = commandHandle;
-        submit.signalFence = fence;
-        const bool submitted = device->Submit(submit);
-        const bool completed = submitted && device->WaitForSync(fence, UINT32_MAX);
-        device->DestroySync(fence);
+        const bool completed = device->Submit(submit) && command->WaitForCompletion() &&
+                               !device->IsDeviceRemoved();
+        if (!completed && (!device->WaitIdleConfirmed() || device->IsDeviceRemoved()))
+            primal::diag::FatalPipelineExit("[MetalSponza] IBL texture upload completion unconfirmed");
         device->DestroyCommandBuffer(commandHandle);
         device->DestroyBuffer(staging);
         return completed;
@@ -369,6 +370,11 @@ bool TestModularPipeline::Initialize() {
     // Match the Vulkan reference's sunset HDR environment. Keep the test
     // usable on machines without the optional HDR asset or IBL shader support.
     if (!InitializeIBL()) {
+        if (std::getenv("PRIMAL_TEST_LIGHT_FILE")) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[Sponza] Required IBL initialization failed";
+            Shutdown();
+            std::exit(2);
+        }
         std::cerr << "[TestModularPipeline] IBL unavailable; using pipeline fallback ambient" << std::endl;
     }
 
@@ -400,22 +406,15 @@ bool TestModularPipeline::InitializeDevice() {
         desc.enableDebug = (v == nullptr) || v[0] != '0';
     }
 
-    auto* metalDevice = new MetalDevice(desc);
-    if (!metalDevice || !metalDevice->Initialize()) {
-        std::cerr << "[TestModularPipeline] Failed to create Metal device" << std::endl;
-        delete metalDevice;
+    device_.reset(rhi::CreateRHIDevice(desc));
+    if (!device_) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[TestModularPipeline] Failed to create Metal device";
         return false;
     }
-    device_.reset(metalDevice);
     if (std::getenv("PRIMAL_P1_TRACE")) {
         PRIMAL_LOG_STREAM(Info, "Render") << "[MetalSponza] device="
             << device_->GetDeviceInfo().deviceName << std::endl;
     }
-
-    // Register device so content system can create textures via RHI
-    u32 devId = rhi::g_deviceManager.RegisterDevice(device_.get());
-    std::cout << "[TestModularPipeline] Registered device, id=" << devId
-              << ", count=" << rhi::g_deviceManager.GetDeviceCount() << std::endl;
 
     RenderSystemInitInfo sysInfo;
     sysInfo.device = device_.get();
@@ -1196,11 +1195,9 @@ bool TestModularPipeline::LoadSponzaScene() {
         // Frozen Vulkan Sponza overrides the pipeline default with 8x filtering.
         samplerDesc.maxAnisotropy = 8;
         samplerDesc.maxLod = 100.0f;
-        auto sampler = device_->CreateSampler(samplerDesc);
-
-        if (sampler != handles::INVALID_SAMPLER) {
-            gpuDraw.SetTextureArrays(albedoArray, normalArray, ormArray, sampler);
-        }
+        arraySampler_ = device_->CreateSampler(samplerDesc);
+        if (arraySampler_ == handles::INVALID_SAMPLER) return false;
+        gpuDraw.SetTextureArrays(albedoArray, normalArray, ormArray, arraySampler_);
     }
 
     // Create game entities, cluster components, and render proxies
@@ -2386,6 +2383,10 @@ void TestModularPipeline::Shutdown() {
     std::cout << "[TestModularPipeline] Shutting down after " << frameCount_ << " frames..." << std::endl;
 
     if (pipeline_ && !pipeline_->TryShutdown()) std::_Exit(7);
+    if (device_ && arraySampler_ != handles::INVALID_SAMPLER) {
+        device_->DestroySampler(arraySampler_);
+        arraySampler_ = handles::INVALID_SAMPLER;
+    }
     if (gpuMaterialRegistry_ && device_) {
         gpuMaterialRegistry_->Shutdown(device_.get());
     }

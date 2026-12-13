@@ -36,27 +36,47 @@ std::unordered_map<id::id_type, MeshEntry>& asset_table() {
     static std::unordered_map<id::id_type, MeshEntry> t;
     return t;
 }
-std::unordered_map<id::id_type, std::unique_ptr<graphics::rhi::RHIGpuMesh>>& gpu_mesh_table() {
-    static std::unordered_map<id::id_type, std::unique_ptr<graphics::rhi::RHIGpuMesh>> t;
+// Nanite borrows mesh pointers. Switching the active registration must
+// keep the other live registrations' wrappers and their addresses stable.
+using MeshBucket = std::unordered_map<id::id_type, std::unique_ptr<graphics::rhi::RHIGpuMesh>>;
+std::unordered_map<u32, MeshBucket>& gpu_mesh_table() {
+    static std::unordered_map<u32, MeshBucket> t;
     return t;
+}
+// Call with asset_mutex held. RHIGpuMesh::Destroy drops CPU metadata without
+// calling the retired device. Avoid a registry scan on single-device hits.
+void prune_retired_meshes(u32 active) {
+    auto& buckets = gpu_mesh_table();
+    if (buckets.size() == 1 && buckets.begin()->first == active) return;
+    std::erase_if(buckets, [](const auto& bucket) {
+        return !graphics::rhi::g_deviceManager.GetDevice(bucket.first);
+    });
 }
 id::id_type next_mesh_id{1};
 
 // Texture side-table: id::id_type -> RHI texture handle. Mirrors the mesh
 // pattern. Without this, create_resource / get_rhi_texture_handle are no-ops
 // and every material falls back to white_texture_.
-std::unordered_map<id::id_type, graphics::rhi::ResourceHandle>& texture_table() {
-    static std::unordered_map<id::id_type, graphics::rhi::ResourceHandle> t;
+struct CachedTexture {
+    u32 registration{};
+    std::weak_ptr<const graphics::rhi::DawnDevice::WasmLifetime> lifetime;
+    graphics::rhi::ResourceHandle handle{graphics::rhi::handles::INVALID_RESOURCE};
+
+    graphics::rhi::DawnDevice* owner() const {
+        const auto live = lifetime.lock();
+        if (!live || !live->device) return nullptr;
+        // A registered texture dies with its exact registration. An explicit
+        // unregistered owner is identified solely by its initialization.
+        if (registration && graphics::rhi::g_deviceManager.GetDevice(registration) != live->device)
+            return nullptr;
+        return live->device;
+    }
+};
+std::unordered_map<id::id_type, CachedTexture>& texture_table() {
+    static std::unordered_map<id::id_type, CachedTexture> t;
     return t;
 }
 id::id_type next_texture_id{0x80000001};
-
-graphics::rhi::RHIDeviceBase* first_device() {
-    if (graphics::rhi::g_deviceManager.GetDeviceCount() == 0) return nullptr;
-    // nextDeviceId_ starts at 1, so the first registered device is id 1.
-    auto* d = graphics::rhi::g_deviceManager.GetDevice(1);
-    return d ? d : graphics::rhi::g_deviceManager.GetDevice(0);
-}
 
 } // anonymous namespace
 
@@ -70,9 +90,12 @@ id::id_type register_mesh_asset(graphics::rhi::RHIMeshAsset& asset) {
 void foreach_gpu_mesh(GpuMeshCallback callback) {
     if (!callback) return;
     std::lock_guard<std::mutex> lock(asset_mutex());
-    for (auto& [id, mesh] : gpu_mesh_table()) {
-        callback(id, mesh.get());
-    }
+    const auto& devices = graphics::rhi::g_deviceManager;
+    const u32 owner = devices.GetRegistrationId(devices.GetActiveDevice());
+    prune_retired_meshes(owner);
+    const auto bucket = gpu_mesh_table().find(owner);
+    if (bucket == gpu_mesh_table().end()) return;
+    for (auto& [id, mesh] : bucket->second) callback(id, mesh.get());
 }
 
 bool get_rhi_mesh_asset(id::id_type id, graphics::rhi::RHIMeshAsset& out) {
@@ -84,43 +107,37 @@ bool get_rhi_mesh_asset(id::id_type id, graphics::rhi::RHIMeshAsset& out) {
 }
 
 graphics::rhi::RHIGpuMesh* get_rhi_gpu_mesh(id::id_type id) {
+    const auto& devices = graphics::rhi::g_deviceManager;
+    auto* device = devices.GetActiveDevice();
+    const u32 owner = devices.GetRegistrationId(device);
     {
         std::lock_guard<std::mutex> lock(asset_mutex());
-        auto it = gpu_mesh_table().find(id);
-        if (it != gpu_mesh_table().end()) {
-            return it->second.get();
+        prune_retired_meshes(owner);
+        if (!owner) return nullptr;
+        const auto bucket = gpu_mesh_table().find(owner);
+        if (bucket != gpu_mesh_table().end()) {
+            const auto it = bucket->second.find(id);
+            if (it != bucket->second.end()) return it->second.get();
         }
     }
-
-    // Lazily create from CPU asset. Mirrors ContentToEngine.cpp:926-955.
-    if (graphics::rhi::g_deviceManager.GetDeviceCount() == 0) return nullptr;
-
     graphics::rhi::RHIMeshAsset asset;
     if (!get_rhi_mesh_asset(id, asset)) return nullptr;
-
-    // nextDeviceId_ starts at 1, so the first registered device is id 1.
-    auto* device = graphics::rhi::g_deviceManager.GetDevice(1);
-    if (!device) {
-        device = graphics::rhi::g_deviceManager.GetDevice(0);
-    }
-    if (!device) return nullptr;
-
     auto mesh = std::make_unique<graphics::rhi::RHIGpuMesh>();
     if (!mesh->Initialize(*device, asset)) {
         return nullptr;
     }
 
-    auto* result = mesh.get();
     std::lock_guard<std::mutex> lock(asset_mutex());
-    gpu_mesh_table()[id] = std::move(mesh);
-    return result;
+    if (devices.GetDevice(owner) != device) return nullptr;
+    return gpu_mesh_table()[owner].try_emplace(id, std::move(mesh)).first->second.get();
 }
 
 graphics::rhi::ResourceHandle get_rhi_texture_handle(id::id_type id) {
     std::lock_guard<std::mutex> lock(asset_mutex());
     auto it = texture_table().find(id);
-    if (it == texture_table().end()) return graphics::rhi::handles::INVALID_RESOURCE;
-    return it->second;
+    if (it == texture_table().end() || !it->second.owner())
+        return graphics::rhi::handles::INVALID_RESOURCE;
+    return it->second.handle;
 }
 
 // The metal ContentToEngine encodes RHI id into a fake pointer; on WASM the side-table
@@ -182,11 +199,12 @@ id::id_type create_resource(const void* data, asset_type::type type, GraphicsAPI
     if (!data) return id::invalid_id;
     if (type != asset_type::texture) return id::invalid_id;
 
-    auto* device = preferred_device ? preferred_device : first_device();
-    if (!device) {
-        PRIMAL_LOG_STREAM(Error, "Engine") << "[StubsEmscripten] create_resource: no device registered" << std::endl;
+    auto* device = preferred_device ? preferred_device : graphics::rhi::g_deviceManager.GetActiveDevice();
+    if (!device || !device->IsValid() || device->GetPlatform() != graphics::rhi::RHIPlatform::Dawn) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[StubsEmscripten] create_resource: no valid Dawn device" << std::endl;
         return id::invalid_id;
     }
+    const u32 owner = graphics::rhi::g_deviceManager.GetRegistrationId(device);
 
     // Mirror ContentToEngine.cpp Dawn branch (880-948).
     utl::blob_stream_reader blob((const u8*)data);
@@ -240,7 +258,7 @@ id::id_type create_resource(const void* data, asset_type::type type, GraphicsAPI
     {
         std::lock_guard<std::mutex> lock(asset_mutex());
         new_id = next_texture_id++;
-        texture_table()[new_id] = handle;
+        texture_table().emplace(new_id, CachedTexture{owner, dawnDevice->GetWasmLifetime(), handle});
     }
     return new_id;
 }
@@ -250,16 +268,17 @@ id::id_type create_resource(const void* data, asset_type::type type, GraphicsAPI
 void destroy_resource(id::id_type id, asset_type::type type, GraphicsAPI api) {
     if (!id::is_valid(id)) return;
     if (type == asset_type::texture) {
-        graphics::rhi::ResourceHandle handle{graphics::rhi::handles::INVALID_RESOURCE};
+        CachedTexture texture;
         {
             std::lock_guard<std::mutex> lock(asset_mutex());
             auto it = texture_table().find(id);
             if (it == texture_table().end()) return;
-            handle = it->second;
+            texture = it->second;
             texture_table().erase(it);
         }
-        if (handle != graphics::rhi::handles::INVALID_RESOURCE) {
-            if (auto* device = first_device()) device->DestroyTexture(handle);
+        if (texture.handle != graphics::rhi::handles::INVALID_RESOURCE) {
+            if (auto* device = texture.owner())
+                device->DestroyTexture(texture.handle);
         }
     }
     // mesh 类资源由 asset_table/gpu_mesh_table 承载（register_mesh_asset 路径），
@@ -268,10 +287,9 @@ void destroy_resource(id::id_type id, asset_type::type type, GraphicsAPI api) {
 }
 
 void shutdown() {
-    // Stub: WASM side-tables (asset_table, gpu_mesh_table) tear down at process
-    // exit. Native ContentToEngine.cpp::shutdown() drains those maps under
-    // mutex; here the maps are static locals in accessor functions and are
-    // cleaned up by their destructors at static-storage teardown.
+    // Process-lifetime CPU assets may still be borrowed by live devices.
+    std::lock_guard<std::mutex> lock(asset_mutex());
+    prune_retired_meshes(0);
 }
 
 } // namespace primal::content

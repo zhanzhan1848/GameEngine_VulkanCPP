@@ -10,7 +10,7 @@
 // source of recurring fence/command-buffer-in-use validation errors.
 
 #include "RenderTestFramework.h"
-#include "Engine/Graphics/RHI/Core/RHIDevice.h"
+#include "Engine/Graphics/RHI/Core/RHIDeviceFactory.h"
 #include "Engine/Graphics/RHI/Systems/RenderSystem.h"
 #include "Engine/Graphics/RHI/Components/RHICamera.h"
 #include <chrono>
@@ -74,8 +74,6 @@ private:
         u32 Width() const { return generation == 1 ? 1280 : 1920; }
         u32 Height() const { return generation == 1 ? 720 : 1080; }
         primal::graphics::StandardRenderPipeline::ShaderHandles shaders{};
-        primal::graphics::rhi::ResourceHandle albedo{}, normal{}, orm{};
-        primal::graphics::rhi::SamplerHandle sampler{};
     } recreate_;
     bool LoadSponzaScene();
     // T2.1 (F7): Vulkan GI numerical band gate — frame-90 readback of probe
@@ -109,7 +107,9 @@ private:
 
     primal::platform::window window_;
     primal::graphics::rhi::RHIDeviceBase* device_{nullptr};
-    std::unique_ptr<primal::graphics::rhi::RHIDeviceBase> deviceOwnership_;
+    std::unique_ptr<primal::graphics::rhi::RHIDeviceBase,
+                    decltype(&primal::graphics::rhi::DestroyRHIDevice)>
+        deviceOwnership_{nullptr, &primal::graphics::rhi::DestroyRHIDevice};
     primal::graphics::RenderSystem renderSystem_;
     std::unique_ptr<primal::graphics::StandardRenderPipeline> pipeline_;
     primal::graphics::RenderScene scene_;

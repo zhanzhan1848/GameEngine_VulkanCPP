@@ -2,7 +2,7 @@
 
 #include "RenderTestFramework.h"
 #include "Engine/Graphics/RenderPipeline/Modules/PassDebugViewModule.h"
-#include "Engine/Graphics/RHI/Core/RHIDevice.h"
+#include "Engine/Graphics/RHI/Core/RHIDeviceFactory.h"
 #include "Engine/Graphics/RHI/Systems/RenderSystem.h"
 #include "Engine/Graphics/RHI/Components/RHICamera.h"
 #include "Engine/Graphics/RenderGraph/RenderGraph.h"
@@ -72,7 +72,9 @@ private:
     static TestNaniteStreamingPipeline* instance;
     // Core rendering components
     primal::graphics::rhi::RHIDeviceBase* device_{ nullptr };
-    std::unique_ptr<primal::graphics::rhi::RHIDeviceBase> device_ownership_;
+    std::unique_ptr<primal::graphics::rhi::RHIDeviceBase,
+                    decltype(&primal::graphics::rhi::DestroyRHIDevice)>
+        device_ownership_{nullptr, &primal::graphics::rhi::DestroyRHIDevice};
     primal::platform::window window_;
     primal::graphics::rhi::ResourceHandle sceneDepthTexture_{ primal::graphics::rhi::handles::INVALID_RESOURCE };  // Actual rendered depth for HZB
     primal::graphics::RenderSystem renderSystem_;
@@ -86,6 +88,7 @@ private:
     std::unique_ptr<primal::graphics::SceneExtractionSystem> extractionSystem_;
 
     // GPU Material Registry
+    primal::graphics::rhi::SamplerHandle arraySampler_{primal::graphics::rhi::handles::INVALID_SAMPLER};
     std::unique_ptr<primal::graphics::nanite::GPUMaterialRegistry> gpuMaterialRegistry_;
     primal::jobsystem::JobHandle materialBuildJob_;
     bool useProceduralUV_{ false };

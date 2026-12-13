@@ -126,6 +126,25 @@ class TestP1Player(unittest.TestCase):
                                      "VULKAN_SDK": "installed"}, clear=True):
             self.assertEqual(player.clean_environment(), {"VULKAN_SDK": "installed"})
 
+    def test_private_instance_fault_evidence(self):
+        scratch = self.root / "faults"
+        scratch.mkdir()
+        sample = b"vkDestroyInstance c0000005 validation 000000000001cc02\n"
+        known = scratch / "primal-instance-fault-12"
+        known.write_bytes(sample)
+        (scratch / "primal-instance-fault-42").write_bytes(sample.replace(
+            b"validation 000000000001cc02", b"unknown 0000000000000000"))
+        for key, bad in enumerate((sample.replace(b"validation", b"C:/host.dll"),
+                                   sample.replace(b"validation", b"unknown"),
+                                   sample.replace(b"00000000", b"00007fff"),
+                                   sample.replace(b"c0000005", b"80000003"),
+                                   sample + sample, sample.rstrip(), b"x" * 97)):
+            (scratch / f"primal-instance-fault-{key}").write_bytes(bad)
+        (scratch / "primal-instance-fault-shared").write_bytes(sample)
+        self.assertEqual(player.instance_faults(scratch), [
+            dict(site="vkDestroyInstance", exception="c0000005", module="validation", offset="000000000001cc02"),
+            dict(site="vkDestroyInstance", exception="c0000005", module="unknown", offset=None)])
+
     def test_hardware_and_validation_are_required(self):
         data = log_text("d3d12")
         self.assertEqual(self.parse(data, "d3d12")["adapter"], "Example GPU")

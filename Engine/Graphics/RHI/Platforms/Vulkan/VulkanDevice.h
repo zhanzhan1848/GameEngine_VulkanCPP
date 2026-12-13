@@ -131,6 +131,11 @@ public:
     VkDescriptorSetLayout GetImplicitComputeSetLayout() const { return implicitComputeSetLayout_; }
     VkDescriptorSetLayout GetEmptyPaddingSetLayout() const { return emptyPaddingSetLayout_; }
 
+    // The request flag alone cannot certify that errors reach the host.
+    bool HasActiveValidation() const {
+        return validationEnabled_ && debugMessenger_ != VK_NULL_HANDLE;
+    }
+
     /// Debug utils 设对象名函数(给资源挂 label)
     PFN_vkSetDebugUtilsObjectNameEXT GetDebugUtilsSetObjectName() const {
         return vkSetDebugUtilsObjectName_;

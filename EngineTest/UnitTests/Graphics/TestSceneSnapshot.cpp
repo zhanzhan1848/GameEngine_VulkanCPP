@@ -1,4 +1,5 @@
 #include "../TestFramework.h"
+#include "../../Utils/TestEnv.h"
 #include "Engine/Common/PrimitiveTypes.h"
 #include "Engine/Common/Id.h"
 #include "Engine/Graphics/Scene/RenderSceneSnapshot.h"
@@ -184,6 +185,9 @@ namespace {
         transform_info.rotation[1] = quat.vector.y;
         transform_info.rotation[2] = quat.vector.z;
         transform_info.rotation[3] = quat.vector.w;
+#else
+        // All entity fixtures start unrotated. Keep the same unit quaternion as on Apple.
+        transform_info.rotation[3] = 1.0f;
 #endif
 
         primal::script::init_info script_info{};
@@ -229,11 +233,8 @@ namespace {
             bool hadRoot;
             std::string oldRoot;
             static bool SetRoot(const char* root) {
-#ifdef _WIN32
-                return _putenv_s("PRIMAL_SHADER_ROOT", root ? root : "") == 0;
-#else
-                return (root ? setenv("PRIMAL_SHADER_ROOT", root, 1) : unsetenv("PRIMAL_SHADER_ROOT")) == 0;
-#endif
+                return (root ? primaltest::SetEnv("PRIMAL_SHADER_ROOT", root)
+                             : primaltest::UnsetEnv("PRIMAL_SHADER_ROOT")) == 0;
             }
             ~Fixture() {
                 SetRoot(hadRoot ? oldRoot.c_str() : nullptr);
@@ -1516,6 +1517,13 @@ namespace {
 }
     
 int main() {
+    // A standalone Windows build can live outside the checkout. CTest or a
+    // caller-supplied deployment still takes priority over the compiled root.
+#ifdef PROJECT_ROOT
+    if (const auto* root = std::getenv("PRIMAL_SHADER_ROOT"); !root || !*root) {
+        if (primaltest::SetEnv("PRIMAL_SHADER_ROOT", PROJECT_ROOT) != 0) return 1;
+    }
+#endif
     TestSuite suite("SceneSnapshot");
     
     suite.AddTestCase(TestCase("Nanite_ShaderSources", TestNanite_ShaderSources));

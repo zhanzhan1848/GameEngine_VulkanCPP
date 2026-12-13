@@ -2459,7 +2459,7 @@ class TestP1NativeCollector(unittest.TestCase):
                 stdout.write("[Part30.4] Loaded 3 meshes from Sponza.model\n[Part30.4] Scene proxies: 3\n"
                              "[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080\n[Pipeline] render=1920x1080\n"
                              "[WorldBounceReference] grid=30x17 cosine_samples=256 material=owner_card\n"
-                             f"[WorldLightFixture] loaded lights=1 file={env['PRIMAL_TEST_LIGHT_FILE']}\n"
+                             "[Part37] IBL wired to pipeline\n" f"[WorldLightFixture] loaded lights=1 file={env['PRIMAL_TEST_LIGHT_FILE']}\n"
                              f"[OfflineSDFMerger] Loaded cache: {isolated} (108 MB)\n")
                 requested = env["PRIMAL_P1_SC"] == "1"
                 rows = self._snapshots(False, env["PRIMAL_P1_NANITE"] == "1")
@@ -2499,11 +2499,12 @@ class TestP1NativeCollector(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     run_p1_native.read_trace(path, "SC", 2)
         settings = {"PRIMAL_TEST_LIGHT_FILE": "sun", "PRIMAL_SDF_CACHE_PATH": "cache"}
-        metal = ("[TestModularPipeline] Loaded 1 lights from sun\n[OfflineSDFMerger] Loaded cache: cache\n"
+        metal = ("[TestModularPipeline] Vulkan-reference sunset IBL wired\n"
+                 "[TestModularPipeline] Loaded 1 lights from sun\n[OfflineSDFMerger] Loaded cache: cache\n"
                  "[WorldBounceReference] grid=20x12 cosine_samples=256 material=owner_card\n"
                  "[Pipeline] render=1280x720\n")
         self.assertEqual(run_p1_native.v5_observation(metal, "metal", settings)["bounce_grid"], "20x12")
-        for marker in ("1 lights", "Loaded cache:", "20x12", "256", "1280x720"):
+        for marker in ("1 lights", "Loaded cache:", "20x12", "256", "1280x720", "sunset IBL wired"):
             with self.assertRaises(ValueError):
                 run_p1_native.v5_observation(metal.replace(marker, "missing"), "metal", settings)
 

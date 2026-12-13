@@ -599,6 +599,13 @@ uint32_t SurfaceCachePass::ResolveStaticSlot(uint64_t geometry_digest, uint64_t 
 static constexpr u32 kP1TileOffsetWords = 16u;
 static constexpr u32 kP1TileWords = 4u * 8u * 8u * 16u;
 
+// The world-atlas DXIL reads the shadow inputs at t22..t28. Unlike the GLSL
+// variant it has no register 34 or writable card cache. Apply this distinction
+// consistently to allocation, layout, descriptor updates and synchronization.
+static bool ExactWorldAtlasLayout(RHIPlatform platform, bool worldLights, bool shadowAtlas) {
+    return worldLights && shadowAtlas && utils::ExactComputeReadsEnabled(platform);
+}
+
 static bool P1TileEMARequested(RHIDeviceBase* device) {
     if (device->GetPlatform() != RHIPlatform::Vulkan) return false;
     const char* ema = std::getenv("PRIMAL_P1_TILE_EMA");
@@ -1568,6 +1575,7 @@ void SurfaceCachePass::CreateConstantBuffers() {
     // initialized to 1.0 so untraced texels / SDF-unavailable frames stay lit.
     const char* receiverCache = std::getenv("PRIMAL_VK_SUN_RECEIVER_CACHE");
     if (world_lights_ && shadow_atlas_ && receiverCache && std::strcmp(receiverCache, "1") == 0 &&
+        !ExactWorldAtlasLayout(device_->GetPlatform(), world_lights_, shadow_atlas_) &&
         sun_visibility_cache_==handles::INVALID_RESOURCE && atlas_size_>1 && atlas_size_<=2048) {
         BufferDesc desc{};
         desc.name="WorldSunCardVisibility";
@@ -2000,7 +2008,9 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
             }
         }
         if (shadow_atlas_) {
-            layoutBindings.push_back({34, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
+            const bool exactAtlas = ExactWorldAtlasLayout(device_->GetPlatform(), world_lights_, shadow_atlas_);
+            if (!exactAtlas)
+                layoutBindings.push_back({34, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr});
             {
                 DescriptorSetLayoutBinding item{22, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
                 item.readonly = true;
@@ -2014,6 +2024,9 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
             }
             for (u32 b=25; b<29; ++b)
                 layoutBindings.push_back({b, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr});
+            if (exactAtlas)
+                utils::ExactComputeReads(device_->GetPlatform(), layoutBindings.data(), layoutBindings.size(),
+                                         {22, 23, 24, 25, 26, 27, 28});
         }
         utils::ExactComputeReads(device_->GetPlatform(), layoutBindings.data(), layoutBindings.size(),
                                  {5, 6, 7, 15, 17, 18, 19, 20, 21, 29, 31, 32, 33});
@@ -2124,6 +2137,10 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         bindings[11].is3D = true;
         const u32 traceBindingCount = geometry_first_requested_ ? 18u : 13u;
         utils::ExactComputeReads(device_->GetPlatform(), bindings, traceBindingCount, {7, 12});
+        // Only the base trace DXIL has verified scalar Texture3D reads for the
+        // cascades and their mip views. Preserve the geometry layout as-is.
+        if (!geometry_first_requested_)
+            utils::ExactComputeReads(device_->GetPlatform(), bindings, traceBindingCount, {2, 3, 4, 9, 10, 11});
         indirect_trace_set_layout_ = device_->CreateDescriptorSetLayout({traceBindingCount, bindings});
     } else {
         DescriptorSetLayoutBinding bindings[] = {
@@ -4973,11 +4990,14 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         for (u32 i = 0; i < 4; ++i)
                             evalParams[evalParamCount++] = {18 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
                         if (shadow_atlas_) {
-                            const bool cache=sun_visibility_cache_!=handles::INVALID_RESOURCE;
-                            evalParams[evalParamCount++]={34,DescriptorType::StorageBuffer,cache?sun_visibility_cache_:frame.table,1,
-                                cache ? u64(atlas_size_)*atlas_size_*16 : 16u};
-                            if(cache) cmd->MemoryBarrier(PipelineStage::ComputeShader,PipelineStage::ComputeShader,
-                                AccessFlag::ShaderWrite,AccessFlag::ShaderRead|AccessFlag::ShaderWrite);
+                            if (!ExactWorldAtlasLayout(device_->GetPlatform(), world_lights_, shadow_atlas_)) {
+                                const bool cache = sun_visibility_cache_ != handles::INVALID_RESOURCE;
+                                evalParams[evalParamCount++] = {34, DescriptorType::StorageBuffer,
+                                    cache ? sun_visibility_cache_ : frame.table, 1,
+                                    cache ? u64(atlas_size_) * atlas_size_ * 16 : 16u};
+                                if (cache) cmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::ComputeShader,
+                                    AccessFlag::ShaderWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+                            }
                             evalParams[evalParamCount++] = {22, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes};
                             evalParams[evalParamCount++] = {23, DescriptorType::SampledImage, frame.shadow_atlas};
                             evalParams[evalParamCount++] = {24, DescriptorType::StorageBuffer, frame.sun_info, 1, frame.sun_info_bytes};

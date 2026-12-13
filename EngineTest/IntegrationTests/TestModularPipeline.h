@@ -1,7 +1,7 @@
 #pragma once
 
 #include "RenderTestFramework.h"
-#include "Engine/Graphics/RHI/Core/RHIDevice.h"
+#include "Engine/Graphics/RHI/Core/RHIDeviceFactory.h"
 #include "Engine/Graphics/RHI/Systems/RenderSystem.h"
 #include "Engine/Graphics/RHI/Components/RHICamera.h"
 #include "Engine/Graphics/RenderPipeline/StandardRenderPipeline.h"
@@ -31,7 +31,10 @@ public:
 
 private:
     // Core RHI
-    std::unique_ptr<primal::graphics::rhi::RHIDeviceBase> device_;
+    std::unique_ptr<primal::graphics::rhi::RHIDeviceBase,
+                    decltype(&primal::graphics::rhi::DestroyRHIDevice)>
+        device_{nullptr, &primal::graphics::rhi::DestroyRHIDevice};
+    primal::graphics::rhi::SamplerHandle arraySampler_{primal::graphics::rhi::handles::INVALID_SAMPLER};
     primal::platform::window window_;
     primal::graphics::RenderSystem renderSystem_;
 

@@ -405,16 +405,9 @@ bool TestNaniteStreamingPipeline::InitializeDevice() {
     deviceDesc.platform = graphics::rhi::RHIPlatform::Metal;
     deviceDesc.enableDebug = true;
 
-    auto metalDevice = std::make_unique<graphics::rhi::MetalDevice>(deviceDesc);
-    if (!metalDevice->Initialize()) {
-        return false;
-    }
-
-    device_ = metalDevice.get();
-    graphics::rhi::g_deviceManager.RegisterDevice(device_);
-    device_ownership_ = std::move(metalDevice);
-
-    return true;
+    device_ownership_.reset(graphics::rhi::CreateRHIDevice(deviceDesc));
+    device_ = device_ownership_.get();
+    return device_ != nullptr;
 }
 
 bool TestNaniteStreamingPipeline::InitializeWindowAndRenderSystem() {
@@ -2544,7 +2537,8 @@ bool TestNaniteStreamingPipeline::LoadSponzaScene() {
             }
 
             if (sampler != rhi::handles::INVALID_SAMPLER) {
-                gpuDrawPipeline_->SetTextureArrays(albedoArray, normalArray, ormArray, sampler);
+                arraySampler_ = sampler;
+                gpuDrawPipeline_->SetTextureArrays(albedoArray, normalArray, ormArray, arraySampler_);
                 //std::cout << "[TestNanite] Texture arrays set to GPU draw pipeline (albedo="
                           //<< albedoArray << ", normal=" << normalArray << ", orm=" << ormArray << ")" << std::endl;
             } else {
@@ -6233,6 +6227,11 @@ void TestNaniteStreamingPipeline::Shutdown() {
         resourceManager_->Shutdown();
     }
 
+    if (device_ && arraySampler_ != rhi::handles::INVALID_SAMPLER) {
+        device_->DestroySampler(arraySampler_);
+        arraySampler_ = rhi::handles::INVALID_SAMPLER;
+    }
+
     // Cleanup GPU Material Registry
     if (gpuMaterialRegistry_) {
         // Wait for async build job to complete before destroying registry
@@ -6240,6 +6239,7 @@ void TestNaniteStreamingPipeline::Shutdown() {
             //std::cout << "[TestNanite] Waiting for material build job to complete..." << std::endl;
             materialBuildJob_.Wait();
         }
+        if (device_) gpuMaterialRegistry_->Shutdown(device_);
         gpuMaterialRegistry_.reset();
     }
 

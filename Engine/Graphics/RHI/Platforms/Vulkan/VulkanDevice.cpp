@@ -1500,9 +1500,86 @@ bool VulkanDevice::createInstance() {
     return true;
 }
 
+#if defined(_MSC_VER) && defined(_WIN32)
+namespace {
+// Only the private P1 Player harness supplies the scratch directory. Snapshot
+// module identities before the loader starts unloading layers. The exception
+// filter must not call the loader, allocate, take the log mutex or catch faults.
+struct ExitImage {
+    const char* label;
+    HMODULE base;
+};
+
+LONG RecordInstanceFault(const EXCEPTION_POINTERS* info, const ExitImage* images, size_t count,
+                         const wchar_t* path) {
+    if (!info || !info->ExceptionRecord || info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const auto* pc = info->ExceptionRecord->ExceptionAddress;
+    MEMORY_BASIC_INFORMATION mapping{};
+    const char* module = "unknown";
+    uintptr_t offset = 0;
+    if (VirtualQuery(pc, &mapping, sizeof(mapping)) == sizeof(mapping) && mapping.Type == MEM_IMAGE) {
+        for (size_t i = 0; i < count; ++i) {
+            if (!images[i].base || images[i].base != mapping.AllocationBase) continue;
+            module = images[i].label;
+            offset = reinterpret_cast<uintptr_t>(pc) - reinterpret_cast<uintptr_t>(mapping.AllocationBase);
+            break;
+        }
+    }
+    // Bounded crash record only. Do not expose a virtual address, module path,
+    // stack contents or any environment data. The original exception propagates.
+    char record[96] = "vkDestroyInstance c0000005 ";
+    size_t n = sizeof("vkDestroyInstance c0000005 ") - 1;
+    while (*module && n < sizeof(record) - 20) record[n++] = *module++;
+    record[n++] = ' ';
+    for (int shift = 60; shift >= 0; shift -= 4)
+        record[n++] = "0123456789abcdef"[(static_cast<u64>(offset) >> shift) & 15];
+    record[n++] = '\n';
+    HANDLE output = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (output != INVALID_HANDLE_VALUE) {
+        DWORD written{};
+        WriteFile(output, record, static_cast<DWORD>(n), &written, nullptr);
+        CloseHandle(output);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void DestroyPlayerInstance(VkInstance instance, const wchar_t* path) {
+    const ExitImage images[]{
+        {"loader", GetModuleHandleW(L"vulkan-1.dll")},
+        {"validation", GetModuleHandleW(L"VkLayer_khronos_validation.dll")},
+        {"nvidia", GetModuleHandleW(L"nvoglv64.dll")},
+        {"nvapi", GetModuleHandleW(L"nvapi64.dll")},
+        {"runtime", GetModuleHandleW(L"ucrtbase.dll")},
+        {"ntdll", GetModuleHandleW(L"ntdll.dll")},
+        {"kernelbase", GetModuleHandleW(L"kernelbase.dll")},
+        {"engine", GetModuleHandleW(L"EngineDLL.dll")},
+        {"player", GetModuleHandleW(nullptr)}
+    };
+    __try {
+        vkDestroyInstance(instance, nullptr);
+    } __except (RecordInstanceFault(GetExceptionInformation(), images, sizeof(images) / sizeof(images[0]), path)) {
+        // The filter always continues the original exception search.
+    }
+}
+} // namespace
+#endif
+
 void VulkanDevice::destroyInstance() {
     if (instance_ != VK_NULL_HANDLE) {
-        vkDestroyInstance(instance_, nullptr);
+#if defined(_MSC_VER) && defined(_WIN32)
+        wchar_t path[MAX_PATH]{};
+        const char* probe = std::getenv("PRIMAL_P1_PLAYER");
+        const DWORD length = probe && std::strcmp(probe, "1") == 0
+            ? GetEnvironmentVariableW(L"PRIMAL_P1_FAULT_DIR", path, MAX_PATH) : 0;
+        if (length && length < MAX_PATH - 48 &&
+            swprintf_s(path + length, MAX_PATH - length, L"\\primal-instance-fault-%lu", GetCurrentProcessId()) > 0) {
+            DestroyPlayerInstance(instance_, path);
+        } else
+#endif
+        {
+            vkDestroyInstance(instance_, nullptr);
+        }
         instance_ = VK_NULL_HANDLE;
     }
 }

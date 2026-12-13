@@ -180,3 +180,4 @@ EngineTest/UnitTests/RHI/D3D12/TestD3D12TimestampLogic.cpp|后端专属测试|D3
 EngineTest/UnitTests/RHI/D3D12/TestD3D12TimestampTracker.cpp|后端专属测试|D3D12 专属测试直接核对该后端的设备或内部状态|2026-12-12
 EngineTest/UnitTests/RHI/Dawn/TestDawnDeviceLimits.cpp|后端专属测试|Dawn 专属测试直接核对该后端的设备或内部状态|2026-12-12
 EngineTest/UnitTests/RHI/Metal/TestMetalEncoderTiming.cpp|后端专属测试|Metal 专属测试直接核对该后端的设备或内部状态|2026-12-12
+EngineTest/UnitTests/RHI/Metal/TestMetalIBLCoverage.cpp|后端专属测试|核对 Metal 烘焙提交的原生命令完成状态和立方体纹理尺寸|2026-12-13

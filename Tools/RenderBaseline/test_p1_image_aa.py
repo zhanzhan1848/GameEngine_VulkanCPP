@@ -58,7 +58,7 @@ class AASplit(unittest.TestCase):
             print(stable_log("metal"), file=stdout)
         print("[TestModularPipeline] Loaded 393 meshes\n[TestModularPipeline] Added 393 proxies\n"
               "[MetalSponza] device=Test\n[P1] sc_on_demand requested=1 effective=0 atlas_ledger_live=6 ok\n"
-              f"[TestModularPipeline] Loaded 1 lights from {env['PRIMAL_TEST_LIGHT_FILE']}\n"
+              "[TestModularPipeline] Vulkan-reference sunset IBL wired\n" f"[TestModularPipeline] Loaded 1 lights from {env['PRIMAL_TEST_LIGHT_FILE']}\n"
               f"[OfflineSDFMerger] Loaded cache: {env['PRIMAL_SDF_CACHE_PATH']}\n"
               "[Pipeline] render=1280x720\n[WorldBounceReference] grid=20x12 cosine_samples=256 ok\n"
               "Metal API Validation Enabled\nmeshes=393 albedo=392 normal=392 orm=374\n"

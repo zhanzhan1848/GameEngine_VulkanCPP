@@ -43,11 +43,13 @@ if(ENABLE_VULKAN)
             "${CMAKE_CURRENT_SOURCE_DIR}/RHI/Core/Shaders/SSRTrace.wgsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/RHI/Core/Shaders/SSRComposite.wgsl"
             "${dawn_shader_dir}/SSRPass.wgsl"
+            "${dawn_shader_dir}/IBL_BRDFIntegration.wgsl"
+            "${dawn_shader_dir}/IBL_EquirectangularToCube.wgsl"
             "${dawn_shader_dir}/IBL_IrradianceConvolution.wgsl")
         get_filename_component(name "${source}" NAME_WE)
         set(spv "${fixture_spv_dir}/${name}.spv")
         set(includes)
-        if(name STREQUAL "IBL_IrradianceConvolution")
+        if(name STREQUAL "IBL_IrradianceConvolution" OR name STREQUAL "IBL_BRDFIntegration")
             set(includes "${dawn_shader_dir}/IBL_Hammersley.wgsl")
         endif()
         add_custom_command(OUTPUT "${spv}"
@@ -1155,7 +1157,9 @@ if(ENABLE_VULKAN)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
     # stale-test port: shared UnitTestAssetsCopy target replaces racy per-target POST_BUILD copy
-    add_dependencies(TestVulkanIBLPrecomputer UnitTestAssetsCopy)
+    # Production IBL loads Engine/Graphics/Vulkan/shaders/*.spv, unlike
+    # the math fixtures, which consume the generated Assets/Shaders files.
+    add_dependencies(TestVulkanIBLPrecomputer UnitTestAssetsCopy VulkanShadersCopy)
 
     # Phase 4b-T4.2: production ForwardRenderer end-to-end smoke test on Vulkan.
     # Validates T4.1 bypassProd gating — ForwardRenderer::Initialize creates
@@ -1652,6 +1656,19 @@ if(APPLE)
         ${CMAKE_SOURCE_DIR}/OSAPI/MAC
     )
     # MetalMath是header-only的，不需要链接Metal框架，只需要Foundation等
+
+    if(NOT PRIMAL_IOS)
+        add_executable(TestMetalIBLCoverage RHI/Metal/TestMetalIBLCoverage.cpp)
+        target_include_directories(TestMetalIBLCoverage PRIVATE
+            ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common
+            ${CMAKE_SOURCE_DIR}/OSAPI/MAC)
+        target_link_libraries(TestMetalIBLCoverage PRIVATE Engine
+            "-framework Foundation" "-framework Metal" "-framework MetalKit" "-framework QuartzCore")
+        add_test(NAME TestMetalIBLCoverage COMMAND TestMetalIBLCoverage)
+        # Use the production RHI shaders, without the test host's legacy shaders/ overrides.
+        set_tests_properties(TestMetalIBLCoverage PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            ENVIRONMENT "MTL_DEBUG_LAYER=1;PRIMAL_METAL_VALIDATE=1" TIMEOUT 120 RUN_SERIAL TRUE)
+    endif()
 
     # 创建Metal Pipeline测试
     add_executable(TestMetalPipeline Graphics/Metal/TestMetalPipeline.cpp)
@@ -2315,25 +2332,26 @@ if(APPLE)
     target_include_directories(UnitClusterSlotReuse PRIVATE
         ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
     add_test(NAME UnitClusterSlotReuse COMMAND UnitClusterSlotReuse)
+endif()
 
-    # 创建 Scene Snapshot 测试
-    add_executable(TestSceneSnapshot Graphics/TestSceneSnapshot.cpp
-        ${CMAKE_SOURCE_DIR}/Engine/Graphics/Scene/RenderSceneSnapshot.cpp
-        ${CMAKE_SOURCE_DIR}/Engine/Graphics/Scene/SceneExtractionSystem.cpp
-    )
-    target_include_directories(TestSceneSnapshot PRIVATE 
+# The snapshot and shader fixtures use CPU devices on both desktop hosts.
+if(APPLE OR WIN32)
+    add_executable(TestSceneSnapshot Graphics/TestSceneSnapshot.cpp)
+    target_include_directories(TestSceneSnapshot PRIVATE
         ${CMAKE_SOURCE_DIR}
         ${CMAKE_SOURCE_DIR}/Engine
         ${CMAKE_SOURCE_DIR}/Engine/Common
-        ${CMAKE_SOURCE_DIR}/OSAPI/MAC
     )
-    target_link_libraries(TestSceneSnapshot PRIVATE 
-        Engine
-        "-framework Foundation"
-        "-framework Metal"
-        "-framework MetalKit"
-        "-framework QuartzCore"
-    )
+    target_link_libraries(TestSceneSnapshot PRIVATE Engine)
+    if(APPLE)
+        target_include_directories(TestSceneSnapshot PRIVATE ${CMAKE_SOURCE_DIR}/OSAPI/MAC)
+        target_link_libraries(TestSceneSnapshot PRIVATE
+            "-framework Foundation"
+            "-framework Metal"
+            "-framework MetalKit"
+            "-framework QuartzCore"
+        )
+    endif()
     target_compile_definitions(TestSceneSnapshot PRIVATE 
         $<$<CONFIG:Debug>:DEBUG> 
         $<$<CONFIG:Debug>:_DEBUG> 
@@ -2344,9 +2362,6 @@ if(APPLE)
     set_target_properties(TestSceneSnapshot PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
-
-    ####
-
 endif()
 
 # RHI GPU优化测试

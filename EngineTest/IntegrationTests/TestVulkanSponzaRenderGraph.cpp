@@ -1,6 +1,7 @@
 #include "Graphics/RenderPipeline/Modules/ForwardSceneRenderer.h"
 #include "../Utils/ProbeDiagnosticReadback.h"
 #include "../Utils/SponzaTextureUpload.h"
+#include "Engine/Graphics/Utils/ComputeViewAccess.h"
 #include "Engine/Graphics/Utilities/CPUStallAudit.h"
 #include "Engine/Graphics/Lumen/SurfaceCache/BoundaryPointIndex.h"
 #include "Graphics/RHI/Core/CardSurfaceIdentity.h"
@@ -508,7 +509,11 @@ bool TestVulkanSponzaRenderGraph::Initialize() {
     // binds a 1x1 white fallback when IBL handles are INVALID). Test still
     // passes without IBL; visible fidelity is degraded.
     if (!InitializeIBL()) {
-        if (std::getenv("PRIMAL_TEST_LIGHT_FILE")) return false;
+        if (std::getenv("PRIMAL_TEST_LIGHT_FILE")) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[Sponza] Required IBL initialization failed";
+            Shutdown();
+            std::exit(2);
+        }
         std::cerr << "[Part37] InitializeIBL failed — continuing without IBL" << std::endl;
     }
     SponzaWatchdogTouch();  // r7: IBL 预计算（或其降级）完成
@@ -560,10 +565,6 @@ bool TestVulkanSponzaRenderGraph::InitializeDevice() {
     desc.enableDebug = !timing;
     if (timing) PRIMAL_LOG_STREAM(Info, "Render") << "[P1] validation=0 timing=1" << std::endl;
 
-    // R3 (D3D12 视觉对齐, agent T): RHI_TEST_PLATFORM 参数化（先例
-    // TestRHISponzaShared.cpp）。缺省/显式 "vulkan" → 下面 VulkanDevice 现行
-    // 路径零改动；"d3d12" → rhi::CreateRHIDevice 工厂（Windows+ENABLE_D3D12
-    // 构建返回 D3D12Device；其余平台按 M0 F0-1 契约返回 nullptr）。
     const char* platformEnv = std::getenv("RHI_TEST_PLATFORM");
     if (platformEnv && std::strcmp(platformEnv, "vulkan") != 0 &&
         std::strcmp(platformEnv, "d3d12") != 0) {
@@ -571,37 +572,20 @@ bool TestVulkanSponzaRenderGraph::InitializeDevice() {
                   << platformEnv << "'" << std::endl;
         return false;
     }
-    if (platformEnv && std::strcmp(platformEnv, "d3d12") == 0) {
+    if (platformEnv && std::strcmp(platformEnv, "d3d12") == 0)
         desc.platform = RHIPlatform::D3D12;
-        // 工厂内部完成 Initialize + g_deviceManager 注册（勿重复注册）。
-        RHIDeviceBase* d3d12Device = CreateRHIDevice(desc);
-        if (!d3d12Device) {
-            std::cerr << "[Part30.4] D3D12 device unavailable: CreateRHIDevice "
-                         "returned nullptr — non-Windows / ENABLE_D3D12=OFF "
-                         "build, or Windows device init failed (check Agility "
-                         "SDK install and D3D12 debug layer). Exiting."
-                      << std::endl;
-            return false;
-        }
-        std::cerr << "[Part30.4] D3D12 device: "
-                  << d3d12Device->GetDeviceInfo().deviceName << std::endl;
-        device_ = d3d12Device;
-        // 所有权进现有 deviceOwnership_（基类 unique_ptr 多态析构）；工厂
-        // 生命周期（Shutdown+delete+g_deviceManager 注销）在 Shutdown() 尾部
-        // 按平台分派（Vulkan 维持原 unique_ptr 默认删除零改动）。
-        deviceOwnership_.reset(d3d12Device);
-        return true;
-    }
 
-    auto vulkanDevice = std::make_unique<VulkanDevice>(desc);
-    if (!vulkanDevice->Initialize()) {
-        std::cerr << "[Part30.4] VulkanDevice::Initialize failed" << std::endl;
+    deviceOwnership_.reset(CreateRHIDevice(desc));
+    device_ = deviceOwnership_.get();
+    if (!device_) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[Part30.4] Failed to initialize "
+            << (desc.platform == RHIPlatform::D3D12 ? "D3D12" : "Vulkan") << " device";
         return false;
     }
-
-    device_ = vulkanDevice.get();
-    g_deviceManager.RegisterDevice(device_);
-    deviceOwnership_ = std::move(vulkanDevice);
+    if (desc.platform == RHIPlatform::D3D12) {
+        PRIMAL_LOG_STREAM(Info, "Render") << "[Part30.4] D3D12 device: "
+            << device_->GetDeviceInfo().deviceName;
+    }
     return true;
 }
 
@@ -1075,14 +1059,10 @@ bool TestVulkanSponzaRenderGraph::ConfigurePipeline() {
     if (recreate_.enabled) {
         auto& draw = nanite::GPUDrivenDrawPipeline::Get();
         if (!draw.IsInitialized()) return false;
-        // Shutdown owns these defaults. The scene registry and host own the
-        // arrays and sampler subsequently installed by LoadSponzaScene.
-        recreate_.albedo = draw.GetAlbedoTextureArray();
-        recreate_.normal = draw.GetNormalTextureArray();
-        recreate_.orm = draw.GetORMTextureArray();
-        recreate_.sampler = draw.GetTextureSampler();
-        if (recreate_.albedo == handles::INVALID_RESOURCE || recreate_.normal == handles::INVALID_RESOURCE ||
-            recreate_.orm == handles::INVALID_RESOURCE || recreate_.sampler == handles::INVALID_SAMPLER) return false;
+        if (draw.GetAlbedoTextureArray() == handles::INVALID_RESOURCE ||
+            draw.GetNormalTextureArray() == handles::INVALID_RESOURCE ||
+            draw.GetORMTextureArray() == handles::INVALID_RESOURCE ||
+            draw.GetTextureSampler() == handles::INVALID_SAMPLER) return false;
     }
     subsystemsInitialized_ = true;
     return true;
@@ -1131,9 +1111,8 @@ bool TestVulkanSponzaRenderGraph::FinishRecreateStage() {
         << ",\"reconstruct\":" << counts.reconstruct << "}" << std::endl;
     if (!world && (!counts.trace || !counts.resolve || !counts.reconstruct)) return false;
 
-    // Restore the draw singleton's ownership before its Shutdown. Its lazy
+    // Borrowed material bindings survive shutdown in the registry. The
     // geometry cache must forget the previous generation's identical signature.
-    draw.SetTextureArrays(state.albedo, state.normal, state.orm, state.sampler);
     draw.ShutdownCardCaptureResources();
     draw.DestroyGlobalGeometryBuffers();
     capture.Finish(*pipeline_); // checked TryShutdown and final ledger snapshot
@@ -2602,10 +2581,15 @@ bool TestVulkanSponzaRenderGraph::InitializeIBL() {
         return false;
     }
 
-    {
-        CommandBufferHandle cmd = device_->CreateCommandBuffer(CommandQueueType::Graphics);
-        RHICommandBuffer* vcmd = rhi::GetCommandBuffer(cmd);
-        vcmd->Reset(); vcmd->Begin();
+    const auto runIbl = [&](CommandQueueType queue, auto record) {
+        const auto result = primal::test::sponza::RunImmediate(*device_, rhi::GetCommandBuffer,
+                                                               queue, record, [](bool) {});
+        if (result.unconfirmed) upload_audit::StopProbe("IBL submission remained in flight after failed drain", -1);
+        if (result.failure)
+            PRIMAL_LOG_STREAM(Error, "Render") << "[Part37] IBL command failed at " << result.failure;
+        return !result.failure;
+    };
+    const bool uploaded = runIbl(CommandQueueType::Graphics, [&](RHICommandBuffer* vcmd) {
         BufferTextureCopyRegion region{};
         region.bufferOffset = 0;
         region.bufferRowLength = 0;
@@ -2623,13 +2607,13 @@ bool TestVulkanSponzaRenderGraph::InitializeIBL() {
         toSRV.subresource = 0xFFFFFFFF;
         toSRV.queueFamily = 0xFFFFFFFF;
         vcmd->InsertBarrier(&toSRV, 1);
-
-        vcmd->End();
-        vcmd->Submit(0);
-        vcmd->WaitForCompletion();
-        device_->DestroyCommandBuffer(cmd);
-    }
+    });
     device_->DestroyBuffer(eqStaging);
+    if (!uploaded) {
+        device_->DestroyTexture(equirectTex_);
+        equirectTex_ = handles::INVALID_RESOURCE;
+        return false;
+    }
     std::cerr << "[Part37] equirectTex_ ready" << std::endl;
 
     // ----- 5. Create envCube_ (TextureCube RGBA16F) -----
@@ -2707,17 +2691,40 @@ bool TestVulkanSponzaRenderGraph::InitializeIBL() {
     eqBindings[1] = {1, DescriptorType::StorageImage, 1, ShaderStage::Compute, nullptr};
     DescriptorSetLayoutDesc eqLayoutDesc{};
     eqLayoutDesc.bindingCount = 2;
+    // The equirectangular conversion reads t0 and writes u1. The source
+    // image has no UAV. Use the existing exact-read policy for its single SRV.
+    utils::ExactComputeReads(device_->GetPlatform(), eqBindings, eqLayoutDesc.bindingCount, {0});
     eqLayoutDesc.bindings = eqBindings;
     DescriptorSetLayoutHandle eqLayout = device_->CreateDescriptorSetLayout(eqLayoutDesc);
 
+    if (eqLayout == handles::INVALID_DESCRIPTOR_SET_LAYOUT) {
+        device_->DestroyShader(eqCubeCs);
+        return false;
+    }
     PipelineLayoutDesc eqPLDesc{};
     eqPLDesc.setLayoutCount = 1;
     eqPLDesc.setLayouts = &eqLayout;
     eqPLDesc.pushConstantRangeCount = 0;
     PipelineLayoutHandle eqPL = device_->CreatePipelineLayout(eqPLDesc);
 
+    if (eqPL == handles::INVALID_PIPELINE_LAYOUT) {
+        device_->DestroyDescriptorSetLayout(eqLayout);
+        device_->DestroyShader(eqCubeCs);
+        return false;
+    }
     DescriptorSetDesc eqDsDesc{}; eqDsDesc.layout = eqLayout;
     DescriptorSetHandle eqDs = device_->CreateDescriptorSet(eqDsDesc);
+
+    auto releaseLayout = [&] {
+        if (eqDs != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(eqDs);
+        device_->DestroyPipelineLayout(eqPL);
+        device_->DestroyDescriptorSetLayout(eqLayout);
+        device_->DestroyShader(eqCubeCs);
+    };
+    if (eqDs == handles::INVALID_DESCRIPTOR_SET) {
+        releaseLayout();
+        return false;
+    }
 
     DescriptorImageInfo eqSrcInfo{handles::INVALID_SAMPLER, equirectTex_, ResourceState::ShaderResource};
     DescriptorImageInfo eqDstInfo{handles::INVALID_SAMPLER, envCubeArrayView_, ResourceState::UnorderedAccess};
@@ -2731,16 +2738,13 @@ bool TestVulkanSponzaRenderGraph::InitializeIBL() {
     eqCpDesc.layout = eqPL;
     PipelineHandle eqPipe = device_->CreateComputePipeline(eqCpDesc);
     if (eqPipe == handles::INVALID_PIPELINE) {
-        std::cerr << "[Part37] CreateComputePipeline eqPipe failed" << std::endl;
+        releaseLayout();
+        PRIMAL_LOG_STREAM(Error, "Render") << "[Part37] CreateComputePipeline eqPipe failed";
         return false;
     }
 
     // ----- 7. Dispatch equirect→cube -----
-    {
-        CommandBufferHandle cmd = device_->CreateCommandBuffer(CommandQueueType::Compute);
-        RHICommandBuffer* vcmd = rhi::GetCommandBuffer(cmd);
-        vcmd->Reset(); vcmd->Begin();
-
+    const bool populated = runIbl(CommandQueueType::Compute, [&](RHICommandBuffer* vcmd) {
         // envCube_ UNDEFINED → GENERAL (StorageImage write).
         // T4.6.5 part 37: barrier applies to the underlying image (envCube_),
         // not the view — views inherit layout from base image.
@@ -2768,20 +2772,11 @@ bool TestVulkanSponzaRenderGraph::InitializeIBL() {
         toSRV.subresource = 0xFFFFFFFF;
         toSRV.queueFamily = 0xFFFFFFFF;
         vcmd->InsertBarrier(&toSRV, 1);
-
-        vcmd->End();
-        vcmd->Submit(0);
-        vcmd->WaitForCompletion();
-        device_->DestroyCommandBuffer(cmd);
-    }
-    std::cerr << "[Part37] envCube_ populated (faceSize=" << faceSize << ")" << std::endl;
-
-    // Cleanup equirect→cube pipeline resources (no longer needed).
+    });
     device_->DestroyPipeline(eqPipe);
-    device_->DestroyDescriptorSet(eqDs);
-    device_->DestroyPipelineLayout(eqPL);
-    device_->DestroyDescriptorSetLayout(eqLayout);
-    device_->DestroyShader(eqCubeCs);
+    releaseLayout();
+    if (!populated) return false;
+    PRIMAL_LOG_STREAM(Info, "Render") << "[Part37] envCube_ populated (faceSize=" << faceSize << ")";
 
     // ----- 8. IBLPrecomputer: irradiance + prefilter + brdfLUT -----
     iblPrecomputer_ = std::make_unique<IBLPrecomputer>(device_);
@@ -8842,15 +8837,7 @@ void TestVulkanSponzaRenderGraph::Shutdown() {
         std::cerr << "[Part35.7] GC flush done" << std::endl;
     }
 
-    // R3 (D3D12): 工厂创建的设备走工厂生命周期（DestroyRHIDevice =
-    // Shutdown + delete + g_deviceManager 注销，harness 同款）；Vulkan 维持
-    // 原 unique_ptr 默认删除（VulkanDevice 析构链）零改动。
-    if (device_ && device_->GetPlatform() == RHIPlatform::D3D12) {
-        deviceOwnership_.release();
-        DestroyRHIDevice(device_);
-    } else {
-        deviceOwnership_.reset();
-    }
+    deviceOwnership_.reset();
     device_ = nullptr;
     std::cerr << "[Part35.7] device reset done" << std::endl;
 

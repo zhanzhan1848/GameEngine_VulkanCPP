@@ -33,6 +33,13 @@ public:
     explicit DawnDevice(const DeviceDesc& desc);
     ~DawnDevice() override;
 
+#ifdef __EMSCRIPTEN__
+    // One observation token per successful initialization. Device use and
+    // shutdown are serialized by the host. Observers never own the device.
+    struct WasmLifetime { DawnDevice* device; };
+    std::weak_ptr<const WasmLifetime> GetWasmLifetime() const { return wasmLifetime_; }
+#endif
+
     WGPUDevice GetNativeDevice() const { return wgpuDevice_; }
     WGPUQueue GetQueue() const { return wgpuQueue_; }
     WGPUAdapter GetAdapter() const { return wgpuAdapter_; }
@@ -151,6 +158,9 @@ protected:
     void setBufferDirtySizeImpl(ResourceHandle handle, u64 size);
 
 private:
+#ifdef __EMSCRIPTEN__
+    std::shared_ptr<WasmLifetime> wasmLifetime_;
+#endif
     WGPUInstance wgpuInstance_{nullptr};
     WGPUAdapter wgpuAdapter_{nullptr};
     WGPUDevice wgpuDevice_{nullptr};

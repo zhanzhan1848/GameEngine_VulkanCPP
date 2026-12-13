@@ -3,6 +3,40 @@
 #include "Engine/Graphics/RHI/Core/RHITypes.h"
 
 namespace primal::test::sponza {
+struct ImmediateResult {
+    const char* failure{};
+    bool unconfirmed{};
+};
+
+// All resources referenced by record must stay alive until successful completion
+// or a confirmed drain. Signal can fail after D3D12 executed the command list.
+template<class Device, class Lookup, class Record, class Track>
+[[nodiscard]] ImmediateResult RunImmediate(Device& device, Lookup lookup, graphics::rhi::CommandQueueType queue,
+                                           Record record, Track track) {
+    using namespace graphics::rhi;
+    const auto handle = device.CreateCommandBuffer(queue);
+    if (handle == handles::INVALID_COMMAND_BUFFER) return {"CreateCommandBuffer"};
+    auto finish = [&](const char* stage) {
+        device.DestroyCommandBuffer(handle);
+        return ImmediateResult{stage};
+    };
+    auto* cmd = lookup(handle);
+    if (!cmd) return finish("GetCommandBuffer");
+    if (!cmd->Reset()) return finish("Reset");
+    if (!cmd->Begin()) return finish("Begin");
+    record(cmd);
+    if (!cmd->End()) return finish("End");
+    track(true);
+    const bool submitted = cmd->Submit(0);
+    const bool completed = submitted && cmd->WaitForCompletion();
+    track(false);
+    if (completed && device.IsDeviceRemoved()) return {"DeviceRemoved", true};
+    if (completed) return finish(nullptr);
+    const auto* stage = submitted ? "WaitForCompletion" : "Submit";
+    if (!device.WaitIdleConfirmed() || device.IsDeviceRemoved()) return {stage, true};
+    return finish(stage);
+}
+
 struct TextureUploadResult {
     graphics::rhi::ResourceHandle texture;
     const char* failure{};
@@ -18,9 +52,7 @@ template<class Device, class Lookup, class Audit>
     using namespace graphics::rhi;
     ResourceHandle texture = handles::INVALID_RESOURCE;
     ResourceHandle staging = handles::INVALID_RESOURCE;
-    CommandBufferHandle handle = handles::INVALID_COMMAND_BUFFER;
     const auto release = [&] {
-        if (handle != handles::INVALID_COMMAND_BUFFER) device.DestroyCommandBuffer(handle);
         if (staging != handles::INVALID_RESOURCE) device.DestroyBuffer(staging);
     };
     const auto fail = [&](const char* stage, bool unconfirmed = false) {
@@ -62,28 +94,15 @@ template<class Device, class Lookup, class Audit>
     if (staging == handles::INVALID_RESOURCE) return fail("CreateBuffer");
     if (!updated) return fail("UpdateBufferData");
 
-    handle = device.CreateCommandBuffer(CommandQueueType::Graphics);
-    if (handle == handles::INVALID_COMMAND_BUFFER) return fail("CreateCommandBuffer");
-    auto* cmd = lookup(handle);
-    if (!cmd) return fail("GetCommandBuffer");
-    if (!cmd->Reset()) return fail("Reset");
-    if (!cmd->Begin()) return fail("Begin");
-    BufferTextureCopyRegion region{};
-    region.imageExtent = {u32(width), u32(height), 1};
-    cmd->CopyBufferToTexture(staging, texture, &region, 1);
-    if (desc.mipLevels > 1) cmd->GenerateMipmaps(texture);
-    if (!cmd->End()) return fail("End");
-
-    if (audit) audit->command = &audit->texture;
-    const bool submitted = cmd->Submit(0);
-    const bool completed = submitted && cmd->WaitForCompletion();
-    if (audit) audit->command = nullptr;
-    if (!completed) {
-        // D3D12 may have executed the list before Signal failed. A successful
-        // drain permits cleanup only. The upload still failed in either case.
-        const bool idle = device.WaitIdleConfirmed() && !device.IsDeviceRemoved();
-        return fail(submitted ? "WaitForCompletion" : "Submit", !idle);
-    }
+    const auto result = RunImmediate(device, lookup, CommandQueueType::Graphics, [&](auto* cmd) {
+        BufferTextureCopyRegion region{};
+        region.imageExtent = {u32(width), u32(height), 1};
+        cmd->CopyBufferToTexture(staging, texture, &region, 1);
+        if (desc.mipLevels > 1) cmd->GenerateMipmaps(texture);
+    }, [&](bool active) {
+        if (audit) audit->command = active ? &audit->texture : nullptr;
+    });
+    if (result.failure) return fail(result.failure, result.unconfirmed);
     release();
     return {texture};
 }

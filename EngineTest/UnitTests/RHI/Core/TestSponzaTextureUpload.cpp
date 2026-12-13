@@ -100,6 +100,9 @@ int main() {
     Fixture{}.Check("End", "texture buffer write command lookup reset begin copy mips end free-cmd free-buf free-tex");
     Fixture{}.Check("Submit", "texture buffer write command lookup reset begin copy mips end submit idle free-cmd free-buf free-tex");
     Fixture{}.Check("WaitForCompletion", "texture buffer write command lookup reset begin copy mips end submit wait idle free-cmd free-buf free-tex");
+    Fixture lost;
+    lost.removed = true;
+    lost.Check("DeviceRemoved", "texture buffer write command lookup reset begin copy mips end submit wait");
     // No cleanup when completion cannot be proven, even on device removal.
     for (const auto removed : {false, true}) {
         Fixture submit, wait;

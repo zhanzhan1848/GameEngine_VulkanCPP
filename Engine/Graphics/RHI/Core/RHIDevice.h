@@ -912,6 +912,9 @@ public:
      * @param deviceId 设备ID
      */
     void UnregisterDevice(u32 deviceId);
+
+    /// Remove every registration of a retiring device, preserving active-device order.
+    void UnregisterDeviceByPointer(const RHIDeviceBase* device);
     
     /**
      * @brief 获取设备数量
@@ -932,6 +935,15 @@ public:
      *        返回最新注册的。
      */
     RHIDeviceBase* GetActiveDevice() const;
+
+    /// Identity of the latest live registration, or zero for an unregistered owner.
+    u32 GetRegistrationId(const RHIDeviceBase* device) const {
+        if (device) {
+            for (auto i = devices_.size(); i > 0; --i)
+                if (devices_[i - 1].second == device) return devices_[i - 1].first;
+        }
+        return 0;
+    }
 
 private:
     utl::vector<std::pair<u32, RHIDeviceBase*>> devices_;

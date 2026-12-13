@@ -164,6 +164,8 @@ public:
     u32 RegisterContentMaterial(const std::array<u32, 3>& textureIds,
                                 std::shared_ptr<const WorldSurfaceMaterial> surface);
 
+    // Bindings are borrowed. Their owner must keep them alive until the
+    // last draw completes. Rebinding never transfers ownership to this pipeline.
     void SetTextureArrays(rhi::ResourceHandle albedo_array,
                           rhi::ResourceHandle normal_array,
                           rhi::ResourceHandle orm_array,
@@ -463,6 +465,7 @@ private:
 
     bool CreatePipelines();
     void DestroyPipelineResources();
+    void ReleaseMaterialBindings();
     bool CreateResources();
     bool CreateRenderPasses();
     bool CreateDescriptorSets();
@@ -571,6 +574,14 @@ private:
     bool placeholder_textures_layout_done_{ false }; // True after first Execute transitions placeholder arrays to ShaderResource
 
     // 🎨 Texture arrays for material sampling
+    // Only the embedded defaults and editor arrays are ours. The active
+    // bindings below can instead reference a scene material registry.
+    struct MaterialDefaults {
+        rhi::ResourceHandle albedo{rhi::handles::INVALID_RESOURCE};
+        rhi::ResourceHandle normal{rhi::handles::INVALID_RESOURCE};
+        rhi::ResourceHandle orm{rhi::handles::INVALID_RESOURCE};
+        rhi::SamplerHandle sampler{rhi::handles::INVALID_SAMPLER};
+    } material_defaults_;
     rhi::ResourceHandle albedo_texture_array_{ rhi::handles::INVALID_RESOURCE };    // Albedo texture array
     rhi::ResourceHandle normal_texture_array_{ rhi::handles::INVALID_RESOURCE };    // Normal texture array
     rhi::ResourceHandle orm_texture_array_{ rhi::handles::INVALID_RESOURCE };       // ORM texture array

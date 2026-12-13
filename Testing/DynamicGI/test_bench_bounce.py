@@ -75,6 +75,7 @@ class TestP1Timing(unittest.TestCase):
                     "[VulkanDevice] Initialized (validation disabled).", "[P1] validation=0 timing=1",
                     "[Part30.4] Loaded 393 meshes from Sponza.model", "[Part30.4] Scene proxies: 393",
                     "[WorldGI.NativeExtent] image=1920x1080 desc=1920x1080", "[Pipeline] render=1920x1080",
+                    "[Part37] IBL wired to pipeline",
                     f"[WorldLightFixture] loaded lights=1 file={env.get('PRIMAL_TEST_LIGHT_FILE')}",
                     f"[OfflineSDFMerger] Loaded cache: {env.get('PRIMAL_SDF_CACHE_PATH')} (108 MB)",
                 ]

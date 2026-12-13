@@ -210,6 +210,10 @@ def v5_observation(log: str, backend: str, settings: dict) -> dict:
               f"[TestModularPipeline] Loaded 1 lights from {lights}")
     if marker not in log or f"[OfflineSDFMerger] Loaded cache: {cache}" not in log:
         raise ValueError("missing V5 shadowed sun or SDF cache load")
+    ibl = ("[Part37] IBL wired to pipeline" if sponza_host else
+           "[TestModularPipeline] Vulkan-reference sunset IBL wired")
+    if ibl not in log or "IBL unavailable" in log or "InitializeIBL failed" in log:
+        raise ValueError("missing required V5 environment lighting")
     extent = "1920x1080" if sponza_host else "1280x720"
     grid = "30x17" if sponza_host else "20x12"
     if (f" render={extent}" not in log or (sponza_host

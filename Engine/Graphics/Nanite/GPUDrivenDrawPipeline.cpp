@@ -179,17 +179,20 @@ bool GPUDrivenDrawPipeline::Initialize(rhi::RHIDeviceBase* device,
 
     if (!CreateResources()) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create resources" << std::endl;
+        ReleaseMaterialBindings();
         return false;
     }
 
     if (!CreateRenderPasses()) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create render passes" << std::endl;
+        ReleaseMaterialBindings();
         return false;
     }
 
     if (!CreatePipelines()) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create pipelines" << std::endl;
         DestroyPipelineResources();
+        ReleaseMaterialBindings();
         return false;
     }
 
@@ -199,6 +202,7 @@ bool GPUDrivenDrawPipeline::Initialize(rhi::RHIDeviceBase* device,
     if (!CreateDescriptorSets()) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create descriptor sets" << std::endl;
         DestroyPipelineResources();
+        ReleaseMaterialBindings();
         return false;
     }
 
@@ -290,6 +294,24 @@ void GPUDrivenDrawPipeline::DestroyPipelineResources() {
     resolve_slot_ = 0;
 }
 
+void GPUDrivenDrawPipeline::ReleaseMaterialBindings() {
+    if (editor_material_buffer_ != rhi::handles::INVALID_RESOURCE)
+        device_->DestroyBuffer(editor_material_buffer_);
+    editor_material_buffer_ = global_material_data_buffer_ = rhi::handles::INVALID_RESOURCE;
+    placeholder_textures_layout_done_ = false;
+    auto& defaults = material_defaults_;
+    for (auto texture : {defaults.albedo, defaults.normal, defaults.orm,
+                         editor_albedo_array_, editor_normal_array_, editor_orm_array_}) {
+        if (texture != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(texture);
+    }
+    if (defaults.sampler != rhi::handles::INVALID_SAMPLER)
+        device_->DestroySampler(defaults.sampler);
+    editor_albedo_array_ = editor_normal_array_ = editor_orm_array_ = rhi::handles::INVALID_RESOURCE;
+    editor_array_layers_ = 0;
+    defaults = {};
+    SetTextureArrays(defaults.albedo, defaults.normal, defaults.orm, defaults.sampler);
+}
+
 void GPUDrivenDrawPipeline::Shutdown() {
     content_material_textures_.clear();
     editor_surfaces_.assign(1, nullptr);
@@ -313,12 +335,6 @@ void GPUDrivenDrawPipeline::Shutdown() {
         if (indirect_draw_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(indirect_draw_buffer_);
         
         DestroyGlobalGeometryBuffers();
-        if (editor_material_buffer_ != rhi::handles::INVALID_RESOURCE) {
-            device_->DestroyBuffer(editor_material_buffer_);
-        }
-        global_material_data_buffer_ = rhi::handles::INVALID_RESOURCE;
-        editor_material_buffer_ = rhi::handles::INVALID_RESOURCE;
-        
         // Destroy test geometry buffers
         if (vertex_position_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(vertex_position_buffer_);
         if (vertex_normal_buffer_ != rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(vertex_normal_buffer_);
@@ -353,11 +369,7 @@ void GPUDrivenDrawPipeline::Shutdown() {
 
         DestroyEditorCopyPipeline();
 
-        // 🎨 Cleanup texture arrays and sampler
-        if (albedo_texture_array_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(albedo_texture_array_);
-        if (normal_texture_array_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(normal_texture_array_);
-        if (orm_texture_array_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(orm_texture_array_);
-        if (texture_sampler_ != rhi::handles::INVALID_SAMPLER) device_->DestroySampler(texture_sampler_);
+        ReleaseMaterialBindings();
 
         // Cleanup shadow resources
         ShutdownShadowResources();
@@ -462,7 +474,7 @@ bool GPUDrivenDrawPipeline::CreateResources() {
     samplerDesc.addressV = rhi::TextureAddressMode::Wrap;
     samplerDesc.addressW = rhi::TextureAddressMode::Wrap;
     samplerDesc.maxLod = 100.0f;
-    texture_sampler_ = device_->CreateSampler(samplerDesc);
+    material_defaults_.sampler = texture_sampler_ = device_->CreateSampler(samplerDesc);
 
     if (texture_sampler_ == rhi::handles::INVALID_SAMPLER) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create texture sampler" << std::endl;
@@ -481,21 +493,21 @@ bool GPUDrivenDrawPipeline::CreateResources() {
     textureArrayDesc.memoryUsage = rhi::GPUMemoryUsage::Static;
 
     // Create albedo texture array
-    albedo_texture_array_ = device_->CreateTexture(textureArrayDesc);
+    material_defaults_.albedo = albedo_texture_array_ = device_->CreateTexture(textureArrayDesc);
     if (albedo_texture_array_ == rhi::handles::INVALID_RESOURCE) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create albedo texture array" << std::endl;
         return false;
     }
 
     // Create normal texture array
-    normal_texture_array_ = device_->CreateTexture(textureArrayDesc);
+    material_defaults_.normal = normal_texture_array_ = device_->CreateTexture(textureArrayDesc);
     if (normal_texture_array_ == rhi::handles::INVALID_RESOURCE) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create normal texture array" << std::endl;
         return false;
     }
 
     // Create ORM texture array
-    orm_texture_array_ = device_->CreateTexture(textureArrayDesc);
+    material_defaults_.orm = orm_texture_array_ = device_->CreateTexture(textureArrayDesc);
     if (orm_texture_array_ == rhi::handles::INVALID_RESOURCE) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to create ORM texture array" << std::endl;
         return false;
@@ -815,21 +827,10 @@ u32 GPUDrivenDrawPipeline::RegisterEditorMaterial(rhi::ResourceHandle albedo_tex
             return 0;
         }
         editor_array_layers_ = kLayers;
-        // 释放 1×1 占位数组（成员已被编辑器数组接管）
-        if (albedo_texture_array_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(albedo_texture_array_);
-        if (normal_texture_array_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(normal_texture_array_);
-        if (orm_texture_array_ != rhi::handles::INVALID_RESOURCE) device_->DestroyTexture(orm_texture_array_);
-        albedo_texture_array_ = rhi::handles::INVALID_RESOURCE;
-        normal_texture_array_ = rhi::handles::INVALID_RESOURCE;
-        orm_texture_array_ = rhi::handles::INVALID_RESOURCE;
-        // 采样端数组句柄切到编辑器数组（Stage3 描述符每帧重写，下一帧生效）
-        albedo_texture_array_ = editor_albedo_array_;
-        normal_texture_array_ = editor_normal_array_;
-        orm_texture_array_ = editor_orm_array_;
-        // Transition all layers of the newly-created editor arrays out of UNDEFINED
-        // once BEFORE per-layer blits run. Otherwise layer views inherit UNDEFINED
-        // and Execute()'s first-frame placeholder barrier emits UNDEFINED -> SRO
-        // across all 16 layers, discarding copied layers on discrete Vulkan GPUs.
+        // The last bound array may belong to a scene. Retain our tiny defaults
+        // until shutdown, just as when an external registry overrides them.
+        SetTextureArrays(editor_albedo_array_, editor_normal_array_, editor_orm_array_,
+                         material_defaults_.sampler);
         if (rhi::CommandBufferHandle initCbh = device_->CreateCommandBuffer(rhi::CommandQueueType::Graphics);
             initCbh != rhi::handles::INVALID_COMMAND_BUFFER) {
             rhi::RHICommandBuffer* initCmd = rhi::GetCommandBuffer(initCbh);

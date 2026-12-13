@@ -64,6 +64,7 @@ def bundle(root, history):
                  f"[VulkanDevice] Picked physical device: {ADAPTER}",
                  "[Part30.4] Loaded 393 meshes from Sponza.model", "[Part30.4] Scene proxies: 393",
                  "[OfflineSDFMerger] Loaded cache: " + env["PRIMAL_SDF_CACHE_PATH"],
+                 "[Part37] IBL wired to pipeline",
                  "[WorldLightFixture] loaded lights=1 file=" + env["PRIMAL_TEST_LIGHT_FILE"]]
         if history:
             if name != "off":

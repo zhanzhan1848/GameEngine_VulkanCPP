@@ -474,6 +474,26 @@ def rerun(args: argparse.Namespace, name: str, suite: str, entry: str) -> list[s
     return command
 
 
+def instance_faults(scratch: Path) -> list[dict]:
+    """Accept only the fixed, address-free Windows instance-destruction record."""
+    records = []
+    for file in sorted(scratch.glob("primal-instance-fault-*")):
+        if (not re.fullmatch(r"primal-instance-fault-\d{1,10}", file.name) or
+                file.is_symlink() or not file.is_file() or file.stat().st_size > 96):
+            continue
+        match = re.fullmatch(
+            rb"vkDestroyInstance c0000005 (loader|validation|nvidia|nvapi|runtime|ntdll|kernelbase|engine|player|unknown) "
+            rb"([0-9a-f]{16})\n", file.read_bytes())
+        if not match:
+            continue
+        module, offset = (x.decode("ascii") for x in match.groups())
+        if (module == "unknown" and int(offset, 16)) or int(offset, 16) > 0xffffffff:
+            continue
+        records.append(dict(site="vkDestroyInstance", exception="c0000005", module=module,
+                            offset=offset if module != "unknown" else None))
+    return records
+
+
 def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dict:
     cycles = args.room_cycles if suite == "room" and name == "both" else 0
     label = f"{name}-{suite}-{entry}"
@@ -520,6 +540,8 @@ def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dic
         with scratch as tmp, output.open("wb") as stdout, errors.open("wb") as stderr:
             if tmp:
                 env["TEMP"] = env["TMP"] = tmp
+                if args.backend == "vulkan":
+                    env["PRIMAL_P1_FAULT_DIR"] = tmp
             try:
                 p = subprocess.run(command, cwd=native.ROOT, env=env,
                                    stdout=stdout, stderr=stderr)
@@ -530,9 +552,15 @@ def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dic
                                 and not snapshot.is_symlink() and snapshot.is_file()):
                             (directory / "crash").mkdir(exist_ok=True)
                             shutil.copyfile(snapshot, directory / "crash" / snapshot.name)
+                    if args.backend == "vulkan":
+                        faults = instance_faults(Path(tmp))
+                        if faults:
+                            native.write_json(directory / "instance-faults.json", faults)
         result["returncode"] = p.returncode
         if p.returncode:
             raise ValueError(f"{SCRIPTS[suite]} returned {p.returncode}, see {errors}")
+        if (directory / "instance-faults.json").exists():
+            raise ValueError("instance destruction fault despite successful parent exit")
         data = json.loads(output.read_text(encoding="utf-8"))
         if suite == "lights":
             for package in ("mixed", "empty"):

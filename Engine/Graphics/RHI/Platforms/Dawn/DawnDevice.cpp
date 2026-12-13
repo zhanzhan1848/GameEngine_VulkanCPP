@@ -376,6 +376,10 @@ bool DawnDevice::initializeImpl() {
     descriptorSetAllocator_.Reserve(8192);
     renderPassAllocator_.Reserve(1024);
 
+#ifdef __EMSCRIPTEN__
+    wasmLifetime_ = std::make_shared<WasmLifetime>(WasmLifetime{this});
+#endif
+
     return true;
 }
 
@@ -416,6 +420,10 @@ WGPUTextureView DawnDevice::GetDummyTextureView() {
 }
 
 void DawnDevice::shutdownImpl() {
+#ifdef __EMSCRIPTEN__
+    wasmLifetime_->device = nullptr;
+    wasmLifetime_.reset();
+#endif
     // Release dummy texture
     if (dummyTextureView_) { wgpuTextureViewRelease(dummyTextureView_); dummyTextureView_ = nullptr; }
     if (dummyTexture_) { wgpuTextureRelease(dummyTexture_); dummyTexture_ = nullptr; }

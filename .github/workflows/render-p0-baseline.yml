@@ -1563,6 +1563,11 @@ jobs:
             TestStableClusterCompaction `
             UnitHZBMipViews `
             UnitSponzaTextureUpload `
+            TestRHIDeviceFactory `
+            TestVulkanIBL_BRDFLUT `
+            TestVulkanIBL_Equirect `
+            TestVulkanIBL_IrradiancePrefilter `
+            TestVulkanIBLPrecomputer `
             StandaloneGraphics_RenderSystem_Test `
             TestSceneSnapshot `
             TestNaniteStreamingManager `
@@ -1585,7 +1590,9 @@ jobs:
           $python = Get-Command python -ErrorAction SilentlyContinue
           if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
 
-          foreach ($test in @('UnitOfflineSDFInput','UnitSponzaTextureUpload','StandaloneGraphics_RenderSystem_Test','TestSceneSnapshot','UnitMeshletSynthesis','TestStableClusterCompactionVulkan','TestClusterExpansionVulkan')) {
+          foreach ($test in @('UnitOfflineSDFInput','UnitSponzaTextureUpload','TestRHIDeviceFactory',
+                              'TestVulkanIBL_BRDFLUT','TestVulkanIBL_Equirect','TestVulkanIBL_IrradiancePrefilter','TestVulkanIBLPrecomputer',
+                              'StandaloneGraphics_RenderSystem_Test','TestSceneSnapshot','UnitMeshletSynthesis','TestStableClusterCompactionVulkan','TestClusterExpansionVulkan')) {
             & ctest --test-dir $build -C Release -R "^$test$" --no-tests=error --output-on-failure --timeout 180
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

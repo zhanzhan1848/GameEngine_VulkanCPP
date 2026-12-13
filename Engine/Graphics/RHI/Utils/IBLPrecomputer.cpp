@@ -12,6 +12,8 @@
 #include "Utilities/Vector.h"
 #include <set>
 #include "Engine/Common/CoreLogStream.h"
+#include "Engine/Common/CoreDiag.h"
+#include "Graphics/Utils/ComputeViewAccess.h"
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
 // iOS：dev 绝对路径不可用——真机缺文件；模拟器读 ~/Desktop（TCC 保护目录）
 // 令 open() 无限阻塞（2026-11-27 实测）。指向必然不存在的相对路径使候选
@@ -61,6 +63,36 @@ bool IBLPrecomputer::Initialize() {
 }
 
 namespace {
+    // Submit can fail after execution (e.g. a failed fence signal). A fallback
+    // drain only permits cleanup. It cannot turn the failed bake into a result.
+    bool CompleteBake(RHIDeviceBase& device, RHICommandBuffer& cmd, bool submitted) {
+        if (submitted && cmd.WaitForCompletion() && !device.IsDeviceRemoved()) return true;
+        if (!device.WaitIdleConfirmed() || device.IsDeviceRemoved()) {
+            // The caller may release the borrowed input as soon as we return.
+            primal::diag::FatalPipelineExit("[IBLPrecomputer] GPU completion unconfirmed after bake failure");
+        }
+        PRIMAL_LOG_STREAM(Error, "RHI") << "[IBLPrecomputer] "
+            << (submitted ? "Command completion failed" : "Submission failed");
+        return false;
+    }
+
+    // Metal uses the threadgroup dimensions in the PSO. SPIR-V and DXIL
+    // use the 16x16 local size declared by both cubemap filters.
+    constexpr u32 CubeFilterWidth(RHIPlatform platform) {
+        return platform == RHIPlatform::Metal ? 8u : 16u;
+    }
+
+    constexpr u32 CubeFilterGroups(RHIPlatform platform, u32 size) {
+        const auto width = CubeFilterWidth(platform);
+        return size / width + (size % width != 0);
+    }
+
+    static_assert(CubeFilterGroups(RHIPlatform::Metal, 32) == 4 &&
+                  CubeFilterGroups(RHIPlatform::Metal, 128) == 16 &&
+                  CubeFilterGroups(RHIPlatform::Metal, 9) == 2 &&
+                  CubeFilterGroups(RHIPlatform::Vulkan, 17) == 2 &&
+                  CubeFilterGroups(RHIPlatform::D3D12, 128) == 8);
+
     std::string LoadShaderSourceRecursive(const std::string& filename, std::set<std::string>& includedFiles) {
         // Check for include guards/duplicates
         if (includedFiles.find(filename) != includedFiles.end()) {
@@ -204,6 +236,7 @@ bool IBLPrecomputer::CreatePipelines() {
 
     DescriptorSetLayoutDesc commonDesc;
     commonDesc.bindingCount = static_cast<u32>(commonBindings.size());
+    utils::ExactComputeReads(device_->GetPlatform(), commonBindings.data(), commonDesc.bindingCount, {0});
     commonDesc.bindings = commonBindings.data();
 
     irradianceDescLayout_ = device_->CreateDescriptorSetLayout(commonDesc);
@@ -242,6 +275,7 @@ bool IBLPrecomputer::CreatePipelines() {
 
     DescriptorSetLayoutDesc eqDesc;
     eqDesc.bindingCount = device_->GetPlatform() == RHIPlatform::Vulkan ? 2u : 3u;
+    utils::ExactComputeReads(device_->GetPlatform(), eqBindings.data(), eqDesc.bindingCount, {0});
     eqDesc.bindings = eqBindings.data();
 
     equirectToCubeDescLayout_ = device_->CreateDescriptorSetLayout(eqDesc);
@@ -311,7 +345,8 @@ bool IBLPrecomputer::CreatePipelines() {
 
     // 4. Create Pipelines
     ComputePipelineDesc pipeDesc;
-    pipeDesc.threadGroupSize = {8, 8, 1}; // Standard group size
+    const u32 width = CubeFilterWidth(platform);
+    pipeDesc.threadGroupSize = {width, width, 1};
 
     pipeDesc.computeShader = irradianceShader;
     pipeDesc.layout = irradiancePipelineLayout_;
@@ -321,6 +356,7 @@ bool IBLPrecomputer::CreatePipelines() {
     pipeDesc.layout = prefilterPipelineLayout_;
     prefilterPipeline_ = device_->CreateComputePipeline(pipeDesc);
 
+    pipeDesc.threadGroupSize = {8, 8, 1};
     pipeDesc.computeShader = brdfShader;
     pipeDesc.layout = brdfPipelineLayout_;
     brdfPipeline_ = device_->CreateComputePipeline(pipeDesc);
@@ -343,7 +379,8 @@ void IBLPrecomputer::DestroyPipelines() {
 }
 
 ResourceHandle IBLPrecomputer::ComputeEnvironmentCube(ResourceHandle equirectMap, u32 outputSize) {
-    if (equirectToCubePipeline_ == handles::INVALID_PIPELINE) return handles::INVALID_RESOURCE;
+    if (!outputSize || equirectMap == handles::INVALID_RESOURCE ||
+        equirectToCubePipeline_ == handles::INVALID_PIPELINE) return handles::INVALID_RESOURCE;
 
     // Output cubemap — writeable (UnorderedAccess) so CS_EquirectangularToCube
     // can write via texturecube<float, access::write>, face = gid.z.
@@ -382,8 +419,8 @@ ResourceHandle IBLPrecomputer::ComputeEnvironmentCube(ResourceHandle equirectMap
     DescriptorSetDesc dsDesc{};
     dsDesc.layout = equirectToCubeDescLayout_;
     auto ds = device_->CreateDescriptorSet(dsDesc);
-    bool ok = cmd && outputView != handles::INVALID_RESOURCE && ds != handles::INVALID_DESCRIPTOR_SET &&
-              sampler != handles::INVALID_SAMPLER && cmd->Begin();
+    bool ok = cmd && outputView != handles::INVALID_RESOURCE && (!arrayView || outputView != outputTexture) &&
+              ds != handles::INVALID_DESCRIPTOR_SET && sampler != handles::INVALID_SAMPLER && cmd->Begin();
     if (ok) {
         DescriptorImageInfo src{handles::INVALID_SAMPLER,equirectMap,ResourceState::ShaderResource};
         DescriptorImageInfo dst{handles::INVALID_SAMPLER,outputView,ResourceState::UnorderedAccess};
@@ -404,18 +441,19 @@ ResourceHandle IBLPrecomputer::ComputeEnvironmentCube(ResourceHandle equirectMap
         cmd->Dispatch((outputSize+side-1)/side,(outputSize+side-1)/side,6);
         barrier.beforeState = ResourceState::UnorderedAccess; barrier.afterState = ResourceState::ShaderResource;
         cmd->InsertBarrier(&barrier, 1);
-        ok = cmd->End() && cmd->Submit() && cmd->WaitForCompletion();
+        ok = cmd->End() && CompleteBake(*device_, *cmd, cmd->Submit());
     }
+    if (cmdHandle != handles::INVALID_COMMAND_BUFFER) device_->DestroyCommandBuffer(cmdHandle);
     if (ds != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(ds);
     if (sampler != handles::INVALID_SAMPLER) device_->DestroySampler(sampler);
-    if (cmd) device_->DestroyCommandBuffer(cmdHandle);
-    if (arrayView && outputView != handles::INVALID_RESOURCE) device_->DestroyTexture(outputView);
+    if (outputView != handles::INVALID_RESOURCE && outputView != outputTexture) device_->DestroyTexture(outputView);
     if (!ok) { device_->DestroyTexture(outputTexture); return handles::INVALID_RESOURCE; }
     return outputTexture;
 }
 
 ResourceHandle IBLPrecomputer::ComputeIrradianceMap(ResourceHandle envMap, u32 outputSize) {
-    if (irradiancePipeline_ == handles::INVALID_PIPELINE) return handles::INVALID_RESOURCE;
+    if (!outputSize || envMap == handles::INVALID_RESOURCE ||
+        irradiancePipeline_ == handles::INVALID_PIPELINE) return handles::INVALID_RESOURCE;
 
     // 1. Create Output Cubemap
     TextureDesc desc;
@@ -441,26 +479,21 @@ ResourceHandle IBLPrecomputer::ComputeIrradianceMap(ResourceHandle envMap, u32 o
     samplerDesc.addressW = TextureAddressMode::Clamp;
     SamplerHandle sampler = device_->CreateSampler(samplerDesc);
 
-    // 3. Create CommandBuffer
-    CommandBufferHandle cmdHandle = device_->CreateCommandBuffer(CommandQueueType::Graphics);
-    RHICommandBuffer* cmd = GetCommandBuffer(cmdHandle);
-    if (!cmd) return handles::INVALID_RESOURCE;
-
-    cmd->Begin();
-
-    // T4.6.5 part 37 (Bug A fix): output cubemap starts in UNDEFINED layout.
-    // StorageImage descriptor requires GENERAL — transition the whole image
-    // before any Storage write. Without this, validation fires
-    // VUID-vkCmdDispatch-None-01020 and storage writes are silently discarded.
-    ResourceBarrier toUA{};
-    toUA.resource = outputTexture;
-    toUA.beforeState = ResourceState::Unknown;
-    toUA.afterState = ResourceState::UnorderedAccess;
-    toUA.subresource = 0xFFFFFFFF;
-    toUA.queueFamily = 0xFFFFFFFF;
-    cmd->InsertBarrier(&toUA, 1);
-
-    cmd->BindComputePipeline(irradiancePipeline_);
+    CommandBufferHandle cmdHandle = handles::INVALID_COMMAND_BUFFER;
+    DescriptorSetHandle ds = handles::INVALID_DESCRIPTOR_SET;
+    ResourceHandle outputArrayView = handles::INVALID_RESOURCE;
+    ResourceHandle paramBuffer = handles::INVALID_RESOURCE;
+    const auto finish = [&](bool complete) {
+        if (cmdHandle != handles::INVALID_COMMAND_BUFFER) device_->DestroyCommandBuffer(cmdHandle);
+        if (ds != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(ds);
+        if (outputArrayView != handles::INVALID_RESOURCE && outputArrayView != outputTexture)
+            device_->DestroyTexture(outputArrayView);
+        if (paramBuffer != handles::INVALID_RESOURCE) device_->DestroyBuffer(paramBuffer);
+        if (sampler != handles::INVALID_SAMPLER) device_->DestroySampler(sampler);
+        if (!complete) device_->DestroyTexture(outputTexture);
+        return complete ? outputTexture : handles::INVALID_RESOURCE;
+    };
+    if (sampler == handles::INVALID_SAMPLER) return finish(false);
 
     // T4.6.5 part 37 (Bug C fix): WGSL declares output as
     // `texture_storage_2d_array<rgba16float, write>` (OpTypeImage Arrayed=1).
@@ -475,7 +508,8 @@ ResourceHandle IBLPrecomputer::ComputeIrradianceMap(ResourceHandle envMap, u32 o
     arrayViewDesc.mipCount = 1;
     arrayViewDesc.firstArraySlice = 0;
     arrayViewDesc.arraySize = 6;
-    ResourceHandle outputArrayView = device_->CreateTextureView(arrayViewDesc);
+    outputArrayView = device_->CreateTextureView(arrayViewDesc);
+    if (outputArrayView == handles::INVALID_RESOURCE || outputArrayView == outputTexture) return finish(false);
 
     // Single params buffer (WGSL IrradianceParams: faceSize at offset 0)
     BufferDesc bufDesc{
@@ -485,21 +519,22 @@ ResourceHandle IBLPrecomputer::ComputeIrradianceMap(ResourceHandle envMap, u32 o
         GPUMemoryUsage::Dynamic,
         static_cast<u32>(BufferUsageFlags::Uniform)
     };
-    ResourceHandle paramBuffer = device_->CreateBuffer(bufDesc);
+    paramBuffer = device_->CreateBuffer(bufDesc);
+    if (paramBuffer == handles::INVALID_RESOURCE) return finish(false);
 
     IrradianceParams params;
     params.faceSize = outputSize;
     params._pad0 = params._pad1 = params._pad2 = 0;
 
     void* mapped = device_->MapBuffer(paramBuffer, 0, sizeof(IrradianceParams));
-    if (mapped) {
-        memcpy(mapped, &params, sizeof(IrradianceParams));
-        device_->UnmapBuffer(paramBuffer);
-    }
+    if (!mapped) return finish(false);
+    memcpy(mapped, &params, sizeof(IrradianceParams));
+    device_->UnmapBuffer(paramBuffer);
 
     DescriptorSetDesc dsDesc;
     dsDesc.layout = irradianceDescLayout_;
-    DescriptorSetHandle ds = device_->CreateDescriptorSet(dsDesc);
+    ds = device_->CreateDescriptorSet(dsDesc);
+    if (ds == handles::INVALID_DESCRIPTOR_SET) return finish(false);
 
     DescriptorImageInfo envMapInfo;
     envMapInfo.imageView = envMap;
@@ -559,10 +594,26 @@ ResourceHandle IBLPrecomputer::ComputeIrradianceMap(ResourceHandle envMap, u32 o
     writes.push_back(write3);
     device_->UpdateDescriptorSets(writes.size(), writes.data());
 
+    cmdHandle = device_->CreateCommandBuffer(CommandQueueType::Graphics);
+    RHICommandBuffer* cmd = GetCommandBuffer(cmdHandle);
+    if (!cmd || !cmd->Begin()) return finish(false);
+
+    // T4.6.5 part 37 (Bug A fix): output cubemap starts in UNDEFINED layout.
+    // StorageImage descriptor requires GENERAL — transition the whole image
+    // before any Storage write. Without this, validation fires
+    // VUID-vkCmdDispatch-None-01020 and storage writes are silently discarded.
+    ResourceBarrier toUA{};
+    toUA.resource = outputTexture;
+    toUA.beforeState = ResourceState::Unknown;
+    toUA.afterState = ResourceState::UnorderedAccess;
+    toUA.subresource = 0xFFFFFFFF;
+    toUA.queueFamily = 0xFFFFFFFF;
+    cmd->InsertBarrier(&toUA, 1);
+
+    cmd->BindComputePipeline(irradiancePipeline_);
     cmd->BindDescriptorSets(PipelineBindPoint::Compute, irradiancePipelineLayout_, 0, 1, &ds, 0, nullptr);
 
-    // WGSL workgroup_size(16, 16, 1); z dimension is the face index (0..5).
-    u32 groups = (outputSize + 15) / 16;
+    const u32 groups = CubeFilterGroups(device_->GetPlatform(), outputSize);
     cmd->Dispatch(groups, groups, 6);
 
     // T4.6.5 part 37: transition output to ShaderResource for downstream
@@ -577,26 +628,14 @@ ResourceHandle IBLPrecomputer::ComputeIrradianceMap(ResourceHandle envMap, u32 o
     toSRV.queueFamily = 0xFFFFFFFF;
     cmd->InsertBarrier(&toSRV, 1);
 
-    cmd->End();
-
-    QueueSubmitInfo submitInfo;
+    QueueSubmitInfo submitInfo{};
     submitInfo.cmdBuffer = cmdHandle;
-
-    device_->Submit(submitInfo);
-    device_->WaitIdle(); // Wait for completion
-
-    // Cleanup Temp Resources
-    device_->DestroyDescriptorSet(ds);
-    device_->DestroyTexture(outputArrayView);
-    device_->DestroyBuffer(paramBuffer);
-    device_->DestroySampler(sampler);
-    device_->DestroyCommandBuffer(cmdHandle);
-
-    return outputTexture;
+    return finish(cmd->End() && CompleteBake(*device_, *cmd, device_->Submit(submitInfo)));
 }
 
 ResourceHandle IBLPrecomputer::ComputePrefilteredEnvironmentMap(ResourceHandle envMap, u32 outputSize) {
-    if (!outputSize || prefilterPipeline_ == handles::INVALID_PIPELINE) return handles::INVALID_RESOURCE;
+    if (!outputSize || envMap == handles::INVALID_RESOURCE ||
+        prefilterPipeline_ == handles::INVALID_PIPELINE) return handles::INVALID_RESOURCE;
 
     u32 mipLevels = static_cast<u32>(std::floor(std::log2(outputSize))) + 1;
 
@@ -666,7 +705,7 @@ ResourceHandle IBLPrecomputer::ComputePrefilteredEnvironmentMap(ResourceHandle e
         viewDesc.firstArraySlice = 0;
         viewDesc.arraySize = 6;
         ResourceHandle mipArrayView = device_->CreateTextureView(viewDesc);
-        if (mipArrayView == handles::INVALID_RESOURCE) break;
+        if (mipArrayView == handles::INVALID_RESOURCE || mipArrayView == outputTexture) break;
         tempTextures.push_back(mipArrayView);
 
         BufferDesc bufDesc{
@@ -760,8 +799,7 @@ ResourceHandle IBLPrecomputer::ComputePrefilteredEnvironmentMap(ResourceHandle e
 
         cmd->BindDescriptorSets(PipelineBindPoint::Compute, prefilterPipelineLayout_, 0, 1, &ds, 0, nullptr);
 
-        // WGSL workgroup_size(16, 16, 1); z dimension is the face index (0..5).
-        u32 groups = (mipSize + 15) / 16;
+        const u32 groups = CubeFilterGroups(device_->GetPlatform(), mipSize);
         cmd->Dispatch(groups, groups, 6);
         ++recordedMips;
     }
@@ -779,8 +817,8 @@ ResourceHandle IBLPrecomputer::ComputePrefilteredEnvironmentMap(ResourceHandle e
 
     QueueSubmitInfo submitInfo{};
     submitInfo.cmdBuffer = cmdHandle;
-    const bool complete = cmd->End() && recordedMips == mipLevels && device_->Submit(submitInfo);
-    if (complete) device_->WaitIdle();
+    const bool complete = cmd->End() && recordedMips == mipLevels &&
+                          CompleteBake(*device_, *cmd, device_->Submit(submitInfo));
 
     device_->DestroyCommandBuffer(cmdHandle);
     // Release descriptors and views only after the command buffer is finished or discarded.
@@ -798,7 +836,7 @@ ResourceHandle IBLPrecomputer::ComputePrefilteredEnvironmentMap(ResourceHandle e
 }
 
 ResourceHandle IBLPrecomputer::ComputeBRDFIntegrationMap(u32 outputSize) {
-    if (brdfPipeline_ == handles::INVALID_PIPELINE) return handles::INVALID_RESOURCE;
+    if (!outputSize || brdfPipeline_ == handles::INVALID_PIPELINE) return handles::INVALID_RESOURCE;
 
     TextureDesc desc;
     desc.type = TextureType::Texture2D;
@@ -819,9 +857,16 @@ ResourceHandle IBLPrecomputer::ComputeBRDFIntegrationMap(u32 outputSize) {
 
     CommandBufferHandle cmdHandle = device_->CreateCommandBuffer(CommandQueueType::Graphics);
     RHICommandBuffer* cmd = GetCommandBuffer(cmdHandle);
-    if (!cmd) return handles::INVALID_RESOURCE;
-
-    cmd->Begin();
+    DescriptorSetDesc dsDesc;
+    dsDesc.layout = brdfDescLayout_;
+    DescriptorSetHandle ds = device_->CreateDescriptorSet(dsDesc);
+    const auto finish = [&](bool complete) {
+        if (cmdHandle != handles::INVALID_COMMAND_BUFFER) device_->DestroyCommandBuffer(cmdHandle);
+        if (ds != handles::INVALID_DESCRIPTOR_SET) device_->DestroyDescriptorSet(ds);
+        if (!complete) device_->DestroyTexture(outputTexture);
+        return complete ? outputTexture : handles::INVALID_RESOURCE;
+    };
+    if (!cmd || ds == handles::INVALID_DESCRIPTOR_SET || !cmd->Begin()) return finish(false);
 
     // Fresh texture is in Unknown/UNDEFINED layout — transition to UnorderedAccess
     // (GENERAL on Vulkan) before the compute shader writes to it. Metal's encoder-
@@ -836,10 +881,6 @@ ResourceHandle IBLPrecomputer::ComputeBRDFIntegrationMap(u32 outputSize) {
 
     cmd->BindComputePipeline(brdfPipeline_);
 
-    DescriptorSetDesc dsDesc;
-    dsDesc.layout = brdfDescLayout_;
-    DescriptorSetHandle ds = device_->CreateDescriptorSet(dsDesc);
-    
     DescriptorImageInfo outputInfo;
     outputInfo.imageView = outputTexture;
     outputInfo.imageLayout = ResourceState::UnorderedAccess;
@@ -869,18 +910,9 @@ ResourceHandle IBLPrecomputer::ComputeBRDFIntegrationMap(u32 outputSize) {
     toSRV.queueFamily = 0xFFFFFFFF;
     cmd->InsertBarrier(&toSRV, 1);
 
-    cmd->End();
-    
-    QueueSubmitInfo submitInfo;
+    QueueSubmitInfo submitInfo{};
     submitInfo.cmdBuffer = cmdHandle;
-    
-    device_->Submit(submitInfo);
-    device_->WaitIdle();
-    
-    device_->DestroyDescriptorSet(ds);
-    device_->DestroyCommandBuffer(cmdHandle);
-    
-    return outputTexture;
+    return finish(cmd->End() && CompleteBake(*device_, *cmd, device_->Submit(submitInfo)));
 }
 
 }
