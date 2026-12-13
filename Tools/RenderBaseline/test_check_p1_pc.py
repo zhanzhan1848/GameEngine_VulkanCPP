@@ -421,6 +421,21 @@ class PCProof(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "matrix"):
             pc.manual(self.root, self.sha)
 
+    def test_perceptual_images_scope_accepted_by_group(self):
+        paths = {"vulkan-images": "vulkan-images"}
+        a = pc.Audit(self.put("manifest.json", paths), self.sha)
+        shaders = {"Engine/Graphics/Vulkan/shaders/Debug/Foo.spv": "3" * 64}
+        profile = dict(sha=self.sha, worktree_dirty=False, phase="P1", model_sha256=pc.MODEL,
+                       lights_sha256=pc.win.SUN_SHA, sdf_sha256=pc.SDF)
+        path = self.put("vulkan-images/shader-inputs.json", shaders)
+        self.put("vulkan-images/report.json", dict(
+            profile, binary_sha256="2" * 64, scope="native_sponza_rgb8_perceptual_v1",
+            status="observed", backend="vulkan", shader_inputs_sha256=pc.native.digest(path),
+        ))
+        with patch.object(a, "replay_runs"):
+            a.group("vulkan-images", "vulkan", "images")
+        self.assertEqual(a.gaps, [])
+
 
 if __name__ == "__main__":
     unittest.main()

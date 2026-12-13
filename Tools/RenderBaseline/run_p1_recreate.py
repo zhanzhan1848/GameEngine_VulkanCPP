@@ -17,10 +17,19 @@ import subprocess
 import sys
 
 if __package__:
-    from . import run_p1_native as native, run_p1_stress as stress
+    from . import p1_visual_gate as visual_gate, run_p1_native as native, run_p1_stress as stress
 else:
+    import p1_visual_gate as visual_gate
     import run_p1_native as native
     import run_p1_stress as stress
+
+RECREATE_SCOPE = "drained_device_preserving_pipeline_recreation"
+RECREATE_PERCEPTUAL_SCOPE = "drained_device_preserving_pipeline_recreation_perceptual_v1"
+LINEAR_ENERGY_CHANNELS = (
+    ("DeferredLighting/DeferredOutput", "direct"),
+    ("FusionIndirect/FusionIndirect", "indirect"),
+    ("FusionComposite/FusionOutput", "composite"),
+)
 
 FRAMES = 123
 EXTENTS = ((1920, 1080), (1280, 720), (1920, 1080))
@@ -278,7 +287,26 @@ def read_linear(folder: Path, generation: int) -> dict:
     return result
 
 
-def observe(report: dict, out: Path, adapter: str) -> None:
+def linear_mean_luma(path: Path, count: int) -> float:
+    raw = path.read_bytes()
+    if len(raw) != count * 8:
+        raise ValueError(f"wrong linear readback length for {path.name}")
+    total = 0.0
+    for r, g, b, a in struct.iter_unpack("<4e", raw):
+        if not (math.isfinite(r) and math.isfinite(g) and math.isfinite(b) and math.isfinite(a)):
+            raise ValueError(f"non-finite linear readback {path.name}")
+        if r < 0.0 or g < 0.0 or b < 0.0:
+            raise ValueError(f"negative linear radiance in {path.name}")
+        total += 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return total / count
+
+
+def observe(report: dict, out: Path, adapter: str, *, visual_gate_mode: str | None = None) -> None:
+    gate_mode = visual_gate_mode or report.get("visual_gate_mode") or (
+        "perceptual" if report.get("scope") == RECREATE_PERCEPTUAL_SCOPE else "exact"
+    )
+    if gate_mode not in ("exact", "perceptual"):
+        raise ValueError(f"unsupported visual gate mode: {gate_mode}")
     text = (out / "render.log").read_text(encoding="utf-8", errors="replace")
     failure = stress.FAILURE.search(text)
     if failure or "[VulkanDevice] Initialized with validation layers enabled." not in text:
@@ -312,12 +340,40 @@ def observe(report: dict, out: Path, adapter: str) -> None:
         stage["rgb8_sha256"] = native.digest(image)
         if generation != 1:
             outer.append(pixels)
-    report["restored_rgb8"] = stress.rgb_error(*outer)
     report["restored_linear_identical"] = {
         key: stages[0]["linear"][key]["sha256"] == stages[2]["linear"][key]["sha256"]
         for key in stages[0]["linear"]}
-    report["status"] = ("observed" if report["restored_rgb8"]["different_pixels"] == 0 and
-                        all(report["restored_linear_identical"].values()) else "needs_image_review")
+    if gate_mode == "perceptual":
+        w, h = EXTENTS[0]
+        report["restored_rgb8"] = visual_gate.perceptual_metrics(outer[0], outer[1], w, h)
+        zero_ref = {
+            "ssim": 1.0, "worst_tile_ssim": 1.0, "p99_abs": 0, "rmse": 0.0,
+            "outlier_ratio": 0.0, "max_outlier_blob": 0, "max_abs": 0, "different_pixels": 0,
+        }
+        thresholds = visual_gate.calibrate_gate({"self": zero_ref})["thresholds"]
+        rgb8_verdict = visual_gate.evaluate_gate(report["restored_rgb8"], thresholds)
+        ref_roi, cand_roi = {}, {}
+        for producer, channel in LINEAR_ENERGY_CHANNELS:
+            _, _, rw, rh = COMMON[producer]
+            count = rw * rh
+            ref_path = out / "linear" / f"frame-{FRAMES}" / stages[0]["linear"][producer]["file"]
+            cand_path = out / "linear" / f"frame-{3 * FRAMES}" / stages[2]["linear"][producer]["file"]
+            ref_roi[channel] = linear_mean_luma(ref_path, count)
+            cand_roi[channel] = linear_mean_luma(cand_path, count)
+        linear_verdict = visual_gate.evaluate_linear_energy({"roi": ref_roi}, {"roi": cand_roi})
+        report["visual_gate"] = {
+            "mode": "perceptual",
+            "thresholds": thresholds,
+            "rgb8": rgb8_verdict,
+            "linear_energy": linear_verdict,
+        }
+        report["status"] = (
+            "observed" if (rgb8_verdict["passed"] and linear_verdict["passed"]) else "needs_image_review"
+        )
+    else:
+        report["restored_rgb8"] = stress.rgb_error(*outer)
+        report["status"] = ("observed" if report["restored_rgb8"]["different_pixels"] == 0 and
+                            all(report["restored_linear_identical"].values()) else "needs_image_review")
 
 
 def settings_for(args: argparse.Namespace) -> dict:
@@ -350,6 +406,8 @@ def main(argv=None) -> int:
     parser.add_argument("--adapter", required=True, help="Exact physical name printed by the Vulkan host")
     parser.add_argument("--out", type=Path, required=True, help="New or empty directory")
     parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--visual-gate", choices=("exact", "perceptual"), default="exact",
+                        help="Visual acceptance gate for restored Stage 0 vs Stage 2: 'exact' or 'perceptual'")
     args = parser.parse_args(argv)
     for key in ("out", "binary", "asset_dir", "shader_root"):
         setattr(args, key, getattr(args, key).resolve())
@@ -358,11 +416,14 @@ def main(argv=None) -> int:
         parser.error("require positive timeout, exact adapter and a new or empty --out")
     out.mkdir(parents=True, exist_ok=True)
     settings = settings_for(args)
-    report = dict(status="failed", phase="P1", scope="drained_device_preserving_pipeline_recreation",
+    scope = RECREATE_PERCEPTUAL_SCOPE if args.visual_gate == "perceptual" else RECREATE_SCOPE
+    report = dict(status="failed", phase="P1", scope=scope,
                   case=args.case, backend="vulkan", expected_adapter=args.adapter,
                   frames_per_pipeline=FRAMES, swapchain_resize=False, performance="unmeasured",
                   physical_release="unmeasured", quality_signed_off=False, p1_signed_off=False,
                   command=[str(args.binary)], cwd=str(args.shader_root), environment=settings, returncode=None)
+    if args.visual_gate == "perceptual":
+        report["visual_gate_mode"] = "perceptual"
     cache = Path(settings["PRIMAL_SDF_CACHE_PATH"])
     log = out / "render.log"
     try:

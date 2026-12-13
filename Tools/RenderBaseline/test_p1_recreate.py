@@ -193,6 +193,21 @@ class RecreateTests(unittest.TestCase):
         self.assertEqual(env["SPONZA_CAPTURE_FRAMES"], "122,245,368")
         self.assertEqual(env["LUMEN_COMPARE_FRAMES"], "123,246,369")
 
+    def test_linear_mean_luma_checks_finite_and_non_negative(self):
+        with tempfile.TemporaryDirectory() as base:
+            p = Path(base) / "roi.raw"
+            p.write_bytes(struct.pack("<4e", 1.0, 2.0, 3.0, 1.0) + struct.pack("<4e", 0.5, 0.5, 0.5, 1.0))
+            expected = ((0.2126 * 1.0 + 0.7152 * 2.0 + 0.0722 * 3.0) + 0.5) / 2.0
+            self.assertAlmostEqual(recreate.linear_mean_luma(p, 2), expected, places=3)
+            for bad in (
+                struct.pack("<4e", -0.1, 0.0, 0.0, 1.0),
+                struct.pack("<4e", float("nan"), 0.0, 0.0, 1.0),
+                struct.pack("<4e", float("inf"), 0.0, 0.0, 1.0),
+            ):
+                p.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    recreate.linear_mean_luma(p, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

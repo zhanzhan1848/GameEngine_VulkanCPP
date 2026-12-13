@@ -110,7 +110,7 @@ def replay(root, entry, case, mode, moving, hashes, periods):
             require(entry["policy"] == policy and entry["display_status"] ==
                     ("measured" if "present" in p95 else "unavailable"), "sun policy or presentation mismatch")
         else:
-            require(entry["over_33_33_ms"] == [k for k in ("cpu", "gpu", "present") if p95[k] > 33.33],
+            require(entry["over_33_33_ms"] == bench.over_v5_budget(p95),
                     "incorrect V5 budget decision")
         return records, device
     raise ValueError("no usable measurement")

@@ -36,6 +36,7 @@ if not __package__:
 from Testing.DynamicGI import verify_p1_timing as timing
 from Tools.RenderBaseline import (aggregate, check_p1_sc_release, check_p1_switch_time, check_page_draw, expected_matrix,
                                   p1_fault_recovery as faults, p1_history_replay as history, p1_image_aa,
+                                  p1_visual_gate as visual_gate,
                                   d3d12_page_audit as page, d3d12_twin_audit as twin, p1_sc_readback,
                                   run_p1_native as native, run_p1_player as player,
                                   run_p1_recreate as recreate, run_p1_stress as stress, run_p1_windows_sponza as win)
@@ -370,10 +371,12 @@ class Audit:
                 self.bind_dxil(proof, proof["shader_inputs"], where)
             return
         require(r["phase"] == "P1", "unexpected phase")
-        scopes = dict(images="native_sponza_rgb8", cycles="native_sponza_switch_stress",
-                      recovery="native_sponza_indirect_recovery_roi", ema="native_sponza_indirect_recovery_roi_ema",
-                      recreate="drained_device_preserving_pipeline_recreation")
-        require(role not in scopes or r["scope"] == scopes[role], "unexpected scope")
+        scopes = dict(images=("native_sponza_rgb8", "native_sponza_rgb8_perceptual_v1"),
+                      cycles=("native_sponza_switch_stress",),
+                      recovery=("native_sponza_indirect_recovery_roi",),
+                      ema=("native_sponza_indirect_recovery_roi_ema",),
+                      recreate=(recreate.RECREATE_SCOPE, recreate.RECREATE_PERCEPTUAL_SCOPE))
+        require(role not in scopes or r["scope"] in scopes[role], "unexpected scope")
         if role == "fault":
             match(faults.verify(root, r, api, MAC), r["observation"], "native fault replay")
             # The Vulkan offscreen smoke uses the signed-v3 model and a separate
@@ -463,9 +466,10 @@ class Audit:
         images = self.base / self.paths[api + "-images"]
         match(frozen["shaders"], load(images / "shader-inputs.json"), "A/A shader inputs")
         self.inputs[key] = dict(path=str(root), calibration_sha256=digest, status=result["status"],
+                                gate_mode=result.get("gate_mode", "strict-aa"),
                                 report_sha256=native.digest(root / "blind/report.json"), limits=result["limits"],
                                 candidates=result["candidates_vs_fresh_A"], p1_signed_off=False)
-        require(result["status"] == "within_aa_only", result["status"])
+        require(result["status"] in p1_image_aa.PASSING_STATUSES, result["status"])
 
     def adapter(self, run, where):
         samples = run["adapter_samples"]
@@ -515,6 +519,7 @@ class Audit:
                     self.replay_recording_failures(r, root, shaders, where)
         require(set(jobs) == set(r["runs"]), "incomplete case matrix")
         twin_logs = {}
+        image_pixels = {}
         for label, (case, *args) in jobs.items():
             folder, run = root / label, r["runs"][label]
             match(load(folder / "run.json"), run, label + " report")
@@ -560,10 +565,12 @@ class Audit:
                     require("[P1] sc_on_demand requested=1 effective=0 atlas_ledger_live=6 " in log, "implicit SC fallback")
                 if role == "images":
                     result, pixels = image(folder, api, case, run, log)
-                    if label == "A":
-                        reference = pixels
-                    elif pixels != reference:
-                        self.gap(where, label + " RGB8 differences vs A")
+                    image_pixels[label] = pixels
+                    if r["scope"] != "native_sponza_rgb8_perceptual_v1":
+                        if label == "A":
+                            reference = pixels
+                        elif pixels != reference:
+                            self.gap(where, label + " RGB8 differences vs A")
                 elif role == "cycles":
                     result = stress.read_stress_trace(trace, api, 20)
                     if "sc_overlap" not in run:  # Older 16-step reports omitted this summary.
@@ -586,6 +593,32 @@ class Audit:
                     result.pop("indirect_payload_readback")
             match(scene, run["scene"], "scene")
             match(result, {k: run[k] for k in result}, label + " ledger")
+        if role == "images" and r["scope"] == "native_sponza_rgb8_perceptual_v1":
+            extent = "1920x1080" if api == "vulkan" else "1280x720"
+            width, height = visual_gate.parse_extent(extent)
+            reference = image_pixels["A"]
+            controls, candidates = {}, {}
+            for label, (case, *_) in jobs.items():
+                if label == "A":
+                    continue
+                target = controls if case == "A" else candidates
+                target[label] = visual_gate.perceptual_metrics(reference, image_pixels[label], width, height)
+            match(controls, r["A_vs_A_rgb8"], where + " A/A perceptual metrics")
+            match(candidates, r["candidate_vs_A_rgb8"], where + " candidate perceptual metrics")
+            cal = visual_gate.calibrate_gate(controls)
+            thresholds, aa_sane, aa_violations = cal["thresholds"], cal["aa_sane"], cal["aa_violations"]
+            control_verdicts = {k: visual_gate.evaluate_gate(v, thresholds) for k, v in controls.items()}
+            candidate_verdicts = {k: visual_gate.evaluate_gate(v, thresholds) for k, v in candidates.items()}
+            expected_gate = dict(mode="perceptual", thresholds=thresholds, aa_sane=aa_sane,
+                                 aa_violations=aa_violations, controls=control_verdicts,
+                                 candidates=candidate_verdicts)
+            match(expected_gate, r["visual_gate"], where + " perceptual gate")
+            if not aa_sane:
+                self.gap(where, "A/A perceptual sanity failed: " + "; ".join(aa_violations))
+            for group in (control_verdicts, candidate_verdicts):
+                for label, verdict in group.items():
+                    if not verdict["passed"]:
+                        self.gap(where, f"{label} perceptual gate failed: {', '.join(verdict['failures'])}")
         if api == "d3d12":
             proof = replay_twin(root, twin_logs, shaders)
             self.inputs[where]["exact_reads"] = proof

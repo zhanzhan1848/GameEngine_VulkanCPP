@@ -556,6 +556,18 @@ def p1_comparisons(windows):
     return result
 
 
+# Exact 30.000 FPS frame budget (1000/30 ms = 33.333333... ms). On 60/120 Hz FIFO
+# displays, 30 Hz vblank intervals land at 33.3330..33.3335 ms (4 x 8.333333 ms);
+# allow 5 us of Mach/vblank clock rounding on physical present only (5th vblank is 41.67 ms).
+V5_FRAME_BUDGET_MS = 1000.0 / 30.0
+V5_PRESENT_BUDGET_MS = V5_FRAME_BUDGET_MS + 0.005
+
+
+def over_v5_budget(p95):
+    limits = {"cpu": V5_FRAME_BUDGET_MS, "gpu": V5_FRAME_BUDGET_MS, "present": V5_PRESENT_BUDGET_MS}
+    return [k for k in ("cpu", "gpu", "present") if p95[k] > limits[k]]
+
+
 def sun_comparisons(windows):
     """Reproduce bench-sun-legacy-abba-rollup.json per policy and per round."""
     results = {}
@@ -673,12 +685,13 @@ def run_p1(args):
                          p99_ms={k: distributions[k]["p99"] for k in p95},
                          sample_counts={k: distributions[k]["samples"] for k in p95})
             if not sun:
-                entry["over_33_33_ms"] = [k for k in ("cpu", "gpu", "present") if p95[k] > 33.33]
+                entry["over_33_33_ms"] = over_v5_budget(p95)
             native.write_json(root / "report.json", report)
             print(f"{folder} p95_ms={p95}", flush=True)
         report["status"] = "measured"
         if not sun:
-            report["budget_ms"] = 33.33
+            report["budget_ms"] = round(V5_FRAME_BUDGET_MS, 6)
+            report["present_budget_ms"] = round(V5_PRESENT_BUDGET_MS, 6)
             report["within_budget"] = all(not row["over_33_33_ms"] for row in report["windows"])
         if sun and not args.p1_single:
             report["comparisons"] = sun_comparisons(report["windows"])

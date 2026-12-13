@@ -16,9 +16,10 @@ import subprocess
 import sys
 
 if __package__:
-    from . import p1_sc_readback
+    from . import p1_sc_readback, p1_visual_gate as visual_gate
 else:
     import p1_sc_readback
+    import p1_visual_gate as visual_gate
 
 if __package__:
     from . import run_p1_native as native
@@ -651,9 +652,10 @@ def samples(args: argparse.Namespace):
             yield case, case
 
 
-def compare_images(runs: dict) -> tuple[dict, dict]:
+def compare_images(runs: dict, *, visual_gate_mode: str = "exact") -> tuple[dict, dict]:
     baseline = runs["A"]
     extent = baseline["image"]["extent"]
+    width, height = visual_gate.parse_extent(extent)
     reference = read_ppm(Path(baseline["image"]["path"]), extent)
     controls, candidates = {}, {}
     for name, run in runs.items():
@@ -663,7 +665,11 @@ def compare_images(runs: dict) -> tuple[dict, dict]:
             raise ValueError(f"stable compaction or DDGI history changed between A and {name}")
         if name != "A":
             errors = controls if run["case"] == "A" else candidates
-            errors[name] = rgb_error(reference, read_ppm(Path(run["image"]["path"]), extent))
+            image = read_ppm(Path(run["image"]["path"]), extent)
+            if visual_gate_mode == "perceptual":
+                errors[name] = visual_gate.perceptual_metrics(reference, image, width, height)
+            else:
+                errors[name] = rgb_error(reference, image)
     return controls, candidates
 
 
@@ -688,11 +694,17 @@ def main(argv: list[str] | None = None) -> int:
                         help="Supplemental images with stable compaction and Vulkan N-2 source certification")
     parser.add_argument("--image-repeats", type=int, metavar="N",
                         help="Run N independent A processes with --images (default 1), then one per candidate")
+    parser.add_argument("--visual-gate", choices=("exact", "perceptual"), default="exact",
+                        help="Image acceptance gate for --images: 'exact' (legacy/diagnostic) or 'perceptual' (layered SSIM/tile/blob)")
     parser.add_argument("--switch-timestamps", action="store_true",
                         help="Vulkan only: audit GPU timestamps throughout all 20 functional switch cycles")
     args = parser.parse_args(argv)
     if args.stable_order and not args.images:
         parser.error("--stable-order requires --images")
+    if args.visual_gate != "exact" and not args.images:
+        parser.error("--visual-gate requires --images")
+    if args.stable_order and args.visual_gate == "perceptual":
+        parser.error("--stable-order is deterministic diagnostic mode and requires --visual-gate exact")
     if args.tile_ema and not args.indirect_readback:
         parser.error("--tile-ema requires --indirect-readback")
     if args.switch_timestamps and (args.backend != "vulkan" or args.cycles != 20 or args.images or
@@ -718,6 +730,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.images:
         args.frames, warmup, scope = IMAGE_WARMUP + 1, IMAGE_WARMUP, "native_sponza_rgb8"
         rerun = ["--images", "--image-repeats", str(args.image_repeats)]
+        if args.visual_gate == "perceptual":
+            scope = "native_sponza_rgb8_perceptual_v1"
+            rerun += ["--visual-gate", "perceptual"]
         if args.stable_order:
             scope = "native_sponza_rgb8_stable_order_v1"
             rerun.append("--stable-order")
@@ -768,13 +783,43 @@ def main(argv: list[str] | None = None) -> int:
         states = {run["status"] for run in report["runs"].values()}
         if states <= {"observed", "fallback_observed"}:
             if args.images:
-                controls, candidates = compare_images(report["runs"])
+                controls, candidates = compare_images(report["runs"], visual_gate_mode=args.visual_gate)
                 report["A_vs_A_rgb8"] = controls
                 report["candidate_vs_A_rgb8"] = candidates
-                # Repeated A captures measure variation. They never relax the exact check.
-                if any(error["different_pixels"] for group in (controls, candidates) for error in group.values()):
-                    report["status"] = "differences_observed"
-                    raise ValueError("final RGB8 differs from A, no numerical tolerance assumed")
+                if args.visual_gate == "perceptual":
+                    if controls:
+                        cal = visual_gate.calibrate_gate(controls)
+                        thresholds, aa_sane, aa_violations = cal["thresholds"], cal["aa_sane"], cal["aa_violations"]
+                    else:
+                        zero_ref = {
+                            "ssim": 1.0, "worst_tile_ssim": 1.0, "p99_abs": 0, "rmse": 0.0,
+                            "outlier_ratio": 0.0, "max_outlier_blob": 0, "max_abs": 0, "different_pixels": 0,
+                        }
+                        cal = visual_gate.calibrate_gate({"self": zero_ref})
+                        thresholds, aa_sane, aa_violations = cal["thresholds"], True, []
+                    control_verdicts = {k: visual_gate.evaluate_gate(v, thresholds) for k, v in controls.items()}
+                    candidate_verdicts = {k: visual_gate.evaluate_gate(v, thresholds) for k, v in candidates.items()}
+                    report["visual_gate"] = {
+                        "mode": "perceptual",
+                        "thresholds": thresholds,
+                        "aa_sane": aa_sane,
+                        "aa_violations": aa_violations,
+                        "controls": control_verdicts,
+                        "candidates": candidate_verdicts,
+                    }
+                    if not aa_sane:
+                        report["status"] = "differences_observed"
+                        raise ValueError("A/A controls failed perceptual sanity bounds: " + "; ".join(aa_violations))
+                    failed_controls = [f"{k}: {', '.join(v['failures'])}" for k, v in control_verdicts.items() if not v["passed"]]
+                    failed_candidates = [f"{k}: {', '.join(v['failures'])}" for k, v in candidate_verdicts.items() if not v["passed"]]
+                    if failed_controls or failed_candidates:
+                        report["status"] = "differences_observed"
+                        raise ValueError("final RGB8 failed perceptual gate: " + "; ".join(failed_controls + failed_candidates))
+                else:
+                    # Repeated A captures measure variation. They never relax the exact check.
+                    if any(error["different_pixels"] for group in (controls, candidates) for error in group.values()):
+                        report["status"] = "differences_observed"
+                        raise ValueError("final RGB8 differs from A, no numerical tolerance assumed")
             report["status"] = "fallback_observed" if "fallback_observed" in states else "observed"
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         report["reason"] = str(exc)

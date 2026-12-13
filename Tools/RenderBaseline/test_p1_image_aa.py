@@ -46,6 +46,49 @@ class AABounds(unittest.TestCase):
             aa.measure(controls, blind, limits)
 
 
+    def test_perceptual_envelope_tolerates_jitter_and_catches_bad_blob(self):
+        w, h = 64, 64
+        base = bytearray(w * h * 3)
+        for y in range(h):
+            for x in range(w):
+                off = (y * w + x) * 3
+                base[off] = (x * 4) % 256
+                base[off + 1] = (y * 4) % 256
+                base[off + 2] = 96
+        controls = {name: bytes(base) for name in aa.CONTROLS}
+        cal = aa.envelope(controls, extent="64x64", gate="perceptual")
+        self.assertTrue(cal["aa_sane"])
+        self.assertEqual(cal["gate_mode"], "perceptual")
+
+        # Harmless +-2 LSB jitter on 10 pixels -> passes perceptual gate even though not exact
+        jitter = bytearray(base)
+        for i in range(10):
+            jitter[(i * 19) * 3] = min(255, jitter[(i * 19) * 3] + 2)
+        blind = dict.fromkeys(aa.BLIND, bytes(base))
+        blind["SC"] = bytes(jitter)
+        report = aa.measure(controls, blind, cal["limits"], extent="64x64", gate="perceptual", aa_sane=cal["aa_sane"])
+        self.assertEqual(report["status"], "within_perceptual_gate")
+        self.assertFalse(report["candidates_vs_fresh_A"]["SC"]["exact"])
+        self.assertTrue(report["candidates_vs_fresh_A"]["SC"]["within_gate"])
+
+        # Corrupted 8x8 black block (64 connected outlier pixels) -> fails perceptual gate
+        corrupt = bytearray(base)
+        for y in range(16, 24):
+            for x in range(16, 24):
+                off = (y * w + x) * 3
+                corrupt[off] = corrupt[off + 1] = corrupt[off + 2] = 0
+        blind["SC"] = bytes(corrupt)
+        bad = aa.measure(controls, blind, cal["limits"], extent="64x64", gate="perceptual", aa_sane=cal["aa_sane"])
+        self.assertEqual(bad["status"], "outside_perceptual_gate")
+        self.assertFalse(bad["candidates_vs_fresh_A"]["SC"]["within_gate"])
+        self.assertTrue(bad["candidates_vs_fresh_A"]["SC"]["failures"])
+
+        # Unstable controls are rejected explicitly
+        unstable = aa.measure(controls, dict.fromkeys(aa.BLIND, bytes(base)), cal["limits"],
+                              extent="64x64", gate="perceptual", aa_sane=False)
+        self.assertEqual(unstable["status"], "control_unstable")
+
+
 class AASplit(unittest.TestCase):
     def host(self, command, *, env, cwd, stdout, **kwargs):
         ppm = Path(env["SPONZA_CAPTURE"])
@@ -66,7 +109,19 @@ class AASplit(unittest.TestCase):
               "[SunContract] {}\n[DDGI_GATHER_BASE] test\n[DDGI_GATHER_RESOLUTION] test\n"
               "[LumenDDGI] Initialized (grid fixture)\n[LumenDDGI] RaySampleMode = 0\n"
               f"[SponzaCapture] saved {ppm}", file=stdout)
-        ppm.write_bytes(b"P6\n1280 720\n255\n" + b"\0" * (1280 * 720 * 3 - 1) + b"\1")
+        payload = bytearray(1280 * 720 * 3)
+        payload[-1] = 1
+        if self.candidate_mode == "jitter" and case == "SC":
+            payload[0] = 2
+            payload[300] = 3
+        elif self.candidate_mode == "corrupt_patch" and case == "SC":
+            for y in range(20, 32):
+                for x in range(20, 32):
+                    off = (y * 1280 + x) * 3
+                    payload[off] = 200
+                    payload[off + 1] = 200
+                    payload[off + 2] = 200
+        ppm.write_bytes(b"P6\n1280 720\n255\n" + bytes(payload))
         write_trace(Path(env["PRIMAL_P1_TRACE"]), trace("metal", 0, case))
         return subprocess.CompletedProcess(command, 0)
 
@@ -75,6 +130,7 @@ class AASplit(unittest.TestCase):
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.calls = []
+        self.candidate_mode = "exact"
         self.freeze = root / "cal/freeze.json"
         self.blind = root / "blind"
         binary = str(root / aa.EXE["metal"])
@@ -98,7 +154,8 @@ class AASplit(unittest.TestCase):
         self.assertEqual(aa.main(self.replay), 0)
         fixed, report = aa.replay_blind(self.blind, self.freeze, self.digest)
         self.assertEqual(fixed, self.inputs)
-        self.assertEqual(report["status"], "within_aa_only")
+        self.assertEqual(report["scope"], aa.PERCEPTUAL_SCOPE)
+        self.assertEqual(report["status"], "within_perceptual_gate")
         with self.assertRaises(ValueError):
             aa.replay_blind(self.blind, self.freeze, "f" * 64)
         self.assertFalse(aa.read(self.blind / "report.json")["p1_signed_off"])
@@ -107,19 +164,56 @@ class AASplit(unittest.TestCase):
         (self.blind / "SC/render.log").write_text("copied log")
         self.assertEqual(aa.main(self.replay), 2)
 
+    def test_default_perceptual_gate_tolerates_jitter_and_rejects_corrupt_patch(self):
+        self.candidate_mode = "jitter"
+        self.assertEqual(aa.main(self.verify), 0)
+        report = aa.read(self.blind / "report.json")
+        self.assertEqual(report["status"], "within_perceptual_gate")
+        self.assertFalse(report["candidates_vs_fresh_A"]["SC"]["exact"])
+        self.assertTrue(report["candidates_vs_fresh_A"]["SC"]["within_gate"])
+
+        corrupt_out = self.blind.parent / "blind-corrupt"
+        self.candidate_mode = "corrupt_patch"
+        verify_corrupt = ["verify", "--binary", self.inputs["binary"], "--out", str(corrupt_out),
+                          "--calibration", str(self.freeze), "--sha256", self.digest]
+        self.assertEqual(aa.main(verify_corrupt), 1)
+        bad_report = aa.read(corrupt_out / "report.json")
+        self.assertEqual(bad_report["status"], "outside_perceptual_gate")
+        self.assertFalse(bad_report["candidates_vs_fresh_A"]["SC"]["within_gate"])
+
     def test_changed_inputs_or_forged_ceiling_stop_before_candidates(self):
         self.assertEqual(aa.main(self.verify[:-1] + ["f" * 64]), 2)
         self.inputs["sha"] = "b" * 40
         self.assertEqual(aa.main(self.verify), 2)
         self.inputs["sha"] = "a" * 40
         info = aa.read(self.freeze)
-        info["limits"]["max_abs"] = 255
+        info["limits"]["max_outlier_blob"] = 999999
         aa.native.write_json(self.freeze, info)
         self.assertEqual(aa.main(self.verify[:-1] + [aa.native.digest(self.freeze)]), 2)
         self.assertEqual(self.calls, ["A"] * 6)
 
+    def test_legacy_strict_aa_mode_remains_replayable(self):
+        strict_cal = self.freeze.parent.parent / "strict-cal"
+        strict_blind = self.blind.parent / "strict-blind"
+        binary = self.inputs["binary"]
+        self.assertEqual(aa.main(["calibrate", "--backend", "metal", "--binary", binary,
+                                  "--out", str(strict_cal), "--gate", "strict-aa"]), 0)
+        self.freeze = strict_cal / "freeze.json"
+        self.digest = aa.native.digest(self.freeze)
+        self.assertEqual(aa.read(self.freeze)["scope"], aa.SCOPE)
+        self.assertEqual(aa.main(["verify", "--binary", binary, "--out", str(strict_blind),
+                                  "--calibration", str(self.freeze), "--sha256", self.digest]), 0)
+        _, report = aa.replay_blind(strict_blind, self.freeze, self.digest)
+        self.assertEqual(report["status"], "within_aa_only")
+        # Mismatched explicit gate flag is rejected
+        self.assertEqual(aa.main(["replay", "--out", str(strict_blind), "--calibration", str(self.freeze),
+                                  "--sha256", self.digest, "--gate", "perceptual"]), 2)
+
     def test_stable_order_separate_calibration_and_replay(self):
         self.assertEqual(aa.main(self.verify + ["--stable-order"]), 2)
+        self.assertEqual(aa.main(["calibrate", "--backend", "metal", "--binary", self.inputs["binary"],
+                                  "--out", str(self.freeze.parent.parent / "bad-combo"),
+                                  "--stable-order", "--gate", "perceptual"]), 2)
         self.assertEqual(self.calls, ["A"] * 6)
         self.freeze = self.freeze.parent.parent / "stable-cal" / "freeze.json"
         self.inputs["order_profile"] = aa.order_profile("metal")

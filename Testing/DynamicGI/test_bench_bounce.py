@@ -184,6 +184,12 @@ class TestP1Timing(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.sun_comparisons(windows[:-1])
 
+    def test_v5_budget_accepts_exact_30hz_vblank_and_rejects_drops(self):
+        # 4 x 8.333333 ms = 33.333332 ms on a 120 Hz FIFO display is exact 30.000 FPS.
+        self.assertEqual(bench.over_v5_budget({"cpu": 2.1, "gpu": 29.54, "present": 33.333166}), [])
+        self.assertEqual(bench.over_v5_budget({"cpu": 2.1, "gpu": 33.34, "present": 33.333166}), ["gpu"])
+        self.assertEqual(bench.over_v5_budget({"cpu": 2.1, "gpu": 29.54, "present": 41.666459}), ["present"])
+
     def test_sun_two_rounds_and_explicit_legacy_sc_fallback(self):
         self.assertEqual(len(bench.sun_plan("all")), 40)
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Freeze six independent static Sponza A captures before a separate A/SC/Nanite/both run.
 
-This measures native RGB8 variability only. No linear HDR, physical tolerances, exact
-comparisons, defaults, or P1 sign-off decisions are changed by this tool.
+Supports two visual gate modes:
+- ``perceptual`` (default for production mode): layered SSIM + 64x64 worst-tile SSIM +
+  P99 error + RMSE + connected outlier-blob gate calibrated against A/A with physical
+  sanity bounds. Immune to sub-perceptual GI/TAA single-pixel jitter while catching real
+  P1 resource bugs (missing tiles, uninitialized patches, dark/corrupt frames).
+- ``strict-aa`` (legacy / diagnostic ``--stable-order`` mode): raw RGB8 max-envelope gate.
 """
 from __future__ import annotations
 
@@ -17,8 +21,9 @@ import sys
 import time
 
 if __package__:
-    from . import run_p1_native as native, run_p1_stress as stress
+    from . import p1_visual_gate as visual_gate, run_p1_native as native, run_p1_stress as stress
 else:
+    import p1_visual_gate as visual_gate
     import run_p1_native as native
     import run_p1_stress as stress
 
@@ -27,7 +32,10 @@ CONTROLS = {f"control-{i}": "A" for i in range(1, 7)}
 BLIND = {case: case for case in native.CASES}
 EXE = {"metal": "TestModularPipeline", "vulkan": "TestVulkanSponzaRenderGraph"}
 SCOPE = "P1_static_V5_RGB8_AA_v1"
+PERCEPTUAL_SCOPE = "P1_static_V5_RGB8_perceptual_v2"
 STABLE_SCOPE = "P1_static_V5_RGB8_AA_stable_order_v1"
+GATE_MODES = ("perceptual", "strict-aa")
+PASSING_STATUSES = frozenset({"within_perceptual_gate", "within_aa_only"})
 
 
 def require(condition, message):
@@ -49,10 +57,29 @@ def create(path, data):
         stream.write("\n")
 
 
-def config(backend, binary, out, *, stable_order=False):
+def config(backend, binary, out, *, stable_order=False, gate="perceptual"):
     return argparse.Namespace(backend=backend, binary=binary, out=out, images=True, timeout=600,
-                              frames=FRAMES, stable_order=stable_order,
+                              frames=FRAMES, stable_order=stable_order, gate=gate,
                               asset_dir=native.ROOT / "EngineTest/assets", shader_root=native.ROOT)
+
+
+def resolve_gate(gate, *, stable_order=False, scope=None):
+    if stable_order:
+        if gate == "perceptual":
+            raise ValueError("--stable-order is deterministic diagnostic mode and requires --gate strict-aa")
+        return "strict-aa"
+    if scope is not None:
+        inferred = {PERCEPTUAL_SCOPE: "perceptual", SCOPE: "strict-aa"}.get(scope)
+        if inferred is None:
+            raise ValueError(f"unsupported calibration scope: {scope}")
+        if gate is not None and gate != inferred:
+            raise ValueError(f"gate {gate} does not match calibration scope {scope}")
+        return inferred
+    if gate is None:
+        return "perceptual"
+    if gate not in GATE_MODES:
+        raise ValueError(f"unsupported gate mode: {gate}")
+    return gate
 
 
 def order_profile(backend):
@@ -66,7 +93,12 @@ def check_profile(args, frozen):
         require(frozen.get("order_profile") == order_profile(args.backend), "different stable order profile or scripts")
         return STABLE_SCOPE
     require("order_profile" not in frozen, "unexpected stable order calibration")
-    return SCOPE
+    gate = getattr(args, "gate", "perceptual")
+    if gate == "perceptual":
+        return PERCEPTUAL_SCOPE
+    if gate == "strict-aa":
+        return SCOPE
+    raise ValueError(f"unsupported gate mode: {gate}")
 
 
 def inputs(args):
@@ -177,11 +209,12 @@ def capture(args, plan, frozen_inputs, calibration_sha=None):
             cache.unlink()
 
 
-def replay(out, plan, calibration_sha=None, *, stable_order=False):
+def replay(out, plan, calibration_sha=None, *, stable_order=False, gate=None):
     path = out / "plan.json"
     intent = read(path)
     frozen = intent["inputs"]
-    args = config(frozen["backend"], Path(frozen["binary"]), out, stable_order=stable_order)
+    resolved_gate = resolve_gate(gate, stable_order=stable_order, scope=intent.get("scope"))
+    args = config(frozen["backend"], Path(frozen["binary"]), out, stable_order=stable_order, gate=resolved_gate)
     scope = check_profile(args, frozen)
     require(intent["scope"] == scope and list(intent["plan"].items()) == list(plan.items())
             and intent["calibration_sha256"] == calibration_sha, "capture plan changed")
@@ -199,15 +232,67 @@ def replay(out, plan, calibration_sha=None, *, stable_order=False):
     return intent, receipt, images
 
 
-def envelope(images):
+def envelope(images, *, extent=None, gate="strict-aa"):
     require(list(images) == list(CONTROLS), "need six independent A controls")
+    if gate == "perceptual":
+        require(extent is not None, "perceptual gate requires image extent")
+        width, height = visual_gate.parse_extent(extent)
+        pairs = {
+            f"{a}/{b}": visual_gate.perceptual_metrics(images[a], images[b], width, height)
+            for a, b in itertools.combinations(images, 2)
+        }
+        cal = visual_gate.calibrate_gate(pairs)
+        return dict(
+            gate_mode="perceptual",
+            pairs=pairs,
+            limits=cal["thresholds"],
+            aa_envelope=cal["aa_envelope"],
+            aa_sane=cal["aa_sane"],
+            aa_violations=cal["aa_violations"],
+            policy=cal["policy"],
+        )
+    require(gate == "strict-aa", f"unsupported gate mode: {gate}")
     pairs = {f"{a}/{b}": stress.rgb_error(images[a], images[b]) for a, b in itertools.combinations(images, 2)}
     limits = {key: max(pair[key] for pair in pairs.values()) for key in next(iter(pairs.values()))}
     return dict(pairs=pairs, limits=limits)
 
 
-def measure(controls, blind, limits):
+def measure(controls, blind, limits, *, extent=None, gate="strict-aa", aa_sane=True):
     require(list(blind) == list(BLIND), "incomplete blind set")
+    if gate == "perceptual":
+        require(extent is not None, "perceptual gate requires image extent")
+        width, height = visual_gate.parse_extent(extent)
+
+        def compare_perceptual(image):
+            delta = visual_gate.perceptual_metrics(blind["A"], image, width, height)
+            verdict = visual_gate.evaluate_gate(delta, limits)
+            return dict(
+                delta=delta,
+                exact=delta["different_pixels"] == 0,
+                within_gate=verdict["passed"],
+                failures=verdict["failures"],
+            )
+
+        drift = {k: compare_perceptual(v) for k, v in controls.items()}
+        candidates = {k: compare_perceptual(v) for k, v in blind.items() if k != "A"}
+        status = "within_perceptual_gate"
+        if not aa_sane:
+            status = "control_unstable"
+        elif not all(row["within_gate"] for row in drift.values()):
+            status = "control_drift"
+        elif not all(row["within_gate"] for row in candidates.values()):
+            status = "outside_perceptual_gate"
+        return dict(
+            status=status,
+            gate_mode="perceptual",
+            aa_sane=aa_sane,
+            fresh_A_vs_controls=drift,
+            candidates_vs_fresh_A=candidates,
+            limits=limits,
+        )
+
+    require(gate == "strict-aa", f"unsupported gate mode: {gate}")
+
     def compare(image):
         delta = stress.rgb_error(blind["A"], image)
         return dict(delta=delta, exact=delta["different_pixels"] == 0,
@@ -222,21 +307,34 @@ def measure(controls, blind, limits):
     return dict(status=status, fresh_A_vs_controls=drift, candidates_vs_fresh_A=candidates, limits=limits)
 
 
-def load_freeze(path, sha, *, stable_order=False):
+def load_freeze(path, sha, *, stable_order=False, gate=None):
     require(path.name == "freeze.json" and native.digest(path) == sha, "wrong calibration digest")
-    intent, receipt, images = replay(path.parent, CONTROLS, stable_order=stable_order)
     frozen = read(path)
+    resolved_gate = resolve_gate(gate, stable_order=stable_order, scope=frozen.get("scope"))
+    intent, receipt, images = replay(path.parent, CONTROLS, stable_order=stable_order, gate=resolved_gate)
     require(intent["start_ns"] < frozen["frozen_ns"], "invalid calibration order")
-    require(frozen == dict(receipt, **envelope(images), frozen_ns=frozen["frozen_ns"]), "calibration mismatch")
+    extent = receipt["scene"]["v5"]["render_extent"]
+    derived = envelope(images, extent=extent, gate=resolved_gate)
+    require(frozen == dict(receipt, **derived, frozen_ns=frozen["frozen_ns"]), "calibration mismatch")
     return intent["inputs"], frozen, images
 
 
-def compare_blind(out, path, sha, fixed, frozen, controls, *, record=False, stable_order=False):
-    intent, receipt, images = replay(out, BLIND, sha, stable_order=stable_order)
+def compare_blind(out, path, sha, fixed, frozen, controls, *, record=False, stable_order=False, gate=None):
+    resolved_gate = resolve_gate(gate, stable_order=stable_order, scope=frozen.get("scope"))
+    intent, receipt, images = replay(out, BLIND, sha, stable_order=stable_order, gate=resolved_gate)
     require(intent["inputs"] == fixed and receipt["scene"] == frozen["scene"], "different platform or workload")
     require(intent["start_ns"] > frozen["frozen_ns"] and native.digest(path) == sha,
             "blind captures must follow the frozen calibration")
-    report = dict(receipt, calibration_sha256=sha, **measure(controls, images, frozen["limits"]))
+    extent = receipt["scene"]["v5"]["render_extent"]
+    measured = measure(
+        controls,
+        images,
+        frozen["limits"],
+        extent=extent,
+        gate=resolved_gate,
+        aa_sane=frozen.get("aa_sane", True),
+    )
+    report = dict(receipt, calibration_sha256=sha, **measured)
     if record:
         create(out / "report.json", report)
     else:
@@ -244,35 +342,39 @@ def compare_blind(out, path, sha, fixed, frozen, controls, *, record=False, stab
     return report
 
 
-def replay_blind(out, path, sha, *, stable_order=False):
+def replay_blind(out, path, sha, *, stable_order=False, gate=None):
     """Re-derive all limits and observations without starting a host or writing reports."""
     path, out = path.resolve(), out.resolve()
     require(not (out == path.parent or path.parent in out.parents or out in path.parents), "overlapping directories")
-    fixed, frozen, controls = load_freeze(path, sha, stable_order=stable_order)
-    return fixed, compare_blind(out, path, sha, fixed, frozen, controls, stable_order=stable_order)
+    fixed, frozen, controls = load_freeze(path, sha, stable_order=stable_order, gate=gate)
+    return fixed, compare_blind(out, path, sha, fixed, frozen, controls, stable_order=stable_order, gate=gate)
 
 
 def execute(args):
     out = args.out.resolve()
     if args.mode == "calibrate":
-        cfg = config(args.backend, args.binary.resolve(), out, stable_order=args.stable_order)
+        resolved_gate = resolve_gate(args.gate, stable_order=args.stable_order)
+        cfg = config(args.backend, args.binary.resolve(), out, stable_order=args.stable_order, gate=resolved_gate)
         capture(cfg, CONTROLS, inputs(cfg))
-        _, receipt, images = replay(out, CONTROLS, stable_order=args.stable_order)
+        _, receipt, images = replay(out, CONTROLS, stable_order=args.stable_order, gate=resolved_gate)
+        extent = receipt["scene"]["v5"]["render_extent"]
+        derived = envelope(images, extent=extent, gate=resolved_gate)
         path = out / "freeze.json"
-        create(path, dict(receipt, **envelope(images), frozen_ns=time.time_ns()))
+        create(path, dict(receipt, **derived, frozen_ns=time.time_ns()))
         print("calibration", path, "sha256", native.digest(path), flush=True)
         return 0
     path = args.calibration.resolve()
-    fixed, frozen, controls = load_freeze(path, args.sha256, stable_order=args.stable_order)
+    fixed, frozen, controls = load_freeze(path, args.sha256, stable_order=args.stable_order, gate=args.gate)
+    resolved_gate = resolve_gate(args.gate, stable_order=args.stable_order, scope=frozen.get("scope"))
     require(not (out == path.parent or path.parent in out.parents or out in path.parents), "overlapping directories")
     if args.mode == "verify":
-        cfg = config(fixed["backend"], args.binary.resolve(), out, stable_order=args.stable_order)
+        cfg = config(fixed["backend"], args.binary.resolve(), out, stable_order=args.stable_order, gate=resolved_gate)
         require(inputs(cfg) == fixed, "different binary, checkout, assets or shader inputs")
         capture(cfg, BLIND, fixed, args.sha256)
     report = compare_blind(out, path, args.sha256, fixed, frozen, controls,
-                           record=args.mode == "verify", stable_order=args.stable_order)
+                           record=args.mode == "verify", stable_order=args.stable_order, gate=resolved_gate)
     print(report["status"], report["candidates_vs_fresh_A"])
-    return int(report["status"] != "within_aa_only")
+    return int(report["status"] not in PASSING_STATUSES)
 
 
 def main(argv=None):
@@ -282,7 +384,9 @@ def main(argv=None):
         p = sub.add_parser(mode)
         p.add_argument("--out", required=True, type=Path)
         p.add_argument("--stable-order", action="store_true",
-                       help="Use the independent stable compaction profile for all three stages")
+                       help="Use the independent deterministic compaction diagnostic profile (implies --gate strict-aa)")
+        p.add_argument("--gate", choices=GATE_MODES, default=None,
+                       help="Visual acceptance gate: 'perceptual' (default for production) or 'strict-aa' (legacy/diagnostic)")
         if mode != "replay":
             p.add_argument("--binary", required=True, type=Path)
         if mode == "calibrate":

@@ -392,7 +392,8 @@ class TestP1Stress(unittest.TestCase):
             stress.main(args)
         self.assertEqual((self.root / "existing").read_text(), "preserve")
 
-    def run_fixture(self, backend, out, images=False, problem="", repeats=None, *, recovery=False, stable=False):
+    def run_fixture(self, backend, out, images=False, problem="", repeats=None, *,
+                    recovery=False, stable=False, visual_gate=None):
         target = self.root / out
         binary = self.root / "host"
         binary.write_bytes(b"fixture")
@@ -456,8 +457,14 @@ class TestP1Stress(unittest.TestCase):
                            (problem == "equal_drift" and sample in ("A-3", "SC")))
                 payload = b"\x02" if changed else b"\x01"
                 if problem != "missing" and not (problem == "missing_control" and sample == "A-3"):
-                    path.write_bytes(f"P6\n{width} {height}\n255\n".encode() +
-                                     b"\0" * (3 * width * height - 1) + payload)
+                    raw = bytearray(3 * width * height)
+                    raw[-1] = payload[0]
+                    if problem == "corrupt_patch" and name == "SC":
+                        for y in range(20, 32):
+                            for x in range(20, 32):
+                                off = (y * width + x) * 3
+                                raw[off] = raw[off + 1] = raw[off + 2] = 200
+                    path.write_bytes(f"P6\n{width} {height}\n255\n".encode() + bytes(raw))
                 print((f"[DEBUG] Frame 120 captured to {path} ({width}x{height})" if backend == "vulkan"
                        else f"[SponzaCapture] saved {path}"), file=stdout)
             elif recovery:
@@ -478,6 +485,8 @@ class TestP1Stress(unittest.TestCase):
                 "--shader-root", str(self.root), "--out", str(target)] + mode
         if stable:
             argv.append("--stable-order")
+        if visual_gate is not None:
+            argv += ["--visual-gate", visual_gate]
         if repeats is not None:
             argv += ["--image-repeats", str(repeats)]
         with patch.object(stress.native, "git", side_effect=["a" * 40, ""]), \
@@ -614,6 +623,25 @@ class TestP1Stress(unittest.TestCase):
         self.assertEqual((code, report["status"]), (1, "failed"))
         self.assertEqual(report["runs"]["A-3"]["status"], "failed")
         self.assertNotIn("candidate_vs_A_rgb8", report)
+
+    def test_perceptual_visual_gate_tolerates_jitter_and_rejects_corrupt_patch(self):
+        code, report = self.run_fixture("metal", "perceptual-jitter", True, "equal_drift", 3,
+                                        visual_gate="perceptual")
+        self.assertEqual((code, report["status"]), (0, "fallback_observed"))
+        self.assertEqual(report["scope"], "native_sponza_rgb8_perceptual_v1")
+        self.assertEqual(report["visual_gate"]["mode"], "perceptual")
+        self.assertTrue(report["visual_gate"]["candidates"]["SC"]["passed"])
+        self.assertEqual(report["candidate_vs_A_rgb8"]["SC"]["max_abs"], 1)
+
+        code, report = self.run_fixture("metal", "perceptual-corrupt", True, "corrupt_patch", 3,
+                                        visual_gate="perceptual")
+        self.assertEqual((code, report["status"]), (1, "differences_observed"))
+        self.assertFalse(report["visual_gate"]["candidates"]["SC"]["passed"])
+        self.assertIn("max_outlier_blob", " ".join(report["visual_gate"]["candidates"]["SC"]["failures"]))
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            stress.main(["--binary", str(self.root / "b"), "--backend", "metal", "--out", str(self.root / "bad-vg"),
+                         "--images", "--stable-order", "--visual-gate", "perceptual"])
 
 
 if __name__ == "__main__":
