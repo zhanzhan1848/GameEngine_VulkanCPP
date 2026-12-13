@@ -7,6 +7,7 @@
 #include "Graphics/Utilities/GeometryFirstHit.h"
 #include "Graphics/Scene/WorldLightBinding.h"
 #include "Graphics/Scene/WorldLightSnapshot.h"
+#include "WorldSunBoundsFixture.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -62,8 +63,7 @@ struct SharedD3D12Device {
     ~SharedD3D12Device() {
         if (base) {
             base->WaitIdle();
-            base->Shutdown();
-            delete base;
+            DestroyRHIDevice(base);
             base = nullptr;
         }
     }
@@ -405,6 +405,17 @@ void verify(const ray_geometry::SceneBVH& scene, const std::vector<Query>& queri
     }
 }
 
+TestResult runSunBounds() {
+    if (std::getenv("PRIMAL_P1_D3D12_SCENE")) {
+        const auto& info = g_d3d12->GetDeviceInfo();
+        check(g_d3d12->IsValid() && info.adapterKind == AdapterKind::Hardware && info.deviceName[0],
+              "D3D12 sun bounds require hardware");
+        PRIMAL_LOG_STREAM(Info, "Test") << "[SunBounds] hardware=" << info.deviceName << std::endl;
+    }
+    test_sun::verify(dispatchD3D12, readBinaryFile("Tests/WorldSunBounds.comp.cso"));
+    return TestResult::Passed;
+}
+
 TestResult runVisibility() {
     auto scene = makeScene();
     std::vector<Query> queries;
@@ -618,11 +629,12 @@ int main(int argc, char** argv) {
     if (uploadOnly) {
         suite->AddTestCase(TestCase("default_upload_visible_before_next_begin", runRecordingUpload));
     } else {
+        suite->AddTestCase(TestCase("world_sun_bounds_hlsl", runSunBounds));
         suite->AddTestCase(TestCase("finite_segments_and_directional_escape", runVisibility));
         suite->AddTestCase(TestCase("rectangle_flux_sidedness_and_penumbra", runRectangle));
         suite->AddTestCase(TestCase("photometry_independent_shadows_and_65th_light", runPhotometry));
     }
     TestRunner::RegisterTestSuite(suite);
     const auto results = TestRunner::RunAllSuites();
-    return results.totalTests == (uploadOnly ? 1u : 3u) && results.passedTests == results.totalTests ? 0 : 1;
+    return results.totalTests == (uploadOnly ? 1u : 4u) && results.passedTests == results.totalTests ? 0 : 1;
 }

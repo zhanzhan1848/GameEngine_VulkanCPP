@@ -233,6 +233,7 @@ public:
     // history) so a scene switch can never inherit the previous scene's GI.
     // The normal trace/update loop re-seeds within a few frames.
     void ClearProbeField();
+    [[nodiscard]] bool TryClearProbeField();
     struct FarUpdateAudit {
         u32 native_frame=0, count=0, rotation=0, max_age=0;
         u64 epoch=0, list_hash=0;

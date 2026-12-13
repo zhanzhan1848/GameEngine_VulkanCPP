@@ -96,6 +96,17 @@ struct DescriptorData {
     uint32_t count = 1;
 };
 
+// The measured geometry DXIL skips per-mesh SDF refinement. Its reflection
+// has no detail textures t7..10 or detail table b11. Project both the layout
+// and its writes identically, retaining shader register numbers 12..16.
+template<class Binding, size_t N>
+static u32 MeasuredSDFBindings(RHIPlatform platform, Binding (&entries)[N]) {
+    static_assert(N >= 17);
+    if (!utils::ExactComputeReadsEnabled(platform)) return 17;
+    for (u32 i = 0; i != 5; ++i) entries[7 + i] = entries[12 + i];
+    return 12;
+}
+
 // The Sponza proof currently uploads ~33k nodes / ~262k triangles.  Keep the
 // opt-in production bridge bounded so a malformed host request cannot create a
 // descriptor-sized allocation or make the fixed 64-entry GPU traversal stack
@@ -1440,8 +1451,10 @@ void LumenDDGIPass::CreateDescriptorSetLayouts() {
             sdfTraceBindings[bi].unfilterableFloat = true;
         }
         for (u32 bi=13; bi<17; ++bi) sdfTraceBindings[bi].readonly=true;
-        DescriptorSetLayoutDesc layoutDesc{measured_geometry_requested_ ? 17u : 13u, sdfTraceBindings};
-        // The measured geometry variant appends read-only t13..t16 to the common SDF table.
+        const auto count = measured_geometry_requested_
+            ? MeasuredSDFBindings(device_->GetPlatform(), sdfTraceBindings) : 13u;
+        DescriptorSetLayoutDesc layoutDesc{count, sdfTraceBindings};
+        // Exact access is assigned by register, including after compaction.
         utils::ExactComputeReads(device_->GetPlatform(), sdfTraceBindings, layoutDesc.bindingCount,
                                  {0, 1, 2, 5, 7, 8, 9, 10, 13, 14, 15, 16});
         sdf_trace_set_layout_ = device_->CreateDescriptorSetLayout(layoutDesc);
@@ -2626,10 +2639,15 @@ void LumenDDGIPass::ValidateVarianceFenceCommand(u32 slot,rhi::CommandBufferHand
     if(VarianceFenceEnabled(device_) && !variance_fence_ticket_.Matches(slot,command))variance_fence_ticket_.Reject();
 }
 void LumenDDGIPass::ClearProbeField() {
+    if (!TryClearProbeField())
+        PRIMAL_LOG_STREAM(Error, "Render") << "[DDGI] probe reset failed";
+}
+
+bool LumenDDGIPass::TryClearProbeField() {
     ++variance_generation_;
     variance_fence_ticket_.Reset();variance_cpu_confirmed_=false;variance_identity_valid_=false;variance_scene_epoch_=0;variance_source_digest_=0;variance_identity_.Reset();
     variance_fence_misses_=0;  // health state survives; only the streak resets
-    if (!device_ || !initialized_) return;
+    if (!device_ || !initialized_) return false;
     if(params_.deferred_field_reset) {
         field_reset_pending_=true;
         last_recorded_update_count_=0;
@@ -2637,7 +2655,7 @@ void LumenDDGIPass::ClearProbeField() {
         for(auto& ps:probe_states_) ps={};
         probe_update_offset_=0; depth_ring_copies_=0; for(auto& f:depth_ring_recorded_frame_)f=~u32(0); for(auto& f:depth_ring_recorded_native_)f=~u64(0);
         volume_data_.ProbeUpdateCount=0;
-        return;
+        return true;
     }
     const u32 probeCount = params_.probe_count_x * params_.probe_count_y * params_.probe_count_z;
     // R20：重置填充改为"构造成 std::vector 后经 FillProbeBufferBytes"——
@@ -2669,19 +2687,19 @@ void LumenDDGIPass::ClearProbeField() {
     const std::vector<float> skyZeros(static_cast<size_t>(probeCount) * 2u, 0.0f);
     for (int f = 0; f < 3; f++) {
         if (depth_provenance_buffers_[f]!=handles::INVALID_RESOURCE) {
-            FillProbeBufferBytes(device_, depth_provenance_buffers_[f], provZeros.data(), provZeros.size());
+            if (!FillProbeBufferBytes(device_, depth_provenance_buffers_[f], provZeros.data(), provZeros.size())) return false;
         }
         // Irradiance: 9 vec4 coefficients per probe.  The shader/C++ buffer
         // ABI uses a 16-byte stride per coefficient; clearing only float3
         // leaves every fourth lane (and the tail of the allocation) stale.
         if (irradiance_buffers_[f] != rhi::handles::INVALID_RESOURCE) {
-            FillProbeBufferBytes(device_, irradiance_buffers_[f], irrZeros.data(), irrZeros.size());
+            if (!FillProbeBufferBytes(device_, irradiance_buffers_[f], irrZeros.data(), irrZeros.size())) return false;
         }
         // Depth history: 128 floats/probe — reset to the same "open" defaults
         // CreateProbeTextures uses (mean = ray_max_distance, var = small
         // non-zero: zero variance trips the Chebyshev singularity).
         if (depth_buffers_[f] != rhi::handles::INVALID_RESOURCE) {
-            FillProbeBufferBytes(device_, depth_buffers_[f], depthReset.data(), depthReset.size() * sizeof(float));
+            if (!FillProbeBufferBytes(device_, depth_buffers_[f], depthReset.data(), depthReset.size() * sizeof(float))) return false;
         }
     }
 
@@ -2690,10 +2708,10 @@ void LumenDDGIPass::ClearProbeField() {
     // registration enter the settled injection path with stale visibility,
     // selecting a different fixed point than a frame-0 registration.
     if (confidence_buffer_ != rhi::handles::INVALID_RESOURCE) {
-        FillProbeBufferBytes(device_, confidence_buffer_, confReset.data(), confReset.size() * sizeof(float));
+        if (!FillProbeBufferBytes(device_, confidence_buffer_, confReset.data(), confReset.size() * sizeof(float))) return false;
     }
     if (opensky_buffer_ != rhi::handles::INVALID_RESOURCE) {
-        FillProbeBufferBytes(device_, opensky_buffer_, skyZeros.data(), skyZeros.size() * sizeof(float));
+        if (!FillProbeBufferBytes(device_, opensky_buffer_, skyZeros.data(), skyZeros.size() * sizeof(float))) return false;
     }
     for (auto& ps : probe_states_) ps = {};
     probe_update_offset_ = 0;
@@ -2701,6 +2719,7 @@ void LumenDDGIPass::ClearProbeField() {
     PRIMAL_LOG_STREAM(Info, "Render")
         << "[LumenDDGI] Probe field cleared — re-seeding irradiance/depth/confidence/open-sky."
         << std::endl;
+    return true;
 }
 
 bool LumenDDGIPass::InitializeProbesFromStatic() {
@@ -4252,7 +4271,8 @@ LumenDDGIOutput LumenDDGIPass::AddPass(
                                            AccessFlag::HostWrite, AccessFlag::ShaderRead);
                         for (u32 i=0;i<4;++i) sdfTraceParams[13+i]={13+i,DescriptorType::StorageBuffer,
                             measured_geometry_[i]!=handles::INVALID_RESOURCE ? measured_geometry_[i] : probe_update_list_buffers_[frameIdx]};
-                        UpdateDescriptorSet(device_,sdf_trace_ds_[frameIdx],sdfTraceParams,17);
+                        const auto count = MeasuredSDFBindings(device_->GetPlatform(), sdfTraceParams);
+                        UpdateDescriptorSet(device_, sdf_trace_ds_[frameIdx], sdfTraceParams, count);
                     } else if (useFirstNativeNormal || useFirstSurface || useFirstZeroCross) {
                         // The immutable BVH upload is a host/transfer producer;
                         // make that dependency explicit before the compute
