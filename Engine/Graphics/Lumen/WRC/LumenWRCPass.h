@@ -102,6 +102,7 @@ public:
 
     /// 场景切换时清探针场（valid 位全清——EMA 首帧改直写）。
     void ClearProbeField();
+    [[nodiscard]] bool TryClearProbeField();
 
     /// 探针格世界原点（probe[0] 位置；A5 WRCFitGrid 自动化前的手工入口）。
     void SetVolumeOrigin(const math::v3& origin) { probe_origin_ = origin; }
@@ -110,10 +111,9 @@ public:
     /// 调试/降级 prefilter dispatch 开关（PRIMAL_WRC_PREFILTER=1）。
     void SetPrefilterEnabled(bool e) { prefilter_enabled_ = e; }
 
-    /// [反弹修复] 卡片→探针直投影（DDGI SCDDGIIntegration 的 WRC 域等价边，
-    /// PRIMAL_WRC_CARD_INJECT=0 回滚）。管线侧每帧把卡片数组递进来；卡片数
-    /// 变化时 CPU 重建每探针邻域卡片表（≤16 张，按 faceArea/d² 权重降序）。
-    void UpdateProbeCardList(const SurfaceCacheCard* cards, u32 cardCount);
+    // Call after the preceding SC generation's final read. Reuse only a
+    // complete upload matching the actual cards, allocation and probe origin.
+    [[nodiscard]] bool UpdateProbeCardList(const SurfaceCacheCard* cards, u32 cardCount, u32 epoch);
     bool IsCardInjectEnabled() const { return card_inject_enabled_; }
 
     /// 探针数据缓冲（诊断读回 / GIDebug wrc 通道数据面）。
@@ -237,6 +237,7 @@ private:
     rhi::ResourceHandle sc_grid_cards_{ rhi::handles::INVALID_RESOURCE };
     u32 sc_atlas_size_{ 0 };
     u32 sc_lookup_count_{ 0 };
+    u32 sc_card_count_{};
     bool sc_enabled_{ false };
 
     // 离线 SDF（优先于 GlobalSDF 运行时级联）。
@@ -288,8 +289,10 @@ private:
         rhi::handles::INVALID_DESCRIPTOR_SET, rhi::handles::INVALID_DESCRIPTOR_SET,
         rhi::handles::INVALID_DESCRIPTOR_SET };
     rhi::ResourceHandle card_list_{ rhi::handles::INVALID_RESOURCE };
-    u32 card_list_card_count_{ 0xFFFFFFFFu };      ///< 上次 build 时的卡片数（变更触发重建）
-    std::vector<u32> probe_card_list_cpu_;  ///< 扁平 (count, [cardIdx, wBits]×16) per probe
+    u32 card_list_card_count_{};
+    u32 card_list_epoch_{};
+    math::v3 card_list_origin_{};
+    bool card_list_ready_{};
     // A5 需求驱动预算：消费计数周期读回（每 256 帧 copy，+2 帧 map）+
     // 优先级窗口（消费计数降序 → 0 计数轮转保底）。
     rhi_readback_ring consume_ring_;

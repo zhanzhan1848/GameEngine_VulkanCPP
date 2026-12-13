@@ -333,7 +333,7 @@ bool TestNaniteStreamingPipeline::Initialize() {
             cardGen.RegisterMesh(worldMin, worldMax, i);
             registeredCount++;
         }
-        cardGen.RebuildCardAllocation();
+        if (!cardGen.TryRebuildCardAllocation()) return false;
         std::cout << "[SurfaceCache] Registered " << registeredCount
                   << " meshes (instanceCount=" << sceneSnapshot_.GetInstanceCount()
                   << ", sceneMeshes=" << sceneMeshes_.size()

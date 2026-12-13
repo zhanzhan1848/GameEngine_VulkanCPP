@@ -479,8 +479,8 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
             meta.sun_bounds_vec4s = frame.sun_info_bytes > 272 ? u32((frame.sun_info_bytes - 272) / 16) : 0u;
             meta.shadow_pages = u32(frame.shadow_view_bytes / 80);
             meta.analytic_records = u32(world_light_records_.size());
-            device_->UpdateBufferData(slot.metal_meta, &meta, sizeof(meta), 0);
-            frame.metal_meta = slot.metal_meta;
+            if (device_->UpdateBufferData(slot.metal_meta, &meta, sizeof(meta), 0))
+                frame.metal_meta = slot.metal_meta;
         }
     }
     frame.slot = index;
@@ -780,15 +780,30 @@ static u32 ComputeSceneHash(const RenderScene& scene) {
     return h ? h : 1u;
 }
 
-void StandardRenderPipeline::OnSceneChanged(const RenderScene& scene, bool first_bind) {
-    // Per-frame guards: identical scene pointer → nothing to do. The flag
-    // args tell us WHY we may act (first ever bind vs live switch) but the
-    // pointer identity is the actual switch test.
-    if (!first_bind && last_bound_scene_ == &scene) return;
-    if (!first_bind && streaming_manager_ && track_resource_submissions_) {
-        if (!streaming_manager_->BeginSceneUnload(frameCount_, 0, 0) ||
+bool StandardRenderPipeline::OnSceneChanged(const RenderScene& scene, bool first_bind) {
+    if (!first_bind && !scene_reset_pending_ && last_bound_scene_ == &scene) return true;
+    if (!first_bind && !scene_reset_pending_) {
+        // Detach the old pool against its real last use before the shared
+        // probe fields are drained. A retry must not unload another generation.
+        if (streaming_manager_ && track_resource_submissions_ &&
+            !streaming_manager_->BeginSceneUnload(frameCount_, 0, 0)) return false;
+        scene_reset_pending_ = true;
+    }
+    if (scene_reset_pending_) {
+        if (!DrainResourceSubmissions()) return false;
+        if (streaming_manager_ && track_resource_submissions_ &&
             !streaming_manager_->SetOnDemandPagePoolEnabled(p1_candidate_effective_.onDemandNanite, frameCount_))
-            PRIMAL_LOG_STREAM(Error, "Render") << "Nanite page pool reset failed on scene change";
+            return false;
+        // An asynchronous scene can remain without any meshes for many
+        // frames. Publish an empty generation before it can see the old cards.
+        if (surface_cache_pass_ && surface_cache_pass_->IsInitialized()) {
+            auto& gen = surface_cache_pass_->GetCardGenerator();
+            if (gen.GetLookupCount() || !gen.HasValidUpload()) {
+                gen.ResetRegistrations();
+                if (!gen.TryRebuildCardAllocation()) return false;
+            }
+            surface_cache_pass_->InvalidateGeometryScene();
+        }
     }
 
     // A12/T0.10: the three GI caches (snapshot / DDGI probes / static probe
@@ -804,12 +819,12 @@ void StandardRenderPipeline::OnSceneChanged(const RenderScene& scene, bool first
     sc_gate_diag_logged_ = false;
 
     for (u32 vi=0; vi<ddgi_volume_count_; ++vi)
-        if (ddgi_volumes_[vi] && ddgi_volumes_[vi]->IsInitialized()) ddgi_volumes_[vi]->ClearProbeField();
+        if (ddgi_volumes_[vi] && ddgi_volumes_[vi]->IsInitialized() &&
+            !ddgi_volumes_[vi]->TryClearProbeField()) return false;
     // [WRC] 场景切换同步清场（A12 同语义：不继承旧场景 GI）。
     for (u32 vi = 0; vi < wrc_volume_count_; ++vi) {
-        if (wrc_volumes_[vi] && wrc_volumes_[vi]->IsInitialized()) {
-            wrc_volumes_[vi]->ClearProbeField();
-        }
+        if (wrc_volumes_[vi] && wrc_volumes_[vi]->IsInitialized() &&
+            !wrc_volumes_[vi]->TryClearProbeField()) return false;
     }
 
     // Static probe cache validation (A12): reject a cache baked for a
@@ -836,33 +851,37 @@ void StandardRenderPipeline::OnSceneChanged(const RenderScene& scene, bool first
         << "[Lumen] Scene " << (first_bind ? "bound" : "switch")
         << " — snapshot rebuild + GI probe reset queued." << std::endl;
     last_bound_scene_ = &scene;
+    scene_reset_pending_ = false;
+    return true;
 }
 
-void StandardRenderPipeline::TryLatchGIContentReady() {
-    if (gi_content_ready_frame_ != 0xFFFFFFFFu) return;
+bool StandardRenderPipeline::TryLatchGIContentReady() {
+    if (gi_content_ready_frame_ != 0xFFFFFFFFu) return true;
 
     const bool sdfReady = (has_offline_sdf_ && offline_sdf_texture_ != rhi::handles::INVALID_RESOURCE)
         || nanite::GlobalSDF::Get().IsVoxelizationReady();
     const bool snapshotStable = !scene_snapshot_ || !scene_snapshot_->NeedsFullRebuild();
     const bool cardsReady = !surface_cache_pass_ || sc_registration_done_;
-    if (!sdfReady || !snapshotStable || !cardsReady) return;
-
+    if (!sdfReady || !snapshotStable || !cardsReady) return true;
+    // A late registration can follow a submitted frame with empty cards.
+    // Probe buffers are shared across all slots, not just the current one.
+    if (frameCount_ && !DrainResourceSubmissions()) return false;
     const u32 readyFrame = static_cast<u32>(frameCount_);
-    gi_content_ready_frame_ = readyFrame;
 
     // A late async card registration must start from the same temporal state
     // as a warm-cache frame-0 registration. Otherwise already-settled DDGI
     // confidence/open-sky data drives SC/DDGI into a different feedback basin.
     for (u32 vi = 0; vi < ddgi_volume_count_; ++vi) {
         if (ddgi_volumes_[vi] && ddgi_volumes_[vi]->IsInitialized()) {
-            ddgi_volumes_[vi]->ClearProbeField();
+            if (!ddgi_volumes_[vi]->TryClearProbeField()) return false;
             ddgi_volumes_[vi]->NotifyLightingChanged(readyFrame);
         }
     }
     for (u32 vi = 0; vi < wrc_volume_count_; ++vi) {
-        if (wrc_volumes_[vi] && wrc_volumes_[vi]->IsInitialized())
-            wrc_volumes_[vi]->ClearProbeField();
+        if (wrc_volumes_[vi] && wrc_volumes_[vi]->IsInitialized() &&
+            !wrc_volumes_[vi]->TryClearProbeField()) return false;
     }
+    gi_content_ready_frame_ = readyFrame;
     if (surface_cache_pass_ && surface_cache_pass_->IsInitialized())
         surface_cache_pass_->RequestTileValidityReset();
     if (screen_probe_pass_ && screen_probe_pass_->IsInitialized())
@@ -871,6 +890,7 @@ void StandardRenderPipeline::TryLatchGIContentReady() {
     PRIMAL_LOG_STREAM(Info, "Render")
         << "[Lumen] GI content-ready at frame " << readyFrame
         << " — temporal caches reset; GI-local warmup begins." << std::endl;
+    return true;
 }
 
 void StandardRenderPipeline::ResetComparisonGIHistory() {
@@ -1085,8 +1105,17 @@ bool StandardRenderPipeline::TryShutdown() {
         gpuOptimizer_.reset();
     }
     renderGraph_.reset();
+    // Ordinary pass rebuilds share one host. A final shutdown ends that
+    // registration and releases all command/fence and publisher identities.
+    if (borrowed_light_slots_) {
+        light_slots_ = {};
+        light_recording_ = {};
+        borrowed_slot_ = UINT32_MAX;
+        borrowed_light_slots_ = false;
+    }
     requires_recording_rebuild_ = false;
-    geometry_frame_deferred_ = false;
+    geometry_frame_deferred_ = scene_reset_pending_ = false;
+    last_bound_scene_ = current_scene_ = nullptr;
     device_ = nullptr;
     return true;
 }
@@ -1877,21 +1906,69 @@ void StandardRenderPipeline::RejectNaniteRecording(u32 slot) {
     // Recording may already have advanced a resource transition, page upload
     // or previous-frame transform. No submission was attempted. Cancel the
     // unsubmitted work and require recreation before reusing this pipeline.
-    DiscardResourceRecording(slot);
+    DiscardCurrentRecording(slot);
     requires_recording_rebuild_ = true;
     PRIMAL_LOG_STREAM(Error, "Render") << "Discarded Nanite recording requires pipeline recreation" << std::endl;
 }
 
 void StandardRenderPipeline::DiscardResourceRecording(u32 slot) {
+    if (!borrowed_light_slots_) DiscardCurrentRecording(slot);
+}
+
+bool StandardRenderPipeline::DiscardResourceRecording(u32 slot, SyncHandle fence,
+                                                       CommandBufferHandle command, u64 serial) {
+    if (borrowed_light_slots_ &&
+        (borrowed_slot_ == UINT32_MAX || !serial || slot != borrowed_slot_ ||
+         serial != light_recording_.serial || command != light_recording_.command ||
+         fence != light_recording_.fence)) return false;
+    return DiscardCurrentRecording(slot);
+}
+
+bool StandardRenderPipeline::DiscardCurrentRecording(u32 slot) {
+    if (borrowed_light_slots_) {
+        if (uncertain_submission_ || light_slots_.NeedsDrain() ||
+            (borrowed_slot_ != UINT32_MAX && borrowed_slot_ != slot)) return false;
+        if (light_slots_.Pending() && !light_slots_.Cancel(slot, light_recording_.serial)) return false;
+        borrowed_slot_ = UINT32_MAX;
+        light_recording_ = {};
+    }
     if (culling_pipeline_) culling_pipeline_->CancelIndirectReadback();
-    if (geometry_frame_deferred_) return; // Preserve history from the last submitted frame.
+    if (geometry_frame_deferred_) return true; // Preserve history from the last submitted frame.
     InvalidateDiscardedSurfaceState();
     if (streaming_manager_) streaming_manager_->CancelDraw(slot);
     if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
     recorded_surface_cache_ = false;
+    return true;
 }
 
 bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence, bool submitted) {
+    return CommitResourceSubmission(slot, fence, submitted, handles::INVALID_COMMAND_BUFFER, 0);
+}
+
+bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence, bool submitted,
+                                                       CommandBufferHandle command, u64 serial) {
+    // A stale callback cannot surrender a different borrowed recording.
+    // Keep its ownership until its own receipt or an explicit, known discard.
+    if (borrowed_light_slots_ && borrowed_slot_ != UINT32_MAX &&
+        (slot != borrowed_slot_ || serial != light_recording_.serial ||
+         command != light_recording_.command || fence != light_recording_.fence)) {
+        requires_recording_rebuild_ = true;
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] wrong borrowed recording identity";
+        return false;
+    }
+    if (borrowed_light_slots_ &&
+        (borrowed_slot_ == UINT32_MAX || !serial ||
+         !device_ || device_->FrameSlotCompletions().Serial(slot) != serial ||
+         !device_->FrameSlotCompletions().CanReuse(slot, 0))) {
+        // A changed receipt cannot prove which command reached the queue.
+        if (recorded_surface_cache_ && surface_cache_pass_)
+            surface_cache_pass_->InvalidateAtlasCompletionProof();
+        light_slots_.RequireDrain();
+        uncertain_submission_ = requires_recording_rebuild_ = true;
+        uncertain_slot_ = borrowed_slot_ < MAX_FRAMES_IN_FLIGHT ? borrowed_slot_ : 0;
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] unrecognized borrowed submission";
+        return false;
+    }
     if (culling_pipeline_) culling_pipeline_->CommitIndirectReadback(slot, submitted);
     p0rg::Submitted(renderGraph_.get(), slot, fence, submitted);
     if (!submitted && device_ && device_->GetPlatform() == RHIPlatform::D3D12) {
@@ -1900,11 +1977,12 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         // The same return value covers a Close failure before execution.
         // Block reuse now, but retain all ownership until the confirmed drain.
         InvalidateDiscardedSurfaceState();
+        if (borrowed_light_slots_) light_slots_.RequireDrain();
         uncertain_submission_ = true;
         uncertain_slot_ = slot;
         if (!DrainResourceSubmissions()) return false;
     } else if (!submitted) {
-        DiscardResourceRecording(slot);
+        DiscardCurrentRecording(slot);
         return false;
     }
     if (!submitted) return false;
@@ -1913,7 +1991,14 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         recorded_surface_cache_ = false;
         return true;
     }
-    const u64 ticket = resource_submissions_.Commit(device_->FrameSlotCompletions(), slot);
+    const auto& completions = device_->FrameSlotCompletions();
+    const u64 ticket = borrowed_light_slots_ && light_slots_.Pending()
+        ? light_slots_.Commit(resource_submissions_, completions, slot, serial, command, fence)
+        : resource_submissions_.Commit(completions, slot);
+    if (borrowed_light_slots_) {
+        borrowed_slot_ = UINT32_MAX;
+        light_recording_ = {};
+    }
     if (!ticket || (recorded_surface_cache_ && surface_cache_pass_ &&
                     !surface_cache_pass_->RecordLedgerLastUseSubmit(frameCount_, slot, ticket))) {
         // The command was submitted. A lost owner receipt cannot authorize
@@ -1965,8 +2050,17 @@ bool StandardRenderPipeline::ResolveOffscreenSubmission(u32 slot, CommandBufferH
 }
 
 bool StandardRenderPipeline::DrainResourceSubmissions() {
+    // Queue idle does not cancel an unsubmitted recording still owned by the host.
+    if (borrowed_light_slots_ && !uncertain_submission_ &&
+        (borrowed_slot_ != UINT32_MAX || light_slots_.Pending())) return false;
     if (uncertain_submission_) {
         if (!device_ || !device_->WaitIdleConfirmed()) return false;
+        if (borrowed_light_slots_) {
+            if (light_slots_.NeedsDrain() &&
+                !light_slots_.OnConfirmedIdle(device_->FrameSlotCompletions())) return false;
+            borrowed_slot_ = UINT32_MAX;
+            light_recording_ = {};
+        }
         if (surface_cache_pass_) surface_cache_pass_->OnConfirmedDeviceIdle();
         if (retained_command_ != handles::INVALID_COMMAND_BUFFER) {
             device_->DestroyCommandBuffer(retained_command_);
@@ -2010,6 +2104,7 @@ bool StandardRenderPipeline::ApplyConfigChanges() {
         if (scene_snapshot_) scene_snapshot_->MarkFullRebuild();
         InitializeLumenPasses();
         RefreshCandidateReceipt();
+        if (borrowed_light_slots_ && !CanRecordFrame()) return false;
     }
 
     // B2（plan §6.2）：froxel fog 运行时开关/生命周期。Initialize 只在创建时
@@ -3509,10 +3604,12 @@ void StandardRenderPipeline::InitializeLumenPasses() {
     if (settings_.quality.enable_surface_cache) {
         surface_cache_pass_ = std::make_unique<lumen::SurfaceCachePass>();
         surface_cache_pass_->SetResourceLedger(&resource_ledger_);
+        if (borrowed_light_slots_) surface_cache_pass_->SetLightDispatchSlots(&light_slots_);
         surface_cache_pass_->SetOnDemandAtlasesEnabled(track_resource_submissions_ && p1_candidate_requested_.onDemandSurfaceCache);
         if (!surface_cache_pass_->Initialize(device_, config, world_lights_enabled_, world_shadow_pages_ != 0)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[Lumen] Surface Cache init failed" << std::endl;
             surface_cache_pass_.reset();
+            if (borrowed_light_slots_) requires_recording_rebuild_ = true;
         } else if (has_offline_sdf_) {
             // A config rebuild creates a new SC pass after the host's SDF
             // setter ran. Rebind the same offline field on SUCCESS; the old
@@ -3866,6 +3963,10 @@ bool StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
             if (changed) scene_snapshot_->MarkFullRebuild();
         }
         if (scene_snapshot_->NeedsFullRebuild()) {
+            // Rebind writes the shared culling staging buffers even before
+            // asynchronous card registration succeeds. Preserve the old
+            // snapshot and its retry flag until the previous copy completes.
+            if (frameCount_ && !DrainResourceSubmissions()) return false;
             if (!scene_snapshot_->Rebind(scene)) {
                 if (surface_cache_pass_) surface_cache_pass_->InvalidateGeometryScene();
                 scene_snapshot_->MarkFullRebuild();
@@ -3964,6 +4065,9 @@ bool StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                     }
                 }
 
+                // Failed uploads are not deferred empty inputs. Retry them
+                // before allowing even a placeholder SC view to be consumed.
+                if (!doRegister && !cardGen.HasValidUpload()) return false;
                 if (doRegister) {
                     if (!sc_registration_done_ && sc_registration_deferred_frames_ > 0) {
                         PRIMAL_LOG_STREAM(Info, "Render")
@@ -3971,8 +4075,6 @@ bool StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                             << sc_registration_deferred_frames_ << " deferred frames."
                             << std::endl;
                     }
-                    sc_registration_done_ = true;
-
                     // T4.2: the loop runs on every full rebuild — drop the
                     // previous registration set first, otherwise instances
                     // accumulate and duplicate cards.
@@ -4087,7 +4189,14 @@ bool StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                             world_lights_enabled_ && !geometryInstances.empty())
                             scene_snapshot_->MarkFullRebuild(); // retry incomplete streamed geometry
                     }
-                    cardGen.RebuildCardAllocation();
+                    if (!cardGen.TryRebuildCardAllocation()) {
+                        sc_registration_done_ = false;
+                        surface_cache_pass_->InvalidateGeometryScene();
+                        scene_snapshot_->MarkFullRebuild();
+                        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] card upload incomplete, deferring frame";
+                        return false;
+                    }
+                    sc_registration_done_ = true;
                     PRIMAL_LOG_STREAM(Info, "Render") << "[LumenSC] Registered " << instances.size()
                               << " scene instances with CardGenerator → "
                               << cardGen.GetCardCount() << " cards"
@@ -4352,6 +4461,21 @@ bool StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
     // if (ddgi_pass_ && ddgi_pass_->IsInitialized()) {
     //     ddgi_pass_->UpdateProbeOrigin(camera_position_);
     // }
+
+    // Reset the GI histories before reserving a borrowed recording.
+    if (!TryLatchGIContentReady()) return false;
+
+    // Both render entry points go through this preparation before encoding
+    // any WRC consumer. The card rebuilder has already covered the last read.
+    if (wrc_volume_count_ && wrc_volumes_[0] && wrc_volumes_[0]->IsInitialized() &&
+        surface_cache_pass_ && surface_cache_pass_->IsInitialized() && NeedsWorldRadianceCache()) {
+        const auto& cards = surface_cache_pass_->GetCardGenerator();
+        if (!cards.HasValidUpload() || !wrc_volumes_[0]->UpdateProbeCardList(
+                cards.GetCards().data(), cards.GetCardCount(), cards.GetAllocationEpoch())) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WRC] probe card table unavailable, deferring frame";
+            return false;
+        }
+    }
 
     // Streaming LRU update
     if (streaming_manager_) {
@@ -5507,10 +5631,6 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // Step 5: Surface Cache
     // ========================================================================
 
-    // [双稳态修复] GI 内容就绪闩锁：全部异步内容（离线 SDF / GlobalSDF
-    // 体素化 / 场景快照）就位的首帧。GI 暖启动时钟 gi_frame 从此帧计数，
-    // 消除异步加载时序导致的 SC↔probe 双稳态分支选择。
-    TryLatchGIContentReady();
     const u32 giFrame = GIFrame(static_cast<u32>(frameCount_));
 
     RGResourceHandle scLightingRG;
@@ -5722,11 +5842,6 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
                 } else {
                     wrc_volumes_[vi]->ClearSurfaceCacheResources();
                 }
-                // [反弹修复] 卡片→探针直投影的邻域表供给（卡片数变化时
-                // 内部自动重建）。
-                auto& cardGen = surface_cache_pass_->GetCardGenerator();
-                wrc_volumes_[vi]->UpdateProbeCardList(
-                    cardGen.GetCards().data(), (u32)cardGen.GetCards().size());
             }
             lumen::WRCCameraData wrcCam{};
             wrcCam.light_direction = rhi::math::Normalize(settings_.lighting.light_direction);
@@ -7326,6 +7441,18 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     cpu_stall_audit::Scope cpuRender("render.with_command_buffer");
     geometry_frame_deferred_ = false;
     if (!CanRecordFrame() || !RecoverPendingSubmission()) return;
+    lumen::LightDispatchRecording lightRecording{};
+    if (borrowed_light_slots_) {
+        if (!device_ || !cmd || !cmd->CanRecord() || cmd->GetType() != CommandQueueType::Graphics ||
+            cmdHandle == handles::INVALID_COMMAND_BUFFER || cmd != rhi::GetCommandBuffer(cmdHandle) ||
+            signalFence == handles::INVALID_SYNC || borrowed_slot_ != UINT32_MAX || light_slots_.Pending() ||
+            bufferIndex != lumen::DDGISlotsForFrame(static_cast<u32>(frameCount_)).writeIndex ||
+            !device_->FrameSlotCompletions().CanReuse(bufferIndex, 0)) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] borrowed frame did not acquire its write slot";
+            return;
+        }
+        lightRecording = {cmdHandle, signalFence, device_->FrameSlotCompletions().Serial(bufferIndex)};
+    }
     PollResourceSubmissions(bufferIndex);
     p0rg::Scope observeGraph(renderGraph_.get(), "rwcb", frameCount_, bufferIndex,
                              render_width_, render_height_, targetDesc.size.x, targetDesc.size.y,
@@ -7371,7 +7498,13 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 
     if (product_world_gi_) SyncEntitiesToRenderScene(scene);
     if (!world_lights_enabled_) RefreshLightingHistory();
-    {cpu_stall_audit::Scope phase("render.scene_change");OnSceneChanged(scene, current_scene_ == nullptr);}
+    {
+        cpu_stall_audit::Scope phase("render.scene_change");
+        if (!OnSceneChanged(scene, current_scene_ == nullptr)) {
+            geometry_frame_deferred_ = true;
+            return;
+        }
+    }
     current_scene_ = &scene;
     frame_view_ = &view;  // consumed by the optional GeometryDebug overlay
     auto startTime = std::chrono::high_resolution_clock::now();
@@ -8112,6 +8245,10 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             gsdf.DispatchVoxelization(cmd, 0, cbIdx);
         }
 
+        if (borrowed_light_slots_) {
+            light_recording_ = lightRecording;
+            borrowed_slot_ = cbIdx;
+        }
         frameCount_++;
         // Frame boundary: drain deferred-destroy queue from GPUMesher.
         pcg::GPUMesher::Get().DrainDeferredDestroys();
@@ -8320,6 +8457,15 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             shadowOut = shadow_module_->AddPasses(graph, shadowIn);
         }
         const auto worldLights = UploadWorldLights(graph, cbIdx, false, worldSun, shadowOut);
+        if (borrowed_light_slots_ && world_lights_enabled_ &&
+            (worldLights.slot != cbIdx || worldLights.table == handles::INVALID_RESOURCE ||
+             worldLights.table_bytes < 16 || (device_->GetPlatform() == RHIPlatform::Metal &&
+                                               worldLights.metal_meta == handles::INVALID_RESOURCE))) {
+            DiscardCurrentRecording(cbIdx);
+            requires_recording_rebuild_ = true;
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] incomplete borrowed slot upload";
+            return;
+        }
         // P0: shadow 段之后输出——ShadowMapOutputs 的尺寸 provenance 已填充。
         LogSunContractOnce(settings_, view_matrix_, proj_matrix_,
                            GatherSunContractSizes(settings_, render_width_, render_height_,
@@ -8582,6 +8728,18 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             frameData.shadow_cascade_count = 4u;
 
             ResourceHandle nullLightBuf{handles::INVALID_RESOURCE};
+            // Reserve before SurfaceCachePrepare can register its first descriptor write.
+            if (borrowed_light_slots_) {
+                const auto& completed = device_->FrameSlotCompletions();
+                if (!light_slots_.Begin(completed, static_cast<u32>(frameCount_), cbIdx, cmdHandle, signalFence)) {
+                    DiscardCurrentRecording(cbIdx);
+                    requires_recording_rebuild_ = true;
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] light slot not available";
+                    return;
+                }
+                light_recording_ = lightRecording;
+                borrowed_slot_ = cbIdx;
+            }
             // T8.12: card-view capture — this path never had the wiring (the
             // BuildRenderGraph twin site has it). With card view enabled the
             // screen-space gather inside AddPass is disabled, so without this
@@ -8589,17 +8747,22 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             // normals) forever.
             if (surface_cache_pass_->IsCardViewEnabled() && scene_snapshot_) {
                 surface_cache_pass_->AddCardCapturePasses(graph, *scene_snapshot_, static_cast<u32>(frameCount_),
-                    worldLights.immutable_material != handles::INVALID_RESOURCE ? worldLights.scene_epoch : 0);
+                    worldLights.immutable_material != handles::INVALID_RESOURCE ? worldLights.scene_epoch : 0, lightRecording);
             }
-            // [双稳态修复] twin 站点同步闩锁（幂等——先到先锁）。
-            TryLatchGIContentReady();
             giFrameT = GIFrame(static_cast<u32>(frameCount_));
             {
                 lumen::SurfaceCacheFrameData frameDataGi = frameData;
                 frameDataGi.gi_frame = giFrameT;
                 frameDataGi.lighting_needed = NeedsSurfaceLighting();
                 recorded_surface_cache_ = true;
-                const auto scOut = surface_cache_pass_->AddPass(graph, RGResourceHandle{}, nullLightBuf, frameDataGi, static_cast<u32>(frameCount_));
+                const auto scOut = surface_cache_pass_->AddPass(graph, RGResourceHandle{}, nullLightBuf,
+                    frameDataGi, static_cast<u32>(frameCount_), lightRecording);
+                if (borrowed_light_slots_ && !scOut.lighting_atlas.IsValid()) {
+                    DiscardCurrentRecording(cbIdx);
+                    requires_recording_rebuild_ = true;
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] incomplete light recording";
+                    return;
+                }
                 // T1.1 (C2): producer's RG identity — see BuildRenderGraph twin.
                 scLightingRG = scOut.lighting_atlas;
                 scNodirectRG = scOut.lighting_nodirect_atlas;   // [E0-B]
@@ -8726,9 +8889,6 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
                     } else {
                         wrc_volumes_[vi]->ClearSurfaceCacheResources();
                     }
-                    auto& cardGen = surface_cache_pass_->GetCardGenerator();
-                    wrc_volumes_[vi]->UpdateProbeCardList(
-                        cardGen.GetCards().data(), (u32)cardGen.GetCards().size());
                 }
                 lumen::WRCCameraData wrcCam{};
                 wrcCam.light_direction = rhi::math::Normalize(settings_.lighting.light_direction);
@@ -9918,7 +10078,14 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         if (world_lights_enabled_)
             cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader,
                                AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
-        graph.Execute(cmd);
+        const bool executed = graph.ExecuteChecked(cmd);
+        if (borrowed_light_slots_ && (!executed ||
+            (light_slots_.Pending() && !light_slots_.Executed(cbIdx, lightRecording.serial)))) {
+            DiscardCurrentRecording(cbIdx);
+            requires_recording_rebuild_ = true;
+            PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] borrowed graph recording failed";
+            return;
+        }
         ReportGraphPassTimes(graph);
         stats_.passExecutionTimes = graph.GetPassExecutionTimes();
         stats_.timestampRecordingSequence = graph.GetTimestampRecordingSequence();
@@ -10057,6 +10224,10 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     stats_.drawCallCount = cmdStats.drawCallCount;
     stats_.gpuFrameTimeMs = cmdStats.commandExecutionTime;
 
+    if (borrowed_light_slots_) {
+        light_recording_ = lightRecording;
+        borrowed_slot_ = cbIdx;
+    }
     frameCount_++;
 
     // Drain queued streaming-mesh destroys. Safe on Metal due to in-flight
@@ -10076,12 +10247,19 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
                                      ResourceHandle target, const TextureDesc& targetDesc,
                                      SyncHandle signalFence) {
+    if (borrowed_light_slots_) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] synchronous Render on a borrowed-command pipeline";
+        return;
+    }
     geometry_frame_deferred_ = false;
     if (!CanRecordFrame() || !RecoverPendingSubmission()) return;
     if(environment_visibility_module_)environment_visibility_module_->ResetPairReceipt();
     if (gi_gather_module_) { gi_gather_module_->ResetCrossRayPairReceipt(); gi_gather_module_->ResetInstancePayloadReceipt(); gi_gather_module_->ResetEqualBoxReceipt(); gi_gather_module_->ResetGeometryCompactTraversalUsed(); gi_gather_module_->ResetGeometryUpperBVHUsed(); gi_gather_module_->ResetGeometryQueryKernelUsed(); gi_gather_module_->ResetGeometryBoundsFirstUsed(); }
     if (product_world_gi_) SyncEntitiesToRenderScene(scene);
-    OnSceneChanged(scene, current_scene_ == nullptr);
+    if (!OnSceneChanged(scene, current_scene_ == nullptr)) {
+        geometry_frame_deferred_ = true;
+        return;
+    }
     current_scene_ = &scene;
     frame_view_ = &view;  // consumed by the optional GeometryDebug overlay
     auto startTime = std::chrono::high_resolution_clock::now();

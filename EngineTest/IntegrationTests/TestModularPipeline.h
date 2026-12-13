@@ -84,7 +84,7 @@ private:
     bool InitializeIBL();
     void SetupCamera();
     bool LoadSponzaScene();
-    void RegisterSceneCardsWithSurfaceCache();
+    [[nodiscard]] bool RegisterSceneCardsWithSurfaceCache();
     bool LoadMaterialTextures();
     bool CaptureGBuffer(const std::string& prefix);
     bool CaptureLighting(const std::string& prefix, uint32_t pipelineFrame, uint32_t bufferIndex);

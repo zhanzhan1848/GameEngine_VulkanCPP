@@ -127,15 +127,28 @@ public:
         track_resource_submissions_ = true;
         meshlet_page_draw_ = meshletPageDraw;
     }
+    // Opt-in for a single RenderSystem with fixed command/fence pairs. Do
+    // not mix synchronous Render calls into a borrowed-command session.
+    bool EnableBorrowedLightSlots() {
+        if (device_ || !track_resource_submissions_) return false;
+        borrowed_light_slots_ = true;
+        return true;
+    }
     void SetP1CandidateConfig(const rhi::P1LifecycleConfig& requested);
     // Only for a list known never to have reached the queue. A failed
     // fence signal or a timed-out wait must use the completion path.
     void DiscardResourceRecording(u32 slot);
+    // A slot is reused every third frame. A delayed discard must identify
+    // the actual recording captured by the host, just like a submission.
+    [[nodiscard]] bool DiscardResourceRecording(u32 slot, rhi::SyncHandle fence,
+                                                 rhi::CommandBufferHandle command, u64 serial);
     bool CanRecordFrame() const { return !requires_recording_rebuild_; }
     // No frame commands were encoded. The caller can release its unsubmitted
     // command buffer and retry the same frame after the asset becomes ready.
     bool GeometryFrameDeferred() const { return geometry_frame_deferred_; }
     bool CommitResourceSubmission(u32 slot, rhi::SyncHandle fence, bool submitted);
+    bool CommitResourceSubmission(u32 slot, rhi::SyncHandle fence, bool submitted,
+                                  rhi::CommandBufferHandle command, u64 serial);
     bool DrainResourceSubmissions();
     // Synchronous hosts keep ownership on success. On failure this function
     // destroys the command or holds it until a confirmed graphics drain.
@@ -533,7 +546,7 @@ public:
     // [双稳态修复] 场景卡片注册（从 NeedsFullRebuild 分支提取——
     // 内容就绪重注册路径复用同一实现）。
     void RegisterSceneCardsForCache(const RenderScene& scene);
-    void TryLatchGIContentReady();
+    [[nodiscard]] bool TryLatchGIContentReady();
     // Persist across lazy GI-volume creation / auto-fit rebuilds.
     // Caller certifies offline texture is experimental RG16F evidence.
     void SetOfflineSDFHitEvidence(u32 mode) {
@@ -698,6 +711,7 @@ private:
     void PublishResourceCompletion();
     void PollResourceSubmissions(u32 slot);
     void InvalidateDiscardedSurfaceState();
+    bool DiscardCurrentRecording(u32 slot);
     void RejectNaniteRecording(u32 slot);
     void RefreshCandidateReceipt();
     bool NeedsFarProbeUpdates() const;
@@ -790,6 +804,10 @@ private:
     bool track_resource_submissions_{false};
     bool meshlet_page_draw_{false};
     bool recorded_surface_cache_{false};
+    bool borrowed_light_slots_{};
+    lumen::LightDispatchSlots light_slots_;
+    lumen::LightDispatchRecording light_recording_{};
+    u32 borrowed_slot_{UINT32_MAX};
     int p1_debug_slot_{-2};
     bool uncertain_submission_{false};
     bool geometry_frame_deferred_{false};
@@ -1096,7 +1114,8 @@ private:
     /// field clear, temporal reset, and static probe cache hash validation.
     /// Called by both Render() and BuildRenderGraph() before current_scene_
     /// rebinds; internally no-ops unless the scene pointer actually changed.
-    void OnSceneChanged(const RenderScene& scene, bool first_bind);
+    [[nodiscard]] bool OnSceneChanged(const RenderScene& scene, bool first_bind);
+    bool scene_reset_pending_{};
     const RenderScene* last_bound_scene_{nullptr};
 
     // Per-frame data

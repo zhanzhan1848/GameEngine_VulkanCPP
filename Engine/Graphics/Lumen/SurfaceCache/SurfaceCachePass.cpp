@@ -634,7 +634,7 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
     config_ = config;
     const char* slots = std::getenv("PRIMAL_SC_LIGHT_DISPATCH_SLOTS");
     const char* nonblocking = std::getenv("PRIMAL_VK_QUERY_NONBLOCKING");
-    experimental_light_dispatch_slots_ = device_->GetPlatform() == RHIPlatform::Vulkan &&
+    experimental_light_dispatch_slots_ = !borrowed_light_slots_ && device_->GetPlatform() == RHIPlatform::Vulkan &&
         ((slots && std::strcmp(slots, "1") == 0) ||
          (nonblocking && std::strcmp(nonblocking, "1") == 0));
     // Experimental three-slot candidate is not promoted to default. The
@@ -930,6 +930,15 @@ bool SurfaceCachePass::Initialize(RHIDeviceBase* device, const LumenConfig& conf
 
     // Create pipelines and triple-buffered descriptor sets
     CreatePipelines();
+    // Borrowed slots must be able to initialize history even in an empty
+    // frame. Non-Metal per-slot descriptor sets can still be retried in AddPass.
+    if (borrowed_light_slots_ && !desktopMetal &&
+        (page_clear_pipeline_ == handles::INVALID_PIPELINE ||
+         page_clear_layout_ == handles::INVALID_PIPELINE_LAYOUT ||
+         page_clear_set_layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT)) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] borrowed slots require page clear";
+        return false;
+    }
     if (fullReset) {
         bool resetReady = atlas_init_pipeline_ != handles::INVALID_PIPELINE &&
             atlas_init_layout_ != handles::INVALID_PIPELINE_LAYOUT;
@@ -1227,17 +1236,11 @@ void SurfaceCachePass::Shutdown() {
     ReleasePassBindings();
     card_generator_.Shutdown();
 
-    for (auto& b : light_info_buffer_) {
-        if (b != handles::INVALID_RESOURCE) device_->DestroyBuffer(b);
-        b = handles::INVALID_RESOURCE;
-    }
-    for (auto& b : card_dispatch_buffer_) {
-        if (b != handles::INVALID_RESOURCE) device_->DestroyBuffer(b);
-        b = handles::INVALID_RESOURCE;
-    }
+    light_dispatch_buffers_.Shutdown(*device_);
     for (auto& serial : light_dispatch_consumed_serial_) serial = 0;
     last_light_info_slot_ = 0;
     experimental_light_dispatch_slots_ = false;
+    borrowed_light_slots_ = nullptr;
 
     auto releaseTexture = [this](ResourceHandle& texture) {
         if (texture != handles::INVALID_RESOURCE) device_->DestroyTexture(texture);
@@ -1406,17 +1409,9 @@ void SurfaceCachePass::CreateAtlasTextures() {
     }
 
 
-    // Runtime buffers
-    {
-        // Light info buffer: light parameters for evaluation
-        BufferDesc lightInfoDesc{};
-        lightInfoDesc.size = 256 * sizeof(u32) * 4;  // Max 256 lights, 64 bytes each
-        lightInfoDesc.type = BufferType::Structured;
-        lightInfoDesc.usage = GPUMemoryUsage::Dynamic;
-        lightInfoDesc.memoryUsage = GPUMemoryUsage::Dynamic;
-        const u32 count = experimental_light_dispatch_slots_ ? 3u : 1u;
-        for (u32 i=0; i<count; ++i) light_info_buffer_[i] = device_->CreateBuffer(lightInfoDesc);
-    }
+    // Allocate both maps as a unit. A partially built group cannot be bound.
+    if (!light_dispatch_buffers_.Initialize(*device_, config_.surface_cache_max_cards, UseLightSlots()))
+        return;
 
     if (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
         device_->GetPlatform() == rhi::RHIPlatform::D3D12) {
@@ -1431,17 +1426,6 @@ void SurfaceCachePass::CreateAtlasTextures() {
 
     // T5.5 (F5): ray_hits 67MB deferred — allocated lazily on first
     // SC_INDIRECT dispatch (see indirect block in AddPass).
-
-    {
-        // Card dispatch buffer: flattened per-card texel dispatch info
-        BufferDesc desc{};
-        desc.size = (u64)config_.surface_cache_max_cards * sizeof(CardDispatchInfo);
-        desc.type = BufferType::Structured;
-        desc.usage = GPUMemoryUsage::Dynamic;
-        desc.memoryUsage = GPUMemoryUsage::Dynamic;
-        const u32 count = experimental_light_dispatch_slots_ ? 3u : 1u;
-        for (u32 i=0; i<count; ++i) card_dispatch_buffer_[i] = device_->CreateBuffer(desc);
-    }
 
     // T3.3 (D10): indirect trace/resolve wiring resources
     {
@@ -1562,6 +1546,10 @@ void SurfaceCachePass::CreateConstantBuffers() {
         if (auto* m = static_cast<math::v4*>(device_->MapBuffer(instance_emissive_buffer_))) {
             memset(m, 0, (size_t)kMaxEmissiveInstances * 16);
             device_->UnmapBuffer(instance_emissive_buffer_);
+        } else {
+            device_->DestroyBuffer(instance_emissive_buffer_);
+            instance_emissive_buffer_ = handles::INVALID_RESOURCE;
+            return;
         }
     }
     CreateCBs(card_fill_cb_, 176); // CardFillParams: SDF cascades + light + counts
@@ -2936,8 +2924,8 @@ void SurfaceCachePass::CreatePipelines() {
 void SurfaceCachePass::AddCardCapturePasses(
     RenderGraph& graph,
     const RenderSceneSnapshot& scene_snapshot,
-    u32 current_frame_index, u64 immutableSceneEpoch) {
-    if (!card_view_enabled_ || !initialized_) return;
+    u32 current_frame_index, u64 immutableSceneEpoch, LightDispatchRecording recording) {
+    if (!card_view_enabled_ || !initialized_ || !card_generator_.HasValidUpload()) return;
 
     if (source_writer_audit_requested_) {
         if (source_writer_audit_failed_ ||
@@ -3055,8 +3043,17 @@ void SurfaceCachePass::AddCardCapturePasses(
                 builder.Write(materialDependency, ResourceState::UnorderedAccess);
                 builder.SideEffect();
             },
-            [this, current_frame_index](const PrepareData&, RenderGraphContext& ctx) {
-                ResetSurfaceAtlas(ctx.cmdBuffer, DDGISlotsForFrame(current_frame_index).writeIndex);
+            [this, current_frame_index, recording](const PrepareData&, RenderGraphContext& ctx) {
+                const auto slot = DDGISlotsForFrame(current_frame_index).writeIndex;
+                if (borrowed_light_slots_ &&
+                    (!ctx.cmdBuffer || !ctx.cmdBuffer->CanRecord() ||
+                     ctx.cmdBuffer != rhi::GetCommandBuffer(recording.command) ||
+                     !borrowed_light_slots_->Matches(device_->FrameSlotCompletions(), slot, recording.serial,
+                                                     recording.command, recording.fence))) {
+                    ctx.Fail();
+                    return;
+                }
+                ResetSurfaceAtlas(ctx.cmdBuffer, slot);
             });
     }
 
@@ -3363,16 +3360,30 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
     RGResourceHandle prev_frame_color,
     ResourceHandle light_data_buffer,
     const SurfaceCacheFrameData& frame_data,
-    u32 current_frame_index)
+    u32 current_frame_index,
+    LightDispatchRecording recording)
 {
     SurfaceCacheOutput output{};
+    if (!initialized_ || !card_generator_.HasValidUpload()) return output;
+    const u32 outIdx = DDGISlotsForFrame(current_frame_index).writeIndex;
+    const u32 uploadCount = SurfaceLightUpload::Count(frame_data.sc_light_count, frame_data.light_count);
+    if (!uploadCount) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] light list exceeds source or upload capacity";
+        return output;
+    }
+    if (borrowed_light_slots_) {
+        if (!borrowed_light_slots_->Matches(device_->FrameSlotCompletions(), outIdx, recording.serial,
+                                             recording.command, recording.fence) ||
+            light_dispatch_consumed_serial_[outIdx] == recording.serial ||
+            (world_lights_ && frame_data.world_lights.slot != outIdx)) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] rejected light recording for slot " << outIdx;
+            return output;
+        }
+        light_dispatch_consumed_serial_[outIdx] = recording.serial;
+    }
     // Unacknowledged work from a previous graph must be retried. Legacy
     // hosts without a submission callback conservatively repeat the clear.
     CancelRecording();
-    if (!initialized_) return output;
-
-    // Phase 1d: 槽位单一事实源 DDGISlotMap.h（outIdx = writeIndex）。
-    const u32 outIdx = DDGISlotsForFrame(current_frame_index).writeIndex;
     // The opt-in Vulkan slot experiment requires explicit proof
     // that the renderer's write slot matches a successfully completed host
     // fence. A frame counter alone is not such proof. The default path keeps
@@ -3469,9 +3480,16 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
         // ====================================================================
         // Execute lambda: merged per-card texel lighting dispatch
         // ====================================================================
-        [this, frame_data, current_frame_index, outIdx, clearRects, needsLighting](
+        [this, frame_data, current_frame_index, outIdx, clearRects, needsLighting, recording, uploadCount](
             const SurfaceCacheRGData& data, RenderGraphContext& context) {
             auto cmd = context.cmdBuffer;
+            if (borrowed_light_slots_ &&
+                (!cmd || !cmd->CanRecord() || cmd != rhi::GetCommandBuffer(recording.command) ||
+                 !borrowed_light_slots_->Execute(device_->FrameSlotCompletions(), outIdx,
+                                                 recording.serial, recording.command))) {
+                context.Fail();
+                return;
+            }
             if (!cmd) return;
             // Published views also have sampled consumers outside the graph.
             // Close the UAV phase on every exit, including empty workloads
@@ -3495,6 +3513,12 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                 }
                 cmd->InsertBarrier(srBarriers, 5);
             };
+            // A borrowed host cannot submit a partial recording as a valid
+            // frame. Empty cards and disabled lighting remain legal no-ops.
+            const auto failUpload = [&] {
+                if (borrowed_light_slots_) context.Fail();
+                finishOutputs();
+            };
             ClearNewOptionalAtlases(cmd, current_frame_index);
             // Run before empty-card and late upload exits. Consumers already
             // have this graph's atlas handles by the time recording starts.
@@ -3506,7 +3530,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
 
             // Guard: pipeline must be valid
             if (light_eval_pipeline_ == handles::INVALID_PIPELINE ||
-                (world_lights_ && frame_data.world_lights.table == handles::INVALID_RESOURCE)) return finishOutputs();
+                (world_lights_ && frame_data.world_lights.table == handles::INVALID_RESOURCE)) return failUpload();
 
             // ================================================================
             // 1. Build CardDispatchInfo from active cards (prefix-sum)
@@ -3682,7 +3706,9 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
             // Upload dispatch info to GPU
             {
                 auto* mapped = static_cast<CardDispatchInfo*>(device_->MapBuffer(GetCardDispatchBuffer(frameIdx)));
-                if (!mapped) return finishOutputs();
+                if (!mapped) {
+                    return failUpload();
+                }
                 memcpy(mapped, dispatch_info.data(), card_count * sizeof(CardDispatchInfo));
                 device_->UnmapBuffer(GetCardDispatchBuffer(frameIdx));
             }
@@ -3699,9 +3725,11 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     math::v4 color;       // xyz=color, w=unused
                     math::v4 direction;   // xyz=dir, w=type (1.0=directional)
                 };
-                static_assert(sizeof(LightInfoGPU) == 48, "LightInfo must be 48 bytes");
+                static_assert(sizeof(LightInfoGPU) == SurfaceLightUpload::kStride);
                 auto* lights = static_cast<LightInfoGPU*>(device_->MapBuffer(GetLightInfoBuffer(frameIdx)));
-                if (!lights) return finishOutputs();
+                if (!lights) {
+                    return failUpload();
+                }
                 if (lights) {
                     // A4: upload the real per-slot light list when the caller
                     // provided one (type/position/radius per slot) — keeps the
@@ -3715,8 +3743,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             lights[i].direction = frame_data.sc_lights[i * 3 + 2];
                         }
                     } else {
-                        const u32 lightCount = frame_data.light_count > 0 ? frame_data.light_count : 1u;
-                        for (u32 i = 0; i < lightCount; ++i) {
+                        for (u32 i = 0; i < uploadCount; ++i) {
                             lights[i].position  = math::v4{0.0f, 0.0f, 0.0f, 1000.0f};
                             lights[i].color     = math::v4{frame_data.light_color.x,
                                                            frame_data.light_color.y,
@@ -3729,13 +3756,12 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     device_->UnmapBuffer(GetLightInfoBuffer(frameIdx));
                 }
                 last_light_info_slot_ = frameIdx;
+                if (borrowed_light_slots_ && std::getenv("PRIMAL_P1_TRACE"))
+                    PRIMAL_LOG_STREAM(Info, "Render") << "[P1.LightUpload] frame=" << current_frame_index
+                        << " slot=" << frameIdx << " serial=" << recording.serial
+                        << " lights=" << GetLightInfoBuffer(frameIdx) << " dispatch=" << GetCardDispatchBuffer(frameIdx)
+                        << " light_count=" << uploadCount << " cards=" << card_count;
             }
-            // The experimental slot path publishes its mapped inputs before
-            // GPU consumption. Default keeps the prior synchronization path.
-            if (experimental_light_dispatch_slots_)
-                cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
-                                   AccessFlag::HostWrite, AccessFlag::ShaderRead);
-
             // ================================================================
             // 3. Upload FlattenedLightingParams constant buffer
             // ================================================================
@@ -3763,9 +3789,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     params.sc_params.lookup_count = card_generator_.GetLookupCount();
                     params.total_texels = total_texels;
                     params.card_count = card_count;
-                    params.light_count = frame_data.sc_light_count > 0
-                        ? frame_data.sc_light_count
-                        : (frame_data.light_count > 0 ? frame_data.light_count : 1u);
+                    params.light_count = uploadCount;
                     params.opensky_v2 = 0;   // 原零化 _pad 槽；Phase 4a 起为 openSky V2 门（env 覆盖在下方）
                     // Probe-fed indirect grid (Lumen hierarchy); valid flag 0
                     // keeps the shader on the legacy self-feedback path.
@@ -3857,11 +3881,16 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     device_->UnmapBuffer(params_cb_[frameIdx]);
                 } else {
                     PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] lighting parameters unavailable";
-                    return finishOutputs();
+                    return failUpload();
                 }
             }
 
             // ================================================================
+            // Publish dispatches, lights and the matching count together.
+            if (UseLightSlots())
+                cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
+                                   AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
+
             // 3.4 Transition material atlases to GENERAL (first use: UNDEFINED
             //     → GENERAL; subsequent frames this is a no-op barrier).
             //     These textures are not declared in the render graph (only
@@ -4160,7 +4189,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             << " texels=" << scTexelOffset
                             << " poolMB=" << (static_composite_pool_bytes_ >> 20)
                             << " missing_pages=" << scMissing << std::endl;
-                    }
+                    } else if (borrowed_light_slots_) return failUpload();
                 } else if (scMissing > 0) {
                     PRIMAL_LOG_STREAM(Error, "Render")
                         << "[SC_STATIC] no composite dispatched, missing_pages=" << scMissing << std::endl;
@@ -4223,7 +4252,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         mapped->render_height = frame_data.render_height;
                         mapped->atlas_size = atlas_size_;
                         device_->UnmapBuffer(capture_cb_[frameIdx]);
-                    } else return finishOutputs();
+                    } else return failUpload();
                 }
 
                 // T4.4 v1: capture emissive 源（PRIMAL_SC_EMISSIVE="r,g,b"，默认 0）。
@@ -4242,7 +4271,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         return math::v4{r, g, b, 1.0f};
                     }();
                     auto* em = static_cast<math::v4*>(device_->MapBuffer(capture_emissive_cb_[frameIdx]));
-                    if (!em) return finishOutputs();
+                    if (!em) return failUpload();
                     *em = s_sceneEmissive;
                     device_->UnmapBuffer(capture_emissive_cb_[frameIdx]);
                 }
@@ -4417,7 +4446,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                                 if (LegacySurfacePolicy()) cfm->_pad0 |= 0x80000000u;
                             }
                             device_->UnmapBuffer(card_fill_cb_[frameIdx]);
-                        } else return finishOutputs();
+                        } else return failUpload();
                     }
 
                     // Get instance + material + texture buffers for per-mesh color
@@ -4434,7 +4463,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         sd.addressU = TextureAddressMode::Clamp;
                         sd.addressV = TextureAddressMode::Clamp;
                         card_fill_sampler_ = device_->CreateSampler(sd);
-                        if (card_fill_sampler_ == handles::INVALID_SAMPLER) return finishOutputs();
+                        if (card_fill_sampler_ == handles::INVALID_SAMPLER) return failUpload();
                     }
 
                     DescriptorData fillParams[] = {
@@ -4466,7 +4495,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             source_writer_audit_enabled_ = false;
                             PRIMAL_LOG_STREAM(Error, "Render")
                                 << "[SC_CAPTURE_SOURCE_AUDIT] writer frame CB map failed" << std::endl;
-                            return finishOutputs();
+                            return failUpload();
                         }
                         writerCB->frame = current_frame_index;
                         writerCB->pad0 = writerCB->pad1 = writerCB->pad2 = 0;
@@ -4720,7 +4749,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             static_cast<ShadowParamsGPU*>(device_->MapBuffer(shadowConstants));
                         if (!sp) {
                             PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] shadow constants unavailable";
-                            return finishOutputs();
+                            return failUpload();
                         }
                         {
                             memset(sp, 0, sizeof(ShadowParamsGPU));
@@ -5023,6 +5052,26 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         }
                     }
                 }
+                if (borrowed_light_slots_) {
+                    // The ordered light/dispatch entries have distinct native
+                    // binding numbers on Metal. Validate the handles submitted
+                    // to this exact descriptor update, including legacy GI.
+                    const auto& light = evalParams[6];
+                    const auto& dispatch = evalParams[7];
+                    if (evalSlot != frameIdx || light.binding != (isVk ? 6u : 3u) ||
+                        dispatch.binding != (isVk ? 7u : 4u) ||
+                        light.type != DescriptorType::StorageBuffer ||
+                        dispatch.type != DescriptorType::StorageBuffer ||
+                        light.resource != GetLightInfoBuffer(frameIdx) ||
+                        dispatch.resource != GetCardDispatchBuffer(frameIdx)) {
+                        return failUpload();
+                    }
+                    if (std::getenv("PRIMAL_P1_TRACE"))
+                        PRIMAL_LOG_STREAM(Info, "Render") << "[P1.LightEval] frame=" << current_frame_index
+                            << " slot=" << evalSlot << " serial=" << recording.serial
+                            << " lights=" << light.resource << " dispatch=" << dispatch.resource
+                            << " light_count=" << uploadCount << " cards=" << card_count;
+                }
                 UpdateDescriptorSet(device_, light_eval_set_[evalSlot], evalParams, evalParamCount);
 
                 // Explicit GENERAL transition for the lighting atlases — do not
@@ -5169,8 +5218,19 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         if (shadow_atlas_ && frame.sun_info_bytes > 16)
                             lumencompare::BufferSlice(device_, cmd, "SurfaceCache.WorldLights", "sun_cascades", frame.sun_info, 0, frame.sun_info_bytes);
                     }
-                    lumencompare::Output(device_, cmd, "SurfaceCache.Policy", "params", params_cb_[frameIdx], true);
-                    lumencompare::Output(device_, cmd, "SurfaceCache.Policy", "dispatch", GetCardDispatchBuffer(frameIdx), true);
+                    if (borrowed_light_slots_ && lumencompare::Selected("SurfaceCache.Policy")) {
+                        cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::Transfer,
+                                           AccessFlag::HostWrite, AccessFlag::TransferRead);
+                        lumencompare::BufferSlice(device_, cmd, "SurfaceCache.Policy", "params",
+                            params_cb_[frameIdx], 0, sizeof(FlattenedLightingParams));
+                        lumencompare::BufferSlice(device_, cmd, "SurfaceCache.Policy", "dispatch",
+                            GetCardDispatchBuffer(frameIdx), 0, u64(card_count) * sizeof(CardDispatchInfo));
+                        lumencompare::BufferSlice(device_, cmd, "SurfaceCache.Policy", "lights",
+                            GetLightInfoBuffer(frameIdx), 0, u64(uploadCount) * SurfaceLightUpload::kStride);
+                    } else {
+                        lumencompare::Output(device_, cmd, "SurfaceCache.Policy", "params", params_cb_[frameIdx], true);
+                        lumencompare::Output(device_, cmd, "SurfaceCache.Policy", "dispatch", GetCardDispatchBuffer(frameIdx), true);
+                    }
                     lumencompare::BufferSlice(device_, cmd, "SurfaceCache.Policy", "cards", card_generator_.GetCardDataBuffer(),
                                               u64{0}, u64(card_generator_.GetCardCount()) * sizeof(SurfaceCacheCard));
                     const auto directory = std::filesystem::path(std::getenv("LUMEN_COMPARE_DIR")) /
@@ -5389,7 +5449,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
 
                     if (ray_hits_buffer_ == handles::INVALID_RESOURCE ||
                         indirect_tile_valid_buffer_ == handles::INVALID_RESOURCE ||
-                        (geometry_first_requested_ && ray_triangle_buffer_ == handles::INVALID_RESOURCE)) return finishOutputs();
+                        (geometry_first_requested_ && ray_triangle_buffer_ == handles::INVALID_RESOURCE)) return failUpload();
 
                     // Triple-buffered exact owner lookup. Rebuild on atlas allocation
                     // epoch, not merely card count: same-count relocation changes ownership.
@@ -5410,6 +5470,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         const auto& liveCards=card_generator_.GetCards();
                         const bool valid=BuildCardTileOwners(std::span<const SurfaceCacheCard>(liveCards),atlas_size_,kTile,owners);
                         if (!valid) {
+                            if (borrowed_light_slots_) return failUpload();
                             owners.assign(u64(kTiles)*kTiles,0xFFFFFFFFu);
                             PRIMAL_LOG_STREAM(Error,"Render") << "[SC_TILE_OWNER] invalid/overlapping atlas placement";
                         }
@@ -5420,7 +5481,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         } else kTilesEff=0;
                     }
 
-                    if (!kTilesEff) return finishOutputs();
+                    if (!kTilesEff) return failUpload();
                     // C3.5 slice 4: offline propagated SDF for the tile march
                     // (thin-arch sky leaks in the coarse runtime GlobalSDF).
                     const bool useOfflineSdf = HasOfflineSDFSource();
@@ -5478,7 +5539,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         device_->UnmapBuffer(indirect_trace_params_cb_[frameIdx]);
                     } else {
                         PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] trace parameters unavailable";
-                        return finishOutputs();
+                        return failUpload();
                     }
 
                     // ---- trace descriptors + dispatch ----
@@ -5768,7 +5829,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         device_->UnmapBuffer(indirect_resolve_params_cb_[frameIdx]);
                     } else {
                         PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] resolve parameters unavailable";
-                        return finishOutputs();
+                        return failUpload();
                     }
 
                     // ---- resolve descriptors + dispatch ----
@@ -5961,7 +6022,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             if(auto* params=static_cast<IndirectResolveParamsGPU*>(device_->MapBuffer(indirect_resolve_params_cb_[frameIdx]))){
                                 if(ready)params->ray_lookup|=1024u;else params->ray_lookup&=~1024u;
                                 device_->UnmapBuffer(indirect_resolve_params_cb_[frameIdx]);
-                            }else {p.failed=true;PRIMAL_LOG_STREAM(Error,"Render")<<"[SC_BOUNDARY_CONSUMER] params update failed"<<std::endl;return finishOutputs();}
+                            }else {p.failed=true;PRIMAL_LOG_STREAM(Error,"Render")<<"[SC_BOUNDARY_CONSUMER] params update failed"<<std::endl;return failUpload();}
                             UpdateDescriptorSet(device_,indirect_resolve_set_[frameIdx],consumer.data(),u32(consumer.size()));
                             cmd->MemoryBarrier(PipelineStage::ComputeShader|PipelineStage::Transfer|PipelineStage::Host,PipelineStage::ComputeShader,
                                 AccessFlag::ShaderWrite|AccessFlag::TransferRead|AccessFlag::HostWrite,AccessFlag::ShaderRead|AccessFlag::ShaderWrite);

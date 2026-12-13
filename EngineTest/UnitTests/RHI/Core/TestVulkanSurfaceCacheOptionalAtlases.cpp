@@ -1,12 +1,14 @@
-// P1 rollback on a real Vulkan device. The only injected result is one
-// CreateTexture failure. All three compute programs are production kernels.
+// P1 rollback and slot reuse on a real Vulkan device. Only individual
+// allocation failures are injected. All three compute kernels are production shaders.
 #include "Common/CoreLogStream.h"
+#include "Graphics/Lumen/SurfaceCache/LightDispatchBuffers.h"
 #include "Graphics/Lumen/SurfaceCache/SurfaceCacheOptionalAtlases.h"
 #include "Graphics/Lumen/SurfaceCache/SurfaceCacheTypes.h"
 #include "Graphics/RHI/Core/RHICommand.h"
 #include "Graphics/RHI/Core/RHIDeviceFactory.h"
 #include "Graphics/Utils/ShaderRegistry.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdlib>
@@ -159,6 +161,183 @@ ResourceHandle MakeBuffer(RHIDeviceBase& device, BufferType type, GPUMemoryUsage
     const auto h = device.CreateBuffer(desc);
     SC_REQUIRE(h != handles::INVALID_RESOURCE && device.UpdateBufferData(h, data, bytes));
     return h;
+}
+
+// Inject one creation failure, leaving all successful allocation, mapping and
+// destruction to the real device. A released RHI handle must cease resolving
+// immediately, even when the backing allocation awaits deferred destruction.
+struct SlotAllocator {
+    RHIDeviceBase& device;
+    u32 failAt{}, attempts{}, destroyed{};
+    std::array<ResourceHandle, 6> created{};
+    u32 failMapAt{};
+
+    void* MapBuffer(ResourceHandle h, u64 offset, u64 bytes) {
+        if (failMapAt == attempts) return nullptr;
+        return device.MapBuffer(h, offset, bytes);
+    }
+    void UnmapBuffer(ResourceHandle h) { device.UnmapBuffer(h); }
+
+    ResourceHandle CreateBuffer(const BufferDesc& desc) {
+        SC_REQUIRE(attempts < created.size());
+        created[attempts++] = handles::INVALID_RESOURCE;
+        if (attempts == failAt) return handles::INVALID_RESOURCE;
+        SC_REQUIRE(desc.type == BufferType::Structured && desc.memoryUsage == GPUMemoryUsage::Dynamic);
+        const auto h = device.CreateBuffer(desc);
+        u64 bytes{};
+        SC_REQUIRE(h != handles::INVALID_RESOURCE && device.GetBufferByteSize(h, bytes) && bytes == desc.size);
+        for (u32 i = 0; i + 1 < attempts; ++i) SC_REQUIRE(h != created[i]);
+        created[attempts - 1] = h;
+        return h;
+    }
+    void DestroyBuffer(ResourceHandle h) {
+        u64 bytes{};
+        SC_REQUIRE(h != handles::INVALID_RESOURCE && device.GetBufferByteSize(h, bytes));
+        const auto end = created.begin() + attempts;
+        const auto it = std::find(created.begin(), end, h);
+        SC_REQUIRE(it != end);
+        *it = handles::INVALID_RESOURCE;
+        device.DestroyBuffer(h);
+        SC_REQUIRE(!device.GetBufferByteSize(h, bytes));
+        ++destroyed;
+    }
+};
+
+void RunLightSlots(RHIDeviceBase& device) {
+    constexpr u32 cards = 4;
+    LightDispatchBuffers buffers;
+    auto empty = [&] {
+        for (u32 i = 0; i < 3; ++i) {
+            SC_REQUIRE(buffers.Light(i) == handles::INVALID_RESOURCE);
+            SC_REQUIRE(buffers.Dispatch(i) == handles::INVALID_RESOURCE);
+        }
+    };
+    SlotAllocator legacy{device};
+    SC_REQUIRE(buffers.Initialize(legacy, cards, false) && legacy.attempts == 2);
+    for (u32 i = 0; i < 3; ++i) {
+        SC_REQUIRE(buffers.Light(i) == legacy.created[0]);
+        SC_REQUIRE(buffers.Dispatch(i) == legacy.created[1]);
+    }
+    buffers.Shutdown(legacy);
+    SC_REQUIRE(legacy.destroyed == 2);
+    empty();
+
+    for (const auto failAt : {1u, 3u, 4u, 6u}) {
+        SlotAllocator fault{device};
+        fault.failMapAt = failAt;
+        SC_REQUIRE(!buffers.Initialize(fault, cards, true));
+        SC_REQUIRE(fault.attempts == failAt && fault.destroyed == failAt);
+        empty();
+    }
+    SlotAllocator full{device};
+    for (u32 failAt : {2u, 3u, 5u, 6u}) {
+        SlotAllocator fault{device, failAt};
+        SC_REQUIRE(!buffers.Initialize(fault, cards, true));
+        SC_REQUIRE(fault.attempts == failAt && fault.destroyed == failAt - 1);
+        empty();
+        full.attempts = full.destroyed = 0;
+        SC_REQUIRE(buffers.Initialize(full, cards, true) && full.attempts == 6 && !full.destroyed);
+        for (u32 i = 0; i < 3; ++i) {
+            u64 bytes{};
+            SC_REQUIRE(buffers.Light(i) == full.created[i] && buffers.Dispatch(i) == full.created[3 + i]);
+            SC_REQUIRE(device.GetBufferByteSize(buffers.Light(i), bytes) && bytes == 4096);
+            SC_REQUIRE(device.GetBufferByteSize(buffers.Dispatch(i), bytes) && bytes == cards * sizeof(CardDispatchInfo));
+        }
+        if (failAt != 6) {
+            buffers.Shutdown(full);
+            SC_REQUIRE(full.destroyed == 6);
+            empty();
+        }
+    }
+
+    // Only the first initialized light and card in each buffer are copied.
+    // The first three submissions snapshot their own slots. The fourth
+    // replaces slot 0 and snapshots all three to expose overlapping storage.
+    struct Pair { std::array<u32, 12> light; std::array<u32, 8> dispatch; };
+    static_assert(sizeof(Pair) == SurfaceLightUpload::kStride + sizeof(CardDispatchInfo));
+    std::array<Pair, 6> expected{}, actual{};
+    for (u32 i = 0; i < 4; ++i) {
+        u32 tag = 0xa1000000u | (i << 16);
+        for (auto& word : expected[i].light) word = ++tag;
+        for (auto& word : expected[i].dispatch) word = ++tag;
+    }
+    expected[4] = expected[1];
+    expected[5] = expected[2];
+    const auto readback = MakeBuffer(device, BufferType::Raw, GPUMemoryUsage::Readback, &actual, sizeof(actual));
+    LightDispatchSlots slots;
+    GraphicsSubmissionTimeline timeline;
+    auto& completed = device.FrameSlotCompletions();
+    completed.Invalidate();
+    std::array<CommandBufferHandle, 3> commands{};
+    std::array<SyncHandle, 3> fences{};
+    auto wait = [&](u32 slot) {
+        SC_REQUIRE(device.WaitForSync(fences[slot], 10000));
+        SC_REQUIRE(completed.Publish(slot));
+        return timeline.Poll(completed, slot);
+    };
+    for (u32 frame = 0; frame < 4; ++frame) {
+        const u32 slot = DDGISlotsForFrame(frame).writeIndex;
+        if (frame < 3) {
+            commands[slot] = device.CreateCommandBuffer(CommandQueueType::Graphics);
+            fences[slot] = device.CreateSync();
+            SC_REQUIRE(commands[slot] != handles::INVALID_COMMAND_BUFFER && fences[slot] != handles::INVALID_SYNC);
+        }
+        const auto command = commands[slot];
+        const auto fence = fences[slot];
+        SC_REQUIRE(!slots.Begin(completed, frame, slot, command, fence));
+        // New Vulkan frame fences start signaled. Slot 0's second wait must
+        // observe submission 1 before the CPU may overwrite either buffer.
+        SC_REQUIRE(wait(slot) == (frame == 3));
+        SC_REQUIRE(timeline.Completed() == (frame == 3 ? 1u : 0u));
+        auto* cmd = GetCommandBuffer(command);
+        SC_REQUIRE(cmd && cmd->Reset() && cmd->Begin());
+        const u64 serial = slots.Begin(completed, frame, slot, command, fence);
+        SC_REQUIRE(serial && slots.Matches(completed, slot, serial, command, fence));
+        SC_REQUIRE(slots.Execute(completed, slot, serial, command));
+        auto write = [&](ResourceHandle h, const auto& words) {
+            auto* dst = device.MapBuffer(h, 0, sizeof(words));
+            SC_REQUIRE(dst);
+            std::memcpy(dst, words.data(), sizeof(words));
+            device.UnmapBuffer(h);
+        };
+        write(buffers.Light(slot), expected[frame].light);
+        write(buffers.Dispatch(slot), expected[frame].dispatch);
+        cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::Transfer,
+                           AccessFlag::HostWrite, AccessFlag::TransferRead | AccessFlag::TransferWrite);
+        for (u32 i = 0; i < (frame == 3 ? 3u : 1u); ++i) {
+            const u32 source = frame == 3 ? i : slot;
+            const u64 offset = (frame + i) * sizeof(Pair);
+            cmd->CopyBuffer(buffers.Light(source), readback, 0, offset, sizeof(Pair::light));
+            cmd->CopyBuffer(buffers.Dispatch(source), readback, 0, offset + offsetof(Pair, dispatch), sizeof(Pair::dispatch));
+        }
+        cmd->MemoryBarrier(PipelineStage::Transfer, PipelineStage::Host, AccessFlag::TransferWrite, AccessFlag::HostRead);
+        QueueSubmitInfo submit{};
+        submit.cmdBuffer = command;
+        submit.signalFence = fence;
+        SC_REQUIRE(cmd->End() && device.Submit(submit));
+        SC_REQUIRE(slots.Commit(timeline, completed, slot, serial, command, fence) == frame + 1);
+        SC_REQUIRE(!slots.Begin(completed, frame + 3, slot, command, fence)); // consumed serial
+    }
+    for (u32 i : {1u, 2u, 0u}) SC_REQUIRE(wait(i));
+    SC_REQUIRE(!timeline.Pending() && timeline.Completed() == 4);
+    completed.Invalidate();
+    const auto* data = device.MapBuffer(readback, 0, sizeof(actual));
+    SC_REQUIRE(data);
+    std::memcpy(actual.data(), data, sizeof(actual));
+    device.UnmapBuffer(readback);
+    for (u32 i = 0; i < actual.size(); ++i) {
+        SC_REQUIRE(actual[i].light == expected[i].light);
+        SC_REQUIRE(actual[i].dispatch == expected[i].dispatch);
+    }
+    for (const auto command : commands) device.DestroyCommandBuffer(command);
+    for (const auto fence : fences) device.DestroySync(fence);
+    device.DestroyBuffer(readback);
+    buffers.Shutdown(full);
+    buffers.Shutdown(full);
+    SC_REQUIRE(full.destroyed == 6);
+    empty();
+    PRIMAL_LOG_STREAM(Info, "Test") << "[SC slots] rollback=2,3,5,6 legacy=2 slotted=6 submitted="
+        << timeline.Submitted() << " completed=" << timeline.Completed() << " verified_pairs=" << actual.size();
 }
 
 void Transition(RHICommandBuffer& cmd, ResourceHandle texture, ResourceState before, ResourceState after) {
@@ -525,5 +704,6 @@ int main() {
     RunResolve(*device, resolve, true);
     RunResolve(*device, resolve, false);
     resolve.Destroy(*device);
+    RunLightSlots(*device);
     return 0;
 }

@@ -1066,12 +1066,14 @@ bool TestModularPipeline::LoadMaterialTextures() {
 // scene registrations (374 scene cards -> placeholder cards, SC goes and
 // stays black). Registration is re-runnable, so the Run loop re-invokes
 // this whenever the lookup count drops below the scene mesh count.
-void TestModularPipeline::RegisterSceneCardsWithSurfaceCache() {
-    if (!pipeline_ || sceneMeshes_.empty()) return;
+bool TestModularPipeline::RegisterSceneCardsWithSurfaceCache() {
+    if (!pipeline_ || sceneMeshes_.empty()) return true;
     auto* scPass = pipeline_->GetSurfaceCachePass();
-    if (!scPass || !scPass->IsInitialized()) return;
+    if (!scPass || !scPass->IsInitialized()) return true;
     auto& cardGen = scPass->GetCardGenerator();
-    if (cardGen.GetLookupCount() >= sceneMeshes_.size()) return;  // intact
+    if (cardGen.HasValidUpload() && cardGen.GetLookupCount() >= sceneMeshes_.size()) return true;
+    if (pipeline_->GetFrameCount() && !pipeline_->DrainResourceSubmissions()) return false;
+    cardGen.ResetRegistrations();
 
     u32 scRegistered = 0;
             for (u32 i = 0; i < sceneMeshes_.size(); ++i) {
@@ -1105,10 +1107,11 @@ void TestModularPipeline::RegisterSceneCardsWithSurfaceCache() {
                 cardGen.RegisterMesh(worldMin, worldMax, i);
                 scRegistered++;
             }
-            cardGen.RebuildCardAllocation();
+            if (!cardGen.TryRebuildCardAllocation()) return false;
             std::cout << "[TestModularPipeline] SurfaceCache registered " << scRegistered << " cards" << std::endl;
     std::cout << "[TestModularPipeline] SC cards re-registered: " << scRegistered
               << " meshes (lookups " << cardGen.GetLookupCount() << ")" << std::endl;
+    return true;
 }
 
 bool TestModularPipeline::LoadSponzaScene() {
@@ -1278,9 +1281,7 @@ bool TestModularPipeline::LoadSponzaScene() {
         scene_.AddLight(sunLight);
     }
 
-        RegisterSceneCardsWithSurfaceCache();
-
-    return true;
+    return RegisterSceneCardsWithSurfaceCache();
 }
 
 // ============================================================================
@@ -1292,12 +1293,9 @@ void TestModularPipeline::Run() {
 
     // T8.13 fix: re-register SC cards if a settings-driven Lumen rebuild
     // wiped the card-generator registrations (cheap count check per frame).
-    if (pipeline_) {
-        auto* scPass = pipeline_->GetSurfaceCachePass();
-        if (scPass && scPass->IsInitialized() &&
-            scPass->GetCardGenerator().GetLookupCount() < sceneMeshes_.size()) {
-            RegisterSceneCardsWithSurfaceCache();
-        }
+    if (!RegisterSceneCardsWithSurfaceCache()) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[MetalSponza] card upload incomplete, deferring frame";
+        return;
     }
 
     // Update camera. T8.12b/T8.13 sync: SPGI_CAM_LOCK=1 freezes the camera —
@@ -1365,6 +1363,8 @@ void TestModularPipeline::Run() {
         }
     }
     const u32 capturedPipelineFrame = static_cast<u32>(pipeline_->GetFrameCount());
+    const auto lightSerial = primal::test::LifetimeCapture().RecordingSerial(
+        bufferIndex, signalFence, renderSystem_.GetFrameFence(bufferIndex));
     primal::test::LifetimeCapture().BeforeRender(*pipeline_);
     using ShadowProbe = lumen::SurfaceCacheShadowProbe;
     const bool probe = ShadowProbe::Enabled();
@@ -1393,7 +1393,7 @@ void TestModularPipeline::Run() {
         std::_Exit(7);
     }
 
-    primal::test::LifetimeCapture().AfterSubmit(*pipeline_, bufferIndex, signalFence, true);
+    primal::test::LifetimeCapture().AfterSubmit(*pipeline_, bufferIndex, submitInfo, lightSerial, true);
     renderSystem_.EndFrame();
     if (probe && capturedPipelineFrame >= ShadowProbe::faultFrame - 1 &&
         capturedPipelineFrame <= ShadowProbe::faultFrame + 1)

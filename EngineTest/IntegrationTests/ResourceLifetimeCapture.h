@@ -21,7 +21,7 @@ class ResourceLifetimeCapture {
     Sample sample_{};
     std::ofstream out_;
     u32 cycles_{}, cycle_{}, step_{};
-    bool timing_{}, tracking_{}, indirectRecovery_{}, legacyHistory_{};
+    bool timing_{}, tracking_{}, indirectRecovery_{}, legacyHistory_{}, lightSlots_{};
     u32 beforeGIFrame_{};
     using Cycle = graphics::diagnostics::ResourceLifetimeCycle;
     Cycle script_;
@@ -151,10 +151,12 @@ public:
         if (indirectRecovery_ && (cycles_ || !out_.is_open() || !Enabled("PRIMAL_P1_SC") ||
             !Enabled("PRIMAL_P1_NANITE") || Enabled("PRIMAL_P1_PAGE_DRAW") ||
             device.GetPlatform() != graphics::rhi::RHIPlatform::Vulkan)) std::_Exit(7);
-        tracking_ = out_.is_open() || timing_ || Enabled("PRIMAL_P1_PAGE_DRAW") ||
+        lightSlots_ = Enabled("PRIMAL_P1_SC_LIGHT_SLOTS");
+        tracking_ = lightSlots_ || out_.is_open() || timing_ || Enabled("PRIMAL_P1_PAGE_DRAW") ||
                     Enabled("PRIMAL_P1_SC") || Enabled("PRIMAL_P1_NANITE");
         if (!tracking_) return;
         pipeline.EnableResourceSubmissions(Enabled("PRIMAL_P1_PAGE_DRAW"));
+        if (lightSlots_ && !pipeline.EnableBorrowedLightSlots()) std::_Exit(7);
         pipeline.SetP1CandidateConfig({Enabled("PRIMAL_P1_SC"), Enabled("PRIMAL_P1_NANITE")});
     }
 
@@ -196,20 +198,29 @@ public:
         std::_Exit(7);
     }
 
-    void AfterSubmit(graphics::StandardRenderPipeline& pipeline, u32 slot, graphics::rhi::SyncHandle fence, bool ok) {
+    u64 RecordingSerial(u32 slot, graphics::rhi::SyncHandle acquired, graphics::rhi::SyncHandle signal) const {
+        if (!lightSlots_) return 0;
+        if (acquired != signal || !device_->FrameSlotCompletions().CanReuse(slot, 0)) std::_Exit(7);
+        return device_->FrameSlotCompletions().Serial(slot);
+    }
+
+    void AfterSubmit(graphics::StandardRenderPipeline& pipeline, u32 slot,
+                     const graphics::rhi::QueueSubmitInfo& submit, u64 serial, bool ok) {
+        const auto fence = submit.signalFence;
         if (!tracking_) {
             (void)pipeline.CommitResourceSubmission(slot, fence, ok);
             return;
         }
         if (out_.is_open()) ObserveCompletion(pipeline);
-        if (!pipeline.CommitResourceSubmission(slot, fence, ok)) {
-            if (out_.is_open()) {
-                Snapshot(pipeline, "submit_failed");
-                std::_Exit(7);
-            }
+        if (!pipeline.CommitResourceSubmission(slot, fence, ok, submit.cmdBuffer, serial)) {
+            if (out_.is_open()) Snapshot(pipeline, "submit_failed");
+            if (lightSlots_ || out_.is_open()) std::_Exit(7);
             return;
         }
         const auto submitted = pipeline.ResourceSubmissions().Submitted();
+        if (lightSlots_ && out_.is_open())
+            PRIMAL_LOG_STREAM(Info, "Render") << "[P1.LightSubmit] frame=" << submitted - 1
+                << " slot=" << slot << " serial=" << serial << " ticket=" << submitted;
         if (timing_ && (submitted == 1 || submitted == 120)) {
             const auto& switches = pipeline.GetP1SwitchReceipt();
             PRIMAL_LOG_STREAM(Info, "Render") << "[P1] sc_requested=" << int(switches.requestedOnDemandSurfaceCache)

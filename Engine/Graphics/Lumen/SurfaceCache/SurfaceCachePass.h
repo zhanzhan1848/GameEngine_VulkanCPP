@@ -8,6 +8,7 @@
 #include "Graphics/RHI/Core/P1OnDemandLifecycle.h"
 #include "Graphics/RenderGraph/RenderGraphDefinitions.h"
 #include "SurfaceCacheTypes.h"
+#include "LightDispatchBuffers.h"
 #include "SurfaceCacheOptionalAtlases.h"
 #include "SurfaceCacheHistory.h"
 #include "CardGenerator.h"
@@ -108,6 +109,10 @@ public:
 
     // Attach the shared ledger before initialization. Only an acknowledged
     // graphics submission can extend the lifetime of a published generation.
+    // Set before Initialize only. The pipeline owns the submission state.
+    void SetLightDispatchSlots(LightDispatchSlots* slots) {
+        if (!device_) borrowed_light_slots_ = slots;
+    }
     void SetResourceLedger(rhi::RHIResourceLedger* ledger) { optional_atlases_.SetLedger(ledger); }
     void SetOnDemandAtlasesEnabled(bool enabled) { on_demand_atlases_requested_ = enabled; }
     bool WasOnDemandAtlasesRequested() const { return on_demand_atlases_requested_; }
@@ -142,7 +147,8 @@ public:
         rendergraph::RGResourceHandle prev_frame_color,
         rhi::ResourceHandle light_data_buffer,
         const SurfaceCacheFrameData& frame_data,
-        u32 current_frame_index);
+        u32 current_frame_index,
+        LightDispatchRecording recording = {});
 
     // T8.12: card-view capture — renders a rotating batch of cards from their
     // own orthographic views straight into the atlas pages (albedo/normal/
@@ -165,7 +171,8 @@ public:
     bool IsGeometryWitnessInUAV() const { return geometry_witness_in_uav_; }
     void AddCardCapturePasses(rendergraph::RenderGraph& graph,
                               const RenderSceneSnapshot& scene_snapshot,
-                              u32 current_frame_index, u64 immutableSceneEpoch = 0);
+                              u32 current_frame_index, u64 immutableSceneEpoch = 0,
+                              LightDispatchRecording recording = {});
 
     rhi::ResourceHandle GetLightingAtlas(u32 frame_index) const {
         return cache_view_ready_ ? lighting_atlas_[frame_index % 3] : rhi::handles::INVALID_RESOURCE;
@@ -210,7 +217,8 @@ public:
     };
     const IndirectDispatchCounts& GetIndirectDispatchCounts() const { return indirect_dispatch_counts_; }
     rhi::ResourceHandle GetLightInfoBuffer() const { return GetLightInfoBuffer(last_light_info_slot_); }
-    rhi::ResourceHandle GetLightInfoBuffer(u32 slot) const { return light_info_buffer_[StorageSlot(slot)]; }
+    rhi::ResourceHandle GetLightInfoBuffer(u32 slot) const { return light_dispatch_buffers_.Light(slot); }
+    rhi::ResourceHandle GetCardDispatchBuffer(u32 slot) const { return light_dispatch_buffers_.Dispatch(slot); }
     // Read-only test-host source diagnostics; no additional production binding.
     rhi::ResourceHandle GetLightingParamsBuffer(u32 slot) const { return params_cb_[slot % 3]; }
     rhi::ResourceHandle GetShadowParamsBuffer(u32 slot) const { return shadow_cb_[slot % 3]; }
@@ -259,7 +267,7 @@ public:
     // 现有 getter 的组合；lighting_rg 由管线侧按需回填。
     SurfaceCacheView GetCacheView(u32 atlas_idx) const {
         SurfaceCacheView view;
-        if (!initialized_ || !cache_view_ready_) return view;
+        if (!initialized_ || !cache_view_ready_ || !card_generator_.HasValidUpload()) return view;
         view.albedo_atlas = albedo_atlas_;
         view.lighting_atlas = GetLightingAtlas(atlas_idx);
         view.lighting_nodirect_atlas = GetLightingNoDirectAtlas(atlas_idx);  // E0-B
@@ -378,8 +386,6 @@ public:
 
 private:
     friend struct SurfaceCacheShadowProbe;
-    u32 StorageSlot(u32 slot) const { return experimental_light_dispatch_slots_ ? slot % 3 : 0; }
-    rhi::ResourceHandle GetCardDispatchBuffer(u32 slot) const { return card_dispatch_buffer_[StorageSlot(slot)]; }
     void CreateAtlasTextures();
     void CreateConstantBuffers();
     void CreateDescriptorSetLayouts();
@@ -584,7 +590,9 @@ private:
     };
 
     // Runtime buffers
-    rhi::ResourceHandle light_info_buffer_[3]{ rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE };
+    LightDispatchBuffers light_dispatch_buffers_;
+    LightDispatchSlots* borrowed_light_slots_{};
+    bool UseLightSlots() const { return borrowed_light_slots_ || experimental_light_dispatch_slots_; }
     bool experimental_light_dispatch_slots_ = false;
     u32 last_light_info_slot_ = 0;
     u64 light_dispatch_consumed_serial_[3]{};
@@ -619,7 +627,6 @@ private:
         rhi::handles::INVALID_DESCRIPTOR_SET, rhi::handles::INVALID_DESCRIPTOR_SET,
         rhi::handles::INVALID_DESCRIPTOR_SET
     };
-    rhi::ResourceHandle card_dispatch_buffer_[3]{ rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE };
     // A7: nearest-depth scratch (u32 floatBits per atlas texel) for the
     // three-dispatch GBuffer-gather capture (clear → atomicMin → write).
     rhi::ResourceHandle capture_min_depth_buffer_{ rhi::handles::INVALID_RESOURCE };

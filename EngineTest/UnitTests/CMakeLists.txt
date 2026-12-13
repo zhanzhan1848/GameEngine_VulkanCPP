@@ -337,6 +337,8 @@ foreach(_p0_test_spec
         "UnitP1OnDemandLifecycle;RHI/Core/TestP1OnDemandLifecycle.cpp"
         "UnitSponzaTextureUpload;RHI/Core/TestSponzaTextureUpload.cpp"
         "UnitSurfaceCacheOptionalAtlases;Graphics/TestSurfaceCacheOptionalAtlases.cpp"
+        "UnitLightDispatchSlots;Graphics/TestLightDispatchSlots.cpp"
+        "UnitCardUpload;Graphics/TestCardUpload.cpp"
         "UnitHZBMipViews;Graphics/TestHZBMipViews.cpp"
         "UnitD3D12TimestampTracker;RHI/D3D12/TestD3D12TimestampTracker.cpp"
         "UnitMetalEncoderTiming;RHI/Metal/TestMetalEncoderTiming.cpp")
@@ -353,6 +355,7 @@ foreach(_p0_test_spec
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
 endforeach()
+target_link_libraries(UnitCardUpload PRIVATE Engine)
 
 # Exercise the existing world-light packer and WLG1 builder without a device.
 # Timings and exported trajectories are opt-in via Testing/DynamicGI/wlg1_cpu.py.
@@ -530,6 +533,9 @@ if(ENABLE_VULKAN)
                 message(FATAL_ERROR "Missing SC recovery result for texture ${ordinal}")
             endif()
         endforeach()
+        if(NOT log MATCHES "rollback=2,3,5,6 legacy=2 slotted=6 submitted=4 completed=4 verified_pairs=6")
+            message(FATAL_ERROR "Missing verified SC light and dispatch slot contents")
+        endif()
         foreach(mode IN ITEMS tile direct)
             if(NOT log MATCHES "resolve=${mode} cold_mask=1 warm_mask=3 carry=1 invalid=2")
                 message(FATAL_ERROR "Missing SC history result for ${mode}")
@@ -1316,6 +1322,9 @@ if(ENABLE_VULKAN)
     )
     # stale-test port: shared UnitTestAssetsCopy target replaces racy per-target POST_BUILD copy
     add_dependencies(TestVulkanIBL_IrradiancePrefilter UnitTestAssetsCopy)
+    set_tests_properties(TestVulkanIBL_BRDFLUT TestVulkanIBLPrecomputer
+        TestVulkanIBL_Equirect TestVulkanIBL_IrradiancePrefilter PROPERTIES
+        FAIL_REGULAR_EXPRESSION "Vulkan validation\\] (WARN|ERROR);Validation requested but VK_LAYER_KHRONOS_validation not present;debug messenger setup failed;validation disabled;VUID-;VK_ERROR_DEVICE_LOST")
 
     # Phase 4b-T3.6: SSR Pass placeholder (compute, multi-texture + mat4 UBO).
     add_executable(TestVulkanSSRPass
@@ -4743,6 +4752,28 @@ if(ENABLE_VULKAN)
     target_compile_definitions(TestVulkanAnalyticLightVisibility PRIVATE ENABLE_VULKAN=1
         ANALYTIC_LIGHT_VISIBILITY_SPV="${ANALYTIC_LIGHT_VISIBILITY_SPV}"
         ANALYTIC_LIGHT_PHOTOMETRY_SPV="${ANALYTIC_LIGHT_PHOTOMETRY_SPV}")
+    # Run the same production HLSL decoder on a Vulkan device when DXC is
+    # available. Native D3D12 always runs it from the shared shader catalog.
+    if(DEFINED ENV{D3D12_DXC} AND EXISTS "$ENV{D3D12_DXC}")
+        set(PRIMAL_SUN_PROBE_DXC "$ENV{D3D12_DXC}")
+    else()
+        find_program(PRIMAL_SUN_PROBE_DXC NAMES dxc)
+    endif()
+    if(PRIMAL_SUN_PROBE_DXC)
+        set(SUN_BOUNDS_SHADER_DIR ${CMAKE_SOURCE_DIR}/Engine/Graphics/RHI/Platforms/D3D12/Shaders)
+        set(SUN_BOUNDS_PROBE ${SUN_BOUNDS_SHADER_DIR}/Tests/WorldSunBounds.comp.hlsl)
+        set(SUN_BOUNDS_SPV ${GG_CONNECTION_DIR}/world-sun-bounds-hlsl.comp.spv)
+        add_custom_command(OUTPUT ${SUN_BOUNDS_SPV}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${GG_CONNECTION_DIR}
+            COMMAND ${PRIMAL_SUN_PROBE_DXC} -spirv -fspv-target-env=vulkan1.1 -HV 2021
+                -T cs_6_0 -E main -Fo ${SUN_BOUNDS_SPV} ${SUN_BOUNDS_PROBE}
+            DEPENDS ${SUN_BOUNDS_PROBE} ${SUN_BOUNDS_SHADER_DIR}/Lumen/WorldLightsCommon.hlsli
+                ${SUN_BOUNDS_SHADER_DIR}/Lumen/RawBufferDimensions.hlsli
+                ${SUN_BOUNDS_SHADER_DIR}/Nanite/WorldSurfaceMaterial.hlsli VERBATIM)
+        target_sources(TestVulkanAnalyticLightVisibility PRIVATE ${SUN_BOUNDS_SPV})
+        target_compile_definitions(TestVulkanAnalyticLightVisibility PRIVATE
+            WORLD_SUN_BOUNDS_HLSL_SPV="${SUN_BOUNDS_SPV}")
+    endif()
     set_target_properties(TestVulkanAnalyticLightVisibility PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
     add_test(NAME TestVulkanAnalyticLightVisibility COMMAND TestVulkanAnalyticLightVisibility)

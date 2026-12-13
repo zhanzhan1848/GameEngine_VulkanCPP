@@ -386,6 +386,39 @@ TestResult TestVulkanEditorRender_ForwardSceneRenderer() {
 
 namespace primal::graphics {
 struct OffscreenWaitRecoveryProbe {
+    // Reproduce the first and fourth recording using the same handles.
+    // No queue submission is made. The test owns the synthetic publication.
+    static TestResult CheckDiscardIdentity() {
+        StandardRenderPipeline probe;
+        probe.EnableResourceSubmissions();
+        TEST_ASSERT(probe.EnableBorrowedLightSlots(), "Borrowed light slots");
+        rhi::FrameSlotCompletion published;
+        constexpr rhi::CommandBufferHandle cmd = 0;
+        constexpr rhi::SyncHandle fence = 1;
+        for (u32 frame = 0; frame < 4; ++frame) {
+            const u32 slot = frame % 3;
+            published.Invalidate();
+            TEST_ASSERT(published.Publish(slot), "Publish slot");
+            const u64 serial = probe.light_slots_.Begin(published, frame, slot, cmd + slot, fence + slot);
+            TEST_ASSERT(serial == 1 + frame / 3, "Reserve same command/fence pair per slot");
+            probe.borrowed_slot_ = slot;
+            probe.light_recording_ = {cmd + slot, fence + slot, serial};
+            if (frame == 3) {
+                probe.DiscardResourceRecording(0);
+                TEST_ASSERT(!probe.DiscardResourceRecording(0, fence, cmd, 1) &&
+                            !probe.DiscardResourceRecording(1, fence, cmd, serial) &&
+                            !probe.DiscardResourceRecording(0, fence + 1, cmd, serial) &&
+                            !probe.DiscardResourceRecording(0, fence, cmd + 1, serial) &&
+                            !probe.DrainResourceSubmissions() && probe.light_slots_.Pending(0, 2),
+                            "No old, partial or foreign receipt can cancel a borrowed command");
+            }
+            TEST_ASSERT(probe.DiscardResourceRecording(slot, fence + slot, cmd + slot, serial) &&
+                        !probe.DiscardResourceRecording(slot, fence + slot, cmd + slot, serial) &&
+                        !probe.light_slots_.Pending(), "Only the matching discard succeeds once");
+        }
+        return TestResult::Passed;
+    }
+
     static TestResult Run(StandardRenderPipeline& pipeline, rhi::VulkanDevice& device,
                           RenderScene& scene, RenderView& view, rhi::ResourceHandle target,
                           const rhi::TextureDesc& desc) {
@@ -425,6 +458,32 @@ struct OffscreenWaitRecoveryProbe {
                         !rhi::GetCommandBuffer(handle) && device.WaitForSync(fence, 0),
                         "Submission, release, or real fence not confirmed");
             device.DestroySync(fence);
+            if (slot == 0) {
+                // The real queue is now drained. Insert a synthetic pending
+                // ticket without a fence so no GPU wait can confirm it. Even
+                // an empty replacement must leave the prior staging intact.
+                const auto savedTimeline = timeline;
+                const auto savedFence = pipeline.latest_graphics_fence_;
+                const auto epoch = pipeline.surface_scene_epoch_;
+                auto* snapshot = pipeline.scene_snapshot_.get();
+                TEST_ASSERT(snapshot && snapshot->GetInstanceCount() && snapshot->GetClusterRefCount(),
+                            "Expected live culling inputs");
+                const auto instances = snapshot->GetInstanceCount();
+                const auto clusters = snapshot->GetClusterRefCount();
+                snapshot->MarkFullRebuild();
+                pipeline.latest_graphics_fence_ = handles::INVALID_SYNC;
+                pipeline.resource_submissions_.Commit(device.FrameSlotCompletions(), slot);
+                RenderScene empty;
+                const bool accepted = pipeline.UpdatePerFrame(empty, view);
+                pipeline.resource_submissions_ = savedTimeline;
+                pipeline.latest_graphics_fence_ = savedFence;
+                TEST_ASSERT(!accepted && snapshot->NeedsFullRebuild() &&
+                            snapshot->GetInstanceCount() == instances && snapshot->GetClusterRefCount() == clusters &&
+                            pipeline.surface_scene_epoch_ == epoch,
+                            "Unconfirmed completion must defer the snapshot before Rebind");
+                PRIMAL_LOG_STREAM(Info, "Render") << "[P1SnapshotRetry] deferred=1 instances=" << instances
+                    << " clusters=" << clusters << " epoch=" << epoch;
+            }
             PRIMAL_LOG_STREAM(Info, "Render") << "[P1WaitRecovery] submitted=" << timeline.Submitted()
                 << " completed=" << timeline.Completed() << " wait_injected=" << int(slot == 0)
                 << " draws=" << draws << " can_record=1 released=1";
@@ -1302,10 +1361,13 @@ void RegisterVulkanStandardPipelineSmoke_Tests() {
 int main(int argc, char** argv) {
     primal::diag::SetEmitter(SmokeEmitter, nullptr);
     if (argc == 2 && std::strcmp(argv[1], "--p1-wait-recovery") == 0) {
+        if (OffscreenWaitRecoveryProbe::CheckDiscardIdentity() != TestResult::Passed) return 1;
         const auto result = TestVulkanStandardPipelineRender_NonEditor(true);
         primal::content::shutdown();
         return result == TestResult::Passed && !validationFailed.load() ? 0 : 1;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--p1-discard-identity") == 0)
+        return OffscreenWaitRecoveryProbe::CheckDiscardIdentity() == TestResult::Passed ? 0 : 1;
     RegisterVulkanStandardPipelineSmoke_Tests();
     const auto runStats = TestRunner::RunAllSuites();
     // Test cases register procedural mesh assets in the Content-layer static

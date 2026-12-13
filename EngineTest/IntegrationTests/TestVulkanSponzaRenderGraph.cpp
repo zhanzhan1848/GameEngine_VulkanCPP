@@ -3895,6 +3895,8 @@ void TestVulkanSponzaRenderGraph::Run() {
     if (timingOnly) lumencompare::enabled = false;
     const auto renderStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
     const u64 varianceSubmissionTicket=pipeline_->BeginVarianceFenceFrame(frameIdx,cmdHandle,renderSystem_.GetFrameFence(frameIdx),frameCount_);
+    const auto lightSerial = primal::test::LifetimeCapture().RecordingSerial(
+        frameIdx, signalFence, renderSystem_.GetFrameFence(frameIdx));
     primal::test::LifetimeCapture().BeforeRender(*pipeline_);
     const u64 beforePipelineFrame = pipeline_->GetFrameCount();
     pipeline_->RenderWithCommandBuffer(
@@ -4215,9 +4217,11 @@ void TestVulkanSponzaRenderGraph::Run() {
             !pipeline_->CanRecordFrame()) std::_Exit(2);
         if (submit) {
             if (!device_->Submit(submitInfo) ||
-                pipeline_->CommitResourceSubmission(frameIdx, submitInfo.signalFence, false)) std::_Exit(2);
+                pipeline_->CommitResourceSubmission(frameIdx, submitInfo.signalFence, false,
+                                                    submitInfo.cmdBuffer, lightSerial)) std::_Exit(2);
         } else {
-            pipeline_->DiscardResourceRecording(frameIdx);
+            if (!pipeline_->DiscardResourceRecording(frameIdx, submitInfo.signalFence,
+                                                     submitInfo.cmdBuffer, lightSerial)) std::_Exit(2);
         }
         if (!pipeline_->RecoverPendingSubmission() || !device_->WaitIdleConfirmed()) std::_Exit(2);
         PRIMAL_LOG_STREAM(Info, "Render") << "[P1Recording] mode=" << recordingFault
@@ -4269,7 +4273,7 @@ void TestVulkanSponzaRenderGraph::Run() {
     }
     // Records the failed attempt (and may terminate a traced run). D3D12
     // retains its existing uncertain-submit handling in the pipeline.
-    primal::test::LifetimeCapture().AfterSubmit(*pipeline_, frameIdx, submitInfo.signalFence, submitted);
+    primal::test::LifetimeCapture().AfterSubmit(*pipeline_, frameIdx, submitInfo, lightSerial, submitted);
     if (auto* const passTimestampEntry=pass_timestamp::GetEntry())
         passTimestampEntry->Commit(frameIdx,cmdHandle,submitInfo.signalFence,frameCount_,passTimestampTicket,varianceCommandEnded,submitted);
     pipeline_->CommitVarianceFenceFrame(frameIdx,cmdHandle,submitInfo.signalFence,frameCount_,varianceSubmissionTicket,submitted && varianceCommandEnded);

@@ -2,6 +2,12 @@
 #include "Graphics/Lumen/DDGI/LumenDDGIPass.h"
 #include "Graphics/Lumen/WRC/LumenWRCPass.h"
 
+#include "Graphics/Lumen/SurfaceCache/SurfaceCacheTypes.h"
+#include "EngineTest/Utils/TestEnv.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -102,6 +108,104 @@ public:
     }
 };
 
+// CPU readback in the exact std430 layout consumed by WRCCardInject.comp.
+// Each of eight probes has one uint2 header and sixteen uint2 entries.
+void CheckWRCCardList() {
+    CHECK(!primaltest::SetEnv("PRIMAL_WRC_CARD_INJECT", "1"));
+    CHECK(!primaltest::SetEnv("PRIMAL_WRC_INJECT_CAP", "0.6"));
+    LifetimeDevice device;
+    LumenWRCPass pass;
+    WRCRuntimeParams params{};
+    params.probe_count_x = params.probe_count_y = params.probe_count_z = 2;
+    params.probe_spacing = 8.0f;
+    CHECK(pass.Initialize(&device, params));
+    pass.SetVolumeOrigin({0, 0, 0});
+    const auto initialBuffers = device.bufferStorage_.size();
+    const auto lastInitialHandle = device.nextBufferHandle_;
+    auto table = [&]() {
+        CHECK(device.bufferStorage_.size() == initialBuffers + 1);
+        for (const auto& [handle, data] : device.bufferStorage_) {
+            if (handle <= lastInitialHandle) continue;
+            CHECK(data.size() == 8u * 136u);
+            return handle;
+        }
+        CHECK(false);
+        return u64{};
+    };
+
+    std::array<SurfaceCacheCard, 17> cards{};
+    auto place = [&](u32 probe) {
+        // At the chosen probe d² is clamped to 1 and area is (i+1)/16.
+        // At every other probe d² >= 64, so even the largest weight is < 0.01.
+        for (u32 i = 0; i < cards.size(); ++i) {
+            auto& card = cards[i];
+            card.resolution = 32;
+            card.axis_direction = 2;
+            card.center = {float(probe & 1) * 8, float((probe >> 1) & 1) * 8,
+                           float(probe >> 2) * 8, 0};
+            card.extent = {float(i + 1) / 32, 0.5f, 0.125f, 0};
+        }
+    };
+    auto verify = [&](u32 probe, u32 count) {
+        // The expected byte stream is independent of the producer's stride.
+        // Include every unused pair and the very last word of the buffer.
+        std::array<u32, 8 * 34> expected{};
+        const u32 base = probe * 34;
+        expected[base] = (std::min)(count, 16u);
+        for (u32 i = 0; i < expected[base]; ++i) {
+            const u32 card = count - 1 - i;
+            expected[base + 2 + 2 * i] = card;
+            expected[base + 3 + 2 * i] = std::bit_cast<u32>(0.3f * float(card + 1) / 16);
+        }
+        const auto h = table();
+        CHECK(!std::memcmp(device.bufferStorage_.at(h).data(), expected.data(), sizeof(expected)));
+        return h;
+    };
+
+    u32 epoch = 1;
+    CHECK(pass.UpdateProbeCardList(nullptr, 0, epoch));
+    CHECK(device.bufferStorage_.size() == initialBuffers);
+    place(7);
+    for (u32 count : {1u, 8u, 9u, 16u, 17u}) {
+        CHECK(pass.UpdateProbeCardList(cards.data(), count, ++epoch));
+        const auto h = verify(7, count);
+        const u32 creates = device.createCalls;
+        device.rejectWrites = true;
+        CHECK(pass.UpdateProbeCardList(cards.data(), count, epoch));
+        device.rejectWrites = false;
+        CHECK(device.createCalls == creates && verify(7, count) == h);
+    }
+
+    // Same cardinality, new generation. A failed candidate must never
+    // overwrite the old bytes, leak a new buffer or suppress the retry.
+    u32 previous = 7;
+    for (bool failCreate : {true, false}) {
+        const auto old = table();
+        const u32 next = failCreate ? 0 : 3;
+        place(next);
+        const u32 creates = device.createCalls;
+        device.failAt = failCreate ? creates + 1 : 0;
+        device.rejectWrites = !failCreate;
+        CHECK(!pass.UpdateProbeCardList(cards.data(), 17, ++epoch));
+        CHECK(device.createCalls == creates + 1 && verify(previous, 17) == old);
+        device.failAt = 0;
+        device.rejectWrites = false;
+        CHECK(pass.UpdateProbeCardList(cards.data(), 17, epoch));
+        CHECK(verify(next, 17) != old && !device.bufferStorage_.count(old));
+        previous = next;
+    }
+
+    const auto old = table();
+    CHECK(pass.UpdateProbeCardList(nullptr, 0, ++epoch));
+    CHECK(device.bufferStorage_.size() == initialBuffers && !device.bufferStorage_.count(old));
+    CHECK(pass.UpdateProbeCardList(cards.data(), 17, ++epoch));
+    verify(previous, 17);
+    device.rejectWrites = true;
+    CHECK(!pass.UpdateProbeCardList(cards.data(), 17, ++epoch));
+    pass.Shutdown();
+    device.CheckDrained();
+}
+
 template<class Pass, class Params>
 void CheckLifetime(const char* name, Params params) {
     LifetimeDevice device;
@@ -111,6 +215,10 @@ void CheckLifetime(const char* name, Params params) {
     CHECK(pass.Initialize(&device, params));
     const u32 count = device.createCalls;
     CHECK(count && pass.Initialize(&device, params) && device.createCalls == count);
+    device.rejectWrites = true;
+    CHECK(!pass.TryClearProbeField());
+    device.rejectWrites = false;
+    CHECK(pass.TryClearProbeField());
 
     // Borrowed SC handles are intentionally absent from the device's live map.
     SurfaceCacheView view;
@@ -177,6 +285,7 @@ void CheckLifetime(const char* name, Params params) {
 } // namespace
 
 int main() {
+    CheckWRCCardList();
     CheckLifetime<LumenDDGIPass>("DDGI", DDGIRuntimeParams{});
     CheckLifetime<LumenWRCPass>("WRC", WRCRuntimeParams{});
     return 0;

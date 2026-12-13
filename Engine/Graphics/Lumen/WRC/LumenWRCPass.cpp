@@ -414,8 +414,8 @@ void LumenWRCPass::Shutdown() {
     has_offline_sdf_ = false;
     probe_field_seeded_ = false;
     update_offset_ = 0;
-    card_list_card_count_ = ~u32(0);
-    probe_card_list_cpu_.clear();
+    card_list_ready_ = false;
+    card_list_card_count_ = card_list_epoch_ = 0;
     consume_snapshot_.clear();
     dump_copies_ = consume_copies_ = prefilter_copies_ = rays_copies_ = 0;
     bins_copies_ = card_fail_copies_ = last_consume_read_frame_ = 0;
@@ -575,6 +575,7 @@ void LumenWRCPass::SetSurfaceCacheResources(const SurfaceCacheView& view) {
     sc_grid_cards_     = view.grid_cards;
     sc_atlas_size_     = view.atlas_size;
     sc_lookup_count_   = view.lookup_count;
+    sc_card_count_     = view.card_count;
     sc_enabled_ = view.IsValid() && view.card_data != rhi::handles::INVALID_RESOURCE;
 }
 
@@ -585,15 +586,22 @@ void LumenWRCPass::ClearSurfaceCacheResources() {
     sc_card_data_ = rhi::handles::INVALID_RESOURCE;
     sc_grid_offsets_ = rhi::handles::INVALID_RESOURCE;
     sc_grid_cards_ = rhi::handles::INVALID_RESOURCE;
+    sc_lookup_count_ = sc_card_count_ = 0;
     sc_enabled_ = false;
 }
 
 void LumenWRCPass::ClearProbeField() {
+    if (!TryClearProbeField())
+        PRIMAL_LOG_STREAM(Error, "Render") << "[WRC] probe reset failed";
+}
+
+bool LumenWRCPass::TryClearProbeField() {
     // Clear both the CPU-side seed state and the GPU validity/radiance
     // storage.  Otherwise SPGI may observe a random/stale valid bit before a
     // probe receives its first update after initialization or a scene cut.
     probe_field_seeded_ = false;
-    if (device_ && probe_data_ != handles::INVALID_RESOURCE) {
+    if (!device_ || !initialized_ || probe_data_ == handles::INVALID_RESOURCE) return false;
+    {
         // probe_data_ 带显式 UA 位：D3D12 把它改道到 DEFAULT 堆，Map 返回空。
         // 旧实现在该分支静默跳过清零——场景切换与卡片晚注册后的复位在
         // D3D12 上从未发生。回落 staging 环（下一帧首编码）。
@@ -601,8 +609,10 @@ void LumenWRCPass::ClearProbeField() {
         if (!ZeroGpuBufferFromCpu(device_, probe_data_, bytes)) {
             PRIMAL_LOG_STREAM(Error, "Render")
                 << "[WRC] probe field clear failed (" << bytes << " bytes)" << std::endl;
+            return false;
         }
     }
+    return true;
 }
 
 WRCCacheView LumenWRCPass::GetCacheView(u32 frame_idx) const {
@@ -620,24 +630,43 @@ WRCCacheView LumenWRCPass::GetCacheView(u32 frame_idx) const {
 }
 
 // ============================================================================
-// [反弹修复] 卡片→探针邻域表构建（CPU，卡片数变化时重建）。
-// 每探针收集半径 R = 2.5×spacing 内的卡片，按 faceArea/d² 权重降序取 ≤16，
-// 打包为扁平 u32 表：[count, (cardIdx, wBits) × 16] × probeTotal。
+// WRCCardInject uses 17 uint2 records per probe on both Vulkan and D3D12.
+// Each record starts with {count, reserved}, followed by up to 16 pairs.
 // ============================================================================
-void LumenWRCPass::UpdateProbeCardList(const SurfaceCacheCard* cards, u32 cardCount) {
-    // 反弹专项 v4（能量守恒聚合注入）默认开：聚合后单次 mix，trace 测量
-    // 保留 (1-w) 份额——v3 的逐卡独立 mix 洗平问题消除。env=0 回滚。
+bool LumenWRCPass::UpdateProbeCardList(const SurfaceCacheCard* cards, u32 cardCount, u32 epoch) {
+    if (!device_ || !initialized_) return false;
     card_inject_enabled_ = card_inject_enabled_ &&
         [] { const char* e = std::getenv("PRIMAL_WRC_CARD_INJECT"); return !(e && e[0] == '0'); }();
-    if (!card_inject_enabled_ || cardCount == 0 ||
-        cardCount == card_list_card_count_) return;
-    card_list_card_count_ = cardCount;
+    if (!card_inject_enabled_) return true;
+    if (!cardCount) {
+        if (card_list_ != handles::INVALID_RESOURCE) device_->DestroyBuffer(card_list_);
+        card_list_ = handles::INVALID_RESOURCE;
+        card_list_card_count_ = card_list_epoch_ = 0;
+        card_list_ready_ = false;
+        return true;
+    }
+    if (cards && card_list_ready_ && cardCount == card_list_card_count_ && epoch == card_list_epoch_ &&
+        probe_origin_.x == card_list_origin_.x && probe_origin_.y == card_list_origin_.y &&
+        probe_origin_.z == card_list_origin_.z) return true;
+    // Never inject an older table into a different card layout. Failed builds
+    // remain unpublished and retry even when the card count did not change.
+    card_list_ready_ = false;
+    if (!cards) return false;
 
+    struct ProbeCards {
+        struct Entry { u32 index; float weight; };
+        u32 count, reserved;
+        Entry entries[16];
+    };
+    static_assert(sizeof(ProbeCards) == 17 * 8 && offsetof(ProbeCards, entries) == 8);
     const u32 probeTotal = GetProbeCountTotal();
+    if (!probeTotal || probeTotal > UINT32_MAX / sizeof(ProbeCards)) return false;
     const float spacing = params_.probe_spacing;
-    const float radius = spacing * 1.8f;   // 反弹专项 v2: 7m→3.6m——远卡属更近探针
-    probe_card_list_cpu_.assign(size_t(probeTotal) * 17u, 0u);
-
+    const float radius = spacing * 1.8f;
+    utl::vector<ProbeCards> table(probeTotal);
+    utl::vector<std::pair<float, u32>> picked;
+    picked.reserve((std::min)(cardCount, 64u));
+    u32 probesWithCards = 0;
     for (u32 pi = 0; pi < probeTotal; ++pi) {
         const u32 pz = pi / (params_.probe_count_x * params_.probe_count_y);
         const u32 rem = pi % (params_.probe_count_x * params_.probe_count_y);
@@ -648,7 +677,8 @@ void LumenWRCPass::UpdateProbeCardList(const SurfaceCacheCard* cards, u32 cardCo
             probe_origin_.y + float(py) * spacing,
             probe_origin_.z + float(pz) * spacing };
 
-        std::vector<std::pair<float, u32>> picked;   // (weight, cardIdx)
+        table[pi] = {};
+        picked.clear();
         for (u32 ci = 0; ci < cardCount; ++ci) {
             const SurfaceCacheCard& c = cards[ci];
             if (c.resolution == 0) continue;
@@ -682,42 +712,41 @@ void LumenWRCPass::UpdateProbeCardList(const SurfaceCacheCard* cards, u32 cardCo
                   [](const std::pair<float, u32>& a, const std::pair<float, u32>& b) {
                       return a.first > b.first;
                   });
-        const u32 take = std::min<u32>((u32)picked.size(), 16u);
-        u32* out = &probe_card_list_cpu_[size_t(pi) * 17u];
-        out[0] = take;
-        for (u32 i = 0; i < take; ++i) {
-            u32 bits;
-            std::memcpy(&bits, &picked[i].first, 4);
-            out[1 + i * 2 + 0] = picked[i].second;
-            out[1 + i * 2 + 1] = bits;
-        }
+        ++probesWithCards;
+        auto& out = table[pi];
+        out.count = (std::min)(static_cast<u32>(picked.size()), 16u);
+        for (u32 i = 0; i < out.count; ++i)
+            out.entries[i] = {picked[i].second, picked[i].first};
     }
 
-    // 上传（缓冲按需建/重建）。
-    const u64 bytes = u64(probeTotal) * 17u * sizeof(u32);
-    if (card_list_ != handles::INVALID_RESOURCE) device_->DestroyBuffer(card_list_);
     BufferDesc desc{};
-    desc.size = bytes;
+    desc.name = "WRC_ProbeCardList";
+    desc.size = u64(probeTotal) * sizeof(ProbeCards);
     desc.type = BufferType::Structured;
-    desc.usage = GPUMemoryUsage::Dynamic;
-    desc.memoryUsage = GPUMemoryUsage::Dynamic;
+    desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
     desc.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
     desc.structured.elementCount = probeTotal * 17u;
-    desc.structured.elementStride = sizeof(u32);
-    card_list_ = device_->CreateBuffer(desc);
-    if (card_list_ != handles::INVALID_RESOURCE) {
-        if (auto* m = static_cast<u32*>(device_->MapBuffer(card_list_))) {
-            std::memcpy(m, probe_card_list_cpu_.data(), bytes);
-            device_->UnmapBuffer(card_list_);
-        }
+    desc.structured.elementStride = sizeof(ProbeCards::Entry);
+    const auto next = device_->CreateBuffer(desc);
+    if (next == handles::INVALID_RESOURCE) return false;
+    void* mapped = device_->MapBuffer(next, 0, desc.size);
+    if (!mapped) {
+        device_->DestroyBuffer(next);
+        return false;
     }
-    u32 probesWithCards = 0;
-    for (u32 pi = 0; pi < probeTotal; ++pi)
-        if (probe_card_list_cpu_[size_t(pi) * 17u] != 0u) ++probesWithCards;
+    std::memcpy(mapped, table.data(), desc.size);
+    device_->UnmapBuffer(next);
+    if (card_list_ != handles::INVALID_RESOURCE) device_->DestroyBuffer(card_list_);
+    card_list_ = next;
+    card_list_card_count_ = cardCount;
+    card_list_epoch_ = epoch;
+    card_list_origin_ = probe_origin_;
+    card_list_ready_ = true;
     PRIMAL_LOG_STREAM(Info, "Render")
         << "[WRC] card-inject list rebuilt: cards=" << cardCount
         << " probes_with_cards=" << probesWithCards << "/" << probeTotal
-        << std::endl;
+        << " epoch=" << epoch << " bytes=" << desc.size << std::endl;
+    return true;
 }
 
 // ============================================================================
@@ -1238,6 +1267,7 @@ cmd->BindComputePipeline(update_pipeline_);
             // ---- dispatch 3.5: WRCCardInject 卡片→探针直投影（反弹修复，
             // SDF 可见性门控需要 sdfTextures 就位）----
             if (card_inject_enabled_ && inject_pipeline_ != handles::INVALID_PIPELINE &&
+                card_list_ready_ && card_list_card_count_ == sc_card_count_ &&
                 card_list_ != handles::INVALID_RESOURCE &&
                 sdfTextures[0] != handles::INVALID_RESOURCE &&
                 sc_enabled_ && sc_lighting_atlas_ != handles::INVALID_RESOURCE) {
@@ -1251,6 +1281,8 @@ cmd->BindComputePipeline(update_pipeline_);
                     {8, DescriptorType::SampledImage, sdfTextures[1]},
                     {9, DescriptorType::SampledImage, sdfTextures[2]},
                 };
+                cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
+                                   AccessFlag::HostWrite, AccessFlag::ShaderRead);
                 UpdateDescriptorSet(device_, inject_ds_[frameIdx], params, 8);
                 cmd->BindComputePipeline(inject_pipeline_);
                 DescriptorSetHandle sets[] = { inject_ds_[frameIdx] };
