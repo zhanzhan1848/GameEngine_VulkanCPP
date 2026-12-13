@@ -555,13 +555,18 @@ void D3D12CommandBufferImpl::InsertBarrier(const ResourceBarrier* barriers, u32 
             // 的零 op 分支与本 guard 口径一致。每 resource 一次性 Warn 留痕
             //（数据通路的正确修法 = buffer 属主把 desc 改 DEFAULT 路由）。
             if (bufHandle->GetHeapType() != D3D12_HEAP_TYPE_DEFAULT) {
+                // No transition is required for an ordinary SRV on UPLOAD.
+                // Synchronization and the owner's fence obligations still apply.
+                const auto heap = static_cast<u32>(bufHandle->GetHeapType());
+                if (UploadHeapSatisfiesShaderRead(heap, rb.beforeState, rb.afterState)) continue;
                 if (WarnHostHeapBarrierOnce(rb.resource)) {
                     PRIMAL_LOG_STREAM(Warn, "RHI")
                         << "[D3D12CommandBuffer] InsertBarrier skipped: host-heap "
                            "buffer is barrier-free (GENERIC_READ/COPY_DEST are "
                            "terminal states): resource="
-                        << rb.resource << " afterState="
-                        << static_cast<u32>(rb.afterState) << std::endl;
+                        << rb.resource << " heap=" << heap
+                        << " beforeState=" << static_cast<u32>(rb.beforeState)
+                        << " afterState=" << static_cast<u32>(rb.afterState) << std::endl;
                 }
                 continue;
             }
