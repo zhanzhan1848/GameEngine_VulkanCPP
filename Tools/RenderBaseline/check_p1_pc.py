@@ -468,7 +468,7 @@ class Audit:
             diagnostics = {"PRIMAL_P1_STABLE_COMPACTION", "PRIMAL_DDGI_VARIANCE_FENCED",
                            "PRIMAL_DDGI_VARIANCE_FENCE_STRICT_EXPERIMENT", "PRIMAL_DDGI_HISTORY_CPU_AUDIT",
                            "DDGI_VARIANCE_FENCE_AUDIT", "PRIMAL_SC_LIGHT_DISPATCH_SLOTS",
-                           "PRIMAL_VK_QUERY_NONBLOCKING"}
+                           "PRIMAL_VK_QUERY_NONBLOCKING", "PRIMAL_P1_SC_LIGHT_SLOTS"}
             require(diagnostics.isdisjoint(k.upper() for k in env), label + " diagnostic override in PC evidence")
             require(run["case"] == case and type(run["returncode"]) is int and run["returncode"] == 0 and run["status"] == status and
                     [env["PRIMAL_P1_SC"], env["PRIMAL_P1_NANITE"]] == [str(int(v)) for v in native.CASES[case]],

@@ -311,6 +311,90 @@ def read_trace(path: Path, case: str, frames: int, page_draw: bool = False) -> d
             "owners": owners}
 
 
+def light_slot_observation(log: str, trace: Path, backend: str, v5: bool) -> dict:
+    """Join every CPU upload and descriptor input to the host timeline."""
+    frames = range(121)
+    # Metal retains the lighting producer. Vulkan V5 may omit it even
+    # when the old allocation policy keeps all six baseline atlases.
+    expect_eval = not (v5 and backend == "vulkan")
+    pattern = re.compile(
+        r"(?:\[PRIMAL:INFO\]\[Render\] )?\[P1\.Light(Upload|Eval)\] frame=([0-9]+) slot=([0-9]+)"
+        r" serial=([0-9]+) lights=([0-9]+) dispatch=([0-9]+) light_count=([0-9]+) cards=([0-9]+)")
+    submit = re.compile(r"(?:\[PRIMAL:INFO\]\[Render\] )?\[P1\.LightSubmit\] frame=([0-9]+)"
+                        r" slot=([0-9]+) serial=([0-9]+) ticket=([0-9]+)")
+    last_serial = [0, 0, 0]
+    host = []
+    uploads = {}
+    tags = []
+    for line in log.splitlines():
+        if "[P1.LightSubmit" in line:
+            hit = submit.fullmatch(line.strip())
+            if not hit:
+                raise ValueError("malformed light submission")
+            frame, slot, serial, ticket = map(int, hit.groups())
+            if (frame != len(host) or slot != frame % 3 or ticket != frame + 1 or
+                    not last_serial[slot] < serial < 2**64):
+                raise ValueError(f"invalid host light receipt at frame {frame}")
+            tags.append((frame, "Submit"))
+            host.append((slot, serial, ticket))
+            last_serial[slot] = serial
+            continue
+        if "[P1.LightUpload" not in line and "[P1.LightEval" not in line:
+            continue
+        match = pattern.fullmatch(line.strip())
+        if not match:
+            raise ValueError("malformed light slot record")
+        frame, slot, serial, lights, dispatch, count, cards = map(int, match.groups()[1:])
+        tags.append((frame, match[1]))
+        if (frame not in frames or slot != frame % 3 or not frame // 3 < serial < 2**64 or
+                max(lights, dispatch) >= 2**64 - 1 or not 1 <= count <= 64 or
+                not 1 <= cards <= 4096 or (v5 and count != 1)):
+            raise ValueError(f"invalid light slot data at frame {frame}")
+        row = dict(frame=frame, slot=slot, serial=serial, lights=lights, dispatch=dispatch,
+                   light_count=count, cards=cards)
+        if match[1] == "Upload":
+            uploads[frame] = row
+        elif row != uploads.get(frame):
+            raise ValueError(f"LightEval inputs differ from the upload at frame {frame}")
+
+    stages = ("Upload", "Eval") if expect_eval else ("Upload",)
+    expected = [(frame, tag) for frame in frames for tag in (*stages, "Submit")]
+    if len(host) != 121:
+        raise ValueError("need 121 host light submissions")
+    if tags != expected:
+        raise ValueError(f"missing, duplicate or unexpected light samples for frames {frames}: "
+                         f"{[(f, tag) for f, tag in tags if tag != 'Submit']}")
+    if len({uploads[i][field] for i in range(3) for field in ("lights", "dispatch")}) != 6:
+        raise ValueError("light or dispatch handle aliased across slots")
+    for frame in range(3, len(frames)):
+        if any(uploads[frame][key] != uploads[frame % 3][key] for key in ("lights", "dispatch")):
+            raise ValueError(f"light slot was replaced at frame {frame}")
+
+    # read_trace verifies the lifecycle and final drain. Here require that a
+    # completed event preceding each submission already covers its prior use.
+    submitted = completed = 0
+    with trace.open(encoding="utf-8") as stream:
+        for line in stream:
+            event = json.loads(line)
+            if event.get("event") == "completed":
+                completed = event["completed_ticket"]
+            if event.get("event") != "submitted":
+                continue
+            frame = submitted
+            submitted += 1
+            if (event["frame"] != submitted or event["ticket"] != submitted or
+                    event["completed_ticket"] != completed or not max(0, submitted - 3) <= completed < submitted):
+                raise ValueError(f"light slot reused without covering completion at frame {frame}")
+            if frame in uploads:
+                if (uploads[frame]["slot"], uploads[frame]["serial"], event["ticket"]) != host[frame]:
+                    raise ValueError(f"light upload differs from host receipt at frame {frame}")
+                uploads[frame].update(ticket=submitted, completed_ticket=completed)
+    if submitted != 121 or completed != submitted:
+        raise ValueError("light slot observations require 121 submissions and a final drain")
+    return dict(host_submissions=len(host), samples=list(uploads.values()), light_eval_inputs="observed" if expect_eval else "absent",
+                gpu_consumption="unmeasured")
+
+
 def collect_case(args: argparse.Namespace, name: str) -> dict:
     folder = args.out / name
     folder.mkdir()
@@ -331,6 +415,8 @@ def collect_case(args: argparse.Namespace, name: str) -> dict:
         settings.update(PRIMAL_TEST_LIGHT_FILE=str(V5_SUN), PRIMAL_SDF_CACHE_PATH=str(args.out / "v5-sdf.cache"))
     if args.page_draw:
         settings["PRIMAL_P1_PAGE_DRAW"] = "1"
+    if getattr(args, "light_slots", False):
+        settings["PRIMAL_P1_SC_LIGHT_SLOTS"] = "1"
     run = {"case": name, "command": [str(args.binary)], "cwd": str(args.shader_root), "environment": settings,
            "log": str(log), "trace": str(trace), "returncode": None, "status": "failed"}
     try:
@@ -345,6 +431,8 @@ def collect_case(args: argparse.Namespace, name: str) -> dict:
         if args.v5:
             run["scene"]["v5"] = v5_observation(output, args.backend, settings)
         run.update(read_trace(trace, name, args.frames, args.page_draw))
+        if getattr(args, "light_slots", False):
+            run["light_slots"] = light_slot_observation(output, trace, args.backend, args.v5)
         if run["sc_fallback"]:
             if "[P1] sc_on_demand requested=1 effective=0 atlas_ledger_live=6 " not in output:
                 raise ValueError("missing explicit SC fallback and atlas evidence in render log")
@@ -382,7 +470,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--backend", choices=("metal", "vulkan"), required=True)
     parser.add_argument("--out", type=Path, required=True, help="New or empty evidence directory")
-    parser.add_argument("--frames", type=int, default=120)
+    parser.add_argument("--frames", type=int, help="Submission count, default 120 or 121 with --light-slots")
+    parser.add_argument("--light-slots", action="store_true",
+                        help="Diagnose three light and dispatch slots for 121 frames, outside PC acceptance")
     parser.add_argument("--case", choices=[*CASES, "all"], default="all")
     parser.add_argument("--v5", action="store_true", help="Static V5 single-sun fixture (Vulkan 1080p or Metal host extent)")
     parser.add_argument("--page-draw", action="store_true", help="Require real Nanite page allocation and draw submission")
@@ -390,6 +480,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--shader-root", type=Path, default=os.environ.get("PRIMAL_SHADER_ROOT", ROOT))
     parser.add_argument("--timeout", type=int, default=600, help="Per-host timeout in seconds")
     args = parser.parse_args(argv)
+    if args.frames is None:
+        args.frames = 121 if args.light_slots else 120
+    if args.light_slots and args.frames != 121:
+        parser.error("--light-slots requires --frames 121")
     if args.frames <= 0 or args.timeout <= 0:
         parser.error("--frames and --timeout must be positive")
     for key in ("out", "binary", "asset_dir", "shader_root"):
@@ -405,9 +499,11 @@ def main(argv: list[str] | None = None) -> int:
             "--backend", args.backend, "--asset-dir", str(args.asset_dir), "--shader-root", str(args.shader_root),
             "--frames", str(args.frames), "--case", args.case, "--timeout", str(args.timeout),
             "--out", str(args.out) + "-rerun"] + (["--page-draw"] if args.page_draw else [])
-            + (["--v5"] if args.v5 else [])),
+            + (["--v5"] if args.v5 else []) + (["--light-slots"] if args.light_slots else [])),
         "runs": {}, "status": "failed",
     }
+    if args.light_slots:
+        report.update(scope="diagnostic_light_dispatch_slots", diagnostic_only=True)
     cache = args.out / "v5-sdf.cache"
     try:
         report["sha"] = git("rev-parse", "HEAD")

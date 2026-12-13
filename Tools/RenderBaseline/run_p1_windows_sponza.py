@@ -24,6 +24,7 @@ from scripts import build_d3d12_shaders as dxil, fetch_assets
 
 MIB = 1024 * 1024
 RECORDING_FAILURES = ("discard", "lost-receipt")
+LIGHT_SAMPLES = ("both", "off", "on", "restored")
 STATIC_FRAMES, CYCLES = stress.IMAGE_WARMUP + 1, 20
 STRESS_FRAMES = stress.WARMUP + CYCLES * stress.STEPS
 GPU = re.compile(r"(?:NVIDIA )?GeForce GTX 1060(?: 6GB)?", re.I)
@@ -431,13 +432,75 @@ def check_matrix_budget(run: dict, backend: str) -> None:
         raise ValueError("insufficient measured margin for atlas generations and page pool")
 
 
+def check_light_inputs(args, scratch: Path, report: dict) -> None:
+    # The diagnostic reuses one private asset copy across four processes.
+    # Check its contents after every launch, including the restored control.
+    source = native.source_status()
+    if (source["sha"] != report["sha"] or source["tracked_changes"] or source["untracked_sources"] or
+            native.digest(args.binary) != report["binary_sha256"] or
+            native.digest(native.ROOT / "asset-manifests/sponza.json") != report["manifest_sha256"] or
+            native.digest(scratch / "sun.txt") != SUN_SHA or len(report["assets"]) != 78):
+        raise ValueError("changed light diagnostic source, binary or inputs")
+    for name, expected in report["assets"].items():
+        if native.digest(scratch / Path(name).relative_to("EngineTest/assets")) != expected:
+            raise ValueError(f"changed light diagnostic asset: {name}")
+    inventory = args.out / "shader-inputs.json"
+    if native.digest(inventory) != report["shader_inputs_sha256"]:
+        raise ValueError("changed light diagnostic shader inventory")
+    for name, record in json.loads(inventory.read_text(encoding="utf-8")).items():
+        path, expected = native.ROOT / name, record
+        if args.backend == "d3d12":
+            path, expected = native.ROOT / "EngineTest/shaders/d3d12" / name, record["sha256"]
+        if native.digest(path) != expected:
+            raise ValueError(f"changed light diagnostic shader: {name}")
+
+
+def check_light_sample(sample: str, run: dict, log: str, trace: Path, report: dict) -> None:
+    settings = run["environment"]
+    if sample != "on" and re.search(r"\[P1\.Light(?:Submit|Upload|Eval)", log):
+        raise ValueError("slot diagnostic active in control")
+    if sample == "both":
+        return
+    # Only the single, merged dispatch announcement is common to all
+    # three arms. It describes the first recorded workload, not GPU reads.
+    first = re.findall(r"\[SurfaceCache\] LightEval dispatch: ([0-9]+) texels, ([0-9]+) cards, ([0-9]+) groups", log)
+    if len(first) != 1 or log.count("[SurfaceCache] LightEval dispatch:") != 1:
+        raise ValueError("missing or duplicate LightEval announcement")
+    texels, cards, groups = map(int, first[0])
+    if not texels or not 1 <= cards <= 4096 or groups != (texels + 255) // 256:
+        raise ValueError("invalid LightEval workload")
+    run["first_light_eval"] = dict(texels=texels, cards=cards, groups=groups)
+    if sample != "off":
+        control = report["runs"]["off"]
+        expected = dict(control["environment"], PRIMAL_P1_TRACE=trace.as_posix())
+        if sample == "on":
+            expected["PRIMAL_P1_SC_LIGHT_SLOTS"] = "1"
+        if settings != expected or run["first_light_eval"] != control["first_light_eval"]:
+            raise ValueError("light diagnostic settings or workload changed")
+    if sample == "on":
+        # Explicit NODIRECT requires LightEval even on the world-light profile.
+        # D3D12 uses the world table at t17. The t6 entry is CPU evidence only.
+        observed = native.light_slot_observation(log, trace, settings["RHI_TEST_PLATFORM"], v5=False)
+        if observed["samples"][0]["cards"] != cards or any(s["light_count"] != 1 for s in observed["samples"]):
+            raise ValueError("light diagnostic inputs disagree with the single-sun fixture")
+        run["light_slots"] = observed
+
+
 def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) -> dict:
+    light = getattr(args, "light_slots", False)
+    if light:
+        if (args.d3d12_matrix or sample not in LIGHT_SAMPLES or
+                tuple(report["runs"]) != LIGHT_SAMPLES[:LIGHT_SAMPLES.index(sample)] or
+                any(r["status"] != "observed" for r in report["runs"].values())):
+            raise ValueError("invalid light diagnostic sequence or failed preflight")
     fault = sample if sample in RECORDING_FAILURES else None
     if fault and (args.backend != "d3d12" or not args.d3d12_matrix):
         raise ValueError("recording rejection requires the D3D12 matrix")
     directory = args.out / sample
     directory.mkdir()
     case = "A" if fault else ("both" if sample == "stress" else sample)
+    if light and sample != "both":
+        case = "Nanite"  # Keep all six SC atlases, without the unused page pool.
     cycles = CYCLES if sample == "stress" else 0
     frames = STRESS_FRAMES if cycles else STATIC_FRAMES
     sc, nanite = native.CASES[case]
@@ -465,6 +528,10 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
             settings.pop(name, None)
     else:
         settings.update(PRIMAL_P1_VULKAN_COMPLETED_SC_RELEASE="1", PRIMAL_P1_VMA_EVENTS="1")
+    if light and sample != "both":
+        settings["PRIMAL_SPGI_SC_NODIRECT"] = "1"
+        if sample == "on":
+            settings["PRIMAL_P1_SC_LIGHT_SLOTS"] = "1"
     if cycles:
         settings["PRIMAL_P1_CYCLES"] = str(cycles)
     run = {"case": case, "status": "failed", "frames": frames, "command": [str(args.binary)],
@@ -497,8 +564,11 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
             if (scene_identity(run["scene"]) != scene_identity(first["scene"]) or
                     adapter["uuid"] != reference["uuid"] or adapter["driver"] != reference["driver"]):
                 raise ValueError("adapter or scene changed")
-        elif args.backend == "vulkan" or args.d3d12_matrix:
+        elif args.backend == "vulkan" or args.d3d12_matrix or light:
             check_matrix_budget(run, args.backend)
+        if light:
+            check_light_sample(sample, run, text, trace, report)
+            check_light_inputs(args, scratch, report)
         run["status"] = "observed"
     finally:
         for path in (log, trace):
@@ -516,7 +586,10 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--expected-sha", required=True)
     parser.add_argument("--backend", choices=("vulkan", "d3d12"), default="vulkan")
-    parser.add_argument("--d3d12-matrix", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--light-slots", action="store_true",
+                       help="Run an isolated both probe then Nanite off/on/restored light-slot diagnostics")
+    modes.add_argument("--d3d12-matrix", action="store_true",
                         help="After the probe, run A/SC/Nanite, 20 cycles and two first-frame submission faults")
     args = parser.parse_args()
     if args.d3d12_matrix and args.backend != "d3d12":
@@ -529,6 +602,11 @@ def main() -> int:
               "profile": "sponza_shared_linear_maps_1080p", "baseline_comparable_to_frozen_v5": False,
               "p1_signed_off": False, "performance": "unmeasured", "quality": "unmeasured",
               "page_payload_readback": "unmeasured", "runs": {}}
+    if args.light_slots:
+        report.update(scope=f"windows_{args.backend}_sponza_light_slots", diagnostic_only=True,
+                      light_slot_scope="CPU uploads and descriptor inputs only, GPU reads unmeasured")
+        if args.backend == "d3d12":
+            report["light_binding_scope"] = "world lights at t17, host declaration at t6 does not prove a shader read"
     if args.backend == "d3d12":
         report["sun_screen_cache"] = "unavailable_on_d3d12"
         report["dxil_scope"] = "bytecode accepted at PSO creation, dispatch counts unmeasured"
@@ -538,6 +616,8 @@ def main() -> int:
         report.update(native.source_status())
         if not re.fullmatch("[a-f0-9]{40}", args.expected_sha) or report["sha"] != args.expected_sha:
             raise ValueError("source revision mismatch")
+        if args.light_slots and (report["tracked_changes"] or report["untracked_sources"]):
+            raise ValueError("unverified source inputs for light diagnostic")
         if os.name != "nt" or args.binary.name.lower() != "testvulkansponzarendergraph.exe":
             raise ValueError("expected the Windows parity TestVulkanSponzaRenderGraph.exe")
         report["binary_sha256"] = native.digest(args.binary)
@@ -546,7 +626,9 @@ def main() -> int:
             report.update(staged_inputs(native.ROOT, scratch, args.out, args.backend))
             # Start with the least allocation pressure. Stop at the first failed probe.
             samples = ("both",) if probe else ("both", "A", "SC", "Nanite", "stress")
-            if args.d3d12_matrix:
+            if args.light_slots:
+                samples = LIGHT_SAMPLES
+            elif args.d3d12_matrix:
                 samples += RECORDING_FAILURES
             for sample in samples:
                 if native.digest(args.binary) != report["binary_sha256"]:
@@ -554,7 +636,7 @@ def main() -> int:
                 collect(args, scratch, report, sample)
                 native.write_json(args.out / "report.json", report)
                 print(f"P1 Sponza {sample}: observed", flush=True)
-        if not probe:
+        if not probe and not args.light_slots:
             report["candidate_minus_A_observed_max"] = native.compare_to_baseline(
                 {name: report["runs"][name] for name in native.CASES})
         report["status"] = "observed"

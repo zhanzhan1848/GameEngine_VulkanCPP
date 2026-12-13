@@ -1141,6 +1141,7 @@ jobs:
             EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp \
             -o out/p1-linux-vulkan/UnitHZBMipViews
           g++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestSponzaTextureUpload.cpp -o out/p1-linux-vulkan/UnitSponzaTextureUpload
+          g++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common EngineTest/UnitTests/Graphics/TestLightDispatchSlots.cpp -o out/p1-linux-vulkan/UnitLightDispatchSlots
           g++ -std=c++20 -O2 -DNDEBUG -pthread -I. -IEngine -IEngine/Common \
             EngineTest/UnitTests/Nanite/TestMeshletSynthesis.cpp \
             Engine/Graphics/Nanite/MeshletSynthesis.cpp -o out/p1-linux-vulkan/UnitMeshletSynthesis
@@ -1153,6 +1154,7 @@ jobs:
           ./out/p1-linux-vulkan/UnitMeshletSynthesis | tee out/p1-linux-vulkan/meshlets.log
           ./out/p1-linux-vulkan/UnitHZBMipViews | tee out/p1-linux-vulkan/hzb.log
           ./out/p1-linux-vulkan/UnitSponzaTextureUpload
+          ./out/p1-linux-vulkan/UnitLightDispatchSlots
           ./out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases | tee out/p1-linux-vulkan/atlases.log
           ./out/p1-linux-vulkan/TestNaniteStreamingManager | tee out/p1-linux-vulkan/streaming.log
           ./out/p1-linux-vulkan/UnitP1OnDemandLifecycle | tee out/p1-linux-vulkan/lifecycle.log
@@ -1198,6 +1200,8 @@ jobs:
                       "EngineTest/UnitTests/RHI/Core/TestP1OnDemandLifecycle.cpp",
                       "EngineTest/UnitTests/RHI/Core/TestRHIResourceLedger.cpp",
                       "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp",
+                      "EngineTest/UnitTests/Graphics/TestLightDispatchSlots.cpp",
+                      "Engine/Graphics/Lumen/SurfaceCache/LightDispatchSlots.h",
                       "EngineTest/UnitTests/Nanite/TestMeshletSynthesis.cpp",
                       "Engine/Graphics/Nanite/MeshletSynthesis.cpp",
                       "Engine/Graphics/Nanite/GeometryUpload.h",
@@ -1210,6 +1214,7 @@ jobs:
                       "out/p1-linux-vulkan/UnitP1OnDemandLifecycle",
                       "out/p1-linux-vulkan/UnitRHIResourceLedger",
                       "out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases",
+                      "out/p1-linux-vulkan/UnitLightDispatchSlots",
                       "out/p1-linux-vulkan/UnitMeshletSynthesis",
                       "out/p1-linux-vulkan/UnitHZBMipViews",
                       "out/p1-linux-vulkan/UnitSponzaTextureUpload",
@@ -1563,6 +1568,9 @@ jobs:
             TestStableClusterCompaction `
             UnitHZBMipViews `
             UnitSponzaTextureUpload `
+            UnitLightDispatchSlots `
+            UnitCardUpload `
+            UnitWorldSunBounds `
             TestRHIDeviceFactory `
             TestVulkanIBL_BRDFLUT `
             TestVulkanIBL_Equirect `
@@ -1590,19 +1598,24 @@ jobs:
           $python = Get-Command python -ErrorAction SilentlyContinue
           if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
 
-          foreach ($test in @('UnitOfflineSDFInput','UnitSponzaTextureUpload','TestRHIDeviceFactory',
+          # Keep independent GPU receipts when a prerequisite fails. Propagate
+          # the first failure to the receipt and to the job after all probes.
+          $preflightRc = 0
+          foreach ($test in @('UnitOfflineSDFInput','UnitSponzaTextureUpload','UnitLightDispatchSlots','UnitCardUpload','UnitWorldSunBounds','TestRHIDeviceFactory',
                               'TestVulkanIBL_BRDFLUT','TestVulkanIBL_Equirect','TestVulkanIBL_IrradiancePrefilter','TestVulkanIBLPrecomputer',
                               'StandaloneGraphics_RenderSystem_Test','TestSceneSnapshot','UnitMeshletSynthesis','TestStableClusterCompactionVulkan','TestClusterExpansionVulkan')) {
-            & ctest --test-dir $build -C Release -R "^$test$" --no-tests=error --output-on-failure --timeout 180
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $testLog = Join-Path (Get-Location).Path "$env:P1_RESULTS/$test.log"
+            & ctest --test-dir $build -C Release -R "^$test$" --no-tests=error --output-on-failure --verbose --timeout 180 --output-log $testLog
+            if ($LASTEXITCODE -ne 0 -and $preflightRc -eq 0) { $preflightRc = $LASTEXITCODE }
           }
           & ctest --test-dir $build -C Release -R "^UnitHZBMipViews$" --no-tests=error --output-on-failure --timeout 60
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0 -and $preflightRc -eq 0) { $preflightRc = $LASTEXITCODE }
           $junit = Join-Path (Get-Location).Path "$env:P1_RESULTS/lifecycle.xml"
           & ctest --output-junit $junit --test-dir $build -C Release `
             -R "^(UnitP1OnDemandLifecycle|UnitRHIResourceLedger|UnitD3D12DescriptorSlotPolicy|UnitLumenPassLifetime|UnitSurfaceCacheOptionalAtlases|TestNaniteStreamingManager)$" `
             --no-tests=error --output-on-failure --timeout 180
           $ctestRc = $LASTEXITCODE
+          if ($preflightRc -ne 0) { $ctestRc = $preflightRc }
           $naniteLog = "$env:P1_RESULTS/nanite-gpu.log"
           $pageExe = Join-Path $build 'Tests/UnitTests/Release/TestVulkanNaniteSmoke.exe'
           if (-not (Test-Path -LiteralPath $pageExe)) {
@@ -1679,7 +1692,9 @@ jobs:
             --vulkan-json $vkJson `
             --vulkan-exit-code $vkRc `
             --out "$env:P1_RESULTS/p1-windows-gpu-receipt.json"
-          exit $LASTEXITCODE
+          $receiptRc = $LASTEXITCODE
+          if ($preflightRc -ne 0) { exit $preflightRc }
+          exit $receiptRc
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -1849,12 +1864,14 @@ jobs:
           ./out/p1-macos-gpu/UnitP1OnDemandLifecycle
           clang++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp -o out/p1-macos-gpu/UnitHZBMipViews
           clang++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestSponzaTextureUpload.cpp -o out/p1-macos-gpu/UnitSponzaTextureUpload
+          clang++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common EngineTest/UnitTests/Graphics/TestLightDispatchSlots.cpp -o out/p1-macos-gpu/UnitLightDispatchSlots
           clang++ -std=c++20 -O2 -DNDEBUG -DAPPLE -DMACOS -I. -IEngine -IEngine/Common -IOSAPI/MAC \
             EngineTest/UnitTests/Nanite/TestMeshletSynthesis.cpp \
             Engine/Graphics/Nanite/MeshletSynthesis.cpp -o out/p1-macos-gpu/UnitMeshletSynthesis
           ./out/p1-macos-gpu/UnitMeshletSynthesis
           ./out/p1-macos-gpu/UnitHZBMipViews
           ./out/p1-macos-gpu/UnitSponzaTextureUpload
+          ./out/p1-macos-gpu/UnitLightDispatchSlots
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path

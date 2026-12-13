@@ -85,6 +85,10 @@ on:
         description: 'Run P1 Player plus Vulkan and D3D12 Sponza owner lifetimes on the 6 GB runner'
         type: boolean
         default: false
+      run_p1_light_slots:
+        description: 'After run_p1_sponza, also check borrowed SC light slots and restoration separately'
+        type: boolean
+        default: false
       run_p1_page:
         description: 'Exercise native Nanite visibility and D3D12 page draws without the extended P1 scene matrix'
         type: boolean
@@ -418,7 +422,9 @@ jobs:
           $log = "$out/analytic.log"
           & ctest --test-dir $build -C Release -R '^TestVulkanAnalyticLightVisibility$' --no-tests=error --timeout 300 --verbose --output-log $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Select-String -LiteralPath $log -SimpleMatch '[VulkanDevice] Picked physical device:') -or
+          if (!(Select-String -LiteralPath $log -SimpleMatch 'world_sun_bounds_hlsl') -or
+              !(Select-String -LiteralPath $log -SimpleMatch '[VulkanDevice] Picked physical device:') -or
+              (Select-String -LiteralPath $log -Pattern 'llvmpipe|lavapipe|swiftshader|software rasterizer|VUID-|VK_ERROR_DEVICE_LOST') -or
               !(Select-String -LiteralPath $log -SimpleMatch '[VulkanDevice] Initialized with validation layers enabled.') -or
               (Select-String -LiteralPath $log -Pattern '\[Vulkan validation\] ERROR:|Validation Error')) {
             throw 'Vulkan analytic run lacks device/validation evidence or reported a validation error'
@@ -557,12 +563,20 @@ jobs:
 
           # 1. D3D12 analytic visibility, rectangle penumbra, photometry & 65/256 lights
           $analyticLog = "$out/analytic-d3d12.log"
-          & ctest --test-dir $build -C Release -R '^TestD3D12AnalyticLightVisibility$' --no-tests=error --timeout 300 --verbose --output-log $analyticLog
-          if ($LASTEXITCODE -ne 0) {
+          # Apply the existing P1 hardware / InfoQueue checks only to this
+          # child process. Keep the upload and Player environments unchanged.
+          & cmake -E env PRIMAL_P1_D3D12_SCENE=1 PRIMAL_D3D12_VALIDATION=1 PRIMAL_D3D12_ERROR_LOG=1 ctest --test-dir $build -C Release -R '^TestD3D12AnalyticLightVisibility$' --no-tests=error --timeout 300 --verbose --output-log $analyticLog
+          $analyticRC = $LASTEXITCODE
+          & $python -B -c "import sys,pathlib; from Tools.RenderBaseline.run_p1_native import d3d12_validation; print(d3d12_validation(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8-sig',errors='replace')))" $analyticLog
+          $validationRC = $LASTEXITCODE
+          if ($analyticRC -ne 0 -or $validationRC -ne 0 -or
+              -not (Select-String -LiteralPath $analyticLog -Quiet -SimpleMatch 'world_sun_bounds_hlsl') -or
+              -not (Select-String -LiteralPath $analyticLog -Quiet -SimpleMatch '[D3D12:init] stage 1.2 debug layer enabled')) {
             Get-Content $analyticLog | Select-Object -Last 60 | ForEach-Object { Write-Output $_ }
-            EmitDiag "TestD3D12AnalyticLightVisibility(rc=$LASTEXITCODE)" $analyticLog
-            $anyFail = $LASTEXITCODE
+            EmitDiag "TestD3D12AnalyticLightVisibility(rc=$analyticRC)" $analyticLog
+            $anyFail = 1
           } else {
+            'sun_bounds=passed' | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
             Write-Output '::notice::gi_d3d12 analytic PASS'
           }
 
@@ -859,8 +873,12 @@ jobs:
         shell: powershell
         env:
           PYTHONUTF8: '1'
+          SUN_BOUNDS: ${{ steps.gi_d3d12.outputs.sun_bounds }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:SUN_BOUNDS -ne 'passed') {
+            throw 'D3D12 Sponza requires the validated production sun bounds decoder readback'
+          }
           $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
           $exe = (Resolve-Path -LiteralPath (Join-Path $build 'bin\Release\TestVulkanSponzaRenderGraph.exe')).Path
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
@@ -903,6 +921,57 @@ jobs:
         with:
           name: p1-sponza-${{ github.sha }}-${{ github.run_attempt }}
           path: ci-out/p1-sponza/${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: P1 borrowed light inputs and restoration (diagnostic only)
+        id: p1_light_slots
+        if: ${{ env.PRIMAL_PARITY_P1_SPONZA == '1' && inputs.run_p1_light_slots }}
+        continue-on-error: true
+        shell: powershell
+        env:
+          PYTHONUTF8: '1'
+          VK_STATUS: ${{ steps.p1_sponza.outcome }}
+          D3D_STATUS: ${{ steps.p1_d3d12_scene.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          $exe = (Resolve-Path -LiteralPath (Join-Path $build 'bin\Release\TestVulkanSponzaRenderGraph.exe')).Path
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $python) { $python = (Get-Command python3).Source }
+          $root = "ci-out/p1-light-slots/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $failed = @()
+          foreach ($api in @('vulkan','d3d12')) {
+            $prior = if ($api -eq 'vulkan') { $env:VK_STATUS } else { $env:D3D_STATUS }
+            if ($prior -ne 'success') {
+              "Skipped after Sponza outcome $prior" | Set-Content "$root/$api-skipped.txt"
+              $failed += $api
+              continue
+            }
+            $out = Join-Path $root $api
+            & $python -B Tools/RenderBaseline/run_p1_windows_sponza.py --binary $exe --backend $api --light-slots --expected-sha $env:GITHUB_SHA --out $out
+            if ($LASTEXITCODE -ne 0) { $failed += $api; continue }
+            if ($api -eq 'd3d12') {
+              Copy-Item -LiteralPath EngineTest/shaders/d3d12/manifest.json -Destination (Join-Path $out 'dxil-manifest.json')
+              & $python -B Tools/RenderBaseline/d3d12_twin_audit.py --require-exact --shader-dir EngineTest/shaders/d3d12 --log $out --out (Join-Path $out 'twin-audit.json')
+              if ($LASTEXITCODE -ne 0) { $failed += $api; continue }
+            }
+            $report = Get-Content -Raw -Encoding UTF8 -LiteralPath "$out/report.json" | ConvertFrom-Json
+            if ($report.sha -cne $env:GITHUB_SHA -or $report.binary_sha256 -ne $hash -or
+                $report.scope -ne "windows_${api}_sponza_light_slots" -or
+                $report.diagnostic_only -ne $true -or $report.p1_signed_off -ne $false -or
+                $report.runs.on.light_slots.host_submissions -ne 121) { $failed += $api }
+          }
+          if ($failed.Count -gt 0) { throw "Unverified light slot diagnostics on $failed" }
+
+      - name: Upload separate P1 light slot evidence
+        if: ${{ always() && env.PRIMAL_PARITY_P1_SPONZA == '1' && inputs.run_p1_light_slots && steps.p1_light_slots.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: p1-light-slots-${{ github.sha }}-${{ github.run_attempt }}
+          path: ci-out/p1-light-slots/${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: error
           retention-days: 14
 
@@ -1025,6 +1094,11 @@ jobs:
             $d3dStatus = '${{ steps.p1_d3d12_scene.outcome }}'
             $verdictParts += "p1-d3d12-sponza=$d3dStatus"
             if ($d3dStatus -ne 'success') { $red = $true }
+            if ('${{ inputs.run_p1_light_slots }}' -eq 'true') {
+              $slotStatus = '${{ steps.p1_light_slots.outcome }}'
+              $verdictParts += "p1-light-slots=$slotStatus"
+              if ($slotStatus -ne 'success') { $red = $true }
+            }
           }
           foreach ($result in @('analytic=${{ steps.gi_analytic.outcome }}', 'player=${{ steps.gi_player.outcome }}', 'two-room=${{ steps.gi_room.outcome }}', 'd3d12=${{ steps.gi_d3d12.outcome }}')) {
             Write-Output "[verdict] Dynamic GI $result"

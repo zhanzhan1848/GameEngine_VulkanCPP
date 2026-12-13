@@ -177,7 +177,7 @@ class PCProof(unittest.TestCase):
         for switch in ("PRIMAL_P1_STABLE_COMPACTION", "PRIMAL_DDGI_VARIANCE_FENCED",
                        "PRIMAL_DDGI_VARIANCE_FENCE_STRICT_EXPERIMENT", "primal_ddgi_history_cpu_audit",
                        "DDGI_VARIANCE_FENCE_AUDIT", "primal_sc_light_dispatch_slots",
-                       "PRIMAL_VK_QUERY_NONBLOCKING"):
+                       "PRIMAL_VK_QUERY_NONBLOCKING", "PRIMAL_P1_SC_LIGHT_SLOTS"):
             run = dict(case="both", returncode=0, status="observed",
                        environment={"PRIMAL_P1_SC": "1", "PRIMAL_P1_NANITE": "1", switch: "1"})
             self.put("both/run.json", run)

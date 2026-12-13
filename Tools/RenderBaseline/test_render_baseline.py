@@ -1684,6 +1684,15 @@ class TestWindowsGpuReceipt(unittest.TestCase):
         self.assertIn("--output-log $scLog", p1_windows)
         self.assertIn("--sc-recovery-log $scLog", p1_windows)
         self.assertIn("--sc-recovery-exit-code $scRc", p1_windows)
+        before, after = p1_windows.split("Tools/RenderBaseline/p1_receipt.py windows-gpu", 1)
+        preflight = before.split("$preflightRc = 0", 1)[1]
+        self.assertIn("'UnitWorldSunBounds'", preflight)
+        self.assertIn("'TestVulkanIBL_BRDFLUT'", preflight)
+        self.assertIn("--output-log $testLog", preflight)
+        self.assertNotIn("exit $LASTEXITCODE", preflight)
+        self.assertIn("if ($preflightRc -ne 0) { $ctestRc = $preflightRc }", preflight)
+        self.assertIn("if ($preflightRc -ne 0) { exit $preflightRc }", after)
+        self.assertIn("exit $receiptRc", after)
         self.assertNotIn("TestVulkanSurfaceCacheOptionalAtlases", win_section)
         self.assertIn("p1-webgpu-browser:", wf_text)
         # A preflight env override alone does not reach the recording process.

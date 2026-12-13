@@ -74,9 +74,9 @@ def fault_log(mode):
             f"[P1Recording] mode={mode} ended=1 submitted={int(mode == 'lost-receipt')} idle=1 ticket=0 can_record=0\n")
 
 
-def sample_trace(pending=True, cycles=1):
+def sample_trace(pending=True, cycles=1, case="both"):
     """Add VMA observations to the shared submission and retirement timeline."""
-    rows = trace(cycles=cycles, pending=pending)
+    rows = trace(cycles=cycles, pending=pending, case=case)
     for row in rows:
         if row["event"] == "resource":
             if row["kind"] == 0:
@@ -379,6 +379,157 @@ class WindowsSponzaTest(unittest.TestCase):
                         patch.object(win, "collect", side_effect=collect) as calls, redirect_stdout(io.StringIO()):
                     self.assertEqual(win.main(), 0)
                     self.assertEqual([call.args[-1] for call in calls.call_args_list], expected)
+
+    def test_light_diagnostic_off_on_restored(self):
+        from Tools.RenderBaseline.test_p1_light_slots import fixture
+        from Tools.RenderBaseline.check_p1_pc import Audit
+
+        for api in ("vulkan", "d3d12"):
+            with self.subTest(api=api), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                binary = root / "TestVulkanSponzaRenderGraph.exe"
+                binary.write_bytes(b"fixture")
+                out = root / "results"
+                source = dict(sha="a" * 40, tracked_changes=[], untracked_sources=[],
+                              worktree_status=[], worktree_dirty=False)
+                args = ["test", "--binary", str(binary), "--out", str(out), "--light-slots",
+                        "--backend", api, "--expected-sha", source["sha"]]
+                entries, records, launched = {}, [], []
+
+                def stage(checkout, scratch, destination, backend):
+                    assets = {}
+                    for name in ["Sponza_global_sdf.v3.cache"] + [str(i) for i in range(77)]:
+                        path = scratch / name
+                        path.write_bytes(b"staged")
+                        assets["EngineTest/assets/" + name] = win.native.digest(path)
+                    (scratch / "sun.txt").write_bytes(win.native.V5_SUN.read_bytes().replace(b"\r\n", b"\n"))
+                    manifest = checkout / "asset-manifests/sponza.json"
+                    manifest.parent.mkdir()
+                    manifest.write_text("{}", encoding="ascii")
+                    for i, path in enumerate(win.REQUIRED_SHADERS):
+                        if backend == "vulkan":
+                            entries[str(i)] = win.native.digest(binary)
+                            (checkout / str(i)).write_bytes(b"fixture")
+                        else:
+                            product = checkout / "EngineTest/shaders/d3d12" / (path[:-4] + ".cso")
+                            product.parent.mkdir(parents=True, exist_ok=True)
+                            product.write_bytes(str(i).encode())
+                            shader = "PS" if ".frag." in path else "CS"
+                            entries[path[:-4] + ".cso"] = dict(stage=shader, bytes=32, fnv64=i,
+                                                               sha256=win.native.digest(product))
+                            records.append(f"[P1DXIL] stage={shader} bytes=32 fnv64={i}")
+                    inventory = destination / "shader-inputs.json"
+                    win.native.write_json(inventory, entries)
+                    return dict(assets=assets, manifest_sha256=win.native.digest(manifest), sun_sha256=win.SUN_SHA,
+                                shader_inputs_sha256=win.native.digest(inventory))
+
+                def launch(command, directory, env, samples, **kwargs):
+                    label = directory.name
+                    launched.append(label)
+                    samples.append(win.adapter_sample(SAMPLE))
+                    case = "both" if label == "both" else "Nanite"
+                    self.assertEqual(env["PRIMAL_P1_SC"], str(int(label == "both")))
+                    self.assertEqual(env["PRIMAL_P1_NANITE"], "1")
+                    self.assertEqual(env.get("PRIMAL_SPGI_SC_NODIRECT"), None if label == "both" else "1")
+                    self.assertEqual(env.get("PRIMAL_P1_SC_LIGHT_SLOTS"), "1" if label == "on" else None)
+                    self.assertEqual(env["RHI_TEST_PLATFORM"], api)
+                    if api == "d3d12":
+                        for mode in ("STABLE_TABLES", "EXACT_GI", "EXACT_NANITE", "TWIN_AUDIT"):
+                            self.assertEqual(env["PRIMAL_P1_D3D12_" + mode], "1")
+                    text = (LOG if api == "vulkan" else d3d_log()).replace("120", "121")
+                    text = text.replace("D:/assets", env["PRIMAL_TEST_ASSET_DIR"]).replace(
+                        "D:/sun.txt", env["PRIMAL_TEST_LIGHT_FILE"]).replace("D:/cache", env["PRIMAL_SDF_CACHE_PATH"])
+                    if label != "both":
+                        text += "\n[SurfaceCache] LightEval dispatch: 3172352 texels, 436 cards, 12392 groups\n"
+                    if label == "on":
+                        text += "\n".join(fixture()[0])
+                    rows = sample_trace(cycles=0, case=case)
+                    if api == "d3d12":
+                        dxgi = recording_rows()[-1]["dxgi"]
+                        for row in rows:
+                            if row["event"] != "resource":
+                                row["dxgi"] = dxgi
+                    write_trace(Path(env["PRIMAL_P1_TRACE"]), rows)
+                    (directory / "render.log").write_text("\n".join([*records, text]), encoding="utf-8")
+                    (directory / "exit-code.txt").write_text("0", encoding="ascii")
+
+                with patch.object(win.sys, "argv", args), patch.object(win, "os", SimpleNamespace(name="nt")), \
+                        patch.object(win.native, "ROOT", root), patch.object(win.native, "source_status", return_value=source), \
+                        patch.object(win, "staged_inputs", side_effect=stage), patch.object(win, "launch", side_effect=launch), \
+                        redirect_stdout(io.StringIO()):
+                    self.assertEqual(win.main(), 0)
+                self.assertEqual(launched, ["both", "off", "on", "restored"])
+                report = json.loads((out / "report.json").read_text())
+                self.assertTrue(report["diagnostic_only"])
+                self.assertFalse(report["p1_signed_off"])
+                self.assertNotIn("candidate_minus_A_observed_max", report)
+                self.assertEqual(report["runs"]["on"]["light_slots"]["gpu_consumption"], "unmeasured")
+                self.assertEqual(report["runs"]["on"]["light_slots"]["host_submissions"], 121)
+                self.assertNotIn("light_slots", report["runs"]["restored"])
+                if api == "d3d12":
+                    self.assertIn("t17", report["light_binding_scope"])
+                    self.assertIn("t6", report["light_binding_scope"])
+                manifest = root / "matrix.json"
+                win.native.write_json(manifest, {"win-scene": str(out)})
+                with self.assertRaisesRegex(ValueError, "Windows scene inputs"):
+                    Audit(manifest, source["sha"]).group("win-scene", api, "windows")
+
+    def test_light_diagnostic_rejects_staged_input_changes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / "asset-manifests"
+            folder.mkdir()
+            source = dict(sha="a" * 40, tracked_changes=[], untracked_sources=[])
+            args = SimpleNamespace(out=root, backend="vulkan", binary=root / "binary")
+            for path in [args.binary, folder / "sponza.json", root / "shader.spv", root / "sun.txt"]:
+                path.write_bytes(b"fixture")
+            fingerprint = win.native.digest(args.binary)
+            assets = {}
+            for i in range(78):
+                (root / str(i)).write_bytes(b"fixture")
+                assets["EngineTest/assets/" + str(i)] = fingerprint
+            inventory = root / "shader-inputs.json"
+            win.native.write_json(inventory, {"shader.spv": fingerprint})
+            report = dict(source, binary_sha256=fingerprint, manifest_sha256=fingerprint,
+                          assets=assets, shader_inputs_sha256=win.native.digest(inventory))
+            with patch.object(win.native, "source_status", return_value=source), \
+                    patch.object(win.native, "ROOT", root), patch.object(win, "SUN_SHA", fingerprint):
+                win.check_light_inputs(args, root, report)
+                for file in (args.binary, folder / "sponza.json", root / "77", root / "sun.txt",
+                             inventory, root / "shader.spv"):
+                    before = file.read_bytes()
+                    file.write_bytes(b"changed")
+                    with self.subTest(file=file), self.assertRaisesRegex(ValueError, "changed"):
+                        win.check_light_inputs(args, root, report)
+                    file.write_bytes(before)
+                source["sha"] = "b" * 40
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    win.check_light_inputs(args, root, report)
+
+    def test_light_diagnostic_rejects_controls_and_mode_mixing(self):
+        from contextlib import redirect_stderr
+        from Tools.RenderBaseline.test_p1_light_slots import fixture
+
+        args = SimpleNamespace(d3d12_matrix=False, light_slots=True, backend="vulkan")
+        for runs in ({}, {"both": dict(status="failed")}, {"both": dict(status="observed")}):
+            with self.assertRaisesRegex(ValueError, "preflight"):
+                win.collect(args, None, {"runs": runs}, "on")
+        argv = ["test", "--binary", "stub", "--out", "unused", "--expected-sha", "a" * 40,
+                "--backend", "d3d12", "--d3d12-matrix", "--light-slots"]
+        with patch.object(win.sys, "argv", argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            win.main()
+        log = "[SurfaceCache] LightEval dispatch: 3172352 texels, 436 cards, 12392 groups\n"
+        baseline = dict(environment={"PRIMAL_P1_TRACE": "off", "RHI_TEST_PLATFORM": "vulkan"})
+        win.check_light_sample("off", baseline, log, Path("off"), {})
+        report = {"runs": {"off": baseline}}
+        control = dict(environment=dict(baseline["environment"], PRIMAL_P1_TRACE="restored"))
+        for bad in ("", log + log, log.replace("436", "437"), log.replace("12392", "1"),
+                    log + fixture()[0][0]):
+            with self.assertRaises(ValueError):
+                win.check_light_sample("restored", control, bad, Path("restored"), report)
+        control["environment"]["PRIMAL_P1_SC_LIGHT_SLOTS"] = "1"
+        with self.assertRaisesRegex(ValueError, "settings"):
+            win.check_light_sample("restored", control, log, Path("restored"), report)
 
     def test_d3d12_matrix_requires_reserve_and_two_generations(self):
         limit = win.RESERVE_MIB * win.MIB + win.stress.POOL_BYTES + 2 * win.stress.SC_BYTES
