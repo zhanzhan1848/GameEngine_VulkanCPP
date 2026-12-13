@@ -1570,6 +1570,8 @@ jobs:
             UnitSponzaTextureUpload `
             UnitLightDispatchSlots `
             UnitCardUpload `
+            UnitAssetJobLifetime `
+            TestJobSystem `
             UnitWorldSunBounds `
             TestRHIDeviceFactory `
             TestVulkanIBL_BRDFLUT `
@@ -1601,7 +1603,7 @@ jobs:
           # Keep independent GPU receipts when a prerequisite fails. Propagate
           # the first failure to the receipt and to the job after all probes.
           $preflightRc = 0
-          foreach ($test in @('UnitOfflineSDFInput','UnitSponzaTextureUpload','UnitLightDispatchSlots','UnitCardUpload','UnitWorldSunBounds','TestRHIDeviceFactory',
+          foreach ($test in @('UnitOfflineSDFInput','UnitSponzaTextureUpload','UnitLightDispatchSlots','UnitCardUpload','UnitAssetJobLifetime','TestJobSystem','UnitWorldSunBounds','TestRHIDeviceFactory',
                               'TestVulkanIBL_BRDFLUT','TestVulkanIBL_Equirect','TestVulkanIBL_IrradiancePrefilter','TestVulkanIBLPrecomputer',
                               'StandaloneGraphics_RenderSystem_Test','TestSceneSnapshot','UnitMeshletSynthesis','TestStableClusterCompactionVulkan','TestClusterExpansionVulkan')) {
             $testLog = Join-Path (Get-Location).Path "$env:P1_RESULTS/$test.log"

@@ -115,7 +115,7 @@ def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str
     unmet.extend("missing " + marker for marker in markers if marker not in log)
     # Draining the ownership ledger precedes device teardown. A Player
     # crashing inside vkDestroyInstance may already have every frame receipt.
-    shutdown = []
+    shutdown = ["[P1PlayerExit] completed=asset_workers", "[P1PlayerExit] completed=asset_system"]
     if backend == "vulkan":
         shutdown.extend(("[P1VulkanExit] completed=wait", "[P1VulkanExit] completed=device",
                          "[P1VulkanExit] completed=messenger", "[P1VulkanExit] begin=instance",

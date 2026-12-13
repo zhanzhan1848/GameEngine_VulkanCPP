@@ -8835,8 +8835,9 @@ void TestVulkanSponzaRenderGraph::Shutdown() {
         std::cerr << "[Part37] DestroyTexture equirectTex_ done" << std::endl;
     }
 
-    primal::content::shutdown();
     primal::content::AsyncResourceLoader::Shutdown();
+    primal::jobsystem::JobSystem::Shutdown();
+    primal::content::shutdown();
     std::cerr << "[Part35.7] content shutdown done" << std::endl;
 
     std::cerr << "[Part35.7] window_.is_valid()=" << window_.is_valid() << std::endl;
@@ -8854,6 +8855,5 @@ void TestVulkanSponzaRenderGraph::Shutdown() {
     device_ = nullptr;
     std::cerr << "[Part35.7] device reset done" << std::endl;
 
-    primal::jobsystem::JobSystem::Shutdown();
     std::cerr << "[Part35.7] Shutdown complete" << std::endl;
 }

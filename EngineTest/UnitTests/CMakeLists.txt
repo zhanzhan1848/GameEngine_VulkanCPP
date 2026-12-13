@@ -339,6 +339,7 @@ foreach(_p0_test_spec
         "UnitSurfaceCacheOptionalAtlases;Graphics/TestSurfaceCacheOptionalAtlases.cpp"
         "UnitLightDispatchSlots;Graphics/TestLightDispatchSlots.cpp"
         "UnitCardUpload;Graphics/TestCardUpload.cpp"
+        "UnitAssetJobLifetime;Content/TestAssetJobLifetime.cpp"
         "UnitHZBMipViews;Graphics/TestHZBMipViews.cpp"
         "UnitD3D12TimestampTracker;RHI/D3D12/TestD3D12TimestampTracker.cpp"
         "UnitMetalEncoderTiming;RHI/Metal/TestMetalEncoderTiming.cpp")
@@ -356,6 +357,8 @@ foreach(_p0_test_spec
     )
 endforeach()
 target_link_libraries(UnitCardUpload PRIVATE Engine)
+target_link_libraries(UnitAssetJobLifetime PRIVATE Engine)
+set_tests_properties(UnitAssetJobLifetime PROPERTIES TIMEOUT 60)
 
 # Exercise the existing world-light packer and WLG1 builder without a device.
 # Timings and exported trajectories are opt-in via Testing/DynamicGI/wlg1_cpu.py.
@@ -3224,6 +3227,7 @@ target_include_directories(TestJobSystem PRIVATE
     ${CMAKE_SOURCE_DIR}/EngineTest/UnitTests
 )
 add_test(NAME TestJobSystem COMMAND TestJobSystem)
+set_tests_properties(TestJobSystem PROPERTIES TIMEOUT 90)
 set_target_properties(TestJobSystem PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
 )

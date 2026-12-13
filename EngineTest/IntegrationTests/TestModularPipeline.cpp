@@ -2418,8 +2418,8 @@ void TestModularPipeline::Shutdown() {
         primal::platform::remove_window(window_.get_id());
     }
 
-    device_.reset();
-    primal::content::shutdown();
     primal::content::AsyncResourceLoader::Shutdown();
     primal::jobsystem::JobSystem::Shutdown();
+    primal::content::shutdown();
+    device_.reset();
 }

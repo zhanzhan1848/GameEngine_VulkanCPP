@@ -45,6 +45,8 @@ def log_text(backend="metal", case="both", entry="internal", suite="room"):
                 stats.update(live=0, bytes=0)
             row.update({owner + "_" + k: v for k, v in stats.items()})
         lines.append("[P1Player] " + " ".join(f"{k}={v}" for k, v in row.items()))
+    lines.extend(("[PRIMAL:INFO][Player] [P1PlayerExit] completed=asset_workers",
+                  "[P1PlayerExit] completed=asset_system"))
     if backend == "vulkan":
         lines.extend(("[PRIMAL:INFO][RHI] [P1VulkanExit] completed=wait",
                       "[PRIMAL:INFO][RHI] [P1VulkanExit] completed=device",
@@ -251,6 +253,16 @@ class TestP1Player(unittest.TestCase):
             for invalid in (missing, missing + clean + " failed", log + clean, clean + "\n" + missing):
                 with self.subTest(backend=backend, end=invalid[-54:]), self.assertRaisesRegex(ValueError, "shutdown marker"):
                     self.parse(invalid, backend)
+
+    def test_owned_workers_must_stop_after_drain_before_assets(self):
+        for backend in player.API:
+            log = log_text(backend)
+            stopped = "[P1PlayerExit] completed=asset_workers"
+            released = "[P1PlayerExit] completed=asset_system"
+            for wrong in (log.replace(stopped, ""), log.replace(released, ""), log + stopped,
+                          log.replace(stopped, released).replace(released + "\n" + released, released + "\n" + stopped)):
+                with self.subTest(backend=backend), self.assertRaisesRegex(ValueError, "shutdown marker"):
+                    self.parse(wrong, backend)
 
     def test_vulkan_destroy_instance_must_complete_before_engine_exit(self):
         log = log_text("vulkan")
