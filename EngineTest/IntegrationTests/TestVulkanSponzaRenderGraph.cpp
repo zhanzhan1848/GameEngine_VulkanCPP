@@ -553,8 +553,12 @@ bool TestVulkanSponzaRenderGraph::Initialize() {
     auto* audit = upload_audit::active;
     const auto loadStart = upload_audit::Start(audit);
     if (!LoadSponzaScene()) {
-        std::cerr << "[Part30.4] LoadSponzaScene failed" << std::endl;
-        return false;
+        PRIMAL_LOG_STREAM(Error, "Render") << "[Part30.4] LoadSponzaScene failed" << std::endl;
+        // AppKit terminates directly on a failed Initialize, and the desktop
+        // runner otherwise returns zero. Release the live window and device
+        // here and propagate failure to the fixture.
+        Shutdown();
+        std::exit(2);
     }
     if (audit) {
         audit->begin = auditBegin;
@@ -8738,6 +8742,13 @@ void TestVulkanSponzaRenderGraph::Shutdown() {
             pipeline_.reset();
         }
         std::cerr << "[Part35.7] pipeline_ done" << std::endl;
+    }
+
+    // The scene owns the merged SDF. Release it after its pipeline
+    // consumers and before the device and garbage collector go away.
+    if (offlineSDFMerger_ && device_ && !device_->IsDeviceRemoved()) {
+        delete offlineSDFMerger_;
+        offlineSDFMerger_ = nullptr;
     }
 
     // T4.6.5 part 38: shutdown particle system AFTER pipeline (which consumes
