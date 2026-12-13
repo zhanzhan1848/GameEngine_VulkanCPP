@@ -2965,8 +2965,9 @@ int VerbSelftestEvents()
     // 崩溃快照（L2）：快照应包含最近日志（异步队列之外，发射线程同步发布）。
     u32 snapLen = 0;
     const void* snap = ::primal::engine_dll::diag::GetCrashSnapshot(&snapLen);
-    bool snapOk = snap != nullptr && snapLen > 4
-        && std::strstr(static_cast<const char*>(snap) + 4, "file sink line") != nullptr; // +4 跳过长度头
+    constexpr u32 maxSnapshot = 64 * 1024;
+    bool snapOk = snap != nullptr && snapLen > 4 && snapLen <= maxSnapshot &&
+        std::string_view(static_cast<const char*>(snap) + 4, snapLen - 4).find("file sink line") != std::string_view::npos;
     if (!snapOk)
     {
         PrintError("ENGINE_ERROR", "崩溃快照未包含最近日志", "检查 PublishCrashSnapshot 链路");

@@ -112,6 +112,25 @@ def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str
     if suite != "lights":
         markers.append("[WorldBounceReference] grid=30x17 cosine_samples=256 ")
     unmet.extend("missing " + marker for marker in markers if marker not in log)
+    # Draining the ownership ledger precedes device teardown. A Player
+    # crashing inside vkDestroyInstance may already have every frame receipt.
+    shutdown = []
+    if backend == "vulkan":
+        shutdown.extend(("[P1VulkanExit] completed=messenger", "[P1VulkanExit] completed=instance",
+                         "[P1PlayerExit] completed=engine"))
+    shutdown.append("[player] clean exit")
+    previous = log.rfind("[P1Player] ")  # The final receipt is verified as drained below.
+    for marker in shutdown:
+        # The native Windows player uses bare stderr for some exit markers,
+        # while the macOS build includes PRIMAL log prefixes.
+        matches = list(re.finditer(r"^(?:\[PRIMAL:INFO\]\[(?:RHI|Player)\] )?" +
+                                   re.escape(marker) + r"$", log, re.MULTILINE))
+        if len(matches) != 1:
+            unmet.append(f"missing or duplicated shutdown marker: {marker}")
+        elif matches[0].start() <= previous:
+            unmet.append(f"out-of-order shutdown marker: {marker}")
+        else:
+            previous = matches[0].start()
     lines = re.findall(r"\[P1Player\] ([^\r\n]+)", log)
     expected_events = [(EVENTS[0], 0), (EVENTS[1], 1)]
     expected_events.extend(("switch_completed", WARMUP + index + 1) for index in range(STEPS * cycles))

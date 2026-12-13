@@ -45,6 +45,11 @@ def log_text(backend="metal", case="both", entry="internal", suite="room"):
                 stats.update(live=0, bytes=0)
             row.update({owner + "_" + k: v for k, v in stats.items()})
         lines.append("[P1Player] " + " ".join(f"{k}={v}" for k, v in row.items()))
+    if backend == "vulkan":
+        lines.extend(("[PRIMAL:INFO][RHI] [P1VulkanExit] completed=messenger",
+                      "[PRIMAL:INFO][RHI] [P1VulkanExit] completed=instance",
+                      "[P1PlayerExit] completed=engine"))
+    lines.append("[player] clean exit")
     return "\n".join(lines) + "\n"
 
 
@@ -53,7 +58,8 @@ def cycle_log(backend, entry, steps=16):
     end = last + 40
     lines = log_text(backend, entry=entry).replace("rendered=40", f"rendered={end}").splitlines()
     template = next(line for line in lines if "event=first_completed " in line)
-    result = [line for line in lines if "[P1Player]" not in line]
+    first = next(i for i, line in enumerate(lines) if "[P1Player]" in line)
+    result = lines[:first]
     generation = 0
     events = [("initialized", 0), ("first_completed", 1)]
     events.extend(("switch_completed", frame) for frame in range(9, last + 1))
@@ -77,6 +83,7 @@ def cycle_log(backend, entry, steps=16):
         if event != "drained" and steps == 16:
             data["pool_generation"] = generation
         result.append("[P1Player] " + " ".join(f"{k}={v}" for k, v in data.items()))
+    result.extend(lines[first + len(player.EVENTS):])
     return "\n".join(result) + "\n"
 
 
@@ -145,6 +152,28 @@ class TestP1Player(unittest.TestCase):
                     receipt = self.parse(log_text(backend, case, entry), backend, case, entry)
                     self.assertEqual(receipt["sc_fallback"], backend == "metal" and case in ("SC", "both"))
                     self.assertEqual(receipt["snapshots"]["drained"]["completed"], 40)
+
+    def test_exit_must_follow_drain_once(self):
+        clean = "[player] clean exit"
+        for backend in player.API:
+            log = log_text(backend)
+            missing = log.replace(clean, "")
+            for invalid in (missing, missing + clean + " failed", log + clean, clean + "\n" + missing):
+                with self.subTest(backend=backend, end=invalid[-54:]), self.assertRaisesRegex(ValueError, "shutdown marker"):
+                    self.parse(invalid, backend)
+
+    def test_vulkan_destroy_instance_must_complete_before_engine_exit(self):
+        log = log_text("vulkan")
+        messenger, instance, engine, clean = log.splitlines()[-4:]
+        self.parse(log.replace(engine, "[PRIMAL:INFO][Player] " + engine), "vulkan")
+        # A crash between messenger and instance destruction still leaves
+        # a complete frame ledger, including the final drain receipt.
+        for tail in ((messenger,), (instance, engine, clean), (messenger, engine, clean),
+                     (messenger, instance, clean), (messenger, instance, engine, engine, clean),
+                     (instance, messenger, engine, clean), (messenger, engine, instance, clean),
+                     (messenger, instance, clean, engine)):
+            with self.subTest(tail=tail), self.assertRaisesRegex(ValueError, "shutdown marker"):
+                self.parse(log[:log.index(messenger)] + "\n".join(tail) + "\n", "vulkan")
 
     def test_room_cycle_requires_all_fences_switches_and_restoration(self):
         path = self.root / "log"

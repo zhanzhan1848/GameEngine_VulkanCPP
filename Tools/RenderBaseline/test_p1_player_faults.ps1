@@ -27,6 +27,11 @@ function Get-WinEvent([string]$LogName, [string]$FilterXPath) {
         'denied' { throw [UnauthorizedAccessException]::new() }
         'none' { return }
         'error' { throw 'private' }
+        'malformed' {
+            $record = New-FakeEvent $scope.Player $scope.StartUtc
+            Add-Member -InputObject $record -MemberType ScriptMethod -Name ToXml -Force -Value { '<private' }
+            return $record
+        }
     }
     # Deliberately bypass the native filter to exercise the second check.
     New-FakeEvent 'C:\other\PrimalPlayer.exe' $scope.StartUtc
@@ -44,15 +49,25 @@ foreach ($token in "Provider[@Name='Application Error']", 'EventID=1000',
          ('Data[@Name=''AppPath'']="' + $scope.Player + '"')) {
     if (-not $mock.filter.Contains($token)) { throw 'Missing native query restriction' }
 }
-if ($report.status -ne 'matched' -or $report.faults.Count -ne 2) { throw 'Fault isolation failed' }
+if ($report.status -ne 'matched' -or $report.faults.Count -ne 2 -or
+    $report.stage -ne 'complete' -or $report.exception_type) { throw 'Fault isolation failed' }
 if (($report | ConvertTo-Json -Depth 4) -match 'private|checkout|AppPath|ModulePath') { throw 'Unexpected path disclosure' }
 $first = $report.faults[0]
 if ($first.ProcessId -ne 18 -or $first.ModuleName -ne 'example.dll' -or $first.ModuleVersion -ne '1.2.3.4' -or
     $first.ExceptionCode -ne 'c0000005' -or $first.FaultingOffset -ne '0000000000012345') { throw 'Fault metadata lost' }
-foreach ($case in @{none='no_match';denied='permission_denied';error='unavailable'}.GetEnumerator()) {
+foreach ($case in @{none='no_match';denied='permission_denied';error='unavailable';malformed='unavailable'}.GetEnumerator()) {
     $mock.mode = $case.Key
-    if ((& $helper @scope).status -ne $case.Value) { throw "Unexpected status for $($case.Key)" }
+    $report = & $helper @scope
+    if ($report.status -ne $case.Value -or $report.faults.Count) { throw "Unexpected status for $($case.Key)" }
+    $expected = if ($case.Key -eq 'none') { 'complete' } elseif ($case.Key -eq 'malformed') { 'decode' } else { 'query' }
+    if ($report.stage -ne $expected -or ([bool]$report.exception_type -ne ($case.Key -ne 'none'))) {
+        throw "Missing failure stage or exception type for $($case.Key)"
+    }
+    if (($report | ConvertTo-Json -Depth 4) -match 'private|checkout|AppPath|ModulePath') { throw 'Leaked error text' }
 }
 $scope.Player = 'PrimalPlayer.exe'
-if ((& $helper @scope).status -ne 'invalid_scope' -or $mock.calls -ne 4) { throw 'Unscoped event access' }
+$report = & $helper @scope
+if ($report.status -ne 'invalid_scope' -or $report.stage -ne 'scope' -or $mock.calls -ne 5) {
+    throw 'Unscoped event access'
+}
 'Player application fault diagnostics passed'

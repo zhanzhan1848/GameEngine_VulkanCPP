@@ -291,6 +291,7 @@ private:
     u32 transferQueueFamily_{UINT32_MAX};
 
     VkDebugUtilsMessengerEXT debugMessenger_{VK_NULL_HANDLE};
+    PFN_vkDestroyDebugUtilsMessengerEXT destroyDebugMessenger_{nullptr};
     PFN_vkSetDebugUtilsObjectNameEXT vkSetDebugUtilsObjectName_{nullptr};
 
     // === Memory subsystem ===

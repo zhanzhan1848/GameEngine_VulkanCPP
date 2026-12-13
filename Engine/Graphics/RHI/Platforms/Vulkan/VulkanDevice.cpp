@@ -318,6 +318,8 @@ void VulkanDevice::shutdownImpl() {
         trace("messenger");
     }
     if (instance_ != VK_NULL_HANDLE) {
+        if (option && std::strcmp(option, "1") == 0)
+            PRIMAL_LOG_STREAM(Info, "RHI") << "[P1VulkanExit] begin=instance" << std::endl;
         destroyInstance();
         trace("instance");
     }
@@ -1520,10 +1522,16 @@ bool VulkanDevice::setupDebugMessenger() {
     ci.pfnUserCallback = debugCallback;
     ci.pUserData = nullptr;
 
-    if (fn(instance_, &ci, nullptr, &debugMessenger_) != VK_SUCCESS) {
+    // Resolve the pair before creating the child object. The destroy
+    // dispatch must still be available when the device is already gone.
+    const auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"));
+    if (!destroy || fn(instance_, &ci, nullptr, &debugMessenger_) != VK_SUCCESS) {
         debugMessenger_ = VK_NULL_HANDLE;
         return false;
     }
+
+    destroyDebugMessenger_ = destroy;
 
     // 顺手加载 vkSetDebugUtilsObjectNameEXT(资源 label,给 VulkanBuffer/VulkanTexture 用)
     vkSetDebugUtilsObjectName_ = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
@@ -1535,11 +1543,9 @@ bool VulkanDevice::setupDebugMessenger() {
 
 void VulkanDevice::teardownDebugMessenger() {
     if (debugMessenger_ == VK_NULL_HANDLE) return;
-    auto fn = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
-        vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"));
-    if (fn) {
-        fn(instance_, debugMessenger_, nullptr);
-    }
+    destroyDebugMessenger_(instance_, debugMessenger_, nullptr);
+    destroyDebugMessenger_ = nullptr;
+    vkSetDebugUtilsObjectName_ = nullptr;
     debugMessenger_ = VK_NULL_HANDLE;
 }
 

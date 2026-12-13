@@ -723,12 +723,29 @@ jobs:
               $rc = $LASTEXITCODE
             } finally {
               $ended = [DateTime]::UtcNow
+              $faultFile = Join-Path $out "$api-application-errors.json"
+              $faultStage = 'invoke'
               try {
-                $faults = & ./Tools/RenderBaseline/p1_player_faults.ps1 -Player $player -StartUtc $started -EndUtc $ended
-                $faultFile = Join-Path $out "$api-application-errors.json"
-                [IO.File]::WriteAllText($faultFile, ($faults | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+                $helper = Join-Path $repo 'Tools/RenderBaseline/p1_player_faults.ps1'
+                $faults = & $helper -Player $player -StartUtc $started -EndUtc $ended
+                $faultStage = 'serialize'
+                $faultJson = ConvertTo-Json -InputObject $faults -Depth 4
               } catch {
-                Write-Warning "P1 Player $api fault diagnostics unavailable"
+                # Invocation can fail before the helper runs (for example a restricted host).
+                # Do not export exception messages, paths, full event data or environment values.
+                $faults = [ordered]@{
+                  status='unavailable'; stage=$faultStage; exception_type=$_.Exception.GetType().Name
+                  start_utc=$started.ToString('o'); end_utc=$ended.ToString('o'); faults=@()
+                }
+                $faultJson = ConvertTo-Json -InputObject $faults -Depth 4
+              }
+              try {
+                [IO.File]::WriteAllText($faultFile, $faultJson, [Text.UTF8Encoding]::new($false))
+                if ($faults.status -notin 'matched','no_match') {
+                  Write-Warning "P1 Player $api fault status=$($faults.status) stage=$($faults.stage) type=$($faults.exception_type)"
+                }
+              } catch {
+                Write-Warning "P1 Player $api fault status=unavailable stage=write type=$($_.Exception.GetType().Name)"
               }
             }
             # Record the DXIL and binding evidence even on a failed image gate.
