@@ -402,8 +402,8 @@ static bool InspectEmptyD3D12Visibility(RHIDeviceBase& device, const GPUDrivenDr
 // T4.6.5 part 18 — first runtime exercise of the full Nanite visibility
 // pipeline on Vulkan. Builds a synthetic scene (1 sphere via create_sphere_mesh
 // → cluster::create → RenderProxy → RenderScene → RenderSceneSnapshot), then
-// runs cull.Execute (8-stage GPU culling with ForcePassAll=true to bypass HZB
-// occlusion) + gpuDraw.Execute (meshlet binning + VisibilityBuffer raster).
+// prepares the live meshlet map, runs culling with HZB occlusion, then
+// runs gpuDraw.Execute (meshlet binning + VisibilityBuffer raster).
 // Verifies indirect_args_buffer is non-zero (≥1 draw call enqueued) and that
 // the whole path completes with zero validation errors.
 //
@@ -413,7 +413,7 @@ static bool InspectEmptyD3D12Visibility(RHIDeviceBase& device, const GPUDrivenDr
 //   3. cluster::create({geom_id}, entity)        ← registers resource with manager
 //   4. snapshot.Rebind(scene)                     ← walks proxies, reads cluster data
 //   5. gpuDraw.Initialize + cull.Initialize + cross-wire
-//   6. snapshot.UploadToGPUBuffers
+//   6. gpuDraw.TryUpdateGeometryData + snapshot.UploadToGPUBuffers
 //   7. cull.Execute + gpuDraw.Execute
 
 static TestResult TestGPUCullingPageDraw(RHIPlatform platform, bool instanceStride = false) {
@@ -537,9 +537,7 @@ static TestResult TestGPUCullingPageDraw(RHIPlatform platform, bool instanceStri
 
     // 6b. Depth texture + HZBSystem for occlusion culling.
     // 256×256 matches Test 1 dimensions. Camera at z=5 with sphere radius=1
-    // fills the near field; clearing depth to 0.5 means "geometry at mid-depth
-    // is visible everywhere" → HZB mip chain reports full visibility → sphere
-    // passes the occlusion test in Stage5.
+    // fills the near field. Clear to the far plane so Stage5 sees no occluder.
     constexpr u32 kDepthW = 256, kDepthH = 256;
     TextureDesc depthDesc{
         {kDepthW, kDepthH, 1}, 1, 1,
@@ -588,12 +586,17 @@ static TestResult TestGPUCullingPageDraw(RHIPlatform platform, bool instanceStri
     cull.SetHZBSystem(&hzb);      // wire HZB texture to descriptor slot 8
     gpuDraw.SetCullingPipeline(&cull);
 
+    // Match StandardRenderPipeline's full-rebind order. Without this map,
+    // the first cull uses fallback bounds and skips the Stage5 dispatch.
+    TEST_ASSERT(gpuDraw.TryUpdateGeometryData(snap, true) && gpuDraw.GetCullingMeshletCount(snap) > 0,
+                "Current meshlets and cluster map required before HZB culling");
+
     // 8. Execute: snapshot upload → cull → draw.
     CommandBufferHandle cmd = fx.base->CreateCommandBuffer(CommandQueueType::Graphics);
     RHICommandBuffer* vcmd = rhi::GetCommandBuffer(cmd);
     TEST_ASSERT(vcmd && vcmd->Reset() && vcmd->Begin(), "Begin");
 
-    snap.UploadToGPUBuffers(vcmd);
+    TEST_ASSERT(snap.UploadToGPUBuffers(vcmd), "Upload page fixture snapshot");
 
     // Render-pass clear depth to 1.0 (far plane = "no occluders present"),
     // then build HZB. HZB stores closest-geometry depth per tile; with depth

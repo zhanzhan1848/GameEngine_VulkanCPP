@@ -14,8 +14,9 @@ For each local API, <api>-aa contains cal/freeze.json and blind/report.json.
 Supply <api>-aa-sha256 from the original pre-candidate freeze receipt.
 Use trusted local captures. This checks consistency, not GitHub authenticity,
 binary provenance, linear/reference quality, Windows timing or release readiness.
-Both D3D12 captures need dxil-manifest.json and twin-audit.json. Replay checks
-the recorded DXC tables against submitted reads without rerunning DXC.
+D3D12 Player and Sponza need dxil-manifest.json and twin-audit.json. The
+D3D12 page fixture also needs page-audit.json for the same page-draw.log.
+Replay checks serialized DXC tables against submissions without rerunning DXC.
 """
 from __future__ import annotations
 
@@ -35,7 +36,7 @@ if not __package__:
 from Testing.DynamicGI import verify_p1_timing as timing
 from Tools.RenderBaseline import (aggregate, check_p1_sc_release, check_p1_switch_time, check_page_draw, expected_matrix,
                                   p1_fault_recovery as faults, p1_history_replay as history, p1_image_aa,
-                                  d3d12_twin_audit as twin, p1_sc_readback,
+                                  d3d12_page_audit as page, d3d12_twin_audit as twin, p1_sc_readback,
                                   run_p1_native as native, run_p1_player as player,
                                   run_p1_recreate as recreate, run_p1_stress as stress, run_p1_windows_sponza as win)
 from Tools.RenderBaseline.webgpu_receipt import load_p1_browser_json
@@ -128,6 +129,49 @@ def image(folder, api, case, run, log):
     return result, stress.read_ppm(verify_file(folder / "frame.ppm", photo["sha256"]), extent)
 
 
+def page_reflections(products):
+    # Compare only shared products. The serialized bindings and DXC dump digest
+    # are observations from CI. Replaying them does not regenerate the dump.
+    return {name: hashlib.sha256(json.dumps(product, sort_keys=True).encode()).hexdigest()
+            for name, product in products.items() if name in page.SEQUENCE}
+
+
+def replay_page(root, log, log_sha256):
+    """Replay the page collector's serialized DXC tables and verify its complete dispatch list."""
+    receipt = root / "page-audit.json"
+    report = load(receipt)
+    require(report.get("status") == "observed" and "error" not in report,
+            f"D3D12 page audit failed: {report.get('error', 'unobserved')}")
+    require(report["scope"] == "D3D12 Nanite page compute submissions" and
+            report["log_sha256"] == log_sha256, "wrong D3D12 page audit scope or log SHA-256")
+    require(re.fullmatch("[a-f0-9]{64}", report["manifest_sha256"]) and
+            isinstance(report["compiler"], str) and report["compiler"].strip(), "invalid page DXC identity")
+    products = report["reflections"]
+    require(isinstance(products, dict) and set(products) == set(page.SEQUENCE), "incomplete or extra page reflections")
+    index, inventory = {}, {}
+    for name, product in products.items():
+        stage, size, fingerprint, sha = (product[k] for k in ("stage", "bytes", "fnv64", "sha256"))
+        require(stage == "CS" and type(size) is int and size > 0 and
+                type(fingerprint) is int and 0 <= fingerprint < 2**64 and
+                re.fullmatch("[a-f0-9]{64}", sha) and re.fullmatch("[a-f0-9]{64}", product["dump_sha256"]),
+                f"invalid page DXIL identity for {name}")
+        twin.validate_bindings(product["bindings"])
+        index.setdefault((stage, size, fingerprint), []).append((name, sha))
+        inventory[name] = dict(stage=stage, bytes=size, fnv64=fingerprint, sha256=sha)
+
+    def resolve(stage, size, fingerprint):
+        name, _ = twin.match_product(index, stage, size, fingerprint)
+        return name, products[name]["bindings"]
+
+    rows = page.inspect(log, resolve)
+    match(rows, report["dispatches"], "D3D12 page dispatch replay")
+    return dict(report_sha256=native.digest(receipt), log_sha256=log_sha256,
+                manifest_sha256=report["manifest_sha256"], compiler=report["compiler"],
+                shader_inputs=inventory, page_reflections=page_reflections(products),
+                dispatches=len(rows), fences=len({row["fence"] for row in rows}),
+                reflection_recomputed=False)
+
+
 def record_twin_log(logs, root, path, original, env, psos=None):
     # Derive each expected path from the case matrix, never from the twin report.
     modes = ("EXACT_GI", "EXACT_NANITE", "TWIN_AUDIT", "STABLE_TABLES")
@@ -189,7 +233,9 @@ def replay_twin(root, logs, shaders):
         uses += replay["counts"]["exact_uses"]
     require(used == set(products), "unreferenced DXIL reflection")
     return dict(report_sha256=native.digest(receipt), manifest_sha256=report["manifest_sha256"],
-                logs=len(logs), products=len(used), exact_rows=rows, exact_uses=uses, reflection_recomputed=False)
+                compiler=report["dxc"], page_reflections=page_reflections(products),
+                logs=len(logs), products=len(used), exact_rows=rows,
+                exact_uses=uses, reflection_recomputed=False)
 
 
 def player_job(root, api, label, case, suite, entry, run, windows, twin_logs):
@@ -282,6 +328,13 @@ class Audit:
         if self.identities.setdefault(key, value) != value:
             self.gap(where, f"inconsistent {key}")
 
+    def bind_dxil(self, proof, shaders, where):
+        self.bind("DXC manifest", proof["manifest_sha256"], where)
+        self.bind("DXC compiler", proof["compiler"], where)
+        self.bind("D3D12 page shaders", {name: shaders[name] for name in set(page.SEQUENCE)}, where)
+        for name, digest in proof["page_reflections"].items():
+            self.bind(f"DXC reflection for {name}", digest, where)
+
     def group(self, key, api, role, sub=""):
         require(self.paths.get(key), f"missing {key} evidence")
         root = (self.base / self.paths[key] / sub).resolve()
@@ -304,12 +357,17 @@ class Audit:
         require(role in ("windows", "timing") or r["backend"] == api, "wrong backend")
         require(re.fullmatch("[0-9a-f]{64}", r["binary_sha256"]), "invalid binary hash")
         if role == "page":
-            log = verify_file(root / "page-draw.log", r["log_sha256"]).read_text(encoding="utf-8", errors="replace")
+            raw = (root / "page-draw.log").read_bytes()
+            require(hashlib.sha256(raw).hexdigest() == r["log_sha256"], "page-draw.log SHA-256 mismatch")
+            log = raw.decode("utf-8-sig", errors="replace")
             require(win.GPU.fullmatch(r["adapter"]) if api == "d3d12" else r["adapter"] == MAC, "page adapter")
             require(r.get("status") == "observed", "collector rejected page draw")
             check_page_draw.verify(log, r["exit_code"], api, r["adapter"])
             if api == "d3d12":
                 match(native.d3d12_validation(log), r["info_queue"], "page InfoQueue")
+                proof = replay_page(root, log, r["log_sha256"])
+                self.inputs[where]["page_audit"] = proof
+                self.bind_dxil(proof, proof["shader_inputs"], where)
             return
         require(r["phase"] == "P1", "unexpected phase")
         scopes = dict(images="native_sponza_rgb8", cycles="native_sponza_switch_stress",
@@ -531,7 +589,7 @@ class Audit:
         if api == "d3d12":
             proof = replay_twin(root, twin_logs, shaders)
             self.inputs[where]["exact_reads"] = proof
-            self.bind("DXC manifest", proof["manifest_sha256"], where)
+            self.bind_dxil(proof, shaders, where)
 
     def run(self):
         with self.checking("ci"):

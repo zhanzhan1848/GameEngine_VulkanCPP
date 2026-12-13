@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from Tools.RenderBaseline import check_p1_pc as pc, test_d3d12_twin_audit as reads
+from Tools.RenderBaseline import check_p1_pc as pc, test_d3d12_page_audit as compute, test_d3d12_twin_audit as reads
 from Tools.RenderBaseline import test_check_page_draw as pages, test_p1_stress as stress, test_render_baseline as baseline
 
 
@@ -90,17 +90,96 @@ class PCProof(unittest.TestCase):
             pc.image(self.root, "metal", "A", run, marker)
         self.assertNotIn("SHA-256", str(exc.exception))
 
-    def test_windows_status_keeps_both_source_checks_and_exact_output_paths(self):
+    def page_fixture(self):
         adapter = "NVIDIA GeForce GTX 1060 6GB"
         path = self.root / "page-draw.log"
-        path.write_text(pages.fixture().replace("adapter=GPU", "adapter=" + adapter), encoding="utf-8")
+        log = pages.fixture().replace("adapter=GPU", "adapter=" + adapter) + "\n" + compute.sample()
+        path.write_bytes(log.replace("\n", "\r\n").encode())
         r = dict(sha=self.sha, backend="d3d12", adapter=adapter, exit_code=0, status="observed",
                  info_queue=pc.native.d3d12_validation(path.read_text()),
                  log_sha256=pc.native.digest(path), binary_sha256="a" * 64,
                  tracked_changes=[], untracked_sources=[], worktree_status=["?? out/", "?? ci-out/"], worktree_dirty=True)
         self.put("report.json", r)
+        reflections = {}
+        for i, name in enumerate(sorted(set(pc.page.SEQUENCE)), 1):
+            _, entries = compute.resolve("CS", i, i)
+            reflections[name] = dict(stage="CS", bytes=i, fnv64=i, sha256=f"{i:064x}", dump_sha256="f" * 64,
+                                     bindings=[dict(e, name=f"slot{j}") for j, e in enumerate(entries)])
+        receipt = dict(status="observed", scope="D3D12 Nanite page compute submissions", log_sha256=r["log_sha256"],
+                       compiler="DXC", manifest_sha256="b" * 64, reflections=reflections,
+                       dispatches=pc.page.inspect(log, compute.resolve))
+        self.put("page-audit.json", receipt)
+        return r, receipt
+
+    def replay_page(self):
         a = pc.Audit(self.put("manifest.json", {"d3d12-page": "."}), self.sha)
         a.group("d3d12-page", "d3d12", "page")
+        return a
+
+    def test_page_replays_submissions_and_links_windows_inventory(self):
+        r, receipt = self.page_fixture()
+        audit = self.replay_page()
+        proof = audit.inputs["d3d12-page"]["page_audit"]
+        self.assertEqual((proof["dispatches"], proof["fences"], len(proof["shader_inputs"])), (28, 17, 9))
+        self.assertFalse(proof["reflection_recomputed"])
+        self.assertEqual(proof["log_sha256"], r["log_sha256"])
+        self.assertEqual(proof["report_sha256"], pc.native.digest(self.root / "page-audit.json"))
+        scene = deepcopy(proof["shader_inputs"])
+        scene[pc.page.CULL[5]]["sha256"] = "e" * 64
+        other = deepcopy(receipt["reflections"][pc.page.CULL[5]])
+        other["bindings"].pop()
+        shared = pc.page_reflections({pc.page.CULL[5]: other})
+        audit.bind_dxil(dict(proof, compiler="other", manifest_sha256="c" * 64, page_reflections=shared), scene, "scene")
+        self.assertEqual({g["reason"] for g in audit.gaps}, {"inconsistent " + s for s in (
+            "DXC manifest", "DXC compiler", "D3D12 page shaders", "DXC reflection for " + pc.page.CULL[5])})
+
+    def test_page_requires_matched_positive_audit_and_valid_reflection(self):
+        _, original = self.page_fixture()
+        (self.root / "page-audit.json").unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.replay_page()
+        for label, change in (
+                ("failed", lambda d: d.update(status="failed", error="incomplete submitted CS trace")),
+                ("error", lambda d: d.update(error="rejected")), ("wrong scope", lambda d: d.update(scope="other")),
+                ("stale", lambda d: d.update(log_sha256="f" * 64)),
+                ("bad manifest", lambda d: d.update(manifest_sha256="invalid")),
+                ("missing row", lambda d: d["dispatches"].pop(8)),
+                ("false fence", lambda d: d["dispatches"][8].update(fence=2)),
+                ("extra", lambda d: d["reflections"].update(extra={})),
+                ("missing", lambda d: d["reflections"].pop(pc.page.CULL[5])),
+                ("bad CS", lambda d: d["reflections"][pc.page.COPY].update(stage="PS")),
+                ("dump", lambda d: d["reflections"][pc.page.COPY].update(dump_sha256="")),
+                ("wrong SHA", lambda d: d["reflections"][pc.page.COPY].update(sha256="not-a-sha")),
+                ("boolean size", lambda d: d["reflections"][pc.page.COPY].update(bytes=True)),
+                ("empty compiler", lambda d: d.update(compiler=" ")),
+                ("wrong bytecode", lambda d: d["reflections"][pc.page.COPY].update(fnv64=12345)),
+                ("malformed", lambda d: d["reflections"][pc.page.COPY]["bindings"][0].update(name="")),
+                ("wrong slot", lambda d: d["reflections"][pc.page.COPY]["bindings"][0].update(first=4))):
+            receipt = deepcopy(original)
+            change(receipt)
+            self.put("page-audit.json", receipt)
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                self.replay_page()
+
+    def test_page_rehash_cannot_hide_missing_stage_or_invalid_draw(self):
+        r, receipt = self.page_fixture()
+        path = self.root / "page-draw.log"
+        original = path.read_bytes()
+        stage = receipt["dispatches"][8]["pso"]
+        marker = f"[P1PageCS] cs pso={stage} ".encode()
+        for before, after in ((marker, b"missing "), (b"end dispatches=28", b"end dispatches=27"),
+                              (b"visible=0", b"visible=392")):
+            self.assertIn(before, original)
+            path.write_bytes(original.replace(before, after, 1))
+            digest = pc.native.digest(path)
+            self.put("report.json", dict(r, log_sha256=digest))
+            self.put("page-audit.json", dict(receipt, log_sha256=digest))
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                self.replay_page()
+
+    def test_windows_status_keeps_both_source_checks_and_exact_output_paths(self):
+        r, _ = self.page_fixture()
+        a = self.replay_page()
         self.assertEqual(a.gaps, [])
         self.assertEqual(a.inputs["d3d12-page"]["worktree_status"], r["worktree_status"])
         self.assertTrue(pc.clean_source(dict(r, worktree_dirty=False, worktree_status=[]), True))
