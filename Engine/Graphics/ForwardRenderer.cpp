@@ -204,9 +204,10 @@ bool ForwardRenderer::Initialize(rhi::RHIDeviceBase* device) {
     globalDescriptorSetLayout_ = device->CreateDescriptorSetLayout(globalLayoutDesc);
 
     // 5. Create Per-Object Descriptor Set Layout (Set 1)
-    // Binding 0: PerObjectData (Dynamic Uniform Buffer)
+    // Metal binds the vertex buffer directly at [[buffer(10)]]. The other
+    // backends number the per-object uniform within descriptor set 1.
     utl::vector<rhi::DescriptorSetLayoutBinding> perObjectBindings(1);
-    perObjectBindings[0].binding = 0; // Binding 0 within Set 1 for Dawn/WebGPU
+    perObjectBindings[0].binding = device->GetPlatform() == rhi::RHIPlatform::Metal ? PER_OBJECT_BINDING : 0u;
     perObjectBindings[0].descriptorType = rhi::DescriptorType::UniformBufferDynamic;
     perObjectBindings[0].descriptorCount = 1;
     perObjectBindings[0].stageFlags = rhi::ShaderStage::Vertex;
@@ -829,9 +830,9 @@ bool ForwardRenderer::Initialize(rhi::RHIDeviceBase* device) {
 
         rhi::WriteDescriptorSet writePerObject;
         writePerObject.dstSet = perObjectDescriptorSets_[i];
-        writePerObject.dstBinding = bypassProd ? 0 : PER_OBJECT_BINDING;
-        writePerObject.descriptorType = rhi::DescriptorType::UniformBufferDynamic;
-        writePerObject.descriptorCount = 1;
+        writePerObject.dstBinding = perObjectBindings[0].binding;
+        writePerObject.descriptorType = perObjectBindings[0].descriptorType;
+        writePerObject.descriptorCount = perObjectBindings[0].descriptorCount;
         writePerObject.bufferInfo = &perObjectInfo;
 
         device->UpdateDescriptorSets(1, &writePerObject);

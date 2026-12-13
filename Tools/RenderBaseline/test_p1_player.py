@@ -46,7 +46,10 @@ def log_text(backend="metal", case="both", entry="internal", suite="room"):
             row.update({owner + "_" + k: v for k, v in stats.items()})
         lines.append("[P1Player] " + " ".join(f"{k}={v}" for k, v in row.items()))
     if backend == "vulkan":
-        lines.extend(("[PRIMAL:INFO][RHI] [P1VulkanExit] completed=messenger",
+        lines.extend(("[PRIMAL:INFO][RHI] [P1VulkanExit] completed=wait",
+                      "[PRIMAL:INFO][RHI] [P1VulkanExit] completed=device",
+                      "[PRIMAL:INFO][RHI] [P1VulkanExit] completed=messenger",
+                      "[PRIMAL:INFO][RHI] [P1VulkanExit] begin=instance",
                       "[PRIMAL:INFO][RHI] [P1VulkanExit] completed=instance",
                       "[P1PlayerExit] completed=engine"))
     lines.append("[player] clean exit")
@@ -164,14 +167,20 @@ class TestP1Player(unittest.TestCase):
 
     def test_vulkan_destroy_instance_must_complete_before_engine_exit(self):
         log = log_text("vulkan")
-        messenger, instance, engine, clean = log.splitlines()[-4:]
+        wait, device, messenger, begin, instance, engine, clean = log.splitlines()[-7:]
+        for marker in (wait, device, messenger, begin, instance):
+            for invalid in (log.replace(marker, ""), log.replace(marker, marker + "\n" + marker)):
+                with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "shutdown marker"):
+                    self.parse(invalid, "vulkan")
+        with self.assertRaisesRegex(ValueError, "shutdown marker"):
+            self.parse(log.replace(wait, "[VulkanDevice] Shutdown wait failed: -4"), "vulkan")
         self.parse(log.replace(engine, "[PRIMAL:INFO][Player] " + engine), "vulkan")
         # A crash between messenger and instance destruction still leaves
         # a complete frame ledger, including the final drain receipt.
-        for tail in ((messenger,), (instance, engine, clean), (messenger, engine, clean),
-                     (messenger, instance, clean), (messenger, instance, engine, engine, clean),
-                     (instance, messenger, engine, clean), (messenger, engine, instance, clean),
-                     (messenger, instance, clean, engine)):
+        for tail in ((messenger, begin), (begin, instance, engine, clean), (messenger, begin, engine, clean),
+                     (messenger, begin, instance, clean), (messenger, begin, instance, engine, engine, clean),
+                     (begin, instance, messenger, engine, clean), (messenger, begin, engine, instance, clean),
+                     (messenger, begin, instance, clean, engine)):
             with self.subTest(tail=tail), self.assertRaisesRegex(ValueError, "shutdown marker"):
                 self.parse(log[:log.index(messenger)] + "\n".join(tail) + "\n", "vulkan")
 

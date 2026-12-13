@@ -159,7 +159,43 @@ static void TestSubmissionTimeline() {
     assert(!queue.CompleteLatest(3, true));
 }
 
+static void TestCommittedReadback() {
+    FrameSlotCompletion slots;
+    FrameSlotReadback<u32> reads;
+    assert(!reads.Record(slots, 3, 3) && !reads.Take(slots, 3));
+    // An offscreen host waits on the submitted command itself. A missing
+    // frame-slot publisher must not prevent that host from reading safely.
+    assert(reads.Record(slots, 0, 3) && !reads.TakeAfterWait(0));
+    assert(reads.Commit(slots, 0, true) && !reads.Take(slots, 0));
+    assert(!reads.TakeAfterWait(2) && !reads.Record(slots, 0, 4));
+    assert(reads.TakeAfterWait(0) == 3 && !reads.TakeAfterWait(0));
+    assert(reads.Record(slots, 0, 4) && !reads.Commit(slots, 0, false));
+    assert(!reads.TakeAfterWait(0) && !reads.Record(slots, 0, 5));
+    assert(slots.Publish(0) && reads.Record(slots, 0, 393));
+    assert(!reads.Record(slots, 0, 394) && !reads.Take(slots, 0));
+    assert(reads.Commit(slots, 0, true) && !reads.Commit(slots, 0, true));
+    assert(!reads.Take(slots, 0) && !reads.Record(slots, 0, 395));
+    assert(slots.Publish(1) && !reads.Take(slots, 0));
+    assert(reads.Record(slots, 1, 12) && !reads.Commit(slots, 1, false));
+    assert(slots.Publish(1) && !reads.Take(slots, 1));
+    assert(reads.Record(slots, 1, 13));
+    reads.Cancel();
+    assert(!reads.Commit(slots, 1, true) && !reads.Record(slots, 1, 14));
+    assert(slots.Publish(1) && !reads.Take(slots, 1));
+    assert(reads.Record(slots, 1, 15) && !reads.Commit(slots, 2, true));
+    assert(slots.Publish(1) && !reads.Take(slots, 1));
+    assert(reads.Record(slots, 1, 16) && slots.Publish(1));
+    assert(!reads.Commit(slots, 1, true) && !reads.Take(slots, 1));
+    slots.Invalidate(); // a timeout is not a completion
+    assert(!reads.Take(slots, 0));
+    assert(slots.Publish(0) && !reads.Record(slots, 0, 396));
+    assert(reads.Take(slots, 0) == 393 && !reads.Take(slots, 0));
+    assert(reads.Record(slots, 0, 27) && reads.Commit(slots, 0, true));
+    assert(slots.Publish(0) && reads.Take(slots, 0) == 27);
+}
+
 int main() {
+    TestCommittedReadback();
     TestSubmissionTimeline();
     TestIndependentTimelinesAndReuse();
     TestBackingDedupAndOwnerAccounting();

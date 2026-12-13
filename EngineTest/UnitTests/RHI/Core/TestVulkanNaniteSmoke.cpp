@@ -669,13 +669,10 @@ static TestResult TestGPUCullingPageDraw(RHIPlatform platform, bool instanceStri
     vcmd = rhi::GetCommandBuffer(cmd);
     TEST_ASSERT(vcmd && vcmd->Reset() && vcmd->Begin(), "Begin readback");
 
-    ResourceBarrier toCopy{};
-    toCopy.resource = results.indirect_args_buffer;
-    toCopy.beforeState = ResourceState::UnorderedAccess;
-    toCopy.afterState = ResourceState::CopySource;
-    toCopy.subresource = 0xFFFFFFFF;
-    toCopy.queueFamily = 0xFFFFFFFF;
-    vcmd->InsertBarrier(&toCopy, 1);
+    // The smoke reads the indirect buffer even when culling diagnostics are
+    // disabled. This buffer dependency must not rely on a diagnostic copy.
+    vcmd->MemoryBarrier(PipelineStage::ComputeShader, PipelineStage::Transfer,
+                        AccessFlag::ShaderWrite, AccessFlag::TransferRead);
 
     vcmd->CopyBuffer(results.indirect_args_buffer, readback,
                      /*srcOffset=*/0, /*dstOffset=*/0, /*size=*/kIndirectArgsSize);

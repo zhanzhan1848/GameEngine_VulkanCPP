@@ -38,95 +38,51 @@ namespace {
     //   Vulkan: loads SPIR-V binary from Engine/Graphics/Vulkan/shaders/Nanite/<name>.spv
     //           via ShaderRegistry. No null terminator (VulkanShader rejects if
     //           size % 4 != 0 — padding bytes would break the SPIR-V parser).
-    std::vector<u8> LoadShaderBytecode(const char* shaderName, const char* entryPoint,
-                                       rhi::RHIDeviceBase* device) {
-        auto platform = device ? device->GetPlatform() : rhi::RHIPlatform::Metal;
-        if (platform == rhi::RHIPlatform::Dawn) {
+    utl::vector<u8> LoadShaderBytecode(const char* shaderName, const char* entryPoint,
+                                       rhi::RHIPlatform platform) {
 #ifdef __EMSCRIPTEN__
-            std::string fullName = std::string("Nanite/") + shaderName;
-            std::string src = dawn::LoadWGSL(fullName.c_str());
+        if (platform == rhi::RHIPlatform::Dawn) {
+            const std::string fullName = std::string("Nanite/") + shaderName;
+            const auto src = dawn::LoadWGSL(fullName.c_str());
             if (src.empty()) {
                 PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCullingPipeline] Failed to load WGSL shader: "
                           << shaderName << " (entry: " << entryPoint << ")" << std::endl;
                 return {};
             }
-            // +1 for null terminator: Dawn's ToWGPUStringView uses WGPU_STRLEN.
-            std::vector<u8> buffer(src.begin(), src.end());
-            buffer.push_back(0);
+            // Include the terminator for Dawn's WGPU_STRLEN string view.
+            utl::vector<u8> buffer(src.size() + 1);
+            std::memcpy(buffer.data(), src.c_str(), src.size() + 1);
             return buffer;
-#else
-            const auto path = utils::ShaderRegistry::ResolveShaderPath(
-                utils::ShaderRegistry::GetNaniteShaderPath(platform, shaderName));
-            std::ifstream file(path, std::ios::binary | std::ios::ate);
-            if (!file.is_open()) {
-                PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCullingPipeline] Failed to load WGSL shader: "
-                          << shaderName << " (entry: " << entryPoint << ")" << std::endl;
-                return {};
-            }
-            const std::streamsize size = file.tellg();
-            if (size <= 0) return {};
-            file.seekg(0, std::ios::beg);
-            // +1 for null terminator: Dawn's ToWGPUStringView uses WGPU_STRLEN,
-            // which calls strlen on the buffer. Without a null terminator the
-            // parser reads into adjacent memory and reports phantom errors.
-            std::vector<u8> buffer(static_cast<size_t>(size) + 1, 0);
-            if (!file.read(reinterpret_cast<char*>(buffer.data()), size)) return {};
-            return buffer;
+        }
 #endif
+        // DXIL has a separate container per entry. The other backends package
+        // the entire culling pipeline together.
+        std::string relative;
+        if (platform == rhi::RHIPlatform::D3D12) {
+            relative = utils::ShaderRegistry::GetNaniteShaderPath(
+                platform, std::string(shaderName) + "." + entryPoint);
+        } else if (platform == rhi::RHIPlatform::Vulkan || platform == rhi::RHIPlatform::Dawn) {
+            relative = utils::ShaderRegistry::GetNaniteShaderPath(platform, shaderName);
+        } else {
+            relative = std::string("EngineTest/shaders/") + shaderName + ".metal";
         }
-
-        if (platform == rhi::RHIPlatform::Vulkan || platform == rhi::RHIPlatform::D3D12) {
-            // A DXIL container is a single entry. An unqualified .cso may
-            // create a valid PSO which never writes this stage's outputs.
-            const std::string module = platform == rhi::RHIPlatform::D3D12
-                ? std::string(shaderName) + "." + entryPoint : shaderName;
-            const auto path = utils::ShaderRegistry::GetNaniteShaderPath(platform, module);
-            const std::array candidates{path, utils::ShaderRegistry::ResolveShaderPath(path)};
-
-            std::ifstream file;
-            std::string openedPath;
-            for (const auto& candidate : candidates) {
-                file.open(candidate, std::ios::binary | std::ios::ate);
-                if (file.is_open()) {
-                    openedPath = candidate;
-                    break;
-                }
-            }
-            if (!file.is_open()) {
-                PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCullingPipeline] Failed to load compute shader: "
-                          << shaderName << " (entry: " << entryPoint << ")"
-                          << "\n  tried: " << candidates[0]
-                          << "\n  tried: " << candidates[1] << std::endl;
-                return {};
-            }
-            const std::streamsize size = file.tellg();
-            if (size <= 0) return {};
-            file.seekg(0, std::ios::beg);
-            // Exact byte count — VulkanShader rejects SPIR-V whose size % 4 != 0.
-            std::vector<u8> bytecode(static_cast<size_t>(size));
-            if (!file.read(reinterpret_cast<char*>(bytecode.data()), size)) {
-                PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCullingPipeline] Failed to read compute shader: "
-                          << shaderName << " from " << openedPath << std::endl;
-                return {};
-            }
-            return bytecode;
-        }
-
-        // Metal path
-        const auto shaderPath = utils::ShaderRegistry::ResolveShaderPath(
-            std::string("EngineTest/shaders/") + shaderName + ".metal");
-        std::ifstream file(shaderPath, std::ios::binary | std::ios::ate);
+        const auto path = utils::ShaderRegistry::ResolveShaderPath(relative);
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
         if (!file.is_open()) {
-            PRIMAL_LOG_STREAM(Error, "Render") << "Failed to load shader: " << shaderName << std::endl;
+            PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCullingPipeline] Failed to load " << path
+                                              << " (entry: " << entryPoint << ")" << std::endl;
             return {};
         }
-
         const std::streamsize size = file.tellg();
         if (size <= 0) return {};
         file.seekg(0, std::ios::beg);
 
-        std::vector<u8> buffer(size);
-        if (!file.read(reinterpret_cast<char*>(buffer.data()), size)) return {};
+        // Only Dawn expects a trailing zero. Preserve exact SPIR-V and DXIL sizes.
+        utl::vector<u8> buffer(static_cast<size_t>(size) + (platform == rhi::RHIPlatform::Dawn), 0);
+        if (!file.read(reinterpret_cast<char*>(buffer.data()), size)) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[GPUCullingPipeline] Failed to read " << path << std::endl;
+            return {};
+        }
         return buffer;
     }
 }
@@ -280,11 +236,15 @@ bool GPUCullingPipeline::CreatePipelines() {
         {"stage7_build_indirect_commands", indirect_command_pipeline_},
     };
     static_assert(std::size(stages) == std::tuple_size_v<decltype(stage_shaders_)>);
+    // Keep a single revision across stages, including during a shader reload.
+    // A retry starts with a fresh read.
+    utl::vector<u8> code;
     for (u32 i = 0; i < std::size(stages); ++i) {
         if (!exact && (i == 2 || i == 3)) continue;
         const bool optional = !exact && i == 5; // checked before any HZB dispatch
         const auto& stage = stages[i];
-        const auto code = LoadShaderBytecode("GPUCullingPipeline", stage.entry, device_);
+        if (code.empty() || platform == rhi::RHIPlatform::D3D12)
+            code = LoadShaderBytecode("GPUCullingPipeline", stage.entry, platform);
         if (code.empty()) {
             if (optional) continue;
             return false;
@@ -527,8 +487,8 @@ void GPUCullingPipeline::Shutdown() {
             staging = rhi::handles::INVALID_RESOURCE;
         }
     }
-    indirect_readback_idx_ = 0;
-    indirect_readback_filled_ = 0;
+    indirect_readbacks_ = {};
+    indirect_sample_count_ = 0;
 
     // T4.6.5 part 30.2: tear down everything Execute() creates lazily. Without
     // this, culling_descriptor_sets_ + placeholder_meshlet_buffer_ +
@@ -602,6 +562,28 @@ bool GPUCullingPipeline::FitsDispatch(const RenderSceneSnapshot& snapshot) const
         << snapshot.GetClusterRefCount() << "/" << clusters
         << " instances=" << snapshot.GetInstanceCount() << "/" << instances;
     return false;
+}
+
+void GPUCullingPipeline::CommitIndirectReadback(u32 slot, bool submitted) {
+    if (device_) indirect_readbacks_.Commit(device_->FrameSlotCompletions(), slot, submitted);
+}
+
+void GPUCullingPipeline::CompleteIndirectReadbackAfterWait(u32 slot) {
+    if (const auto count = indirect_readbacks_.TakeAfterWait(slot))
+        ReadIndirectCount(slot, *count, true);
+}
+
+void GPUCullingPipeline::ReadIndirectCount(u32 slot, u32 sourceClusters, bool waited) {
+    const auto staging = indirect_readback_staging_[slot];
+    const auto* mapped = static_cast<const u32*>(device_->MapBuffer(staging));
+    if (!mapped) return;
+    if (indirect_sample_count_++ % 30 == 0) {
+        PRIMAL_LOG_STREAM(Info, "Render") << "[CullDiag] gpu_post_cull visible=" << mapped[1]
+            << "/" << sourceClusters << " vertex_count=" << mapped[0]
+            << " slot=" << slot << " waited=" << waited
+            << " serial=" << device_->FrameSlotCompletions().Serial(slot);
+    }
+    device_->UnmapBuffer(staging);
 }
 
 bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
@@ -684,26 +666,13 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
         }
     }
 
-    // T4.6.5 part 35.4: drain previous frame's indirect_args readback. We
-    // staged a copy last frame; the test loop's WaitForCompletion guarantees
-    // the GPU has finished, so the staging slot is safe to map.
-    if (vk_cull_diagnostics_enabled_ && device_->GetPlatform() == rhi::RHIPlatform::Vulkan &&
-        indirect_readback_filled_ >= 1 &&
-        execute_call_count_ >= 2) {
-        const u32 readSlot = (indirect_readback_idx_ + (3 - indirect_readback_filled_)) % 3;
-        if (indirect_readback_staging_[readSlot] != rhi::handles::INVALID_RESOURCE) {
-            const u32* mapped = static_cast<const u32*>(device_->MapBuffer(indirect_readback_staging_[readSlot]));
-            if (mapped) {
-                // Layout: [vertex_count, instance_count, first_vertex, first_instance]
-                static u32 visibleCounter = 0;
-                if ((visibleCounter++ % 30) == 0) {
-                    PRIMAL_LOG_STREAM(Info, "Render") << "[CullDiag] gpu_post_cull visible=" << mapped[1]
-                              << "/" << clusterCount
-                              << " vertex_count=" << mapped[0] << std::endl;
-                }
-                device_->UnmapBuffer(indirect_readback_staging_[readSlot]);
-            }
-        }
+    const auto& completions = device_->FrameSlotCompletions();
+    const auto staging = indirect_readback_staging_[bufferIndex];
+    const bool readback = vk_cull_diagnostics_enabled_ && device_->GetPlatform() == rhi::RHIPlatform::Vulkan &&
+                          staging != rhi::handles::INVALID_RESOURCE;
+    if (readback) {
+        if (const auto count = indirect_readbacks_.Take(completions, bufferIndex))
+            ReadIndirectCount(bufferIndex, *count, false);
     }
 
     // Publish host-written snapshot staging data. Snapshot destinations are
@@ -902,9 +871,8 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
 
     // Stage 6 writes the compact cluster IDs read by the vertex shader at
     // binding 5. DrawIndirect alone only covers the Stage 7 argument fetch.
-    const bool copyArgs = vk_cull_diagnostics_enabled_ && device_->GetPlatform() == rhi::RHIPlatform::Vulkan &&
-        current_frame_res.indirect_args_buffer != rhi::handles::INVALID_RESOURCE &&
-        indirect_readback_staging_[indirect_readback_idx_] != rhi::handles::INVALID_RESOURCE;
+    const bool copyArgs = readback && current_frame_res.indirect_args_buffer != rhi::handles::INVALID_RESOURCE &&
+                          indirect_readbacks_.Record(completions, bufferIndex, clusterCount);
     auto stages = rhi::PipelineStage::DrawIndirect | rhi::PipelineStage::VertexInput | rhi::PipelineStage::VertexShader;
     auto accesses = rhi::AccessFlag::IndirectCommandRead | rhi::AccessFlag::VertexAttributeRead | rhi::AccessFlag::ShaderRead;
     if (copyArgs) {
@@ -927,16 +895,10 @@ bool GPUCullingPipeline::Execute(rhi::RHICommandBuffer* cmdBuffer,
     //     results_.needs_readback = true;
     // }
 
-    // T4.6.5 part 35.4: schedule indirect_args readback. Stage7 wrote
-    // visible_count into indirect_commands[1] on the GPU. indirect_args is
-    // GPU-only on Vulkan, so we copy to a host-visible staging slot and read
-    // the previous frame's slot at the top of the next Execute().
     if (copyArgs) {
-        cmdBuffer->CopyBuffer(current_frame_res.indirect_args_buffer,
-                              indirect_readback_staging_[indirect_readback_idx_],
-                              0, 0, 16);
-        indirect_readback_idx_ = (indirect_readback_idx_ + 1) % 3;
-        if (indirect_readback_filled_ < 3) ++indirect_readback_filled_;
+        cmdBuffer->CopyBuffer(current_frame_res.indirect_args_buffer, staging, 0, 0, 16);
+        cmdBuffer->MemoryBarrier(rhi::PipelineStage::Transfer, rhi::PipelineStage::Host,
+                                 rhi::AccessFlag::TransferWrite, rhi::AccessFlag::HostRead);
     }
 
     // Set buffers for GPU-driven draw pipeline using current frame resource

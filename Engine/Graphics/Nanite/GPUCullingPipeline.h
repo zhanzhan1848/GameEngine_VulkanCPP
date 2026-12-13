@@ -2,6 +2,7 @@
 
 #include "CommonHeaders.h"
 #include "../RHI/Core/RHITypes.h"
+#include "../RHI/Core/FrameSlotCompletion.h"
 #include "../Scene/RenderSceneSnapshot.h"
 #include <mutex>
 #include <atomic>
@@ -99,6 +100,9 @@ public:
     
     bool Initialize(rhi::RHIDeviceBase* device, const CullingConfig& config = CullingConfig{});
     void Shutdown();
+    void CancelIndirectReadback() { indirect_readbacks_.Cancel(); }
+    void CommitIndirectReadback(u32 slot, bool submitted);
+    void CompleteIndirectReadbackAfterWait(u32 slot);
     
     bool Execute(rhi::RHICommandBuffer* cmd_buffer,
                 const RenderSceneSnapshot& snapshot,
@@ -221,19 +225,17 @@ private:
         rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE};
     static constexpr u32 MAX_DEBUG_ENTRIES = 1000; // Limit debug data size
 
-    // T4.6.5 part 35.4: triple-buffered staging for indirect_args readback.
-    // Stage7 writes visible_count to indirect_commands[1] on the GPU; we copy
-    // to host-visible staging at the end of Execute() and read it on the NEXT
-    // frame (after WaitForCompletion in the test loop). Required because the
-    // indirect_args buffer itself is GPU-only (host-invisible) on Vulkan.
+    // Copies use the host's physical slot, not an independent frame counter.
+    // Hosts without a proven slot completion never consume the staging data.
     // Initialization-time diagnostic policy; no live toggle can retire a
     // staging buffer while its copy is in flight. Production Stage7 is separate.
     bool vk_cull_diagnostics_enabled_{true};
     std::array<rhi::ResourceHandle, 3> indirect_readback_staging_{
         rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE,
         rhi::handles::INVALID_RESOURCE};
-    u32 indirect_readback_idx_{ 0 };          // triple-buffer ring slot
-    u32 indirect_readback_filled_{ 0 };       // count of staged frames (gates readback)
+    rhi::FrameSlotReadback<u32> indirect_readbacks_; // source cluster count
+    u32 indirect_sample_count_{};
+    void ReadIndirectCount(u32 slot, u32 sourceClusters, bool waited);
 
     rhi::PipelineLayoutHandle culling_pipeline_layout_{ rhi::handles::INVALID_PIPELINE_LAYOUT };
     rhi::DescriptorSetLayoutHandle culling_descriptor_layout_{ rhi::handles::INVALID_DESCRIPTOR_SET_LAYOUT };

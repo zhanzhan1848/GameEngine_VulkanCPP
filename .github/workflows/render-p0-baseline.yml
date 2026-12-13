@@ -1140,6 +1140,7 @@ jobs:
           g++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common \
             EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp \
             -o out/p1-linux-vulkan/UnitHZBMipViews
+          g++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestSponzaTextureUpload.cpp -o out/p1-linux-vulkan/UnitSponzaTextureUpload
           g++ -std=c++20 -O2 -DNDEBUG -pthread -I. -IEngine -IEngine/Common \
             EngineTest/UnitTests/Nanite/TestMeshletSynthesis.cpp \
             Engine/Graphics/Nanite/MeshletSynthesis.cpp -o out/p1-linux-vulkan/UnitMeshletSynthesis
@@ -1151,6 +1152,7 @@ jobs:
           set -o pipefail
           ./out/p1-linux-vulkan/UnitMeshletSynthesis | tee out/p1-linux-vulkan/meshlets.log
           ./out/p1-linux-vulkan/UnitHZBMipViews | tee out/p1-linux-vulkan/hzb.log
+          ./out/p1-linux-vulkan/UnitSponzaTextureUpload
           ./out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases | tee out/p1-linux-vulkan/atlases.log
           ./out/p1-linux-vulkan/TestNaniteStreamingManager | tee out/p1-linux-vulkan/streaming.log
           ./out/p1-linux-vulkan/UnitP1OnDemandLifecycle | tee out/p1-linux-vulkan/lifecycle.log
@@ -1200,6 +1202,8 @@ jobs:
                       "Engine/Graphics/Nanite/MeshletSynthesis.cpp",
                       "Engine/Graphics/Nanite/GeometryUpload.h",
                       "EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp",
+                      "EngineTest/UnitTests/RHI/Core/TestSponzaTextureUpload.cpp",
+                      "EngineTest/Utils/SponzaTextureUpload.h",
                       "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp",
                       "Tools/RenderBaseline/vulkan_lavapipe_offscreen_smoke.cpp"),
                   "artifact_fingerprint": fingerprint(
@@ -1208,6 +1212,7 @@ jobs:
                       "out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases",
                       "out/p1-linux-vulkan/UnitMeshletSynthesis",
                       "out/p1-linux-vulkan/UnitHZBMipViews",
+                      "out/p1-linux-vulkan/UnitSponzaTextureUpload",
                       "out/p1-linux-vulkan/TestNaniteStreamingManager",
                       "out/p1-linux-vulkan/LavapipeOffscreenSmoke"),
                   "features": ["p1_lifecycle", "ledger", "lavapipe_offscreen_readback"],
@@ -1557,6 +1562,9 @@ jobs:
             UnitMeshletSynthesis `
             TestStableClusterCompaction `
             UnitHZBMipViews `
+            UnitSponzaTextureUpload `
+            StandaloneGraphics_RenderSystem_Test `
+            TestSceneSnapshot `
             TestNaniteStreamingManager `
             TestVulkanNaniteSmoke `
             TestVulkanSurfaceCacheOptionalAtlases `
@@ -1577,7 +1585,7 @@ jobs:
           $python = Get-Command python -ErrorAction SilentlyContinue
           if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
 
-          foreach ($test in @('UnitOfflineSDFInput','UnitMeshletSynthesis','TestStableClusterCompactionVulkan','TestClusterExpansionVulkan')) {
+          foreach ($test in @('UnitOfflineSDFInput','UnitSponzaTextureUpload','StandaloneGraphics_RenderSystem_Test','TestSceneSnapshot','UnitMeshletSynthesis','TestStableClusterCompactionVulkan','TestClusterExpansionVulkan')) {
             & ctest --test-dir $build -C Release -R "^$test$" --no-tests=error --output-on-failure --timeout 180
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -1833,11 +1841,13 @@ jobs:
             -o out/p1-macos-gpu/UnitP1OnDemandLifecycle
           ./out/p1-macos-gpu/UnitP1OnDemandLifecycle
           clang++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp -o out/p1-macos-gpu/UnitHZBMipViews
+          clang++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common EngineTest/UnitTests/RHI/Core/TestSponzaTextureUpload.cpp -o out/p1-macos-gpu/UnitSponzaTextureUpload
           clang++ -std=c++20 -O2 -DNDEBUG -DAPPLE -DMACOS -I. -IEngine -IEngine/Common -IOSAPI/MAC \
             EngineTest/UnitTests/Nanite/TestMeshletSynthesis.cpp \
             Engine/Graphics/Nanite/MeshletSynthesis.cpp -o out/p1-macos-gpu/UnitMeshletSynthesis
           ./out/p1-macos-gpu/UnitMeshletSynthesis
           ./out/p1-macos-gpu/UnitHZBMipViews
+          ./out/p1-macos-gpu/UnitSponzaTextureUpload
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path

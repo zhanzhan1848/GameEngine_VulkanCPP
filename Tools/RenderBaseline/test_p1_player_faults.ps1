@@ -1,8 +1,17 @@
 # Exercise the production filter with synthetic XML only, even on Windows.
 $ErrorActionPreference = 'Stop'
 $helper = Join-Path $PSScriptRoot 'p1_player_faults.ps1'
+# Parse the checked-out file using the runner's own engine before invocation.
+# Emit only bounded parser metadata, never the offending source line.
+$tokens = $null
+$parseErrors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile($helper, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count) {
+    $firstError = $parseErrors[0]
+    throw ('Player helper parse failure {0} line {1}' -f $firstError.ErrorId, $firstError.Extent.StartLineNumber)
+}
 $scope = @{
-    Player = "C:\test's checkout\Windows\Release\PrimalPlayer.exe"
+    Player = "C:\test's checkout {0}\Windows\Release\PrimalPlayer.exe"
     StartUtc = [DateTime]::new(2026, 12, 12, 2, 0, 0, [DateTimeKind]::Utc)
     EndUtc = [DateTime]::new(2026, 12, 12, 2, 1, 0, [DateTimeKind]::Utc)
 }
@@ -26,6 +35,7 @@ function Get-WinEvent([string]$LogName, [string]$FilterXPath) {
     switch ($mock.mode) {
         'denied' { throw [UnauthorizedAccessException]::new() }
         'none' { return }
+        'noEvents' { Write-Error -Message 'private' -ErrorId NoMatchingEventsFound -ErrorAction Stop }
         'error' { throw 'private' }
         'malformed' {
             $record = New-FakeEvent $scope.Player $scope.StartUtc
@@ -42,7 +52,11 @@ function Get-WinEvent([string]$LogName, [string]$FilterXPath) {
     New-FakeEvent $scope.Player $scope.StartUtc
     New-FakeEvent $scope.Player $scope.EndUtc
 }
-$report = & $helper @scope
+if ((Get-Command Get-WinEvent).CommandType -ne 'Function') { throw 'Synthetic event source unavailable' }
+# Use the same named arguments and JSON serialization as windows-parity.yml.
+$report = & $helper -Player $scope.Player -StartUtc $scope.StartUtc -EndUtc $scope.EndUtc
+$encoded = ConvertTo-Json -InputObject $report -Depth 4
+if (($encoded | ConvertFrom-Json).faults.Count -ne 2) { throw 'Fault receipt serialization failed' }
 if ($mock.log -cne 'Application' -or $mock.calls -ne 1) { throw 'Unexpected log query' }
 foreach ($token in "Provider[@Name='Application Error']", 'EventID=1000',
          "TimeCreated[@SystemTime >= '$($scope.StartUtc.ToString('o'))' and @SystemTime <= '$($scope.EndUtc.ToString('o'))']",
@@ -55,19 +69,25 @@ if (($report | ConvertTo-Json -Depth 4) -match 'private|checkout|AppPath|ModuleP
 $first = $report.faults[0]
 if ($first.ProcessId -ne 18 -or $first.ModuleName -ne 'example.dll' -or $first.ModuleVersion -ne '1.2.3.4' -or
     $first.ExceptionCode -ne 'c0000005' -or $first.FaultingOffset -ne '0000000000012345') { throw 'Fault metadata lost' }
-foreach ($case in @{none='no_match';denied='permission_denied';error='unavailable';malformed='unavailable'}.GetEnumerator()) {
+$cases = @{none='no_match';noEvents='no_match';denied='permission_denied';error='unavailable';malformed='unavailable'}
+foreach ($case in $cases.GetEnumerator()) {
     $mock.mode = $case.Key
     $report = & $helper @scope
     if ($report.status -ne $case.Value -or $report.faults.Count) { throw "Unexpected status for $($case.Key)" }
-    $expected = if ($case.Key -eq 'none') { 'complete' } elseif ($case.Key -eq 'malformed') { 'decode' } else { 'query' }
-    if ($report.stage -ne $expected -or ([bool]$report.exception_type -ne ($case.Key -ne 'none'))) {
+    $expected = if ($case.Value -eq 'no_match') { 'complete' } elseif ($case.Key -eq 'malformed') { 'decode' } else { 'query' }
+    if ($report.stage -ne $expected -or ([bool]$report.exception_type -ne ($case.Value -ne 'no_match'))) {
         throw "Missing failure stage or exception type for $($case.Key)"
     }
     if (($report | ConvertTo-Json -Depth 4) -match 'private|checkout|AppPath|ModulePath') { throw 'Leaked error text' }
 }
-$scope.Player = 'PrimalPlayer.exe'
-$report = & $helper @scope
-if ($report.status -ne 'invalid_scope' -or $report.stage -ne 'scope' -or $mock.calls -ne 5) {
-    throw 'Unscoped event access'
+$valid = $scope.Player
+foreach ($invalid in 'PrimalPlayer.exe', 'C:\path"or"\PrimalPlayer.exe', 'C:\path\Other.exe') {
+    $scope.Player = $invalid
+    $report = & $helper @scope
+    if ($report.status -ne 'invalid_scope' -or $report.stage -ne 'scope' -or $mock.calls -ne (1 + $cases.Count)) {
+        throw 'Unscoped event access'
+    }
 }
+$report = & $helper -Player $valid -StartUtc $scope.EndUtc -EndUtc $scope.StartUtc
+if ($report.status -ne 'invalid_scope' -or $mock.calls -ne (1 + $cases.Count)) { throw 'Invalid time window queried' }
 'Player application fault diagnostics passed'

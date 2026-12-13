@@ -116,8 +116,9 @@ def audit_player_log(path: Path, backend: str, case: str, entry: str, suite: str
     # crashing inside vkDestroyInstance may already have every frame receipt.
     shutdown = []
     if backend == "vulkan":
-        shutdown.extend(("[P1VulkanExit] completed=messenger", "[P1VulkanExit] completed=instance",
-                         "[P1PlayerExit] completed=engine"))
+        shutdown.extend(("[P1VulkanExit] completed=wait", "[P1VulkanExit] completed=device",
+                         "[P1VulkanExit] completed=messenger", "[P1VulkanExit] begin=instance",
+                         "[P1VulkanExit] completed=instance", "[P1PlayerExit] completed=engine"))
     shutdown.append("[player] clean exit")
     previous = log.rfind("[P1Player] ")  # The final receipt is verified as drained below.
     for marker in shutdown:

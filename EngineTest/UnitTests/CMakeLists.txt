@@ -333,6 +333,7 @@ set_target_properties(UnitD3D12BindSlotMirror PROPERTIES
 foreach(_p0_test_spec
         "UnitRHIResourceLedger;RHI/Core/TestRHIResourceLedger.cpp"
         "UnitP1OnDemandLifecycle;RHI/Core/TestP1OnDemandLifecycle.cpp"
+        "UnitSponzaTextureUpload;RHI/Core/TestSponzaTextureUpload.cpp"
         "UnitSurfaceCacheOptionalAtlases;Graphics/TestSurfaceCacheOptionalAtlases.cpp"
         "UnitHZBMipViews;Graphics/TestHZBMipViews.cpp"
         "UnitD3D12TimestampTracker;RHI/D3D12/TestD3D12TimestampTracker.cpp"

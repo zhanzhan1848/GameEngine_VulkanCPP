@@ -1849,6 +1849,7 @@ void StandardRenderPipeline::PublishResourceCompletion() {
 }
 
 void StandardRenderPipeline::PollResourceSubmissions(u32 slot) {
+    if (culling_pipeline_) culling_pipeline_->CancelIndirectReadback();
     p1_debug_slot_ = -2;
     if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
     recorded_surface_cache_ = false;
@@ -1882,6 +1883,7 @@ void StandardRenderPipeline::RejectNaniteRecording(u32 slot) {
 }
 
 void StandardRenderPipeline::DiscardResourceRecording(u32 slot) {
+    if (culling_pipeline_) culling_pipeline_->CancelIndirectReadback();
     if (geometry_frame_deferred_) return; // Preserve history from the last submitted frame.
     InvalidateDiscardedSurfaceState();
     if (streaming_manager_) streaming_manager_->CancelDraw(slot);
@@ -1890,6 +1892,7 @@ void StandardRenderPipeline::DiscardResourceRecording(u32 slot) {
 }
 
 bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence, bool submitted) {
+    if (culling_pipeline_) culling_pipeline_->CommitIndirectReadback(slot, submitted);
     p0rg::Submitted(renderGraph_.get(), slot, fence, submitted);
     if (!submitted && device_ && device_->GetPlatform() == RHIPlatform::D3D12) {
         // ExecuteCommandLists precedes Signal. A failed Signal cannot prove that
@@ -1939,6 +1942,7 @@ bool StandardRenderPipeline::FinishOffscreenSubmission(u32 slot, SyncHandle fenc
 bool StandardRenderPipeline::ResolveOffscreenSubmission(u32 slot, CommandBufferHandle handle,
                                                          bool submitted, bool completed) {
     if (completed) {
+        if (culling_pipeline_) culling_pipeline_->CompleteIndirectReadbackAfterWait(slot);
         if (track_resource_submissions_ && device_->GetPlatform() == RHIPlatform::Vulkan &&
             resource_submissions_.CompleteLatest(resource_submissions_.Submitted(), true))
             PublishResourceCompletion();

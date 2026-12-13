@@ -24,6 +24,7 @@
 #include "../Utils/HaltonSequence.h"
 #include "CommonHeaders.h"
 #include <cassert>
+#include <filesystem>
 #include <fstream>
 #include <cstring>
 #include <iostream>
@@ -79,142 +80,73 @@ namespace {
         return std::sqrt(maxColumn * maxRow);
     }
 
-    // N0c: Forks shader loading on backend.
-    //   Metal:  loads from EngineTest/shaders/<name>.metal (existing path).
-    //   Dawn:   loads from Engine/Graphics/Dawn/shaders/Nanite/<name>.wgsl
-    //           (native) or via dawn::LoadWGSL MEMFS lookup (WASM).
-    //   Vulkan: loads SPIR-V binary from Engine/Graphics/Vulkan/shaders/Nanite/<name>.spv
-    //           via ShaderRegistry. No null terminator (VulkanShader rejects if
-    //           size % 4 != 0 — padding bytes would break the SPIR-V parser).
-    std::vector<u8> LoadShaderBytecode(const char* shaderName, const char* entryPoint,
+    std::string ResolveDrawShaderPath(rhi::RHIPlatform platform, const char* name, const char* entry) {
+        using utils::ShaderRegistry;
+        if (platform != rhi::RHIPlatform::Vulkan && platform != rhi::RHIPlatform::D3D12 &&
+            platform != rhi::RHIPlatform::Dawn)
+            return ShaderRegistry::ResolveShaderPath(std::string("EngineTest/shaders/") + name + ".metal");
+        const auto generic = ShaderRegistry::GetNaniteShaderPath(platform, name);
+        if (platform != rhi::RHIPlatform::D3D12)
+            return ShaderRegistry::ResolveShaderPath(generic);
+
+        // DXIL packaging supports entry, stage and single-entry filenames.
+        // Exhaust those names in the selected deployment before allowing an
+        // entry-specific file from the working directory to win.
+        std::array<std::string, 3> candidates{
+            ShaderRegistry::GetNaniteShaderPath(platform, std::string(name) + "." + entry), {}, generic};
+        if (std::strstr(entry, "vert") || std::strstr(entry, "_vs"))
+            candidates[1] = ShaderRegistry::GetNaniteShaderPath(platform, std::string(name) + ".vert");
+        else if (std::strstr(entry, "frag") || std::strstr(entry, "_fs"))
+            candidates[1] = ShaderRegistry::GetNaniteShaderPath(platform, std::string(name) + ".frag");
+
+        const char* root = std::getenv("PRIMAL_SHADER_ROOT");
+        std::string fallback;
+        for (const auto& relative : candidates) {
+            if (relative.empty()) continue;
+            auto path = ShaderRegistry::ResolveShaderPath(relative);
+            if (root && *root && std::filesystem::path(root) / relative == path)
+                return path;
+            std::error_code ec;
+            if (fallback.empty() && (relative == generic || std::filesystem::is_regular_file(path, ec))) {
+                if (!root || !*root) return path;
+                fallback = std::move(path);
+            }
+        }
+        return fallback;
+    }
+
+    utl::vector<u8> LoadShaderBytecode(const char* shaderName, const char* entryPoint,
                                        rhi::RHIDeviceBase* device) {
-        auto platform = device ? device->GetPlatform() : rhi::RHIPlatform::Metal;
-        if (platform == rhi::RHIPlatform::Dawn) {
+        const auto platform = device ? device->GetPlatform() : rhi::RHIPlatform::Metal;
 #ifdef __EMSCRIPTEN__
-            std::string fullName = std::string("Nanite/") + shaderName;
-            std::string src = dawn::LoadWGSL(fullName.c_str());
+        if (platform == rhi::RHIPlatform::Dawn) {
+            const auto src = dawn::LoadWGSL((std::string("Nanite/") + shaderName).c_str());
             if (src.empty()) {
                 PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to load WGSL shader: "
                           << shaderName << " (entry: " << entryPoint << ")" << std::endl;
                 return {};
             }
-            // +1 for null terminator: Dawn's ToWGPUStringView uses WGPU_STRLEN.
-            std::vector<u8> bytecode(src.begin(), src.end());
-            bytecode.push_back(0);
+            utl::vector<u8> bytecode(src.size() + 1);
+            std::memcpy(bytecode.data(), src.c_str(), src.size() + 1);
             return bytecode;
-#else
-            std::string path = utils::ShaderRegistry::GetNaniteShaderPath(
-                rhi::RHIPlatform::Dawn, shaderName);
-            std::ifstream file(path, std::ios::binary | std::ios::ate);
-            if (!file.is_open()) {
-                path = "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/" + path;
-                file.open(path, std::ios::binary | std::ios::ate);
-            }
-            if (!file.is_open()) {
-                PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to load WGSL shader: "
-                          << shaderName << " (entry: " << entryPoint << ")" << std::endl;
-                return {};
-            }
-            std::streamsize size = file.tellg();
-            file.seekg(0, std::ios::beg);
-            // +1 for null terminator: Dawn's ToWGPUStringView uses WGPU_STRLEN,
-            // which calls strlen on the buffer. Without a null terminator the
-            // parser reads into adjacent memory and reports phantom errors.
-            std::vector<u8> bytecode(static_cast<size_t>(size) + 1, 0);
-            if (!file.read(reinterpret_cast<char*>(bytecode.data()), size)) {
-                PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to read WGSL shader: "
-                          << shaderName << std::endl;
-                return {};
-            }
-            return bytecode;
+        }
 #endif
-        }
-
-        if (platform == rhi::RHIPlatform::Vulkan || platform == rhi::RHIPlatform::D3D12) {
-            // T4.6.5 part 35.3: CWD-relative first (works when shaders are
-            // bundled next to the test binary), then worktree source root.
-            // The previous single fallback resolved to the MAIN repo
-            // (feat/wfc-pcg branch) which has stale .spv files.
-            // D3D12 与 Vulkan 同形：GetNaniteShaderPath 按 platform 解析到
-            // EngineTest/shaders/d3d12/Nanite/<name>.cso（入口恒 "main"，
-            // 后端忽略 entry 名）。
-            // r5w2: 双入口单模块（GPUDrivenDraw 家族 VS/FS 同名不同 stage）
-            // 在 D3D12 按 stage 分件，产物名带入口中缀
-            // <name>.<entry>.cso（build_d3d12_shaders.py R3b 约定）——直拼
-            // 名之后追加中缀候选。Vulkan .spv 单模块双入口直拼可载，不受
-            // 影响；单入口中缀产物（GPUCullingPipeline stage*）装载名本身
-            // 带中缀，直拼即命中，回退候选不触发。
-            const std::string relPath = utils::ShaderRegistry::GetNaniteShaderPath(platform, shaderName);
-            std::vector<std::string> candidates;
-            candidates.push_back(relPath);
-            if (platform == rhi::RHIPlatform::D3D12) {
-                const std::string entryRel = utils::ShaderRegistry::GetShaderBaseDir(platform) +
-                                             "Nanite/" + shaderName + "." + entryPoint + ".cso";
-                candidates.push_back(entryRel);
-                candidates.push_back(utils::ShaderRegistry::ResolveShaderPath(entryRel));
-                const char* stageSuffix = nullptr;
-                if (std::strstr(entryPoint, "vert") || std::strstr(entryPoint, "_vs"))
-                    stageSuffix = ".vert";
-                else if (std::strstr(entryPoint, "frag") || std::strstr(entryPoint, "_fs"))
-                    stageSuffix = ".frag";
-                if (stageSuffix) {
-                    const std::string stageRel = utils::ShaderRegistry::GetShaderBaseDir(platform) +
-                                                 "Nanite/" + shaderName + stageSuffix + ".cso";
-                    candidates.push_back(stageRel);
-                    candidates.push_back(utils::ShaderRegistry::ResolveShaderPath(stageRel));
-                }
-            }
-            candidates.push_back(utils::ShaderRegistry::ResolveShaderPath(relPath));
-
-            std::ifstream file;
-            std::string openedPath;
-            for (const auto& candidate : candidates) {
-                file.open(candidate, std::ios::binary | std::ios::ate);
-                if (file.is_open()) {
-                    openedPath = candidate;
-                    break;
-                }
-            }
-            if (!file.is_open()) {
-                PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to load SPIR-V shader: "
-                          << shaderName << " (entry: " << entryPoint << ")"
-                          << "\n  tried: " << candidates[0]
-                          << "\n  tried: " << candidates[1] << std::endl;
-                return {};
-            }
-            std::streamsize size = file.tellg();
-            file.seekg(0, std::ios::beg);
-            // Exact byte count — VulkanShader rejects SPIR-V whose size % 4 != 0.
-            std::vector<u8> bytecode(static_cast<size_t>(size));
-            if (!file.read(reinterpret_cast<char*>(bytecode.data()), size)) {
-                PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to read SPIR-V shader: "
-                          << shaderName << " from " << openedPath << std::endl;
-                return {};
-            }
-            return bytecode;
-        }
-
-        // Metal path
-        const auto shaderPath = utils::ShaderRegistry::ResolveShaderPath(
-            std::string("EngineTest/shaders/") + shaderName + ".metal");
-        std::ifstream file(shaderPath, std::ios::binary | std::ios::ate);
+        const auto path = ResolveDrawShaderPath(platform, shaderName, entryPoint);
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
         if (!file.is_open()) {
-            PRIMAL_LOG_STREAM(Error, "Render") << "Failed to load shader: " << shaderName << " (entry point: " << entryPoint << ")" << std::endl;
+            PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to load " << path
+                                              << " (entry: " << entryPoint << ")" << std::endl;
             return {};
         }
-
-        std::streamsize size = file.tellg();
+        const std::streamsize size = file.tellg();
+        if (size <= 0) return {};
         file.seekg(0, std::ios::beg);
-
-        std::vector<u8> bytecode(size);
+        // Dawn uses WGPU_STRLEN. SPIR-V, DXIL and Metal retain their exact byte counts.
+        utl::vector<u8> bytecode(static_cast<size_t>(size) + (platform == rhi::RHIPlatform::Dawn), 0);
         if (!file.read(reinterpret_cast<char*>(bytecode.data()), size)) {
-            PRIMAL_LOG_STREAM(Error, "Render") << "Failed to read shader file: " << shaderPath << std::endl;
+            PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to read " << path << std::endl;
             return {};
         }
-        /*
-//        std::cout << "[GPUDrivenDrawPipeline] Loaded shader: " << shaderName
-//                  << " (" << size << " bytes)" << std::endl;
-        */
         return bytecode;
     }
 } // anonymous namespace
@@ -1627,7 +1559,7 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
                                 device_->GetPlatform() == rhi::RHIPlatform::D3D12) &&
         albedoMips && std::strcmp(albedoMips, "1") == 0 &&
         !(forceAlbedoLod0 && std::strcmp(forceAlbedoLod0, "1") == 0);
-    std::vector<u8> gpuDrawVertexShaderCode = LoadShaderBytecode(
+    auto gpuDrawVertexShaderCode = LoadShaderBytecode(
         tangentFrame ? "GPUDrivenDrawTangentFrame" : "GPUDrivenDraw", "gpu_driven_vertex_shader", device_);
     if (LegacyNormalSignsEnabled(device_)) {
         gpuDrawVertexShaderCode=LoadShaderBytecode("GPUDrivenDrawQualifiedNormal.vert", "gpu_driven_vertex_shader",device_);
@@ -1641,7 +1573,7 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
         device_->GetPlatform() != rhi::RHIPlatform::Metal) {
         fragmentName = "GPUDrivenDrawWorld.frag";
     }
-    std::vector<u8> gpuDrawFragmentShaderCode = LoadShaderBytecode(fragmentName, "gpu_driven_fragment_shader", device_);
+    auto gpuDrawFragmentShaderCode = LoadShaderBytecode(fragmentName, "gpu_driven_fragment_shader", device_);
     if ((tangentFrame || visibility_config_.player_world_materials) &&
         (gpuDrawVertexShaderCode.empty() || gpuDrawFragmentShaderCode.empty())) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[VK_TANGENT_FRAME] required shader missing" << std::endl;

@@ -257,6 +257,63 @@ public:
 
 using TestResult = Engine::Test::TestResult;
 
+TestResult TestForwardPerObjectDescriptors() {
+    // Stop after the real renderer has written each frame's set. This CPU
+    // fixture does not need the later backend-specific blur or SSR binaries.
+    struct SetsWritten {};
+    struct Probe final : MockRHIDevice {
+        explicit Probe(RHIPlatform api) : platform(api) {}
+        RHIPlatform GetPlatform() const override { return platform; }
+
+        RHIPlatform platform;
+        DescriptorSetLayoutBinding declared{};
+        DescriptorSetLayoutHandle layout{handles::INVALID_DESCRIPTOR_SET_LAYOUT};
+        u32 layouts{}, sets{}, writes{};
+        bool matched{true};
+
+        DescriptorSetLayoutHandle CreateDescriptorSetLayout(const DescriptorSetLayoutDesc& desc) override {
+            if (desc.bindingCount != 1 || desc.bindings[0].descriptorType != DescriptorType::UniformBufferDynamic)
+                return MockRHIDevice::CreateDescriptorSetLayout(desc);
+            ++layouts;
+            declared = desc.bindings[0];
+            layout = 4002; // distinct from the base mock's global layout
+            return layout;
+        }
+        DescriptorSetHandle CreateDescriptorSet(const DescriptorSetDesc& desc) override {
+            if (desc.layout != layout) return MockRHIDevice::CreateDescriptorSet(desc);
+            return 6100 + sets++;
+        }
+        void UpdateDescriptorSets(u32 count, const WriteDescriptorSet* items) override {
+            for (u32 i = 0; i < count; ++i) {
+                const auto& write = items[i];
+                if (write.descriptorType != DescriptorType::UniformBufferDynamic) continue;
+                matched &= write.dstSet == 6100 + writes && write.dstBinding == declared.binding &&
+                           write.descriptorCount == 1 && write.dstArrayElement == 0 && write.bufferInfo &&
+                           write.bufferInfo->buffer != handles::INVALID_RESOURCE && write.bufferInfo->offset == 0 &&
+                           write.bufferInfo->range == sizeof(rhi::PerObjectData);
+                if (++writes == rhi::MAX_FRAMES_IN_FLIGHT) throw SetsWritten{};
+            }
+        }
+    };
+
+    for (const auto platform : {RHIPlatform::D3D12, RHIPlatform::Metal, RHIPlatform::Vulkan, RHIPlatform::Dawn}) {
+        Probe probe(platform);
+        ForwardRenderer renderer;
+        try {
+            renderer.Initialize(&probe);
+        } catch (const SetsWritten&) {}
+        const bool rendererLayout = renderer.GetPerObjectDescriptorSetLayout() == probe.layout;
+        renderer.Shutdown();
+        TEST_ASSERT(rendererLayout && probe.layouts == 1 && probe.declared.descriptorCount == 1 &&
+                    probe.declared.stageFlags == ShaderStage::Vertex &&
+                    probe.declared.binding == (platform == RHIPlatform::Metal ? 10u : 0u),
+                    "Set 1 must match the backend's per-object vertex uniform");
+        TEST_ASSERT(probe.matched && probe.sets == rhi::MAX_FRAMES_IN_FLIGHT && probe.writes == probe.sets,
+                    "Every per-object descriptor write must resolve to its declared set and binding");
+    }
+    return TestResult::Passed;
+}
+
 TestResult TestFenceTargetConfirmation() {
     u32 waits = 0;
     auto check = [&](u64 before, u64 after, bool eventSignaled, u64 target = 5) {
@@ -439,6 +496,7 @@ int main() {
     // 源码根，行为零变化。
     primaltest::SetEnv("PRIMAL_SHADER_ROOT", PRIMAL_TEST_SHADER_ROOT);
     Engine::Test::TestSuite suite("RenderSystem Tests");
+    suite.AddTestCase(Engine::Test::TestCase("ForwardPerObjectDescriptors", TestForwardPerObjectDescriptors));
     suite.AddTestCase(Engine::Test::TestCase("FenceTargetConfirmation", TestFenceTargetConfirmation));
     suite.AddTestCase(Engine::Test::TestCase("FrameFenceTimeout", TestFrameFenceTimeout));
     

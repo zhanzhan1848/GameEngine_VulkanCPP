@@ -7,6 +7,8 @@
 #include "Engine/Graphics/RenderProxy.h"
 #include "Engine/Graphics/Nanite/GeometryUpload.h"
 #include "Engine/Graphics/Nanite/GPUCullingPipeline.h"
+#include "Engine/Graphics/Nanite/GPUDrivenDrawPipeline.h"
+#include "Engine/Graphics/Utils/ShaderRegistry.h"
 #include "Engine/Graphics/Nanite/NaniteResourceManager.h"
 #include "Engine/Content/ContentToEngine.h"
 #include "Engine/Graphics/RHI/Core/RHIDevice.h"
@@ -16,6 +18,9 @@
 #include "Engine/Components/Script.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <cmath>
 #include <algorithm>
 #include <array>
@@ -214,6 +219,144 @@ namespace {
         }
     }
     
+    TestResult TestNanite_ShaderSources() {
+        namespace fs = std::filesystem;
+        using Platform = rhi::RHIPlatform;
+        // Run before the other (serial) tests. Both CWD and the deployment
+        // directory contain the same relative paths, with different bytes.
+        struct Fixture {
+            fs::path cwd, directory;
+            bool hadRoot;
+            std::string oldRoot;
+            static bool SetRoot(const char* root) {
+#ifdef _WIN32
+                return _putenv_s("PRIMAL_SHADER_ROOT", root ? root : "") == 0;
+#else
+                return (root ? setenv("PRIMAL_SHADER_ROOT", root, 1) : unsetenv("PRIMAL_SHADER_ROOT")) == 0;
+#endif
+            }
+            ~Fixture() {
+                SetRoot(hadRoot ? oldRoot.c_str() : nullptr);
+                std::error_code ec;
+                fs::current_path(cwd, ec);
+                fs::remove_all(directory, ec);
+            }
+        };
+        const auto directory = fs::temp_directory_path() / ("primal-culling-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        TEST_ASSERT(fs::create_directory(directory), "Create a unique shader fixture");
+        const char* root = std::getenv("PRIMAL_SHADER_ROOT");
+        Fixture fixture{fs::current_path(), directory, root != nullptr, root ? root : ""};
+        const auto deployed = directory / "deployed";
+        fs::current_path(directory);
+        TEST_ASSERT(Fixture::SetRoot(deployed.string().c_str()), "Override shader deployment directory");
+
+        struct SourceDevice final : MockRHIDevice {
+            Platform platform{};
+            fs::path shared;
+            bool first = true, matched = true, injected = false;
+            u32 stages{};
+
+            static bool Write(const fs::path& path, const char* bytes) {
+                fs::create_directories(path.parent_path());
+                std::ofstream stream(path, std::ios::binary);
+                stream << bytes;
+                stream.close();
+                return stream.good();
+            }
+            static bool Deploy(const fs::path& base, const fs::path& relative, const char* bytes) {
+                return Write(relative, "cwd!") && Write(base / relative, bytes);
+            }
+            Platform GetPlatform() const override { return platform; }
+            rhi::ShaderHandle CreateShader(const void* data, size_t size, rhi::ShaderStage, const char* entry) override {
+                std::string expected = platform == Platform::D3D12 ? entry : (first ? "old!" : "new!");
+                if (platform == Platform::Dawn) expected.push_back('\0');
+                if (!data || size != expected.size() || std::memcmp(data, expected.data(), size)) matched = false;
+                // Simulate a file replacement immediately after the first stage.
+                if (++stages == 1 && first && !shared.empty() && !Write(shared, "new!")) matched = false;
+                if (first && std::strcmp(entry, "stage7_build_indirect_commands") == 0) {
+                    injected = true;
+                    return rhi::handles::INVALID_SHADER;
+                }
+                return stages;
+            }
+        };
+        for (const auto api : {Platform::Vulkan, Platform::D3D12, Platform::Dawn, Platform::Metal}) {
+            SourceDevice device;
+            device.platform = api;
+            if (api == Platform::D3D12) {
+                for (const char* entry : {"stage0_reset_all_buffers", "stage1_instance_frustum_culling",
+                                          "stage2_distance_small_object_culling", "stage3_lod_selection",
+                                          "stage4_cluster_expansion", "stage5_occlusion_culling",
+                                          "stage6_compact_visible_list", "stage7_build_indirect_commands"}) {
+                    const auto path = utils::ShaderRegistry::GetNaniteShaderPath(
+                        api, std::string("GPUCullingPipeline.") + entry);
+                    TEST_ASSERT(SourceDevice::Deploy(deployed, path, entry), "Write distinct DXIL entry fixtures");
+                }
+            } else {
+                const auto path = api == Platform::Metal ? "EngineTest/shaders/GPUCullingPipeline.metal"
+                    : utils::ShaderRegistry::GetNaniteShaderPath(api, "GPUCullingPipeline");
+                TEST_ASSERT(SourceDevice::Deploy(deployed, path, "old!"), "Write shared shader fixture");
+                device.shared = deployed / path;
+            }
+
+            nanite::GPUCullingPipeline pipeline;
+            nanite::CullingConfig config{};
+            config.max_instances_per_dispatch = 8;
+            config.max_clusters_per_dispatch = 16;
+            TEST_ASSERT(!pipeline.Initialize(&device, config) && device.injected, "Reject final stage and allow retry");
+            TEST_ASSERT(device.matched && device.stages >= 6, "Every stage must use the selected deployment revision");
+            const auto stages = device.stages;
+            device.first = false;
+            device.stages = 0;
+            TEST_ASSERT(pipeline.Initialize(&device, config), "Retry culling initialization");
+            TEST_ASSERT(device.matched && device.stages == stages, "Retry must load the current shader revision");
+        }
+
+        struct DrawDevice final : MockRHIDevice {
+            Platform platform{};
+            std::unordered_map<std::string, std::string> modules;
+            Platform GetPlatform() const override { return platform; }
+            rhi::RenderPassHandle CreateRenderPass(const rhi::RenderPassDesc&) override { return 1; }
+            rhi::ShaderHandle CreateShader(const void* data, size_t size, rhi::ShaderStage, const char* name) override {
+                modules[name].assign(static_cast<const char*>(data), size);
+                return modules.size();
+            }
+        };
+        for (const auto api : {Platform::Vulkan, Platform::D3D12, Platform::Dawn, Platform::Metal}) {
+            DrawDevice device;
+            device.platform = api;
+            const auto path = [api](const std::string& module) {
+                return api == Platform::Metal ? "EngineTest/shaders/" + module + ".metal"
+                    : utils::ShaderRegistry::GetNaniteShaderPath(api, module);
+            };
+            for (const char* name : {"ClusterBinning", "VisibilityBuffer", "GPUDrivenDraw", "VisibilityBufferResolve"})
+                TEST_ASSERT(SourceDevice::Deploy(deployed, path(name), "base"), "Write conflicting draw fixtures");
+            if (api == Platform::D3D12) {
+                TEST_ASSERT(SourceDevice::Deploy(deployed, path("VisibilityBuffer.visibility_vertex_shader"), "entr") &&
+                            SourceDevice::Deploy(deployed, path("VisibilityBuffer.vert"), "vert") &&
+                            SourceDevice::Deploy(deployed, path("VisibilityBuffer.frag"), "frag"),
+                            "Write entry and stage alternatives in the deployment");
+                TEST_ASSERT(SourceDevice::Write(path("VisibilityBuffer.visibility_fragment_shader"), "cwd!") &&
+                            SourceDevice::Write(path("ClusterBinning.cluster_binning_kernel"), "cwd!"),
+                            "Place more specific but stale files in the working directory");
+            }
+
+            auto& draw = nanite::GPUDrivenDrawPipeline::Get();
+            TEST_ASSERT(!draw.IsInitialized(), "Draw fixture requires an idle pipeline");
+            const bool initialized = draw.Initialize(&device, {8, 1, 2}, {8, 8});
+            draw.Shutdown();
+            TEST_ASSERT(initialized, "Create draw pipelines using the CPU device");
+            const std::string base = api == Platform::Dawn ? std::string("base\0", 5) : "base";
+            TEST_ASSERT(device.modules["cluster_binning_kernel"] == base && device.modules["ComputeMain"] == base,
+                        "Compute entries use deployed bytes with only WGSL terminated");
+            TEST_ASSERT(device.modules["visibility_vertex_shader"] == (api == Platform::D3D12 ? "entr" : base) &&
+                        device.modules["visibility_fragment_shader"] == (api == Platform::D3D12 ? "frag" : base),
+                        "Prefer the shader root, then the DXIL entry, stage and generic names in order");
+        }
+        return TestResult::Passed;
+    }
+
     TestResult TestCullingPipeline_RejectIncompleteStages() {
         // Real Metal entry names, CPU-only PSO and resource creation.
         struct CullingDevice final : MockRHIDevice {
@@ -1375,6 +1518,7 @@ namespace {
 int main() {
     TestSuite suite("SceneSnapshot");
     
+    suite.AddTestCase(TestCase("Nanite_ShaderSources", TestNanite_ShaderSources));
     suite.AddTestCase(TestCase("CullingPipeline_RejectIncompleteStages", TestCullingPipeline_RejectIncompleteStages));
     suite.AddTestCase(TestCase("GeometryUpload_ValidationAndFallback", []() {
         return TestGeometryUpload_ValidationAndFallback();

@@ -1,5 +1,6 @@
 #include "Graphics/RenderPipeline/Modules/ForwardSceneRenderer.h"
 #include "../Utils/ProbeDiagnosticReadback.h"
+#include "../Utils/SponzaTextureUpload.h"
 #include "Engine/Graphics/Utilities/CPUStallAudit.h"
 #include "Engine/Graphics/Lumen/SurfaceCache/BoundaryPointIndex.h"
 #include "Graphics/RHI/Core/CardSurfaceIdentity.h"
@@ -111,82 +112,19 @@ VulkanDevice& p0_burst_checked_device(RHIDeviceBase* device) {
     return *static_cast<VulkanDevice*>(device);
 }
 
-// Texture helpers (RHIDeviceBase version — copied from
-// TestVulkanStandardPipelineSmoke.cpp:133-186). Vulkan has no UpdateTextureData
-// on RHIDeviceBase, so we use staging buffer + CopyBufferToTexture +
-// GenerateMipmaps. Software mip box filter is generated inline so the staging
-// buffer carries only mip 0; GPU GenerateMipmaps fills the rest of the chain.
-
 ResourceHandle CreateTextureFromData(RHIDeviceBase* device, int w, int h,
     const unsigned char* data, DataFormat format = DataFormat::RGBA8_UNorm) {
-    u32 mipLevels = 1;
-    { u32 maxDim = std::max((u32)w, (u32)h); while (maxDim > 1) { mipLevels++; maxDim /= 2; } }
-
-    TextureDesc desc{};
-    desc.size = {(u32)w, (u32)h, 1};
-    desc.format = format;
-    desc.type = TextureType::Texture2D;
-    desc.mipLevels = mipLevels;
-    desc.usage = TextureUsage::ShaderResource | TextureUsage::CopyDest | TextureUsage::CopySource;
-
     auto* audit = upload_audit::active;
     if (audit && !audit->materials) audit = nullptr;
-    if (audit) {
-        ++audit->textureCalls;
-        audit->textureDestination = true;
+    const auto upload = primal::test::sponza::UploadRgba8(*device, rhi::GetCommandBuffer,
+                                                           audit, w, h, data, format);
+    if (upload.failure) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[Sponza] texture upload failed at " << upload.failure
+            << " extent=" << w << "x" << h << " unconfirmed=" << upload.unconfirmed << std::endl;
+        if (upload.unconfirmed)
+            upload_audit::StopProbe("texture upload still in flight after failed drain", -1);
     }
-    ResourceHandle tex = device->CreateTexture(desc);
-    if (audit) audit->textureDestination = false;
-    if (tex == handles::INVALID_RESOURCE) return handles::INVALID_RESOURCE;
-
-    const u64 kBytes = (u64)w * h * 4;
-    BufferDesc sdesc{};
-    sdesc.size = kBytes;
-    sdesc.type = BufferType::Raw;
-    sdesc.memoryUsage = GPUMemoryUsage::Dynamic;
-    sdesc.name = "TexStaging";
-    if (audit) audit->textureStaging = true;
-    ResourceHandle staging = device->CreateBuffer(sdesc);
-    if (staging == handles::INVALID_RESOURCE) {
-        if (audit) audit->textureStaging = false;
-        device->DestroyTexture(tex);
-        return handles::INVALID_RESOURCE;
-    }
-    const bool updated = device->UpdateBufferData(staging, data, kBytes, 0);
-    if (audit) audit->textureStaging = false;
-    if (!updated) {
-        device->DestroyBuffer(staging);
-        device->DestroyTexture(tex);
-        return handles::INVALID_RESOURCE;
-    }
-
-    CommandBufferHandle cmd = device->CreateCommandBuffer(CommandQueueType::Graphics);
-    // R3 (D3D12): 基类多态命令缓冲——全局 CommandBufferManager 注册表
-    // （各后端 CreateCommandBuffer 均注册；VulkanDevice::GetCommandBuffer
-    // 返回同一对象，后续调用全为基类虚函数，虚表分派不变）。
-    RHICommandBuffer* vcmd = rhi::GetCommandBuffer(cmd);
-    const bool reset = vcmd->Reset();
-    const bool begun = vcmd->Begin();
-    BufferTextureCopyRegion region{};
-    region.bufferOffset = 0;
-    region.bufferRowLength = 0;
-    region.bufferImageHeight = 0;
-    region.imageSubresource = { 0, 0, 1 };
-    region.imageOffset = { 0, 0, 0 };
-    region.imageExtent = { (u32)w, (u32)h, 1 };
-    vcmd->CopyBufferToTexture(staging, tex, &region, 1);
-    if (mipLevels > 1) vcmd->GenerateMipmaps(tex);
-    const bool ended = vcmd->End();
-    if (audit) audit->command = &audit->texture;
-    const bool submitted = vcmd->Submit(0);
-    const bool completed = vcmd->WaitForCompletion();
-    if (audit) {
-        audit->command = nullptr;
-        if (!(reset && begun && ended && submitted && completed)) ++audit->errors;
-    }
-    device->DestroyCommandBuffer(cmd);
-    device->DestroyBuffer(staging);
-    return tex;
+    return upload.texture;
 }
 
 ResourceHandle LoadTextureFromFile(RHIDeviceBase* device, const std::string& path,
@@ -1503,16 +1441,13 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
     const u64 fallbackDiffuseDigest = rhi::card_surface_identity::Texture(FALLBACK_SIZE,FALLBACK_SIZE,whiteBuf.data());
     fallbackDiffuse_ = CreateTextureFromData(
         device_, FALLBACK_SIZE, FALLBACK_SIZE, whiteBuf.data(), DataFormat::RGBA8_sRGB);
+    if (fallbackDiffuse_ == handles::INVALID_RESOURCE) return false;
     fallbackNormal_ = CreateTextureFromData(
         device_, FALLBACK_SIZE, FALLBACK_SIZE, flatNormalBuf.data());
+    if (fallbackNormal_ == handles::INVALID_RESOURCE) return false;
     fallbackORM_ = CreateTextureFromData(
         device_, FALLBACK_SIZE, FALLBACK_SIZE, defaultORMBuf.data());
-    if (fallbackDiffuse_ == handles::INVALID_RESOURCE ||
-        fallbackNormal_ == handles::INVALID_RESOURCE ||
-        fallbackORM_ == handles::INVALID_RESOURCE) {
-        std::cerr << "[Part30.4] Fallback texture creation failed" << std::endl;
-        return false;
-    }
+    if (fallbackORM_ == handles::INVALID_RESOURCE) return false;
 
     SamplerDesc samplerDesc{};
     samplerDesc.minFilter = FilterMode::Linear;
@@ -1544,7 +1479,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
          (device_->GetPlatform() == RHIPlatform::D3D12 && EnvEnabled("PRIMAL_P1_D3D12_SCENE")));
     struct DecodedTex {
         int width{0}, height{0};
-        unsigned char* data{nullptr};
+        std::unique_ptr<unsigned char[], decltype(&stbi_image_free)> data{nullptr, stbi_image_free};
         bool valid{false};
         std::string source;
     };
@@ -1557,7 +1492,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         auto& meshInfo = sceneMeshes_[i];
         auto decode = [shareLinear](const std::string& path, DecodedTex& out) {
             if (path.empty()) return;
-            out.data = stbi_load(path.c_str(), &out.width, &out.height, nullptr, 4);
+            out.data.reset(stbi_load(path.c_str(), &out.width, &out.height, nullptr, 4));
             out.valid = (out.data != nullptr);
             if (shareLinear && out.valid) {
                 std::error_code error;
@@ -1621,8 +1556,6 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             decode(deriveSibling(kMetalSuf, 2), metal);
             if (shareLinear && rough.valid && metal.valid &&
                 (rough.width != metal.width || rough.height != metal.height)) {
-                stbi_image_free(rough.data);
-                stbi_image_free(metal.data);
                 PRIMAL_LOG_STREAM(Error, "Render") << "[Sponza] mismatched roughness and metallic extents";
                 return;
             }
@@ -1638,15 +1571,16 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
                         out[px * 4 + 2] = metal.valid ? metal.data[px * 4 + 0] : 0;
                         out[px * 4 + 3] = 255;
                     }
-                    decORM[i] = {w, h, out, true, {}};
+                    decORM[i].width = w;
+                    decORM[i].height = h;
+                    decORM[i].data.reset(out);
+                    decORM[i].valid = true;
                     // No valid filename contains NUL. Preserve order, including absent channels.
                     if (shareLinear && (!rough.valid || !rough.source.empty()) &&
                         (!metal.valid || !metal.source.empty()))
                         decORM[i].source = rough.source + '\0' + metal.source;
                 }
             }
-            if (rough.data) stbi_image_free(rough.data);
-            if (metal.data) stbi_image_free(metal.data);
         }
     };
 
@@ -1688,6 +1622,22 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
     // One device, one materialSampler_, same linear RGBA8 and full mip chain.
     // Keep sRGB + floor correction, normal and ORM in distinct namespaces.
     std::unordered_map<std::string, ResourceHandle> normalMaps, ormMaps;
+    // Decoded assets require a real upload. Only missing source maps may
+    // use the fallback. On early failure reclaim each distinct upload once,
+    // before the material registry can take ownership or retire any source.
+    struct PendingSources {
+        RHIDeviceBase* device;
+        primal::utl::vector<ResourceHandle> textures;
+        ~PendingSources() {
+            for (auto texture : textures) device->DestroyTexture(texture);
+        }
+    } pending{device_, {}};
+    auto uploadSource = [&](const DecodedTex& decoded, DataFormat format) {
+        const auto texture = CreateTextureFromData(device_, decoded.width, decoded.height,
+                                                   decoded.data.get(), format);
+        if (texture != handles::INVALID_RESOURCE) pending.textures.push_back(texture);
+        return texture;
+    };
     auto uploadLinear = [&](const DecodedTex& decoded, auto& cache) -> ResourceHandle {
         if (shareLinear && decoded.source.empty()) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[P1Sponza] unresolved linear source identity";
@@ -1697,8 +1647,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             const auto found = cache.find(decoded.source);
             if (found != cache.end()) return found->second;
         }
-        const auto texture = CreateTextureFromData(device_, decoded.width, decoded.height,
-                                                   decoded.data, DataFormat::RGBA8_UNorm);
+        const auto texture = uploadSource(decoded, DataFormat::RGBA8_UNorm);
         if (shareLinear && texture != handles::INVALID_RESOURCE)
             cache.emplace(decoded.source, texture);
         return texture;
@@ -1723,7 +1672,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             if (scaleFloor) {
                 const size_t pixelCount = (size_t)decAlbedo[i].width * decAlbedo[i].height;
                 primal::graphics::rhi::card_surface_identity::ScaleTextureRgb(
-                    decAlbedo[i].data, pixelCount, floorAlbedoScale);
+                    decAlbedo[i].data.get(), pixelCount, floorAlbedoScale);
                 ++scaledFloorMeshes;
             }
             auto& cache = diffuseByPath[scaleFloor];
@@ -1731,13 +1680,11 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             if (auto existing = cache.find(path); existing != cache.end()) {
                 diffuseTex = existing->second;
             } else {
-                diffuseTex = CreateTextureFromData(device_, decAlbedo[i].width, decAlbedo[i].height,
-                    decAlbedo[i].data, DataFormat::RGBA8_sRGB);
-                if (diffuseTex != handles::INVALID_RESOURCE) {
-                    cache.emplace(path, diffuseTex);
-                    if (auto* replay = p0_burst::Active())
-                        replay->CapturePixels(i, decAlbedo[i].data, decAlbedo[i].width, decAlbedo[i].height);
-                }
+                diffuseTex = uploadSource(decAlbedo[i], DataFormat::RGBA8_sRGB);
+                if (diffuseTex == handles::INVALID_RESOURCE) return false;
+                cache.emplace(path, diffuseTex);
+                if (auto* replay = p0_burst::Active())
+                    replay->CapturePixels(i, decAlbedo[i].data.get(), decAlbedo[i].width, decAlbedo[i].height);
             }
         }
         if (diffuseTex == handles::INVALID_RESOURCE) { diffuseTex = fallbackDiffuse_; texFailed++; }
@@ -1746,6 +1693,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         ResourceHandle normalTex = handles::INVALID_RESOURCE;
         if (decNormal[i].valid) {
             normalTex = uploadLinear(decNormal[i], normalMaps);
+            if (normalTex == handles::INVALID_RESOURCE) return false;
         }
         if (normalTex == handles::INVALID_RESOURCE) {
             normalTex = fallbackNormal_;
@@ -1759,6 +1707,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         ResourceHandle ormTex = handles::INVALID_RESOURCE;
         if (decORM[i].valid) {
             ormTex = uploadLinear(decORM[i], ormMaps);
+            if (ormTex == handles::INVALID_RESOURCE) return false;
         }
         if (ormTex == handles::INVALID_RESOURCE) {
             ormTex = fallbackORM_;
@@ -1770,11 +1719,11 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         } else ormLoaded++;
 
         const u64 surfaceTextureDigest = diffuseTex == fallbackDiffuse_ ? fallbackDiffuseDigest :
-            rhi::card_surface_identity::Texture(u32(decAlbedo[i].width), u32(decAlbedo[i].height), decAlbedo[i].data);
+            rhi::card_surface_identity::Texture(u32(decAlbedo[i].width), u32(decAlbedo[i].height), decAlbedo[i].data.get());
         // §13/§14（stbi 释放前）：全分辨率线性平均色（方案 A）+ ≤256²
         // 盒滤波降采样 u8 副本（方案 B per-texel 采样源）。
         if (decAlbedo[i].valid && decAlbedo[i].data && decAlbedo[i].width > 0) {
-            const unsigned char* px = decAlbedo[i].data;
+            const unsigned char* px = decAlbedo[i].data.get();
             const int tw = decAlbedo[i].width, th = decAlbedo[i].height;
             double lr = 0, lg = 0, lb = 0;
             const size_t n = (size_t)tw * th;
@@ -1820,7 +1769,7 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             auto surface = std::make_shared<WorldSurfaceMaterial>();
             surface->values = meshInfo.surface;
             if (surface->values.masked && decAlbedo[i].valid)
-                surface->opacity.Set(decAlbedo[i].data, decAlbedo[i].width, decAlbedo[i].height);
+                surface->opacity.Set(decAlbedo[i].data.get(), decAlbedo[i].width, decAlbedo[i].height);
             if (!surface->values.emission_texture.empty()) {
                 const auto path = ResolveTexturePath(baseDir, surface->values.emission_texture);
                 int w{},h{},channels{};
@@ -1832,9 +1781,9 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             matInst->SetWorldSurface(std::move(surface));
         }
         // Free stbi buffers now that CreateTextureFromData has copied the pixels.
-        if (decAlbedo[i].data) stbi_image_free(decAlbedo[i].data);
-        if (decNormal[i].data) stbi_image_free(decNormal[i].data);
-        if (decORM[i].data) stbi_image_free(decORM[i].data);
+        decAlbedo[i].data.reset();
+        decNormal[i].data.reset();
+        decORM[i].data.reset();
 
         matInst->SetTexture(0, diffuseTex);
         matInst->SetTexture(1, normalTex);
@@ -1956,6 +1905,8 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         }
     }
 
+    // The worker may retire individual Vulkan source handles after its fence.
+    pending.textures.clear();
     auto buildJob = materialRegistry_->BuildAsync(device_);
     buildJob.Wait();
     if (!materialRegistry_->UploadToGPU(device_)) {

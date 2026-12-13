@@ -712,6 +712,14 @@ jobs:
           $binaryHash = (Get-FileHash -LiteralPath $player -Algorithm SHA256).Hash
           $engineHash = (Get-FileHash -LiteralPath 'Windows/Release/EngineDLL.dll' -Algorithm SHA256).Hash
           $bad = 0
+          # Exercise the exact interpreter used below. The fixture mocks Get-WinEvent
+          # in its own scope, without looking at any real application records.
+          try {
+            & (Join-Path $repo 'Tools/RenderBaseline/test_p1_player_faults.ps1') | Out-Null
+          } catch {
+            $bad = 1
+            Write-Output "::error::Player event fixture failed on PowerShell $($PSVersionTable.PSVersion) ($($_.Exception.GetType().Name))"
+          }
           foreach ($api in 'vulkan','d3d12') {
             $root = if ($api -eq 'vulkan') { Split-Path -Parent $player } else { $repo }
             $evidence = Join-Path $out $api
@@ -736,6 +744,13 @@ jobs:
                 $faults = [ordered]@{
                   status='unavailable'; stage=$faultStage; exception_type=$_.Exception.GetType().Name
                   start_utc=$started.ToString('o'); end_utc=$ended.ToString('o'); faults=@()
+                }
+                if ($_.Exception -is [System.Management.Automation.ParseException]) {
+                  $parse = $_.Exception.Errors | Select-Object -First 1
+                  if ($parse -and $parse.ErrorId -cmatch '^[A-Za-z0-9_]{1,96}$') {
+                    $faults['parser_id'] = $parse.ErrorId
+                    $faults['line'] = $parse.Extent.StartLineNumber
+                  }
                 }
                 $faultJson = ConvertTo-Json -InputObject $faults -Depth 4
               }

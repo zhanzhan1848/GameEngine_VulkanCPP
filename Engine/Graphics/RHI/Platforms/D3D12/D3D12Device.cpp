@@ -2221,11 +2221,19 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
         d3d12::D3D12DescriptorSet* set = GetDescriptorSet(write.dstSet);
         const bool stable = descriptorHeaps_.stableTables_;
         if (stable && !PrepareStableTable(set, true)) return;
+        const auto rejectWrite = [&](const char* reason) {
+            if (!descriptorFailure_) {
+                PRIMAL_LOG_STREAM(Error, "RHI") << "[D3D12Device] descriptor write set=" << write.dstSet
+                    << " binding=" << write.dstBinding << " type=" << static_cast<u32>(write.descriptorType)
+                    << " count=" << write.descriptorCount;
+            }
+            RejectTable(reason);
+        };
         if (!set) { if (trace) trace->Unknown(); continue; }
         if (!stable) EnsureSetRegionCurrent(set);  // 长寿命 set 跨帧护栏（见声明注释）
         d3d12::D3D12DescriptorSetLayout* layout = GetDescriptorSetLayout(set->GetLayout());
         if (!layout) {
-            if (stable) RejectTable("unresolved write layout");
+            if (stable) rejectWrite("unresolved write layout");
             if (trace) trace->Unknown();
             continue;
         }
@@ -2269,13 +2277,13 @@ void D3D12Device::updateDescriptorSetsImpl(u32 writeCount, const WriteDescriptor
             if (stable && (write.descriptorType == DescriptorType::Sampler ||
                            write.descriptorType == DescriptorType::CombinedImageSampler)) {
                 if (!layout->QueryBindingWithSampler(write.dstBinding, info)) {
-                    RejectTable("unresolved sampler binding");
+                    rejectWrite("unresolved sampler binding");
                     return;
                 }
             } else if (!(havePrefer
                   && layout->QueryBindingTyped(write.dstBinding, prefer, info))
                 && !layout->QueryBinding(write.dstBinding, info)) {
-                if (stable) RejectTable("unresolved write binding");
+                if (stable) rejectWrite("unresolved write binding");
                 if (trace) trace->Unknown();
                 continue;
             }

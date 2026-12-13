@@ -248,8 +248,13 @@ void VulkanDevice::shutdownImpl() {
     };
     lifecycleGeneration_=0;
     if (device_ != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(device_);
-        trace("wait");
+        const VkResult idle = vkDeviceWaitIdle(device_);
+        if (idle == VK_SUCCESS) {
+            trace("wait");
+        } else {
+            PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanDevice] Shutdown wait failed: "
+                                             << static_cast<int>(idle) << std::endl;
+        }
     }
 
     // P4c-F6: 隐式 compute UBO 基建(pool → set → layout → buffer)
