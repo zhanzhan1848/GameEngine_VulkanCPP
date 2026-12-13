@@ -34,6 +34,8 @@ on:
       - "EngineTest/UnitTests/RHI/**"
       - "EngineTest/UnitTests/CMakeLists.txt"
       - "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp"
+      - "EngineTest/UnitTests/Nanite/TestMeshletSynthesis.cpp"
+      - "EngineTest/UnitTests/RHI/Core/TestStableClusterCompaction.cpp"
       - "EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp"
       - "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp"
       - "EngineTest/UnitTests/Graphics/TestGIAdaptiveGovernor.cpp"
@@ -71,6 +73,8 @@ on:
       - "EngineTest/UnitTests/RHI/**"
       - "EngineTest/UnitTests/CMakeLists.txt"
       - "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp"
+      - "EngineTest/UnitTests/Nanite/TestMeshletSynthesis.cpp"
+      - "EngineTest/UnitTests/RHI/Core/TestStableClusterCompaction.cpp"
       - "EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp"
       - "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp"
       - "EngineTest/UnitTests/Graphics/TestGIAdaptiveGovernor.cpp"
@@ -1137,11 +1141,15 @@ jobs:
             EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp \
             -o out/p1-linux-vulkan/UnitHZBMipViews
           g++ -std=c++20 -O2 -DNDEBUG -pthread -I. -IEngine -IEngine/Common \
+            EngineTest/UnitTests/Nanite/TestMeshletSynthesis.cpp \
+            Engine/Graphics/Nanite/MeshletSynthesis.cpp -o out/p1-linux-vulkan/UnitMeshletSynthesis
+          g++ -std=c++20 -O2 -DNDEBUG -pthread -I. -IEngine -IEngine/Common \
             EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp \
             Engine/Graphics/Nanite/NaniteStreamingManager.cpp \
             Engine/Graphics/RHI/Core/RHIGarbageCollector.cpp \
             -o out/p1-linux-vulkan/TestNaniteStreamingManager
           set -o pipefail
+          ./out/p1-linux-vulkan/UnitMeshletSynthesis | tee out/p1-linux-vulkan/meshlets.log
           ./out/p1-linux-vulkan/UnitHZBMipViews | tee out/p1-linux-vulkan/hzb.log
           ./out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases | tee out/p1-linux-vulkan/atlases.log
           ./out/p1-linux-vulkan/TestNaniteStreamingManager | tee out/p1-linux-vulkan/streaming.log
@@ -1188,6 +1196,9 @@ jobs:
                       "EngineTest/UnitTests/RHI/Core/TestP1OnDemandLifecycle.cpp",
                       "EngineTest/UnitTests/RHI/Core/TestRHIResourceLedger.cpp",
                       "EngineTest/UnitTests/Graphics/TestSurfaceCacheOptionalAtlases.cpp",
+                      "EngineTest/UnitTests/Nanite/TestMeshletSynthesis.cpp",
+                      "Engine/Graphics/Nanite/MeshletSynthesis.cpp",
+                      "Engine/Graphics/Nanite/GeometryUpload.h",
                       "EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp",
                       "EngineTest/UnitTests/Graphics/TestNaniteStreamingManager.cpp",
                       "Tools/RenderBaseline/vulkan_lavapipe_offscreen_smoke.cpp"),
@@ -1195,6 +1206,7 @@ jobs:
                       "out/p1-linux-vulkan/UnitP1OnDemandLifecycle",
                       "out/p1-linux-vulkan/UnitRHIResourceLedger",
                       "out/p1-linux-vulkan/UnitSurfaceCacheOptionalAtlases",
+                      "out/p1-linux-vulkan/UnitMeshletSynthesis",
                       "out/p1-linux-vulkan/UnitHZBMipViews",
                       "out/p1-linux-vulkan/TestNaniteStreamingManager",
                       "out/p1-linux-vulkan/LavapipeOffscreenSmoke"),
@@ -1541,6 +1553,9 @@ jobs:
             UnitD3D12DescriptorSlotPolicy `
             UnitLumenPassLifetime `
             UnitSurfaceCacheOptionalAtlases `
+            UnitOfflineSDFInput `
+            UnitMeshletSynthesis `
+            TestStableClusterCompaction `
             UnitHZBMipViews `
             TestNaniteStreamingManager `
             TestVulkanNaniteSmoke `
@@ -1562,6 +1577,10 @@ jobs:
           $python = Get-Command python -ErrorAction SilentlyContinue
           if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
 
+          foreach ($test in @('UnitOfflineSDFInput','UnitMeshletSynthesis','TestStableClusterCompactionVulkan','TestClusterExpansionVulkan')) {
+            & ctest --test-dir $build -C Release -R "^$test$" --no-tests=error --output-on-failure --timeout 180
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           & ctest --test-dir $build -C Release -R "^UnitHZBMipViews$" --no-tests=error --output-on-failure --timeout 60
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $junit = Join-Path (Get-Location).Path "$env:P1_RESULTS/lifecycle.xml"
@@ -1814,6 +1833,10 @@ jobs:
             -o out/p1-macos-gpu/UnitP1OnDemandLifecycle
           ./out/p1-macos-gpu/UnitP1OnDemandLifecycle
           clang++ -std=c++20 -O2 -DNDEBUG -I. -IEngine -IEngine/Common EngineTest/UnitTests/Graphics/TestHZBMipViews.cpp -o out/p1-macos-gpu/UnitHZBMipViews
+          clang++ -std=c++20 -O2 -DNDEBUG -DAPPLE -DMACOS -I. -IEngine -IEngine/Common -IOSAPI/MAC \
+            EngineTest/UnitTests/Nanite/TestMeshletSynthesis.cpp \
+            Engine/Graphics/Nanite/MeshletSynthesis.cpp -o out/p1-macos-gpu/UnitMeshletSynthesis
+          ./out/p1-macos-gpu/UnitMeshletSynthesis
           ./out/p1-macos-gpu/UnitHZBMipViews
           python3 - <<'PY'
           import hashlib, json, os

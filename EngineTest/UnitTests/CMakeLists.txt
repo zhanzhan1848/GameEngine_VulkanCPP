@@ -362,6 +362,27 @@ endif()
 add_test(NAME UnitWorldLightGrid COMMAND UnitWorldLightGrid)
 set_target_properties(UnitWorldLightGrid PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
 
+add_executable(UnitMeshletSynthesis
+    Nanite/TestMeshletSynthesis.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/Graphics/Nanite/MeshletSynthesis.cpp)
+target_include_directories(UnitMeshletSynthesis PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+if(APPLE)
+    target_include_directories(UnitMeshletSynthesis PRIVATE ${CMAKE_SOURCE_DIR}/OSAPI/MAC)
+endif()
+add_test(NAME UnitMeshletSynthesis COMMAND UnitMeshletSynthesis)
+set_target_properties(UnitMeshletSynthesis PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
+add_executable(UnitOfflineSDFInput Nanite/TestOfflineSDFInput.cpp)
+target_include_directories(UnitOfflineSDFInput PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+if(APPLE)
+    target_include_directories(UnitOfflineSDFInput PRIVATE ${CMAKE_SOURCE_DIR}/OSAPI/MAC)
+endif()
+target_link_libraries(UnitOfflineSDFInput PRIVATE Engine)
+add_test(NAME UnitOfflineSDFInput COMMAND UnitOfflineSDFInput)
+set_target_properties(UnitOfflineSDFInput PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+
 # Use the production page manager with a CPU-allocated mock RHI on every platform.
 add_executable(TestNaniteStreamingManager
     Graphics/TestNaniteStreamingManager.cpp
@@ -2318,6 +2339,7 @@ if(APPLE)
         PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
     )
     add_test(NAME TestSceneSnapshot COMMAND TestSceneSnapshot)
+    set_tests_properties(TestSceneSnapshot PROPERTIES ENVIRONMENT "PRIMAL_SHADER_ROOT=${CMAKE_SOURCE_DIR}")
     set_target_properties(TestSceneSnapshot PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
@@ -5429,7 +5451,10 @@ if(ENABLE_VULKAN OR (APPLE AND NOT IOS))
             STABLE_COMPACTION_VULKAN_SPV="${STABLE_COMPACTION_TEST_SPV}")
         add_test(NAME TestStableClusterCompactionVulkan
             COMMAND TestStableClusterCompaction vulkan)
-        set_tests_properties(TestStableClusterCompactionVulkan PROPERTIES
+        add_test(NAME TestClusterExpansionVulkan
+            COMMAND TestStableClusterCompaction vulkan expand)
+        set_tests_properties(TestStableClusterCompactionVulkan TestClusterExpansionVulkan PROPERTIES
+            RUN_SERIAL TRUE
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
             LABELS "gpu;vulkan;stable-compaction")
     endif()
@@ -5441,7 +5466,10 @@ if(ENABLE_VULKAN OR (APPLE AND NOT IOS))
             STABLE_COMPACTION_METAL_SOURCE="${CMAKE_SOURCE_DIR}/EngineTest/shaders/GPUCullingPipeline.metal")
         add_test(NAME TestStableClusterCompactionMetal
             COMMAND TestStableClusterCompaction metal)
-        set_tests_properties(TestStableClusterCompactionMetal PROPERTIES
+        add_test(NAME TestClusterExpansionMetal
+            COMMAND TestStableClusterCompaction metal expand)
+        set_tests_properties(TestStableClusterCompactionMetal TestClusterExpansionMetal PROPERTIES
+            RUN_SERIAL TRUE
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
             LABELS "gpu;metal;stable-compaction")
     endif()

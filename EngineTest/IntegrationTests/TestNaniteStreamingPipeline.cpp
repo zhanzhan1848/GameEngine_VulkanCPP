@@ -3325,6 +3325,7 @@ void TestNaniteStreamingPipeline::BuildRenderGraph(
                 streamingManager_,
                 bufferIndex)) {  // Fixed: Use bufferIndex instead of frameCount_ for synchronization
                 std::cerr << "[NaniteCulling] Culling pipeline failed!" << std::endl;
+                return;
             }
 
             // Execute defers UpdateResults() until GPU completes - results will be available after render graph execution
@@ -3390,7 +3391,8 @@ void TestNaniteStreamingPipeline::BuildRenderGraph(
             // CRITICAL FIX: Use triple-buffered camera data matching the system
             u32 bufferIndex = currentBufferIndex;
 
-            // Execute the complete GPU-driven draw pipeline
+            if (data.scene_snapshot->GetClusterRefCount() &&
+                !cullingPipeline_->CanConsumeResults(*data.culling_results, bufferIndex)) return;
             // The pipeline handles its own render pass begin/end internally
             if (!gpuDrawPipeline_->Execute(cmd, *data.scene_snapshot, cameraBuffers_[bufferIndex].view_matrix, cameraBuffers_[bufferIndex].proj_matrix, *data.culling_results, frameCount_, currentBufferIndex)) {
                 std::cerr << "[GPU Draw] ERROR: Pipeline execution failed!" << std::endl;

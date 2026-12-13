@@ -138,7 +138,6 @@ struct ClusterVisibility {
 @group(0) @binding(12) var<storage, read> cluster_map: array<ClusterMapEntry>;
 
 // Constants matching Metal.
-const MAX_CLUSTERS_PER_INSTANCE: u32 = 256u;
 const MAX_INSTANCES: u32 = 100000u;
 
 // ---- Helpers ----------------------------------------------------------------
@@ -398,16 +397,16 @@ fn stage4_cluster_expansion(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let cluster_count = inst.meta0.w;
-        if (cluster_count > MAX_CLUSTERS_PER_INSTANCE) {
+        let global_cluster_base = inst.meta1.x;
+        // Validate the entire map span without wrapping base + count. A
+        // single geometry can own more than 256 clusters.
+        if (global_cluster_base > uniforms.cluster_count ||
+            cluster_count > uniforms.cluster_count - global_cluster_base) {
             continue;
         }
-        let global_cluster_base = inst.meta1.x;
 
         for (var i: u32 = 0u; i < cluster_count; i = i + 1u) {
             let cluster_map_idx = global_cluster_base + i;
-            if (cluster_map_idx < global_cluster_base || cluster_map_idx >= uniforms.cluster_count) {
-                continue;
-            }
 
             // T4.6.5 part 35.2: per-cluster bounds via cluster_map → meshlets.
             // Old mitigation (instance bounds for all clusters) made Stage5 HZB
@@ -658,11 +657,8 @@ fn stage7_build_indirect_commands(@builtin(global_invocation_id) gid: vec3<u32>)
     if (visible_count > uniforms.cluster_count) {
         visible_count = uniforms.cluster_count;
     }
-    if (visible_count > MAX_INSTANCES) {
-        visible_count = MAX_INSTANCES;
-    }
 
-    // Matches Metal:1430 — 384 verts = 128 triangles (one meshlet's worth).
+    // One draw instance per visible cluster, independent of scene instance count.
     indirect_commands[0] = 384u;            // vertex_count
     indirect_commands[1] = visible_count;   // instance_count (one draw per visible meshlet)
     indirect_commands[2] = 0u;              // first_vertex

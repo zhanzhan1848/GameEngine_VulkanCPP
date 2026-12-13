@@ -132,6 +132,9 @@ public:
     // fence signal or a timed-out wait must use the completion path.
     void DiscardResourceRecording(u32 slot);
     bool CanRecordFrame() const { return !requires_recording_rebuild_; }
+    // No frame commands were encoded. The caller can release its unsubmitted
+    // command buffer and retry the same frame after the asset becomes ready.
+    bool GeometryFrameDeferred() const { return geometry_frame_deferred_; }
     bool CommitResourceSubmission(u32 slot, rhi::SyncHandle fence, bool submitted);
     bool DrainResourceSubmissions();
     // Synchronous hosts keep ownership on success. On failure this function
@@ -673,7 +676,7 @@ private:
     void ShutdownSubsystems();
     void ShutdownLumenPasses();
 
-    void UpdatePerFrame(RenderScene& scene, RenderView& view);
+    bool UpdatePerFrame(RenderScene& scene, RenderView& view);
     void BuildRenderGraph(rhi::ResourceHandle backBuffer, u32 currentBufferIndex);
     void CaptureWorldLights(const RenderScene& scene);
     void UploadWorldLightCandidates(u32 index, WorldLightBinding& frame);
@@ -789,6 +792,7 @@ private:
     bool recorded_surface_cache_{false};
     int p1_debug_slot_{-2};
     bool uncertain_submission_{false};
+    bool geometry_frame_deferred_{false};
     bool requires_recording_rebuild_{false};
     u32 uncertain_slot_{};
     rhi::CommandBufferHandle retained_command_{rhi::handles::INVALID_COMMAND_BUFFER};

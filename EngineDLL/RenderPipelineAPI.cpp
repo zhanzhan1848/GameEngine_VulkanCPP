@@ -1853,11 +1853,17 @@ u32 PipelineRenderFrameInternal(u64 target_handle, u32 camera_id_in, u32 surface
         auto* device = p->GetDevice();
         const u32 slot = static_cast<u32>(p->GetFrameCount() % 3);
         const bool d3d12Frame = device && device->GetPlatform() == rhi::RHIPlatform::D3D12;
+        const bool wasComplete = g_editor_slot_completed[slot];
         if (!begin_offscreen_frame(device, slot, d3d12Frame)) return 0;
         const auto before = p->GetFrameCount();
         p->Render(*scene, view, entry->texture->GetHandle(), desc,
                   track ? g_player_tracking.fence : rhi::handles::INVALID_SYNC);
         // Render records its own submission. Never commit it a second time.
+        if (p->GeometryFrameDeferred()) {
+            g_editor_slot_completed[slot] = wasComplete;
+            if (d3d12Frame) device->EndFrame();
+            return 0;
+        }
         if (track && !g_player_tracking.Finish(*p, before)) return 0;
         if (p->GetFrameCount() != before + 1) return 0;
         // StandardRenderPipeline::Render waits on cmd->WaitForCompletion() before returning.
@@ -1931,6 +1937,7 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     const u32 bufferIndex = static_cast<u32>(p->GetFrameCount() % 3);
     const bool track = g_player_tracking.Active(p);
     if (track && !g_player_tracking.Begin(*p, "external")) return 0;
+    const bool wasComplete = g_editor_slot_completed[bufferIndex];
     if (!begin_offscreen_frame(device, bufferIndex, d3d12Frame)) return 0;
     const auto finishD3D12Frame = [&]() {
         if (d3d12Frame) device->EndFrame();
@@ -1952,6 +1959,15 @@ EDITOR_INTERFACE u32 PipelineRenderFrameRWCB(u64 target_handle, u32 camera_id_in
     const auto fence = track ? g_player_tracking.fence : rhi::handles::INVALID_SYNC;
     p->RenderWithCommandBuffer(*scene, view, entry->texture->GetHandle(), desc,
                                cmd, bufferIndex, cmdHandle, fence);
+
+    if (p->GeometryFrameDeferred()) {
+        // No Submit call, so there is no in-flight list or uncertain fence.
+        g_editor_slot_completed[bufferIndex] = wasComplete;
+        cmd->End();
+        device->DestroyCommandBuffer(cmdHandle);
+        finishD3D12Frame();
+        return 0;
+    }
 
     QueueSubmitInfo submitInfo{};
     submitInfo.cmdBuffer = cmdHandle;

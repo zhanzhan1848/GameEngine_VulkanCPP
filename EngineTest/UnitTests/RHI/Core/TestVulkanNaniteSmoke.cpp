@@ -617,6 +617,17 @@ static TestResult TestGPUCullingPageDraw(RHIPlatform platform, bool instanceStri
     bool cullOk = cull.Execute(vcmd, snap, viewMat, projMat, nullptr, 0);
     TEST_ASSERT(cullOk && !cull.IsForcePassAll(), "GPUCullingPipeline::Execute without forced visibility");
 
+    const CullingResults published = cull.GetResults();
+    TEST_ASSERT(cull.CanConsumeResults(published, 0), "Same-slot result is ready");
+    TEST_ASSERT(!cull.CanConsumeResults(published, 1) && !cull.CanConsumeResults(published, 3),
+                "Reject an unrecorded or out-of-range frame slot");
+    auto mixed = published;
+    mixed.indirect_args_buffer = cull.GetIndirectBuffer(1);
+    TEST_ASSERT(!cull.CanConsumeResults(mixed, 0), "Reject mixed indirect args");
+    mixed = published;
+    mixed.visible_cluster_list_buffer = cull.GetVisibleClusterListBuffer(1);
+    TEST_ASSERT(!cull.CanConsumeResults(mixed, 0), "Reject mixed visibility data");
+
     // T4.6.5 part 22.1 → 07469f3 语义修正:GPUDrivenDrawPipeline 与 GPUCullingPipeline
     // 现在按"同帧同槽"约定工作 —— Stage2/Stage3 用 buffer_index 直接读 cull 本帧
     // 写入的 slot（生产侧 StandardRenderPipeline 对两者传同一个 cbIdx；cull 结尾的

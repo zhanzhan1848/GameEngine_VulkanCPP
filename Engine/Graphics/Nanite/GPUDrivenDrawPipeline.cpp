@@ -28,7 +28,6 @@
 #include <cstring>
 #include <iostream>
 #include <algorithm>
-#include <set>
 #include <map>
 #include "Engine/Common/CoreLogStream.h"
 
@@ -2085,7 +2084,7 @@ bool GPUDrivenDrawPipeline::ReplaceMergedInstances(const RenderSceneSnapshot& sn
 
 u32 GPUDrivenDrawPipeline::GetCullingMeshletCount(const RenderSceneSnapshot& snapshot) const {
     const auto& instances = snapshot.GetInstanceData();
-    if (snapshot.GetGeometrySignature() != geometry_signature_ ||
+    if (snapshot.HasPendingGeometry() || snapshot.GetGeometrySignature() != geometry_signature_ ||
         snapshot.GetClusterRefCount() != cluster_map_entry_count_ ||
         snapshot.GetInstanceCount() != instances.size() || instances.empty() ||
         cluster_map_entry_count_ == 0 ||
@@ -2125,6 +2124,12 @@ bool GPUDrivenDrawPipeline::TryUpdateGeometryData(const RenderSceneSnapshot& sce
                 << " builtMeshlets=" << total_meshlet_count_ << std::endl;
         }
     }
+    // Even a newly available one-meshlet asset needs a fresh snapshot:
+    // the placeholder has the same count but different bounds.
+    if (scene_snapshot.HasPendingGeometry()) {
+        if (total_meshlet_count_) DestroyGlobalGeometryBuffers();
+        return false;
+    }
     const u64 sig = scene_snapshot.GetGeometrySignature();
     if (total_meshlet_count_ > 0) {
         // [PassDebugView 排查] 原实现恒早退：编辑器运行中注册的实体（用户
@@ -2133,7 +2138,7 @@ bool GPUDrivenDrawPipeline::TryUpdateGeometryData(const RenderSceneSnapshot& sce
         // 即全量重建（编辑器增删频率低，重建成本可接受）。
         const auto& inst0 = scene_snapshot.GetInstanceData();
         if (inst0.empty()) { DestroyGlobalGeometryBuffers(); return true; }
-        if (sig == geometry_signature_) {
+        if (sig == geometry_signature_ && GetCullingMeshletCount(scene_snapshot)) {
             if ((refreshInstances || global_instance_data_buffer_ == rhi::handles::INVALID_RESOURCE) &&
                 !ReplaceMergedInstances(scene_snapshot)) return failUpload();
             return true;
@@ -2148,75 +2153,162 @@ bool GPUDrivenDrawPipeline::TryUpdateGeometryData(const RenderSceneSnapshot& sce
     }
 
     const auto& instanceData = scene_snapshot.GetInstanceData();
-    std::set<id::id_type> processedGeometries;
+    const u32 totalClusters = scene_snapshot.GetClusterRefCount();
+    if (instanceData.size() != scene_snapshot.GetInstanceCount()) return failUpload();
 
-    // std::cout << "[GPUDrivenDrawPipeline] Building Global Geometry Buffers..." << std::endl;
-
-    // 1. Calculate total sizes
     struct PackedV3 { float x, y, z; };
+    struct VertexElement {
+        u32 colorTSign;       // 4 bytes
+        u32 normal;           // 4 bytes (stored as uint, unpacked to vec2)
+        u32 tangent;          // 4 bytes (stored as uint, unpacked to vec2)
+        u32 padding;          // 4 bytes (padding for alignment)
+        math::v2 uv;          // 8 bytes
+        // Total: 4+4+4+4+8 = 24 bytes
+    };
+    static_assert(sizeof(VertexElement) == 24);
 
-    u32 totalMeshlets = 0;
-    u32 totalVertices = 0;
-    u32 totalTriangles = 0; // total meshlet triangle indices (bytes or count?) - count
-    u32 totalPositions = 0;
-    u32 totalElements = 0; // 🔥 NEW: For element buffer (Normal, Tangent, UV)
+    utl::vector<rhi::RHIMeshlet> mergedMeshlets;
+    utl::vector<u32> mergedVertices;
+    utl::vector<u8> mergedTriangles;
+    utl::vector<PackedV3> mergedPositions;
+    utl::vector<VertexElement> mergedElements;
+    utl::vector<ClusterMapEntry> clusterMapData;
 
-    // Use packed float3 for positions to match Metal's packed_float3 and typical disk format
+    // Resolve each asset just once. The old size and fill passes copied the
+    // entire asset twice and could observe different versions during import.
+    auto appendGeometry = [&](id::id_type geometry) -> u32 {
+        rhi::RHIMeshAsset meshAsset;
+        if (!content::get_rhi_mesh_asset(content::get_rhi_mesh_id(geometry), meshAsset) ||
+            meshAsset.position_buffer.empty() || meshAsset.position_buffer.size() % sizeof(PackedV3))
+            return 0;
 
-    // Cache synthesized meshlet data per-geometry so the fill loop below can
-    // re-use it without recomputing. Sponza.model has no MSHL sections — we
-    // generate meshlets on the fly from the index buffer.
-    std::unordered_map<id::id_type, SynthesizedMeshlets> synthesized;
-
-    for (const auto& instance : instanceData) {
-        if (processedGeometries.count(instance.geometry_id)) continue;
-
-        graphics::rhi::RHIMeshAsset meshAsset;
-        // [PassDebugView 排查] 必须与下方填充循环一致地走 get_rhi_mesh_id
-        // 两步解析：geometry_content_id 是 hierarchy ID 空间，直接当 rhi
-        // asset ID 查会拿到别的网格 → 尺寸按错资产算、数据按对资产填，
-        // 错位产生退化几何（内置 Plane 只剩一条细线）。hierarchy ID 与
-        // rhi asset ID 只在注册时序恰好重合时才相等（corridor 侥幸命中）。
-        if (primal::content::get_rhi_mesh_asset(
-                primal::content::get_rhi_mesh_id(instance.geometry_id), meshAsset)) {
-            const bool needsSynthesis = meshAsset.meshlets.empty();
-            if (needsSynthesis) {
-                SynthesizedMeshlets& synth = synthesized[instance.geometry_id];
-                SynthesizeMeshlets(meshAsset, synth);
-                totalMeshlets += (u32)synth.meshlets.size();
-                totalVertices += (u32)synth.meshlet_vertices.size();
-                totalTriangles += (u32)synth.meshlet_triangles.size();
-            } else {
-                totalMeshlets += (u32)meshAsset.meshlets.size();
-                totalVertices += (u32)meshAsset.meshlet_vertices.size();
-                totalTriangles += (u32)meshAsset.meshlet_triangles.size();
-            }
-
-            // RHIMeshAsset stores positions as bytes
-            // Assuming the asset data is tightly packed float3 (12 bytes)
-            totalPositions += (u32)(meshAsset.position_buffer.size() / sizeof(PackedV3));
-
-            // 🔥 NEW: Element buffer (Normal, Tangent, UV)
-            // Element buffer size should match position buffer size (one element per vertex)
-            totalElements += (u32)(meshAsset.position_buffer.size() / sizeof(PackedV3));
-
-            processedGeometries.insert(instance.geometry_id);
-        } else {
-            // Asset resolution failed for this instance — skip silently,
-            // the geometry simply won't appear in the merged buffers.
+        const u64 positions = meshAsset.position_buffer.size() / sizeof(PackedV3);
+        if (positions > UINT32_MAX - mergedPositions.size()) return 0;
+        const u32 posCount = static_cast<u32>(positions);
+        const u32 currentPositionOffset = static_cast<u32>(mergedPositions.size());
+        const u64 required = currentPositionOffset + positions;
+        if (required > mergedPositions.capacity()) {
+            const u64 capacity = mergedPositions.capacity();
+            mergedPositions.reserve(std::max(required, capacity + capacity / 2));
         }
-    }
+        mergedPositions.resize(required);
+        std::memcpy(mergedPositions.data() + currentPositionOffset, meshAsset.position_buffer.data(),
+                    meshAsset.position_buffer.size());
 
-    if (totalMeshlets == 0) return scene_snapshot.GetClusterRefCount() == 0;
+        // Copy Elements (Normal, Tangent, UV)
+        // Source is static_normal_texture (Geometry.h). Layout depends on
+        // platform: Mac's simd::float2 has alignof=8 forcing sizeof=24,
+        // other platforms sizeof=20. Either way the leading 12 bytes are
+        //   [0..3]  u8 color[3] + u8 t_sign
+        //   [4..7]  u16 normal[2]   (LE: low16 = normal[0]=X, high16 = normal[1]=Y)
+        //   [8..11] u16 tangent[2]  (same layout as normal)
+        // UV follows: 20-byte src → offset 12; 24-byte src → offset 16.
+        //
+        // Dest VertexElement packs normal as u32 with X in HIGH 16 and Y in
+        // LOW 16 — that's what GPUDrivenDraw.wgsl::unpack_normal expects
+        // (hi = (packed>>16)&0xFFFF → f.x; lo = packed&0xFFFF → f.y).
+        //
+        // The previous DIRECT COPY branch blitted the raw source u32 at
+        // bytes 4-7, which on LE is (Y<<16)|X — silently swapping X/Y in
+        // the shader. For a (0,1,0) floor normal that yields f≈(1,0), d>1
+        // fallback fires, and the resulting tilted N breaks deferred light
+        // direction. Field-by-field extraction is the only correct path.
+        u32 elemCount = posCount;
+        const u64 srcTotal = meshAsset.element_buffer.size();
+        const u8* srcData = meshAsset.element_buffer.data();
+        const u64 srcStride = (elemCount > 0) ? (srcTotal / elemCount) : 0;
+        if (srcStride == 24 || srcStride == 20) {
+            const u64 uvOffset = (srcStride == 24) ? 16 : 12;
+            for(u32 i=0; i<elemCount; ++i) {
+                const u8* src = srcData + i * srcStride;
+                VertexElement dest{};
+                dest.colorTSign = (u32)src[0] | ((u32)src[1] << 8) |
+                                  ((u32)src[2] << 16) | ((u32)src[3] << 24);
+                // memcpy avoids alignment UB — element_buffer.data() is
+                // only 1-byte aligned, so reinterpret_cast<u16*> is UB on
+                // strict-alignment ISAs even though x86/ARM tolerate it.
+                u16 n0, n1, t0, t1;
+                memcpy(&n0, src + 4, sizeof(u16));
+                memcpy(&n1, src + 6, sizeof(u16));
+                memcpy(&t0, src + 8, sizeof(u16));
+                memcpy(&t1, src + 10, sizeof(u16));
+                dest.normal = ((u32)n0 << 16) | (u32)n1;
+                dest.tangent = ((u32)t0 << 16) | (u32)t1;
+                dest.padding = 0;
+                memcpy(&dest.uv, src + uvOffset, sizeof(math::v2));
+                mergedElements.push_back(dest);
+            }
+        } else if (meshAsset.element_buffer.size() >= u64(elemCount) * 8) {
+            // 8-byte source format (static_normal: color[3]+t_sign+normal[2]) - convert to 24-byte
+            const u8* srcData = meshAsset.element_buffer.data();
+            for(u32 i=0; i<elemCount; ++i) {
+                const u8* src = srcData + u64(i) * 8;
+                VertexElement dest{};
+                dest.colorTSign = (u32)src[0] | ((u32)src[1] << 8) | ((u32)src[2] << 16) | ((u32)src[3] << 24);
+                u16 n0 = *reinterpret_cast<const u16*>(src + 4);
+                u16 n1 = *reinterpret_cast<const u16*>(src + 6);
+                dest.normal = ((u32)n0 << 16) | (u32)n1;
+                dest.tangent = 0; // No tangent data
+                dest.padding = 0;
+                dest.uv = math::v2{0.0f, 0.0f};
+                mergedElements.push_back(dest);
+            }
+        } else {
+            // Element buffer missing or wrong size - fill with defaults
+            VertexElement defaultElem{};
+            defaultElem.colorTSign = 0xFFFFFFFF;
+            defaultElem.normal = 0x80008000; // {0, 0} → Z=1 (up)
+            defaultElem.tangent = 0x80008000;
+            defaultElem.uv = math::v2{0.0f, 0.0f};
+            for(u32 i=0; i<elemCount; ++i) mergedElements.push_back(defaultElem);
+        }
 
-    PRIMAL_LOG_STREAM(Info, "Render") << "[GPUDrivenDrawPipeline] Building Global Buffers:" << std::endl;
-    PRIMAL_LOG_STREAM(Info, "Render") << "  Meshlets: " << totalMeshlets << std::endl;
-    PRIMAL_LOG_STREAM(Info, "Render") << "  Vertices: " << totalVertices << std::endl;
-    PRIMAL_LOG_STREAM(Info, "Render") << "  Triangles: " << totalTriangles << std::endl;
-    PRIMAL_LOG_STREAM(Info, "Render") << "  Positions: " << totalPositions << std::endl;
-    PRIMAL_LOG_STREAM(Info, "Render") << "  Elements: " << totalElements << std::endl;
+        if(LegacyNormalSignsEnabled(device_))
+            RecoverLegacyRasterSigns(meshAsset,mergedElements,mergedElements.size()-elemCount);
 
-    // 2. Allocate Global Buffers
+        auto appendMeshlets = [&](const auto& source) -> u32 {
+            const auto& vertices = source.meshlet_vertices;
+            const auto& triangles = source.meshlet_triangles;
+            if (source.meshlets.empty() || source.meshlets.size() > UINT32_MAX - mergedMeshlets.size() ||
+                vertices.size() > UINT32_MAX - mergedVertices.size() ||
+                triangles.size() > UINT32_MAX - 3u - mergedTriangles.size()) return 0;
+            const u32 vertexBase = static_cast<u32>(mergedVertices.size());
+            const u32 triangleBase = static_cast<u32>(mergedTriangles.size());
+            for (const auto& m : source.meshlets) {
+                if (m.vertex_count > kMeshletMaxVertices || m.triangle_count > kMeshletMaxTriangles ||
+                    u64(m.vertex_offset) + m.vertex_count > vertices.size() ||
+                    u64(m.triangle_offset) + 3u * m.triangle_count > triangles.size()) return 0;
+                if (!meshAsset.meshlets.empty() &&
+                    !ValidLocalTriangleIndices(triangles.data(), triangles.size(), m.triangle_offset,
+                                               m.triangle_count, m.vertex_count)) return 0;
+                auto global = m;
+                global.vertex_offset += vertexBase;
+                global.triangle_offset += triangleBase;
+                mergedMeshlets.push_back(global);
+            }
+            for (u32 idx : vertices) {
+                if (idx >= posCount) return 0;
+                mergedVertices.push_back(idx + currentPositionOffset);
+            }
+            for (u8 idx : triangles) mergedTriangles.push_back(idx);
+            return static_cast<u32>(source.meshlets.size());
+        };
+        if (!meshAsset.meshlets.empty()) return appendMeshlets(meshAsset);
+        SynthesizedMeshlets synthesized;
+        SynthesizeMeshlets(meshAsset, synthesized);
+        return appendMeshlets(synthesized);
+    };
+
+    if (!BuildMergedClusterMap(instanceData, totalClusters, appendGeometry, clusterMapData,
+                               cpu_cluster_meshlets_)) return failUpload();
+    if (!totalClusters) return true;
+
+    const u32 totalMeshlets = static_cast<u32>(mergedMeshlets.size());
+    const u32 totalVertices = static_cast<u32>(mergedVertices.size());
+    const u32 totalTriangles = static_cast<u32>(mergedTriangles.size());
+    const u32 totalPositions = static_cast<u32>(mergedPositions.size());
+    const u32 totalElements = static_cast<u32>(mergedElements.size());
+
     // R19（2026-11-16，run 43887484324）：本函数创建的全部全局 buffer 的
     // bindFlags 补显式 ResourceUsage::UnorderedAccess 位。D3D12 端 R16 reroute
     // 据此把宿主可见堆（Dynamic→UPLOAD）改道 DEFAULT+ALLOW_UNORDERED_ACCESS
@@ -2256,257 +2348,12 @@ bool GPUDrivenDrawPipeline::TryUpdateGeometryData(const RenderSceneSnapshot& sce
     global_vertex_buffer_ = device_->CreateBuffer(positionDesc);
 
     // 🔥 NEW: Global Elements (Normal, Tangent, UV)
-    // Each element is 20 bytes: ColorTSign(4) + Normal(4) + Tangent(4) + UV(8)
-    // Matches TestParticleSponza VertexElement format (NO padding)
     rhi::BufferDesc elementDesc{};
-    elementDesc.size = totalElements * 24; // 24 bytes per vertex element
+    elementDesc.size = totalElements * sizeof(VertexElement);
     elementDesc.bindFlags = (u32)(rhi::BufferUsageFlags::Storage) | (u32)(rhi::ResourceUsage::UnorderedAccess);
     elementDesc.usage = rhi::GPUMemoryUsage::Dynamic;
     global_element_buffer_ = device_->CreateBuffer(elementDesc);
 
-    // 3. Fill Data
-    // We need staging buffers or map/unmap. Since these are Static, we might need staging.
-    // For simplicity in this test, let's assume we can create staging buffers, fill them, and copy.
-    // Or just use CreateBuffer with initial data if supported (RHI abstract might hide it).
-    // Here we'll allocate CPU memory, fill it, and use a helper to upload.
-
-    utl::vector<rhi::RHIMeshlet> mergedMeshlets;
-    mergedMeshlets.reserve(totalMeshlets);
-
-    utl::vector<u32> mergedVertices;
-    mergedVertices.reserve(totalVertices);
-
-    // Meshlet triangle indices (byte-packed u8).
-    utl::vector<u8> mergedTriangles;
-    mergedTriangles.reserve(totalTriangles);
-
-    utl::vector<PackedV3> mergedPositions;
-    mergedPositions.reserve(totalPositions);
-
-    // 🔥 Vertex elements (Normal, Tangent, UV) - 24 bytes per vertex
-    // Uses padding to match traditional rendering format
-    struct VertexElement {
-        u32 colorTSign;       // 4 bytes
-        u32 normal;           // 4 bytes (stored as uint, unpacked to vec2)
-        u32 tangent;          // 4 bytes (stored as uint, unpacked to vec2)
-        u32 padding;          // 4 bytes (padding for alignment)
-        math::v2 uv;          // 8 bytes
-        // Total: 4+4+4+4+8 = 24 bytes
-    };
-    utl::vector<VertexElement> mergedElements;
-    mergedElements.reserve(totalElements);
-
-    u32 currentMeshletOffset = 0;
-    u32 currentVertexOffset = 0;   // Offset in global_meshlet_vertices_buffer
-    u32 currentTriangleOffset = 0; // Offset in global_meshlet_triangles_buffer
-    u32 currentPositionOffset = 0; // Offset in global_vertex_buffer
-
-    processedGeometries.clear();
-
-    // Re-iterate to fill data (order must match iteration in Culling Pipeline?)
-    // Culling Pipeline iterates instances. Instances point to GeometryID.
-    // We need a map: GeometryID -> GlobalMeshletStartIndex
-    // But wait, InstanceData has `cluster_start`. This is set by `SceneSnapshot`.
-    // We need to ensure `SceneSnapshot`'s `cluster_start` matches our packing order.
-    // `SceneSnapshot` assigns `cluster_start` sequentially based on instance order.
-    // BUT we are packing based on Unique Geometry.
-    // This is a mismatch!
-    
-    // CORRECTION:
-    // If we pack by Unique Geometry, then multiple instances sharing the same geometry 
-    // will share the same meshlet data.
-    // The `cluster_start` in `InstanceData` is currently:
-    //   instance[0].cluster_start = 0
-    //   instance[1].cluster_start = instance[0].cluster_count
-    // This implies `cluster_start` is a unique range for THAT INSTANCE.
-    // If we use Instanced Drawing where InstanceID -> ClusterID, we need to map:
-    //   InstanceID -> [GlobalClusterStart, GlobalClusterEnd]
-    // 
-    // In `GPUCullingPipeline`, we output `visible_cluster_indices`.
-    // These indices are in the range [0, TotalClustersInScene].
-    // "TotalClustersInScene" assumes we duplicated clusters for each instance?
-    // Let's check `RenderSceneSnapshot::Initialize`.
-    
-    // If `RenderSceneSnapshot` treats clusters as unique per instance (which it seems to do),
-    // then our Global Buffer should also duplicate meshlets for each instance? 
-    // NO, that defeats the purpose of instancing.
-    
-    // GPU-Driven Rendering typically works by:
-    // 1. Culling produces a list of visible (MeshletID, InstanceID) pairs.
-    // 2. OR Culling produces a list of visible ClusterIDs, where ClusterID encodes (MeshID, LocalClusterID).
-    
-    // In our case, `GPUCullingPipeline` outputs `visible_cluster_indices`.
-    // These indices correspond to the flattened list of all clusters in all instances.
-    // So if Instance 0 has 10 clusters, and Instance 1 has 10 clusters (same mesh):
-    //   Cluster 0-9 -> Instance 0
-    //   Cluster 10-19 -> Instance 1
-    
-    // So, `GlobalMeshletBuffer` should store UNIQUE Meshlets (per geometry).
-    // And we need a way to map FlattenedClusterID -> (GeometryID, LocalClusterID, InstanceID).
-    
-    // BUT `GPUCullingPipeline` logic:
-    //   results_.visible_cluster_indices.push_back(instance.cluster_start + c);
-    
-    // If we want to use `DrawIndirect(vertexCount, instanceCount, ...)`,
-    // and `instanceCount` = `visible_cluster_count`.
-    // Vertex Shader runs `visible_cluster_count` times.
-    // `instanceID` (0..visible_count) -> `ClusterID` (from compacted buffer).
-    
-    // Now, what does `ClusterID` represent?
-    // It represents `instance.cluster_start + local_cluster_index`.
-    // This `ClusterID` is unique for every cluster of every instance.
-    
-    // We need to map `ClusterID` -> `MeshletData`.
-    // If we duplicate MeshletData for every instance, memory usage explodes.
-    // We should map `ClusterID` -> `(GlobalMeshletIndex, InstanceIndex)`.
-    
-    // Since we don't have a buffer for that mapping yet, we can create one!
-    // `GlobalClusterMapBuffer`:
-    //    struct ClusterMap { uint globalMeshletIndex; uint instanceIndex; };
-    //    Buffer[TotalClustersInScene]
-    
-    // Then Shader:
-    //    uint flatClusterID = compact_cluster_ids[instanceID];
-    //    ClusterMap map = cluster_map[flatClusterID];
-    //    Meshlet meshlet = global_meshlets[map.globalMeshletIndex];
-    //    // transform using map.instanceIndex
-    
-    // So we need:
-    // 1. `GlobalMeshlets` (Unique)
-    // 2. `ClusterMap` (Per Instance Cluster)
-    
-    // Let's build `GlobalMeshlets` (Unique) first.
-    std::unordered_map<id::id_type, u32> geometryToGlobalMeshletBase;
-    
-    for (const auto& instance : instanceData) {
-        if (processedGeometries.count(instance.geometry_id)) continue;
-        
-        graphics::rhi::RHIMeshAsset meshAsset;
-        if (primal::content::get_rhi_mesh_asset(
-                primal::content::get_rhi_mesh_id(instance.geometry_id), meshAsset)) {
-            
-            geometryToGlobalMeshletBase[instance.geometry_id] = currentMeshletOffset;
-            
-            // Copy Positions
-            // Assume input is packed float3 (12 bytes)
-            u32 posCount = (u32)(meshAsset.position_buffer.size() / sizeof(PackedV3));
-            const PackedV3* posSrc = reinterpret_cast<const PackedV3*>(meshAsset.position_buffer.data());
-            for(u32 i=0; i<posCount; ++i) mergedPositions.push_back(posSrc[i]);
-
-            // Copy Elements (Normal, Tangent, UV)
-            // Source is static_normal_texture (Geometry.h). Layout depends on
-            // platform: Mac's simd::float2 has alignof=8 forcing sizeof=24,
-            // other platforms sizeof=20. Either way the leading 12 bytes are
-            //   [0..3]  u8 color[3] + u8 t_sign
-            //   [4..7]  u16 normal[2]   (LE: low16 = normal[0]=X, high16 = normal[1]=Y)
-            //   [8..11] u16 tangent[2]  (same layout as normal)
-            // UV follows: 20-byte src → offset 12; 24-byte src → offset 16.
-            //
-            // Dest VertexElement packs normal as u32 with X in HIGH 16 and Y in
-            // LOW 16 — that's what GPUDrivenDraw.wgsl::unpack_normal expects
-            // (hi = (packed>>16)&0xFFFF → f.x; lo = packed&0xFFFF → f.y).
-            //
-            // The previous DIRECT COPY branch blitted the raw source u32 at
-            // bytes 4-7, which on LE is (Y<<16)|X — silently swapping X/Y in
-            // the shader. For a (0,1,0) floor normal that yields f≈(1,0), d>1
-            // fallback fires, and the resulting tilted N breaks deferred light
-            // direction. Field-by-field extraction is the only correct path.
-            u32 elemCount = posCount;
-            const u64 srcTotal = meshAsset.element_buffer.size();
-            const u8* srcData = meshAsset.element_buffer.data();
-            const u64 srcStride = (elemCount > 0) ? (srcTotal / elemCount) : 0;
-            if (srcStride == 24 || srcStride == 20) {
-                const u64 uvOffset = (srcStride == 24) ? 16 : 12;
-                for(u32 i=0; i<elemCount; ++i) {
-                    const u8* src = srcData + i * srcStride;
-                    VertexElement dest{};
-                    dest.colorTSign = (u32)src[0] | ((u32)src[1] << 8) |
-                                      ((u32)src[2] << 16) | ((u32)src[3] << 24);
-                    // memcpy avoids alignment UB — element_buffer.data() is
-                    // only 1-byte aligned, so reinterpret_cast<u16*> is UB on
-                    // strict-alignment ISAs even though x86/ARM tolerate it.
-                    u16 n0, n1, t0, t1;
-                    memcpy(&n0, src + 4, sizeof(u16));
-                    memcpy(&n1, src + 6, sizeof(u16));
-                    memcpy(&t0, src + 8, sizeof(u16));
-                    memcpy(&t1, src + 10, sizeof(u16));
-                    dest.normal = ((u32)n0 << 16) | (u32)n1;
-                    dest.tangent = ((u32)t0 << 16) | (u32)t1;
-                    dest.padding = 0;
-                    memcpy(&dest.uv, src + uvOffset, sizeof(math::v2));
-                    mergedElements.push_back(dest);
-                }
-            } else if (meshAsset.element_buffer.size() >= elemCount * 8) {
-                // 8-byte source format (static_normal: color[3]+t_sign+normal[2]) - convert to 24-byte
-                const u8* srcData = meshAsset.element_buffer.data();
-                for(u32 i=0; i<elemCount; ++i) {
-                    const u8* src = srcData + i * 8;
-                    VertexElement dest{};
-                    dest.colorTSign = (u32)src[0] | ((u32)src[1] << 8) | ((u32)src[2] << 16) | ((u32)src[3] << 24);
-                    u16 n0 = *reinterpret_cast<const u16*>(src + 4);
-                    u16 n1 = *reinterpret_cast<const u16*>(src + 6);
-                    dest.normal = ((u32)n0 << 16) | (u32)n1;
-                    dest.tangent = 0; // No tangent data
-                    dest.padding = 0;
-                    dest.uv = math::v2{0.0f, 0.0f};
-                    mergedElements.push_back(dest);
-                }
-            } else {
-                // Element buffer missing or wrong size - fill with defaults
-                VertexElement defaultElem{};
-                defaultElem.colorTSign = 0xFFFFFFFF;
-                defaultElem.normal = 0x80008000; // {0, 0} → Z=1 (up)
-                defaultElem.tangent = 0x80008000;
-                defaultElem.uv = math::v2{0.0f, 0.0f};
-                for(u32 i=0; i<elemCount; ++i) mergedElements.push_back(defaultElem);
-            }
-
-            if(LegacyNormalSignsEnabled(device_))
-                RecoverLegacyRasterSigns(meshAsset,mergedElements,mergedElements.size()-elemCount);
-
-            // Copy MeshletVertices (Global Vertex Indices)
-            // Need to offset by currentPositionOffset
-            const bool hasSynth = synthesized.find(instance.geometry_id) != synthesized.end();
-            if (hasSynth) {
-                const auto& synth = synthesized[instance.geometry_id];
-                for (u32 idx : synth.meshlet_vertices) {
-                    mergedVertices.push_back(idx + currentPositionOffset);
-                }
-                for (u8 idx : synth.meshlet_triangles) {
-                    mergedTriangles.push_back(idx);
-                }
-                for (const auto& m : synth.meshlets) {
-                    rhi::RHIMeshlet newM = m;
-                    newM.vertex_offset += currentVertexOffset;
-                    newM.triangle_offset += currentTriangleOffset;
-                    mergedMeshlets.push_back(newM);
-                }
-                currentMeshletOffset += (u32)synth.meshlets.size();
-                currentVertexOffset += (u32)synth.meshlet_vertices.size();
-                currentTriangleOffset += (u32)synth.meshlet_triangles.size();
-            } else {
-                for(u32 idx : meshAsset.meshlet_vertices) {
-                    mergedVertices.push_back(idx + currentPositionOffset);
-                }
-                for(u8 idx : meshAsset.meshlet_triangles) {
-                    mergedTriangles.push_back(idx);
-                }
-                for(const auto& m : meshAsset.meshlets) {
-                    rhi::RHIMeshlet newM = m;
-                    newM.vertex_offset += currentVertexOffset;
-                    newM.triangle_offset += currentTriangleOffset;
-                    mergedMeshlets.push_back(newM);
-                }
-                currentMeshletOffset += (u32)meshAsset.meshlets.size();
-                currentVertexOffset += (u32)meshAsset.meshlet_vertices.size();
-                currentTriangleOffset += (u32)meshAsset.meshlet_triangles.size();
-            }
-            currentPositionOffset += posCount;
-
-            processedGeometries.insert(instance.geometry_id);
-        }
-    }
-    
     // Publish a generation only once its raster and culling inputs are complete.
     auto upload = [this](rhi::ResourceHandle handle, const auto& source, const rhi::BufferDesc& desc) {
         return UploadGeometryBuffer(*device_, handle, source.data(),
@@ -2524,90 +2371,9 @@ bool GPUDrivenDrawPipeline::TryUpdateGeometryData(const RenderSceneSnapshot& sce
     // touching the GPU buffer.
     cpu_meshlet_cache_ = std::move(mergedMeshlets);
 
-    // Meshlet data quality checks removed - not needed for debugging material mapping
-
-    // 4. Build Cluster Map (Flattened Cluster ID -> Global Meshlet ID)
-    // We need to iterate instances again to build this map
-    // Total Clusters = sum(instance.cluster_count)
-    u32 totalClusters = 0;
-    for(const auto& inst : instanceData) totalClusters += inst.cluster_count;
-
-    // 🔥 NEW DEBUG: Print material mapping info
-//    std::cout << "[GPUDrivenDrawPipeline] Building ClusterMap with " << totalClusters
-//              << " clusters from " << instanceData.size() << " instances..." << std::endl;
-    
-    struct ClusterMap {
-        u32 globalMeshletIndex;
-        u32 instanceIndex;
-        u32 materialID;  // 🔥 NEW: Per-cluster material ID
-        u32 padding;     // Maintain alignment
-    };
-    
-    utl::vector<ClusterMap> clusterMapData;
-    clusterMapData.reserve(totalClusters);
-    cpu_cluster_meshlets_.clear();
-    cpu_cluster_meshlets_.reserve(totalClusters);
-    cpu_cluster_meshlets_valid_ = true;
-    
-    for(u32 i=0; i<(u32)instanceData.size(); ++i) {
-        const auto& instance = instanceData[i];
-
-        // CRITICAL FIX: Always create cluster_map entries for ALL instances
-        // to match the cluster_refs indexing scheme used by culling pipeline
-        // Even if geometry_id is not found, we need to maintain index consistency
-
-        u32 baseMeshletIndex = 0; // Default fallback
-        if (geometryToGlobalMeshletBase.find(instance.geometry_id) != geometryToGlobalMeshletBase.end()) {
-            baseMeshletIndex = geometryToGlobalMeshletBase[instance.geometry_id];
-        } else {
-            // Fallback: use sequential indexing to prevent crashes
-            // This may render incorrectly but won't cause flickering from OOB access
-            baseMeshletIndex = static_cast<u32>(clusterMapData.size());
-            cpu_cluster_meshlets_valid_ = false;
-        }
-
-        // 🔥 NEW DEBUG: Print material info for each instance
-//        std::cout << "[GPUDrivenDrawPipeline]   Instance " << i
-//                  << " (geometry_id=" << instance.geometry_id
-//                  << ", material_id=" << instance.material_id
-//                  << ", clusters=" << instance.cluster_count << ")" << std::endl;
-
-        // 🔥 CRITICAL DEBUG: Print baseMeshletIndex and range
-//        std::cout << "    baseMeshletIndex=" << baseMeshletIndex
-//                  << ", cluster range=[" << baseMeshletIndex
-//                  << "-" << (baseMeshletIndex + instance.cluster_count - 1) << "]" << std::endl;
-
-        // 🔍 NEW DEBUG: 显示每个cluster使用的material ID（前3个和最后3个）
-//        std::cout << "    Cluster material assignments (showing first 3 and last 3):" << std::endl;
-        for(u32 c=0; c<instance.cluster_count; ++c) {
-            ClusterMap map;
-            map.globalMeshletIndex = baseMeshletIndex + c;
-            map.instanceIndex = i; // Index into Instance Data Buffer (transforms)
-            // 🔥 NEW: Use instance material_id for now
-            // TODO: This needs to be per-cluster material_id from meshlet/submesh mapping
-            // [PassDebugView 排查] meshInfo->gpuMaterialId 目前无写入点，恒为
-            // invalid(0xFFFFFFFF)→ PS 以 0xFFFFFFFC*12 越界索引材质 buffer
-            // 读零 → tint 黑 → albedo 全黑。无效时钳到 0 = 默认白模记录
-            //（CreateResources 里填充的 untextured default material）。
-            map.materialID = (instance.material_id == id::invalid_id) ? 0u : instance.material_id;
-            map.padding = 0;
-            clusterMapData.push_back(map);
-            cpu_cluster_meshlets_.push_back(map.globalMeshletIndex);
-            if (map.globalMeshletIndex >= cpu_meshlet_cache_.size()) cpu_cluster_meshlets_valid_ = false;
-
-            // 只显示前3个和后3个cluster的详细信息
-            if (c < 3 || c >= instance.cluster_count - 3) {
-//                std::cout << "      Cluster " << c << " (meshlet " << map.globalMeshletIndex
-//                          << ") → material_id=" << map.materialID << std::endl;
-            } else if (c == 3) {
-//                std::cout << "      ... (skipping " << (instance.cluster_count - 6) << " clusters)" << std::endl;
-            }
-        }
-    }
-    
     // Allocate and Upload Cluster Map Buffer
     rhi::BufferDesc mapDesc{};
-    mapDesc.size = totalClusters * sizeof(ClusterMap);
+    mapDesc.size = totalClusters * sizeof(ClusterMapEntry);
     mapDesc.bindFlags = (u32)(rhi::BufferUsageFlags::Storage) | (u32)(rhi::ResourceUsage::UnorderedAccess);  // R19 UA 位（同上）
     mapDesc.usage = rhi::GPUMemoryUsage::Dynamic;
     
@@ -2615,6 +2381,7 @@ bool GPUDrivenDrawPipeline::TryUpdateGeometryData(const RenderSceneSnapshot& sce
     if (clusterMapData.size() != scene_snapshot.GetClusterRefCount() ||
         !upload(cluster_map_buffer_, clusterMapData, mapDesc) ||
         !ReplaceMergedInstances(scene_snapshot)) return failUpload();
+    cpu_cluster_meshlets_valid_ = true;
     cluster_map_entry_count_ = static_cast<u32>(clusterMapData.size());
     ++meshlet_revision_;
 
@@ -2897,8 +2664,16 @@ bool GPUDrivenDrawPipeline::Execute(rhi::RHICommandBuffer* cmd_buffer,
         return false;
     }
 
-    if (frame_index == 0) {
-//        std::cout << "[GPUDrivenDrawPipeline] Executing pipeline - Frame " << frame_index << std::endl;
+    // RenderGraph imports physical slots before recording. Only a successful
+    // cull publishes the pair that can be consumed by the two raster passes.
+    if (!cmd_buffer || buffer_index >= frame_resources_.size()) return false;
+    if (scene_snapshot.GetInstanceCount() && scene_snapshot.GetClusterRefCount() &&
+        (culling_results.indirect_args_buffer == rhi::handles::INVALID_RESOURCE ||
+         culling_results.visible_cluster_list_buffer == rhi::handles::INVALID_RESOURCE ||
+         (culling_pipeline_ && !culling_pipeline_->CanConsumeResults(culling_results, buffer_index)))) {
+        results_ = {};
+        has_prev_frame_ = false;
+        return false;
     }
 
     // Cache camera matrices for use in Stage3
@@ -3238,26 +3013,8 @@ bool GPUDrivenDrawPipeline::Stage2_VisibilityBuffer(rhi::RHICommandBuffer* cmd_b
         device_->UnmapBuffer(visFrame.visibility_cb);
     }
 
-    // 2. Resolve read_buffer_index + per-frame buffers FIRST.
-    // compact_cluster_ids (visible cluster list) changes every frame, so the
-    // descriptor set must be rewritten unconditionally — not one-shot.
-    // Same-frame read: culling and visibility raster are sequenced in the same
-    // command buffer (pipeline barrier guarantees ordering).
-    u32 read_buffer_index = buffer_index;
-    rhi::ResourceHandle indirectBuffer = rhi::handles::INVALID_RESOURCE;
-    if (culling_pipeline_) {
-        indirectBuffer = culling_pipeline_->GetIndirectBuffer(read_buffer_index);
-    } else if (culling_results.indirect_args_buffer != rhi::handles::INVALID_RESOURCE) {
-        indirectBuffer = culling_results.indirect_args_buffer;
-    }
-    if (indirectBuffer == rhi::handles::INVALID_RESOURCE) {
-        PRIMAL_LOG_STREAM(Error, "Render") << "[Stage2] No valid indirect buffer — skipping visibility raster" << std::endl;
-        return false;
-    }
-    rhi::ResourceHandle correctVisibleClusterBuffer = culling_results.visible_cluster_list_buffer;
-    if (culling_pipeline_) {
-        correctVisibleClusterBuffer = culling_pipeline_->GetVisibleClusterListBuffer(read_buffer_index);
-    }
+    const auto indirectBuffer = culling_results.indirect_args_buffer;
+    const auto correctVisibleClusterBuffer = culling_results.visible_cluster_list_buffer;
 
     // 3. Write descriptor set every frame (8 bindings) into the per-frame set.
     rhi::DescriptorBufferInfo cbInfo{ visFrame.visibility_cb, 0, ~0ULL };
@@ -3406,19 +3163,6 @@ bool GPUDrivenDrawPipeline::Stage3_GPUDrawCalls(rhi::RHICommandBuffer* cmd_buffe
     if (resourceIndex >= frame_resources_.size()) resourceIndex = 0;
     FrameResource& currentFrame = frame_resources_[resourceIndex];
 
-    // CRITICAL FIX: Use N-2 delay for reading culling results.
-    // The culling pipeline writes to buffer[N], but the GPU may still be reading
-    // from buffer[N] when frame N+3's Stage 0 resets it. Reading from buffer[(N+1)%3]
-    // (1-frame delay) ensures the GPU has finished reading before we write again.
-    // This is the standard triple-buffer synchronization pattern.
-    //
-    // HOWEVER: within a single command buffer (Vulkan RG path), the culling pass
-    // and draw pass are sequenced by pipeline barriers — reading the SAME frame's
-    // culling results is safe and correct. The N-1 delay was a Metal remnant that
-    // caused the first frame to read uninitialized indirect args (slot N-1 never
-    // written), producing near-empty GBuffer. Use buffer_index (same-frame read).
-    u32 read_buffer_index = buffer_index;
-
     rhi::DescriptorSetHandle globalDrawDS = currentFrame.global_draw_descriptor_set;
     rhi::ResourceHandle cameraConstBuffer = currentFrame.camera_constants_buffer;
 
@@ -3490,13 +3234,7 @@ bool GPUDrivenDrawPipeline::Stage3_GPUDrawCalls(rhi::RHICommandBuffer* cmd_buffe
     rhi::DescriptorBufferInfo meshletTrianglesInfo{ global_meshlet_triangles_buffer_, 0, ~0ULL };
     rhi::DescriptorBufferInfo positionBufferInfo{ global_vertex_buffer_, 0, ~0ULL };
 
-    rhi::ResourceHandle correctVisibleClusterBuffer = culling_results.visible_cluster_list_buffer;
-    if (culling_pipeline_) {
-        // CRITICAL FIX: Use the same delayed reading for visible cluster list
-        correctVisibleClusterBuffer = culling_pipeline_->GetVisibleClusterListBuffer(read_buffer_index);
-    }
-    
-    rhi::DescriptorBufferInfo compactClusterInfo{ correctVisibleClusterBuffer, 0, ~0ULL };
+    rhi::DescriptorBufferInfo compactClusterInfo{ culling_results.visible_cluster_list_buffer, 0, ~0ULL };
     rhi::DescriptorBufferInfo clusterMapInfo{ cluster_map_buffer_, 0, ~0ULL };
     rhi::DescriptorBufferInfo instanceInfo{ global_instance_data_buffer_, 0, ~0ULL };
 
@@ -3625,26 +3363,9 @@ bool GPUDrivenDrawPipeline::Stage3_GPUDrawCalls(rhi::RHICommandBuffer* cmd_buffe
     // material pipeline if needed).
     DrawStreamingMeshes(cmd_buffer);
 
-    // Indirect Draw
-
-    // DrawIndirect — use the culling pipeline's indirect args from the SAME
-    // frame slot as the visible cluster list (read_buffer_index). Mixing
-    // current-frame indirect args with previous-frame cluster list causes
-    // instanceCount/visible_count mismatch → meshlets read OOB/stale entries.
-    rhi::ResourceHandle indirectBuffer = rhi::handles::INVALID_RESOURCE;
-    if (culling_pipeline_) {
-        indirectBuffer = culling_pipeline_->GetIndirectBuffer(read_buffer_index);
-    } else if (culling_results.indirect_args_buffer != rhi::handles::INVALID_RESOURCE) {
-        indirectBuffer = culling_results.indirect_args_buffer;
-    }
-
-    if (indirectBuffer != rhi::handles::INVALID_RESOURCE) {
-        cmd_buffer->DrawIndirect(indirectBuffer, 0, 1);
-        if (pageOwner) pageOwner->RecordPageDraw(buffer_index);
-        results_.total_draw_calls = 1;
-    } else {
-        PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDraw] ERROR: No valid indirect buffer available!" << std::endl;
-    }
+    cmd_buffer->DrawIndirect(culling_results.indirect_args_buffer, 0, 1);
+    if (pageOwner) pageOwner->RecordPageDraw(buffer_index);
+    results_.total_draw_calls = 1;
 
     cmd_buffer->EndRenderPass();
 

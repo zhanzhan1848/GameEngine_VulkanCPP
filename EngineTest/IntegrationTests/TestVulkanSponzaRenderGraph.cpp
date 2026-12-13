@@ -2355,6 +2355,12 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         const auto sdfStart = upload_audit::Start(audit);
         const bool cacheHit = offlineSDFMerger_->LoadFromCache(device_, sdfCache.c_str());
         if (audit) audit->sdf = cacheHit ? "hit" : "miss";
+        // The frozen single-sun fixture pairs a compact raster mesh with
+        // the verified v3 cache. Only a pipeline model can rebuild that cache.
+        if (!cacheHit && std::getenv("PRIMAL_TEST_LIGHT_FILE") && modelName == "Sponza.model") {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] Sponza.model requires a valid V5 SDF cache";
+            return false;
+        }
         if (!cacheHit) {
             u32 sdfCount = offlineSDFMerger_->LoadFromPipelineModel(pipeModelPath.c_str(), /*signed_encoding=*/true);
             if (sdfCount > 0) {

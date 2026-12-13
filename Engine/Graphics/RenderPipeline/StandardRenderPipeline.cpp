@@ -1086,6 +1086,7 @@ bool StandardRenderPipeline::TryShutdown() {
     }
     renderGraph_.reset();
     requires_recording_rebuild_ = false;
+    geometry_frame_deferred_ = false;
     device_ = nullptr;
     return true;
 }
@@ -1881,6 +1882,7 @@ void StandardRenderPipeline::RejectNaniteRecording(u32 slot) {
 }
 
 void StandardRenderPipeline::DiscardResourceRecording(u32 slot) {
+    if (geometry_frame_deferred_) return; // Preserve history from the last submitted frame.
     InvalidateDiscardedSurfaceState();
     if (streaming_manager_) streaming_manager_->CancelDraw(slot);
     if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
@@ -3700,7 +3702,7 @@ void StandardRenderPipeline::ShutdownLumenPasses() {
 // Per-frame Update
 // ============================================================================
 
-void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view) {
+bool StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view) {
     // === Phase 3: ECS Camera → RenderView 同步 ===
     // 在读 view.GetViewMatrix() 之前先让 ECS Camera 组件覆盖 RenderView 的矩阵。
     // 如果场景里没有 Camera entity，SyncCamerasFromECS no-op，view 保留上游 caller
@@ -3863,7 +3865,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
             if (!scene_snapshot_->Rebind(scene)) {
                 if (surface_cache_pass_) surface_cache_pass_->InvalidateGeometryScene();
                 scene_snapshot_->MarkFullRebuild();
-                return;
+                return editor_mode_ && forward_renderer_;
             }
             // Current merged geometry must exist before the first culling pass reads the new snapshot.
             auto& geometry = nanite::GPUDrivenDrawPipeline::Get();
@@ -3871,7 +3873,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
                 !geometry.TryUpdateGeometryData(*scene_snapshot_, true)) {
                 if (surface_cache_pass_) surface_cache_pass_->InvalidateGeometryScene();
                 scene_snapshot_->MarkFullRebuild();
-                return;
+                return editor_mode_ && forward_renderer_;
             }
             ++surface_scene_epoch_;
             const bool movingGeometry = moved && sc_registration_done_;
@@ -4351,6 +4353,7 @@ void StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
     if (streaming_manager_) {
         streaming_manager_->UpdateLRU(frameCount_, camera_position_);
     }
+    return true;
 }
 
 // ============================================================================
@@ -7317,6 +7320,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     SyncHandle signalFence)
 {
     cpu_stall_audit::Scope cpuRender("render.with_command_buffer");
+    geometry_frame_deferred_ = false;
     if (!CanRecordFrame() || !RecoverPendingSubmission()) return;
     PollResourceSubmissions(bufferIndex);
     p0rg::Scope observeGraph(renderGraph_.get(), "rwcb", frameCount_, bufferIndex,
@@ -8066,7 +8070,11 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         target_height_ = targetDesc.size.y;
     }
 
-    {cpu_stall_audit::Scope phase("render.update_per_frame");UpdatePerFrame(scene, view);}
+    {
+        cpu_stall_audit::Scope phase("render.update_per_frame");
+        geometry_frame_deferred_ = !UpdatePerFrame(scene, view);
+        if (geometry_frame_deferred_) return;
+    }
     if (world_lights_enabled_) RefreshLightingHistory();
 
     // RG 路径（Nanite 快照）的实例来源：RegisterMeshEntity 注册的 static
@@ -10064,6 +10072,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
 void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
                                      ResourceHandle target, const TextureDesc& targetDesc,
                                      SyncHandle signalFence) {
+    geometry_frame_deferred_ = false;
     if (!CanRecordFrame() || !RecoverPendingSubmission()) return;
     if(environment_visibility_module_)environment_visibility_module_->ResetPairReceipt();
     if (gi_gather_module_) { gi_gather_module_->ResetCrossRayPairReceipt(); gi_gather_module_->ResetInstancePayloadReceipt(); gi_gather_module_->ResetEqualBoxReceipt(); gi_gather_module_->ResetGeometryCompactTraversalUsed(); gi_gather_module_->ResetGeometryUpperBVHUsed(); gi_gather_module_->ResetGeometryQueryKernelUsed(); gi_gather_module_->ResetGeometryBoundsFirstUsed(); }
@@ -10086,7 +10095,8 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
                              render_width_, render_height_, targetDesc.size.x, targetDesc.size.y,
                              viewport_size_changed_, settings_.quality.enable_ssao);
     if (settings_dirty_ && !ApplyConfigChanges()) return;
-    UpdatePerFrame(scene, view);
+    geometry_frame_deferred_ = !UpdatePerFrame(scene, view);
+    if (geometry_frame_deferred_) return;
 
     // --- Editor mode: lightweight forward rendering ---
     if (editor_mode_ && forward_renderer_) {

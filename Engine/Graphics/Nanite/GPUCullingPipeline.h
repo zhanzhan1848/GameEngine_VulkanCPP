@@ -112,6 +112,19 @@ public:
         const_cast<GPUCullingPipeline*>(this)->UpdateResults();
         return results_;
     }
+    // Importing a slot for graph construction does not publish a draw.
+    bool CanConsumeResults(const CullingResults& value, u32 slot) const {
+        if (!initialized_ || slot >= frame_resources_.size() || slot != current_frame_resource_)
+            return false;
+        const auto& frame = frame_resources_[slot];
+        return value.indirect_args_buffer != rhi::handles::INVALID_RESOURCE &&
+               value.visible_cluster_list_buffer != rhi::handles::INVALID_RESOURCE &&
+               value.indirect_args_buffer == results_.indirect_args_buffer &&
+               value.visible_cluster_list_buffer == results_.visible_cluster_list_buffer &&
+               value.indirect_args_buffer == frame.indirect_args_buffer &&
+               value.visible_cluster_list_buffer == frame.visible_cluster_list_buffer;
+    }
+
     // Limits are fixed by the physical buffers at initialization. Runtime
     // config changes must never make those allocations appear larger.
     bool FitsDispatch(const RenderSceneSnapshot& snapshot) const;
@@ -164,6 +177,8 @@ private:
     CullingConfig config_;
     CullingResults results_;
     
+    // Metal debug labels resolve the shader handle while binding the PSO.
+    std::array<rhi::ShaderHandle, 8> stage_shaders_{};
     rhi::ResourceHandle reset_buffers_pipeline_{ rhi::handles::INVALID_RESOURCE };
     rhi::ResourceHandle frustum_culling_pipeline_{ rhi::handles::INVALID_RESOURCE };
     rhi::ResourceHandle distance_culling_pipeline_{ rhi::handles::INVALID_RESOURCE };
@@ -179,7 +194,6 @@ private:
 
     // Triple-buffered frame resources for Culling-Draw synchronization
     struct FrameResources {
-        rhi::ResourceHandle instance_bounds_buffer{ rhi::handles::INVALID_RESOURCE };
         rhi::ResourceHandle instance_visibility_buffer{ rhi::handles::INVALID_RESOURCE };
         rhi::ResourceHandle cluster_visibility_buffer{ rhi::handles::INVALID_RESOURCE };
         rhi::ResourceHandle visible_counter_buffer{ rhi::handles::INVALID_RESOURCE };
@@ -203,7 +217,8 @@ private:
     GPUDrivenDrawPipeline* gpuDrawPipeline_{ nullptr };
 
     // Triple-buffered debug buffers to avoid data races
-    std::array<rhi::ResourceHandle, 3> culling_debug_buffers_{ rhi::handles::INVALID_RESOURCE };
+    std::array<rhi::ResourceHandle, 3> culling_debug_buffers_{
+        rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE};
     static constexpr u32 MAX_DEBUG_ENTRIES = 1000; // Limit debug data size
 
     // T4.6.5 part 35.4: triple-buffered staging for indirect_args readback.

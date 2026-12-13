@@ -3359,9 +3359,9 @@ void Engine_Test::RenderMeshletFrame(primal::graphics::rhi::RHICommandBuffer* cm
 
     // --- 2. Cull (HZB disabled for now — uses prev-frame depth which we don't have
     //     in this path; the culling kernel guards hzb_system_ null-ness).
-    cullingPipeline.Execute(cmd, meshletSceneSnapshot_,
-                            view_.GetViewMatrix(), view_.GetProjectionMatrix(),
-                            nullptr, fi);
+    if (!cullingPipeline.Execute(cmd, meshletSceneSnapshot_,
+                                 view_.GetViewMatrix(), view_.GetProjectionMatrix(),
+                                 nullptr, fi)) return;
     const auto& cullingResults = cullingPipeline.GetResults();
 
     // --- 3. Meshlet draw — produces 4-RT GBuffer + final_depth_texture_.
@@ -3372,6 +3372,7 @@ void Engine_Test::RenderMeshletFrame(primal::graphics::rhi::RHICommandBuffer* cm
                                  view_.GetViewMatrix(), view_.GetProjectionMatrix(),
                                  cullingResults, frameIndex_, fi)) {
         std::cerr << "[Meshlet] GPUDrivenDrawPipeline::Execute failed" << std::endl;
+        return;
     }
 
     // --- 3a. GlobalSDF voxelization (Mode 11 only) ---

@@ -3,6 +3,7 @@
 #include "Engine/Common/Id.h"
 #include "Engine/Graphics/Nanite/NaniteStreamingManager.h"
 #include "MockStreamingDevice.h"
+#include "Engine/Graphics/Nanite/GeometryUpload.h"
 #include <iostream>
 #include <cstring>
 
@@ -1049,8 +1050,67 @@ TestResult TestP1PageLifetime() {
 }
 } // namespace
 
+// Mixed scenes can contain a pending import with one placeholder cluster.
+// No draw may alias the next asset or a meshlet past the end of the upload.
+static bool TestMergedGeometryRanges() {
+    const u8 triangles[] = {0, 1, 2, 0xff, 0, 1, 3, 0xff};
+    if (!ValidLocalTriangleIndices(triangles, sizeof(triangles), 0, 1, 3) ||
+         ValidLocalTriangleIndices(triangles, sizeof(triangles), 4, 1, 3) ||
+         ValidLocalTriangleIndices(triangles, sizeof(triangles), 0, 1, 2) ||
+         ValidLocalTriangleIndices(triangles, sizeof(triangles), 0xffffffffu, 1, 3) ||
+         ValidLocalTriangleIndices(triangles, 2, 0, 1, 3)) return false;
+    struct Instance { u32 geometry_id, cluster_map_base, cluster_count, material_id; };
+    primal::utl::vector<Instance> scene;
+    primal::utl::vector<ClusterMapEntry> map;
+    primal::utl::vector<u32> meshlets;
+    u32 pendingCount = 0;
+    u32 reads = 0;
+    auto append = [&](u32 geometry) {
+        ++reads;
+        return geometry == 1u ? 1u : pendingCount;
+    };
+    auto build = [&](u32 count) {
+        reads = 0;
+        return BuildMergedClusterMap(scene, count, append, map, meshlets);
+    };
+
+    for (u32 first : {1u, 2u}) {
+        scene.clear();
+        scene.push_back(Instance{first, 0, 1, 7});
+        scene.push_back(Instance{3u - first, 1, 1, primal::id::invalid_id});
+        pendingCount = 0;
+        if (build(2)) return false;
+        pendingCount = 1;
+        if (!build(2) || reads != 2 || map.size() != 2 || meshlets.size() != 2 ||
+            meshlets[0] != 0 || meshlets[1] != 1 || map[0].materialID != 7 ||
+            map[1].materialID != 0 || map[1].instanceIndex != 1) return false;
+    }
+    // The first asset has one meshlet. Its second cluster must not alias
+    // the neighbor, even if a global bounds check would accept that index.
+    scene[0].cluster_count = 2;
+    scene[1].cluster_map_base = 2;
+    if (build(3)) return false;
+    pendingCount = 2;
+    scene.push_back(Instance{2, 3, 2, 9});
+    if (!build(5) || reads != 2 || meshlets[2] != 2 || meshlets[3] != 0 ||
+        meshlets[4] != 1 || map[4].instanceIndex != 2 || map[4].materialID != 9) return false;
+    scene[2].cluster_count = 1;
+    if (build(4)) return false;
+    scene[2].cluster_count = 2;
+    scene[2].cluster_map_base = 0xffffffffu;
+    if (build(5)) return false;
+    scene[2].cluster_map_base = 3;
+    if (build(4) || build(6)) return false;
+    scene.clear();
+    scene.push_back(Instance{1, 0, 0, 0});
+    return build(0) && reads == 0 && map.empty() && meshlets.empty();
+}
+
 int main() {
     TestSuite suite("NaniteStreamingManager");
+    suite.AddTestCase(TestCase("MergedGeometryRanges", []() -> TestResult {
+        return TestMergedGeometryRanges() ? TestResult::Passed : TestResult::Failed;
+    }));
     suite.AddTestCase(TestCase("P1QueuedRequests", TestP1QueuedRequests));
     suite.AddTestCase(TestCase("P1FailureAndRetry", TestP1FailureAndRetry));
     suite.AddTestCase(TestCase("P1InFlightSceneRebind", TestInFlightSceneRebind));

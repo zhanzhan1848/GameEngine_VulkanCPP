@@ -6,7 +6,9 @@
 #include "Engine/Graphics/RenderScene.h"
 #include "Engine/Graphics/RenderProxy.h"
 #include "Engine/Graphics/Nanite/GeometryUpload.h"
+#include "Engine/Graphics/Nanite/GPUCullingPipeline.h"
 #include "Engine/Graphics/Nanite/NaniteResourceManager.h"
+#include "Engine/Content/ContentToEngine.h"
 #include "Engine/Graphics/RHI/Core/RHIDevice.h"
 #include "Engine/Components/Cluster.h"
 #include "Engine/Components/Entity.h"
@@ -14,6 +16,7 @@
 #include "Engine/Components/Script.h"
 
 #include <chrono>
+#include <cmath>
 #include <algorithm>
 #include <array>
 #include <iostream>
@@ -211,6 +214,105 @@ namespace {
         }
     }
     
+    TestResult TestCullingPipeline_RejectIncompleteStages() {
+        // Real Metal entry names, CPU-only PSO and resource creation.
+        struct CullingDevice final : MockRHIDevice {
+            const char* failedEntry{};
+            const char* entry{};
+            u32 failedBuffer{}, buffers{}, shaders{}, pipelines{}, invalidDestroys{};
+            bool injected{};
+            std::array<u64, 2> visibilitySizes{};
+
+            rhi::RHIPlatform GetPlatform() const override { return rhi::RHIPlatform::Metal; }
+            rhi::ShaderHandle CreateShader(const void*, size_t, rhi::ShaderStage, const char* name) override {
+                entry = name;
+                return shaders++;
+            }
+            rhi::PipelineHandle CreateComputePipeline(const rhi::ComputePipelineDesc&) override {
+                if (failedEntry && std::strcmp(entry, failedEntry) == 0) {
+                    injected = true;
+                    return rhi::handles::INVALID_PIPELINE;
+                }
+                return pipelines++;
+            }
+            void DestroyShader(rhi::ShaderHandle) override { --shaders; }
+            void DestroyPipeline(rhi::PipelineHandle) override { --pipelines; }
+            rhi::ResourceHandle CreateBuffer(const rhi::BufferDesc& desc) override {
+                if (++buffers == failedBuffer) {
+                    injected = true;
+                    return rhi::handles::INVALID_RESOURCE;
+                }
+                if (buffers <= visibilitySizes.size()) visibilitySizes[buffers - 1] = desc.size;
+                // No dispatch in this test. Avoid backing the capacity probe with 150 MiB.
+                auto stub = desc;
+                stub.size = 1;
+                return MockRHIDevice::CreateBuffer(stub);
+            }
+            void DestroyBuffer(rhi::ResourceHandle buffer) override {
+                if (!bufferStorage_.erase(buffer)) ++invalidDestroys;
+            }
+            bool clean() const { return !shaders && !pipelines && !invalidDestroys && bufferStorage_.empty(); }
+        } device;
+        nanite::GPUCullingPipeline pipeline;
+        nanite::CullingConfig config{};
+        config.max_instances_per_dispatch = 8;
+        config.max_clusters_per_dispatch = 16;
+
+        const auto* order = std::getenv("PRIMAL_P1_STABLE_COMPACTION");
+        const char* compact = order && std::strcmp(order, "1") == 0
+            ? "stage6_compact_stable" : "stage6_compact_visible_list";
+        for (const char* entry : {"stage7_build_indirect_commands", "stage0_reset_all_buffers",
+                                  "stage1_instance_frustum_culling", "stage4_cluster_expansion", compact}) {
+            device.failedEntry = entry;
+            device.injected = false;
+            TEST_ASSERT(!pipeline.Initialize(&device, config) && device.injected,
+                        "A failed compute stage must reject the entire initialization");
+            TEST_ASSERT(!pipeline.IsInitialized() && device.clean(),
+                        "Failed initialization releases all shaders and PSOs before retry");
+        }
+        config.enable_occlusion_culling = false;
+        for (const char* entry : {"stage2_distance_small_object_culling", "stage3_lod_selection",
+                                  "stage5_occlusion_culling"}) {
+            device.failedEntry = entry;
+            device.injected = false;
+            TEST_ASSERT(pipeline.Initialize(&device, config), "Dormant stages do not block drawing");
+            TEST_ASSERT(device.injected == (std::strcmp(entry, "stage5_occlusion_culling") == 0),
+                        "Only the conditional HZB entry is attempted");
+            pipeline.Shutdown();
+            TEST_ASSERT(device.clean(), "Partial stage creation releases all owned handles");
+        }
+        device.failedEntry = nullptr;
+        // Each slot has seven required buffers. Fail all seven allocations
+        // in slot 2 to cover teardown of the earlier completed slots.
+        for (u32 i = 15; i <= 21; ++i) {
+            device.buffers = 0;
+            device.failedBuffer = i;
+            device.injected = false;
+            TEST_ASSERT(!pipeline.Initialize(&device, config) && device.injected,
+                        "A missing frame buffer must reject initialization");
+            TEST_ASSERT(!pipeline.IsInitialized() && device.clean(),
+                        "Partial buffer allocation must unwind every slot exactly once");
+            TEST_ASSERT_EQ(rhi::handles::INVALID_RESOURCE, pipeline.GetIndirectBuffer(0),
+                           "No indirect args survive a failed retry");
+        }
+        device.buffers = device.failedBuffer = 0;
+        config.max_instances_per_dispatch = config.max_clusters_per_dispatch = ~0u;
+        TEST_ASSERT(pipeline.Initialize(&device, config), "Initialization recovers after all failures");
+        TEST_ASSERT_EQ(6u, device.pipelines, "Five required stages plus conditional HZB");
+        TEST_ASSERT_EQ(16u * 100'000u, device.visibilitySizes[0], "Instance capacity respects shader ABI");
+        TEST_ASSERT_EQ(48u * 1'000'000u, device.visibilitySizes[1], "Cluster capacity respects upload limit");
+        TEST_ASSERT_EQ(rhi::handles::INVALID_RESOURCE, pipeline.GetResults().indirect_args_buffer,
+                       "Allocated buffers stay unpublished until Stage 7 records the indirect command");
+        nanite::CullingResults candidate{};
+        candidate.indirect_args_buffer = pipeline.GetIndirectBuffer(0);
+        candidate.visible_cluster_list_buffer = pipeline.GetVisibleClusterListBuffer(0);
+        TEST_ASSERT(!pipeline.CanConsumeResults(candidate, 0), "Allocated slots are not published");
+        pipeline.Shutdown();
+        TEST_ASSERT(!pipeline.CanConsumeResults(candidate, 0), "Shutdown invalidates the pair");
+        TEST_ASSERT(device.clean(), "Successful retry tears down exactly once");
+        return TestResult::Passed;
+    }
+
     TestResult TestGeometryUpload_ValidationAndFallback() {
         using primal::graphics::nanite::UploadGeometryBuffer;
         struct Device {
@@ -426,6 +528,140 @@ namespace {
         return TestResult::Passed;
     }
 
+    TestResult TestSnapshot_LateGeometryRebind() {
+        namespace content = primal::content;
+        RangeTrackingDevice device;
+        RenderSceneSnapshot snapshot;
+        TEST_ASSERT(snapshot.Initialize(&device, 16, 16), "Initialize snapshot");
+        auto& manager = nanite::NaniteResourceManager::Get();
+        TEST_ASSERT(manager.Initialize(&device), "Initialize resource manager");
+        rhi::RHIMeshAsset empty{};
+        const auto geometry = content::register_mesh_asset(empty);
+        content::destroy_resource(geometry, content::asset_type::mesh);
+        auto entity = create_one_game_entity();
+        primal::cluster::init_info info{};
+        info.geometry_content_id = geometry;
+        auto cluster = primal::cluster::create(info, entity);
+        RenderScene scene;
+        scene.AddProxy(CreateTestProxy(static_cast<u32>(entity.get_id()), static_cast<u32>(cluster), 0));
+
+        auto registered = primal::id::invalid_id;
+        const auto verify = [&]() {
+            TEST_ASSERT(snapshot.Rebind(scene) && snapshot.HasPendingGeometry(), "Unresolved snapshot");
+            TEST_ASSERT_EQ(1u, snapshot.GetClusterRefCount(), "Missing asset uses one placeholder");
+            TEST_ASSERT_EQ(1u, snapshot.GetInstanceCount(), "Placeholder retains the instance");
+            TEST_ASSERT_EQ(0.0f, snapshot.GetInstanceData()[0].bounds_center.x, "Temporary origin bounds");
+
+            // Arrival changes neither the transform nor the cluster count.
+            const auto registerTriangle = [](const f32 (&positions)[9]) {
+                rhi::RHIMeshAsset asset{};
+                constexpr u16 indices[] = {0, 1, 2};
+                asset.num_vertices = asset.num_indices = 3;
+                asset.index_size = sizeof(u16);
+                asset.position_buffer.resize(sizeof(positions));
+                asset.index_buffer.resize(sizeof(indices));
+                std::memcpy(asset.position_buffer.data(), positions, sizeof(positions));
+                std::memcpy(asset.index_buffer.data(), indices, sizeof(indices));
+                return content::register_mesh_asset(asset);
+            };
+            constexpr f32 vertices[] = {10, -1, 0, 14, -1, 0, 10, 3, 2};
+            registered = registerTriangle(vertices);
+            TEST_ASSERT_EQ(geometry, registered, "Reuse the reserved hierarchy slot");
+            TEST_ASSERT(snapshot.HasPendingGeometry(), "Registration cannot mutate a published snapshot");
+            primal::utl::vector<primal::game_entity::entity_id> clean;
+            device.maps.clear();
+            TEST_ASSERT(snapshot.PartialUpdate(scene, clean), "Recheck pending geometry on a clean frame");
+            TEST_ASSERT(!snapshot.HasPendingGeometry() && !snapshot.LastUpdateWasPartial(),
+                        "Asset arrival forces complete extraction");
+            TEST_ASSERT_EQ(2u, device.maps.size(), "Refresh both instance and cluster staging");
+            TEST_ASSERT_EQ(1u, snapshot.GetClusterRefCount(), "Real geometry has one meshlet");
+            TEST_ASSERT_EQ(1u, snapshot.GetInstanceCount(), "Retain resolved instance");
+            const auto& instance = snapshot.GetInstanceData()[0];
+            TEST_ASSERT_EQ(12.0f, instance.bounds_center.x, "Discard placeholder bounds");
+            TEST_ASSERT_EQ(3.0f, instance.bounds_radius, "Sphere includes every corner of the local box");
+            device.maps.clear();
+            TEST_ASSERT(snapshot.PartialUpdate(scene, clean) && device.maps.empty(), "Ready frame needs no upload");
+
+            const u64 originalSignature = snapshot.GetGeometrySignature();
+            auto proxy = scene.GetProxies()[0];
+            primal::utl::vector<primal::game_entity::entity_id> dirty;
+            dirty.push_back(entity.get_id());
+            const auto checkTransform = [&](const primal::math::m4x4& transform, f32 expectedRadius) {
+                proxy.transform = transform;
+                scene.UpdateProxy(proxy.entityId, proxy);
+                if (!snapshot.PartialUpdate(scene, dirty) || !snapshot.LastUpdateWasPartial() ||
+                    snapshot.GetGeometrySignature() != originalSignature) return false;
+                const auto& updated = snapshot.GetInstanceData()[0];
+                if (std::abs(updated.bounds_radius - expectedRadius) > 1.e-5f) return false;
+                for (u32 i = 0; i < 8; ++i) {
+                    const primal::math::v3 corner{i & 1u ? 14.f : 10.f, i & 2u ? 3.f : -1.f, i & 4u ? 2.f : 0.f};
+                    const auto point = rhi::math::TransformPoint(transform, corner);
+                    if (rhi::math::Length(point - updated.bounds_center) > updated.bounds_radius + 1.e-5f)
+                        return false;
+                }
+                return true;
+            };
+            const auto rotation = rhi::math::CreateRotationMatrixZ(rhi::math::constants::QUARTER_PI);
+            TEST_ASSERT(checkTransform(rotation, 3.f), "Rotation preserves radius and encloses all corners");
+            const auto scaled = rotation * rhi::math::CreateScaleMatrix({2.f, 0.5f, -3.f});
+            TEST_ASSERT(checkTransform(scaled, std::sqrt(26.f)), "Rotated non-uniform scale and reflection");
+            auto shear = rhi::math::MatrixIdentity();
+            primal::math::set_elem(shear, 1, 0, 0.5f);
+            TEST_ASSERT(checkTransform(shear, std::sqrt(14.f)), "Shear includes the most distant corner");
+
+            // A hierarchy slot can be reused after scene teardown. Neither the
+            // bounds nor the merged geometry signature can survive that change.
+            manager.Shutdown();
+            content::destroy_resource(registered, content::asset_type::mesh);
+            registered = primal::id::invalid_id;
+            TEST_ASSERT(manager.Initialize(&device), "Restart manager with the old slot unresolved");
+            proxy.transform = rhi::math::MatrixIdentity();
+            scene.UpdateProxy(proxy.entityId, proxy);
+            TEST_ASSERT(snapshot.PartialUpdate(scene, clean) && snapshot.HasPendingGeometry(),
+                        "Resource retirement invalidates a clean snapshot");
+            TEST_ASSERT_EQ(0.f, snapshot.GetInstanceData()[0].bounds_center.x, "No stale center");
+            constexpr f32 second[] = {-6, 0, 0, -2, 0, 0, -2, 6, 0};
+            registered = registerTriangle(second);
+            TEST_ASSERT_EQ(geometry, registered, "Rebuild the same hierarchy ID");
+            TEST_ASSERT(snapshot.PartialUpdate(scene, clean) && !snapshot.HasPendingGeometry(),
+                        "Re-extract a same-count replacement");
+            const auto& rebuilt = snapshot.GetInstanceData()[0];
+            TEST_ASSERT_EQ(-4.f, rebuilt.bounds_center.x, "Use the new resource's center");
+            TEST_ASSERT_EQ(std::sqrt(13.f), rebuilt.bounds_radius, "Use the new resource's planar bounds");
+            TEST_ASSERT(snapshot.GetGeometrySignature() != originalSignature,
+                        "Same ID and count must not reuse an earlier meshlet map");
+
+            const u64 rebuiltSignature = snapshot.GetGeometrySignature();
+            manager.Shutdown();
+            content::destroy_resource(registered, content::asset_type::mesh);
+            registered = primal::id::invalid_id;
+            TEST_ASSERT(manager.Initialize(&device), "Restart manager between clean frames");
+            registered = registerTriangle(vertices);
+            TEST_ASSERT_EQ(geometry, registered, "Replace resolved geometry in the same slot");
+            TEST_ASSERT(snapshot.PartialUpdate(scene, clean) && !snapshot.LastUpdateWasPartial() &&
+                        !snapshot.HasPendingGeometry(), "Detect replacement without a pending frame");
+            TEST_ASSERT_EQ(12.f, snapshot.GetInstanceData()[0].bounds_center.x, "Refresh resolved bounds");
+            TEST_ASSERT(snapshot.GetGeometrySignature() != rebuiltSignature, "Refresh resolved mapping");
+
+            const auto unrelated = registerTriangle(second);
+            const auto other = manager.GetOrCreateGeometryView(unrelated);
+            device.maps.clear();
+            const bool noUpload = snapshot.PartialUpdate(scene, clean) && device.maps.empty();
+            content::destroy_resource(unrelated, content::asset_type::mesh);
+            TEST_ASSERT(other && other->asset_resolved && noUpload,
+                        "Resolving unrelated geometry does not invalidate the snapshot");
+            return TestResult::Passed;
+        };
+        const auto result = verify();
+        snapshot.Shutdown();
+        primal::cluster::remove(cluster);
+        primal::game_entity::remove(entity.get_id());
+        manager.Shutdown();
+        if (registered != primal::id::invalid_id)
+            content::destroy_resource(registered, content::asset_type::mesh);
+        return result;
+    }
+
     TestResult TestSnapshot_PartialUpdate_PreservesCleanInstances() {
         RangeTrackingDevice tracker;
         auto* device = &tracker;
@@ -483,6 +719,30 @@ namespace {
             TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Initial snapshot contains all entities");
             const u32 cluster_refs_before = snapshot.GetClusterRefCount();
             TEST_ASSERT_EQ(6u, cluster_refs_before, "Initial cluster refs cover every instance");
+
+            // Reuse this real snapshot as it grows beyond the initial GPU allocation below.
+            nanite::GPUCullingPipeline culling;
+            nanite::CullingConfig config{};
+            config.max_instances_per_dispatch = entity_count;
+            config.max_clusters_per_dispatch = cluster_refs_before;
+            TEST_ASSERT(culling.Initialize(&tracker, config) && culling.FitsDispatch(snapshot),
+                        "Both dispatch limits are inclusive");
+            config.enable_gpu_culling = false;
+            culling.SetConfig(config);
+            TEST_ASSERT(!culling.FitsDispatch(snapshot), "A non-empty draw needs a producer of indirect args");
+            config.enable_gpu_culling = true;
+            config.max_instances_per_dispatch = entity_count - 1;
+            culling.SetConfig(config);
+            TEST_ASSERT(!culling.FitsDispatch(snapshot), "A lower configured limit also constrains dispatch");
+            config.max_instances_per_dispatch = config.max_clusters_per_dispatch = ~0u;
+            culling.SetConfig(config);
+            TEST_ASSERT(culling.FitsDispatch(snapshot), "The original snapshot still fits");
+            const auto identity = rhi::math::MatrixIdentity();
+            TEST_ASSERT(!culling.Execute(nullptr, snapshot, identity, identity),
+                        "Missing command buffer cannot publish indirect args");
+            TEST_ASSERT_EQ(rhi::handles::INVALID_RESOURCE, culling.GetResults().indirect_args_buffer,
+                           "An aborted recording publishes no draw command");
+
             const u64 signature_before = snapshot.GetGeometrySignature();
             primal::utl::vector<primal::game_entity::entity_id> dirty_entities;
             dirty_entities.push_back(entities[1].get_id());
@@ -585,6 +845,7 @@ namespace {
             TEST_ASSERT(!snapshot.LastUpdateWasPartial(), "Geometry changes always use full extraction");
             TEST_ASSERT_EQ(entity_count, snapshot.GetInstanceCount(), "Range expansion preserves all instances");
             TEST_ASSERT_EQ(8u, snapshot.GetClusterRefCount(), "Range expansion updates complete cluster-ref count");
+            TEST_ASSERT(!culling.FitsDispatch(snapshot), "Raising config cannot enlarge the physical allocation");
             TEST_ASSERT(snapshot.GetGeometrySignature() != signature_before, "Changed cluster range updates geometry signature");
             for (const auto& entity : entities) {
                 const auto found = std::find_if(snapshot.GetInstanceData().begin(), snapshot.GetInstanceData().end(),
@@ -1114,6 +1375,7 @@ namespace {
 int main() {
     TestSuite suite("SceneSnapshot");
     
+    suite.AddTestCase(TestCase("CullingPipeline_RejectIncompleteStages", TestCullingPipeline_RejectIncompleteStages));
     suite.AddTestCase(TestCase("GeometryUpload_ValidationAndFallback", []() {
         return TestGeometryUpload_ValidationAndFallback();
     }));
@@ -1141,6 +1403,7 @@ int main() {
     suite.AddTestCase(TestCase("Snapshot_PartialUpdate_WithDirtyEntities", []() {
         return TestSnapshot_PartialUpdate_WithDirtyEntities();
     }));
+    suite.AddTestCase(TestCase("Snapshot_LateGeometryRebind", TestSnapshot_LateGeometryRebind));
     suite.AddTestCase(TestCase("Snapshot_PartialUpdate_PreservesCleanInstances", []() {
         return TestSnapshot_PartialUpdate_PreservesCleanInstances();
     }));
