@@ -1502,65 +1502,125 @@ bool VulkanDevice::createInstance() {
 
 #if defined(_MSC_VER) && defined(_WIN32)
 namespace {
-// Only the private P1 Player harness supplies the scratch directory. Snapshot
-// module identities before the loader starts unloading layers. The exception
-// filter must not call the loader, allocate, take the log mutex or catch faults.
-struct ExitImage {
-    const char* label;
-    HMODULE base;
+// Private P1 Player only. One little-endian file per destruction, including
+// when the observer could not be installed. Never persist a process address,
+// module path, thread ID, stack, message text or environment.
+struct InstanceTrace {
+    LONG magic, stage, observer, thread, image, offset;
 };
+static_assert(sizeof(InstanceTrace) == 24);
+constexpr LONG kInstanceTraceMagic = 0x31564b50; // PKV1
+enum : LONG { kArmed = 1, kUnavailable, kBusy, kRemoveFailed };
+enum : LONG { kIdle, kPreparing, kObserving, kWriting, kObserved, kClosed };
+struct ExitImage { uintptr_t base, size; };
+constexpr const wchar_t* kExitImages[] = {
+    L"vulkan-1.dll", L"VkLayer_khronos_validation.dll", L"nvoglv64.dll", L"nvapi64.dll",
+    L"ucrtbase.dll", L"ntdll.dll", L"kernelbase.dll", L"EngineDLL.dll", nullptr
+};
+constexpr size_t kExitImageCount = std::size(kExitImages);
+struct ExitWindow {
+    volatile LONG state{};
+    DWORD caller{};
+    ExitImage images[kExitImageCount]{};
+    InstanceTrace* trace{};
+};
+ExitWindow exitWindow{};
 
-LONG RecordInstanceFault(const EXCEPTION_POINTERS* info, const ExitImage* images, size_t count,
-                         const wchar_t* path) {
-    if (!info || !info->ExceptionRecord || info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+ExitImage SnapshotImage(const wchar_t* name) {
+    HMODULE module = GetModuleHandleW(name);
+    if (!module) return {};
+    const auto base = reinterpret_cast<uintptr_t>(module);
+    uintptr_t size = 0;
+    MEMORY_BASIC_INFORMATION region{};
+    while (VirtualQuery(reinterpret_cast<const void*>(base + size), &region, sizeof(region)) == sizeof(region)
+           && region.Type == MEM_IMAGE && region.AllocationBase == module && region.RegionSize
+           && region.RegionSize <= UINT32_MAX - size)
+        size += region.RegionSize;
+    return {base, size};
+}
+
+LONG CALLBACK ObserveInstanceFault(EXCEPTION_POINTERS* info) {
+    if (!info || !info->ExceptionRecord || info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        InterlockedCompareExchange(&exitWindow.state, kWriting, kObserving) != kObserving)
         return EXCEPTION_CONTINUE_SEARCH;
-    const auto* pc = info->ExceptionRecord->ExceptionAddress;
-    MEMORY_BASIC_INFORMATION mapping{};
-    const char* module = "unknown";
-    uintptr_t offset = 0;
-    if (VirtualQuery(pc, &mapping, sizeof(mapping)) == sizeof(mapping) && mapping.Type == MEM_IMAGE) {
-        for (size_t i = 0; i < count; ++i) {
-            if (!images[i].base || images[i].base != mapping.AllocationBase) continue;
-            module = images[i].label;
-            offset = reinterpret_cast<uintptr_t>(pc) - reinterpret_cast<uintptr_t>(mapping.AllocationBase);
-            break;
-        }
+
+    // A first-chance AV may subsequently be handled. A single writer owns the
+    // pre-faulted mapping until kObserved. No loader, heap, logging or locks.
+    const auto pc = reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress);
+    auto* trace = exitWindow.trace;
+    for (size_t i = 0; i < kExitImageCount; ++i) {
+        const auto& range = exitWindow.images[i];
+        if (pc < range.base || pc - range.base >= range.size) continue;
+        InterlockedExchange(&trace->image, static_cast<LONG>(i + 1));
+        InterlockedExchange(&trace->offset, static_cast<LONG>(pc - range.base));
+        break;
     }
-    // Bounded crash record only. Do not expose a virtual address, module path,
-    // stack contents or any environment data. The original exception propagates.
-    char record[96] = "vkDestroyInstance c0000005 ";
-    size_t n = sizeof("vkDestroyInstance c0000005 ") - 1;
-    while (*module && n < sizeof(record) - 20) record[n++] = *module++;
-    record[n++] = ' ';
-    for (int shift = 60; shift >= 0; shift -= 4)
-        record[n++] = "0123456789abcdef"[(static_cast<u64>(offset) >> shift) & 15];
-    record[n++] = '\n';
-    HANDLE output = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (output != INVALID_HANDLE_VALUE) {
-        DWORD written{};
-        WriteFile(output, record, static_cast<DWORD>(n), &written, nullptr);
-        CloseHandle(output);
-    }
+    InterlockedExchange(&trace->thread, GetCurrentThreadId() == exitWindow.caller ? 1 : 2);
+    InterlockedExchange(&exitWindow.state, kObserved);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-void DestroyPlayerInstance(VkInstance instance, const wchar_t* path) {
-    const ExitImage images[]{
-        {"loader", GetModuleHandleW(L"vulkan-1.dll")},
-        {"validation", GetModuleHandleW(L"VkLayer_khronos_validation.dll")},
-        {"nvidia", GetModuleHandleW(L"nvoglv64.dll")},
-        {"nvapi", GetModuleHandleW(L"nvapi64.dll")},
-        {"runtime", GetModuleHandleW(L"ucrtbase.dll")},
-        {"ntdll", GetModuleHandleW(L"ntdll.dll")},
-        {"kernelbase", GetModuleHandleW(L"kernelbase.dll")},
-        {"engine", GetModuleHandleW(L"EngineDLL.dll")},
-        {"player", GetModuleHandleW(nullptr)}
-    };
+// Keep SEH out of functions with C++ objects requiring unwinding. A caught
+// exception outside this frame also disarms the observer and frees the view.
+void DestroyObservedInstance(VkInstance instance, InstanceTrace* trace, void* handler, HMODULE owner) {
     __try {
+        InterlockedExchange(&trace->stage, 1);
+        if (handler) InterlockedExchange(&exitWindow.state, kObserving);
         vkDestroyInstance(instance, nullptr);
-    } __except (RecordInstanceFault(GetExceptionInformation(), images, sizeof(images) / sizeof(images[0]), path)) {
-        // The filter always continues the original exception search.
+        InterlockedExchange(&trace->stage, 2);
+    } __finally {
+        if (handler) {
+            // No new writer after closing. Only a concurrent AV can require
+            // yielding here, while its bounded stores finish on another thread.
+            while (InterlockedCompareExchange(&exitWindow.state, kClosed, kObserving) == kWriting)
+                SwitchToThread();
+            if (RemoveVectoredExceptionHandler(handler))
+                FreeLibrary(owner);
+            else
+                InterlockedExchange(&trace->observer, kRemoveFailed);
+            exitWindow.trace = nullptr;
+            // If unregistration failed the inert handler must never re-arm.
+            InterlockedExchange(&exitWindow.state, trace->observer == kRemoveFailed ? kClosed : kIdle);
+        }
+        UnmapViewOfFile(trace);
     }
+}
+
+void DestroyPlayerInstance(VkInstance instance, const wchar_t* path) {
+    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE mapping = file != INVALID_HANDLE_VALUE
+        ? CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, sizeof(InstanceTrace), nullptr) : nullptr;
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    void* view = mapping ? MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(InstanceTrace)) : nullptr;
+    if (mapping) CloseHandle(mapping);
+    if (!view) {
+        PRIMAL_LOG_STREAM(Info, "RHI") << "[P1VulkanProbe] record=unavailable";
+        vkDestroyInstance(instance, nullptr);
+        return;
+    }
+
+    auto* trace = ::new (view) InstanceTrace{kInstanceTraceMagic, 0, kBusy, 0, 0, 0};
+    PRIMAL_LOG_STREAM(Info, "RHI") << "[P1VulkanProbe] record=ready";
+    void* handler = nullptr;
+    HMODULE owner = nullptr;
+    if (InterlockedCompareExchange(&exitWindow.state, kPreparing, kIdle) == kIdle) {
+        for (size_t i = 0; i < kExitImageCount; ++i)
+            exitWindow.images[i] = SnapshotImage(kExitImages[i]);
+        exitWindow.caller = GetCurrentThreadId();
+        exitWindow.trace = trace;
+        // Retain this module only while its callback is registered. If
+        // removal fails, leave that reference alive until the Player exits.
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                               reinterpret_cast<const wchar_t*>(&exitWindow), &owner))
+            handler = AddVectoredExceptionHandler(1, ObserveInstanceFault);
+        trace->observer = handler ? kArmed : kUnavailable;
+        if (!handler) {
+            if (owner) FreeLibrary(owner);
+            exitWindow.trace = nullptr;
+            InterlockedExchange(&exitWindow.state, kIdle);
+        }
+    }
+    DestroyObservedInstance(instance, trace, handler, owner);
 }
 } // namespace
 #endif
@@ -1572,12 +1632,17 @@ void VulkanDevice::destroyInstance() {
         const char* probe = std::getenv("PRIMAL_P1_PLAYER");
         const DWORD length = probe && std::strcmp(probe, "1") == 0
             ? GetEnvironmentVariableW(L"PRIMAL_P1_FAULT_DIR", path, MAX_PATH) : 0;
+        static volatile LONG sequence{};
         if (length && length < MAX_PATH - 48 &&
-            swprintf_s(path + length, MAX_PATH - length, L"\\primal-instance-fault-%lu", GetCurrentProcessId()) > 0) {
+            swprintf_s(path + length, MAX_PATH - length, L"\\primal-instance-trace-%lu-%ld",
+                       GetCurrentProcessId(), InterlockedIncrement(&sequence)) > 0) {
             DestroyPlayerInstance(instance_, path);
         } else
 #endif
         {
+#if defined(_MSC_VER) && defined(_WIN32)
+            if (length) PRIMAL_LOG_STREAM(Info, "RHI") << "[P1VulkanProbe] record=path_unavailable";
+#endif
             vkDestroyInstance(instance_, nullptr);
         }
         instance_ = VK_NULL_HANDLE;

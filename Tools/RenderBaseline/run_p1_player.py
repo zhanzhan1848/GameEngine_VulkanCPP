@@ -11,6 +11,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -494,6 +495,74 @@ def instance_faults(scratch: Path) -> list[dict]:
     return records
 
 
+# Binary InstanceTrace in VulkanDevice.cpp. Keep labels here so no text from
+# the scratch directory, including filenames or paths, reaches the artifact.
+INSTANCE_TRACE = struct.Struct("<4s5I")
+EXIT_IMAGES = ("unknown", "loader", "validation", "nvidia", "nvapi", "runtime",
+               "ntdll", "kernelbase", "engine", "player")
+EXIT_OBSERVERS = {1: "armed", 2: "unavailable", 3: "busy", 4: "remove_failed"}
+
+
+def instance_traces(scratch: Path) -> list[dict]:
+    traces = []
+    for file in sorted(scratch.glob("primal-instance-trace-*")):
+        if (not re.fullmatch(r"primal-instance-trace-[1-9][0-9]{0,9}-[1-9][0-9]{0,9}", file.name)
+                or file.is_symlink() or not file.is_file()):
+            continue
+        with file.open("rb") as stream:
+            data = stream.read(INSTANCE_TRACE.size + 1)
+        if len(data) != INSTANCE_TRACE.size:
+            continue
+        magic, stage, observer, thread, image, offset = INSTANCE_TRACE.unpack(data)
+        if (magic != b"PKV1" or stage > 2 or observer not in EXIT_OBSERVERS or thread > 2
+                or image >= len(EXIT_IMAGES) or (not image and offset) or (not thread and image)
+                or (thread and (not stage or observer not in (1, 4)))):
+            continue
+        first_chance = None
+        if thread:
+            first_chance = dict(exception="c0000005", thread="caller" if thread == 1 else "other",
+                                module=EXIT_IMAGES[image], offset=f"{offset:08x}" if image else None)
+        traces.append(dict(site="vkDestroyInstance", observer=EXIT_OBSERVERS[observer],
+                           entered=stage >= 1, returned=stage == 2, first_chance=first_chance))
+    return traces
+
+
+def collect_exit_evidence(scratch: Path, directory: Path, backend: str) -> list[str]:
+    """Preserve failed exits even if a wrapper returns zero. Never copy raw crash dumps."""
+    issues = []
+    codes = []
+    for file in sorted(scratch.glob("primal-crash-*")):
+        if (not re.fullmatch(r"primal-crash-[1-9][0-9]{0,9}", file.name)
+                or file.is_symlink() or not file.is_file()):
+            continue
+        with file.open("rb") as stream:
+            # DiagnosticsAPI writes a header with an absolute address, then a
+            # private black-box snapshot. Retain only a recognized exception.
+            header = re.fullmatch(rb"signal=([0-9]{1,10}) addr=0x[0-9a-f]{1,16}\n", stream.readline(64))
+        if header:
+            code = int(header[1])
+            codes.append(f"{code:08x}" if code in (0xc0000005, 0xc000001d, 0xc000008e, 0xc0000094,
+                                                    0xc00000fd, 0xc0000374, 0xc0000409) else "other")
+    if codes:
+        native.write_json(directory / "crash-codes.json", {"exceptions": codes})
+        issues.append("Player unhandled exception snapshot")
+    if backend == "vulkan":
+        traces = instance_traces(scratch)
+        native.write_json(directory / "instance-traces.json", {"records": traces})
+        # A driver can handle a first-chance AV internally. Normal return
+        # still requires all the original ordered shutdown markers and exit 0.
+        if any(not t["returned"] for t in traces):
+            issues.append("incomplete Vulkan instance destruction")
+        if any(t["observer"] == "remove_failed" for t in traces):
+            issues.append("Vulkan exception observer removal failed")
+        faults = instance_faults(scratch)  # Earlier Player's call-thread SEH record.
+        if faults:
+            native.write_json(directory / "instance-faults.json", faults)
+            issues.append("instance destruction fault")
+    return issues
+
+
+
 def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dict:
     cycles = args.room_cycles if suite == "room" and name == "both" else 0
     label = f"{name}-{suite}-{entry}"
@@ -547,20 +616,10 @@ def run_gate(args: argparse.Namespace, name: str, suite: str, entry: str) -> dic
                                    stdout=stdout, stderr=stderr)
             finally:
                 if tmp:
-                    for snapshot in Path(tmp).glob("primal-crash-*"):
-                        if (re.fullmatch(r"primal-crash-[0-9]+", snapshot.name)
-                                and not snapshot.is_symlink() and snapshot.is_file()):
-                            (directory / "crash").mkdir(exist_ok=True)
-                            shutil.copyfile(snapshot, directory / "crash" / snapshot.name)
-                    if args.backend == "vulkan":
-                        faults = instance_faults(Path(tmp))
-                        if faults:
-                            native.write_json(directory / "instance-faults.json", faults)
+                    result["unmet"].extend(collect_exit_evidence(Path(tmp), directory, args.backend))
         result["returncode"] = p.returncode
         if p.returncode:
             raise ValueError(f"{SCRIPTS[suite]} returned {p.returncode}, see {errors}")
-        if (directory / "instance-faults.json").exists():
-            raise ValueError("instance destruction fault despite successful parent exit")
         data = json.loads(output.read_text(encoding="utf-8"))
         if suite == "lights":
             for package in ("mixed", "empty"):

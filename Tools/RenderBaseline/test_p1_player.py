@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -144,6 +144,74 @@ class TestP1Player(unittest.TestCase):
         self.assertEqual(player.instance_faults(scratch), [
             dict(site="vkDestroyInstance", exception="c0000005", module="validation", offset="000000000001cc02"),
             dict(site="vkDestroyInstance", exception="c0000005", module="unknown", offset=None)])
+
+    def test_instance_trace_whitelist_and_multiple_calls(self):
+        scratch = self.root / "traces"
+        scratch.mkdir()
+        def record(seq, row):
+            (scratch / f"primal-instance-trace-1-{seq}").write_bytes(row)
+
+        pack = player.INSTANCE_TRACE.pack
+        record(1, pack(b"PKV1", 2, 1, 0, 0, 0))
+        record(2, pack(b"PKV1", 2, 1, 1, 2, 0x1cc02))
+        record(3, pack(b"PKV1", 1, 1, 2, 0, 0))
+        record(4, pack(b"PKV1", 2, 2, 0, 0, 0))
+        record(5, pack(b"PKV1", 2, 3, 0, 0, 0))
+        record(6, pack(b"PKV1", 0, 3, 0, 0, 0))
+        expected = player.instance_traces(scratch)
+        self.assertEqual(len(expected), 6)
+        self.assertEqual(expected[0], dict(site="vkDestroyInstance", observer="armed",
+                                          entered=True, returned=True, first_chance=None))
+        self.assertEqual(expected[1]["first_chance"], dict(exception="c0000005", thread="caller",
+                                                          module="validation", offset="0001cc02"))
+        self.assertEqual(expected[2]["first_chance"], dict(exception="c0000005", thread="other",
+                                                          module="unknown", offset=None))
+        self.assertFalse(expected[2]["returned"])
+        self.assertEqual([t["observer"] for t in expected[3:5]], ["unavailable", "busy"])
+        self.assertFalse(expected[5]["entered"])
+        valid = pack(b"PKV1", 1, 1, 2, 3, 0x4a)
+        record("shared", valid)
+        record(0, valid)
+        for seq, row in enumerate((b"", valid[:-1], valid + b"x", valid + valid, valid.replace(b"PKV1", b"path"),
+                                   pack(b"PKV1", 3, 1, 1, 1, 1), pack(b"PKV1", 2, 9, 1, 1, 1),
+                                   pack(b"PKV1", 1, 1, 3, 1, 1), pack(b"PKV1", 1, 2, 1, 1, 1),
+                                   pack(b"PKV1", 1, 1, 2, 10, 1), pack(b"PKV1", 1, 1, 1, 0, 1),
+                                   pack(b"PKV1", 1, 1, 0, 1, 1), pack(b"PKV1", 0, 1, 1, 1, 1)), 7):
+            record(seq, row)
+        self.assertEqual(player.instance_traces(scratch), expected)
+
+    def test_private_exception_exports_only_safe_codes(self):
+        scratch = self.root / "private"
+        scratch.mkdir()
+        header = b"signal=3221225477 addr=0x7ffd12345678\n"
+        (scratch / "primal-crash-1").write_bytes(header + b"ENV=secret\n")
+        (scratch / "primal-crash-2").write_bytes(header.replace(b"3221225477", b"1234567890"))
+        (scratch / "primal-crash-3").write_bytes(b"error\n" + header)
+        (scratch / "primal-crash-shared").write_bytes(header)
+        self.assertEqual(player.collect_exit_evidence(scratch, self.root, "d3d12"),
+                         ["Player unhandled exception snapshot"])
+        self.assertEqual(json.loads((self.root / "crash-codes.json").read_text()),
+                         {"exceptions": ["c0000005", "other"]})
+        self.assertFalse((self.root / "crash").exists())
+
+    def test_first_chance_av_and_incomplete_instance_have_different_verdicts(self):
+        for case, stage, observer, expected in (("caught", 2, 1, 0), ("unfinished", 1, 1, 1),
+                                                 ("no_observer", 2, 2, 0), ("not_removed", 2, 4, 1)):
+            scratch = self.root / f"scratch-{case}"
+            scratch.mkdir()
+            thread = 0 if observer == 2 else 2
+            (scratch / "primal-instance-trace-12-1").write_bytes(
+                player.INSTANCE_TRACE.pack(b"PKV1", stage, observer, thread, 0, 0))
+            with self.subTest(case=case), patch.object(player, "nullcontext", return_value=nullcontext(str(scratch))), \
+                    patch.object(player.tempfile, "TemporaryDirectory", return_value=nullcontext(str(scratch))):
+                code, result = self.run_fixture(case, "--suite", "lights", "--case", "both", backend="vulkan")
+                self.assertEqual(code, expected, result)
+                run = result["runs"]["both-lights-paired"]
+                self.assertEqual(run["returncode"], 0)
+                self.assertEqual(len(run["players"]), 4)
+                self.assertEqual(bool(run["unmet"]), bool(expected))
+                self.assertTrue((self.root / case / "both-lights-paired/instance-traces.json").exists())
+
 
     def test_hardware_and_validation_are_required(self):
         data = log_text("d3d12")
