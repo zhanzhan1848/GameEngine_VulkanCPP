@@ -40,17 +40,20 @@ def observe(api, text, adapter, trace):
         warnings = stress.validation_evidence(text)
         require(re.findall(r"^\[VulkanDevice\] Picked physical device: (.+)$", text, re.M) == [adapter]
                 and "[Part26] Loaded 393 meshes" in text, "Vulkan adapter or fixture")
-        markers = [line for line in text.splitlines()
-                   if "Offscreen graphics submission or wait failed" in line or "[P1WaitRecovery]" in line]
-        require(len(markers) == 4 and markers[0] == "Offscreen graphics submission or wait failed",
-                "missing, repeated or unexpected failure")
+        tags = ("Offscreen graphics submission or wait failed", "[P1WaitRecovery]",
+                "[SnapshotRebind]", "[P1SnapshotRetry]")
+        markers = [line for line in text.splitlines() if any(tag in line for tag in tags)]
+        rebind = "[SnapshotRebind] instances=393 clusterRefs=2278 staging=ok gpuBuffer=ok clusterStaging=ok"
+        require(len(markers) == 7 and markers[0] == markers[4] == rebind and markers[1] == tags[0] and
+                markers[2] == "[P1SnapshotRetry] deferred=1 instances=393 clusters=2278 epoch=1",
+                "missing or reordered wait failure, preserved snapshot or full retry")
         draws = []
-        for i in (1, 2):
+        for i, marker in enumerate((markers[3], markers[5]), 1):
             m = re.fullmatch(rf"\[P1WaitRecovery\] submitted={i} completed={i} wait_injected={2-i} "
-                             r"draws=([1-9]\d*) can_record=1 released=1", markers[i])
+                             r"draws=([1-9]\d*) can_record=1 released=1", marker)
             require(m, "unconfirmed wait, release or next submission")
             draws.append(int(m[1]))
-        m = re.fullmatch(r"\[P1WaitRecovery\] frame=2 lit_rgb_pixels=(\d+)", markers[3])
+        m = re.fullmatch(r"\[P1WaitRecovery\] frame=2 lit_rgb_pixels=(\d+)", markers[6])
         require(m and 0 < int(m[1]) <= 1280 * 720, "no valid second-frame readback")
         return dict(draws=draws, lit_rgb_pixels=int(m[1]), validation_warnings=len(warnings))
 

@@ -1879,6 +1879,8 @@ void StandardRenderPipeline::PublishResourceCompletion() {
 
 void StandardRenderPipeline::PollResourceSubmissions(u32 slot) {
     if (culling_pipeline_) culling_pipeline_->CancelIndirectReadback();
+    for (u32 i = 0; i < wrc_volume_count_; ++i)
+        if (wrc_volumes_[i]) wrc_volumes_[i]->CancelProbeReadbacks();
     p1_debug_slot_ = -2;
     if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->CancelRecording();
     recorded_surface_cache_ = false;
@@ -1933,6 +1935,8 @@ bool StandardRenderPipeline::DiscardCurrentRecording(u32 slot) {
         light_recording_ = {};
     }
     if (culling_pipeline_) culling_pipeline_->CancelIndirectReadback();
+    for (u32 i = 0; i < wrc_volume_count_; ++i)
+        if (wrc_volumes_[i]) wrc_volumes_[i]->CancelProbeReadbacks();
     if (geometry_frame_deferred_) return true; // Preserve history from the last submitted frame.
     InvalidateDiscardedSurfaceState();
     if (streaming_manager_) streaming_manager_->CancelDraw(slot);
@@ -1970,6 +1974,8 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         return false;
     }
     if (culling_pipeline_) culling_pipeline_->CommitIndirectReadback(slot, submitted);
+    for (u32 i = 0; i < wrc_volume_count_; ++i)
+        if (wrc_volumes_[i]) wrc_volumes_[i]->CommitProbeReadbacks(slot, submitted);
     p0rg::Submitted(renderGraph_.get(), slot, fence, submitted);
     if (!submitted && device_ && device_->GetPlatform() == RHIPlatform::D3D12) {
         // ExecuteCommandLists precedes Signal. A failed Signal cannot prove that
@@ -2028,6 +2034,8 @@ bool StandardRenderPipeline::ResolveOffscreenSubmission(u32 slot, CommandBufferH
                                                          bool submitted, bool completed) {
     if (completed) {
         if (culling_pipeline_) culling_pipeline_->CompleteIndirectReadbackAfterWait(slot);
+        for (u32 i = 0; i < wrc_volume_count_; ++i)
+            if (wrc_volumes_[i]) wrc_volumes_[i]->CompleteProbeReadbacksAfterWait(slot);
         if (track_resource_submissions_ && device_->GetPlatform() == RHIPlatform::Vulkan &&
             resource_submissions_.CompleteLatest(resource_submissions_.Submitted(), true))
             PublishResourceCompletion();
@@ -2055,6 +2063,8 @@ bool StandardRenderPipeline::DrainResourceSubmissions() {
         (borrowed_slot_ != UINT32_MAX || light_slots_.Pending())) return false;
     if (uncertain_submission_) {
         if (!device_ || !device_->WaitIdleConfirmed()) return false;
+        for (u32 i = 0; i < wrc_volume_count_; ++i)
+            if (wrc_volumes_[i]) wrc_volumes_[i]->OnProbeReadbacksIdle();
         if (borrowed_light_slots_) {
             if (light_slots_.NeedsDrain() &&
                 !light_slots_.OnConfirmedIdle(device_->FrameSlotCompletions())) return false;
@@ -5856,6 +5866,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             wrcCam.sky_color = {1.0f, 1.0f, 1.0f};
             wrcCam.frame_index = static_cast<u32>(frameCount_);
             const RGResourceHandle scRG = (vi == 0) ? scLightingRG : RGResourceHandle{};
+            wrc_volumes_[vi]->BeginProbeReadbacks(cbIdx);
             wrc_volumes_[vi]->AddPass(graph, wrcCam, static_cast<u32>(frameCount_), scRG);
         }
     }
@@ -8898,6 +8909,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
                 wrcCam.sky_color = {1.0f, 1.0f, 1.0f};   // 去 tier 双重压缩（见 3054 注）
                 wrcCam.frame_index = static_cast<u32>(frameCount_);
                 const RGResourceHandle scRG = (vi == 0) ? scLightingRG : RGResourceHandle{};
+                wrc_volumes_[vi]->BeginProbeReadbacks(cbIdx);
                 wrc_volumes_[vi]->AddPass(graph, wrcCam, static_cast<u32>(frameCount_), scRG);
             }
         }
@@ -10079,11 +10091,12 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader,
                                AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
         const bool executed = graph.ExecuteChecked(cmd);
-        if (borrowed_light_slots_ && (!executed ||
-            (light_slots_.Pending() && !light_slots_.Executed(cbIdx, lightRecording.serial)))) {
+        if (!executed || (borrowed_light_slots_ && light_slots_.Pending() &&
+                          !light_slots_.Executed(cbIdx, lightRecording.serial))) {
             DiscardCurrentRecording(cbIdx);
             requires_recording_rebuild_ = true;
-            PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] borrowed graph recording failed";
+            PRIMAL_LOG_STREAM(Error, "Render") << (executed
+                ? "[SurfaceCache] borrowed graph recording failed" : "[RenderGraph] recording failed");
             return;
         }
         ReportGraphPassTimes(graph);

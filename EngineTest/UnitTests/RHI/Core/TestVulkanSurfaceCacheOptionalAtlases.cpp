@@ -4,6 +4,7 @@
 #include "Graphics/Lumen/SurfaceCache/LightDispatchBuffers.h"
 #include "Graphics/Lumen/SurfaceCache/SurfaceCacheOptionalAtlases.h"
 #include "Graphics/Lumen/SurfaceCache/SurfaceCacheTypes.h"
+#include "Graphics/Lumen/WRC/WRCProbeReadbacks.h"
 #include "Graphics/RHI/Core/RHICommand.h"
 #include "Graphics/RHI/Core/RHIDeviceFactory.h"
 #include "Graphics/Utils/ShaderRegistry.h"
@@ -338,6 +339,63 @@ void RunLightSlots(RHIDeviceBase& device) {
     empty();
     PRIMAL_LOG_STREAM(Info, "Test") << "[SC slots] rollback=2,3,5,6 legacy=2 slotted=6 submitted="
         << timeline.Submitted() << " completed=" << timeline.Completed() << " verified_pairs=" << actual.size();
+}
+
+// Use a different physical slot than the local frame modulo. Neither the
+// frame age nor a second Begin with the same serial may expose the new list.
+void RunProbeReadbacks(RHIDeviceBase& device) {
+    WRCProbeReadbacks reads;
+    reads.Initialize(device, 8, 2, true);
+    constexpr u32 slot = 2;
+    auto& completed = device.FrameSlotCompletions();
+    completed.Invalidate();
+    const auto fence = device.CreateSync();
+    const auto command = device.CreateCommandBuffer(CommandQueueType::Graphics);
+    SC_REQUIRE(command != handles::INVALID_COMMAND_BUFFER && fence != handles::INVALID_SYNC);
+    SC_REQUIRE(device.WaitForSync(fence, 10000) && completed.Publish(slot));
+    reads.Begin(slot, {});
+    const auto dst = reads.Record(256, true); // Deliberately exercise both writers in one command.
+    SC_REQUIRE(dst.counts != handles::INVALID_RESOURCE && dst.funnel != handles::INVALID_RESOURCE &&
+               dst.counts != dst.funnel);
+    std::array<u32, 24> payload{};
+    // Independent copies must not overwrite the ranked counters with the
+    // first 64 bytes of statistics, even on an eight-probe volume.
+    payload[0] = 900;
+    payload[1] = 800;
+    payload[16 + 7] = 13;
+    payload[16 + 5] = 9;
+    const auto source = MakeBuffer(device, BufferType::Raw, GPUMemoryUsage::Staging, payload.data(), sizeof(payload));
+    auto* cmd = GetCommandBuffer(command);
+    SC_REQUIRE(cmd && cmd->Reset() && cmd->Begin());
+    cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::Transfer,
+                       AccessFlag::HostWrite, AccessFlag::TransferRead);
+    cmd->CopyBuffer(source, dst.counts, 64, 0, 32);
+    cmd->CopyBuffer(source, dst.funnel, 0, 0, 64);
+    cmd->MemoryBarrier(PipelineStage::Transfer, PipelineStage::Host,
+                       AccessFlag::TransferWrite, AccessFlag::HostRead);
+    QueueSubmitInfo info{};
+    info.cmdBuffer = command;
+    info.signalFence = fence;
+    SC_REQUIRE(cmd->End() && device.Submit(info));
+    reads.Commit(slot, true);
+    auto expect = [&](u32 a, u32 b) {
+        std::array<u32, 3> list{~0u, ~0u, ~0u};
+        reads.FillUpdateList(list.data());
+        SC_REQUIRE(list[0] == a && list[1] == b && list[2] == ~0u);
+    };
+    reads.Begin(slot, {});
+    expect(0, 1);
+    SC_REQUIRE(device.WaitForSync(fence, 10000) && completed.Publish(slot));
+    reads.Begin(slot, {});
+    expect(7, 5);
+    reads.ResetAfterDrain();
+    expect(0, 1);
+    completed.Invalidate();
+    reads.Shutdown();
+    device.DestroyBuffer(source);
+    device.DestroyCommandBuffer(command);
+    device.DestroySync(fence);
+    PRIMAL_LOG_STREAM(Info, "Test") << "[WRC slots] frame=256 slot=2 before=0,1 completed=7,5 reset=0,1";
 }
 
 void Transition(RHICommandBuffer& cmd, ResourceHandle texture, ResourceState before, ResourceState after) {
@@ -705,5 +763,6 @@ int main() {
     RunResolve(*device, resolve, false);
     resolve.Destroy(*device);
     RunLightSlots(*device);
+    RunProbeReadbacks(*device);
     return 0;
 }

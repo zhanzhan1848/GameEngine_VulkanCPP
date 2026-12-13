@@ -6,6 +6,7 @@
 #include "Graphics/Lumen/GIDebugParams.h"
 #include "Graphics/Lumen/WRC/WRCTypes.h"
 #include "Graphics/Lumen/WRC/WRCSlotMap.h"
+#include "Graphics/Lumen/WRC/WRCProbeReadbacks.h"
 #include "Graphics/Lumen/WRC/WRCCacheView.h"
 #include "Graphics/Lumen/GICacheView.h"
 #include "Graphics/RHI/Core/RHIReadbackRing.h"
@@ -103,6 +104,13 @@ public:
     /// 场景切换时清探针场（valid 位全清——EMA 首帧改直写）。
     void ClearProbeField();
     [[nodiscard]] bool TryClearProbeField();
+
+    // Use the host's physical queue slot, independent of WRC local frame age.
+    void BeginProbeReadbacks(u32 slot) { readbacks_.Begin(slot, rg_name_prefix_); }
+    void CancelProbeReadbacks() { readbacks_.Cancel(); }
+    void CommitProbeReadbacks(u32 slot, bool submitted) { readbacks_.Commit(slot, submitted); }
+    void CompleteProbeReadbacksAfterWait(u32 slot) { readbacks_.CompleteAfterWait(slot, rg_name_prefix_); }
+    void OnProbeReadbacksIdle() { readbacks_.OnConfirmedIdle(rg_name_prefix_); }
 
     /// 探针格世界原点（probe[0] 位置；A5 WRCFitGrid 自动化前的手工入口）。
     void SetVolumeOrigin(const math::v3& origin) { probe_origin_ = origin; }
@@ -219,7 +227,6 @@ private:
     rhi::ResourceHandle update_list_[3]{
         rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE,
         rhi::handles::INVALID_RESOURCE };
-    u32 update_offset_{ 0 };   // 轮转游标（A5 起按消费计数优先级排序）
     // volume UBO（三缓冲）。
     rhi::ResourceHandle volume_cb_[3]{
         rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE,
@@ -268,18 +275,15 @@ private:
     u32 rays_copies_{ 0 };
     bool trace_stats_enabled_{ false };
     // [Q2 排查] SC 查询漏斗计数（uvec4×4 = 64B，DebugChannel 门控）。
+    rhi::ResourceHandle counter_zeros_{ rhi::handles::INVALID_RESOURCE };
     rhi::ResourceHandle dbg_buf_{ rhi::handles::INVALID_RESOURCE };
     // [R1 2026-09-20] 拒绝位置 8³ 分箱（512 uvec4 = 8KB；GPU 侧恒累计，
     // PRIMAL_WRC_BOUNDS_DUMP=1 时 CPU 周期读回打印热点分布）。
     rhi::ResourceHandle bins_buf_{ rhi::handles::INVALID_RESOURCE };
     bool bounds_dump_enabled_{ false };
-    rhi_readback_ring bins_ring_;
-    u32 bins_copies_{ 0 };
     // [F4 2026-09-20 能量不对称修复] 逐卡 boundsFail 计数（4096 u32；GPU 恒
     // 累计，bounds dump 周期读回 top-N——定位"柱子哪张卡失败"）。
     rhi::ResourceHandle card_fail_buf_{ rhi::handles::INVALID_RESOURCE };
-    rhi_readback_ring card_fail_ring_;
-    u32 card_fail_copies_{ 0 };
     // [反弹修复] 卡片→探针注入状态。
     bool card_inject_enabled_{ true };             ///< PRIMAL_WRC_CARD_INJECT=0 回滚
     rhi::PipelineHandle inject_pipeline_{ rhi::handles::INVALID_PIPELINE };
@@ -293,12 +297,7 @@ private:
     u32 card_list_epoch_{};
     math::v3 card_list_origin_{};
     bool card_list_ready_{};
-    // A5 需求驱动预算：消费计数周期读回（每 256 帧 copy，+2 帧 map）+
-    // 优先级窗口（消费计数降序 → 0 计数轮转保底）。
-    rhi_readback_ring consume_ring_;
-    u32 consume_copies_{ 0 };
-    std::vector<u32> consume_snapshot_;
-    u32 last_consume_read_frame_{ 0 };
+    WRCProbeReadbacks readbacks_;
     // A5 场景贴合覆盖盒（离线 SDF 就位时由接线端设置）。
     bool has_fit_bounds_{ false };
     math::v3 fit_bounds_min_ = math::splat3(0.0f);

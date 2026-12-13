@@ -211,7 +211,8 @@ def _sc_recovery_error(log: str, exit_code: int, vk: dict) -> str:
         return "SC driver differs from the Vulkan hardware probe"
     # The fixture reports a case only after a real fence wait, all 14 RGBA16F
     # snapshots compare bit-for-bit, and every retired handle is reclaimed.
-    rows = [line for line in lines if "[SC recovery]" in line or "[SC history]" in line]
+    markers = ("[SC recovery]", "[SC history]", "[SC slots]", "[WRC slots]")
+    rows = [line for line in lines if any(marker in line for marker in markers)]
     expected = [
         prefix + f"[SC recovery] failAt={ordinal} rollback={ticket} cleared=6 "
         f"valid=128 rejected=128 completed={ticket} retiring=0"
@@ -221,9 +222,13 @@ def _sc_recovery_error(log: str, exit_code: int, vk: dict) -> str:
     # history checks. An older executable lacks both markers despite passing.
     expected.extend(prefix + f"[SC history] resolve={mode} cold_mask=1 warm_mask=3 carry=1 invalid=2"
                     for mode in ("tile", "direct"))
+    expected.extend((
+        prefix + "[SC slots] rollback=2,3,5,6 legacy=2 slotted=6 submitted=4 completed=4 verified_pairs=6",
+        prefix + "[WRC slots] frame=256 slot=2 before=0,1 completed=7,5 reset=0,1",
+    ))
     passed = log.index(f"1/1 Test #{results[0]}: {_SC_TEST} ")
     if rows != expected or log.index(expected[-1]) >= passed:
-        return "Missing or invalid SC rollback, reconstruction readback, completion ticket or resolve history"
+        return "Missing or invalid SC rollback, history, light slot contents or probe readback"
     return ""
 
 

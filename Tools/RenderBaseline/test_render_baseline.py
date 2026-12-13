@@ -1942,6 +1942,8 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
             "72: [SC recovery] failAt=3 rollback=2 cleared=6 valid=128 rejected=128 completed=2 retiring=0",
             "72: [SC history] resolve=tile cold_mask=1 warm_mask=3 carry=1 invalid=2",
             "72: [SC history] resolve=direct cold_mask=1 warm_mask=3 carry=1 invalid=2",
+            "72: [SC slots] rollback=2,3,5,6 legacy=2 slotted=6 submitted=4 completed=4 verified_pairs=6",
+            "72: [WRC slots] frame=256 slot=2 before=0,1 completed=7,5 reset=0,1",
             "1/1 Test #72: TestVulkanSurfaceCacheOptionalAtlases ...   Passed    0.17 sec",
         ))
 
@@ -2189,12 +2191,15 @@ class TestP1CiMatrixAndAggregate(unittest.TestCase):
 
     def test_p1_windows_requires_both_resolve_histories_before_success(self):
         log = self._sc_log()
-        *head, tile, direct, passed = log.splitlines()
-        for tail in ([passed], [direct, tile, passed], [tile, passed, direct], [tile, tile, direct, passed],
-                     [tile.replace("72:", "73:"), direct, passed]):
+        *head, tile, direct, light, probe, passed = log.splitlines()
+        for tail in ([passed], [direct, tile, light, probe, passed], [tile, passed, direct, light, probe],
+                     [tile, tile, direct, light, probe, passed], [tile.replace("72:", "73:"), direct, light, probe, passed],
+                     [tile, direct, probe, light, passed], [tile, direct, light, passed, probe],
+                     [tile, direct, light, probe.replace("72:", "73:"), passed]):
             with self.subTest(tail=tail):
                 self.assertEqual(self._windows(sc_recovery_log="\n".join(head + tail))["status"], "failed")
-        for field in ("cold_mask=1", "warm_mask=3", "carry=1", "invalid=2"):
+        for field in ("cold_mask=1", "warm_mask=3", "carry=1", "invalid=2", "verified_pairs=6",
+                      "frame=256", "slot=2", "before=0,1", "completed=7,5", "reset=0,1"):
             with self.subTest(field=field):
                 self.assertEqual(self._windows(sc_recovery_log=log.replace(field, field[:-1] + "0"))["status"], "failed")
 

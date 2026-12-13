@@ -30,6 +30,11 @@ using namespace rendergraph;
 
 namespace {
 
+constexpr u64 kFunnelBytes = 16u * sizeof(u32);
+constexpr u64 kBinBytes = 512u * 16u;
+constexpr u64 kCardFailBytes = 4096u * sizeof(u32);
+static_assert(kCardFailBytes >= kFunnelBytes && kCardFailBytes >= kBinBytes);
+
 struct DescriptorData {
     uint32_t binding;
     DescriptorType type;
@@ -283,9 +288,6 @@ bool LumenWRCPass::InitializeResources(rhi::RHIDeviceBase* device, const WRCRunt
     if (WRCDumpEnabled()) {
         dump_ring_.initialize(device_, u64(probeTotal) * kWRCProbeStrideU32 * sizeof(u32), 3);
     }
-    // A5 消费计数读回环也接收 Q2 的 64 字节统计，极小探针网格仍需容纳它。
-    consume_ring_.initialize(device_, std::max<u64>(64, u64(probeTotal) * sizeof(u32)), 3);
-    consume_snapshot_.assign(probeTotal, 0u);
     // [Q2 排查] 射线去向构成读回环（PRIMAL_WRC_TRACE_STATS=1）。
     trace_stats_enabled_ = [] {
         const char* e = std::getenv("PRIMAL_WRC_TRACE_STATS");
@@ -296,16 +298,36 @@ bool LumenWRCPass::InitializeResources(rhi::RHIDeviceBase* device, const WRCRunt
         const char* e = std::getenv("PRIMAL_WRC_BOUNDS_DUMP");
         return e && e[0] == '1';
     }();
+    readbacks_.Initialize(*device_, probeTotal, budget, trace_stats_enabled_, bounds_dump_enabled_);
     if (trace_stats_enabled_ || bounds_dump_enabled_) {
         rays_ring_.initialize(device_, u64(probeTotal) * kWRCDirsPerProbe * sizeof(math::v4), 3);
-        // 三个计数缓冲是 WRCTraceFinalize 的 atomicAdd 目标（u10/u11/u12），
-        // 每帧由 CPU 清零。显式 UA 位让 D3D12 把它们建在 DEFAULT 堆并带
-        // ALLOW_UNORDERED_ACCESS——只有 Storage 位时它们留在 UPLOAD 堆，UAV
-        // 绑定被后端跳过，原子加落到堆槽里的旧描述符上（读回恒零）。
-        const u32 storageUav = static_cast<u32>(BufferUsageFlags::Storage) |
-                               static_cast<u32>(ResourceUsage::UnorderedAccess);
+    }
+    // WRCTraceFinalize writes all three counters whenever DebugChannel is
+    // enabled, including radiance dumps that do not request a funnel copy.
+    if (WRCDumpEnabled() || trace_stats_enabled_ || bounds_dump_enabled_) {
+        // A single immutable upload source covers the largest clear. The
+        // destinations need explicit UAV usage for D3D12 DEFAULT heaps.
+        BufferDesc zeros{};
+        zeros.name = "WRC.CounterZeros";
+        zeros.size = kCardFailBytes;
+        zeros.type = BufferType::Structured;
+        zeros.usage = zeros.memoryUsage = GPUMemoryUsage::Dynamic;
+        zeros.bindFlags = static_cast<u32>(BufferUsageFlags::TransferSrc);
+        zeros.structured.elementCount = u32(zeros.size / sizeof(u32));
+        zeros.structured.elementStride = sizeof(u32);
+        counter_zeros_ = device->CreateBuffer(zeros);
+        if (counter_zeros_ == handles::INVALID_RESOURCE) return false;
+        void* mapped = device->MapBuffer(counter_zeros_, 0, zeros.size);
+        if (!mapped) return false;
+        std::memset(mapped, 0, size_t(zeros.size));
+        device->UnmapBuffer(counter_zeros_);
+
+        constexpr u32 storageUav = static_cast<u32>(BufferUsageFlags::Storage) |
+                                   static_cast<u32>(BufferUsageFlags::TransferSrc) |
+                                   static_cast<u32>(BufferUsageFlags::TransferDst) |
+                                   static_cast<u32>(ResourceUsage::UnorderedAccess);
         BufferDesc dbgDesc{};
-        dbgDesc.size = 64;
+        dbgDesc.size = kFunnelBytes;
         dbgDesc.type = BufferType::Structured;
         dbgDesc.usage = GPUMemoryUsage::Dynamic;
         dbgDesc.memoryUsage = GPUMemoryUsage::Dynamic;
@@ -315,7 +337,7 @@ bool LumenWRCPass::InitializeResources(rhi::RHIDeviceBase* device, const WRCRunt
         dbg_buf_ = device->CreateBuffer(dbgDesc);
         // 拒绝位置 8³ 分箱（512 uvec4）——binding 恒有效；读回仅 dump 门开启。
         BufferDesc binsDesc{};
-        binsDesc.size = 512u * 16u;
+        binsDesc.size = kBinBytes;
         binsDesc.type = BufferType::Structured;
         binsDesc.usage = GPUMemoryUsage::Dynamic;
         binsDesc.memoryUsage = GPUMemoryUsage::Dynamic;
@@ -326,7 +348,7 @@ bool LumenWRCPass::InitializeResources(rhi::RHIDeviceBase* device, const WRCRunt
         // [F4 2026-09-20] 逐卡 boundsFail 计数（4096 u32）——binding 恒有效
         //（shader 侧 reject==1 且 cardIdx<4096 才写）；读回仅 dump 门开启。
         BufferDesc cfDesc{};
-        cfDesc.size = 4096u * sizeof(u32);
+        cfDesc.size = kCardFailBytes;
         cfDesc.type = BufferType::Structured;
         cfDesc.usage = GPUMemoryUsage::Dynamic;
         cfDesc.memoryUsage = GPUMemoryUsage::Dynamic;
@@ -335,14 +357,7 @@ bool LumenWRCPass::InitializeResources(rhi::RHIDeviceBase* device, const WRCRunt
         cfDesc.structured.elementStride = sizeof(u32);
         card_fail_buf_ = device->CreateBuffer(cfDesc);
         if (dbg_buf_ == handles::INVALID_RESOURCE || bins_buf_ == handles::INVALID_RESOURCE ||
-            card_fail_buf_ == handles::INVALID_RESOURCE ||
-            !ZeroGpuBufferFromCpu(device_, dbg_buf_, dbgDesc.size) ||
-            !ZeroGpuBufferFromCpu(device_, bins_buf_, binsDesc.size) ||
-            !ZeroGpuBufferFromCpu(device_, card_fail_buf_, cfDesc.size)) return false;
-    }
-    if (bounds_dump_enabled_) {
-        bins_ring_.initialize(device_, u64(512) * 16u, 3);
-        card_fail_ring_.initialize(device_, u64(4096) * sizeof(u32), 3);   // [F4]
+            card_fail_buf_ == handles::INVALID_RESOURCE) return false;
     }
     // [A2 验收] prefilter SH9 读回环（prefilter 开启时启用）。Initialize 早于
     // 管线侧 SetPrefilterEnabled 调用——此处直接读 env 同源判定。
@@ -386,11 +401,9 @@ void LumenWRCPass::Shutdown() {
     if (!device_) return;
     initialized_ = false;
     dump_ring_.shutdown(device_);
-    consume_ring_.shutdown(device_);
+    readbacks_.Shutdown();
     prefilter_ring_.shutdown(device_);
     rays_ring_.shutdown(device_);
-    bins_ring_.shutdown(device_);
-    card_fail_ring_.shutdown(device_);
 
     ReleasePassHandles<&RHIDeviceBase::DestroyDescriptorSet, handles::INVALID_DESCRIPTOR_SET>(
         *device_, trace_ds_, finalize_ds_, update_ds_, prefilter_ds_, inject_ds_);
@@ -404,7 +417,7 @@ void LumenWRCPass::Shutdown() {
     owned_shaders_.clear();
     ReleasePassHandles<&RHIDeviceBase::DestroyBuffer, handles::INVALID_RESOURCE>(
         *device_, update_list_, volume_cb_, probe_data_, ray_data_, hit_distance_, consume_counter_,
-        prefilter_sh_, dummy_buffer_, dbg_buf_, bins_buf_, card_fail_buf_, card_list_);
+        prefilter_sh_, dummy_buffer_, counter_zeros_, dbg_buf_, bins_buf_, card_fail_buf_, card_list_);
     ReleasePassHandles<&RHIDeviceBase::DestroyTexture, handles::INVALID_RESOURCE>(*device_, dummy_2d_);
     dummy_2d_transitioned_ = false;
     // SC and offline SDF are borrowed from the active scene.
@@ -413,12 +426,9 @@ void LumenWRCPass::Shutdown() {
     offline_sdf_texture_ = handles::INVALID_RESOURCE;
     has_offline_sdf_ = false;
     probe_field_seeded_ = false;
-    update_offset_ = 0;
     card_list_ready_ = false;
     card_list_card_count_ = card_list_epoch_ = 0;
-    consume_snapshot_.clear();
-    dump_copies_ = consume_copies_ = prefilter_copies_ = rays_copies_ = 0;
-    bins_copies_ = card_fail_copies_ = last_consume_read_frame_ = 0;
+    dump_copies_ = prefilter_copies_ = rays_copies_ = 0;
     dump_stats_ = {};
     prefilter_check_ = {};
     device_ = nullptr;
@@ -601,6 +611,13 @@ bool LumenWRCPass::TryClearProbeField() {
     // probe receives its first update after initialization or a scene cut.
     probe_field_seeded_ = false;
     if (!device_ || !initialized_ || probe_data_ == handles::INVALID_RESOURCE) return false;
+    // The scene owner has drained the previous generation. No pending copy
+    // or old priority window can survive a failed clear and its later retry.
+    readbacks_.ResetAfterDrain();
+    if (!ZeroGpuBufferFromCpu(device_, consume_counter_, u64(GetProbeCountTotal()) * sizeof(u32))) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[WRC] consume counter clear failed";
+        return false;
+    }
     {
         // probe_data_ 带显式 UA 位：D3D12 把它改道到 DEFAULT 堆，Map 返回空。
         // 旧实现在该分支静默跳过清零——场景切换与卡片晚注册后的复位在
@@ -749,6 +766,233 @@ bool LumenWRCPass::UpdateProbeCardList(const SurfaceCacheCard* cards, u32 cardCo
     return true;
 }
 
+void WRCProbeReadbacks::WarnOnce(const char* reason) {
+    if (warned_) return;
+    warned_ = true;
+    PRIMAL_LOG_STREAM(Warn, "Render") << "[WRC] readback unavailable: " << reason;
+}
+
+void WRCProbeReadbacks::Initialize(RHIDeviceBase& device, u32 total, u32 budget,
+                                   bool traceStats, bool boundsDump) {
+    device_ = &device;
+    total_ = total;
+    budget_ = budget;
+    if (budget < total && !counts_.initialize(device_, u64(total) * sizeof(u32)))
+        WarnOnce("consume allocation failed, using round robin");
+    if ((traceStats || boundsDump) && !funnel_.initialize(device_, kFunnelBytes))
+        WarnOnce("SC funnel allocation failed");
+    if (boundsDump && !bins_.initialize(device_, kBinBytes))
+        WarnOnce("SC bin allocation failed");
+    if (boundsDump && !cardFailures_.initialize(device_, kCardFailBytes))
+        WarnOnce("SC card failure allocation failed");
+}
+
+void WRCProbeReadbacks::Shutdown() {
+    counts_.shutdown(device_);
+    funnel_.shutdown(device_);
+    bins_.shutdown(device_);
+    cardFailures_.shutdown(device_);
+    ResetAfterDrain();
+    priority_ = {};
+    selected_ = {};
+    device_ = nullptr;
+    total_ = budget_ = 0;
+    warned_ = false;
+}
+
+void WRCProbeReadbacks::ResetAfterDrain() {
+    copies_ = {};
+    pending_ = false;
+    slot_ = committedSlot_ = UINT32_MAX;
+    nextRequest_ = lastCompleted_ = offset_ = 0;
+    priority_.clear();
+}
+
+void WRCProbeReadbacks::Cancel() {
+    if (pending_) WarnOnce("copy has no submit receipt");
+    copies_.Cancel();
+    pending_ = false;
+    slot_ = committedSlot_ = UINT32_MAX;
+}
+
+void WRCProbeReadbacks::Begin(u32 slot, const std::string& tag) {
+    Cancel();
+    if (!device_ || slot >= MAX_FRAMES_IN_FLIGHT) return;
+    slot_ = slot;
+    if (const auto sample = copies_.Take(device_->FrameSlotCompletions(), slot))
+        Read(slot, *sample, tag, "slot_fence");
+}
+
+WRCProbeReadbacks::Destinations WRCProbeReadbacks::Record(u32 frame, bool sampleDiagnostics) {
+    const bool counts = counts_.is_initialized() && frame % 256u == 0;
+    Sample sample{};
+    sample.frame = frame;
+    sample.funnel = sampleDiagnostics && funnel_.is_initialized();
+    sample.bins = sampleDiagnostics && bins_.is_initialized();
+    sample.cardFailures = sampleDiagnostics && cardFailures_.is_initialized();
+    if (!counts && !sample.funnel && !sample.bins && !sample.cardFailures) return {};
+    // A new recording may be discarded. Keep the last confirmed ranking
+    // available until another counter copy has actually completed.
+    if (counts) sample.request = nextRequest_ + 1;
+    if (!copies_.Record(device_->FrameSlotCompletions(), slot_, sample)) {
+        WarnOnce("missing host slot or previous writer not completed");
+        return {};
+    }
+    if (counts) nextRequest_ = sample.request;
+    pending_ = true;
+    return {counts ? counts_.buffer(slot_) : handles::INVALID_RESOURCE,
+            sample.funnel ? funnel_.buffer(slot_) : handles::INVALID_RESOURCE,
+            sample.bins ? bins_.buffer(slot_) : handles::INVALID_RESOURCE,
+            sample.cardFailures ? cardFailures_.buffer(slot_) : handles::INVALID_RESOURCE};
+}
+
+void WRCProbeReadbacks::Commit(u32 slot, bool submitted) {
+    if (pending_) {
+        if (copies_.Commit(device_->FrameSlotCompletions(), slot, submitted))
+            committedSlot_ = slot;
+        else
+            WarnOnce("submission failed or slot changed");
+    }
+    pending_ = false;
+    slot_ = UINT32_MAX;
+}
+
+void WRCProbeReadbacks::CompleteAfterWait(u32 slot, const std::string& tag) {
+    // Only the synchronous host calls this after waiting its own command.
+    if (slot != committedSlot_) return;
+    committedSlot_ = UINT32_MAX;
+    if (const auto sample = copies_.TakeAfterWait(slot)) Read(slot, *sample, tag, "command_wait");
+}
+
+void WRCProbeReadbacks::OnConfirmedIdle(const std::string& tag) {
+    // Recover a successful submit with a failed wait. An uncertain submit
+    // never received a copy ticket, so idle permits reuse but not a map.
+    for (u32 slot = 0; slot < MAX_FRAMES_IN_FLIGHT; ++slot)
+        if (const auto sample = copies_.TakeAfterWait(slot)) Read(slot, *sample, tag, "device_idle");
+    Cancel();
+    copies_ = {};
+}
+
+void WRCProbeReadbacks::Read(u32 slot, Sample sample, const std::string& tag, const char* completion) {
+    // A later request may have used another slot and completed first.
+    if (sample.request > lastCompleted_) {
+        lastCompleted_ = sample.request;
+        priority_.clear();
+        if (auto* src = static_cast<const u32*>(counts_.map(device_, slot))) {
+            for (u32 i = 0; i < total_; ++i) {
+                const u32 count = src[i];
+                if (count) priority_.emplace_back(count, i);
+            }
+            counts_.unmap(device_, slot);
+            if (!priority_.empty()) {
+                const auto take = std::min(budget_, static_cast<u32>(priority_.size()));
+                std::partial_sort(priority_.begin(), priority_.begin() + take, priority_.end(),
+                    [](const auto& a, const auto& b) { return a.first > b.first; });
+                priority_.resize(take);
+                if (take < budget_) {
+                    selected_.assign(total_, 0);
+                    for (const auto& entry : priority_) selected_[entry.second] = 1;
+                }
+            }
+        } else WarnOnce("consume map failed, using round robin");
+    }
+    // Only map resources that were copied by this completed submission.
+    // A failed optional map must not hide the other diagnostic channels.
+    auto inspect = [&](bool copied, rhi_readback_ring& ring, const char* error, auto report) {
+        if (!copied) return;
+        if (const auto* words = static_cast<const u32*>(ring.map(device_, slot))) {
+            report(words);
+            ring.unmap(device_, slot);
+        } else WarnOnce(error);
+    };
+    inspect(sample.funnel, funnel_, "SC funnel map failed", [&](const u32* d) {
+        const u64 cands = d[4], total = d[4] ? cands : 1;
+        PRIMAL_LOG_STREAM(Info, "Render")
+            << "[WRC_SC_FUNNEL] tag="
+            << (tag.empty() ? "near" : tag)
+            << " hits=" << d[0] << " gridOk=" << d[1]
+            << " cellFound=" << d[2] << " found=" << d[3]
+            << " | cands=" << d[4] << " boundsFail=" << d[5]
+            << " (" << (100.0 * d[5] / total) << "%)"
+            << " orientFail=" << d[6]
+            << " (" << (100.0 * d[6] / total) << "%)"
+            << " foundRays=" << d[7]
+            << " | bFar=" << d[8] << " bEdgeSaved=" << d[9]
+            << " qAlong=" << d[10] << " qPerp=" << d[11]
+            << " | depthInvalid=" << d[12] << " nanReject=" << d[13]
+            << " readSat=" << d[14] << " candOK=" << d[15]
+            << " source_frame=" << sample.frame << " slot=" << slot << " completion=" << completion
+            << std::endl;
+    });
+    inspect(sample.bins, bins_, "SC bin map failed", [&](const u32* bp) {
+        struct HotBin { u32 total, bounds, alongperp, idx; };
+        HotBin hot[4] = {};
+        for (u32 b = 0; b < 512u; ++b) {
+            const u32* e = bp + size_t(b) * 4u;
+            if (e[0] == 0u) continue;
+            if (e[0] > hot[3].total) { hot[3] = {e[0], e[1], e[2], b};
+                for (u32 k = 3; k > 0 && hot[k].total > hot[k-1].total; --k)
+                    std::swap(hot[k], hot[k-1]); }
+        }
+        std::string tops;
+        for (int k = 0; k < 4; ++k) {
+            if (!hot[k].total) break;
+            const u32 b = hot[k].idx;
+            const u32 bx = b & 7u, by = (b >> 3) & 7u, bz = (b >> 6) & 7u;
+            tops += " [bin " + std::to_string(bx) + "," + std::to_string(by)
+                  + "," + std::to_string(bz) + "] total=" + std::to_string(hot[k].total)
+                  + " bounds=" + std::to_string(hot[k].bounds)
+                  + " alongperp=" + std::to_string(hot[k].alongperp);
+        }
+        PRIMAL_LOG_STREAM(Info, "Render")
+            << "[WRC_BOUNDS_DUMP] tag="
+            << (tag.empty() ? "near" : tag)
+            << " top-reject-bins(8³ over SC grid AABB):" << tops
+            << " source_frame=" << sample.frame << " slot=" << slot << " completion=" << completion
+            << std::endl;
+    });
+    inspect(sample.cardFailures, cardFailures_, "SC card failure map failed", [&](const u32* cf) {
+        struct HotCard { u32 fails, idx; };
+        HotCard hot[8] = {};
+        for (u32 c = 0; c < 4096u; ++c) {
+            if (cf[c] == 0u) continue;
+            if (cf[c] > hot[7].fails) {
+                hot[7] = {cf[c], c};
+                for (u32 k = 7; k > 0 && hot[k].fails > hot[k-1].fails; --k)
+                    std::swap(hot[k], hot[k-1]);
+            }
+        }
+        std::string cardTops;
+        for (int k = 0; k < 8; ++k) {
+            if (!hot[k].fails) break;
+            cardTops += " card" + std::to_string(hot[k].idx)
+                      + "=" + std::to_string(hot[k].fails);
+        }
+        PRIMAL_LOG_STREAM(Info, "Render")
+            << "[WRC_CARD_FAIL_DUMP] tag="
+            << (tag.empty() ? "near" : tag)
+            << " top-boundsFail-cards:" << cardTops
+            << " source_frame=" << sample.frame << " slot=" << slot << " completion=" << completion
+            << std::endl;
+    });
+}
+
+void WRCProbeReadbacks::FillUpdateList(u32* list) {
+    // A full budget always starts at zero and has no priority readback.
+    if (budget_ == total_ && offset_ == 0) {
+        for (u32 i = 0; i < total_; ++i) list[i] = i;
+        return;
+    }
+    u32 filled = 0;
+    for (; filled < priority_.size(); ++filled) list[filled] = priority_[filled].second;
+    // A partial window takes the remaining budget from the circular scan.
+    while (filled < budget_) {
+        const u32 i = offset_;
+        if (++offset_ == total_) offset_ = 0;
+        if (priority_.empty() || !selected_[i]) list[filled++] = i;
+    }
+}
+
 // ============================================================================
 // AddPass — trace → finalize → update（→ prefilter 调试档）
 // ============================================================================
@@ -817,7 +1061,7 @@ void LumenWRCPass::FillVolumeData(WRCVolumeData& vd, const WRCCameraData& cam, u
     vd.SCAtlasSize = sc_atlas_size_;
     vd.SCGridValid = (sc_grid_offsets_ != rhi::handles::INVALID_RESOURCE &&
                       sc_grid_cards_ != rhi::handles::INVALID_RESOURCE) ? 1u : 0u;
-    vd.DebugChannel = (WRCDumpEnabled() || trace_stats_enabled_ || bounds_dump_enabled_) ? 1u : 0u;
+    vd.DebugChannel = counter_zeros_ != handles::INVALID_RESOURCE ? 1u : 0u;
     // [R0/R1 2026-09-20] SC 查询容差与查询侧 UV pad 经 std140 尾部下发：
     //   x = PRIMAL_WRC_QUERY_TOL（0 = shader 编译期缺省 max(voxel*1.25, 0.9)，
     //       三档 0.45/0.9/1.5 A/B 逐位可复现——路径确定性不受运行时影响）；
@@ -895,6 +1139,37 @@ void LumenWRCPass::AddPass(
             }
             if (sdfTextures[0] == handles::INVALID_RESOURCE) return;
 
+            // ---- volume UBO + 预算 update list（A5 需求驱动优先级窗口）----
+            const u32 updateCount = budget;
+            {
+                WRCVolumeData vd{};
+                FillVolumeData(vd, camera_data, current_frame_index);
+                vd.ProbeUpdateCount = updateCount;
+                auto* mapped = static_cast<WRCVolumeData*>(device_->MapBuffer(volume_cb_[frameIdx]));
+                if (!mapped) {
+                    context.Fail();
+                    return;
+                }
+                *mapped = vd;
+                device_->UnmapBuffer(volume_cb_[frameIdx]);
+            }
+            {
+                // No copies or one-time layout transitions may be recorded
+                // until both per-frame uploads can be populated.
+                auto* list = static_cast<u32*>(device_->MapBuffer(update_list_[frameIdx]));
+                if (!list) {
+                    context.Fail();
+                    return;
+                }
+                // A5 需求驱动预算（UE NumProbesToTraceBudget 精神）：
+                //   1) 消费计数 > 0 的探针按计数降序优先入窗（近期被 SPGI
+                //      消费 = 下帧大概率仍被消费）；
+                //   2) 剩余名额按轮转游标从 0 计数探针中补齐（新探针/冷探针
+                //      保底进度）。
+                readbacks_.FillUpdateList(list);
+                device_->UnmapBuffer(update_list_[frameIdx]);
+            }
+
             // 占位 2D 纹理一次性 UNDEFINED→SRO 转换——descriptor 以 SRO 写入，
             // 未转换的占位在 submit 校验报 "expects SRO -- instead UNDEFINED"
             //（WRC 路径早期帧告警根因）。
@@ -922,92 +1197,27 @@ void LumenWRCPass::AddPass(
                 }
             }
 
-            // ---- volume UBO + 预算 update list（A5 需求驱动优先级窗口）----
-            const u32 updateCount = budget;
-            {
-                WRCVolumeData vd{};
-                FillVolumeData(vd, camera_data, current_frame_index);
-                vd.ProbeUpdateCount = updateCount;
-                if (auto* mapped = static_cast<WRCVolumeData*>(device_->MapBuffer(volume_cb_[frameIdx]))) {
-                    *mapped = vd;
-                    device_->UnmapBuffer(volume_cb_[frameIdx]);
-                }
-            }
-            {
-                // A5 需求驱动预算（UE NumProbesToTraceBudget 精神）：
-                //   1) 消费计数 > 0 的探针按计数降序优先入窗（近期被 SPGI
-                //      消费 = 下帧大概率仍被消费）；
-                //   2) 剩余名额按轮转游标从 0 计数探针中补齐（新探针/冷探针
-                //      保底进度）。
-                // 消费计数每 256 帧读回一次（ring copy + 2 帧 map，同 dump
-                // ring 语义）；计数累计制——排序用相对量，无需重置。
-                // 读回环分配失败时沿用全零快照，按既有轮转策略更新探针。
-                if (consume_ring_.is_initialized() && current_frame_index % 256u == 0u &&
-                    consume_copies_ <= current_frame_index) {
-                    const u32 copySlot = consume_ring_.slot_for_frame(current_frame_index);
-                    cmd->CopyBuffer(consume_counter_, consume_ring_.buffer(copySlot), 0, 0,
-                                    u64(probeTotal) * sizeof(u32));
-                    consume_copies_ = current_frame_index + 1u;
-                }
-                if (consume_ring_.is_initialized() && consume_copies_ > 2u && current_frame_index >= 2u &&
-                    last_consume_read_frame_ + 256u <= current_frame_index) {
-                    const u32 rb = consume_ring_.slot_for_frame(current_frame_index - 2u);
-                    if (void* p = consume_ring_.map(device_, rb)) {
-                        const u32* src = static_cast<const u32*>(p);
-                        consume_snapshot_.assign(src, src + probeTotal);
-                        consume_ring_.unmap(device_, rb);
-                        last_consume_read_frame_ = current_frame_index;
-                    }
-                }
-
-                if (u32* list = static_cast<u32*>(device_->MapBuffer(update_list_[frameIdx]))) {
-                    u32 filled = 0;
-                    if (!consume_snapshot_.empty() && updateCount < probeTotal) {
-                        // (1) 活跃消费探针优先（部分排序，count 降序）。
-                        static thread_local std::vector<std::pair<u32, u32>> ranked;
-                        ranked.clear();
-                        for (u32 i = 0; i < probeTotal; ++i) {
-                            if (consume_snapshot_[i] != 0u) ranked.emplace_back(consume_snapshot_[i], i);
-                        }
-                        if (!ranked.empty()) {
-                            const u32 take = std::min<u32>(updateCount, (u32)ranked.size());
-                            std::partial_sort(ranked.begin(), ranked.begin() + take, ranked.end(),
-                                [](const std::pair<u32, u32>& a, const std::pair<u32, u32>& b) {
-                                    return a.first > b.first;
-                                });
-                            static thread_local std::vector<u8> picked;
-                            picked.assign(probeTotal, 0u);
-                            for (u32 i = 0; i < take; ++i) {
-                                list[filled++] = ranked[i].second;
-                                picked[ranked[i].second] = 1u;
-                            }
-                            // (2) 0 计数轮转保底。
-                            u32 scanned = 0;
-                            while (filled < updateCount && scanned < probeTotal) {
-                                const u32 idx = (update_offset_ + scanned) % probeTotal;
-                                if (!picked[idx]) list[filled++] = idx;
-                                ++scanned;
-                            }
-                            update_offset_ = (update_offset_ + scanned) % probeTotal;
-                        }
-                    }
-                    if (filled < updateCount) {
-                        // 无快照 / 全员活跃 / 预算=全量：纯轮转（A1 起步语义）。
-                        for (u32 i = filled; i < updateCount; ++i) {
-                            list[i] = (update_offset_ + (i - filled)) % probeTotal;
-                        }
-                        update_offset_ = (update_offset_ + updateCount) % probeTotal;
-                    }
-                    device_->UnmapBuffer(update_list_[frameIdx]);
-                }
+            if (counter_zeros_ != handles::INVALID_RESOURCE) {
+                // Wait for the preceding dispatch and any diagnostic copies.
+                // No CPU writes to the in-flight counter buffers are needed.
+                cmd->MemoryBarrier(PipelineStage::Host | PipelineStage::ComputeShader | PipelineStage::Transfer,
+                                   PipelineStage::Transfer,
+                                   AccessFlag::HostWrite | AccessFlag::ShaderRead | AccessFlag::ShaderWrite |
+                                       AccessFlag::TransferRead | AccessFlag::TransferWrite,
+                                   AccessFlag::TransferRead | AccessFlag::TransferWrite);
+                cmd->CopyBuffer(counter_zeros_, dbg_buf_, 0, 0, kFunnelBytes);
+                cmd->CopyBuffer(counter_zeros_, bins_buf_, 0, 0, kBinBytes);
+                cmd->CopyBuffer(counter_zeros_, card_fail_buf_, 0, 0, kCardFailBytes);
+                // A first D3D12 copy may leave a DEFAULT buffer in COPY_DEST.
+                // Vulkan uses the transfer -> compute dependency for buffers.
+                for (const auto h : {dbg_buf_, bins_buf_, card_fail_buf_})
+                    cmd->RequireBufferState(h, ResourceState::UnorderedAccess);
+                cmd->MemoryBarrier(PipelineStage::Transfer, PipelineStage::ComputeShader,
+                                   AccessFlag::TransferWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
             }
 
-            // D3D12 上三者为 DEFAULT+UAV（Map 返回空），清零经 staging 环在
-            // 下一帧首编码：本帧读回拷贝仍先于清零执行，逐帧计数语义不变。
-            if (dbg_buf_ != handles::INVALID_RESOURCE) ZeroGpuBufferFromCpu(device_, dbg_buf_, 64);
-            if (bins_buf_ != handles::INVALID_RESOURCE) ZeroGpuBufferFromCpu(device_, bins_buf_, 512u * 16u);
-            if (card_fail_buf_ != handles::INVALID_RESOURCE) ZeroGpuBufferFromCpu(device_, card_fail_buf_, 4096u * sizeof(u32));
-
+            cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::ComputeShader,
+                               AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
             // ---- dispatch 1: WRCTraceSDF（1 group/probe，64 lanes = K 方向）----
             {
                 DescriptorData params[] = {
@@ -1089,128 +1299,25 @@ cmd->BindComputePipeline(update_pipeline_);
                                    AccessFlag::ShaderWrite, AccessFlag::ShaderRead);
             }
 
-            // [Q2 排查] SC 查询漏斗：GPU 侧拷贝进 consume_ring（+2 帧读回，
-            // 同 rays/dump ring 的 fence 语义；槽位互不冲突见注）。
-            if (dbg_buf_ != handles::INVALID_RESOURCE && consume_ring_.is_initialized()) {
-                cmd->CopyBuffer(dbg_buf_, consume_ring_.buffer(consume_ring_.slot_for_frame(current_frame_index)), 0, 0, 64);
-                cmd->MemoryBarrier(PipelineStage::Transfer, PipelineStage::Host,
-                                   AccessFlag::TransferWrite, AccessFlag::HostRead);
-            }
-
-            // [Q2 排查] SC 查询漏斗读回（+2 帧）。六段细分（R0 2026-09-20）：
-            //   boundsFail = boundsFar(卡外) + 贴边获救；queryFail 细分 =
-            //   along/perp；kMaxReads 饱和独立计数。计数自洽：
-            //   cands = bounds + orient + along + perp + depth + nan + candOK。
-            if (dbg_buf_ != handles::INVALID_RESOURCE && consume_ring_.is_initialized() &&
-                current_frame_index >= 2u && (current_frame_index % 120u) == 0u) {
-                const u32 fRb = consume_ring_.slot_for_frame(current_frame_index - 2u);
-                if (void* fp = consume_ring_.map(device_, fRb)) {
-                    const u32* d = static_cast<const u32*>(fp);
-                    const u64 cands = d[4], total = d[4] ? cands : 1;
-                    PRIMAL_LOG_STREAM(Info, "Render")
-                        << "[WRC_SC_FUNNEL] tag="
-                        << (rg_name_prefix_.empty() ? "near" : rg_name_prefix_)
-                        << " hits=" << d[0] << " gridOk=" << d[1]
-                        << " cellFound=" << d[2] << " found=" << d[3]
-                        << " | cands=" << d[4] << " boundsFail=" << d[5]
-                        << " (" << (100.0 * d[5] / total) << "%)"
-                        << " orientFail=" << d[6]
-                        << " (" << (100.0 * d[6] / total) << "%)"
-                        << " foundRays=" << d[7]
-                        << " | bFar=" << d[8] << " bEdgeSaved=" << d[9]
-                        << " qAlong=" << d[10] << " qPerp=" << d[11]
-                        << " | depthInvalid=" << d[12] << " nanReject=" << d[13]
-                        << " readSat=" << d[14] << " candOK=" << d[15]
-                        << std::endl;
-                    consume_ring_.unmap(device_, fRb);
-                }
-            }
-
-            // [R1] 拒绝位置分箱读回（PRIMAL_WRC_BOUNDS_DUMP=1；120 帧周期，
-            // 独立 ring 避免与漏斗槽位互踩）：打印热点格世界坐标 + 拒绝构成
-            // ——区分"未卡化几何"（拒绝聚集在无卡区域）vs"掠射带"（聚集在
-            // 卡片边缘/平行面带）。
-            if (bounds_dump_enabled_ && bins_buf_ != handles::INVALID_RESOURCE &&
-                bins_ring_.is_initialized()) {
-                const u32 bSlot = bins_ring_.slot_for_frame(current_frame_index);
-                cmd->CopyBuffer(bins_buf_, bins_ring_.buffer(bSlot), 0, 0, 512u * 16u);
-                cmd->MemoryBarrier(PipelineStage::Transfer, PipelineStage::Host,
-                                   AccessFlag::TransferWrite, AccessFlag::HostRead);
-                ++bins_copies_;
-                if (bins_copies_ > 2u && current_frame_index >= 2u &&
-                    (current_frame_index % 120u) == 0u) {
-                    const u32 rb = bins_ring_.slot_for_frame(current_frame_index - 2u);
-                    if (void* bp = bins_ring_.map(device_, rb)) {
-                        struct HotBin { u32 total, bounds, alongperp, idx; };
-                        HotBin hot[4] = {};
-                        for (u32 b = 0; b < 512u; ++b) {
-                            const u32* e = static_cast<const u32*>(bp) + size_t(b) * 4u;
-                            if (e[0] == 0u) continue;
-                            if (e[0] > hot[3].total) { hot[3] = {e[0], e[1], e[2], b};
-                                for (u32 k = 3; k > 0 && hot[k].total > hot[k-1].total; --k)
-                                    std::swap(hot[k], hot[k-1]); }
-                        }
-                        // grid 包围盒从 SC grid offsets header 解出（CPU 侧
-                        // 保存一份近场 grid 拷贝代价高——直接以探针场 bounds
-                        // 近似：分箱只用于空间定位，绝对框够用）。
-                        std::string tops;
-                        for (int k = 0; k < 4; ++k) {
-                            if (!hot[k].total) break;
-                            const u32 b = hot[k].idx;
-                            const u32 bx = b & 7u, by = (b >> 3) & 7u, bz = (b >> 6) & 7u;
-                            tops += " [bin " + std::to_string(bx) + "," + std::to_string(by)
-                                  + "," + std::to_string(bz) + "] total=" + std::to_string(hot[k].total)
-                                  + " bounds=" + std::to_string(hot[k].bounds)
-                                  + " alongperp=" + std::to_string(hot[k].alongperp);
-                        }
-                        PRIMAL_LOG_STREAM(Info, "Render")
-                            << "[WRC_BOUNDS_DUMP] tag="
-                            << (rg_name_prefix_.empty() ? "near" : rg_name_prefix_)
-                            << " top-reject-bins(8³ over SC grid AABB):" << tops
-                            << std::endl;
-                        bins_ring_.unmap(device_, rb);
-                    }
-                    // [F4 2026-09-20] 逐卡 boundsFail top-N（同周期读回）：
-                    // 回答"哪张卡失败"——卡Idx 经 SC_DUMP_CARDS/SC_CARDVIEW
-                    // 交叉定位（atlas 原点/朝向/分辨率）。
-                    if (card_fail_buf_ != handles::INVALID_RESOURCE &&
-                        card_fail_ring_.is_initialized()) {
-                        const u32 cSlot = card_fail_ring_.slot_for_frame(current_frame_index);
-                        cmd->CopyBuffer(card_fail_buf_, card_fail_ring_.buffer(cSlot), 0, 0, 4096u * sizeof(u32));
-                        cmd->MemoryBarrier(PipelineStage::Transfer, PipelineStage::Host,
-                                           AccessFlag::TransferWrite, AccessFlag::HostRead);
-                        ++card_fail_copies_;
-                        if (card_fail_copies_ > 2u && current_frame_index >= 2u &&
-                            (current_frame_index % 120u) == 0u) {
-                            const u32 crb = card_fail_ring_.slot_for_frame(current_frame_index - 2u);
-                            if (void* cp = card_fail_ring_.map(device_, crb)) {
-                                struct HotCard { u32 fails, idx; };
-                                HotCard hot[8] = {};
-                                const u32* cf = static_cast<const u32*>(cp);
-                                for (u32 c = 0; c < 4096u; ++c) {
-                                    if (cf[c] == 0u) continue;
-                                    if (cf[c] > hot[7].fails) {
-                                        hot[7] = {cf[c], c};
-                                        for (u32 k = 7; k > 0 && hot[k].fails > hot[k-1].fails; --k)
-                                            std::swap(hot[k], hot[k-1]);
-                                    }
-                                }
-                                std::string cardTops;
-                                for (int k = 0; k < 8; ++k) {
-                                    if (!hot[k].fails) break;
-                                    cardTops += " card" + std::to_string(hot[k].idx)
-                                              + "=" + std::to_string(hot[k].fails);
-                                }
-                                PRIMAL_LOG_STREAM(Info, "Render")
-                                    << "[WRC_CARD_FAIL_DUMP] tag="
-                                    << (rg_name_prefix_.empty() ? "near" : rg_name_prefix_)
-                                    << " top-boundsFail-cards:" << cardTops
-                                    << std::endl;
-                                card_fail_ring_.unmap(device_, crb);
-                            }
-                        }
-                    }
-                }
+            // Keep all three reports on the original funnel source frame.
+            // The host slot receipt determines when that frame is readable.
+            const auto copies = readbacks_.Record(current_frame_index, current_frame_index % 120u == 118u);
+            if (copies.Any()) {
+                cmd->MemoryBarrier(PipelineStage::ComputeShader | PipelineStage::Transfer | PipelineStage::Host,
+                                   PipelineStage::Transfer,
+                                   AccessFlag::ShaderWrite | AccessFlag::TransferWrite | AccessFlag::HostWrite,
+                                   AccessFlag::TransferRead);
+                if (copies.counts != handles::INVALID_RESOURCE)
+                    cmd->CopyBuffer(consume_counter_, copies.counts, 0, 0, u64(probeTotal) * sizeof(u32));
+                if (copies.funnel != handles::INVALID_RESOURCE)
+                    cmd->CopyBuffer(dbg_buf_, copies.funnel, 0, 0, kFunnelBytes);
+                if (copies.bins != handles::INVALID_RESOURCE)
+                    cmd->CopyBuffer(bins_buf_, copies.bins, 0, 0, kBinBytes);
+                if (copies.cardFailures != handles::INVALID_RESOURCE)
+                    cmd->CopyBuffer(card_fail_buf_, copies.cardFailures, 0, 0, kCardFailBytes);
+                cmd->MemoryBarrier(PipelineStage::Transfer, PipelineStage::Host | PipelineStage::ComputeShader,
+                                   AccessFlag::TransferRead | AccessFlag::TransferWrite,
+                                   AccessFlag::HostRead | AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
             }
 
             // ---- [Q2 排查] 射线去向构成读回：命中(w>=0)/耗尽(w=-1)/

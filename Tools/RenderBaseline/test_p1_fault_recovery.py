@@ -10,8 +10,11 @@ from Tools.RenderBaseline import test_p1_stress as traces
 VK = """[VulkanDevice] Initialized with validation layers enabled.
 [VulkanDevice] Picked physical device: GPU
 [Part26] Loaded 393 meshes from Sponza.model
+[SnapshotRebind] instances=393 clusterRefs=2278 staging=ok gpuBuffer=ok clusterStaging=ok
 Offscreen graphics submission or wait failed
+[P1SnapshotRetry] deferred=1 instances=393 clusters=2278 epoch=1
 [P1WaitRecovery] submitted=1 completed=1 wait_injected=1 draws=5 can_record=1 released=1
+[SnapshotRebind] instances=393 clusterRefs=2278 staging=ok gpuBuffer=ok clusterStaging=ok
 [P1WaitRecovery] submitted=2 completed=2 wait_injected=0 draws=5 can_record=1 released=1
 [P1WaitRecovery] frame=2 lit_rgb_pixels=700
 """
@@ -49,6 +52,17 @@ class FaultReplay(unittest.TestCase):
                            ("=700", "=700\nVUID-test"), ("=700", "=700\n[P1WaitRecovery] duplicate")):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 fault.observe("vulkan", VK.replace(key, value), "GPU", None)
+
+    def test_wait_rejects_early_rebind_and_stale_snapshot(self):
+        lines = VK.splitlines()
+        for before, after in ((3, 4), (4, 5), (5, 6), (6, 7), (7, 8)):
+            changed = lines.copy()
+            changed[before], changed[after] = changed[after], changed[before]
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                fault.observe("vulkan", "\n".join(changed), "GPU", None)
+        for key in ("deferred=1", "instances=393", "clusters=2278", "epoch=1", "clusterStaging=ok"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                fault.observe("vulkan", VK.replace(key, key+"0"), "GPU", None)
 
     def test_shadow_rejects_stale_slots_and_missing_drain(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(traces.stress, "IMAGE_WARMUP", 121):
