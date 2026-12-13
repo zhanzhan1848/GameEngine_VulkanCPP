@@ -279,6 +279,13 @@ def scene(log: str, settings: dict, adapter: str, *, recording_failure: str | No
                 re.search(r"\[D3D12\w+\][^\r\n]*\b(?:skipped|failed|invalid|rejected)\b", log, re.I)):
             raise ValueError("D3D12 hardware or validation failure")
         result["info_queue"] = native.d3d12_validation(log)
+        if (settings.get("PRIMAL_P1_EXTERNAL_PIPELINE") != "1" or
+                re.findall(r"^.*\[P1FrameHost\].*$", log, re.MULTILINE) !=
+                ["[P1FrameHost] external=1 builtin_forward=0"] or
+                log.count("[D3D12SwapChain] create: factory=enumeration adapter_luid_match=1 ") != 1 or
+                re.search(r"\[D3D12_VA\] name='(?:ShadowDepthBuffer|ShadowMap(?:Temp)?Array|ShadowCubeMapArray)'", log)):
+            raise ValueError("missing external pipeline, unexpected built-in shadows or unverified adapter")
+        result["external_pipeline"] = True
     elif (log.count("[VulkanDevice] Picked physical device:") != 1 or
             "[VulkanDevice] Initialized with validation layers enabled." not in log):
         raise ValueError("missing GTX 1060 hardware or validation")
@@ -517,6 +524,7 @@ def collect(args: argparse.Namespace, scratch: Path, report: dict, sample: str) 
                     PRIMAL_SPONZA_WATCHDOG_SECS="300")
     if args.backend == "d3d12":
         settings.update(RHI_TEST_PLATFORM="d3d12", PRIMAL_P1_D3D12_SCENE="1", PRIMAL_D3D12_VALIDATION="1",
+                        PRIMAL_P1_EXTERNAL_PIPELINE="1",
                         PRIMAL_D3D12_ERROR_LOG="1", PRIMAL_P1_D3D12_EXACT_NANITE="1",
                         PRIMAL_P1_D3D12_STABLE_TABLES="1", PRIMAL_P1_D3D12_EXACT_GI="1", PRIMAL_P1_D3D12_TWIN_AUDIT="1", PRIMAL_D3D12_MEASURED_GEOMETRY="1",
                         PRIMAL_WORLD_LIGHTS="1", PRIMAL_LIGHT_SHADOW_PAGES="16",

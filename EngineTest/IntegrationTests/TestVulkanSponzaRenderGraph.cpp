@@ -615,9 +615,18 @@ bool TestVulkanSponzaRenderGraph::InitializeWindowAndRenderSystem() {
     sysInfo.width = window_.width();
     sysInfo.height = window_.height();
 
+    // The P1 command-buffer host records all draws through StandardRenderPipeline.
+    // Its own forward module and shadow passes remain enabled as configured.
+    const bool externalPipeline = EnvEnabled("PRIMAL_P1_EXTERNAL_PIPELINE");
+    sysInfo.enableForwardRenderer = !externalPipeline;
     if (!renderSystem_.Initialize(sysInfo)) {
         std::cerr << "[Part30.4] RenderSystem::Initialize failed" << std::endl;
         return false;
+    }
+
+    if (externalPipeline) {
+        if (renderSystem_.HasForwardRenderer()) return false;
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P1FrameHost] external=1 builtin_forward=0";
     }
 
     // T4.6.5 part 30.13 (X5 fix): per-swapchain-image render-done semaphores.

@@ -30,7 +30,13 @@ bool RenderSystem::Initialize(const RenderSystemInitInfo& info) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem::Initialize failed: Device is null." << std::endl;
         return false;
     }
+    if (device_) {
+        PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem already owns a device";
+        return false;
+    }
     device_ = info.device;
+    currentFrameIndex_ = currentImageIndex_ = 0;
+    frameTiming_ = {};
 
     // Create SwapChain
     rhi::SwapChainDesc swapChainDesc;
@@ -52,25 +58,27 @@ bool RenderSystem::Initialize(const RenderSystemInitInfo& info) {
          return false;
     }
 
-    // Update dimensions from initialized SwapChain (handles High DPI)
-    const auto& scDesc = swapChain_->GetDesc();
-    u32 width = scDesc.width;
-    u32 height = scDesc.height;
+    if (info.enableForwardRenderer) {
+        // Update dimensions from initialized SwapChain (handles High DPI)
+        const auto& scDesc = swapChain_->GetDesc();
+        u32 width = scDesc.width;
+        u32 height = scDesc.height;
 
-    // Create Depth Stencil Texture
-    rhi::TextureDesc depthDesc{};
-    depthDesc.size.x = width;
-    depthDesc.size.y = height;
-    depthDesc.size.z = 1;
-    depthDesc.format = rhi::DataFormat::D32_Float; // Assume D32 support for Metal
-    depthDesc.type = rhi::TextureType::Texture2D;
-    depthDesc.usage = rhi::TextureUsage::DepthStencil;
-    depthDesc.memoryUsage = rhi::GPUMemoryUsage::Static;
-    
-    depthStencilTexture_ = device_->CreateTexture(depthDesc);
-    if (depthStencilTexture_ == rhi::handles::INVALID_RESOURCE) {
-        PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem::Initialize failed: Could not create depth stencil texture." << std::endl;
-        return false;
+        // Create Depth Stencil Texture
+        rhi::TextureDesc depthDesc{};
+        depthDesc.size.x = width;
+        depthDesc.size.y = height;
+        depthDesc.size.z = 1;
+        depthDesc.format = rhi::DataFormat::D32_Float; // Assume D32 support for Metal
+        depthDesc.type = rhi::TextureType::Texture2D;
+        depthDesc.usage = rhi::TextureUsage::DepthStencil;
+        depthDesc.memoryUsage = rhi::GPUMemoryUsage::Static;
+
+        depthStencilTexture_ = device_->CreateTexture(depthDesc);
+        if (depthStencilTexture_ == rhi::handles::INVALID_RESOURCE) {
+            PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem::Initialize failed: Could not create depth stencil texture." << std::endl;
+            return false;
+        }
     }
 
     // Create Command Buffers for Multi-Buffering
@@ -109,9 +117,13 @@ bool RenderSystem::Initialize(const RenderSystemInitInfo& info) {
         }
     }
 
-    if (!forwardRenderer_.Initialize(device_)) {
-        PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem::Initialize failed: ForwardRenderer initialization failed." << std::endl;
-        return false;
+    if (info.enableForwardRenderer) {
+        if (!forwardRenderer_.Initialize(device_)) {
+            forwardRenderer_.Shutdown();
+            PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem::Initialize failed: ForwardRenderer initialization failed." << std::endl;
+            return false;
+        }
+        forward_ready_ = true;
     }
 
     RHISystem::Initialize(info.entityManager, info.device);
@@ -131,8 +143,11 @@ void RenderSystem::Shutdown() {
         return;
     }
     PRIMAL_LOG_STREAM(Info, "RHI") << "[RenderSystem] Shutdown Start" << std::endl;
-    forwardRenderer_.Shutdown();
-    PRIMAL_LOG_STREAM(Info, "RHI") << "[RenderSystem] ForwardRenderer Shutdown Done" << std::endl;
+    if (forward_ready_) {
+        forwardRenderer_.Shutdown();
+        forward_ready_ = false;
+        PRIMAL_LOG_STREAM(Info, "RHI") << "[RenderSystem] ForwardRenderer Shutdown Done" << std::endl;
+    }
 
     if (depthStencilTexture_ != rhi::handles::INVALID_RESOURCE) {
         PRIMAL_LOG_STREAM(Info, "RHI") << "[RenderSystem] Destroying DepthStencilTexture" << std::endl;
@@ -170,6 +185,8 @@ void RenderSystem::Shutdown() {
     }
     imageSemaphores_.clear();
 
+    currentFrameIndex_ = currentImageIndex_ = 0;
+    frameTiming_ = {};
     device_ = nullptr;
     PRIMAL_LOG_STREAM(Info, "RHI") << "[RenderSystem] Shutdown End" << std::endl;
 }
@@ -234,6 +251,7 @@ void RenderSystem::Resize(u32 width, u32 height) {
     if (swapChain_) {
         device_->WaitIdle();
         swapChain_->Resize(width, height);
+        if (!forward_ready_) return;
         
         // Resize Depth Buffer
         if (depthStencilTexture_ != rhi::handles::INVALID_RESOURCE) {
@@ -350,6 +368,10 @@ rhi::TextureDesc RenderSystem::GetBackBufferDesc() const {
 }
 
 void RenderSystem::Render(RenderScene& scene, RenderView& view) {
+    if (!forward_ready_) {
+        PRIMAL_LOG_STREAM(Error, "RHI") << "RenderSystem::Render requires the built-in forward renderer";
+        return;
+    }
     // Note: frameIndex argument is now effectively ignored for sync purposes 
     // as RenderSystem manages it internally via BeginFrame/EndFrame, 
     // but we can still use it for passed-in state if needed.

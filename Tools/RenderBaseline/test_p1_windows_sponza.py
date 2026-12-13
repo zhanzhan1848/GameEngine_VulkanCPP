@@ -43,6 +43,8 @@ def d3d_log():
     log = LOG.replace("[VulkanDevice] Picked physical device:", "[Part30.4] D3D12 device:").replace(
         "[VulkanDevice] Initialized with validation layers enabled.",
         "[D3D12:init] stage 1.2 debug layer enabled\n[D3D12:init] stage 3.1 D3D12CreateDevice (FL=0xc000, adapter=hw)\n"
+        "[D3D12SwapChain] create: factory=enumeration adapter_luid_match=1 hwnd=0x1 size=1920x1080 BufferCount=3\n"
+        "[P1FrameHost] external=1 builtin_forward=0\n"
         + queue_log())
     log = "\n".join(line for line in log.splitlines() if "[VK-MEMBUDGET]" not in line)
     return log
@@ -168,7 +170,7 @@ class WindowsSponzaTest(unittest.TestCase):
 
     def test_d3d12_requires_one_validated_hardware_host(self):
         log = d3d_log()
-        settings = dict(SETTINGS, RHI_TEST_PLATFORM="d3d12")
+        settings = dict(SETTINGS, RHI_TEST_PLATFORM="d3d12", PRIMAL_P1_EXTERNAL_PIPELINE="1")
         result, heap = win.scene(log, settings, ADAPTER)
         self.assertEqual(result["adapter"], ADAPTER)
         self.assertIsNone(heap)
@@ -180,6 +182,21 @@ class WindowsSponzaTest(unittest.TestCase):
                       "hr=0x80070057", "[D3D12Device] UAV write skipped", "[VulkanDevice] Picked physical device:", "[PRIMAL:ERROR][RHI] fault"):
             with self.subTest(error), self.assertRaises(ValueError):
                 win.scene(log + "\n" + error, settings, ADAPTER)
+
+    def test_external_sponza_host_requires_real_frame_and_adapter_evidence(self):
+        log = d3d_log()
+        settings = dict(SETTINGS, RHI_TEST_PLATFORM="d3d12", PRIMAL_P1_EXTERNAL_PIPELINE="1")
+        host = "[P1FrameHost] external=1 builtin_forward=0"
+        for bad in (log.replace(host, ""), log.replace("builtin_forward=0", "builtin_forward=1"),
+                    log.replace("adapter_luid_match=1", "adapter_luid_match=0"), log + "\n" + host,
+                    log + "\n[D3D12SwapChain] QI hr=0x80004002",
+                    log + "\n[D3D12CommandBuffer] InsertBarrier skipped: host-heap buffer",
+                    *(log + f"\n[D3D12_VA] name='{name}' 2048x2048" for name in
+                      ("ShadowDepthBuffer", "ShadowMapArray", "ShadowMapTempArray", "ShadowCubeMapArray"))):
+            with self.assertRaises(ValueError):
+                win.scene(bad, settings, ADAPTER)
+        with self.assertRaises(ValueError):
+            win.scene(log, dict(settings, PRIMAL_P1_EXTERNAL_PIPELINE="0"), ADAPTER)
 
     def test_d3d12_dxgi_and_owner_proof_without_vma(self):
         def fill(rows):
@@ -235,7 +252,7 @@ class WindowsSponzaTest(unittest.TestCase):
 
     def test_d3d12_recording_log_requires_precise_failure_and_validation(self):
         for mode in win.RECORDING_FAILURES:
-            settings = dict(SETTINGS, RHI_TEST_PLATFORM="d3d12", PRIMAL_P1_TEST_D3D12_RECORDING=mode,
+            settings = dict(SETTINGS, RHI_TEST_PLATFORM="d3d12", PRIMAL_P1_EXTERNAL_PIPELINE="1", PRIMAL_P1_TEST_D3D12_RECORDING=mode,
                             PRIMAL_P1_SC="0", PRIMAL_P1_NANITE="0", PRIMAL_P1_TRACE="p1.jsonl")
             log = fault_log(mode)
 
@@ -306,7 +323,7 @@ class WindowsSponzaTest(unittest.TestCase):
                 records.append(f"[P1DXIL] stage={stage} bytes=32 fnv64={i}")
             win.native.write_json(root / "shader-inputs.json", entries)
             first = dict(adapter_samples=[win.adapter_sample(SAMPLE)],
-                         scene=win.scene(d3d_log(), dict(SETTINGS, RHI_TEST_PLATFORM="d3d12"), ADAPTER)[0])
+                         scene=win.scene(d3d_log(), dict(SETTINGS, RHI_TEST_PLATFORM="d3d12", PRIMAL_P1_EXTERNAL_PIPELINE="1"), ADAPTER)[0])
             report = dict(runs={"both": first},
                           assets={"EngineTest/assets/Sponza_global_sdf.v3.cache": win.native.digest(cache)})
             args = SimpleNamespace(out=root, binary=root / "fixture.exe", backend="d3d12", d3d12_matrix=True)

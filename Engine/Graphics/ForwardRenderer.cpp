@@ -1081,18 +1081,27 @@ void ForwardRenderer::Shutdown() {
         
         if (shadowMapArray_ != rhi::handles::INVALID_RESOURCE) {
             device_->DestroyTexture(shadowMapArray_);
+            shadowMapArray_ = rhi::handles::INVALID_RESOURCE;
+        }
+        if (shadowMapTempArray_ != rhi::handles::INVALID_RESOURCE) {
+            device_->DestroyTexture(shadowMapTempArray_);
+            shadowMapTempArray_ = rhi::handles::INVALID_RESOURCE;
         }
         if (shadowMapSampler_ != rhi::handles::INVALID_RESOURCE) {
             device_->DestroySampler(shadowMapSampler_);
+            shadowMapSampler_ = rhi::handles::INVALID_RESOURCE;
         }
         if (shadowDepthBuffer_ != rhi::handles::INVALID_RESOURCE) {
             device_->DestroyTexture(shadowDepthBuffer_);
+            shadowDepthBuffer_ = rhi::handles::INVALID_RESOURCE;
         }
         if (shadowCubeMapArray_ != rhi::handles::INVALID_RESOURCE) {
             device_->DestroyTexture(shadowCubeMapArray_);
+            shadowCubeMapArray_ = rhi::handles::INVALID_RESOURCE;
         }
         if (shadowCubeMapSampler_ != rhi::handles::INVALID_RESOURCE) {
             device_->DestroySampler(shadowCubeMapSampler_);
+            shadowCubeMapSampler_ = rhi::handles::INVALID_RESOURCE;
         }
     }
     device_ = nullptr;
