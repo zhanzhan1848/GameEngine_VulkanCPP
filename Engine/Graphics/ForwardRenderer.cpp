@@ -858,12 +858,11 @@ bool ForwardRenderer::Initialize(rhi::RHIDeviceBase* device) {
 
 #ifndef DISABLE_PARTICLE_SYSTEM
     // Initialize Particle Pass (bypass platforms skip — no WGSL/GLSL particle shaders)
-    if (!particlePass_.initialize(device_)) {
-        if (!bypassProd) {
+    if (!bypassProd) {
+        if (!particlePass_.initialize(device_)) {
             PRIMAL_LOG_STREAM(Error, "Engine") << "ForwardRenderer: Failed to initialize ParticlePass" << std::endl;
             return false;
         }
-        PRIMAL_LOG_STREAM(Error, "Engine") << "ForwardRenderer: ParticlePass skipped (bypass)" << std::endl;
     }
 #endif
 

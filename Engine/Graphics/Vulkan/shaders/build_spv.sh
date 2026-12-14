@@ -845,6 +845,7 @@ for v in "SurfaceCacheLightEval_world_atlas:PRIMAL_WORLD_SHADOW_ATLAS" \
 done
 
 for v in "DeferredLighting_world_atlas_screen_audit:PRIMAL_WORLD_SHADOW_ATLAS" \
+         "DeferredLighting_world_atlas_screen_fast:PRIMAL_WORLD_SHADOW_ATLAS" \
          "DeferredLighting_world_atlas_screen:PRIMAL_WORLD_SHADOW_ATLAS" \
          "DeferredLighting_world_atlas:PRIMAL_WORLD_SHADOW_ATLAS" \
          "DeferredLighting_world:PRIMAL_WORLD_LIGHTS" \
@@ -854,6 +855,9 @@ for v in "DeferredLighting_world_atlas_screen_audit:PRIMAL_WORLD_SHADOW_ATLAS" \
     extra_flags=()
     if [[ "$out_name" = DeferredLighting_world_atlas_screen* ]]; then
         extra_flags+=("-DPRIMAL_WORLD_SCREEN_CACHE")
+    fi
+    if [ "$out_name" = "DeferredLighting_world_atlas_screen_fast" ]; then
+        extra_flags+=("-DPRIMAL_WORLD_SCREEN_FAST")
     fi
     if [ "$out_name" = "DeferredLighting_world_atlas_screen_audit" ]; then
         extra_flags+=("-DPRIMAL_WORLD_SCREEN_AUDIT")
@@ -866,6 +870,13 @@ for v in "DeferredLighting_world_atlas_screen_audit:PRIMAL_WORLD_SHADOW_ATLAS" \
         SPV_FAILURES=$((SPV_FAILURES+1))
     fi
 done
+if ! glslangValidator --quiet -V -I"$DEST_DIR" \
+        --source-entrypoint main -e main \
+        "$DEST_DIR/Forward/DeferredLighting_miss.comp" \
+        -o "$DEST_DIR/Forward/DeferredLighting_miss.comp.spv"; then
+    printf "FAIL  Forward/DeferredLighting_miss.comp.spv\n"
+    SPV_FAILURES=$((SPV_FAILURES+1))
+fi
 
 # One-shot true-position SC boundary lighting diagnostic. Reuses production
 # shadow/gather functions and never writes the atlas or enables cache hits.

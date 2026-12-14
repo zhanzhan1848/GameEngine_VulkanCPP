@@ -116,14 +116,16 @@ namespace {
     }
 
     utl::vector<u8> LoadShaderBytecode(const char* shaderName, const char* entryPoint,
-                                       rhi::RHIDeviceBase* device) {
+                                       rhi::RHIDeviceBase* device, bool optional = false) {
         const auto platform = device ? device->GetPlatform() : rhi::RHIPlatform::Metal;
 #ifdef __EMSCRIPTEN__
         if (platform == rhi::RHIPlatform::Dawn) {
             const auto src = dawn::LoadWGSL((std::string("Nanite/") + shaderName).c_str());
             if (src.empty()) {
-                PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to load WGSL shader: "
-                          << shaderName << " (entry: " << entryPoint << ")" << std::endl;
+                if (!optional) {
+                    PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to load WGSL shader: "
+                              << shaderName << " (entry: " << entryPoint << ")" << std::endl;
+                }
                 return {};
             }
             utl::vector<u8> bytecode(src.size() + 1);
@@ -134,8 +136,10 @@ namespace {
         const auto path = ResolveDrawShaderPath(platform, shaderName, entryPoint);
         std::ifstream file(path, std::ios::binary | std::ios::ate);
         if (!file.is_open()) {
-            PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to load " << path
-                                              << " (entry: " << entryPoint << ")" << std::endl;
+            if (!optional) {
+                PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Failed to load " << path
+                                                  << " (entry: " << entryPoint << ")" << std::endl;
+            }
             return {};
         }
         const std::streamsize size = file.tellg();
@@ -423,14 +427,15 @@ bool GPUDrivenDrawPipeline::CreateResources() {
     visibilityDesc.usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource
                          | rhi::TextureUsage::RenderTarget | rhi::TextureUsage::CopySource;
 
-    visibility_buffer_ = device_->CreateTexture(visibilityDesc);
-    if (visibility_buffer_ == rhi::handles::INVALID_RESOURCE) {
-        // Visibility buffer is only consumed by Stage2_VisibilityBuffer, which is
-        // bypassed in the meshlet-draw path (mirrors Metal test, which also
-        // disables it). On Dawn the R32_UInt storage texture format isn't always
-        // available, so log + continue rather than failing the whole pipeline.
-        PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Visibility buffer unavailable (skipped — "
-                     "Stage2 is bypassed in this path)" << std::endl;
+    if (device_->GetPlatform() != rhi::RHIPlatform::Dawn) {
+        visibility_buffer_ = device_->CreateTexture(visibilityDesc);
+        if (visibility_buffer_ == rhi::handles::INVALID_RESOURCE) {
+            // Visibility buffer is only consumed by Stage2_VisibilityBuffer, which is
+            // bypassed in the meshlet-draw path (mirrors Metal test, which also
+            // disables it).
+            PRIMAL_LOG_STREAM(Error, "Render") << "[GPUDrivenDrawPipeline] Visibility buffer unavailable (skipped — "
+                         "Stage2 is bypassed in this path)" << std::endl;
+        }
     }
 
     // Create indirect draw buffer
@@ -1320,8 +1325,9 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
     }
     */
 
-    // Load Cluster Binning shader
-    auto binningShaderCode = LoadShaderBytecode("ClusterBinning", "cluster_binning_kernel", device_);
+    // Load Cluster Binning shader (optional on Dawn where direct meshlet draw bypasses binning/visibility)
+    const bool optionalOnDawn = (device_->GetPlatform() == rhi::RHIPlatform::Dawn);
+    auto binningShaderCode = LoadShaderBytecode("ClusterBinning", "cluster_binning_kernel", device_, optionalOnDawn);
     if (!binningShaderCode.empty()) {
         binning_shader_ = device_->CreateShader(
             binningShaderCode.data(),
@@ -1399,9 +1405,9 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
         // std::cout << "[GPUDrivenDrawPipeline] Cluster Binning shader not found, using CPU fallback" << std::endl;
     }
 
-    // Load Visibility Buffer shaders and create graphics pipeline
-    auto visibilityVertexShaderCode = LoadShaderBytecode("VisibilityBuffer", "visibility_vertex_shader", device_);
-    auto visibilityFragmentShaderCode = LoadShaderBytecode("VisibilityBuffer", "visibility_fragment_shader", device_);
+    // Load Visibility Buffer shaders and create graphics pipeline (optional on Dawn)
+    auto visibilityVertexShaderCode = LoadShaderBytecode("VisibilityBuffer", "visibility_vertex_shader", device_, optionalOnDawn);
+    auto visibilityFragmentShaderCode = LoadShaderBytecode("VisibilityBuffer", "visibility_fragment_shader", device_, optionalOnDawn);
 
     if (!visibilityVertexShaderCode.empty() && !visibilityFragmentShaderCode.empty()) {
         visibility_vs_ = device_->CreateShader(
@@ -1773,7 +1779,7 @@ bool GPUDrivenDrawPipeline::CreatePipelines() {
         PRIMAL_LOG_STREAM(Error, "Render") << "[VK_TANGENT_FRAME] pipeline creation failed" << std::endl;
         return false;
     }
-    auto resolveShaderCode = LoadShaderBytecode("VisibilityBufferResolve", "ComputeMain", device_);
+    auto resolveShaderCode = LoadShaderBytecode("VisibilityBufferResolve", "ComputeMain", device_, optionalOnDawn);
 
     if (resolveShaderCode.empty()) {
         // VisibilityBufferResolve is part of the visibility-buffer path, which is bypassed

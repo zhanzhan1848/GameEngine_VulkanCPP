@@ -732,6 +732,8 @@ private:
     rhi::ResourceHandle display_sky_cube_{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle diffuse_sky_cube_{rhi::handles::INVALID_RESOURCE};
     rhi::ShaderHandle world_light_shader_{rhi::handles::INVALID_SHADER};
+    rhi::ShaderHandle world_light_fast_shader_{rhi::handles::INVALID_SHADER};
+    rhi::ShaderHandle world_light_miss_cs_{rhi::handles::INVALID_SHADER};
     std::vector<WorldLightRecord> world_light_records_;
     u64 candidate_scene_epoch_{~u64(0)}, candidate_revision_{};
     u32 candidate_cell_capacity_{};

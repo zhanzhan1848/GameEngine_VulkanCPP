@@ -420,6 +420,9 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
     if (screen_probe_pass_) screen_probe_pass_->SetAuthoredSky(frame.sky_samples > 0);
     if (ddgi_pass_) ddgi_pass_->SetAuthoredSky(frame.sky_samples > 0);
     const u32 header[4]{kWorldLightRecordVersion | (frame.sky_samples << 16), static_cast<u32>(world_light_records_.size()), geometryReady ? 1u : 0u, pages.count};
+    const u32 meshEmitterCount = (geometryReady && surface_geometry_words_.size() > 2) ? surface_geometry_words_[2] : 0u;
+    frame.sun_only = (world_light_records_.size() == 1 && world_light_records_[0].identity[1] == 0u &&
+                      frame.sky_samples == 0u && meshEmitterCount == 0u);
     auto* mapped = static_cast<u8*>(device_->MapBuffer(slot.table));
     if (!mapped) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] upload mapping failed for slot " << index;
@@ -2716,6 +2719,15 @@ void StandardRenderPipeline::InitializeSubsystems() {
                 world_light_shader_ = loadWorldShader(screenAudit ? "Forward/DeferredLighting_world_atlas_screen_audit" :
                                                                     "Forward/DeferredLighting_world_atlas_screen");
                 screenCache = world_light_shader_ != handles::INVALID_SHADER;
+                if (screenCache && !screenAudit && device_->GetPlatform() == RHIPlatform::Vulkan) {
+                    world_light_fast_shader_ = loadWorldShader("Forward/DeferredLighting_world_atlas_screen_fast");
+                    auto missBytes = SelfLoadShaderSource("Forward/DeferredLighting_miss.comp",
+                                                          device_->GetPlatform(), ShaderStage::Compute, "");
+                    if (!missBytes.empty()) {
+                        world_light_miss_cs_ = device_->CreateShader(
+                            missBytes.data(), missBytes.size(), ShaderStage::Compute, "main");
+                    }
+                }
             }
             if (!screenCache) {
                 world_light_shader_ = loadWorldShader(world_shadow_pages_ ? "Forward/DeferredLighting_world_atlas" :
@@ -2728,6 +2740,11 @@ void StandardRenderPipeline::InitializeSubsystems() {
     deferred_module_->Initialize(device_, deferred_vs_, world_lights_enabled_ ? world_light_shader_ : deferred_ps_,
                                  render_width_, render_height_, world_lights_enabled_, world_shadow_pages_ != 0,
                                  screenCache, screenCache && screenAudit);
+    if (screenCache && !screenAudit &&
+        world_light_fast_shader_ != handles::INVALID_SHADER &&
+        world_light_miss_cs_ != handles::INVALID_SHADER) {
+        deferred_module_->SetScreenSunFastShaders(world_light_fast_shader_, world_light_miss_cs_);
+    }
     // T4.6.5 part 37: forward cached IBL handles (if SetIBLResources was
     // called before SetLumenConfig).
     deferred_module_->SetIBLResources(ibl_irradiance_, ibl_prefilter_, ibl_brdf_lut_);
@@ -2965,6 +2982,14 @@ void StandardRenderPipeline::ShutdownSubsystems() {
     if (world_light_shader_ != handles::INVALID_SHADER) {
         device_->DestroyShader(world_light_shader_);
         world_light_shader_ = handles::INVALID_SHADER;
+    }
+    if (world_light_fast_shader_ != handles::INVALID_SHADER) {
+        device_->DestroyShader(world_light_fast_shader_);
+        world_light_fast_shader_ = handles::INVALID_SHADER;
+    }
+    if (world_light_miss_cs_ != handles::INVALID_SHADER) {
+        device_->DestroyShader(world_light_miss_cs_);
+        world_light_miss_cs_ = handles::INVALID_SHADER;
     }
     // GPUMesher shutdown before device goes away.
     pcg::GPUMesher::Get().Shutdown();
