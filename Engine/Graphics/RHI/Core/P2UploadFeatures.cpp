@@ -2,6 +2,7 @@
 
 #include "Engine/Common/CoreLogStream.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -22,6 +23,17 @@ std::uint32_t EnvU32(const char* name, std::uint32_t fallback) {
     return static_cast<std::uint32_t>(parsed);
 }
 
+// 0 = armed, 1 = a batch publish succeeded, -1 = failed or sync-only.
+std::atomic<int> g_batchLatch{0};
+
+int BatchLatch() {
+    return g_batchLatch.load(std::memory_order_acquire);
+}
+
+void SetBatchLatch(bool effective) {
+    g_batchLatch.store(effective ? 1 : -1, std::memory_order_release);
+}
+
 } // namespace
 
 FeatureState QueryFeatures() {
@@ -30,10 +42,16 @@ FeatureState QueryFeatures() {
     state.uRequested = EnvTruthy("PRIMAL_P2_DYNAMIC_UBO");
     state.denseStream = EnvTruthy("PRIMAL_P2_DENSE_STREAM");
     state.denseStreamInterval = EnvU32("PRIMAL_P2_DENSE_STREAM_INTERVAL", 45);
-    // P2.0: infrastructure not yet wired — effective remains false.
-    state.gEffective = false;
+    const int latch = BatchLatch();
+    const bool implemented = GeometryBatchUploadImplemented();
+    if (!state.gRequested || !implemented || latch < 0) state.gEffective = false;
+    else state.gEffective = true;
     state.uEffective = false;
     return state;
+}
+
+void NoteGeometryBatchEffective(bool effective) {
+    SetBatchLatch(effective);
 }
 
 void LogFeatureState(const FeatureState& state) {

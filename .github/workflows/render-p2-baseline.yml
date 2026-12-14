@@ -24,6 +24,8 @@ on:
       - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp"
       - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.h"
       - "EngineTest/IntegrationTests/SponzaUploadBurst.inl"
+      - "EngineTest/IntegrationTests/P2StreamDrawHost.cpp"
+      - "EngineTest/IntegrationTests/P2StreamDrawHost.h"
       - "EngineTest/IntegrationTests/CMakeLists.txt"
       - "Tools/RenderBaseline/**"
       - "Docs/render-resource-spatial/P2.md"
@@ -42,6 +44,8 @@ on:
       - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp"
       - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.h"
       - "EngineTest/IntegrationTests/SponzaUploadBurst.inl"
+      - "EngineTest/IntegrationTests/P2StreamDrawHost.cpp"
+      - "EngineTest/IntegrationTests/P2StreamDrawHost.h"
       - "EngineTest/IntegrationTests/CMakeLists.txt"
       - "Tools/RenderBaseline/**"
       - "Docs/render-resource-spatial/P2.md"
@@ -67,7 +71,7 @@ jobs:
 
       - name: Run P2 schema / receipt / dense-stream unit tests
         run: |
-          python3 -m unittest Tools.RenderBaseline.test_p2_receipt -v
+          python3 -m unittest Tools.RenderBaseline.test_p2_receipt Tools.RenderBaseline.test_p2_markers -v
 
       - name: Inject prepare faults (must all reject)
         run: |

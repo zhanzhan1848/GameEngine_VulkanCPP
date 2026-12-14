@@ -19,4 +19,11 @@ FeatureState QueryFeatures();
 // Logs one line: [P2Upload] g_requested=.. g_effective=.. u_requested=.. u_effective=.. dense=..
 void LogFeatureState(const FeatureState& state);
 
+// P2.2: the vertex batch publisher is linked into this binary.
+bool GeometryBatchUploadImplemented();
+// Latch the latest load outcome. Until the first note, QueryFeatures stays
+// armed (g_effective follows g_requested when the publisher is linked).
+// A later failure or sync-only fallback clears g_effective.
+void NoteGeometryBatchEffective(bool effective);
+
 } // namespace primal::graphics::rhi::p2_upload

@@ -406,6 +406,7 @@ if(APPLE)
     add_executable(TestVulkanSponzaRenderGraph
         "Main.cpp"
         "TestVulkanSponzaRenderGraph.cpp"
+        "P2StreamDrawHost.cpp"
         "MacKeyboard.mm"
         ${COMMON_HEADERS}
         "${CMAKE_CURRENT_SOURCE_DIR}/../../Engine/Input/InputMac.mm"
@@ -1206,6 +1207,7 @@ if(WIN32 AND ENABLE_VULKAN)
     add_executable(TestVulkanSponzaRenderGraph
         "Main.cpp"
         "TestVulkanSponzaRenderGraph.cpp"
+        "P2StreamDrawHost.cpp"
         ${COMMON_HEADERS}
     )
     setup_test_target(TestVulkanSponzaRenderGraph)

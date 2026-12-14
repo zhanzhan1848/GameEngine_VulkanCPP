@@ -335,6 +335,7 @@ set_target_properties(UnitD3D12BindSlotMirror PROPERTIES
 foreach(_p0_test_spec
         "UnitRHIResourceLedger;RHI/Core/TestRHIResourceLedger.cpp"
         "UnitP2GeometryPagePool;RHI/Core/TestP2GeometryPagePool.cpp"
+        "UnitP2GeometryLoadBatch;RHI/Core/TestP2GeometryLoadBatch.cpp"
         "UnitP1OnDemandLifecycle;RHI/Core/TestP1OnDemandLifecycle.cpp"
         "UnitSponzaTextureUpload;RHI/Core/TestSponzaTextureUpload.cpp"
         "UnitSurfaceCacheOptionalAtlases;Graphics/TestSurfaceCacheOptionalAtlases.cpp"
@@ -358,6 +359,7 @@ foreach(_p0_test_spec
     )
 endforeach()
 target_link_libraries(UnitP2GeometryPagePool PRIVATE Engine)
+target_link_libraries(UnitP2GeometryLoadBatch PRIVATE Engine)
 target_link_libraries(UnitCardUpload PRIVATE Engine)
 target_link_libraries(UnitAssetJobLifetime PRIVATE Engine)
 set_tests_properties(UnitAssetJobLifetime PROPERTIES TIMEOUT 60)
@@ -883,6 +885,25 @@ if(ENABLE_VULKAN)
     set_tests_properties(TestVulkanStagingUpload PROPERTIES
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/Tests/UnitTests")
     set_target_properties(TestVulkanStagingUpload PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
+    )
+
+    add_executable(TestVulkanP2StreamDraw
+        RHI/Core/TestVulkanP2StreamDraw.cpp
+        ${CMAKE_SOURCE_DIR}/EngineTest/IntegrationTests/P2StreamDrawHost.cpp
+    )
+    target_include_directories(TestVulkanP2StreamDraw PRIVATE
+        ${CMAKE_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/Engine
+        ${CMAKE_SOURCE_DIR}/Engine/Common
+        ${CMAKE_SOURCE_DIR}/EngineTest
+        ${CMAKE_SOURCE_DIR}/EngineTest/IntegrationTests
+    )
+    target_link_libraries(TestVulkanP2StreamDraw PRIVATE Engine)
+    target_compile_definitions(TestVulkanP2StreamDraw PRIVATE ENABLE_VULKAN=1)
+    add_test(NAME TestVulkanP2StreamDraw COMMAND TestVulkanP2StreamDraw)
+    set_tests_properties(TestVulkanP2StreamDraw PROPERTIES TIMEOUT 180)
+    set_target_properties(TestVulkanP2StreamDraw PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
 

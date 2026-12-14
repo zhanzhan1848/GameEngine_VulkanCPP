@@ -39,6 +39,7 @@
 // VulkanPassTimestampEntry.cpp 静态注册；本文件不再 include Audit 头）。
 #include "Engine/Graphics/RHI/Core/RHIPassTimestampAudit.h"
 #include "Engine/Graphics/RHI/Platforms/Vulkan/VulkanCommandBuffer.h"
+#include "P2StreamDrawHost.h"
 #include "Engine/Graphics/RHI/Platforms/Vulkan/VulkanSampler.h"
 #if defined(__APPLE__) && __has_include(<MoltenVK/mvk_private_api.h>)
 #include <MoltenVK/mvk_private_api.h>
@@ -3608,6 +3609,9 @@ void TestVulkanSponzaRenderGraph::Run() {
 
     if (auto* replay = p0_burst::Active())
         replay->Run(p0_burst_checked_device(device_), sceneMeshes_, frameCount_, renderSystem_.GetCurrentFrameIndex());
+    if (device_ && device_->GetPlatform() == RHIPlatform::Vulkan) {
+        p2_stream_draw::Tick(*static_cast<VulkanDevice*>(device_), static_cast<u32>(frameCount_));
+    }
     auto cmd = renderSystem_.GetCurrentCommandBuffer();
     auto cmdHandle = renderSystem_.GetCurrentCommandBufferHandle();
     u32 frameIdx = renderSystem_.GetCurrentFrameIndex();
@@ -8674,6 +8678,7 @@ void TestVulkanSponzaRenderGraph::Shutdown() {
         device_->WaitIdle();
         if(device_->GetPlatform()==RHIPlatform::Vulkan) {
             auto* vk=static_cast<VulkanDevice*>(device_);
+            p2_stream_draw::Shutdown(*vk);
             if(vk->GetLastWaitIdleResult()==VK_SUCCESS) {
                 if (auto* const passTimestampEntry=pass_timestamp::GetEntry())
                     passTimestampEntry->ReleaseAfterIdle(device_);

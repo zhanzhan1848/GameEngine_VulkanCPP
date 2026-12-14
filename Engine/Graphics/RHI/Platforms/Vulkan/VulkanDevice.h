@@ -101,6 +101,16 @@ public:
     /// P2.1:  graphics queue 提交串行化 + 提交序票务（与 P2GeometryPagePool 同款语义）。
     bool SubmitOnGraphicsQueue(const VkSubmitInfo& info, VkFence fence = VK_NULL_HANDLE,
                                u64* outTicket = nullptr);
+
+    /// P2.2: one graphics submit, many buffer copies, one fence wait.
+    /// Does not call vkQueueWaitIdle. The fence wait happens after the queue mutex is released.
+    struct P2GeometryCopyDesc {
+        ResourceHandle buffer{};
+        u64 dstOffset = 0;
+        u64 size = 0;
+        const void* src = nullptr;
+    };
+    bool SubmitGeometryCopyBatch(const P2GeometryCopyDesc* copies, u32 count, u64& outTicket);
     GraphicsSubmissionTimeline& GraphicsTimeline() { return graphicsTimeline_; }
     const GraphicsSubmissionTimeline& GraphicsTimeline() const { return graphicsTimeline_; }
 

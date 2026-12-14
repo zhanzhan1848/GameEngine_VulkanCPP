@@ -260,6 +260,12 @@ bool VulkanCommandBuffer::endImpl() {
     return true;
 }
 
+bool VulkanCommandBuffer::IsSubmitFinished() const {
+    if (submitFence_ == VK_NULL_HANDLE) return true;
+    const VulkanDevice& vk = static_cast<const VulkanDevice&>(device_);
+    return vkGetFenceStatus(vk.GetNativeDevice(), submitFence_) == VK_SUCCESS;
+}
+
 bool VulkanCommandBuffer::submitImpl(u32 /*waitFlags*/) {
     VulkanDevice& vk = static_cast<VulkanDevice&>(device_);
     if (!vk.GetGraphicsQueue() || !cmdBuffer_) return false;
