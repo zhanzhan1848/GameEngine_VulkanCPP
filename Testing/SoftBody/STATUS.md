@@ -13,14 +13,19 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Delivered: `PRIMAL_ENABLE_SOFT_BODY` (default OFF), `soft_capabilities()`, PSREC1 fixtures/validator, `UnitSoftBodySb0`, ubuntu workflow
 - Flaky: none (earlier reds were real Linux Vulkan/`ENABLE_VULKAN` alignment fixes)
 
-## Soft-body CI signed (SB1 gates)
+## Soft-body CI signed (SB1/SB2 gates)
 
-### Tip `00918956e322f94f4917ec372df2d6f8ec313b58` (2026-12-15)
+### Tip `b4b467903091d63d8eb66f312062c89189410490` (2026-12-15)
 
-- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49344853828
-- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49344853757
-- PrimalEngine CI: Windows jobs still pending https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49344853931
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49358752331
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49358752312
+- PrimalEngine CI: Windows MSVC/Vulkan still queued https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49358752124
 - Flaky: none on soft-body gates
+- Includes: SB2 R01 lite + UV seam weld map (`soft_deform_expand_from_sim`)
+
+### Prior tip `00918956e322f94f4917ec372df2d6f8ec313b58`
+
+- Soft body SB0/SB1 success; PrimalEngine cancelled by supersede (expected)
 
 ## In progress
 
@@ -38,10 +43,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
   - workflow `.github/workflows/soft-body-sb1.yml`
 - Remaining for formal SB1 exit: full numeric freezes (K02 ≤2 mm, K03 ≤0.1 mm anchors) and formal calibration curves
 
-### SB2 — DeformationFrame (CPU) started
+### SB2 — DeformationFrame (CPU) in progress
 
-- Landed: `SoftBodyDeformFrame` + `UnitSoftBodyDeformFrame` (R01 lite: expand/AABB/normals/32B pack + SDF1 replay round-trip + synthetic bend)
-- Goal remaining: sim→display welding map / F3 seam fixtures; formal R01 freezes; soft-body-sb2 workflow if split from SB1
+- Landed: `SoftBodyDeformFrame` + `UnitSoftBodyDeformFrame` (R01 lite: expand/AABB/normals/32B pack + SDF1 replay + synthetic bend + UV seam weld map)
+- Soft-body CI green on tip `b4b46790`
+- Goal remaining: formal R01 freezes / richer F3 fixtures; optional soft-body-sb2 workflow split
 
 ## Not started
 
