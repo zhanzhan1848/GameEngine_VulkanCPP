@@ -721,9 +721,19 @@ bool raycast(const math::v3& from, const math::v3& dir, f32 max_dist,
     const JPH::Vec3 jdir(dir.x, dir.y, dir.z);
     if (jdir.LengthSq() < 1e-8f || max_dist <= 0.f) return false;
 
+    // K07: legacy raycast excludes soft bodies so cloth never occludes floor hits.
+    class ignore_soft_body_filter final : public JPH::ObjectLayerFilter {
+    public:
+        bool ShouldCollide(JPH::ObjectLayer inLayer) const override
+        {
+            return inLayer != layers::kSoftBody;
+        }
+    } soft_filter;
+
     const JPH::RRayCast ray(JPH::RVec3(from.x, from.y, from.z), jdir * max_dist);
     JPH::RayCastResult hit;
-    if (!ws.system->GetNarrowPhaseQueryNoLock().CastRay(ray, hit)) return false;
+    if (!ws.system->GetNarrowPhaseQueryNoLock().CastRay(
+            ray, hit, {}, soft_filter)) return false;
 
     const JPH::RVec3 point = ray.GetPointOnRay(hit.mFraction);
     out_point = math::v3{ static_cast<f32>(point.GetX()), static_cast<f32>(point.GetY()),

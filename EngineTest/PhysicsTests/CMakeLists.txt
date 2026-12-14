@@ -30,3 +30,10 @@ target_include_directories(TestSoftBodyWorld PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyWorld PRIVATE Engine)
 add_test(NAME UnitSoftBodyWorld COMMAND TestSoftBodyWorld)
+
+# SoftBody SB1 — lifecycle reset/stale handles (L01) + ray excludes soft (K07).
+add_executable(TestSoftBodyLifecycle TestSoftBodyLifecycle.cpp)
+target_include_directories(TestSoftBodyLifecycle PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyLifecycle PRIVATE Engine)
+add_test(NAME UnitSoftBodyLifecycle COMMAND TestSoftBodyLifecycle)

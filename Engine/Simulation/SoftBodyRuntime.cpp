@@ -42,13 +42,14 @@ namespace {
 struct soft_instance {
     JPH::BodyID     body{};
     JPH::RefConst<JPH::SoftBodySharedSettings> settings;
+    soft_cloth_create_desc create_desc{};
+    soft_cooked_cloth cooked{};
     u64             reset_epoch{ 1 };
     u64             completed_step{ 0 };
     u32             vertex_count{ 0 };
     u32             triangle_count{ 0 };
     math::v3        wind_mps{ 0.f, 0.f, 0.f };
-    f32             density{ 0.3f };
-    std::vector<f32> rest_mass; // per-vertex for wind force
+    std::vector<f32> rest_mass;
 };
 
 struct soft_registry {
@@ -226,10 +227,14 @@ soft_result soft_create_cloth(const soft_cloth_create_desc& desc, soft_id& out)
     soft_instance inst{};
     inst.body = bid;
     inst.settings = shared;
+    inst.create_desc = desc;
+    inst.create_desc.cooked = nullptr; // owned copy below
+    inst.cooked = *desc.cooked;
     inst.vertex_count = desc.cooked->vertex_count;
     inst.triangle_count = desc.cooked->triangle_count;
     inst.rest_mass = desc.cooked->mass_kg;
     const u64 id = reg().next_id++;
+    reg().system->GetBodyInterface().SetUserData(bid, id);
     reg().instances.emplace(id, std::move(inst));
     out.value = id;
     return soft_result::ok;
@@ -245,6 +250,52 @@ soft_result soft_remove(soft_id id)
         bi.DestroyBody(it->second.body);
     }
     reg().instances.erase(it);
+    return soft_result::ok;
+}
+
+soft_result soft_reset(soft_id id, const soft_pose* world_pose_or_null)
+{
+    auto it = reg().instances.find(id.value);
+    if (it == reg().instances.end()) return soft_result::stale_handle;
+    if (!reg().system) return soft_result::unavailable;
+
+    soft_cloth_create_desc desc = it->second.create_desc;
+    desc.cooked = &it->second.cooked;
+    if (world_pose_or_null) {
+        desc.position_m = world_pose_or_null->position_m;
+        for (int i = 0; i < 4; ++i) desc.rotation_xyzw[i] = world_pose_or_null->rotation_xyzw[i];
+    }
+    const u64 epoch = it->second.reset_epoch + 1;
+    const math::v3 wind = it->second.wind_mps;
+
+    // Destroy body but keep slot identity by re-inserting under same id.
+    soft_cooked_cloth cooked = it->second.cooked;
+    soft_cloth_create_desc saved = it->second.create_desc;
+    {
+        auto& bi = reg().system->GetBodyInterface();
+        bi.RemoveBody(it->second.body);
+        bi.DestroyBody(it->second.body);
+    }
+    reg().instances.erase(it);
+
+    desc.cooked = &cooked;
+    soft_id created{};
+    const soft_result rc = soft_create_cloth(desc, created);
+    if (rc != soft_result::ok) return rc;
+
+    // soft_create_cloth allocated a new id; move into the caller's id slot.
+    auto created_it = reg().instances.find(created.value);
+    if (created_it == reg().instances.end()) return soft_result::solver_error;
+    soft_instance moved = std::move(created_it->second);
+    reg().instances.erase(created_it);
+    moved.reset_epoch = epoch;
+    moved.completed_step = 0;
+    moved.wind_mps = wind;
+    moved.create_desc = saved;
+    moved.create_desc.cooked = nullptr;
+    moved.cooked = std::move(cooked);
+    reg().system->GetBodyInterface().SetUserData(moved.body, id.value);
+    reg().instances.emplace(id.value, std::move(moved));
     return soft_result::ok;
 }
 
@@ -336,6 +387,7 @@ soft_result soft_create_cloth(const soft_cloth_create_desc&, soft_id& out)
     return soft_result::unavailable;
 }
 soft_result soft_remove(soft_id) { return soft_result::unavailable; }
+soft_result soft_reset(soft_id, const soft_pose*) { return soft_result::unavailable; }
 soft_result soft_set_wind_world_mps(soft_id, const math::v3&) { return soft_result::unavailable; }
 soft_result soft_get_state(soft_id, soft_state&) { return soft_result::unavailable; }
 soft_result soft_copy_positions(soft_id, f32*, u32, u32*) { return soft_result::unavailable; }

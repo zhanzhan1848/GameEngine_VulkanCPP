@@ -252,8 +252,14 @@ struct soft_state {
     u32 flags{ 0 }; // bit0 sleeping
 };
 
+struct soft_pose {
+    math::v3 position_m{ 0.f, 0.f, 0.f };
+    f32 rotation_xyzw[4]{ 0.f, 0.f, 0.f, 1.f };
+};
+
 soft_result soft_create_cloth(const soft_cloth_create_desc& desc, soft_id& out);
 soft_result soft_remove(soft_id id);
+soft_result soft_reset(soft_id id, const soft_pose* world_pose_or_null);
 soft_result soft_set_wind_world_mps(soft_id id, const math::v3& wind_mps);
 soft_result soft_get_state(soft_id id, soft_state& out);
 // Copy world-space xyz. Pass xyz=nullptr, capacity=0 to query required vertex count.

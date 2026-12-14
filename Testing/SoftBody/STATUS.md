@@ -19,10 +19,12 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 - Landed:
   - `SoftBodyCook` + `UnitSoftBodyCook` (K01)
-  - `SoftBodyRuntime` create/remove/wind/copy_positions + `kSoftBody` layer
+  - `SoftBodyRuntime` create/remove/reset/wind/copy_positions + `kSoftBody` layer
   - `UnitSoftBodyWorld` (K02/K03 lite: F0 freefall, F1 anchors + wind)
+  - `UnitSoftBodyLifecycle` (L01 reset/stale + K07 ray excludes soft)
+  - legacy `raycast` ObjectLayerFilter skips `kSoftBody`
   - workflow `.github/workflows/soft-body-sb1.yml`
-- Remaining for SB1 exit: full K02–K09 thresholds, L01–L03 lifecycle, contacts/events, single-thread determinism matrix
+- Remaining for SB1 exit: full K02–K09 numeric freezes, L02–L03, contacts/events, multi-thread matrix
 
 ## Not started
 
