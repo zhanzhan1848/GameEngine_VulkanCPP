@@ -120,6 +120,7 @@ struct contact_event
 };
 
 // 取走至多 max 条接触事件，返回实际条数。每帧调用一次为宜。
+// Soft-body contacts are excluded (see soft_drain_contacts) so rigid consumers stay unchanged.
 u32  drain_contacts(contact_event* out, u32 max);
 
 // ---- 扩展碰撞体（M4-19：凸包 / 三角网）----
@@ -266,5 +267,17 @@ soft_result soft_get_state(soft_id id, soft_state& out);
 // Copy world-space xyz. Pass xyz=nullptr, capacity=0 to query required vertex count.
 soft_result soft_copy_positions(soft_id id, f32* xyz_world_m, u32 capacity_vertices,
                                 u32* required_vertices);
+
+// Soft↔rigid contacts (K06). soft.value is soft_id; rigid_body is body_create id.
+struct soft_contact_event {
+    soft_id soft{};
+    u64     rigid_body{ 0 };
+    f32     point[3]{ 0.f, 0.f, 0.f };
+    f32     normal[3]{ 0.f, 1.f, 0.f };
+    u32     added{ 0 };       // 1=added, 0=persisted
+    u32     vertex_hint{ ~0u }; // optional; ~0 if unknown
+};
+
+u32 soft_drain_contacts(soft_contact_event* out, u32 max);
 
 } // namespace primal::simulation

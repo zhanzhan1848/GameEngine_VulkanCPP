@@ -24,6 +24,8 @@
 #include <Jolt/Physics/Body/BodyManager.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
+#include <Jolt/Physics/SoftBody/SoftBodyContactListener.h>
+#include <Jolt/Physics/SoftBody/SoftBodyManifold.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/RayCast.h>
@@ -131,15 +133,28 @@ world_state& state()
 // ---- 碰撞事件收集（M4-17）----
 // ContactListener 回调在多线程下触发（Jolt 文档），队列用互斥保护；
 // drain 在主线程（step 末尾由调用方执行）。
+// Soft↔rigid contacts go to soft_contacts() so drain_contacts stays rigid-only (K06).
 struct contact_queue
 {
     std::mutex mutex;
     std::vector<simulation::contact_event> pending;
 };
 
+struct soft_contact_queue
+{
+    std::mutex mutex;
+    std::vector<simulation::soft_contact_event> pending;
+};
+
 contact_queue& contacts()
 {
     static contact_queue q;
+    return q;
+}
+
+soft_contact_queue& soft_contacts()
+{
+    static soft_contact_queue q;
     return q;
 }
 
@@ -161,6 +176,41 @@ private:
     static void record(const JPH::Body& b1, const JPH::Body& b2,
                        const JPH::ContactManifold& m, u8 added)
     {
+        const bool soft1 = b1.GetObjectLayer() == layers::kSoftBody;
+        const bool soft2 = b2.GetObjectLayer() == layers::kSoftBody;
+        if (soft1 || soft2) {
+            // Soft↔soft should not occur (layer matrix); skip if both soft.
+            if (soft1 && soft2) return;
+            const JPH::Body& soft_b = soft1 ? b1 : b2;
+            const JPH::Body& rigid_b = soft1 ? b2 : b1;
+            simulation::soft_contact_event ev{};
+            ev.soft.value = soft_b.GetUserData();
+            ev.rigid_body = rigid_b.GetUserData();
+            ev.added = added;
+            if (!m.mRelativeContactPointsOn1.empty()) {
+                const JPH::RVec3 p = m.GetWorldSpaceContactPointOn1(0);
+                ev.point[0] = static_cast<f32>(p.GetX());
+                ev.point[1] = static_cast<f32>(p.GetY());
+                ev.point[2] = static_cast<f32>(p.GetZ());
+            }
+            const JPH::Vec3 n = m.mWorldSpaceNormal;
+            ev.normal[0] = n.GetX();
+            ev.normal[1] = n.GetY();
+            ev.normal[2] = n.GetZ();
+            // Flip if soft was body2 so normal points soft→rigid consistently as stored.
+            if (soft2) {
+                ev.normal[0] = -ev.normal[0];
+                ev.normal[1] = -ev.normal[1];
+                ev.normal[2] = -ev.normal[2];
+            }
+            std::lock_guard<std::mutex> lock(soft_contacts().mutex);
+            if (soft_contacts().pending.size() > 8192)
+                soft_contacts().pending.erase(soft_contacts().pending.begin(),
+                                             soft_contacts().pending.begin() + 4096);
+            soft_contacts().pending.push_back(ev);
+            return;
+        }
+
         simulation::contact_event ev{};
         ev.body_a = b1.GetUserData();
         ev.body_b = b2.GetUserData();
@@ -183,6 +233,65 @@ private:
 contact_listener_impl& contact_listener()
 {
     static contact_listener_impl l;
+    return l;
+}
+
+// Soft↔rigid contacts use SoftBodyContactListener (not ContactListener).
+class soft_body_contact_listener_impl final : public JPH::SoftBodyContactListener
+{
+public:
+    JPH::SoftBodyValidateResult OnSoftBodyContactValidate(
+        const JPH::Body&, const JPH::Body&, JPH::SoftBodyContactSettings&) override
+    {
+        return JPH::SoftBodyValidateResult::AcceptContact;
+    }
+
+    void OnSoftBodyContactAdded(const JPH::Body& soft_body,
+                                const JPH::SoftBodyManifold& manifold) override
+    {
+        world_state& ws = state();
+        if (!ws.initialized || !ws.system) return;
+
+        const u64 soft_id_val = soft_body.GetUserData();
+        const JPH::RMat44 com = soft_body.GetCenterOfMassTransform();
+        const auto& verts = manifold.GetVertices();
+        // Bodies are locked here — use no-lock interface for other-body UserData.
+        const auto& bli = ws.system->GetBodyLockInterfaceNoLock();
+
+        for (u32 vi = 0; vi < verts.size(); ++vi) {
+            const auto& v = verts[vi];
+            if (!manifold.HasContact(v)) continue;
+            const JPH::BodyID other = manifold.GetContactBodyID(v);
+            if (other.IsInvalid()) continue;
+            const JPH::Body* other_body = bli.TryGetBody(other);
+            if (!other_body) continue;
+
+            simulation::soft_contact_event ev{};
+            ev.soft.value = soft_id_val;
+            ev.rigid_body = other_body->GetUserData();
+            ev.added = 1; // SoftBody API batches per step; treat as added
+            ev.vertex_hint = vi;
+            const JPH::RVec3 p = com * JPH::RVec3(manifold.GetLocalContactPoint(v));
+            ev.point[0] = static_cast<f32>(p.GetX());
+            ev.point[1] = static_cast<f32>(p.GetY());
+            ev.point[2] = static_cast<f32>(p.GetZ());
+            const JPH::Vec3 n = manifold.GetContactNormal(v);
+            ev.normal[0] = n.GetX();
+            ev.normal[1] = n.GetY();
+            ev.normal[2] = n.GetZ();
+
+            std::lock_guard<std::mutex> lock(soft_contacts().mutex);
+            if (soft_contacts().pending.size() > 8192)
+                soft_contacts().pending.erase(soft_contacts().pending.begin(),
+                                             soft_contacts().pending.begin() + 4096);
+            soft_contacts().pending.push_back(ev);
+        }
+    }
+};
+
+soft_body_contact_listener_impl& soft_body_contact_listener()
+{
+    static soft_body_contact_listener_impl l;
     return l;
 }
 
@@ -370,6 +479,7 @@ bool initialize(const settings& s)
                     ws.tables->bp_interface, *ws.tables->bp_filter, ws.tables->object_filter);
     ws.system->SetGravity(JPH::Vec3{ s.gravity.x, s.gravity.y, s.gravity.z });
     ws.system->SetContactListener(&contact_listener());
+    ws.system->SetSoftBodyContactListener(&soft_body_contact_listener());
 
     if (s.max_worker_threads == 0) {
         // M0/M1 确定性基线：单线程。接引擎 JobSystem 的完整适配器仍归 M2。
@@ -758,6 +868,17 @@ u32 drain_contacts(contact_event* out, u32 max)
 {
     if (out == nullptr || max == 0) return 0;
     contact_queue& q = contacts();
+    std::lock_guard<std::mutex> lock(q.mutex);
+    const u32 n = static_cast<u32>(std::min<size_t>(q.pending.size(), max));
+    std::copy(q.pending.begin(), q.pending.begin() + n, out);
+    q.pending.erase(q.pending.begin(), q.pending.begin() + n);
+    return n;
+}
+
+u32 soft_drain_contacts(soft_contact_event* out, u32 max)
+{
+    if (out == nullptr || max == 0) return 0;
+    soft_contact_queue& q = soft_contacts();
     std::lock_guard<std::mutex> lock(q.mutex);
     const u32 n = static_cast<u32>(std::min<size_t>(q.pending.size(), max));
     std::copy(q.pending.begin(), q.pending.begin() + n, out);

@@ -327,6 +327,86 @@ static void test_k05_net_catches_ball()
     body_remove(floor_id);
 }
 
+static void flush_soft_contacts()
+{
+    soft_contact_event buf[64];
+    while (soft_drain_contacts(buf, 64) > 0) {}
+    contact_event rigid[64];
+    while (drain_contacts(rigid, 64) > 0) {}
+}
+
+// K06 lite: real soft↔rigid events traceable; AABB miss produces zero soft contacts;
+// rigid drain_contacts stays free of soft ids.
+static void test_k06_contacts()
+{
+    flush_soft_contacts();
+
+    soft_cooked_cloth mesh = cook_f2_net();
+    soft_cloth_create_desc create{};
+    create.cooked = &mesh;
+    create.damping_per_s = 0.05f;
+    create.iterations = 10;
+    create.vertex_radius_m = 0.01f;
+    create.update_com_position = false;
+    soft_id net{};
+    CHECK(soft_create_cloth(create, net) == soft_result::ok);
+
+    // Miss: ball flies beside net (x=3) — AABB may overlap broadphase but no cloth hit.
+    body_desc miss{};
+    miss.s = body_desc::shape::sphere;
+    miss.m = body_desc::mode::dynamic;
+    miss.half_extents = math::v3{ 0.15f, 0.f, 0.f };
+    miss.position = math::v3{ 3.f, 1.8f, 0.f };
+    miss.mass = 0.5f;
+    miss.layer = layers::kDynamic;
+    const u64 miss_id = body_create(miss);
+    CHECK(miss_id != 0);
+    body_set_linear_velocity(miss_id, math::v3{ 0.f, -1.f, 0.f });
+    set_running(true);
+    for (int i = 0; i < 40; ++i) step_once();
+    soft_contact_event soft_buf[128];
+    const u32 miss_n = soft_drain_contacts(soft_buf, 128);
+    CHECK(miss_n == 0);
+    body_remove(miss_id);
+    flush_soft_contacts();
+
+    // Hit: ball onto net center.
+    body_desc ball{};
+    ball.s = body_desc::shape::sphere;
+    ball.m = body_desc::mode::dynamic;
+    ball.half_extents = math::v3{ 0.20f, 0.f, 0.f };
+    ball.position = math::v3{ 0.f, 1.8f, 0.f };
+    ball.mass = 0.5f;
+    ball.layer = layers::kDynamic;
+    const u64 ball_id = body_create(ball);
+    CHECK(ball_id != 0);
+
+    u32 hit_added = 0;
+    bool traced = false;
+    for (int i = 0; i < 90; ++i) {
+        step_once();
+        const u32 n = soft_drain_contacts(soft_buf, 128);
+        for (u32 k = 0; k < n; ++k) {
+            if (soft_buf[k].soft.value == net.value && soft_buf[k].rigid_body == ball_id) {
+                traced = true;
+                if (soft_buf[k].added) ++hit_added;
+            }
+        }
+        contact_event rigid[64];
+        const u32 rn = drain_contacts(rigid, 64);
+        for (u32 k = 0; k < rn; ++k) {
+            CHECK(rigid[k].body_a != net.value);
+            CHECK(rigid[k].body_b != net.value);
+        }
+    }
+    CHECK(traced);
+    CHECK(hit_added >= 1u);
+
+    soft_remove(net);
+    body_remove(ball_id);
+    flush_soft_contacts();
+}
+
 int main()
 {
     settings s{};
@@ -339,6 +419,7 @@ int main()
     test_f1_anchors();
     test_k04_wind_polarity();
     test_k05_net_catches_ball();
+    test_k06_contacts();
 
     shutdown();
     if (g_fails) {
