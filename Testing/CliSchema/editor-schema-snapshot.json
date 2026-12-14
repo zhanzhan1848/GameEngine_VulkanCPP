@@ -1,5 +1,5 @@
 {
-  "$version": "2164465f0b7343ba",
+  "$version": "5b960f960df5a25e",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -2448,7 +2448,35 @@
     {
       "verb": "sim.soft.remove",
       "channel": "editor",
-      "description": "移除实体 SoftBody 文档组件（SB3）。不改其他组件。实体不存在 → NotFound；无 SoftBody → InvalidParams。原生实例拆除随后续同步器。",
+      "description": "移除实体 SoftBody 文档组件（SB3）。不改其他组件。实体不存在 → NotFound；无 SoftBody → InvalidParams。同步拆除原生 soft 实例（若已物化）。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.reset",
+      "channel": "editor",
+      "description": "重置已物化 SoftBody 运行态（保留文档配置）。须物理已初始化且已物化；实体不存在 → NotFound；未配置/未物化 → NotReady。返回新 reset_epoch。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.status",
+      "channel": "editor",
+      "description": "查询实体 SoftBody：configured（文档组件）、materialized（原生 soft_id）、reset_epoch/completed_step/vertex_count（已物化时）。实体不存在 → NotFound；无组件 → configured:false。",
       "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\"}",
       "params": [
         {

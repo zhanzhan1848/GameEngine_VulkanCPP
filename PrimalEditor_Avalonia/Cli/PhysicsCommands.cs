@@ -57,8 +57,9 @@ public sealed class PhysicsCommands
             // ECS 但物化被跳过）——遍历全部存活实体补建物理体（幂等）
             _lastMaterialized = (int)NativeEngineBridge.PhysicsMaterializeAll();
         }
+        var softCreated = RequireWorldEditor().SceneSynchronizer.MaterializeSoftBodies();
         EngineTick.SetPhysicsRunning(true);
-        return new { running = true, tick_hz = 60, materialized_on_init = _lastMaterialized };
+        return new { running = true, tick_hz = 60, materialized_on_init = _lastMaterialized, soft_materialized = softCreated };
     }
 
     [CliCommand("sim.materialize",
@@ -269,6 +270,10 @@ public sealed class PhysicsCommands
 
         entity.Components.Add(soft);
         var worldEditor = RequireWorldEditor();
+        var materialized = false;
+        if (NativeEngineBridge.PhysicsIsInitialized())
+            materialized = worldEditor.SceneSynchronizer.MaterializeSoftBodies() > 0
+                           || worldEditor.SceneSynchronizer.TryGetSoftHandle(entityGuid, out _);
         worldEditor.MarkProjectDirty();
 
         return new
@@ -278,22 +283,85 @@ public sealed class PhysicsCommands
             preset = soft.Preset,
             mode = soft.Mode,
             config_version = soft.ConfigVersion,
+            materialized = materialized,
         };
     }
 
     [CliCommand("sim.soft.remove",
         Description = "移除实体 SoftBody 文档组件（SB3）。不改其他组件。实体不存在 → NotFound；无 SoftBody → InvalidParams。" +
-            "原生实例拆除随后续同步器。",
+            "同步拆除原生 soft 实例（若已物化）。",
         Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666"}""")]
     public object SoftRemove(Guid entityGuid)
     {
         var entity = RequireEntity(entityGuid);
         var soft = entity.GetComponent<SoftBodyComponent>()
             ?? throw CliError.InvalidParams($"实体无 SoftBody 组件（guid={entityGuid.ToString().ToLowerInvariant()}）");
-        entity.Components.Remove(soft);
         var worldEditor = RequireWorldEditor();
+        worldEditor.SceneSynchronizer.DematerializeSoftBody(entityGuid);
+        entity.Components.Remove(soft);
         worldEditor.MarkProjectDirty();
         return new { entityGuid = entityGuid, removed = true };
+    }
+
+    [CliCommand("sim.soft.status",
+        Description = "查询实体 SoftBody：configured（文档组件）、materialized（原生 soft_id）、" +
+            "reset_epoch/completed_step/vertex_count（已物化时）。实体不存在 → NotFound；无组件 → configured:false。",
+        Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666"}""")]
+    public object SoftStatus(Guid entityGuid)
+    {
+        var entity = RequireEntity(entityGuid);
+        var soft = entity.GetComponent<SoftBodyComponent>();
+        if (soft is null)
+            return new { entityGuid = entityGuid, configured = false, materialized = false };
+
+        var worldEditor = RequireWorldEditor();
+        var materialized = worldEditor.SceneSynchronizer.TryGetSoftHandle(entityGuid, out var softId);
+        if (!materialized || !SoftBodyNative.TryGetState(softId, out var st))
+        {
+            return new
+            {
+                entityGuid = entityGuid,
+                configured = true,
+                materialized = false,
+                version = soft.Version,
+                preset = soft.Preset,
+                config_version = soft.ConfigVersion,
+            };
+        }
+
+        return new
+        {
+            entityGuid = entityGuid,
+            configured = true,
+            materialized = true,
+            soft_id = softId,
+            version = soft.Version,
+            preset = soft.Preset,
+            config_version = soft.ConfigVersion,
+            reset_epoch = st.ResetEpoch,
+            completed_step = st.CompletedStep,
+            vertex_count = st.VertexCount,
+            triangle_count = st.TriangleCount,
+            flags = st.Flags,
+        };
+    }
+
+    [CliCommand("sim.soft.reset",
+        Description = "重置已物化 SoftBody 运行态（保留文档配置）。须物理已初始化且已物化；" +
+            "实体不存在 → NotFound；未配置/未物化 → NotReady。返回新 reset_epoch。",
+        Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666"}""")]
+    public object SoftReset(Guid entityGuid)
+    {
+        RequireEntity(entityGuid);
+        var worldEditor = RequireWorldEditor();
+        if (!NativeEngineBridge.PhysicsIsInitialized())
+            throw CliError.NotReady("物理世界未初始化", "先 sim.play");
+        if (!worldEditor.SceneSynchronizer.TryGetSoftHandle(entityGuid, out var softId))
+            throw CliError.NotReady("SoftBody 尚未物化", "先 sim.soft.add 后 sim.play");
+        if (!SoftBodyNative.TryReset(softId))
+            throw CliError.NotReady("SoftBody reset 失败", "检查 soft handle 是否仍有效");
+        SoftBodyNative.TryGetState(softId, out var st);
+        return new { entityGuid = entityGuid, soft_id = softId, reset_epoch = st.ResetEpoch, completed_step = st.CompletedStep };
     }
 
 }

@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using PrimalEditor_Avalonia.Components;
 
 namespace PrimalEditor_Avalonia.Native;
 
@@ -156,27 +157,144 @@ public static class SoftBodyNative
     }
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftLoadClothGridV1", CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint PhysicsSoftLoadClothGridV1(ref SoftBodyClothGridV1 cook, out ulong outAsset);
+    private static extern uint _PhysicsSoftLoadClothGridV1(ref SoftBodyClothGridV1 cook, out ulong outAsset);
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftReleaseAssetV1", CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint PhysicsSoftReleaseAssetV1(ulong asset);
+    private static extern uint _PhysicsSoftReleaseAssetV1(ulong asset);
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftCreateV1", CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint PhysicsSoftCreateV1(ref SoftBodyDescV1 desc, out ulong outHandle);
+    private static extern uint _PhysicsSoftCreateV1(ref SoftBodyDescV1 desc, out ulong outHandle);
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftGetStateV1", CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint PhysicsSoftGetStateV1(ulong softId, ref SoftBodyStateV1 outState);
+    private static extern uint _PhysicsSoftGetStateV1(ulong softId, ref SoftBodyStateV1 outState);
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftCopyPositionsV1", CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint PhysicsSoftCopyPositionsV1(ulong softId, float[]? xyzWorldM,
+    private static extern uint _PhysicsSoftCopyPositionsV1(ulong softId, float[]? xyzWorldM,
         uint capacityVertices, out uint requiredVertices);
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftRemoveV1", CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint PhysicsSoftRemoveV1(ulong softId);
+    private static extern uint _PhysicsSoftRemoveV1(ulong softId);
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftResetV1", CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint PhysicsSoftResetV1(ulong softId);
+    private static extern uint _PhysicsSoftResetV1(ulong softId);
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftSetWindWorldMpsV1", CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint PhysicsSoftSetWindWorldMpsV1(ulong softId, float[] windXyz);
+    private static extern uint _PhysicsSoftSetWindWorldMpsV1(ulong softId, float[] windXyz);
+
+    public static bool TryLoadClothGrid(ref SoftBodyClothGridV1 cook, out ulong asset)
+    {
+        asset = 0;
+        if (!NativeEngineBridge.IsLoaded) return false;
+        try { return _PhysicsSoftLoadClothGridV1(ref cook, out asset) != 0 && asset != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+        catch (DllNotFoundException) { return false; }
+    }
+
+    public static bool TryReleaseAsset(ulong asset)
+    {
+        if (!NativeEngineBridge.IsLoaded || asset == 0) return false;
+        try { return _PhysicsSoftReleaseAssetV1(asset) != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+        catch (DllNotFoundException) { return false; }
+    }
+
+    public static bool TryCreate(ref SoftBodyDescV1 desc, out ulong softId)
+    {
+        softId = 0;
+        if (!NativeEngineBridge.IsLoaded) return false;
+        try { return _PhysicsSoftCreateV1(ref desc, out softId) != 0 && softId != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+        catch (DllNotFoundException) { return false; }
+    }
+
+    public static bool TryRemove(ulong softId)
+    {
+        if (!NativeEngineBridge.IsLoaded || softId == 0) return false;
+        try { return _PhysicsSoftRemoveV1(softId) != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+        catch (DllNotFoundException) { return false; }
+    }
+
+    public static bool TryReset(ulong softId)
+    {
+        if (!NativeEngineBridge.IsLoaded || softId == 0) return false;
+        try { return _PhysicsSoftResetV1(softId) != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+        catch (DllNotFoundException) { return false; }
+    }
+
+    public static bool TrySetWind(ulong softId, float x, float y, float z)
+    {
+        if (!NativeEngineBridge.IsLoaded || softId == 0) return false;
+        try { return _PhysicsSoftSetWindWorldMpsV1(softId, new[] { x, y, z }) != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+        catch (DllNotFoundException) { return false; }
+    }
+
+    public static bool TryGetState(ulong softId, out SoftBodyStateV1 state)
+    {
+        state = default;
+        if (!NativeEngineBridge.IsLoaded || softId == 0) return false;
+        try
+        {
+            return _PhysicsSoftGetStateV1(softId, ref state) != 0;
+        }
+        catch (EntryPointNotFoundException) { return false; }
+        catch (DllNotFoundException) { return false; }
+    }
+
+    /// <summary>
+    /// Cook grid from SoftBodyComponent + Create at transform position.
+    /// Requires physics world already initialized. Returns soft handle (asset retained until Release).
+    /// </summary>
+    public static bool TryMaterializeFromComponent(
+        SoftBodyComponent soft,
+        float posX, float posY, float posZ,
+        out ulong softId,
+        out ulong assetId)
+    {
+        softId = 0;
+        assetId = 0;
+        if (!soft.IsEnabled) return false;
+
+        var grid = new SoftBodyClothGridV1
+        {
+            Size = 56,
+            Version = ClothGridVersion,
+            Nx = soft.Nx,
+            Ny = soft.Ny,
+            WidthM = soft.WidthM,
+            HeightM = soft.HeightM,
+            AreaDensityKgM2 = soft.AreaDensityKgM2,
+            RestPlane = soft.RestPlane,
+            OriginX = 0f,
+            OriginY = 0f,
+            OriginZ = 0f,
+            UniformScale = 1f,
+            FixFlags = soft.FixFlags,
+            Reserved = 0,
+        };
+        if (!TryLoadClothGrid(ref grid, out assetId)) return false;
+
+        var desc = SoftBodyDescV1.CreateDefault(assetId);
+        desc.Mode = soft.Mode == 0 ? 1u : soft.Mode;
+        desc.PositionX = posX;
+        desc.PositionY = posY;
+        desc.PositionZ = posZ;
+        desc.DampingPerS = soft.DampingPerS;
+        desc.Friction = soft.Friction;
+        desc.VertexRadiusM = soft.VertexRadiusM;
+        desc.GravityFactor = soft.GravityFactor;
+        desc.Iterations = soft.Iterations == 0 ? 5u : soft.Iterations;
+
+        if (!TryCreate(ref desc, out softId))
+        {
+            TryReleaseAsset(assetId);
+            assetId = 0;
+            return false;
+        }
+
+        TrySetWind(softId, soft.WindWorldMpsX, soft.WindWorldMpsY, soft.WindWorldMpsZ);
+        return true;
+    }
 }

@@ -46,6 +46,9 @@ public sealed class SceneRuntimeSynchronizer
     private readonly Dictionary<EditorHelperKind, ulong> _editorHelperGeometryIds = new();
     // scripting S1：实体 GUID → 引擎脚本 handle（Teardown/参数热改时销毁重建）。
     private readonly Dictionary<Guid, ulong> _scriptHandles = new();
+    // SB3：实体 GUID → soft instance / cooked asset（Teardown / RemoveEntity 拆除）。
+    private readonly Dictionary<Guid, ulong> _softHandles = new();
+    private readonly Dictionary<Guid, ulong> _softAssets = new();
     internal bool IsPlaying { get; private set; }
     internal uint PlayPlayer { get; private set; } = NativeEngineBridge.InvalidEntityId;
     internal uint PlayCamera { get; private set; } = NativeEngineBridge.InvalidEntityId;
@@ -210,6 +213,8 @@ public sealed class SceneRuntimeSynchronizer
     {
         EndPlay();
 
+        ClearAllSoftBodies();
+
         foreach (var entity in _live)
         {
             var id = _entities.GetEntityId(entity.EntityGuid);
@@ -268,6 +273,7 @@ public sealed class SceneRuntimeSynchronizer
 			try { _bridge.ScriptDestroyForEntity(scriptHandle); }
 			catch { /* ignore: engine might be torn down already */ }
 		}
+		RemoveSoftBody(entity.EntityGuid.Value);
 		if (_entities.GetEntityId(entity.EntityGuid) is { } runtimeId)
 		{
 			_bridge.DestroyEntity(runtimeId);
@@ -359,6 +365,8 @@ public sealed class SceneRuntimeSynchronizer
                     rigidBody.Friction,
                     new[] { rigidBody.VelocityX, rigidBody.VelocityY, rigidBody.VelocityZ });
             }
+
+            TryMaterializeSoftBody(entity);
 
             // 粒子发射器（plan §6.3 B4 P1）：预设标量场填默认 config，
             // 覆盖 SpawnRate（blob offset 8 = emitter_config.spawn_rate），
@@ -1630,6 +1638,8 @@ public sealed class SceneRuntimeSynchronizer
                     new[] { rigidBody.VelocityX, rigidBody.VelocityY, rigidBody.VelocityZ });
             }
 
+            TryMaterializeSoftBody(entity);
+
             BindEditorHelperMesh(entity, runtimeId);
 
             PushAuthoredTransform(entity, runtimeId, position ?? IdentityTransform);
@@ -1638,6 +1648,67 @@ public sealed class SceneRuntimeSynchronizer
         // 新实体注册后全量重推（幂等；BindEditorHelperMesh 同样会产生管线
         // mesh，故在方法尾而非 RefreshEntityMaterials 一处收口）。
         PushEntityIdentities();
+    }
+
+    /// <summary>
+    /// Materialize every live SoftBody after physics world init (sim.play).
+    /// Idempotent: skips entities that already have a soft handle.
+    /// </summary>
+    public int MaterializeSoftBodies()
+    {
+        if (!_bridge.IsLoaded || !NativeEngineBridge.PhysicsIsInitialized()) return 0;
+        var created = 0;
+        foreach (var entity in _live)
+        {
+            if (_softHandles.ContainsKey(entity.EntityGuid.Value)) continue;
+            if (TryMaterializeSoftBody(entity)) ++created;
+        }
+        return created;
+    }
+
+    public bool TryGetSoftHandle(Guid entityGuid, out ulong softId) =>
+        _softHandles.TryGetValue(entityGuid, out softId);
+
+    public void DematerializeSoftBody(Guid entityGuid) => RemoveSoftBody(entityGuid);
+
+    private bool TryMaterializeSoftBody(GameEntity entity)
+    {
+        var soft = entity.GetComponent<SoftBodyComponent>();
+        if (soft is null || !soft.IsEnabled) return false;
+        if (!NativeEngineBridge.PhysicsIsInitialized()) return false;
+        if (_softHandles.ContainsKey(entity.EntityGuid.Value)) return false;
+
+        var t = entity.GetTransform() ?? IdentityTransform;
+        if (!SoftBodyNative.TryMaterializeFromComponent(
+                soft, t.PositionX, t.PositionY, t.PositionZ,
+                out var softId, out var assetId))
+        {
+            Logger.Warning($"[SoftBody] materialize failed for '{entity.Name}' (preset={soft.Preset})");
+            return false;
+        }
+
+        _softHandles[entity.EntityGuid.Value] = softId;
+        _softAssets[entity.EntityGuid.Value] = assetId;
+        Logger.Info($"[SoftBody] soft {softId} created for '{entity.Name}' (preset={soft.Preset})");
+        return true;
+    }
+
+    private void RemoveSoftBody(Guid entityGuid)
+    {
+        if (_softHandles.Remove(entityGuid, out var softId))
+            SoftBodyNative.TryRemove(softId);
+        if (_softAssets.Remove(entityGuid, out var assetId))
+            SoftBodyNative.TryReleaseAsset(assetId);
+    }
+
+    private void ClearAllSoftBodies()
+    {
+        foreach (var softId in _softHandles.Values)
+            SoftBodyNative.TryRemove(softId);
+        foreach (var assetId in _softAssets.Values)
+            SoftBodyNative.TryReleaseAsset(assetId);
+        _softHandles.Clear();
+        _softAssets.Clear();
     }
 
     private void SyncAnimation(GameEntity entity, uint runtimeId)
