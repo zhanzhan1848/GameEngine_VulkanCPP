@@ -15,15 +15,15 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2 gates)
 
-### Tip `b4b467903091d63d8eb66f312062c89189410490` (2026-12-15)
+### Tip `b8c99ccef698c68dc3271e0fa26b0cb2cf24d6fe` (2026-12-15) — FULL PASS
 
-- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49358752331
-- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49358752312
-- PrimalEngine CI: Windows MSVC/Vulkan still queued https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49358752124
-- Flaky: none on soft-body gates
-- Includes: SB2 R01 lite + UV seam weld map (`soft_deform_expand_from_sim`)
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49382363542
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49382363955
+- PrimalEngine CI: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49382363763
+- Flaky: none on soft-body gates; CLI Framework succeeded on this tip
+- Includes: live `soft_deform_capture_cloth` + prior R01/seam work
 
-### Prior tip `00918956e322f94f4917ec372df2d6f8ec313b58`
+### Prior tip `b4b467903091d63d8eb66f312062c89189410490`
 
 - Soft body SB0/SB1 success; PrimalEngine cancelled by supersede (expected)
 
@@ -45,9 +45,9 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ### SB2 — DeformationFrame (CPU) in progress
 
-- Landed: `SoftBodyDeformFrame` + `UnitSoftBodyDeformFrame` (R01 lite: expand/AABB/normals/32B pack + SDF1 replay + synthetic bend + UV seam weld map)
-- Soft-body CI green on tip `b4b46790`
-- Goal remaining: formal R01 freezes / richer F3 fixtures; optional soft-body-sb2 workflow split
+- Landed: `SoftBodyDeformFrame` + `UnitSoftBodyDeformFrame` (R01 lite: expand/AABB/normals/32B pack + SDF1 replay + synthetic bend + UV seam weld map + `soft_deform_capture_cloth`)
+- Soft-body + PrimalEngine FULL PASS on tip `b8c99cce`
+- Goal remaining: formal R01 freezes / richer F3 fixtures; optional soft-body-sb2 workflow split; then SB3 ABI/C#
 
 ## Not started
 
