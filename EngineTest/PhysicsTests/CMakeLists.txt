@@ -51,3 +51,10 @@ target_include_directories(TestSoftBodyThreads PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyThreads PRIVATE Engine)
 add_test(NAME UnitSoftBodyThreads COMMAND TestSoftBodyThreads)
+
+# SoftBody SB2 — DeformationFrame CPU pack/replay (R01 lite); no GPU.
+add_executable(TestSoftBodyDeformFrame TestSoftBodyDeformFrame.cpp)
+target_include_directories(TestSoftBodyDeformFrame PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyDeformFrame PRIVATE Engine)
+add_test(NAME UnitSoftBodyDeformFrame COMMAND TestSoftBodyDeformFrame)
