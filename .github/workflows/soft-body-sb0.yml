@@ -52,13 +52,14 @@ jobs:
           bash scripts/ci_meshopt_fallback.sh
           sudo apt-get update
           # Engine still compiles Graphics/Vulkan/*.cpp on Linux even with
-          # ENABLE_VULKAN=OFF, so headers are required for any Engine link.
+          # ENABLE_VULKAN=OFF, so headers are required. Keep Vulkan OFF so
+          # UnitTests does not REQUIRE glslangValidator for this CPU gate.
           sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev
 
       - name: Build SoftBody SB0 + existing physics CPU tests (soft body OFF)
         run: |
           cmake -S . -B build-soft-sb0-off -DCMAKE_BUILD_TYPE=Debug \
-            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
+            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=OFF \
             -DPRIMAL_ENABLE_SOFT_BODY=OFF
           cmake --build build-soft-sb0-off --parallel 4 --target \
             TestSoftBodySb0 TestPhysicsSimulation TestPhysicsJoints TestPhysicsCharacter
@@ -69,7 +70,7 @@ jobs:
       - name: Build SoftBody SB0 with compile gate ON
         run: |
           cmake -S . -B build-soft-sb0-on -DCMAKE_BUILD_TYPE=Debug \
-            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
+            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=OFF \
             -DPRIMAL_ENABLE_SOFT_BODY=ON
           cmake --build build-soft-sb0-on --parallel 4 --target TestSoftBodySb0 TestSoftBodyCook
           ctest --test-dir build-soft-sb0-on -R '^(UnitSoftBodySb0|UnitSoftBodyCook)$' \
