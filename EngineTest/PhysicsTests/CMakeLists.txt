@@ -37,3 +37,10 @@ target_include_directories(TestSoftBodyLifecycle PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyLifecycle PRIVATE Engine)
 add_test(NAME UnitSoftBodyLifecycle COMMAND TestSoftBodyLifecycle)
+
+# SoftBody SB1 — RuntimeClock host stepping (K08 lite).
+add_executable(TestSoftBodyClock TestSoftBodyClock.cpp)
+target_include_directories(TestSoftBodyClock PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyClock PRIVATE Engine)
+add_test(NAME UnitSoftBodyClock COMMAND TestSoftBodyClock)
