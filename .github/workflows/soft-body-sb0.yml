@@ -51,12 +51,14 @@ jobs:
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
           bash scripts/ci_meshopt_fallback.sh
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev
+          # Engine still compiles Graphics/Vulkan/*.cpp on Linux even with
+          # ENABLE_VULKAN=OFF, so headers are required for any Engine link.
+          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev
 
       - name: Build SoftBody SB0 + existing physics CPU tests (soft body OFF)
         run: |
           cmake -S . -B build-soft-sb0-off -DCMAKE_BUILD_TYPE=Debug \
-            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=OFF \
+            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
             -DPRIMAL_ENABLE_SOFT_BODY=OFF
           cmake --build build-soft-sb0-off --parallel 4 --target \
             TestSoftBodySb0 TestPhysicsSimulation TestPhysicsJoints TestPhysicsCharacter
@@ -67,10 +69,10 @@ jobs:
       - name: Build SoftBody SB0 with compile gate ON
         run: |
           cmake -S . -B build-soft-sb0-on -DCMAKE_BUILD_TYPE=Debug \
-            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=OFF \
+            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
             -DPRIMAL_ENABLE_SOFT_BODY=ON
-          cmake --build build-soft-sb0-on --parallel 4 --target TestSoftBodySb0
-          ctest --test-dir build-soft-sb0-on -R '^UnitSoftBodySb0$' \
+          cmake --build build-soft-sb0-on --parallel 4 --target TestSoftBodySb0 TestSoftBodyCook
+          ctest --test-dir build-soft-sb0-on -R '^(UnitSoftBodySb0|UnitSoftBodyCook)$' \
             --output-on-failure --no-tests=error
 
   # Windows / macOS self-hosted hardware matrices land with SB1+ / SB2-G.

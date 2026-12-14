@@ -16,3 +16,10 @@ target_include_directories(TestSoftBodySb0 PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodySb0 PRIVATE Engine)
 add_test(NAME UnitSoftBodySb0 COMMAND TestSoftBodySb0)
+
+# SoftBody SB1 — cloth cook (K01 subset); no GPU / no world required.
+add_executable(TestSoftBodyCook TestSoftBodyCook.cpp)
+target_include_directories(TestSoftBodyCook PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyCook PRIVATE Engine)
+add_test(NAME UnitSoftBodyCook COMMAND TestSoftBodyCook)
