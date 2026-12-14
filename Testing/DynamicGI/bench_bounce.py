@@ -57,6 +57,66 @@ def displayed_intervals(log, frames):
     return report, intervals
 
 
+def parse_darwin_gpu_utilization(text):
+    stats = {}
+    for key, label in (("device_pct", "Device Utilization %"),
+                       ("renderer_pct", "Renderer Utilization %"),
+                       ("tiler_pct", "Tiler Utilization %")):
+        values = [int(v) for v in re.findall(rf'"{re.escape(label)}"\s*=\s*(\d+)', text)]
+        if values:
+            stats[key] = max(values)
+    return stats or None
+
+
+def parse_darwin_power(batt_text, pmset_text, therm_text):
+    power = {}
+    source = re.search(r"Now drawing from '([^']+)'", batt_text)
+    if source:
+        power["power_source"] = source.group(1)
+    mode = re.search(r"^\s*(?:low)?powermode\s+(\d+)\b", pmset_text, re.M | re.I)
+    if mode:
+        value = int(mode.group(1))
+        if re.search(r"^\s*lowpowermode\s+", pmset_text, re.M | re.I):
+            power["low_power_mode"] = value != 0
+        else:
+            power["powermode"] = value
+            power["low_power_mode"] = value == 1
+    speed = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", therm_text)
+    therm_lvl = re.search(r"Thermal_Level\s*=\s*(\d+)", therm_text)
+    if speed:
+        power["cpu_speed_limit"] = int(speed.group(1))
+    if therm_lvl:
+        power["thermal_level"] = int(therm_lvl.group(1))
+    if speed or therm_lvl:
+        power["thermal_warning"] = (power.get("cpu_speed_limit", 100) < 100 or
+                                    power.get("thermal_level", 0) > 0)
+    elif therm_text:
+        power["thermal_warning"] = "No thermal warning" not in therm_text
+    return power
+
+
+def sample_host_telemetry():
+    sample = {"platform": sys.platform, "timestamp_unix": time.time()}
+    if sys.platform != "darwin":
+        return sample
+
+    def read_cmd(cmd):
+        try:
+            return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    gpu = parse_darwin_gpu_utilization(read_cmd(["ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"]))
+    if gpu is not None:
+        sample["gpu"] = gpu
+    power = parse_darwin_power(read_cmd(["pmset", "-g", "batt"]),
+                               read_cmd(["pmset", "-g"]),
+                               read_cmd(["pmset", "-g", "therm"]))
+    if power:
+        sample["power"] = power
+    return sample
+
+
 def other_engine_processes(renderer_pid):
     if os.name == "nt":
         listing = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"],
@@ -175,16 +235,21 @@ def main(argv=None):
     parser.add_argument("--asset-dir", type=Path, help="P1 Sponza asset directory")
     parser.add_argument("--p1-window-attempts", type=int, choices=range(1, 5), default=1,
                         help="Wait for an idle engine and repeat only windows with overlap or invalid display data")
+    parser.add_argument("--p1-gpu-idle-max", type=int, choices=range(0, 101), default=None, metavar="0..100",
+                        help="Wait until host GPU Device Utilization %% is at or below this ceiling before each P1 window")
+    parser.add_argument("--p1-cooldown", type=float, default=0.0,
+                        help="Seconds to cool down between consecutive P1 windows")
     parser.add_argument("--p1-timeout", type=int, default=600, help="Seconds per P1 process")
     parser.add_argument("--frames", type=int, default=723, help="120 warmup frames, then up to 600 measured and 3 for fence retirement")
     args = parser.parse_args(argv)
     if args.p1_case:
         allowed = {"output", "binary", "shader_root", "asset_dir", "moving_camera", "p1_case",
-                   "p1_single", "p1_timeout", "mode", "frames", "p1_sun_legacy", "p1_window_attempts"}
+                   "p1_single", "p1_timeout", "mode", "frames", "p1_sun_legacy", "p1_window_attempts",
+                   "p1_gpu_idle_max", "p1_cooldown"}
         changed = [name for name, value in vars(args).items()
                    if name not in allowed and value != parser.get_default(name)]
-        if changed or args.frames != 723 or args.p1_timeout <= 0:
-            parser.error("P1 fixes V5 Sponza, 723 frames and a positive timeout. Remove overrides " + ", ".join(changed))
+        if changed or args.frames != 723 or args.p1_timeout <= 0 or not math.isfinite(args.p1_cooldown) or args.p1_cooldown < 0:
+            parser.error("P1 fixes V5 Sponza, 723 frames, nonnegative cooldown and a positive timeout. Remove overrides " + ", ".join(changed))
         if args.p1_sun_legacy:
             modes = ("legacy", "probes") if args.p1_single else (None,)
             if args.moving_camera or args.mode not in modes:
@@ -194,7 +259,8 @@ def main(argv=None):
         if args.p1_single and args.p1_case == "all":
             parser.error("--p1-single requires one case")
         return run_p1(args)
-    if not args.mode or args.p1_single or args.asset_dir or args.p1_sun_legacy or args.p1_window_attempts != 1:
+    if (not args.mode or args.p1_single or args.asset_dir or args.p1_sun_legacy or
+            args.p1_window_attempts != 1 or args.p1_gpu_idle_max is not None or args.p1_cooldown != 0.0):
         parser.error("--mode is required outside P1. P1 options and --asset-dir require --p1-case")
     if not 124 <= args.frames <= 747:
         parser.error("need 124..747 frames")
@@ -299,6 +365,7 @@ def capture_window(args, config, scene, workdir, binary, required):
            "light_source": light_file or "Sponza sun entity 7001",
            "lights_sha256": digest(Path(light_file)) if light_file else None}
     (out / "run.json").write_text(json.dumps(run, indent=2) + "\n")
+    pre_telemetry = sample_host_telemetry() if args.p1_case else None
     with (out / "render.log").open("w") as log, (out / "gpu-processes.jsonl").open("w") as observations:
         started = time.time()
         deadline = time.monotonic() + args.p1_timeout if args.p1_case else None
@@ -321,6 +388,11 @@ def capture_window(args, config, scene, workdir, binary, required):
             run["returncode"] = process.returncode
     run["hardware_window"] = {"start_unix": started, "end_unix": time.time(),
                               "overlapping_engine_processes": sorted(overlapping)}
+    if args.p1_case:
+        run["hardware_window"]["host_telemetry"] = {
+            "pre_window": pre_telemetry,
+            "post_window": sample_host_telemetry(),
+        }
     (out / "run.json").write_text(json.dumps(run,indent=2)+"\n")
     if run["returncode"]:
         raise subprocess.CalledProcessError(run["returncode"], [str(binary)])
@@ -605,13 +677,20 @@ def run_p1(args):
     cache = root / "v5-sdf.cache"
     sun = args.p1_sun_legacy
     plan = sun_plan(args.p1_case, args.mode) if sun else p1_plan(args.p1_case, args.p1_single)
+    process_check = (
+        f"sampled concurrent engine processes and host GPU/power telemetry (pre-window GPU idle gate <= {args.p1_gpu_idle_max}%)"
+        if args.p1_gpu_idle_max is not None
+        else "sampled concurrent engine processes and recorded host GPU/power telemetry (non-engine GPU contention observed, not gated)"
+    )
     report = {"phase": "P1", "status": "failed", "p1_signed_off": False, "windows": [], "plan": plan,
               "trajectory": "moving" if args.moving_camera else "static", "binary": str(binary),
-              "process_check": "sampled concurrent engine processes, not system-wide GPU utilization",
+              "process_check": process_check,
               "rerun_command": shlex.join([sys.executable, str(Path(__file__).resolve()), str(root) + "-rerun",
                   "--binary", str(binary), "--shader-root", str(workdir), "--asset-dir", str(scene),
                   "--p1-case", args.p1_case, "--p1-timeout", str(args.p1_timeout),
                   "--p1-window-attempts", str(args.p1_window_attempts)]
+                  + (["--p1-gpu-idle-max", str(args.p1_gpu_idle_max)] if args.p1_gpu_idle_max is not None else [])
+                  + (["--p1-cooldown", str(args.p1_cooldown)] if args.p1_cooldown > 0 else [])
                   + (["--moving-camera"] if args.moving_camera else []) + (["--p1-single"] if args.p1_single else [])
                   + (["--p1-sun-legacy"] if sun else []) + (["--mode", args.mode] if sun and args.p1_single else []))}
     if sun:
@@ -633,7 +712,9 @@ def run_p1(args):
         if not any((workdir / "Engine/Graphics/Vulkan/shaders").rglob("*.spv")):
             raise ValueError("missing Vulkan shader modules")
         schedule = plan if sun else [(folder, case, "256") for folder, case in plan]
-        for folder, case, mode in schedule:
+        for index, (folder, case, mode) in enumerate(schedule):
+            if index > 0 and args.p1_cooldown > 0:
+                time.sleep(args.p1_cooldown)
             args.mode = mode
             args.output = root / folder
             entry = {"folder": folder, "case": case, "status": "failed"}
@@ -646,10 +727,22 @@ def run_p1(args):
             if sun:
                 settings = sun_settings(settings, mode)
             for attempt in range(1, args.p1_window_attempts + 1):
-                if args.p1_window_attempts > 1:
+                if args.p1_window_attempts > 1 or args.p1_gpu_idle_max is not None:
                     idle_deadline = time.monotonic() + args.p1_timeout
-                    while other_engine_processes(-1):
+                    while True:
+                        busy_engine = args.p1_window_attempts > 1 and bool(other_engine_processes(-1))
+                        busy_gpu = False
+                        gpu_pct = None
+                        if not busy_engine and args.p1_gpu_idle_max is not None:
+                            gpu = sample_host_telemetry().get("gpu") or {}
+                            gpu_pct = gpu.get("device_pct")
+                            busy_gpu = gpu_pct is not None and gpu_pct > args.p1_gpu_idle_max
+                        if not busy_engine and not busy_gpu:
+                            break
                         if time.monotonic() >= idle_deadline:
+                            if busy_gpu:
+                                raise ValueError(
+                                    f"host GPU utilization stayed at {gpu_pct}% (> {args.p1_gpu_idle_max}%) within timeout")
                             raise ValueError("no idle engine window within the timeout")
                         time.sleep(2)
                 # Preserve the entire ineligible capture. Never replace individual
@@ -659,6 +752,13 @@ def run_p1(args):
                 print(f"P1 {report['trajectory']} {folder}", flush=True)
                 run, metrics, log = capture_window(args, settings, scene, workdir, binary,
                                                    ["FrameCommandBuffer"] if sun else ["FrameCommandBuffer", "WorldBounceReference"])
+                telemetry = run["hardware_window"].get("host_telemetry")
+                if telemetry:
+                    pre = telemetry.get("pre_window") or {}
+                    pre_gpu = (pre.get("gpu") or {}).get("device_pct")
+                    pre_pwr = pre.get("power") or {}
+                    if (pre_gpu is not None and pre_gpu > 25) or pre_pwr.get("low_power_mode") or pre_pwr.get("thermal_warning"):
+                        print(f"[P1HostWarning] {folder}: pre_gpu_pct={pre_gpu} power={pre_pwr}", file=sys.stderr, flush=True)
                 for key in ("binary_sha256", "model_sha256", "lights_sha256", "vulkan_shader_manifest_sha256"):
                     if report.setdefault(key, run[key]) != run[key]:
                         raise ValueError(f"{key} changed during P1 series")
@@ -683,11 +783,28 @@ def run_p1(args):
                              "present": metrics["physical_display"].get("interval_ms")}
             entry.update(status="measured", p95_ms=p95, near_far_updates=metrics["near_far_updates"],
                          p99_ms={k: distributions[k]["p99"] for k in p95},
-                         sample_counts={k: distributions[k]["samples"] for k in p95})
+                         sample_counts={k: distributions[k]["samples"] for k in p95},
+                         host_telemetry=run["hardware_window"].get("host_telemetry"))
             if not sun:
                 entry["over_33_33_ms"] = over_v5_budget(p95)
             native.write_json(root / "report.json", report)
             print(f"{folder} p95_ms={p95}", flush=True)
+        pre_gpu_vals = [w["host_telemetry"]["pre_window"]["gpu"]["device_pct"]
+                        for w in report["windows"]
+                        if w.get("host_telemetry") and (w["host_telemetry"].get("pre_window") or {}).get("gpu")]
+        post_gpu_vals = [w["host_telemetry"]["post_window"]["gpu"]["device_pct"]
+                         for w in report["windows"]
+                         if w.get("host_telemetry") and (w["host_telemetry"].get("post_window") or {}).get("gpu")]
+        power_samples = [(w["host_telemetry"].get(phase) or {}).get("power") or {}
+                         for w in report["windows"] if w.get("host_telemetry")
+                         for phase in ("pre_window", "post_window")]
+        report["host_telemetry_summary"] = {
+            "max_pre_gpu_device_pct": max(pre_gpu_vals) if pre_gpu_vals else None,
+            "max_post_gpu_device_pct": max(post_gpu_vals) if post_gpu_vals else None,
+            "power_sources": sorted({p["power_source"] for p in power_samples if "power_source" in p}),
+            "any_low_power_mode": any(p.get("low_power_mode") is True for p in power_samples),
+            "any_thermal_warning": any(p.get("thermal_warning") is True for p in power_samples),
+        }
         report["status"] = "measured"
         if not sun:
             report["budget_ms"] = round(V5_FRAME_BUDGET_MS, 6)
@@ -695,6 +812,13 @@ def run_p1(args):
             report["within_budget"] = all(not row["over_33_33_ms"] for row in report["windows"])
         if sun and not args.p1_single:
             report["comparisons"] = sun_comparisons(report["windows"])
+            aa_pct = {}
+            for case, comp in report["comparisons"].items():
+                pair = [w["p95_ms"]["gpu"] for w in report["windows"] if w["case"] == case][:2]
+                mean = (pair[0] + pair[1]) / 2
+                aa_pct[case] = round(100.0 * comp["aa_gpu_spread_ms"] / mean, 3) if mean > 0 else 0.0
+            report["host_telemetry_summary"]["sun_aa_spread_pct"] = aa_pct
+            report["host_telemetry_summary"]["unstable_aa_policies"] = [k for k, v in aa_pct.items() if v > 5.0]
             gates = {r["gate"] for r in report["comparisons"].values()}
             if "regression" in gates:
                 raise ValueError("single-sun GPU P95 increased by more than 5% in at least one round")

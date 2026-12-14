@@ -518,7 +518,7 @@ class TestP1Player(unittest.TestCase):
                 if problem == "host_failure":
                     self.assertEqual(len(result["runs"]["A-lights-paired"]["unmet"]), 5)
 
-    def shader_fixture(self, api, shaders, shared, build, *, windows=False):
+    def shader_fixture(self, api, shaders, shared, build, *, windows=False, scope=None):
         with patch.object(player, "_shader_inputs", return_value=shaders), \
              patch.object(player, "_build_inputs", return_value=build):
             code, report = self.run_fixture("player", "--suite", "lights", backend=api)
@@ -526,7 +526,8 @@ class TestP1Player(unittest.TestCase):
         scene = self.root / "scene"
         scene.mkdir()
         write_json(scene / "shader-inputs.json", shared)
-        scope = f"windows_{api}_sponza_owner_lifecycle" if windows else "native_sponza_rgb8"
+        if scope is None:
+            scope = f"windows_{api}_sponza_owner_lifecycle" if windows else "native_sponza_rgb8"
         write_json(scene / "report.json", dict(phase="P1", backend=api, scope=scope, sha=report["sha"],
                    binary_sha256="b" * 64, shader_inputs_sha256=player.native.digest(scene / "shader-inputs.json")))
         root = self.root / "player"
@@ -535,6 +536,28 @@ class TestP1Player(unittest.TestCase):
             return player.verify_player_shaders(root, scene, report["sha"], api, windows=windows, **kwargs)
 
         return root, scene, report, check
+
+    def test_local_perceptual_scene_scope_is_accepted_and_wrong_scopes_rejected(self):
+        shaders = {player.METAL_ROOT + name + ".metal": "a" * 64 for name in ("Forward/DeferredLighting_world",
+                   "Lumen/WorldBounceReference", "Lumen/WorldBounceReconstruct", "Lumen/SurfaceCacheLightEval_world")}
+        root, scene, report, check = self.shader_fixture(
+            "metal", shaders, shaders, dict(kind="cmake_metal", metallib_sha256="b" * 64),
+            scope="native_sponza_rgb8_perceptual_v1")
+        self.assertEqual(check()["shared_products"], 4)
+        scene_report = json.loads((scene / "report.json").read_text())
+        for label, patch_fields in (
+            ("stable_order_scope", {"scope": "native_sponza_rgb8_stable_order_v1"}),
+            ("unknown_scope", {"scope": "native_sponza_other"}),
+            ("wrong_sha", {"sha": "f" * 40}),
+            ("wrong_backend", {"backend": "vulkan"}),
+            ("same_binary", {"binary_sha256": report["binary_sha256"]}),
+        ):
+            with self.subTest(label):
+                write_json(scene / "report.json", {**scene_report, **patch_fields})
+                with self.assertRaisesRegex(ValueError, "distinct hosts"):
+                    check()
+        write_json(scene / "report.json", scene_report)
+        self.assertEqual(check()["shared_products"], 4)
 
     def test_metal_scene_inputs_and_launches_are_independent(self):
         shaders = {player.METAL_ROOT + name + ".metal": "a" * 64 for name in ("Forward/DeferredLighting_world",

@@ -1,6 +1,6 @@
 """CPU-only replay for the Vulkan P1 timing driver. Never launches the engine."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -50,7 +50,7 @@ class TestP1Timing(unittest.TestCase):
                         lines + ["[VK_PASS_TIMESTAMP_AUDIT] status=capacity_overflow"]):
             self.assertFalse(valid(altered))
 
-    def drive(self, root, options, mutate=lambda text: text, overlaps=()):
+    def drive(self, root, options, mutate=lambda text: text, overlaps=(), telemetry=None):
         shader = root / "Engine/Graphics/Vulkan/shaders/test.spv"
         shader.parent.mkdir(parents=True, exist_ok=True)
         for path in (root / "host", root / "Sponza.model", shader):
@@ -123,10 +123,16 @@ class TestP1Timing(unittest.TestCase):
         args = [str(root / "out"), "--binary", str(root / "host"), "--shader-root", str(root), *options]
         if "--p1-case" in options:
             args.extend(["--asset-dir", str(root)])
+        default_telemetry = {"platform": "darwin", "gpu": {"device_pct": 4, "renderer_pct": 3, "tiler_pct": 1},
+                             "power": {"power_source": "AC Power", "powermode": 0,
+                                       "low_power_mode": False, "thermal_warning": False}}
+        telemetry_patch = (nullcontext() if telemetry is False else
+                           patch.object(bench, "sample_host_telemetry", return_value=telemetry or default_telemetry))
         with patch.object(native, "git", side_effect=["b" * 40, ""]), \
                 patch.object(native, "prepare_v5_assets", side_effect=fixtures), \
                 patch.object(bench.subprocess, "Popen", Host), patch.object(bench, "ROOT", root), \
                 patch.object(bench, "other_engine_processes", return_value=list(overlaps)), \
+                telemetry_patch, \
                 patch.dict(bench.os.environ, {"PRIMAL_P1_TRACE": "should_not_write", "PRIMAL_P1_SC": "1",
                                               "PRIMAL_VK_WORLD_BOUNCE_SAMPLES": "256", "SPONZA_CAPTURE": "stale",
                                               "LUMEN_COMPARE_DIR": "stale", "VK_INSTANCE_LAYERS": "validation"}), \
@@ -189,6 +195,63 @@ class TestP1Timing(unittest.TestCase):
         self.assertEqual(bench.over_v5_budget({"cpu": 2.1, "gpu": 29.54, "present": 33.333166}), [])
         self.assertEqual(bench.over_v5_budget({"cpu": 2.1, "gpu": 33.34, "present": 33.333166}), ["gpu"])
         self.assertEqual(bench.over_v5_budget({"cpu": 2.1, "gpu": 29.54, "present": 41.666459}), ["present"])
+
+    def test_darwin_telemetry_parsing_and_gpu_idle_gate(self):
+        ioreg = (
+            '"PerformanceStatistics" = {"Tiler Utilization %"=12,"Renderer Utilization %"=28,'
+            '"Device Utilization %"=31}\n'
+            '"PerformanceStatistics" = {"Tiler Utilization %"=20,"Renderer Utilization %"=41,'
+            '"Device Utilization %"=42}\n'
+        )
+        self.assertEqual(bench.parse_darwin_gpu_utilization(ioreg),
+                         {"device_pct": 42, "renderer_pct": 41, "tiler_pct": 20})
+        self.assertIsNone(bench.parse_darwin_gpu_utilization("empty"))
+        power = bench.parse_darwin_power(
+            "Now drawing from 'AC Power'\n -InternalBattery-0 80%",
+            " standby 1\n powermode 0\n",
+            "Note: No thermal warning level has been recorded\n")
+        self.assertEqual(power, {"power_source": "AC Power", "powermode": 0,
+                                 "low_power_mode": False, "thermal_warning": False})
+        throttled = bench.parse_darwin_power(
+            "Now drawing from 'Battery Power'\n",
+            " lowpowermode 1\n",
+            "CPU_Speed_Limit = 80\nThermal_Level = 1\n")
+        self.assertTrue(throttled["low_power_mode"])
+        self.assertTrue(throttled["thermal_warning"])
+        self.assertEqual(throttled["cpu_speed_limit"], 80)
+
+        samples = [
+            {"platform": "darwin", "gpu": {"device_pct": 65}, "power": power},
+            {"platform": "darwin", "gpu": {"device_pct": 8}, "power": power},
+            {"platform": "darwin", "gpu": {"device_pct": 6}, "power": power},
+            {"platform": "darwin", "gpu": {"device_pct": 10}, "power": power},
+        ]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(bench, "sample_host_telemetry", side_effect=samples), \
+                patch.object(bench.time, "sleep") as mocked_sleep:
+            root = Path(tmp)
+            code, calls = self.drive(root, ["--p1-case", "SC", "--p1-single", "--p1-gpu-idle-max", "15"],
+                                     telemetry=False)
+            self.assertEqual((code, len(calls)), (0, 1))
+            mocked_sleep.assert_called_once_with(2)
+            report = json.loads((root / "out/report.json").read_text())
+            self.assertEqual(report["host_telemetry_summary"]["max_pre_gpu_device_pct"], 6)
+            self.assertEqual(report["host_telemetry_summary"]["max_post_gpu_device_pct"], 10)
+            self.assertFalse(report["host_telemetry_summary"]["any_thermal_warning"])
+            run_json = json.loads((root / "out/single-SC/run.json").read_text())
+            self.assertEqual(run_json["hardware_window"]["host_telemetry"]["pre_window"]["gpu"]["device_pct"], 6)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(bench, "sample_host_telemetry",
+                             return_value={"platform": "darwin", "gpu": {"device_pct": 90}, "power": power}), \
+                patch.object(bench.time, "monotonic", side_effect=[0.0, 10.0]), \
+                patch.object(bench.time, "sleep"):
+            root = Path(tmp)
+            code, calls = self.drive(root, ["--p1-case", "SC", "--p1-single", "--p1-gpu-idle-max", "15",
+                                            "--p1-timeout", "5"], telemetry=False)
+            self.assertEqual((code, len(calls)), (1, 0))
+            report = json.loads((root / "out/report.json").read_text())
+            self.assertIn("host GPU utilization stayed at 90%", report["reason"])
 
     def test_sun_two_rounds_and_explicit_legacy_sc_fallback(self):
         self.assertEqual(len(bench.sun_plan("all")), 40)

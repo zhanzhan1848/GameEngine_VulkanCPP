@@ -334,11 +334,11 @@ def verify_player_shaders(root: Path, scene_root: Path, sha: str, api: str, *,
         return read(path)
 
     report, scene = read(root / "report.json"), read(scene_root / "report.json")
-    scope = f"windows_{api}_sponza_owner_lifecycle" if windows else "native_sponza_rgb8"
+    scopes = (f"windows_{api}_sponza_owner_lifecycle",) if windows else ("native_sponza_rgb8", "native_sponza_rgb8_perceptual_v1")
     if (api not in API or not re.fullmatch("[0-9a-f]{40}", sha) or
             not all(re.fullmatch("[0-9a-f]{64}", rec["binary_sha256"]) for rec in (report, scene)) or
             report["phase"] != "P1" or scene["phase"] != "P1" or report["sha"] != sha or scene["sha"] != sha or
-            report["scope"] != "native_player_world_gi" or report["backend"] != api or scene["scope"] != scope or
+            report["scope"] != "native_player_world_gi" or report["backend"] != api or scene["scope"] not in scopes or
             (not windows and scene["backend"] != api) or report["binary_sha256"] == scene["binary_sha256"]):
         raise ValueError("Player and scene need distinct hosts at the same revision and backend")
     _verify_case_inputs(report, windows)

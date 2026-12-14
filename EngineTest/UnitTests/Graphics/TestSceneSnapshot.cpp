@@ -403,8 +403,9 @@ namespace {
         config.max_clusters_per_dispatch = 16;
 
         const auto* order = std::getenv("PRIMAL_P1_STABLE_COMPACTION");
-        const char* compact = order && std::strcmp(order, "1") == 0
-            ? "stage6_compact_stable" : "stage6_compact_visible_list";
+        const bool optOut = order && std::strcmp(order, "0") == 0;
+        const char* compact = optOut
+            ? "stage6_compact_visible_list" : "stage6_compact_stable";
         for (const char* entry : {"stage7_build_indirect_commands", "stage0_reset_all_buffers",
                                   "stage1_instance_frustum_culling", "stage4_cluster_expansion", compact}) {
             device.failedEntry = entry;
