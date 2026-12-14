@@ -303,6 +303,75 @@ public sealed class PhysicsCommands
         return new { entityGuid = entityGuid, removed = true };
     }
 
+    [CliCommand("sim.soft.set",
+        Description = "更新 SoftBody 文档字段（SB3）。单位：米/秒。" +
+            "可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、config bump。" +
+            "结构字段（nx/ny/width/preset）变更会 bump ConfigVersion 并标记需重建；运行中仅 wind 即时写入原生。" +
+            "实体不存在 → NotFound；无 SoftBody → InvalidParams。",
+        Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666","windWorldMps":[0,0,3]}""")]
+    public object SoftSet(Guid entityGuid,
+        double[]? windWorldMps = null,
+        double? dampingPerS = null,
+        double? friction = null,
+        int? iterations = null)
+    {
+        var entity = RequireEntity(entityGuid);
+        var soft = entity.GetComponent<SoftBodyComponent>()
+            ?? throw CliError.InvalidParams($"实体无 SoftBody 组件（guid={entityGuid.ToString().ToLowerInvariant()}）");
+
+        var rebuild = false;
+        if (windWorldMps != null)
+        {
+            if (windWorldMps.Length != 3)
+                throw CliError.InvalidParams("windWorldMps 须为长度 3 的 [x,y,z]（米/秒）");
+            soft.WindWorldMpsX = (float)windWorldMps[0];
+            soft.WindWorldMpsY = (float)windWorldMps[1];
+            soft.WindWorldMpsZ = (float)windWorldMps[2];
+        }
+        if (dampingPerS.HasValue)
+        {
+            soft.DampingPerS = (float)dampingPerS.Value;
+            rebuild = true;
+        }
+        if (friction.HasValue)
+        {
+            soft.Friction = (float)friction.Value;
+            rebuild = true;
+        }
+        if (iterations.HasValue)
+        {
+            if (iterations.Value < 1)
+                throw CliError.InvalidParams("iterations 须 ≥ 1");
+            soft.Iterations = (uint)iterations.Value;
+            rebuild = true;
+        }
+
+        if (rebuild)
+            soft.ConfigVersion++;
+
+        var worldEditor = RequireWorldEditor();
+        var windApplied = false;
+        if (windWorldMps != null
+            && worldEditor.SceneSynchronizer.TryGetSoftHandle(entityGuid, out var softId))
+        {
+            windApplied = SoftBodyNative.TrySetWind(
+                softId, soft.WindWorldMpsX, soft.WindWorldMpsY, soft.WindWorldMpsZ);
+        }
+
+        worldEditor.MarkProjectDirty();
+        return new
+        {
+            entityGuid = entityGuid,
+            config_version = soft.ConfigVersion,
+            rebuild_required = rebuild,
+            wind_applied = windApplied,
+            wind_world_mps = new[] { soft.WindWorldMpsX, soft.WindWorldMpsY, soft.WindWorldMpsZ },
+            damping_per_s = soft.DampingPerS,
+            friction = soft.Friction,
+            iterations = soft.Iterations,
+        };
+    }
+
     [CliCommand("sim.soft.status",
         Description = "查询实体 SoftBody：configured（文档组件）、materialized（原生 soft_id）、" +
             "reset_epoch/completed_step/vertex_count（已物化时）。实体不存在 → NotFound；无组件 → configured:false。",

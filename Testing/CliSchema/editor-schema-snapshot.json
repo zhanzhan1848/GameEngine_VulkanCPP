@@ -1,5 +1,5 @@
 {
-  "$version": "5b960f960df5a25e",
+  "$version": "da0370e689ce7519",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -2469,6 +2469,40 @@
           "name": "entityGuid",
           "type": "guid",
           "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.set",
+      "channel": "editor",
+      "description": "更新 SoftBody 文档字段（SB3）。单位：米/秒。可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、config bump。结构字段（nx/ny/width/preset）变更会 bump ConfigVersion 并标记需重建；运行中仅 wind 即时写入原生。实体不存在 → NotFound；无 SoftBody → InvalidParams。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\",\"windWorldMps\":[0,0,3]}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "windWorldMps",
+          "type": "array<number>",
+          "required": false
+        },
+        {
+          "name": "dampingPerS",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "friction",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "iterations",
+          "type": "integer",
+          "required": false
         }
       ],
       "returns": "object"
