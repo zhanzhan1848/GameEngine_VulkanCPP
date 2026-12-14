@@ -29,6 +29,15 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
+### SB3 — ABI / C# (started)
+
+- Landed (A01 lite):
+  - `Engine/Simulation/SoftBodyAbiV1.h` — Caps 40 B / State 64 B / Desc 72 B / ClothGrid 56 B size+offset locks
+  - EngineDLL `PhysicsSoftGetCapsV1` / `LoadClothGridV1` / `ReleaseAssetV1` / `CreateV1` / `GetStateV1` / `CopyPositionsV1` / `RemoveV1` / `ResetV1` / `SetWindWorldMpsV1`
+  - C# `PrimalEditor_Avalonia/Native/SoftBodyNative.cs` + `SoftBodyAbiV1Tests` (5 facts)
+  - `UnitSoftBodyAbi` in soft-body-sb1.yml
+- Remaining: entity SoftBody component, CLI `sim.soft.*`, Player pack path, formal A01 DLL cross-load / Create round-trip on CI, A02–A06
+
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 
 - Landed:
@@ -47,8 +56,8 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 - Landed: `SoftBodyDeformFrame` + `UnitSoftBodyDeformFrame` (R01 lite: expand/AABB/normals/32B pack + SDF1 replay + synthetic bend + UV seam weld map + `soft_deform_capture_cloth`)
 - Soft-body + PrimalEngine FULL PASS on tip `b8c99cce`
-- Goal remaining: formal R01 freezes / richer F3 fixtures; optional soft-body-sb2 workflow split; then SB3 ABI/C#
+- Goal remaining: formal R01 freezes / richer F3 fixtures; optional soft-body-sb2 workflow split
 
 ## Not started
 
-SB3, SB4, SB2-G, SB5, SB6, SB7
+SB4, SB2-G, SB5, SB6, SB7

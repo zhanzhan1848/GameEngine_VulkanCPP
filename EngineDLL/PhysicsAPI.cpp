@@ -8,6 +8,8 @@
 #include "Common.h"
 #include "CommonHeaders.h"
 #include "Simulation/SimulationAPI.h"
+#include "Simulation/SoftBodyAbiV1.h"
+#include "Simulation/SoftBodyCook.h"
 #include "Navigation/NavigationRuntime.h"
 #include "Gameplay/GameplayRuntime.h"
 #include "ParticleFX/core/PfxSystem.h"
@@ -168,6 +170,18 @@ void dematerialize_body(id::id_type entity_id)
     if (it == g_materialized_bodies.end()) return;
     simulation::body_remove(it->second);
     g_materialized_bodies.erase(it);
+}
+
+struct soft_asset_table
+{
+    std::unordered_map<u64, simulation::soft_cooked_cloth> assets;
+    u64 next{ 1 };
+};
+
+soft_asset_table& soft_assets()
+{
+    static soft_asset_table t;
+    return t;
 }
 
 } // anonymous namespace
@@ -667,6 +681,170 @@ EDITOR_INTERFACE u32 PhysicsIsRunning(void)
 EDITOR_INTERFACE u32 PhysicsIsInitialized(void)
 {
     return simulation::is_initialized() ? 1u : 0u;
+}
+
+// ---------------------------------------------------------------------------
+// Soft-body SB3 ABI (additive). POD layouts: SoftBodyAbiV1.h
+// ---------------------------------------------------------------------------
+
+using SoftBodyCapsV1 = simulation::soft_abi_v1::SoftBodyCapsV1;
+using SoftBodyStateV1 = simulation::soft_abi_v1::SoftBodyStateV1;
+using SoftBodyDescV1 = simulation::soft_abi_v1::SoftBodyDescV1;
+using SoftBodyClothGridV1 = simulation::soft_abi_v1::SoftBodyClothGridV1;
+
+EDITOR_INTERFACE u32 PhysicsSoftGetCapsV1(SoftBodyCapsV1* out)
+{
+    if (!out) return 0;
+    const simulation::soft_caps caps = simulation::soft_capabilities();
+    out->abi_version = caps.abi_version;
+    out->format_version = caps.format_version;
+    out->backend = caps.backend;
+    out->modes = caps.modes;
+    out->contact_support = caps.contact_support;
+    out->max_instances = caps.max_instances;
+    out->max_vertices = caps.max_vertices;
+    out->max_constraints = caps.max_constraints;
+    out->flags = caps.flags;
+    out->reserved = caps.reserved;
+    return 1;
+}
+
+EDITOR_INTERFACE u32 PhysicsSoftLoadClothGridV1(const SoftBodyClothGridV1* cook, u64* out_asset)
+{
+    if (!cook || !out_asset) return 0;
+    *out_asset = 0;
+    if (cook->size != sizeof(SoftBodyClothGridV1) || cook->version != 1) return 0;
+    if (cook->nx < 2 || cook->ny < 2) return 0;
+    if (!(cook->uniform_scale > 0.f)) return 0;
+
+    simulation::soft_cloth_cook_desc desc{};
+    desc.nx = cook->nx;
+    desc.ny = cook->ny;
+    desc.width_m = cook->width_m;
+    desc.height_m = cook->height_m;
+    desc.area_density_kg_m2 = cook->area_density_kg_m2;
+    desc.rest_plane = cook->rest_plane;
+    desc.origin_x = cook->origin_m[0];
+    desc.origin_y = cook->origin_m[1];
+    desc.origin_z = cook->origin_m[2];
+    desc.uniform_scale = cook->uniform_scale;
+
+    std::vector<u32> fixed;
+    if (cook->fix_flags & 1u)
+    {
+        if (cook->rest_plane == 0)
+        {
+            // XY hanging sheet: top row y = ny-1
+            for (u32 x = 0; x < cook->nx; ++x)
+                fixed.push_back((cook->ny - 1) * cook->nx + x);
+        }
+        else
+        {
+            // XZ net: far edge z = ny-1
+            for (u32 x = 0; x < cook->nx; ++x)
+                fixed.push_back((cook->ny - 1) * cook->nx + x);
+        }
+        desc.fixed_vertices = fixed.data();
+        desc.fixed_count = static_cast<u32>(fixed.size());
+    }
+
+    simulation::soft_cooked_cloth mesh{};
+    if (simulation::soft_cook_cloth(desc, mesh) != simulation::soft_cook_error::ok)
+        return 0;
+
+    auto& table = soft_assets();
+    const u64 id = table.next++;
+    table.assets.emplace(id, std::move(mesh));
+    *out_asset = id;
+    return 1;
+}
+
+EDITOR_INTERFACE u32 PhysicsSoftReleaseAssetV1(u64 asset)
+{
+    if (asset == 0) return 0;
+    auto& table = soft_assets();
+    return table.assets.erase(asset) ? 1u : 0u;
+}
+
+EDITOR_INTERFACE u32 PhysicsSoftCreateV1(const SoftBodyDescV1* desc, u64* out_handle)
+{
+    if (!desc || !out_handle) return 0;
+    *out_handle = 0;
+    if (desc->size != sizeof(SoftBodyDescV1) || desc->version != 1) return 0;
+    if (desc->asset == 0 || desc->iterations == 0) return 0;
+    // mode bit0 = cloth (only mode in SB3)
+    if ((desc->mode & 1u) == 0) return 0;
+
+    auto& table = soft_assets();
+    const auto it = table.assets.find(desc->asset);
+    if (it == table.assets.end()) return 0;
+
+    simulation::soft_cloth_create_desc create{};
+    create.cooked = &it->second;
+    create.position_m = math::v3{ desc->position_m[0], desc->position_m[1], desc->position_m[2] };
+    for (int i = 0; i < 4; ++i) create.rotation_xyzw[i] = desc->rotation_xyzw[i];
+    create.damping_per_s = desc->damping_per_s;
+    create.friction = desc->friction;
+    create.vertex_radius_m = desc->vertex_radius_m;
+    create.gravity_factor = desc->gravity_factor;
+    create.iterations = desc->iterations;
+    create.update_com_position = false;
+
+    simulation::soft_id id{};
+    const auto rc = simulation::soft_create_cloth(create, id);
+    if (rc != simulation::soft_result::ok) return 0;
+    *out_handle = id.value;
+    return 1;
+}
+
+EDITOR_INTERFACE u32 PhysicsSoftGetStateV1(u64 soft_id, SoftBodyStateV1* out)
+{
+    if (!out) return 0;
+    simulation::soft_state st{};
+    const auto rc = simulation::soft_get_state(simulation::soft_id{ soft_id }, st);
+    if (rc != simulation::soft_result::ok) return 0;
+    out->soft_id = soft_id;
+    out->reset_epoch = st.reset_epoch;
+    out->completed_step = st.completed_step;
+    out->vertex_count = st.vertex_count;
+    out->triangle_count = st.triangle_count;
+    out->aabb_min[0] = st.aabb_min_m.x;
+    out->aabb_min[1] = st.aabb_min_m.y;
+    out->aabb_min[2] = st.aabb_min_m.z;
+    out->aabb_max[0] = st.aabb_max_m.x;
+    out->aabb_max[1] = st.aabb_max_m.y;
+    out->aabb_max[2] = st.aabb_max_m.z;
+    out->flags = st.flags;
+    out->reserved = 0;
+    return 1;
+}
+
+EDITOR_INTERFACE u32 PhysicsSoftCopyPositionsV1(u64 soft_id, f32* xyz_world_m,
+                                               u32 capacity_vertices, u32* required_vertices)
+{
+    const auto rc = simulation::soft_copy_positions(
+        simulation::soft_id{ soft_id }, xyz_world_m, capacity_vertices, required_vertices);
+    return rc == simulation::soft_result::ok ? 1u : 0u;
+}
+
+EDITOR_INTERFACE u32 PhysicsSoftRemoveV1(u64 soft_id)
+{
+    return simulation::soft_remove(simulation::soft_id{ soft_id }) == simulation::soft_result::ok
+        ? 1u : 0u;
+}
+
+EDITOR_INTERFACE u32 PhysicsSoftResetV1(u64 soft_id)
+{
+    return simulation::soft_reset(simulation::soft_id{ soft_id }, nullptr) == simulation::soft_result::ok
+        ? 1u : 0u;
+}
+
+EDITOR_INTERFACE u32 PhysicsSoftSetWindWorldMpsV1(u64 soft_id, const f32* wind_xyz)
+{
+    if (!wind_xyz) return 0;
+    const math::v3 w{ wind_xyz[0], wind_xyz[1], wind_xyz[2] };
+    return simulation::soft_set_wind_world_mps(simulation::soft_id{ soft_id }, w)
+        == simulation::soft_result::ok ? 1u : 0u;
 }
 
 } // extern "C"

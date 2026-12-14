@@ -58,3 +58,10 @@ target_include_directories(TestSoftBodyDeformFrame PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyDeformFrame PRIVATE Engine)
 add_test(NAME UnitSoftBodyDeformFrame COMMAND TestSoftBodyDeformFrame)
+
+# SoftBody SB3 — ABI V1 size/offset locks + POD field round-trip (A01 lite).
+add_executable(TestSoftBodyAbi TestSoftBodyAbi.cpp)
+target_include_directories(TestSoftBodyAbi PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyAbi PRIVATE Engine)
+add_test(NAME UnitSoftBodyAbi COMMAND TestSoftBodyAbi)
