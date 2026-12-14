@@ -40,7 +40,8 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
   - `sim.soft.capabilities` / `add` / `remove` / `status` / `reset` + schema snapshot
   - `SoftBodyComponent` + Serializer/registry/`SoftBodySerializerTests`
   - SceneRuntimeSynchronizer soft materialize on Sync/SyncEntity/`sim.play`
-- Remaining: push after CI PASS; `sim.soft.set`; Player pack; formal A01 DLL Create; A02–A06
+- Local Player: `softbody` runtime line + parse/create/`any_physics` (soft-only scenes run physics)
+- Remaining: push after CI PASS; formal A01 DLL Create; A02–A06 full; Engine ComponentTraits SoftBody bit
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 

@@ -403,6 +403,20 @@ public static class RuntimeSceneExporter
                 $"rigidbody {(uint)body.Mode} {Fmt(body.Mass)} {Fmt(body.Restitution)} {Fmt(body.Friction)} " +
                 $"{Fmt(body.VelocityX)} {Fmt(body.VelocityY)} {Fmt(body.VelocityZ)}");
         }
+
+        // SB3 softbody: cloth grid + create params (no asset GUID in package yet).
+        // softbody <nx> <ny> <width> <height> <density> <rest_plane> <fix_flags>
+        //         <damping> <friction> <vradius> <gfactor> <iters> <wx> <wy> <wz>
+        var soft = entity.GetComponent<SoftBodyComponent>();
+        if (soft != null && soft.IsEnabled)
+        {
+            sb.AppendLine(
+                $"softbody {soft.Nx} {soft.Ny} {Fmt(soft.WidthM)} {Fmt(soft.HeightM)} " +
+                $"{Fmt(soft.AreaDensityKgM2)} {soft.RestPlane} {soft.FixFlags} " +
+                $"{Fmt(soft.DampingPerS)} {Fmt(soft.Friction)} {Fmt(soft.VertexRadiusM)} " +
+                $"{Fmt(soft.GravityFactor)} {soft.Iterations} " +
+                $"{Fmt(soft.WindWorldMpsX)} {Fmt(soft.WindWorldMpsY)} {Fmt(soft.WindWorldMpsZ)}");
+        }
     }
 
     /// <summary>

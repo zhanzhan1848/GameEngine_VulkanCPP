@@ -318,6 +318,31 @@ std::uint32_t PhysicsBodyGetTransform(std::uint64_t body, PlayerBodyPose* pose);
 std::uint32_t PhysicsInitialize(const void* settings_pod);
 std::uint32_t PhysicsSetRunning(std::uint32_t running);
 std::uint32_t PhysicsIsInitialized();
+// SoftBody SB3 ABI (Engine/Simulation/SoftBodyAbiV1.h) — POD mirrors for C ABI.
+struct SoftBodyClothGridV1 {
+    std::uint32_t size, version, nx, ny;
+    float width_m, height_m, area_density_kg_m2;
+    std::uint32_t rest_plane;
+    float origin_m[3];
+    float uniform_scale;
+    std::uint32_t fix_flags, reserved;
+};
+static_assert(sizeof(SoftBodyClothGridV1) == 56, "SoftBodyClothGridV1 ABI");
+struct SoftBodyDescV1 {
+    std::uint32_t size, version;
+    std::uint64_t asset;
+    std::uint32_t mode, flags;
+    float position_m[3];
+    float rotation_xyzw[4];
+    float damping_per_s, friction, vertex_radius_m, gravity_factor;
+    std::uint32_t iterations;
+};
+static_assert(sizeof(SoftBodyDescV1) == 72, "SoftBodyDescV1 ABI");
+std::uint32_t PhysicsSoftLoadClothGridV1(const SoftBodyClothGridV1* cook, std::uint64_t* out_asset);
+std::uint32_t PhysicsSoftReleaseAssetV1(std::uint64_t asset);
+std::uint32_t PhysicsSoftCreateV1(const SoftBodyDescV1* desc, std::uint64_t* out_handle);
+std::uint32_t PhysicsSoftRemoveV1(std::uint64_t soft_id);
+std::uint32_t PhysicsSoftSetWindWorldMpsV1(std::uint64_t soft_id, const float* wind_xyz);
 std::uint32_t NavigationHasAsset();
 void NavigationRemoveEntity(std::uint64_t entity);
 void GameplayRemoveEntity(std::uint32_t entity);
@@ -455,6 +480,14 @@ struct RuntimeEntity {
     std::uint32_t rb_mode = 1;          // 0=Static 1=Dynamic 2=Kinematic
     float rb_mass = 1.f, rb_restitution = 0.f, rb_friction = 0.5f;
     float rb_velocity[3]{0.f, 0.f, 0.f};
+    // SB3 softbody cloth grid + create params (see RuntimeSceneExporter softbody line).
+    bool has_softbody = false;
+    std::uint32_t soft_nx = 9, soft_ny = 9, soft_rest_plane = 0, soft_fix_flags = 1, soft_iterations = 5;
+    float soft_width = 0.8f, soft_height = 0.8f, soft_density = 0.3f;
+    float soft_damping = 0.1f, soft_friction = 0.2f, soft_vradius = 0.005f, soft_gfactor = 1.f;
+    float soft_wind[3]{0.f, 0.f, 0.f};
+    std::uint64_t soft_id = 0;
+    std::uint64_t soft_asset = 0;
     bool has_camera = false;
     std::uint32_t camera_projection = 0;
     float camera_fov_deg = 60.f;
@@ -1081,6 +1114,24 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
                 current.rb_mode = static_cast<std::uint32_t>(v[0]);
                 current.rb_mass = v[1]; current.rb_restitution = v[2]; current.rb_friction = v[3];
                 current.rb_velocity[0] = v[4]; current.rb_velocity[1] = v[5]; current.rb_velocity[2] = v[6];
+            }
+        }
+        else if (key == "softbody") {
+            // softbody <nx ny width height density rest_plane fix_flags
+            //          damping friction vradius gfactor iters wx wy wz>
+            float v[15];
+            if (ParseFloats(rest, v, 15)) {
+                current.has_softbody = true;
+                current.soft_nx = static_cast<std::uint32_t>(v[0]);
+                current.soft_ny = static_cast<std::uint32_t>(v[1]);
+                current.soft_width = v[2]; current.soft_height = v[3];
+                current.soft_density = v[4];
+                current.soft_rest_plane = static_cast<std::uint32_t>(v[5]);
+                current.soft_fix_flags = static_cast<std::uint32_t>(v[6]);
+                current.soft_damping = v[7]; current.soft_friction = v[8];
+                current.soft_vradius = v[9]; current.soft_gfactor = v[10];
+                current.soft_iterations = static_cast<std::uint32_t>(v[11]);
+                current.soft_wind[0] = v[12]; current.soft_wind[1] = v[13]; current.soft_wind[2] = v[14];
             }
         }
         else if (key == "audio") {
@@ -1967,7 +2018,7 @@ std::uint32_t InjectScene(RuntimeScene& scene,
     // 契约）——渲染与脚本 entity.position() 都能看到下落。
     bool any_physics = false;
     for (const auto& e : scene.entities)
-        any_physics = any_physics || e.has_collider || e.has_rigidbody || e.has_character;
+        any_physics = any_physics || e.has_collider || e.has_rigidbody || e.has_character || e.has_softbody;
     if (any_physics && (!append || !PhysicsIsInitialized())) {
         // 惰性初始化（编辑器同款缺省 POD：gravity(0,-9.81,0)/4096 体/单线程
         // 确定性/固定步长 1:60/子步 5——28 字节，布局与 PhysicsAPI 一致）。
@@ -2007,6 +2058,52 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                 if (strict) return 0;
             } else
                 run_physics = true;
+        }
+        if (e.has_softbody) {
+            SoftBodyClothGridV1 cook{};
+            cook.size = static_cast<std::uint32_t>(sizeof(SoftBodyClothGridV1));
+            cook.version = 1;
+            cook.nx = e.soft_nx; cook.ny = e.soft_ny;
+            cook.width_m = e.soft_width; cook.height_m = e.soft_height;
+            cook.area_density_kg_m2 = e.soft_density;
+            cook.rest_plane = e.soft_rest_plane;
+            cook.origin_m[0] = cook.origin_m[1] = cook.origin_m[2] = 0.f;
+            cook.uniform_scale = 1.f;
+            cook.fix_flags = e.soft_fix_flags;
+            std::uint64_t asset = 0;
+            if (PhysicsSoftLoadClothGridV1(&cook, &asset) == 0 || asset == 0) {
+                std::fprintf(stderr, "[player] softbody cook failed (entity '%s')\n", e.name.c_str());
+                if (strict) return 0;
+            } else {
+                SoftBodyDescV1 desc{};
+                desc.size = static_cast<std::uint32_t>(sizeof(SoftBodyDescV1));
+                desc.version = 1;
+                desc.asset = asset;
+                desc.mode = 1; // cloth
+                desc.position_m[0] = e.pos[0];
+                desc.position_m[1] = e.pos[1];
+                desc.position_m[2] = e.pos[2];
+                desc.rotation_xyzw[0] = 0.f; desc.rotation_xyzw[1] = 0.f;
+                desc.rotation_xyzw[2] = 0.f; desc.rotation_xyzw[3] = 1.f;
+                desc.damping_per_s = e.soft_damping;
+                desc.friction = e.soft_friction;
+                desc.vertex_radius_m = e.soft_vradius;
+                desc.gravity_factor = e.soft_gfactor;
+                desc.iterations = e.soft_iterations == 0 ? 5u : e.soft_iterations;
+                std::uint64_t soft = 0;
+                if (PhysicsSoftCreateV1(&desc, &soft) == 0 || soft == 0) {
+                    PhysicsSoftReleaseAssetV1(asset);
+                    std::fprintf(stderr, "[player] softbody create failed (entity '%s')\n", e.name.c_str());
+                    if (strict) return 0;
+                } else {
+                    e.soft_asset = asset;
+                    e.soft_id = soft;
+                    PhysicsSoftSetWindWorldMpsV1(soft, e.soft_wind);
+                    run_physics = true;
+                    std::fprintf(stderr, "[player] softbody created (entity '%s' soft=%llu)\n",
+                                 e.name.c_str(), static_cast<unsigned long long>(soft));
+                }
+            }
         }
         // character-animation S1：骨架/动画资源装载 + 播放组件挂载。
         // 资源 id 记回 RuntimeEntity（关闭场景时销毁）；蒙皮顶点数与 mesh 的
@@ -2935,6 +3032,8 @@ extern "C" int player_main(int argc, char** argv)
                 if (e.has_character) PhysicsCharacterRemoveEntity(e.engine_entity);
                 if (e.has_rigidbody) RemoveEntityRigidBody(e.engine_entity);
                 if (e.has_collider) RemoveEntityCollider(e.engine_entity);
+                if (e.soft_id != 0) PhysicsSoftRemoveV1(e.soft_id);
+                if (e.soft_asset != 0) PhysicsSoftReleaseAssetV1(e.soft_asset);
                 DestroyEntity(e.engine_entity);
             }
             PhysicsShutdown();

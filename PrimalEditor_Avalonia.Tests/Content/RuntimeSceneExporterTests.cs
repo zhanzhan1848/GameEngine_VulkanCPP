@@ -437,6 +437,26 @@ public sealed class RuntimeSceneExporterTests
     }
 
     [Fact]
+    public void Export_WritesSoftBodyLine()
+    {
+        using var fx = new Fixture();
+        fx.Rescan();
+
+        var scene = new Scene("SoftTest");
+        var entity = new GameEntity("banner");
+        entity.Components.Add(new Transform());
+        entity.Components.Add(SoftBodyComponent.FromPreset("hanging_sheet"));
+        var soft = entity.GetComponent<SoftBodyComponent>()!;
+        soft.WindWorldMpsZ = 3f;
+        soft.Iterations = 7;
+        scene.Entities.Add(entity);
+
+        var package = fx.ExportScene(scene);
+
+        Assert.Contains("softbody 9 9 0.8 0.8 0.3 0 1 0.1 0.2 0.005 1 7 0 0 3", package);
+    }
+
+    [Fact]
     public void Export_WritesAudioLine()
     {
         using var fx = new Fixture();
