@@ -69,9 +69,12 @@ jobs:
         id: meta
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Run P2 schema / receipt / dense-stream unit tests
+      - name: Run P2 schema / receipt / dense-stream / matrix unit tests
         run: |
-          python3 -m unittest Tools.RenderBaseline.test_p2_receipt Tools.RenderBaseline.test_p2_markers -v
+          python3 -m unittest \
+            Tools.RenderBaseline.test_p2_receipt \
+            Tools.RenderBaseline.test_p2_markers \
+            Tools.RenderBaseline.test_p2_matrix -v
 
       - name: Inject prepare faults (must all reject)
         run: |
@@ -79,13 +82,19 @@ jobs:
             --expected-sha "${{ steps.meta.outputs.sha }}" \
             --out "$RUNNER_TEMP/p2_fault_inject.json"
 
-      - name: Freeze dense-stream plan + dual-tree contract
+      - name: Freeze dense-stream plan + dual-tree contract + default policy
         run: |
           python3 -B Tools/RenderBaseline/run_p2_local.py \
             --out "$RUNNER_TEMP/p2-local" \
             --skip-faults
+          python3 -B Tools/RenderBaseline/run_p2_matrix.py \
+            --out "$RUNNER_TEMP/p2-matrix" \
+            --sha "${{ steps.meta.outputs.sha }}" \
+            --adapter "Apple M4 Pro"
           test -f "$RUNNER_TEMP/p2-local/dual_tree_contract.json"
           test -f "$RUNNER_TEMP/p2-local/dense_stream/dense_stream_plan.json"
+          test -f "$RUNNER_TEMP/p2-matrix/p2_matrix.json"
+          test -f Tools/RenderBaseline/fixtures/p2_default_policy.json
           python3 - <<'PY'
           import json, os
           from pathlib import Path
@@ -94,7 +103,12 @@ jobs:
           budget = json.loads(Path("Tools/RenderBaseline/fixtures/p2_budget_matrix.json").read_text())
           assert budget["budgets"][0]["staging_resident_mib_max"] == 64
           assert budget["budgets"][1]["staging_resident_mib_max"] == 32
-          print("dense_stream_plan_frozen ok")
+          policy = json.loads(Path("Tools/RenderBaseline/fixtures/p2_default_policy.json").read_text())
+          assert policy["switches"]["PRIMAL_P2_GEOMETRY_BATCH"]["default_effective"] == 0
+          assert policy["switches"]["PRIMAL_P2_DYNAMIC_UBO"]["default_effective"] == 0
+          matrix = json.loads(Path(os.environ["RUNNER_TEMP"], "p2-matrix/p2_matrix.json").read_text())
+          assert "pending_non_coherent" in matrix["pending"], matrix
+          print("dense_stream_plan_frozen + policy + matrix ok")
           PY
 
       - name: Build P2 expected matrix
@@ -198,6 +212,15 @@ jobs:
                       value=1.0,
                       status=MetricStatus.OK,
                   ),
+                  build_metric(
+                      metric="p2_matrix_policy_tests_passed",
+                      unit="count",
+                      source="test_p2_matrix",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                  ),
               ],
           }
           (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
@@ -214,6 +237,7 @@ jobs:
           path: |
             ${{ runner.temp }}/p2-prepare/**
             ${{ runner.temp }}/p2-local/**
+            ${{ runner.temp }}/p2-matrix/**
             ${{ runner.temp }}/p2_fault_inject.json
 
   p2-linux-software:
@@ -222,12 +246,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Dry-run dual-tree + A-group + fault inject
+      - name: Dry-run dual-tree + A-group + fault inject + matrix
         env:
           SHA: ${{ needs.p2-prepare.outputs.sha }}
         run: |
           OUT="$RUNNER_TEMP/p2-linux"
           python3 -B Tools/RenderBaseline/run_p2_local.py --out "$OUT"
+          python3 -B Tools/RenderBaseline/run_p2_matrix.py --out "$OUT/matrix" --sha "$SHA" --adapter "lavapipe"
           python3 - <<'PY'
           import json, os
           from pathlib import Path
@@ -235,7 +260,11 @@ jobs:
           assert summary["aggregate_status"] == "passed", summary
           assert summary["fault_inject"] == "passed", summary
           assert summary["sha"] == os.environ["SHA"], summary
+          matrix = json.loads(Path(os.environ["RUNNER_TEMP"], "p2-linux/matrix/p2_matrix_summary.json").read_text())
+          assert matrix["status"] == "passed", matrix
+          assert matrix["sha"] == os.environ["SHA"], matrix
           print("p2_local_dry_run_passed")
+          print("p2_matrix_dry_run_passed")
           PY
 
       # CPU P2.1/P2.3 gates. Both link Engine without ENABLE_VULKAN.
@@ -305,6 +334,15 @@ jobs:
                       value=1.0,
                       status=MetricStatus.OK,
                   ),
+                  build_metric(
+                      metric="p2_matrix_dry_run_passed",
+                      unit="count",
+                      source="run_p2_matrix.py",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                  ),
               ],
           }
           (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
@@ -313,7 +351,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: p2-linux-software-${{ needs.p2-prepare.outputs.sha }}
-          path: ${{ runner.temp }}/p2-linux-receipt/**
+          path: |
+            ${{ runner.temp }}/p2-linux-receipt/**
+            ${{ runner.temp }}/p2-linux/matrix/**
 
   p2-windows-gpu:
     needs: p2-prepare
@@ -332,7 +372,17 @@ jobs:
           from pathlib import Path
           from Tools.RenderBaseline.schema import build_metric, MetricStatus
           out = Path(os.environ["RUNNER_TEMP"]) / "p2-windows"
-          # P2.0: hardware timing lands with later milestones; emit explicit skip reason receipt.
+          from Tools.RenderBaseline import run_p2_matrix
+          out = Path(os.environ["RUNNER_TEMP"]) / "p2-windows"
+          # Honest pending: never fake GTX 1060 / non-coherent evidence.
+          matrix = run_p2_matrix.build_matrix(
+              sha=os.environ["SHA"],
+              dirty=False,
+              adapter="NVIDIA GeForce GTX 1060",
+              driver="pending",
+              have_non_coherent_evidence=False,
+          )
+          (out / "p2_matrix.json").write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
           receipt = {
               "schema_version": "1.0.0",
               "receipt_type": "run",
@@ -345,13 +395,13 @@ jobs:
                   "backend": "vulkan",
                   "adapter": "pending_hardware",
                   "driver": "pending",
-                  "scene": "p2_0_gate_placeholder",
+                  "scene": "p2_4_windows_pending",
                   "tier": "high",
-                  "workload": "release_timing_pending_p2_2",
+                  "workload": "release_timing_pending_gtx1060",
                   "run_id": "",
-                  "input_fingerprint": "sha256:p2_0_windows_placeholder",
-                  "artifact_fingerprint": "sha256:p2_0_windows_placeholder",
-                  "features": ["p2_windows_gate"],
+                  "input_fingerprint": "sha256:p2_4_windows_pending",
+                  "artifact_fingerprint": "sha256:p2_4_windows_pending",
+                  "features": ["p2_windows_gate", "honest_pending"],
                   "resolution": "n/a",
               },
               "metrics": [
@@ -363,12 +413,13 @@ jobs:
                       statistic="count",
                       value=1.0,
                       status=MetricStatus.OK,
-                      reason="P2.0 freeze only; live Release timing deferred to P2.2/P2.4",
+                      reason="pending_windows_gtx1060;pending_non_coherent; no fake hardware evidence",
                   ),
               ],
+              "pending": matrix["pending"],
           }
           (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-          print("windows gated placeholder receipt written")
+          print("windows honest pending receipt written", matrix["pending"])
           PY
       - uses: actions/upload-artifact@v4
         with:
@@ -432,3 +483,67 @@ jobs:
         with:
           name: p2-macos-gpu-${{ needs.p2-prepare.outputs.sha }}
           path: ${{ runner.temp }}/p2-macos/**
+
+  p2-aggregate:
+    needs: [p2-prepare, p2-linux-software]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm required software jobs and default policy
+        env:
+          SHA: ${{ needs.p2-prepare.outputs.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from Tools.RenderBaseline.schema import build_metric, MetricStatus
+          policy = json.loads(Path("Tools/RenderBaseline/fixtures/p2_default_policy.json").read_text())
+          assert policy["milestone"] == "P2.4"
+          assert policy["switches"]["PRIMAL_P2_GEOMETRY_BATCH"]["default_effective"] == 0
+          assert policy["switches"]["PRIMAL_P2_DYNAMIC_UBO"]["default_effective"] == 0
+          jobs = json.loads(Path("Tools/RenderBaseline/fixtures/p2_ci_jobs.json").read_text())
+          assert any(j["job"] == "p2-aggregate" for j in jobs["jobs"])
+          out = Path("/tmp/p2-aggregate")
+          out.mkdir(parents=True, exist_ok=True)
+          import os
+          receipt = {
+              "schema_version": "1.0.0",
+              "receipt_type": "run",
+              "job": "p2-aggregate",
+              "status": "passed",
+              "identity": {
+                  "phase": "P2",
+                  "sha": os.environ["SHA"],
+                  "os": "linux",
+                  "backend": "none",
+                  "adapter": "none",
+                  "driver": "n/a",
+                  "scene": "p2_4_aggregate",
+                  "tier": "high",
+                  "workload": "software_jobs_and_default_policy",
+                  "run_id": "",
+                  "input_fingerprint": "sha256:p2_4_aggregate",
+                  "artifact_fingerprint": "sha256:p2_4_aggregate",
+                  "features": ["p2_aggregate", "default_policy"],
+                  "resolution": "n/a",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="p2_software_jobs_passed",
+                      unit="count",
+                      source="render-p2-baseline.yml",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                      reason="prepare+linux-software required; hardware optional with honest pending",
+                  ),
+              ],
+          }
+          (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          print("p2_software_jobs_passed")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p2-aggregate-${{ needs.p2-prepare.outputs.sha }}
+          path: /tmp/p2-aggregate/**

@@ -1,0 +1,73 @@
+{
+  "schema_version": "2.0.0",
+  "phase": "P2",
+  "milestone": "P2.4",
+  "frozen_at": "2026-12-15",
+  "description": "Per-backend default enablement after P2.0–P2.3. Pilots remain opt-in until Release timing evidence clears §5.4 gates.",
+  "switches": {
+    "PRIMAL_P2_GEOMETRY_BATCH": {
+      "code": "G",
+      "default_requested": 0,
+      "default_effective": 0,
+      "adopt_when": "Release timing meets §5.4 G gate and hard correctness conditions stay green"
+    },
+    "PRIMAL_P2_DYNAMIC_UBO": {
+      "code": "U",
+      "default_requested": 0,
+      "default_effective": 0,
+      "adopt_when": "§4 quantitative gate met; otherwise keep slice capability with Stage-3 3-slot default"
+    }
+  },
+  "backends": [
+    {
+      "backend": "vulkan_moltenvk",
+      "role": "primary_delivery",
+      "g_default": "opt_in",
+      "u_default": "opt_in_capability_stage3_three_slot",
+      "sync_path_retained": true,
+      "notes": "M4 Pro correctness + unit/GPU pilot tests landed; Release A/A+A/B/B/A timing still required before expanding defaults"
+    },
+    {
+      "backend": "vulkan_windows_discrete",
+      "role": "primary_delivery",
+      "g_default": "opt_in",
+      "u_default": "opt_in_capability_stage3_three_slot",
+      "sync_path_retained": true,
+      "pending": ["pending_windows_gtx1060", "pending_non_coherent"],
+      "notes": "Same-SHA matrix entry required; do not sign non-coherent with unified-memory results"
+    },
+    {
+      "backend": "metal",
+      "role": "shared_code_non_regression_only",
+      "g_default": "disabled_keep_old_path",
+      "u_default": "disabled_keep_old_path",
+      "sync_path_retained": true
+    },
+    {
+      "backend": "d3d12",
+      "role": "shared_code_non_regression_only",
+      "g_default": "disabled_keep_old_path",
+      "u_default": "disabled_three_slot_dynamic_offset_zero",
+      "sync_path_retained": true,
+      "notes": "dynamicOffsets ignored; Stage 3 stays 3-slot"
+    },
+    {
+      "backend": "dawn",
+      "role": "shared_code_non_regression_only",
+      "g_default": "disabled_keep_old_path",
+      "u_default": "disabled_keep_old_path",
+      "sync_path_retained": true
+    }
+  ],
+  "timing_schedule": {
+    "release_no_validation": true,
+    "configs": ["A", "G", "U", "G+U"],
+    "aa_pairs": 2,
+    "abba_rounds": 2,
+    "absolute_gates_ms": {"cpu_p95": 1000.0, "gpu_p95": 30.0, "present_p95_slack": 0.005},
+    "baseline_diversion": {
+      "max_net_delta_ms_or_aa_swing": true,
+      "formula": "B - A <= max(0.5 ms, same-batch A/A swing); preserve A over-limit records"
+    }
+  }
+}

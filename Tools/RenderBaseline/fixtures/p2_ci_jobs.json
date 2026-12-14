@@ -1,26 +1,34 @@
 {
   "schema_version": "2.0.0",
   "phase": "P2",
-  "milestone": "P2.0",
+  "milestone": "P2.4",
   "jobs": [
     {
       "job": "p2-prepare",
       "required": true,
       "expected_os": "linux",
-      "required_evidence": ["p2_schema_fault_tests_passed", "dense_stream_plan_frozen"]
+      "required_evidence": [
+        "p2_schema_fault_tests_passed",
+        "dense_stream_plan_frozen",
+        "p2_matrix_policy_tests_passed"
+      ]
     },
     {
       "job": "p2-linux-software",
       "required": true,
       "expected_os": "linux",
-      "required_evidence": ["p2_local_dry_run_passed"]
+      "required_evidence": [
+        "p2_local_dry_run_passed",
+        "p2_matrix_dry_run_passed"
+      ]
     },
     {
       "job": "p2-windows-gpu",
       "required": false,
       "gated_by": "run_windows_gpu",
       "expected_os": "windows",
-      "required_evidence": ["p2_release_timing_or_skip_reason"]
+      "required_evidence": ["p2_release_timing_or_skip_reason"],
+      "honest_pending_keys": ["pending_windows_gtx1060", "pending_non_coherent"]
     },
     {
       "job": "p2-macos-gpu",
@@ -28,6 +36,12 @@
       "gated_by": "macos_runner_inventory",
       "expected_os": "macos",
       "required_evidence": ["p2_debug_a_or_skip_reason"]
+    },
+    {
+      "job": "p2-aggregate",
+      "required": true,
+      "expected_os": "linux",
+      "required_evidence": ["p2_software_jobs_passed"]
     }
   ]
 }

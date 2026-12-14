@@ -272,6 +272,19 @@ def _p2_jobs(
             "aa_status": "pending_aa",
             "reason": "Conditional self-hosted macOS MoltenVK Debug+Validation A-group",
         },
+        {
+            "job": "p2-aggregate",
+            "phase": "P2",
+            "required": True,
+            "routed": True,
+            "route_status": "routed",
+            "expected_os": "linux",
+            "expected_adapter_kind": "none",
+            "required_evidence": ["p2_software_jobs_passed"],
+            "qualification_status": "qualified",
+            "aa_status": "not_applicable",
+            "reason": "Require prepare+linux-software; optional hardware may honest-pending",
+        },
     ]
 
 
