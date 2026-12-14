@@ -1,7 +1,9 @@
 # SoftBody test kit
 
-Implements the SB0 baseline from `Docs/2026-12-14-soft-body-simulation-plan.md`
+Implements stages from `Docs/2026-12-14-soft-body-simulation-plan.md`
 (tracked copies live here because `/Docs/` is gitignored).
+
+See [STATUS.md](STATUS.md) for signed stages and tip SHAs.
 
 ## Frozen pins
 
@@ -25,17 +27,28 @@ python3 -m unittest discover -s Testing/SoftBody -p 'test_*.py' -v
 python3 Testing/SoftBody/check_dependency_boundary.py
 
 cmake -S . -B Darwin/SB0-Metal -DCMAKE_BUILD_TYPE=Debug \
-  -DPRIMAL_ISOLATED_OUTPUTS=ON -DPRIMAL_ENABLE_SOFT_BODY=OFF
+  -DPRIMAL_ISOLATED_OUTPUTS=ON -DENABLE_VULKAN=ON -DPRIMAL_ENABLE_SOFT_BODY=OFF
 cmake --build Darwin/SB0-Metal --parallel 8 --target \
   TestSoftBodySb0 TestPhysicsSimulation TestPhysicsJoints TestPhysicsCharacter
 ctest --test-dir Darwin/SB0-Metal -R '^(UnitSoftBodySb0|UnitPhysicsSimulation|UnitTestPhysicsJoints|UnitTestPhysicsCharacter)$' \
   --output-on-failure --no-tests=error
 ```
 
+## Local SB1 cook / world (when enabled)
+
+```bash
+cmake -S . -B Darwin/SB1-Metal -DCMAKE_BUILD_TYPE=Debug \
+  -DPRIMAL_ISOLATED_OUTPUTS=ON -DENABLE_VULKAN=ON -DPRIMAL_ENABLE_SOFT_BODY=ON
+cmake --build Darwin/SB1-Metal --parallel 8 --target \
+  TestSoftBodySb0 TestSoftBodyCook TestSoftBodyWorld
+ctest --test-dir Darwin/SB1-Metal -R '^UnitSoftBody' --output-on-failure --no-tests=error
+```
+
 ## Layout
 
 | Path | Role |
 |---|---|
+| `STATUS.md` | Signed stages + CI evidence |
 | `acceptance.json` | Case catalog (K/L/R/A/P/V/C/X) |
 | `baseline_cpu_matrix.json` | Existing physics ctests + SB0 variants |
 | `record_schema.json` | PSREC1 logical schema |

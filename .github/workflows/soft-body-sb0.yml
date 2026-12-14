@@ -72,8 +72,8 @@ jobs:
           cmake -S . -B build-soft-sb0-on -DCMAKE_BUILD_TYPE=Debug \
             -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
             -DPRIMAL_ENABLE_SOFT_BODY=ON
-          cmake --build build-soft-sb0-on --parallel 4 --target TestSoftBodySb0 TestSoftBodyCook
-          ctest --test-dir build-soft-sb0-on -R '^(UnitSoftBodySb0|UnitSoftBodyCook)$' \
+          cmake --build build-soft-sb0-on --parallel 4 --target TestSoftBodySb0 TestSoftBodyCook TestSoftBodyWorld
+          ctest --test-dir build-soft-sb0-on -R '^(UnitSoftBodySb0|UnitSoftBodyCook|UnitSoftBodyWorld)$' \
             --output-on-failure --no-tests=error
 
   # Windows / macOS self-hosted hardware matrices land with SB1+ / SB2-G.

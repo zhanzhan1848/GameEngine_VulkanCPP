@@ -1,0 +1,345 @@
+#include "SoftBodyRuntime.h"
+#include "SoftBodyCook.h"
+
+#include <cmath>
+#include <unordered_map>
+#include <vector>
+
+#if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
+#include <Jolt/Jolt.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/SoftBody/SoftBodyCreationSettings.h>
+#include <Jolt/Physics/SoftBody/SoftBodyMotionProperties.h>
+#include <Jolt/Physics/SoftBody/SoftBodySharedSettings.h>
+#endif
+
+namespace primal::simulation {
+
+soft_caps soft_capabilities()
+{
+    soft_caps caps{};
+#if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
+    caps.flags = 1u;
+    caps.backend = 1u; // jolt_cpu_xpbd
+    caps.modes = 1u;   // cloth
+    caps.contact_support = 1u;
+    caps.abi_version = 0;
+    caps.format_version = 0;
+    caps.max_instances = 64;
+    caps.max_vertices = 65536;
+    caps.max_constraints = 1u << 20;
+#else
+    caps.flags = 0u;
+#endif
+    return caps;
+}
+
+#if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
+
+namespace {
+
+struct soft_instance {
+    JPH::BodyID     body{};
+    JPH::RefConst<JPH::SoftBodySharedSettings> settings;
+    u64             reset_epoch{ 1 };
+    u64             completed_step{ 0 };
+    u32             vertex_count{ 0 };
+    u32             triangle_count{ 0 };
+    math::v3        wind_mps{ 0.f, 0.f, 0.f };
+    f32             density{ 0.3f };
+    std::vector<f32> rest_mass; // per-vertex for wind force
+};
+
+struct soft_registry {
+    JPH::PhysicsSystem* system{ nullptr };
+    std::unordered_map<u64, soft_instance> instances;
+    u64 next_id{ 1 };
+};
+
+soft_registry& reg()
+{
+    static soft_registry r;
+    return r;
+}
+
+JPH::Ref<JPH::SoftBodySharedSettings> build_shared(const soft_cooked_cloth& cooked)
+{
+    auto settings = JPH::Ref(new JPH::SoftBodySharedSettings);
+    settings->mVertices.resize(cooked.vertex_count);
+    for (u32 i = 0; i < cooked.vertex_count; ++i) {
+        JPH::SoftBodySharedSettings::Vertex& v = settings->mVertices[i];
+        v.mPosition = JPH::Float3(
+            cooked.positions_xyz_m[i * 3 + 0],
+            cooked.positions_xyz_m[i * 3 + 1],
+            cooked.positions_xyz_m[i * 3 + 2]);
+        v.mInvMass = cooked.inv_mass[i];
+    }
+    for (u32 t = 0; t < cooked.triangle_count; ++t) {
+        JPH::SoftBodySharedSettings::Face f;
+        f.mVertex[0] = cooked.triangles[t * 3 + 0];
+        f.mVertex[1] = cooked.triangles[t * 3 + 1];
+        f.mVertex[2] = cooked.triangles[t * 3 + 2];
+        settings->AddFace(f);
+    }
+    // Plan §8.2: stretch/shear compliance 0, bend distance compliance 0.001
+    JPH::SoftBodySharedSettings::VertexAttributes attrs(
+        /*compliance*/ 0.f,
+        /*shear*/ 0.f,
+        /*bend*/ 0.001f);
+    settings->CreateConstraints(&attrs, 1, JPH::SoftBodySharedSettings::EBendType::Distance);
+    settings->Optimize();
+    return settings;
+}
+
+void apply_wind(soft_instance& inst, f32 fixed_dt)
+{
+    if (!reg().system) return;
+    const math::v3 wind = inst.wind_mps;
+    const f32 wind_len2 = wind.x * wind.x + wind.y * wind.y + wind.z * wind.z;
+    if (wind_len2 <= 0.f) return;
+
+    JPH::BodyLockWrite lock(reg().system->GetBodyLockInterface(), inst.body);
+    if (!lock.Succeeded()) return;
+    JPH::Body& body = lock.GetBody();
+    auto* mp = static_cast<JPH::SoftBodyMotionProperties*>(body.GetMotionProperties());
+    if (!mp) return;
+
+    auto& verts = mp->GetVertices();
+    const JPH::SoftBodySharedSettings* settings = mp->GetSettings();
+    if (!settings) return;
+
+    constexpr f32 rho = 1.2f;
+    constexpr f32 Cd = 1.f;
+    const JPH::RMat44 com = body.GetCenterOfMassTransform();
+
+    for (const JPH::SoftBodySharedSettings::Face& face : settings->mFaces) {
+        const u32 i0 = face.mVertex[0];
+        const u32 i1 = face.mVertex[1];
+        const u32 i2 = face.mVertex[2];
+        if (i0 >= verts.size() || i1 >= verts.size() || i2 >= verts.size()) continue;
+
+        const JPH::RVec3 p0 = com * JPH::RVec3(verts[i0].mPosition);
+        const JPH::RVec3 p1 = com * JPH::RVec3(verts[i1].mPosition);
+        const JPH::RVec3 p2 = com * JPH::RVec3(verts[i2].mPosition);
+        const JPH::Vec3 e1 = JPH::Vec3(p1 - p0);
+        const JPH::Vec3 e2 = JPH::Vec3(p2 - p0);
+        JPH::Vec3 n = e1.Cross(e2);
+        const f32 twice_area = n.Length();
+        if (twice_area <= 1e-8f) continue;
+        n /= twice_area;
+        const f32 area = 0.5f * twice_area;
+
+        const JPH::Vec3 v0 = verts[i0].mVelocity;
+        const JPH::Vec3 v1 = verts[i1].mVelocity;
+        const JPH::Vec3 v2 = verts[i2].mVelocity;
+        const JPH::Vec3 v_avg = (v0 + v1 + v2) * (1.f / 3.f);
+        const JPH::Vec3 u = JPH::Vec3(wind.x, wind.y, wind.z) - v_avg;
+        const f32 un = u.Dot(n);
+        const JPH::Vec3 F = n * (0.5f * rho * Cd * area * un * std::fabs(un));
+        const JPH::Vec3 F_third = F * (1.f / 3.f);
+        const JPH::Vec3 F_local = com.GetRotation().Multiply3x3Transposed(F_third);
+
+        auto add_impulse = [&](u32 idx) {
+            if (verts[idx].mInvMass <= 0.f) return;
+            const f32 m = 1.f / verts[idx].mInvMass;
+            verts[idx].mVelocity += F_local * (fixed_dt / m);
+        };
+        add_impulse(i0);
+        add_impulse(i1);
+        add_impulse(i2);
+    }
+}
+
+} // namespace
+
+namespace soft_internal {
+
+void on_world_init(JPH::PhysicsSystem* system)
+{
+    reg() = soft_registry{};
+    reg().system = system;
+}
+
+void on_world_shutdown()
+{
+    if (reg().system) {
+        auto& bi = reg().system->GetBodyInterface();
+        for (auto& kv : reg().instances) {
+            if (!kv.second.body.IsInvalid()) {
+                bi.RemoveBody(kv.second.body);
+                bi.DestroyBody(kv.second.body);
+            }
+        }
+    }
+    reg() = soft_registry{};
+}
+
+void on_fixed_step_begin(f32 fixed_dt)
+{
+    for (auto& kv : reg().instances) {
+        apply_wind(kv.second, fixed_dt);
+    }
+}
+
+void on_fixed_step_end()
+{
+    for (auto& kv : reg().instances) {
+        ++kv.second.completed_step;
+    }
+}
+
+} // namespace soft_internal
+
+soft_result soft_create_cloth(const soft_cloth_create_desc& desc, soft_id& out)
+{
+    out = {};
+    if (!reg().system) return soft_result::unavailable;
+    if (!desc.cooked || desc.cooked->vertex_count == 0) return soft_result::invalid_argument;
+    if (desc.iterations == 0) return soft_result::invalid_argument;
+
+    JPH::RefConst<JPH::SoftBodySharedSettings> shared = build_shared(*desc.cooked);
+    JPH::Quat rot(
+        desc.rotation_xyzw[0], desc.rotation_xyzw[1],
+        desc.rotation_xyzw[2], desc.rotation_xyzw[3]);
+    if (!rot.IsNormalized()) {
+        rot = rot.Normalized();
+    }
+    JPH::SoftBodyCreationSettings create(
+        shared,
+        JPH::RVec3(desc.position_m.x, desc.position_m.y, desc.position_m.z),
+        rot,
+        layers::kSoftBody);
+    create.mNumIterations = desc.iterations;
+    create.mLinearDamping = desc.damping_per_s;
+    create.mFriction = desc.friction;
+    create.mVertexRadius = desc.vertex_radius_m;
+    create.mGravityFactor = desc.gravity_factor;
+    create.mUpdatePosition = desc.update_com_position;
+    create.mAllowSleeping = false; // deterministic baselines
+    create.mMakeRotationIdentity = true;
+
+    const JPH::BodyID bid = reg().system->GetBodyInterface().CreateAndAddSoftBody(
+        create, JPH::EActivation::Activate);
+    if (bid.IsInvalid()) return soft_result::solver_error;
+
+    soft_instance inst{};
+    inst.body = bid;
+    inst.settings = shared;
+    inst.vertex_count = desc.cooked->vertex_count;
+    inst.triangle_count = desc.cooked->triangle_count;
+    inst.rest_mass = desc.cooked->mass_kg;
+    const u64 id = reg().next_id++;
+    reg().instances.emplace(id, std::move(inst));
+    out.value = id;
+    return soft_result::ok;
+}
+
+soft_result soft_remove(soft_id id)
+{
+    auto it = reg().instances.find(id.value);
+    if (it == reg().instances.end()) return soft_result::stale_handle;
+    if (reg().system && !it->second.body.IsInvalid()) {
+        auto& bi = reg().system->GetBodyInterface();
+        bi.RemoveBody(it->second.body);
+        bi.DestroyBody(it->second.body);
+    }
+    reg().instances.erase(it);
+    return soft_result::ok;
+}
+
+soft_result soft_set_wind_world_mps(soft_id id, const math::v3& wind_mps)
+{
+    auto it = reg().instances.find(id.value);
+    if (it == reg().instances.end()) return soft_result::stale_handle;
+    it->second.wind_mps = wind_mps;
+    return soft_result::ok;
+}
+
+soft_result soft_get_state(soft_id id, soft_state& out)
+{
+    out = {};
+    auto it = reg().instances.find(id.value);
+    if (it == reg().instances.end()) return soft_result::stale_handle;
+    if (!reg().system) return soft_result::unavailable;
+
+    JPH::BodyLockRead lock(reg().system->GetBodyLockInterface(), it->second.body);
+    if (!lock.Succeeded()) return soft_result::busy;
+    const JPH::Body& body = lock.GetBody();
+    const auto* mp = static_cast<const JPH::SoftBodyMotionProperties*>(body.GetMotionProperties());
+    if (!mp) return soft_result::solver_error;
+
+    out.reset_epoch = it->second.reset_epoch;
+    out.completed_step = it->second.completed_step;
+    out.vertex_count = it->second.vertex_count;
+    out.triangle_count = it->second.triangle_count;
+    out.flags = body.IsActive() ? 0u : 1u;
+
+    const JPH::RMat44 com = body.GetCenterOfMassTransform();
+    math::v3 bmin{ 1e30f, 1e30f, 1e30f };
+    math::v3 bmax{ -1e30f, -1e30f, -1e30f };
+    for (const auto& v : mp->GetVertices()) {
+        const JPH::RVec3 p = com * JPH::RVec3(v.mPosition);
+        bmin.x = std::min(bmin.x, f32(p.GetX()));
+        bmin.y = std::min(bmin.y, f32(p.GetY()));
+        bmin.z = std::min(bmin.z, f32(p.GetZ()));
+        bmax.x = std::max(bmax.x, f32(p.GetX()));
+        bmax.y = std::max(bmax.y, f32(p.GetY()));
+        bmax.z = std::max(bmax.z, f32(p.GetZ()));
+    }
+    out.aabb_min_m = bmin;
+    out.aabb_max_m = bmax;
+    return soft_result::ok;
+}
+
+soft_result soft_copy_positions(soft_id id, f32* xyz_world_m, u32 capacity_vertices,
+                                u32* required_vertices)
+{
+    auto it = reg().instances.find(id.value);
+    if (it == reg().instances.end()) return soft_result::stale_handle;
+    if (required_vertices) *required_vertices = it->second.vertex_count;
+    if (!xyz_world_m || capacity_vertices == 0) {
+        return soft_result::ok;
+    }
+    if (capacity_vertices < it->second.vertex_count) return soft_result::buffer_too_small;
+    if (!reg().system) return soft_result::unavailable;
+
+    JPH::BodyLockRead lock(reg().system->GetBodyLockInterface(), it->second.body);
+    if (!lock.Succeeded()) return soft_result::busy;
+    const JPH::Body& body = lock.GetBody();
+    const auto* mp = static_cast<const JPH::SoftBodyMotionProperties*>(body.GetMotionProperties());
+    if (!mp) return soft_result::solver_error;
+
+    const JPH::RMat44 com = body.GetCenterOfMassTransform();
+    const auto& verts = mp->GetVertices();
+    for (u32 i = 0; i < it->second.vertex_count; ++i) {
+        const JPH::RVec3 p = com * JPH::RVec3(verts[i].mPosition);
+        xyz_world_m[i * 3 + 0] = f32(p.GetX());
+        xyz_world_m[i * 3 + 1] = f32(p.GetY());
+        xyz_world_m[i * 3 + 2] = f32(p.GetZ());
+    }
+    return soft_result::ok;
+}
+
+#else // !PRIMAL_ENABLE_SOFT_BODY
+
+namespace soft_internal {
+void on_world_init(JPH::PhysicsSystem*) {}
+void on_world_shutdown() {}
+void on_fixed_step_begin(f32) {}
+void on_fixed_step_end() {}
+} // namespace soft_internal
+
+soft_result soft_create_cloth(const soft_cloth_create_desc&, soft_id& out)
+{
+    out = {};
+    return soft_result::unavailable;
+}
+soft_result soft_remove(soft_id) { return soft_result::unavailable; }
+soft_result soft_set_wind_world_mps(soft_id, const math::v3&) { return soft_result::unavailable; }
+soft_result soft_get_state(soft_id, soft_state&) { return soft_result::unavailable; }
+soft_result soft_copy_positions(soft_id, f32*, u32, u32*) { return soft_result::unavailable; }
+
+#endif
+
+} // namespace primal::simulation

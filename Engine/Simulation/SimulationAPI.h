@@ -19,7 +19,8 @@ constexpr u32 kDynamic  = 1;
 constexpr u32 kDebris   = 2;
 constexpr u32 kTrigger  = 3;
 constexpr u32 kParticle = 4;   // 刚体化粒子(P2):碰世界、不碰同类(自碰关,路线图 P3+)
-constexpr u32 kCount    = 5;
+constexpr u32 kSoftBody = 5;   // SB1: cloth/volume; collide static/dynamic only
+constexpr u32 kCount    = 6;
 
 // broadphase 层数：static 类（static/trigger 归 0）与 moving 类（dynamic/debris 归 1）
 constexpr u32 kBroadPhaseStatic = 0;
@@ -210,5 +211,53 @@ struct soft_caps {
 };
 
 soft_caps soft_capabilities();
+
+// ---- Soft-body runtime (SB1; requires initialized world + PRIMAL_ENABLE_SOFT_BODY) ----
+enum class soft_result : u32 {
+    ok = 0,
+    unavailable,
+    unsupported,
+    invalid_argument,
+    bad_asset,
+    stale_handle,
+    busy,
+    buffer_too_small,
+    not_ready,
+    solver_error,
+};
+
+struct soft_id { u64 value{ 0 }; };
+
+struct soft_cooked_cloth; // SoftBodyCook.h
+
+struct soft_cloth_create_desc {
+    soft_cooked_cloth const* cooked{ nullptr }; // SoftBodyCook.h
+    math::v3 position_m{ 0.f, 0.f, 0.f };
+    f32 rotation_xyzw[4]{ 0.f, 0.f, 0.f, 1.f };
+    f32 damping_per_s{ 0.1f };
+    f32 friction{ 0.2f };
+    f32 vertex_radius_m{ 0.005f };
+    f32 gravity_factor{ 1.f };
+    u32 iterations{ 5 };
+    bool update_com_position{ false }; // fixed cloth: false (plan §5.1)
+};
+
+struct soft_state {
+    u64 reset_epoch{ 0 };
+    u64 completed_step{ 0 };
+    u32 vertex_count{ 0 };
+    u32 triangle_count{ 0 };
+    math::v3 aabb_min_m{};
+    math::v3 aabb_max_m{};
+    u32 flags{ 0 }; // bit0 sleeping
+};
+
+soft_result soft_create_cloth(const soft_cloth_create_desc& desc, soft_id& out);
+soft_result soft_remove(soft_id id);
+soft_result soft_set_wind_world_mps(soft_id id, const math::v3& wind_mps);
+soft_result soft_get_state(soft_id id, soft_state& out);
+// Copy world-space xyz. Pass xyz=nullptr, capacity=0 to query required vertex count.
+soft_result soft_copy_positions(soft_id id, f32* xyz_world_m, u32 capacity_vertices,
+                                u32* required_vertices);
 
 } // namespace primal::simulation

@@ -23,3 +23,10 @@ target_include_directories(TestSoftBodyCook PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyCook PRIVATE Engine)
 add_test(NAME UnitSoftBodyCook COMMAND TestSoftBodyCook)
+
+# SoftBody SB1 — world create/step/wind/snapshot (K02/K03 lite).
+add_executable(TestSoftBodyWorld TestSoftBodyWorld.cpp)
+target_include_directories(TestSoftBodyWorld PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyWorld PRIVATE Engine)
+add_test(NAME UnitSoftBodyWorld COMMAND TestSoftBodyWorld)

@@ -1,5 +1,6 @@
 #include "PhysicsWorld.h"
 #include "ShapeFactory.h"
+#include "SoftBodyRuntime.h"
 #include "Fluid/LiquidSolver.h"
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
@@ -391,6 +392,7 @@ bool initialize(const settings& s)
     ws.bodies = body_entity_map{};
     ws.running = false;
     ws.initialized = true;
+    soft_internal::on_world_init(ws.system.get());
 
     PRIMAL_LOG_STREAM(Info, "Simulation")
         << "initialized: gravity=(" << s.gravity.x << "," << s.gravity.y << "," << s.gravity.z
@@ -402,6 +404,9 @@ void shutdown()
 {
     world_state& ws = state();
     if (!ws.initialized) return;
+
+    // Soft bodies must leave the system before PhysicsSystem is destroyed.
+    soft_internal::on_world_shutdown();
 
     // Jolt 顺序：先销毁 PhysicsSystem（其 body 池引用 factory 注册的类型），再拆 factory。
     ws.characters.clear();
@@ -524,7 +529,9 @@ void step(f32 host_dt)
         prepare_hierarchy(bi, bindings);
         characters_apply_intents(ws);   // physics S2：角色意图 → 速度（子步前）
         apply_water_forces(ws);
+        soft_internal::on_fixed_step_begin(ws.cfg.fixed_dt);
         ws.system->Update(ws.cfg.fixed_dt, 1, ws.temp.get(), ws.jobs);
+        soft_internal::on_fixed_step_end();
         publish_hierarchy(bi, bindings, true);
         characters_probe_stuck(ws, ws.cfg.fixed_dt);
     }
@@ -540,7 +547,9 @@ void step_once()
     auto& bi = ws.system->GetBodyInterfaceNoLock();
     prepare_hierarchy(bi, bindings);
     apply_water_forces(ws);
+    soft_internal::on_fixed_step_begin(ws.cfg.fixed_dt);
     ws.system->Update(ws.cfg.fixed_dt, 1, ws.temp.get(), ws.jobs);
+    soft_internal::on_fixed_step_end();
     publish_hierarchy(bi, bindings, true);
     sync_independent_transforms(ws);
 }

@@ -15,9 +15,10 @@ bool can_collide(u32 a, u32 b)
     // static vs dynamic/trigger：碰；static vs debris：不碰（碎屑只与场景碰）
     // dynamic vs trigger：碰（触发器事件）；dynamic vs debris：碰
     // debris vs trigger：碰；无其余
-    if (lo == kStatic)  return hi == kDynamic || hi == kTrigger || hi == kParticle;
-    if (lo == kDynamic) return hi == kDebris || hi == kTrigger || hi == kParticle;
-    // kParticle:只与 static/dynamic 碰(上方已列),与 debris/trigger 及同层不碰
+    // kSoftBody：碰 static/dynamic；不碰 debris/trigger/particle/同类（计划 §5.3）
+    if (lo == kStatic)  return hi == kDynamic || hi == kTrigger || hi == kParticle || hi == kSoftBody;
+    if (lo == kDynamic) return hi == kDebris || hi == kTrigger || hi == kParticle || hi == kSoftBody;
+    // kParticle:只与 static/dynamic 碰(上方已列),与 debris/trigger/soft 及同层不碰
     if (lo == kDebris)  return hi == kTrigger;
     return false;
 }
@@ -30,6 +31,8 @@ u32 broad_phase_layer_for(u32 object_layer)
             return kBroadPhaseStatic;
         case kDynamic:
         case kDebris:
+        case kSoftBody:
+        case kParticle:
         default:
             return kBroadPhaseMoving;
     }
