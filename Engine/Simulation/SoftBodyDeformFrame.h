@@ -54,6 +54,15 @@ soft_deform_error soft_deform_build(
     const f32* uvs_or_null, // if null, generate grid UV from first triangle AABB
     soft_deform_frame& out);
 
+// Expand sim positions through a display←sim index map (UV seams / weld groups).
+// display_to_sim[i] = sim vertex index for display vertex i.
+soft_deform_error soft_deform_expand_from_sim(
+    const f32* sim_positions_xyz, u32 sim_vertex_count,
+    const u32* display_to_sim, u32 display_vertex_count,
+    const u32* display_triangles, u32 triangle_count,
+    const f32* display_uvs,
+    soft_deform_frame& out);
+
 // Pack/unpack helpers (also invoked by soft_deform_build).
 void soft_deform_pack(soft_deform_frame& frame);
 soft_deform_error soft_deform_unpack(soft_deform_frame& frame);

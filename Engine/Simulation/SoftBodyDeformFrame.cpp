@@ -212,6 +212,30 @@ soft_deform_error soft_deform_build(
     return soft_deform_error::ok;
 }
 
+soft_deform_error soft_deform_expand_from_sim(
+    const f32* sim_positions_xyz, u32 sim_vertex_count,
+    const u32* display_to_sim, u32 display_vertex_count,
+    const u32* display_triangles, u32 triangle_count,
+    const f32* display_uvs,
+    soft_deform_frame& out)
+{
+    if (!sim_positions_xyz || !display_to_sim || !display_triangles || !display_uvs)
+        return soft_deform_error::invalid_argument;
+    if (sim_vertex_count == 0 || display_vertex_count == 0 || triangle_count == 0)
+        return soft_deform_error::invalid_argument;
+
+    std::vector<f32> display_pos(display_vertex_count * 3u);
+    for (u32 i = 0; i < display_vertex_count; ++i) {
+        const u32 s = display_to_sim[i];
+        if (s >= sim_vertex_count) return soft_deform_error::invalid_argument;
+        display_pos[i * 3 + 0] = sim_positions_xyz[s * 3 + 0];
+        display_pos[i * 3 + 1] = sim_positions_xyz[s * 3 + 1];
+        display_pos[i * 3 + 2] = sim_positions_xyz[s * 3 + 2];
+    }
+    return soft_deform_build(display_pos.data(), display_vertex_count,
+                             display_triangles, triangle_count, display_uvs, out);
+}
+
 soft_deform_error soft_deform_encode_replay(const soft_deform_frame& frame,
                                            std::vector<u8>& out_bytes)
 {

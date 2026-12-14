@@ -93,6 +93,34 @@ static void test_r01_roundtrip()
     CHECK(soft_deform_decode_replay(blob.data(), u32(blob.size()), bad) == soft_deform_error::bad_magic);
 }
 
+static void test_uv_seam_weld_map()
+{
+    // Two display verts share one sim vertex (UV seam); positions must match ≤0.1 mm.
+    // Sim: 3 verts forming one triangle. Display: 4 verts — seam duplicates sim v1.
+    const f32 sim[] = {
+        0.f, 0.f, 0.f,
+        1.f, 0.f, 0.f,
+        0.f, 1.f, 0.f,
+    };
+    const u32 map[] = { 0, 1, 2, 1 }; // display v3 welds to sim v1
+    const f32 uv[] = {
+        0.f, 0.f,
+        0.5f, 0.f,
+        0.f, 1.f,
+        1.f, 0.f, // other UV island for same sim point
+    };
+    const u32 tri[] = { 0, 1, 2, 0, 3, 2 };
+
+    soft_deform_frame frame{};
+    CHECK(soft_deform_expand_from_sim(sim, 3, map, 4, tri, 2, uv, frame) == soft_deform_error::ok);
+    const f32 dx = frame.positions_xyz[1 * 3 + 0] - frame.positions_xyz[3 * 3 + 0];
+    const f32 dy = frame.positions_xyz[1 * 3 + 1] - frame.positions_xyz[3 * 3 + 1];
+    const f32 dz = frame.positions_xyz[1 * 3 + 2] - frame.positions_xyz[3 * 3 + 2];
+    CHECK(std::sqrt(dx * dx + dy * dy + dz * dz) <= 0.0001f);
+    CHECK(std::fabs(frame.uvs[1 * 2 + 0] - 0.5f) < 1e-6f);
+    CHECK(std::fabs(frame.uvs[3 * 2 + 0] - 1.f) < 1e-6f); // UV differs across seam
+}
+
 static void test_synthetic_bend()
 {
     // Three-frame bend: flat → fold → recover (positions only).
@@ -119,6 +147,7 @@ static void test_synthetic_bend()
 int main()
 {
     test_r01_roundtrip();
+    test_uv_seam_weld_map();
     test_synthetic_bend();
     if (g_fails) {
         std::printf("TestSoftBodyDeformFrame FAILED (%d)\n", g_fails);
