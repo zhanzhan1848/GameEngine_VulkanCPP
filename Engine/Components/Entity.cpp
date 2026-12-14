@@ -9,6 +9,7 @@
 #include "Material.h"
 #include "Light.h"
 #include "Camera.h"
+#include "SoftBody.h"
 
 namespace primal::game_entity {
 
@@ -156,6 +157,11 @@ namespace primal::game_entity {
 		{
 			camera::component cc{ camera::camera_component_id{id} };
 			camera::remove(cc);
+		}
+		if (mask & bit_mask(component_bit::SoftBody))
+		{
+			softbody::component sc{ softbody::softbody_component_id{id} };
+			softbody::remove(sc);
 		}
 		// Transform is always removed last since other components may reference it
 		if (mask & bit_mask(component_bit::Transform))

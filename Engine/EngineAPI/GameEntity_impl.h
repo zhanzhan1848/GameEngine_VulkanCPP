@@ -15,6 +15,7 @@
 #include "Components/Collider.h"
 #include "Components/RigidBody.h"
 #include "Components/AnimationPlayer.h"
+#include "Components/SoftBody.h"
 
 namespace primal {
 
@@ -31,6 +32,7 @@ template<> struct component_init_info<component::Camera>        { using type = c
 template<> struct component_init_info<component::Collider>      { using type = collider::init_info; };
 template<> struct component_init_info<component::RigidBody>     { using type = rigidbody::init_info; };
 template<> struct component_init_info<component::AnimationPlayer> { using type = animation_player::init_info; };
+template<> struct component_init_info<component::SoftBody>     { using type = softbody::init_info; };
 
 namespace game_entity {
 
@@ -58,6 +60,8 @@ template<typename T>
         return primal::rigidbody::component{ primal::rigidbody::rigidbody_component_id{_id} };
     } else if constexpr (std::is_same_v<T, component::AnimationPlayer>) {
         return primal::animation_player::component{ primal::animation_player::animation_player_component_id{_id} };
+    } else if constexpr (std::is_same_v<T, component::SoftBody>) {
+        return primal::softbody::component{ primal::softbody::softbody_component_id{_id} };
     }
 }
 
@@ -110,6 +114,10 @@ void entity::Add(const typename component_init_info<T>::type& info) {
         auto c = animation_player::create(info, *this);
         assert(c.is_valid());
         set_component_bit(_id, static_cast<u8>(component_bit::AnimationPlayer));
+    } else if constexpr (std::is_same_v<T, component::SoftBody>) {
+        auto c = softbody::create(info, *this);
+        assert(c.is_valid());
+        set_component_bit(_id, static_cast<u8>(component_bit::SoftBody));
     }
 }
 
@@ -160,6 +168,10 @@ void entity::Remove() {
         animation_player::component ac{ animation_player::animation_player_component_id{_id} };
         animation_player::remove(ac);
         clear_component_bit(_id, static_cast<u8>(component_bit::AnimationPlayer));
+    } else if constexpr (std::is_same_v<T, component::SoftBody>) {
+        softbody::component sc{ softbody::softbody_component_id{_id} };
+        softbody::remove(sc);
+        clear_component_bit(_id, static_cast<u8>(component_bit::SoftBody));
     }
 }
 

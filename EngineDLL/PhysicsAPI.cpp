@@ -18,6 +18,7 @@
 #include "ParticleFX/host/BudgetManager.h"
 #include "Components/Collider.h"
 #include "Components/RigidBody.h"
+#include "Components/SoftBody.h"
 #include "Components/Entity.h"
 #include "Components/Transform.h"
 #include "Components/AnimationPlayer.h"
@@ -37,6 +38,7 @@ namespace id = primal::id;
 namespace game_entity = primal::game_entity;
 namespace collider = primal::collider;
 namespace rigidbody = primal::rigidbody;
+namespace softbody = primal::softbody;
 
 // ---------------------------------------------------------------------------
 // POD ABI 镜像（只许用 C 标量数组，不用 math::v3 —— 后者按 SIMD 对齐）
@@ -845,6 +847,61 @@ EDITOR_INTERFACE u32 PhysicsSoftSetWindWorldMpsV1(u64 soft_id, const f32* wind_x
     const math::v3 w{ wind_xyz[0], wind_xyz[1], wind_xyz[2] };
     return simulation::soft_set_wind_world_mps(simulation::soft_id{ soft_id }, w)
         == simulation::soft_result::ok ? 1u : 0u;
+}
+
+// Bind / create soft on an entity (single path vs free PhysicsSoftCreateV1).
+EDITOR_INTERFACE u32 AddEntitySoftBodyV1(id::id_type entity_id, u64 soft_id, u64 asset_id, u32 mode)
+{
+    if (!primal::id::is_valid(entity_id) || soft_id == 0) return 0;
+    game_entity::entity e{ game_entity::entity_id{ entity_id } };
+    if (!e.is_valid() || e.Has<primal::component::SoftBody>()) return 0;
+
+    softbody::init_info info{};
+    info.soft_id = soft_id;
+    info.asset_id = asset_id;
+    info.mode = mode == 0 ? 1u : mode;
+    e.Add<primal::component::SoftBody>(info);
+    return 1;
+}
+
+EDITOR_INTERFACE u32 RemoveEntitySoftBodyV1(id::id_type entity_id)
+{
+    if (!primal::id::is_valid(entity_id)) return 0;
+    game_entity::entity e{ game_entity::entity_id{ entity_id } };
+    if (!e.is_valid() || !e.Has<primal::component::SoftBody>()) return 0;
+    e.Remove<primal::component::SoftBody>();
+    return 1;
+}
+
+EDITOR_INTERFACE u32 AddEntitySoftBodyFromGridV1(id::id_type entity_id,
+                                                const SoftBodyClothGridV1* cook,
+                                                SoftBodyDescV1* desc)
+{
+    if (!cook || !desc || !primal::id::is_valid(entity_id)) return 0;
+    game_entity::entity e{ game_entity::entity_id{ entity_id } };
+    if (!e.is_valid() || e.Has<primal::component::SoftBody>()) return 0;
+
+    u64 asset = 0;
+    if (!PhysicsSoftLoadClothGridV1(cook, &asset) || asset == 0) return 0;
+    desc->asset = asset;
+    if (desc->size != sizeof(SoftBodyDescV1)) desc->size = sizeof(SoftBodyDescV1);
+    if (desc->version == 0) desc->version = 1;
+    if ((desc->mode & 1u) == 0) desc->mode = 1;
+    if (desc->iterations == 0) desc->iterations = 5;
+
+    u64 soft = 0;
+    if (!PhysicsSoftCreateV1(desc, &soft) || soft == 0)
+    {
+        PhysicsSoftReleaseAssetV1(asset);
+        return 0;
+    }
+    if (!AddEntitySoftBodyV1(entity_id, soft, asset, desc->mode))
+    {
+        PhysicsSoftRemoveV1(soft);
+        PhysicsSoftReleaseAssetV1(asset);
+        return 0;
+    }
+    return 1;
 }
 
 } // extern "C"
