@@ -6,11 +6,11 @@ from typing import Any, Dict, List, Optional
 
 from Tools.RenderBaseline.schema import SCHEMA_VERSION
 
-VALID_BASELINE_PHASES = ("P0", "P1", "both")
+VALID_BASELINE_PHASES = ("P0", "P1", "P2", "both", "all")
 
 
 def normalize_baseline_phase(phase: str | None) -> str:
-    """Normalize workflow/local phase input to P0 | P1 | both."""
+    """Normalize workflow/local phase input to P0 | P1 | P2 | both | all."""
     if phase is None:
         return "both"
     value = str(phase).strip()
@@ -22,11 +22,15 @@ def normalize_baseline_phase(phase: str | None) -> str:
 
 
 def phase_includes_p0(phase: str | None) -> bool:
-    return normalize_baseline_phase(phase) in ("P0", "both")
+    return normalize_baseline_phase(phase) in ("P0", "both", "all")
 
 
 def phase_includes_p1(phase: str | None) -> bool:
-    return normalize_baseline_phase(phase) in ("P1", "both")
+    return normalize_baseline_phase(phase) in ("P1", "both", "all")
+
+
+def phase_includes_p2(phase: str | None) -> bool:
+    return normalize_baseline_phase(phase) in ("P2", "all")
 
 
 def classify_macos_runner_inventory(
@@ -210,6 +214,67 @@ def _p1_jobs(
     ]
 
 
+def _p2_jobs(
+    *,
+    macos_route_status: str,
+    windows_gpu_available: bool,
+) -> List[Dict[str, Any]]:
+    return [
+        {
+            "job": "p2-prepare",
+            "phase": "P2",
+            "required": True,
+            "routed": True,
+            "route_status": "routed",
+            "expected_os": "linux",
+            "expected_adapter_kind": "none",
+            "required_evidence": ["p2_schema_fault_tests_passed", "dense_stream_plan_frozen"],
+            "qualification_status": "qualified",
+            "aa_status": "not_applicable",
+            "reason": "P2.0 schema/parser fault injection and dense-stream plan freeze on fixed SHA",
+        },
+        {
+            "job": "p2-linux-software",
+            "phase": "P2",
+            "required": True,
+            "routed": True,
+            "route_status": "routed",
+            "expected_os": "linux",
+            "expected_adapter_kind": "none",
+            "required_evidence": ["p2_local_dry_run_passed"],
+            "qualification_status": "software_only",
+            "aa_status": "not_applicable_software",
+            "reason": "Hosted Ubuntu dry-run of dual-tree contract, A-group wrapper, and fault inject",
+        },
+        {
+            "job": "p2-windows-gpu",
+            "phase": "P2",
+            "required": bool(windows_gpu_available),
+            "routed": bool(windows_gpu_available),
+            "route_status": "routed" if windows_gpu_available else "skipped_not_requested",
+            "expected_os": "windows",
+            "expected_adapter_kind": "hardware",
+            "required_evidence": ["p2_release_timing_or_skip_reason"],
+            "qualification_status": "pending_aa" if windows_gpu_available else "pending_runner",
+            "aa_status": "pending_aa",
+            "reason": "Optional Windows discrete GPU Release timing / non-coherent path (gated)",
+        },
+        {
+            "job": "p2-macos-gpu",
+            "phase": "P2",
+            "required": macos_route_status == "routed",
+            "routed": macos_route_status == "routed",
+            "route_status": macos_route_status,
+            "expected_os": "macos",
+            "expected_adapter_kind": "hardware",
+            "required_evidence": ["p2_debug_a_or_skip_reason"],
+            "qualification_status": "pending_aa" if macos_route_status == "routed" else "pending_runner",
+            "aa_status": "pending_aa",
+            "reason": "Conditional self-hosted macOS MoltenVK Debug+Validation A-group",
+        },
+    ]
+
+
 def build_expected_matrix(
     *,
     sha: str,
@@ -223,6 +288,7 @@ def build_expected_matrix(
 
     baseline_phase defaults to P0 so existing P0 callers keep a P0-only matrix.
     CI push/dispatch that wants P1 software+optional hardware should pass baseline_phase='both' or 'P1'.
+    Pass 'P2' or 'all' to include P2.0 freeze jobs.
     """
     phase = normalize_baseline_phase(baseline_phase)
     jobs: List[Dict[str, Any]] = []
@@ -240,6 +306,13 @@ def build_expected_matrix(
                 macos_route_status=macos_route_status,
                 windows_gpu_available=windows_gpu_available,
                 webgpu_browser_available=webgpu_browser_available,
+            )
+        )
+    if phase_includes_p2(phase):
+        jobs.extend(
+            _p2_jobs(
+                macos_route_status=macos_route_status,
+                windows_gpu_available=windows_gpu_available,
             )
         )
     return {

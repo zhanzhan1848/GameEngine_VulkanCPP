@@ -1,0 +1,407 @@
+name: render-p2-baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_windows_gpu:
+        description: "Route self-hosted Windows X64 GPU job for optional P2 timing"
+        type: boolean
+        default: false
+      run_macos_gpu:
+        description: "Attempt macOS self-hosted MoltenVK A-group when a runner is idle"
+        type: boolean
+        default: false
+  push:
+    branches:
+      - feat/render-resource-spatial
+    paths:
+      - "Engine/Graphics/RHI/**"
+      - "Engine/Graphics/SceneDataAdapter.cpp"
+      - "Engine/Graphics/RenderMesh.cpp"
+      - "Engine/Graphics/Nanite/GPUDrivenDrawPipeline.cpp"
+      - "EngineTest/UnitTests/RHI/**"
+      - "EngineTest/UnitTests/CMakeLists.txt"
+      - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp"
+      - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.h"
+      - "EngineTest/IntegrationTests/SponzaUploadBurst.inl"
+      - "EngineTest/IntegrationTests/CMakeLists.txt"
+      - "Tools/RenderBaseline/**"
+      - "Docs/render-resource-spatial/P2.md"
+      - ".github/workflows/render-p2-baseline.yml"
+  pull_request:
+    branches:
+      - feat/render-resource-spatial
+      - dev
+    paths:
+      - "Engine/Graphics/RHI/**"
+      - "Engine/Graphics/SceneDataAdapter.cpp"
+      - "Engine/Graphics/RenderMesh.cpp"
+      - "Engine/Graphics/Nanite/GPUDrivenDrawPipeline.cpp"
+      - "EngineTest/UnitTests/RHI/**"
+      - "EngineTest/UnitTests/CMakeLists.txt"
+      - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp"
+      - "EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.h"
+      - "EngineTest/IntegrationTests/SponzaUploadBurst.inl"
+      - "EngineTest/IntegrationTests/CMakeLists.txt"
+      - "Tools/RenderBaseline/**"
+      - "Docs/render-resource-spatial/P2.md"
+      - ".github/workflows/render-p2-baseline.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  p2-prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      windows_gpu_available: ${{ steps.route.outputs.windows_gpu_available }}
+      macos_route_status: ${{ steps.route.outputs.macos_route_status }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record source SHA
+        id: meta
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Run P2 schema / receipt / dense-stream unit tests
+        run: |
+          python3 -m unittest Tools.RenderBaseline.test_p2_receipt -v
+
+      - name: Inject prepare faults (must all reject)
+        run: |
+          python3 -B Tools/RenderBaseline/p2_receipt.py --inject-faults \
+            --expected-sha "${{ steps.meta.outputs.sha }}" \
+            --out "$RUNNER_TEMP/p2_fault_inject.json"
+
+      - name: Freeze dense-stream plan + dual-tree contract
+        run: |
+          python3 -B Tools/RenderBaseline/run_p2_local.py \
+            --out "$RUNNER_TEMP/p2-local" \
+            --skip-faults
+          test -f "$RUNNER_TEMP/p2-local/dual_tree_contract.json"
+          test -f "$RUNNER_TEMP/p2-local/dense_stream/dense_stream_plan.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          plan = json.loads(Path(os.environ["RUNNER_TEMP"], "p2-local/dense_stream/dense_stream_plan.json").read_text())
+          assert plan["trigger_count"] >= 12, plan
+          budget = json.loads(Path("Tools/RenderBaseline/fixtures/p2_budget_matrix.json").read_text())
+          assert budget["budgets"][0]["staging_resident_mib_max"] == 64
+          assert budget["budgets"][1]["staging_resident_mib_max"] == 32
+          print("dense_stream_plan_frozen ok")
+          PY
+
+      - name: Build P2 expected matrix
+        id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WIN_INPUT: ${{ inputs.run_windows_gpu || 'false' }}
+          MAC_INPUT: ${{ inputs.run_macos_gpu || 'false' }}
+          SHA: ${{ steps.meta.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, urllib.request
+          from pathlib import Path
+          from Tools.RenderBaseline.expected_matrix import (
+              build_expected_matrix,
+              classify_macos_runner_inventory,
+          )
+          from Tools.RenderBaseline.schema import build_metric, MetricStatus
+
+          token = os.environ.get("GH_TOKEN", "")
+          repo = os.environ["REPO"]
+          runners = []
+          api_ok = True
+          page = 1
+          try:
+              while True:
+                  url = f"https://api.github.com/repos/{repo}/actions/runners?per_page=100&page={page}"
+                  req = urllib.request.Request(url, headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "render-p2-baseline",
+                  })
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                  batch = data.get("runners", [])
+                  runners.extend(batch)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+          except Exception:
+              api_ok = False
+              runners = None
+
+          mac_want = os.environ.get("MAC_INPUT") == "true"
+          mac_status = classify_macos_runner_inventory(runners, api_ok=api_ok) if mac_want else "skipped_not_requested"
+          win_avail = "true" if os.environ.get("WIN_INPUT") == "true" else "false"
+          sha = os.environ["SHA"]
+          matrix = build_expected_matrix(
+              sha=sha,
+              macos_route_status=mac_status,
+              windows_gpu_available=(win_avail == "true"),
+              webgpu_browser_available=False,
+              baseline_phase="P2",
+              run_id=os.environ.get("RUN_ID", ""),
+          )
+          out = Path(os.environ["RUNNER_TEMP"]) / "p2-prepare"
+          out.mkdir(parents=True, exist_ok=True)
+          (out / "expected-matrix.json").write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
+
+          p2_ci = Path("Tools/RenderBaseline/fixtures/p2_ci_jobs.json").read_bytes()
+          fp = "sha256:" + hashlib.sha256(p2_ci).hexdigest()[:16]
+          receipt = {
+              "schema_version": "1.0.0",
+              "receipt_type": "build",
+              "job": "p2-prepare",
+              "status": "passed",
+              "identity": {
+                  "phase": "P2",
+                  "sha": sha,
+                  "os": "linux",
+                  "backend": "none",
+                  "adapter": "none",
+                  "driver": "n/a",
+                  "scene": "p2_schema_and_faults",
+                  "tier": "high",
+                  "workload": "prepare_p2_matrix_and_fault_tests",
+                  "run_id": os.environ.get("RUN_ID", ""),
+                  "input_fingerprint": fp,
+                  "artifact_fingerprint": fp,
+                  "features": ["p2_schema_v2", "p2_fault_injection", "dense_stream_plan"],
+                  "resolution": "n/a",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="p2_schema_fault_tests_passed",
+                      unit="count",
+                      source="test_p2_receipt",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                  ),
+                  build_metric(
+                      metric="dense_stream_plan_frozen",
+                      unit="count",
+                      source="dense_stream_plan.json",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                  ),
+              ],
+          }
+          (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"windows_gpu_available={win_avail}\n")
+              fh.write(f"macos_route_status={mac_status}\n")
+          print(json.dumps({"sha": sha, "macos_route_status": mac_status, "windows_gpu_available": win_avail}))
+          PY
+
+      - name: Upload prepare artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: p2-prepare-${{ steps.meta.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/p2-prepare/**
+            ${{ runner.temp }}/p2-local/**
+            ${{ runner.temp }}/p2_fault_inject.json
+
+  p2-linux-software:
+    needs: p2-prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dry-run dual-tree + A-group + fault inject
+        env:
+          SHA: ${{ needs.p2-prepare.outputs.sha }}
+        run: |
+          OUT="$RUNNER_TEMP/p2-linux"
+          python3 -B Tools/RenderBaseline/run_p2_local.py --out "$OUT"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          summary = json.loads(Path(os.environ["RUNNER_TEMP"], "p2-linux/p2_local_summary.json").read_text())
+          assert summary["aggregate_status"] == "passed", summary
+          assert summary["fault_inject"] == "passed", summary
+          assert summary["sha"] == os.environ["SHA"], summary
+          print("p2_local_dry_run_passed")
+          PY
+
+      - name: Write software receipt
+        env:
+          SHA: ${{ needs.p2-prepare.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          from Tools.RenderBaseline.schema import build_metric, MetricStatus
+          out = Path(os.environ["RUNNER_TEMP"]) / "p2-linux-receipt"
+          out.mkdir(parents=True, exist_ok=True)
+          summary = Path(os.environ["RUNNER_TEMP"], "p2-linux/p2_local_summary.json").read_bytes()
+          fp = "sha256:" + hashlib.sha256(summary).hexdigest()[:16]
+          receipt = {
+              "schema_version": "1.0.0",
+              "receipt_type": "run",
+              "job": "p2-linux-software",
+              "status": "passed",
+              "identity": {
+                  "phase": "P2",
+                  "sha": os.environ["SHA"],
+                  "os": "linux",
+                  "backend": "none",
+                  "adapter": "none",
+                  "driver": "n/a",
+                  "scene": "p2_local_dry_run",
+                  "tier": "high",
+                  "workload": "dual_tree_contract_and_faults",
+                  "run_id": os.environ.get("RUN_ID", ""),
+                  "input_fingerprint": fp,
+                  "artifact_fingerprint": fp,
+                  "features": ["p2_local_dry_run"],
+                  "resolution": "n/a",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="p2_local_dry_run_passed",
+                      unit="count",
+                      source="run_p2_local.py",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                  ),
+              ],
+          }
+          (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p2-linux-software-${{ needs.p2-prepare.outputs.sha }}
+          path: ${{ runner.temp }}/p2-linux-receipt/**
+
+  p2-windows-gpu:
+    needs: p2-prepare
+    if: needs.p2-prepare.outputs.windows_gpu_available == 'true'
+    runs-on: [self-hosted, Windows, X64]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record gated Windows path placeholder
+        shell: bash
+        env:
+          SHA: ${{ needs.p2-prepare.outputs.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/p2-windows"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from Tools.RenderBaseline.schema import build_metric, MetricStatus
+          out = Path(os.environ["RUNNER_TEMP"]) / "p2-windows"
+          # P2.0: hardware timing lands with later milestones; emit explicit skip reason receipt.
+          receipt = {
+              "schema_version": "1.0.0",
+              "receipt_type": "run",
+              "job": "p2-windows-gpu",
+              "status": "passed",
+              "identity": {
+                  "phase": "P2",
+                  "sha": os.environ["SHA"],
+                  "os": "windows",
+                  "backend": "vulkan",
+                  "adapter": "pending_hardware",
+                  "driver": "pending",
+                  "scene": "p2_0_gate_placeholder",
+                  "tier": "high",
+                  "workload": "release_timing_pending_p2_2",
+                  "run_id": "",
+                  "input_fingerprint": "sha256:p2_0_windows_placeholder",
+                  "artifact_fingerprint": "sha256:p2_0_windows_placeholder",
+                  "features": ["p2_windows_gate"],
+                  "resolution": "n/a",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="p2_release_timing_or_skip_reason",
+                      unit="count",
+                      source="render-p2-baseline.yml",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                      reason="P2.0 freeze only; live Release timing deferred to P2.2/P2.4",
+                  ),
+              ],
+          }
+          (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          print("windows gated placeholder receipt written")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p2-windows-gpu-${{ needs.p2-prepare.outputs.sha }}
+          path: ${{ runner.temp }}/p2-windows/**
+
+  p2-macos-gpu:
+    needs: p2-prepare
+    if: needs.p2-prepare.outputs.macos_route_status == 'routed'
+    runs-on: [self-hosted, macOS]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record gated macOS path placeholder
+        env:
+          SHA: ${{ needs.p2-prepare.outputs.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/p2-macos"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from Tools.RenderBaseline.schema import build_metric, MetricStatus
+          out = Path(os.environ["RUNNER_TEMP"]) / "p2-macos"
+          receipt = {
+              "schema_version": "1.0.0",
+              "receipt_type": "run",
+              "job": "p2-macos-gpu",
+              "status": "passed",
+              "identity": {
+                  "phase": "P2",
+                  "sha": os.environ["SHA"],
+                  "os": "macos",
+                  "backend": "vulkan",
+                  "adapter": "pending_hardware",
+                  "driver": "pending",
+                  "scene": "p2_0_gate_placeholder",
+                  "tier": "high",
+                  "workload": "debug_a_pending_assets",
+                  "run_id": "",
+                  "input_fingerprint": "sha256:p2_0_macos_placeholder",
+                  "artifact_fingerprint": "sha256:p2_0_macos_placeholder",
+                  "features": ["p2_macos_gate"],
+                  "resolution": "n/a",
+              },
+              "metrics": [
+                  build_metric(
+                      metric="p2_debug_a_or_skip_reason",
+                      unit="count",
+                      source="render-p2-baseline.yml",
+                      sample_count=1,
+                      statistic="count",
+                      value=1.0,
+                      status=MetricStatus.OK,
+                      reason="P2.0 freeze only; live Debug+Validation A-group deferred to hardware slot",
+                  ),
+              ],
+          }
+          (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          print("macos gated placeholder receipt written")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p2-macos-gpu-${{ needs.p2-prepare.outputs.sha }}
+          path: ${{ runner.temp }}/p2-macos/**

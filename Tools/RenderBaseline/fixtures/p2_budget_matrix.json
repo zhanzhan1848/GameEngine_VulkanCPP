@@ -1,0 +1,31 @@
+{
+  "schema_version": "2.0.0",
+  "phase": "P2",
+  "milestone": "P2.0",
+  "description": "Pre-registered staging / UBO budgets frozen before P2.1 implementation.",
+  "budgets": [
+    {
+      "tier": "desktop_unified_or_pro",
+      "example_adapters": ["Apple M4 Pro"],
+      "staging_resident_mib_max": 64,
+      "texture_ring_partition": "existing_4x16MiB_compatible",
+      "geometry_pages": "logical_pages_within_same_physical_budget",
+      "logical_page_candidates_kib": [512, 1024],
+      "dynamic_ubo_mib_max": 1
+    },
+    {
+      "tier": "discrete_6gb",
+      "example_adapters": ["NVIDIA GeForce GTX 1060"],
+      "staging_resident_mib_max": 32,
+      "texture_ring_partition": "device_registered_reserve",
+      "geometry_pages": "logical_pages_within_same_physical_budget",
+      "logical_page_candidates_kib": [512, 1024],
+      "dynamic_ubo_mib_max": 1,
+      "note": "Must record actual heap flags / memoryType including non-coherent path; pending_non_coherent if miss."
+    }
+  ],
+  "dual_build_trees": {
+    "correctness": "Darwin/DebugVulkan (Validation + SyncVal)",
+    "timing": "Darwin/ReleaseVulkan (no Validation, no sync readback)"
+  }
+}

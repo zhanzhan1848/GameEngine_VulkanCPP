@@ -15,6 +15,7 @@
 #include "Engine/Graphics/Utilities/CPUStallAudit.h"
 
 #include "Graphics/RHI/Core/RHICommand.h"
+#include "Graphics/RHI/Core/P2UploadFeatures.h"
 #include "VulkanBackendLinks.h"
 #include "VulkanTexture.h"
 #include "VulkanAllocationTrace.h"
@@ -235,6 +236,8 @@ bool VulkanDevice::initializeImpl() {
     } else {
         PRIMAL_LOG_STREAM(Info, "RHI") << "[VulkanDevice] Initialized (validation disabled)." << std::endl;
     }
+    // P2.0: record G/U request vs effective (effective stays off until later milestones).
+    p2_upload::LogFeatureState(p2_upload::QueryFeatures());
     // R10 taskC：诊断初始化（memory budget 扩展支持 + 初始余量；门控）。
     hangdiag::NoteInit(physicalDevice_, device_);
     lifecycleGeneration_=AllocateVulkanDeviceGeneration();

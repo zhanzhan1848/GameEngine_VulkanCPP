@@ -1,0 +1,33 @@
+{
+  "schema_version": "2.0.0",
+  "phase": "P2",
+  "milestone": "P2.0",
+  "jobs": [
+    {
+      "job": "p2-prepare",
+      "required": true,
+      "expected_os": "linux",
+      "required_evidence": ["p2_schema_fault_tests_passed", "dense_stream_plan_frozen"]
+    },
+    {
+      "job": "p2-linux-software",
+      "required": true,
+      "expected_os": "linux",
+      "required_evidence": ["p2_local_dry_run_passed"]
+    },
+    {
+      "job": "p2-windows-gpu",
+      "required": false,
+      "gated_by": "run_windows_gpu",
+      "expected_os": "windows",
+      "required_evidence": ["p2_release_timing_or_skip_reason"]
+    },
+    {
+      "job": "p2-macos-gpu",
+      "required": false,
+      "gated_by": "macos_runner_inventory",
+      "expected_os": "macos",
+      "required_evidence": ["p2_debug_a_or_skip_reason"]
+    }
+  ]
+}
