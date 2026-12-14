@@ -44,3 +44,10 @@ target_include_directories(TestSoftBodyClock PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyClock PRIVATE Engine)
 add_test(NAME UnitSoftBodyClock COMMAND TestSoftBodyClock)
+
+# SoftBody SB1 — single vs multi-thread pose stability (K09 lite).
+add_executable(TestSoftBodyThreads TestSoftBodyThreads.cpp)
+target_include_directories(TestSoftBodyThreads PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyThreads PRIVATE Engine)
+add_test(NAME UnitSoftBodyThreads COMMAND TestSoftBodyThreads)

@@ -67,7 +67,8 @@ jobs:
             -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
             -DPRIMAL_ENABLE_SOFT_BODY=ON
           cmake --build build-soft-sb1-on --parallel 4 --target \
-            TestSoftBodySb0 TestSoftBodyCook TestSoftBodyWorld TestSoftBodyLifecycle TestSoftBodyClock
+            TestSoftBodySb0 TestSoftBodyCook TestSoftBodyWorld TestSoftBodyLifecycle \
+            TestSoftBodyClock TestSoftBodyThreads
           ctest --test-dir build-soft-sb1-on \
-            -R '^(UnitSoftBodySb0|UnitSoftBodyCook|UnitSoftBodyWorld|UnitSoftBodyLifecycle|UnitSoftBodyClock)$' \
+            -R '^(UnitSoftBodySb0|UnitSoftBodyCook|UnitSoftBodyWorld|UnitSoftBodyLifecycle|UnitSoftBodyClock|UnitSoftBodyThreads)$' \
             --output-on-failure --no-tests=error

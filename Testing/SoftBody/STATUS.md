@@ -26,8 +26,8 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
   - `UnitSoftBodyLifecycle` (L01 reset/stale + L02 buffer/invalid/quota + L03 empty soft field + K07 ray excludes soft)
   - legacy `raycast` ObjectLayerFilter skips `kSoftBody`
   - workflow `.github/workflows/soft-body-sb1.yml`
-- Landed (pending push): `UnitSoftBodyClock` (K08 lite RuntimeClock hitch/pause/reset)
-- Remaining for SB1 exit: full K02–K09 numeric freezes (≤2 mm / 0.1 mm), K09 multi-thread matrix
+- Landed: `UnitSoftBodyClock` (K08) + `UnitSoftBodyThreads` (K09 lite)
+- Remaining for SB1 exit: full numeric freezes (K02 ≤2 mm, K03 ≤0.1 mm anchors) and formal calibration curves
 
 ## Not started
 
