@@ -100,7 +100,12 @@ class P2ReceiptStatus(str, Enum):
 
 def build_switch_state(*, g_requested: bool, u_requested: bool,
                        g_implemented: bool = False, u_implemented: bool = False) -> Dict[str, Any]:
-    """Record request vs effective. Until P2.1/P2.3 land, effective stays false."""
+    """Record request vs effective.
+
+    P2.3 arms u_effective in-process when the dynamic UBO path is linked and
+    adopt has not failed. Schema callers still pass u_implemented explicitly;
+    cross-machine receipt wiring is P2.4.
+    """
     return {
         "g_requested": int(bool(g_requested)),
         "g_effective": int(bool(g_requested) and g_implemented),

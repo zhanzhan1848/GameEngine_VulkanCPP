@@ -336,6 +336,7 @@ foreach(_p0_test_spec
         "UnitRHIResourceLedger;RHI/Core/TestRHIResourceLedger.cpp"
         "UnitP2GeometryPagePool;RHI/Core/TestP2GeometryPagePool.cpp"
         "UnitP2GeometryLoadBatch;RHI/Core/TestP2GeometryLoadBatch.cpp"
+        "UnitP2DynamicUbo;RHI/Core/TestP2DynamicUbo.cpp"
         "UnitP1OnDemandLifecycle;RHI/Core/TestP1OnDemandLifecycle.cpp"
         "UnitSponzaTextureUpload;RHI/Core/TestSponzaTextureUpload.cpp"
         "UnitSurfaceCacheOptionalAtlases;Graphics/TestSurfaceCacheOptionalAtlases.cpp"
@@ -360,6 +361,7 @@ foreach(_p0_test_spec
 endforeach()
 target_link_libraries(UnitP2GeometryPagePool PRIVATE Engine)
 target_link_libraries(UnitP2GeometryLoadBatch PRIVATE Engine)
+target_link_libraries(UnitP2DynamicUbo PRIVATE Engine)
 target_link_libraries(UnitCardUpload PRIVATE Engine)
 target_link_libraries(UnitAssetJobLifetime PRIVATE Engine)
 set_tests_properties(UnitAssetJobLifetime PROPERTIES TIMEOUT 60)
@@ -904,6 +906,23 @@ if(ENABLE_VULKAN)
     add_test(NAME TestVulkanP2StreamDraw COMMAND TestVulkanP2StreamDraw)
     set_tests_properties(TestVulkanP2StreamDraw PROPERTIES TIMEOUT 180)
     set_target_properties(TestVulkanP2StreamDraw PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
+    )
+
+    add_executable(TestVulkanP2DynamicUbo
+        RHI/Core/TestVulkanP2DynamicUbo.cpp
+    )
+    target_include_directories(TestVulkanP2DynamicUbo PRIVATE
+        ${CMAKE_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/Engine
+        ${CMAKE_SOURCE_DIR}/Engine/Common
+        ${CMAKE_SOURCE_DIR}/EngineTest
+    )
+    target_link_libraries(TestVulkanP2DynamicUbo PRIVATE Engine)
+    target_compile_definitions(TestVulkanP2DynamicUbo PRIVATE ENABLE_VULKAN=1)
+    add_test(NAME TestVulkanP2DynamicUbo COMMAND TestVulkanP2DynamicUbo)
+    set_tests_properties(TestVulkanP2DynamicUbo PROPERTIES TIMEOUT 180)
+    set_target_properties(TestVulkanP2DynamicUbo PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
 

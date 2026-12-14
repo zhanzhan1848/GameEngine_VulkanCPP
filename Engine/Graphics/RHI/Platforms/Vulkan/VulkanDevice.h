@@ -154,6 +154,9 @@ public:
     bool HasActiveValidation() const {
         return validationEnabled_ && debugMessenger_ != VK_NULL_HANDLE;
     }
+    // True when PRIMAL_VULKAN_SYNC_VALIDATION requested synchronization validation
+    // and the validation layer was actually enabled for this instance.
+    bool SyncValidationEnabled() const { return syncValidationEnabled_; }
 
     /// Debug utils 设对象名函数(给资源挂 label)
     PFN_vkSetDebugUtilsObjectNameEXT GetDebugUtilsSetObjectName() const {
@@ -198,6 +201,12 @@ public:
         return syncAllocator_.Get(static_cast<u32>(handle));
     }
 
+    // P2.3 tests check that a dynamic UBO slice carries UNIFORM usage.
+    VulkanBuffer* GetBuffer(ResourceHandle handle) {
+        if (handle == handles::INVALID_RESOURCE) return nullptr;
+        return bufferAllocator_.GetChecked(static_cast<u64>(handle));
+    }
+
 protected:
     // === CRTP 实现接口 ===
     bool initializeImpl();
@@ -212,10 +221,6 @@ protected:
     double getTimestampPeriodImpl() const { return timestampPeriodNs_; }
 
     // === Per-type lookup(friend 子类用) ===
-    VulkanBuffer* GetBuffer(ResourceHandle handle) {
-        if (handle == handles::INVALID_RESOURCE) return nullptr;
-        return bufferAllocator_.GetChecked(static_cast<u64>(handle));
-    }
     VulkanQueryPool* GetQueryPool(QueryPoolHandle handle) {
         if (handle == handles::INVALID_QUERY_POOL) return nullptr;
         return queryPoolAllocator_.Get(static_cast<u32>(handle));
@@ -373,6 +378,7 @@ private:
 
     // Tracked for shutdown ordering / diagnostics.
     bool validationEnabled_{false};
+    bool syncValidationEnabled_{false};
     bool portabilitySubsetEnabled_{false};
 
     // T6.3 sub-B: descriptor indexing feature trio enabled at device creation.
@@ -384,6 +390,10 @@ private:
     std::mutex pipelineDependencyMutex_;
     std::unordered_map<ShaderHandle, std::vector<PipelineHandle>> shaderToPipelines_;
 };
+
+u32 VulkanValidationErrorCount();
+u32 VulkanSyncHazardCount();
+void ResetVulkanValidationCounts();
 
 } // namespace primal::graphics::rhi
 

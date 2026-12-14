@@ -3,8 +3,10 @@
 #include "CommonHeaders.h"
 #include "../RHI/Core/RHIDevice.h"
 #include "../RHI/Core/RHIMeshAsset.h"
+#include "../RHI/Core/P2DynamicUbo.h"
 #include "GPUCullingPipeline.h"
 #include <array>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -493,6 +495,13 @@ private:
                              u32 buffer_index,
                              const rhi::DescriptorBufferInfo& meshletInfo,
                              NaniteStreamingManager* pageOwner);
+    // PRIMAL_P2_DYNAMIC_UBO=1 only. Failure leaves the 3-slot path in place.
+    bool TryStage3DynamicUbo(const void* bytes, u32 byteCount, u64 bindingHash,
+                             u32 frameIndex, u32 snapshotIndex,
+                             rhi::ResourceHandle& outBuffer, u32& outDynamicOffset,
+                             bool& outSkipDescriptorWrite);
+    void DestroyStage3DynamicUbo();
+    void FinishStage3DynamicUbo(bool writeOk, bool bindOk);
 
     void SetupVisibilityBufferPipeline(rhi::RHICommandBuffer* cmd_buffer);
     rhi::ResourceHandle GetPreviousFrameDepth();
@@ -666,6 +675,17 @@ private:
     u32 last_raster_jitter_frame_=~u32(0);
     bool jitter_enabled_ = false;   // TAA-only: sub-pixel jitter gate
     math::v2 prev_jitter_{0.0f, 0.0f};  // jitter the previous frame rendered with
+    // P2.3 dynamic UBO. Default off (3-slot). Adopt only when the env switch works.
+    std::unique_ptr<rhi::p2_ubo::P2DynamicUboPool> stage3_dynamic_ubo_;
+    std::vector<rhi::ResourceHandle> stage3_ubo_pages_;
+    rhi::p2_ubo::Slice stage3_ubo_pending_{};
+    u64 stage3_ubo_pending_ticket_{0};
+    u64 stage3_ubo_resident_bytes_{0};
+    bool stage3_ubo_pending_valid_{false};
+    bool stage3_ubo_gave_up_{false};
+    bool stage3_ubo_logged_adopt_{false};
+    bool stage3_ubo_logged_cache_{false};
+    bool stage3_ubo_logged_fallback_{false};
     rhi::ResourceHandle gbuffer_albedo_texture_{ rhi::handles::INVALID_RESOURCE };
     rhi::ResourceHandle gbuffer_normal_texture_{ rhi::handles::INVALID_RESOURCE };
     rhi::ResourceHandle gbuffer_orm_texture_{ rhi::handles::INVALID_RESOURCE };

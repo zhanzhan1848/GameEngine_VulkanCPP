@@ -4,8 +4,9 @@
 
 namespace primal::graphics::rhi::p2_upload {
 
-// P2.0 feature switches. Requested via env; effective stays false until the
-// corresponding milestone lands (G: P2.1/P2.2, U: P2.3). Independent rollback.
+// P2.0 feature switches. Requested via env. G and U each have an adopt latch:
+// until the first note, effective follows the request when the implementation
+// is linked. A later adopt failure clears effective. Independent rollback.
 struct FeatureState {
     bool gRequested{};
     bool gEffective{};
@@ -25,5 +26,9 @@ bool GeometryBatchUploadImplemented();
 // armed (g_effective follows g_requested when the publisher is linked).
 // A later failure or sync-only fallback clears g_effective.
 void NoteGeometryBatchEffective(bool effective);
+
+// P2.3: dynamic UBO slice path is linked. Same latch as G.
+bool DynamicUboImplemented();
+void NoteDynamicUboEffective(bool effective);
 
 } // namespace primal::graphics::rhi::p2_upload

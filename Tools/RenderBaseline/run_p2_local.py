@@ -68,7 +68,7 @@ def dual_tree_contract() -> dict:
         },
         "switches": {
             "PRIMAL_P2_GEOMETRY_BATCH": "G request (effective only after P2.1/P2.2)",
-            "PRIMAL_P2_DYNAMIC_UBO": "U request (effective only after P2.3)",
+            "PRIMAL_P2_DYNAMIC_UBO": "U request (P2.3 arms u_effective; adopt failure clears it)",
             "PRIMAL_P2_DENSE_STREAM": "enable dense stream trigger plan in host",
         },
     }

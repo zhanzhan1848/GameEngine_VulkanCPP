@@ -13,7 +13,15 @@ STREAM_RE = re.compile(
     r"\[P2StreamDraw\] first_use=(\d+) ticket=(\d+) generation=(\d+) offset=(\d+) "
     r"sentinel=(\d+) frame=(\d+) consumer=(\S+)"
 )
-UPLOAD_RE = re.compile(r"\[P2Upload\] g_requested=(\d) g_effective=(\d)")
+UPLOAD_RE = re.compile(
+    r"\[P2Upload\] g_requested=(\d) g_effective=(\d) u_requested=(\d) u_effective=(\d)"
+)
+UBO_RE = re.compile(
+    r"\[P2DynamicUbo\] status=(adopted|fallback|cache_hit)\b.*\breason=(\S+)\b.*\b"
+    r"stride=(\d+)\b.*\boffset=(\d+)\b.*\bpage=(\d+)\b.*\bsnapshot=(\d+)\b.*\b"
+    r"cache_hits=(\d+)\b.*\bpage_switches=(\d+)\b.*\bdescriptor_updates=(\d+)\b.*\b"
+    r"binding_misses=(\d+)\b.*\bbudget=(\d+)"
+)
 
 
 def parse_batch(line: str) -> dict:
@@ -54,6 +62,25 @@ def last_upload_effective(text: str) -> int:
     if not found:
         raise AssertionError("no [P2Upload] line")
     return int(found[-1][1])
+
+
+def parse_ubo(line: str) -> dict:
+    match = UBO_RE.search(line)
+    if not match:
+        raise AssertionError(f"not a dynamic ubo status line: {line}")
+    return {
+        "status": match.group(1),
+        "reason": match.group(2),
+        "stride": int(match.group(3)),
+        "offset": int(match.group(4)),
+        "page": int(match.group(5)),
+        "snapshot": int(match.group(6)),
+        "cache_hits": int(match.group(7)),
+        "page_switches": int(match.group(8)),
+        "descriptor_updates": int(match.group(9)),
+        "binding_misses": int(match.group(10)),
+        "budget": int(match.group(11)),
+    }
 
 
 class TestP2Markers(unittest.TestCase):
@@ -113,6 +140,48 @@ class TestP2Markers(unittest.TestCase):
             ]
         )
         self.assertEqual(last_upload_effective(text), 1)
+
+    def test_dynamic_ubo_counters_are_separate(self):
+        line = (
+            "[P2DynamicUbo] status=adopted reason=stage3 stride=512 offset=512 "
+            "page=1 snapshot=2 cache_hits=4 page_switches=2 descriptor_updates=3 "
+            "binding_misses=1 budget=1048576"
+        )
+        parsed = parse_ubo(line)
+        self.assertEqual(parsed["status"], "adopted")
+        self.assertEqual(parsed["stride"], 512)
+        self.assertEqual(parsed["offset"], 512)
+        self.assertNotEqual(parsed["cache_hits"], parsed["page_switches"])
+        self.assertNotEqual(parsed["page_switches"], parsed["binding_misses"])
+        self.assertEqual(parsed["budget"], 1048576)
+        cache_hit = line.replace("status=adopted", "status=cache_hit").replace(
+            "reason=stage3", "reason=bindings_unchanged"
+        )
+        self.assertEqual(parse_ubo(cache_hit)["status"], "cache_hit")
+        self.assertEqual(parse_ubo(cache_hit)["reason"], "bindings_unchanged")
+
+    def test_dynamic_ubo_d3d12_fallback_keeps_offset_zero(self):
+        line = (
+            "[P2DynamicUbo] status=fallback reason=d3d12 stride=0 offset=0 "
+            "page=0 snapshot=0 cache_hits=0 page_switches=0 descriptor_updates=0 "
+            "binding_misses=0 budget=1048576"
+        )
+        parsed = parse_ubo(line)
+        self.assertEqual(parsed["status"], "fallback")
+        self.assertEqual(parsed["reason"], "d3d12")
+        self.assertEqual(parsed["offset"], 0)
+        self.assertEqual(parsed["budget"], 1048576)
+
+    def test_last_upload_line_reports_u_effective(self):
+        text = "\n".join(
+            [
+                "[P2Upload] g_requested=0 g_effective=0 u_requested=1 u_effective=1 dense=0 interval=45",
+                "[P2Upload] g_requested=0 g_effective=0 u_requested=1 u_effective=0 dense=0 interval=45",
+            ]
+        )
+        found = UPLOAD_RE.findall(text)
+        self.assertEqual(int(found[-1][2]), 1)
+        self.assertEqual(int(found[-1][3]), 0)
 
 
 if __name__ == "__main__":

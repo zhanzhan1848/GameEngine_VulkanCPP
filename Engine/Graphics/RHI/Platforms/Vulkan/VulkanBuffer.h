@@ -35,6 +35,7 @@ public:
 
     VkBuffer GetNativeBuffer() const { return vkBuffer_; }
     VmaAllocation GetAllocation() const { return allocation_; }
+    VkBufferUsageFlags UsageFlags() const { return vkUsageFlags_; }
 
 protected:
     // === RHIResource 接口 ===

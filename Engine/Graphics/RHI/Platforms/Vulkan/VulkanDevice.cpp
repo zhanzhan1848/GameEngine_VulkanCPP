@@ -40,6 +40,7 @@
 #include <iostream>
 #include <vector>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 
@@ -237,8 +238,12 @@ bool VulkanDevice::initializeImpl() {
     } else {
         PRIMAL_LOG_STREAM(Info, "RHI") << "[VulkanDevice] Initialized (validation disabled)." << std::endl;
     }
-    // P2.0: record G/U request vs effective (effective stays off until later milestones).
+    // P2.3: U effective follows the adopt latch (armed when requested, cleared on failure).
     p2_upload::LogFeatureState(p2_upload::QueryFeatures());
+    if (syncValidationEnabled_) {
+        PRIMAL_LOG_STREAM(Info, "RHI")
+            << "[VulkanDevice] synchronization validation enabled" << std::endl;
+    }
     // R10 taskC：诊断初始化（memory budget 扩展支持 + 初始余量；门控）。
     hangdiag::NoteInit(physicalDevice_, device_);
     lifecycleGeneration_=AllocateVulkanDeviceGeneration();
@@ -1433,6 +1438,11 @@ void VulkanDevice::destroyVmaAllocator() {
 // VkInstance 创建
 // ============================================================================
 
+// File-scope so the debug callback and the query functions share one counter.
+// An anonymous-namespace copy would not be visible to VulkanValidationErrorCount.
+std::atomic<u32> g_validationErrors{0};
+std::atomic<u32> g_syncHazards{0};
+
 namespace {
 
 VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
@@ -1440,10 +1450,14 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     VkDebugUtilsMessageTypeFlagsEXT,
     const VkDebugUtilsMessengerCallbackDataEXT* data,
     void*) {
+    if (data && data->pMessage && std::strstr(data->pMessage, "SYNC-HAZARD") != nullptr) {
+        g_syncHazards.fetch_add(1, std::memory_order_relaxed);
+    }
     const char* tag = "[Vulkan validation]";
     // 单点汇聚重定向（CLI 规划 §11.3 轨道 B）：验证层消息同步进 diag 通道，
     // EngineDLL 注入发射器后宿主（编辑器面板/CLI/黑匣子）可达；未注入时空操作。
     if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+        g_validationErrors.fetch_add(1, std::memory_order_relaxed);
         std::string msg = std::string(tag) + " ERROR: " + (data->pMessage ? data->pMessage : "");
         primal::diag::Emit(primal::diag::kLevelError, "RHI", msg.c_str());
         PRIMAL_LOG_STREAM(Error, "RHI") << msg << std::endl;
@@ -1472,6 +1486,19 @@ bool supportsLayer(VkInstance instance, const char* layerName) {
 }
 
 } // anonymous namespace
+
+u32 VulkanValidationErrorCount() {
+    return g_validationErrors.load(std::memory_order_relaxed);
+}
+
+u32 VulkanSyncHazardCount() {
+    return g_syncHazards.load(std::memory_order_relaxed);
+}
+
+void ResetVulkanValidationCounts() {
+    g_validationErrors.store(0, std::memory_order_relaxed);
+    g_syncHazards.store(0, std::memory_order_relaxed);
+}
 
 bool VulkanDevice::createInstance() {
     VkApplicationInfo appInfo{};
@@ -1522,6 +1549,22 @@ bool VulkanDevice::createInstance() {
 #if defined(__APPLE__)
     createInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
 #endif
+
+    syncValidationEnabled_ = false;
+    VkValidationFeaturesEXT syncValidation{};
+    const VkValidationFeatureEnableEXT syncEnables[] = {
+        VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+    };
+    if (validationEnabled_) {
+        const char* syncEnv = std::getenv("PRIMAL_VULKAN_SYNC_VALIDATION");
+        if (syncEnv && syncEnv[0] && std::strcmp(syncEnv, "0") != 0) {
+            syncValidation.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
+            syncValidation.enabledValidationFeatureCount = 1;
+            syncValidation.pEnabledValidationFeatures = syncEnables;
+            createInfo.pNext = &syncValidation;
+            syncValidationEnabled_ = true;
+        }
+    }
 
     VkResult result = vkCreateInstance(&createInfo, nullptr, &instance_);
     if (result != VK_SUCCESS) {
