@@ -29,8 +29,11 @@ Count Now() {
 void RequireCoherentStaging(VmaAllocator allocator, VmaAllocation allocation) {
     VkMemoryPropertyFlags flags{};
     vmaGetAllocationMemoryProperties(allocator, allocation, &flags);
-    if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-        StopProbe("unflushed texture staging is not host coherent", VK_ERROR_FEATURE_NOT_PRESENT);
+    if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        PRIMAL_LOG_STREAM(Warn, "RHI")
+            << "[P0Upload] staging is not host coherent; vmaFlushAllocation will be used on encode"
+            << std::endl;
+    }
 }
 
 void Record(Metric& metric, Count start, int result) {

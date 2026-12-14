@@ -140,7 +140,8 @@ bool VulkanDevice::initializeImpl() {
 
     // Staging allocator — 4 frame ring of 16MB HOST_VISIBLE pool
     // P4c-F4:传入 queue + family,FlushBlocking(立即模式)可直接提交
-    stagingAllocator_.Initialize(device_, vmaAllocator_, graphicsQueue_, graphicsQueueFamily_);
+    stagingAllocator_.Initialize(this, device_, vmaAllocator_, graphicsQueue_, graphicsQueueFamily_,
+                               VulkanStagingAllocator::DEFAULT_POOL_SIZE, nonCoherentAtomSize_);
 
     // === P4c-F6: SetComputeBytes >128B 隐式 UBO 回退基建 ===
     // 1MB HOST_VISIBLE UBO + UNIFORM_BUFFER_DYNAMIC descriptor(set 3 约定,
@@ -618,10 +619,11 @@ ResourceHandle VulkanDevice::createBufferImpl(const BufferDesc& desc) {
         bufferAllocator_.Free(id);
         return handles::INVALID_RESOURCE;
     }
-    buffer->SetHandle(ResourceHandle(id));
+    const ResourceHandle handle = ResourceHandle(bufferAllocator_.MakeHandle(id));
+    buffer->SetHandle(handle);
     // 不调 ResourceManager::Instance().RegisterResource — 跨 dylib ODR 单例分裂,
     // 改用 device-local GetBuffer() 查表。UpdateBufferData override 走这条路。
-    return ResourceHandle(id);
+    return handle;
 }
 
 void VulkanDevice::destroyBufferImpl(ResourceHandle handle) {
@@ -812,6 +814,21 @@ void VulkanDevice::destroyTextureImpl(ResourceHandle handle) {
     textureAllocator_->Free(static_cast<u32>(handle));
 }
 
+bool VulkanDevice::DestroyBufferAfterCompletion(rhi::ResourceHandle handle, u64 lastUseTicket,
+                                                u64 completedTicket) {
+    if (handle == handles::INVALID_RESOURCE || !lastUseTicket || completedTicket < lastUseTicket ||
+        deferred_frame_counter_ || std::getenv("PRIMAL_DEFERRED_FREE")) return false;
+    VulkanBuffer* buffer = GetBuffer(handle);
+    if (!buffer || !buffer->GetNativeBuffer() || !buffer->GetAllocation()) return false;
+    buffer->DestroyAfterCompletion();
+    bufferAllocator_.Free(static_cast<u32>(handle));
+    if (TraceAllocations()) {
+        PRIMAL_LOG_STREAM(Info, "RHI") << "[P1SCRelease] type=Buffer handle=" << handle
+            << " last_use=" << lastUseTicket << " completed=" << completedTicket << std::endl;
+    }
+    return true;
+}
+
 bool VulkanDevice::DestroyTextureAfterCompletion(rhi::ResourceHandle handle, u64 lastUseTicket,
                                                   u64 completedTicket) {
     // A deferred slot must keep its native object live until the allocator
@@ -902,6 +919,29 @@ void VulkanDevice::destroyCommandBufferImpl(CommandBufferHandle handle) {
 // Phase 4: Shader / Sampler / Descriptor / Pipeline / RenderPass create/destroy
 // ============================================================================
 
+bool VulkanDevice::SubmitOnGraphicsQueue(const VkSubmitInfo& info, VkFence fence, u64* outTicket) {
+    const u32 slot = getCurrentFrameIndexImpl() % MAX_FRAMES_IN_FLIGHT;
+    u64 ticket = 0;
+    VkResult res = VK_ERROR_UNKNOWN;
+    {
+        std::lock_guard<std::mutex> lock(graphicsQueueMutex_);
+        primal::graphics::cpu_stall_audit::Scope cpuScope("vulkan.submit.queue_submit");
+        hangdiag::ScopedHangWatch watch("queueSubmit", "SubmitOnGraphicsQueue");
+        res = vkQueueSubmit(graphicsQueue_, 1, &info, fence);
+        if (res == VK_SUCCESS) {
+            ticket = graphicsTimeline_.Commit(FrameSlotCompletions(), slot);
+        }
+    }
+    if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) hangdiag::ReportDeviceLost("SubmitOnGraphicsQueue", res);
+        return false;
+    }
+    hangdiag::NoteSignalFence(fence);
+    hangdiag::NoteSubmitOk(1);
+    if (outTicket) *outTicket = ticket;
+    return true;
+}
+
 bool VulkanDevice::submitImpl(const QueueSubmitInfo& info) {
     lastWaitIdleResult_.store(VK_NOT_READY,std::memory_order_release);
     if (info.cmdBuffer == handles::INVALID_COMMAND_BUFFER) return false;
@@ -964,21 +1004,10 @@ bool VulkanDevice::submitImpl(const QueueSubmitInfo& info) {
     si.signalSemaphoreCount = signalSem != VK_NULL_HANDLE ? 1 : 0;
     si.pSignalSemaphores = &signalSem;
 
-    VkResult res;
-    {
-        primal::graphics::cpu_stall_audit::Scope cpuScope("vulkan.submit.queue_submit");
-        // R10 taskC：vkQueueSubmit 在队列 wedged 时可能阻塞在驱动内——
-        // 门控看门狗；成功后登记 fence/计数供超时 dump 使用。
-        hangdiag::ScopedHangWatch watch("queueSubmit", "submitImpl");
-        res = vkQueueSubmit(graphicsQueue_, 1, &si, signalFence);
-    }
-    if (res != VK_SUCCESS) {
-        if (res == VK_ERROR_DEVICE_LOST) hangdiag::ReportDeviceLost("submitImpl", res);
-        PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanDevice] submitImpl vkQueueSubmit failed: " << res << std::endl;
+    if (!SubmitOnGraphicsQueue(si, signalFence, nullptr)) {
+        PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanDevice] submitImpl vkQueueSubmit failed" << std::endl;
         return false;
     }
-    hangdiag::NoteSignalFence(signalFence);
-    hangdiag::NoteSubmitOk(1);
     // T4.6.5 part 24.7 (B8 root cause): mark cmd buffer state as Submitted so
     // the base class WaitForCompletion() gate (RHICommand.h:362) lets
     // waitForCompletionImpl actually fire. Without this, state_ stays at
@@ -1749,6 +1778,7 @@ bool VulkanDevice::pickPhysicalDevice() {
 
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(physicalDevice_, &props);
+    nonCoherentAtomSize_ = props.limits.nonCoherentAtomSize ? props.limits.nonCoherentAtomSize : 256u;
     PRIMAL_LOG_STREAM(Info, "RHI") << "[VulkanDevice] Picked physical device: " << props.deviceName << std::endl;
     // Multiple ICDs can expose the same GPU name. Record the selected driver's
     // identity so captures cannot silently attribute another compiler's output.

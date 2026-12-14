@@ -334,6 +334,7 @@ set_target_properties(UnitD3D12BindSlotMirror PROPERTIES
 # P0/P1 跨后端基线：RHI 资源账本 / P1 按需生命周期 / D3D12 时间戳状态机 / Metal encoder 计时单测
 foreach(_p0_test_spec
         "UnitRHIResourceLedger;RHI/Core/TestRHIResourceLedger.cpp"
+        "UnitP2GeometryPagePool;RHI/Core/TestP2GeometryPagePool.cpp"
         "UnitP1OnDemandLifecycle;RHI/Core/TestP1OnDemandLifecycle.cpp"
         "UnitSponzaTextureUpload;RHI/Core/TestSponzaTextureUpload.cpp"
         "UnitSurfaceCacheOptionalAtlases;Graphics/TestSurfaceCacheOptionalAtlases.cpp"
@@ -356,6 +357,7 @@ foreach(_p0_test_spec
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
     )
 endforeach()
+target_link_libraries(UnitP2GeometryPagePool PRIVATE Engine)
 target_link_libraries(UnitCardUpload PRIVATE Engine)
 target_link_libraries(UnitAssetJobLifetime PRIVATE Engine)
 set_tests_properties(UnitAssetJobLifetime PROPERTIES TIMEOUT 60)

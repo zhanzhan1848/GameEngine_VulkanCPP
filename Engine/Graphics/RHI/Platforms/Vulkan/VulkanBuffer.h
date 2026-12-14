@@ -43,6 +43,8 @@ protected:
     void unmapImpl() override;
     bool updateDataImpl(const void* data, u64 size, u64 offset) override;
 
+    void DestroyAfterCompletion();
+
 private:
     VkBuffer vkBuffer_{VK_NULL_HANDLE};
     VmaAllocation allocation_{nullptr};

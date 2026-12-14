@@ -16,6 +16,7 @@
  */
 
 #include "VulkanStagingAllocator.h"
+#include "VulkanDevice.h"
 
 #if defined(ENABLE_VULKAN) && ENABLE_VULKAN
 // VMA_IMPLEMENTATION 由 VulkanDevice.cpp 单 TU 提供;此处仅用 vk_mem_alloc.h 声明
@@ -25,6 +26,9 @@
 #endif
 
 #include <iostream>
+#include <algorithm>
+#include <limits>
+#include <unordered_map>
 #include "Engine/Common/CoreLogStream.h"
 
 namespace primal::graphics::rhi {
@@ -33,18 +37,55 @@ VulkanStagingAllocator::~VulkanStagingAllocator() {
     Shutdown();
 }
 
-void VulkanStagingAllocator::Initialize(VkDevice device, VmaAllocator allocator,
-                                        VkQueue queue, u32 queueFamily, u64 poolSize) {
+void VulkanStagingAllocator::FlushDirtyRanges(FramePool& pool) const {
+    if (!allocator_ || !pool.allocation || pool.hostCoherent || pool.dirtyRanges.empty()) {
+        pool.dirtyRanges.clear();
+        return;
+    }
+    const u64 atom = nonCoherentAtomSize_ ? nonCoherentAtomSize_ : 256u;
+    const u64 atomMask = ~(atom - 1);
+    std::sort(pool.dirtyRanges.begin(), pool.dirtyRanges.end());
+    u64 mergedBegin = 0;
+    u64 mergedEnd = 0;
+    bool have = false;
+    for (const auto& range : pool.dirtyRanges) {
+        const u64 begin = range.first & atomMask;
+        const u64 end = ((range.first + range.second) + atom - 1) & atomMask;
+        if (!have) {
+            mergedBegin = begin;
+            mergedEnd = end;
+            have = true;
+            continue;
+        }
+        if (begin <= mergedEnd) {
+            if (end > mergedEnd) mergedEnd = end;
+        } else {
+            vmaFlushAllocation(allocator_, pool.allocation, mergedBegin, mergedEnd - mergedBegin);
+            mergedBegin = begin;
+            mergedEnd = end;
+        }
+    }
+    if (have) {
+        vmaFlushAllocation(allocator_, pool.allocation, mergedBegin, mergedEnd - mergedBegin);
+    }
+    pool.dirtyRanges.clear();
+}
+
+void VulkanStagingAllocator::Initialize(VulkanDevice* owner, VkDevice device, VmaAllocator allocator,
+                                        VkQueue queue, u32 queueFamily, u64 poolSize,
+                                        u32 nonCoherentAtomSize) {
     if (initialized_) return;
     if (!device || !allocator) {
         PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanStagingAllocator] Initialize: null device or allocator" << std::endl;
         return;
     }
 
+    vkDevice_ = owner;
     device_ = device;
     allocator_ = allocator;
     queue_ = queue;
     queueFamily_ = queueFamily;
+    nonCoherentAtomSize_ = nonCoherentAtomSize ? nonCoherentAtomSize : 256u;
 
     for (u32 i = 0; i < FRAME_COUNT; ++i) {
         FramePool& pool = pools_[i];
@@ -74,7 +115,12 @@ void VulkanStagingAllocator::Initialize(VkDevice device, VmaAllocator allocator,
         pool.mappedPtr = info.pMappedData;
         pool.capacity = poolSize;
         pool.offset = 0;
+        pool.hostCoherent = true;
+        pool.dirtyRanges.clear();
         pool.pending.clear();
+        VkMemoryPropertyFlags memFlags{};
+        vmaGetAllocationMemoryProperties(allocator_, pool.allocation, &memFlags);
+        pool.hostCoherent = (memFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     }
 
     currentFrame_ = 0;
@@ -104,6 +150,7 @@ void VulkanStagingAllocator::Shutdown() {
 void VulkanStagingAllocator::BeginFrame() {
     currentFrame_ = (currentFrame_ + 1) % FRAME_COUNT;
     pools_[currentFrame_].offset = 0;
+    pools_[currentFrame_].dirtyRanges.clear();
     // 注:pending 队列理论上已被 EncodePendingBlits 清空;若上一帧没跑任何
     // cmdbuf Begin(极端情况),残留 pending 丢弃前无法恢复 — FlushBlocking
     // 是调用方责任。debug 下留 assert 级日志。
@@ -147,6 +194,9 @@ VulkanStagingAllocator::Allocation VulkanStagingAllocator::Allocate(u64 size, u6
     }
 
     pool.offset = alignedOffset + size;
+    if (!pool.hostCoherent) {
+        pool.dirtyRanges.push_back({alignedOffset, size});
+    }
     if (s && s->fixture && s->highWater < pool.offset) s->highWater = pool.offset;
     ret.cpuPtr = static_cast<u8*>(pool.mappedPtr) + alignedOffset;
     ret.stagingBuffer = pool.buffer;
@@ -206,6 +256,8 @@ void VulkanStagingAllocator::EncodePendingBlits(VkCommandBuffer cmd) {
     FramePool& pool = pools_[currentFrame_];
     if (pool.pending.empty()) return;
 
+    FlushDirtyRanges(pool);
+
     auto textureBarrier = [&](const PendingBlit& b, VkImageLayout oldL, VkImageLayout newL,
                               VkAccessFlags srcAccess, VkPipelineStageFlags srcStage,
                               VkAccessFlags dstAccess, VkPipelineStageFlags dstStage) {
@@ -226,6 +278,12 @@ void VulkanStagingAllocator::EncodePendingBlits(VkCommandBuffer cmd) {
         vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &bar);
     };
 
+    struct BufferDstRange {
+        u64 minOffset = std::numeric_limits<u64>::max();
+        u64 maxEnd = 0;
+    };
+    std::unordered_map<VkBuffer, BufferDstRange> bufferBarriers;
+
     for (const PendingBlit& b : pool.pending) {
         if (!b.isTexture) {
             VkBufferCopy region{};
@@ -233,6 +291,9 @@ void VulkanStagingAllocator::EncodePendingBlits(VkCommandBuffer cmd) {
             region.dstOffset = b.dstBufferOffset;
             region.size = b.size;
             vkCmdCopyBuffer(cmd, b.srcBuffer, b.dstBuffer, 1, &region);
+            auto& span = bufferBarriers[b.dstBuffer];
+            span.minOffset = std::min(span.minOffset, b.dstBufferOffset);
+            span.maxEnd = std::max(span.maxEnd, b.dstBufferOffset + b.size);
             continue;
         }
         // 布局统一在此闭合:cur → TRANSFER_DST → copy → back
@@ -261,6 +322,24 @@ void VulkanStagingAllocator::EncodePendingBlits(VkCommandBuffer cmd) {
                        VK_ACCESS_SHADER_READ_BIT,
                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     }
+
+    for (const auto& entry : bufferBarriers) {
+        VkBufferMemoryBarrier bar{};
+        bar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.buffer = entry.first;
+        bar.offset = entry.second.minOffset;
+        bar.size = entry.second.maxEnd > entry.second.minOffset
+                       ? (entry.second.maxEnd - entry.second.minOffset) : VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                             0, 0, nullptr, 1, &bar, 0, nullptr);
+    }
+
     pool.pending.clear();
 }
 
@@ -316,28 +395,53 @@ void VulkanStagingAllocator::FlushBlocking() {
     si.pCommandBuffers = &cmd;
     // R10 taskC：PRIMAL_VK_HANG_DIAG=1 时用 fence 有界轮询替代
     // vkQueueWaitIdle（队列楔死时后者无限阻塞）；门控关闭时保持原路径。
+    u64 submitTicket = 0;
+    const auto submitThroughDevice = [&]() -> bool {
+        if (!vkDevice_) return false;
+        return vkDevice_->SubmitOnGraphicsQueue(si, VK_NULL_HANDLE, &submitTicket);
+    };
     if (hangdiag::Enabled()) {
         VkFence diagFence = VK_NULL_HANDLE;
         VkFenceCreateInfo fci{};
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         if (vkCreateFence(device_, &fci, nullptr, &diagFence) == VK_SUCCESS) {
-            vkQueueSubmit(queue_, 1, &si, diagFence);
-            hangdiag::NoteSignalFence(diagFence);
-            hangdiag::BoundedWaitFence(device_, "StagingAllocator::FlushBlocking", diagFence);
+            const bool ok = vkDevice_ ? vkDevice_->SubmitOnGraphicsQueue(si, diagFence, &submitTicket)
+                                      : (vkQueueSubmit(queue_, 1, &si, diagFence) == VK_SUCCESS);
+            if (!ok) {
+                vkDestroyFence(device_, diagFence, nullptr);
+                vkFreeCommandBuffers(device_, pool, 1, &cmd);
+                vkDestroyCommandPool(device_, pool, nullptr);
+                return;
+            }
+            const bool fenceOk = hangdiag::BoundedWaitFence(device_, "StagingAllocator::FlushBlocking", diagFence);
+            if (vkDevice_ && submitTicket) {
+                vkDevice_->GraphicsTimeline().CompleteLatest(submitTicket, fenceOk);
+            }
             hangdiag::RetireFence(diagFence);
             vkDestroyFence(device_, diagFence, nullptr);
+        } else if (!submitThroughDevice()) {
+            vkFreeCommandBuffers(device_, pool, 1, &cmd);
+            vkDestroyCommandPool(device_, pool, nullptr);
+            return;
         } else {
-            vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
             hangdiag::ScopedHangWatch wait("queueWaitIdle", "staging.FlushBlocking");
             vkQueueWaitIdle(queue_);
         }
     } else {
         const auto submitStart = upload_audit::Start(audit);
-        const auto submitResult = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
-        if (audit) upload_audit::Record(audit->submit, submitStart, submitResult);
+        const bool submitted = submitThroughDevice();
+        if (audit) upload_audit::Record(audit->submit, submitStart, submitted ? VK_SUCCESS : VK_ERROR_UNKNOWN);
+        if (!submitted) {
+            vkFreeCommandBuffers(device_, pool, 1, &cmd);
+            vkDestroyCommandPool(device_, pool, nullptr);
+            return;
+        }
         const auto waitStart = upload_audit::Start(audit);
         const auto waitResult = vkQueueWaitIdle(queue_);
         if (audit) upload_audit::Record(audit->idle, waitStart, waitResult);
+        if (vkDevice_ && submitTicket) {
+            vkDevice_->GraphicsTimeline().CompleteLatest(submitTicket, waitResult == VK_SUCCESS);
+        }
     }
 
     vkFreeCommandBuffers(device_, pool, 1, &cmd);

@@ -21,6 +21,7 @@
 
 #include "../../Core/RHIDevice.h"
 #include "../../Core/RHIAllocator.h"
+#include "../../Core/FrameSlotCompletion.h"
 #include "VulkanBuffer.h"
 #include "VulkanSync.h"
 #include "VulkanQuery.h"
@@ -78,6 +79,8 @@ public:
     void RetireTexture(rhi::ResourceHandle texture) override;
     bool DestroyTextureAfterCompletion(rhi::ResourceHandle texture, u64 lastUseTicket,
                                        u64 completedTicket) override;
+    bool DestroyBufferAfterCompletion(rhi::ResourceHandle buffer, u64 lastUseTicket,
+                                      u64 completedTicket);
 
     VkInstance GetNativeInstance() const { return instance_; }
     VkPhysicalDevice GetNativePhysicalDevice() const { return physicalDevice_; }
@@ -94,6 +97,12 @@ public:
     /// VMA 实例(给 VulkanBuffer/VulkanStagingAllocator 等用)
     VmaAllocator GetVmaAllocator() const { return vmaAllocator_; }
     VulkanStagingAllocator& GetStagingAllocator() { return stagingAllocator_; }
+
+    /// P2.1:  graphics queue 提交串行化 + 提交序票务（与 P2GeometryPagePool 同款语义）。
+    bool SubmitOnGraphicsQueue(const VkSubmitInfo& info, VkFence fence = VK_NULL_HANDLE,
+                               u64* outTicket = nullptr);
+    GraphicsSubmissionTimeline& GraphicsTimeline() { return graphicsTimeline_; }
+    const GraphicsSubmissionTimeline& GraphicsTimeline() const { return graphicsTimeline_; }
 
     /// Phase 4b: SwapChain 需要把 wrap 模式的 backbuffer 注册到 allocator,
     /// 这样 InsertBarrier(via GetTexture(handle)) 才能找到。
@@ -195,7 +204,7 @@ protected:
     // === Per-type lookup(friend 子类用) ===
     VulkanBuffer* GetBuffer(ResourceHandle handle) {
         if (handle == handles::INVALID_RESOURCE) return nullptr;
-        return bufferAllocator_.Get(static_cast<u32>(handle));
+        return bufferAllocator_.GetChecked(static_cast<u64>(handle));
     }
     VulkanQueryPool* GetQueryPool(QueryPoolHandle handle) {
         if (handle == handles::INVALID_QUERY_POOL) return nullptr;
@@ -288,12 +297,16 @@ private:
     mutable std::atomic<VkResult> lastWaitIdleResult_{VK_NOT_READY};
     u64 lifecycleGeneration_=0;
 
+    mutable std::mutex graphicsQueueMutex_;
+    GraphicsSubmissionTimeline graphicsTimeline_{};
+
     VkQueue graphicsQueue_{VK_NULL_HANDLE};
     VkQueue computeQueue_{VK_NULL_HANDLE};
     VkQueue transferQueue_{VK_NULL_HANDLE};
     u32 graphicsQueueFamily_{UINT32_MAX};
     u32 computeQueueFamily_{UINT32_MAX};
     u32 transferQueueFamily_{UINT32_MAX};
+    u32 nonCoherentAtomSize_{256};
 
     VkDebugUtilsMessengerEXT debugMessenger_{VK_NULL_HANDLE};
     PFN_vkDestroyDebugUtilsMessengerEXT destroyDebugMessenger_{nullptr};

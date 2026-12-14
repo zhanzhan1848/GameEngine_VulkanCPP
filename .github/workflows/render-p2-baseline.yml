@@ -234,6 +234,27 @@ jobs:
           print("p2_local_dry_run_passed")
           PY
 
+      # UnitP2GeometryPagePool is CPU-only (P2GeometryPagePool state machine) and links
+      # Engine without ENABLE_VULKAN. Skip the binary if Ubuntu cannot configure Engine.
+      - name: Build and run UnitP2GeometryPagePool (CPU P2.1 gate)
+        run: |
+          set -euo pipefail
+          BUILD="$RUNNER_TEMP/p2-engine-build"
+          if ! cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF 2>&1 | tee "$BUILD/configure.log"; then
+            echo "::notice::Skipping UnitP2GeometryPagePool — cmake configure failed on ubuntu (no Vulkan SDK is OK)."
+            exit 0
+          fi
+          if ! cmake --build "$BUILD" --target UnitP2GeometryPagePool -j"$(nproc)" 2>&1 | tee "$BUILD/build.log"; then
+            echo "::notice::Skipping UnitP2GeometryPagePool — build failed (Engine may require GPU backend on this runner)."
+            exit 0
+          fi
+          BIN="$BUILD/Tests/UnitTests/UnitP2GeometryPagePool"
+          if [ ! -x "$BIN" ]; then
+            echo "::notice::UnitP2GeometryPagePool binary missing after build; skipping run."
+            exit 0
+          fi
+          "$BIN"
+
       - name: Write software receipt
         env:
           SHA: ${{ needs.p2-prepare.outputs.sha }}

@@ -268,6 +268,21 @@ void VulkanBuffer::destroyImpl() {
     persistentMappedPtr_ = nullptr;
 }
 
+void VulkanBuffer::DestroyAfterCompletion() {
+    if (vkBuffer_ != VK_NULL_HANDLE || allocation_ != nullptr) {
+        VkBuffer buffer = vkBuffer_;
+        VmaAllocation alloc = allocation_;
+        VmaAllocator allocator = static_cast<VulkanDevice&>(device_).GetVmaAllocator();
+        if (allocator && buffer != VK_NULL_HANDLE && alloc) {
+            TraceAllocation(allocator, alloc, nullptr, false);
+            vmaDestroyBuffer(allocator, buffer, alloc);
+        }
+    }
+    vkBuffer_ = VK_NULL_HANDLE;
+    allocation_ = nullptr;
+    persistentMappedPtr_ = nullptr;
+}
+
 void* VulkanBuffer::mapImpl(u64 offset, u64 /*size*/) {
     // Persistent-mapped 路径(零成本):Dynamic/Staging/Readback 走这里
     if (persistentMappedPtr_) {
@@ -446,15 +461,26 @@ bool VulkanBuffer::updateDataImpl(const void* data, u64 size, u64 offset) {
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
+    u64 submitTicket = 0;
     const auto submitStart = upload_audit::Start(audit);
-    const auto submitResult = vkQueueSubmit(vkDev.GetGraphicsQueue(), 1, &si, VK_NULL_HANDLE);
-    if (audit) upload_audit::Record(audit->submit, submitStart, submitResult);
+    const bool submitted = vkDev.SubmitOnGraphicsQueue(si, VK_NULL_HANDLE, &submitTicket);
+    if (audit) upload_audit::Record(audit->submit, submitStart, submitted ? VK_SUCCESS : VK_ERROR_UNKNOWN);
+    if (!submitted) {
+        vkFreeCommandBuffers(vkDevice, pool, 1, &cmd);
+        vkDestroyCommandPool(vkDevice, pool, nullptr);
+        vmaDestroyBuffer(allocator, stagingBuf, stagingAlloc);
+        return false;
+    }
+    VkResult waitResult = VK_SUCCESS;
     {
         // R10 taskC：queueWaitIdle 在队列楔死时无限阻塞；门控看门狗。
         hangdiag::ScopedHangWatch wait("queueWaitIdle", "VulkanBuffer.syncUpload");
         const auto waitStart = upload_audit::Start(audit);
-        const auto waitResult = vkQueueWaitIdle(vkDev.GetGraphicsQueue());
+        waitResult = vkQueueWaitIdle(vkDev.GetGraphicsQueue());
         if (audit) upload_audit::Record(audit->idle, waitStart, waitResult);
+    }
+    if (submitTicket) {
+        vkDev.GraphicsTimeline().CompleteLatest(submitTicket, waitResult == VK_SUCCESS);
     }
 
     vkFreeCommandBuffers(vkDevice, pool, 1, &cmd);

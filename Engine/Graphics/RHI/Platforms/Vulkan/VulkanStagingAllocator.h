@@ -62,9 +62,9 @@ public:
      * @param queueFamily queue family index(FlushBlocking 的 transient pool)
      * @param poolSize  每 frame pool 字节大小
      */
-    void Initialize(VkDevice device, VmaAllocator allocator,
+    void Initialize(VulkanDevice* owner, VkDevice device, VmaAllocator allocator,
                     VkQueue queue = VK_NULL_HANDLE, u32 queueFamily = 0,
-                    u64 poolSize = DEFAULT_POOL_SIZE);
+                    u64 poolSize = DEFAULT_POOL_SIZE, u32 nonCoherentAtomSize = 256);
 
     void Shutdown();
 
@@ -177,13 +177,19 @@ private:
         void*           mappedPtr     = nullptr;
         u64             offset        = 0;       // 当前 bump offset
         u64             capacity      = 0;
+        bool            hostCoherent  = true;
+        std::vector<std::pair<u64, u64>> dirtyRanges; // [offset, size) CPU writes before blit
         std::vector<PendingBlit> pending;         // per-frame blit 队列
     };
 
+    void FlushDirtyRanges(FramePool& pool) const;
+
+    VulkanDevice*  vkDevice_{nullptr};
     VkDevice       device_{VK_NULL_HANDLE};
     VmaAllocator   allocator_{nullptr};
     VkQueue        queue_{VK_NULL_HANDLE};      // FlushBlocking 用(不持有)
     u32            queueFamily_{0};
+    u32            nonCoherentAtomSize_{256};
     FramePool      pools_[FRAME_COUNT];
     u32            currentFrame_{0};
     bool           initialized_{false};

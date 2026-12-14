@@ -262,8 +262,7 @@ bool VulkanCommandBuffer::endImpl() {
 
 bool VulkanCommandBuffer::submitImpl(u32 /*waitFlags*/) {
     VulkanDevice& vk = static_cast<VulkanDevice&>(device_);
-    VkQueue queue = vk.GetGraphicsQueue();
-    if (!queue || !cmdBuffer_) return false;
+    if (!vk.GetGraphicsQueue() || !cmdBuffer_) return false;
 
     // P4c-F7 契约:secondary 不拥有 fence,不能独立提交 — 由 primary 的
     // ExecuteSecondaryCommandBuffers + 提交统一执行
@@ -299,23 +298,14 @@ bool VulkanCommandBuffer::submitImpl(u32 /*waitFlags*/) {
             ++upload_audit::active->errors;
     }
 
-    VkResult res;
-    {
-        // R10 taskC：门控看门狗 + 提交追踪（此为 VulkanDevice::submitImpl 之外
-        // 的第二个提交入口——一次性 cmd buffer 路径）。
-        hangdiag::ScopedHangWatch watch("queueSubmit", "VulkanCommandBuffer::submit");
-        auto* audit = upload_audit::active ? upload_audit::active->command : nullptr;
-        const auto start = upload_audit::Start(audit);
-        res = vkQueueSubmit(queue, 1, &si, submitFence_);
-        if (audit) upload_audit::Record(audit->submit, start, res);
-    }
-    if (res != VK_SUCCESS) {
-        if (res == VK_ERROR_DEVICE_LOST) hangdiag::ReportDeviceLost("VulkanCommandBuffer::submit", res);
-        PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanCommandBuffer] vkQueueSubmit failed: " << res << std::endl;
+    auto* audit = upload_audit::active ? upload_audit::active->command : nullptr;
+    const auto start = upload_audit::Start(audit);
+    const bool ok = vk.SubmitOnGraphicsQueue(si, submitFence_, nullptr);
+    if (audit) upload_audit::Record(audit->submit, start, ok ? VK_SUCCESS : VK_ERROR_UNKNOWN);
+    if (!ok) {
+        PRIMAL_LOG_STREAM(Error, "RHI") << "[VulkanCommandBuffer] vkQueueSubmit failed" << std::endl;
         return false;
     }
-    hangdiag::NoteSignalFence(submitFence_);
-    hangdiag::NoteSubmitOk(1);
     return true;
 }
 
