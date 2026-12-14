@@ -13,15 +13,19 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Delivered: `PRIMAL_ENABLE_SOFT_BODY` (default OFF), `soft_capabilities()`, PSREC1 fixtures/validator, `UnitSoftBodySb0`, ubuntu workflow
 - Flaky: none (earlier reds were real Linux Vulkan/`ENABLE_VULKAN` alignment fixes)
 
-## Soft-body CI signed (SB1/SB2 gates)
+## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
-### Tip `b8c99ccef698c68dc3271e0fa26b0cb2cf24d6fe` (2026-12-15) — FULL PASS
+### Tip `b4d84470abffc0c013ee9461ece7acbfa6483515` (2026-12-15) — FULL PASS
 
-- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49382363542
-- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49382363955
-- PrimalEngine CI: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49382363763
-- Flaky: none on soft-body gates; CLI Framework succeeded on this tip
-- Includes: live `soft_deform_capture_cloth` + prior R01/seam work
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49404199123
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49404199006
+- PrimalEngine CI: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49404199041
+- Flaky: none on soft-body gates; CLI Framework succeeded (macOS smoke skipped)
+- Includes: SoftBodyAbiV1 + PhysicsSoft* + `UnitSoftBodyAbi`
+
+### Prior tip `b8c99ccef698c68dc3271e0fa26b0cb2cf24d6fe`
+
+- Soft body SB0/SB1 + PrimalEngine FULL PASS (`soft_deform_capture_cloth`)
 
 ### Prior tip `b4b467903091d63d8eb66f312062c89189410490`
 
@@ -29,19 +33,15 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# (started)
+### SB3 — ABI / C# / CLI / Player (pushing after `b4d84470` PASS)
 
-- Landed (A01 lite):
-  - `Engine/Simulation/SoftBodyAbiV1.h` — Caps 40 B / State 64 B / Desc 72 B / ClothGrid 56 B size+offset locks
-  - EngineDLL `PhysicsSoftGetCapsV1` / `LoadClothGridV1` / `ReleaseAssetV1` / `CreateV1` / `GetStateV1` / `CopyPositionsV1` / `RemoveV1` / `ResetV1` / `SetWindWorldMpsV1`
-  - C# `PrimalEditor_Avalonia/Native/SoftBodyNative.cs` + `SoftBodyAbiV1Tests` (5 facts)
-  - `UnitSoftBodyAbi` in soft-body-sb1.yml
-- Local (not pushed; waiting soft-body CI on tip `b4d84470`):
-  - `sim.soft.capabilities` / `add` / `remove` / `status` / `reset` + schema snapshot
+- Landed on tip `b4d84470`: SoftBodyAbiV1 + EngineDLL Soft exports + C# mirrors + `UnitSoftBodyAbi`
+- Stacking after PASS (this push):
+  - `sim.soft.capabilities` / `add` / `remove` / `set` / `status` / `reset` + schema snapshot
   - `SoftBodyComponent` + Serializer/registry/`SoftBodySerializerTests`
   - SceneRuntimeSynchronizer soft materialize on Sync/SyncEntity/`sim.play`
-- Local Player: `softbody` runtime line + parse/create/`any_physics` (soft-only scenes run physics)
-- Remaining: push after CI PASS; formal A01 DLL Create; A02–A06 full; Engine ComponentTraits SoftBody bit
+  - Player `softbody` runtime line + parse/create/`any_physics`
+- Remaining: formal A01 DLL Create round-trip; A02–A06 full; Engine ComponentTraits SoftBody bit
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 
