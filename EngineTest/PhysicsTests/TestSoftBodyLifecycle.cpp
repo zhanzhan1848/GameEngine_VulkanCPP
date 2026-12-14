@@ -116,12 +116,74 @@ static void test_k07_ray_through_cloth()
     body_remove(floor_id);
 }
 
+// L02 lite: buffer / invalid / quota error codes without partial writes.
+static void test_l02_error_codes()
+{
+    soft_cooked_cloth mesh = make_sheet();
+    soft_cloth_create_desc create{};
+    create.cooked = &mesh;
+    create.update_com_position = false;
+    create.iterations = 0;
+    soft_id id{};
+    CHECK(soft_create_cloth(create, id) == soft_result::invalid_argument);
+    CHECK(id.value == 0);
+
+    create.iterations = 5;
+    CHECK(soft_create_cloth(create, id) == soft_result::ok);
+
+    u32 required = 0;
+    f32 tiny[3]{};
+    CHECK(soft_copy_positions(id, tiny, 1, &required) == soft_result::buffer_too_small);
+    CHECK(required == mesh.vertex_count);
+
+    soft_state st{};
+    CHECK(soft_get_state(id, st) == soft_result::ok);
+    soft_remove(id);
+
+    // Quota: fill to max_instances then one more fails with quota_exceeded.
+    const u32 max_n = soft_capabilities().max_instances;
+    std::vector<soft_id> ids;
+    ids.reserve(max_n + 1);
+    for (u32 i = 0; i < max_n; ++i) {
+        soft_id tmp{};
+        CHECK(soft_create_cloth(create, tmp) == soft_result::ok);
+        ids.push_back(tmp);
+    }
+    soft_id overflow{};
+    CHECK(soft_create_cloth(create, overflow) == soft_result::quota_exceeded);
+    CHECK(overflow.value == 0);
+    for (soft_id x : ids) soft_remove(x);
+}
+
+// L03 lite: soft enabled but no instances — rigid baseline still steps.
+static void test_l03_empty_soft_field()
+{
+    body_desc box{};
+    box.s = body_desc::shape::box;
+    box.m = body_desc::mode::dynamic;
+    box.half_extents = math::v3{ 0.1f, 0.1f, 0.1f };
+    box.position = math::v3{ 0.f, 2.f, 0.f };
+    box.mass = 1.f;
+    box.layer = layers::kDynamic;
+    const u64 bid = body_create(box);
+    CHECK(bid != 0);
+
+    set_running(true);
+    for (int i = 0; i < 30; ++i) step_once();
+    body_transform t{};
+    CHECK(body_get_transform(bid, t));
+    CHECK(t.position.y < 1.9f);
+    body_remove(bid);
+}
+
 int main()
 {
     settings s{};
     s.max_worker_threads = 0;
     CHECK(initialize(s));
     test_l01_lifecycle();
+    test_l02_error_codes();
+    test_l03_empty_soft_field();
     test_k07_ray_through_cloth();
     shutdown();
 

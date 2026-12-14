@@ -224,6 +224,7 @@ enum class soft_result : u32 {
     buffer_too_small,
     not_ready,
     solver_error,
+    quota_exceeded, // L02: max_instances / vertex caps
 };
 
 struct soft_id { u64 value{ 0 }; };

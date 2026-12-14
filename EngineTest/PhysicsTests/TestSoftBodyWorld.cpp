@@ -143,6 +143,190 @@ static void test_f1_anchors()
     soft_remove(id);
 }
 
+static soft_cooked_cloth cook_f1_hanging()
+{
+    soft_cloth_cook_desc cook{};
+    cook.nx = 33; cook.ny = 25;
+    cook.width_m = 1.6f; cook.height_m = 1.2f;
+    cook.area_density_kg_m2 = 0.3f;
+    cook.rest_plane = 0;
+    cook.origin_x = -0.8f; cook.origin_y = 0.8f; cook.origin_z = 0.f;
+    std::vector<u32> fixed;
+    for (u32 x = 0; x < 33; ++x) fixed.push_back((25 - 1) * 33 + x);
+    cook.fixed_vertices = fixed.data();
+    cook.fixed_count = u32(fixed.size());
+    soft_cooked_cloth mesh{};
+    CHECK(soft_cook_cloth(cook, mesh) == soft_cook_error::ok);
+    return mesh;
+}
+
+static f32 hem_mean_z(soft_id id, u32 n, std::vector<f32>& xyz)
+{
+    soft_copy_positions(id, xyz.data(), n, &n);
+    f32 z = 0.f;
+    for (u32 x = 0; x < 33; ++x) z += xyz[x * 3 + 2];
+    return z / 33.f;
+}
+
+// K04 lite: +Z / −Z wind displace hem ≥20 mm vs calm; wind off settles motion.
+static void test_k04_wind_polarity()
+{
+    soft_cooked_cloth mesh = cook_f1_hanging();
+    soft_cloth_create_desc create{};
+    create.cooked = &mesh;
+    create.damping_per_s = 0.1f;
+    create.iterations = 5;
+    create.vertex_radius_m = 0.005f;
+    create.update_com_position = false;
+
+    auto run_wind = [&](math::v3 wind) -> f32 {
+        soft_id id{};
+        CHECK(soft_create_cloth(create, id) == soft_result::ok);
+        set_running(true);
+        for (int i = 0; i < 60; ++i) step_once(); // settle under gravity
+        CHECK(soft_set_wind_world_mps(id, wind) == soft_result::ok);
+        for (int i = 0; i < 120; ++i) step_once();
+        u32 n = 0;
+        soft_copy_positions(id, nullptr, 0, &n);
+        std::vector<f32> xyz(n * 3u);
+        const f32 z = hem_mean_z(id, n, xyz);
+        soft_remove(id);
+        return z;
+    };
+
+    const f32 z_calm = run_wind(math::v3{ 0.f, 0.f, 0.f });
+    const f32 z_pos = run_wind(math::v3{ 0.f, 0.f, 3.f });
+    const f32 z_neg = run_wind(math::v3{ 0.f, 0.f, -3.f });
+    CHECK(z_pos - z_calm >= 0.02f);
+    CHECK(z_calm - z_neg >= 0.02f);
+
+    // Wind off: hem motion magnitude drops in second half vs first half.
+    soft_id id{};
+    CHECK(soft_create_cloth(create, id) == soft_result::ok);
+    set_running(true);
+    for (int i = 0; i < 60; ++i) step_once();
+    CHECK(soft_set_wind_world_mps(id, math::v3{ 0.f, 0.f, 3.f }) == soft_result::ok);
+    for (int i = 0; i < 120; ++i) step_once();
+    CHECK(soft_set_wind_world_mps(id, math::v3{ 0.f, 0.f, 0.f }) == soft_result::ok);
+
+    u32 n = 0;
+    soft_copy_positions(id, nullptr, 0, &n);
+    std::vector<f32> xyz(n * 3u);
+    f32 prev = hem_mean_z(id, n, xyz);
+    f32 energy_first = 0.f, energy_second = 0.f;
+    for (int i = 0; i < 120; ++i) {
+        step_once();
+        const f32 z = hem_mean_z(id, n, xyz);
+        const f32 dz = z - prev;
+        prev = z;
+        const f32 e = dz * dz;
+        if (i < 60) energy_first += e;
+        else energy_second += e;
+    }
+    CHECK(energy_second < energy_first);
+    soft_remove(id);
+}
+
+static soft_cooked_cloth cook_f2_net()
+{
+    soft_cloth_cook_desc cook{};
+    cook.nx = 33; cook.ny = 33;
+    cook.width_m = 1.6f; cook.height_m = 1.6f;
+    cook.area_density_kg_m2 = 0.3f;
+    cook.rest_plane = 1; // XZ horizontal
+    cook.origin_x = -0.8f; cook.origin_y = 1.f; cook.origin_z = -0.8f;
+    std::vector<u32> fixed;
+    for (u32 x = 0; x < 33; ++x) {
+        fixed.push_back(x);                 // z=0 edge
+        fixed.push_back(32 * 33 + x);       // z=max edge
+    }
+    for (u32 z = 1; z < 32; ++z) {
+        fixed.push_back(z * 33 + 0);        // x=0
+        fixed.push_back(z * 33 + 32);       // x=max
+    }
+    cook.fixed_vertices = fixed.data();
+    cook.fixed_count = u32(fixed.size());
+    soft_cooked_cloth mesh{};
+    CHECK(soft_cook_cloth(cook, mesh) == soft_cook_error::ok);
+    CHECK(mesh.vertex_count == 1089u);
+    return mesh;
+}
+
+// K05 lite: ball dropped onto F2 net slows vs freefall control before floor hit.
+static void test_k05_net_catches_ball()
+{
+    body_desc floor{};
+    floor.s = body_desc::shape::box;
+    floor.m = body_desc::mode::static_body;
+    floor.half_extents = math::v3{ 5.f, 0.05f, 5.f };
+    floor.position = math::v3{ 0.f, -0.05f, 0.f };
+    floor.layer = layers::kStatic;
+    const u64 floor_id = body_create(floor);
+    CHECK(floor_id != 0);
+
+    soft_cooked_cloth mesh = cook_f2_net();
+    soft_cloth_create_desc create{};
+    create.cooked = &mesh;
+    create.damping_per_s = 0.05f;
+    create.iterations = 10;
+    create.vertex_radius_m = 0.01f;
+    create.friction = 0.4f;
+    create.update_com_position = false;
+    soft_id net{};
+    CHECK(soft_create_cloth(create, net) == soft_result::ok);
+
+    auto make_ball = []() -> u64 {
+        body_desc ball{};
+        ball.s = body_desc::shape::sphere;
+        ball.m = body_desc::mode::dynamic;
+        ball.half_extents = math::v3{ 0.20f, 0.f, 0.f };
+        ball.position = math::v3{ 0.f, 1.8f, 0.f };
+        ball.mass = 0.5f;
+        ball.restitution = 0.05f;
+        ball.friction = 0.4f;
+        ball.layer = layers::kDynamic;
+        return body_create(ball);
+    };
+
+    const u64 ball_net = make_ball();
+    CHECK(ball_net != 0);
+
+    set_running(true);
+    f32 min_vy_net = 0.f;
+    bool saw_contact_window = false;
+    for (int i = 0; i < 90; ++i) {
+        step_once();
+        body_transform t{};
+        CHECK(body_get_transform(ball_net, t));
+        if (t.position.y < 1.4f && t.position.y > 0.25f) {
+            saw_contact_window = true;
+            min_vy_net = std::min(min_vy_net, t.linear_velocity.y);
+        }
+        // Ball must not pass through net to floor while net exists.
+        if (i > 20) CHECK(t.position.y > 0.35f);
+    }
+    CHECK(saw_contact_window);
+
+    soft_remove(net);
+    body_remove(ball_net);
+
+    // Control: no net → ball falls freely / hits floor, reaches more negative vy.
+    const u64 ball_free = make_ball();
+    CHECK(ball_free != 0);
+    f32 min_vy_free = 0.f;
+    for (int i = 0; i < 90; ++i) {
+        step_once();
+        body_transform t{};
+        CHECK(body_get_transform(ball_free, t));
+        if (t.position.y < 1.4f && t.position.y > 0.25f) {
+            min_vy_free = std::min(min_vy_free, t.linear_velocity.y);
+        }
+    }
+    CHECK(min_vy_net > min_vy_free + 0.1f); // net ball less downward (larger algebraically)
+    body_remove(ball_free);
+    body_remove(floor_id);
+}
+
 int main()
 {
     settings s{};
@@ -153,6 +337,8 @@ int main()
 
     test_f0_freefall();
     test_f1_anchors();
+    test_k04_wind_polarity();
+    test_k05_net_catches_ball();
 
     shutdown();
     if (g_fails) {

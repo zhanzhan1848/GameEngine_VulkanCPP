@@ -199,6 +199,10 @@ soft_result soft_create_cloth(const soft_cloth_create_desc& desc, soft_id& out)
     if (!desc.cooked || desc.cooked->vertex_count == 0) return soft_result::invalid_argument;
     if (desc.iterations == 0) return soft_result::invalid_argument;
 
+    const soft_caps caps = soft_capabilities();
+    if (reg().instances.size() >= caps.max_instances) return soft_result::quota_exceeded;
+    if (desc.cooked->vertex_count > caps.max_vertices) return soft_result::quota_exceeded;
+
     JPH::RefConst<JPH::SoftBodySharedSettings> shared = build_shared(*desc.cooked);
     JPH::Quat rot(
         desc.rotation_xyzw[0], desc.rotation_xyzw[1],
