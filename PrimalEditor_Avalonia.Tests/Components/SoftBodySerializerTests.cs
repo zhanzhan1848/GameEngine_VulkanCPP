@@ -1,0 +1,71 @@
+using System.Linq;
+using System.Text.Json;
+using PrimalEditor_Avalonia.Components;
+using PrimalEditor_Avalonia.GameProject;
+using PrimalEditor_Avalonia.GameProject.Documents;
+using PrimalEditor_Avalonia.Tests.TestInfrastructure;
+using Xunit;
+
+namespace PrimalEditor_Avalonia.Tests.Components;
+
+/// <summary>SB3 — SoftBodyComponent scene save/load + stable discriminator.</summary>
+public sealed class SoftBodySerializerTests
+{
+    [Fact]
+    public void Scene_RoundTripsSoftBodyFields()
+    {
+        using var temp = new TemporaryProject();
+        var scene = new Scene("Soft");
+        var entity = new GameEntity("Banner");
+        entity.Components.Add(new SoftBodyComponent
+        {
+            Preset = "catch_net",
+            RestPlane = 1,
+            Nx = 11,
+            Ny = 11,
+            WidthM = 1.2f,
+            HeightM = 1.2f,
+            WindWorldMpsZ = 3f,
+            Iterations = 7,
+            FallbackPolicy = 1,
+            ConfigVersion = 3,
+        });
+        scene.Entities.Add(entity);
+        var path = System.IO.Path.Combine(temp.ScenesPath, scene.Guid.Value + ".scene");
+
+        Serializer.SaveScene(scene, path);
+        var restored = Serializer.LoadScene(path)!.Entities.Single().GetComponent<SoftBodyComponent>();
+
+        Assert.NotNull(restored);
+        Assert.Equal(SoftBodyComponent.CurrentVersion, restored!.Version);
+        Assert.Equal("catch_net", restored.Preset);
+        Assert.Equal(1u, restored.RestPlane);
+        Assert.Equal(11u, restored.Nx);
+        Assert.Equal(1.2f, restored.WidthM);
+        Assert.Equal(3f, restored.WindWorldMpsZ);
+        Assert.Equal(7u, restored.Iterations);
+        Assert.Equal(1u, restored.FallbackPolicy);
+        Assert.Equal(3u, restored.ConfigVersion);
+        Assert.True(restored.IsEnabled);
+    }
+
+    [Fact]
+    public void SceneDocument_WritesStableSoftBodyDiscriminator()
+    {
+        var entity = new GameEntity("Cloth");
+        entity.Components.Add(SoftBodyComponent.FromPreset("hanging_sheet"));
+        var scene = new Scene("Discriminator") { Entities = { entity } };
+
+        var json = JsonSerializer.Serialize(Serializer.ToSceneDocument(scene), SceneDocument.JsonOptions);
+        var parsed = JsonDocument.Parse(json);
+
+        var component = parsed.RootElement.GetProperty("Entities")[0].GetProperty("Components")[0];
+        Assert.Equal("softbody", component.GetProperty("$type").GetString());
+    }
+
+    [Fact]
+    public void FromPreset_RejectsUnknown()
+    {
+        Assert.Throws<System.ArgumentOutOfRangeException>(() => SoftBodyComponent.FromPreset("rope"));
+    }
+}

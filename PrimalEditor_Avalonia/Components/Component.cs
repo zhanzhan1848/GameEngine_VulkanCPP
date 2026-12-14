@@ -13,6 +13,7 @@ namespace PrimalEditor_Avalonia.Components;
 [JsonDerivedType(typeof(LuaScriptComponent), typeDiscriminator: "scriptLua")]
 [JsonDerivedType(typeof(GameplayRulesComponent), typeDiscriminator: "gameplayRules")]
 [JsonDerivedType(typeof(AnimationPlayerComponent), typeDiscriminator: "animationplayer")]
+[JsonDerivedType(typeof(SoftBodyComponent), typeDiscriminator: "softbody")]
 public abstract class Component : ViewModelBase
 {
     [JsonPropertyName("IsEnabled")]

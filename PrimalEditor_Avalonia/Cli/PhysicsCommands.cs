@@ -245,4 +245,55 @@ public sealed class PhysicsCommands
         };
     }
 
+    [CliCommand("sim.soft.add",
+        Description = "为实体添加 SoftBody 文档组件（SB3）。preset: hanging_sheet|catch_net|custom（缺省 hanging_sheet）。" +
+            "单位：米/秒；仅写入场景文档并 MarkProjectDirty，原生物化随后续同步器/SIM。" +
+            "失败：实体不存在 → NotFound；已有 SoftBody → InvalidParams（冲突）；未知 preset → InvalidParams。" +
+            "返回 component version 与 preset。",
+        Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666","preset":"hanging_sheet"}""")]
+    public object SoftAdd(Guid entityGuid, string? preset = null)
+    {
+        var entity = RequireEntity(entityGuid);
+        if (entity.GetComponent<SoftBodyComponent>() != null)
+            throw CliError.InvalidParams($"实体已有 SoftBody 组件（guid={entityGuid.ToString().ToLowerInvariant()}）");
+
+        SoftBodyComponent soft;
+        try
+        {
+            soft = SoftBodyComponent.FromPreset(preset ?? "hanging_sheet");
+        }
+        catch (ArgumentOutOfRangeException ex)
+        {
+            throw CliError.InvalidParams(ex.Message);
+        }
+
+        entity.Components.Add(soft);
+        var worldEditor = RequireWorldEditor();
+        worldEditor.MarkProjectDirty();
+
+        return new
+        {
+            entityGuid = entityGuid,
+            version = soft.Version,
+            preset = soft.Preset,
+            mode = soft.Mode,
+            config_version = soft.ConfigVersion,
+        };
+    }
+
+    [CliCommand("sim.soft.remove",
+        Description = "移除实体 SoftBody 文档组件（SB3）。不改其他组件。实体不存在 → NotFound；无 SoftBody → InvalidParams。" +
+            "原生实例拆除随后续同步器。",
+        Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666"}""")]
+    public object SoftRemove(Guid entityGuid)
+    {
+        var entity = RequireEntity(entityGuid);
+        var soft = entity.GetComponent<SoftBodyComponent>()
+            ?? throw CliError.InvalidParams($"实体无 SoftBody 组件（guid={entityGuid.ToString().ToLowerInvariant()}）");
+        entity.Components.Remove(soft);
+        var worldEditor = RequireWorldEditor();
+        worldEditor.MarkProjectDirty();
+        return new { entityGuid = entityGuid, removed = true };
+    }
+
 }

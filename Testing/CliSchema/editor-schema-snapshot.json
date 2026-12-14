@@ -1,5 +1,5 @@
 {
-  "$version": "1a1467edc3510ffa",
+  "$version": "2164465f0b7343ba",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -2419,11 +2419,44 @@
       "returns": "object"
     },
     {
+      "verb": "sim.soft.add",
+      "channel": "editor",
+      "description": "为实体添加 SoftBody 文档组件（SB3）。preset: hanging_sheet|catch_net|custom（缺省 hanging_sheet）。单位：米/秒；仅写入场景文档并 MarkProjectDirty，原生物化随后续同步器/SIM。失败：实体不存在 → NotFound；已有 SoftBody → InvalidParams（冲突）；未知 preset → InvalidParams。返回 component version 与 preset。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\",\"preset\":\"hanging_sheet\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "preset",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
       "verb": "sim.soft.capabilities",
       "channel": "editor",
       "description": "查询柔体能力位（无需启动物理世界）：abi_version、format_version、backend（0=none 1=jolt_cpu_xpbd）、modes（bit0=cloth）、contact_support（bit0=rigid-soft）、max_instances/max_vertices/max_constraints、flags（bit0=compile_enabled）。引擎未加载或旧 DLL 缺符号时 available=false（非失败）。无参数。",
       "example": "{}",
       "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.remove",
+      "channel": "editor",
+      "description": "移除实体 SoftBody 文档组件（SB3）。不改其他组件。实体不存在 → NotFound；无 SoftBody → InvalidParams。原生实例拆除随后续同步器。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
       "returns": "object"
     },
     {

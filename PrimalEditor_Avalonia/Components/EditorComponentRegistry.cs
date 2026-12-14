@@ -40,6 +40,7 @@ public static class EditorComponentRegistry
         ["camera"] = new("camera", "Camera", typeof(CameraComponent), () => new CameraComponent()),
         ["collider"] = new("collider", "Collider", typeof(ColliderComponent), () => new ColliderComponent()),
         ["rigidbody"] = new("rigidbody", "Rigid Body", typeof(RigidBodyComponent), () => new RigidBodyComponent()),
+        ["softbody"] = new("softbody", "Soft Body", typeof(SoftBodyComponent), () => SoftBodyComponent.FromPreset("hanging_sheet")),
         ["particleFX"] = new("particleFX", "Particle FX", typeof(ParticleFXComponent), () => new ParticleFXComponent())
     };
 

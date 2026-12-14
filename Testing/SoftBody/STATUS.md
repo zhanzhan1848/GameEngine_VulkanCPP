@@ -36,8 +36,10 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
   - EngineDLL `PhysicsSoftGetCapsV1` / `LoadClothGridV1` / `ReleaseAssetV1` / `CreateV1` / `GetStateV1` / `CopyPositionsV1` / `RemoveV1` / `ResetV1` / `SetWindWorldMpsV1`
   - C# `PrimalEditor_Avalonia/Native/SoftBodyNative.cs` + `SoftBodyAbiV1Tests` (5 facts)
   - `UnitSoftBodyAbi` in soft-body-sb1.yml
-- Local (not pushed; waiting soft-body CI on tip `b4d84470`): `sim.soft.capabilities` + schema snapshot + SoftBodyCliTests
-- Remaining: push CLI after CI PASS; entity SoftBody component; rest of `sim.soft.*`; Player pack path; formal A01 DLL cross-load / Create round-trip; A02–A06
+- Local (not pushed; waiting soft-body CI on tip `b4d84470`):
+  - `sim.soft.capabilities` / `sim.soft.add` / `sim.soft.remove` + schema snapshot
+  - `SoftBodyComponent` + Serializer/registry/`SoftBodySerializerTests`
+- Remaining: push after CI PASS; synchronizer materialize; `sim.soft.set/status/reset`; Player pack; formal A01 DLL Create; A02–A06
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 
