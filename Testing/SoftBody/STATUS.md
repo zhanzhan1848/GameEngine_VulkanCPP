@@ -42,7 +42,8 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
   - SceneRuntimeSynchronizer soft materialize on Sync/SyncEntity/`sim.play`
   - Player `softbody` runtime line + parse/create/`any_physics`
 - Local (held for tip 041c28b6 CI): Engine SoftBody component bit + AddEntitySoftBody*V1
-- Remaining: formal A01 DLL Create round-trip; A02–A06 full; sync editor materialize to entity SoftBody path
+- Local (held): editor materialize binds via AddEntitySoftBodyV1; A01 Engine Create/GetState in UnitSoftBodyAbi
+- Remaining: formal A01 DLL cross-load Create; A02–A06 full
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 

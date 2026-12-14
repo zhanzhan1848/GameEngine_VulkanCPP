@@ -293,7 +293,7 @@
       "acceptance": "V1 描述符 72 B，所有偏移与字段值一致，旧符号可用，容量与版本错误无越界或半写",
       "document_line": 341,
       "status": "PARTIAL",
-      "notes": "Size/offset locks + POD field patterns: UnitSoftBodyAbi + SoftBodyAbiV1Tests. Create/GetState DLL cross-load and stale-frame capacity paths still open."
+      "notes": "Size/offset locks + POD field patterns + Engine Create/GetState/stale + copy_positions capacity: UnitSoftBodyAbi + SoftBodyAbiV1Tests. Formal DLL cross-load Create still open (Metal EngineDLL link blocked)."
     },
     {
       "id": "A02",

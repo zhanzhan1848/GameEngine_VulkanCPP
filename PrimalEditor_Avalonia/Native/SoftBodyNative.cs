@@ -181,6 +181,12 @@ public static class SoftBodyNative
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftSetWindWorldMpsV1", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint _PhysicsSoftSetWindWorldMpsV1(ulong softId, float[] windXyz);
 
+    [DllImport("PrimalEngine", EntryPoint = "AddEntitySoftBodyV1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint _AddEntitySoftBodyV1(uint entityId, ulong softId, ulong assetId, uint mode);
+
+    [DllImport("PrimalEngine", EntryPoint = "RemoveEntitySoftBodyV1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint _RemoveEntitySoftBodyV1(uint entityId);
+
     public static bool TryLoadClothGrid(ref SoftBodyClothGridV1 cook, out ulong asset)
     {
         asset = 0;
@@ -244,14 +250,42 @@ public static class SoftBodyNative
     }
 
     /// <summary>
+    /// Bind an existing soft instance to a native entity (single entity path).
+    /// </summary>
+    public static bool TryAddEntitySoftBody(uint entityId, ulong softId, ulong assetId, uint mode)
+    {
+        if (!NativeEngineBridge.IsLoaded || softId == 0 ||
+            entityId == 0 || entityId == NativeEngineBridge.InvalidEntityId)
+            return false;
+        try { return _AddEntitySoftBodyV1(entityId, softId, assetId, mode) != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+        catch (DllNotFoundException) { return false; }
+    }
+
+    /// <summary>
+    /// Remove SoftBody ECS component; also destroys the soft instance.
+    /// </summary>
+    public static bool TryRemoveEntitySoftBody(uint entityId)
+    {
+        if (!NativeEngineBridge.IsLoaded ||
+            entityId == 0 || entityId == NativeEngineBridge.InvalidEntityId)
+            return false;
+        try { return _RemoveEntitySoftBodyV1(entityId) != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+        catch (DllNotFoundException) { return false; }
+    }
+
+    /// <summary>
     /// Cook grid from SoftBodyComponent + Create at transform position.
-    /// Requires physics world already initialized. Returns soft handle (asset retained until Release).
+    /// When <paramref name="entityId"/> is valid, also binds via AddEntitySoftBodyV1
+    /// (editor/Player entity path). Requires physics world already initialized.
     /// </summary>
     public static bool TryMaterializeFromComponent(
         SoftBodyComponent soft,
         float posX, float posY, float posZ,
         out ulong softId,
-        out ulong assetId)
+        out ulong assetId,
+        uint entityId = 0)
     {
         softId = 0;
         assetId = 0;
@@ -292,6 +326,18 @@ public static class SoftBodyNative
             TryReleaseAsset(assetId);
             assetId = 0;
             return false;
+        }
+
+        if (entityId != 0 && entityId != NativeEngineBridge.InvalidEntityId)
+        {
+            if (!TryAddEntitySoftBody(entityId, softId, assetId, desc.Mode))
+            {
+                TryRemove(softId);
+                TryReleaseAsset(assetId);
+                softId = 0;
+                assetId = 0;
+                return false;
+            }
         }
 
         TrySetWind(softId, soft.WindWorldMpsX, soft.WindWorldMpsY, soft.WindWorldMpsZ);

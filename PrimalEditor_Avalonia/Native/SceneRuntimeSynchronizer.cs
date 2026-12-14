@@ -1678,10 +1678,11 @@ public sealed class SceneRuntimeSynchronizer
         if (!NativeEngineBridge.PhysicsIsInitialized()) return false;
         if (_softHandles.ContainsKey(entity.EntityGuid.Value)) return false;
 
+        var runtimeId = _entities.GetEntityId(entity.EntityGuid) ?? 0u;
         var t = entity.GetTransform() ?? IdentityTransform;
         if (!SoftBodyNative.TryMaterializeFromComponent(
                 soft, t.PositionX, t.PositionY, t.PositionZ,
-                out var softId, out var assetId))
+                out var softId, out var assetId, runtimeId))
         {
             Logger.Warning($"[SoftBody] materialize failed for '{entity.Name}' (preset={soft.Preset})");
             return false;
@@ -1689,13 +1690,25 @@ public sealed class SceneRuntimeSynchronizer
 
         _softHandles[entity.EntityGuid.Value] = softId;
         _softAssets[entity.EntityGuid.Value] = assetId;
-        Logger.Info($"[SoftBody] soft {softId} created for '{entity.Name}' (preset={soft.Preset})");
+        Logger.Info($"[SoftBody] soft {softId} created for '{entity.Name}' (preset={soft.Preset}" +
+                    (runtimeId != 0 ? $", entity={runtimeId}" : "") + ")");
         return true;
     }
 
     private void RemoveSoftBody(Guid entityGuid)
     {
-        if (_softHandles.Remove(entityGuid, out var softId))
+        // Prefer entity SoftBody remove (destroys soft via ECS); free TryRemove only
+        // when no native SoftBody component was bound.
+        var removedViaEntity = false;
+        try
+        {
+            var eg = new EntityGuid(entityGuid);
+            if (_entities.GetEntityId(eg) is { } runtimeId)
+                removedViaEntity = SoftBodyNative.TryRemoveEntitySoftBody(runtimeId);
+        }
+        catch (ArgumentException) { /* empty guid */ }
+
+        if (_softHandles.Remove(entityGuid, out var softId) && !removedViaEntity)
             SoftBodyNative.TryRemove(softId);
         if (_softAssets.Remove(entityGuid, out var assetId))
             SoftBodyNative.TryReleaseAsset(assetId);
@@ -1703,10 +1716,8 @@ public sealed class SceneRuntimeSynchronizer
 
     private void ClearAllSoftBodies()
     {
-        foreach (var softId in _softHandles.Values)
-            SoftBodyNative.TryRemove(softId);
-        foreach (var assetId in _softAssets.Values)
-            SoftBodyNative.TryReleaseAsset(assetId);
+        foreach (var guid in _softHandles.Keys.ToList())
+            RemoveSoftBody(guid);
         _softHandles.Clear();
         _softAssets.Clear();
     }

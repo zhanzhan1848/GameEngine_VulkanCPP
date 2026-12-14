@@ -1,5 +1,6 @@
 // SB3 A01 lite — SoftBodyAbiV1 POD size/offset locks + field round-trip.
 #include "Simulation/SoftBodyAbiV1.h"
+#include "Simulation/SoftBodyCook.h"
 #include "Simulation/SimulationAPI.h"
 
 #include <cstdio>
@@ -112,6 +113,72 @@ int main()
 
     (void)bad;
     (void)bad_desc;
+
+#if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
+    // A01 Create/GetState round-trip (Engine path; DLL cross-load still open on Metal).
+    {
+        using namespace primal::simulation;
+        settings s{};
+        s.max_worker_threads = 0;
+        s.fixed_dt = 1.f / 60.f;
+        CHECK(initialize(s));
+
+        soft_cloth_cook_desc cook{};
+        cook.nx = 3; cook.ny = 3;
+        cook.width_m = 0.2f; cook.height_m = 0.2f;
+        cook.area_density_kg_m2 = 0.3f;
+        cook.rest_plane = 1;
+        cook.origin_x = -0.1f; cook.origin_y = 1.f; cook.origin_z = -0.1f;
+
+        soft_cooked_cloth mesh{};
+        CHECK(soft_cook_cloth(cook, mesh) == soft_cook_error::ok);
+
+        soft_cloth_create_desc create{};
+        create.cooked = &mesh;
+        create.position_m = primal::math::v3{ 1.25f, -2.5f, 3.75f };
+        create.damping_per_s = 0.125f;
+        create.friction = 0.25f;
+        create.vertex_radius_m = 0.005f;
+        create.gravity_factor = 1.5f;
+        create.iterations = 7u;
+        create.update_com_position = false;
+
+        soft_id id{};
+        CHECK(soft_create_cloth(create, id) == soft_result::ok);
+        CHECK(id.value != 0);
+
+        soft_state st{};
+        CHECK(soft_get_state(id, st) == soft_result::ok);
+        CHECK(st.vertex_count == 9u);
+        CHECK(st.completed_step == 0u);
+
+        SoftBodyStateV1 abi{};
+        abi.soft_id = id.value;
+        abi.reset_epoch = st.reset_epoch;
+        abi.completed_step = st.completed_step;
+        abi.vertex_count = st.vertex_count;
+        abi.triangle_count = st.triangle_count;
+        abi.aabb_min[0] = st.aabb_min_m.x;
+        abi.aabb_min[1] = st.aabb_min_m.y;
+        abi.aabb_min[2] = st.aabb_min_m.z;
+        abi.aabb_max[0] = st.aabb_max_m.x;
+        abi.aabb_max[1] = st.aabb_max_m.y;
+        abi.aabb_max[2] = st.aabb_max_m.z;
+        abi.flags = st.flags;
+        CHECK(abi.soft_id == id.value);
+        CHECK(abi.vertex_count == 9u);
+        CHECK(sizeof(abi) == 64u);
+
+        // Capacity / null guard: copy_positions with zero capacity reports required.
+        u32 required = 0;
+        CHECK(soft_copy_positions(id, nullptr, 0, &required) == soft_result::ok);
+        CHECK(required == 9u);
+
+        CHECK(soft_remove(id) == soft_result::ok);
+        CHECK(soft_get_state(id, st) == soft_result::stale_handle);
+        shutdown();
+    }
+#endif
 
     if (g_fails)
     {
