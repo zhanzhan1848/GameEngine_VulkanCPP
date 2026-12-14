@@ -54,7 +54,8 @@ jobs:
           # Engine still compiles Graphics/Vulkan/*.cpp on Linux even with
           # ENABLE_VULKAN=OFF, so headers are required. Keep Vulkan OFF so
           # UnitTests does not REQUIRE glslangValidator for this CPU gate.
-          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libvulkan-dev libvolk-dev mesa-vulkan-drivers
 
       - name: Build SoftBody SB0 + existing physics CPU tests (soft body OFF)
         run: |
