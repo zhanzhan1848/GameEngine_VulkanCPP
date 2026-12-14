@@ -1,5 +1,5 @@
 {
-  "$version": "64943f22cab0e546",
+  "$version": "1a1467edc3510ffa",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -2414,6 +2414,14 @@
       "verb": "sim.play",
       "channel": "editor",
       "description": "启动物理仿真，按 60 Hz 逻辑时间推进刚体并回写实体 Transform，呈现帧率独立。无参数。须已打开项目；首次调用按默认参数初始化物理世界，初始化失败返回 NotReady。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.capabilities",
+      "channel": "editor",
+      "description": "查询柔体能力位（无需启动物理世界）：abi_version、format_version、backend（0=none 1=jolt_cpu_xpbd）、modes（bit0=cloth）、contact_support（bit0=rigid-soft）、max_instances/max_vertices/max_constraints、flags（bit0=compile_enabled）。引擎未加载或旧 DLL 缺符号时 available=false（非失败）。无参数。",
       "example": "{}",
       "params": [],
       "returns": "object"

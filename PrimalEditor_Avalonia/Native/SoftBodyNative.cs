@@ -137,7 +137,23 @@ public static class SoftBodyNative
     }
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftGetCapsV1", CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint PhysicsSoftGetCapsV1(ref SoftBodyCapsV1 outCaps);
+    private static extern uint _PhysicsSoftGetCapsV1(ref SoftBodyCapsV1 outCaps);
+
+    /// <summary>
+    /// Query soft-body caps without a physics world. Returns null if native is
+    /// unloaded or the export is missing (older DLL → unavailable).
+    /// </summary>
+    public static SoftBodyCapsV1? TryGetCaps()
+    {
+        if (!NativeEngineBridge.IsLoaded) return null;
+        try
+        {
+            var caps = new SoftBodyCapsV1();
+            return _PhysicsSoftGetCapsV1(ref caps) != 0 ? caps : null;
+        }
+        catch (EntryPointNotFoundException) { return null; }
+        catch (DllNotFoundException) { return null; }
+    }
 
     [DllImport("PrimalEngine", EntryPoint = "PhysicsSoftLoadClothGridV1", CallingConvention = CallingConvention.Cdecl)]
     public static extern uint PhysicsSoftLoadClothGridV1(ref SoftBodyClothGridV1 cook, out ulong outAsset);

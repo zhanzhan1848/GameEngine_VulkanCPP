@@ -208,4 +208,41 @@ public sealed class PhysicsCommands
         };
     }
 
+    [CliCommand("sim.soft.capabilities",
+        Description = "查询柔体能力位（无需启动物理世界）：abi_version、format_version、" +
+            "backend（0=none 1=jolt_cpu_xpbd）、modes（bit0=cloth）、contact_support（bit0=rigid-soft）、" +
+            "max_instances/max_vertices/max_constraints、flags（bit0=compile_enabled）。" +
+            "引擎未加载或旧 DLL 缺符号时 available=false（非失败）。无参数。",
+        Example = """{}""")]
+    public object SoftCapabilities()
+    {
+        var caps = SoftBodyNative.TryGetCaps();
+        if (caps is null)
+        {
+            return new
+            {
+                available = false,
+                reason = NativeEngineBridge.IsLoaded
+                    ? "soft_body_export_missing_or_disabled"
+                    : "engine_not_loaded",
+            };
+        }
+
+        return new
+        {
+            available = true,
+            abi_version = caps.Value.AbiVersion,
+            format_version = caps.Value.FormatVersion,
+            backend = caps.Value.Backend,
+            modes = caps.Value.Modes,
+            contact_support = caps.Value.ContactSupport,
+            max_instances = caps.Value.MaxInstances,
+            max_vertices = caps.Value.MaxVertices,
+            max_constraints = caps.Value.MaxConstraints,
+            flags = caps.Value.Flags,
+            compile_enabled = (caps.Value.Flags & 1u) != 0,
+            cloth = (caps.Value.Modes & 1u) != 0,
+        };
+    }
+
 }
