@@ -4,6 +4,7 @@
 // 32B vertex pack + expand/normals/tangents/AABB + replay round-trip (R01).
 
 #include "CommonHeaders.h"
+#include "SimulationAPI.h"
 
 #include <vector>
 
@@ -72,5 +73,15 @@ soft_deform_error soft_deform_encode_replay(const soft_deform_frame& frame,
                                            std::vector<u8>& out_bytes);
 soft_deform_error soft_deform_decode_replay(const u8* bytes, u32 size,
                                            soft_deform_frame& out);
+
+#if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
+// Capture a live soft instance into a DeformationFrame (world positions + topology).
+// Requires cooked triangle/UV sources supplied by caller (runtime does not store UVs).
+soft_deform_error soft_deform_capture_cloth(
+    soft_id id,
+    const u32* triangles, u32 triangle_count,
+    const f32* uvs_or_null,
+    soft_deform_frame& out);
+#endif
 
 } // namespace primal::simulation

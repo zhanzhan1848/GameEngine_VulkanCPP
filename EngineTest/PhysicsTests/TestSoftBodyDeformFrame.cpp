@@ -1,5 +1,6 @@
 // SB2 R01 lite: DeformationFrame expand, AABB, 32B pack, replay round-trip.
 #include "Simulation/SoftBodyDeformFrame.h"
+#include "Simulation/SoftBodyCook.h"
 
 #include <cmath>
 #include <cstdio>
@@ -144,11 +145,62 @@ static void test_synthetic_bend()
         CHECK(std::fabs(recover.positions_xyz[i] - flat.positions_xyz[i]) < 1e-6f);
 }
 
+#if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
+static void test_capture_from_live_cloth()
+{
+    settings s{};
+    s.max_worker_threads = 0;
+    s.fixed_dt = 1.f / 60.f;
+    CHECK(initialize(s));
+
+    soft_cloth_cook_desc cook{};
+    cook.nx = 5; cook.ny = 5;
+    cook.width_m = 0.4f; cook.height_m = 0.4f;
+    cook.area_density_kg_m2 = 0.3f;
+    cook.rest_plane = 0;
+    cook.origin_x = -0.2f; cook.origin_y = 1.f; cook.origin_z = 0.f;
+    std::vector<u32> fixed;
+    for (u32 x = 0; x < 5; ++x) fixed.push_back(4 * 5 + x);
+    cook.fixed_vertices = fixed.data();
+    cook.fixed_count = u32(fixed.size());
+    soft_cooked_cloth mesh{};
+    CHECK(soft_cook_cloth(cook, mesh) == soft_cook_error::ok);
+
+    soft_cloth_create_desc create{};
+    create.cooked = &mesh;
+    create.update_com_position = false;
+    soft_id id{};
+    CHECK(soft_create_cloth(create, id) == soft_result::ok);
+    set_running(true);
+    for (int i = 0; i < 30; ++i) step_once();
+
+    soft_deform_frame frame{};
+    CHECK(soft_deform_capture_cloth(id, mesh.triangles.data(), mesh.triangle_count,
+                                    nullptr, frame) == soft_deform_error::ok);
+    CHECK(frame.soft_id == id.value);
+    CHECK(frame.step == 30u);
+    CHECK(frame.vertex_count == mesh.vertex_count);
+    CHECK(frame.packed.size() == mesh.vertex_count);
+
+    std::vector<u8> blob;
+    CHECK(soft_deform_encode_replay(frame, blob) == soft_deform_error::ok);
+    soft_deform_frame back{};
+    CHECK(soft_deform_decode_replay(blob.data(), u32(blob.size()), back) == soft_deform_error::ok);
+    CHECK(back.step == 30u);
+
+    soft_remove(id);
+    shutdown();
+}
+#endif
+
 int main()
 {
     test_r01_roundtrip();
     test_uv_seam_weld_map();
     test_synthetic_bend();
+#if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
+    test_capture_from_live_cloth();
+#endif
     if (g_fails) {
         std::printf("TestSoftBodyDeformFrame FAILED (%d)\n", g_fails);
         return 1;

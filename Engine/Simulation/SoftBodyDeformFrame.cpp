@@ -212,6 +212,35 @@ soft_deform_error soft_deform_build(
     return soft_deform_error::ok;
 }
 
+#if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
+soft_deform_error soft_deform_capture_cloth(
+    soft_id id,
+    const u32* triangles, u32 triangle_count,
+    const f32* uvs_or_null,
+    soft_deform_frame& out)
+{
+    out = soft_deform_frame{};
+    u32 n = 0;
+    if (soft_copy_positions(id, nullptr, 0, &n) != soft_result::ok || n == 0)
+        return soft_deform_error::invalid_argument;
+    std::vector<f32> xyz(n * 3u);
+    if (soft_copy_positions(id, xyz.data(), n, &n) != soft_result::ok)
+        return soft_deform_error::invalid_argument;
+
+    soft_state st{};
+    if (soft_get_state(id, st) != soft_result::ok)
+        return soft_deform_error::invalid_argument;
+
+    const soft_deform_error rc = soft_deform_build(
+        xyz.data(), n, triangles, triangle_count, uvs_or_null, out);
+    if (rc != soft_deform_error::ok) return rc;
+    out.soft_id = id.value;
+    out.step = st.completed_step;
+    out.reset_epoch = st.reset_epoch;
+    return soft_deform_error::ok;
+}
+#endif
+
 soft_deform_error soft_deform_expand_from_sim(
     const f32* sim_positions_xyz, u32 sim_vertex_count,
     const u32* display_to_sim, u32 display_vertex_count,
