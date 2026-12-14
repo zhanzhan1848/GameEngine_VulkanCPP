@@ -1,0 +1,48 @@
+{
+  "format_version": 1,
+  "phase": "SB0",
+  "description": "No soft-body baseline: existing physics CPU/tool tests that must stay green with PRIMAL_ENABLE_SOFT_BODY=OFF. GPU device matrix deferred to SB2-G.",
+  "gpu_device_list": "deferred_to_SB2-G",
+  "jolt_commit": "e77f175595e64cb44218cc9d9d56fc365ad0e36a",
+  "build_variants": {
+    "soft_body_off": {
+      "cmake": "-DPRIMAL_ENABLE_SOFT_BODY=OFF",
+      "expect_soft_capabilities_enabled": false
+    },
+    "soft_body_on_compile_only": {
+      "cmake": "-DPRIMAL_ENABLE_SOFT_BODY=ON",
+      "expect_soft_capabilities_compile_flag": true,
+      "note": "SB0 only asserts the compile flag bit; soft create/step arrive in SB1"
+    }
+  },
+  "existing_physics_ctests": [
+    "UnitPhysicsSimulation",
+    "UnitPhysicsComponents",
+    "UnitPhysicsM4",
+    "UnitTestPhysicsJoints",
+    "UnitTestPhysicsCharacter",
+    "UnitHierarchyPhysics",
+    "UnitRuntimeClockPhysicsFluid"
+  ],
+  "existing_physics_ctests_notes": {
+    "UnitRuntimeClockPhysicsFluid": "Registered only when particle FX is enabled; OFF builds must list it as expected-absent rather than silent skip of the whole suite."
+  },
+  "sb0_new_ctests": [
+    "UnitSoftBodySb0"
+  ],
+  "sb0_python": [
+    "Testing/SoftBody/test_sb0_baseline.py",
+    "Testing/SoftBody/check_dependency_boundary.py"
+  ],
+  "planned_later_ctests": {
+    "SB1": [
+      "UnitSoftBodyCook",
+      "UnitSoftBodyWorld",
+      "UnitSoftBodyClock",
+      "UnitSoftBodyLifecycle"
+    ],
+    "SB2": [
+      "UnitSoftBodyDeformFrame"
+    ]
+  }
+}

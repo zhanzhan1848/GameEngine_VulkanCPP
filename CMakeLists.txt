@@ -67,6 +67,11 @@ endif()
 # Explicit macOS backend worktrees must not overwrite another tree's engine
 # archive or executable. Existing editor/CLI paths retain their defaults.
 option(PRIMAL_ISOLATED_OUTPUTS "Keep macOS build products or Windows integration test outputs inside the build tree" OFF)
+
+# Soft-body physics extension (Jolt CPU XPBD). Default OFF during validation so
+# rigid-body / character / clock baselines stay unchanged until a target enables it.
+# Docs/2026-12-14-soft-body-simulation-plan.md §2 / SB0.
+option(PRIMAL_ENABLE_SOFT_BODY "Enable soft-body physics extension (Jolt XPBD cloth/volume)" OFF)
 if(PRIMAL_IOS)
     # iOS（Xcode 多配置）：一律隔离在构建树内——iOS 产物（.app/静态库）属于
     # 构建树工件，绝不写回源码树 Darwin/。
@@ -521,6 +526,11 @@ if(NOT EMSCRIPTEN)
 # 变量，此处 set 对子目录生效。若未来引擎需要 Jolt GPU compute，在消费
 # 侧接入时连同 runner 的 glslc/dxc 一起恢复。
 set(JPH_USE_VK OFF)
+# Same rationale as JPH_USE_VK: engine consumes Jolt CPU soft/rigid APIs only.
+# Leaving Metal compute ON forces `xcrun metal` for Jolt Hair/*.hlsl even when the
+# Xcode Metal toolchain component is absent (SB0 local/CI CPU builds).
+set(JPH_USE_MTL OFF)
+set(JPH_USE_DX12 OFF)
 set(JOLT_ORIG_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
 if(NOT CMAKE_BUILD_TYPE MATCHES "^(Debug|Release|ReleaseASAN|ReleaseUBSAN|ReleaseTSAN|ReleaseCoverage|Distribution)$")
     set(CMAKE_BUILD_TYPE Debug)

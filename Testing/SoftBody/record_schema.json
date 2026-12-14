@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "primal.softbody.record.v1",
+  "title": "Primal SoftBody step record v1",
+  "description": "Frozen SB0 record envelope for soft-body physics steps and synthetic deformation frames. Binary .psrec packs share the same logical fields; this JSON schema validates the independent text/JSON reference path.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "magic",
+    "format_version",
+    "endian",
+    "units",
+    "fixture_id",
+    "seed",
+    "fixed_dt",
+    "gravity_mps2",
+    "iterations",
+    "world_generation",
+    "soft_id",
+    "topology_version",
+    "reset_epoch",
+    "physics_step",
+    "vertex_count",
+    "triangle_count",
+    "positions_xyz_m",
+    "content_sha256"
+  ],
+  "properties": {
+    "magic": { "const": "PSREC1" },
+    "format_version": { "type": "integer", "const": 1 },
+    "endian": { "const": "little" },
+    "units": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["length", "mass", "time", "angle", "up"],
+      "properties": {
+        "length": { "const": "m" },
+        "mass": { "const": "kg" },
+        "time": { "const": "s" },
+        "angle": { "const": "rad" },
+        "up": { "const": "Y" }
+      }
+    },
+    "fixture_id": {
+      "type": "string",
+      "enum": ["F0", "F1", "F2", "F3", "F4", "F5", "F6", "SYNTH3"]
+    },
+    "seed": { "type": "integer", "const": 42 },
+    "fixed_dt": { "type": "number", "const": 0.016666666666666666 },
+    "gravity_mps2": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    },
+    "iterations": { "type": "integer", "minimum": 1 },
+    "world_generation": { "type": "integer", "minimum": 0 },
+    "soft_id": { "type": "integer", "minimum": 0 },
+    "topology_version": { "type": "integer", "minimum": 0 },
+    "reset_epoch": { "type": "integer", "minimum": 0 },
+    "physics_step": { "type": "integer", "minimum": 0 },
+    "vertex_count": { "type": "integer", "minimum": 0 },
+    "triangle_count": { "type": "integer", "minimum": 0 },
+    "positions_xyz_m": {
+      "type": "array",
+      "description": "Flat xyz triples, length == 3 * vertex_count",
+      "items": { "type": "number" }
+    },
+    "triangles": {
+      "type": "array",
+      "description": "Optional flat u32 indices, length == 3 * triangle_count",
+      "items": { "type": "integer", "minimum": 0 }
+    },
+    "wind_world_mps": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    },
+    "owner_world_matrix_row_major": {
+      "type": "array",
+      "minItems": 16,
+      "maxItems": 16,
+      "items": { "type": "number" }
+    },
+    "aabb_world_min_m": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    },
+    "aabb_world_max_m": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    },
+    "content_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    }
+  }
+}

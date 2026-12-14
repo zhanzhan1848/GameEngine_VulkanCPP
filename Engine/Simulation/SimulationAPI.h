@@ -192,4 +192,23 @@ bool can_rebuild_play_world(game_entity::entity_id player);
 u64  body_create_mesh(const body_desc& d, const math::v3* vertices, u32 vcount,
                       const u32* indices, u32 icount);
 
+
+// ---- Soft-body capability query (SB0; no world required) ----
+// ABI/format versions freeze in SB3. Until PRIMAL_ENABLE_SOFT_BODY=1 and SB1
+// lands, soft_capabilities().enabled is false and mode bits are zero.
+struct soft_caps {
+    u32 abi_version{ 0 };
+    u32 format_version{ 0 };
+    u32 backend{ 0 };          // 0=none, 1=jolt_cpu_xpbd
+    u32 modes{ 0 };            // bit0 cloth, bit1 pressure, bit2 tet, bit3 skinned
+    u32 contact_support{ 0 };  // bit0 rigid-soft
+    u32 max_instances{ 0 };
+    u32 max_vertices{ 0 };
+    u32 max_constraints{ 0 };
+    u32 flags{ 0 };            // bit0 compile_enabled
+    u32 reserved{ 0 };
+};
+
+soft_caps soft_capabilities();
+
 } // namespace primal::simulation

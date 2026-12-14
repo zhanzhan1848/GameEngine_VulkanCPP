@@ -570,6 +570,14 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
     _HAS_EXCEPTIONS=0
 )
 
+# Soft-body extension gate (root option PRIMAL_ENABLE_SOFT_BODY). PUBLIC so
+# EngineDLL / EngineTest see the same value as Simulation sources.
+if(PRIMAL_ENABLE_SOFT_BODY)
+    target_compile_definitions(${PROJECT_NAME} PUBLIC PRIMAL_ENABLE_SOFT_BODY=1)
+else()
+    target_compile_definitions(${PROJECT_NAME} PUBLIC PRIMAL_ENABLE_SOFT_BODY=0)
+endif()
+
 # 粒子系统禁用定义
 # DISABLE_PARTICLE_FX 是 Engine/ParticleFX/* 全体源文件的编译守卫宏名
 # （Particles/ 目录用 DISABLE_PARTICLE_SYSTEM），两个宏必须同时给出，

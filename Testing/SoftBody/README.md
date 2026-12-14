@@ -1,0 +1,46 @@
+# SoftBody test kit
+
+Implements the SB0 baseline from `Docs/2026-12-14-soft-body-simulation-plan.md`
+(tracked copies live here because `/Docs/` is gitignored).
+
+## Frozen pins
+
+- Jolt submodule: `e77f175595e64cb44218cc9d9d56fc365ad0e36a` (v5.6.0)
+- Units: metres, kilograms, seconds, radians, right-handed Y-up
+- Fixed step: `h = 1/60 s`, seed `42`
+- CMake gate: `PRIMAL_ENABLE_SOFT_BODY` (default **OFF**)
+
+GPU / RHI device matrices are **deferred to SB2-G**.
+
+## Regenerate fixtures
+
+```bash
+python3 Testing/SoftBody/generate_inputs.py
+```
+
+## Local SB0 gate
+
+```bash
+python3 -m unittest discover -s Testing/SoftBody -p 'test_*.py' -v
+python3 Testing/SoftBody/check_dependency_boundary.py
+
+cmake -S . -B Darwin/SB0-Metal -DCMAKE_BUILD_TYPE=Debug \
+  -DPRIMAL_ISOLATED_OUTPUTS=ON -DPRIMAL_ENABLE_SOFT_BODY=OFF
+cmake --build Darwin/SB0-Metal --parallel 8 --target \
+  TestSoftBodySb0 TestPhysicsSimulation TestPhysicsJoints TestPhysicsCharacter
+ctest --test-dir Darwin/SB0-Metal -R '^(UnitSoftBodySb0|UnitPhysicsSimulation|UnitTestPhysicsJoints|UnitTestPhysicsCharacter)$' \
+  --output-on-failure --no-tests=error
+```
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `acceptance.json` | Case catalog (K/L/R/A/P/V/C/X) |
+| `baseline_cpu_matrix.json` | Existing physics ctests + SB0 variants |
+| `record_schema.json` | PSREC1 logical schema |
+| `cloth_math.py` | Independent F0/F1/F2 mass & topology math |
+| `reference_parse.py` | Independent JSON/binary parser + hash |
+| `generate_inputs.py` | Writes `fixtures/` + `golden/` |
+| `test_sb0_baseline.py` | Good packs pass; intentional corruption fails |
+| `check_dependency_boundary.py` | Simulation soft sources must not include Graphics |

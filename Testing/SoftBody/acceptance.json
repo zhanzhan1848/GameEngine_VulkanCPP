@@ -1,0 +1,493 @@
+{
+  "format_version": 2,
+  "kind": "proposed_acceptance_catalog",
+  "date": "2026-12-14",
+  "source": "Docs/2026-12-14-soft-body-simulation-plan.md",
+  "source_sha256": "a365c7234dad6ed268e5c441d90f287f55c14d6d8e46a7136bf1e278dceff06e",
+  "status": "NOT_RUN",
+  "thresholds": "proposed_unless_mandated_by_physics_S3",
+  "deferred_stages": [
+    "SB2-G"
+  ],
+  "prerequisites_for_exit": {
+    "SB0": [],
+    "SB1": [
+      "SB0"
+    ],
+    "SB2": [
+      "SB0",
+      "SB1"
+    ],
+    "SB3": [
+      "SB1",
+      "SB2"
+    ],
+    "SB4": [
+      "SB1",
+      "SB2",
+      "SB3"
+    ],
+    "SB2-G": [
+      "SB2",
+      "SB3",
+      "SB4"
+    ],
+    "SB5": [
+      "SB4"
+    ],
+    "SB6": [
+      "SB4"
+    ],
+    "SB7": [
+      "SB4"
+    ]
+  },
+  "stages": {
+    "SB0": [],
+    "SB1": [
+      "K01",
+      "K02",
+      "K03",
+      "K04",
+      "K05",
+      "K06",
+      "K07",
+      "K08",
+      "K09",
+      "L01",
+      "L02",
+      "L03"
+    ],
+    "SB2": [
+      "R01"
+    ],
+    "SB3": [
+      "A01",
+      "A02",
+      "A03",
+      "A04",
+      "A05",
+      "A06"
+    ],
+    "SB4": [
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05"
+    ],
+    "SB2-G": [
+      "R02",
+      "R03",
+      "R04",
+      "R05",
+      "R06",
+      "R07",
+      "R08",
+      "A05",
+      "P02",
+      "P03",
+      "P04",
+      "P05"
+    ],
+    "SB5": [
+      "V01",
+      "V02",
+      "V03"
+    ],
+    "SB6": [
+      "C01",
+      "C02",
+      "C03"
+    ],
+    "SB7": [
+      "X01",
+      "X02",
+      "X03",
+      "X04"
+    ]
+  },
+  "cases": [
+    {
+      "id": "K01",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "生成 F1 和 F2，人工公式核算点、面、面积与质量。加入零面积、坏索引、零密度、质量下溢、NaN、超长段、全固定和非法缩放",
+      "acceptance": "F1 为 825 点、1536 面、静止总质量 0.576 kg；F2 为 1089 点、2048 面、静止总质量 0.768 kg（均含设为固定前的份额）。坏输入返回定位信息且无残留实例",
+      "document_line": 324,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "K02",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "F0 显式覆写 `damping=0`，逐步比对独立双精度半隐式积分。令 `δ=h/迭代数`，`n=步号×迭代数`，`y=8−9.81δ²n(n+1)/2`",
+      "acceptance": "60 步内质心高度误差 ≤2 mm，边长相对误差 ≤0.1%，无横向漂移超过 1 mm。与连续解的偏差另列",
+      "document_line": 325,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "K03",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "F1 全程检查每个锚点和结构边。伸长取 `max(0,L/L₀−1)`，不将受压折叠计作拉伸；记录 5/10/20 次迭代及 LRA 开关校准曲线",
+      "acceptance": "静止锚点误差 ≤0.1 mm，匀速移动锚点 ≤1 mm。结构边伸长逐帧 p95 ≤3%、最大 ≤8%（默认 5 次迭代若超候选门槛，须按校准记录决定是否默认启用 LRA 或提高迭代数），无失控",
+      "document_line": 326,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "K04",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "F1 的无风、正风、反风与关风组，另从相同静止初态各施加单向风 120 步",
+      "acceptance": "正反组下缘平均 Z 相对无风各向对应方向偏移 ≥20 mm。关风末 60 步动能均值低于关风首 60 步。无效外力计数为零",
+      "document_line": 327,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "K05",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "F2 逐步取实际球心、顶点与布面三角形。用独立点到三角形距离算球侵入 `max(0,r−d)`，同时检查有向侧别和球心扫过路径",
+      "acceptance": "有真实接触。与无网球相比，首次接触后 30 步内且任一球首次触地前，网中球的向下速度至少一次比对照低 ≥0.1 m/s。球未穿网，最大侵入 ≤5 mm，超过 2 mm 不连续超过 2 步",
+      "document_line": 328,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "K06",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "刚体穿过候选包围盒但不触布，再做真实接触和两个实例并发，核对事件、接触点、法线方向与旧层矩阵",
+      "acceptance": "假接触数为 0，真实事件可追溯到正确实例和顶点，去重键无重复。旧 5×5 矩阵及刚体事件消费不变",
+      "document_line": 329,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "K07",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "F2 暂不放球，从布上方朝地板发射旧射线，检查旧角色落地、PFX 与新查询开关",
+      "acceptance": "旧查询穿过布返回同一地板和法线。可选布面拾取若未启用须明确报不支持，启用后命中三角形且法线正确",
+      "document_line": 330,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "K08",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "F1（含固定锚点与沿 X 匀速移动锚点变体）按精确整数时间线经宿主 `RuntimeClock` 模拟 30、60、120 Hz 呈现 4 s，与直接单步 240 次对照。暂停 2 s、重置，再向宿主 `RuntimeClock` 注入一次 1 s 卡顿",
+      "acceptance": "正常三组各 240 步，固定锚点与运动锚点在同构建同输入单线程下逐步摘要一致（追赶步无重复累加位移）。暂停不变，单步只增 1。宿主从整步边界注入 1 s 卡顿时推进 5 步并记录丢弃 55 步",
+      "document_line": 331,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "K09",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "F1 和 F2 从同初态分别用单线程及多线程重复 3 次，额外打开睡眠并施加新风或移动挂点",
+      "acceptance": "同机单线程稳定。不同线程按第 10 节容差和不变量判定，唤醒输入在目标步生效，无数据竞争或回调死锁",
+      "document_line": 332,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "L01",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "创建、删除、同槽复用、世界重建，重置后延迟提交旧代际的未来步命令和旧读取令牌，循环 1000 次",
+      "acceptance": "过期写入全部拒绝，旧租约内容不变，资源计数回到基线。关闭顺序在地址检查器下无悬挂访问",
+      "document_line": 333,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "L02",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "强制配额耗尽、缓冲不足、旧版本、事件积压、快照池占满、错误/重复步号、求解中非安全点调用，以及运行中修改结构参数（柔顺度/密度/固定集）触发安全点原子替换与故意失败",
+      "acceptance": "错误码准确（含非安全点返回 `Busy`、同步重复提交返回 `WrongStep`）、无部分写入、成功替换递增 `reset_epoch` 并清空速度与旧命令、失败重建保留旧体。人为触发的丢失计数准确，解除阻塞后恢复发布",
+      "document_line": 334,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "L03",
+      "stage": "SB1",
+      "stage_detail": "SB1",
+      "method": "禁用扩展后跑旧场景。启用扩展但不创建实例，再跑一遍原回归和无设备物理",
+      "acceptance": "原刚体、角色、层级、浮球和时钟基线无行为差异。空场无柔体逐帧分配，无 GPU 设备依赖",
+      "document_line": 335,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "R01",
+      "stage": "SB2",
+      "stage_detail": "SB2（纯 CPU，无 Graphics/RHI）",
+      "method": "合成三帧和 F3 静止映射，用独立 CPU 展开与 32B 打包/回放编解码，检查层级旋转、UV 缝、边界、法线/切线与 AABB",
+      "acceptance": "静止重建和同缝位置差 ≤0.1 mm，包围盒包含全部显示点，UV 与索引不变，无非法基向量，32B 打包有效字节与回放往返完全一致",
+      "document_line": 392,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "R02",
+      "stage": "SB2-G",
+      "stage_detail": "SB2-G（后置）",
+      "method": "选取实际 draw 使用的槽与范围读回，独立解包对照该帧 CPU 参考。强制 GPU 落后、窗口重建和两实例交错",
+      "acceptance": "直接上传的有效字节一致，模型空间位置最大差 ≤0.1 mm，法线与切线角误差 p99 ≤1°，所有提交读对实例与步号",
+      "document_line": 393,
+      "status": "NOT_RUN",
+      "deferred": true
+    },
+    {
+      "id": "R03",
+      "stage": "SB2-G",
+      "stage_detail": "SB2-G（后置）",
+      "method": "F1 正反面与侧面，空背景、遮挡板和无风静态对照。比较 ID、深度和轮廓",
+      "acceptance": "可见帧 IoU ≥0.99，轮廓双向最近距离 p95 ≤1.5 px，内部深度差 p99 ≤2 mm。无布及全遮挡时可见布像素为 0",
+      "document_line": 394,
+      "status": "NOT_RUN",
+      "deferred": true
+    },
+    {
+      "id": "R04",
+      "stage": "SB2-G",
+      "stage_detail": "SB2-G（后置）",
+      "method": "F1、F3 棋盘、法线及光照参考，固定相机，翻转光源，检查镜像 UV、背面和硬边",
+      "acceptance": "内部像素法线角误差 p95 ≤3°，线性颜色 MAE ≤0.02，缝无裂口、切线符号正确，翻面后受光方向与参考一致",
+      "document_line": 395,
+      "status": "NOT_RUN",
+      "deferred": true
+    },
+    {
+      "id": "R05",
+      "stage": "SB2-G",
+      "stage_detail": "SB2-G（后置）",
+      "method": "对每个有效级联用同帧 CPU 投影生成阴影轮廓，再比接收面上开关投影的差分。加入只更新主通道的故障",
+      "acceptance": "每个声明级联要求参考投影和接收区域各 ≥500 像素，阴影几何掩膜 IoU ≥0.98。单独核对接收面实际采样，阴影随布运动，旧区域不保留静态副本。故意冻结阴影须被检出",
+      "document_line": 396,
+      "status": "NOT_RUN",
+      "deferred": true
+    },
+    {
+      "id": "R06",
+      "stage": "SB2-G",
+      "stage_detail": "SB2-G（后置）",
+      "method": "F3 动静双实例、裁剪边界、暂停、出屏再入、跨 3 个槽反复更新 600 步，记录逐提交标识",
+      "acceptance": "预期可见实例无消失或重复，无串写和倒序。暂停时固定相机下几何不变，GPU 校验无新增错误，错误槽注入必失败",
+      "document_line": 397,
+      "status": "NOT_RUN",
+      "deferred": true
+    },
+    {
+      "id": "R07",
+      "stage": "SB2-G",
+      "stage_detail": "SB2-G（后置）",
+      "method": "F1、F2 每端各跑回放与实时两组。实时组 F1 第 121–150 步将顶边沿 X 匀速移 0.2 m 并保持至 180 步，检查第 120–181 步。F2 在首次接触前后从上下相机对照球网遮挡",
+      "acceptance": "两组分别过 R01–R06 适用项。实时组本地快照与画面对应，步号与输入一致，F1 额外运动响应与冻结回放可区分，F2 与本机深度参考的前后关系一致",
+      "document_line": 398,
+      "status": "NOT_RUN",
+      "deferred": true
+    },
+    {
+      "id": "A01",
+      "stage": "SB3",
+      "stage_detail": "SB3",
+      "method": "原生、C# 各写入有区别的字段，再交叉读回。覆盖尺寸、偏移、旧库、空指针、容量与换帧",
+      "acceptance": "V1 描述符 72 B，所有偏移与字段值一致，旧符号可用，容量与版本错误无越界或半写",
+      "document_line": 341,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "A02",
+      "stage": "SB3",
+      "stage_detail": "SB3",
+      "method": "UI 与 CLI 各创建同一配置，编辑、撤销、重做、保存、关闭并重开。重复物化和同 GUID 刷新",
+      "acceptance": "规范化配置、引用与单位一致，旧项目可读。单次编辑只占一条撤销，运行帧不污染场景，实例数量正确",
+      "document_line": 342,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "A03",
+      "stage": "SB3",
+      "stage_detail": "SB3",
+      "method": "仅柔体项目与混合项目各自导出，换目录、断开原工程后启动独立 Player。再切场景、生成/移除 Prefab",
+      "acceptance": "包中资源完整，锚点正确，真解算步数增加，单步输入轨迹与编辑器按同条件吻合，退出无残留",
+      "document_line": 343,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "A04",
+      "stage": "SB3",
+      "stage_detail": "SB3",
+      "method": "破坏绑定、删骨骼、换拓扑、缺资源、能力不支持，分别测试拒绝和显式允许的回放",
+      "acceptance": "指出对象、原因和修复动作。坏包不覆盖原件。回放标记清晰，无实时求解成功的误报",
+      "document_line": 344,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "A05",
+      "stage": "SB3",
+      "stage_detail": "SB3（无材质预检）/ SB2-G（正式签收）",
+      "method": "三名未参与实现者各自从模板配置、检查诊断、运行 Player，再换第二块布并修复一个坏挂点（SB3 先用线框/诊断做配置与 Player 逻辑预检；`SB2-G` 补齐真实材质渲染后执行最终正式签收）",
+      "acceptance": "每人主任务 ≤10 次有意操作且 ≤15 分钟，修复 ≤5 次操作。无需内部 ID、口头提示或改引擎。留视频、操作计数与返工记录；无真实材质渲染前不得以线框预检代签最终视觉可用性",
+      "document_line": 345,
+      "status": "NOT_RUN",
+      "deferred_graphics_followup": "SB2-G"
+    },
+    {
+      "id": "A06",
+      "stage": "SB3",
+      "stage_detail": "SB3",
+      "method": "900×600 逻辑工作区，100/150/200% 缩放、中文长名、键盘焦点、加载/失败状态。每类操作测至少 20 次",
+      "acceptance": "必需操作可达，普通操作 p95 ≤200 ms，任务反馈 p95 ≤500 ms，取消请求反馈 p95 ≤1 s。另列安装与计算等待",
+      "document_line": 346,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "R08",
+      "stage": "SB2-G",
+      "stage_detail": "SB2-G（后置）",
+      "method": "F4 及两个预设在编辑器 SIM、游戏 Play 和搬移后的独立 Player 跑持久窗口，调试线关闭，切换暂停、恢复、视角和场景",
+      "acceptance": "每入口录制至少 60 s，核对有材质的实物、接触、双面、阴影及其他横幅。无静止重影、闪烁、爆飞、可见裂缝或持续穿插。保留失败时间码",
+      "document_line": 399,
+      "status": "NOT_RUN",
+      "deferred": true
+    },
+    {
+      "id": "P01",
+      "stage": "SB4",
+      "stage_detail": "SB4（CPU）",
+      "method": "关闭扩展、编入但无实例，两组各预热 120 帧、采样 1200 帧，按 A–B–B–A 跑 3 轮",
+      "acceptance": "空场额外求解和上传均为 0。无实例时主线程 p95 增量候选 ≤0.1 ms，波动高于门槛时标记未定并加样",
+      "document_line": 436,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "P02",
+      "stage": "SB4",
+      "stage_detail": "SB4（CPU 项）/ SB2-G（GPU 项）",
+      "method": "配置相同材质与可见几何，分别测静态、仅回放、仅求解、完整运行（SB4 先测无渲染的物理与 CPU 展开；`SB2-G` 补测 GPU 上传/绘制与完整帧）。Release 关闭回读和验证层，记录 p50/p95/p99",
+      "acceptance": "目标桌面 60 Hz。4 布场景物理增量 p95 ≤2 ms/步、CPU 展开与打包 ≤1 ms/显示帧（SB4 签署）；上传与 GPU 增量 ≤1 ms/帧、完整轻场景 p95 ≤16.67 ms（`SB2-G` 签署）",
+      "document_line": 437,
+      "status": "NOT_RUN",
+      "deferred_graphics_followup": "SB2-G"
+    },
+    {
+      "id": "P03",
+      "stage": "SB4",
+      "stage_detail": "SB4（CPU）/ SB2-G（GPU 复核）",
+      "method": "从 1、4、16 块逐级增加，另测 65×65 与 129×129、密集接触、远近切换。记录约束数、分配、时间和拒绝点",
+      "acceptance": "容量取实机满足预算的最高已测档，超额返回 BudgetExceeded 或预先选择批准的低模。不能静默减少物理步、迭代或关闭碰撞",
+      "document_line": 438,
+      "status": "NOT_RUN",
+      "deferred_graphics_followup": "SB2-G"
+    },
+    {
+      "id": "P04",
+      "stage": "SB4",
+      "stage_detail": "SB4（CPU）/ SB2-G（GPU 回收）",
+      "method": "连续运行 ≥30 分钟，周期性暂停、传送、调窗、重建场景与 100 次装卸。独立执行 ASan/UBSan 和支持环境下的线程检查",
+      "acceptance": "零崩溃、死锁、非有限数、丢失发布和未说明设备错误。SB4 验证实例、订阅、租约与 CPU 内存回基线；`SB2-G` 补验活跃 GPU 缓冲回基线",
+      "document_line": 439,
+      "status": "NOT_RUN",
+      "deferred_graphics_followup": "SB2-G"
+    },
+    {
+      "id": "P05",
+      "stage": "SB4",
+      "stage_detail": "SB4（CPU 子集）/ SB2-G（全端图形）",
+      "method": "按设备清单汇总构建、测试、后端验证、实际窗口、编辑器与回退记录，故意删一份结果并替换成软件设备",
+      "acceptance": "缺项和错误设备均被汇总程序拦截，正式候选所有承诺项有独立通过证据，原物理和渲染回归无新增失败；SB4 仅签署非图形子范围，全端 RHI 随 `SB2-G` 补签",
+      "document_line": 440,
+      "status": "NOT_RUN",
+      "deferred_graphics_followup": "SB2-G"
+    },
+    {
+      "id": "V01",
+      "stage": "SB5",
+      "stage_detail": "SB5",
+      "method": "F5 闭壳比较压力关、低、高三组并注入开口、反向面、零体积",
+      "acceptance": "有效段体积为正，初始膨胀响应随系数增大，异常壳在创建前拒绝。记录 nRT 与 V，不能用调大体积刚度冒充气压",
+      "document_line": 352,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "V02",
+      "stage": "SB5",
+      "stage_detail": "SB5",
+      "method": "立方体压缩后释放，独立计算 `det(b−a,c−a,d−a)/6`，逐单元跟踪 600 步",
+      "acceptance": "翻转单元为 0，释放后末 60 步总体积误差 ≤3%，最差单元 ≤10%，压缩过程中存在可测非刚性形变",
+      "document_line": 353,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "V03",
+      "stage": "SB5",
+      "stage_detail": "SB5",
+      "method": "同一资产各生成两实例，经保存、搬包和不同后端回放，再跑实时碰撞",
+      "acceptance": "体积与表面映射吻合，实例互不修改，完整重过 A01–A04、R01–R08、P01–P05 适用项",
+      "document_line": 354,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "C01",
+      "stage": "SB6",
+      "stage_detail": "SB6",
+      "method": "F6 以独立 CPU 骨架参考验证混合、IK、根运动和镜头快速转向",
+      "acceptance": "固定点目标与骨架同一步，误差 ≤2 mm，权重、逆绑定与骨骼映射正确。下摆可见滞后且无二次蒙皮",
+      "document_line": 355,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "C02",
+      "stage": "SB6",
+      "stage_detail": "SB6",
+      "method": "计算衣物点及三角面到球/胶囊代理的有向距离，再用角色显示网格复查遮挡",
+      "acceptance": "代理最大穿入 ≤5 mm，超过 2 mm 不连续超过 2 步。角色真实画面无持续穿帮。不能只验代理或只看正面",
+      "document_line": 356,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "C03",
+      "stage": "SB6",
+      "stage_detail": "SB6",
+      "method": "播放中传送、换装、移除骨骼、停播重启、低帧率追赶与独立 Player 复现",
+      "acceptance": "历史正确重置、无旧衣帧、爆飞和悬空挂点。角色真机复测 A、R、P 各组适用项",
+      "document_line": 357,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "X01",
+      "stage": "SB7",
+      "stage_detail": "SB7",
+      "method": "绳索与杆单独建立悬链、受扭和释放夹具",
+      "acceptance": "验证端点、长度、角度、刚柔碰撞及生成表面，物理误差预算先独立冻结",
+      "document_line": 358,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "X02",
+      "stage": "SB7",
+      "stage_detail": "SB7",
+      "method": "普通路径与 GPU-driven 互换，增加世界阴影与动态 GI 对照",
+      "acceptance": "每条宣称支持的路径单独通过 R 组，对静态副本、过期包围盒、阴影和 GI 缓存做负对照",
+      "document_line": 359,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "X03",
+      "stage": "SB7",
+      "stage_detail": "SB7",
+      "method": "固定相机只动布，固定布只动相机，复用快照及跨帧传送",
+      "acceptance": "对照上次实际绘制的 CPU 投影，内部像素速度误差 p95 ≤0.5 px，历史重置不拖影",
+      "document_line": 360,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "X04",
+      "stage": "SB7",
+      "stage_detail": "SB7",
+      "method": "GPU 求解或自碰方案分开跑同输入，记录传输、 CPU 同步和约束成本。自碰另加折叠双层与相向布片",
+      "acceptance": "GPU 候选须在目标设备上满足同等精度和总帧预算才切换。自碰须独立验证非邻接三角相交及持续穿透，未测保持关闭",
+      "document_line": 361,
+      "status": "NOT_RUN"
+    }
+  ]
+}
