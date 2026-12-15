@@ -312,7 +312,8 @@
       "method": "仅柔体项目与混合项目各自导出，换目录、断开原工程后启动独立 Player。再切场景、生成/移除 Prefab",
       "acceptance": "包中资源完整，锚点正确，真解算步数增加，单步输入轨迹与编辑器按同条件吻合，退出无残留",
       "document_line": 343,
-      "status": "NOT_RUN"
+      "status": "PARTIAL",
+      "notes": "verify_editor_player.py + Player softbody line parse/create landed; live editor/package relocate and prefab switch still open."
     },
     {
       "id": "A04",
@@ -321,7 +322,8 @@
       "method": "破坏绑定、删骨骼、换拓扑、缺资源、能力不支持，分别测试拒绝和显式允许的回放",
       "acceptance": "指出对象、原因和修复动作。坏包不覆盖原件。回放标记清晰，无实时求解成功的误报",
       "document_line": 344,
-      "status": "NOT_RUN"
+      "status": "PARTIAL",
+      "notes": "SoftBodyCliTests cover missing entity NotFound+hint, remove/set without component InvalidParams, status configured:false, reset without materialize NotReady+hint. Bad-package/replay and topology refusal still open."
     },
     {
       "id": "A05",

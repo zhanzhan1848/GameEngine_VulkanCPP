@@ -41,8 +41,12 @@ void remove(component c)
     const id::id_type eindex{ id::index(c.get_id()) };
     if (eindex >= exists_flags.size() || !exists_flags[eindex]) return;
 
+    // WASM builds exclude Engine/Simulation/*.cpp (no Jolt). SoftBody ECS still
+    // ships for entity bit parity; skip soft_remove there — soft_id is cleared below.
+#if !defined(__EMSCRIPTEN__)
     if (soft_ids[eindex] != 0)
         simulation::soft_remove(simulation::soft_id{ soft_ids[eindex] });
+#endif
     // Cooked assets are reference-owned by the creator (EngineDLL asset table /
     // editor synchronizer). Do not release here — caller owns asset lifetime.
 

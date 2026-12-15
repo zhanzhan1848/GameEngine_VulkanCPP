@@ -123,4 +123,46 @@ public sealed class SoftBodyCliTests : IDisposable
         Assert.False(response.Ok);
         Assert.Equal(CliErrorCodes.InvalidParams, response.Error!.Code);
     }
+
+    [Fact]
+    public void SoftOps_MissingEntity_FailsNotFound()
+    {
+        var missing = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        foreach (var verb in new[] { "sim.soft.add", "sim.soft.remove", "sim.soft.set", "sim.soft.status", "sim.soft.reset" })
+        {
+            var response = Invoke(verb, new { entityGuid = missing });
+            Assert.False(response.Ok);
+            Assert.Equal(CliErrorCodes.NotFound, response.Error!.Code);
+            Assert.False(string.IsNullOrWhiteSpace(response.Error.Hint));
+        }
+    }
+
+    [Fact]
+    public void SoftRemove_WithoutComponent_FailsInvalidParams()
+    {
+        var response = Invoke("sim.soft.remove", new { entityGuid = _entity.EntityGuid.Value });
+        Assert.False(response.Ok);
+        Assert.Equal(CliErrorCodes.InvalidParams, response.Error!.Code);
+    }
+
+    [Fact]
+    public void SoftStatus_WithoutComponent_ReportsConfiguredFalse()
+    {
+        var response = Invoke("sim.soft.status", new { entityGuid = _entity.EntityGuid.Value });
+        Assert.True(response.Ok, response.Error?.Message);
+        var json = System.Text.Json.JsonSerializer.Serialize(response.Data);
+        Assert.Contains("\"configured\":false", json);
+        Assert.Contains("\"materialized\":false", json);
+    }
+
+    [Fact]
+    public void SoftReset_WithoutMaterialize_FailsNotReady()
+    {
+        var guid = _entity.EntityGuid.Value;
+        Assert.True(Invoke("sim.soft.add", new { entityGuid = guid }).Ok);
+        var response = Invoke("sim.soft.reset", new { entityGuid = guid });
+        Assert.False(response.Ok);
+        Assert.Equal(CliErrorCodes.NotReady, response.Error!.Code);
+        Assert.False(string.IsNullOrWhiteSpace(response.Error.Hint));
+    }
 }
