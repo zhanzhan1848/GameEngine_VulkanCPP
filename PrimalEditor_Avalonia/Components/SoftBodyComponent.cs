@@ -84,7 +84,7 @@ public sealed class SoftBodyComponent : Component
     public uint ConfigVersion { get; set; } = 1;
 
     public override IMSComponent GetMultiselectionComponent(MSEntity msEntity) =>
-        throw new NotSupportedException("SoftBody multi-selection is not yet implemented.");
+        new MSSoftBody(msEntity);
 
     public static SoftBodyComponent FromPreset(string preset)
     {

@@ -87,11 +87,24 @@ public class PropertiesViewModel : ViewModelBase
         }
     }
 
+    private MSSoftBody? _softBody;
+    public MSSoftBody? SoftBody
+    {
+        get => _softBody;
+        private set
+        {
+            if (_softBody != null) _softBody.PropertyChanged -= OnSoftBodyPropertyChanged;
+            _softBody = value;
+            if (_softBody != null) _softBody.PropertyChanged += OnSoftBodyPropertyChanged;
+        }
+    }
+
     // ---- 角色动画（character-animation S1；声明式组件，无原生推送）----
     public MSAnimationPlayer? AnimationPlayer { get; private set; }
 
     public bool HasColliderComponent => Collider != null;
     public bool HasRigidBodyComponent => RigidBody != null;
+    public bool HasSoftBodyComponent => SoftBody != null;
     public bool HasAnimationPlayerComponent => AnimationPlayer != null;
 
     // Inspector 绑定包装（ComboBox 用 SelectedIndex；nullable float 直绑）
@@ -118,6 +131,21 @@ public class PropertiesViewModel : ViewModelBase
     public float? RigidBodyMass { get => RigidBody?.Mass; set { if (RigidBody != null) RigidBody.Mass = value; } }
     public float? RigidBodyRestitution { get => RigidBody?.Restitution; set { if (RigidBody != null) RigidBody.Restitution = value; } }
     public float? RigidBodyFriction { get => RigidBody?.Friction; set { if (RigidBody != null) RigidBody.Friction = value; } }
+
+    // SoftBody（SB3 A02）：Inspector 绑定包装；结构字段写回会 bump ConfigVersion。
+    public System.Collections.Generic.IReadOnlyList<string> SoftBodyPresetOptions { get; } =
+        new[] { "hanging_sheet", "catch_net", "custom" };
+    public string? SoftBodyPreset { get => SoftBody?.Preset; set { if (SoftBody != null) SoftBody.Preset = value; } }
+    public float? SoftBodyDampingPerS { get => SoftBody?.DampingPerS; set { if (SoftBody != null) SoftBody.DampingPerS = value; } }
+    public float? SoftBodyFriction { get => SoftBody?.Friction; set { if (SoftBody != null) SoftBody.Friction = value; } }
+    public int? SoftBodyIterations { get => SoftBody?.Iterations; set { if (SoftBody != null) SoftBody.Iterations = value; } }
+    public float? SoftBodyWindX { get => SoftBody?.WindWorldMpsX; set { if (SoftBody != null) SoftBody.WindWorldMpsX = value; } }
+    public float? SoftBodyWindY { get => SoftBody?.WindWorldMpsY; set { if (SoftBody != null) SoftBody.WindWorldMpsY = value; } }
+    public float? SoftBodyWindZ { get => SoftBody?.WindWorldMpsZ; set { if (SoftBody != null) SoftBody.WindWorldMpsZ = value; } }
+    public int? SoftBodyNx { get => SoftBody?.Nx; set { if (SoftBody != null) SoftBody.Nx = value; } }
+    public int? SoftBodyNy { get => SoftBody?.Ny; set { if (SoftBody != null) SoftBody.Ny = value; } }
+    public float? SoftBodyWidthM { get => SoftBody?.WidthM; set { if (SoftBody != null) SoftBody.WidthM = value; } }
+    public float? SoftBodyHeightM { get => SoftBody?.HeightM; set { if (SoftBody != null) SoftBody.HeightM = value; } }
 
     // character-animation S1：Inspector 绑定包装（两个路径 + ClipIndex/Speed + Playing/Loop；
     // 混合选中时为 null/空，输入即写回全部选中组件——Collider 段同款语义）。
@@ -830,6 +858,7 @@ public class PropertiesViewModel : ViewModelBase
                 MeshRenderer = null;
                 Collider = null;
                 RigidBody = null;
+                SoftBody = null;
                 AnimationPlayer = null;
                 MeshAsset = null;
                 HasMaterialOverrideComponent = false;
@@ -844,6 +873,7 @@ public class PropertiesViewModel : ViewModelBase
                 MeshRenderer = HasCommonComponent<MeshRendererComponent>(ms) ? new MSMeshRenderer(ms) : null;
                 Collider = HasCommonComponent<ColliderComponent>(ms) ? new MSCollider(ms) : null;
                 RigidBody = HasCommonComponent<RigidBodyComponent>(ms) ? new MSRigidBody(ms) : null;
+                SoftBody = HasCommonComponent<SoftBodyComponent>(ms) ? new MSSoftBody(ms) : null;
                 AnimationPlayer = HasCommonComponent<AnimationPlayerComponent>(ms) ? new MSAnimationPlayer(ms) : null;
                 RebuildMeshAsset(ms.SelectedEntities);
                 HasMaterialOverrideComponent = HasCommonComponent<MaterialOverrideComponent>(ms);
@@ -1160,6 +1190,60 @@ public class PropertiesViewModel : ViewModelBase
         PushPhysicsComponentsToNative();
     }
 
+    // SoftBody（SB3）：wind 即时写原生；结构字段只 bump ConfigVersion（下一次 materialize 生效）。
+    private void OnSoftBodyPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        MarkProjectDirty();
+        var name = e.PropertyName ?? string.Empty;
+        if (name is nameof(MSSoftBody.WindWorldMpsX)
+            or nameof(MSSoftBody.WindWorldMpsY)
+            or nameof(MSSoftBody.WindWorldMpsZ))
+        {
+            PushSoftBodyWindToNative();
+        }
+        // Preset rewrite refreshes grid fields; mirror wrappers without re-entering MSSoftBody.Refresh.
+        if (name is nameof(MSSoftBody.Preset)
+            or nameof(MSSoftBody.Nx) or nameof(MSSoftBody.Ny)
+            or nameof(MSSoftBody.WidthM) or nameof(MSSoftBody.HeightM)
+            or nameof(MSSoftBody.DampingPerS) or nameof(MSSoftBody.Friction)
+            or nameof(MSSoftBody.Iterations)
+            or nameof(MSSoftBody.WindWorldMpsX) or nameof(MSSoftBody.WindWorldMpsY) or nameof(MSSoftBody.WindWorldMpsZ))
+        {
+            OnPropertyChanged(nameof(SoftBodyPreset));
+            OnPropertyChanged(nameof(SoftBodyDampingPerS));
+            OnPropertyChanged(nameof(SoftBodyFriction));
+            OnPropertyChanged(nameof(SoftBodyIterations));
+            OnPropertyChanged(nameof(SoftBodyWindX));
+            OnPropertyChanged(nameof(SoftBodyWindY));
+            OnPropertyChanged(nameof(SoftBodyWindZ));
+            OnPropertyChanged(nameof(SoftBodyNx));
+            OnPropertyChanged(nameof(SoftBodyNy));
+            OnPropertyChanged(nameof(SoftBodyWidthM));
+            OnPropertyChanged(nameof(SoftBodyHeightM));
+        }
+    }
+
+    private void PushSoftBodyWindToNative()
+    {
+        var selected = _msEntity.SelectedEntities;
+        if (selected.Count == 0 || !NativeEngineBridge.IsLoaded) return;
+        var lifetime = Avalonia.Application.Current?.ApplicationLifetime
+            as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime;
+        var worldEditor = lifetime?.MainWindow?.DataContext is MainWindowViewModel mainVm
+            ? mainVm.WorldEditor
+            : null;
+        if (worldEditor == null) return;
+
+        foreach (var entity in selected)
+        {
+            var soft = entity.GetComponent<SoftBodyComponent>();
+            if (soft == null) continue;
+            if (!worldEditor.SceneSynchronizer.TryGetSoftHandle(entity.EntityGuid.Value, out var softId))
+                continue;
+            SoftBodyNative.TrySetWind(softId, soft.WindWorldMpsX, soft.WindWorldMpsY, soft.WindWorldMpsZ);
+        }
+    }
+
     private void PushPhysicsComponentsToNative()
     {
         var selected = _msEntity.SelectedEntities;
@@ -1399,6 +1483,19 @@ public class PropertiesViewModel : ViewModelBase
         OnPropertyChanged(nameof(HasLightComponent));
         OnPropertyChanged(nameof(HasColliderComponent));
         OnPropertyChanged(nameof(HasRigidBodyComponent));
+        OnPropertyChanged(nameof(HasSoftBodyComponent));
+        SoftBody?.Refresh();
+        OnPropertyChanged(nameof(SoftBodyPreset));
+        OnPropertyChanged(nameof(SoftBodyDampingPerS));
+        OnPropertyChanged(nameof(SoftBodyFriction));
+        OnPropertyChanged(nameof(SoftBodyIterations));
+        OnPropertyChanged(nameof(SoftBodyWindX));
+        OnPropertyChanged(nameof(SoftBodyWindY));
+        OnPropertyChanged(nameof(SoftBodyWindZ));
+        OnPropertyChanged(nameof(SoftBodyNx));
+        OnPropertyChanged(nameof(SoftBodyNy));
+        OnPropertyChanged(nameof(SoftBodyWidthM));
+        OnPropertyChanged(nameof(SoftBodyHeightM));
         OnPropertyChanged(nameof(HasAnimationPlayerComponent));
         OnPropertyChanged(nameof(HasEnvironmentComponent));
         OnPropertyChanged(nameof(EnvironmentVM));

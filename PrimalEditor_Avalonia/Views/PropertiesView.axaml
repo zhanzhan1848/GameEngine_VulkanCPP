@@ -166,6 +166,59 @@
                 </Grid>
             </StackPanel>
 
+            <!-- ===== SOFT BODY（SB3 A02） ===== -->
+            <StackPanel IsVisible="{Binding HasSoftBodyComponent}" Spacing="6">
+                <Separator Margin="0,12"/>
+
+                <TextBlock Text="SOFT BODY"
+                       FontFamily="{DynamicResource FontDisplay}"
+                       FontWeight="SemiBold" FontSize="12" LetterSpacing="1"
+                       Foreground="{DynamicResource CoralBrush}"
+                       Margin="0,0,0,6"/>
+                <Grid ColumnDefinitions="2*,3*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto" Margin="0,3">
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Preset" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"/>
+                    <ComboBox Grid.Row="0" Grid.Column="1"
+                              ItemsSource="{Binding SoftBodyPresetOptions}"
+                              SelectedItem="{Binding SoftBodyPreset, Mode=TwoWay}"/>
+
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="Damping /s" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"/>
+                    <TextBox  Grid.Row="1" Grid.Column="1" Text="{Binding SoftBodyDampingPerS, Mode=TwoWay}"/>
+
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Friction" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"/>
+                    <TextBox  Grid.Row="2" Grid.Column="1" Text="{Binding SoftBodyFriction, Mode=TwoWay}"/>
+
+                    <TextBlock Grid.Row="3" Grid.Column="0" Text="Iterations" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"/>
+                    <TextBox  Grid.Row="3" Grid.Column="1" Text="{Binding SoftBodyIterations, Mode=TwoWay}"/>
+
+                    <TextBlock Grid.Row="4" Grid.Column="0" Text="Wind m/s" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"/>
+                    <UniformGrid Grid.Row="4" Grid.Column="1" Rows="1" Columns="3" ColumnSpacing="2">
+                        <TextBox Text="{Binding SoftBodyWindX, Mode=TwoWay}"/>
+                        <TextBox Text="{Binding SoftBodyWindY, Mode=TwoWay}"/>
+                        <TextBox Text="{Binding SoftBodyWindZ, Mode=TwoWay}"/>
+                    </UniformGrid>
+
+                    <TextBlock Grid.Row="5" Grid.Column="0" Text="Grid Nx Ny" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"/>
+                    <UniformGrid Grid.Row="5" Grid.Column="1" Rows="1" Columns="2" ColumnSpacing="2">
+                        <TextBox Text="{Binding SoftBodyNx, Mode=TwoWay}"/>
+                        <TextBox Text="{Binding SoftBodyNy, Mode=TwoWay}"/>
+                    </UniformGrid>
+
+                    <TextBlock Grid.Row="6" Grid.Column="0" Text="Width m" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"/>
+                    <TextBox  Grid.Row="6" Grid.Column="1" Text="{Binding SoftBodyWidthM, Mode=TwoWay}"/>
+
+                    <TextBlock Grid.Row="7" Grid.Column="0" Text="Height m" VerticalAlignment="Center"
+                               Foreground="{DynamicResource SecondaryTextBrush}"/>
+                    <TextBox  Grid.Row="7" Grid.Column="1" Text="{Binding SoftBodyHeightM, Mode=TwoWay}"/>
+                </Grid>
+            </StackPanel>
+
             <!-- ===== ANIMATION PLAYER（character-animation S1） ===== -->
             <StackPanel IsVisible="{Binding HasAnimationPlayerComponent}" Spacing="6">
                 <Separator Margin="0,12"/>

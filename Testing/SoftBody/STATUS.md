@@ -15,13 +15,17 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
-### Tip `c373712f3ae5596f69145300d4d9c3682d940346` (2026-12-15) — FULL PASS
+### Tip `441b851a7b9abe35be103df9359fcb14efce5f9e` (2026-12-15) — SoftBody SB PASS
 
-- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49481807635
-- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49481807661
-- PrimalEngine CI: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49481807715
-- Flaky: none; CLI Framework + WASM success (macOS smoke skipped)
-- Includes: A02 save/reload SoftBodySerializer + SoftAdd→scene.save→LoadScene disk round-trip
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49490245593
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49490245550
+- PrimalEngine CI: cancelled (origin/dev tip-churn to neural `afa8f93f`); SoftBody SB gates green; SoftBodyCliTests Passed on this tip
+- Flaky: none soft-body; out-of-scope Pfx headless NRE on CLI Framework ignored
+- Includes: STATUS c373 PASS + A03 `verify_editor_player.py --package-only`
+
+### Prior tip `c373712f3ae5596f69145300d4d9c3682d940346`
+
+- Soft body SB0/SB1 + PrimalEngine FULL PASS (A02 save/reload)
 
 ### Prior tip `0b99d1786bb1cdd8932fa5502e9ac22206cf8b4f`
 
@@ -49,11 +53,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `c373712f` PASS)
+### SB3 — ABI / C# / CLI / Player (after `441b851a` SoftBody SB PASS)
 
-- Signed through tip `c373712f`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + Engine SoftBody bit + entity bind + A01 Engine Create/GetState + A02 UndoRedo + A02 save/reload + A04 CLI error paths + WASM SoftBody link
-- This push: A03 `verify_editor_player.py --package-only` + player discovery / package layout offline PASS; acceptance A03 notes
-- Remaining: formal A01 DLL cross-load Create; A02 UI inspector + live materialize counts; A03 live Player/prefab; A05–A06
+- Signed through tip `441b851a`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + Engine SoftBody bit + entity bind + A01 Engine Create/GetState + A02 UndoRedo + A02 save/reload + A03 package-only + A04 CLI error paths + WASM SoftBody link
+- This push: A02 SoftBody inspector (`MSSoftBody` + PropertiesView) + ConfigVersion/wind parity tests; acceptance A02 notes
+- Remaining: formal A01 DLL cross-load Create; A02 live materialize rematerialize counts; A03 live Player/prefab; A05–A06
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 
