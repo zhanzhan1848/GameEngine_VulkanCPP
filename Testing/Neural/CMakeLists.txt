@@ -22,3 +22,8 @@ endforeach()
 add_test(NAME NeuralMissingParity
     COMMAND "${CMAKE_COMMAND}" "-Dtest=$<TARGET_FILE:TestNeuralWeights>"
             "-Dfixtures=${incomplete}" -P "${CMAKE_CURRENT_SOURCE_DIR}/expect_missing_parity.cmake")
+
+option(PRIMAL_TEST_NEURAL_CHANNEL "Build the standalone channel tool and reference tests" OFF)
+if(PRIMAL_TEST_NEURAL_CHANNEL)
+    include("${CMAKE_CURRENT_LIST_DIR}/ChannelTests.cmake")
+endif()
