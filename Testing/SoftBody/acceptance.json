@@ -384,7 +384,8 @@
       "method": "从 1、4、16 块逐级增加，另测 65×65 与 129×129、密集接触、远近切换。记录约束数、分配、时间和拒绝点",
       "acceptance": "容量取实机满足预算的最高已测档，超额返回 BudgetExceeded 或预先选择批准的低模。不能静默减少物理步、迭代或关闭碰撞",
       "document_line": 438,
-      "status": "NOT_RUN",
+      "status": "IN_PROGRESS",
+      "lite": "UnitSoftBodyCpuP03 (ladder 1/4/16 9x9; dense contact; quota_exceeded; hi-res via PRIMAL_SOFT_P03_HIRES); formal budget tier pending",
       "deferred_graphics_followup": "SB2-G"
     },
     {

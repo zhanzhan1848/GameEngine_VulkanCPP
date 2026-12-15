@@ -79,3 +79,10 @@ target_include_directories(TestSoftBodyCpuP02 PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyCpuP02 PRIVATE Engine)
 add_test(NAME UnitSoftBodyCpuP02 COMMAND TestSoftBodyCpuP02)
+
+# SoftBody SB4 — P03 lite capacity ladder / dense contact / quota reject (soft ON).
+add_executable(TestSoftBodyCpuP03 TestSoftBodyCpuP03.cpp)
+target_include_directories(TestSoftBodyCpuP03 PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyCpuP03 PRIVATE Engine)
+add_test(NAME UnitSoftBodyCpuP03 COMMAND TestSoftBodyCpuP03)

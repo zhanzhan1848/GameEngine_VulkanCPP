@@ -69,7 +69,7 @@ jobs:
           cmake --build build-soft-sb1-on --parallel 4 --target \
             TestSoftBodySb0 TestSoftBodyCook TestSoftBodyWorld TestSoftBodyLifecycle \
             TestSoftBodyClock TestSoftBodyThreads TestSoftBodyDeformFrame TestSoftBodyAbi \
-            TestSoftBodyCpuBaseline TestSoftBodyCpuP02
+            TestSoftBodyCpuBaseline TestSoftBodyCpuP02 TestSoftBodyCpuP03
           ctest --test-dir build-soft-sb1-on \
-            -R '^(UnitSoftBodySb0|UnitSoftBodyCook|UnitSoftBodyWorld|UnitSoftBodyLifecycle|UnitSoftBodyClock|UnitSoftBodyThreads|UnitSoftBodyDeformFrame|UnitSoftBodyAbi|UnitSoftBodyCpuBaseline|UnitSoftBodyCpuP02)$' \
+            -R '^(UnitSoftBodySb0|UnitSoftBodyCook|UnitSoftBodyWorld|UnitSoftBodyLifecycle|UnitSoftBodyClock|UnitSoftBodyThreads|UnitSoftBodyDeformFrame|UnitSoftBodyAbi|UnitSoftBodyCpuBaseline|UnitSoftBodyCpuP02|UnitSoftBodyCpuP03)$' \
             --output-on-failure --no-tests=error

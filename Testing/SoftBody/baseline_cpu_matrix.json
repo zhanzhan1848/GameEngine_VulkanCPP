@@ -46,7 +46,8 @@
     ],
     "SB4": [
       "UnitSoftBodyCpuBaseline",
-      "UnitSoftBodyCpuP02"
+      "UnitSoftBodyCpuP02",
+      "UnitSoftBodyCpuP03"
     ]
   },
   "sb4_p01_lite": {
@@ -64,5 +65,14 @@
     "ci_defaults": { "warm": 60, "sample": 120 },
     "formal": { "solve_p95_ms": 2.0, "expand_pack_p95_ms": 1.0, "build": "Release" },
     "note": "CPU-only; GPU upload/draw deferred to SB2-G"
+  },
+  "sb4_p03_lite": {
+    "ctest": "UnitSoftBodyCpuP03",
+    "ladder": [1, 4, 16],
+    "grid_default": "9x9",
+    "hires_env": "PRIMAL_SOFT_P03_HIRES",
+    "checks": ["completed_step_advances", "dense_contact_drain", "quota_exceeded_on_overflow"],
+    "ci_defaults": { "warm": 30, "sample": 60, "hires": 0 },
+    "note": "BudgetExceeded maps to soft_result::quota_exceeded; hi-res 65/129 opt-in"
   }
 }
