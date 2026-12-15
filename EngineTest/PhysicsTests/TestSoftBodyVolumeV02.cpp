@@ -1,5 +1,5 @@
-// SB5 V02 lite: tet cube compress/release with independent det/6 volume tracking.
-// Formal: 600 steps, ≤3% total / ≤10% worst cell — CI uses shortened track.
+// SB5 V02: tet cube compress/release with independent det/6 volume tracking.
+// Defaults match formal: 600 release steps, tail 60, ≤3% total / ≤10% worst cell.
 #include "Simulation/SimulationAPI.h"
 
 #include <cmath>
@@ -62,8 +62,8 @@ int main()
 {
     const int settle_steps = env_int("PRIMAL_SOFT_V02_SETTLE", 40);
     const int compress_steps = env_int("PRIMAL_SOFT_V02_COMPRESS", 60);
-    const int release_steps = env_int("PRIMAL_SOFT_V02_RELEASE", 180); // formal 600
-    const int tail = env_int("PRIMAL_SOFT_V02_TAIL", 30);             // formal 60
+    const int release_steps = env_int("PRIMAL_SOFT_V02_RELEASE", 600);
+    const int tail = env_int("PRIMAL_SOFT_V02_TAIL", 60);
 
     CHECK((soft_capabilities().modes & 4u) == 4u);
 
@@ -165,12 +165,13 @@ int main()
     }
     tail_err /= f32(tail);
 
-    // Lite gates (formal: 3% / 10% over longer window).
-    CHECK(tail_err <= 0.08f);
-    CHECK(worst_rel <= 0.25f);
+    // Formal gates: ≤3% total volume / ≤10% worst cell over final tail window.
+    CHECK(tail_err <= 0.03f);
+    CHECK(worst_rel <= 0.10f);
     std::printf(
-        "SoftBody V02 lite n_tet=%u V0=%.6f h0=%.4f h_press=%.4f tail_rel=%.4f worst_cell_rel=%.4f\n",
-        n_tet, V0, h0, h_press, tail_err, worst_rel);
+        "SoftBody V02 n_tet=%u V0=%.6f h0=%.4f h_press=%.4f release=%d tail=%d "
+        "tail_rel=%.4f worst_cell_rel=%.4f\n",
+        n_tet, V0, h0, h_press, release_steps, tail, tail_err, worst_rel);
 
     soft_remove(id);
     shutdown();

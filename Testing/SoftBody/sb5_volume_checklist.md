@@ -20,5 +20,5 @@
 | ID | 状态 | 说明 |
 |---|---|---|
 | V01 | lite Soft body-proven on `0a2f28f5` | 闭壳门禁 + `pressure_nrt` 关/低/高膨胀序 + 开壳 create `bad_asset`；正式 nRT/V 曲线待签 |
-| V02 | lite landed (CI pending) | `soft_create_tet_cube` + 独立 det/6；压缩释放短轨；正式 600 步 ≤3%/≤10% 待签 |
+| V02 | lite Soft body-proven on `3e38a57c`; formal defaults landed | `soft_create_tet_cube` + 独立 det/6；CI 默认 600 步 ≤3%/≤10%；待 Soft body 签 formal tip |
 | V03 | not started | 随 SB2-G |
