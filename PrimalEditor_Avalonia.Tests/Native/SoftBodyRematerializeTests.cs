@@ -80,6 +80,40 @@ public sealed class SoftBodyRematerializeTests : IDisposable
         Assert.Equal(softId1, _removed[0]);
     }
 
+    [Fact]
+    public void TwoSoftBodies_RematerializeOne_LeavesOtherHandleIntact()
+    {
+        var bridge = new SoftBridge();
+        var sync = new SceneRuntimeSynchronizer(bridge, new(), new(), new());
+        var a = new GameEntity("ClothA");
+        a.Components.Add(new Transform());
+        a.Components.Add(SoftBodyComponent.FromPreset("hanging_sheet"));
+        var b = new GameEntity("ClothB");
+        b.Components.Add(new Transform());
+        b.Components.Add(SoftBodyComponent.FromPreset("catch_net"));
+        sync.SyncEntity(a);
+        sync.SyncEntity(b);
+        if (sync.SoftInstanceCount < 2)
+            sync.MaterializeSoftBodies();
+        Assert.Equal(2, sync.SoftInstanceCount);
+        Assert.True(sync.TryGetSoftHandle(a.EntityGuid.Value, out var softA1));
+        Assert.True(sync.TryGetSoftHandle(b.EntityGuid.Value, out var softB1));
+        Assert.NotEqual(softA1, softB1);
+
+        var softA = a.GetComponent<SoftBodyComponent>()!;
+        softA.DampingPerS = 0.7f;
+        softA.ConfigVersion++;
+        var (removed, created, count) = sync.RematerializeStaleSoftBodies();
+        Assert.Equal(1, removed);
+        Assert.Equal(1, created);
+        Assert.Equal(2, count);
+        Assert.Equal(2, sync.SoftInstanceCount);
+        Assert.True(sync.TryGetSoftHandle(a.EntityGuid.Value, out var softA2));
+        Assert.True(sync.TryGetSoftHandle(b.EntityGuid.Value, out var softB2));
+        Assert.NotEqual(softA1, softA2);
+        Assert.Equal(softB1, softB2);
+    }
+
     /// <summary>Minimal bridge stub — only SoftBody rematerialize path is exercised.</summary>
     private sealed class SoftBridge : INativeEngineBridgeLike
     {

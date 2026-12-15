@@ -206,4 +206,38 @@ public sealed class SoftBodyCliTests : IDisposable
         Assert.NotNull(soft);
         Assert.Equal("catch_net", soft!.Preset);
     }
+
+    [Fact]
+    public void TwoSoftBodies_RemoveOne_DoesNotPolluteTheOther()
+    {
+        // SB3 gate: two SoftBody instances must not cross-contaminate document state.
+        var other = new GameEntity("ClothB");
+        other.Components.Add(new Transform());
+        _scene.Entities.Add(other);
+        var guidA = _entity.EntityGuid.Value;
+        var guidB = other.EntityGuid.Value;
+
+        Assert.True(Invoke("sim.soft.add", new { entityGuid = guidA, preset = "hanging_sheet" }).Ok);
+        Assert.True(Invoke("sim.soft.add", new { entityGuid = guidB, preset = "catch_net" }).Ok);
+        Assert.True(Invoke("sim.soft.set", new { entityGuid = guidA, fallbackPolicy = 1u }).Ok);
+        Assert.True(Invoke("sim.soft.set", new { entityGuid = guidB, fallbackPolicy = 2u }).Ok);
+
+        Assert.Equal("hanging_sheet", _entity.GetComponent<SoftBodyComponent>()!.Preset);
+        Assert.Equal(1u, _entity.GetComponent<SoftBodyComponent>()!.FallbackPolicy);
+        Assert.Equal("catch_net", other.GetComponent<SoftBodyComponent>()!.Preset);
+        Assert.Equal(2u, other.GetComponent<SoftBodyComponent>()!.FallbackPolicy);
+
+        Assert.True(Invoke("sim.soft.remove", new { entityGuid = guidA }).Ok);
+        Assert.Null(_entity.GetComponent<SoftBodyComponent>());
+        var softB = other.GetComponent<SoftBodyComponent>();
+        Assert.NotNull(softB);
+        Assert.Equal("catch_net", softB!.Preset);
+        Assert.Equal(2u, softB.FallbackPolicy);
+
+        var statusB = Invoke("sim.soft.status", new { entityGuid = guidB });
+        Assert.True(statusB.Ok, statusB.Error?.Message);
+        var json = System.Text.Json.JsonSerializer.Serialize(statusB.Data);
+        Assert.Contains("\"configured\":true", json);
+        Assert.Contains("\"fallback_policy\":2", json);
+    }
 }
