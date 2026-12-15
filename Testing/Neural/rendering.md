@@ -23,8 +23,17 @@ the physical source selected at FinalBlit.
 | Vulkan NR | The real MLX model inferred and uploaded 24 results in both 150-frame runs. |
 | Vulkan FG | The hidden run consumed uploads while keeping ToneMapping as the FinalBlit source. The visible run used the FG texture for 146 draws. Both runs produced finite output. |
 
-Remaining hardware coverage includes native Vulkan, D3D12 and Dawn. The
-accepted compatibility checks cover initialization, finite output and
-real presentation source. Full A/B timing windows, additional camera and
-resize workloads, and device-specific release budgets require separate
-evidence.
+The scripted 425-frame MoltenVK camera run used the FG output on 417 draws.
+FinalBlit used ToneMapping for four draws after the cut, then resumed FG.
+All six post-cut 1280×720 captures were readable and no Vulkan validation errors
+were reported. To repeat this run, enable `SPONZA_CAM_SCRIPT` and
+`PRIMAL_TEST_NEURAL_PRESENT_TRACE` with `DLSS_MAX_FRAMES=425`,
+`DLSS_GATE_MANUAL=1` and the authorized NR/FG package.
+
+On the same device, three interleaved 85-frame processes with NR/FG disabled
+had a median wall time of 7.65 s. The median was 13.40 s with both enabled.
+These short timings include process startup and report the cost of enabling
+the features together. Production release comparisons require equivalent
+enabled configurations, per-frame timing windows and explicit device budgets.
+Remaining compatibility coverage includes dynamic resize, per-module dual
+execution, native Vulkan, D3D12 and Dawn.
