@@ -20,7 +20,7 @@ public static class NeuralTrainingJobs
         {
             var parent = Read(project, parentId);
             var checkpoint = Path.Combine(RunPath(project, parentId), "checkpoint.pt");
-            if (parent.InputRevision != inputRevision || parent.State == "Queued" || !File.Exists(checkpoint))
+            if (parent.InputRevision != inputRevision || !File.Exists(checkpoint))
                 throw new InvalidDataException("Checkpoint and training input revision must match.");
             NeuralModelStore.RejectLink(checkpoint);
         }

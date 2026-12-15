@@ -19,6 +19,7 @@ VISCOSITY_X = MU * SPEED / (DELTA_P * L)
 VISCOSITY_Y = VISCOSITY_X * ASPECT**2
 DTYPE = torch.float64
 WIDTHS = (2, 32, 32, 32, 3)
+CASE_ID = "plane-channel-si-v1"
 
 
 def grid(nx, ny, shift_x, shift_y):
@@ -80,7 +81,12 @@ def main():
     parser.add_argument("--seed", default=37, type=int)
     parser.add_argument("--adam-steps", default=700, type=int)
     parser.add_argument("--lbfgs-steps", default=900, type=int)
+    parser.add_argument("--save-adam-checkpoint", action="store_true",
+                        help="save optimizer and model state in output/checkpoint.pt")
+    parser.add_argument("--resume-adam", type=Path, help="resume from an Adam checkpoint of this case")
     args = parser.parse_args()
+    if args.adam_steps < 0 or args.lbfgs_steps < 0:
+        parser.error("optimizer step counts must be nonnegative")
     torch.set_num_threads(1)
     torch.manual_seed(args.seed)
     torch.use_deterministic_algorithms(True)
@@ -107,28 +113,50 @@ def main():
 
     started = time.perf_counter()
     adam = torch.optim.Adam(model.parameters(), lr=0.005)
-    for _ in range(args.adam_steps):
+    first_step = 0
+    if args.resume_adam:
+        state = torch.load(args.resume_adam, map_location="cpu", weights_only=True)
+        if (state["case"] != CASE_ID or state["seed"] != args.seed or
+                not 0 <= state["adam_steps"] <= args.adam_steps):
+            parser.error("checkpoint must match the case, seed and requested Adam step budget")
+        first_step = state["adam_steps"]
+        model.load_state_dict(state["model"])
+        adam.load_state_dict(state["optimizer"])
+
+    args.output.mkdir(parents=True, exist_ok=True)
+
+    def save_checkpoint(completed_steps):
+        staging = args.output / ".checkpoint.tmp"
+        torch.save({"case": CASE_ID, "seed": args.seed, "adam_steps": completed_steps,
+                    "model": model.state_dict(), "optimizer": adam.state_dict()}, staging)
+        staging.replace(args.output / "checkpoint.pt")
+
+    for step in range(first_step, args.adam_steps):
         adam.zero_grad()
         value = losses()
         value.backward()
         adam.step()
-    lbfgs = torch.optim.LBFGS(model.parameters(), max_iter=args.lbfgs_steps, history_size=35,
-                             line_search_fn="strong_wolfe", tolerance_grad=1e-10,
-                             tolerance_change=1e-12)
+        if args.save_adam_checkpoint and (step + 1) % 100 == 0:
+            save_checkpoint(step + 1)
+    if args.save_adam_checkpoint:
+        save_checkpoint(args.adam_steps)
+    if args.lbfgs_steps:
+        lbfgs = torch.optim.LBFGS(model.parameters(), max_iter=args.lbfgs_steps, history_size=35,
+                                 line_search_fn="strong_wolfe", tolerance_grad=1e-10,
+                                 tolerance_change=1e-12)
 
-    def closure():
-        lbfgs.zero_grad()
-        value = losses()
-        value.backward()
-        return value
+        def closure():
+            lbfgs.zero_grad()
+            value = losses()
+            value.backward()
+            return value
 
-    lbfgs.step(closure)
+        lbfgs.step(closure)
     training_seconds = time.perf_counter() - started
     names = ("continuity", "momentum_x", "momentum_y", "streamwise_u", "streamwise_v")
     measured = {name: float(r.detach().square().mean().sqrt())
                 for name, r in zip(names, residuals(model, validation))}
 
-    args.output.mkdir(parents=True, exist_ok=True)
     model_file = args.output / "plane_channel.pnn"
     digest = export(model, model_file)
     probe = grid(7, 5, 0.37, 0.63).float()

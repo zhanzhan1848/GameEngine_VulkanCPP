@@ -1,5 +1,5 @@
 {
-  "$version": "c6fef04d4c2ea75c",
+  "$version": "7830c7629afc0c32",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -1473,6 +1473,48 @@
           "name": "text",
           "type": "string",
           "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.job.cancel",
+      "channel": "editor",
+      "description": "按 runId 取消当前项目中等待训练结果的作业。保留已有检查点和诊断。重复调用返回现有状态。无项目返回 NOT_READY，作业无效返回 INVALID_PARAMS。",
+      "example": "{\"runId\":\"00000000-0000-0000-0000-000000000001\"}",
+      "params": [
+        {
+          "name": "runId",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.job.complete",
+      "channel": "editor",
+      "description": "外部训练进程按 runId 登记当前项目的 plane_channel.pnn 候选结果。已取消作业保持取消状态。无项目返回 NOT_READY，作业或载荷无效返回 INVALID_PARAMS。",
+      "example": "{\"runId\":\"00000000-0000-0000-0000-000000000001\"}",
+      "params": [
+        {
+          "name": "runId",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.job.status",
+      "channel": "editor",
+      "description": "按 runId 查询当前项目的训练作业。只读取项目私有记录。无项目返回 NOT_READY，作业缺失或属于其他项目返回 INVALID_PARAMS。",
+      "example": "{\"runId\":\"00000000-0000-0000-0000-000000000001\"}",
+      "params": [
+        {
+          "name": "runId",
+          "type": "guid",
+          "required": true
         }
       ],
       "returns": "object"

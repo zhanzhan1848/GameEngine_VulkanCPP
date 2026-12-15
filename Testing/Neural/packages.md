@@ -4,7 +4,11 @@ The editor imports each revision into `Content/Neural/<asset>/r<revision>` with 
 license, input and output schemas, project identity and weight digest. Select a revision in the
 Content Browser or use the `neural.model` commands. Selection participates in editor undo
 and project save. External training clients use `neural.job.submit` for a project-private
-job directory. Work in `NeuralWorkspace` stays local to the authoring project.
+job directory and `neural.job.status`, `neural.job.cancel` and `neural.job.complete` for
+the job record. The plane-channel trainer writes `checkpoint.pt` with
+`--save-adam-checkpoint`. Submit a child job with the same input revision and pass
+`--resume-adam <parent-directory>/checkpoint.pt` to restore Adam state into the child
+directory. Work in `NeuralWorkspace` stays local to the authoring project.
 
 The portable Player path supports the qualified dense plane-channel model. A required
 dependency uses scene format v3 and terminates startup if validation fails. Optional bindings

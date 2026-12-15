@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using Primal.CliFramework;
 using PrimalEditor_Avalonia.Content;
+using PrimalEditor_Avalonia.GameProject;
 using PrimalEditor_Avalonia.ViewModels;
 
 namespace PrimalEditor_Avalonia.Cli;
@@ -76,6 +77,36 @@ public sealed class NeuralCommands
             return new { job, directory };
         }
         catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            throw CliError.InvalidParams(error.Message);
+        }
+    }
+
+    [CliCommand("neural.job.status",
+        Description = "按 runId 查询当前项目的训练作业。只读取项目私有记录。无项目返回 NOT_READY，作业缺失或属于其他项目返回 INVALID_PARAMS。",
+        Example = """{"runId":"00000000-0000-0000-0000-000000000001"}""")]
+    public object TrainingStatus(Guid runId) => ReadJob(runId, NeuralTrainingJobs.Read);
+
+    [CliCommand("neural.job.cancel",
+        Description = "按 runId 取消当前项目中等待训练结果的作业。保留已有检查点和诊断。重复调用返回现有状态。无项目返回 NOT_READY，作业无效返回 INVALID_PARAMS。",
+        Example = """{"runId":"00000000-0000-0000-0000-000000000001"}""")]
+    public object Cancel(Guid runId) => ReadJob(runId, NeuralTrainingJobs.Cancel);
+
+    [CliCommand("neural.job.complete",
+        Description = "外部训练进程按 runId 登记当前项目的 plane_channel.pnn 候选结果。已取消作业保持取消状态。无项目返回 NOT_READY，作业或载荷无效返回 INVALID_PARAMS。",
+        Example = """{"runId":"00000000-0000-0000-0000-000000000001"}""")]
+    public object Complete(Guid runId) => ReadJob(runId, NeuralTrainingJobs.Complete);
+
+    private static NeuralTrainingJob ReadJob(Guid runId,
+        Func<Project, Guid, NeuralTrainingJob> operation)
+    {
+        var project = RequireEditor().Project!;
+        try
+        {
+            return operation(project, runId);
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException
+                                          or System.Text.Json.JsonException)
         {
             throw CliError.InvalidParams(error.Message);
         }
