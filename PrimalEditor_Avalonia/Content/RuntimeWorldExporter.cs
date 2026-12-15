@@ -45,12 +45,13 @@ public static class RuntimeWorldExporter
         var manifestTemp = Path.Combine(output, $".manifest-{Guid.NewGuid():N}.tmp");
         try
         {
+            var neural = NeuralModelStore.Stage(project, stage);
             var rows = new List<(string Kind, Guid Id, string File, string? Alias)>();
             foreach (var scene in project.Scenes)
             {
                 var file = $"scene-{scene.Guid.Value:D}.primalrun";
                 RuntimeSceneExporter.ExportWorldMember(scene, project.Path, Path.Combine(stage, file),
-                    entityOwners, scene == entry ? entrySequence : null);
+                    entityOwners, scene == entry ? entrySequence : null, neural: neural);
                 rows.Add(("scene", scene.Guid.Value, file, null));
             }
 

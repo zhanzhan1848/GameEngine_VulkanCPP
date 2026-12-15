@@ -6,6 +6,7 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using PrimalEditor_Avalonia.Common;
+using PrimalEditor_Avalonia.Cli;
 using PrimalEditor_Avalonia.Content;
 using PrimalEditor_Avalonia.Content.Materials;
 using PrimalEditor_Avalonia.Native;
@@ -81,6 +82,34 @@ public class ContentBrowserPreviewViewModel : ViewModelBase, IDisposable
     public bool HasAsset => _asset != null;
 
     public AssetType Type => _asset?.Type ?? AssetType.Unknown;
+    public bool HasNeuralAsset => Type == AssetType.NeuralModel;
+
+    public RelayCommand SelectNeuralModelCommand { get; }
+    public RelayCommand ClearNeuralModelCommand { get; }
+
+    public ContentBrowserPreviewViewModel()
+    {
+        SelectNeuralModelCommand = new(() => ChangeNeuralSelection(true));
+        ClearNeuralModelCommand = new(() => ChangeNeuralSelection(false));
+    }
+
+    private void ChangeNeuralSelection(bool select)
+    {
+        var editor = EditorServices.WorldEditor;
+        if (editor?.Project is not { } project || _asset == null) return;
+        try
+        {
+            var model = select ? NeuralModelStore.Inspect(project, _asset.FullPath) : null;
+            NeuralModelSelection.Set(project, editor.UndoRedo,
+                model == null ? null : new NeuralModelBinding(model.AssetGuid, model.Revision, false));
+            Refresh();
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException
+                                          or System.Text.Json.JsonException)
+        {
+            StatusMessage = error.Message;
+        }
+    }
 
     private int _selectedSubmeshIndex;
 
@@ -244,6 +273,7 @@ public class ContentBrowserPreviewViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(MeshLodIndices));
 
         var info = _asset;
+        OnPropertyChanged(nameof(HasNeuralAsset));
         if (info == null) return;
 
         try
@@ -279,6 +309,16 @@ public class ContentBrowserPreviewViewModel : ViewModelBase, IDisposable
                     break;
                 case AssetType.Audio:
                     LoadAudio(info);
+                    break;
+                case AssetType.NeuralModel:
+                    if (EditorServices.WorldEditor?.Project is { } project)
+                    {
+                        var model = NeuralModelStore.Inspect(project, info.FullPath);
+                        var selected = project.NeuralModel is { } binding &&
+                            binding.AssetGuid == model.AssetGuid && binding.Revision == model.Revision;
+                        StatusMessage = $"CPU · {(selected ? "Selected" : "Available")} · revision {model.Revision}\n" +
+                            $"{model.FeatureSchema} → {model.OutputSchema}\n{model.Source} · {model.License}";
+                    }
                     break;
                 default:
                     StatusMessage = $"No preview for {info.Type}";

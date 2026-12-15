@@ -24,6 +24,7 @@ public enum AssetType
     Pcg,
     Sequence,
     UiDocument,
+    NeuralModel,
 }
 
 public class ImportedAsset

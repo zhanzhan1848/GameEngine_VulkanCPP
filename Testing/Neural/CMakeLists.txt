@@ -32,3 +32,5 @@ option(PRIMAL_TEST_NEURAL_MLX "Exercise MLX optional loading with a synthetic sh
 if(PRIMAL_TEST_NEURAL_MLX)
     include("${CMAKE_CURRENT_LIST_DIR}/MlxTests.cmake")
 endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/PackageTests.cmake")

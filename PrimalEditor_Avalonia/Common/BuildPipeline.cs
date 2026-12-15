@@ -31,7 +31,19 @@ public static class BuildPipeline
         AssetRegistry.Initialize(project.ContentPath, project.Path);
 
         var configuration = project.BuildConfigName;
-        var manifest = BuildManifestGenerator.Refresh(project);
+        var buildDir = Path.Combine(project.Path, ".Primal", "Build");
+        NeuralRuntimeDependency? neural = null;
+        string? scene = null;
+        if (project.NeuralModel != null)
+        {
+            if (project.ActiveScene != null)
+                scene = RuntimeSceneExporter.Export(project.ActiveScene, project.Path, true, out neural,
+                    portableOutputDirectory: buildDir, project: project);
+            else
+                neural = NeuralModelStore.Publish(project, buildDir);
+        }
+        var manifest = BuildManifestGenerator.Refresh(project, neural,
+            scene == null ? null : Path.GetRelativePath(buildDir, scene));
 
         PersistManifest(project, manifest);
 

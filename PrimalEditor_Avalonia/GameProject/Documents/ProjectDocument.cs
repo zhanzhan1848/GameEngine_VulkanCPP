@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using PrimalEditor_Avalonia.Content;
 using PrimalEditor_Avalonia.GameProject.Identifiers;
 
 namespace PrimalEditor_Avalonia.GameProject.Documents;
@@ -24,6 +25,8 @@ public sealed class ProjectDocument
 
     public List<SceneGuid> Scenes { get; set; } = new();
     public RenderSettingsDocument RenderSettings { get; set; } = new();
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NeuralModelBinding? NeuralModel { get; set; }
 
     [JsonIgnore]
     public bool IsValid =>

@@ -78,6 +78,7 @@ public static class ContentHelper
         if (Array.IndexOf(PcgExts, ext) >= 0) return AssetType.Pcg;
         if (ext == ".pseq") return AssetType.Sequence;
         if (fileName.EndsWith(".pui.json", StringComparison.Ordinal)) return AssetType.UiDocument;
+        if (fileName.EndsWith(".neural.json", StringComparison.Ordinal)) return AssetType.NeuralModel;
         return AssetType.Unknown;
     }
 

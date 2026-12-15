@@ -1,5 +1,5 @@
 {
-  "$version": "fb83d22134ffc4fc",
+  "$version": "c6fef04d4c2ea75c",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -1475,6 +1475,101 @@
           "required": false
         }
       ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.job.submit",
+      "channel": "editor",
+      "description": "在当前项目私有工作区登记外部训练作业。inputRevision 是输入快照标识。指定 parentRunId 时要求同一项目、同一输入版本及可读检查点。返回作业目录及标识供训练进程使用。无项目返回 NOT_READY，输入无效返回 INVALID_PARAMS。",
+      "example": "{\"inputRevision\":\"plane-channel-v1\"}",
+      "params": [
+        {
+          "name": "inputRevision",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "parentRunId",
+          "type": "guid",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.model.import",
+      "channel": "editor",
+      "description": "把本机 .pnn 文件导入当前项目的不可变版本。revision 为正整数，featureSchema 与 outputSchema 声明轴序和单位，source 与 license 必填。需要打开项目。文件、格式或版本冲突返回 INVALID_PARAMS。导入后需单独选择版本。",
+      "example": "{\"path\":\"/project/plane_channel.pnn\",\"assetGuid\":\"00000000-0000-0000-0000-000000000001\",\"revision\":1,\"featureSchema\":\"channel.xy.normalized.v1\",\"outputSchema\":\"channel.velocity-pressure.normalized.v1\",\"source\":\"plane-channel seed 37\",\"license\":\"GPL-3.0-only\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "assetGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "revision",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "featureSchema",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "outputSchema",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "source",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "license",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.model.select",
+      "channel": "editor",
+      "description": "选择当前项目已导入的模型版本并登记撤销。revision 为正整数，required 决定启动时校验失败是拒绝切换还是继续原生路径。省略 assetGuid 时清空绑定。无项目返回 NOT_READY，模型缺失或摘要不符返回 INVALID_PARAMS。",
+      "example": "{\"assetGuid\":\"00000000-0000-0000-0000-000000000001\",\"revision\":1,\"required\":false}",
+      "params": [
+        {
+          "name": "assetGuid",
+          "type": "guid",
+          "required": false
+        },
+        {
+          "name": "revision",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "required",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.model.status",
+      "channel": "editor",
+      "description": "只读查询当前项目的模型绑定、轴序与单位语义、来源、许可和实际 CPU 载荷摘要。缺少模型或校验失败时返回原因。无项目返回 NOT_READY。",
+      "example": "{}",
+      "params": [],
       "returns": "object"
     },
     {

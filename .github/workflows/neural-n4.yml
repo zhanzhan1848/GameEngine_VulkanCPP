@@ -1,0 +1,53 @@
+name: Neural N4 project assets and portable packages
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/neural-n4.yml'
+      - 'Engine/Neural/**'
+      - 'EngineTest/assets/Neural/PlaneChannel/**'
+      - 'PrimalEditor_Avalonia/**'
+      - 'PrimalEditor_Avalonia.Tests/Content/NeuralModelTests.cs'
+      - 'Testing/CliSchema/**'
+      - 'Testing/Neural/**'
+      - 'Tools/PrimalBuild/**'
+      - 'Tools/PrimalPlayer/**'
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/neural-n4.yml'
+      - 'Engine/Neural/**'
+      - 'EngineTest/assets/Neural/PlaneChannel/**'
+      - 'PrimalEditor_Avalonia/**'
+      - 'PrimalEditor_Avalonia.Tests/Content/NeuralModelTests.cs'
+      - 'Testing/CliSchema/**'
+      - 'Testing/Neural/**'
+      - 'Tools/PrimalBuild/**'
+      - 'Tools/PrimalPlayer/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Model project and package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build and exercise the portable native loader
+        run: |
+          cmake -S Testing/Neural -B neural-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build neural-build --config Release --parallel
+          ctest --test-dir neural-build -C Release -V --no-tests=error -R "^UnitNeuralRuntimePackage$"
+      - name: Test editor transactions, training records and both exporters
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor -p:_PrimalEditorAvaloniaWrapDone=true --filter "FullyQualifiedName~NeuralModelTests|FullyQualifiedName~CliSchemaSnapshotTests"

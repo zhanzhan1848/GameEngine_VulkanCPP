@@ -6,8 +6,8 @@ function(primal_neural_precise_fp target)
     endif()
 endfunction()
 
-add_library(PrimalNeuralCore STATIC Core/PnnModel.cpp)
-add_library(PrimalNeuralRuntime STATIC Runtime/Session.cpp)
+add_library(PrimalNeuralCore STATIC Core/PnnModel.cpp Core/Sha256.cpp)
+add_library(PrimalNeuralRuntime STATIC Runtime/Session.cpp Assets/RuntimePackage.cpp)
 add_library(PrimalNeuralCPU STATIC Backends/CPU/Reference.cpp)
 add_library(PrimalNeuralMLX STATIC EXCLUDE_FROM_ALL Backends/MLX/ShimLibrary.cpp)
 

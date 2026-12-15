@@ -87,6 +87,7 @@ endif()
 
 # C ABI 消费者：只依赖 EngineDLL 的导出面（与编辑器/primal-engine 平级）。
 target_link_libraries(${PROJECT_NAME} PRIVATE EngineDLL)
+target_link_libraries(${PROJECT_NAME} PRIVATE PrimalNeuralCPU)
 
 if(ENABLE_VULKAN AND NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)

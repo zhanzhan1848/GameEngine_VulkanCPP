@@ -91,6 +91,7 @@ public static class Serializer
             BuildConfig = project.BuildConfigName,
             DefaultScene = project.ActiveScene?.Guid,
             Scenes = sceneGuids,
+            NeuralModel = project.NeuralModel,
             RenderSettings = new RenderSettingsDocument()
         };
     }
@@ -113,7 +114,8 @@ public static class Serializer
             CurrentSchemaVersion = document.SchemaVersion,
             Name = Path.GetFileNameWithoutExtension(fullPath),
             Path = Path.GetDirectoryName(fullPath) ?? string.Empty,
-            BuildConfigName = document.BuildConfig
+            BuildConfigName = document.BuildConfig,
+            NeuralModel = document.NeuralModel
         };
 
         foreach (var sceneGuid in document.Scenes)

@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.Text.Json.Serialization;
 using PrimalEditor_Avalonia.Common;
+using PrimalEditor_Avalonia.Content;
 using PrimalEditor_Avalonia.GameProject.Identifiers;
 using PrimalEditor_Avalonia.ViewModels;
 
@@ -14,6 +15,18 @@ public class Project : ViewModelBase, IDirtyTrackable
     public static int SchemaVersion { get; } = 2;
 
     public ProjectGuid Guid { get; set; } = new ProjectGuid(System.Guid.NewGuid());
+    private NeuralModelBinding? _neuralModel;
+
+    public NeuralModelBinding? NeuralModel
+    {
+        get => _neuralModel;
+        set
+        {
+            if (_neuralModel == value) return;
+            _neuralModel = value;
+            OnPropertyChanged(nameof(NeuralModel));
+        }
+    }
 
     private string _name = "New Project";
     private string _path = string.Empty;

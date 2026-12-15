@@ -16,6 +16,10 @@ public sealed class BuildManifest
     public string Platform { get; set; } = string.Empty;
     public string Configuration { get; set; } = string.Empty;
     public DateTime ProducedAtUtc { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public NeuralRuntimeDependency? NeuralModel { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeScene { get; set; }
     public List<BuildManifestEntry> Entries { get; } = new();
 }
 
@@ -61,9 +65,12 @@ public static class BuildManifestGenerator
         return manifest;
     }
 
-    public static BuildManifest Refresh(Project project)
+    public static BuildManifest Refresh(Project project, NeuralRuntimeDependency? neural = null,
+        string? runtimeScene = null)
     {
         var manifest = Generate(project);
+        manifest.NeuralModel = neural;
+        manifest.RuntimeScene = runtimeScene;
         if (project == null || string.IsNullOrEmpty(project.Path)) return manifest;
         try
         {

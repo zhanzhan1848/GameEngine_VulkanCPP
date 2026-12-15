@@ -121,6 +121,10 @@
             <!-- Type-specific body. Manual switch keeps template
                  resolution simple and predictable. -->
             <Panel>
+                <StackPanel IsVisible="{Binding HasNeuralAsset}" Margin="8" Spacing="6">
+                    <Button Content="Use this model revision" Command="{Binding SelectNeuralModelCommand}" />
+                    <Button Content="Clear project model" Command="{Binding ClearNeuralModelCommand}" />
+                </StackPanel>
                 <ContentControl Content="{Binding}"
                                 ContentTemplate="{StaticResource EmptyPreviewTemplate}"
                                 IsVisible="{Binding !HasAsset}"/>

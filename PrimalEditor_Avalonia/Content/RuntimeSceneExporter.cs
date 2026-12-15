@@ -83,8 +83,14 @@ public static class RuntimeSceneExporter
     /// </summary>
     public static string? Export(Scene? scene, string? projectDir, bool portable,
         Sequence.SequenceDocument? sequence = null, string? portableOutputDirectory = null,
-        Project? project = null)
+        Project? project = null) =>
+        Export(scene, projectDir, portable, out _, sequence, portableOutputDirectory, project);
+
+    internal static string? Export(Scene? scene, string? projectDir, bool portable,
+        out NeuralRuntimeDependency? neural, Sequence.SequenceDocument? sequence = null,
+        string? portableOutputDirectory = null, Project? project = null)
     {
+        neural = null;
         if (scene == null || string.IsNullOrEmpty(projectDir)) return null;
 
         var runtimeDir = Path.Combine(projectDir, ".Primal", "runtime");
@@ -104,7 +110,7 @@ public static class RuntimeSceneExporter
             ctx = new ExportContext(portable: false, assetsDir: null);
         }
 
-        var neural = project == null ? null : NeuralModelStore.Publish(project, Path.GetDirectoryName(path)!);
+        neural = project == null ? null : NeuralModelStore.Publish(project, Path.GetDirectoryName(path)!);
         return WriteScene(scene, projectDir, path, ctx, sequence, neural: neural);
     }
 
