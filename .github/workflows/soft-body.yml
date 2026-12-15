@@ -1,0 +1,91 @@
+# SoftBody 统一门禁（合并原 soft-body-sb0 与 soft-body-sb1）
+name: Soft body
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/soft-body.yml'
+      - 'Engine/Simulation/SoftBody*'
+      - 'Engine/Simulation/PhysicsWorld.*'
+      - 'Engine/Simulation/SimulationAPI.h'
+      - 'Engine/Components/SoftBody.*'
+      - 'Engine/EngineAPI/SoftBodyComponent.h'
+      - 'EngineTest/PhysicsTests/**'
+      - 'Testing/SoftBody/**'
+      - '!Testing/SoftBody/**/*.md'
+      - 'PrimalEditor_Avalonia/Components/*SoftBody*'
+      - 'PrimalEditor_Avalonia/Native/*SoftBody*'
+      - 'PrimalEditor_Avalonia.Tests/**/*SoftBody*'
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/soft-body.yml'
+      - 'Engine/Simulation/SoftBody*'
+      - 'Engine/Simulation/PhysicsWorld.*'
+      - 'Engine/Simulation/SimulationAPI.h'
+      - 'Engine/Components/SoftBody.*'
+      - 'Engine/EngineAPI/SoftBodyComponent.h'
+      - 'EngineTest/PhysicsTests/**'
+      - 'Testing/SoftBody/**'
+      - '!Testing/SoftBody/**/*.md'
+      - 'PrimalEditor_Avalonia/Components/*SoftBody*'
+      - 'PrimalEditor_Avalonia/Native/*SoftBody*'
+      - 'PrimalEditor_Avalonia.Tests/**/*SoftBody*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soft-body-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    name: Soft body contracts (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Python SoftBody kit & golden fixtures
+        run: |
+          python3 -m unittest discover -s Testing/SoftBody -p 'test_*.py' -v
+          python3 Testing/SoftBody/check_dependency_boundary.py
+          python3 Testing/SoftBody/generate_inputs.py
+          git diff --exit-code -- Testing/SoftBody/fixtures Testing/SoftBody/golden \
+            || (echo "golden fixtures drifted; re-run generate_inputs.py and commit" && exit 1)
+
+      - name: Native dependencies
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libvulkan-dev glslang-tools libvolk-dev mesa-vulkan-drivers
+
+      - name: Soft body OFF baseline (physics + compile gate OFF)
+        run: |
+          cmake -S . -B build-soft-off -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
+            -DPRIMAL_ENABLE_SOFT_BODY=OFF
+          cmake --build build-soft-off --parallel 4 --target \
+            TestSoftBodySb0 TestPhysicsSimulation TestPhysicsJoints TestPhysicsCharacter TestSoftBodyWorld
+          ctest --test-dir build-soft-off \
+            -R '^(UnitSoftBodySb0|UnitPhysicsSimulation|UnitTestPhysicsJoints|UnitTestPhysicsCharacter|UnitSoftBodyWorld)$' \
+            --output-on-failure --no-tests=error
+
+      - name: Soft body ON (cook, world, lifecycle, clock, threads, deform, ABI)
+        run: |
+          cmake -S . -B build-soft-on -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
+            -DPRIMAL_ENABLE_SOFT_BODY=ON
+          cmake --build build-soft-on --parallel 4 --target \
+            TestSoftBodySb0 TestSoftBodyCook TestSoftBodyWorld TestSoftBodyLifecycle \
+            TestSoftBodyClock TestSoftBodyThreads TestSoftBodyDeformFrame TestSoftBodyAbi
+          ctest --test-dir build-soft-on \
+            -R '^(UnitSoftBodySb0|UnitSoftBodyCook|UnitSoftBodyWorld|UnitSoftBodyLifecycle|UnitSoftBodyClock|UnitSoftBodyThreads|UnitSoftBodyDeformFrame|UnitSoftBodyAbi)$' \
+            --output-on-failure --no-tests=error

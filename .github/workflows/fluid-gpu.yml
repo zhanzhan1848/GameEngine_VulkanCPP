@@ -6,19 +6,18 @@ on:
     branches: [dev]
     paths:
       - '.github/workflows/fluid-gpu.yml'
-      - 'Testing/Fluid/**'
-      - 'EngineTest/IntegrationTests/*Fluid*'
-      - 'EngineTest/IntegrationTests/CMakeLists.txt'
+      - 'Engine/Fluid/**'
+      - 'Engine/Graphics/Fluid/**'
+      - 'Engine/Graphics/Dawn/shaders/Fluid/**'
+      - 'Engine/Graphics/Dawn/shaders/ForwardScene/OceanWater.wgsl'
+      - 'Engine/Graphics/Metal/shaders/Fluid/**'
+      - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/Fluid/**'
+      - 'Engine/Graphics/Vulkan/Shaders/Fluid/**'
+      - 'Engine/cmake/FluidGpuShaders.cmake'
       - 'EngineTest/UnitTests/Fluid/**'
-      - 'EngineTest/UnitTests/CMakeLists.txt'
-      - 'Engine/**'
-      # character-animation 等非流体专项：Engine 子树内的动画/蒙皮路径排除
-      # （negation 须排在 'Engine/**' 之后）。
-      - '!Engine/Animation/**'
-      - '!Engine/Graphics/Animation/**'
-      - 'EngineTest/CMakeLists.txt'
-      - 'CMakeLists.txt'
-      - 'scripts/build_d3d12_shaders.py'
+      - 'EngineTest/IntegrationTests/*Fluid*'
+      - 'Testing/Fluid/**'
+      - '!Testing/Fluid/**/*.md'
       - 'scripts/dawn_native_revision.txt'
   workflow_dispatch:
     inputs:
@@ -35,6 +34,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: fluid-gpu-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'ci' }}
+  cancel-in-progress: true
 
 jobs:
   revision:

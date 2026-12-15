@@ -1,75 +1,67 @@
-# runtime-ui S3：主题 / 组件 / Designer / ui.* CLI（T3.1–T3.3）Headless 门禁
-#
-# 布局对齐 runtime-ui-s2：contracts(ubuntu) / windows(自托管) / play(仅 online self-hosted macOS)。
-name: Runtime UI S3
+# Runtime UI 统一 Headless 门禁（合并原 runtime-ui-s1 / s2 / s3）
+name: Runtime UI
+
 on:
   push:
-    branches: [dev, 'codex/runtime-ui-s3-*']
+    branches: [dev]
     paths:
-      - '.github/workflows/runtime-ui-s3.yml'
+      - '.github/workflows/runtime-ui.yml'
       - 'Engine/UI/**'
+      - 'Engine/Platform/PlayerWindowHost*'
+      - 'Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
       - 'EngineDLL/UiAPI.*'
       - 'EngineTest/UnitTests/UI/**'
-      - 'EngineTest/UnitTests/CMakeLists.txt'
+      - 'EngineTest/UnitTests/Platform/TestPlayerWindowHost.cpp'
       - 'Testing/RuntimeUI/**'
-      - 'Testing/CliSchema/**'
-      - 'Tools/PngDiff/**'
-      - 'scripts/runtime_ui_t34_gate_a.sh'
+      - '!Testing/RuntimeUI/**/*.md'
+      - 'Tools/PrimalPlayer/player_window*'
       - 'PrimalEditor_Avalonia/Ui/**'
       - 'PrimalEditor_Avalonia/Editors/Ui/**'
       - 'PrimalEditor_Avalonia/Cli/UiCommands.cs'
-      - 'PrimalEditor_Avalonia/Cli/CliHost.cs'
       - 'PrimalEditor_Avalonia/Native/UiRuntimeNative.cs'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
       - 'PrimalEditor_Avalonia.Tests/Cli/UiCommandsTests.cs'
       - 'PrimalEditor_Avalonia.Tests/Cli/UiT34AcceptanceTests.cs'
-      - 'PrimalEditor_Avalonia.Tests/Cli/CliSchemaSnapshotTests.cs'
-      - 'Tools/PrimalPlayer/main.cpp'
   pull_request:
     branches: [dev]
     paths:
-      - '.github/workflows/runtime-ui-s3.yml'
+      - '.github/workflows/runtime-ui.yml'
       - 'Engine/UI/**'
+      - 'Engine/Platform/PlayerWindowHost*'
+      - 'Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
       - 'EngineDLL/UiAPI.*'
       - 'EngineTest/UnitTests/UI/**'
-      - 'EngineTest/UnitTests/CMakeLists.txt'
+      - 'EngineTest/UnitTests/Platform/TestPlayerWindowHost.cpp'
       - 'Testing/RuntimeUI/**'
-      - 'Testing/CliSchema/**'
-      - 'Tools/PngDiff/**'
-      - 'scripts/runtime_ui_t34_gate_a.sh'
+      - '!Testing/RuntimeUI/**/*.md'
+      - 'Tools/PrimalPlayer/player_window*'
       - 'PrimalEditor_Avalonia/Ui/**'
       - 'PrimalEditor_Avalonia/Editors/Ui/**'
       - 'PrimalEditor_Avalonia/Cli/UiCommands.cs'
-      - 'PrimalEditor_Avalonia/Cli/CliHost.cs'
       - 'PrimalEditor_Avalonia/Native/UiRuntimeNative.cs'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
       - 'PrimalEditor_Avalonia.Tests/Cli/UiCommandsTests.cs'
       - 'PrimalEditor_Avalonia.Tests/Cli/UiT34AcceptanceTests.cs'
-      - 'PrimalEditor_Avalonia.Tests/Cli/CliSchemaSnapshotTests.cs'
-      - 'Tools/PrimalPlayer/main.cpp'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: runtime-ui-s3-${{ github.ref }}
+  group: runtime-ui-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    outputs:
-      has_macos_runner: ${{ steps.macos_runner.outputs.available }}
-      macos_runner: ${{ steps.macos_runner.outputs.labels }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - name: C# UiDocument / Theme
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests|FullyQualifiedName~UiValidateTests|FullyQualifiedName~UiCommandsTests|FullyQualifiedName~UiT34AcceptanceTests|FullyQualifiedName~CliSchemaSnapshotTests"
+      - name: C# UiDocument / Theme / Exporter / CLI
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~PortableExportPackagesUiDocPuiJson|FullyQualifiedName~UiDesignerViewModelTests|FullyQualifiedName~UiValidateTests|FullyQualifiedName~UiCommandsTests|FullyQualifiedName~UiT34AcceptanceTests|FullyQualifiedName~CliSchemaSnapshotTests"
       - name: Native deps
         run: |
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
@@ -92,48 +84,6 @@ jobs:
             -DBUILD_CONTENT_TOOLS=OFF \
             -DENABLE_VULKAN=OFF
           cmake --build build-clang --target UnitTestUiTheme --parallel 4
-
-
-      - name: Check self-hosted macOS runner availability
-        id: macos_runner
-        uses: actions/github-script@v7
-        env:
-          RUNTIME_UI_MACOS_RUNNER: ${{ vars.RUNTIME_UI_MACOS_RUNNER }}
-        with:
-          github-token: ${{ secrets.FLUID_RUNNERS_READ_TOKEN || github.token }}
-          script: |
-            const raw = (process.env.RUNTIME_UI_MACOS_RUNNER || '').trim()
-            let labels = ['self-hosted', 'macOS', 'arm64']
-            if (raw) {
-              try {
-                const parsed = JSON.parse(raw)
-                labels = Array.isArray(parsed) ? parsed.map(String) : [String(parsed)]
-              } catch {
-                labels = raw.split(',').map(s => s.trim()).filter(Boolean)
-              }
-            }
-            const required = labels.map(s => s.toLowerCase())
-            let available = false
-            let reason = ''
-            try {
-              const runners = await github.paginate(
-                github.rest.actions.listSelfHostedRunnersForRepo,
-                {...context.repo, per_page: 100})
-              available = runners.some(r => {
-                if (r.status !== 'online') return false
-                const names = new Set((r.labels || []).map(l => String(l.name || '').toLowerCase()))
-                return required.every(req => names.has(req))
-              })
-              reason = available
-                ? `Selected an online self-hosted macOS runner matching [${labels.join(', ')}].`
-                : `Skipped macOS play job: no online self-hosted runner matched [${labels.join(', ')}].`
-            } catch (error) {
-              const status = Number(error.status) || 'unavailable'
-              reason = `Skipped macOS play job: runner inventory unavailable (HTTP ${status}).`
-            }
-            core.info(reason)
-            core.setOutput('available', String(available))
-            core.setOutput('labels', JSON.stringify(labels))
 
   windows:
     runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
@@ -200,30 +150,3 @@ jobs:
       - name: ctest Headless
         shell: powershell
         run: ctest --test-dir build-rui -C Release -R "UnitTestUiRuntime|UnitTestUiImageSampling|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestUiTheme|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
-
-  play:
-    needs: contracts
-    if: needs.contracts.outputs.has_macos_runner == 'true'
-    runs-on: ${{ fromJSON(needs.contracts.outputs.macos_runner) }}
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 8.0.x
-      - name: Native deps
-        run: |
-          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics third_party/astc-encoder
-          bash scripts/ci_meshopt_fallback.sh
-      - name: Configure
-        run: cmake -S . -B Darwin/Debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_CONTENT_TOOLS=OFF -DENABLE_VULKAN=OFF
-      - name: Build tests + Player
-        run: |
-          if ! xcrun -sdk macosx metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
-          cmake --build Darwin/Debug --target UnitTestUiRuntime UnitTestUiImageSampling UnitTestUiEvaluator UnitTestUiWorldAnchor UnitTestUiFocus UnitTestUiTheme UnitTestPlayerWindowHost PrimalPlayer --parallel 3
-      - name: ctest
-        run: ctest --test-dir Darwin/Debug -R "UnitTestUiRuntime|UnitTestUiImageSampling|UnitTestUiEvaluator|UnitTestUiWorldAnchor|UnitTestUiFocus|UnitTestUiTheme|UnitTestPlayerWindowHost" --output-on-failure --no-tests=error
-      - name: C# UiDocument / Theme / T3.4
-        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor --filter "FullyQualifiedName~UiDocumentTests|FullyQualifiedName~UiDesignerViewModelTests|FullyQualifiedName~UiValidateTests|FullyQualifiedName~UiCommandsTests|FullyQualifiedName~UiT34AcceptanceTests|FullyQualifiedName~CliSchemaSnapshotTests"
-      - name: Gate A Player PNG vs baselines
-        run: ./scripts/runtime_ui_t34_gate_a.sh

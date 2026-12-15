@@ -22,26 +22,41 @@ on:
   push:
     branches:
       - dev
-    # 仅改角色动画等非渲染专项时跳过本重量级全平台流水线。
+    # 仅改文档、独立专项测试脚本、独立子系统工作流或非 libEngine UI 路径时跳过本重量级全平台流水线。
     # GitHub 语义：本次 push 的全部变更文件都命中忽略集才跳过。
     #
-    # 注意：Engine/UI/** 等进 libEngine 的源码不得忽略——clang+libstdc++ 会
-    # 编到这些 TU；忽略后 UI-only 修复无法重跑「CI · Linux (clang)」必过项，
-    # 红灯会卡在旧 SHA（2026-12 runtime-ui Json recursive type 教训）。
+    # 注意：Engine/UI/**、Engine/Animation/**、Engine/Neural/** 等编入 libEngine 的源码
+    # 不得忽略——clang+libstdc++ / Windows 全量编到这些 TU，忽略会导致主 CI 漏检。
     paths-ignore:
+      - '**/*.md'
+      - 'Docs/**'
+      - 'tasks/**'
+      - 'Testing/Fluid/**'
+      - 'Testing/Neural/**'
+      - 'Testing/SoftBody/**'
       - 'Testing/RuntimeUI/**'
+      - 'Testing/RuntimeClockS0/**'
+      - 'Testing/CharacterAnimation/**'
+      - 'Testing/DynamicGI/**'
+      - 'Testing/PlayerFoundations/**'
+      - 'Testing/RuntimePrefabs/**'
+      - 'Testing/WorldSession/**'
+      - 'ContentTools/neural/**'
+      - 'Tools/NeuralChannel/**'
+      - 'Tools/NeuralMaterial/**'
+      - 'Tools/NeuralSimulation/**'
+      - 'Tools/NeuralMLXShim/**'
       - 'Tools/PrimalPlayer/player_window_desktop.cpp'
       - 'PrimalEditor_Avalonia/Ui/**'
       - 'PrimalEditor_Avalonia/Editors/Ui/**'
       - 'PrimalEditor_Avalonia.Tests/Ui/**'
-      - '.github/workflows/runtime-ui-s1.yml'
-      - '.github/workflows/runtime-ui-s2.yml'
-      - '.github/workflows/runtime-ui-s3.yml'
-      - 'Engine/Animation/**'
-      - 'Engine/Graphics/Animation/**'
-      - 'EngineDLL/AnimationAPI.*'
-      - 'Testing/CharacterAnimation/**'
-      - '.github/workflows/character-animation-s1.yml'
+      - '.github/workflows/bvh-perf.yml'
+      - '.github/workflows/fluid-gpu.yml'
+      - '.github/workflows/neural.yml'
+      - '.github/workflows/runtime-ui.yml'
+      - '.github/workflows/soft-body.yml'
+      - '.github/workflows/sponza-viewport.yml'
+      - '.github/workflows/windows-parity.yml'
   workflow_dispatch:
     inputs:
       platform:

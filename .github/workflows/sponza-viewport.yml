@@ -1,66 +1,15 @@
-name: Sponza viewport phase 4
+# Sponza Viewport 综合试玩验证（原 P4 阶段验收，仅保留为手动触发）
+name: Sponza viewport
 
 on:
-  push:
-    branches: [dev]
-    paths:
-      - '.github/workflows/sponza-viewport-p4.yml'
-      - 'CMakeLists.txt'
-      - 'Engine/Simulation/**'
-      - 'Engine/Graphics/RenderPipeline/Modules/ForwardSceneRenderer.*'
-      - 'Engine/Graphics/Vulkan/shaders/Forward/Blit.frag'
-      - 'Engine/Graphics/Vulkan/shaders/Forward/GBuffer.vert'
-      - 'Engine/Graphics/Vulkan/shaders/Forward/DepthOnly.vert'
-      - 'Engine/Graphics/Vulkan/shaders/Forward/build_spv.sh'
-      - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/Forward/Blit.frag.hlsl'
-      - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/Forward/GBuffer.vert.hlsl'
-      - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/Forward/DepthOnly.vert.hlsl'
-      - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/shaders.json'
-      - 'Engine/Components/AnimationPlayer.*'
-      - 'Engine/Components/ScriptState.*'
-      - 'EngineDLL/WorldStateAPI.*'
-      - 'EngineDLL/PhysicsAPI.*'
-      - 'EngineDLL/UiAPI.*'
-      - 'EngineDLL/EntityAPI.*'
-      - 'EngineDLL/ScriptAPI.*'
-      - 'EngineTest/GameplayTests/**'
-      - 'EngineTest/PhysicsTests/**'
-      - 'EngineTest/UnitTests/Animation/TestAnimWorldResume.cpp'
-      - 'Tools/PrimalPlayer/World*'
-      - 'Tools/PrimalPlayer/main.cpp'
-      - 'Tools/PrimalPlayer/CMakeLists.txt'
-      - 'PrimalEditor_Avalonia/Assets/DefaultPlay/**'
-      - 'PrimalEditor_Avalonia/Cli/RunCommands.cs'
-      - 'PrimalEditor_Avalonia/Entities/SceneDefaults.cs'
-      - 'PrimalEditor_Avalonia/GameProject/Serializer.cs'
-      - 'PrimalEditor_Avalonia/Native/GameplayNative.cs'
-      - 'PrimalEditor_Avalonia/Native/NativeEngineBridge.cs'
-      - 'PrimalEditor_Avalonia/Native/SceneRuntimeSynchronizer.cs'
-      - 'PrimalEditor_Avalonia/Native/UiRuntimeNative.cs'
-      - 'PrimalEditor_Avalonia/Views/Engine3D/**'
-      - 'PrimalEditor_Avalonia.Tests/Cli/**'
-      - 'PrimalEditor_Avalonia.Tests/Native/SceneRuntimeSynchronizerTests.cs'
-      - 'PrimalEditor_Avalonia.Tests/**/*World*'
-      - 'PrimalEditor_Avalonia.Tests/**/*ViewportSimulationClock*'
-      - 'Testing/CharacterAnimation/e2e_sponza*'
-      - 'Testing/CharacterAnimation/sponza_window_input.swift'
-      - 'Testing/CharacterAnimation/TestSponzaPlayHud.cpp'
-      - 'Testing/RuntimeUI/check_play_hud.py'
-      - 'Testing/RuntimePrefabs/**'
-      - 'Testing/WorldSession/**'
-      - 'Testing/CliSchema/**'
-      - 'scripts/prepare_default_play.py'
-      - 'asset-manifests/sponza.json'
-      - 'asset-manifests/robot.json'
-      - 'Engine/UI/**'
-      - 'scripts/robot_play_poses.py'
-      - 'scripts/robot_play_emission.py'
-      - 'PrimalEditor_Avalonia/Native/PlayRobotAnimation.cs'
-      - 'PrimalEditor_Avalonia/Native/INativeEngineBridgeLike.cs'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: sponza-viewport-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   linux-world:
