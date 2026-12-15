@@ -40,7 +40,7 @@ jobs:
           cmake -S Testing/Neural -B neural-build -DCMAKE_BUILD_TYPE=Release
           cmake --build neural-build --config Release --parallel
       - name: Compare both trained models and verify missing-sample detection
-        run: ctest --test-dir neural-build -C Release -V --no-tests=error
+        run: ctest --test-dir neural-build -C Release -V --no-tests=error -R "^Neural(LegacyParity|MissingParity)$"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

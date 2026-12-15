@@ -1,0 +1,21 @@
+function(primal_neural_precise_fp target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /fp:precise)
+    else()
+        target_compile_options(${target} PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+endfunction()
+
+add_library(PrimalNeuralCore STATIC Core/PnnModel.cpp)
+add_library(PrimalNeuralRuntime STATIC Runtime/Session.cpp)
+add_library(PrimalNeuralCPU STATIC Backends/CPU/Reference.cpp)
+
+foreach(target IN ITEMS PrimalNeuralCore PrimalNeuralRuntime PrimalNeuralCPU)
+    target_compile_features(${target} PUBLIC cxx_std_20)
+    target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    primal_neural_precise_fp(${target})
+endforeach()
+
+target_link_libraries(PrimalNeuralRuntime PUBLIC PrimalNeuralCore)
+target_link_libraries(PrimalNeuralCPU PUBLIC PrimalNeuralRuntime)

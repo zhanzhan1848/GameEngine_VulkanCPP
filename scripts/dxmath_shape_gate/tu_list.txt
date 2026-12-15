@@ -86,7 +86,9 @@ Engine/Graphics/Neural/NeuralFrameGenBackend.cpp	Engine/graphics
 Engine/Graphics/Neural/NeuralMLXBackend.cpp	Engine/graphics
 Engine/Graphics/Neural/NeuralNRBackend.cpp	Engine/graphics
 Engine/Graphics/Neural/NeuralRuntime.cpp	Engine/graphics
-Engine/Graphics/Neural/NeuralWeights.cpp	Engine/graphics
+Engine/Neural/Core/PnnModel.cpp	Engine/neural
+Engine/Neural/Runtime/Session.cpp	Engine/neural
+Engine/Neural/Backends/CPU/Reference.cpp	Engine/neural
 Engine/Graphics/PCG/GPU/GPUMesher.cpp	Engine/graphics
 Engine/Graphics/PCG/MarchingCubes.cpp	Engine/graphics
 Engine/Graphics/PCG/PCGGraph.cpp	Engine/graphics

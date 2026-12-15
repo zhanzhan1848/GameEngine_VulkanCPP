@@ -1,0 +1,49 @@
+name: Neural N1 core
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/neural-n1.yml'
+      - 'Engine/Neural/**'
+      - 'Engine/Graphics/Neural/**'
+      - 'EngineTest/UnitTests/Neural/**'
+      - 'EngineTest/assets/Neural/**'
+      - 'Testing/Neural/**'
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/neural-n1.yml'
+      - 'Engine/Neural/**'
+      - 'Engine/Graphics/Neural/**'
+      - 'EngineTest/UnitTests/Neural/**'
+      - 'EngineTest/assets/Neural/**'
+      - 'Testing/Neural/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: Standalone CPU session (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Core, Runtime and CPU
+        run: |
+          cmake -S Testing/Neural -B neural-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build neural-build --config Release --parallel
+      - name: Validate model parsing, tensors, sessions and legacy compatibility
+        run: ctest --test-dir neural-build -C Release -V --no-tests=error -R "^(UnitNeuralSession|NeuralLegacyParity|NeuralMissingParity)$"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: neural-n1-${{ matrix.os }}
+          path: neural-build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore

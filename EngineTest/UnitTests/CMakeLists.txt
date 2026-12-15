@@ -111,14 +111,17 @@ set_target_properties(TestCookedMeshAdapter PROPERTIES
 # M0 神经渲染：.pnn 解析 + CPU 参考前向（自包含，零 GPU/Engine-lib 依赖）。
 add_executable(TestNeuralWeights
     Neural/TestNeuralWeights.cpp
-    ${CMAKE_SOURCE_DIR}/Engine/Graphics/Neural/NeuralWeights.cpp
 )
 target_include_directories(TestNeuralWeights PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(TestNeuralWeights PRIVATE PrimalNeuralCPU)
+primal_neural_precise_fp(TestNeuralWeights)
 add_test(NAME TestNeuralWeights COMMAND TestNeuralWeights
     "${CMAKE_SOURCE_DIR}/EngineTest/assets/Neural")
 set_target_properties(TestNeuralWeights PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
 )
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/Neural/SessionTest.cmake")
 
 # Lightmap M1 契约 + M2 烘焙器（2026-10-19 计划）：MaxRects 装箱 + LMAP 容器
 # 往返 + CPU BVH 积分解析解/确定性/扩张/trace-only（自包含，零 GPU/
@@ -178,9 +181,9 @@ set_target_properties(TestEntityIdentityRegistry PROPERTIES
 if(APPLE)
 add_executable(TestNeuralMLXShim
     Neural/TestNeuralMLXShim.cpp
-    ${CMAKE_SOURCE_DIR}/Engine/Graphics/Neural/NeuralWeights.cpp
     ${CMAKE_SOURCE_DIR}/Engine/Graphics/Neural/NeuralMLXBackend.cpp
 )
+target_link_libraries(TestNeuralMLXShim PRIVATE PrimalNeuralCPU)
 target_include_directories(TestNeuralMLXShim PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine)
 add_test(NAME TestNeuralMLXShim COMMAND TestNeuralMLXShim
@@ -207,9 +210,9 @@ set_target_properties(TestNeuralFrameGen PROPERTIES
 # 无数据时 SKIP）。非 CTest 用例——数据是会话产物。
 add_executable(NeuralMLXGate
     ${CMAKE_SOURCE_DIR}/Tools/NeuralMLXGate/NeuralMLXGateMain.cpp
-    ${CMAKE_SOURCE_DIR}/Engine/Graphics/Neural/NeuralWeights.cpp
     ${CMAKE_SOURCE_DIR}/Engine/Graphics/Neural/NeuralMLXBackend.cpp
 )
+target_link_libraries(NeuralMLXGate PRIVATE PrimalNeuralCPU)
 target_include_directories(NeuralMLXGate PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine)
 set_target_properties(NeuralMLXGate PROPERTIES

@@ -5,16 +5,12 @@ enable_testing()
 get_filename_component(primal_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(fixtures "${primal_root}/EngineTest/assets/Neural")
 
-add_executable(TestNeuralWeights
-    "${primal_root}/EngineTest/UnitTests/Neural/TestNeuralWeights.cpp"
-    "${primal_root}/Engine/Graphics/Neural/NeuralWeights.cpp")
+add_subdirectory("${primal_root}/Engine/Neural" Neural)
+add_executable(TestNeuralWeights "${primal_root}/EngineTest/UnitTests/Neural/TestNeuralWeights.cpp")
 target_include_directories(TestNeuralWeights PRIVATE "${primal_root}")
-target_compile_features(TestNeuralWeights PRIVATE cxx_std_20)
-if(MSVC)
-    target_compile_options(TestNeuralWeights PRIVATE /fp:precise)
-else()
-    target_compile_options(TestNeuralWeights PRIVATE -fno-fast-math -ffp-contract=off)
-endif()
+target_link_libraries(TestNeuralWeights PRIVATE PrimalNeuralCPU)
+primal_neural_precise_fp(TestNeuralWeights)
+include("${primal_root}/EngineTest/UnitTests/Neural/SessionTest.cmake")
 
 add_test(NAME NeuralLegacyParity COMMAND TestNeuralWeights "${fixtures}")
 
