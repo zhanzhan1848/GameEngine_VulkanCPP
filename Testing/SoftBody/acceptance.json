@@ -313,7 +313,7 @@
       "acceptance": "包中资源完整，锚点正确，真解算步数增加，单步输入轨迹与编辑器按同条件吻合，退出无残留",
       "document_line": 343,
       "status": "PARTIAL",
-      "notes": "verify_editor_player.py --package-only + Export_WritesSoftBodyLine + Player softbody parse/create; live editor relocate/prefab switch and headless Player still need binary."
+      "notes": "verify_editor_player.py --package-only + Export_WritesSoftBodyLine + Player softbody parse/create; PrefabRoundTripTests SoftBody fields/FallbackPolicy; live headless Player binary still open."
     },
     {
       "id": "A04",

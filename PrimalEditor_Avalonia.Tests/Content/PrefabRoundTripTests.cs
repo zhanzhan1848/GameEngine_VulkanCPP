@@ -68,4 +68,29 @@ public sealed class PrefabRoundTripTests
 
         Assert.Equal(source.EntityGuid, roots.Single().EntityGuid);
     }
+
+    [Fact]
+    public void Instantiate_PreservesSoftBodyFieldsIncludingFallbackPolicy()
+    {
+        // A03 lite: SoftBody survives prefab EntityDocument → Instantiate without live Player.
+        var source = new GameEntity("ClothPrefab");
+        source.Components.Add(new Transform());
+        var soft = SoftBodyComponent.FromPreset("catch_net");
+        soft.FallbackPolicy = 2;
+        soft.WindWorldMpsZ = 1.5f;
+        source.Components.Add(soft);
+
+        var documents = Serializer.ToEntityDocuments(new[] { source });
+        var clone = Serializer.InstantiateEntityDocuments(documents, reassignGuids: true).Single();
+        Assert.NotEqual(source.EntityGuid, clone.EntityGuid);
+
+        var restored = clone.GetComponent<SoftBodyComponent>();
+        Assert.NotNull(restored);
+        Assert.Equal("catch_net", restored!.Preset);
+        Assert.Equal(2u, restored.FallbackPolicy);
+        Assert.Equal(1.5f, restored.WindWorldMpsZ);
+        Assert.Equal(soft.Nx, restored.Nx);
+        Assert.Equal(soft.Ny, restored.Ny);
+        Assert.True(restored.TryValidateTopology(out _), "prefab SoftBody topology must stay valid");
+    }
 }
