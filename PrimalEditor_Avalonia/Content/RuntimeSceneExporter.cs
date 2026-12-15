@@ -116,6 +116,17 @@ public static class RuntimeSceneExporter
     private static string WriteScene(Scene scene, string projectDir, string path, ExportContext ctx,
         Sequence.SequenceDocument? sequence, bool isTemplate = false)
     {
+        // A04: refuse SoftBody topology before any package write so a bad export
+        // never overwrites an existing primalrun.
+        foreach (var entity in Enumerate(scene.Entities))
+        {
+            var soft = entity.GetComponent<SoftBodyComponent>();
+            if (soft is null || !soft.IsEnabled) continue;
+            if (!soft.TryValidateTopology(out var reason))
+                throw new InvalidDataException(
+                    $"SoftBody export refused for entity '{entity.Name}': {reason}");
+        }
+
         var sb = ctx.Sb;
         sb.AppendLine(FormatHeader);
         var budgetFile = Path.Combine(projectDir, "Settings", "VisualBudget.json");

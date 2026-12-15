@@ -323,7 +323,7 @@
       "acceptance": "指出对象、原因和修复动作。坏包不覆盖原件。回放标记清晰，无实时求解成功的误报",
       "document_line": 344,
       "status": "PARTIAL",
-      "notes": "SoftBodyCliTests error paths + SoftBodyComponent.TryValidateTopology (nx/ny/size/density/iterations) with repair hints; SoftBodyNative materialize refuses invalid topology. Bad-package/replay overwrite still open."
+      "notes": "SoftBodyCliTests + TryValidateTopology + SoftBodyNative refuse + RuntimeSceneExporter refuses bad SoftBody topology without overwriting existing primalrun. FallbackPolicy replay marker still open."
     },
     {
       "id": "A05",

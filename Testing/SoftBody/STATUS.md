@@ -15,13 +15,17 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
-### Tip `a51b7444acad7785ede09729d9ce3cd2ad79c07c` (2026-12-15) — SoftBody SB PASS
+### Tip `b99d8be73192f1fcc1cae119d2395312ff76b4f6` (2026-12-15) — SoftBody SB PASS
 
-- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49495756328
-- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49495756197
-- PrimalEngine CI: cancelled (Windows/WASM/Linux gcc mid-run; tip stayed a51b7444); SoftBody SB green-alone applies
-- Flaky: none soft-body; 编译前校验/CLI Framework/Linux clang already success
-- Includes: STATUS record of tip `e63c37fe` SoftBody SB PASS
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49497402008
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49497401826
+- PrimalEngine CI: cancelled (tip unchanged / supersede); SoftBody SB green-alone applies
+- Flaky: none soft-body
+- Includes: A04 `TryValidateTopology` + STATUS a51b SoftBody SB PASS
+
+### Prior tip `a51b7444acad7785ede09729d9ce3cd2ad79c07c`
+
+- SoftBody SB PASS (STATUS e63c); PrimalEngine cancelled mid-run
 
 ### Prior tip `e63c37febe7398d3dbfe0cfe59f19e5c55c80e2e`
 
@@ -65,11 +69,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `a51b7444` SoftBody SB PASS)
+### SB3 — ABI / C# / CLI / Player (after `b99d8be7` SoftBody SB PASS)
 
-- Signed SoftBody SB through tip `a51b7444`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only + A04 CLI error paths + WASM SoftBody link
-- This push: A04 `TryValidateTopology` (nx/ny/size/density/iterations) + SoftBodyNative refuse + STATUS a51b SoftBody SB PASS
-- Remaining: formal A01 DLL cross-load Create; A03 live Player/prefab; A04 bad-package/replay overwrite; A05–A06
+- Signed SoftBody SB through tip `b99d8be7`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only + A04 CLI/topology + WASM SoftBody link
+- This push: A04 export refuses bad SoftBody topology without overwriting existing primalrun + STATUS b99d SoftBody SB PASS
+- Remaining: formal A01 DLL cross-load Create; A03 live Player/prefab; A04 FallbackPolicy replay marker; A05–A06
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 

@@ -457,6 +457,33 @@ public sealed class RuntimeSceneExporterTests
     }
 
     [Fact]
+    public void Export_BadSoftBodyTopology_DoesNotOverwriteExistingPackage()
+    {
+        // A04: bad SoftBody package must not overwrite the prior primalrun.
+        using var fx = new Fixture();
+        var scene = new Scene("SoftBad");
+        var entity = new GameEntity("banner");
+        entity.Components.Add(new Transform());
+        entity.Components.Add(SoftBodyComponent.FromPreset("hanging_sheet"));
+        scene.Entities.Add(entity);
+
+        var good = fx.ExportScene(scene);
+        var path = Path.Combine(fx.ProjectDir, ".Primal", "runtime", "active.primalrun");
+        Assert.True(File.Exists(path));
+        var previous = File.ReadAllText(path);
+        Assert.Contains("softbody", previous);
+
+        var soft = entity.GetComponent<SoftBodyComponent>()!;
+        soft.Nx = 1;
+        soft.Preset = "custom";
+        var failure = Assert.Throws<InvalidDataException>(() => fx.ExportScene(scene));
+        Assert.Contains("SoftBody export refused", failure.Message);
+        Assert.Contains("nx/ny", failure.Message);
+        Assert.Equal(previous, File.ReadAllText(path));
+        Assert.Equal(good, previous);
+    }
+
+    [Fact]
     public void Export_WritesAudioLine()
     {
         using var fx = new Fixture();
