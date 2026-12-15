@@ -15,7 +15,15 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
-### Tip `6dd4e729745d148482f1661525db2a2f0056059c` (2026-12-15) — SoftBody SB PASS
+### Tip `982fea5e130b9eb9d7f531adfdf824280b044eb3` (2026-12-15) — SoftBody SB PASS
+
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49502277043
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49502277101
+- PrimalEngine CI: cancelled (tip unchanged / supersede); SoftBody SB green-alone applies
+- Flaky: none soft-body
+- Includes: A03 SoftBody prefab round-trip + STATUS 6dd4 SoftBody SB PASS
+
+### Prior tip `6dd4e729745d148482f1661525db2a2f0056059c`
 
 - Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49500534387
 - Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49500534142
@@ -85,11 +93,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `6dd4e729` SoftBody SB PASS)
+### SB3 — ABI / C# / CLI / Player (after `982fea5e` SoftBody SB PASS)
 
-- Signed SoftBody SB through tip `6dd4e729`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only + A04 topology/bad-package/FallbackPolicy + WASM SoftBody link
-- This push: A03 SoftBody prefab EntityDocument round-trip (FallbackPolicy preserved) + STATUS 6dd4 SoftBody SB PASS
-- Remaining: formal A01 DLL cross-load Create; A03 live headless Player binary; A05–A06
+- Signed SoftBody SB through tip `982fea5e`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only/prefab round-trip + A04 topology/bad-package/FallbackPolicy + WASM SoftBody link
+- This push: verify_editor_player soft_fallback package marker + STATUS 982fea SoftBody SB PASS
+- Remaining: formal A01 DLL cross-load Create; A03 live headless Player (local Metal toolchain / neural dirty tree blocked); A05–A06
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 

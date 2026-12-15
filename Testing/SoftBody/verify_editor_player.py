@@ -26,6 +26,7 @@ PRIMAL = ROOT / "scripts" / "primal.sh"
 # softbody <nx ny width height density rest_plane fix_flags
 #          damping friction vradius gfactor iters wx wy wz>  — 15 floats
 SOFTBODY_LINE = "softbody 8 8 1.0 1.0 0.3 0 1 0.1 0.2 0.005 1.0 5 0 0 0"
+SOFT_FALLBACK_LINE = "soft_fallback 0"
 
 
 def find_player() -> Path | None:
@@ -58,6 +59,7 @@ def write_soft_package(root: Path) -> Path:
         'name "Cloth"\n'
         "pos 0 1 0\n"
         f"{SOFTBODY_LINE}\n"
+        f"{SOFT_FALLBACK_LINE}\n"
         "end\n",
         encoding="utf-8",
     )
@@ -75,6 +77,10 @@ def write_soft_package(root: Path) -> Path:
         raise ValueError(f"softbody line must be key + 15 fields, got {parts!r}")
     for tok in parts[1:]:
         float(tok)
+    # A04: soft_fallback marker must be explicit (never imply live solve success).
+    fb = SOFT_FALLBACK_LINE.split()
+    if fb[0] != "soft_fallback" or len(fb) != 2 or int(fb[1]) not in (0, 1, 2):
+        raise ValueError(f"soft_fallback line invalid: {SOFT_FALLBACK_LINE!r}")
     return world
 
 
