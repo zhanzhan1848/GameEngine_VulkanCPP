@@ -242,7 +242,7 @@ void NeuralNRModule::Shutdown() {
 bool NeuralNRModule::EnsureResources(u32 w, u32 h) {
     if (resources_ready_ && frame_w_ == w && frame_h_ == h) return true;
     if (resources_ready_) {
-        device_->WaitIdle();
+        device_->WaitForSubmittedWork();
         ReleaseResources();
         history_start_ = tick_;
     }

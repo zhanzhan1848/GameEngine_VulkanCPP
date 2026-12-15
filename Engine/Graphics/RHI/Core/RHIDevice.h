@@ -180,6 +180,9 @@ public:
     virtual const DeviceInfo& GetDeviceInfo() const = 0;
     virtual const DeviceDesc& GetDesc() const = 0;
     virtual void WaitIdle() const = 0;
+    // Wait for queue submissions while leaving pending retirement callbacks
+    // for frame boundaries. A caller may still be recording commands.
+    virtual void WaitForSubmittedWork() const { WaitIdle(); }
     virtual void Shutdown() = 0;
     // R12-E（D3D12 设备移除关机路径）：设备是否已被驱动移除（device lost/
     // removed）。默认 false——现役后端除 D3D12 外无逐设备查询语义，行为
@@ -386,9 +389,13 @@ public:
      * @brief 等待设备空闲
      */
     void WaitIdle() const override {
+        WaitForSubmittedWork();
+        const_cast<RHIDevice*>(this)->gc_.Flush();
+    }
+
+    void WaitForSubmittedWork() const override {
         assert(isValid_ && "Device not initialized");
         derived().waitIdleImpl();
-        const_cast<RHIDevice*>(this)->gc_.Flush();
     }
     
     /**

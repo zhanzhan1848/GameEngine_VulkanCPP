@@ -570,7 +570,7 @@ void NeuralDenoiseModule::AddPass(RenderGraph& graph, const NeuralDenoiseInputs&
     const u32 height = inputs.render_height ? inputs.render_height : render_height_;
     if (width != render_width_ || height != render_height_) {
         auto* device = device_;
-        device->WaitIdle();
+        device->WaitForSubmittedWork();
         if (!Initialize(device, width, height)) {
             Shutdown();
             return;

@@ -1814,6 +1814,29 @@ void TestVulkanDLSSRenderGraph::Run() {
 
     ResourceHandle backBuffer;
     SyncHandle signalFence;
+    static const bool resizeGate = [] {
+        const auto* enabled = std::getenv("DLSS_GATE_RESIZE");
+        return enabled && std::strcmp(enabled, "1") == 0;
+    }();
+    static u64 lastProbeResize = 0;
+    if (resizeGate && (frameCount_ == 25 || frameCount_ == 55) && lastProbeResize != frameCount_) {
+        lastProbeResize = frameCount_;
+        const u32 width = frameCount_ == 25 ? 960 : 1280;
+        const u32 height = frameCount_ == 25 ? 540 : 720;
+        window_.resize(width, height);
+        renderSystem_.Resize(width, height);
+        const auto back = renderSystem_.GetBackBufferDesc();
+        const auto drawWidth = back.size.x;
+        const auto drawHeight = back.size.y;
+        pipeline_->SetViewportSize(drawWidth, drawHeight);
+        view_.SetViewport({ {0, 0}, {static_cast<float>(drawWidth), static_cast<float>(drawHeight)}, 0, 1 });
+        view_.SetScissor({ {0, 0}, {drawWidth, drawHeight} });
+        view_.SetProjectionMatrix(rhimath::CreatePerspectiveMatrix(
+            sponza_reference::FovDegrees() * rhimath::constants::DEG_TO_RAD,
+            static_cast<float>(drawWidth) / static_cast<float>(drawHeight), 0.1f, 1000.0f));
+        std::cout << "[DLSSGate] resize frame=" << frameCount_ << " requested=" << width << 'x' << height
+                  << " drawable=" << back.size.x << 'x' << back.size.y << std::endl;
+    }
     if (!renderSystem_.BeginFrame(backBuffer, signalFence)) {
         return;
     }

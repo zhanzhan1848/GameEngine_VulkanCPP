@@ -30,10 +30,19 @@ were reported. To repeat this run, enable `SPONZA_CAM_SCRIPT` and
 `PRIMAL_TEST_NEURAL_PRESENT_TRACE` with `DLSS_MAX_FRAMES=425`,
 `DLSS_GATE_MANUAL=1` and the authorized NR/FG package.
 
+The `DLSS_GATE_RESIZE=1` run changed the drawable twice at frames 25 and 55.
+Both changes presented ToneMapping while the new FG history filled. The run
+completed all 105 draws, 93 sourced from FG, with zero Vulkan validation errors.
+The resize path waits for submitted GPU work before reallocating its resources.
+Deferred destruction runs at frame boundaries, after the active command buffer
+has finished recording. `verify_render_resize.py --binary <test-binary>
+--output <new-directory>` checks the presentation source and Vulkan validation
+log using the locally configured NR and FG weights.
+
 On the same device, three interleaved 85-frame processes with NR/FG disabled
 had a median wall time of 7.65 s. The median was 13.40 s with both enabled.
 These short timings include process startup and report the cost of enabling
 the features together. Production release comparisons require equivalent
 enabled configurations, per-frame timing windows and explicit device budgets.
-Remaining compatibility coverage includes dynamic resize, per-module dual
-execution, native Vulkan, D3D12 and Dawn.
+Remaining compatibility coverage includes per-module dual execution and
+device-specific rendering qualification on native Vulkan, D3D12 and Dawn.
