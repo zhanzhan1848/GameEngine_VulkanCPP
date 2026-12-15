@@ -1,0 +1,63 @@
+name: Neural N6 read-only simulation
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/neural-n6.yml'
+      - 'CMakeLists.txt'
+      - 'Engine/Neural/**'
+      - 'Engine/Simulation/**'
+      - 'Engine/Fluid/**'
+      - 'Testing/Neural/**'
+      - 'Tools/NeuralSimulation/**'
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/neural-n6.yml'
+      - 'CMakeLists.txt'
+      - 'Engine/Neural/**'
+      - 'Engine/Simulation/**'
+      - 'Engine/Fluid/**'
+      - 'Testing/Neural/**'
+      - 'Tools/NeuralSimulation/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    name: Domain and forecast contracts (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify timestamps, generations, partial batches and input faults
+        run: |
+          cmake -S Testing/Neural -B neural-build -DCMAKE_BUILD_TYPE=Release -DPRIMAL_TEST_NEURAL_FORECAST=ON
+          cmake --build neural-build --config Release --parallel --target TestNeuralForecast
+          ctest --test-dir neural-build -C Release -V --no-tests=error -R "^UnitNeuralForecast$"
+
+  replay:
+    name: Native headless replay (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native engine dependencies
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev
+      - name: Build actual rigid, cloth, water and smoke solvers
+        run: |
+          cmake -S . -B neural-native -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON -DPRIMAL_ENABLE_SOFT_BODY=ON -DPRIMAL_BUILD_PLAYER=OFF
+          cmake --build neural-native --parallel 4 --target neural-simulation
+      - name: Compare solver commits with the observer enabled, disabled and faulted
+        run: ctest --test-dir neural-native -C Release -V --no-tests=error -R "^NeuralNativeReadOnly$"

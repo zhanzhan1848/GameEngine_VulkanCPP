@@ -564,6 +564,9 @@ if(NOT EMSCRIPTEN)
     add_subdirectory(EngineDLL)
     if(NOT PRIMAL_IOS)
         add_subdirectory(EngineTest)
+        if(PRIMAL_ENABLE_SOFT_BODY)
+            add_subdirectory(Tools/NeuralSimulation)
+        endif()
         # 离线通道 one-shot CLI（CLI 规划 §10 Phase 2）：engine info / render / schema
         add_subdirectory(Tools/PrimalEngineCli)
         # 运行时宿主（编辑器 Run 按钮启动目标，规划 §Run/Stop 2026-09-03）

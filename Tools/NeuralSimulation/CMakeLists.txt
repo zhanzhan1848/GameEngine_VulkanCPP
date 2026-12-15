@@ -1,0 +1,6 @@
+add_executable(neural-simulation main.cpp)
+target_include_directories(neural-simulation PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/Engine")
+target_link_libraries(neural-simulation PRIVATE Engine PrimalNeuralForecast)
+primal_neural_precise_fp(neural-simulation)
+add_test(NAME NeuralNativeReadOnly COMMAND neural-simulation)
+set_tests_properties(NeuralNativeReadOnly PROPERTIES TIMEOUT 180)

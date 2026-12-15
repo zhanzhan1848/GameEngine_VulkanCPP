@@ -24,3 +24,7 @@ target_link_libraries(PrimalNeuralCPU PUBLIC PrimalNeuralRuntime)
 add_library(PrimalNeuralAsync STATIC EXCLUDE_FROM_ALL Runtime/AsyncQueue.cpp)
 target_link_libraries(PrimalNeuralAsync PUBLIC PrimalNeuralRuntime)
 set_target_properties(PrimalNeuralAsync PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_library(PrimalNeuralForecast STATIC EXCLUDE_FROM_ALL Observers/Forecast.cpp)
+target_link_libraries(PrimalNeuralForecast PUBLIC PrimalNeuralCPU)
+primal_neural_precise_fp(PrimalNeuralForecast)
