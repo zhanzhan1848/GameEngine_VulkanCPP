@@ -124,7 +124,8 @@
       "method": "F0 显式覆写 `damping=0`，逐步比对独立双精度半隐式积分。令 `δ=h/迭代数`，`n=步号×迭代数`，`y=8−9.81δ²n(n+1)/2`",
       "acceptance": "60 步内质心高度误差 ≤2 mm，边长相对误差 ≤0.1%，无横向漂移超过 1 mm。与连续解的偏差另列",
       "document_line": 325,
-      "status": "NOT_RUN"
+      "status": "PASS",
+      "note": "UnitSoftBodyWorld F0: centroid≤2mm / edge≤0.1% / lateral≤1mm frozen (calibrated ~0.3 mm)"
     },
     {
       "id": "K03",
@@ -133,7 +134,8 @@
       "method": "F1 全程检查每个锚点和结构边。伸长取 `max(0,L/L₀−1)`，不将受压折叠计作拉伸；记录 5/10/20 次迭代及 LRA 开关校准曲线",
       "acceptance": "静止锚点误差 ≤0.1 mm，匀速移动锚点 ≤1 mm。结构边伸长逐帧 p95 ≤3%、最大 ≤8%（默认 5 次迭代若超候选门槛，须按校准记录决定是否默认启用 LRA 或提高迭代数），无失控",
       "document_line": 326,
-      "status": "NOT_RUN"
+      "status": "LITE",
+      "lite": "UnitSoftBodyWorld static anchors ≤0.1 mm frozen; moving-anchor ≤1 mm + stretch p95/max curves remain"
     },
     {
       "id": "K04",

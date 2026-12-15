@@ -15,5 +15,5 @@
 
 | ID | 状态 | 说明 |
 |---|---|---|
-| X01 | lite landed (CI pending this tip) | `soft_create_rope` + `UnitSoftBodyRopeX01` 悬链长度/端点 + 释放触地 |
+| X01 | lite Soft body-proven on `af9397b8` | `soft_create_rope` + `UnitSoftBodyRopeX01` 悬链长度/端点 + 释放触地 |
 | X02–X04 | not started | 图形/设备依赖项 |

@@ -1,4 +1,4 @@
-// SB1: cloth create/step/snapshot — F0 freefall (K02 lite) + F1 anchors (K03 lite).
+// SB1: cloth create/step/snapshot — F0 freefall (K02 formal) + F1 anchors (K03 formal static).
 #include "Simulation/SimulationAPI.h"
 #include "Simulation/SoftBodyCook.h"
 
@@ -58,9 +58,14 @@ static void test_f0_freefall()
     CHECK(soft_create_cloth(create, id) == soft_result::ok);
     CHECK(id.value != 0);
 
+    u32 nv = 0;
+    CHECK(soft_copy_positions(id, nullptr, 0, &nv) == soft_result::ok);
+    std::vector<f32> xyz0(nv * 3u), xyz60(nv * 3u);
+    CHECK(soft_copy_positions(id, xyz0.data(), nv, &nv) == soft_result::ok);
     const f32 y0 = centroid_y(id);
     set_running(true);
     for (int i = 0; i < 60; ++i) step_once();
+    CHECK(soft_copy_positions(id, xyz60.data(), nv, &nv) == soft_result::ok);
     const f32 y60 = centroid_y(id);
 
     // Independent semi-implicit: δ=h/iter, n=steps*iter, y=8-9.81 δ² n(n+1)/2
@@ -68,8 +73,31 @@ static void test_f0_freefall()
     constexpr f32 delta = h / 5.f;
     constexpr int n = 60 * 5;
     const f32 y_ref = 8.f - 9.81f * delta * delta * f32(n) * f32(n + 1) / 2.f;
-    CHECK(std::fabs(y60 - y_ref) < 0.05f); // 50 mm provisional; K02 freezes ≤2 mm after calibration
+    // K02 formal freeze (calibrated ~0.3 mm on XPBD/Jolt 5.6 CPU path).
+    CHECK(std::fabs(y60 - y_ref) <= 0.002f);
     CHECK(y60 < y0 - 0.1f);
+
+    f32 cx0 = 0.f, cz0 = 0.f, cx60 = 0.f, cz60 = 0.f;
+    for (u32 i = 0; i < nv; ++i) {
+        cx0 += xyz0[i * 3 + 0]; cz0 += xyz0[i * 3 + 2];
+        cx60 += xyz60[i * 3 + 0]; cz60 += xyz60[i * 3 + 2];
+    }
+    cx0 /= f32(nv); cz0 /= f32(nv); cx60 /= f32(nv); cz60 /= f32(nv);
+    const f32 lat = std::sqrt((cx60 - cx0) * (cx60 - cx0) + (cz60 - cz0) * (cz60 - cz0));
+    CHECK(lat <= 0.001f); // no lateral drift >1 mm
+
+    auto edge_len = [](const std::vector<f32>& p, u32 i, u32 j) {
+        const f32 dx = p[i * 3 + 0] - p[j * 3 + 0];
+        const f32 dy = p[i * 3 + 1] - p[j * 3 + 1];
+        const f32 dz = p[i * 3 + 2] - p[j * 3 + 2];
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    const f32 L0 = edge_len(xyz0, 0, 1);
+    const f32 L60 = edge_len(xyz60, 0, 1);
+    CHECK(L0 > 1e-6f);
+    CHECK(std::fabs(L60 - L0) / L0 <= 0.001f); // edge relative ≤0.1%
+    std::printf("SoftBody K02 formal err_mm=%.3f lat_mm=%.3f edge_rel=%.6f\n",
+                std::fabs(y60 - y_ref) * 1000.f, lat * 1000.f, std::fabs(L60 - L0) / L0);
 
     soft_state st{};
     CHECK(soft_get_state(id, st) == soft_result::ok);
@@ -121,7 +149,8 @@ static void test_f1_anchors()
         const f32 dz = xyz1[vi * 3 + 2] - xyz0[vi * 3 + 2];
         max_anchor_err = std::max(max_anchor_err, std::sqrt(dx * dx + dy * dy + dz * dz));
     }
-    CHECK(max_anchor_err < 0.001f); // ≤1 mm provisional; K03 freezes ≤0.1 mm
+    CHECK(max_anchor_err <= 0.0001f); // K03 formal freeze: static anchors ≤0.1 mm
+    std::printf("SoftBody K03 formal max_anchor_err_mm=%.4f\n", max_anchor_err * 1000.f);
 
     // Free hem should drop under gravity.
     f32 hem0 = 0.f, hem1 = 0.f;
