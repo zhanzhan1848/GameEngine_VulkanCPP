@@ -15,13 +15,17 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
-### Tip `041c28b6b471d9fee576cf95d0d06038bc505423` (2026-12-15) — FULL PASS
+### Tip `c76683b9c6ae7636cb9fadc1aa452ad482e50168` (2026-12-15) — FULL PASS
 
-- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49421618600
-- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49421618765
-- PrimalEngine CI: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49421618694
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49456393549
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49456393597
+- PrimalEngine CI: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49456393541 (attempt 2; WASM soft_remove proven)
 - Flaky: none on soft-body gates; CLI Framework succeeded (macOS smoke skipped)
-- Includes: SB3 stack on tip (`sim.soft.*`, SoftBodyComponent, synchronizer, Player softbody)
+- Includes: SoftBody ECS + `AddEntitySoftBody*V1` + materialize bind + A01 Create/GetState + `sim.soft.*` UndoRedo + A04 CLI errors + WASM `__EMSCRIPTEN__` soft_remove skip
+
+### Prior tip `041c28b6b471d9fee576cf95d0d06038bc505423`
+
+- Soft body SB0/SB1 + PrimalEngine FULL PASS (SB3 `sim.soft.*` / SoftBodyComponent / Player softbody)
 
 ### Prior tip `b4d84470abffc0c013ee9461ece7acbfa6483515`
 
@@ -37,15 +41,10 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (pushing after `041c28b6` PASS)
+### SB3 — ABI / C# / CLI / Player (after `c76683b9` PASS)
 
-- Signed on tip `041c28b6`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody
-- This push (after PASS):
-  - Engine SoftBody component bit + `AddEntitySoftBody*V1`
-  - Editor materialize binds via `AddEntitySoftBodyV1`
-  - A01 Engine Create/GetState in `UnitSoftBodyAbi`
-  - `sim.soft.add/remove/set` UndoRedo + SoftBodyCliTests (A02 lite)
-- Remaining: formal A01 DLL cross-load Create; A02 save/reopen + A03–A06 full
+- Signed on tip `c76683b9`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + Engine SoftBody bit + entity bind + A01 Engine Create/GetState + A02 UndoRedo lite + A04 CLI error paths + WASM SoftBody link
+- Remaining: formal A01 DLL cross-load Create; A02 UI/save-reopen + materialize counts; A03 live package/prefab; A05–A06
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 
