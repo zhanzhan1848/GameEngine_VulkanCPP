@@ -456,7 +456,8 @@
       "method": "计算衣物点及三角面到球/胶囊代理的有向距离，再用角色显示网格复查遮挡",
       "acceptance": "代理最大穿入 ≤5 mm，超过 2 mm 不连续超过 2 步。角色真实画面无持续穿帮。不能只验代理或只看正面",
       "document_line": 356,
-      "status": "NOT_RUN"
+      "status": "LITE",
+      "lite": "UnitSoftBodySkinnedC02 stacked-sphere proxy SD (≤5mm / >2mm streak≤2 + contact engagement); display-mesh review deferred to SB2-G"
     },
     {
       "id": "C03",
