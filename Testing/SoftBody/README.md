@@ -57,3 +57,15 @@ ctest --test-dir Darwin/SB1-Metal -R '^UnitSoftBody' --output-on-failure --no-te
 | `generate_inputs.py` | Writes `fixtures/` + `golden/` |
 | `test_sb0_baseline.py` | Good packs pass; intentional corruption fails |
 | `check_dependency_boundary.py` | Simulation soft sources must not include Graphics |
+| `verify_editor_player.py` | SB3 A02–A04 lite: live `sim.soft.*` + optional Player; exits 2/`NOT_RUN` without evidence |
+
+## SB3 editor / Player (optional live)
+
+```bash
+# Editor must be running for full A02; without it the script reports NOT_RUN.
+PRIMAL_OPEN_PROJECT=$PWD/projects_test/TestProject_01/TestProject_01.primal \
+  Darwin/PrimalEditor_Avalonia/DebugEditor/PrimalEditor_Avalonia &
+python3 Testing/SoftBody/verify_editor_player.py
+python3 Testing/SoftBody/verify_editor_player.py --require-editor   # FAIL if no editor
+python3 Testing/SoftBody/verify_editor_player.py --skip-player      # document undo only
+```

@@ -1,5 +1,5 @@
 {
-  "$version": "da0370e689ce7519",
+  "$version": "b9e3b47170dffd83",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -2421,7 +2421,7 @@
     {
       "verb": "sim.soft.add",
       "channel": "editor",
-      "description": "为实体添加 SoftBody 文档组件（SB3）。preset: hanging_sheet|catch_net|custom（缺省 hanging_sheet）。单位：米/秒；仅写入场景文档并 MarkProjectDirty，原生物化随后续同步器/SIM。失败：实体不存在 → NotFound；已有 SoftBody → InvalidParams（冲突）；未知 preset → InvalidParams。返回 component version 与 preset。",
+      "description": "为实体添加 SoftBody 文档组件（SB3）。preset: hanging_sheet|catch_net|custom（缺省 hanging_sheet）。单位：米/秒；写入场景文档并入 UndoRedo（单条 undo），原生物化随后续同步器/SIM。失败：实体不存在 → NotFound；已有 SoftBody → InvalidParams（冲突）；未知 preset → InvalidParams。返回 component version 与 preset。",
       "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\",\"preset\":\"hanging_sheet\"}",
       "params": [
         {
@@ -2448,7 +2448,7 @@
     {
       "verb": "sim.soft.remove",
       "channel": "editor",
-      "description": "移除实体 SoftBody 文档组件（SB3）。不改其他组件。实体不存在 → NotFound；无 SoftBody → InvalidParams。同步拆除原生 soft 实例（若已物化）。",
+      "description": "移除实体 SoftBody 文档组件（SB3）。不改其他组件。实体不存在 → NotFound；无 SoftBody → InvalidParams。同步拆除原生 soft 实例（若已物化）。入 UndoRedo（单条 undo 可恢复组件）。",
       "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\"}",
       "params": [
         {
@@ -2476,7 +2476,7 @@
     {
       "verb": "sim.soft.set",
       "channel": "editor",
-      "description": "更新 SoftBody 文档字段（SB3）。单位：米/秒。可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、config bump。结构字段（nx/ny/width/preset）变更会 bump ConfigVersion 并标记需重建；运行中仅 wind 即时写入原生。实体不存在 → NotFound；无 SoftBody → InvalidParams。",
+      "description": "更新 SoftBody 文档字段（SB3）。单位：米/秒。可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、config bump。结构字段（nx/ny/width/preset）变更会 bump ConfigVersion 并标记需重建；运行中仅 wind 即时写入原生。单次编辑入 UndoRedo 一条。实体不存在 → NotFound；无 SoftBody → InvalidParams。",
       "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\",\"windWorldMps\":[0,0,3]}",
       "params": [
         {
