@@ -1190,7 +1190,7 @@ public class PropertiesViewModel : ViewModelBase
         PushPhysicsComponentsToNative();
     }
 
-    // SoftBody（SB3）：wind 即时写原生；结构字段只 bump ConfigVersion（下一次 materialize 生效）。
+    // SoftBody（SB3）：wind 即时写原生；结构字段 bump ConfigVersion 后 RematerializeStaleSoftBodies。
     private void OnSoftBodyPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         MarkProjectDirty();
@@ -1200,6 +1200,16 @@ public class PropertiesViewModel : ViewModelBase
             or nameof(MSSoftBody.WindWorldMpsZ))
         {
             PushSoftBodyWindToNative();
+        }
+        else if (name is nameof(MSSoftBody.Preset)
+            or nameof(MSSoftBody.Nx) or nameof(MSSoftBody.Ny)
+            or nameof(MSSoftBody.WidthM) or nameof(MSSoftBody.HeightM)
+            or nameof(MSSoftBody.DampingPerS) or nameof(MSSoftBody.Friction)
+            or nameof(MSSoftBody.Iterations)
+            or nameof(MSSoftBody.VertexRadiusM) or nameof(MSSoftBody.GravityFactor)
+            or nameof(MSSoftBody.RestPlane) or nameof(MSSoftBody.FixFlags))
+        {
+            RematerializeStaleSoftBodiesIfPossible();
         }
         // Preset rewrite refreshes grid fields; mirror wrappers without re-entering MSSoftBody.Refresh.
         if (name is nameof(MSSoftBody.Preset)
@@ -1221,6 +1231,16 @@ public class PropertiesViewModel : ViewModelBase
             OnPropertyChanged(nameof(SoftBodyWidthM));
             OnPropertyChanged(nameof(SoftBodyHeightM));
         }
+    }
+
+    private void RematerializeStaleSoftBodiesIfPossible()
+    {
+        var lifetime = Avalonia.Application.Current?.ApplicationLifetime
+            as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime;
+        var worldEditor = lifetime?.MainWindow?.DataContext is MainWindowViewModel mainVm
+            ? mainVm.WorldEditor
+            : null;
+        worldEditor?.SceneSynchronizer.RematerializeStaleSoftBodies();
     }
 
     private void PushSoftBodyWindToNative()

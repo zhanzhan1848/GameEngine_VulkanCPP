@@ -1,5 +1,5 @@
 {
-  "$version": "b9e3b47170dffd83",
+  "$version": "2892369956033add",
   "protocol": "primal.cli.v1",
   "commands": [
     {
@@ -2476,7 +2476,7 @@
     {
       "verb": "sim.soft.set",
       "channel": "editor",
-      "description": "更新 SoftBody 文档字段（SB3）。单位：米/秒。可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、config bump。结构字段（nx/ny/width/preset）变更会 bump ConfigVersion 并标记需重建；运行中仅 wind 即时写入原生。单次编辑入 UndoRedo 一条。实体不存在 → NotFound；无 SoftBody → InvalidParams。",
+      "description": "更新 SoftBody 文档字段（SB3）。单位：米/秒。可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、config bump。结构字段（damping/friction/iterations）变更会 bump ConfigVersion 并 RematerializeStaleSoftBodies；运行中仅 wind 即时写入原生。返回 rematerialize_removed/created 与 soft_instance_count。单次编辑入 UndoRedo 一条。实体不存在 → NotFound；无 SoftBody → InvalidParams。",
       "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\",\"windWorldMps\":[0,0,3]}",
       "params": [
         {
@@ -2510,7 +2510,7 @@
     {
       "verb": "sim.soft.status",
       "channel": "editor",
-      "description": "查询实体 SoftBody：configured（文档组件）、materialized（原生 soft_id）、reset_epoch/completed_step/vertex_count（已物化时）。实体不存在 → NotFound；无组件 → configured:false。",
+      "description": "查询实体 SoftBody：configured（文档组件）、materialized（原生 soft_id）、config_version/applied_config_version、soft_instance_count、reset_epoch/completed_step/vertex_count（已物化时）。实体不存在 → NotFound；无组件 → configured:false。",
       "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\"}",
       "params": [
         {

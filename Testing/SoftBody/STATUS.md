@@ -23,6 +23,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Flaky: none soft-body; out-of-scope Pfx headless NRE on CLI Framework ignored
 - Includes: STATUS c373 PASS + A03 `verify_editor_player.py --package-only`
 
+### Tip `96497d8215772250cc110103dc66814c0e6b50b1` — SoftBody gates NOT proven
+
+- Soft body SB0/SB1 + PrimalEngine all cancelled by unrelated neural tip-churn (`913fbaeb`); SB green-alone rule did not apply
+- Landed in tree: A02 SoftBody inspector (`MSSoftBody` + PropertiesView); CI must re-prove on a later SoftBody tip
+
 ### Prior tip `c373712f3ae5596f69145300d4d9c3682d940346`
 
 - Soft body SB0/SB1 + PrimalEngine FULL PASS (A02 save/reload)
@@ -53,11 +58,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `441b851a` SoftBody SB PASS)
+### SB3 — ABI / C# / CLI / Player (after `441b851a` SoftBody SB PASS; re-prove inspector+rematerialize)
 
-- Signed through tip `441b851a`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + Engine SoftBody bit + entity bind + A01 Engine Create/GetState + A02 UndoRedo + A02 save/reload + A03 package-only + A04 CLI error paths + WASM SoftBody link
-- This push: A02 SoftBody inspector (`MSSoftBody` + PropertiesView) + ConfigVersion/wind parity tests; acceptance A02 notes
-- Remaining: formal A01 DLL cross-load Create; A02 live materialize rematerialize counts; A03 live Player/prefab; A05–A06
+- Signed SoftBody SB through tip `441b851a`; tip `96497d82` inspector landed but CI cancelled before SoftBody gates
+- This push: `RematerializeStaleSoftBodies` + SoftBodyRematerializeTests + sim.soft.set/status rematerialize counts + schema; re-proves inspector tip with SoftBody CI
+- Remaining: formal A01 DLL cross-load Create; A03 live Player/prefab; A05–A06
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 

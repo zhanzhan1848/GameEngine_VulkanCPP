@@ -303,7 +303,7 @@
       "acceptance": "规范化配置、引用与单位一致，旧项目可读。单次编辑只占一条撤销，运行帧不污染场景，实例数量正确",
       "document_line": 342,
       "status": "PARTIAL",
-      "notes": "CLI sim.soft.* UndoRedo + SoftBodyCliTests; SoftBodySerializerTests save/reload; SoftBody inspector (MSSoftBody + PropertiesView) + PropertiesViewModelSoftBodyTests ConfigVersion/wind parity. Live materialize rematerialize counts still open."
+      "notes": "CLI sim.soft.* UndoRedo + SoftBodyCliTests; SoftBodySerializerTests save/reload; SoftBody inspector; RematerializeStaleSoftBodies + SoftBodyRematerializeTests (1 instance/GUID after ConfigVersion bump). A05–A06 still open."
     },
     {
       "id": "A03",

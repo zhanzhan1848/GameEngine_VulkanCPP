@@ -14,6 +14,18 @@ public static class SoftBodyNative
     public const uint DescVersion = 1;
     public const uint ClothGridVersion = 1;
 
+    /// <summary>
+    /// Test seam: when set, materialize/remove/release skip DllImport and use the hook.
+    /// SoftBody rematerialize unit tests set this; production leaves null.
+    /// </summary>
+    public static Func<SoftBodyComponent, float, float, float, uint, (ulong softId, ulong assetId)?>? MaterializeHook { get; set; }
+    public static Func<ulong, bool>? RemoveHook { get; set; }
+    public static Func<ulong, bool>? ReleaseAssetHook { get; set; }
+    public static Func<uint, bool>? RemoveEntityHook { get; set; }
+
+    /// <summary>True when a materialize test hook is installed (bypass live PhysicsIsInitialized).</summary>
+    public static bool HasMaterializeHook => MaterializeHook != null;
+
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct SoftBodyCapsV1
     {
@@ -198,7 +210,9 @@ public static class SoftBodyNative
 
     public static bool TryReleaseAsset(ulong asset)
     {
-        if (!NativeEngineBridge.IsLoaded || asset == 0) return false;
+        if (asset == 0) return false;
+        if (ReleaseAssetHook != null) return ReleaseAssetHook(asset);
+        if (!NativeEngineBridge.IsLoaded) return false;
         try { return _PhysicsSoftReleaseAssetV1(asset) != 0; }
         catch (EntryPointNotFoundException) { return false; }
         catch (DllNotFoundException) { return false; }
@@ -215,7 +229,9 @@ public static class SoftBodyNative
 
     public static bool TryRemove(ulong softId)
     {
-        if (!NativeEngineBridge.IsLoaded || softId == 0) return false;
+        if (softId == 0) return false;
+        if (RemoveHook != null) return RemoveHook(softId);
+        if (!NativeEngineBridge.IsLoaded) return false;
         try { return _PhysicsSoftRemoveV1(softId) != 0; }
         catch (EntryPointNotFoundException) { return false; }
         catch (DllNotFoundException) { return false; }
@@ -267,9 +283,10 @@ public static class SoftBodyNative
     /// </summary>
     public static bool TryRemoveEntitySoftBody(uint entityId)
     {
-        if (!NativeEngineBridge.IsLoaded ||
-            entityId == 0 || entityId == NativeEngineBridge.InvalidEntityId)
+        if (entityId == 0 || entityId == NativeEngineBridge.InvalidEntityId)
             return false;
+        if (RemoveEntityHook != null) return RemoveEntityHook(entityId);
+        if (!NativeEngineBridge.IsLoaded) return false;
         try { return _RemoveEntitySoftBodyV1(entityId) != 0; }
         catch (EntryPointNotFoundException) { return false; }
         catch (DllNotFoundException) { return false; }
@@ -290,6 +307,15 @@ public static class SoftBodyNative
         softId = 0;
         assetId = 0;
         if (!soft.IsEnabled) return false;
+
+        if (MaterializeHook != null)
+        {
+            var hooked = MaterializeHook(soft, posX, posY, posZ, entityId);
+            if (hooked is null) return false;
+            softId = hooked.Value.softId;
+            assetId = hooked.Value.assetId;
+            return softId != 0;
+        }
 
         var grid = new SoftBodyClothGridV1
         {

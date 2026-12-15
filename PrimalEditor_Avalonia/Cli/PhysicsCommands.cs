@@ -339,7 +339,8 @@ public sealed class PhysicsCommands
     [CliCommand("sim.soft.set",
         Description = "更新 SoftBody 文档字段（SB3）。单位：米/秒。" +
             "可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、config bump。" +
-            "结构字段（nx/ny/width/preset）变更会 bump ConfigVersion 并标记需重建；运行中仅 wind 即时写入原生。" +
+            "结构字段（damping/friction/iterations）变更会 bump ConfigVersion 并 RematerializeStaleSoftBodies；" +
+            "运行中仅 wind 即时写入原生。返回 rematerialize_removed/created 与 soft_instance_count。" +
             "单次编辑入 UndoRedo 一条。实体不存在 → NotFound；无 SoftBody → InvalidParams。",
         Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666","windWorldMps":[0,0,3]}""")]
     public object SoftSet(Guid entityGuid,
@@ -409,6 +410,10 @@ public sealed class PhysicsCommands
                 softId, soft.WindWorldMpsX, soft.WindWorldMpsY, soft.WindWorldMpsZ);
         }
 
+        var rematerialized = (removed: 0, created: 0, instanceCount: worldEditor.SceneSynchronizer.SoftInstanceCount);
+        if (rebuild)
+            rematerialized = worldEditor.SceneSynchronizer.RematerializeStaleSoftBodies();
+
         worldEditor.UndoRedo.Add(new DelegateAction("sim.soft.set",
             () =>
             {
@@ -417,7 +422,10 @@ public sealed class PhysicsCommands
                 soft.Friction = oldFriction;
                 soft.Iterations = oldIter;
                 soft.ConfigVersion = oldConfig;
-                ApplyWind(oldWx, oldWy, oldWz);
+                if (rebuild)
+                    worldEditor.SceneSynchronizer.RematerializeStaleSoftBodies();
+                else
+                    ApplyWind(oldWx, oldWy, oldWz);
                 worldEditor.MarkProjectDirty();
             },
             () =>
@@ -427,7 +435,10 @@ public sealed class PhysicsCommands
                 soft.Friction = newFriction;
                 soft.Iterations = newIter;
                 soft.ConfigVersion = newConfig;
-                ApplyWind(newWx, newWy, newWz);
+                if (rebuild)
+                    worldEditor.SceneSynchronizer.RematerializeStaleSoftBodies();
+                else
+                    ApplyWind(newWx, newWy, newWz);
                 worldEditor.MarkProjectDirty();
             }));
 
@@ -437,6 +448,9 @@ public sealed class PhysicsCommands
             entityGuid = entityGuid,
             config_version = soft.ConfigVersion,
             rebuild_required = rebuild,
+            rematerialize_removed = rematerialized.removed,
+            rematerialize_created = rematerialized.created,
+            soft_instance_count = rematerialized.instanceCount,
             wind_applied = windApplied,
             wind_world_mps = new[] { soft.WindWorldMpsX, soft.WindWorldMpsY, soft.WindWorldMpsZ },
             damping_per_s = soft.DampingPerS,
@@ -447,6 +461,7 @@ public sealed class PhysicsCommands
 
     [CliCommand("sim.soft.status",
         Description = "查询实体 SoftBody：configured（文档组件）、materialized（原生 soft_id）、" +
+            "config_version/applied_config_version、soft_instance_count、" +
             "reset_epoch/completed_step/vertex_count（已物化时）。实体不存在 → NotFound；无组件 → configured:false。",
         Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666"}""")]
     public object SoftStatus(Guid entityGuid)
@@ -457,7 +472,9 @@ public sealed class PhysicsCommands
             return new { entityGuid = entityGuid, configured = false, materialized = false };
 
         var worldEditor = RequireWorldEditor();
-        var materialized = worldEditor.SceneSynchronizer.TryGetSoftHandle(entityGuid, out var softId);
+        var sync = worldEditor.SceneSynchronizer;
+        var materialized = sync.TryGetSoftHandle(entityGuid, out var softId);
+        sync.TryGetSoftConfigVersion(entityGuid, out var appliedConfig);
         if (!materialized || !SoftBodyNative.TryGetState(softId, out var st))
         {
             return new
@@ -468,6 +485,8 @@ public sealed class PhysicsCommands
                 version = soft.Version,
                 preset = soft.Preset,
                 config_version = soft.ConfigVersion,
+                applied_config_version = appliedConfig,
+                soft_instance_count = sync.SoftInstanceCount,
             };
         }
 
@@ -480,6 +499,8 @@ public sealed class PhysicsCommands
             version = soft.Version,
             preset = soft.Preset,
             config_version = soft.ConfigVersion,
+            applied_config_version = appliedConfig,
+            soft_instance_count = sync.SoftInstanceCount,
             reset_epoch = st.ResetEpoch,
             completed_step = st.CompletedStep,
             vertex_count = st.VertexCount,

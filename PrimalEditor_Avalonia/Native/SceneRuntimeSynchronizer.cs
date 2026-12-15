@@ -49,6 +49,8 @@ public sealed class SceneRuntimeSynchronizer
     // SB3：实体 GUID → soft instance / cooked asset（Teardown / RemoveEntity 拆除）。
     private readonly Dictionary<Guid, ulong> _softHandles = new();
     private readonly Dictionary<Guid, ulong> _softAssets = new();
+    // Document ConfigVersion that was last successfully materialized (A02 rematerialize).
+    private readonly Dictionary<Guid, uint> _softConfigVersions = new();
     internal bool IsPlaying { get; private set; }
     internal uint PlayPlayer { get; private set; } = NativeEngineBridge.InvalidEntityId;
     internal uint PlayCamera { get; private set; } = NativeEngineBridge.InvalidEntityId;
@@ -1652,30 +1654,64 @@ public sealed class SceneRuntimeSynchronizer
 
     /// <summary>
     /// Materialize every live SoftBody after physics world init (sim.play).
-    /// Idempotent: skips entities that already have a soft handle.
+    /// Idempotent for matching ConfigVersion; rematerializes when document config is stale.
+    /// Returns number of soft instances created in this call (new or rematerialized).
     /// </summary>
     public int MaterializeSoftBodies()
     {
-        if (!_bridge.IsLoaded || !NativeEngineBridge.PhysicsIsInitialized()) return 0;
+        var (_, created, _) = RematerializeStaleSoftBodies();
+        return created;
+    }
+
+    /// <summary>
+    /// Rematerialize SoftBodies whose document <see cref="SoftBodyComponent.ConfigVersion"/>
+    /// differs from the last applied version. Returns removed/created instance counts
+    /// (A02: 同 GUID 刷新后实例数量仍为 1 per entity).
+    /// </summary>
+    public (int removed, int created, int instanceCount) RematerializeStaleSoftBodies()
+    {
+        if (!CanMaterializeSoftBodies()) return (0, 0, SoftInstanceCount);
+        var removed = 0;
         var created = 0;
         foreach (var entity in _live)
         {
-            if (_softHandles.ContainsKey(entity.EntityGuid.Value)) continue;
+            var soft = entity.GetComponent<SoftBodyComponent>();
+            if (soft is null || !soft.IsEnabled) continue;
+            var guid = entity.EntityGuid.Value;
+            var has = _softHandles.ContainsKey(guid);
+            var stale = !has
+                || !_softConfigVersions.TryGetValue(guid, out var applied)
+                || applied != soft.ConfigVersion;
+            if (!stale) continue;
+            if (has)
+            {
+                RemoveSoftBody(guid);
+                ++removed;
+            }
             if (TryMaterializeSoftBody(entity)) ++created;
         }
-        return created;
+        return (removed, created, SoftInstanceCount);
     }
+
+    public int SoftInstanceCount => _softHandles.Count;
+
+    public bool TryGetSoftConfigVersion(Guid entityGuid, out uint configVersion) =>
+        _softConfigVersions.TryGetValue(entityGuid, out configVersion);
 
     public bool TryGetSoftHandle(Guid entityGuid, out ulong softId) =>
         _softHandles.TryGetValue(entityGuid, out softId);
 
     public void DematerializeSoftBody(Guid entityGuid) => RemoveSoftBody(entityGuid);
 
+    private bool CanMaterializeSoftBodies() =>
+        SoftBodyNative.HasMaterializeHook
+        || (_bridge.IsLoaded && NativeEngineBridge.PhysicsIsInitialized());
+
     private bool TryMaterializeSoftBody(GameEntity entity)
     {
         var soft = entity.GetComponent<SoftBodyComponent>();
         if (soft is null || !soft.IsEnabled) return false;
-        if (!NativeEngineBridge.PhysicsIsInitialized()) return false;
+        if (!SoftBodyNative.HasMaterializeHook && !NativeEngineBridge.PhysicsIsInitialized()) return false;
         if (_softHandles.ContainsKey(entity.EntityGuid.Value)) return false;
 
         var runtimeId = _entities.GetEntityId(entity.EntityGuid) ?? 0u;
@@ -1688,10 +1724,13 @@ public sealed class SceneRuntimeSynchronizer
             return false;
         }
 
-        _softHandles[entity.EntityGuid.Value] = softId;
-        _softAssets[entity.EntityGuid.Value] = assetId;
+        var guid = entity.EntityGuid.Value;
+        _softHandles[guid] = softId;
+        _softAssets[guid] = assetId;
+        _softConfigVersions[guid] = soft.ConfigVersion;
         Logger.Info($"[SoftBody] soft {softId} created for '{entity.Name}' (preset={soft.Preset}" +
-                    (runtimeId != 0 ? $", entity={runtimeId}" : "") + ")");
+                    (runtimeId != 0 ? $", entity={runtimeId}" : "") +
+                    $", config={soft.ConfigVersion})");
         return true;
     }
 
@@ -1712,6 +1751,7 @@ public sealed class SceneRuntimeSynchronizer
             SoftBodyNative.TryRemove(softId);
         if (_softAssets.Remove(entityGuid, out var assetId))
             SoftBodyNative.TryReleaseAsset(assetId);
+        _softConfigVersions.Remove(entityGuid);
     }
 
     private void ClearAllSoftBodies()
@@ -1720,6 +1760,7 @@ public sealed class SceneRuntimeSynchronizer
             RemoveSoftBody(guid);
         _softHandles.Clear();
         _softAssets.Clear();
+        _softConfigVersions.Clear();
     }
 
     private void SyncAnimation(GameEntity entity, uint runtimeId)
