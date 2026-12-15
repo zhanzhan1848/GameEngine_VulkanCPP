@@ -86,6 +86,36 @@ public sealed class SoftBodyComponent : Component
     public override IMSComponent GetMultiselectionComponent(MSEntity msEntity) =>
         new MSSoftBody(msEntity);
 
+    /// <summary>
+    /// A04 topology gate (matches Engine SoftBodyCook / PhysicsSoftLoadClothGridV1).
+    /// Returns false with a repair hint; does not mutate the component.
+    /// </summary>
+    public bool TryValidateTopology(out string reason)
+    {
+        if (Nx < 2 || Ny < 2)
+        {
+            reason = $"SoftBody grid topology refused: nx/ny must be ≥ 2 (got {Nx}×{Ny}); raise grid resolution or use hanging_sheet|catch_net preset";
+            return false;
+        }
+        if (!(WidthM > 0f) || !(HeightM > 0f) || !float.IsFinite(WidthM) || !float.IsFinite(HeightM))
+        {
+            reason = "SoftBody size refused: width_m/height_m must be finite and > 0";
+            return false;
+        }
+        if (!(AreaDensityKgM2 > 0f) || !float.IsFinite(AreaDensityKgM2))
+        {
+            reason = "SoftBody density refused: area_density_kg_m2 must be finite and > 0";
+            return false;
+        }
+        if (Iterations < 1)
+        {
+            reason = "SoftBody iterations refused: iterations must be ≥ 1";
+            return false;
+        }
+        reason = string.Empty;
+        return true;
+    }
+
     public static SoftBodyComponent FromPreset(string preset)
     {
         var c = new SoftBodyComponent();

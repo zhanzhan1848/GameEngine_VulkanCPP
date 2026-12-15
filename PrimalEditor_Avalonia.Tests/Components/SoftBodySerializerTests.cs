@@ -70,6 +70,37 @@ public sealed class SoftBodySerializerTests
     }
 
     [Fact]
+    public void Topology_NxNyBelowTwo_IsRefusedWithHint()
+    {
+        // A04: topology refusal before cook / materialize.
+        var soft = SoftBodyComponent.FromPreset("custom");
+        soft.Nx = 1;
+        soft.Ny = 8;
+        Assert.False(soft.TryValidateTopology(out var reason));
+        Assert.Contains("≥ 2", reason);
+        Assert.Contains("nx/ny", reason);
+
+        soft.Nx = 8;
+        soft.WidthM = 0f;
+        Assert.False(soft.TryValidateTopology(out reason));
+        Assert.Contains("width_m", reason);
+
+        soft.WidthM = 1f;
+        soft.AreaDensityKgM2 = 0f;
+        Assert.False(soft.TryValidateTopology(out reason));
+        Assert.Contains("density", reason);
+
+        soft.AreaDensityKgM2 = 0.3f;
+        soft.Iterations = 0;
+        Assert.False(soft.TryValidateTopology(out reason));
+        Assert.Contains("iterations", reason);
+
+        soft.Iterations = 5;
+        Assert.True(soft.TryValidateTopology(out reason));
+        Assert.Equal(string.Empty, reason);
+    }
+
+    [Fact]
     public void Scene_SaveReload_PreservesSoftBodyAfterFieldEdit()
     {
         // A02 lite: document edit → save → reload keeps SoftBody (no engine).

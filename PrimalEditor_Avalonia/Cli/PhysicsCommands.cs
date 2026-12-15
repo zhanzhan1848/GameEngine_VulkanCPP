@@ -268,6 +268,8 @@ public sealed class PhysicsCommands
         {
             throw CliError.InvalidParams(ex.Message);
         }
+        if (!soft.TryValidateTopology(out var topologyReason))
+            throw CliError.InvalidParams(topologyReason);
 
         var worldEditor = RequireWorldEditor();
         entity.Components.Add(soft);

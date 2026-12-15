@@ -307,6 +307,7 @@ public static class SoftBodyNative
         softId = 0;
         assetId = 0;
         if (!soft.IsEnabled) return false;
+        if (!soft.TryValidateTopology(out _)) return false;
 
         if (MaterializeHook != null)
         {

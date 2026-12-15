@@ -323,7 +323,7 @@
       "acceptance": "指出对象、原因和修复动作。坏包不覆盖原件。回放标记清晰，无实时求解成功的误报",
       "document_line": 344,
       "status": "PARTIAL",
-      "notes": "SoftBodyCliTests cover missing entity NotFound+hint, remove/set without component InvalidParams, status configured:false, reset without materialize NotReady+hint. Bad-package/replay and topology refusal still open."
+      "notes": "SoftBodyCliTests error paths + SoftBodyComponent.TryValidateTopology (nx/ny/size/density/iterations) with repair hints; SoftBodyNative materialize refuses invalid topology. Bad-package/replay overwrite still open."
     },
     {
       "id": "A05",
