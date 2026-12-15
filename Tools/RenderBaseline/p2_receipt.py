@@ -34,6 +34,8 @@ _REJECT_REASONS = (
     "wrong_page",
     "missing_build_type",
     "empty_sample",
+    "placeholder_timing",
+    "staging_budget_exceeded",
 )
 
 
@@ -101,9 +103,41 @@ def reject_reasons(report: Dict[str, Any], *, expected_sha: Optional[str] = None
 
     # Empty sample: no requests, no legacy A-group reference, and no positive sample_count.
     legacy = report.get("legacy_a_group_ref")
-    if (not req and not legacy
+    is_measured = report.get("measured") is True
+    if is_measured:
+        # Measured reports must never pass on empty request/completion tables or zero placeholder timings.
+        if not req or not comp:
+            reasons.append("empty_sample")
+        if run.get("build_type") == "Release":
+            timing_keys = ("window_p95_ms", "window_p99_ms", "worst_frame_ms")
+            bad_timing = False
+            for k in timing_keys:
+                v = summary.get(k)
+                if not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0.0:
+                    bad_timing = True
+                    break
+            samples = summary.get("sample_count")
+            if not isinstance(samples, int) or samples <= 0:
+                bad_timing = True
+            if bad_timing:
+                reasons.append("placeholder_timing")
+    elif (not req and not legacy
             and (not summary or summary.get("sample_count") in (0, None))):
         reasons.append("empty_sample")
+
+    # Enforce pre-registered staging budget ceiling when real allocation / resident data is present.
+    budget = report.get("budget") if isinstance(report.get("budget"), dict) else {}
+    budget_mib = budget.get("staging_mib")
+    if isinstance(budget_mib, (int, float)) and budget_mib > 0:
+        budget_bytes = int(budget_mib) * 1024 * 1024
+        for field in ("resident_high_water_bytes", "in_flight_high_water_bytes"):
+            val = summary.get(field)
+            if isinstance(val, (int, float)) and val > budget_bytes:
+                reasons.append("staging_budget_exceeded")
+                break
+        allocated_bytes = budget.get("staging_allocated_bytes")
+        if isinstance(allocated_bytes, (int, float)) and allocated_bytes > budget_bytes:
+            reasons.append("staging_budget_exceeded")
 
     # Deduplicate while preserving order
     seen = set()
@@ -337,6 +371,48 @@ def inject_fault(report: Dict[str, Any], fault: str) -> Dict[str, Any]:
         out["completion"] = []
         out.pop("legacy_a_group_ref", None)
         out["summary"]["sample_count"] = 0
+    elif fault == "placeholder_timing":
+        out["measured"] = True
+        out["run"]["build_type"] = "Release"
+        out["run"]["validation_enabled"] = False
+        out["run"]["sync_validation_enabled"] = False
+        out["request_batch"] = [{
+            "request_id": 1,
+            "batch_id": 1,
+            "page_id": 1,
+            "page_generation": 1,
+            "submission_ticket": 1,
+            "first_consumer": "RenderMesh::Draw",
+            "payload_bytes": 4096,
+            "padding_bytes": 0,
+            "flush_range_bytes": 4096,
+            "allocation_kind": "geometry_page",
+            "memory_property_flags": 6,
+            "fallback": False,
+            "queue_submit_ns": 1000,
+            "wait_ns": 0,
+        }]
+        out["completion"] = [{
+            "last_use_ticket": 1,
+            "completion_signal": 1,
+            "syncval_hazard_count": 0,
+            "readback_digest": "sha256:timing_no_readback",
+            "guard_ok": True,
+            "mismatch_offset": -1,
+            "first_correct_frame": 45,
+            "stale_generation_residual": 0,
+            "deferred_retire_count": 0,
+            "page_id": 1,
+            "first_consumer_verified": True,
+        }]
+        out["summary"]["window_p95_ms"] = 0.0
+        out["summary"]["window_p99_ms"] = 0.0
+        out["summary"]["worst_frame_ms"] = 0.0
+        out["summary"]["sample_count"] = 600
+    elif fault == "staging_budget_exceeded":
+        out["budget"]["staging_mib"] = 32
+        out["budget"]["staging_allocated_bytes"] = 64 * 1024 * 1024
+        out["summary"]["resident_high_water_bytes"] = 64 * 1024 * 1024
     else:
         raise ValueError(f"unknown fault {fault!r}")
     return out

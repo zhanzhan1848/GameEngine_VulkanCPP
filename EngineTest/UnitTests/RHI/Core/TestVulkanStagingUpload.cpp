@@ -393,7 +393,7 @@ TestResult TestAuditUploadPair() {
         TEST_ASSERT(audit != nullptr, "upload audit requested");
         audit->fixture = true;
         if (force) {
-            audit->reserve = VulkanStagingAllocator::DEFAULT_POOL_SIZE - bigBytes;
+            audit->reserve = pool.GetPoolCapacity() - bigBytes;
             TEST_ASSERT(pool.Allocate(audit->reserve).cpuPtr, "reserve only, no copy or blit");
         }
         const auto uploadStart = upload_audit::Now();
@@ -430,11 +430,84 @@ TestResult TestAuditUploadPair() {
     return TestResult::Passed;
 }
 
+// ============================================================================
+// Case 4: P2 Staging Budget Ceiling & Telemetry (6 GB discrete <= 32 MiB)
+// ============================================================================
+TestResult TestStagingBudgetPolicy() {
+    // Pure policy checks across device tiers.
+    constexpr u64 kMiB = 1024ULL * 1024ULL;
+    TEST_ASSERT(VulkanStagingAllocator::PoolSizeForDevice(true, 6ULL * 1024ULL * kMiB) *
+                    VulkanStagingAllocator::FRAME_COUNT == 32ULL * kMiB,
+                "6 GB discrete GPU total staging must be <= 32 MiB (4x8 MiB)");
+    TEST_ASSERT(VulkanStagingAllocator::PoolSizeForDevice(false, 48ULL * 1024ULL * kMiB) *
+                    VulkanStagingAllocator::FRAME_COUNT == 64ULL * kMiB,
+                "Desktop/unified total staging defaults to 64 MiB (4x16 MiB)");
+
+    DeviceFixture fx;
+    TEST_ASSERT(fx.Init(), "Vulkan device init");
+    auto& staging = fx.vk->GetStagingAllocator();
+    const u64 expectedPool = VulkanStagingAllocator::PoolSizeForDevice(
+        fx.vk->IsDiscreteGpu(), fx.vk->GetDeviceLocalHeapBytes());
+    const u64 expectedTotal = expectedPool * VulkanStagingAllocator::FRAME_COUNT;
+    TEST_ASSERT(staging.GetPoolCapacity() == expectedPool, "live pool capacity matches device tier");
+    TEST_ASSERT(staging.GetTotalAllocatedBytes() == expectedTotal, "live total staging matches device tier");
+    if (fx.vk->IsDiscreteGpu() && fx.vk->GetDeviceLocalHeapBytes() <= VulkanStagingAllocator::DISCRETE_6GB_VRAM_THRESHOLD) {
+        TEST_ASSERT(staging.GetTotalAllocatedBytes() <= 32ULL * kMiB, "6 GB discrete staging <= 32 MiB");
+    } else {
+        TEST_ASSERT(staging.GetTotalAllocatedBytes() <= 64ULL * kMiB, "desktop staging <= 64 MiB");
+    }
+
+    // Exercise a small allocation so high-water telemetry reflects real usage.
+    auto alloc = staging.Allocate(64 * 1024, 256);
+    TEST_ASSERT(!alloc.overflow && alloc.cpuPtr != nullptr, "budget telemetry allocation");
+    TEST_ASSERT(staging.GetHighWaterBytes() >= 64 * 1024, "high-water tracks real usage");
+    TEST_ASSERT(staging.GetHighWaterBytes() <= staging.GetTotalAllocatedBytes(), "high-water within ceiling");
+    std::cout << "[VulkanStagingAllocator] staging_total_bytes=" << staging.GetTotalAllocatedBytes()
+              << " staging_pool_bytes=" << staging.GetPoolCapacity()
+              << " staging_high_water_bytes=" << staging.GetHighWaterBytes()
+              << " discrete_gpu=" << (fx.vk->IsDiscreteGpu() ? 1 : 0)
+              << " device_local_bytes=" << fx.vk->GetDeviceLocalHeapBytes() << std::endl;
+    return TestResult::Passed;
+}
+
+// ============================================================================
+// Case 5: P2 Non-Coherent HOST_VISIBLE && !HOST_COHERENT Flush Probe
+// ============================================================================
+TestResult TestNonCoherentFlushProbe() {
+    DeviceFixture fx;
+    TEST_ASSERT(fx.Init(), "Vulkan device init");
+
+    VulkanStagingAllocator::NonCoherentProbeResult probe{};
+    const bool ok = fx.vk->GetStagingAllocator().RunNonCoherentFlushProbe(
+        fx.vk->GetNativePhysicalDevice(), probe);
+    TEST_ASSERT(ok, "non-coherent flush probe execution succeeded");
+
+    if (probe.unavailable) {
+        std::cout << "[P2NonCoherent] status=unavailable non_coherent_heap_count=" << probe.nonCoherentHeapCount
+                  << " memory_property_flags=0x0" << std::endl;
+        return TestResult::Passed;
+    }
+
+    TEST_ASSERT(probe.verified, "non-coherent flush + copy + readback verified");
+    TEST_ASSERT((probe.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 &&
+                    (probe.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0,
+                "verified memory type must be HOST_VISIBLE && !HOST_COHERENT");
+    std::cout << "[P2NonCoherent] status=verified non_coherent_heap_count=" << probe.nonCoherentHeapCount
+              << " memory_type_index=" << probe.memoryTypeIndex
+              << " memory_property_flags=0x" << std::hex << probe.memoryPropertyFlags << std::dec
+              << " atom_size=" << probe.atomSize
+              << " payload_bytes=" << probe.payloadBytes
+              << " guard_ok=1" << std::endl;
+    return TestResult::Passed;
+}
+
 void RegisterVulkanStagingUploadTests() {
     auto suite = std::make_shared<TestSuite>("VulkanStagingUploadTests");
     suite->AddTestCase(TestCase("RollingGradient300Frames",   TestRollingGradient300Frames));
     suite->AddTestCase(TestCase("OverflowFallback",           TestOverflowFallback));
     suite->AddTestCase(TestCase("FlushBlockingNoFrameContext", TestFlushBlockingNoFrameContext));
+    suite->AddTestCase(TestCase("StagingBudgetPolicy",        TestStagingBudgetPolicy));
+    suite->AddTestCase(TestCase("NonCoherentFlushProbe",      TestNonCoherentFlushProbe));
     if (upload_audit::Requested())
         suite->AddTestCase(TestCase("AuditUploadPair", TestAuditUploadPair));
     TestRunner::RegisterTestSuite(suite);

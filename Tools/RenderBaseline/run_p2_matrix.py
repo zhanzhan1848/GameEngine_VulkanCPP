@@ -74,11 +74,8 @@ def pending_markers_for_adapter(adapter: str, *, have_non_coherent_evidence: boo
         if "apple" not in name and "m4" not in name:
             pending.append("pending_windows_gtx1060")
     if not have_non_coherent_evidence:
-        # Unified memory (Apple) must not sign discrete non-coherent.
-        if "apple" in name or "m4" in name or "molten" in name:
-            pending.append("pending_non_coherent")
-        elif platform.system().lower() != "windows":
-            pending.append("pending_non_coherent")
+        # Never waive non-coherent evidence on any OS (including Windows).
+        pending.append("pending_non_coherent")
     return pending
 
 
@@ -94,6 +91,7 @@ def build_config_report(
     sample_count: int = 1,
     pending: Optional[Sequence[str]] = None,
     measured: bool = False,
+    measurement: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     switches = config_switches(config)
     # Dry-run / pending: do not claim live effective on hardware we did not run.
@@ -104,6 +102,7 @@ def build_config_report(
             "u_effective": 0,
         }
     pending_list = list(pending or [])
+    legacy_ref: Optional[str] = None if measured else f"p2_matrix:{config}:dry_run"
     report = p2_receipt.build_minimal_a_group_report(
         sha=sha,
         build_type="Release",
@@ -116,15 +115,28 @@ def build_config_report(
         trajectory="v5_motion_600_matrix",
         command=command,
         exit_code=exit_code,
-        legacy_a_group_ref=f"p2_matrix:{config}:{'measured' if measured else 'dry_run'}",
+        legacy_a_group_ref=legacy_ref,
         discrete_6gb=("1060" in adapter.lower()),
     )
+    if legacy_ref is None:
+        report.pop("legacy_a_group_ref", None)
     report["run"]["dirty"] = dirty
     report["run"]["g_effective"] = switches["g_effective"]
     report["run"]["u_effective"] = switches["u_effective"]
     report["run"]["matrix_config"] = config
     report["summary"]["workload"] = f"matrix_{config}"
     report["summary"]["sample_count"] = sample_count
+    if measurement:
+        if "run" in measurement and isinstance(measurement["run"], dict):
+            report["run"].update(measurement["run"])
+        if "budget" in measurement and isinstance(measurement["budget"], dict):
+            report["budget"].update(measurement["budget"])
+        if "request_batch" in measurement and isinstance(measurement["request_batch"], list):
+            report["request_batch"] = measurement["request_batch"]
+        if "completion" in measurement and isinstance(measurement["completion"], list):
+            report["completion"] = measurement["completion"]
+        if "summary" in measurement and isinstance(measurement["summary"], dict):
+            report["summary"].update(measurement["summary"])
     report["pending"] = pending_list
     report["measured"] = measured
     report["timing_schedule"] = timing_schedule()
@@ -139,17 +151,22 @@ def build_matrix(
     driver: str,
     have_non_coherent_evidence: bool = False,
     measured_configs: Optional[Sequence[str]] = None,
+    measurements: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     measured_set = set(measured_configs or ())
+    meas_map = measurements or {}
     pending_base = pending_markers_for_adapter(
         adapter, have_non_coherent_evidence=have_non_coherent_evidence)
+    if set(CONFIGS) - measured_set and "pending_release_timing_samples" not in pending_base:
+        pending_base.append("pending_release_timing_samples")
     policy = load_default_policy()
     reports = []
     for config in CONFIGS:
         measured = config in measured_set
-        pending = list(pending_base)
+        pending = [p for p in pending_base if p != "pending_release_timing_samples"]
         if not measured:
             pending.append("pending_release_timing_samples")
+        cfg_meas = meas_map.get(config)
         reports.append(
             build_config_report(
                 sha=sha,
@@ -160,7 +177,13 @@ def build_matrix(
                 command=f"run_p2_matrix:{config}",
                 measured=measured,
                 pending=pending,
-                sample_count=1 if measured else 0 if False else 1,
+                sample_count=(
+                    int(cfg_meas["summary"]["sample_count"])
+                    if (cfg_meas and isinstance(cfg_meas.get("summary"), dict)
+                        and isinstance(cfg_meas["summary"].get("sample_count"), int))
+                    else (0 if measured else 1)
+                ),
+                measurement=cfg_meas,
             )
         )
     # Keep dry-run reports acceptable: sample_count stays 1 via legacy_a_group_ref.

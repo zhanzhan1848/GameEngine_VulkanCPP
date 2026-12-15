@@ -97,6 +97,9 @@ public:
     /// VMA 实例(给 VulkanBuffer/VulkanStagingAllocator 等用)
     VmaAllocator GetVmaAllocator() const { return vmaAllocator_; }
     VulkanStagingAllocator& GetStagingAllocator() { return stagingAllocator_; }
+    u64 GetDeviceLocalHeapBytes() const { return deviceLocalHeapBytes_; }
+    bool IsDiscreteGpu() const { return isDiscreteGpu_; }
+    u32 GetNonCoherentAtomSize() const { return nonCoherentAtomSize_; }
 
     /// P2.1:  graphics queue 提交串行化 + 提交序票务（与 P2GeometryPagePool 同款语义）。
     bool SubmitOnGraphicsQueue(const VkSubmitInfo& info, VkFence fence = VK_NULL_HANDLE,
@@ -322,6 +325,8 @@ private:
     u32 computeQueueFamily_{UINT32_MAX};
     u32 transferQueueFamily_{UINT32_MAX};
     u32 nonCoherentAtomSize_{256};
+    u64 deviceLocalHeapBytes_{0};
+    bool isDiscreteGpu_{false};
 
     VkDebugUtilsMessengerEXT debugMessenger_{VK_NULL_HANDLE};
     PFN_vkDestroyDebugUtilsMessengerEXT destroyDebugMessenger_{nullptr};

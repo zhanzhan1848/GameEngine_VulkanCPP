@@ -86,6 +86,9 @@ void VulkanStagingAllocator::Initialize(VulkanDevice* owner, VkDevice device, Vm
     queue_ = queue;
     queueFamily_ = queueFamily;
     nonCoherentAtomSize_ = nonCoherentAtomSize ? nonCoherentAtomSize : 256u;
+    poolCapacity_ = poolSize;
+    totalAllocatedBytes_ = 0;
+    highWaterBytes_ = 0;
 
     for (u32 i = 0; i < FRAME_COUNT; ++i) {
         FramePool& pool = pools_[i];
@@ -114,6 +117,7 @@ void VulkanStagingAllocator::Initialize(VulkanDevice* owner, VkDevice device, Vm
 
         pool.mappedPtr = info.pMappedData;
         pool.capacity = poolSize;
+        totalAllocatedBytes_ += poolSize;
         pool.offset = 0;
         pool.hostCoherent = true;
         pool.dirtyRanges.clear();
@@ -125,10 +129,17 @@ void VulkanStagingAllocator::Initialize(VulkanDevice* owner, VkDevice device, Vm
 
     currentFrame_ = 0;
     initialized_ = true;
+    PRIMAL_LOG_STREAM(Info, "RHI") << "[VulkanStagingAllocator] pool_count=" << FRAME_COUNT
+        << " pool_size_bytes=" << poolCapacity_
+        << " staging_total_bytes=" << totalAllocatedBytes_
+        << " staging_high_water_bytes=" << highWaterBytes_ << std::endl;
 }
 
 void VulkanStagingAllocator::Shutdown() {
     if (!allocator_) return;
+    PRIMAL_LOG_STREAM(Info, "RHI") << "[VulkanStagingAllocator] shutdown pool_count=" << FRAME_COUNT
+        << " staging_total_bytes=" << totalAllocatedBytes_
+        << " staging_high_water_bytes=" << highWaterBytes_ << std::endl;
     for (u32 i = 0; i < FRAME_COUNT; ++i) {
         FramePool& pool = pools_[i];
         if (pool.buffer != VK_NULL_HANDLE && pool.allocation) {
@@ -197,6 +208,9 @@ VulkanStagingAllocator::Allocation VulkanStagingAllocator::Allocate(u64 size, u6
     if (!pool.hostCoherent) {
         pool.dirtyRanges.push_back({alignedOffset, size});
     }
+    u64 activeTotal = 0;
+    for (u32 i = 0; i < FRAME_COUNT; ++i) activeTotal += pools_[i].offset;
+    if (activeTotal > highWaterBytes_) highWaterBytes_ = activeTotal;
     if (s && s->fixture && s->highWater < pool.offset) s->highWater = pool.offset;
     ret.cpuPtr = static_cast<u8*>(pool.mappedPtr) + alignedOffset;
     ret.stagingBuffer = pool.buffer;
@@ -450,6 +464,184 @@ void VulkanStagingAllocator::FlushBlocking() {
 
 bool VulkanStagingAllocator::HasPendingBlits() const {
     return initialized_ && !pools_[currentFrame_].pending.empty();
+}
+
+bool VulkanStagingAllocator::RunNonCoherentFlushProbe(VkPhysicalDevice physicalDevice,
+                                                      NonCoherentProbeResult& out) {
+    out = {};
+    if (!initialized_ || !physicalDevice || !allocator_ || !device_ || !vkDevice_) return false;
+
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
+    for (u32 i = 0; i < memProps.memoryTypeCount; ++i) {
+        const VkMemoryPropertyFlags f = memProps.memoryTypes[i].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            ++out.nonCoherentHeapCount;
+            if (out.memoryTypeIndex == UINT32_MAX) {
+                out.memoryTypeIndex = i;
+                out.memoryPropertyFlags = f;
+            }
+        }
+    }
+    out.atomSize = nonCoherentAtomSize_ ? nonCoherentAtomSize_ : 256u;
+    if (out.nonCoherentHeapCount == 0) {
+        out.unavailable = true;
+        return true;
+    }
+
+    const u64 atom = out.atomSize;
+    constexpr u64 kGuard = 128;
+    constexpr u64 kPayload = 4096 + 37; // intentionally non-aligned tail
+    constexpr u64 kTotal = kGuard + kPayload + kGuard;
+    const u64 kStagingSize = ((kTotal + atom - 1) / atom) * atom;
+    out.payloadBytes = kPayload;
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = kStagingSize;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo aci{};
+    aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    aci.memoryTypeBits = (1u << out.memoryTypeIndex);
+
+    VkBuffer ncStaging = VK_NULL_HANDLE;
+    VmaAllocation ncAlloc = nullptr;
+    VmaAllocationInfo ncInfo{};
+    if (vmaCreateBuffer(allocator_, &bci, &aci, &ncStaging, &ncAlloc, &ncInfo) != VK_SUCCESS ||
+        !ncInfo.pMappedData) {
+        out.unavailable = true;
+        out.memoryPropertyFlags = 0;
+        return true;
+    }
+
+    VkMemoryPropertyFlags actualFlags = 0;
+    vmaGetAllocationMemoryProperties(allocator_, ncAlloc, &actualFlags);
+    out.memoryPropertyFlags = actualFlags;
+    if ((actualFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0 ||
+        (actualFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) {
+        vmaDestroyBuffer(allocator_, ncStaging, ncAlloc);
+        return false;
+    }
+
+    std::vector<u8> expected(kTotal, 0x5A);
+    for (u64 i = 0; i < kPayload; ++i) {
+        expected[kGuard + i] = static_cast<u8>((i * 29u + 7u) & 0xFFu);
+    }
+    std::memcpy(ncInfo.pMappedData, expected.data(), kTotal);
+    const u64 flushSize = ((kTotal + atom - 1) / atom) * atom;
+    if (vmaFlushAllocation(allocator_, ncAlloc, 0, flushSize) != VK_SUCCESS) {
+        vmaDestroyBuffer(allocator_, ncStaging, ncAlloc);
+        return false;
+    }
+
+    VkBufferCreateInfo dstCI{};
+    dstCI.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    dstCI.size = kStagingSize;
+    dstCI.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    dstCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo dstACI{};
+    dstACI.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    VkBuffer dstBuf = VK_NULL_HANDLE;
+    VmaAllocation dstAlloc = nullptr;
+    if (vmaCreateBuffer(allocator_, &dstCI, &dstACI, &dstBuf, &dstAlloc, nullptr) != VK_SUCCESS) {
+        vmaDestroyBuffer(allocator_, ncStaging, ncAlloc);
+        return false;
+    }
+
+    VkBufferCreateInfo rbCI{};
+    rbCI.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    rbCI.size = kStagingSize;
+    rbCI.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    rbCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo rbACI{};
+    rbACI.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    rbACI.usage = VMA_MEMORY_USAGE_AUTO;
+    VkBuffer rbBuf = VK_NULL_HANDLE;
+    VmaAllocation rbAlloc = nullptr;
+    VmaAllocationInfo rbInfo{};
+    if (vmaCreateBuffer(allocator_, &rbCI, &rbACI, &rbBuf, &rbAlloc, &rbInfo) != VK_SUCCESS ||
+        !rbInfo.pMappedData) {
+        vmaDestroyBuffer(allocator_, dstBuf, dstAlloc);
+        vmaDestroyBuffer(allocator_, ncStaging, ncAlloc);
+        return false;
+    }
+    std::memset(rbInfo.pMappedData, 0xA5, kTotal);
+    vmaFlushAllocation(allocator_, rbAlloc, 0, kStagingSize);
+
+    VkCommandPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    pci.queueFamilyIndex = queueFamily_;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool ok = false;
+
+    if (vkCreateCommandPool(device_, &pci, nullptr, &pool) == VK_SUCCESS) {
+        VkCommandBufferAllocateInfo cbAI{};
+        cbAI.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbAI.commandPool = pool;
+        cbAI.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbAI.commandBufferCount = 1;
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (vkAllocateCommandBuffers(device_, &cbAI, &cmd) == VK_SUCCESS &&
+            vkCreateFence(device_, &fci, nullptr, &fence) == VK_SUCCESS) {
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS) {
+                VkBufferCopy c1{0, 0, kTotal};
+                vkCmdCopyBuffer(cmd, ncStaging, dstBuf, 1, &c1);
+                VkBufferMemoryBarrier b1{};
+                b1.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                b1.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b1.buffer = dstBuf;
+                b1.offset = 0;
+                b1.size = kTotal;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 1, &b1, 0, nullptr);
+                vkCmdCopyBuffer(cmd, dstBuf, rbBuf, 1, &c1);
+                VkBufferMemoryBarrier b2{};
+                b2.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                b2.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                b2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b2.buffer = rbBuf;
+                b2.offset = 0;
+                b2.size = kTotal;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                     0, 0, nullptr, 1, &b2, 0, nullptr);
+                if (vkEndCommandBuffer(cmd) == VK_SUCCESS) {
+                    VkSubmitInfo si{};
+                    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                    si.commandBufferCount = 1;
+                    si.pCommandBuffers = &cmd;
+                    if (vkDevice_->SubmitOnGraphicsQueue(si, fence) &&
+                        vkWaitForFences(device_, 1, &fence, VK_TRUE, 5000000000ULL) == VK_SUCCESS &&
+                        vmaInvalidateAllocation(allocator_, rbAlloc, 0, kStagingSize) == VK_SUCCESS) {
+                        ok = (std::memcmp(rbInfo.pMappedData, expected.data(), kTotal) == 0);
+                    }
+                }
+            }
+        }
+    }
+
+    if (fence != VK_NULL_HANDLE) vkDestroyFence(device_, fence, nullptr);
+    if (cmd != VK_NULL_HANDLE && pool != VK_NULL_HANDLE) vkFreeCommandBuffers(device_, pool, 1, &cmd);
+    if (pool != VK_NULL_HANDLE) vkDestroyCommandPool(device_, pool, nullptr);
+    vmaDestroyBuffer(allocator_, rbBuf, rbAlloc);
+    vmaDestroyBuffer(allocator_, dstBuf, dstAlloc);
+    vmaDestroyBuffer(allocator_, ncStaging, ncAlloc);
+
+    out.verified = ok;
+    return ok;
 }
 
 } // namespace primal::graphics::rhi

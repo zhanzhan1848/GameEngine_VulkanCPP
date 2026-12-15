@@ -229,7 +229,7 @@ struct Replay {
         Require(cmd.Begin(), "texture begin");
         audit->fixture = true;
         if (force) {
-            audit->reserve = VulkanStagingAllocator::DEFAULT_POOL_SIZE - payload;
+            audit->reserve = pool.GetPoolCapacity() - payload;
             const auto reservation = pool.Allocate(audit->reserve);
             Require(reservation.cpuPtr && !reservation.offset, "ring not empty");
         }

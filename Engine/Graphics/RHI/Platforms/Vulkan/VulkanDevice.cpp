@@ -139,10 +139,12 @@ bool VulkanDevice::initializeImpl() {
     pipelineAllocator_->Reserve(256);
     renderPassAllocator_->Reserve(64);
 
-    // Staging allocator — 4 frame ring of 16MB HOST_VISIBLE pool
+    // Staging allocator — 4 frame ring: 64 MiB desktop (4x16 MiB), 32 MiB on <=6 GB discrete GPU (4x8 MiB).
     // P4c-F4:传入 queue + family,FlushBlocking(立即模式)可直接提交
+    const u64 stagingPoolBytes =
+        VulkanStagingAllocator::PoolSizeForDevice(isDiscreteGpu_, deviceLocalHeapBytes_);
     stagingAllocator_.Initialize(this, device_, vmaAllocator_, graphicsQueue_, graphicsQueueFamily_,
-                               VulkanStagingAllocator::DEFAULT_POOL_SIZE, nonCoherentAtomSize_);
+                               stagingPoolBytes, nonCoherentAtomSize_);
 
     // === P4c-F6: SetComputeBytes >128B 隐式 UBO 回退基建 ===
     // 1MB HOST_VISIBLE UBO + UNIFORM_BUFFER_DYNAMIC descriptor(set 3 约定,
@@ -1822,7 +1824,21 @@ bool VulkanDevice::pickPhysicalDevice() {
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(physicalDevice_, &props);
     nonCoherentAtomSize_ = props.limits.nonCoherentAtomSize ? props.limits.nonCoherentAtomSize : 256u;
+    isDiscreteGpu_ = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    deviceLocalHeapBytes_ = 0;
+    {
+        VkPhysicalDeviceMemoryProperties memProps{};
+        vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memProps);
+        for (u32 i = 0; i < memProps.memoryHeapCount; ++i) {
+            if (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                deviceLocalHeapBytes_ += memProps.memoryHeaps[i].size;
+            }
+        }
+    }
     PRIMAL_LOG_STREAM(Info, "RHI") << "[VulkanDevice] Picked physical device: " << props.deviceName << std::endl;
+    PRIMAL_LOG_STREAM(Info, "RHI") << "[VulkanDevice] MemoryProfile: discrete=" << (isDiscreteGpu_ ? 1 : 0)
+        << " device_local_mib=" << (deviceLocalHeapBytes_ / (1024ULL * 1024ULL))
+        << " non_coherent_atom_size=" << nonCoherentAtomSize_ << std::endl;
     // Multiple ICDs can expose the same GPU name. Record the selected driver's
     // identity so captures cannot silently attribute another compiler's output.
     if (props.apiVersion >= VK_API_VERSION_1_2) {

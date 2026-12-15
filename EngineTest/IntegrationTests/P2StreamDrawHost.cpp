@@ -109,7 +109,13 @@ const char* CameraTag() { return EnvOn("SPONZA_CAM_SCRIPT") ? "v5" : "unset"; }
 
 class StreamDrawer {
 public:
-    explicit StreamDrawer(VulkanDevice& device) : device_(&device) {}
+    explicit StreamDrawer(VulkanDevice& device)
+        : device_(&device)
+        , pool_((device.IsDiscreteGpu() &&
+                 device.GetDeviceLocalHeapBytes() > 0 &&
+                 device.GetDeviceLocalHeapBytes() <= VulkanStagingAllocator::DISCRETE_6GB_VRAM_THRESHOLD)
+                    ? p2_geometry::P2GeometryPagePool::ConfigDiscrete6GiB()
+                    : p2_geometry::P2GeometryPagePool::ConfigDesktop()) {}
     ~StreamDrawer() { Release(); }
 
     VulkanDevice& Device() const { return *device_; }
@@ -422,7 +428,7 @@ private:
     }
 
     VulkanDevice* device_ = nullptr;
-    p2_geometry::P2GeometryPagePool pool_{p2_geometry::P2GeometryPagePool::ConfigDesktop()};
+    p2_geometry::P2GeometryPagePool pool_;
     primal::graphics::RenderMesh* mesh_ = nullptr;
     CommandBufferHandle cmd_ = handles::INVALID_COMMAND_BUFFER;
     ShaderHandle vertexShader_ = handles::INVALID_SHADER;

@@ -102,6 +102,23 @@ class TestP2FaultInjection(unittest.TestCase):
                         "empty_sample" in verdict["rejection_reasons"]
                         or "empty sample" in blob
                     )
+                elif fault == "placeholder_timing":
+                    self.assertIn("placeholder_timing", verdict["rejection_reasons"])
+                elif fault == "staging_budget_exceeded":
+                    self.assertIn("staging_budget_exceeded", verdict["rejection_reasons"])
+
+    def test_measured_report_with_empty_tables_and_zero_timing_rejected(self):
+        report = p2_receipt.build_minimal_a_group_report(
+            sha=SHA,
+            build_type="Release",
+            validation_enabled=False,
+            sync_validation_enabled=False,
+        )
+        report["measured"] = True
+        verdict = p2_receipt.accept_report(report, expected_sha=SHA)
+        self.assertEqual(verdict["status"], "rejected")
+        self.assertIn("empty_sample", verdict["rejection_reasons"])
+        self.assertIn("placeholder_timing", verdict["rejection_reasons"])
 
     def test_cli_inject_faults_passes(self):
         with tempfile.TemporaryDirectory() as tmp:

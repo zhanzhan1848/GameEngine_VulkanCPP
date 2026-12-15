@@ -15,7 +15,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from Tools.RenderBaseline import run_p2_matrix
+from Tools.RenderBaseline import p2_schema, run_p2_matrix
 from Tools.RenderBaseline.schema import MetricStatus, build_metric
 
 _REQUIRED_TESTS = (
@@ -52,15 +52,54 @@ def parse_adapter(probe_text: str) -> Dict[str, str]:
 
 
 def non_coherent_evidence(text: str) -> bool:
-    """True only when logs prove HOST_VISIBLE without HOST_COHERENT was exercised."""
-    if re.search(r"non[_-]?coherent|!HOST_COHERENT|HOST_VISIBLE.*flush|vmaFlushAllocation", text, re.I):
-        # Require an explicit memory property mention when possible.
-        if re.search(r"memory_property_flags=\d+|VkMemoryPropertyFlags|HOST_VISIBLE", text, re.I):
-            if re.search(r"HOST_COHERENT", text, re.I) and not re.search(
-                    r"!HOST_COHERENT|without HOST_COHERENT|non[_-]coherent", text, re.I):
-                return False
-            return True
+    """True only when logs prove a real HOST_VISIBLE && !HOST_COHERENT flush+readback passed."""
+    # Prefer the structured probe line emitted by TestVulkanStagingUpload.
+    m = re.search(
+        r"\[P2NonCoherent\]\s+status=verified\b[^\r\n]*memory_property_flags=(0x[0-9a-fA-F]+|\d+)",
+        text,
+    )
+    if m:
+        flags = int(m.group(1), 0)
+        # VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x2, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x4
+        return bool(flags & 0x2) and not bool(flags & 0x4)
+    # Reject explicit negative probe reports.
+    if re.search(r"\[P2NonCoherent\]\s+status=(unavailable|skipped|failed)\b", text):
+        return False
     return False
+
+
+def parse_staging_budget_telemetry(text: str) -> Dict[str, Optional[int]]:
+    """Extract real allocated staging pool bytes & observed high-water bytes from logs."""
+    allocated: Optional[int] = None
+    high_water: Optional[int] = None
+    for m in re.finditer(r"staging_total_bytes=(\d+)", text):
+        val = int(m.group(1))
+        allocated = val if allocated is None else max(allocated, val)
+    for m in re.finditer(r"staging_high_water_bytes=(\d+)", text):
+        val = int(m.group(1))
+        high_water = val if high_water is None else max(high_water, val)
+    return {
+        "staging_allocated_bytes": allocated,
+        "staging_high_water_bytes": high_water,
+    }
+
+
+def parse_non_coherent_probe(text: str) -> Dict[str, Any]:
+    m = re.search(r"\[P2NonCoherent\]\s+([^\r\n]+)", text)
+    if not m:
+        return {"status": "unobserved", "non_coherent_heap_count": None, "memory_property_flags": None}
+    fields: Dict[str, str] = {}
+    for part in m.group(1).split():
+        if "=" in part:
+            k, v = part.split("=", 1)
+            fields[k] = v
+    heap_count = int(fields["non_coherent_heap_count"]) if "non_coherent_heap_count" in fields and fields["non_coherent_heap_count"].isdigit() else None
+    flags = int(fields["memory_property_flags"], 0) if "memory_property_flags" in fields else None
+    return {
+        "status": fields.get("status", "unobserved"),
+        "non_coherent_heap_count": heap_count,
+        "memory_property_flags": flags,
+    }
 
 
 def load_test_results(results_dir: Path) -> Dict[str, bool]:
@@ -88,6 +127,7 @@ def build_receipt(
     results_dir: Path,
     probe_path: Optional[Path],
     run_id: str = "",
+    timing_measurements: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     probe_text = ""
     if probe_path and probe_path.is_file():
@@ -99,8 +139,24 @@ def build_receipt(
         for n in _REQUIRED_TESTS if (results_dir / f"{n}.log").is_file()
     ) + "\n" + probe_text
     have_nc = non_coherent_evidence(all_logs)
+    nc_probe = parse_non_coherent_probe(all_logs)
+    staging_telemetry = parse_staging_budget_telemetry(all_logs)
+    budget_mib = p2_schema.device_staging_budget_mib(adapter=adapter_info["adapter"])
+    budget_bytes = budget_mib * 1024 * 1024
+    budget_exceeded = (
+        staging_telemetry["staging_allocated_bytes"] is not None
+        and staging_telemetry["staging_allocated_bytes"] > budget_bytes
+    ) or (
+        staging_telemetry["staging_high_water_bytes"] is not None
+        and staging_telemetry["staging_high_water_bytes"] > budget_bytes
+    )
+
     failed = [n for n, ok in tests.items() if not ok]
-    hardware_ok = not failed and adapter_info["adapter"] not in ("", "unknown", "pending_hardware")
+    hardware_ok = (
+        not failed
+        and not budget_exceeded
+        and adapter_info["adapter"] not in ("", "unknown", "pending_hardware")
+    )
 
     pending = run_p2_matrix.pending_markers_for_adapter(
         adapter_info["adapter"], have_non_coherent_evidence=have_nc)
@@ -111,7 +167,13 @@ def build_receipt(
         if any(k in name for k in ("nvidia", "geforce", "radeon", "intel", "1060", "rtx", "gtx")):
             pending = [p for p in pending if p != "pending_windows_gtx1060"]
 
-    measured = ["A", "G", "U", "G+U"] if hardware_ok else []
+    # Never claim A/G/U/G+U Release timing was measured from unit/pilot ctests alone.
+    measured = sorted(timing_measurements.keys()) if (hardware_ok and timing_measurements) else []
+    if set(run_p2_matrix.CONFIGS) - set(measured) and "pending_release_timing_samples" not in pending:
+        pending.append("pending_release_timing_samples")
+    if not have_nc and "pending_non_coherent" not in pending:
+        pending.append("pending_non_coherent")
+
     matrix = run_p2_matrix.build_matrix(
         sha=sha,
         dirty=False,
@@ -119,26 +181,42 @@ def build_receipt(
         driver=adapter_info["driver"],
         have_non_coherent_evidence=have_nc,
         measured_configs=measured,
+        measurements=timing_measurements,
     )
     matrix["pending"] = pending
     matrix["windows_tests"] = tests
     matrix["non_coherent_evidence"] = have_nc
+    matrix["non_coherent_probe"] = nc_probe
+    matrix["staging_budget_mib"] = budget_mib
+    matrix["staging_telemetry"] = staging_telemetry
 
-    status = "passed" if hardware_ok else "failed"
+    matrix_ok = matrix["aggregate"]["status"] == "passed"
+    status = "passed" if (hardware_ok and matrix_ok) else "failed"
     fp_src = results_dir / "ctest-summary.json"
     fp = _fp(fp_src) if fp_src.is_file() else "sha256:" + hashlib.sha256(
         json.dumps(tests, sort_keys=True).encode()).hexdigest()[:16]
 
+    have_release_timing = bool(measured) and matrix_ok
     metrics = [
         build_metric(
             metric="p2_release_timing_or_skip_reason",
             unit="count",
             source="p2_windows_receipt.py",
-            sample_count=1 if hardware_ok else 0,
+            sample_count=len(measured) if have_release_timing else 0,
             statistic="count",
-            value=1.0 if hardware_ok else None,
-            status=MetricStatus.OK if hardware_ok else MetricStatus.INVALID_SAMPLE,
-            reason=("" if hardware_ok else f"failed_tests={failed}; pending={pending}"),
+            value=float(len(measured)) if have_release_timing else None,
+            status=(
+                MetricStatus.OK if have_release_timing
+                else (MetricStatus.INVALID_SAMPLE if not hardware_ok else MetricStatus.NOT_INSTRUMENTED)
+            ),
+            reason=(
+                "" if have_release_timing
+                else (
+                    f"failed_tests={failed}; budget_exceeded={budget_exceeded}; pending={pending}"
+                    if not hardware_ok
+                    else "pending_release_timing_samples"
+                )
+            ),
         ),
         build_metric(
             metric="p2_windows_required_tests_passed",
@@ -147,10 +225,32 @@ def build_receipt(
             sample_count=len(_REQUIRED_TESTS),
             statistic="count",
             value=float(sum(1 for n in _REQUIRED_TESTS if tests.get(n))),
-            status=MetricStatus.OK if hardware_ok else MetricStatus.INVALID_SAMPLE,
+            status=MetricStatus.OK if not failed else MetricStatus.INVALID_SAMPLE,
+        ),
+        build_metric(
+            metric="p2_staging_budget_ok",
+            unit="count",
+            source="p2_windows_receipt.py",
+            sample_count=1 if staging_telemetry["staging_allocated_bytes"] is not None else 0,
+            statistic="count",
+            value=0.0 if budget_exceeded else (1.0 if staging_telemetry["staging_allocated_bytes"] is not None else None),
+            status=(
+                MetricStatus.INVALID_SAMPLE if budget_exceeded
+                else (MetricStatus.OK if staging_telemetry["staging_allocated_bytes"] is not None else MetricStatus.NOT_INSTRUMENTED)
+            ),
+            reason=(
+                f"staging_budget_exceeded: allocated={staging_telemetry['staging_allocated_bytes']} > {budget_bytes}"
+                if budget_exceeded
+                else ("" if staging_telemetry["staging_allocated_bytes"] is not None else "staging_bytes_unobserved")
+            ),
         ),
     ]
-    if "pending_non_coherent" in pending:
+    if not have_nc or "pending_non_coherent" in pending:
+        nc_status = (
+            MetricStatus.UNSUPPORTED
+            if nc_probe.get("status") == "unavailable"
+            else MetricStatus.NOT_INSTRUMENTED
+        )
         metrics.append(build_metric(
             metric="p2_non_coherent_status",
             unit="count",
@@ -158,8 +258,12 @@ def build_receipt(
             sample_count=1,
             statistic="count",
             value=0.0,
-            status=MetricStatus.NOT_INSTRUMENTED,
-            reason="pending_non_coherent",
+            status=nc_status,
+            reason=(
+                f"non_coherent_heap_unavailable (heaps={nc_probe.get('non_coherent_heap_count')})"
+                if nc_status == MetricStatus.UNSUPPORTED
+                else "pending_non_coherent"
+            ),
         ))
     else:
         metrics.append(build_metric(
@@ -197,6 +301,9 @@ def build_receipt(
         "pending": pending,
         "matrix": matrix,
         "failed_tests": failed,
+        "budget_exceeded": budget_exceeded,
+        "non_coherent_probe": nc_probe,
+        "staging_telemetry": staging_telemetry,
     }
 
 

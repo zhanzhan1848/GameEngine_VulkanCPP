@@ -39,7 +39,15 @@ class VulkanDevice;
 class VulkanStagingAllocator {
 public:
     static constexpr u32 FRAME_COUNT = MAX_FRAMES_IN_FLIGHT + 1; // 4
-    static constexpr u64 DEFAULT_POOL_SIZE = 16ULL * 1024ULL * 1024ULL; // 16MB per frame
+    static constexpr u64 DEFAULT_POOL_SIZE = 16ULL * 1024ULL * 1024ULL; // 16MB per frame (64 MiB desktop ceiling)
+    static constexpr u64 DISCRETE_6GB_POOL_SIZE = 8ULL * 1024ULL * 1024ULL; // 8MB per frame (32 MiB 6 GB discrete ceiling)
+    static constexpr u64 DISCRETE_6GB_VRAM_THRESHOLD = 6656ULL * 1024ULL * 1024ULL; // <= 6.5 GiB discrete GPU
+
+    static constexpr u64 PoolSizeForDevice(bool isDiscreteGpu, u64 deviceLocalHeapBytes) {
+        return (isDiscreteGpu && deviceLocalHeapBytes > 0 && deviceLocalHeapBytes <= DISCRETE_6GB_VRAM_THRESHOLD)
+            ? DISCRETE_6GB_POOL_SIZE
+            : DEFAULT_POOL_SIZE;
+    }
 
     struct Allocation {
         void*     cpuPtr        = nullptr;
@@ -137,6 +145,23 @@ public:
     bool HasPendingBlits() const;
 
     bool IsInitialized() const { return device_ != VK_NULL_HANDLE; }
+    u64 GetPoolCapacity() const { return poolCapacity_; }
+    u64 GetTotalAllocatedBytes() const { return totalAllocatedBytes_; }
+    u64 GetHighWaterBytes() const { return highWaterBytes_; }
+    u32 GetNonCoherentAtomSize() const { return nonCoherentAtomSize_; }
+
+    struct NonCoherentProbeResult {
+        u32 nonCoherentHeapCount = 0;
+        u32 memoryTypeIndex = UINT32_MAX;
+        VkMemoryPropertyFlags memoryPropertyFlags = 0;
+        u64 atomSize = 0;
+        u64 payloadBytes = 0;
+        bool verified = false;
+        bool unavailable = false;
+    };
+    /// Probe the device for HOST_VISIBLE && !HOST_COHERENT memory and verify
+    /// explicit atom-aligned vmaFlushAllocation -> GPU copy -> readback.
+    bool RunNonCoherentFlushProbe(VkPhysicalDevice physicalDevice, NonCoherentProbeResult& out);
 
 private:
     struct PendingBlit {
@@ -190,6 +215,9 @@ private:
     VkQueue        queue_{VK_NULL_HANDLE};      // FlushBlocking 用(不持有)
     u32            queueFamily_{0};
     u32            nonCoherentAtomSize_{256};
+    u64            poolCapacity_{0};
+    u64            totalAllocatedBytes_{0};
+    u64            highWaterBytes_{0};
     FramePool      pools_[FRAME_COUNT];
     u32            currentFrame_{0};
     bool           initialized_{false};

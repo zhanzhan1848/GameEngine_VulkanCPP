@@ -88,6 +88,25 @@ class TestP2Matrix(unittest.TestCase):
         self.assertIn("pending_windows_gtx1060", pending)
         self.assertIn("pending_non_coherent", pending)
 
+    def test_windows_os_without_non_coherent_evidence_still_marks_pending(self):
+        from unittest import mock
+        with mock.patch("Tools.RenderBaseline.run_p2_matrix.platform.system", return_value="Windows"):
+            pending = run_p2_matrix.pending_markers_for_adapter(
+                "NVIDIA GeForce GTX 1060 6GB", have_non_coherent_evidence=False)
+        self.assertIn("pending_non_coherent", pending)
+
+    def test_measured_matrix_without_real_data_is_rejected(self):
+        matrix = run_p2_matrix.build_matrix(
+            sha=SHA,
+            dirty=False,
+            adapter="Apple M4 Pro",
+            driver="MoltenVK",
+            have_non_coherent_evidence=False,
+            measured_configs=["A", "G", "U", "G+U"],
+        )
+        self.assertEqual(matrix["aggregate"]["status"], "failed")
+        self.assertEqual(matrix["aggregate"]["rejected_count"], 4)
+
     def test_matrix_dry_run_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
