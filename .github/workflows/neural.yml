@@ -1,7 +1,7 @@
 # Neural 统一流水线（合并原 neural-n0 ~ neural-n7 共 9 个工作流）
 #
-# - push / pull_request：仅跑 ubuntu-latest（单次 CMake 构建覆盖 N0-N7 全量测试），
-#   配合 concurrency 自动取消同一分支的旧运行。
+# - dev 推送自动跑 macOS、Windows 和 Ubuntu。拉取请求运行 Ubuntu。
+# - 同一分支和同一触发类型上的新运行可取消旧运行。
 # - workflow_dispatch：可选开启 cross_platform（macOS/Windows/Ubuntu 三平台矩阵）
 #   或 run_windows_native（自托管 Windows D3D12/Vulkan 基线）。
 name: Neural
@@ -109,7 +109,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.cross_platform == true && '["macos-15", "windows-2022", "ubuntu-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON((github.event_name == 'push' || inputs.cross_platform == true) && '["macos-15", "windows-2022", "ubuntu-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
