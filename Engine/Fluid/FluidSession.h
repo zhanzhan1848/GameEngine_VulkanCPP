@@ -112,6 +112,7 @@ public:
     bool configured() const { return configured_; }
     double seconds() const { return elapsedSeconds_; }
     double simulationSeconds() const;
+    bool lastStepUsedGpu() const { return gpuBackendActive_ && gpuStepSucceeded_; }
     float liquidBasinHalfWidthMeters() const { return config_.preset == SessionPreset::dam_break ? 1.30f : config_.liquidBasinHalfWidthMeters; }
     float liquidPreviewHeightMeters() const {
         if (config_.preset == SessionPreset::dam_break) return 1.5f;

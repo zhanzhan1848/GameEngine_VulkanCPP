@@ -29,6 +29,18 @@ With an available native device, enable `-DPRIMAL_TEST_NEURAL_FLUID_GPU=ON` and 
 run sampled 16 water observations through a single CPU → Metal → CPU session with
 matching mass, time and top surface, including seven calls on Metal. Smoke used seven
 Metal calls between CPU periods and rejected four mismatched forecasts as the device and
-cadence changed. Its maximum per-frame CPU/GPU field RMSE was 1.08×10⁻⁹ kg/m³. This device run uses the native
-high-fidelity smoke field. Angle prediction under rotation and the production scene and
-editor host lifecycle remain separate validation cases.
+cadence changed. Its maximum per-frame CPU/GPU field RMSE was 1.08×10⁻⁹ kg/m³. This
+device run uses the native high-fidelity smoke field.
+
+Pass `--neural-observation <file.csv>` to Player to record rigid and cloth positions,
+the top liquid surface, or smoke density probes for a loaded fluid case. The observer
+runs after committed logic and before world requests can replace the active scene. The
+CSV identifies matched or rejected predictions and their source, target, and units.
+`verify_player_observation.py` checks a scene switch in a packaged world and checks the
+rigid and cloth observations in headless Player. Its `--fluids` option requires the
+normal rendered Player shader assets. It verifies that water and smoke native state
+traces are byte-identical with and without observations. The small smoke probes in the
+Player log complement the full-grid headless device comparison above.
+
+Rotating-pose forecasts and a live editor viewport observer remain separate validation
+cases.

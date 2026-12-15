@@ -6,6 +6,7 @@
 // 单位：米、秒、弧度；右手系 Y 向上（与 Transform 一致）。
 
 #include "Common.h"
+#include "NeuralObservation.h"
 #include "CommonHeaders.h"
 #include "Simulation/SimulationAPI.h"
 #include "Simulation/SoftBodyAbiV1.h"
@@ -538,6 +539,20 @@ EDITOR_INTERFACE u64 PhysicsBodyCreateMesh(PhysicsBodyDescPod* desc, const f32* 
 
 // --- 组件导出（M2-D）---------------------------------------------------------
 // 坐标/单位：米、弧度，右手系 Y 上。失败返回 0；成功返回 1（body id 经查询接口取）。
+
+EDITOR_INTERFACE u32 NeuralReadRigidObservationV1(u32 entity_id, NeuralRigidObservationV1* out)
+{
+    if (!out || !id::is_valid(entity_id)) return 0;
+    game_entity::entity entity{game_entity::entity_id{entity_id}};
+    if (!entity.is_valid() || !entity.Has<primal::component::RigidBody>()) return 0;
+    const auto body = g_materialized_bodies.find(id::index(entity_id));
+    simulation::body_transform transform;
+    if (body == g_materialized_bodies.end() || !simulation::body_get_transform(body->second, transform)) return 0;
+    const auto step = simulation::completed_fixed_steps();
+    *out = {body->second, step, step * simulation::fixed_step_seconds(),
+            {transform.position.x, transform.position.y, transform.position.z}, 0};
+    return 1;
+}
 
 EDITOR_INTERFACE u32 AddEntityCollider(id::id_type entity_id, u32 shape,
                                        const f32* half_extents, const f32* offset,

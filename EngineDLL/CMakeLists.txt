@@ -217,6 +217,10 @@ endif()
 # Geometry/Geometry.h）——此前的无条件链接是残留依赖，OFF 路径去掉后若
 # 有隐藏符号需求会在链接期显式暴露（fail-closed）。
 target_link_libraries(${PROJECT_NAME} PRIVATE Engine)
+if(PRIMAL_IOS)
+    # The external iOS host compiles the same Player source against this static library.
+    target_link_libraries(${PROJECT_NAME} PUBLIC PrimalNeuralForecast)
+endif()
 if(TARGET ContentTools)
     target_link_libraries(${PROJECT_NAME} PRIVATE ContentTools)
 endif()

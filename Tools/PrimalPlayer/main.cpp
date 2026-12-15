@@ -28,6 +28,7 @@
 #include <functional>
 #include <future>
 #include "PlayerContentUI.h"
+#include "PlayerNeuralObserver.h"
 #include "../../Engine/Simulation/RuntimeClock.h"
 #include "../../Engine/Neural/Assets/RuntimePackage.h"
 #include "../../Engine/Neural/Backends/CPU/Backend.h"
@@ -2753,7 +2754,7 @@ extern "C" int player_main(int argc, char** argv)
     std::string trace_out_path;
     unsigned render_hz = 0;
     std::uint64_t logic_limit = 0;
-    std::string clock_trace_path, fluid_trace_path;
+    std::string clock_trace_path, fluid_trace_path, neural_observation_path;
     std::string animation_trace_path;	// character-animation S1：逐逻辑步关节位姿 CSV
     RecordConfig record;
 
@@ -2832,6 +2833,7 @@ extern "C" int player_main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--trace-out") == 0 && next()) trace_out_path = argv[i];
         else if (std::strcmp(argv[i], "--clock-trace") == 0 && next()) clock_trace_path = argv[i];
         else if (std::strcmp(argv[i], "--fluid-trace") == 0 && next()) fluid_trace_path = argv[i];
+        else if (std::strcmp(argv[i], "--neural-observation") == 0 && next()) neural_observation_path = argv[i];
         else if (std::strcmp(argv[i], "--animation-trace") == 0 && next()) animation_trace_path = argv[i];
         else if (std::strcmp(argv[i], "--render-hz") == 0 || std::strcmp(argv[i], "--logic-steps") == 0) {
             const char* option = argv[i];
@@ -2854,6 +2856,7 @@ extern "C" int player_main(int argc, char** argv)
             std::fprintf(stderr, "                   [--record <dir>] [--record-frames N] [--record-every N] [--record-metrics <file.csv>]\n");
             std::fprintf(stderr, "                   [--dryrun N] [--trace-out <file.csv>]\n");
             std::fprintf(stderr, "                   [--render-hz H] [--logic-steps N] [--clock-trace <file.csv>] [--fluid-trace <file.csv>]\n");
+            std::fprintf(stderr, "                   [--neural-observation <file.csv>]\n");
             std::fprintf(stderr, "                   [--fluid-rates-file <workbench live smoke and water rates file>]\n");
             std::fprintf(stderr, "                   [--fluid-view-degrees <preview azimuth offset>] [--fluid-elevation-degrees <angle in [0,90)>]\n");
             std::fprintf(stderr, "       PrimalPlayer --headless --scene <pkg> --logic-steps N [--trace-out <file.csv>]\n");
@@ -2903,6 +2906,14 @@ extern "C" int player_main(int argc, char** argv)
         }
     }
     std::ofstream clock_trace, fluid_trace;
+    std::optional<PlayerNeuralObserver> neural_observer;
+    if (!neural_observation_path.empty()) {
+        neural_observer.emplace(neural_observation_path);
+        if (!neural_observer->ready()) {
+            std::fprintf(stderr, "[player] cannot open neural observation trace %s\n", neural_observation_path.c_str());
+            return 2;
+        }
+    }
     if (!clock_trace_path.empty()) {
         clock_trace.open(clock_trace_path);
         if (!clock_trace) { std::fprintf(stderr, "[player] cannot open clock trace %s\n", clock_trace_path.c_str()); return 2; }
@@ -3090,6 +3101,7 @@ extern "C" int player_main(int argc, char** argv)
     std::vector<std::uint64_t> script_handles;
     std::unordered_map<std::string, std::uint64_t> texture_cache;
     const auto shutdown_scene = [&]() {
+        if (neural_observer) neural_observer->NewScene();
         if (headless) {
             for (const auto handle : script_handles) ScriptDestroyForEntity(handle);
             for (const auto& emitter : g_pfx_emitters) PfxEmitterRemove(emitter.second);
@@ -3697,6 +3709,16 @@ extern "C" int player_main(int argc, char** argv)
             }
             ApplySequenceStep(scene, hasWorld ? worldPlayer.localStep : committed_steps, previous_seq_frame);
             ++committed_steps;
+            if (neural_observer) {
+                for (const auto& entity : scene.entities) {
+                    if (entity.has_rigidbody && entity.engine_entity != kInvalidEntityId)
+                        neural_observer->Rigid(committed_steps, entity.engine_entity);
+                    if (entity.soft_id)
+                        neural_observer->Cloth(committed_steps, entity.soft_id, LogicClock::StepSeconds);
+                }
+                if (!fluid_case_path.empty()) neural_observer->Fluid(committed_steps);
+                neural_observer->FinishStep(committed_steps);
+            }
             // character-animation S1：--animation-trace 逐逻辑步捕获（首个动画
             // 实体的关节平移；float 以 u32 位型十六进制落盘，逐位比对口径）。
             if (!animation_trace_path.empty() && g_anim_trace_entity != 0xFFFFFFFFu) {

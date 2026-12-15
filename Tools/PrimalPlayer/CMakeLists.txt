@@ -87,7 +87,7 @@ endif()
 
 # C ABI 消费者：只依赖 EngineDLL 的导出面（与编辑器/primal-engine 平级）。
 target_link_libraries(${PROJECT_NAME} PRIVATE EngineDLL)
-target_link_libraries(${PROJECT_NAME} PRIVATE PrimalNeuralCPU)
+target_link_libraries(${PROJECT_NAME} PRIVATE PrimalNeuralForecast)
 
 if(ENABLE_VULKAN AND NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -164,5 +164,10 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_SOURCE_DIR}/Testing/WorldSession/verify.py" $<TARGET_FILE:PrimalPlayer>)
         add_test(NAME PlayerPrefabLifecycle COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_SOURCE_DIR}/Testing/RuntimePrefabs/verify_player.py" $<TARGET_FILE:PrimalPlayer>)
+        if(PRIMAL_ENABLE_SOFT_BODY)
+            add_test(NAME PlayerNeuralObservation COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/Testing/Neural/verify_player_observation.py" --player $<TARGET_FILE:PrimalPlayer>)
+            set_tests_properties(PlayerNeuralObservation PROPERTIES TIMEOUT 60)
+        endif()
     endif()
 endif()

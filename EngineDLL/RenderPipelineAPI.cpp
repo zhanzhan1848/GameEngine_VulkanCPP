@@ -16,6 +16,7 @@
 #include "ParticleFX/interop/CacheFileIO.h"
 #include "FluidAPI.h"
 #include "Simulation/SimulationAPI.h"
+#include "NeuralObservation.h"
 #include "Graphics/RenderPipeline/PipelineQualityConfig.h"
 #include "Graphics/RenderPipeline/GIEditorPanel.h"   // M6/T6.1 GI 面板 API（轻量头）
 #include "Graphics/RenderPipeline/GIVolumeGizmo.h"   // M6/T6.2 GI volume gizmo（轻量头）
@@ -781,6 +782,7 @@ private:
     bool active_{false};
 };
 std::unique_ptr<primal::fluid::FluidSession> g_fluid_session;
+u64 g_fluid_observation_generation = 0;
 std::unique_ptr<primal::fluid::PointCachePlayback> g_point_cache_playback;
 double g_point_cache_elapsed_seconds = 0.0;
 std::unique_ptr<graphics::fluid::OceanMesh> g_fluid_ocean_mesh;
@@ -1313,6 +1315,7 @@ EDITOR_INTERFACE u32 FluidSessionStartCase(const char* case_file) {
         g_fluid_restore_physics_paused = worldWasInitialized;
     }
     g_fluid_session = std::move(session);
+    ++g_fluid_observation_generation;
     if (!set_fluid_snapshot()) { stop_fluid_session(); return 0; }
     return 1;
 }
@@ -1404,6 +1407,41 @@ EDITOR_INTERFACE u32 FluidSessionReadClockSample(FluidClockSample* sample) {
 }
 
 EDITOR_INTERFACE void FluidSessionStop() { stop_fluid_session(); }
+
+EDITOR_INTERFACE u32 NeuralReadFluidObservationV1(NeuralFluidObservationV1* out) {
+    if (!out || !g_fluid_session) return 0;
+    const auto& session = *g_fluid_session;
+    NeuralFluidObservationV1 result{};
+    result.generation = g_fluid_observation_generation;
+    result.gpu = session.lastStepUsedGpu();
+    if (const auto* smoke = session.smokeVolume()) {
+        result.kind = 2;
+        result.seconds = smoke->timeSeconds;
+        result.completed_step = static_cast<u64>(std::llround(result.seconds * 30));
+        result.topology = (u64{smoke->resolutionX} << 32) | (u64{smoke->resolutionY} << 16) | smoke->resolutionZ;
+        for (u32 i = 0; i < 8; ++i) {
+            const u32 x = smoke->resolutionX * (3 + 2 * (i & 1)) / 8;
+            const u32 y = smoke->resolutionY * (3 + 2 * ((i >> 1) & 1)) / 8;
+            const u32 z = smoke->resolutionZ * (3 + 2 * ((i >> 2) & 1)) / 8;
+            const auto index = (static_cast<std::size_t>(z) * smoke->resolutionY + y) * smoke->resolutionX + x;
+            result.values[i] = smoke->densityKgPerM3[index];
+        }
+    } else if (primal::fluid::HasLiquidSurface(session.preset())) {
+        const auto& particles = session.liquidParticles();
+        if (particles.empty()) return 0;
+        result.kind = 1;
+        result.seconds = session.simulationSeconds();
+        result.completed_step = static_cast<u64>(std::llround(result.seconds / session.FixedTimeStepSeconds()));
+        result.topology = particles.size();
+        result.values[0] = std::max_element(particles.begin(), particles.end(), [](const auto& a, const auto& b) {
+            return a.position[1] < b.position[1];
+        })->position[1];
+    } else {
+        return 0;
+    }
+    *out = result;
+    return 1;
+}
 
 EDITOR_INTERFACE u32 FluidSessionSetPreviewStudio(u32 enabled) {
     auto* pipeline = GetStdPipeline();

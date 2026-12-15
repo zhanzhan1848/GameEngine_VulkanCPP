@@ -79,6 +79,7 @@ struct world_state
     bool                            initialized{ false };
     bool                            running{ false };
     fixed_step_accumulator          accumulator{};
+    u64                             committed_steps{ 0 };
 
     std::unique_ptr<JPH::PhysicsSystem>             system;
     std::unique_ptr<JPH::TempAllocatorMalloc>       temp;       // Update() 的帧内临时分配
@@ -498,6 +499,7 @@ bool initialize(const settings& s)
     ws.accumulator.fixed_dt = s.fixed_dt;
     ws.accumulator.max_sub_steps = s.max_sub_steps;
     ws.accumulator.reset();
+    ws.committed_steps = 0;
     ws.water_surfaces.clear();
     ws.bodies = body_entity_map{};
     ws.running = false;
@@ -544,6 +546,9 @@ void shutdown()
 bool is_initialized() { return state().initialized; }
 void set_running(bool r) { state().running = r; }
 bool running() { return state().running; }
+
+u64 completed_fixed_steps() { return state().committed_steps; }
+double fixed_step_seconds() { return state().cfg.fixed_dt; }
 
 // ---------------------------------------------------------------------------
 // 步进
@@ -642,6 +647,7 @@ void step(f32 host_dt)
         soft_internal::on_fixed_step_begin(ws.cfg.fixed_dt);
         ws.system->Update(ws.cfg.fixed_dt, 1, ws.temp.get(), ws.jobs);
         soft_internal::on_fixed_step_end();
+        ++ws.committed_steps;
         publish_hierarchy(bi, bindings, true);
         characters_probe_stuck(ws, ws.cfg.fixed_dt);
     }
@@ -660,6 +666,7 @@ void step_once()
     soft_internal::on_fixed_step_begin(ws.cfg.fixed_dt);
     ws.system->Update(ws.cfg.fixed_dt, 1, ws.temp.get(), ws.jobs);
     soft_internal::on_fixed_step_end();
+    ++ws.committed_steps;
     publish_hierarchy(bi, bindings, true);
     sync_independent_transforms(ws);
 }

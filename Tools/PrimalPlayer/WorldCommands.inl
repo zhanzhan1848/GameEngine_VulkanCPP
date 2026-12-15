@@ -1,4 +1,5 @@
     const auto releaseWorldScene = [&] {
+        if (neural_observer) neural_observer->NewScene();
         worldPlayer.accepting=false;
         if (!headless) {
             FlushGPU();

@@ -85,6 +85,8 @@ void     set_running(bool running);
 bool     running();
 void     step(f32 host_dt);          // 固定步长 accumulator 在内部分派 0..N 个子步
 void     step_once();                // 暂停态单步（编辑器/调试用）
+u64      completed_fixed_steps();    // read at a host step boundary
+double   fixed_step_seconds();
 
 u64      body_create(const body_desc& d);    // 返回 engine body id（从 1 起），0 = 失败
 bool     body_remove(u64 id);
