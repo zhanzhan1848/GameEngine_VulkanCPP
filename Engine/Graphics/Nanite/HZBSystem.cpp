@@ -5,6 +5,7 @@
 #include "../Dawn/ShaderLoader.h"
 #include "../Utils/ShaderRegistry.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <iostream>

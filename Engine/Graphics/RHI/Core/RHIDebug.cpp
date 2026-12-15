@@ -10,6 +10,7 @@
 #include "RHIDebug.h"
 #include "CoreDiag.h"
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 

@@ -11,6 +11,7 @@
 #include "RHIDebug.h"
 #include "RHITypes.h"
 #include <algorithm>
+#include <chrono>
 #include <sstream>
 #include <fstream>
 #include <cmath>

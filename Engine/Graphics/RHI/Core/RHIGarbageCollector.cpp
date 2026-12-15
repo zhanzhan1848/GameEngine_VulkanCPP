@@ -8,6 +8,7 @@
 
 #include "RHIGarbageCollector.h"
 #include <iostream>
+#include <chrono>
 #include <vector>
 #include <cstdio>
 #include <cstdlib>

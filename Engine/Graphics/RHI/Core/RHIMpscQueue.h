@@ -12,6 +12,7 @@
 #include "CommonHeaders.h"
 #include "RHITypes.h"
 #include <queue>
+#include <chrono>
 #include <memory>    // for shared_ptr
 #include <cstring>   // for memset
 

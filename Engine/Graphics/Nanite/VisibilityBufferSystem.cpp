@@ -7,6 +7,7 @@
 #include "../RHI/Core/RHIGpuMesh.h"
 #include "../Scene/RenderSceneSnapshot.h"
 #include <iostream>
+#include <chrono>
 #include <fstream>
 #include <vector>
 #include <cstring>
