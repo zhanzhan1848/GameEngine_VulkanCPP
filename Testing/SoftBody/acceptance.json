@@ -417,8 +417,8 @@
       "method": "F5 闭壳比较压力关、低、高三组并注入开口、反向面、零体积",
       "acceptance": "有效段体积为正，初始膨胀响应随系数增大，异常壳在创建前拒绝。记录 nRT 与 V，不能用调大体积刚度冒充气压",
       "document_line": 352,
-      "status": "IN_PROGRESS",
-      "lite": "soft_validate_closed_shell + UnitSoftBodyVolumeV01; pressure_nrt + UnitSoftBodyVolumePressure (off/low/high expand + open reject); formal nRT/V freeze pending"
+      "status": "LITE",
+      "lite": "UnitSoftBodyVolumeV01 closed-shell + UnitSoftBodyVolumePressure nRT/V freeze (off/low/high metric+AABB ratios + open reject)"
     },
     {
       "id": "V02",
@@ -427,7 +427,8 @@
       "method": "立方体压缩后释放，独立计算 `det(b−a,c−a,d−a)/6`，逐单元跟踪 600 步",
       "acceptance": "翻转单元为 0，释放后末 60 步总体积误差 ≤3%，最差单元 ≤10%，压缩过程中存在可测非刚性形变",
       "document_line": 353,
-      "status": "NOT_RUN"
+      "status": "LITE",
+      "lite": "soft_create_tet_cube + UnitSoftBodyVolumeV02 formal defaults (600-step ≤3%/≤10%) Soft body-proven on ffbd3b81"
     },
     {
       "id": "V03",

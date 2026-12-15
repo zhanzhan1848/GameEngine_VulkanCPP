@@ -15,7 +15,17 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
-### Tip `3e38a57c134afec81d91951c227953a85301f051` (2026-12-15) — SoftBody Soft body PASS
+### Tip `ffbd3b81150407b27cc022dd953e515dbe82e5c9` (2026-12-15) — SoftBody Soft body PASS
+
+- Soft body (unified soft-body.yml): success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49566089418
+- Soft body SB0: still in_progress at SoftBody settle https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49566089249
+- Soft body SB1: still in_progress at SoftBody settle https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49566089280
+- PrimalEngine CI: queued (not SoftBody gate) https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49566089419
+- Soft body green alone: yes
+- Flaky: none soft-body
+- Includes: STATUS 3e38 Soft body PASS + SB5 V02 formal 600-step ≤3%/≤10%
+
+### Prior tip `3e38a57c134afec81d91951c227953a85301f051` (2026-12-15) — SoftBody Soft body PASS
 
 - Soft body (unified soft-body.yml): success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49563872956
 - Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49563872942
@@ -218,11 +228,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `3e38a57c` Soft body PASS)
+### SB3 — ABI / C# / CLI / Player (after `ffbd3b81` Soft body PASS)
 
-- Signed SoftBody Soft body through tip `3e38a57c` (PrimalEngine FULL on ancestor `54a14f31`): SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01–A04 + A05/A06 checklists + dual-instance isolation + WASM SoftBody link + SB4 P01–P05 lite + SB5 V01 + V02 tet lite
+- Signed SoftBody Soft body through tip `ffbd3b81` (PrimalEngine FULL on ancestor `54a14f31`): SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01–A04 + A05/A06 checklists + dual-instance isolation + WASM SoftBody link + SB4 P01–P05 lite + SB5 V01 + V02 formal
 - SoftBody CI gate: Soft body (soft-body.yml) when paths match; else SoftBody SB green-alone = Soft body SB0+SB1 both success
-- This push: STATUS 3e38 Soft body PASS + SB5 V02 formal defaults (600-step ≤3%/≤10%)
+- This push: STATUS ffbd Soft body PASS + SB5 V01 nRT/V formal freeze + SB5 evidence rollup
 - Remaining SB3: formal A01 DLL cross-load Create; A03 live headless Player (Metal toolchain blocked); A05 three-tester execution; A06 timed UX matrix execution
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
@@ -251,11 +261,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Soft body-proven lite: P01–P05 harnesses + evidence rollup on tip `0738e08e`
 - Remaining: formal Release A–B / 30min / ASan / budget tiers; SB2-G graphics evidence
 
-### SB5 — Volume soft body (after `3e38a57c` Soft body PASS)
+### SB5 — Volume soft body (after `ffbd3b81` Soft body PASS)
 
-- Checklist: `sb5_volume_checklist.md`
-- Landed: V01 closed-shell + pressure lite Soft body-proven; V02 tet cube Soft body-proven lite on `3e38a57c`; this tip promotes V02 CI to formal 600-step ≤3%/≤10%
-- Remaining: Soft body-prove V02 formal tip; formal V01 nRT/V logging freeze; V03 with SB2-G
+- Checklist: `sb5_volume_checklist.md` + `sb5_evidence_rollup.json`
+- Landed: V01 closed-shell + pressure nRT/V formal freeze; V02 tet formal Soft body-proven on `ffbd3b81`; SB5 CPU evidence rollup
+- Remaining: Soft body-prove this V01 freeze/rollup tip; V03 with SB2-G
 
 ## Not started
 

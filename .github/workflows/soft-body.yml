@@ -56,6 +56,7 @@ jobs:
           python3 -m unittest discover -s Testing/SoftBody -p 'test_*.py' -v
           python3 Testing/SoftBody/check_dependency_boundary.py
           python3 Testing/SoftBody/check_sb4_evidence.py --check
+          python3 Testing/SoftBody/check_sb5_evidence.py --check
           python3 Testing/SoftBody/generate_inputs.py
           git diff --exit-code -- Testing/SoftBody/fixtures Testing/SoftBody/golden \
             || (echo "golden fixtures drifted; re-run generate_inputs.py and commit" && exit 1)
