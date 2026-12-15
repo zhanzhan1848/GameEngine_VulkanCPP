@@ -22,7 +22,7 @@ soft_caps soft_capabilities()
 #if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
     caps.flags = 1u;
     caps.backend = 1u; // jolt_cpu_xpbd
-    caps.modes = 1u;   // cloth
+    caps.modes = 1u | 2u; // cloth | pressure_shell (SB5 V01)
     caps.contact_support = 1u;
     caps.abi_version = 0;
     caps.format_version = 0;
@@ -64,7 +64,7 @@ soft_registry& reg()
     return r;
 }
 
-JPH::Ref<JPH::SoftBodySharedSettings> build_shared(const soft_cooked_cloth& cooked)
+JPH::Ref<JPH::SoftBodySharedSettings> build_shared(const soft_cooked_cloth& cooked, bool pressure_shell)
 {
     auto settings = JPH::Ref(new JPH::SoftBodySharedSettings);
     settings->mVertices.resize(cooked.vertex_count);
@@ -83,12 +83,18 @@ JPH::Ref<JPH::SoftBodySharedSettings> build_shared(const soft_cooked_cloth& cook
         f.mVertex[2] = cooked.triangles[t * 3 + 2];
         settings->AddFace(f);
     }
-    // Plan §8.2: stretch/shear compliance 0, bend distance compliance 0.001
-    JPH::SoftBodySharedSettings::VertexAttributes attrs(
-        /*compliance*/ 0.f,
-        /*shear*/ 0.f,
-        /*bend*/ 0.001f);
-    settings->CreateConstraints(&attrs, 1, JPH::SoftBodySharedSettings::EBendType::Distance);
+    if (pressure_shell) {
+        // Match Jolt SoftBodyCreator::CreateSphere defaults so nRT can expand the shell.
+        JPH::SoftBodySharedSettings::VertexAttributes attrs(1.0e-4f, 1.0e-4f, 1.0e-3f);
+        settings->CreateConstraints(&attrs, 1, JPH::SoftBodySharedSettings::EBendType::None);
+    } else {
+        // Plan §8.2: stretch/shear compliance 0, bend distance compliance 0.001
+        JPH::SoftBodySharedSettings::VertexAttributes attrs(
+            /*compliance*/ 0.f,
+            /*shear*/ 0.f,
+            /*bend*/ 0.001f);
+        settings->CreateConstraints(&attrs, 1, JPH::SoftBodySharedSettings::EBendType::Distance);
+    }
     settings->Optimize();
     return settings;
 }
@@ -198,12 +204,27 @@ soft_result soft_create_cloth(const soft_cloth_create_desc& desc, soft_id& out)
     if (!reg().system) return soft_result::unavailable;
     if (!desc.cooked || desc.cooked->vertex_count == 0) return soft_result::invalid_argument;
     if (desc.iterations == 0) return soft_result::invalid_argument;
+    if (!(desc.pressure_nrt >= 0.f) || !std::isfinite(desc.pressure_nrt)) {
+        return soft_result::invalid_argument;
+    }
 
     const soft_caps caps = soft_capabilities();
     if (reg().instances.size() >= caps.max_instances) return soft_result::quota_exceeded;
     if (desc.cooked->vertex_count > caps.max_vertices) return soft_result::quota_exceeded;
 
-    JPH::RefConst<JPH::SoftBodySharedSettings> shared = build_shared(*desc.cooked);
+    // Pressure shells must be closed manifolds with positive volume before create.
+    if (desc.pressure_nrt > 0.f) {
+        f32 vol = 0.f;
+        soft_cook_issue issue{};
+        const soft_cook_error rc = soft_validate_closed_shell(
+            desc.cooked->positions_xyz_m.data(), desc.cooked->vertex_count,
+            desc.cooked->triangles.data(), desc.cooked->triangle_count,
+            &vol, &issue);
+        if (rc != soft_cook_error::ok) return soft_result::bad_asset;
+    }
+
+    JPH::RefConst<JPH::SoftBodySharedSettings> shared =
+        build_shared(*desc.cooked, desc.pressure_nrt > 0.f);
     JPH::Quat rot(
         desc.rotation_xyzw[0], desc.rotation_xyzw[1],
         desc.rotation_xyzw[2], desc.rotation_xyzw[3]);
@@ -223,6 +244,7 @@ soft_result soft_create_cloth(const soft_cloth_create_desc& desc, soft_id& out)
     create.mUpdatePosition = desc.update_com_position;
     create.mAllowSleeping = false; // deterministic baselines
     create.mMakeRotationIdentity = true;
+    create.mPressure = desc.pressure_nrt;
 
     const JPH::BodyID bid = reg().system->GetBodyInterface().CreateAndAddSoftBody(
         create, JPH::EActivation::Activate);
@@ -376,6 +398,23 @@ soft_result soft_copy_positions(soft_id id, f32* xyz_world_m, u32 capacity_verti
     return soft_result::ok;
 }
 
+soft_result soft_get_pressure_volume(soft_id id, f32* out_nrt, f32* out_volume_m3)
+{
+    auto it = reg().instances.find(id.value);
+    if (it == reg().instances.end()) return soft_result::stale_handle;
+    if (!reg().system) return soft_result::unavailable;
+
+    JPH::BodyLockRead lock(reg().system->GetBodyLockInterface(), it->second.body);
+    if (!lock.Succeeded()) return soft_result::busy;
+    const JPH::Body& body = lock.GetBody();
+    const auto* mp = static_cast<const JPH::SoftBodyMotionProperties*>(body.GetMotionProperties());
+    if (!mp) return soft_result::solver_error;
+
+    if (out_nrt) *out_nrt = it->second.create_desc.pressure_nrt;
+    if (out_volume_m3) *out_volume_m3 = mp->GetVolume();
+    return soft_result::ok;
+}
+
 #else // !PRIMAL_ENABLE_SOFT_BODY
 
 namespace soft_internal {
@@ -394,6 +433,7 @@ soft_result soft_remove(soft_id) { return soft_result::unavailable; }
 soft_result soft_reset(soft_id, const soft_pose*) { return soft_result::unavailable; }
 soft_result soft_set_wind_world_mps(soft_id, const math::v3&) { return soft_result::unavailable; }
 soft_result soft_get_state(soft_id, soft_state&) { return soft_result::unavailable; }
+soft_result soft_get_pressure_volume(soft_id, f32*, f32*) { return soft_result::unavailable; }
 soft_result soft_copy_positions(soft_id, f32*, u32, u32*) { return soft_result::unavailable; }
 
 #endif

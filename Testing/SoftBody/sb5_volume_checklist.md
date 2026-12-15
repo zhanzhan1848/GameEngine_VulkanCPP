@@ -19,5 +19,5 @@
 
 | ID | 状态 | 说明 |
 |---|---|---|
-| V01 | lite landed | `soft_validate_closed_shell` + `UnitSoftBodyVolumeV01`（开壳/反向/零体积拒绝）；压力响应正式待签 |
+| V01 | lite landed | 闭壳门禁 + `pressure_nrt` 关/低/高膨胀序 + 开壳 create `bad_asset`；正式 nRT/V 曲线待签 |
 | V02–V03 | not started | — |

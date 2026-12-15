@@ -418,7 +418,7 @@
       "acceptance": "有效段体积为正，初始膨胀响应随系数增大，异常壳在创建前拒绝。记录 nRT 与 V，不能用调大体积刚度冒充气压",
       "document_line": 352,
       "status": "IN_PROGRESS",
-      "lite": "soft_validate_closed_shell + UnitSoftBodyVolumeV01 (open/reversed/zero-volume reject); pressure nRT response pending"
+      "lite": "soft_validate_closed_shell + UnitSoftBodyVolumeV01; pressure_nrt + UnitSoftBodyVolumePressure (off/low/high expand + open reject); formal nRT/V freeze pending"
     },
     {
       "id": "V02",

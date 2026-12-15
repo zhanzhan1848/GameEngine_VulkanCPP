@@ -244,6 +244,8 @@ struct soft_cloth_create_desc {
     f32 gravity_factor{ 1.f };
     u32 iterations{ 5 };
     bool update_com_position{ false }; // fixed cloth: false (plan §5.1)
+    // SB5 V01: n*R*T (Pa·m³). >0 requires a closed manifold shell (soft_validate_closed_shell).
+    f32 pressure_nrt{ 0.f };
 };
 
 struct soft_state {
@@ -266,6 +268,8 @@ soft_result soft_remove(soft_id id);
 soft_result soft_reset(soft_id id, const soft_pose* world_pose_or_null);
 soft_result soft_set_wind_world_mps(soft_id id, const math::v3& wind_mps);
 soft_result soft_get_state(soft_id id, soft_state& out);
+// SB5 V01: current closed-shell volume (m³) and create-time nRT. Cloth/pressure-off may report ~0.
+soft_result soft_get_pressure_volume(soft_id id, f32* out_nrt, f32* out_volume_m3);
 // Copy world-space xyz. Pass xyz=nullptr, capacity=0 to query required vertex count.
 soft_result soft_copy_positions(soft_id id, f32* xyz_world_m, u32 capacity_vertices,
                                 u32* required_vertices);

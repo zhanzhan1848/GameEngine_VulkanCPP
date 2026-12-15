@@ -89,7 +89,7 @@ jobs:
             TestSoftBodySb0 TestSoftBodyCook TestSoftBodyWorld TestSoftBodyLifecycle \
             TestSoftBodyClock TestSoftBodyThreads TestSoftBodyDeformFrame TestSoftBodyAbi \
             TestSoftBodyCpuBaseline TestSoftBodyCpuP02 TestSoftBodyCpuP03 TestSoftBodyCpuP04 \
-            TestSoftBodyVolumeV01
+            TestSoftBodyVolumeV01 TestSoftBodyVolumePressure
           ctest --test-dir build-soft-on \
-            -R '^(UnitSoftBodySb0|UnitSoftBodyCook|UnitSoftBodyWorld|UnitSoftBodyLifecycle|UnitSoftBodyClock|UnitSoftBodyThreads|UnitSoftBodyDeformFrame|UnitSoftBodyAbi|UnitSoftBodyCpuBaseline|UnitSoftBodyCpuP02|UnitSoftBodyCpuP03|UnitSoftBodyCpuP04|UnitSoftBodyVolumeV01)$' \
+            -R '^(UnitSoftBodySb0|UnitSoftBodyCook|UnitSoftBodyWorld|UnitSoftBodyLifecycle|UnitSoftBodyClock|UnitSoftBodyThreads|UnitSoftBodyDeformFrame|UnitSoftBodyAbi|UnitSoftBodyCpuBaseline|UnitSoftBodyCpuP02|UnitSoftBodyCpuP03|UnitSoftBodyCpuP04|UnitSoftBodyVolumeV01|UnitSoftBodyVolumePressure)$' \
             --output-on-failure --no-tests=error

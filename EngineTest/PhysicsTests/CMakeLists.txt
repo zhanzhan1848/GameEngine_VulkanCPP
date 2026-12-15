@@ -100,3 +100,10 @@ target_include_directories(TestSoftBodyVolumeV01 PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyVolumeV01 PRIVATE Engine)
 add_test(NAME UnitSoftBodyVolumeV01 COMMAND TestSoftBodyVolumeV01)
+
+# SoftBody SB5 — V01 lite pressure nRT expand ordering + open-shell reject (soft ON).
+add_executable(TestSoftBodyVolumePressure TestSoftBodyVolumePressure.cpp)
+target_include_directories(TestSoftBodyVolumePressure PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyVolumePressure PRIVATE Engine)
+add_test(NAME UnitSoftBodyVolumePressure COMMAND TestSoftBodyVolumePressure)
