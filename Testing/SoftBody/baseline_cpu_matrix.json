@@ -43,6 +43,16 @@
     ],
     "SB2": [
       "UnitSoftBodyDeformFrame"
+    ],
+    "SB4": [
+      "UnitSoftBodyCpuBaseline"
     ]
+  },
+  "sb4_p01_lite": {
+    "ctest": "UnitSoftBodyCpuBaseline",
+    "variants": ["soft_off", "soft_on_empty"],
+    "ci_defaults": { "warm": 120, "sample": 300 },
+    "formal": { "warm": 120, "sample": 1200, "order": "A-B-B-A", "rounds": 3, "p95_delta_ms_candidate": 0.1 },
+    "note": "Harness records one variant per build; cross-build A–B delta signed offline / Soft body logs"
   }
 }

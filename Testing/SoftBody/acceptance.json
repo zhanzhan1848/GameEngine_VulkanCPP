@@ -363,7 +363,8 @@
       "method": "关闭扩展、编入但无实例，两组各预热 120 帧、采样 1200 帧，按 A–B–B–A 跑 3 轮",
       "acceptance": "空场额外求解和上传均为 0。无实例时主线程 p95 增量候选 ≤0.1 ms，波动高于门槛时标记未定并加样",
       "document_line": 436,
-      "status": "NOT_RUN"
+      "status": "IN_PROGRESS",
+      "lite": "UnitSoftBodyCpuBaseline (warm120/sample300 per build; soft_drain idle on soft_on_empty); formal A–B Δ pending"
     },
     {
       "id": "P02",

@@ -65,3 +65,10 @@ target_include_directories(TestSoftBodyAbi PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyAbi PRIVATE Engine)
 add_test(NAME UnitSoftBodyAbi COMMAND TestSoftBodyAbi)
+
+# SoftBody SB4 — P01 lite empty-field CPU step probe (soft OFF or soft ON no instances).
+add_executable(TestSoftBodyCpuBaseline TestSoftBodyCpuBaseline.cpp)
+target_include_directories(TestSoftBodyCpuBaseline PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyCpuBaseline PRIVATE Engine)
+add_test(NAME UnitSoftBodyCpuBaseline COMMAND TestSoftBodyCpuBaseline)

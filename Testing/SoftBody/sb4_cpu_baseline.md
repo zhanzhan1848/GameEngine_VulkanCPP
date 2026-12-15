@@ -24,6 +24,13 @@
 - 每案 raw 计时与机器标签；失败时间码
 - STATUS：SB4 Soft body PASS tip + SoftBody-only push
 
+## 进度
+
+| ID | 状态 | 说明 |
+|---|---|---|
+| P01 | lite landed | `UnitSoftBodyCpuBaseline`；CI warm120/sample300；正式 A–B–B–A×3 / p95Δ≤0.1 ms 待签 |
+| P02–P05 | not started | — |
+
 ## 非目标（本阶段）
 
 - GPU 上传/绘制、完整 60 Hz 帧、四端 RHI（SB2-G）

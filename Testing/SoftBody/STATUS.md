@@ -15,6 +15,16 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
+### Tip `fa2eed3a376b4504bbd08bac9ce2ce6dbe76d1b6` (2026-12-15) — SoftBody SB green-alone PASS
+
+- Soft body (unified soft-body.yml): not run (docs-only tip; `Testing/SoftBody/**/*.md` excluded)
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49512880270
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49512880370
+- PrimalEngine CI: not run (SoftBody-only paths)
+- SoftBody SB green-alone: yes (Soft body.yml absent; SB0 and SB1 both succeeded)
+- Flaky: none soft-body
+- Includes: STATUS edce Soft body PASS + SB4 `sb4_cpu_baseline.md` checklist
+
 ### Tip `fffdf3c4fe309c65859f89dc4fcd81e4dd0b5e28` — SoftBody gates NOT proven (superseded)
 
 - Soft body SB0/SB1 + PrimalEngine cancelled by neural tip-churn before SB success; SoftBody SB green-alone does not apply
@@ -128,11 +138,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `edce82e2` Soft body PASS)
+### SB3 — ABI / C# / CLI / Player (after `fa2eed3a` SoftBody SB PASS)
 
-- Signed SoftBody Soft body through tip `edce82e2` (unified soft-body.yml): SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01–A04 + A05/A06 checklists + dual-instance isolation + WASM SoftBody link
-- SoftBody CI gate is now Soft body (soft-body.yml); Soft body SB0/SB1 legacy workflows optional/disabled at times
-- This push: STATUS edce Soft body PASS; next SoftBody-only SB4 CPU baseline prep (P01–P05) / remaining SB3 A01·A03 Metal blockers
+- Signed SoftBody Soft body through tip `edce82e2` (unified soft-body.yml) and SoftBody SB green-alone on tip `fa2eed3a` (SB0+SB1): SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01–A04 + A05/A06 checklists + dual-instance isolation + WASM SoftBody link
+- SoftBody CI gate: Soft body (soft-body.yml) when paths match; else SoftBody SB green-alone = Soft body SB0+SB1 both success
+- This push: STATUS fa2eed SoftBody SB PASS + SB4 P01 lite `UnitSoftBodyCpuBaseline`
 - Remaining SB3: formal A01 DLL cross-load Create; A03 live headless Player (Metal toolchain blocked); A05 three-tester execution; A06 timed UX matrix execution
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
@@ -155,10 +165,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Soft-body + PrimalEngine FULL PASS on tip `b8c99cce`
 - Goal remaining: formal R01 freezes / richer F3 fixtures; optional soft-body-sb2 workflow split
 
-### SB4 — CPU baseline (after Soft body PASS on `edce82e2`)
+### SB4 — CPU baseline (after SoftBody SB PASS on `fa2eed3a`)
 
 - Checklist: `sb4_cpu_baseline.md` (P01–P05 CPU only)
-- Remaining: implement/run matrix + SoftBody Soft body CI evidence
+- Landed: P01 lite `TestSoftBodyCpuBaseline` / `UnitSoftBodyCpuBaseline` (soft OFF + soft ON empty; warm/sample env overrides; Soft body.yml wired)
+- Remaining: formal A–B–B–A ×3 p95 Δ≤0.1 ms sign-off; P02–P05 matrix + Soft body CI evidence
 
 ## Not started
 

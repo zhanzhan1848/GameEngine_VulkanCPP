@@ -61,6 +61,7 @@ ctest --test-dir Darwin/SB1-Metal -R '^UnitSoftBody' --output-on-failure --no-te
 | `a05_precheck.md` | SB3 A05 无材质逻辑预检脚本与记录模板（正式材质签收随 SB2-G） |
 | `a06_ux_checklist.md` | SB3 A06 Soft Body UX 可达/缩放/中文长名/时延记录模板 |
 | `sb4_cpu_baseline.md` | SB4 P01–P05 CPU 基线/容量签署清单（GPU 随 SB2-G） |
+| `UnitSoftBodyCpuBaseline` | SB4 P01 lite：空场 soft OFF / soft ON 无实例 step 计时（`PRIMAL_SOFT_P01_WARM` / `PRIMAL_SOFT_P01_SAMPLE`） |
 
 ## SB3 editor / Player (optional live)
 
