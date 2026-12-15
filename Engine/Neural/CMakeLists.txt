@@ -20,3 +20,7 @@ endforeach()
 
 target_link_libraries(PrimalNeuralRuntime PUBLIC PrimalNeuralCore)
 target_link_libraries(PrimalNeuralCPU PUBLIC PrimalNeuralRuntime)
+
+add_library(PrimalNeuralAsync STATIC EXCLUDE_FROM_ALL Runtime/AsyncQueue.cpp)
+target_link_libraries(PrimalNeuralAsync PUBLIC PrimalNeuralRuntime)
+set_target_properties(PrimalNeuralAsync PROPERTIES POSITION_INDEPENDENT_CODE ON)

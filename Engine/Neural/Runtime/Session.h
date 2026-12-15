@@ -16,7 +16,11 @@ enum class Error {
     Unsupported,
     Closed,
     NonFinite,
-    BackendFailure
+    BackendFailure,
+    Busy,
+    BudgetExceeded,
+    Cancelled,
+    DeviceLost
 };
 
 struct Status {

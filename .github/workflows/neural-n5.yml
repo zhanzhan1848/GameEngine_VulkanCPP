@@ -1,0 +1,36 @@
+name: Neural N5 async scheduling
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/neural-n5.yml'
+      - 'Engine/Neural/**'
+      - 'Testing/Neural/**'
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/neural-n5.yml'
+      - 'Engine/Neural/**'
+      - 'Testing/Neural/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scheduling:
+    name: Scheduling and leases (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify the asynchronous contract
+        run: |
+          cmake -S Testing/Neural -B neural-build -DCMAKE_BUILD_TYPE=Release -DPRIMAL_TEST_NEURAL_ASYNC=ON
+          cmake --build neural-build --config Release --parallel --target TestNeuralAsyncQueue
+          ctest --test-dir neural-build -C Release -V --no-tests=error -R "^UnitNeuralAsyncQueue$"

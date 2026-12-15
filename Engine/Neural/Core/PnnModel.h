@@ -10,6 +10,7 @@ namespace primal::neural {
 using u8 = std::uint8_t;
 using u16 = std::uint16_t;
 using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 using f32 = float;
 
 constexpr u32 kPnnMagic = 0x31574E50;   // "PNW1" little-endian

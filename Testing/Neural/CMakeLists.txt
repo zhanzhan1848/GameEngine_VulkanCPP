@@ -34,3 +34,8 @@ if(PRIMAL_TEST_NEURAL_MLX)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/PackageTests.cmake")
+
+option(PRIMAL_TEST_NEURAL_ASYNC "Exercise bounded neural scheduling" OFF)
+if(PRIMAL_TEST_NEURAL_ASYNC)
+    include("${CMAKE_CURRENT_LIST_DIR}/AsyncTests.cmake")
+endif()
