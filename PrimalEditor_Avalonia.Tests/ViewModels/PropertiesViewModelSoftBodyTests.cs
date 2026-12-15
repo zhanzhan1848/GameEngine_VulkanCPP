@@ -36,6 +36,11 @@ public sealed class PropertiesViewModelSoftBodyTests
         // Wind-only edits must not bump ConfigVersion (CLI parity).
         Assert.Equal(before + 1, soft.ConfigVersion);
 
+        properties.SoftBodyFallbackPolicy = 2;
+        Assert.Equal(2u, soft.FallbackPolicy);
+        // FallbackPolicy is export/status marker only — no ConfigVersion bump.
+        Assert.Equal(before + 1, soft.ConfigVersion);
+
         properties.SoftBodyPreset = "catch_net";
         Assert.Equal("catch_net", soft.Preset);
         Assert.Equal(1u, soft.RestPlane);

@@ -146,6 +146,8 @@ public class PropertiesViewModel : ViewModelBase
     public int? SoftBodyNy { get => SoftBody?.Ny; set { if (SoftBody != null) SoftBody.Ny = value; } }
     public float? SoftBodyWidthM { get => SoftBody?.WidthM; set { if (SoftBody != null) SoftBody.WidthM = value; } }
     public float? SoftBodyHeightM { get => SoftBody?.HeightM; set { if (SoftBody != null) SoftBody.HeightM = value; } }
+    /// <summary>A04 FallbackPolicy: 0=strict / 1=static_pose / 2=cached_replay (no rematerialize).</summary>
+    public int? SoftBodyFallbackPolicy { get => SoftBody?.FallbackPolicy; set { if (SoftBody != null) SoftBody.FallbackPolicy = value; } }
 
     // character-animation S1：Inspector 绑定包装（两个路径 + ClipIndex/Speed + Playing/Loop；
     // 混合选中时为 null/空，输入即写回全部选中组件——Collider 段同款语义）。
@@ -1217,7 +1219,8 @@ public class PropertiesViewModel : ViewModelBase
             or nameof(MSSoftBody.WidthM) or nameof(MSSoftBody.HeightM)
             or nameof(MSSoftBody.DampingPerS) or nameof(MSSoftBody.Friction)
             or nameof(MSSoftBody.Iterations)
-            or nameof(MSSoftBody.WindWorldMpsX) or nameof(MSSoftBody.WindWorldMpsY) or nameof(MSSoftBody.WindWorldMpsZ))
+            or nameof(MSSoftBody.WindWorldMpsX) or nameof(MSSoftBody.WindWorldMpsY) or nameof(MSSoftBody.WindWorldMpsZ)
+            or nameof(MSSoftBody.FallbackPolicy))
         {
             OnPropertyChanged(nameof(SoftBodyPreset));
             OnPropertyChanged(nameof(SoftBodyDampingPerS));
@@ -1230,6 +1233,7 @@ public class PropertiesViewModel : ViewModelBase
             OnPropertyChanged(nameof(SoftBodyNy));
             OnPropertyChanged(nameof(SoftBodyWidthM));
             OnPropertyChanged(nameof(SoftBodyHeightM));
+            OnPropertyChanged(nameof(SoftBodyFallbackPolicy));
         }
     }
 
@@ -1516,6 +1520,7 @@ public class PropertiesViewModel : ViewModelBase
         OnPropertyChanged(nameof(SoftBodyNy));
         OnPropertyChanged(nameof(SoftBodyWidthM));
         OnPropertyChanged(nameof(SoftBodyHeightM));
+        OnPropertyChanged(nameof(SoftBodyFallbackPolicy));
         OnPropertyChanged(nameof(HasAnimationPlayerComponent));
         OnPropertyChanged(nameof(HasEnvironmentComponent));
         OnPropertyChanged(nameof(EnvironmentVM));

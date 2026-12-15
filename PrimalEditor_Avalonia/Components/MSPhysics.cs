@@ -138,6 +138,7 @@ public class MSSoftBody : MSComponentBase<SoftBodyComponent>
     private int? _nx, _ny;
     private float? _widthM, _heightM;
     private int? _restPlane, _fixFlags;
+    private int? _fallbackPolicy;
 
     public string? Preset { get => _preset; set { if (_preset != value) { _preset = value; OnPropertyChanged(); } } }
     public float? DampingPerS { get => _dampingPerS; set { if (!Same(_dampingPerS, value)) { _dampingPerS = value; OnPropertyChanged(); } } }
@@ -154,6 +155,8 @@ public class MSSoftBody : MSComponentBase<SoftBodyComponent>
     public float? HeightM { get => _heightM; set { if (!Same(_heightM, value)) { _heightM = value; OnPropertyChanged(); } } }
     public int? RestPlane { get => _restPlane; set { if (_restPlane != value) { _restPlane = value; OnPropertyChanged(); } } }
     public int? FixFlags { get => _fixFlags; set { if (_fixFlags != value) { _fixFlags = value; OnPropertyChanged(); } } }
+    /// <summary>A04: 0=strict / 1=static_pose / 2=cached_replay — document/export only.</summary>
+    public int? FallbackPolicy { get => _fallbackPolicy; set { if (_fallbackPolicy != value) { _fallbackPolicy = value; OnPropertyChanged(); } } }
 
     public MSSoftBody(MSEntity msEntity) : base(msEntity) { Refresh(); }
 
@@ -175,6 +178,7 @@ public class MSSoftBody : MSComponentBase<SoftBodyComponent>
         _heightM = AggregateFloat(c => c.HeightM);
         _restPlane = AggregateInt(c => (int)c.RestPlane);
         _fixFlags = AggregateInt(c => (int)c.FixFlags);
+        _fallbackPolicy = AggregateInt(c => (int)c.FallbackPolicy);
         OnPropertyChanged(nameof(Preset));
         OnPropertyChanged(nameof(DampingPerS)); OnPropertyChanged(nameof(Friction));
         OnPropertyChanged(nameof(VertexRadiusM)); OnPropertyChanged(nameof(GravityFactor));
@@ -183,13 +187,15 @@ public class MSSoftBody : MSComponentBase<SoftBodyComponent>
         OnPropertyChanged(nameof(Nx)); OnPropertyChanged(nameof(Ny));
         OnPropertyChanged(nameof(WidthM)); OnPropertyChanged(nameof(HeightM));
         OnPropertyChanged(nameof(RestPlane)); OnPropertyChanged(nameof(FixFlags));
+        OnPropertyChanged(nameof(FallbackPolicy));
         return true;
     }
 
     protected override bool UpdateComponents(string propertyName)
     {
         var rebuild = propertyName is not (
-            nameof(WindWorldMpsX) or nameof(WindWorldMpsY) or nameof(WindWorldMpsZ));
+            nameof(WindWorldMpsX) or nameof(WindWorldMpsY) or nameof(WindWorldMpsZ)
+            or nameof(FallbackPolicy));
         foreach (var c in SelectedComponents)
         {
             switch (propertyName)
@@ -224,6 +230,10 @@ public class MSSoftBody : MSComponentBase<SoftBodyComponent>
                 case nameof(HeightM): if (_heightM.HasValue) c.HeightM = _heightM.Value; break;
                 case nameof(RestPlane): if (_restPlane.HasValue) c.RestPlane = (uint)_restPlane.Value; break;
                 case nameof(FixFlags): if (_fixFlags.HasValue) c.FixFlags = (uint)_fixFlags.Value; break;
+                case nameof(FallbackPolicy):
+                    if (_fallbackPolicy.HasValue && _fallbackPolicy.Value is >= 0 and <= 2)
+                        c.FallbackPolicy = (uint)_fallbackPolicy.Value;
+                    break;
             }
             if (rebuild)
                 c.ConfigVersion++;

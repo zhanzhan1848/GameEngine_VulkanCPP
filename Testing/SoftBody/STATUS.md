@@ -20,7 +20,15 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Soft body SB0/SB1 + PrimalEngine cancelled by neural tip-churn before SB success; SoftBody SB green-alone does not apply
 - SoftBody stack still on ancestor; re-prove on next SoftBody-only tip
 
-### Tip `a62916498f76e0c4d0f931545af08507fc8eacda` (2026-12-15) — SoftBody SB PASS
+### Tip `871a936a8a1dda8ca4e9d96ffbb6b75ab9013c69` (2026-12-15) — SoftBody SB PASS
+
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49507186977
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49507186973
+- PrimalEngine CI: cancelled (tip unchanged / supersede); SoftBody SB green-alone applies
+- Flaky: none soft-body
+- Includes: A06 a06_ux_checklist + STATUS a629 SoftBody SB PASS
+
+### Prior tip `a62916498f76e0c4d0f931545af08507fc8eacda`
 
 - Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49505312072
 - Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49505312153
@@ -108,11 +116,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `a6291649` SoftBody SB PASS)
+### SB3 — ABI / C# / CLI / Player (after `871a936a` SoftBody SB PASS)
 
-- Signed SoftBody SB through tip `a6291649`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only/prefab + A04 FallbackPolicy + A05 precheck doc + WASM SoftBody link
-- Tip `fffdf3c4` SoftBody CI unproven (neural tip-churn); re-proved on `a6291649`
-- This push: A06 UX checklist (`a06_ux_checklist.md`) + STATUS a629 SoftBody SB PASS
+- Signed SoftBody SB through tip `871a936a`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01–A04 + A05/A06 checklists + WASM SoftBody link
+- Tip `fffdf3c4` SoftBody CI unproven (neural tip-churn); re-proved via `a6291649` / `871a936a`
+- This push: SoftBody inspector FallbackPolicy (no rematerialize) + STATUS 871a SoftBody SB PASS
 - Remaining: formal A01 DLL cross-load Create; A03 live headless Player (Metal toolchain / neural dirty tree blocked); A05 three-tester execution; A06 timed UX matrix execution
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
