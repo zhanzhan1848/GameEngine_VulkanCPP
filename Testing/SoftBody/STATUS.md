@@ -20,6 +20,16 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Soft body SB0/SB1 + PrimalEngine cancelled by neural tip-churn before SB success; SoftBody SB green-alone does not apply
 - SoftBody stack still on ancestor; re-prove on next SoftBody-only tip
 
+### Tip `a62916498f76e0c4d0f931545af08507fc8eacda` (2026-12-15) — SoftBody SB PASS
+
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49505312072
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49505312153
+- PrimalEngine CI: cancelled (tip unchanged / supersede); SoftBody SB green-alone applies
+- Flaky: none soft-body
+- Includes: A05 a05_precheck checklist + re-prove after tip fffdf3 SoftBody CI cancel
+
+### Prior tip `982fea5e130b9eb9d7f531adfdf824280b044eb3`
+
 ### Tip `982fea5e130b9eb9d7f531adfdf824280b044eb3` (2026-12-15) — SoftBody SB PASS
 
 - Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49502277043
@@ -98,12 +108,12 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `982fea5e` SoftBody SB PASS; tip `fffdf3c4` SoftBody CI unproven)
+### SB3 — ABI / C# / CLI / Player (after `a6291649` SoftBody SB PASS)
 
-- Signed SoftBody SB through tip `982fea5e`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only/prefab round-trip + A04 topology/bad-package/FallbackPolicy + WASM SoftBody link
-- Tip `fffdf3c4` SoftBody SB cancelled by neural tip-churn before SB0/SB1 success — not SoftBody-proven
-- This push: A05 no-material precheck checklist (`a05_precheck.md`) + re-queue SoftBody CI
-- Remaining: formal A01 DLL cross-load Create; A03 live headless Player (Metal toolchain / neural dirty tree blocked); A05 three-tester execution; A06
+- Signed SoftBody SB through tip `a6291649`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only/prefab + A04 FallbackPolicy + A05 precheck doc + WASM SoftBody link
+- Tip `fffdf3c4` SoftBody CI unproven (neural tip-churn); re-proved on `a6291649`
+- This push: A06 UX checklist (`a06_ux_checklist.md`) + STATUS a629 SoftBody SB PASS
+- Remaining: formal A01 DLL cross-load Create; A03 live headless Player (Metal toolchain / neural dirty tree blocked); A05 three-tester execution; A06 timed UX matrix execution
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 

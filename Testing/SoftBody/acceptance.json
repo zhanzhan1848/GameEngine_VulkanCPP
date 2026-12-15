@@ -343,7 +343,8 @@
       "method": "900×600 逻辑工作区，100/150/200% 缩放、中文长名、键盘焦点、加载/失败状态。每类操作测至少 20 次",
       "acceptance": "必需操作可达，普通操作 p95 ≤200 ms，任务反馈 p95 ≤500 ms，取消请求反馈 p95 ≤1 s。另列安装与计算等待",
       "document_line": 346,
-      "status": "NOT_RUN"
+      "status": "NOT_RUN",
+      "notes": "a06_ux_checklist.md SoftBody-only reachability/scale/zh-name/timing template ready; 900x600 + 100/150/200% timed matrix execution still open."
     },
     {
       "id": "R08",
