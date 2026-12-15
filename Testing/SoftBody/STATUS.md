@@ -126,6 +126,7 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Signed SoftBody SB through tip `871a936a`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01–A04 + A05/A06 checklists + WASM SoftBody link
 - Tip `49205ff0` SoftBody CI unproven (SB0 cancelled by neural tip-churn; SB1 alone insufficient)
 - This push: dual SoftBody isolation tests (CLI + rematerialize) + re-queue SoftBody CI
+- Soft body SB0/SB1 workflows were disabled_manually on GitHub; re-enabled for SoftBody re-prove
 - Remaining: formal A01 DLL cross-load Create; A03 live headless Player (Metal toolchain / neural dirty tree blocked); A05 three-tester execution; A06 timed UX matrix execution
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)

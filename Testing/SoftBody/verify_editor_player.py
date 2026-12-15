@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """SB3 A02–A04 lite — SoftBody editor CLI + optional Player package check.
 
+SoftBody SB workflow re-enable tip: keep path filters hitting SoftBody SB0/SB1.
+
 Uses live editor socket via `scripts/primal.sh` (stdout JSON). When the editor
 or EngineDLL Soft exports are unavailable, exits 2 with status NOT_RUN /
 missing evidence — never synthesizes a PASS from mocks.
