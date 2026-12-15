@@ -164,6 +164,22 @@ public sealed class SoftBodyCliTests : IDisposable
     }
 
     [Fact]
+    public void SoftStatus_WithFallbackPolicy_ReportsReplayMarkerWithoutLiveSolve()
+    {
+        var guid = _entity.EntityGuid.Value;
+        Assert.True(Invoke("sim.soft.add", new { entityGuid = guid }).Ok);
+        Assert.True(Invoke("sim.soft.set", new { entityGuid = guid, fallbackPolicy = 2u }).Ok);
+        var response = Invoke("sim.soft.status", new { entityGuid = guid });
+        Assert.True(response.Ok, response.Error?.Message);
+        var json = System.Text.Json.JsonSerializer.Serialize(response.Data);
+        Assert.Contains("\"configured\":true", json);
+        Assert.Contains("\"materialized\":false", json);
+        Assert.Contains("\"fallback_policy\":2", json);
+        Assert.Contains("\"runtime_mode\":\"cached_replay\"", json);
+        Assert.Contains("\"realtime_solve\":false", json);
+    }
+
+    [Fact]
     public void SoftReset_WithoutMaterialize_FailsNotReady()
     {
         var guid = _entity.EntityGuid.Value;

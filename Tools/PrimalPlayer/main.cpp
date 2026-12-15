@@ -29,6 +29,8 @@
 #include <future>
 #include "PlayerContentUI.h"
 #include "../../Engine/Simulation/RuntimeClock.h"
+#include "../../Engine/Neural/Assets/RuntimePackage.h"
+#include "../../Engine/Neural/Backends/CPU/Backend.h"
 #include "../../EngineDLL/FluidClockSample.h"
 
 #if defined(PRIMAL_SCAN_LIDAR)
@@ -486,6 +488,9 @@ struct RuntimeEntity {
     float soft_width = 0.8f, soft_height = 0.8f, soft_density = 0.3f;
     float soft_damping = 0.1f, soft_friction = 0.2f, soft_vradius = 0.005f, soft_gfactor = 1.f;
     float soft_wind[3]{0.f, 0.f, 0.f};
+    // A04: soft_fallback <policy> — 0=strict fail, 1=static pose, 2=cached replay.
+    std::uint32_t soft_fallback_policy = 0;
+    bool soft_realtime_solve = false;
     std::uint64_t soft_id = 0;
     std::uint64_t soft_asset = 0;
     bool has_camera = false;
@@ -638,6 +643,7 @@ struct RuntimeScene {
     float env[24]{};
     std::string display_sky, diffuse_sky;
     std::vector<RuntimeEntity> entities;
+    std::shared_ptr<const primal::neural::DenseModel> neural_model;
 };
 
 // --- 行式解析器（格式契约见 Content/RuntimeSceneExporter.cs 头注释） ---
@@ -769,7 +775,7 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
         return false;
     }
     const int format_version = std::atoi(header.c_str() + header.rfind('v') + 1);
-    if (format_version < 1 || format_version > 2) {
+    if (format_version < 1 || format_version > 3) {
         std::fprintf(stderr, "[player] unsupported package version: %d\n", format_version);
         std::fclose(f);
         return false;
@@ -777,6 +783,7 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
 
     char line[4096];
     bool in_entity = false;
+    bool neural_row_seen = false;
     RuntimeEntity current;
     int line_no = 1;   // gameplay：错误定位到契约行（其他行型不用）
     while (std::fgets(line, sizeof(line), f)) {
@@ -786,6 +793,46 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
         auto space = text.find(' ');
         const std::string key = space == std::string::npos ? text : text.substr(0, space);
         const std::string rest = space == std::string::npos ? "" : Trim(text.substr(space + 1));
+
+        if (key == "neural_model" && !in_entity) {
+            std::istringstream row(rest);
+            std::string index, digest, policy, extra;
+            if (neural_row_seen || !(row >> std::quoted(index) >> digest >> policy) ||
+                policy != (format_version == 3 ? "required" : "optional") || row >> extra) {
+                std::fprintf(stderr, "[player] invalid neural model dependency at line %d\n", line_no);
+                std::fclose(f);
+                return false;
+            }
+            neural_row_seen = true;
+            auto status = primal::neural::LoadRuntimeModel(
+                std::filesystem::u8path(path).parent_path(), std::filesystem::u8path(index),
+                digest, format_version == 3, out.neural_model);
+            if (status) {
+                using namespace primal::neural;
+                Session probe(out.neural_model->identity().project);
+                status = probe.Prepare(out.neural_model, kCpuDenseBackend);
+                if (status) {
+                    const auto& ports = out.neural_model->signature();
+                    const std::array features{0.5f, 0.5f};
+                    std::array<float, 3> result{};
+                    status = probe.Run({features, ports.input.name, ports.input.schema, 1, 2, 2 * sizeof(float)},
+                                       {result, ports.output.name, ports.output.schema, 1, 3, 3 * sizeof(float)});
+                }
+            }
+            if (!status) {
+                out.neural_model.reset();
+                std::fprintf(stderr, "[player] %s neural model: %s\n", policy.c_str(), status.reason.c_str());
+                if (format_version == 3) {
+                    std::fclose(f);
+                    return false;
+                }
+            } else {
+                const auto& id = out.neural_model->identity();
+                std::fprintf(stderr, "[player] neural model loaded: project=%s asset=%s revision=%llu backend=CPU\n",
+                             id.project.c_str(), id.asset.c_str(), static_cast<unsigned long long>(id.revision));
+            }
+            continue;
+        }
 
         if (key == "entity") {
             in_entity = true;
@@ -1134,6 +1181,12 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
                 current.soft_wind[0] = v[12]; current.soft_wind[1] = v[13]; current.soft_wind[2] = v[14];
             }
         }
+        else if (key == "soft_fallback") {
+            // soft_fallback <policy> — A04 explicit marker; optional after softbody.
+            float v[1];
+            if (ParseFloats(rest, v, 1))
+                current.soft_fallback_policy = static_cast<std::uint32_t>(v[0]);
+        }
         else if (key == "audio") {
             // "audio \"<路径>\" <volume> <loop> <autoplay>"——缺省 1/0/1。
             current.audio_path = ParseQuoted(rest);
@@ -1393,6 +1446,11 @@ bool LoadRuntimeScene(const std::string& path, RuntimeScene& out)
         }
     }
     std::fclose(f);
+
+    if (format_version == 3 && !out.neural_model) {
+        std::fprintf(stderr, "[player] scene v3 requires a validated neural model dependency\n");
+        return false;
+    }
 
     std::stable_sort(out.sequence.events.begin(), out.sequence.events.end(),
         [](const RuntimeSeqEvent& a, const RuntimeSeqEvent& b) { return a.frame < b.frame; });
@@ -2071,9 +2129,18 @@ std::uint32_t InjectScene(RuntimeScene& scene,
             cook.uniform_scale = 1.f;
             cook.fix_flags = e.soft_fix_flags;
             std::uint64_t asset = 0;
+            auto soft_fallback_mark = [&](const char* why) {
+                e.soft_realtime_solve = false;
+                const char* mode = "strict_failed";
+                if (e.soft_fallback_policy == 1) mode = "static_pose";
+                else if (e.soft_fallback_policy == 2) mode = "cached_replay";
+                std::fprintf(stderr,
+                             "[player] softbody fallback mode=%s realtime_solve=0 policy=%u entity='%s' (%s)\n",
+                             mode, e.soft_fallback_policy, e.name.c_str(), why);
+            };
             if (PhysicsSoftLoadClothGridV1(&cook, &asset) == 0 || asset == 0) {
-                std::fprintf(stderr, "[player] softbody cook failed (entity '%s')\n", e.name.c_str());
-                if (strict) return 0;
+                soft_fallback_mark("cook failed");
+                if (strict || e.soft_fallback_policy == 0) return 0;
             } else {
                 SoftBodyDescV1 desc{};
                 desc.size = static_cast<std::uint32_t>(sizeof(SoftBodyDescV1));
@@ -2093,14 +2160,16 @@ std::uint32_t InjectScene(RuntimeScene& scene,
                 std::uint64_t soft = 0;
                 if (PhysicsSoftCreateV1(&desc, &soft) == 0 || soft == 0) {
                     PhysicsSoftReleaseAssetV1(asset);
-                    std::fprintf(stderr, "[player] softbody create failed (entity '%s')\n", e.name.c_str());
-                    if (strict) return 0;
+                    soft_fallback_mark("create failed");
+                    if (strict || e.soft_fallback_policy == 0) return 0;
                 } else {
                     e.soft_asset = asset;
                     e.soft_id = soft;
+                    e.soft_realtime_solve = true;
                     PhysicsSoftSetWindWorldMpsV1(soft, e.soft_wind);
                     run_physics = true;
-                    std::fprintf(stderr, "[player] softbody created (entity '%s' soft=%llu)\n",
+                    std::fprintf(stderr,
+                                 "[player] softbody created mode=live realtime_solve=1 entity='%s' soft=%llu\n",
                                  e.name.c_str(), static_cast<unsigned long long>(soft));
                 }
             }

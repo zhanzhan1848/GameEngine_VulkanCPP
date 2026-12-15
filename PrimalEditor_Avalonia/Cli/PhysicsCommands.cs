@@ -340,16 +340,18 @@ public sealed class PhysicsCommands
 
     [CliCommand("sim.soft.set",
         Description = "更新 SoftBody 文档字段（SB3）。单位：米/秒。" +
-            "可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、config bump。" +
+            "可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、fallbackPolicy（0=strict/1=static_pose/2=cached_replay）、config bump。" +
             "结构字段（damping/friction/iterations）变更会 bump ConfigVersion 并 RematerializeStaleSoftBodies；" +
-            "运行中仅 wind 即时写入原生。返回 rematerialize_removed/created 与 soft_instance_count。" +
-            "单次编辑入 UndoRedo 一条。实体不存在 → NotFound；无 SoftBody → InvalidParams。",
+            "fallbackPolicy 仅文档/导出标记，不触发 rematerialize；运行中仅 wind 即时写入原生。" +
+            "返回 rematerialize_removed/created 与 soft_instance_count。" +
+            "单次编辑入 UndoRedo 一条。实体不存在 → NotFound；无 SoftBody → InvalidParams；fallbackPolicy 越界 → InvalidParams。",
         Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666","windWorldMps":[0,0,3]}""")]
     public object SoftSet(Guid entityGuid,
         double[]? windWorldMps = null,
         double? dampingPerS = null,
         double? friction = null,
-        int? iterations = null)
+        int? iterations = null,
+        uint? fallbackPolicy = null)
     {
         var entity = RequireEntity(entityGuid);
         var soft = entity.GetComponent<SoftBodyComponent>()
@@ -359,6 +361,7 @@ public sealed class PhysicsCommands
         var oldDamping = soft.DampingPerS;
         var oldFriction = soft.Friction;
         var oldIter = soft.Iterations;
+        var oldFallback = soft.FallbackPolicy;
         var oldConfig = soft.ConfigVersion;
 
         var rebuild = false;
@@ -387,6 +390,12 @@ public sealed class PhysicsCommands
             soft.Iterations = (uint)iterations.Value;
             rebuild = true;
         }
+        if (fallbackPolicy.HasValue)
+        {
+            if (fallbackPolicy.Value > 2)
+                throw CliError.InvalidParams("fallbackPolicy 须为 0|1|2（strict|static_pose|cached_replay）");
+            soft.FallbackPolicy = fallbackPolicy.Value;
+        }
 
         if (rebuild)
             soft.ConfigVersion++;
@@ -395,6 +404,7 @@ public sealed class PhysicsCommands
         var newDamping = soft.DampingPerS;
         var newFriction = soft.Friction;
         var newIter = soft.Iterations;
+        var newFallback = soft.FallbackPolicy;
         var newConfig = soft.ConfigVersion;
 
         var worldEditor = RequireWorldEditor();
@@ -423,6 +433,7 @@ public sealed class PhysicsCommands
                 soft.DampingPerS = oldDamping;
                 soft.Friction = oldFriction;
                 soft.Iterations = oldIter;
+                soft.FallbackPolicy = oldFallback;
                 soft.ConfigVersion = oldConfig;
                 if (rebuild)
                     worldEditor.SceneSynchronizer.RematerializeStaleSoftBodies();
@@ -436,6 +447,7 @@ public sealed class PhysicsCommands
                 soft.DampingPerS = newDamping;
                 soft.Friction = newFriction;
                 soft.Iterations = newIter;
+                soft.FallbackPolicy = newFallback;
                 soft.ConfigVersion = newConfig;
                 if (rebuild)
                     worldEditor.SceneSynchronizer.RematerializeStaleSoftBodies();
@@ -458,11 +470,13 @@ public sealed class PhysicsCommands
             damping_per_s = soft.DampingPerS,
             friction = soft.Friction,
             iterations = soft.Iterations,
+            fallback_policy = soft.FallbackPolicy,
         };
     }
 
     [CliCommand("sim.soft.status",
         Description = "查询实体 SoftBody：configured（文档组件）、materialized（原生 soft_id）、" +
+            "fallback_policy/runtime_mode/realtime_solve（A04 回放标记；非 live 时 realtime_solve=false）、" +
             "config_version/applied_config_version、soft_instance_count、" +
             "reset_epoch/completed_step/vertex_count（已物化时）。实体不存在 → NotFound；无组件 → configured:false。",
         Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666"}""")]
@@ -477,6 +491,8 @@ public sealed class PhysicsCommands
         var sync = worldEditor.SceneSynchronizer;
         var materialized = sync.TryGetSoftHandle(entityGuid, out var softId);
         sync.TryGetSoftConfigVersion(entityGuid, out var appliedConfig);
+        var runtimeMode = SoftBodyComponent.ResolveRuntimeMode(materialized, soft.FallbackPolicy);
+        var realtimeSolve = materialized && runtimeMode == "live";
         if (!materialized || !SoftBodyNative.TryGetState(softId, out var st))
         {
             return new
@@ -486,6 +502,9 @@ public sealed class PhysicsCommands
                 materialized = false,
                 version = soft.Version,
                 preset = soft.Preset,
+                fallback_policy = soft.FallbackPolicy,
+                runtime_mode = SoftBodyComponent.ResolveRuntimeMode(false, soft.FallbackPolicy),
+                realtime_solve = false,
                 config_version = soft.ConfigVersion,
                 applied_config_version = appliedConfig,
                 soft_instance_count = sync.SoftInstanceCount,
@@ -500,6 +519,9 @@ public sealed class PhysicsCommands
             soft_id = softId,
             version = soft.Version,
             preset = soft.Preset,
+            fallback_policy = soft.FallbackPolicy,
+            runtime_mode = runtimeMode,
+            realtime_solve = realtimeSolve,
             config_version = soft.ConfigVersion,
             applied_config_version = appliedConfig,
             soft_instance_count = sync.SoftInstanceCount,

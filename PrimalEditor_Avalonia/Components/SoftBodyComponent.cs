@@ -79,6 +79,20 @@ public sealed class SoftBodyComponent : Component
     [JsonPropertyName("FallbackPolicy")]
     public uint FallbackPolicy { get; set; }
 
+    /// <summary>
+    /// A04 runtime mode marker when SoftBody is/isn't materialized.
+    /// live = realtime soft solve; otherwise explicit fallback (never imply live success).
+    /// </summary>
+    public static string ResolveRuntimeMode(bool materialized, uint fallbackPolicy) =>
+        materialized
+            ? "live"
+            : fallbackPolicy switch
+            {
+                1 => "static_pose",
+                2 => "cached_replay",
+                _ => "strict_failed",
+            };
+
     /// <summary>Bumps when document fields change; synchronizer compares for rematerialize.</summary>
     [JsonPropertyName("ConfigVersion")]
     public uint ConfigVersion { get; set; } = 1;

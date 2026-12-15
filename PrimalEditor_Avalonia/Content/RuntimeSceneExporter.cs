@@ -82,7 +82,8 @@ public static class RuntimeSceneExporter
     /// 包相对，目录整体可搬移。已引用资源复制失败会中止发布并保留既有场景包。
     /// </summary>
     public static string? Export(Scene? scene, string? projectDir, bool portable,
-        Sequence.SequenceDocument? sequence = null, string? portableOutputDirectory = null)
+        Sequence.SequenceDocument? sequence = null, string? portableOutputDirectory = null,
+        Project? project = null)
     {
         if (scene == null || string.IsNullOrEmpty(projectDir)) return null;
 
@@ -103,18 +104,20 @@ public static class RuntimeSceneExporter
             ctx = new ExportContext(portable: false, assetsDir: null);
         }
 
-        return WriteScene(scene, projectDir, path, ctx, sequence);
+        var neural = project == null ? null : NeuralModelStore.Publish(project, Path.GetDirectoryName(path)!);
+        return WriteScene(scene, projectDir, path, ctx, sequence, neural: neural);
     }
 
     internal static void ExportWorldMember(Scene scene, string projectDir, string path,
-        IReadOnlyDictionary<Guid, Guid> entityOwners, Sequence.SequenceDocument? sequence, bool isTemplate = false)
+        IReadOnlyDictionary<Guid, Guid> entityOwners, Sequence.SequenceDocument? sequence, bool isTemplate = false,
+        NeuralRuntimeDependency? neural = null)
     {
         var assets = Path.Combine(Path.GetDirectoryName(path)!, PortableAssetsDirName);
-        WriteScene(scene, projectDir, path, new ExportContext(true, assets, entityOwners), sequence, isTemplate);
+        WriteScene(scene, projectDir, path, new ExportContext(true, assets, entityOwners), sequence, isTemplate, neural);
     }
 
     private static string WriteScene(Scene scene, string projectDir, string path, ExportContext ctx,
-        Sequence.SequenceDocument? sequence, bool isTemplate = false)
+        Sequence.SequenceDocument? sequence, bool isTemplate = false, NeuralRuntimeDependency? neural = null)
     {
         // A04: refuse SoftBody topology before any package write so a bad export
         // never overwrites an existing primalrun.
@@ -128,7 +131,9 @@ public static class RuntimeSceneExporter
         }
 
         var sb = ctx.Sb;
-        sb.AppendLine(FormatHeader);
+        sb.AppendLine(neural is { Required: true } ? "# primal-runtime-scene v3" : FormatHeader);
+        if (neural != null)
+            sb.AppendLine($"neural_model \"{neural.IndexPath}\" {neural.IndexSha256} {(neural.Required ? "required" : "optional")}");
         var budgetFile = Path.Combine(projectDir, "Settings", "VisualBudget.json");
         if (!isTemplate && File.Exists(budgetFile))
         {
@@ -427,6 +432,8 @@ public static class RuntimeSceneExporter
                 $"{Fmt(soft.DampingPerS)} {Fmt(soft.Friction)} {Fmt(soft.VertexRadiusM)} " +
                 $"{Fmt(soft.GravityFactor)} {soft.Iterations} " +
                 $"{Fmt(soft.WindWorldMpsX)} {Fmt(soft.WindWorldMpsY)} {Fmt(soft.WindWorldMpsZ)}");
+            // A04: explicit fallback marker (0=strict 1=static_pose 2=cached_replay).
+            sb.AppendLine($"soft_fallback {soft.FallbackPolicy}");
         }
     }
 

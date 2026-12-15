@@ -70,6 +70,15 @@ public sealed class SoftBodySerializerTests
     }
 
     [Fact]
+    public void ResolveRuntimeMode_MarksReplayWithoutClaimingLiveSolve()
+    {
+        Assert.Equal("live", SoftBodyComponent.ResolveRuntimeMode(true, 0));
+        Assert.Equal("strict_failed", SoftBodyComponent.ResolveRuntimeMode(false, 0));
+        Assert.Equal("static_pose", SoftBodyComponent.ResolveRuntimeMode(false, 1));
+        Assert.Equal("cached_replay", SoftBodyComponent.ResolveRuntimeMode(false, 2));
+    }
+
+    [Fact]
     public void Topology_NxNyBelowTwo_IsRefusedWithHint()
     {
         // A04: topology refusal before cook / materialize.

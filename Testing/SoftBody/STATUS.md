@@ -15,7 +15,15 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
-### Tip `b99d8be73192f1fcc1cae119d2395312ff76b4f6` (2026-12-15) — SoftBody SB PASS
+### Tip `e2dc8570cd50cc9d03c4c0c996b5afe54418ad59` (2026-12-15) — SoftBody SB PASS
+
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49499018993
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49499019016
+- PrimalEngine CI: cancelled (tip unchanged / supersede); SoftBody SB green-alone applies
+- Flaky: none soft-body
+- Includes: A04 bad SoftBody package export no-overwrite + STATUS b99d SoftBody SB PASS
+
+### Prior tip `b99d8be73192f1fcc1cae119d2395312ff76b4f6`
 
 - Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49497402008
 - Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49497401826
@@ -69,11 +77,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `b99d8be7` SoftBody SB PASS)
+### SB3 — ABI / C# / CLI / Player (after `e2dc8570` SoftBody SB PASS)
 
-- Signed SoftBody SB through tip `b99d8be7`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only + A04 CLI/topology + WASM SoftBody link
-- This push: A04 export refuses bad SoftBody topology without overwriting existing primalrun + STATUS b99d SoftBody SB PASS
-- Remaining: formal A01 DLL cross-load Create; A03 live Player/prefab; A04 FallbackPolicy replay marker; A05–A06
+- Signed SoftBody SB through tip `e2dc8570`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only + A04 CLI/topology/bad-package no-overwrite + WASM SoftBody link
+- This push: A04 FallbackPolicy soft_fallback export + sim.soft.status runtime_mode/realtime_solve + sim.soft.set fallbackPolicy + Player fallback stderr marker + STATUS e2dc SoftBody SB PASS
+- Remaining: formal A01 DLL cross-load Create; A03 live Player/prefab; A05–A06
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 

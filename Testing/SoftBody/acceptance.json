@@ -323,7 +323,7 @@
       "acceptance": "指出对象、原因和修复动作。坏包不覆盖原件。回放标记清晰，无实时求解成功的误报",
       "document_line": 344,
       "status": "PARTIAL",
-      "notes": "SoftBodyCliTests + TryValidateTopology + SoftBodyNative refuse + RuntimeSceneExporter refuses bad SoftBody topology without overwriting existing primalrun. FallbackPolicy replay marker still open."
+      "notes": "SoftBodyCliTests + TryValidateTopology + bad export no-overwrite + soft_fallback package marker + sim.soft.status runtime_mode/realtime_solve + Player fallback stderr marker. A05–A06 still open."
     },
     {
       "id": "A05",

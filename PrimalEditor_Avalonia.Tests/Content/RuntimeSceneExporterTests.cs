@@ -454,6 +454,21 @@ public sealed class RuntimeSceneExporterTests
         var package = fx.ExportScene(scene);
 
         Assert.Contains("softbody 9 9 0.8 0.8 0.3 0 1 0.1 0.2 0.005 1 7 0 0 3", package);
+        Assert.Contains("soft_fallback 0", package);
+    }
+
+    [Fact]
+    public void Export_WritesSoftFallbackReplayMarker()
+    {
+        using var fx = new Fixture();
+        var scene = new Scene("SoftReplay");
+        var entity = new GameEntity("banner");
+        entity.Components.Add(new Transform());
+        entity.Components.Add(SoftBodyComponent.FromPreset("hanging_sheet"));
+        entity.GetComponent<SoftBodyComponent>()!.FallbackPolicy = 2;
+        scene.Entities.Add(entity);
+        var package = fx.ExportScene(scene);
+        Assert.Contains("soft_fallback 2", package);
     }
 
     [Fact]
