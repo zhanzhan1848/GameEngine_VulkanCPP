@@ -13,6 +13,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -26,6 +27,8 @@ using Clock = sim::RuntimeClock;
 
 constexpr unsigned kSteps = 42;
 enum class Mode { Off, On, Fault };
+
+constexpr float kTurnRadians = 2.f * std::numbers::pi_v<float>;
 
 void Require(bool condition, std::string_view reason) {
     if (!condition) throw std::runtime_error(std::string(reason));
@@ -198,12 +201,30 @@ Replay Run(unsigned hz, Mode mode) {
     ground.layer = sim::layers::kStatic;
     ground.position.y = -0.2f;
     ground.half_extents = {5.f, 0.2f, 5.f};
-    Require(sim::body_create(ground) != 0, "create floor");
+    const auto floorId = sim::body_create(ground);
+    Require(floorId != 0, "create floor");
     sim::body_desc body;
     body.position.y = 0.65f;
     body.half_extents = {0.2f, 0.2f, 0.2f};
     const auto rigid = sim::body_create(body);
     Require(rigid != 0, "create falling body");
+
+    // Use an X-axis hinge at the centre of mass to exercise a genuine
+    // rotation, including the wrap in the public XYZ pose, without contact.
+    sim::body_desc rotor = body;
+    rotor.position = {-2.f, 1.4f, 0.f};
+    rotor.orientation_euler = {std::numbers::pi_v<float> - 0.25f, 0.f, 0.f};
+    const auto rotorId = sim::body_create(rotor);
+    sim::joint_desc hinge;
+    hinge.body_a = floorId;
+    hinge.body_b = rotorId;
+    hinge.world_anchor = rotor.position;
+    hinge.axis = {1.f, 0.f, 0.f};
+    hinge.motor = true;
+    hinge.motor_speed_deg_sec = 150.f;
+    hinge.motor_torque = 10.f;
+    Require(rotorId != 0 && sim::joint_create(hinge) != 0, "create rotating body and motor");
+
     Cloth cloth;
     cloth.Create(8, 0);
     sim::body_desc impact;
@@ -229,7 +250,7 @@ Replay Run(unsigned hz, Mode mode) {
     smokeConfig.highFidelity = false;
     Require(smoke.Initialize(smokeConfig, message), "initialize native smoke field");
 
-    Tracker positions, velocities, clothPoints, waterSurface, waterVelocity, smokeDensity;
+    Tracker positions, velocities, rotation, clothPoints, waterSurface, waterVelocity, smokeDensity;
     Replay result;
     Clock clock;
     double waterStartMass = 0;
@@ -238,6 +259,9 @@ Replay Run(unsigned hz, Mode mode) {
     float smokeFront = 0;
     double worstRigidAngle = 0;
     std::array<float, 3> previousEuler{};
+    float priorRotor = rotor.orientation_euler.x;
+    float unwrappedRotor = priorRotor, rotorTravel = 0;
+    bool rotorWrapped = false;
     float worstDensityError = 0;
     bool hasDensity = false;
     float lastHeight = 0;
@@ -270,6 +294,19 @@ Replay Run(unsigned hz, Mode mode) {
             auto center = Array3(rigidBody.position);
             auto velocity = Array3(rigidBody.linear_velocity);
             auto angles = Array3(rigidBody.orientation_euler);
+            sim::body_transform rotorPose{};
+            Require(sim::body_get_transform(rotorId, rotorPose), "sample rotating body");
+            const auto rotorAngles = Array3(rotorPose.orientation_euler);
+            Require(std::abs(rotorAngles[1]) < 0.01f && std::abs(rotorAngles[2]) < 0.01f,
+                    "rotation left the hinge axis");
+            const float rawRotation = rotorAngles[0] - priorRotor;
+            rotorWrapped |= std::abs(rawRotation) > std::numbers::pi_v<float>;
+            // On a fixed axis this wrapped difference is the shortest
+            // quaternion angle with a sign that preserves the time series.
+            const float delta = std::remainder(rawRotation, kTurnRadians);
+            unwrappedRotor += delta;
+            rotorTravel += std::abs(delta);
+            priorRotor = rotorAngles[0];
             sim::body_transform spherePose{};
             Require(sim::body_get_transform(sphere, spherePose), "sample the cloth impact body");
             // The symmetric drop has no imposed spin. During free fall the
@@ -277,7 +314,7 @@ Replay Run(unsigned hz, Mode mode) {
             if (step > 1 && center[1] > 0.25f) {
                 float angleSquared = 0;
                 for (unsigned axis = 0; axis < 3; ++axis) {
-                    const float difference = std::remainder(angles[axis] - previousEuler[axis], 6.2831853f);
+                    const float difference = std::remainder(angles[axis] - previousEuler[axis], kTurnRadians);
                     angleSquared += difference * difference;
                 }
                 worstRigidAngle = std::max(worstRigidAngle, std::sqrt(double(angleSquared)));
@@ -343,6 +380,9 @@ Replay Run(unsigned hz, Mode mode) {
                                        step, step, step * Clock::StepSeconds};
                 positions.Read(rigidStamp, center, fault);
                 velocities.Read(rigidStamp, velocity, fault);
+                const Stamp rotorStamp{{ObservationDomain::Rigid, rotorId, 1, 1, "jolt-cpu"},
+                                       step, step, step * Clock::StepSeconds};
+                rotation.Read(rotorStamp, {&unwrappedRotor, 1}, fault);
                 const Stamp clothStamp{{ObservationDomain::Cloth, 2, cloth.generation, cloth.topology, "jolt-cpu"},
                                        step, clothStep, clothStep * Clock::StepSeconds};
                 clothPoints.Read(clothStamp, points, fault);
@@ -357,6 +397,7 @@ Replay Run(unsigned hz, Mode mode) {
 
             u64 digest = 14695981039346656037ull;
             Hash(digest, center); Hash(digest, angles); Hash(digest, velocity);
+            Hash(digest, rotorAngles); Hash(digest, Array3(rotorPose.position));
             Hash(digest, Array3(spherePose.position)); Hash(digest, Array3(spherePose.linear_velocity));
             AddHash(digest, rigidBody.sleeping);
             Hash(digest, points);
@@ -388,19 +429,22 @@ Replay Run(unsigned hz, Mode mode) {
     Require(hasDensity && std::isfinite(worstDensityError), "native water density error metric missing");
     Require(smokeMass > 0 && smokeFront > smokeConfig.originMeters[1], "smoke content and front must exist");
     Require(worstRigidAngle < 0.05, "rigid angular replay error");
+    Require(rotorWrapped && rotorTravel > 1.f, "motor must exercise a changing and wrapped pose");
     if (mode != Mode::Off) {
         positions.Report("rigid_position_m", 0.06);
         velocities.Report("rigid_velocity_m_per_s", 1.6);
+        rotation.Report("rigid_hinge_angle_rad", 0.05);
         clothPoints.Report("cloth_position_m", 0.08);
         waterSurface.Report("water_top_surface_m", 0.15);
         waterVelocity.Report("water_mean_velocity_m_per_s", 1.5);
         smokeDensity.Report("smoke_density_kg_per_m3", 0.12);
         Require(clothPoints.rejected >= 3 && waterSurface.rejected >= 1, "invalidate old domain generations");
-        if (mode == Mode::Fault) Require(positions.faults && clothPoints.faults && waterSurface.faults &&
+        if (mode == Mode::Fault) Require(positions.faults && rotation.faults && clothPoints.faults && waterSurface.faults &&
                                         smokeDensity.faults, "all four observers must see injected failure");
     }
     std::cout << "host_hz=" << hz << " rigid_contacts=" << result.contacts
               << " soft_contacts=" << result.softContacts << " rigid_free_fall_angle_rad=" << worstRigidAngle
+              << " rotor_travel_rad=" << rotorTravel << " rotor_wrapped=" << rotorWrapped
               << " water_density_error=" << worstDensityError << " water_surface_m=" << lastHeight
               << " water_seconds=" << result.waterSeconds << " smoke_seconds=" << result.smokeSeconds
               << " smoke_amount_kg=" << smokeMass << " smoke_front_m=" << smokeFront

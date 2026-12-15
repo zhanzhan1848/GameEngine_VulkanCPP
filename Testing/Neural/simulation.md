@@ -17,6 +17,8 @@ host scheduling. The cloth case resets, changes anchors and changes topology wit
 forecasts. Water and smoke pause, accelerate and resume on separate domain clocks. Water
 records mass and the native density error, and compares a fixed-region surface and mean
 velocity. Smoke compares the raw density grid and reports its integrated amount and front.
+The driven rigid hinge travels 1.83 rad about a fixed axis and crosses the pose angle wrap.
+One-step angular RMSE stayed below 2.6×10⁻⁷ rad locally, including injected observer faults.
 
 The Apple M4 Pro native replay matched all step digests and observed 26 rigid and 36
 cloth contacts per run. The observed maximum RMSE across modes was 5.33 mm for rigid
@@ -42,5 +44,4 @@ normal rendered Player shader assets. It verifies that water and smoke native st
 traces are byte-identical with and without observations. The small smoke probes in the
 Player log complement the full-grid headless device comparison above.
 
-Rotating-pose forecasts and a live editor viewport observer remain separate validation
-cases.
+The live editor viewport remains a separate integration case.
