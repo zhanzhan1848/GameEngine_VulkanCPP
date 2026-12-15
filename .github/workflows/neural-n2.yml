@@ -65,3 +65,43 @@ jobs:
             glslangValidator -V "$source" -o "$binary"
             spirv-val "$binary"
           done
+
+  windows-native:
+    name: Native D3D12 and Vulkan baseline with Neural disabled
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    timeout-minutes: 35
+    env:
+      PRIMAL_FRAMEGEN: '0'
+      PRIMAL_NEURAL_NR: '0'
+      PRIMAL_NEURAL_DENOISE: '0'
+      PRIMAL_NEURAL_CAPTURE: '0'
+      PRIMAL_NEURAL_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Initialize native dependencies
+        shell: powershell
+        run: |
+          git submodule update --init --depth 1 -- third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build the D3D12 and Vulkan device baseline
+        shell: powershell
+        run: |
+          $sdk = @()
+          if ($env:PRIMAL_CI_SDK_MODULES) { $sdk += "-DCMAKE_MODULE_PATH=$($env:PRIMAL_CI_SDK_MODULES -replace '\\','/')" }
+          if ($env:PRIMAL_CI_OFFLINE_DEPS) {
+            $deps = $env:PRIMAL_CI_OFFLINE_DEPS -replace '\\','/'
+            if (Test-Path "$deps/agility-sdk/build/native/include/d3d12.h") { $sdk += "-DPRIMAL_D3D12_AGILITY_SDK_DIR=$deps/agility-sdk" }
+            if (Test-Path "$deps/zlib-src/CMakeLists.txt") { $sdk += "-DPRIMAL_ZLIB_SOURCE_DIR=$deps/zlib-src" }
+          }
+          cmake -S . -B neural-native-n2 -G "Visual Studio 17 2022" -A x64 -DENABLE_D3D12=ON -DENABLE_VULKAN=ON -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DPRIMAL_BUILD_PLAYER=OFF -DJPH_USE_DX12=OFF @sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build neural-native-n2 --config Release --parallel 4 --target TestRHIDeviceFactory
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify initialization and teardown on both native APIs
+        shell: powershell
+        run: ctest --test-dir neural-native-n2 -C Release -V --no-tests=error -R '^TestRHIDeviceFactory$'
