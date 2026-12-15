@@ -114,7 +114,8 @@ add_executable(TestNeuralWeights
     ${CMAKE_SOURCE_DIR}/Engine/Graphics/Neural/NeuralWeights.cpp
 )
 target_include_directories(TestNeuralWeights PRIVATE ${CMAKE_SOURCE_DIR})
-add_test(NAME TestNeuralWeights COMMAND TestNeuralWeights)
+add_test(NAME TestNeuralWeights COMMAND TestNeuralWeights
+    "${CMAKE_SOURCE_DIR}/EngineTest/assets/Neural")
 set_target_properties(TestNeuralWeights PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests
 )

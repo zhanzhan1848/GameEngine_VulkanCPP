@@ -7,14 +7,17 @@
  *   2. 失败路径（坏 magic / 截断 / 坏版本 / 层链断裂）必须拒绝；
  *   3. Python 训练器导出的 parity 向量（EngineTest/assets/Neural/
  *      test_parity.bin）：编码级 atol 1e-6，端到端 atol 2e-4（累加顺序差异）。
- *      资产缺失时 SKIP（不 FAIL），保证无资产环境可跑。
+ *      使用显式的样本目录，缺失或不完整的对照样本视为失败。
  */
 #include "Engine/Graphics/Neural/NeuralWeights.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <vector>
@@ -159,35 +162,68 @@ void TestRejects() {
 
     // 层链断裂：layer1.in_dim 改成 5。
     auto broken = good;
-    const size_t l1_in_off = 32 + 4 + 8;   // header+res+layer0 desc = 44
+    const size_t l1_in_off = kPnnHeaderSize + 4 + 12; // header, one resolution, first v1 layer
     broken[l1_in_off] = 5;
     CHECK(!ParsePnn(broken.data(), broken.size(), net, &err), "broken chain must fail");
+    CHECK(err == "pnn: layer chain broken", "broken chain diagnostic");
 
     // 截断 payload。
     CHECK(!ParsePnn(good.data(), good.size() - 8, net, &err), "truncated payload must fail");
 }
 
-void TestParityVectors() {
-    const char* candidates[] = {
-        "Assets/Neural/test_parity.bin",
-        "EngineTest/assets/Neural/test_parity.bin",
-        "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/Neural/test_parity.bin",
-    };
+void TestConvZeroPadding() {
+    NeuralNetwork net;
+    net.input_dim = net.output_dim = 1;
+    net.layers = {{.in_dim = 1, .out_dim = 1, .kind = LayerKind::Conv,
+                   .kernel = 3, .stride = 1, .pad = 1, .b_offset = 9}};
+    net.weights = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 0.0f};
+    constexpr int width = 5;
+    constexpr int height = 3;
+    std::array<float, width * height> input{}, output{}, expected{};
+    std::vector<float> scratch;
+    for (int corner : {0, width - 1, width * (height - 1), width * height - 1}) {
+        input.fill(0);
+        expected.fill(0);
+        input[corner] = 1;
+        for (int k = 0; k < 9; ++k) {
+            const int y = corner / width + 1 - k / 3;
+            const int x = corner % width + 1 - k % 3;
+            if (0 <= y && y < height && 0 <= x && x < width) {
+                expected[y * width + x] = static_cast<float>(k + 1);
+            }
+        }
+        CHECK(ReferenceForwardConv(net, input.data(), width, height, output.data(), scratch),
+              "corner impulse forward");
+        CHECK(output == expected, "corner impulse against independent zero-padding reference");
+    }
+    input.fill(1);
+    expected = {28, 39, 39, 39, 24, 33, 45, 45, 45, 27, 16, 21, 21, 21, 12};
+    CHECK(ReferenceForwardConv(net, input.data(), width, height, output.data(), scratch),
+          "constant field forward");
+    CHECK(output == expected, "constant field against zero-padding sums");
+}
+
+bool ReadFixture(const std::filesystem::path& path, std::vector<std::uint8_t>& bytes) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size <= 0) {
+        CHECK(false, "missing or empty fixture " + path.filename().string());
+        return false;
+    }
+    bytes.resize(static_cast<std::size_t>(size));
+    file.seekg(0);
+    const bool read = static_cast<bool>(
+        file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)));
+    CHECK(read, "reading fixture " + path.filename().string());
+    return read;
+}
+
+void TestParityVectors(const std::filesystem::path& fixtures) {
     std::vector<std::uint8_t> bytes;
-    for (const char* c : candidates) {
-        std::ifstream f(c, std::ios::binary | std::ios::ate);
-        if (!f.is_open()) continue;
-        const std::streamsize size = f.tellg();
-        f.seekg(0);
-        bytes.resize((size_t)size);
-        if (f.read(reinterpret_cast<char*>(bytes.data()), size)) break;
-        bytes.clear();
-    }
-    if (bytes.empty()) {
-        std::cout << "[SKIP] test_parity.bin not found — trained-model parity not checked"
-                  << std::endl;
-        return;
-    }
+    if (!ReadFixture(fixtures / "test_parity.bin", bytes)) return;
+    constexpr std::size_t header_bytes = 5 * sizeof(std::uint32_t);
+    CHECK(bytes.size() >= header_bytes, "MLP parity header");
+    if (bytes.size() < header_bytes) return;
     constexpr std::uint32_t kParityMagic = 0x56504E50;  // "PNPV"
     size_t pos = 0;
     auto rd32 = [&]() {
@@ -202,28 +238,26 @@ void TestParityVectors() {
         pos += 4;
         return v;
     };
-    CHECK(rd32() == kParityMagic, "parity magic");
-    CHECK(rd32() == 1, "parity version");
+    const bool valid_magic = rd32() == kParityMagic;
+    const bool valid_version = rd32() == 1;
+    CHECK(valid_magic && valid_version, "MLP parity magic and version");
+    if (!valid_magic || !valid_version) return;
     const std::uint32_t n = rd32();
     const std::uint32_t in_dim = rd32();
     const std::uint32_t out_dim = rd32();
-    CHECK(n > 0 && in_dim > 0 && out_dim > 0, "parity dims");
-
     NeuralNetwork net;
     std::string err;
-    bool loaded = false;
-    for (const char* c : {"Assets/Neural/test_image.pnn",
-                          "EngineTest/assets/Neural/test_image.pnn",
-                          "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/Neural/"
-                          "test_image.pnn"}) {
-        if ((loaded = LoadPnnFile(c, net, &err))) break;
-    }
-    if (!loaded) {
-        std::cout << "[SKIP] test_image.pnn not found — trained-model parity not checked"
-                  << std::endl;
-        return;
-    }
-    CHECK(net.input_dim == in_dim && net.output_dim == out_dim, "parity dims match net");
+    const auto model = (fixtures / "test_image.pnn").string();
+    const bool loaded = LoadPnnFile(model.c_str(), net, &err);
+    CHECK(loaded, "loading test_image.pnn: " + err);
+    if (!loaded) return;
+    const bool valid_shape = n == 64 && net.input_dim == in_dim && net.output_dim == out_dim;
+    CHECK(valid_shape, "MLP parity sample count and dimensions");
+    if (!valid_shape) return;
+    const std::size_t expected_bytes =
+        header_bytes + n * (std::size_t{2} + in_dim + out_dim) * sizeof(float);
+    CHECK(bytes.size() == expected_bytes, "MLP parity payload size");
+    if (bytes.size() != expected_bytes) return;
 
     std::vector<float> uv(n * 2), enc(n * in_dim), expect(n * out_dim);
     for (std::uint32_t i = 0; i < n * 2; ++i) uv[i] = rdf32();
@@ -234,18 +268,24 @@ void TestParityVectors() {
     std::vector<float> feat(in_dim), scratch, out(out_dim);
     float enc_max_err = 0.0f, fwd_max_err = 0.0f;
     for (std::uint32_t p = 0; p < n; ++p) {
-        HashEncode(net, uv[p * 2], uv[p * 2 + 1], feat.data());
+        if (!HashEncode(net, uv[p * 2], uv[p * 2 + 1], feat.data())) {
+            CHECK(false, "MLP parity encoding");
+            return;
+        }
         for (std::uint32_t i = 0; i < in_dim; ++i) {
             const float e = std::fabs(feat[i] - enc[p * in_dim + i]);
             enc_max_err = std::max(enc_max_err, e);
-            if (e > 1e-6f) ++enc_bad;
+            if (!std::isfinite(e) || e > 1e-6f) ++enc_bad;
         }
         const float uv2[2] = {uv[p * 2], uv[p * 2 + 1]};
-        ReferenceForward(net, uv2, out.data(), scratch);
+        if (!ReferenceForward(net, uv2, out.data(), scratch)) {
+            CHECK(false, "MLP parity forward");
+            return;
+        }
         for (std::uint32_t i = 0; i < out_dim; ++i) {
             const float e = std::fabs(out[i] - expect[p * out_dim + i]);
             fwd_max_err = std::max(e, fwd_max_err);
-            if (e > 2e-4f) ++fwd_bad;
+            if (!std::isfinite(e) || e > 2e-4f) ++fwd_bad;
         }
     }
     std::cout << "[parity] n=" << n << " enc_max_err=" << enc_max_err
@@ -254,46 +294,23 @@ void TestParityVectors() {
     CHECK(fwd_bad == 0, "end-to-end forward parity (atol 2e-4)");
 }
 
-void TestConvParityVectors() {
+void TestConvParityVectors(const std::filesystem::path& fixtures) {
     // denoiser.pnn（v2 conv）+ denoiser_parity.bin：torch 全前向期望，
-    // CPU 参考前向只比较内部像素（边界 clamp ≠ torch zero-pad）。
-    const char* pnn_candidates[] = {
-        "Assets/Neural/denoiser.pnn",
-        "EngineTest/assets/Neural/denoiser.pnn",
-        "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/Neural/denoiser.pnn",
-    };
+    // 保留历史内部像素指标，独立的已知核覆盖边缘和角点。
     NeuralNetwork net;
     std::string err;
-    bool loaded = false;
-    for (const char* c : pnn_candidates) {
-        if ((loaded = LoadPnnFile(c, net, &err))) break;
-    }
-    if (!loaded) {
-        std::cout << "[SKIP] denoiser.pnn not found — conv parity not checked" << std::endl;
-        return;
-    }
+    const auto model = (fixtures / "denoiser.pnn").string();
+    const bool loaded = LoadPnnFile(model.c_str(), net, &err);
+    CHECK(loaded, "loading denoiser.pnn: " + err);
+    if (!loaded) return;
     CHECK(net.version == 2 && net.layers.size() == 4, "denoiser net shape");
     CHECK(net.input_dim == 7 && net.output_dim == 3, "denoiser dims");
 
-    const char* par_candidates[] = {
-        "Assets/Neural/denoiser_parity.bin",
-        "EngineTest/assets/Neural/denoiser_parity.bin",
-        "/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/EngineTest/assets/Neural/denoiser_parity.bin",
-    };
     std::vector<std::uint8_t> bytes;
-    for (const char* c : par_candidates) {
-        std::ifstream f(c, std::ios::binary | std::ios::ate);
-        if (!f.is_open()) continue;
-        const std::streamsize size = f.tellg();
-        f.seekg(0);
-        bytes.resize((size_t)size);
-        if (f.read(reinterpret_cast<char*>(bytes.data()), size)) break;
-        bytes.clear();
-    }
-    if (bytes.empty()) {
-        std::cout << "[SKIP] denoiser_parity.bin not found" << std::endl;
-        return;
-    }
+    if (!ReadFixture(fixtures / "denoiser_parity.bin", bytes)) return;
+    constexpr std::size_t header_bytes = 5 * sizeof(std::uint32_t);
+    CHECK(bytes.size() >= header_bytes, "conv parity header");
+    if (bytes.size() < header_bytes) return;
     size_t pos = 0;
     auto rd32 = [&]() {
         std::uint32_t v;
@@ -301,40 +318,56 @@ void TestConvParityVectors() {
         pos += 4;
         return v;
     };
-    CHECK(rd32() == 0x32504E50, "conv parity magic");   // "PNP2"
+    const bool valid_magic = rd32() == 0x32504E50;   // "PNP2"
+    CHECK(valid_magic, "conv parity magic");
+    if (!valid_magic) return;
     const std::uint32_t ph = rd32(), pw = rd32(), cin = rd32(), cout = rd32();
-    CHECK(ph == 16 && pw == 16 && cin == net.input_dim && cout == net.output_dim,
-          "conv parity dims");
+    const bool valid_shape =
+        ph == 16 && pw == 16 && cin == 7 && cout == 3 &&
+        cin == net.input_dim && cout == net.output_dim;
+    CHECK(valid_shape, "conv parity dims");
+    if (!valid_shape) return;
+    const std::size_t expected_bytes = header_bytes + ph * pw * (cin + cout) * sizeof(float);
+    CHECK(bytes.size() == expected_bytes, "conv parity payload size");
+    if (bytes.size() != expected_bytes) return;
     std::vector<float> in(ph * pw * cin), expect(ph * pw * cout);
     std::memcpy(in.data(), bytes.data() + pos, in.size() * 4);
     pos += in.size() * 4;
     std::memcpy(expect.data(), bytes.data() + pos, expect.size() * 4);
 
     std::vector<float> scratch, out((size_t)cout * ph * pw);
-    CHECK(ReferenceForwardConv(net, in.data(), pw, ph, out.data(), scratch),
-          "conv forward runs");
+    const bool executed = ReferenceForwardConv(net, in.data(), pw, ph, out.data(), scratch);
+    CHECK(executed, "conv forward runs");
+    if (!executed) return;
     float max_err = 0.0f;
+    std::size_t nonfinite = 0;
     for (std::uint32_t y = 1; y < ph - 1; ++y) {
         for (std::uint32_t x = 1; x < pw - 1; ++x) {
             for (std::uint32_t c = 0; c < cout; ++c) {
                 const float got = out[(size_t)c * ph * pw + y * pw + x];
                 const float exp = expect[(size_t)c * ph * pw + y * pw + x];
-                max_err = std::max(max_err, std::fabs(got - exp));
+                const float error = std::fabs(got - exp);
+                if (std::isfinite(error)) max_err = std::max(max_err, error);
+                else ++nonfinite;
             }
         }
     }
-    std::cout << "[conv parity] interior max_err=" << max_err << std::endl;
+    std::cout << "[conv parity] elements=" << (pw - 2) * (ph - 2) * cout
+              << " interior max_err=" << max_err << std::endl;
+    CHECK(nonfinite == 0, "conv parity finite values");
     CHECK(max_err < 2e-4f, "conv parity (atol 2e-4, interior)");
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const std::filesystem::path fixtures = argc == 2 ? argv[1] : "EngineTest/assets/Neural";
     std::cout << "== TestNeuralWeights ==" << std::endl;
     TestSynthetic();
     TestRejects();
-    TestParityVectors();
-    TestConvParityVectors();
+    TestConvZeroPadding();
+    TestParityVectors(fixtures);
+    TestConvParityVectors(fixtures);
     if (g_failures) {
         std::cerr << "FAILED: " << g_failures << " check(s)" << std::endl;
         return 1;
