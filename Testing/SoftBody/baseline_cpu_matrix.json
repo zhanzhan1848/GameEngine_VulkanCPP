@@ -45,7 +45,8 @@
       "UnitSoftBodyDeformFrame"
     ],
     "SB4": [
-      "UnitSoftBodyCpuBaseline"
+      "UnitSoftBodyCpuBaseline",
+      "UnitSoftBodyCpuP02"
     ]
   },
   "sb4_p01_lite": {
@@ -54,5 +55,14 @@
     "ci_defaults": { "warm": 120, "sample": 300 },
     "formal": { "warm": 120, "sample": 1200, "order": "A-B-B-A", "rounds": 3, "p95_delta_ms_candidate": 0.1 },
     "note": "Harness records one variant per build; cross-build A–B delta signed offline / Soft body logs"
+  },
+  "sb4_p02_lite": {
+    "ctest": "UnitSoftBodyCpuP02",
+    "cloths": 4,
+    "grid": "9x9",
+    "modes": ["static_capture", "replay_only", "solve_only", "full_cpu"],
+    "ci_defaults": { "warm": 60, "sample": 120 },
+    "formal": { "solve_p95_ms": 2.0, "expand_pack_p95_ms": 1.0, "build": "Release" },
+    "note": "CPU-only; GPU upload/draw deferred to SB2-G"
   }
 }

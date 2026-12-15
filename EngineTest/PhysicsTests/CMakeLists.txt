@@ -72,3 +72,10 @@ target_include_directories(TestSoftBodyCpuBaseline PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyCpuBaseline PRIVATE Engine)
 add_test(NAME UnitSoftBodyCpuBaseline COMMAND TestSoftBodyCpuBaseline)
+
+# SoftBody SB4 — P02 lite 4-cloth static/replay/solve/full_cpu timings (soft ON).
+add_executable(TestSoftBodyCpuP02 TestSoftBodyCpuP02.cpp)
+target_include_directories(TestSoftBodyCpuP02 PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyCpuP02 PRIVATE Engine)
+add_test(NAME UnitSoftBodyCpuP02 COMMAND TestSoftBodyCpuP02)

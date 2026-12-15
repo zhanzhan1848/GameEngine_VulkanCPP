@@ -62,6 +62,7 @@ ctest --test-dir Darwin/SB1-Metal -R '^UnitSoftBody' --output-on-failure --no-te
 | `a06_ux_checklist.md` | SB3 A06 Soft Body UX 可达/缩放/中文长名/时延记录模板 |
 | `sb4_cpu_baseline.md` | SB4 P01–P05 CPU 基线/容量签署清单（GPU 随 SB2-G） |
 | `UnitSoftBodyCpuBaseline` | SB4 P01 lite：空场 soft OFF / soft ON 无实例 step 计时（`PRIMAL_SOFT_P01_WARM` / `PRIMAL_SOFT_P01_SAMPLE`） |
+| `UnitSoftBodyCpuP02` | SB4 P02 lite：4 布 static/replay/solve/full_cpu（`PRIMAL_SOFT_P02_WARM` / `PRIMAL_SOFT_P02_SAMPLE`） |
 
 ## SB3 editor / Player (optional live)
 

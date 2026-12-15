@@ -29,7 +29,8 @@
 | ID | 状态 | 说明 |
 |---|---|---|
 | P01 | lite landed | `UnitSoftBodyCpuBaseline`；CI warm120/sample300；正式 A–B–B–A×3 / p95Δ≤0.1 ms 待签 |
-| P02–P05 | not started | — |
+| P02 | lite landed | `UnitSoftBodyCpuP02`：4×9×9 布 static_capture / replay_only / solve_only / full_cpu；正式 Release p95 待签 |
+| P03–P05 | not started | — |
 
 ## 非目标（本阶段）
 

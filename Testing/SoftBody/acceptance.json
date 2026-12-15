@@ -373,7 +373,8 @@
       "method": "配置相同材质与可见几何，分别测静态、仅回放、仅求解、完整运行（SB4 先测无渲染的物理与 CPU 展开；`SB2-G` 补测 GPU 上传/绘制与完整帧）。Release 关闭回读和验证层，记录 p50/p95/p99",
       "acceptance": "目标桌面 60 Hz。4 布场景物理增量 p95 ≤2 ms/步、CPU 展开与打包 ≤1 ms/显示帧（SB4 签署）；上传与 GPU 增量 ≤1 ms/帧、完整轻场景 p95 ≤16.67 ms（`SB2-G` 签署）",
       "document_line": 437,
-      "status": "NOT_RUN",
+      "status": "IN_PROGRESS",
+      "lite": "UnitSoftBodyCpuP02 (4×9×9; static_capture/replay_only/solve_only/full_cpu; CI warm60/sample120); formal Release thresholds pending",
       "deferred_graphics_followup": "SB2-G"
     },
     {
