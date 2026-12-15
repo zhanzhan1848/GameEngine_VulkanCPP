@@ -29,6 +29,7 @@ f32 ApplyActivation(Activation act, f32 x) {
     switch (act) {
     case Activation::Relu: return x > 0.0f ? x : 0.0f;
     case Activation::Sigmoid: return 1.0f / (1.0f + std::exp(-x));
+    case Activation::Tanh: return std::tanh(x);
     case Activation::None:
     default: return x;
     }

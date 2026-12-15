@@ -60,6 +60,7 @@ void TestReader(const std::filesystem::path& fixtures) {
              std::tuple{0u, 0u, "bad magic"},
              std::tuple{6u, 0xffffffffu, "invalid hash encoding"},
              std::tuple{9u, 0xffffffffu, "implausible layer dims"},
+             std::tuple{11u, 3u, "unknown activation"},
              std::tuple{11u, 9u, "unknown activation"},
              std::tuple{14u, 0x7f800000u, "non-finite coefficient"}}) {
         rejected = valid;

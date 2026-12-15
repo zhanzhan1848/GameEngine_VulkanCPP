@@ -39,5 +39,6 @@ struct ReferenceMetrics {
 // Read three SI sections at inlet, midpoint and outlet, with 64 equal intervals
 // per section and a zero-gauge outlet. Each row holds x, y, u, v and p.
 Status CheckReferenceField(std::istream& field, ReferenceMetrics& out);
+Status PredictField(std::istream& input, std::span<const u8> model, std::ostream& output);
 
 } // namespace primal::neural::channel

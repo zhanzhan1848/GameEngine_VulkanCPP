@@ -28,3 +28,29 @@ cmake -S Testing/Neural -B neural-tests -DCMAKE_BUILD_TYPE=Release -DPRIMAL_TEST
 cmake --build neural-tests --config Release
 ctest --test-dir neural-tests -C Release --output-on-failure --no-tests=error -R NeuralChannel
 ```
+
+## Trained PINN
+
+Use `predict` with the exported dense v3 model. The points CSV uses the
+same case header and parameter row as the reference file. The data header is
+`x_m,y_m`. Output contains the original SI positions, both velocity
+components in m/s and pressure in Pa.
+
+```sh
+neural-channel-build/neural-channel predict \
+  EngineTest/assets/Neural/PlaneChannel/plane_channel.pnn points.csv
+```
+
+The PyTorch training entry point is
+`python ContentTools/neural/train_plane_channel.py <output-directory> --seed 37`.
+It uses float64 automatic differentiation for continuity, streamwise and
+transverse momentum, and the boundary losses. The separate float32 export
+includes training provenance and PyTorch prediction vectors. The CPU process
+uses the exported weights and the declared coordinate transform.
+
+The independent test compares 33,153 interior points, 514 wall samples and
+three flow sections. The acceptance limits are 1% for relative L2 velocity
+and pressure, 1% for each section flow and the inlet–outlet difference, and
+0.5% of centreline speed for wall and transverse velocity. The training
+fixture has relative L2 velocity error 0.139%, pressure error 0.168% and
+maximum section-flow error 0.023%.

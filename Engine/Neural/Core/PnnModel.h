@@ -14,12 +14,14 @@ using f32 = float;
 
 constexpr u32 kPnnMagic = 0x31574E50;   // "PNW1" little-endian
 constexpr u32 kPnnVersion = 1;
+constexpr u32 kDensePnnVersion = 3;
 constexpr u32 kPnnHeaderSize = 32;
 
 enum class Activation : u8 {
     None = 0,
     Relu = 1,
     Sigmoid = 2,
+    Tanh = 3,
 };
 
 enum class LayerKind : u8 {

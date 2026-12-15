@@ -51,7 +51,9 @@ bool ParsePnn(const u8* data, size_t size, NeuralNetwork& out, std::string* err)
     if (r.Read<u32>() != kPnnMagic) return set_err("pnn: bad magic");
     NeuralNetwork model;
     model.version = r.Read<u32>();
-    if (model.version != 1 && model.version != 2) return set_err("pnn: unsupported version");
+    if (model.version < kPnnVersion || model.version > kDensePnnVersion) {
+        return set_err("pnn: unsupported version");
+    }
     const u32 layer_count = r.Read<u32>();
     const u32 table_count = r.Read<u32>();
     model.input_dim = r.Read<u32>();
@@ -59,6 +61,10 @@ bool ParsePnn(const u8* data, size_t size, NeuralNetwork& out, std::string* err)
     const u32 param_count = r.Read<u32>();
     model.flags = r.Read<u32>();   // v1 reserved; v2 bit 0 is residual_rgb
     if (r.fail) return set_err("pnn: truncated header");
+    const bool denseVersion = model.version == kDensePnnVersion;
+    if (denseVersion && (param_count != 0 || table_count != 0 || model.flags != 0)) {
+        return set_err("pnn: v3 requires identity feature encoding and no transforms");
+    }
 
     if (layer_count == 0 || layer_count > kMaxLayers) return set_err("pnn: bad layer count");
     if (model.input_dim == 0 || model.input_dim > kMaxWidth ||
@@ -104,8 +110,12 @@ bool ParsePnn(const u8* data, size_t size, NeuralNetwork& out, std::string* err)
             r.Skip(4);   // reserved
             if (r.fail) return set_err("pnn: truncated layer desc");
             if (kind > 1) return set_err("pnn: unknown layer kind");
-            if (act > static_cast<u8>(Activation::Sigmoid)) return set_err("pnn: unknown activation");
             d.kind = static_cast<LayerKind>(kind);
+            const auto lastActivation = denseVersion ? Activation::Tanh : Activation::Sigmoid;
+            if (act > static_cast<u8>(lastActivation)) return set_err("pnn: unknown activation");
+            if (denseVersion && (d.kind != LayerKind::Dense || d.flags || d.kernel || d.stride || d.pad)) {
+                return set_err("pnn: v3 layer must be dense with no transforms");
+            }
             d.activation = static_cast<Activation>(act);
         } else {
             d.in_dim = r.Read<u32>();

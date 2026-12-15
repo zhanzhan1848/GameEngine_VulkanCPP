@@ -1,8 +1,10 @@
 #include "PlaneChannel.h"
+#include "Backends/CPU/Backend.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iomanip>
 #include <locale>
 #include <sstream>
 
@@ -33,6 +35,21 @@ bool Contains(const Point& point) {
     return 0 <= point.x && point.x <= kChannel.length && 0 <= point.y && point.y <= kChannel.height;
 }
 
+Status ReadCase(std::istream& stream, Case& result) {
+    std::string header;
+    std::array<double, 6> p{};
+    if (!ReadLine(stream, header) ||
+        header != "plane-channel-steady-v1,H_m,L_m,mu_Pa_s,deltaP_Pa,rho_kg_m3,outletGauge_Pa" ||
+        !ReadNumbers(stream, p)) {
+        return {Error::SchemaMismatch, "expected plane-channel-steady-v1 case in SI units"};
+    }
+    result = {p[0], p[1], p[2], p[3], p[4], p[5]};
+    if (result != kChannel) {
+        return {Error::OutOfRange, "parameters do not match the fixed channel case"};
+    }
+    return {};
+}
+
 } // namespace
 
 ModelSignature Signature() {
@@ -60,16 +77,8 @@ Status CheckReferenceField(std::istream& field, ReferenceMetrics& out) {
     constexpr int intervals = 64;
     constexpr double coordinateTolerance = 1e-10; // absolute metres
     std::string header;
-    std::array<double, 6> parameters{};
-    if (!ReadLine(field, header) ||
-        header != "plane-channel-steady-v1,H_m,L_m,mu_Pa_s,deltaP_Pa,rho_kg_m3,outletGauge_Pa" ||
-        !ReadNumbers(field, parameters)) {
-        return {Error::SchemaMismatch, "expected plane-channel-steady-v1 case in SI units"};
-    }
-    if (Case{parameters[0], parameters[1], parameters[2], parameters[3], parameters[4], parameters[5]}
-        != kChannel) {
-        return {Error::OutOfRange, "reference parameters do not match the fixed channel case"};
-    }
+    Case requested{};
+    if (const auto status = ReadCase(field, requested); !status) return status;
     if (!ReadLine(field, header) || header != "x_m,y_m,u_m_s,v_m_s,p_Pa") {
         return {Error::SchemaMismatch, "expected x/y in metres, velocity in m/s and pressure in Pa"};
     }
@@ -110,6 +119,54 @@ Status CheckReferenceField(std::istream& field, ReferenceMetrics& out) {
         metrics.maxFlowRelativeError > 0.001) {
         return {Error::OutOfRange, "reference profile, gauge pressure or section flow is out of tolerance"};
     }
+    return {};
+}
+
+Status PredictField(std::istream& input, std::span<const u8> bytes, std::ostream& output) {
+    Case requested{};
+    if (const auto status = ReadCase(input, requested); !status) return status;
+    std::string header;
+    if (!ReadLine(input, header) || header != "x_m,y_m") {
+        return {Error::SchemaMismatch, "expected x and y coordinates in metres"};
+    }
+    std::vector<Point> points;
+    while (input >> std::ws && input.peek() != std::char_traits<char>::eof()) {
+        std::array<double, 2> values{};
+        if (!ReadNumbers(input, values)) return {Error::SchemaMismatch, "invalid point row"};
+        const Point point{values[0], values[1]};
+        if (!Contains(point)) return {Error::OutOfRange, "point is outside the channel in SI coordinates"};
+        points.push_back(point);
+    }
+    if (points.empty()) return {Error::SchemaMismatch, "no channel points"};
+
+    std::shared_ptr<const DenseModel> model;
+    const auto signature = Signature();
+    if (const auto status = DenseModel::Load(bytes, {"plane-channel", "fixed-case", 1}, signature, model);
+        !status) return status;
+    Session session("plane-channel");
+    if (const auto status = session.Prepare(model, kCpuDenseBackend); !status) return status;
+    std::vector<float> features;
+    std::vector<float> results(points.size() * signature.output.width);
+    for (std::size_t start = 0; start < points.size(); start += signature.maxBatch) {
+        const auto batch = std::span(points).subspan(start,
+            std::min(signature.maxBatch, points.size() - start));
+        if (const auto status = MakeFeatures(requested, batch, features); !status) return status;
+        const auto in = signature.input;
+        const auto out = signature.output;
+        if (const auto status = session.Run(
+                {features, in.name, in.schema, batch.size(), in.width, in.width * sizeof(float)},
+                {std::span(results).subspan(start * out.width), out.name, out.schema, batch.size(),
+                 out.width, out.width * sizeof(float)}); !status) return status;
+    }
+
+    output.imbue(std::locale::classic());
+    output << "x_m,y_m,u_m_s,v_m_s,p_Pa\n" << std::setprecision(17);
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        output << points[i].x << ',' << points[i].y << ','
+               << results[3 * i] * kCenterSpeed << ',' << results[3 * i + 1] * kCenterSpeed << ','
+               << results[3 * i + 2] * kChannel.pressureDrop + kChannel.outletPressure << '\n';
+    }
+    if (!output) return {Error::BackendFailure, "unable to write prediction field"};
     return {};
 }
 

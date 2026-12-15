@@ -10,3 +10,8 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME NeuralChannelReferenceField
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/verify_channel_field.py"
             "$<TARGET_FILE:neural-channel>")
+add_test(NAME NeuralChannelPinn
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/verify_channel_pinn.py"
+            "$<TARGET_FILE:neural-channel>"
+            "${fixtures}/PlaneChannel/plane_channel.pnn"
+            "${fixtures}/PlaneChannel/plane_channel.json")

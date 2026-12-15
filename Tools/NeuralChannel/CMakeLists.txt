@@ -6,7 +6,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 add_library(PrimalNeuralChannel STATIC PlaneChannel.cpp)
-target_link_libraries(PrimalNeuralChannel PUBLIC PrimalNeuralRuntime)
+target_link_libraries(PrimalNeuralChannel PUBLIC PrimalNeuralCPU)
 target_include_directories(PrimalNeuralChannel PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 primal_neural_precise_fp(PrimalNeuralChannel)
 
