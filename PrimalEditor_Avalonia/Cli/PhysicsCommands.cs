@@ -1,5 +1,6 @@
 using System;
 using Primal.CliFramework;
+using PrimalEditor_Avalonia.Common;
 using PrimalEditor_Avalonia.Components;
 using PrimalEditor_Avalonia.Native;
 using PrimalEditor_Avalonia.ViewModels;
@@ -248,7 +249,7 @@ public sealed class PhysicsCommands
 
     [CliCommand("sim.soft.add",
         Description = "为实体添加 SoftBody 文档组件（SB3）。preset: hanging_sheet|catch_net|custom（缺省 hanging_sheet）。" +
-            "单位：米/秒；仅写入场景文档并 MarkProjectDirty，原生物化随后续同步器/SIM。" +
+            "单位：米/秒；写入场景文档并入 UndoRedo（单条 undo），原生物化随后续同步器/SIM。" +
             "失败：实体不存在 → NotFound；已有 SoftBody → InvalidParams（冲突）；未知 preset → InvalidParams。" +
             "返回 component version 与 preset。",
         Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666","preset":"hanging_sheet"}""")]
@@ -268,12 +269,28 @@ public sealed class PhysicsCommands
             throw CliError.InvalidParams(ex.Message);
         }
 
-        entity.Components.Add(soft);
         var worldEditor = RequireWorldEditor();
+        entity.Components.Add(soft);
         var materialized = false;
         if (NativeEngineBridge.PhysicsIsInitialized())
             materialized = worldEditor.SceneSynchronizer.MaterializeSoftBodies() > 0
                            || worldEditor.SceneSynchronizer.TryGetSoftHandle(entityGuid, out _);
+
+        worldEditor.UndoRedo.Add(new DelegateAction("sim.soft.add",
+            () =>
+            {
+                worldEditor.SceneSynchronizer.DematerializeSoftBody(entityGuid);
+                entity.Components.Remove(soft);
+                worldEditor.MarkProjectDirty();
+            },
+            () =>
+            {
+                if (!entity.Components.Contains(soft))
+                    entity.Components.Add(soft);
+                if (NativeEngineBridge.PhysicsIsInitialized())
+                    worldEditor.SceneSynchronizer.MaterializeSoftBodies();
+                worldEditor.MarkProjectDirty();
+            }));
         worldEditor.MarkProjectDirty();
 
         return new
@@ -289,7 +306,7 @@ public sealed class PhysicsCommands
 
     [CliCommand("sim.soft.remove",
         Description = "移除实体 SoftBody 文档组件（SB3）。不改其他组件。实体不存在 → NotFound；无 SoftBody → InvalidParams。" +
-            "同步拆除原生 soft 实例（若已物化）。",
+            "同步拆除原生 soft 实例（若已物化）。入 UndoRedo（单条 undo 可恢复组件）。",
         Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666"}""")]
     public object SoftRemove(Guid entityGuid)
     {
@@ -299,6 +316,22 @@ public sealed class PhysicsCommands
         var worldEditor = RequireWorldEditor();
         worldEditor.SceneSynchronizer.DematerializeSoftBody(entityGuid);
         entity.Components.Remove(soft);
+
+        worldEditor.UndoRedo.Add(new DelegateAction("sim.soft.remove",
+            () =>
+            {
+                if (!entity.Components.Contains(soft))
+                    entity.Components.Add(soft);
+                if (NativeEngineBridge.PhysicsIsInitialized())
+                    worldEditor.SceneSynchronizer.MaterializeSoftBodies();
+                worldEditor.MarkProjectDirty();
+            },
+            () =>
+            {
+                worldEditor.SceneSynchronizer.DematerializeSoftBody(entityGuid);
+                entity.Components.Remove(soft);
+                worldEditor.MarkProjectDirty();
+            }));
         worldEditor.MarkProjectDirty();
         return new { entityGuid = entityGuid, removed = true };
     }
@@ -307,7 +340,7 @@ public sealed class PhysicsCommands
         Description = "更新 SoftBody 文档字段（SB3）。单位：米/秒。" +
             "可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、config bump。" +
             "结构字段（nx/ny/width/preset）变更会 bump ConfigVersion 并标记需重建；运行中仅 wind 即时写入原生。" +
-            "实体不存在 → NotFound；无 SoftBody → InvalidParams。",
+            "单次编辑入 UndoRedo 一条。实体不存在 → NotFound；无 SoftBody → InvalidParams。",
         Example = """{"entityGuid":"0c9a1d2e-1111-2222-3333-444455556666","windWorldMps":[0,0,3]}""")]
     public object SoftSet(Guid entityGuid,
         double[]? windWorldMps = null,
@@ -318,6 +351,12 @@ public sealed class PhysicsCommands
         var entity = RequireEntity(entityGuid);
         var soft = entity.GetComponent<SoftBodyComponent>()
             ?? throw CliError.InvalidParams($"实体无 SoftBody 组件（guid={entityGuid.ToString().ToLowerInvariant()}）");
+
+        var oldWx = soft.WindWorldMpsX; var oldWy = soft.WindWorldMpsY; var oldWz = soft.WindWorldMpsZ;
+        var oldDamping = soft.DampingPerS;
+        var oldFriction = soft.Friction;
+        var oldIter = soft.Iterations;
+        var oldConfig = soft.ConfigVersion;
 
         var rebuild = false;
         if (windWorldMps != null)
@@ -349,7 +388,19 @@ public sealed class PhysicsCommands
         if (rebuild)
             soft.ConfigVersion++;
 
+        var newWx = soft.WindWorldMpsX; var newWy = soft.WindWorldMpsY; var newWz = soft.WindWorldMpsZ;
+        var newDamping = soft.DampingPerS;
+        var newFriction = soft.Friction;
+        var newIter = soft.Iterations;
+        var newConfig = soft.ConfigVersion;
+
         var worldEditor = RequireWorldEditor();
+        void ApplyWind(float x, float y, float z)
+        {
+            if (worldEditor.SceneSynchronizer.TryGetSoftHandle(entityGuid, out var softId))
+                SoftBodyNative.TrySetWind(softId, x, y, z);
+        }
+
         var windApplied = false;
         if (windWorldMps != null
             && worldEditor.SceneSynchronizer.TryGetSoftHandle(entityGuid, out var softId))
@@ -357,6 +408,28 @@ public sealed class PhysicsCommands
             windApplied = SoftBodyNative.TrySetWind(
                 softId, soft.WindWorldMpsX, soft.WindWorldMpsY, soft.WindWorldMpsZ);
         }
+
+        worldEditor.UndoRedo.Add(new DelegateAction("sim.soft.set",
+            () =>
+            {
+                soft.WindWorldMpsX = oldWx; soft.WindWorldMpsY = oldWy; soft.WindWorldMpsZ = oldWz;
+                soft.DampingPerS = oldDamping;
+                soft.Friction = oldFriction;
+                soft.Iterations = oldIter;
+                soft.ConfigVersion = oldConfig;
+                ApplyWind(oldWx, oldWy, oldWz);
+                worldEditor.MarkProjectDirty();
+            },
+            () =>
+            {
+                soft.WindWorldMpsX = newWx; soft.WindWorldMpsY = newWy; soft.WindWorldMpsZ = newWz;
+                soft.DampingPerS = newDamping;
+                soft.Friction = newFriction;
+                soft.Iterations = newIter;
+                soft.ConfigVersion = newConfig;
+                ApplyWind(newWx, newWy, newWz);
+                worldEditor.MarkProjectDirty();
+            }));
 
         worldEditor.MarkProjectDirty();
         return new

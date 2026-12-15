@@ -1,11 +1,55 @@
+using System;
+using System.Linq;
+using Primal.CliFramework;
 using PrimalEditor_Avalonia.Cli;
+using PrimalEditor_Avalonia.Components;
+using PrimalEditor_Avalonia.Entities;
+using PrimalEditor_Avalonia.GameProject;
+using PrimalEditor_Avalonia.ViewModels;
 using Xunit;
 
 namespace PrimalEditor_Avalonia.Tests.Cli;
 
-/// <summary>SB3 — sim.soft.* CLI without requiring a live EngineDLL soft export.</summary>
-public sealed class SoftBodyCliTests
+/// <summary>
+/// SB3 — sim.soft.* CLI. Caps 查询不依赖 EngineDLL；add/set/remove/undo
+/// 走真实 WorldEditor + UndoRedo（原生桥未加载时物化为 no-op）。
+/// </summary>
+public sealed class SoftBodyCliTests : IDisposable
 {
+    private readonly Project _project;
+    private readonly Scene _scene;
+    private readonly WorldEditorViewModel _worldEditor;
+    private readonly GameEntity _entity;
+
+    public SoftBodyCliTests()
+    {
+        _project = Project.CreateNew("SoftCliTest", "/tmp/soft-cli-test-project");
+        _scene = new Scene("Main");
+        _project.Scenes.Add(_scene);
+        _entity = new GameEntity("Cloth");
+        _entity.Components.Add(new Transform());
+        _scene.Entities.Add(_entity);
+        _worldEditor = new WorldEditorViewModel { Project = _project, ActiveScene = _scene };
+        EditorServices.WorldEditorOverride = _worldEditor;
+    }
+
+    public void Dispose() => EditorServices.WorldEditorOverride = null;
+
+    private static CliRequest Req(string verb, object? params_ = null) => new()
+    {
+        Id = "t",
+        Verb = verb,
+        Params = System.Text.Json.JsonSerializer.SerializeToElement(params_ ?? new { }),
+    };
+
+    private CliResponse Invoke(string verb, object? params_ = null)
+    {
+        var registry = new CliCommandRegistry();
+        registry.Register(new PhysicsCommands());
+        registry.Register(new EntityCommands());
+        return registry.InvokeAsync(Req(verb, params_)).GetAwaiter().GetResult();
+    }
+
     [Fact]
     public void SoftCapabilities_WhenEngineUnloaded_ReturnsAvailableFalse()
     {
@@ -14,5 +58,69 @@ public sealed class SoftBodyCliTests
         var json = System.Text.Json.JsonSerializer.Serialize(result);
         Assert.Contains("\"available\":false", json);
         Assert.Contains("engine_not_loaded", json);
+    }
+
+    [Fact]
+    public void SoftAdd_Remove_Set_EachLandAsOneUndoStep()
+    {
+        var guid = _entity.EntityGuid.Value;
+
+        var add = Invoke("sim.soft.add", new { entityGuid = guid, preset = "hanging_sheet" });
+        Assert.True(add.Ok, add.Error?.Message);
+        Assert.NotNull(_entity.GetComponent<SoftBodyComponent>());
+        Assert.Equal(1, _worldEditor.UndoRedo.UndoStack.Count);
+
+        var set = Invoke("sim.soft.set", new { entityGuid = guid, windWorldMps = new[] { 0.0, 0.0, 3.0 }, dampingPerS = 0.2 });
+        Assert.True(set.Ok, set.Error?.Message);
+        var soft = _entity.GetComponent<SoftBodyComponent>()!;
+        Assert.Equal(3f, soft.WindWorldMpsZ);
+        Assert.Equal(0.2f, soft.DampingPerS);
+        Assert.Equal(2, _worldEditor.UndoRedo.UndoStack.Count);
+
+        // Undo set → wind/damping restored; SoftBody still present
+        var undoSet = Invoke("editor.undo");
+        Assert.True(undoSet.Ok);
+        soft = _entity.GetComponent<SoftBodyComponent>()!;
+        Assert.Equal(0f, soft.WindWorldMpsZ);
+        Assert.NotEqual(0.2f, soft.DampingPerS);
+        Assert.Equal(1, _worldEditor.UndoRedo.UndoStack.Count);
+
+        var remove = Invoke("sim.soft.remove", new { entityGuid = guid });
+        Assert.True(remove.Ok, remove.Error?.Message);
+        Assert.Null(_entity.GetComponent<SoftBodyComponent>());
+        Assert.Equal(2, _worldEditor.UndoRedo.UndoStack.Count);
+
+        // Undo remove → SoftBody restored
+        var undoRemove = Invoke("editor.undo");
+        Assert.True(undoRemove.Ok);
+        Assert.NotNull(_entity.GetComponent<SoftBodyComponent>());
+
+        // Undo add → SoftBody gone
+        var undoAdd = Invoke("editor.undo");
+        Assert.True(undoAdd.Ok);
+        Assert.Null(_entity.GetComponent<SoftBodyComponent>());
+        Assert.Equal(0, _worldEditor.UndoRedo.UndoStack.Count);
+    }
+
+    [Fact]
+    public void SoftAdd_Duplicate_FailsInvalidParams()
+    {
+        var guid = _entity.EntityGuid.Value;
+        Assert.True(Invoke("sim.soft.add", new { entityGuid = guid }).Ok);
+        var dup = Invoke("sim.soft.add", new { entityGuid = guid });
+        Assert.False(dup.Ok);
+        Assert.Equal(CliErrorCodes.InvalidParams, dup.Error!.Code);
+    }
+
+    [Fact]
+    public void SoftAdd_UnknownPreset_FailsInvalidParams()
+    {
+        var response = Invoke("sim.soft.add", new
+        {
+            entityGuid = _entity.EntityGuid.Value,
+            preset = "rope",
+        });
+        Assert.False(response.Ok);
+        Assert.Equal(CliErrorCodes.InvalidParams, response.Error!.Code);
     }
 }

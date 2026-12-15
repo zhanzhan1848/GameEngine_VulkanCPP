@@ -302,7 +302,8 @@
       "method": "UI 与 CLI 各创建同一配置，编辑、撤销、重做、保存、关闭并重开。重复物化和同 GUID 刷新",
       "acceptance": "规范化配置、引用与单位一致，旧项目可读。单次编辑只占一条撤销，运行帧不污染场景，实例数量正确",
       "document_line": 342,
-      "status": "NOT_RUN"
+      "status": "PARTIAL",
+      "notes": "CLI sim.soft.add/remove/set each one UndoRedo step + SoftBodyCliTests; SoftBodySerializerTests scene round-trip. UI/save-reopen/materialize count and dual-path UI still open."
     },
     {
       "id": "A03",

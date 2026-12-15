@@ -15,13 +15,17 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
-### Tip `b4d84470abffc0c013ee9461ece7acbfa6483515` (2026-12-15) — FULL PASS
+### Tip `041c28b6b471d9fee576cf95d0d06038bc505423` (2026-12-15) — FULL PASS
 
-- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49404199123
-- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49404199006
-- PrimalEngine CI: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49404199041
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49421618600
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49421618765
+- PrimalEngine CI: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49421618694
 - Flaky: none on soft-body gates; CLI Framework succeeded (macOS smoke skipped)
-- Includes: SoftBodyAbiV1 + PhysicsSoft* + `UnitSoftBodyAbi`
+- Includes: SB3 stack on tip (`sim.soft.*`, SoftBodyComponent, synchronizer, Player softbody)
+
+### Prior tip `b4d84470abffc0c013ee9461ece7acbfa6483515`
+
+- Soft body SB0/SB1 + PrimalEngine FULL PASS (SoftBodyAbiV1 + PhysicsSoft* + `UnitSoftBodyAbi`)
 
 ### Prior tip `b8c99ccef698c68dc3271e0fa26b0cb2cf24d6fe`
 
@@ -33,17 +37,15 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (pushing after `b4d84470` PASS)
+### SB3 — ABI / C# / CLI / Player (pushing after `041c28b6` PASS)
 
-- Landed on tip `b4d84470`: SoftBodyAbiV1 + EngineDLL Soft exports + C# mirrors + `UnitSoftBodyAbi`
-- Stacking after PASS (this push):
-  - `sim.soft.capabilities` / `add` / `remove` / `set` / `status` / `reset` + schema snapshot
-  - `SoftBodyComponent` + Serializer/registry/`SoftBodySerializerTests`
-  - SceneRuntimeSynchronizer soft materialize on Sync/SyncEntity/`sim.play`
-  - Player `softbody` runtime line + parse/create/`any_physics`
-- Local (held for tip 041c28b6 CI): Engine SoftBody component bit + AddEntitySoftBody*V1
-- Local (held): editor materialize binds via AddEntitySoftBodyV1; A01 Engine Create/GetState in UnitSoftBodyAbi
-- Remaining: formal A01 DLL cross-load Create; A02–A06 full
+- Signed on tip `041c28b6`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody
+- This push (after PASS):
+  - Engine SoftBody component bit + `AddEntitySoftBody*V1`
+  - Editor materialize binds via `AddEntitySoftBodyV1`
+  - A01 Engine Create/GetState in `UnitSoftBodyAbi`
+  - `sim.soft.add/remove/set` UndoRedo + SoftBodyCliTests (A02 lite)
+- Remaining: formal A01 DLL cross-load Create; A02 save/reopen + A03–A06 full
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 
