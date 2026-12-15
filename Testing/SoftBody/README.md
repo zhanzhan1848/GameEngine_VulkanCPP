@@ -68,4 +68,6 @@ PRIMAL_OPEN_PROJECT=$PWD/projects_test/TestProject_01/TestProject_01.primal \
 python3 Testing/SoftBody/verify_editor_player.py
 python3 Testing/SoftBody/verify_editor_player.py --require-editor   # FAIL if no editor
 python3 Testing/SoftBody/verify_editor_player.py --skip-player      # document undo only
+python3 Testing/SoftBody/verify_editor_player.py --package-only     # softbody line + package layout
+# Optional: PRIMAL_PLAYER=/path/to/PrimalPlayer for headless A03
 ```

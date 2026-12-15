@@ -23,6 +23,60 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PRIMAL = ROOT / "scripts" / "primal.sh"
 
+# softbody <nx ny width height density rest_plane fix_flags
+#          damping friction vradius gfactor iters wx wy wz>  — 15 floats
+SOFTBODY_LINE = "softbody 8 8 1.0 1.0 0.3 0 1 0.1 0.2 0.005 1.0 5 0 0 0"
+
+
+def find_player() -> Path | None:
+    candidates = [
+        ROOT / "Darwin" / "Debug" / "PrimalPlayer",
+        ROOT / "Darwin" / "DebugEditor" / "PrimalPlayer",
+        ROOT / "Darwin" / "SB1-Metal" / "artifacts" / "Debug" / "PrimalPlayer",
+        ROOT / "Darwin" / "SB0-Metal" / "artifacts" / "Debug" / "PrimalPlayer",
+        ROOT / "WASM" / "PrimalPlayer",
+    ]
+    env = os.environ.get("PRIMAL_PLAYER")
+    if env:
+        candidates.insert(0, Path(env))
+    for p in candidates:
+        if p.is_file():
+            return p
+    # Last resort: any Darwin/*/PrimalPlayer or artifacts/Debug/PrimalPlayer
+    for p in ROOT.glob("Darwin/**/PrimalPlayer"):
+        if p.is_file():
+            return p
+    return None
+
+
+def write_soft_package(root: Path) -> Path:
+    scene = root / "cloth.primalrun"
+    scene.write_text(
+        "# primal-runtime-scene v2\n"
+        'scene "SoftCloth"\n'
+        "entity\n"
+        'name "Cloth"\n'
+        "pos 0 1 0\n"
+        f"{SOFTBODY_LINE}\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    world = root / "project.primalworld"
+    world.write_text(
+        "# primal-runtime-world v1\n"
+        "project softbody-verify\n"
+        "entry SoftCloth\n"
+        f'scene SoftCloth "{scene.name}"\n',
+        encoding="utf-8",
+    )
+    # Validate softbody line contract offline (15 numeric fields after key).
+    parts = SOFTBODY_LINE.split()
+    if parts[0] != "softbody" or len(parts) != 16:
+        raise ValueError(f"softbody line must be key + 15 fields, got {parts!r}")
+    for tok in parts[1:]:
+        float(tok)
+    return world
+
 
 def run_primal(*args: str) -> tuple[int, dict | None, str]:
     env = os.environ.copy()
@@ -62,7 +116,22 @@ def main() -> int:
         action="store_true",
         help="Skip independent Player package probe (A03)",
     )
+    ap.add_argument(
+        "--package-only",
+        action="store_true",
+        help="Only write/validate softbody package layout (no editor/Player)",
+    )
     args = ap.parse_args()
+
+    if args.package_only:
+        with tempfile.TemporaryDirectory(prefix="softbody-pkg-") as tmp:
+            world = write_soft_package(Path(tmp))
+            return result(
+                "PASS",
+                phase="A03_package_layout_offline",
+                world=str(world),
+                softbody_line=SOFTBODY_LINE,
+            )
 
     if not PRIMAL.is_file():
         return result("BLOCKED", reason="scripts/primal.sh missing")
@@ -151,42 +220,23 @@ def main() -> int:
     if args.skip_player:
         return result("PASS", phase="A02_cli_undo_native_caps", notes=notes, entityGuid=guid)
 
-    # A03 Player: require packaged softbody line probe via primal-build / player if present.
-    player = ROOT / "Darwin" / "Debug" / "PrimalPlayer"
-    if not player.is_file():
-        player = ROOT / "Darwin" / "SB1-Metal" / "artifacts" / "Debug" / "PrimalPlayer"
-    if not player.is_file():
+    # A03 Player: packaged softbody line + optional headless Player.
+    player = find_player()
+    if player is None:
+        with tempfile.TemporaryDirectory(prefix="softbody-pkg-") as tmp:
+            world = write_soft_package(Path(tmp))
+            notes["package_world"] = str(world)
+            notes["package_layout"] = "PASS"
         return result(
             "NOT_RUN",
-            reason="PrimalPlayer binary missing; A02 CLI undo PASS",
+            reason="PrimalPlayer binary missing; A02 CLI undo + package layout ok",
             missing_evidence=["player_binary"],
             notes=notes,
             entityGuid=guid,
         )
 
     with tempfile.TemporaryDirectory(prefix="softbody-a03-") as tmp:
-        # Minimal runtime scene with softbody line (matches Player parse contract).
-        scene = Path(tmp) / "cloth.primalrun"
-        scene.write_text(
-            "# primal-runtime-scene v2\n"
-            'scene "SoftCloth"\n'
-            "entity\n"
-            'name "Cloth"\n'
-            "pos 0 1 0\n"
-            # softbody <nx ny width height density rest_plane fix_flags
-            #          damping friction vradius gfactor iters wx wy wz>
-            "softbody 8 8 1.0 1.0 0.3 0 1 0.1 0.2 0.005 1.0 5 0 0 0\n"
-            "end\n",
-            encoding="utf-8",
-        )
-        world = Path(tmp) / "project.primalworld"
-        world.write_text(
-            "# primal-runtime-world v1\n"
-            "project softbody-verify\n"
-            "entry SoftCloth\n"
-            f'scene SoftCloth "{scene.name}"\n',
-            encoding="utf-8",
-        )
+        world = write_soft_package(Path(tmp))
         try:
             proc = subprocess.run(
                 [
@@ -209,6 +259,7 @@ def main() -> int:
                 missing_evidence=["player_exec"],
                 notes=notes,
             )
+        notes["player"] = str(player)
         notes["player_exit"] = proc.returncode
         notes["player_stderr_tail"] = (proc.stderr or "")[-800:]
         if proc.returncode != 0:
