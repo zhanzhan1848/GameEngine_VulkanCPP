@@ -54,10 +54,16 @@ jobs:
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
           bash scripts/ci_meshopt_fallback.sh
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev
+          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev spirv-tools mesa-vulkan-drivers
       - name: Build actual rigid, cloth, water and smoke solvers
         run: |
-          cmake -S . -B neural-native -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON -DPRIMAL_ENABLE_SOFT_BODY=ON -DPRIMAL_BUILD_PLAYER=OFF
+          cmake -S . -B neural-native -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON -DPRIMAL_ENABLE_SOFT_BODY=ON -DPRIMAL_BUILD_PLAYER=OFF -DPRIMAL_TEST_NEURAL_FLUID_GPU=ON
           cmake --build neural-native --parallel 4 --target neural-simulation
       - name: Compare solver commits with the observer enabled, disabled and faulted
         run: ctest --test-dir neural-native -C Release -V --no-tests=error -R "^NeuralNativeReadOnly$"
+      - name: Verify fluid backend switching with software Vulkan
+        shell: bash
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test -f "${icds[0]}"
+          VK_DRIVER_FILES="${icds[0]}" VK_ICD_FILENAMES="${icds[0]}" ctest --test-dir neural-native -C Release -V --no-tests=error -R "^NeuralFluidDeviceReadOnly$"

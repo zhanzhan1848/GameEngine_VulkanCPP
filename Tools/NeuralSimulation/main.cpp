@@ -408,7 +408,7 @@ Replay Run(unsigned hz, Mode mode) {
     return result;
 }
 
-void CompareFluidDevices() {
+void CompareFluidDevices(std::string_view backend) {
     namespace rhi = primal::graphics::rhi;
     rhi::DeviceDesc descriptor{};
 #if defined(__APPLE__)
@@ -418,6 +418,10 @@ void CompareFluidDevices() {
 #else
     descriptor.platform = rhi::RHIPlatform::Vulkan;
 #endif
+    if (backend == "vulkan") descriptor.platform = rhi::RHIPlatform::Vulkan;
+    else if (backend == "metal") descriptor.platform = rhi::RHIPlatform::Metal;
+    else if (backend == "d3d12") descriptor.platform = rhi::RHIPlatform::D3D12;
+    else Require(backend.empty(), "expected metal, d3d12 or vulkan");
     std::unique_ptr<rhi::RHIDeviceBase, decltype(&rhi::DestroyRHIDevice)>
         device(rhi::CreateRHIDevice(descriptor), &rhi::DestroyRHIDevice);
     Require(device != nullptr, "GPU device unavailable for water and smoke qualification");
@@ -519,11 +523,11 @@ void CompareFluidDevices() {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 2 && std::string_view(argv[1]) == "--device") {
-            CompareFluidDevices();
+        if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--device") {
+            CompareFluidDevices(argc == 3 ? argv[2] : "");
             return 0;
         }
-        Require(argc == 1, "Usage: neural-simulation [--device]");
+        Require(argc == 1, "Usage: neural-simulation [--device [metal|d3d12|vulkan]]");
         const auto baseline = Run(0, Mode::Off);
         Require(baseline.contacts > 0 && baseline.softContacts > 0 && baseline.fluidFallbacks > 0,
                 "exercise actual rigid and cloth contact and fluid fallback");
