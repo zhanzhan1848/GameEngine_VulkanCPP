@@ -60,6 +60,7 @@ ctest --test-dir Darwin/SB1-Metal -R '^UnitSoftBody' --output-on-failure --no-te
 | `verify_editor_player.py` | SB3 A02–A04 lite: live `sim.soft.*` + optional Player; exits 2/`NOT_RUN` without evidence |
 | `a05_precheck.md` | SB3 A05 无材质逻辑预检脚本与记录模板（正式材质签收随 SB2-G） |
 | `a06_ux_checklist.md` | SB3 A06 Soft Body UX 可达/缩放/中文长名/时延记录模板 |
+| `sb4_cpu_baseline.md` | SB4 P01–P05 CPU 基线/容量签署清单（GPU 随 SB2-G） |
 
 ## SB3 editor / Player (optional live)
 

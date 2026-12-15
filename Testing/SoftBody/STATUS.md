@@ -25,7 +25,15 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Soft body SB1 success; Soft body SB0 + PrimalEngine cancelled by neural tip-churn before both SB succeeded; SoftBody SB green-alone does not apply
 - SoftBody stack still on ancestor; re-prove on next SoftBody-only tip
 
-### Tip `871a936a8a1dda8ca4e9d96ffbb6b75ab9013c69` (2026-12-15) — SoftBody SB PASS
+### Tip `edce82e2aa93d083fe51cc3d8e92f702c2b04735` (2026-12-15) — SoftBody Soft body PASS
+
+- Soft body (unified soft-body.yml): success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49510942808
+- Soft body SB0/SB1: not run on this tip (disabled at accept; SoftBody gate proven via unified Soft body)
+- PrimalEngine CI: not run (SoftBody-only paths)
+- Flaky: none soft-body
+- Includes: dual SoftBody isolation tests + Soft body SB workflow re-enable follow-up after tip 49205 SoftBody CI unproven
+
+### Prior tip `871a936a8a1dda8ca4e9d96ffbb6b75ab9013c69`
 
 - Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49507186977
 - Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49507186973
@@ -43,7 +51,6 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ### Prior tip `982fea5e130b9eb9d7f531adfdf824280b044eb3`
 
-### Tip `982fea5e130b9eb9d7f531adfdf824280b044eb3` (2026-12-15) — SoftBody SB PASS
 
 - Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49502277043
 - Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49502277101
@@ -121,13 +128,12 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `871a936a` SoftBody SB PASS; tip `49205ff0` SoftBody CI unproven)
+### SB3 — ABI / C# / CLI / Player (after `edce82e2` Soft body PASS)
 
-- Signed SoftBody SB through tip `871a936a`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01–A04 + A05/A06 checklists + WASM SoftBody link
-- Tip `49205ff0` SoftBody CI unproven (SB0 cancelled by neural tip-churn; SB1 alone insufficient)
-- This push: dual SoftBody isolation tests (CLI + rematerialize) + re-queue SoftBody CI
-- Soft body SB0/SB1 workflows were disabled_manually on GitHub; re-enabled for SoftBody re-prove
-- Remaining: formal A01 DLL cross-load Create; A03 live headless Player (Metal toolchain / neural dirty tree blocked); A05 three-tester execution; A06 timed UX matrix execution
+- Signed SoftBody Soft body through tip `edce82e2` (unified soft-body.yml): SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01–A04 + A05/A06 checklists + dual-instance isolation + WASM SoftBody link
+- SoftBody CI gate is now Soft body (soft-body.yml); Soft body SB0/SB1 legacy workflows optional/disabled at times
+- This push: STATUS edce Soft body PASS; next SoftBody-only SB4 CPU baseline prep (P01–P05) / remaining SB3 A01·A03 Metal blockers
+- Remaining SB3: formal A01 DLL cross-load Create; A03 live headless Player (Metal toolchain blocked); A05 three-tester execution; A06 timed UX matrix execution
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 
@@ -149,6 +155,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Soft-body + PrimalEngine FULL PASS on tip `b8c99cce`
 - Goal remaining: formal R01 freezes / richer F3 fixtures; optional soft-body-sb2 workflow split
 
+### SB4 — CPU baseline (after Soft body PASS on `edce82e2`)
+
+- Checklist: `sb4_cpu_baseline.md` (P01–P05 CPU only)
+- Remaining: implement/run matrix + SoftBody Soft body CI evidence
+
 ## Not started
 
-SB4, SB2-G, SB5, SB6, SB7
+SB2-G, SB5, SB6, SB7
