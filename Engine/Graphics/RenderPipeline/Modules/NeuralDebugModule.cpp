@@ -141,7 +141,7 @@ bool NeuralDebugModule::Initialize(RHIDeviceBase* device, u32 render_width, u32 
         const std::vector<u8> bytes = isVk ? LoadNeuralBytecode(device, vk_name)
                                            : LoadNeuralBytecode(device, mtl_stem);
         if (bytes.empty()) return handles::INVALID_SHADER;
-        return device->CreateShader(bytes.data(), bytes.size(), stage, entry);
+        return device->CreateShader(bytes.data(), bytes.size(), stage, isVk ? "main" : entry);
     };
     ShaderHandle infer_cs = make_shader("MLPInfer.comp.spv", "MLPInferDebug",
                                         ShaderStage::Compute, "neural_mlp_infer");

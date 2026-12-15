@@ -14,12 +14,16 @@
 
 #include <string>
 
+#include "../../Neural/Backends/MLX/ShimLibrary.h"
+
 #include "Graphics/Neural/NeuralWeights.h"   // f32/u32 基础类型（同 NeuralMLXBackend）
 
 namespace primal::graphics::neural {
 
 class NeuralFrameGenBackend {
 public:
+    ~NeuralFrameGenBackend() { Shutdown(); }
+
     /// 加载 shim 动态库并创建 FrameGenerator。路径为空按默认候选探测。
     bool Initialize(const std::string& weights_path = {},
                     const std::string& dylib_path = {}, std::string* err = nullptr);
@@ -36,10 +40,9 @@ public:
     static std::string FindWeights();
 
 private:
-    void* dylib_ = nullptr;
+    primal::neural::ShimLibrary library_;
     void* model_ = nullptr;
     std::string weights_path_;
-    std::string dylib_path_;
 
     using FnCreate = void* (*)(const char*, char*, std::int32_t);
     using FnDestroy = void (*)(void*);

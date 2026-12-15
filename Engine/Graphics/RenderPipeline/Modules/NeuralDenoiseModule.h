@@ -66,7 +66,9 @@ private:
         rhi::handles::INVALID_RESOURCE, rhi::handles::INVALID_RESOURCE,
         rhi::handles::INVALID_RESOURCE};
     bool mlx_pending_[3] = {false, false, false};
-    bool mlx_slot_done_[3] = {false, false, false};
+    bool mlx_submitted_[3] = {};
+    u64 mlx_serial_[3] = {};
+    u64 mlx_uploaded_ = 0;
     std::vector<f32> mlx_in_;
     std::vector<f32> mlx_out_;
     std::string mlx_infer_err_;   // 首次推理失败只报一次
@@ -78,6 +80,8 @@ private:
     rhi::ResourceHandle pack_p1_{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle denoised_{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle dummy_tex_{rhi::handles::INVALID_RESOURCE};
+    rhi::ResourceHandle dummy_output_{rhi::handles::INVALID_RESOURCE};
+    bool textures_initialized_ = false;
 
     rhi::ResourceHandle weights_buf_{rhi::handles::INVALID_RESOURCE};
     u32 weights_float_count_ = 0;

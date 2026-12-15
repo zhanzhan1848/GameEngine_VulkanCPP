@@ -5704,6 +5704,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             capIn.render_height = target_height_ > 0 ? target_height_ : render_height_;
             capIn.current_buffer_index = static_cast<u32>(frameCount_);
             capIn.camera_cut = camera_cut_this_frame_;
+            capIn.source_frame = frameCount_;
             neural_capture_module_->AddPass(graph, capIn);
         }
  
@@ -5715,7 +5716,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             dnIn.gbuffer_normal = spNormal;
             dnIn.render_width = target_width_ > 0 ? target_width_ : render_width_;
             dnIn.render_height = target_height_ > 0 ? target_height_ : render_height_;
-            dnIn.current_buffer_index = static_cast<u32>(frameCount_);
+            dnIn.current_buffer_index = cbIdx;
             neural_denoise_module_->AddPass(graph, dnIn);
         }
         // NR transformer 推理（PRIMAL_NEURAL_NR 门控；与降噪共用 SPGI 输出口）。
@@ -5726,7 +5727,8 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             nrIn.gbuffer_normal = spNormal;
             nrIn.render_width = target_width_ > 0 ? target_width_ : render_width_;
             nrIn.render_height = target_height_ > 0 ? target_height_ : render_height_;
-            nrIn.current_buffer_index = static_cast<u32>(frameCount_);
+            nrIn.current_buffer_index = cbIdx;
+            nrIn.camera_cut = camera_cut_this_frame_;
             neural_nr_module_->AddPass(graph, nrIn);
         }
     }
@@ -6484,14 +6486,11 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
             fgIn.render_width = blitIn.render_width;
             fgIn.render_height = blitIn.render_height;
             fgIn.current_buffer_index = cbIdx;
-            fgIn.input_is_hdr = false;
             fgIn.present_interpolated = framegen_present_;
-            neural_framegen_module_->AddPass(graph, fgIn);
-            if (framegen_present_ && neural_framegen_module_->PresentReady()) {
-                blitIn.input_rg = graph.ImportTexture(
-                    "FrameGenPresent", neural_framegen_module_->OutputTexture(),
-                    neural_framegen_module_->OutputDesc(),
-                    rhi::ResourceState::ShaderResource);
+            fgIn.camera_cut = camera_cut_this_frame_;
+            const auto candidate = neural_framegen_module_->AddPass(graph, fgIn);
+            if (candidate.IsValid()) {
+                blitIn.input_rg = candidate;
                 blitIn.input_tex = handles::INVALID_RESOURCE;
             }
         }
@@ -8657,6 +8656,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
                 capIn.render_height = target_height_ > 0 ? target_height_ : render_height_;
                 capIn.current_buffer_index = cbIdx;
                 capIn.camera_cut = camera_cut_this_frame_;
+                capIn.source_frame = frameCount_;
                 neural_capture_module_->AddPass(graph, capIn);
             }
  
@@ -8680,6 +8680,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
                 nrIn.render_width = target_width_ > 0 ? target_width_ : render_width_;
                 nrIn.render_height = target_height_ > 0 ? target_height_ : render_height_;
                 nrIn.current_buffer_index = cbIdx;
+                nrIn.camera_cut = camera_cut_this_frame_;
                 neural_nr_module_->AddPass(graph, nrIn);
             }
         }
@@ -9535,14 +9536,11 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             fgIn.render_width = blitIn.render_width;
             fgIn.render_height = blitIn.render_height;
             fgIn.current_buffer_index = cbIdx;
-            fgIn.input_is_hdr = false;
             fgIn.present_interpolated = framegen_present_;
-            neural_framegen_module_->AddPass(graph, fgIn);
-            if (framegen_present_ && neural_framegen_module_->PresentReady()) {
-                blitIn.input_rg = graph.ImportTexture(
-                    "FrameGenPresent", neural_framegen_module_->OutputTexture(),
-                    neural_framegen_module_->OutputDesc(),
-                    rhi::ResourceState::ShaderResource);
+            fgIn.camera_cut = camera_cut_this_frame_;
+            const auto candidate = neural_framegen_module_->AddPass(graph, fgIn);
+            if (candidate.IsValid()) {
+                blitIn.input_rg = candidate;
                 blitIn.input_tex = handles::INVALID_RESOURCE;
             }
         }
@@ -9725,14 +9723,11 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             fgIn.render_width = blitIn.render_width;
             fgIn.render_height = blitIn.render_height;
             fgIn.current_buffer_index = cbIdx;
-            fgIn.input_is_hdr = false;
             fgIn.present_interpolated = framegen_present_;
-            neural_framegen_module_->AddPass(graph, fgIn);
-            if (framegen_present_ && neural_framegen_module_->PresentReady()) {
-                blitIn.input_rg = graph.ImportTexture(
-                    "FrameGenPresent", neural_framegen_module_->OutputTexture(),
-                    neural_framegen_module_->OutputDesc(),
-                    rhi::ResourceState::ShaderResource);
+            fgIn.camera_cut = camera_cut_this_frame_;
+            const auto candidate = neural_framegen_module_->AddPass(graph, fgIn);
+            if (candidate.IsValid()) {
+                blitIn.input_rg = candidate;
                 blitIn.input_tex = handles::INVALID_RESOURCE;
             }
         }

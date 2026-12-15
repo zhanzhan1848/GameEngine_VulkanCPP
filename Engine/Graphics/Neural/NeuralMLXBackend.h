@@ -20,12 +20,16 @@
 
 #include <string>
 
+#include "../../Neural/Backends/MLX/ShimLibrary.h"
+
 #include "Graphics/Neural/NeuralWeights.h"
 
 namespace primal::graphics::neural {
 
 class NeuralMLXBackend {
 public:
+    ~NeuralMLXBackend() { Shutdown(); }
+
     /// 加载 shim 动态库并创建模型。dylib_path 为空按默认候选探测；
     /// weights_path 为空按默认候选探测。失败返回 false（原因写入 err）。
     bool Initialize(const std::string& weights_path = {},
@@ -41,7 +45,7 @@ public:
     u32 InputDim() const { return input_dim_; }
     u32 OutputDim() const { return output_dim_; }
     const std::string& LoadedWeightsPath() const { return weights_path_; }
-    const std::string& LoadedDylibPath() const { return dylib_path_; }
+    const std::string& LoadedDylibPath() const { return library_.Path(); }
 
     /// 默认探测序列中的 shim 库路径（Initialize 之前可查 env 覆盖）。
     static std::string FindDylib();
@@ -49,12 +53,11 @@ public:
     static std::string FindWeights();
 
 private:
-    void* dylib_ = nullptr;
+    primal::neural::ShimLibrary library_;
     void* model_ = nullptr;
     u32 input_dim_ = 0;
     u32 output_dim_ = 0;
     std::string weights_path_;
-    std::string dylib_path_;
 
     // shim 函数指针（C ABI）
     using FnApiVersion = std::int32_t (*)();

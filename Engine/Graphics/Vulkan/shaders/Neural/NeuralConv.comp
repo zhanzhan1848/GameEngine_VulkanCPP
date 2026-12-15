@@ -3,16 +3,16 @@
 // MSL 孪生：Engine/Graphics/Metal/shaders/Neural/NeuralDenoise.metal
 //
 // 每层一次 dispatch；通道按 rgba 打包（通道 c → inTex[c>>2][pix][c&3]）。
-// 数值语义与 CPU 参考（NeuralWeights.cpp ReferenceForwardConv）逐位对齐：
+// CPU reference: Engine/Neural/Backends/CPU/Reference.cpp.
 //   zero-pad 边界、c → ky → kx 累加顺序、隐层 relu；
-//   末层（flags bit1 = expm1）+ 网络残差（net flags bit0）组合：
-//     out.rgb = expm1(net_log + input_log.rgb)（残差加输入 ch0..2 的 log 域值）
+//   Add the input residual in log space before the optional HDR transform.
 //
 // Flat bindings:
 //   0..5  = SampledImage   inTex[6]   (rgba16f)
 //   6..11 = StorageImage   outImg[6]  (rgba16f writeonly)
 //   12    = StorageBuffer  weights    (f32 平铺)
 //   13    = UBO            ConvLayerCB (48B)
+//   14    = SampledImage   input residual
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -34,7 +34,7 @@ layout(set = 0, binding = 12, std430) readonly buffer WeightsBuf { float pw[]; }
 layout(set = 0, binding = 14) uniform texture2D resIn;   // 残差源（pack T0：ch0..2=log1p(noisy)）
 layout(set = 0, binding = 13, std140) uniform ConvLayerCBUBO {
     vec4 layer0;   // x=in_c y=out_c z=w_offset(f32 idx) w=b_offset
-    vec4 layer1;   // x=kernel y=pad z=flags(bit0=expm1) w=net_residual
+    vec4 layer1;   // x=relu y=final_layer z=expm1 w=add_residual
     vec4 res;      // x=w y=h
 } cb;
 
@@ -60,6 +60,8 @@ void main() {
     const int w_off = int(cb.layer0.z);
     const int b_off = int(cb.layer0.w);
     const bool use_expm1 = cb.layer1.z > 0.5;
+    const bool use_relu = cb.layer1.x > 0.5;
+    const bool final_layer = cb.layer1.y > 0.5;
     const bool residual = cb.layer1.w > 0.5;
 
     // ---- 3×3 邻域一次取齐（性能关键：避免逐 tap×逐通道的纹理链选择）----
@@ -143,23 +145,18 @@ void main() {
             int o = t * 4 + q;
             if (o >= out_c) break;
             float val = acc[o];
-            if (use_expm1) {
-                // GLSL 无 expm1 内建：exp(x)-1（与 CPU/MSL 容差内一致）。
-                // 残差从专用 resIn 纹理取（pack 输出不被 ping-pong 覆写）。
-                val = (residual && o < 3)
-                    ? exp(val + texelFetch(resIn, pix, 0)[o]) - 1.0
-                    : exp(val) - 1.0;
-            } else {
-                val = max(val, 0.0);   // 隐层 relu
-            }
+            if (use_relu) val = max(val, 0.0);
+            if (residual && o < 3) val += texelFetch(resIn, pix, 0)[o];
+            if (use_expm1) val = min(65504.0, exp(min(val, log(65505.0))) - 1.0);
+            if (final_layer) val = max(val, 0.0);
             v[q] = val;
         }
         packs[t] = v;
     }
     imageStore(outImg0, pix, packs[0]);
-    imageStore(outImg1, pix, packs[1]);
-    imageStore(outImg2, pix, packs[2]);
-    imageStore(outImg3, pix, packs[3]);
-    imageStore(outImg4, pix, packs[4]);
-    imageStore(outImg5, pix, packs[5]);
+    if (out_c > 4) imageStore(outImg1, pix, packs[1]);
+    if (out_c > 8) imageStore(outImg2, pix, packs[2]);
+    if (out_c > 12) imageStore(outImg3, pix, packs[3]);
+    if (out_c > 16) imageStore(outImg4, pix, packs[4]);
+    if (out_c > 20) imageStore(outImg5, pix, packs[5]);
 }

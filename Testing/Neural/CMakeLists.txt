@@ -27,3 +27,8 @@ option(PRIMAL_TEST_NEURAL_CHANNEL "Build the standalone channel tool and referen
 if(PRIMAL_TEST_NEURAL_CHANNEL)
     include("${CMAKE_CURRENT_LIST_DIR}/ChannelTests.cmake")
 endif()
+
+option(PRIMAL_TEST_NEURAL_MLX "Exercise MLX optional loading with a synthetic shim" OFF)
+if(PRIMAL_TEST_NEURAL_MLX)
+    include("${CMAKE_CURRENT_LIST_DIR}/MlxTests.cmake")
+endif()

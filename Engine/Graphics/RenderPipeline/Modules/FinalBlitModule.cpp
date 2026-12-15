@@ -1,6 +1,9 @@
 #include "FinalBlitModule.h"
+#include "Engine/Common/CoreLogStream.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RenderGraph/RenderGraphBuilder.h"
+
+#include <cstdlib>
 
 namespace primal::graphics {
 
@@ -172,7 +175,14 @@ void FinalBlitModule::AddPass(rendergraph::RenderGraph& graph, const FinalBlitIn
             ResourceHandle inputTex = inputs.input_tex;
             if (inputs.input_rg.IsValid()) {
                 auto* res = context.graph->GetResource(inputs.input_rg);
-                if (res) inputTex = res->GetPhysicalHandle();
+                if (res) {
+                    inputTex = res->GetPhysicalHandle();
+                    static const bool traceSource = std::getenv("PRIMAL_TEST_NEURAL_PRESENT_TRACE") != nullptr;
+                    if (traceSource && inputTex != handles::INVALID_RESOURCE) {
+                        PRIMAL_LOG_STREAM(Info, "Render") << "[NeuralPresent] FinalBlit source="
+                            << res->GetName() << std::endl;
+                    }
+                }
             }
 
             DescData params[] = {

@@ -13,7 +13,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <dlfcn.h>
 #endif
 
 // R4（Windows 四测修复）：namespace 必须包裹真实现与 stub 两个分支——R3 版本
@@ -40,23 +39,7 @@ std::string CandidateWithRoot(const std::string& rel) {
 
 }  // namespace
 
-std::string NeuralFrameGenBackend::FindDylib() {
-    if (const char* e = std::getenv("PRIMAL_NEURAL_MLX_LIB")) {
-        if (*e) return e;
-    }
-    const char* rels[] = {
-        "Tools/NeuralMLXShim/.build/release/libNeuralMLXShim.dylib",
-        "libNeuralMLXShim.dylib",
-    };
-    for (const char* rel : rels) {
-        std::string p = CandidateWithRoot(rel);
-        if (FILE* f = fopen(p.c_str(), "rb")) {
-            fclose(f);
-            return p;
-        }
-    }
-    return {};
-}
+std::string NeuralFrameGenBackend::FindDylib() { return primal::neural::ShimLibrary::Find(); }
 
 std::string NeuralFrameGenBackend::FindWeights() {
     if (const char* e = std::getenv("PRIMAL_FRAMEGEN_WEIGHTS")) {
@@ -84,22 +67,12 @@ bool NeuralFrameGenBackend::Initialize(const std::string& weights_path,
         return false;
     };
 
-    dylib_path_ = dylib_path.empty() ? FindDylib() : dylib_path;
-    if (dylib_path_.empty()) {
-        return fail("mlx shim dylib not found (build Tools/NeuralMLXShim: "
-                    "swift build -c release)");
-    }
-    dylib_ = dlopen(dylib_path_.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!dylib_) {
-        const char* e = dlerror();
-        return fail(std::string("dlopen failed: ") + (e ? e : "?") + " (" + dylib_path_ + ")");
-    }
-    // 库与降噪后端共享：dlopen 引用计数合并，dlclose 由双方各自调用安全。
+    std::string openError;
+    if (!library_.Open(dylib_path, openError)) return fail(openError);
 
-    auto sym = [&](const char* name) { return dlsym(dylib_, name); };
-    fn_create_ = reinterpret_cast<FnCreate>(sym("neural_fg_create"));
-    fn_destroy_ = reinterpret_cast<FnDestroy>(sym("neural_fg_destroy"));
-    fn_interpolate_ = reinterpret_cast<FnInterpolate>(sym("neural_fg_interpolate"));
+    fn_create_ = reinterpret_cast<FnCreate>(library_.Symbol("neural_fg_create"));
+    fn_destroy_ = reinterpret_cast<FnDestroy>(library_.Symbol("neural_fg_destroy"));
+    fn_interpolate_ = reinterpret_cast<FnInterpolate>(library_.Symbol("neural_fg_interpolate"));
     if (!fn_create_ || !fn_destroy_ || !fn_interpolate_) {
         return fail("shim missing neural_fg_* symbols");
     }
@@ -120,8 +93,7 @@ bool NeuralFrameGenBackend::Initialize(const std::string& weights_path,
 void NeuralFrameGenBackend::Shutdown() {
     if (model_ && fn_destroy_) fn_destroy_(model_);
     model_ = nullptr;
-    if (dylib_) dlclose(dylib_);
-    dylib_ = nullptr;
+    library_.Close();
     fn_create_ = nullptr;
     fn_interpolate_ = nullptr;
     fn_destroy_ = nullptr;

@@ -5,6 +5,7 @@
 #include "NeuralNRModule.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -201,26 +202,35 @@ bool NeuralNRModule::EnsurePackPipeline() {
     return true;
 }
 
-void NeuralNRModule::Shutdown() {
-    if (device_ == nullptr) return;
+void NeuralNRModule::ReleaseResources() {
     if (pack_p0_ != handles::INVALID_RESOURCE) device_->DestroyTexture(pack_p0_);
     if (pack_p1_ != handles::INVALID_RESOURCE) device_->DestroyTexture(pack_p1_);
     if (nr_output_ != handles::INVALID_RESOURCE) device_->DestroyTexture(nr_output_);
     pack_p0_ = pack_p1_ = nr_output_ = handles::INVALID_RESOURCE;
     if (staging_ != handles::INVALID_RESOURCE) device_->DestroyBuffer(staging_);
     staging_ = handles::INVALID_RESOURCE;
-    if (upload_ != handles::INVALID_RESOURCE) device_->DestroyBuffer(upload_);
-    upload_ = handles::INVALID_RESOURCE;
-    upload_pending_ = false;
     for (u32 i = 0; i < kSlots; ++i) {
         if (readback_[i] != handles::INVALID_RESOURCE) device_->DestroyBuffer(readback_[i]);
-        readback_[i] = handles::INVALID_RESOURCE;
-        slot_generation_[i] = 0;
+        if (upload_[i] != handles::INVALID_RESOURCE) device_->DestroyBuffer(upload_[i]);
+        readback_[i] = upload_[i] = handles::INVALID_RESOURCE;
+        slot_serial_[i] = source_frame_[i] = 0;
     }
     for (u32 i = 0; i < 3; ++i) {
         if (pack_cb_[i] != handles::INVALID_RESOURCE) device_->DestroyBuffer(pack_cb_[i]);
         pack_cb_[i] = handles::INVALID_RESOURCE;
     }
+    resources_ready_ = false;
+    output_written_ = false;
+    dump_copied_ = false;
+}
+
+void NeuralNRModule::Shutdown() {
+    if (!device_) return;
+    ReleaseResources();
+    stats_ = {};
+    tick_ = last_source_frame_ = 0;
+    history_start_ = 1;
+    dump_done_ = false;
     backend_.Shutdown();
     initialized_ = false;
     device_ = nullptr;
@@ -230,7 +240,12 @@ void NeuralNRModule::Shutdown() {
 // AddPass
 // ---------------------------------------------------------------------------
 bool NeuralNRModule::EnsureResources(u32 w, u32 h) {
-    if (resources_ready_) return true;
+    if (resources_ready_ && frame_w_ == w && frame_h_ == h) return true;
+    if (resources_ready_) {
+        device_->WaitIdle();
+        ReleaseResources();
+        history_start_ = tick_;
+    }
     frame_w_ = w;
     frame_h_ = h;
 
@@ -249,6 +264,7 @@ bool NeuralNRModule::EnsureResources(u32 w, u32 h) {
     nr_output_ = device_->CreateTexture(td);
     if (pack_p0_ == handles::INVALID_RESOURCE || pack_p1_ == handles::INVALID_RESOURCE ||
         nr_output_ == handles::INVALID_RESOURCE) {
+        ReleaseResources();
         return false;
     }
 
@@ -261,16 +277,18 @@ bool NeuralNRModule::EnsureResources(u32 w, u32 h) {
         rb.bindFlags = static_cast<u32>(BufferUsageFlags::TransferDst);
         rb.name = "NeuralNR_Readback";
         readback_[i] = device_->CreateBuffer(rb);
-        if (readback_[i] == handles::INVALID_RESOURCE) return false;
+        BufferDesc up{};
+        up.size = tex_bytes;
+        up.usage = GPUMemoryUsage::Dynamic;
+        up.memoryUsage = GPUMemoryUsage::Dynamic;
+        up.bindFlags = static_cast<u32>(BufferUsageFlags::TransferSrc);
+        up.name = "NeuralNR_Upload";
+        upload_[i] = device_->CreateBuffer(up);
+        if (readback_[i] == handles::INVALID_RESOURCE || upload_[i] == handles::INVALID_RESOURCE) {
+            ReleaseResources();
+            return false;
+        }
     }
-    BufferDesc up{};
-    up.size = tex_bytes;
-    up.usage = GPUMemoryUsage::Dynamic;
-    up.memoryUsage = GPUMemoryUsage::Dynamic;
-    up.bindFlags = static_cast<u32>(BufferUsageFlags::TransferSrc);
-    up.name = "NeuralNR_Upload";
-    upload_ = device_->CreateBuffer(up);
-    if (upload_ == handles::INVALID_RESOURCE) return false;
 
     if (!dump_path_.empty()) {
         staging_size_ = tex_bytes;
@@ -312,50 +330,78 @@ void NeuralNRModule::AddPass(RenderGraph& graph, const NeuralNRInputs& inputs) {
     const u32 w = inputs.render_width ? inputs.render_width : render_width_;
     const u32 h = inputs.render_height ? inputs.render_height : render_height_;
     if (!EnsureResources(w, h)) return;
-    const bool this_interval = (tick_ % interval_) == 0;
+    if (inputs.camera_cut) history_start_ = tick_;
+    const auto& completion = device_->FrameSlotCompletions();
+    if (dump_copied_ && !dump_done_ && completion.CanReuse(dump_slot_, dump_serial_)) {
+        if (WriteDumpFile()) {
+            PRIMAL_LOG_STREAM(Info, "Render") << "[NeuralNR] dump written: " << dump_path_ << std::endl;
+        }
+        dump_done_ = true;
+    }
 
-    auto resolvePhys = [&graph](RGResourceHandle handle) -> ResourceHandle {
-        auto* r = graph.GetResource(handle);
-        return r ? r->GetPhysicalHandle() : handles::INVALID_RESOURCE;
-    };
-    const ResourceHandle gi = resolvePhys(inputs.spgi_gi_output);
-    const ResourceHandle depth = resolvePhys(inputs.gbuffer_depth);
-    const ResourceHandle normal = resolvePhys(inputs.gbuffer_normal);
+    const u32 cbIdx = inputs.current_buffer_index % kSlots;
+    if (!completion.CanReuse(cbIdx, slot_serial_[cbIdx])) return;
+    const u64 readySerial = completion.Serial(cbIdx);
+    bool publish = false;
+    const u64 source = source_frame_[cbIdx];
+    source_frame_[cbIdx] = 0;
+    if (source >= history_start_ && source > last_source_frame_) {
+        const auto start = std::chrono::steady_clock::now();
+        publish = ProcessSlot(cbIdx, w, h, source);
+        if (publish) {
+            last_source_frame_ = source;
+            ++stats_.frames_inferred;
+            stats_.last_infer_ms = std::chrono::duration<f32, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+        }
+    }
+    const bool this_interval = tick_ % interval_ == 0 && inputs.spgi_gi_output.IsValid() &&
+                              inputs.gbuffer_depth.IsValid() && inputs.gbuffer_normal.IsValid();
+    if (!publish && !this_interval) return;
 
     graph.AddPass<int>(
-        "NeuralNR",
-        RGPassType::Compute,
-        RGPassCategory::Lighting,
-        [&](int&, RenderGraphBuilder& builder) {
+        "NeuralNR", RGPassType::Compute, RGPassCategory::Lighting,
+        [inputs, this_interval](int&, RenderGraphBuilder& builder) {
             builder.SideEffect();
             if (this_interval) {
-                if (gi != handles::INVALID_RESOURCE)
-                    builder.Read(inputs.spgi_gi_output, ResourceState::ShaderResource);
-                if (depth != handles::INVALID_RESOURCE)
-                    builder.Read(inputs.gbuffer_depth, ResourceState::ShaderResource);
-                if (normal != handles::INVALID_RESOURCE)
-                    builder.Read(inputs.gbuffer_normal, ResourceState::ShaderResource);
+                builder.Read(inputs.spgi_gi_output, ResourceState::ShaderResource);
+                builder.Read(inputs.gbuffer_depth, ResourceState::ShaderResource);
+                builder.Read(inputs.gbuffer_normal, ResourceState::ShaderResource);
             }
         },
-        [this, w, h, gi, depth, normal, this_interval, cbIdx = inputs.current_buffer_index % 3,
-         interval_index = interval_index_](const int&, RenderGraphContext& ctx) {
+        [this, inputs, w, h, this_interval, publish, cbIdx, readySerial,
+         captureFrame = tick_](const int&, RenderGraphContext& ctx) {
             auto cmd = ctx.cmdBuffer;
-
-            // ---- 上传：上一 interval 的推理结果 → nr_output_ ----
-            if (upload_pending_) {
-                InsertStateBarrier(cmd, nr_output_, ResourceState::ShaderResource,
+            slot_serial_[cbIdx] = readySerial;
+            BufferTextureCopyRegion copy{};
+            copy.imageSubresource = TextureSubresourceLayers{0, 0, 1};
+            copy.imageExtent = Extent3D{w, h, 1};
+            if (publish) {
+                InsertStateBarrier(cmd, nr_output_, output_written_ ? ResourceState::ShaderResource : ResourceState::Unknown,
                                    ResourceState::CopyDest);
-                BufferTextureCopyRegion up{};
-                up.imageSubresource = TextureSubresourceLayers{0, 0, 1};
-                up.imageExtent = Extent3D{w, h, 1};
-                cmd->CopyBufferToTexture(upload_, nr_output_, &up, 1);
-                InsertStateBarrier(cmd, nr_output_, ResourceState::CopyDest,
-                                   ResourceState::ShaderResource);
-                upload_pending_ = false;
+                cmd->CopyBufferToTexture(upload_[cbIdx], nr_output_, &copy, 1);
+                InsertStateBarrier(cmd, nr_output_, ResourceState::CopyDest, ResourceState::ShaderResource);
                 ++stats_.frames_uploaded;
+                output_written_ = true;
+                if (staging_ != handles::INVALID_RESOURCE && captureFrame >= dump_frame_ &&
+                    !dump_copied_ && !dump_done_) {
+                    InsertStateBarrier(cmd, nr_output_, ResourceState::ShaderResource, ResourceState::CopySource);
+                    cmd->CopyTextureToBuffer(nr_output_, staging_, &copy, 1);
+                    InsertStateBarrier(cmd, nr_output_, ResourceState::CopySource, ResourceState::ShaderResource);
+                    dump_copied_ = true;
+                    dump_slot_ = cbIdx;
+                    dump_serial_ = readySerial;
+                }
             }
 
             if (!this_interval) return;
+            const auto phys = [&](RGResourceHandle handle) {
+                const auto* resource = ctx.graph->GetResource(handle);
+                return resource ? resource->GetPhysicalHandle() : handles::INVALID_RESOURCE;
+            };
+            const auto gi = phys(inputs.spgi_gi_output);
+            const auto depth = phys(inputs.gbuffer_depth);
+            const auto normal = phys(inputs.gbuffer_normal);
             if (gi == handles::INVALID_RESOURCE || depth == handles::INVALID_RESOURCE ||
                 normal == handles::INVALID_RESOURCE) {
                 static bool logged = false;
@@ -397,87 +443,25 @@ void NeuralNRModule::AddPass(RenderGraph& graph, const NeuralNRInputs& inputs) {
             pw[5].bufferInfo = &pcInfo;
             device_->UpdateDescriptorSets(6, pw);
 
-            InsertStateBarrier(cmd, gi, ResourceState::UnorderedAccess, ResourceState::ShaderResource);
-            // pack 纹理首用布局转换（Vulkan 校验：UNDEFINED → GENERAL；
-            // Unknown = 未声明初始态，RHI 按纹理跟踪 layout 发转换）。
-            if (interval_index == 0) {
-                InsertStateBarrier(cmd, pack_p0_, ResourceState::Unknown,
-                                   ResourceState::UnorderedAccess);
-                InsertStateBarrier(cmd, pack_p1_, ResourceState::Unknown,
-                                   ResourceState::UnorderedAccess);
-            }
+            InsertStateBarrier(cmd, pack_p0_, ResourceState::Unknown, ResourceState::UnorderedAccess);
+            InsertStateBarrier(cmd, pack_p1_, ResourceState::Unknown, ResourceState::UnorderedAccess);
             cmd->BindComputePipeline(pack_pipeline_);
             const DescriptorSetHandle psets[] = {pack_sets_[cbIdx]};
             cmd->BindDescriptorSets(PipelineBindPoint::Compute, pack_layout_, 0, 1, psets, 0, nullptr);
             cmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
 
-            // ---- 回读 P0/P1 → 环槽 ----
-            const u32 slot = interval_index % kSlots;
             InsertStateBarrier(cmd, pack_p0_, ResourceState::UnorderedAccess, ResourceState::CopySource);
             InsertStateBarrier(cmd, pack_p1_, ResourceState::UnorderedAccess, ResourceState::CopySource);
-            BufferTextureCopyRegion r{};
-            r.imageSubresource = TextureSubresourceLayers{0, 0, 1};
-            r.imageExtent = Extent3D{w, h, 1};
-            r.bufferOffset = 0;
-            cmd->CopyTextureToBuffer(pack_p0_, readback_[slot], &r, 1);
-            r.bufferOffset = static_cast<u64>(w) * h * 8ull;
-            cmd->CopyTextureToBuffer(pack_p1_, readback_[slot], &r, 1);
+            cmd->CopyTextureToBuffer(pack_p0_, readback_[cbIdx], &copy, 1);
+            copy.bufferOffset = static_cast<u64>(w) * h * 8ull;
+            cmd->CopyTextureToBuffer(pack_p1_, readback_[cbIdx], &copy, 1);
             InsertStateBarrier(cmd, pack_p0_, ResourceState::CopySource, ResourceState::UnorderedAccess);
             InsertStateBarrier(cmd, pack_p1_, ResourceState::CopySource, ResourceState::UnorderedAccess);
-
-            // ---- dump 快照（nr_output_ → staging，图内排序安全）----
-            if (!dump_path_.empty() && tick_ >= dump_frame_ && !dump_copied_ &&
-                stats_.frames_uploaded > 0) {
-                InsertStateBarrier(cmd, nr_output_, ResourceState::ShaderResource,
-                                   ResourceState::CopySource);
-                BufferTextureCopyRegion rd{};
-                rd.imageSubresource = TextureSubresourceLayers{0, 0, 1};
-                rd.imageExtent = Extent3D{w, h, 1};
-                cmd->CopyTextureToBuffer(nr_output_, staging_, &rd, 1);
-                InsertStateBarrier(cmd, nr_output_, ResourceState::CopySource,
-                                   ResourceState::ShaderResource);
-                dump_copied_ = true;
-                dump_map_tick_ = tick_ + 5;
-            }
+            source_frame_[cbIdx] = captureFrame;
         });
-
-    // ---- CPU 推理：处理最老的已回读槽（代计数防陈旧）----
-    if (this_interval) {
-        // 刚提交的回读在本帧图内；处理上一 interval 的槽（≥ interval 帧旧）。
-        const u32 oldest = (interval_index_ + kSlots - 1) % kSlots;
-        if (interval_index_ >= 1 && slot_generation_[oldest] != 0 &&
-            !upload_pending_) {
-            const auto t0 = std::chrono::steady_clock::now();
-            const bool ok = ProcessSlot(oldest, w, h);
-            const f32 ms = std::chrono::duration<f32, std::milli>(
-                               std::chrono::steady_clock::now() - t0).count();
-            if (ok) {
-                upload_pending_ = true;
-                ++stats_.frames_inferred;
-                stats_.last_infer_ms = ms;
-            }
-            if (tick_ % (interval_ * 20) == 0) {
-                PRIMAL_LOG_STREAM(Info, "Render")
-                    << "[NeuralNR] infer " << w << "x" << h << " ms=" << ms
-                    << " inferred=" << stats_.frames_inferred
-                    << " uploaded=" << stats_.frames_uploaded
-                    << " nz=" << stats_.last_nonzero_ratio << std::endl;
-            }
-        }
-        slot_generation_[interval_index_ % kSlots] = ++interval_index_;   // 本帧槽标记
-    }
-
-    // dump 落盘（图内拷贝 +5 帧后 CPU 落盘）
-    if (dump_copied_ && !dump_done_ && tick_ >= dump_map_tick_ && !dump_path_.empty()) {
-        if (WriteDumpFile()) {
-            PRIMAL_LOG_STREAM(Info, "Render") << "[NeuralNR] dump written: " << dump_path_
-                      << std::endl;
-        }
-        dump_done_ = true;
-    }
 }
 
-bool NeuralNRModule::ProcessSlot(u32 slot, u32 w, u32 h) {
+bool NeuralNRModule::ProcessSlot(u32 slot, u32 w, u32 h, u64 sourceFrame) {
     const size_t plane = static_cast<size_t>(w) * h;
     auto* raw = static_cast<const u16*>(device_->MapBuffer(readback_[slot]));
     if (!raw) return false;
@@ -497,7 +481,7 @@ bool NeuralNRModule::ProcessSlot(u32 slot, u32 w, u32 h) {
     device_->UnmapBuffer(readback_[slot]);
 
     std::string err;
-    if (!backend_.Infer(infer_in_.data(), w, h, static_cast<u32>(tick_),
+    if (!backend_.Infer(infer_in_.data(), w, h, static_cast<u32>(sourceFrame),
                         infer_out_.data(), &err)) {
         if (infer_err_.empty()) {
             infer_err_ = err;
@@ -513,12 +497,13 @@ bool NeuralNRModule::ProcessSlot(u32 slot, u32 w, u32 h) {
     for (size_t i = 0; i < total; ++i) {
         const f32 v = infer_out_[i];
         if (v > 1e-4f || v < -1e-4f) ++nz;
-        if (v != v) ++nan;
+        if ((std::bit_cast<u32>(v) & 0x7f800000u) == 0x7f800000u) ++nan;
     }
     stats_.last_nonzero_ratio = static_cast<f32>(nz) / static_cast<f32>(total);
     stats_.last_nan_free = nan == 0;
 
-    auto* up = static_cast<u16*>(device_->MapBuffer(upload_));
+    if (!stats_.last_nan_free) return false;
+    auto* up = static_cast<u16*>(device_->MapBuffer(upload_[slot]));
     if (!up) return false;
     for (size_t i = 0; i < plane; ++i) {
         up[i * 4 + 0] = F32ToF16(infer_out_[0 * plane + i]);
@@ -526,7 +511,7 @@ bool NeuralNRModule::ProcessSlot(u32 slot, u32 w, u32 h) {
         up[i * 4 + 2] = F32ToF16(infer_out_[2 * plane + i]);
         up[i * 4 + 3] = F32ToF16(1.0f);
     }
-    device_->UnmapBuffer(upload_);
+    device_->UnmapBuffer(upload_[slot]);
     return true;
 }
 

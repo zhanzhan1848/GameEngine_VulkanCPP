@@ -34,6 +34,7 @@ struct NeuralNRInputs {
     u32 render_width = 0;
     u32 render_height = 0;
     u32 current_buffer_index = 0;
+    bool camera_cut = false;
 };
 
 /// 自动化门禁快照（TestVulkanDLSSRenderGraph 断言用；纯读）。
@@ -61,11 +62,12 @@ private:
     bool EnsurePackPipeline();
     /// 按首次 AddPass 的实际帧分辨率惰性建资源（窗口/渲染目标分辨率错配修复）。
     bool EnsureResources(u32 w, u32 h);
+    void ReleaseResources();
     u32 frame_w_ = 0;
     u32 frame_h_ = 0;
     bool resources_ready_ = false;
     /// CPU 侧：回读槽 f16 解包（7ch）→ shim 推理 → LDR f16 编码上传缓冲。
-    bool ProcessSlot(u32 slot, u32 w, u32 h);
+    bool ProcessSlot(u32 slot, u32 w, u32 h, u64 sourceFrame);
     /// dump 落盘（staging 已由图内拷贝填充）。
     bool WriteDumpFile();
 
@@ -89,10 +91,12 @@ private:
 
     static constexpr u32 kSlots = 3;
     rhi::ResourceHandle readback_[kSlots]{};
-    rhi::ResourceHandle upload_{rhi::handles::INVALID_RESOURCE};
-    bool upload_pending_ = false;
-    u32 interval_index_ = 0;            ///< 已发起 pack+回读的 interval 计数
-    u32 slot_generation_[kSlots]{};     ///< 各槽记录的 interval 计数（0=无效）
+    rhi::ResourceHandle upload_[kSlots]{};
+    u64 slot_serial_[kSlots]{};
+    u64 source_frame_[kSlots]{};
+    u64 history_start_ = 1;
+    u64 last_source_frame_ = 0;
+    bool output_written_ = false;
 
     std::vector<f32> infer_in_;
     std::vector<f32> infer_out_;
@@ -110,7 +114,8 @@ private:
     u32 dump_frame_ = 120;
     bool dump_copied_ = false;
     bool dump_done_ = false;
-    u64 dump_map_tick_ = 0;
+    u32 dump_slot_ = 0;
+    u64 dump_serial_ = 0;
 };
 
 }  // namespace primal::graphics

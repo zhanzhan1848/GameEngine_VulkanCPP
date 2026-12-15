@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <dlfcn.h>
 #endif
 
 // R4（Windows 四测修复）：namespace 必须包裹真实现与 stub 两个分支——R3 版本
@@ -30,8 +29,6 @@ namespace primal::graphics::neural {
 #if defined(__APPLE__)
 
 namespace {
-
-constexpr std::int32_t kExpectedApiVersion = 1;
 
 /// 仓库根回退（与 NeuralDenoiseModule::LoadWithFallback 同惯例）。
 std::string CandidateWithRoot(const std::string& rel) {
@@ -48,23 +45,7 @@ std::string CandidateWithRoot(const std::string& rel) {
 
 }  // namespace
 
-std::string NeuralMLXBackend::FindDylib() {
-    if (const char* e = std::getenv("PRIMAL_NEURAL_MLX_LIB")) {
-        if (*e) return e;
-    }
-    const char* rels[] = {
-        "Tools/NeuralMLXShim/.build/release/libNeuralMLXShim.dylib",
-        "libNeuralMLXShim.dylib",
-    };
-    for (const char* rel : rels) {
-        std::string p = CandidateWithRoot(rel);
-        if (FILE* f = fopen(p.c_str(), "rb")) {
-            fclose(f);
-            return p;
-        }
-    }
-    return {};
-}
+std::string NeuralMLXBackend::FindDylib() { return primal::neural::ShimLibrary::Find(); }
 
 std::string NeuralMLXBackend::FindWeights() {
     if (const char* e = std::getenv("PRIMAL_NEURAL_MLX_WEIGHTS")) {
@@ -92,31 +73,17 @@ bool NeuralMLXBackend::Initialize(const std::string& weights_path,
         return false;
     };
 
-    dylib_path_ = dylib_path.empty() ? FindDylib() : dylib_path;
-    if (dylib_path_.empty()) {
-        return fail("mlx shim dylib not found (build Tools/NeuralMLXShim: "
-                    "swift build -c release)");
-    }
-    dylib_ = dlopen(dylib_path_.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!dylib_) {
-        const char* e = dlerror();
-        return fail(std::string("dlopen failed: ") + (e ? e : "?") + " (" + dylib_path_ + ")");
-    }
+    std::string openError;
+    if (!library_.Open(dylib_path, openError)) return fail(openError);
 
-    auto sym = [&](const char* name) { return dlsym(dylib_, name); };
-    auto api_version = reinterpret_cast<FnApiVersion>(sym("neural_mlx_api_version"));
-    fn_create_ = reinterpret_cast<FnCreate>(sym("neural_mlx_create"));
-    fn_destroy_ = reinterpret_cast<FnDestroy>(sym("neural_mlx_destroy"));
-    fn_infer_ = reinterpret_cast<FnInfer>(sym("neural_mlx_infer_f32"));
-    fn_capabilities_ = reinterpret_cast<FnCapabilities>(sym("neural_mlx_capabilities"));
+    auto api_version = reinterpret_cast<FnApiVersion>(library_.Symbol("neural_mlx_api_version"));
+    fn_create_ = reinterpret_cast<FnCreate>(library_.Symbol("neural_mlx_create"));
+    fn_destroy_ = reinterpret_cast<FnDestroy>(library_.Symbol("neural_mlx_destroy"));
+    fn_infer_ = reinterpret_cast<FnInfer>(library_.Symbol("neural_mlx_infer_f32"));
+    fn_capabilities_ = reinterpret_cast<FnCapabilities>(library_.Symbol("neural_mlx_capabilities"));
     if (!api_version || !fn_create_ || !fn_destroy_ || !fn_infer_) {
         return fail("shim missing required symbols");
     }
-    if (api_version() != kExpectedApiVersion) {
-        return fail("shim api version mismatch: " + std::to_string(api_version()) +
-                    " (expected " + std::to_string(kExpectedApiVersion) + ")");
-    }
-
     weights_path_ = weights_path.empty() ? FindWeights() : weights_path;
     if (weights_path_.empty()) {
         return fail("safetensors not found (run ContentTools/neural/"
@@ -137,8 +104,7 @@ bool NeuralMLXBackend::Initialize(const std::string& weights_path,
 void NeuralMLXBackend::Shutdown() {
     if (model_ && fn_destroy_) fn_destroy_(model_);
     model_ = nullptr;
-    if (dylib_) dlclose(dylib_);
-    dylib_ = nullptr;
+    library_.Close();
     fn_create_ = nullptr;
     fn_infer_ = nullptr;
     fn_destroy_ = nullptr;

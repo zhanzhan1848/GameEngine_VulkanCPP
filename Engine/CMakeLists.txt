@@ -481,7 +481,7 @@ set(ALL_SOURCES
 # 创建静态库
 add_library(${PROJECT_NAME} STATIC ${ALL_SOURCES})
 add_subdirectory(Neural)
-target_link_libraries(${PROJECT_NAME} PRIVATE PrimalNeuralCPU)
+target_link_libraries(${PROJECT_NAME} PRIVATE PrimalNeuralCPU PrimalNeuralMLX)
 
 # Compile and stage native fluid shader modules for Vulkan builds.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/FluidGpuShaders.cmake")

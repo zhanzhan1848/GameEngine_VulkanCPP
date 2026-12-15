@@ -183,7 +183,7 @@ add_executable(TestNeuralMLXShim
     Neural/TestNeuralMLXShim.cpp
     ${CMAKE_SOURCE_DIR}/Engine/Graphics/Neural/NeuralMLXBackend.cpp
 )
-target_link_libraries(TestNeuralMLXShim PRIVATE PrimalNeuralCPU)
+target_link_libraries(TestNeuralMLXShim PRIVATE PrimalNeuralCPU PrimalNeuralMLX)
 target_include_directories(TestNeuralMLXShim PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine)
 add_test(NAME TestNeuralMLXShim COMMAND TestNeuralMLXShim
@@ -198,6 +198,7 @@ add_executable(TestNeuralFrameGen
     Neural/TestNeuralFrameGen.cpp
     ${CMAKE_SOURCE_DIR}/Engine/Graphics/Neural/NeuralFrameGenBackend.cpp
 )
+target_link_libraries(TestNeuralFrameGen PRIVATE PrimalNeuralMLX)
 target_include_directories(TestNeuralFrameGen PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine)
 add_test(NAME TestNeuralFrameGen COMMAND TestNeuralFrameGen
@@ -212,7 +213,7 @@ add_executable(NeuralMLXGate
     ${CMAKE_SOURCE_DIR}/Tools/NeuralMLXGate/NeuralMLXGateMain.cpp
     ${CMAKE_SOURCE_DIR}/Engine/Graphics/Neural/NeuralMLXBackend.cpp
 )
-target_link_libraries(NeuralMLXGate PRIVATE PrimalNeuralCPU)
+target_link_libraries(NeuralMLXGate PRIVATE PrimalNeuralCPU PrimalNeuralMLX)
 target_include_directories(NeuralMLXGate PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine)
 set_target_properties(NeuralMLXGate PROPERTIES

@@ -33,30 +33,26 @@ struct NeuralFrameGenInputs {
     u32 render_width = 0;
     u32 render_height = 0;
     u32 current_buffer_index = 0;
-    bool input_is_hdr = false;                  ///< 输入是 HDR rgba16f（需 tonemap 解码）
     bool present_interpolated = false;          ///< 本帧 FinalBlit 展示插值帧
+    bool camera_cut = false;
 };
 
 class NeuralFrameGenModule {
 public:
     bool Initialize(rhi::RHIDeviceBase* device, u32 render_width, u32 render_height);
     void Shutdown();
-    void AddPass(rendergraph::RenderGraph& graph, const NeuralFrameGenInputs& inputs);
+    rendergraph::RGResourceHandle AddPass(rendergraph::RenderGraph& graph,
+                                         const NeuralFrameGenInputs& inputs);
 
     bool IsInitialized() const { return initialized_; }
-    /// 插值输出纹理（rgba16f，物理句柄）——SRP 以 ImportTexture 供 FinalBlit 读。
-    rhi::ResourceHandle OutputTexture() const { return fg_result_; }
-    const rhi::TextureDesc& OutputDesc() const { return output_desc_; }
-    /// 至少上传过一帧插值结果（FinalBlit 换源的前置条件）。
-    /// 注意用"已上传"而非"已生产"：生产到上传隔一帧，若用生产计数，
-    /// FinalBlit 会在首帧上传前消费 UNDEFINED 布局的纹理（Vulkan 校验错）。
+    /// Whether a candidate has been written since the last resource reset.
     bool PresentReady() const { return frames_uploaded_ > 0; }
 
 private:
-    /// 按首次 AddPass 的实际帧分辨率惰性建资源（窗口/渲染目标分辨率错配修复）。
     bool EnsureResources(u32 w, u32 h);
-    /// CPU 侧：回读槽解码 → shim interpolate → f16 编码上传缓冲。
-    bool ProcessPair(u32 slot_a, u32 slot_b, u32 upload_idx, u32 w, u32 h);
+    void ReleaseResources();
+    bool DecodeFrame(u32 slot, rhi::DataFormat format, std::vector<f32>& frame);
+    bool ProcessPair(u32 slot, u32 w, u32 h);
     u32 frame_w_ = 0;
     u32 frame_h_ = 0;
     bool resources_ready_ = false;
@@ -69,18 +65,19 @@ private:
     neural::NeuralFrameGenBackend backend_;
     f32 phase_ = 0.5f;
 
-    // 回读环：4 槽（帧对处理需 2+2 帧裕量）。尺寸按 rgba16f 预算（w*h*8），
-    // rgba8 输入只用到前半。
-    static constexpr u32 kSlots = 4;
-    rhi::ResourceHandle readback_[kSlots]{};
-    static constexpr u32 kUploads = 3;   /// 深度 3：present 每帧消费时留 2 帧裕量
-    rhi::ResourceHandle upload_[kUploads]{};
-    bool upload_pending_[kUploads] = {false, false, false};
-    u32 pairs_done_ = 0;          ///< 成功处理的帧对数（producer 计数）
-    u32 frames_uploaded_ = 0;     ///< 已上传到 fg_result_ 的插值帧数（consumer 计数）
-    u32 upload_idx_for_present_ = 2;   ///< 本帧 pass 头要上传的缓冲（2 = 无）
+    static constexpr u32 kSlots = 3;
+    struct FrameSlot {
+        rhi::ResourceHandle readback = rhi::handles::INVALID_RESOURCE;
+        rhi::ResourceHandle upload = rhi::handles::INVALID_RESOURCE;
+        rhi::DataFormat format = rhi::DataFormat::Unknown;
+        u64 completion = 0;
+        u64 sourceFrame = 0;
+    };
+    FrameSlot slots_[kSlots]{};
+    u64 previous_frame_ = 0;
+    u64 history_start_ = 1;
+    u64 frames_uploaded_ = 0;
     u64 tick_ = 0;
-    bool last_present_ = false;
 
     std::vector<f32> frame_a_, frame_b_, frame_out_;
     std::string infer_err_;   // 首次失败只报一次
@@ -95,7 +92,8 @@ private:
     u32 dump_frame_ = 300;
     bool dump_copied_ = false;
     bool dump_done_ = false;
-    u64 dump_map_tick_ = 0;
+    u32 dump_slot_ = 0;
+    u64 dump_completion_ = 0;
 
     // 计时（R2.2 预算证据；每 120 tick 输出一次，decode/infer/encode 拆解）
     f32 last_cpu_ms_ = 0.0f;

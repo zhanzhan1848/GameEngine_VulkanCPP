@@ -37,6 +37,7 @@
 #include <iostream>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <vector>
 #include <cmath>
 #include <cstdio>
@@ -50,6 +51,16 @@ using namespace primal::math;
 namespace rhimath = primal::graphics::rhi::math;
 
 namespace {
+
+bool ManualNeuralGate() {
+    const char* value = std::getenv("DLSS_GATE_MANUAL");
+    return value && value[0] == '1';
+}
+
+std::string NeuralGateDump(const char* name) {
+    const char* path = std::getenv("DLSS_GATE_OUTPUT_DIR");
+    return (std::filesystem::path(path && *path ? path : "/tmp") / name).string();
+}
 
 // Texture helpers (RHIDeviceBase version — copied from
 // TestVulkanStandardPipelineSmoke.cpp:133-186). Vulkan has no UpdateTextureData
@@ -214,7 +225,7 @@ bool TestVulkanDLSSRenderGraph::Initialize() {
 
     // DLSS 集成门禁：本测试自带 env（在管线初始化前设置，模块据此激活）。
     // 仅本测试二进制受影响；TestVulkanSponzaRenderGraph 不读这些开关。
-    {
+    if (!ManualNeuralGate()) {
         std::cout << "[DLSSGate] enabling PRIMAL_FRAMEGEN / PRIMAL_NEURAL_NR" << std::endl;
         setenv("PRIMAL_FRAMEGEN", "1", 1);
         // PRESENT 默认关：窗口显示真实渲染帧。vendor FG 模型对静态内容有
@@ -226,9 +237,9 @@ bool TestVulkanDLSSRenderGraph::Initialize() {
         }
         setenv("PRIMAL_NEURAL_NR", "1", 1);
         setenv("PRIMAL_NEURAL_NR_INTERVAL", "6", 1);
-        setenv("PRIMAL_FRAMEGEN_DUMP", "/tmp/dlss_gate_fg.raw", 1);
+        setenv("PRIMAL_FRAMEGEN_DUMP", NeuralGateDump("dlss_gate_fg.raw").c_str(), 1);
         setenv("PRIMAL_FRAMEGEN_DUMP_FRAME", "100", 1);
-        setenv("PRIMAL_NEURAL_NR_DUMP", "/tmp/dlss_gate_nr.raw", 1);
+        setenv("PRIMAL_NEURAL_NR_DUMP", NeuralGateDump("dlss_gate_nr.raw").c_str(), 1);
         setenv("PRIMAL_NEURAL_NR_DUMP_FRAME", "100", 1);
     }
 
@@ -3418,6 +3429,10 @@ void TestVulkanDLSSRenderGraph::RunGIHalflife() {
 // 内容仍在前 w*h*8 字节）。判定后 std::_Exit(0/1)。
 // ============================================================================
 void TestVulkanDLSSRenderGraph::RunDLSSGate() {
+    if (ManualNeuralGate()) {
+        std::cout << "[DLSSGate] RESULT RENDERED frames=" << frameCount_ << std::endl;
+        std::_Exit(0);
+    }
     u32 gw = 1280, gh = 720;
     if (const char* e = std::getenv("DLSS_GATE_W")) gw = (u32)std::atoi(e);
     if (const char* e = std::getenv("DLSS_GATE_H")) gh = (u32)std::atoi(e);
@@ -3452,14 +3467,14 @@ void TestVulkanDLSSRenderGraph::RunDLSSGate() {
             } else {
                 v = 1.f;   // 非 ±0 即非零（fp16 位模式足够判定）
             }
-            if (e == 31 && (h & 0x3FFu) != 0) ++nan;
+            if (e == 31) ++nan;
             if (v != 0.f) ++nz;
         }
         const double ratio = double(nz) / double(total);
         const bool ok = ratio >= minNonzero && nan == 0;
         std::cout << "[DLSSGate] " << (ok ? "PASS" : "FAIL") << " " << path
                   << " nonzero=" << ratio * 100.0 << "% (min " << minNonzero * 100.0
-                  << "%) NaN=" << nan << std::endl;
+                  << "%) non_finite=" << nan << std::endl;
         return ok;
     };
 
@@ -3471,7 +3486,7 @@ void TestVulkanDLSSRenderGraph::RunDLSSGate() {
         std::cout << "[DLSSGate] " << (ready ? "PASS" : "FAIL")
                   << " FG present_ready (interpolated frames uploaded)" << std::endl;
         pass = pass && ready;
-        pass = checkDump("/tmp/dlss_gate_fg.raw", 0.30) && pass;
+        pass = checkDump(NeuralGateDump("dlss_gate_fg.raw").c_str(), 0.30) && pass;
     } else {
         std::cout << "[DLSSGate] FAIL FG module not initialized" << std::endl;
         pass = false;
@@ -3489,7 +3504,7 @@ void TestVulkanDLSSRenderGraph::RunDLSSGate() {
                   << " nan_free=" << (st.last_nan_free ? "yes" : "NO") << std::endl;
         pass = pass && inferred && st.last_nan_free &&
                st.last_nonzero_ratio >= 0.30f;
-        pass = checkDump("/tmp/dlss_gate_nr.raw", 0.30) && pass;
+        pass = checkDump(NeuralGateDump("dlss_gate_nr.raw").c_str(), 0.30) && pass;
     } else {
         std::cout << "[DLSSGate] FAIL NR module not initialized" << std::endl;
         pass = false;

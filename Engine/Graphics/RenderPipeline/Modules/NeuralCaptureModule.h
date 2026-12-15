@@ -41,6 +41,7 @@ struct NeuralCaptureInputs {
     u32 render_width = 0;
     u32 render_height = 0;
     u32 current_buffer_index = 0;
+    u64 source_frame = 0;
     bool camera_cut = false;                        // 本帧发生切镜
 };
 
@@ -86,6 +87,8 @@ private:
     u32 frame_in_take_ = 0;
     u32 take_idx_ = 0;
     u32 camera_resets_ = 0;
+    u64 first_source_frame_ = 0;
+    u64 last_source_frame_ = 0;
     bool active_ = true;
 
     // pack 导出平面（rgba32f UA|CopySource，持久）

@@ -10,7 +10,7 @@ using namespace metal;
 
 struct NeuralConvCB {
     float4 layer0;   // x=in_c y=out_c z=w_offset(f32 idx) w=b_offset
-    float4 layer1;   // x=kernel y=pad z=flags(bit0=expm1) w=net_residual
+    float4 layer1;   // x=relu y=final_layer z=expm1 w=add_residual
     float4 res;      // x=w y=h
 };
 
@@ -68,6 +68,8 @@ kernel void neural_conv(
     const int w_off = int(cb.layer0.z);
     const int b_off = int(cb.layer0.w);
     const bool use_expm1 = cb.layer1.z > 0.5f;
+    const bool use_relu = cb.layer1.x > 0.5f;
+    const bool final_layer = cb.layer1.y > 0.5f;
     const bool residual = cb.layer1.w > 0.5f;
 
     float4 nb0[9], nb1[9], nb2[9], nb3[9], nb4[9], nb5[9];
@@ -147,34 +149,18 @@ kernel void neural_conv(
             int o = t * 4 + q;
             if (o >= out_c) break;
             float val = acc[o];
-            if (use_expm1) {
-                val = (residual && o < 3)
-                    ? exp(val + res_in.read(uint2(gid))[o]) - 1.0f
-                    : exp(val) - 1.0f;
-            } else {
-                val = max(val, 0.0f);
-            }
+            if (use_relu) val = max(val, 0.0f);
+            if (residual && o < 3) val += res_in.read(uint2(gid))[o];
+            if (use_expm1) val = min(65504.0f, exp(min(val, log(65505.0f))) - 1.0f);
+            if (final_layer) val = max(val, 0.0f);
             v[q] = val;
         }
         packs[t] = v;
     }
-    if (gid.y < 2 && gid.x < 2) {
-        // 诊断探针（临时）：各输入纹理在 (0,0) 处的采样值写进 out0 前四像素。
-        float s0 = in0.read(uint2(0)).x, s1 = in1.read(uint2(0)).x;
-        float s2 = in2.read(uint2(0)).x, s3 = in3.read(uint2(0)).x;
-        float s4 = in4.read(uint2(0)).x, s5 = in5.read(uint2(0)).x;
-        float t0v = in0.read(uint2(0)).y, t1v = in1.read(uint2(0)).y;
-        float4 v = (gid.y == 0) ? (gid.x == 0 ? float4(s0, s1, s2, s3)
-                                              : float4(s4, s5, t0v, t1v))
-                                : float4(cb.layer0.x, cb.layer0.y,
-                                         cb.layer0.z, cb.layer0.w);
-        out0.write(v, uint2(gid.x, gid.y));
-    } else {
-        out0.write(packs[0], gid);
-    }
-    out1.write(packs[1], gid);
-    out2.write(packs[2], gid);
-    out3.write(packs[3], gid);
-    out4.write(packs[4], gid);
-    out5.write(packs[5], gid);
+    out0.write(packs[0], gid);
+    if (out_c > 4) out1.write(packs[1], gid);
+    if (out_c > 8) out2.write(packs[2], gid);
+    if (out_c > 12) out3.write(packs[3], gid);
+    if (out_c > 16) out4.write(packs[4], gid);
+    if (out_c > 20) out5.write(packs[5], gid);
 }

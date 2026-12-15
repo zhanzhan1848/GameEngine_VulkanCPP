@@ -8,6 +8,7 @@
 #include "NeuralDenoiseModule.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +28,7 @@ namespace {
 // 与 NeuralConv.comp / NeuralDenoise.metal 的 CB 逐字节镜像。
 struct NeuralConvCB {
     math::v4 layer0;   // x=in_c y=out_c z=w_offset(f32 idx) w=b_offset
-    math::v4 layer1;   // x=kernel y=pad z=flags(bit0=expm1) w=net_residual
+    math::v4 layer1;   // x=relu y=final_layer z=expm1 w=add_residual
     math::v4 res;      // x=w y=h
 };
 static_assert(sizeof(NeuralConvCB) == 48, "NeuralConvCB layout mismatch");
@@ -38,6 +39,10 @@ struct NeuralPackCB {
 static_assert(sizeof(NeuralPackCB) == 16, "NeuralPackCB layout mismatch");
 
 constexpr u32 kMaxConvChannels = 24;   // conv 层通道上限（kernel 寄存器数组）
+constexpr u32 kConvLayerCount = 4;
+constexpr u32 kVulkanWeightsBinding = 12;
+constexpr u32 kVulkanLayerBinding = 13;
+constexpr u32 kVulkanResidualBinding = 14;
 constexpr float kDepthNorm = 1.0f / 16.0f;
 
 std::vector<u8> ReadFileBytes(const std::string& path) {
@@ -178,9 +183,14 @@ bool NeuralDenoiseModule::Initialize(RHIDeviceBase* device, u32 render_width, u3
                   << ") — disabled" << std::endl;
         return false;
     }
-    if (net.layers.empty()) return false;
+    if (net.layers.size() != kConvLayerCount || net.input_dim != 7 || net.output_dim != 3) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[NeuralDenoise] expected four layers with 7 inputs and 3 outputs"
+                  << std::endl;
+        return false;
+    }
     for (const neural::LayerDesc& d : net.layers) {
-        if (d.kind != neural::LayerKind::Conv || d.out_dim > kMaxConvChannels) {
+        if (d.kind != neural::LayerKind::Conv || d.in_dim > kMaxConvChannels ||
+            d.out_dim > kMaxConvChannels || d.activation == neural::Activation::Sigmoid) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[NeuralDenoise] unsupported layer topology"
                       << std::endl;
             return false;
@@ -253,9 +263,9 @@ bool NeuralDenoiseModule::Initialize(RHIDeviceBase* device, u32 render_width, u3
         DescriptorSetLayoutBinding cb_[15];   // 15 条目（数组必须 15，勿回 14）
         for (u32 i = 0; i < 6; ++i) cb_[i] = {i, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr};
         for (u32 i = 6; i < 12; ++i) cb_[i] = {i, DescriptorType::StorageImage, 1, ShaderStage::Compute, nullptr};
-        cb_[12] = {12, DescriptorType::SampledImage,  1, ShaderStage::Compute, nullptr};   // 残差源
-        cb_[13] = {13, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};   // weights (SSBO)
-        cb_[14] = {14, DescriptorType::UniformBuffer, 1, ShaderStage::Compute, nullptr};   // CB
+        cb_[kVulkanWeightsBinding] = {kVulkanWeightsBinding, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
+        cb_[kVulkanLayerBinding] = {kVulkanLayerBinding, DescriptorType::UniformBuffer, 1, ShaderStage::Compute, nullptr};
+        cb_[kVulkanResidualBinding] = {kVulkanResidualBinding, DescriptorType::SampledImage, 1, ShaderStage::Compute, nullptr};
         conv_set_layout_ = device->CreateDescriptorSetLayout({15, cb_});
     } else {
         DescriptorSetLayoutBinding pb[] = {
@@ -298,6 +308,7 @@ bool NeuralDenoiseModule::Initialize(RHIDeviceBase* device, u32 render_width, u3
     td.size = {render_width_, render_height_, 1};
     td.type = TextureType::Texture2D;
     td.usage = TextureUsage::ShaderResource | TextureUsage::UnorderedAccess;
+    if (!dump_path_.empty()) td.usage = td.usage | TextureUsage::CopySource;
     td.format = DataFormat::RGBA16_Float;
     td.name = "NeuralDn_Bank";
     for (u32 i = 0; i < 6; ++i) {
@@ -306,7 +317,7 @@ bool NeuralDenoiseModule::Initialize(RHIDeviceBase* device, u32 render_width, u3
     }
     // MLX 路径要 CPU 回读 pack 输出（CopySource）；kernel 路径的 dump 快照
     // 也走同一用法（Metal validation 对 usage 语义有断言，见下 denoised_）。
-    if (use_mlx_) td.usage = td.usage | TextureUsage::CopySource;
+    if (use_mlx_ || !dump_path_.empty()) td.usage = td.usage | TextureUsage::CopySource;
     td.name = "NeuralDn_Pack";
     pack_p0_ = device->CreateTexture(td);
     pack_p1_ = device->CreateTexture(td);
@@ -316,11 +327,12 @@ bool NeuralDenoiseModule::Initialize(RHIDeviceBase* device, u32 render_width, u3
     td.name = "NeuralDn_Out";
     denoised_ = device->CreateTexture(td);
     td.size = {1, 1, 1};
-    // kernel 声明了对全部 6 张输出纹理的写访问——占位纹理也要 ShaderWrite，
-    // 否则 Metal validation 断言（usage 0x01 != ShaderWrite）直接中止。
-    td.usage = TextureUsage::ShaderResource | TextureUsage::UnorderedAccess;
-    td.name = "NeuralDn_Dummy";
+    td.usage = TextureUsage::ShaderResource;
+    td.name = "NeuralDn_UnusedSample";
     dummy_tex_ = device->CreateTexture(td);
+    td.usage = TextureUsage::UnorderedAccess;
+    td.name = "NeuralDn_UnusedStore";
+    dummy_output_ = device->CreateTexture(td);
 
     BufferDesc wDesc{};
     wDesc.size = (u64)net.weights.size() * 4ull;
@@ -346,18 +358,16 @@ bool NeuralDenoiseModule::Initialize(RHIDeviceBase* device, u32 render_width, u3
     for (u32 i = 0; i < 4; ++i) layer_cb_[i] = device->CreateBuffer(cbDesc);
     for (u32 i = 0; i < 3; ++i) pack_cb_[i] = device->CreateBuffer(cbDesc);
 
-    // 层 CB（静态）：{in,out,w_off,b_off} {k,pad,expm1,net_residual} {w,h}
+    // The output stays in log space, with the input residual added on the final layer.
     for (u32 i = 0; i < layer_count_; ++i) {
         const neural::LayerDesc& d = net.layers[i];
         if (auto* cb = static_cast<NeuralConvCB*>(device->MapBuffer(layer_cb_[i]))) {
             cb->layer0 = math::v4{float(d.in_dim), float(d.out_dim),
                                   float(d.w_offset), float(d.b_offset)};
-            // 2026-09-15：末层 expm1 后写 rgba16f，值 >65504 溢出为 INF——
-            // 改为输出 log 域（fp16 安全），expm1 由消费端（Fusion/调试显示）
-            // 执行。剥离 expm1 位，保留残差位（residual 在 log 域相加）。
-            cb->layer1 = math::v4{float(d.kernel), float(d.pad),
-                                  0.0f,
-                                  (net.flags & 1u) ? 1.0f : 0.0f};
+            const bool finalLayer = i + 1 == layer_count_;
+            cb->layer1 = math::v4{d.activation == neural::Activation::Relu ? 1.f : 0.f,
+                                  finalLayer ? 1.f : 0.f, 0.f,
+                                  (finalLayer && (net.flags & 1u)) ? 1.f : 0.f};
             cb->res = math::v4{float(render_width_), float(render_height_), 0.0f, 0.0f};
             device_->UnmapBuffer(layer_cb_[i]);
         }
@@ -372,7 +382,6 @@ bool NeuralDenoiseModule::Initialize(RHIDeviceBase* device, u32 render_width, u3
 
     // ---- 层描述符（init 写死；conv 层每帧零更新）----
     // L0: A→B；L1: B→A；L2: A→B；L3: B→denoised。bank 内未用通道绑 dummy。
-    const u32 layer_ubo_vk = 13, layer_ubo_mtl = 1;
     rhi::ResourceHandle in_l0[6] = {pack_p0_, pack_p1_, dummy_tex_, dummy_tex_,
                                     dummy_tex_, dummy_tex_};
     auto bind_bank_in = [&](DescriptorSetHandle set, const rhi::ResourceHandle* tex) {
@@ -419,7 +428,7 @@ bool NeuralDenoiseModule::Initialize(RHIDeviceBase* device, u32 render_width, u3
             infos[i].imageView = (i == 3) ? pack_p0_ : dummy_tex_;
             infos[i].imageLayout = ResourceState::ShaderResource;
             w[i].dstSet = conv_sets_[i];
-            w[i].dstBinding = isVk ? 14u : 12u;
+            w[i].dstBinding = isVk ? kVulkanResidualBinding : 12u;
             w[i].descriptorCount = 1;
             w[i].descriptorType = DescriptorType::SampledImage;
             w[i].imageInfo = &infos[i];
@@ -432,9 +441,8 @@ bool NeuralDenoiseModule::Initialize(RHIDeviceBase* device, u32 render_width, u3
         WriteDescriptorSet w[6] = {};
         DescriptorImageInfo* infos = new DescriptorImageInfo[6];
         for (u32 i = 0; i < 6; ++i) {
-            infos[i].imageView = (i == 0) ? denoised_ : dummy_tex_;
-            infos[i].imageLayout = i == 0 ? ResourceState::UnorderedAccess
-                                          : ResourceState::ShaderResource;
+            infos[i].imageView = (i == 0) ? denoised_ : dummy_output_;
+            infos[i].imageLayout = ResourceState::UnorderedAccess;
             w[i].dstSet = conv_sets_[3];
             w[i].dstBinding = 6 + i;
             w[i].descriptorCount = 1;
@@ -450,12 +458,12 @@ bool NeuralDenoiseModule::Initialize(RHIDeviceBase* device, u32 render_width, u3
         DescriptorBufferInfo cInfo{layer_cb_[i], 0, sizeof(NeuralConvCB)};
         WriteDescriptorSet w[2] = {};
         w[0].dstSet = conv_sets_[i];
-        w[0].dstBinding = isVk ? 12 : 0;
+        w[0].dstBinding = isVk ? kVulkanWeightsBinding : 0;
         w[0].descriptorCount = 1;
         w[0].descriptorType = DescriptorType::StorageBuffer;
         w[0].bufferInfo = &wInfo;
         w[1].dstSet = conv_sets_[i];
-        w[1].dstBinding = isVk ? 13 : 1;
+        w[1].dstBinding = isVk ? kVulkanLayerBinding : 1;
         w[1].descriptorCount = 1;
         w[1].descriptorType = DescriptorType::UniformBuffer;
         w[1].bufferInfo = &cInfo;
@@ -506,6 +514,9 @@ void NeuralDenoiseModule::Shutdown() {
     denoised_ = handles::INVALID_RESOURCE;
     if (dummy_tex_ != handles::INVALID_RESOURCE) device_->DestroyTexture(dummy_tex_);
     dummy_tex_ = handles::INVALID_RESOURCE;
+    if (dummy_output_ != handles::INVALID_RESOURCE) device_->DestroyTexture(dummy_output_);
+    dummy_output_ = handles::INVALID_RESOURCE;
+    textures_initialized_ = false;
     if (weights_buf_ != handles::INVALID_RESOURCE) device_->DestroyBuffer(weights_buf_);
     weights_buf_ = handles::INVALID_RESOURCE;
     for (u32 i = 0; i < 4; ++i) {
@@ -524,10 +535,14 @@ void NeuralDenoiseModule::Shutdown() {
         if (mlx_upload_[i] != handles::INVALID_RESOURCE)
             device_->DestroyBuffer(mlx_upload_[i]);
         mlx_readback_[i] = mlx_upload_[i] = handles::INVALID_RESOURCE;
-        mlx_pending_[i] = mlx_slot_done_[i] = false;
+        mlx_pending_[i] = mlx_submitted_[i] = false;
+        mlx_serial_[i] = 0;
     }
     mlx_backend_.Shutdown();
     use_mlx_ = false;
+    mlx_uploaded_ = 0;
+    tick_ = 0;
+    dump_copied_ = dump_done_ = false;
     conv_pipeline_ = handles::INVALID_PIPELINE;
     pack_pipeline_ = handles::INVALID_PIPELINE;
     device_ = nullptr;
@@ -551,17 +566,30 @@ bool NeuralDenoiseModule::EnsureStaging() {
 // ---------------------------------------------------------------------------
 void NeuralDenoiseModule::AddPass(RenderGraph& graph, const NeuralDenoiseInputs& inputs) {
     if (!IsInitialized()) return;
+    const u32 width = inputs.render_width ? inputs.render_width : render_width_;
+    const u32 height = inputs.render_height ? inputs.render_height : render_height_;
+    if (width != render_width_ || height != render_height_) {
+        auto* device = device_;
+        device->WaitIdle();
+        if (!Initialize(device, width, height)) {
+            Shutdown();
+            return;
+        }
+    }
     const u32 cbIdx = inputs.current_buffer_index % 3;
+    if (use_mlx_) {
+        const auto& completion = device_->FrameSlotCompletions();
+        if (!completion.CanReuse(cbIdx, mlx_serial_[cbIdx])) return;
+        if (mlx_submitted_[cbIdx]) {
+            mlx_pending_[cbIdx] = MlxProcessSlot(cbIdx, width, height);
+            mlx_submitted_[cbIdx] = false;
+        }
+    }
     ++tick_;
     if (tick_ == 1 || tick_ == 303 || tick_ == 306) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[NeuralDenoise] AddPass tick=" << tick_
                   << " gi_valid=" << inputs.spgi_gi_output.IsValid() << std::endl;
     }
-
-    auto resolvePhys = [&graph](RGResourceHandle h) -> ResourceHandle {
-        auto* r = graph.GetResource(h);
-        return r ? r->GetPhysicalHandle() : handles::INVALID_RESOURCE;
-    };
 
     graph.AddPass<int>(
         "NeuralDenoise",
@@ -591,8 +619,15 @@ void NeuralDenoiseModule::AddPass(RenderGraph& graph, const NeuralDenoiseInputs&
             const u32 w = inputs.render_width ? inputs.render_width : render_width_;
             const u32 h = inputs.render_height ? inputs.render_height : render_height_;
 
+            if (!textures_initialized_) {
+                InsertStateBarrier(cmd, dummy_tex_, ResourceState::Unknown, ResourceState::ShaderResource);
+                InsertStateBarrier(cmd, dummy_output_, ResourceState::Unknown, ResourceState::UnorderedAccess);
+                InsertStateBarrier(cmd, denoised_, ResourceState::Unknown, ResourceState::ShaderResource);
+                textures_initialized_ = true;
+            }
+
             // ---- MLX 回传：上一轮该槽的推理结果 → denoised_ ----
-            const u32 mlx_slot = tick_ % 3;
+            const u32 mlx_slot = cbIdx;
             if (use_mlx_ && mlx_pending_[mlx_slot]) {
                 InsertStateBarrier(cmd, denoised_, ResourceState::ShaderResource,
                                    ResourceState::CopyDest);
@@ -603,6 +638,11 @@ void NeuralDenoiseModule::AddPass(RenderGraph& graph, const NeuralDenoiseInputs&
                 InsertStateBarrier(cmd, denoised_, ResourceState::CopyDest,
                                    ResourceState::ShaderResource);
                 mlx_pending_[mlx_slot] = false;
+                ++mlx_uploaded_;
+                if (mlx_uploaded_ == 1 || mlx_uploaded_ % 30 == 0) {
+                    PRIMAL_LOG_STREAM(Info, "Render") << "[NeuralDenoise] mlx uploaded="
+                               << mlx_uploaded_ << std::endl;
+                }
             }
 
             // ---- pack ----
@@ -637,6 +677,8 @@ void NeuralDenoiseModule::AddPass(RenderGraph& graph, const NeuralDenoiseInputs&
 
             // gi 上一阶段 UA 写出 → SRV；depth/normal 已是 SRV。
             InsertStateBarrier(cmd, gi, ResourceState::UnorderedAccess, ResourceState::ShaderResource);
+            InsertStateBarrier(cmd, pack_p0_, ResourceState::ShaderResource, ResourceState::UnorderedAccess);
+            InsertStateBarrier(cmd, pack_p1_, ResourceState::ShaderResource, ResourceState::UnorderedAccess);
             cmd->BindComputePipeline(pack_pipeline_);
             const DescriptorSetHandle psets[] = {pack_sets_[cbIdx]};
             cmd->BindDescriptorSets(PipelineBindPoint::Compute, pack_layout_, 0, 1, psets, 0, nullptr);
@@ -655,10 +697,12 @@ void NeuralDenoiseModule::AddPass(RenderGraph& graph, const NeuralDenoiseInputs&
                 cmd->CopyTextureToBuffer(pack_p0_, mlx_readback_[mlx_slot], &r, 1);
                 r.bufferOffset = static_cast<u64>(w) * h * 8ull;
                 cmd->CopyTextureToBuffer(pack_p1_, mlx_readback_[mlx_slot], &r, 1);
+                mlx_serial_[mlx_slot] = device_->FrameSlotCompletions().Serial(mlx_slot);
+                mlx_submitted_[mlx_slot] = true;
                 InsertStateBarrier(cmd, pack_p0_, ResourceState::CopySource,
-                                   ResourceState::UnorderedAccess);
+                                   ResourceState::ShaderResource);
                 InsertStateBarrier(cmd, pack_p1_, ResourceState::CopySource,
-                                   ResourceState::UnorderedAccess);
+                                   ResourceState::ShaderResource);
                 // MLX 路径没有 dump 流（对拍/PSNR 走 TestNeuralMLXShim 与
                 // 离线 dump 工具）；CPU 侧推理在 AddPass 尾部。
                 return;
@@ -682,8 +726,20 @@ void NeuralDenoiseModule::AddPass(RenderGraph& graph, const NeuralDenoiseInputs&
             }
             InsertStateBarrier(cmd, pack_p0_, ResourceState::UnorderedAccess, ResourceState::ShaderResource);
             InsertStateBarrier(cmd, pack_p1_, ResourceState::UnorderedAccess, ResourceState::ShaderResource);
-            cmd->BindComputePipeline(conv_pipeline_);
             for (u32 l = 0; l < layer_count_; ++l) {
+                const bool finalLayer = l + 1 == layer_count_;
+                const rhi::ResourceHandle* outputBank = l % 2 == 0 ? bank_b_ : bank_a_;
+                if (finalLayer) {
+                    InsertStateBarrier(cmd, denoised_, ResourceState::ShaderResource,
+                                       ResourceState::UnorderedAccess);
+                } else {
+                    for (u32 i = 0; i < 6; ++i) {
+                        InsertStateBarrier(cmd, outputBank[i], ResourceState::ShaderResource,
+                                           ResourceState::UnorderedAccess);
+                    }
+                }
+                // Metal write transitions can end the current compute encoder.
+                cmd->BindComputePipeline(conv_pipeline_);
                 const DescriptorSetHandle csets[] = {conv_sets_[l]};
                 cmd->BindDescriptorSets(PipelineBindPoint::Compute, conv_layout_, 0, 1, csets, 0, nullptr);
                 cmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
@@ -711,10 +767,9 @@ void NeuralDenoiseModule::AddPass(RenderGraph& graph, const NeuralDenoiseInputs&
                         InsertStateBarrier(cmd, bank_a_[t], ResourceState::CopySource, ResourceState::UnorderedAccess);
                     }
                 }
-                if (l + 1 < layer_count_) {
-                    const bool wrote_b = (l % 2 == 0);
+                if (!finalLayer) {
                     for (u32 i = 0; i < 6; ++i)
-                        InsertStateBarrier(cmd, wrote_b ? bank_b_[i] : bank_a_[i],
+                        InsertStateBarrier(cmd, outputBank[i],
                                            ResourceState::UnorderedAccess,
                                            ResourceState::ShaderResource);
                 }
@@ -748,16 +803,6 @@ void NeuralDenoiseModule::AddPass(RenderGraph& graph, const NeuralDenoiseInputs&
         dump_done_ = true;
     }
 
-    // MLX 路径：CPU 侧回读→推理→回传准备（2 帧前的槽）。MapBuffer 会等
-    // GPU 完成，裕量槽避免每帧 stall。
-    if (use_mlx_ && tick_ >= 3) {
-        const u32 done_slot = (tick_ - 2) % 3;
-        if (!mlx_slot_done_[done_slot]) {
-            const u32 w = render_width_, h = render_height_;
-            mlx_pending_[done_slot] = MlxProcessSlot(done_slot, w, h);
-            mlx_slot_done_[done_slot] = true;   // 失败只尝试一次，槽停用
-        }
-    }
 }
 
 bool NeuralDenoiseModule::MlxProcessSlot(u32 slot, u32 w, u32 h) {
@@ -789,6 +834,9 @@ bool NeuralDenoiseModule::MlxProcessSlot(u32 slot, u32 w, u32 h) {
         }
         return false;
     }
+    if (!std::all_of(mlx_out_.begin(), mlx_out_.end(), [](f32 x) {
+        return (std::bit_cast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+    })) return false;
 
     auto* up = static_cast<u16*>(device_->MapBuffer(mlx_upload_[slot]));
     if (!up) return false;

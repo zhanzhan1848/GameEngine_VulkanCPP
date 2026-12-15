@@ -351,7 +351,7 @@ void NeuralCaptureModule::AddPass(RenderGraph& graph, const NeuralCaptureInputs&
     const u32 dst = ping_ ^ 1;
 
     // 相机切镜 → 当前 take 作废重采。
-    if (inputs.camera_cut && frame_in_take_ > 0) {
+    if (inputs.camera_cut && frame_in_take_ > 0 && frame_in_take_ < frames_per_take_) {
         ++camera_resets_;
         frame_in_take_ = 0;
         ping_ = 0;
@@ -371,101 +371,106 @@ void NeuralCaptureModule::AddPass(RenderGraph& graph, const NeuralCaptureInputs&
     // ================================================================
     // Pass 1: Welford 更新（读 ping_ 槽 + 本帧 SPGI 输出，写 dst 槽）
     // ================================================================
-    graph.AddPass<int>(
-        "NeuralCapture_Update",
-        RGPassType::Compute,
-        RGPassCategory::PostProcess,
-        [](int&, RenderGraphBuilder& builder) { builder.SideEffect(); },
-        [this, inputs, cbIdx, w, h, dst, isVk](const int&, RenderGraphContext& ctx) {
-            auto cmd = ctx.cmdBuffer;
-            auto phys = [&](RGResourceHandle rg) -> ResourceHandle {
-                auto* r = ctx.graph->GetResource(rg);
-                return r ? r->GetPhysicalHandle() : handles::INVALID_RESOURCE;
-            };
-            const ResourceHandle gi = phys(inputs.spgi_gi_output);
-            const ResourceHandle depth = phys(inputs.gbuffer_depth);
-            const ResourceHandle normal = phys(inputs.gbuffer_normal);
-            if (gi == handles::INVALID_RESOURCE || depth == handles::INVALID_RESOURCE ||
-                normal == handles::INVALID_RESOURCE) {
-                static bool logged_fail = false;
-                if (!logged_fail) {
-                    logged_fail = true;
-                    PRIMAL_LOG_STREAM(Error, "Render") << "[NeuralCapture] exec resolve fail: gi="
-                              << (gi == handles::INVALID_RESOURCE) << " depth="
-                              << (depth == handles::INVALID_RESOURCE) << " normal="
-                              << (normal == handles::INVALID_RESOURCE) << std::endl;
+    if (frame_in_take_ < frames_per_take_ &&
+        (frame_in_take_ == 0 || inputs.source_frame != last_source_frame_)) {
+        graph.AddPass<int>(
+            "NeuralCapture_Update",
+            RGPassType::Compute,
+            RGPassCategory::PostProcess,
+            [](int&, RenderGraphBuilder& builder) { builder.SideEffect(); },
+            [this, inputs, cbIdx, w, h, dst, isVk](const int&, RenderGraphContext& ctx) {
+                auto cmd = ctx.cmdBuffer;
+                auto phys = [&](RGResourceHandle rg) -> ResourceHandle {
+                    auto* r = ctx.graph->GetResource(rg);
+                    return r ? r->GetPhysicalHandle() : handles::INVALID_RESOURCE;
+                };
+                const ResourceHandle gi = phys(inputs.spgi_gi_output);
+                const ResourceHandle depth = phys(inputs.gbuffer_depth);
+                const ResourceHandle normal = phys(inputs.gbuffer_normal);
+                if (gi == handles::INVALID_RESOURCE || depth == handles::INVALID_RESOURCE ||
+                    normal == handles::INVALID_RESOURCE) {
+                    static bool logged_fail = false;
+                    if (!logged_fail) {
+                        logged_fail = true;
+                        PRIMAL_LOG_STREAM(Error, "Render") << "[NeuralCapture] exec resolve fail: gi="
+                                  << (gi == handles::INVALID_RESOURCE) << " depth="
+                                  << (depth == handles::INVALID_RESOURCE) << " normal="
+                                  << (normal == handles::INVALID_RESOURCE) << std::endl;
+                    }
+                    return;
                 }
-                return;
-            }
-            {
-                static bool logged_exec = false;
-                if (!logged_exec) {
-                    logged_exec = true;
-                    PRIMAL_LOG_STREAM(Error, "Render") << "[NeuralCapture] update exec OK" << std::endl;
+                {
+                    static bool logged_exec = false;
+                    if (!logged_exec) {
+                        logged_exec = true;
+                        PRIMAL_LOG_STREAM(Error, "Render") << "[NeuralCapture] update exec OK" << std::endl;
+                    }
                 }
-            }
-            const u32 ping = ping_;
+                const u32 ping = ping_;
 
-            // 描述符（0..2 sampled，3..5 storage image，6 UBO）
-            DescriptorImageInfo giInfo;   giInfo.imageView = gi;   giInfo.imageLayout = ResourceState::ShaderResource;
-            DescriptorImageInfo meanPrev; meanPrev.imageView = acc_mean_[ping]; meanPrev.imageLayout = ResourceState::ShaderResource;
-            DescriptorImageInfo m2Prev;   m2Prev.imageView = acc_m2_[ping];   m2Prev.imageLayout = ResourceState::ShaderResource;
-            DescriptorImageInfo meanDst;  meanDst.imageView = acc_mean_[dst];  meanDst.imageLayout = ResourceState::UnorderedAccess;
-            DescriptorImageInfo m2Dst;    m2Dst.imageView = acc_m2_[dst];    m2Dst.imageLayout = ResourceState::UnorderedAccess;
-            DescriptorImageInfo noisyInfo; noisyInfo.imageView = noisy_sample_; noisyInfo.imageLayout = ResourceState::UnorderedAccess;
-            DescriptorBufferInfo uboInfo; uboInfo.buffer = cb_[cbIdx]; uboInfo.offset = 0; uboInfo.range = sizeof(NeuralCaptureCB);
+                // 描述符（0..2 sampled，3..5 storage image，6 UBO）
+                DescriptorImageInfo giInfo;   giInfo.imageView = gi;   giInfo.imageLayout = ResourceState::ShaderResource;
+                DescriptorImageInfo meanPrev; meanPrev.imageView = acc_mean_[ping]; meanPrev.imageLayout = ResourceState::ShaderResource;
+                DescriptorImageInfo m2Prev;   m2Prev.imageView = acc_m2_[ping];   m2Prev.imageLayout = ResourceState::ShaderResource;
+                DescriptorImageInfo meanDst;  meanDst.imageView = acc_mean_[dst];  meanDst.imageLayout = ResourceState::UnorderedAccess;
+                DescriptorImageInfo m2Dst;    m2Dst.imageView = acc_m2_[dst];    m2Dst.imageLayout = ResourceState::UnorderedAccess;
+                DescriptorImageInfo noisyInfo; noisyInfo.imageView = noisy_sample_; noisyInfo.imageLayout = ResourceState::UnorderedAccess;
+                DescriptorBufferInfo uboInfo; uboInfo.buffer = cb_[cbIdx]; uboInfo.offset = 0; uboInfo.range = sizeof(NeuralCaptureCB);
 
-            WriteDescriptorSet writes[7] = {};
-            writes[0].dstSet = update_sets_[cbIdx]; writes[0].dstBinding = 0;
-            writes[0].descriptorCount = 1; writes[0].descriptorType = DescriptorType::SampledImage;
-            writes[0].imageInfo = &giInfo;
-            writes[1].dstSet = update_sets_[cbIdx]; writes[1].dstBinding = 1;
-            writes[1].descriptorCount = 1; writes[1].descriptorType = DescriptorType::SampledImage;
-            writes[1].imageInfo = &meanPrev;
-            writes[2].dstSet = update_sets_[cbIdx]; writes[2].dstBinding = 2;
-            writes[2].descriptorCount = 1; writes[2].descriptorType = DescriptorType::SampledImage;
-            writes[2].imageInfo = &m2Prev;
-            writes[3].dstSet = update_sets_[cbIdx]; writes[3].dstBinding = 3;
-            writes[3].descriptorCount = 1; writes[3].descriptorType = DescriptorType::StorageImage;
-            writes[3].imageInfo = &meanDst;
-            writes[4].dstSet = update_sets_[cbIdx]; writes[4].dstBinding = 4;
-            writes[4].descriptorCount = 1; writes[4].descriptorType = DescriptorType::StorageImage;
-            writes[4].imageInfo = &m2Dst;
-            writes[5].dstSet = update_sets_[cbIdx]; writes[5].dstBinding = 5;
-            writes[5].descriptorCount = 1; writes[5].descriptorType = DescriptorType::StorageImage;
-            writes[5].imageInfo = &noisyInfo;
-            writes[6].dstSet = update_sets_[cbIdx]; writes[6].dstBinding = update_ubo_binding_;
-            writes[6].descriptorCount = 1; writes[6].descriptorType = DescriptorType::UniformBuffer;
-            writes[6].bufferInfo = &uboInfo;
-            device_->UpdateDescriptorSets(7, writes);
+                WriteDescriptorSet writes[7] = {};
+                writes[0].dstSet = update_sets_[cbIdx]; writes[0].dstBinding = 0;
+                writes[0].descriptorCount = 1; writes[0].descriptorType = DescriptorType::SampledImage;
+                writes[0].imageInfo = &giInfo;
+                writes[1].dstSet = update_sets_[cbIdx]; writes[1].dstBinding = 1;
+                writes[1].descriptorCount = 1; writes[1].descriptorType = DescriptorType::SampledImage;
+                writes[1].imageInfo = &meanPrev;
+                writes[2].dstSet = update_sets_[cbIdx]; writes[2].dstBinding = 2;
+                writes[2].descriptorCount = 1; writes[2].descriptorType = DescriptorType::SampledImage;
+                writes[2].imageInfo = &m2Prev;
+                writes[3].dstSet = update_sets_[cbIdx]; writes[3].dstBinding = 3;
+                writes[3].descriptorCount = 1; writes[3].descriptorType = DescriptorType::StorageImage;
+                writes[3].imageInfo = &meanDst;
+                writes[4].dstSet = update_sets_[cbIdx]; writes[4].dstBinding = 4;
+                writes[4].descriptorCount = 1; writes[4].descriptorType = DescriptorType::StorageImage;
+                writes[4].imageInfo = &m2Dst;
+                writes[5].dstSet = update_sets_[cbIdx]; writes[5].dstBinding = 5;
+                writes[5].descriptorCount = 1; writes[5].descriptorType = DescriptorType::StorageImage;
+                writes[5].imageInfo = &noisyInfo;
+                writes[6].dstSet = update_sets_[cbIdx]; writes[6].dstBinding = update_ubo_binding_;
+                writes[6].descriptorCount = 1; writes[6].descriptorType = DescriptorType::UniformBuffer;
+                writes[6].bufferInfo = &uboInfo;
+                device_->UpdateDescriptorSets(7, writes);
 
-            // prev 统计槽与 SPGI 输出上一阶段都是 UA 写出 → 手工 UA→SRV。
-            InsertStateBarrier(cmd, acc_mean_[ping], ResourceState::UnorderedAccess, ResourceState::ShaderResource);
-            InsertStateBarrier(cmd, acc_m2_[ping], ResourceState::UnorderedAccess, ResourceState::ShaderResource);
-            InsertStateBarrier(cmd, gi, ResourceState::UnorderedAccess, ResourceState::ShaderResource);
+                // prev 统计槽与 SPGI 输出上一阶段都是 UA 写出 → 手工 UA→SRV。
+                InsertStateBarrier(cmd, acc_mean_[ping], ResourceState::UnorderedAccess, ResourceState::ShaderResource);
+                InsertStateBarrier(cmd, acc_m2_[ping], ResourceState::UnorderedAccess, ResourceState::ShaderResource);
+                InsertStateBarrier(cmd, gi, ResourceState::UnorderedAccess, ResourceState::ShaderResource);
 
-            // 2026-09-22 Vulkan 布局契约修复：本帧写目标（dst 槽 + noisy 样本）
-            // 先收敛回 GENERAL——Vulkan InsertBarrier 以跟踪状态为 oldLayout，
-            // 只需声明 afterState=UA；此后描述符以 UA(GENERAL) 承诺写访问。
-            // 缺此屏障时写目标停在 SRO/UNDEFINED，存储写入被吞（VUID-09600）。
-            if (isVk) {
-                InsertStateBarrier(cmd, acc_mean_[dst], ResourceState::ShaderResource, ResourceState::UnorderedAccess);
-                InsertStateBarrier(cmd, acc_m2_[dst], ResourceState::ShaderResource, ResourceState::UnorderedAccess);
-                InsertStateBarrier(cmd, noisy_sample_, ResourceState::ShaderResource, ResourceState::UnorderedAccess);
-            }
+                // 2026-09-22 Vulkan 布局契约修复：本帧写目标（dst 槽 + noisy 样本）
+                // 先收敛回 GENERAL——Vulkan InsertBarrier 以跟踪状态为 oldLayout，
+                // 只需声明 afterState=UA；此后描述符以 UA(GENERAL) 承诺写访问。
+                // 缺此屏障时写目标停在 SRO/UNDEFINED，存储写入被吞（VUID-09600）。
+                if (isVk) {
+                    InsertStateBarrier(cmd, acc_mean_[dst], ResourceState::ShaderResource, ResourceState::UnorderedAccess);
+                    InsertStateBarrier(cmd, acc_m2_[dst], ResourceState::ShaderResource, ResourceState::UnorderedAccess);
+                    InsertStateBarrier(cmd, noisy_sample_, ResourceState::ShaderResource, ResourceState::UnorderedAccess);
+                }
 
-            cmd->BindComputePipeline(update_pipeline_);
-            const DescriptorSetHandle sets[] = {update_sets_[cbIdx]};
-            cmd->BindDescriptorSets(PipelineBindPoint::Compute, update_layout_, 0, 1, sets, 0, nullptr);
-            cmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+                cmd->BindComputePipeline(update_pipeline_);
+                const DescriptorSetHandle sets[] = {update_sets_[cbIdx]};
+                cmd->BindDescriptorSets(PipelineBindPoint::Compute, update_layout_, 0, 1, sets, 0, nullptr);
+                cmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
 
-            // dst 槽恢复 UA（下一帧作为 prev 再降 SRV）。
-            InsertStateBarrier(cmd, acc_mean_[dst], ResourceState::UnorderedAccess, ResourceState::UnorderedAccess);
+                // dst 槽恢复 UA（下一帧作为 prev 再降 SRV）。
+                InsertStateBarrier(cmd, acc_mean_[dst], ResourceState::UnorderedAccess, ResourceState::UnorderedAccess);
 
-            // 翻转与计数（渲染线程串行执行，安全）。
-            ping_ = dst;
-            ++frame_in_take_;
-        });
+                // 翻转与计数（渲染线程串行执行，安全）。
+                ping_ = dst;
+                if (frame_in_take_ == 0) first_source_frame_ = inputs.source_frame;
+                last_source_frame_ = inputs.source_frame;
+                ++frame_in_take_;
+            });
+    }
 
     // ================================================================
     // take 满帧 → pack + 落盘
@@ -618,6 +623,9 @@ void NeuralCaptureModule::AddPass(RenderGraph& graph, const NeuralCaptureInputs&
                  << "  \"tag\": \"" << tag_ << "\",\n"
                  << "  \"plane_texel_bytes\": 16,\n"
                  << "  \"plane_format\": \"rgba32f\",\n"
+                 << "  \"signal_id\": \"spgi.diffuse.linear.v1\",\n"
+                 << "  \"first_source_frame\": " << first_source_frame_ << ",\n"
+                 << "  \"last_source_frame\": " << last_source_frame_ << ",\n"
                  << "  \"planes\": [\"gt_mean\", \"gt_var\", \"depth_raw\", \"normal\", \"noisy_1spp\"],\n"
                  << "  \"normal_encoding\": \"world_xyz\",\n"
                  << "  \"near\": " << z_near_ << ",\n"

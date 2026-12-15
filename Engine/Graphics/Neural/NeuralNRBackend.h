@@ -11,12 +11,16 @@
 
 #include <string>
 
+#include "../../Neural/Backends/MLX/ShimLibrary.h"
+
 #include "Graphics/Neural/NeuralWeights.h"
 
 namespace primal::graphics::neural {
 
 class NeuralNRBackend {
 public:
+    ~NeuralNRBackend() { Shutdown(); }
+
     /// 加载 shim 并创建 NR 模型。weights_path = .dlssmodel 包目录。
     bool Initialize(const std::string& package_path = {},
                     const std::string& dylib_path = {}, std::string* err = nullptr);
@@ -29,16 +33,15 @@ public:
                f32* out_rgb, std::string* err = nullptr);
 
     const std::string& LoadedPackagePath() const { return package_path_; }
-    const std::string& LoadedDylibPath() const { return dylib_path_; }
+    const std::string& LoadedDylibPath() const { return library_.Path(); }
 
     static std::string FindDylib();
     static std::string FindPackage();
 
 private:
-    void* dylib_ = nullptr;
+    primal::neural::ShimLibrary library_;
     void* model_ = nullptr;
     std::string package_path_;
-    std::string dylib_path_;
 
     using FnCreateEx = void* (*)(const char*, std::int32_t, char*, std::int32_t);
     using FnDestroy = void (*)(void*);

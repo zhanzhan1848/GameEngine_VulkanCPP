@@ -15,7 +15,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <dlfcn.h>
 #endif
 
 // R4（Windows 四测修复）：namespace 必须包裹真实现与 stub 两个分支——R3 版本
@@ -42,23 +41,7 @@ std::string CandidateWithRoot(const std::string& rel) {
 
 }  // namespace
 
-std::string NeuralNRBackend::FindDylib() {
-    if (const char* e = std::getenv("PRIMAL_NEURAL_MLX_LIB")) {
-        if (*e) return e;
-    }
-    const char* rels[] = {
-        "Tools/NeuralMLXShim/.build/release/libNeuralMLXShim.dylib",
-        "libNeuralMLXShim.dylib",
-    };
-    for (const char* rel : rels) {
-        std::string p = CandidateWithRoot(rel);
-        if (FILE* f = fopen(p.c_str(), "rb")) {
-            fclose(f);
-            return p;
-        }
-    }
-    return {};
-}
+std::string NeuralNRBackend::FindDylib() { return primal::neural::ShimLibrary::Find(); }
 
 std::string NeuralNRBackend::FindPackage() {
     if (const char* e = std::getenv("PRIMAL_NEURAL_NR_PACKAGE")) {
@@ -87,21 +70,12 @@ bool NeuralNRBackend::Initialize(const std::string& package_path,
         return false;
     };
 
-    dylib_path_ = dylib_path.empty() ? FindDylib() : dylib_path;
-    if (dylib_path_.empty()) {
-        return fail("mlx shim dylib not found (build Tools/NeuralMLXShim: "
-                    "swift build -c release)");
-    }
-    dylib_ = dlopen(dylib_path_.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!dylib_) {
-        const char* e = dlerror();
-        return fail(std::string("dlopen failed: ") + (e ? e : "?") + " (" + dylib_path_ + ")");
-    }
+    std::string openError;
+    if (!library_.Open(dylib_path, openError)) return fail(openError);
 
-    auto sym = [&](const char* name) { return dlsym(dylib_, name); };
-    fn_create_ex_ = reinterpret_cast<FnCreateEx>(sym("neural_nr_create_ex"));
-    fn_destroy_ = reinterpret_cast<FnDestroy>(sym("neural_nr_destroy"));
-    fn_infer_ = reinterpret_cast<FnInfer>(sym("neural_nr_infer"));
+    fn_create_ex_ = reinterpret_cast<FnCreateEx>(library_.Symbol("neural_nr_create_ex"));
+    fn_destroy_ = reinterpret_cast<FnDestroy>(library_.Symbol("neural_nr_destroy"));
+    fn_infer_ = reinterpret_cast<FnInfer>(library_.Symbol("neural_nr_infer"));
     if (!fn_create_ex_ || !fn_destroy_ || !fn_infer_) {
         return fail("shim missing neural_nr_* symbols（需重建 shim：swift build -c release）");
     }
@@ -126,8 +100,7 @@ bool NeuralNRBackend::Initialize(const std::string& package_path,
 void NeuralNRBackend::Shutdown() {
     if (model_ && fn_destroy_) fn_destroy_(model_);
     model_ = nullptr;
-    if (dylib_) dlclose(dylib_);
-    dylib_ = nullptr;
+    library_.Close();
     fn_create_ex_ = nullptr;
     fn_infer_ = nullptr;
     fn_destroy_ = nullptr;
