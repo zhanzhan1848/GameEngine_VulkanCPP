@@ -22,7 +22,7 @@ soft_caps soft_capabilities()
 #if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
     caps.flags = 1u;
     caps.backend = 1u; // jolt_cpu_xpbd
-    caps.modes = 1u | 2u; // cloth | pressure_shell (SB5 V01)
+    caps.modes = 1u | 2u | 4u; // cloth | pressure_shell | tetrahedral (SB5)
     caps.contact_support = 1u;
     caps.abi_version = 0;
     caps.format_version = 0;
@@ -50,6 +50,10 @@ struct soft_instance {
     u32             triangle_count{ 0 };
     math::v3        wind_mps{ 0.f, 0.f, 0.f };
     std::vector<f32> rest_mass;
+    // SB5 V02 tet cells (4 indices + rest six-volume per cell).
+    u32              tet_count{ 0 };
+    std::vector<u32> tet_indices;     // 4 * tet_count
+    std::vector<f32> tet_rest_six_vol; // tet_count
 };
 
 struct soft_registry {
@@ -415,6 +419,114 @@ soft_result soft_get_pressure_volume(soft_id id, f32* out_nrt, f32* out_volume_m
     return soft_result::ok;
 }
 
+soft_result soft_create_tet_cube(const soft_tet_cube_desc& desc, soft_id& out)
+{
+    out = {};
+    if (!reg().system) return soft_result::unavailable;
+    if (desc.grid_size < 2 || !(desc.spacing_m > 0.f) || desc.iterations == 0) {
+        return soft_result::invalid_argument;
+    }
+
+    const soft_caps caps = soft_capabilities();
+    if (reg().instances.size() >= caps.max_instances) return soft_result::quota_exceeded;
+    const u32 vc = desc.grid_size * desc.grid_size * desc.grid_size;
+    if (vc > caps.max_vertices) return soft_result::quota_exceeded;
+
+    JPH::RefConst<JPH::SoftBodySharedSettings> shared =
+        JPH::SoftBodySharedSettings::sCreateCube(desc.grid_size, desc.spacing_m);
+
+    JPH::Quat rot(
+        desc.rotation_xyzw[0], desc.rotation_xyzw[1],
+        desc.rotation_xyzw[2], desc.rotation_xyzw[3]);
+    if (!rot.IsNormalized()) rot = rot.Normalized();
+
+    JPH::SoftBodyCreationSettings create(
+        shared,
+        JPH::RVec3(desc.position_m.x, desc.position_m.y, desc.position_m.z),
+        rot,
+        layers::kSoftBody);
+    create.mNumIterations = desc.iterations;
+    create.mLinearDamping = desc.damping_per_s;
+    create.mFriction = desc.friction;
+    create.mVertexRadius = desc.vertex_radius_m;
+    create.mGravityFactor = desc.gravity_factor;
+    create.mUpdatePosition = true;
+    create.mAllowSleeping = false;
+    create.mMakeRotationIdentity = true;
+
+    const JPH::BodyID bid = reg().system->GetBodyInterface().CreateAndAddSoftBody(
+        create, JPH::EActivation::Activate);
+    if (bid.IsInvalid()) return soft_result::solver_error;
+
+    soft_instance inst{};
+    inst.body = bid;
+    inst.settings = shared;
+    inst.vertex_count = u32(shared->mVertices.size());
+    inst.triangle_count = u32(shared->mFaces.size());
+    inst.tet_count = u32(shared->mVolumeConstraints.size());
+    inst.tet_indices.resize(size_t(inst.tet_count) * 4u);
+    inst.tet_rest_six_vol.resize(inst.tet_count);
+    for (u32 t = 0; t < inst.tet_count; ++t) {
+        const auto& vol = shared->mVolumeConstraints[t];
+        inst.tet_indices[t * 4 + 0] = vol.mVertex[0];
+        inst.tet_indices[t * 4 + 1] = vol.mVertex[1];
+        inst.tet_indices[t * 4 + 2] = vol.mVertex[2];
+        inst.tet_indices[t * 4 + 3] = vol.mVertex[3];
+        inst.tet_rest_six_vol[t] = vol.mSixRestVolume;
+    }
+
+    const u64 id = reg().next_id++;
+    reg().system->GetBodyInterface().SetUserData(bid, id);
+    reg().instances.emplace(id, std::move(inst));
+    out.value = id;
+    return soft_result::ok;
+}
+
+soft_result soft_copy_tet_signed_volumes(soft_id id, f32* out_signed_vol_m3, u32 capacity,
+                                         u32* required_tets)
+{
+    auto it = reg().instances.find(id.value);
+    if (it == reg().instances.end()) return soft_result::stale_handle;
+    if (required_tets) *required_tets = it->second.tet_count;
+    if (it->second.tet_count == 0) return soft_result::unsupported;
+    if (!out_signed_vol_m3 || capacity == 0) return soft_result::ok;
+    if (capacity < it->second.tet_count) return soft_result::buffer_too_small;
+    if (!reg().system) return soft_result::unavailable;
+
+    JPH::BodyLockRead lock(reg().system->GetBodyLockInterface(), it->second.body);
+    if (!lock.Succeeded()) return soft_result::busy;
+    const JPH::Body& body = lock.GetBody();
+    const auto* mp = static_cast<const JPH::SoftBodyMotionProperties*>(body.GetMotionProperties());
+    if (!mp) return soft_result::solver_error;
+
+    const JPH::RMat44 com = body.GetCenterOfMassTransform();
+    const auto& verts = mp->GetVertices();
+    auto pos = [&](u32 vi) -> math::v3 {
+        const JPH::RVec3 p = com * JPH::RVec3(verts[vi].mPosition);
+        return math::v3{ f32(p.GetX()), f32(p.GetY()), f32(p.GetZ()) };
+    };
+
+    for (u32 t = 0; t < it->second.tet_count; ++t) {
+        const u32 ia = it->second.tet_indices[t * 4 + 0];
+        const u32 ib = it->second.tet_indices[t * 4 + 1];
+        const u32 ic = it->second.tet_indices[t * 4 + 2];
+        const u32 idv = it->second.tet_indices[t * 4 + 3];
+        const math::v3 a = pos(ia);
+        const math::v3 b = pos(ib);
+        const math::v3 c = pos(ic);
+        const math::v3 d = pos(idv);
+        const math::v3 ab{ b.x - a.x, b.y - a.y, b.z - a.z };
+        const math::v3 ac{ c.x - a.x, c.y - a.y, c.z - a.z };
+        const math::v3 ad{ d.x - a.x, d.y - a.y, d.z - a.z };
+        // Independent det(b−a,c−a,d−a)/6
+        const f32 six = ab.x * (ac.y * ad.z - ac.z * ad.y)
+                      - ab.y * (ac.x * ad.z - ac.z * ad.x)
+                      + ab.z * (ac.x * ad.y - ac.y * ad.x);
+        out_signed_vol_m3[t] = six / 6.f;
+    }
+    return soft_result::ok;
+}
+
 #else // !PRIMAL_ENABLE_SOFT_BODY
 
 namespace soft_internal {
@@ -434,6 +546,12 @@ soft_result soft_reset(soft_id, const soft_pose*) { return soft_result::unavaila
 soft_result soft_set_wind_world_mps(soft_id, const math::v3&) { return soft_result::unavailable; }
 soft_result soft_get_state(soft_id, soft_state&) { return soft_result::unavailable; }
 soft_result soft_get_pressure_volume(soft_id, f32*, f32*) { return soft_result::unavailable; }
+soft_result soft_create_tet_cube(const soft_tet_cube_desc&, soft_id& out)
+{
+    out = {};
+    return soft_result::unavailable;
+}
+soft_result soft_copy_tet_signed_volumes(soft_id, f32*, u32, u32*) { return soft_result::unavailable; }
 soft_result soft_copy_positions(soft_id, f32*, u32, u32*) { return soft_result::unavailable; }
 
 #endif

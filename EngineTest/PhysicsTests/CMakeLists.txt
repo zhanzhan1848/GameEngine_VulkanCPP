@@ -107,3 +107,10 @@ target_include_directories(TestSoftBodyVolumePressure PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyVolumePressure PRIVATE Engine)
 add_test(NAME UnitSoftBodyVolumePressure COMMAND TestSoftBodyVolumePressure)
+
+# SoftBody SB5 — V02 lite tet cube compress/release + independent det/6 volumes (soft ON).
+add_executable(TestSoftBodyVolumeV02 TestSoftBodyVolumeV02.cpp)
+target_include_directories(TestSoftBodyVolumeV02 PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyVolumeV02 PRIVATE Engine)
+add_test(NAME UnitSoftBodyVolumeV02 COMMAND TestSoftBodyVolumeV02)

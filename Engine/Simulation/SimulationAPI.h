@@ -270,6 +270,24 @@ soft_result soft_set_wind_world_mps(soft_id id, const math::v3& wind_mps);
 soft_result soft_get_state(soft_id id, soft_state& out);
 // SB5 V01: current closed-shell volume (m³) and create-time nRT. Cloth/pressure-off may report ~0.
 soft_result soft_get_pressure_volume(soft_id id, f32* out_nrt, f32* out_volume_m3);
+
+// SB5 V02: regular hex→tet cube (Jolt sCreateCube topology). grid_size≥2.
+struct soft_tet_cube_desc {
+    u32 grid_size{ 4 };
+    f32 spacing_m{ 0.1f };
+    math::v3 position_m{ 0.f, 0.f, 0.f };
+    f32 rotation_xyzw[4]{ 0.f, 0.f, 0.f, 1.f };
+    f32 damping_per_s{ 0.1f };
+    f32 friction{ 0.2f };
+    f32 vertex_radius_m{ 0.005f };
+    f32 gravity_factor{ 1.f };
+    u32 iterations{ 5 };
+};
+soft_result soft_create_tet_cube(const soft_tet_cube_desc& desc, soft_id& out);
+// Independent signed tet volumes V=det(b−a,c−a,d−a)/6 (m³). Pass out=nullptr, capacity=0 to query count.
+soft_result soft_copy_tet_signed_volumes(soft_id id, f32* out_signed_vol_m3, u32 capacity,
+                                         u32* required_tets);
+
 // Copy world-space xyz. Pass xyz=nullptr, capacity=0 to query required vertex count.
 soft_result soft_copy_positions(soft_id id, f32* xyz_world_m, u32 capacity_vertices,
                                 u32* required_vertices);
