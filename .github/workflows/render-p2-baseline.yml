@@ -512,26 +512,12 @@ jobs:
             $log = Join-Path $results "$t.log"
             # -V keeps stdout/stderr for PASSED tests (budget, probe, SyncVal).
             # --output-on-failure alone drops successful-case probe fields.
+            # Do NOT re-run TestVulkan*.exe outside ctest: redundant with -V,
+            # and a second SyncVal pass has no timeout guard.
             & ctest --test-dir $build -C Release -V -R "^$t$" --no-tests=error --timeout 300 --output-log $log
             $rc = $LASTEXITCODE
             $summary.tests[$t] = ($rc -eq 0)
             if ($rc -ne 0) { $failed = 1 }
-
-            # Also capture a direct exe transcript for GPU pilots so receipts
-            # can parse adapter / memory_property / high-water without relying
-            # only on ctest wrappers.
-            if ($t -match '^TestVulkan') {
-              $exe = @(
-                (Join-Path $build "Tests\UnitTests\Release\$t.exe"),
-                (Join-Path $build "Tests\UnitTests\$t.exe")
-              ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-              if ($exe) {
-                $direct = Join-Path $results "$t.stdout.log"
-                $env:PRIMAL_VULKAN_SYNC_VALIDATION = '1'
-                & $exe 2>&1 | Tee-Object -FilePath $direct -Width 4096
-                if ($LASTEXITCODE -ne 0) { $failed = 1 }
-              }
-            }
           }
           ($summary | ConvertTo-Json -Depth 5) | Out-File "$results/ctest-summary.json" -Encoding utf8
 
@@ -549,15 +535,20 @@ jobs:
             $failed = 1
           }
 
-          # Concatenate probe-relevant transcripts for receipt parsing.
+          # Explicit allow-list only. Never glob '*.log' into a file that also
+          # matches '*.log' — that self-appends forever (prior run: ~14GB bundle,
+          # job cancelled before receipt.json).
           $bundle = Join-Path $results 'probe-bundle.log'
-          Get-ChildItem $results -Filter '*.log' | ForEach-Object {
-            "`n===== $($_.Name) =====`n" | Out-File $bundle -Append -Encoding utf8
-            Get-Content $_.FullName -ErrorAction SilentlyContinue | Out-File $bundle -Append -Encoding utf8
+          if (Test-Path $bundle) { Remove-Item $bundle -Force }
+          $bundleSources = @()
+          foreach ($t in $tests) {
+            $p = Join-Path $results "$t.log"
+            if (Test-Path $p) { $bundleSources += $p }
           }
-          if (Test-Path $probe) {
-            "`n===== vulkan-probe.txt =====`n" | Out-File $bundle -Append -Encoding utf8
-            Get-Content $probe | Out-File $bundle -Append -Encoding utf8
+          if (Test-Path $probe) { $bundleSources += $probe }
+          foreach ($src in $bundleSources) {
+            "`n===== $(Split-Path $src -Leaf) =====`n" | Out-File $bundle -Append -Encoding utf8
+            Get-Content $src -ErrorAction SilentlyContinue | Out-File $bundle -Append -Encoding utf8
           }
 
           & $python.Source -B Tools/RenderBaseline/p2_windows_receipt.py `
