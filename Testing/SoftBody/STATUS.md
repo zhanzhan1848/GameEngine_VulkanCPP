@@ -15,6 +15,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
+### Tip `fffdf3c4fe309c65859f89dc4fcd81e4dd0b5e28` — SoftBody gates NOT proven (superseded)
+
+- Soft body SB0/SB1 + PrimalEngine cancelled by neural tip-churn before SB success; SoftBody SB green-alone does not apply
+- SoftBody stack still on ancestor; re-prove on next SoftBody-only tip
+
 ### Tip `982fea5e130b9eb9d7f531adfdf824280b044eb3` (2026-12-15) — SoftBody SB PASS
 
 - Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49502277043
@@ -93,11 +98,12 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `982fea5e` SoftBody SB PASS)
+### SB3 — ABI / C# / CLI / Player (after `982fea5e` SoftBody SB PASS; tip `fffdf3c4` SoftBody CI unproven)
 
 - Signed SoftBody SB through tip `982fea5e`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only/prefab round-trip + A04 topology/bad-package/FallbackPolicy + WASM SoftBody link
-- This push: verify_editor_player soft_fallback package marker + STATUS 982fea SoftBody SB PASS
-- Remaining: formal A01 DLL cross-load Create; A03 live headless Player (local Metal toolchain / neural dirty tree blocked); A05–A06
+- Tip `fffdf3c4` SoftBody SB cancelled by neural tip-churn before SB0/SB1 success — not SoftBody-proven
+- This push: A05 no-material precheck checklist (`a05_precheck.md`) + re-queue SoftBody CI
+- Remaining: formal A01 DLL cross-load Create; A03 live headless Player (Metal toolchain / neural dirty tree blocked); A05 three-tester execution; A06
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
 

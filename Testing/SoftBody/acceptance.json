@@ -333,7 +333,8 @@
       "acceptance": "每人主任务 ≤10 次有意操作且 ≤15 分钟，修复 ≤5 次操作。无需内部 ID、口头提示或改引擎。留视频、操作计数与返工记录；无真实材质渲染前不得以线框预检代签最终视觉可用性",
       "document_line": 345,
       "status": "NOT_RUN",
-      "deferred_graphics_followup": "SB2-G"
+      "deferred_graphics_followup": "SB2-G",
+      "notes": "a05_precheck.md SoftBody-only no-material logic script ready; three-tester runs + evidence still open; formal material sign-off deferred to SB2-G."
     },
     {
       "id": "A06",
