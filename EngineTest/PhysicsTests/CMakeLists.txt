@@ -86,3 +86,10 @@ target_include_directories(TestSoftBodyCpuP03 PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyCpuP03 PRIVATE Engine)
 add_test(NAME UnitSoftBodyCpuP03 COMMAND TestSoftBodyCpuP03)
+
+# SoftBody SB4 — P04 lite soak / pause / reset / reload stress (soft ON).
+add_executable(TestSoftBodyCpuP04 TestSoftBodyCpuP04.cpp)
+target_include_directories(TestSoftBodyCpuP04 PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyCpuP04 PRIVATE Engine)
+add_test(NAME UnitSoftBodyCpuP04 COMMAND TestSoftBodyCpuP04)

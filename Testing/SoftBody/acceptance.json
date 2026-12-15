@@ -395,7 +395,8 @@
       "method": "连续运行 ≥30 分钟，周期性暂停、传送、调窗、重建场景与 100 次装卸。独立执行 ASan/UBSan 和支持环境下的线程检查",
       "acceptance": "零崩溃、死锁、非有限数、丢失发布和未说明设备错误。SB4 验证实例、订阅、租约与 CPU 内存回基线；`SB2-G` 补验活跃 GPU 缓冲回基线",
       "document_line": 439,
-      "status": "NOT_RUN",
+      "status": "IN_PROGRESS",
+      "lite": "UnitSoftBodyCpuP04 (soak/pause/reset/100× reload; PRIMAL_SOFT_P04_SOAK/RELOADS); formal 30min+ASan pending",
       "deferred_graphics_followup": "SB2-G"
     },
     {
