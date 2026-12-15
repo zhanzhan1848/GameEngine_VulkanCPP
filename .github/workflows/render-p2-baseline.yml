@@ -418,15 +418,28 @@ jobs:
             throw "Cannot clean $env:P2_BUILD_DIR"
           }
 
+      - name: Set up the pinned WGSL compiler
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
+
+      - name: Compile Vulkan modules for unit-test assets
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/build_vulkan_shaders.ps1
+
       - name: Configure P2 Windows Vulkan Release build
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
           $build = $env:P2_BUILD_DIR
           New-Item -ItemType Directory -Force -Path $build | Out-Null
-          $extra = @()
+          $nagaPath = $env:PRIMAL_CI_NAGA -replace '\\', '/'
+          $extra = @("-DPRIMAL_NAGA=$nagaPath")
           if ($env:PRIMAL_CI_OFFLINE_DEPS) {
-            $zl = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src') -replace '\\', '/'
+            $agi = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk') -replace '\\', '/'
+            $zl  = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src') -replace '\\', '/'
+            if (Test-Path (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk\build\native\include\d3d12.h')) {
+              $extra += "-DPRIMAL_D3D12_AGILITY_SDK_DIR=$agi"
+            }
             if (Test-Path (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src\CMakeLists.txt')) {
               $extra += "-DPRIMAL_ZLIB_SOURCE_DIR=$zl"
             }
