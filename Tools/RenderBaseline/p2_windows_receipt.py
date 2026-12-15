@@ -134,10 +134,17 @@ def build_receipt(
         probe_text = probe_path.read_text(encoding="utf-8-sig", errors="replace")
     adapter_info = parse_adapter(probe_text)
     tests = load_test_results(results_dir)
-    all_logs = "\n".join(
-        (results_dir / f"{n}.log").read_text(encoding="utf-8-sig", errors="replace")
-        for n in _REQUIRED_TESTS if (results_dir / f"{n}.log").is_file()
-    ) + "\n" + probe_text
+    log_chunks: list[str] = []
+    for n in _REQUIRED_TESTS:
+        for suffix in (".log", ".stdout.log"):
+            path = results_dir / f"{n}{suffix}"
+            if path.is_file():
+                log_chunks.append(path.read_text(encoding="utf-8-sig", errors="replace"))
+    bundle = results_dir / "probe-bundle.log"
+    if bundle.is_file():
+        log_chunks.append(bundle.read_text(encoding="utf-8-sig", errors="replace"))
+    log_chunks.append(probe_text)
+    all_logs = "\n".join(log_chunks)
     have_nc = non_coherent_evidence(all_logs)
     nc_probe = parse_non_coherent_probe(all_logs)
     staging_telemetry = parse_staging_budget_telemetry(all_logs)
