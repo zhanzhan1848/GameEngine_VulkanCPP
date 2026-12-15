@@ -59,8 +59,8 @@ public static class BuildPipeline
 
         // SQLite-backed mirror so other tools can read the manifest
         // without opening the editor's UI.
-        var backend = AssetRegistrySnapshot.OpenSqliteBackendForProject(project);
-        if (backend is SqliteAssetRegistryBackend sqlite)
+        using var sqlite = AssetRegistrySnapshot.OpenSqliteBackendForProject(project);
+        if (sqlite != null)
         {
             try
             {
@@ -75,8 +75,8 @@ public static class BuildPipeline
 
     private static void MarkArtifacts(Project project, BuildManifest manifest)
     {
-        var backend = AssetRegistrySnapshot.OpenSqliteBackendForProject(project);
-        if (backend is not SqliteAssetRegistryBackend sqlite) return;
+        using var sqlite = AssetRegistrySnapshot.OpenSqliteBackendForProject(project);
+        if (sqlite == null) return;
         try
         {
             var cookedCount = 0;
@@ -123,7 +123,7 @@ public static class BuildPipeline
 
 internal static class AssetRegistrySnapshot
 {
-    public static IAssetRegistryBackend? OpenSqliteBackendForProject(Project project)
+    public static SqliteAssetRegistryBackend? OpenSqliteBackendForProject(Project project)
     {
         if (project == null || string.IsNullOrEmpty(project.Path)) return null;
         var path = Path.Combine(project.Path, ".Primal", "AssetDatabase.sqlite");
