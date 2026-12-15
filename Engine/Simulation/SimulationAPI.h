@@ -204,7 +204,7 @@ struct soft_caps {
     u32 abi_version{ 0 };
     u32 format_version{ 0 };
     u32 backend{ 0 };          // 0=none, 1=jolt_cpu_xpbd
-    u32 modes{ 0 };            // bit0 cloth, bit1 pressure, bit2 tet, bit3 skinned
+    u32 modes{ 0 };            // bit0 cloth, bit1 pressure, bit2 tet, bit3 skinned_cloth
     u32 contact_support{ 0 };  // bit0 rigid-soft
     u32 max_instances{ 0 };
     u32 max_vertices{ 0 };
@@ -291,6 +291,27 @@ soft_result soft_copy_tet_signed_volumes(soft_id id, f32* out_signed_vol_m3, u32
 // Copy world-space xyz. Pass xyz=nullptr, capacity=0 to query required vertex count.
 soft_result soft_copy_positions(soft_id id, f32* xyz_world_m, u32 capacity_vertices,
                                 u32* required_vertices);
+
+// SB6 C01: skinned cloth (Jolt Skinned + InvBind). bind_joint_world_4x4 is column-major 4×4 × joint_count.
+struct soft_skinned_cloth_desc {
+    soft_cooked_cloth const* cooked{ nullptr };
+    math::v3 position_m{ 0.f, 0.f, 0.f };
+    f32 rotation_xyzw[4]{ 0.f, 0.f, 0.f, 1.f };
+    u32 joint_count{ 0 };
+    f32 const* bind_joint_world_4x4{ nullptr }; // 16 * joint_count, column-major
+    f32 free_max_distance_m{ 0.15f };           // MaxDistance for inv_mass>0 verts; 0 → hard skin
+    f32 backstop_distance_m{ 0.05f };
+    f32 backstop_radius_m{ 40.f };
+    f32 damping_per_s{ 0.1f };
+    f32 friction{ 0.2f };
+    f32 vertex_radius_m{ 0.005f };
+    f32 gravity_factor{ 1.f };
+    u32 iterations{ 5 };
+};
+soft_result soft_create_skinned_cloth(const soft_skinned_cloth_desc& desc, soft_id& out);
+// Apply world joint matrices (column-major). Converts to COM-relative and calls SkinVertices.
+soft_result soft_set_joint_matrices_world(soft_id id, f32 const* joint_world_4x4, u32 joint_count,
+                                          bool hard_skin_all);
 
 // Soft↔rigid contacts (K06). soft.value is soft_id; rigid_body is body_create id.
 struct soft_contact_event {

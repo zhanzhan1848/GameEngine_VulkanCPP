@@ -1,12 +1,14 @@
 #include "SoftBodyRuntime.h"
 #include "SoftBodyCook.h"
 
+#include <cfloat>
 #include <cmath>
 #include <unordered_map>
 #include <vector>
 
 #if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
 #include <Jolt/Jolt.h>
+#include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/SoftBody/SoftBodyCreationSettings.h>
@@ -22,7 +24,7 @@ soft_caps soft_capabilities()
 #if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
     caps.flags = 1u;
     caps.backend = 1u; // jolt_cpu_xpbd
-    caps.modes = 1u | 2u | 4u; // cloth | pressure_shell | tetrahedral (SB5)
+    caps.modes = 1u | 2u | 4u | 8u; // cloth | pressure | tet | skinned_cloth (SB6)
     caps.contact_support = 1u;
     caps.abi_version = 0;
     caps.format_version = 0;
@@ -54,6 +56,9 @@ struct soft_instance {
     u32              tet_count{ 0 };
     std::vector<u32> tet_indices;     // 4 * tet_count
     std::vector<f32> tet_rest_six_vol; // tet_count
+    // SB6 C01 skinned cloth.
+    bool             skinned{ false };
+    u32              joint_count{ 0 };
 };
 
 struct soft_registry {
@@ -527,6 +532,164 @@ soft_result soft_copy_tet_signed_volumes(soft_id id, f32* out_signed_vol_m3, u32
     return soft_result::ok;
 }
 
+static JPH::Mat44 load_mat44_col_major(const f32* m)
+{
+    JPH::Float4 cols[4] = {
+        { m[0], m[1], m[2], m[3] },
+        { m[4], m[5], m[6], m[7] },
+        { m[8], m[9], m[10], m[11] },
+        { m[12], m[13], m[14], m[15] },
+    };
+    return JPH::Mat44::sLoadFloat4x4(cols);
+}
+
+soft_result soft_set_joint_matrices_world(soft_id id, f32 const* joint_world_4x4, u32 joint_count,
+                                          bool hard_skin_all);
+
+soft_result soft_create_skinned_cloth(const soft_skinned_cloth_desc& desc, soft_id& out)
+{
+    out = {};
+    if (!reg().system) return soft_result::unavailable;
+    if (!desc.cooked || desc.cooked->vertex_count == 0) return soft_result::invalid_argument;
+    if (desc.joint_count == 0 || !desc.bind_joint_world_4x4) return soft_result::invalid_argument;
+    if (desc.iterations == 0) return soft_result::invalid_argument;
+    if (!(desc.free_max_distance_m >= 0.f) || !std::isfinite(desc.free_max_distance_m)) {
+        return soft_result::invalid_argument;
+    }
+
+    const soft_caps caps = soft_capabilities();
+    if (reg().instances.size() >= caps.max_instances) return soft_result::quota_exceeded;
+    if (desc.cooked->vertex_count > caps.max_vertices) return soft_result::quota_exceeded;
+
+    JPH::Ref<JPH::SoftBodySharedSettings> shared = build_shared(*desc.cooked, false);
+    // Softer stretch for cape hem lag (C01).
+    for (auto& e : shared->mEdgeConstraints) e.mCompliance = 1.0e-3f;
+
+    // Bind pose → body-local (subtract create translation) for InvBind.
+    std::vector<JPH::Mat44> bind_pose(desc.joint_count);
+    const JPH::Mat44 offset = JPH::Mat44::sTranslation(JPH::Vec3(
+        -desc.position_m.x, -desc.position_m.y, -desc.position_m.z));
+    for (u32 j = 0; j < desc.joint_count; ++j) {
+        bind_pose[j] = offset * load_mat44_col_major(desc.bind_joint_world_4x4 + j * 16u);
+        shared->mInvBindMatrices.push_back(
+            JPH::SoftBodySharedSettings::InvBind(j, bind_pose[j].Inversed()));
+    }
+
+    for (u32 vi = 0; vi < desc.cooked->vertex_count; ++vi) {
+        const JPH::Float3& vp = shared->mVertices[vi].mPosition;
+        const f32 inv_mass = shared->mVertices[vi].mInvMass;
+        const f32 max_dist = (inv_mass > 0.f) ? desc.free_max_distance_m : 0.f;
+        JPH::SoftBodySharedSettings::Skinned skinned(
+            vi, max_dist, desc.backstop_distance_m, desc.backstop_radius_m);
+
+        int closest = -1, prev = -1;
+        f32 closest_d = FLT_MAX, prev_d = FLT_MAX;
+        for (u32 j = 0; j < desc.joint_count; ++j) {
+            const JPH::Vec3 jt = bind_pose[j].GetTranslation();
+            const f32 dx = vp.x - jt.GetX();
+            const f32 dy = vp.y - jt.GetY();
+            const f32 dz = vp.z - jt.GetZ();
+            const f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist < closest_d) {
+                prev = closest;
+                prev_d = closest_d;
+                closest = int(j);
+                closest_d = dist;
+            } else if (dist < prev_d) {
+                prev = int(j);
+                prev_d = dist;
+            }
+        }
+        if (closest < 0) return soft_result::invalid_argument;
+        if (closest_d <= 1e-8f || prev < 0) {
+            skinned.mWeights[0] = JPH::SoftBodySharedSettings::SkinWeight(u32(closest), 1.f);
+        } else {
+            skinned.mWeights[0] = JPH::SoftBodySharedSettings::SkinWeight(u32(closest), 1.f / closest_d);
+            skinned.mWeights[1] = JPH::SoftBodySharedSettings::SkinWeight(u32(prev), 1.f / prev_d);
+            skinned.NormalizeWeights();
+        }
+        shared->mSkinnedConstraints.push_back(skinned);
+    }
+
+    shared->CalculateSkinnedConstraintNormals();
+    shared->Optimize();
+
+    JPH::Quat rot(
+        desc.rotation_xyzw[0], desc.rotation_xyzw[1],
+        desc.rotation_xyzw[2], desc.rotation_xyzw[3]);
+    if (!rot.IsNormalized()) rot = rot.Normalized();
+
+    JPH::SoftBodyCreationSettings create(
+        shared,
+        JPH::RVec3(desc.position_m.x, desc.position_m.y, desc.position_m.z),
+        rot,
+        layers::kSoftBody);
+    create.mNumIterations = desc.iterations;
+    create.mLinearDamping = desc.damping_per_s;
+    create.mFriction = desc.friction;
+    create.mVertexRadius = desc.vertex_radius_m;
+    create.mGravityFactor = desc.gravity_factor;
+    create.mUpdatePosition = true;
+    create.mAllowSleeping = false;
+    create.mMakeRotationIdentity = true;
+
+    const JPH::BodyID bid = reg().system->GetBodyInterface().CreateAndAddSoftBody(
+        create, JPH::EActivation::Activate);
+    if (bid.IsInvalid()) return soft_result::solver_error;
+
+    soft_instance inst{};
+    inst.body = bid;
+    inst.settings = shared;
+    inst.vertex_count = desc.cooked->vertex_count;
+    inst.triangle_count = desc.cooked->triangle_count;
+    inst.skinned = true;
+    inst.joint_count = desc.joint_count;
+    inst.rest_mass = desc.cooked->mass_kg;
+
+    const u64 id = reg().next_id++;
+    reg().system->GetBodyInterface().SetUserData(bid, id);
+    reg().instances.emplace(id, std::move(inst));
+    out.value = id;
+
+    // Initial hard skin to bind pose.
+    const soft_result skin_rc =
+        soft_set_joint_matrices_world(out, desc.bind_joint_world_4x4, desc.joint_count, true);
+    if (skin_rc != soft_result::ok) {
+        soft_remove(out);
+        out = {};
+        return skin_rc;
+    }
+    return soft_result::ok;
+}
+
+soft_result soft_set_joint_matrices_world(soft_id id, f32 const* joint_world_4x4, u32 joint_count,
+                                          bool hard_skin_all)
+{
+    auto it = reg().instances.find(id.value);
+    if (it == reg().instances.end()) return soft_result::stale_handle;
+    if (!it->second.skinned) return soft_result::unsupported;
+    if (!joint_world_4x4 || joint_count != it->second.joint_count) return soft_result::invalid_argument;
+    if (!reg().system) return soft_result::unavailable;
+
+    JPH::BodyLockWrite lock(reg().system->GetBodyLockInterface(), it->second.body);
+    if (!lock.Succeeded()) return soft_result::busy;
+    JPH::Body& body = lock.GetBody();
+    auto* mp = static_cast<JPH::SoftBodyMotionProperties*>(body.GetMotionProperties());
+    if (!mp) return soft_result::solver_error;
+
+    const JPH::RMat44 com = body.GetCenterOfMassTransform();
+    const JPH::Mat44 offset = com.InversedRotationTranslation().ToMat44();
+    std::vector<JPH::Mat44> pose(joint_count);
+    for (u32 j = 0; j < joint_count; ++j) {
+        pose[j] = offset * load_mat44_col_major(joint_world_4x4 + j * 16u);
+    }
+
+    mp->SetEnableSkinConstraints(true);
+    JPH::TempAllocatorMalloc temp;
+    mp->SkinVertices(com, pose.data(), joint_count, hard_skin_all, temp);
+    return soft_result::ok;
+}
+
 #else // !PRIMAL_ENABLE_SOFT_BODY
 
 namespace soft_internal {
@@ -553,6 +716,12 @@ soft_result soft_create_tet_cube(const soft_tet_cube_desc&, soft_id& out)
 }
 soft_result soft_copy_tet_signed_volumes(soft_id, f32*, u32, u32*) { return soft_result::unavailable; }
 soft_result soft_copy_positions(soft_id, f32*, u32, u32*) { return soft_result::unavailable; }
+soft_result soft_create_skinned_cloth(const soft_skinned_cloth_desc&, soft_id& out)
+{
+    out = {};
+    return soft_result::unavailable;
+}
+soft_result soft_set_joint_matrices_world(soft_id, f32 const*, u32, bool) { return soft_result::unavailable; }
 
 #endif
 

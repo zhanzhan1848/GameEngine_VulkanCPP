@@ -114,3 +114,10 @@ target_include_directories(TestSoftBodyVolumeV02 PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyVolumeV02 PRIVATE Engine)
 add_test(NAME UnitSoftBodyVolumeV02 COMMAND TestSoftBodyVolumeV02)
+
+# SoftBody SB6 — C01 lite skinned cape attach track + hem lag (soft ON).
+add_executable(TestSoftBodySkinnedC01 TestSoftBodySkinnedC01.cpp)
+target_include_directories(TestSoftBodySkinnedC01 PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodySkinnedC01 PRIVATE Engine)
+add_test(NAME UnitSoftBodySkinnedC01 COMMAND TestSoftBodySkinnedC01)

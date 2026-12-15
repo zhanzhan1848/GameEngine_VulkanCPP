@@ -446,7 +446,8 @@
       "method": "F6 以独立 CPU 骨架参考验证混合、IK、根运动和镜头快速转向",
       "acceptance": "固定点目标与骨架同一步，误差 ≤2 mm，权重、逆绑定与骨骼映射正确。下摆可见滞后且无二次蒙皮",
       "document_line": 355,
-      "status": "NOT_RUN"
+      "status": "LITE",
+      "lite": "soft_create_skinned_cloth + soft_set_joint_matrices_world + UnitSoftBodySkinnedC01 (attach≤2mm vs hard skin, hem lag)"
     },
     {
       "id": "C02",

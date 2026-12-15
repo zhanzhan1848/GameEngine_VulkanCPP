@@ -20,4 +20,5 @@
 
 | ID | 状态 | 说明 |
 |---|---|---|
-| C01–C03 | not started | SB5 CPU 体积门禁签收后启动 |
+| C01 | lite landed (CI pending) | `soft_create_skinned_cloth` + `UnitSoftBodySkinnedC01` 附着≤2 mm + 下摆滞后 |
+| C02–C03 | not started | C02 代理距离；C03 随 SB2-G |
