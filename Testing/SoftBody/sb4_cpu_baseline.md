@@ -32,7 +32,7 @@
 | P02 | lite landed | `UnitSoftBodyCpuP02`：4×9×9 布 static_capture / replay_only / solve_only / full_cpu；正式 Release p95 待签 |
 | P03 | lite landed | `UnitSoftBodyCpuP03`：1→4→16 / dense contact / `quota_exceeded`；`PRIMAL_SOFT_P03_HIRES` 开 65/129；正式预算档待签 |
 | P04 | lite landed | `UnitSoftBodyCpuP04`：短 soak / pause / reset / 100× reload；正式 ≥30 min + ASan/UBSan 待签 |
-| P05 | not started | — |
+| P05 | lite landed | `check_sb4_evidence.py` + `sb4_evidence_rollup.json`：缺项/软件设备 stub 拦截；正式候选+全端随 SB2-G |
 
 ## 非目标（本阶段）
 

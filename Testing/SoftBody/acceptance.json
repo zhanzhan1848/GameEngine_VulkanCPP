@@ -406,7 +406,8 @@
       "method": "按设备清单汇总构建、测试、后端验证、实际窗口、编辑器与回退记录，故意删一份结果并替换成软件设备",
       "acceptance": "缺项和错误设备均被汇总程序拦截，正式候选所有承诺项有独立通过证据，原物理和渲染回归无新增失败；SB4 仅签署非图形子范围，全端 RHI 随 `SB2-G` 补签",
       "document_line": 440,
-      "status": "NOT_RUN",
+      "status": "IN_PROGRESS",
+      "lite": "check_sb4_evidence.py + sb4_evidence_rollup.json (missing ctest / software_device_stub intercept; Soft body.yml wired)",
       "deferred_graphics_followup": "SB2-G"
     },
     {

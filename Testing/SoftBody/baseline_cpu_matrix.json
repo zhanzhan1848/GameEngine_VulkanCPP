@@ -82,5 +82,11 @@
     "ci_defaults": { "soak": 300, "reloads": 100 },
     "formal": { "soak_minutes": 30, "asan_ubsan": true },
     "note": "CI short soak; formal 30min + sanitizers offline/CI job"
+  },
+  "sb4_p05_lite": {
+    "script": "Testing/SoftBody/check_sb4_evidence.py",
+    "rollup": "Testing/SoftBody/sb4_evidence_rollup.json",
+    "checks": ["required_ctests", "acceptance_started", "workflow_markers", "physics_regression", "missing_intercept", "forbidden_device_intercept"],
+    "note": "CPU SoftBody subset only; window/editor/RHI deferred to SB2-G"
   }
 }

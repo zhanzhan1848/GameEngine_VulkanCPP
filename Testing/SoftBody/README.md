@@ -65,6 +65,8 @@ ctest --test-dir Darwin/SB1-Metal -R '^UnitSoftBody' --output-on-failure --no-te
 | `UnitSoftBodyCpuP02` | SB4 P02 lite：4 布 static/replay/solve/full_cpu（`PRIMAL_SOFT_P02_WARM` / `PRIMAL_SOFT_P02_SAMPLE`） |
 | `UnitSoftBodyCpuP03` | SB4 P03 lite：容量梯 1→4→16、密集接触、配额拒绝（`PRIMAL_SOFT_P03_WARM` / `SAMPLE` / `HIRES`） |
 | `UnitSoftBodyCpuP04` | SB4 P04 lite：短 soak / pause / reset / 100× reload（`PRIMAL_SOFT_P04_SOAK` / `RELOADS`） |
+| `check_sb4_evidence.py` | SB4 P05 lite：SoftBody CPU 证据汇总门禁（缺项 / software_device_stub 拦截） |
+| `sb4_evidence_rollup.json` | SB4 P05 所需 ctest / acceptance / workflow 标记清单 |
 
 ## SB3 editor / Player (optional live)
 
