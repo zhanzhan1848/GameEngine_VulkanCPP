@@ -15,18 +15,21 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
-### Tip `441b851a7b9abe35be103df9359fcb14efce5f9e` (2026-12-15) — SoftBody SB PASS
+### Tip `e63c37febe7398d3dbfe0cfe59f19e5c55c80e2e` (2026-12-15) — SoftBody SB PASS
 
-- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49490245593
-- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49490245550
-- PrimalEngine CI: cancelled (origin/dev tip-churn to neural `afa8f93f`); SoftBody SB gates green; SoftBodyCliTests Passed on this tip
-- Flaky: none soft-body; out-of-scope Pfx headless NRE on CLI Framework ignored
-- Includes: STATUS c373 PASS + A03 `verify_editor_player.py --package-only`
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49494131187
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49494131404
+- PrimalEngine CI: cancelled (neural tip-churn `9420c8bb`); SoftBody SB green-alone applies (SB0+SB1 both succeeded)
+- Flaky: none soft-body; WASM/Linux/CLI Framework already success when cancelled
+- Includes: `RematerializeStaleSoftBodies` + SoftBodyRematerializeTests + A02 inspector re-proved
 
-### Tip `96497d8215772250cc110103dc66814c0e6b50b1` — SoftBody gates NOT proven
+### Prior tip `441b851a7b9abe35be103df9359fcb14efce5f9e`
 
-- Soft body SB0/SB1 + PrimalEngine all cancelled by unrelated neural tip-churn (`913fbaeb`); SB green-alone rule did not apply
-- Landed in tree: A02 SoftBody inspector (`MSSoftBody` + PropertiesView); CI must re-prove on a later SoftBody tip
+- SoftBody SB PASS (A03 package-only); PrimalEngine cancelled by neural tip-churn
+
+### Tip `96497d8215772250cc110103dc66814c0e6b50b1` — SoftBody gates NOT proven (superseded)
+
+- Soft body SB0/SB1 + PrimalEngine cancelled by neural tip-churn before SB success; re-proved on `e63c37fe`
 
 ### Prior tip `c373712f3ae5596f69145300d4d9c3682d940346`
 
@@ -58,10 +61,10 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `441b851a` SoftBody SB PASS; re-prove inspector+rematerialize)
+### SB3 — ABI / C# / CLI / Player (after `e63c37fe` SoftBody SB PASS)
 
-- Signed SoftBody SB through tip `441b851a`; tip `96497d82` inspector landed but CI cancelled before SoftBody gates
-- This push: `RematerializeStaleSoftBodies` + SoftBodyRematerializeTests + sim.soft.set/status rematerialize counts + schema; re-proves inspector tip with SoftBody CI
+- Signed SoftBody SB through tip `e63c37fe`: SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01 Engine Create/GetState + A02 UndoRedo/save/reload/inspector + RematerializeStaleSoftBodies + A03 package-only + A04 CLI error paths + WASM SoftBody link
+- This push: STATUS record of tip `e63c37fe` SoftBody SB PASS
 - Remaining: formal A01 DLL cross-load Create; A03 live Player/prefab; A05–A06
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
