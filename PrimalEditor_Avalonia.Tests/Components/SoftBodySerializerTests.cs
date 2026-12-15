@@ -68,4 +68,39 @@ public sealed class SoftBodySerializerTests
     {
         Assert.Throws<System.ArgumentOutOfRangeException>(() => SoftBodyComponent.FromPreset("rope"));
     }
+
+    [Fact]
+    public void Scene_SaveReload_PreservesSoftBodyAfterFieldEdit()
+    {
+        // A02 lite: document edit → save → reload keeps SoftBody (no engine).
+        using var temp = new TemporaryProject();
+        var scene = new Scene("SoftEdit");
+        var entity = new GameEntity("Cloth");
+        var soft = SoftBodyComponent.FromPreset("hanging_sheet");
+        soft.WindWorldMpsZ = 2.5f;
+        soft.DampingPerS = 0.2f;
+        soft.ConfigVersion = 2;
+        entity.Components.Add(soft);
+        scene.Entities.Add(entity);
+        var path = System.IO.Path.Combine(temp.ScenesPath, scene.Guid.Value + ".scene");
+
+        Serializer.SaveScene(scene, path);
+        var reloaded = Serializer.LoadScene(path)!;
+        var restored = reloaded.Entities.Single().GetComponent<SoftBodyComponent>();
+        Assert.NotNull(restored);
+        Assert.Equal("hanging_sheet", restored!.Preset);
+        Assert.Equal(2.5f, restored.WindWorldMpsZ);
+        Assert.Equal(0.2f, restored.DampingPerS);
+        Assert.Equal(2u, restored.ConfigVersion);
+
+        // Second edit + save must not drop SoftBody or invent a second component.
+        restored.WindWorldMpsX = 1f;
+        restored.ConfigVersion++;
+        Serializer.SaveScene(reloaded, path);
+        var again = Serializer.LoadScene(path)!.Entities.Single();
+        Assert.Single(again.Components.OfType<SoftBodyComponent>());
+        var soft2 = again.GetComponent<SoftBodyComponent>()!;
+        Assert.Equal(1f, soft2.WindWorldMpsX);
+        Assert.Equal(3u, soft2.ConfigVersion);
+    }
 }

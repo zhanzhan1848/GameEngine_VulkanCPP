@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using Primal.CliFramework;
 using PrimalEditor_Avalonia.Cli;
@@ -20,10 +21,12 @@ public sealed class SoftBodyCliTests : IDisposable
     private readonly Scene _scene;
     private readonly WorldEditorViewModel _worldEditor;
     private readonly GameEntity _entity;
+    private readonly string _projectDir;
 
     public SoftBodyCliTests()
     {
-        _project = Project.CreateNew("SoftCliTest", "/tmp/soft-cli-test-project");
+        _projectDir = Path.Combine(Path.GetTempPath(), "soft-cli-test-" + Guid.NewGuid().ToString("N"));
+        _project = Project.CreateNew("SoftCliTest", _projectDir);
         _scene = new Scene("Main");
         _project.Scenes.Add(_scene);
         _entity = new GameEntity("Cloth");
@@ -33,7 +36,11 @@ public sealed class SoftBodyCliTests : IDisposable
         EditorServices.WorldEditorOverride = _worldEditor;
     }
 
-    public void Dispose() => EditorServices.WorldEditorOverride = null;
+    public void Dispose()
+    {
+        EditorServices.WorldEditorOverride = null;
+        try { Directory.Delete(_projectDir, recursive: true); } catch { /* best-effort */ }
+    }
 
     private static CliRequest Req(string verb, object? params_ = null) => new()
     {
@@ -47,6 +54,7 @@ public sealed class SoftBodyCliTests : IDisposable
         var registry = new CliCommandRegistry();
         registry.Register(new PhysicsCommands());
         registry.Register(new EntityCommands());
+        registry.Register(new SceneCommands());
         return registry.InvokeAsync(Req(verb, params_)).GetAwaiter().GetResult();
     }
 
@@ -164,5 +172,22 @@ public sealed class SoftBodyCliTests : IDisposable
         Assert.False(response.Ok);
         Assert.Equal(CliErrorCodes.NotReady, response.Error!.Code);
         Assert.False(string.IsNullOrWhiteSpace(response.Error.Hint));
+    }
+
+    [Fact]
+    public void SoftAdd_ThenSceneSave_RoundTripsSoftBodyOnDisk()
+    {
+        // A02 lite: CLI add → scene.save → LoadScene keeps SoftBody.
+        var guid = _entity.EntityGuid.Value;
+        Assert.True(Invoke("sim.soft.add", new { entityGuid = guid, preset = "catch_net" }).Ok);
+        Assert.True(Invoke("scene.save").Ok);
+
+        var scenePath = Path.Combine(_projectDir, "Scenes", _scene.Guid.Value + ".scene");
+        Assert.True(File.Exists(scenePath), "scene file should land after scene.save");
+        var restored = Serializer.LoadScene(scenePath)!;
+        var soft = restored.Entities.Single(e => e.EntityGuid.Value == guid)
+            .GetComponent<SoftBodyComponent>();
+        Assert.NotNull(soft);
+        Assert.Equal("catch_net", soft!.Preset);
     }
 }
