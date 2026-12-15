@@ -93,3 +93,10 @@ target_include_directories(TestSoftBodyCpuP04 PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodyCpuP04 PRIVATE Engine)
 add_test(NAME UnitSoftBodyCpuP04 COMMAND TestSoftBodyCpuP04)
+
+# SoftBody SB5 — V01 lite closed-shell topology / volume pre-create gates (no world).
+add_executable(TestSoftBodyVolumeV01 TestSoftBodyVolumeV01.cpp)
+target_include_directories(TestSoftBodyVolumeV01 PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyVolumeV01 PRIVATE Engine)
+add_test(NAME UnitSoftBodyVolumeV01 COMMAND TestSoftBodyVolumeV01)

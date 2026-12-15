@@ -181,4 +181,100 @@ soft_cook_error soft_cook_cloth(const soft_cloth_cook_desc& desc,
     return soft_cook_error::ok;
 }
 
+soft_cook_error soft_validate_closed_shell(
+    const f32* positions_xyz, u32 vertex_count,
+    const u32* triangles, u32 triangle_count,
+    f32* out_signed_volume_m3,
+    soft_cook_issue* issue)
+{
+    if (out_signed_volume_m3) *out_signed_volume_m3 = 0.f;
+    if (issue) *issue = soft_cook_issue{};
+
+    if (!positions_xyz || !triangles || vertex_count < 4 || triangle_count < 4) {
+        return fail(soft_cook_error::invalid_argument, issue, ~0u, ~0u);
+    }
+
+    // Undirected edge key → (count, oriented endpoints for winding check).
+    struct EdgeRec {
+        u32 count{ 0 };
+        u32 a{ 0 }, b{ 0 }; // first directed occurrence a→b
+        u32 face0{ ~0u };
+    };
+    // Map undirected edge (min<<32|max) via pair hash in flat vector of buckets.
+    struct KeyVal { u64 key{ 0 }; EdgeRec rec{}; };
+    std::vector<KeyVal> edges;
+    edges.reserve(size_t(triangle_count) * 3u);
+
+    auto find_or_add = [&](u32 u, u32 v) -> EdgeRec& {
+        const u32 lo = u < v ? u : v;
+        const u32 hi = u < v ? v : u;
+        const u64 key = (u64(lo) << 32) | u64(hi);
+        for (auto& kv : edges) {
+            if (kv.key == key) return kv.rec;
+        }
+        edges.push_back(KeyVal{ key, EdgeRec{} });
+        return edges.back().rec;
+    };
+
+    f32 six_vol = 0.f;
+    for (u32 f = 0; f < triangle_count; ++f) {
+        const u32 i0 = triangles[f * 3 + 0];
+        const u32 i1 = triangles[f * 3 + 1];
+        const u32 i2 = triangles[f * 3 + 2];
+        if (i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count) {
+            return fail(soft_cook_error::bad_index, issue, ~0u, f);
+        }
+        if (i0 == i1 || i1 == i2 || i2 == i0) {
+            return fail(soft_cook_error::invalid_argument, issue, ~0u, f);
+        }
+        const f32* p0 = positions_xyz + i0 * 3;
+        const f32* p1 = positions_xyz + i1 * 3;
+        const f32* p2 = positions_xyz + i2 * 3;
+        if (!finite3(p0[0], p0[1], p0[2]) || !finite3(p1[0], p1[1], p1[2]) ||
+            !finite3(p2[0], p2[1], p2[2])) {
+            return fail(soft_cook_error::non_finite, issue, i0, f);
+        }
+        // Signed volume contribution of tetrahedron (0,p0,p1,p2): scalar triple / 6.
+        six_vol += p0[0] * (p1[1] * p2[2] - p1[2] * p2[1])
+                 - p0[1] * (p1[0] * p2[2] - p1[2] * p2[0])
+                 + p0[2] * (p1[0] * p2[1] - p1[1] * p2[0]);
+
+        const u32 e[3][2] = { { i0, i1 }, { i1, i2 }, { i2, i0 } };
+        for (int k = 0; k < 3; ++k) {
+            EdgeRec& rec = find_or_add(e[k][0], e[k][1]);
+            if (rec.count == 0) {
+                rec.a = e[k][0];
+                rec.b = e[k][1];
+                rec.face0 = f;
+            } else if (rec.count == 1) {
+                // Second face must use opposite winding on the same undirected edge.
+                if (!(e[k][0] == rec.b && e[k][1] == rec.a)) {
+                    return fail(soft_cook_error::reversed_winding, issue, ~0u, f);
+                }
+            }
+            ++rec.count;
+            if (rec.count > 2) {
+                return fail(soft_cook_error::open_shell, issue, ~0u, f);
+            }
+        }
+    }
+
+    for (const auto& kv : edges) {
+        if (kv.rec.count != 2) {
+            return fail(soft_cook_error::open_shell, issue, ~0u, kv.rec.face0);
+        }
+    }
+
+    const f32 vol = six_vol / 6.f;
+    if (out_signed_volume_m3) *out_signed_volume_m3 = vol;
+    if (!(vol > 0.f)) {
+        // Negative volume ⇒ globally reversed winding; zero ⇒ degenerate.
+        if (vol < 0.f) {
+            return fail(soft_cook_error::reversed_winding, issue, ~0u, ~0u);
+        }
+        return fail(soft_cook_error::zero_volume, issue, ~0u, ~0u);
+    }
+    return soft_cook_error::ok;
+}
+
 } // namespace primal::simulation

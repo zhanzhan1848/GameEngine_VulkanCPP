@@ -417,7 +417,8 @@
       "method": "F5 闭壳比较压力关、低、高三组并注入开口、反向面、零体积",
       "acceptance": "有效段体积为正，初始膨胀响应随系数增大，异常壳在创建前拒绝。记录 nRT 与 V，不能用调大体积刚度冒充气压",
       "document_line": 352,
-      "status": "NOT_RUN"
+      "status": "IN_PROGRESS",
+      "lite": "soft_validate_closed_shell + UnitSoftBodyVolumeV01 (open/reversed/zero-volume reject); pressure nRT response pending"
     },
     {
       "id": "V02",

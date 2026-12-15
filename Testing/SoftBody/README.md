@@ -67,6 +67,8 @@ ctest --test-dir Darwin/SB1-Metal -R '^UnitSoftBody' --output-on-failure --no-te
 | `UnitSoftBodyCpuP04` | SB4 P04 lite：短 soak / pause / reset / 100× reload（`PRIMAL_SOFT_P04_SOAK` / `RELOADS`） |
 | `check_sb4_evidence.py` | SB4 P05 lite：SoftBody CPU 证据汇总门禁（缺项 / software_device_stub 拦截） |
 | `sb4_evidence_rollup.json` | SB4 P05 所需 ctest / acceptance / workflow 标记清单 |
+| `sb5_volume_checklist.md` | SB5 V01–V03 体积柔体清单 |
+| `UnitSoftBodyVolumeV01` | SB5 V01 lite：闭壳拓扑/体积创建前拒绝（开壳、反向、零体积） |
 
 ## SB3 editor / Player (optional live)
 
