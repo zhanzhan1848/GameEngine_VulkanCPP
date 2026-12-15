@@ -24,7 +24,7 @@ soft_caps soft_capabilities()
 #if defined(PRIMAL_ENABLE_SOFT_BODY) && PRIMAL_ENABLE_SOFT_BODY
     caps.flags = 1u;
     caps.backend = 1u; // jolt_cpu_xpbd
-    caps.modes = 1u | 2u | 4u | 8u; // cloth | pressure | tet | skinned_cloth (SB6)
+    caps.modes = 1u | 2u | 4u | 8u | 16u; // cloth|pressure|tet|skinned|rope (SB7)
     caps.contact_support = 1u;
     caps.abi_version = 0;
     caps.format_version = 0;
@@ -59,6 +59,9 @@ struct soft_instance {
     // SB6 C01 skinned cloth.
     bool             skinned{ false };
     u32              joint_count{ 0 };
+    // SB7 X01 rope: centerline vertex indices (one rail).
+    bool             is_rope{ false };
+    std::vector<u32> rope_centerline;
 };
 
 struct soft_registry {
@@ -690,6 +693,163 @@ soft_result soft_set_joint_matrices_world(soft_id id, f32 const* joint_world_4x4
     return soft_result::ok;
 }
 
+soft_result soft_create_rope(const soft_rope_desc& desc, soft_id& out)
+{
+    out = {};
+    if (!reg().system) return soft_result::unavailable;
+    if (desc.segment_count < 2 || !(desc.length_m > 0.f) || !(desc.width_m > 0.f)) {
+        return soft_result::invalid_argument;
+    }
+    if (!(desc.mass_per_m > 0.f) || desc.iterations == 0) return soft_result::invalid_argument;
+
+    const soft_caps caps = soft_capabilities();
+    if (reg().instances.size() >= caps.max_instances) return soft_result::quota_exceeded;
+    const u32 n_along = desc.segment_count + 1u;
+    const u32 n_vert = n_along * 2u;
+    if (n_vert > caps.max_vertices) return soft_result::quota_exceeded;
+
+    const math::v3 ab{
+        desc.anchor_b_m.x - desc.anchor_a_m.x,
+        desc.anchor_b_m.y - desc.anchor_a_m.y,
+        desc.anchor_b_m.z - desc.anchor_a_m.z,
+    };
+    const f32 ab_len = std::sqrt(ab.x * ab.x + ab.y * ab.y + ab.z * ab.z);
+    if (!(ab_len > 1e-5f)) return soft_result::invalid_argument;
+    const math::v3 dir{ ab.x / ab_len, ab.y / ab_len, ab.z / ab_len };
+    // Side axis ≈ cross(dir, up) with fallback.
+    math::v3 side{ -dir.z, 0.f, dir.x };
+    f32 side_len = std::sqrt(side.x * side.x + side.y * side.y + side.z * side.z);
+    if (side_len < 1e-4f) side = math::v3{ 0.f, 0.f, 1.f }, side_len = 1.f;
+    side.x /= side_len; side.y /= side_len; side.z /= side_len;
+    side.x *= desc.width_m; side.y *= desc.width_m; side.z *= desc.width_m;
+
+    // Initial V-hang so rest edge lengths sum ≈ length_m when length_m > span.
+    const f32 half_span = 0.5f * ab_len;
+    const f32 half_rope = 0.5f * desc.length_m;
+    f32 sag = 0.f;
+    if (half_rope > half_span + 1e-4f) {
+        sag = std::sqrt(half_rope * half_rope - half_span * half_span);
+    }
+    const math::v3 mid{
+        0.5f * (desc.anchor_a_m.x + desc.anchor_b_m.x),
+        0.5f * (desc.anchor_a_m.y + desc.anchor_b_m.y) - sag,
+        0.5f * (desc.anchor_a_m.z + desc.anchor_b_m.z),
+    };
+
+    soft_cooked_cloth mesh{};
+    mesh.vertex_count = n_vert;
+    mesh.positions_xyz_m.resize(n_vert * 3u);
+    mesh.mass_kg.resize(n_vert);
+    mesh.inv_mass.resize(n_vert);
+    const f32 mass_v = (desc.mass_per_m * desc.length_m) / f32(n_along);
+    for (u32 i = 0; i < n_along; ++i) {
+        const f32 t = f32(i) / f32(desc.segment_count);
+        math::v3 c{};
+        if (t <= 0.5f) {
+            const f32 u = t * 2.f;
+            c.x = desc.anchor_a_m.x + (mid.x - desc.anchor_a_m.x) * u;
+            c.y = desc.anchor_a_m.y + (mid.y - desc.anchor_a_m.y) * u;
+            c.z = desc.anchor_a_m.z + (mid.z - desc.anchor_a_m.z) * u;
+        } else {
+            const f32 u = (t - 0.5f) * 2.f;
+            c.x = mid.x + (desc.anchor_b_m.x - mid.x) * u;
+            c.y = mid.y + (desc.anchor_b_m.y - mid.y) * u;
+            c.z = mid.z + (desc.anchor_b_m.z - mid.z) * u;
+        }
+        const bool end = (i == 0) || (i + 1 == n_along);
+        const bool fix = (i == 0 && desc.fix_anchor_a) || (i + 1 == n_along && desc.fix_anchor_b);
+        for (u32 r = 0; r < 2; ++r) {
+            const u32 vi = i * 2u + r;
+            // Collapse strip width at fixed anchors so endpoints match anchor points.
+            const f32 s = fix ? 0.f : ((r == 0) ? -1.f : 1.f);
+            mesh.positions_xyz_m[vi * 3 + 0] = c.x + side.x * s;
+            mesh.positions_xyz_m[vi * 3 + 1] = c.y + side.y * s;
+            mesh.positions_xyz_m[vi * 3 + 2] = c.z + side.z * s;
+            if (fix) {
+                mesh.mass_kg[vi] = 0.f;
+                mesh.inv_mass[vi] = 0.f;
+            } else {
+                mesh.mass_kg[vi] = mass_v * 0.5f;
+                mesh.inv_mass[vi] = 1.f / (mass_v * 0.5f);
+            }
+            (void)end;
+        }
+    }
+    mesh.rest_mass_kg = desc.mass_per_m * desc.length_m;
+    for (u32 i = 0; i < desc.segment_count; ++i) {
+        const u32 a0 = i * 2u, a1 = a0 + 1u;
+        const u32 b0 = (i + 1u) * 2u, b1 = b0 + 1u;
+        mesh.triangles.push_back(a0); mesh.triangles.push_back(b0); mesh.triangles.push_back(a1);
+        mesh.triangles.push_back(a1); mesh.triangles.push_back(b0); mesh.triangles.push_back(b1);
+    }
+    mesh.triangle_count = u32(mesh.triangles.size() / 3);
+
+    JPH::Ref<JPH::SoftBodySharedSettings> shared = build_shared(mesh, false);
+    for (auto& e : shared->mEdgeConstraints) e.mCompliance = 0.f; // inextensible lite
+    shared->Optimize();
+
+    JPH::SoftBodyCreationSettings create(
+        shared,
+        JPH::RVec3(0, 0, 0),
+        JPH::Quat::sIdentity(),
+        layers::kSoftBody);
+    create.mNumIterations = desc.iterations;
+    create.mLinearDamping = desc.damping_per_s;
+    create.mFriction = desc.friction;
+    create.mVertexRadius = desc.vertex_radius_m;
+    create.mGravityFactor = desc.gravity_factor;
+    create.mUpdatePosition = true;
+    create.mAllowSleeping = false;
+    create.mMakeRotationIdentity = true;
+
+    const JPH::BodyID bid = reg().system->GetBodyInterface().CreateAndAddSoftBody(
+        create, JPH::EActivation::Activate);
+    if (bid.IsInvalid()) return soft_result::solver_error;
+
+    soft_instance inst{};
+    inst.body = bid;
+    inst.settings = shared;
+    inst.vertex_count = n_vert;
+    inst.triangle_count = mesh.triangle_count;
+    inst.is_rope = true;
+    inst.rope_centerline.resize(n_along);
+    for (u32 i = 0; i < n_along; ++i) inst.rope_centerline[i] = i * 2u; // rail 0
+    inst.rest_mass = mesh.mass_kg;
+
+    const u64 id = reg().next_id++;
+    reg().system->GetBodyInterface().SetUserData(bid, id);
+    reg().instances.emplace(id, std::move(inst));
+    out.value = id;
+    return soft_result::ok;
+}
+
+soft_result soft_get_rope_length(soft_id id, f32* out_length_m)
+{
+    auto it = reg().instances.find(id.value);
+    if (it == reg().instances.end()) return soft_result::stale_handle;
+    if (!it->second.is_rope || it->second.rope_centerline.size() < 2) return soft_result::unsupported;
+    if (!reg().system) return soft_result::unavailable;
+
+    JPH::BodyLockRead lock(reg().system->GetBodyLockInterface(), it->second.body);
+    if (!lock.Succeeded()) return soft_result::busy;
+    const JPH::Body& body = lock.GetBody();
+    const auto* mp = static_cast<const JPH::SoftBodyMotionProperties*>(body.GetMotionProperties());
+    if (!mp) return soft_result::solver_error;
+
+    const JPH::RMat44 com = body.GetCenterOfMassTransform();
+    const auto& verts = mp->GetVertices();
+    f32 len = 0.f;
+    JPH::RVec3 prev = com * JPH::RVec3(verts[it->second.rope_centerline[0]].mPosition);
+    for (size_t i = 1; i < it->second.rope_centerline.size(); ++i) {
+        const JPH::RVec3 cur = com * JPH::RVec3(verts[it->second.rope_centerline[i]].mPosition);
+        const JPH::Vec3 d = JPH::Vec3(cur - prev);
+        len += d.Length();
+        prev = cur;
+    }
+    if (out_length_m) *out_length_m = len;
+    return soft_result::ok;
+}
+
 #else // !PRIMAL_ENABLE_SOFT_BODY
 
 namespace soft_internal {
@@ -722,6 +882,12 @@ soft_result soft_create_skinned_cloth(const soft_skinned_cloth_desc&, soft_id& o
     return soft_result::unavailable;
 }
 soft_result soft_set_joint_matrices_world(soft_id, f32 const*, u32, bool) { return soft_result::unavailable; }
+soft_result soft_create_rope(const soft_rope_desc&, soft_id& out)
+{
+    out = {};
+    return soft_result::unavailable;
+}
+soft_result soft_get_rope_length(soft_id, f32*) { return soft_result::unavailable; }
 
 #endif
 

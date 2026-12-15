@@ -204,7 +204,7 @@ struct soft_caps {
     u32 abi_version{ 0 };
     u32 format_version{ 0 };
     u32 backend{ 0 };          // 0=none, 1=jolt_cpu_xpbd
-    u32 modes{ 0 };            // bit0 cloth, bit1 pressure, bit2 tet, bit3 skinned_cloth
+    u32 modes{ 0 };            // bit0 cloth, bit1 pressure, bit2 tet, bit3 skinned_cloth, bit4 rope
     u32 contact_support{ 0 };  // bit0 rigid-soft
     u32 max_instances{ 0 };
     u32 max_vertices{ 0 };
@@ -312,6 +312,26 @@ soft_result soft_create_skinned_cloth(const soft_skinned_cloth_desc& desc, soft_
 // Apply world joint matrices (column-major). Converts to COM-relative and calls SkinVertices.
 soft_result soft_set_joint_matrices_world(soft_id id, f32 const* joint_world_4x4, u32 joint_count,
                                           bool hard_skin_all);
+
+// SB7 X01: thin 2×N rope strip (faces for soft↔rigid). Ends with inv_mass=0 are fixed anchors.
+struct soft_rope_desc {
+    u32 segment_count{ 16 }; // number of spans along length; verts = segment_count+1 per rail
+    f32 length_m{ 1.0f };
+    f32 width_m{ 0.02f }; // strip half-width across (2 rails)
+    math::v3 anchor_a_m{ 0.f, 1.5f, 0.f };
+    math::v3 anchor_b_m{ 1.0f, 1.5f, 0.f };
+    bool fix_anchor_a{ true };
+    bool fix_anchor_b{ true };
+    f32 mass_per_m{ 0.05f };
+    f32 damping_per_s{ 0.1f };
+    f32 friction{ 0.3f };
+    f32 vertex_radius_m{ 0.008f };
+    f32 gravity_factor{ 1.f };
+    u32 iterations{ 8 };
+};
+soft_result soft_create_rope(const soft_rope_desc& desc, soft_id& out);
+// Sum of consecutive centerline segment lengths (m). Pass out=nullptr to skip write.
+soft_result soft_get_rope_length(soft_id id, f32* out_length_m);
 
 // Soft↔rigid contacts (K06). soft.value is soft_id; rigid_body is body_create id.
 struct soft_contact_event {

@@ -15,7 +15,17 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## Soft-body CI signed (SB1/SB2/SB3 ABI gates)
 
-### Tip `bcaf6a974f597c9dc1f46bb97d7e55b49b9013b0` (2026-12-15) — SoftBody Soft body PASS
+### Tip `4c8cf07677f93b5525114e9b55f60e20eeb195b7` (2026-12-15) — SoftBody Soft body PASS
+
+- Soft body (unified soft-body.yml): success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49573677385
+- Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49573677233
+- Soft body SB1: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49573677000
+- PrimalEngine CI: queued (not SoftBody gate) https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49573677037
+- Soft body green alone: yes
+- Flaky: none soft-body
+- Includes: STATUS bcaf Soft body PASS + SB6 C02 proxy distance lite
+
+### Prior tip `bcaf6a974f597c9dc1f46bb97d7e55b49b9013b0` (2026-12-15) — SoftBody Soft body PASS
 
 - Soft body (unified soft-body.yml): success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49570934104
 - Soft body SB0: success https://github.com/zhanzhan1848/GameEngine_VulkanCPP/actions/runs/49570934024
@@ -248,11 +258,11 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 
 ## In progress
 
-### SB3 — ABI / C# / CLI / Player (after `bcaf6a97` Soft body PASS)
+### SB3 — ABI / C# / CLI / Player (after `4c8cf076` Soft body PASS)
 
-- Signed SoftBody Soft body through tip `bcaf6a97` (PrimalEngine FULL on ancestor `54a14f31`): SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01–A04 + A05/A06 checklists + dual-instance isolation + WASM SoftBody link + SB4 P01–P05 lite + SB5 V01/V02 + SB6 C01 lite
+- Signed SoftBody Soft body through tip `4c8cf076` (PrimalEngine FULL on ancestor `54a14f31`): SoftBodyAbiV1 + `sim.soft.*` + SoftBodyComponent + synchronizer + Player softbody + A01–A04 + A05/A06 checklists + dual-instance isolation + WASM SoftBody link + SB4 P01–P05 lite + SB5 V01/V02 + SB6 C01/C02 lite
 - SoftBody CI gate: Soft body (soft-body.yml) when paths match; else SoftBody SB green-alone = Soft body SB0+SB1 both success
-- This push: STATUS bcaf Soft body PASS + SB6 C02 proxy distance lite (`UnitSoftBodySkinnedC02`)
+- This push: STATUS 4c8c Soft body PASS + SB6 evidence rollup + SB7 X01 rope lite (`UnitSoftBodyRopeX01`)
 - Remaining SB3: formal A01 DLL cross-load Create; A03 live headless Player (Metal toolchain blocked); A05 three-tester execution; A06 timed UX matrix execution
 
 ### SB1 — physics kernel (soft-body CI green; freezes open)
@@ -287,12 +297,18 @@ Tracked copy of progress against `Docs/2026-12-14-soft-body-simulation-plan.md`
 - Landed: V01 closed-shell + pressure nRT/V formal freeze Soft body-proven; V02 tet formal Soft body-proven; SB5 CPU evidence rollup Soft body-proven on `7c14ff1c`
 - Remaining: V03 with SB2-G
 
-### SB6 — Character cloth (after `bcaf6a97` Soft body PASS)
+### SB6 — Character cloth (Soft body-proven through `4c8cf076`)
 
-- Checklist: `sb6_character_cloth_checklist.md`
-- Landed: C01 lite Soft body-proven on `bcaf6a97`; this tip C02 lite stacked-sphere/capsule proxy SD gates (≤5 mm / >2 mm streak ≤2)
-- Remaining: Soft body-prove C02 tip; C03 with SB2-G
+- Checklist: `sb6_character_cloth_checklist.md` + `sb6_evidence_rollup.json`
+- Landed: C01 lite Soft body-proven on `bcaf6a97`; C02 lite Soft body-proven on `4c8cf076`; SB6 CPU evidence rollup on this tip
+- Remaining: C03 with SB2-G
+
+### SB7 — Optional (after `4c8cf076` Soft body PASS)
+
+- Checklist: `sb7_optional_checklist.md`
+- Landed: this tip X01 rope lite (`soft_create_rope` + `UnitSoftBodyRopeX01` catenary + release floor contact)
+- Remaining: Soft body-prove X01 tip; X02–X04 with SB2-G / device
 
 ## Not started
 
-SB2-G, SB7
+SB2-G; SB7 X02–X04

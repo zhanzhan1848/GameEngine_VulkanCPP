@@ -128,3 +128,10 @@ target_include_directories(TestSoftBodySkinnedC02 PRIVATE
     ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
 target_link_libraries(TestSoftBodySkinnedC02 PRIVATE Engine)
 add_test(NAME UnitSoftBodySkinnedC02 COMMAND TestSoftBodySkinnedC02)
+
+# SoftBody SB7 — X01 lite rope catenary + release floor contact (soft ON).
+add_executable(TestSoftBodyRopeX01 TestSoftBodyRopeX01.cpp)
+target_include_directories(TestSoftBodyRopeX01 PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+target_link_libraries(TestSoftBodyRopeX01 PRIVATE Engine)
+add_test(NAME UnitSoftBodyRopeX01 COMMAND TestSoftBodyRopeX01)

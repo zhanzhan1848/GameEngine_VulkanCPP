@@ -21,5 +21,5 @@
 | ID | 状态 | 说明 |
 |---|---|---|
 | C01 | lite Soft body-proven on `bcaf6a97` | `soft_create_skinned_cloth` + `UnitSoftBodySkinnedC01` 附着≤2 mm + 下摆滞后 |
-| C02 | lite landed (CI pending) | `UnitSoftBodySkinnedC02` 堆叠球≈胶囊代理有向距离；≤5 mm / >2 mm 连续≤2；画面复查随 SB2-G |
+| C02 | lite Soft body-proven on `4c8cf076` | `UnitSoftBodySkinnedC02` 堆叠球≈胶囊代理有向距离；≤5 mm / >2 mm 连续≤2；画面复查随 SB2-G |
 | C03 | not started | 随 SB2-G |

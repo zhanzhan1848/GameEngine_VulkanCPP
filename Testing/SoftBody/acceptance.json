@@ -475,7 +475,8 @@
       "method": "绳索与杆单独建立悬链、受扭和释放夹具",
       "acceptance": "验证端点、长度、角度、刚柔碰撞及生成表面，物理误差预算先独立冻结",
       "document_line": 358,
-      "status": "NOT_RUN"
+      "status": "LITE",
+      "lite": "soft_create_rope + soft_get_rope_length + UnitSoftBodyRopeX01 (catenary len±3%/sag + one-end release floor contact)"
     },
     {
       "id": "X02",
