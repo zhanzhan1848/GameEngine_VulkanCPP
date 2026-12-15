@@ -1,0 +1,9 @@
+{
+  "model": "mean-centred block PCA with signed 8-bit latents",
+  "source_sha256": "36cdf051cfc71a44ca2c116324324fb50257ed5c34171d8a7acf70ecb05f47cc",
+  "payload_sha256": "1cb0fad9c53b5443ace67bc7ea65dbe08143ae5493eb1c6b1a294de7c284ce2c",
+  "source_file_bytes": 36213,
+  "raw_rgb_bytes": 36195,
+  "compressed_bytes": 7956,
+  "blocks": 768
+}
