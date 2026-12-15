@@ -21,6 +21,14 @@ velocity. Smoke compares the raw density grid and reports its integrated amount 
 The Apple M4 Pro native replay matched all step digests and observed 26 rigid and 36
 cloth contacts per run. The observed maximum RMSE across modes was 5.33 mm for rigid
 position, 4.88 mm for cloth position, 12.72 mm for the water surface and 0.000132 kg/m³
-for smoke density. The water GPU request exercised CPU fallback with a visible reason.
-Actual GPU fluid device switching, angle prediction under rotation, and integration into
-the production scene and editor host lifecycle require their own validation.
+for smoke density. The headless CPU replay exercises a GPU request without a device and
+reports the CPU fallback reason.
+
+With an available native device, enable `-DPRIMAL_TEST_NEURAL_FLUID_GPU=ON` and run
+`ctest --test-dir <build> -C Release -V -R '^NeuralFluidDeviceReadOnly$'`. The Metal
+run sampled 16 water observations through a single CPU → Metal → CPU session with
+matching mass, time and top surface, including seven calls on Metal. Smoke used seven
+Metal calls between CPU periods and rejected four mismatched forecasts as the device and
+cadence changed. Its maximum per-frame CPU/GPU field RMSE was 1.08×10⁻⁹ kg/m³. This device run uses the native
+high-fidelity smoke field. Angle prediction under rotation and the production scene and
+editor host lifecycle remain separate validation cases.

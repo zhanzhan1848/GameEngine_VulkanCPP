@@ -397,6 +397,23 @@ bool FluidSession::SetTimeScales(float smoke, float water, std::string& error) {
     return true;
 }
 
+bool FluidSession::SetPourSolverDevice(graphics::rhi::RHIDeviceBase* device, std::string& error) {
+    if (!configured_ || config_.preset != SessionPreset::pour) {
+        error = "Solver switching requires a configured pour session";
+        return false;
+    }
+    const bool useGpu = device != nullptr;
+    if (device == gpuDevice_ && gpuBackendActive_ == useGpu) return true;
+    gpuComputeSession_ = useGpu ? std::make_unique<graphics::fluid::FluidComputeSession>() : nullptr;
+    gpuDevice_ = device;
+    gpuBackendActive_ = useGpu;
+    gpuStepSucceeded_ = false;
+    config_.solverBackend = useGpu ? "gpu" : "cpu";
+    solverFallbackReason_.clear();
+    solverDeviceName_ = useGpu ? device->GetDeviceInfo().deviceName : "";
+    return true;
+}
+
 double FluidSession::simulationSeconds() const {
     switch (config_.preset) {
         case SessionPreset::smoke:

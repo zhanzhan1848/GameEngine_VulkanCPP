@@ -4,6 +4,8 @@
 #include "Engine/Simulation/RuntimeClock.h"
 #include "Engine/Simulation/SimulationAPI.h"
 #include "Engine/Simulation/SoftBodyCook.h"
+#include "Engine/Graphics/RHI/Core/RHIDeviceFactory.h"
+#include "Engine/Graphics/RHI/Core/RHIDevice.h"
 
 #include <algorithm>
 #include <array>
@@ -406,10 +408,122 @@ Replay Run(unsigned hz, Mode mode) {
     return result;
 }
 
+void CompareFluidDevices() {
+    namespace rhi = primal::graphics::rhi;
+    rhi::DeviceDesc descriptor{};
+#if defined(__APPLE__)
+    descriptor.platform = rhi::RHIPlatform::Metal;
+#elif defined(_WIN32)
+    descriptor.platform = rhi::RHIPlatform::D3D12;
+#else
+    descriptor.platform = rhi::RHIPlatform::Vulkan;
+#endif
+    std::unique_ptr<rhi::RHIDeviceBase, decltype(&rhi::DestroyRHIDevice)>
+        device(rhi::CreateRHIDevice(descriptor), &rhi::DestroyRHIDevice);
+    Require(device != nullptr, "GPU device unavailable for water and smoke qualification");
+    std::string reason;
+    fluid::SessionConfig config;
+    config.preset = fluid::SessionPreset::pour;
+    fluid::FluidSession reference, candidate;
+    Require(reference.Configure(config, false, reason), "configure CPU liquid reference");
+    Require(candidate.Configure(config, false, reason), "configure switching liquid candidate");
+
+    Tracker liquidSurface;
+    std::size_t waterPairs = 0;
+    double worstSurfaceDistance = 0;
+    u64 waterEpoch = 1, waterGpuSteps = 0;
+    for (u64 step = 1; step <= 16; ++step) {
+        const bool gpuExpected = step >= 6 && step <= 12;
+        if (step == 6 || step == 13) {
+            const bool switched = candidate.SetPourSolverDevice(gpuExpected ? device.get() : nullptr, reason);
+            Require(switched, reason);
+            ++waterEpoch;
+        }
+        const float speed = step == 4 || step == 5 ? 0.f : (step == 7 || step == 8 ? 2.f : 1.f);
+        const bool advanced = reference.SetTimeScales(1.f, speed, reason) &&
+                              candidate.SetTimeScales(1.f, speed, reason) &&
+                              reference.Advance(Clock::StepSeconds, reason) &&
+                              candidate.Advance(Clock::StepSeconds, reason);
+        Require(advanced, reason.empty() ? "native water device advance" : reason);
+        fluid::SessionSnapshot cpu, gpu;
+        Require(reference.Sample(cpu, reason) && candidate.Sample(gpu, reason), "liquid device samples");
+        Require(gpu.solverBackend == (gpuExpected ? "gpu" : "cpu") && gpu.solverFallbackReason.empty(),
+                gpu.solverFallbackReason.empty() ? "water produced no GPU result" : gpu.solverFallbackReason);
+        waterGpuSteps += gpuExpected;
+        Require(std::abs(cpu.seconds - gpu.seconds) < 1e-8 && std::abs(cpu.totalMassKg - gpu.totalMassKg) < 0.01f &&
+                cpu.positions.size() == gpu.positions.size() && !cpu.positions.empty(),
+                "water device time, particle count or mass differ");
+        float cpuHeight = 0.f, gpuHeight = 0.f;
+        for (const auto& p : cpu.positions) cpuHeight = std::max(cpuHeight, p[1]);
+        for (const auto& p : gpu.positions) {
+            Require(std::isfinite(p[1]), "GPU water surface is non-finite");
+            gpuHeight = std::max(gpuHeight, p[1]);
+        }
+        worstSurfaceDistance = std::max(worstSurfaceDistance, std::abs(double(cpuHeight) - gpuHeight));
+        liquidSurface.Read({{ObservationDomain::Water, 1, waterEpoch, 1, gpu.solverBackend}, step,
+                            static_cast<u64>(std::llround(gpu.seconds * 120)), gpu.seconds}, {&gpuHeight, 1}, false);
+        ++waterPairs;
+    }
+    Require(worstSurfaceDistance < 0.1 && liquidSurface.rejected >= 2, "CPU/GPU liquid surface or generation mismatch");
+    liquidSurface.Report("gpu_water_top_m", 0.15);
+
+    fluid::SmokeVolumeField::Config smokeConfig;
+    smokeConfig.extentMeters = {6.f, 9.f, 6.f};
+    smokeConfig.resolutionX = smokeConfig.resolutionZ = 24;
+    smokeConfig.resolutionY = 36;
+    fluid::SmokeVolumeField cpuSmoke, dynamicSmoke;
+    Require(cpuSmoke.Initialize(smokeConfig, reason) && dynamicSmoke.Initialize(smokeConfig, reason),
+            "initialize matching CPU and GPU smoke grids");
+    Tracker density;
+    double maxFieldRmse = 0;
+    u64 gpuSteps = 0, observedEpoch = 0;
+    for (u64 step = 1; step <= 16; ++step) {
+        const double speed = step == 4 || step == 5 ? 0. : (step == 8 || step == 9 ? 2. : 1.);
+        const auto elapsed = speed / 30.0;
+        const bool cpuAdvanced = cpuSmoke.Advance(elapsed, reason);
+        Require(cpuAdvanced, reason);
+        const bool gpu = step >= 6 && step <= 12;
+        if (step == 1 || step == 6 || step == 13) ++observedEpoch;
+        if (gpu) {
+            const bool gpuAdvanced = dynamicSmoke.AdvanceGpu(*device, elapsed, reason);
+            Require(gpuAdvanced && dynamicSmoke.lastAdvanceUsedGpu(), reason.empty() ? "smoke produced no GPU step" : reason);
+            ++gpuSteps;
+        } else {
+            Require(dynamicSmoke.Advance(elapsed, reason), "CPU smoke advance after device switch");
+        }
+        const auto& actual = dynamicSmoke.snapshot();
+        const auto& expected = cpuSmoke.snapshot();
+        Require(std::abs(actual.timeSeconds - expected.timeSeconds) < 1e-8 &&
+                actual.densityKgPerM3.size() == expected.densityKgPerM3.size(), "smoke grid clocks differ");
+        double squares = 0;
+        for (std::size_t i = 0; i < expected.densityKgPerM3.size(); ++i) {
+            const float value = actual.densityKgPerM3[i];
+            Require(std::isfinite(value) && value >= 0, "GPU smoke density is invalid");
+            const double diff = double(value) - expected.densityKgPerM3[i];
+            squares += diff * diff;
+        }
+        maxFieldRmse = std::max(maxFieldRmse, std::sqrt(squares / static_cast<double>(actual.densityKgPerM3.size())));
+        density.Read({{ObservationDomain::Smoke, 2, observedEpoch, actual.densityKgPerM3.size(), gpu ? "gpu" : "cpu"},
+                      step, static_cast<u64>(std::llround(actual.timeSeconds * 30)), actual.timeSeconds},
+                     actual.densityKgPerM3, false);
+    }
+    Require(maxFieldRmse < 0.12 && density.rejected >= 2, "CPU/GPU smoke field or generation mismatch");
+    density.Report("smoke_device_change_kg_per_m3", 0.12);
+    std::cout << "device=" << device->GetDeviceInfo().deviceName << " water_samples=" << waterPairs
+              << " water_gpu_steps=" << waterGpuSteps << " water_max_surface_gap_m=" << worstSurfaceDistance
+              << " smoke_gpu_steps=" << gpuSteps
+              << " smoke_max_device_rmse_kg_per_m3=" << maxFieldRmse << '\n';
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--device") {
+            CompareFluidDevices();
+            return 0;
+        }
+        Require(argc == 1, "Usage: neural-simulation [--device]");
         const auto baseline = Run(0, Mode::Off);
         Require(baseline.contacts > 0 && baseline.softContacts > 0 && baseline.fluidFallbacks > 0,
                 "exercise actual rigid and cloth contact and fluid fallback");

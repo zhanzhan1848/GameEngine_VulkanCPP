@@ -94,6 +94,9 @@ public:
                    std::string& error, graphics::rhi::RHIDeviceBase* device = nullptr,
                    bool externalPhysicsClock = false);
     bool SetTimeScales(float smoke, float water, std::string& error);
+    // A pour session commits particle state on the host at the end of each
+    // step. Switch its next step to the given device, or to CPU for nullptr.
+    bool SetPourSolverDevice(graphics::rhi::RHIDeviceBase* device, std::string& error);
     bool Advance(double elapsedSeconds, std::string& error);
     bool AdvanceFixedStep(std::string& error);
     bool Sample(SessionSnapshot& snapshot, std::string& error) const;
