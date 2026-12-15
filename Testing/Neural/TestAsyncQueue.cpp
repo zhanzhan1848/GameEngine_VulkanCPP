@@ -38,7 +38,7 @@ void CheckBusyAndOutOfOrder() {
             return Execute(lease);
         }};
     Check(static_cast<bool>(queue.Submit(std::move(slow), first)), "submit slow foreground request");
-    std::jthread worker([&] { queue.RunOne(); });
+    std::thread worker([&] { queue.RunOne(); });
     running.wait();
 
     auto secondInput = std::make_shared<const std::array<float, 2>>(std::array{3.f, 4.f});
@@ -116,7 +116,7 @@ void CheckLossDuringFlight() {
             resume.wait();
             return Execute(lease);
         }}, flight)), "submit work that will lose its device");
-    std::jthread worker([&] { queue.RunOne(); });
+    std::thread worker([&] { queue.RunOne(); });
     running.wait();
     Check(static_cast<bool>(queue.Submit({{}, WorkClass::Background, {}, 0, Execute}, waiting)),
           "queue a background request behind active simulation");
