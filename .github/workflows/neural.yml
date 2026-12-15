@@ -201,10 +201,11 @@ jobs:
           git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
           bash scripts/ci_meshopt_fallback.sh
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev spirv-tools mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends clang libx11-dev libvulkan-dev glslang-tools libvolk-dev spirv-tools mesa-vulkan-drivers
       - name: Build Player and actual rigid, cloth, water and smoke solvers
         run: |
           cmake -S . -B neural-native -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
             -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
             -DPRIMAL_ENABLE_SOFT_BODY=ON -DPRIMAL_BUILD_PLAYER=ON -DPRIMAL_TEST_NEURAL_FLUID_GPU=ON -DBUILD_TESTING=ON
           cmake --build neural-native --parallel 4 --target neural-simulation PrimalPlayer
