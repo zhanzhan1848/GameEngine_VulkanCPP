@@ -8,6 +8,7 @@ on:
       - 'Engine/Graphics/Lumen/SSAO/**'
       - 'Engine/Graphics/RenderGraph/**'
       - 'Engine/Graphics/RHI/Platforms/D3D12/**'
+      - 'Engine/Graphics/Vulkan/shaders/build_spv.sh'
       - 'Engine/Graphics/RenderPipeline/StandardRenderPipeline.*'
       - 'EngineTest/IntegrationTests/P3GBufferPressure.inl'
       - 'EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp'

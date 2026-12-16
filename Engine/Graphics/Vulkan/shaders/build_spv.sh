@@ -1146,10 +1146,10 @@ for variant in "analytic_first_rho:ddgi_analytic_first_rho" \
     fi
     tmpdir="$(mktemp -d)"; tmp="$tmpdir/DDGITraceFinalize.comp"
     inline_includes "$DEST_DIR/Lumen/DDGITraceFinalize.comp" > "$tmp"
+    out="$DEST_DIR/Lumen/DDGITraceFinalize_${suffix}.comp.spv"
     if glslangValidator --quiet -V $defines -I"$DEST_DIR" \
-            --source-entrypoint ddgi_trace_finalize -e "$entry" "$tmp" \
-            -o "$DEST_DIR/Lumen/DDGITraceFinalize_${suffix}.comp.spv" \
-            2>"$tmpdir/err"; then
+            -Dddgi_trace_finalize=main --source-entrypoint main -e "$entry" "$tmp" \
+            -o "$out" 2>"$tmpdir/err" && spirv-val "$out" 2>>"$tmpdir/err"; then
         sz=$(wc -c < "$DEST_DIR/Lumen/DDGITraceFinalize_${suffix}.comp.spv")
         printf "OK    Lumen/DDGITraceFinalize_%s.comp.spv (%d bytes)\n" "$suffix" "$sz"
     else
