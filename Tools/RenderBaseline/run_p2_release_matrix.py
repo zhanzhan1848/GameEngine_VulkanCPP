@@ -30,22 +30,22 @@ if str(_REPO_ROOT) not in sys.path:
 
 from Tools.RenderBaseline import p2_baseline, p2_schema
 
-SCHEDULE: List[Tuple[str, str, int, int]] = [
-    ("AA", "aa_A1", 0, 0),
-    ("AA", "aa_A2", 0, 0),
-    ("G", "G_r1_A", 0, 0),
-    ("G", "G_r1_B", 1, 0),
-    ("G", "G_r2_B", 1, 0),
-    ("G", "G_r2_A", 0, 0),
-    ("U", "U_r1_A", 0, 0),
-    ("U", "U_r1_B", 0, 1),
-    ("U", "U_r2_B", 0, 1),
-    ("U", "U_r2_A", 0, 0),
-    ("G+U", "GU_r1_A", 0, 0),
-    ("G+U", "GU_r1_B", 1, 1),
-    ("G+U", "GU_r2_B", 1, 1),
-    ("G+U", "GU_r2_A", 0, 0),
-]
+def build_schedule(abba_rounds: int = 2) -> List[Tuple[str, str, int, int]]:
+    """Build A/A (2 runs) + abba_rounds full A/B/B/A rounds per candidate {G, U, G+U}."""
+    rounds = max(1, int(abba_rounds))
+    sched: List[Tuple[str, str, int, int]] = [
+        ("AA", "aa_A1", 0, 0),
+        ("AA", "aa_A2", 0, 0),
+    ]
+    for cfg, prefix, g_val, u_val in (("G", "G", 1, 0), ("U", "U", 0, 1), ("G+U", "GU", 1, 1)):
+        for r in range(1, rounds + 1):
+            sched.extend([
+                (cfg, f"{prefix}_r{r}_A1", 0, 0),
+                (cfg, f"{prefix}_r{r}_B1", g_val, u_val),
+                (cfg, f"{prefix}_r{r}_B2", g_val, u_val),
+                (cfg, f"{prefix}_r{r}_A2", 0, 0),
+            ])
+    return sched
 
 
 def _run_one(
@@ -61,6 +61,7 @@ def _run_one(
     out_root: Path,
     warmup: int,
     frames: int,
+    drain_frames: int,
     share_linear_maps: bool,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     out_dir = out_root / label
@@ -79,6 +80,7 @@ def _run_one(
         "--u", str(u),
         "--warmup", str(warmup),
         "--frames", str(frames),
+        "--drain-frames", str(drain_frames),
     ]
     if share_linear_maps:
         cmd.append("--share-linear-maps")
@@ -207,6 +209,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--sha", default="")
     parser.add_argument("--warmup", type=int, default=120)
     parser.add_argument("--frames", type=int, default=720)
+    parser.add_argument("--drain-frames", type=int, default=8,
+                        help="Trailing frames to flush delayed GPU timestamp readbacks for exact [warmup, frames)")
+    parser.add_argument("--abba-rounds", type=int, default=2,
+                        help="Full A/B/B/A rounds per candidate {G, U, G+U} (P2 §5.1 default: 2)")
     parser.add_argument("--prewarm-frames", type=int, default=0,
                         help="Optional untimed A-config thermal prewarm run before aa_A1 (e.g. 240)")
     parser.add_argument("--share-linear-maps", action="store_true", default=False)
@@ -235,12 +241,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             out_root=out_root,
             warmup=min(60, args.prewarm_frames // 2),
             frames=args.prewarm_frames,
+            drain_frames=0,
             share_linear_maps=bool(args.share_linear_maps),
         )
 
+    schedule = build_schedule(args.abba_rounds)
     rows: List[Dict[str, Any]] = []
     reports_by_label: Dict[str, Dict[str, Any]] = {}
-    for group, label, g, u in SCHEDULE:
+    for group, label, g, u in schedule:
         row, rep = _run_one(
             group=group,
             label=label,
@@ -253,6 +261,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             out_root=out_root,
             warmup=args.warmup,
             frames=args.frames,
+            drain_frames=args.drain_frames,
             share_linear_maps=bool(args.share_linear_maps),
         )
         rows.append(row)
@@ -268,9 +277,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     all_passed = all(r["verdict"] == "passed" and r["exit_code"] == 0 for r in rows)
     comparisons: Dict[str, Any] = {}
     if all_passed:
-        for cfg, prefix in (("G", "G"), ("U", "U"), ("G+U", "GU")):
-            a_runs = [by_label[f"{prefix}_r1_A"], by_label[f"{prefix}_r2_A"]]
-            b_runs = [by_label[f"{prefix}_r1_B"], by_label[f"{prefix}_r2_B"]]
+        for cfg in ("G", "U", "G+U"):
+            a_runs = [r for r in rows if r["group"] == cfg and r["g"] == 0 and r["u"] == 0]
+            b_runs = [r for r in rows if r["group"] == cfg and (r["g"] != 0 or r["u"] != 0)]
             a_gpu = _mean_or_zero(a_runs, "gpu_p95_ms")
             b_gpu = _mean_or_zero(b_runs, "gpu_p95_ms")
             a_win = _mean_or_zero(a_runs, "window_p95_ms")
@@ -319,20 +328,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         config_measurements["A"] = _build_config_measurement(
             "A", [reports_by_label["aa_A1"], reports_by_label["aa_A2"]], [aa1, aa2]
         )
-        config_measurements["G"] = _build_config_measurement(
-            "G", [reports_by_label["G_r1_B"], reports_by_label["G_r2_B"]],
-            [by_label["G_r1_B"], by_label["G_r2_B"]],
-        )
-        config_measurements["U"] = _build_config_measurement(
-            "U", [reports_by_label["U_r1_B"], reports_by_label["U_r2_B"]],
-            [by_label["U_r1_B"], by_label["U_r2_B"]],
-        )
-        config_measurements["G+U"] = _build_config_measurement(
-            "G+U", [reports_by_label["GU_r1_B"], reports_by_label["GU_r2_B"]],
-            [by_label["GU_r1_B"], by_label["GU_r2_B"]],
-        )
+        for cfg in ("G", "U", "G+U"):
+            b_rows = [r for r in rows if r["group"] == cfg and (r["g"] != 0 or r["u"] != 0)]
+            config_measurements[cfg] = _build_config_measurement(
+                cfg, [reports_by_label[r["label"]] for r in b_rows], b_rows
+            )
 
     max_peak = max((int(r["staging_physical_peak_bytes"] or 0) for r in rows), default=0)
+    min_gpu_samples = min((int(r["gpu_valid_samples"] or 0) for r in rows), default=0)
     summary = {
         "sha": sha,
         "adapter": adapter,
@@ -341,9 +344,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         "validation_enabled": False,
         "share_linear_maps": bool(args.share_linear_maps),
         "thermal_prewarm_frames": int(args.prewarm_frames),
+        "abba_rounds": max(1, int(args.abba_rounds)),
+        "drain_frames": max(0, int(args.drain_frames)),
         "warmup_frames": args.warmup,
         "total_frames": args.frames,
         "steady_state_frames": max(0, args.frames - args.warmup),
+        "min_gpu_valid_samples": min_gpu_samples,
         "total_runs": len(rows),
         "all_verdicts_passed": all_passed,
         "all_clean_dirty_false": all(r["dirty"] is False for r in rows),

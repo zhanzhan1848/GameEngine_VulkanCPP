@@ -135,6 +135,7 @@ void VulkanStagingAllocator::Initialize(VulkanDevice* owner, VkDevice device, Vm
 
     currentFrame_ = 0;
     initialized_ = true;
+    physicalBudgetBytes_ = totalAllocatedBytes_;
     {
         std::lock_guard<std::mutex> lock(telemetryMutex_);
         physicalPeakBytes_ = totalAllocatedBytes_;
@@ -192,8 +193,26 @@ void VulkanStagingAllocator::Shutdown() {
 }
 
 void VulkanStagingAllocator::BeginFrame() {
-    currentFrame_ = (currentFrame_ + 1) % FRAME_COUNT;
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    u32 chosen = UINT32_MAX;
+    for (u32 step = 1; step <= FRAME_COUNT; ++step) {
+        const u32 cand = (currentFrame_ + step) % FRAME_COUNT;
+        if (!pools_[cand].borrowed && !pools_[cand].quarantined) {
+            chosen = cand;
+            break;
+        }
+    }
+    if (chosen == UINT32_MAX) {
+        // Every pool is borrowed or quarantined (unconfirmed GPU completion):
+        // do NOT reset or reuse any slot until DrainQuarantinedAfterDeviceIdle().
+        PRIMAL_LOG_STREAM(Warn, "RHI")
+            << "[VulkanStagingAllocator] BeginFrame: all " << FRAME_COUNT
+            << " staging slots are borrowed or quarantined; deferring slot reuse" << std::endl;
+        return;
+    }
+    currentFrame_ = chosen;
     pools_[currentFrame_].offset = 0;
+    pools_[currentFrame_].borrowedBaseOffset = 0;
     pools_[currentFrame_].dirtyRanges.clear();
     // 注:pending 队列理论上已被 EncodePendingBlits 清空;若上一帧没跑任何
     // cmdbuf Begin(极端情况),残留 pending 丢弃前无法恢复 — FlushBlocking
@@ -214,8 +233,9 @@ VulkanStagingAllocator::Allocation VulkanStagingAllocator::Allocate(u64 size, u6
     }
     if (size == 0) return ret;
 
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
     FramePool& pool = pools_[currentFrame_];
-    if (!pool.mappedPtr || pool.capacity == 0) {
+    if (!pool.mappedPtr || pool.capacity == 0 || pool.borrowed || pool.quarantined) {
         ret.overflow = true;
         return ret;
     }
@@ -506,7 +526,40 @@ u64 VulkanStagingAllocator::GetPhysicalPeakBytes() const {
 
 u32 VulkanStagingAllocator::GetQuarantinedCount() const {
     std::lock_guard<std::mutex> lock(telemetryMutex_);
-    return static_cast<u32>(quarantinedProbes_.size());
+    u32 count = static_cast<u32>(quarantinedProbes_.size());
+    for (u32 i = 0; i < FRAME_COUNT; ++i) {
+        if (pools_[i].quarantined) ++count;
+    }
+    return count;
+}
+
+bool VulkanStagingAllocator::CanAllocateTransientStaging(u64 bytes) const {
+    if (bytes == 0) return true;
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    if (physicalBudgetBytes_ == 0) return false;
+    if (bytes > physicalBudgetBytes_) return false;
+    const u64 active = totalAllocatedBytes_ + transientActiveBytes_;
+    return active <= physicalBudgetBytes_ && bytes <= (physicalBudgetBytes_ - active);
+}
+
+u64 VulkanStagingAllocator::GetMaxAvailablePoolSliceBytes() const {
+    if (!initialized_) return 0;
+    const bool recording = vkDevice_ && vkDevice_->IsFrameRecording();
+    const u64 atom = nonCoherentAtomSize_ ? static_cast<u64>(nonCoherentAtomSize_) : 256ull;
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    u64 best = 0;
+    for (u32 i = 0; i < FRAME_COUNT; ++i) {
+        if (recording && i == currentFrame_) continue;
+        const FramePool& pool = pools_[i];
+        if (pool.buffer == VK_NULL_HANDLE || !pool.mappedPtr || pool.borrowed || pool.quarantined) continue;
+        if (recording && (pool.offset != 0 || !pool.pending.empty())) continue;
+        const u64 alignedBase = (pool.offset + atom - 1) & ~(atom - 1);
+        if (alignedBase >= pool.capacity) continue;
+        // Round usable tail down to a multiple of atom (and 4 bytes) so atom-aligned flush stays inside capacity.
+        const u64 avail = ((pool.capacity - alignedBase) / atom) * atom;
+        if (avail > best) best = avail;
+    }
+    return best;
 }
 
 void VulkanStagingAllocator::NoteTransientStagingAlloc(u64 bytes) {
@@ -538,6 +591,7 @@ bool VulkanStagingAllocator::BorrowIdlePoolSlice(u64 size, VkBuffer& outBuffer,
         if (pool.buffer == VK_NULL_HANDLE || !pool.mappedPtr || pool.capacity < size) continue;
         if (pool.borrowed || pool.quarantined || pool.offset != 0 || !pool.pending.empty()) continue;
         pool.borrowed = true;
+        pool.borrowedBaseOffset = 0;
         pool.offset = size;
         u64 activeTotal = 0;
         for (u32 i = 0; i < FRAME_COUNT; ++i) activeTotal += pools_[i].offset;
@@ -551,14 +605,63 @@ bool VulkanStagingAllocator::BorrowIdlePoolSlice(u64 size, VkBuffer& outBuffer,
     return false;
 }
 
+bool VulkanStagingAllocator::BorrowPoolSlice(u64 size, VkBuffer& outBuffer,
+                                             VmaAllocation& outAlloc,
+                                             void*& outMapped, u64& outOffset,
+                                             u32& outPoolIndex) {
+    outBuffer = VK_NULL_HANDLE;
+    outAlloc = nullptr;
+    outMapped = nullptr;
+    outOffset = 0;
+    outPoolIndex = UINT32_MAX;
+    if (!initialized_ || size == 0 || size > poolCapacity_) return false;
+    const bool recording = vkDevice_ && vkDevice_->IsFrameRecording();
+    const u64 atom = nonCoherentAtomSize_ ? static_cast<u64>(nonCoherentAtomSize_) : 256ull;
+    const u64 flushAlignedSize = ((size + atom - 1) / atom) * atom;
+    if (flushAlignedSize > poolCapacity_) return false;
+
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    // Pass 1: prefer completely idle pools (offset == 0 && pending.empty()).
+    // Pass 2 (outside active frame recording): borrow a disjoint atom-aligned tail slice
+    // from a partially occupied pool without touching [0, prevOffset) or allocating extra VMA memory.
+    for (u32 pass = 0; pass < (recording ? 1u : 2u); ++pass) {
+        for (u32 offsetIdx = 0; offsetIdx < FRAME_COUNT; ++offsetIdx) {
+            const u32 idx = (currentFrame_ + offsetIdx) % FRAME_COUNT;
+            if (recording && idx == currentFrame_) continue;
+            FramePool& pool = pools_[idx];
+            if (pool.buffer == VK_NULL_HANDLE || !pool.mappedPtr) continue;
+            if (pool.borrowed || pool.quarantined) continue;
+            if (pass == 0 && (pool.offset != 0 || !pool.pending.empty())) continue;
+            const u64 baseOffset = (pass == 0) ? 0ull : ((pool.offset + atom - 1) & ~(atom - 1));
+            if (baseOffset > pool.capacity || flushAlignedSize > pool.capacity - baseOffset) continue;
+            pool.borrowed = true;
+            pool.borrowedBaseOffset = pool.offset;
+            pool.offset = baseOffset + size;
+            u64 activeTotal = 0;
+            for (u32 i = 0; i < FRAME_COUNT; ++i) activeTotal += pools_[i].offset;
+            if (activeTotal > highWaterBytes_) highWaterBytes_ = activeTotal;
+            outBuffer = pool.buffer;
+            outAlloc = pool.allocation;
+            outMapped = static_cast<u8*>(pool.mappedPtr) + baseOffset;
+            outOffset = baseOffset;
+            outPoolIndex = idx;
+            return true;
+        }
+    }
+    return false;
+}
+
 void VulkanStagingAllocator::ReleaseIdlePoolSlice(u32 poolIndex, bool completed) {
     if (poolIndex >= FRAME_COUNT) return;
     std::lock_guard<std::mutex> lock(telemetryMutex_);
     FramePool& pool = pools_[poolIndex];
     pool.borrowed = false;
     if (completed) {
-        pool.offset = 0;
-        pool.dirtyRanges.clear();
+        pool.offset = pool.borrowedBaseOffset;
+        pool.borrowedBaseOffset = 0;
+        if (pool.offset == 0) {
+            pool.dirtyRanges.clear();
+        }
     } else {
         // Keep quarantined until confirmed device idle so GPU-in-flight bytes are never overwritten.
         pool.quarantined = true;
@@ -583,7 +686,9 @@ bool VulkanStagingAllocator::DrainQuarantinedAfterDeviceIdle() {
     for (u32 i = 0; i < FRAME_COUNT; ++i) {
         if (pools_[i].quarantined) {
             pools_[i].quarantined = false;
+            pools_[i].borrowed = false;
             pools_[i].offset = 0;
+            pools_[i].borrowedBaseOffset = 0;
             pools_[i].dirtyRanges.clear();
         }
     }

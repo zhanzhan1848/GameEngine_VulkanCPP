@@ -350,6 +350,7 @@ def build_timing_env(
     audit_path: Path,
     total_frames: int = DENSE_STREAM_TOTAL_FRAMES,
     warmup_frames: int = 0,
+    drain_frames: int = 0,
     asset_dir: Optional[Path] = None,
     shader_root: Optional[Path] = None,
     sdf_cache_path: Optional[Path] = None,
@@ -372,7 +373,7 @@ def build_timing_env(
         "PRIMAL_SHADER_ROOT": shaders.as_posix(),
         "PRIMAL_FIXED_DT": "0.016",
         "PRIMAL_SPONZA_WATCHDOG_SECS": "300",
-        "SPONZA_MAX_FRAMES": str(total_frames),
+        "SPONZA_MAX_FRAMES": str(total_frames + max(0, drain_frames)),
         "SPONZA_CAM_SCRIPT": "1",
         "PRIMAL_P1_SC": "0",
         "PRIMAL_P1_NANITE": "0",
@@ -438,6 +439,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--frames", type=int, default=DENSE_STREAM_TOTAL_FRAMES)
     parser.add_argument("--warmup", type=int, default=0,
                         help="Optional warmup frames excluded from steady-state P95/P99 (e.g., 120 with --frames 720)")
+    parser.add_argument("--drain-frames", type=int, default=0,
+                        help="Extra trailing frames to flush delayed GPU timestamp/present readbacks for [warmup, frames)")
     parser.add_argument("--asset-dir", type=Path, default=None)
     parser.add_argument("--shader-root", type=Path, default=None)
     parser.add_argument("--share-linear-maps", action="store_true", default=False,
@@ -486,6 +489,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         audit_path=audit,
         total_frames=args.frames,
         warmup_frames=args.warmup,
+        drain_frames=args.drain_frames,
         asset_dir=assets,
         shader_root=shaders,
         sdf_cache_path=scratch_sdf if scratch_sdf.is_file() else None,
@@ -528,9 +532,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             log_text = log_path.read_text(encoding="utf-8", errors="replace")
             if "[VulkanDevice] Initialized with validation layers enabled." in log_text:
                 report["run"]["validation_enabled"] = True
-            rows = parse_frame_timing_rows(log_text, expected_frames=args.frames)
-            intervals = [r["interval_ms"] for r in rows]
-            steady_rows = rows[args.warmup:] if 0 < args.warmup < len(rows) else rows
+            expected_run_frames = args.frames + max(0, args.drain_frames)
+            rows = parse_frame_timing_rows(log_text, expected_frames=expected_run_frames)
+            window_rows = rows[:args.frames]
+            intervals = [r["interval_ms"] for r in window_rows]
+            steady_rows = window_rows[args.warmup:] if 0 < args.warmup < len(window_rows) else window_rows
             steady_intervals = [r["interval_ms"] for r in steady_rows]
             cpu_ms = [r["render_cpu_ms"] for r in steady_rows if "render_cpu_ms" in r]
             gpu_ms = [
@@ -539,7 +545,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     r"\[VK_PASS_TIMESTAMP_AUDIT\]\s+source_frame=(\d+)\b[^\r\n]*\bpass=FrameCommandBuffer\b[^\r\n]*\belapsed_ns=([0-9.]+)\s+status=accepted",
                     log_text,
                 )
-                if int(m.group(1)) >= args.warmup
+                if args.warmup <= int(m.group(1)) < args.frames
             ]
             if not gpu_ms:
                 gpu_ms = [r["gpu_pass_total_ms"] for r in steady_rows if r.get("gpu_pass_total_ms", -1.0) > 0.0]

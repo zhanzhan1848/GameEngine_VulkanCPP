@@ -536,6 +536,63 @@ TestResult TestNonCoherentTimeoutQuarantine() {
     return TestResult::Passed;
 }
 
+// ============================================================================
+// Case 7: P2 Unconfirmed Pool Return Isolation Across Full Ring Rotations
+// ============================================================================
+TestResult TestUnconfirmedPoolReturnIsolation() {
+    DeviceFixture fx;
+    TEST_ASSERT(fx.Init(), "Vulkan device init");
+    auto& ring = fx.vk->GetStagingAllocator();
+    constexpr u64 span = 65536;
+
+    VkBuffer qBuf = VK_NULL_HANDLE;
+    VmaAllocation qAlloc = nullptr;
+    void* qPtr = nullptr;
+    u32 qSlot = UINT32_MAX;
+    TEST_ASSERT(ring.BorrowIdlePoolSlice(span, qBuf, qAlloc, qPtr, qSlot), "borrow idle pool slice");
+    // Simulate unknown GPU completion without touching the slice.
+    ring.ReleaseIdlePoolSlice(qSlot, false);
+    TEST_ASSERT(ring.GetQuarantinedCount() == 1, "quarantined pool counted");
+
+    for (u32 i = 0; i < VulkanStagingAllocator::FRAME_COUNT * 2; ++i) {
+        ring.BeginFrame();
+        auto alloc = ring.Allocate(span, 256);
+        TEST_ASSERT(!alloc.overflow, "healthy slots remain allocatable while 1 slot quarantined");
+        TEST_ASSERT(alloc.stagingBuffer != qBuf,
+                    "BeginFrame/Allocate must never reuse an unconfirmed quarantined slot");
+    }
+
+    // Also quarantine the remaining slots and verify Allocate refuses reuse rather than clobbering.
+    for (u32 i = 0; i < VulkanStagingAllocator::FRAME_COUNT; ++i) {
+        ring.BeginFrame();
+    }
+    std::vector<u32> extraSlots;
+    for (u32 k = 0; k < VulkanStagingAllocator::FRAME_COUNT; ++k) {
+        VkBuffer b = VK_NULL_HANDLE;
+        VmaAllocation a = nullptr;
+        void* p = nullptr;
+        u32 s = UINT32_MAX;
+        if (ring.BorrowIdlePoolSlice(span, b, a, p, s)) {
+            ring.ReleaseIdlePoolSlice(s, false);
+            extraSlots.push_back(s);
+        }
+    }
+    TEST_ASSERT(ring.GetQuarantinedCount() == VulkanStagingAllocator::FRAME_COUNT,
+                "all slots quarantined");
+    ring.BeginFrame();
+    auto allBlocked = ring.Allocate(span, 256);
+    TEST_ASSERT(allBlocked.overflow, "all-quarantined ring must refuse allocation with overflow");
+
+    TEST_ASSERT(ring.DrainQuarantinedAfterDeviceIdle(), "confirmed device idle drains all quarantined pools");
+    TEST_ASSERT(ring.GetQuarantinedCount() == 0, "quarantine cleared after confirmed idle");
+    ring.BeginFrame();
+    auto recovered = ring.Allocate(span, 256);
+    TEST_ASSERT(!recovered.overflow && recovered.cpuPtr != nullptr, "ring recovers after confirmed drain");
+    std::cout << "[P2PoolIsolation] status=verified reused_before_drain=0 all_quarantined_overflow=1 drained=1"
+              << std::endl;
+    return TestResult::Passed;
+}
+
 void RegisterVulkanStagingUploadTests() {
     auto suite = std::make_shared<TestSuite>("VulkanStagingUploadTests");
     suite->AddTestCase(TestCase("RollingGradient300Frames",   TestRollingGradient300Frames));
@@ -544,6 +601,7 @@ void RegisterVulkanStagingUploadTests() {
     suite->AddTestCase(TestCase("StagingBudgetPolicy",        TestStagingBudgetPolicy));
     suite->AddTestCase(TestCase("NonCoherentFlushProbe",      TestNonCoherentFlushProbe));
     suite->AddTestCase(TestCase("NonCoherentTimeoutQuarantine", TestNonCoherentTimeoutQuarantine));
+    suite->AddTestCase(TestCase("UnconfirmedPoolReturnIsolation", TestUnconfirmedPoolReturnIsolation));
     if (upload_audit::Requested())
         suite->AddTestCase(TestCase("AuditUploadPair", TestAuditUploadPair));
     TestRunner::RegisterTestSuite(suite);

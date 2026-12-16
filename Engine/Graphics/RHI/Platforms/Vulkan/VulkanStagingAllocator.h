@@ -150,13 +150,21 @@ public:
     u64 GetTotalAllocatedBytes() const { return totalAllocatedBytes_; }
     u64 GetHighWaterBytes() const { return highWaterBytes_; }
     u64 GetPhysicalPeakBytes() const;
+    u64 GetPhysicalBudgetBytes() const { return physicalBudgetBytes_; }
     u32 GetNonCoherentAtomSize() const { return nonCoherentAtomSize_; }
     u32 GetQuarantinedCount() const;
+    u64 GetMaxAvailablePoolSliceBytes() const;
+    bool CanAllocateTransientStaging(u64 bytes) const;
 
-    /// Borrow an idle resident frame pool buffer [0, size) for a synchronous
-    /// batch upload without allocating extra transient staging memory.
+    /// Borrow an idle resident frame pool buffer [0, size) (offset == 0) for a
+    /// synchronous batch upload without allocating extra transient staging memory.
     bool BorrowIdlePoolSlice(u64 size, VkBuffer& outBuffer, VmaAllocation& outAlloc,
                              void*& outMapped, u32& outPoolIndex);
+    /// Borrow a contiguous atom-aligned slice [outOffset, outOffset + size) from
+    /// any non-borrowed, non-quarantined resident pool (preferring empty pools,
+    /// then disjoint free tail space of partially occupied pools).
+    bool BorrowPoolSlice(u64 size, VkBuffer& outBuffer, VmaAllocation& outAlloc,
+                         void*& outMapped, u64& outOffset, u32& outPoolIndex);
     /// Release a borrowed pool slice. If completed==false (e.g. wait timeout),
     /// the pool stays locked/quarantined until confirmed device idle.
     void ReleaseIdlePoolSlice(u32 poolIndex, bool completed);
@@ -221,14 +229,15 @@ private:
     };
 
     struct FramePool {
-        VkBuffer        buffer        = VK_NULL_HANDLE;
-        VmaAllocation   allocation   = nullptr;
-        void*           mappedPtr     = nullptr;
-        u64             offset        = 0;       // 当前 bump offset
-        u64             capacity      = 0;
-        bool            hostCoherent  = true;
-        bool            borrowed      = false;
-        bool            quarantined   = false;
+        VkBuffer        buffer             = VK_NULL_HANDLE;
+        VmaAllocation   allocation         = nullptr;
+        void*           mappedPtr          = nullptr;
+        u64             offset             = 0;       // 当前 bump offset
+        u64             borrowedBaseOffset = 0;       // 借用前原始 offset（确认完成后恢复）
+        u64             capacity           = 0;
+        bool            hostCoherent       = true;
+        bool            borrowed           = false;
+        bool            quarantined        = false;
         std::vector<std::pair<u64, u64>> dirtyRanges; // [offset, size) CPU writes before blit
         std::vector<PendingBlit> pending;         // per-frame blit 队列
     };
@@ -256,6 +265,7 @@ private:
     u32            nonCoherentAtomSize_{256};
     u64            poolCapacity_{0};
     u64            totalAllocatedBytes_{0};
+    u64            physicalBudgetBytes_{0};
     u64            highWaterBytes_{0};
     mutable std::mutex telemetryMutex_;
     u64            transientActiveBytes_{0};
