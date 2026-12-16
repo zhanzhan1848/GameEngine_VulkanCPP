@@ -277,10 +277,10 @@ jobs:
           PY
 
       # CPU P2.1/P2.2/P2.3 gates. All three link Engine without ENABLE_VULKAN.
-      - name: Install X11 dev headers for Linux CMake configure
+      - name: Install X11 and Vulkan dev headers for Linux CMake configure
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev
+          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev
 
       - name: Build and run UnitP2GeometryPagePool, UnitP2GeometryLoadBatch, and UnitP2DynamicUbo
         run: |
@@ -623,6 +623,7 @@ jobs:
                 --sha $env:SHA `
                 --warmup 120 `
                 --frames 720 `
+                --prewarm-frames 240 `
                 --share-linear-maps
               $timingRc = $LASTEXITCODE
             }

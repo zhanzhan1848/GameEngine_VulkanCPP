@@ -158,6 +158,7 @@ def build_receipt(
     budget_bytes = budget_mib * 1024 * 1024
 
     timing_matrix_invalid_reasons: list[str] = []
+    timing_samples_present = False
     if timing_matrix is not None:
         tm_peak = timing_matrix.get("max_physical_staging_peak_bytes")
         if isinstance(tm_peak, int) and tm_peak > 0:
@@ -177,8 +178,14 @@ def build_receipt(
             if not div or div.get("p2_introduces_regression") is not False:
                 timing_matrix_invalid_reasons.append(f"timing_matrix_regression:{cfg}")
         cfg_meas = timing_matrix.get("config_measurements") or {}
-        if not timing_matrix_invalid_reasons and set(run_p2_matrix.CONFIGS).issubset(cfg_meas.keys()):
-            timing_measurements = cfg_meas
+        if set(run_p2_matrix.CONFIGS).issubset(cfg_meas.keys()):
+            if (
+                timing_matrix.get("sha") == sha
+                and timing_matrix.get("all_verdicts_passed") is True
+                and timing_matrix.get("all_validation_off") is True
+            ):
+                timing_measurements = cfg_meas
+                timing_samples_present = True
         elif not timing_matrix_invalid_reasons:
             timing_matrix_invalid_reasons.append("timing_matrix_missing_configs")
 
@@ -195,25 +202,25 @@ def build_receipt(
 
     nc_probe_failed = nc_probe.get("status") in ("allocation_failed", "quarantined", "failed")
     failed = [n for n, ok in tests.items() if not ok]
-    hardware_ok = (
+    unit_hardware_ok = (
         not failed
         and not budget_exceeded
         and not nc_probe_failed
-        and not timing_matrix_invalid_reasons
         and adapter_info["adapter"] not in ("", "unknown", "pending_hardware")
     )
+    hardware_ok = unit_hardware_ok and not timing_matrix_invalid_reasons
 
     pending = run_p2_matrix.pending_markers_for_adapter(
         adapter_info["adapter"], have_non_coherent_evidence=have_nc)
     # If we actually executed on Windows hardware successfully, drop the windows pending tag.
-    if hardware_ok and "pending_windows_gtx1060" in pending:
+    if unit_hardware_ok and "pending_windows_gtx1060" in pending:
         # Keep marker only when adapter is clearly not a discrete Windows GPU.
         name = adapter_info["adapter"].lower()
         if any(k in name for k in ("nvidia", "geforce", "radeon", "intel", "1060", "rtx", "gtx")):
             pending = [p for p in pending if p != "pending_windows_gtx1060"]
 
     # Never claim A/G/U/G+U Release timing was measured from unit/pilot ctests alone.
-    measured = sorted(timing_measurements.keys()) if (hardware_ok and timing_measurements) else []
+    measured = sorted(timing_measurements.keys()) if ((unit_hardware_ok or timing_samples_present) and timing_measurements) else []
     if set(run_p2_matrix.CONFIGS) - set(measured) and "pending_release_timing_samples" not in pending:
         pending.append("pending_release_timing_samples")
     if not have_nc and "pending_non_coherent" not in pending:

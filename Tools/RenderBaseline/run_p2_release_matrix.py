@@ -207,6 +207,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--sha", default="")
     parser.add_argument("--warmup", type=int, default=120)
     parser.add_argument("--frames", type=int, default=720)
+    parser.add_argument("--prewarm-frames", type=int, default=0,
+                        help="Optional untimed A-config thermal prewarm run before aa_A1 (e.g. 240)")
     parser.add_argument("--share-linear-maps", action="store_true", default=False)
     args = parser.parse_args(argv)
 
@@ -218,6 +220,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     shader_root = args.shader_root.resolve()
     out_root = args.out.resolve()
     out_root.mkdir(parents=True, exist_ok=True)
+
+    if args.prewarm_frames > 0:
+        print(f"[prewarm] untimed thermal stabilization run ({args.prewarm_frames} frames)...", flush=True)
+        _run_one(
+            group="PREWARM",
+            label="prewarm_A",
+            g=0,
+            u=0,
+            sha=sha,
+            binary=binary,
+            asset_dir=asset_dir,
+            shader_root=shader_root,
+            out_root=out_root,
+            warmup=min(60, args.prewarm_frames // 2),
+            frames=args.prewarm_frames,
+            share_linear_maps=bool(args.share_linear_maps),
+        )
 
     rows: List[Dict[str, Any]] = []
     reports_by_label: Dict[str, Dict[str, Any]] = {}
@@ -321,6 +340,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "build_type": "Release",
         "validation_enabled": False,
         "share_linear_maps": bool(args.share_linear_maps),
+        "thermal_prewarm_frames": int(args.prewarm_frames),
         "warmup_frames": args.warmup,
         "total_frames": args.frames,
         "steady_state_frames": max(0, args.frames - args.warmup),
