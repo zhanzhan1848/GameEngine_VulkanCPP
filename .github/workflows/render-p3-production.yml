@@ -56,8 +56,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $out = Join-Path (Get-Location).Path "out/p3/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          $build = "C:/b/p3-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          if (Test-Path -LiteralPath $build) { throw 'The P3 build directory must be fresh' }
+          # This job holds the D3D12 runner lock. Reconfigure a prior P3 tree
+          # only when CMake bound it to this exact persistent checkout.
+          $repo = (Get-Location).Path -replace '\\','/'
+          $build = Get-ChildItem -LiteralPath 'C:/b' -Directory -Filter 'p3-*' -ErrorAction SilentlyContinue |
+            Where-Object {
+              if ($_.Name -notmatch '^p3-[0-9]+-[0-9]+$') { return $false }
+              $cache = Join-Path $_.FullName 'CMakeCache.txt'
+              (Test-Path -LiteralPath $cache) -and
+                (@(Get-Content -LiteralPath $cache) -contains "CMAKE_HOME_DIRECTORY:INTERNAL=$repo")
+            } | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $build) { $build = "C:/b/p3-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" }
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           "P3_OUT=$out" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "P3_BUILD=$build" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -128,6 +137,7 @@ jobs:
           PRIMAL_P1_D3D12_SCENE: '1'
           PRIMAL_D3D12_VALIDATION: '1'
           PRIMAL_D3D12_ERROR_LOG: '1'
+          PRIMAL_RG_TIMESTAMPS: '0'
           PRIMAL_P1_SC: '0'
           PRIMAL_P1_NANITE: '0'
           PRIMAL_P2_GEOMETRY_BATCH: '0'
@@ -193,9 +203,9 @@ jobs:
         with:
           name: p3-d3d12-${{ github.sha }}
           path: |
-            p3/out/p3/**/*.log
-            p3/out/p3/**/*.json
-            p3/out/p3/**/*.jsonl
-            p3/out/p3/**/*.txt
+            p3/out/p3/${{ github.run_id }}-${{ github.run_attempt }}/**/*.log
+            p3/out/p3/${{ github.run_id }}-${{ github.run_attempt }}/**/*.json
+            p3/out/p3/${{ github.run_id }}-${{ github.run_attempt }}/**/*.jsonl
+            p3/out/p3/${{ github.run_id }}-${{ github.run_attempt }}/**/*.txt
           if-no-files-found: error
           retention-days: 7
