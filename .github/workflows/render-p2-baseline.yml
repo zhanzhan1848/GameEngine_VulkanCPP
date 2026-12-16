@@ -276,23 +276,27 @@ jobs:
           print("p2_matrix_dry_run_passed")
           PY
 
-      # CPU P2.1/P2.2/P2.3 gates. All three link Engine without ENABLE_VULKAN.
-      - name: Install X11 and Vulkan dev headers for Linux CMake configure
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev
-
+      # CPU P2.1/P2.2/P2.3 gates: pure C++20 RHI Core unit tests (no Vulkan/X11 dependency).
       - name: Build and run UnitP2GeometryPagePool, UnitP2GeometryLoadBatch, and UnitP2DynamicUbo
         run: |
           set -euo pipefail
-          BUILD="$RUNNER_TEMP/p2-engine-build"
-          mkdir -p "$BUILD"
-          cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF 2>&1 | tee "$BUILD/configure.log"
-          cmake --build "$BUILD" --target UnitP2GeometryPagePool UnitP2GeometryLoadBatch UnitP2DynamicUbo -j"$(nproc)" 2>&1 | tee "$BUILD/build.log"
-          for name in UnitP2GeometryPagePool UnitP2GeometryLoadBatch UnitP2DynamicUbo; do
-            BIN="$BUILD/Tests/UnitTests/$name"
-            test -x "$BIN"
-            "$BIN"
+          OUT="$RUNNER_TEMP/p2-cpu-tests"
+          mkdir -p "$OUT"
+          P2_SRCS=(
+            Engine/Graphics/RHI/Core/P2GeometryPagePool.cpp
+            Engine/Graphics/RHI/Core/P2GeometryLoadBatch.cpp
+            Engine/Graphics/RHI/Core/P2DynamicUbo.cpp
+            Engine/Graphics/RHI/Core/P2StreamDraw.cpp
+            Engine/Graphics/RHI/Core/P2UploadFeatures.cpp
+          )
+          for spec in \
+            "UnitP2GeometryPagePool:EngineTest/UnitTests/RHI/Core/TestP2GeometryPagePool.cpp" \
+            "UnitP2GeometryLoadBatch:EngineTest/UnitTests/RHI/Core/TestP2GeometryLoadBatch.cpp" \
+            "UnitP2DynamicUbo:EngineTest/UnitTests/RHI/Core/TestP2DynamicUbo.cpp"; do
+            name="${spec%%:*}"
+            src="${spec#*:}"
+            g++ -std=c++20 -O2 -pthread -I. -IEngine -IEngine/Common "$src" "${P2_SRCS[@]}" -o "$OUT/$name"
+            "$OUT/$name"
           done
 
       - name: Write software receipt
