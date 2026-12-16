@@ -152,6 +152,17 @@ jobs:
           if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
             nvidia-smi --query-gpu=name,driver_version --format=csv | Set-Content "$env:P3_OUT/adapter.txt"
           }
+          $runner = "$env:P3_OUT/run-sponza.py"
+          @'
+          import pathlib
+          import subprocess
+          import sys
+
+          with pathlib.Path(sys.argv[2]).open("wb") as log:
+              result = subprocess.run([sys.argv[1]], stdout=log, stderr=subprocess.STDOUT, timeout=240)
+          if result.returncode:
+              raise SystemExit(f"D3D12 Sponza host exited with code {result.returncode}")
+          '@ | Set-Content -LiteralPath $runner -Encoding UTF8
           foreach ($mode in '0','1') {
             $out = Join-Path $env:P3_OUT "d3d12-$mode"
             New-Item -ItemType Directory -Path $out | Out-Null
@@ -161,17 +172,7 @@ jobs:
             $env:SPONZA_CAPTURE = Join-Path $out 'frame.ppm'
             # Keep the repository root as cwd for the host's relative DXIL lookups.
             $log = "$out/run.log"
-            $runner = @'
-          import pathlib
-          import subprocess
-          import sys
-
-          with pathlib.Path(sys.argv[2]).open("wb") as log:
-              result = subprocess.run([sys.argv[1]], stdout=log, stderr=subprocess.STDOUT, timeout=240)
-          if result.returncode:
-              raise SystemExit(f"D3D12 Sponza host exited with code {result.returncode}")
-          '@
-            & python -B -c $runner $exe.FullName $log
+            & python -B $runner $exe.FullName $log
             if ($LASTEXITCODE -ne 0) { Get-Content -LiteralPath $log -Tail 70; exit 1 }
             $cleanExit = '[SponzaRun] SPONZA_MAX_FRAMES=20 reached'
             if (-not (Select-String -LiteralPath $log -SimpleMatch -Pattern $cleanExit -Quiet)) {
