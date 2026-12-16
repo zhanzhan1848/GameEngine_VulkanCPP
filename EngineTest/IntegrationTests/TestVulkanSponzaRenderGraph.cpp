@@ -4317,6 +4317,10 @@ void TestVulkanSponzaRenderGraph::Run() {
         std::fflush(stderr);
         std::_Exit(7);
     }
+    if (testGBufferPressure) {
+        p3GBufferPressure.Submitted(*static_cast<VulkanDevice*>(device_), frameCount_, frameIdx,
+                                   submitInfo.signalFence);
+    }
     const double submitMs = timingEnabled ? std::chrono::duration<double,std::milli>(FrameClock::now()-submitStart).count() : 0.0;
     const auto presentStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
     if (discardTest) {
@@ -8014,6 +8018,10 @@ void TestVulkanSponzaRenderGraph::Run() {
                 }
                 PRIMAL_LOG_STREAM(Info, "Render") << "[P0GraphDrain] submitted_frames=" << frameCount_
                     << " idle=1 platform=" << static_cast<u32>(device_->GetPlatform()) << std::endl;
+            }
+            if (testGBufferPressure && !p3GBufferPressure.FinishAfterDrain(*static_cast<VulkanDevice*>(device_))) {
+                PRIMAL_LOG_STREAM(Error, "Render") << "[P3GBuffer] incomplete pressure sequence" << std::endl;
+                std::_Exit(7);
             }
             std::cout << "[SponzaRun] SPONZA_MAX_FRAMES=" << mf
                       << " reached — clean exit at frame " << frameCount_ << std::endl;

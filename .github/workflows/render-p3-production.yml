@@ -3,7 +3,14 @@ name: RenderGraph P3 production
 on:
   push:
     branches: [feat/render-resource-spatial]
-    paths: ['.github/workflows/render-p3-production.yml']
+    paths:
+      - '.github/workflows/render-p3-production.yml'
+      - 'Engine/Graphics/Lumen/SSAO/**'
+      - 'Engine/Graphics/RenderGraph/**'
+      - 'Engine/Graphics/RenderPipeline/StandardRenderPipeline.*'
+      - 'EngineTest/IntegrationTests/P3GBufferPressure.inl'
+      - 'EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp'
+      - 'Tools/RenderBaseline/check_p3.py'
   workflow_dispatch:
 
 permissions:

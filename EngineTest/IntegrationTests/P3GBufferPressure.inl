@@ -25,7 +25,8 @@ public:
         auto& draw = GPUDrivenDrawPipeline::Get();
         if (alternate_.pass == rhi::handles::INVALID_RENDER_PASS && !Prepare(device, draw)) return false;
         if (draw.GetRenderMode() != GPURenderMode::GBuffer || draw.HasWorldSurfaceMaterials()) return false;
-        if (phase_ == Phase::Restored || frame < 6 || frame < switchedAt_ + 6) return true;
+        if (phase_ == Phase::Restored || frame < 6 ||
+            (phase_ == Phase::Smaller && frame < switchedAt_ + 32)) return true;
 
         u32 pendingMask = 0;
         u32 nativePendingMask = 0;

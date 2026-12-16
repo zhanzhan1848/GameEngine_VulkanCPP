@@ -453,7 +453,8 @@ def read_gbuffer_pressure(log):
         require(drained is None, "G-buffer work after the final drain")
         if event == "submit":
             frame, slot = row["frame"], row["slot"]
-            require(frame == len(submissions) and 0 <= slot < 3 and row["serial"] > 0 and row["fence"] > 0,
+            require(frame == len(submissions) and 0 <= slot < 3 and row["serial"] > 0
+                    and 0 <= row["fence"] < (1 << 64) - 1,
                     "missing frame or invalid production submit")
             if slot in slots:
                 prior = slots[slot]

@@ -96,11 +96,13 @@ class Evidence(unittest.TestCase):
             if frame in (3, 6):
                 lines.append(f"event=switch frame={frame} slot={slot} pending_mask=6 native_pending_mask=6"
                              " width=1440 height=810 normal=253 depth=254")
-            lines.append(f"event=submit frame={frame} slot={slot} serial={frame // 3 + 1} fence={slot + 10}")
+            lines.append(f"event=submit frame={frame} slot={slot} serial={frame // 3 + 1} fence={slot * 2}")
         lines.append("event=drained last_switch=6")
         log = "\n".join("[P3GBuffer] " + line for line in lines)
         _, switches = read_gbuffer_pressure(log)
         self.assertEqual(set(switches), {3, 6})
+        with self.assertRaisesRegex(ValueError, "invalid production submit"):
+            read_gbuffer_pressure(log.replace("fence=0", "fence=18446744073709551615", 1))
         with self.assertRaisesRegex(ValueError, "without two native pending"):
             read_gbuffer_pressure(log.replace("native_pending_mask=6", "native_pending_mask=2", 1))
         with self.assertRaisesRegex(ValueError, "without two native pending"):
