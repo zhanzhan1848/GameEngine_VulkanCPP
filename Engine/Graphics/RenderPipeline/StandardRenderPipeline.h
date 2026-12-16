@@ -163,6 +163,8 @@ public:
 
     // --- Runtime pass configuration ---
     void SetPassEnabled(RenderPassID pass, bool enabled);
+    // Frame-boundary override. Resume uses the existing SSAO subsystem.
+    void SetScreenSpaceAOSuspended(bool suspended);
     bool IsPassEnabled(RenderPassID pass) const;
     bool IsPassActive(RenderPassID pass) const;
     static constexpr u32 GetPassCount() { return static_cast<u32>(RenderPassID::Count); }
@@ -690,6 +692,8 @@ private:
     void ShutdownLumenPasses();
 
     bool UpdatePerFrame(RenderScene& scene, RenderView& view);
+    void ResizeSSAOForGBuffer(rendergraph::RenderGraph& graph, rhi::ResourceHandle normal,
+                              rhi::ResourceHandle depth);
     void BuildRenderGraph(rhi::ResourceHandle backBuffer, u32 currentBufferIndex);
     void CaptureWorldLights(const RenderScene& scene);
     void UploadWorldLightCandidates(u32 index, WorldLightBinding& frame);
@@ -904,6 +908,7 @@ private:
     bool sc_gate_diag_logged_ = false;   // [R2.3] 门禁阻塞实例一次性诊断
     lumen::GIPlatformProfile gi_profile_{};                // T4.5/C5 capability ceiling
     std::unique_ptr<lumen::LumenSSAOPass> ssao_pass_;
+    bool screen_space_ao_suspended_{false};
     std::unique_ptr<lumen::LumenSSGIPass> ssgi_pass_;
     std::unique_ptr<lumen::SurfaceCachePass> surface_cache_pass_;
     std::unique_ptr<lumen::ScreenProbeGIPass> screen_probe_pass_;

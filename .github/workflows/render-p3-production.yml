@@ -1,0 +1,152 @@
+name: RenderGraph P3 production
+
+on:
+  push:
+    branches: [feat/render-resource-spatial]
+    paths: ['.github/workflows/render-p3-production.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  d3d12-production:
+    if: github.ref == 'refs/heads/feat/render-resource-spatial'
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    concurrency:
+      group: d3d12-runner
+      cancel-in-progress: false
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+        working-directory: p3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+          persist-credentials: false
+          path: p3
+      - name: Prepare isolated build and signed inputs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path (Get-Location).Path "out/p3/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $build = "C:/b/p3-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $build) { throw 'The P3 build directory must be fresh' }
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          "P3_OUT=$out" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "P3_BUILD=$build" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          git config core.longpaths true
+          git submodule update --init --recursive --depth 1 -- ':(exclude)third_party/VHACD'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vhacd = Join-Path $env:PRIMAL_CI_THIRD_PARTY_DIR 'VHACD'
+          if (-not (Test-Path -LiteralPath $vhacd)) { throw 'Runner requires the pinned VHACD checkout' }
+          robocopy $vhacd 'third_party/VHACD' /E /NFL /NDL /NJH /NJS | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw 'VHACD staging failed' }
+          $assets = Join-Path (Get-Location).Path 'EngineTest/assets'
+          if ($env:PRIMAL_CI_ASSET_SOURCE) {
+            python -B scripts/fetch_assets.py fetch windows-f350 --source $env:PRIMAL_CI_ASSET_SOURCE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($env:PRIMAL_CI_ASSET_DIR) {
+            $assets = $env:PRIMAL_CI_ASSET_DIR
+          }
+          $model = Join-Path $assets 'Sponza.model'
+          $sdf = Join-Path $assets 'Sponza_global_sdf.v3.cache'
+          if ((Get-FileHash $model -Algorithm SHA256).Hash.ToLower() -ne 'b0c1f2d5e583508aab922c6e4c2c38cf2a564f952709f45827ac10d4c4757390') { throw 'Sponza model hash mismatch' }
+          if ((Get-FileHash $sdf -Algorithm SHA256).Hash.ToLower() -ne '0f00339ae8fc472a0f5b003bc060ab1f7a1b64e2c7d5b5e3d6b93146214ec581') { throw 'Sponza SDF hash mismatch' }
+          Copy-Item -LiteralPath $sdf -Destination "$out/Sponza_global_sdf.v3.cache"
+          "P3_ASSETS=$assets" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          git rev-parse HEAD | Out-File "$out/commit.txt" -Encoding utf8
+      - name: Build the D3D12 and Vulkan production host
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/build_vulkan_shaders.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $flags = @("-DPRIMAL_NAGA=$($env:PRIMAL_CI_NAGA -replace '\\','/')")
+          if ($env:PRIMAL_CI_OFFLINE_DEPS) {
+            $agi = Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk'
+            $zlib = Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src'
+            if (Test-Path (Join-Path $agi 'build/native/include/d3d12.h')) { $flags += "-DPRIMAL_D3D12_AGILITY_SDK_DIR=$($agi -replace '\\','/')" }
+            if (Test-Path (Join-Path $zlib 'CMakeLists.txt')) { $flags += "-DPRIMAL_ZLIB_SOURCE_DIR=$($zlib -replace '\\','/')" }
+          }
+          if ($env:PRIMAL_CI_SDK_MODULES) { $flags += "-DCMAKE_MODULE_PATH=$($env:PRIMAL_CI_SDK_MODULES -replace '\\','/')" }
+          foreach ($name in 'CC','CXX','CFLAGS','CXXFLAGS','LDFLAGS','CPPFLAGS','_CL_','_LINK_','CMAKE_GENERATOR','CMAKE_TOOLCHAIN_FILE','VCPKG_ROOT') {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+          }
+          $configLog = "$env:P3_OUT/configure.log"
+          $buildLog = "$env:P3_OUT/build.log"
+          $ErrorActionPreference = 'Continue'
+          $result = & cmake -S . -B $env:P3_BUILD -G 'Visual Studio 17 2022' -A x64 -DCMAKE_BUILD_TYPE=Release `
+              -DENABLE_VULKAN=ON -DENABLE_D3D12=ON -DPRIMAL_ISOLATED_OUTPUTS=ON -DBUILD_CONTENT_TOOLS=ON @flags 2>&1
+          $rc = $LASTEXITCODE
+          $result | Out-File $configLog -Encoding utf8
+          if ($rc -ne 0) { Get-Content $configLog -Tail 100; exit $rc }
+          $env:_CL_ = '/MP2'
+          $result = & cmake --build $env:P3_BUILD --config Release --parallel 2 --target TestVulkanSponzaRenderGraph 2>&1
+          $rc = $LASTEXITCODE
+          $result | Out-File $buildLog -Encoding utf8
+          if ($rc -ne 0) { Get-Content $buildLog -Tail 100; exit $rc }
+      - name: Run D3D12 production graphs with both SSAO paths
+        env:
+          RHI_TEST_PLATFORM: d3d12
+          PRIMAL_P1_D3D12_SCENE: '1'
+          PRIMAL_P1_SC: '0'
+          PRIMAL_P1_NANITE: '0'
+          PRIMAL_P2_GEOMETRY_BATCH: '0'
+          PRIMAL_P2_DYNAMIC_UBO: '0'
+          PRIMAL_P3_HEAP_ALIAS: '0'
+          PRIMAL_P3_RG_AUDIT: '1'
+          PRIMAL_TEST_NATIVE_1080: '1'
+          PRIMAL_TEST_MODEL: Sponza.model
+          PRIMAL_FIXED_DT: '0.016'
+          SPGI_CAM_LOCK: '1'
+          SPONZA_MAX_FRAMES: '20'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Get-ChildItem -LiteralPath $env:P3_BUILD -Recurse -Filter TestVulkanSponzaRenderGraph.exe |
+                Where-Object { $_.FullName -match '(\\|/)Release(\\|/)' } | Select-Object -First 1
+          if (-not $exe) { throw 'Sponza production executable not found' }
+          (Get-FileHash $exe.FullName -Algorithm SHA256).Hash | Out-File "$env:P3_OUT/binary-sha256.txt" -Encoding utf8
+          $env:PRIMAL_TEST_ASSET_DIR = $env:P3_ASSETS
+          $env:PRIMAL_SHADER_ROOT = (Get-Location).Path
+          $env:PRIMAL_TEST_LIGHT_FILE = Join-Path (Get-Location).Path 'Testing/DynamicGI/sponza_reference_receivers/sponza-sun.txt'
+          $env:PRIMAL_SDF_CACHE_PATH = "$env:P3_OUT/Sponza_global_sdf.v3.cache"
+          if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+            nvidia-smi --query-gpu=name,driver_version --format=csv | Set-Content "$env:P3_OUT/adapter.txt"
+          }
+          foreach ($mode in '0','1') {
+            $out = Join-Path $env:P3_OUT "d3d12-$mode"
+            New-Item -ItemType Directory -Path $out | Out-Null
+            $env:PRIMAL_P3_SSAO_TRANSIENT = $mode
+            $env:PRIMAL_P0_RG_TRACE = Join-Path $out 'graph.jsonl'
+            $env:SPONZA_CAPTURE_FRAME = '10'
+            $env:SPONZA_CAPTURE = Join-Path $out 'frame.ppm'
+            $proc = Start-Process -FilePath $exe.FullName -WorkingDirectory $exe.DirectoryName -PassThru `
+                -RedirectStandardOutput "$out/stdout.log" -RedirectStandardError "$out/stderr.log"
+            if (-not $proc.WaitForExit(240000)) { $proc.Kill(); throw "D3D12 Sponza $mode timed out" }
+            if ($proc.ExitCode -ne 0) { Get-Content "$out/stderr.log" -Tail 70; exit $proc.ExitCode }
+            $log = "$out/run.log"
+            $lines = @((Get-Content "$out/stdout.log")) + @((Get-Content "$out/stderr.log"))
+            [IO.File]::WriteAllLines($log, [string[]]$lines, [Text.UTF8Encoding]::new($false))
+            if (Select-String -LiteralPath $log -Pattern 'D3D12 ERROR|\[D3D12Validation\].*ERROR|DXGI_ERROR_DEVICE_|device removed') { throw 'D3D12 validation or device failure' }
+            $flags = if ($mode -eq '1') { @('--candidate','--run-log',$log) } else { @() }
+            & python -B Tools/RenderBaseline/check_p3.py replay "$out/graph.jsonl" --entry rwcb @flags | Set-Content "$out/replay.json" -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python -B -c "import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); rows = [json.loads(line) for line in p.read_text().splitlines()]; graphs = [r for r in rows if r['event'] == 'graph']; assert len(graphs) == 20 and all(g['platform'] == 1 and g['gate'] == 'added' for g in graphs); assert all(sum(p['name'] == 'LumenSSAO' for p in g['passes']) == (sys.argv[2] == '0') for g in graphs)" "$out/graph.jsonl" $mode
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python -B -c "import hashlib, pathlib, sys; from Tools.RenderBaseline.run_p1_stress import read_ppm; p = pathlib.Path(sys.argv[1]); read_ppm(p, '1920x1080'); print(hashlib.sha256(p.read_bytes()).hexdigest())" "$out/frame.ppm" | Set-Content "$out/frame-sha256.txt" -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p3-d3d12-${{ github.sha }}
+          path: |
+            p3/out/p3/**/*.log
+            p3/out/p3/**/*.json
+            p3/out/p3/**/*.jsonl
+            p3/out/p3/**/*.txt
+          if-no-files-found: error
+          retention-days: 7

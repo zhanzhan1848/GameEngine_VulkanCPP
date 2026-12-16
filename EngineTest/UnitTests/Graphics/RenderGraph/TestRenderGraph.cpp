@@ -365,6 +365,113 @@ Engine::Test::TestResult TestMemoryAliasing() {
     return Engine::Test::TestResult::Passed;
 }
 
+Engine::Test::TestResult TestResourceHandleNamespaces() {
+    using Engine::Test::TestResult;
+    MockRHIDevice device;
+    RenderGraph graph(device);
+    struct Data { RGResourceHandle texture, buffer; };
+    TextureDesc texture{};
+    texture.size = {32, 32, 1};
+    BufferDesc buffer{};
+    buffer.size = 64;
+
+    const auto external = graph.ImportResource("LegacyTexture", 1, ResourceState::ShaderResource);
+    const auto& first = graph.AddPass<Data>("First", RGPassType::Compute,
+        [&](Data& data, RenderGraphBuilder& builder) {
+            data.texture = builder.CreateTexture("LiveTexture", texture);
+            data.buffer = builder.CreateBuffer("OnePassBuffer", buffer);
+        }, [](const Data&, RenderGraphContext&) {});
+    const auto& second = graph.AddPass<Data>("Second", RGPassType::Compute,
+        [&](Data& data, RenderGraphBuilder& builder) {
+            builder.Read(first.texture, ResourceState::ShaderResource);
+            builder.Read(external, ResourceState::ShaderResource);
+            data.texture = builder.CreateTexture("IndependentTexture", texture);
+            data.buffer = builder.CreateBuffer("NextBuffer", buffer);
+            builder.SideEffect();
+        }, [](const Data&, RenderGraphContext&) {});
+
+    graph.Compile();
+    const auto physical = [&](auto handle) { return graph.GetResource(handle)->GetPhysicalHandle(); };
+    if (physical(first.texture) != physical(first.buffer) || physical(first.buffer) != physical(second.buffer) ||
+        physical(first.texture) == physical(second.texture)) return TestResult::Failed;
+    for (const auto& barrier : graph.GetPasses()[0]->GetBarriers()) {
+        if (barrier.beforeState != ResourceState::Unknown) return TestResult::Failed;
+    }
+    const auto& barriers = graph.GetPasses()[1]->GetBarriers();
+    return barriers.size() == 3 ? TestResult::Passed : TestResult::Failed;
+}
+
+Engine::Test::TestResult TestTrackedTextureCompletion() {
+    using Engine::Test::TestResult;
+    MockRHIDevice device;
+    RenderGraph graph(device);
+    MockRHICommandBuffer cmd(device);
+
+    struct Data { RGResourceHandle texture; };
+    const auto writer = [&](const char* name) {
+        return graph.AddPass<Data>(name, RGPassType::Compute,
+            [&](Data& data, RenderGraphBuilder& builder) {
+                TextureDesc desc{};
+                desc.size = {32, 32, 1};
+                data.texture = builder.CreateTexture(name, desc, ResourceState::UnorderedAccess);
+                graph.GetResource(data.texture)->AddFlag(RGResourceFlags::SubmissionTracked);
+                builder.SideEffect();
+            }, [](const Data&, RenderGraphContext&) {}).texture;
+    };
+
+    graph.SetTrackedRecordingSlot(0);
+    const auto old = writer("old");
+    const auto next = writer("next");
+    graph.Compile();
+    const auto original = graph.GetResource(old)->GetPhysicalHandle();
+    const auto& barriers = graph.GetPasses()[1]->GetBarriers();
+    if (graph.GetResource(next)->GetPhysicalHandle() != original || barriers.size() != 1 ||
+        barriers[0].resource != original || barriers[0].beforeState != ResourceState::UnorderedAccess ||
+        barriers[0].afterState != ResourceState::UnorderedAccess || !graph.ExecuteChecked(&cmd))
+        return TestResult::Failed;
+    if (!graph.SubmitTrackedResources(0)) return TestResult::Failed;
+
+    graph.Clear();
+    graph.SetTrackedRecordingSlot(1);
+    const auto pending = writer("different_slot");
+    graph.Compile();
+    if (graph.GetResource(pending)->GetPhysicalHandle() == original || !graph.ExecuteChecked(&cmd))
+        return TestResult::Failed;
+    if (!graph.SubmitTrackedResources(1)) return TestResult::Failed;
+
+    graph.Clear();
+    graph.SetTrackedRecordingSlot(0);
+    if (graph.ExecuteChecked(&cmd)) return TestResult::Failed;
+    for (int i = 0; i < 5; ++i) graph.Clear();
+    if (graph.GetPoolSize() != 2) return TestResult::Failed;
+    device.FrameSlotCompletions().Publish(0);
+    graph.PollTrackedResources(0);
+    graph.Clear();
+    if (graph.GetPoolSize() != 1) return TestResult::Failed;
+
+    writer("discarded");
+    graph.Compile();
+    if (!graph.ExecuteChecked(&cmd)) return TestResult::Failed;
+    graph.CancelTrackedResources();
+    graph.Clear();
+    if (graph.GetPoolSize() != 1) return TestResult::Failed;
+
+    device.FrameSlotCompletions().Publish(1);
+    graph.PollTrackedResources(1);
+    graph.Clear();
+    if (graph.GetPoolSize() != 0) return TestResult::Failed;
+
+    graph.SetTrackedRecordingSlot(0);
+    writer("lost_receipt");
+    graph.Compile();
+    if (!graph.ExecuteChecked(&cmd) || graph.SubmitTrackedResources(1)) return TestResult::Failed;
+    for (int i = 0; i < 5; ++i) graph.Clear();
+    if (graph.GetPoolSize() != 1 || graph.CanRetireTrackedTexture()) return TestResult::Failed;
+    graph.CompleteTrackedResourcesAfterWait(false);
+    graph.Clear();
+    return graph.GetPoolSize() == 0 && graph.CanRetireTrackedTexture() ? TestResult::Passed : TestResult::Failed;
+}
+
 Engine::Test::TestResult TestTimestampPolicy() {
     const char* old=std::getenv("PRIMAL_RG_TIMESTAMPS");const bool hadOld=old!=nullptr;const std::string oldValue=old?old:"";
     bool passed=true;
@@ -492,6 +599,10 @@ int main() {
         {"ResourceDependency", TestResourceDependency, "Tests resource dependency between passes"},
         {"PassCulling", TestPassCulling, "Tests pass culling logic"},
         {"MemoryAliasing", TestMemoryAliasing, "Tests resource memory aliasing"},
+        {"ResourceHandleNamespaces", TestResourceHandleNamespaces,
+         "Tests pooling and barrier state when texture and buffer handles have the same value"},
+        {"TrackedTextureCompletion", TestTrackedTextureCompletion,
+         "Same-layout reuse and slot-specific completion govern transient retirement"},
         {"TimestampPolicy", TestTimestampPolicy, "Exact-0 disables every query operation and preserves dispatches"},
         {"CheckedExecutionFailureAndRecovery", TestCheckedExecutionFailureAndRecovery,
          "A failed producer closes its render pass, blocks consumers and recovers on the next graph"}

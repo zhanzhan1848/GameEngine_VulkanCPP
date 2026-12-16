@@ -15,6 +15,7 @@ struct DeferredLightingInputs {
     WorldLightBinding world_lights;
     nanite::GPUDrivenDrawPipeline* gpu_draw_pipeline = nullptr;
     lumen::LumenSSAOPass* ssao_pass = nullptr;
+    rendergraph::RGResourceHandle ssao_rg{};
 
     bool measured_environment_visibility = false;
 

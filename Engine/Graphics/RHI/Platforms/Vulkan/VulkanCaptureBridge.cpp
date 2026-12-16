@@ -56,7 +56,16 @@ bool ResolveGraphMemory(rhi::RHIDeviceBase& base, rhi::ResourceHandle handle,
         out.hasLayout = true; // tracked mip zero at encode end, not a GPU observation
         allocation = texture->GetAllocation();
         if (!allocation || texture->IsView()) return true;
-        vkGetImageMemoryRequirements(device.GetNativeDevice(), texture->GetNativeImage(), &requirements);
+        VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+        VkMemoryRequirements2 details{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated};
+        VkImageMemoryRequirementsInfo2 image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+        image.image = texture->GetNativeImage();
+        vkGetImageMemoryRequirements2(device.GetNativeDevice(), &image, &details);
+        requirements = details.memoryRequirements;
+        out.requirementsBytes = requirements.size;
+        out.memoryTypeBits = requirements.memoryTypeBits;
+        out.dedicatedRequired = dedicated.requiresDedicatedAllocation;
+        out.dedicatedPreferred = dedicated.prefersDedicatedAllocation;
     } else {
         if (handle > UINT32_MAX) return false; // Vulkan buffer lookup truncates to u32.
         // The public diagnostic exposes the allocation only. Do not infer
@@ -71,6 +80,7 @@ bool ResolveGraphMemory(rhi::RHIDeviceBase& base, rhi::ResourceHandle handle,
     out.offset = info.allocationInfo.offset;
     out.bytes = info.allocationInfo.size;
     out.blockBytes = info.blockSize;
+    out.dedicatedAllocation = info.dedicatedMemory;
     out.alignment = requirements.alignment;
     out.memoryType = info.allocationInfo.memoryType;
     return true;

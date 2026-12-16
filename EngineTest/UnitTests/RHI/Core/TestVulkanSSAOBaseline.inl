@@ -39,6 +39,7 @@ struct Device final : VulkanDevice {
     using VulkanDevice::GetDeviceInfo;
     u32 textures{}, buffers{};
     bool observe{};
+    bool failNextTexture{};
     struct Binding {
         DescriptorSetHandle set{handles::INVALID_DESCRIPTOR_SET};
         ResourceHandle src{handles::INVALID_RESOURCE}, dst{handles::INVALID_RESOURCE};
@@ -47,6 +48,10 @@ struct Device final : VulkanDevice {
 
     ResourceHandle CreateTexture(const TextureDesc& d) override {
         ++textures;
+        if (failNextTexture) {
+            failNextTexture = false;
+            return handles::INVALID_RESOURCE;
+        }
         return VulkanDevice::CreateTexture(d);
     }
     ResourceHandle CreateBuffer(const BufferDesc& d) override {
@@ -78,6 +83,7 @@ struct Command final : VulkanCommandBuffer {
     DescriptorSetHandle bound{handles::INVALID_DESCRIPTOR_SET};
     u32 side{}, dispatched{}, readTransitions{};
     bool valid{true};
+    bool exerciseSameLayoutWrite{};
     void BindDescriptorSets(PipelineBindPoint point, PipelineLayoutHandle layout, u32 first,
                             u32 count, const DescriptorSetHandle* sets, u32 dynamic, const u32* offsets) override {
         VulkanCommandBuffer::BindDescriptorSets(point, layout, first, count, sets, dynamic, offsets);
@@ -95,13 +101,22 @@ struct Command final : VulkanCommandBuffer {
     }
     void Dispatch(u32 x, u32 y, u32 z) override {
         const u32 i = dispatched++;
-        const auto groups = (i ? side : side / 2) / 8;
+        const auto groups = ((i ? side : side / 2) + 7) / 8;
         valid = valid && i < 2 && bound == dev.binding[i].set && dev.binding[i].valid &&
                 x == groups && y == groups && z == 1 && readTransitions == i;
         if (i < 2 && pool) vkCmdWriteTimestamp(GetNativeCmdBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 2*i);
         VulkanCommandBuffer::Dispatch(x, y, z);
+        if (i == 0 && exerciseSameLayoutWrite) {
+            ResourceBarrier writeAfterWrite{};
+            writeAfterWrite.resource = dev.binding[0].dst;
+            writeAfterWrite.beforeState = writeAfterWrite.afterState = ResourceState::UnorderedAccess;
+            writeAfterWrite.subresource = RHI_ALL_SUBRESOURCES;
+            writeAfterWrite.queueFamily = 0xFFFFFFFF;
+            InsertBarrier(&writeAfterWrite, 1);
+            VulkanCommandBuffer::Dispatch(x, y, z);
+        }
         if (i < 2 && pool) vkCmdWriteTimestamp(GetNativeCmdBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 2*i+1);
-        valid = valid && GetStats().computeDispatchCount == dispatched;
+        valid = valid && GetStats().computeDispatchCount == dispatched + (exerciseSameLayoutWrite ? 1u : 0u);
     }
 };
 
@@ -273,7 +288,31 @@ static bool Outputs(RenderGraph& graph, ResourceHandle& trace, ResourceHandle& f
     return trace != handles::INVALID_RESOURCE && filter != handles::INVALID_RESOURCE && trace != filter;
 }
 
-static TestResult RunExtent(Device& dev, u32 side, u32 generation, u64& firstTrace, u64& firstFilter) {
+static bool CandidateOutputs(RenderGraph& graph, ResourceHandle& trace, ResourceHandle& filter) {
+    const auto& passes = graph.GetPasses();
+    if (passes.size() != 2 || graph.GetResources().size() != 4 || graph.GetPoolSize() != 1) return false;
+    const auto* producer = passes[0];
+    const auto* consumer = passes[1];
+    if (producer->GetName() != "LumenSSAO_Trace" || consumer->GetName() != "LumenSSAO_Filter" ||
+        producer->GetInputs().size() != 2 || producer->GetOutputs().size() != 1 ||
+        consumer->GetInputs().size() != 3 || consumer->GetOutputs().size() != 1) return false;
+    const auto& written = producer->GetOutputs()[0];
+    const auto& sampled = consumer->GetInputs()[2];
+    const auto& output = consumer->GetOutputs()[0];
+    const auto* scratch = written.resource;
+    if (!HasFlag(scratch->GetFlags(), RGResourceFlags::Transient) ||
+        HasFlag(scratch->GetFlags(), RGResourceFlags::Imported) ||
+        !HasFlag(output.resource->GetFlags(), RGResourceFlags::Imported) ||
+        scratch->GetFirstPass() != producer || scratch->GetLastPass() != consumer ||
+        written.state != ResourceState::UnorderedAccess || sampled.resource != scratch ||
+        sampled.state != ResourceState::ShaderResource || output.state != ResourceState::UnorderedAccess)
+        return false;
+    trace = scratch->GetPhysicalHandle();
+    filter = output.resource->GetPhysicalHandle();
+    return trace != handles::INVALID_RESOURCE && filter != handles::INVALID_RESOURCE && trace != filter;
+}
+
+static TestResult RunExtent(Device& dev, u32 side, u32 generation, u64& firstTrace, u64& firstFilter, bool candidate) {
     Inputs in;
     TEST_ASSERT(in.Create(dev, side), "test inputs");
     Command cmd(dev);
@@ -309,7 +348,8 @@ static TestResult RunExtent(Device& dev, u32 side, u32 generation, u64& firstTra
             TEST_ASSERT(pass.Initialize(&dev, side, side) && pass.IsInitialized(), "initialize SSAO");
             initTextures = dev.textures-t;
             initBuffers = dev.buffers-b;
-            TEST_ASSERT(initTextures == 2 && initBuffers == 9, "two persistent images and three CB triples");
+            TEST_ASSERT(initTextures == (candidate ? 1u : 2u) && initBuffers == 9,
+                        "candidate initialization omits persistent Trace");
         }
         graph.Clear();
         const auto t = dev.textures, b = dev.buffers;
@@ -329,7 +369,8 @@ static TestResult RunExtent(Device& dev, u32 side, u32 generation, u64& firstTra
         dev.binding[0] = dev.binding[1] = {};
         ResourceHandle tr = handles::INVALID_RESOURCE, fl = handles::INVALID_RESOURCE;
         if (active) {
-            TEST_ASSERT(Outputs(graph, tr, fl), "single imported trace/filter graph");
+            TEST_ASSERT(candidate ? CandidateOutputs(graph, tr, fl) : Outputs(graph, tr, fl),
+                        "trace producer and filter consumer topology");
             TEST_ASSERT(fl == pass.GetFilterTexture() && graph.GetResource(result.ssao_output) &&
                         graph.GetResource(result.ssao_output)->GetPhysicalHandle() == fl, "filter export");
             if (i == 1) { trace = tr; filter = fl; }
@@ -339,7 +380,7 @@ static TestResult RunExtent(Device& dev, u32 side, u32 generation, u64& firstTra
         }
         dev.observe = true;
         const auto executeStart = Clock::now();
-        graph.Execute(&cmd);
+        TEST_ASSERT(graph.ExecuteChecked(&cmd), "record valid SSAO graph");
         const auto executeNs = Elapsed(executeStart);
         dev.observe = false;
         TEST_ASSERT(cmd.valid && cmd.dispatched == (active ? 2u : 0u) && cmd.readTransitions == cmd.dispatched,
@@ -373,13 +414,15 @@ static TestResult RunExtent(Device& dev, u32 side, u32 generation, u64& firstTra
         TEST_ASSERT(cmd.End(), "end command");
         const auto start = Clock::now();
         TEST_ASSERT(cmd.Submit(0) && cmd.WaitForCompletion(), "retire before map and reuse");
+        if (candidate) graph.CompleteTrackedResourcesAfterWait(true);
         const auto bound = Elapsed(start);
         const Snapshot after(dev);
         row << ",\"submit_through_fence_ns\":" << bound << ",\"texture_creates\":" << (dev.textures-t)
             << ",\"buffer_creates\":" << (dev.buffers-b) << ",\"vma_allocations\":" << after.allocations
             << ",\"vma_bytes\":" << after.bytes << ",\"vma_block_bytes\":" << after.blockBytes;
         if (!active) {
-            TEST_ASSERT(graph.GetPasses().empty() && graph.GetResources().size() == 2 && !graph.GetPoolSize() &&
+            TEST_ASSERT(graph.GetPasses().empty() && graph.GetResources().size() == 2 &&
+                        graph.GetPoolSize() == (candidate && i ? 1u : 0u) &&
                         t == dev.textures && b == dev.buffers && before == after, "off creates no new resources");
             TEST_ASSERT(i ? pass.IsInitialized() && pass.GetFilterTexture() == filter : !pass.IsInitialized(),
                         "cold versus retained off");
@@ -392,6 +435,13 @@ static TestResult RunExtent(Device& dev, u32 side, u32 generation, u64& firstTra
             const bool valid = Measure(pixels, side/2, cavity, a) &&
                 Measure(pixels+traceN, side, cavity, f) &&
                 std::abs(FilterCenter(pixels, side) - Value(pixels[traceN+(side/2)*side+side/2])) <= 0.002;
+            if (const char* prefix = std::getenv("PRIMAL_P3_SSAO_DUMP"); prefix && *prefix) {
+                const std::string path = std::string(prefix) + "-" + std::to_string(generation)
+                    + "-" + std::to_string(i) + ".r16f";
+                std::ofstream dump(path, std::ios::binary);
+                dump.write(reinterpret_cast<const char*>(pixels), bytes);
+                TEST_ASSERT(dump, "write complete Trace and Filter payloads");
+            }
             if (i == 2) std::memcpy(reference.data(), pixels, bytes);
             const bool same = !cavity || i == 2 || std::memcmp(reference.data(), pixels, bytes) == 0;
             dev.UnmapBuffer(in.readback);
@@ -411,8 +461,9 @@ static TestResult RunExtent(Device& dev, u32 side, u32 generation, u64& firstTra
                     TEST_ASSERT(traceFile && filterFile, "write exact R16F evidence");
                 }
             }
-            row << ",\"rg_imported_writes\":" << graph.GetPasses()[0]->GetOutputs().size()
-                << ",\"rg_first_last\":\"LumenSSAO\",\"trace_sampled_by_filter\":true"
+            row << ",\"rg_imported_writes\":" << (candidate ? 1u : 2u)
+                << ",\"rg_first_last\":\"" << (candidate ? "LumenSSAO_Trace/LumenSSAO_Filter" : "LumenSSAO")
+                << "\",\"trace_sampled_by_filter\":true"
                 << ",\"trace_hash\":\"" << a.hash << "\",\"filter_hash\":\"" << f.hash
                 << "\",\"trace_center\":" << a.center << ",\"filter_center\":" << f.center
                 << ",\"trace_darker\":" << a.darker << ",\"filter_darker\":" << f.darker
@@ -429,10 +480,104 @@ static TestResult RunExtent(Device& dev, u32 side, u32 generation, u64& firstTra
             f.Print(row, filter, side);
             row << ",\"unique_backing_bytes\":" << a.blockBytes+(a.block == f.block ? 0 : f.blockBytes);
         }
-        PRIMAL_LOG_STREAM(Info, "Render") << "[P0SSAO] " << row.str() << "}" << std::endl;
+        PRIMAL_LOG_STREAM(Info, "Render") << (candidate ? "[P3SSAOFixtureV1] " : "[P0SSAO] ") << row.str() << "}" << std::endl;
     }
     pass.Shutdown();
     in.Release(dev);
+    return TestResult::Passed;
+}
+
+static TestResult RunCandidatePressure(Device& dev) {
+    RenderGraph graph(dev);
+    LumenSSAOPass pass;
+    TEST_ASSERT(pass.Initialize(&dev, 256, 256), "initialize pressure SSAO");
+    const auto oldFilter = pass.GetFilterTexture();
+    Inputs inputs[3];
+    std::unique_ptr<Command> commands[3];
+    ResourceHandle scratch[3]{};
+    SSAOCameraData camera{};
+    camera.prev_view_matrix = camera.view_matrix = make_identity_m4x4();
+    camera.prev_proj_matrix = camera.proj_matrix = make_perspective(1.0472f, 1.f, 0.1f, 1000.f);
+
+    for (u32 slot = 0; slot < 3; ++slot) {
+        graph.Clear();
+        const auto side = slot < 2 ? 256u : 254u;
+        if (slot == 2) {
+            TEST_ASSERT(graph.GetTrackedPendingSubmissions() == 2, "two submitted slots without a wait");
+            TEST_ASSERT(pass.Resize(graph, side, side) && pass.GetFilterTexture() != oldFilter,
+                        "resize without draining either graphics slot");
+        }
+        TEST_ASSERT(inputs[slot].Create(dev, side), "independent G-buffer per slot");
+        auto& cmd = commands[slot] = std::make_unique<Command>(dev);
+        TEST_ASSERT(cmd->Initialize() && cmd->Begin(), "begin slot command");
+        cmd->side = side;
+        cmd->exerciseSameLayoutWrite = slot == 0;
+        TEST_ASSERT(inputs[slot].Fill(*cmd, side, true), "fill slot inputs");
+        const auto normal = graph.ImportResource("normal", inputs[slot].normal, ResourceState::ShaderResource);
+        const auto depth = graph.ImportResource("depth", inputs[slot].depth, ResourceState::ShaderResource);
+        TEST_ASSERT(pass.AddPass(graph, normal, depth, camera, slot).ssao_output.IsValid(), "slot graph");
+        graph.Compile();
+        TEST_ASSERT(graph.GetPasses().size() == 2, "split passes reach active graph");
+        scratch[slot] = graph.GetPasses()[0]->GetOutputs()[0].resource->GetPhysicalHandle();
+        for (u32 previous = 0; previous < slot; ++previous)
+            TEST_ASSERT(scratch[slot] != scratch[previous], "unconfirmed slots hold distinct scratch objects");
+        dev.binding[0] = dev.binding[1] = {};
+        dev.observe = true;
+        graph.SetTrackedRecordingSlot(slot);
+        const bool encoded = graph.ExecuteChecked(cmd.get());
+        dev.observe = false;
+        TEST_ASSERT(encoded && cmd->valid && cmd->dispatched == 2, "slot has exact Trace and Filter bindings");
+        TEST_ASSERT(cmd->End() && cmd->Submit(0), "submit slot without waiting");
+        TEST_ASSERT(graph.SubmitTrackedResources(slot), "correct submitted slot receipt");
+        pass.ResolveRecording(true);
+    }
+    TEST_ASSERT(graph.GetTrackedPendingSubmissions() == 3 && dev.GetTexture(oldFilter),
+                "all three slots submitted, prior output retained");
+
+    TEST_ASSERT(commands[0]->WaitForCompletion(), "wait on first slot only");
+    dev.FrameSlotCompletions().Publish(0);
+    graph.PollTrackedResources(0);
+    graph.Clear();
+    TEST_ASSERT(graph.GetTrackedPendingSubmissions() == 2 && dev.GetTexture(oldFilter),
+                "slot zero cannot retire output still referenced by slot one");
+    TEST_ASSERT(commands[2]->WaitForCompletion(), "later graphics fence covers earlier commands");
+    dev.FrameSlotCompletions().Publish(2);
+    graph.PollTrackedResources(2);
+    graph.Clear();
+    TEST_ASSERT(!graph.GetTrackedPendingSubmissions(), "all slot receipts confirmed");
+    TEST_ASSERT(pass.Resize(graph, 250, 250), "fresh scratch size for fault injection");
+    const auto normal = graph.ImportResource("normal", inputs[2].normal, ResourceState::ShaderResource);
+    const auto depth = graph.ImportResource("depth", inputs[2].depth, ResourceState::ShaderResource);
+    pass.AddPass(graph, normal, depth, camera, 0);
+    dev.failNextTexture = true;
+    graph.Compile();
+    Command fault(dev);
+    TEST_ASSERT(fault.Initialize() && fault.Begin(), "begin unsubmitted fault recording");
+    TEST_ASSERT(!graph.ExecuteChecked(&fault) && fault.dispatched == 0 && fault.End(),
+                "allocation failure prevents either dispatch");
+    graph.CancelTrackedResources();
+    pass.ResolveRecording(false);
+    graph.Clear();
+    const auto nextNormal = graph.ImportResource("normal", inputs[2].normal, ResourceState::ShaderResource);
+    const auto nextDepth = graph.ImportResource("depth", inputs[2].depth, ResourceState::ShaderResource);
+    pass.AddPass(graph, nextNormal, nextDepth, camera, 0);
+    graph.Compile();
+    TEST_ASSERT(graph.GetPasses().size() == 1 && graph.GetPasses()[0]->GetName() == "LumenSSAO",
+                "next recording selects the single legacy pass");
+    Command fallback(dev);
+    TEST_ASSERT(fallback.Initialize() && fallback.Begin(), "begin fallback command");
+    fallback.side = 250;
+    dev.binding[0] = dev.binding[1] = {};
+    dev.observe = true;
+    const bool recovered = graph.ExecuteChecked(&fallback);
+    dev.observe = false;
+    TEST_ASSERT(recovered && fallback.valid && fallback.dispatched == 2, "legacy dispatches after rollback");
+    TEST_ASSERT(fallback.End() && fallback.Submit(0) && fallback.WaitForCompletion(), "complete fallback command");
+    graph.CompleteTrackedResourcesAfterWait(true);
+    pass.ResolveRecording(true);
+    pass.Shutdown();
+    for (auto& input : inputs) input.Release(dev);
+    PRIMAL_LOG_STREAM(Info, "Render") << "[P3SSAOPressureV1] resize_pending=2 max_pending=3 fallback=1";
     return TestResult::Passed;
 }
 
@@ -445,11 +590,14 @@ static TestResult TestGPU() {
     TEST_ASSERT(device->Initialize(), "P0 requires an actual Vulkan device");
     PRIMAL_LOG_STREAM(Info, "Render") << "[P0SSAODevice] hardware="
         << int(device->GetDeviceInfo().adapterKind == AdapterKind::Hardware) << " directions=6 samples=3 kernel=2";
+    const char* request = std::getenv("PRIMAL_P3_SSAO_TRANSIENT");
+    const bool candidate = request && std::strcmp(request, "1") == 0;
+    const bool oddExtent = std::getenv("PRIMAL_P3_SSAO_ODD_EXTENT") != nullptr;
     u64 firstTrace{}, firstFilter{};
-    for (u32 generation = 0; generation < 3; ++generation) {
-        const auto side = generation == 1 ? 128u : 256u;
+    for (u32 generation = 0; generation < (oddExtent ? 4u : 3u); ++generation) {
+        const auto side = generation == 3 ? 254u : generation == 1 ? 128u : 256u;
         const Snapshot base(*device);
-        TEST_ASSERT(RunExtent(*device, side, generation, firstTrace, firstFilter) == TestResult::Passed,
+        TEST_ASSERT(RunExtent(*device, side, generation, firstTrace, firstFilter, candidate) == TestResult::Passed,
                     "SSAO extent baseline");
         // Serial fixture: retire before reinitializing. No swapchain or in-flight resize claim.
         device->GetGarbageCollector().Flush();
@@ -458,6 +606,18 @@ static TestResult TestGPU() {
                     "fixture returns VMA live allocations to pre-extent values");
         PRIMAL_LOG_STREAM(Info, "Render") << "[P0SSAODrain] generation=" << generation
             << " live_bytes=" << drained.bytes << " retained_block_bytes=" << drained.blockBytes << std::endl;
+    }
+    for (const u32 side : {0u, 1u}) {
+        LumenSSAOPass pass;
+        RenderGraph graph(*device);
+        const auto before = device->textures;
+        TEST_ASSERT(pass.Initialize(device.get(), side, side), "initialize degenerate extent");
+        TEST_ASSERT(!pass.AddPass(graph, {}, {}, {}, 0).ssao_output.IsValid(), "degenerate extent skips SSAO");
+        graph.Compile();
+        TEST_ASSERT(device->textures == before && graph.GetPasses().empty(), "no zero-sized allocation or dispatch");
+    }
+    if (candidate) {
+        TEST_ASSERT(RunCandidatePressure(*device) == TestResult::Passed, "undrained resize and allocation fallback");
     }
     device->Shutdown();
     return TestResult::Passed;

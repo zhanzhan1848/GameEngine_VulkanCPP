@@ -8,6 +8,9 @@ struct GraphMemory {
     u64 object{}, allocation{}, block{}, offset{}, bytes{}, blockBytes{}, alignment{};
     u32 memoryType{}, layout{};
     bool hasLayout{};
+    u64 requirementsBytes{};
+    u32 memoryTypeBits{};
+    bool dedicatedRequired{}, dedicatedPreferred{}, dedicatedAllocation{};
 };
 using GraphMemoryFn = bool (*)(rhi::RHIDeviceBase&, rhi::ResourceHandle, bool, GraphMemory&);
 inline GraphMemoryFn& GraphMemorySlot(rhi::RHIPlatform platform) {

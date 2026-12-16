@@ -18,7 +18,7 @@ struct Signal {
 };
 
 inline bool Measure(const std::uint16_t* data, unsigned side, bool cavity, Signal& out) {
-    if (!data || side < 64 || side % 32) return false;
+    if (!data || side < 64) return false;
     out = {};
     unsigned samples = 0;
     for (unsigned y = 0; y < side; ++y) {

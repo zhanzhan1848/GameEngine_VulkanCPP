@@ -75,6 +75,13 @@ void Object(std::ostream& out, RHIDeviceBase& device, ResourceHandle handle, RGR
                 << ",\"memory_type\":" << m.memoryType << ",\"alignment\":";
             if (m.alignment) out << m.alignment;
             else out << "null";
+            if (m.requirementsBytes) {
+                out << ",\"requirements_bytes\":" << m.requirementsBytes
+                    << ",\"memory_type_bits\":" << m.memoryTypeBits
+                    << ",\"dedicated_required\":" << m.dedicatedRequired
+                    << ",\"dedicated_preferred\":" << m.dedicatedPreferred
+                    << ",\"dedicated_allocation\":" << m.dedicatedAllocation;
+            }
         }
         out << '}';
     } else out << "null";
@@ -202,16 +209,18 @@ void Publish(Record& r, RHIDeviceBase& device, const Pool& pool, u64 graphFrame)
 
 Scope::Scope(const RenderGraph* graph, const char* entry, u64 frame, u32 slot,
              u32 width, u32 height, u32 targetWidth, u32 targetHeight, bool resized, bool enabled) {
-    static const bool requested = [] {
+    static const char* auditPath = []() -> const char* {
         const char* path = std::getenv("PRIMAL_P0_RG_TRACE");
-        return path && *path;
+        if (path && *path) return path;
+        const char* p3 = std::getenv("PRIMAL_P3_RG_AUDIT");
+        return p3 && std::strcmp(p3, "1") == 0 ? std::getenv("PRIMAL_P3_RG_TRACE") : nullptr;
     }();
-    if (!requested || !graph || active) return;
+    if (!auditPath || !*auditPath || !graph || active) return;
     static thread_local Sink sink;
     if (!writer) {
         writer = &sink;
         sink.file.imbue(std::locale::classic());
-        sink.file.open(std::getenv("PRIMAL_P0_RG_TRACE"), std::ios::app);
+        sink.file.open(auditPath, std::ios::app);
         if (!sink.file) PRIMAL_LOG_STREAM(Error, "RG") << "[P0Graph] cannot open audit file";
     }
     if (!sink.file) return;

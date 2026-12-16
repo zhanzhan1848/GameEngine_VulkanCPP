@@ -797,12 +797,12 @@ void VulkanCommandBuffer::InsertBarrier(const ResourceBarrier* barriers, u32 bar
                 << " declared=" << layoutName(vulkan::ResourceStateToVkLayout(rb.beforeState).layout)
                 << "->" << layoutName(newLayout)
                 << " tracked_old=" << layoutName(oldLayout)
-                << (oldLayout == newLayout ? " SKIP" : " EMIT")
+                << (oldLayout == newLayout && rb.afterState != ResourceState::UnorderedAccess ? " SKIP" : " EMIT")
                 << std::endl;
         }
 
-        // If old == new, skip this barrier (no-op, avoids validation warning).
-        if (oldLayout == newLayout) {
+        // GENERAL can carry ordered UAV writes even without a layout transition.
+        if (oldLayout == newLayout && rb.afterState != ResourceState::UnorderedAccess) {
             if (rb.subresource != 0xFFFFFFFF && tex->GetTextureDesc().mipLevels > 1) {
                 tex->SetMipLayout(rb.subresource, newLayout);
             } else {

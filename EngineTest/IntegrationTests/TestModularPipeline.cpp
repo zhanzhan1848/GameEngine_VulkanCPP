@@ -1505,6 +1505,11 @@ void TestModularPipeline::Run() {
     if (const char* maximum = std::getenv("SPONZA_MAX_FRAMES")) {
         const long limit = std::strtol(maximum, nullptr, 10);
         if (limit > 0 && frameCount_ >= static_cast<u32>(limit)) {
+            if (const char* p3Audit = std::getenv("PRIMAL_P3_RG_AUDIT");
+                p3Audit && std::strcmp(p3Audit, "1") == 0 && !pipeline_->DrainResourceSubmissions()) {
+                PRIMAL_LOG_STREAM(Error, "Render") << "[P3RG] final Metal graphics drain failed";
+                std::_Exit(7);
+            }
             PRIMAL_LOG_STREAM(Info, "Render") << "[MetalSponza] clean exit at frame "
                 << frameCount_ << std::endl;
             primal::test::LifetimeCapture().Finish(*pipeline_);

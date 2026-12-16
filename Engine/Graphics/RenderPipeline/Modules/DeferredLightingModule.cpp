@@ -1147,7 +1147,8 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                          albedoRG = inputs.gbuffer_albedo_rg,
                          normalRG = inputs.gbuffer_normal_rg,
                          ormRG = inputs.gbuffer_orm_rg,
-                         depthRG = inputs.gbuffer_depth_rg](rendergraph::RenderGraphBuilder& builder) {
+                         depthRG = inputs.gbuffer_depth_rg,
+                         ssaoRG = inputs.ssao_rg](rendergraph::RenderGraphBuilder& builder) {
         if (emissionRG.IsValid()) builder.Read(emissionRG, ResourceState::ShaderResource);
         if (atlasRG.IsValid()) builder.Read(atlasRG, ResourceState::ShaderResource);
         for (auto rg : sunRG) if (rg.IsValid()) builder.Read(rg, ResourceState::ShaderResource);
@@ -1160,6 +1161,7 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
         if (normalRG.IsValid()) builder.Read(normalRG, ResourceState::ShaderResource);
         if (ormRG.IsValid()) builder.Read(ormRG, ResourceState::ShaderResource);
         if (depthRG.IsValid()) builder.Read(depthRG, ResourceState::ShaderResource);
+        if (ssaoRG.IsValid()) builder.Read(ssaoRG, ResourceState::ShaderResource);
     };
     if (fastSplit) {
         graph.AddPass<PassData>("DeferredLighting.SunScreenFast",

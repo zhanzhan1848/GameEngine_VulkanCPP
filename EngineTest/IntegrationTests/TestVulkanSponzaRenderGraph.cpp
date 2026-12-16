@@ -58,6 +58,7 @@
 #include "Engine/Content/AsyncResourceLoader.h"
 #include "Engine/Graphics/Nanite/OfflineSDFMerger.h"
 #include "Engine/Graphics/Nanite/GPUDrivenDrawPipeline.h"
+#include "P3GBufferPressure.inl"
 #include "Engine/Graphics/Scene/RenderSceneSnapshot.h"
 #include "Engine/Graphics/RenderPipeline/RenderPasses/PostProcess/TAAPass.h"
 #include "Engine/Graphics/Lumen/GIDebugParams.h"
@@ -3451,6 +3452,17 @@ void TestVulkanSponzaRenderGraph::Run() {
             << pipeline_->GetFrameCount() << "}\n";
     }
 
+    static nanite::P3GBufferPressure p3GBufferPressure;
+    static const bool testGBufferPressure = EnvEnabled("PRIMAL_P3_GBUFFER_PRESSURE");
+    if (testGBufferPressure &&
+        (timingOnly || !EnvEnabled("PRIMAL_P3_SSAO_TRANSIENT") || !EnvEnabled("PRIMAL_P3_RG_AUDIT") ||
+         device_->GetPlatform() != RHIPlatform::Vulkan ||
+         !p3GBufferPressure.BeforeFrame(*static_cast<VulkanDevice*>(device_), *pipeline_, view_,
+                                        frameCount_, renderSystem_.GetCurrentFrameIndex()))) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[P3GBuffer] invalid pressure configuration or target swap";
+        std::_Exit(7);
+    }
+
     ResourceHandle backBuffer;
     SyncHandle signalFence;
     const auto beginStart = timingEnabled ? FrameClock::now() : FrameClock::time_point{};
@@ -3911,6 +3923,10 @@ void TestVulkanSponzaRenderGraph::Run() {
     const auto lightSerial = primal::test::LifetimeCapture().RecordingSerial(
         frameIdx, signalFence, renderSystem_.GetFrameFence(frameIdx));
     primal::test::LifetimeCapture().BeforeRender(*pipeline_);
+    if (EnvEnabled("PRIMAL_P3_SSAO_SWITCH")) {
+        pipeline_->SetScreenSpaceAOSuspended(frameCount_ >= 3 && frameCount_ < 5);
+        if (frameCount_ == 8) lumen::LumenSSAOPass::RequestLegacyFallback();
+    }
     const u64 beforePipelineFrame = pipeline_->GetFrameCount();
     pipeline_->RenderWithCommandBuffer(
         activeScene, view_,
@@ -7986,6 +8002,10 @@ void TestVulkanSponzaRenderGraph::Run() {
     // destructor teardown racing the still-alive swapchain.
     if (const char* mf = std::getenv("SPONZA_MAX_FRAMES")) {
         if (frameCount_ >= (u32)std::atoi(mf)) {
+            if (EnvEnabled("PRIMAL_P3_RG_AUDIT") && !pipeline_->DrainResourceSubmissions()) {
+                PRIMAL_LOG_STREAM(Error, "Render") << "[P3RG] final graphics drain failed" << std::endl;
+                std::_Exit(7);
+            }
             if (const char* path = std::getenv("PRIMAL_P0_RG_TRACE"); path && *path) {
                 // A graph submit receipt alone cannot account for the last in-flight slots.
                 if (!device_ || !device_->WaitIdleConfirmed() || device_->IsDeviceRemoved()) {

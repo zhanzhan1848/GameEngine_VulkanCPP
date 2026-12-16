@@ -461,6 +461,7 @@ public:
     u32 GetCullingMeshletCount(const RenderSceneSnapshot& snapshot) const;
 
 private:
+    friend class P3GBufferPressure;
     struct SurfaceBakeSource { MaterialInstance* instance; std::weak_ptr<void> lifetime; };
     std::unordered_map<u32, SurfaceBakeSource> surface_bake_materials_;
     GPUDrivenDrawPipeline() = default;

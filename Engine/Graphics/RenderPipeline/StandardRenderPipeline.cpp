@@ -1881,6 +1881,7 @@ void StandardRenderPipeline::PublishResourceCompletion() {
 }
 
 void StandardRenderPipeline::PollResourceSubmissions(u32 slot) {
+    if (renderGraph_) renderGraph_->PollTrackedResources(slot);
     if (culling_pipeline_) culling_pipeline_->CancelIndirectReadback();
     for (u32 i = 0; i < wrc_volume_count_; ++i)
         if (wrc_volumes_[i]) wrc_volumes_[i]->CancelProbeReadbacks();
@@ -1940,6 +1941,8 @@ bool StandardRenderPipeline::DiscardCurrentRecording(u32 slot) {
     if (culling_pipeline_) culling_pipeline_->CancelIndirectReadback();
     for (u32 i = 0; i < wrc_volume_count_; ++i)
         if (wrc_volumes_[i]) wrc_volumes_[i]->CancelProbeReadbacks();
+    if (renderGraph_) renderGraph_->CancelTrackedResources();
+    if (ssao_pass_) ssao_pass_->ResolveRecording(false);
     if (geometry_frame_deferred_) return true; // Preserve history from the last submitted frame.
     InvalidateDiscardedSurfaceState();
     if (streaming_manager_) streaming_manager_->CancelDraw(slot);
@@ -1971,6 +1974,7 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         if (recorded_surface_cache_ && surface_cache_pass_)
             surface_cache_pass_->InvalidateAtlasCompletionProof();
         light_slots_.RequireDrain();
+        if (renderGraph_) renderGraph_->QuarantineTrackedResources();
         uncertain_submission_ = requires_recording_rebuild_ = true;
         uncertain_slot_ = borrowed_slot_ < MAX_FRAMES_IN_FLIGHT ? borrowed_slot_ : 0;
         PRIMAL_LOG_STREAM(Error, "Render") << "[SurfaceCache] unrecognized borrowed submission";
@@ -1980,13 +1984,14 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
     for (u32 i = 0; i < wrc_volume_count_; ++i)
         if (wrc_volumes_[i]) wrc_volumes_[i]->CommitProbeReadbacks(slot, submitted);
     p0rg::Submitted(renderGraph_.get(), slot, fence, submitted);
-    if (!submitted && device_ && device_->GetPlatform() == RHIPlatform::D3D12) {
-        // ExecuteCommandLists precedes Signal. A failed Signal cannot prove that
-        // the GPU did not consume the recording. Never recycle it speculatively.
-        // The same return value covers a Close failure before execution.
-        // Block reuse now, but retain all ownership until the confirmed drain.
+    if (!submitted && device_ && (device_->GetPlatform() == RHIPlatform::D3D12 ||
+        (renderGraph_ && renderGraph_->HasTrackedResourcesInRecording()))) {
+        // A failed submit receipt does not establish completion. In D3D12
+        // ExecuteCommandLists can already have run before Signal fails.
+        // Keep both the allocation and the tracked output until confirmed idle.
         InvalidateDiscardedSurfaceState();
         if (borrowed_light_slots_) light_slots_.RequireDrain();
+        if (renderGraph_) renderGraph_->QuarantineTrackedResources();
         uncertain_submission_ = true;
         uncertain_slot_ = slot;
         if (!DrainResourceSubmissions()) return false;
@@ -1995,6 +2000,14 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         return false;
     }
     if (!submitted) return false;
+    if (renderGraph_ && !renderGraph_->SubmitTrackedResources(slot)) {
+        if (ssao_pass_) ssao_pass_->ResolveRecording(false);
+        requires_recording_rebuild_ = uncertain_submission_ = true;
+        uncertain_slot_ = slot;
+        PRIMAL_LOG_STREAM(Error, "Render") << "Unrecognized tracked render graph submission";
+        return false;
+    }
+    if (ssao_pass_) ssao_pass_->ResolveRecording(true);
     if (!track_resource_submissions_) {
         if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->OnRecordingSubmitted();
         recorded_surface_cache_ = false;
@@ -2036,6 +2049,8 @@ bool StandardRenderPipeline::FinishOffscreenSubmission(u32 slot, SyncHandle fenc
 bool StandardRenderPipeline::ResolveOffscreenSubmission(u32 slot, CommandBufferHandle handle,
                                                          bool submitted, bool completed) {
     if (completed) {
+        if (renderGraph_) renderGraph_->CompleteTrackedResourcesAfterWait(true);
+        if (ssao_pass_) ssao_pass_->ResolveRecording(true);
         if (culling_pipeline_) culling_pipeline_->CompleteIndirectReadbackAfterWait(slot);
         for (u32 i = 0; i < wrc_volume_count_; ++i)
             if (wrc_volumes_[i]) wrc_volumes_[i]->CompleteProbeReadbacksAfterWait(slot);
@@ -2049,13 +2064,16 @@ bool StandardRenderPipeline::ResolveOffscreenSubmission(u32 slot, CommandBufferH
     // says nothing about completion. Keep this handle off the free list and
     // block both graph entries until the device confirms all prior work.
     if (submitted || uncertain_submission_) {
+        if (renderGraph_) renderGraph_->QuarantineTrackedResources();
         retained_command_ = handle;
         uncertain_submission_ = true;
         uncertain_slot_ = slot;
         if (submitted) (void)DrainResourceSubmissions();
     } else {
+        if (renderGraph_) renderGraph_->CancelTrackedResources();
         device_->DestroyCommandBuffer(handle);
     }
+    if (ssao_pass_) ssao_pass_->ResolveRecording(false);
     PRIMAL_LOG_STREAM(Error, "Render") << "Offscreen graphics submission or wait failed";
     return false;
 }
@@ -2066,6 +2084,8 @@ bool StandardRenderPipeline::DrainResourceSubmissions() {
         (borrowed_slot_ != UINT32_MAX || light_slots_.Pending())) return false;
     if (uncertain_submission_) {
         if (!device_ || !device_->WaitIdleConfirmed()) return false;
+        if (renderGraph_) renderGraph_->CompleteTrackedResourcesAfterWait(false);
+        if (ssao_pass_) ssao_pass_->ResolveRecording(false);
         for (u32 i = 0; i < wrc_volume_count_; ++i)
             if (wrc_volumes_[i]) wrc_volumes_[i]->OnProbeReadbacksIdle();
         if (borrowed_light_slots_) {
@@ -2089,14 +2109,18 @@ bool StandardRenderPipeline::DrainResourceSubmissions() {
     if (!track_resource_submissions_ && frameCount_ != 0 &&
         device_ && (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
                     device_->GetPlatform() == rhi::RHIPlatform::Metal ||
-                    device_->GetPlatform() == rhi::RHIPlatform::D3D12))
-        return device_->WaitIdleConfirmed();
+                    device_->GetPlatform() == rhi::RHIPlatform::D3D12)) {
+        if (!device_->WaitIdleConfirmed()) return false;
+        if (renderGraph_) renderGraph_->CompleteTrackedResourcesAfterWait(false);
+        return true;
+    }
     if (!resource_submissions_.Pending()) return true;
     if (!device_ || latest_graphics_fence_ == handles::INVALID_SYNC) return false;
     const u64 ticket = resource_submissions_.Submitted();
     if (!resource_submissions_.CompleteLatest(ticket, device_->WaitForSync(latest_graphics_fence_, 30000)))
         return false;
     PublishResourceCompletion();
+    if (renderGraph_) renderGraph_->CompleteTrackedResourcesAfterWait(false);
     return true;
 }
 
@@ -2448,7 +2472,14 @@ bool StandardRenderPipeline::NeedsGlossyProbeIrradiance() const {
              lumencompare::Selected("SurfaceCache.LightCandidates")));
 }
 
+void StandardRenderPipeline::SetScreenSpaceAOSuspended(bool suspended) {
+    if (suspended == screen_space_ao_suspended_) return;
+    screen_space_ao_suspended_ = suspended;
+    if (suspended && ssao_pass_) ssao_pass_->InvalidateSubmittedFilter();
+}
+
 bool StandardRenderPipeline::NeedsScreenSpaceAO() const {
+    if (screen_space_ao_suspended_) return false;
     // In world mode the measured reflection lobe uses material AO, and the
     // one-bounce diffuse already includes geometric visibility. Neither samples SSAO.
     if (!world_bounce_reference_.ReusesStaticInputs() || std::getenv("PRIMAL_VK_BOUNCE_KEEP_PRODUCERS") ||
@@ -4952,7 +4983,7 @@ bool StandardRenderPipeline::ResolvePassDebugViewSource(
             out_source = graph.ImportResource("PassDebug_GBufferAlbedo", gpuDraw.GetGBufferAlbedo());
             break;
         case PassDebugView::SSAO:
-            if (!ssao_pass_ || !ssao_pass_->IsInitialized() ||
+            if (screen_space_ao_suspended_ || !ssao_pass_ || !ssao_pass_->IsInitialized() ||
                 ssao_pass_->GetFilterTexture() == handles::INVALID_RESOURCE) return false;
             out_source = graph.ImportResource("PassDebug_LumenSSAO", ssao_pass_->GetFilterTexture());
             break;
@@ -5066,6 +5097,21 @@ bool StandardRenderPipeline::ResolvePassDebugViewSource(
             return false;
     }
     return out_source.IsValid();
+}
+
+void StandardRenderPipeline::ResizeSSAOForGBuffer(RenderGraph& graph, ResourceHandle normal,
+                                                        ResourceHandle depth) {
+    if (!ssao_pass_ || !ssao_pass_->IsTransientRequested() || !NeedsScreenSpaceAO()) return;
+    if (render_width_ < 2 || render_height_ < 2) {
+        ssao_pass_->Resize(graph, render_width_, render_height_);
+        return;
+    }
+    u32 normalWidth{}, normalHeight{}, depthWidth{}, depthHeight{};
+    if (!device_->GetTextureSize(normal, normalWidth, normalHeight) ||
+        !device_->GetTextureSize(depth, depthWidth, depthHeight) ||
+        normalWidth != render_width_ || normalHeight != render_height_ ||
+        depthWidth != normalWidth || depthHeight != normalHeight) return;
+    ssao_pass_->Resize(graph, normalWidth, normalHeight);
 }
 
 void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbIdx) {
@@ -5378,6 +5424,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
     // Step 3: SSAO
     // ========================================================================
 
+    ResizeSSAOForGBuffer(graph, gpuDraw.GetGBufferNormal(), gpuDraw.GetGBufferDepthSampleable());
     lumen::LumenSSAOOutput ssaoOut{};
     if (ssao_pass_ && ssao_pass_->IsInitialized() && NeedsScreenSpaceAO()) {
         // Import GBuffer under UNIQUE names for SSAO — the RG should NOT know
@@ -5392,7 +5439,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         camData.prev_proj_matrix = prev_proj_matrix_;
         camData.frame_index = static_cast<u32>(frameCount_);
         camData.delta_time = settings_.advanced.delta_time_override;
-        ssaoOut = ssao_pass_->AddPass(graph, gbufferNormalSSAO, gbufferDepthSSAO, camData, static_cast<u32>(frameCount_));
+        ssaoOut = ssao_pass_->AddPass(graph, gbufferNormalSSAO, gbufferDepthSSAO, camData, cbIdx);
     }
     if (p0rg::active) p0rg::Gate(&graph, ssao_pass_ && ssao_pass_->IsInitialized(),
         ssaoOut.ssao_output.IsValid(), ssao_pass_ ? ssao_pass_->GetFilterTexture() : handles::INVALID_RESOURCE);
@@ -5413,6 +5460,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         DeferredLightingInputs deferredIn;
         deferredIn.gpu_draw_pipeline = &gpuDraw;
         deferredIn.ssao_pass = NeedsScreenSpaceAO() ? ssao_pass_.get() : nullptr;
+        if (ssao_pass_ && ssao_pass_->IsTransientRequested()) deferredIn.ssao_rg = ssaoOut.ssao_output;
         deferredIn.measured_environment_visibility=EnvironmentVisibilityRequested(device_);
         deferredIn.view_matrix = view_matrix_;
         deferredIn.proj_matrix = proj_matrix_;
@@ -7492,7 +7540,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     PollResourceSubmissions(bufferIndex);
     p0rg::Scope observeGraph(renderGraph_.get(), "rwcb", frameCount_, bufferIndex,
                              render_width_, render_height_, targetDesc.size.x, targetDesc.size.y,
-                             viewport_size_changed_, settings_.quality.enable_ssao);
+                             viewport_size_changed_, settings_.quality.enable_ssao && !screen_space_ao_suspended_);
     CaptureWorldLights(scene);
     if(VarianceFenceRequested(device_)) {
         const auto varianceCommand=(cmd && cmd==rhi::GetCommandBuffer(cmdHandle) && cmd->GetType()==rhi::CommandQueueType::Graphics)
@@ -8510,10 +8558,20 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
                                                   ddgi_pass_.get()),
                            static_cast<u32>(frameCount_));
 
+        // Deferred here precedes SSAO and may consume the previously submitted output.
+        ResizeSSAOForGBuffer(graph, gpuDraw.GetGBufferNormal(), gpuDraw.GetGBufferDepthSampleable());
         // Deferred Lighting — lightPos = direction TO light = -lightDir
         DeferredLightingInputs deferredIn;
         deferredIn.gpu_draw_pipeline = &gpuDraw;
-        deferredIn.ssao_pass = NeedsScreenSpaceAO() ? ssao_pass_.get() : nullptr;
+        if (NeedsScreenSpaceAO() && ssao_pass_ &&
+            (!ssao_pass_->IsTransientRequested() || ssao_pass_->HasSubmittedFilter())) {
+            deferredIn.ssao_pass = ssao_pass_.get();
+            if (ssao_pass_->IsTransientRequested()) {
+                deferredIn.ssao_rg = graph.ImportResource("LumenSSAO_Filter", ssao_pass_->GetFilterTexture(),
+                                                         ResourceState::ShaderResource);
+                graph.GetResource(deferredIn.ssao_rg)->AddFlag(RGResourceFlags::SubmissionTracked);
+            }
+        }
         deferredIn.measured_environment_visibility=EnvironmentVisibilityRequested(device_);
         deferredIn.view_matrix = view_matrix_;
         deferredIn.proj_matrix = proj_matrix_;
@@ -8712,7 +8770,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             camData.prev_proj_matrix = prev_proj_matrix_;
             camData.frame_index = static_cast<u32>(frameCount_);
             camData.delta_time = settings_.advanced.delta_time_override;
-            ssaoOut = ssao_pass_->AddPass(graph, gbufferNormalSSAO, gbufferDepthSSAO, camData, static_cast<u32>(frameCount_));
+            ssaoOut = ssao_pass_->AddPass(graph, gbufferNormalSSAO, gbufferDepthSSAO, camData, cbIdx);
         }
         if (p0rg::active) p0rg::Gate(&graph, ssao_pass_ && ssao_pass_->IsInitialized(),
             ssaoOut.ssao_output.IsValid(), ssao_pass_ ? ssao_pass_->GetFilterTexture() : handles::INVALID_RESOURCE);
@@ -10115,6 +10173,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         if (world_lights_enabled_)
             cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader,
                                AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
+        graph.SetTrackedRecordingSlot(cbIdx);
         const bool executed = graph.ExecuteChecked(cmd);
         if (!executed || (borrowed_light_slots_ && light_slots_.Pending() &&
                           !light_slots_.Executed(cbIdx, lightRecording.serial))) {
@@ -10313,7 +10372,7 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
     PollResourceSubmissions(cbIdx);
     p0rg::Scope observeGraph(renderGraph_.get(), "render", frameCount_, cbIdx,
                              render_width_, render_height_, targetDesc.size.x, targetDesc.size.y,
-                             viewport_size_changed_, settings_.quality.enable_ssao);
+                             viewport_size_changed_, settings_.quality.enable_ssao && !screen_space_ao_suspended_);
     if (settings_dirty_ && !ApplyConfigChanges()) return;
     geometry_frame_deferred_ = !UpdatePerFrame(scene, view);
     if (geometry_frame_deferred_) return;
@@ -10397,6 +10456,7 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
     if (world_lights_enabled_)
         cmd->MemoryBarrier(PipelineStage::Host, PipelineStage::VertexShader | PipelineStage::FragmentShader | PipelineStage::ComputeShader,
                            AccessFlag::HostWrite, AccessFlag::ShaderRead | AccessFlag::UniformRead);
+    renderGraph_->SetTrackedRecordingSlot(cbIdx);
     if (!renderGraph_->ExecuteChecked(cmd)) {
         cmd->End();
         RejectNaniteRecording(cbIdx);
