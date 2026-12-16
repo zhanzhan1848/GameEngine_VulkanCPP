@@ -7,6 +7,10 @@ on:
         description: "Route self-hosted Windows X64 GPU job for optional P2 timing"
         type: boolean
         default: false
+      run_windows_timing:
+        description: "Also build TestVulkanSponzaRenderGraph and run 14-run GTX 1060 Release A/A + A/B/B/A matrix"
+        type: boolean
+        default: false
       run_macos_gpu:
         description: "Attempt macOS self-hosted MoltenVK A-group when a runner is idle"
         type: boolean
@@ -272,26 +276,22 @@ jobs:
           print("p2_matrix_dry_run_passed")
           PY
 
-      # CPU P2.1/P2.3 gates. Both link Engine without ENABLE_VULKAN.
-      # Skip the binaries if Ubuntu cannot configure Engine.
-      - name: Build and run UnitP2GeometryPagePool and UnitP2DynamicUbo
+      # CPU P2.1/P2.2/P2.3 gates. All three link Engine without ENABLE_VULKAN.
+      - name: Install X11 dev headers for Linux CMake configure
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev
+
+      - name: Build and run UnitP2GeometryPagePool, UnitP2GeometryLoadBatch, and UnitP2DynamicUbo
         run: |
           set -euo pipefail
           BUILD="$RUNNER_TEMP/p2-engine-build"
-          if ! cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF 2>&1 | tee "$BUILD/configure.log"; then
-            echo "::notice::Skipping UnitP2 CPU gates — cmake configure failed on ubuntu (no Vulkan SDK is OK)."
-            exit 0
-          fi
-          if ! cmake --build "$BUILD" --target UnitP2GeometryPagePool UnitP2DynamicUbo -j"$(nproc)" 2>&1 | tee "$BUILD/build.log"; then
-            echo "::notice::Skipping UnitP2 CPU gates — build failed (Engine may require GPU backend on this runner)."
-            exit 0
-          fi
-          for name in UnitP2GeometryPagePool UnitP2DynamicUbo; do
+          mkdir -p "$BUILD"
+          cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTENT_TOOLS=OFF 2>&1 | tee "$BUILD/configure.log"
+          cmake --build "$BUILD" --target UnitP2GeometryPagePool UnitP2GeometryLoadBatch UnitP2DynamicUbo -j"$(nproc)" 2>&1 | tee "$BUILD/build.log"
+          for name in UnitP2GeometryPagePool UnitP2GeometryLoadBatch UnitP2DynamicUbo; do
             BIN="$BUILD/Tests/UnitTests/$name"
-            if [ ! -x "$BIN" ]; then
-              echo "::notice::$name binary missing after build; skipping run."
-              continue
-            fi
+            test -x "$BIN"
             "$BIN"
           done
 
@@ -370,6 +370,7 @@ jobs:
     timeout-minutes: 90
     env:
       P2_BUILD_DIR: C:\b\p2
+      RUN_WINDOWS_TIMING: ${{ github.event.inputs.run_windows_timing || 'false' }}
     steps:
       - name: Checkout (persisted clone, no git clean)
         shell: powershell
@@ -430,6 +431,35 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/build_vulkan_shaders.ps1
 
+      - name: Stage VHACD and Sponza assets (when run_windows_timing=true)
+        if: env.RUN_WINDOWS_TIMING == 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if ($env:PRIMAL_CI_THIRD_PARTY_DIR) {
+            $vhacdFrom = Join-Path $env:PRIMAL_CI_THIRD_PARTY_DIR 'VHACD'
+            if (Test-Path $vhacdFrom) {
+              Write-Output "Staging VHACD: $vhacdFrom -> third_party/VHACD"
+              robocopy $vhacdFrom 'third_party/VHACD' /E /NFL /NDL /NJH /NJS | Out-Null
+              if ($LASTEXITCODE -ge 8) { throw "robocopy VHACD failed ($LASTEXITCODE)" }
+            }
+          }
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
+          $assetDir = (Join-Path (Get-Location).Path 'EngineTest\assets')
+          if ($env:PRIMAL_CI_ASSET_SOURCE) {
+            Write-Output "Fetching SHA-gated windows-f350 assets from $env:PRIMAL_CI_ASSET_SOURCE"
+            & $python.Source scripts/fetch_assets.py fetch windows-f350 --source $env:PRIMAL_CI_ASSET_SOURCE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($env:PRIMAL_CI_ASSET_DIR -and (Test-Path (Join-Path $env:PRIMAL_CI_ASSET_DIR 'Sponza.model'))) {
+            $assetDir = $env:PRIMAL_CI_ASSET_DIR
+          }
+          if (-not (Test-Path (Join-Path $assetDir 'Sponza.model'))) {
+            throw "Sponza.model not found in $assetDir"
+          }
+          Write-Output "P2_SPONZA_ASSET_DIR=$assetDir"
+          "P2_SPONZA_ASSET_DIR=$assetDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Configure P2 Windows Vulkan Release build
         shell: powershell
         run: |
@@ -459,6 +489,7 @@ jobs:
               Remove-Item -Path "Env:$p" -ErrorAction SilentlyContinue
             }
           }
+          $contentTools = if ($env:RUN_WINDOWS_TIMING -eq 'true') { 'ON' } else { 'OFF' }
           $cmakeArgs = @(
             '-S', '.', '-B', $build,
             '-G', 'Visual Studio 17 2022', '-A', 'x64',
@@ -466,12 +497,15 @@ jobs:
             '-DENABLE_VULKAN=ON',
             '-DENABLE_D3D12=ON',
             '-DPRIMAL_ISOLATED_OUTPUTS=ON',
-            '-DBUILD_CONTENT_TOOLS=OFF'
+            "-DBUILD_CONTENT_TOOLS=$contentTools"
           ) + $extra
           $output = & cmake @cmakeArgs 2>&1
           $code = $LASTEXITCODE
           $output | Out-File "$env:P2_RESULTS/cmake-configure.log" -Encoding utf8
-          if ($code -ne 0) { exit $code }
+          if ($code -ne 0) {
+            $output | Select-Object -Last 60 | ForEach-Object { Write-Output $_ }
+            exit $code
+          }
 
       - name: Build P2 Windows Vulkan targets
         shell: powershell
@@ -479,18 +513,23 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $build = $env:P2_BUILD_DIR
           $env:_CL_ = '/MP2'
-          & cmake --build $build --config Release --parallel 2 --target `
-            UnitP2GeometryPagePool `
-            UnitP2GeometryLoadBatch `
-            UnitP2DynamicUbo `
-            TestVulkanStagingUpload `
-            TestVulkanP2StreamDraw `
-            TestVulkanP2DynamicUbo `
-            UnitVulkanOffscreenSmoke `
-            UnitRHIResourceLedger
+          $targets = @(
+            'UnitP2GeometryPagePool',
+            'UnitP2GeometryLoadBatch',
+            'UnitP2DynamicUbo',
+            'TestVulkanStagingUpload',
+            'TestVulkanP2StreamDraw',
+            'TestVulkanP2DynamicUbo',
+            'UnitVulkanOffscreenSmoke',
+            'UnitRHIResourceLedger'
+          )
+          if ($env:RUN_WINDOWS_TIMING -eq 'true') {
+            $targets += 'TestVulkanSponzaRenderGraph'
+          }
+          & cmake --build $build --config Release --parallel 2 --target @targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run P2 Windows GPU tests and emit receipt
+      - name: Run P2 Windows GPU tests, optional Release Sponza matrix, and emit receipt
         shell: powershell
         env:
           SHA: ${{ needs.p2-prepare.outputs.sha }}
@@ -555,17 +594,57 @@ jobs:
             Get-Content $src -ErrorAction SilentlyContinue | Out-File $bundle -Append -Encoding utf8
           }
 
-          & $python.Source -B Tools/RenderBaseline/p2_windows_receipt.py `
-            --sha $env:SHA `
-            --results $results `
-            --probe $probe `
-            --out (Join-Path $results 'receipt.json') `
-            --run-id $env:RUN_ID
+          $timingRc = 0
+          $matrixJson = Join-Path $results 'timing_matrix\matrix_summary.json'
+          if ($env:RUN_WINDOWS_TIMING -eq 'true') {
+            $cands = @(
+              (Join-Path $build 'artifacts\Release\TestVulkanSponzaRenderGraph.exe'),
+              (Join-Path $build 'bin\Release\TestVulkanSponzaRenderGraph.exe'),
+              (Join-Path $build 'Release\TestVulkanSponzaRenderGraph.exe'),
+              (Join-Path $build 'EngineTest\IntegrationTests\Release\TestVulkanSponzaRenderGraph.exe'),
+              'Windows\Release\TestVulkanSponzaRenderGraph.exe'
+            )
+            $exe = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $exe) {
+              $exe = Get-ChildItem -Path $build -Recurse -Filter 'TestVulkanSponzaRenderGraph.exe' -ErrorAction SilentlyContinue |
+                     Select-Object -First 1 -ExpandProperty FullName
+            }
+            if (-not $exe) {
+              Write-Host "::error::TestVulkanSponzaRenderGraph.exe not found under $build"
+              $timingRc = 1
+            } else {
+              Write-Output "[P2-WinTiming] binary=$exe asset_dir=$env:P2_SPONZA_ASSET_DIR"
+              $matrixOut = Join-Path $results 'timing_matrix'
+              & $python.Source -B Tools/RenderBaseline/run_p2_release_matrix.py `
+                --binary $exe `
+                --out $matrixOut `
+                --asset-dir $env:P2_SPONZA_ASSET_DIR `
+                --shader-root (Get-Location).Path `
+                --sha $env:SHA `
+                --warmup 120 `
+                --frames 720 `
+                --share-linear-maps
+              $timingRc = $LASTEXITCODE
+            }
+          }
+
+          $receiptArgs = @(
+            '-B', 'Tools/RenderBaseline/p2_windows_receipt.py',
+            '--sha', $env:SHA,
+            '--results', $results,
+            '--probe', $probe,
+            '--out', (Join-Path $results 'receipt.json'),
+            '--run-id', $env:RUN_ID
+          )
+          if (Test-Path $matrixJson) {
+            $receiptArgs += @('--timing-matrix', $matrixJson)
+          }
+          & $python.Source @receiptArgs
           $receiptRc = $LASTEXITCODE
           if (Test-Path (Join-Path $results 'receipt.json')) {
             Get-Content (Join-Path $results 'receipt.json')
           }
-          if ($failed -ne 0 -or $receiptRc -ne 0) { exit 1 }
+          if ($failed -ne 0 -or $timingRc -ne 0 -or $receiptRc -ne 0) { exit 1 }
 
       - uses: actions/upload-artifact@v4
         if: always()

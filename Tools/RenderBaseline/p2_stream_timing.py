@@ -32,6 +32,7 @@ from Tools.RenderBaseline.p2_schema import (
     P2_PHASE,
     P2_SCHEMA_VERSION,
     build_switch_state,
+    device_staging_budget_mib,
 )
 from Tools.RenderBaseline import p2_receipt, p2_windows_receipt, run_p1_native
 
@@ -305,7 +306,7 @@ def event_aligned_metrics(
 def _git_is_dirty() -> bool:
     try:
         out = subprocess.check_output(
-            ["git", "status", "--porcelain", "--untracked-files=no"],
+            ["git", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"],
             cwd=_REPO_ROOT,
             text=True,
         )
@@ -327,12 +328,14 @@ def _digest_file(path: Path) -> Optional[str]:
 def _digest_shader_tree(root: Path) -> Optional[str]:
     if not root.is_dir():
         return None
-    spvs = sorted(root.rglob("*.spv"))
+    sub = root / "Engine/Graphics/Vulkan/shaders"
+    scan = sub if sub.is_dir() else root
+    spvs = sorted(scan.rglob("*.spv"))
     if not spvs:
         return None
     h = hashlib.sha256()
     for p in spvs:
-        rel = p.relative_to(root).as_posix()
+        rel = p.relative_to(scan).as_posix()
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
         h.update(hashlib.sha256(p.read_bytes()).digest())
@@ -350,6 +353,7 @@ def build_timing_env(
     asset_dir: Optional[Path] = None,
     shader_root: Optional[Path] = None,
     sdf_cache_path: Optional[Path] = None,
+    share_linear_maps: bool = False,
 ) -> Dict[str, str]:
     env = {
         k: v for k, v in os.environ.items()
@@ -365,8 +369,9 @@ def build_timing_env(
         "PRIMAL_TEST_ASSET_DIR": str(assets),
         "PRIMAL_TEST_MODEL": "Sponza.model",
         "PRIMAL_TEST_LIGHT_FILE": str(run_p1_native.V5_SUN),
-        "PRIMAL_SHADER_ROOT": str(shaders),
+        "PRIMAL_SHADER_ROOT": shaders.as_posix(),
         "PRIMAL_FIXED_DT": "0.016",
+        "PRIMAL_SPONZA_WATCHDOG_SECS": "300",
         "SPONZA_MAX_FRAMES": str(total_frames),
         "SPONZA_CAM_SCRIPT": "1",
         "PRIMAL_P1_SC": "0",
@@ -385,6 +390,8 @@ def build_timing_env(
         "PRIMAL_P2_STREAM_READBACK": "0",
         "PRIMAL_ADAPTER_NAME": adapter,
     })
+    if share_linear_maps:
+        env["PRIMAL_P1_SHARE_LINEAR_MAPS"] = "1"
     if sdf_cache_path is not None:
         env["PRIMAL_SDF_CACHE_PATH"] = str(sdf_cache_path)
     return env
@@ -433,6 +440,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Optional warmup frames excluded from steady-state P95/P99 (e.g., 120 with --frames 720)")
     parser.add_argument("--asset-dir", type=Path, default=None)
     parser.add_argument("--shader-root", type=Path, default=None)
+    parser.add_argument("--share-linear-maps", action="store_true", default=False,
+                        help="Enable PRIMAL_P1_SHARE_LINEAR_MAPS=1 (recommended for 6 GB discrete VRAM)")
     parser.add_argument("--dry-run", action="store_true", default=False)
     args = parser.parse_args(argv)
 
@@ -480,6 +489,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         asset_dir=assets,
         shader_root=shaders,
         sdf_cache_path=scratch_sdf if scratch_sdf.is_file() else None,
+        share_linear_maps=bool(args.share_linear_maps),
     )
     log_path = args.out / "sponza_dense_stream.log"
     with log_path.open("w", encoding="utf-8") as logf:
@@ -488,7 +498,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             env=env,
             stdout=logf,
             stderr=subprocess.STDOUT,
-            cwd=str(binary_path.parent),
+            cwd=str(Path(_REPO_ROOT)),
+            timeout=600,
             check=False,
         )
     if scratch_sdf.is_file():
@@ -564,6 +575,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 report["run"].update(parsed_live["switches"])
             if parsed_live["adapter_info"]["adapter"] != "unknown":
                 report["run"]["adapter"] = parsed_live["adapter_info"]["adapter"]
+            report["budget"]["staging_mib"] = device_staging_budget_mib(
+                adapter=report["run"]["adapter"]
+            )
             if parsed_live["adapter_info"]["driver"] != "unknown":
                 report["run"]["driver"] = parsed_live["adapter_info"]["driver"]
             staging = parsed_live["staging"]

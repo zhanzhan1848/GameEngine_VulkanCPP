@@ -133,6 +133,7 @@ def build_receipt(
     probe_path: Optional[Path],
     run_id: str = "",
     timing_measurements: Optional[Dict[str, Dict[str, Any]]] = None,
+    timing_matrix: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     probe_text = ""
     if probe_path and probe_path.is_file():
@@ -155,6 +156,32 @@ def build_receipt(
     staging_telemetry = parse_staging_budget_telemetry(all_logs)
     budget_mib = p2_schema.device_staging_budget_mib(adapter=adapter_info["adapter"])
     budget_bytes = budget_mib * 1024 * 1024
+
+    timing_matrix_invalid_reasons: list[str] = []
+    if timing_matrix is not None:
+        tm_peak = timing_matrix.get("max_physical_staging_peak_bytes")
+        if isinstance(tm_peak, int) and tm_peak > 0:
+            cur_peak = staging_telemetry["staging_physical_peak_bytes"]
+            staging_telemetry["staging_physical_peak_bytes"] = (
+                tm_peak if cur_peak is None else max(cur_peak, tm_peak)
+            )
+        if timing_matrix.get("sha") != sha:
+            timing_matrix_invalid_reasons.append(f"timing_matrix_sha_mismatch:{timing_matrix.get('sha')}")
+        if timing_matrix.get("all_verdicts_passed") is not True:
+            timing_matrix_invalid_reasons.append("timing_matrix_verdicts_failed")
+        if timing_matrix.get("all_validation_off") is not True:
+            timing_matrix_invalid_reasons.append("timing_matrix_validation_enabled")
+        comparisons = timing_matrix.get("comparisons") or {}
+        for cfg in ("G", "U", "G+U"):
+            div = (comparisons.get(cfg) or {}).get("gpu_p95_diversion") or {}
+            if not div or div.get("p2_introduces_regression") is not False:
+                timing_matrix_invalid_reasons.append(f"timing_matrix_regression:{cfg}")
+        cfg_meas = timing_matrix.get("config_measurements") or {}
+        if not timing_matrix_invalid_reasons and set(run_p2_matrix.CONFIGS).issubset(cfg_meas.keys()):
+            timing_measurements = cfg_meas
+        elif not timing_matrix_invalid_reasons:
+            timing_matrix_invalid_reasons.append("timing_matrix_missing_configs")
+
     budget_exceeded = (
         staging_telemetry["staging_allocated_bytes"] is not None
         and staging_telemetry["staging_allocated_bytes"] > budget_bytes
@@ -172,6 +199,7 @@ def build_receipt(
         not failed
         and not budget_exceeded
         and not nc_probe_failed
+        and not timing_matrix_invalid_reasons
         and adapter_info["adapter"] not in ("", "unknown", "pending_hardware")
     )
 
@@ -327,6 +355,17 @@ def build_receipt(
         "matrix": matrix,
         "failed_tests": failed,
         "budget_exceeded": budget_exceeded,
+        "timing_matrix_invalid_reasons": timing_matrix_invalid_reasons,
+        "timing_matrix_summary": (
+            {
+                "total_runs": timing_matrix.get("total_runs"),
+                "aa_calibration": timing_matrix.get("aa_calibration"),
+                "comparisons": timing_matrix.get("comparisons"),
+                "max_physical_staging_peak_bytes": timing_matrix.get("max_physical_staging_peak_bytes"),
+                "share_linear_maps": timing_matrix.get("share_linear_maps"),
+            }
+            if timing_matrix is not None else None
+        ),
         "non_coherent_probe": nc_probe,
         "staging_telemetry": staging_telemetry,
     }
@@ -337,14 +376,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--sha", required=True)
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--probe", type=Path, default=None)
+    parser.add_argument("--timing-matrix", type=Path, default=None,
+                        help="Optional matrix_summary.json emitted by run_p2_release_matrix.py")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--run-id", default="")
     args = parser.parse_args(argv)
+    timing_matrix = None
+    if args.timing_matrix is not None and args.timing_matrix.is_file():
+        timing_matrix = json.loads(args.timing_matrix.read_text(encoding="utf-8-sig"))
     receipt = build_receipt(
         sha=args.sha,
         results_dir=args.results,
         probe_path=args.probe,
         run_id=args.run_id,
+        timing_matrix=timing_matrix,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
