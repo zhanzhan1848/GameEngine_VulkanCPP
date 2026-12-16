@@ -25,6 +25,7 @@
 #include "SponzaReference.h"
 #include "Engine/Graphics/RenderPipeline/PassChainCapture.h"
 #include "Engine/Graphics/RenderGraph/LumenCompareCapture.h"
+#include "Engine/Graphics/RenderGraph/RenderGraphCpuTiming.h"
 
 #include "Engine/Graphics/RHI/Core/RHIDeviceFactory.h"
 #include "Engine/Graphics/RHI/Core/RHIDevice.h"
@@ -65,6 +66,9 @@
 
 #include <cstdlib>
 #include <cstdint>
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 
 #define STBI_NO_THREAD_LOCALS
 #include "stb_image.h"
@@ -2827,7 +2831,28 @@ bool TestVulkanSponzaRenderGraph::InitializeIBL() {
 }
 
 void TestVulkanSponzaRenderGraph::Run() {
+#ifdef __APPLE__
+    static const bool graphCpuQosReady = [] {
+        if (!EnvEnabled("PRIMAL_RG_CPU_TIMING") || !EnvEnabled("PRIMAL_RG_CPU_BENCHMARK_QOS")) return true;
+
+        // Use the same explicit render-thread QoS in both benchmark arms.
+        // This is a scheduler request and does not set core affinity.
+        constexpr auto requested = QOS_CLASS_USER_INITIATED;
+        const int error = pthread_set_qos_class_self_np(requested, 0);
+        int priority = 0;
+        const auto effective = pthread_get_qos_class_np(pthread_self(), &priority);
+        if (error || effective != requested || priority != 0) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[RG_CPU_QOS] setup failed error=" << error
+                << " effective=" << static_cast<int>(effective) << " relative_priority=" << priority;
+            return false;
+        }
+        PRIMAL_LOG_STREAM(Info, "Render") << "[RG_CPU_QOS] effective=user_initiated relative_priority=0";
+        return true;
+    }();
+    if (!graphCpuQosReady) std::_Exit(7);
+#endif
     primal::graphics::cpu_stall_audit::RunGuard cpuAudit(frameCount_);
+    primal::graphics::rendergraph::cpu_timing::Frame graphCpuTiming(frameCount_);
     using FrameClock = std::chrono::steady_clock;
     static const bool timingOnly = [] { const char* e=std::getenv("SPONZA_TIMING_ONLY");return e&&std::strcmp(e,"1")==0; }();
     static const bool timingEnabled = [] { const char* e=std::getenv("PRIMAL_FRAME_TIMING");return e&&std::strcmp(e,"1")==0; }();
@@ -7979,6 +8004,7 @@ void TestVulkanSponzaRenderGraph::Run() {
         }
     }
     cpuAudit.ReachedFrameTail();
+    graphCpuTiming.Finish();
     frameCount_++;
     if (recreate_.enabled && frameCount_ % RecreateState::frames == 0) {
         SponzaWatchdogTouch();

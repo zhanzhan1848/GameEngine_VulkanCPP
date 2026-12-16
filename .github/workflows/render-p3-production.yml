@@ -141,6 +141,7 @@ jobs:
           PRIMAL_D3D12_ERROR_LOG: '1'
           PRIMAL_RG_TIMESTAMPS: '1'
           PRIMAL_FRAME_TIMING: '1'
+          PRIMAL_RG_CPU_TIMING: '1'
           PRIMAL_P1_SC: '0'
           PRIMAL_P1_NANITE: '0'
           PRIMAL_P2_GEOMETRY_BATCH: '0'
@@ -196,6 +197,8 @@ jobs:
               throw "D3D12 Sponza did not read back a complete graph timestamp range for mode $mode"
             }
             & python -B -c "import json, pathlib, sys; from Tools.RenderBaseline.run_p1_native import d3d12_validation; print(json.dumps(d3d12_validation(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace'))))" $log | Set-Content "$out/validation.json" -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & python -B Tools/RenderBaseline/check_p3.py cpu-window $log --start-frame 0 --frames 20 | Set-Content "$out/graph-cpu.json" -Encoding utf8
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $flags = if ($mode -eq '1') { @('--candidate','--run-log',$log) } else { @() }
             & python -B Tools/RenderBaseline/check_p3.py replay "$out/graph.jsonl" --entry rwcb @flags | Set-Content "$out/replay.json" -Encoding utf8

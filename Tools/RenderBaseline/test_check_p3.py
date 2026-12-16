@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from .check_p3 import check_candidate, check_lifetime, layout, read_gbuffer_pressure, read_graphs
+from .check_p3 import check_candidate, check_lifetime, graph_cpu_window, layout, read_gbuffer_pressure, read_graphs
 
 
 class Evidence(unittest.TestCase):
@@ -110,6 +110,19 @@ class Evidence(unittest.TestCase):
                                              "pending_mask=7 native_pending_mask=6", 1))
         with self.assertRaisesRegex(ValueError, "missing shrink, restore or final drain"):
             read_gbuffer_pressure(log.replace("[P3GBuffer] event=drained last_switch=6", ""))
+
+    def test_cpu_window_uses_one_complete_graph_and_same_frame_totals(self):
+        log = "\n".join(
+            f"[RG_CPU_TIMING] frame={i} compile_count=1 encode_count=1 "
+            f"compile_ns={compile_ns} encode_ns={encode_ns} compile_thread_ns=-1 encode_thread_ns=-1"
+            for i, compile_ns, encode_ns in ((120, 10_000, 30_000), (121, 20_000, 10_000)))
+        self.assertEqual(graph_cpu_window(log, 120, 2)["p95"], 0.04)
+        with self.assertRaisesRegex(ValueError, "1/2 frames"):
+            graph_cpu_window(log, 121, 2)
+        with self.assertRaisesRegex(ValueError, "invalid compile or encode"):
+            graph_cpu_window(log + "\n" + log, 120, 2)
+        with self.assertRaisesRegex(ValueError, "invalid compile or encode"):
+            graph_cpu_window(log.replace("compile_count=1", "compile_count=2"), 120, 2)
 
     def test_intervals_overlap_at_the_same_pass(self):
         def item(index, first, last):

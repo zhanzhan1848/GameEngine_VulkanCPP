@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from statistics import median
 
 
 TRACE = "LumenSSAO_Trace"
@@ -534,6 +535,33 @@ def check_gbuffer_pressure(path, log, capture_root=None):
             "retired_filters": retired_filters, "captures": captures}
 
 
+
+def graph_cpu_window(content, start_frame, frames):
+    """Read one wall-clock compile/encode pair per completed production frame."""
+    require(start_frame >= 0 and frames > 0, "invalid graph CPU sample window")
+    expected = range(start_frame, start_frame + frames)
+    records = {}
+    for line in content.splitlines():
+        tag = "[RG_CPU_TIMING] "
+        if tag not in line:
+            continue
+        payload = line.split(tag, 1)[1]
+        row = re.fullmatch(
+            r"frame=(\d+) compile_count=(\d+) encode_count=(\d+) compile_ns=(\d+) encode_ns=(\d+) "
+            r"compile_thread_ns=(-?\d+) encode_thread_ns=(-?\d+)", payload)
+        require(row is not None, "malformed graph CPU timing record")
+        frame, compile_count, encode_count, compile_ns, encode_ns, _, _ = map(int, row.groups())
+        if frame not in expected:
+            continue
+        require(frame not in records and compile_count == encode_count == 1 and compile_ns > 0 and encode_ns > 0,
+                f"invalid compile or encode receipt on frame {frame}")
+        records[frame] = (compile_ns + encode_ns) / 1_000_000
+    require(len(records) == frames, f"graph CPU window has {len(records)}/{frames} frames")
+    ordered = sorted(records.values())
+    return {"samples": frames, "median": median(ordered), "p95": ordered[(95 * frames + 99) // 100 - 1],
+            "p99": ordered[(99 * frames + 99) // 100 - 1], "worst": ordered[-1]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -557,6 +585,10 @@ def main():
     pressure.add_argument("graph", type=Path)
     pressure.add_argument("--run-log", type=Path, required=True)
     pressure.add_argument("--capture-root", type=Path)
+    cpu = sub.add_parser("cpu-window")
+    cpu.add_argument("run_log", type=Path)
+    cpu.add_argument("--start-frame", type=int, required=True)
+    cpu.add_argument("--frames", type=int, required=True)
     args = parser.parse_args()
     try:
         if args.command == "fixtures":
@@ -565,6 +597,8 @@ def main():
             result = check_switch(args.graph, args.run_log, args.capture_root)
         elif args.command == "gbuffer-pressure":
             result = check_gbuffer_pressure(args.graph, args.run_log, args.capture_root)
+        elif args.command == "cpu-window":
+            result = graph_cpu_window(check_validation(args.run_log), args.start_frame, args.frames)
         else:
             result = replay(args.graph, args.candidate, args.entry, args.require_capture, args.capture_root, args.run_log)
     except (ValueError, KeyError, TypeError, StopIteration, OSError) as exc:

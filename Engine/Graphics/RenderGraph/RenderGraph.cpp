@@ -1,4 +1,5 @@
 #include "RenderGraph.h"
+#include "RenderGraphCpuTiming.h"
 #include "P0GraphAudit.h"
 #include "Graphics/Utilities/CPUStallAudit.h"
 // F0-11 (D3D12 M0): pass timestamp 审计经平台中立入口分派（Vulkan 特化在
@@ -374,6 +375,7 @@ void RenderGraph::Compile() {
     cpu_stall_audit::BuildEnd();
     p0rg::CompileTimer captureTime(this);
     cpu_stall_audit::Scope cpuCompile("graph.compile");
+    cpu_timing::Scope graphTiming(cpu_timing::Stage::Compile);
     // 1. 剔除未使用的 Pass
     CullPasses();
 
@@ -739,6 +741,7 @@ bool RenderGraph::ExecuteChecked(rhi::RHICommandBuffer* cmdBuffer) {
         record->encodeStart = p0rg::Clock::now();
     }
     cpu_stall_audit::Scope cpuExecute("graph.execute");
+    cpu_timing::Scope graphTiming(cpu_timing::Stage::Encode);
     // F0-11: 中立入口（未注册后端 = nullptr = no-op，同旧平台门）。
     rhi::pass_timestamp::Entry* const timestampAudit = rhi::pass_timestamp::GetEntry();
     if (timestampAudit) timestampAudit->Graph(cmdBuffer);
