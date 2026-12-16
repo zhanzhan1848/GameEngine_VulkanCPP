@@ -1701,8 +1701,11 @@ void D3D12Device::destroyQueryPoolImpl(QueryPoolHandle handle) {
     if (handle == handles::INVALID_QUERY_POOL) return;
     d3d12::D3D12QueryPool* pool = GetQueryPool(handle);
     if (!pool) return;
-    pool->Shutdown();
+    // Graph growth can replace the pool while a submitted list still
+    // references its query heap and readback storage.
+    auto retired = std::make_shared<d3d12::D3D12QueryPool>(std::move(*pool));
     queryPoolAllocator_.Free(static_cast<u32>(handle));
+    gc_.DeferredDestroy([retired = std::move(retired)] { retired->Shutdown(); });
 }
 
 bool D3D12Device::getQueryPoolResultsImpl(QueryPoolHandle handle, u32 firstQuery,
