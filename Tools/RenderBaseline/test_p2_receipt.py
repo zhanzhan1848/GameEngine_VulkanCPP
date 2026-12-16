@@ -147,6 +147,69 @@ class TestP2StreamTiming(unittest.TestCase):
         self.assertEqual(metrics["event_aligned_peak_ms"], 40.0)
         self.assertGreater(metrics["stutter_over_33_33_count"], 0)
 
+    def test_submit_only_stream_log_does_not_fabricate_completion_or_guard(self):
+        submit_only = (
+            "[P2StreamDraw] first_use=1 ticket=77 generation=1 offset=0 sentinel=109 "
+            "frame=165 consumer=RenderMesh::Draw camera=v5 page=1 page_generation=1 "
+            "pool_ticket=1 guard=0xA5 layout=sponza32\n"
+        )
+        reqs, comps, _ = p2_stream_timing.parse_live_upload_tables(submit_only, None)
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(len(comps), 0)
+        self.assertIsNone(reqs[0]["wait_ns"])
+        report = p2_receipt.build_minimal_a_group_report(
+            sha=SHA, build_type="Release",
+            validation_enabled=False, sync_validation_enabled=False,
+        )
+        report["measured"] = True
+        report.pop("legacy_a_group_ref", None)
+        report["request_batch"] = reqs
+        report["completion"] = comps
+        report["summary"].update(window_p95_ms=20.0, window_p99_ms=25.0, worst_frame_ms=30.0, sample_count=600)
+        verdict = p2_receipt.accept_report(report, expected_sha=SHA)
+        self.assertEqual(verdict["status"], "rejected")
+        self.assertTrue(
+            "lost_ticket" in verdict["rejection_reasons"]
+            or "empty_sample" in verdict["rejection_reasons"]
+        )
+
+    def test_completed_no_readback_stream_leaves_guard_unobserved_in_release(self):
+        log = (
+            "[P2StreamDraw] first_use=1 ticket=77 generation=1 offset=0 sentinel=109 "
+            "frame=165 consumer=RenderMesh::Draw camera=v5 page=1 page_generation=1 "
+            "pool_ticket=1 guard=0xA5 layout=sponza32\n"
+            "[P2StreamDrawComplete] ticket=77 pool_ticket=1 submit_frame=165 complete_frame=166 "
+            "completed=1 readback=0 guard_ok=unobserved pixel_matched=unobserved\n"
+        )
+        reqs, comps, _ = p2_stream_timing.parse_live_upload_tables(log, None)
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(len(comps), 1)
+        self.assertEqual(comps[0]["completion_signal"], 77)
+        self.assertIsNone(comps[0]["guard_ok"])
+        self.assertIsNone(comps[0]["readback_digest"])
+
+        report = p2_receipt.build_minimal_a_group_report(
+            sha=SHA, build_type="Release",
+            validation_enabled=False, sync_validation_enabled=False,
+        )
+        report["measured"] = True
+        report.pop("legacy_a_group_ref", None)
+        report["request_batch"] = reqs
+        report["completion"] = comps
+        report["summary"].update(window_p95_ms=20.0, window_p99_ms=25.0, worst_frame_ms=30.0, sample_count=600)
+        self.assertEqual(p2_receipt.accept_report(report, expected_sha=SHA)["status"], "passed")
+
+        # Same unobserved guard must be rejected in a Debug correctness batch.
+        debug_rep = p2_receipt.build_minimal_a_group_report(
+            sha=SHA, build_type="Debug",
+            validation_enabled=True, sync_validation_enabled=True,
+        )
+        debug_rep["request_batch"] = reqs
+        debug_rep["completion"] = comps
+        debug_verdict = p2_receipt.accept_report(debug_rep, expected_sha=SHA)
+        self.assertEqual(debug_verdict["status"], "rejected")
+        self.assertIn("missing_debug_correctness_evidence", debug_verdict["rejection_reasons"])
+
     def test_dry_run_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)

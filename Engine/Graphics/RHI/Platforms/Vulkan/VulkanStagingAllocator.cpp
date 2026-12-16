@@ -89,6 +89,12 @@ void VulkanStagingAllocator::Initialize(VulkanDevice* owner, VkDevice device, Vm
     poolCapacity_ = poolSize;
     totalAllocatedBytes_ = 0;
     highWaterBytes_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(telemetryMutex_);
+        transientActiveBytes_ = 0;
+        physicalPeakBytes_ = 0;
+        quarantinedProbes_.clear();
+    }
 
     for (u32 i = 0; i < FRAME_COUNT; ++i) {
         FramePool& pool = pools_[i];
@@ -129,17 +135,42 @@ void VulkanStagingAllocator::Initialize(VulkanDevice* owner, VkDevice device, Vm
 
     currentFrame_ = 0;
     initialized_ = true;
+    {
+        std::lock_guard<std::mutex> lock(telemetryMutex_);
+        physicalPeakBytes_ = totalAllocatedBytes_;
+    }
     PRIMAL_LOG_STREAM(Info, "RHI") << "[VulkanStagingAllocator] pool_count=" << FRAME_COUNT
         << " pool_size_bytes=" << poolCapacity_
         << " staging_total_bytes=" << totalAllocatedBytes_
-        << " staging_high_water_bytes=" << highWaterBytes_ << std::endl;
+        << " staging_high_water_bytes=" << highWaterBytes_
+        << " staging_physical_peak_bytes=" << GetPhysicalPeakBytes() << std::endl;
+}
+
+void VulkanStagingAllocator::DestroyQuarantinedProbesLocked() {
+    for (auto& q : quarantinedProbes_) {
+        if (q.fence != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) vkDestroyFence(device_, q.fence, nullptr);
+        if (q.cmd != VK_NULL_HANDLE && q.pool != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) {
+            vkFreeCommandBuffers(device_, q.pool, 1, &q.cmd);
+        }
+        if (q.pool != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, q.pool, nullptr);
+        if (allocator_) {
+            if (q.rbBuf != VK_NULL_HANDLE || q.rbAlloc) vmaDestroyBuffer(allocator_, q.rbBuf, q.rbAlloc);
+            if (q.dstBuf != VK_NULL_HANDLE || q.dstAlloc) vmaDestroyBuffer(allocator_, q.dstBuf, q.dstAlloc);
+            if (q.stagingBuf != VK_NULL_HANDLE || q.stagingAlloc) {
+                vmaDestroyBuffer(allocator_, q.stagingBuf, q.stagingAlloc);
+            }
+        }
+    }
+    quarantinedProbes_.clear();
 }
 
 void VulkanStagingAllocator::Shutdown() {
     if (!allocator_) return;
     PRIMAL_LOG_STREAM(Info, "RHI") << "[VulkanStagingAllocator] shutdown pool_count=" << FRAME_COUNT
         << " staging_total_bytes=" << totalAllocatedBytes_
-        << " staging_high_water_bytes=" << highWaterBytes_ << std::endl;
+        << " staging_high_water_bytes=" << highWaterBytes_
+        << " staging_physical_peak_bytes=" << GetPhysicalPeakBytes() << std::endl;
+    DrainQuarantinedAfterDeviceIdle();
     for (u32 i = 0; i < FRAME_COUNT; ++i) {
         FramePool& pool = pools_[i];
         if (pool.buffer != VK_NULL_HANDLE && pool.allocation) {
@@ -150,6 +181,8 @@ void VulkanStagingAllocator::Shutdown() {
         pool.mappedPtr = nullptr;
         pool.offset = 0;
         pool.capacity = 0;
+        pool.borrowed = false;
+        pool.quarantined = false;
         pool.pending.clear();
     }
     allocator_ = nullptr;
@@ -466,8 +499,100 @@ bool VulkanStagingAllocator::HasPendingBlits() const {
     return initialized_ && !pools_[currentFrame_].pending.empty();
 }
 
+u64 VulkanStagingAllocator::GetPhysicalPeakBytes() const {
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    return physicalPeakBytes_;
+}
+
+u32 VulkanStagingAllocator::GetQuarantinedCount() const {
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    return static_cast<u32>(quarantinedProbes_.size());
+}
+
+void VulkanStagingAllocator::NoteTransientStagingAlloc(u64 bytes) {
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    transientActiveBytes_ += bytes;
+    const u64 combined = totalAllocatedBytes_ + transientActiveBytes_;
+    if (combined > physicalPeakBytes_) physicalPeakBytes_ = combined;
+}
+
+void VulkanStagingAllocator::NoteTransientStagingFree(u64 bytes) {
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    transientActiveBytes_ = (transientActiveBytes_ >= bytes) ? (transientActiveBytes_ - bytes) : 0;
+}
+
+bool VulkanStagingAllocator::BorrowIdlePoolSlice(u64 size, VkBuffer& outBuffer,
+                                                 VmaAllocation& outAlloc,
+                                                 void*& outMapped, u32& outPoolIndex) {
+    outBuffer = VK_NULL_HANDLE;
+    outAlloc = nullptr;
+    outMapped = nullptr;
+    outPoolIndex = UINT32_MAX;
+    if (!initialized_ || size == 0 || size > poolCapacity_) return false;
+    if (vkDevice_ && vkDevice_->IsFrameRecording()) return false;
+
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    for (u32 offsetIdx = 0; offsetIdx < FRAME_COUNT; ++offsetIdx) {
+        const u32 idx = (currentFrame_ + offsetIdx) % FRAME_COUNT;
+        FramePool& pool = pools_[idx];
+        if (pool.buffer == VK_NULL_HANDLE || !pool.mappedPtr || pool.capacity < size) continue;
+        if (pool.borrowed || pool.quarantined || pool.offset != 0 || !pool.pending.empty()) continue;
+        pool.borrowed = true;
+        pool.offset = size;
+        u64 activeTotal = 0;
+        for (u32 i = 0; i < FRAME_COUNT; ++i) activeTotal += pools_[i].offset;
+        if (activeTotal > highWaterBytes_) highWaterBytes_ = activeTotal;
+        outBuffer = pool.buffer;
+        outAlloc = pool.allocation;
+        outMapped = pool.mappedPtr;
+        outPoolIndex = idx;
+        return true;
+    }
+    return false;
+}
+
+void VulkanStagingAllocator::ReleaseIdlePoolSlice(u32 poolIndex, bool completed) {
+    if (poolIndex >= FRAME_COUNT) return;
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    FramePool& pool = pools_[poolIndex];
+    pool.borrowed = false;
+    if (completed) {
+        pool.offset = 0;
+        pool.dirtyRanges.clear();
+    } else {
+        // Keep quarantined until confirmed device idle so GPU-in-flight bytes are never overwritten.
+        pool.quarantined = true;
+    }
+}
+
+bool VulkanStagingAllocator::DrainQuarantinedAfterDeviceIdle() {
+    {
+        std::lock_guard<std::mutex> lock(telemetryMutex_);
+        bool anyPoolQuarantined = false;
+        for (u32 i = 0; i < FRAME_COUNT; ++i) {
+            if (pools_[i].quarantined) anyPoolQuarantined = true;
+        }
+        if (quarantinedProbes_.empty() && !anyPoolQuarantined) return true;
+    }
+    if (device_ == VK_NULL_HANDLE || vkDeviceWaitIdle(device_) != VK_SUCCESS) {
+        // Unconfirmed idle: keep quarantined resources alive rather than causing UAF.
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    DestroyQuarantinedProbesLocked();
+    for (u32 i = 0; i < FRAME_COUNT; ++i) {
+        if (pools_[i].quarantined) {
+            pools_[i].quarantined = false;
+            pools_[i].offset = 0;
+            pools_[i].dirtyRanges.clear();
+        }
+    }
+    return true;
+}
+
 bool VulkanStagingAllocator::RunNonCoherentFlushProbe(VkPhysicalDevice physicalDevice,
-                                                      NonCoherentProbeResult& out) {
+                                                      NonCoherentProbeResult& out,
+                                                      bool simulateWaitTimeout) {
     out = {};
     if (!initialized_ || !physicalDevice || !allocator_ || !device_ || !vkDevice_) return false;
 
@@ -484,7 +609,7 @@ bool VulkanStagingAllocator::RunNonCoherentFlushProbe(VkPhysicalDevice physicalD
         }
     }
     out.atomSize = nonCoherentAtomSize_ ? nonCoherentAtomSize_ : 256u;
-    if (out.nonCoherentHeapCount == 0) {
+    if (out.nonCoherentHeapCount == 0 && !simulateWaitTimeout) {
         out.unavailable = true;
         return true;
     }
@@ -504,23 +629,31 @@ bool VulkanStagingAllocator::RunNonCoherentFlushProbe(VkPhysicalDevice physicalD
 
     VmaAllocationCreateInfo aci{};
     aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    aci.memoryTypeBits = (1u << out.memoryTypeIndex);
+    if (out.nonCoherentHeapCount > 0) {
+        aci.memoryTypeBits = (1u << out.memoryTypeIndex);
+    } else {
+        // Fault-injection mode on unified/coherent-only devices exercises the quarantine path.
+        aci.flags |= VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+        aci.usage = VMA_MEMORY_USAGE_AUTO;
+    }
 
     VkBuffer ncStaging = VK_NULL_HANDLE;
     VmaAllocation ncAlloc = nullptr;
     VmaAllocationInfo ncInfo{};
     if (vmaCreateBuffer(allocator_, &bci, &aci, &ncStaging, &ncAlloc, &ncInfo) != VK_SUCCESS ||
         !ncInfo.pMappedData) {
-        out.unavailable = true;
+        // Allocation failure must NOT be misclassified as unavailable heap type.
+        out.allocationFailed = true;
         out.memoryPropertyFlags = 0;
-        return true;
+        return false;
     }
 
     VkMemoryPropertyFlags actualFlags = 0;
     vmaGetAllocationMemoryProperties(allocator_, ncAlloc, &actualFlags);
     out.memoryPropertyFlags = actualFlags;
-    if ((actualFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0 ||
-        (actualFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) {
+    if (!simulateWaitTimeout &&
+        ((actualFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0 ||
+         (actualFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0)) {
         vmaDestroyBuffer(allocator_, ncStaging, ncAlloc);
         return false;
     }
@@ -547,6 +680,7 @@ bool VulkanStagingAllocator::RunNonCoherentFlushProbe(VkPhysicalDevice physicalD
     VmaAllocation dstAlloc = nullptr;
     if (vmaCreateBuffer(allocator_, &dstCI, &dstACI, &dstBuf, &dstAlloc, nullptr) != VK_SUCCESS) {
         vmaDestroyBuffer(allocator_, ncStaging, ncAlloc);
+        out.allocationFailed = true;
         return false;
     }
 
@@ -565,6 +699,7 @@ bool VulkanStagingAllocator::RunNonCoherentFlushProbe(VkPhysicalDevice physicalD
         !rbInfo.pMappedData) {
         vmaDestroyBuffer(allocator_, dstBuf, dstAlloc);
         vmaDestroyBuffer(allocator_, ncStaging, ncAlloc);
+        out.allocationFailed = true;
         return false;
     }
     std::memset(rbInfo.pMappedData, 0xA5, kTotal);
@@ -577,6 +712,8 @@ bool VulkanStagingAllocator::RunNonCoherentFlushProbe(VkPhysicalDevice physicalD
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    bool submitted = false;
+    bool completed = false;
     bool ok = false;
 
     if (vkCreateCommandPool(device_, &pci, nullptr, &pool) == VK_SUCCESS) {
@@ -623,14 +760,34 @@ bool VulkanStagingAllocator::RunNonCoherentFlushProbe(VkPhysicalDevice physicalD
                     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                     si.commandBufferCount = 1;
                     si.pCommandBuffers = &cmd;
-                    if (vkDevice_->SubmitOnGraphicsQueue(si, fence) &&
-                        vkWaitForFences(device_, 1, &fence, VK_TRUE, 5000000000ULL) == VK_SUCCESS &&
-                        vmaInvalidateAllocation(allocator_, rbAlloc, 0, kStagingSize) == VK_SUCCESS) {
-                        ok = (std::memcmp(rbInfo.pMappedData, expected.data(), kTotal) == 0);
+                    if (vkDevice_->SubmitOnGraphicsQueue(si, fence)) {
+                        submitted = true;
+                        const VkResult waitRes = simulateWaitTimeout
+                            ? VK_TIMEOUT
+                            : vkWaitForFences(device_, 1, &fence, VK_TRUE, 5000000000ULL);
+                        if (waitRes == VK_SUCCESS) {
+                            completed = true;
+                            if (vmaInvalidateAllocation(allocator_, rbAlloc, 0, kStagingSize) == VK_SUCCESS) {
+                                ok = (std::memcmp(rbInfo.pMappedData, expected.data(), kTotal) == 0);
+                            }
+                        } else {
+                            out.waitTimedOut = true;
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (submitted && !completed) {
+        // NEVER destroy potentially GPU-in-flight resources after an unconfirmed/timed-out wait.
+        std::lock_guard<std::mutex> lock(telemetryMutex_);
+        quarantinedProbes_.push_back(QuarantinedProbe{
+            fence, pool, cmd, ncStaging, ncAlloc, dstBuf, dstAlloc, rbBuf, rbAlloc
+        });
+        out.quarantined = true;
+        out.verified = false;
+        return false;
     }
 
     if (fence != VK_NULL_HANDLE) vkDestroyFence(device_, fence, nullptr);

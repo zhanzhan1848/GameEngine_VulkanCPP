@@ -30,6 +30,7 @@
 #if defined(ENABLE_VULKAN) && ENABLE_VULKAN
 
 #include "../../Core/RHITypes.h"
+#include <mutex>
 #include <vector>
 
 namespace primal::graphics::rhi {
@@ -148,7 +149,25 @@ public:
     u64 GetPoolCapacity() const { return poolCapacity_; }
     u64 GetTotalAllocatedBytes() const { return totalAllocatedBytes_; }
     u64 GetHighWaterBytes() const { return highWaterBytes_; }
+    u64 GetPhysicalPeakBytes() const;
     u32 GetNonCoherentAtomSize() const { return nonCoherentAtomSize_; }
+    u32 GetQuarantinedCount() const;
+
+    /// Borrow an idle resident frame pool buffer [0, size) for a synchronous
+    /// batch upload without allocating extra transient staging memory.
+    bool BorrowIdlePoolSlice(u64 size, VkBuffer& outBuffer, VmaAllocation& outAlloc,
+                             void*& outMapped, u32& outPoolIndex);
+    /// Release a borrowed pool slice. If completed==false (e.g. wait timeout),
+    /// the pool stays locked/quarantined until confirmed device idle.
+    void ReleaseIdlePoolSlice(u32 poolIndex, bool completed);
+
+    /// Track transient staging buffers created outside the resident ring so
+    /// physicalPeakBytes_ always accounts for resident + live transient bytes.
+    void NoteTransientStagingAlloc(u64 bytes);
+    void NoteTransientStagingFree(u64 bytes);
+
+    /// Release quarantined resources ONLY after confirmed vkDeviceWaitIdle == VK_SUCCESS.
+    bool DrainQuarantinedAfterDeviceIdle();
 
     struct NonCoherentProbeResult {
         u32 nonCoherentHeapCount = 0;
@@ -158,10 +177,15 @@ public:
         u64 payloadBytes = 0;
         bool verified = false;
         bool unavailable = false;
+        bool allocationFailed = false;
+        bool waitTimedOut = false;
+        bool quarantined = false;
     };
     /// Probe the device for HOST_VISIBLE && !HOST_COHERENT memory and verify
     /// explicit atom-aligned vmaFlushAllocation -> GPU copy -> readback.
-    bool RunNonCoherentFlushProbe(VkPhysicalDevice physicalDevice, NonCoherentProbeResult& out);
+    /// If wait fails after submit, in-flight resources are quarantined instead of destroyed.
+    bool RunNonCoherentFlushProbe(VkPhysicalDevice physicalDevice, NonCoherentProbeResult& out,
+                                  bool simulateWaitTimeout = false);
 
 private:
     struct PendingBlit {
@@ -203,11 +227,26 @@ private:
         u64             offset        = 0;       // 当前 bump offset
         u64             capacity      = 0;
         bool            hostCoherent  = true;
+        bool            borrowed      = false;
+        bool            quarantined   = false;
         std::vector<std::pair<u64, u64>> dirtyRanges; // [offset, size) CPU writes before blit
         std::vector<PendingBlit> pending;         // per-frame blit 队列
     };
 
+    struct QuarantinedProbe {
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkBuffer stagingBuf = VK_NULL_HANDLE;
+        VmaAllocation stagingAlloc = nullptr;
+        VkBuffer dstBuf = VK_NULL_HANDLE;
+        VmaAllocation dstAlloc = nullptr;
+        VkBuffer rbBuf = VK_NULL_HANDLE;
+        VmaAllocation rbAlloc = nullptr;
+    };
+
     void FlushDirtyRanges(FramePool& pool) const;
+    void DestroyQuarantinedProbesLocked();
 
     VulkanDevice*  vkDevice_{nullptr};
     VkDevice       device_{VK_NULL_HANDLE};
@@ -218,6 +257,10 @@ private:
     u64            poolCapacity_{0};
     u64            totalAllocatedBytes_{0};
     u64            highWaterBytes_{0};
+    mutable std::mutex telemetryMutex_;
+    u64            transientActiveBytes_{0};
+    u64            physicalPeakBytes_{0};
+    std::vector<QuarantinedProbe> quarantinedProbes_;
     FramePool      pools_[FRAME_COUNT];
     u32            currentFrame_{0};
     bool           initialized_{false};

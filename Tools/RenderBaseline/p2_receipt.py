@@ -135,9 +135,18 @@ def reject_reasons(report: Dict[str, Any], *, expected_sha: Optional[str] = None
             if isinstance(val, (int, float)) and val > budget_bytes:
                 reasons.append("staging_budget_exceeded")
                 break
-        allocated_bytes = budget.get("staging_allocated_bytes")
-        if isinstance(allocated_bytes, (int, float)) and allocated_bytes > budget_bytes:
-            reasons.append("staging_budget_exceeded")
+        for budget_field in ("staging_allocated_bytes", "staging_physical_peak_bytes"):
+            allocated_bytes = budget.get(budget_field)
+            if isinstance(allocated_bytes, (int, float)) and allocated_bytes > budget_bytes:
+                reasons.append("staging_budget_exceeded")
+                break
+
+    # In Debug correctness batches, guard_ok and readback_digest must not be unobserved/null.
+    if run.get("build_type") == "Debug" and comp:
+        for c in comp:
+            if isinstance(c, dict) and (c.get("guard_ok") is None or c.get("readback_digest") in (None, "")):
+                reasons.append("missing_debug_correctness_evidence")
+                break
 
     # Deduplicate while preserving order
     seen = set()

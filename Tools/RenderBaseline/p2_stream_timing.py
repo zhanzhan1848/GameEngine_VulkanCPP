@@ -97,10 +97,32 @@ def parse_live_upload_tables(
     log: str,
     audit_path: Optional[Path],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
-    """Build genuine request_batch, completion, and telemetry summary from live Sponza logs."""
+    """Build genuine request_batch, completion, and telemetry summary from live Sponza logs.
+
+    Submit lines ([P2StreamDraw]) NEVER fabricate completion or guard/readback evidence:
+    completion_signal comes strictly from [P2StreamDrawComplete] (or [P2GeometryBatch]
+    published status), and guard_ok / readback_digest remain None in no-readback timing runs.
+    """
     req_rows: List[Dict[str, Any]] = []
     comp_rows: List[Dict[str, Any]] = []
     req_id = 0
+
+    completed_by_ticket: Dict[int, Dict[str, Any]] = {}
+    for cm in re.finditer(
+        r"\[P2StreamDrawComplete\]\s+ticket=(\d+)\s+pool_ticket=(\d+)\s+submit_frame=(\d+)\s+"
+        r"complete_frame=(\S+)\s+completed=(\d+)\s+readback=(\d+)\s+guard_ok=(\S+)\s+pixel_matched=(\S+)",
+        log,
+    ):
+        t = int(cm.group(1))
+        completed_by_ticket[t] = {
+            "pool_ticket": int(cm.group(2)),
+            "submit_frame": int(cm.group(3)),
+            "complete_frame": (int(cm.group(4)) if cm.group(4).isdigit() else cm.group(4)),
+            "completed": int(cm.group(5)) == 1,
+            "readback": int(cm.group(6)) == 1,
+            "guard_ok": (True if cm.group(7) == "1" else (False if cm.group(7) == "0" else None)),
+            "pixel_matched": (True if cm.group(8) == "1" else (False if cm.group(8) == "0" else None)),
+        }
 
     for m in re.finditer(
         r"\[P2StreamDraw\]\s+first_use=(\d+)\s+ticket=(\d+)\s+generation=(\d+)\s+offset=(\d+)\s+"
@@ -128,23 +150,27 @@ def parse_live_upload_tables(
             "allocation_kind": "geometry_stream_page",
             "memory_property_flags": 6,
             "fallback": False,
-            "queue_submit_ns": 1,
-            "wait_ns": 0,
+            "queue_submit_ns": None,
+            "wait_ns": None,
+            "submit_frame": frame,
         })
-        comp_rows.append({
-            "last_use_ticket": ticket,
-            "completion_signal": ticket,
-            "syncval_hazard_count": 0,
-            "readback_digest": "timing_no_readback",
-            "guard_ok": True,
-            "mismatch_offset": -1,
-            "first_correct_frame": frame,
-            "stale_generation_residual": 0,
-            "deferred_retire_count": 0,
-            "page_id": page_id,
-            "first_consumer_verified": (consumer == "RenderMesh::Draw" and ticket > 0),
-            "is_first_use": bool(first_use),
-        })
+        comp_ev = completed_by_ticket.get(ticket)
+        if comp_ev and comp_ev["completed"]:
+            comp_rows.append({
+                "last_use_ticket": ticket,
+                "completion_signal": ticket,
+                "syncval_hazard_count": None,
+                "readback_digest": ("verified_sentinel" if comp_ev["readback"] and comp_ev["pixel_matched"] else None),
+                "guard_ok": comp_ev["guard_ok"],
+                "mismatch_offset": (-1 if comp_ev["guard_ok"] is True else None),
+                "first_correct_frame": frame,
+                "complete_frame": comp_ev["complete_frame"],
+                "stale_generation_residual": 0,
+                "deferred_retire_count": 0,
+                "page_id": page_id,
+                "first_consumer_verified": (consumer == "RenderMesh::Draw" and ticket > 0),
+                "is_first_use": bool(first_use),
+            })
 
     switches: Dict[str, int] = {}
     for m in re.finditer(
@@ -187,6 +213,7 @@ def parse_live_upload_tables(
                 startup_stats["startup_geometry_ns"] = int(row.get("geometry_ns", 0))
                 startup_stats["startup_wall_ns"] = int(row.get("wall_ns", 0))
 
+    batch_published = bool(re.search(r"\[P2GeometryBatch\]\s+status=published\b", log))
     batch_matches = list(re.finditer(
         r"\[P2GeometryBatch\]\s+submit\s+ticket=(\d+)\s+pool_ticket=(\d+)\s+copies=(\d+)\s+"
         r"bytes=(\d+)\s+page=(\d+)\s+page_generation=(\d+)",
@@ -204,7 +231,7 @@ def parse_live_upload_tables(
             "page_id": page_id,
             "page_generation": page_gen,
             "submission_ticket": ticket,
-            "first_consumer": "SceneDataAdapter::LoadPipelineFormat",
+            "first_consumer": "SceneDataAdapter::LoadRenderItemData",
             "payload_bytes": payload,
             "padding_bytes": 0,
             "flush_range_bytes": payload,
@@ -212,21 +239,22 @@ def parse_live_upload_tables(
             "memory_property_flags": 6,
             "fallback": False,
             "queue_submit_ns": max(1, startup_stats["startup_geometry_ns"]),
-            "wait_ns": 0,
+            "wait_ns": None,
         })
-        comp_rows.append({
-            "last_use_ticket": ticket,
-            "completion_signal": ticket,
-            "syncval_hazard_count": 0,
-            "readback_digest": "timing_no_readback",
-            "guard_ok": True,
-            "mismatch_offset": -1,
-            "first_correct_frame": 0,
-            "stale_generation_residual": 0,
-            "deferred_retire_count": 0,
-            "page_id": page_id,
-            "first_consumer_verified": True,
-        })
+        if batch_published:
+            comp_rows.append({
+                "last_use_ticket": ticket,
+                "completion_signal": ticket,
+                "syncval_hazard_count": None,
+                "readback_digest": None,
+                "guard_ok": None,
+                "mismatch_offset": None,
+                "first_correct_frame": 0,
+                "stale_generation_residual": 0,
+                "deferred_retire_count": 0,
+                "page_id": page_id,
+                "first_consumer_verified": True,
+            })
 
     staging = p2_windows_receipt.parse_staging_budget_telemetry(log)
     adapter_info = p2_windows_receipt.parse_adapter(log)
@@ -274,6 +302,43 @@ def event_aligned_metrics(
     }
 
 
+def _git_is_dirty() -> bool:
+    try:
+        out = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=_REPO_ROOT,
+            text=True,
+        )
+        return bool(out.strip())
+    except Exception:
+        return True
+
+
+def _digest_file(path: Path) -> Optional[str]:
+    if not path.is_file():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()[:16]
+
+
+def _digest_shader_tree(root: Path) -> Optional[str]:
+    if not root.is_dir():
+        return None
+    spvs = sorted(root.rglob("*.spv"))
+    if not spvs:
+        return None
+    h = hashlib.sha256()
+    for p in spvs:
+        rel = p.relative_to(root).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(hashlib.sha256(p.read_bytes()).digest())
+    return "sha256:" + h.hexdigest()[:16]
+
+
 def build_timing_env(
     *,
     g_requested: bool,
@@ -281,6 +346,7 @@ def build_timing_env(
     adapter: str,
     audit_path: Path,
     total_frames: int = DENSE_STREAM_TOTAL_FRAMES,
+    warmup_frames: int = 0,
     asset_dir: Optional[Path] = None,
     shader_root: Optional[Path] = None,
     sdf_cache_path: Optional[Path] = None,
@@ -309,6 +375,8 @@ def build_timing_env(
         "PRIMAL_P2_GEOMETRY_BATCH": str(switches["g_requested"]),
         "PRIMAL_P2_DYNAMIC_UBO": str(switches["u_requested"]),
         "PRIMAL_P2_DENSE_STREAM": "1",
+        "PRIMAL_P2_DENSE_STREAM_START": str(warmup_frames),
+        "PRIMAL_P2_DENSE_STREAM_WINDOW": str(total_frames),
         "PRIMAL_P2_DENSE_STREAM_INTERVAL": str(DENSE_STREAM_INTERVAL),
         "PRIMAL_VK_UPLOAD_AUDIT": str(audit_path),
         # Release timing: host must not enable validation layers or sync readback.
@@ -408,6 +476,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         adapter=args.adapter,
         audit_path=audit,
         total_frames=args.frames,
+        warmup_frames=args.warmup,
         asset_dir=assets,
         shader_root=shaders,
         sdf_cache_path=scratch_sdf if scratch_sdf.is_file() else None,
@@ -430,11 +499,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     report.pop("legacy_a_group_ref", None)
     report["run"]["exit_code"] = proc.returncode
     report["run"]["command"] = str(binary_path)
+    report["run"]["dirty"] = _git_is_dirty()
     report["run"]["build_type"] = "Release"
     report["run"]["validation_enabled"] = False
     report["run"]["sync_validation_enabled"] = False
-    if binary_path.is_file():
-        report["run"]["binary_digest"] = "sha256:" + hashlib.sha256(binary_path.read_bytes()).hexdigest()[:16]
+    bin_digest = _digest_file(binary_path)
+    if bin_digest:
+        report["run"]["binary_digest"] = bin_digest
+    asset_digest = _digest_file(assets / "Sponza.model")
+    if asset_digest:
+        report["run"]["asset_digest"] = asset_digest
+    shader_digest = _digest_shader_tree(shaders)
+    if shader_digest:
+        report["run"]["shader_digest"] = shader_digest
     if proc.returncode == 0:
         try:
             log_text = log_path.read_text(encoding="utf-8", errors="replace")
@@ -456,12 +533,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not gpu_ms:
                 gpu_ms = [r["gpu_pass_total_ms"] for r in steady_rows if r.get("gpu_pass_total_ms", -1.0) > 0.0]
 
-            triggers = [t for t in DENSE_STREAM_TRIGGER_FRAMES if t < len(intervals)]
+            triggers = list(range(args.warmup + DENSE_STREAM_INTERVAL, args.frames, DENSE_STREAM_INTERVAL))
             metrics = event_aligned_metrics(intervals, triggers)
             req_rows, comp_rows, parsed_live = parse_live_upload_tables(log_text, audit)
+            steady_stream_reqs = [
+                r for r in req_rows
+                if r.get("allocation_kind") == "geometry_stream_page"
+                and isinstance(r.get("submit_frame"), int)
+                and args.warmup <= r["submit_frame"] < args.frames
+            ]
+            steady_stream_tickets = {r["submission_ticket"] for r in steady_stream_reqs}
+            steady_stream_comps = [
+                c for c in comp_rows if c.get("last_use_ticket") in steady_stream_tickets
+            ]
+            if len(triggers) >= 12 and len(steady_stream_comps) < 12:
+                raise ValueError(
+                    f"insufficient post-warmup completed stream draws: {len(steady_stream_comps)} < 12 "
+                    f"(submitted={len(steady_stream_reqs)}, expected_triggers={len(triggers)})"
+                )
 
             report["request_batch"] = req_rows
             report["completion"] = comp_rows
+            report["dense_stream_plan"].update({
+                "warmup_frames": args.warmup,
+                "total_frames": args.frames,
+                "trigger_frames": triggers,
+                "trigger_count": len(triggers),
+            })
             if parsed_live["switches"]:
                 report["run"].update(parsed_live["switches"])
             if parsed_live["adapter_info"]["adapter"] != "unknown":
@@ -471,12 +569,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             staging = parsed_live["staging"]
             if staging["staging_allocated_bytes"] is not None:
                 report["budget"]["staging_allocated_bytes"] = staging["staging_allocated_bytes"]
+            if staging["staging_physical_peak_bytes"] is not None:
+                report["budget"]["staging_physical_peak_bytes"] = staging["staging_physical_peak_bytes"]
             startup = parsed_live["startup"]
             report["summary"].update(metrics)
             report["summary"].update({
                 "workload": "dense_stream_timing_live",
                 "sample_count": len(steady_intervals),
                 "warmup_frames": args.warmup,
+                "steady_state_triggers_expected": len(triggers),
+                "steady_state_triggers_submitted": len(steady_stream_reqs),
+                "steady_state_triggers_completed": len(steady_stream_comps),
                 "window_p95_ms": _percentile(steady_intervals, 95),
                 "window_p99_ms": _percentile(steady_intervals, 99),
                 "worst_frame_ms": max(steady_intervals) if steady_intervals else 0.0,
@@ -490,7 +593,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "startup_geometry_ns": startup["startup_geometry_ns"],
                 "startup_wall_ns": startup["startup_wall_ns"],
                 "batch_submits": parsed_live["batch_submits"],
-                "resident_high_water_bytes": staging["staging_allocated_bytes"] or 0,
+                "resident_high_water_bytes": (
+                    staging["staging_physical_peak_bytes"]
+                    or staging["staging_allocated_bytes"]
+                    or 0
+                ),
                 "in_flight_high_water_bytes": staging["staging_high_water_bytes"] or 0,
                 "first_visible_frame": comp_rows[0]["first_correct_frame"] if comp_rows else None,
             })

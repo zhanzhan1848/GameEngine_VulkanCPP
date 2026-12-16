@@ -6,15 +6,17 @@
 
 namespace primal::graphics::rhi::p2_upload {
 
-bool IsDenseStreamTrigger(std::uint32_t frame, std::uint32_t interval, std::uint32_t window) {
-    if (interval == 0 || window == 0 || frame == 0 || frame >= window) return false;
-    return frame % interval == 0;
+bool IsDenseStreamTrigger(std::uint32_t frame, std::uint32_t interval, std::uint32_t window,
+                          std::uint32_t start) {
+    if (interval == 0 || window == 0 || frame <= start || frame >= window) return false;
+    return ((frame - start) % interval) == 0;
 }
 
-std::uint32_t CountDenseStreamTriggers(std::uint32_t interval, std::uint32_t window) {
-    if (interval == 0 || window <= interval) return 0;
+std::uint32_t CountDenseStreamTriggers(std::uint32_t interval, std::uint32_t window,
+                                       std::uint32_t start) {
+    if (interval == 0 || window <= start + interval) return 0;
     std::uint32_t count = 0;
-    for (std::uint32_t frame = interval; frame < window; frame += interval) ++count;
+    for (std::uint32_t frame = start + interval; frame < window; frame += interval) ++count;
     return count;
 }
 

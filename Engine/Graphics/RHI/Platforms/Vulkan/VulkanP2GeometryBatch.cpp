@@ -43,6 +43,9 @@ bool VulkanDevice::SubmitGeometryCopyBatch(const P2GeometryCopyDesc* copies, u32
         VulkanDevice* device = nullptr;
         VkBuffer staging = VK_NULL_HANDLE;
         VmaAllocation alloc = nullptr;
+        bool borrowedFromRing = false;
+        u32 borrowedPoolIndex = UINT32_MAX;
+        u64 transientBytes = 0;
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
@@ -50,9 +53,21 @@ bool VulkanDevice::SubmitGeometryCopyBatch(const P2GeometryCopyDesc* copies, u32
         void Destroy() {
             if (!device) return;
             VkDevice dev = device->GetNativeDevice();
+            bool confirmedIdle = !gpuLive;
             if (gpuLive) {
-                vkQueueWaitIdle(device->GetGraphicsQueue());
-                gpuLive = false;
+                confirmedIdle = (vkQueueWaitIdle(device->GetGraphicsQueue()) == VK_SUCCESS);
+                gpuLive = !confirmedIdle;
+            }
+            if (borrowedFromRing) {
+                device->GetStagingAllocator().ReleaseIdlePoolSlice(borrowedPoolIndex, confirmedIdle);
+                borrowedFromRing = false;
+                borrowedPoolIndex = UINT32_MAX;
+                staging = VK_NULL_HANDLE;
+                alloc = nullptr;
+            }
+            if (!confirmedIdle) {
+                // Never destroy Vulkan objects whose GPU completion is unconfirmed.
+                return;
             }
             if (cmd != VK_NULL_HANDLE && pool != VK_NULL_HANDLE) {
                 vkFreeCommandBuffers(dev, pool, 1, &cmd);
@@ -64,6 +79,10 @@ bool VulkanDevice::SubmitGeometryCopyBatch(const P2GeometryCopyDesc* copies, u32
             fence = VK_NULL_HANDLE;
             if (staging != VK_NULL_HANDLE || alloc) {
                 vmaDestroyBuffer(device->GetVmaAllocator(), staging, alloc);
+                if (transientBytes > 0) {
+                    device->GetStagingAllocator().NoteTransientStagingFree(transientBytes);
+                    transientBytes = 0;
+                }
             }
             staging = VK_NULL_HANDLE;
             alloc = nullptr;
@@ -88,28 +107,39 @@ bool VulkanDevice::SubmitGeometryCopyBatch(const P2GeometryCopyDesc* copies, u32
     VmaAllocator allocator = GetVmaAllocator();
     if (allocator == VK_NULL_HANDLE || GetGraphicsQueueFamily() == UINT32_MAX) return false;
 
-    VkBufferCreateInfo stagingCI{};
-    stagingCI.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    stagingCI.size = total;
-    stagingCI.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    stagingCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VmaAllocationCreateInfo stagingACI{};
-    stagingACI.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-                       VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    stagingACI.usage = VMA_MEMORY_USAGE_AUTO;
-    VmaAllocationInfo stagingInfo{};
-    if (vmaCreateBuffer(allocator, &stagingCI, &stagingACI, &scratch.staging, &scratch.alloc,
-                        &stagingInfo) != VK_SUCCESS ||
-        !stagingInfo.pMappedData) {
-        return false;
+    void* stagingMapped = nullptr;
+    if (stagingAllocator_.BorrowIdlePoolSlice(total, scratch.staging, scratch.alloc,
+                                              stagingMapped, scratch.borrowedPoolIndex)) {
+        scratch.borrowedFromRing = true;
+    } else {
+        VkBufferCreateInfo stagingCI{};
+        stagingCI.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        stagingCI.size = total;
+        stagingCI.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        stagingCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo stagingACI{};
+        stagingACI.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                           VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        stagingACI.usage = VMA_MEMORY_USAGE_AUTO;
+        VmaAllocationInfo stagingInfo{};
+        if (vmaCreateBuffer(allocator, &stagingCI, &stagingACI, &scratch.staging, &scratch.alloc,
+                            &stagingInfo) != VK_SUCCESS ||
+            !stagingInfo.pMappedData) {
+            return false;
+        }
+        stagingMapped = stagingInfo.pMappedData;
+        scratch.transientBytes = total;
+        stagingAllocator_.NoteTransientStagingAlloc(total);
     }
     u64 cursor = 0;
     for (u32 i = 0; i < count; ++i) {
-        std::memcpy(static_cast<u8*>(stagingInfo.pMappedData) + cursor, copies[i].src,
+        std::memcpy(static_cast<u8*>(stagingMapped) + cursor, copies[i].src,
                     static_cast<size_t>(copies[i].size));
         cursor += copies[i].size;
     }
-    if (vmaFlushAllocation(allocator, scratch.alloc, 0, total) != VK_SUCCESS) return false;
+    const u64 atom = nonCoherentAtomSize_ ? nonCoherentAtomSize_ : 256u;
+    const u64 flushBytes = ((total + atom - 1) / atom) * atom;
+    if (vmaFlushAllocation(allocator, scratch.alloc, 0, flushBytes) != VK_SUCCESS) return false;
 
     VkCommandPoolCreateInfo pci{};
     pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -173,6 +203,13 @@ bool VulkanDevice::SubmitGeometryCopyBatch(const P2GeometryCopyDesc* copies, u32
             << "[P2GeometryBatch] timeline complete skipped ticket=" << ticket
             << " submitted=" << GraphicsTimeline().Submitted() << std::endl;
     }
+    PRIMAL_LOG_STREAM(Info, "RHI")
+        << "[VulkanStagingAllocator] batch_complete borrowed_ring=" << (scratch.borrowedFromRing ? 1 : 0)
+        << " batch_bytes=" << total
+        << " staging_total_bytes=" << stagingAllocator_.GetTotalAllocatedBytes()
+        << " staging_high_water_bytes=" << stagingAllocator_.GetHighWaterBytes()
+        << " staging_physical_peak_bytes=" << stagingAllocator_.GetPhysicalPeakBytes()
+        << std::endl;
     outTicket = ticket;
     return true;
 }

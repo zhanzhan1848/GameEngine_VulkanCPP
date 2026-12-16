@@ -100,6 +100,50 @@ class TestP2WindowsReceipt(unittest.TestCase):
             self.assertEqual(by_name["p2_non_coherent_status"]["status"], "ok")
             self.assertEqual(by_name["p2_non_coherent_status"]["value"], 1.0)
 
+    def test_receipt_fails_when_physical_peak_exceeds_32mib_despite_32mib_ring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ctest-summary.json").write_text(json.dumps({
+                "tests": {n: True for n in win._REQUIRED_TESTS}
+            }), encoding="utf-8")
+            for n in win._REQUIRED_TESTS:
+                (root / f"{n}.log").write_text(
+                    f"{n} Passed\n"
+                    f"[VulkanStagingAllocator] staging_total_bytes={32 * 1024 * 1024} "
+                    f"staging_physical_peak_bytes={38 * 1024 * 1024}\n",
+                    encoding="utf-8",
+                )
+            probe = root / "probe.txt"
+            probe.write_text(
+                "[VulkanDevice] Picked physical device: NVIDIA GeForce GTX 1060 6GB\nDriver: NVIDIA\n",
+                encoding="utf-8",
+            )
+            receipt = win.build_receipt(sha="a" * 40, results_dir=root, probe_path=probe)
+            self.assertEqual(receipt["status"], "failed")
+            self.assertTrue(receipt["budget_exceeded"])
+
+    def test_receipt_fails_on_non_coherent_allocation_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ctest-summary.json").write_text(json.dumps({
+                "tests": {n: True for n in win._REQUIRED_TESTS}
+            }), encoding="utf-8")
+            for n in win._REQUIRED_TESTS:
+                (root / f"{n}.log").write_text(
+                    f"{n} Passed\n"
+                    f"[P2NonCoherent] status=allocation_failed non_coherent_heap_count=1 memory_property_flags=0x0\n",
+                    encoding="utf-8",
+                )
+            probe = root / "probe.txt"
+            probe.write_text(
+                "[VulkanDevice] Picked physical device: NVIDIA GeForce GTX 1060 6GB\nDriver: NVIDIA\n",
+                encoding="utf-8",
+            )
+            receipt = win.build_receipt(sha="a" * 40, results_dir=root, probe_path=probe)
+            self.assertEqual(receipt["status"], "failed")
+            by_name = {m["metric"]: m for m in receipt["metrics"]}
+            self.assertEqual(by_name["p2_non_coherent_status"]["status"], "invalid_sample")
+
     def test_receipt_fails_on_missing_test(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

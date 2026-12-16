@@ -122,7 +122,7 @@ public:
 
     StreamProofResult Trigger(u32 frame, bool readback) {
         StreamProofResult result{};
-        if (!PollInFlight()) {
+        if (!PollInFlight(frame)) {
             result.skipped = true;
             result.ok = true;
             PRIMAL_LOG_STREAM(Info, "Render")
@@ -221,6 +221,8 @@ public:
         const u64 after = device_->GraphicsTimeline().Submitted();
         inFlight_ = true;
         pendingPoolTicket_ = poolReport.poolTicket;
+        pendingSubmitTicket_ = after;
+        pendingSubmitFrame_ = frame;
         result.proof.ticket = after;
         result.proof.generation = upload.resourceGeneration;
         result.proof.offset = 0;
@@ -240,6 +242,7 @@ public:
             if (!cmd->WaitForCompletion() || !MatchReadback(sentinel, result.pixelR)) {
                 pool_.AdvanceCompletedTicket(pendingPoolTicket_, false);
                 inFlight_ = false;
+                pendingSubmitTicket_ = 0;
                 return result;
             }
             pool_.AdvanceCompletedTicket(pendingPoolTicket_, true);
@@ -247,9 +250,20 @@ public:
             inFlight_ = false;
             cmd->Reset();
             result.pixelMatched = true;
+            PRIMAL_LOG_STREAM(Info, "Render")
+                << "[P2StreamDrawComplete] ticket=" << pendingSubmitTicket_
+                << " pool_ticket=" << pendingPoolTicket_
+                << " submit_frame=" << pendingSubmitFrame_
+                << " complete_frame=" << frame
+                << " completed=1 readback=1 guard_ok=1 pixel_matched=1" << std::endl;
+            pendingSubmitTicket_ = 0;
         }
         result.ok = true;
         return result;
+    }
+
+    void PollProgress(u32 frame) {
+        PollInFlight(frame);
     }
 
     void Release() {
@@ -259,9 +273,16 @@ public:
                 if (cmd->WaitForCompletion() && pendingPoolTicket_) {
                     pool_.AdvanceCompletedTicket(pendingPoolTicket_, true);
                     pool_.ReclaimReadyPages();
+                    PRIMAL_LOG_STREAM(Info, "Render")
+                        << "[P2StreamDrawComplete] ticket=" << pendingSubmitTicket_
+                        << " pool_ticket=" << pendingPoolTicket_
+                        << " submit_frame=" << pendingSubmitFrame_
+                        << " complete_frame=shutdown"
+                        << " completed=1 readback=0 guard_ok=unobserved pixel_matched=unobserved" << std::endl;
                 }
             }
             inFlight_ = false;
+            pendingSubmitTicket_ = 0;
         }
         if (mesh_) {
             mesh_->Destroy(device_);
@@ -300,14 +321,21 @@ public:
     }
 
 private:
-    bool PollInFlight() {
+    bool PollInFlight(u32 currentFrame) {
         if (!inFlight_ || cmd_ == handles::INVALID_COMMAND_BUFFER) return true;
         VulkanCommandBuffer* cmd = device_->GetCommandBuffer(cmd_);
         if (!cmd) return false;
         if (!cmd->IsSubmitFinished()) return false;
         pool_.AdvanceCompletedTicket(pendingPoolTicket_, true);
         pool_.ReclaimReadyPages();
+        PRIMAL_LOG_STREAM(Info, "Render")
+            << "[P2StreamDrawComplete] ticket=" << pendingSubmitTicket_
+            << " pool_ticket=" << pendingPoolTicket_
+            << " submit_frame=" << pendingSubmitFrame_
+            << " complete_frame=" << currentFrame
+            << " completed=1 readback=0 guard_ok=unobserved pixel_matched=unobserved" << std::endl;
         inFlight_ = false;
+        pendingSubmitTicket_ = 0;
         cmd->Reset();
         return true;
     }
@@ -439,6 +467,8 @@ private:
     ResourceHandle readback_ = handles::INVALID_RESOURCE;
     std::vector<u8> payload_;
     u64 pendingPoolTicket_ = 0;
+    u64 pendingSubmitTicket_ = 0;
+    u32 pendingSubmitFrame_ = 0;
     bool ready_ = false;
     bool drawn_ = false;
     bool inFlight_ = false;
@@ -457,22 +487,33 @@ bool StreamDrawEnabled() {
     return EnvOn("PRIMAL_P2_STREAM_DRAW") || EnvOn("PRIMAL_P2_DENSE_STREAM");
 }
 
+u32 EnvU32Or(const char* name, u32 fallback) {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return fallback;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(v, &end, 10);
+    if (!end || end == v || *end != '\0' || parsed > 100000ul) return fallback;
+    return static_cast<u32>(parsed);
+}
+
 void Tick(VulkanDevice& device, u32 frame) {
     if (!StreamDrawEnabled()) return;
+    const u32 interval = p2_upload::QueryFeatures().denseStreamInterval;
+    const u32 start = EnvU32Or("PRIMAL_P2_DENSE_STREAM_START", 0u);
+    const u32 window = EnvU32Or("PRIMAL_P2_DENSE_STREAM_WINDOW", p2_upload::kDenseStreamWindow);
     if (!g_loggedSchedule) {
-        const u32 interval = p2_upload::QueryFeatures().denseStreamInterval;
-        const u32 triggers = p2_upload::CountDenseStreamTriggers(interval, p2_upload::kDenseStreamWindow);
+        const u32 triggers = p2_upload::CountDenseStreamTriggers(interval, window, start);
         PRIMAL_LOG_STREAM(Info, "Render")
-            << "[P2StreamDraw] schedule window=" << p2_upload::kDenseStreamWindow
+            << "[P2StreamDraw] schedule start=" << start << " window=" << window
             << " interval=" << interval << " triggers=" << triggers
             << " consumer=RenderMesh::Draw" << std::endl;
         g_loggedSchedule = true;
     }
-    if (!p2_upload::IsDenseStreamTrigger(frame, p2_upload::QueryFeatures().denseStreamInterval,
-                                         p2_upload::kDenseStreamWindow)) {
+    auto*& slot = Slot();
+    if (slot) slot->PollProgress(frame);
+    if (!p2_upload::IsDenseStreamTrigger(frame, interval, window, start)) {
         return;
     }
-    auto*& slot = Slot();
     if (!slot) slot = new StreamDrawer(device);
     slot->Trigger(frame, EnvOn("PRIMAL_P2_STREAM_READBACK"));
 }

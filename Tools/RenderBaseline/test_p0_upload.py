@@ -197,6 +197,22 @@ class TestUpload(unittest.TestCase):
             audit.validate(row, CONTROL, "Fixture GPU")
         audit.staging(pair(), CONTROL)
 
+    def test_staging_6gb_discrete_8mib_ring(self):
+        rows = pair()
+        a, b = 16384, 4 * audit.MIB
+        for force, row in enumerate(rows):
+            spare = force * 4 * audit.MIB
+            row.update(capacity_bytes=8 * audit.MIB, reserved_bytes=spare,
+                       high_water_bytes=spare + a + (1 - force) * b)
+            row["ring"]["staging"] = allocations(1, 8 * audit.MIB, 1)
+            audit.validate(row, CONTROL, "Fixture GPU")
+        audit.staging(rows, CONTROL)
+        bad = pair()
+        bad[0]["capacity_bytes"] = 12 * audit.MIB
+        bad[0]["ring"]["staging"] = allocations(1, 12 * audit.MIB, 1)
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            audit.staging(bad, CONTROL)
+
     def test_failures(self):
         for key, value in (("errors", 1), ("hang_diag", 1), ("device_type", 4), ("driver_version", 5),
                            ("budget_reason", ""), ("wall_ns", 2), ("vma_block_bytes", 0)):

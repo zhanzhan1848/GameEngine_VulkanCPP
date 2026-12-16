@@ -465,8 +465,16 @@ TestResult TestStagingBudgetPolicy() {
     std::cout << "[VulkanStagingAllocator] staging_total_bytes=" << staging.GetTotalAllocatedBytes()
               << " staging_pool_bytes=" << staging.GetPoolCapacity()
               << " staging_high_water_bytes=" << staging.GetHighWaterBytes()
+              << " staging_physical_peak_bytes=" << staging.GetPhysicalPeakBytes()
               << " discrete_gpu=" << (fx.vk->IsDiscreteGpu() ? 1 : 0)
               << " device_local_bytes=" << fx.vk->GetDeviceLocalHeapBytes() << std::endl;
+    TEST_ASSERT(staging.GetPhysicalPeakBytes() >= staging.GetTotalAllocatedBytes(),
+                "physical peak includes resident pool bytes");
+    if (fx.vk->IsDiscreteGpu() && fx.vk->GetDeviceLocalHeapBytes() <= VulkanStagingAllocator::DISCRETE_6GB_VRAM_THRESHOLD) {
+        TEST_ASSERT(staging.GetPhysicalPeakBytes() <= 32ULL * kMiB, "6 GB discrete physical staging peak <= 32 MiB");
+    } else {
+        TEST_ASSERT(staging.GetPhysicalPeakBytes() <= 64ULL * kMiB, "desktop physical staging peak <= 64 MiB");
+    }
     return TestResult::Passed;
 }
 
@@ -479,7 +487,12 @@ TestResult TestNonCoherentFlushProbe() {
 
     VulkanStagingAllocator::NonCoherentProbeResult probe{};
     const bool ok = fx.vk->GetStagingAllocator().RunNonCoherentFlushProbe(
-        fx.vk->GetNativePhysicalDevice(), probe);
+        fx.vk->GetNativePhysicalDevice(), probe, /*simulateWaitTimeout=*/false);
+    if (probe.allocationFailed) {
+        std::cout << "[P2NonCoherent] status=allocation_failed non_coherent_heap_count="
+                  << probe.nonCoherentHeapCount << " memory_property_flags=0x0" << std::endl;
+        TEST_ASSERT(false, "non-coherent heap exists but allocation failed (must not misclassify as unavailable)");
+    }
     TEST_ASSERT(ok, "non-coherent flush probe execution succeeded");
 
     if (probe.unavailable) {
@@ -501,6 +514,28 @@ TestResult TestNonCoherentFlushProbe() {
     return TestResult::Passed;
 }
 
+// ============================================================================
+// Case 6: P2 Probe Wait-Timeout Quarantine Fault Injection (No In-Flight UAF)
+// ============================================================================
+TestResult TestNonCoherentTimeoutQuarantine() {
+    DeviceFixture fx;
+    TEST_ASSERT(fx.Init(), "Vulkan device init");
+    auto& staging = fx.vk->GetStagingAllocator();
+    TEST_ASSERT(staging.GetQuarantinedCount() == 0, "clean quarantine before fault");
+
+    VulkanStagingAllocator::NonCoherentProbeResult probe{};
+    const bool ok = staging.RunNonCoherentFlushProbe(
+        fx.vk->GetNativePhysicalDevice(), probe, /*simulateWaitTimeout=*/true);
+    TEST_ASSERT(!ok, "simulated wait timeout must fail probe");
+    TEST_ASSERT(probe.waitTimedOut && probe.quarantined, "timeout must quarantine in-flight resources");
+    TEST_ASSERT(staging.GetQuarantinedCount() == 1, "in-flight probe resources held in quarantine");
+    TEST_ASSERT(staging.DrainQuarantinedAfterDeviceIdle(), "confirmed device idle drains quarantine");
+    TEST_ASSERT(staging.GetQuarantinedCount() == 0, "quarantine empty after confirmed idle");
+    std::cout << "[P2NonCoherentQuarantine] status=verified quarantined_before_idle=1 drained_after_idle=1"
+              << std::endl;
+    return TestResult::Passed;
+}
+
 void RegisterVulkanStagingUploadTests() {
     auto suite = std::make_shared<TestSuite>("VulkanStagingUploadTests");
     suite->AddTestCase(TestCase("RollingGradient300Frames",   TestRollingGradient300Frames));
@@ -508,6 +543,7 @@ void RegisterVulkanStagingUploadTests() {
     suite->AddTestCase(TestCase("FlushBlockingNoFrameContext", TestFlushBlockingNoFrameContext));
     suite->AddTestCase(TestCase("StagingBudgetPolicy",        TestStagingBudgetPolicy));
     suite->AddTestCase(TestCase("NonCoherentFlushProbe",      TestNonCoherentFlushProbe));
+    suite->AddTestCase(TestCase("NonCoherentTimeoutQuarantine", TestNonCoherentTimeoutQuarantine));
     if (upload_audit::Requested())
         suite->AddTestCase(TestCase("AuditUploadPair", TestAuditUploadPair));
     TestRunner::RegisterTestSuite(suite);

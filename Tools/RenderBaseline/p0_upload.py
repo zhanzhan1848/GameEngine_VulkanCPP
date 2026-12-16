@@ -266,13 +266,16 @@ def ring_controls(controls):
     for forced, row in controls:
         ring, fallback = row["ring"], row["fallback"]
         prefix, big = 64 * 64 * 4, 4 * MIB
-        reserve = 12 * MIB * forced
+        # Desktop uses 16 MiB per frame pool (64 MiB ring); 6 GB discrete GPUs use 8 MiB (32 MiB ring).
+        cap = number(row, "capacity_bytes")
+        require(cap in (8 * MIB, 16 * MIB), "unexpected staging ring capacity tier")
+        reserve = (cap - big) * forced
         timed = sum(g[k]["ns"] for g in (ring, fallback) for k in STEPS)
         require(0 < timed <= number(row, "fixture_upload_ns") <= number(row, "wall_ns"),
                 "readback and upload windows not separated")
         require(tuple(number(row, key) for key in ("capacity_bytes", "reserved_bytes", "high_water_bytes",
                                                    "overflows", "pending_before_flush")) ==
-                (16*MIB, reserve, reserve + prefix + (1-forced)*big, forced, forced), "ring pressure mismatch")
+                (cap, reserve, reserve + prefix + (1-forced)*big, forced, forced), "ring pressure mismatch")
         require((ring["requests"], ring["bytes"], fallback["requests"], fallback["bytes"]) ==
                 (2-forced, prefix+(1-forced)*big, forced, forced*big), "staging payload mismatch")
         small_bucket = dict(upper_log2_bytes=14, requests=1, bytes=prefix)

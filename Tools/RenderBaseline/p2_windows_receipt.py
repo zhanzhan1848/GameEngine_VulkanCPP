@@ -69,18 +69,23 @@ def non_coherent_evidence(text: str) -> bool:
 
 
 def parse_staging_budget_telemetry(text: str) -> Dict[str, Optional[int]]:
-    """Extract real allocated staging pool bytes & observed high-water bytes from logs."""
+    """Extract real allocated staging pool bytes, ring high-water, and physical peak bytes."""
     allocated: Optional[int] = None
     high_water: Optional[int] = None
+    physical_peak: Optional[int] = None
     for m in re.finditer(r"staging_total_bytes=(\d+)", text):
         val = int(m.group(1))
         allocated = val if allocated is None else max(allocated, val)
     for m in re.finditer(r"staging_high_water_bytes=(\d+)", text):
         val = int(m.group(1))
         high_water = val if high_water is None else max(high_water, val)
+    for m in re.finditer(r"staging_physical_peak_bytes=(\d+)", text):
+        val = int(m.group(1))
+        physical_peak = val if physical_peak is None else max(physical_peak, val)
     return {
         "staging_allocated_bytes": allocated,
         "staging_high_water_bytes": high_water,
+        "staging_physical_peak_bytes": physical_peak,
     }
 
 
@@ -156,12 +161,17 @@ def build_receipt(
     ) or (
         staging_telemetry["staging_high_water_bytes"] is not None
         and staging_telemetry["staging_high_water_bytes"] > budget_bytes
+    ) or (
+        staging_telemetry["staging_physical_peak_bytes"] is not None
+        and staging_telemetry["staging_physical_peak_bytes"] > budget_bytes
     )
 
+    nc_probe_failed = nc_probe.get("status") in ("allocation_failed", "quarantined", "failed")
     failed = [n for n, ok in tests.items() if not ok]
     hardware_ok = (
         not failed
         and not budget_exceeded
+        and not nc_probe_failed
         and adapter_info["adapter"] not in ("", "unknown", "pending_hardware")
     )
 
@@ -254,9 +264,13 @@ def build_receipt(
     ]
     if not have_nc or "pending_non_coherent" in pending:
         nc_status = (
-            MetricStatus.UNSUPPORTED
-            if nc_probe.get("status") == "unavailable"
-            else MetricStatus.NOT_INSTRUMENTED
+            MetricStatus.INVALID_SAMPLE
+            if nc_probe_failed
+            else (
+                MetricStatus.UNSUPPORTED
+                if nc_probe.get("status") == "unavailable"
+                else MetricStatus.NOT_INSTRUMENTED
+            )
         )
         metrics.append(build_metric(
             metric="p2_non_coherent_status",
@@ -267,9 +281,13 @@ def build_receipt(
             value=0.0,
             status=nc_status,
             reason=(
-                f"non_coherent_heap_unavailable (heaps={nc_probe.get('non_coherent_heap_count')})"
-                if nc_status == MetricStatus.UNSUPPORTED
-                else "pending_non_coherent"
+                f"non_coherent_probe_{nc_probe.get('status')}"
+                if nc_probe_failed
+                else (
+                    f"non_coherent_heap_unavailable (heaps={nc_probe.get('non_coherent_heap_count')})"
+                    if nc_status == MetricStatus.UNSUPPORTED
+                    else "pending_non_coherent"
+                )
             ),
         ))
     else:

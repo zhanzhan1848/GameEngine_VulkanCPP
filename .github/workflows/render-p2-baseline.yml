@@ -246,6 +246,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Initialize required submodules (exclude VHACD)
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --recursive --depth 1 -- ':(exclude)third_party/VHACD'
 
       - name: Dry-run dual-tree + A-group + fault inject + matrix
         env:
