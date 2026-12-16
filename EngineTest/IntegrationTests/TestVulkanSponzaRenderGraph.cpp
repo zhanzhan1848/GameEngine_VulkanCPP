@@ -2835,9 +2835,9 @@ void TestVulkanSponzaRenderGraph::Run() {
     static const bool graphCpuQosReady = [] {
         if (!EnvEnabled("PRIMAL_RG_CPU_TIMING") || !EnvEnabled("PRIMAL_RG_CPU_BENCHMARK_QOS")) return true;
 
-        // Use the same explicit render-thread QoS in both benchmark arms.
-        // This is a scheduler request and does not set core affinity.
-        constexpr auto requested = QOS_CLASS_USER_INITIATED;
+        // This benchmark measures the foreground thread encoding an interactive frame.
+        // Request the same QoS in both arms without setting core affinity.
+        constexpr auto requested = QOS_CLASS_USER_INTERACTIVE;
         const int error = pthread_set_qos_class_self_np(requested, 0);
         qos_class_t effective = QOS_CLASS_UNSPECIFIED;
         int priority = 0;
@@ -2848,7 +2848,7 @@ void TestVulkanSponzaRenderGraph::Run() {
                 << " relative_priority=" << priority;
             return false;
         }
-        PRIMAL_LOG_STREAM(Info, "Render") << "[RG_CPU_QOS] effective=user_initiated relative_priority=0";
+        PRIMAL_LOG_STREAM(Info, "Render") << "[RG_CPU_QOS] effective=user_interactive relative_priority=0";
         return true;
     }();
     if (!graphCpuQosReady) std::_Exit(7);
