@@ -113,10 +113,21 @@ jobs:
           $rc = $LASTEXITCODE
           $result | Out-File $buildLog -Encoding utf8
           if ($rc -ne 0) { Get-Content $buildLog -Tail 100; exit $rc }
+      - name: Verify generated D3D12 shaders
+        run: |
+          python -B scripts/build_d3d12_shaders.py --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($file in 'DeferredLighting.vert.cso','DeferredLighting.frag.cso') {
+            if (-not (Test-Path -LiteralPath "EngineTest/shaders/d3d12/Forward/$file")) {
+              throw "Missing required D3D12 shader mirror $file"
+            }
+          }
       - name: Run D3D12 production graphs with both SSAO paths
         env:
           RHI_TEST_PLATFORM: d3d12
           PRIMAL_P1_D3D12_SCENE: '1'
+          PRIMAL_D3D12_VALIDATION: '1'
+          PRIMAL_D3D12_ERROR_LOG: '1'
           PRIMAL_P1_SC: '0'
           PRIMAL_P1_NANITE: '0'
           PRIMAL_P2_GEOMETRY_BATCH: '0'
@@ -148,14 +159,26 @@ jobs:
             $env:PRIMAL_P0_RG_TRACE = Join-Path $out 'graph.jsonl'
             $env:SPONZA_CAPTURE_FRAME = '10'
             $env:SPONZA_CAPTURE = Join-Path $out 'frame.ppm'
-            $proc = Start-Process -FilePath $exe.FullName -WorkingDirectory $exe.DirectoryName -PassThru `
-                -RedirectStandardOutput "$out/stdout.log" -RedirectStandardError "$out/stderr.log"
-            if (-not $proc.WaitForExit(240000)) { $proc.Kill(); throw "D3D12 Sponza $mode timed out" }
-            if ($proc.ExitCode -ne 0) { Get-Content "$out/stderr.log" -Tail 70; exit $proc.ExitCode }
+            # Keep the repository root as cwd for the host's relative DXIL lookups.
             $log = "$out/run.log"
-            $lines = @((Get-Content "$out/stdout.log")) + @((Get-Content "$out/stderr.log"))
-            [IO.File]::WriteAllLines($log, [string[]]$lines, [Text.UTF8Encoding]::new($false))
-            if (Select-String -LiteralPath $log -Pattern 'D3D12 ERROR|\[D3D12Validation\].*ERROR|DXGI_ERROR_DEVICE_|device removed') { throw 'D3D12 validation or device failure' }
+            $runner = @'
+          import pathlib
+          import subprocess
+          import sys
+
+          with pathlib.Path(sys.argv[2]).open("wb") as log:
+              result = subprocess.run([sys.argv[1]], stdout=log, stderr=subprocess.STDOUT, timeout=240)
+          if result.returncode:
+              raise SystemExit(f"D3D12 Sponza host exited with code {result.returncode}")
+          '@
+            & python -B -c $runner $exe.FullName $log
+            if ($LASTEXITCODE -ne 0) { Get-Content -LiteralPath $log -Tail 70; exit 1 }
+            $cleanExit = '[SponzaRun] SPONZA_MAX_FRAMES=20 reached'
+            if (-not (Select-String -LiteralPath $log -SimpleMatch -Pattern $cleanExit -Quiet)) {
+              throw "D3D12 Sponza did not render all 20 frames for mode $mode"
+            }
+            & python -B -c "import json, pathlib, sys; from Tools.RenderBaseline.run_p1_native import d3d12_validation; print(json.dumps(d3d12_validation(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace'))))" $log | Set-Content "$out/validation.json" -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $flags = if ($mode -eq '1') { @('--candidate','--run-log',$log) } else { @() }
             & python -B Tools/RenderBaseline/check_p3.py replay "$out/graph.jsonl" --entry rwcb @flags | Set-Content "$out/replay.json" -Encoding utf8
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
