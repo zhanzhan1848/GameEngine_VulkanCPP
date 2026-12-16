@@ -22,11 +22,29 @@ jobs:
         shell: powershell
         working-directory: p3
     steps:
-      - uses: actions/checkout@v4
-        with:
-          clean: false
-          persist-credentials: false
-          path: p3
+      - name: Check out the exact candidate without cleaning the shared runner
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checkout = Join-Path $env:GITHUB_WORKSPACE 'p3'
+          if (-not (Test-Path (Join-Path $checkout '.git'))) {
+            git init $checkout
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git -C $checkout config core.longpaths true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          for ($attempt = 1; $attempt -le 3; ++$attempt) {
+            git -C $checkout -c http.version=HTTP/1.1 fetch --depth=1 --no-tags $url $env:GITHUB_SHA
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { exit $LASTEXITCODE }
+            Start-Sleep -Seconds 5
+          }
+          git -C $checkout checkout --detach $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((git -C $checkout rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) {
+            throw 'Windows checkout does not match the workflow candidate'
+          }
       - name: Prepare isolated build and signed inputs
         run: |
           $ErrorActionPreference = 'Stop'
