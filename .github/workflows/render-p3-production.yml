@@ -139,6 +139,7 @@ jobs:
           PRIMAL_D3D12_VALIDATION: '1'
           PRIMAL_D3D12_ERROR_LOG: '1'
           PRIMAL_RG_TIMESTAMPS: '1'
+          PRIMAL_FRAME_TIMING: '1'
           PRIMAL_P1_SC: '0'
           PRIMAL_P1_NANITE: '0'
           PRIMAL_P2_GEOMETRY_BATCH: '0'
@@ -189,7 +190,8 @@ jobs:
             if (-not (Select-String -LiteralPath $log -SimpleMatch -Pattern $cleanExit -Quiet)) {
               throw "D3D12 Sponza did not render all 20 frames for mode $mode"
             }
-            if (-not (Select-String -LiteralPath $log -SimpleMatch -Pattern '[RG-TSdbg] readOk=1' -Quiet)) {
+            $querySample = '^\[FRAME_TIMING\].* gpu_fresh=(?:1|true) gpu_read_ok=(?:1|true) '
+            if (-not (Select-String -LiteralPath $log -Pattern $querySample -Quiet)) {
               throw "D3D12 Sponza did not read back a complete graph timestamp range for mode $mode"
             }
             & python -B -c "import json, pathlib, sys; from Tools.RenderBaseline.run_p1_native import d3d12_validation; print(json.dumps(d3d12_validation(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace'))))" $log | Set-Content "$out/validation.json" -Encoding utf8
