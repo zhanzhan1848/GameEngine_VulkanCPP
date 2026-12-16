@@ -2839,11 +2839,13 @@ void TestVulkanSponzaRenderGraph::Run() {
         // This is a scheduler request and does not set core affinity.
         constexpr auto requested = QOS_CLASS_USER_INITIATED;
         const int error = pthread_set_qos_class_self_np(requested, 0);
+        qos_class_t effective = QOS_CLASS_UNSPECIFIED;
         int priority = 0;
-        const auto effective = pthread_get_qos_class_np(pthread_self(), &priority);
-        if (error || effective != requested || priority != 0) {
+        const int queryError = pthread_get_qos_class_np(pthread_self(), &effective, &priority);
+        if (error || queryError || effective != requested || priority != 0) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[RG_CPU_QOS] setup failed error=" << error
-                << " effective=" << static_cast<int>(effective) << " relative_priority=" << priority;
+                << " query_error=" << queryError << " effective=" << static_cast<int>(effective)
+                << " relative_priority=" << priority;
             return false;
         }
         PRIMAL_LOG_STREAM(Info, "Render") << "[RG_CPU_QOS] effective=user_initiated relative_priority=0";
