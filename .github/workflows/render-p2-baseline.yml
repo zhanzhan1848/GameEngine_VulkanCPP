@@ -276,10 +276,12 @@ jobs:
           print("p2_matrix_dry_run_passed")
           PY
 
-      # CPU P2.1/P2.2/P2.3 gates: pure C++20 RHI Core unit tests (no Vulkan/X11 dependency).
+      # CPU P2.1/P2.2/P2.3 gates: pure C++20 RHI Core unit tests (PlatformTypes.h needs X11/Xlib.h on Linux).
       - name: Build and run UnitP2GeometryPagePool, UnitP2GeometryLoadBatch, and UnitP2DynamicUbo
         run: |
           set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev
           OUT="$RUNNER_TEMP/p2-cpu-tests"
           mkdir -p "$OUT"
           P2_SRCS=(
