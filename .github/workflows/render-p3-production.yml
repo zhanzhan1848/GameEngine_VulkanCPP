@@ -75,11 +75,11 @@ jobs:
           Copy-Item -LiteralPath $sdf -Destination "$out/Sponza_global_sdf.v3.cache"
           "P3_ASSETS=$assets" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           git rev-parse HEAD | Out-File "$out/commit.txt" -Encoding utf8
+      - name: Set up the pinned WGSL compiler
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
       - name: Build the D3D12 and Vulkan production host
         run: |
           $ErrorActionPreference = 'Stop'
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/build_vulkan_shaders.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $flags = @("-DPRIMAL_NAGA=$($env:PRIMAL_CI_NAGA -replace '\\','/')")
