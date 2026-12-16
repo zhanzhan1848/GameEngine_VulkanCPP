@@ -131,9 +131,15 @@ bool D3D12QueryPool::ResolvePending(ID3D12GraphicsCommandList* cmdList, u64 fram
     const D3D12_QUERY_TYPE qt = (type_ == QueryType::Timestamp)
                                     ? D3D12_QUERY_TYPE_TIMESTAMP
                                     : D3D12_QUERY_TYPE_OCCLUSION;
-    cmdList->ResolveQueryData(
-        queryHeap_.Get(), qt, first, count,
-        readbackBuffer_.Get(), static_cast<UINT64>(first) * sizeof(u64));
+    u32 cursor = first;
+    u32 begin = 0;
+    u32 length = 0;
+    while (tracker_.FindPendingResolveRange(cursor, begin, length)) {
+        cmdList->ResolveQueryData(
+            queryHeap_.Get(), qt, begin, length,
+            readbackBuffer_.Get(), static_cast<UINT64>(begin) * sizeof(u64));
+        cursor = begin + length;
+    }
     return tracker_.MarkResolved(first, count, frameId, fenceTarget);
 }
 

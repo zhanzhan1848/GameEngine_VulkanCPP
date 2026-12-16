@@ -66,9 +66,17 @@ bool D3D12TimestampTracker::ComputePendingResolveRange(u32& outFirst, u32& outCo
     return true;
 }
 
+bool D3D12TimestampTracker::FindPendingResolveRange(u32 cursor, u32& first, u32& count) const {
+    while (cursor < capacity_ && !writtenMask_[cursor]) ++cursor;
+    first = cursor;
+    while (cursor < capacity_ && writtenMask_[cursor]) ++cursor;
+    count = cursor - first;
+    return count != 0;
+}
+
 bool D3D12TimestampTracker::MarkResolved(u32 firstQuery, u32 queryCount,
                                          u64 frameId, u64 fenceTarget) {
-    if (queryCount == 0 || firstQuery + queryCount > capacity_) return false;
+    if (firstQuery >= capacity_ || queryCount == 0 || queryCount > capacity_ - firstQuery) return false;
     lastResolve_.firstQuery = firstQuery;
     lastResolve_.queryCount = queryCount;
     lastResolve_.frameId = frameId;
@@ -80,7 +88,7 @@ bool D3D12TimestampTracker::MarkResolved(u32 firstQuery, u32 queryCount,
 D3D12TimestampStatus D3D12TimestampTracker::ValidateReadback(u32 firstQuery, u32 queryCount,
                                                              u64 expectedFrameId,
                                                              u64 completedFenceValue) const {
-    if (queryCount == 0 || firstQuery + queryCount > capacity_) {
+    if (firstQuery >= capacity_ || queryCount == 0 || queryCount > capacity_ - firstQuery) {
         return D3D12TimestampStatus::OutOfRange;
     }
     if (queueFrequencyHz_ == 0) {
@@ -92,6 +100,9 @@ D3D12TimestampStatus D3D12TimestampTracker::ValidateReadback(u32 firstQuery, u32
     if (firstQuery < lastResolve_.firstQuery ||
         (firstQuery + queryCount) > (lastResolve_.firstQuery + lastResolve_.queryCount)) {
         return D3D12TimestampStatus::OutOfRange;
+    }
+    for (u32 query = firstQuery; query < firstQuery + queryCount; ++query) {
+        if (!writtenMask_[query]) return D3D12TimestampStatus::NotResolved;
     }
     if (expectedFrameId != 0 && lastResolve_.frameId != 0 &&
         lastResolve_.frameId != expectedFrameId) {

@@ -56,6 +56,9 @@ public:
     /// 返回 false 表示本次无写入槽位。
     bool ComputePendingResolveRange(u32& outFirst, u32& outCount) const;
 
+    /// Find the next contiguous range of queries written at or after cursor.
+    bool FindPendingResolveRange(u32 cursor, u32& first, u32& count) const;
+
     /// 登记 ResolveQueryData 区间，并绑定原帧号与目标 fence 值。
     bool MarkResolved(u32 firstQuery, u32 queryCount, u64 frameId, u64 fenceTarget);
 

@@ -281,6 +281,8 @@ private:
     bool isRecording_ = false;                       // 设备 IsFrameRecording 镜像
     D3D12_CPU_DESCRIPTOR_HANDLE currentDsv_{};
     bool hasCurrentDsv_ = false;
+    QueryPoolHandle renderPassTimestampPool_{handles::INVALID_QUERY_POOL};
+    u32 renderPassEndTimestamp_{};
     primal::utl::vector<QueryPoolHandle> touchedTimestampPools_;
 };
 

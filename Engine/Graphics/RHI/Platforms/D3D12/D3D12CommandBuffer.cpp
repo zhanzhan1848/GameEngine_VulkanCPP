@@ -203,6 +203,7 @@ void D3D12CommandBufferImpl::ClearBindingMirrors() {
     computeRootSigSet_.Invalidate();
     hasCurrentDsv_ = false;
     descriptorHeapsBound_ = false;
+    renderPassTimestampPool_ = handles::INVALID_QUERY_POOL;
     touchedTimestampPools_.clear();
 }
 
@@ -638,6 +639,12 @@ void D3D12CommandBufferImpl::BeginRenderPass(const RenderPassDesc& desc) {
     EnsureDescriptorHeapsBound();
     UpdateStats(CommandType::BeginRenderPass);
 
+    renderPassTimestampPool_ = desc.enableTimestamp ? desc.timestampQueryPool : handles::INVALID_QUERY_POOL;
+    if (renderPassTimestampPool_ != handles::INVALID_QUERY_POOL) {
+        renderPassEndTimestamp_ = desc.endTimestampIndex;
+        WriteTimestamp(renderPassTimestampPool_, desc.beginTimestampIndex);
+    }
+
     // RTV/DSV 集合 + 附件状态收敛（tracker 幂等转换：同状态零 op）。
     D3D12_CPU_DESCRIPTOR_HANDLE rtvs[constants::MAX_RENDER_TARGETS];
     BOOL hasDepth = FALSE;
@@ -811,6 +818,10 @@ void D3D12CommandBufferImpl::BeginRenderPass(RenderPassHandle renderPass) {
 }
 
 void D3D12CommandBufferImpl::EndRenderPass() {
+    if (renderPassTimestampPool_ != handles::INVALID_QUERY_POOL) {
+        WriteTimestamp(renderPassTimestampPool_, renderPassEndTimestamp_);
+        renderPassTimestampPool_ = handles::INVALID_QUERY_POOL;
+    }
     UpdateStats(CommandType::EndRenderPass);
     hasCurrentDsv_ = false;
     // 附件结束态由调用方 InsertBarrier 驱动（tracker 已记录当前态）；

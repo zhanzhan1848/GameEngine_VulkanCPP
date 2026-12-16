@@ -30,6 +30,16 @@ TestResult TestD3D12TimestampHappyPath() {
     TEST_ASSERT(tracker.MarkResolved(first, count, /*frameId=*/101, /*fenceTarget=*/55),
                 "MarkResolved should succeed");
 
+    TEST_ASSERT(tracker.FindPendingResolveRange(0, first, count) && first == 2 && count == 2,
+                "Resolve only the first pair");
+    TEST_ASSERT(tracker.FindPendingResolveRange(4, first, count) && first == 8 && count == 2,
+                "Skip unwritten queries between the timestamp pairs");
+    TEST_ASSERT(!tracker.FindPendingResolveRange(10, first, count), "No writes after the final pair");
+    TEST_ASSERT(tracker.ValidateReadback(4, 1, 101, 55) == D3D12TimestampStatus::NotResolved,
+                "Unwritten queries cannot be read back");
+    TEST_ASSERT(tracker.ValidateReadback(8, 2, 101, 55) == D3D12TimestampStatus::Valid,
+                "Both resolved spans are readable");
+
     // fence 完成后读回：15000 ticks @ 10 MHz = 1.5 ms
     auto eval = tracker.EvaluateInterval(100000ULL, 115000ULL, 101, 55, 2, 3);
     TEST_ASSERT(eval.status == D3D12TimestampStatus::Valid, "Valid after fence completion");

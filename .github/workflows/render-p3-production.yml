@@ -7,6 +7,7 @@ on:
       - '.github/workflows/render-p3-production.yml'
       - 'Engine/Graphics/Lumen/SSAO/**'
       - 'Engine/Graphics/RenderGraph/**'
+      - 'Engine/Graphics/RHI/Platforms/D3D12/**'
       - 'Engine/Graphics/RenderPipeline/StandardRenderPipeline.*'
       - 'EngineTest/IntegrationTests/P3GBufferPressure.inl'
       - 'EngineTest/IntegrationTests/TestVulkanSponzaRenderGraph.cpp'
@@ -137,7 +138,7 @@ jobs:
           PRIMAL_P1_D3D12_SCENE: '1'
           PRIMAL_D3D12_VALIDATION: '1'
           PRIMAL_D3D12_ERROR_LOG: '1'
-          PRIMAL_RG_TIMESTAMPS: '0'
+          PRIMAL_RG_TIMESTAMPS: '1'
           PRIMAL_P1_SC: '0'
           PRIMAL_P1_NANITE: '0'
           PRIMAL_P2_GEOMETRY_BATCH: '0'
@@ -187,6 +188,9 @@ jobs:
             $cleanExit = '[SponzaRun] SPONZA_MAX_FRAMES=20 reached'
             if (-not (Select-String -LiteralPath $log -SimpleMatch -Pattern $cleanExit -Quiet)) {
               throw "D3D12 Sponza did not render all 20 frames for mode $mode"
+            }
+            if (-not (Select-String -LiteralPath $log -SimpleMatch -Pattern '[RG-TSdbg] readOk=1' -Quiet)) {
+              throw "D3D12 Sponza did not read back a complete graph timestamp range for mode $mode"
             }
             & python -B -c "import json, pathlib, sys; from Tools.RenderBaseline.run_p1_native import d3d12_validation; print(json.dumps(d3d12_validation(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace'))))" $log | Set-Content "$out/validation.json" -Encoding utf8
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
