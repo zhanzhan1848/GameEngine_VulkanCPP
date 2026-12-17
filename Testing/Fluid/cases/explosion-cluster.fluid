@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "native-cluster-bloom",
+  "preset": "explosion",
+  "solverBackend": "cpu",
+  "smokeStyle": "cluster-bloom",
+  "smokeSeed": 4938721,
+  "smokeExtinctionM2PerKg": 20,
+  "fps": 30
+}

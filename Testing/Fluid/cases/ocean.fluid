@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "reference-ocean",
+  "preset": "ocean",
+  "fps": 30,
+  "flowMetersPerSecond": 0.15,
+  "flowMap": {
+    "boundsXZ": [-8, 8, -8, 8],
+    "currentsXZ": [[-0.04, 0], [0.04, 0.01], [-0.03, 0.02], [0.05, 0.03]]
+  }
+}

@@ -4,6 +4,7 @@
 #if defined(_MSC_VER)
 #include <direct.h>
 #include <io.h>
+#include <cmath>
 #elif defined(__clang__)
 #include <sys/stat.h>
 #include <unistd.h>
@@ -17,13 +18,33 @@
 #include <string>
 #include "../Engine/Utilities/IOStream.h"
 #include "TemplateShader/PBR_Template_Shader_v1.h"
-#include "meshoptimizer/meshoptimizer.h"
+#include "meshoptimizer.h"
 #include "../Engine/Utilities/Hash.h"
 
 namespace primal::tools
 {
 	namespace
 	{
+		// R8（Windows 首编）：原 _MSC_VER 分支用 DirectXMath 归一化
+		// （XMLoadFloat3/4 + XMVector3/4Normalize + XMStoreFloat3/4），但
+		// math::v3/v4 在 Windows 是本仓可移植结构体（MathTypes.h：不能别名
+		// XMFLOAT*），XMLoadFloat3/4 只收 XMFLOAT3/4* → 类型不匹配。此标量
+		// 版本与 __clang__ 分支的 simd_normalize 数值语义一致：乘倒数而非
+		// 除法，零长度输入产生 NaN（simd_normalize 实测 normalize(0)=NaN）。
+#if defined(_MSC_VER)
+		inline math::v3 normalize_v3(const math::v3& v)
+		{
+			const f32 inv{ 1.f / std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z) };
+			return { v.x * inv, v.y * inv, v.z * inv };
+		}
+
+		inline math::v4 normalize_v4(const math::v4& v)
+		{
+			const f32 inv{ 1.f / std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w) };
+			return { v.x * inv, v.y * inv, v.z * inv, v.w * inv };
+		}
+#endif
+
 		std::mutex		obj_mutex{};
 
 		std::string base_path{ "C:\\Users\\zy\\Desktop\\PrimalMerge\\PrimalEngine" };
@@ -310,7 +331,6 @@ namespace primal::tools
 		{
 #if defined(_MSC_VER)
 			assert(geos->index_count % 3 == 0);
-			using namespace DirectX;
 			for (u32 i{ 0 }; i < geos->index_count; i += 3)
 			{
 				u32 i0 = geos->indices[i];
@@ -337,9 +357,7 @@ namespace primal::tools
 					fc * (deltaV2 * edge1.y - deltaV1 * edge2.y),
 					fc * (deltaV2 * edge1.z - deltaV1 * edge2.z)};
 
-				XMVECTOR tang = XMLoadFloat3(&tangent);
-				tang = XMVector3Normalize(tang);
-				XMStoreFloat3(&tangent, tang);
+				tangent = normalize_v3(tangent);
 
 				f32 sx = deltaU1, sy = deltaU2;
 				f32 tx = deltaV1, ty = deltaV2;
@@ -663,8 +681,13 @@ namespace primal::tools
 	void obj_context::load_obj_file(const char* file)
 	{
 		std::string path{ file };
-		size_t pos = path.rfind("\\", path.length());
-		std::string base_file_path{ path.substr(0, pos) };
+		// MTL search dir = dirname(input). Accept both separators: the old
+		// backslash-only rfind returned npos on POSIX paths, so substr(0, npos)
+		// handed tinyobj the FULL file path as the search dir and the .mtl
+		// never loaded — multi-mesh OBJ imports lost every material on
+		// macOS/Linux (no per-material split, scene collapsed to one soup).
+		size_t pos = path.find_last_of("/\\");
+		std::string base_file_path{ pos == std::string::npos ? std::string{"."} : path.substr(0, pos) };
 
 		std::string warn, err;
 
@@ -702,7 +725,6 @@ namespace primal::tools
 		}
 		else
 		{
-
 			lod_group lod{};
 			get_meshes(lod.meshes, 0, -1.f);
 			if (lod.meshes.size())
@@ -785,7 +807,7 @@ namespace primal::tools
 	{
 		assert(lod_id != u32_invalid_id);
 		u32 num_shapes{ (u32)_shapes.size() };
-		
+
 		for (u32 i{ 0 }; i < num_shapes; ++i)
 		{
 			mesh m;
@@ -824,16 +846,24 @@ namespace primal::tools
 
 			math::v3 color = math::v3{ 1.0f, 1.0f, 1.0f };
 
-			math::v2 texCoord = math::v2{
-				_attribute.texcoords[2 * index.texcoord_index + 0],
-				1.0f - _attribute.texcoords[2 * index.texcoord_index + 1] // 1.0f - attrib.texcoords[2 * index.texcoord_index + 1]
-			};
+			math::v2 texCoord = math::v2{ 0.0f, 0.0f };
+			if (index.texcoord_index >= 0 && (u64)index.texcoord_index * 2 + 1 < _attribute.texcoords.size())
+			{
+				texCoord = math::v2{
+					_attribute.texcoords[2 * index.texcoord_index + 0],
+					1.0f - _attribute.texcoords[2 * index.texcoord_index + 1]
+				};
+			}
 
-			math::v3 normal = math::v3{
-				_attribute.normals[3 * index.normal_index + 0],
-				_attribute.normals[3 * index.normal_index + 1],
-				_attribute.normals[3 * index.normal_index + 2]
-			};
+			math::v3 normal = math::v3{ 0.0f, 0.0f, 1.0f };
+			if (index.normal_index >= 0 && (u64)index.normal_index * 3 + 2 < _attribute.normals.size())
+			{
+				normal = math::v3{
+					_attribute.normals[3 * index.normal_index + 0],
+					_attribute.normals[3 * index.normal_index + 1],
+					_attribute.normals[3 * index.normal_index + 2]
+				};
+			}
 
 			if (uniqueVertices.count(index) == 0)
 			{
@@ -849,17 +879,29 @@ namespace primal::tools
 
 		assert(m.raw_indices.size() % 3 == 0);
 
-		// Get material index per polygon
+		// Get material index per polygon — ONE ENTRY PER POLYGON. This is the
+		// contract Geometry.cpp split_meshes_by_material relies on
+		// (m.material_indices[i] for the i-th triangle; FbxImporter fills the
+		// same way). The old version pushed a single entry per shape, so a
+		// coalesced multi-mesh OBJ carried num_polys triangles but only
+		// num_shapes material entries — the split loop then read past the
+		// vector and scrambled the import into per-material triangle soup.
 		// Use materials' name to generate hash to connect shader file
 		assert(num_polys > 0);
-		const s32 mtl_index{ shape->mesh.material_ids[0] };
-		u32 mtl_name_hash;
-		utl::MurmurHash3_x86_32(static_cast<void*>(&_materials[mtl_index].name), (u32)_materials[mtl_index].name.length(), (u32)123, &mtl_name_hash);
-		assert(mtl_index >= 0);
-		m.material_indices.emplace_back((u32)mtl_name_hash);
-		if (std::find(m.material_used.begin(), m.material_used.end(), (u32)mtl_name_hash) == m.material_used.end())
+		for (s32 f{ 0 }; f < num_polys; ++f)
 		{
-			m.material_used.emplace_back((u32)mtl_name_hash);
+			const s32 mtl_index{ f < (s32)shape->mesh.material_ids.size()
+				? shape->mesh.material_ids[f] : -1 };
+			u32 mtl_name_hash{ 0 };
+			if (mtl_index >= 0 && (u64)mtl_index < _materials.size())
+			{
+				utl::MurmurHash3_x86_32(static_cast<void*>(&_materials[mtl_index].name), (u32)_materials[mtl_index].name.length(), (u32)123, &mtl_name_hash);
+			}
+			m.material_indices.emplace_back(mtl_name_hash);
+			if (std::find(m.material_used.begin(), m.material_used.end(), mtl_name_hash) == m.material_used.end())
+			{
+				m.material_used.emplace_back(mtl_name_hash);
+			}
 		}
 
 		// Importing normals is ON by default
@@ -881,8 +923,7 @@ namespace primal::tools
 								_attribute.normals[index * 3 + 2],
 								1.f };
 #if defined(_MSC_VER)
-					DirectX::XMVECTOR N = DirectX::XMLoadFloat4(&n);
-					DirectX::XMStoreFloat4(&n, DirectX::XMVector4Normalize(N));
+					n = normalize_v4(n);
 					m.normals.emplace_back((f32)n.x, (f32)n.y, (f32)n.z);
 #elif defined(__clang__)
 					n = simd_normalize(n);
@@ -938,9 +979,7 @@ namespace primal::tools
 					fc * (deltaV2 * edge1.y - deltaV1 * edge2.y),
 					fc * (deltaV2 * edge1.z - deltaV1 * edge2.z) };
 
-				DirectX::XMVECTOR tang = XMLoadFloat3(&tangent);
-				tang = DirectX::XMVector3Normalize(tang);
-				DirectX::XMStoreFloat3(&tangent, tang);
+				tangent = normalize_v3(tangent);
 
 				f32 sx = deltaU1, sy = deltaU2;
 				f32 tx = deltaV1, ty = deltaV2;
@@ -1000,7 +1039,11 @@ namespace primal::tools
 
 	void obj_context::generate_shader()
 	{
-		assert(_materials.size());
+		// Material-less OBJ files (e.g. meshes exported with usemtl/mtllib
+		// stripped) have no per-material shaders to cook. Bail out instead of
+		// tripping the debug assert — that used to abort the whole host
+		// process (editor or test runner) whenever such a file was imported.
+		if (_materials.empty()) return;
 		std::string shader_file_package{ "C:/Users/zy/Desktop/PrimalMerge/PrimalEngine/x64" };
 		copy_shader_header(shader_file_package.c_str());
 		for (auto m : _materials)

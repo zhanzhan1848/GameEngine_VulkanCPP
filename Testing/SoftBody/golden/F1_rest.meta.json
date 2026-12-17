@@ -1,0 +1,27 @@
+{
+  "binary": "F1_rest.psrec",
+  "content_sha256": "d03e6ca512f15267a893a98b0433fd44c0b03d766c59836c02b37fe6af368873",
+  "fixed_dt": 0.016666666666666666,
+  "fixture_id": "F1",
+  "gravity_mps2": [
+    0.0,
+    -9.81,
+    0.0
+  ],
+  "iterations": 5,
+  "physics_step": 0,
+  "reset_epoch": 0,
+  "seed": 42,
+  "soft_id": 1,
+  "topology_version": 1,
+  "triangle_count": 1536,
+  "units": {
+    "angle": "rad",
+    "length": "m",
+    "mass": "kg",
+    "time": "s",
+    "up": "Y"
+  },
+  "vertex_count": 825,
+  "world_generation": 1
+}

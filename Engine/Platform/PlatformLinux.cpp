@@ -104,13 +104,10 @@ get_display(window_id id)
 }
 
 void
-set_window_caption(window_id id, const wchar_t* caption)
+set_window_caption(window_id id, const char* caption)
 {
     window_info& info{ get_from_id(id) };
-    size_t out_size = (sizeof(caption) * sizeof(wchar_t)) + 1;
-    char title[out_size];
-    wcstombs(title, caption, out_size);
-    XStoreName(info.display, info.wnd, title);
+    XStoreName(info.display, info.wnd, caption);
 }
 
 math::u32v4
@@ -135,7 +132,7 @@ set_window_closed(window_id id)
 }
 } // anonymous namespace
 
-Window
+window
 create_window(const window_init_info* const init_info /*= nullptr*/, void* disp /*= nullptr*/)
 {
     // Cache a casted pointer of the display to save on casting later
@@ -201,6 +198,6 @@ remove_window(window_id id)
 }
 }
 
-#include "IncludeWindowCpp.h"
+#include "IncludeWindowCPP.h"
 
 #endif // __linux__

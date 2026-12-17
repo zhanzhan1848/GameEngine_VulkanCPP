@@ -1,0 +1,33 @@
+{
+  "format_version": 1,
+  "stage": "SB4",
+  "scope": "cpu_non_graphics",
+  "deferred_to_SB2-G": [
+    "gpu_upload",
+    "gpu_draw",
+    "full_60hz_frame",
+    "four_api_rhi",
+    "real_window_matrix",
+    "editor_live_matrix"
+  ],
+  "required_ctests": [
+    "UnitSoftBodyCpuBaseline",
+    "UnitSoftBodyCpuP02",
+    "UnitSoftBodyCpuP03",
+    "UnitSoftBodyCpuP04"
+  ],
+  "required_acceptance_ids": ["P01", "P02", "P03", "P04", "P05"],
+  "required_workflow_markers": [
+    "UnitSoftBodyCpuBaseline",
+    "UnitSoftBodyCpuP02",
+    "UnitSoftBodyCpuP03",
+    "UnitSoftBodyCpuP04"
+  ],
+  "required_physics_regression_ctests": [
+    "UnitPhysicsSimulation",
+    "UnitTestPhysicsJoints",
+    "UnitTestPhysicsCharacter"
+  ],
+  "forbidden_device_labels": ["software_device_stub", "missing_device"],
+  "notes": "P05 lite intercepts missing SoftBody CPU evidence and forbidden device stubs; formal candidate still needs Release timings + human matrices"
+}

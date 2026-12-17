@@ -1,0 +1,63 @@
+"""Compile a Vulkan material-emission GBuffer fragment from its host's base shader."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+
+
+def surface_fragment(source):
+    insertions = {
+        "@location(3) velocity: vec2<f32>,": "@location(4) emission: vec4<f32>,",
+        "let scaled_uv = fract(in.uv * mat.uv_scale);": """
+    let record = surface_record(in.material_id);
+    if (!surface_covered(record, scaled_uv)) { discard; }
+    out.emission = vec4<f32>(surface_emission(record, scaled_uv, dot(in.normal, geomN) >= 0.0), 1.0);"""
+    }
+    for anchor, addition in insertions.items():
+        if source.count(anchor) != 1:
+            raise ValueError(f"Expected exactly one shader insertion point {anchor!r}")
+        source = source.replace(anchor, anchor + "\n    " + addition)
+    return source + "\n" + (ROOT / "WorldSurfaceMaterial.wgsl").read_text(encoding="utf-8")
+
+
+def masked_shadow(source):
+    vs_interface="@builtin(position) position: vec4<f32>,"
+    vertex="    out.position = clip;"
+    if source.count(vs_interface)!=1 or source.count(vertex)!=1:
+        raise ValueError("Unexpected Nanite shadow vertex layout")
+    source=source.replace(vs_interface,vs_interface+"""
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) material_id: u32,""")
+    source=source.replace(vertex,vertex+"""
+    let offset=global_vertex_idx*6u+4u;
+    out.uv=vec2<f32>(bitcast<f32>(elements[offset]),1.0-bitcast<f32>(elements[offset+1u]));
+    out.material_id=cmap.data.z;""")
+    return source+"""
+@group(0) @binding(8) var<storage, read> elements: array<u32>;
+@group(0) @binding(9) var<storage, read> material_data: array<u32>;
+@fragment
+fn shadow_mask_fs(in: VSOut) {
+    let id=in.material_id;
+    let record=surface_record(id);
+    if (record!=0u) {
+        let scale=vec2<f32>(bitcast<f32>(material_data[id*12u+9u]),bitcast<f32>(material_data[id*12u+10u]));
+        if (!surface_covered(record,in.uv*scale)) {discard;}
+    }
+}
+"""+(ROOT/"WorldSurfaceMaterial.wgsl").read_text(encoding="utf-8")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        variant = Path(directory) / "draw.wgsl"
+        draw_source = (ROOT / "GPUDrivenDraw.wgsl").read_text(encoding="utf-8")
+        variant.write_text(surface_fragment(draw_source), encoding="utf-8")
+        out = ROOT / "GPUDrivenDrawSurface.spv"
+        subprocess.run(["naga", str(variant), str(out)], check=True)
+        subprocess.run(["spirv-val", str(out)], check=True)
+        shadow_source = (ROOT / "../../../Dawn/shaders/Nanite/ShadowDepth.wgsl").read_text(encoding="utf-8")
+        variant.write_text(masked_shadow(shadow_source), encoding="utf-8")
+        out = ROOT / "ShadowDepthMasked.spv"
+        subprocess.run(["naga", str(variant), str(out)], check=True)
+        subprocess.run(["spirv-val", str(out)], check=True)

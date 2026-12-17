@@ -13,9 +13,8 @@ import array
 import os
 import sys
 import zlib
-from enum import IntEnum
+from enum import IntEnum, IntFlag
 from PIL import Image
-import numpy as np
 
 class MTLPixelFormat(IntEnum):
     MTLPixelFormatInvalid = 0
@@ -158,7 +157,7 @@ class MTLPixelFormat(IntEnum):
     MTLPixelFormatBGR10_XR = 554
     MTLPixelFormatBGR10_XR_sRGB = 555
 
-class TextureFlags(IntEnum):
+class TextureFlags(IntFlag):
     IsHDR = 0x01
     HasAlpha = 0x02
     IsPremultipliedAlpha = 0x04
@@ -166,6 +165,8 @@ class TextureFlags(IntEnum):
     IsCubeMap = 0x10
     IsVolumeMap = 0x20
     IsSRGB = 0x40
+    InverseEmissionMask = 0x80
+    AlphaClip = 0x100
 
 class TextureDimension(IntEnum):
     Texture2D = 0
@@ -346,7 +347,7 @@ class Texture:
         height = base_slice.height
         
         # 计算可以生成的最大mipmap级别数
-        max_levels = min(self.MAX_MIP_LEVELS, 1 + int(np.log2(max(width, height))))
+        max_levels = min(self.MAX_MIP_LEVELS, max(width, height).bit_length())
         
         # 如果设置了特定的mipmap级别数，使用它
         target_levels = self.import_settings.mip_levels if self.import_settings.mip_levels > 0 else max_levels
@@ -385,9 +386,9 @@ class Texture:
                 f.write(struct.pack('I', 1))  # 版本号
                 
                 # 写入导入设置
-                sources_str = ';'.join(self.import_settings.sources)
-                f.write(struct.pack('I', len(sources_str)))  # 源文件路径字符串长度
-                f.write(sources_str.encode('utf-8'))  # 源文件路径
+                sources = ';'.join(self.import_settings.sources).encode('utf-8')
+                f.write(struct.pack('I', len(sources)))  # 源文件路径字节长度
+                f.write(sources)  # 源文件路径
                 f.write(struct.pack('I', len(self.import_settings.sources)))  # 源文件数量
                 f.write(struct.pack('I', int(self.import_settings.dimension)))  # 纹理维度
                 f.write(struct.pack('I', self.import_settings.mip_levels))  # Mipmap级别数

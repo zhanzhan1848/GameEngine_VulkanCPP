@@ -1,0 +1,6 @@
+# primal-runtime-world v1
+project test-world
+entry hall
+scene hall "hall.primalrun"
+scene courtyard "courtyard.primalrun"
+prefab guard "guard.primalrun" "Guard"

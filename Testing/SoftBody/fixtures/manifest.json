@@ -1,0 +1,73 @@
+{
+  "default_iterations": 5,
+  "fixed_dt": 0.016666666666666666,
+  "fixtures": {
+    "F0": {
+      "area_density_kg_m2": 0.3,
+      "height_m": 0.2,
+      "id": "F0",
+      "nx": 3,
+      "ny": 3,
+      "rest_area_m2": 0.04000000000000001,
+      "rest_binary": "golden/F0_rest.psrec",
+      "rest_mass_kg_formula": 0.012000000000000002,
+      "rest_mass_kg_from_triangles": 0.012000000000000004,
+      "rest_record": "golden/F0_rest.json",
+      "triangle_count": 8,
+      "vertex_count": 9,
+      "width_m": 0.2
+    },
+    "F1": {
+      "area_density_kg_m2": 0.3,
+      "height_m": 1.2,
+      "id": "F1",
+      "nx": 33,
+      "ny": 25,
+      "rest_area_m2": 1.92,
+      "rest_binary": "golden/F1_rest.psrec",
+      "rest_mass_kg_formula": 0.576,
+      "rest_mass_kg_from_triangles": 0.576,
+      "rest_record": "golden/F1_rest.meta.json",
+      "triangle_count": 1536,
+      "vertex_count": 825,
+      "width_m": 1.6
+    },
+    "F2": {
+      "area_density_kg_m2": 0.3,
+      "height_m": 1.6,
+      "id": "F2",
+      "nx": 33,
+      "ny": 33,
+      "rest_area_m2": 2.5600000000000005,
+      "rest_binary": "golden/F2_rest.psrec",
+      "rest_mass_kg_formula": 0.7680000000000001,
+      "rest_mass_kg_from_triangles": 0.768,
+      "rest_record": "golden/F2_rest.meta.json",
+      "triangle_count": 2048,
+      "vertex_count": 1089,
+      "width_m": 1.6
+    }
+  },
+  "format_version": 1,
+  "gravity_mps2": [
+    0.0,
+    -9.81,
+    0.0
+  ],
+  "jolt_commit": "e77f175595e64cb44218cc9d9d56fc365ad0e36a",
+  "k01_expected": {
+    "F1": {
+      "rest_mass_kg": 0.576,
+      "triangle_count": 1536,
+      "vertex_count": 825
+    },
+    "F2": {
+      "rest_mass_kg": 0.7680000000000001,
+      "triangle_count": 2048,
+      "vertex_count": 1089
+    }
+  },
+  "plan": "Docs/2026-12-14-soft-body-simulation-plan.md",
+  "seed": 42,
+  "synth3": "golden/SYNTH3_frames.json"
+}

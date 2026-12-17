@@ -1,0 +1,24 @@
+# SoftBody SB5 — 体积柔体（V01–V02 CPU；V03 随 SB2-G）
+
+对照 `Docs/2026-12-14-soft-body-simulation-plan.md` SB5。
+
+## 前置
+
+- SB4 SoftBody Soft body CI 绿（P01–P05 lite 已落地）
+- `PRIMAL_ENABLE_SOFT_BODY=ON`
+
+## 用例
+
+| ID | 方法要点 | SoftBody 签署门槛 |
+|---|---|---|
+| V01 | F5 闭壳压力关/低/高；注入开口、反向面、零体积 | 有效段 V>0；膨胀随 nRT 增大；异常壳创建前拒绝；不用体积刚度冒充气压 |
+| V02 | 四面体立方压缩释放；独立 `det/6` 跟踪 600 步 | 翻转=0；末 60 步总体积误差 ≤3%；最差单元 ≤10% |
+| V03 | 双实例保存/搬包/跨端回放 + 碰撞 | 随 `SB2-G` |
+
+## 进度
+
+| ID | 状态 | 说明 |
+|---|---|---|
+| V01 | Soft body-proven pressure lite on `0a2f28f5`; nRT/V formal freeze landed | 闭壳门禁 + nRT/V 比例冻结 + 开壳拒绝；待 Soft body 签本 tip |
+| V02 | Soft body-proven formal on `ffbd3b81` | `soft_create_tet_cube` + 独立 det/6；CI 默认 600 步 ≤3%/≤10% |
+| V03 | not started | 随 SB2-G |

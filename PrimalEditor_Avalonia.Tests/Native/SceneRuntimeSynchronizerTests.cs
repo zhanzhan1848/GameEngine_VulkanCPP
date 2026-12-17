@@ -1,0 +1,1016 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.Json;
+using System.Linq;
+using PrimalEditor_Avalonia.Components;
+using PrimalEditor_Avalonia.Content;
+using PrimalEditor_Avalonia.Common;
+using PrimalEditor_Avalonia.Sequence;
+using PrimalEditor_Avalonia.GameProject;
+using PrimalEditor_Avalonia.GameProject.Identifiers;
+using PrimalEditor_Avalonia.Native;
+using Xunit;
+
+namespace PrimalEditor_Avalonia.Tests.Native;
+
+[Collection("AssetRegistry")]
+public sealed class SceneRuntimeSynchronizerTests
+{
+    private sealed class FakeBridge : INativeEngineBridgeLike
+    {
+        public bool IsLoaded { get; init; }
+        public uint NextEntityId { get; set; } = 1;
+        public uint NextMaterialId { get; set; } = 100;
+		public ulong MeshContentId { get; set; } = 0xABCDUL;
+        public HashSet<uint> Alive { get; } = new();
+        public List<string> Calls { get; } = new();
+        public List<(uint Entity, string Skeleton, string Clip, int Index)> Animations { get; } = new();
+
+        public bool AddEntityAnimation(uint entityId, AnimationPlayerComponent player, string skeletonPath, string clipPath)
+        {
+            Animations.Add((entityId, skeletonPath, clipPath, player.ClipIndex));
+            return true;
+        }
+
+        public uint CreateEntity(float x, float y, float z)
+        {
+            Calls.Add($"create({x:0.##},{y:0.##},{z:0.##})");
+            var id = NextEntityId++;
+            Alive.Add(id);
+            return id;
+        }
+
+        public void DestroyEntity(uint entityId)
+        {
+            Calls.Add($"destroy({entityId})");
+            Alive.Remove(entityId);
+        }
+
+        public void SetEntityTransform(uint entityId, float[] position, float[] rotation, float[] scale)
+        {
+            Calls.Add($"transform({entityId},{position[0]:0.##},{position[1]:0.##},{position[2]:0.##})");
+        }
+
+        public uint AddEntityLight(uint entityId, PrimalEditor_Avalonia.Components.LightComponent light)
+        {
+            Calls.Add($"light({entityId},{(uint)light.LightType})");
+            return entityId;
+        }
+        public bool ParticleEnsureSystems() { Calls.Add("particle.ensure"); return true; }
+        public uint ParticleEmitterConfigSize() { return 304; }
+        public uint EmitterCreateForEntity(uint entityId, byte[] config) { Calls.Add($"particle.create({entityId})"); return 7; }
+        public bool EmitterRemoveFromEntity(uint entityId) { Calls.Add($"particle.remove({entityId})"); return true; }
+        public bool EmitterSetSpawnRate(uint entityId, float rate) { Calls.Add($"particle.spawn({entityId},{rate})"); return true; }
+        public string? ParticlePresetList() { return "fire"; }
+        public bool ParticlePresetApplyToConfig(string name, byte[] config) { Calls.Add($"particle.preset({name})"); return true; }
+
+        public uint AddEntityCamera(uint entityId, uint projectionType, float fieldOfView, float aspectRatio, float nearZ, float farZ, float[] upVector)
+        {
+            Calls.Add($"camera({entityId})");
+            return entityId;
+        }
+
+        // === 物理组件（M2-D，测试桩） ===
+        public uint AddEntityCollider(uint entityId, uint shape, float[] halfExtents, float[] offset, bool isTrigger, uint layer)
+        {
+            Calls.Add($"collider({entityId})");
+            return 1;
+        }
+
+        public uint RemoveEntityCollider(uint entityId)
+        {
+            Calls.Add($"collider-remove({entityId})");
+            return 1;
+        }
+
+        public uint AddEntityRigidBody(uint entityId, uint mode, float mass, float restitution, float friction, float[] velocity)
+        {
+            Calls.Add($"rigidbody({entityId})");
+            return 1;
+        }
+
+        public uint RemoveEntityRigidBody(uint entityId)
+        {
+            Calls.Add($"rigidbody-remove({entityId})");
+            return 1;
+        }
+
+        public bool EntityHasCollider(uint entityId) => true;
+        public bool EntityHasRigidBody(uint entityId) => true;
+
+        public ulong ImportMesh(string cookedPath)
+        {
+            Calls.Add($"importMesh({cookedPath})");
+			return MeshContentId;
+        }
+
+        public uint CreateMaterial(AssetGuid shaderGuid)
+        {
+            Calls.Add($"material({shaderGuid})");
+            return NextMaterialId++;
+        }
+
+        public void SetEntityMesh(uint entityId, ulong geometryContentId, uint[] materialRuntimeIds, uint materialCount)
+        {
+            Calls.Add($"setMesh({entityId},{materialCount})");
+        }
+
+        public void UnbindEntityMesh(uint entityId) => Calls.Add($"unbindMesh({entityId})");
+
+        public ulong CreateDefaultMaterial()
+        {
+            Calls.Add("createDefaultMaterial");
+            return 0xFEEDFACEUL;
+        }
+
+        public ulong ProceduralMeshCreate(uint meshType, float[] parameters)
+        {
+            Calls.Add($"proceduralCreate({meshType})");
+            return 0xBEEFCAFEUL;
+        }
+
+        public void ApplyMaterialGraph(uint entityId, uint graphId)
+        {
+            Calls.Add($"applyMaterialGraph({entityId},{graphId})");
+        }
+
+        public HashSet<uint> GraphClears { get; } = new();
+        public bool SetEntityMaterialGraph(uint entityId, string json)
+        {
+            Calls.Add($"setEntityMaterialGraph({entityId},{json.Length})");
+            return true;
+        }
+        void INativeEngineBridgeLike.ClearEntityMaterialGraph(uint entityId) => GraphClears.Add(entityId);
+
+        public void ProceduralMeshDestroy(ulong contentId)
+        {
+            Calls.Add($"proceduralDestroy({contentId})");
+        }
+    }
+
+    private static (SceneRuntimeSynchronizer synchronizer, RuntimeEntityMap entities, RuntimeAssetMap assets, RuntimeMaterialMap materials, FakeBridge bridge) Build(bool loaded = true)
+    {
+        var bridge = new FakeBridge { IsLoaded = loaded };
+        var entities = new RuntimeEntityMap();
+        var assets = new RuntimeAssetMap();
+        var materials = new RuntimeMaterialMap();
+        return (new SceneRuntimeSynchronizer(bridge, entities, assets, materials), entities, assets, materials, bridge);
+    }
+
+    private sealed class SponzaFactAttribute : FactAttribute
+    {
+        public SponzaFactAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("PRIMAL_PLAY_TEST_PROJECT") == null)
+                Skip = "Requires a cooked Sponza project and an isolated native test process per backend.";
+        }
+    }
+
+    private static void RunSponza(Action<SceneRuntimeSynchronizer, NativeEngineBridgeAdapter, Project> check)
+    {
+        var project = Environment.GetEnvironmentVariable("PRIMAL_PLAY_TEST_PROJECT")!;
+        var engine = Environment.GetEnvironmentVariable("PRIMAL_PLAY_TEST_ENGINE");
+        Assert.True(File.Exists(engine), $"Missing PRIMAL_PLAY_TEST_ENGINE library: {engine}");
+        var backend = Environment.GetEnvironmentVariable("PRIMAL_PLAY_TEST_BACKEND") switch
+        {
+            "metal" => NativeEngineBridge.RHIPlatformMetal,
+            "vulkan" => NativeEngineBridge.RHIPlatformVulkan,
+            "d3d12" => NativeEngineBridge.RHIPlatformD3D12,
+            _ => throw new ArgumentException("Set PRIMAL_PLAY_TEST_BACKEND to metal, vulkan or d3d12.")
+        };
+        var bridge = new NativeEngineBridgeAdapter();
+        var sync = new SceneRuntimeSynchronizer(bridge, new(), new(), new());
+        Assert.True(NativeEngineBridge.LoadEngine(engine), NativeEngineBridge.LoadError);
+        try
+        {
+            Assert.True(NativeEngineBridge.InitializeAssetSystem());
+            Assert.True(NativeEngineBridge.InitializeEngine(backend));
+            NativeEngineBridge.SetPipelineViewportSize(320, 240);
+            Assert.NotEqual(0u, NativeEngineBridge.CreateEditorRenderPipeline(NativeEngineBridge.GetEngineDeviceHandle()));
+            AssetRegistry.Initialize(Path.Combine(project, "Content"), project);
+            var loaded = Serializer.LoadProject(Path.Combine(project, "Sponza.primal"));
+            Assert.NotNull(loaded);
+            Serializer.LoadProjectScenes(loaded);
+            check(sync, bridge, loaded);
+        }
+        finally
+        {
+            sync.Teardown();
+            NativeEngineBridge.FlushGPU();
+            NativeEngineBridge.DestroyStandardRenderPipeline();
+            NativeEngineBridge.ShutdownAssetSystem();
+            NativeEngineBridge.ShutdownEngine();
+            AssetRegistry.Reset();
+        }
+    }
+
+    [Fact]
+    public void PlayRobotAnimation_OnlyLoopsLocomotionAndCancelsGesturesOnMotion()
+    {
+        var animation = new PlayRobotAnimation();
+        animation.Reset(8);
+        RobotClip Tick(float speed = 0, bool input = false) => animation.Step(1f / 60, true, true, speed, input);
+        foreach (var gesture in new[] { RobotClip.Wave, RobotClip.Scan, RobotClip.Cast })
+        {
+            animation.Request(gesture);
+            Assert.Equal(gesture, Tick());
+            Assert.True(animation.GestureStarted);
+            Assert.Equal(gesture, Tick());
+            Assert.False(animation.GestureStarted);
+            animation.Request(gesture);
+            Assert.Equal(gesture, Tick());
+            Assert.True(animation.GestureStarted);
+            Assert.False(PlayRobotAnimation.Loops(gesture));
+            Assert.Equal(RobotClip.Idle, animation.Step(2.5f, true, true, 0, false));
+        }
+        animation.Request(RobotClip.Scan);
+        Assert.Equal(RobotClip.Scan, Tick());
+        Assert.Equal(RobotClip.Run, Tick(4.6f, true));
+        Assert.True(PlayRobotAnimation.Loops(RobotClip.Run));
+        Assert.Equal(RobotClip.Walk, Tick(2.4f, true));
+        Assert.Equal(RobotClip.Idle, Tick(0, true)); // blocked at a wall
+        Assert.Equal(RobotClip.Idle, Tick());
+        animation.Request(RobotClip.Wave);
+        Assert.Equal(RobotClip.Airborne, animation.Step(.01f, true, false, 4.6f, true));
+        Assert.Equal(RobotClip.Land, animation.Step(.01f, false, true, 0, false));
+        animation.Reset(8, animation.LandingTime, RobotClip.Land);
+        Assert.Equal(RobotClip.Land, Tick());
+        Assert.Equal(RobotClip.Idle, animation.Step(.33f, true, true, 0, false));
+        animation.Request(RobotClip.Scan);
+        animation.CancelGesture();
+        Assert.Equal(RobotClip.Idle, Tick());
+        animation.Reset(4);
+        animation.Request(RobotClip.Wave);
+        Assert.Equal(RobotClip.Idle, Tick());
+        Assert.Equal(RobotClip.Walk, Tick(4.6f, true));
+    }
+
+    [SponzaFact]
+    public void NativeSponzaCastLifecycle() => RunSponza((sync, bridge, loaded) =>
+    {
+        var project = loaded.Path;
+        var scene = loaded.ActiveScene!;
+        void Step()
+        {
+            const float dt = EditorSimulationClock.StepSeconds;
+            sync.StepPlayLights(dt);
+            NativeEngineBridge.PipelineTick(dt);
+            sync.StepPlayCharacter(dt, 0, 0, false);
+        }
+
+        var spawn = scene.Entities.Single(e => e.Name == "Player Init Point").GetTransform()!;
+        spawn.PositionX = 8;
+        spawn.PositionZ = 0;
+        spawn.RotationY = MathF.PI / 2;
+        sync.Sync(scene);
+        Assert.False(sync.QueuePlayLight());
+        sync.BeginPlay(scene, project, 4f / 3f);
+        Assert.True(sync.PlayHasCharacter);
+        Assert.Equal(100, sync.PlayMana);
+        // Same fixed gallery camera as the viewport and Player wall readbacks.
+        NativeEngineBridge.SetEntityLocalTransform(sync.PlayCamera,
+            [5.661204f, 1.288371f, 0], [-.16f, 1.5f * MathF.PI, 0], [1, 1, 1]);
+        Assert.True(sync.QueuePlayLight());
+        Assert.False(sync.QueuePlayLight());
+        Step();
+        Assert.Null(sync.PlayLightMessage);
+        Assert.Equal((uint)RobotClip.Cast, sync.PlayAnimationClip);
+        Assert.True(sync.PlayAnimation.GestureStarted);
+        Assert.Equal(80, sync.PlayMana);
+        var orb = Assert.Single(sync.PlayLights);
+        Assert.False(orb.Landed);
+        Assert.NotNull(bridge.TryGetRenderMeshEntityId(orb.Entity));
+        for (int i = 0; i < 60 && !orb.Landed; ++i) Step();
+        Assert.True(orb.Landed);
+        Assert.InRange(orb.Position.X, 12.5f, 13f);
+        Assert.InRange(orb.Position.Y, 0f, .25f);
+        Assert.InRange(orb.Position.Z, -.01f, .01f);
+        Assert.Equal(480, orb.StepsRemaining);
+        for (int i = 0; i < 479; ++i) Step();
+        Assert.Same(orb, Assert.Single(sync.PlayLights));
+        Assert.Equal(1, orb.StepsRemaining);
+        Step();
+        Assert.Empty(sync.PlayLights);
+        Assert.Null(bridge.TryGetRenderMeshEntityId(orb.Entity));
+        Assert.Equal(80, sync.PlayMana);
+
+        for (int i = 1; i <= 4; ++i)
+        {
+            Assert.True(sync.QueuePlayLight());
+            Step();
+            Assert.Equal(80 - i * 20, sync.PlayMana);
+            Assert.Equal(i, sync.PlayLights.Count);
+        }
+        var live = sync.PlayLights.Select(light => light.Entity).ToArray();
+        Assert.Equal(4, live.Distinct().Count());
+        Assert.True(sync.QueuePlayLight());
+        Step();
+        Assert.Equal("蓝量不足", sync.PlayLightMessage);
+        Assert.False(sync.PlayAnimation.GestureStarted);
+        Assert.Equal(0, sync.PlayMana);
+        Assert.Equal(live, sync.PlayLights.Select(light => light.Entity));
+        sync.EndPlay();
+        Assert.False(sync.QueuePlayLight());
+        Assert.All(live, id => Assert.Null(bridge.TryGetRenderMeshEntityId(id)));
+        sync.BeginPlay(scene, project, 4f / 3f);
+        Assert.Equal(100, sync.PlayMana);
+        Assert.Empty(sync.PlayLights);
+        Assert.Null(sync.PlayLightMessage);
+        Assert.Equal((uint)RobotClip.Idle, sync.PlayAnimationClip);
+        sync.PlayAnimation.Request(RobotClip.Wave);
+        Step();
+        Assert.Equal((uint)RobotClip.Wave, sync.PlayAnimationClip);
+        sync.PlayAnimation.Request(RobotClip.Scan);
+        Step();
+        Assert.Equal((uint)RobotClip.Scan, sync.PlayAnimationClip);
+        sync.StepPlayCharacter(EditorSimulationClock.StepSeconds, 1, 0, false, run: true);
+        Assert.InRange(sync.PlayHorizontalSpeed, 4.59f, 4.61f);
+        Assert.Equal((uint)RobotClip.Run, sync.PlayAnimationClip);
+        sync.StepPlayCharacter(EditorSimulationClock.StepSeconds, 1, 0, false);
+        Assert.InRange(sync.PlayHorizontalSpeed, 2.39f, 2.41f);
+        Assert.Equal((uint)RobotClip.Walk, sync.PlayAnimationClip);
+    });
+
+    [SponzaFact]
+    public void NativeSponzaWorldSession() => RunSponza((sync, bridge, project) =>
+    {
+        var phase = Environment.GetEnvironmentVariable("PRIMAL_PLAY_TEST_PHASE");
+        Assert.Contains(phase, new[] { "save", "resume1", "resume2" });
+        var scene = project.ActiveScene!;
+        var room = project.Scenes.Single(s => s.Name == "Test Room");
+        var spawn = scene.Entities.Single(e => e.Name == "Player Init Point").GetTransform()!;
+        spawn.PositionX = 8;
+        spawn.PositionZ = 0;
+        spawn.RotationY = MathF.PI / 2;
+        project.MarkDirty();
+        var authored = scene.Entities.Select(e => e.EntityGuid).ToArray();
+        var slot = Path.Combine(project.Path, ".Primal", "Saves", "play.slot");
+        var expected = slot + ".test.json";
+        const float aspect = 4f / 3f;
+        void Step(float x = 0, float z = 0, bool jump = false)
+        {
+            const float dt = EditorSimulationClock.StepSeconds;
+            sync.StepPlayLights(dt);
+            NativeEngineBridge.PipelineTick(dt);
+            sync.StepPlayCharacter(dt, x, z, jump);
+            sync.StepPlaySession(aspect);
+        }
+
+        void CheckRoomFrame()
+        {
+            var feet = NativeEngineBridge.GetEntityPosition(sync.PlayPlayer);
+            NativeEngineBridge.SetEntityLocalTransform(sync.PlayCamera,
+                [feet.x - 2.339f, feet.y + 1.3134f, feet.z], [-.16f, 1.5f * MathF.PI, 0], [1, 1, 1]);
+            var host = bridge.CreateEntity(0, 0, 0);
+            var camera = NativeEngineBridge.CreateCamera(host, 48f / 180f, aspect, .05f, 500f);
+            Assert.True(NativeEngineBridge.IsValidCamera(camera));
+            var target = NativeEngineBridge.CreateRenderTarget(320, 240, NativeEngineBridge.RenderTargetFormat.RGBA16F);
+            Assert.NotEqual(0ul, target);
+            try
+            {
+                NativeEngineBridge.PipelineApplyModePreset(0);
+                NativeEngineBridge.PipelineSetEditorMode(true);
+                var hud = SceneRuntimeSynchronizer.PlayAssetPath(project.Path, "DefaultPlay.pui.json");
+                Assert.Equal(1u, UiRuntimeNative.PlayLoadDocumentFile(hud));
+                UiRuntimeNative.PlaySetBinding("player.mana", sync.PlayMana.ToString());
+                UiRuntimeNative.PlaySetBinding("player.manaText", $"蓝量 {sync.PlayMana}");
+                UiRuntimeNative.PlayLayout(320, 240, 1);
+                Assert.Equal(1u, UiRuntimeNative.PlayPushOverlay());
+                Assert.True(NativeEngineBridge.PipelineRenderFrameForSceneCamera(target, camera, uint.MaxValue, sync.PlayCamera));
+                NativeEngineBridge.FlushGPU();
+                var path = slot + "." + phase + ".png";
+                Assert.True(NativeEngineBridge.SaveRenderTargetAsPng(target, path));
+                using var image = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgb24>(path);
+                var width = Enumerable.Range(45, 73).Count(x =>
+                    image[x, 33] is { R: >= 83 and <= 87, G: >= 231 and <= 235, B: >= 247 and <= 251 });
+                Assert.Equal(52, width);
+                // The HUD stays upright even if the 3D camera is inverted.
+                var padPixels = 0;
+                for (var y = 185; y < 240; ++y)
+                for (var x = 15; x < 115; ++x)
+                {
+                    var pixel = image[x, y];
+                    if (pixel.B > 100 && pixel.B > pixel.R + 60 && pixel.G > pixel.R + 35)
+                        ++padPixels;
+                }
+                Assert.True(padPixels > 120, $"Expected the blue return pad below the player, got {padPixels} pixels.");
+                // Read the pose used for skinning this draw before advancing the scene clock.
+                var count = GameplayNative.GetEntityAnimationCachedMatrices(sync.PlayPlayer, out var data);
+                Assert.Equal(25u * 16, count);
+                var pose = new float[count];
+                System.Runtime.InteropServices.Marshal.Copy(data, pose, 0, pose.Length);
+                var reference = slot + ".pose.json";
+                if (phase == "save") File.WriteAllText(reference, JsonSerializer.Serialize(pose));
+                else Assert.Equal(JsonSerializer.Deserialize<float[]>(File.ReadAllText(reference)), pose);
+            }
+            finally
+            {
+                UiRuntimeNative.PlayUnloadDocument();
+                NativeEngineBridge.DestroyRenderTarget(target);
+                bridge.DestroyEntity(host);
+            }
+        }
+
+        void Cross(Scene target)
+        {
+            var from = sync.PlayScene;
+            var player = sync.PlayPlayer;
+            var camera = sync.PlayCamera;
+            for (int i = 0; i < 28 && sync.PlayScene == from; ++i) Step(z: -1);
+            Assert.True(sync.PlayScene == target, sync.PlayLightMessage);
+            Assert.NotEqual(player, sync.PlayPlayer);
+            Assert.NotEqual(camera, sync.PlayCamera);
+            Assert.NotEqual(sync.PlayCamera, sync.PlayPlayer);
+            Assert.True(sync.PlayGrounded);
+            Assert.Equal(MathF.PI / 2, sync.PlayFacing, 4);
+        }
+
+        void Cast()
+        {
+            var p = NativeEngineBridge.GetEntityPosition(sync.PlayPlayer);
+            NativeEngineBridge.SetEntityLocalTransform(sync.PlayCamera,
+                [p.x - 2.339f, p.y + 1.3134f, p.z], [-.16f, 1.5f * MathF.PI, 0], [1, 1, 1]);
+            Assert.True(sync.QueuePlayLight());
+            Step();
+            Assert.Null(sync.PlayLightMessage);
+        }
+
+        sync.Sync(scene);
+        sync.BeginPlaySession(scene, project, project.Path, aspect);
+        Assert.True(sync.PlayHasCharacter);
+        Assert.Equal(100, sync.PlayMana);
+        if (phase == "save")
+        {
+            Cast();
+            var orb = Assert.Single(sync.PlayLights);
+            for (int i = 0; i < 60 && !orb.Landed; ++i) Step();
+            Assert.True(orb.Landed);
+            Assert.Equal(80, sync.PlayMana);
+            Cross(room);
+            Assert.Empty(sync.PlayLights);
+            Assert.Equal(80, sync.PlayMana);
+            Assert.InRange(orb.StepsRemaining, 455, 465);
+            for (int i = 0; i < 8; ++i) Step(1);
+            Assert.False(sync.PlayCheckpoint(false, aspect));
+            Assert.Contains("静止", sync.PlayLightMessage);
+            Step();
+            sync.PlayAnimation.Request(RobotClip.Scan);
+            for (int i = 0; i < 8; ++i) Step();
+            Assert.Equal((uint)RobotClip.Scan, sync.PlayAnimationClip);
+            var scanRemaining = sync.PlayAnimation.GestureRemaining;
+            Assert.Equal(1u, GameplayNative.GetEntityAnimationState(sync.PlayPlayer, out float scanTime, out _, out _, out uint scanLoop));
+            Assert.True(scanTime > 0);
+            Assert.Equal(0u, scanLoop);
+            Assert.True(sync.PlayCheckpoint(false, aspect), sync.PlayLightMessage);
+            Step();
+            Assert.True(sync.PlayCheckpoint(true, aspect), sync.PlayLightMessage);
+            Assert.Equal(scanRemaining, sync.PlayAnimation.GestureRemaining);
+            Assert.Equal(1u, GameplayNative.GetEntityAnimationState(sync.PlayPlayer, out float resumedTime, out _, out _, out scanLoop));
+            Assert.Equal(scanTime, resumedTime);
+            Assert.Equal(0u, scanLoop);
+            Step();
+            Assert.Equal((uint)RobotClip.Scan, sync.PlayAnimationClip);
+            Assert.False(sync.PlayAnimation.GestureStarted);
+            Assert.True(sync.PlayAnimation.GestureRemaining < scanRemaining);
+            sync.PlayAnimation.CancelGesture();
+            for (int i = 0; i < 8; ++i) Step();
+            Assert.Equal((uint)RobotClip.Idle, sync.PlayAnimationClip);
+            Assert.Equal(1u, GameplayNative.GetEntityAnimationState(sync.PlayPlayer, out float idleTime, out _, out _, out _));
+            Assert.True(idleTime > 0);
+            Assert.True(sync.PlayCheckpoint(false, aspect), sync.PlayLightMessage);
+            var saved = File.ReadAllBytes(slot);
+            Assert.Equal("PRIMALS1", System.Text.Encoding.ASCII.GetString(saved, 0, 8));
+            var feet = NativeEngineBridge.GetEntityPosition(sync.PlayPlayer);
+            Assert.InRange(feet.x, .3f, .35f);
+            File.WriteAllText(expected, JsonSerializer.Serialize(new
+            {
+                sync.PlayPlayerIdentity, sync.PlaySceneStep, feet.x, feet.y, feet.z, idleTime, orb.StepsRemaining,
+                position = new[] { orb.Position.X, orb.Position.Y, orb.Position.Z },
+                color = new[] { orb.Color.X, orb.Color.Y, orb.Color.Z }
+            }));
+            CheckRoomFrame();
+            Step(jump: true);
+            Assert.False(sync.PlayGrounded);
+            Assert.False(sync.PlayCheckpoint(false, aspect));
+            Assert.Contains("着地", sync.PlayLightMessage);
+            Assert.Equal(saved, File.ReadAllBytes(slot));
+        }
+        else
+        {
+            var saved = File.ReadAllBytes(slot);
+            using var doc = JsonDocument.Parse(File.ReadAllText(expected));
+            var data = doc.RootElement;
+            Assert.True(sync.PlayCheckpoint(true, aspect), sync.PlayLightMessage);
+            Assert.Same(room, sync.PlayScene);
+            Assert.NotEqual(sync.PlayCamera, sync.PlayPlayer);
+            Assert.True(sync.PlayGrounded);
+            Assert.Equal(data.GetProperty("PlayPlayerIdentity").GetGuid(), sync.PlayPlayerIdentity);
+            Assert.Equal(data.GetProperty("PlaySceneStep").GetUInt64(), sync.PlaySceneStep);
+            var feet = NativeEngineBridge.GetEntityPosition(sync.PlayPlayer);
+            Assert.Equal(data.GetProperty("x").GetSingle(), feet.x, 4);
+            Assert.Equal(data.GetProperty("y").GetSingle(), feet.y, 3);
+            Assert.Equal(data.GetProperty("z").GetSingle(), feet.z, 4);
+            Assert.Equal(MathF.PI / 2, sync.PlayFacing, 4);
+            Assert.Equal(1u, sync.PlayAnimationClip);
+            Assert.Equal(1u, GameplayNative.GetEntityAnimationState(sync.PlayPlayer, out float idleTime, out float speed,
+                out uint playing, out uint loop));
+            Assert.Equal(data.GetProperty("idleTime").GetSingle(), idleTime);
+            Assert.Equal(1f, speed);
+            Assert.Equal(1u, playing);
+            Assert.Equal(1u, loop);
+            Assert.Equal(80, sync.PlayMana);
+            Assert.Empty(sync.PlayLights);
+            CheckRoomFrame();
+            Cast();
+            Assert.Equal(60, sync.PlayMana);
+            Assert.Single(sync.PlayLights);
+            Cross(scene);
+            Assert.Equal(60, sync.PlayMana);
+            var orb = Assert.Single(sync.PlayLights);
+            Assert.True(orb.Landed);
+            Assert.Equal(data.GetProperty("position").Deserialize<float[]>(), new[] { orb.Position.X, orb.Position.Y, orb.Position.Z });
+            Assert.Equal(data.GetProperty("color").Deserialize<float[]>(), new[] { orb.Color.X, orb.Color.Y, orb.Color.Z });
+            int remaining = data.GetProperty("StepsRemaining").GetInt32();
+            Assert.Equal(remaining, orb.StepsRemaining);
+            for (int i = 1; i < remaining; ++i) Step();
+            Assert.Equal(1, Assert.Single(sync.PlayLights).StepsRemaining);
+            Step();
+            Assert.Empty(sync.PlayLights);
+            Step(1, jump: true);
+            Assert.False(sync.PlayGrounded);
+            for (int i = 0; i < 90 && !sync.PlayGrounded; ++i) Step();
+            Assert.True(sync.PlayGrounded);
+            Cast();
+            Assert.Equal(40, sync.PlayMana);
+            Assert.Equal(saved, File.ReadAllBytes(slot));
+            if (phase == "resume2")
+            {
+                // Missing links must leave even the current camera handle untouched.
+                var link = scene.Entities.Single(e => e.Name == "Portal to Test Room")
+                    .GetComponent<CrossSceneReferenceComponent>()!;
+                var destination = link.Target;
+                link.Target = new EntityGuid(Guid.NewGuid());
+                var camera = sync.PlayCamera;
+                for (int i = 0; i < 20; ++i) Step(z: -1);
+                Assert.Contains("传送失败", sync.PlayLightMessage);
+                Assert.Equal(camera, sync.PlayCamera);
+                link.Target = destination;
+                for (int i = 0; i < 20; ++i) Step(z: 1);
+                // Reject a room that could not be captured on return, before switching.
+                var anchorEntity = room.Entities.Single(e => e.EntityGuid == destination);
+                var dynamicBody = new RigidBodyComponent { Mode = RigidBodyMode.Dynamic };
+                anchorEntity.Components.Add(dynamicBody);
+                for (int i = 0; i < 20; ++i) Step(z: -1);
+                Assert.Contains("动态刚体", sync.PlayLightMessage);
+                Assert.Same(scene, sync.PlayScene);
+                Assert.Equal(camera, sync.PlayCamera);
+                Assert.Equal(40, sync.PlayMana);
+                anchorEntity.Components.Remove(dynamicBody);
+                for (int i = 0; i < 20; ++i) Step(z: 1);
+                // A destination without a floor fails after teardown and requires rollback.
+                var anchor = anchorEntity.GetTransform()!;
+                anchor.PositionX = 50;
+                for (int i = 0; i < 20; ++i) Step(z: -1);
+                Assert.Contains("传送失败", sync.PlayLightMessage);
+                Assert.Same(scene, sync.PlayScene);
+                Assert.True(sync.PlayGrounded);
+                Assert.Equal(40, sync.PlayMana);
+                Assert.Single(sync.PlayLights);
+                Step(z: 1);
+                Assert.True(sync.PlayHorizontalSpeed > 0);
+                Assert.Equal(saved, File.ReadAllBytes(slot));
+            }
+        }
+        sync.EndPlaySession();
+        Assert.Same(scene, project.ActiveScene);
+        Assert.Equal(authored, scene.Entities.Select(e => e.EntityGuid));
+        Assert.True(project.IsDirty);
+        Assert.Equal(8, spawn.PositionX);
+        Assert.Empty(sync.PlayLights);
+        Assert.False(sync.IsPlaying);
+    });
+
+    [Fact]
+    public void SyncAnimation_ResolvesProjectPathsAndSkipsDisabledPlayers()
+    {
+        var root = Directory.CreateTempSubdirectory("primal-animation-sync-").FullName;
+        try
+        {
+            AssetRegistry.Initialize(Directory.CreateDirectory(Path.Combine(root, "Content")).FullName, root);
+            var (sync, entities, _, _, bridge) = Build();
+            var animated = new GameEntity("Animated");
+            animated.Components.Add(new AnimationPlayerComponent
+            {
+                SkeletonPath = "Content/robot.skel", ClipPath = "Content/robot.anims", ClipIndex = 2
+            });
+            var disabled = new GameEntity("Disabled");
+            disabled.Components.Add(new AnimationPlayerComponent
+            {
+                SkeletonPath = "Content/robot.skel", ClipPath = "Content/robot.anims", IsEnabled = false
+            });
+            var scene = new Scene("Animation");
+            scene.Entities.Add(animated);
+            scene.Entities.Add(disabled);
+            sync.Sync(scene);
+            var attachment = Assert.Single(bridge.Animations);
+            Assert.Equal(entities.GetEntityId(animated.EntityGuid), attachment.Entity);
+            Assert.Equal(Path.Combine(root, "Content", "robot.skel"), attachment.Skeleton);
+            Assert.Equal(Path.Combine(root, "Content", "robot.anims"), attachment.Clip);
+            Assert.Equal(2, attachment.Index);
+            sync.Teardown();
+            Assert.Empty(bridge.Alive);
+        }
+        finally
+        {
+            AssetRegistry.Reset();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Sync_RegistersAllEntitiesAndClearsOnTeardown()
+    {
+        var (sync, entities, _, _, bridge) = Build();
+        var scene = new Scene("Main");
+        var a = new GameEntity("A");
+        a.Components.Add(new Transform { PositionX = 1, PositionY = 2, PositionZ = 3 });
+        var b = new GameEntity("B");
+        b.Components.Add(new Transform());
+        scene.Entities.Add(a);
+        scene.Entities.Add(b);
+
+        sync.Sync(scene);
+
+        var aId = entities.GetEntityId(a.EntityGuid) ?? 0u;
+        var bId = entities.GetEntityId(b.EntityGuid) ?? 0u;
+        Assert.NotEqual(0u, aId);
+        Assert.NotEqual(0u, bId);
+        Assert.NotEqual(aId, bId);
+        Assert.Contains(aId, bridge.Alive);
+        Assert.Contains(bId, bridge.Alive);
+
+        sync.Teardown();
+
+        Assert.Null(entities.GetEntityId(a.EntityGuid));
+        Assert.Empty(bridge.Alive);
+    }
+
+    [Fact]
+    public void RefreshEntityMesh_AfterInspectorClear_UnbindsOnlyPipelineMesh()
+    {
+        var (sync, entities, _, _, bridge) = Build();
+        var entity = new GameEntity("Plane");
+        entity.Components.Add(new Transform());
+        var renderer = new MeshRendererComponent { BuiltinMesh = BuiltinMeshKind.Plane };
+        entity.Components.Add(renderer);
+        sync.SyncEntity(entity);
+        bridge.Calls.Clear();
+
+        renderer.BuiltinMesh = BuiltinMeshKind.None;
+        renderer.MeshGuid = new AssetGuid(Guid.Empty);
+        sync.RefreshEntityMesh(entity);
+
+        var runtimeId = entities.GetEntityId(entity.EntityGuid);
+        Assert.NotNull(runtimeId);
+        Assert.Contains($"unbindMesh({runtimeId})", bridge.Calls);
+        Assert.DoesNotContain(bridge.Calls, call => call.StartsWith("destroy("));
+    }
+
+    [Fact]
+    public void PlayTransfers_ReuseProjectAssetsAndRebindEntities()
+    {
+        var (sync, entities, assets, _, bridge) = Build();
+        var scene = new Scene("Gallery");
+        var room = new Scene("Room");
+        var mesh = new AssetGuid(Guid.NewGuid());
+        var wall = new GameEntity("Wall");
+        wall.Components.Add(new MeshRendererComponent { MeshGuid = mesh });
+        scene.Entities.Add(wall);
+        sync.Sync(scene);
+        for (int i = 0; i < 3; ++i)
+        {
+            var previous = entities.GetEntityId(wall.EntityGuid);
+            sync.Sync(room, keepProjectAssets: true);
+            Assert.Empty(bridge.Alive);
+            sync.Sync(scene, keepProjectAssets: true);
+            Assert.NotEqual(previous, entities.GetEntityId(wall.EntityGuid));
+        }
+        Assert.Single(bridge.Calls, c => c.StartsWith("importMesh("));
+        Assert.Single(bridge.Calls, c => c == "createDefaultMaterial");
+        sync.Teardown();
+        Assert.Null(assets.GetContentId(mesh));
+    }
+
+    [Fact]
+    public void Sync_BindsMeshMaterialsAndTransforms()
+    {
+        var (sync, entities, assets, materials, bridge) = Build();
+        var scene = new Scene("Main");
+        var entity = new GameEntity("Robot");
+        var meshGuid = new AssetGuid(Guid.NewGuid());
+        var mat1 = new AssetGuid(Guid.NewGuid());
+        var mat2 = new AssetGuid(Guid.NewGuid());
+        entity.Components.Add(new MeshRendererComponent
+        {
+            MeshGuid = meshGuid,
+            MaterialGuids = { mat1, mat2 }
+        });
+        entity.Components.Add(new Transform { PositionY = 5 });
+        entity.Components.Add(new LightComponent { Intensity = 1 });
+        scene.Entities.Add(entity);
+
+        sync.Sync(scene);
+
+        var entityId = entities.GetEntityId(entity.EntityGuid);
+        Assert.Equal(0xABCDUL, (ulong)(assets.GetContentId(meshGuid) ?? 0UL));
+        Assert.NotNull(materials.GetRuntimeId(mat1));
+        Assert.NotNull(materials.GetRuntimeId(mat2));
+        var callList = bridge.Calls as IList<string> ?? bridge.Calls.ToList();
+        Assert.True(callList.Any(c => c.StartsWith("setMesh(")));
+        Assert.True(callList.Any(c => c.StartsWith("light(")));
+        Assert.True(callList.Any(c => c.StartsWith("transform(")));
+        Assert.NotEqual(0u, (uint)(entityId ?? 0u));
+    }
+
+	[Fact]
+    public void Sync_BindsFirstValidGeometryContentSlotZero()
+	{
+		var (sync, _, assets, _, bridge) = Build();
+		bridge.MeshContentId = 0;
+		var scene = new Scene("Reloaded");
+		var meshGuid = new AssetGuid(Guid.NewGuid());
+		var entity = new GameEntity("PersistedModel");
+		entity.Components.Add(new Transform());
+		entity.Components.Add(new MeshRendererComponent { MeshGuid = meshGuid });
+		scene.Entities.Add(entity);
+
+		sync.Sync(scene);
+
+		Assert.Equal(0UL, assets.GetContentId(meshGuid));
+        Assert.Contains(bridge.Calls, call => call.StartsWith("setMesh("));
+    }
+
+	[Fact]
+	public void Sync_ReloadedModelSidecar_ImportsSiblingMeshAndBindsContentSlotZero()
+	{
+		var root = Path.Combine(Path.GetTempPath(), "PrimalReload_" + Guid.NewGuid().ToString("N"));
+		var content = Path.Combine(root, "Content", "Assets");
+		Directory.CreateDirectory(content);
+		try
+		{
+			var sidecar = Path.Combine(content, "corridor-end.model.json");
+			var mesh = Path.Combine(content, "corridor-end.mesh");
+			File.WriteAllText(sidecar, "{}");
+			File.WriteAllBytes(mesh, Array.Empty<byte>());
+			AssetRegistry.Initialize(Path.Combine(root, "Content"), root);
+			var info = AssetRegistry.Get(sidecar);
+			Assert.NotNull(info);
+
+			var (sync, _, assets, _, bridge) = Build();
+			bridge.MeshContentId = 0;
+			var scene = new Scene("Reloaded");
+			var entity = new GameEntity("corridor-end");
+			var meshGuid = new AssetGuid(info!.Guid);
+			entity.Components.Add(new Transform());
+			entity.Components.Add(new MeshRendererComponent { MeshGuid = meshGuid });
+			scene.Entities.Add(entity);
+
+			sync.Sync(scene);
+
+			Assert.Contains($"importMesh({mesh})", bridge.Calls);
+			Assert.Equal(0UL, assets.GetContentId(meshGuid));
+			Assert.Contains(bridge.Calls, call => call.StartsWith("setMesh("));
+		}
+		finally
+		{
+			AssetRegistry.Reset();
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+    [Fact]
+    public void Sync_BailsOutWhenBridgeNotLoaded()
+    {
+        var (sync, entities, assets, materials, bridge) = Build(loaded: false);
+        var scene = new Scene("Main");
+        var entity = new GameEntity("Only");
+        entity.Components.Add(new Transform());
+        scene.Entities.Add(entity);
+
+        sync.Sync(scene);
+
+        Assert.Null(entities.GetEntityId(entity.EntityGuid));
+        Assert.Empty(bridge.Calls);
+    }
+
+    [Fact]
+    public void SurfacePlay_SequenceWritesNativeChildPoseAndPreservesAuthoredValues()
+    {
+        var (sync, entities, _, _, bridge) = Build();
+        var transform = new Transform { PositionX = 7 };
+        var actor = new GameEntity("Player") { Components = { transform } };
+        var parent = new GameEntity("Root") { Children = { actor } };
+        sync.Sync(new Scene("Door") { Entities = { parent } });
+        var runtimeId = entities.GetEntityId(actor.EntityGuid);
+        Assert.NotNull(runtimeId);
+        bridge.Calls.Clear();
+
+        sync.ApplyPlaySequence(new SequenceFrame
+        {
+            Transforms = new Dictionary<Guid, TransformData>
+            {
+                [actor.EntityGuid.Value] = new TransformData { PositionX = 3 }
+            }
+        });
+
+        Assert.Equal(new[] { $"transform({runtimeId},3,0,0)" }, bridge.Calls);
+        Assert.Equal(7f, transform.PositionX);
+    }
+
+    [Fact]
+    public void SurfacePlay_GameplayPredicateMatchesNativeLayoutAndFieldEncoding()
+    {
+        var p = GameplayNative.Predicate.From(new GameplayPredicate
+        {
+            Kind = "dist", Op = "gte", EntityA = "守卫", EntityB = "Player", Value = 5f
+        });
+        Assert.Equal(140, System.Runtime.InteropServices.Marshal.SizeOf<GameplayNative.Predicate>());
+        Assert.Equal(132, System.Runtime.InteropServices.Marshal.OffsetOf<GameplayNative.Predicate>("Value").ToInt32());
+        Assert.Equal(1, p.Kind);
+        Assert.Equal(3, p.Op);
+        Assert.Equal("守卫", System.Text.Encoding.UTF8.GetString(p.EntityA).TrimEnd('\0'));
+        Assert.Equal(0, p.EntityA[^1]);
+        Assert.Equal(5f, p.Value);
+    }
+
+    [Fact]
+    public void PushTransforms_UsesOwningBridgeWithMappedRuntimeEntity()
+    {
+        var (sync, entities, _, _, bridge) = Build();
+        var scene = new Scene("Main");
+        var entity = new GameEntity("Plane");
+        var transform = new Transform();
+        entity.Components.Add(transform);
+        scene.Entities.Add(entity);
+        sync.Sync(scene);
+        var runtimeId = entities.GetEntityId(entity.EntityGuid);
+        Assert.NotNull(runtimeId);
+        bridge.Calls.Clear();
+
+        transform.PositionX = 2f;
+        transform.PositionY = 3f;
+        transform.PositionZ = 4f;
+        sync.PushTransforms(new[] { entity });
+
+        Assert.Equal(new[] { $"transform({runtimeId},2,3,4)" }, bridge.Calls);
+    }
+
+    [Fact]
+    public void Teardown_DestroysAllLiveEntities()
+    {
+        var (sync, _, _, _, bridge) = Build();
+        var scene = new Scene("Main");
+        var a = new GameEntity("A");
+        a.Components.Add(new Transform());
+        var b = new GameEntity("B");
+        b.Components.Add(new Transform());
+        scene.Entities.Add(a);
+        scene.Entities.Add(b);
+        sync.Sync(scene);
+        var beforeCount = bridge.Alive.Count;
+        Assert.Equal(2, beforeCount);
+
+        sync.Teardown();
+
+        Assert.Empty(bridge.Alive);
+    }
+
+	[Fact]
+	public void RemoveEntity_DestroysAndUnregistersRuntimeEntity()
+	{
+		var (sync, entities, _, _, bridge) = Build();
+		var scene = new Scene("Main");
+		var entity = new GameEntity("DeleteMe");
+		entity.Components.Add(new Transform());
+		scene.Entities.Add(entity);
+		sync.Sync(scene);
+		var runtimeId = entities.GetEntityId(entity.EntityGuid);
+		Assert.NotNull(runtimeId);
+
+		sync.RemoveEntity(entity);
+
+		Assert.Null(entities.GetEntityId(entity.EntityGuid));
+		Assert.DoesNotContain(runtimeId!.Value, bridge.Alive);
+		Assert.Contains($"destroy({runtimeId.Value})", bridge.Calls);
+	}
+
+	[Fact]
+	public void ReloadMaterial_EvictsCachedGraphAndReappliesToReferencingEntities()
+	{
+		var root = Path.Combine(Path.GetTempPath(), "PrimalMatReload_" + Guid.NewGuid().ToString("N"));
+		var content = Path.Combine(root, "Content", "Assets");
+		Directory.CreateDirectory(content);
+		try
+		{
+			var materialPath = Path.Combine(content, "gold.material.json");
+			File.WriteAllText(materialPath, "{}");
+			File.WriteAllText(Path.ChangeExtension(materialPath, ".material.graph.json"), "{}");
+			AssetRegistry.Initialize(content, root);
+			var info = AssetRegistry.Get(materialPath);
+			Assert.NotNull(info);
+
+			var (sync, entities, _, _, bridge) = Build();
+			var loads = 0;
+			sync.MaterialGraphLoaderHook = _ => (uint)(500 + ++loads);
+
+			var scene = new Scene("Main");
+			var materialGuid = new AssetGuid(info!.Guid);
+			var meshGuid = new AssetGuid(Guid.NewGuid());
+			var entity = new GameEntity("Gold");
+			entity.Components.Add(new Transform());
+			entity.Components.Add(new MeshRendererComponent
+			{
+				MeshGuid = meshGuid,
+				MaterialGuids = { materialGuid }
+			});
+			scene.Entities.Add(entity);
+			// No material: a save of gold.material.json must not touch it.
+			var bare = new GameEntity("Bare");
+			bare.Components.Add(new Transform());
+			entity.Children.Add(bare);
+			scene.Entities.Add(bare);
+
+			sync.Sync(scene);
+
+			var runtimeId = entities.GetEntityId(entity.EntityGuid)!.Value;
+			// Initial sync loads the sidecar once and binds its handle.
+			Assert.Equal(1, loads);
+			Assert.Contains($"applyMaterialGraph({runtimeId},501)", bridge.Calls);
+			Assert.DoesNotContain(bridge.Calls, c => c.StartsWith("applyMaterialGraph(") && !c.EndsWith(",501)"));
+
+			// Editor save → sidecar rewritten: the cached pre-save handle must
+			// be evicted so the next bind reads the fresh file.
+			File.WriteAllText(Path.ChangeExtension(materialPath, ".material.graph.json"), "{ \"changed\": true }");
+			bridge.Calls.Clear();
+			sync.ReloadMaterial(materialGuid);
+
+			Assert.Equal(2, loads);
+			Assert.Contains($"applyMaterialGraph({runtimeId},502)", bridge.Calls);
+			var bareRuntimeId = entities.GetEntityId(bare.EntityGuid)!.Value;
+			Assert.DoesNotContain(bridge.Calls, c => c.StartsWith($"applyMaterialGraph({bareRuntimeId},"));
+		}
+		finally
+		{
+			AssetRegistry.Reset();
+			try { Directory.Delete(root, recursive: true); } catch { /* best effort */ }
+		}
+	}
+
+	[Fact]
+	public void RefreshEntityMaterials_ClearsStaleGraphBinding_WhenNoSlotResolvesAGraph()
+	{
+		// Material registered but no sidecar on disk: after the refresh no
+		// slot yields a graph, so a previously attached compiled variant must
+		// be dropped (the world render falls back to the fixed path).
+		var root = Path.Combine(Path.GetTempPath(), "PrimalMatClear_" + Guid.NewGuid().ToString("N"));
+		var content = Path.Combine(root, "Content", "Assets");
+		Directory.CreateDirectory(content);
+		try
+		{
+			var materialPath = Path.Combine(content, "plain.material.json");
+			File.WriteAllText(materialPath, "{}");   // intentionally NO .material.graph.json sibling
+			AssetRegistry.Initialize(content, root);
+			var info = AssetRegistry.Get(materialPath);
+			Assert.NotNull(info);
+
+			var (sync, entities, _, _, bridge) = Build();
+
+			var scene = new Scene("Main");
+			var materialGuid = new AssetGuid(info!.Guid);
+			var meshGuid = new AssetGuid(Guid.NewGuid());
+			var entity = new GameEntity("Plain");
+			entity.Components.Add(new Transform());
+			entity.Components.Add(new MeshRendererComponent
+			{
+				MeshGuid = meshGuid,
+				MaterialGuids = { materialGuid }
+			});
+			scene.Entities.Add(entity);
+
+			sync.Sync(scene);
+
+			var runtimeId = entities.GetEntityId(entity.EntityGuid)!.Value;
+			Assert.Empty(bridge.GraphClears);   // initial sync never had a graph to clear
+
+			sync.RefreshEntityMaterials(entity);
+
+			Assert.Contains(runtimeId, bridge.GraphClears);
+		}
+		finally
+		{
+			AssetRegistry.Reset();
+			try { Directory.Delete(root, recursive: true); } catch { /* best effort */ }
+		}
+	}
+}

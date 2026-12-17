@@ -1,0 +1,92 @@
+{
+  "format_version": 1,
+  "phase": "SB0",
+  "description": "No soft-body baseline: existing physics CPU/tool tests that must stay green with PRIMAL_ENABLE_SOFT_BODY=OFF. GPU device matrix deferred to SB2-G.",
+  "gpu_device_list": "deferred_to_SB2-G",
+  "jolt_commit": "e77f175595e64cb44218cc9d9d56fc365ad0e36a",
+  "build_variants": {
+    "soft_body_off": {
+      "cmake": "-DPRIMAL_ENABLE_SOFT_BODY=OFF",
+      "expect_soft_capabilities_enabled": false
+    },
+    "soft_body_on_compile_only": {
+      "cmake": "-DPRIMAL_ENABLE_SOFT_BODY=ON",
+      "expect_soft_capabilities_compile_flag": true,
+      "note": "SB0 only asserts the compile flag bit; soft create/step arrive in SB1"
+    }
+  },
+  "existing_physics_ctests": [
+    "UnitPhysicsSimulation",
+    "UnitPhysicsComponents",
+    "UnitPhysicsM4",
+    "UnitTestPhysicsJoints",
+    "UnitTestPhysicsCharacter",
+    "UnitHierarchyPhysics",
+    "UnitRuntimeClockPhysicsFluid"
+  ],
+  "existing_physics_ctests_notes": {
+    "UnitRuntimeClockPhysicsFluid": "Registered only when particle FX is enabled; OFF builds must list it as expected-absent rather than silent skip of the whole suite."
+  },
+  "sb0_new_ctests": [
+    "UnitSoftBodySb0"
+  ],
+  "sb0_python": [
+    "Testing/SoftBody/test_sb0_baseline.py",
+    "Testing/SoftBody/check_dependency_boundary.py"
+  ],
+  "planned_later_ctests": {
+    "SB1": [
+      "UnitSoftBodyCook",
+      "UnitSoftBodyWorld",
+      "UnitSoftBodyClock",
+      "UnitSoftBodyLifecycle"
+    ],
+    "SB2": [
+      "UnitSoftBodyDeformFrame"
+    ],
+    "SB4": [
+      "UnitSoftBodyCpuBaseline",
+      "UnitSoftBodyCpuP02",
+      "UnitSoftBodyCpuP03",
+      "UnitSoftBodyCpuP04"
+    ]
+  },
+  "sb4_p01_lite": {
+    "ctest": "UnitSoftBodyCpuBaseline",
+    "variants": ["soft_off", "soft_on_empty"],
+    "ci_defaults": { "warm": 120, "sample": 300 },
+    "formal": { "warm": 120, "sample": 1200, "order": "A-B-B-A", "rounds": 3, "p95_delta_ms_candidate": 0.1 },
+    "note": "Harness records one variant per build; cross-build A–B delta signed offline / Soft body logs"
+  },
+  "sb4_p02_lite": {
+    "ctest": "UnitSoftBodyCpuP02",
+    "cloths": 4,
+    "grid": "9x9",
+    "modes": ["static_capture", "replay_only", "solve_only", "full_cpu"],
+    "ci_defaults": { "warm": 60, "sample": 120 },
+    "formal": { "solve_p95_ms": 2.0, "expand_pack_p95_ms": 1.0, "build": "Release" },
+    "note": "CPU-only; GPU upload/draw deferred to SB2-G"
+  },
+  "sb4_p03_lite": {
+    "ctest": "UnitSoftBodyCpuP03",
+    "ladder": [1, 4, 16],
+    "grid_default": "9x9",
+    "hires_env": "PRIMAL_SOFT_P03_HIRES",
+    "checks": ["completed_step_advances", "dense_contact_drain", "quota_exceeded_on_overflow"],
+    "ci_defaults": { "warm": 30, "sample": 60, "hires": 0 },
+    "note": "BudgetExceeded maps to soft_result::quota_exceeded; hi-res 65/129 opt-in"
+  },
+  "sb4_p04_lite": {
+    "ctest": "UnitSoftBodyCpuP04",
+    "checks": ["finite_positions", "pause_no_step", "reset_teleport", "reload_x100", "empty_after_unload"],
+    "ci_defaults": { "soak": 300, "reloads": 100 },
+    "formal": { "soak_minutes": 30, "asan_ubsan": true },
+    "note": "CI short soak; formal 30min + sanitizers offline/CI job"
+  },
+  "sb4_p05_lite": {
+    "script": "Testing/SoftBody/check_sb4_evidence.py",
+    "rollup": "Testing/SoftBody/sb4_evidence_rollup.json",
+    "checks": ["required_ctests", "acceptance_started", "workflow_markers", "physics_regression", "missing_intercept", "forbidden_device_intercept"],
+    "note": "CPU SoftBody subset only; window/editor/RHI deferred to SB2-G"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "publication": "r2-verified",
+  "description": "Sponza viewport robot source GLBs. The body contains the walk clip.",
+  "assets": [
+    {
+      "id": "robot-v1",
+      "path": "EngineTest/assets/robots/robot_v1_zoned.glb",
+      "sha256": "387c9641a3386ecbe7ddf0e15fe67dfd08ce05ba5b35c12273b9361aa3a94613",
+      "size": 21462964,
+      "key": "sha256/387c9641a3386ecbe7ddf0e15fe67dfd08ce05ba5b35c12273b9361aa3a94613/robot_v1_zoned.glb",
+      "groups": ["sponza-play-p0"]
+    },
+    {
+      "id": "robot-v1-run",
+      "path": "EngineTest/assets/robots/meshy_run.glb",
+      "sha256": "87be86d2e6dd25ee7f6f1a9b00ec7cfc786240f4df10029baae554fc52cf8296",
+      "size": 23472332,
+      "key": "sha256/87be86d2e6dd25ee7f6f1a9b00ec7cfc786240f4df10029baae554fc52cf8296/meshy_run.glb",
+      "groups": ["sponza-play-p0"]
+    }
+  ]
+}

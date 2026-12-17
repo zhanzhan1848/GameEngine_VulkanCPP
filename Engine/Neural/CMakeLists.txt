@@ -1,0 +1,30 @@
+function(primal_neural_precise_fp target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /fp:precise)
+    else()
+        target_compile_options(${target} PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+endfunction()
+
+add_library(PrimalNeuralCore STATIC Core/PnnModel.cpp Core/Sha256.cpp)
+add_library(PrimalNeuralRuntime STATIC Runtime/Session.cpp Assets/RuntimePackage.cpp)
+add_library(PrimalNeuralCPU STATIC Backends/CPU/Reference.cpp)
+add_library(PrimalNeuralMLX STATIC EXCLUDE_FROM_ALL Backends/MLX/ShimLibrary.cpp)
+
+foreach(target IN ITEMS PrimalNeuralCore PrimalNeuralRuntime PrimalNeuralCPU PrimalNeuralMLX)
+    target_compile_features(${target} PUBLIC cxx_std_20)
+    target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    primal_neural_precise_fp(${target})
+endforeach()
+
+target_link_libraries(PrimalNeuralRuntime PUBLIC PrimalNeuralCore)
+target_link_libraries(PrimalNeuralCPU PUBLIC PrimalNeuralRuntime)
+
+add_library(PrimalNeuralAsync STATIC EXCLUDE_FROM_ALL Runtime/AsyncQueue.cpp)
+target_link_libraries(PrimalNeuralAsync PUBLIC PrimalNeuralRuntime)
+set_target_properties(PrimalNeuralAsync PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_library(PrimalNeuralForecast STATIC EXCLUDE_FROM_ALL Observers/Forecast.cpp)
+target_link_libraries(PrimalNeuralForecast PUBLIC PrimalNeuralCPU)
+primal_neural_precise_fp(PrimalNeuralForecast)

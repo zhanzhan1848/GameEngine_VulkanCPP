@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "default": "en",
+  "languages": {
+    "en": {"name":"English", "menu":"Game", "language":"Language", "captions":"Show subtitles", "door":"The courtyard door is open.", "patrol":"The guard returns to the courtyard.", "instructions":"Follow the guard through the open door, cross the courtyard and wait by the stone archway until the next patrol returns."},
+    "zh-Hans": {"name":"简体中文", "menu":"游戏", "language":"语言", "captions":"显示字幕", "door":"通向庭院的大门已经打开。", "instructions":"穿过大门进入庭院，跟随巡逻守卫前往石拱门。抵达后请留在原地，等下一队守卫返回再一起出发。"}
+  },
+  "subtitles": [{"start":1,"end":75,"key":"door"},{"start":75,"end":165,"key":"patrol"},{"start":167,"end":195,"key":"instructions"}]
+}

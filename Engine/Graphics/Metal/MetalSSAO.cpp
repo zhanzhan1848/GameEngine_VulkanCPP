@@ -1,12 +1,14 @@
-#include "MetalSSAO.h"
+#include "MetalPostProcess.h"
 
 #include "MetalCore.h"
 #include "MetalResource.h"
 #include "MetalCamera.h"
+#include <iostream>
 #include "MetalShader.h"
 #include "MetalGPass.h"
 #include "MetalLight.h"
 #include "shaders/ShaderType.h"
+#include "Engine/Common/CoreLogStream.h"
 
 namespace primal::graphics::metal::ssao
 {
@@ -67,11 +69,28 @@ namespace primal::graphics::metal::ssao
         {
             MTL::Device* device{ core::get_device() };
             NS::Error* pError{ nullptr };
-            ssao_pipeline_state = device->newComputePipelineState(shader::get_engine_shader( shader::engine_shader::ssao_calculate ).get(), &pError);
+            
+            // 获取SSAO计算着色器并检查有效性
+            auto ssao_shader = shader::get_engine_shader( shader::engine_shader::ssao_calculate );
+            if (!ssao_shader.get()) {
+                return false;
+            }
+            ssao_pipeline_state = device->newComputePipelineState(ssao_shader.get(), &pError);
             MTL_CHECK_ERROR(pError)
 
-            ssao_blur_pipeline_state = device->newComputePipelineState(shader::get_engine_shader(shader::engine_shader::ssao_blur).get(), &pError);
+            // 为SSAO计算管线状态设置名称
+            NAME_METAL_OBJECT(ssao_pipeline_state, "ssao_pipeline_state");
+
+            // 获取SSAO模糊着色器并检查有效性
+            auto ssao_blur_shader = shader::get_engine_shader(shader::engine_shader::ssao_blur);
+            if (!ssao_blur_shader.get()) {
+                return false;
+            }
+            ssao_blur_pipeline_state = device->newComputePipelineState(ssao_blur_shader.get(), &pError);
             MTL_CHECK_ERROR(pError);
+
+            // 为SSAO模糊管线状态设置名称
+            NAME_METAL_OBJECT(ssao_blur_pipeline_state, "ssao_blur_pipeline_state");
 
             return ssao_pipeline_state != nullptr && ssao_blur_pipeline_state != nullptr;
         }
@@ -115,7 +134,14 @@ namespace primal::graphics::metal::ssao
 
     bool initialize()
     {
-        return create_ssao_texture(initial_dimensions) && create_pipeline_state();
+        // Avalonia editor / contexts without the precompiled engine shaders
+        // blob will fail create_pipeline_state (no shader available). Treat
+        // that as a soft failure — the SSAO pass just won't run, but the rest
+        // of graphics::initialize should still succeed.
+        if (!create_pipeline_state()) {
+            PRIMAL_LOG_STREAM(Error, "RHI") << "[MetalSSAO] pipeline state unavailable; SSAO pass disabled." << std::endl;
+        }
+        return create_ssao_texture(initial_dimensions);
     }   
 
     void shutdown()
@@ -149,6 +175,7 @@ namespace primal::graphics::metal::ssao
 
     void ssao_pass(MTL::CommandBuffer* buffer, const metal_frame_info& metal_info)
     {
+        if (!ssao_pipeline_state) return;
         const u32 frame_index{ metal_info.frame_index };
 		MTL::Buffer* current_non_cullable_light_buffer{ light::non_cullable_light_buffer(frame_index) };
 
@@ -173,6 +200,7 @@ namespace primal::graphics::metal::ssao
 
     void ssao_blur(MTL::CommandBuffer* buffer, const metal_frame_info& metal_info)
     {
+        if (!ssao_blur_pipeline_state) return;
         if (metal_info.surface_width != ssao_params.view_width &&
 			metal_info.surface_height != ssao_params.view_height &&
 			math::is_equal(metal_info.camera->field_of_view(), ssao_params.camera_fov))

@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 2,
+  "name": "Default Play HUD",
+  "root": {
+    "id": "root",
+    "type": "Panel",
+    "properties": { "background": "#00000000" },
+    "children": [
+      {
+        "id": "manaPanel",
+        "type": "Image",
+        "properties": { "layoutMode": "anchor", "anchor": "left|top", "offset": "8,8", "width": "122", "height": "36", "image": "HudCore.png" }
+      },
+      {
+        "id": "manaLabel",
+        "type": "Text",
+        "properties": { "layoutMode": "anchor", "anchor": "left|top", "offset": "42,11", "width": "33", "height": "19", "fontSize": "15", "color": "#F5FAFFFF", "text": "100" },
+        "bindings": [ { "path": "player.mana", "property": "text" } ]
+      },
+      {
+        "id": "energyUnit",
+        "type": "Text",
+        "properties": { "layoutMode": "anchor", "anchor": "left|top", "offset": "79,13", "width": "27", "height": "14", "fontSize": "11", "color": "#C1D6E5FF", "text": "能量" }
+      },
+      {
+        "id": "manaBar",
+        "type": "ProgressBar",
+        "properties": { "layoutMode": "anchor", "anchor": "left|top", "offset": "45,30", "width": "13", "height": "6", "min": "0", "max": "20", "value": "100", "background": "#263D4AFF", "fill": "#55E9F9FF" },
+        "bindings": [ { "path": "player.mana", "property": "value" } ]
+      },
+      {
+        "id": "manaBar2",
+        "type": "ProgressBar",
+        "properties": { "layoutMode": "anchor", "anchor": "left|top", "offset": "60,30", "width": "13", "height": "6", "min": "20", "max": "40", "value": "100", "background": "#263D4AFF", "fill": "#55E9F9FF" },
+        "bindings": [ { "path": "player.mana", "property": "value" } ]
+      },
+      {
+        "id": "manaBar3",
+        "type": "ProgressBar",
+        "properties": { "layoutMode": "anchor", "anchor": "left|top", "offset": "75,30", "width": "13", "height": "6", "min": "40", "max": "60", "value": "100", "background": "#263D4AFF", "fill": "#55E9F9FF" },
+        "bindings": [ { "path": "player.mana", "property": "value" } ]
+      },
+      {
+        "id": "manaBar4",
+        "type": "ProgressBar",
+        "properties": { "layoutMode": "anchor", "anchor": "left|top", "offset": "90,30", "width": "13", "height": "6", "min": "60", "max": "80", "value": "100", "background": "#263D4AFF", "fill": "#55E9F9FF" },
+        "bindings": [ { "path": "player.mana", "property": "value" } ]
+      },
+      {
+        "id": "manaBar5",
+        "type": "ProgressBar",
+        "properties": { "layoutMode": "anchor", "anchor": "left|top", "offset": "105,30", "width": "13", "height": "6", "min": "80", "max": "100", "value": "100", "background": "#263D4AFF", "fill": "#55E9F9FF" },
+        "bindings": [ { "path": "player.mana", "property": "value" } ]
+      },
+      {
+        "id": "castLight",
+        "type": "Button",
+        "properties": { "layoutMode": "anchor", "anchor": "right|top", "offset": "-11,12", "width": "82", "height": "28", "text": "", "background": "#1C4257F5", "focusColor": "#74EEFFFF" }
+      },
+      {
+        "id": "castLightPlate",
+        "type": "Image",
+        "properties": { "layoutMode": "anchor", "anchor": "right|top", "offset": "-8,9", "width": "88", "height": "34", "image": "HudPulse.png" }
+      },
+      {
+        "id": "castLightLabel",
+        "type": "Text",
+        "properties": { "layoutMode": "anchor", "anchor": "right|top", "offset": "-35,18", "width": "34", "height": "16", "fontSize": "13", "color": "#F5FAFFFF", "text": "投放" }
+      },
+      {
+        "id": "saveCheckpoint",
+        "type": "Button",
+        "properties": { "layoutMode": "anchor", "anchor": "right|top", "offset": "-79,51", "width": "58", "height": "22", "text": "", "background": "#1C4257F5", "focusColor": "#74EEFFFF", "visible": "false" },
+        "bindings": [ { "path": "player.menuVisible", "property": "visible" } ]
+      },
+      {
+        "id": "saveCheckpointPlate",
+        "type": "Image",
+        "properties": { "layoutMode": "anchor", "anchor": "right|top", "offset": "-76,48", "width": "64", "height": "28", "image": "HudSave.png", "visible": "false" },
+        "bindings": [ { "path": "player.menuVisible", "property": "visible" } ]
+      },
+      {
+        "id": "saveCheckpointLabel",
+        "type": "Text",
+        "properties": { "layoutMode": "anchor", "anchor": "right|top", "offset": "-82,54", "width": "34", "height": "16", "fontSize": "13", "color": "#F5FAFFFF", "text": "保存", "visible": "false" },
+        "bindings": [ { "path": "player.menuVisible", "property": "visible" } ]
+      },
+      {
+        "id": "continueCheckpoint",
+        "type": "Button",
+        "properties": { "layoutMode": "anchor", "anchor": "right|top", "offset": "-11,51", "width": "58", "height": "22", "text": "", "background": "#1C4257F5", "focusColor": "#74EEFFFF", "visible": "false" },
+        "bindings": [ { "path": "player.menuVisible", "property": "visible" } ]
+      },
+      {
+        "id": "continueCheckpointPlate",
+        "type": "Image",
+        "properties": { "layoutMode": "anchor", "anchor": "right|top", "offset": "-8,48", "width": "64", "height": "28", "image": "HudResume.png", "visible": "false" },
+        "bindings": [ { "path": "player.menuVisible", "property": "visible" } ]
+      },
+      {
+        "id": "continueCheckpointLabel",
+        "type": "Text",
+        "properties": { "layoutMode": "anchor", "anchor": "right|top", "offset": "-14,54", "width": "34", "height": "16", "fontSize": "13", "color": "#F5FAFFFF", "text": "继续", "visible": "false" },
+        "bindings": [ { "path": "player.menuVisible", "property": "visible" } ]
+      },
+      {
+        "id": "aim",
+        "type": "Image",
+        "properties": { "layoutMode": "anchor", "anchor": "hcenter|vcenter", "offset": "0,0", "width": "22", "height": "22", "image": "HudSight.png" }
+      },
+      {
+        "id": "messagePanel",
+        "type": "Panel",
+        "properties": { "layoutMode": "anchor", "anchor": "hcenter|bottom", "offset": "0,-10", "width": "198", "height": "24", "visible": "false", "background": "#0B1828F2" },
+        "bindings": [ { "path": "player.messageVisible", "property": "visible" } ]
+      },
+      {
+        "id": "messageEdge",
+        "type": "Panel",
+        "properties": { "layoutMode": "anchor", "anchor": "hcenter|bottom", "offset": "-98,-10", "width": "2", "height": "24", "visible": "false", "background": "#55E9F9FF" },
+        "bindings": [ { "path": "player.messageVisible", "property": "visible" } ]
+      },
+      {
+        "id": "lightMessage",
+        "type": "Text",
+        "properties": { "layoutMode": "anchor", "anchor": "hcenter|bottom", "offset": "0,-11", "width": "186", "height": "19", "fontSize": "13", "color": "#E6FBFFFF", "text": "" },
+        "bindings": [ { "path": "player.lightMessage", "property": "text" } ]
+      }
+    ]
+  }
+}

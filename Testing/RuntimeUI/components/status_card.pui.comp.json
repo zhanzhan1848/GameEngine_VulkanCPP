@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "components": {
+    "StatusCard": {
+      "id": "card",
+      "type": "Flex",
+      "properties": {
+        "flexDirection": "column",
+        "gap": "6",
+        "padding": "10",
+        "width": "200",
+        "height": "88"
+      },
+      "children": [
+        {
+          "id": "title",
+          "type": "Text",
+          "properties": { "text": "Title", "height": "24", "fontSize": "16" }
+        },
+        {
+          "id": "value",
+          "type": "Text",
+          "properties": { "text": "--", "height": "28", "fontSize": "20" }
+        },
+        {
+          "id": "badge",
+          "type": "StatusBadge",
+          "properties": { "text": "OK", "height": "24" }
+        }
+      ]
+    }
+  }
+}

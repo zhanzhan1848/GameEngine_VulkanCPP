@@ -1,0 +1,3003 @@
+{
+  "$version": "7830c7629afc0c32",
+  "protocol": "primal.cli.v1",
+  "commands": [
+    {
+      "verb": "aiasset.cook-texture",
+      "channel": "editor",
+      "description": "把源贴图（png/jpg）cook 成引擎原生 .texture（TEXR）落盘并注册——AI 资产PBR 贴图（normal/ORM 等）进材质链的手动入口。三种预设：srgb=true = albedo 预设（sRGB BC7）；normal=true = 法线预设（linear，BC5 自动探测）；两者都 false = 数据贴图预设（linear BC7，ORM/粗糙度/金属度用）。path=源贴图，out=输出 .texture 路径（项目根相对或绝对）。前置：引擎已加载。失败语义：文件不存在 NOT_FOUND；引擎未加载 NOT_READY；cook 失败 ENGINE_ERROR（status/nativeError 给出）。",
+      "example": "{\"path\":\"/tmp/pbr/robot_v1_orm.png\",\"out\":\"Content/AiAssets/robot_v1/robot_v1_textures/robot_v1_orm.texture\",\"srgb\":false}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "out",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "srgb",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "normal",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "prefer_bc7",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "aiasset.fetch",
+      "channel": "editor",
+      "description": "附着已在 Meshy 网页端生成的远端任务：轮询至完成后下载 GLB 并走 aiasset.import 的导入链。kind=text|image|multi|rig 指明任务族（默认 text；multi/rig 分别对应多视图生成与 rigging 任务，其轮询端点与结果字段不同）。timeout_seconds 总超时（默认 900s；注意 Meshy 的 model_urls 约 1 小时过期，尽快拉回）。后台长任务，返回 taskId。前置：MESHY_API_KEY（环境变量或项目根 .env，环境变量优先）+ 已打开项目。失败语义同 aiasset.generate。",
+      "example": "{\"provider\":\"meshy\",\"remote_task\":\"cb1f1c22-...\",\"kind\":\"multi\"}",
+      "params": [
+        {
+          "name": "remote_task",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "provider",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "kind",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "timeout_seconds",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "aiasset.generate",
+      "channel": "editor",
+      "description": "提交 Meshy 3D 生成任务（三选一：prompt=文生；image=单图 URL；image_paths=本地多视图 1-4 张 jpg/png/webp，每张 ≤20MB，第一张为正视图，经 base64 data URI 上传）。多视图/图生对 Meshy v2 端点（multi-image-to-3d/image-to-3d），pbr=true → texture_model=meshy-7 + enable_pbr（金属/粗糙度/法线贴图，引擎 ORM 链消费），pbr=false → meshy-n1（仅 base color）。ai_model 缺省 latest（=meshy-7.5）；geometry_resolution 仅多视图端点收（standard/2k/4k，默认 2k，4k 需 meshy-7.5/latest）；texture_resolution 2k/4k/8k（默认 2k）。art_style 仅文生模式透传（缺省不发）。完成后下载 GLB 并自动走 aiasset.import 的导入链（骨骼化 GLB 自动产 .skel/.anims）。timeout_seconds 总超时（默认 900s，生成通常 1-5 分钟，多视图/PBR 偏上限）。后台长任务，返回 taskId + remoteTask（Meshy 任务 id，可先用网页端看预览）。前置：MESHY_API_KEY（环境变量，或项目根 .env 一行 MESHY_API_KEY=你的key——环境变量优先）+ 已打开项目。失败语义：任务 failed（key 缺失为命令级 NOT_READY；远端 FAILED/超时/下载失败/导入失败在 task.status 的 error 中给出）。",
+      "example": "{\"provider\":\"meshy\",\"image_paths\":[\"/tmp/views/front.png\",\"/tmp/views/side.png\",\"/tmp/views/back.png\"],\"pbr\":true}",
+      "params": [
+        {
+          "name": "provider",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "prompt",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "image",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "image_paths",
+          "type": "array<string>",
+          "required": false
+        },
+        {
+          "name": "ai_model",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "art_style",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "geometry_resolution",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "texture_resolution",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "pbr",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "timeout_seconds",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "aiasset.import",
+      "channel": "editor",
+      "description": "把本地模型文件（.glb/.gltf/.fbx/.obj——Scaniverse/Polycam 采集重建件、Meshy 等生成式工具导出件）按 AI 资产预设导入当前项目。导入策略：先 CookCharacter 骨骼化（glb/gltf/fbx；成功产出 .mesh/.skel/.anims/.skel.report.json 五件套 + 纹理 TEXR + 默认材质图 pin4/5/6），失败回退静态 cook 全链。产物落 Content/AiAssets/&lt;name&gt;/。后台长任务，返回 taskId，task.status 查进度，task.list 的 artifacts 看产物清单。前置：已打开项目、引擎已加载。失败语义：任务 failed，task.status 的 error 给出原因（文件不存在/引擎未加载/cook 失败/60s 导入超时）。",
+      "example": "{\"path\":\"/tmp/robot_rigged.glb\",\"name\":\"robot_v1\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "aiasset.rig",
+      "channel": "editor",
+      "description": "对 Meshy 生成任务或本地 GLB 追加 auto-rig（人形/四足骨架 + 蒙皮权重 + 基础 walk/run 动画）。二选一：remote_task=aiasset.generate 返回的 remoteTask（input_task_id 直引用，免下载上传）；path=本地 GLB（≤100MB，base64 data URI 上传，角色须朝 +Z）。animation_type biped|quadruped（默认 biped）；skeleton_template 默认 meshyrig，可选 mixamo/ue5_mannequin/unity_humanoid/blender_rigify_basic_human 等（biped 限定）；height_meters 目标身高（米，默认 1.8）；include_fingers 默认 false（测试模型无需手指骨）。完成后下载 rigged GLB 走 aiasset.import 导入链（产出 .skel/.anims）；animations=true 时同时下载 Meshy 附赠的 walk/run 动画 GLB 落 task artifacts（anim-walk/anim-run，仅存档不导入——供 S2/S3 序列重定向取用）。上限 38 万三角面（超出先 remesh）。timeout_seconds 总超时（默认 1200s，rig+动画通常 1-3 分钟）。前置：MESHY_API_KEY（环境变量或项目根 .env，环境变量优先）+ 已打开项目。失败语义同 aiasset.generate。",
+      "example": "{\"provider\":\"meshy\",\"remote_task\":\"cb1f1c22-...\",\"skeleton_template\":\"meshyrig\",\"height_meters\":1.8}",
+      "params": [
+        {
+          "name": "provider",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "remote_task",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "animation_type",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "skeleton_template",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "height_meters",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "include_fingers",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "animations",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "timeout_seconds",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.crossfade.clear",
+      "channel": "editor",
+      "description": "移除 .panim.json 顶层 crossfade，基础姿态恢复为纯 base clip（幂等：本就没有时也返回 ok）。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.crossfade.set",
+      "channel": "editor",
+      "description": "设置 .panim.json 顶层 crossfade（首次写入升级为 schemaVersion=2）。基础姿态 = 混合(base@t, clips[to]@(toTime+t), alpha)；to 为 clip 序号（≥0），toTime 单位秒（≥0，缺省 0），alpha 为常量 ∈ [0,1]（0=全 base，1=全 to）。烘焙导出时生效。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"to\":1,\"toTime\":0,\"alpha\":0.5}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "to",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "alpha",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "toTime",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.event.add",
+      "channel": "editor",
+      "description": "向 .panim.json 新增一个确定性动画事件（time 单位秒，须 >= 0）。文件不存在时自动创建。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"time\":0.5,\"name\":\"foot_step\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "time",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.export_gltf",
+      "channel": "editor",
+      "description": "把 cooked 骨架（.skel）与动画容器（.anims）中第 clipIndex 个 clip 烘焙为标准 glTF 2.0（单文件，缓冲内嵌），供动画师精修。逐帧烘焙：base clip（layersPath 中 schemaVersion=2 的顶层 crossfade 生效）→ 分层（fk 层 override/additive，ik 层按 rigPath 的 ikChains 求解后写入）→ 逐帧 TRS。含 ik 层时必须提供 rigPath。layersPath 先经本地 error 级校验（传 rigPath 时同时校验 ik chain 名）。导出前内存自检：重导入姿态误差需 ≤ 1e-4，失败则不写盘。fps 单位 Hz，范围 (0,240]。原生引擎未加载时返回 NOT_READY。",
+      "example": "{\"skeletonPath\":\"Content/Cooked/hero.skel\",\"animsPath\":\"Content/Cooked/hero.anims\",\"clipIndex\":0,\"layersPath\":\"Content/Anim/hero.panim.json\",\"rigPath\":\"Content/Rigs/hero.prig.json\",\"fps\":30,\"outPath\":\"Export/hero_baked.gltf\"}",
+      "params": [
+        {
+          "name": "skeletonPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "animsPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "outPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "clipIndex",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "layersPath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "rigPath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "fps",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.ik.add",
+      "channel": "editor",
+      "description": "向 .panim.json 新增或更新一个 IK 目标层（kind=ik）。首次写入会把文档升级为 schemaVersion=2。chain 为 .prig.json 的 ikChains 名（anim.validate 传 rigPath 时校验）；pole 为 \"x,y,z\" 极向量（缺省 0,1,0）。IK 层仅支持 override，不支持骨骼遮罩（作用域由 chain 决定）。目标关键帧用 anim.ik.key.add 添加。同名层若为 fk 层则拒绝（INVALID_PARAMS），不静默改写。weight 单位 [0,1]。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"name\":\"hand_ik\",\"chain\":\"arm_r\",\"weight\":1,\"pole\":\"0,1,0\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "weight",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "pole",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.ik.key.add",
+      "channel": "editor",
+      "description": "向已存在的 ik 层追加或更新一个目标关键帧。time 单位秒（≥0），x/y/z 单位米（骨架根空间），weight ∈ [0,1]。同一 time 的关键帧会被更新；保存时按 time 升序排列。层不存在返回 NOT_FOUND，层为 fk 层返回 INVALID_PARAMS。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"layer\":\"hand_ik\",\"time\":0.5,\"x\":0.4,\"y\":1.2,\"z\":0.1,\"weight\":1}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "layer",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "time",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "x",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "z",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "weight",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.layer.add",
+      "channel": "editor",
+      "description": "向 .panim.json 新增或更新一个动画分层（Override/Additive + 骨骼遮罩）。文件不存在时自动创建 schemaVersion=1 文档。weight 单位 [0,1]，mode 为 override|additive，mask 为逗号分隔的关节名（可空表示全身）。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"name\":\"wave_upper\",\"clipIndex\":1,\"mode\":\"override\",\"weight\":0.75,\"mask\":\"upper_arm,forearm\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "clipIndex",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "mode",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "weight",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "mask",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.reimport.check",
+      "channel": "editor",
+      "description": "重导入对账（只读，不修改任何文件）：解析外部或编辑后的 glTF，对照骨架输出 missingJoints（骨架有而文件无）、extraNodes（文件有而骨架无）与 layerRepairs（图层遮罩关节在文件中缺失的修复表，图层本身保持不变）。ok=false 表示存在需人工处理的失配。原生引擎未加载时返回 NOT_READY。",
+      "example": "{\"skeletonPath\":\"Content/Cooked/hero.skel\",\"gltfPath\":\"Export/hero_edited.gltf\",\"layersPath\":\"Content/Anim/hero.panim.json\"}",
+      "params": [
+        {
+          "name": "skeletonPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "gltfPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "layersPath",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.reimport.repair",
+      "channel": "editor",
+      "description": "重导入失配修复（写入改名映射，图层保持不变）：把 anim.reimport.check 的 missingJoints（骨架有、文件无的骨骼）映射到 extraNodes 中的 glTF 节点，结果写入 .panim.json 的 jointRenames 字段。renamesJson 为 JSON 对象字符串 { \"骨骼名\": \"glTF 节点名\" }，名称区分大小写；骨骼必须在 missingJoints 中、节点必须在 extraNodes 中且同一节点只能被一个骨骼占用，否则 INVALID_PARAMS 且不写盘。写盘后再次对账，返回 before / after 两份报告与 ok（ok = 修复后整体通过重导入对账）。图层、遮罩、事件、crossfade 不被改写。原生引擎未加载时返回 NOT_READY。",
+      "example": "{\"skeletonPath\":\"Content/Cooked/hero.skel\",\"gltfPath\":\"Export/hero_edited.gltf\",\"layersPath\":\"Content/Anim/hero.panim.json\",\"renamesJson\":\"{\\\"upper_arm\\\":\\\"UpperArm_R\\\"}\"}",
+      "params": [
+        {
+          "name": "skeletonPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "gltfPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "layersPath",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "renamesJson",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "anim.validate",
+      "channel": "editor",
+      "description": "对 .panim.json 执行确定性约束自检：schema（1|2）、layer mode/weight/重复名/事件时间、ik 层结构（chain/pole/space/target 时间严格递增与权重范围）、fk 层不得携带 ik 字段、crossfade 范围。传入 rigPath 时额外校验 fk mask 关节是否在 RigProfile 已知关节/别名集中，以及 ik chain 名是否存在。返回 ok 与结构化 issues。另传 skeletonPath + animsPath 时执行运动学自检（与 anim.export_gltf 同输入烘焙后逐帧检查）：穿地（关节世界 y < groundY，单位 m，预设 -0.005）；hinge 限位超限（需 rigPath，单位度，容差 limitToleranceDeg 预设 0.01）；角速度超限（相邻帧角速度 > maxAngularSpeedDegPerSec，单位 度/秒，预设 720，抽搐判据）。fps 单位 Hz，范围 (0,240]；clipIndex 为 .anims 中的 clip 下标。含 ik 层时运动学自检必须提供 rigPath。返回 kinematic.counts 与 kinematic.violations（kind/frame/time/joint/jointName/value/limit），kinematic.thresholds 回显实际阈值；ok = 结构校验通过 且 运动学无违例。阈值为预设，按项目用参数覆盖。只传 skeletonPath 或 animsPath 之一 → INVALID_PARAMS。原生引擎未加载时运动学部分返回 NOT_READY。",
+      "example": "{\"path\":\"Content/Anim/hero.panim.json\",\"rigPath\":\"Content/Rigs/hero.prig.json\",\"skeletonPath\":\"Content/Cooked/hero.skel\",\"animsPath\":\"Content/Cooked/hero.anims\",\"clipIndex\":0,\"fps\":30,\"groundY\":-0.005,\"limitToleranceDeg\":0.01,\"maxAngularSpeedDegPerSec\":720}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "rigPath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "skeletonPath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "animsPath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "clipIndex",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "fps",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "groundY",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "limitToleranceDeg",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "maxAngularSpeedDegPerSec",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "devicedata.latest",
+      "channel": "editor",
+      "description": "查询已入库信号的最新值与质量（device-data S1；先跑 devicedata.simulate）。signal 省略 = 全部已知信号。质量门限见 devicedata.simulate 描述。",
+      "example": "{\"deviceId\":\"sim-furnace-01\"}",
+      "params": [
+        {
+          "name": "deviceId",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "signal",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "devicedata.simulate",
+      "channel": "editor",
+      "description": "运行确定性模拟设备源并入库（device-data S1）。deviceId 缺省 'sim-furnace-01'；periodMs 采样周期（缺省 500）；seconds 生成时长；seed 缺省 1（同 seed 同序列）；staleWindowSeconds 质量评估窗口（缺省 5）。返回统计（接受/乱序/重复）+ 每信号最新值与质量。纯模拟——无网络、无凭据。",
+      "example": "{\"seconds\":10,\"periodMs\":500,\"seed\":1}",
+      "params": [
+        {
+          "name": "seconds",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "periodMs",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "seed",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "staleWindowSeconds",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "deviceId",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "devicedata.units",
+      "channel": "editor",
+      "description": "列出设备数据单位转换表（device-data S1；仿射对 from→to）。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "editor.diff",
+      "channel": "editor",
+      "description": "逐像素对比两张 PNG（RGB 通道差），输出 meanAbsDelta/maxAbsDelta/changedPixelRatio（任一通道差 > threshold 的像素占比，threshold 默认 8/255）。out 可选：写出差异热图（黑=相同，亮度=差异，红黄白=幅度递增），把「哪里在变」直接可视化。尺寸不同时 sameSize=false。自动测试的基线对比与 agent 改前/改后对比共用本命令。",
+      "example": "{\"a\":\"/tmp/before.png\",\"b\":\"/tmp/after.png\",\"out\":\"/tmp/diff.png\",\"threshold\":8}",
+      "params": [
+        {
+          "name": "a",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "b",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "out",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "threshold",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "editor.metrics",
+      "channel": "editor",
+      "description": "连续渲染 N 帧并输出每帧标量遥测（Rec.709 均亮度/方差/min/max/通道均值，HDR 原值不截断）。排查闪烁/过曝/渐黑的首选入口——标量序列成本比图像回读低几个量级，先看它异常再 editor.record 拉帧序列。frames ≤ 240，耗时约 frames×(渲染+回读)。3D 视口未初始化返回 NOT_READY。",
+      "example": "{\"frames\":60}",
+      "params": [
+        {
+          "name": "frames",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "editor.pass-capture",
+      "channel": "editor",
+      "description": "切换 pass 可视化视图并以编辑器视口相机渲染一帧存 PNG（= editor.pass-view + editor.screenshot 一步到位）。path 必须为绝对路径（相对路径按编辑器进程 cwd 解析），目录自动创建。view 可选：省略时沿用当前视图；restore=true 时截图后恢复切换前的视图（默认 false，保持所选视图便于连续取图）。format 可选：hdr=RGBA16F 主 RT（默认）；ldr=一次性 BGRA8 RT（诊断管线格式组合因素用）。失败语义：未知名返回 InvalidParams；视口未就绪返回 NOT_READY；目标 pass 未产出时引擎回退正常画面（PNG 即回退画面），命令仍成功。",
+      "example": "{\"path\":\"/tmp/albedo.png\",\"view\":\"meshlet\",\"restore\":false,\"format\":\"hdr\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "view",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "restore",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "format",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "editor.pass-view",
+      "channel": "editor",
+      "description": "切换视口 pass 可视化视图（整屏显示该 pass 结果）。可选值由引擎枚举：off/albedo/normal/orm/depth/velocity/visibility/meshlet/cluster/mesh/ssao/deferred/gi_indirect/spgi/sc_atlas/sc_albedo/sc_normal/sc_depth/spgi_raw/sc_emissive/sc_shadow/sc_indirect/sc_tile/sc_tile_aux（editor.schema 返回的命令描述为准）。前置：选中非 off 视图会强制编辑器切到完整渲染图路径（Deferred+GI），视口离开轻量前向；off 恢复。失败语义：未知名返回 InvalidParams 并附合法名单；目标 pass 未启用/内容未就绪时引擎回退正常画面（日志提示），命令仍成功。相关：editor.pass-capture 可一步切视图+截图。",
+      "example": "{\"view\":\"albedo\"}",
+      "params": [
+        {
+          "name": "view",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "editor.ping",
+      "channel": "editor",
+      "description": "编辑器命令通道存活检查。返回进程信息、引擎加载状态、当前打开的项目与场景名。任何通道排障都从这里开始：连不上它等价于 exit code 5（编辑器未运行）。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "editor.record",
+      "channel": "editor",
+      "description": "连续渲染 N 帧并逐帧存 PNG 到目录（frame_0000.png 起）。用于多帧故障取证（闪烁/撕裂/渐黑）与「看→改→验证」的时域证据。帧间引擎由渲染 tick 正常推进，每帧真实耗时在 frameMs 中。frames ≤ 240；out 必须为绝对路径（目录自动创建）。可选 video=xx.mp4：录后用外部 ffmpeg 编码（可选依赖，缺失时 videoEncoded=false 并保留 PNG 序列，不影响成功）。3D 视口未初始化返回 NOT_READY。",
+      "example": "{\"frames\":30,\"out\":\"/tmp/record\"}",
+      "params": [
+        {
+          "name": "frames",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "out",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "video",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "editor.redo",
+      "channel": "editor",
+      "description": "重做上一次被撤销的编辑（与编辑器 Ctrl+Y/Ctrl+Shift+Z 同一栈）。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "editor.schema",
+      "channel": "editor",
+      "description": "返回全部命令的 JSON schema（含 $version 内容哈希、每条命令的参数表/示例/通道标注）。MCP tool 定义与 CI 快照门禁都以它为准。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "editor.screenshot",
+      "channel": "editor",
+      "description": "以编辑器视口相机渲染一帧并存为 PNG（复用视口现有离屏渲染目标，视口画面不受影响）。这是 Agent 的'眼睛'：修改后调用它做可视化验证。path 必须是绝对路径（相对路径按编辑器进程 cwd=可执行目录解析）；目录不存在会自动创建。3D 视口未初始化（无打开项目/窗口最小化前未渲染过）返回 NOT_READY。PNG 与视口同分辨率、RGBA16F → 8bit 色深转换，逐帧调用可构成看→改→验证闭环。",
+      "example": "{\"path\":\"/tmp/viewport.png\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "editor.undo",
+      "channel": "editor",
+      "description": "撤销最近一次编辑（与编辑器 Ctrl+Z 同一 undo 栈，含 UI 与 CLI 的全部操作）。栈空时 ok=true 且 undone=false（不算错误）。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "engine.flush",
+      "channel": "editor",
+      "description": "阻塞直到 GPU 队列排空（WaitIdle）。截图/读回前需要严格时序时使用；editor.screenshot 内部已自带 flush。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "engine.tick",
+      "channel": "editor",
+      "description": "泵动编辑器的引擎作业（异步资产上传等）N 次，返回剩余待上传数。编辑器的渲染是连续的（无需手动 tick 推进画面）；本命令用于加速后台作业消化或在截图前确保资产就位。frames 上限 240。",
+      "example": "{\"frames\":10}",
+      "params": [
+        {
+          "name": "frames",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "entity.create",
+      "channel": "editor",
+      "description": "从工厂创建实体并放入当前场景根。kind 取值见 EntityKind：Empty/Character/Prop/Sphere/Box/Plane/Light/DirectionalLight/EnvironmentLight/Camera。name/position/rotationEuler/scale 可选，创建前注入（一次 undo 即整体撤销）。单位米、旋转为欧拉角（度）、右手系 +Y 向上。创建后视口立即可见。返回新实体（含 entityGuid）。无激活场景返回 NOT_READY。",
+      "example": "{\"kind\":\"Sphere\",\"name\":\"我的球\",\"position\":[0,1,0]}",
+      "params": [
+        {
+          "name": "kind",
+          "type": "enum(Empty|Character|Prop|Sphere|Box|Plane|Light|DirectionalLight|EnvironmentLight|Camera)",
+          "required": true
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "position",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "rotationEuler",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "scale",
+          "type": "vec3",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "entity.delete",
+      "channel": "editor",
+      "description": "按 guid 删除实体（含其组件的原生同步移除），记入 undo 栈。删除选中实体会同步清空选择。guid 无效返回 NOT_FOUND。",
+      "example": "{\"entityGuid\":\"0c9e6c9a-2e5f-4a5b-8b1e-3f2a4d5c6b7a\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "entity.duplicate",
+      "channel": "editor",
+      "description": "按 guid 复制实体（命名追加 _Copy），复制体与本体同位置，返回新实体。与编辑器 Ctrl+D 走同一动作类：目前克隆 Transform 与启用状态，灯光/网格组件的克隆与 UI 行为一致地逐步补齐。",
+      "example": "{\"entityGuid\":\"0c9e6c9a-2e5f-4a5b-8b1e-3f2a4d5c6b7a\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "entity.get",
+      "channel": "editor",
+      "description": "按 guid 查询单个实体：名称、启用状态、父级、组件明细（同 scene.tree 的实体条目形态）。修改类命令的前置查询。实体不存在返回 NOT_FOUND。",
+      "example": "{\"entityGuid\":\"0c9e6c9a-2e5f-4a5b-8b1e-3f2a4d5c6b7a\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "entity.set-material",
+      "channel": "editor",
+      "description": "把材质资产赋给实体 MeshRendererComponent 的材质槽（与 Inspector 编辑同路径：先落文档模型记入 undo，再 SceneSynchronizer.RefreshEntityMaterials 热推引擎——若该材质带图 sidecar 会立即编译并应用）。slot 为 0-based 槽位，缺省 0；slot == 当前槽数 = 追加新槽，超出则 INVALID_PARAMS。材质 guid/path 二选一（path 为 .material.json 的项目相对或绝对路径）。实体没有 MeshRenderer 组件或材质不存在返回 NOT_FOUND。撤销走 editor.undo（与 Inspector 一致）。",
+      "example": "{\"entityGuid\":\"…\",\"path\":\"Content/Materials/Brass.material.json\",\"slot\":0}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "guid",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "slot",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "entity.set-name",
+      "channel": "editor",
+      "description": "按 guid 重命名实体。名字只存在于编辑器文档（不进引擎）。记入 undo。空名字返回 INVALID_PARAMS。",
+      "example": "{\"entityGuid\":\"…\",\"name\":\"主门\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "entity.set-transform",
+      "channel": "editor",
+      "description": "按 guid 设置实体变换。position/rotationEuler/scale 均为可选——只传的字段生效（每个字段是完整的三元组，不支持单分量修改）。单位米/度，右手系 +Y 向上。修改后视口即时刷新并推送到引擎。记入 undo。scale 分量必须 > 0。",
+      "example": "{\"entityGuid\":\"…\",\"position\":[1,0,3],\"rotationEuler\":[0,90,0]}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "position",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "rotationEuler",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "scale",
+          "type": "vec3",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.apply",
+      "channel": "editor",
+      "description": "人确认后原子生效提案（确认门的执行动作；由人发起，AI 不得调用）。文件：备份原件到 proposals/<name>/backup-<时间戳>/ 后覆盖；规则 patch：按实体名替换/追加 GameplayRulesComponent（文档模型+UndoRedo，前像记入 manifest 供跨会话回滚）。建议先 gameplay.dryrun 看证据（有 verdict 记录时返回里带 evidence）。失败：NOT_FOUND（提案不存在）、INVALID_PARAMS（已 applied / patch 实体不在场景）。原子性：任一文件复制失败即整体中止（已备份未覆盖的不动），已覆盖部分回滚。",
+      "example": "{\"name\":\"door-faster\"}",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.autonomy.get",
+      "channel": "editor",
+      "description": "读自治政策（只读）。manual=每提案必审（默认）；sandbox=审政策不审个案（回路在 maxFramesPerDryrun/timeoutSecPerDryrun/allowedPathPrefixes 预算内可自主 dryrun+apply，受 maxAutoAppliesPerSession 上限约束；世代级回滚恒需人）。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.autonomy.set",
+      "channel": "editor",
+      "description": "写自治政策（人批准预算与约束=政策审的核心动作）。mode=manual|sandbox；sandbox 必须显式给 allowedPathPrefixes（逗号分隔项目相对前缀，如 Content/Scripts/NPC）与 maxAutoAppliesPerSession>0，否则 INVALID_PARAMS（空政策不构成授权）。预算字段同 get 的说明。",
+      "example": "{\"mode\":\"sandbox\",\"allowedPathPrefixesCsv\":\"Content/Scripts/NPC\",\"maxAutoAppliesPerSession\":5}",
+      "params": [
+        {
+          "name": "mode",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "allowedPathPrefixesCsv",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "maxAutoAppliesPerSession",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "maxFramesPerDryrun",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "timeoutSecPerDryrun",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.diversity",
+      "channel": "editor",
+      "description": "行为流 n-gram 重复率度量（多样性只作下限约束：repeatRate 须低于阈值，不追求最小化——防 Goodhart）。输入一个或多个（逗号分隔）trace CSV（--dryrun 产物；绝对或项目相对路径）：跨运行计算实体的动作流（trace 中 entity=<名> 的记录序），n 默认 3。跨运行重复率=跨文件重复 n-gram 占比；单文件时=文件内重复占比。返回逐实体 {ngrams, distinct, repeatRate} 与总体值。threshold 给定时 repeatRate ≥ threshold 记 gate=false（门禁判不过——证据门可据此拦截重复行为）。",
+      "example": "{\"tracesCsv\":\"a.csv,b.csv\",\"n\":3,\"threshold\":0.6}",
+      "params": [
+        {
+          "name": "tracesCsv",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "n",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "threshold",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.dryrun",
+      "channel": "editor",
+      "description": "对提案跑固定步长（1/60）dry-run 出行为证据。导出当前场景包到临时目录，把提案 Lua 覆盖进包旁同名相对路径（Player 解析包相对优先），并（若有）把规则patch 应用到场景克隆后导出——激活场景与项目文件零改动。启动 PrimalPlayer --dryrun frames --trace-out，等进程退出（timeoutSec 预算，超时杀进程并在 verdict 标记）。产物：trace.csv（确定性口径 index/frame/kind/detail，两轮逐位一致）+ verdict.json（证据指针/预算与实际值/事件直方图）。失败：NOT_FOUND（提案不存在）、INVALID_PARAMS（帧数/超时非法、提案已 applied）、ENGINE_ERROR（Player 缺失/退出码非 0——细节看 stderr.log）。",
+      "example": "{\"name\":\"door-faster\",\"frames\":150,\"timeoutSec\":120}",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "frames",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "timeoutSec",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.generation.list",
+      "channel": "editor",
+      "description": "列 NPC 的世代链（generation/parent/proposal/rulesHash 摘要/证据与记忆指针）。npc 省略=列全部 NPC。只读。",
+      "example": "{\"npc\":\"Guard\"}",
+      "params": [
+        {
+          "name": "npc",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.generation.record",
+      "channel": "editor",
+      "description": "登记一个 NPC 世代切换点（generation id 单调 +1；改进只发生在切换点）。proposal 为已 applied 的提案名（证据链）；memoryCsv 可选=该 NPC 的 trace CSV（事件流投影，存为世代记忆快照）。审计断言：rulesHash（当前场景全部规则组件的规范化哈希）与父世代必须一致——人设参数世代间零改动，人是缰绳；不一致直接 INVALID_PARAMS（除非 allowHumanRulesEdit=true 显式标注这是人的修改——仍会记录变更并留痕）。失败：NOT_FOUND（提案未 applied）、INVALID_PARAMS（哈希漂移/参数非法）。",
+      "example": "{\"npc\":\"Guard\",\"proposal\":\"guard-g3\",\"memoryCsv\":\".Primal/gameplay/dryrun/guard-g3-x/trace.csv\"}",
+      "params": [
+        {
+          "name": "npc",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "proposal",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "memoryCsv",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "note",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "allowHumanRulesEdit",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.generation.rollback",
+      "channel": "editor",
+      "description": "世代回滚（人的最终决定权——sandbox 自治不覆盖本命令）。回滚到 parent 世代：提案按其 backup 恢复文件（若该提案已 applied）——世代切换点原子回退；不修改任何世代记录（世代链只增不改，回滚后新世代=继续演进）。失败：INVALID_PARAMS（世代不存在/已是首代）。",
+      "example": "{\"npc\":\"Guard\"}",
+      "params": [
+        {
+          "name": "npc",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.propose",
+      "channel": "editor",
+      "description": "登记一份玩法提案（AI 产出的唯一进入形式——不直接生效）。filesCsv 为逗号分隔的文件条目，两种形态：'路径'（绝对或项目相对——apply 落点=其项目相对路径，适合替换既有脚本）或 '源|目标'（源任意可达路径，目标=项目相对 .lua——变体放临时处不留工作区）。文件复制进提案 files/ 下按目标路径存档。rulesPatchJson 可选：JSON 数组 [{entity:'实体名',rules:{InitialState/States/Transitions/Triggers/Tasks 字段}}]——apply 时按实体名替换/追加 GameplayRulesComponent（文档模型+Undo）。同名提案覆盖（重新提案）。失败：NOT_READY（无项目/场景）、INVALID_PARAMS（名/文件非法）、NOT_FOUND（文件不存在）。",
+      "example": "{\"name\":\"door-faster\",\"filesCsv\":\"/tmp/door_v2.lua|Content/Scripts/door.lua\"}",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "filesCsv",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "note",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "rulesPatchJson",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.reject",
+      "channel": "editor",
+      "description": "驳回提案并把原因回喂给 AI 迭代（人的决定面之一，与 apply/只调参数 并列——单次确认 ≤3 个决定）。reason 必填（回喂的上下文核心）；manifest 记 rejected + reason + 时间，状态回可重提（同名 re-propose 即迭代，历史 verdict 保留）。返回反馈包：原因 + 最近 verdict 指针 + 当前契约摘要（实体→规则组件 JSON），AI 拿它迭代不丢上下文。失败：NOT_FOUND（提案不存在）、INVALID_PARAMS（reason 为空）。",
+      "example": "{\"name\":\"door-faster\",\"reason\":\"开门太快，破坏探索节奏；保留触发距离\"}",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "reason",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.review.open",
+      "channel": "editor",
+      "description": "打开共创回路决定面窗口（S3 确认面的 UI 壳）：逐提案三个动作——批准生效（=gameplay.apply）/ 驳回（必填原因，回喂 AI）/ 重新取证（=dryrun）。只调参数不在此窗（人经 Inspector/组件命令改 L0 数值+Undo）。幂等：已开则置前。失败：NOT_READY（无项目/UI 未就绪）。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.rollback",
+      "channel": "editor",
+      "description": "回滚已 applied 的提案：文件从备份恢复（无原作的删除）；规则 patch 按前像恢复（文档模型+Undo 记录恢复动作）。幂等边界：提案未 applied 返回 INVALID_PARAMS。回滚后状态回 proposed（可再改再验）。",
+      "example": "{\"name\":\"door-faster\"}",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.rules.attach",
+      "channel": "editor",
+      "description": "给实体挂 GameplayRulesComponent（已有则幂等返回）。空契约起步（InitialState空=仅触发器段）；编辑走 Inspector GAMEPLAY RULES 段（JSON，文档模型+Undo）或提案 patch。改动走 UndoRedo。失败：NOT_FOUND（实体不存在）。",
+      "example": "{\"entityGuid\":\"…\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "gameplay.status",
+      "channel": "editor",
+      "description": "列出全部提案与状态（proposed/applied）、文件数、是否有 dry-run 证据。附目录位置。只读。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "integrations.list",
+      "channel": "editor",
+      "description": "集成中心：列出软件/Skill 清单（software-integrations S1）。refresh=false 读用户级缓存（无缓存返回 unknown 状态并提示刷新）；refresh=true 重新静态发现并写缓存（无进程启动/无网络访问）。每条软件记录: softwareId/category/isRemote/status/version(null=未知)/resolvedPath/manualPath/candidates。status: unknown=未扫描、not-found=候选与手动路径均未命中（≠软件不存在）、discovered=入口存在（可调用性未验证，probe 属后续阶段）、config-missing=手动路径缺失。Skill 清单只读扫描 *.skill.json（user=…/.primal/skills；项目根 Skills 由宿主注入），损坏文件计入 skipped。纯读 + 显式刷新，无副作用。",
+      "example": "{\"refresh\":true}",
+      "params": [
+        {
+          "name": "refresh",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "light.set",
+      "channel": "editor",
+      "description": "按 guid 修改实体上的 Light 组件参数。所有字段可选——只传的字段生效。lightType 取值 Directional/Point/Spot/Rectangle；range 为米，intensity/range ≥ 0，color 为线性 RGB 0..1。新灯强度为 lux（方向）或总流明（点/聚光），旧灯沿用旧强度。矩形 widthMeters/heightMeters 为正的世界米，自身 +Z 面发光，twoSided 可开双面。默认总流明（计所有发光面），luminanceNits=true 时 intensity 为 cd/m²。useEntityMeshAsEmitter=true 时同一实体的可见网格与矩形共用一个发光源。innerHalfAngleDegrees 和 outerHalfAngleDegrees 为灯轴起算的半角，0 ≤ 内 ≤ 外 ≤ 90 度，越界返回 INVALID_PARAMS。修改后立即推送引擎（与 Inspector 编辑同路径），记入 undo。实体没有 Light 组件返回 NOT_FOUND（先 entity.create kind=Light/DirectionalLight）。",
+      "example": "{\"entityGuid\":\"…\",\"intensity\":8,\"color\":[1,0.5,0.2]}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "lightType",
+          "type": "enum(Directional|Point|Spot|Rectangle)",
+          "required": false
+        },
+        {
+          "name": "intensity",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "color",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "range",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "castShadow",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "isEnabled",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "innerHalfAngleDegrees",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "outerHalfAngleDegrees",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "widthMeters",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "heightMeters",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "twoSided",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "luminanceNits",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "useEntityMeshAsEmitter",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "material.create",
+      "channel": "editor",
+      "description": "创建材质资产（与内容浏览器“新建材质”同路径）：写 <folder>/<name>.material.json 并注册 AssetRegistry（.meta 落 GUID）。graph=true 同时创建最小合法图 sidecar（单个 MaterialOutput 节点，1-based 节点 id=1），后续用 material.graph.* 连线。folder 为项目相对目录，默认项目 Content 根。name 只允许字母/数字/下划线/连字符（防止路径注入）；目标文件已存在返回 ALREADY_EXISTS。",
+      "example": "{\"name\":\"Brass\",\"folder\":\"Content/Materials\",\"graph\":true}",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "folder",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "graph",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "material.graph.add-node",
+      "channel": "editor",
+      "description": "向材质图 sidecar 追加一个节点并保存。type 为注册节点类型名（material.graph.node-types 可枚举，如 ConstantFloat3/Add/Multiply/SampleTexture/MaterialOutput）。x/y 为编辑器画布坐标（可选，缺省按现有节点数网格排布）。返回 1-based nodeId（0 表示失败；后续 connect/set-param 用它寻址）。材质无 sidecar 返回 NOT_FOUND；type 未注册返回 INVALID_PARAMS。",
+      "example": "{\"path\":\"Content/Materials/Brass.material.json\",\"type\":\"ConstantFloat3\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "guid",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "type",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "x",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "material.graph.connect",
+      "channel": "editor",
+      "description": "在材质图两点间连一条边并保存。fromNode/toNode 为 1-based nodeId，fromPin/toPin 为 0-based 管脚序号（输出脚→输入脚方向）。同一输入脚重连会替换旧边（与编辑器画布一致）。节点/管脚越界或方向非法返回 INVALID_PARAMS。连线后图的编译错误随响应 errors 返回（空数组 = 通过）。",
+      "example": "{\"path\":\"Content/Materials/Brass.material.json\",\"fromNode\":2,\"fromPin\":0,\"toNode\":1,\"toPin\":0}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "guid",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "fromNode",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "fromPin",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "toNode",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "toPin",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "material.graph.disconnect",
+      "channel": "editor",
+      "description": "移除材质图中一条边并保存。寻址参数与 material.graph.connect 完全一致；边不存在时视为成功（幂等），响应 removed=false。",
+      "example": "{\"path\":\"Content/Materials/Brass.material.json\",\"fromNode\":2,\"fromPin\":0,\"toNode\":1,\"toPin\":0}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "guid",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "fromNode",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "fromPin",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "toNode",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "toPin",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "material.graph.get",
+      "channel": "editor",
+      "description": "读取材质图当前拓扑：nodes（1-based id + 类型 + 画布坐标）、connections（1-based 端点）、executeErrors（编译错误）与原始 JSON（params 明细在内）。材质没有 sidecar 时返回 hasGraph=false（不是错误）。LLM 修改图前先读本命令建立寻址。",
+      "example": "{\"path\":\"Content/Materials/Brass.material.json\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "guid",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "material.graph.node-types",
+      "channel": "editor",
+      "description": "枚举引擎注册的全部材质图节点类型（含显示名/分类/是否输出节点），以及每个类型的输入/输出管脚名与参数描述符（名称/类型/取值范围）。批创建连线前先调用本命令确定 type 名、pin 序号与 param 名。引擎未加载返回 NOT_READY。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "material.graph.set-param",
+      "channel": "editor",
+      "description": "设置材质图中某节点的参数并保存。node 为 1-based nodeId（material.graph.get 查询）。param 为参数名（如 ConstantFloat3.value / ConstantTexture.asset_path / SampleTexture.srgb）。floats 与 text 二选一：floats 长度 1/2/3/4 分别落 Float/Float2/Float3/Float4；text 落 String（如贴图相对路径）。参数名或类型不匹配时该参数静默失败——响应里 paramApplied=false 即未生效，用 material.graph.node-types 查描述符。",
+      "example": "{\"path\":\"Content/Materials/Brass.material.json\",\"node\":2,\"param\":\"value\",\"floats\":[0.8,0.6,0.2]}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "guid",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "node",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "param",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "floats",
+          "type": "array<number>",
+          "required": false
+        },
+        {
+          "name": "text",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.job.cancel",
+      "channel": "editor",
+      "description": "按 runId 取消当前项目中等待训练结果的作业。保留已有检查点和诊断。重复调用返回现有状态。无项目返回 NOT_READY，作业无效返回 INVALID_PARAMS。",
+      "example": "{\"runId\":\"00000000-0000-0000-0000-000000000001\"}",
+      "params": [
+        {
+          "name": "runId",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.job.complete",
+      "channel": "editor",
+      "description": "外部训练进程按 runId 登记当前项目的 plane_channel.pnn 候选结果。已取消作业保持取消状态。无项目返回 NOT_READY，作业或载荷无效返回 INVALID_PARAMS。",
+      "example": "{\"runId\":\"00000000-0000-0000-0000-000000000001\"}",
+      "params": [
+        {
+          "name": "runId",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.job.status",
+      "channel": "editor",
+      "description": "按 runId 查询当前项目的训练作业。只读取项目私有记录。无项目返回 NOT_READY，作业缺失或属于其他项目返回 INVALID_PARAMS。",
+      "example": "{\"runId\":\"00000000-0000-0000-0000-000000000001\"}",
+      "params": [
+        {
+          "name": "runId",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.job.submit",
+      "channel": "editor",
+      "description": "在当前项目私有工作区登记外部训练作业。inputRevision 是输入快照标识。指定 parentRunId 时要求同一项目、同一输入版本及可读检查点。返回作业目录及标识供训练进程使用。无项目返回 NOT_READY，输入无效返回 INVALID_PARAMS。",
+      "example": "{\"inputRevision\":\"plane-channel-v1\"}",
+      "params": [
+        {
+          "name": "inputRevision",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "parentRunId",
+          "type": "guid",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.model.import",
+      "channel": "editor",
+      "description": "把本机 .pnn 文件导入当前项目的不可变版本。revision 为正整数，featureSchema 与 outputSchema 声明轴序和单位，source 与 license 必填。需要打开项目。文件、格式或版本冲突返回 INVALID_PARAMS。导入后需单独选择版本。",
+      "example": "{\"path\":\"/project/plane_channel.pnn\",\"assetGuid\":\"00000000-0000-0000-0000-000000000001\",\"revision\":1,\"featureSchema\":\"channel.xy.normalized.v1\",\"outputSchema\":\"channel.velocity-pressure.normalized.v1\",\"source\":\"plane-channel seed 37\",\"license\":\"GPL-3.0-only\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "assetGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "revision",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "featureSchema",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "outputSchema",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "source",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "license",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.model.select",
+      "channel": "editor",
+      "description": "选择当前项目已导入的模型版本并登记撤销。revision 为正整数，required 决定启动时校验失败是拒绝切换还是继续原生路径。省略 assetGuid 时清空绑定。无项目返回 NOT_READY，模型缺失或摘要不符返回 INVALID_PARAMS。",
+      "example": "{\"assetGuid\":\"00000000-0000-0000-0000-000000000001\",\"revision\":1,\"required\":false}",
+      "params": [
+        {
+          "name": "assetGuid",
+          "type": "guid",
+          "required": false
+        },
+        {
+          "name": "revision",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "required",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "neural.model.status",
+      "channel": "editor",
+      "description": "只读查询当前项目的模型绑定、轴序与单位语义、来源、许可和实际 CPU 载荷摘要。缺少模型或校验失败时返回原因。无项目返回 NOT_READY。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "prefab.apply",
+      "channel": "editor",
+      "description": "把覆盖提升回源 prefab 文档并保存（prefab S1；实例覆盖值覆盖源值），随后清空实例覆盖。多个实例可逐个 apply——后写胜出（S1 无冲突面板，同属性多实例冲突的处理是 S2）。记入 undo（文档可整体还原）。",
+      "example": "{\"entityGuid\":\"…\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "prefab.capture",
+      "channel": "editor",
+      "description": "捕获 prefab 实例相对源文档的 transform 差异为覆盖（prefab S1）。值与源一致的条目会被移除（还原即清除）。根实体 position 默认不参与（布设意图；includeRootPosition=true 显式包含）。记入 undo。",
+      "example": "{\"entityGuid\":\"…\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "includeRootPosition",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "prefab.overrides",
+      "channel": "editor",
+      "description": "列出 prefab 实例的覆盖（prefab S1）。dryRun=true 额外执行一次捕获对比预览（实例 vs 源文档，不写状态）。返回已存条目 + 诊断（stale=覆盖指向源中已删实体、unmapped=实例实体在源中无同名、duplicateSources=源内重名）。纯读操作。",
+      "example": "{\"entityGuid\":\"…\",\"dryRun\":true}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "dryRun",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "prefab.propagate",
+      "channel": "editor",
+      "description": "源 prefab 更新后刷新实例（prefab S1）：无覆盖的属性取源新值，有覆盖的属性保留实例值（合并语义）；根实体 position 不触碰。实例侧新增的源实体不在此路（重新实例化）——S1 语义如实声明。记入 undo。",
+      "example": "{\"entityGuid\":\"…\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "prefab.revert",
+      "channel": "editor",
+      "description": "把覆盖的源值写回 prefab 实例并清除条目（prefab S1）。entityName 省略 = 全部还原。源/实例已不存在的条目按清理处理并报告。记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"entityName\":\"Capital\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "entityName",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "print.check",
+      "channel": "editor",
+      "description": "3D 打印制造几何检查（print S1）：cooked .mesh → 三角形汤 → 结构化报告。检查项：水密/边界孔洞/非流形边/退化面/绕向不一致/独立壳/有向体积朝向（内朝向警告）/包围盒尺寸。thinWallMeters 省略时薄壁=未判定（不是合格）。ValidationErrors=0 ≠ 打印合格——报告原文如此，不做绿色担保。",
+      "example": "{\"assetGuid\":\"…\",\"thinWallMeters\":0.001}",
+      "params": [
+        {
+          "name": "assetGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "thinWallMeters",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "print.export",
+      "channel": "editor",
+      "description": "导出打印文件（print S1）：cooked .mesh → STL（二进制+旁附清单）或 3MF（Core OPC，unit 显式）。unit: millimeter|centimeter|meter|inch（缺省 millimeter；模型单位=米，自动换算）。输出 <project>/Exports/<资产名>.<ext>——总写新文件，源资产不变。负缩放翻绕向语义在 TransformToUnit（恒等变换下不触发）。导出前自动跑一次检查并在结果附 findings 摘要。",
+      "example": "{\"assetGuid\":\"…\",\"format\":\"3mf\",\"unit\":\"millimeter\"}",
+      "params": [
+        {
+          "name": "assetGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "format",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "unit",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "rig.inspect",
+      "channel": "editor",
+      "description": "检查 .prig.json（RigProfile）内容：返回 skeletonPath、语义别名映射、IK 链与 LookAt 列表。path 可为相对项目根或绝对路径；文件不存在或 JSON 非法时返回错误。",
+      "example": "{\"path\":\"Content/Rigs/hero.prig.json\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "rig.profile.set",
+      "channel": "editor",
+      "description": "在 .prig.json 中新增或更新语义别名映射（alias → joint 骨名）。文件不存在时自动创建 schemaVersion=1 的最小 RigProfile。写盘后返回最新映射数。",
+      "example": "{\"path\":\"Content/Rigs/hero.prig.json\",\"alias\":\"right_hand\",\"joint\":\"mixamorig:RightHand\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "alias",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "joint",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "run.cast-light",
+      "channel": "editor",
+      "description": "向 Render Surface 试玩角色提交一次与 Q 和 HUD 按钮相同的光球动作，按逻辑步合并重复请求。需要已开始试玩且角色拥有碰撞体，否则返回 NOT_READY。瞄准采用当前相机中心的世界射线，距离单位为米。queued 只表示已入队，下一逻辑步处理蓝量和投放失败，用 run.launch surface 查看结果。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "run.checkpoint",
+      "channel": "editor",
+      "description": "通过 Render Surface 试玩 HUD 的同一路径操作项目检查点。action 为 save 或 continue。save 要求角色静止且着地，continue 恢复槽中的场景、玩家世界位姿（米、弧度）、蓝量和光球。返回当前场景、该场景已提交的逻辑步数、玩家稳定身份和蓝量。未试玩或缺少角色控制器返回 NOT_READY，未知操作返回 INVALID_PARAMS。保存或恢复失败返回 ENGINE_ERROR，HUD 显示原因，原场景仍可玩，原有效槽保留。",
+      "example": "{\"action\":\"save\"}",
+      "params": [
+        {
+          "name": "action",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "run.export",
+      "channel": "editor",
+      "description": "导出运行时场景包（与 Run 按钮同一生成器，不启动进程）。portable=true 时把引用的 cooked mesh/纹理/脚本复制进包目录 _assets/，行内路径改写为包相对（_assets/…）——整个 portable 目录可 zip 分发，Player 解析顺序=包内相对→项目根，换机解压即跑（release S1 可搬移资源包）。返回包路径与资产清单（files=包相对路径数组，bytes=复制总字节；非 portable 为空）。无项目/无激活场景返回 NOT_READY。",
+      "example": "{\"portable\":true}",
+      "params": [
+        {
+          "name": "portable",
+          "type": "boolean",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "run.launch",
+      "channel": "editor",
+      "description": "按 mode 启动运行：window=导出运行时场景包并启动外部 PrimalPlayer（与工具栏 Run 按钮原路线相同）；world=导出整个项目，启动 Player，并以当前场景作为可切换、可存档的世界入口；fixed=同样外部 PrimalPlayer，但按 width/height 固定窗口分辨率且不可缩放（width/height 像素，16..8192，默认 1280x720）；surface=在编辑器视口创建默认玩家及独立跟随相机，并使用 RENDER 预设。renderPreset 可为 0..3（前向、延迟、延迟+阴影+AO、再加 GI），省略时沿用工具栏选择。surface Play 执行场景 Lua 和玩法规则，每个逻辑步后求值已打开的序列。返回当前试玩场景和逻辑步数、玩家稳定身份、玩家及相机的运行时实体 ID 和世界位置（米）。facing 为从世界 +Z 朝 +X 的偏航角（弧度），光球含世界位置、目标（米）、线性 RGB 和剩余逻辑步数。默认资产或玩法规则装配失败返回 ENGINE_ERROR；再次 run.launch 复用试玩实体。record=true 时录制逐帧 PNG（frame_%04d.png）：window/fixed 由 player 进程内捕获（渲染帧与捕获帧 1:1，录满 recordFrames 自动退出，0=跟随窗口关闭）；surface 由编辑器侧逐帧捕获（PNG 编码含 GPU WaitIdle，捕获率低于帧率，立即返回）。recordMetrics=true 同时写逐帧亮度 CSV。产物目录 <project>/Captures/<scene>-<时间戳>/。无项目/无激活场景返回 NOT_READY；player 二进制缺失返回 ENGINE_ERROR。window/fixed 模式本命令立即返回启动结果，不等待 player 退出（用 pgrep 或 Captures 目录判断录制完成）；surface 模式用 run.stop 结束。",
+      "example": "{\"mode\":\"surface\",\"record\":true,\"recordFrames\":60,\"recordMetrics\":true}",
+      "params": [
+        {
+          "name": "mode",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "width",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "height",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "record",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "recordFrames",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "recordMetrics",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "renderPreset",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "run.stop",
+      "channel": "editor",
+      "description": "结束运行：surface 模式的 runtime 预览先于外部进程——预览激活时退出预览并恢复启动前的编辑器渲染路径、相机和叠层；否则停止 window/fixed 模式启动的 PrimalPlayer 进程（若有）。幂等：两者都不活跃时返回 stopped=false 而非错误。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "run.world.export",
+      "channel": "editor",
+      "description": "将已加载项目的所有场景、稳定实体标识和运行依赖导出到 .Primal/runtime/world，以当前激活场景为入口，返回可搬移的 project.primalworld 路径。资源路径相对于包，跨场景引用按场景和实体 GUID 定位。无项目或场景返回 NOT_READY，身份冲突、悬空引用或依赖不可读返回 ENGINE_ERROR 并保留上次清单。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "scan.export-demo",
+      "channel": "editor",
+      "description": "把已知模型小样本（桌子+纸箱+0.5m 尺子尺寸标记，两种材质，一盏点光+相机）写成 .primalscan 交换包（版本化 ZIP：manifest.json + 自包含 model.glb + scene.json，全部带 SHA-256）。不依赖打开的项目——冻结 M2 交换格式用。临时文件→回读校验→原子提交。",
+      "example": "{\"path\":\"./studiodesk.primalscan\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "scan.import",
+      "channel": "editor",
+      "description": "导入 .primalscan 扫描包：校验版本/大小/SHA-256/路径范围 → 解包到 Content/Scans/<扫描ID>-r<修订>/（项目相对路径，随项目走）→ 复用 GLB 导入管线烘焙网格 → 经 Scene/GameEntity + UndoRedo 插入扫描模型、点光与相机实体。相同修订重复导入复用解包资产、不重复建实体（返回 reused=true）。包损坏/版本不符/校验失败返回错误并点名文件。",
+      "example": "{\"path\":\"./studiodesk.primalscan\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "scene.bake_lightmaps",
+      "channel": "editor",
+      "description": "烘焙当前激活场景的静态间接光到 lightmap（CPU 路径追踪，后台长任务；task.list/task.status 查进度，产物 lightmap.lmap 自动加载进运行时；output_dir 同步导出 lightmap_page.png 可视化视图：HDR→LDR 为 Reinhard+gamma2.2，per-mesh 矩形白框，便于人工查看）。atlas_size 单位像素（默认 1024）；samples 每纹素采样数（默认 64）；bounces 间接反弹次数（默认 2）；texel_density 纹素/米（默认 16，注意大尺度场景需调低）；denoise 双边滤波开关；output_dir 产物目录（默认 Content/Bakes/<scene-guid>）。per-instance 键为实体稳定键（实体 GUID，跨会话稳定）——增删实体或改实体结构后需重烘焙，旧产物对结构已变的实体会失配。失败语义：任务登记为 failed，task.status 的 error 给出引擎侧摘要。",
+      "example": "{\"atlas_size\":1024,\"samples\":64,\"bounces\":2,\"texel_density\":16}",
+      "params": [
+        {
+          "name": "atlas_size",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "samples",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "bounces",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "texel_density",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "denoise",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "output_dir",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "scene.tree",
+      "channel": "editor",
+      "description": "序列化当前激活场景：场景 guid/名称 + 全部实体的 guid、名称、启用状态、组件清单。Transform 汇总为 position/rotation/scale（单位米/度，右手系，+Y 向上）。这是修改类命令的前置查询：先拿到 entityGuid 再调用实体/组件命令。无打开项目时返回 NOT_READY。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "script.attach",
+      "channel": "editor",
+      "description": "把 Content 内的 .lua 脚本资产挂到实体（已有 LuaScriptComponent 则换绑）。前置：编辑器已打开项目、脚本资产在 Content 内且已注册。parametersJson 为 JSON 对象字符串（键不得含空格；值为字符串）。失败：实体/资产不存在抛 NOT_FOUND，参数非法抛 INVALID_PARAMS。改动走 UndoRedo。",
+      "example": "{\"entityGuid\":\"…\",\"path\":\"Content/Scripts/rotate.lua\",\"parametersJson\":\"{\\\"speed\\\":\\\"0.8\\\"}\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "parametersJson",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "script.info",
+      "channel": "editor",
+      "description": "查询实体脚本组件状态（资产 GUID/名字/路径/参数表）。只读，无副作用。失败：实体不存在或无 LuaScriptComponent。",
+      "example": "{\"entityGuid\":\"…\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "script.set-param",
+      "channel": "editor",
+      "description": "设置/更新/删除实体脚本的单个参数（value=null 删除该键）。改动立即销毁重建引擎实例（begin_play 以新参数重放），走 UndoRedo。失败：无 LuaScriptComponent 或键含空格。",
+      "example": "{\"entityGuid\":\"…\",\"key\":\"speed\",\"value\":\"1.5\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "key",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "value",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.add-camera-cut",
+      "channel": "editor",
+      "description": "加一个分镜头（camera cut）：[startFrame, endFrame) 半开区间由 cameraEntityGuid 取景（endFrame 不含，相邻 shot 不重叠）。相机实体须有 Camera 组件。记入 undo。 无 cut 覆盖的帧回落编辑器相机。",
+      "example": "{\"startFrame\":0,\"endFrame\":48,\"cameraEntityGuid\":\"…\"}",
+      "params": [
+        {
+          "name": "startFrame",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "endFrame",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "cameraEntityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.add-fk-key",
+      "channel": "editor",
+      "description": "在 FK 关节轨写入关节局部旋转/平移关键帧（欧拉度/米）。轨不存在自动创建。animateTranslation=false 时平移保持 bind（旋转键常规形态）。同帧替换，记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"joint\":\"right_hand\",\"frame\":12,\"rotationEuler\":[0,0,45]}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "joint",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "rotationEuler",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "translation",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "animateTranslation",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "name": "interp",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.add-ik-key",
+      "channel": "editor",
+      "description": "在 IK 目标轨写入链目标关键帧（目标位置米/世界系；极向量、权重 0..1）。轨不存在自动创建（chain = RigProfile ikChains[].name）。同帧替换，记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"chain\":\"right_arm\",\"frame\":12,\"target\":[0.5,1.2,0],\"weight\":1}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "target",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "pole",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "weight",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "interp",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.add-key",
+      "channel": "editor",
+      "description": "给实体变换轨加关键帧（无轨时自动建轨）。frame 缺省 = 当前播放头；position/rotationEuler/scale（Vec3，米/度）可省——省略的字段取实体当前值（即对齐当前视角的 K 帧）。同帧已有 key 则替换。interp: Linear|Constant（缺省 Linear）。记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"frame\":12,\"position\":[1,0,3]}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "position",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "rotationEuler",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "scale",
+          "type": "vec3",
+          "required": false
+        },
+        {
+          "name": "interp",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.add-transform-track",
+      "channel": "editor",
+      "description": "给实体加变换关键帧轨（位置/旋转/缩放，单位米/度，右手系 +Y 向上）。实体必须存在于当前场景（guid 用 scene.tree 查）；已有同实体轨返回 NOT_FOUND 语义错误。记入 undo。相机运镜 = 给相机实体加本轨。",
+      "example": "{\"entityGuid\":\"…\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.bake-fk",
+      "channel": "editor",
+      "description": "烘焙：逐帧应用该实体 FK/IK 轨 → 引擎求值 → 关节局部姿态回写为纯 FK 轨键（帧升序，AnimateTranslation=false）。中途姿态读取失败整体失败（不产半成品轨）。整轨替换，记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"joint\":\"right_hand\",\"fromFrame\":0,\"toFrame\":59}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "joint",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "fromFrame",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "toFrame",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.info",
+      "channel": "editor",
+      "description": "查看当前打开序列的摘要：fps/时长/播放头/轨道列表（变换轨的实体 guid 与关键帧数、相机 cut 轨的 shot 列表）。没有打开序列返回 NOT_READY。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.new",
+      "channel": "editor",
+      "description": "新建拍片序列并打开（对标 Level Sequence）。fps 为帧率 1..120（帧↔秒换算与输出速率），durationFrames 为序列长度 ≥1（有效帧区间 [0, durationFrames)）。时间轴是帧号轴，单位米/度。新建仅入内存不落盘——用 sequence.save 持久化到 <project>/Sequences/<name>.pseq。新建即替换当前打开的序列（如有）。",
+      "example": "{\"name\":\"开场运镜\",\"fps\":30,\"durationFrames\":120}",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "fps",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "durationFrames",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.open",
+      "channel": "editor",
+      "description": "打开 .pseq 序列文件（相对路径按项目根解析，也可绝对路径）。文件不存在/JSON 非法返回相应错误。打开即替换当前打开的序列（如有）。",
+      "example": "{\"path\":\"Sequences/开场运镜.pseq\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.pause",
+      "channel": "editor",
+      "description": "暂停预览播放（播放头停在当前帧）。未在播放时幂等返回。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.play",
+      "channel": "editor",
+      "description": "开始视口预览播放（DispatcherTimer @ 序列 fps 逐帧求值应用，相机 cut 自动切机位）。已在播放时幂等返回。播到末帧自动停。surface Play 逐步驱动当前序列期间返回 NOT_READY，先 run.stop 再独立预览。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.remove-key",
+      "channel": "editor",
+      "description": "删除实体变换轨上指定帧的关键帧。轨不存在或该帧无 key 返回 NOT_FOUND。记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"frame\":12}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.remove-property-key",
+      "channel": "editor",
+      "description": "删除属性轨上指定帧的关键帧（sequence S1）。轨不存在或该帧无 key 返回 NOT_FOUND。记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"frame\":12}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": true
+        },
+        {
+          "name": "component",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "property",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.remove-track",
+      "channel": "editor",
+      "description": "删除实体变换轨（含全部关键帧）。轨不存在返回 NOT_FOUND。记入 undo。",
+      "example": "{\"entityGuid\":\"…\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.render",
+      "channel": "editor",
+      "description": "把当前序列离线渲染为 PNG 帧序列（frame_%04d.png，0 起）到 out 目录（绝对路径，自动创建）。逐帧：seek 求值应用 → 按相机 cut 取景（无 cut 帧用编辑器相机）→ 离屏渲染落盘；分辨率 = 3D 视口当前分辨率。确定性：时间只由帧号驱动，同序列两次渲染逐帧一致（可用 editor.diff 验证）。渲染前快照受影响实体 pose，结束后恢复（场景不留录制残留），播放头回到起始帧。可选 video=x.mp4 用外部 ffmpeg 按序列 fps 编码（缺失时 videoEncoded=false，不影响 PNG）。帧数上限 3600。",
+      "example": "{\"out\":\"/tmp/render\",\"video\":\"/tmp/render/intro.mp4\"}",
+      "params": [
+        {
+          "name": "out",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "video",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.save",
+      "channel": "editor",
+      "description": "保存当前打开的序列。path 可选（相对项目根或绝对路径）；省略时用当前路径，首次保存缺省 <project>/Sequences/<name>.pseq。返回落盘路径。",
+      "example": "{}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.set-frame",
+      "channel": "editor",
+      "description": "把播放头移到指定帧并把求值结果应用到场景（预览 scrub）。帧号自动 clamp 到 [0, durationFrames)——越界不报错，返回实际生效帧。播放态修改不入 undo；实体原 pose 在下一次编辑前不会自动恢复（undo 只针对关键帧编辑，不针对 seek）。",
+      "example": "{\"frame\":30}",
+      "params": [
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.set-property-key",
+      "channel": "editor",
+      "description": "给实体属性轨设关键帧（sequence S1；无轨时自动建轨）。component.property 白名单：light.intensity（标量，量纲同 Light 组件）。同帧已有 key 替换；frame 缺省 = 当前播放头。interp: Linear|Constant（缺省 Linear）。目标实体缺对应组件返回 INVALID_PARAMS。记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"frame\":0,\"value\":0}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "value",
+          "type": "number",
+          "required": true
+        },
+        {
+          "name": "component",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "property",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "interp",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.snap-fk-to-ik",
+      "channel": "editor",
+      "description": "FK→IK Snap：把绑定末端实体的当前世界位置写为该实体 IK 轨当前帧目标（权重 1、极向量默认 (0,1,0)）。tipEntityGuid = 末端绑定实体。记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"chain\":\"right_arm\",\"tipEntityGuid\":\"…\",\"frame\":12}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "tipEntityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.snap-ik-to-fk",
+      "channel": "editor",
+      "description": "IK→FK Snap：对该实体全部 FK 关节轨，把最近一次求解的关节局部姿态回写为当前帧 FkKey（引擎求值先跑一次）。无 FK 轨返回 NOT_FOUND。记入 undo。",
+      "example": "{\"entityGuid\":\"…\",\"frame\":12}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "frame",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sequence.stop",
+      "channel": "editor",
+      "description": "停止预览播放并回到第 0 帧（应用第 0 帧求值结果）。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.body.add",
+      "channel": "editor",
+      "description": "为实体添加 Collider + RigidBody 组件并物化物理体。shape: box|sphere（缺省 box）；mode: static|dynamic|kinematic（缺省 dynamic）；half: box 半尺寸或 sphere 半径（米，'s' 或 'x,y,z'，缺省 0.5,0.5,0.5）；mass 千克（缺省 1）；restitution/friction ∈[0,1]（缺省 0.1/0.5）。失败：实体不存在 → NotFound，参数非法 → InvalidParams。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\",\"shape\":\"box\",\"mode\":\"dynamic\",\"mass\":1.0}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "shape",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "mode",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "half",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "mass",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "restitution",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "friction",
+          "type": "number",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.body.status",
+      "channel": "editor",
+      "description": "查询实体物理体的实时状态：position（米）、sleeping。前置：实体已物化物理体（sim.body.add 或同步器推送）。实体不存在 → NotFound；未物化 → materialized:false（非失败）。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.materialize",
+      "channel": "editor",
+      "description": "为所有带 Collider 的存活实体补建物理体（幂等；sim.play 会自动调用）。返回本次新建数量。调试用。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.pause",
+      "channel": "editor",
+      "description": "暂停物理仿真（保留当前状态；sim.step 仍可单步推进）。无参数。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.play",
+      "channel": "editor",
+      "description": "启动物理仿真，按 60 Hz 逻辑时间推进刚体并回写实体 Transform，呈现帧率独立。无参数。须已打开项目；首次调用按默认参数初始化物理世界，初始化失败返回 NotReady。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.add",
+      "channel": "editor",
+      "description": "为实体添加 SoftBody 文档组件（SB3）。preset: hanging_sheet|catch_net|custom（缺省 hanging_sheet）。单位：米/秒；写入场景文档并入 UndoRedo（单条 undo），原生物化随后续同步器/SIM。失败：实体不存在 → NotFound；已有 SoftBody → InvalidParams（冲突）；未知 preset → InvalidParams。返回 component version 与 preset。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\",\"preset\":\"hanging_sheet\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "preset",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.capabilities",
+      "channel": "editor",
+      "description": "查询柔体能力位（无需启动物理世界）：abi_version、format_version、backend（0=none 1=jolt_cpu_xpbd）、modes（bit0=cloth）、contact_support（bit0=rigid-soft）、max_instances/max_vertices/max_constraints、flags（bit0=compile_enabled）。引擎未加载或旧 DLL 缺符号时 available=false（非失败）。无参数。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.remove",
+      "channel": "editor",
+      "description": "移除实体 SoftBody 文档组件（SB3）。不改其他组件。实体不存在 → NotFound；无 SoftBody → InvalidParams。同步拆除原生 soft 实例（若已物化）。入 UndoRedo（单条 undo 可恢复组件）。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.reset",
+      "channel": "editor",
+      "description": "重置已物化 SoftBody 运行态（保留文档配置）。须物理已初始化且已物化；实体不存在 → NotFound；未配置/未物化 → NotReady。返回新 reset_epoch。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.set",
+      "channel": "editor",
+      "description": "更新 SoftBody 文档字段（SB3）。单位：米/秒。可选 windWorldMps:[x,y,z]、dampingPerS、friction、iterations、fallbackPolicy（0=strict/1=static_pose/2=cached_replay）、config bump。结构字段（damping/friction/iterations）变更会 bump ConfigVersion 并 RematerializeStaleSoftBodies；fallbackPolicy 仅文档/导出标记，不触发 rematerialize；运行中仅 wind 即时写入原生。返回 rematerialize_removed/created 与 soft_instance_count。单次编辑入 UndoRedo 一条。实体不存在 → NotFound；无 SoftBody → InvalidParams；fallbackPolicy 越界 → InvalidParams。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\",\"windWorldMps\":[0,0,3]}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        },
+        {
+          "name": "windWorldMps",
+          "type": "array<number>",
+          "required": false
+        },
+        {
+          "name": "dampingPerS",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "friction",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "iterations",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "fallbackPolicy",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.soft.status",
+      "channel": "editor",
+      "description": "查询实体 SoftBody：configured（文档组件）、materialized（原生 soft_id）、fallback_policy/runtime_mode/realtime_solve（A04 回放标记；非 live 时 realtime_solve=false）、config_version/applied_config_version、soft_instance_count、reset_epoch/completed_step/vertex_count（已物化时）。实体不存在 → NotFound；无组件 → configured:false。",
+      "example": "{\"entityGuid\":\"0c9a1d2e-1111-2222-3333-444455556666\"}",
+      "params": [
+        {
+          "name": "entityGuid",
+          "type": "guid",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.status",
+      "channel": "editor",
+      "description": "查询物理世界状态：initialized（物理世界是否存在）、running（是否在推进）。无参数。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "sim.step",
+      "channel": "editor",
+      "description": "手动推进 N 个刚体求解步（默认每步 1/60 秒，N∈[1,600]）。运行中先暂停，完成后保持暂停。物理世界须先初始化，否则返回 NotReady；N 越界返回 InvalidParams。",
+      "example": "{\"frames\":1}",
+      "params": [
+        {
+          "name": "frames",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "task.cancel",
+      "channel": "editor",
+      "description": "取消运行中的长任务（player 进程 = 终止进程；编码类一次性任务不支持中途取消）。幂等语义：已结束的任务返回 cancelled=false 而非错误。失败：任务不存在返回 NOT_FOUND。",
+      "example": "{\"taskId\":\"t1\"}",
+      "params": [
+        {
+          "name": "taskId",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "task.list",
+      "channel": "editor",
+      "description": "列出本编辑器会话的长任务（player 进程录制/PNG→mp4 编码等）。字段：id(t1…)/kind/description/state(Running|Succeeded|Failed|Cancelled)/submittedAtUtc/finishedAtUtc/artifacts 数。会话内存态——编辑器重启即空；断点恢复/持久化排队是后续阶段。按提交时间正序。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "task.status",
+      "channel": "editor",
+      "description": "查询单个长任务详情，含产物清单（kind/绝对路径/存在性/字节数——存在性在查询时实算，产物可能已被后续步骤消费）。失败：任务不存在返回 NOT_FOUND。",
+      "example": "{\"taskId\":\"t1\"}",
+      "params": [
+        {
+          "name": "taskId",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.anchor3d.attach",
+      "channel": "editor",
+      "description": "将节点标为 WorldAnchor（若尚不是）并写入 3D 锚点属性：entityGuid（文档元数据）、socket、worldX/Y/Z（米，右手系）、avoidGroup。运行时世界位姿仍可由引擎 SetWorldAnchorPose 注入；缺实体不崩溃，validate 可另报。",
+      "example": "{\"id\":\"tag1\",\"entityGuid\":\"00000000-0000-0000-0000-000000000001\",\"worldX\":0,\"worldY\":1.5,\"worldZ\":0}",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "entityGuid",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "socket",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "worldX",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "worldY",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "worldZ",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "avoidGroup",
+          "type": "integer",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.bind.set",
+      "channel": "editor",
+      "description": "为节点设置/覆盖一条绑定：UI property ← 数据上下文 path（点分层）。同 property 覆盖；不校验路径是否存在（由 ui.validate 报 missing_binding）。",
+      "example": "{\"id\":\"hp\",\"path\":\"player.health\",\"property\":\"text\"}",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "property",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.doc.create",
+      "channel": "editor",
+      "description": "新建空 .pui.json 文档并打开（schemaVersion=2，root=Panel）。name 为文档名；path 可选（相对项目根或绝对），省略则仅内存（Dirty）。新建即替换当前打开文档。单位：逻辑布局键见节点 properties。",
+      "example": "{\"name\":\"hud\",\"path\":\"Content/UI/hud.pui.json\"}",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.doc.info",
+      "channel": "editor",
+      "description": "返回当前打开 UI 文档摘要：name/schemaVersion/path/dirty/nodeCount。未打开返回 NOT_READY。",
+      "example": "{}",
+      "params": [],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.doc.open",
+      "channel": "editor",
+      "description": "打开 .pui.json（相对路径按项目根解析，也可绝对路径）。文件不存在/JSON 非法/schema 过高返回错误。打开即替换当前文档。",
+      "example": "{\"path\":\"Content/UI/hud.pui.json\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.doc.save",
+      "channel": "editor",
+      "description": "保存当前 UI 文档。path 可选；省略时用 CurrentPath，首次保存缺省 <project>/Content/UI/<name>.pui.json。返回落盘路径。",
+      "example": "{}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.node.add",
+      "channel": "editor",
+      "description": "在 parentId 下新增子节点。type 须为 UiTypes.Supported 之一；id 可选（默认 type+序号）；propertiesJson 为 JSON 对象字符串（值均为字符串）。冲突/未知 type/缺父节点失败。前置：ui.doc.create|open。",
+      "example": "{\"parentId\":\"root\",\"type\":\"Text\",\"id\":\"title\",\"propertiesJson\":\"{\\\"text\\\":\\\"你好\\\",\\\"width\\\":\\\"200\\\",\\\"height\\\":\\\"32\\\"}\"}",
+      "params": [
+        {
+          "name": "parentId",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "type",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "id",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "propertiesJson",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.node.remove",
+      "channel": "editor",
+      "description": "按 id 删除节点（禁止删除 root）。子树一并删除。",
+      "example": "{\"id\":\"title\"}",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.node.set",
+      "channel": "editor",
+      "description": "按 id 合并设置属性。propertiesJson 为 JSON 对象字符串（值均为字符串；layout 键如 width/height/anchor 亦写入 properties）。未传的键保留。节点不存在 → NOT_FOUND。",
+      "example": "{\"id\":\"title\",\"propertiesJson\":\"{\\\"text\\\":\\\"新标题\\\",\\\"width\\\":\\\"240\\\"}\"}",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "propertiesJson",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.preview.capture",
+      "channel": "editor",
+      "description": "用 Engine 软件栅格导出当前 UI 文档预览 PNG（与 Designer 同源）。path 为目标文件；width/height 物理像素；contentScale 为 DPI 倍率。themePath/componentLibraryPath 可选（与 Designer RequestPreview 对齐）。需 EngineDLL；失败 → ENGINE_ERROR。",
+      "example": "{\"path\":\"/tmp/ui_preview.png\",\"width\":1280,\"height\":720,\"themePath\":\"Testing/RuntimeUI/themes/game_dark_hud.ptheme.json\",\"componentLibraryPath\":\"Testing/RuntimeUI/components/status_card.pui.comp.json\"}",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "width",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "height",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "contentScale",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "themePath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "componentLibraryPath",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    },
+    {
+      "verb": "ui.validate",
+      "channel": "editor",
+      "description": "校验当前 UI 文档：结构错误、断绑、重叠、越界/安全区、文本截断启发式。width/height 为预览视口物理像素（默认 1280×720）；safe* 为安全区 inset。themePath/componentLibraryPath 可选（与 Designer 同源加载）。有 issue 仍 ok（issueCount>0），便于 LLM 自修；未打开文档 → NOT_READY。几何项需 EngineDLL 已加载，否则仅返回结构+绑定。",
+      "example": "{\"width\":1280,\"height\":720,\"themePath\":\"Testing/RuntimeUI/themes/game_dark_hud.ptheme.json\"}",
+      "params": [
+        {
+          "name": "width",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "height",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "safeLeft",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "safeTop",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "safeRight",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "safeBottom",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "contentScale",
+          "type": "number",
+          "required": false
+        },
+        {
+          "name": "themePath",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "componentLibraryPath",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "returns": "object"
+    }
+  ]
+}

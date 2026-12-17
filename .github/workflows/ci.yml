@@ -1,0 +1,1212 @@
+name: CI
+
+# 全平台统一流水线——dev push 的唯一工作流入口（单文件、单记录、单运行）。
+#
+# 结构：
+#   preflight → { windows, linux, wasm } → compile-error-report
+#
+# 所有平台的步骤全部内联在本文件（无 workflow_call 间接层，Actions 侧边栏
+# 只出现一个工作流条目，每次 push 只有一条运行记录）。手动调试可用
+# workflow_dispatch 的 platform 参数只跑单个平台。
+#
+# 平台职责：
+#   windows — 自托管 MSVC 编译 + ctest 全量测试（含 TestVulkan*）
+#   linux   — gcc/clang 双编译器编译验证（不跑测试：XCB surface 未实现，F10）
+#   wasm    — Emscripten+WebGPU 构建 + Chrome 兼容 JS patch + gh-pages 部署
+#             （构建成功即部署，不等其他平台——发布节奏独立于 native 平台）
+#   compile-error-report — 汇总所有平台的编译错误到运行页 Summary
+#
+# macOS CI 已移除（费用问题，本地已双配置全量验证）。
+
+on:
+  push:
+    branches:
+      - dev
+    # 仅改文档、独立专项测试脚本、独立子系统工作流或非 libEngine UI 路径时跳过本重量级全平台流水线。
+    # GitHub 语义：本次 push 的全部变更文件都命中忽略集才跳过。
+    #
+    # 注意：Engine/UI/**、Engine/Animation/**、Engine/Neural/** 等编入 libEngine 的源码
+    # 不得忽略——clang+libstdc++ / Windows 全量编到这些 TU，忽略会导致主 CI 漏检。
+    paths-ignore:
+      - '**/*.md'
+      - 'Docs/**'
+      - 'tasks/**'
+      - 'Testing/Fluid/**'
+      - 'Testing/Neural/**'
+      - 'Testing/SoftBody/**'
+      - 'Testing/RuntimeUI/**'
+      - 'Testing/RuntimeClockS0/**'
+      - 'Testing/CharacterAnimation/**'
+      - 'Testing/DynamicGI/**'
+      - 'Testing/PlayerFoundations/**'
+      - 'Testing/RuntimePrefabs/**'
+      - 'Testing/WorldSession/**'
+      - 'ContentTools/neural/**'
+      - 'Tools/NeuralChannel/**'
+      - 'Tools/NeuralMaterial/**'
+      - 'Tools/NeuralSimulation/**'
+      - 'Tools/NeuralMLXShim/**'
+      - 'Tools/PrimalPlayer/player_window_desktop.cpp'
+      - 'PrimalEditor_Avalonia/Ui/**'
+      - 'PrimalEditor_Avalonia/Editors/Ui/**'
+      - 'PrimalEditor_Avalonia.Tests/Ui/**'
+      - '.github/workflows/bvh-perf.yml'
+      - '.github/workflows/fluid-gpu.yml'
+      - '.github/workflows/neural.yml'
+      - '.github/workflows/runtime-ui.yml'
+      - '.github/workflows/soft-body.yml'
+      - '.github/workflows/sponza-viewport.yml'
+      - '.github/workflows/windows-parity.yml'
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: '运行哪个平台'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - windows
+          - linux
+          - wasm
+          - macos-engine-smoke
+      clean_build:
+        description: '深度清理 runner 工作区（git clean -ffdx，全量重编）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write   # write 供 wasm 的 gh-pages 部署
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ============================================================
+  # 编译前校验门禁：不通过则三个平台构建全部跳过，不消耗构建资源
+  # ============================================================
+  preflight:
+    name: 编译前校验
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 初始化轻量 submodule（configure 冒烟所需）
+        # 根 CMakeLists 在缺失 meshoptimizer 头文件时 FATAL_ERROR（守卫见下）。
+        # meshoptimizer 的 pin 是仅存于本机的补丁提交（未推送任何远端），无法
+        # 在 CI fetch——用 scripts/ci_meshopt_fallback.sh 回退到最近上游祖先
+        # （Engine/单测不编 meshopt，仅满足存在性守卫）。
+        # 跳过 dawn/PhysX/WebGPU/astc-encoder（数 GB）。
+        run: |
+          # astc-encoder（BUILD_VTBAKE 默认 ON 时根 CMake 硬依赖）与
+          # JoltPhysics（Engine 物理内核，无条件 add_subdirectory）均为
+          # 2026-09 起新增硬依赖，"轻量列表"必须跟上（dawn/PhysX/WebGPU 仍跳过）。
+          git submodule update --init \
+            third_party/stb \
+            third_party/moodycamel-ConcurrentQueue \
+            third_party/lua \
+            third_party/astc-encoder \
+            third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+
+      - name: 校验 workflow YAML 有效性
+        run: |
+          python3 - <<'PY'
+          import glob, sys
+          import yaml
+          files = sorted(glob.glob('.github/workflows/*.yml'))
+          if not files:
+              sys.exit('no workflow files found')
+          bad = []
+          for f in files:
+              try:
+                  with open(f) as fh:
+                      yaml.safe_load(fh)
+                  print(f'[yaml-ok] {f}')
+              except Exception as e:
+                  print(f'[yaml-FAIL] {f}: {e}')
+                  bad.append(f)
+          if bad:
+              sys.exit(f'invalid YAML: {bad}')
+          PY
+
+      - name: 扫描合并冲突标记
+        run: |
+          # 防止带冲突标记的文件被提交（坏合并进库后所有架构一起红）。
+          if git grep -nE '^(<{7} |>{7} )' -- .; then
+            echo '::error::conflict markers found (see list above)'
+            exit 1
+          fi
+          echo '[ok] no conflict markers'
+
+      - name: 脚本语法检查
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          if [ ${#scripts[@]} -eq 0 ]; then
+            echo '[skip] no shell scripts found'
+          fi
+          for f in "${scripts[@]}"; do
+            bash -n "$f" || exit 1
+            echo "[bash-ok] $f"
+          done
+
+      - name: 校验 .gitmodules 路径健全性
+        run: |
+          python3 - <<'PY'
+          import configparser, os, sys
+          if not os.path.exists('.gitmodules'):
+              print('[skip] no .gitmodules')
+              sys.exit(0)
+          cfg = configparser.ConfigParser()
+          cfg.read('.gitmodules')
+          bad = []
+          for sec in cfg.sections():
+              path = cfg.get(sec, 'path', fallback=None)
+              if not path:
+                  bad.append(f'{sec}: missing path')
+              elif not os.path.isdir(path):
+                  print(f'[submodule-STALE] {sec}: path not in tree: {path}')
+                  bad.append(f'{sec}: path not in tree: {path}')
+              else:
+                  print(f'[submodule-ok] {sec} -> {path}')
+          if bad:
+              print('::error::.gitmodules declares submodules with no tree entry: ' + '; '.join(bad))
+              sys.exit(1)
+          PY
+
+      - name: 安装 Vulkan 开发包（configure 冒烟用）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan-dev glslang-tools libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev
+
+      - name: CMake configure 冒烟（默认配置）
+        run: |
+          cmake -S . -B build-check \
+            -DBUILD_CONTENT_TOOLS=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: CMake configure 冒烟（Vulkan 开启）
+        run: |
+          cmake -S . -B build-check-vk \
+            -DBUILD_CONTENT_TOOLS=OFF \
+            -DENABLE_VULKAN=ON \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: ctest 注册防回归（测试数必须 > 0）
+        run: |
+          # 只读已生成的 CTestTestfile，不编译。enable_testing() 若被挪回
+          # add_subdirectory 之后，这里会立刻变 0 并挡下本次推送。
+          # 注意：ctest -N 的逐条列表会被截断，必须解析 Total Tests 汇总行。
+          total=$(ctest --test-dir build-check -N 2>/dev/null | grep -oE 'Total Tests: [0-9]+' | grep -oE '[0-9]+') || total=0
+          total=${total:-0}
+          echo "registered tests: $total"
+          if [ "$total" -eq 0 ]; then
+            echo '::error::ctest registered 0 tests — enable_testing() regression?'
+            exit 1
+          fi
+
+  # ============================================================
+  # Windows（自托管 MSVC）
+  # shell 必须用 powershell：自托管机 bash 解析到 WSL bash.exe；
+  # run 块必须纯 ASCII：无 BOM .ps1 在 GBK 代码页 PowerShell 5.1 下
+  # 中文会乱码并引发解析错误。
+  # Runner 前置：CMake>=3.20 / VS2022 / LunarG Vulkan SDK。
+  # ============================================================
+  windows:
+    name: Windows (MSVC / Vulkan)
+    needs: preflight
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: [self-hosted, Windows, x64]
+    timeout-minutes: 120
+
+    steps:
+      - name: 检出仓库（git 重试 ×5，自托管 github.com 连接加固）
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ws  = $env:GITHUB_WORKSPACE
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $ref = $env:GITHUB_SHA
+          $max = 5
+          $deep = '${{ github.event_name == 'workflow_dispatch' && inputs.clean_build == true }}' -eq 'true'
+          git config --global --add safe.directory "$ws" 2>$null | Out-Null
+          $done = $false
+          for ($i = 1; $i -le $max -and -not $done; $i++) {
+            Write-Host "::group::checkout attempt $i/$max"
+            $rc = 0
+            if (-not $deep -and (Test-Path "$ws/.git")) {
+              git -C $ws fetch --depth 1 origin $ref
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+            } else {
+              Get-ChildItem $ws -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+              git clone --depth 1 --no-checkout $url $ws
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws fetch --depth 1 origin $ref; $rc = $LASTEXITCODE
+                if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+              }
+            }
+            if ($rc -eq 0) {
+              # meshopt pin 只在本机（见下方回退），submodule update 排除之
+              # meshopt（本机 pin）与 VHACD（无 .gitmodules 映射，Windows git 视为 fatal）
+              # 都排除：VHACD 仅供 ContentTools（CI 离线）与 macos-engine-smoke（工作区持久保留）
+              git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/meshoptimizer' ':(exclude)third_party/VHACD'
+              $rc = $LASTEXITCODE
+            }
+            Write-Host "::endgroup::"
+            if ($rc -eq 0) { $done = $true } else {
+              Write-Host "::warning::checkout attempt $i failed (rc=$rc); backing off"
+              Start-Sleep -Seconds (20 * $i)
+            }
+          }
+          if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
+          # meshopt pin 只在本机：回退物化见 scripts/ci_meshopt_fallback.ps1
+          & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $ws rev-parse HEAD
+
+      - name: 清理上一轮的陈旧构建日志
+        shell: powershell
+        # 防止 configure 失败时把旧日志上传进错误报告造成误诊
+        run: |
+          if (Test-Path msbuild-full.log) { Remove-Item msbuild-full.log -Force }
+          if (Test-Path msbuild-errors.log) { Remove-Item msbuild-errors.log -Force }
+
+      - name: 初始化必需的 submodule
+        shell: powershell
+        run: |
+          # Only fetch submodules needed by the native Windows build
+          # (root CMakeLists FATAL_ERRORs without meshoptimizer).
+          # Skip dawn/PhysX/WebGPU/astc-encoder: multi-GB, WASM-only.
+          $submodules = @(
+            'third_party/stb',
+            'third_party/moodycamel-ConcurrentQueue',
+            'third_party/lua',
+            'third_party/astc-encoder',
+            'third_party/JoltPhysics'
+          )
+          git submodule update --init @submodules
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # meshoptimizer pin 只在本机（未推送），由脚本回退物化（仅满足根 CMake 守卫）
+          & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 打印环境信息
+        shell: powershell
+        run: |
+          if ($env:VULKAN_SDK) {
+            Write-Host "VULKAN_SDK = $env:VULKAN_SDK"
+          } else {
+            Write-Host "VULKAN_SDK not set (find_package(Vulkan) may still find the SDK via default install paths)"
+          }
+          cmake --version
+          git --version
+
+      - name: Set up the Player WGSL compiler
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
+
+      - name: Build Vulkan shaders for the native tests
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/build_vulkan_shaders.ps1
+
+      - name: Stage the Sponza VT test scene
+        shell: powershell
+        run: |
+          if ($env:PRIMAL_CI_ASSET_SOURCE) {
+            python scripts/fetch_assets.py fetch sponza-vt --source $env:PRIMAL_CI_ASSET_SOURCE
+            exit $LASTEXITCODE
+          }
+          if ($env:PRIMAL_CI_ASSET_DIR) {
+            $manifest = Get-Content asset-manifests/sponza.json -Raw | ConvertFrom-Json
+            $model = $manifest.assets | Where-Object id -eq 'sponza-default'
+            $source = Join-Path $env:PRIMAL_CI_ASSET_DIR (Split-Path -Leaf $model.path)
+            if ((Get-FileHash -Algorithm SHA256 $source).Hash -ne $model.sha256) { throw "Sponza.model checksum mismatch: $source" }
+            Copy-Item -LiteralPath $source -Destination $model.path -Force
+          }
+          python scripts/fetch_assets.py verify sponza-vt
+          exit $LASTEXITCODE
+
+      - name: 配置 CMake (Release + Vulkan RHI)
+        shell: powershell
+        run: |
+          # No -G: CMake picks the newest installed Visual Studio generator
+          # (multi-config). BUILD_CONTENT_TOOLS=OFF: ContentTools needs
+          # FBX SDK + DirectXTex which are not installed on this runner.
+          # 增量构建（2026-08-22 起恢复）：MDd 混链时代曾全量 wipe build/。
+          # 根因（Engine 的 CMAKE_BUILD_TYPE 判断在 VS 下注入 _DEBUG）修复后
+          # 链接已连续多轮稳定，wipe 只剩拖慢流水线。每次显式跑 configure——
+          # 这同时补偿 CMAKE_SUPPRESS_REGENERATION ON（工程文件每轮重新生成，
+          # CMakeLists 变更必然生效）。深层清理走 dispatch 的 clean_build
+          # （git clean -ffdx 连 build/ 一起清）。
+          cmake -S . -B build -DENABLE_VULKAN=ON -DBUILD_CONTENT_TOOLS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "-DPRIMAL_NAGA=$env:PRIMAL_CI_NAGA"
+          # 诊断哨兵：确认生成的 Engine.vcxproj Release 运行时与缓存标志
+          # （MDd 类回归的第一现场，异常时直接对比此输出）
+          Write-Host '--- Engine.vcxproj RuntimeLibrary (Release) ---'
+          Select-String -Path build/Engine/Engine.vcxproj -Pattern 'RuntimeLibrary' | ForEach-Object { Write-Host $_.Line.Trim() }
+          Write-Host '--- CMakeCache CXX flags ---'
+          Select-String -Path build/CMakeCache.txt -Pattern 'CMAKE_CXX_FLAGS' | ForEach-Object { Write-Host $_.Line.Trim() }
+
+      - name: 编译 (Release)
+        shell: powershell
+        run: |
+          # Build via cmd so stdout+stderr land in one log file verbatim
+          # (PowerShell 5.1 native 2>&1 wraps stderr lines in ErrorRecords).
+          cmd /c "cmake --build build --config Release --parallel > msbuild-full.log 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content msbuild-full.log
+          exit $code
+
+      - name: Engine.lib 位置诊断
+        if: failure()
+        shell: powershell
+        run: |
+          Get-ChildItem -Path . -Recurse -Filter Engine.lib -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "$($_.FullName)  $($_.LastWriteTime)" }
+
+      - name: 提取编译错误摘要
+        if: failure()
+        shell: powershell
+        run: |
+          # Digest MSVC diagnostics: every error line goes to msbuild-errors.log,
+          # a grouped-by-error-code summary is appended to the run summary page.
+          if (-not (Test-Path msbuild-full.log)) { Write-Host 'no build log found'; exit 0 }
+          $lines = Get-Content msbuild-full.log
+          $err = $lines | Where-Object { $_ -match '(fatal error C\d+|error C\d+|error LNK\d+|LNK\d{4}|error MSB\d+)' }
+          if (-not $err) { Write-Host 'no compile errors found in log'; exit 0 }
+          $err | Set-Content msbuild-errors.log
+
+          $codes = $err | ForEach-Object {
+              if ($_ -match '(?:fatal error |error )(C\d+|LNK\d+|MSB\d+)') { $Matches[1] }
+          }
+          $summary = "### Compile errors: $($err.Count) lines`n`n"
+          $summary += "| Code | Count |`n|---|---|`n"
+          $codes | Group-Object | Sort-Object Count -Descending | ForEach-Object {
+              $summary += "| $($_.Name) | $($_.Count) |`n"
+          }
+          $summary += "`n<details><summary>First 80 error lines</summary><pre>`n"
+          $err | Select-Object -First 80 | ForEach-Object { $summary += "$_`n" }
+          $summary += "</pre></details>`n"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+          Write-Host $summary
+
+      - name: 运行测试 (ctest)
+        shell: powershell
+        run: |
+          # --timeout guards against windowed graphics tests hanging in a
+          # non-interactive session.
+          # R54：TestVulkan* 集成族需要 runner 上可用 Vulkan 设备
+          # （DeviceFixture.Init 失败即断言红——runner GPU 驱动当前无
+          # Vulkan ICD，TestVulkanTriangle "Vulkan device init" 0.38s 批量
+          # 红）。缺设备时默认排除该族；runner 装好 Vulkan 运行时后设
+          # PRIMAL_CI_RUN_VULKAN_TESTS=1 重开（CI env 或 runner setx）。
+          $runVulkanTests = $env:PRIMAL_CI_RUN_VULKAN_TESTS -eq '1'
+          $exclude = ''
+          if (-not $runVulkanTests) {
+            $exclude = '-E "TestVulkan.*|PlayerVulkan.*"'
+            Write-Host '::warning::TestVulkan* and PlayerVulkan* excluded (no Vulkan runtime assumed on this runner); set PRIMAL_CI_RUN_VULKAN_TESTS=1 to run them'
+          }
+          # TestVTSVTRuntime 在无显示会话下挂 600s（Timeout 档），一并排除。
+          if ($exclude -ne '') { $exclude = $exclude.TrimEnd('"') + '|TestVTSVTRuntime"' }
+          Invoke-Expression "ctest --test-dir build -C Release --output-on-failure --timeout 600 --no-tests=error $exclude"
+
+      - name: 离线 CLI 冒烟（primal-engine 平台矩阵守卫）
+        shell: python
+        run: |
+          import json
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          exe = Path("Windows/Release/primal-engine.exe").resolve(strict=True)
+
+          def invoke(*args):
+              result = subprocess.run([str(exe), *args], capture_output=True, timeout=30)
+              print(f"{args[0]} exited with {result.returncode}")
+              return result.returncode, json.loads(result.stdout.decode("utf-8"))
+
+          code, schema = invoke("schema")
+          assert code == 0 and schema["ok"], schema
+          verbs = {item["verb"] for item in schema["data"]["commands"]}
+          assert {"render", "cook-mesh"} <= verbs, verbs
+
+          with tempfile.TemporaryDirectory() as temp:
+              output = Path(temp) / "ci_smoke.png"
+              code, reply = invoke("render", "--out", str(output))
+              assert code == 4 and reply["ok"] is False and reply["error"]["code"] == "NOT_SUPPORTED", reply
+              assert not output.exists(), output
+
+      - name: 上传编译错误制品（失败时）
+        # 供 compile-error-report job 聚合跨平台报告
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-errors-windows
+          path: |
+            msbuild-errors.log
+            msbuild-full.log
+            build/Testing/**/*.log
+            build/Testing/**/*.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ============================================================
+  # Windows 双后端（Vulkan + D3D12）—— D3D12 RHI 现代化 M0 F0-10。
+  # 与上方 Vulkan-only job 并存（保留原 job 不动）；独立 build-d3d12 目录
+  # 避免与 build/ 增量缓存交叉。只跑无头 ctest 子集（D3D12 平台中立核单测
+  # + 反向条件化的工厂测试）——窗口式/Vulkan 集成测试由原 job 覆盖。
+  # 前置：自托管机需预装 Agility SDK NuGet 包（Microsoft.Direct3D.D3D12
+  # 1.611.x，CONFIG 包路径在 NuGet 包目录或 vcpkg）。
+  # 运行验证 DEFERRED-WIN（macOS 宿主只写配置，M7 集成会话首跑）。
+  # ============================================================
+  windows-d3d12:
+    name: Windows (MSVC / Vulkan+D3D12 dual backend)
+    needs: preflight
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: [self-hosted, Windows, x64]
+    timeout-minutes: 120
+
+    steps:
+      - name: 检出仓库（git 重试 ×5，自托管 github.com 连接加固）
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ws  = $env:GITHUB_WORKSPACE
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $ref = $env:GITHUB_SHA
+          $max = 5
+          $deep = 'false' -eq 'true'
+          git config --global --add safe.directory "$ws" 2>$null | Out-Null
+          $done = $false
+          for ($i = 1; $i -le $max -and -not $done; $i++) {
+            Write-Host "::group::checkout attempt $i/$max"
+            $rc = 0
+            if (-not $deep -and (Test-Path "$ws/.git")) {
+              git -C $ws fetch --depth 1 origin $ref
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+            } else {
+              Get-ChildItem $ws -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+              git clone --depth 1 --no-checkout $url $ws
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws fetch --depth 1 origin $ref; $rc = $LASTEXITCODE
+                if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+              }
+            }
+            if ($rc -eq 0) {
+              # 751b467d 原版不含 submodules，但根 CMake 的 meshoptimizer.h 守卫
+              # 需要 meshopt 在场——统一初始化（排除 meshopt，见下方回退）
+              # meshopt（本机 pin）与 VHACD（无 .gitmodules 映射，Windows git 视为 fatal）
+              # 都排除：VHACD 仅供 ContentTools（CI 离线）与 macos-engine-smoke（工作区持久保留）
+              git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/meshoptimizer' ':(exclude)third_party/VHACD'
+              $rc = $LASTEXITCODE
+            }
+            Write-Host "::endgroup::"
+            if ($rc -eq 0) { $done = $true } else {
+              Write-Host "::warning::checkout attempt $i failed (rc=$rc); backing off"
+              Start-Sleep -Seconds (20 * $i)
+            }
+          }
+          if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
+          # meshopt pin 只在本机：回退物化见 scripts/ci_meshopt_fallback.ps1
+          & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $ws rev-parse HEAD
+
+      - name: Set up the Player WGSL compiler
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
+
+      - name: 配置 CMake (Release + Vulkan + D3D12 双后端)
+        shell: powershell
+        run: |
+          # ENABLE_D3D12=ON：Agility SDK 动态接入（2026-11-03 首编修正：
+          # 官方 NuGet 无 CMake CONFIG 包，find_package 路线已废弃）。
+          # Engine/CMakeLists 降级链=PRIMAL_D3D12_AGILITY_SDK_DIR（可选）>
+          # configure 期自动下载 pinned 1.611.2 nupkg（SHA 校验，需外网）>
+          # Windows SDK 自带 d3d12.h 回退（PRIMAL_D3D12_AGILITY_RUNTIME=0，
+          # 仅 WARNING 不 FAIL）。免预装、零机器特定配置。
+          # BUILD_CONTENT_TOOLS=OFF 同原 job（FBX SDK 缺失）。
+          cmake -S . -B build-d3d12 -DENABLE_VULKAN=ON -DENABLE_D3D12=ON -DBUILD_CONTENT_TOOLS=OFF "-DPRIMAL_NAGA=$env:PRIMAL_CI_NAGA"
+          Write-Host '--- D3D12 gate markers ---'
+          Select-String -Path build-d3d12/CMakeCache.txt -Pattern 'ENABLE_D3D12|PRIMAL_D3D12_AGILITY' | ForEach-Object { Write-Host $_.Line.Trim() }
+
+      - name: 生成 D3D12 shader 镜像（.cso 不入库）
+        shell: powershell
+        run: |
+          # .cso/manifest.json 是 scripts/build_d3d12_shaders.py 的产物，
+          # 2026-11-12 起从 git 移除（构建产物不入库）。fresh checkout 必须先生成，
+          # 否则 D3D12 的 TAA/ToneMapping/IBL/GPUDrivenDraw 等 pass 会因 .cso
+          # 缺失而 fail-closed。工具链齐全就生成并过 freshness gate；
+          # 缺少 DXC 时只允许复用通过原生源码哈希检查的产物。
+          $mirror = 'EngineTest/shaders/d3d12/Forward/M1Forward.frag.cso'
+          $python  = Get-Command python  -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
+          $dxc = if ($env:D3D12_DXC) { $env:D3D12_DXC } else { (Get-Command dxc -ErrorAction SilentlyContinue).Source }
+          if ($python -and $dxc) {
+            Write-Host "DXC: $dxc"
+            & $python.Source scripts/build_d3d12_shaders.py
+            if ($LASTEXITCODE -ne 0) { Write-Host '::error::build_d3d12_shaders.py failed'; exit $LASTEXITCODE }
+            & $python.Source scripts/build_d3d12_shaders.py --check
+            if ($LASTEXITCODE -ne 0) { Write-Host '::error::D3D12 shader freshness gate failed'; exit $LASTEXITCODE }
+          } elseif ($python -and (Test-Path $mirror)) {
+            & $python.Source scripts/build_d3d12_shaders.py --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host '::error::D3D12 shader mirrors are build products (not tracked) and no toolchain is available to generate them. Install DXC, or run scripts/build_d3d12_shaders.py manually.'
+            exit 1
+          }
+
+      - name: 编译 (Release, 双后端)
+        shell: powershell
+        run: |
+          cmd /c "cmake --build build-d3d12 --config Release --parallel > msbuild-d3d12-full.log 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content msbuild-d3d12-full.log | Select-Object -Last 80
+          exit $code
+
+      - name: 无头 ctest（D3D12 核单测 + 条件化工厂测试）
+        shell: powershell
+        run: |
+          # 仅无头子集：D3D12 平台中立核（Format/StateTracker/RootSigBudget）
+          # + ENABLE_D3D12 条件化后的 TestRHIDeviceFactory（D3D12 断言翻转）。
+          # 全量窗口式测试仍由 Vulkan-only job 覆盖。
+          ctest --test-dir build-d3d12 -C Release -R "UnitD3D12|TestRHIDeviceFactory" --output-on-failure --timeout 300 --no-tests=error
+
+      - name: 提取编译错误摘要（失败时）
+        if: failure()
+        shell: powershell
+        run: |
+          if (-not (Test-Path msbuild-d3d12-full.log)) { Write-Host 'no build log found'; exit 0 }
+          $err = Get-Content msbuild-d3d12-full.log | Where-Object { $_ -match '(fatal error C\d+|error C\d+|error LNK\d+|error MSB\d+)' }
+          if ($err) { $err | Select-Object -First 80 | ForEach-Object { Write-Host $_ }; $err | Set-Content msbuild-d3d12-errors.log; exit 0 }
+          Write-Host 'no compile errors found in log'
+
+      - name: 上传编译错误制品（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-errors-windows-d3d12
+          path: |
+            msbuild-d3d12-errors.log
+            msbuild-d3d12-full.log
+            build-d3d12/Testing/**/*.log
+            build-d3d12/Testing/**/*.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ============================================================
+  # Linux（gcc/clang 编译验证，不跑测试）
+  # ============================================================
+  linux:
+    name: Linux (${{ matrix.label }} / Vulkan)
+    needs: preflight
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # label 用于日志/制品命名：GitHub artifact 名不允许 '+' 字符
+        include:
+          - compiler: g++
+            label: gcc
+          - compiler: clang++
+            label: clang
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 初始化必需的 submodule
+        # meshoptimizer pin 只在本机（未推送），脚本回退物化（仅满足根 CMake 守卫）
+        run: |
+          # astc-encoder（BUILD_VTBAKE 默认 ON 时根 CMake 硬依赖）与
+          # JoltPhysics（Engine 物理内核，无条件 add_subdirectory）均为
+          # 2026-09 起新增硬依赖，"轻量列表"必须跟上（dawn/PhysX/WebGPU 仍跳过）。
+          git submodule update --init \
+            third_party/stb \
+            third_party/moodycamel-ConcurrentQueue \
+            third_party/lua \
+            third_party/astc-encoder \
+            third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libc6-dev libvulkan-dev libx11-dev glslang-tools
+          ${{ matrix.compiler }} --version
+
+      - name: 工具链健全性探测
+        # 上一轮 CI 出现 cstdlib include_next 找不到 stdlib.h（gcc 与 clang
+        # 同时失败）——先做最小编译探针，失败时把诊断写进错误日志再失败，
+        # 下一轮报告能区分"runner 工具链损坏"与"项目代码问题"
+        run: |
+          set -o pipefail
+          echo '#include <cstdlib>
+          int main() { return 0; }' > /tmp/probe.cpp
+          if ! ${{ matrix.compiler }} -x c++ /tmp/probe.cpp -fsyntax-only 2>&1 | tee toolchain-probe.log; then
+            echo '(toolchain probe FAILED — runner toolchain broken, not a project error)' >> toolchain-probe.log
+            ls -la /usr/include/stdlib.h /usr/include/c++/ >> toolchain-probe.log 2>&1 || true
+            exit 1
+          fi
+          echo '[probe-ok] ${{ matrix.compiler }} can compile <cstdlib>'
+
+      - name: 配置 CMake (Release + Vulkan RHI)
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} \
+            -DENABLE_VULKAN=ON \
+            -DBUILD_CONTENT_TOOLS=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: 编译 Engine 目标
+        # pipefail + tee：完整日志落盘（供错误提取），保留失败退出码
+        run: |
+          set -o pipefail
+          cmake --build build --target Engine --parallel $(nproc) 2>&1 | tee build-linux.log
+
+      - name: 提取编译错误
+        if: failure()
+        run: |
+          OUT=compile-errors-linux-${{ matrix.label }}.log
+          : > "$OUT"
+          grep -E '(fatal )?error:' build-linux.log >> "$OUT" 2>/dev/null || true
+          cat toolchain-probe.log >> "$OUT" 2>/dev/null || true
+          echo '--- compile flags evidence (first 2 project TUs from compile_commands) ---' >> "$OUT"
+          python3 - "$OUT" <<'PYEOF' || true
+          import json, os, sys
+          out = sys.argv[1]
+          cmd_file = 'build/compile_commands.json'
+          with open(out, 'a') as fo:
+              if not os.path.exists(cmd_file):
+                  fo.write('(no compile_commands.json)\n')
+              else:
+                  db = json.load(open(cmd_file))
+                  shown = 0
+                  for e in db:
+                      if '/Engine/' in e['file'] and shown < 2:
+                          fo.write('FILE: ' + e['file'] + '\n')
+                          fo.write('CMD : ' + e['command'][:2500] + '\n\n')
+                          shown += 1
+                  if shown == 0:
+                      fo.write('(no Engine TU in compile_commands)\n')
+          PYEOF
+          if [ ! -s "$OUT" ]; then
+            echo '(no error lines found — configure/timeout failure?)' > "$OUT"
+          fi
+          wc -l "$OUT"
+
+      - name: 上传编译错误制品（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-errors-linux-${{ matrix.label }}
+          path: compile-errors-linux-${{ matrix.label }}.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ============================================================
+  # WASM（Emscripten + WebGPU 构建 + gh-pages 部署）
+  # ============================================================
+  wasm:
+    name: WASM (Emscripten / WebGPU)
+    needs: preflight
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'wasm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+        # 全量 recursive 会在 meshoptimizer 的本机 pin（4d218f33，未推送）上失败，
+        # 改为下方显式初始化（EMSCRIPTEN 下 astc 分支被跳过；JoltPhysics 无条件
+        # add_subdirectory，必须在场；meshopt 由脚本回退物化，仅满足根 CMake 守卫）。
+
+      - name: 初始化必需的 submodule
+        run: |
+          git submodule update --init \
+            third_party/stb \
+            third_party/moodycamel-ConcurrentQueue \
+            third_party/lua \
+            third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+
+      - name: Setup Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+          actions-cache-folder: emsdk-cache
+
+      - name: Verify Emscripten
+        run: emcc --version
+
+      - name: Cache Emscripten ports
+        uses: actions/cache@v4
+        with:
+          path: ~/.emscripten_cache
+          key: emscripten-ports-${{ runner.os }}-${{ hashFiles('**/CMakeLists.txt') }}
+          restore-keys: |
+            emscripten-ports-${{ runner.os }}-
+
+      - name: Pre-fetch emdawnwebgpu port
+        run: embuilder build emdawnwebgpu --force 2>&1 || true
+
+      - name: Verify Dawn web asset manifest and loader
+        run: |
+          python3 scripts/generate_dawn_web_manifest.py
+          git diff --exit-code -- wasm/dawn_assets_manifest.js
+          node --test wasm/tests/dawn_asset_loader.test.cjs
+
+      - name: Set up Node for the fluid reference tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build and exercise the native fluid solvers in WebAssembly
+        run: |
+          bash wasm/fluid/test-native.sh
+          bash wasm/fluid/build.sh build-fluid-pages
+          node wasm/fluid/test-native.mjs build-fluid-pages
+
+      - name: Configure (Emscripten + WebGPU)
+        run: |
+          emcmake cmake -B build_wasm \
+            -DENABLE_WEBGPU=ON \
+            -DPRIMAL_DAWN_REMOTE_ASSETS=ON \
+            -DCMAKE_BUILD_TYPE=MinSizeRel
+
+      - name: Build
+        # pipefail + tee：完整日志落盘（供错误提取），保留失败退出码
+        run: |
+          set -o pipefail
+          cmake --build build_wasm --parallel $(nproc) 2>&1 | tee build-wasm.log
+
+      - name: 提取编译错误
+        if: failure()
+        run: |
+          grep -E '(fatal )?error:' build-wasm.log > compile-errors-wasm.log \
+            || echo '(no error lines found in build log — configure/timeout failure?)' > compile-errors-wasm.log
+          wc -l compile-errors-wasm.log
+
+      - name: 上传编译错误制品（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-errors-wasm
+          path: compile-errors-wasm.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Patch generated JS for Chrome's resizable ArrayBuffer rejection
+        # WebAssembly.Memory uses a resizable ArrayBuffer when ALLOW_MEMORY_GROWTH=1
+        # + finite MAXIMUM_MEMORY (our config). Recent Chrome refuses resizable
+        # views in crypto.getRandomValues, GPUQueue.writeBuffer, and
+        # GPUQueue.writeTexture. Insert a prototype-level polyfill at the top of
+        # the generated JS. Applies to BOTH TestDawnWASM.js and
+        # TestKenneyTilePreviewWASM.js.
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          POLY = '''// Resizable-ArrayBuffer polyfill (Chrome 125+ rejects resizable views in
+          // crypto.getRandomValues, GPUQueue.writeBuffer, GPUQueue.writeTexture).
+          (function() {
+            if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+              var origRand = crypto.getRandomValues.bind(crypto);
+              crypto.getRandomValues = function(view) {
+                if (view && view.buffer && view.buffer.resizable) {
+                  var copy = new view.constructor(view.byteLength / view.BYTES_PER_ELEMENT);
+                  var r = origRand(copy);
+                  view.set(r);
+                  return r;
+                }
+                return origRand(view);
+              };
+            }
+            if (typeof GPUQueue !== 'undefined' && GPUQueue.prototype) {
+              var origWB = GPUQueue.prototype.writeBuffer;
+              GPUQueue.prototype.writeBuffer = function(buffer, offset, data) {
+                if (data && data.buffer && data.buffer.resizable) {
+                  var copy = new Uint8Array(data.byteLength);
+                  copy.set(data);
+                  return origWB.call(this, buffer, offset, copy, arguments[3], arguments[4]);
+                }
+                return origWB.apply(this, arguments);
+              };
+              var origWT = GPUQueue.prototype.writeTexture;
+              GPUQueue.prototype.writeTexture = function(dest, data, layout, size) {
+                if (data && data.buffer && data.buffer.resizable) {
+                  var copy = new Uint8Array(data.byteLength);
+                  copy.set(data);
+                  return origWT.call(this, dest, copy, layout, size);
+                }
+                return origWT.apply(this, arguments);
+              };
+            }
+          })();
+          '''
+          targets = list(pathlib.Path('WASM').glob('Test*WASM*.js'))
+          targets += list(pathlib.Path('build_wasm').rglob('Test*WASM*.js'))
+          if not targets:
+              raise SystemExit('[patch] no Test*WASM.js found')
+          for p in targets:
+              src = p.read_text()
+              if 'Resizable-ArrayBuffer polyfill' in src:
+                  print(f'[patch] already present in {p}')
+                  continue
+              p.write_text(POLY + src)
+              print(f'[patch] inserted polyfill in {p}')
+          PY
+
+      - name: Prepare deploy directory
+        run: |
+          mkdir -p deploy
+          # Flat layout — every demo HTML loads its binary + assets via
+          # relative ./ paths. Demo HTMLs renamed to avoid clashes:
+          #   deploy/index.html  (launcher) / wfc.html / wasm.html /
+          #   Test*WASM.{js,wasm} / wasm_manifest.js + assets/
+          cp WASM/TestDawnWASM.js WASM/TestDawnWASM.wasm deploy/ 2>/dev/null || true
+          cp WASM/TestKenneyTilePreviewWASM.js WASM/TestKenneyTilePreviewWASM.wasm deploy/ 2>/dev/null || true
+          # CMake occasionally parks outputs in build_wasm/ — sweep as fallback.
+          find build_wasm -maxdepth 3 \( -name 'TestDawnWASM.*' -o -name 'TestKenneyTilePreviewWASM.*' \) \
+            -exec cp {} deploy/ \; 2>/dev/null || true
+
+          # Launcher must be the LAST copy for index.html.
+          if [ -f index.html ]; then
+            cp index.html deploy/index.html
+          fi
+          # SEO：robots/sitemap 与 OG 分享图（og-image.jpg 被 index.html 的
+          # og:image / twitter:image 以绝对 URL 引用，缺席只会让分享卡片无图，不红）
+          cp robots.txt sitemap.xml og-image.jpg deploy/ 2>/dev/null || true
+          # Google Search Console HTML 文件验证（google*.html 通配，换验证码时无需再改这里）
+          cp google*.html deploy/ 2>/dev/null || true
+          if [ -f wfc/shell.html ]; then
+            cp wfc/shell.html deploy/wfc.html
+          fi
+          if [ -f wasm/index.html ]; then
+            cp wasm/index.html deploy/wasm.html
+          fi
+          cp wasm/dawn_asset_loader.js wasm/dawn_assets_manifest.js wasm/package_loader.js deploy/
+          python3 scripts/generate_dawn_web_manifest.py
+          cmp wasm/dawn_assets_manifest.js deploy/dawn_assets_manifest.js
+          if [ -f build_wasm/wasm_manifest.js ]; then
+            cp build_wasm/wasm_manifest.js deploy/
+          fi
+          mkdir -p deploy/assets/models/Sponza
+          # EngineTest/assets/* 被 .gitignore 刻意排除（重资产不进 git），CI checkout
+          # 里没有 Sponza.model——与上方 png 同样按 best-effort 处理，勿让部署步骤
+          # 因资产缺席而红。注意：TestDawnForwardRenderer 缺该模型会启动失败
+          # （LoadSponzaScene 无回退），gh-pages demo 的完整资产供给（LFS/发布
+          # 管道）是独立事项，不在本 job 的门禁范围内。
+          cp EngineTest/assets/Sponza.model deploy/assets/ 2>/dev/null || true
+          cp EngineTest/assets/models/Sponza/*.png deploy/assets/models/Sponza/ 2>/dev/null || true
+          mkdir -p deploy/fluid
+          cp wasm/fluid/index.html wasm/fluid/viewer.css wasm/fluid/*.js wasm/fluid/*-reference.mp4 deploy/fluid/
+          cp build-fluid-pages/fluid-native.mjs build-fluid-pages/fluid-native.wasm deploy/fluid/
+          echo "=== Deploy contents ==="
+          du -sh deploy/
+          ls -la deploy/
+
+      - name: Exercise all fluid examples in headless Chrome
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory deploy > fluid-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          node wasm/fluid/test-browser.mjs http://127.0.0.1:8765/ fluid-screenshots
+
+      - name: Save fluid reference screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fluid-pages-screenshots
+          path: fluid-screenshots/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Deploy to GitHub Pages
+        if: success() && github.ref == 'refs/heads/dev'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./deploy
+          publish_branch: gh-pages
+
+  # ============================================================
+  # 跨平台编译错误报告：无论平台成败都执行（if: always()）。
+  # 本 job 自身恒成功——失败语义由各平台 job 承担，报告只负责暴露。
+  # ============================================================
+  compile-error-report:
+    name: 跨平台编译错误报告
+    needs: [windows, linux, wasm]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 下载各平台错误制品
+        uses: actions/download-artifact@v4
+        with:
+          # 平台失败时才上传（成功=无制品），merge 把所有文件摊平到 errors/
+          pattern: compile-errors-*
+          merge-multiple: true
+          path: errors
+        continue-on-error: true
+
+      - name: 生成跨平台编译错误报告
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, glob, collections
+
+          needs = json.loads(os.environ['NEEDS'])
+          platforms = [
+              ('windows', 'Windows (MSVC)'),
+              ('linux',   'Linux (gcc/clang)'),
+              ('wasm',    'WASM (Emscripten)'),
+          ]
+
+          def platform_files(key):
+              if key == 'windows':
+                  return sorted(glob.glob('errors/msbuild-errors.log'))
+              if key == 'linux':
+                  return sorted(glob.glob('errors/compile-errors-linux-*.log'))
+              return sorted(glob.glob('errors/compile-errors-wasm.log'))
+
+          msvc_code = re.compile(r'(?:fatal error |error )(C\d{4}|LNK\d{4}|MSB\d{4})')
+          gcc_loc   = re.compile(r'^([^ :]+):(\d+):\d+: (?:fatal )?error:')
+
+          md = ['# 跨平台编译错误报告', '']
+          rows = []
+          sections = []
+          any_errors = False
+
+          for key, label in platforms:
+              result = needs.get(key, {}).get('result', 'skipped')
+              icon = {'success': '✅', 'failure': '❌',
+                      'cancelled': '🚫', 'skipped': '⏭️'}.get(result, '❓')
+              files = platform_files(key)
+              lines = []
+              for f in files:
+                  with open(f, errors='ignore') as fh:
+                      lines.extend(l.rstrip() for l in fh if l.strip())
+              lines = [l for l in lines if not l.startswith('(')]  # 占位说明行不算错误
+              n = len(lines)
+              rows.append(f'| {label} | {icon} {result} | {n} |')
+              if n:
+                  any_errors = True
+                  sec = [f'## {label} — {n} 条错误', '']
+                  if key == 'windows':
+                      codes = collections.Counter(
+                          m.group(1) for l in lines for m in [msvc_code.search(l)] if m)
+                      if codes:
+                          sec.append('按错误码：' + ', '.join(
+                              f'`{c}` ×{cnt}' for c, cnt in codes.most_common()))
+                          sec.append('')
+                  else:
+                      byfile = collections.Counter()
+                      for l in lines:
+                          m = gcc_loc.match(l)
+                          byfile[os.path.basename(m.group(1)) if m else '(other)'] += 1
+                      if byfile:
+                          sec.append('按文件：' + ', '.join(
+                              f'`{f}` ×{cnt}' for f, cnt in byfile.most_common(15)))
+                          sec.append('')
+                  sec.append('<details><summary>错误明细（前 100 行）</summary>')
+                  sec.append('')
+                  sec.append('```')
+                  sec.extend(lines[:100])
+                  if len(lines) > 100:
+                      sec.append(f'...（共 {len(lines)} 行，完整内容见制品）')
+                  sec.append('```')
+                  sec.append('</details>')
+                  sections.append('\n'.join(sec))
+              elif result == 'failure':
+                  sections.append(
+                      f'## {label} — 失败但无编译错误日志\n\n'
+                      f'构建日志中没有 error 行：可能失败于 configure 阶段、'
+                      f'测试阶段（ctest）或超时/取消。查看该平台 job 的完整日志。')
+              elif result == 'skipped':
+                  sections.append(
+                      f'## {label} — 跳过\n\npreflight 未通过、手动单平台运行或上游被取消。')
+
+          md.append('| 平台 | 结果 | 错误行数 |')
+          md.append('|---|---|---|')
+          md.extend(rows)
+          md.append('')
+          if not any_errors:
+              md.append('全部已运行平台的构建日志中均无编译错误。')
+          md.append('')
+          md.extend(sections)
+
+          report = '\n'.join(md) + '\n'
+          with open('compile-error-report.md', 'w') as fh:
+              fh.write(report)
+          summary = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary:
+              with open(summary, 'a') as fh:
+                  fh.write(report)
+          print(report)
+          PY
+
+      - name: 上传报告制品
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-error-report-${{ github.run_id }}
+          path: compile-error-report.md
+          retention-days: 14
+
+  # ============================================================
+  # CLI / Agent 框架门禁（CLI_Agent_Interface_Plan.md §13 DoD）
+  #   · primal selftest —— 框架往返（协议/绑定/schema/错误映射）
+  #   · dotnet test Cli —— 含 editor schema 快照 diff 门禁（§3.2/§13）
+  #   · primal schema  —— 聚合表在无编辑器环境下可产出（offline 半张可空）
+  # 全部 CPU-only，无 GUI / 无引擎依赖，任何平台的 CI 都能跑。
+  # ============================================================
+  cli-framework:
+    name: CLI Framework (dotnet / ubuntu)
+    needs: preflight
+    if: github.event_name == 'push' || inputs.platform == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装 .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: 构建（CliFramework + PrimalCli + Tests）
+        run: |
+          dotnet build Primal.CliFramework/Primal.CliFramework.csproj -c Debug --nologo -v q
+          dotnet build PrimalCli/PrimalCli.csproj -c Debug --nologo -v q
+          dotnet build PrimalEditor_Avalonia.Tests/PrimalEditor_Avalonia.Tests.csproj -c Debug --nologo -v q
+
+      - name: primal selftest（框架自测）
+        run: |
+          set -o pipefail
+          dotnet run --project PrimalCli -c Debug --no-build -- selftest 2>&1 | tee selftest.log
+          grep -q "all passed" selftest.log
+
+      - name: xUnit Cli 测试（含 schema 快照门禁）
+        run: |
+          dotnet test PrimalEditor_Avalonia.Tests -c Debug --no-build \
+            --filter "FullyQualifiedName~Cli" --logger "console;verbosity=normal"
+
+      - name: primal schema 冒烟（无编辑器：editor 半张可空）
+        run: |
+          dotnet run --project PrimalCli -c Debug --no-build -- schema | tee schema.log
+          grep -q '"protocol": "primal.cli.v1"' schema.log
+
+      - name: 上传 CLI 日志制品（L3 归档，§11.4）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-logs-${{ github.run_id }}
+          path: |
+            selftest.log
+            schema.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ============================================================
+  # macOS 自托管引擎冒烟（CLI_Agent_Interface_Plan.md §8/§13 DoD #4/#5）
+  #   编辑器闭环（PRIMAL_OPEN_PROJECT）+ 编辑器日志文件 + 渲染基线门禁。
+  #   需要 GPU + GUI，只能跑在自托管 macOS runner 上——仓库当前未常驻该
+  #   runner，故仅 workflow_dispatch(macos-engine-smoke) 手动触发；接入
+  #   常驻 runner 后把 if 改为 `github.event_name == 'push' || …` 即可。
+  # ============================================================
+  macos-engine-smoke:
+    name: Engine Smoke (macOS self-hosted)
+    needs: preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.platform == 'macos-engine-smoke'
+    runs-on: [self-hosted, macOS, arm64]
+    timeout-minutes: 40
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          clean: false          # 自托管 runner 复用工作区，保留构建缓存
+
+      - name: 初始化 submodule
+        # meshoptimizer pin 只在本机（脚本回退物化）；VHACD 无 .gitmodules 映射
+        # 且内容已在本 runner 工作区持久保留（clean:false），不再对 pin 断言。
+        run: |
+          git submodule update --init third_party/stb \
+            third_party/moodycamel-ConcurrentQueue third_party/lua \
+            third_party/astc-encoder third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+
+      - name: C++ 构建（Engine + EngineDLL + PrimalEngineCli + vtbake）
+        run: |
+          cmake -S . -B build-wt >/dev/null   # CMAKE_SUPPRESS_REGENERATION ON：手动 configure
+          cmake --build build-wt --target Engine EngineDLL PrimalEngineCli vtbake --parallel
+
+      - name: C# 构建
+        run: |
+          dotnet build PrimalCli/PrimalCli.csproj -c DebugEditor --nologo -v q
+          dotnet build PrimalEditor_Avalonia/PrimalEditor_Avalonia.csproj -c DebugEditor --nologo -v q
+          dotnet build PrimalEditor_Avalonia.Tests/PrimalEditor_Avalonia.Tests.csproj -c DebugEditor --nologo -v q
+
+      - name: 离线链路（selftest / engine info / render / cook-mesh / bake-vt / 基线门禁）
+        run: |
+          Darwin/PrimalCli/DebugEditor/primal selftest | tee selftest.log
+          grep -q "all passed" selftest.log
+          Darwin/DebugEditor/primal-engine engine info >/dev/null 2>&1
+          python3 -c "import zlib,struct;w=h=8;raw=b''.join(b'\x00'+bytes([200,30,40]*w) for _ in range(h));chunk=lambda t,d:struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff);open('/tmp/ci_src.png','wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b''))"
+          Darwin/DebugEditor/primal-engine bake-vt --in /tmp/ci_src.png --out /tmp/ci.vtex >/dev/null 2>&1
+          test -s /tmp/ci.vtex || { echo "::error::bake-vt 未产出"; exit 1; }
+          Darwin/PrimalCli/DebugEditor/primal test render | tee testrender.log
+          grep -qE '"verdict": "(identical|within-threshold|baseline-created)"' testrender.log
+
+      - name: 编辑器闭环冒烟（PRIMAL_OPEN_PROJECT）
+        run: |
+          PRIMAL_OPEN_PROJECT="$PWD/projects_test/TestProject_01/TestProject_01.primal" \
+            nohup Darwin/PrimalEditor_Avalonia/DebugEditor/PrimalEditor_Avalonia > editor.log 2>&1 &
+          for i in $(seq 1 48); do
+            Darwin/PrimalCli/DebugEditor/primal editor.ping >/dev/null 2>&1 && break
+            sleep 5
+          done
+          ./scripts/primal_smoke.sh /tmp/primal_ci_smoke
+          test -s projects_test/TestProject_01/.Primal/logs/engine.log || {
+            echo "::error::引擎日志文件未落盘（FileSink）"; exit 1; }
+
+      - name: 上传冒烟产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-smoke-logs-${{ github.run_id }}
+          path: |
+            selftest.log
+            testrender.log
+            editor.log
+            projects_test/TestProject_01/.Primal/logs/engine.log
+          if-no-files-found: ignore
+          retention-days: 14

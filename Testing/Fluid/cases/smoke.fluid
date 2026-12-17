@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "id": "reference-smoke",
+  "preset": "smoke",
+  "fps": 30
+}

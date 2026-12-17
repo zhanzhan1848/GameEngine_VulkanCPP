@@ -1,5 +1,7 @@
 #pragma once
 #include "CommonHeaders.h"
+#include <cstdlib>
+#include <type_traits>
 
 namespace primal::utl
 {
@@ -170,14 +172,56 @@ namespace primal::utl
 		{
 			if (new_capacity > _capacity)
 			{
-				// NOTE: realoc() will automatically copy the data in the buffer
-				//		 if a new region of memory is allocated.
-				void* new_buffer{ realloc(_data, new_capacity * sizeof(T)) };
-				assert(new_buffer);
-				if (new_buffer)
+				if constexpr (std::is_trivially_copyable_v<T> || !std::is_move_constructible_v<T>)
 				{
-					_data = static_cast<T*>(new_buffer);
-					_capacity = new_capacity;
+					// Trivially copyable: realloc's bitwise copy is safe and efficient.
+					// Non-move-constructible (e.g. Metal RHI types with deleted copy/move):
+					// these are "trivially relocatable" in practice, so realloc works.
+					void* new_buffer{ realloc(_data, new_capacity * sizeof(T)) };
+					assert(new_buffer);
+					if (new_buffer)
+					{
+						_data = static_cast<T*>(new_buffer);
+						_capacity = new_capacity;
+					}
+				}
+				else
+				{
+					// Move-constructible but not trivially copyable (std::unique_ptr,
+					// std::string, etc.): realloc's bitwise copy is UB because it frees
+					// old memory without running destructors, leaving dangling pointers.
+					T* new_buffer{ static_cast<T*>(malloc(new_capacity * sizeof(T))) };
+					assert(new_buffer);
+					if (new_buffer)
+					{
+						for (u64 i = 0; i < _size; ++i)
+						{
+							if constexpr (!destruct && sizeof(T) > sizeof(u32))
+							{
+								// utl::free_list tombstones removed slots with 0xCC in
+								// [sizeof(u32), sizeof(T)). Never invoke T(T&&) on a dead
+								// slot — moving poisoned bytes corrupts std::string/ComPtr
+								// and clears the tombstone, causing Shutdown() to crash.
+								const u8* raw = reinterpret_cast<const u8*>(std::addressof(_data[i]));
+								bool dead = true;
+								for (u64 b = sizeof(u32); b < sizeof(T); ++b)
+								{
+									if (raw[b] != 0xcc) { dead = false; break; }
+								}
+								if (dead)
+								{
+									memcpy(static_cast<void*>(std::addressof(new_buffer[i])),
+									       static_cast<const void*>(std::addressof(_data[i])), sizeof(T));
+									continue;
+								}
+							}
+							new (std::addressof(new_buffer[i])) T(std::move(_data[i]));
+							_data[i].~T();
+						}
+						if (_data) free(_data);
+						_data = new_buffer;
+						_capacity = new_capacity;
+					}
 				}
 			}
 		}
@@ -224,6 +268,123 @@ namespace primal::utl
 			return item;
 		}
 
+		// Inserts an element at the specified position.
+		// Returns pointer to the inserted element.
+		constexpr T* insert(T* const pos, const T& value)
+		{
+			return insert(pos, 1, value);
+		}
+
+		// Inserts an element at the specified position by moving.
+		// Returns pointer to the inserted element.
+		constexpr T* insert(T* const pos, T&& value)
+		{
+			assert(pos >= std::addressof(_data[0]) && pos <= std::addressof(_data[_size]));
+			const u64 index = pos - std::addressof(_data[0]);
+			if (_size == _capacity)
+			{
+				reserve(((_capacity + 1) * 3) >> 1);
+			}
+			assert(_size < _capacity);
+
+			// Move elements to make space
+			T* const insertPos = std::addressof(_data[index]);
+			if (index < _size)
+			{
+				memmove(insertPos + 1, insertPos, (_size - index) * sizeof(T));
+			}
+
+			new (insertPos) T(std::move(value));
+			++_size;
+			return insertPos;
+		}
+
+		// Inserts multiple copies of an element at the specified position.
+		// Returns pointer to the first inserted element.
+		constexpr T* insert(T* const pos, u64 count, const T& value)
+		{
+			assert(pos >= std::addressof(_data[0]) && pos <= std::addressof(_data[_size]));
+			if (count == 0) return pos;
+
+			const u64 index = pos - std::addressof(_data[0]);
+			if (_size + count > _capacity)
+			{
+				reserve(((_size + count) * 3) >> 1);
+			}
+			assert(_size + count <= _capacity);
+
+			// Move elements to make space
+			T* const insertPos = std::addressof(_data[index]);
+			if (index < _size)
+			{
+				memmove(insertPos + count, insertPos, (_size - index) * sizeof(T));
+			}
+
+			// Insert copies of value
+			for (u64 i = 0; i < count; ++i)
+			{
+				new (insertPos + i) T(value);
+			}
+			_size += count;
+			return insertPos;
+		}
+
+		// Inserts elements from range [first, last) at the specified position.
+		// Returns pointer to the first inserted element.
+		template<typename InputIt>
+		constexpr T* insert(T* const pos, InputIt first, InputIt last)
+		{
+			assert(pos >= std::addressof(_data[0]) && pos <= std::addressof(_data[_size]));
+			const u64 count = last - first;
+			if (count == 0) return pos;
+
+			const u64 index = pos - std::addressof(_data[0]);
+			if (_size + count > _capacity)
+			{
+				reserve(((_size + count) * 3) >> 1);
+			}
+			assert(_size + count <= _capacity);
+
+			// Move elements to make space
+			T* const insertPos = std::addressof(_data[index]);
+			if (index < _size)
+			{
+				memmove(insertPos + count, insertPos, (_size - index) * sizeof(T));
+			}
+
+			// Insert elements from range
+			u64 i = 0;
+			for (InputIt it = first; it != last; ++it, ++i)
+			{
+				new (insertPos + i) T(*it);
+			}
+			_size += count;
+			return insertPos;
+		}
+
+		// Assigns new contents to the vector, replacing its current contents.
+		// Assigns count copies of value.
+		constexpr void assign(u64 count, const T& value)
+		{
+			clear();
+			reserve(count);
+			for (u64 i = 0; i < count; ++i)
+			{
+				emplace_back(value);
+			}
+		}
+
+		// Assigns new contents to the vector, replacing its current contents.
+		// Assigns elements from range [first, last).
+		template<typename InputIt>
+		constexpr void assign(InputIt first, InputIt last)
+		{
+			clear();
+			for (; first != last; ++first)
+			{
+				emplace_back(*first);
+			}
+		}
 		// Clears the vector and destruct items as specified in template argument.
 		constexpr void clear()
 		{
@@ -276,7 +437,7 @@ namespace primal::utl
 		}
 
 		// Indexing operator. Returns a reference to the item at specified index.
-		[[nodiscard]] constexpr T& operator[](u64 index) 
+		[[nodiscard]] constexpr T& operator[](u64 index)
 		{
 			assert(_data && index < _size);
 			return _data[index];

@@ -1,0 +1,302 @@
+# Neural 统一流水线（合并原 neural-n0 ~ neural-n7 共 9 个工作流）
+#
+# - dev 推送自动跑 macOS、Windows 和 Ubuntu。拉取请求运行 Ubuntu。
+# - 同一分支和同一触发类型上的新运行可取消旧运行。
+# - workflow_dispatch：可选开启 cross_platform（macOS/Windows/Ubuntu 三平台矩阵）
+#   或 run_windows_native（自托管 Windows D3D12/Vulkan 基线）。
+name: Neural
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/neural.yml'
+      - 'Engine/Neural/**'
+      - 'Engine/Graphics/Neural/**'
+      - 'Engine/Graphics/GraphicsPlatform.cpp'
+      - 'Engine/Graphics/Nanite/HZBSystem.cpp'
+      - 'Engine/Graphics/Nanite/VisibilityBufferSystem.cpp'
+      - 'Engine/Graphics/RHI/Core/**'
+      - 'Engine/Graphics/Vulkan/shaders/Neural/**'
+      - 'Engine/Graphics/Metal/shaders/Neural/**'
+      - 'EngineDLL/*Neural*'
+      - 'EngineDLL/CMakeLists.txt'
+      - 'Engine/Fluid/**'
+      - 'Engine/Simulation/**'
+      - 'EngineDLL/PhysicsAPI.cpp'
+      - 'EngineDLL/RenderPipelineAPI.cpp'
+      - 'EngineTest/UnitTests/Neural/**'
+      - 'EngineTest/assets/Neural/**'
+      - 'EngineTest/IntegrationTests/TestVulkanDLSSRenderGraph.cpp'
+      - 'Testing/Neural/**'
+      - '!Testing/Neural/**/*.md'
+      - 'ContentTools/neural/**'
+      - 'Tools/NeuralChannel/**'
+      - 'Tools/NeuralMaterial/**'
+      - 'Tools/NeuralSimulation/**'
+      - 'Tools/NeuralMLXShim/**'
+      - 'Tools/PrimalPlayer/*Neural*'
+      - 'Tools/PrimalPlayer/main.cpp'
+      - 'Tools/PrimalPlayer/WorldCommands.inl'
+      - 'Tools/PrimalPlayer/CMakeLists.txt'
+      - 'Tools/PrimalBuild/**'
+      - 'PrimalEditor_Avalonia/Cli/NeuralCommands.cs'
+      - 'PrimalEditor_Avalonia/Content/NeuralModel*.cs'
+      - 'PrimalEditor_Avalonia/Content/NeuralTrainingJobs.cs'
+      - 'PrimalEditor_Avalonia/Content/RuntimeSceneExporter.cs'
+      - 'PrimalEditor_Avalonia/Content/RuntimeWorldExporter.cs'
+      - 'PrimalEditor_Avalonia/Common/BuildPipeline.cs'
+      - 'PrimalEditor_Avalonia.Tests/Content/NeuralModelTests.cs'
+      - 'PrimalEditor_Avalonia.Tests/Cli/CliNeuralJobTests.cs'
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/neural.yml'
+      - 'Engine/Neural/**'
+      - 'Engine/Graphics/Neural/**'
+      - 'Engine/Graphics/GraphicsPlatform.cpp'
+      - 'Engine/Graphics/Nanite/HZBSystem.cpp'
+      - 'Engine/Graphics/Nanite/VisibilityBufferSystem.cpp'
+      - 'Engine/Graphics/RHI/Core/**'
+      - 'Engine/Graphics/Vulkan/shaders/Neural/**'
+      - 'Engine/Graphics/Metal/shaders/Neural/**'
+      - 'EngineDLL/*Neural*'
+      - 'EngineDLL/CMakeLists.txt'
+      - 'Engine/Fluid/**'
+      - 'Engine/Simulation/**'
+      - 'EngineDLL/PhysicsAPI.cpp'
+      - 'EngineDLL/RenderPipelineAPI.cpp'
+      - 'EngineTest/UnitTests/Neural/**'
+      - 'EngineTest/assets/Neural/**'
+      - 'EngineTest/IntegrationTests/TestVulkanDLSSRenderGraph.cpp'
+      - 'Testing/Neural/**'
+      - '!Testing/Neural/**/*.md'
+      - 'ContentTools/neural/**'
+      - 'Tools/NeuralChannel/**'
+      - 'Tools/NeuralMaterial/**'
+      - 'Tools/NeuralSimulation/**'
+      - 'Tools/NeuralMLXShim/**'
+      - 'Tools/PrimalPlayer/*Neural*'
+      - 'Tools/PrimalPlayer/main.cpp'
+      - 'Tools/PrimalPlayer/WorldCommands.inl'
+      - 'Tools/PrimalPlayer/CMakeLists.txt'
+      - 'Tools/PrimalBuild/**'
+      - 'PrimalEditor_Avalonia/Cli/NeuralCommands.cs'
+      - 'PrimalEditor_Avalonia/Content/NeuralModel*.cs'
+      - 'PrimalEditor_Avalonia/Content/NeuralTrainingJobs.cs'
+      - 'PrimalEditor_Avalonia/Content/RuntimeSceneExporter.cs'
+      - 'PrimalEditor_Avalonia/Content/RuntimeWorldExporter.cs'
+      - 'PrimalEditor_Avalonia/Common/BuildPipeline.cs'
+      - 'PrimalEditor_Avalonia.Tests/Content/NeuralModelTests.cs'
+      - 'PrimalEditor_Avalonia.Tests/Cli/CliNeuralJobTests.cs'
+  workflow_dispatch:
+    inputs:
+      cross_platform:
+        description: 'Run full cross-platform matrix (macos-15, windows-2022, ubuntu-latest)'
+        required: false
+        default: false
+        type: boolean
+      run_windows_native:
+        description: 'Run self-hosted Windows D3D12/Vulkan device baseline'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neural-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Neural suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON((github.event_name == 'push' || inputs.cross_platform == true) && '["macos-15", "windows-2022", "ubuntu-latest"]' || '["ubuntu-latest"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build and test Neural C++ suite (N0-N6)
+        shell: bash
+        run: |
+          cmake -S Testing/Neural -B neural-build -DCMAKE_BUILD_TYPE=Release \
+            -DPRIMAL_TEST_NEURAL_CHANNEL=ON \
+            -DPRIMAL_TEST_NEURAL_MLX=ON \
+            -DPRIMAL_TEST_NEURAL_ASYNC=ON \
+            -DPRIMAL_TEST_NEURAL_FORECAST=ON
+          cmake --build neural-build --config Release --parallel
+          ctest --test-dir neural-build -C Release --output-on-failure --no-tests=error
+
+      - name: Build and verify offline RGB material decoder (N7)
+        shell: bash
+        run: |
+          cmake -S Tools/NeuralMaterial -B neural-material-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build neural-material-build --config Release --parallel
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            TOOL="neural-material-build/Release/neural-material.exe"
+          else
+            TOOL="neural-material-build/neural-material"
+          fi
+          python Testing/Neural/verify_material.py \
+            --tool "${TOOL}" \
+            --fixtures EngineTest/assets/Neural/Material \
+            | tee neural-material-results.json
+
+      - name: Test editor neural transactions, training jobs and portable exporters (N4)
+        run: dotnet test PrimalEditor_Avalonia.Tests -c DebugEditor -p:_PrimalEditorAvaloniaWrapDone=true --filter "FullyQualifiedName~NeuralModelTests|FullyQualifiedName~CliNeuralJobTests|FullyQualifiedName~CliSchemaSnapshotTests|FullyQualifiedName~BuildManifestGeneratorTests"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: neural-logs-${{ matrix.os }}
+          path: |
+            neural-build/Testing/Temporary/LastTest.log
+            neural-material-results.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  vulkan-shaders:
+    name: Vulkan Neural shader validation (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shader compiler and validator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools
+      - name: Compile and validate every Vulkan Neural entry point
+        shell: bash
+        run: |
+          mkdir -p neural-spirv
+          for source in Engine/Graphics/Vulkan/shaders/Neural/*.{comp,frag,vert}; do
+            binary="neural-spirv/${source##*/}.spv"
+            glslangValidator -V "$source" -o "$binary"
+            spirv-val "$binary"
+          done
+
+  training-recovery:
+    name: External trainer checkpoint (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+      - run: python Testing/Neural/verify_training_resume.py
+
+  native-replay:
+    name: Native headless simulation replay (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native engine dependencies
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev glslang-tools libvolk-dev spirv-tools mesa-vulkan-drivers
+      - name: Build native rigid, cloth, water and smoke solvers
+        run: |
+          cmake -S . -B neural-native -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
+            -DPRIMAL_ENABLE_SOFT_BODY=ON -DPRIMAL_BUILD_PLAYER=OFF -DPRIMAL_TEST_NEURAL_FLUID_GPU=ON
+          cmake --build neural-native --parallel 4 --target neural-simulation
+      - name: Compare solver commits with the observer enabled, disabled and faulted
+        run: ctest --test-dir neural-native -C Release -V --no-tests=error -R "^NeuralNativeReadOnly$"
+      - name: Verify fluid backend switching with software Vulkan
+        shell: bash
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test -f "${icds[0]}"
+          VK_DRIVER_FILES="${icds[0]}" VK_ICD_FILENAMES="${icds[0]}" \
+            ctest --test-dir neural-native -C Release -V --no-tests=error -R "^NeuralFluidDeviceReadOnly$"
+
+  player-replay:
+    name: Packaged headless Player (Windows)
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Initialize and build the native Player
+        shell: pwsh
+        run: |
+          git submodule update --init --depth 1 -- third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S . -B neural-player -G "Visual Studio 17 2022" -A x64 -DENABLE_D3D12=ON -DENABLE_VULKAN=OFF -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DBUILD_TESTING=ON -DPRIMAL_ENABLE_SOFT_BODY=ON -DJPH_USE_DX12=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build neural-player --config Release --parallel 4 --target PrimalPlayer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify packaged observation and world lifecycle
+        run: ctest --test-dir neural-player -C Release -V --no-tests=error -R "^(PlayerNeuralObservation|PlayerWorldSession)$"
+
+  windows-native:
+    name: Native D3D12 and Vulkan baseline with Neural disabled
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.run_windows_native == true
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    timeout-minutes: 35
+    env:
+      PRIMAL_FRAMEGEN: '0'
+      PRIMAL_NEURAL_NR: '0'
+      PRIMAL_NEURAL_DENOISE: '0'
+      PRIMAL_NEURAL_CAPTURE: '0'
+      PRIMAL_NEURAL_DEBUG: '0'
+    steps:
+      - name: Fetch the exact revision in a job-specific directory
+        shell: powershell
+        run: |
+          $source = Join-Path $env:RUNNER_TEMP "neural-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          git init --quiet "$source"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C "$source" -c core.longpaths=true fetch --depth 1 "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git" "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C "$source" -c core.longpaths=true checkout --detach "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "NEURAL_NATIVE_SOURCE=$source" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Initialize native dependencies
+        shell: powershell
+        run: |
+          Set-Location "$env:NEURAL_NATIVE_SOURCE"
+          git submodule update --init --depth 1 -- third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build the D3D12 and Vulkan device baseline
+        shell: powershell
+        run: |
+          Set-Location "$env:NEURAL_NATIVE_SOURCE"
+          $sdk = @()
+          if ($env:PRIMAL_CI_SDK_MODULES) { $sdk += "-DCMAKE_MODULE_PATH=$($env:PRIMAL_CI_SDK_MODULES -replace '\\','/')" }
+          if ($env:PRIMAL_CI_OFFLINE_DEPS) {
+            $deps = $env:PRIMAL_CI_OFFLINE_DEPS -replace '\\','/'
+            if (Test-Path "$deps/agility-sdk/build/native/include/d3d12.h") { $sdk += "-DPRIMAL_D3D12_AGILITY_SDK_DIR=$deps/agility-sdk" }
+            if (Test-Path "$deps/zlib-src/CMakeLists.txt") { $sdk += "-DPRIMAL_ZLIB_SOURCE_DIR=$deps/zlib-src" }
+          }
+          cmake -S . -B neural-native-n2 -G "Visual Studio 17 2022" -A x64 -DENABLE_D3D12=ON -DENABLE_VULKAN=ON -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DPRIMAL_BUILD_PLAYER=OFF -DJPH_USE_DX12=OFF @sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build neural-native-n2 --config Release --parallel 4 --target TestRHIDeviceFactory
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify initialization and teardown on both native APIs
+        shell: powershell
+        run: |
+          Set-Location "$env:NEURAL_NATIVE_SOURCE"
+          ctest --test-dir neural-native-n2 -C Release -V --no-tests=error -R '^TestRHIDeviceFactory$'

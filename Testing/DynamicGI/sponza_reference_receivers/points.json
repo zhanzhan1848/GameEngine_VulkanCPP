@@ -1,0 +1,11 @@
+{
+  "version": 1, "native_size": [1920,1080], "motion_ordinals": [120,180,240,320,400],
+  "roi_centers": {"ceiling":[825,282],"walkway":[1044,936],"left_recess":[468,672],"floor_shadow_boundary":[894,774],"red_banner":[1059,720]},
+  "offsets": [[-2,-2],[2,-2],[-2,2],[2,2]], "replicates": 2, "directions_per_replicate":4096,
+  "parts_per_replicate":2, "record_words":25, "workgroups":80, "primary_bias_metres":0.0002,
+  "coordinate_convention":"Vulkan top-left native texel centers. The labels denote static-screen ROIs and do not track world objects under motion.",
+  "estimator":"One diffuse indirect bounce. E = pi times the mean incident radiance under a cosine-weighted hemisphere; primary escape contributes zero to E and is marked covered. Owner/card surface response, emission and secondary sky match the frozen contract. Each replicate independently scrambles and rotates its stratified primary pattern. Secondary sky uses rotated radical inverses in bases 3 and 5.",
+  "coverage":"Mean production incidentRadiance alpha. Missing owner/material/card without emission returns 0. Measured per path. Exact directional-light unknowns are counted separately.",
+  "uncertainty":"Two individually reported randomized quadrature replicates. Half their absolute difference is a descriptive split spread; no formal confidence interval.",
+  "sampler":"WorldBounceReconstruct/WorldBounceReconstructed RGBA16F, clamp-to-edge LOD0 bilinear at ((x+0.5)/1920,(y+0.5)/1080), the same normalized coordinates and linear sampler used for ddgiColor in FusionIndirect. Metrics use native linear E.RGB before albedo, exposure and display transforms."
+}

@@ -1,0 +1,722 @@
+#version 450 core
+// Vulkan Lumen Surface Cache Light Eval — GLSL port of SurfaceCacheLightEval.metal.
+// Entry point: surface_cache_light_eval  (glslangValidator -e surface_cache_light_eval)
+//
+// Merged per-card texel lighting (LightCull + LightEval in one pass).
+// Dispatch: 1D, total_texels = sum(card.resolution^2) threads.
+// ThreadGroupSize: (256, 1, 1)
+//
+// Thread mapping:
+//   global_tid -> binary search card_dispatch[] -> card_idx
+//   -> local_texel = tid - card.texel_offset
+//   -> atlas_uv = card.atlas_offset + (local_x, local_y)
+//
+// Flat descriptor bindings:
+//   binding 0 = StorageImage(rgba8)  albedo_atlas     (readonly, imageLoad)
+//   binding 1 = StorageImage(rg16f)  normal_atlas     (readonly, imageLoad)
+//   binding 2 = StorageImage(rgba16f) emissive_atlas  (readonly, imageLoad)
+//   binding 3 = StorageImage(rgba16f) lighting_out    (writeonly, imageStore)
+//   binding 4 = UniformBuffer        FlattenedLightingParams
+//   binding 5 = StorageBuffer        cards[]          (SurfaceCacheCard, std430)
+//   binding 6 = StorageBuffer        lights[]         (LightInfo, std430)
+//   binding 7 = StorageBuffer        card_dispatch[]  (CardDispatchInfo, std430)
+
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_GOOGLE_include_directive : require
+
+#ifdef PRIMAL_WORLD_SHADOW_ATLAS
+#define PRIMAL_WORLD_LIGHTS 1
+#define WORLD_CSM_BINDING 24
+#define WORLD_SC_SUN_CACHE 34
+#define WORLD_ATLAS_VIEWS_BINDING 22
+#define WORLD_ATLAS_DEPTH_BINDING 23
+#endif
+#ifdef PRIMAL_WORLD_LIGHTS
+#define WORLD_TABLE_BINDING 17
+#define WORLD_GRID_AUDIT 1
+#define WORLD_GRID_BINDING 33
+#define GI_SURFACE_TABLE_BINDING 31
+#define GI_SURFACE_GEOMETRY_BINDING 32
+#define GI_LIGHT_TLAS_BINDING 18
+#define GI_LIGHT_BLAS_BINDING 19
+#define GI_LIGHT_TRIANGLE_BINDING 20
+#define GI_LIGHT_INSTANCE_BINDING 21
+#include "WorldLights.glsl"
+#include "WorldSky.glsl"
+layout(set=0,binding=29) uniform textureCube diffuseSky;
+layout(set=0,binding=30) uniform sampler skySampler;
+#endif
+
+#include "SurfaceCacheData.glsl"
+// Phase 1b: DDGI 评基单源（cos-lobe 因子只存在于 EvalLib——原 gatherProbeSH
+// 内联展开的交叉引用警告随之撤销）。
+#include "ShaderLib/EvalLib.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// --------------------------------------------------------------------------------
+// Bindings (flat)
+// --------------------------------------------------------------------------------
+layout(set = 0, binding = 0, rgba8)   readonly uniform image2D albedo_atlas;
+layout(set = 0, binding = 1, rg16f)   readonly uniform image2D normal_atlas;
+layout(set = 0, binding = 2, rgba16f) readonly uniform image2D emissive_atlas;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D lighting_out;
+
+layout(set = 0, binding = 4, std140) uniform FlattenedLightingParamsBlock {
+    FlattenedLightingParams params;
+} flp;
+
+layout(set = 0, binding = 5, std430) readonly buffer CardsBlock {
+    SurfaceCacheCard data[];
+} cards;
+
+layout(set = 0, binding = 6, std430) readonly buffer LightsBlock {
+    LightInfo data[];
+} lights;
+
+layout(set = 0, binding = 7, std430) readonly buffer CardDispatchBlock {
+    CardDispatchInfo data[];
+} card_dispatch;
+
+// Phase 3 (Lumen multi-bounce): previous frame's lighting atlas.
+// Reading the 2-frame-old lighting at this texel position provides the
+// accumulated GI — multiplying by albedo gives each bounce the surface
+// color, creating multi-bounce colored GI through the SC itself.
+layout(set = 0, binding = 8, rgba16f) readonly uniform image2D prev_lighting_atlas;
+
+// T3.3: per-texel directional-light visibility from SurfaceCacheShadow
+// (atlas-space float; CPU-initialized to 1.0, so untraced texels stay lit).
+layout(set = 0, binding = 9, std430) readonly buffer ShadowVisibilityBlock {
+    float shadow_visibility[];
+} shadow_vis;
+
+// Probe-fed indirect (Lumen hierarchy): 9 vec4 SH coefficients per probe from
+// the near DDGI volume (previous-frame slot — SC runs before the DDGI update).
+// UNITS: Radiance-SH（radiance 投影；评基单源 ShaderLib/EvalLib.glsl，
+// 评出 E/π 后 ×π = E——铁律见 EvalLib 头注释）。
+layout(set = 0, binding = 10, std430) readonly buffer DDGIIrradianceBlock {
+    vec4 ddgi_irradiance[];
+} ddgiIrr;
+
+// Depth atlas (r32f, |axis| distance from the card plane) — same source the
+// shadow pass uses. Reading it lets the probe gather run at the reconstructed
+// surface point instead of the card midplane (depth=0), which can sit inside
+// walls for large cards.
+layout(set = 0, binding = 11, r32f) readonly uniform image2D depth_atlas;
+layout(set = 0, binding = 12, rgba16f) readonly uniform image2D indirect_out;   // T3.3 tile radiosity
+
+// C 系列：探针八面体深度（mean+variance per texel，128 floats/probe）——
+// gather 的 Chebyshev 可见性，封锁"受光带探针能量隔墙传给阴影卡片"。
+layout(set = 0, binding = 13, std430) readonly buffer DDGIDepthBlock {
+    float ddgi_depth_buffer[];
+} ddgiDepth;
+
+// GI 根治 Phase 3.2 + 能量所有权 Phase 4a: 每探针 openSky 统计，
+// float2 = {escapeRatio, skyEnergyRatio}（EMA）——卡片 texel 侧 gather 的
+// 天空可见性分类（R7）+ V2 天空分量拆分（E_geo/E_sky，gate.z）。
+// radiosity_gate.w 非零时启用分类（PRIMAL_GI_OPENSKY 回滚）。
+layout(set = 0, binding = 14, std430) readonly buffer DDGIOpenSkyBlock {
+    float ddgi_opensky_buffer[];   // stride 2：[p*2]=escapeRatio，[p*2+1]=sER
+} ddgiOpenSky;
+
+// [WRC 计划 Stream D2]（PRIMAL_SC_PAGE_TABLE=1）: 卡片页表——采样契约经
+// 过表寻址（scResolveCardOrigin），flag 关闭时 card_dispatch 直读偏移。
+layout(set = 0, binding = 15, std430) readonly buffer PageTableBlock {
+    uint card_page_table[];        // card_index → (x_page<<16|y_page)
+} pageTable;
+
+// [E0-B 2026-09-21 直射/间接分离（能量-排查 §6 B-1，根治 Phase 2 合流）]:
+// nodirect 副本输出——result 减去本 texel 的解析直射项 direct_light·ρ/π，
+// 即 (E_indirect)·ρ/π + tiles + prev·ρ/π + emissive。SC/SPGI 的探针查询
+// 侧（SurfaceCachePass 绑定交换 + PRIMAL_SC_NODIRECT / PRIMAL_SPGI_SC_
+// NODIRECT）读它，把探针可见链路收敛到 indirect-only；亮度惩罚随之退役为
+// firefly 软限幅（finalize tier_counts.y 膝点）。混合 atlas 语义不变。
+layout(set = 0, binding = 16, rgba16f) writeonly uniform image2D nodirect_out;
+
+#define SC_DEPTH_RES 8u
+#define SC_DEPTH_TEXELS 64u
+#define SC_DEPTH_FLOATS_PER_PROBE 128u
+
+vec2 scGatherOctEncode(vec3 d) {
+    float l1norm = abs(d.x) + abs(d.y) + abs(d.z);
+    vec2 u = d.xy / l1norm;
+    vec2 s = vec2(u.x >= 0.0 ? 1.0 : -1.0, u.y >= 0.0 ? 1.0 : -1.0);
+    if (d.z < 0.0) u = (1.0 - abs(vec2(u.y, u.x))) * s;
+    return u * 0.5 + 0.5;
+}
+
+vec2 scSampleProbeDepthMV(uint probeIdx, vec3 dirToSurface) {
+    vec2 uv = scGatherOctEncode(dirToSurface);
+    uvec2 texel = uvec2(clamp(uint(uv.x * float(SC_DEPTH_RES)), 0u, SC_DEPTH_RES - 1u),
+                        clamp(uint(uv.y * float(SC_DEPTH_RES)), 0u, SC_DEPTH_RES - 1u));
+    uint octIdx = texel.y * SC_DEPTH_RES + texel.x;
+    uint base = probeIdx * SC_DEPTH_FLOATS_PER_PROBE;
+    return vec2(ddgiDepth.ddgi_depth_buffer[base + octIdx],
+                ddgiDepth.ddgi_depth_buffer[base + SC_DEPTH_TEXELS + octIdx]);
+}
+
+float scVisibilityWeight(float distToProbe, float mean, float variance) {
+    float dist = max(distToProbe - mean, 0.0);
+    if (variance < 0.0001) return 1.0;
+    float cheb = variance / (variance + dist * dist);
+    return clamp(max(cheb * 2.0, 0.2), 0.0, 1.0);
+}
+
+// 8-probe trilinear gather of full L0-L2 SH, canonical basis (matches
+// DDGIUpdateIrradiance's projection). Returns incoming irradiance at a
+// surface point for the given normal; 0 outside the volume / feed invalid.
+// `inVolume` reports whether the point was actually inside the probe grid —
+// callers must keep an energy fallback for out-of-volume texels.
+//
+// PRIMAL_SC_GATHER_R2 (compile-time variant): 27-point radius-2 gather.
+// 2026-09-10 multi-bounce专项: the ±1-cell trilinear footprint capped the
+// SC↔probe cascade at a 3 m diffusion step — a wall texel at y=4 cannot see
+// the lit probes at y=7.5 (3.5 m away), so lit-band energy must cascade
+// level-by-level, paying the loop's per-cycle efficiency once per 3 m
+// (measured: right-wall atlas gradient 8.0 → 0.4 → 0.001 over 8 m, ~100×
+// below the parallel-wall physical decay). The variant reaches ±6 m with a
+// product kernel (min weight 0.25, weight-normalized below), halving the
+// number of lossy cascade levels. Selected at pipeline creation via
+// PRIMAL_SC_GATHER_RADIUS=2 (SurfaceCachePass loads the _r2 spv); the
+// default build is the legacy path bit-for-bit.
+// C3.5 slice 6: per-texel sky openness from the nearest probe's octahedral
+// depth — the ambient floor's occlusion modulation. 6 axis taps; a direction
+// whose mean depth clears ~2×spacing counts as open. !probeFed → 1.0
+// (stable full floor; garbage depth maps must not modulate during warm-up).
+float scSkyOpenness(vec3 worldPos, float probeFed, vec3 org, float spacing, ivec3 counts) {
+    if (probeFed < 0.5) return 1.0;
+    vec3 gp = (worldPos - org) / spacing;
+    ivec3 c0 = clamp(ivec3(round(gp)), ivec3(0), counts - ivec3(1));
+    uint pidx = uint(c0.x) + uint(counts.x) * (uint(c0.y) + uint(counts.y) * uint(c0.z));
+    float open = 0.0;
+    for (int k = 0; k < 6; ++k) {
+        vec3 d = (k == 0) ? vec3(1,0,0) : (k == 1) ? vec3(-1,0,0)
+               : (k == 2) ? vec3(0,1,0) : (k == 3) ? vec3(0,-1,0)
+               : (k == 4) ? vec3(0,0,1) : vec3(0,0,-1);
+        vec2 mv = scSampleProbeDepthMV(pidx, d);
+        open += smoothstep(spacing * 0.5, spacing * 2.0, mv.x);
+    }
+    return open / 6.0;
+}
+
+// Shared SH evaluation (canonical basis, radiance-SH semantics) for one probe.
+vec3 gatherProbeSH(uint pidx, vec3 N) {
+    vec3 sh[9];
+    for (int i = 0; i < 9; ++i)
+        sh[i] = ddgiIrr.ddgi_irradiance[pidx * 9u + uint(i)].xyz;
+    // Cosine convolution relative to A0=pi; final gather applies pi.
+    // Phase 1b: 展开 → EvalLib 单源（E/π 语义，常量统一到高精度字面量，
+    // ≤1 ulp）。
+    vec3 irr = evalProbeIrradianceSH9(sh, N);
+    return max(irr, vec3(0.0));
+}
+
+#ifdef PRIMAL_SC_GATHER_R2
+vec3 gatherProbeIrradiance(vec3 worldPos, vec3 N, out bool inVolume) {
+    inVolume = false;
+    if (flp.params.ddgi_counts_valid.w == 0u) return vec3(0.0);
+    vec3 org = flp.params.ddgi_origin_spacing.xyz;
+    float spacing = max(flp.params.ddgi_origin_spacing.w, 0.01);
+    ivec3 counts = ivec3(flp.params.ddgi_counts_valid.xyz);
+    vec3 gp = (worldPos - org) / spacing;
+    vec3 gridMax = vec3(counts - ivec3(1));
+    if (any(lessThan(gp, vec3(0.0))) || any(greaterThan(gp, gridMax))) return vec3(0.0);
+    inVolume = true;
+
+    ivec3 c0 = clamp(ivec3(round(gp)), ivec3(0), counts - ivec3(1));
+    // Phase 3.2: 像素 openSky 预计算（本变体 5×5 kernel 归一加权）。
+    float pixOpen = 0.0;
+    float pixOpenW = 0.0;
+    if (flp.params.radiosity_gate.w != 0u) {
+        for (int z = -2; z <= 2; ++z)
+        for (int y = -2; y <= 2; ++y)
+        for (int x = -2; x <= 2; ++x) {
+            ivec3 pc = clamp(c0 + ivec3(x, y, z), ivec3(0), counts - ivec3(1));
+            vec3 cellDist = min(abs(vec3(pc) - gp), vec3(2.5));
+            vec3 kw = max(vec3(1.0) - cellDist / 2.5, vec3(0.25));
+            float tw = kw.x * kw.y * kw.z;
+            if (tw <= 0.0) continue;
+            uint pidx = uint(pc.x) + uint(counts.x) * (uint(pc.y) + uint(counts.y) * uint(pc.z));
+            pixOpen += ddgiOpenSky.ddgi_opensky_buffer[pidx * 2u] * tw;
+            pixOpenW += tw;
+        }
+        if (pixOpenW > 0.0) pixOpen /= pixOpenW;
+    }
+    vec3 accVis = vec3(0.0);
+    vec3 accLow = vec3(0.0);
+    float visW = 0.0;
+    float lowW = 0.0;
+    for (int z = -2; z <= 2; ++z)
+    for (int y = -2; y <= 2; ++y)
+    for (int x = -2; x <= 2; ++x) {
+        ivec3 pc = clamp(c0 + ivec3(x, y, z), ivec3(0), counts - ivec3(1));
+        vec3 cellDist = min(abs(vec3(pc) - gp), vec3(2.5));
+        // Product kernel: 1.0 at the probe itself, linear to 0.25 at the
+        // gather edge. Weight-normalized below — pure mixing, no energy bias.
+        vec3 kw = max(vec3(1.0) - cellDist / 2.5, vec3(0.25));
+        float tw = kw.x * kw.y * kw.z;
+        if (tw <= 0.0) continue;
+        uint pidx = uint(pc.x) + uint(counts.x) * (uint(pc.y) + uint(counts.y) * uint(pc.z));
+        vec3 irr = gatherProbeSH(pidx, N);
+        vec3 probePos = org + vec3(pc) * spacing;
+        // 表面点沿法线推 5% 间距，避免选中所在墙体内的探针（屏幕侧同款）。
+        vec3 biasedPos = worldPos + N * spacing * 0.05;
+        vec3 toProbeVec = probePos - biasedPos;
+        float distToProbe = length(toProbeVec);
+        vec3 toProbe = toProbeVec / max(distToProbe, 1e-5);
+
+        vec2 depthMV = scSampleProbeDepthMV(pidx, -toProbe);
+        float insidePenalty = 1.0;
+        float burial = 1.0;
+        if (depthMV.x < spacing * 0.2) {
+            insidePenalty = mix(0.2, 1.0, smoothstep(0.0, 0.2, depthMV.x / spacing));
+            burial = mix(0.1, 1.0, smoothstep(0.0, 0.2, depthMV.x / spacing));
+        }
+        float normalWeight = mix(0.2, 1.0,
+            clamp((dot(N, toProbe) + 0.5) / 0.7, 0.0, 1.0));
+        float nwSoft = max(normalWeight, 0.40);
+        float vw = max(scVisibilityWeight(distToProbe, depthMV.x, depthMV.y), 0.38);
+
+        // GI 根治 Phase 3.2: 天空分类衰减（DDGIGIGather 孪生）——探针露天
+        // 度 × 像素封闭度，露天能量不再隔墙传给封闭卡片 texel。
+        // 能量所有权 Phase 4a（openSky V2）: 衰减只作用于探针贡献的**天空
+        // 分量**——atten = mix(1, classify, sER)，sER = 探针天空能量占比
+        // （flat openSky 第二分量，params.opensky_v2 非零启用）。几何主导
+        // 探针的地面反弹不再被整探针压暗；V2 关闭（PRIMAL_GI_OPENSKY_V2=0
+        // → opensky_v2=0）时 sER=1 → atten=classify 逐位旧行为。
+        float atten = 1.0;
+        if (flp.params.radiosity_gate.w != 0u) {
+            float pOpen = ddgiOpenSky.ddgi_opensky_buffer[pidx * 2u];
+            float skyness = smoothstep(0.15, 0.45, pOpen);
+            float enclosed = 1.0 - smoothstep(0.05, 0.25, pixOpen);
+            const float classify = 1.0 - skyness * enclosed * 0.85;
+            atten = (flp.params.opensky_v2 != 0u)
+                ? mix(1.0, classify, ddgiOpenSky.ddgi_opensky_buffer[pidx * 2u + 1u])
+                : classify;
+        }
+
+        accVis += irr * tw * nwSoft * vw * insidePenalty * atten;
+        visW   += tw * nwSoft * vw * insidePenalty * atten;
+        accLow += irr * tw * burial * atten;
+        lowW   += tw * burial * atten;
+    }
+    vec3 result = vec3(0.0);
+    if (visW > 0.0) result += (accVis / visW) * 0.45;
+    if (lowW > 0.0) result += (accLow / lowW) * 0.55;
+    if (visW <= 0.0 && lowW <= 0.0) return vec3(0.0);
+    // π irradiance correction — see the legacy branch (2026-09-10 十).
+    result *= 3.14159265;
+    // Clamp the feedback loop (see the legacy path's note below for the
+    // units history): the R2 path shares the same loop-gain budget.
+    return min(result, vec3(64.0));
+}
+#else
+vec3 gatherProbeIrradiance(vec3 worldPos, vec3 N, out bool inVolume) {
+    inVolume = false;
+    if (flp.params.ddgi_counts_valid.w == 0u) return vec3(0.0);
+    vec3 org = flp.params.ddgi_origin_spacing.xyz;
+    float spacing = max(flp.params.ddgi_origin_spacing.w, 0.01);
+    ivec3 counts = ivec3(flp.params.ddgi_counts_valid.xyz);
+    vec3 gp = (worldPos - org) / spacing;
+    vec3 gridMax = vec3(counts - ivec3(1));
+    if (any(lessThan(gp, vec3(0.0))) || any(greaterThan(gp, gridMax))) return vec3(0.0);
+    inVolume = true;
+
+    ivec3 b0 = clamp(ivec3(floor(gp)), ivec3(0), counts - ivec3(1));
+    ivec3 b1 = min(b0 + ivec3(1), counts - ivec3(1));
+    vec3 fr = clamp(fract(gp), vec3(0.0), vec3(1.0));
+
+    // C 系列：双累加器 —— accVis 走 Chebyshev+法线+掩埋加权（45%），
+    // accLow 只做掩埋降权（55% 低频保底）。配方与屏幕侧 DDGIGIGather 一致。
+    // Phase 3.2: 像素 openSky 预计算（8 探针三线性 tw 加权）。
+    float pixOpen = 0.0;
+    float pixOpenW = 0.0;
+    if (flp.params.radiosity_gate.w != 0u) {
+        for (int z = 0; z < 2; ++z)
+        for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 2; ++x) {
+            float tw = mix(1.0 - fr.x, fr.x, float(x))
+                     * mix(1.0 - fr.y, fr.y, float(y))
+                     * mix(1.0 - fr.z, fr.z, float(z));
+            if (tw <= 0.0) continue;
+            ivec3 pc = ivec3(mix(b0, b1, ivec3(x, y, z)));
+            uint pidx = uint(pc.x) + uint(counts.x) * (uint(pc.y) + uint(counts.y) * uint(pc.z));
+            pixOpen += ddgiOpenSky.ddgi_opensky_buffer[pidx * 2u] * tw;
+            pixOpenW += tw;
+        }
+        if (pixOpenW > 0.0) pixOpen /= pixOpenW;
+    }
+    vec3 accVis = vec3(0.0);
+    vec3 accLow = vec3(0.0);
+    float visW = 0.0;
+    float lowW = 0.0;
+    for (int z = 0; z < 2; ++z)
+    for (int y = 0; y < 2; ++y)
+    for (int x = 0; x < 2; ++x) {
+        float tw = mix(1.0 - fr.x, fr.x, float(x))
+                 * mix(1.0 - fr.y, fr.y, float(y))
+                 * mix(1.0 - fr.z, fr.z, float(z));
+        if (tw <= 0.0) continue;
+        ivec3 pc = ivec3(mix(b0, b1, ivec3(x, y, z)));
+        uint pidx = uint(pc.x) + uint(counts.x) * (uint(pc.y) + uint(counts.y) * uint(pc.z));
+
+        vec3 irr = gatherProbeSH(pidx, N);
+
+        vec3 probePos = org + vec3(pc) * spacing;
+        // 表面点沿法线推 5% 间距，避免选中所在墙体内的探针（屏幕侧同款）。
+        vec3 biasedPos = worldPos + N * spacing * 0.05;
+        vec3 toProbeVec = probePos - biasedPos;
+        float distToProbe = length(toProbeVec);
+        vec3 toProbe = toProbeVec / max(distToProbe, 1e-5);
+
+        vec2 depthMV = scSampleProbeDepthMV(pidx, -toProbe);
+        float insidePenalty = 1.0;
+        float burial = 1.0;
+        if (depthMV.x < spacing * 0.2) {
+            insidePenalty = mix(0.2, 1.0, smoothstep(0.0, 0.2, depthMV.x / spacing));
+            burial = mix(0.1, 1.0, smoothstep(0.0, 0.2, depthMV.x / spacing));
+        }
+        float normalWeight = mix(0.2, 1.0,
+            clamp((dot(N, toProbe) + 0.5) / 0.7, 0.0, 1.0));
+        float nwSoft = max(normalWeight, 0.40);
+        float vw = max(scVisibilityWeight(distToProbe, depthMV.x, depthMV.y), 0.38);
+
+        // GI 根治 Phase 3.2: 天空分类衰减（DDGIGIGather 孪生）——探针露天
+        // 度 × 像素封闭度，露天能量不再隔墙传给封闭卡片 texel。
+        // 能量所有权 Phase 4a（openSky V2）: 衰减只作用于探针贡献的**天空
+        // 分量**——atten = mix(1, classify, sER)，sER = 探针天空能量占比
+        // （flat openSky 第二分量，params.opensky_v2 非零启用）。几何主导
+        // 探针的地面反弹不再被整探针压暗；V2 关闭（PRIMAL_GI_OPENSKY_V2=0
+        // → opensky_v2=0）时 sER=1 → atten=classify 逐位旧行为。
+        float atten = 1.0;
+        if (flp.params.radiosity_gate.w != 0u) {
+            float pOpen = ddgiOpenSky.ddgi_opensky_buffer[pidx * 2u];
+            float skyness = smoothstep(0.15, 0.45, pOpen);
+            float enclosed = 1.0 - smoothstep(0.05, 0.25, pixOpen);
+            const float classify = 1.0 - skyness * enclosed * 0.85;
+            atten = (flp.params.opensky_v2 != 0u)
+                ? mix(1.0, classify, ddgiOpenSky.ddgi_opensky_buffer[pidx * 2u + 1u])
+                : classify;
+        }
+
+        accVis += irr * tw * nwSoft * vw * insidePenalty * atten;
+        visW   += tw * nwSoft * vw * insidePenalty * atten;
+        accLow += irr * tw * burial * atten;
+        lowW   += tw * burial * atten;
+    }
+    vec3 result = vec3(0.0);
+    if (visW > 0.0) result += (accVis / visW) * 0.45;
+    if (lowW > 0.0) result += (accLow / lowW) * 0.55;
+    if (visW <= 0.0 && lowW <= 0.0) return vec3(0.0);
+    // 2026-09-10 十: the eval reconstructs RADIANCE L(d) from the radiance-SH;
+    // the texel's physical input is IRRADIANCE E = ∫L·cos dω ≈ π·L. The π
+    // deficit shipped here historically as deliberate loop-gain headroom
+    // (PRIMAL_SC_GATHER_PI A/B) and is now the DEFAULT: loop fixed point
+    // ×~1.7-2.1 measured (L_arcade 1.4→2.9@800 / 3.1@5000, stable — no
+    // runaway through frame 5000), loop DC gain 0.19→~0.53, still <1 with
+    // the C3.5 ≥20% margin. The screen side has had its own ×π since B4
+    // (DDGIGIGather PROBE_SH_RAD_TO_IRRAD) — the two legs are now
+    // π-consistent. R2 twin branch below carries the same factor.
+    result *= 3.14159265;
+    // The stored SH is RADIANCE (mcWeight = 4π/N, no cosine projection); with
+    // the ×π above this function now returns physical irradiance.
+    // [F6 2026-09-20 回滚警示] 本 ×π 与屏幕端 DDGIGIGather
+    // PROBE_SH_RAD_TO_IRRAD 是"两腿 π 一致"的对偶约束（radiance-SH →
+    // irradiance 的正确 L→E 换算，各端恰一次）。改本端 π 必须同步屏幕端，
+    // 反之亦然——单腿改动 = SC↔probe 回路增益漂移。DDGIGIGather.comp
+    // 的"NEVER ×π"旧注释已按此修订（2026-09-20，化石前提=已取代的 CPU /π
+    // 平衡方案）。复验工具：GI_DCGAIN=1 配方跑，amp 有界 (<~0.05) 为通过。
+    // Clamp the feedback loop (SC → probes → SC accumulates one bounce per
+    // cycle). NO gain boost beyond the π units correction: collection(≤0.85)
+    // × albedo must stay < 1 or high-albedo walls diverge over minutes
+    // (measured: runaway bright back wall, then NaN-sanitized probes
+    // collapsing to black). The clamp bounds the accumulated indirect
+    // independently of the loop.
+    // 2026-09-10: 4.0 → 64.0 — the C2.1 SC direct-scale unification (×20,
+    // FillSCLightList) moved the atlas's legitimate operating range to
+    // ~13-17 for sunlit texels, and a 4.0 irradiance clamp sat INSIDE that
+    // range: the hard nonlinearity re-created the T8.13 multi-stability
+    // (golden run-to-run worstRel 0.36% → 115-126%, measured). The loop's
+    // DC gain is clamp-independent; 64.0 matches the atlas store clamp and
+    // the B7 probe SH clamp.
+    return min(result, vec3(64.0));
+}
+#endif
+
+// T3.3 tile radiosity weight — runtime knob. radiosity_gate.y carries the
+// weight as raw float bits (0 = legacy 0.25); C++ packs it from
+// PRIMAL_SC_RADIOSITY_W. Same for both gather variants (compiles into each).
+float scRadiosityWeight(uint bits) {
+    return bits != 0u ? uintBitsToFloat(bits) : 0.25;
+}
+
+// --------------------------------------------------------------------------------
+#ifndef SC_BOUNDARY_LIGHT_PROOF
+void surface_cache_light_eval()
+{
+    uint global_tid = gl_GlobalInvocationID.x;
+    if (global_tid >= flp.params.total_texels) return;
+
+    // Binary search: find card whose [texel_offset, texel_offset+texel_count)
+    // contains global_tid. O(log N) where N = card_count (typically < 100).
+    uint lo = 0u;
+    uint hi = flp.params.card_count;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (card_dispatch.data[mid].texel_offset + card_dispatch.data[mid].texel_count <= global_tid)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    if (lo >= flp.params.card_count) return;
+
+    uint local_texel = global_tid - card_dispatch.data[lo].texel_offset;
+    uint res = card_dispatch.data[lo].resolution;
+    uint local_x = local_texel % res;
+    uint local_y = local_texel / res;
+    // [WRC 计划 Stream D2]: 过表寻址——page_table_enabled 时卡片 atlas
+    // 原点经 card_page_table[card_index] 解析（x_page<<16|y_page × 页尺寸），
+    // 替换直读 card_dispatch.atlas_offset_*；关闭时逐位旧行为。
+    uvec2 atlas_origin = uvec2(card_dispatch.data[lo].atlas_offset_x,
+                               card_dispatch.data[lo].atlas_offset_y);
+    if (flp.params.page_table_enabled != 0u) {
+        const uint ptEntry = pageTable.card_page_table[card_dispatch.data[lo].card_index];
+        const uint ptPage = max(flp.params.sc_params.page_size, 1u);
+        atlas_origin = uvec2((ptEntry >> 16u) & 0xFFFFu, ptEntry & 0xFFFFu) * ptPage;
+    }
+    uvec2 atlas_uv = atlas_origin + uvec2(local_x, local_y);
+    uint card_idx = card_dispatch.data[lo].card_index;
+
+    // Read material data
+    vec4 albedo = imageLoad(albedo_atlas, ivec2(atlas_uv));
+    const bool legacySurface = (flp.params.sc_params._pad & 1u) != 0u;
+    float depth = imageLoad(depth_atlas, ivec2(atlas_uv)).r;
+    uint transportBits = uint(round(clamp(albedo.a, 0.0, 1.0) * 255.0));
+    if (legacySurface) {
+        if (albedo.a < 0.01) return;
+    } else if ((transportBits & 128u) == 0u || isnan(depth) || isinf(depth) || depth < 0.0 ||
+               any(isnan(albedo)) || any(isinf(albedo))) {
+        // Invalid surface data must not leave a previous slot's radiance alive.
+        imageStore(lighting_out, ivec2(atlas_uv), vec4(0.0));
+        imageStore(nodirect_out, ivec2(atlas_uv), vec4(0.0));
+        return;
+    }
+
+    // RGBA8 alpha is a compact material payload written by CardCapture:
+    // bit7 validity, bits3..6 transmission UNorm4, bits0..2 thickness UNorm3.
+    // Legacy/fallback opaque writers use exactly 0x80, while alpha=0 remains
+    // invalid.  Decode via the quantized byte so Vulkan conversion rounding
+    // cannot leak into the bit fields.
+    float transmission = float((transportBits >> 3u) & 0xFu) / 15.0;
+    float thickness = float(transportBits & 0x7u) / 7.0;
+    float backTransmittance = transmission * exp(-2.0 * thickness);
+
+
+    vec2 enc_n = imageLoad(normal_atlas, ivec2(atlas_uv)).rg;
+    vec3 normal = octDecode(enc_n);
+    vec3 emissive = imageLoad(emissive_atlas, ivec2(atlas_uv)).rgb;
+#ifdef PRIMAL_WORLD_LIGHTS
+    // Explicitly sampled compact emitters contribute at the receiver. Gather
+    // only the reflected radiance of these surfaces to avoid counting Le twice.
+    uint surfaceOwner=cards.data[card_idx].mesh_instance_id;
+    if (worldEmitterExplicit(surfaceOwner) || worldLightOwnsEmitter(surfaceOwner)) emissive=vec3(0);
+#endif
+    // Radiosity Intensity Clamp (UE 0x32): cap the SC↔probe feedback gain.
+#ifndef PRIMAL_WORLD_LIGHTS
+    emissive = min(emissive, vec3(8.0));
+#endif
+
+    // Reconstruct the texel's surface point from the depth atlas (same recipe
+    // as the shadow pass). Nonnegative depth, including a genuinely measured
+    // zero-depth surface, is valid; negative depth is explicitly invalid.
+    vec3 world_pos = cardTexelToWorld(atlas_uv, max(depth, 0.0), cards.data[card_idx]);
+
+    // Inline per-texel lighting (replaces separate LightCull pass)
+    vec3 direct_light = vec3(0.0);
+#ifdef PRIMAL_WORLD_LIGHTS
+    #ifdef WORLD_SC_SUN_CACHE
+    scSunIndex = atlas_uv.x + flp.params.sc_params.atlas_size*atlas_uv.y;
+    #endif
+    direct_light = worldSkyIrradiance(diffuseSky,skySampler,world_pos,normal);
+    WorldLightCandidates candidates=worldLightCandidates(world_pos);
+    for (uint ordinal=0u; ordinal<candidates.count; ++ordinal) {
+        uint i=worldCandidateIndex(candidates,ordinal);
+        for (uint sampleIndex = 0u; sampleIndex < worldLightSampleCount(i); ++sampleIndex) {
+            vec3 towardLight, incoming;
+            if (worldLightSample(i, sampleIndex, world_pos, normal, towardLight, incoming))
+                direct_light += incoming * max(dot(normal, towardLight), 0.0);
+        }
+    }
+#else
+    uint lightCount = min(flp.params.light_count, 256u);
+
+    // T3.3: directional visibility from the shadow pass (atlas-space index).
+    uint atlas_size = flp.params.sc_params.atlas_size;
+    float dir_visibility = shadow_vis.shadow_visibility[atlas_uv.x + atlas_size * atlas_uv.y];
+
+    for (uint li = 0u; li < lightCount; ++li) {
+        vec3 L;
+        float attenuation;
+        uint lightType = uint(lights.data[li].direction.w);
+
+        if (lightType == 1u) {
+            // Directional light: visibility from the SDF shadow pass (T3.3)
+            L = -normalize(lights.data[li].direction.xyz);
+            attenuation = dir_visibility;
+        } else {
+            // Point/spot light: per-texel distance check
+            vec3 to_light = lights.data[li].position.xyz - world_pos;
+            float dist = length(to_light);
+            float radius = lights.data[li].position.w;
+
+            if (dist > radius) continue;
+
+            L = to_light / max(dist, 0.001);
+            float r2 = radius * radius;
+            attenuation = max(1.0 - (dist * dist) / r2, 0.0);
+        }
+
+        float signedNdotL = dot(normal, L);
+        float frontTerm = max(signedNdotL, 0.0);
+        float backTerm = max(-signedNdotL, 0.0) * backTransmittance;
+        direct_light += lights.data[li].color.xyz * (frontTerm + backTerm) * attenuation;
+    }
+
+#endif
+
+    // Phase 3 (Lumen hierarchy): incoming INDIRECT light gathered from the
+    // DDGI probes. This is what keeps shadowed texels (arcade interiors,
+    // north-facing columns) from collapsing to black — the probes carry the
+    // bounce they collected from sunlit geometry. The old self-feedback term
+    // (prev_lighting × albedo) only decayed a texel's own emission and is
+    // kept solely as the fallback when the probe feed is unavailable.
+#ifdef PRIMAL_WORLD_LIGHTS
+    // An analytic lamp's reflection at this texel belongs to a secondary
+    // receiver. Feeding it into the same texel manufactures an extra bounce,
+    // and republishes a removed lamp through the two-frame history slot.
+    vec3 prev_light = vec3(0.0);
+#else
+    vec3 prev_light = imageLoad(prev_lighting_atlas, ivec2(atlas_uv)).rgb;
+    // The feedback slot is not written on the first frames, and Vulkan/heap
+    // textures are not zero-initialized: sanitize NaN/Inf/extreme garbage so
+    // multi-bounce feedback cannot latch a poisoned value into the atlas.
+    if (any(isnan(prev_light)) || any(isinf(prev_light))) prev_light = vec3(0.0);
+    prev_light = clamp(prev_light, vec3(0.0), vec3(256.0));
+#endif
+    // Phase 2.2（GI 能量根治方案）: SC_FEEDBACK 0.70 手工系数删除（连同旧
+    // ×0.5 半档）——反馈项改物理形式 prev_light·ρ·(1/π)，即扩散一跳
+    // (ρ/π)·E_prev（E_prev ≈ π·prev_light）。回路稳态增益 = ρ < 1，由材质
+    // 保证收敛；T8.13 的"0.85 上限"不再作为系数内嵌，改为 DC 增益断言
+    // （ladder dump 逐回路增益估计 < 0.5，见方案 Phase 2.4 / Phase 5 门②）。
+    // 历史：T8.13 P1 时代 0.85→0.70 是在双回路边缘稳定上的症状压制；
+    // 注入端物理化（Phase 1/2）后增益回归物理推导。
+
+    bool probeInVolume = false;
+    vec3 E_indirect = gatherProbeIrradiance(world_pos, normal, probeInVolume);
+    bool probeFed = flp.params.ddgi_counts_valid.w != 0u;
+    // WRC 计划 Stream B1（能量单向化）：探针馈送改暖启动引导项——
+    // PRIMAL_GI_PROBE_FEED_BOOTSTRAP=1 时因子在 GIWarmup 窗口内 1→0 线性、
+    // 窗口后恒 0（CPU 端 GIProbeBootstrapFactor 计算并随 params 下发）；
+    // 旧语义 factor=1，乘法恒等。E1 边（DDGI→SC）由此退出常备回路。
+    E_indirect *= flp.params.probe_feed_bootstrap;
+
+    // In-volume texels take their bounce from the probes. Outside the probe
+    // grid (or with the feed off) the gather is zero, so keep the legacy
+    // self-feedback there — otherwise those texels collapse to pure black.
+    // B3: SI convention — atlas stores outgoing radiance (albedo/π)·E.
+    // T3.3: SC Radiosity tile probe — see Metal twin.
+    vec3 tileRadiance = vec3(0.0);
+    if (flp.params.radiosity_gate.x != 0u) {
+        // Resolve stores outgoing radiance at full atlas texel coordinates,
+        // including this texel's albedo. Tile-grid coordinates address an
+        // unrelated surface and may cross card boundaries.
+        // B (plan §三.B): A=validity — never-traced/post-reset tiles store
+        // explicit zeros with A=0; consuming them as black light would fake
+        // a "no indirect" measurement inside the feedback loop.
+        vec4 tileSample = imageLoad(indirect_out, ivec2(atlas_uv));
+        if (tileSample.a > 0.0) tileRadiance = tileSample.rgb;
+    }
+
+    // C3.5 slice 5: the texel-side ambient floor — same irradiance tier as
+    // the screen-side far-field floor (FusionIndirect gi += 0.45/0.46/0.50×ao).
+    // Without it, captured texels' computed radiance decays below the atlas
+    // ghost seed (0.5 gray) as capture progresses — the probe field reads the
+    // decay and the screen shows "indirect fading seconds after entry". The
+    // floor makes the converged state carry the sky-leak ambient stably.
+    // Sun-chroma ambient (3.0,2.64,2.16 normalized to lum 0.464) — sky-leak
+    // through openings is sunlight-tinted, not neutral.
+    // B14 (2026-09-11): texel-side ambient floor REMOVED (skyFed/skyOpen above
+    // became unused with it — kept out to avoid dead-code warnings; restore
+    // both if the loop regresses). The floor guaranteed the SC↔probe loop a
+    // minimum warm supply while probes starved (direct-only prev-screen era —
+    // the C3.5 "indirect fading" symptom). With B11's fused-HDR probe supply
+    // the loop is fed by real on-screen radiance, and the (0.52,0.46,0.37)
+    // wash flattened deep interiors through BOTH legs (atlas → probes →
+    // screen, plus FusionIndirect's own floor removed in B12).
+    // WATCH: if interiors decay over minutes again, the loop lost its floor —
+    // restore with:
+    //   E_indirect = max(E_indirect, vec3(0.52,0.46,0.37) * mix(0.25,1.0,skyOpen));
+    // WRC 计划 Stream B2: radiosity_solo=1 时 tile radiosity 是全部 texel
+    //（含 volume 外）的唯一常备间接来源——legacy prev_light 自反馈双轨停用，
+    // 消除 E6 自反馈与探针环的双轨叠加（能量单向化的 SC 内圈）。
+    vec3 result = (direct_light + E_indirect) * albedo.rgb * 0.31830988
+                + (flp.params.radiosity_solo != 0u
+                      ? tileRadiance * scRadiosityWeight(flp.params.radiosity_gate.y)
+                      : (probeFed && probeInVolume
+                            ? tileRadiance * scRadiosityWeight(flp.params.radiosity_gate.y)
+                            : tileRadiance + prev_light * albedo.rgb * 0.31830988))
+                + emissive;
+#ifdef PRIMAL_WORLD_LIGHTS
+    result = min(result, vec3(65504.0));
+#else
+    result = min(result, vec3(64.0));
+#endif
+    imageStore(lighting_out, ivec2(atlas_uv), vec4(result, 1.0));
+    // [E0-B] 直射剥离副本——探针查询读这份（同 clamp 上限，同帧同 texel）。
+    vec3 result_nodirect = result - direct_light * albedo.rgb * 0.31830988;
+    result_nodirect = max(result_nodirect, vec3(0.0));
+#ifndef PRIMAL_WORLD_LIGHTS
+    result_nodirect = min(result_nodirect, vec3(64.0));
+#endif
+    imageStore(nodirect_out, ivec2(atlas_uv), vec4(result_nodirect, 1.0));
+}
+#else
+#include "BoundaryLightingData.glsl"
+layout(set=0,binding=17,std430) readonly buffer BoundaryPoints { SCBoundaryLightPoint boundaryPoints[]; };
+layout(set=0,binding=18,std430) writeonly buffer BoundaryLighting { SCBoundaryLightResult boundaryResults[]; };
+void surface_cache_light_eval() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=uint(boundaryPoints.length()) || i>=uint(boundaryResults.length()))return;
+    SCBoundaryLightPoint p=boundaryPoints[i];
+    SCBoundaryLightResult outputValue;
+    outputValue.radiance=vec4(0);outputValue.irradiance=vec4(0);outputValue.directVisibility=vec4(0);
+    outputValue.identity=p.identity;
+    boundaryResults[i]=outputValue;
+    if(i>=uint(shadow_vis.shadow_visibility.length()) || p.normal.w!=1.0 ||
+       !scBoundaryLightFinite(p.worldFootprint.xyz) || !scBoundaryLightFinite(p.normal.xyz) ||
+       !scBoundaryLightFinite(p.albedo.xyz) || any(lessThan(p.albedo.xyz,vec3(0))) || any(greaterThan(p.albedo.xyz,vec3(1))) ||
+       abs(dot(p.normal.xyz,p.normal.xyz)-1.0)>0.01)return;
+    float visibility=shadow_vis.shadow_visibility[i];
+    if(isnan(visibility)||isinf(visibility)||visibility<0.0||visibility>1.0)return;
+    vec3 direct=vec3(0),normal=p.normal.xyz,world=p.worldFootprint.xyz;
+    uint lightCount=min(flp.params.light_count,min(uint(lights.data.length()),256u));
+    for(uint li=0u;li<lightCount;++li){
+        LightInfo light=lights.data[li];vec3 L;float attenuation;
+        if(uint(light.direction.w)==1u){L=-normalize(light.direction.xyz);attenuation=visibility;}
+        else {vec3 toLight=light.position.xyz-world;float distance=length(toLight),radius=light.position.w;
+            if(radius<=0.0 || distance>radius)continue;
+            L=toLight/max(distance,0.001);attenuation=max(1.0-distance*distance/(radius*radius),0.0);}
+        direct+=light.color.xyz*max(dot(normal,L),0.0)*attenuation;
+    }
+    bool inVolume=false;
+    vec3 indirect=gatherProbeIrradiance(world,normal,inVolume)*flp.params.probe_feed_bootstrap;
+    vec3 radiance=(direct+indirect)*p.albedo.xyz*0.31830988;
+    if(!scBoundaryLightFinite(direct)||!scBoundaryLightFinite(indirect)||!scBoundaryLightFinite(radiance))return;
+    // Diagnostic direct + probe-feed components only. No atlas tile transfer,
+    // copied texel shadow, previous-frame self-feedback or production hit flag.
+    outputValue.radiance=vec4(min(radiance,vec3(64)),1);
+    outputValue.irradiance=vec4(indirect,inVolume?1:0);
+    outputValue.directVisibility=vec4(direct,visibility);
+    boundaryResults[i]=outputValue;
+}
+#endif

@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "native-volume-burst",
+  "preset": "explosion",
+  "solverBackend": "cpu",
+  "smokeExtinctionM2PerKg": 22,
+  "fps": 30
+}

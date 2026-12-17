@@ -1,0 +1,80 @@
+name: Soft body SB0
+
+on:
+  push:
+    branches: [dev, 'soft-body-sb0-*', 'codex/soft-body-sb0-*']
+    paths:
+      - '.github/workflows/soft-body-sb0.yml'
+      - 'CMakeLists.txt'
+      - 'Engine/CMakeLists.txt'
+      - 'Engine/Simulation/**'
+      - 'EngineTest/PhysicsTests/**'
+      - 'Testing/SoftBody/**'
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/soft-body-sb0.yml'
+      - 'CMakeLists.txt'
+      - 'Engine/CMakeLists.txt'
+      - 'Engine/Simulation/**'
+      - 'EngineTest/PhysicsTests/**'
+      - 'Testing/SoftBody/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soft-body-sb0-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    name: SB0 contracts (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Python SB0 baseline (fixtures, corrupt packs, catalog)
+        run: |
+          python3 -m unittest discover -s Testing/SoftBody -p 'test_*.py' -v
+          python3 Testing/SoftBody/check_dependency_boundary.py
+          python3 Testing/SoftBody/generate_inputs.py
+          git diff --exit-code -- Testing/SoftBody/fixtures Testing/SoftBody/golden \
+            || (echo "golden fixtures drifted; re-run generate_inputs.py and commit" && exit 1)
+
+      - name: Native dependencies
+        run: |
+          git submodule update --init third_party/stb third_party/moodycamel-ConcurrentQueue third_party/lua third_party/JoltPhysics
+          bash scripts/ci_meshopt_fallback.sh
+          sudo apt-get update
+          # Match character-animation-s1 / ci.yml linux deps. ENABLE_VULKAN=ON
+          # excludes legacy Graphics/Vulkan/* (DirectX math) on Linux.
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libvulkan-dev glslang-tools libvolk-dev mesa-vulkan-drivers
+
+      - name: Build SoftBody SB0 + existing physics CPU tests (soft body OFF)
+        run: |
+          cmake -S . -B build-soft-sb0-off -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
+            -DPRIMAL_ENABLE_SOFT_BODY=OFF
+          cmake --build build-soft-sb0-off --parallel 4 --target \
+            TestSoftBodySb0 TestPhysicsSimulation TestPhysicsJoints TestPhysicsCharacter
+          ctest --test-dir build-soft-sb0-off \
+            -R '^(UnitSoftBodySb0|UnitPhysicsSimulation|UnitTestPhysicsJoints|UnitTestPhysicsCharacter)$' \
+            --output-on-failure --no-tests=error
+
+      - name: Build SoftBody SB0 with compile gate ON
+        run: |
+          cmake -S . -B build-soft-sb0-on -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_CONTENT_TOOLS=OFF -DBUILD_VTBAKE=OFF -DENABLE_VULKAN=ON \
+            -DPRIMAL_ENABLE_SOFT_BODY=ON
+          cmake --build build-soft-sb0-on --parallel 4 --target TestSoftBodySb0 TestSoftBodyCook TestSoftBodyWorld
+          ctest --test-dir build-soft-sb0-on -R '^(UnitSoftBodySb0|UnitSoftBodyCook|UnitSoftBodyWorld)$' \
+            --output-on-failure --no-tests=error
+
+  # Windows / macOS self-hosted hardware matrices land with SB1+ / SB2-G.
+  # Engine path changes still hit the main `ci.yml` Windows job on push to dev.

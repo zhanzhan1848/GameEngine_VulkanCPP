@@ -1,0 +1,14 @@
+# primal-runtime-scene v2
+scene "Guard"
+entity
+name "Guard"
+identity guard-body
+builtin box
+script "guard.lua"
+end
+entity
+name "Badge"
+identity badge
+transform_parent guard-body
+pos 0 1 0
+end

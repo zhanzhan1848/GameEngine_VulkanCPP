@@ -1,0 +1,86 @@
+"""Build the Vulkan Player's world-light shader bundle from engine sources."""
+from pathlib import Path
+import argparse
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+VK = ROOT / 'Engine/Graphics/Vulkan/shaders'
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(VK / 'Nanite'))
+from build_world_surface import surface_fragment, masked_shadow
+from build_builtin_scene_shaders import build_vulkan_multilight
+
+
+def player_fragment():
+    source = (VK / 'Nanite/GPUDrivenDraw.wgsl').read_text(encoding='utf-8')
+    # The baseline is also a hash-qualified Sponza experiment input. Derive the
+    # Player fragment from the same material layout and UV/normal decode.
+    start = source.index('    // Double-sided normal orientation')
+    end = source.index('    let T = normalize(in.tangent);', start)
+    source = source[:start] + '''    // Orient the geometric normal towards the eye in either view convention.
+    // Orthographic rays are parallel to view Z. Perspective rays pass through the eye.
+    var N = normalize(in.normal);
+    var geomN = cross(dpdy(in.world_pos), dpdx(in.world_pos));
+    let viewPos = (uniforms.view_matrix * vec4<f32>(in.world_pos, 1.0)).xyz;
+    let viewGeom = (uniforms.view_matrix * vec4<f32>(geomN, 0.0)).xyz;
+    let toEye = select(-viewPos, vec3<f32>(0.0, 0.0, -viewPos.z), uniforms.proj_matrix[3].w != 0.0);
+    if (dot(viewGeom, toEye) < 0.0) { geomN = -geomN; }
+    if (dot(N, geomN) < 0.0) { N = -N; }
+''' + source[end:]
+    # 0xffffffff is the valid no-texture material index (white times authored tint).
+    old = '    } else {\n        // Bad idx → RED'
+    if source.count(old) != 1:
+        raise ValueError('Unrecognized Vulkan material texture fallback')
+    return source.replace(old, '    } else if (mat.albedo_texture_idx != 0xFFFFFFFFu) {\n        // Bad idx → RED')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('destination', type=Path)
+    parser.add_argument('--naga', default='naga')
+    parser.add_argument('--glslang', default='glslangValidator')
+    args = parser.parse_args()
+    out = args.destination
+    for folder in ('Nanite', 'Forward', 'Lumen'):
+        (out / folder).mkdir(parents=True, exist_ok=True)
+    build_vulkan_multilight(out / 'Forward/DeferredMultiLightArray.frag.spv', args.naga)
+    equirect = ROOT / 'Engine/Graphics/Dawn/shaders/IBL_EquirectangularToCube.wgsl'
+    subprocess.run([args.naga, equirect, out / 'IBL_EquirectangularToCube.spv'], check=True)
+    wgsl = out / 'Nanite/GPUDrivenDrawWorld.frag.wgsl'
+    base = player_fragment()
+    wgsl.write_text(base, encoding='utf-8')
+    surface = out / 'Nanite/GPUDrivenDrawWorldSurface.frag.wgsl'
+    surface.write_text(surface_fragment(base), encoding='utf-8')
+    masked = out / 'Nanite/ShadowDepthMasked.wgsl'
+    shadow = (ROOT / 'Engine/Graphics/Dawn/shaders/Nanite/ShadowDepth.wgsl').read_text(encoding='utf-8')
+    masked.write_text(masked_shadow(shadow), encoding='utf-8')
+    subprocess.run([args.naga, masked, out / 'Nanite/ShadowDepthMasked.spv'], check=True)
+    card = VK / 'Nanite/CardCapture.frag'
+    subprocess.run([args.glslang, '--quiet', '-V', '-DPRIMAL_SURFACE_MATERIAL=1', card, '-o',
+                    out / 'Nanite/CardCapture_surface.frag.spv'], check=True)
+    cull = ROOT / 'Engine/Graphics/Dawn/shaders/Nanite/GPUCullingPipeline.wgsl'
+    for source, name in ((wgsl, 'GPUDrivenDrawWorld.frag.spv'),
+                         (surface, 'GPUDrivenDrawWorldSurface.frag.spv'),
+                         (VK / 'Nanite/EditorTextureCopy.wgsl', 'EditorTextureCopy.spv'), (cull, 'GPUCullingPipeline.spv')):
+        subprocess.run([args.naga, source, out / 'Nanite' / name], check=True)
+    reconstruct = VK / 'Lumen/WorldBounceReconstruct.comp'
+    subprocess.run([args.glslang, '--quiet', '-V', reconstruct, '-o', out / 'Lumen/WorldBounceReconstruct.comp.spv'], check=True)
+    bounce = VK / 'Lumen/WorldBounceReference.comp'
+    subprocess.run([args.glslang, '--quiet', '-V', bounce, '-o', out / 'Lumen/WorldBounceReference.comp.spv'], check=True)
+    for suffix, define in (('world', 'PRIMAL_WORLD_LIGHTS'), ('world_atlas', 'PRIMAL_WORLD_SHADOW_ATLAS')):
+        for folder, name, stage in (('Forward', 'DeferredLighting', 'frag'), ('Lumen', 'SurfaceCacheLightEval', 'comp')):
+            source = VK / folder / f'{name}.{stage}'
+            command = [args.glslang, '--quiet', '-V', '-D' + define]
+            if stage == 'comp':
+                command += ['--source-entrypoint', 'main', '-e', 'surface_cache_light_eval', '-Dsurface_cache_light_eval=main']
+            subprocess.run(command + [source, '-o', out / folder / f'{name}_{suffix}.{stage}.spv'], check=True)
+    screen = VK / 'Forward/DeferredLighting.frag'
+    for suffix, diagnostic in (('screen', []), ('screen_audit', ['-DPRIMAL_WORLD_SCREEN_AUDIT'])):
+        subprocess.run([args.glslang, '--quiet', '-V', '-DPRIMAL_WORLD_SHADOW_ATLAS',
+                        '-DPRIMAL_WORLD_SCREEN_CACHE', *diagnostic, screen, '-o',
+                        out / 'Forward' / f'DeferredLighting_world_atlas_{suffix}.frag.spv'], check=True)
+
+
+if __name__ == '__main__':
+    main()

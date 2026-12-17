@@ -1,0 +1,11 @@
+{
+  "stage": "SB6",
+  "kind": "cpu_character_cloth_evidence_rollup",
+  "required_ctests": [
+    "UnitSoftBodySkinnedC01",
+    "UnitSoftBodySkinnedC02"
+  ],
+  "required_acceptance_ids": ["C01", "C02"],
+  "deferred_to_sb2g": ["C03"],
+  "forbidden_device_labels": ["swiftshader", "llvmpipe", "software"]
+}

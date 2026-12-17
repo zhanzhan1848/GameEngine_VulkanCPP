@@ -1,0 +1,292 @@
+#include "Engine/Common/CoreLogStream.h"
+// Stubs + side-table implementations for content APIs excluded from the
+// Emscripten build (ContentToEngine.cpp uses a fake_pointer encoding that
+// assumes sizeof(uintptr_t) > sizeof(id::id_type), which fails on wasm32).
+#ifdef __EMSCRIPTEN__
+
+#include "Engine/Common/CommonHeaders.h"
+#include "Engine/Content/ContentToEngine.h"
+#include "Engine/Graphics/RHI/Core/RHIDevice.h"
+#include "Engine/Graphics/RHI/Core/RHIMeshAsset.h"
+#include "Engine/Graphics/RHI/Core/RHIGpuMesh.h"
+#include "Engine/Graphics/RHI/Core/RHISystem.h"
+#include "Engine/Graphics/RHI/Platforms/Dawn/DawnDevice.h"
+#include "Engine/Graphics/Nanite/NaniteResourceManager.h"
+#include "Engine/Utilities/IOStream.h"
+#include "Engine/Graphics/Utilities/GeometryFirstHit.h"
+
+#include <unordered_map>
+#include <memory>
+#include <mutex>
+
+namespace primal::content {
+namespace {
+
+// Side-tables replacing ContentToEngine.cpp's free_list + pointer-tagging
+// scheme. Plain maps keyed by the id register_mesh_asset hands out.
+std::mutex& asset_mutex() {
+    static std::mutex m;
+    return m;
+}
+struct MeshEntry {
+    graphics::rhi::RHIMeshAsset asset;
+    std::shared_ptr<const graphics::WorldSurfaceMaterial> surface;
+};
+std::unordered_map<id::id_type, MeshEntry>& asset_table() {
+    static std::unordered_map<id::id_type, MeshEntry> t;
+    return t;
+}
+std::unordered_map<id::id_type, std::unique_ptr<graphics::rhi::RHIGpuMesh>>& gpu_mesh_table() {
+    static std::unordered_map<id::id_type, std::unique_ptr<graphics::rhi::RHIGpuMesh>> t;
+    return t;
+}
+id::id_type next_mesh_id{1};
+
+// Texture side-table: id::id_type -> RHI texture handle. Mirrors the mesh
+// pattern. Without this, create_resource / get_rhi_texture_handle are no-ops
+// and every material falls back to white_texture_.
+struct TextureResource {
+    graphics::rhi::ResourceHandle handle;
+    u32 flags;
+};
+std::unordered_map<id::id_type, TextureResource>& texture_table() {
+    static std::unordered_map<id::id_type, TextureResource> t;
+    return t;
+}
+id::id_type next_texture_id{0x80000001};
+
+graphics::rhi::RHIDeviceBase* first_device() {
+    if (graphics::rhi::g_deviceManager.GetDeviceCount() == 0) return nullptr;
+    // nextDeviceId_ starts at 1, so the first registered device is id 1.
+    auto* d = graphics::rhi::g_deviceManager.GetDevice(1);
+    return d ? d : graphics::rhi::g_deviceManager.GetDevice(0);
+}
+
+} // anonymous namespace
+
+id::id_type register_mesh_asset(graphics::rhi::RHIMeshAsset& asset) {
+    std::lock_guard<std::mutex> lock(asset_mutex());
+    id::id_type id = next_mesh_id++;
+    asset_table().emplace(id, MeshEntry{std::move(asset), {}});
+    return id;
+}
+
+void foreach_gpu_mesh(GpuMeshCallback callback) {
+    if (!callback) return;
+    std::lock_guard<std::mutex> lock(asset_mutex());
+    for (auto& [id, mesh] : gpu_mesh_table()) {
+        callback(id, mesh.get());
+    }
+}
+
+bool get_rhi_mesh_asset(id::id_type id, graphics::rhi::RHIMeshAsset& out) {
+    std::lock_guard<std::mutex> lock(asset_mutex());
+    auto it = asset_table().find(id);
+    if (it == asset_table().end()) return false;
+    out = it->second.asset;
+    return true;
+}
+
+graphics::rhi::RHIGpuMesh* get_rhi_gpu_mesh(id::id_type id) {
+    {
+        std::lock_guard<std::mutex> lock(asset_mutex());
+        auto it = gpu_mesh_table().find(id);
+        if (it != gpu_mesh_table().end()) {
+            return it->second.get();
+        }
+    }
+
+    // Lazily create from CPU asset. Mirrors ContentToEngine.cpp:926-955.
+    if (graphics::rhi::g_deviceManager.GetDeviceCount() == 0) return nullptr;
+
+    graphics::rhi::RHIMeshAsset asset;
+    if (!get_rhi_mesh_asset(id, asset)) return nullptr;
+
+    // nextDeviceId_ starts at 1, so the first registered device is id 1.
+    auto* device = graphics::rhi::g_deviceManager.GetDevice(1);
+    if (!device) {
+        device = graphics::rhi::g_deviceManager.GetDevice(0);
+    }
+    if (!device) return nullptr;
+
+    auto mesh = std::make_unique<graphics::rhi::RHIGpuMesh>();
+    if (!mesh->Initialize(*device, asset)) {
+        return nullptr;
+    }
+
+    auto* result = mesh.get();
+    std::lock_guard<std::mutex> lock(asset_mutex());
+    gpu_mesh_table()[id] = std::move(mesh);
+    return result;
+}
+
+graphics::rhi::ResourceHandle get_rhi_texture_handle(id::id_type id) {
+    std::lock_guard<std::mutex> lock(asset_mutex());
+    auto it = texture_table().find(id);
+    if (it == texture_table().end()) return graphics::rhi::handles::INVALID_RESOURCE;
+    return it->second.handle;
+}
+
+u32 get_texture_flags(id::id_type id) {
+    std::lock_guard<std::mutex> lock(asset_mutex());
+    auto it = texture_table().find(id);
+    return it != texture_table().end() ? it->second.flags : 0u;
+}
+
+// The metal ContentToEngine encodes RHI id into a fake pointer; on WASM the side-table
+// scheme uses the same id for both layers, so get_rhi_mesh_id is the identity function.
+id::id_type get_rhi_mesh_id(id::id_type geometry_id) {
+    return geometry_id;
+}
+
+std::vector<id::id_type> get_base_mesh_parts(id::id_type id) {
+    // Browser loaders register each decoded primitive with its own content ID.
+    std::lock_guard lock(asset_mutex());
+    if (!asset_table().contains(id)) return {};
+    return {id};
+}
+
+void attach_mesh_surfaces(id::id_type id, const WorldSurfaceTable& materials) {
+    std::lock_guard lock(asset_mutex());
+    const auto mesh = asset_table().find(id);
+    if (mesh == asset_table().end()) return;
+    const auto material = materials.find(mesh->second.asset.material_idx);
+    if (material != materials.end() && material->second) mesh->second.surface = material->second;
+}
+
+std::shared_ptr<const graphics::WorldSurfaceMaterial> get_mesh_surface(id::id_type id) {
+    std::lock_guard lock(asset_mutex());
+    const auto mesh = asset_table().find(id);
+    return mesh == asset_table().end() ? nullptr : mesh->second.surface;
+}
+
+// The browser owns the decoded mesh in this table. Build the same BLAS
+// as native once per mesh, without a disk cache in MEMFS.
+std::shared_ptr<const graphics::ray_geometry::MeshBLAS> get_rhi_mesh_blas(id::id_type id) {
+    std::lock_guard lock(asset_mutex());
+    auto it = asset_table().find(id);
+    if (it == asset_table().end()) return {};
+    auto& asset = it->second.asset;
+    if (!asset.triangle_blas)
+        asset.triangle_blas = graphics::ray_geometry::BuildMeshBLAS(asset);
+    return asset.triangle_blas;
+}
+
+bool get_rhi_mesh_card_bake(id::id_type id, graphics::rhi::RHICardBakeData& out) {
+    std::lock_guard lock(asset_mutex());
+    auto it = asset_table().find(id);
+    out = it == asset_table().end() ? graphics::rhi::RHICardBakeData{} : it->second.asset.card_bake;
+    return !out.cards.empty();
+}
+
+bool has_rhi_mesh_card_bake(id::id_type id) {
+    std::lock_guard lock(asset_mutex());
+    auto it = asset_table().find(id);
+    return it != asset_table().end() && !it->second.asset.card_bake.cards.empty();
+}
+
+// 签名必须与 ContentToEngine.h 的声明逐参一致（第 4 参 preferred_device 带默认
+// 值，但定义少参即成另一个重载——链接期 undefined symbol 的真凶，R40 修正）。
+id::id_type create_resource(const void* data, asset_type::type type, GraphicsAPI api,
+                            graphics::rhi::RHIDeviceBase* preferred_device) {
+    if (!data) return id::invalid_id;
+    if (type != asset_type::texture) return id::invalid_id;
+
+    auto* device = preferred_device ? preferred_device : first_device();
+    if (!device) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[StubsEmscripten] create_resource: no device registered" << std::endl;
+        return id::invalid_id;
+    }
+
+    // Mirror ContentToEngine.cpp Dawn branch (880-948).
+    utl::blob_stream_reader blob((const u8*)data);
+    const u32 width{ blob.read<u32>() };
+    const u32 height{ blob.read<u32>() };
+    const u32 array_size{ blob.read<u32>() };
+    [[maybe_unused]] const u32 flags{ blob.read<u32>() };
+    const u32 mip_levels{ blob.read<u32>() };
+    const u32 format_u32{ blob.read<u32>() };
+
+    graphics::rhi::TextureDesc desc{};
+    desc.size = { width, height, 1 };
+    desc.arraySize = array_size;
+    desc.mipLevels = mip_levels;
+    desc.type = (array_size > 1) ? graphics::rhi::TextureType::Texture2DArray
+                                 : graphics::rhi::TextureType::Texture2D;
+
+    if (format_u32 == 28) desc.format = graphics::rhi::DataFormat::RGBA8_UNorm;
+    else if (format_u32 == 29) desc.format = graphics::rhi::DataFormat::RGBA8_sRGB;
+    else if (format_u32 == 71) desc.format = graphics::rhi::DataFormat::BC1_UNorm;
+    else if (format_u32 == 72) desc.format = graphics::rhi::DataFormat::BC1_sRGB;
+    else if (format_u32 == 98) desc.format = graphics::rhi::DataFormat::BC7_UNorm;
+    else if (format_u32 == 99) desc.format = graphics::rhi::DataFormat::BC7_sRGB;
+    else desc.format = graphics::rhi::DataFormat::RGBA8_UNorm;
+
+    desc.usage = graphics::rhi::TextureUsage::ShaderResource
+               | graphics::rhi::TextureUsage::CopyDest
+               | graphics::rhi::TextureUsage::CopySource;
+
+    auto handle = device->CreateTexture(desc);
+    if (handle == graphics::rhi::handles::INVALID_RESOURCE) {
+        PRIMAL_LOG_STREAM(Error, "Engine") << "[StubsEmscripten] CreateTexture failed w=" << width << " h=" << height
+                  << " fmt=" << format_u32 << std::endl;
+        return id::invalid_id;
+    }
+
+    auto* dawnDevice = static_cast<graphics::rhi::DawnDevice*>(device);
+    for (u32 i{0}; i < array_size; ++i) {
+        for (u32 j{0}; j < mip_levels; ++j) {
+            const u32 row_pitch{ blob.read<u32>() };
+            const u32 slice_pitch{ blob.read<u32>() };
+            u32 mipWidth = std::max(1u, width >> j);
+            u32 mipHeight = std::max(1u, height >> j);
+            dawnDevice->UpdateTextureData(handle, blob.position(),
+                0, 0, i, mipWidth, mipHeight, 1, row_pitch, j);
+            blob.skip(slice_pitch);
+        }
+    }
+
+    id::id_type new_id;
+    {
+        std::lock_guard<std::mutex> lock(asset_mutex());
+        new_id = next_texture_id++;
+        texture_table()[new_id] = {handle, flags};
+    }
+    return new_id;
+}
+
+// R40：MaterialDataBuilder（Nanite 材质纹理路径）与 SceneDataAdapter 的清理路径
+// 都会走到 destroy_resource；WASM 侧同样用 side-table 反查后经设备释放纹理。
+void destroy_resource(id::id_type id, asset_type::type type, GraphicsAPI api) {
+    if (!id::is_valid(id)) return;
+    if (type == asset_type::texture) {
+        graphics::rhi::ResourceHandle handle{graphics::rhi::handles::INVALID_RESOURCE};
+        {
+            std::lock_guard<std::mutex> lock(asset_mutex());
+            auto it = texture_table().find(id);
+            if (it == texture_table().end()) return;
+            handle = it->second.handle;
+            texture_table().erase(it);
+        }
+        if (handle != graphics::rhi::handles::INVALID_RESOURCE) {
+            if (auto* device = first_device()) device->DestroyTexture(handle);
+        }
+    }
+    // mesh 类资源由 asset_table/gpu_mesh_table 承载（register_mesh_asset 路径），
+    // 其释放走各自的 release/registry 接口；此处与原生 ContentToEngine.cpp 一致地
+    // 只处理 texture 类型，其余类型静默忽略。
+}
+
+void shutdown() {
+    // Stub: WASM side-tables (asset_table, gpu_mesh_table) tear down at process
+    // exit. Native ContentToEngine.cpp::shutdown() drains those maps under
+    // mutex; here the maps are static locals in accessor functions and are
+    // cleaned up by their destructors at static-storage teardown.
+}
+
+} // namespace primal::content
+
+// NaniteResourceManager is now compiled for WASM (CMakeLists filter removed);
+// AddGeometryRef / ReleaseGeometryRef / GetOrCreateResource have real impls.
+
+#endif // __EMSCRIPTEN__

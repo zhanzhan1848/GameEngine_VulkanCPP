@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "skeleton": "bar.skel",
+  "semanticJoints": {
+    "root": "joint_root",
+    "tip": "joint_tip"
+  },
+  "ikChains": [
+    {
+      "name": "arm",
+      "joints": ["joint_root", "joint_tip"],
+      "solver": "fabrik",
+      "limits": []
+    }
+  ]
+}

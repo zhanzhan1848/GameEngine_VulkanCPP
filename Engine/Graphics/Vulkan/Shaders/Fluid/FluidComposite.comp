@@ -1,0 +1,354 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform FluidParams {
+    vec4 cameraPos;
+    vec4 screenParams;
+    vec4 invViewProj[4];
+    vec4 viewProj[4];
+    vec4 fluidParams1;
+    vec4 fluidParams2;
+    vec4 fluidParams3;
+    vec4 depthParams;
+    vec4 volumeOriginEnabled;
+    vec4 volumeExtent;
+    vec4 volumeAppearance;
+} params;
+layout(set = 0, binding = 1, std430) readonly buffer ParticleBuffer { vec4 particles[]; } particleBuffer;
+layout(set = 0, binding = 2) uniform texture2D sceneColor;
+layout(set = 0, binding = 3) uniform texture2D sceneDepth;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D outputColor;
+layout(set = 0, binding = 5, std430) readonly buffer TileRangeBuffer { uvec2 tileRanges[]; } tileRangeBuffer;
+layout(set = 0, binding = 6, std430) readonly buffer TileParticleBuffer { uint particleIndices[]; } tileParticleBuffer;
+layout(set = 0, binding = 7, std430) readonly buffer ExtinctionBuffer { float extinctionPerMeter[]; } extinctionBuffer;
+layout(set = 0, binding = 8) uniform texture3D smokeVolumeTexture;
+layout(set = 0, binding = 9) uniform sampler smokeVolumeSampler;
+layout(set = 0, binding = 10) uniform texture3D smokeMaterial;
+
+vec3 basinTiles(vec2 ground, float filterWidth) {
+    vec2 tile = ground * 6.0;
+    float width = max(filterWidth, 0.003);
+    vec2 one = vec2(1.0, 1.0);
+    vec2 high = tile + one * (0.5 * width);
+    vec2 low = tile - one * (0.5 * width);
+    // Integrate the checker and the narrow grout over the projected pixel.
+    vec2 parity = (abs(2.0 * fract(0.5 * low) - one) - abs(2.0 * fract(0.5 * high) - one)) / width;
+    float alternating = clamp(0.5 - 0.5 * parity.x * parity.y, 0.0, 1.0);
+    float joint = 0.028;
+    vec2 left = low + one * (0.5 * joint);
+    vec2 right = high + one * (0.5 * joint);
+    vec2 grout = ((floor(right) - floor(left)) * joint +
+        min(fract(right), one * joint) - min(fract(left), one * joint)) / width;
+    float enamelCoverage = clamp((1.0 - grout.x) * (1.0 - grout.y), 0.0, 1.0);
+    vec3 enamel = mix(vec3(0.44, 0.51, 0.52), vec3(0.54, 0.56, 0.53), alternating);
+    return mix(vec3(0.29, 0.35, 0.36), enamel, enamelCoverage);
+}
+
+vec4 unprojectH(vec2 ndc, float depth) {
+    vec4 clip = vec4(ndc, depth, 1.0);
+    return params.invViewProj[0] * clip.x + params.invViewProj[1] * clip.y +
+           params.invViewProj[2] * clip.z + params.invViewProj[3] * clip.w;
+}
+
+vec3 divideHomogeneous(vec4 world) {
+    float safeW = abs(world.w) > 1.0e-7 ? world.w : (world.w < 0.0 ? -1.0e-7 : 1.0e-7);
+    return world.xyz / safeW;
+}
+
+
+// Sub-voxel billows sampled in the material coordinates carried by the smoke.
+float smokeHash(vec3 p) {
+    vec3 q = fract(p * 0.1031);
+    vec3 r = q + vec3(dot(q, q.yzx + vec3(33.33,33.33,33.33)));
+    return fract((r.x + r.y) * r.z);
+}
+float smokeNoise(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 t = f * f * (vec3(3.0,3.0,3.0) - 2.0 * f);
+    float a = mix(smokeHash(i), smokeHash(i + vec3(1,0,0)), t.x);
+    float b = mix(smokeHash(i + vec3(0,1,0)), smokeHash(i + vec3(1,1,0)), t.x);
+    float c = mix(smokeHash(i + vec3(0,0,1)), smokeHash(i + vec3(1,0,1)), t.x);
+    float d = mix(smokeHash(i + vec3(0,1,1)), smokeHash(i + vec3(1,1,1)), t.x);
+    return mix(mix(a,b,t.y), mix(c,d,t.y), t.z);
+}
+
+float detailedSmokeDensity(float density, float detail) {
+    // The transported density sets the outline of dilute wisps. Resolve the
+    // sub-voxel relief progressively inside denser, self-shadowing folds.
+    float erosion = 0.065 * (1.0 - detail) * (1.0 - detail);
+    float brokenUp = max(0.0, density * (0.55 + 1.42 * detail) - erosion);
+    float wisp = density * smoothstep(0.002, 0.022, density);
+    return mix(wisp, brokenUp, smoothstep(0.006, 0.043, density));
+}
+
+float smokeBillows(vec3 position, vec3 uvw) {
+    vec4 tracer = textureLod(sampler3D(smokeMaterial, smokeVolumeSampler), uvw, 0.0);
+    // Interpolate offsets by smoke mass so empty voxels do not pull folds toward world space.
+    if (tracer.w <= 1.0e-5) { return 0.5; }
+    vec3 q = (position + tracer.xyz / tracer.w) * 3.15;
+    vec3 warp = vec3(smokeNoise(q * 0.58), smokeNoise(q.yzx * 0.63 + vec3(7, 3, 11)),
+        smokeNoise(q.zxy * 0.67 + vec3(19, 5, 2))) - vec3(0.5, 0.5, 0.5);
+    vec3 p = q + 1.15 * warp;
+    vec3 rotated = vec3(dot(p, vec3(0.8, 0.0, 0.6)), dot(p, vec3(-0.36, 0.8, 0.48)),
+        dot(p, vec3(-0.48, -0.6, 0.64)));
+    float billow = 0.48 * smokeNoise(p) + 0.29 * smokeNoise(rotated * 2.13 + vec3(3, 6, 8)) +
+        0.16 * smokeNoise(p.zxy * 4.49 + vec3(11, 3, 2)) + 0.07 * smokeNoise(rotated.yzx * 9.1);
+    return smoothstep(0.26, 0.74, billow);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dimensions = ivec2(params.screenParams.xy);
+    if (any(greaterThanEqual(pixel, dimensions))) return;
+    vec4 source = texelFetch(sceneColor, pixel, 0);
+    float sceneZ = texelFetch(sceneDepth, pixel, 0).r;
+    vec2 uv = (vec2(pixel) + 0.5) * params.screenParams.zw;
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec4 nearH = unprojectH(ndc, 0.0);
+    vec4 farH = unprojectH(ndc, 1.0);
+    vec3 nearPoint = abs(nearH.w) > 1.0e-7 ? divideHomogeneous(nearH) : params.cameraPos.xyz;
+    vec3 ray = normalize(abs(farH.w) > 1.0e-7
+        ? divideHomogeneous(farH) - nearPoint : farH.xyz);
+    vec3 origin = nearPoint;
+    float sceneDistance = 3.402823e38;
+    if (sceneZ < 0.999999) {
+        vec4 sceneH = unprojectH(ndc, sceneZ);
+        if (abs(sceneH.w) > 1.0e-7) sceneDistance = max(0.0, dot(divideHomogeneous(sceneH) - origin, ray));
+    }
+
+    vec3 lightDirection = normalize(vec3(0.35, 0.8, -0.45));
+    if (params.volumeAppearance.w > 0.5) {
+        vec3 haze = vec3(0.41, 0.47, 0.54);
+        vec3 studio = mix(haze, vec3(0.14, 0.20, 0.29), smoothstep(-0.01, 0.46, ray.y));
+        if (ray.y < -0.001 && origin.y > 0.0) {
+            float distanceToFloor = -origin.y / ray.y;
+            vec2 ground = origin.xz + ray.xz * distanceToFloor;
+            vec2 lines = abs(fract(ground * 2.0 + vec2(0.5, 0.5)) - vec2(0.5, 0.5));
+            float width = clamp(0.0035 * distanceToFloor, 0.008, 0.09);
+            float grid = (1.0 - smoothstep(0.0, width, min(lines.x, lines.y))) * exp(-0.10 * distanceToFloor);
+            vec3 floorColor = vec3(0.32, 0.39, 0.47) - vec3(0.042, 0.042, 0.042) * grid;
+            if (params.volumeOriginEnabled.w < 0.5) {
+                // Basin accent lighting would draw a circular patch under a new plume.
+                floorColor += vec3(0.10, 0.10, 0.09) * exp(-0.13 * dot(ground, ground));
+                float coverage = 1.0 - smoothstep(0.98, 1.01, max(abs(ground.x), abs(ground.y)));
+                floorColor = mix(floorColor, basinTiles(ground, 0.006), coverage);
+            }
+            if (params.volumeOriginEnabled.w > 0.5) {
+                vec3 floorPoint = vec3(ground.x, 0.0, ground.y);
+                vec3 entry = (params.volumeOriginEnabled.xyz - floorPoint) / lightDirection;
+                vec3 exitT = (params.volumeOriginEnabled.xyz + params.volumeExtent.xyz - floorPoint) / lightDirection;
+                vec3 lo = min(entry, exitT);
+                vec3 hi = max(entry, exitT);
+                float start = max(0.0, max(lo.x, max(lo.y, lo.z)));
+                float lengthInVolume = min(hi.x, min(hi.y, hi.z)) - start;
+                if (lengthInVolume > 0.0) {
+                    float spacing = lengthInVolume / 32.0;
+                    float tau = 0.0;
+                    for (uint k = 0u; k < 32u; ++k) {
+                        vec3 probe = floorPoint + lightDirection * (start + (float(k) + 0.5) * spacing);
+                        vec3 shadowUVW = (probe - params.volumeOriginEnabled.xyz) / params.volumeExtent.xyz;
+                        tau += max(0.0, textureLod(sampler3D(smokeVolumeTexture, smokeVolumeSampler), shadowUVW, 0.0).r) * spacing;
+                    }
+                    floorColor *= 0.54 + 0.46 * exp(-tau * params.volumeAppearance.x);
+                }
+            }
+            studio = mix(floorColor, haze, smoothstep(8.0, 35.0, distanceToFloor));
+            sceneDistance = min(sceneDistance, distanceToFloor);
+        }
+        source = vec4(studio * 4.5, 1.0);
+    }
+
+    if (params.volumeOriginEnabled.w > 0.5) {
+        vec3 boxMin = params.volumeOriginEnabled.xyz;
+        vec3 boxMax = boxMin + params.volumeExtent.xyz;
+        const float epsilon = 1.0e-7;
+        vec3 nearZeroRay = mix(vec3(epsilon), vec3(-epsilon), lessThan(ray, vec3(0.0)));
+        vec3 safeRay = mix(nearZeroRay, ray, greaterThanEqual(abs(ray), vec3(epsilon)));
+        vec3 invRay = 1.0 / safeRay;
+        vec3 t0 = (boxMin - origin) * invRay;
+        vec3 t1 = (boxMax - origin) * invRay;
+        vec3 nearBox = min(t0, t1);
+        vec3 farBox = max(t0, t1);
+        float beginDistance = max(0.0, max(nearBox.x, max(nearBox.y, nearBox.z)));
+        float endDistance = min(sceneDistance, min(farBox.x, min(farBox.y, farBox.z)));
+        if (endDistance <= beginDistance) {
+            imageStore(outputColor, pixel, source);
+            return;
+        }
+        uint steps = uint(clamp(params.volumeAppearance.z, 16.0, 192.0));
+        float stepLength = (endDistance - beginDistance) / float(steps);
+        float extinctionScale = params.volumeAppearance.x;
+        float emissionScale = params.volumeAppearance.y;
+
+        float transmittance = 1.0;
+        vec3 radiance = vec3(0.0);
+        float sampleOffset = 0.44 + 0.12 * fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+        for (uint step = 0; step < steps; ++step) {
+            float distance = beginDistance + (float(step) + sampleOffset) * stepLength;
+            vec3 worldPosition = origin + ray * distance;
+            vec3 uvw = clamp((worldPosition - boxMin) / params.volumeExtent.xyz, vec3(0.0), vec3(1.0));
+            vec2 sampleValue = textureLod(sampler3D(smokeVolumeTexture, smokeVolumeSampler), uvw, 0.0).rg;
+            float density = max(0.0, sampleValue.r);
+            if (density <= 1.0e-5) continue;
+            float detail = 1.0;
+            if (params.volumeExtent.w > 0.5) {
+                detail = smokeBillows(worldPosition, uvw);
+                density = detailedSmokeDensity(density, detail);
+            }
+            float temperature = (sampleValue.y / sampleValue.x) * 65504.0;
+            float heat = smoothstep(495.0, 1450.0, (temperature - 293.15) * (0.87 + 0.13 * detail) + 293.15);
+            float sigma = density * extinctionScale * (1.0 - 0.36 * heat);
+            float opacity = 1.0 - exp(-sigma * stepLength);
+            // Cover the whole path to the edge of the simulated volume. Cluster
+            // samples near the shaded point to retain surface self-shadowing.
+            vec3 lightExit = max((boxMin - worldPosition) / lightDirection, (boxMax - worldPosition) / lightDirection);
+            float lightRange = max(0.0, min(lightExit.x, min(lightExit.y, lightExit.z)));
+            float shadowDepth = 0.0;
+            for (uint shadowStep = 0; shadowStep < 12; ++shadowStep) {
+                float interval = float(shadowStep) / 12.0;
+                float nextInterval = interval + 1.0 / 12.0;
+                float shadowStepLength = (nextInterval * nextInterval - interval * interval) * lightRange;
+                float shadowDistance = interval * interval * lightRange + 0.5 * shadowStepLength;
+                vec3 lightUvw = uvw + lightDirection * (shadowDistance / params.volumeExtent.xyz);
+                if (any(lessThan(lightUvw, vec3(0.0))) || any(greaterThan(lightUvw, vec3(1.0)))) continue;
+                float lightDensity = textureLod(sampler3D(smokeVolumeTexture, smokeVolumeSampler), lightUvw, 0.0).r;
+                if (params.volumeExtent.w > 0.5 && shadowStep < 2u) {
+                    float localDetail = smokeBillows(worldPosition + lightDirection * shadowDistance, lightUvw);
+                    lightDensity = detailedSmokeDensity(lightDensity, localDetail);
+                }
+                shadowDepth += max(0.0, lightDensity) * extinctionScale * shadowStepLength;
+            }
+            float shadow = 0.14 + 0.68 * exp(-0.86 * shadowDepth) + 0.18 * exp(-0.16 * shadowDepth);
+            float phase = 0.28 + 0.72 * max(dot(-ray, lightDirection), 0.0);
+
+            vec3 smokeColor = mix(vec3(0.61, 0.63, 0.65), vec3(0.72, 0.33, 0.105), heat * 0.42);
+            float edgeLighting = 1.0;
+            if (params.volumeExtent.w > 0.5) {
+                vec3 probeUVW = uvw + lightDirection * (0.095 / params.volumeExtent.xyz);
+                float probeDensity = textureLod(sampler3D(smokeVolumeTexture, smokeVolumeSampler), probeUVW, 0.0).x;
+                float densityFacing = (sampleValue.x - probeDensity) / (0.035 + sampleValue.x + probeDensity);
+                float towardLight = smokeBillows(worldPosition + lightDirection * 0.095, probeUVW);
+                float detailWeight = smoothstep(0.007, 0.045, sampleValue.x);
+                edgeLighting += clamp(1.25 * densityFacing + 1.4 * detailWeight * (detail - towardLight), -0.40, 0.48);
+            }
+            float lighting = 0.27 + (1.65 + 1.95 * params.volumeAppearance.w) * phase * shadow * edgeLighting;
+            float sootAlbedo = params.volumeExtent.w > 0.5 ? mix(0.90, 0.66, smoothstep(0.02, 0.16, sampleValue.x) * (1.0 - heat)) : 1.0;
+            vec3 smoke = smokeColor * sootAlbedo * lighting * mix(1.0, 2.25, params.volumeAppearance.w);
+            vec3 flame = vec3(1.0, 0.075 + 0.34 * heat, 0.012 + 0.052 * heat * heat) *
+                         (pow(heat, 2.7) * emissionScale * 3.0);
+            radiance += transmittance * ((smoke + flame) * opacity);
+            transmittance *= 1.0 - opacity;
+            if (transmittance < 0.015) break;
+        }
+        imageStore(outputColor, pixel, vec4(source.rgb * transmittance + radiance, source.a));
+        return;
+    }
+
+    if (params.depthParams.w > 0.5) {
+        float opticalDepth = 0.0;
+        uint tilesX = (uint(dimensions.x) + 15u) / 16u;
+        uint tileIndex = uint(pixel.y / 16) * tilesX + uint(pixel.x / 16);
+        uvec2 tileRange = tileRangeBuffer.tileRanges[tileIndex];
+        for (uint j = 0; j < tileRange.y; ++j) {
+            uint i = tileParticleBuffer.particleIndices[tileRange.x + j];
+            vec4 particle = particleBuffer.particles[i];
+            float extinction = extinctionBuffer.extinctionPerMeter[i];
+            if (extinction <= 0.0) continue;
+            vec3 toCenter = origin - particle.xyz;
+            float along = dot(toCenter, ray);
+            float radius = particle.w > 0.0 ? particle.w : params.fluidParams1.x;
+            float discriminant = along * along - (dot(toCenter, toCenter) - radius * radius);
+            if (discriminant < 0.0) continue;
+            float root = sqrt(discriminant);
+            float beginDistance = max(0.0, -along - root);
+            float endDistance = min(-along + root, sceneDistance);
+            if (endDistance > beginDistance)
+                opticalDepth += (endDistance - beginDistance) * extinction;
+        }
+        if (opticalDepth <= 0.0) {
+            imageStore(outputColor, pixel, source);
+            return;
+        }
+        float transmittance = exp(-opticalDepth);
+        vec3 lightDirection = normalize(vec3(params.fluidParams2.zw, params.fluidParams3.x));
+        float phase = 0.25 + 0.75 * max(dot(-ray, lightDirection), 0.0);
+        vec3 singleScatter = params.fluidParams3.yzw * (0.25 * phase * (1.0 - transmittance));
+        imageStore(outputColor, pixel, vec4(source.rgb * transmittance + singleScatter, source.a));
+        return;
+    }
+
+    float nearest = 3.402823e38;
+    float smoothDepth = 0.0;
+    float smoothThickness = 0.0;
+    float totalWeight = 0.0;
+    vec3 smoothNormal = vec3(0.0);
+    float defaultRadius = params.fluidParams1.x;
+    uint tilesX = (uint(dimensions.x) + 15u) / 16u;
+    uint tileIndex = uint(pixel.y / 16) * tilesX + uint(pixel.x / 16);
+    uvec2 tileRange = tileRangeBuffer.tileRanges[tileIndex];
+    for (uint j = 0; j < tileRange.y; ++j) {
+        uint i = tileParticleBuffer.particleIndices[tileRange.x + j];
+        vec4 particle = particleBuffer.particles[i];
+        float radius = particle.w > 0.0 ? particle.w : defaultRadius;
+        vec3 toCenter = origin - particle.xyz;
+        float along = dot(toCenter, ray);
+        float discriminant = along * along - (dot(toCenter, toCenter) - radius * radius);
+        if (discriminant < 0.0) continue;
+        float root = sqrt(discriminant);
+        float hit = -along - root;
+        float exitHit = -along + root;
+        if (hit <= 0.0) hit = exitHit;
+        if (hit <= 0.0 || hit >= sceneDistance) continue;
+        vec3 hitOffset = origin + ray * hit - particle.xyz;
+        vec3 normal = normalize(hitOffset);
+        float thickness = max(0.0, min(exitHit, sceneDistance) - hit);
+        float blendRange = max(0.01, radius * 0.35);
+        if (hit < nearest) {
+            float retained = totalWeight > 0.0 ? exp(-(nearest - hit) / blendRange) : 0.0;
+            totalWeight *= retained;
+            smoothDepth *= retained;
+            smoothThickness *= retained;
+            smoothNormal *= retained;
+            nearest = hit;
+            smoothDepth += hit;
+            smoothThickness += thickness;
+            smoothNormal += normal;
+            totalWeight += 1.0;
+        } else if (hit - nearest < blendRange * 4.0) {
+            float weight = exp(-(hit - nearest) / blendRange);
+            smoothDepth += hit * weight;
+            smoothThickness += thickness * weight;
+            smoothNormal += normal * weight;
+            totalWeight += weight;
+        }
+    }
+    if (totalWeight <= 0.0) {
+        imageStore(outputColor, pixel, source);
+        return;
+    }
+
+    float hitDistance = smoothDepth / totalWeight;
+    vec3 normal = normalize(smoothNormal / totalWeight);
+    float thickness = smoothThickness / totalWeight;
+    float fresnelBase = pow((params.fluidParams1.w - 1.0) / (params.fluidParams1.w + 1.0), 2.0);
+    float fresnel = fresnelBase + (1.0 - fresnelBase) * pow(1.0 - clamp(dot(normal, -ray), 0.0, 1.0), 5.0);
+    vec2 refractedUv = clamp(uv + normal.xy * 0.018, vec2(0.0), vec2(1.0));
+    ivec2 refractedPixel = clamp(ivec2(refractedUv * vec2(dimensions)), ivec2(0), dimensions - 1);
+    float refractedDepth = texelFetch(sceneDepth, refractedPixel, 0).r;
+    vec3 refracted = source.rgb;
+    vec4 refractedH = unprojectH(vec2(refractedUv.x * 2.0 - 1.0, 1.0 - refractedUv.y * 2.0), refractedDepth);
+    if (refractedDepth >= 0.999999 || abs(refractedH.w) <= 1.0e-7 ||
+        dot(divideHomogeneous(refractedH) - origin, ray) >= hitDistance)
+        refracted = texelFetch(sceneColor, refractedPixel, 0).rgb;
+    float absorption = params.fluidParams1.z;
+    float opacity = 1.0 - exp(-absorption * max(thickness, 0.0));
+    vec3 lightDir = normalize(vec3(0.35, 0.8, -0.45));
+    vec3 reflected = reflect(ray, normal);
+    vec3 environment = mix(vec3(0.12, 0.19, 0.23), vec3(0.48, 0.68, 0.88), clamp(0.5 + 0.5 * reflected.y, 0.0, 1.0));
+    vec3 transmitted = refracted * vec3(0.32, 0.68, 0.78) + vec3(0.035, 0.18, 0.22) * (0.25 + 0.75 * max(dot(normal, lightDir), 0.0));
+    vec3 halfVector = normalize(lightDir - ray);
+    vec3 water = mix(transmitted, environment, fresnel) + vec3(0.9, 0.95, 1.0) * pow(max(dot(normal, halfVector), 0.0), 48.0) * fresnel;
+    imageStore(outputColor, pixel, vec4(mix(source.rgb, water, opacity), source.a));
+}

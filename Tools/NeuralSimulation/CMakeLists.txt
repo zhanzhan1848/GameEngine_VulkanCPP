@@ -1,0 +1,12 @@
+add_executable(neural-simulation main.cpp)
+target_include_directories(neural-simulation PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/Engine")
+target_link_libraries(neural-simulation PRIVATE Engine PrimalNeuralForecast)
+primal_neural_precise_fp(neural-simulation)
+add_test(NAME NeuralNativeReadOnly COMMAND neural-simulation)
+set_tests_properties(NeuralNativeReadOnly PROPERTIES TIMEOUT 180)
+
+option(PRIMAL_TEST_NEURAL_FLUID_GPU "Qualify native water and smoke on an available RHI device" OFF)
+if(PRIMAL_TEST_NEURAL_FLUID_GPU)
+    add_test(NAME NeuralFluidDeviceReadOnly COMMAND neural-simulation --device)
+    set_tests_properties(NeuralFluidDeviceReadOnly PROPERTIES TIMEOUT 180 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+endif()

@@ -1,5 +1,11 @@
 #include "FbxImporter.h"
 #include "Geometry.h"
+#include "SkeletalTypes.h"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <vector>
 
 /// <summary>
 /// IF you gey any compilation or linker errors than make sure that
@@ -154,6 +160,42 @@ namespace primal::tools
 		if (lod.meshes.size()) _scene->lod_groups.emplace_back(lod);
 	}
 
+	void fbx_context::process_materials()
+	{
+		const s32 material_count{ _fbx_scene->GetMaterialCount() };
+		for (s32 i{ 0 }; i < material_count; ++i)
+		{
+			FbxSurfaceMaterial* fbx_material{ _fbx_scene->GetMaterial(i) };
+			if (!fbx_material) continue;
+			if (_material_map.find(fbx_material) != _material_map.end()) continue;
+
+			material m;
+			m.name = fbx_material->GetName();
+			_material_map[fbx_material] = (u32)_scene->materials.size();
+
+			auto get_texture = [](FbxProperty& prop) -> std::string {
+				if (prop.IsValid()) {
+					const s32 texture_count{ prop.GetSrcObjectCount<FbxFileTexture>() };
+					if (texture_count > 0) {
+						FbxFileTexture* texture{ prop.GetSrcObject<FbxFileTexture>(0) };
+						if (texture && texture->GetRelativeFileName()) {
+							return texture->GetRelativeFileName();
+						}
+					}
+				}
+				return "";
+			};
+
+			FbxProperty diffuse_prop{ fbx_material->FindProperty(FbxSurfaceMaterial::sDiffuse) };
+			m.diffuse_texture = get_texture(diffuse_prop);
+
+			FbxProperty normal_prop{ fbx_material->FindProperty(FbxSurfaceMaterial::sNormalMap) };
+			m.normal_texture = get_texture(normal_prop);
+
+			_scene->materials.emplace_back(m);
+		}
+	}
+
 	bool fbx_context::get_mesh_data(FbxMesh* fbx_mesh, mesh & m)
 	{
 		assert(fbx_mesh);
@@ -212,10 +254,20 @@ namespace primal::tools
 			{
 				const s32 mtl_index{ mtl_indices->GetAt(i) };
 				assert(mtl_index >= 0);
-				m.material_indices.emplace_back((u32)mtl_index);
-				if (std::find(m.material_used.begin(), m.material_used.end(), (u32)mtl_index) == m.material_used.end())
+
+				FbxSurfaceMaterial* material{ node->GetMaterial(mtl_index) };
+				u32 global_material_index{ u32_invalid_id };
+				if (material) {
+					auto it{ _material_map.find(material) };
+					if (it != _material_map.end()) {
+						global_material_index = it->second;
+					}
+				}
+
+				m.material_indices.emplace_back(global_material_index);
+				if (std::find(m.material_used.begin(), m.material_used.end(), global_material_index) == m.material_used.end())
 				{
-					m.material_used.emplace_back((u32)mtl_index);
+					m.material_used.emplace_back(global_material_index);
 				}
 			}
 		}
@@ -297,12 +349,122 @@ namespace primal::tools
 			}
 		}
 
+		// character-animation S1: skinned meshes carry their FbxSkin deformer
+		// into the per-control-point tables (aligned with the deduped
+		// positions: control point i ↔ position slot i via vertex_ref).
+		if (_import_skin && !extract_skin(fbx_mesh, m))
+		{
+			return false;
+		}
+
+		return true;
+	}
+
+	bool fbx_context::extract_skin(FbxMesh* fbx_mesh, mesh& m)
+	{
+		assert(fbx_mesh && _import_skin);
+		const s32 num_control_points{ fbx_mesh->GetControlPointsCount() };
+		if (num_control_points <= 0)
+		{
+			std::cerr << "FbxImporter: skinned mesh has no control points\n";
+			return false;
+		}
+
+		// Joint identity at this layer = cluster index within the FIRST
+		// FbxSkin deformer (skin-local, like glTF's JOINTS_0 indexing into
+		// skin.joints). The skeletal wrapper maps cluster index → skeleton
+		// joint by re-walking the same deterministic deformer order.
+		struct influence
+		{
+			u32 cluster{ u32_invalid_id };
+			double weight{ 0.0 };
+		};
+		std::vector<std::vector<influence>> per_point((size_t)num_control_points);
+
+		s32 skin_deformer_index{ -1 };
+		const s32 deformer_count{ fbx_mesh->GetDeformerCount() };
+		for (s32 di{ 0 }; di < deformer_count; ++di)
+		{
+			FbxDeformer* deformer{ fbx_mesh->GetDeformer(di) };
+			if (!deformer || deformer->GetDeformerType() != FbxDeformer::eSkin) continue;
+			if (skin_deformer_index >= 0)
+			{
+				std::cerr << "FbxImporter: mesh '" << m.name
+						  << "' has more than one FbxSkin deformer (unsupported)\n";
+				_skin_error = skeletal_error_code::unsupported_feature;
+				return false;
+			}
+			skin_deformer_index = di;
+			FbxSkin* skin{ (FbxSkin*)deformer };
+			const u32 cluster_total{ (u32)skin->GetClusterCount() };
+			for (u32 ci{ 0 }; ci < cluster_total; ++ci)
+			{
+				FbxCluster* cluster{ skin->GetCluster((s32)ci) };
+				if (!cluster) continue;
+				const s32 point_count{ cluster->GetControlPointIndicesCount() };
+				const s32* indices{ cluster->GetControlPointIndices() };
+				const double* weights{ cluster->GetControlPointWeights() };
+				if (!indices || !weights) continue;
+				for (s32 i{ 0 }; i < point_count; ++i)
+				{
+					const s32 pi{ indices[i] };
+					if (pi < 0 || pi >= num_control_points)
+					{
+						std::cerr << "FbxImporter: mesh '" << m.name << "' cluster " << ci
+								  << " references control point " << pi << " out of range\n";
+						_skin_error = skeletal_error_code::joint_index_out_of_range;
+						return false;
+					}
+					const double w{ weights[i] };
+					if (!(w > 0.0) || !std::isfinite((f32)w)) continue;	// 零权不占 4 槽
+					per_point[(size_t)pi].emplace_back(influence{ ci, w });
+				}
+			}
+		}
+		if (skin_deformer_index < 0)
+		{
+			// 非蒙皮网格（场景里的静态附件）合法：表留空走静态路径。
+			return true;
+		}
+
+		m.skin_weights.resize((u32)num_control_points);
+		m.skin_joints.resize((u32)num_control_points);
+		for (s32 pi{ 0 }; pi < num_control_points; ++pi)
+		{
+			auto& list{ per_point[(size_t)pi] };
+			// top-4 by weight (stable → cluster order breaks ties); weights
+			// normalized over the retained four (contract §1).
+			std::stable_sort(list.begin(), list.end(),
+				[](const influence& a, const influence& b) { return a.weight > b.weight; });
+			if (list.size() > 4) list.resize(4);
+			double sum{ 0.0 };
+			for (const influence& inf : list) sum += inf.weight;
+			if (list.empty() || sum <= 0.0)
+			{
+				std::cerr << "FbxImporter: mesh '" << m.name << "' control point " << pi
+						  << " has no positive skin weights\n";
+				_skin_error = skeletal_error_code::weights_invalid;
+				return false;
+			}
+
+			f32 w_arr[4]{};
+			u32 j_arr[4]{ u32_invalid_id, u32_invalid_id, u32_invalid_id, u32_invalid_id };
+			for (u32 c{ 0 }; c < list.size() && c < 4; ++c)
+			{
+				w_arr[c] = (f32)(list[c].weight / sum);
+				j_arr[c] = list[c].cluster;
+			}
+			m.skin_weights[pi] = skeletal_math::make_v4(w_arr);
+			m.skin_joints[pi] = skeletal_math::make_u32v4(j_arr);
+		}
 		return true;
 	}
 
 	void fbx_context::get_scene(FbxNode* root)
 	{
 		assert(is_valid());
+
+		process_materials();
 
 		if (!root)
 		{

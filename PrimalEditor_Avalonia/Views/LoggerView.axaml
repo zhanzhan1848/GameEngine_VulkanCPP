@@ -1,0 +1,40 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:PrimalEditor_Avalonia.ViewModels"
+             x:Class="PrimalEditor_Avalonia.Views.LoggerView"
+             x:DataType="vm:LoggerViewModel">
+
+    <Grid RowDefinitions="Auto,*">
+
+        <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="4" Margin="4,2">
+            <CheckBox Content="Auto-scroll" IsChecked="{Binding AutoScroll}"
+                      Foreground="{DynamicResource PrimaryTextBrush}"/>
+            <ComboBox Grid.Column="1" SelectedIndex="{Binding MinLevelIndex}" MaxWidth="120" HorizontalAlignment="Stretch">
+                <ComboBoxItem Content="Debug"/>
+                <ComboBoxItem Content="Info"/>
+                <ComboBoxItem Content="Warning"/>
+                <ComboBoxItem Content="Error"/>
+            </ComboBox>
+            <Button Grid.Column="2" Content="Clear" Click="OnClearClick" Padding="8,2"/>
+        </Grid>
+
+        <Border Grid.Row="1" Background="{DynamicResource VoidBrush}" BorderBrush="{DynamicResource ElectricBlueBrush}"
+                BorderThickness="0,1,0,0" Margin="0">
+            <ListBox x:Name="LogList"
+                     ItemsSource="{Binding FilteredEntries}"
+                     FontFamily="avares://PrimalEditor_Avalonia/Assets/Fonts/#JetBrains Mono"
+                     FontSize="11"
+                     Background="Transparent"
+                     Foreground="{DynamicResource PrimaryTextBrush}"
+                     BorderThickness="0"
+                     Padding="6,4">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding FormattedMessage}"
+                                   Foreground="{Binding Level, Converter={x:Static vm:LogLevelToColorConverter.Instance}}"/>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </Border>
+    </Grid>
+</UserControl>

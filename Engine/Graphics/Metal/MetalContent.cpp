@@ -1,14 +1,30 @@
 #include "MetalContent.h"
 
+#include <iostream>
 #include "MetalResource.h"
 #include "Utilities/IOStream.h"
 #include "Content/ContentToEngine.h"
 #include "MetalCore.h"
 #include "MetalHelper.h"
 #include "MetalGPass.h"
+#include "Engine/Common/CoreLogStream.h"
 
 namespace primal::graphics::metal::content
 {
+	MTL::PixelFormat mtl_pixel_format_from_dxgi(u32 format_u32)
+	{
+		switch (format_u32)
+		{
+			case 28: return MTL::PixelFormatRGBA8Unorm;
+			case 29: return MTL::PixelFormatRGBA8Unorm_sRGB;
+			case 71: return MTL::PixelFormatBC1_RGBA;
+			case 72: return MTL::PixelFormatBC1_RGBA_sRGB;
+			case 98: return MTL::PixelFormatBC7_RGBAUnorm;
+			case 99: return MTL::PixelFormatBC7_RGBAUnorm_sRGB;
+			default: return MTL::PixelFormatRGBA8Unorm;
+		}
+	}
+
 	namespace
     {
         struct pso_id
@@ -313,12 +329,20 @@ namespace primal::graphics::metal::content
 			albedo_attachment->setSourceRGBBlendFactor(MTL::BlendFactorSourceAlpha);
 			albedo_attachment->setDestinationRGBBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
 			albedo_attachment->setSourceAlphaBlendFactor(MTL::BlendFactorSourceAlpha);
+			// Create Motion Vector attachment
+			MTL::RenderPipelineColorAttachmentDescriptor* motion_vector_attachment{ MTL::RenderPipelineColorAttachmentDescriptor::alloc()->init() };
+			motion_vector_attachment->setPixelFormat(gpass::main_buffer_format);
+			motion_vector_attachment->setBlendingEnabled(true);
+			motion_vector_attachment->setSourceRGBBlendFactor(MTL::BlendFactorSourceAlpha);
+			motion_vector_attachment->setDestinationRGBBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
+			motion_vector_attachment->setSourceAlphaBlendFactor(MTL::BlendFactorSourceAlpha);
 			
 			METAL_COLOR_ATTACHMENT_ARRAY color_attachments{};
 			color_attachments.descs[0] = color_attachment;
 			color_attachments.descs[1] = normal_depth_attachment;
 			color_attachments.descs[2] = albedo_attachment;
-			color_attachments.count = 3;
+			color_attachments.descs[3] = motion_vector_attachment;
+			color_attachments.count = 4;
 			
 			stream.color_attachments = color_attachments;
 			stream.depth_attachment_format = gpass::depth_buffer_format;
@@ -367,7 +391,7 @@ namespace primal::graphics::metal::content
 						library->release();
 					}
 					else {
-						std::cerr << error->localizedDescription()->utf8String() << std::endl;
+						PRIMAL_LOG_STREAM(Error, "RHI") << error->localizedDescription()->utf8String() << std::endl;
 					}
 
 					++shader_index;
@@ -419,7 +443,7 @@ namespace primal::graphics::metal::content
 			u32 array_size{ blob.read<u32>() };
 			const u32 flags{ blob.read<u32>() };
 			const u32 mip_levels{ blob.read<u32>() };
-			const MTL::PixelFormat format{ (MTL::PixelFormat)blob.read<u32>() };
+			const MTL::PixelFormat format{ mtl_pixel_format_from_dxgi(blob.read<u32>()) };
 			const bool is_3d{ (flags & primal::content::texture_flags::is_volume_map) != 0 };
 
 			assert(mip_levels <= metal_texture::max_mips);

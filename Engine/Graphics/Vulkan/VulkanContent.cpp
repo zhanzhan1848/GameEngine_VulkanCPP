@@ -5,7 +5,7 @@
 #include "VulkanTexture.h"
 #include "Components/Transform.h"
 #define STB_IMAGE_IMPLEMENTATION
-#include "Content/stb_image.h"
+#include "stb_image.h"  // third_party/stb submodule
 #include "Utilities/FreeList.h"
 #include <iostream>
 #include <unordered_map>
@@ -17,6 +17,7 @@
 #include "Utilities/IOStream.h"
 #include "VulkanCompute.h"
 #include "Shaders/ShaderTypes.h"
+#include "Engine/Common/CoreLogStream.h"
 
 namespace primal::graphics::vulkan
 {
@@ -34,7 +35,7 @@ namespace primal::graphics::vulkan
 	{
 		namespace
 		{
-			// £¡´Ëfreelist´æ´¢²¢Éú³ÉÍ¼Æ¬µÄÔ­Ê¼ID
+			// ï¿½ï¿½ï¿½ï¿½freelistï¿½æ´¢ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Í¼Æ¬ï¿½ï¿½Ô­Ê¼ID
 			utl::free_list<textures::vulkan_texture_2d>			textures;
 
 			std::mutex											texture_mutex;
@@ -196,7 +197,7 @@ namespace primal::graphics::vulkan
 		}
 
 		/// <summary>
-		// ! Éú³ÉÍ¼Æ¬Ô­Ê¼ID
+		// ! ï¿½ï¿½ï¿½ï¿½Í¼Æ¬Ô­Ê¼ID
 		/// </summary>
 		/// <param name="path"></param>
 		/// <returns></returns>
@@ -221,9 +222,9 @@ namespace primal::graphics::vulkan
 		}
 
 		/// <summary>
-		// £¡ É¾³ýÍ¼Æ¬Ô­Ê¼ID
-		///	1¡¢ Ö´ÐÐ¹ØÁªµÄËùÓÐmaterialÀïµÄremove_texture ²Ù×÷
-		///   2¡¢ Ö´ÐÐÉ¾³ýÍ¼Æ¬Ô­Ê¼IDµÄ²Ù×÷
+		// ï¿½ï¿½ É¾ï¿½ï¿½Í¼Æ¬Ô­Ê¼ID
+		///	1ï¿½ï¿½ Ö´ï¿½Ð¹ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½materialï¿½ï¿½ï¿½remove_texture ï¿½ï¿½ï¿½ï¿½
+		///   2ï¿½ï¿½ Ö´ï¿½ï¿½É¾ï¿½ï¿½Í¼Æ¬Ô­Ê¼IDï¿½Ä²ï¿½ï¿½ï¿½
 		/// </summary>
 		/// <param name="id"></param>
 		void remove(id::id_type id)
@@ -262,8 +263,8 @@ namespace primal::graphics::vulkan
 		}
 
 		/// <summary>
-		///  ÔÚÒ»¸ömaterialÄÚµÄÍ¼Æ¬µÄIDÓÉ2²¿·Ö×é³É£¬µÚÒ»²¿·ÖÊÇÍ¼Æ¬µÄÔ­Ê¼ID£¬µÚ¶þ²¿·ÖÊÇÔÚmaterialÄÚµÄcopy_id
-		///   materialÄÚµÄIDÓÉÔ­Ê¼ID×÷ÎªÍ·16Î»£¬copy_id×÷Îªºó16Î»
+		///  ï¿½ï¿½Ò»ï¿½ï¿½materialï¿½Úµï¿½Í¼Æ¬ï¿½ï¿½IDï¿½ï¿½2ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½É£ï¿½ï¿½ï¿½Ò»ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Í¼Æ¬ï¿½ï¿½Ô­Ê¼IDï¿½ï¿½ï¿½Ú¶ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½materialï¿½Úµï¿½copy_id
+		///   materialï¿½Úµï¿½IDï¿½ï¿½Ô­Ê¼IDï¿½ï¿½ÎªÍ·16Î»ï¿½ï¿½copy_idï¿½ï¿½Îªï¿½ï¿½16Î»
 		/// </summary>
 		/// <param name="path"></param>
 		void vulkan_material::add_texture(std::string path)
@@ -285,7 +286,7 @@ namespace primal::graphics::vulkan
 		/// <summary>
 		/// 
 		/// </summary>
-		/// <param name="id">´ËIDÓ¦ÎªmaterialÄÚµÄ×éºÏºóµÄID</param>
+		/// <param name="id">ï¿½ï¿½IDÓ¦Îªmaterialï¿½Úµï¿½ï¿½ï¿½Ïºï¿½ï¿½ID</param>
 		void vulkan_material::remove_texture(id::id_type id)
 		{
 			if (_texture_ids.size() < 2) _texture_ids.clear();
@@ -299,7 +300,7 @@ namespace primal::graphics::vulkan
 			assert(type < shader_type::count);
 			if (type > shader_type::count)
 			{
-				std::cerr << "Type is error" << std::endl;
+				PRIMAL_LOG_STREAM(Error, "RHI") << "Type is error" << std::endl;
 				return;
 			}
 
@@ -311,7 +312,7 @@ namespace primal::graphics::vulkan
 
 		void vulkan_material::remove_shader(id::id_type id, shader_type::type type)
 		{
-			if (id != _shader_ids.at(type)) std::cerr << "Shader id  error!" << std::endl;
+			if (id != _shader_ids.at(type)) PRIMAL_LOG_STREAM(Error, "RHI") << "Shader id  error!" << std::endl;
 			material_shaders.remove(id & 0xFFFF);
 			_shader_ids.at(type) = id::invalid_id;
 		}
@@ -503,7 +504,7 @@ namespace primal::graphics::vulkan
 			VkPipelineViewportStateCreateInfo viewportState = descriptor::pipelineViewportStateCreate(1, 1);
 			VkPipelineRasterizationStateCreateInfo rasterizationState = descriptor::pipelineRasterizationStateCreate(VK_POLYGON_MODE_FILL, VK_CULL_MODE_BACK_BIT, VK_FRONT_FACE_COUNTER_CLOCKWISE);
 			VkPipelineMultisampleStateCreateInfo multisampleState = descriptor::pipelineMultisampleStateCreate(VK_SAMPLE_COUNT_1_BIT);
-			// ¡ý two for forward render(single color attachment)
+			// ï¿½ï¿½ two for forward render(single color attachment)
 			// VkPipelineColorBlendAttachmentState blendAttachmentState = descriptor::pipelineColorBlendAttachmentState(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT, VK_FALSE);
 			// VkPipelineColorBlendStateCreateInfo colorBlendState = descriptor::pipelineColorBlendStateCreate(1, blendAttachmentState);
 			std::vector<VkPipelineColorBlendAttachmentState> blendAttachmentState = { descriptor::pipelineColorBlendAttachmentState(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT, VK_FALSE),
@@ -728,17 +729,17 @@ namespace primal::graphics::vulkan
 		void vulkan_scene::updateView(frame_info info)
 		{
 			glsl::GlobalShaderData data;
-			graphics::vulkan::camera::get(info.camera_id).update();
+			graphics::vulkan::camera::get(info.camera).update();
 
-			DirectX::XMStoreFloat4x4(&data.View, graphics::vulkan::camera::get(info.camera_id).view());
-			DirectX::XMStoreFloat4x4(&data.Projection, graphics::vulkan::camera::get(info.camera_id).projection());
-			DirectX::XMStoreFloat4x4(&data.InvProjection, graphics::vulkan::camera::get(info.camera_id).inverse_projection());
-			DirectX::XMStoreFloat4x4(&data.ViewProjection, graphics::vulkan::camera::get(info.camera_id).view_projection());
-			DirectX::XMStoreFloat4x4(&data.InvViewProjection, graphics::vulkan::camera::get(info.camera_id).inverse_view_projection());
-			DirectX::XMStoreFloat3(&data.CameraPositon, graphics::vulkan::camera::get(info.camera_id).position());
-			DirectX::XMStoreFloat3(&data.CameraDirection, graphics::vulkan::camera::get(info.camera_id).direction());
-			data.NearPlane = graphics::vulkan::camera::get(info.camera_id).near_z();
-			data.FarPlane = graphics::vulkan::camera::get(info.camera_id).far_z();
+			DirectX::XMStoreFloat4x4(&data.View, graphics::vulkan::camera::get(info.camera).view());
+			DirectX::XMStoreFloat4x4(&data.Projection, graphics::vulkan::camera::get(info.camera).projection());
+			DirectX::XMStoreFloat4x4(&data.InvProjection, graphics::vulkan::camera::get(info.camera).inverse_projection());
+			DirectX::XMStoreFloat4x4(&data.ViewProjection, graphics::vulkan::camera::get(info.camera).view_projection());
+			DirectX::XMStoreFloat4x4(&data.InvViewProjection, graphics::vulkan::camera::get(info.camera).inverse_view_projection());
+			DirectX::XMStoreFloat3(&data.CameraPositon, graphics::vulkan::camera::get(info.camera).position());
+			DirectX::XMStoreFloat3(&data.CameraDirection, graphics::vulkan::camera::get(info.camera).direction());
+			data.NearPlane = graphics::vulkan::camera::get(info.camera).near_z();
+			data.FarPlane = graphics::vulkan::camera::get(info.camera).far_z();
 			data.ViewHeight = 900;
 			data.ViewWidth = 1600;
 			data.DeltaTime = info.average_frame_time;

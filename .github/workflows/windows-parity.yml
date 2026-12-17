@@ -1,0 +1,972 @@
+# windows-parity.yml - Windows self-hosted CI for the D3D12/Vulkan parity
+# program (R12). Single serial job on the D3D12_runner machine (labels:
+# self-hosted, Windows, X64, D3D12, Vulkan).
+#
+# Gates, in order:
+#   1. configure + full build (MSVC / VS2022 / x64 / Release,
+#      -DENABLE_D3D12=ON -DENABLE_VULKAN=ON)
+#   2. D3D12 shader mirrors: generate with scripts/build_d3d12_shaders.py
+#      (DXC via D3D12_DXC or PATH), then the
+#      CRLF-insensitive --check freshness gate. Mirrors are NOT tracked in
+#      git since 751b467d, so the toolchain is a hard requirement on a
+#      clean workspace (same degrade semantics as ci.yml windows-d3d12 when
+#      stale mirrors are already present).
+#   3. unit tests: ctest -R "Unit"; UnitDDGIFitGrid "Not Run" is tolerated
+#      (exe never present, r3-r10 convention).
+#   4. TestRHISponzaShared M2-M6 regression: 18 runs driven by
+#      scripts/win-ci/run_harness.py; every PPM/PGM frame must be
+#      byte-identical to the runner-local baseline (PRIMAL_CI_HARNESS_BASELINE;
+#      missing baseline = hard fail with seed instructions - never skipped),
+#      plus M6 strict frame verification via scripts/m6_gi_verify.py.
+#   5. four TestVulkanSponzaRenderGraph f350 groups (D3D12 GI-on/off,
+#      Vulkan GI-on/off): 400 frames, capture frame 350, 300 s no-progress
+#      watchdog (engine PRIMAL_SPONZA_WATCHDOG_SECS + script-level backup).
+#      PRIMAL_VK_HANG_DIAG is NOT set (official default path).
+#   6. canonical mode-7 dispatch evidence and interior brightness on both APIs;
+#      explicit mode-0 pair and frozen mode-0/GI-off regression checks.
+#
+# All inline scripts are ASCII-only (cp936-safe). Runner-local resources are
+# injected through environment variables configured on the runner machine
+# (see .github/RUNNER_SETUP_WINDOWS.md); no Desktop paths are hardcoded.
+
+name: windows-parity
+
+on:
+  push:
+    branches: [dev]
+    # 改为白名单 paths：仅渲染后端 / RHI / Lumen GI / 渲染管线 / Shader / Parity 夹具变更时
+    # 才触发本 180 分钟 Windows GPU 门禁，避免 Neural/SoftBody/UI/Editor/Docs 误抢唯一自托管机。
+    paths:
+      - '.github/workflows/windows-parity.yml'
+      - 'Engine/Graphics/RHI/**'
+      - 'Engine/Graphics/Lumen/**'
+      - 'Engine/Graphics/RenderGraph/**'
+      - 'Engine/Graphics/RenderPipeline/**'
+      - 'Engine/Graphics/Vulkan/**'
+      - 'Engine/Graphics/Direct3D12/**'
+      - 'Engine/Graphics/Lighting/**'
+      - 'Engine/Graphics/Material/**'
+      - 'Engine/Graphics/MaterialGraph/**'
+      - 'Engine/Graphics/Nanite/**'
+      - 'Engine/Graphics/VirtualTexture/**'
+      - 'Engine/Graphics/Scene/**'
+      - 'Engine/Graphics/Passes/**'
+      - 'Engine/Graphics/ForwardRenderer.*'
+      - 'Engine/Graphics/Renderer.*'
+      - 'Engine/Graphics/RenderMesh.*'
+      - 'Engine/Graphics/RenderScene.*'
+      - 'Engine/Graphics/RenderProxy.*'
+      - 'Engine/Graphics/RenderTexture.*'
+      - 'Engine/Graphics/RenderView.*'
+      - 'Engine/Graphics/SceneDataAdapter.*'
+      - 'Engine/Graphics/Material.*'
+      - 'Engine/Graphics/MaterialInstance.*'
+      - 'Engine/Graphics/GraphicsPlatform*'
+      - '!Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
+      - '!Engine/Graphics/Vulkan/shaders/Neural/**'
+      - '!Engine/Graphics/Vulkan/Shaders/Fluid/**'
+      - '!Engine/Graphics/RHI/Platforms/D3D12/Shaders/Fluid/**'
+      - 'EngineTest/IntegrationTests/**'
+      - '!EngineTest/IntegrationTests/*Fluid*'
+      - 'EngineTest/UnitTests/RHI/**'
+      - 'EngineTest/UnitTests/Graphics/**'
+      - 'Testing/DynamicGI/**'
+      - 'scripts/build_d3d12_shaders.py'
+      - 'scripts/m6_gi_verify.py'
+      - 'scripts/win-ci/**'
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/windows-parity.yml'
+      - 'Engine/Graphics/RHI/**'
+      - 'Engine/Graphics/Lumen/**'
+      - 'Engine/Graphics/RenderGraph/**'
+      - 'Engine/Graphics/RenderPipeline/**'
+      - 'Engine/Graphics/Vulkan/**'
+      - 'Engine/Graphics/Direct3D12/**'
+      - 'Engine/Graphics/Lighting/**'
+      - 'Engine/Graphics/Material/**'
+      - 'Engine/Graphics/MaterialGraph/**'
+      - 'Engine/Graphics/Nanite/**'
+      - 'Engine/Graphics/VirtualTexture/**'
+      - 'Engine/Graphics/Scene/**'
+      - 'Engine/Graphics/Passes/**'
+      - 'Engine/Graphics/ForwardRenderer.*'
+      - 'Engine/Graphics/Renderer.*'
+      - 'Engine/Graphics/RenderMesh.*'
+      - 'Engine/Graphics/RenderScene.*'
+      - 'Engine/Graphics/RenderProxy.*'
+      - 'Engine/Graphics/RenderTexture.*'
+      - 'Engine/Graphics/RenderView.*'
+      - 'Engine/Graphics/SceneDataAdapter.*'
+      - 'Engine/Graphics/Material.*'
+      - 'Engine/Graphics/MaterialInstance.*'
+      - 'Engine/Graphics/GraphicsPlatform*'
+      - '!Engine/Graphics/RenderPipeline/Modules/UiOverlayModule.*'
+      - '!Engine/Graphics/Vulkan/shaders/Neural/**'
+      - '!Engine/Graphics/Vulkan/Shaders/Fluid/**'
+      - '!Engine/Graphics/RHI/Platforms/D3D12/Shaders/Fluid/**'
+      - 'EngineTest/IntegrationTests/**'
+      - '!EngineTest/IntegrationTests/*Fluid*'
+      - 'EngineTest/UnitTests/RHI/**'
+      - 'EngineTest/UnitTests/Graphics/**'
+      - 'Testing/DynamicGI/**'
+      - 'scripts/build_d3d12_shaders.py'
+      - 'scripts/m6_gi_verify.py'
+      - 'scripts/win-ci/**'
+  schedule:
+    # Nightly full parity sweep (04:00 Beijing time) so dev pushes stay fast (~5 min).
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Gate tier: fast (build + Dynamic GI + Unit, ~5m), full (+ M2-M6 + 6 gated f350, ~35m), full_with_ablations (+ historical diagnostics)'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - fast
+          - full
+          - full_with_ablations
+
+concurrency:
+  group: windows-parity-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'ci' }}
+  cancel-in-progress: true
+
+jobs:
+  export-gi-rooms:
+    name: Export Dynamic GI two-room inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build exporter and package the four cameras and scripted door
+        run: |
+          dotnet publish Tools/PrimalBuild/PrimalBuild.csproj -c Release --nologo -o "$RUNNER_TEMP/gi-exporter"
+          python3 Testing/DynamicGI/player_bounce_room.py gi-room-inputs --exporter "$RUNNER_TEMP/gi-exporter/PrimalBuild"
+          python3 Testing/DynamicGI/player_door_response.py gi-door-inputs --exporter "$RUNNER_TEMP/gi-exporter/PrimalBuild"
+          mkdir -p gi-room-package/door
+          cp -R gi-room-inputs/{onscreen,offscreen,panel,sealed}-world gi-room-inputs/reference.json gi-room-package/
+          cp -R gi-door-inputs/offscreen-world gi-door-inputs/reference.json gi-room-package/door/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dynamic-gi-room-inputs
+          path: gi-room-package/
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-parity:
+    name: Windows parity (MSVC / Vulkan+D3D12 / f350 gates)
+    needs: export-gi-rooms
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    timeout-minutes: 180
+    env:
+      PRIMAL_PARITY_HEAVY: ${{ (github.event_name == 'schedule' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.suite != 'fast')) && '1' || '0' }}
+      PRIMAL_PARITY_ABLATIONS_INPUT: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite == 'full_with_ablations') && '1' || '0' }}
+
+    steps:
+      - name: Checkout (submodules recursive, retry x5 for flaky github.com connectivity)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ws  = $env:GITHUB_WORKSPACE
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $ref = $env:GITHUB_SHA
+          $max = 8
+          git config --global --add safe.directory "$ws" 2>$null | Out-Null
+          git config --global http.version HTTP/1.1 2>$null | Out-Null
+          $done = $false
+          for ($i = 1; $i -le $max -and -not $done; $i++) {
+            Write-Host "::group::checkout attempt $i/$max"
+            $rc = 0
+            if (Test-Path "$ws/.git") {
+              # self-hosted: reuse the persisted clone; fetch is resumable so
+              # retries make progress through connection resets
+              git -C $ws fetch --depth 1 origin $ref
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+            } else {
+              Get-ChildItem $ws -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+              git clone --depth 1 --no-checkout $url $ws
+              $rc = $LASTEXITCODE
+              if ($rc -eq 0) {
+                git -C $ws fetch --depth 1 origin $ref; $rc = $LASTEXITCODE
+                if ($rc -eq 0) { git -C $ws checkout --detach --force FETCH_HEAD; $rc = $LASTEXITCODE }
+              }
+            }
+            if ($rc -eq 0) {
+              # idempotent/resumable: partial prior progress is reused
+              # meshopt pin 只在本机（见下方回退），submodule update 排除之
+              # meshopt（本机 pin）与 VHACD（无 .gitmodules 映射，Windows git 视为 fatal）
+              # 都排除：VHACD 仅供 ContentTools（CI 离线）与 macos-engine-smoke（工作区持久保留）
+              git -C $ws submodule update --init --recursive --depth 1 -- ':(exclude)third_party/meshoptimizer' ':(exclude)third_party/VHACD'
+              $rc = $LASTEXITCODE
+            }
+            Write-Host "::endgroup::"
+            if ($rc -eq 0) { $done = $true } else {
+              $wait = [Math]::Min(45 * $i, 240)
+              Write-Host "::warning::checkout attempt $i failed (rc=$rc); backing off ${wait}s"
+              Start-Sleep -Seconds $wait
+            }
+          }
+          if (-not $done) { Write-Host "::error::checkout failed after $max attempts"; exit 1 }
+          # meshopt pin 只在本机：回退物化见 scripts/ci_meshopt_fallback.ps1
+          & powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci_meshopt_fallback.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $ws rev-parse HEAD
+
+      - name: Summary header
+        shell: powershell
+        run: |
+          "# Windows parity run`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "- commit: ${{ github.sha }}" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "- runner: $env:COMPUTERNAME" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "- Gates: GI-off >= 43.5 dB; DDGI mode 0 D3D12 vs Vulkan >= 41.5 dB; D3D12 mode 0 vs frozen mode-0 ref >= 41.0 dB (mode-7 GI-on rows are diagnostic)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          # R28：ci-out 与 msbuild 日志跨 run 持久（self-hosted checkout 不做
+          # git clean），构建/早期步骤失败时 if:always() 的 artifact 上传会把
+          # 上一轮残留当成本轮证据（R27 实证：configure 失败的 run 上传了上
+          # 一轮 f350 stderr 且逐字节相同，造成判读误读）。checkout 一完成就
+          # 清零，后续 harness/f350/上传全部只含本轮产物。
+          if (Test-Path ci-out) {
+            Remove-Item ci-out -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Output "[cleanup] stale ci-out removed"
+          }
+          foreach ($f in @('msbuild-winparity.log', 'msbuild-winparity-retry.log', 'ctest-unit.log')) {
+            if (Test-Path $f) { Remove-Item $f -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: Preflight (tools, env, assets)
+        shell: powershell
+        run: |
+          $fail = $false
+          function Check($cond, $msg) {
+            if ($cond) { Write-Output "[preflight] OK   $msg" }
+            else { Write-Output "[preflight] MISS $msg"; $script:fail = $true }
+          }
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
+          Check ($null -ne $python) "python on PATH ($($python.Source))"
+          $cmake = Get-Command cmake -ErrorAction SilentlyContinue
+          Check ($null -ne $cmake) "cmake on PATH ($($cmake.Source))"
+          # Shader toolchain: env override first, then PATH.
+          $dxc    = if ($env:D3D12_DXC) { $env:D3D12_DXC } elseif (Get-Command dxc -ErrorAction SilentlyContinue) { (Get-Command dxc).Source }
+          Check ([bool]$dxc) "dxc ($dxc)"
+          Check ([bool]($env:PRIMAL_CI_ASSET_DIR -or $env:PRIMAL_CI_ASSET_SOURCE)) "PRIMAL_CI_ASSET_DIR or PRIMAL_CI_ASSET_SOURCE (versioned asset source)"
+          Check ([bool]$env:PRIMAL_CI_THIRD_PARTY_DIR) "PRIMAL_CI_THIRD_PARTY_DIR (vendored third_party: VHACD\ only - collision module needs it; FBX SDK is the system Autodesk install))"
+          Check ([bool]$env:PRIMAL_CI_SDK_MODULES) "PRIMAL_CI_SDK_MODULES (diagnostic-sdk-modules: DirectXTex/FBX config packages for find_package)"
+          if (-not $env:PRIMAL_CI_HARNESS_BASELINE) {
+            Write-Output "[preflight] WARN PRIMAL_CI_HARNESS_BASELINE not set - the harness step will fail with seed instructions"
+          } else {
+            Write-Output "[preflight] OK   PRIMAL_CI_HARNESS_BASELINE = $env:PRIMAL_CI_HARNESS_BASELINE"
+          }
+          if (-not $env:PRIMAL_CI_OFFLINE_DEPS) {
+            Write-Output "[preflight] WARN PRIMAL_CI_OFFLINE_DEPS not set - configure falls back to network download for agility-sdk/zlib"
+          } else {
+            Write-Output "[preflight] OK   PRIMAL_CI_OFFLINE_DEPS = $env:PRIMAL_CI_OFFLINE_DEPS"
+          }
+          if ($fail) { Write-Output '::error::preflight failed - see RUNNER_SETUP_WINDOWS.md'; exit 1 }
+          exit 0
+
+      - name: Stage local assets (SHA-gated)
+        shell: powershell
+        run: |
+          if ($env:PRIMAL_CI_ASSET_SOURCE) {
+            $python = Get-Command python -ErrorAction SilentlyContinue
+            if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
+            & $python.Source scripts/fetch_assets.py fetch windows-f350 --source $env:PRIMAL_CI_ASSET_SOURCE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            exit 0
+          }
+          $src = $env:PRIMAL_CI_ASSET_DIR
+          $assets = @(
+            @{ s = 'Sponza.model';                 d = 'EngineTest\assets\Sponza.model';                 sha = 'b0c1f2d5e583508aab922c6e4c2c38cf2a564f952709f45827ac10d4c4757390' },
+            @{ s = 'SponzaTangentFrames.model';    d = 'EngineTest\assets\SponzaTangentFrames.model';    sha = '974efb3a95d7773519691ee937c493fcb306dd717066e42431c691ea7af66d5e' },
+            @{ s = 'sunset.hdr';                   d = 'EngineTest\assets\textures\hdr\sunset.hdr';      sha = '49627ecb64a77e12567c8c3853cb63248a14013fd7553ebffb904f8fd428ffec' },
+            @{ s = 'Sponza_global_sdf.v3.cache';   d = 'EngineTest\assets\Sponza_global_sdf.v3.cache';   sha = '0f00339ae8fc472a0f5b003bc060ab1f7a1b64e2c7d5b5e3d6b93146214ec581' }
+          )
+          $bad = $false
+          foreach ($a in $assets) {
+            $s = Join-Path $src $a.s
+            if (-not (Test-Path $s)) { Write-Output "::error::asset source missing: $s"; $bad = $true; continue }
+            $h = (Get-FileHash -Algorithm SHA256 -Path $s).Hash.ToLower()
+            if ($h -ne $a.sha) { Write-Output "::error::asset SHA mismatch for $($a.s): got $h want $($a.sha)"; $bad = $true; continue }
+            $d = $a.d
+            $dd = Split-Path $d -Parent
+            if (-not (Test-Path $dd)) { New-Item -ItemType Directory -Force -Path $dd | Out-Null }
+            $needCopy = $true
+            if (Test-Path $d) {
+              $hd = (Get-FileHash -Algorithm SHA256 -Path $d).Hash.ToLower()
+              if ($hd -eq $a.sha) { $needCopy = $false }
+            }
+            if ($needCopy) { Copy-Item $s $d -Force; Write-Output "[assets] staged $($a.s) -> $d" }
+            else { Write-Output "[assets] present $($a.s) (SHA ok)" }
+          }
+          if ($bad) { exit 1 }
+          exit 0
+
+      - name: Stage vendored third_party (VHACD)
+        shell: powershell
+        run: |
+          # ContentTools (and every integration test behind TARGET
+          # ContentTools) needs the Windows FBX SDK and the VHACD sources.
+          # Neither is materializable on CI: FBX_SDK is a vendored SDK (not in
+          # git), VHACD's pinned commit only exists on the dev machine. Both
+          # are seeded once from the retest tree and mirrored in here.
+          $src = $env:PRIMAL_CI_THIRD_PARTY_DIR
+          # FBX SDK 不补种：系统 Autodesk 安装（Program Files），由
+          # PRIMAL_CI_SDK_MODULES 的 FindFBX 模块定位。
+          $from = Join-Path $src 'VHACD'
+          if (-not (Test-Path $from)) { Write-Output "::error::vendored source missing: $from"; exit 1 }
+          $to = 'third_party/VHACD'
+          Write-Output "staging $from -> $to"
+          robocopy $from $to /E /NFL /NDL /NJH /NJS | Out-Null
+          if ($LASTEXITCODE -ge 8) { Write-Output "::error::robocopy failed for VHACD (code $LASTEXITCODE)"; exit 1 }
+          if (-not (Test-Path 'third_party/VHACD/src/VHACD_Lib/public/VHACD.h')) {
+            Write-Output '::error::VHACD staged but VHACD_Lib/public/VHACD.h missing (wrong tree layout?)'; exit 1
+          }
+          exit 0
+
+      - name: Set up the Player WGSL compiler
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
+
+      - name: Build Vulkan shaders for the parity captures
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/build_vulkan_shaders.ps1
+
+      - name: Configure CMake (VS2022 x64 Release, dual backend)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          $extra = @()
+          if ($env:PRIMAL_CI_OFFLINE_DEPS) {
+            $agi = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk') -replace '\\', '/'
+            $zl  = (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src') -replace '\\', '/'
+            if (Test-Path (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk\build\native\include\d3d12.h')) { $extra += "-DPRIMAL_D3D12_AGILITY_SDK_DIR=$agi" }
+            if (Test-Path (Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src\CMakeLists.txt')) { $extra += "-DPRIMAL_ZLIB_SOURCE_DIR=$zl" }
+          }
+          if ($env:PRIMAL_CI_SDK_MODULES) {
+            $sdkMod = $env:PRIMAL_CI_SDK_MODULES -replace '\\', '/'
+            $extra += "-DCMAKE_MODULE_PATH=$sdkMod"
+          }
+          $nagaPath = if ($env:PRIMAL_CI_NAGA) { $env:PRIMAL_CI_NAGA -replace '\\', '/' } else { '' }
+          Write-Output "[configure] cmake extra args: $extra"
+          $cmakeArgs = @('-S', '.', '-B', $build,
+                         '-G', 'Visual Studio 17 2022', '-A', 'x64',
+                         '-DCMAKE_BUILD_TYPE=Release', "-DPRIMAL_NAGA=$nagaPath",
+                         '-DENABLE_D3D12=ON', '-DENABLE_VULKAN=ON', '-DPRIMAL_ISOLATED_OUTPUTS=ON',
+                         # 显式 ON：build 目录跨 run 持久（clean:false），
+                         # CMakeCache 里残留的 OFF 不会因旗标缺席而翻转。
+                         '-DBUILD_CONTENT_TOOLS=ON') + $extra
+          $cfgLog = 'cmake-configure-winparity.log'
+          & cmake @cmakeArgs 2>&1 | Tee-Object -FilePath $cfgLog
+          $cfgRc = $LASTEXITCODE
+          if ($cfgRc -ne 0) {
+            if (Test-Path -LiteralPath $cfgLog) {
+              $tail = (Get-Content -LiteralPath $cfgLog | Where-Object { $_.Trim() -ne '' } | Select-Object -Last 10) -join ' | '
+              if ($tail.Length -gt 900) { $tail = $tail.Substring($tail.Length - 900) }
+              Write-Output "::error::Configure CMake(rc=$cfgRc): $tail"
+            }
+            exit $cfgRc
+          }
+          Write-Output '--- D3D12 gate markers ---'
+          Select-String -Path (Join-Path $build 'CMakeCache.txt') -Pattern 'ENABLE_D3D12|ENABLE_VULKAN|PRIMAL_D3D12_AGILITY' |
+            ForEach-Object { Write-Output $_.Line.Trim() }
+          exit 0
+
+      - name: Build (Release, all targets)
+        id: build_windows
+        shell: powershell
+        run: |
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          $log = 'msbuild-winparity.log'
+          $clOptions = $env:_CL_
+          # /MP is already set in the projects; _CL_ is appended by cl.exe.
+          # Bound both layers on this runner to two projects x two compilers.
+          $env:_CL_ = "$clOptions /MP2".Trim()
+          cmd /d /c "cmake --build `"$build`" --config Release --parallel 2 > $log 2>&1"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $codes = @(Select-String -LiteralPath $log -Pattern '\berror\s+([A-Z]+\d+)\s*:' |
+              ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
+            if ($codes.Count -gt 0 -and !($codes | Where-Object { $_ -notin @('D8040','C1001') })) {
+              Write-Output "::warning::MSVC reported $($codes -join ', '); retrying the incremental build once with one compiler"
+              'retried=true' | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+              $log = 'msbuild-winparity-retry.log'
+              $env:_CL_ = "$clOptions /MP1".Trim()
+              cmd /d /c "cmake --build `"$build`" --config Release --parallel 1 > $log 2>&1"
+              $code = $LASTEXITCODE
+            }
+          }
+          Write-Output "build exit code: $code; log tail:"
+          Get-Content $log | Select-Object -Last 60
+          if ($code -ne 0) {
+            $err = Get-Content $log | Where-Object { $_ -match '\berror\s+[A-Z]+\d+\s*:' }
+            if ($err) { $err | Select-Object -First 40 | ForEach-Object { Write-Output $_ } }
+            exit $code
+          }
+          exit 0
+
+      - name: Vulkan Dynamic GI analytic visibility and photometry
+        id: gi_analytic
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $out = Join-Path (Get-Location).Path 'ci-out/dynamic-gi'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $info = Get-Command vulkaninfo -ErrorAction SilentlyContinue
+          if ($info) { & $info.Source --text -o "$out/vulkaninfo.txt" }
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          $log = "$out/analytic.log"
+          & ctest --test-dir $build -C Release -R '^TestVulkanAnalyticLightVisibility$' --no-tests=error --timeout 300 --verbose --output-log $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Select-String -LiteralPath $log -SimpleMatch '[VulkanDevice] Picked physical device:') -or
+              !(Select-String -LiteralPath $log -SimpleMatch '[VulkanDevice] Initialized with validation layers enabled.') -or
+              (Select-String -LiteralPath $log -Pattern '\[Vulkan validation\] ERROR:|Validation Error')) {
+            throw 'Vulkan analytic run lacks device/validation evidence or reported a validation error'
+          }
+          exit 0
+
+      - name: Vulkan Dynamic GI packaged Player light table
+        id: gi_player
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $out = Join-Path (Get-Location).Path 'ci-out/dynamic-gi'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
+          $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
+          $env:PRIMAL_SHADER_ROOT = Split-Path -Parent $player
+          $env:PYTHONUTF8 = '1'
+          $result = & $python.Source Testing/DynamicGI/player_graph_lights.py $player --evidence "$out/player"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [IO.File]::WriteAllText("$out/player.json", ($result -join [Environment]::NewLine))
+          exit 0
+
+      - name: Retrieve exported Dynamic GI worlds
+        id: gi_inputs
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: dynamic-gi-room-inputs
+          path: ci-out/dynamic-gi/rooms
+
+      - name: Vulkan Dynamic GI exported two-room bounce
+        id: gi_room
+        if: ${{ success() && steps.gi_inputs.outcome == 'success' }}
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = Join-Path (Get-Location).Path 'ci-out/dynamic-gi/rooms'
+          $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction Stop }
+          $env:PRIMAL_SHADER_ROOT = Split-Path -Parent $player
+          $env:PYTHONUTF8 = '1'
+          $env:PRIMAL_GI_VIS_DIVISOR = '4'
+          $env:PRIMAL_SC_RADIOSITY_STRIDE = '4'
+          $roomOutLog = "$out/gi_room_stdout.log"
+          $roomErrLog = "$out/gi_room_stderr.log"
+          $p1 = Start-Process -FilePath $python.Source -ArgumentList @('Testing/DynamicGI/player_bounce_room.py', $out, '--player', $player, '--bounce-samples', '256', '--spacing', '64') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $roomOutLog -RedirectStandardError $roomErrLog
+          $rc = $p1.ExitCode
+          if (Test-Path -LiteralPath $roomOutLog) { Get-Content -LiteralPath $roomOutLog | ForEach-Object { Write-Output $_ } }
+          if (Test-Path -LiteralPath $roomErrLog) { Get-Content -LiteralPath $roomErrLog | ForEach-Object { Write-Output $_ } }
+          if ($rc -ne 0) {
+            $tailErr = if (Test-Path -LiteralPath $roomErrLog) { (Get-Content -LiteralPath $roomErrLog | Select-Object -Last 6) -join ' | ' } else { '' }
+            $tailOut = if (Test-Path -LiteralPath $roomOutLog) { (Get-Content -LiteralPath $roomOutLog | Select-Object -Last 6) -join ' | ' } else { '' }
+            $meas = if (Test-Path -LiteralPath "$out/native-measurements.json") { (Get-Content -LiteralPath "$out/native-measurements.json" -Raw) -replace '\s+', ' ' } else { '' }
+            Write-Output "::error::gi_room bounce failed (rc=$rc): $tailErr || $tailOut || $meas"
+            exit $rc
+          }
+          if (!(Test-Path -LiteralPath "$out/native-measurements.json")) { Write-Output '::error::Missing two-room measurements'; exit 2 }
+          $m = Get-Content -LiteralPath "$out/native-measurements.json" -Raw | ConvertFrom-Json
+          Write-Output "::notice::gi_room PASS onscreen=$($m.measured.onscreen.indirect -join ',') offscreen=$($m.measured.offscreen.indirect -join ',') sealed=$($m.measured.sealed.indirect -join ',') panel=$($m.measured.panel.direct -join ',')"
+          $doorDir = Join-Path $out 'door'
+          $doorOutLog = "$out/gi_door_stdout.log"
+          $doorErrLog = "$out/gi_door_stderr.log"
+          $p2 = Start-Process -FilePath $python.Source -ArgumentList @('Testing/DynamicGI/player_door_response.py', $doorDir, '--player', $player) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $doorOutLog -RedirectStandardError $doorErrLog
+          $drc = $p2.ExitCode
+          if (Test-Path -LiteralPath $doorOutLog) { Get-Content -LiteralPath $doorOutLog | ForEach-Object { Write-Output $_ } }
+          if (Test-Path -LiteralPath $doorErrLog) { Get-Content -LiteralPath $doorErrLog | ForEach-Object { Write-Output $_ } }
+          if ($drc -ne 0) {
+            $dtailErr = if (Test-Path -LiteralPath $doorErrLog) { (Get-Content -LiteralPath $doorErrLog | Select-Object -Last 6) -join ' | ' } else { '' }
+            $dtailOut = if (Test-Path -LiteralPath $doorOutLog) { (Get-Content -LiteralPath $doorOutLog | Select-Object -Last 6) -join ' | ' } else { '' }
+            Write-Output "::error::gi_room door failed (rc=$drc): $dtailErr || $dtailOut"
+            exit $drc
+          }
+          $dr = Get-Content -LiteralPath "$doorDir/native-door/door-response.json" -Raw | ConvertFrom-Json
+          Write-Output "::notice::gi_door PASS close_frames=$($dr.transitions.close.settled_frames) reopen_frames=$($dr.transitions.reopen.settled_frames)"
+
+      - name: Upload Vulkan Dynamic GI evidence
+        if: ${{ !cancelled() && (steps.gi_analytic.outcome != 'skipped' || steps.gi_player.outcome != 'skipped' || steps.gi_room.outcome != 'skipped') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vulkan-dynamic-gi
+          path: ci-out/dynamic-gi
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: D3D12 shader mirrors (generate + freshness check)
+        shell: powershell
+        run: |
+          $mirror = 'EngineTest/shaders/d3d12/Forward/M1Forward.frag.cso'
+          $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $python) { $python = (Get-Command python3 -ErrorAction SilentlyContinue).Source }
+          $dxc     = if ($env:D3D12_DXC) { $env:D3D12_DXC } elseif (Get-Command dxc -ErrorAction SilentlyContinue) { (Get-Command dxc).Source }
+          if ($python -and $dxc) {
+            $env:D3D12_DXC = $dxc
+            Write-Output "[shaders] tools: $dxc"
+            & $python scripts/build_d3d12_shaders.py
+            if ($LASTEXITCODE -ne 0) { Write-Output '::error::build_d3d12_shaders.py failed'; exit $LASTEXITCODE }
+            & $python scripts/build_d3d12_shaders.py --check
+            if ($LASTEXITCODE -ne 0) { Write-Output '::error::D3D12 shader freshness gate failed'; exit $LASTEXITCODE }
+            Write-Output '[shaders] mirrors regenerated and freshness gate passed'
+          } elseif ($python -and (Test-Path $mirror)) {
+            & $python scripts/build_d3d12_shaders.py --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Output '::error::shader mirrors are not tracked in git and the toolchain (dxc) is unavailable. See RUNNER_SETUP_WINDOWS.md.'
+            exit 1
+          }
+          exit 0
+
+      - name: D3D12 Dynamic GI verification (analytic + Player light table + 1080p bounce & door)
+        id: gi_d3d12
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $repo = (Get-Location).Path
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          $out = Join-Path $repo 'ci-out/dynamic-gi-d3d12'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $python) { $python = (Get-Command python3 -ErrorAction Stop).Source }
+          $env:PRIMAL_SHADER_ROOT = $repo
+          $env:PYTHONUTF8 = '1'
+          $env:PRIMAL_GI_VIS_DIVISOR = '4'
+          $env:PRIMAL_SC_RADIOSITY_STRIDE = '4'
+          $anyFail = 0
+          function EmitDiag([string]$tag, [string]$file) {
+            if (Test-Path -LiteralPath $file) {
+              $tail = (Get-Content -LiteralPath $file | Where-Object { $_.Trim() -ne '' } | Select-Object -Last 8) -join ' | '
+              if ($tail.Length -gt 900) { $tail = $tail.Substring($tail.Length - 900) }
+              Write-Output "::error::${tag}: $tail"
+            }
+          }
+
+          # 1. D3D12 analytic visibility, rectangle penumbra, photometry & 65/256 lights
+          $analyticLog = "$out/analytic-d3d12.log"
+          & ctest --test-dir $build -C Release -R '^TestD3D12AnalyticLightVisibility$' --no-tests=error --timeout 300 --verbose --output-log $analyticLog
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content $analyticLog | Select-Object -Last 60 | ForEach-Object { Write-Output $_ }
+            EmitDiag "TestD3D12AnalyticLightVisibility(rc=$LASTEXITCODE)" $analyticLog
+            $anyFail = $LASTEXITCODE
+          } else {
+            Write-Output '::notice::gi_d3d12 analytic PASS'
+          }
+
+          # 2. D3D12 packaged Player dual-entry light table (must match Vulkan SHA256)
+          $player = (Resolve-Path -LiteralPath 'Windows/Release/PrimalPlayer.exe').Path
+          $pOut = "$out/player_stdout.log"
+          $pErr = "$out/player_stderr.log"
+          $p0 = Start-Process -FilePath $python -ArgumentList @('Testing/DynamicGI/player_graph_lights.py', $player, '--backend', 'd3d12', '--evidence', "$out/player") -NoNewWindow -Wait -PassThru -RedirectStandardOutput $pOut -RedirectStandardError $pErr
+          if (Test-Path -LiteralPath $pOut) { Get-Content -LiteralPath $pOut | ForEach-Object { Write-Output $_ } }
+          if (Test-Path -LiteralPath $pErr) { Get-Content -LiteralPath $pErr | ForEach-Object { Write-Output $_ } }
+          if ($p0.ExitCode -ne 0) {
+            EmitDiag "D3D12 player_graph_lights(rc=$($p0.ExitCode))" $pErr
+            EmitDiag "D3D12 player_graph_lights_out" $pOut
+            $pLogs = Get-ChildItem -Path "$out/player" -Filter 'player.log' -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2
+            foreach ($pl in $pLogs) { EmitDiag "D3D12 $($pl.Directory.Parent.Name)/$($pl.Directory.Name)/player.log" $pl.FullName }
+            if ($anyFail -eq 0) { $anyFail = $p0.ExitCode }
+          } else {
+            Copy-Item -LiteralPath $pOut -Destination "$out/player.json" -Force
+            $pj = Get-Content -LiteralPath "$out/player.json" -Raw | ConvertFrom-Json
+            Write-Output "::notice::gi_d3d12 player_graph_lights PASS mixed=$($pj.mixed.snapshot_sha256) empty=$($pj.empty.snapshot_sha256)"
+          }
+
+          # 3. D3D12 1080p two-room bounce & door response (using downloaded room inputs)
+          $rooms = Join-Path $repo 'ci-out/dynamic-gi/rooms'
+          if (!(Test-Path -LiteralPath "$rooms/reference.json")) {
+            Write-Output '::error::Missing downloaded room inputs for D3D12 bounce test'
+            if ($anyFail -eq 0) { $anyFail = 2 }
+          } else {
+            $bOut = "$out/bounce_stdout.log"
+            $bErr = "$out/bounce_stderr.log"
+            $p1 = Start-Process -FilePath $python -ArgumentList @('Testing/DynamicGI/player_bounce_room.py', $rooms, '--player', $player, '--run-name', 'd3d12', '--backend', 'd3d12', '--bounce-samples', '256', '--spacing', '64') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $bOut -RedirectStandardError $bErr
+            if (Test-Path -LiteralPath $bOut) { Get-Content -LiteralPath $bOut | ForEach-Object { Write-Output $_ } }
+            if (Test-Path -LiteralPath $bErr) { Get-Content -LiteralPath $bErr | ForEach-Object { Write-Output $_ } }
+            if ($p1.ExitCode -ne 0) {
+              EmitDiag "D3D12 player_bounce_room(rc=$($p1.ExitCode))" $bErr
+              EmitDiag "D3D12 player_bounce_room_out" $bOut
+              $bLogs = Get-ChildItem -Path $rooms -Filter 'player.log' -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*d3d12*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 2
+              foreach ($bl in $bLogs) { EmitDiag "D3D12 $($bl.Directory.Name)/player.log" $bl.FullName }
+              if ($anyFail -eq 0) { $anyFail = $p1.ExitCode }
+            } else {
+              Copy-Item -LiteralPath "$rooms/d3d12-measurements.json" -Destination "$out/d3d12-measurements.json" -Force
+              $m = Get-Content -LiteralPath "$out/d3d12-measurements.json" -Raw | ConvertFrom-Json
+              Write-Output "::notice::gi_d3d12 bounce PASS onscreen=$($m.measured.onscreen.indirect -join ',') offscreen=$($m.measured.offscreen.indirect -join ',') sealed=$($m.measured.sealed.indirect -join ',') panel=$($m.measured.panel.direct -join ',')"
+            }
+
+            $doorDir = Join-Path $rooms 'door'
+            $dOut = "$out/door_stdout.log"
+            $dErr = "$out/door_stderr.log"
+            $p2 = Start-Process -FilePath $python -ArgumentList @('Testing/DynamicGI/player_door_response.py', $doorDir, '--player', $player, '--run-name', 'd3d12-door', '--backend', 'd3d12') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $dOut -RedirectStandardError $dErr
+            if (Test-Path -LiteralPath $dOut) { Get-Content -LiteralPath $dOut | ForEach-Object { Write-Output $_ } }
+            if (Test-Path -LiteralPath $dErr) { Get-Content -LiteralPath $dErr | ForEach-Object { Write-Output $_ } }
+            if ($p2.ExitCode -ne 0) {
+              EmitDiag "D3D12 player_door_response(rc=$($p2.ExitCode))" $dErr
+              EmitDiag "D3D12 player_door_response_out" $dOut
+              $dLogs = Get-ChildItem -Path "$doorDir/d3d12-door" -Filter '*.log' -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2
+              foreach ($dl in $dLogs) { EmitDiag "D3D12 door/$($dl.Name)" $dl.FullName }
+              if ($anyFail -eq 0) { $anyFail = $p2.ExitCode }
+            } else {
+              Copy-Item -LiteralPath "$doorDir/d3d12-door/door-response.json" -Destination "$out/door-response.json" -Force
+              $dr = Get-Content -LiteralPath "$out/door-response.json" -Raw | ConvertFrom-Json
+              Write-Output "::notice::gi_d3d12 door PASS close_frames=$($dr.transitions.close.settled_frames) reopen_frames=$($dr.transitions.reopen.settled_frames)"
+            }
+          }
+          exit $anyFail
+
+      - name: Upload D3D12 Dynamic GI evidence
+        if: ${{ !cancelled() && steps.gi_d3d12.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: d3d12-dynamic-gi
+          path: ci-out/dynamic-gi-d3d12
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Native fluid compute, display and cache workflow
+        if: ${{ env.PRIMAL_PARITY_HEAVY == '1' }}
+        shell: powershell
+        run: |
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          ctest --test-dir $build -C Release -R "^(FluidGpu|PrimalEngineFluidWorkflow)" --output-on-failure --timeout 300 --no-tests=error
+          exit $LASTEXITCODE
+
+      - name: Unit tests (ctest -R Unit)
+        shell: powershell
+        run: |
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          ctest --test-dir $build -C Release -R "Unit" --output-on-failure --timeout 300 --no-tests=error | Tee-Object -FilePath ctest-unit.log
+          $rc = $LASTEXITCODE
+          Write-Output "ctest exit code: $rc"
+          if ($rc -eq 0) { exit 0 }
+          # Tolerate exactly the known "Not Run" case: UnitDDGIFitGrid
+          # (exe never present on this matrix, r3-r10/r11 convention).
+          $log = (Get-Content ctest-unit.log) -join "`n"
+          $unexpected = $false
+          if ($log -match 'tests passed') { Write-Output '[units] summary line present' }
+          foreach ($m in [regex]::Matches($log, '(?m)^\s*\d+ - (\S+) \((Failed|Not Run)\)')) {
+            $name = $m.Groups[1].Value
+            $why  = $m.Groups[2].Value
+            if ($name -eq 'UnitDDGIFitGrid' -and $why -eq 'Not Run') {
+              Write-Output "[units] tolerated: $name ($why)"
+            } else {
+              Write-Output "::error::unexpected unit test problem: $name ($why)"
+              $unexpected = $true
+            }
+          }
+          if ($unexpected) { exit $rc }
+          Write-Output '[units] only UnitDDGIFitGrid Not Run - treated as pass (r3-r11 convention)'
+          exit 0
+
+      - name: Harness M2-M6 regression (18 runs + baseline byte gate + M6 strict)
+        if: ${{ env.PRIMAL_PARITY_HEAVY == '1' }}
+        shell: powershell
+        run: |
+          # This step records the gate result instead of failing fast, so the
+          # f350/parity gates below still run; the final verdict step fails
+          # the job if this or any other gate is red.
+          New-Item -ItemType Directory -Force ci-out, ci-out\harness, ci-out\f350 | Out-Null
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $python) { $python = (Get-Command python3 -ErrorAction SilentlyContinue).Source }
+          $path = Join-Path $build 'bin\Release\TestRHISponzaShared.exe'
+          if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            Write-Output "::error::Missing parity build product: $path"
+            '2' | Out-File ci-out/harness_gate_exit.txt -Encoding ascii
+            exit 0
+          }
+          $exe = (Resolve-Path -LiteralPath $path).Path
+          Write-Output "[harness] exe = $exe"
+          $baseline = $env:PRIMAL_CI_HARNESS_BASELINE
+          & $python scripts/win-ci/run_harness.py --repo . --exe $exe --out ci-out/harness --baseline "$baseline"
+          "$LASTEXITCODE" | Out-File ci-out/harness_gate_exit.txt -Encoding ascii
+          if (Test-Path 'ci-out/harness/harness_summary.md') {
+            Get-Content 'ci-out/harness/harness_summary.md' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+          exit 0
+
+      - name: Four f350 capture groups (watchdogged, never fails the step)
+        if: ${{ env.PRIMAL_PARITY_HEAVY == '1' }}
+        env:
+          PARITY_HISTORICAL_ABLATIONS: ${{ vars.PRIMAL_PARITY_HISTORICAL_ABLATIONS }}
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force ci-out, ci-out\harness, ci-out\f350 | Out-Null
+          $build = if ($env:PRIMAL_CI_BUILD_DIR) { $env:PRIMAL_CI_BUILD_DIR } else { 'build-winparity' }
+          $exe = (Resolve-Path -LiteralPath (Join-Path $build 'bin\Release\TestVulkanSponzaRenderGraph.exe') -ErrorAction Stop).Path
+          Write-Output "[f350] exe = $exe"
+          Write-Output $exe | Out-File -FilePath ci-out\exe-path.txt -Encoding utf8
+          # Keep the full historical ablation suite available on demand (vars or workflow_dispatch).
+          $historical = [string]::Equals($env:PARITY_HISTORICAL_ABLATIONS, '1') -or [string]::Equals($env:PRIMAL_PARITY_ABLATIONS_INPUT, '1')
+          foreach ($group in @('TAAOFF','SHADOW_RENDER_OFF','FRAME50_DUMP','LIGHTING_ALBEDO',
+              'LIGHTING_SHADOW','LIGHTING_ALBEDOLOAD','LIGHTING_SHADOWLOAD','LIGHTING_CONST',
+              'LIGHTING_GRADIENT','MINENV','PIXLIKE')) {
+            Set-Item "Env:PRIMAL_F350_${group}_DIAG" ([int]$historical).ToString()
+          }
+          $env:PRIMAL_F350_MODE0_PAIR = '1'
+          $env:PRIMAL_F350_DEFERRED_SAMPLES = ([int]$historical).ToString()
+          $env:PRIMAL_F350_GBV_DIAG = '0'
+          # Exercise the native measured shaders on the software adapter first.
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/run_f350.ps1 -Repo (Get-Location).Path -Exe $exe -OutDir ci-out/f350/warp -MeasuredWarpSmoke
+          if ($LASTEXITCODE -ne 0) { throw "D3D12 measured WARP smoke failed; see f350/warp logs" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/run_f350.ps1 -Repo (Get-Location).Path -Exe $exe -OutDir ci-out/f350
+          exit 0
+
+      - name: PSNR/SSIM gate + summary (verdict deferred to the final step)
+        if: ${{ env.PRIMAL_PARITY_HEAVY == '1' }}
+        shell: powershell
+        run: |
+          # Records the gate result; the final verdict step fails the job.
+          $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $python) { $python = (Get-Command python3 -ErrorAction SilentlyContinue).Source }
+          & $python scripts/win-ci/parity_report.py --repo . --gates ci-out/f350/f350_gates.json --out ci-out/f350 --summary $env:GITHUB_STEP_SUMMARY
+          "$LASTEXITCODE" | Out-File ci-out/parity_gate_exit.txt -Encoding ascii
+          exit 0
+
+      - name: Gate verdict (fails the job if any recorded gate is red)
+        shell: powershell
+        run: |
+          $red = $false
+          $heavy = $env:PRIMAL_PARITY_HEAVY -eq '1'
+          $mode = if ($heavy) { 'full' } else { 'fast' }
+          $verdictParts = @("mode=$mode")
+          foreach ($result in @('analytic=${{ steps.gi_analytic.outcome }}', 'player=${{ steps.gi_player.outcome }}', 'two-room=${{ steps.gi_room.outcome }}', 'd3d12=${{ steps.gi_d3d12.outcome }}')) {
+            Write-Output "[verdict] Dynamic GI $result"
+            $verdictParts += $result
+            if ($result -notlike '*=success') { $red = $true }
+          }
+          if ($heavy) {
+            foreach ($g in @(@{ n = 'harness'; f = 'ci-out/harness_gate_exit.txt' },
+                             @{ n = 'parity';  f = 'ci-out/parity_gate_exit.txt' })) {
+              if (Test-Path $g.f) {
+                $v = (Get-Content $g.f -Raw).Trim()
+                $verdictParts += "$($g.n)=$v"
+                if ($v -eq '0') { Write-Output "[verdict] $($g.n): PASS" }
+                else { Write-Output "[verdict] $($g.n): FAIL (exit $v)"; $red = $true }
+              } else {
+                $verdictParts += "$($g.n)=missing"
+                Write-Output "[verdict] $($g.n): no result recorded (earlier step did not run)"
+                $red = $true
+              }
+            }
+          } else {
+            $verdictParts += 'harness=skipped'
+            $verdictParts += 'parity=skipped'
+            Write-Output '[verdict] fast tier: harness/f350 deferred to PR, nightly schedule, or workflow_dispatch(suite=full)'
+          }
+          Write-Output "::notice::winparity verdict $($verdictParts -join ' ')"
+          # Build / configure / shader / unit-test steps fail fast on their
+          # own; reaching this step means they were green.
+          if ($red) {
+            Write-Output '::error::one or more parity gates failed - see the summary table and artifacts'
+            exit 1
+          }
+          Write-Output '[verdict] all gates green'
+          exit 0
+
+      - name: Upload harness evidence
+        if: always() && env.PRIMAL_PARITY_HEAVY == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-m2-m6
+          path: |
+            ci-out/harness/runs.json
+            ci-out/harness/*.txt
+            ci-out/harness/*.md
+            ci-out/harness/*.log
+            ci-out/harness/verify/*/report.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload f350 parity evidence
+        if: always() && env.PRIMAL_PARITY_HEAVY == '1'
+        id: f350_upload
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: f350-parity
+          path: |
+            ci-out/f350/*.ppm
+            ci-out/f350/*.png
+            ci-out/f350/*.json
+            ci-out/f350/*.log
+            ci-out/f350/warp/*.log
+            ci-out/f350/*.md
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Retry upload f350 parity evidence
+        if: always() && env.PRIMAL_PARITY_HEAVY == '1' && steps.f350_upload.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          name: f350-parity
+          path: |
+            ci-out/f350/*.ppm
+            ci-out/f350/*.png
+            ci-out/f350/*.json
+            ci-out/f350/*.log
+            ci-out/f350/warp/*.log
+            ci-out/f350/*.md
+          if-no-files-found: warn
+          retention-days: 14
+
+      # R70/R71：A3（mode7+measured，D3D12 首跑）隔离探针——run109 attempt1/2
+      # 同在 f350 批量步骤丢 runner（零 artifact/日志 BlobNotFound），**用户
+      # 实证 Windows 机器崩溃重启**——mode7+measured 的 D3D12 路径存在驱动
+      # 级 bug（R62 PIX 崩机同型，且更重：整机重启）。四道防护：独立开关
+      # 单独调用、4 帧短跑+900s watchdog（GBV 先例）、放在 evidence upload
+      # 之后（崩机不丢其他组证据）、continue-on-error 永不拖红 job。
+      # R71：默认禁用（防机器反复重启）——repo variable
+      # `PRIMAL_CI_A3_ISO='1'` 可无代码重开（R63 PIX 同款先例）。引擎侧
+      # mode7+measured 的 D3D12 断点修复并经隔离验证前不得重开。
+      - name: R70 A3 isolation probe (DISABLED by default — machine reboot risk)
+        if: always() && vars.PRIMAL_CI_A3_ISO == '1'
+        continue-on-error: true
+        shell: powershell
+        env:
+          PRIMAL_F350_A3_ONLY: '1'
+        run: |
+          $exe = Get-Content ci-out/exe-path.txt -Raw
+          $exe = $exe.Trim()
+          if (-not (Test-Path $exe)) { Write-Output "[a3] exe missing - skip"; exit 0 }
+          Write-Output "[a3] exe = $exe"
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/run_f350.ps1 -Repo (Get-Location).Path -Exe $exe -OutDir ci-out/f350-a3
+          exit 0
+
+      - name: Upload A3 isolation evidence
+        if: always() && vars.PRIMAL_CI_A3_ISO == '1'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: f350-a3-iso
+          path: |
+            ci-out/f350-a3/*.ppm
+            ci-out/f350-a3/*.json
+            ci-out/f350-a3/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: PIX 安装 + GPU 抓帧（R61→R63 默认关：attach 曾崩 Windows）
+        if: always() && vars.PRIMAL_CI_PIX_CAPTURE == '1'
+        continue-on-error: true
+        shell: powershell
+        run: |
+          # R63：PIX attach 抓帧在 R62 run（45094962965）实测**崩掉 Windows
+          # 重启**（PIX 注入 + 1060 驱动 attach 模式系统不稳定）——默认禁用。
+          # 手动抓帧流程（推荐，GUI 可见驱动崩溃不挂 CI）：runner 机器本地
+          # 开 WinPix.exe GUI → 打开 EngineTest Sponza 工程（或 launch
+          # TestVulkanSponzaRenderGraph.exe）→ 抓 frame ~6-10 → 看 deferred
+          # pass 的 Draw(3) GPU 时间/像素统计与 RTV 内容。
+          # 自动抓帧重开：runner/驱动稳定后设 env PRIMAL_CI_PIX_CAPTURE=1。
+          Write-Host '::warning::PIX auto-capture disabled (attach crashed Windows, R62); set PRIMAL_CI_PIX_CAPTURE=1 to enable'
+          $ErrorActionPreference = 'Continue'
+          $pixDir = 'C:\PIX'
+          if (Test-Path "$pixDir\pixtool.exe") {
+            Write-Host "PIX already installed at $pixDir"
+          } else {
+            $installer = "$env:TEMP\PixInstaller.exe"
+            # R61b：curl.exe（Win10+ 自带）多重试——Invoke-WebRequest 在本
+            # runner 对 data.xboxlive.com 3 分钟超时失败（网络差已知面）
+            curl.exe -L --retry 5 --retry-delay 3 --connect-timeout 30 `
+              -o $installer 'https://data.xboxlive.com/pix/PixInstaller.exe'
+            Write-Host "PixInstaller: $((Get-Item $installer -ErrorAction SilentlyContinue).Length) bytes"
+            $p = Start-Process -FilePath $installer `
+                   -ArgumentList '/silent','/dir=C:\PIX' -PassThru -Wait
+            Write-Host "PixInstaller exit: $($p.ExitCode)"
+          }
+          # R62：用户已手动装 Microsoft PIX 2611.19（WinPix 单文件分发，
+          # 路径 C:\Program Files\Microsoft PIX\<ver>\WinPix.exe）——pixtool
+          # 与 WinPix 同 CLI（launch/attach/^capture_once/save-capture），
+          # 双名探测。
+          $pixExe = $null
+          foreach ($root in @($pixDir, "$env:ProgramFiles\Microsoft PIX")) {
+            if (-not (Test-Path $root)) { continue }
+            $hit = Get-ChildItem $root -Recurse -Include pixtool.exe,WinPix.exe `
+                    -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($hit) { $pixExe = $hit.FullName; break }
+          }
+          if (-not $pixExe) {
+            Write-Host '::warning::pixtool/WinPix not found — PIX capture skipped'
+            exit 0
+          }
+          Write-Host "pix CLI: $pixExe"
+          & $pixExe version 2>&1 | Select-Object -First 3 | ForEach-Object { Write-Host "  $_" }
+          # 短跑目标 exe（复用 f350 步持久化的路径）
+          $exe = (Get-Content ci-out\exe-path.txt -ErrorAction SilentlyContinue |
+                  Select-Object -First 1).Trim()
+          if (-not $exe -or -not (Test-Path $exe)) {
+            Write-Host '::warning::f350 exe path unavailable — PIX capture skipped'
+            exit 0
+          }
+          $capPath = Join-Path (Get-Location) 'ci-out\f350\deferred_frame10.wpicap'
+          $env:RHI_TEST_PLATFORM = 'd3d12'
+          $env:SPONZA_MAX_FRAMES = '12'
+          $proc = Start-Process -FilePath $exe -WorkingDirectory (Get-Location) -PassThru
+          Start-Sleep -Seconds 25   # frame ~5-10：shadow/deferred 均已执行
+          & $pixExe attach $proc.Id -command '^capture_once' `
+              -command "save-capture `"$capPath`"" 2>&1 | Write-Host
+          Start-Sleep -Seconds 10   # 等 capture 落盘
+          try { $proc.Kill() } catch { }
+          if (Test-Path $capPath) {
+            Write-Host "capture saved: $capPath ($((Get-Item $capPath).Length) bytes)"
+          } else {
+            Write-Host '::warning::no capture file produced'
+          }
+
+      - name: Upload PIX capture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pix-capture
+          path: ci-out/f350/*.wpicap
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload build log (failure or compiler retry)
+        if: failure() || steps.build_windows.outputs.retried == 'true'
+        id: build_log_upload
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-winparity-log
+          path: |
+            msbuild-winparity.log
+            msbuild-winparity-retry.log
+            ctest-unit.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Retry upload build log
+        if: always() && steps.build_log_upload.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          name: build-winparity-log
+          path: |
+            msbuild-winparity.log
+            msbuild-winparity-retry.log
+            ctest-unit.log
+          if-no-files-found: ignore
+          retention-days: 14

@@ -19,11 +19,19 @@
 #define VK_USE_PLATFORM_XLIB_KHR
 #include <iostream>
 #include <X11/Xlib.h>
-#include <vulkan/vulkan_xlib.h>
 #endif // _WIN32
 
-// NOTE: volk comes with Vulkan SDK.
+// NOTE: volk comes with Vulkan SDK. 顺序（CI contracts 实证）：vulkan.h
+// （核心类型；某些发行版的 volk.h 不自带）→ volk.h → 平台扩展头
+// （vulkan_xlib.h / vulkan_win32.h 依赖核心类型）。
+#include <vulkan/vulkan.h>
 #include <volk/volk.h>
+
+#ifdef _WIN32
+#include <vulkan/vulkan_win32.h>
+#elif __linux__
+#include <vulkan/vulkan_xlib.h>
+#endif // _WIN32
 
 namespace primal::graphics::vulkan {
 

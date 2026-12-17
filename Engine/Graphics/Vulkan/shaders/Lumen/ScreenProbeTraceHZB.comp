@@ -1,0 +1,226 @@
+#version 450 core
+// T5.1: SPGI hybrid trace — near-field HZB march (dispatch 2a).
+// Entry point: screen_probe_trace_hzb
+// (glslangValidator --source-entrypoint main -e screen_probe_trace_hzb)
+//
+// Traces each probe ray through the screen-space HZB mip chain up to
+// hzb_params.w world units. Rays that hit get priority (sharp screen-space
+// detail); rays that miss fall through to the SDF far-field kernel (2b).
+//
+// Flat descriptor bindings:
+//   binding 0 = SampledImage  hzb_texture (R32F mip chain, min-reduced)
+//   binding 1 = StorageBuffer(ro) probePositions  (w>0 = active)
+//   binding 2 = StorageBuffer(ro) probeNormals
+//   binding 3 = StorageBuffer     hit_buffer (vec4 per ray, read-write)
+//   binding 4 = UniformBuffer    ScreenProbeGlobalData
+//
+// hit_buffer encoding: x = hit distance, yz = hit UV (HZB only), w = source
+//   (0 = miss/unresolved, 1 = HZB hit, 2 = SDF hit — written by 2b)
+
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_GOOGLE_include_directive : require
+
+// Shared shader library (axis refactor X1): Fibonacci + TBN direction
+// generation (EncodeLib) and the Vulkan NDC-depth helper (TraceLib, replaces
+// the local ndcToLinear). The world-space HZB march below stays inline: it
+// differs from TraceLib's view-space traceRayHZB (projects each step with
+// view_projection, no near-plane skip) — not unifiable without changing
+// trace behavior.
+#include "ShaderLib/EncodeLib.glsl"
+#include "ShaderLib/TraceLib.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D hzb_texture;
+layout(set = 0, binding = 1) readonly buffer ProbePositionsBuf {
+    vec4 data[];
+} probePositions;
+layout(set = 0, binding = 2) readonly buffer ProbeNormalsBuf {
+    vec4 data[];
+} probeNormals;
+layout(set = 0, binding = 3) buffer HitBufferBuf {
+    vec4 data[];
+} hit_buffer;
+layout(set = 0, binding = 4, std140) uniform GlobalData {
+    mat4 view_projection;        // offset 0
+    mat4 inv_view_projection;    // offset 64
+    vec4 camera_position;        // offset 128
+    vec4 grid_params;            // offset 144: gridW, gridH, downsample, raysPerProbe
+    vec4 trace_params;           // offset 160: maxRayDist, gatherRadius, width, height
+    vec4 sdf_origins[3];
+    vec4 sdf_voxel_sizes[3];
+    vec4 sdf_extents[3];
+    vec4 sdf_resolutions;        // offset 320
+    vec4 surface_cache_params;   // offset 336
+    vec4 ddgi_fb[2];             // offset 352
+    vec4 hzb_params;             // offset 384: near, far, mip_levels, max_distance
+    vec4 cache_params;           // F1: x = far_cache_start (0 off); F2: y = importance (0/1)
+    vec4 diag_params;            // offset 416 (unused here — offset parity)
+    vec4 hint_params;            // offset 432 (unused here — offset parity)
+    vec4 sky_params;             // offset 448 (unused here — offset parity)
+    vec4 wrc_fb[2];              // offset 464 (unused here — offset parity)
+    vec4 repr_params;            // offset 496 (unused here — offset parity)
+    // x = tier3 slot layout; y = T_n; z = lightVar mask enable;
+    // w = P4 tier rays enable (16/32/64 by slot).
+    vec4 tier_params;            // offset 512
+    // x = radiance capacity in slots (compacted layout upper bound).
+    vec4 tier_counts;            // offset 528
+} global;
+
+// F2 (M7): previous frame's final probe SH — importance-resampling proposal.
+layout(set = 0, binding = 5, std430) readonly buffer ImportanceSHBlock {
+    vec4 data[];
+} importanceSH;
+
+// P2 (tier3): compacted slot list — flat radiance id → slot index
+// (0xFFFFFFFF = inactive/over-capacity; bound as a dummy when tier3 is off).
+layout(set = 0, binding = 6, std430) readonly buffer CompactListBlock {
+    uint data[];
+} compactList;
+
+#define MAX_HZB_STEPS 32u
+
+float hash1(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+// Fibonacci sphere direction + TBN orientation now live in
+// ShaderLib/EncodeLib.glsl (orientAroundNormalTBN). MUST stay byte-for-byte
+// identical to ScreenProbeTraceRays.comp so every kernel generates the
+// same ray for the same global_id (hit_buffer is indexed by ray).
+// ndcToLinear moved to ShaderLib/TraceLib.glsl as NDCDepthToLinear.
+
+void screen_probe_trace_hzb() {
+    uint global_id = gl_GlobalInvocationID.x;
+    uint gridW = uint(global.grid_params.x);
+    uint gridH = uint(global.grid_params.y);
+    uint raysPerProbe = uint(global.grid_params.w);
+
+    // P2/P4: under tier3 the radiance layout is compacted (dense probe ids,
+    // stride fixed at 64) and each slot traces only the leading rays its
+    // tier needs (normals.w). Slot identity — for buffer reads, direction
+    // hashing and the F2 SH proposal — always resolves to the SLOT index;
+    // global_id stays the flat radiance index.
+    uint probeIdx;
+    uint rayIdx;
+    if (global.tier_params.x > 0.5) {
+        probeIdx = compactList.data[global_id / raysPerProbe];
+        if (probeIdx == 0xFFFFFFFFu) return;   // inactive / over-capacity slot
+        rayIdx = global_id % raysPerProbe;
+        if (global.tier_params.w > 0.5 &&
+            float(rayIdx) >= probeNormals.data[probeIdx].w) {
+            return;   // tier-gated: this slot traces fewer rays (Finalize zero-fills)
+        }
+    } else {
+        uint totalRays = gridW * gridH * raysPerProbe;
+        if (global_id >= totalRays) return;
+        probeIdx = global_id / raysPerProbe;
+        rayIdx = global_id % raysPerProbe;
+    }
+
+    // Default: unresolved.
+    hit_buffer.data[global_id] = vec4(-1.0, 0.0, 0.0, 0.0);
+
+    vec4 posData = probePositions.data[probeIdx];
+    if (posData.w <= 0.0) return;  // inactive probe — Average skips (-1 sentinel)
+    vec3 probeNormal = normalize(probeNormals.data[probeIdx].xyz);
+    vec3 probePos = posData.xyz;
+
+    vec3 rayDir;
+    float invNq;   // unused here; Finalize owns the importance weight
+    if (global.cache_params.y > 0.5) {
+        // F2 (M7) 形态 c: importance resampling (see ScreenProbeTraceSDF.comp).
+        uint hb = probeIdx * 4u;
+        vec4 h0 = importanceSH.data[hb + 0u];
+        vec4 h1 = importanceSH.data[hb + 1u];
+        vec4 h2 = importanceSH.data[hb + 2u];
+        vec4 h3 = importanceSH.data[hb + 3u];
+        rayDir = spgiImportanceDirection(rayIdx, raysPerProbe, probeIdx,
+                                         global.camera_position.w, probeNormal,
+                                         h0.rgb, h1.rgb, h2.rgb, h3.rgb, invNq);
+        rayDir = orientAroundNormalTBN(rayDir, probeNormal);
+    } else {
+        rayDir = fibonacciDirection(rayIdx, raysPerProbe);
+        rayDir = spgiJitterRotation(probeIdx, global.camera_position.w) * rayDir;
+        rayDir = orientAroundNormalTBN(rayDir, probeNormal);
+    }
+    vec3 origin = probePos + probeNormal * global.sdf_voxel_sizes[0].x * 2.0;
+
+    float near = global.hzb_params.x;
+    float far = global.hzb_params.y;
+    uint mipLevels = max(uint(global.hzb_params.z), 1u);
+    float maxDist = global.hzb_params.w;
+    if (maxDist <= 0.0) return;  // HZB disabled
+
+    float baseStep = maxDist / float(MAX_HZB_STEPS);
+    float t = 0.0;
+    uint mip = 1u;
+    float thickness = 0.3;
+
+    // Screen-parallel early-out: grazing rays traverse a long screen-space
+    // path, ping-pong between HZB mips behind nearer geometry, exhaust all
+    // steps and resolve as miss anyway. With the far-field SDF now
+    // high-precision (offline 384³), hand such rays to the SDF kernel
+    // immediately — the ray's screen path over its world budget exceeding
+    // ~1.5 UV units (> 1 screen diagonal) marks it as grazing. Rays that
+    // cross the camera plane (either endpoint behind the eye) defer too.
+    {
+        vec4 clip0 = global.view_projection * vec4(origin, 1.0);
+        vec4 clip1 = global.view_projection * vec4(origin + rayDir * maxDist, 1.0);
+        if (clip0.w <= 0.0 || clip1.w <= 0.0) return;
+        vec2 uv0 = (clip0.xy / clip0.w) * 0.5 + 0.5;
+        vec2 uv1 = (clip1.xy / clip1.w) * 0.5 + 0.5;
+        if (distance(uv0, uv1) > 1.5) return;
+    }
+
+    for (uint step = 0u; step < MAX_HZB_STEPS; ++step) {
+        float mipScale = float(1u << mip);
+        t += baseStep * mipScale;
+        if (t > maxDist) break;
+
+        vec3 world = origin + rayDir * t;
+        vec4 clip = global.view_projection * vec4(world, 1.0);
+        if (clip.w <= 0.0) break;
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = vec2(ndc.x * 0.5 + 0.5, 1.0 - (ndc.y * 0.5 + 0.5));
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;  // left screen
+
+        ivec2 mipSize = textureSize(hzb_texture, int(mip));
+        if (mipSize.x <= 0 || mipSize.y <= 0) break;
+        ivec2 mipCoord = clamp(ivec2(uv * vec2(mipSize)), ivec2(0), mipSize - ivec2(1));
+
+        float sceneNDC = texelFetch(hzb_texture, mipCoord, int(mip)).r;
+        float sceneLin = NDCDepthToLinear(sceneNDC, near, far);
+        float rayLin = NDCDepthToLinear(ndc.z, near, far);
+
+        if (rayLin > sceneLin) {
+            if (mip == 0u) {
+                if (rayLin <= sceneLin + thickness) {
+                    // A depth-thickness overlap is only a candidate. The
+                    // captured surface must also lie within the ray's pixel
+                    // footprint, otherwise it borrows light from a neighbor.
+                    vec2 dims = vec2(textureSize(hzb_texture, 0));
+                    vec2 center = (floor(uv * dims) + 0.5) / dims;
+                    vec2 screenNDC = vec2(center.x * 2.0 - 1.0, 1.0 - center.y * 2.0);
+                    vec4 hp = global.inv_view_projection * vec4(screenNDC, sceneNDC, 1.0);
+                    if (abs(hp.w) < 1e-6) continue;
+                    vec3 surface = hp.xyz / hp.w;
+                    vec4 px = global.inv_view_projection * vec4(screenNDC + vec2(2.0/dims.x, 0.0), sceneNDC, 1.0);
+                    if (abs(px.w) < 1e-6) continue;
+                    float footprint = distance(surface, px.xyz / px.w);
+                    float alongRay = dot(surface - origin, rayDir);
+                    float rayError = distance(surface, origin + rayDir * alongRay);
+                    if (alongRay <= 0.0 || alongRay > maxDist || rayError > max(0.02, footprint * 1.5)) continue;
+                    hit_buffer.data[global_id] = vec4(alongRay, center.x, center.y, 1.0);
+                    return;
+                }
+                // Passed through — keep marching at mip 0.
+            } else {
+                t -= baseStep * mipScale;
+                mip--;
+            }
+        } else {
+            mip = min(mip + 1u, mipLevels - 1u);
+        }
+    }
+}

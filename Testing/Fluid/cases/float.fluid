@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "reference-float",
+  "preset": "float",
+  "fps": 30,
+  "densityRatio": 0.55
+}

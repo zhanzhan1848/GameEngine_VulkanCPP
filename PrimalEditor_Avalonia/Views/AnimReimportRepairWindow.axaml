@@ -1,0 +1,60 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:PrimalEditor_Avalonia.ViewModels"
+        x:Class="PrimalEditor_Avalonia.Views.AnimReimportRepairWindow"
+        x:DataType="vm:AnimReimportRepairViewModel"
+        Title="Animation Reimport Report (Read-Only)"
+        Width="860" Height="560"
+        MinWidth="640" MinHeight="420"
+        WindowStartupLocation="CenterOwner">
+    <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" Margin="12" RowSpacing="8">
+        <!-- 路径输入与执行 -->
+        <Grid Grid.Row="0" ColumnDefinitions="90,*,Auto" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="8" RowSpacing="6">
+            <TextBlock Grid.Row="0" Grid.Column="0" Text="Skeleton:" VerticalAlignment="Center"/>
+            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding SkeletonPath}" Watermark="/path/to/rig.skel.json"/>
+            <Button Grid.Row="0" Grid.Column="2" Content="Check" Command="{Binding RunCheckCommand}" MinWidth="84"/>
+
+            <TextBlock Grid.Row="1" Grid.Column="0" Text="glTF:" VerticalAlignment="Center"/>
+            <TextBox Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding GltfPath}" Watermark="/path/to/baked.gltf"/>
+
+            <TextBlock Grid.Row="2" Grid.Column="0" Text="Layers:" VerticalAlignment="Center"/>
+            <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding LayersPath}" Watermark="/path/to/layers.panim.json (optional)"/>
+        </Grid>
+
+        <!-- 顶部状态摘要 -->
+        <Border Grid.Row="1" Padding="8,6" CornerRadius="4" BorderThickness="1" BorderBrush="#444">
+            <DockPanel LastChildFill="True">
+                <TextBlock DockPanel.Dock="Left" Text="{Binding StatusSummary}" FontWeight="SemiBold"/>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding ErrorMessage}" Foreground="#E06C75" Margin="12,0,0,0"/>
+            </DockPanel>
+        </Border>
+
+        <!-- 保留语义提示 -->
+        <TextBlock Grid.Row="2" Text="{Binding PreservationNotice}" FontSize="12" Opacity="0.85" TextWrapping="Wrap"/>
+
+        <!-- 三列只读修复表 -->
+        <Grid Grid.Row="3" ColumnDefinitions="*,*,*" ColumnSpacing="8">
+            <DockPanel Grid.Column="0">
+                <TextBlock DockPanel.Dock="Top" Text="Missing Joints (骨架有 / 文件无)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                <ListBox ItemsSource="{Binding MissingJoints}"/>
+            </DockPanel>
+
+            <DockPanel Grid.Column="1">
+                <TextBlock DockPanel.Dock="Top" Text="Extra glTF Nodes (文件有 / 骨架无)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                <ListBox ItemsSource="{Binding ExtraNodes}"/>
+            </DockPanel>
+
+            <DockPanel Grid.Column="2">
+                <TextBlock DockPanel.Dock="Top" Text="Layer Repairs (图层保留提示)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                <ListBox ItemsSource="{Binding LayerRepairs}"/>
+            </DockPanel>
+        </Grid>
+
+        <!-- 底部指标 -->
+        <StackPanel Grid.Row="4" Orientation="Horizontal" Spacing="16" Opacity="0.8">
+            <TextBlock Text="{Binding NodeCount, StringFormat='Nodes: {0}'}"/>
+            <TextBlock Text="{Binding EventCount, StringFormat='Events: {0}'}"/>
+            <TextBlock Text="{Binding MaxError, StringFormat='MaxError: {0:G4}'}"/>
+        </StackPanel>
+    </Grid>
+</Window>

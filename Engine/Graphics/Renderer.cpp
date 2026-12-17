@@ -2,7 +2,32 @@
 #include "GraphicsPlatformInterface.h"
 #include "Direct3D12//D3D12Interface.h"
 #include "Vulkan/VulkanInterface.h"
+#if defined(__APPLE__)
 #include "Metal/MetalInterface.h"
+#endif
+#if defined(__APPLE__) || (defined(ENABLE_VULKAN) && ENABLE_VULKAN) || (defined(ENABLE_D3D12) && ENABLE_D3D12)
+#include "Metal/MetalCamera.h"
+#endif
+#include "Graphics/RHI/Core/RHIDeviceFactory.h"
+// [R6/Windows] CoreLogStream.h 不能包在 __APPLE__ 里：PRIMAL_LOG_STREAM 在
+// add_material（L490/496）等非平台分支也使用，Windows 构建曾因此报
+// "Error 未声明 / PRIMAL_LOG_STREAM 找不到 / endl 不是 std 的成员"。
+// 形态与 D3D12Buffer.cpp（本轮零日志错误）一致：仓库根相对路径。
+#include "Engine/Common/CoreLogStream.h"
+#if defined(__APPLE__)
+#include "Metal/MetalCore.h"
+#include "Graphics/RHI/Platforms/Metal/MetalDevice.h"
+#endif
+
+// === Phase 1 Sub-step 1.2.6': Renderer.cpp = 旧 platform_interface 转发层 ===
+// 整个 Renderer.cpp 的 forwarding 逻辑（gfx.surface.create / gfx.light.set_parameter / ...）
+// 都通过静态 platform_interface gfx{} 变量做后端分发。这条路径已被 RHI device path
+// （initialize_with_device + bind_rhi_device_to_legacy + initialize(metal)）替代，
+// 但 forwarding API 本身还是 public surface（Editor 和集成测试在用）。
+// 所以保留实现，只抑制整个 TU 的 deprecation 警告。Phase 2 会真正删除 gfx 分发路径。
+#ifdef __clang__
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 
 namespace primal::graphics
 {
@@ -10,16 +35,22 @@ namespace primal::graphics
 	{
 
 		// Defines where the compiled engine shaders file is located for each one of the supported APIs.
+		// Paths are resolved relative to the executable's directory at runtime by ContentLoader
+		// (see ContentLoaderMac.cpp read_file). Keep the bare filenames stable so the same
+		// compilation pipeline (TestPCGScatter / EngineTest) can produce the blob and have
+		// both standalone test executables and the Avalonia editor find it.
 		constexpr const char* engine_shader_paths[]
 		{
 			"./shaders/d3d12/shaders.bin",
-			"./shaders/vulkan/shaders.bin", 
-			"/Users/zhanyuanwei/Desktop/GameEngine_VulkanCPP/Darwin/Debug/shaders/metal/shaders.metallib", // "./shaders/metal/shaders.metallib"
-			// "./shaders/vulkan/shaders.bin", 
-			//etc
+			"./shaders/vulkan/shaders.bin",
+			"./shaders/metal/shaders.metallib",
 		};
 
 		platform_interface gfx{};
+
+		// === RHI 路径状态（新）===
+		// 与 platform_interface gfx{} 并存。initialize_with_device 后此非空。
+		rhi::RHIDeviceBase* g_rhiDevice{ nullptr };
 
 #ifndef PRIMAL_PLUS
 
@@ -33,9 +64,11 @@ namespace primal::graphics
 			case graphics_platform::vulkan_1:
 				vulkan::get_platform_interface(gfx);
 				break;
+#if defined(__APPLE__)
 			case graphics_platform::metal:
 				metal::get_platform_interface(gfx);
 				break;
+#endif
 			default:
 				return false;
 			}
@@ -59,7 +92,8 @@ namespace primal::graphics
 
 	void shutdown()
 	{
-		if(gfx.platform != (graphics_platform) - 1) gfx.shutdown();
+		if (gfx.shutdown) gfx.shutdown();
+		gfx = {};
 	}
 
 	const char* get_engine_shaders_path()
@@ -75,6 +109,16 @@ namespace primal::graphics
 	surface create_surface(platform::window window)
 	{
 		return gfx.surface.create(window);
+	}
+
+	surface create_external_surface(platform::window window)
+	{
+		return gfx.surface.create_external ? gfx.surface.create_external(window) : surface{};
+	}
+
+	void* get_surface_native_view(surface_id id)
+	{
+		return gfx.surface.get_native_view ? gfx.surface.get_native_view(id) : nullptr;
 	}
 
 	void remove_surface(surface_id id)
@@ -107,6 +151,16 @@ namespace primal::graphics
 		gfx.surface.render(_id, info);
 	}
 
+	u32 surface::blit_and_present(rhi::ResourceHandle src) const
+	{
+		assert(is_valid());
+		// gfx.surface.blit_and_present may be null on backends that don't
+		// implement Path B (e.g. D3D12/Vulkan stubs). Guard the deref so a
+		// missing impl degrades to a no-op return 0 instead of crashing.
+		if (!gfx.surface.blit_and_present) return 0;
+		return gfx.surface.blit_and_present(_id, src);
+	}
+
 	void create_light_set(u64 light_set_key)
 	{
 		gfx.light.create_light_set(light_set_key);
@@ -120,11 +174,13 @@ namespace primal::graphics
 #if defined(_MSC_VER)
 	light create_light(light_init_info info)
 	{
+		if (info.type >= light::rectangle) return {}; // Rectangles are ECS world lights.
 		return gfx.light.create(info);
 	}
 #elif defined(__clang__)
 	light create_light(light_init_info& info)
 	{
+		if (info.type >= light::rectangle) return {}; // Rectangles are ECS world lights.
 		return gfx.light.create(info);
 	}
 #endif
@@ -290,6 +346,12 @@ namespace primal::graphics
 		gfx.camera.set_parameter(_id, camera_parameter::far_z, &far_z, sizeof(far_z));
 	}
 
+	void camera::update() const
+	{
+		assert(is_valid());
+		gfx.camera.update(_id);
+	}
+
 	math::m4x4 camera::view() const
 	{
 		assert(is_valid());
@@ -404,43 +466,149 @@ namespace primal::graphics
 
 	id::id_type add_submesh(const u8 *& data)
 	{
+		assert(gfx.resources.add_submesh);
+		if (!gfx.resources.add_submesh) return id::invalid_id;
 		return gfx.resources.add_submesh(data);
 	}
 
 	void remove_submesh(id::id_type id)
 	{
-		gfx.resources.remove_submesh(id);
+		if (gfx.resources.remove_submesh) gfx.resources.remove_submesh(id);
 	}
 
 	id::id_type add_texture(const u8 *const data)
 	{
+		assert(gfx.resources.add_texture);
+		if (!gfx.resources.add_texture) return id::invalid_id;
 		return gfx.resources.add_texture(data);
 	}
 
 	void remove_texture(id::id_type id)
 	{
-		gfx.resources.remove_texture(id);
+		if (gfx.resources.remove_texture) gfx.resources.remove_texture(id);
 	}
 
 	id::id_type add_material(material_init_info info)
 	{
-		return gfx.resources.add_material(info);
+		// Editor windows can finish dispatching close callbacks while the
+		// graphics backend is already tearing down. Material creation is a
+		// fallible resource operation (callers handle invalid_id), so do not
+		// turn that lifecycle race into a process-wide SIGABRT in debug builds.
+		if (!gfx.resources.add_material) {
+			// [PassDebugView 排查] CreateDefaultMaterial invalid 根因定位：
+			// 区分"函数指针空（legacy gfx 未初始化）"与"实现返回 invalid"。
+			PRIMAL_LOG_STREAM(Error, "Render")
+				<< "[AddMaterialDiag] gfx.resources.add_material is NULL — legacy platform_interface 未初始化" << std::endl;
+			return id::invalid_id;
+		}
+		const id::id_type result{ gfx.resources.add_material(info) };
+		if (!id::is_valid(result)) {
+			PRIMAL_LOG_STREAM(Error, "Render")
+				<< "[AddMaterialDiag] platform add_material returned invalid (texture_count="
+				<< info.texture_count << ")" << std::endl;
+		}
+		return result;
 	}
 
 	void remove_material(id::id_type id)
 	{
-		gfx.resources.remove_material(id);
+		if (gfx.resources.remove_material) gfx.resources.remove_material(id);
 	}
 
 	id::id_type add_render_item(id::id_type entity_id, id::id_type geometry_content_id,
 		u32 material_count, const id::id_type *const material_ids)
 	{
+		assert(gfx.resources.add_render_item);
+		if (!gfx.resources.add_render_item) return id::invalid_id;
 		return gfx.resources.add_render_item(entity_id, geometry_content_id, material_count, material_ids);
 	}
 
 	void remove_render_item(id::id_type id)
 	{
-		gfx.resources.remove_render_item(id);
+		if (gfx.resources.remove_render_item) gfx.resources.remove_render_item(id);
+	}
+
+	// === RHI 路径入口实现（新）===
+	// 与 platform_interface 路径并存：UI 层通过 DeviceDesc.platform 决策，
+	// 引擎通过 RHIDeviceFactory 被动映射。详见 RHIDeviceFactory.h。
+	bool initialize_with_device(const rhi::DeviceDesc& desc)
+	{
+		if (g_rhiDevice) return false;
+		g_rhiDevice = rhi::CreateRHIDevice(desc);
+		return g_rhiDevice != nullptr;
+	}
+
+	void shutdown_rhi()
+	{
+		if (!g_rhiDevice) return;
+		rhi::DestroyRHIDevice(g_rhiDevice);
+		g_rhiDevice = nullptr;
+	}
+
+	bool is_rhi_initialized()
+	{
+		return g_rhiDevice != nullptr;
+	}
+
+	rhi::RHIDeviceBase* get_rhi_device()
+	{
+		return g_rhiDevice;
+	}
+
+	bool bind_rhi_device_to_legacy()
+	{
+		if (!g_rhiDevice) return false;
+
+		// Phase 4b: 按 RHI platform 分发。Metal 注入 metal::core;Vulkan/Dawn 走 RHI 直通,
+		// 不依赖 legacy core(legacy Engine/Graphics/Vulkan/ 是 dormant dead code)。
+		const auto platform = g_rhiDevice->GetPlatform();
+
+#if defined(__APPLE__)
+		if (platform == rhi::RHIPlatform::Metal) {
+			auto* metalDevice = dynamic_cast<rhi::MetalDevice*>(g_rhiDevice);
+			if (!metalDevice) return false;
+
+			MTL::Device* native = metalDevice->GetNativeDevice();
+			if (!native) return false;
+
+			metal::core::set_external_device(native);
+			return true;
+		}
+#endif
+#if defined(__APPLE__) || (defined(ENABLE_VULKAN) && ENABLE_VULKAN)
+		if (platform == rhi::RHIPlatform::Vulkan) {
+			// Entity cameras store CPU matrices and need no native graphics device.
+			gfx = {};
+			gfx.platform = graphics_platform::vulkan_1;
+			gfx.camera.create = metal::camera::create;
+			gfx.camera.remove = metal::camera::remove;
+			gfx.camera.set_parameter = metal::camera::set_parameter;
+			gfx.camera.get_parameter = metal::camera::get_parameter;
+			gfx.camera.update = metal::camera::update;
+			gfx.shutdown = metal::camera::shutdown;
+			return true;
+		}
+#endif
+#if defined(ENABLE_D3D12) && ENABLE_D3D12
+		if (platform == rhi::RHIPlatform::D3D12) {
+			// Self-contained RHI backend; entity cameras use the CPU camera registry.
+			gfx = {};
+			gfx.platform = graphics_platform::direct3d12;
+			gfx.camera.create = metal::camera::create;
+			gfx.camera.remove = metal::camera::remove;
+			gfx.camera.set_parameter = metal::camera::set_parameter;
+			gfx.camera.get_parameter = metal::camera::get_parameter;
+			gfx.camera.update = metal::camera::update;
+			gfx.shutdown = metal::camera::shutdown;
+			return true;
+		}
+#endif
+		if (platform == rhi::RHIPlatform::Dawn) {
+			// RHI 直通路径 — 所有渲染走 rhi::*Device,不经 legacy core。
+			return true;
+		}
+
+		return false;
 	}
 
 }

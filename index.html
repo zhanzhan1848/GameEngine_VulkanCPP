@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Primal Engine 在线演示 — C++20 / Vulkan / WebGPU 游戏引擎 · DDGI 全局光照 · 实时流体 · WFC 程序化生成</title>
+  <meta name="description" content="Primal Engine 在线演示：C++20 自研游戏引擎，一套渲染图管线跨 Vulkan / Metal / D3D12 / WebGPU 四后端。浏览器直接试玩 DDGI 全局光照渲染、WebGL 2 实时流体模拟与 WFC 程序化地牢生成，无需安装任何插件。">
+  <link rel="canonical" href="https://zhanzhan1848.github.io/GameEngine_VulkanCPP/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Primal Engine">
+  <meta property="og:title" content="Primal Engine 在线演示 — C++20 / Vulkan / WebGPU 游戏引擎">
+  <meta property="og:description" content="浏览器直接试玩：DDGI 全局光照渲染、WebGL 2 实时流体模拟、WFC 程序化地牢生成。整套引擎核心编译为 WebAssembly 运行在你的浏览器里。">
+  <meta property="og:url" content="https://zhanzhan1848.github.io/GameEngine_VulkanCPP/">
+  <meta property="og:image" content="https://zhanzhan1848.github.io/GameEngine_VulkanCPP/og-image.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="637">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Primal Engine 在线演示 — C++20 / Vulkan / WebGPU 游戏引擎">
+  <meta name="twitter:description" content="浏览器直接试玩：DDGI 全局光照渲染、WebGL 2 实时流体模拟、WFC 程序化地牢生成。">
+  <meta name="twitter:image" content="https://zhanzhan1848.github.io/GameEngine_VulkanCPP/og-image.jpg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Primal Engine",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Windows, macOS, Linux, Web browser",
+        "description": "C++20 自研游戏引擎：渲染图驱动的 Vulkan / Metal / D3D12 / WebGPU 四后端 RHI，DDGI 全局光照，GPU-driven 剔除，体积雾，AI 原生 CLI/MCP 工具链。",
+        "url": "https://zhanzhan1848.github.io/GameEngine_VulkanCPP/",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+      },
+      {
+        "@type": "ItemList",
+        "name": "在线演示",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "WFC 程序化地牢生成（WebGPU）", "url": "https://zhanzhan1848.github.io/GameEngine_VulkanCPP/wfc.html" },
+          { "@type": "ListItem", "position": 2, "name": "WebGPU 实时渲染与 DDGI 全局光照（WASM）", "url": "https://zhanzhan1848.github.io/GameEngine_VulkanCPP/wasm.html" },
+          { "@type": "ListItem", "position": 3, "name": "WebGL 2 实时流体模拟", "url": "https://zhanzhan1848.github.io/GameEngine_VulkanCPP/fluid/index.html" }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #0f0f1a;
+      color: #e0e0e0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+    }
+
+    #tabs {
+      display: flex;
+      gap: 0;
+      background: #16162a;
+      border-bottom: 1px solid #2a2a4a;
+      padding: 0 16px;
+      flex-shrink: 0;
+    }
+
+    .tab {
+      padding: 12px 20px;
+      cursor: pointer;
+      color: #a9a9ba;
+      font: inherit;
+      background: transparent;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      transition: color 0.15s, border-color 0.15s;
+      user-select: none;
+    }
+
+    .tab:hover { color: #c0c0c0; }
+    .tab:focus-visible { outline: 2px solid #5cddeb; outline-offset: -3px; }
+    [hidden] { display: none !important; }
+    @media (max-width: 480px) { #tabs { padding: 0 3px; } .tab { padding: 11px 10px; } }
+
+    .tab.active {
+      color: #00d4ff;
+      border-bottom-color: #00d4ff;
+    }
+
+    #frame-wrap {
+      position: relative;
+      width: 100%;
+      height: calc(100vh - 47px);
+      min-height: 420px;
+      overflow: hidden;
+    }
+
+    #frame {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      display: block;
+    }
+
+    #switch-overlay {
+      position: absolute;
+      inset: 0;
+      background: #0f0f1a;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      transition: opacity 0.15s;
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    #switch-overlay.show {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .spinner {
+      width: 40px;
+      height: 40px;
+      border: 3px solid #2a2a4a;
+      border-top-color: #00d4ff;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    #fallback {
+      padding: 40px;
+      text-align: center;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    /* ---- 正文（SEO 内容区，位于演示区下方） ---- */
+    main {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 48px 24px 64px;
+      line-height: 1.75;
+      font-size: 15px;
+    }
+
+    main h1 {
+      font-size: 24px;
+      color: #ffffff;
+      margin-bottom: 8px;
+      line-height: 1.4;
+    }
+
+    main h1 small {
+      display: block;
+      font-size: 14px;
+      font-weight: 400;
+      color: #00d4ff;
+      margin-top: 6px;
+    }
+
+    main h2 {
+      font-size: 18px;
+      color: #ffffff;
+      margin: 40px 0 12px;
+    }
+
+    main h3 {
+      font-size: 16px;
+      color: #e8e8f2;
+      margin: 28px 0 8px;
+    }
+
+    main p { margin-bottom: 12px; color: #c9c9d6; }
+    main a { color: #00d4ff; text-decoration: none; }
+    main a:hover { text-decoration: underline; }
+
+    .features {
+      list-style: none;
+      margin: 16px 0 8px;
+    }
+
+    .features li {
+      padding: 6px 0 6px 22px;
+      position: relative;
+      color: #c9c9d6;
+    }
+
+    .features li::before {
+      content: "▸";
+      position: absolute;
+      left: 2px;
+      color: #00d4ff;
+    }
+
+    .demo-card {
+      border: 1px solid #2a2a4a;
+      border-radius: 10px;
+      padding: 20px 24px;
+      margin: 20px 0;
+      background: #141428;
+    }
+
+    .demo-card h2 {
+      margin: 0 0 10px;
+      font-size: 17px;
+    }
+
+    .demo-card h2 .tag {
+      font-size: 12px;
+      font-weight: 400;
+      color: #8888a5;
+      margin-left: 8px;
+    }
+
+    .demo-links { margin-top: 12px; }
+    .demo-links a { margin-right: 18px; }
+
+    footer {
+      margin-top: 48px;
+      padding-top: 20px;
+      border-top: 1px solid #2a2a4a;
+      color: #8888a5;
+      font-size: 13px;
+    }
+
+    footer p { margin-bottom: 6px; }
+
+    .keywords { color: #66667f; font-size: 12px; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <nav id="tabs" aria-label="引擎演示分类">
+    <button type="button" class="tab active" data-tab="wfc" data-src="wfc.html" aria-pressed="true">WFC 演示</button>
+    <button type="button" class="tab" data-tab="render" data-src="wasm.html" aria-pressed="false">基础渲染</button>
+    <button type="button" class="tab" data-tab="fluid" data-src="fluid/index.html" aria-pressed="false">流体模拟</button>
+  </nav>
+  <div id="frame-wrap">
+    <iframe id="frame" tabindex="0" title="引擎演示"></iframe>
+    <div id="fallback" role="status" hidden>此示例需要支持 WebGPU 的浏览器。也可以打开“流体模拟”查看 WebGL 2 实时示例。</div>
+    <div id="switch-overlay" aria-hidden="true"><div class="spinner"></div></div>
+  </div>
+
+  <main>
+    <h1>Primal Engine 在线演示
+      <small>C++20 自研游戏引擎 · 一套渲染图跨 Vulkan / Metal / D3D12 / WebGPU 四后端</small>
+    </h1>
+    <p>本页所有演示都是 Primal Engine 引擎核心经 Emscripten 交叉编译为 WebAssembly 后、
+      在浏览器 WebGPU / WebGL 2 上运行的<strong>真实实时画面</strong>——不是录屏，不需要安装任何插件。
+      页面上方直接可玩，也可以通过每个演示的链接独立打开。</p>
+
+    <h2>引擎核心功能</h2>
+    <ul class="features">
+      <li><strong>渲染图（Render Graph）驱动的多后端 RHI</strong>：同一份高层管线代码运行在
+        Vulkan、Metal、Direct3D 12、WebGPU（Dawn）四种图形 API 上，特性差异由对等矩阵统一管理。</li>
+      <li><strong>GPU-driven 渲染管线</strong>：多阶段 GPU 计算剔除 + DrawIndirect 提交，
+        实测可实时剔除 17000+ 动态点光源。</li>
+      <li><strong>全局光照（GI）</strong>：DDGI 动态漫反射全局光照探针体积 + 屏幕空间直接光注入，
+        辅以卡片化表面缓存（对标 Unreal Lumen 的思路）与探头辐射缓存 WRC。</li>
+      <li><strong>体积渲染</strong>：Froxel 体积雾 + 全局 SDF 遮挡 + VSM/PCSS 体积阴影。</li>
+      <li><strong>AI 原生工具链</strong>：<code>primal</code> CLI + MCP 桥——AI agent 可以离线驱动引擎完成
+        场景打包、网格烘焙、渲染测试与诊断，命令面即文档。</li>
+      <li><strong>生成式资产管线</strong>：glTF / GLB 导入，AI 生成模型 → 自动骨骼绑定与蒙皮 →
+        资产 cook 入库一条龙。</li>
+      <li><strong>完整引擎配套</strong>：Jolt 物理内核、Lua 脚本、GPU 粒子系统、
+        WFC 程序化生成、Avalonia 跨平台编辑器。</li>
+    </ul>
+
+    <h2>在线演示</h2>
+
+    <section class="demo-card" id="demo-wfc">
+      <h2>① WFC 程序化地牢生成<span class="tag">WebGPU · 浏览器实时求解</span></h2>
+      <p>Wave Function Collapse（波函数坍缩）程序化生成演示：在浏览器中实时求解 3D 地牢布局，
+        再交给引擎的 Dawn WebGPU 后端即时渲染。内置 Kenney 地牢 tile 资产集，
+        每种风格是一个可组合的 tile 源，支持「Compose」混合多种 tile 集生成更大变体。</p>
+      <p class="demo-links">
+        <a href="wfc.html">独立打开 WFC 演示 →</a>
+        <a href="#wfc">在上方演示区切换到 WFC</a>
+      </p>
+    </section>
+
+    <section class="demo-card" id="demo-render">
+      <h2>② WebGPU 实时渲染与 DDGI 全局光照<span class="tag">完整引擎 WASM 模块</span></h2>
+      <p>完整引擎核心编译为单个 WASM 模块：渲染图、DDGI 全局光照管线、资产加载全部在浏览器内运行，
+        渲染 Sponza 基准场景。这是引擎「四后端 RHI」架构的直接证明——
+        与桌面 Vulkan 版本共享同一套渲染图高层代码。需要 Chrome / Edge 等支持 WebGPU 的浏览器。</p>
+      <p class="demo-links">
+        <a href="wasm.html">独立打开 WebGPU 渲染演示 →</a>
+        <a href="#render">在上方演示区切换到基础渲染</a>
+      </p>
+    </section>
+
+    <section class="demo-card" id="demo-fluid">
+      <h2>③ WebGL 2 实时流体模拟<span class="tag">不依赖 WebGPU · 移动端可跑</span></h2>
+      <p>基于 WebGL 2 的实时流体求解器，提供爆炸、水流、拖尾爆发、集群辉光四个交互案例，
+        桌面与移动端浏览器均可运行。该页面在 CI 中经 headless Chrome 逐案例自动截图验证。</p>
+      <p class="demo-links">
+        <a href="fluid/index.html">独立打开流体模拟演示 →</a>
+        <a href="#fluid">在上方演示区切换到流体模拟</a>
+      </p>
+    </section>
+
+    <footer>
+      <p>Primal Engine 是开源项目，源码与构建说明见
+        <a href="https://github.com/zhanzhan1848/GameEngine_VulkanCPP">GitHub 仓库 zhanzhan1848/GameEngine_VulkanCPP</a>。</p>
+      <p class="keywords">关键词：C++20 游戏引擎 · Vulkan · WebGPU · WebAssembly / WASM · DDGI 全局光照 ·
+        Render Graph · GPU-driven culling · 体积雾 · 流体模拟 · 波函数坍缩 / WFC 程序化生成 · glTF · MCP · AI agent</p>
+    </footer>
+  </main>
+
+  <script>
+    (function() {
+      const tabs = Array.from(document.querySelectorAll('.tab'));
+      const frame = document.getElementById('frame');
+      const overlay = document.getElementById('switch-overlay');
+      const fallback = document.getElementById('fallback');
+      const readyTypes = {wfc: 'wfc-loaded', render: 'forward-loaded', fluid: 'fluid-loaded'};
+      let active = null, timer = null;
+      function hideOverlay() {
+        clearTimeout(timer); overlay.classList.remove('show');
+      }
+      function navigate() {
+        const tab = tabs.find(item => '#' + item.dataset.tab === location.hash) || tabs[0];
+        if (tab === active) return;
+        active = tab;
+        for (const item of tabs) {
+          item.classList.toggle('active', item === tab);
+          item.setAttribute('aria-pressed', String(item === tab));
+        }
+        hideOverlay();
+        const unsupported = tab.dataset.tab !== 'fluid' && !navigator.gpu;
+        fallback.hidden = !unsupported;
+        frame.hidden = unsupported;
+        frame.title = tab.textContent;
+        if (unsupported) { frame.src = 'about:blank'; return; }
+        overlay.classList.add('show');
+        timer = setTimeout(hideOverlay, 5000);
+        frame.src = tab.dataset.src;
+      }
+      for (const tab of tabs) {
+        tab.addEventListener('click', () => { location.hash = tab.dataset.tab; });
+      }
+      window.addEventListener('message', event => {
+        if (event.source !== frame.contentWindow || event.origin !== location.origin ||
+            event.data?.type !== readyTypes[active?.dataset.tab]) return;
+        hideOverlay();
+        if (active.dataset.tab !== 'fluid') frame.focus();
+      });
+      window.addEventListener('hashchange', () => {
+        const isTabHash = tabs.some(item => '#' + item.dataset.tab === location.hash);
+        navigate();
+        // 正文区的「在上方演示区切换」链接：切 tab 后滚回演示区
+        if (isTabHash) window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+      navigate();
+    })();
+  </script>
+</body>
+</html>

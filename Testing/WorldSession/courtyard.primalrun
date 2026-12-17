@@ -1,0 +1,8 @@
+# primal-runtime-scene v2
+scene "Courtyard"
+entity
+name "Player"
+identity p2
+cross_ref hall door
+script "courtyard.lua"
+end

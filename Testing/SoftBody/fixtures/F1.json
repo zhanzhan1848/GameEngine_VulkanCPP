@@ -1,0 +1,13 @@
+{
+  "area_density_kg_m2": 0.3,
+  "fixture_id": "F1",
+  "grid": {
+    "height_m": 1.2,
+    "nx": 33,
+    "ny": 25,
+    "width_m": 1.6
+  },
+  "rest_mass_kg": 0.576,
+  "triangle_count": 1536,
+  "vertex_count": 825
+}

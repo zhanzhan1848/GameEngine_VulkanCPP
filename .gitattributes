@@ -2,6 +2,8 @@
 # Set default behavior to automatically normalize line endings.
 ###############################################################################
 * text=auto
+Engine/Graphics/Vulkan/shaders/build_spv.sh text eol=lf
+Engine/Graphics/Vulkan/shaders/Forward/build_spv.sh text eol=lf
 
 ###############################################################################
 # Set default behavior for command prompt diff.
@@ -61,3 +63,8 @@
 #*.PDF   diff=astextplain
 #*.rtf   diff=astextplain
 #*.RTF   diff=astextplain
+
+moodycamel-ConcurrentQueue/** linguist-vendored
+astc-encoder/** linguist-vendored
+WebGPU/** linguist-vendored
+dawn/** linguist-vendored

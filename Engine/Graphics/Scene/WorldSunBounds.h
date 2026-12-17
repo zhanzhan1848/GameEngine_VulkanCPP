@@ -1,0 +1,18 @@
+#pragma once
+#include "Utilities/MathTypes.h"
+#include <array>
+#include <atomic>
+#include <span>
+#include <vector>
+
+namespace primal::graphics {
+namespace ray_geometry { struct SceneBVH; }
+// Five vec4s encode the sun basis, grid and optional table offsets, followed
+// by two corner-depth bounds per cell. The optional suffix holds cell ranges,
+// projected triangles, packed indices and the original instance/triangle IDs.
+// Empty or inconclusive data leaves visibility to the full scene query.
+using WorldSunBounds = std::vector<std::array<float, 4>>;
+WorldSunBounds BuildWorldSunBounds(const ray_geometry::SceneBVH& geometry,
+                                  std::span<const math::m4x4> transforms,
+                                  math::v3 towardSun, const std::atomic_bool* cancel=nullptr);
+}

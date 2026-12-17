@@ -1,0 +1,41 @@
+{
+  "SchemaVersion": 1,
+  "Guid": "55a771f4-42a4-5055-9a6c-7e87f3b420ab",
+  "Name": "Light Orb",
+  "Entities": [
+    {
+      "EntityGuid": "83615974-6f7c-595a-97bb-882a3fa25b9e",
+      "Name": "Light Orb",
+      "Components": [
+        {
+          "$type": "transform",
+          "Data": {
+            "ScaleX": 0.24,
+            "ScaleY": 0.24,
+            "ScaleZ": 0.24
+          }
+        },
+        {
+          "$type": "meshRenderer",
+          "Data": {
+            "BuiltinMesh": 1
+          }
+        },
+        {
+          "$type": "light",
+          "Data": {
+            "LightType": 1,
+            "Intensity": 90,
+            "Photometric": true,
+            "UseEntityMeshAsEmitter": true,
+            "Range": 6,
+            "ColorR": 0.12,
+            "ColorG": 0.62,
+            "ColorB": 1,
+            "CastShadow": true
+          }
+        }
+      ]
+    }
+  ]
+}

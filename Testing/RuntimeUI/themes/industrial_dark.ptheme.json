@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "name": "industrial_dark",
+  "tokens": {
+    "color.bg.panel": "#0E1218EE",
+    "color.fg.text": "#DCE3ECFF",
+    "color.accent": "#E8A020FF",
+    "color.ok": "#2A8F4AFF",
+    "color.chart": "#3CC8FFFF",
+    "font.size.body": "15",
+    "font.size.title": "18"
+  },
+  "roles": {
+    "Panel": { "background": "$color.bg.panel" },
+    "Flex": { "background": "$color.bg.panel" },
+    "Text": { "color": "$color.fg.text", "fontSize": "$font.size.body" },
+    "Button": { "background": "$color.accent", "color": "#0E1218FF" },
+    "StatusBadge": { "background": "$color.ok", "color": "$color.fg.text" },
+    "TextInput": { "background": "#161B22FF", "color": "$color.fg.text" },
+    "Gauge": { "background": "#161B22FF", "fill": "$color.accent" },
+    "LineChart": { "background": "#161B22FF", "color": "$color.chart" }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "stage": "SB5",
+  "kind": "cpu_volume_evidence_rollup",
+  "required_ctests": [
+    "UnitSoftBodyVolumeV01",
+    "UnitSoftBodyVolumePressure",
+    "UnitSoftBodyVolumeV02"
+  ],
+  "required_acceptance_ids": ["V01", "V02"],
+  "deferred_to_sb2g": ["V03"],
+  "forbidden_device_labels": ["swiftshader", "llvmpipe", "software"]
+}
