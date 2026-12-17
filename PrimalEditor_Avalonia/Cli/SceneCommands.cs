@@ -100,10 +100,9 @@ public sealed class SceneCommands
         var existing = worldEditor.Scenes.FirstOrDefault(s => s.Guid.Value == loaded.Guid.Value);
         if (existing != null)
         {
-            existing.Name = loaded.Name;
-            existing.Entities.Clear();
-            foreach (var entity in loaded.Entities) existing.Entities.Add(entity);
-            worldEditor.ActiveScene = existing;
+            Serializer.ApplyScenePayload(existing, loaded);
+            existing.ClearDirty();
+            worldEditor.ActivateScene(existing, reload: true);
             return new { loaded = true, activated = true, scene = DescribeScene(existing, created: false) };
         }
 

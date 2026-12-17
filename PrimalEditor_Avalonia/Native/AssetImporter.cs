@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using PrimalEditor_Avalonia.Common;
 
@@ -165,17 +166,8 @@ public static class AssetImporter
             // 失败即置败」的顺序，所有静态 glTF/FBX 导入都会被误报失败（既有行为
             // 回归）。先试 CookCharacter + 失败回退静态路径，静态导入的成败语义与
             // 产物保持不变，骨骼文件则一次拿到骨骼版 .mesh + .skel/.anims。
-            var cookedByCharacter = false;
-            var extension = Path.GetExtension(destPath);
-            if (extension.Equals(".glb", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".gltf", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".fbx", StringComparison.OrdinalIgnoreCase))
-            {
-                // 输出前缀 = cookedPath 去扩展名（产物落源文件旁：<stem>.mesh/.skel/.anims/...）。
-                var outputPrefix = Path.ChangeExtension(cookedPath, null);
-                cookedByCharacter = await Task.Run(() => NativeEngineBridge.CookCharacter(destPath, outputPrefix));
-                ApplyCharacterCookReport(asset, outputPrefix);
-            }
+            var cookedByCharacter = await TryCookCharacterAsync(
+                destPath, Path.ChangeExtension(cookedPath, null), asset);
 
             if (!cookedByCharacter)
             {
@@ -224,6 +216,22 @@ public static class AssetImporter
         }
 
         return asset;
+    }
+
+    internal static async Task<bool> TryCookCharacterAsync(string sourcePath, string outputPrefix,
+        ImportedAsset asset, CancellationToken cancellationToken = default, string? extractionRoot = null)
+    {
+        var extension = Path.GetExtension(sourcePath);
+        if (!extension.Equals(".glb", StringComparison.OrdinalIgnoreCase) &&
+            !extension.Equals(".gltf", StringComparison.OrdinalIgnoreCase) &&
+            !extension.Equals(".fbx", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var cooked = await Task.Run(
+            () => NativeEngineBridge.CookCharacter(sourcePath, outputPrefix, extractionRoot), cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        ApplyCharacterCookReport(asset, outputPrefix);
+        return cooked;
     }
 
     /// <summary>

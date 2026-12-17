@@ -138,6 +138,7 @@ TestResult TestLateMeshRegistration(bool baked) {
         asset.meshlet_vertices = std::move(generated.meshlet_vertices);
         asset.meshlet_triangles = std::move(generated.meshlet_triangles);
     }
+    auto replacementAsset = asset;
     const auto registered = content::register_mesh_asset(asset);
     const u32 expected = baked ? 3u : 2u;
     const auto verify = [&]() {
@@ -161,6 +162,21 @@ TestResult TestLateMeshRegistration(bool baked) {
         manager.ReleaseGeometryRef(geometry);
         manager.ReleaseGeometryRef(geometry);
         TEST_ASSERT(!manager.GetOrCreateGeometryView(geometry), "Final release forbids resurrection");
+        content::destroy_resource(geometry, content::asset_type::mesh);
+        manager.AddGeometryRef(geometry);
+        TEST_ASSERT(!manager.GetOrCreateGeometryView(geometry), "An unbound ID cannot reopen a retired resource");
+
+        const auto replacement = content::register_mesh_asset(replacementAsset);
+        TEST_ASSERT_EQ(geometry, replacement, "Replacement must reuse the retired ID");
+        TEST_ASSERT(!manager.GetOrCreateGeometryView(geometry), "A stale lookup cannot claim the replacement");
+        manager.AddGeometryRef(replacement);
+        manager.AddGeometryRef(replacement);
+        const auto rebound = manager.GetOrCreateGeometryView(replacement);
+        TEST_ASSERT(rebound && rebound->asset_resolved, "A new owner can resolve a reused ID");
+        manager.ReleaseGeometryRef(replacement);
+        TEST_ASSERT(manager.GetOrCreateGeometryView(replacement), "References acquired before resolution are counted");
+        manager.ReleaseGeometryRef(replacement);
+        TEST_ASSERT(!manager.GetOrCreateGeometryView(replacement), "The replacement retires after its last reference");
         return TestResult::Passed;
     };
     const auto result = verify();

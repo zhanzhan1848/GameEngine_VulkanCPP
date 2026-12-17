@@ -90,9 +90,8 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
         }
         Directory.CreateDirectory(assetDir);
 
-        var pod = settings.ToPOD();
-        var cookError = await Task.Run(() => NativeEngineBridge.CookMeshToDisk(request.SourcePath, cookedPath, ref pod), ct);
-        if (cookError != null || !File.Exists(sidecarPath))
+        var cookError = await CookModelAsync(request.SourcePath, cookedPath, settings, ct);
+        if (cookError != null)
         {
             return new ImportedAsset
             {
@@ -100,16 +99,8 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
                 DestinationPath = sidecarPath,
                 Type = AssetType.Model,
                 Success = false,
-                ErrorMessage = cookError ?? $"ContentTools did not write '{sidecarPath}'.",
+                ErrorMessage = cookError,
             };
-        }
-
-        if (pod.ValidationErrors > 0 || pod.ValidationWarnings > 0)
-        {
-            Logger.Warning(
-                $"Mesh import: {Path.GetFileName(request.SourcePath)} cooked with " +
-                $"{pod.ValidationErrors} validation errors and {pod.ValidationWarnings} warnings " +
-                $"(meshes={pod.MeshCount}, meshlets={pod.MeshletCount}).");
         }
 
         // The cooked .mesh material header references textures by the paths
@@ -202,6 +193,27 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
         };
     }
 
+    internal static async Task<string?> CookModelAsync(string sourcePath, string cookedPath,
+        GeometryImportSettings settings, CancellationToken ct, string? extractionRoot = null)
+    {
+        var pod = settings.ToPOD();
+        var error = await Task.Run(
+            () => NativeEngineBridge.CookMeshToDisk(sourcePath, cookedPath, ref pod, extractionRoot), ct);
+        ct.ThrowIfCancellationRequested();
+        if (error != null) return error;
+
+        var sidecarPath = Path.ChangeExtension(cookedPath, ".model.json");
+        if (!File.Exists(sidecarPath)) return $"ContentTools did not write '{sidecarPath}'.";
+        if (pod.ValidationErrors > 0 || pod.ValidationWarnings > 0)
+        {
+            Logger.Warning(
+                $"Mesh import: {Path.GetFileName(sourcePath)} cooked with " +
+                $"{pod.ValidationErrors} validation errors and {pod.ValidationWarnings} warnings " +
+                $"(meshes={pod.MeshCount}, meshlets={pod.MeshletCount}).");
+        }
+        return null;
+    }
+
     // Directory (relative to the mesh) that receives the cooked .texture
     // assets for this model. ForwardSceneRenderer additionally probes this
     // subdir for RAW texture files when loading EngineTest-style assets.
@@ -214,7 +226,7 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
     // internal：AiAssetCommands 的骨骼导入路径（AssetImporter.ImportAsync 的
     // CookCharacter 分支）复用它补齐纹理 cook + 默认材质，不复制实现。
     internal static IReadOnlyDictionary<string, string> CookReferencedTextures(
-        string sourcePath, string destinationDir, string sourceStem, string sidecarPath)
+        string sourcePath, string destinationDir, string sourceStem, string sidecarPath, string? extractionRoot = null)
     {
         var cookedByRef = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -276,7 +288,10 @@ public sealed class MeshImporterPlugin : IAssetImporterPlugin
         {
             if (cookedByRef.ContainsKey(reference)) continue; // dedupe; first role wins
 
-            var sourceFile = FindTextureFile(sourceDir, reference);
+            var sourceFile = extractionRoot != null &&
+                reference.StartsWith(sourceStem + "_extracted/", StringComparison.Ordinal)
+                ? FindTextureFile(extractionRoot, reference) ?? FindTextureFile(sourceDir, reference)
+                : FindTextureFile(sourceDir, reference);
             if (sourceFile == null)
             {
                 ++missing;

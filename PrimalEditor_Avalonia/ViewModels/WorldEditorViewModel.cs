@@ -558,49 +558,39 @@ public class WorldEditorViewModel : Document, ISceneEntityContext, IDeferredCont
     public Scene? ActiveScene
     {
         get => _activeScene;
-        set
+        set => ActivateScene(value);
+    }
+
+    internal void ActivateScene(Scene? scene, bool reload = false)
+    {
+        if (ReferenceEquals(_activeScene, scene) && !reload) return;
+
+        SceneSynchronizer.Teardown();
+        if (_activeScene != null)
+            _activeScene.PropertyChanged -= OnActiveScenePropertyChanged;
+        _activeScene = scene;
+        SetHierarchyError(string.Empty);
+        if (scene != null)
+            scene.PropertyChanged += OnActiveScenePropertyChanged;
+
+        SelectedEntities = System.Array.Empty<GameEntity>();
+        _allEntities.Clear();
+        Entities.Clear();
+        if (scene != null)
         {
-            if (_activeScene != value)
+            foreach (var entity in scene.Entities)
             {
-                // Single sync path: SceneRuntimeSynchronizer. Earlier
-                // iterations also called EngineSync.PushScene and
-                // LoadEntitiesAsync here, but those duplicated the
-                // creation of native entities (one engine entity per
-                // C# GameEntity x2) and left ghost IDs behind on
-                // teardown. Anything that needs the legacy
-                // CreateGameEntity path should call those APIs
-                // explicitly during creation, never from a scene-swap.
-                SceneSynchronizer.Teardown();
-                if (_activeScene != null)
-                    _activeScene.PropertyChanged -= OnActiveScenePropertyChanged;
-                _activeScene = value;
-                SetHierarchyError(string.Empty);
-                if (_activeScene != null)
-                    _activeScene.PropertyChanged += OnActiveScenePropertyChanged;
-                SelectedEntities = System.Array.Empty<GameEntity>();
-                _allEntities.Clear();
-                Entities.Clear();
-                if (_activeScene != null)
-                {
-                    foreach (var entity in _activeScene.Entities)
-                    {
-                        _allEntities.Add(entity);
-                        Entities.Add(entity);
-                    }
-                    if (NativeEngineBridge.IsLoaded)
-                    {
-                        SceneSynchronizer.Sync(_activeScene);
-                        ApplyActiveSceneLightmapToNative();
-                    }
-                    SceneEnvironmentViewModel.Attach(_activeScene.Environment);
-                }
-                else
-                {
-                    SceneEnvironmentViewModel.Attach(null);
-                }
-                OnPropertyChanged(nameof(ActiveScene));
+                _allEntities.Add(entity);
+                Entities.Add(entity);
+            }
+            if (NativeEngineBridge.IsLoaded)
+            {
+                SceneSynchronizer.Sync(scene);
+                ApplyActiveSceneLightmapToNative();
             }
         }
+        SceneEnvironmentViewModel.Attach(scene?.Environment);
+        OnPropertyChanged(nameof(ActiveScene));
     }
 
     internal RuntimeEntityMap RuntimeEntityMap { get; } = new();

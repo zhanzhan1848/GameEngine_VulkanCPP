@@ -58,6 +58,26 @@ public sealed class TaskRegistryTests
         Assert.False(TaskRegistry.TryCancel(task.Id, out var reason));
         Assert.Equal(1, cancelled);
         Assert.Contains("已结束", reason);
+        var finished = task.FinishedAtUtc;
+        Assert.False(TaskRegistry.TryBeginCommit(task));
+        TaskRegistry.Complete(task, false, "late worker completion");
+        Assert.Equal(TaskRegistry.TaskState.Cancelled, task.State);
+        Assert.Equal(finished, task.FinishedAtUtc);
+        Assert.Null(task.Error);
+    }
+
+    [Fact]
+    public void PublicationCommit_RejectsLateCancellation()
+    {
+        var cancelled = false;
+        var task = TaskRegistry.Submit("asset-import", "publish", cancel: () => cancelled = true);
+
+        Assert.True(TaskRegistry.TryBeginCommit(task));
+        Assert.False(task.Cancellable);
+        Assert.False(TaskRegistry.TryCancel(task.Id, out _));
+        Assert.False(cancelled);
+        TaskRegistry.Complete(task, true);
+        Assert.Equal(TaskRegistry.TaskState.Succeeded, task.State);
     }
 
     [Fact]

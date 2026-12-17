@@ -8,6 +8,19 @@ namespace primal::tools
 {
     struct scene;
     struct scene_data;
+
+    // A model cook can extract embedded images alongside its staged output
+    // while keeping the original input directory for external dependencies.
+    class ScopedGltfExtractionRoot
+    {
+    public:
+        explicit ScopedGltfExtractionRoot(const char* root);
+        ~ScopedGltfExtractionRoot();
+        ScopedGltfExtractionRoot(const ScopedGltfExtractionRoot&) = delete;
+        ScopedGltfExtractionRoot& operator=(const ScopedGltfExtractionRoot&) = delete;
+    private:
+        const char* previous_;
+    };
     // NOTE: progression lives in the GLOBAL namespace (ToolsCommon.h), which
     // this header already includes — do not forward-declare it here or the
     // incomplete local declaration shadows the complete global class.

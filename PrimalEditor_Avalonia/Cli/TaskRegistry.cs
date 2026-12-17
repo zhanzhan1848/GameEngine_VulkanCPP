@@ -102,10 +102,22 @@ public static class TaskRegistry
         lock (Gate) return Tasks.ToArray();
     }
 
+    /// <summary>Seals the publication boundary against a concurrent cancellation.</summary>
+    internal static bool TryBeginCommit(TaskRecord task)
+    {
+        lock (Gate)
+        {
+            if (task.State != TaskState.Running) return false;
+            task.CancelCallback = null;
+            return true;
+        }
+    }
+
     public static void Complete(TaskRecord task, bool success, string? error = null)
     {
         lock (Gate)
         {
+            if (task.State != TaskState.Running) return;
             task.State = success ? TaskState.Succeeded : TaskState.Failed;
             task.Error = error;
             task.FinishedAtUtc = DateTime.UtcNow;

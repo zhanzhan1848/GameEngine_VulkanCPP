@@ -26,6 +26,20 @@
 
 namespace primal::tools
 {
+    namespace {
+        thread_local const char* model_extraction_root = nullptr;
+    }
+
+    ScopedGltfExtractionRoot::ScopedGltfExtractionRoot(const char* root)
+        : previous_(model_extraction_root)
+    {
+        model_extraction_root = root;
+    }
+
+    ScopedGltfExtractionRoot::~ScopedGltfExtractionRoot() {
+        model_extraction_root = previous_;
+    }
+
 	namespace
 	{
 		// ---------------------------------------------------------------------------
@@ -718,6 +732,11 @@ namespace primal::tools
 			if (!extract_dir_ready)
 			{
 				std::string preferred{ source_dir };
+				if (model_extraction_root) {
+					preferred = model_extraction_root;
+					if (preferred.empty()) return {};
+					if (preferred.back() != '/' && preferred.back() != '\\') preferred.push_back('/');
+				}
 				preferred.append(stem).append("_extracted");
 				if ((dir_exists(preferred) || make_dir(preferred)) && write_probe(preferred))
 				{
@@ -726,6 +745,7 @@ namespace primal::tools
 				}
 				else
 				{
+					if (model_extraction_root) return {};
 					const char* tmp{ std::getenv("TMPDIR") };
 					extract_dir = (tmp && *tmp) ? std::string{ tmp } : std::string{ "/tmp" };
 					if (extract_dir.back() != '/') extract_dir.push_back('/');

@@ -121,9 +121,9 @@ NaniteRuntimeResource* NaniteResourceManager::GetOrCreateResourceLocked(id::id_t
     auto resource = NaniteRuntimeResource::Create(geometry_id);
     ResolveGeometryLocked(*resource);
     auto* ptr = resource.get();
-    resource->ref_count.store(1, std::memory_order_relaxed);
+    const u32 references = ref_counts_.try_emplace(geometry_id, 1).first->second;
+    resource->ref_count.store(references, std::memory_order_relaxed);
     resources_[geometry_id] = std::move(resource);
-    ref_counts_[geometry_id] = 1;
     return ptr;
 }
 
@@ -215,46 +215,41 @@ void NaniteResourceManager::DestroyResource(NaniteRuntimeResource* resource) {
 }
 
 void NaniteResourceManager::AddGeometryRef(id::id_type geometry_id) {
-    if (geometry_id == id::invalid_id) {
-        return;
-    }
-    
+    if (geometry_id == id::invalid_id) return;
+
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    auto it = resources_.find(geometry_id);
-    if (it == resources_.end()) {
-        return;
+    if (!device_) return;
+
+    // Only an explicit owner may reopen a retired ID. Snapshot lookups
+    // can still arrive for the previous owner and must see it as retired.
+    if (const auto retired = destroyed_resources_.find(geometry_id); retired != destroyed_resources_.end()) {
+        if (content::get_rhi_mesh_id(geometry_id) == id::invalid_id) return;
+        destroyed_resources_.erase(retired);
     }
-    
-    it->second->AddRef();
-    ref_counts_[geometry_id]++;
+
+    ++ref_counts_[geometry_id];
+    if (const auto it = resources_.find(geometry_id); it != resources_.end())
+        it->second->AddRef();
 }
 
-
 void NaniteResourceManager::ReleaseGeometryRef(id::id_type geometry_id) {
-    if (geometry_id == id::invalid_id) {
-        return;
-    }
-    
+    if (geometry_id == id::invalid_id) return;
+
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    auto it = resources_.find(geometry_id);
-    if (it == resources_.end()) {
-        return;
+    const auto count = ref_counts_.find(geometry_id);
+    if (count == ref_counts_.end()) return;
+
+    const auto resource = resources_.find(geometry_id);
+    if (resource != resources_.end())
+        resource->second->ref_count.fetch_sub(1, std::memory_order_relaxed);
+    if (--count->second != 0) return;
+
+    if (resource != resources_.end()) {
+        DestroyResource(resource->second.get());
+        resources_.erase(resource);
     }
-    
-    if (ref_counts_[geometry_id] > 0) {
-        ref_counts_[geometry_id]--;
-        
-        it->second->ref_count.fetch_sub(1, std::memory_order_relaxed);
-        
-        if (ref_counts_[geometry_id] == 0) {
-            DestroyResource(it->second.get());
-            resources_.erase(it);
-            ref_counts_.erase(geometry_id);
-            destroyed_resources_.insert(geometry_id);
-        }
-    }
+    ref_counts_.erase(count);
+    destroyed_resources_.insert(geometry_id);
 }
 
 void NaniteResourceManager::RequestClusterResidency(id::id_type geometry_id, u32 cluster_index) {

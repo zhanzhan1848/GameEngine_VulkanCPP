@@ -2828,6 +2828,10 @@ public static class NativeEngineBridge
     [DllImport("ContentTools", EntryPoint = "CookCharacter", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern uint _CookCharacter(IntPtr input, IntPtr outputPrefix);
 
+    [DllImport("ContentTools", EntryPoint = "CookCharacterStaged", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint _CookCharacterStaged(IntPtr input, IntPtr outputPrefix,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string extractionRoot);
+
     [DllImport("ContentTools", EntryPoint = "CookMeshWithSettings", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern uint _CookMeshWithSettings(
         IntPtr input, IntPtr output,
@@ -2848,6 +2852,10 @@ public static class NativeEngineBridge
         IntPtr input,
         IntPtr output,
         ref AIAssetPipelineSettings settings);
+
+    [DllImport("ContentTools", EntryPoint = "CookMeshWithPipelineStaged", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint _CookMeshWithPipelineStaged(IntPtr input, IntPtr output,
+        ref AIAssetPipelineSettings settings, [MarshalAs(UnmanagedType.LPUTF8Str)] string extractionRoot);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct TextureCookResult
@@ -2983,15 +2991,27 @@ public static class NativeEngineBridge
     /// 结构化错误（静态网格会以 no_skeleton 被拒——属预期回退路径）。
     /// </summary>
     public static bool CookCharacter(string input, string outputPrefix)
+        => CookCharacter(input, outputPrefix, extractionRoot: null);
+
+    internal static bool CookCharacter(string input, string outputPrefix, string? extractionRoot)
     {
         if (!_isLoaded) return false;
+        var i = IntPtr.Zero;
+        var o = IntPtr.Zero;
         try
         {
-            var i = MarshalUtf8(input);
-            var o = MarshalUtf8(outputPrefix);
-            return _CookCharacter(i, o) != 0;
+            i = MarshalUtf8(input);
+            o = MarshalUtf8(outputPrefix);
+            return (extractionRoot == null
+                ? _CookCharacter(i, o)
+                : _CookCharacterStaged(i, o, extractionRoot)) != 0;
         }
         catch (Exception ex) { Logger.Error("CookCharacter failed", ex); return false; }
+        finally
+        {
+            Marshal.FreeHGlobal(i);
+            Marshal.FreeHGlobal(o);
+        }
     }
 
     public static bool CookMesh(string input, string output, GeometryImportSettings settings)
@@ -3023,7 +3043,8 @@ public static class NativeEngineBridge
     public static bool CookMeshWithPipeline(string input, string output, AIAssetPipelineSettings settings)
         => CookMeshToDisk(input, output, ref settings) == null;
 
-    internal static string? CookMeshToDisk(string input, string output, ref AIAssetPipelineSettings settings)
+    internal static string? CookMeshToDisk(string input, string output, ref AIAssetPipelineSettings settings,
+        string? extractionRoot = null)
     {
         // ContentTools cooks disk assets independently of the viewport/EngineDLL.
         var source = IntPtr.Zero;
@@ -3032,8 +3053,10 @@ public static class NativeEngineBridge
         {
             source = MarshalUtf8(input);
             destination = MarshalUtf8(output);
-            return _CookMeshWithPipeline(source, destination, ref settings) != 0
-                ? null : $"ContentTools could not cook '{input}'.";
+            var result = extractionRoot == null
+                ? _CookMeshWithPipeline(source, destination, ref settings)
+                : _CookMeshWithPipelineStaged(source, destination, ref settings, extractionRoot);
+            return result != 0 ? null : $"ContentTools could not cook '{input}'.";
         }
         catch (Exception ex)
         {

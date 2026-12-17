@@ -3869,6 +3869,23 @@ void StandardRenderPipeline::ShutdownLumenPasses() {
 // Per-frame Update
 // ============================================================================
 
+static void RefreshEditorVoxelizationResources(nanite::GlobalSDF& sdf, const RenderSceneSnapshot* snapshot) {
+    nanite::SDFVoxelizationResources resources{};
+    if (snapshot && snapshot->GetClusterRefCount()) {
+        const auto& draw = nanite::GPUDrivenDrawPipeline::Get();
+        resources.vertex_buffer = draw.GetGlobalVertexBuffer();
+        resources.meshlet_buffer = draw.GetGlobalMeshletBuffer();
+        resources.meshlet_vertices_buffer = draw.GetGlobalMeshletVerticesBuffer();
+        resources.meshlet_triangles_buffer = draw.GetGlobalMeshletTrianglesBuffer();
+        resources.cluster_map_buffer = draw.GetClusterMapBuffer();
+        resources.instance_data_buffer = draw.GetGlobalInstanceDataBuffer();
+        resources.num_instances = snapshot->GetInstanceCount();
+    }
+    // The previous frame's graph may have supplied geometry that was
+    // retired by this scene's snapshot update.
+    sdf.SetVoxelizationResources(resources);
+}
+
 bool StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view) {
     // === Phase 3: ECS Camera → RenderView 同步 ===
     // 在读 view.GetViewMatrix() 之前先让 ECS Camera 组件覆盖 RenderView 的矩阵。
@@ -3960,10 +3977,12 @@ bool StandardRenderPipeline::UpdatePerFrame(RenderScene& scene, RenderView& view
         camera_position_ = math::xyz(math::column(invView, 3));
     }
 
-    // Publish registered ECS transforms before extracting this frame's draw
-    // and shadow geometry. The legacy forward pass has its own later sync.
-    if (world_lights_enabled_ && !product_world_gi_ && !editor_mode_ && forward_renderer_ &&
+    // Both the forward editor and the render graph consume this snapshot.
+    // Publish legacy ECS changes before extraction, including the first
+    // frame after a scene reload or a pass-debug view switch.
+    if (!product_world_gi_ && forward_renderer_ &&
         (!static_entity_ids_.empty() || !pcg_entity_ids_.empty())) {
+        cpu_stall_audit::Scope phase("render.sync_scene");
         SyncEntitiesToRenderScene(scene);
         forward_renderer_->SetRenderScene(&scene);
     }
@@ -8298,21 +8317,8 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
     }
     if (world_lights_enabled_) RefreshLightingHistory();
 
-    // RG 路径（Nanite 快照）的实例来源：RegisterMeshEntity 注册的 static
-    // entities → RenderScene proxies。编辑器前向分支在下方自行同步；非前向
-    // 分支（deferred/pass view/截屏）必须在此同步，否则快照 0 实例、
-    // GBuffer 系 pass 视图全空（2026-09-20 pass view 排查）。
-    if (!editor_mode_ && !world_lights_enabled_ && !product_world_gi_ && (!static_entity_ids_.empty() || !pcg_entity_ids_.empty())) {
-        {cpu_stall_audit::Scope phase("render.sync_scene");SyncEntitiesToRenderScene(scene);}
-        forward_renderer_->SetRenderScene(&scene);
-    }
-
     // --- Editor mode: lightweight forward rendering ---
     if (editor_mode_ && forward_renderer_) {
-        // Sync entities to RenderScene
-        if (!static_entity_ids_.empty() || !pcg_entity_ids_.empty()) {
-            SyncEntitiesToRenderScene(scene);
-        }
         forward_renderer_->SetRenderScene(&scene);
         // Sync geometry entities for line overlay
         if (!geometry_entity_ids_.empty()) {
@@ -8326,6 +8332,7 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
         // the RenderWithCommandBuffer entrypoint used by TestPCGScatter.
         auto& gsdf = nanite::GlobalSDF::Get();
         if (pcg_sdf_readback_initialized_ && gsdf.IsInitialized() && gsdf.IsVoxelizationReady()) {
+            RefreshEditorVoxelizationResources(gsdf, scene_snapshot_.get());
             gsdf.DispatchVoxelization(cmd, 0, cbIdx);
         }
 
@@ -10388,10 +10395,6 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
             return;
         }
 
-        // Sync entities to RenderScene
-        if (!static_entity_ids_.empty() || !pcg_entity_ids_.empty()) {
-            SyncEntitiesToRenderScene(scene);
-        }
         forward_renderer_->SetRenderScene(&scene);
         // Sync geometry entities for line overlay
         if (!geometry_entity_ids_.empty()) {
@@ -10414,6 +10417,7 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
             ++s_guard_checks;
         }
         if (pcg_sdf_readback_initialized_ && gsdf.IsInitialized() && gsdf.IsVoxelizationReady()) {
+            RefreshEditorVoxelizationResources(gsdf, scene_snapshot_.get());
             gsdf.DispatchVoxelization(cmd, 0, cbIdx);
             pcg_sdf_readback_.IssueReadback(cmd, gsdf.GetCascade(0).sdf_texture);
         }

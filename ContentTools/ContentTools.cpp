@@ -889,3 +889,17 @@ EDITOR_INTERFACE u32 CookCharacter(const char* input, const char* output_prefix)
 	skeletal_import_result_clear(result);
 	return 1u;
 }
+
+
+EDITOR_INTERFACE u32 CookMeshWithPipelineStaged(const char* input, const char* output,
+                                                ai_asset_pipeline_params* params, const char* extraction_root)
+{
+    const primal::tools::ScopedGltfExtractionRoot extraction{ extraction_root };
+    return CookMeshWithPipeline(input, output, params);
+}
+
+EDITOR_INTERFACE u32 CookCharacterStaged(const char* input, const char* output_prefix, const char* extraction_root)
+{
+    const primal::tools::ScopedGltfExtractionRoot extraction{ extraction_root };
+    return CookCharacter(input, output_prefix);
+}

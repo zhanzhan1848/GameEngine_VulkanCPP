@@ -6,6 +6,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Threading;
@@ -459,80 +460,161 @@ public class AiAssetCommands
     // ------------------------------------------------------------------ //
 
     /// <summary>
-    /// 骨骼优先导入：先走 AssetImporter.ImportAsync（character-animation S1 的
-    /// CookCharacter-first 策略——glb/gltf/fbx 先 CookCharacter，成功产出
-    /// .mesh/.skel/.anims/.skel.report.json 并加载进运行时；失败回退静态
-    /// CookMesh）。骨骼路径成功时补齐 ImportAsync 不做的两步：纹理 cook +
-    /// 默认材质图（复用 MeshImporterPlugin.CookReferencedTextures /
-    /// CreateDefaultMaterial，不复制实现），并把 sidecar/mesh/skel/anims
-    /// 登记 task artifacts。骨骼 cook 失败或静态资产则回退 MeshImporterPlugin
-    /// 全链（cook→纹理→材质→sidecar），与既有静态行为逐字节一致。
-    /// 插件/导入器轮询循环要在 UI 线程泵 TickMainThreadJobs——经
-    /// TaskCompletionSource 弹回 UI 线程。返回 sidecar 路径。
+    /// Cook outside the watched Content tree. Only a task that reaches the
+    /// commit boundary can publish files or register assets in the project.
     /// </summary>
     private static async Task<string> ImportModelFileAsync(
         string sourcePath, string stem, TaskRegistry.TaskRecord task, CancellationToken ct)
     {
         var project = RequireProject();
-        var destDir = Path.Combine(project.ContentPath, "AiAssets", stem);
+        sourcePath = Path.GetFullPath(sourcePath);
+        var sourceName = Path.GetFileName(sourcePath);
+        var sourceStem = Path.GetFileNameWithoutExtension(sourceName);
+        var destination = Path.Combine(project.ContentPath, "AiAssets", stem);
+        var stagingRoot = Path.Combine(project.Path, ".Primal", $"asset-import-{Guid.NewGuid():N}");
+        var staged = Path.Combine(stagingRoot, "model");
+        var stagedMesh = Path.Combine(staged, sourceStem + ".mesh");
+        var stagedSidecar = Path.Combine(staged, sourceStem + ".model.json");
+        var settings = new GeometryImportSettings { EnableRepair = true };
 
-        TaskRegistry.ReportProgress(task, 0.95, "import: cook（骨骼优先 CookCharacter，回退静态）");
-        var characterAsset = await RunOnUiThreadAsync(() => AssetImporter.ImportAsync(
-            sourcePath, project.ContentPath, $"AiAssets/{stem}"));
-
-        if (characterAsset is { Success: true, SkeletonPath: not null })
+        try
         {
-            // 骨骼路径成功：ImportAsync 产物在 destDir 平铺（前缀 = <stem>）。
-            var prefix = Path.ChangeExtension(characterAsset.SkeletonPath, null);
-            var sidecarPath = prefix + ".model.json";
-            var copiedSource = characterAsset.DestinationPath; // ImportAsync 已把源文件复制进 destDir
-
-            if (File.Exists(sidecarPath))
+            ct.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(staged);
+            TaskRegistry.ReportProgress(task, 0.95, "import: cook（骨骼优先 CookCharacter，回退静态）");
+            var character = new ImportedAsset();
+            var skeletal = await AssetImporter.TryCookCharacterAsync(
+                sourcePath, Path.ChangeExtension(stagedMesh, null), character, ct, extractionRoot: staged)
+                && character.SkeletonPath != null;
+            if (skeletal)
             {
-                // 材质/纹理的 stem 必须与 .mesh/.skel 同名（=被 cook 的源文件名
-                // 而非导入名）——放置路径按网格 stem 找同级 <stem>.material.json
-                // 自动挂材质，错位即白模（2026-12-09 修复）。
-                var cookedStem = Path.GetFileNameWithoutExtension(copiedSource);
-                TaskRegistry.ReportProgress(task, 0.97, "import: textures + default material");
-                var settings = new GeometryImportSettings { EnableRepair = true };
-                var cooked = MeshImporterPlugin.CookReferencedTextures(
-                    copiedSource, destDir, cookedStem, sidecarPath);
-                MeshImporterPlugin.CreateDefaultMaterial(destDir, cookedStem, sidecarPath, cooked);
-                AssetImportSettingsStore.Save<GeometryImportSettings>(sidecarPath, settings);
-                AssetRegistry.Register(sidecarPath);
-                TaskRegistry.AddArtifact(task, sidecarPath, "sidecar");
-                var materialPath = MeshImporterPlugin.DefaultMaterialPath(destDir, cookedStem);
-                if (File.Exists(materialPath)) TaskRegistry.AddArtifact(task, materialPath, "material");
+                File.Copy(sourcePath, Path.Combine(staged, sourceName));
+            }
+            else
+            {
+                // A failed character cook can leave diagnostic or partial files.
+                Directory.Delete(staged, recursive: true);
+                Directory.CreateDirectory(staged);
+                var error = await MeshImporterPlugin.CookModelAsync(
+                    sourcePath, stagedMesh, settings, ct, extractionRoot: staged);
+                if (error != null) throw new InvalidOperationException($"mesh import failed: {error}");
             }
 
-            var meshPath = prefix + ".mesh";
-            if (File.Exists(meshPath)) TaskRegistry.AddArtifact(task, meshPath, "mesh");
-            TaskRegistry.AddArtifact(task, characterAsset.SkeletonPath, "skeleton");
-            if (!string.IsNullOrEmpty(characterAsset.ClipPath) && File.Exists(characterAsset.ClipPath))
-                TaskRegistry.AddArtifact(task, characterAsset.ClipPath, "animations");
-            TaskRegistry.ReportProgress(task, 1.0, "import: done (skeletal)");
-            return File.Exists(sidecarPath) ? sidecarPath : characterAsset.DestinationPath;
+            TaskRegistry.ReportProgress(task, 0.97, "import: textures + default material");
+            var textures = await Task.Run(() => MeshImporterPlugin.CookReferencedTextures(
+                sourcePath, staged, sourceStem, stagedSidecar, extractionRoot: staged), ct);
+            ct.ThrowIfCancellationRequested();
+
+            var finalDirectory = skeletal ? destination : Path.Combine(destination, sourceStem);
+            var finalSidecar = Path.Combine(finalDirectory, Path.GetFileName(stagedSidecar));
+            var finalMesh = Path.Combine(finalDirectory, Path.GetFileName(stagedMesh));
+            var sidecar = JsonNode.Parse(File.ReadAllText(stagedSidecar))?.AsObject()
+                ?? throw new InvalidDataException($"Unreadable cooked model: {sourceName}");
+            sidecar["mesh"] = finalMesh;
+            if (skeletal && !Path.GetExtension(sourcePath).Equals(".gltf", StringComparison.OrdinalIgnoreCase))
+                sidecar["source"] = Path.Combine(finalDirectory, sourceName);
+            File.WriteAllText(stagedSidecar, sidecar.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+
+            return await RunOnUiThreadAsync(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(project, RequireProject()))
+                    throw new InvalidOperationException("The project changed during the model import.");
+                if (!TaskRegistry.TryBeginCommit(task))
+                    throw new OperationCanceledException(ct);
+
+                // Seed the staged settings from the latest published metadata so a
+                // retry keeps the registered GUID and any existing references.
+                var existingMeta = AssetImportSettingsStore.SidecarPath(finalSidecar);
+                if (File.Exists(existingMeta))
+                    File.Copy(existingMeta, AssetImportSettingsStore.SidecarPath(stagedSidecar), overwrite: true);
+                if (!AssetImportSettingsStore.Save(stagedSidecar, settings))
+                    throw new IOException($"Cannot save model import settings: {finalSidecar}");
+
+                PublishModelFiles(staged, finalDirectory, stagingRoot + "-backup");
+
+                // The scene importer loads the published mesh on first use.
+                // Generate the material against the final project-relative texture paths.
+                var publishedTextures = textures.ToDictionary(
+                    item => item.Key, item => Path.Combine(finalDirectory, Path.GetRelativePath(staged, item.Value)),
+                    StringComparer.OrdinalIgnoreCase);
+                MeshImporterPlugin.CreateDefaultMaterial(finalDirectory, sourceStem, finalSidecar, publishedTextures);
+                AssetRegistry.Register(finalSidecar);
+                TaskRegistry.AddArtifact(task, finalSidecar, "sidecar");
+                TaskRegistry.AddArtifact(task, finalMesh, "mesh");
+                var material = MeshImporterPlugin.DefaultMaterialPath(finalDirectory, sourceStem);
+                if (File.Exists(material)) TaskRegistry.AddArtifact(task, material, "material");
+                if (skeletal)
+                {
+                    foreach (var (asset, kind) in new[] { (character.SkeletonPath, "skeleton"), (character.ClipPath, "animations") })
+                        if (asset != null) TaskRegistry.AddArtifact(task, Path.Combine(finalDirectory, Path.GetFileName(asset)), kind);
+                }
+                TaskRegistry.ReportProgress(task, 1.0, "import: done");
+                return Task.FromResult(finalSidecar);
+            });
+        }
+        finally
+        {
+            DeleteImportDirectory(stagingRoot);
+        }
+    }
+
+    private static void PublishModelFiles(string staged, string destination, string backupRoot)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        if (!Directory.Exists(destination))
+        {
+            Directory.Move(staged, destination);
+            return;
         }
 
-        // 静态资产 / 骨骼 cook 失败：插件全链（既有行为）。
-        var pluginSettings = new GeometryImportSettings { EnableRepair = true };
-        var plugin = new MeshImporterPlugin();
-        var asset = await RunOnUiThreadAsync(() => plugin.RunAsync(
-            new ImportRequest { SourcePath = sourcePath, DestinationDir = destDir, Settings = pluginSettings },
-            progress: null, ct));
-        if (!asset.Success || string.IsNullOrEmpty(asset.DestinationPath))
-            throw new InvalidOperationException($"mesh import failed: {asset.ErrorMessage ?? "unknown"}");
+        var published = new Stack<(string Target, string? Backup)>();
+        try
+        {
+            foreach (var source in Directory.GetFiles(staged, "*", SearchOption.AllDirectories))
+            {
+                var relative = Path.GetRelativePath(staged, source);
+                var target = Path.Combine(destination, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                if (File.Exists(target))
+                {
+                    // Keep existing cooked textures, matching the regular reimport.
+                    if (Path.GetExtension(target).Equals(".texture", StringComparison.OrdinalIgnoreCase)) continue;
+                    var backup = Path.Combine(backupRoot, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
+                    File.Replace(source, target, backup);
+                    published.Push((target, backup));
+                }
+                else
+                {
+                    File.Move(source, target);
+                    published.Push((target, null));
+                }
+            }
+        }
+        catch
+        {
+            foreach (var (target, backup) in published)
+            {
+                if (backup == null) File.Delete(target);
+                else File.Move(backup, target, overwrite: true);
+            }
+            DeleteImportDirectory(backupRoot);
+            throw;
+        }
+        DeleteImportDirectory(backupRoot);
+    }
 
-        AssetRegistry.Register(asset.DestinationPath);
-
-        TaskRegistry.AddArtifact(task, asset.DestinationPath, "sidecar");
-        var pluginMeshPath = ModelSidecar.SiblingMeshPath(asset.DestinationPath);
-        if (File.Exists(pluginMeshPath)) TaskRegistry.AddArtifact(task, pluginMeshPath, "mesh");
-        var pluginMaterialPath = MeshImporterPlugin.DefaultMaterialPath(
-            Path.GetDirectoryName(asset.DestinationPath)!, stem);
-        if (File.Exists(pluginMaterialPath)) TaskRegistry.AddArtifact(task, pluginMaterialPath, "material");
-        TaskRegistry.ReportProgress(task, 1.0, "import: done");
-        return asset.DestinationPath;
+    private static void DeleteImportDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warning($"Model import cleanup failed for '{path}': {ex.Message}");
+        }
     }
 
     /// <summary>UI 线程执行异步工作（插件/导入器的引擎轮询要在 UI 线程泵任务）。</summary>

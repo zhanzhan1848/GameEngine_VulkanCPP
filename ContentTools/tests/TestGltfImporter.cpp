@@ -12,6 +12,7 @@
 //   2. .gltf — external .bin buffer, data-URI image extraction.
 //   3. .glb  — extensionsRequired (Draco) is rejected, empty buffer.
 
+#include "AIAssetPipelineParams.h"
 #include "GltfImporter.h"
 #include "Geometry.h"
 #include "pipeline/SceneBlobReader.h"
@@ -28,6 +29,8 @@
 #include <vector>
 
 // ContentTools.cpp ABI (global scope, extern "C").
+extern "C" u32 CookMeshWithPipelineStaged(const char* input, const char* output,
+    ai_asset_pipeline_params* params, const char* extraction_root);
 extern "C" u32 WriteModelSidecar(const char* cooked_mesh_path, const char* sidecar_path);
 // ObjImporter.cpp ABI (defined inside primal::tools, extern "C" linkage).
 extern "C" void ImportObjAPI(const char* file, primal::tools::scene_data* data, void(*callback)(s32, s32));
@@ -299,6 +302,25 @@ int main()
 				      std::memcmp(bytes_on_disk.data(), kFakePng, sizeof(kFakePng)) == 0,
 				"extracted image bytes are verbatim");
 		}
+
+		const fs::path staged_source{ root / "staged_input.glb" };
+		const fs::path staged_output{ root / "staged_output" };
+		fs::copy_file(glb, staged_source, fs::copy_options::overwrite_existing);
+		fs::create_directory(staged_output);
+		ai_asset_pipeline_params params{};
+		params.legacy_smoothing_angle = 178.f;
+		params.legacy_calculate_normals = 1;
+		params.legacy_calculate_tangents = 1;
+		CHECK(CookMeshWithPipelineStaged(staged_source.string().c_str(),
+			(staged_output / "model.mesh").string().c_str(), &params, staged_output.string().c_str()) == 1,
+			"staged glb cook succeeds");
+		const auto staged_image = staged_output / "staged_input_extracted" / "embedded_0.png";
+		CHECK(fs::exists(staged_image) && read_text(staged_image) == read_text(extracted),
+			"staged embedded image retains its exact bytes");
+		CHECK(!fs::exists(root / "staged_input_extracted"),
+			"staged cook leaves the source directory untouched");
+		CHECK(read_text(staged_output / "model.model.json").find("staged_input_extracted/embedded_0.png") != std::string::npos,
+			"published mesh can resolve the staged image by a relative path");
 
 		std::free(data.buffer);
 	}
