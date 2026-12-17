@@ -898,6 +898,8 @@ jobs:
           # SEO：robots/sitemap 与 OG 分享图（og-image.jpg 被 index.html 的
           # og:image / twitter:image 以绝对 URL 引用，缺席只会让分享卡片无图，不红）
           cp robots.txt sitemap.xml og-image.jpg deploy/ 2>/dev/null || true
+          # Google Search Console HTML 文件验证（google*.html 通配，换验证码时无需再改这里）
+          cp google*.html deploy/ 2>/dev/null || true
           if [ -f wfc/shell.html ]; then
             cp wfc/shell.html deploy/wfc.html
           fi
