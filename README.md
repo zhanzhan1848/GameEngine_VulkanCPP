@@ -84,11 +84,14 @@ push to `dev`.
 
 ## Credits
 
-This project started from the **Primal+** codebase of
-[Primal Engine](https://github.com/TheGameEngineers/PrimalPlus) by
-**Arash Khatami**, built live on his YouTube channel
-[Game Engine Series](https://www.youtube.com/c/gameengineseries) (the
-*Game Engine Programming* series). This repository has since grown far beyond that
-foundation — Vulkan/Metal/D3D12/WebGPU render graph, Lumen-class GI, GPU-driven
-culling, AI-native tooling — but none of it would exist without that series.
-Thank you!
+This project started from the **Primal+** overlay
+([TheGameEngineers/PrimalPlus](https://github.com/TheGameEngineers/PrimalPlus)) —
+community platform/API code for **Primal Engine** by **Arash Khatami**. Primal
+Engine itself is built live on his YouTube channel
+[Game Engine Series](https://www.youtube.com/c/gameengineseries) in the
+*Game Engine Programming* series — the main source is not public, and the
+videos are where development happens. Since then the two lines have evolved in
+different directions: this repository grew into a full engine of its own —
+Vulkan/Metal/D3D12/WebGPU render graph, Lumen-class GI, GPU-driven culling,
+AI-native tooling — while upstream continues on its own path. None of this
+would exist without the original series. Thank you!

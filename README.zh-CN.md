@@ -80,9 +80,11 @@ WASM 演示由 Emscripten 构建，CI 在每次 push 到 `dev` 时自动部署�
 
 ## 致谢
 
-本项目起步自 **Arash Khatami** 的 [Primal Engine](https://github.com/TheGameEngineers/PrimalPlus)
-（Primal+）代码库——他在 YouTube 频道
-[Game Engine Series](https://www.youtube.com/c/gameengineseries)（*Game Engine Programming* 系列）
-中直播构建了整个引擎。本仓库已在那份底座上发展出远超原点的能力——Vulkan/Metal/D3D12/WebGPU
-渲染图、Lumen 级全局光照、GPU-driven 剔除、AI 原生工具链——但没有那个教程系列，
-这一切都不会存在。感谢原作者！
+本项目起步自 **Primal+** 覆盖层
+（[TheGameEngineers/PrimalPlus](https://github.com/TheGameEngineers/PrimalPlus)）——
+**Arash Khatami** 的 **Primal Engine** 的社区平台/API 扩展代码。Primal Engine 本体在他的
+YouTube 频道 [Game Engine Series](https://www.youtube.com/c/gameengineseries)
+（*Game Engine Programming* 系列）中直播构建——主源码并不公开，开发进展看视频更新。
+此后两条线各自演进、方向渐异：本仓库长成了一个拥有 Vulkan/Metal/D3D12/WebGPU 渲染图、
+Lumen 级全局光照、GPU-driven 剔除与 AI 原生工具链的完整引擎，上游则沿自己的路线继续前进。
+没有那个教程系列，这一切都不会存在——感谢原作者！
