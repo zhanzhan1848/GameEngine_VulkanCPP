@@ -12,7 +12,7 @@ WebAssembly——下面的演示都是在你浏览器里实时运行的。
 > 共 48 个 compute shader）+ 四 API RHI 对等矩阵 + Nanite 风格虚拟化几何 +
 > 稳定 C ABI 门面（约 320 个导出）+ WebGPU/WASM + MCP/CLI agent 接口。
 
-![Primal Engine — Vulkan 后端实时渲染 Sponza，17,000+ 可剔除动态点光源](og-image.jpg)
+![Primal Engine — Vulkan 后端动态 DDGI 全局光照渲染 Sponza 中庭](dynamic-ddgi-vulkan.jpg)
 
 ## 在线试玩——无需安装
 

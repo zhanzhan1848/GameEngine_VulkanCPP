@@ -13,7 +13,7 @@ cross-compiles to WebAssembly — the demos below run live in your browser.
 > Nanite-style virtualized geometry + stable C ABI facade (~320 exports) + WebGPU/WASM +
 > MCP/CLI agent interface.
 
-![Primal Engine — 17,000+ cullable dynamic lights in the Sponza scene, Vulkan backend](og-image.jpg)
+![Sponza courtyard — dynamic DDGI global illumination rendered by the Vulkan backend](dynamic-ddgi-vulkan.jpg)
 
 ## Play online — no install
 

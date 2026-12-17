@@ -435,6 +435,8 @@ EngineTest/shaders/d3d12/manifest.json
 !PrimalEditor_Avalonia/Assets/DefaultPlay/Hud*.png
 # gh-pages OG 分享图（index.html og:image 引用，CI wasm job 部署到 gh-pages）
 !og-image.jpg
+# README 首图：Vulkan 动态 DDGI 渲染 Sponza（源自 2026-11-26-windows-mode7 报告）
+!dynamic-ddgi-vulkan.jpg
 Testing/RuntimeUI/out/
 Testing/Temporary/
 
