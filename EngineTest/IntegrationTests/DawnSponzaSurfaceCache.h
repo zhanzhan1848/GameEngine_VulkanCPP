@@ -129,6 +129,11 @@ public:
     const std::vector<graphics::lumen::SurfaceCacheCard>& CardData()const{return cards_;}
     bool Ready()const{return ready_;}
     u32 OwnerCount()const{return u32(directory_.size());}
+    std::array<u32,2> OwnerCardRange(u32 owner) const {
+        if (owner >= directory_.size()) return {};
+        const auto& entry = directory_[owner];
+        return {entry._pad[0], entry._pad[1]};
+    }
     ResourceHandle Atlas(u32 i)const{return i<3?atlases_[i]:handles::INVALID_RESOURCE;}
     ResourceHandle Cards()const{return cardsBuffer_;}ResourceHandle Directory()const{return directoryBuffer_;}
     ResourceHandle GridOffsets()const{return ready_?generator_.GetGridOffsetsBuffer():handles::INVALID_RESOURCE;}

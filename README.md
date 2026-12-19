@@ -24,8 +24,9 @@ All demos are the real engine core compiled to WebAssembly, not video captures.
 | [WFC procedural dungeon](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/wfc.html) | Live Wave Function Collapse solving + instant rendering, Kenney dungeon tilesets, composable styles | WebGPU (Dawn) |
 | [WebGPU renderer + DDGI](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/wasm.html) | Sponza scene with the full render graph & GI pipeline in one WASM module | WebGPU (Dawn) + Emscripten |
 | [Real-time fluid](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/fluid/index.html) | Explosion / water / trail burst / cluster bloom interactive cases | WebGL 2 (mobile OK) |
+| [Sponza Play](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/#play) | Control the robot, change its lights, throw glowing orbs and push through moving curtains | WebGPU (Dawn) + Dynamic GI |
 
-The first two need a WebGPU-capable browser (Chrome / Edge 113+).
+WFC, the renderer and Sponza Play require a WebGPU-capable browser. In Sponza Play, move with WASD, drag to look around, jump with Space, cycle the lights with E and throw up to five orbs with Q.
 
 ## Highlights
 

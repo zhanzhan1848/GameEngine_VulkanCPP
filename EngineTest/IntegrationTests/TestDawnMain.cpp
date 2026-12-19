@@ -31,6 +31,23 @@ void main_loop() {
 int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
     std::cout << "=== Dawn WebGPU WASM ===" << std::endl;
 
+    if (EM_ASM_INT({ return !!window.primalPlay; })) {
+        static DawnSponzaRenderer play;
+        setenv("PRIMAL_TEST_MODEL", "SponzaTangentFrames.model", 1);
+        setenv("PRIMAL_DAWN_WORLD_GI", "1", 1);
+        setenv("PRIMAL_TONE_ADAPT", "0", 1);
+        setenv("PRIMAL_BLOOM_INTENSITY", "1", 1);
+        // Trace local visibility in the scene BVH. Avoid six extra Sponza
+        // raster passes for every moving point light on browser GPUs.
+        setenv("PRIMAL_LIGHT_SHADOW_PAGES", "0", 1);
+        play.EnablePlay();
+        if (!play.initialize()) {
+            EM_ASM({ window.primalPlay.fail("Sponza initialization failed. Check WebGPU and scene assets."); });
+            return 1;
+        }
+        emscripten_set_main_loop([] { play.run(); }, 0, true);
+    }
+
     if (EM_ASM_INT({ return new URLSearchParams(location.search).get("mode") === "12"; })) {
         const int tierCode = EM_ASM_INT({
             const t = new URLSearchParams(location.search).get("tier");

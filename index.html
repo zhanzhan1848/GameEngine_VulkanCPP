@@ -37,7 +37,8 @@
         "itemListElement": [
           { "@type": "ListItem", "position": 1, "name": "WFC 程序化地牢生成（WebGPU）", "url": "https://zhanzhan1848.github.io/GameEngine_VulkanCPP/wfc.html" },
           { "@type": "ListItem", "position": 2, "name": "WebGPU 实时渲染与 DDGI 全局光照（WASM）", "url": "https://zhanzhan1848.github.io/GameEngine_VulkanCPP/wasm.html" },
-          { "@type": "ListItem", "position": 3, "name": "WebGL 2 实时流体模拟", "url": "https://zhanzhan1848.github.io/GameEngine_VulkanCPP/fluid/index.html" }
+          { "@type": "ListItem", "position": 3, "name": "WebGL 2 实时流体模拟", "url": "https://zhanzhan1848.github.io/GameEngine_VulkanCPP/fluid/index.html" },
+          { "@type": "ListItem", "position": 4, "name": "引擎整合 · Sponza 机器人", "url": "https://zhanzhan1848.github.io/GameEngine_VulkanCPP/play.html" }
         ]
       }
     ]
@@ -55,6 +56,8 @@
 
     #tabs {
       display: flex;
+      overflow-x: auto;
+      white-space: nowrap;
       gap: 0;
       background: #16162a;
       border-bottom: 1px solid #2a2a4a;
@@ -77,7 +80,7 @@
     .tab:hover { color: #c0c0c0; }
     .tab:focus-visible { outline: 2px solid #5cddeb; outline-offset: -3px; }
     [hidden] { display: none !important; }
-    @media (max-width: 480px) { #tabs { padding: 0 3px; } .tab { padding: 11px 10px; } }
+    @media (max-width: 480px) { #tabs { padding: 0 3px; } .tab { padding: 12px 8px; font-size: 14px; } }
 
     .tab.active {
       color: #00d4ff;
@@ -236,6 +239,7 @@
     <button type="button" class="tab active" data-tab="wfc" data-src="wfc.html" aria-pressed="true">WFC 演示</button>
     <button type="button" class="tab" data-tab="render" data-src="wasm.html" aria-pressed="false">基础渲染</button>
     <button type="button" class="tab" data-tab="fluid" data-src="fluid/index.html" aria-pressed="false">流体模拟</button>
+    <button type="button" class="tab" data-tab="play" data-src="play.html" aria-pressed="false">引擎整合</button>
   </nav>
   <div id="frame-wrap">
     <iframe id="frame" tabindex="0" title="引擎演示"></iframe>
@@ -302,6 +306,15 @@
       </p>
     </section>
 
+    <section class="demo-card" id="demo-play">
+      <h2>④ 引擎整合 · Sponza 机器人<span class="tag">Dynamic GI</span></h2>
+      <p>从中庭出发，走进随风飘动的帷幕。切换机器人的灯光，或将彩色光球抛向拱廊，观察光线在石墙和地面之间的反弹。</p>
+      <p class="demo-links">
+        <a href="#play">在上方演示区切换</a>
+        <a href="play.html" target="_blank" rel="noopener">独立窗口打开 ↗</a>
+      </p>
+    </section>
+
     <footer>
       <p>Primal Engine 是开源项目，源码与构建说明见
         <a href="https://github.com/zhanzhan1848/GameEngine_VulkanCPP">GitHub 仓库 zhanzhan1848/GameEngine_VulkanCPP</a>。</p>
@@ -316,7 +329,7 @@
       const frame = document.getElementById('frame');
       const overlay = document.getElementById('switch-overlay');
       const fallback = document.getElementById('fallback');
-      const readyTypes = {wfc: 'wfc-loaded', render: 'forward-loaded', fluid: 'fluid-loaded'};
+      const readyTypes = {wfc: 'wfc-loaded', render: 'forward-loaded', fluid: 'fluid-loaded', play: 'play-loaded'};
       let active = null, timer = null;
       function hideOverlay() {
         clearTimeout(timer); overlay.classList.remove('show');
@@ -335,8 +348,10 @@
         frame.hidden = unsupported;
         frame.title = tab.textContent;
         if (unsupported) { frame.src = 'about:blank'; return; }
-        overlay.classList.add('show');
-        timer = setTimeout(hideOverlay, 5000);
+        if (tab.dataset.tab !== 'play') {
+          overlay.classList.add('show');
+          timer = setTimeout(hideOverlay, 5000);
+        }
         frame.src = tab.dataset.src;
       }
       for (const tab of tabs) {

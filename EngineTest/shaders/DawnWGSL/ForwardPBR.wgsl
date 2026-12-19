@@ -44,6 +44,7 @@ struct VSOutput {
     @location(2) normal: vec3<f32>,
     @location(3) tangent: vec3<f32>,
     @location(4) bitangent: vec3<f32>,
+    @location(5) @interpolate(flat) cloth: u32,
 };
 
 fn unpackNormal(packed: u32, colorTSign: u32) -> vec3<f32> {
@@ -70,8 +71,9 @@ fn unpackTangent(packed: u32, colorTSign: u32) -> vec3<f32> {
 }
 
 @vertex
-fn forward_pbr_vs(input: VSInput) -> VSOutput {
+fn forward_pbr_vs(input: VSInput, @builtin(instance_index) instance: u32) -> VSOutput {
     var output: VSOutput;
+    output.cloth = instance;
     let worldPos = modelData.model * vec4<f32>(input.position, 1.0);
     // Preserve the frozen vertex shader's world -> view -> projection order.
     let viewPos=viewData.viewMatrix * worldPos;
@@ -204,8 +206,32 @@ struct GatherPrepassOutput { @location(0) normal:vec4<f32>, @location(1) orm:vec
     return GatherPrepassOutput(vec4<f32>(materialNormal(input)*.5+.5,1),textureSampleLevel(ormMap,matSampler,input.uv,0));
 }
 struct EnvironmentPrepassOutput { @location(0) normal:vec4<f32>, @location(1) orm:vec4<f32>, @location(2) albedo:vec4<f32> }
-@fragment fn environment_prepass(input:VSOutput)->EnvironmentPrepassOutput {
+fn environmentMaterial(input:VSOutput)->EnvironmentPrepassOutput {
  return EnvironmentPrepassOutput(vec4<f32>(materialNormal(input)*.5+.5,1),textureSampleLevel(ormMap,matSampler,input.uv,0),vec4<f32>(clamp(materialAlbedo(input.uv).rgb,vec3<f32>(0),vec3<f32>(1)),1));
+}
+@fragment fn environment_prepass(input:VSOutput)->EnvironmentPrepassOutput {
+    return environmentMaterial(input);
+}
+
+// In Play the light table is bound in deferred shading. This prepass receives
+// the player pivot in the otherwise unused forward light colour slot.
+@fragment fn play_prepass(input:VSOutput)->EnvironmentPrepassOutput {
+    let material = environmentMaterial(input);
+    if (input.cloth != 0u) {
+        let toPlayer = lightData.color.xyz - viewData.cameraPos.xyz;
+        let toCloth = input.worldPos - viewData.cameraPos.xyz;
+        let t = dot(toCloth, toPlayer) / max(dot(toPlayer, toPlayer), .001);
+        if (t > 0. && t < 1.) {
+            // Fade only foreground fabric in the projected character capsule.
+            // Full cloth geometry is retained for simulation and the sun maps.
+            var delta = toCloth - t * toPlayer;
+            delta.y -= clamp(delta.y, -.78 * t, .65 * t);
+            let fade = 1. - smoothstep(.34*t + .07, .66*t + .16, length(delta));
+            let threshold = fract(52.982 * fract(dot(floor(input.clipPos.xy), vec2f(.06711, .00584))));
+            if (threshold < fade * .96) { discard; }
+        }
+    }
+    return material;
 }
 @group(0) @binding(7) var screenEnvironment:texture_2d<f32>;
 @group(0) @binding(8) var screenEnvironmentVisibility:texture_2d<f32>;

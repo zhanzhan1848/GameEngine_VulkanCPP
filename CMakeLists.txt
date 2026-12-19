@@ -66,7 +66,7 @@ endif()
 
 # Explicit macOS backend worktrees must not overwrite another tree's engine
 # archive or executable. Existing editor/CLI paths retain their defaults.
-option(PRIMAL_ISOLATED_OUTPUTS "Keep macOS build products or Windows integration test outputs inside the build tree" OFF)
+option(PRIMAL_ISOLATED_OUTPUTS "Keep macOS, WebAssembly or Windows integration test outputs inside the build tree" OFF)
 
 # Soft-body physics extension (Jolt CPU XPBD). Default OFF during validation so
 # rigid-body / character / clock baselines stay unchanged until a target enables it.
@@ -78,7 +78,7 @@ if(PRIMAL_IOS)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
     set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
-elseif(PRIMAL_ISOLATED_OUTPUTS AND APPLE)
+elseif(PRIMAL_ISOLATED_OUTPUTS AND (APPLE OR EMSCRIPTEN))
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
     set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>)
@@ -513,9 +513,8 @@ set(JPH_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 # EMSCRIPTEN/WASM 整块跳过：该 pin 的 Core.h 平台链把 __linux__ 判在 __EMSCRIPTEN__
 # 之前，而 emcc 默认定义 __linux__ → WASM 被识别成 Linux → CPU 链 #error
 # Unsupported CPU architecture（上游修法是 EMSCRIPTEN 提前，属子模块内部改动无法
-# 经主仓推送）。WASM demo 是渲染测试，物理整体不参与：Simulation 源同步在
-# Engine/CMakeLists.txt 里按 EMSCRIPTEN 排除，仓库不变量"Jolt 头只出现在
-# Simulation/ 内部"保证其余引擎代码自洽。
+# 经主仓推送）。Engine 在 WASM 下排除 Simulation，Sponza Play 仅单独编译
+# 无 Jolt 依赖的 SoftBodyCook，角色与光球复用场景 BVH。
 if(NOT EMSCRIPTEN)
 # R54（2026-11-22）：关闭 Jolt 自带的 Vulkan compute 后端——引擎只用 Jolt
 # 的 CPU 物理 API（全仓零引用 ComputeSystemVK），而该后端的 shader 编译
@@ -591,6 +590,10 @@ else()
         # for safety in case any other translation unit reads it directly.
         add_executable(TestDawnWASM
             EngineTest/IntegrationTests/TestDawnSponza.cpp
+            EngineTest/IntegrationTests/DawnPlayScene.cpp
+            EngineTest/IntegrationTests/DawnPlayWorld.cpp
+            EngineTest/IntegrationTests/DawnPlayRobot.cpp
+            Engine/Simulation/SoftBodyCook.cpp
             EngineTest/IntegrationTests/DawnSponzaShadowFit.cpp
             EngineTest/IntegrationTests/TestDawnMain.cpp
             EngineTest/IntegrationTests/TestDawnForwardRenderer.cpp
@@ -644,6 +647,12 @@ else()
             set_property(TARGET TestDawnWASM APPEND PROPERTY LINK_DEPENDS ${DAWN_WASM_SHADERS})
         endif()
         set_property(SOURCE EngineTest/IntegrationTests/TestDawnSponza.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math)
+        set_property(SOURCE
+            EngineTest/IntegrationTests/DawnPlayScene.cpp
+            EngineTest/IntegrationTests/DawnPlayWorld.cpp
+            EngineTest/IntegrationTests/DawnPlayRobot.cpp
+            Engine/Simulation/SoftBodyCook.cpp
+            APPEND PROPERTY COMPILE_OPTIONS -O3 -fno-fast-math)
         set_property(SOURCE EngineTest/IntegrationTests/DawnSponzaShadowFit.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
         file(GLOB DAWN_SPONZA_SHADERS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/EngineTest/shaders/DawnWGSL/*.wgsl")
         set_property(TARGET TestDawnWASM APPEND PROPERTY LINK_DEPENDS ${DAWN_SPONZA_SHADERS})
@@ -684,11 +693,13 @@ else()
         endif()
         file(APPEND "${MANIFEST_FILE}" "  ],\n};\n")
 
-        add_custom_command(TARGET TestDawnWASM POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${MANIFEST_FILE}" "${CMAKE_SOURCE_DIR}/wasm/wasm_manifest.js"
-            COMMENT "Copying WASM asset manifest"
-        )
+        if(NOT PRIMAL_ISOLATED_OUTPUTS)
+            add_custom_command(TARGET TestDawnWASM POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${MANIFEST_FILE}" "${CMAKE_SOURCE_DIR}/wasm/wasm_manifest.js"
+                COMMENT "Copying WASM asset manifest"
+            )
+        endif()
 
         # ============================================================================
         # TestKenneyTilePreviewWASM — WFC showcase WASM binary.
@@ -775,7 +786,11 @@ else()
         # iframe finds them at the relative path wfc/shell.html expects.
         # (--embed-file packages assets into the .wasm, so there's no .data.)
         # ============================================================================
-        set(WFC_DEPLOY_DIR "${CMAKE_SOURCE_DIR}/wfc")
+        if(PRIMAL_ISOLATED_OUTPUTS)
+            set(WFC_DEPLOY_DIR "${CMAKE_BINARY_DIR}/wfc")
+        else()
+            set(WFC_DEPLOY_DIR "${CMAKE_SOURCE_DIR}/wfc")
+        endif()
         file(MAKE_DIRECTORY "${WFC_DEPLOY_DIR}")
         add_custom_command(TARGET TestKenneyTilePreviewWASM POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different

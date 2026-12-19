@@ -32,6 +32,7 @@ public:
   }
   if(!cmd->End())return false;QueueSubmitInfo submit{};submit.cmdBuffer=handle;if(!device.Submit(submit)||!cmd->WaitForCompletion())return false;device.DestroyCommandBuffer(handle);ready_=true;return true;
  }
+ ResourceHandle Irradiance()const{return ready_?outputs_[1]:handles::INVALID_RESOURCE;}
  ResourceHandle Prefilter()const{return ready_?outputs_[2]:handles::INVALID_RESOURCE;}ResourceHandle BRDF()const{return ready_?outputs_[3]:handles::INVALID_RESOURCE;}u32 Mips()const{return ready_?mips_:0;}
  bool Save(const std::string& directory){
   if(!ready_)return false;std::filesystem::create_directories(directory);std::ofstream meta(directory+"/ibl.json");meta<<"{\"face_size\":"<<faceSize_<<",\"prefilter_size\":"<<config_.prefilter<<",\"mips\":"<<mips_<<",\"outputs\":[";bool first=true;

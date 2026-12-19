@@ -23,8 +23,9 @@ WebAssembly——下面的演示都是在你浏览器里实时运行的。
 | [WFC 程序化地牢生成](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/wfc.html) | 波函数坍缩实时求解 + 即时渲染，Kenney 地牢 tile 集，多风格可组合 | WebGPU (Dawn) |
 | [WebGPU 渲染 + DDGI 全局光照](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/wasm.html) | 完整渲染图与 GI 管线装进单个 WASM 模块渲染 Sponza | WebGPU (Dawn) + Emscripten |
 | [实时流体模拟](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/fluid/index.html) | 爆炸 / 水流 / 拖尾爆发 / 集群辉光四个交互案例 | WebGL 2（移动端可跑） |
+| [引擎整合 · Sponza 机器人](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/#play) | 第三人称控制机器人，切换灯光、抛出光球、推开随风摆动的布帘 | WebGPU (Dawn) + Dynamic GI |
 
-前两个需要支持 WebGPU 的浏览器（Chrome / Edge 113+）。
+WFC、基础渲染和引擎整合需要支持 WebGPU 的浏览器。进入引擎整合后，用 WASD 移动，拖动鼠标转动视角，空格跳跃，E 切换灯光，Q 投掷光球，每局最多五次。
 
 ## 核心特性
 

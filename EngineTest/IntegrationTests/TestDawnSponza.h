@@ -40,6 +40,9 @@
 #include "Engine/Graphics/RenderView.h"
 #include "Engine/Platform/Platform.h"
 #include <unordered_map>
+#ifdef __EMSCRIPTEN__
+namespace primal::tests::dawn_sponza { class DawnPlayScene; }
+#endif
 
 class DawnSponzaRenderer : public Test
 #ifdef __APPLE__
@@ -54,6 +57,7 @@ public:
     void shutdown() override;
 #ifdef __EMSCRIPTEN__
     void SetSunDirection(float yaw, float pitch);
+    void EnablePlay() { playEnabled_ = true; }
 #endif
 
 #ifdef __APPLE__
@@ -81,6 +85,10 @@ private:
     primal::tests::dawn_sponza::WorldLightsPipeline worldLightsPipeline_;
     std::vector<primal::graphics::RenderLight> worldLights_;
     bool worldGIEnabled_{false};
+    bool playEnabled_{false};
+#ifdef __EMSCRIPTEN__
+    std::unique_ptr<primal::tests::dawn_sponza::DawnPlayScene> play_;
+#endif
 
     // Device & Window
     primal::graphics::rhi::DawnDevice* device_{nullptr};

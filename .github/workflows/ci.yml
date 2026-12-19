@@ -778,10 +778,15 @@ jobs:
           git diff --exit-code -- wasm/dawn_assets_manifest.js
           node --test wasm/tests/dawn_asset_loader.test.cjs
 
-      - name: Set up Node for the fluid reference tests
+      - name: Set up Node for the browser demo tests
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Test the Sponza Play physics, cloth and character in WebAssembly
+        run: |
+          node --check wasm/play.js
+          bash wasm/tests/test-play.sh
 
       - name: Build and exercise the native fluid solvers in WebAssembly
         run: |
@@ -907,6 +912,10 @@ jobs:
             cp wasm/index.html deploy/wasm.html
           fi
           cp wasm/dawn_asset_loader.js wasm/dawn_assets_manifest.js wasm/package_loader.js deploy/
+          cp wasm/play.html wasm/play.css wasm/play.js wasm/robot/robot.play deploy/
+          test -s deploy/TestDawnWASM.js
+          test -s deploy/TestDawnWASM.wasm
+          test -s deploy/robot.play
           python3 scripts/generate_dawn_web_manifest.py
           cmp wasm/dawn_assets_manifest.js deploy/dawn_assets_manifest.js
           if [ -f build_wasm/wasm_manifest.js ]; then
