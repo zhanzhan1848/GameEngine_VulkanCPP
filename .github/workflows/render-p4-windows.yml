@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/render-p4-windows.yml'
       - 'Testing/DynamicGI/p4_native.py'
+      - 'Engine/Graphics/RHI/Platforms/Vulkan/VulkanCommandBuffer.cpp'
       - 'Engine/Graphics/RenderPipeline/Modules/WorldLightAudit.h'
       - 'Engine/Graphics/Scene/WorldLightGrid2.h'
       - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/Lumen/WorldLight*.hlsli'
