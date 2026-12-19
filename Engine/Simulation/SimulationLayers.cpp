@@ -4,6 +4,11 @@ namespace primal::simulation::layers {
 
 bool can_collide(u32 a, u32 b)
 {
+    if (a == kStaticDetail || b == kStaticDetail) {
+        if (a == kSoftBody || b == kSoftBody) return false;
+        if (a == kStaticDetail) a = kStatic;
+        if (b == kStaticDetail) b = kStatic;
+    }
     if (a == b) {
         // static-static / trigger-trigger 永不互碰；dynamic、debris 同层互碰
         return a == kDynamic || a == kDebris;
@@ -27,6 +32,7 @@ u32 broad_phase_layer_for(u32 object_layer)
 {
     switch (object_layer) {
         case kStatic:
+        case kStaticDetail:
         case kTrigger:
             return kBroadPhaseStatic;
         case kDynamic:

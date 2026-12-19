@@ -1,17 +1,17 @@
 #pragma once
 
-#include "Engine/Utilities/MathTypes.h"
+#include "Engine/Simulation/SimulationAPI.h"
 #include <array>
-#include <functional>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace primal::graphics::ray_geometry { struct MeshBLAS; }
 
 namespace primal::tests::dawn_sponza {
 
-// The web build excludes Jolt. Share the identity-transformed, immutable BVHs
-// already built by the Sponza renderer instead of loading a second collision mesh.
+// Owns the Play page's Engine/Simulation session. The drapes and rigid bodies
+// share this world and its clock. The renderer consumes published poses only.
 class DawnPlayWorld {
     using Vec = primal::math::v3;
 public:
@@ -35,33 +35,33 @@ public:
         std::array<Orb, kMaxOrbs> orbs{};
     };
 
-    void AddMesh(std::shared_ptr<const graphics::ray_geometry::MeshBLAS> mesh);
+    DawnPlayWorld() = default;
+    ~DawnPlayWorld();
+    DawnPlayWorld(const DawnPlayWorld&) = delete;
+    DawnPlayWorld& operator=(const DawnPlayWorld&) = delete;
+    void AddMesh(std::shared_ptr<const graphics::ray_geometry::MeshBLAS> mesh, std::string_view diffusePath = {});
+    // A restart preserves the static scene and existing soft-body handles.
     bool Start(u32 seed);
-    // Called per orb per physics step. Return true to apply the proposed
-    // contact separation and post-impact velocity in world coordinates.
-    using ClothContact = std::function<bool(Vec& position, Vec& velocity, float radius)>;
-    void Update(float seconds, const Input& input, const ClothContact& cloth = {});
+    bool Update(float seconds, const Input& input);
     const State& GetState() const { return state_; }
 
 private:
-    struct Hit {
-        float fraction{1};
-        Vec normal{};
-    };
-    // A vertical segment swept with a spherical radius. A sphere has span=0.
-    Hit Sweep(Vec bottom, float span, float radius, Vec delta) const;
-    bool Move(Vec& bottom, float span, float radius, Vec& velocity) const;
+    bool CreateScene();
+    bool ReadPoses();
     void AimCamera();
-    void Throw();
-    void Step(Vec intent, const ClothContact& cloth);
-    void SolveOrbContacts(Vec playerVelocity, const ClothContact& cloth);
+    bool Throw();
 
-    std::vector<std::shared_ptr<const graphics::ray_geometry::MeshBLAS>> meshes_;
+    struct Source {
+        std::shared_ptr<const graphics::ray_geometry::MeshBLAS> mesh;
+        u32 layer;
+    };
+    std::vector<Source> meshes_;
     State state_;
-    Vec floorMin_{}, floorMax_{};
-    std::array<bool, kMaxOrbs> clearedPlayer_{};
-    double accumulator_{};
-    float verticalSpeed_{}, aimPitch_{};
+    simulation::fixed_step_accumulator clock_{1.f / 60, 6};
+    std::array<u64, kMaxOrbs> bodies_{};
+    u64 character_{};
+    bool initialized_{}, jumpPending_{};
+    float aimPitch_{};
     u32 random_{};
 };
 }

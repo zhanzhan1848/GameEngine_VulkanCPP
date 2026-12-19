@@ -49,8 +49,19 @@ ShaderHandle DawnPlayScene::Shader(const char* file, ShaderStage stage, const ch
     return shader;
 }
 
+bool DawnPlayScene::ResetScene() {
+    for (auto& cloth : drapes_) cloth.simulation.Stop();
+    if (!world_.Start(u32(emscripten_random() * 4294967295.0))) return false;
+    for (auto& cloth : drapes_) if (!cloth.simulation.Start()) return false;
+    robot_.ResetPose();
+    // The same incoming direction as the reference Sponza sun.
+    sunYaw_ = std::atan2(.5f, .3f);
+    sunElevation_ = std::atan2(.7f, std::hypot(.5f, .3f));
+    return true;
+}
+
 bool DawnPlayScene::Initialize(DawnDevice& device, u32 width, u32 height, const ResourceHandle (&views)[3]) {
-    if (device_ || drapes_.empty() || !world_.Start(u32(emscripten_random() * 4294967295.0)) || !robot_.Load())
+    if (device_ || drapes_.empty() || !robot_.Load() || !ResetScene())
         return false;
     device_ = &device;
     width_ = width;
@@ -100,7 +111,7 @@ bool DawnPlayScene::Initialize(DawnDevice& device, u32 width, u32 height, const 
     p.vertexAttributes.push_back({3, 0, DataFormat::R32_UInt, 28});
     p.vertexBindings.push_back({0, sizeof(Vertex), true});
     draw_ = device.CreateGraphicsPipeline(p);
-    if (draw_ == INVALID_PIPELINE || !InitBloom() || !InitComposite(views)) return false;
+    if (draw_ == INVALID_PIPELINE || !InitBloom() || !InitComposite()) return false;
     PRIMAL_LOG_STREAM(Info, "DawnPlay") << "Sponza Play initialized, cloth meshes=" << drapes_.size()
         << ", robot triangles=" << robot_.Indices().size() / 3;
     return true;
@@ -160,22 +171,25 @@ bool DawnPlayScene::InitBloom() {
 
 bool DawnPlayScene::Update(std::vector<graphics::RenderLight>& lights) {
     const double now = emscripten_get_now();
-    const float dt = lastTime_ ? std::clamp(float((now - lastTime_) * .001), 0.f, .1f) : 1.f / 60;
-    lastTime_ = now;
-    float input[7]{};
+    float input[10]{};
     EM_ASM({ HEAPF32.set(window.primalPlay.takeInput(), $0 >> 2); }, input);
+    reset_ = input[9] != 0;
+    if (reset_ && !ResetScene()) return false;
+    const float dt = !reset_ && lastTime_ ? std::clamp(float((now - lastTime_) * .001), 0.f, .1f) : 1.f / 60;
+    lastTime_ = now;
+    sunChanged_ = reset_ || input[7] != 0 || input[8] != 0;
+    if (!reset_ && sunChanged_) {
+        sunYaw_ = std::remainder(sunYaw_ + input[7], 2.f * primal::math::pi);
+        sunElevation_ = std::clamp(sunElevation_ + input[8], .05f, primal::math::half_pi - .05f);
+    }
     const auto previous = State().orbCount;
     const DawnPlayWorld::Input controls{
         input[0], input[1], input[2], input[3], input[4] != 0, input[5] != 0, input[6] != 0};
-    world_.Update(dt, controls, [this](primal::math::v3& position, primal::math::v3& velocity, float radius) {
-        bool contact = false;
-        for (auto& cloth : drapes_) contact |= cloth.simulation.CollideOrb(position, velocity, radius);
-        return contact;
-    });
+    if (!world_.Update(dt, controls)) return false;
     const auto& p = State();
     robot_.Update(dt, p.feet.x, p.feet.y, p.feet.z, p.facing, p.speed, p.grounded, previous != p.orbCount, p.lamp);
     for (auto& cloth : drapes_) {
-        cloth.simulation.Step(dt, {p.feet.x, p.feet.y, p.feet.z}, DawnPlayWorld::kRadius, DawnPlayWorld::kHeight);
+        if (!cloth.simulation.Update()) return false;
         const auto data = cloth.simulation.Vertices();
         if (!device_->UpdateBufferData(cloth.buffer, data.data(), data.size_bytes())) return false;
     }
@@ -183,9 +197,9 @@ bool DawnPlayScene::Update(std::vector<graphics::RenderLight>& lights) {
     const auto bytes = robot.size() * sizeof(Vertex);
     if (!device_->UpdateBufferData(vertices_, robot.data(), bytes)) return false;
 
-    // Preserve the reference sun at slot zero. The same moving light records
-    // drive both deferred direct lighting and world-space bounce rays.
-    lights.resize(1);
+    // Sunlight is handled by the standard DDGI/SPGI path. Trace only the
+    // moving emitters here so their direct and bounced light enter Fusion once.
+    lights.clear();
     auto emitter = [&](u32 id, primal::math::v3 pos, primal::math::v3 rgb, float lumens, float range, bool lamp) {
         graphics::RenderLight l{};
         l.entityId = id;
@@ -260,16 +274,22 @@ void DawnPlayScene::Record(DawnCommandBuffer& cmd, const RenderPassDesc& prepass
     }
 }
 
-bool DawnPlayScene::InitComposite(const ResourceHandle (&views)[3]) {
-    DescriptorSetLayoutBinding bindings[12]{};
-    for (u32 i = 0; i < 12; ++i) {
-        const auto type = i == 0 ? DescriptorType::UniformBuffer : i == 1 ? DescriptorType::SampledDepthImage :
-                          i == 10 ? DescriptorType::Sampler : i == 11 ? DescriptorType::StorageImage : DescriptorType::SampledImage;
+bool DawnPlayScene::InitComposite() {
+    TextureDesc td{};
+    td.type = TextureType::Texture2D;
+    td.format = DataFormat::RGBA16_Float;
+    td.size = {width_, height_, 1};
+    td.usage = TextureUsage::ShaderResource | TextureUsage::UnorderedAccess;
+    localDirect_ = device_->CreateTexture(td);
+    combined_ = device_->CreateTexture(td);
+    if (localDirect_ == INVALID_RESOURCE || combined_ == INVALID_RESOURCE) return false;
+    DescriptorSetLayoutBinding bindings[7]{};
+    for (u32 i = 0; i < 7; ++i) {
+        const auto type = i == 5 ? DescriptorType::Sampler : i == 6 ? DescriptorType::StorageImage : DescriptorType::SampledImage;
         bindings[i] = {i, type, 1, ShaderStage::Compute, nullptr};
     }
-    bindings[7].isCube = true;
-    bindings[11].format = DataFormat::RGBA16_Float;
-    compositeLayout_ = device_->CreateDescriptorSetLayout({12, bindings});
+    bindings[6].format = DataFormat::RGBA16_Float;
+    compositeLayout_ = device_->CreateDescriptorSetLayout({7, bindings});
     if (compositeLayout_ == INVALID_DESCRIPTOR_SET_LAYOUT) return false;
     compositePipelineLayout_ = device_->CreatePipelineLayout({1, &compositeLayout_});
     if (compositePipelineLayout_ == INVALID_PIPELINE_LAYOUT) return false;
@@ -279,41 +299,37 @@ bool DawnPlayScene::InitComposite(const ResourceHandle (&views)[3]) {
     if (cp.computeShader == INVALID_SHADER) return false;
     composite_ = device_->CreateComputePipeline(cp);
     if (composite_ == INVALID_PIPELINE) return false;
-    for (auto view : views) {
+    for (u32 i = 0; i < 3; ++i) {
         auto set = device_->CreateDescriptorSet({compositeLayout_});
         if (set == INVALID_DESCRIPTOR_SET) return false;
         compositeSets_.push_back(set);
-        DescriptorBufferInfo camera{view, 0, 240};
-        WriteDescriptorSet write{set, 0, 0, 1, DescriptorType::UniformBuffer, nullptr, &camera};
-        device_->UpdateDescriptorSets(1, &write);
     }
     return true;
 }
 
-void DawnPlayScene::Composite(DawnCommandBuffer& cmd, u32 frame, const Lighting& l) {
+ResourceHandle DawnPlayScene::CombineLighting(DawnCommandBuffer& cmd, u32 frame, const Lighting& l) {
     const auto set = compositeSets_[frame % 3];
-    const ResourceHandle textures[]{l.depth, l.normals, l.orm, l.albedo, l.direct, l.bounce, l.sky,
-                                    l.reflections, l.visibility, INVALID_RESOURCE, l.hdr};
-    DescriptorImageInfo images[11]{};
-    WriteDescriptorSet writes[11]{};
-    for (u32 i = 0; i < 11; ++i) {
-        const auto type = i == 0 ? DescriptorType::SampledDepthImage : i == 9 ? DescriptorType::Sampler :
-                          i == 10 ? DescriptorType::StorageImage : DescriptorType::SampledImage;
-        images[i] = {i == 9 ? sampler_ : INVALID_SAMPLER, textures[i],
-                     i == 10 ? ResourceState::UnorderedAccess : ResourceState::ShaderResource};
-        writes[i] = {set, i + 1, 0, 1, type, &images[i], nullptr};
+    const ResourceHandle textures[]{l.orm, l.albedo, l.sunlight, localDirect_, l.localBounce, INVALID_RESOURCE, combined_};
+    DescriptorImageInfo images[7]{};
+    WriteDescriptorSet writes[7]{};
+    for (u32 i = 0; i < 7; ++i) {
+        const auto type = i == 5 ? DescriptorType::Sampler : i == 6 ? DescriptorType::StorageImage : DescriptorType::SampledImage;
+        images[i] = {i == 5 ? sampler_ : INVALID_SAMPLER, textures[i],
+                     i == 6 ? ResourceState::UnorderedAccess : ResourceState::ShaderResource};
+        writes[i] = {set, i, 0, 1, type, &images[i], nullptr};
     }
-    device_->UpdateDescriptorSets(11, writes);
+    device_->UpdateDescriptorSets(7, writes);
     cmd.MemoryBarrier(PipelineStage::AllCommands, PipelineStage::ComputeShader, AccessFlag::MemoryWrite, AccessFlag::ShaderRead);
     cmd.BindComputePipeline(composite_);
     cmd.BindDescriptorSets(PipelineBindPoint::Compute, compositePipelineLayout_, 0, 1, &set, 0, nullptr);
     cmd.Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
+    return combined_;
 }
 
 void DawnPlayScene::Present() const {
     const auto& p = State();
-    EM_ASM({ window.primalPlay.frame($0, $1, $2, $3, $4, $5, $6, !!$7); },
-           p.health, p.mana, p.lamp, p.orbCount, p.feet.x, p.feet.y, p.feet.z, int(p.grounded));
+    EM_ASM({ window.primalPlay.frame($0, $1, $2, $3, $4, $5, $6, !!$7, $8, $9); },
+           p.health, p.mana, p.lamp, p.orbCount, p.feet.x, p.feet.y, p.feet.z, int(p.grounded), sunYaw_, sunElevation_);
 }
 
 DawnPlayScene::~DawnPlayScene() {
@@ -326,7 +342,7 @@ DawnPlayScene::~DawnPlayScene() {
     for (auto h : {cameraLayout_, bloomLayout_, compositeLayout_}) if (h != INVALID_DESCRIPTOR_SET_LAYOUT) device_->DestroyDescriptorSetLayout(h);
     for (auto shader : shaders_) device_->DestroyShader(shader);
     for (auto h : {vertices_, indices_}) if (h != INVALID_RESOURCE) device_->DestroyBuffer(h);
-    for (auto h : {emission_, horizontal_, bloom_}) if (h != INVALID_RESOURCE) device_->DestroyTexture(h);
+    for (auto h : {emission_, horizontal_, bloom_, localDirect_, combined_}) if (h != INVALID_RESOURCE) device_->DestroyTexture(h);
     if (sampler_ != INVALID_SAMPLER) device_->DestroySampler(sampler_);
 }
 

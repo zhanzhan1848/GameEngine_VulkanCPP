@@ -790,7 +790,15 @@ public:
         const rhimath::m4x4 invVP = rhimath::Inverse(viewProj);
         {
             DeferredParams dp{};
+            // Direct lighting reconstructs from jittered depth without an
+            // explicit jitter field. The bounce shader subtracts jitter itself.
             dp.inverseVP = invVP;
+            if (jitter[0] != 0 || jitter[1] != 0) {
+                auto unjitter = rhimath::MatrixIdentity();
+                primal::math::set_elem(unjitter, 3, 0, -jitter[0]);
+                primal::math::set_elem(unjitter, 3, 1, -jitter[1]);
+                dp.inverseVP = invVP * unjitter;
+            }
             dp.camera[0] = cameraPos.x; dp.camera[1] = cameraPos.y; dp.camera[2] = cameraPos.z;
             dp.sunHint[0] = sunDir.x; dp.sunHint[1] = sunDir.y; dp.sunHint[2] = sunDir.z;
             dp.sunHint[3] = skyEnabled ? 1.0f : 0.0f;

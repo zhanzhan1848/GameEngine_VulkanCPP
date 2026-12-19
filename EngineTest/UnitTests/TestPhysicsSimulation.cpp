@@ -67,6 +67,9 @@ void test_layer_matrix()
     using namespace primal::simulation::layers;
     check(!can_collide(kStatic, kStatic), "static-static no collide");
     check(can_collide(kStatic, kDynamic), "static-dynamic collide");
+    check(can_collide(kStaticDetail, kDynamic) && !can_collide(kStaticDetail, kSoftBody)
+          && can_collide(kStatic, kSoftBody), "detail excludes only soft contacts");
+    check(broad_phase_layer_for(kStaticDetail) == kBroadPhaseStatic, "detail is static");
     check(!can_collide(kStatic, kDebris), "static-debris no collide");
     check(can_collide(kStatic, kTrigger), "static-trigger collide");
     check(can_collide(kDynamic, kDynamic), "dynamic-dynamic collide");

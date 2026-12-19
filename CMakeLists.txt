@@ -68,10 +68,9 @@ endif()
 # archive or executable. Existing editor/CLI paths retain their defaults.
 option(PRIMAL_ISOLATED_OUTPUTS "Keep macOS, WebAssembly or Windows integration test outputs inside the build tree" OFF)
 
-# Soft-body physics extension (Jolt CPU XPBD). Default OFF during validation so
-# rigid-body / character / clock baselines stay unchanged until a target enables it.
+# Sponza Play depends on Jolt cloth. Native targets keep the opt-in default.
 # Docs/2026-12-14-soft-body-simulation-plan.md §2 / SB0.
-option(PRIMAL_ENABLE_SOFT_BODY "Enable soft-body physics extension (Jolt XPBD cloth/volume)" OFF)
+option(PRIMAL_ENABLE_SOFT_BODY "Enable soft-body physics extension (Jolt XPBD cloth/volume)" ${EMSCRIPTEN})
 if(PRIMAL_IOS)
     # iOS（Xcode 多配置）：一律隔离在构建树内——iOS 产物（.app/静态库）属于
     # 构建树工件，绝不写回源码树 Darwin/。
@@ -510,12 +509,13 @@ set(JPH_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 # 仓库自定义 build type（如 build-wt 的 DebugEditor）不命中其 $<CONFIG:...> gen-expr 时，
 # libJolt.a 与消费方头文件内联代码会条件编译不一致 → 类布局错位 → 堆损坏。
 # 在 Jolt 子目录范围内归一化为 Debug（PUBLIC 宏会传播给 Engine 保持两边一致）。
-# EMSCRIPTEN/WASM 整块跳过：该 pin 的 Core.h 平台链把 __linux__ 判在 __EMSCRIPTEN__
-# 之前，而 emcc 默认定义 __linux__ → WASM 被识别成 Linux → CPU 链 #error
-# Unsupported CPU architecture（上游修法是 EMSCRIPTEN 提前，属子模块内部改动无法
-# 经主仓推送）。Engine 在 WASM 下排除 Simulation，Sponza Play 仅单独编译
-# 无 Jolt 依赖的 SoftBodyCook，角色与光球复用场景 BVH。
-if(NOT EMSCRIPTEN)
+if(EMSCRIPTEN)
+    # Pages uses Jolt's single-threaded job system and the engine's full
+    # simulation facade. No worker pool / cross-origin isolation required.
+    set(ENABLE_ALL_WARNINGS OFF)
+    set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF)
+    set(PROFILER_IN_DEBUG_AND_RELEASE OFF)
+endif()
 # R54（2026-11-22）：关闭 Jolt 自带的 Vulkan compute 后端——引擎只用 Jolt
 # 的 CPU 物理 API（全仓零引用 ComputeSystemVK），而该后端的 shader 编译
 # 链要求 glslc（Vulkan_GLSLC_EXECUTABLE）：Linux CI runner 无 glslc 包
@@ -531,7 +531,7 @@ set(JPH_USE_VK OFF)
 set(JPH_USE_MTL OFF)
 set(JPH_USE_DX12 OFF)
 set(JOLT_ORIG_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
-if(NOT CMAKE_BUILD_TYPE MATCHES "^(Debug|Release|ReleaseASAN|ReleaseUBSAN|ReleaseTSAN|ReleaseCoverage|Distribution)$")
+if(NOT EMSCRIPTEN AND NOT CMAKE_BUILD_TYPE MATCHES "^(Debug|Release|ReleaseASAN|ReleaseUBSAN|ReleaseTSAN|ReleaseCoverage|Distribution)$")
     set(CMAKE_BUILD_TYPE Debug)
 endif()
 add_subdirectory(third_party/JoltPhysics/Build)
@@ -542,7 +542,14 @@ if(PRIMAL_ISOLATED_OUTPUTS AND APPLE AND NOT CMAKE_CONFIGURATION_TYPES)
     set_target_properties(Jolt PROPERTIES ARCHIVE_OUTPUT_DIRECTORY
         "${CMAKE_BINARY_DIR}/artifacts/${JOLT_ORIG_BUILD_TYPE}")
 endif()
-if(NOT JOLT_ORIG_BUILD_TYPE MATCHES "^(Debug|Release|ReleaseASAN|ReleaseUBSAN|ReleaseTSAN|ReleaseCoverage|Distribution)$")
+if(EMSCRIPTEN)
+    # Engine's UNIX compatibility flags define __linux__ on Emscripten too.
+    # Core.h checks Linux before WASM. Match Jolt and all Simulation TUs.
+    # Restrict Jolt's WebAssembly SSE emulation to the physics translation
+    # units. The upstream USE_WASM_SIMD flag exports it to all of Engine.
+    set(PRIMAL_JOLT_WASM_FLAGS -U__linux__ -msimd128 -msse4.2 -O3 -fno-fast-math -ffp-contract=off)
+    target_compile_options(Jolt PRIVATE ${PRIMAL_JOLT_WASM_FLAGS})
+elseif(NOT JOLT_ORIG_BUILD_TYPE MATCHES "^(Debug|Release|ReleaseASAN|ReleaseUBSAN|ReleaseTSAN|ReleaseCoverage|Distribution)$")
     # Jolt 的 INTERFACE 条件定义按"消费者"的 config 求值：非标准 config（如 DebugEditor）
     # 永远不命中 gen-expr，收不到这些宏 → 与 libJolt.a 条件编译不一致（布局错位）。
     # 这里把 Jolt Debug 语义下会生效的条件宏显式展开为无条件（对 Jolt 本体是无害重复）。
@@ -551,7 +558,6 @@ if(NOT JOLT_ORIG_BUILD_TYPE MATCHES "^(Debug|Release|ReleaseASAN|ReleaseUBSAN|Re
 endif()
 # libEngine.a 会被链入 PrimalEngine.dylib（共享库），Jolt 静态目标必须 PIC
 set_target_properties(Jolt PROPERTIES POSITION_INDEPENDENT_CODE ON)
-endif()
 
 # Emscripten: Particles/*.cpp pulls in Metal headers and breaks the WASM build.
 # Set the option BEFORE add_subdirectory(Engine) so the source-file filter runs.
@@ -584,6 +590,9 @@ if(NOT EMSCRIPTEN)
 else()
     # Emscripten WASM test executable
     if(ENABLE_WEBGPU)
+        if(NOT PRIMAL_ENABLE_SOFT_BODY)
+            message(FATAL_ERROR "Sponza Play requires -DPRIMAL_ENABLE_SOFT_BODY=ON")
+        endif()
         # DISABLE_PARTICLE_SYSTEM was set above (before add_subdirectory(Engine))
         # so the source filter in Engine/CMakeLists.txt actually excludes
         # Particles/*.cpp. The test target still gets the compile definition
@@ -593,7 +602,6 @@ else()
             EngineTest/IntegrationTests/DawnPlayScene.cpp
             EngineTest/IntegrationTests/DawnPlayWorld.cpp
             EngineTest/IntegrationTests/DawnPlayRobot.cpp
-            Engine/Simulation/SoftBodyCook.cpp
             EngineTest/IntegrationTests/DawnSponzaShadowFit.cpp
             EngineTest/IntegrationTests/TestDawnMain.cpp
             EngineTest/IntegrationTests/TestDawnForwardRenderer.cpp
@@ -619,6 +627,30 @@ else()
         target_compile_options(TestDawnWASM PRIVATE "--use-port=emdawnwebgpu"
             "-include" "${CMAKE_SOURCE_DIR}/Engine/Common/WasmStdIncludeShim.h")
         target_link_libraries(TestDawnWASM PRIVATE Engine)
+        option(PRIMAL_BUILD_WEB_PLAY_TESTS "Build the Node Sponza Play simulation tests" OFF)
+        if(PRIMAL_BUILD_WEB_PLAY_TESTS)
+            foreach(test IN ITEMS world cloth robot)
+                set(target play_${test})
+                add_executable(${target} wasm/tests/${target}.cpp)
+                set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/play-tests")
+                target_include_directories(${target} PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+                target_compile_options(${target} PRIVATE --use-port=emdawnwebgpu -fno-fast-math
+                    -include "${CMAKE_SOURCE_DIR}/Engine/Common/WasmStdIncludeShim.h")
+                target_compile_definitions(${target} PRIVATE DISABLE_PARTICLE_SYSTEM=1 DISABLE_PARTICLE_FX=1 PRIMAL_PLUS)
+                target_link_libraries(${target} PRIVATE Engine)
+                target_link_options(${target} PRIVATE --use-port=emdawnwebgpu -sENVIRONMENT=node
+                    -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=16777216 -sASSERTIONS=1)
+            endforeach()
+            target_sources(play_world PRIVATE EngineTest/IntegrationTests/DawnPlayWorld.cpp)
+            # Optional real-scene test pipes binary geometry through stdin.
+            # Emscripten's default terminal device decodes it as UTF-8.
+            target_link_options(play_world PRIVATE -sNODERAWFS=1)
+            target_sources(play_robot PRIVATE EngineTest/IntegrationTests/DawnPlayRobot.cpp)
+            target_link_options(play_robot PRIVATE
+                "SHELL:--embed-file ${CMAKE_SOURCE_DIR}/wasm/robot/robot.play@wasm/robot/robot.play"
+                "SHELL:--embed-file ${CMAKE_SOURCE_DIR}/wasm/tests/play_robot.cpp@wasm/tests/play_robot.cpp")
+            set_property(TARGET play_robot APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURCE_DIR}/wasm/robot/robot.play)
+        endif()
         target_link_options(TestDawnWASM PRIVATE
             "--use-port=emdawnwebgpu"
             -sALLOW_MEMORY_GROWTH=1
@@ -651,7 +683,6 @@ else()
             EngineTest/IntegrationTests/DawnPlayScene.cpp
             EngineTest/IntegrationTests/DawnPlayWorld.cpp
             EngineTest/IntegrationTests/DawnPlayRobot.cpp
-            Engine/Simulation/SoftBodyCook.cpp
             APPEND PROPERTY COMPILE_OPTIONS -O3 -fno-fast-math)
         set_property(SOURCE EngineTest/IntegrationTests/DawnSponzaShadowFit.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
         file(GLOB DAWN_SPONZA_SHADERS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/EngineTest/shaders/DawnWGSL/*.wgsl")

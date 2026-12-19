@@ -29,6 +29,8 @@
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Body/Body.h>
@@ -463,6 +465,9 @@ u64 hash_v3(u64 h, const math::v3& v)
 
 bool initialize(const settings& s)
 {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    if (s.max_worker_threads != 0) return false;
+#endif
     world_state& ws = state();
     if (ws.initialized) shutdown();
 
@@ -486,7 +491,9 @@ bool initialize(const settings& s)
         // M0/M1 确定性基线：单线程。接引擎 JobSystem 的完整适配器仍归 M2。
         ws.jobs_single = std::make_unique<JPH::JobSystemSingleThreaded>(s.max_bodies * 4);
         ws.jobs = ws.jobs_single.get();
-    } else {
+    }
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+    else {
         // P3.3:Jolt 原生线程池(确定性默认不变——默认 settings 仍为 0 单线程)
         const int threads = (int)std::min<u32>(s.max_worker_threads, 16u);
         ws.jobs_mt = std::make_unique<JPH::JobSystemThreadPool>(s.max_bodies * 4,
@@ -495,6 +502,7 @@ bool initialize(const settings& s)
         PRIMAL_LOG_STREAM(Info, "Simulation")
             << "job system: thread pool (" << threads << " workers)" << std::endl;
     }
+#endif
 
     ws.accumulator.fixed_dt = s.fixed_dt;
     ws.accumulator.max_sub_steps = s.max_sub_steps;
@@ -1191,6 +1199,30 @@ struct play_solid_body_filter final : JPH::BodyFilter
     }
 };
 
+bool sphere_cast_static(const math::v3& from, const math::v3& dir, f32 max_dist,
+                        f32 radius, f32& out_distance)
+{
+    auto& ws = state();
+    if (!ws.initialized || !(max_dist > 0) || !(radius > 0)) return false;
+    auto& system = *ws.system;
+    JPH::SphereShape shape(radius);
+    shape.SetEmbedded();
+    const auto cast = JPH::RShapeCast::sFromWorldTransform(
+        &shape, JPH::Vec3::sReplicate(1.f),
+        JPH::RMat44::sTranslation(JPH::RVec3(from.x, from.y, from.z)),
+        JPH::Vec3(dir.x, dir.y, dir.z) * max_dist);
+    JPH::ShapeCastSettings settings;
+    settings.mBackFaceModeTriangles = JPH::EBackFaceMode::CollideWithBackFaces;
+    settings.mBackFaceModeConvex = JPH::EBackFaceMode::CollideWithBackFaces;
+    JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> hit;
+    system.GetNarrowPhaseQuery().CastShape(cast, settings, JPH::RVec3::sZero(), hit,
+        system.GetDefaultBroadPhaseLayerFilter(layers::kDynamic),
+        system.GetDefaultLayerFilter(layers::kDynamic), play_solid_body_filter{});
+    if (!hit.HadHit()) return false;
+    out_distance = max_dist * std::clamp(hit.mHit.mFraction, 0.f, 1.f);
+    return true;
+}
+
 character_spawn_result character_create_on_floor(const character_desc& d, u64& id)
 {
     auto& ws = state();
@@ -1213,7 +1245,13 @@ character_spawn_result character_create_on_floor(const character_desc& d, u64& i
     settings.mShape = new JPH::RotatedTranslatedShape(JPH::Vec3(0, d.height * 0.5f, 0), JPH::Quat::sIdentity(),
         new JPH::CapsuleShape(d.height * 0.5f - d.radius, d.radius));
     settings.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -d.radius);
+    if (d.create_inner_body) {
+        settings.mInnerBodyShape = settings.mShape;
+        settings.mInnerBodyLayer = layers::kDynamic;
+    }
     JPH::Ref<JPH::CharacterVirtual> motor = new JPH::CharacterVirtual(&settings, feet, JPH::Quat::sIdentity(), &system);
+    if (d.create_inner_body && motor->GetInnerBodyID().IsInvalid())
+        return character_spawn_result::unavailable;
     motor->RefreshContacts(broadphase, layer_filter, solid, {}, *ws.temp);
     for (const auto& contact : motor->GetActiveContacts())
         if (contact.mDistance < -0.015f)

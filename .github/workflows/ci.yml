@@ -783,11 +783,6 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Test the Sponza Play physics, cloth and character in WebAssembly
-        run: |
-          node --check wasm/play.js
-          bash wasm/tests/test-play.sh
-
       - name: Build and exercise the native fluid solvers in WebAssembly
         run: |
           bash wasm/fluid/test-native.sh
@@ -798,6 +793,8 @@ jobs:
         run: |
           emcmake cmake -B build_wasm \
             -DENABLE_WEBGPU=ON \
+            -DPRIMAL_ENABLE_SOFT_BODY=ON \
+            -DPRIMAL_BUILD_WEB_PLAY_TESTS=ON \
             -DPRIMAL_DAWN_REMOTE_ASSETS=ON \
             -DCMAKE_BUILD_TYPE=MinSizeRel
 
@@ -806,6 +803,9 @@ jobs:
         run: |
           set -o pipefail
           cmake --build build_wasm --parallel $(nproc) 2>&1 | tee build-wasm.log
+
+      - name: Test Sponza Play with engine Jolt physics and soft bodies in WebAssembly
+        run: bash wasm/tests/test-play.sh build_wasm
 
       - name: 提取编译错误
         if: failure()

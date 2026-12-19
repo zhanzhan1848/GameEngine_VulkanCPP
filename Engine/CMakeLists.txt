@@ -458,11 +458,8 @@ endif()
 # Nanite IS compiled for WASM — its Metal includes are guarded by
 # #ifdef __APPLE__ and ENABLE_WEBGPU paths are implemented.
 # StubsEmscripten.cpp provides the ContentToEngine symbols Nanite references.
-# Simulation is excluded together with the root-level Jolt skip (WASM 下
-# Jolt 目标不存在，Simulation/*.cpp 是唯一允许含 Jolt 头的源集)。
 if(EMSCRIPTEN)
     list(FILTER COMMON_SOURCES EXCLUDE REGEX "Content/ContentToEngine\\.cpp")
-    list(FILTER COMMON_SOURCES EXCLUDE REGEX "Simulation/.*\\.cpp")
 endif()
 
 # 合并所有源文件
@@ -979,6 +976,9 @@ if(TARGET Jolt)
     else()
         set_source_files_properties(Simulation/SimulationDebugDraw.cpp PROPERTIES
             COMPILE_OPTIONS "-fno-rtti;-fno-fast-math")
+    endif()
+    if(EMSCRIPTEN)
+        set_property(SOURCE ${PRIMAL_SIMULATION_SOURCES} APPEND PROPERTY COMPILE_OPTIONS ${PRIMAL_JOLT_WASM_FLAGS})
     endif()
 endif()
 

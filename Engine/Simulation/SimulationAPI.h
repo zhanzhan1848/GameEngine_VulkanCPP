@@ -20,7 +20,8 @@ constexpr u32 kDebris   = 2;
 constexpr u32 kTrigger  = 3;
 constexpr u32 kParticle = 4;   // 刚体化粒子(P2):碰世界、不碰同类(自碰关,路线图 P3+)
 constexpr u32 kSoftBody = 5;   // SB1: cloth/volume; collide static/dynamic only
-constexpr u32 kCount    = 6;
+constexpr u32 kStaticDetail = 6; // Rigid scenery omitted from soft-body contacts (e.g. curtain fixtures).
+constexpr u32 kCount    = 7;
 
 // broadphase 层数：static 类（static/trigger 归 0）与 moving 类（dynamic/debris 归 1）
 constexpr u32 kBroadPhaseStatic = 0;
@@ -104,6 +105,9 @@ void body_clear_water_surface(u64 id);
 // 从 from 沿 dir 发射长 max_dist 的射线，取最近命中。命中返回 true 并写点/法线（世界空间）。
 bool     raycast(const math::v3& from, const math::v3& dir, f32 max_dist,
                  math::v3& out_point, math::v3& out_normal);
+// Sweep a sphere along a unit direction against solid static geometry.
+bool     sphere_cast_static(const math::v3& from, const math::v3& dir, f32 max_dist,
+                            f32 radius, f32& out_distance);
 
 // 全体 body 位姿的稳定哈希（单线程模式下同平台 bit 级确定，回归门禁用）
 u64      determinism_hash();
@@ -170,6 +174,7 @@ struct character_desc
     f32      walk_speed{ 4.f };   // 米/秒
     f32      mass{ 80.f };
     game_entity::entity owner{};  // 绑定实体（step 自动回写 transform；可空）
+    bool create_inner_body{false}; // Give a virtual character a collider for rigid and soft bodies.
 };
 
 struct character_state

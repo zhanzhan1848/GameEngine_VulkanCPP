@@ -35,7 +35,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         static DawnSponzaRenderer play;
         setenv("PRIMAL_TEST_MODEL", "SponzaTangentFrames.model", 1);
         setenv("PRIMAL_DAWN_WORLD_GI", "1", 1);
-        setenv("PRIMAL_TONE_ADAPT", "0", 1);
+        // Same 160x90 screen-probe lattice as mode 11, at the play canvas's 720p.
+        setenv("PRIMAL_DAWN_SCREEN_PROBES_STAGE1", "1", 1);
         setenv("PRIMAL_BLOOM_INTENSITY", "1", 1);
         // Trace local visibility in the scene BVH. Avoid six extra Sponza
         // raster passes for every moving point light on browser GPUs.

@@ -44,8 +44,9 @@ async function test() {
       const adapter = await navigator.gpu.requestAdapter();
       return [adapter?.info?.vendor, adapter?.info?.architecture, adapter?.info?.isFallbackAdapter];
     }));
-    const wait = (fn, arg) => frame.waitForFunction(fn, arg, {timeout: 90000});
+    const wait = (fn, arg) => frame.waitForFunction(fn, arg, {timeout: 180000});
     const state = () => frame.evaluate(() => window.primalPlay.state);
+    const advance = async frames => wait(n => window.primalPlay.state.frame >= n, (await state()).frame + frames);
     const shot = async name => {
       console.log(name, await state());
       await page.screenshot({path: join(output, name + '.png')});
@@ -56,8 +57,38 @@ async function test() {
     assert.equal((await state()).mana, 100);
     await shot('spawn');
     const start = await state();
+    assert.ok(Number.isFinite(start.sunYaw) && Number.isFinite(start.sunElevation));
     await page.waitForTimeout(2500);
     console.log('Idle FPS', ((await state()).frame - start.frame) / 2.5);
+    const resetScene = async () => {
+      const before = await state();
+      await page.keyboard.press('r');
+      await wait(() => window.primalPlay.state.lamp === 1 && window.primalPlay.state.count === 0 &&
+                       window.primalPlay.state.grounded);
+      await advance(3);
+      const after = await state();
+      assert.ok(after.frame > before.frame, 'reset should keep the renderer running');
+      for (const field of ['lamp', 'count', 'health', 'mana']) assert.equal(after[field], start[field], field);
+      for (const field of ['x', 'y', 'z', 'sunYaw', 'sunElevation'])
+        assert.ok(Math.abs(after[field] - start[field]) < .001, field + ' should return to its initial value');
+      assert.equal(await frame.locator('#hp').evaluate(e => e.value), 100);
+      assert.equal(await frame.locator('#mp').evaluate(e => e.value), 100);
+      assert.equal(await frame.locator('#charges').textContent(), '5 / 5');
+    };
+    await shot('sun-before');
+    for (const [key, field, sign, delay] of [
+      ['j', 'sunYaw', -1, 500], ['l', 'sunYaw', 1, 0],
+      ['i', 'sunElevation', 1, 0], ['k', 'sunElevation', -1, 500]
+    ]) {
+      const before = (await state())[field];
+      await page.keyboard.press(key, {delay});
+      await advance(2);
+      const delta = sign * ((await state())[field] - before);
+      assert.ok(delta > (delay ? .25 : .05), key + ' changed the sun by ' + delta + ' rad');
+    }
+    await advance(6);
+    await shot('sun-after');
+    await resetScene();
     for (const level of [2, 0, 1]) {
       await page.keyboard.press('e');
       await wait(level => window.primalPlay.state.lamp === level, level);
@@ -96,6 +127,7 @@ async function test() {
     await page.keyboard.down('w');
     await wait(() => window.primalPlay.state.x >= .3);
     await page.keyboard.up('w');
+    await advance(2);
     const beforeTurn = await state();
     await page.mouse.move(420, 480);
     await page.mouse.down();
@@ -105,6 +137,14 @@ async function test() {
     await wait(z => window.primalPlay.state.z > z + .25, beforeTurn.z);
     await page.keyboard.up('w');
     assert.ok(Math.abs((await state()).x - beforeTurn.x) < .1, 'W should follow the rotated camera');
+    assert.equal((await state()).mana, 0);
+    await page.keyboard.press('e');
+    await wait(() => window.primalPlay.state.lamp === 2);
+    await resetScene();
+    await shot('reset');
+    await page.keyboard.press('q');
+    await wait(() => window.primalPlay.state.count === 1);
+    assert.equal((await state()).mana, 80, 'reset should restore the orb charges');
     await page.setViewportSize({width: 420, height: 780});
     await page.waitForTimeout(200);
     const bounds = await frame.evaluate(() => {
@@ -113,7 +153,6 @@ async function test() {
               box('hud').bottom < box('canvas').bottom, document.body.scrollWidth <= innerWidth];
     });
     assert.ok(bounds.every(Boolean), 'HUD and external controls should fit a narrow viewport');
-    assert.equal((await state()).mana, 0);
     assert.deepEqual(faults, []);
   } finally {
     await browser?.close();

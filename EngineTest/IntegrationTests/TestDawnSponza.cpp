@@ -356,7 +356,7 @@ bool DawnSponzaRenderer::CreateResources() {
     if (screenProbePlacementEnabled_) hdrDesc.usage = hdrDesc.usage | TextureUsage::UnorderedAccess;
     hdrTexture_ = device_->CreateTexture(hdrDesc);
     if(screenProbePlacementEnabled_){auto directDesc=hdrDesc;directDesc.usage=directDesc.usage|TextureUsage::UnorderedAccess;directTexture_=device_->CreateTexture(directDesc);if(directTexture_==INVALID_RESOURCE)return false;}
-    if (screenProbePlacementEnabled_ && !playEnabled_ && !fusion_.Initialize(*device_, width_, height_, hdrTexture_)) return false;
+    if (screenProbePlacementEnabled_ && !fusion_.Initialize(*device_, width_, height_, hdrTexture_)) return false;
     if (hdrTexture_ == INVALID_RESOURCE || !postProcess_.Initialize(*device_, width_, height_)) return false;
     if(width_!=outputWidth_||height_!=outputHeight_){auto ldr=hdrDesc;ldr.format=DataFormat::BGRA8_UNorm;ldr.usage=TextureUsage::RenderTarget|TextureUsage::ShaderResource|TextureUsage::CopySource;ldrTexture_=device_->CreateTexture(ldr);if(ldrTexture_==INVALID_RESOURCE||!present_.Initialize(*device_,ldrTexture_,outputWidth_,outputHeight_))return false;}
     auto envFloat = [](const char* name, float fallback) {
@@ -709,7 +709,7 @@ void DawnSponzaRenderer::SetSunDirection(float yaw, float pitch) {
     if (surfaceLightingEnabled_) {
         CaptureRequire(surfaceLighting_.SetSunDirection(sunDirection_), "surface light update failed");
     }
-    if (worldGIEnabled_ && !worldLights_.empty()) {
+    if (worldGIEnabled_ && !playEnabled_ && !worldLights_.empty()) {
         for (auto& l : worldLights_) {
             if (l.type == primal::graphics::LightType::Directional) {
                 l.direction = sunDirection_;
@@ -835,8 +835,7 @@ bool DawnSponzaRenderer::initialize() {
     const char* gatherMode=std::getenv("PRIMAL_DAWN_SCREEN_GATHER");
     const char* spgiStage=std::getenv("PRIMAL_DAWN_SCREEN_PROBES_STAGE1");
     screenProbePlacementEnabled_=worldGIEnabled_ || (spgiStage&&std::strcmp(spgiStage,"1")==0);
-    // The reference camera-only TAA has no velocity for skinning or fabric.
-    taaEnabled_=!playEnabled_ && screenProbePlacementEnabled_&&std::getenv("TAA_OFF")==nullptr;
+    taaEnabled_=screenProbePlacementEnabled_&&std::getenv("TAA_OFF")==nullptr;
     screenGatherEnabled_=screenProbePlacementEnabled_||(gatherMode&&std::strcmp(gatherMode,"1")==0);
     // 4. Create pipelines and shaders
     if (!CreatePipelines()) {
@@ -856,13 +855,11 @@ bool DawnSponzaRenderer::initialize() {
         return false;
     }
 
-    // Play uses WorldBounce and HDR sky irradiance for diffuse lighting.
-    // It does not need the separate screen probe trace or its relocation SDF.
 #ifdef __EMSCRIPTEN__
     if (playEnabled_) play_ = std::make_unique<primal::tests::dawn_sponza::DawnPlayScene>();
 #endif
     const char* tileMode=std::getenv("PRIMAL_DAWN_TILE_RADIOSITY");
-    tileRadiosityEnabled_=(!playEnabled_ && screenGatherEnabled_) || (tileMode && std::strcmp(tileMode,"1")==0);
+    tileRadiosityEnabled_=screenGatherEnabled_ || (tileMode && std::strcmp(tileMode,"1")==0);
     const char* probeMode=std::getenv("PRIMAL_DAWN_PROBE_UPDATE");
     probeUpdateEnabled_=tileRadiosityEnabled_ || (probeMode && std::strcmp(probeMode,"1")==0);
     const char* radianceMode=std::getenv("PRIMAL_DAWN_MEASURED_RADIANCE");
@@ -871,7 +868,7 @@ bool DawnSponzaRenderer::initialize() {
     surfaceLightingEnabled_=measuredRadianceEnabled_ || (lightingMode && std::strcmp(lightingMode,"1")==0);
     const char* geometryMode=std::getenv("PRIMAL_DAWN_MEASURED_GEOMETRY");
     measuredGeometryEnabled_=surfaceLightingEnabled_ || (geometryMode && std::strcmp(geometryMode,"1")==0);
-    if(measuredGeometryEnabled_ || playEnabled_){
+    if(measuredGeometryEnabled_){
         std::vector<graphics::ray_geometry::InstanceInput> instances;
         for(u32 i=0;i<sceneMeshes_.size();++i){
             const auto& mesh=sceneMeshes_[i];if(!mesh.mesh)return false;
@@ -887,7 +884,7 @@ bool DawnSponzaRenderer::initialize() {
                     // a solid obstruction in the static collision or ray BVH.
                     continue;
                 }
-                play_->AddSolid(blas);
+                play_->AddSolid(blas, mesh.diffuseTexturePath);
             }
 #endif
             instances.push_back({blas,rhimath::MatrixIdentity(),i});
@@ -897,9 +894,9 @@ bool DawnSponzaRenderer::initialize() {
         for(u32 z=0;z<grid.count_z;++z)for(u32 y=0;y<grid.count_y;++y)for(u32 x=0;x<grid.count_x;++x)
             origins.push_back({grid.origin.x+x*3.f,grid.origin.y+y*3.f,grid.origin.z+z*3.f,1.f});
         const char* relocationCapture=std::getenv("SPONZA_RELOCATION_CAPTURE_PREFIX");
-        if(!playEnabled_ && !probeRelocation_.Load(*device_,"EngineTest/assets/Sponza_global_sdf.v3.cache",origins,3.f,relocationCapture))return false;
-        probeCapacity_=playEnabled_ ? 1u : (probeUpdateEnabled_?u32(origins.size()):220u);
-        if(!measuredGeometry_.Initialize(*device_,instances,origins,probeCapacity_,128,50.f,playEnabled_ ? nullptr : &probeRelocation_))return false;
+        if(!probeRelocation_.Load(*device_,"EngineTest/assets/Sponza_global_sdf.v3.cache",origins,3.f,relocationCapture))return false;
+        probeCapacity_=probeUpdateEnabled_?u32(origins.size()):220u;
+        if(!measuredGeometry_.Initialize(*device_,instances,origins,probeCapacity_,128,50.f,&probeRelocation_))return false;
         if(probeUpdateEnabled_){
             primal::tests::dawn_sponza::ProbeSchedule::Grid scheduleGrid{{grid.count_x,grid.count_y,grid.count_z},{grid.origin.x,grid.origin.y,grid.origin.z},3.f};
             if(!probeSchedule_.Initialize(scheduleGrid)||!probeDepthHistory_.Initialize(*device_,probeCapacity_,measuredGeometry_.SceneDigest(),probeRelocation_.Generation()))return false;
@@ -909,7 +906,7 @@ bool DawnSponzaRenderer::initialize() {
     }
 
     const char* scMode=std::getenv("PRIMAL_DAWN_SURFACE_CACHE");
-    surfaceCacheEnabled_=playEnabled_ || surfaceLightingEnabled_ || (scMode && std::strcmp(scMode,"1")==0);
+    surfaceCacheEnabled_=surfaceLightingEnabled_ || (scMode && std::strcmp(scMode,"1")==0);
     if(surfaceCacheEnabled_){
         std::vector<ResourceHandle> albedos;for(const auto& material:meshMaterials_)albedos.push_back(material.diffuseTex);
         if(!surfaceCache_.Initialize(*device_,std::span(sceneMeshes_.data(),sceneMeshes_.size()),albedos,defaultSampler_,std::getenv("SPONZA_SURFACE_CAPTURE_PREFIX")))return false;
@@ -945,7 +942,7 @@ bool DawnSponzaRenderer::initialize() {
         primal::tests::dawn_sponza::ProbeUpdate::Config c{};c.probes=u32(probeRelocation_.Points().size());c.budget=probeCapacity_;c.sceneDigest=measuredGeometry_.SceneDigest();c.voxel=probeRelocation_.Parameters().policy[1];
         if(!probeUpdate_.Initialize(*device_,c))return false;
     }
-    if(screenGatherEnabled_ && !playEnabled_){
+    if(screenGatherEnabled_){
         primal::tests::dawn_sponza::ScreenGather::Inputs in{};in.scene=measuredGeometry_.GetSceneView();
         in.depth=depthTexture_;in.normal=normalTexture_;in.orm=ormTexture_;in.width=width_;in.height=height_;
         // Frozen Sponza: logical viewport / base divisor 2, then half-size gather.
@@ -956,7 +953,7 @@ bool DawnSponzaRenderer::initialize() {
             for(u32 i=0;i<2;++i){writes[i].dstSet=set;writes[i].dstBinding=3+i;writes[i].descriptorCount=1;writes[i].descriptorType=DescriptorType::SampledImage;writes[i].imageInfo=&images[i];}device_->UpdateDescriptorSets(2,writes);}
         PRIMAL_LOG_STREAM(Info,"DawnSponza") << "Native mode7 screen DDGI enabled";
     }
-    if(screenProbePlacementEnabled_ && !playEnabled_){
+    if(screenProbePlacementEnabled_){
         if(!screenProbes_.Initialize(*device_,width_,height_,probeSpacing_,16,depthTexture_,normalTexture_))return false;
         if(!screenProbeHZB_.Initialize(*device_,width_,height_,depthTexture_,screenProbes_.ProbeCount(),16))return false;
         const std::array<u32,4> auditRays{5981,11104,134273,51552};
@@ -997,9 +994,16 @@ bool DawnSponzaRenderer::initialize() {
         const auto tier = primal::tests::dawn_sponza::SelectDawnWorldGITier(*device_, isBrowser);
         const auto sv = measuredGeometry_.GetSceneView();
         const auto cardSpan = surfaceCache_.CardData();
+        auto worldDirect = directTexture_;
+#ifdef __EMSCRIPTEN__
+        if (play_) {
+            if (!play_->Initialize(*device_, width_, height_, viewBuffers_)) return false;
+            worldDirect = play_->LocalDirect();
+        }
+#endif
         if (!worldLightsPipeline_.Initialize(*device_, width_, height_,
                 depthTexture_, normalTexture_, ormTexture_, albedoTexture_,
-                shadows_.Visibility(), directTexture_, tier,
+                shadows_.Visibility(), worldDirect, tier,
                 surfaceCache_.Atlas(2), surfaceCache_.Atlas(0), surfaceCache_.Atlas(1),
                 surfaceCache_.Cards(), static_cast<u32>(cardSpan.size()))) {
             std::cerr << "[DawnSponza] Failed to initialize WorldLightsPipeline" << std::endl;
@@ -1028,27 +1032,12 @@ bool DawnSponzaRenderer::initialize() {
             std::cerr << "[DawnSponza] Failed to bind Sponza BVH to WorldLightsPipeline" << std::endl;
             return false;
         }
-        if (lightFileEnv && *lightFileEnv) {
-            worldLights_ = primal::tests::dawn_sponza::LoadWorldLightFile(lightFileEnv);
+        if (!playEnabled_) {
+            if (lightFileEnv && *lightFileEnv)
+                worldLights_ = primal::tests::dawn_sponza::LoadWorldLightFile(lightFileEnv);
+            if (worldLights_.empty())
+                worldLights_ = primal::tests::dawn_sponza::MakeSponzaFourCornerLights();
         }
-        if (worldLights_.empty()) {
-            worldLights_ = primal::tests::dawn_sponza::MakeSponzaFourCornerLights();
-        }
-#ifdef __EMSCRIPTEN__
-        if (play_) {
-            worldLights_.resize(1);
-            if (!play_->Initialize(*device_, width_, height_, viewBuffers_)) return false;
-            // The shared prepass layout still declares the three probe inputs.
-            DescriptorImageInfo neutral{INVALID_SAMPLER, directTexture_, ResourceState::ShaderResource};
-            for (auto set : globalSets_) {
-                WriteDescriptorSet writes[3]{};
-                u32 n = 0;
-                for (u32 binding : {3u, 4u, 6u})
-                    writes[n++] = {set, binding, 0, 1, DescriptorType::SampledImage, &neutral, nullptr};
-                device_->UpdateDescriptorSets(3, writes);
-            }
-        }
-#endif
         for (const auto& l : worldLights_) {
             if (l.type == primal::graphics::LightType::Directional) {
                 sunDirection_ = l.direction;
@@ -1076,6 +1065,11 @@ void DawnSponzaRenderer::run() {
 #ifdef __EMSCRIPTEN__
     if (play_) {
         CaptureRequire(play_->Update(worldLights_), "play simulation or geometry upload failed");
+        if (play_->SunChanged()) SetSunDirection(play_->SunYaw(), -play_->SunElevation());
+        if (play_->WasReset()) {
+            temporalAA_.Reset();
+            worldLightsPipeline_.InvalidateBounceHistory();
+        }
         const auto& state = play_->State();
         if (state.camera.x != cameraPos_.x || state.camera.y != cameraPos_.y || state.camera.z != cameraPos_.z ||
             state.yaw != cameraYaw_ || state.pitch != cameraPitch_)
@@ -1122,14 +1116,6 @@ void DawnSponzaRenderer::run() {
         vd.cameraPos = rhimath::v4{cameraPos_.x, cameraPos_.y, cameraPos_.z, 0.0f};
         vd.rasterJitter={rasterJitter.x,rasterJitter.y,0,0};
         CaptureRequire(device_->UpdateBufferData(viewBuffers_[frameIdx],&vd,sizeof(vd)),"actual raster matrix upload failed");
-#ifdef __EMSCRIPTEN__
-        if (play_) {
-            const auto feet = play_->State().feet;
-            const rhimath::v4 contact{feet.x, feet.y, feet.z, 1.f};
-            CaptureRequire(device_->UpdateBufferData(viewBuffers_[frameIdx], &contact, sizeof(contact), sizeof(vd)),
-                           "play contact upload failed");
-        }
-#endif
         raster.uploaded=true;
     }
     {
@@ -1229,9 +1215,7 @@ void DawnSponzaRenderer::run() {
     const bool geometryCapture=measuredGeometryEnabled_ && geometryCapturePrefix &&
         (frameIndex_<3 || frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350));
     const bool surfacePreviouslyCovered=surfaceCacheEnabled_&&surfaceCache_.RecordedAllCards();
-    // Only immutable solids are present in the Play world BVH. Their material
-    // cards remain valid after the first complete atlas capture.
-    if(surfaceCacheEnabled_ && !(playEnabled_ && surfacePreviouslyCovered))
+    if(surfaceCacheEnabled_)
         CaptureRequire(surfaceCache_.Record(*dawnCmd),"surface cache encoding failed");
     const char* surfaceCapturePrefix=std::getenv("SPONZA_SURFACE_CAPTURE_PREFIX");
     const bool surfaceCaptureSelected=frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350);
@@ -1347,16 +1331,17 @@ void DawnSponzaRenderer::run() {
     const char* deferredPrefix=std::getenv("SPONZA_DEFERRED_CAPTURE_PREFIX");
     const bool deferredCapture=screenProbePlacementEnabled_&&deferredPrefix&&(frameIndex_==0||frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350));
     if(screenProbePlacementEnabled_){
-        if (worldGIEnabled_) {
+        if (worldGIEnabled_ && (!playEnabled_ || !worldLights_.empty())) {
             rhimath::v3 sunCol{1.0f, 0.96f, 0.90f};
             for (const auto& l : worldLights_) {
                 if (l.type == primal::graphics::LightType::Directional) { sunCol = l.color; break; }
             }
             CaptureRequire(worldLightsPipeline_.RecordLightingAndBounce(
-                *dawnCmd, frameIndex_, viewProj, cameraPos_, true, true, sunDirection_, sunCol, true,
+                *dawnCmd, frameIndex_, viewProj, cameraPos_, !playEnabled_, !playEnabled_, sunDirection_, sunCol, true,
                 {rasterJitter.x, rasterJitter.y}),
                 "world multi-light deferred/bounce encoding failed");
-        } else {
+        }
+        if (!worldGIEnabled_ || playEnabled_) {
             primal::tests::dawn_sponza::DeferredLighting::Params p{};p.camera[0]=cameraPos_.x;p.camera[1]=cameraPos_.y;p.camera[2]=cameraPos_.z;
             p.lightDirection[0]=sunDirection_.x;p.lightDirection[1]=sunDirection_.y;p.lightDirection[2]=sunDirection_.z;p.lightDirection[3]=3;
             p.lightColor[0]=p.lightColor[1]=p.lightColor[2]=1;
@@ -1369,7 +1354,7 @@ void DawnSponzaRenderer::run() {
     const char* averagePrefix=std::getenv("SPONZA_AVERAGE_CAPTURE_PREFIX");
     const bool averageCapture=placementCapture||(screenProbePlacementEnabled_&&averagePrefix&&frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350));
     const bool historyCapture=screenProbePlacementEnabled_&&placementPrefix&&(placementCapture||frameIndex_<4||frameIndex_+2==u32(captureFrame?std::atoi(captureFrame):350));
-    if(screenProbePlacementEnabled_ && !playEnabled_){
+    if(screenProbePlacementEnabled_){
         primal::tests::dawn_sponza::ScreenProbePlacement::Params p{};p.viewProjection=viewProj;p.inverseVP=rhimath::Inverse(viewProj);
         p.camera[0]=cameraPos_.x;p.camera[1]=cameraPos_.y;p.camera[2]=cameraPos_.z;p.camera[3]=float(frameIndex_);
         p.trace[0]=50;p.trace[1]=2;p.cache[0]=30;p.cache[1]=1;p.cache[2]=.35f;p.hint[2]=1;
@@ -1410,7 +1395,7 @@ void DawnSponzaRenderer::run() {
 
     const char* gatherCapturePrefix=std::getenv("SPONZA_GATHER_CAPTURE_PREFIX");
     const bool gatherCapture=screenGatherEnabled_&&gatherCapturePrefix&&frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350);
-    if(screenGatherEnabled_ && !playEnabled_){
+    if(screenGatherEnabled_){
         primal::tests::dawn_sponza::ScreenGather::Params p{};p.inverseVP=rhimath::Inverse(viewProj);p.camera[0]=cameraPos_.x;p.camera[1]=cameraPos_.y;p.camera[2]=cameraPos_.z;
         const auto grid=graphics::lumen::DDGIFitGridFromBounds({-19.21f,-1.26f,-11.83f},{18.00f,14.29f,11.05f},3.f);
         p.originSpacing[0]=grid.origin.x;p.originSpacing[1]=grid.origin.y;p.originSpacing[2]=grid.origin.z;p.originSpacing[3]=3;
@@ -1440,21 +1425,19 @@ void DawnSponzaRenderer::run() {
 
     const char* fusionPrefix=std::getenv("SPONZA_FUSION_CAPTURE_PREFIX");
     const bool fusionCapture=screenProbePlacementEnabled_ && fusionPrefix && frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350);
-#ifdef __EMSCRIPTEN__
-    if (play_) {
-        play_->Composite(*dawnCmd, frameIndex_, {
-            depthTexture_, normalTexture_, ormTexture_, albedoTexture_, directTexture_,
-            worldLightsPipeline_.BounceIrradianceTexture(), environmentIBL_.Irradiance(),
-            environmentColor_.Output(), environmentVisibility_.Output(frameIndex_), hdrTexture_});
-    } else
-#endif
     if (screenProbePlacementEnabled_) {
         using Fusion = primal::tests::dawn_sponza::Fusion;
         auto inputs=Fusion::EmptyInputs();
-        inputs[Fusion::DDGI]=worldGIEnabled_ ? worldLightsPipeline_.BounceIrradianceTexture() : screenGather_.Diffuse();
-        inputs[Fusion::SPGI]=worldGIEnabled_ ? worldLightsPipeline_.BounceIrradianceTexture() : screenProbeGather_.Filtered();
+        const bool worldOnly = worldGIEnabled_ && !playEnabled_;
+        inputs[Fusion::DDGI]=worldOnly ? worldLightsPipeline_.BounceIrradianceTexture() : screenGather_.Diffuse();
+        inputs[Fusion::SPGI]=worldOnly ? worldLightsPipeline_.BounceIrradianceTexture() : screenProbeGather_.Filtered();
         inputs[Fusion::Albedo]=albedoTexture_;
         inputs[Fusion::Direct]=directTexture_;
+#ifdef __EMSCRIPTEN__
+        if (play_ && !worldLights_.empty())
+            inputs[Fusion::Direct] = play_->CombineLighting(*dawnCmd, frameIndex_, {
+                ormTexture_, albedoTexture_, directTexture_, worldLightsPipeline_.BounceIrradianceTexture()});
+#endif
         inputs[Fusion::ORM]=ormTexture_;
         inputs[Fusion::Specular]=screenGather_.Specular();
         inputs[Fusion::Environment]=environmentColor_.Output();

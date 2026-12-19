@@ -18,6 +18,7 @@ public:
     static_assert(sizeof(Vertex) == 32);
 
     bool Load(const char* path = "/assets/robot.play");
+    void ResetPose() { motion_ = Idle; time_ = 0; castTime_ = -1; posed_ = false; }
     // Origin is the feet. Yaw is in radians about +Y. Cast is a one-frame
     // event after spending mana, so holding Q cannot restart an animation.
     void Update(float dt, float x, float y, float z, float yaw, float speed,

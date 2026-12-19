@@ -26,7 +26,9 @@ All demos are the real engine core compiled to WebAssembly, not video captures.
 | [Real-time fluid](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/fluid/index.html) | Explosion / water / trail burst / cluster bloom interactive cases | WebGL 2 (mobile OK) |
 | [Sponza Play](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/#play) | Control the robot, change its lights, throw glowing orbs and push through moving curtains | WebGPU (Dawn) + Dynamic GI |
 
-WFC, the renderer and Sponza Play require a WebGPU-capable browser. In Sponza Play, move with WASD, drag to look around, jump with Space, cycle the lights with E and throw up to five orbs with Q.
+WFC, the renderer and Sponza Play require a WebGPU-capable browser. In Sponza Play, move with WASD, drag to look around, jump with Space, cycle the lights with E and throw up to five orbs with Q. Use J/L to turn the sun left/right, I/K to raise/lower it and R to reset the scene.
+
+Sponza Play uses the engine's Jolt character, rigid-body and soft-body systems. It shares the Dynamic GI demo's DDGI and screen probes (SPGI). WorldBounce computes indirect light from the robot and orbs.
 
 ## Highlights
 

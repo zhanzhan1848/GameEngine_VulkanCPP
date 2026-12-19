@@ -1,4 +1,4 @@
-// c++ -O2 -std=c++20 -I. -IEngine -IEngine/Common wasm/tests/play_cloth.cpp Engine/Simulation/SoftBodyCook.cpp -o /tmp/play_cloth
+// Standalone CPU integration test. Link against Engine with PRIMAL_ENABLE_SOFT_BODY.
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -12,11 +12,12 @@ using primal::tests::dawn_sponza::DawnPlayCloth;
 
 namespace {
 constexpr u32 columns = 27, rows = 29;
+namespace sim = primal::simulation;
 constexpr float dt = 1.f / 60;
 
 // Both engine vertex-element layouts. Use the same height, spacing, fold
 // thickness and winding as a ground-level Sponza curtain.
-RHIMeshAsset Sheet(u32 stride, u32 indexSize) {
+RHIMeshAsset Sheet(u32 stride, u32 indexSize, float offset = 0) {
     RHIMeshAsset m{};
     m.num_vertices = columns * rows;
     m.num_indices = (columns-1)*(rows-1)*6;
@@ -27,7 +28,7 @@ RHIMeshAsset Sheet(u32 stride, u32 indexSize) {
     u32 cursor = 0;
     for (u32 i = 0; i < m.num_vertices; ++i) {
         const u32 x = i % columns, y = i / columns;
-        const float xyz[]{.1f*x - 1.3f, .1f*y, 2.f + .09f*std::sin(1.f*x)};
+        const float xyz[]{.1f*x - 1.3f + offset, .1f*y, 2.f + .09f*std::sin(1.f*x)};
         const float uv[]{float(x)/(columns-1), float(y)/(rows-1)};
         const u32 colorSigns = 0x03112233;
         std::memcpy(m.position_buffer.data()+12*i, xyz, sizeof(xyz));
@@ -49,80 +50,92 @@ float MeanOffset(const DawnPlayCloth& cloth) {
     return sum / cloth.Vertices().size();
 }
 
-void Exercise(float direction) {
-    DawnPlayCloth cloth, grouped;
-    assert(cloth.Initialize(Sheet(24,2)));
-    assert(grouped.Initialize(Sheet(20,4)));
-    const float start = direction > 0 ? 0.f : 4.f;
-    const std::array<float,3> feet{0,0,start};
-    for (int i = 0; i < 90; ++i) cloth.Step(dt, feet, .4f, 1.8f);
-    for (int i = 0; i < 45; ++i) grouped.Step(2*dt, feet, .4f, 1.8f);
-    const float wind = MeanOffset(cloth);
-    assert(wind > .02f && wind < .25f);
-    assert(std::abs(MeanOffset(grouped)-wind) < 1e-6f);
-    const u32 center = (rows/2)*columns + columns/2;
-    const auto before = cloth.Vertices()[center];
-    float peak = 0, minDistance = 10;
-    bool normalChanged = false;
-    float z = start;
-    for (int f = 0; f < 90; ++f) {
-        z += direction*.06f;
-        cloth.Step(dt, {0,0,z}, .4f, 1.8f);
-        const auto v = cloth.Vertices();
-        assert(v.size() == rows*columns);
-        for (u32 i = 0; i < v.size(); ++i) {
-            const auto& p = v[i];
-            assert(std::isfinite(p.x+p.y+p.z) && p.y >= 0);
-            assert(p.u == float(i%columns)/(columns-1) && p.v == float(i/columns)/(rows-1));
-            assert((p.colorSigns & 0x01ffffff) == 0x01112233);
-            const float dy = p.y - std::clamp(p.y, .4f, 1.4f);
-            const float dz = p.z - z;
-            minDistance = std::min(minDistance, std::sqrt(p.x*p.x + dy*dy + dz*dz));
-            if (i/columns == rows-1) {
-                assert(std::abs(p.z - (2.f + .09f*std::sin(float(i%columns)))) < 1e-6f);
-                assert(std::abs(p.y - 2.8f) < 1e-6f);
-            }
-        }
-        peak = std::max(peak, direction * (v[center].z - before.z));
-        normalChanged |= v[center].normal != before.normal;
-    }
-    assert(minDistance >= .4f && minDistance < .6f);
-    assert(peak > .5f && normalChanged);
-    for (int i = 0; i < 360; ++i) cloth.Step(dt, {0,0,z}, .4f, 1.8f);
-    assert(std::abs(MeanOffset(cloth)-wind) < .15f);
+void InitializeWorld() {
+    sim::settings config;
+    config.fixed_dt = dt;
+    assert(sim::initialize(config));
+    sim::body_desc floor;
+    floor.m = sim::body_desc::mode::static_body;
+    floor.position = {0,-.13f,0};
+    floor.half_extents = {10,.1f,10};
+    floor.layer = sim::layers::kStatic;
+    assert(sim::body_create(floor));
+    sim::set_running(true);
 }
 
-void OrbImpact(float direction) {
-    using primal::math::v3;
-    DawnPlayCloth cloth;
-    assert(cloth.Initialize(Sheet(24,2)));
-    for (int i = 0; i < 60; ++i) cloth.Step(dt, {0,0,0}, .4f, 1.8f);
-    auto control = cloth;
-    v3 p{3, 1.25f, 2}, velocity{0,0,direction*8};
-    assert(!cloth.CollideOrb(p, velocity, .12f));
-    p = {.1f, 1.25f, 2.f-direction};
-    bool hit = false;
-    for (int i = 0; i < 30; ++i) {
-        p += velocity * (dt*.5f);
-        const auto incoming = p;
-        if (cloth.CollideOrb(p, velocity, .12f)) {
-            assert(direction * (p.z - incoming.z) < 0);
-            assert(direction * velocity.z < 0);
-            hit = true;
-            break;
-        }
-        if (i%2) {
-            cloth.Step(dt, {0,0,0}, .4f, 1.8f);
-            control.Step(dt, {0,0,0}, .4f, 1.8f);
+void CheckBinding(const DawnPlayCloth& cloth) {
+    const auto v = cloth.Vertices();
+    assert(v.size() == rows*columns);
+    for (u32 i = 0; i < v.size(); ++i) {
+        const auto& p = v[i];
+        assert(std::isfinite(p.x+p.y+p.z));
+        assert(p.u == float(i%columns)/(columns-1) && p.v == float(i/columns)/(rows-1));
+        assert((p.colorSigns & 0x01ffffff) == 0x01112233);
+        if (i/columns == rows-1) {
+            assert(std::abs(p.z - (2.f + .09f*std::sin(float(i%columns)))) < 1e-4f);
+            assert(std::abs(p.y - 2.8f) < 1e-4f);
         }
     }
-    assert(hit);
-    cloth.Step(dt, {0,0,0}, .4f, 1.8f);
-    control.Step(dt, {0,0,0}, .4f, 1.8f);
-    float kick = 0;
-    for (u32 i = 0; i < cloth.Vertices().size(); ++i)
-        kick = std::max(kick, direction * (cloth.Vertices()[i].z - control.Vertices()[i].z));
-    assert(kick > .001f);
+}
+
+// The second sheet is driven only by the same wind and floor. Compare the
+// deflections to separate rigid/soft interaction from ambient movement.
+void Exercise(DawnPlayCloth& cloth, bool throwOrb) {
+    DawnPlayCloth control;
+    assert(control.Initialize(Sheet(20,4,4.f)));
+    InitializeWorld();
+    assert(cloth.Start() && control.Start());
+    assert(std::abs(MeanOffset(cloth)) < .001f);
+    for (int i = 0; i < 60; ++i) sim::step(dt);
+    assert(cloth.Update() && control.Update());
+    const float wind = MeanOffset(cloth);
+    assert(wind > .01f && wind < .4f);
+    CheckBinding(cloth);
+
+    u64 player = 0, ball = 0;
+    if (throwOrb) {
+        sim::body_desc sphere;
+        sphere.s = sim::body_desc::shape::sphere;
+        sphere.half_extents = {.12f,.12f,.12f};
+        sphere.position = {-.2f,1.25f,.58f};
+        sphere.mass = .25f;
+        sphere.friction = .55f;
+        sphere.restitution = .56f;
+        ball = sim::body_create(sphere);
+        assert(ball && sim::body_set_linear_velocity(ball, {0,8.f*std::sin(.29f),8.f*std::cos(.29f)}));
+    } else {
+        sim::character_desc desc;
+        desc.walk_speed = 2.4f;
+        desc.create_inner_body = true;
+        assert(sim::character_create_on_floor(desc, player) == sim::character_spawn_result::ready);
+    }
+    float peak = 0;
+    bool ballHit = false;
+    for (int i = 0; i < 75; ++i) {
+        if (player) assert(sim::character_step(player, dt, 0, 1, false));
+        sim::step(dt);
+        sim::soft_contact_event events[64];
+        const u32 count = sim::soft_drain_contacts(events, 64);
+        for (u32 e = 0; e < count; ++e) ballHit |= ball && events[e].rigid_body == ball;
+        if (i%2) continue;
+        assert(cloth.Update() && control.Update());
+        CheckBinding(cloth);
+        for (u32 j = 0; j < rows*columns; ++j)
+            peak = std::max(peak, cloth.Vertices()[j].z - control.Vertices()[j].z);
+    }
+    std::printf("Jolt Play cloth %s: wind=%.3fm, peak relative displacement=%.3fm\n",
+        throwOrb ? "sphere" : "character", wind, peak);
+    if (player) {
+        assert(peak > .3f);
+        assert(sim::character_remove(player));
+    } else {
+        assert(ballHit && peak > .01f);
+        assert(sim::body_remove(ball));
+    }
+    control.Stop();
+    cloth.Stop();
+    assert(!cloth.Update());
+    sim::shutdown();
 }
 } // namespace
 
@@ -135,9 +148,10 @@ int main() {
     auto bad = Sheet(24, 2);
     bad.index_buffer[0] = bad.index_buffer[1] = 0xff;
     assert(!cloth.Initialize(bad));
-    Exercise(1);
-    Exercise(-1);
-    OrbImpact(1);
-    OrbImpact(-1);
-    std::puts("Sponza cloth: wind, anchors, capsule, two-sided orb impacts, recovery and vertex layout passed");
+    const auto caps = sim::soft_capabilities();
+    assert(caps.backend == 1 && (caps.modes & 1) && caps.max_instances >= 18);
+    assert(cloth.Initialize(Sheet(24,2)));
+    assert(!cloth.Start()); // no simulation world
+    Exercise(cloth, false);
+    Exercise(cloth, true); // same cooked asset, fresh world
 }

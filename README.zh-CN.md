@@ -25,7 +25,9 @@ WebAssembly——下面的演示都是在你浏览器里实时运行的。
 | [实时流体模拟](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/fluid/index.html) | 爆炸 / 水流 / 拖尾爆发 / 集群辉光四个交互案例 | WebGL 2（移动端可跑） |
 | [引擎整合 · Sponza 机器人](https://zhanzhan1848.github.io/GameEngine_VulkanCPP/#play) | 第三人称控制机器人，切换灯光、抛出光球、推开随风摆动的布帘 | WebGPU (Dawn) + Dynamic GI |
 
-WFC、基础渲染和引擎整合需要支持 WebGPU 的浏览器。进入引擎整合后，用 WASD 移动，拖动鼠标转动视角，空格跳跃，E 切换灯光，Q 投掷光球，每局最多五次。
+WFC、基础渲染和引擎整合需要支持 WebGPU 的浏览器。进入引擎整合后，用 WASD 移动，拖动鼠标转动视角，空格跳跃，E 切换灯光，Q 投掷光球，每局最多五次。用 J/L 左右转动太阳，I/K 升降太阳，R 重置场景。
+
+引擎整合复用引擎内的 Jolt 角色控制器、刚体和柔体系统。场景与 Dynamic GI 演示共用 DDGI 和屏幕探针（SPGI），机器人和光球的间接光由 WorldBounce 计算。
 
 ## 核心特性
 

@@ -19,17 +19,24 @@ public:
     DawnPlayScene& operator=(const DawnPlayScene&) = delete;
     ~DawnPlayScene();
 
-    void AddSolid(std::shared_ptr<const graphics::ray_geometry::MeshBLAS> mesh) { world_.AddMesh(std::move(mesh)); }
+    void AddSolid(std::shared_ptr<const graphics::ray_geometry::MeshBLAS> mesh, std::string_view diffusePath) {
+        world_.AddMesh(std::move(mesh), diffusePath);
+    }
     bool AddCloth(const RHIMeshAsset& asset, ResourceHandle vertices);
     bool Initialize(DawnDevice& device, u32 width, u32 height, const ResourceHandle (&views)[3]);
     bool Update(std::vector<graphics::RenderLight>& lights);
     const DawnPlayWorld::State& State() const { return world_.GetState(); }
     void Draw(DawnCommandBuffer& cmd) const;
     void Record(DawnCommandBuffer& cmd, const RenderPassDesc& prepass, u32 frame);
+    bool WasReset() const { return reset_; }
+    bool SunChanged() const { return sunChanged_; }
+    float SunYaw() const { return sunYaw_; }
+    float SunElevation() const { return sunElevation_; }
+    ResourceHandle LocalDirect() const { return localDirect_; }
     struct Lighting {
-        ResourceHandle depth, normals, orm, albedo, direct, bounce, sky, reflections, visibility, hdr;
+        ResourceHandle orm, albedo, sunlight, localBounce;
     };
-    void Composite(DawnCommandBuffer& cmd, u32 frame, const Lighting& lighting);
+    ResourceHandle CombineLighting(DawnCommandBuffer& cmd, u32 frame, const Lighting& lighting);
     ResourceHandle Bloom() const { return bloom_; }
     void Present() const;
 
@@ -41,7 +48,8 @@ private:
     };
     void BuildOrbs(std::vector<u32>& indices);
     bool InitBloom();
-    bool InitComposite(const ResourceHandle (&views)[3]);
+    bool InitComposite();
+    bool ResetScene();
     ShaderHandle Shader(const char* file, ShaderStage stage, const char* entry);
     DawnPlayWorld world_;
     DawnPlayRobot robot_;
@@ -49,6 +57,9 @@ private:
     std::vector<Vertex> sphere_, balls_;
     u32 orbIndices_ = 0, indexCount_ = 0;
     double lastTime_ = 0;
+    bool reset_ = false, sunChanged_ = false;
+    float sunYaw_ = 0, sunElevation_ = 0;
+    ResourceHandle localDirect_ = handles::INVALID_RESOURCE, combined_ = handles::INVALID_RESOURCE;
     DawnDevice* device_ = nullptr;
     u32 width_ = 0, height_ = 0;
     ResourceHandle vertices_ = handles::INVALID_RESOURCE, indices_ = handles::INVALID_RESOURCE;

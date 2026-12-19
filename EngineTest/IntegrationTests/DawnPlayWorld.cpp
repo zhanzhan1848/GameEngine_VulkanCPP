@@ -7,180 +7,157 @@
 
 namespace primal::tests::dawn_sponza {
 namespace {
-using math::v3;
-using graphics::rhi::math::Cross;
+namespace sim = primal::simulation;
+using primal::math::v3;
 using graphics::rhi::math::Dot;
+using graphics::rhi::math::Length;
 using graphics::ray_geometry::MeshBLAS;
-using graphics::ray_geometry::Triangle;
-
-constexpr float kStep = 1.f / 120.f;
-constexpr float kGravity = 9.81f;
-constexpr float kSkin = .0001f;
-constexpr float kWalkSpeed = 2.4f;     // PlayRobotAnimation.WalkSpeed
-constexpr float kJumpSpeed = 4.4f;     // PhysicsWorld::character_step
-constexpr float kSpan = DawnPlayWorld::kHeight - 2 * DawnPlayWorld::kRadius;
 
 v3 Up(float y) { return {0, y, 0}; }
 v3 Forward(float yaw) { return {std::sin(yaw), 0, std::cos(yaw)}; }
 v3 Right(float yaw) { return {-std::cos(yaw), 0, std::sin(yaw)}; }
 v3 XYZ(const float* p) { return {p[0], p[1], p[2]}; }
-float LengthSquared(v3 p) { return Dot(p, p); }
 
-// Separation vector from the triangle to a vertical segment. The minimum is
-// either an endpoint projected on the face, or a closest pair on an edge.
-// For an interior pair on the vertical segment only the XZ distance matters.
-v3 Separation(const Triangle& t, v3 bottom, float span) {
-    const v3 a = XYZ(t.a), b = a + XYZ(t.e1), c = a + XYZ(t.e2);
-    const v3 n = Cross(b - a, c - a);
-    const float n2 = LengthSquared(n);
-    v3 best = bottom - a;
-    auto take = [&](v3 v) {
-        if (LengthSquared(v) < LengthSquared(best)) best = v;
-    };
-    auto face = [&](v3 p) {
-        if (n2 > 1.e-16f && Dot(Cross(b - a, p - a), n) >= 0 &&
-            Dot(Cross(c - b, p - b), n) >= 0 && Dot(Cross(a - c, p - c), n) >= 0)
-            take(n * (Dot(p - a, n) / n2));
-    };
-    face(bottom);
-    if (span > 0) face(bottom + Up(span));
-    auto edge = [&](v3 start, v3 end) {
-        const v3 d = end - start, v = bottom - start;
-        const float d2 = LengthSquared(d);
-        if (d2 == 0) return;
-        auto endpoint = [&](v3 q) { take(q - d * std::clamp(Dot(q, d) / d2, 0.f, 1.f)); };
-        endpoint(v);
-        if (span == 0) return;
-        endpoint(v + Up(span));
-        const float horizontal = d.x * d.x + d.z * d.z;
-        const float u = horizontal > 0 ? std::clamp((v.x * d.x + v.z * d.z) / horizontal, 0.f, 1.f) : 0.f;
-        const v3 q = v - d * u;
-        take(q + Up(std::clamp(-q.y, 0.f, span)));
-    };
-    edge(a, b);
-    edge(b, c);
-    edge(c, a);
-    return best;
+float CameraClearance(v3 origin, v3 offset) {
+    const float length = Length(offset);
+    float distance{};
+    if (length > .001f && sim::sphere_cast_static(origin, offset / length, length, .2f, distance))
+        return std::max(0.f, distance - .005f) / length;
+    return 1;
 }
 }
 
-void DawnPlayWorld::AddMesh(std::shared_ptr<const MeshBLAS> mesh) {
-    meshes_.push_back(std::move(mesh));
+DawnPlayWorld::~DawnPlayWorld() {
+    if (initialized_) sim::shutdown();
 }
 
-bool DawnPlayWorld::Start(u32 seed) {
-    // The outer walls have gaps facing the gallery. Use the actual ground
-    // slab's footprint as a final guard, not the much larger exterior roof.
+void DawnPlayWorld::AddMesh(std::shared_ptr<const MeshBLAS> mesh, std::string_view diffusePath) {
+    // Keep the exact floor, masonry and ground-level columns in the cloth
+    // contact set. Upper ornament, fixtures, vegetation and props retain all
+    // their triangles for character, camera and rigid-body collisions.
+    const auto name = diffusePath.substr(diffusePath.find_last_of("/\\") + 1);
+    const bool structure = name.empty() || name.starts_with("Sponza_Floor_") ||
+                           name.starts_with("Sponza_Bricks_") || name.starts_with("Sponza_Column_a_");
+    meshes_.push_back({std::move(mesh), structure ? sim::layers::kStatic : sim::layers::kStaticDetail});
+}
+
+bool DawnPlayWorld::CreateScene() {
+    // Same world-space triangle stream as PipelineCreatePlayMeshBody. The
+    // reference Sponza instances have identity transforms. Soft meshes are
+    // registered through soft_create_cloth and never enter the static shape.
+    sim::body_desc solid{};
+    solid.m = sim::body_desc::mode::static_body;
+    solid.layer = sim::layers::kStatic;
+    solid.debug_draw_proxy = false;
     float area = 0;
-    for (const auto& mesh : meshes_) {
+    v3 lo{}, hi{};
+    for (const auto& [mesh, layer] : meshes_) {
         if (!mesh || mesh->nodes.empty() || mesh->triangles.empty()) return false;
-        const auto& root = mesh->nodes[0];
-        const v3 lo = XYZ(root.lo), hi = XYZ(root.hi);
-        if (lo.x > -kRadius || hi.x < kRadius || lo.z > -kRadius || hi.z < kRadius ||
-            hi.y - lo.y > .001f || lo.y < -.75f || hi.y > .35f) continue;
-        const float footprint = (hi.x - lo.x) * (hi.z - lo.z);
-        if (footprint <= area) continue;
-        const float floor = (lo.y + hi.y) * .5f;
-        for (const auto& triangle : mesh->triangles) {
-            if (LengthSquared(Separation(triangle, Up(floor), 0)) > 1.e-8f) continue;
-            floorMin_ = {lo.x, floor, lo.z};
-            floorMax_ = {hi.x, floor, hi.z};
+        if (layer == sim::layers::kStaticDetail) continue;
+        const auto& box = mesh->nodes[0];
+        const v3 a = XYZ(box.lo), b = XYZ(box.hi);
+        // Sponza's courtyard floor is the largest flat mesh at the spawn.
+        const float footprint = (b.x - a.x) * (b.z - a.z);
+        if (footprint > area && a.x < 0 && b.x > 0 && a.z < 0 && b.z > 0 &&
+            b.y - a.y < .001f && a.y > -.75f && b.y < .35f) {
+            lo = a;
+            hi = b;
             area = footprint;
-            break;
         }
     }
-    if (area == 0) return false;
-    state_ = {};
-    state_.feet = Up(floorMin_.y);
-    aimPitch_ = state_.pitch;
-    random_ = seed ? seed : 0xba5eba11u;
-    accumulator_ = verticalSpeed_ = 0;
-    clearedPlayer_.fill(false);
-    AimCamera();
+    if (!area) return false;
+    // A single MeshShape per layer keeps the number of Jolt mesh queries
+    // per cloth vertex independent of the source's many material submeshes.
+    for (const auto layer : {sim::layers::kStaticDetail, sim::layers::kStatic}) {
+        size_t corners = 0;
+        for (const auto& source : meshes_)
+            if (source.layer == layer) corners += source.mesh->triangles.size() * 3;
+        if (!corners) continue;
+        std::vector<v3> vertices;
+        std::vector<u32> indices;
+        vertices.reserve(corners);
+        indices.reserve(corners);
+        for (const auto& source : meshes_) {
+            if (source.layer != layer) continue;
+            for (const auto& t : source.mesh->triangles) {
+                const v3 a = XYZ(t.a);
+                const u32 first = u32(vertices.size());
+                vertices.push_back(a);
+                vertices.push_back(a + XYZ(t.e1));
+                vertices.push_back(a + XYZ(t.e2));
+                indices.insert(indices.end(), {first, first + 1, first + 2});
+            }
+        }
+        solid.layer = layer;
+        if (!sim::body_create_mesh(solid, vertices.data(), u32(vertices.size()),
+                                   indices.data(), u32(indices.size()))) return false;
+    }
+
+    // As in the editor's default Play project, close the exposed edges with
+    // static colliders. They do not modify the render mesh or teleport bodies.
+    const v3 center = (lo + hi) * .5f + Up(5);
+    const v3 half = (hi - lo) * .5f;
+    solid.layer = sim::layers::kStatic;
+    for (float sign : {-1.f, 1.f}) {
+        solid.position = center + v3{sign * (half.x + .1f), 0, 0};
+        solid.half_extents = {.1f, 5.5f, half.z + .2f};
+        if (!sim::body_create(solid)) return false;
+        solid.position = center + v3{0, 0, sign * (half.z + .1f)};
+        solid.half_extents = {half.x + .2f, 5.5f, .1f};
+        if (!sim::body_create(solid)) return false;
+    }
     return true;
 }
 
-DawnPlayWorld::Hit DawnPlayWorld::Sweep(v3 bottom, float span, float radius, v3 delta) const {
-    Hit hit{};
-    if (LengthSquared(delta) < 1.e-16f) return hit;
-    auto plane = [&](float gap, v3 normal) {
-        const float closing = -Dot(delta, normal);
-        if (closing > 0 && gap < closing * hit.fraction)
-            hit = {std::max(0.f, gap / closing), normal};
-    };
-    plane(bottom.y - radius - floorMin_.y, Up(1));
-    plane(bottom.x - radius - floorMin_.x, v3{1, 0, 0});
-    plane(floorMax_.x - bottom.x - radius, v3{-1, 0, 0});
-    plane(bottom.z - radius - floorMin_.z, v3{0, 0, 1});
-    plane(floorMax_.z - bottom.z - radius, v3{0, 0, -1});
-
-    v3 lo{}, hi{};
-    for (int i = 0; i < 3; ++i) {
-        lo[i] = bottom[i] + std::min(0.f, delta[i]) - radius - kSkin;
-        hi[i] = bottom[i] + std::max(0.f, delta[i]) + radius + kSkin;
-    }
-    hi.y += span;
-    for (const auto& mesh : meshes_) {
-        // BuildMeshBLAS rejects depth >=63. No per-step allocation or CPU
-        // copy of the renderer's triangle set.
-        u32 pending[64], size = 1;
-        pending[0] = 0;
-        while (size) {
-            const auto& node = mesh->nodes[pending[--size]];
-            if (node.lo[0] > hi.x || node.lo[1] > hi.y || node.lo[2] > hi.z ||
-                node.hi[0] < lo.x || node.hi[1] < lo.y || node.hi[2] < lo.z) continue;
-            if (!node.links[3]) {
-                pending[size++] = node.links[0];
-                pending[size++] = node.links[1];
-                continue;
-            }
-            for (u32 i = 0; i < node.links[3]; ++i) {
-                const auto& triangle = mesh->triangles[node.links[2] + i];
-                // Conservative advancement against the current separating
-                // plane. Test both faces, edges and corners even on thin walls.
-                float t = 0;
-                for (int iter = 0; iter < 12 && t < hit.fraction; ++iter) {
-                    const v3 separation = Separation(triangle, bottom + delta * t, span);
-                    const float distance = std::sqrt(LengthSquared(separation));
-                    if (distance < 1.e-7f) break;
-                    const v3 normal = separation / distance;
-                    const float closing = -Dot(delta, normal);
-                    if (closing <= 1.e-7f) break;
-                    if (distance <= radius + kSkin) {
-                        hit = {t, normal};
-                        break;
-                    }
-                    t += (distance - radius) / closing;
-                }
-            }
+bool DawnPlayWorld::Start(u32 seed) {
+    if (!initialized_) {
+        if (meshes_.empty() || sim::is_initialized()) return false;
+        sim::settings settings{};
+        settings.fixed_dt = clock_.fixed_dt;
+        settings.max_sub_steps = clock_.max_sub_steps;
+        if (!sim::initialize(settings)) return false;
+        if (!CreateScene()) {
+            sim::shutdown();
+            return false;
         }
+        meshes_.clear();
+        initialized_ = true;
     }
-    return hit;
+    if (character_ && !sim::character_remove(character_)) return false;
+    for (auto& id : bodies_) {
+        if (id && !sim::body_remove(id)) return false;
+        id = 0;
+    }
+    sim::character_desc player{};
+    player.height = kHeight;
+    player.radius = kRadius;
+    player.walk_speed = 2.4f; // PlayRobotAnimation.WalkSpeed
+    player.create_inner_body = true;
+    if (sim::character_create_on_floor(player, character_) != sim::character_spawn_result::ready)
+        return false;
+    state_ = {};
+    aimPitch_ = state_.pitch;
+    random_ = seed ? seed : 0xba5eba11u;
+    clock_.reset();
+    jumpPending_ = false;
+    sim::set_running(true);
+    return ReadPoses();
 }
 
-bool DawnPlayWorld::Move(v3& bottom, float span, float radius, v3& velocity) const {
-    float remaining = kStep;
-    bool grounded = false;
-    for (int i = 0; i < 5; ++i) {
-        const v3 delta = velocity * remaining;
-        const Hit hit = Sweep(bottom, span, radius, delta);
-        bottom += delta * hit.fraction;
-        if (hit.fraction >= 1) break;
-        remaining *= 1 - hit.fraction;
-        const float incoming = Dot(velocity, hit.normal);
-        const bool sphere = span == 0;
-        const float restitution = sphere && incoming < -.65f ? .56f : 0.f;
-        velocity -= hit.normal * ((1 + restitution) * incoming);
-        if (hit.normal.y > .65f) {
-            grounded = true;
-            if (sphere) {
-                const float damping = restitution > 0 ? .8f : .975f;
-                velocity.x *= damping;
-                velocity.z *= damping;
-            }
-        }
+bool DawnPlayWorld::ReadPoses() {
+    sim::character_state player{};
+    if (!sim::character_get_state(character_, player)) return false;
+    state_.feet = player.position;
+    state_.grounded = player.grounded;
+    state_.speed = player.horizontal_speed;
+    for (int i = 0; i < state_.orbCount; ++i) {
+        sim::body_transform transform{};
+        if (!sim::body_get_transform(bodies_[i], transform)) return false;
+        state_.orbs[i].position = transform.position;
+        state_.orbs[i].velocity = transform.linear_velocity;
     }
-    return grounded;
+    AimCamera();
+    return true;
 }
 
 void DawnPlayWorld::AimCamera() {
@@ -188,132 +165,81 @@ void DawnPlayWorld::AimCamera() {
     const v3 pivot = s.feet + Up(1.22f);
     const v3 view = Forward(s.yaw) * std::cos(aimPitch_) + Up(std::sin(aimPitch_));
     const v3 arm = Right(s.yaw) * .52f - view * 2.9f;
-    // Sweep the whole boom including the shoulder offset. The near-plane
-    // corners remain in front of the obstruction when the boom retracts.
-    const float fraction = Sweep(pivot, 0, .2f, arm).fraction;
+    const float fraction = CameraClearance(pivot, arm);
     v3 offset = arm * fraction;
     s.pitch = aimPitch_;
     if (fraction < .7f) {
-        // Lift the eye above the head when backing against a wall, where a
-        // purely retracted camera would end up inside the robot. Keep the
-        // user's aim independent of this temporary change in view angle.
+        // Raise the camera above the head when backed into a wall. Preserve
+        // the user's aim independently of the temporary change in pitch.
         const v3 lift = Up(3.4f * (.7f - fraction));
-        offset += lift * Sweep(pivot + offset, 0, .2f, lift).fraction;
-        offset = offset * Sweep(pivot, 0, .2f, offset).fraction;
+        offset += lift * CameraClearance(pivot + offset, lift);
+        offset = offset * CameraClearance(pivot, offset);
         s.pitch = std::atan2(-offset.y, -Dot(offset, Forward(s.yaw)));
     }
     s.camera = pivot + offset;
 }
 
-void DawnPlayWorld::Throw() {
+bool DawnPlayWorld::Throw() {
     auto& s = state_;
-    if (s.orbCount == kMaxOrbs) return;
-    auto& orb = s.orbs[s.orbCount++];
-    s.mana = 100 - s.orbCount * (100 / kMaxOrbs);
-    s.facing = s.yaw;
-    // Sweep from inside the player's capsule to the launch socket. Spawning
-    // unconditionally at arm's length would place an orb behind a nearby wall.
-    const v3 shoulder = s.feet + Up(1.28f) + Right(s.yaw) * .2f;
-    const v3 reach = Forward(s.yaw) * .58f;
-    orb.position = shoulder + reach * Sweep(shoulder, 0, kOrbRadius, reach).fraction;
-    const float angle = std::clamp(aimPitch_ + .45f, -.55f, .95f);
-    orb.velocity = (Forward(s.yaw) * std::cos(angle) + Up(std::sin(angle))) * 8.f;
-
-    random_ ^= random_ << 13;
-    random_ ^= random_ >> 17;
-    random_ ^= random_ << 5;
-    const float hue = float(random_ & 0xffffffu) * (6.f / 16777216.f);
-    for (int i = 0; i < 3; ++i) {
-        const float d = std::abs(hue - 2 * i);
-        orb.color[i] = .05f + .95f * std::clamp(2.f - std::min(d, 6.f - d), 0.f, 1.f);
+    if (s.orbCount == kMaxOrbs) return true;
+    const v3 forward = Forward(s.yaw), side = Right(s.yaw);
+    const v3 chest = s.feet + Up(1.28f);
+    sim::body_desc ball{};
+    ball.s = sim::body_desc::shape::sphere;
+    ball.half_extents = {kOrbRadius, kOrbRadius, kOrbRadius};
+    ball.mass = .25f;
+    ball.friction = .55f;
+    ball.restitution = .56f;
+    ball.debug_draw_proxy = false;
+    // Find a free launch socket outside the character's inner collider.
+    // Near a wall the hand may be blocked, so try the other side or overhead.
+    for (v3 offset : {forward * .58f + side * .2f, side * .58f, -side * .58f, Up(.72f)}) {
+        float hit{};
+        const float distance = Length(offset);
+        if (sim::sphere_cast_static(chest, offset / distance, distance, kOrbRadius, hit)) continue;
+        ball.position = chest + offset;
+        const u64 body = sim::body_create(ball);
+        if (!body) return false;
+        const float angle = std::clamp(aimPitch_ + .45f, -.55f, .95f);
+        const v3 velocity = (forward * std::cos(angle) + Up(std::sin(angle))) * 8.f;
+        if (!sim::body_set_linear_velocity(body, velocity)) {
+            sim::body_remove(body);
+            return false;
+        }
+        s.facing = s.yaw;
+        bodies_[s.orbCount] = body;
+        auto& orb = s.orbs[s.orbCount++];
+        s.mana = 100 - s.orbCount * (100 / kMaxOrbs);
+        random_ ^= random_ << 13;
+        random_ ^= random_ >> 17;
+        random_ ^= random_ << 5;
+        const float hue = float(random_ & 0xffffffu) * (6.f / 16777216.f);
+        for (int i = 0; i < 3; ++i) {
+            const float d = std::abs(hue - 2 * i);
+            orb.color[i] = .05f + .95f * std::clamp(2.f - std::min(d, 6.f - d), 0.f, 1.f);
+        }
+        break;
     }
+    return true;
 }
 
-void DawnPlayWorld::SolveOrbContacts(v3 playerVelocity, const ClothContact& cloth) {
+bool DawnPlayWorld::Update(float seconds, const Input& input) {
+    if (!initialized_ || !character_) return false;
     auto& s = state_;
-    auto push = [&](Orb& orb, v3 correction) {
-        const Hit hit = Sweep(orb.position, 0, kOrbRadius, correction);
-        orb.position += correction * hit.fraction;
-        return hit;
-    };
-    const v3 bottom = s.feet + Up(kRadius);
-    for (int i = 0; i < s.orbCount; ++i) {
-        Orb& a = s.orbs[i];
-        if (cloth) {
-            v3 position = a.position, velocity = a.velocity;
-            if (cloth(position, velocity, kOrbRadius)) {
-                // A displaced curtain can squeeze a sphere against a pillar
-                // or floor. Sweep the separation too, then reject inward speed.
-                const Hit hit = push(a, position - a.position);
-                a.velocity = velocity - hit.normal * std::min(0.f, Dot(velocity, hit.normal));
-            }
-        }
-        const v3 axis = bottom + Up(std::clamp(a.position.y - bottom.y, 0.f, kSpan));
-        const v3 away = a.position - axis;
-        const float distance = std::sqrt(LengthSquared(away));
-        if (distance >= kRadius + kOrbRadius) {
-            clearedPlayer_[i] = true;
-        } else if (clearedPlayer_[i] && distance > .00001f) {
-            const v3 n = away / distance;
-            push(a, n * (kRadius + kOrbRadius - distance));
-            a.velocity -= n * (1.35f * std::min(0.f, Dot(a.velocity - playerVelocity, n)));
-        }
-        for (int j = 0; j < i; ++j) {
-            Orb& b = s.orbs[j];
-            const v3 separation = a.position - b.position;
-            if (LengthSquared(separation) >= 4 * kOrbRadius * kOrbRadius) continue;
-            const float d = std::sqrt(LengthSquared(separation));
-            const v3 n = d > .00001f ? separation / d : Right(s.yaw);
-            const v3 correction = n * (kOrbRadius - d * .5f);
-            push(a, correction);
-            push(b, -correction);
-            const float impulse = -.8f * std::min(0.f, Dot(a.velocity - b.velocity, n));
-            a.velocity += n * impulse;
-            b.velocity -= n * impulse;
-        }
-    }
-}
-
-void DawnPlayWorld::Step(v3 intent, const ClothContact& cloth) {
-    auto& s = state_;
-    const v3 before = s.feet;
-    v3 bottom = before + Up(kRadius);
-    v3 velocity = intent * kWalkSpeed + Up(verticalSpeed_ - kGravity * kStep);
-    s.grounded = Move(bottom, kSpan, kRadius, velocity);
-    s.feet = bottom - Up(kRadius);
-    verticalSpeed_ = s.grounded ? 0 : velocity.y;
-    const v3 actual = (s.feet - before) / kStep;
-    s.speed = std::hypot(actual.x, actual.z);
-    for (int i = 0; i < s.orbCount; ++i) {
-        auto& orb = s.orbs[i];
-        orb.velocity.y -= kGravity * kStep;
-        Move(orb.position, 0, kOrbRadius, orb.velocity);
-    }
-    SolveOrbContacts(actual, cloth);
-}
-
-void DawnPlayWorld::Update(float seconds, const Input& input, const ClothContact& cloth) {
-    auto& s = state_;
-    s.yaw = std::remainder(s.yaw + input.yawDelta, math::two_pi);
+    s.yaw = std::remainder(s.yaw + input.yawDelta, primal::math::two_pi);
     aimPitch_ = std::clamp(aimPitch_ + input.pitchDelta, -.9f, .4f);
-    v3 intent = Forward(s.yaw) * input.forward + Right(s.yaw) * input.right;
-    const float speed = std::sqrt(LengthSquared(intent));
-    if (speed > 0) {
-        intent /= speed;
-        s.facing = std::atan2(intent.x, intent.z);
-    }
+    const v3 intent = Forward(s.yaw) * input.forward + Right(s.yaw) * input.right;
+    if (input.forward || input.right) s.facing = std::atan2(intent.x, intent.z);
     if (input.light) s.lamp = (s.lamp + 1) % 3;
-    if (input.throwOrb) Throw();
-    if (input.jump && s.grounded) {
-        verticalSpeed_ = kJumpSpeed;
-        s.grounded = false;
+    if (input.throwOrb && !Throw()) return false;
+    jumpPending_ |= input.jump;
+    const u32 steps = clock_.advance(seconds);
+    for (u32 i = 0; i < steps; ++i) {
+        if (!sim::character_step(character_, clock_.fixed_dt, intent.x, intent.z, jumpPending_))
+            return false;
+        jumpPending_ = false;
+        sim::step(clock_.fixed_dt);
     }
-    // Avoid replaying an entire background-tab pause on the first visible frame.
-    accumulator_ += std::clamp(seconds, 0.f, .1f);
-    while (accumulator_ >= kStep) {
-        Step(intent, cloth);
-        accumulator_ -= kStep;
-    }
-    AimCamera();
+    return ReadPoses();
 }
 }

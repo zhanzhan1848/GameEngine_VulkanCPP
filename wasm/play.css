@@ -92,7 +92,7 @@ canvas:active { cursor: grabbing; }
 .gauge progress::-webkit-progress-bar { background: transparent; }
 .gauge progress::-webkit-progress-value { background: var(--bar); transition: width .14s; }
 .gauge progress::-moz-progress-bar { background: var(--bar); }
-footer { flex-wrap: wrap; justify-content: center; gap: 8px clamp(14px, 2.5vw, 44px); color: #c6d1e3; }
+footer { flex-wrap: wrap; justify-content: center; gap: 8px clamp(12px, 1.6vw, 32px); color: #c6d1e3; }
 footer span { white-space: nowrap; }
 kbd {
   display: inline-block;
@@ -110,9 +110,15 @@ kbd {
 }
 small { color: #9bacbf; }
 #charges { display: inline-block; color: #65caff; margin-left: 4px; }
+@media (max-width: 1160px) {
+  footer { display: grid; grid-template-columns: repeat(4, max-content); column-gap: 3vw; }
+}
 @media (max-width: 680px), (max-height: 520px) {
   header, footer { padding: 6px 10px; font-size: 12px; gap: 5px 10px; }
   .tech, small { display: none; }
   kbd { padding: 0 4px; }
   #hud { padding: .5em .75em; }
+}
+@media (max-width: 520px) {
+  footer { grid-template-columns: repeat(2, max-content); column-gap: 5vw; }
 }
