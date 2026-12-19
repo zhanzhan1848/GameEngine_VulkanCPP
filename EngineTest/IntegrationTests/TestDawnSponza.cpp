@@ -1062,11 +1062,15 @@ void DawnSponzaRenderer::run() {
     timer_.begin();
 
     float dt = 1.0f / 60.0f;
+    bool resetLighting = false;
 #ifdef __EMSCRIPTEN__
     if (play_) {
         CaptureRequire(play_->Update(worldLights_), "play simulation or geometry upload failed");
         if (play_->SunChanged()) SetSunDirection(play_->SunYaw(), -play_->SunElevation());
-        if (play_->WasReset()) {
+        resetLighting = play_->WasReset();
+        if (resetLighting) {
+            // Keep the frame timeline monotonic across the renderer's rings.
+            CaptureRequire(probeUpdate_.ResetLighting(frameIndex_), "probe lighting reset failed");
             temporalAA_.Reset();
             worldLightsPipeline_.InvalidateBounceHistory();
         }
@@ -1178,7 +1182,7 @@ void DawnSponzaRenderer::run() {
     primal::tests::dawn_sponza::ProbeSchedule::Plan probePlan;
     if(probeUpdateEnabled_){
         probeGovernor_.RecordFrame();
-        const u32 budget=graphics::GIAdaptiveGovernor::ScaleBudget(probeCapacity_,probeGovernor_.Scale());
+        const u32 budget=resetLighting ? probeCapacity_ : graphics::GIAdaptiveGovernor::ScaleBudget(probeCapacity_,probeGovernor_.Scale());
         CaptureRequire(probeSchedule_.Prepare(frameIndex_,frameIndex_,frameIndex_,budget,graphics::lumen::GIWarmupFrames(),
             {cameraPos_.x,cameraPos_.y,cameraPos_.z},depthHistory,probePlan,std::getenv("DDGI_AGE_CAP")!=nullptr),"probe schedule preparation failed");
         if(const char* prefix=std::getenv("SPONZA_PROBE_SCHEDULE_CAPTURE_PREFIX")){
@@ -1263,7 +1267,7 @@ void DawnSponzaRenderer::run() {
     const bool lightingCapture=surfaceLightingEnabled_ && lightingCapturePrefix && frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350);
     const char* tileCapturePrefix=std::getenv("SPONZA_TILE_CAPTURE_PREFIX");
     const bool tileCapture=tileRadiosityEnabled_ && tileCapturePrefix && frameIndex_+1==u32(captureFrame?std::atoi(captureFrame):350);
-    if(tileRadiosityEnabled_)CaptureRequire(tileRadiosity_.Prepare(*dawnCmd,frameIndex_),"tile preparation failed");
+    if(tileRadiosityEnabled_)CaptureRequire(tileRadiosity_.Prepare(*dawnCmd,frameIndex_,resetLighting),"tile preparation failed");
     if(tileCapture)CaptureRequire(tileRadiosity_.CaptureLightInput(*dawnCmd,frameIndex_),"tile lighting input capture failed");
     if(surfaceLightingEnabled_){
         CaptureRequire(surfaceLighting_.Record(*dawnCmd,frameIndex_,shadowParams.lightVP,tileRadiosityEnabled_?tileRadiosity_.LightInput(frameIndex_):handles::INVALID_RESOURCE,tileRadiosityEnabled_&&tileRadiosity_.Active(frameIndex_)),"surface lighting encoding failed");
@@ -1384,7 +1388,7 @@ void DawnSponzaRenderer::run() {
             if(placementCapture)CaptureRequire(screenProbeFinalize_.Capture(*dawnCmd,frameIndex_),"SPGI Finalize capture failed");
             CaptureRequire(screenProbeAverage_.Record(*dawnCmd,frameIndex_,screenProbeFinalize_.GetOutput(frameIndex_)),"SPGI Average failed");
             if(averageCapture)CaptureRequire(screenProbeAverage_.Capture(*dawnCmd,frameIndex_),"SPGI Average capture failed");
-            CaptureRequire(screenProbeHistory_.Record(*dawnCmd,frameIndex_,screenProbeAverage_.GetOutput(frameIndex_),measuredGeometry_.GetSceneView()),"SPGI Temporal/Spatial history failed");
+            CaptureRequire(screenProbeHistory_.Record(*dawnCmd,frameIndex_,screenProbeAverage_.GetOutput(frameIndex_),measuredGeometry_.GetSceneView(),resetLighting),"SPGI Temporal/Spatial history failed");
             if(historyCapture)CaptureRequire(screenProbeHistory_.Capture(*dawnCmd,frameIndex_),"SPGI history capture failed");
             CaptureRequire(screenProbeGather_.Record(*dawnCmd,frameIndex_,screenProbes_.GetRays(frameIndex_).params,screenProbeHistory_.GetOutput(frameIndex_)),"SPGI Gather/Denoise failed");
             if(placementCapture)CaptureRequire(screenProbeGather_.Capture(*dawnCmd),"SPGI Gather/Denoise capture failed");
@@ -1480,7 +1484,8 @@ void DawnSponzaRenderer::run() {
         std::chrono::duration<float>(toneTime - previousToneTime).count(), 0.001f, 0.25f);
     previousToneTime = toneTime;
     const primal::tests::dawn_sponza::AdaptParameters adapt{
-        1.f - std::exp(-toneDt / 0.30f), 1.f - std::exp(-toneDt / 1.00f)};
+        resetLighting ? 1.f : 1.f - std::exp(-toneDt / 0.30f),
+        resetLighting ? 1.f : 1.f - std::exp(-toneDt / 1.00f)};
     ResourceHandle bloom = INVALID_RESOURCE;
 #ifdef __EMSCRIPTEN__
     if (play_) bloom = play_->Bloom();

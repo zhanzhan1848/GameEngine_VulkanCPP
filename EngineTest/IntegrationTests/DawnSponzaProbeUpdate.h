@@ -23,6 +23,16 @@ public:
         for(auto& s:slots_){s.sh=buffer(sh.size()*4,sh.data(),BufferType::Raw);s.depth=buffer(depth.size()*4,depth.data(),BufferType::Raw);s.params=buffer(sizeof(Params),nullptr,BufferType::Constant);s.set=device.CreateDescriptorSet({layout_});if(s.sh==handles::INVALID_RESOURCE||s.depth==handles::INVALID_RESOURCE||s.params==handles::INVALID_RESOURCE||s.set==handles::INVALID_DESCRIPTOR_SET)return false;}
         ready_=true;return true;
     }
+    // A lighting cut leaves the static probe positions and depth moments
+    // valid. Clear the SH read by screen probes and reset convergence so the
+    // next update takes the full current estimate, not the settled 5% blend.
+    bool ResetLighting(u32 frame) {
+        if (!ready_ || frame != nextFrame_) return false;
+        const auto& previous = slots_[graphics::lumen::DDGISlotsForFrame(frame).previousIndex];
+        const std::vector<float> zero(SHBytes() / sizeof(float), 0.f);
+        return device_->UpdateBufferData(previous.sh, zero.data(), SHBytes())
+            && device_->UpdateBufferData(stats_, zero.data(), StatsBytes());
+    }
     bool Record(DawnCommandBuffer& cmd,u32 frame,const MeasuredGeometry::RecordedOutput& geometry,const MeasuredRadiance::Output& measured,bool capture=false){
         const u32 rayCount=geometry.rayCount;
         if(!config_.raysPerProbe||rayCount%config_.raysPerProbe||rayCount/config_.raysPerProbe>config_.budget)return false;

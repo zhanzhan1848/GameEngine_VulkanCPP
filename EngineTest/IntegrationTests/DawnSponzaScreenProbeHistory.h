@@ -43,14 +43,14 @@ public:
     ScreenProbePlacement::History ProposalForFrame(u32 frame)const{
         if(!ready_||frame!=nextFrame_||!frame)return {};const auto& s=slots_[(frame-1)%3];if(s.frame!=frame-1)return {};return {s.sh,frame-1,count_};
     }
-    bool Record(DawnCommandBuffer& cmd,u32 frame,const ScreenProbeAverage::Output& average,const MeasuredGeometry::SceneView& scene){
+    bool Record(DawnCommandBuffer& cmd,u32 frame,const ScreenProbeAverage::Output& average,const MeasuredGeometry::SceneView& scene,bool reset=false){
         const auto& source=average.source;const auto& p=source.params;
         if(!ready_||frame!=nextFrame_||average.frame!=frame||source.frame!=frame||average.probes!=count_||source.probes!=count_||p.grid[0]!=float(width_)||p.grid[1]!=float(height_)||scene.digest!=scene_.digest||scene.buffers!=scene_.buffers||scene.counts!=scene_.counts)return false;
         if(frame){const auto proposal=ProposalForFrame(frame);if(source.importanceSource.sh!=proposal.sh||source.importanceSource.frame!=proposal.frame||source.importanceSource.probes!=proposal.probes)return false;}
         else if(source.importanceSource.frame!=~0u||source.importanceSource.probes!=count_)return false;
         if(!Fits(average.sh,u64(count_)*64)||!Fits(source.positions,u64(count_)*16)||!Fits(source.normals,u64(count_)*16))return false;
-        auto& s=slots_[frame%3];const Slot* history=frame?&slots_[(frame-1)%3]:nullptr;if(history&&history->frame!=frame-1)return false;
-        TemporalParams temporal{};temporal.previousVP=history?history->vp:p.viewProjection;temporal.probes=count_;temporal.alpha=frame?.1f:1.f;temporal.width=width_;temporal.height=height_;SpatialParams spatial{count_,width_,2,3};
+        auto& s=slots_[frame%3];const Slot* history=frame&&!reset?&slots_[(frame-1)%3]:nullptr;if(history&&history->frame!=frame-1)return false;
+        TemporalParams temporal{};temporal.previousVP=history?history->vp:p.viewProjection;temporal.probes=count_;temporal.alpha=history?.1f:1.f;temporal.width=width_;temporal.height=height_;SpatialParams spatial{count_,width_,2,3};
         if(!device_->UpdateBufferData(s.temporalParams,&temporal,sizeof(temporal))||!device_->UpdateBufferData(s.spatialParams,&spatial,sizeof(spatial)))return false;
         const u64 shBytes=u64(count_)*64,pointBytes=u64(count_)*16;
         const DescriptorBufferInfo temporalInputs[]{{average.sh,0,shBytes},{history?history->sh:zero_,0,shBytes},{source.positions,0,pointBytes},{history?history->positions:zero_,0,pointBytes},{s.temporal,0,shBytes},{s.temporalParams,0,112},{source.normals,0,pointBytes},{history?history->normals:zero_,0,pointBytes}};

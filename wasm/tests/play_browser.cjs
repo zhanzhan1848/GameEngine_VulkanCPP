@@ -51,6 +51,18 @@ async function test() {
       console.log(name, await state());
       await page.screenshot({path: join(output, name + '.png')});
     };
+    // Compare low-resolution blocks of the presented image. WebGPU releases
+    // the canvas's current texture on presentation, so sample a screenshot.
+    const lighting = async () => {
+      const png = await frame.locator('#canvas').screenshot();
+      return page.evaluate(async encoded => {
+        const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(encoded), c => c.charCodeAt(0))]));
+        const ctx = new OffscreenCanvas(64, 36).getContext('2d');
+        ctx.drawImage(bitmap, 0, 0, 64, 36);
+        bitmap.close();
+        return Array.from(ctx.getImageData(0, 0, 64, 36).data);
+      }, png.toString('base64'));
+    };
     await wait(() => window.primalPlay?.state?.frame >= 5 || !document.getElementById('retry').hidden);
     assert.equal(await frame.locator('#retry').isVisible(), false, await frame.locator('#message').textContent());
     assert.equal((await state()).lamp, 1);
@@ -76,6 +88,8 @@ async function test() {
       assert.equal(await frame.locator('#charges').textContent(), '5 / 5');
     };
     await shot('sun-before');
+    const baseline = await lighting();
+    const difference = pixels => pixels.reduce((sum, v, i) => sum + Math.abs(v - baseline[i]), 0) / baseline.length;
     for (const [key, field, sign, delay] of [
       ['j', 'sunYaw', -1, 500], ['l', 'sunYaw', 1, 0],
       ['i', 'sunElevation', 1, 0], ['k', 'sunElevation', -1, 500]
@@ -88,7 +102,14 @@ async function test() {
     }
     await advance(6);
     await shot('sun-after');
+    await page.keyboard.press('i', {delay: 1900});
+    await advance(25);
+    const noon = difference(await lighting());
     await resetScene();
+    await advance(24);
+    const restored = difference(await lighting());
+    console.log('Lighting difference from spawn', {noon, restored});
+    assert.ok(noon > 5 && restored < noon / 2, 'old sunlight should not persist after R');
     for (const level of [2, 0, 1]) {
       await page.keyboard.press('e');
       await wait(level => window.primalPlay.state.lamp === level, level);

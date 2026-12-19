@@ -56,14 +56,18 @@ public:
         }
         ready_=true;PRIMAL_LOG_STREAM(Info,"DawnRadiosity") << "tiles=" << tileCount_ << " rays_per_tile=32 stride=" << params_.schedule[1] << " warmup=" << warmup_ << " offline_sdf=1";return true;
     }
-    bool Prepare(DawnCommandBuffer& cmd,u32 frame){
+    bool Prepare(DawnCommandBuffer& cmd,u32 frame,bool reset=false){
         if(!ready_||prepared_||frame!=next_)return false;
-        if(frame==0){for(u32 s=0;s<3;++s)Dispatch(cmd,3,s,(params_.counts[0]+7)/8);Barrier(cmd);}
-        params_.schedule[0]=frame;const u32 slot=graphics::lumen::DDGISlotsForFrame(frame).writeIndex;
+        if(frame==0 || reset){
+            historyStart_=frame;
+            for(u32 s=0;s<3;++s)Dispatch(cmd,3,s,(params_.counts[0]+7)/8);
+            Barrier(cmd);
+        }
+        params_.schedule[0]=frame-historyStart_;const u32 slot=graphics::lumen::DDGISlotsForFrame(frame).writeIndex;
         if(!device_->UpdateBufferData(uniform_[slot],&params_,sizeof(params_)))return false;prepared_=true;return true;
     }
     ResourceHandle LightInput(u32 frame)const{return ready_&&prepared_&&frame==next_?output_[graphics::lumen::DDGISlotsForFrame(frame).writeIndex]:handles::INVALID_RESOURCE;}
-    bool Active(u32 frame)const{return frame>=warmup_;}
+    bool Active(u32 frame)const{return frame-historyStart_>=warmup_;}
     bool CaptureLightInput(DawnCommandBuffer& cmd,u32 frame){
         if(LightInput(frame)==handles::INVALID_RESOURCE||lightReadback_!=handles::INVALID_RESOURCE)return false;
         const u32 size=params_.counts[0];BufferDesc d{};d.size=u64(size)*size*8;d.memoryUsage=GPUMemoryUsage::Readback;lightReadback_=device_->CreateBuffer(d);if(lightReadback_==handles::INVALID_RESOURCE)return false;
@@ -109,6 +113,7 @@ public:
         shaders_.fill(handles::INVALID_SHADER);pipelines_.fill(handles::INVALID_PIPELINE);pipelineLayouts_.fill(handles::INVALID_PIPELINE_LAYOUT);layouts_.fill(handles::INVALID_DESCRIPTOR_SET_LAYOUT);for(auto& stage:sets_)stage.fill(handles::INVALID_DESCRIPTOR_SET);
     }
 private:
+    u32 historyStart_=0;
     void Dispatch(DawnCommandBuffer& cmd,u32 stage,u32 slot,u32 groups){cmd.BindComputePipeline(pipelines_[stage]);cmd.BindDescriptorSets(PipelineBindPoint::Compute,pipelineLayouts_[stage],0,1,&sets_[stage][slot],0,nullptr);cmd.Dispatch(groups,groups,1);}
     static void Barrier(DawnCommandBuffer& cmd){cmd.MemoryBarrier(PipelineStage::AllCommands,PipelineStage::ComputeShader,AccessFlag::MemoryWrite,AccessFlag::ShaderRead|AccessFlag::ShaderWrite);}
     DawnDevice* device_=nullptr;Params params_{};bool ready_=false,prepared_=false;u32 width_=0,tileCount_=0,warmup_=90,next_=0,recorded_=~0u,sampleTiles_=0,lightCaptureFrame_=~0u;u64 bytes_=0;
