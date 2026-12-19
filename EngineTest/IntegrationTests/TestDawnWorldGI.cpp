@@ -6,7 +6,7 @@
 //   4. Multi-light local shadow atlas (Dir + Point + Spot + Rect) + WebGPU validation clean
 #if defined(ENABLE_WEBGPU) && ENABLE_WEBGPU
 
-#include "DawnSponzaWorldLights.h"
+#include "DawnWorldGridVerification.h"
 #include "DawnSponzaHalf.h"
 #include <array>
 #include <chrono>
@@ -466,6 +466,9 @@ int main() {
         DawnDevice device(dd);
         require(device.Initialize(), "DawnDevice::Initialize failed");
 
+        PRIMAL_LOG_STREAM(Info, "DawnWorldGI") << "adapter=" << device.GetInfo().deviceName
+            << " software=" << device.IsSoftwareAdapter();
+
         const float grey = srgbToLinear(188);
         const std::array<float, 3> greyAlb{grey, grey, grey};
         const std::array<float, 3> redAlb{srgbToLinear(231), srgbToLinear(32), srgbToLinear(20)};
@@ -564,17 +567,27 @@ int main() {
                     multiSample.direct[0], multiSample.direct[1], multiSample.direct[2],
                     multiSample.indirectRadiance[0], multiSample.indirectRadiance[1], multiSample.indirectRadiance[2],
                     h.worldGI.ActiveShadowPages());
-        require(h.worldGI.ActiveShadowPages() == 7, "expected 7 shadow pages (6 point + 1 spot)");
+        const auto multiPages = h.worldGI.ActiveShadowPages();
+        require(multiPages == 7, "expected 7 shadow pages (6 point + 1 spot)");
         require(multiSample.direct[2] > 0.1f, "expected nonzero blue rect direct illumination on floor");
         require(multiSample.indirectRadiance[0] > 0.01f, "expected nonzero multi-light indirect bounce");
 
+        if (h.worldGI.grid.Auditing()) {
+            std::ostringstream result;
+            const bool ok = VerifyDawnWorldGrid(h.worldGI, device, [&] {
+                return h.RenderAndReadCenter({1.f, 1.f, -.251f}, {1.f, 0.f, -.25f}, greyAlb);
+            }, result);
+            std::printf("[DAWN_P4] %s\n", result.str().c_str());
+            require(ok && !device.IsSoftwareAdapter(), "WLG2 hardware query or lighting check failed");
+        }
+        require(!device.GetValidationErrorCount() && !device.IsDeviceLost(), "Dawn validation or device loss");
         std::printf("{\"passed\":true,\"suite\":\"DawnWorldGI\",\"tier\":\"%s\",\"max_storage_buffers\":%u,"
                     "\"onscreen_r\":%.6f,\"offscreen_r\":%.6f,\"sealed_r\":%.6f,\"panel_direct_r\":%.6f,"
                     "\"door_close_frames\":0,\"door_reopen_frames\":%d,\"multi_shadow_pages\":%u}\n",
                     h.worldGI.Tier().name, h.worldGI.Tier().maxStorageBuffersPerStage,
                     onscreen.indirectRadiance[0], offscreen.indirectRadiance[0],
                     sealed.indirectRadiance[0], panel.direct[0],
-                    reopenOnF0 ? 0 : 1, h.worldGI.ActiveShadowPages());
+                    reopenOnF0 ? 0 : 1, multiPages);
         }
         device.Shutdown();
         return 0;

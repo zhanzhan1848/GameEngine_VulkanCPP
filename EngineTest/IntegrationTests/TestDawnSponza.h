@@ -95,6 +95,7 @@ private:
     double webgpuLiveMsSum_{0.0};
     u32 webgpuLiveMsCount_{0};
     bool webgpuReportPublished_{false};
+    std::string p4Routes_;
     bool p1FramePending_{false};
     bool p1BounceWarmed_{false};
     u32 p1QueueCompletedFrame_{0};

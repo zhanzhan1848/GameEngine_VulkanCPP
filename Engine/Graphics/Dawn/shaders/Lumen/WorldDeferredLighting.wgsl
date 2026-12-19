@@ -137,11 +137,13 @@ fn world_deferred_direct(@builtin(global_invocation_id) gid: vec3<u32>) {
     let csmVis = textureSampleLevel(csmShadowTex, linearClamp, uv, 0.0).r;
 
     var totalDirect = vec3<f32>(0.0);
-    let lightCount = wlAnalyticCount();
+    var candidates = wlCandidates(position);
+    // P4_AUDIT_DEFERRED
     let ready = worldLights.header.z == 1u;
 
-    for (var li = 0u; li < lightCount; li++) {
-        let light = worldLights.records[li];
+    for (var ordinal = 0u; ordinal < candidates.count; ordinal++) {
+        let li = wlCandidateIndex(&candidates, ordinal);
+        let light = wlRecord(li);
         let ltype = light.identity.y;
 
         // Primary sun with CSM fast path when requested by host (Sponza mode)

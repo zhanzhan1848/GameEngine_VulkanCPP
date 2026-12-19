@@ -41,9 +41,11 @@ import {
 
 const rawArgv = process.argv.slice(2);
 const preflightOnly = rawArgv.includes('--preflight') || process.env.PRIMAL_WEBGPU_PREFLIGHT === '1';
-const requireHardware = process.env.PRIMAL_WEBGPU_REQUIRE_HARDWARE === '1' || preflightOnly;
-const p1Lifecycle = process.env.PRIMAL_WEBGPU_P1_LIFECYCLE === '1';
-const probeOptions = {allowFallback: !requireHardware && !p1Lifecycle, highPerformance: p1Lifecycle};
+const p4Wlg2 = process.env.PRIMAL_P4_WLG2 === '1';
+const requireHardware = process.env.PRIMAL_WEBGPU_REQUIRE_HARDWARE === '1' || preflightOnly || p4Wlg2;
+const p1Lifecycle = !p4Wlg2 && process.env.PRIMAL_WEBGPU_P1_LIFECYCLE === '1';
+const observeEngine = p1Lifecycle || p4Wlg2;
+const probeOptions = {allowFallback: !requireHardware && !observeEngine, highPerformance: observeEngine};
 const positionalArgv = rawArgv.filter(arg => arg !== '--preflight');
 const parsedArgs = parseVerifyBrowserArgs(positionalArgv);
 const deployDir = resolve(parsedArgs.deployDir);
@@ -52,7 +54,9 @@ const tiers = parsedArgs.tiers;
 const modes = parsedArgs.modes;
 const resolution = parsedArgs.resolution;
 const sppOverride = parsedArgs.sppOverride;
-const diagnosticConfig = parsedArgs.diagnosticConfig;
+const diagnosticConfig = p4Wlg2
+    ? {...parsedArgs.diagnosticConfig, enabled: true, tiers, modes, note: 'P4.3 WLG2 hardware functionality'}
+    : parsedArgs.diagnosticConfig;
 const strictAdapter = process.env.PRIMAL_WEBGPU_STRICT === '1' || requireHardware;
 
 if (!preflightOnly) {
@@ -390,10 +394,10 @@ try {
                         } else {
                             modeAdapter = checkModeAdapter(adapterInfo, modeProbe.adapter, requireHardware);
                             const url = buildModeRunUrl(baseUrl, runSpec, {
-                                resolution, sppOverride, p1Lifecycle,
+                                resolution, sppOverride, p1Lifecycle, p4Wlg2,
                                 sponzaWorldGI: process.env.PRIMAL_WEBGPU_SPONZA_WORLD_GI === '1',
                             });
-                            if (p1Lifecycle) {
+                            if (observeEngine) {
                                 await command('Page.addScriptToEvaluateOnNewDocument', {source: buildEngineAdapterObserver()});
                             }
                             await command('Page.navigate', {url});
@@ -410,7 +414,7 @@ try {
                                 return await evaluate('window.__PRIMAL_WEBGPU_LIVE || null');
                             }, `WebGPU live frames (mode=${mode}, tier=${tier})`, timeouts.liveTimeoutMs);
 
-                            if (p1Lifecycle) {
+                            if (observeEngine) {
                                 deviceRequests = await evaluate('window.__PRIMAL_DEVICE_ADAPTERS || []');
                                 engineAdapter = checkEngineAdapter(modeProbe.adapter, deviceRequests);
                             }
@@ -431,7 +435,7 @@ try {
                                 sessionState,
                                 report,
                                 validationErrors,
-                                p1Lifecycle,
+                                p1Lifecycle, p4Wlg2,
                             });
                             record = classifyModeRunOutcome({
                                 runSpec,

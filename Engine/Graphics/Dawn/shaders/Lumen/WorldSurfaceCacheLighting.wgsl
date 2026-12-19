@@ -161,11 +161,12 @@ fn world_sc_light_eval(@builtin(global_invocation_id) id: vec3<u32>) {
     let footprint = length(c.extent.xyz) / f32(max(c.placement.y & 65535u, 1u));
 
     var direct = vec3<f32>(0.0);
-    let lightCount = wlAnalyticCount();
+    var candidates = wlCandidates(world);
     let ready = worldLights.header.z == 1u;
 
-    for (var li = 0u; li < lightCount; li++) {
-        let light = worldLights.records[li];
+    for (var ordinal = 0u; ordinal < candidates.count; ordinal++) {
+        let li = wlCandidateIndex(&candidates, ordinal);
+        let light = wlRecord(li);
         let ltype = light.identity.y;
 
         if (ltype == 0u && li == 0u && params.counts.w != 0u) {

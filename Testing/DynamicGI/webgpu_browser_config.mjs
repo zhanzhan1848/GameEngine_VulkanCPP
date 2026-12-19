@@ -321,17 +321,20 @@ export function parseVerifyBrowserArgs(argv = [], {env = process.env} = {}) {
 export function buildModeRunUrl(baseUrl, runSpec, {
     sponzaWorldGI = false,
     p1Lifecycle = false,
+    p4Wlg2 = false,
     resolution = null,
     sppOverride = null,
 } = {}) {
     const url = new URL(`${baseUrl}/wasm.html`);
     url.searchParams.set('mode', String(runSpec.mode));
     url.searchParams.set('tier', String(runSpec.tier));
-    if (runSpec.mode === 11 && sponzaWorldGI) url.searchParams.set('world_gi', '1');
-    if (p1Lifecycle && runSpec.mode === 11) {
-        if (!sponzaWorldGI) throw new Error('P1 lifecycle requires Sponza World GI');
+    if (p4Wlg2) url.searchParams.set('p4_wlg2', '1');
+    if (runSpec.mode === 11 && (sponzaWorldGI || p4Wlg2)) url.searchParams.set('world_gi', '1');
+    if ((p1Lifecycle || p4Wlg2) && runSpec.mode === 11) {
+        if (p1Lifecycle && !sponzaWorldGI) throw new Error('P1 lifecycle requires Sponza World GI');
+        // Reuse the queue completion path without running the P1 lifecycle transitions for P4.
         url.searchParams.set('p1_mode11', '1');
-        if (runSpec.tier === 'balanced') url.searchParams.set('p1_lifecycle', '1');
+        if (p1Lifecycle && runSpec.tier === 'balanced') url.searchParams.set('p1_lifecycle', '1');
     }
     const res = runSpec.resolution
         ? parseResolution(runSpec.resolution)
@@ -407,6 +410,7 @@ function observeEngineDevices() {
             const info = device.adapterInfo ?? this.info;
             devices.push({
                 source: device.adapterInfo ? 'GPUDevice.adapterInfo' : 'GPUAdapter.requestDevice',
+                maxStorageBuffersPerShaderStage: device.limits?.maxStorageBuffersPerShaderStage,
                 info: info ? {vendor: info.vendor, architecture: info.architecture,
                     device: info.device, description: info.description} : null,
                 isFallbackAdapter: info?.isFallbackAdapter ?? this.info?.isFallbackAdapter ??
@@ -432,7 +436,8 @@ export function checkEngineAdapter(probe, devices) {
         !(info?.description?.trim() || info?.device?.trim() || (info?.vendor?.trim() && info?.architecture?.trim()))) {
         throw new Error('No comparable, non-fallback engine GPU adapter identity');
     }
-    return {...checkModeAdapter(probe, selected, true), source: selected.source};
+    return {...checkModeAdapter(probe, selected, true), source: selected.source,
+        maxStorageBuffersPerShaderStage: selected.maxStorageBuffersPerShaderStage};
 }
 
 // All mode/tier pairs use independent Chrome processes. Only Balanced Sponza
@@ -479,7 +484,7 @@ function validateP1Lifecycle(report) {
     return '';
 }
 
-export function validateSessionAndReport(runSpec, {sessionState, report, validationErrors = [], p1Lifecycle = false} = {}) {
+export function validateSessionAndReport(runSpec, {sessionState, report, validationErrors = [], p1Lifecycle = false, p4Wlg2 = false} = {}) {
     const errors = [];
     if (!sessionState || sessionState.visibilityState !== 'visible') {
         errors.push(`Expected visibilityState='visible', got '${sessionState?.visibilityState ?? 'missing'}'`);
@@ -501,6 +506,13 @@ export function validateSessionAndReport(runSpec, {sessionState, report, validat
         actualSpp = report.spp;
     } else if (typeof report?.config?.bounceSamples === 'number') {
         actualSpp = report.config.bounceSamples;
+    }
+
+    if (p4Wlg2) {
+        if (report?.p4?.passed !== true) errors.push('Missing or failed WLG2 hardware checks');
+        if (runSpec.tier === 'constrained' && report?.limits?.maxStorageBuffersPerShaderStage !== 8) {
+            errors.push('Constrained WLG2 requires a device with 8 storage buffers per shader stage');
+        }
     }
 
     if (p1Lifecycle) {

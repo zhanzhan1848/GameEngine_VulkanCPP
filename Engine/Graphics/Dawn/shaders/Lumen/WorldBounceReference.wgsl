@@ -134,7 +134,7 @@ fn spotHitSphere(receiver: vec3<f32>, root: GeometryNode) -> vec4<f32> {
     var maxWeight = 0.0;
     let count = wlAnalyticCount();
     for (var i = 0u; i < count; i++) {
-        let light = worldLights.records[i];
+        let light = wlRecord(i);
         if (light.identity.y != 2u || light.directionOuter.w <= 0.01 || light.directionOuter.w >= 1.0) { continue; }
         let d = light.positionRange.xyz - receiver;
         let w = max(max(light.colorIntensity.r, light.colorIntensity.g), light.colorIntensity.b) *
@@ -145,7 +145,7 @@ fn spotHitSphere(receiver: vec3<f32>, root: GeometryNode) -> vec4<f32> {
         }
     }
     if (maxWeight <= 0.0) { return vec4<f32>(0.0); }
-    let light = worldLights.records[selected];
+    let light = wlRecord(selected);
     let origin = light.positionRange.xyz;
     let direction = normalize(light.directionOuter.xyz);
     var extent = length(max(abs(root.hi.xyz - origin), abs(root.lo.xyz - origin))) + 0.01;
@@ -265,8 +265,10 @@ fn incidentRadiance(origin: vec3<f32>, ray: vec3<f32>, farT: f32) -> vec4<f32> {
 
     var lightSum = vec3<f32>(0.0);
     if (any(surf.reflectance > vec3<f32>(0.0))) {
-        let lightCount = wlAnalyticCount();
-        for (var li = 0u; li < lightCount; li++) {
+        var candidates = wlCandidates(p);
+        // P4_AUDIT_BOUNCE
+        for (var ordinal = 0u; ordinal < candidates.count; ordinal++) {
+            let li = wlCandidateIndex(&candidates, ordinal);
             let sCount = wlLightSampleCount(li);
             for (var s = 0u; s < sCount; s++) {
                 let samp = wlSampleLightBVH(li, s, p, surf.normal);

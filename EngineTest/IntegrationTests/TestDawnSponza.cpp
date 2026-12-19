@@ -979,6 +979,7 @@ void DawnSponzaRenderer::PublishWebGPUReport(double avgFrameMs) {
              << "\"bounceSpacing\":" << t.bounceSpacing
              << "}";
     }
+    if (!p4Routes_.empty()) json << ",\"p4\":" << p4Routes_;
     if (VerifyP1Mode11()) {
         json << ",\"p1Queue\":{\"completedFrame\":" << p1QueueCompletedFrame_
              << ",\"bounceWorkgroupsCompleted\":" << p1BounceWorkgroups_
@@ -1360,6 +1361,11 @@ void DawnSponzaRenderer::run() {
     const auto webgpuFrameStart = std::chrono::steady_clock::now();
     const u32 lifecycleFrame = webgpuLiveFrame_;
     const u32 reportAt = p1Lifecycle ? kP1ReportAt : primal::tests::dawn_sponza::kWebGPUReportSteadyFrames;
+    // Frame 30 can be entirely served by the 16-phase bounce history.
+    // Observe the first live frame after warmup without disabling reuse.
+    const bool observeGrid = worldGIEnabled_ && worldLightsPipeline_.grid.Auditing() &&
+        lifecycleFrame == primal::tests::dawn_sponza::kWebGPULiveWarmupFrames;
+    if (observeGrid) worldLightsPipeline_.grid.ObserveNext();
     const bool banded = p1Web && worldGIEnabled_ &&
                         std::strcmp(worldLightsPipeline_.Tier().name, "High") == 0;
     if (p1Web) {
@@ -1901,6 +1907,11 @@ void DawnSponzaRenderer::run() {
 #ifdef __EMSCRIPTEN__
     // Drop the canvas view before any queue wait yields to the event loop.
     if (p1Web) swapchain_->Present(INVALID_SYNC);
+    if (observeGrid) {
+        std::ostringstream routes;
+        worldLightsPipeline_.grid.Read(*device_, routes);
+        p4Routes_ = routes.str();
+    }
     if (p1Web && lifecycleFrame + 1 == reportAt) {
         ConfirmP1Queue(*device_, *dawnCmd, "final", lifecycleFrame + 1, false);
         p1QueueCompletedFrame_ = lifecycleFrame + 1;

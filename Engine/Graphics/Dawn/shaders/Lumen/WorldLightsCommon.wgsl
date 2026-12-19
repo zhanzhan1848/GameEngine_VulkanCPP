@@ -39,7 +39,8 @@ struct WorldLightsBuffer {
     // x: version | (skySamples << 16), y: count, z: geometryReady,
     // w: shadowPages | (rectSampleSideOverride << 16)
     header: vec4<u32>,
-    records: array<WorldLightRecord>,
+    // P4_AUDIT_FIELDS
+    words: array<u32>,
 }
 
 struct WorldShadowPage {
@@ -424,9 +425,121 @@ fn wlAnalyticDirectionalVisibility(position: vec3<f32>, geometricNormal: vec3<f3
     return wlSegmentVisibility(ro.origin, dir, farT, 0xffffffffu);
 }
 
+// WLM2 and WLG2 follow the N authored records in the same storage range.
+// All offsets below address 32-bit words after the header (and optional audit).
+fn wlWords4(at: u32) -> vec4<u32> {
+    return vec4<u32>(worldLights.words[at], worldLights.words[at + 1u],
+                     worldLights.words[at + 2u], worldLights.words[at + 3u]);
+}
+
+fn wlRecord(index: u32) -> WorldLightRecord {
+    let base = index * 28u;
+    return WorldLightRecord(bitcast<vec4<f32>>(wlWords4(base)),
+                            bitcast<vec4<f32>>(wlWords4(base + 4u)),
+                            bitcast<vec4<f32>>(wlWords4(base + 8u)),
+                            bitcast<vec4<f32>>(wlWords4(base + 12u)),
+                            wlWords4(base + 16u),
+                            bitcast<vec4<f32>>(wlWords4(base + 20u)),
+                            bitcast<vec4<f32>>(wlWords4(base + 24u)));
+}
+
 fn wlAnalyticCount() -> u32 {
     if ((worldLights.header.x & 0xffffu) != 2u) { return 0u; }
-    return min(worldLights.header.y, arrayLength(&worldLights.records));
+    return min(worldLights.header.y, arrayLength(&worldLights.words) / 28u);
+}
+
+struct WorldLightCandidates {
+    count: u32,
+    route: u32, // 0 full, 1 grid, 2 overflow, 3 damaged, 4 outside or imprecise
+    first: u32,
+    localEnd: u32,
+    globalFirst: u32,
+    globalEnd: u32,
+}
+
+fn wlFull(count: u32, route: u32) -> WorldLightCandidates {
+    return WorldLightCandidates(count, route, 0u, 0u, 0u, 0u);
+}
+
+// Advance through two disjoint lists in the same order as the full light table.
+fn wlCandidateIndex(list: ptr<function, WorldLightCandidates>, ordinal: u32) -> u32 {
+    if ((*list).route != 1u) { return ordinal; }
+    let g = (*list).globalFirst;
+    let l = (*list).first;
+    if (g < (*list).globalEnd && (l == (*list).localEnd || worldLights.words[g] < worldLights.words[l])) {
+        (*list).globalFirst++;
+        return worldLights.words[g];
+    }
+    (*list).first++;
+    return worldLights.words[l];
+}
+
+fn wlCandidates(p: vec3<f32>) -> WorldLightCandidates {
+    let count = wlAnalyticCount();
+    let size = arrayLength(&worldLights.words);
+    let trailer = count * 28u;
+    if (size == trailer || count == 0u) { return wlFull(count, 0u); }
+
+    let bad = wlFull(count, 3u);
+    let grid = trailer + 10u;
+    let header = 52u;
+    if (size < grid + header) { return bad; }
+    let words = size - grid;
+    if (any(wlWords4(trailer) != vec4<u32>(0x574c4d32u, 1u, words, count)) ||
+        any(wlWords4(grid) != vec4<u32>(0x574c4732u, 1u, words, count)) ||
+        worldLights.words[grid + 4u] != 4u || worldLights.words[grid + 5u] != 16u) { return bad; }
+    // Table version, light snapshot and scene epoch are independent 64-bit pairs.
+    for (var i = 0u; i < 6u; i++) {
+        if (worldLights.words[trailer + 4u + i] != worldLights.words[grid + 10u + i]) { return bad; }
+    }
+
+    let cap = worldLights.words[grid + 6u];
+    let globals = worldLights.words[grid + 7u];
+    let globalCount = worldLights.words[grid + 8u];
+    let firstCell = bitcast<f32>(worldLights.words[grid + 9u]);
+    let layerWords = 4096u * (2u + cap);
+    if (cap == 0u || cap > 256u || globals != header + 4u * layerWords ||
+        globals > words || globalCount != words - globals || globalCount > count ||
+        !wlFinite1(firstCell) || firstCell <= 0.0) { return bad; }
+
+    for (var level = 0u; level < 4u; level++) {
+        let d = grid + 16u + level * 9u;
+        let origin = bitcast<vec3<i32>>(wlWords4(d).xyz);
+        let metres = bitcast<vec3<f32>>(wlWords4(d + 3u).xyz);
+        let inv = bitcast<f32>(worldLights.words[d + 6u]);
+        let dir = worldLights.words[d + 7u];
+        let slots = worldLights.words[d + 8u];
+        let width = firstCell * f32(1u << level);
+        if (dir != header + level * layerWords || slots != dir + 8192u ||
+            any(origin > vec3<i32>(2147483631)) || any(metres != vec3<f32>(origin) * width) ||
+            inv != 1.0 / width || !(inv > 0.0)) { return bad; }
+        let q = p * inv;
+        if (!wlFinite3(q) || any(abs(q) >= vec3<f32>(8388608.0))) { return wlFull(count, 4u); }
+        let c = vec3<i32>(floor(q));
+        if (any(c < origin) || any(c >= origin + vec3<i32>(16))) { continue; }
+
+        let ring = bitcast<vec3<u32>>(c) & vec3<u32>(15u);
+        let slot = ring.x | (ring.y << 4u) | (ring.z << 8u);
+        let hashes = bitcast<vec3<u32>>(c) * vec3<u32>(73856093u, 19349663u, 83492791u);
+        let cell = grid + dir + 2u * slot;
+        if (worldLights.words[cell + 1u] != (hashes.x ^ hashes.y ^ hashes.z)) { return bad; }
+        let n = worldLights.words[cell];
+        if (n == 0xffffffffu) { return wlFull(count, 2u); }
+        if (n > cap || n > count - globalCount) { return bad; }
+
+        // Check the entire merge before adding light, so a bad last index cannot double-count.
+        let first = grid + slots + slot * cap;
+        let list = WorldLightCandidates(n + globalCount, 1u, first, first + n, grid + globals, size);
+        var cursor = list;
+        var previous = 0u;
+        for (var i = 0u; i < list.count; i++) {
+            let index = wlCandidateIndex(&cursor, i);
+            if (index >= count || (i != 0u && index <= previous)) { return bad; }
+            previous = index;
+        }
+        return list;
+    }
+    return wlFull(count, 4u);
 }
 
 fn wlRectSampleSide() -> u32 {
@@ -441,7 +554,7 @@ fn wlShadowPageCount() -> u32 {
 fn wlLightSampleCount(index: u32) -> u32 {
     if (index >= wlAnalyticCount()) { return 0u; }
     let side = wlRectSampleSide();
-    return select(1u, side * side, worldLights.records[index].identity.y == 3u);
+    return select(1u, side * side, worldLights.words[index * 28u + 17u] == 3u);
 }
 
 struct WlLightSample {
@@ -459,7 +572,7 @@ fn wlSampleLightBVH(index: u32, sampleIndex: u32, world: vec3<f32>, normal: vec3
     out.incoming = vec3<f32>(0.0);
     if (index >= wlAnalyticCount()) { return out; }
 
-    let light = worldLights.records[index];
+    let light = wlRecord(index);
     let ltype = light.identity.y;
     var attenuation = 1.0;
     var source = light.positionRange.xyz;

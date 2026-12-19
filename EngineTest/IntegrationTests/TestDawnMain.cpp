@@ -67,6 +67,13 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         }
     }
 
+    if (EM_ASM_INT({ return new URLSearchParams(location.search).get("p4_wlg2") === "1"; })) {
+        setenv("PRIMAL_P4_WLG2", "1", 1);
+        setenv("PRIMAL_P4_LIGHT_AUDIT", "1", 1);
+        if (EM_ASM_INT({ return new URLSearchParams(location.search).get("tier") === "constrained"; }))
+            setenv("PRIMAL_DAWN_STORAGE_BUFFERS", "8", 1);
+    }
+
     if (EM_ASM_INT({ return new URLSearchParams(location.search).get("mode") === "12"; })) {
         const int tierCode = EM_ASM_INT({
             const t = new URLSearchParams(location.search).get("tier");

@@ -29,6 +29,7 @@
 #include <fstream>
 #include <sstream>
 #include <cstring>
+#include <cstdlib>
 #include <chrono>
 
 namespace primal::graphics::rhi {
@@ -189,6 +190,9 @@ bool DawnDevice::initializeImpl() {
         requiredLimits.maxStorageBufferBindingSize = limitsNegotiation_.negotiated.maxStorageBufferBindingSize;
         requiredLimits.maxUniformBufferBindingSize = limitsNegotiation_.negotiated.maxUniformBufferBindingSize;
         requiredLimits.maxStorageBuffersPerShaderStage = limitsNegotiation_.negotiated.maxStorageBuffersPerShaderStage;
+        // Device-level WebGPU floor test, independent of quality and storage textures.
+        if (const char* limit = std::getenv("PRIMAL_DAWN_STORAGE_BUFFERS"); limit && !std::strcmp(limit, "8"))
+            requiredLimits.maxStorageBuffersPerShaderStage = std::min(8u, requiredLimits.maxStorageBuffersPerShaderStage);
         requiredLimits.maxStorageTexturesPerShaderStage = limitsNegotiation_.negotiated.maxStorageTexturesPerShaderStage;
         requiredLimits.maxTextureDimension3D = limitsNegotiation_.negotiated.maxTextureDimension3D;
 

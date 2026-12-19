@@ -11,7 +11,7 @@
 
 #if defined(ENABLE_WEBGPU) && ENABLE_WEBGPU && defined(__EMSCRIPTEN__)
 
-#include "DawnSponzaWorldLights.h"
+#include "DawnWorldGridVerification.h"
 #include "DawnSponzaHalf.h"
 #include "DawnSponzaFusion.h"
 #include "DawnSponzaPostProcess.h"
@@ -714,8 +714,14 @@ private:
              << "\"rotBackF1\":" << rotBackF1.indirectRadiance[0] << ","
              << "\"multiDirectB\":" << multiSample.direct[2] << ","
              << "\"multiIndirectR\":" << multiSample.indirectRadiance[0] << ","
-             << "\"multiShadowPages\":" << worldGI_.ActiveShadowPages()
-             << "}";
+             << "\"multiShadowPages\":" << worldGI_.ActiveShadowPages();
+        if (worldGI_.grid.Auditing()) {
+            json << ",\"p4\":";
+            VerifyDawnWorldGrid(worldGI_, *device_, [&] {
+                return MeasureFrame(offEye, offTgt, greyAlb);
+            }, json);
+        }
+        json << "}";
         const std::string payload = json.str();
         std::printf("[WEBGPU_WORLD_GI_REPORT] %s\n", payload.c_str());
         EM_ASM({

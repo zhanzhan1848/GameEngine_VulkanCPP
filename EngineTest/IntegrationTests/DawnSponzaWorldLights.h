@@ -11,7 +11,7 @@
 #include "Engine/Graphics/RenderView.h"
 #include "Engine/Graphics/RHI/Utils/ShadowUtils.h"
 #include "Engine/Graphics/Scene/WorldLightSnapshot.h"
-#include "DawnSponzaLightFile.h"
+#include "DawnWorldGrid.h"
 #include "Engine/Graphics/Utilities/GeometryBVHStore.h"
 #include "Engine/Common/CoreLogStream.h"
 #include <algorithm>
@@ -242,6 +242,7 @@ public:
     };
     static_assert(sizeof(BounceView) == 96 + 16 * 80);
 
+    DawnWorldGrid grid;
     WorldLightsPipeline() = default;
     WorldLightsPipeline(const WorldLightsPipeline&) = delete;
     WorldLightsPipeline& operator=(const WorldLightsPipeline&) = delete;
@@ -353,7 +354,7 @@ public:
             DescriptorSetLayoutBinding b[5]{};
             for (u32 i = 0; i < 5; ++i) {
                 b[i] = {i, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
-                b[i].readonly = true;
+                b[i].readonly = i != 0 || !grid.Auditing();
             }
             group1Layout_ = device.CreateDescriptorSetLayout({5, b});
             if (group1Layout_ == handles::INVALID_DESCRIPTOR_SET_LAYOUT) return false;
@@ -362,7 +363,7 @@ public:
         // Deferred multi-light compute pipeline (Group 0: 1 storage buffer + Group 1: 5 = 6 total)
         {
             std::string src = LoadWGSLWithCommon("Engine/Graphics/Dawn/shaders/Lumen/WorldDeferredLighting.wgsl");
-            if (src.empty()) return false;
+            if (src.empty() || !grid.Instrument(src, false)) return false;
             deferredShader_ = device.CreateShader(src.data(), src.size(), ShaderStage::Compute, "world_deferred_direct");
             if (deferredShader_ == handles::INVALID_SHADER) return false;
             DescriptorSetLayoutBinding b[10]{};
@@ -394,7 +395,7 @@ public:
         {
             std::string refSrc = LoadWGSLWithCommon("Engine/Graphics/Dawn/shaders/Lumen/WorldBounceReference.wgsl");
             std::string recSrc = LoadWGSLWithCommon("Engine/Graphics/Dawn/shaders/Lumen/WorldBounceReconstruct.wgsl");
-            if (refSrc.empty() || recSrc.empty()) return false;
+            if (refSrc.empty() || recSrc.empty() || !grid.Instrument(refSrc, true)) return false;
             bounceRefShader_ = device.CreateShader(refSrc.data(), refSrc.size(), ShaderStage::Compute, "world_bounce_reference");
             bounceRecShader_ = device.CreateShader(recSrc.data(), recSrc.size(), ShaderStage::Compute, "world_bounce_reconstruct");
             if (bounceRefShader_ == handles::INVALID_SHADER || bounceRecShader_ == handles::INVALID_SHADER) return false;
@@ -497,8 +498,7 @@ public:
             sd.type = BufferType::Raw;
             sd.memoryUsage = GPUMemoryUsage::Static;
             sd.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
-            // Up to 256 world lights: 16 + 256 * 112 = 28688 bytes
-            sd.size = 16u + kWorldLightCapacity * sizeof(WorldLightRecord);
+            sd.size = grid.AllocationBytes();
             slots_[s].lightsBuf = device.CreateBuffer(sd);
             sd.size = 16u * sizeof(ShadowPageGPU);
             slots_[s].shadowPagesBuf = device.CreateBuffer(sd);
@@ -707,22 +707,9 @@ public:
         if (!ready_ || !geometryReady_ || (segmented ? (!runBounce || !batchRows || !gridH_) : batchRows != 0u)) return false;
         auto& slot = slots_[frame % 3];
 
-        // 1. Pack & upload WorldLightsBuffer (16B header + N*112B records, padded >= 128B)
-        const u32 count = static_cast<u32>(packedLights_.size());
-        const u32 pages = static_cast<u32>(activePages_.size());
-        const u32 header[4] = {
-            kWorldLightRecordVersion,
-            count,
-            geometryReady_ ? 1u : 0u,
-            (pages & 0xffffu) | ((tier_.rectSampleSide & 0xffffu) << 16u)
-        };
-        const u64 uploadBytes = std::max<u64>(16u + u64(count) * sizeof(WorldLightRecord), 128u);
-        std::vector<u8> tableBytes(uploadBytes, 0);
-        std::memcpy(tableBytes.data(), header, 16);
-        if (count > 0) {
-            std::memcpy(tableBytes.data() + 16, packedLights_.data(), u64(count) * sizeof(WorldLightRecord));
-        }
-        if (!device_->UpdateBufferData(slot.lightsBuf, tableBytes.data(), uploadBytes)) return false;
+        const u64 uploadBytes = grid.Upload(*device_, slot.lightsBuf, packedLights_, ActiveShadowPages(),
+            tier_.rectSampleSide, cameraPos, geometryVersion_, lightsVersion_);
+        if (!uploadBytes) return false;
 
         // Upload shadow pages metadata buffer
         std::vector<ShadowPageGPU> pageUpload(16);
@@ -912,21 +899,9 @@ public:
         if (!ready_ || !geometryReady_) return false;
         auto& slot = slots_[frame % 3];
 
-        const u32 count = static_cast<u32>(packedLights_.size());
-        const u32 pages = static_cast<u32>(activePages_.size());
-        const u32 header[4] = {
-            kWorldLightRecordVersion,
-            count,
-            geometryReady_ ? 1u : 0u,
-            (pages & 0xffffu) | ((tier_.rectSampleSide & 0xffffu) << 16u)
-        };
-        const u64 uploadBytes = std::max<u64>(16u + u64(count) * sizeof(WorldLightRecord), 128u);
-        std::vector<u8> tableBytes(uploadBytes, 0);
-        std::memcpy(tableBytes.data(), header, 16);
-        if (count > 0) {
-            std::memcpy(tableBytes.data() + 16, packedLights_.data(), u64(count) * sizeof(WorldLightRecord));
-        }
-        if (!device_->UpdateBufferData(slot.lightsBuf, tableBytes.data(), uploadBytes)) return false;
+        const u64 uploadBytes = grid.Upload(*device_, slot.lightsBuf, packedLights_, ActiveShadowPages(),
+            tier_.rectSampleSide, {}, geometryVersion_, lightsVersion_, true);
+        if (!uploadBytes) return false;
 
         {
             DescriptorBufferInfo bi[5] = {
