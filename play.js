@@ -1,0 +1,141 @@
+(() => {
+  'use strict';
+  const byId = id => document.getElementById(id);
+  const canvas = byId('canvas');
+  const loading = byId('loading');
+  const bar = byId('loading-bar');
+  const status = byId('message');
+  const viewport = byId('viewport');
+  const header = document.querySelector('header');
+  const footer = byId('keys');
+  const resize = new ResizeObserver(() => {
+    const available = viewport.parentElement.clientHeight - header.offsetHeight - footer.offsetHeight;
+    viewport.style.setProperty('--fitted-width', Math.max(0, Math.floor(available * 16 / 9)) + 'px');
+  });
+  for (const element of [viewport.parentElement, header, footer]) resize.observe(element);
+
+  let failed = false;
+  function fail(reason) {
+    if (failed) return;
+    failed = true;
+    loading.hidden = false;
+    byId('hud').hidden = true;
+    byId('retry').hidden = false;
+    bar.hidden = true;
+    status.textContent = String(reason);
+  }
+  byId('retry').onclick = () => location.reload();
+  if (!navigator.gpu || !window.isSecureContext) {
+    fail('需要支持 WebGPU 的浏览器，请通过 HTTPS 或 localhost 打开。');
+    return;
+  }
+
+  const held = new Set();
+  const actions = new Map([['Space', 0], ['KeyE', 0], ['KeyQ', 0]]);
+  const movement = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD']);
+  let pointer = null, dx = 0, dy = 0;
+  function reset() {
+    held.clear();
+    for (const key of actions.keys()) actions.set(key, 0);
+    dx = dy = 0;
+    pointer = null;
+  }
+  // Store rising edges across render frames. A quick tap still counts on a slow GPU.
+  window.addEventListener('keydown', event => {
+    const code = event.code;
+    if (!loading.hidden || event.altKey || event.ctrlKey || event.metaKey ||
+        (!movement.has(code) && !actions.has(code))) return;
+    event.preventDefault();
+    if (!held.has(code) && !event.repeat && actions.has(code))
+      actions.set(code, Math.min(5, actions.get(code) + 1));
+    held.add(code);
+  });
+  window.addEventListener('keyup', event => held.delete(event.code));
+  window.addEventListener('blur', reset);
+  document.addEventListener('visibilitychange', reset);
+  canvas.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    canvas.focus({preventScroll: true});
+    pointer = e.pointerId;
+    canvas.setPointerCapture(pointer);
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (e.pointerId === pointer) { dx += e.movementX; dy += e.movementY; }
+  });
+  canvas.addEventListener('lostpointercapture', () => { pointer = null; });
+
+  function take(key) {
+    const count = actions.get(key);
+    if (count) actions.set(key, count - 1);
+    return Number(count > 0);
+  }
+  function gauge(id, value) {
+    const meter = byId(id);
+    if (meter.value === value) return;
+    meter.value = value;
+    meter.nextElementSibling.textContent = String(value);
+  }
+  window.primalPlay = {
+    takeInput() {
+      const input = [held.has('KeyW') - held.has('KeyS'), held.has('KeyD') - held.has('KeyA'),
+        -dx * .003, -dy * .003, take('Space'), take('KeyE'), take('KeyQ')];
+      dx = dy = 0;
+      return input;
+    },
+    frame(health, mana, lamp, count, x, y, z, grounded) {
+      if (failed) return;
+      const previous = this.state;
+      this.state = {health, mana, lamp, count, x, y, z, grounded, frame: (previous?.frame || 0) + 1};
+      gauge('hp', health);
+      gauge('mp', mana);
+      if (previous?.count !== count) byId('charges').textContent = (5 - count) + ' / 5';
+      if (previous?.lamp !== lamp) byId('lamp').textContent = ['灯光已关', '灯光 · 一级', '灯光 · 二级'][lamp];
+      if (!previous) {
+        loading.hidden = true;
+        byId('hud').hidden = byId('lamp').hidden = false;
+        canvas.focus({preventScroll: true});
+        if (window.parent !== window) window.parent.postMessage({type: 'play-loaded'}, location.origin);
+      }
+    },
+    fail
+  };
+
+  if (!window.DAWN_PLAY_ROBOT || !window.DawnAssetLoader || !window.DAWN_GI_INPUTS) {
+    fail('资源清单读取失败，请刷新页面。');
+    return;
+  }
+  // World GI uses the scene BVH and surface cards. The SDF is specific to screen probes.
+  const modelPath = '/assets/SponzaTangentFrames.model';
+  const items = window.DAWN_ASSETS.filter(item => item.fsPath !== '/assets/Sponza.model')
+    .concat(window.DAWN_GI_INPUTS.filter(item => item.fsPath === modelPath), window.DAWN_PLAY_ROBOT);
+  let mount;
+  const fs = new Promise(resolve => { mount = resolve; });
+  const ready = DawnAssetLoader.stageAssets(items, {
+    modelPath, fs, fetch: window.fetch.bind(window), crypto: window.crypto, cacheStorage: window.caches,
+    progress(done, total, bytes, size) {
+      if (failed) return;
+      bar.value = 95 * bytes / size;
+      status.textContent = '正在载入中庭与机器人  ' + (bytes / 1e6).toFixed(1) + ' / ' + (size / 1e6).toFixed(1) + ' MB';
+    }
+  }).then(() => true, reason => { fail('场景加载失败 · ' + reason.message); return false; });
+  window.Module = {
+    canvas,
+    preRun: [() => {
+      addRunDependency('play-assets');
+      mount(FS);
+      ready.then(ok => {
+        if (!ok) return;
+        FS.mkdirTree('/EngineTest');
+        FS.symlink('/assets', '/EngineTest/assets');
+        bar.removeAttribute('value');
+        status.textContent = '正在初始化物理与动态全局光照…';
+        removeRunDependency('play-assets');
+      }).catch(reason => fail(reason.message));
+    }],
+    onAbort: reason => fail('引擎已停止 · ' + reason)
+  };
+  const script = document.createElement('script');
+  script.src = 'TestDawnWASM.js';
+  script.onerror = () => fail('无法载入 WebAssembly 引擎。');
+  document.body.appendChild(script);
+})();

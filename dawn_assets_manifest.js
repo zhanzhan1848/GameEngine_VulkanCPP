@@ -489,3 +489,9 @@ window.DAWN_GI_INPUTS = [
     }
   }
 ];
+window.DAWN_PLAY_ROBOT = {
+  "url": "robot.play?v=ea7f5cc07648",
+  "fsPath": "/assets/robot.play",
+  "sha256": "ea7f5cc076482a2d163ba93124ef5ab010710d192df09e27103ae1806189b9a0",
+  "size": 1063488
+};
