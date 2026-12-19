@@ -101,6 +101,7 @@
 #include <atomic>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 using namespace primal::graphics;
 using namespace primal::graphics::rhi;
@@ -252,13 +253,13 @@ std::string ResolveTexturePath(const std::string& base, const std::string& filen
 // Replay the complete author-independent light list for the photometry fixture.
 // Positions are in metres, directions point away from the lamp, cone values
 // are cosines of half-angles. A header with zero records is an explicit dark room.
-static bool LoadFixtureLights(const char* path, RenderScene& scene,
-                              const primal::utl::vector<SceneDataMeshInfo>& meshes,
-                              std::optional<u32> singleSource = std::nullopt) {
+using FixtureLights = primal::utl::vector<RenderLight>;
+static bool ReadFixtureLights(const std::filesystem::path& path, FixtureLights& lights,
+                              const primal::utl::vector<SceneDataMeshInfo>& meshes) {
     std::ifstream input(path);
     std::string line;
     if (!std::getline(input, line) || line != "world-lights-v1") return false;
-    primal::utl::vector<RenderLight> lights;
+    std::unordered_set<u32> ids;
     while (std::getline(input, line)) {
         std::istringstream row(line);
         RenderLight light;
@@ -289,7 +290,7 @@ static bool LoadFixtureLights(const char* path, RenderScene& scene,
                 light.useEntityMeshAsEmitter = true;
             }
         }
-        if (row >> extra) return false;
+        if ((row >> extra) || !ids.insert(light.entityId).second) return false;
         light.type = static_cast<LightType>(type);
         light.position = {px, py, pz};
         light.direction = {dx, dy, dz};
@@ -298,7 +299,14 @@ static bool LoadFixtureLights(const char* path, RenderScene& scene,
         light.photometric = true;
         lights.push_back(light);
     }
-    if (!input.eof()) return false;
+    return input.eof();
+}
+
+static bool LoadFixtureLights(const char* path, RenderScene& scene,
+                              const primal::utl::vector<SceneDataMeshInfo>& meshes,
+                              std::optional<u32> singleSource = std::nullopt) {
+    FixtureLights lights;
+    if (!ReadFixtureLights(path, lights, meshes)) return false;
     if (singleSource) {
         // The capture driver renders retirement frames after its last sample.
         if (*singleSource >= lights.size()) return true;
@@ -314,6 +322,44 @@ static bool LoadFixtureLights(const char* path, RenderScene& scene,
                                       << " file=" << path;
     return true;
 }
+
+// P4.0: preload each distinct world-lights-v1 file once. The scene owns the
+// active table and returns it by swap when the next source frame changes it.
+struct FixtureTrajectory {
+    struct Frame { FixtureLights* lights; v3 position, rotation; };
+    std::vector<Frame> frames;
+    std::unordered_map<u64, FixtureLights> snapshots;
+    FixtureLights* active{};
+
+    bool Load(const char* path, const std::filesystem::path& first,
+              const primal::utl::vector<SceneDataMeshInfo>& meshes) {
+        std::ifstream input(path);
+        std::string line, extra;
+        if (!std::getline(input, line) || line != "world-light-trajectory-v1") return false;
+        while (std::getline(input, line)) {
+            std::istringstream row(line);
+            u32 frame;
+            u64 digest;
+            float x, y, z, pitch, yaw;
+            if (!(row >> frame >> digest >> x >> y >> z >> pitch >> yaw) ||
+                frame != frames.size() || (row >> extra)) return false;
+            auto [it, fresh] = snapshots.try_emplace(digest);
+            if (fresh) {
+                const auto file = first.parent_path() / (std::to_string(digest) + ".txt");
+                if ((frame == 0 && file != first) || !ReadFixtureLights(file, it->second, meshes)) return false;
+            }
+            frames.push_back({&it->second, {x,y,z}, {pitch,yaw,0.f}});
+        }
+        return input.eof() && !frames.empty();
+    }
+
+    void ApplyLights(RenderScene& scene, FixtureLights* next) {
+        if (active == next) return;
+        scene.SwapLights(*next);
+        if (active) std::swap(*active, *next);
+        active = next;
+    }
+} fixtureTrajectory;
 
 #include "SCGeometrySupportProof.inl"
 #include "SCBoundGeometryWitness.inl"
@@ -2311,7 +2357,8 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
             return false;
         }
         if (!cacheHit) {
-            u32 sdfCount = offlineSDFMerger_->LoadFromPipelineModel(pipeModelPath.c_str(), /*signed_encoding=*/true);
+            u32 sdfCount = offlineSDFMerger_->LoadFromPipelineModel(
+                pipeModelPath.c_str(), /*signed_encoding=*/true, EnvEnabled("PRIMAL_TEST_P4_WORLD") ? 512.f : 50.f);
             if (sdfCount > 0) {
                 std::cerr << "[Part30.4] Offline SDF loaded: " << sdfCount
                           << " meshes, merging..." << std::endl;
@@ -2391,7 +2438,17 @@ bool TestVulkanSponzaRenderGraph::LoadSponzaScene() {
         sunLight.color = {light.light_color.x / 3.0f, light.light_color.y / 3.0f,
                           light.light_color.z / 3.0f};
     }
-    if (const char* file = std::getenv("PRIMAL_TEST_LIGHT_FILE")) {
+    if (const char* trajectory = std::getenv("PRIMAL_TEST_LIGHT_TRAJECTORY")) {
+        const char* first = std::getenv("PRIMAL_TEST_LIGHT_FILE");
+        if (!first || std::getenv("PRIMAL_TEST_STEP_FRAME") || std::getenv("PRIMAL_TEST_SINGLE_SOURCE_FRAME") ||
+            !fixtureTrajectory.Load(trajectory, first, sceneMeshes_)) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] invalid light trajectory " << trajectory;
+            return false;
+        }
+        fixtureTrajectory.ApplyLights(scene_, fixtureTrajectory.frames.front().lights);
+        PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightFixture] trajectory frames=" << fixtureTrajectory.frames.size()
+            << " snapshots=" << fixtureTrajectory.snapshots.size() << " file=" << trajectory;
+    } else if (const char* file = std::getenv("PRIMAL_TEST_LIGHT_FILE")) {
         if (!LoadFixtureLights(file, scene_, sceneMeshes_)) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] invalid light list " << file;
             return false;
@@ -3088,7 +3145,28 @@ void TestVulkanSponzaRenderGraph::Run() {
     //          复位 TAA/探针历史；此机制本身是被验证对象，不手动 reset）
     //   361-420 静止收敛窗（切镜后第 1/2/4/8/16/60 帧各存 cut PPM）
     const bool camScript = std::getenv("SPONZA_CAM_SCRIPT") != nullptr;
-    if (camScript) {
+    if (!fixtureTrajectory.frames.empty()) {
+        if (frameCount_ >= fixtureTrajectory.frames.size()) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightFixture] missing trajectory frame=" << frameCount_;
+            std::exit(2);
+        }
+        const auto& frame = fixtureTrajectory.frames[frameCount_];
+        camera_.Initialize(frame.position, frame.rotation);
+        fixtureTrajectory.ApplyLights(scene_, frame.lights);
+        // Test host only. Change policy at the frame boundary, before recording.
+        if (const char* sequence = std::getenv("PRIMAL_TEST_LIGHT_GRID_SEQUENCE")) {
+            if (frameCount_ >= std::strlen(sequence)) std::exit(2);
+            const char mode = sequence[frameCount_];
+            if (mode < '0' || mode > '2') std::exit(2);
+#ifdef _WIN32
+            _putenv_s("PRIMAL_VK_LIGHT_GRID", mode == '0' ? "0" : "1");
+            _putenv_s("PRIMAL_P4_WLG2", mode == '1' ? "0" : "1");
+#else
+            setenv("PRIMAL_VK_LIGHT_GRID", mode == '0' ? "0" : "1", 1);
+            setenv("PRIMAL_P4_WLG2", mode == '1' ? "0" : "1", 1);
+#endif
+        }
+    } else if (camScript) {
         const u32 f = (u32)frameCount_;
         // 参考机位（SponzaReference.h 同值）
         const float bx = -12.5f, by = 1.7f, bz = -0.7f;
@@ -4388,7 +4466,21 @@ void TestVulkanSponzaRenderGraph::Run() {
                   << " gpu_ddgi_far_ms=" << value("LumenDDGI_Far")
                   << " gpu_spgi_ms=" << value("ScreenProbeGI")
                   << " gpu_sc_ms=" << value("LumenSurfaceCache") << " gpu_pass_total_ms=" << (t.empty() ? -1.0 : total)
-                  << " gpu_attribution=query_recording_not_cpu_frame" << std::endl;
+                  << " gpu_attribution=query_recording_not_cpu_frame";
+        const auto& lightProfile = pipeline_->GetWorldLightProfile();
+        if (lightProfile.enabled) {
+            const auto pos = camera_.GetPosition();
+            const auto rot = camera_.GetRotation();
+            const auto* nearVol = pipeline_->GetDDGIVolume(0);
+            const auto* farVol = pipeline_->GetDDGIVolume(1);
+            const auto* sc = pipeline_->GetSurfaceCachePass();
+            std::cout << " submitted=" << int(submitted) << lightProfile
+                      << " camera_pose=" << pos.x << ',' << pos.y << ',' << pos.z << ',' << rot.x << ',' << rot.y
+                      << " wl_near_updates=" << (nearVol ? nearVol->GetLastUpdateCount() : 0)
+                      << " wl_far_updates=" << (farVol ? farVol->GetLastUpdateCount() : 0)
+                      << " wl_sc_budget=" << (sc ? sc->GetPageBudget() : 0);
+        }
+        std::cout << std::endl;
         // Opt-in full map (diagnostic only): the fixed line above names the six
         // historically-hottest passes; the whole map is needed whenever the
         // active workload changes which pass dominates.

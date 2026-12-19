@@ -111,6 +111,9 @@ bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out
         return worldMeshLightSample(index-worldAnalyticCount(),sampleIndex,world,normal,L,incoming);
 #endif
     WorldLightRecord light = worldLights.records[index];
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    if (sampleIndex == 0u) worldAuditCandidate(index, light.identity.x);
+#endif
     uint type = light.identity.y;
     float attenuation = 1.0;
     vec3 source = light.positionRange.xyz;
@@ -191,9 +194,10 @@ bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out
             visibility=worldSunBoundVisibility(world+normalize(normal)*light.coneBias.y,L);
 #endif
 #ifdef WORLD_GRID_AUDIT
-        bool audit=worldGrid.words.length()>=20 && worldGrid.words[0]==0x574c4731u && worldGrid.words[14]==1u;
+        bool wlg1 = !worldGridMetaBound() && worldGrid.words.length()>=20 && worldGrid.words[0]==0x574c4731u;
+        bool audit=wlg1 && worldGrid.words[14]==1u;
         #ifdef PRIMAL_WORLD_SHADOW_ATLAS
-        if (type==0u && ready && worldGrid.words.length()>=20 && worldGrid.words[14]==2u && worldSunOwner(index,light)) {
+        if (type==0u && ready && wlg1 && worldGrid.words[14]==2u && worldSunOwner(index,light)) {
             int bounds=worldSunBoundVisibility(world+normalize(normal)*light.coneBias.y,L);
             int exact=analyticDirectionalVisibility(world,normal,L,light.coneBias.y,true);
             atomicAdd(worldGrid.words[15],1u);
@@ -206,6 +210,9 @@ bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out
             if (visibility < 0) atomicAdd(worldGrid.words[19],1u);
             else atomicAdd(worldGrid.words[18],1u);
         }
+#endif
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        worldAuditVisibility(visibility < 0 ? 1u : 0u);
 #endif
         if (visibility < 0) {
 #ifdef GI_SURFACE_TABLE_BINDING
@@ -236,8 +243,15 @@ bool worldLightSample(uint index, uint sampleIndex, vec3 world, vec3 normal, out
         #ifdef WORLD_SC_SUN_CACHE
         if (cacheSun && visibility>=0) sunCards.entries[scSunIndex]=uvec4(originKey,(generation<<1)|uint(visibility));
         #endif
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        if (visibility < 0) worldAuditVisibility(2u);
+#endif
         if (visibility != 1) return false;
     }
     incoming = light.colorIntensity.rgb * (light.colorIntensity.w * attenuation);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    // A rectangle can accept several samples. Mark its ordinal just once.
+    if (auditProbe != 0u) worldGrid.words[auditEntry + 1u] = index | 0x80000000u;
+#endif
     return true;
 }

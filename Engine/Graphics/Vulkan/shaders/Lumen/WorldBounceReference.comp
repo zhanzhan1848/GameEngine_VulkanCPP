@@ -124,6 +124,14 @@ vec4 incidentRadiance(vec3 origin, vec3 ray, float farT, uint pathIndex) {
     vec3 light = vec3(0);
     if (any(greaterThan(reflectance,vec3(0)))) {
         WorldLightCandidates candidates=worldLightCandidates(p);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        // Fixed path strata in the centre workgroup. Misses and history
+        // reuse do not invent a receiver or add a second lighting query.
+        uint stepPath = frame.counts.z / 16u;
+        uint probe = all(equal(gl_WorkGroupID.xy, gl_NumWorkGroups.xy / 2u)) && pathIndex % stepPath == 0u
+            ? (pathIndex % frame.counts.z) / stepPath : 16u;
+        worldAuditQuery(candidates, p, gl_WorkGroupID.xy, pathIndex, probe);
+#endif
         for (uint ordinal=0u; ordinal<candidates.count; ++ordinal) {
             uint i=worldCandidateIndex(candidates,ordinal);
             vec3 L, incoming;
@@ -131,6 +139,9 @@ vec4 incidentRadiance(vec3 origin, vec3 ray, float farT, uint pathIndex) {
                 if (worldLightSample(i, sampleIndex, p, n, L, incoming)) light += incoming * max(dot(n,L),0.0);
             }
         }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        worldAuditLinear(light);
+#endif
     }
     if (worldSkySamples() > 0u && any(greaterThan(reflectance,vec3(0)))) {
         // One secondary sky direction per path; sample dimensions differ from

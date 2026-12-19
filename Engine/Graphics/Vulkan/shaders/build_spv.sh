@@ -211,10 +211,13 @@ freshness_candidates_for_spv() {
         Lumen/SurfaceCacheCaptureWrite.comp.spv|Lumen/SurfaceCacheCaptureClear.comp.spv)
             printf '%s\n' "$DEST_DIR/Lumen/SurfaceCacheCapture.comp"
             ;;
-        Forward/DeferredLighting_world_atlas_screen*.frag.spv|Forward/DeferredLighting_world_atlas.frag.spv|Forward/DeferredLighting_world.frag.spv|Forward/DeferredLighting_probeocc.frag.spv|Forward/DeferredLighting_specocc.frag.spv)
+        Lumen/WorldBounceReference_p4.comp.spv)
+            printf '%s\n' "$DEST_DIR/Lumen/WorldBounceReference.comp"
+            ;;
+        Forward/DeferredLighting_world*_p4.frag.spv|Forward/DeferredLighting_world_atlas_screen*.frag.spv|Forward/DeferredLighting_world_atlas.frag.spv|Forward/DeferredLighting_world.frag.spv|Forward/DeferredLighting_probeocc.frag.spv|Forward/DeferredLighting_specocc.frag.spv)
             printf '%s\n' "$DEST_DIR/Forward/DeferredLighting.frag"
             ;;
-        Lumen/SurfaceCacheLightEval_world_atlas.comp.spv|Lumen/SurfaceCacheLightEval_world.comp.spv|Lumen/SurfaceCacheLightEval_pi.comp.spv|Lumen/SurfaceCacheLightEval_pi_r2.comp.spv|Lumen/SurfaceCacheLightEval_r2.comp.spv)
+        Lumen/SurfaceCacheLightEval_world*_p4.comp.spv|Lumen/SurfaceCacheLightEval_world_atlas.comp.spv|Lumen/SurfaceCacheLightEval_world.comp.spv|Lumen/SurfaceCacheLightEval_pi.comp.spv|Lumen/SurfaceCacheLightEval_pi_r2.comp.spv|Lumen/SurfaceCacheLightEval_r2.comp.spv)
             printf '%s\n' "$DEST_DIR/Lumen/SurfaceCacheLightEval.comp"
             ;;
         *.spv)
@@ -877,6 +880,20 @@ if ! glslangValidator --quiet -V -I"$DEST_DIR" \
     printf "FAIL  Forward/DeferredLighting_miss.comp.spv\n"
     SPV_FAILURES=$((SPV_FAILURES+1))
 fi
+
+# P4 diagnostics use the production light loops, with writes enabled only
+# in these variants. The numeric define selects the consumer's WLA1 block.
+for variant in world world_atlas; do
+    define=PRIMAL_WORLD_LIGHTS
+    [ "$variant" = world_atlas ] && define=PRIMAL_WORLD_SHADOW_ATLAS
+    glslangValidator --quiet -V -I"$DEST_DIR" "-D$define" -DPRIMAL_P4_LIGHT_AUDIT=0u \
+        "$DEST_DIR/Forward/DeferredLighting.frag" -o "$DEST_DIR/Forward/DeferredLighting_${variant}_p4.frag.spv"
+    glslangValidator --quiet -V -I"$DEST_DIR/Lumen" "-D$define" -DPRIMAL_P4_LIGHT_AUDIT=1u \
+        --source-entrypoint main -e surface_cache_light_eval "$DEST_DIR/Lumen/SurfaceCacheLightEval.comp" \
+        -o "$DEST_DIR/Lumen/SurfaceCacheLightEval_${variant}_p4.comp.spv"
+done
+glslangValidator --quiet -V -DPRIMAL_P4_LIGHT_AUDIT=2u "$DEST_DIR/Lumen/WorldBounceReference.comp" \
+    -o "$DEST_DIR/Lumen/WorldBounceReference_p4.comp.spv"
 
 # One-shot true-position SC boundary lighting diagnostic. Reuses production
 # shadow/gather functions and never writes the atlas or enables cache hits.

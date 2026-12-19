@@ -1,0 +1,39 @@
+{
+  "phase": "P4.0",
+  "date": "2026-12-17",
+  "targets": "p4_targets.json",
+  "targets_sha256": "17c76550c81b054569d6eb2ab1dcb92fa453b83aa021ed7c1ed92fa273f09551",
+  "scope": "Use every preselected trajectory on the same 320 m scene. Additional fixed cameras only sample receiver coverage.",
+  "scene": {
+    "builder": "Testing/DynamicGI/p4_world.py",
+    "instances": 127,
+    "aabb_metres": [
+      [
+        -6,
+        0.65,
+        -4
+      ],
+      [
+        50,
+        4.8833,
+        316
+      ]
+    ],
+    "geometry_sha256": "4413f4eb0a651a6dea7af9ad2935a4804a63d3d265b19edab35cd85a4dbc70e9",
+    "gltf_sha256": "5081d989e79bdf69458d78b132423f58b23747c3e80998d004ebb287716f55e9",
+    "ddgi_spacing_metres": 6
+  },
+  "diagnostic_cameras": {
+    "near": "22,1.55,-1.4,-45,90",
+    "far_1000": "22,1.55,26.6,-45,90",
+    "far_10000": "22,1.55,306.6,-45,90"
+  },
+  "candidate": {
+    "levels": 4,
+    "side": 16,
+    "capacity": 32,
+    "first_cell_metres": 1,
+    "scale": 2,
+    "rationale": "The ordinary light radius is 0.6 m and horizontal spacing is 2 m. A 1 m cell separates adjacent centres while the 8 m outer cells span 128 m around the view."
+  }
+}

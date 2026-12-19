@@ -22,6 +22,7 @@
 #endif
 
 #include "../Lumen/WorldLightsCommon.hlsli"
+#include "../Lumen/WorldLightAudit.hlsli"
 
 cbuffer ViewData : register(b0, space0) {
     row_major float4x4 viewProjection    : packoffset(c0);
@@ -169,12 +170,27 @@ StageOutput main(StageInput input) {
 
     float3 Lo = float3(0.0f, 0.0f, 0.0f);
     WorldLightCandidates candidates = wlLightCandidates(worldPos);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    uint width, height;
+    albedoTex.GetDimensions(width, height);
+    uint2 pixel = uint2(input.fragCoord.xy);
+    uint2 stepXY = max(uint2(width, height) / 4u, 1u);
+    uint2 cell = pixel / stepXY;
+    uint probe = all(cell < 4u) && all(pixel % stepXY == 0u) ? cell.x + 4u * cell.y : 16u;
+    uint audit = wlAuditQuery(candidates, worldPos, pixel, 0u, probe);
+#endif
     for (uint ordinal = 0u; ordinal < candidates.count; ++ordinal) {
         uint i = wlCandidateIndex(candidates, ordinal);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        bool shaded = false;
+#endif
         uint sampleCount = wlLightSampleCount(i);
         for (uint s = 0u; s < sampleCount; ++s) {
             float3 towardLight, incoming;
             if (!wlSampleLight(i, s, worldPos, N, towardLight, incoming)) continue;
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+            shaded = true;
+#endif
             float nl = max(dot(N, towardLight), 0.0f);
             if (shadowParams.z == 14.0f) {
                 Lo += incoming * nl;
@@ -189,7 +205,13 @@ StageOutput main(StageInput input) {
             float3 lambert = (1.0f - f) * (1.0f - metallic) * albedo / WL_PI;
             Lo += (lambert + spec) * incoming * nl;
         }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        wlAuditCandidate(audit, ordinal, i, shaded);
+#endif
     }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    wlAuditLinear(audit, Lo);
+#endif
 
     float3 surfaceLe = surfaceEmissionTex.SampleLevel(defaultSampler, input.inUv, 0.0f).rgb;
     if (shadowParams.z == 15.0f) {

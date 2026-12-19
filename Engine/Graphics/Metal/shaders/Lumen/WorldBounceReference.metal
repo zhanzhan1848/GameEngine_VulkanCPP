@@ -7,6 +7,7 @@ using namespace metal;
 
 #include "Lumen/SurfaceCacheData.metal"
 #include "Lumen/WorldLightsCommon.metal"
+#include "Lumen/WorldLightAudit.metal"
 
 struct BounceView {
     float4x4 inverseViewProjection;
@@ -142,17 +143,34 @@ static inline float4 incidentRadiance(
         depth2d<float> dummyDepth;
         texture2d<float> dummyTex;
         WorldLightCandidates candidates = wlLightCandidates(ctx, p);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        uint stride = frame.counts.z / 16u;
+        uint probe = ctx.auditCentre && pathIndex % stride == 0u ? (pathIndex % frame.counts.z) / stride : 16u;
+        device uint* audit = wlAuditQuery(ctx, candidates, 2u, p, ctx.auditTile, pathIndex, probe);
+#endif
         for (uint ordinal = 0u; ordinal < candidates.count; ++ordinal) {
             uint i = wlCandidateIndex(ctx, candidates, ordinal);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+            bool shaded = false;
+#endif
             float3 L, incoming;
             uint sCount = wlLightSampleCount(ctx, i);
             for (uint sampleIndex = 0u; sampleIndex < sCount; ++sampleIndex) {
                 if (wlSampleCore(ctx, i, sampleIndex, p, n, false,
                                  dummyDepth, dummyTex, dummyTex, dummyTex, dummyTex, L, incoming)) {
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+                    shaded = true;
+#endif
                     light += incoming * max(dot(n, L), 0.0f);
                 }
             }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+            wlAuditCandidate(audit, ctx, ordinal, i, shaded);
+#endif
         }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        wlAuditLinear(audit, light);
+#endif
     }
     if (wlSkySamples(ctx) > 0u && any(reflectance > float3(0.0f))) {
         float2 xi = fract((float(pathIndex) + 0.5f) * float2(0.754877666f, 0.569840291f));
@@ -240,7 +258,7 @@ kernel void worldBounceReference(
     device const uint*                    hitGeometry       [[buffer(9)]],
     device ReceiverHistory*               history           [[buffer(10)]],
     device uint*                          work              [[buffer(11)]],
-    device const uint*                    worldGrid         [[buffer(12)]],
+    device WLGridWord*                    worldGrid         [[buffer(12)]],
     device const WorldSunShadowBuffer*    worldSun          [[buffer(13)]],
     constant WorldLightMetalMeta&         metalMeta         [[buffer(14)]])
 {
@@ -268,6 +286,10 @@ kernel void worldBounceReference(
     int2 tile = int2(groupId.xy);
     int2 full = int2(receiverDepth.get_width(), receiverDepth.get_height());
     uint2 grid = uint2(outputIrradiance.get_width(), outputIrradiance.get_height());
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    ctx.auditTile = groupId.xy;
+    ctx.auditCentre = all(groupId.xy == grid / 2u);
+#endif
     uint tileIndex = uint(tile.y) * grid.x + uint(tile.x);
     uint phase = frame.counts.w & 0xffu;
     uint tileWorkState = 0u;

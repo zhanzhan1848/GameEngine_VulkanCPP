@@ -14,7 +14,7 @@ struct WorldShadowPages {
     rendergraph::RGResourceHandle depth_rg{};
     rhi::ResourceHandle depth{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle views{rhi::handles::INVALID_RESOURCE};
-    u32 count{};
+    u32 count{}, dirty{}, projected_lights{};
 };
 
 class WorldShadowAtlas {

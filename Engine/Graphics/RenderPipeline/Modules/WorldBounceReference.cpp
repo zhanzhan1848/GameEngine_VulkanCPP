@@ -1,4 +1,5 @@
 #include "WorldBounceReference.h"
+#include "WorldLightAudit.h"
 #include "FusionCompositeModule.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
@@ -76,18 +77,21 @@ bool WorldBounceReference::Initialize(RHIDeviceBase& device, ShaderHandle shader
         };
         for (auto& b : bindings) {
             if (b.descriptorType == DescriptorType::StorageBuffer && b.binding != 10 && b.binding != 11)
-                b.readonly = true;
+                b.readonly = b.binding != 12 || !WorldLightAudit::Enabled(&device);
         }
         set_layout_ = device.CreateDescriptorSetLayout({u32(std::size(bindings)), bindings});
     } else {
-        DescriptorSetLayoutBinding bindings[std::size(types)]{};
+        DescriptorSetLayoutBinding bindings[std::size(types) + 1]{};
         for (u32 i=0; i<std::size(types); ++i) {
             bindings[i] = {i,types[i],1,ShaderStage::Compute,nullptr};
             bindings[i].readonly = types[i] == DescriptorType::StorageBuffer && (i < 18 || i >= 20);
         }
-        utils::ExactComputeReads(device.GetPlatform(), bindings, u32(std::size(bindings)),
+        utils::ExactComputeReads(device.GetPlatform(), bindings, u32(std::size(types)),
                                  {0, 1, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 20, 21});
-        set_layout_ = device.CreateDescriptorSetLayout({u32(std::size(types)),bindings});
+        u32 count = u32(std::size(types));
+        if (WorldLightAudit::SeparateUAV(&device))
+            bindings[count++] = {WorldLightAudit::AuditUAV, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
+        set_layout_ = device.CreateDescriptorSetLayout({count, bindings});
     }
     if (set_layout_ != handles::INVALID_DESCRIPTOR_SET_LAYOUT) layout_ = device.CreatePipelineLayout({1,&set_layout_});
     if (layout_ != handles::INVALID_PIPELINE_LAYOUT) {
@@ -217,7 +221,7 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
     for (auto buffer : buffers) if (buffer == handles::INVALID_RESOURCE) return;
     DescriptorBufferInfo surface[2]{{lights.surface_table,0,lights.surface_table_bytes},
                                     {lights.surface_geometry,0,lights.surface_geometry_bytes}};
-    const u64 sizes[]{sizeof(BounceView),u64(cache.card_count)*64,u64(cache.lookup_count)*48,lights.table_bytes,
+    const u64 sizes[]{sizeof(BounceView),u64(cache.card_count)*64,u64(cache.lookup_count)*48,lights.TableBindingBytes(),
         lights.geometry_bytes[0],lights.geometry_bytes[1],lights.geometry_bytes[2],lights.geometry_bytes[3]};
     const u64 cacheBytes = reuse_ ? u64(output_desc_.size.x) * output_desc_.size.y * (fine_field_ ? 64u : 1u) * 16u * 32u : 32u;
     DescriptorBufferInfo sun{lights.sun_info,0,lights.sun_info_bytes};
@@ -288,6 +292,7 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
             }
         }
         device_->UpdateDescriptorSets(u32(std::size(writes)),writes);
+        WorldLightAudit::BindUAV(device_, slot.set, lights, 2);
     }
     const auto out = graph.ImportTexture(output_desc_.name,slot.texture,output_desc_);
     const auto albedoRG = graph.ImportResource("SC_SurfaceValidity",cache.albedo_atlas);
@@ -338,6 +343,7 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
             device_->UpdateBufferData(slot.uniform,&view,sizeof(view),0);
             auto* cmd = ctx.cmdBuffer;
             if (device_->GetPlatform() == RHIPlatform::D3D12) {
+                WorldLightAudit::BeginWrites(cmd, lights);
                 ResourceBarrier uavBarriers[2]{};
                 uavBarriers[0].resource = slot.work;
                 uavBarriers[0].beforeState = ResourceState::Unknown;
@@ -352,6 +358,7 @@ void WorldBounceReference::AddPass(RenderGraph& graph, FusionInputs& fusion,
             cmd->BindComputePipeline(pipeline_);
             cmd->BindDescriptorSets(PipelineBindPoint::Compute,layout_,0,1,&slot.set,0,nullptr);
             cmd->Dispatch(output_desc_.size.x,output_desc_.size.y,1);
+            WorldLightAudit::Capture(device_, cmd, lights, 2);
             lumencompare::BufferSlice(device_,cmd,"WorldBounce.Work","receivers",slot.work,0,
                                       u64(output_desc_.size.x)*output_desc_.size.y*sizeof(u32));
         });

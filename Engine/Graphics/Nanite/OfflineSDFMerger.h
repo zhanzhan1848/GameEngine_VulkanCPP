@@ -47,7 +47,8 @@ public:
     // Parse the pipeline model file and extract all LOD0 mesh SDF data.
     // signed_encoding selects the u16 decode (see class comment). Returns
     // the number of meshes with SDF data loaded.
-    u32 LoadFromPipelineModel(const char* filePath, bool signed_encoding = true);
+    u32 LoadFromPipelineModel(const char* filePath, bool signed_encoding = true,
+                              f32 coordinateLimit = 50.0f);
 
     // 2026-09-10 M3-A1: rewrite every LOD0 SDF section of a pipeline model
     // with a sign-aware 6-direction distance propagation applied to its

@@ -903,7 +903,7 @@ void DawnSponzaRenderer::SetSunDirection(float yaw, float pitch) {
                 break;
             }
         }
-        worldLightsPipeline_.SetLights(worldLights_, 50.0f);
+        CaptureRequire(worldLightsPipeline_.SetLights(worldLights_, 50.0f), "world-light update failed");
     }
     rotateSun_ = false;
 }
@@ -1113,6 +1113,21 @@ bool DawnSponzaRenderer::initialize() {
     CaptureRequire(!nativeLifecycle || (worldGIEnabled_ && !hasDiagRes && width_ != outputWidth_),
                    "Dawn P1 lifecycle requires World GI and reference resolution without diagnostic overrides");
 
+    if (lightFileEnv && *lightFileEnv) {
+        using namespace primal::tests::dawn_sponza;
+        std::ifstream input(lightFileEnv);
+        const auto status = ReadWorldLightFile(input, worldLights_);
+        if (status != LightFileStatus::Loaded) {
+            PRIMAL_LOG_STREAM(Error, "DawnSponza")
+                << (status == LightFileStatus::Unsupported ? "unsupported light file (max 256, v1 types 0..2): "
+                                                           : "invalid light file: ")
+                << lightFileEnv;
+            return false;
+        }
+    } else if (worldGIEnabled_) {
+        worldLights_ = primal::tests::dawn_sponza::MakeSponzaFourCornerLights();
+    }
+
     // 2. Create Dawn device
     DeviceDesc deviceDesc{};
     deviceDesc.platform = RHIPlatform::Dawn;
@@ -1311,21 +1326,16 @@ bool DawnSponzaRenderer::initialize() {
             std::cerr << "[DawnSponza] Failed to bind Sponza BVH to WorldLightsPipeline" << std::endl;
             return false;
         }
-        if (lightFileEnv && *lightFileEnv) {
-            worldLights_ = primal::tests::dawn_sponza::LoadWorldLightFile(lightFileEnv);
-        }
-        if (worldLights_.empty()) {
-            worldLights_ = primal::tests::dawn_sponza::MakeSponzaFourCornerLights();
-        }
         for (const auto& l : worldLights_) {
             if (l.type == primal::graphics::LightType::Directional) {
                 sunDirection_ = l.direction;
                 break;
             }
         }
-        worldLightsPipeline_.SetLights(worldLights_, 50.0f);
+        if (!worldLightsPipeline_.SetLights(worldLights_, 50.0f)) return false;
         PRIMAL_LOG_STREAM(Info, "DawnSponza") << "World GI multi-light active: lights=" << worldLights_.size()
-            << " tier=" << tier.name << " bounce=" << tier.bounceSamples << "spp";
+            << " tier=" << tier.name << " bounce=" << tier.bounceSamples << "spp"
+            << " packed=" << worldLightsPipeline_.LightCount();
     }
     std::cerr << "[DawnSponza] Initialized. Rendering Sponza at " << width_ << "x" << height_ << std::endl;
     return true;

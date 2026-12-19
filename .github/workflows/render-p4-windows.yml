@@ -1,0 +1,158 @@
+name: P4 Windows world lights
+
+on:
+  push:
+    branches: [feat/render-resource-spatial]
+    paths:
+      - '.github/workflows/render-p4-windows.yml'
+      - 'Testing/DynamicGI/p4_native.py'
+      - 'Engine/Graphics/RenderPipeline/Modules/WorldLightAudit.h'
+      - 'Engine/Graphics/Scene/WorldLightGrid2.h'
+      - 'Engine/Graphics/RHI/Platforms/D3D12/Shaders/Lumen/WorldLight*.hlsli'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-wlg2:
+    if: github.ref == 'refs/heads/feat/render-resource-spatial'
+    runs-on: [self-hosted, Windows, X64, D3D12, Vulkan]
+    concurrency:
+      group: d3d12-runner
+      cancel-in-progress: false
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: powershell
+        working-directory: p4
+    steps:
+      - name: Check out the exact candidate without cleaning the shared runner
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checkout = Join-Path $env:GITHUB_WORKSPACE 'p4'
+          if (-not (Test-Path (Join-Path $checkout '.git'))) {
+            git init $checkout
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git -C $checkout config core.longpaths true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          for ($attempt = 1; $attempt -le 3; ++$attempt) {
+            git -C $checkout -c http.version=HTTP/1.1 fetch --depth=1 --no-tags $url $env:GITHUB_SHA
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { exit $LASTEXITCODE }
+            Start-Sleep -Seconds 5
+          }
+          git -C $checkout checkout --detach $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((git -C $checkout rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) {
+            throw 'Windows checkout does not match the workflow candidate'
+          }
+      - name: Prepare the paired Player build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path (Get-Location).Path "out/p4/$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          # This job holds the D3D12 runner lock. Reconfigure a prior P4 tree
+          # only when CMake bound it to this exact persistent checkout.
+          $repo = (Get-Location).Path -replace '\\','/'
+          $build = Get-ChildItem -LiteralPath 'C:/b' -Directory -Filter 'p4-*' -ErrorAction SilentlyContinue |
+            Where-Object {
+              if ($_.Name -notmatch '^p4-[0-9]+-[0-9]+$') { return $false }
+              $cache = Join-Path $_.FullName 'CMakeCache.txt'
+              (Test-Path -LiteralPath $cache) -and
+                (@(Get-Content -LiteralPath $cache) -contains "CMAKE_HOME_DIRECTORY:INTERNAL=$repo")
+            } | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $build) { $build = "C:/b/p4-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" }
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          "P4_OUT=$out" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "P4_BUILD=$build" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          git config core.longpaths true
+          git submodule update --init --recursive --depth 1 -- ':(exclude)third_party/VHACD'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vhacd = Join-Path $env:PRIMAL_CI_THIRD_PARTY_DIR 'VHACD'
+          if (-not (Test-Path -LiteralPath $vhacd)) { throw 'Runner requires the pinned VHACD checkout' }
+          robocopy $vhacd 'third_party/VHACD' /E /NFL /NDL /NJH /NJS | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw 'VHACD staging failed' }
+          git rev-parse HEAD | Out-File "$out/commit.txt" -Encoding utf8
+      - name: Set up the pinned WGSL compiler
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/setup_naga.ps1
+      - name: Build the D3D12 and Vulkan production host
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-ci/build_vulkan_shaders.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $flags = @("-DPRIMAL_NAGA=$($env:PRIMAL_CI_NAGA -replace '\\','/')")
+          if ($env:PRIMAL_CI_OFFLINE_DEPS) {
+            $agi = Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'agility-sdk'
+            $zlib = Join-Path $env:PRIMAL_CI_OFFLINE_DEPS 'zlib-src'
+            if (Test-Path (Join-Path $agi 'build/native/include/d3d12.h')) { $flags += "-DPRIMAL_D3D12_AGILITY_SDK_DIR=$($agi -replace '\\','/')" }
+            if (Test-Path (Join-Path $zlib 'CMakeLists.txt')) { $flags += "-DPRIMAL_ZLIB_SOURCE_DIR=$($zlib -replace '\\','/')" }
+          }
+          if ($env:PRIMAL_CI_SDK_MODULES) { $flags += "-DCMAKE_MODULE_PATH=$($env:PRIMAL_CI_SDK_MODULES -replace '\\','/')" }
+          foreach ($name in 'CC','CXX','CFLAGS','CXXFLAGS','LDFLAGS','CPPFLAGS','_CL_','_LINK_','CMAKE_GENERATOR','CMAKE_TOOLCHAIN_FILE','VCPKG_ROOT') {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+          }
+          $configLog = "$env:P4_OUT/configure.log"
+          $buildLog = "$env:P4_OUT/build.log"
+          $ErrorActionPreference = 'Continue'
+          $result = & cmake -S . -B $env:P4_BUILD -G 'Visual Studio 17 2022' -A x64 -DCMAKE_BUILD_TYPE=Release `
+              -DENABLE_VULKAN=ON -DENABLE_D3D12=ON -DPRIMAL_ISOLATED_OUTPUTS=ON -DBUILD_CONTENT_TOOLS=ON -DPRIMAL_BUILD_PLAYER=ON @flags 2>&1
+          $rc = $LASTEXITCODE
+          $result | Out-File $configLog -Encoding utf8
+          if ($rc -ne 0) { Get-Content $configLog -Tail 100; exit $rc }
+          $env:_CL_ = '/MP2'
+          $result = & cmake --build $env:P4_BUILD --config Release --parallel 2 --target PrimalPlayer 2>&1
+          $rc = $LASTEXITCODE
+          $result | Out-File $buildLog -Encoding utf8
+          if ($rc -ne 0) { Get-Content $buildLog -Tail 100; exit $rc }
+      - name: Record the host, driver and deployed world shaders
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $player = (Resolve-Path 'Windows/Release/PrimalPlayer.exe').Path
+          "P4_PLAYER=$player" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+            nvidia-smi --query-gpu=name,driver_version --format=csv | Set-Content "$env:P4_OUT/adapter.txt"
+          }
+          python -B scripts/build_d3d12_shaders.py --if-stale
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item 'EngineTest/shaders/d3d12/manifest.json' "$env:P4_OUT/dxil-manifest.json"
+          $spirv = Join-Path (Split-Path -Parent $player) 'Engine/Graphics/Vulkan/shaders'
+          $files = @($player) + @(Get-ChildItem 'Windows/Release' -Filter '*Engine*.dll' -File | ForEach-Object FullName)
+          $files += @(Get-ChildItem $spirv -Recurse -Filter '*.spv' -File |
+            Where-Object { $_.Name -match '^(DeferredLighting_world|SurfaceCacheLightEval_world|WorldBounceReference)' } |
+            ForEach-Object FullName)
+          Get-FileHash -Algorithm SHA256 -LiteralPath $files | Select-Object Hash,Path |
+            ConvertTo-Json | Set-Content "$env:P4_OUT/programs.json" -Encoding utf8
+      - name: Compare full traversal and WLG2 on the same GTX 1060
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $failed = @()
+          foreach ($api in 'vulkan','d3d12') {
+            $out = Join-Path $env:P4_OUT $api
+            $driver = @('-B', 'Testing/DynamicGI/p4_native.py', $out, '--backend', $api, '--binary', $env:P4_PLAYER)
+            python @driver --cases full wlg2
+            if ($LASTEXITCODE -eq 0) {
+              python @driver --cases plain wlg1 overflow truncated generation index allocation main_truncated
+            }
+            if ($LASTEXITCODE -ne 0) {
+              $failed += $api
+              Get-ChildItem $out -Recurse -Filter player.log | ForEach-Object {
+                Write-Output $_.FullName
+                Select-String -Path $_.FullName -Pattern 'active RHI|WorldLightAudit|P1ValidationEnd|severity=ERROR|Vulkan validation.*ERROR|rendering failed' |
+                  Select-Object -First 8 | ForEach-Object Line
+                Get-Content $_.FullName -Tail 5
+              }
+            }
+          }
+          if ($failed.Count) { throw "Incomplete P4.3 checks on $failed" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p4-windows-${{ github.sha }}
+          path: p4/out/p4/${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          retention-days: 3

@@ -13,6 +13,7 @@
 using namespace metal;
 
 #include "../Lumen/WorldLightsCommon.metal"
+#include "../Lumen/WorldLightAudit.metal"
 
 struct WorldDeferredVertexOut {
     float4 position [[position]];
@@ -181,14 +182,27 @@ static inline WorldDeferredMRT evaluateWorldDeferred(
 
     float3 Lo = float3(0.0f);
     WorldLightCandidates candidates = wlLightCandidates(ctx, worldPos);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    uint2 pixel = uint2(in.position.xy);
+    uint2 stepXY = max(uint2(albedoTex.get_width(), albedoTex.get_height()) / 4u, uint2(1u));
+    uint2 cell = pixel / stepXY;
+    uint probe = all(cell < 4u) && all(pixel % stepXY == 0u) ? cell.x + 4u * cell.y : 16u;
+    device uint* audit = wlAuditQuery(ctx, candidates, 0u, worldPos, pixel, 0u, probe);
+#endif
     for (uint ordinal = 0u; ordinal < candidates.count; ++ordinal) {
         uint i = wlCandidateIndex(ctx, candidates, ordinal);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        bool shaded = false;
+#endif
         uint sampleCount = wlLightSampleCount(ctx, i);
         for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex) {
             float3 towardLight, incoming;
             if (!wlSampleCore(ctx, i, sampleIndex, worldPos, N, useAtlas,
                               worldShadowDepth, sun0, sun1, sun2, sun3,
                               towardLight, incoming)) continue;
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+            shaded = true;
+#endif
             float nl = max(dot(N, towardLight), 0.0f);
             if (sceneData.shadowParams.z == 14.0f) {
                 Lo += incoming * nl;
@@ -203,7 +217,13 @@ static inline WorldDeferredMRT evaluateWorldDeferred(
             float3 lambert = (float3(1.0f) - f) * (1.0f - metallic) * albedo / 3.14159265359f;
             Lo += (lambert + spec) * incoming * nl;
         }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        wlAuditCandidate(audit, ctx, ordinal, i, shaded);
+#endif
     }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    wlAuditLinear(audit, Lo);
+#endif
 
     float3 surfaceLe = surfaceEmissionTex.sample(defaultSampler, in.uv, level(0.0f)).rgb;
     if (sceneData.shadowParams.z == 15.0f) {
@@ -248,7 +268,7 @@ fragment WorldDeferredMRT fragmentLighting_world(
     device const GeometryInstance* geometryInstances [[buffer(6)]],
     device const uint* hitSurfaces [[buffer(7)]],
     device const uint* hitGeometry [[buffer(8)]],
-    device const uint* worldGrid [[buffer(9)]],
+    device WLGridWord* worldGrid [[buffer(9)]],
     constant WorldLightMetalMeta& metalMeta [[buffer(12)]],
 
     texture2d<float> albedoTex [[texture(2)]],
@@ -294,7 +314,7 @@ fragment WorldDeferredMRT fragmentLighting_world_atlas(
     device const GeometryInstance* geometryInstances [[buffer(6)]],
     device const uint* hitSurfaces [[buffer(7)]],
     device const uint* hitGeometry [[buffer(8)]],
-    device const uint* worldGrid [[buffer(9)]],
+    device WLGridWord* worldGrid [[buffer(9)]],
     device const WorldShadowPage* worldShadowViews [[buffer(10)]],
     device const WorldSunShadowBuffer* worldSun [[buffer(11)]],
     constant WorldLightMetalMeta& metalMeta [[buffer(12)]],

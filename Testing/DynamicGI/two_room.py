@@ -106,21 +106,7 @@ def texture(path, rgb):
                      + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-def write_geometry(out, boxes, panel_surface):
-    views, accessors, meshes, nodes, data = [], [], [], [], bytearray()
-
-    def accessor(rows, kind, fmt, component):
-        while len(data) % 4:
-            data.append(0)
-        offset = len(data)
-        for row in rows:
-            data.extend(struct.pack("<" + fmt * len(row), *row))
-        views.append({"buffer": 0, "byteOffset": offset, "byteLength": len(data)-offset})
-        accessors.append({"bufferView": len(views)-1, "type": kind, "componentType": component,
-                          "count": len(rows), "min": list(map(min, zip(*rows))),
-                          "max": list(map(max, zip(*rows)))})
-        return len(accessors)-1
-
+def box_meshes(boxes):
     for name, low, high, material in boxes:
         pos, norm, uv, indices = [], [], [], []
         for axis, sign in itertools.product(range(3), (-1, 1)):
@@ -136,6 +122,29 @@ def write_geometry(out, boxes, panel_surface):
                 norm.append([sign if i == axis else 0 for i in range(3)])
                 uv.append((a, b))
             indices.extend((base+i,) for i in (0, 1, 2, 0, 2, 3))
+        yield name, material, pos, norm, uv, indices
+
+
+def write_geometry(out, boxes, panel_surface):
+    write_gltf(out, box_meshes(boxes), panel_surface)
+
+
+def write_gltf(out, primitives, panel_surface="red"):
+    views, accessors, meshes, nodes, data = [], [], [], [], bytearray()
+
+    def accessor(rows, kind, fmt, component):
+        while len(data) % 4:
+            data.append(0)
+        offset = len(data)
+        for row in rows:
+            data.extend(struct.pack("<" + fmt * len(row), *row))
+        views.append({"buffer": 0, "byteOffset": offset, "byteLength": len(data)-offset})
+        accessors.append({"bufferView": len(views)-1, "type": kind, "componentType": component,
+                          "count": len(rows), "min": list(map(min, zip(*rows))),
+                          "max": list(map(max, zip(*rows)))})
+        return len(accessors)-1
+
+    for name, material, pos, norm, uv, indices in primitives:
         attributes = {"POSITION": accessor(pos, "VEC3", "f", 5126),
                       "NORMAL": accessor(norm, "VEC3", "f", 5126),
                       "TEXCOORD_0": accessor(uv, "VEC2", "f", 5126)}
@@ -172,6 +181,23 @@ def write_geometry(out, boxes, panel_surface):
     (out / "rooms.bin").write_bytes(data)
 
 
+def create_output(output):
+    out = output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    # The test host consumes this exact, black RGBE source through its regular IBL path.
+    hdr = out / "textures/hdr/sunset.hdr"
+    hdr.parent.mkdir(parents=True)
+    hdr.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 32 +X 64\n"
+                    + (bytes((2, 2, 0, 64)) + bytes((192, 0)) * 4) * 32)
+    return out
+
+
+def cook_scene(out, tool):
+    if tool:
+        subprocess.run([tool.resolve(), "--pipeline", "rooms.gltf", "rooms.model",
+                        "--no-lod", "--no-remesh", "--gi-data"], cwd=out, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -180,13 +206,7 @@ def main():
     parser.add_argument("--dark", action="store_true")
     parser.add_argument("--cook", type=Path, help="path to ContentToolsCLI")
     args = parser.parse_args()
-    out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    # The test host consumes this exact, black RGBE source through its regular IBL path.
-    hdr = out / "textures/hdr/sunset.hdr"
-    hdr.parent.mkdir(parents=True)
-    hdr.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 32 +X 64\n"
-                    + (bytes((2, 2, 0, 64)) + bytes((192, 0)) * 4) * 32)
+    out = create_output(args.output)
     boxes = [b for b in BOXES if b[0] != "door" or args.closed]
     write_geometry(out, boxes, args.panel_surface)
     panel_diffuse = ([srgb(c) for c in COLORS["red"]] if args.panel_surface == "red" else
@@ -208,9 +228,7 @@ def main():
               "direct_receiver_lux": {n: 0.0 for n in RECEIVERS},
               "receiver_one_bounce_Lo_48": coarse, "receiver_one_bounce_Lo_96": fine}
     (out / "reference.json").write_text(json.dumps(result, indent=2) + "\n")
-    if args.cook:
-        subprocess.run([args.cook.resolve(), "--pipeline", "rooms.gltf", "rooms.model",
-                        "--no-lod", "--no-remesh", "--gi-data"], cwd=out, check=True)
+    cook_scene(out, args.cook)
     print(json.dumps(result))
 
 

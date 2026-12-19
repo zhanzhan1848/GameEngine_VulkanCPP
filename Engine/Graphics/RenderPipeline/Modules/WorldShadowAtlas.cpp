@@ -171,6 +171,8 @@ WorldShadowPages WorldShadowAtlas::AddPass(RenderGraph& graph, nanite::GPUDriven
     }
     result.views = slot.views;
     result.count = u32(pages.size());
+    result.dirty = std::popcount(dirty);
+    for (const auto& page : pages) result.projected_lights += page.face == 0;
     result.depth = slot.atlas;
     result.depth_rg = graph.ImportTexture(desc.name, slot.atlas, desc);
     const bool clearAll=dirty==((1u<<pages.size())-1u);

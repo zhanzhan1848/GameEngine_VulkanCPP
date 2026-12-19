@@ -11,6 +11,7 @@
 #include "Engine/Graphics/RenderView.h"
 #include "Engine/Graphics/RHI/Utils/ShadowUtils.h"
 #include "Engine/Graphics/Scene/WorldLightSnapshot.h"
+#include "DawnSponzaLightFile.h"
 #include "Engine/Graphics/Utilities/GeometryBVHStore.h"
 #include "Engine/Common/CoreLogStream.h"
 #include <algorithm>
@@ -127,81 +128,6 @@ inline std::string LoadWGSLWithCommon(const std::string& entryPath,
         src.replace(pos, needle.size(), common);
     }
     return src;
-}
-
-// Parses the shared PRIMAL_TEST_LIGHT_FILE format (identical to Vulkan & Metal Sponza hosts):
-//   dir   dx dy dz r g b intensity castShadow [photometric]
-//   point px py pz r g b intensity range castShadow [photometric]
-//   spot  px py pz dx dy dz r g b intensity range innerDeg outerDeg castShadow [photometric]
-//   rect  px py pz dx dy dz rx ry rz width height r g b intensity range castShadow [nits] [twoSided]
-inline std::vector<RenderLight> LoadWorldLightFile(const std::string& path) {
-    std::vector<RenderLight> out;
-    std::ifstream in(path);
-    if (!in.is_open()) return out;
-    std::string line;
-    u32 nextId = 1001;
-    while (std::getline(in, line)) {
-        auto hash = line.find('#');
-        if (hash != std::string::npos) line.resize(hash);
-        std::istringstream ss(line);
-        std::string kind;
-        if (!(ss >> kind)) continue;
-        RenderLight l{};
-        l.entityId = nextId++;
-        l.photometric = true;
-        l.shadowBias = 0.002f;
-        if (kind == "dir" || kind == "directional") {
-            l.type = LightType::Directional;
-            int shadow = 1, photo = 1;
-            float dx, dy, dz, r, g, b;
-            if (!(ss >> dx >> dy >> dz >> r >> g >> b >> l.intensity)) continue;
-            l.direction = {dx, dy, dz};
-            l.color = {r, g, b};
-            if (ss >> shadow) l.castShadow = (shadow != 0);
-            if (ss >> photo) l.photometric = (photo != 0);
-            out.push_back(l);
-        } else if (kind == "point") {
-            l.type = LightType::Point;
-            int shadow = 1, photo = 1;
-            float px, py, pz, r, g, b;
-            if (!(ss >> px >> py >> pz >> r >> g >> b >> l.intensity >> l.range)) continue;
-            l.position = {px, py, pz};
-            l.color = {r, g, b};
-            if (ss >> shadow) l.castShadow = (shadow != 0);
-            if (ss >> photo) l.photometric = (photo != 0);
-            out.push_back(l);
-        } else if (kind == "spot") {
-            l.type = LightType::Spot;
-            float innerDeg = 20.f, outerDeg = 35.f;
-            int shadow = 1, photo = 1;
-            float px, py, pz, dx, dy, dz, r, g, b;
-            if (!(ss >> px >> py >> pz >> dx >> dy >> dz >> r >> g >> b >> l.intensity >> l.range
-                     >> innerDeg >> outerDeg)) continue;
-            l.position = {px, py, pz};
-            l.direction = {dx, dy, dz};
-            l.color = {r, g, b};
-            l.innerCone = std::cos(innerDeg * float(std::numbers::pi / 180.0));
-            l.outerCone = std::cos(outerDeg * float(std::numbers::pi / 180.0));
-            if (ss >> shadow) l.castShadow = (shadow != 0);
-            if (ss >> photo) l.photometric = (photo != 0);
-            out.push_back(l);
-        } else if (kind == "rect" || kind == "area") {
-            l.type = LightType::Area;
-            int shadow = 1, nits = 0, twoSided = 0;
-            float px, py, pz, dx, dy, dz, rx, ry, rz, r, g, b;
-            if (!(ss >> px >> py >> pz >> dx >> dy >> dz >> rx >> ry >> rz
-                     >> l.widthMeters >> l.heightMeters >> r >> g >> b >> l.intensity >> l.range)) continue;
-            l.position = {px, py, pz};
-            l.direction = {dx, dy, dz};
-            l.rectangleRight = {rx, ry, rz};
-            l.color = {r, g, b};
-            if (ss >> shadow) l.castShadow = (shadow != 0);
-            if (ss >> nits) l.luminanceNits = (nits != 0);
-            if (ss >> twoSided) l.twoSided = (twoSided != 0);
-            out.push_back(l);
-        }
-    }
-    return out;
 }
 
 // Built-in 4-corner Sponza daylight multi-light preset (identical to lights_4corners_daylight.txt)
@@ -572,7 +498,7 @@ public:
             sd.memoryUsage = GPUMemoryUsage::Static;
             sd.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
             // Up to 256 world lights: 16 + 256 * 112 = 28688 bytes
-            sd.size = 16u + 256u * sizeof(WorldLightRecord);
+            sd.size = 16u + kWorldLightCapacity * sizeof(WorldLightRecord);
             slots_[s].lightsBuf = device.CreateBuffer(sd);
             sd.size = 16u * sizeof(ShadowPageGPU);
             slots_[s].shadowPagesBuf = device.CreateBuffer(sd);
@@ -677,9 +603,18 @@ public:
         return true;
     }
 
-    void SetLights(std::span<const RenderLight> lights, float legacyScale = 50.0f) {
+    bool SetLights(std::span<const RenderLight> lights, float legacyScale = 50.0f) {
+        if (lights.size() > kWorldLightCapacity) {
+            PRIMAL_LOG_STREAM(Error, "DawnWorldGI") << "unsupported light count " << lights.size()
+                << ", maximum=" << kWorldLightCapacity;
+            return false;
+        }
         auto packed = PackWorldLights(lights, legacyScale);
-        if (packed.size() > 256) packed.resize(256);
+        if (packed.size() != lights.size()) {
+            PRIMAL_LOG_STREAM(Error, "DawnWorldGI") << "incomplete world-light table: input=" << lights.size()
+                << " packed=" << packed.size();
+            return false;
+        }
         const bool changed = (packed.size() != packedLights_.size()) ||
             (!packed.empty() && std::memcmp(packed.data(), packedLights_.data(), packed.size() * sizeof(WorldLightRecord)) != 0);
         packedLights_ = std::move(packed);
@@ -687,6 +622,7 @@ public:
             lightsVersion_++;
             InvalidateBounceHistory();
         }
+        return true;
     }
 
     void InvalidateBounceHistory() {

@@ -56,6 +56,8 @@ struct WorldLightCandidates {
     uint first;
     uint analytic;
     uint count;
+    uint localEnd, globalFirst, globalEnd;
+    uint reason, level;
 };
 
 // --- Resource Bindings (consumer defines register macros before including) ---
@@ -801,40 +803,133 @@ int wlAtlasVisibility(uint index, WorldLightRecord light, float3 world, float3 n
 #endif
 
 // --- Candidate Grid (mirrors WorldLightGrid.glsl) ---
-WorldLightCandidates wlLightCandidates(float3 p) {
-    uint analytic = wlAnalyticCount();
-    uint total = analytic + wlMeshLightCount();
-    WorldLightCandidates allLights = { 0u, analytic, total };
+// Consume increasing ordinals. WLG2 merges the global and local lists in
+// snapshot order, then appends mesh emitters just like the full traversal.
+uint wlCandidateIndex(inout WorldLightCandidates list, uint ordinal) {
 #ifdef WORLD_GRID_REG
-    uint words = byteSize(wlGridBuf) / 4u;
-    if (words < 20u || wlGridBuf.Load(0u) != 0x574c4731u) return allLights;
-    uint side = wlGridBuf.Load(4u);
-    if (side == 0u || 20u + 2u * side * side * side > words) return allLights;
-    float3 origin = float3(asfloat(wlGridBuf.Load(16u)), asfloat(wlGridBuf.Load(20u)), asfloat(wlGridBuf.Load(24u)));
-    float3 inv    = float3(asfloat(wlGridBuf.Load(32u)), asfloat(wlGridBuf.Load(36u)), asfloat(wlGridBuf.Load(40u)));
-    float3 q = floor((p - origin) * inv);
-    if (any(isnan(q)) || any(isinf(q)) || any(q < float3(0.0f, 0.0f, 0.0f)) || any(q >= float3(float(side), float(side), float(side))))
-        return allLights;
-    uint3 cell = uint3(q);
-    uint at = 20u + 2u * (cell.x + side * (cell.y + side * cell.z));
-    if (at + 1u >= words) return allLights;
-    uint first = wlGridBuf.Load(at * 4u);
-    uint count = wlGridBuf.Load((at + 1u) * 4u);
-    if (count == 0xffffffffu) return allLights;
-    WorldLightCandidates res = { first, count, count + total - analytic };
-    return res;
+    if (list.first == 0u) return ordinal;
+    if (ordinal >= list.analytic) return wlAnalyticCount() + ordinal - list.analytic;
+    if (list.globalEnd == 0u) return wlGridBuf.Load((list.first + ordinal) * 4u);
+    if (list.globalFirst < list.globalEnd &&
+        (list.first == list.localEnd || wlGridBuf.Load(list.globalFirst * 4u) < wlGridBuf.Load(list.first * 4u)))
+        return wlGridBuf.Load((list.globalFirst++) * 4u);
+    return wlGridBuf.Load((list.first++) * 4u);
 #else
-    return allLights;
+    return ordinal;
 #endif
 }
 
-uint wlCandidateIndex(WorldLightCandidates list, uint ordinal) {
 #ifdef WORLD_GRID_REG
-    if (list.first == 0u) return ordinal;
-    return ordinal < list.analytic ? wlGridBuf.Load((list.first + ordinal) * 4u)
-                                   : wlAnalyticCount() + ordinal - list.analytic;
+// WLA2 rejection mask shared with the Vulkan and Metal probes.
+static const uint wlGridHeader = 1u, wlGridLength = 2u, wlGridGeneration = 4u, wlGridLayout = 8u;
+static const uint wlGridSlot = 16u, wlGridIndex = 32u, wlGridPrecision = 64u;
+static const uint wlGridOverflow = 128u, wlGridOutside = 256u;
+
+WorldLightCandidates wlGridFallback(WorldLightCandidates allLights, uint reason) {
+    allLights.reason = reason;
+    return allLights;
+}
+
+WorldLightCandidates wlGrid2Candidates(float3 p, WorldLightCandidates allLights, uint words) {
+    const uint levels = 4u, cells = 4096u, header = 52u;
+    uint analytic = allLights.analytic;
+    // The main SRV includes WLM2 beyond the authored records. Read generations
+    // as raw integers so every bit survives shader float optimizations.
+    uint meta = 16u + analytic * 112u;
+    if (byteSize(wlTableBuf) != meta + 112u || wlTableHeader().y != analytic)
+        return wlGridFallback(allLights, wlGridHeader);
+    uint4 identity = wlTableBuf.Load4(meta + 64u);
+    if (words < header || words != identity.z || wlGridBuf.Load(8u) != words)
+        return wlGridFallback(allLights, wlGridLength);
+    if (identity.x != 0x574c4d32u || identity.y != 1u || identity.w != analytic ||
+        wlGridBuf.Load(0u) != 0x574c4732u || wlGridBuf.Load(4u) != identity.y ||
+        wlGridBuf.Load(12u) != analytic || wlGridBuf.Load(16u) != levels || wlGridBuf.Load(20u) != 16u)
+        return wlGridFallback(allLights, wlGridHeader);
+    if (any(wlGridBuf.Load4(40u) != wlTableBuf.Load4(meta)) ||
+        any(wlGridBuf.Load2(56u) != wlTableBuf.Load2(meta + 16u)))
+        return wlGridFallback(allLights, wlGridGeneration);
+
+    uint cap = wlGridBuf.Load(24u), globals = wlGridBuf.Load(28u), globalCount = wlGridBuf.Load(32u);
+    if (cap == 0u || cap > 256u) return wlGridFallback(allLights, wlGridLayout);
+    uint layerWords = cells * (2u + cap);
+    float width = asfloat(wlGridBuf.Load(36u));
+    if (globals != header + levels * layerWords || globals > words || globalCount != words - globals ||
+        globalCount > analytic || !(width > 0.0f) || !isfinite(width))
+        return wlGridFallback(allLights, wlGridLayout);
+
+    for (uint level = 0u; level < levels; ++level, width *= 2.0f) {
+        uint d = (16u + 9u * level) * 4u;
+        int3 origin = asint(wlGridBuf.Load3(d));
+        float3 metres = asfloat(wlGridBuf.Load3(d + 12u));
+        float inv = asfloat(wlGridBuf.Load(d + 24u));
+        uint dir = wlGridBuf.Load(d + 28u), slots = wlGridBuf.Load(d + 32u);
+        if (dir != header + level * layerWords || slots != dir + 2u * cells ||
+            any(origin > 2147483631) || any(metres != float3(origin) * width) ||
+            !(inv > 0.0f) || inv != 1.0f / width)
+            return wlGridFallback(allLights, wlGridLayout);
+        float3 q = p * inv;
+        if (!all(isfinite(q)) || any(abs(q) >= 8388608.0f))
+            return wlGridFallback(allLights, wlGridPrecision);
+        int3 c = int3(floor(q));
+        if (any(c < origin) || any(c >= origin + 16)) continue;
+
+        allLights.level = level + 1u;
+        uint3 ring = uint3(c) & 15u;
+        uint slot = ring.x | (ring.y << 4u) | (ring.z << 8u);
+        uint tag = uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u;
+        uint2 cell = wlGridBuf.Load2((dir + 2u * slot) * 4u);
+        if (cell.y != tag) return wlGridFallback(allLights, wlGridSlot);
+        if (cell.x == 0xffffffffu) return wlGridFallback(allLights, wlGridOverflow);
+        if (cell.x > cap || cell.x > analytic - globalCount) return wlGridFallback(allLights, wlGridSlot);
+
+        uint first = slots + slot * cap;
+        uint n = cell.x + globalCount;
+        WorldLightCandidates list = {first, n, n + (allLights.count - analytic),
+                                     first + cell.x, globals, globalCount ? words : 0u, 0u, level + 1u};
+        // Validate the complete merge before any consumer accumulates light.
+        WorldLightCandidates check = list;
+        uint previous = 0u;
+        for (uint i = 0u; i < n; ++i) {
+            uint index = wlCandidateIndex(check, i);
+            if (index >= analytic || (i != 0u && index <= previous))
+                return wlGridFallback(allLights, wlGridIndex);
+            previous = index;
+        }
+        return list;
+    }
+    return wlGridFallback(allLights, wlGridOutside);
+}
+#endif
+
+WorldLightCandidates wlLightCandidates(float3 p) {
+    uint analytic = wlAnalyticCount();
+    uint total = analytic + wlMeshLightCount();
+    WorldLightCandidates allLights = { 0u, analytic, total, 0u, 0u, 0u, 0u, 0u };
+#ifdef WORLD_GRID_REG
+    uint words = byteSize(wlGridBuf) / 4u;
+    if (byteSize(wlTableBuf) == 16u + (analytic + 1u) * 112u ||
+        (words > 0u && wlGridBuf.Load(0u) == 0x574c4732u))
+        return wlGrid2Candidates(p, allLights, words);
+    if (words < 20u || wlGridBuf.Load(0u) != 0x574c4731u || wlGridBuf.Load(12u) != analytic)
+        return allLights;
+    uint side = wlGridBuf.Load(4u);
+    if (side == 0u || 20u + 2u * side * side * side > words) return allLights;
+    float3 origin = asfloat(wlGridBuf.Load3(16u));
+    float3 inv = asfloat(wlGridBuf.Load3(32u));
+    float3 q = floor((p - origin) * inv);
+    if (!all(isfinite(q)) || any(q < 0.0f) || any(q >= float(side)))
+        return wlGridFallback(allLights, wlGridOutside);
+    uint3 cell = uint3(q);
+    uint at = 20u + 2u * (cell.x + side * (cell.y + side * cell.z));
+    if (at + 1u >= words) return wlGridFallback(allLights, wlGridLength);
+    uint first = wlGridBuf.Load(at * 4u);
+    uint count = wlGridBuf.Load((at + 1u) * 4u);
+    if (count == 0xffffffffu) return wlGridFallback(allLights, wlGridOverflow);
+    if (first > words || count > words - first) return wlGridFallback(allLights, wlGridLength);
+    WorldLightCandidates res = { first, count, count + total - analytic, 0u, 0u, 0u, 0u, 0u };
+    return res;
 #else
-    return ordinal;
+    return allLights;
 #endif
 }
 

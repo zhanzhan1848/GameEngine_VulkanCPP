@@ -1,4 +1,5 @@
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
+#include "Graphics/RenderPipeline/Modules/WorldLightAudit.h"
 #include "OwnerCardRanges.h"
 #include "BoundaryLightingPoints.h"
 #include "CardTileOwners.h"
@@ -352,6 +353,8 @@ static std::vector<u8> LoadShaderBytecode(rhi::RHIDeviceBase* device, const char
     }
     std::set<std::string> included;
     std::string resolved = ResolveIncludes(source, SC_SHADER_DIR, included);
+    if (std::string_view(shaderName) == "SurfaceCacheLightEval_world" && WorldLightAudit::Enabled(device))
+        resolved.insert(0, WorldLightAudit::MetalDefine);
     if (MetalQualifiedSurface(platform)) resolved = "#define PRIMAL_METAL_SC_QUALIFIED 1\n" + resolved;
     // C 系列归因旋钮（编译期诊断变体，默认关闭）：SC 侧注入路径逐条断电。
     if (std::getenv("PRIMAL_SC_NO_EMISSIVE")) {
@@ -1982,6 +1985,9 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         b[15].readonly = true;
         std::vector<DescriptorSetLayoutBinding> layoutBindings(std::begin(bindings), std::end(bindings));
         if (world_lights_) {
+            if (WorldLightAudit::SeparateUAV(device_))
+                layoutBindings.push_back({WorldLightAudit::AuditUAV, DescriptorType::StorageBuffer, 1,
+                                          ShaderStage::Compute, nullptr});
             for (u32 binding : {33u, 31u, 32u}) {
                 DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
                 item.readonly = true;
@@ -2047,7 +2053,7 @@ void SurfaceCachePass::CreateDescriptorSetLayouts() {
         if (world_lights_) {
             for (u32 b : {9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u}) {
                 DescriptorSetLayoutBinding item{b, DescriptorType::StorageBuffer, 1, ShaderStage::Compute, nullptr};
-                item.readonly = true;
+                item.readonly = b != 16 || !WorldLightAudit::Enabled(device_);
                 bindings.push_back(item);
             }
             bindings.push_back({19, DescriptorType::UniformBuffer, 1, ShaderStage::Compute, nullptr}); // metalMeta [[buffer(19)]]
@@ -2489,6 +2495,8 @@ void SurfaceCachePass::CreatePipelines() {
     if (world_lights_) {
         if (isVk) {
             lightEvalName = shadow_atlas_ ? "SurfaceCacheLightEval_world_atlas" : "SurfaceCacheLightEval_world";
+            if (WorldLightAudit::Enabled(device_))
+                lightEvalName = shadow_atlas_ ? "SurfaceCacheLightEval_world_atlas_p4" : "SurfaceCacheLightEval_world_p4";
         } else {
             lightEvalName = "SurfaceCacheLightEval_world";
             lightEvalEntry = shadow_atlas_ ? "surfaceCacheLightEval_world_atlas" : "surfaceCacheLightEval_world";
@@ -5015,7 +5023,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         evalParams[evalParamCount++] = {32,DescriptorType::StorageBuffer,frame.surface_geometry,1,frame.surface_geometry_bytes};
                         evalParams[evalParamCount++] = {29, DescriptorType::SampledImage, frame.diffuse_sky};
                         evalParams[evalParamCount++] = {30, DescriptorType::Sampler, static_cast<ResourceHandle>(frame.sky_sampler)};
-                        evalParams[evalParamCount++] = {17, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes};
+                        evalParams[evalParamCount++] = {17, DescriptorType::StorageBuffer, frame.table, 1, frame.TableBindingBytes()};
                         for (u32 i = 0; i < 4; ++i)
                             evalParams[evalParamCount++] = {18 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
                         if (shadow_atlas_) {
@@ -5034,7 +5042,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                                 evalParams[evalParamCount++] = {25+c, DescriptorType::SampledImage, frame.sun_depth[c]};
                         }
                     } else {
-                        evalParams[evalParamCount++] = {9, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes};
+                        evalParams[evalParamCount++] = {9, DescriptorType::StorageBuffer, frame.table, 1, frame.TableBindingBytes()};
                         for (u32 i = 0; i < 4; ++i)
                             evalParams[evalParamCount++] = {10 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
                         evalParams[evalParamCount++] = {14, DescriptorType::StorageBuffer, frame.surface_table, 1, frame.surface_table_bytes};
@@ -5073,6 +5081,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                             << " light_count=" << uploadCount << " cards=" << card_count;
                 }
                 UpdateDescriptorSet(device_, light_eval_set_[evalSlot], evalParams, evalParamCount);
+                WorldLightAudit::BindUAV(device_, light_eval_set_[evalSlot], frame_data.world_lights, 1);
 
                 // Explicit GENERAL transition for the lighting atlases — do not
                 // rely on the render graph's Write declaration having put them
@@ -5184,6 +5193,10 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                         PRIMAL_LOG_STREAM(Error, "Render") << "[SC_LIGHT_WRITER_SNAPSHOT] allocation/source failed" << std::endl;
                     }
                 }
+                WorldLightAudit::BeginWrites(cmd, frame_data.world_lights);
+                if (world_lights_ && WorldLightAudit::Capturing(device_))
+                    cmd->MemoryBarrier(PipelineStage::Host | PipelineStage::AllCommands, PipelineStage::ComputeShader,
+                        AccessFlag::HostWrite | AccessFlag::MemoryWrite, AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
                 cmd->BindComputePipeline(light_eval_pipeline_);
                 const DescriptorSetHandle sets[] = { light_eval_set_[evalSlot] };
                 cmd->BindDescriptorSets(PipelineBindPoint::Compute, light_eval_layout_, 0, 1, sets, 0, nullptr);
@@ -5202,6 +5215,7 @@ SurfaceCacheOutput SurfaceCachePass::AddPass(
                     }
                 }
                 if (lumencompare::enabled) {
+                    if (world_lights_) WorldLightAudit::Capture(device_, cmd, frame_data.world_lights, 1);
                     if (world_lights_ && lumencompare::Selected("SurfaceCache.LightCandidates") &&
                         frame_data.world_lights.candidate_bytes>=80) {
                         const auto& binding=frame_data.world_lights;

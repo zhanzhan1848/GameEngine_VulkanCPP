@@ -6,6 +6,7 @@
 #include "Graphics/RenderPipeline/PassChainCapture.h"
 #include "Graphics/Scene/WorldSurfaceGeometry.h"
 #include "Graphics/Scene/WorldLightGrid.h"
+#include "Graphics/RenderPipeline/Modules/WorldLightAudit.h"
 #include "StandardRenderPipeline.h"
 #include <exception>
 #include "Graphics/Fluid/OceanMesh.h"
@@ -124,19 +125,33 @@ static f32 SCDirectIntensityScale() {
 
 void StandardRenderPipeline::CaptureWorldLights(const RenderScene& scene) {
     if (!world_lights_enabled_) return;
-    auto records = PackWorldLights(scene.CopyLights(), SCDirectIntensityScale());
+    auto& profile = world_light_profile_;
+    if (profile.enabled) profile.BeginFrame();
+    const auto start = profile.Start();
+    auto records = [&] {
+        const auto source = scene.CopyLights();
+        if (profile.enabled) profile.input = source.size();
+        return PackWorldLights({source.data(), source.size()}, SCDirectIntensityScale());
+    }();
     // ECS storage may reorder the same live lights after a swap-remove.
     // Canonical ordering keeps identical snapshots from resetting GI history.
     std::sort(records.begin(), records.end(), [](const auto& a, const auto& b) {
         if (a.identity[0] != b.identity[0]) return a.identity[0] < b.identity[0];
         return std::memcmp(&a, &b, sizeof(a)) < 0;
     });
+    const auto compare = profile.Start();
     const bool changed = records.size() != world_light_records_.size() ||
         (!records.empty() && std::memcmp(records.data(), world_light_records_.data(),
                                          records.size() * sizeof(WorldLightRecord)) != 0);
+    if (changed || !light_snapshot_) ++light_snapshot_;
     if (changed) {
         world_light_records_ = std::move(records);
         gi_history_dirty_ = true;
+    }
+    if (profile.enabled) {
+        profile.pack_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(compare - start).count();
+        profile.compare_ns = profile.Elapsed(compare);
+        profile.Snapshot(world_light_records_, changed);
     }
 }
 
@@ -208,26 +223,40 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
         return frame;
     }
 
+    // A successful reuse check or a completed synchronous wait covers this
+    // slot's previous recording. Other slots may still be on the GPU.
+    ReleaseRetiredWorldLights(index);
+    slot.external = slot.recording = false;
+    const char* option = std::getenv("PRIMAL_VK_LIGHT_GRID");
+    const char* pilot = std::getenv("PRIMAL_P4_WLG2");
+    const bool full = option && std::strcmp(option, "0") == 0;
+    const auto platform = device_->GetPlatform();
+    const bool wlg2 = !full && pilot && std::strcmp(pilot, "1") == 0 &&
+                      (platform == RHIPlatform::Vulkan || platform == RHIPlatform::Metal ||
+                       platform == RHIPlatform::D3D12);
+    world_light_profile_.request = full ? "full" : wlg2 ? "wlg2" : option ? "wlg1" : "auto";
+    const auto fault = wlg2 ? WorldLightAudit::Fault(device_) : std::string_view{};
     const u64 bytes = 16 + world_light_records_.size() * sizeof(WorldLightRecord);
+    const u64 required = bytes + (wlg2 ? sizeof(WorldLightRecord) : 0);
     // Vulkan guarantees 128 MiB per storage-buffer range; avoid issuing an
     // invalid descriptor even on a minimum-limit device.
-    if (bytes > 128ull * 1024 * 1024) {
+    if (required > 128ull * 1024 * 1024) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] snapshot exceeds storage range: " << bytes;
         return frame;
     }
-    const u64 allocBytes = std::max<u64>(bytes, 512);
-    if (slot.capacity < allocBytes) {
+    const u64 allocBytes = std::max<u64>(required, 512);
+    if (slot.capacity < allocBytes || fault == "main_alloc") {
         BufferDesc desc{};
         desc.size = allocBytes;
         desc.type = BufferType::Structured;
         desc.usage = desc.memoryUsage = GPUMemoryUsage::Dynamic;
         desc.bindFlags = static_cast<u32>(BufferUsageFlags::Storage);
-        auto replacement = device_->CreateBuffer(desc);
+        auto replacement = fault == "main_alloc" ? handles::INVALID_RESOURCE : device_->CreateBuffer(desc);
         if (replacement == handles::INVALID_RESOURCE) {
             PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] allocation failed: " << allocBytes;
             return frame;
         }
-        if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
+        slot.Retire(slot.table, slot.capacity);
         slot.table = replacement;
         slot.capacity = allocBytes;
     }
@@ -271,7 +300,7 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
             desc.bindFlags = u32(BufferUsageFlags::Storage);
             auto replacement = device_->CreateBuffer(desc);
             if (replacement != handles::INVALID_RESOURCE) {
-                if (slot.surface_geometry != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.surface_geometry);
+                slot.Retire(slot.surface_geometry, slot.surface_capacity);
                 slot.surface_geometry = replacement;
                 slot.surface_capacity = size;
             }
@@ -380,7 +409,7 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
             desc.bindFlags = u32(BufferUsageFlags::Storage);
             const auto buffer=device_->CreateBuffer(desc);
             if (buffer!=handles::INVALID_RESOURCE) {
-                if(slot.sun_info!=handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.sun_info);
+                slot.Retire(slot.sun_info, slot.sun_capacity);
                 slot.sun_info=buffer; slot.sun_capacity=sunAllocBytes; slot.sun_generation=0;
             }
         }
@@ -423,7 +452,13 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
     const u32 meshEmitterCount = (geometryReady && surface_geometry_words_.size() > 2) ? surface_geometry_words_[2] : 0u;
     frame.sun_only = (world_light_records_.size() == 1 && world_light_records_[0].identity[1] == 0u &&
                       frame.sky_samples == 0u && meshEmitterCount == 0u);
-    auto* mapped = static_cast<u8*>(device_->MapBuffer(slot.table));
+    auto& profile = world_light_profile_;
+    const auto tableStart = profile.Start();
+    // Publish authored records and the independent WLG2 expectation in one checked write.
+    std::vector<WorldLightRecord> staging;
+    if (wlg2) staging.resize(world_light_records_.size() + 2);
+    auto* mapped = wlg2 ? reinterpret_cast<u8*>(staging.data()) : static_cast<u8*>(device_->MapBuffer(slot.table));
+    if (fault == "main_map") mapped = nullptr;
     if (!mapped) {
         PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] upload mapping failed for slot " << index;
         return frame;
@@ -447,17 +482,67 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
             }
         }
     }
-    device_->UnmapBuffer(slot.table);
+    if (!wlg2) device_->UnmapBuffer(slot.table);
+    if (profile.enabled) profile.table_ns = profile.Elapsed(tableStart);
+    frame.table = slot.table;
+    frame.table_bytes = bytes;
+    UploadWorldLightCandidates(index, wlg2, frame);
+    if (wlg2) {
+        const auto start = profile.Start();
+        if (frame.grid_layout == 2) {
+            WorldLightRecord meta{};
+            meta.identity[0] = 0x574c4d32u; // WLM2
+            meta.identity[1] = WorldLightGrid2::layout;
+            meta.identity[2] = frame.grid_words;
+            meta.identity[3] = header[1];
+            const u64 generations[]{frame.grid_version, frame.grid_snapshot};
+            std::memcpy(&meta.position_range, generations, sizeof(generations));
+            std::memcpy(&meta.color_intensity, &frame.grid_epoch, sizeof(frame.grid_epoch));
+            meta.color_intensity.z = grid2_.HasOnlyFiniteRadialLights() ? 1.f : 0.f;
+            std::memcpy(mapped + bytes, &meta, sizeof(meta));
+        }
+        if (fault == "main_truncated") frame.table_bytes -= sizeof(u32);
+        if (frame.table_bytes != sizeof(header) + u64(header[1]) * sizeof(WorldLightRecord) ||
+            !device_->UpdateBufferData(slot.table, mapped, frame.TableBindingBytes())) {
+            slot.layout = slot.candidate_revision = 0;
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] incomplete main table upload for slot " << index;
+            return {};
+        }
+        if (profile.enabled) profile.table_ns += profile.Elapsed(start);
+    }
+    if (profile.enabled) {
+        profile.slot = index;
+        profile.table_bytes = bytes;
+        profile.metadata_bytes = frame.metadata_bytes;
+        profile.geometry = geometryReady;
+        profile.sun_only = frame.sun_only;
+        profile.budget = world_shadow_pages_;
+        profile.pages = pages.count;
+        profile.dirty = pages.dirty;
+        profile.projected = pages.projected_lights;
+    }
     if (!geometryReady) {
         // All four descriptors remain valid even when geometry is unknown.
         frame.geometry.fill(slot.table);
         frame.geometry_bytes.fill(sizeof(header));
     }
+    if (WorldLightAudit::SeparateUAV(device_)) {
+        if (!WorldLightAudit::PrepareUAV(device_, frame, slot)) {
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLightAudit] failed to prepare diagnostic UAV";
+            return {};
+        }
+    } else {
+        WorldLightAudit::Prepare(device_, frame, slot.audit_buffer, slot.audit_capacity, candidate_words_, slot);
+    }
     slot.external = !synchronous;
     slot.completion = fences.Serial(index);
-    frame.table = slot.table;
-    frame.table_bytes = bytes;
-    UploadWorldLightCandidates(index,frame);
+    slot.recording = true;
+    if (profile.enabled) {
+        for (const auto& s : world_light_slots_) {
+            profile.reserved += s.candidate_capacity;
+            profile.retired_bytes += s.retired_bytes;
+        }
+    }
     if (device_->GetPlatform() == RHIPlatform::Metal) {
         if (slot.metal_meta == handles::INVALID_RESOURCE) {
             BufferDesc mdesc{};
@@ -478,10 +563,14 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
             }
             meta.surface_words = u32(frame.surface_table_bytes / sizeof(u32));
             meta.surface_geom_words = u32(frame.surface_geometry_bytes / sizeof(u32));
-            meta.grid_words = u32(frame.candidate_bytes / sizeof(u32));
+            // Metal binds a buffer + offset, without a descriptor range. Keep the
+            // usable prefix independent of spare capacity and diagnostic storage.
+            meta.audit_block_words = frame.audit_block_words;
+            meta.grid_words = u32(frame.candidate_bytes / sizeof(u32) -
+                                  std::size(WorldLightAudit::Consumers) * frame.audit_block_words);
             meta.sun_bounds_vec4s = frame.sun_info_bytes > 272 ? u32((frame.sun_info_bytes - 272) / 16) : 0u;
             meta.shadow_pages = u32(frame.shadow_view_bytes / 80);
-            meta.analytic_records = u32(world_light_records_.size());
+            meta.analytic_records = u32((frame.TableBindingBytes() - sizeof(header)) / sizeof(WorldLightRecord));
             if (device_->UpdateBufferData(slot.metal_meta, &meta, sizeof(meta), 0))
                 frame.metal_meta = slot.metal_meta;
         }
@@ -490,18 +579,146 @@ WorldLightBinding StandardRenderPipeline::UploadWorldLights(rendergraph::RenderG
     return frame;
 }
 
-void StandardRenderPipeline::UploadWorldLightCandidates(u32 index, WorldLightBinding& frame) {
+void StandardRenderPipeline::ReleaseRetiredWorldLights(u32 index) {
+    auto& slot = world_light_slots_[index];
+    for (auto handle : slot.retired) device_->DestroyBuffer(handle);
+    slot.retired.clear();
+    slot.retired_bytes = 0;
+}
+
+void StandardRenderPipeline::CancelWorldLightUpload(u32 index) {
+    if (index >= world_light_slots_.size()) return;
+    auto& slot = world_light_slots_[index];
+    if (!slot.recording) return;
+    slot.recording = slot.external = false;
+    slot.candidate_revision = slot.layout = 0;
+}
+
+bool StandardRenderPipeline::ReserveWorldLightCandidates(u32 index, u64 bytes) {
+    auto& slot = world_light_slots_[index];
+    if (bytes <= slot.candidate_capacity) return true;
+    rhi::BufferDesc desc{};
+    desc.name = "WorldLightCandidates";
+    desc.size = bytes;
+    desc.type = rhi::BufferType::Structured;
+    desc.usage = desc.memoryUsage = rhi::GPUMemoryUsage::Dynamic;
+    desc.bindFlags = u32(rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferSrc);
+    const auto replacement = device_->CreateBuffer(desc);
+    if (replacement == rhi::handles::INVALID_RESOURCE) return false;
+    slot.Retire(slot.candidates, slot.candidate_capacity);
+    slot.candidates = replacement;
+    slot.candidate_capacity = bytes;
+    slot.candidate_revision = slot.layout = 0;
+    return true;
+}
+
+void StandardRenderPipeline::UploadWorldLightGrid2(u32 index, u32 capacity, WorldLightBinding& frame) {
+    auto& slot = world_light_slots_[index];
+    auto& profile = world_light_profile_;
+    profile.path = "full";
+    const auto build = profile.Start();
+    const auto count = u32(world_light_records_.size());
+    if (!grid2_.Update(world_light_records_, {camera_position_.x, camera_position_.y, camera_position_.z},
+                       surface_scene_epoch_, light_snapshot_, {1.f, capacity}, /*canonicalSnapshot=*/true)) {
+        profile.reason = "invalid_bounds";
+        return;
+    }
+    const auto& words = grid2_.Words();
+    if (validated_grid_version_ != grid2_.version) {
+        if (!WorldLightGrid2::Validate(words, count, surface_scene_epoch_, light_snapshot_, grid2_.version)) {
+            profile.reason = "invalid_grid";
+            return;
+        }
+        grid_uploads_.Record(grid2_);
+        validated_grid_version_ = grid2_.version;
+    }
+    if (profile.enabled) {
+        profile.build_ns = profile.Elapsed(build);
+        profile.capacity = capacity;
+        profile.overflow = grid2_.stats.overflowCells;
+        profile.rebuilt = grid2_.stats.fullBuild;
+        profile.grid_snapshot = light_snapshot_;
+    }
+
+    const auto upload = profile.Start();
+    const bool audit = WorldLightAudit::Capturing(device_);
+    const auto fault = WorldLightAudit::Fault(device_);
+    const u64 bytes = words.size() * sizeof(u32);
+    const u64 tail = audit && device_->GetPlatform() != rhi::RHIPlatform::D3D12
+        ? sizeof(u32) * std::size(WorldLightAudit::Consumers) * WorldLightAudit::BlockWords(count) : 0;
+    if (bytes + tail > 128ull * 1024 * 1024 || fault == "allocation" ||
+        !ReserveWorldLightCandidates(index, bytes + tail)) {
+        profile.reason = "allocation_failed";
+        return;
+    }
+
+    const u64 prior = slot.layout == 2 ? slot.candidate_revision : 0;
+    const auto ranges = grid_uploads_.Ranges(grid2_, prior);
+    // A failed slice or audit write must not leave a reusable base version.
+    slot.candidate_revision = slot.layout = 0;
+    profile.grid_base = prior;
+    for (auto [offset, length] : ranges) {
+        if (fault == "mapping" || !device_->UpdateBufferData(slot.candidates, words.data() + offset,
+                                                              length * sizeof(u32), offset * sizeof(u32))) {
+            profile.reason = "upload_failed";
+            return;
+        }
+        profile.written += length * sizeof(u32);
+    }
+    u64 effectiveBytes = bytes;
+    if (audit && !WorldLightAudit::AppendGrid2(device_, slot.candidates, words, fault, effectiveBytes)) {
+        profile.reason = "audit_failed";
+        return;
+    }
+    frame.grid_layout = 2;
+    frame.grid_words = u32(words.size());
+    frame.grid_version = grid2_.version;
+    frame.grid_snapshot = light_snapshot_;
+    frame.grid_epoch = surface_scene_epoch_;
+    frame.metadata_bytes = sizeof(WorldLightRecord);
+    frame.candidates = slot.candidates;
+    frame.candidate_bytes = effectiveBytes;
+    if (tail) frame.audit_block_words = WorldLightAudit::BlockWords(count);
+    if (fault.empty()) {
+        slot.candidate_revision = grid2_.version;
+        slot.layout = 2;
+    }
+    profile.path = "wlg2";
+    profile.grid_bytes = bytes;
+    profile.grid_version = grid2_.version;
+    if (profile.enabled) profile.upload_ns = profile.Elapsed(upload);
+}
+
+void StandardRenderPipeline::UploadWorldLightCandidates(u32 index, bool wlg2, WorldLightBinding& frame) {
     auto& slot=world_light_slots_[index];
     frame.candidates=slot.table;
     frame.candidate_bytes=16;
+    auto& profile = world_light_profile_;
     const char* option=std::getenv("PRIMAL_VK_LIGHT_GRID");
-    if ((option && std::strcmp(option,"0")==0) || !scene_snapshot_ || scene_snapshot_->NeedsFullRebuild() ||
-        world_light_records_.empty() || (!option && world_light_records_.size()<8)) return;
+    if (option && std::strcmp(option,"0")==0) { profile.path="full"; return; }
+    if (!scene_snapshot_ || scene_snapshot_->NeedsFullRebuild() || world_light_records_.empty()) {
+        profile.reason = world_light_records_.empty() ? "empty" : "no_scene";
+        profile.path = wlg2 ? "full" : profile.reason;
+        return;
+    }
+    if (!wlg2 && !option && world_light_records_.size()<8) { profile.path="small"; return; }
+    const auto lookup = profile.Start();
     const char* cap=std::getenv("PRIMAL_VK_LIGHT_CELL_CAPACITY");
     const u32 capacity=u32(std::clamp(cap ? std::atoi(cap) : 32,1,256));
-    if (candidate_scene_epoch_!=surface_scene_epoch_ || capacity!=candidate_cell_capacity_ ||
+    if (wlg2) {
+        UploadWorldLightGrid2(index, capacity, frame);
+        return;
+    }
+    const bool rebuild = candidate_scene_epoch_!=surface_scene_epoch_ || capacity!=candidate_cell_capacity_ ||
         candidate_lights_.size()!=world_light_records_.size() ||
-        std::memcmp(candidate_lights_.data(),world_light_records_.data(),world_light_records_.size()*sizeof(WorldLightRecord))!=0) {
+        std::memcmp(candidate_lights_.data(),world_light_records_.data(),world_light_records_.size()*sizeof(WorldLightRecord))!=0;
+    if (profile.enabled) {
+        profile.lookup_ns = profile.Elapsed(lookup);
+        profile.capacity = capacity;
+        profile.rebuilt = rebuild;
+    }
+    if (rebuild) {
+        const auto build = profile.Start();
         const auto& instances = scene_snapshot_->GetInstanceData();
         const std::span<const InstanceData> receivers{instances.data(), static_cast<std::size_t>(instances.size())};
         candidate_words_ = BuildWorldLightGrid(receivers, world_light_records_, capacity);
@@ -509,35 +726,41 @@ void StandardRenderPipeline::UploadWorldLightCandidates(u32 index, WorldLightBin
         candidate_cell_capacity_=capacity;
         candidate_scene_epoch_=surface_scene_epoch_;
         ++candidate_revision_;
+        if (profile.enabled) profile.build_ns = profile.Elapsed(build);
     }
-    if (candidate_words_.empty()) return;
+    if (candidate_words_.empty()) { profile.path="invalid_bounds"; return; }
+    const auto upload = profile.Start();
     const u64 bytes=candidate_words_.size()*sizeof(u32);
-    if (slot.candidate_capacity<bytes) {
-        rhi::BufferDesc desc{};
-        desc.name="WorldLightCandidates"; desc.size=bytes;
-        desc.type=rhi::BufferType::Structured;
-        desc.usage=desc.memoryUsage=rhi::GPUMemoryUsage::Dynamic;
-        desc.bindFlags=u32(rhi::BufferUsageFlags::Storage|rhi::BufferUsageFlags::TransferSrc);
-        auto replacement=device_->CreateBuffer(desc);
-        if (replacement==rhi::handles::INVALID_RESOURCE) return;
-        if (slot.candidates!=rhi::handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.candidates);
-        slot.candidates=replacement; slot.candidate_capacity=bytes; slot.candidate_revision=0;
-    }
+    if (!ReserveWorldLightCandidates(index, bytes)) { profile.path="allocation_failed"; return; }
+    if (slot.layout != 1) slot.candidate_revision = 0;
     const u32 audit=lumencompare::enabled && lumencompare::Selected("SurfaceCache.LightCandidates") ?
         (std::getenv("PRIMAL_VK_SUN_VERIFY") ? 2u : 1u) : 0u;
     if (slot.candidate_revision!=candidate_revision_ || slot.candidate_audit!=audit || audit) {
         auto* dst=static_cast<u32*>(device_->MapBuffer(slot.candidates));
-        if (!dst) return;
-        if (slot.candidate_revision!=candidate_revision_) std::memcpy(dst,candidate_words_.data(),bytes);
+        if (!dst) { profile.path="mapping_failed"; return; }
+        const bool copy = slot.candidate_revision!=candidate_revision_;
+        if (copy) std::memcpy(dst,candidate_words_.data(),bytes);
         dst[14]=audit;
         if (audit) {
             dst[7] = 0; // unknown shadow queries
             std::fill_n(dst+15,5,0u);
         }
         device_->UnmapBuffer(slot.candidates);
+        slot.layout = 1;
         slot.candidate_revision=candidate_revision_;
         slot.candidate_audit=audit;
+        if (profile.enabled) {
+            profile.upload_ns = profile.Elapsed(upload);
+            profile.written = copy ? bytes : (audit ? 7 : 1) * sizeof(u32);
+        }
     }
+    if (profile.enabled) {
+        profile.path = "wlg1";
+        profile.grid_version = slot.candidate_revision;
+        profile.grid_bytes = bytes;
+        profile.overflow = candidate_words_[11];
+    }
+    frame.grid_layout = 1;
     frame.candidates=slot.candidates; frame.candidate_bytes=bytes;
 }
 
@@ -1938,6 +2161,7 @@ bool StandardRenderPipeline::DiscardCurrentRecording(u32 slot) {
         borrowed_slot_ = UINT32_MAX;
         light_recording_ = {};
     }
+    CancelWorldLightUpload(slot);
     if (culling_pipeline_) culling_pipeline_->CancelIndirectReadback();
     for (u32 i = 0; i < wrc_volume_count_; ++i)
         if (wrc_volumes_[i]) wrc_volumes_[i]->CancelProbeReadbacks();
@@ -1985,6 +2209,7 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         if (wrc_volumes_[i]) wrc_volumes_[i]->CommitProbeReadbacks(slot, submitted);
     p0rg::Submitted(renderGraph_.get(), slot, fence, submitted);
     if (!submitted && device_ && (device_->GetPlatform() == RHIPlatform::D3D12 ||
+        (slot < world_light_slots_.size() && world_light_slots_[slot].recording) ||
         (renderGraph_ && renderGraph_->HasTrackedResourcesInRecording()))) {
         // A failed submit receipt does not establish completion. In D3D12
         // ExecuteCommandLists can already have run before Signal fails.
@@ -2008,6 +2233,7 @@ bool StandardRenderPipeline::CommitResourceSubmission(u32 slot, SyncHandle fence
         return false;
     }
     if (ssao_pass_) ssao_pass_->ResolveRecording(true);
+    if (slot < world_light_slots_.size()) world_light_slots_[slot].recording = false;
     if (!track_resource_submissions_) {
         if (recorded_surface_cache_ && surface_cache_pass_) surface_cache_pass_->OnRecordingSubmitted();
         recorded_surface_cache_ = false;
@@ -2049,6 +2275,10 @@ bool StandardRenderPipeline::FinishOffscreenSubmission(u32 slot, SyncHandle fenc
 bool StandardRenderPipeline::ResolveOffscreenSubmission(u32 slot, CommandBufferHandle handle,
                                                          bool submitted, bool completed) {
     if (completed) {
+        if (slot < world_light_slots_.size()) {
+            world_light_slots_[slot].external = false;
+            ReleaseRetiredWorldLights(slot);
+        }
         if (renderGraph_) renderGraph_->CompleteTrackedResourcesAfterWait(true);
         if (ssao_pass_) ssao_pass_->ResolveRecording(true);
         if (culling_pipeline_) culling_pipeline_->CompleteIndirectReadbackAfterWait(slot);
@@ -2082,8 +2312,22 @@ bool StandardRenderPipeline::DrainResourceSubmissions() {
     // Queue idle does not cancel an unsubmitted recording still owned by the host.
     if (borrowed_light_slots_ && !uncertain_submission_ &&
         (borrowed_slot_ != UINT32_MAX || light_slots_.Pending())) return false;
+    const auto releaseCompleted = [&] {
+        for (u32 index = 0; index < world_light_slots_.size(); ++index) {
+            auto& slot = world_light_slots_[index];
+            if (slot.recording) continue;
+            slot.external = false;
+            ReleaseRetiredWorldLights(index);
+        }
+        return true;
+    };
     if (uncertain_submission_) {
         if (!device_ || !device_->WaitIdleConfirmed()) return false;
+        if (uncertain_slot_ < world_light_slots_.size()) {
+            auto& slot = world_light_slots_[uncertain_slot_];
+            slot.recording = slot.external = false;
+            slot.candidate_revision = slot.layout = 0;
+        }
         if (renderGraph_) renderGraph_->CompleteTrackedResourcesAfterWait(false);
         if (ssao_pass_) ssao_pass_->ResolveRecording(false);
         for (u32 i = 0; i < wrc_volume_count_; ++i)
@@ -2104,7 +2348,7 @@ bool StandardRenderPipeline::DrainResourceSubmissions() {
         uncertain_submission_ = recorded_surface_cache_ = false;
         if (resource_submissions_.CompleteLatest(resource_submissions_.Submitted(), true))
             PublishResourceCompletion();
-        return true;
+        return releaseCompleted();
     }
     if (!track_resource_submissions_ && frameCount_ != 0 &&
         device_ && (device_->GetPlatform() == rhi::RHIPlatform::Vulkan ||
@@ -2112,16 +2356,16 @@ bool StandardRenderPipeline::DrainResourceSubmissions() {
                     device_->GetPlatform() == rhi::RHIPlatform::D3D12)) {
         if (!device_->WaitIdleConfirmed()) return false;
         if (renderGraph_) renderGraph_->CompleteTrackedResourcesAfterWait(false);
-        return true;
+        return releaseCompleted();
     }
-    if (!resource_submissions_.Pending()) return true;
+    if (!resource_submissions_.Pending()) return releaseCompleted();
     if (!device_ || latest_graphics_fence_ == handles::INVALID_SYNC) return false;
     const u64 ticket = resource_submissions_.Submitted();
     if (!resource_submissions_.CompleteLatest(ticket, device_->WaitForSync(latest_graphics_fence_, 30000)))
         return false;
     PublishResourceCompletion();
     if (renderGraph_) renderGraph_->CompleteTrackedResourcesAfterWait(false);
-    return true;
+    return releaseCompleted();
 }
 
 bool StandardRenderPipeline::ApplyConfigChanges() {
@@ -2498,6 +2742,14 @@ void StandardRenderPipeline::InitializeSubsystems() {
     // 编辑器路径（无 SetShaderHandles 引导）先自加载 RG 必需着色器，
     // 否则 blit/deferred/gi_gather/fusion 系模块全部 INVALID、RG 输出链空转。
     const auto wlPlatform = device_->GetPlatform();
+    const auto* timing = std::getenv("PRIMAL_P4_LIGHT_TIMING");
+    world_light_profile_.enabled = timing && std::strcmp(timing, "1") == 0;
+    const bool p4Audit = WorldLightAudit::Enabled(device_);
+    if (p4Audit) {
+        const auto& info = device_->GetDeviceInfo();
+        PRIMAL_LOG_STREAM(Info, "Render") << "[WorldLightAudit] hardware="
+            << u32(info.adapterKind == rhi::AdapterKind::Hardware) << " adapter=" << info.deviceName << std::endl;
+    }
     world_lights_enabled_ = (product_world_gi_ &&
                              (wlPlatform == RHIPlatform::Vulkan || wlPlatform == RHIPlatform::Metal ||
                               wlPlatform == RHIPlatform::D3D12)) ||
@@ -2515,8 +2767,11 @@ void StandardRenderPipeline::InitializeSubsystems() {
     world_bounce_requested_ = world_lights_enabled_ && bounceSamples != 0;
     if (world_bounce_requested_) {
         const bool isMetalBounce = wlPlatform == RHIPlatform::Metal;
-        auto bytes = SelfLoadShaderSource(isMetalBounce ? "WorldBounceReference.metal" : "Lumen/WorldBounceReference.comp",
+        auto bytes = SelfLoadShaderSource(isMetalBounce ? "WorldBounceReference.metal" :
+                                          p4Audit ? "Lumen/WorldBounceReference_p4.comp" : "Lumen/WorldBounceReference.comp",
                                           wlPlatform, ShaderStage::Compute, isMetalBounce ? "Lumen/" : "");
+        if (isMetalBounce && p4Audit && !bytes.empty())
+            bytes.insert(bytes.begin(), WorldLightAudit::MetalDefine.begin(), WorldLightAudit::MetalDefine.end());
         const auto shader = bytes.empty() ? handles::INVALID_SHADER
             : device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Compute,
                                     isMetalBounce ? "worldBounceReference" : "main");
@@ -2729,13 +2984,15 @@ void StandardRenderPipeline::InitializeSubsystems() {
 
     deferred_module_ = std::make_unique<DeferredLightingModule>();
     const char* screenCacheOption = std::getenv("PRIMAL_VK_SUN_SCREEN_CACHE");
-    bool screenCache = screenCacheOption && std::strcmp(screenCacheOption, "1") == 0 &&
+    bool screenCache = !p4Audit && screenCacheOption && std::strcmp(screenCacheOption, "1") == 0 &&
                        world_shadow_pages_ && device_->SupportsFragmentStorageWrites();
     const char* auditOption = std::getenv("PRIMAL_VK_SUN_SCREEN_AUDIT");
     const bool screenAudit = screenCache && auditOption && std::strcmp(auditOption, "1") == 0;
     if (world_lights_enabled_) {
         if (device_->GetPlatform() == RHIPlatform::Metal) {
             auto bytes = SelfLoadShaderSource("DeferredLighting_world.metal", RHIPlatform::Metal, ShaderStage::Pixel, "Forward/");
+            if (p4Audit && !bytes.empty())
+                bytes.insert(bytes.begin(), WorldLightAudit::MetalDefine.begin(), WorldLightAudit::MetalDefine.end());
             const char* entry = world_shadow_pages_ ? "fragmentLighting_world_atlas" : "fragmentLighting_world";
             world_light_shader_ = bytes.empty() ? handles::INVALID_SHADER
                 : device_->CreateShader(bytes.data(), bytes.size(), ShaderStage::Pixel, entry);
@@ -2760,7 +3017,10 @@ void StandardRenderPipeline::InitializeSubsystems() {
                     }
                 }
             }
-            if (!screenCache) {
+            if (p4Audit) {
+                world_light_shader_ = loadWorldShader(world_shadow_pages_ ? "Forward/DeferredLighting_world_atlas_p4" :
+                                                                           "Forward/DeferredLighting_world_p4");
+            } else if (!screenCache) {
                 world_light_shader_ = loadWorldShader(world_shadow_pages_ ? "Forward/DeferredLighting_world_atlas" :
                                                                            "Forward/DeferredLighting_world");
             }
@@ -2999,17 +3259,23 @@ void StandardRenderPipeline::ShutdownSubsystems() {
     world_sun_bounds_.clear();
     world_sun_bounds_digest_=world_sun_bounds_generation_=0;
     world_sun_needs_build_=true;
-    for (auto& slot : world_light_slots_) {
+    for (u32 index = 0; index < world_light_slots_.size(); ++index) {
+        ReleaseRetiredWorldLights(index);
+        auto& slot = world_light_slots_[index];
         if (slot.table != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.table);
         if (slot.sun_info != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.sun_info);
         if (slot.metal_meta != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.metal_meta);
         if (slot.surface_geometry != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.surface_geometry);
         if (slot.candidates != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.candidates);
+        if (slot.audit_buffer != handles::INVALID_RESOURCE) device_->DestroyBuffer(slot.audit_buffer);
         slot = {};
     }
     world_bounce_reference_.Shutdown(*device_);
     world_shadow_atlas_.Shutdown(*device_);
     world_light_records_.clear();
+    grid2_ = {};
+    grid_uploads_ = {};
+    validated_grid_version_ = light_snapshot_ = 0;
     if (world_light_shader_ != handles::INVALID_SHADER) {
         device_->DestroyShader(world_light_shader_);
         world_light_shader_ = handles::INVALID_SHADER;
@@ -5133,7 +5399,7 @@ void StandardRenderPipeline::ResizeSSAOForGBuffer(RenderGraph& graph, ResourceHa
     ssao_pass_->Resize(graph, normalWidth, normalHeight);
 }
 
-void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbIdx) {
+bool StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbIdx) {
     CaptureWorldLights(*current_scene_);
     auto& graph = *renderGraph_;
     auto& gpuDraw = nanite::GPUDrivenDrawPipeline::Get();
@@ -5431,6 +5697,12 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         shadowOut = shadow_module_->AddPasses(graph, shadowIn);
     }
     const auto worldLights = UploadWorldLights(graph, cbIdx, true, worldSun, shadowOut);
+    if (world_lights_enabled_ && (worldLights.slot != cbIdx || worldLights.table == handles::INVALID_RESOURCE ||
+        worldLights.table_bytes < 16 || (device_->GetPlatform() == RHIPlatform::Metal &&
+                                         worldLights.metal_meta == handles::INVALID_RESOURCE))) {
+        PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] incomplete synchronous slot upload";
+        return false;
+    }
     // P0: shadow 段之后输出——ShadowMapOutputs 的尺寸 provenance 已填充。
     LogSunContractOnce(settings_, view_matrix_, proj_matrix_,
                        GatherSunContractSizes(settings_, render_width_, render_height_,
@@ -7045,6 +7317,7 @@ void StandardRenderPipeline::BuildRenderGraph(ResourceHandle backBuffer, u32 cbI
         ui_overlay_module_->SetViewport(uiIn.render_width, uiIn.render_height);
         ui_overlay_module_->AddPass(graph, uiIn);
     }
+    return true;
 }
 
 // ============================================================================
@@ -8548,13 +8821,13 @@ void StandardRenderPipeline::RenderWithCommandBuffer(
             shadowOut = shadow_module_->AddPasses(graph, shadowIn);
         }
         const auto worldLights = UploadWorldLights(graph, cbIdx, false, worldSun, shadowOut);
-        if (borrowed_light_slots_ && world_lights_enabled_ &&
+        if (world_lights_enabled_ &&
             (worldLights.slot != cbIdx || worldLights.table == handles::INVALID_RESOURCE ||
              worldLights.table_bytes < 16 || (device_->GetPlatform() == RHIPlatform::Metal &&
                                                worldLights.metal_meta == handles::INVALID_RESOURCE))) {
             DiscardCurrentRecording(cbIdx);
             requires_recording_rebuild_ = true;
-            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] incomplete borrowed slot upload";
+            PRIMAL_LOG_STREAM(Error, "Render") << "[WorldLights] incomplete command buffer slot upload";
             return;
         }
         // P0: shadow 段之后输出——ShadowMapOutputs 的尺寸 provenance 已填充。
@@ -10445,14 +10718,21 @@ void StandardRenderPipeline::Render(RenderScene& scene, RenderView& view,
     // Reject oversized input before allocating a command buffer.
     if (culling_pipeline_ && scene_snapshot_ && nanite::GPUDrivenDrawPipeline::Get().IsInitialized() &&
         !culling_pipeline_->FitsDispatch(*scene_snapshot_)) return;
-    BuildRenderGraph(target, cbIdx);
+    if (!BuildRenderGraph(target, cbIdx)) {
+        DiscardCurrentRecording(cbIdx);
+        return;
+    }
     renderGraph_->Compile();
 
     CommandBufferHandle cmdHandle = device_->CreateCommandBuffer(CommandQueueType::Graphics);
-    if (cmdHandle == handles::INVALID_COMMAND_BUFFER) return;
+    if (cmdHandle == handles::INVALID_COMMAND_BUFFER) {
+        DiscardCurrentRecording(cbIdx);
+        return;
+    }
 
     RHICommandBuffer* cmd = GetCommandBuffer(cmdHandle);
     if (!cmd || !cmd->Initialize() || !cmd->Begin()) {
+        DiscardCurrentRecording(cbIdx);
         if (cmd) device_->DestroyCommandBuffer(cmdHandle);
         return;
     }

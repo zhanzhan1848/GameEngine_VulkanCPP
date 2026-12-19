@@ -239,6 +239,7 @@ public:
     // T4.1: runtime LightEval page budget (GIAdaptiveGovernor). 0 keeps the
     // legacy full-update path; takes effect at the next AddPass.
     void SetPageBudget(u32 pages) { config_.surface_cache_capture_budget = pages; }
+    u32 GetPageBudget() const { return config_.surface_cache_capture_budget; }
     // GI 能量所有权修复 Phase 5a: 灯光修改事件 → 下帧 tile validity 清零。
     void RequestTileValidityReset() {
         tile_validity_reset_pending_ = true;

@@ -213,6 +213,8 @@ def main(argv=None):
     parser.add_argument("--sc-pages", type=int, help="surface cache updated pages/frame; zero selects the engine's full-update setting")
     parser.add_argument("--wrc", choices=["on","off"])
     parser.add_argument("--light-grid", choices=["on","off"])
+    parser.add_argument("--wlg2", action="store_true", help="select WLG2 for a world-light timing run, without diagnostic shaders")
+    parser.add_argument("--grid-sequence", help="P4 upload diagnostic, one path per trajectory frame (0 full, 1 WLG1, 2 WLG2)")
     parser.add_argument("--cell-capacity", type=int, choices=range(1,257), metavar="1..256")
     parser.add_argument("--shadow-reuse", choices=["on","off"])
     parser.add_argument("--shadow-pages", type=int, choices=range(17), default=0)
@@ -225,6 +227,8 @@ def main(argv=None):
     parser.add_argument("--camera", help="x,y,z,pitch,yaw (degrees); defaults to saved Sponza or two-room pose")
     parser.add_argument("--sdf-cache", type=Path, help="isolated copy of the matching SDF cache for a Sponza light override")
     parser.add_argument("--lights", type=Path, help="world-lights-v1 file (two-room defaults to its authored spot)")
+    parser.add_argument("--light-trajectory", type=Path, help="P4 source frames from p4_trajectory.py, with --lights and --scene")
+    parser.add_argument("--trajectory-timeout", type=int, default=240, help="seconds per P4 process, keeping the log on timeout")
     parser.add_argument("--profile", choices=["frame","passes"], default="frame")
     parser.add_argument("--mode", choices=["legacy","probes","64","128","256","512","2048"])
     parser.add_argument("--p1-case", choices=["A", "SC", "Nanite", "both", "all"],
@@ -262,7 +266,16 @@ def main(argv=None):
     if (not args.mode or args.p1_single or args.asset_dir or args.p1_sun_legacy or
             args.p1_window_attempts != 1 or args.p1_gpu_idle_max is not None or args.p1_cooldown != 0.0):
         parser.error("--mode is required outside P1. P1 options and --asset-dir require --p1-case")
-    if not 124 <= args.frames <= 747:
+    if args.grid_sequence is not None and (not args.light_trajectory or len(args.grid_sequence) != args.frames
+                                           or set(args.grid_sequence) - set("012")):
+        parser.error("--grid-sequence needs one 0/1/2 per --light-trajectory frame")
+    if args.light_trajectory:
+        if (not args.scene or not args.lights or args.mode == "legacy" or args.moving_camera or
+                args.shadow_motion_lights or args.shadow_motion_door is not None):
+            parser.error("P4 trajectories supply their own camera and lights in a world-lit room")
+        if not 1 <= args.frames <= 728 or args.trajectory_timeout <= 0:
+            parser.error("P4 requires 1..728 source frames and a positive timeout")
+    elif not 124 <= args.frames <= 747:
         parser.error("need 124..747 frames")
     if (args.moving_camera and (args.camera or args.scene)) or (args.sc_pages is not None and args.sc_pages < 0):
         parser.error("Sponza trajectory needs default Sponza scene/camera; page count must be nonnegative")
@@ -279,6 +292,15 @@ def main(argv=None):
                       PRIMAL_SDF_CACHE_PATH=str(scene / "rooms.sdf.cache"), PRIMAL_TEST_LIGHT_FILE=str(scene / "lights.txt"),
                       SPONZA_FIT_AUTO="1", SPONZA_FIT_SPACING="0.5", SPGI_CAM=CAMERA,
                       PRIMAL_DIRECT_LIGHT="0,0,0", PRIMAL_DDGI_LIGHT="0,0,0", PRIMAL_GI_SKY_INTENSITY="0")
+        reference = scene / "reference.json"
+        if reference.is_file() and json.loads(reference.read_text()).get("p4_world"):
+            config.update(PRIMAL_TEST_P4_WORLD="1", SPONZA_FIT_SPACING="6")
+    if args.light_trajectory:
+        config.update(PRIMAL_TEST_LIGHT_TRAJECTORY=str(args.light_trajectory.resolve(strict=True)),
+                      PRIMAL_P4_LIGHT_TIMING="1", PRIMAL_P1_TIMING="1", RHI_TEST_PLATFORM="vulkan")
+        if args.grid_sequence:
+            config.update(PRIMAL_TEST_LIGHT_GRID_SEQUENCE=args.grid_sequence,
+                          PRIMAL_P1_TIMING="0", PRIMAL_VULKAN_SYNC_VALIDATION="1")
     if args.sdf_cache:
         config["PRIMAL_SDF_CACHE_PATH"] = str(args.sdf_cache.resolve(strict=True))
     if args.lights and not args.scene and not args.sdf_cache:
@@ -329,6 +351,8 @@ def main(argv=None):
                             ("PRIMAL_WRC_ENABLE",args.wrc)]:
         if option is not None:
             config[setting] = "1" if option == "on" else "0"
+    if args.wlg2:
+        config["PRIMAL_P4_WLG2"] = "1"
     if args.cell_capacity is not None:
         config["PRIMAL_VK_LIGHT_CELL_CAPACITY"] = str(args.cell_capacity)
     if args.sc_pages is not None:
@@ -343,7 +367,7 @@ def main(argv=None):
             config["PRIMAL_VK_WORLD_BOUNCE_REFERENCE"] = "1"
         else:
             config["PRIMAL_VK_WORLD_BOUNCE_SAMPLES"] = args.mode
-    capture_window(args, config, scene, workdir, binary, required)
+    return capture_window(args, config, scene, workdir, binary, required)
 
 
 def capture_window(args, config, scene, workdir, binary, required):
@@ -357,6 +381,10 @@ def capture_window(args, config, scene, workdir, binary, required):
                 ("SSGI_", "TONE_OFF", "VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LAYER_ENABLES"))}
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
+    trajectory = config.get("PRIMAL_TEST_LIGHT_TRAJECTORY")
+    if trajectory:
+        for key in ("VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LAYER_ENABLES"):
+            env.pop(key, None)
     model = scene / config.get("PRIMAL_TEST_MODEL","Sponza.model")
     light_file = config.get("PRIMAL_TEST_LIGHT_FILE")
     artifacts = {path.relative_to(shader_dir).as_posix(): digest(path) for path in sorted(shader_dir.rglob("*.spv"))}
@@ -364,17 +392,21 @@ def capture_window(args, config, scene, workdir, binary, required):
     run = {"vulkan_shader_manifest_sha256": hashlib.sha256(shader_manifest).hexdigest(), "binary_sha256": digest(binary), "environment": config, "model_sha256": digest(model), "mode": args.mode,
            "light_source": light_file or "Sponza sun entity 7001",
            "lights_sha256": digest(Path(light_file)) if light_file else None}
+    if trajectory:
+        run["trajectory_sha256"] = digest(Path(trajectory))
+        run["sdf_sha256"] = digest(Path(config["PRIMAL_SDF_CACHE_PATH"]))
     (out / "run.json").write_text(json.dumps(run, indent=2) + "\n")
     pre_telemetry = sample_host_telemetry() if args.p1_case else None
     with (out / "render.log").open("w") as log, (out / "gpu-processes.jsonl").open("w") as observations:
         started = time.time()
-        deadline = time.monotonic() + args.p1_timeout if args.p1_case else None
+        timeout = args.p1_timeout if args.p1_case else args.trajectory_timeout if trajectory else None
+        deadline = time.monotonic() + timeout if timeout else None
         with subprocess.Popen([str(binary)], cwd=workdir, env=env | config, stdout=log, stderr=subprocess.STDOUT) as process:
             overlapping = set()
             while process.poll() is None:
                 try:
                     if deadline and time.monotonic() > deadline:
-                        raise subprocess.TimeoutExpired([str(binary)], args.p1_timeout)
+                        raise subprocess.TimeoutExpired([str(binary)], timeout)
                     others = other_engine_processes(process.pid)
                 except BaseException:
                     process.kill()
@@ -399,7 +431,7 @@ def capture_window(args, config, scene, workdir, binary, required):
     log = (out / "render.log").read_text(errors="replace")
     metrics = window_metrics(args, log, required)
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-    if args.p1_case:
+    if args.p1_case or trajectory:
         return run, metrics, log
     print(json.dumps({k: metrics[k] for k in ["mode","expected","valid_frame_window","rejected","gpu_ms","host_ms"]}))
 
@@ -410,7 +442,10 @@ def window_metrics(args, log, required):
         "[Vulkan validation] ERROR:" in log or f"clean exit at frame {args.frames}" not in log):
         raise ValueError("invalid resolution, render or session completion")
     lines = log.splitlines()
-    metrics = read_measurements(lines,args.frames,required,all_passes=args.profile=="passes",strict=bool(args.p1_case))
+    trajectory = getattr(args, "light_trajectory", None)
+    metrics = read_measurements(lines,args.frames,required,all_passes=args.profile=="passes",strict=bool(args.p1_case or trajectory))
+    if trajectory and args.frames != 728:
+        metrics["valid_frame_window"] = False  # Short runs only screen workload and upload integrity.
     if args.shadow_motion_lights is not None or args.shadow_motion_door is not None:
         motion = re.findall(r"\[WorldLightFixture\] step frame=(\d+) restore=(true|false) geometry_before=(\d+) geometry_after=(\d+)", log)
         observed = {int(frame): (restored == "true", before != after) for frame, restored, before, after in motion}

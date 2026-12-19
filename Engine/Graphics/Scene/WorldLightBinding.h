@@ -38,8 +38,9 @@ struct alignas(16) WorldLightMetalMeta {
     u32 grid_words{};
     u32 sun_bounds_vec4s{};
     u32 shadow_pages{};
-    u32 analytic_records{};
-    u32 _pad[2]{};
+    u32 analytic_records{}; // valid records including the optional WLM2 suffix
+    u32 audit_block_words{};
+    u32 _pad{};
 };
 static_assert(sizeof(WorldLightMetalMeta) == 48, "WorldLightMetalMeta ABI");
 
@@ -47,7 +48,10 @@ struct WorldLightBinding {
     rhi::ResourceHandle table{rhi::handles::INVALID_RESOURCE};
     std::array<rhi::ResourceHandle, 4> geometry{};
     std::array<u64, 4> geometry_bytes{};
-    u64 table_bytes{};
+    u64 table_bytes{}; // authored header and records, excluding WLG2 metadata
+    u64 metadata_bytes{}, grid_version{}, grid_snapshot{}, grid_epoch{};
+    u32 grid_layout{}, grid_words{}, audit_block_words{};
+    u64 TableBindingBytes() const { return table_bytes + metadata_bytes; }
     u32 slot{};
     u32 sky_samples{};
     int sky_display_mode{-1}; // -1 legacy procedural, 0 hidden, 1 authored HDR
@@ -67,6 +71,7 @@ struct WorldLightBinding {
     float sun_bias{};
     rhi::ResourceHandle candidates{rhi::handles::INVALID_RESOURCE};
     u64 candidate_bytes{};
+    rhi::ResourceHandle audit_uav{rhi::handles::INVALID_RESOURCE}; // D3D12 cannot write the upload-heap SRV
     rhi::ResourceHandle surface_table{rhi::handles::INVALID_RESOURCE};
     rhi::ResourceHandle surface_geometry{rhi::handles::INVALID_RESOURCE};
     u64 surface_table_bytes{}, surface_geometry_bytes{};

@@ -16,6 +16,7 @@ using namespace metal;
 #include "CommonTypes.metal"
 #include "Lumen/SurfaceCacheData.metal"
 #include "Lumen/WorldLightsCommon.metal"
+#include "Lumen/WorldLightAudit.metal"
 
 constant uint WL_SC_DEPTH_RES = 8u;
 constant uint WL_SC_DEPTH_TEXELS = 64u;
@@ -216,18 +217,37 @@ static inline void evaluateSurfaceCacheWorld(
 
     float3 direct_light = wlSkyIrradiance(ctx, diffuseSky, skySampler, world_pos, normal);
     WorldLightCandidates candidates = wlLightCandidates(ctx, world_pos);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    // A frame updates a subset of the atlas. Sample the dispatched cards,
+    // retaining the stable card index and texel coordinates for comparisons.
+    uint2 texel = uint2(local_texel % res, local_texel / res);
+    uint probe = all(texel == res / 2u) ? 2u * lo : all(texel == res / 4u) ? 2u * lo + 1u : 16u;
+    device uint* audit = wlAuditQuery(ctx, candidates, 1u, world_pos, atlas_uv, card_idx, probe);
+#endif
     for (uint ordinal = 0u; ordinal < candidates.count; ++ordinal) {
         uint i = wlCandidateIndex(ctx, candidates, ordinal);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        bool shaded = false;
+#endif
         uint sc = wlLightSampleCount(ctx, i);
         for (uint sampleIndex = 0u; sampleIndex < sc; ++sampleIndex) {
             float3 towardLight, incoming;
             if (wlSampleCore(ctx, i, sampleIndex, world_pos, normal, useAtlas,
                              worldShadowDepth, sun0, sun1, sun2, sun3,
                              towardLight, incoming)) {
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+                shaded = true;
+#endif
                 direct_light += incoming * max(dot(normal, towardLight), 0.0f);
             }
         }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        wlAuditCandidate(audit, ctx, ordinal, i, shaded);
+#endif
     }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    wlAuditLinear(audit, direct_light);
+#endif
 
     bool probeInVolume = false;
     float3 E_indirect = wlGatherProbeIrradiance(world_pos, normal, probeInVolume, params,
@@ -276,7 +296,7 @@ kernel void surfaceCacheLightEval_world(
     device const GeometryInstance*    geometryInstances [[buffer(13)]],
     device const uint*                hitSurfaces    [[buffer(14)]],
     device const uint*                hitGeometry    [[buffer(15)]],
-    device const uint*                worldGrid      [[buffer(16)]],
+    device WLGridWord*                worldGrid      [[buffer(16)]],
     constant WorldLightMetalMeta&     metalMeta      [[buffer(19)]])
 {
     WorldLightContext ctx{};
@@ -332,7 +352,7 @@ kernel void surfaceCacheLightEval_world_atlas(
     device const GeometryInstance*    geometryInstances [[buffer(13)]],
     device const uint*                hitSurfaces    [[buffer(14)]],
     device const uint*                hitGeometry    [[buffer(15)]],
-    device const uint*                worldGrid      [[buffer(16)]],
+    device WLGridWord*                worldGrid      [[buffer(16)]],
     device const WorldShadowPage*     worldShadowViews [[buffer(17)]],
     device const WorldSunShadowBuffer* worldSun      [[buffer(18)]],
     constant WorldLightMetalMeta&     metalMeta      [[buffer(19)]])

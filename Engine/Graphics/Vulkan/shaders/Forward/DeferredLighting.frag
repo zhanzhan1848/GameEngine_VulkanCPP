@@ -666,6 +666,14 @@ void main() {
     markScreenSunAudit(2u);
 #endif
     WorldLightCandidates candidates=worldLightCandidates(worldPos);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    uvec2 pixel = uvec2(gl_FragCoord.xy);
+    uvec2 stepXY = max(uvec2(textureSize(albedoTex, 0)) / 4u, uvec2(1u));
+    uvec2 cell = pixel / stepXY;
+    uint probe = all(lessThan(cell, uvec2(4u))) && all(equal(pixel % stepXY, uvec2(0u)))
+        ? cell.x + 4u * cell.y : 16u;
+    worldAuditQuery(candidates, worldPos, pixel, 0u, probe);
+#endif
     for (uint ordinal=0u; ordinal<candidates.count; ++ordinal) {
         uint i=worldCandidateIndex(candidates,ordinal);
         for (uint sampleIndex = 0u; sampleIndex < worldLightSampleCount(i); ++sampleIndex) {
@@ -686,6 +694,9 @@ void main() {
             Lo += (lambert + spec) * incoming * nl;
         }
     }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    worldAuditLinear(Lo);
+#endif
     vec3 surfaceLe = textureLod(sampler2D(surfaceEmissionTex,defaultSampler),inUv,0.0).rgb;
     if (shadowParams.z == 15.0) { outColor=vec4(surfaceLe,1.0); return; }
     if (shadowParams.z != 14.0) Lo += surfaceLe;

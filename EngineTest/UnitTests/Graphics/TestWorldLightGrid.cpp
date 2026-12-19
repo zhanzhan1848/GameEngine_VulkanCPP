@@ -1,6 +1,7 @@
 // CPU reference for the existing WLG1 ABI. No device, upload or shader execution.
 // The measured interval surrounds the production BuildWorldLightGrid call only.
 #include "Graphics/Scene/WorldLightGrid.h"
+#include "EngineTest/IntegrationTests/DawnSponzaLightFile.h"
 #include "Graphics/RHI/Core/CardSurfaceIdentity.h"
 
 #include <array>
@@ -180,6 +181,36 @@ template<class F>
 void rejected(F fn) {
     try { fn(); } catch (const std::runtime_error&) { return; }
     throw std::runtime_error("invalid input passed the audit");
+}
+
+void dawnLightFileCases() {
+    using namespace primal::tests::dawn_sponza;
+    std::vector<RenderLight> lights;
+    auto parse = [&](const std::string& text) {
+        std::istringstream input(text);
+        return ReadWorldLightFile(input, lights);
+    };
+    const std::string header = "world-lights-v1\n";
+    const std::string spot = "8000 2 1 2 3 0 0 1 0 1 0 40 8 .99 .9 0\n";
+    require(parse("") == LightFileStatus::Invalid && parse(header + "1 2") == LightFileStatus::Invalid &&
+            parse(header + spot + spot) == LightFileStatus::Invalid, "Dawn accepted invalid light input");
+    require(parse(header) == LightFileStatus::Loaded && lights.empty(), "Dawn replaced explicit darkness");
+    require(parse("spot 1 2 3 0 0 1 0 1 0 40 8 0 60 1 0 # degrees\n") == LightFileStatus::Loaded &&
+            lights[0].entityId == 1001 && !lights[0].photometric && std::abs(lights[0].outerCone-.5f)<1e-6f,
+            "Dawn named spot compatibility");
+
+    std::string fixture = header + std::to_string(marker) + " 1 -1.5 1.5 -.1 0 0 1 1 0 0 100 8 1 0 1\n" + spot;
+    for (u32 i = 2; i <= 256; ++i) {
+        fixture += std::to_string(8000+i) + " 1 20 0 1 0 0 1 0 0 1 1 .6 1 0 0\n";
+        if (i == 64 || i == 255) {
+            require(parse(fixture) == LightFileStatus::Loaded, "Dawn rejected supported fixture");
+            const auto packed = PackWorldLights(lights, 50.f);
+            require(packed.size() == i+1 && packed[i].identity[0] == marker && packed[i].identity[3] == 1 &&
+                    packed[0].identity[1] == 2 && packed[0].cone_bias.x == .99f && packed[0].direction_outer.w == .9f,
+                    "Dawn lost marker, photometry or spot cosines");
+        }
+    }
+    require(parse(fixture) == LightFileStatus::Unsupported, "Dawn silently truncated the 257th light");
 }
 
 void edgeCases() {
@@ -447,6 +478,7 @@ int main(int argc, char** argv) {
             trace.open(folder/"frames.jsonl");
             trace << std::boolalpha;
         }
+        dawnLightFileCases();
         edgeCases();
         for (u32 count : {1u,8u,64u,65u,256u,1000u,10000u})
             for (bool dense : {false,true})

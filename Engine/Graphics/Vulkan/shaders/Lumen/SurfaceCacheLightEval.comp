@@ -1,4 +1,5 @@
 #version 450 core
+#extension GL_EXT_control_flow_attributes : enable
 // Vulkan Lumen Surface Cache Light Eval — GLSL port of SurfaceCacheLightEval.metal.
 // Entry point: surface_cache_light_eval  (glslangValidator -e surface_cache_light_eval)
 //
@@ -539,7 +540,33 @@ void surface_cache_light_eval()
     #endif
     direct_light = worldSkyIrradiance(diffuseSky,skySampler,world_pos,normal);
     WorldLightCandidates candidates=worldLightCandidates(world_pos);
-    for (uint ordinal=0u; ordinal<candidates.count; ++ordinal) {
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    // Keep the authored two-room panel texel alongside card-centre samples.
+    uint probe = all(equal(atlas_uv, uvec2(699u, 190u))) ? 0u :
+        (local_x == res / 2u && local_y == res / 2u ? 1u + lo : 16u);
+    worldAuditQuery(candidates, world_pos, atlas_uv, card_idx, probe);
+#endif
+    // For finite point/spot snapshots, test four consecutive range spheres
+    // together on full scans. Stop at the first possibly lit group, keeping
+    // the original order, shadow tests, mesh emitters and partial final group.
+    uint firstOrdinal = 0u;
+    if (candidates.first == 0u && worldGridMetaBound() &&
+        worldLights.records[worldLights.header.y].colorIntensity.z == 1.0) {
+        for (; firstOrdinal + 4u <= candidates.analytic; firstOrdinal += 4u) {
+            bvec4 outside;
+            [[unroll]] for (uint j=0u; j<4u; ++j) {
+                vec4 sphere = worldLights.records[firstOrdinal+j].positionRange;
+                vec3 delta = sphere.xyz - world_pos;
+                outside[j] = dot(delta, delta) > sphere.w * sphere.w;
+            }
+            if (!all(outside)) break;
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+            for (uint j=0u; j<4u; ++j)
+                worldAuditCandidate(firstOrdinal+j, worldLights.records[firstOrdinal+j].identity.x);
+#endif
+        }
+    }
+    for (uint ordinal=firstOrdinal; ordinal<candidates.count; ++ordinal) {
         uint i=worldCandidateIndex(candidates,ordinal);
         for (uint sampleIndex = 0u; sampleIndex < worldLightSampleCount(i); ++sampleIndex) {
             vec3 towardLight, incoming;
@@ -547,6 +574,9 @@ void surface_cache_light_eval()
                 direct_light += incoming * max(dot(normal, towardLight), 0.0);
         }
     }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    worldAuditLinear(direct_light);
+#endif
 #else
     uint lightCount = min(flp.params.light_count, 256u);
 

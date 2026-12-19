@@ -368,14 +368,16 @@ set_tests_properties(UnitAssetJobLifetime PROPERTIES TIMEOUT 60)
 
 # Exercise the existing world-light packer and WLG1 builder without a device.
 # Timings and exported trajectories are opt-in via Testing/DynamicGI/wlg1_cpu.py.
-add_executable(UnitWorldLightGrid Graphics/TestWorldLightGrid.cpp)
-target_include_directories(UnitWorldLightGrid PRIVATE
-    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
-if(APPLE)
-    target_include_directories(UnitWorldLightGrid PRIVATE ${CMAKE_SOURCE_DIR}/OSAPI/MAC)
-endif()
-add_test(NAME UnitWorldLightGrid COMMAND UnitWorldLightGrid)
-set_target_properties(UnitWorldLightGrid PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+foreach(grid IN ITEMS WorldLightGrid WorldLightGrid2)
+    add_executable(Unit${grid} Graphics/Test${grid}.cpp)
+    target_include_directories(Unit${grid} PRIVATE
+        ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Engine ${CMAKE_SOURCE_DIR}/Engine/Common)
+    if(APPLE)
+        target_include_directories(Unit${grid} PRIVATE ${CMAKE_SOURCE_DIR}/OSAPI/MAC)
+    endif()
+    add_test(NAME Unit${grid} COMMAND Unit${grid})
+    set_target_properties(Unit${grid} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tests/UnitTests)
+endforeach()
 
 add_executable(UnitMeshletSynthesis
     Nanite/TestMeshletSynthesis.cpp

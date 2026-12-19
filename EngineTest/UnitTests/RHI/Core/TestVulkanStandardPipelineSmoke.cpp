@@ -419,9 +419,47 @@ struct OffscreenWaitRecoveryProbe {
         return TestResult::Passed;
     }
 
+    static bool WorldGridBound(const StandardRenderPipeline& pipeline, const char* entry, u32 slot) {
+        const auto& profile = pipeline.GetWorldLightProfile();
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P4.WLG2] entry=" << entry
+            << " path=" << profile.path << " slot=" << profile.slot << " version=" << profile.grid_version
+            << " written=" << profile.written << " bytes=" << profile.grid_bytes;
+        return profile.enabled && std::strcmp(profile.path, "wlg2") == 0 &&
+               profile.slot == slot && profile.grid_version && profile.grid_bytes;
+    }
+
+    // Leave the known discard until after the final readback. A discarded Vulkan
+    // recording may require recreating the pipeline's image states.
+    static TestResult DiscardWorldGrid(StandardRenderPipeline& pipeline, rhi::VulkanDevice& device,
+                                       RenderScene& scene, RenderView& view, rhi::ResourceHandle target,
+                                       const rhi::TextureDesc& desc) {
+        using namespace rhi;
+        const u64 before = pipeline.GetFrameCount();
+        const u32 slot = u32(before % 3);
+        const auto submitted = pipeline.ResourceSubmissions().Submitted();
+        const auto fence = device.CreateSync();
+        const auto handle = device.CreateCommandBuffer(CommandQueueType::Graphics);
+        auto* cmd = rhi::GetCommandBuffer(handle);
+        TEST_ASSERT(fence != handles::INVALID_SYNC && cmd && cmd->Reset() && cmd->Begin(), "Begin WLG2 discard");
+        TEST_ASSERT(device.FrameSlotCompletions().Publish(slot), "Previously waited slot");
+        pipeline.RenderWithCommandBuffer(scene, view, target, desc, cmd, slot, handle, fence);
+        const bool recorded = cmd->End() && pipeline.GetFrameCount() == before + 1 &&
+                              WorldGridBound(pipeline, "discard", slot);
+        const bool discarded = pipeline.DiscardResourceRecording(slot, fence, handle,
+            device.FrameSlotCompletions().Serial(slot));
+        device.DestroyCommandBuffer(handle);
+        device.DestroySync(fence);
+        const auto& state = pipeline.world_light_slots_[slot];
+        TEST_ASSERT(recorded && discarded && pipeline.ResourceSubmissions().Submitted() == submitted &&
+                    !state.candidate_revision && !state.layout && !state.recording,
+                    "Known discard published a WLG2 slot or submission");
+        PRIMAL_LOG_STREAM(Info, "Render") << "[P4.WLG2] discarded=1 submitted=" << submitted;
+        return TestResult::Passed;
+    }
+
     static TestResult Run(StandardRenderPipeline& pipeline, rhi::VulkanDevice& device,
                           RenderScene& scene, RenderView& view, rhi::ResourceHandle target,
-                          const rhi::TextureDesc& desc) {
+                          const rhi::TextureDesc& desc, bool wlg2 = false) {
         using namespace rhi;
         const auto& timeline = pipeline.ResourceSubmissions();
         for (u32 slot = 0; slot < 2; ++slot) {
@@ -429,7 +467,9 @@ struct OffscreenWaitRecoveryProbe {
             const auto handle = device.CreateCommandBuffer(CommandQueueType::Graphics);
             auto* cmd = rhi::GetCommandBuffer(handle);
             TEST_ASSERT(fence != handles::INVALID_SYNC && cmd && cmd->Reset() && cmd->Begin(), "Begin offscreen");
+            if (wlg2) TEST_ASSERT(device.FrameSlotCompletions().Publish(slot), "Fresh WLG2 slot");
             pipeline.RenderWithCommandBuffer(scene, view, target, desc, cmd, slot, handle, fence);
+            if (wlg2) TEST_ASSERT(WorldGridBound(pipeline, "rwcb", slot), "Missing WLG2 binding");
             const auto draws = cmd->GetStats().drawCallCount;
             TEST_ASSERT(pipeline.GetFrameCount() == slot + 1 && draws && pipeline.recorded_surface_cache_,
                         "Expected a rendered frame with Surface Cache");
@@ -458,7 +498,7 @@ struct OffscreenWaitRecoveryProbe {
                         !rhi::GetCommandBuffer(handle) && device.WaitForSync(fence, 0),
                         "Submission, release, or real fence not confirmed");
             device.DestroySync(fence);
-            if (slot == 0) {
+            if (slot == 0 && !wlg2) {
                 // The real queue is now drained. Insert a synthetic pending
                 // ticket without a fence so no GPU wait can confirm it. Even
                 // an empty replacement must leave the prior staging intact.
@@ -502,7 +542,7 @@ struct OffscreenWaitRecoveryProbe {
 // Pattern lifted from TestDawnForwardRenderer.cpp:430-460 (Sponza load),
 // 640-753 (per-mesh setup), 2530-2615 (material registry wiring). Camera
 // defaults from TestDawnForwardRenderer.h:111-113.
-TestResult TestVulkanStandardPipelineRender_NonEditor(bool waitRecovery) {
+TestResult TestVulkanStandardPipelineRender_NonEditor(bool waitRecovery, bool wlg2 = false) {
     const char* assets = std::getenv("PRIMAL_TEST_ASSET_DIR");
     const auto testRoot = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
     const auto assetDir = assets && *assets ? std::filesystem::path(assets) : testRoot / "assets";
@@ -818,7 +858,21 @@ TestResult TestVulkanStandardPipelineRender_NonEditor(bool waitRecovery) {
     sunLight.direction = v3{0.5f, -0.7f, 0.3f};
     sunLight.color = v3{1.0f, 0.95f, 0.9f};
     sunLight.intensity = 3.0f;
+    if (wlg2) sunLight.entityId = 7001;
     scene.AddLight(sunLight);
+    if (wlg2) {
+        // Mix a global and local lights, avoiding the single-sun bypass.
+        for (u32 i = 0; i < 8; ++i) {
+            RenderLight point{};
+            point.entityId = 8000 + i;
+            point.type = LightType::Point;
+            point.position = v3{float(i) - 4.f, 2.f, -3.f};
+            point.range = 2.f;
+            point.photometric = true;
+            point.intensity = 100.f;
+            scene.AddLight(point);
+        }
+    }
 
     constexpr u32 W = 1280, H = 720;
     v3 cameraPos{0.0f, 5.0f, -10.0f};
@@ -867,8 +921,20 @@ TestResult TestVulkanStandardPipelineRender_NonEditor(bool waitRecovery) {
     }
 
     if (waitRecovery) {
-        TEST_ASSERT(OffscreenWaitRecoveryProbe::Run(pipeline, *fx.vk, scene, view, renderTarget, rtDesc)
+        TEST_ASSERT(OffscreenWaitRecoveryProbe::Run(pipeline, *fx.vk, scene, view, renderTarget, rtDesc, wlg2)
                     == TestResult::Passed, "Offscreen wait recovery");
+        if (wlg2) {
+            // Slot 2 is fresh. Slot 0 was drained after the injected wait failure.
+            for (unsigned i = 0; i < 2; ++i) {
+                const u64 before = pipeline.GetFrameCount();
+                const u32 slot = u32(before % 3);
+                TEST_ASSERT(fx.base->FrameSlotCompletions().Publish(slot), "Self-submit slot");
+                pipeline.Render(scene, view, renderTarget, rtDesc);
+                TEST_ASSERT(pipeline.GetFrameCount() == before + 1 &&
+                            OffscreenWaitRecoveryProbe::WorldGridBound(pipeline, "render", slot),
+                            "WLG2 self submission failed");
+            }
+        }
     } else {
         std::cout << "[Part26] Invoking StandardRenderPipeline::Render()..." << std::endl;
         // GI warmup: DDGI probes EMA-accumulate and GlobalSDF voxelization retries
@@ -1287,7 +1353,8 @@ TestResult TestVulkanStandardPipelineRender_NonEditor(bool waitRecovery) {
             readbacksOK = false;
         }
         if (waitRecovery) {
-            PRIMAL_LOG_STREAM(Info, "Render") << "[P1WaitRecovery] frame=2 lit_rgb_pixels=" << lit;
+            PRIMAL_LOG_STREAM(Info, "Render") << (wlg2 ? "[P4.WLG2]" : "[P1WaitRecovery]")
+                << " frame=" << pipeline.GetFrameCount() << " lit_rgb_pixels=" << lit;
             return;
         }
         primal::utl::vector<u8> rgba(bytes);
@@ -1311,6 +1378,10 @@ TestResult TestVulkanStandardPipelineRender_NonEditor(bool waitRecovery) {
     // Cleanup (order matters: pipeline + registry first to release any
     // references they hold to clusters/entities/textures).
     // -------------------------------------------------------------
+    if (wlg2) {
+        TEST_ASSERT(OffscreenWaitRecoveryProbe::DiscardWorldGrid(pipeline, *fx.vk, scene, view, renderTarget, rtDesc)
+                    == TestResult::Passed, "WLG2 known discard");
+    }
     TEST_ASSERT(pipeline.TryShutdown(), "Pipeline drain before releasing borrowed materials");
     TEST_ASSERT(!fx.vk->GetTexture(defaultAlbedo) && !fx.vk->GetTexture(defaultNormal) &&
                 !fx.vk->GetTexture(defaultORM) && !fx.vk->GetSampler(defaultSampler),
@@ -1360,6 +1431,11 @@ void RegisterVulkanStandardPipelineSmoke_Tests() {
 
 int main(int argc, char** argv) {
     primal::diag::SetEmitter(SmokeEmitter, nullptr);
+    if (argc == 2 && std::strcmp(argv[1], "--p4-wlg2") == 0) {
+        const auto result = TestVulkanStandardPipelineRender_NonEditor(true, true);
+        primal::content::shutdown();
+        return result == TestResult::Passed && !validationFailed.load() ? 0 : 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--p1-wait-recovery") == 0) {
         if (OffscreenWaitRecoveryProbe::CheckDiscardIdentity() != TestResult::Passed) return 1;
         const auto result = TestVulkanStandardPipelineRender_NonEditor(true);

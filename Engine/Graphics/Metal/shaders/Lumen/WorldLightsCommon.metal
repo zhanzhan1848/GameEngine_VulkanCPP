@@ -52,11 +52,17 @@ struct WorldLightMetalMeta {
     uint  gridWords;         // worldGrid uint count
     uint  sunBoundsVec4s;    // worldSun.bounds float4 count
     uint  shadowPages;       // worldShadowViews page count
-    uint  analyticRecords;   // worldLights.records count
-    uint  _pad0;
+    uint  analyticRecords;   // bound records, including WLM2 when present
+    uint  auditBlockWords;
     uint  _pad1;
 };
 static_assert(sizeof(WorldLightMetalMeta) == 48, "WorldLightMetalMeta ABI");
+
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+using WLGridWord = uint;
+#else
+using WLGridWord = const uint;
+#endif
 
 struct WorldLightContext {
     device const WorldLightsBuffer* worldLights;
@@ -66,7 +72,7 @@ struct WorldLightContext {
     device const GeometryInstance* geometryInstances;
     device const uint* hitSurfaces;
     device const uint* hitGeometry;
-    device const uint* worldGrid;
+    device WLGridWord* worldGrid;
     device const WorldShadowPage* worldShadowViews;
     device const WorldSunShadowBuffer* worldSun;
     WorldLightMetalMeta meta;
@@ -75,6 +81,10 @@ struct WorldLightContext {
     uint2 emitterEndpoint;
     float2 closestBary;
     bool closestFront;
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    uint2 auditTile;
+    bool auditCentre;
+#endif
 };
 
 static inline bool wlFinite1(float v) { return isfinite(v); }
@@ -642,14 +652,120 @@ static inline uint wlLightCount(thread const WorldLightContext& ctx) {
     return count;
 }
 
-struct WorldLightCandidates { uint first; uint analytic; uint count; };
+struct WorldLightCandidates {
+    uint first, analytic, count;
+    uint localEnd, globalFirst, globalEnd;
+    uint reason, level; // WLA2 reason bit and selected WLG2 level (1..4)
+};
+
+enum : uint {
+    wlGridHeader = 1u, wlGridLength = 2u, wlGridGeneration = 4u, wlGridLayout = 8u,
+    wlGridSlot = 16u, wlGridIndex = 32u, wlGridPrecision = 64u,
+    wlGridOverflow = 128u, wlGridOutside = 256u
+};
+
+static inline WorldLightCandidates wlGridFallback(WorldLightCandidates allLights, uint reason) {
+    allLights.reason = reason;
+    return allLights;
+}
+
+// Ordinals are consumed in order. Merge local and global analytic indices
+// in snapshot order, then append the original unfiltered mesh emitters.
+static inline uint wlCandidateIndex(thread const WorldLightContext& ctx,
+                                    thread WorldLightCandidates& list, uint ordinal) {
+    if (list.first == 0u) return ordinal;
+    if (ordinal >= list.analytic) return wlAnalyticCount(ctx) + ordinal - list.analytic;
+    device const uint* g = ctx.worldGrid;
+    if (list.globalEnd == 0u) return g[list.first + ordinal];
+    if (list.globalFirst < list.globalEnd &&
+        (list.first == list.localEnd || g[list.globalFirst] < g[list.first]))
+        return g[list.globalFirst++];
+    return g[list.first++];
+}
+
+static inline WorldLightCandidates wlGrid2Candidates(thread const WorldLightContext& ctx, float3 p,
+                                                    WorldLightCandidates allLights) {
+    const uint levels = 4u, cells = 4096u, header = 52u;
+    uint analytic = allLights.analytic;
+    if (ctx.meta.analyticRecords != analytic + 1u || ctx.worldLights->header.y != analytic)
+        return wlGridFallback(allLights, wlGridHeader);
+
+    // Metal device pointers carry no length. The current slot's usable words
+    // exclude spare capacity and audit data. WLM2 is bound with the main lights.
+    device const uint* g = ctx.worldGrid;
+    uint size = ctx.meta.gridWords;
+    device const WorldLightRecord& meta = ctx.worldLights->records[analytic];
+    if (size < header || size != meta.identity.z || g[2] != size)
+        return wlGridFallback(allLights, wlGridLength);
+    if (meta.identity.x != 0x574c4d32u || meta.identity.y != 1u || meta.identity.w != analytic ||
+        g[0] != 0x574c4732u || g[1] != meta.identity.y || g[3] != analytic || g[4] != levels || g[5] != 16u)
+        return wlGridFallback(allLights, wlGridHeader);
+    if (any(uint4(g[10], g[11], g[12], g[13]) != as_type<uint4>(meta.positionRange)) ||
+        any(uint2(g[14], g[15]) != as_type<uint2>(meta.colorIntensity.xy)))
+        return wlGridFallback(allLights, wlGridGeneration);
+
+    uint cap = g[6], globals = g[7], globalCount = g[8];
+    if (cap == 0u || cap > 256u) return wlGridFallback(allLights, wlGridLayout);
+    uint layerWords = cells * (2u + cap);
+    float width = as_type<float>(g[9]);
+    if (globals != header + levels * layerWords || globals > size || globalCount != size - globals ||
+        globalCount > analytic || !(width > 0.0f) || !isfinite(width))
+        return wlGridFallback(allLights, wlGridLayout);
+
+    for (uint level = 0u; level < levels; ++level, width *= 2.0f) {
+        device const uint* d = g + 16u + 9u * level;
+        int3 origin = as_type<int3>(uint3(d[0], d[1], d[2]));
+        float3 metres = as_type<float3>(uint3(d[3], d[4], d[5]));
+        float inv = as_type<float>(d[6]);
+        uint dir = d[7], slots = d[8];
+        if (dir != header + level * layerWords || slots != dir + 2u * cells ||
+            any(origin > int3(2147483631)) || any(metres != float3(origin) * width) ||
+            !(inv > 0.0f) || inv != 1.0f / width)
+            return wlGridFallback(allLights, wlGridLayout);
+        float3 q = p * inv;
+        if (!wlFinite3(q) || any(abs(q) >= 8388608.0f))
+            return wlGridFallback(allLights, wlGridPrecision);
+        int3 c = int3(floor(q));
+        if (any(c < origin) || any(c >= origin + 16)) continue;
+
+        allLights.level = level + 1u;
+        uint3 ring = uint3(c) & 15u;
+        uint slot = ring.x | (ring.y << 4u) | (ring.z << 8u);
+        uint tag = uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u;
+        uint count = g[dir + 2u * slot];
+        if (g[dir + 2u * slot + 1u] != tag) return wlGridFallback(allLights, wlGridSlot);
+        if (count == 0xffffffffu) return wlGridFallback(allLights, wlGridOverflow);
+        if (count > cap || count > analytic - globalCount) return wlGridFallback(allLights, wlGridSlot);
+
+        uint first = slots + slot * cap;
+        uint n = count + globalCount;
+        WorldLightCandidates list = {first, n, n + (allLights.count - analytic),
+                                     first + count, globals, globalCount ? size : 0u, 0u, level + 1u};
+        // Reject the whole chain before shading. A late invalid index or
+        // duplicate must never cause a second accumulation of the valid prefix.
+        WorldLightCandidates check = list;
+        uint previous = 0u;
+        for (uint i = 0u; i < n; ++i) {
+            uint index = wlCandidateIndex(ctx, check, i);
+            if (index >= analytic || (i != 0u && index <= previous))
+                return wlGridFallback(allLights, wlGridIndex);
+            previous = index;
+        }
+        return list;
+    }
+    return wlGridFallback(allLights, wlGridOutside);
+}
 
 static inline WorldLightCandidates wlLightCandidates(thread const WorldLightContext& ctx, float3 p) {
     uint analytic = wlAnalyticCount(ctx);
     uint total = wlLightCount(ctx);
-    WorldLightCandidates allLights = { 0u, analytic, total };
-    if (ctx.worldGrid == nullptr || ctx.meta.gridWords < 20u ||
-        ctx.worldGrid[0] != 0x574c4731u || ctx.worldGrid[3] != analytic) return allLights;
+    WorldLightCandidates allLights = {0u, analytic, total, 0u, 0u, 0u, 0u, 0u};
+    if (ctx.worldGrid == nullptr) return allLights;
+    if (ctx.meta.analyticRecords == analytic + 1u ||
+        (ctx.meta.gridWords > 0u && ctx.worldGrid[0] == 0x574c4732u))
+        return wlGrid2Candidates(ctx, p, allLights);
+    if (ctx.meta.gridWords < 20u || ctx.worldGrid[0] != 0x574c4731u ||
+        ctx.worldGrid[3] != analytic) return allLights;
     uint side = ctx.worldGrid[1];
     float3 origin = float3(as_type<float>(ctx.worldGrid[4]),
                            as_type<float>(ctx.worldGrid[5]),
@@ -659,19 +775,16 @@ static inline WorldLightCandidates wlLightCandidates(thread const WorldLightCont
                         as_type<float>(ctx.worldGrid[10]));
     float3 q = floor((p - origin) * inv);
     if (any(isnan(q)) || any(isinf(q)) || any(q < float3(0.0f)) || any(q >= float3(float(side))))
-        return allLights;
+        return wlGridFallback(allLights, wlGridOutside);
     uint3 cell = uint3(q);
     uint at = 20u + 2u * (cell.x + side * (cell.y + side * cell.z));
-    if (at + 1u >= ctx.meta.gridWords) return allLights;
+    if (at + 1u >= ctx.meta.gridWords) return wlGridFallback(allLights, wlGridLength);
     uint first = ctx.worldGrid[at];
     uint count = ctx.worldGrid[at + 1u];
-    if (count == 0xffffffffu) return allLights;
-    return { first, count, count + total - analytic };
-}
-
-static inline uint wlCandidateIndex(thread const WorldLightContext& ctx, WorldLightCandidates list, uint ordinal) {
-    if (list.first == 0u) return ordinal;
-    return ordinal < list.analytic ? ctx.worldGrid[list.first + ordinal] : wlAnalyticCount(ctx) + ordinal - list.analytic;
+    if (count == 0xffffffffu) return wlGridFallback(allLights, wlGridOverflow);
+    if (first > ctx.meta.gridWords || count > ctx.meta.gridWords - first)
+        return wlGridFallback(allLights, wlGridLength);
+    return {first, count, count + total - analytic, 0u, 0u, 0u, 0u, 0u};
 }
 
 constant uint WL_MESH_SAMPLE_SIDE = 4u;

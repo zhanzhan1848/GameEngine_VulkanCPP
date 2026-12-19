@@ -3,7 +3,9 @@
 
 #include "RenderPipeline.h"
 #include "Graphics/Scene/WorldLightSnapshot.h"
+#include "Graphics/Scene/WorldLightGridUploads.h"
 #include "Graphics/RenderPipeline/Modules/WorldShadowAtlas.h"
+#include "Graphics/RenderPipeline/Modules/WorldLightProfile.h"
 #include "Graphics/Scene/WorldLightBinding.h"
 #include "Graphics/RenderPipeline/Modules/WorldBounceReference.h"
 #include "Graphics/RenderGraph/RenderGraph.h"
@@ -115,6 +117,7 @@ public:
     bool SetFluidPreviewStudio(bool enabled);
 
     const PipelineStatistics& GetStats() const { return stats_; }
+    const WorldLightProfile& GetWorldLightProfile() const { return world_light_profile_; }
 
     /// P1 shared resource ledger (A-group observability). Both on-demand candidates default OFF.
     rhi::RHIResourceLedger& GetResourceLedger() { return resource_ledger_; }
@@ -694,9 +697,13 @@ private:
     bool UpdatePerFrame(RenderScene& scene, RenderView& view);
     void ResizeSSAOForGBuffer(rendergraph::RenderGraph& graph, rhi::ResourceHandle normal,
                               rhi::ResourceHandle depth);
-    void BuildRenderGraph(rhi::ResourceHandle backBuffer, u32 currentBufferIndex);
+    bool BuildRenderGraph(rhi::ResourceHandle backBuffer, u32 currentBufferIndex);
     void CaptureWorldLights(const RenderScene& scene);
-    void UploadWorldLightCandidates(u32 index, WorldLightBinding& frame);
+    void UploadWorldLightCandidates(u32 index, bool wlg2, WorldLightBinding& frame);
+    bool ReserveWorldLightCandidates(u32 index, u64 bytes);
+    void UploadWorldLightGrid2(u32 index, u32 capacity, WorldLightBinding& frame);
+    void ReleaseRetiredWorldLights(u32 index);
+    void CancelWorldLightUpload(u32 index);
     void RefreshLightingHistory();
     u64 world_geometry_revision_{};
     bool NeedsWorldRadianceCache() const;
@@ -738,7 +745,11 @@ private:
     rhi::ShaderHandle world_light_shader_{rhi::handles::INVALID_SHADER};
     rhi::ShaderHandle world_light_fast_shader_{rhi::handles::INVALID_SHADER};
     rhi::ShaderHandle world_light_miss_cs_{rhi::handles::INVALID_SHADER};
+    WorldLightProfile world_light_profile_{};
     std::vector<WorldLightRecord> world_light_records_;
+    WorldLightGrid2 grid2_;
+    WorldLightGridUploads grid_uploads_;
+    u64 light_snapshot_{}, validated_grid_version_{};
     u64 candidate_scene_epoch_{~u64(0)}, candidate_revision_{};
     u32 candidate_cell_capacity_{};
     std::vector<WorldLightRecord> candidate_lights_;
@@ -750,7 +761,17 @@ private:
     struct WorldLightSlot {
         rhi::ResourceHandle candidates{rhi::handles::INVALID_RESOURCE};
         u64 candidate_revision{}, candidate_capacity{};
-        u32 candidate_audit{};
+        u32 candidate_audit{}, layout{};
+        bool recording{};
+        std::vector<rhi::ResourceHandle> retired;
+        u64 retired_bytes{};
+        void Retire(rhi::ResourceHandle handle, u64 bytes) {
+            if (handle == rhi::handles::INVALID_RESOURCE) return;
+            retired.push_back(handle);
+            retired_bytes += bytes;
+        }
+        rhi::ResourceHandle audit_buffer{rhi::handles::INVALID_RESOURCE};
+        u64 audit_capacity{};
         rhi::ResourceHandle surface_geometry{rhi::handles::INVALID_RESOURCE};
         rhi::ResourceHandle surface_table{rhi::handles::INVALID_RESOURCE};
         u64 surface_epoch{~u64(0)}, surface_capacity{};

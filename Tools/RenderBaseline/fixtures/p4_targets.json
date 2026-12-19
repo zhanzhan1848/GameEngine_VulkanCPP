@@ -1,0 +1,30 @@
+{
+  "phase": "P4.0",
+  "date": "2026-12-17",
+  "scope": "Preselected sparse light trajectories for the 4A decision. The two-room fixture measures these inputs on local receivers. It cannot certify large-world receiver coverage.",
+  "seed_sha256": "6d974edad4945c00e9453fdb1752db74c067e7e70000113a2a04753abad0ee71",
+  "frames": 728,
+  "measurement": [
+    120,
+    720
+  ],
+  "cell_capacity": 32,
+  "targets": {
+    "1000-sparse-moving-single": {
+      "trajectory_sha256": "aa7e45013b5fe34bfd3640bf2b09911c5032cd004db09a656e7a3404569ef41c",
+      "shadow_pages": 6
+    },
+    "1000-sparse-moving-multi": {
+      "trajectory_sha256": "ea2af7cc2167e22242e0d3e4017e43f8706d402ebd5ddd70c9d7846a038f8e24",
+      "shadow_pages": 16
+    },
+    "10000-sparse-moving-single": {
+      "trajectory_sha256": "f2c7d88554fa5e2b05149cf5ecdab70134d4edf0eb1950fcabbc526fb2a60259",
+      "shadow_pages": 6
+    },
+    "10000-sparse-moving-multi": {
+      "trajectory_sha256": "363d13a7c21c74c733c7a8bcf6e13fe5387b484f0523f935ea770b463275b987",
+      "shadow_pages": 16
+    }
+  }
+}

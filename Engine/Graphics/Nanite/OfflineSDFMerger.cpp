@@ -99,7 +99,7 @@ static void PropagateMeshSDF(OfflineSDFMerger::MeshSDF& sdf) {
     }
 }
 
-u32 OfflineSDFMerger::LoadFromPipelineModel(const char* filePath, bool signed_encoding) {
+u32 OfflineSDFMerger::LoadFromPipelineModel(const char* filePath, bool signed_encoding, f32 coordinateLimit) {
     // Commit only a complete parse. A missing or truncated later group must
     // not publish earlier mesh SDFs or change their distance encoding.
     utl::vector<MeshSDF> parsed;
@@ -340,17 +340,16 @@ u32 OfflineSDFMerger::LoadFromPipelineModel(const char* filePath, bool signed_en
     mesh_sdfs_ = std::move(parsed);
     signed_encoding_ = signed_encoding;
 
-    // Compute global bounds — filter out extreme outlier meshes (e.g. physics
-    // cloth meshes with distant vertices). Sponza fits within ~±100 units.
-    constexpr f32 BOUND_LIMIT = 50.0f;
-    origin_ = math::v3{BOUND_LIMIT, BOUND_LIMIT, BOUND_LIMIT};
-    math::v3 maxPt{-BOUND_LIMIT, -BOUND_LIMIT, -BOUND_LIMIT};
+    // Distant instances may be legitimate without relaxing the per-mesh span limit.
+    constexpr f32 maxMeshSpan = 50.0f;
+    origin_ = math::v3{coordinateLimit, coordinateLimit, coordinateLimit};
+    math::v3 maxPt{-coordinateLimit, -coordinateLimit, -coordinateLimit};
     for (const auto& sdf : mesh_sdfs_) {
         // Skip meshes with implausible bounds
         bool plausible = true;
         for (int j = 0; j < 3; ++j) {
-            if (sdf.bounds_min[j] < -BOUND_LIMIT || sdf.bounds_max[j] > BOUND_LIMIT ||
-                sdf.bounds_max[j] - sdf.bounds_min[j] > BOUND_LIMIT) {
+            if (sdf.bounds_min[j] < -coordinateLimit || sdf.bounds_max[j] > coordinateLimit ||
+                sdf.bounds_max[j] - sdf.bounds_min[j] > maxMeshSpan) {
                 plausible = false;
                 break;
             }

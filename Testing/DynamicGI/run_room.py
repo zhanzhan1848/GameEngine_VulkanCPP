@@ -81,6 +81,8 @@ def main():
                SPGI_CAM=args.camera, SPONZA_FIT_AUTO="1", SPONZA_FIT_SPACING="0.5",
                PRIMAL_TONE_ADAPT="0", PRIMAL_TONE_EV="0", PRIMAL_FIXED_DT="0.016",
                PRIMAL_RENDER_SCALE=str(args.render_scale))
+    if json.loads((scene / "reference.json").read_text()).get("p4_world"):
+        env.update(PRIMAL_TEST_P4_WORLD="1", SPONZA_FIT_SPACING="6")
     for key, value in (("PRIMAL_TEST_STEP_FRAME", args.step_frame),
                        ("PRIMAL_TEST_STEP_LIGHT_FILE", args.step_lights.resolve() if args.step_lights else None),
                        ("PRIMAL_TEST_STEP_DOOR_Y", args.door_height),

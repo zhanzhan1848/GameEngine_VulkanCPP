@@ -1,4 +1,5 @@
 #include "DeferredLightingModule.h"
+#include "WorldLightAudit.h"
 #include "Graphics/RenderGraph/P0GraphAudit.h"
 #include "Graphics/RenderGraph/LumenCompareCapture.h"
 #include "Engine/Common/CoreLogStream.h"
@@ -149,7 +150,7 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
             // buffer 12 = metalMeta; texture 18 = displaySky.
             for (u32 binding = 2; binding <= 9; ++binding) {
                 DescriptorSetLayoutBinding item{binding, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr};
-                item.readonly = true;
+                item.readonly = binding != 9 || !WorldLightAudit::Enabled(device);
                 layoutBindings.push_back(item);
             }
             layoutBindings.push_back({12, DescriptorType::UniformBuffer, 1, ShaderStage::Pixel, nullptr});
@@ -157,6 +158,10 @@ bool DeferredLightingModule::Initialize(RHIDeviceBase* device,
         } else {
             layoutBindings.push_back({35, DescriptorType::SampledImage, 1, ShaderStage::Pixel, nullptr});
             layoutBindings.push_back({36, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
+            // Graphics-only storage bindings map to SRVs on D3D12.
+            if (WorldLightAudit::SeparateUAV(device))
+                layoutBindings.push_back({WorldLightAudit::AuditUAV, DescriptorType::StorageBuffer, 1,
+                                          ShaderStage::Pixel | ShaderStage::Compute, nullptr});
             layoutBindings.push_back({33, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
             layoutBindings.push_back({34, DescriptorType::StorageBuffer, 1, ShaderStage::Pixel, nullptr});
             for (u32 binding = 20; binding < 25; ++binding) {
@@ -921,7 +926,7 @@ ResourceHandle DeferredLightingModule::UpdateLightingBindings(const DeferredLigh
         const auto& frame = inputs.world_lights;
         if (device_->GetPlatform() == RHIPlatform::Metal) {
             DescData world[10]{
-                {2, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes},
+                {2, DescriptorType::StorageBuffer, frame.table, 1, frame.TableBindingBytes()},
                 {3, DescriptorType::StorageBuffer, frame.geometry[0], 1, frame.geometry_bytes[0]},
                 {4, DescriptorType::StorageBuffer, frame.geometry[1], 1, frame.geometry_bytes[1]},
                 {5, DescriptorType::StorageBuffer, frame.geometry[2], 1, frame.geometry_bytes[2]},
@@ -946,7 +951,7 @@ ResourceHandle DeferredLightingModule::UpdateLightingBindings(const DeferredLigh
                 UpdateDesc(device_, descriptor_sets_[cbIdx], atlas, 7);
             }
         } else {
-            DescData world[9]{{20, DescriptorType::StorageBuffer, frame.table, 1, frame.table_bytes}};
+            DescData world[9]{{20, DescriptorType::StorageBuffer, frame.table, 1, frame.TableBindingBytes()}};
             for (u32 i = 0; i < 4; ++i)
                 world[1 + i] = {21 + i, DescriptorType::StorageBuffer, frame.geometry[i], 1, frame.geometry_bytes[i]};
             world[5] = {33,DescriptorType::StorageBuffer,frame.surface_table,1,frame.surface_table_bytes};
@@ -954,6 +959,7 @@ ResourceHandle DeferredLightingModule::UpdateLightingBindings(const DeferredLigh
             world[7] = {35,DescriptorType::SampledImage,validOrFallback(frame.display_sky,iblCubeFallback)};
             world[8] = {36,DescriptorType::StorageBuffer,frame.candidates,1,frame.candidate_bytes};
             UpdateDesc(device_, descriptor_sets_[cbIdx], world, 9);
+            WorldLightAudit::BindUAV(device_, descriptor_sets_[cbIdx], frame, 0);
             if (shadow_atlas_) {
                 DescData atlas[7]{{25, DescriptorType::StorageBuffer, frame.shadow_views, 1, frame.shadow_view_bytes},
                                  {26, DescriptorType::SampledImage, frame.shadow_atlas},
@@ -1119,6 +1125,20 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                            screen_sun_fast_pipeline_ != handles::INVALID_PIPELINE &&
                            screen_sun_miss_pipeline_ != handles::INVALID_PIPELINE &&
                            screen_sun_miss_buffers_[cbIdx] != handles::INVALID_RESOURCE;
+    const bool auditLights = world_lights_ && WorldLightAudit::Capturing(device_);
+    if (auditLights || inputs.world_lights.audit_uav != handles::INVALID_RESOURCE) {
+        // Vulkan host -> fragment barriers must precede BeginRenderPass.
+        struct PrepareAudit {};
+        graph.AddPass<PrepareAudit>("PrepareWorldLightAudit", rendergraph::RGPassType::Compute,
+            rendergraph::RGPassCategory::Lighting,
+            [](PrepareAudit&, rendergraph::RenderGraphBuilder& builder) { builder.SideEffect(); },
+            [frame = inputs.world_lights](const PrepareAudit&, rendergraph::RenderGraphContext& context) {
+                WorldLightAudit::BeginWrites(context.cmdBuffer, frame);
+                context.cmdBuffer->MemoryBarrier(PipelineStage::Host | PipelineStage::AllCommands,
+                    PipelineStage::FragmentShader, AccessFlag::HostWrite | AccessFlag::MemoryWrite,
+                    AccessFlag::ShaderRead | AccessFlag::ShaderWrite);
+            });
+    }
     if (screen_sun_cache_) {
         // Actual raster jitter is published during GBuffer execution. Record the
         // cross-draw buffer barrier here, outside the deferred render pass.
@@ -1272,6 +1292,17 @@ DeferredLightingOutputs DeferredLightingModule::AddPasses(rendergraph::RenderGra
                 cmd->Draw(3, 0, 1, 0);
                 if (auto* r = p0rg::Match(context.graph))
                     r->bindings.push_back({"deferred", r->pass, cbIdx, 7u, sets[0], ssaoTex});
+            });
+    }
+    if (auditLights) {
+        struct ReadAudit {};
+        graph.AddPass<ReadAudit>(WorldLightAudit::Pass, rendergraph::RGPassType::Copy, rendergraph::RGPassCategory::Copy,
+            [deferredRG](ReadAudit&, rendergraph::RenderGraphBuilder& builder) {
+                builder.SideEffect();
+                builder.Read(deferredRG, ResourceState::ShaderResource);
+            },
+            [this, frame = inputs.world_lights](const ReadAudit&, rendergraph::RenderGraphContext& context) {
+                WorldLightAudit::Capture(device_, context.cmdBuffer, frame, 0);
             });
     }
     if (auditBuffer) {

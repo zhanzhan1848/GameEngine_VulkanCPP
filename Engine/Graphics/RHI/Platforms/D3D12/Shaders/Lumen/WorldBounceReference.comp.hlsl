@@ -12,6 +12,7 @@
 #define WORLD_CSM_REG           t21
 
 #include "WorldLightsCommon.hlsli"
+#include "WorldLightAudit.hlsli"
 
 Texture2D<float4>   receiverDepth    : register(t0, space0);
 Texture2D<float4>   receiverNormal   : register(t1, space0);
@@ -268,6 +269,11 @@ float3 wbOrientedDirection(float3 axis, float cosine, float angle) {
     return axis * cosine + sqrt(max(0.0f, 1.0f - cosine * cosine)) * (tangent * cos(angle) + cross(axis, tangent) * sin(angle));
 }
 
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+static uint2 g_wlAuditTile;
+static bool g_wlAuditCentre;
+#endif
+
 float4 wbIncidentRadiance(float3 origin, float3 ray, float farT, uint pathIndex) {
     WLHit h;
     int hit = wlGeometryFirstHit(origin, ray, 0.00001f, farT, h);
@@ -307,14 +313,32 @@ float4 wbIncidentRadiance(float3 origin, float3 ray, float farT, uint pathIndex)
     float3 light = float3(0.0f, 0.0f, 0.0f);
     if (any(reflectance > float3(0.0f, 0.0f, 0.0f))) {
         WorldLightCandidates cands = wlLightCandidates(p);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        uint stride = counts.z / 16u;
+        uint probe = g_wlAuditCentre && pathIndex % stride == 0u ? (pathIndex % counts.z) / stride : 16u;
+        uint audit = wlAuditQuery(cands, p, g_wlAuditTile, pathIndex, probe);
+#endif
         for (uint ord = 0u; ord < cands.count; ++ord) {
             uint li = wlCandidateIndex(cands, ord);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+            bool shaded = false;
+#endif
             uint sc = wlLightSampleCount(li);
             for (uint si = 0u; si < sc; ++si) {
                 float3 L, inc;
-                if (wlSampleLight(li, si, p, n, L, inc)) light += inc * max(dot(n, L), 0.0f);
+                if (!wlSampleLight(li, si, p, n, L, inc)) continue;
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+                shaded = true;
+#endif
+                light += inc * max(dot(n, L), 0.0f);
             }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+            wlAuditCandidate(audit, ord, li, shaded);
+#endif
         }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        wlAuditLinear(audit, light);
+#endif
     }
     if ((wlTableHeader().x >> 16u) > 0u && any(reflectance > float3(0.0f, 0.0f, 0.0f))) {
         float2 xi = frac((float(pathIndex) + 0.5f) * float2(0.754877666f, 0.569840291f));
@@ -371,6 +395,10 @@ void main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     outputIrradiance.GetDimensions(gridW, gridH);
     int2 full = int2(int(fullW), int(fullH));
     uint2 grid = uint2(gridW, gridH);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    g_wlAuditTile = groupID.xy;
+    g_wlAuditCentre = all(groupID.xy == grid / 2u);
+#endif
     uint tileIndex = uint(tile.y) * grid.x + uint(tile.x);
     uint phase = counts.w & 0xffu;
     uint tileWorkState = 0u;

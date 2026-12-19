@@ -22,6 +22,7 @@
 #endif
 
 #include "WorldLightsCommon.hlsli"
+#include "WorldLightAudit.hlsli"
 
 struct SurfaceCacheCard {
     float4 center;
@@ -317,15 +318,33 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 
     float3 directE = float3(0.0f, 0.0f, 0.0f);
     WorldLightCandidates candidates = wlLightCandidates(worldPos);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    // Probe the cards actually dispatched this frame and retain stable card IDs.
+    uint2 texel = uint2(lx, ly);
+    uint probe = all(texel == res / 2u) ? 2u * lo : all(texel == res / 4u) ? 2u * lo + 1u : 16u;
+    uint audit = wlAuditQuery(candidates, worldPos, atlasUV, disp.card_index, probe);
+#endif
     for (uint ordinal = 0u; ordinal < candidates.count; ++ordinal) {
         uint i = wlCandidateIndex(candidates, ordinal);
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        bool shaded = false;
+#endif
         uint sampleCount = wlLightSampleCount(i);
         for (uint s = 0u; s < sampleCount; ++s) {
             float3 L, incoming;
             if (!wlSampleLight(i, s, worldPos, N, L, incoming)) continue;
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+            shaded = true;
+#endif
             directE += incoming * max(dot(N, L), 0.0f);
         }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+        wlAuditCandidate(audit, ordinal, i, shaded);
+#endif
     }
+#ifdef PRIMAL_P4_LIGHT_AUDIT
+    wlAuditLinear(audit, directE);
+#endif
     float3 skyE = wlSkyIrradiance(diffuseSky, skySampler, worldPos, N);
     float3 directRadiance = (diffuseRho / WL_PI) * (directE + skyE);
     float3 emissive = max(emissive_atlas[atlasUV].rgb, float3(0.0f, 0.0f, 0.0f));
