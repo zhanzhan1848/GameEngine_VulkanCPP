@@ -1,0 +1,73 @@
+name: P4 Linux world lights
+
+on:
+  push:
+    branches: [feat/render-resource-spatial]
+    paths:
+      - '.github/workflows/render-p4-linux.yml'
+      - 'Engine/Graphics/Scene/WorldLight*.h'
+      - 'Engine/Graphics/Vulkan/shaders/Forward/DeferredLighting.frag'
+      - 'Engine/Graphics/Vulkan/shaders/Lumen/WorldLight*.glsl'
+      - 'Engine/Graphics/Vulkan/shaders/Lumen/SurfaceCacheLightEval.comp'
+      - 'Engine/Graphics/Vulkan/shaders/Lumen/WorldBounceReference.comp'
+      - 'EngineTest/UnitTests/Graphics/TestWorldLightGrid*.cpp'
+      - 'EngineTest/IntegrationTests/TestLavapipeWorldGrid.cpp'
+      - 'EngineTest/shaders/Vulkan/WorldGridSmoke.comp'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-lavapipe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux Vulkan tools and Mesa
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libvulkan-dev mesa-vulkan-drivers glslang-tools spirv-tools
+          mkdir -p out/p4
+          git rev-parse HEAD | tee out/p4/commit.txt
+          dpkg-query -W g++ libvulkan-dev mesa-vulkan-drivers glslang-tools spirv-tools | tee out/p4/tools.txt
+      - name: Compile the three world lighting consumers and the query probe
+        run: |
+          vk=Engine/Graphics/Vulkan/shaders
+          glslangValidator -V -DPRIMAL_WORLD_LIGHTS "$vk/Forward/DeferredLighting.frag" -o out/p4/deferred.spv
+          glslangValidator -V -DPRIMAL_WORLD_LIGHTS --source-entrypoint main -e surface_cache_light_eval \
+            -Dsurface_cache_light_eval=main "$vk/Lumen/SurfaceCacheLightEval.comp" -o out/p4/surface.spv
+          glslangValidator -V "$vk/Lumen/WorldBounceReference.comp" -o out/p4/bounce.spv
+          glslangValidator -V -Os -I"$vk/Lumen" EngineTest/shaders/Vulkan/WorldGridSmoke.comp -o out/p4/query.spv
+          for shader in out/p4/*.spv; do spirv-val "$shader"; done
+          sha256sum out/p4/*.spv | tee out/p4/spirv.txt
+      - name: Run standalone CPU light grid tests
+        run: |
+          for test in WorldLightGrid WorldLightGrid2; do
+            g++ -std=c++20 -O2 -DNDEBUG -pthread -I. -IEngine -IEngine/Common \
+              "EngineTest/UnitTests/Graphics/Test$test.cpp" -o "out/p4/Unit$test"
+            "out/p4/Unit$test" | tee "out/p4/Unit$test.txt"
+          done
+      - name: Read back an offscreen image and WLG2 queries on lavapipe
+        run: |
+          g++ -std=c++20 Tools/RenderBaseline/vulkan_lavapipe_offscreen_smoke.cpp -lvulkan -o out/p4/image
+          g++ -std=c++20 -DNDEBUG -pthread -I. -IEngine -IEngine/Common \
+            EngineTest/IntegrationTests/TestLavapipeWorldGrid.cpp -lvulkan -o out/p4/query
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          export VK_DRIVER_FILES="${icds[0]}" VK_ICD_FILENAMES="${icds[0]}"
+          echo "$VK_DRIVER_FILES" | tee out/p4/icd.txt
+          out/p4/image | tee out/p4/image.json
+          out/p4/query out/p4/query.spv | tee out/p4/query.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p4-linux-${{ github.sha }}
+          path: |
+            out/p4/*.txt
+            out/p4/image.json
+          retention-days: 3

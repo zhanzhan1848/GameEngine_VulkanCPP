@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#define WORLD_TABLE_BINDING 0
+#define WORLD_GRID_BINDING 1
+#include "WorldLights.glsl"
+
+layout(local_size_x = 2) in;
+layout(set = 0, binding = 2, std430) writeonly buffer Result { uint words[]; } result;
+
+void main() {
+    // One local light at x=.5, two at x=5.5 (capacity one).
+    uint lane = gl_LocalInvocationIndex;
+    WorldLightCandidates list = worldLightCandidates(vec3(0.5 + 5.0 * float(lane), 0.5, 0.5));
+    uint base = lane * 6u;
+    result.words[base] = uint(list.first != 0u);
+    result.words[base + 1u] = list.analytic;
+    for (uint i = 0u; i < list.analytic; ++i) {
+        uint index = worldCandidateIndex(list, i);
+        result.words[base + 2u + i] = worldLights.records[index].identity.x;
+    }
+}
