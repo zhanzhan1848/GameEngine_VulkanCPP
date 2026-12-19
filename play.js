@@ -31,37 +31,69 @@
   }
 
   const held = new Set();
-  const actions = new Map([['Space', 0], ['KeyE', 0], ['KeyQ', 0]]);
+  const actions = new Map([['Space', 0], ['KeyE', 0], ['KeyQ', 0], ['KeyR', 0]]);
   const movement = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD']);
-  let pointer = null, dx = 0, dy = 0;
-  function reset() {
+  const sunKeys = new Map([
+    ['KeyJ', {axis: 0, sign: -1}], ['KeyL', {axis: 0, sign: 1}],
+    ['KeyI', {axis: 1, sign: 1}], ['KeyK', {axis: 1, sign: -1}]
+  ]);
+  const sunDelta = [0, 0]; // yaw and elevation, radians
+  const tap = 5 * Math.PI / 180, speed = 45 * Math.PI / 180 / 1000;
+  function advanceSun(key, now) {
+    const turn = sunKeys.get(key);
+    if (!turn || now <= turn.since) return;
+    sunDelta[turn.axis] += turn.sign * (now - turn.since) * speed;
+    turn.since = now;
+  }
+  let pointer = null, lastX = 0, lastY = 0, dx = 0, dy = 0;
+  function clearInput() {
     held.clear();
     for (const key of actions.keys()) actions.set(key, 0);
+    sunDelta.fill(0);
     dx = dy = 0;
+    if (pointer !== null && canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer);
     pointer = null;
   }
   // Store rising edges across render frames. A quick tap still counts on a slow GPU.
   window.addEventListener('keydown', event => {
     const code = event.code;
     if (!loading.hidden || event.altKey || event.ctrlKey || event.metaKey ||
-        (!movement.has(code) && !actions.has(code))) return;
+        (!movement.has(code) && !actions.has(code) && !sunKeys.has(code))) return;
     event.preventDefault();
-    if (!held.has(code) && !event.repeat && actions.has(code))
-      actions.set(code, Math.min(5, actions.get(code) + 1));
+    if (event.repeat || held.has(code)) return;
+    if (code === 'KeyR') clearInput();
+    if (actions.has(code)) actions.set(code, Math.min(5, actions.get(code) + 1));
+    const turn = sunKeys.get(code);
+    if (turn) {
+      // Give a tap an immediate step, then integrate only time beyond that step.
+      sunDelta[turn.axis] += turn.sign * tap;
+      turn.since = performance.now() + tap / speed;
+    }
     held.add(code);
   });
-  window.addEventListener('keyup', event => held.delete(event.code));
-  window.addEventListener('blur', reset);
-  document.addEventListener('visibilitychange', reset);
+  window.addEventListener('keyup', event => {
+    if (held.delete(event.code)) advanceSun(event.code, performance.now());
+  });
+  window.addEventListener('blur', clearInput);
+  document.addEventListener('visibilitychange', clearInput);
   canvas.addEventListener('pointerdown', e => {
     if (e.button !== 0) return;
     canvas.focus({preventScroll: true});
     pointer = e.pointerId;
+    lastX = e.clientX;
+    lastY = e.clientY;
     canvas.setPointerCapture(pointer);
   });
-  canvas.addEventListener('pointermove', e => {
-    if (e.pointerId === pointer) { dx += e.movementX; dy += e.movementY; }
-  });
+  function drag(e) {
+    if (e.pointerId !== pointer) return;
+    // A busy renderer can coalesce moves. Include the release position too.
+    dx += e.clientX - lastX;
+    dy += e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+  }
+  canvas.addEventListener('pointermove', drag);
+  canvas.addEventListener('pointerup', drag);
   canvas.addEventListener('lostpointercapture', () => { pointer = null; });
 
   function take(key) {
@@ -77,15 +109,20 @@
   }
   window.primalPlay = {
     takeInput() {
+      if (take('KeyR')) return [0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+      const now = performance.now();
+      for (const key of held) advanceSun(key, now);
       const input = [held.has('KeyW') - held.has('KeyS'), held.has('KeyD') - held.has('KeyA'),
-        -dx * .003, -dy * .003, take('Space'), take('KeyE'), take('KeyQ')];
+        -dx * .003, -dy * .003, take('Space'), take('KeyE'), take('KeyQ'), ...sunDelta, 0];
       dx = dy = 0;
+      sunDelta.fill(0);
       return input;
     },
-    frame(health, mana, lamp, count, x, y, z, grounded) {
+    frame(health, mana, lamp, count, x, y, z, grounded, sunYaw, sunElevation) {
       if (failed) return;
       const previous = this.state;
-      this.state = {health, mana, lamp, count, x, y, z, grounded, frame: (previous?.frame || 0) + 1};
+      this.state = {health, mana, lamp, count, x, y, z, grounded, sunYaw, sunElevation,
+                    frame: (previous?.frame || 0) + 1};
       gauge('hp', health);
       gauge('mp', mana);
       if (previous?.count !== count) byId('charges').textContent = (5 - count) + ' / 5';
@@ -104,10 +141,10 @@
     fail('资源清单读取失败，请刷新页面。');
     return;
   }
-  // World GI uses the scene BVH and surface cards. The SDF is specific to screen probes.
+  // Match Dynamic GI's tangent-frame geometry and global SDF for the probe passes.
   const modelPath = '/assets/SponzaTangentFrames.model';
   const items = window.DAWN_ASSETS.filter(item => item.fsPath !== '/assets/Sponza.model')
-    .concat(window.DAWN_GI_INPUTS.filter(item => item.fsPath === modelPath), window.DAWN_PLAY_ROBOT);
+    .concat(window.DAWN_GI_INPUTS, window.DAWN_PLAY_ROBOT);
   let mount;
   const fs = new Promise(resolve => { mount = resolve; });
   const ready = DawnAssetLoader.stageAssets(items, {
